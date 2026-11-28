@@ -16,6 +16,20 @@ pub(crate) struct Model {
     pub(crate) robot: RobotDescription,
     /// Static collision geometry, with origins in the world frame.
     pub(crate) scene: Vec<Shape>,
+    /// Bodies that move as one piece, by name: what a caller places, never in `scene`.
+    pub(crate) bodies: Vec<BodyDesc>,
+}
+
+/// A named rigid body of a scene: its frame in the world and its collision shapes in that frame.
+#[derive(Clone, Debug)]
+pub(crate) struct BodyDesc {
+    pub(crate) name: String,
+    pub(crate) frame: Transform,
+    /// Shapes with origins in the body's frame.
+    pub(crate) shapes: Vec<Shape>,
+    /// What moves the body's frame where a simulator has it onto its inertial frame, which the
+    /// shapes cannot follow (MJCF `alignfree`): `None` where nothing does.
+    pub(crate) aligned: Option<&'static str>,
 }
 
 #[derive(Clone, Debug)]
@@ -618,6 +632,26 @@ pub(crate) fn load_scene(path: &Path) -> Result<Vec<Shape>> {
             path.display()
         ),
     }
+}
+
+/// Loads a scene's bodies that move as one piece, by name, refusing any whose frame a simulator
+/// moves off the one its shapes are given in.
+pub(crate) fn load_bodies(path: &Path) -> Result<Vec<BodyDesc>> {
+    let bodies = match extension(path).as_deref() {
+        Some("xml" | "mjcf") => crate::mjcf::load(path)?.bodies,
+        Some("usd" | "usda" | "usdc" | "usdz") => load_usd(path, &[])?.bodies,
+        _ => bail!(
+            "{}: unsupported scene format (expected .xml, .mjcf or .usd*)",
+            path.display()
+        ),
+    };
+    if let Some((name, by)) = bodies.iter().find_map(|b| Some((&b.name, b.aligned?))) {
+        bail!(
+            "free body '{name}' has its frame moved to its inertial frame by {by}, where its \
+             shapes cannot be placed: set it to false"
+        );
+    }
+    Ok(bodies)
 }
 
 fn extension(path: &Path) -> Option<String> {

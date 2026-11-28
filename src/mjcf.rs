@@ -6,9 +6,11 @@
 //! named by, and `<contact><exclude>` as pairs of links that never collide.
 //!
 //! Body subtrees that contain a joint are the robot; bodies with no joint anywhere below them, and
-//! geoms placed directly in the world body, are the scene. `connect` equalities close kinematic
-//! loops, which `loops.rs` solves; joints that actuators drive (directly or through a fixed tendon)
-//! drive them. `weld` equalities are ignored.
+//! geoms placed directly in the world body, are the scene. Named top-level bodies that move as one
+//! piece are the scene's bodies, each with its shapes in its own frame, and not its fixed shapes:
+//! a subtree with no joint but a free one of the body's own, or a jointless mocap body. `connect`
+//! equalities close kinematic loops, which `loops.rs` solves; joints that actuators drive (directly
+//! or through a fixed tendon) drive them. `weld` equalities are ignored.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,8 +20,8 @@ use glam::{Mat3, Quat, Vec3};
 use roxmltree::{Document, Node};
 
 use crate::description::{
-    Curve, FrameDesc, Geometry, JointDesc, JointType, LinkDesc, LoopClosure, Mimic, Model,
-    RobotDescription, Shape,
+    BodyDesc, Curve, FrameDesc, Geometry, JointDesc, JointType, LinkDesc, LoopClosure, Mimic,
+    Model, RobotDescription, Shape,
 };
 use crate::robot::Transform;
 
@@ -82,6 +84,8 @@ struct Compiler {
     degrees: bool,
     eulerseq: Vec<char>,
     meshdir: PathBuf,
+    /// Whether free bodies without children have their frames moved to their inertial frames.
+    alignfree: bool,
 }
 
 /// Attribute defaults per class and element tag; "main" is the root class.
@@ -260,6 +264,7 @@ pub(crate) fn load(path: &Path) -> Result<Model> {
         degrees: true,
         eulerseq: "xyz".chars().collect(),
         meshdir: dir.to_path_buf(),
+        alignfree: false,
     };
     for c in model.children("compiler") {
         if let Some(angle) = c.attr("angle") {
@@ -275,6 +280,9 @@ pub(crate) fn load(path: &Path) -> Result<Model> {
         }
         if let Some(d) = c.attr("meshdir").or_else(|| c.attr("assetdir")) {
             compiler.meshdir = dir.join(d);
+        }
+        if let Some(align) = c.attr("alignfree") {
+            compiler.alignfree = boolean("alignfree", align)?;
         }
     }
     let defaults = Defaults::collect(&model)?;
@@ -304,6 +312,7 @@ pub(crate) fn load(path: &Path) -> Result<Model> {
         }],
         joints: vec![],
         scene: vec![],
+        bodies: vec![],
         frames: vec![],
     };
     for world in model.children("worldbody") {
@@ -313,11 +322,13 @@ pub(crate) fn load(path: &Path) -> Result<Model> {
             }
         }
         for body in world.children("body") {
+            let moving = out.moving_body(body)?;
             if has_joint(body) {
                 out.body(body, WORLD, Transform::IDENTITY, "main")?;
-            } else {
+            } else if moving.is_none() {
                 out.static_body(body, Transform::IDENTITY, "main")?;
             }
+            out.bodies.extend(moving);
         }
     }
     let mut loops = vec![];
@@ -394,6 +405,7 @@ pub(crate) fn load(path: &Path) -> Result<Model> {
     Ok(Model {
         robot,
         scene: out.scene,
+        bodies: out.bodies,
     })
 }
 
@@ -411,6 +423,7 @@ struct Builder<'model> {
     links: Vec<LinkDesc>,
     joints: Vec<JointDesc>,
     scene: Vec<Shape>,
+    bodies: Vec<BodyDesc>,
     frames: Vec<FrameDesc>,
 }
 
@@ -565,20 +578,73 @@ impl Builder<'_> {
 
     /// Adds the collision geometry of a jointless body subtree to the scene.
     fn static_body(&mut self, body: &Element, parent: Transform, inherited: &str) -> Result<()> {
-        let class = body.attr("childclass").unwrap_or(inherited).to_string();
         let frame = parent.mul(&self.compiler.frame(&Attrs(body.attrs.clone()))?);
+        let shapes = self.shapes(body, frame, inherited)?;
+        self.scene.extend(shapes);
+        Ok(())
+    }
+
+    /// A top-level body that moves as one piece, if it is one and has a name: no joint in its
+    /// subtree but a free joint of its own, or none on a mocap body.
+    fn moving_body(&self, body: &Element) -> Result<Option<BodyDesc>> {
+        let class = body.attr("childclass").unwrap_or("main");
+        let joints: Vec<&Element> = body
+            .children
+            .iter()
+            .filter(|c| matches!(c.tag.as_str(), "joint" | "freejoint"))
+            .collect();
+        let moves = match joints.as_slice() {
+            [] => boolean("mocap", body.attr("mocap").unwrap_or("false"))?,
+            [j] if j.tag == "freejoint" => true,
+            [j] => Attrs(self.defaults.resolve(j, class)?).get("type") == Some("free"),
+            _ => false,
+        };
+        if !moves || body.children("body").any(has_joint) {
+            return Ok(None);
+        }
+        let Some(name) = body.attr("name") else {
+            return Ok(None);
+        };
+        // MuJoCo moves the frame of a free body without children to its inertial frame where
+        // `<freejoint align>` says so, or the compiler's `alignfree` when it says nothing.
+        let childless = body.children("body").next().is_none();
+        let aligned = match joints.first() {
+            Some(j) if childless => match j.attr("align").filter(|_| j.tag == "freejoint") {
+                Some("true") => Some(r#"align="true" on its <freejoint>"#),
+                Some("false") => None,
+                _ => self
+                    .compiler
+                    .alignfree
+                    .then_some(r#"<compiler alignfree="true"/>"#),
+            },
+            _ => None,
+        };
+        Ok(Some(BodyDesc {
+            name: name.to_string(),
+            frame: self.compiler.frame(&Attrs(body.attrs.clone()))?,
+            shapes: self.shapes(body, Transform::IDENTITY, "main")?,
+            aligned,
+        }))
+    }
+
+    /// The collision shapes of a jointless body subtree, `frame` being the body's frame in the
+    /// one they are wanted in.
+    fn shapes(&self, body: &Element, frame: Transform, inherited: &str) -> Result<Vec<Shape>> {
+        let class = body.attr("childclass").unwrap_or(inherited).to_string();
+        let mut out = vec![];
         for g in body.children("geom") {
             if let Some((true, shape)) = self.geom(g, &class)? {
-                self.scene.push(Shape {
+                out.push(Shape {
                     origin: frame.mul(&shape.origin),
                     geometry: shape.geometry,
                 });
             }
         }
         for child in body.children("body") {
-            self.static_body(child, frame, &class)?;
+            let child_frame = frame.mul(&self.compiler.frame(&Attrs(child.attrs.clone()))?);
+            out.extend(self.shapes(child, child_frame, &class)?);
         }
-        Ok(())
+        Ok(out)
     }
 
     /// A geom as (collides, shape in its body frame); `None` for kinds without volume.
@@ -681,6 +747,15 @@ fn segment(ends: &[f32]) -> Result<(Transform, f32)> {
         trans: 0.5 * (from + to),
     };
     Ok((frame, 0.5 * along.length()))
+}
+
+/// An MJCF boolean attribute.
+fn boolean(name: &str, value: &str) -> Result<bool> {
+    match value {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => bail!("'{name}' must be true or false, got '{other}'"),
+    }
 }
 
 fn translation(t: Vec3) -> Transform {

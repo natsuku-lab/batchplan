@@ -1,5 +1,6 @@
 //! OpenUSD loading (feature `usd`): a UsdPhysics articulation becomes a [`RobotDescription`];
-//! colliders outside rigid bodies become scene shapes.
+//! colliders outside rigid bodies become scene shapes, and rigid bodies no joint names become the
+//! scene's bodies, each with the colliders it owns in its own frame.
 //!
 //! - Rigid bodies (`PhysicsRigidBodyAPI`) are links. The tree grows from the world over Revolute,
 //!   Prismatic, Spherical (a ball joint, its cone limits bounding each rotation angle) and Fixed
@@ -28,8 +29,8 @@ use openusd::usd::{Prim, PrimPredicate, SchemaBase, SchemaKind, Stage, TimeCode}
 use openusd_schemas::geom::{Imageable, Xformable};
 
 use crate::description::{
-    Curve, Geometry, JointDesc, JointType, LinkDesc, LoopClosure, Mimic, Model, RobotDescription,
-    Shape, TriMesh,
+    BodyDesc, Curve, Geometry, JointDesc, JointType, LinkDesc, LoopClosure, Mimic, Model,
+    RobotDescription, Shape, TriMesh,
 };
 use crate::mjcf::WORLD;
 use crate::robot::Transform;
@@ -639,6 +640,23 @@ pub(crate) fn load(path: &Path, variants: &[(String, String)]) -> Result<Model> 
         });
     }
 
+    // Bodies no joint names move as a caller places them, freely or kinematically; as links they
+    // stay where they are authored.
+    let named: HashSet<&str> = joints
+        .iter()
+        .chain(&closures)
+        .flat_map(|j| [&j.body0, &j.body1])
+        .filter_map(|b| b.as_deref())
+        .collect();
+    let mut free = vec![];
+    for b in bodies.iter().filter(|b| !named.contains(b.as_str())) {
+        free.push(BodyDesc {
+            name: link_name(b),
+            frame: rigid(l.body_frame(b)?),
+            shapes: vec![],
+            aligned: None,
+        });
+    }
     let mut scene = vec![];
     for c in &colliders {
         let prim = l.stage.prim(c.as_str())?;
@@ -649,12 +667,18 @@ pub(crate) fn load(path: &Path, variants: &[(String, String)]) -> Result<Model> 
         };
         let shape = l.shape(&prim, owner.as_deref())?;
         match owner {
-            Some(b) => links
-                .iter_mut()
-                .find(|link| link.name == link_name(&b))
-                .expect("every body is a link")
-                .collision
-                .push(shape),
+            Some(b) => {
+                let name = link_name(&b);
+                if let Some(body) = free.iter_mut().find(|f| f.name == name) {
+                    body.shapes.push(shape.clone());
+                }
+                links
+                    .iter_mut()
+                    .find(|link| link.name == name)
+                    .expect("every body is a link")
+                    .collision
+                    .push(shape);
+            }
             None => scene.push(shape),
         }
     }
@@ -668,6 +692,7 @@ pub(crate) fn load(path: &Path, variants: &[(String, String)]) -> Result<Model> 
             ignore: vec![],
         },
         scene,
+        bodies: free,
     })
 }
 

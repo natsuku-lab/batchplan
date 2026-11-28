@@ -707,3 +707,526 @@ fn a_joint_that_follows_is_locked_with_the_one_that_leads_it() {
         "{apart}"
     );
 }
+
+/// A scene of props among things that are not: a free box, a free cylinder turned and offset in
+/// its body, a free body whose shape is two bodies down under turned frames, props shaped by their
+/// default classes, one freed by its joint's class and one by its body's `childclass`, a mocap
+/// tray, one with nothing that collides; and a jointless table, a shelf with a turned bracket, a
+/// door on a hinge, a box with a hinged lid, a free ball riding a cart, an arm, and a floor placed
+/// in the world itself.
+const PROPS: &str = r#"<mujoco model="props">
+  <compiler angle="radian"/>
+  <default>
+    <default class="prop">
+      <geom type="box" size="0.02 0.03 0.04"/>
+      <default class="ghost"><geom contype="0" conaffinity="0"/></default>
+    </default>
+    <default class="loose"><joint type="free"/></default>
+  </default>
+  <worldbody>
+    <geom name="floor" type="plane" size="1 1 0.1"/>
+    <body name="table" pos="0.6 0 0.4" euler="0 0 0.3">
+      <geom type="box" size="0.3 0.4 0.02" pos="0 0 -0.02"/>
+      <geom type="sphere" size="0.1" contype="0" conaffinity="0"/>
+    </body>
+    <body name="box" pos="0.5 0.1 0.45" quat="0.9238795 0 0 0.3826834">
+      <freejoint/>
+      <geom type="box" size="0.02 0.03 0.04"/>
+    </body>
+    <body name="can" pos="0.4 -0.2 0.43" axisangle="0 0 1 0.7">
+      <joint type="free"/>
+      <geom type="cylinder" size="0.03 0.05" pos="0.01 0.02 0.03" axisangle="1 0 0 1.5707963"/>
+    </body>
+    <body name="stack" pos="0.3 0.3 0.5" axisangle="0 0 1 0.5">
+      <freejoint/>
+      <body name="inner" pos="0.1 0 0" axisangle="0 1 0 0.4">
+        <body name="tip" pos="0 0.05 0" axisangle="1 0 0 0.3">
+          <geom type="capsule" size="0.01 0.05" pos="0 0 0.02"/>
+        </body>
+      </body>
+    </body>
+    <body name="crate" pos="0.2 -0.4 0.45" childclass="prop">
+      <freejoint/>
+      <geom/>
+      <geom class="ghost" type="sphere" size="0.2"/>
+    </body>
+    <body name="shelf" pos="0.9 0.5 0.3" euler="0.2 0 0" childclass="prop">
+      <geom pos="0 0 0.1"/>
+      <body name="bracket" pos="0 0.1 0" euler="0 0 0.5">
+        <geom type="sphere" size="0.02" pos="0.03 0 0"/>
+      </body>
+    </body>
+    <body name="puck" pos="0.7 -0.3 0.42">
+      <joint class="loose"/>
+      <geom type="cylinder" size="0.04 0.01"/>
+    </body>
+    <body name="ball" pos="0.6 0.3 0.43" childclass="loose">
+      <joint/>
+      <geom type="sphere" size="0.03"/>
+    </body>
+    <body name="tray" pos="0.2 0.3 0.42" euler="0 0 0.2" mocap="true">
+      <geom type="box" size="0.1 0.05 0.01" pos="0 0 0.01"/>
+    </body>
+    <body name="marker" pos="0.1 0.1 0.1">
+      <freejoint/>
+      <geom type="sphere" size="0.01" contype="0" conaffinity="0"/>
+    </body>
+    <body name="door" pos="1 0 0.5">
+      <joint name="hinge" axis="0 0 1"/>
+      <geom type="box" size="0.01 0.3 0.4" pos="0 0.3 0"/>
+    </body>
+    <body name="lidded" pos="0.8 0.2 0.45">
+      <freejoint/>
+      <geom type="box" size="0.05 0.05 0.05"/>
+      <body name="lid" pos="0 0 0.05">
+        <joint name="lid_hinge" axis="1 0 0"/>
+        <geom type="box" size="0.05 0.05 0.005"/>
+      </body>
+    </body>
+    <body name="cart" pos="-0.5 0 0">
+      <geom type="box" size="0.1 0.1 0.1"/>
+      <body name="rider" pos="0 0 0.2">
+        <freejoint/>
+        <geom type="sphere" size="0.05"/>
+      </body>
+    </body>
+    <body name="arm">
+      <joint name="shoulder" axis="0 0 1"/>
+      <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.03"/>
+    </body>
+  </worldbody>
+</mujoco>"#;
+
+fn props(name: &str) -> PathBuf {
+    let path = scratch(name).join("props.xml");
+    std::fs::write(&path, PROPS).unwrap();
+    path
+}
+
+fn body<'a>(bodies: &'a [batchplan::Body], name: &str) -> &'a batchplan::Body {
+    bodies
+        .iter()
+        .find(|b| b.name == name)
+        .unwrap_or_else(|| panic!("no body '{name}'"))
+}
+
+fn names(bodies: &[batchplan::Body]) -> Vec<&str> {
+    bodies.iter().map(|b| b.name.as_str()).collect()
+}
+
+/// The one shape of a body that has one.
+fn only(body: &batchplan::Body) -> &Obstacle {
+    assert_eq!(body.shapes.len(), 1, "{}: {:?}", body.name, body.shapes);
+    &body.shapes[0]
+}
+
+fn same_turn(a: Quat, b: Quat) -> bool {
+    a.dot(b).abs() > 1.0 - 1e-6
+}
+
+/// The message of the load error `result` is, after checking it says `why` and names `path`.
+fn refused<T: std::fmt::Debug>(
+    result: batchplan::error::Result<T>,
+    path: &std::path::Path,
+    why: &str,
+) -> String {
+    match result {
+        Err(batchplan::Error::Load {
+            path: named,
+            message,
+        }) => {
+            assert_eq!(named, path);
+            assert!(message.contains(why), "{message}");
+            message
+        }
+        other => panic!("a load error, got {other:?}"),
+    }
+}
+
+/// The props are the bodies, by name and in file order, each with its frame as the file places it
+/// and its shapes exact in that frame and, placed there, in the world: a cylinder turned and offset
+/// in its body, a capsule two bodies down. The table, the shelf, the door, the lidded box, the
+/// rider on the cart, the arm and the floor are not bodies.
+#[test]
+fn a_scenes_rigid_bodies_load_by_name_with_their_shapes_in_their_frames() {
+    let bodies = World::bodies(props("bodies"), &SdfOptions::default()).unwrap();
+    assert_eq!(
+        names(&bodies),
+        [
+            "box", "can", "stack", "crate", "puck", "ball", "tray", "marker"
+        ]
+    );
+
+    let boxed = body(&bodies, "box");
+    assert!(boxed.pose.position.distance(Vec3::new(0.5, 0.1, 0.45)) < 1e-6);
+    assert!(same_turn(
+        boxed.pose.rotation,
+        Quat::from_rotation_z(std::f32::consts::FRAC_PI_4)
+    ));
+    let stack = body(&bodies, "stack");
+    assert!(same_turn(stack.pose.rotation, Quat::from_rotation_z(0.5)));
+    let tray = body(&bodies, "tray");
+    assert!(tray.pose.position.distance(Vec3::new(0.2, 0.3, 0.42)) < 1e-6);
+    assert!(same_turn(tray.pose.rotation, Quat::from_rotation_z(0.2)));
+
+    // Signed distances by hand, at points in each body's frame: (body, point, distance).
+    let (inner, tip) = (Quat::from_rotation_y(0.4), Quat::from_rotation_x(0.3));
+    let capsule = Vec3::new(0.1, 0.0, 0.0)
+        + inner * (Vec3::new(0.0, 0.05, 0.0) + tip * Vec3::new(0.0, 0.0, 0.02));
+    let turned = inner * tip;
+    let can = Vec3::new(0.01, 0.02, 0.03);
+    let cases = [
+        ("box", Vec3::new(0.05, 0.0, 0.0), 0.03),
+        ("box", Vec3::new(0.0, 0.0, 0.1), 0.06),
+        ("box", Vec3::new(0.01, 0.0, 0.0), -0.01),
+        // The cylinder's axis is the body's y, a quarter turn about x from its own z.
+        ("can", can + Vec3::new(0.0, 0.08, 0.0), 0.03),
+        ("can", can + Vec3::new(0.05, 0.0, 0.0), 0.02),
+        ("can", can + Vec3::new(0.0, 0.0, 0.04), 0.01),
+        ("can", can, -0.03),
+        ("stack", capsule + turned * Vec3::new(0.0, 0.0, 0.08), 0.02),
+        ("stack", capsule + turned * Vec3::new(0.03, 0.0, 0.0), 0.02),
+        ("stack", capsule, -0.01),
+        ("ball", Vec3::new(0.05, 0.0, 0.0), 0.02),
+        ("tray", Vec3::new(0.0, 0.0, 0.05), 0.03),
+        ("tray", Vec3::new(0.15, 0.0, 0.01), 0.05),
+    ];
+    for (name, local, wanted) in cases {
+        let b = body(&bodies, name);
+        let read = only(b).distance(local).value;
+        assert!(
+            (read - wanted).abs() < 1e-5,
+            "{name} at {local}: {read}, not {wanted}"
+        );
+        let placed = b.at(b.pose);
+        let world = b.pose.position + b.pose.rotation * local;
+        let read = placed[0].distance(world).value;
+        assert!(
+            (read - wanted).abs() < 1e-5,
+            "{name} placed, at {world}: {read}, not {wanted}"
+        );
+    }
+}
+
+/// Placed anywhere, a body's shapes keep their distances at points carried with it.
+#[test]
+fn a_body_placed_carries_every_shape_with_it() {
+    let bodies = World::bodies(props("placed"), &SdfOptions::default()).unwrap();
+    let can = body(&bodies, "can");
+    assert!(
+        only(can).pose().position.length() > 0.01,
+        "the cylinder sits off its body's origin"
+    );
+    let moved = Pose::new(
+        Vec3::new(-0.2, 0.7, 1.1),
+        Quat::from_axis_angle(Vec3::new(1.0, 2.0, 3.0).normalize(), 1.3),
+    );
+    let mut checked = 0;
+    for b in &bodies {
+        let placed = b.at(moved);
+        assert_eq!(placed.len(), b.shapes.len());
+        for (shape, there) in b.shapes.iter().zip(&placed) {
+            for k in 0..27 {
+                let step = |i: i32| (i - 1) as f32 * 0.04;
+                let local =
+                    shape.pose().position + Vec3::new(step(k % 3), step(k / 3 % 3), step(k / 9));
+                let (here, carried) = (
+                    shape.distance(local).value,
+                    there
+                        .distance(moved.position + moved.rotation * local)
+                        .value,
+                );
+                assert!(
+                    (here - carried).abs() < 1e-5,
+                    "{}: {here} at {local}, {carried} carried",
+                    b.name
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked >= 27 * 7, "{checked} points");
+}
+
+/// What a file fixes in place is `World::load`'s, what moves is `World::bodies`', and together
+/// they hold each thing once: a floor, a jointless table, a free mug and a mocap hand.
+#[test]
+fn a_scene_is_its_fixed_world_and_its_bodies_each_thing_once() {
+    let path = scratch("split").join("scene.xml");
+    std::fs::write(
+        &path,
+        r#"<mujoco><worldbody>
+      <geom name="floor" type="plane" size="1 1 0.1"/>
+      <body name="table" pos="0.5 0 0.2"><geom type="box" size="0.3 0.3 0.2"/></body>
+      <body name="mug" pos="0.5 0 0.45"><freejoint/><geom type="cylinder" size="0.04 0.05"/></body>
+      <body name="hand" pos="0 0.5 0.5" mocap="true"><geom type="sphere" size="0.05"/></body>
+    </worldbody></mujoco>"#,
+    )
+    .unwrap();
+    let fixed = World::load(&path, &SdfOptions::default()).unwrap();
+    let bodies = World::bodies(&path, &SdfOptions::default()).unwrap();
+    assert_eq!(names(&bodies), ["mug", "hand"]);
+    let mut all = fixed.obstacles;
+    for b in &bodies {
+        all.extend(b.at(b.pose));
+    }
+    assert_eq!(all.len(), 4, "{all:?}");
+    // A point inside each thing and nothing else: exactly one obstacle holds it.
+    let inside = [
+        ("floor", Vec3::new(2.0, 2.0, -0.02)),
+        ("table", Vec3::new(0.5, 0.0, 0.1)),
+        ("mug", Vec3::new(0.5, 0.0, 0.45)),
+        ("hand", Vec3::new(0.0, 0.5, 0.5)),
+    ];
+    for (thing, p) in inside {
+        let holding = all.iter().filter(|o| o.distance(p).value < 0.0).count();
+        assert_eq!(holding, 1, "{thing} is held by {holding} obstacles");
+    }
+}
+
+/// A free body whose frame MuJoCo moves to its inertial frame is refused, by either spelling and
+/// either joint, naming the body; a `<freejoint align="false"/>` keeps its frame, and so does a
+/// free body with children, which MuJoCo does not align. Fixed things are not aligned: the world
+/// and the robot load.
+#[test]
+fn bodies_whose_frames_move_to_their_inertia_are_refused() {
+    let dir = scratch("align");
+    let scene = |name: &str, compiler: &str, joint: &str, child: &str| {
+        let path = dir.join(format!("{name}.xml"));
+        let text = format!(
+            r#"<mujoco>{compiler}<worldbody>
+              <body name="can" pos="0.4 0 0.4">{joint}
+                <geom type="cylinder" size="0.03 0.05" pos="0.02 0 0"/>{child}
+              </body>
+            </worldbody></mujoco>"#
+        );
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+    let global = r#"<compiler alignfree="true"/>"#;
+    let refusals = [
+        (scene("global", global, "<freejoint/>", ""), "alignfree"),
+        (
+            scene("joint", global, r#"<joint type="free"/>"#, ""),
+            "alignfree",
+        ),
+        (
+            scene("own", "", r#"<freejoint align="true"/>"#, ""),
+            "align=\"true\"",
+        ),
+    ];
+    let limits = ["x", "y", "z"].map(|axis| {
+        let limit = JointLimits {
+            position: Some([-1.0, 1.0]),
+            ..Default::default()
+        };
+        (format!("can_joint0_{axis}"), limit)
+    });
+    let free_robot = RobotOptions {
+        joint_limits: limits.into_iter().collect(),
+        ..no_spheres()
+    };
+    for (path, by) in &refusals {
+        let message = refused(World::bodies(path, &SdfOptions::default()), path, by);
+        assert!(message.contains("'can'"), "{message}");
+        assert_eq!(
+            World::load(path, &SdfOptions::default())
+                .unwrap()
+                .obstacles
+                .len(),
+            0
+        );
+        Robot::load(path, &free_robot).unwrap();
+    }
+    let child = r#"<body name="cap" pos="0 0 0.06"><geom type="sphere" size="0.01"/></body>"#;
+    let kept = [
+        scene("off", global, r#"<freejoint align="false"/>"#, ""),
+        scene("parent", global, "<freejoint/>", child),
+        scene("unset", "", "<freejoint/>", ""),
+    ];
+    for path in &kept {
+        let bodies = World::bodies(path, &SdfOptions::default()).unwrap();
+        assert!(
+            body(&bodies, "can")
+                .pose
+                .position
+                .distance(Vec3::new(0.4, 0.0, 0.4))
+                < 1e-6
+        );
+    }
+}
+
+/// Two unit cubes 2 units apart along x, in one mesh.
+fn two_cubes() -> String {
+    use std::fmt::Write;
+
+    let mut obj = String::new();
+    for x in [-1.5f32, 1.5] {
+        for i in 0..8 {
+            let corner = |bit: u32, at: f32| if i & bit != 0 { at + 0.5 } else { at - 0.5 };
+            let (cx, cy, cz) = (corner(4, x), corner(2, 0.0), corner(1, 0.0));
+            writeln!(obj, "v {cx} {cy} {cz}").expect("a String takes every write");
+        }
+    }
+    let faces = [
+        [1, 3, 4],
+        [1, 4, 2],
+        [5, 6, 8],
+        [5, 8, 7],
+        [1, 2, 6],
+        [1, 6, 5],
+        [3, 7, 8],
+        [3, 8, 4],
+        [1, 5, 7],
+        [1, 7, 3],
+        [2, 4, 8],
+        [2, 8, 6],
+    ];
+    for base in [0, 8] {
+        for [a, b, c] in faces {
+            let (a, b, c) = (a + base, b + base, c + base);
+            writeln!(obj, "f {a} {b} {c}").expect("a String takes every write");
+        }
+    }
+    obj
+}
+
+/// A mesh prop is a distance grid of the mesh's convex hull, laid out as the options ask: the gap
+/// between its two cubes reads solid.
+#[test]
+fn a_mesh_body_is_a_grid_of_its_hull() {
+    let dir = scratch("mesh-body");
+    std::fs::write(dir.join("cubes.obj"), two_cubes()).unwrap();
+    let path = dir.join("scene.xml");
+    std::fs::write(
+        &path,
+        r#"<mujoco>
+      <asset><mesh name="cubes" file="cubes.obj" scale="0.02 0.02 0.02"/></asset>
+      <worldbody>
+        <body name="part" pos="0.5 0 0.3">
+          <freejoint/>
+          <geom type="mesh" mesh="cubes" pos="0 0.1 0"/>
+        </body>
+      </worldbody>
+    </mujoco>"#,
+    )
+    .unwrap();
+    let grids = SdfOptions {
+        voxel: 0.004,
+        padding: 0.06,
+    };
+    let bodies = World::bodies(&path, &grids).unwrap();
+    let part = only(body(&bodies, "part"));
+    let Obstacle::Sdf { grid, center, .. } = part else {
+        panic!("a grid, got {part:?}");
+    };
+    assert_eq!(grid.voxel(), grids.voxel);
+    assert!(center.distance(Vec3::new(0.0, 0.1, 0.0)) < 1e-6, "{center}");
+    // The cubes span x in [-0.04, -0.02] and [0.02, 0.04]: the hull fills the gap between them.
+    let middle = part.distance(Vec3::new(0.0, 0.1, 0.0)).value;
+    assert!(middle < -0.005, "the gap reads {middle}");
+    let above = part.distance(Vec3::new(0.03, 0.1, 0.06)).value;
+    assert!(
+        (0.044..=0.05 + 1e-4).contains(&above),
+        "5 cm above reads {above}"
+    );
+}
+
+/// A body's geoms take their default classes as `World::load`'s do, from the body's `childclass`
+/// and their own `class`, and geoms that collide with nothing are left out; a joint's class, or
+/// its body's `childclass`, may make it free.
+#[test]
+fn bodies_take_their_classes_and_leave_out_what_never_collides() {
+    let path = props("classes");
+    let bodies = World::bodies(&path, &SdfOptions::default()).unwrap();
+    let crate_box = only(body(&bodies, "crate"));
+    let world = World::load(&path, &SdfOptions::default()).unwrap();
+    for shape in [crate_box, &world.obstacles[2]] {
+        let Obstacle::Cuboid { half_extents, .. } = shape else {
+            panic!("the class's box, got {shape:?}");
+        };
+        assert!(half_extents.distance(Vec3::new(0.02, 0.03, 0.04)) < 1e-7);
+    }
+    let puck = only(body(&bodies, "puck"));
+    assert!(matches!(puck, Obstacle::Cylinder { radius, .. } if *radius == 0.04));
+    let ball = only(body(&bodies, "ball"));
+    assert!(matches!(ball, Obstacle::Sphere { radius, .. } if *radius == 0.03));
+    let marker = body(&bodies, "marker");
+    assert!(marker.shapes.is_empty(), "{:?}", marker.shapes);
+    assert!(marker.at(Pose::IDENTITY).is_empty());
+}
+
+/// `World::load` reads what the file fixes in place: the floor and the colliding geoms of the
+/// bodies without joints but the mocap tray, the table's and the shelf's with its turned bracket,
+/// in the world. The cart is no such body: what rides it is free.
+#[test]
+fn a_scene_with_bodies_loads_its_fixed_world() {
+    let world = World::load(props("fixed"), &SdfOptions::default()).unwrap();
+    assert_eq!(world.obstacles.len(), 4, "{:?}", world.obstacles);
+    let reads = |k: usize, p: Vec3| world.obstacles[k].distance(p).value;
+    assert!(reads(0, Vec3::new(0.3, 0.2, 0.0)).abs() < 1e-6, "the floor");
+    assert!(
+        (reads(1, Vec3::new(0.6, 0.0, 0.45)) - 0.05).abs() < 1e-6,
+        "the table"
+    );
+    // The shelf's box is 0.1 up its body's z, which is turned 0.2 about x.
+    let shelf = Quat::from_rotation_x(0.2);
+    let (origin, up) = (Vec3::new(0.9, 0.5, 0.3), shelf * Vec3::Z);
+    assert!(
+        (reads(2, origin + up * 0.2) - 0.06).abs() < 1e-6,
+        "the shelf"
+    );
+    // The bracket's ball, 3 cm along its body's x, turned 0.5 about z in the shelf's frame.
+    let bracket = origin
+        + shelf
+            * (Vec3::new(0.0, 0.1, 0.0) + Quat::from_rotation_z(0.5) * Vec3::new(0.03, 0.0, 0.0));
+    assert!(
+        (reads(3, bracket + up * 0.05) - 0.03).abs() < 1e-6,
+        "the bracket"
+    );
+}
+
+/// A mocap body without a name stays in the fixed world, which has its geometry, since nothing
+/// could place it; a free one fails the load, as it fails `World::load`. A scene in OpenUSD that
+/// cannot be read fails as `World::load` fails it, with or without the `usd` feature.
+#[test]
+fn unnamed_bodies_and_usd_scenes_are_not_bodies() {
+    let dir = scratch("unnamed");
+    let path = dir.join("scene.xml");
+    std::fs::write(
+        &path,
+        r#"<mujoco>
+      <worldbody>
+        <body pos="0.5 0 0.1" mocap="true"><geom type="sphere" size="0.05"/></body>
+        <body name="ball" pos="0.3 0 0.1"><freejoint/><geom type="sphere" size="0.05"/></body>
+      </worldbody>
+    </mujoco>"#,
+    )
+    .unwrap();
+    let bodies = World::bodies(&path, &SdfOptions::default()).unwrap();
+    assert_eq!(names(&bodies), ["ball"]);
+    let world = World::load(&path, &SdfOptions::default()).unwrap();
+    assert_eq!(world.obstacles.len(), 1, "the unnamed mocap ball");
+
+    let free = dir.join("free.xml");
+    std::fs::write(
+        &free,
+        r#"<mujoco><worldbody>
+      <body pos="0.3 0 0.1"><freejoint/><geom type="sphere" size="0.05"/></body>
+    </worldbody></mujoco>"#,
+    )
+    .unwrap();
+    refused(
+        World::bodies(&free, &SdfOptions::default()),
+        &free,
+        "need names",
+    );
+    refused(
+        World::load(&free, &SdfOptions::default()),
+        &free,
+        "need names",
+    );
+    let usd = dir.join("scene.usda");
+    let why = refused(World::load(&usd, &SdfOptions::default()), &usd, "");
+    refused(World::bodies(&usd, &SdfOptions::default()), &usd, &why);
+}

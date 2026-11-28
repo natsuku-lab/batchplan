@@ -27,6 +27,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<world::Touch>()?;
     m.add_class::<world::SdfOptions>()?;
     m.add_class::<world::World>()?;
+    m.add_class::<world::Body>()?;
     m.add_class::<robot::JointLimits>()?;
     m.add_class::<robot::SphereOptions>()?;
     m.add_class::<robot::CollisionModel>()?;

@@ -52,6 +52,45 @@ Link names are resolved when the worlds are uploaded, against the device's robot
 
 `World::load(path, &SdfOptions)` reads the static geometry of an MJCF or OpenUSD scene as obstacles. Planes become slabs and ellipsoids their bounding boxes. Meshes become distance grids of their convex hulls where the format collides them that way: MJCF always (as MuJoCo does), USD when `physics:approximation` is `convexHull`. Other USD approximations use the exact mesh.
 
+### Bodies that move
+
+`World::load` reads what a scene file fixes in place. What moves, `World::bodies(path, &SdfOptions)` reads: the bodies a simulator moves, by name, each with its collision shapes in its own frame. `body.at(pose)` places them with the body's frame at `pose`, as the simulator has it now: MuJoCo's `data.xpos` and `data.xquat` for the body, whose quaternion puts its scalar first (reorder it for glam; in Python, pass `scalar_first=True` to `Pose`). Together the two hold every colliding shape of the file but the robot's, each once.
+
+- In MJCF, a body is a named body directly in the world body whose subtree has no joint but a free joint of its own (`<freejoint>`, or `type="free"`, from its class or its body's `childclass` too), or none on a mocap body (`mocap="true"`). `body.pose` is its frame where the file places it.
+- Its shapes are the colliding geoms of its whole subtree, nested bodies included, read as `World::load` reads them: primitives exact, meshes as distance grids of their convex hulls laid out by the options.
+- A body with any other joint in its subtree (a door, a lidded box, a robot) is not one. Jointless bodies that are not mocap bodies, and geoms placed in the world body itself, are `World::load`'s. An unnamed mocap body stays in `World::load`'s world, since nothing could place it; an unnamed free body fails the load, as it fails `World::load`. A body whose geoms collide with nothing is returned with no shapes.
+- MuJoCo moves the frame of a free body without children to its inertial frame where `<compiler alignfree="true"/>` or `<freejoint align="true"/>` says so, and its shapes, placed by the frame it reports, would be misplaced: `World::bodies` refuses such a body by name. Set the attribute false, for all bodies or on that body's `<freejoint>`.
+- In OpenUSD (feature `usd`), a body is a rigid body (`PhysicsRigidBodyAPI`) that no joint names as `physics:body0` or `physics:body1`, free or kinematic, with the colliders it owns; `World::load` reads the colliders outside rigid bodies, so the split holds there too. `Robot::load` keeps such a body as a link fixed where it is authored.
+
+`scripts/validate_bodies.py` checks all of this against MuJoCo itself, on its own scenes or yours.
+
+```rust,no_run
+use batchplan::glam::{Quat, Vec3};
+use batchplan::{Error, Pose, SdfOptions, World};
+
+/// Where the simulator has a body now: MuJoCo's `data.xpos` and `data.xquat` for the body.
+fn simulator(name: &str) -> ([f64; 3], [f64; 4]) {
+    let _ = name;
+    ([0.0; 3], [1.0, 0.0, 0.0, 0.0])
+}
+
+fn main() -> Result<(), Error> {
+    let grids = SdfOptions::default();
+    let fixed = World::load("scene.xml", &grids)?;
+    let bodies = World::bodies("scene.xml", &grids)?;
+    // At every step: the fixed obstacles, and every body where the simulator has it now.
+    let mut world = fixed.clone();
+    for body in &bodies {
+        let (p, q) = simulator(&body.name);
+        let position = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32);
+        // MuJoCo puts the quaternion's scalar first, glam last.
+        let rotation = Quat::from_xyzw(q[1] as f32, q[2] as f32, q[3] as f32, q[0] as f32);
+        world.obstacles.extend(body.at(Pose::new(position, rotation)));
+    }
+    Ok(())
+}
+```
+
 ## Distance grids
 
 An `SdfGrid` holds signed distances on a regular grid, stored as half floats and interpolated trilinearly on both devices. Worlds can share a grid through its `Arc`, and devices and exporters then store it once. `SdfOptions` lays grids out (1 cm voxels and 15 cm padding by default).
