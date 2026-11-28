@@ -499,19 +499,9 @@ fn servo_stalls_short_of_a_target_out_of_reach_and_stays_stalled() {
 /// turns it the way asked.
 #[test]
 fn servo_stalls_where_only_a_joint_at_its_range_end_could_turn_the_hand() {
-    // The Panda with every joint locked but the last, the wrist's roll.
-    let mut options = common::panda_options();
-    let default_q = options.default_q.take().unwrap();
-    for (j, q) in default_q[..6].iter().enumerate() {
-        options
-            .lock_joints
-            .insert(format!("panda_joint{}", j + 1), *q);
-    }
-    let robot = Robot::load(common::asset("franka/franka_panda.urdf"), &options).unwrap();
-    assert_eq!(robot.dof(), 1);
+    let (robot, start) = panda_moving_only(&["panda_joint7"]);
     let device = Device::cpu(&robot).unwrap();
     let worlds = device.upload(&[World::default()]).unwrap();
-    let start = vec![default_q[6]];
     let hand = robot.ee_pose(&start, 0);
     // Three radians about the hand's own axis: past the end of the joint's range.
     let target = Pose::new(hand.position, hand.rotation * Quat::from_rotation_z(3.0));
@@ -581,6 +571,203 @@ fn servo_from_rest_toward_a_reachable_target_is_not_stalled() {
             state = step.state;
         }
     }
+}
+
+/// The Panda with every joint locked where its default configuration has it, the fingers open,
+/// but `free`, and where those start.
+fn panda_moving_only(free: &[&str]) -> (Robot, Vec<f32>) {
+    let mut options = common::panda_options();
+    let default_q = options.default_q.take().unwrap();
+    let arm = default_q.iter().enumerate();
+    options
+        .lock_joints
+        .extend(arm.map(|(j, q)| (format!("panda_joint{}", j + 1), *q)));
+    let mut start = vec![];
+    for name in free {
+        let q = options
+            .lock_joints
+            .remove(*name)
+            .expect("a joint of the Panda");
+        start.push(q);
+    }
+    let robot = Robot::load(common::asset("franka/franka_panda.urdf"), &options).unwrap();
+    assert_eq!(robot.dof(), free.len());
+    (robot, start)
+}
+
+/// Turned back while it decelerates into the end of its range, at every step of that: a joint
+/// braked for the end it moves toward, and asked away from it, is free, so never stalled.
+#[test]
+fn servo_turned_back_while_braking_into_a_range_end_is_not_stalled() {
+    let (robot, start) = panda_moving_only(&["panda_joint7"]);
+    let device = Device::cpu(&robot).unwrap();
+    let worlds = device.upload(&[World::default()]).unwrap();
+    let hand = robot.ee_pose(&start, 0);
+    let ahead = Pose::new(hand.position, hand.rotation * Quat::from_rotation_z(3.0));
+    let back = Pose::new(hand.position, hand.rotation * Quat::from_rotation_z(-0.5));
+    let o = ServoOptions::default();
+    let mut states = vec![JointState {
+        position: start,
+        ..JointState::new(1)
+    }];
+    for _ in 0..470 {
+        let last = states.last().unwrap();
+        states.push(
+            batchplan::servo(&device, &worlds, 0, last, ahead, &o)
+                .unwrap()
+                .state,
+        );
+    }
+    // Asked on at its speed cap, it slows only where it brakes for the end of its range.
+    let upper = robot.upper()[0];
+    let switches: Vec<usize> = (1..states.len())
+        .filter(|&k| {
+            let (was, is) = (&states[k - 1], &states[k]);
+            is.velocity[0] > 0.0
+                && is.velocity[0] < was.velocity[0]
+                && upper - is.position[0] < 0.05
+        })
+        .collect();
+    assert!(switches.len() >= 8, "it brakes into its end: {switches:?}");
+    for k in switches {
+        let mut state = states[k].clone();
+        let mut statuses = vec![];
+        for _ in 0..3000 {
+            let step = batchplan::servo(&device, &worlds, 0, &state, back, &o).unwrap();
+            state = step.state;
+            statuses.push(step.status);
+            if statuses.last() == Some(&ServoStatus::Arrived) {
+                break;
+            }
+        }
+        assert_eq!(
+            statuses.last(),
+            Some(&ServoStatus::Arrived),
+            "turned back at {k}"
+        );
+        assert!(
+            !statuses.contains(&ServoStatus::Stalled),
+            "turned back at {k}: {statuses:?}"
+        );
+    }
+}
+
+/// Without damping, the solve's task-space identity does not hold where the hand's Jacobian is
+/// singular: what the joints give the hand is measured from the Jacobian instead. A finger alone
+/// cannot move the hand toward a target ahead of it, nor the wrist's roll alone one above it.
+#[test]
+fn servo_without_damping_stalls_where_the_joints_cannot_move_the_hand() {
+    let undamped = ServoOptions {
+        damping: 0.0,
+        ..Default::default()
+    };
+    for (joint, toward) in [
+        ("panda_finger_joint1", Vec3::new(0.05, 0.0, 0.0)),
+        ("panda_joint7", Vec3::new(0.0, 0.0, 0.1)),
+    ] {
+        let (robot, start) = panda_moving_only(&[joint]);
+        let device = Device::cpu(&robot).unwrap();
+        let worlds = device.upload(&[World::default()]).unwrap();
+        let hand = robot.ee_pose(&start, 0);
+        let target = Pose::new(hand.position + toward, hand.rotation);
+        let mut state = JointState {
+            position: start,
+            ..JointState::new(1)
+        };
+        for k in 0..200 {
+            let step = batchplan::servo(&device, &worlds, 0, &state, target, &undamped).unwrap();
+            assert_eq!(step.status, ServoStatus::Stalled, "{joint}, step {k}");
+            state = step.state;
+        }
+    }
+}
+
+/// From random configurations of the Panda with two of its links a little apart, the first that
+/// slows for a ball ahead of the hand while those links are within `slow_within` of each other:
+/// its steps that slow list the ball, not the robot's own links, which only halt a step.
+#[test]
+fn a_step_slowed_for_an_obstacle_lists_it_and_not_the_robots_own_links() {
+    let robot = common::panda().unwrap();
+    let device = Device::cpu(&robot).unwrap();
+    let free = device.upload(&[World::default()]).unwrap();
+    let o = ServoOptions::default();
+    let mut rng = Rng::new(11);
+    let own = |c: &Contact| matches!(c, Contact::SelfCollision { .. });
+    for _ in 0..4000 {
+        let q: Vec<f32> = (0..robot.dof())
+            .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
+            .collect();
+        let near = device
+            .contacts(&free, &[0], &q, o.slow_within)
+            .unwrap()
+            .remove(0);
+        let apart = |c: &Contact| own(c) && c.distance() > 0.004;
+        if near.is_empty() || !near.iter().all(apart) {
+            continue;
+        }
+        let hand = robot.ee_pose(&q, 0);
+        let ahead = hand.rotation * Vec3::Z;
+        let ball = Obstacle::sphere(hand.position + ahead * 0.12, 0.02);
+        let target = Pose::new(hand.position + ahead * 0.42, hand.rotation);
+        let worlds = device.upload(&[World::new(vec![ball])]).unwrap();
+        if !clear(&device, &worlds, &q) {
+            continue;
+        }
+        let mut state = JointState {
+            position: q,
+            ..JointState::new(robot.dof())
+        };
+        let mut exercised = false;
+        let mut slowing = vec![];
+        for _ in 0..300 {
+            let step = batchplan::servo(&device, &worlds, 0, &state, target, &o).unwrap();
+            if matches!(step.status, ServoStatus::Slowing { .. }) {
+                let at = device
+                    .contacts(&worlds, &[0], &state.position, o.slow_within)
+                    .unwrap();
+                exercised |= at[0].iter().any(own);
+                slowing.push(step.contacts.clone());
+            }
+            state = step.state;
+        }
+        if !exercised {
+            continue;
+        }
+        for contacts in &slowing {
+            let ball_first = matches!(contacts.first(), Some(Contact::World { obstacle: 0, .. }));
+            assert!(ball_first && !contacts.iter().any(own), "{contacts:?}");
+        }
+        return;
+    }
+    panic!("no configuration slows for the ball with its own links near");
+}
+
+/// A hand sent down to its own shoulder halts at contact with it, and lists what it touches, its
+/// own links first.
+#[test]
+fn a_step_halted_by_the_robots_own_links_lists_them() {
+    let robot = common::panda().unwrap();
+    let device = Device::cpu(&robot).unwrap();
+    let worlds = device.upload(&[World::default()]).unwrap();
+    let start = robot.default_q().to_vec();
+    let hand = robot.ee_pose(&start, 0);
+    let shoulder = robot.link_pose(&start, "panda_link1").unwrap().position;
+    let target = Pose::new(shoulder, hand.rotation);
+    let o = ServoOptions::default();
+    let mut state = JointState {
+        position: start,
+        ..JointState::new(robot.dof())
+    };
+    for _ in 0..3000 {
+        let step = batchplan::servo(&device, &worlds, 0, &state, target, &o).unwrap();
+        if matches!(step.status, ServoStatus::Halted { .. }) {
+            let own = matches!(step.contacts.first(), Some(Contact::SelfCollision { distance, .. }) if *distance <= 0.0);
+            assert!(own, "{:?}", step.contacts);
+            return;
+        }
+        state = step.state;
+    }
+    panic!("the hand never reaches its own shoulder");
 }
 
 /// Servo steps with `o` from `start` toward `target` until it arrives, at most `steps`: their

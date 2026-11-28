@@ -780,6 +780,9 @@ fn rot_log(r: Mat3) -> (Vec3, f32) {
     ((r.col(k) + Vec3::AXES[k]).normalize() * theta, theta)
 }
 
+/// The least a pivot of [`chol6`] and [`chol`] is taken to be, so a singular system still solves.
+const PIVOT_FLOOR: f32 = 1e-12;
+
 /// In-place Cholesky factorization of a 6x6 SPD matrix (row-major, lower triangle used).
 #[inline]
 fn chol6(a: &mut [f32; 36]) {
@@ -790,7 +793,7 @@ fn chol6(a: &mut [f32; 36]) {
                 s -= a[i * 6 + k] * a[j * 6 + k];
             }
             a[i * 6 + j] = if i == j {
-                s.max(1e-12).sqrt()
+                s.max(PIVOT_FLOOR).sqrt()
             } else {
                 s / a[j * 6 + j]
             };
@@ -827,7 +830,7 @@ fn chol(a: &mut [f32], m: usize) {
                 s -= a[i * m + k] * a[j * m + k];
             }
             a[i * m + j] = if i == j {
-                s.max(1e-12).sqrt()
+                s.max(PIVOT_FLOOR).sqrt()
             } else {
                 s / a[j * m + j]
             };
@@ -1185,8 +1188,11 @@ impl Reach {
 
     /// Joint velocities that move hand `hand` at `twist` (m/s, then rad/s) from `q`, by damped
     /// least squares as `reach` steps: `J^T y`, with `y = (J J^T + damping^2 I)^-1 twist` solved in
-    /// the task space, rows unweighted. Returns them and `y`, from which the twist they give the
-    /// hand, `J J^T y`, is `twist - damping^2 y` without a product with `J`.
+    /// the task space, rows unweighted. Returns them, `y`, from which the twist they give the
+    /// hand, `J J^T y`, is `twist - damping^2 y` without a product with `J`, and how far that
+    /// identity holds in `f32`: the factor's least pivot over its largest, zero where a pivot was
+    /// floored, as without damping where `J J^T` is singular. Its rounding is about
+    /// `f32::EPSILON` over this.
     pub(crate) fn velocity(
         &mut self,
         robot: &Robot,
@@ -1194,7 +1200,7 @@ impl Reach {
         q: &[f32],
         twist: [f32; 6],
         damping: f32,
-    ) -> (&[f32], [f32; 6]) {
+    ) -> (&[f32], [f32; 6], f32) {
         let o = IkOptions {
             damping,
             rotation_weight: 1.0,
@@ -1206,7 +1212,15 @@ impl Reach {
         self.dq.fill(0.0);
         let y = chol6_solve(&a, twist);
         add_jt(&self.jac, &y, &mut self.dq);
-        (&self.dq, y)
+        let pivots = [0, 1, 2, 3, 4, 5].map(|i| a[i * 7] * a[i * 7]);
+        let largest = pivots.iter().copied().fold(0.0, f32::max);
+        let pivot = pivots.iter().copied().fold(f32::INFINITY, f32::min);
+        let conditioning = if pivot <= PIVOT_FLOOR {
+            0.0
+        } else {
+            pivot / largest
+        };
+        (&self.dq, y, conditioning)
     }
 
     /// The hand's Jacobian [`Reach::velocity`] last built: 6 rows, the linear velocity's then the

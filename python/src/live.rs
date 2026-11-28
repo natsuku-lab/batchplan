@@ -347,7 +347,11 @@ value_class! {
         /// Clearance where it would come to rest at which it brakes to rest instead (meters):
         /// 2 mm.
         halt_within: f32,
-        /// Damping of the least-squares solve near singularities: 0.05.
+        /// Damping of the least-squares solve near singularities: 0.05. Along a direction the arm
+        /// moves the hand in weakly, with singular value `s`, the solve gives the hand
+        /// `s² / (s² + damping²)` of the motion asked, so more damping reads steps near a singular
+        /// pose as `ServoStatus.Stalled` sooner, with the hand still creeping on. Little or none
+        /// makes the solve, and with it the status, erratic near a singular pose.
         damping: f32,
     }
     methods {
@@ -429,8 +433,9 @@ pub(crate) struct ServoStep {
     /// What it slows or halts for, nearest first, as `Device.contacts` lists it: what the robot
     /// comes within `slow_within` of at the configuration that comes nearest on the braking path
     /// that decided it, from the state it would command at full speed; at a graze, within 0.1 mm
-    /// more, as a GPU device's clearances and its CPU threads' may differ. Empty for a step that
-    /// does neither.
+    /// more, as a GPU device's clearances and its CPU threads' may differ. Pairs of the robot's
+    /// own links only where they halted it, at contact; otherwise only the world's obstacles.
+    /// Empty for a step that does neither.
     contacts: Py<PyAny>,
 }
 
