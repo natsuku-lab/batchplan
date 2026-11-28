@@ -1217,7 +1217,8 @@ fn traj_sample_grad<const REGION: bool>(
 
 /// Gradient of the trajectory cost w.r.t. free control point `t`: the collision gradients of the
 /// samples it shapes, each weighted by its basis value there, plus smoothness on the control
-/// points. Must match `traj_grad` in kernels.wgsl.
+/// points. A free point has three pinned ones on either side, so `t - 2` and `t + 2` are points of
+/// the path and `t - i` a span of it for each `i < 4`. Must match `traj_grad` in kernels.wgsl.
 fn traj_grad(
     cp: &[f32],
     sample_grad: &[f32],
@@ -1226,15 +1227,11 @@ fn traj_grad(
     o: &PlanOptions,
     out: &mut [f32],
 ) {
-    let t_count = cp.len() / n;
-    let (spans, k) = (t_count - 3, o.samples_per_span);
+    let k = o.samples_per_span;
     let q = |i: usize, j: usize| cp[i * n + j];
     out.fill(0.0);
     // Control point t is point i of span t - i.
     for i in 0..4 {
-        if t < i || t - i >= spans {
-            continue;
-        }
         for s in 0..k {
             let w = spline::basis(spline::sample_u(s, k))[i];
             let g = &sample_grad[((t - i) * k + s) * n..((t - i) * k + s + 1) * n];
@@ -1247,12 +1244,8 @@ fn traj_grad(
         let (qm, q0, qp) = (q(t - 1, j), q(t, j), q(t + 1, j));
         let mut g = 2.0 * o.velocity_weight * (2.0 * q0 - qm - qp);
         g += 2.0 * o.acceleration_weight * -2.0 * (qp - 2.0 * q0 + qm);
-        if t >= 2 {
-            g += 2.0 * o.acceleration_weight * (q0 - 2.0 * qm + q(t - 2, j));
-        }
-        if t + 2 < t_count {
-            g += 2.0 * o.acceleration_weight * (q(t + 2, j) - 2.0 * qp + q0);
-        }
+        g += 2.0 * o.acceleration_weight * (q0 - 2.0 * qm + q(t - 2, j));
+        g += 2.0 * o.acceleration_weight * (q(t + 2, j) - 2.0 * qp + q0);
         out[j] += g;
     }
 }
