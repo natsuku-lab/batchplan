@@ -48,7 +48,7 @@ pub struct SphereOptions {
     /// [`RobotOptions::sphere_tolerances`](crate::RobotOptions::sphere_tolerances) names take what
     /// their tolerances need first, and the rest share what is left: a budget that cannot hold the
     /// named links with one sphere for each other link is a load error that says how many spheres
-    /// they take.
+    /// they take, the budget at which the robot fits as asked, and the least that loads at all.
     pub budget: usize,
     /// How far spheres may reach beyond the geometry (meters) before the fit spends more of the
     /// budget: every link's but those
@@ -878,6 +878,9 @@ pub(crate) struct Shortfall {
     pub(crate) taken: Vec<usize>,
     /// The links with geometry not kept, each of which takes a sphere at least.
     pub(crate) others: usize,
+    /// The spheres those links take at their tolerance unscaled: with the kept links', the budget
+    /// at which the robot fits as asked.
+    pub(crate) others_as_asked: usize,
 }
 
 /// Spheres for each link's meshes (in the link frame), at most `o.budget` in total. A link's
@@ -979,7 +982,19 @@ pub(crate) fn fit(
             let others = others.count();
             let named: usize = taken.iter().sum();
             if named + others > o.budget {
-                return Err(Shortfall { taken, others });
+                // What the links not named take unscaled, counted only where the fit is refused.
+                let links = fits.iter_mut().zip(tolerances).zip(kept);
+                let others_as_asked = links
+                    .map(|((f, &tolerance), &kept)| match f {
+                        Some(f) if !kept => f.refined_cover(tolerance, BOUND_GROWTH).len(),
+                        _ => 0,
+                    })
+                    .sum();
+                return Err(Shortfall {
+                    taken,
+                    others,
+                    others_as_asked,
+                });
             }
             left -= named;
         }

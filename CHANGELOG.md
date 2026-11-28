@@ -31,7 +31,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   short. Before, every tolerance was scaled up by the same factor, so a tight one was not met and
   cost every other link overhang. Robots loaded with `sphere_tolerances` fit differently, and a
   budget that cannot hold the named links, with one sphere for each other link, is now a load
-  error that says how many spheres they take, which take the most and the budget that would do.
+  error that says how many spheres they take, which take the most, the budget at which the robot
+  fits as asked and the least that loads at all.
   To give a hand the budget first, name its links. Robots loaded without `sphere_tolerances` fit
   as before, sphere for sphere. `LinkQualification::tolerance` reports what each link's spheres
   were fitted to.

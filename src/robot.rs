@@ -344,10 +344,14 @@ pub struct RobotOptions {
     /// A tolerance named here is kept: these links take the spheres their tolerances need first,
     /// and the links not named share what the budget leaves, at `spheres.tolerance` scaled up by
     /// one factor where it is short, so a tighter named link costs the others overhang. To give a
-    /// hand the budget first, name its links. A budget that cannot hold the named links, with one
-    /// sphere for each other link with geometry, is an `Error::Load` that says how many spheres
-    /// they take and which take the most: raise the budget, or name fewer links. Naming every
-    /// link asks for all of them. [`LinkQualification::tolerance`] reports what each link got.
+    /// hand the budget first, name its links. A kept tolerance bounds a link's overhang at up to
+    /// twice it, and halving one about doubles the spheres the link takes: name the links that
+    /// need it, at the loosest tolerance the task allows. A budget that cannot hold the named
+    /// links, with one sphere for each other link with geometry, is an `Error::Load` that says how
+    /// many spheres they take and which take the most, the budget at which the robot fits as
+    /// asked (every other link at `spheres.tolerance`), and the least budget that loads at all,
+    /// with one sphere for each other link. Naming every link asks for all of them.
+    /// [`LinkQualification::tolerance`] reports what each link got.
     pub sphere_tolerances: HashMap<String, f32>,
     /// A MoveIt SRDF's text, whose disabled collision pairs are added to the collision model's.
     pub srdf: Option<String>,
@@ -771,24 +775,24 @@ impl Robot {
             let most: Vec<String> = (most.iter().take(3))
                 .map(|(taken, name)| format!("'{name}' {taken}"))
                 .collect();
-            let (others, room) = match short.others {
-                0 => (String::new(), ""),
-                1 => (
-                    ", and the one other link with geometry one at least".to_string(),
-                    ", where the other link has one sphere: give it room above that",
-                ),
-                n => (
-                    format!(", and the {n} other links with geometry one each at least"),
-                    ", where every other link has one sphere: give them room above that",
-                ),
+            let as_asked = named + short.others_as_asked;
+            let lines = if short.others == 0 {
+                format!("\n- the robot fits as asked with a budget of {as_asked}")
+            } else {
+                format!(
+                    "\n- the robot fits as asked with a budget of {as_asked}, every other link \
+                     with geometry ({}) at SphereOptions::tolerance\n- it loads at all with a \
+                     budget of {}, one sphere for each other link, which then reaches far past \
+                     its geometry",
+                    short.others,
+                    named + short.others
+                )
             };
             anyhow!(
-                "the links sphere_tolerances names take {named} spheres at their \
-                 tolerances{others}, more than the budget of {}: raise SphereOptions::budget to {} \
-                 or more{room}; or name fewer links, or loosen their tolerances (those that take \
-                 the most: {})",
+                "the links sphere_tolerances names do not fit the budget of {} spheres:\n- they \
+                 take {named} spheres at their tolerances, the most {}{lines}\n- or loosen a \
+                 named tolerance, or name fewer links",
                 o.budget,
-                named + short.others,
                 most.join(", ")
             )
         })?;

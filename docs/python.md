@@ -120,7 +120,7 @@ print(free)  # (): nothing
 print(blocked[0])  # the deepest overlap: a link of the hand in the ball, obstacle 1
 ```
 
-A hand whose fingers point another way in its frame, as a site with x along the fingers, takes a frame turned to fit, named as the hand: `bp.RobotOptions(ee_links=["grasp"], frames=[bp.Frame("grasp", "tcp", bp.Pose((0, 0, 0), (0, 0.7071068, 0, 0.7071068)))])` turns the site `tcp` a quarter turn about y, so z runs where x did. Each link `sphere_tolerances` names keeps its tolerance and takes the spheres it needs first; the others share what the budget leaves, and `link.tolerance` says what each was fitted to. A budget too small for the links named raises `LoadError` with how many spheres they take.
+A hand whose fingers point another way in its frame, as a site with x along the fingers, takes a frame turned to fit, named as the hand: `bp.RobotOptions(ee_links=["grasp"], frames=[bp.Frame("grasp", "tcp", bp.Pose((0, 0, 0), (0, 0.7071068, 0, 0.7071068)))])` turns the site `tcp` a quarter turn about y, so z runs where x did. Each link `sphere_tolerances` names keeps its tolerance and takes the spheres it needs first; the others share what the budget leaves, and `link.tolerance` says what each was fitted to. A budget too small for the links named raises `LoadError` with how many spheres they take and the budget at which the robot fits as asked.
 
 `device.evaluate(worlds, item_world, q, weights)` gives the same configurations' clearances, collision cost and its gradient as arrays (`Evaluation`).
 

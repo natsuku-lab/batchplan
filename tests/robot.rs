@@ -2167,10 +2167,11 @@ fn a_named_tolerance_is_kept_and_the_links_not_named_share_what_is_left() {
         scales.iter().all(|&s| s == scales[0]) && scales[0] > 1.5,
         "the links not named share one scale, well above 1: {scales:?}"
     );
-    // At 256 spheres the jaws alone take more: an error that names the budget that holds them.
+    // At 256 spheres the jaws alone take more: an error that names the budget that fits the
+    // robot as asked.
     let message = jaws_held(256, 0.002).unwrap_err();
-    let needed: usize = (message.split("budget to ").nth(1))
-        .and_then(|rest| rest.split(' ').next()?.parse().ok())
+    let needed: usize = (message.split("fits as asked with a budget of ").nth(1))
+        .and_then(|rest| rest.split(',').next()?.parse().ok())
         .unwrap_or_else(|| panic!("{message}"));
     assert!(needed > 256, "{message}");
 }

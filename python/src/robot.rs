@@ -43,7 +43,8 @@ value_class! {
         /// Spheres for the whole robot, at most. It caps the robot's own spheres only: an object
         /// it holds (`AttachedObject.spheres`, `Held.spheres`) takes as many as its tolerance does.
         /// The links `RobotOptions.sphere_tolerances` names take what their tolerances need first,
-        /// and the rest share what is left.
+        /// and the rest share what is left; a budget too small for them is a `LoadError` with the
+        /// budget that fits the robot as asked.
         budget: usize,
         /// How far spheres may reach beyond the geometry (meters) before the fit spends more of
         /// the budget: every link's but those `RobotOptions.sphere_tolerances` names. When the
@@ -302,9 +303,11 @@ value_class! {
         /// objects. A tolerance named here is kept: these links take the spheres they need first,
         /// and the links not named share what the budget leaves, all at `spheres.tolerance`
         /// scaled up by one factor where it is short. Name the hands' links to give them the
-        /// budget first. A budget that cannot hold the named links, with one sphere for each other
-        /// link, is a `LoadError` that says how many spheres they take: raise the budget or name
-        /// fewer links.
+        /// budget first. A kept tolerance bounds overhang at up to twice it, and halving one about
+        /// doubles the spheres its link takes: name the links that need it, at the loosest
+        /// tolerance the task allows. A budget that cannot hold the named links, with one sphere
+        /// for each other link, is a `LoadError` that says how many spheres they take, the budget
+        /// at which the robot fits as asked, and the least that loads at all.
         sphere_tolerances: HashMap<String, f32>,
         /// A MoveIt SRDF's text, whose disabled collision pairs are added to the collision
         /// model's.
