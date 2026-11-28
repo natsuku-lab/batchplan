@@ -668,6 +668,7 @@ pub(crate) fn load(path: &Path, variants: &[(String, String)]) -> Result<Model> 
             ignore: vec![],
         },
         scene,
+        bodies: vec![],
     })
 }
 

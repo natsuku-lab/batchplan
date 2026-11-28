@@ -331,6 +331,30 @@ value_class! {
                 .map(Self)
         }
 
+        /// The rigid bodies of an MJCF scene (`.xml`, `.mjcf`), by name, each with its collision
+        /// shapes in its own frame, for a caller that knows where each body is now, as a
+        /// simulator does: `body.at(pose)` gives a world its obstacles. A body is a named body
+        /// directly in the world body whose subtree has no joint but, at most, a free joint of
+        /// its own: a prop that moves, or a fixed one. Its shapes are the colliding geoms of its
+        /// whole subtree, as `World.load` reads them, meshes as distance grids laid out by
+        /// `options` (`SdfOptions()` if not given). Bodies with any other joint (a door, a
+        /// robot), geoms placed in the world body itself and unnamed bodies are left out; a body
+        /// without colliding geoms has no shapes. In file order. Raises `LoadError` naming the
+        /// file where it cannot be read or understood, and for OpenUSD files, whose bodies are
+        /// not read.
+        #[staticmethod]
+        #[pyo3(signature = (path, options = None))]
+        fn bodies<'py>(
+            py: Python<'py>,
+            path: PathBuf,
+            options: Option<&SdfOptions>,
+        ) -> PyResult<Bound<'py, PyAny>> {
+            let options = options.map(|o| o.0).unwrap_or_default();
+            py.detach(|| batchplan::World::bodies(path, &options))
+                .or_raise()?
+                .to_py(py)
+        }
+
         /// A copy without obstacle `obstacle`, as a hand picking it up takes it (Rust's
         /// `World::remove`): its touches go with it, and the touches of the obstacles after it
         /// follow them down.
@@ -352,7 +376,58 @@ value_class! {
     }
 }
 
+/// A rigid body of a scene file, by name (`World.bodies`): its collision shapes in its own frame,
+/// to place wherever it is now.
+#[pyclass(module = "batchplan", frozen)]
+pub(crate) struct Body(batchplan::Body);
+
+#[pymethods]
+impl Body {
+    /// Its name in the file.
+    #[getter]
+    fn name(&self) -> &str {
+        &self.0.name
+    }
+
+    /// Its frame where the file places it, in the file's world frame.
+    #[getter]
+    fn pose(&self) -> Pose {
+        Pose(self.0.pose)
+    }
+
+    /// Its collision shapes, each placed in the body's frame.
+    #[getter]
+    fn shapes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.0.shapes.to_py(py)
+    }
+
+    /// Its shapes with the body's frame at `pose`: obstacles for a world. `at(body.pose)` places
+    /// them where the file has them.
+    fn at<'py>(&self, py: Python<'py>, pose: &Pose) -> PyResult<Bound<'py, PyAny>> {
+        self.0.at(pose.0).to_py(py)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Body(name={:?}, pose={:?}, {} shapes)",
+            self.0.name,
+            self.0.pose,
+            self.0.shapes.len()
+        )
+    }
+}
+
+impl Field for batchplan::Body {
+    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        Ok(Bound::new(py, Body(self.clone()))?.into_any())
+    }
+    fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Ok(value.cast::<Body>()?.get().0.clone())
+    }
+}
+
 tuple_field!(
+    batchplan::Body,
     batchplan::Obstacle,
     batchplan::Touch,
     batchplan::World,

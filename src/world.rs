@@ -7,7 +7,7 @@ use std::sync::Arc;
 use glam::{Mat3, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
-use crate::description::Geometry;
+use crate::description::{Geometry, Shape};
 use crate::error::{Error, Result};
 use crate::held;
 use crate::rng::Rng;
@@ -227,63 +227,10 @@ impl World {
     }
 
     fn read(path: &Path, grids: &SdfOptions) -> anyhow::Result<World> {
-        use anyhow::Context;
-
         let scene = crate::description::load_scene(path)?;
         let obstacles = scene
             .iter()
-            .map(|s| {
-                let (center, rotation) = (s.origin.trans, Quat::from_mat3(&s.origin.rot));
-                Ok(match &s.geometry {
-                    Geometry::Box { half } => Obstacle::Cuboid {
-                        center,
-                        half_extents: *half,
-                        rotation,
-                    },
-                    Geometry::Sphere { radius } => Obstacle::Sphere {
-                        center,
-                        radius: *radius,
-                    },
-                    Geometry::Cylinder {
-                        radius,
-                        half_length,
-                    } => Obstacle::Cylinder {
-                        center,
-                        rotation,
-                        radius: *radius,
-                        half_height: *half_length,
-                    },
-                    Geometry::Capsule {
-                        radius,
-                        half_length,
-                    } => Obstacle::Capsule {
-                        center,
-                        rotation,
-                        radius: *radius,
-                        half_length: *half_length,
-                    },
-                    Geometry::Ellipsoid { radii } => Obstacle::Cuboid {
-                        center,
-                        half_extents: *radii,
-                        rotation,
-                    },
-                    Geometry::Plane => Obstacle::Cuboid {
-                        center: center - s.origin.rot * Vec3::Z * PLANE_SLAB,
-                        half_extents: Vec3::new(PLANE_EXTENT, PLANE_EXTENT, PLANE_SLAB),
-                        rotation,
-                    },
-                    Geometry::Mesh { .. } | Geometry::TriMesh(_) | Geometry::ConvexHull(_) => {
-                        let mesh = s.geometry.mesh()?;
-                        let grid = SdfGrid::from_mesh(&mesh.vertices, &mesh.triangles, grids)
-                            .with_context(|| format!("the scene mesh at {center}"))?;
-                        Obstacle::Sdf {
-                            grid: Arc::new(grid),
-                            center,
-                            rotation,
-                        }
-                    }
-                })
-            })
+            .map(|s| obstacle(s, grids))
             .collect::<anyhow::Result<_>>()?;
         Ok(World::new(obstacles))
     }
@@ -842,6 +789,127 @@ pub struct Bounds {
     pub lower_corner: Vec3,
     /// Its greatest corner.
     pub upper_corner: Vec3,
+}
+
+impl World {
+    /// The rigid bodies of an MJCF scene file (`.xml`, `.mjcf`), by name, each with its collision
+    /// shapes in its own frame, for a caller that knows where each body is now, as a simulator
+    /// does: `body.at(pose)` gives a world its obstacles. A body is a named body directly in the
+    /// world body whose subtree has no joint but, at most, one free joint (`<freejoint>` or
+    /// `type="free"`) of the body's own: a prop that moves, or a fixed one. Its shapes are the
+    /// colliding geoms of its whole subtree, nested bodies included, translated as
+    /// [`World::load`] translates them, meshes as distance grids of their convex hulls laid out by
+    /// `grids`. A body whose subtree has any other joint (a door, a robot) is not one, nor are geoms
+    /// placed in the world body itself, which [`World::load`] reads; a body without a name is left
+    /// out, since nothing could place it; a body without colliding geoms is returned with no
+    /// shapes. In file order. OpenUSD files are refused with [`Error::Load`]: their bodies are read
+    /// from MJCF only.
+    pub fn bodies(path: impl AsRef<Path>, grids: &SdfOptions) -> Result<Vec<Body>> {
+        let path = path.as_ref();
+        Self::read_bodies(path, grids).map_err(|e| Error::Load {
+            path: path.to_path_buf(),
+            message: format!("{e:#}"),
+        })
+    }
+
+    fn read_bodies(path: &Path, grids: &SdfOptions) -> anyhow::Result<Vec<Body>> {
+        use anyhow::Context;
+
+        let bodies = crate::description::load_bodies(path)?;
+        bodies
+            .into_iter()
+            .map(|b| {
+                let shapes = b.shapes.iter().map(|s| obstacle(s, grids));
+                let shapes = shapes
+                    .collect::<anyhow::Result<_>>()
+                    .with_context(|| format!("body '{}'", b.name))?;
+                Ok(Body {
+                    pose: Pose::new(b.frame.trans, Quat::from_mat3(&b.frame.rot)),
+                    name: b.name,
+                    shapes,
+                })
+            })
+            .collect()
+    }
+}
+
+/// A shape of a scene file as an obstacle in the frame its origin is given in.
+fn obstacle(s: &Shape, grids: &SdfOptions) -> anyhow::Result<Obstacle> {
+    use anyhow::Context;
+
+    let (center, rotation) = (s.origin.trans, Quat::from_mat3(&s.origin.rot));
+    Ok(match &s.geometry {
+        Geometry::Box { half } => Obstacle::Cuboid {
+            center,
+            half_extents: *half,
+            rotation,
+        },
+        Geometry::Sphere { radius } => Obstacle::Sphere {
+            center,
+            radius: *radius,
+        },
+        Geometry::Cylinder {
+            radius,
+            half_length,
+        } => Obstacle::Cylinder {
+            center,
+            rotation,
+            radius: *radius,
+            half_height: *half_length,
+        },
+        Geometry::Capsule {
+            radius,
+            half_length,
+        } => Obstacle::Capsule {
+            center,
+            rotation,
+            radius: *radius,
+            half_length: *half_length,
+        },
+        Geometry::Ellipsoid { radii } => Obstacle::Cuboid {
+            center,
+            half_extents: *radii,
+            rotation,
+        },
+        Geometry::Plane => Obstacle::Cuboid {
+            center: center - s.origin.rot * Vec3::Z * PLANE_SLAB,
+            half_extents: Vec3::new(PLANE_EXTENT, PLANE_EXTENT, PLANE_SLAB),
+            rotation,
+        },
+        Geometry::Mesh { .. } | Geometry::TriMesh(_) | Geometry::ConvexHull(_) => {
+            let mesh = s.geometry.mesh()?;
+            let grid = SdfGrid::from_mesh(&mesh.vertices, &mesh.triangles, grids)
+                .with_context(|| format!("the scene mesh at {center}"))?;
+            Obstacle::Sdf {
+                grid: Arc::new(grid),
+                center,
+                rotation,
+            }
+        }
+    })
+}
+
+/// A rigid body of a scene file, by name ([`World::bodies`]): its collision shapes in its own
+/// frame, to place wherever it is now.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Body {
+    /// Its name in the file.
+    pub name: String,
+    /// Its frame where the file places it, in the file's world frame.
+    pub pose: Pose,
+    /// Its collision shapes, each placed in the body's frame.
+    pub shapes: Vec<Obstacle>,
+}
+
+impl Body {
+    /// Its shapes with the body's frame at `pose`: obstacles for a world. `at(self.pose)` places
+    /// them where the file has them.
+    #[must_use]
+    pub fn at(&self, pose: Pose) -> Vec<Obstacle> {
+        let shapes = self.shapes.iter();
+        shapes.map(|s| s.placed(pose.mul_pose(s.pose()))).collect()
+    }
 }
 
 #[cfg(test)]

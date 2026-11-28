@@ -16,6 +16,17 @@ pub(crate) struct Model {
     pub(crate) robot: RobotDescription,
     /// Static collision geometry, with origins in the world frame.
     pub(crate) scene: Vec<Shape>,
+    /// Top-level bodies that move as one piece, by name (MJCF only).
+    pub(crate) bodies: Vec<BodyDesc>,
+}
+
+/// A named rigid body of a scene: its frame in the world and its collision shapes in that frame.
+#[derive(Clone, Debug)]
+pub(crate) struct BodyDesc {
+    pub(crate) name: String,
+    pub(crate) frame: Transform,
+    /// Shapes with origins in the body's frame.
+    pub(crate) shapes: Vec<Shape>,
 }
 
 #[derive(Clone, Debug)]
@@ -615,6 +626,22 @@ pub(crate) fn load_scene(path: &Path) -> Result<Vec<Shape>> {
         Some("usd" | "usda" | "usdc" | "usdz") => Ok(load_usd(path, &[])?.scene),
         _ => bail!(
             "{}: unsupported scene format (expected .xml, .mjcf or .usd*)",
+            path.display()
+        ),
+    }
+}
+
+/// Loads a scene's rigid bodies by name. Only MJCF tells them apart.
+pub(crate) fn load_bodies(path: &Path) -> Result<Vec<BodyDesc>> {
+    match extension(path).as_deref() {
+        Some("xml" | "mjcf") => Ok(crate::mjcf::load(path)?.bodies),
+        Some("usd" | "usda" | "usdc" | "usdz") => bail!(
+            "{}: scene bodies are read from MJCF (.xml, .mjcf); an OpenUSD scene's static \
+             colliders load with World::load",
+            path.display()
+        ),
+        _ => bail!(
+            "{}: unsupported scene format (expected .xml or .mjcf)",
             path.display()
         ),
     }

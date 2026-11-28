@@ -8,6 +8,7 @@ whose defaults are a good start.
 
 from batchplan._native import (
     AttachedObject,
+    Body,
     Bounds,
     CandidateStop,
     CollisionModel,
@@ -102,6 +103,7 @@ from batchplan._native import (
 
 __all__ = [
     "AttachedObject",
+    "Body",
     "Bounds",
     "CandidateStop",
     "CollisionModel",

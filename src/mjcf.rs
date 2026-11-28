@@ -6,7 +6,9 @@
 //! named by, and `<contact><exclude>` as pairs of links that never collide.
 //!
 //! Body subtrees that contain a joint are the robot; bodies with no joint anywhere below them, and
-//! geoms placed directly in the world body, are the scene. `connect` equalities close kinematic
+//! geoms placed directly in the world body, are the scene. Named top-level bodies whose subtree
+//! moves as one piece (no joint in it but, at most, a free joint of the body's own) are also the
+//! scene's bodies, each with its shapes in its own frame. `connect` equalities close kinematic
 //! loops, which `loops.rs` solves; joints that actuators drive (directly or through a fixed tendon)
 //! drive them. `weld` equalities are ignored.
 
@@ -18,8 +20,8 @@ use glam::{Mat3, Quat, Vec3};
 use roxmltree::{Document, Node};
 
 use crate::description::{
-    Curve, FrameDesc, Geometry, JointDesc, JointType, LinkDesc, LoopClosure, Mimic, Model,
-    RobotDescription, Shape,
+    BodyDesc, Curve, FrameDesc, Geometry, JointDesc, JointType, LinkDesc, LoopClosure, Mimic,
+    Model, RobotDescription, Shape,
 };
 use crate::robot::Transform;
 
@@ -304,6 +306,7 @@ pub(crate) fn load(path: &Path) -> Result<Model> {
         }],
         joints: vec![],
         scene: vec![],
+        bodies: vec![],
         frames: vec![],
     };
     for world in model.children("worldbody") {
@@ -313,6 +316,9 @@ pub(crate) fn load(path: &Path) -> Result<Model> {
             }
         }
         for body in world.children("body") {
+            if let Some(rigid) = out.rigid_body(body)? {
+                out.bodies.push(rigid);
+            }
             if has_joint(body) {
                 out.body(body, WORLD, Transform::IDENTITY, "main")?;
             } else {
@@ -394,6 +400,7 @@ pub(crate) fn load(path: &Path) -> Result<Model> {
     Ok(Model {
         robot,
         scene: out.scene,
+        bodies: out.bodies,
     })
 }
 
@@ -411,6 +418,7 @@ struct Builder<'model> {
     links: Vec<LinkDesc>,
     joints: Vec<JointDesc>,
     scene: Vec<Shape>,
+    bodies: Vec<BodyDesc>,
     frames: Vec<FrameDesc>,
 }
 
@@ -565,20 +573,58 @@ impl Builder<'_> {
 
     /// Adds the collision geometry of a jointless body subtree to the scene.
     fn static_body(&mut self, body: &Element, parent: Transform, inherited: &str) -> Result<()> {
-        let class = body.attr("childclass").unwrap_or(inherited).to_string();
         let frame = parent.mul(&self.compiler.frame(&Attrs(body.attrs.clone()))?);
+        let shapes = self.shapes(body, frame, inherited)?;
+        self.scene.extend(shapes);
+        Ok(())
+    }
+
+    /// A top-level body as one rigid piece, if it is one and has a name: no joint in its subtree
+    /// but, at most, a free joint of its own.
+    fn rigid_body(&self, body: &Element) -> Result<Option<BodyDesc>> {
+        let class = body.attr("childclass").unwrap_or("main");
+        let joints: Vec<&Element> = body
+            .children
+            .iter()
+            .filter(|c| matches!(c.tag.as_str(), "joint" | "freejoint"))
+            .collect();
+        let free = match joints.as_slice() {
+            [] => true,
+            [j] if j.tag == "freejoint" => true,
+            [j] => Attrs(self.defaults.resolve(j, class)?).get("type") == Some("free"),
+            _ => false,
+        };
+        if !free || body.children("body").any(has_joint) {
+            return Ok(None);
+        }
+        let Some(name) = body.attr("name") else {
+            return Ok(None);
+        };
+        Ok(Some(BodyDesc {
+            name: name.to_string(),
+            frame: self.compiler.frame(&Attrs(body.attrs.clone()))?,
+            shapes: self.shapes(body, Transform::IDENTITY, "main")?,
+        }))
+    }
+
+    /// The collision shapes of a jointless body subtree, `frame` being the body's frame in the
+    /// one they are wanted in.
+    fn shapes(&self, body: &Element, frame: Transform, inherited: &str) -> Result<Vec<Shape>> {
+        let class = body.attr("childclass").unwrap_or(inherited).to_string();
+        let mut out = vec![];
         for g in body.children("geom") {
             if let Some((true, shape)) = self.geom(g, &class)? {
-                self.scene.push(Shape {
+                out.push(Shape {
                     origin: frame.mul(&shape.origin),
                     geometry: shape.geometry,
                 });
             }
         }
         for child in body.children("body") {
-            self.static_body(child, frame, &class)?;
+            let child_frame = frame.mul(&self.compiler.frame(&Attrs(child.attrs.clone()))?);
+            out.extend(self.shapes(child, child_frame, &class)?);
         }
-        Ok(())
+        Ok(out)
     }
 
     /// A geom as (collides, shape in its body frame); `None` for kinds without volume.
