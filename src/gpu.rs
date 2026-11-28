@@ -21,9 +21,7 @@ use crate::error::{Error, Result};
 use crate::ik::IkOptions;
 use crate::lanes::Lanes;
 use crate::robot::{JointKind, Robot};
-use crate::sdf::{
-    self, DepthImage, Layout, Occlusion, Occupancy, RobotMask, SdfGrid, Weighing,
-};
+use crate::sdf::{self, DepthImage, Layout, Occlusion, Occupancy, RobotMask, SdfGrid, Weighing};
 use crate::trajopt::{LINE_SEARCH, MAX_HISTORY, PlanOptions};
 use crate::types::{JointPaths, Pose};
 use crate::world::{self, Obstacle, World};
