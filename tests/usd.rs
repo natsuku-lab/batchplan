@@ -381,3 +381,173 @@ def Xform "robot" (
         );
     }
 }
+
+/// A rigid body that no joint names moves freely, as a caller places it: it is the stage's one
+/// body, its colliders in its own frame wherever the stage has them, in a Y-up centimeter stage
+/// under a turned, offset parent. The arm's bodies, which joints name, are links, and a collider
+/// outside every body is `World::load`'s.
+#[test]
+fn a_rigid_body_no_joint_names_is_a_body() {
+    let dir = std::env::temp_dir().join(format!("batchplan-usd-bodies-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("props.usda");
+    std::fs::write(
+        &path,
+        r#"#usda 1.0
+(
+    metersPerUnit = 0.01
+    upAxis = "Y"
+)
+
+def Xform "scene"
+{
+    def Xform "arm" (
+        prepend apiSchemas = ["PhysicsArticulationRootAPI"]
+    )
+    {
+        def Xform "base" (
+            prepend apiSchemas = ["PhysicsRigidBodyAPI"]
+        )
+        {
+            def Cube "box" (
+                prepend apiSchemas = ["PhysicsCollisionAPI"]
+            )
+            {
+                double size = 10
+            }
+        }
+
+        def PhysicsFixedJoint "anchor"
+        {
+            rel physics:body1 = </scene/arm/base>
+        }
+
+        def Xform "link" (
+            prepend apiSchemas = ["PhysicsRigidBodyAPI"]
+        )
+        {
+            double3 xformOp:translate = (0, 20, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+
+            def Sphere "ball" (
+                prepend apiSchemas = ["PhysicsCollisionAPI"]
+            )
+            {
+                double radius = 5
+            }
+        }
+
+        def PhysicsRevoluteJoint "shoulder"
+        {
+            rel physics:body0 = </scene/arm/base>
+            rel physics:body1 = </scene/arm/link>
+            point3f physics:localPos0 = (0, 20, 0)
+        }
+    }
+
+    def Xform "props"
+    {
+        double3 xformOp:translate = (10, 20, 30)
+        float xformOp:rotateY = 30
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateY"]
+
+        def Xform "crate" (
+            prepend apiSchemas = ["PhysicsRigidBodyAPI"]
+        )
+        {
+            double3 xformOp:translate = (40, 5, 0)
+            float xformOp:rotateZ = 20
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ"]
+
+            def Cube "a" (
+                prepend apiSchemas = ["PhysicsCollisionAPI"]
+            )
+            {
+                double size = 10
+                double3 xformOp:translate = (0, 5, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+
+            def Cube "b" (
+                prepend apiSchemas = ["PhysicsCollisionAPI"]
+            )
+            {
+                double size = 4
+                double3 xformOp:translate = (8, 0, 0)
+                float xformOp:rotateX = 45
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateX"]
+            }
+        }
+    }
+
+    def Sphere "post" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        double radius = 3
+        double3 xformOp:translate = (-50, 3, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+}
+"#,
+    )
+    .unwrap();
+    let bodies = World::bodies(&path, &SdfOptions::default()).unwrap();
+    let names: Vec<&str> = bodies.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names, ["crate"], "the arm's bodies are links");
+    let crate_body = &bodies[0];
+
+    let t = |x: f64, y: f64, z: f64| DAffine3::from_translation(DVec3::new(x, y, z));
+    let frame = t(10.0, 20.0, 30.0)
+        * DAffine3::from_rotation_y(30f64.to_radians())
+        * t(40.0, 5.0, 0.0)
+        * DAffine3::from_rotation_z(20f64.to_radians());
+    let err = difference(affine(crate_body.pose), from_stage(frame));
+    assert!(err < 1e-5, "the crate's frame is off by {err}");
+
+    // Its colliders in its frame, in meters: a 10 cm cube 5 cm up the body's y, a 4 cm cube 8 cm
+    // along its x turned 45 degrees about x.
+    assert_eq!(crate_body.shapes.len(), 2);
+    let turned = Quat::from_rotation_x(45f32.to_radians());
+    let local = [
+        (0, Vec3::new(0.0, 0.11, 0.0), 0.01),
+        (0, Vec3::new(0.0, 0.05, 0.0), -0.05),
+        (
+            1,
+            Vec3::new(0.08, 0.0, 0.0) + turned * Vec3::new(0.0, 0.0, 0.03),
+            0.01,
+        ),
+        (
+            1,
+            Vec3::new(0.08, 0.0, 0.0) + turned * Vec3::new(0.0, 0.025, 0.0),
+            0.005,
+        ),
+    ];
+    for (k, p, wanted) in local {
+        let read = crate_body.shapes[k].distance(p).value;
+        assert!(
+            (read - wanted).abs() < 1e-5,
+            "shape {k} at {p}: {read}, not {wanted}"
+        );
+    }
+    // Placed at its pose, each is where the stage has it.
+    let placed = crate_body.at(crate_body.pose);
+    let stage = [
+        frame * t(0.0, 5.0, 0.0),
+        frame * t(8.0, 0.0, 0.0) * DAffine3::from_rotation_x(45f64.to_radians()),
+    ];
+    for (obstacle, expected) in placed.iter().zip(stage) {
+        let err = difference(affine(obstacle.pose()), from_stage(expected));
+        assert!(err < 1e-5, "{obstacle:?} is off by {err}");
+    }
+
+    let world = World::load(&path, &SdfOptions::default()).unwrap();
+    assert_eq!(
+        world.obstacles.len(),
+        1,
+        "the post alone: {:?}",
+        world.obstacles
+    );
+    let post = world.obstacles[0].pose().position;
+    assert!(post.distance(Vec3::new(-0.5, 0.0, 0.03)) < 1e-6, "{post}");
+}

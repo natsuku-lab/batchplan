@@ -812,8 +812,12 @@ impl World {
     ///
     /// A free body without children whose frame MuJoCo moves to its inertial frame (`<compiler
     /// alignfree="true"/>` or `<freejoint align="true"/>`) is refused with [`Error::Load`] naming
-    /// it: its shapes, placed by the frame MuJoCo reports, would be misplaced. OpenUSD files are
-    /// refused too: their bodies are read from MJCF only.
+    /// it: its shapes, placed by the frame MuJoCo reports, would be misplaced.
+    ///
+    /// In OpenUSD (`.usd*`, feature `usd`), a body is a rigid body (`PhysicsRigidBodyAPI`) that no
+    /// joint names as `physics:body0` or `physics:body1`, free or kinematic, named as
+    /// [`Robot::load`](crate::Robot::load) names its link (which keeps it fixed where it is
+    /// authored); its shapes are the colliders it owns.
     pub fn bodies(path: impl AsRef<Path>, grids: &SdfOptions) -> Result<Vec<Body>> {
         let path = path.as_ref();
         Self::read_bodies(path, grids).map_err(|e| Error::Load {

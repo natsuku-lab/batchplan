@@ -639,13 +639,9 @@ pub(crate) fn load_scene(path: &Path) -> Result<Vec<Shape>> {
 pub(crate) fn load_bodies(path: &Path) -> Result<Vec<BodyDesc>> {
     let bodies = match extension(path).as_deref() {
         Some("xml" | "mjcf") => crate::mjcf::load(path)?.bodies,
-        Some("usd" | "usda" | "usdc" | "usdz") => bail!(
-            "{}: scene bodies are read from MJCF (.xml, .mjcf); an OpenUSD scene's static \
-             colliders load with World::load",
-            path.display()
-        ),
+        Some("usd" | "usda" | "usdc" | "usdz") => load_usd(path, &[])?.bodies,
         _ => bail!(
-            "{}: unsupported scene format (expected .xml or .mjcf)",
+            "{}: unsupported scene format (expected .xml, .mjcf or .usd*)",
             path.display()
         ),
     };

@@ -347,7 +347,7 @@ value_class! {
         /// `World.load`. A body without colliding geoms has no shapes. In file order. Raises
         /// `LoadError` naming the file where it cannot be read or understood, for a free body
         /// MuJoCo aligns with its inertial frame (`alignfree`, `<freejoint align>`), naming it,
-        /// and for OpenUSD files, whose bodies are not read.
+        /// and for OpenUSD files: these builds leave out the library's `usd` feature.
         #[staticmethod]
         #[pyo3(signature = (path, options = None))]
         fn bodies<'py>(

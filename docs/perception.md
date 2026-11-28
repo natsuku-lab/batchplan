@@ -60,7 +60,7 @@ Link names are resolved when the worlds are uploaded, against the device's robot
 - Its shapes are the colliding geoms of its whole subtree, nested bodies included, read as `World::load` reads them: primitives exact, meshes as distance grids of their convex hulls laid out by the options.
 - A body with any other joint in its subtree (a door, a lidded box, a robot) is not one. Jointless bodies that are not mocap bodies, and geoms placed in the world body itself, are `World::load`'s. An unnamed mocap body stays in `World::load`'s world, since nothing could place it; an unnamed free body fails the load, as it fails `World::load`. A body whose geoms collide with nothing is returned with no shapes.
 - MuJoCo moves the frame of a free body without children to its inertial frame where `<compiler alignfree="true"/>` or `<freejoint align="true"/>` says so, and its shapes, placed by the frame it reports, would be misplaced: `World::bodies` refuses such a body by name. Set the attribute false, for all bodies or on that body's `<freejoint>`.
-- OpenUSD files are refused (`Error::Load`): bodies are read from MJCF only.
+- In OpenUSD (feature `usd`), a body is a rigid body (`PhysicsRigidBodyAPI`) that no joint names as `physics:body0` or `physics:body1`, free or kinematic, with the colliders it owns; `World::load` reads the colliders outside rigid bodies, so the split holds there too. `Robot::load` keeps such a body as a link fixed where it is authored.
 
 `scripts/validate_bodies.py` checks all of this against MuJoCo itself, on its own scenes or yours.
 

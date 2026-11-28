@@ -20,7 +20,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   colliding shape of the file but the robot's, each once. In MJCF, a body is a named body in the
   world body whose subtree has no joint but a free joint of its own, or a jointless mocap body; a
   free body MuJoCo aligns with its inertial frame (`<compiler alignfree>`, `<freejoint align>`)
-  is refused by name. A body without colliding geoms has no shapes. OpenUSD files are refused.
+  is refused by name. In OpenUSD (feature `usd`), a body is a rigid body no joint names, with the
+  colliders it owns. A body without colliding geoms has no shapes.
   In Python, `World.bodies` and `Body`. `scripts/validate_bodies.py` checks both calls against
   MuJoCo.
 

@@ -129,7 +129,7 @@ def test_a_scenes_bodies_are_planned_around_where_they_are_placed(tmp_path, ur5e
         assert failure.contacts[0].obstacle == 0
         aside = device.upload([bp.World(crate.at(crate.pose))])
         assert bp.plan(device, aside, problems).failures == (None,), device
-    with pytest.raises(bp.LoadError, match="read from MJCF"):
+    with pytest.raises(bp.LoadError, match="--features usd"):
         bp.World.bodies(tmp_path / "scene.usda")
 
 

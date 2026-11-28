@@ -1187,8 +1187,8 @@ fn a_scene_with_bodies_loads_its_fixed_world() {
 }
 
 /// A mocap body without a name stays in the fixed world, which has its geometry, since nothing
-/// could place it; a free one fails the load, as it fails `World::load`. A scene in OpenUSD is
-/// refused with the file.
+/// could place it; a free one fails the load, as it fails `World::load`. A scene in OpenUSD that
+/// cannot be read fails as `World::load` fails it, with or without the `usd` feature.
 #[test]
 fn unnamed_bodies_and_usd_scenes_are_not_bodies() {
     let dir = scratch("unnamed");
@@ -1227,9 +1227,6 @@ fn unnamed_bodies_and_usd_scenes_are_not_bodies() {
         "need names",
     );
     let usd = dir.join("scene.usda");
-    refused(
-        World::bodies(&usd, &SdfOptions::default()),
-        &usd,
-        "scene bodies are read from MJCF",
-    );
+    let why = refused(World::load(&usd, &SdfOptions::default()), &usd, "");
+    refused(World::bodies(&usd, &SdfOptions::default()), &usd, &why);
 }
