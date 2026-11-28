@@ -290,12 +290,13 @@ impl Field for [f32; 2] {
 /// property's), `replace(**changes)`, a `repr` in constructor form, and the [`Field`] conversion
 /// that lets other classes hold it, which with `or Other` also takes what `Other` takes and
 /// turns it into the value (`From`). Every field of the Rust struct is named, as a getter or under
-/// `hidden`, so a field added to it fails to build here until the class covers it.
+/// `hidden`, so a field added to it fails to build here until the class covers it. A field whose
+/// name Python reserves takes another with `as`: `from as "from_": f32`.
 macro_rules! value_class {
     (
         $(#[$meta:meta])*
         $name:ident($($inner:ident)::+) $(or $($other:ident)::+)? {
-            $( $(#[$fmeta:meta])* $field:ident: $ty:ty ),* $(,)?
+            $( $(#[$fmeta:meta])* $field:ident $(as $py:literal)?: $ty:ty ),* $(,)?
         }
         $( hidden { $( $hidden:ident ),* $(,)? } )?
         $( methods { $($methods:tt)* } )?
@@ -315,7 +316,7 @@ macro_rules! value_class {
                 for (key, value) in changes.iter() {
                     let key: String = key.extract()?;
                     match key.as_str() {
-                        $( stringify!($field) => {
+                        $( $crate::field::py_name!($field $(, $py)?) => {
                             inner.$field = <$ty as $crate::field::Field>::from_py(&value)?;
                         } )*
                         _ => {
@@ -341,6 +342,7 @@ macro_rules! value_class {
             $(
                 $(#[$fmeta])*
                 #[getter]
+                $( #[pyo3(name = $py)] )?
                 fn $field<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
                     $crate::field::Field::to_py(&self.0.$field, py)
                 }
@@ -356,7 +358,7 @@ macro_rules! value_class {
                 let fields: Vec<String> = vec![$(
                     format!(
                         "{}={}",
-                        stringify!($field),
+                        $crate::field::py_name!($field $(, $py)?),
                         $crate::field::Field::to_py(&self.0.$field, py)?.repr()?
                     ),
                 )*];
@@ -387,3 +389,15 @@ macro_rules! value_class {
 }
 
 pub(crate) use value_class;
+
+/// A field's name in Python: its own, or the one `value_class!` gives it with `as`.
+macro_rules! py_name {
+    ($field:ident) => {
+        stringify!($field)
+    };
+    ($field:ident, $py:literal) => {
+        $py
+    };
+}
+
+pub(crate) use py_name;

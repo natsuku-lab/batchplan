@@ -316,6 +316,16 @@ impl Trajectory {
     }
 }
 
+/// A `Trajectory`, for the classes that hold one (`Detour.then`, a follower's statuses).
+impl Field for batchplan::Trajectory {
+    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        Ok(Bound::new(py, Trajectory(self.clone()))?.into_any())
+    }
+    fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Ok(value.cast::<Trajectory>()?.get().0.clone())
+    }
+}
+
 /// Times each of `paths` (control points, `(points, dof)` each) as `Trajectory` times one, on
 /// the device's threads: the paths a call planned, timed in one call. With `hand_speeds`, one
 /// list of `HandSpeed` per path, each path keeps its hands under its list's caps as

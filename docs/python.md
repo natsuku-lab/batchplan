@@ -50,6 +50,7 @@ The names are Rust's: `Robot.load`, `Device.upload`, `solve_ik`, `IkResult.best`
 
 - **Values are frozen.** Poses, obstacles, worlds, problems and options can't change in place: `options.replace(seeds=4)` returns a copy with a field changed, as Rust's struct update syntax does, `options.check()` raises the `InputError` a call would for them, and `world.without(i)` is Rust's `World::remove` on a copy. Constructors take the fields Rust's `new` does, and any others by keyword: `bp.PlanProblem(0, start, goal, hold=[0])`, `bp.PlanOptions(seeds=2)`. Defaults are Rust's.
 - **Arrays come out read-only.** Configurations, control points `(points, dof)` and per-seed results `(problems, seeds, ...)` are NumPy arrays, `float32` (`bool` for flags such as `success` and `valid`); copy one to change it. Anything array-like goes in. A result builds each array once, so reading `result.q[i]` in a loop costs nothing more.
+- **A name Python reserves ends in an underscore:** `Detour.from_` is Rust's `Detour::from`.
 - **Rotations are unit quaternions, scalar last:** `(x, y, z, w)`, as ROS, SciPy and glam order them. For one ordered scalar first, as MuJoCo's `xquat` is, `bp.Pose(position, (w, x, y, z), scalar_first=True)` takes it and `pose.rotation_scalar_first` gives it back.
 - **Poses compose and invert:** `a.mul_pose(b)` is `a` followed by `b` in `a`'s frame, and `a.inverse()` undoes it, so a grasp of an object is `object.inverse().mul_pose(hand)` and where a hold has the object is `hand.mul_pose(grasp.inverse())`. `pose.is_unit()` says whether a call will take it.
 - **A plan's goal is a configuration or poses:** an array, a `Pose` for a one-handed robot, or a `Pose` or `None` per hand, as Rust's `Goal` is. `problem.goal` gives poses back as that tuple.
@@ -120,6 +121,56 @@ print(blocked[0])  # the deepest overlap: a link of the hand in the ball, obstac
 
 `device.evaluate(worlds, item_world, q, weights)` gives the same configurations' clearances, collision cost and its gradient as arrays (`Evaluation`).
 
+## Live motion
+
+A `Follower` runs a trajectory while the world changes, as [live motion](planning.md#live-motion) explains. Each `tick(device, worlds, now, measured=None)` returns a `Tick`: the `JointState` to command and a `FollowStatus` (`Following`, `Replanned`, `Stopping`, `Collides`, `Resumed`, `Arrived`, `Blocked` or `Reanchored`). The tick checks the rest of the motion against the worlds it is given. When the scene changes, upload the worlds again and pass the new ones to the next tick. A tick that replans takes up to `FollowerOptions.budget` (50 ms) and lets go of the interpreter meanwhile. Times are seconds in single precision: count them from a recent origin, as `time.monotonic() - t0`, since they hold a millisecond only below about 16,000 s (4.5 h); from `time.time()` the commanded state stops moving. A follower is ticked from one thread at a time: ticks from other threads wait their turn, and so do its `trajectory` and `began`, which read it. A follower whose tick panicked raises `RuntimeError`, not a `bp.Error`, from then on.
+
+```python
+import batchplan as bp
+
+robot = bp.Robot.load("assets/ur5e/ur_description/urdf/ur5e.urdf")
+device = bp.Device.cpu(robot)
+free = device.upload([bp.World()])
+goal = [0.5, -1.2, 1.0, -1.4, -1.5, 0.3]
+path = bp.plan(device, free, [bp.PlanProblem(0, robot.default_q, goal)]).best(0)
+trajectory = bp.Trajectory(robot, path)
+follower = bp.Follower(robot, 0, trajectory, 0.0)
+# A box appears where the hand will be halfway along, a tenth of the way in.
+ahead = robot.ee_pose(trajectory.at(trajectory.duration / 2).position).position
+boxed = device.upload([bp.World([bp.Obstacle.cuboid(ahead, (0.05, 0.05, 0.05))])])
+for step in range(1000):  # 100 Hz
+    now = step * 0.01
+    tick = follower.tick(device, boxed if now > trajectory.duration / 10 else free, now)
+    # Command tick.state here.
+    if isinstance(tick.status, bp.FollowStatus.Replanned):
+        print(f"replanned at {now:.2f} s, taking over at {tick.status.at:.2f} s")
+    if isinstance(tick.status, (bp.FollowStatus.Arrived, bp.FollowStatus.Blocked)):
+        print(tick.status)
+        break
+```
+
+`servo(device, worlds, world, state, target, options=None)` takes one control step of the hand toward a pose that may move. It returns a `ServoStep` with the `JointState` to command, a `ServoStatus` (`Normal`, `Slowing`, `Halted`, `Stalled` or `Arrived`), the hand's distance from the target, and for a step that slows or halts, the `Contact`s it does so for. Keep the state between steps: each step starts from the state the previous step returned, velocity and acceleration included.
+
+```python
+import math
+
+import batchplan as bp
+
+robot = bp.Robot.load("assets/ur5e/ur_description/urdf/ur5e.urdf")
+device = bp.Device.cpu(robot)
+worlds = device.upload([bp.World()])
+options = bp.ServoOptions(dt=0.01)
+state = bp.JointState(robot.default_q)  # at rest where the robot is
+start = robot.ee_pose(robot.default_q)
+for k in range(300):
+    t = k * options.dt
+    circling = (0.05 * math.cos(t) - 0.05, 0.05 * math.sin(t), 0.0)  # a 5 cm circle
+    target = bp.Pose(start.position + circling, start.rotation)
+    step = bp.servo(device, worlds, 0, state, target, options)
+    state = step.state  # command it, and start the next step from it
+print(f"{step.error * 1e3:.1f} mm from the target: {step.status}")
+```
+
 ## Errors
 
 Every error batchplan reports is a `bp.Error`; each kind of `batchplan::Error` is its own subclass, to catch one or all: `InputError` (what the call was given), `LoadError` (a file), `GpuError`, `ThreadsError`, `UnsafeError` (a trajectory past a limit) and `WriteError`. An argument of the wrong type, an index out of range or a number past what its field holds raises Python's own `TypeError`, `IndexError` or `OverflowError` before batchplan sees it.
@@ -142,4 +193,4 @@ Every call lets go of the interpreter while it works, so other Python threads ru
 
 ## What it binds
 
-Robots (`Robot.load`, `from_urdf`, `assemble` from `Part`s, `attach`, `detach`, `relock`, forward kinematics and spheres, a hand as a `Gripper` from a `GripperCalibration` with `gripper`, `qualify` as a `Qualification` of `LinkQualification`s; `CollisionModel` with `load`, `save`, `to_json`, `from_json` and `assemble`), obstacles and worlds (`Obstacle.bounds`, a `Bounds` with its corners; `World.load` for MJCF scenes with the `SdfOptions` of their meshes' grids, `World.bodies` for what they move, by name, as `Body`s placed with `at`, `World.without`, `always_touching`), devices (`Device.contacts` as `Contact`s, `Device.evaluate` as an `Evaluation` under `CollisionWeights`), IK, planning with hand constraints, timing, tool paths (`follow`), whole tasks (`pick`, `place`, `handover`, `turn` with `Screw`, `pull`, their candidates as `Hold`s and `Release`s or poses, each plan's `cost`, `grasps`, `place_poses`, `handover_poses`, `handover_grasps`) and held objects (`Held`, per problem as `holding`, with a `Grip` for each other hand that holds it too). Not yet: grasps of a surface (`grasps_on`, `Surface`, their options and `Grasp.moment`), rests on one and falls into one (`rests_on`, `falls_into`), training data (`datagen`, the NumPy and LeRobot exports), live motion (`Follower`, `servo`), joining motions (`join`), distance grids and perception, `MeshModel`, `Robot.breach` and `Device.contacts_holding`. OpenUSD files need the library's `usd` feature, which these builds leave out.
+Robots (`Robot.load`, `from_urdf`, `assemble` from `Part`s, `attach`, `detach`, `relock`, forward kinematics and spheres, a hand as a `Gripper` from a `GripperCalibration` with `gripper`, `qualify` as a `Qualification` of `LinkQualification`s; `CollisionModel` with `load`, `save`, `to_json`, `from_json` and `assemble`), obstacles and worlds (`Obstacle.bounds`, a `Bounds` with its corners; `World.load` for MJCF scenes with the `SdfOptions` of their meshes' grids, `World.bodies` for what they move, by name, as `Body`s placed with `at`, `World.without`, `always_touching`), devices (`Device.contacts` as `Contact`s, `Device.evaluate` as an `Evaluation` under `CollisionWeights`), IK, planning with hand constraints, timing, tool paths (`follow`), whole tasks (`pick`, `place`, `handover`, `turn` with `Screw`, `pull`, their candidates as `Hold`s and `Release`s or poses, each plan's `cost`, `grasps`, `place_poses`, `handover_poses`, `handover_grasps`), held objects (`Held`, per problem as `holding`, with a `Grip` for each other hand that holds it too) and live motion (`Follower` with `FollowerOptions` and `Detour`, its `Tick`s and `FollowStatus`; `servo` with `ServoOptions`, its `ServoStep` and `ServoStatus`). Not yet: grasps of a surface (`grasps_on`, `Surface`, their options and `Grasp.moment`), rests on one and falls into one (`rests_on`, `falls_into`), training data (`datagen`, the NumPy and LeRobot exports), joining motions (`join`), distance grids and perception, `MeshModel`, `Robot.breach` and `Device.contacts_holding`. OpenUSD files need the library's `usd` feature, which these builds leave out.

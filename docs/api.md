@@ -178,7 +178,7 @@ Guide: [planning.md](planning.md#live-motion).
 | `follower.tick(&device, &worlds, now, measured)` | The state to command at `now`, given the measured state if known, and what the follower did (`Tick`, `FollowStatus`): following, replanned, re-anchored on a measured state, resumed on a detour, stopping, colliding, arrived, or blocked at rest. |
 | `follower.trajectory()`, `began()` | The trajectory it follows now, and when it began on the caller's clock. |
 | `FollowerOptions` | A replan's time `budget` and the `lead` it has to reach the robot, the spacing of the checks along the rest of the motion (`check_every`), the `plan` options, the `constraints` replans keep, what a hand holds (`holding`), how far a measured state may be from the trajectory (`tolerance`), whether it replans at all (`replan`), and a window to replan a way joined into a move in (`detour`, a `Detour { from, until, then }`). |
-| `servo(&device, &worlds, world, &state, target, &ServoOptions)` | One control step of a hand toward a pose (`ServoStep`): the next state, the `ServoStatus` (normal, slowing, halted with its clearance while braking, or arrived) and the error. |
+| `servo(&device, &worlds, world, &state, target, &ServoOptions)` | One control step of a hand toward a pose (`ServoStep`): the next state, the `ServoStatus` (normal, slowing, halted with its clearance while braking, stalled where the joints free to move cannot bring the hand nearer, or arrived), the error, and what it slows or halts for (`contacts`). |
 | `ServoOptions` | The hand, the period `dt`, the `gain`, the `linear` and `angular` caps, the `slow_within` and `halt_within` clearances, and the `damping`. |
 
 ## Training data

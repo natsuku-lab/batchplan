@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 import batchplan as bp
-from conftest import ASSETS, devices, gripper_of, ur5e
+from conftest import ASSETS, box_at, devices, gripper_of, sweep, ur5e
 
 DOWN = (1.0, 0.0, 0.0, 0.0)  # half a turn about x: the tool pointing down
 TABLE = bp.Obstacle.cuboid((0.0, 0.0, -0.02), (1.0, 1.0, 0.02))
@@ -580,6 +580,22 @@ def places(robot, device, _worlds, problems):
     return lambda: bp.place(device, worlds, tasks)
 
 
+def replanning_tick(robot, device, _worlds, _problems):
+    """A follower's tick that finds a box ahead and replans, optimizing until its budget ends."""
+    first = sweep(robot, device)
+    duration = first.duration
+    plan = bp.PlanOptions(seeds=64, iterations=2000)
+    options = bp.FollowerOptions(budget=0.2 * duration, plan=plan)
+    follower = bp.Follower(robot, 0, first, 0.0, options)
+    boxed = device.upload([bp.World([box_at(robot, first, 0.6 * duration)])])
+
+    def tick():
+        status = follower.tick(device, boxed, 0.0).status
+        assert isinstance(status, bp.FollowStatus.Replanned), status
+
+    return tick
+
+
 # Each call, with enough reaches that it takes a while on two threads: per call, the reaches and
 # what makes the call to time from them.
 LONG_CALLS = {
@@ -592,6 +608,7 @@ LONG_CALLS = {
     "ik_failures": (1000, failures_of),
     "Robot.load": (1, lambda *_: lambda: [ur5e() for _ in range(3)]),
     "Robot.assemble": (1, lambda *_: lambda: bp.Robot.assemble(two_ur5e())),
+    "Follower.tick": (1, replanning_tick),
 }
 
 

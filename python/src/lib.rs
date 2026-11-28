@@ -6,6 +6,7 @@ mod error;
 mod field;
 mod held;
 mod ik;
+mod live;
 mod plan;
 mod robot;
 mod solved;
@@ -50,6 +51,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     timing::register(m)?;
     held::register(m)?;
     tool_path::register(m)?;
+    live::register(m)?;
     task::register(m)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
