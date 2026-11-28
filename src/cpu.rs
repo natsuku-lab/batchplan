@@ -408,9 +408,9 @@ struct Stack {
 }
 
 /// Signed distance from `o` to `p` and its gradient. Mirrors `obstacle_distance` in kernels.wgsl.
-/// The collision checks call it for a distance grid, out of line: inlined into their loop over the
-/// spheres, it slowed plans among grids. They check every other obstacle with
-/// `primitive_distance`.
+// Out of line: inlined, as an x86 build of sixteen codegen units then has it, IK took 0.5% to 0.8%
+// longer on the Ryzen. The three other builds (one unit, and the M4 Pro's) keep it out of line
+// either way, to the same code.
 #[inline(never)]
 fn obstacle_distance(o: &Prepared, p: Vec3) -> (f32, Vec3) {
     match *o {
@@ -434,38 +434,21 @@ fn obstacle_distance(o: &Prepared, p: Vec3) -> (f32, Vec3) {
             rot,
             center,
             ref grid,
-        } => world::sdf_distance(rot, center, grid, p),
+        } => grid_distance(rot, center, grid, p),
     }
 }
 
-/// `obstacle_distance` with a grid's lookup out of line, for every obstacle but a grid: inlined,
-/// the lookup gave every check of a box or a sphere its stack frame and saved registers. Itself
-/// out of line, as `obstacle_distance` is, so the closures that inline the checks keep their size.
+/// A distance grid's lookup (`world::sdf_distance`).
+// Out of line: inlined into `obstacle_distance`, it gives every check of a box or a sphere its
+// stack frame and saved registers. On the Ryzen, at one codegen unit and at sixteen, `evaluate`
+// took 69% to 89% longer, IK 53% to 74% and trajectory optimization 140% to 170%; on the M4 Pro,
+// 4% to 7%, 2% to 6% and 5%.
 #[inline(never)]
-fn primitive_distance(o: &Prepared, p: Vec3) -> (f32, Vec3) {
-    match *o {
-        Prepared::Cuboid {
-            rot, center, half, ..
-        } => world::box_distance(rot, center, half, p),
-        Prepared::Sphere { center, radius } => world::sphere_distance(center, radius, p),
-        Prepared::Cylinder {
-            rot,
-            center,
-            radius,
-            half_height,
-        } => world::cylinder_distance(rot, center, radius, half_height, p),
-        Prepared::Capsule {
-            rot,
-            center,
-            radius,
-            half_length,
-        } => world::capsule_distance(rot, center, radius, half_length, p),
-        Prepared::Sdf { .. } => obstacle_distance(o, p),
-    }
+fn grid_distance(rot: Mat3, center: Vec3, grid: &SdfGrid, p: Vec3) -> (f32, Vec3) {
+    world::sdf_distance(rot, center, grid, p)
 }
 
-/// Distance without a gradient, with the grid lookup kept out of primitive contact loops.
-#[inline(never)]
+/// Distance without a gradient: a grid's value alone, which costs less than its gradient.
 fn obstacle_value(o: &Prepared, p: Vec3) -> f32 {
     match *o {
         Prepared::Sdf {
@@ -474,7 +457,7 @@ fn obstacle_value(o: &Prepared, p: Vec3) -> f32 {
             ref grid,
             ..
         } => sdf::grid_value(grid, rot.transpose() * (p - center)),
-        _ => primitive_distance(o, p).0,
+        _ => obstacle_distance(o, p).0,
     }
 }
 
@@ -577,21 +560,14 @@ fn collision_with<const GRADIENT: bool, const GRIDS: bool, const CLEARANCE: bool
                 }
             }
             if !matches!(o, Prepared::Sdf { .. }) {
-                let gap = primitive_distance(o, bc).0 - b[3];
+                let gap = obstacle_distance(o, bc).0 - b[3];
                 if gap > world_gate {
                     wmin = wmin.min(gap);
                     continue;
                 }
             }
-            // A grid's spheres go through `obstacle_distance`, every other obstacle's through
-            // `primitive_distance`, which leaves the grid's lookup out.
-            let grid = GRIDS && matches!(o, Prepared::Sdf { .. });
             for s in first as usize..(first + count) as usize {
-                let (dist, g) = if grid {
-                    obstacle_distance(o, sc[s])
-                } else {
-                    primitive_distance(o, sc[s])
-                };
+                let (dist, g) = obstacle_distance(o, sc[s]);
                 let d = dist - robot.spheres[s].radius;
                 wmin = wmin.min(d);
                 let pen = w.margin - d;
@@ -727,14 +703,9 @@ pub(crate) fn contacts(robot: &Robot, world: &CpuWorld, fk: &Fk, within: f32) ->
             if world.touch.contains(k, link) {
                 continue;
             }
-            let grid = matches!(o, Prepared::Sdf { .. });
             let mut distance = FAR;
             for s in first as usize..(first + count) as usize {
-                let d = if grid {
-                    obstacle_value(o, center(s))
-                } else {
-                    primitive_distance(o, center(s)).0
-                };
+                let d = obstacle_value(o, center(s));
                 distance = distance.min(d - robot.spheres[s].radius);
             }
             if distance < within {
