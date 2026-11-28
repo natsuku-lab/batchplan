@@ -212,12 +212,14 @@ impl World {
             .collect()
     }
 
-    /// The static collision geometry of a scene file: MJCF (`.xml`, `.mjcf`) geoms in the world
-    /// body and in bodies without joints, or OpenUSD (`.usd*`, feature `usd`) colliders outside
-    /// rigid bodies. Planes become slabs below their surface; ellipsoids become their bounding
-    /// boxes; meshes become distance grids laid out by `grids`, as convex hulls where the format
-    /// collides them that way (MJCF always, USD with `physics:approximation = "convexHull"`).
-    /// Robots in the same file are left out.
+    /// The static collision geometry of a scene file: what the file fixes in place. MJCF (`.xml`,
+    /// `.mjcf`) geoms in the world body and in bodies without joints, but for named mocap bodies,
+    /// which move ([`World::bodies`] reads them), or OpenUSD (`.usd*`, feature `usd`) colliders
+    /// outside rigid bodies. Planes become slabs below their surface; ellipsoids become their
+    /// bounding boxes; meshes become distance grids laid out by `grids`, as convex hulls where the
+    /// format collides them that way (MJCF always, USD with `physics:approximation =
+    /// "convexHull"`). Robots in the same file are left out. With [`World::bodies`], every
+    /// colliding shape of the file but the robot's, each once.
     pub fn load(path: impl AsRef<Path>, grids: &SdfOptions) -> Result<World> {
         let path = path.as_ref();
         Self::read(path, grids).map_err(|e| Error::Load {
@@ -792,18 +794,26 @@ pub struct Bounds {
 }
 
 impl World {
-    /// The rigid bodies of an MJCF scene file (`.xml`, `.mjcf`), by name, each with its collision
-    /// shapes in its own frame, for a caller that knows where each body is now, as a simulator
-    /// does: `body.at(pose)` gives a world its obstacles. A body is a named body directly in the
-    /// world body whose subtree has no joint but, at most, one free joint (`<freejoint>` or
-    /// `type="free"`) of the body's own: a prop that moves, or a fixed one. Its shapes are the
-    /// colliding geoms of its whole subtree, nested bodies included, translated as
-    /// [`World::load`] translates them, meshes as distance grids of their convex hulls laid out by
-    /// `grids`. A body whose subtree has any other joint (a door, a robot) is not one, nor are geoms
-    /// placed in the world body itself, which [`World::load`] reads; a body without a name is left
-    /// out, since nothing could place it; a body without colliding geoms is returned with no
-    /// shapes. In file order. OpenUSD files are refused with [`Error::Load`]: their bodies are read
-    /// from MJCF only.
+    /// What a scene file moves as one piece, by name, each body with its collision shapes in its
+    /// own frame, for a caller that knows where each is now, as a simulator does: `body.at(pose)`
+    /// gives a world its obstacles. [`World::load`] reads what the file fixes in place; together
+    /// they hold every colliding shape of the file but the robot's, each once.
+    ///
+    /// In MJCF (`.xml`, `.mjcf`), a body is a named body directly in the world body whose subtree
+    /// has no joint but a free joint of the body's own (`<freejoint>`, or `type="free"` from its
+    /// class too), or none on a mocap body (`mocap="true"`). Its shapes are the colliding geoms of
+    /// its whole subtree, nested bodies included, translated as [`World::load`] translates them,
+    /// meshes as distance grids of their convex hulls laid out by `grids`. A body whose subtree
+    /// has any other joint (a door, a robot) is not one; jointless bodies that are not mocap
+    /// bodies, and geoms placed in the world body itself, are [`World::load`]'s. An unnamed mocap
+    /// body is [`World::load`]'s too, since nothing could place it, and an unnamed free body fails
+    /// the load, as it fails [`World::load`]. A body without colliding geoms is returned with no
+    /// shapes. In file order.
+    ///
+    /// A free body without children whose frame MuJoCo moves to its inertial frame (`<compiler
+    /// alignfree="true"/>` or `<freejoint align="true"/>`) is refused with [`Error::Load`] naming
+    /// it: its shapes, placed by the frame MuJoCo reports, would be misplaced. OpenUSD files are
+    /// refused too: their bodies are read from MJCF only.
     pub fn bodies(path: impl AsRef<Path>, grids: &SdfOptions) -> Result<Vec<Body>> {
         let path = path.as_ref();
         Self::read_bodies(path, grids).map_err(|e| Error::Load {

@@ -16,7 +16,7 @@ pub(crate) struct Model {
     pub(crate) robot: RobotDescription,
     /// Static collision geometry, with origins in the world frame.
     pub(crate) scene: Vec<Shape>,
-    /// Top-level bodies that move as one piece, by name (MJCF only).
+    /// Bodies that move as one piece, by name: what a caller places, never in `scene`.
     pub(crate) bodies: Vec<BodyDesc>,
 }
 
@@ -27,6 +27,9 @@ pub(crate) struct BodyDesc {
     pub(crate) frame: Transform,
     /// Shapes with origins in the body's frame.
     pub(crate) shapes: Vec<Shape>,
+    /// What moves the body's frame where a simulator has it onto its inertial frame, which the
+    /// shapes cannot follow (MJCF `alignfree`): `None` where nothing does.
+    pub(crate) aligned: Option<&'static str>,
 }
 
 #[derive(Clone, Debug)]
@@ -631,10 +634,11 @@ pub(crate) fn load_scene(path: &Path) -> Result<Vec<Shape>> {
     }
 }
 
-/// Loads a scene's rigid bodies by name. Only MJCF tells them apart.
+/// Loads a scene's bodies that move as one piece, by name, refusing any whose frame a simulator
+/// moves off the one its shapes are given in.
 pub(crate) fn load_bodies(path: &Path) -> Result<Vec<BodyDesc>> {
-    match extension(path).as_deref() {
-        Some("xml" | "mjcf") => Ok(crate::mjcf::load(path)?.bodies),
+    let bodies = match extension(path).as_deref() {
+        Some("xml" | "mjcf") => crate::mjcf::load(path)?.bodies,
         Some("usd" | "usda" | "usdc" | "usdz") => bail!(
             "{}: scene bodies are read from MJCF (.xml, .mjcf); an OpenUSD scene's static \
              colliders load with World::load",
@@ -644,7 +648,14 @@ pub(crate) fn load_bodies(path: &Path) -> Result<Vec<BodyDesc>> {
             "{}: unsupported scene format (expected .xml or .mjcf)",
             path.display()
         ),
+    };
+    if let Some((name, by)) = bodies.iter().find_map(|b| Some((&b.name, b.aligned?))) {
+        bail!(
+            "free body '{name}' has its frame moved to its inertial frame by {by}, where its \
+             shapes cannot be placed: set it to false"
+        );
     }
+    Ok(bodies)
 }
 
 fn extension(path: &Path) -> Option<String> {
