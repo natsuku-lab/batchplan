@@ -8,9 +8,9 @@
 //! Body subtrees that contain a joint are the robot; bodies with no joint anywhere below them, and
 //! geoms placed directly in the world body, are the scene. Named top-level bodies that move as one
 //! piece are the scene's bodies, each with its shapes in its own frame, and not its fixed shapes:
-//! a subtree with no joint but a free one of the body's own, or a jointless mocap body. `connect` equalities close kinematic
-//! loops, which `loops.rs` solves; joints that actuators drive (directly or through a fixed tendon)
-//! drive them. `weld` equalities are ignored.
+//! a subtree with no joint but a free one of the body's own, or a jointless mocap body. `connect`
+//! equalities close kinematic loops, which `loops.rs` solves; joints that actuators drive (directly
+//! or through a fixed tendon) drive them. `weld` equalities are ignored.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
