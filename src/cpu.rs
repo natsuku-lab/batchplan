@@ -1069,15 +1069,9 @@ impl Reach {
 
     /// Steps `q` toward hand `hand`'s `target` until it is within `o`'s tolerances or
     /// `o.iterations` steps have run, as `ik_step` does without its collision push, moving only
-    /// the joints `moving` marks where it is given. Returns whether it got there. A copy for each
-    /// kind of search that steps with it (`For`), as [`Reach::pose`] and [`Reach::error`] are:
-    /// shared between a path of one hand and one that takes other hands along, they would stay
-    /// out of line of the first, which they are inlined into as its one caller.
-    #[expect(
-        clippy::extra_unused_type_parameters,
-        reason = "`For` names the kind of search the copy is for, and nothing else"
-    )]
-    pub(crate) fn reach<For>(
+    /// the joints `moving` marks where it is given. Returns whether it got there.
+    #[inline]
+    pub(crate) fn reach(
         &mut self,
         robot: &Robot,
         hand: usize,
@@ -1158,22 +1152,16 @@ impl Reach {
     }
 
     /// Hand `hand`'s pose at `q`.
-    #[expect(
-        clippy::extra_unused_type_parameters,
-        reason = "`For` names the kind of search the copy is for, and nothing else"
-    )]
-    pub(crate) fn pose<For>(&mut self, robot: &Robot, hand: usize, q: &[f32]) -> Pose {
+    #[inline]
+    pub(crate) fn pose(&mut self, robot: &Robot, hand: usize, q: &[f32]) -> Pose {
         robot.fk_into(q, &mut self.fk);
         let ee = robot.ee_links[hand];
         Pose::new(self.fk.pos[ee], Quat::from_mat3(&self.fk.rot[ee]))
     }
 
     /// How far hand `hand` is from `target` at `q`: meters, and radians.
-    #[expect(
-        clippy::extra_unused_type_parameters,
-        reason = "`For` names the kind of search the copy is for, and nothing else"
-    )]
-    pub(crate) fn error<For>(
+    #[inline]
+    pub(crate) fn error(
         &mut self,
         robot: &Robot,
         hand: usize,
