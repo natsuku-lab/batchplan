@@ -95,8 +95,9 @@ never from a switch. The table is how that rule is checked.
 - **Gaps.** A thing the change does not get right is an entry in `miru/docs/status.md` with its run,
   and is in the truth table as a known row. A rule added to hide a gap is a
   finding.
-- **Tests.** Every behaviour the change adds or fixes has a rendered scene in
-  `miru/tests/look.rs` that fails with the bug planted. Ask for the plant, or plant it yourself.
+- **Tests.** What the change adds or fixes that can break silently has a rendered scene in
+  `miru/tests/look.rs` that fails with the bug planted: ask for the plant, or plant it yourself.
+  A scene that restates another, or tests wording, is a finding too: say which to delete.
   A test that reads a simulator's truth lives in `tests/` or `examples/`, never the library.
 - **Tiers.** `miru/AGENTS.md` says which code is lasting, frozen or leaving. In frozen or
   leaving code, a new kind of claim or a new public item is a finding; so is a change there

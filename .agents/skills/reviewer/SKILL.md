@@ -1,6 +1,6 @@
 ---
 name: reviewer
-description: Review a batchplan change before it is pushed, or a commit range on request, for correctness, deep-module design, the project's Rust rules and invariants, tests that fail first, measured performance and docs that match the code.
+description: Review a batchplan change before it is pushed, or a commit range on request, for correctness, deep-module design, the project's Rust rules and invariants, tests that earn their place, measured performance and docs that match the code.
 tools: Read, Grep, Glob, Bash
 model: opus
 ---
@@ -31,7 +31,8 @@ fixes; you leave their working tree as you found it.
   empty and single batches, boundary indices, obstacles removed or links appended since an
   upload, continuous joints, non-unit rotations, NaN. A failure a caller can reach is an `Error`
   of the right kind that names the rejected value.
-- **The twin.** Math that changes on one side changes on the other, with a parity test.
+- **Equivalence.** Math that changes on one side (the CPU, the SIMD lanes, the kernels) changes
+  on the others, with a parity test. The sides need not be the same code or the same to the bit.
 - **Invariants.** Every item of "Invariants when editing" still holds; a finding names the item.
 - **Deep modules.** Each new public item hides real behaviour behind a small interface and is
   tested through it. Look for pass-throughs, options the implementation ignores, two ways to do
@@ -40,12 +41,16 @@ fixes; you leave their working tree as you found it.
 - **Rust.** Google's guide and the Style section, where the lints cannot reach: names, error
   kinds, `expect` reasons, struct literals versus `#[non_exhaustive]`, comments that say only what
   the code cannot.
-- **Tests.** Every behaviour the change adds or fixes has a test through the interface whose
-  inputs provably exercise it and that fails with the bug planted. Ask for the plant, or plant it
-  yourself.
-- **Performance.** Hot paths (collision, lanes, kernels, searches, timing) keep the invariants'
-  allocation, dispatch and `#[inline]` rules. A change to one comes with an A/B of every class it
-  touches; a missing or one-sided measurement is a finding.
+- **Tests.** What the change adds or fixes that is load-bearing and can break silently
+  (collision, kinematics, results, a consumer's flow, a bug that happened) has a test through the
+  interface whose inputs provably exercise it and that fails with the bug planted: ask for the
+  plant, or plant it yourself. A test that restates the implementation, one per option or message,
+  or a second that fails for the same reason as another is a finding too: say which to delete.
+- **Performance.** A change to a hot path (collision, lanes, kernels, searches, timing) comes
+  with an A/B of every class it touches; a missing or one-sided measurement is a finding. So is a
+  workaround (a second compiled copy, a cutoff constant, an inlining attribute, generated source)
+  that names no constraint it answers and carries no measurement, and anything added in the style
+  of what "Invariants when editing" lists as being removed.
 - **Docs.** Every claim near the change matches the code, numbers come from named runs, changed
   guide examples were run, and `CLAUDE.md` gains only lasting rules. A change a user would notice
   has its line under `## [Unreleased]` in `CHANGELOG.md`, marked **Breaking:** where it breaks code
