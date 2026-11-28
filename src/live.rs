@@ -1087,9 +1087,8 @@ fn slowed_for(
 /// Given `lost`, a Jacobian (6 rows of one column per joint) and a twist, it adds to the twist
 /// what each joint it so brakes for the end `qdot` asks it toward, no longer moves the way `qdot`
 /// asks, and would brake too on a step from the state it commands, would have given the hand at
-/// its velocity in `qdot`. A joint
-/// still turning toward its end while it brakes is not held yet, nor is one brought to rest a hair
-/// short of its end that the next step lets creep on.
+/// its velocity in `qdot`. A joint still turning toward its end while it brakes is not held yet,
+/// nor is one brought to rest a hair short of its end that the next step lets creep on.
 fn command(
     robot: &Robot,
     state: &JointState,
