@@ -52,6 +52,38 @@ Link names are resolved when the worlds are uploaded, against the device's robot
 
 `World::load(path, &SdfOptions)` reads the static geometry of an MJCF or OpenUSD scene as obstacles. Planes become slabs and ellipsoids their bounding boxes. Meshes become distance grids of their convex hulls where the format collides them that way: MJCF always (as MuJoCo does), USD when `physics:approximation` is `convexHull`. Other USD approximations use the exact mesh.
 
+### Bodies that move
+
+`World::load` leaves out every body with a joint, a free joint included. For props a simulator moves, `World::bodies(path, &SdfOptions)` reads an MJCF scene's rigid bodies by name, each with its collision shapes in its own frame, and `body.at(pose)` places them with the body's frame at `pose`, as the simulator has it now (MuJoCo's `data.xpos` and `data.xquat` for the body):
+
+- A body is a named body directly in the world body whose subtree has no joint but, at most, one free joint (`<freejoint>` or `type="free"`, from its class too) of the body's own: a prop on a free joint, or a fixed one. `body.pose` is its frame where the file places it.
+- Its shapes are the colliding geoms of its whole subtree, nested bodies included, read as `World::load` reads them: primitives exact, meshes as distance grids of their convex hulls laid out by the options.
+- A body with any other joint in its subtree (a door, a lidded box, a robot) is not one, and geoms placed in the world body itself belong to no body. A body without a name is left out where it has no joint (`World::load` has its geometry) and, free, fails the load, as it fails `World::load`. A body whose geoms collide with nothing is returned with no shapes.
+- A jointless body is in both `World::load`'s obstacles and `World::bodies`: build each file into a world one way or the other.
+- OpenUSD files are refused (`Error::Load`): bodies are read from MJCF only.
+
+```rust,no_run
+use batchplan::{Error, Pose, SdfOptions, World};
+
+/// Where the simulator has a body now.
+fn pose_now(name: &str) -> Pose {
+    let _ = name;
+    Pose::IDENTITY
+}
+
+fn main() -> Result<(), Error> {
+    let grids = SdfOptions::default();
+    let fixed = World::load("scene.xml", &grids)?;
+    let props = World::bodies("props.xml", &grids)?;
+    // At every update: the fixed scene, and each prop where the simulator has it now.
+    let mut world = fixed.clone();
+    for body in &props {
+        world.obstacles.extend(body.at(pose_now(&body.name)));
+    }
+    Ok(())
+}
+```
+
 ## Distance grids
 
 An `SdfGrid` holds signed distances on a regular grid, stored as half floats and interpolated trilinearly on both devices. Worlds can share a grid through its `Arc`, and devices and exporters then store it once. `SdfOptions` lays grids out (1 cm voxels and 15 cm padding by default).

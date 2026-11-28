@@ -98,6 +98,41 @@ def test_a_scene_loads_as_a_world_without_its_robot(tmp_path):
         bp.World.load(tmp_path / "scene.usda")
 
 
+PROPS = """<mujoco>
+  <worldbody>
+    <body name="crate" pos="2 2 0.5">
+      <freejoint/>
+      <geom type="box" size="0.1 0.1 0.1"/>
+    </body>
+  </worldbody>
+</mujoco>"""
+
+
+def test_a_scenes_bodies_are_planned_around_where_they_are_placed(tmp_path, ur5e_robot):
+    # As `a_body_placed_carries_every_shape_with_it` shows in Rust.
+    path = tmp_path / "props.xml"
+    path.write_text(PROPS)
+    (crate,) = bp.World.bodies(path)
+    assert crate.name == "crate"
+    np.testing.assert_allclose(crate.pose.position, (2.0, 2.0, 0.5))
+    (box,) = crate.shapes
+    assert abs(box.distance((0.15, 0.0, 0.0)).value - 0.05) < 1e-6, "in the body's frame"
+    robot = ur5e_robot
+    goal = robot.default_q.copy()
+    goal[0] += 1.0
+    problems = [bp.PlanProblem(0, robot.default_q, goal)]
+    on_the_hand = crate.at(bp.Pose(robot.ee_pose(robot.default_q).position))
+    for device in devices(robot):
+        in_the_way = bp.plan(device, device.upload([bp.World(on_the_hand)]), problems)
+        failure = in_the_way.failures[0]
+        assert isinstance(failure, bp.PlanFailure.StartCollides), device
+        assert failure.contacts[0].obstacle == 0
+        aside = device.upload([bp.World(crate.at(crate.pose))])
+        assert bp.plan(device, aside, problems).failures == (None,), device
+    with pytest.raises(bp.LoadError, match="read from MJCF"):
+        bp.World.bodies(tmp_path / "scene.usda")
+
+
 # A cube 2 units across, at its center: its corners, then two triangles per face.
 CUBE = """\
 v -1 -1 -1

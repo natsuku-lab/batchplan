@@ -108,6 +108,7 @@ fn main() -> Result<(), Error> {
 | Motions run without stopping between them | `join` | [joins](docs/planning.md#joining-motions) |
 | A motion that comes fast and arrives slowly | `Trajectory::with_hand_speed` with a cap near the grasp (`HandSpeed::near`); many paths: `time`; in `pick`/`place`: `TaskOptions::tool_speed_near` | [timing](docs/planning.md#executable-trajectories) |
 | Running a motion while the world changes | `Follower`, `servo` | [live motion](docs/planning.md#live-motion) |
+| A simulator's moving bodies as obstacles, their true shapes where it has them now | `World::bodies` once per scene file, then `body.at(pose)` per body and update | [perception](docs/perception.md#bodies-that-move) |
 | Obstacles from depth images or point clouds | `SdfGrid`, `OccupancyMap`, `DepthImage::filtered`, `DepthImage::robot_mask` | [perception](docs/perception.md) |
 | Objects in depth images: which pixels are one thing, its shape, what it stands on, the same id from look to look | `miru::look`, in the optional crate `batchplan-miru` | [miru](miru/README.md) |
 | Which shape of a world each of a camera's readings lies on | `sdf::on_shapes` | [perception](docs/perception.md#shapes-the-caller-holds) |
