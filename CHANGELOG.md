@@ -13,12 +13,21 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 - Python: a `Pose` takes and gives a rotation scalar first, `(w, x, y, z)`, as MuJoCo orders a
   quaternion: `bp.Pose(position, rotation, scalar_first=True)` and `pose.rotation_scalar_first`.
   The guide names `mul_pose`, `inverse` and `is_unit`.
-- `World::bodies(path, &SdfOptions)` and `Body`: an MJCF scene's rigid bodies by name, each with its
-  frame in the file (`pose`) and its collision shapes in that frame (`shapes`), read as
-  `World::load` reads geoms; `Body::at(pose)` places the shapes where a simulator has the body
-  now. A body is a named body directly in the world body whose subtree has no joint but, at most,
-  a free joint of its own; a body without colliding geoms has no shapes; OpenUSD files are
-  refused. In Python, `World.bodies` and `Body`.
+- `World::bodies(path, &SdfOptions)` and `Body`: what a scene file moves as one piece, by name,
+  each body with its frame in the file (`pose`) and its collision shapes in that frame (`shapes`),
+  read as `World::load` reads geoms; `Body::at(pose)` places the shapes where a simulator has the
+  body now. `World::load` reads what the file fixes in place, so together they hold every
+  colliding shape of the file but the robot's, each once. In MJCF, a body is a named body in the
+  world body whose subtree has no joint but a free joint of its own, or a jointless mocap body; a
+  free body MuJoCo aligns with its inertial frame (`<compiler alignfree>`, `<freejoint align>`)
+  is refused by name. A body without colliding geoms has no shapes. OpenUSD files are refused.
+  In Python, `World.bodies` and `Body`. `scripts/validate_bodies.py` checks both calls against
+  MuJoCo.
+
+### Changed
+
+- **Breaking:** `World::load` leaves out named MJCF mocap bodies (`mocap="true"`): they move, and
+  their shapes now come from `World::bodies`. An unnamed one stays in the world.
 
 ## [0.13.2] - 2026-11-28
 

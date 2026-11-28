@@ -966,7 +966,7 @@ fn a_scene_is_its_fixed_world_and_its_bodies_each_thing_once() {
     let fixed = World::load(&path, &SdfOptions::default()).unwrap();
     let bodies = World::bodies(&path, &SdfOptions::default()).unwrap();
     assert_eq!(names(&bodies), ["mug", "hand"]);
-    let mut all = fixed.obstacles.clone();
+    let mut all = fixed.obstacles;
     for b in &bodies {
         all.extend(b.at(b.pose));
     }

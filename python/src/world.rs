@@ -314,8 +314,10 @@ value_class! {
             Ok(Self(Self::changed(batchplan::World::new(obstacles), changes)?))
         }
 
-        /// The static collision geometry of an MJCF scene (`.xml`, `.mjcf`): the geoms of the
-        /// world body and of bodies without joints, in the scene's frame. A robot in the same
+        /// What an MJCF scene (`.xml`, `.mjcf`) fixes in place: the geoms of the world body and of
+        /// bodies without joints, but for named mocap bodies, which move (`World.bodies` reads
+        /// them), in the scene's frame. With `World.bodies`, every colliding shape of the file
+        /// but the robot's, each once. A robot in the same
         /// file is left out, so a scene that includes its robot loads as what the robot plans
         /// around. Planes become slabs below their surface, ellipsoids their bounding boxes, and
         /// meshes distance grids of their convex hulls, as MuJoCo collides them, laid out by
@@ -331,17 +333,21 @@ value_class! {
                 .map(Self)
         }
 
-        /// The rigid bodies of an MJCF scene (`.xml`, `.mjcf`), by name, each with its collision
-        /// shapes in its own frame, for a caller that knows where each body is now, as a
-        /// simulator does: `body.at(pose)` gives a world its obstacles. A body is a named body
-        /// directly in the world body whose subtree has no joint but, at most, a free joint of
-        /// its own: a prop that moves, or a fixed one. Its shapes are the colliding geoms of its
-        /// whole subtree, as `World.load` reads them, meshes as distance grids laid out by
-        /// `options` (`SdfOptions()` if not given). Bodies with any other joint (a door, a
-        /// robot), geoms placed in the world body itself and unnamed bodies are left out; a body
-        /// without colliding geoms has no shapes. In file order. Raises `LoadError` naming the
-        /// file where it cannot be read or understood, and for OpenUSD files, whose bodies are
-        /// not read.
+        /// What an MJCF scene (`.xml`, `.mjcf`) moves as one piece, by name, each body with its
+        /// collision shapes in its own frame, for a caller that knows where each is now, as a
+        /// simulator does: `body.at(pose)` gives a world its obstacles, with MuJoCo's pose
+        /// `Pose(data.xpos[i], data.xquat[i], scalar_first=True)`. `World.load` reads what the
+        /// file fixes in place; together they hold every colliding shape but the robot's, each
+        /// once. A body is a named body directly in the world body whose subtree has no joint but
+        /// a free joint of its own, or none on a mocap body. Its shapes are the colliding geoms of
+        /// its whole subtree, as `World.load` reads them, meshes as distance grids laid out by
+        /// `options` (`SdfOptions()` if not given). Bodies with any other joint (a door, a robot)
+        /// are not bodies, and jointless bodies that are not mocap bodies are `World.load`'s, as
+        /// is an unnamed mocap body; an unnamed free body fails the load, as it fails
+        /// `World.load`. A body without colliding geoms has no shapes. In file order. Raises
+        /// `LoadError` naming the file where it cannot be read or understood, for a free body
+        /// MuJoCo aligns with its inertial frame (`alignfree`, `<freejoint align>`), naming it,
+        /// and for OpenUSD files, whose bodies are not read.
         #[staticmethod]
         #[pyo3(signature = (path, options = None))]
         fn bodies<'py>(
