@@ -938,11 +938,14 @@ fn a_body_placed_carries_every_shape_with_it() {
 
 /// Two unit cubes 2 units apart along x, in one mesh.
 fn two_cubes() -> String {
+    use std::fmt::Write;
+
     let mut obj = String::new();
     for x in [-1.5f32, 1.5] {
         for i in 0..8 {
             let corner = |bit: u32, at: f32| if i & bit != 0 { at + 0.5 } else { at - 0.5 };
-            obj += &format!("v {} {} {}\n", corner(4, x), corner(2, 0.0), corner(1, 0.0));
+            let (cx, cy, cz) = (corner(4, x), corner(2, 0.0), corner(1, 0.0));
+            writeln!(obj, "v {cx} {cy} {cz}").expect("a String takes every write");
         }
     }
     let faces = [
@@ -961,7 +964,8 @@ fn two_cubes() -> String {
     ];
     for base in [0, 8] {
         for [a, b, c] in faces {
-            obj += &format!("f {} {} {}\n", a + base, b + base, c + base);
+            let (a, b, c) = (a + base, b + base, c + base);
+            writeln!(obj, "f {a} {b} {c}").expect("a String takes every write");
         }
     }
     obj
