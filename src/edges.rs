@@ -245,18 +245,10 @@ pub(crate) fn run(
     pause: Option<&dyn Fn() -> bool>,
     scratch: &mut EdgeScratch,
 ) -> bool {
-    // One dispatch for the whole search, so the checks inline at the CPU's SIMD level; and one
-    // choice of their copy, for worlds with distance grids or without, so that neither search
-    // carries the other's checks (`cpu::collision_with`).
-    if worlds.first().is_some_and(|world| world.among_grids) {
-        dispatch!(lanes.level(), simd => {
-            run_at::<_, true>(simd, search, robot, lanes, worlds, deadline, spread, pause, scratch)
-        })
-    } else {
-        dispatch!(lanes.level(), simd => {
-            run_at::<_, false>(simd, search, robot, lanes, worlds, deadline, spread, pause, scratch)
-        })
-    }
+    // One dispatch for the whole search, so the checks inline at the CPU's SIMD level.
+    dispatch!(lanes.level(), simd => {
+        run_at(simd, search, robot, lanes, worlds, deadline, spread, pause, scratch)
+    })
 }
 
 #[inline(always)]
@@ -264,7 +256,7 @@ pub(crate) fn run(
     clippy::too_many_arguments,
     reason = "the driver lends its state to each search, apart, so they borrow separately"
 )]
-fn run_at<S: Simd, const GRIDS: bool>(
+fn run_at<S: Simd>(
     simd: S,
     search: &mut dyn Search,
     robot: &Robot,
@@ -302,16 +294,16 @@ fn run_at<S: Simd, const GRIDS: bool>(
             continue;
         };
         let world = &worlds[query.world as usize];
-        let answer = answered::<S, GRIDS>(simd, lanes, world, &query, scratch);
+        let answer = answered(simd, lanes, world, &query, scratch);
         search.answer(answer);
         scratch.buffer = query.edges;
     }
     false
 }
 
-/// The answer to `query` in its world, ruling distance grids out by their boxes with `GRIDS`.
+/// The answer to `query` in its world.
 #[inline(always)]
-fn answered<S: Simd, const GRIDS: bool>(
+fn answered<S: Simd>(
     simd: S,
     lanes: &Lanes,
     world: &CpuWorld,
@@ -328,8 +320,7 @@ fn answered<S: Simd, const GRIDS: bool>(
             let count = query.count(n);
             let mut answer = count;
             for i in 0..count {
-                let free =
-                    edge_free::<S, GRIDS>(simd, lanes, world, query.edge(i, n), query, scratch);
+                let free = edge_free(simd, lanes, world, query.edge(i, n), query, scratch);
                 if free == (wanted == Wanted::FirstValid) {
                     answer = i;
                     break;
@@ -353,11 +344,11 @@ fn answered<S: Simd, const GRIDS: bool>(
                 let s = &mut scratch.lanes;
                 let keeps = match &query.keep {
                     Some(keep) if apart => {
-                        keeps_apart::<S, GRIDS>(simd, lanes, world, q, margin, keep, region, s)
+                        keeps_apart(simd, lanes, world, q, margin, keep, region, s)
                     }
                     _ => {
                         let none = [0.0; LANES];
-                        lanes.keeps_with::<S, GRIDS, false>(simd, world, q, margin, none, region, s)
+                        lanes.keeps_with::<S, false>(simd, world, q, margin, none, region, s)
                     }
                 };
                 if !keeps {
@@ -373,7 +364,7 @@ fn answered<S: Simd, const GRIDS: bool>(
 /// Whether the edge from `a` to `b` is collision-free at its states `query.spacing` apart, and
 /// keeps the query's clearance and constraints.
 #[inline(always)]
-fn edge_free<S: Simd, const GRIDS: bool>(
+fn edge_free<S: Simd>(
     simd: S,
     lanes: &Lanes,
     world: &CpuWorld,
@@ -400,15 +391,7 @@ fn edge_free<S: Simd, const GRIDS: bool>(
         }
         let region = query.region.as_deref();
         let (states, apart) = (&s.states, [0.0; LANES]);
-        if !lanes.keeps_with::<S, GRIDS, false>(
-            simd,
-            world,
-            states,
-            margin,
-            apart,
-            region,
-            &mut s.lanes,
-        ) {
+        if !lanes.keeps_with::<S, false>(simd, world, states, margin, apart, region, &mut s.lanes) {
             return false;
         }
     }
@@ -452,7 +435,7 @@ pub(crate) fn state(a: &[f32], b: &[f32], m: usize, total: usize, out: &mut [f32
     clippy::too_many_arguments,
     reason = "the arguments of `keeps_with`, which it calls, and the keep it reads"
 )]
-fn keeps_apart<S: Simd, const GRIDS: bool>(
+fn keeps_apart<S: Simd>(
     simd: S,
     lanes: &Lanes,
     world: &CpuWorld,
@@ -469,7 +452,7 @@ fn keeps_apart<S: Simd, const GRIDS: bool>(
             for (m, c) in apart.iter_mut().zip(q.chunks(lanes.dof())) {
                 *m = keep.apart_margin(c);
             }
-            lanes.keeps_with::<S, GRIDS, true>(simd, world, q, margin, apart, region, s)
+            lanes.keeps_with::<S, true>(simd, world, q, margin, apart, region, s)
         },
     )
 }

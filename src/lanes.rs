@@ -585,27 +585,8 @@ impl Lanes {
 
     /// World and self clearance of up to eight configurations (`[k, dof]`, `k = out.len()`), as
     /// `cpu::collision` computes them with no margins.
-    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn clearance<S: Simd>(
-        &self,
-        simd: S,
-        world: &CpuWorld,
-        q: &[f32],
-        out: &mut [[f32; 2]],
-        s: &mut LaneScratch,
-    ) {
-        if world.grids {
-            self.clearance_with::<S, true>(simd, world, q, out, s);
-        } else {
-            self.clearance_with::<S, false>(simd, world, q, out, s);
-        }
-    }
-
-    /// `clearance`, ruling distance grids out by their boxes with `GRIDS`; without it, the code
-    /// worlds without grids have always run (`cpu::collision_with`).
-    #[inline(always)]
-    pub(crate) fn clearance_with<S: Simd, const GRIDS: bool>(
         &self,
         simd: S,
         world: &CpuWorld,
@@ -625,21 +606,10 @@ impl Lanes {
                 if world.touch.contains(k, link) {
                     continue;
                 }
-                if matches!(o, Prepared::Sdf { .. }) {
-                    if GRIDS {
-                        let gap = grid_gap(&world.boxes[k], bc, b[3]);
-                        let near = gap.simd_le(zero);
-                        wmin = wmin.min(if near.any_true() {
-                            near.select(self.spheres_clearance(simd, o, first, end, s), gap)
-                        } else {
-                            gap
-                        });
-                    } else {
-                        wmin = wmin.min(self.spheres_clearance(simd, o, first, end, s));
-                    }
-                    continue;
-                }
-                let gap = distance(o, bc) - b[3];
+                let gap = match o {
+                    Prepared::Sdf { .. } => grid_gap(&world.boxes[k], bc, b[3]),
+                    _ => distance(o, bc) - b[3],
+                };
                 let near = gap.simd_le(zero);
                 if near.any_true() {
                     wmin =
@@ -715,31 +685,21 @@ impl Lanes {
         region: Option<&Region>,
         s: &mut LaneScratch,
     ) -> bool {
-        match (world.grids, apart.iter().any(|&a| a > 0.0)) {
-            (true, true) => {
-                self.keeps_with::<S, true, true>(simd, world, q, margin, apart, region, s)
-            }
-            (true, false) => {
-                self.keeps_with::<S, true, false>(simd, world, q, margin, apart, region, s)
-            }
-            (false, true) => {
-                self.keeps_with::<S, false, true>(simd, world, q, margin, apart, region, s)
-            }
-            (false, false) => {
-                self.keeps_with::<S, false, false>(simd, world, q, margin, apart, region, s)
-            }
+        if apart.iter().any(|&a| a > 0.0) {
+            self.keeps_with::<S, true>(simd, world, q, margin, apart, region, s)
+        } else {
+            self.keeps_with::<S, false>(simd, world, q, margin, apart, region, s)
         }
     }
 
-    /// `keeps`, ruling distance grids out by their boxes with `GRIDS`; without it, the code
-    /// worlds without grids have always run (`cpu::collision_with`). With `APART`, pairs of links
-    /// must also keep `apart[lane]` between their spheres, self-collision buffers included.
+    /// `keeps`, where with `APART` pairs of links must also keep `apart[lane]` between their
+    /// spheres, self-collision buffers included.
     #[inline(always)]
     #[expect(
         clippy::too_many_arguments,
         reason = "inlined into the searches' loops, which hold each of them"
     )]
-    pub(crate) fn keeps_with<S: Simd, const GRIDS: bool, const APART: bool>(
+    pub(crate) fn keeps_with<S: Simd, const APART: bool>(
         &self,
         simd: S,
         world: &CpuWorld,
@@ -774,13 +734,11 @@ impl Lanes {
                     continue;
                 }
                 // Within the link's bounding sphere's reach of an obstacle, check its spheres.
-                if GRIDS
-                    && matches!(o, Prepared::Sdf { .. })
-                    && !grid_reached(&world.boxes[k], bc, reach).any_true()
-                {
-                    continue;
-                }
-                if !matches!(o, Prepared::Sdf { .. }) && !within(o, bc, reach).any_true() {
+                let reached = match o {
+                    Prepared::Sdf { .. } => grid_reached(&world.boxes[k], bc, reach),
+                    _ => within(o, bc, reach),
+                };
+                if !reached.any_true() {
                     continue;
                 }
                 self.place(simd, link, s);

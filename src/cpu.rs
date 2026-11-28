@@ -55,14 +55,9 @@ pub(crate) struct CpuBackend {
 }
 
 impl CpuBackend {
-    /// World and self clearance of each configuration of `q` in its world of `prepared`, ruling
-    /// distance grids out by their boxes with `GRIDS` (`Backend::clearance`).
-    fn clearances<const GRIDS: bool>(
-        &self,
-        prepared: &CpuWorlds,
-        item_world: &[u32],
-        q: &[f32],
-    ) -> Vec<[f32; 2]> {
+    /// World and self clearance of each configuration of `q` in its world of `prepared`
+    /// (`Backend::clearance`).
+    fn clearances(&self, prepared: &CpuWorlds, item_world: &[u32], q: &[f32]) -> Vec<[f32; 2]> {
         let n = self.robot.dof();
         let level = self.lanes.level();
         let mut out = vec![[0.0; 2]; item_world.len()];
@@ -79,7 +74,7 @@ impl CpuBackend {
                     &mut c[start..end],
                 );
                 dispatch!(level, simd => {
-                    self.lanes.clearance_with::<_, GRIDS>(simd, world, q, c, scratch)
+                    self.lanes.clearance(simd, world, q, c, scratch)
                 });
                 start = end;
             }
@@ -216,12 +211,6 @@ pub(crate) struct BoundingSphere {
 /// obstacles, scan faster than the obstacles' whole records. With them, the links that may touch
 /// each obstacle, which every check skips.
 pub(crate) struct CpuWorld {
-    /// Whether an obstacle is a distance grid: the checks then run the copy of their code that
-    /// rules grids out, and otherwise the code worlds without grids have always run.
-    pub(crate) grids: bool,
-    /// Whether a world uploaded with this one holds a distance grid: a search, which learns its
-    /// world with its first query, chooses its copy of the checks by this, before any.
-    pub(crate) among_grids: bool,
     pub(crate) obstacles: Vec<Prepared>,
     pub(crate) bounds: Vec<BoundingSphere>,
     /// In a world that holds a distance grid, each grid's box at its obstacle's index, unread for
@@ -235,7 +224,7 @@ pub(crate) type CpuWorlds = Vec<CpuWorld>;
 
 /// `worlds` for checks of `robot`, whose links their touches name.
 pub(crate) fn prepare(robot: &Robot, worlds: &[World]) -> Result<CpuWorlds> {
-    let prepared: Result<CpuWorlds> = worlds
+    worlds
         .iter()
         .enumerate()
         .map(|(i, s)| {
@@ -315,21 +304,13 @@ pub(crate) fn prepare(robot: &Robot, worlds: &[World]) -> Result<CpuWorlds> {
                 .touch_sets(robot)
                 .map_err(|e| Error::Input(format!("world {i}: {e}")))?;
             Ok(CpuWorld {
-                grids,
-                among_grids: false,
                 obstacles,
                 bounds,
                 boxes,
                 touch,
             })
         })
-        .collect();
-    let mut prepared = prepared?;
-    let among_grids = prepared.iter().any(|world| world.grids);
-    for world in &mut prepared {
-        world.among_grids = among_grids;
-    }
-    Ok(prepared)
+        .collect()
 }
 
 struct CollisionOut {
@@ -466,7 +447,12 @@ fn obstacle_value(o: &Prepared, p: Vec3) -> f32 {
 /// values outside the box may lie below the distance to it. A grid's values are interpolated, so
 /// its own distance from `p` bounds nothing. Mirrors `grid_gap` in the kernels of worlds with
 /// grids.
-#[inline(always)]
+// Out of line, as the grid's lookup is (`grid_distance`): inlined into `collision`'s loop over the
+// obstacles, it cost worlds without a grid, against the copy of the checks they had of their own,
+// 2.3% more instructions in `evaluate` and 1.4% in trajectory optimization on the M4 Pro (out of
+// line, 1.0% and 0.4%), and IK and trajectory optimization 1.2% and 1.7% on the Ryzen (0.4%,
+// 0.6%), at one codegen unit.
+#[inline(never)]
 pub(crate) fn grid_gap(grid: &GridBox, p: Vec3, radius: f32) -> f32 {
     world::box_distance(grid.rot, grid.mid, grid.half, p)
         .0
@@ -483,40 +469,6 @@ pub(crate) fn grid_gap(grid: &GridBox, p: Vec3, radius: f32) -> f32 {
 // the line search, which cost 5% of CPU planning.
 #[inline(always)]
 fn collision<const GRADIENT: bool, const CLEARANCE: bool>(
-    robot: &Robot,
-    world: &CpuWorld,
-    fk: &Fk,
-    w: &CollisionWeights,
-    grad: &mut [f32],
-    buffers: &mut CollisionBuffers,
-) -> CollisionOut {
-    if world.grids {
-        collision_among_grids::<GRADIENT, CLEARANCE>(robot, world, fk, w, grad, buffers)
-    } else {
-        collision_with::<GRADIENT, false, CLEARANCE>(robot, world, fk, w, grad, buffers)
-    }
-}
-
-/// `collision` in a world that holds a distance grid. Out of line: inlined beside the copy for
-/// worlds without grids it doubles every caller, and `ik_step`, grown past what is inlined into
-/// the loop over its steps, made IK 7% slower in worlds without a grid.
-#[inline(never)]
-fn collision_among_grids<const GRADIENT: bool, const CLEARANCE: bool>(
-    robot: &Robot,
-    world: &CpuWorld,
-    fk: &Fk,
-    w: &CollisionWeights,
-    grad: &mut [f32],
-    buffers: &mut CollisionBuffers,
-) -> CollisionOut {
-    collision_with::<GRADIENT, true, CLEARANCE>(robot, world, fk, w, grad, buffers)
-}
-
-/// `collision`, ruling distance grids out by their boxes with `GRIDS`. Without it the code has no
-/// such branch: a branch more in these loops slows them by percents, so the rule is compiled into a
-/// copy.
-#[inline(always)]
-fn collision_with<const GRADIENT: bool, const GRIDS: bool, const CLEARANCE: bool>(
     robot: &Robot,
     world: &CpuWorld,
     fk: &Fk,
@@ -552,19 +504,13 @@ fn collision_with<const GRADIENT: bool, const GRIDS: bool, const CLEARANCE: bool
             if world.touch.contains(k, link) {
                 continue;
             }
-            if GRIDS && matches!(o, Prepared::Sdf { .. }) {
-                let gap = grid_gap(&world.boxes[k], bc, b[3]);
-                if gap > world_gate {
-                    wmin = wmin.min(gap);
-                    continue;
-                }
-            }
-            if !matches!(o, Prepared::Sdf { .. }) {
-                let gap = obstacle_distance(o, bc).0 - b[3];
-                if gap > world_gate {
-                    wmin = wmin.min(gap);
-                    continue;
-                }
+            let gap = match o {
+                Prepared::Sdf { .. } => grid_gap(&world.boxes[k], bc, b[3]),
+                _ => obstacle_distance(o, bc).0 - b[3],
+            };
+            if gap > world_gate {
+                wmin = wmin.min(gap);
+                continue;
             }
             for s in first as usize..(first + count) as usize {
                 let (dist, g) = obstacle_distance(o, sc[s]);
@@ -2013,14 +1959,7 @@ impl Backend for CpuBackend {
     }
 
     fn clearance(&self, worlds: &Worlds, item_world: &[u32], q: &[f32]) -> Result<Vec<[f32; 2]>> {
-        let prepared: &CpuWorlds = worlds.prepared();
-        // One copy of the checks for the call: the one that rules distance grids out where a
-        // world uploaded holds one, and otherwise the one worlds without grids have always run.
-        if prepared.first().is_some_and(|world| world.among_grids) {
-            Ok(self.clearances::<true>(prepared, item_world, q))
-        } else {
-            Ok(self.clearances::<false>(prepared, item_world, q))
-        }
+        Ok(self.clearances(worlds.prepared(), item_world, q))
     }
 
     fn search(&self, worlds: &Worlds, searches: &mut [&mut dyn Search], deadline: Option<Instant>) {
