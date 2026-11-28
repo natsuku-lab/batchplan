@@ -2,14 +2,16 @@
 //!
 //! Spheres follow the voxel method cuRobo uses for robot models: interior grid points become
 //! candidate spheres that touch the surface, and a greedy cover picks the candidates that reach
-//! the most surface samples. The overhang allowed while covering is each link's tolerance, scaled
-//! by one factor searched for across the whole robot, and a final inflation grows spheres until
-//! every sample is inside one. Samples no candidate reaches, on parts too thin for the grid, get
+//! the most surface samples. The overhang allowed while covering is each link's tolerance: one
+//! kept as given, or the default scaled by one factor searched for across the links not kept, so
+//! they share what the budget leaves the kept ones. A final inflation grows spheres until every
+//! sample is inside one. Samples no candidate reaches, on parts too thin for the grid, get
 //! candidates of their own along their inward normals, and dense samples the inflation would grow
 //! a sphere more than twice the overhang to reach join the samples the cover is chosen on: so no
-//! sphere of closed geometry reaches farther than twice its link's scaled tolerance, which falls as
-//! the budget grows. Where the budget reaches the tolerances, what it has left holds spheres
-//! tighter: the least growth past them it affords, down to none, every link within its own.
+//! sphere of closed geometry reaches farther than twice its link's tolerance at its own scale, 1
+//! for a kept one, which falls as the budget grows. Where the budget reaches the tolerances, what
+//! it has left holds spheres tighter: the least growth past them it affords, down to none, every
+//! link within its own.
 //! Parts thinner than `MIN_TANGENT_DEPTH`, and vertices whose averaged normal leads out of the
 //! geometry, get no candidates of their own and may reach a little past those bounds.
 //!
@@ -42,10 +44,17 @@ use crate::world::{self, Obstacle};
 pub struct SphereOptions {
     /// Spheres for the whole robot, at most. It caps the robot's own spheres only: an object it
     /// holds ([`AttachedObject::spheres`](crate::AttachedObject::spheres),
-    /// [`Held::spheres`](crate::Held::spheres)) takes as many as its `tolerance` does.
+    /// [`Held::spheres`](crate::Held::spheres)) takes as many as its `tolerance` does. The links
+    /// [`RobotOptions::sphere_tolerances`](crate::RobotOptions::sphere_tolerances) names take what
+    /// their tolerances need first, and the rest share what is left: a budget that cannot hold the
+    /// named links with one sphere for each other link is a load error that says how many spheres
+    /// they take.
     pub budget: usize,
     /// How far spheres may reach beyond the geometry (meters) before the fit spends more of the
-    /// budget. When the budget cannot reach it, the fit uses the smallest overhang it can. An
+    /// budget: every link's but those
+    /// [`RobotOptions::sphere_tolerances`](crate::RobotOptions::sphere_tolerances) names. When the
+    /// budget cannot reach it, the fit uses the smallest overhang it can, the same for every link
+    /// it applies to, with the spheres the named links leave ([`LinkQualification::tolerance`]). An
     /// object a robot holds always reaches it, however many spheres that takes, and its spheres
     /// hold all of it, but for rounding, unless `max_overhang` holds them back (a box's, a
     /// cylinder's and a capsule's still hold all of it, within the smaller of the two, but under a
@@ -418,6 +427,7 @@ impl LinkFit {
         LinkQualification {
             link: link.to_string(),
             spheres: spheres.len(),
+            tolerance: None,
             overhang,
             uncovered: count as f32 / self.dense.len().max(1) as f32,
             gap,
@@ -730,6 +740,15 @@ pub struct LinkQualification {
     pub link: String,
     /// How many collision spheres it has.
     pub spheres: usize,
+    /// The tolerance its spheres were fitted to (meters): its own, where
+    /// [`RobotOptions::sphere_tolerances`](crate::RobotOptions::sphere_tolerances) names it, which
+    /// the fit keeps; else [`SphereOptions::tolerance`] scaled up by what the budget left the links
+    /// not named, the same for all of them. Closed geometry's spheres reach at most twice it, but
+    /// for parts thinner than a tenth of a millimeter and vertices whose averaged normal leads out
+    /// of the geometry. `None` for spheres not fitted as the robot loaded: a
+    /// collision model's ([`RobotOptions::collision_model`](crate::RobotOptions::collision_model))
+    /// and an attached object's.
+    pub tolerance: Option<f32>,
     /// How far its spheres reach beyond its geometry, at most (meters): a sphere's radius less
     /// how deep its center lies inside.
     pub overhang: f32,
@@ -768,22 +787,27 @@ pub(crate) fn measure(
     Some(fit.measure(link, spheres))
 }
 
-/// The smallest scale, from 1 up, of every link's tolerance (`tolerances`, per link) at which the
-/// greedy covers of all links fit in `o.budget` spheres. `near`, the scale of an earlier search of
-/// the same links, narrows the search to around it.
+/// The smallest scale, from 1 up, of the tolerance of each link not `kept` (`tolerances`, per
+/// link) at which the greedy covers of those links fit in `budget` spheres. `near`, the scale of an
+/// earlier search of the same links, narrows the search to around it.
 fn search_scale(
     fits: &[Option<LinkFit>],
     tolerances: &[f32],
-    o: &SphereOptions,
+    kept: &[bool],
+    budget: usize,
     near: Option<f32>,
 ) -> f32 {
+    let scaled = || {
+        let links = fits.iter().zip(tolerances).zip(kept);
+        let scaled = links.filter(|(_, kept)| !**kept);
+        scaled.filter_map(|((f, &tolerance), _)| Some((f.as_ref()?, tolerance)))
+    };
     let fits_budget = |scale: f32| {
         let mut total = 0;
-        for (f, &tolerance) in fits.iter().zip(tolerances) {
-            let Some(f) = f else { continue };
-            let (picks, left) = f.greedy(tolerance * scale, (o.budget - total).saturating_add(1));
+        for (f, tolerance) in scaled() {
+            let (picks, left) = f.greedy(tolerance * scale, (budget - total).saturating_add(1));
             total += picks.len() + usize::from(!left.is_empty());
-            if total > o.budget {
+            if total > budget {
                 return false;
             }
         }
@@ -794,8 +818,7 @@ fn search_scale(
     }
     // A scale at which one sphere covers any link.
     let mut top = 1.0f32;
-    for (f, &tolerance) in fits.iter().zip(tolerances) {
-        let Some(f) = f else { continue };
+    for (f, tolerance) in scaled() {
         let (lo_corner, hi_corner) = f
             .samples
             .iter()
@@ -832,38 +855,58 @@ pub(crate) struct Fitted {
     pub(crate) overhang: f32,
     /// The largest of each link's overhang over its tolerance.
     pub(crate) relative_overhang: f32,
-    /// What every link's tolerance was scaled by for the budget: 1 where it reached them.
+    /// What the tolerance of every link not kept was scaled by for the budget: 1 where it reached
+    /// them.
     pub(crate) scale: f32,
 }
 
-/// Spheres for each link's meshes (in the link frame), at most `o.budget` in total. Where the
-/// budget reaches every tolerance (`tolerances`, per link), each closed link's overhang is at most
-/// its tolerance times the least growth, from 1 to `BOUND_GROWTH`, the budget affords; otherwise at
-/// most twice its tolerance scaled up by the smallest factor the budget can achieve; but for the
-/// parts the module doc names. A budget of `usize::MAX` reaches every tolerance: the covers pick
-/// as many spheres as the tolerances take, at most one per sample. With `surface` (a held
-/// object's, whose budget is that), one link's spheres contain those points of its surface in
-/// place of random samples, its candidates take in its samples' medial balls ([`LinkFit::new`]),
-/// and one cover reaches them within the tolerance, with no scale to search for. With
-/// `parallel`, the work runs on the current rayon pool; without, on the calling thread alone,
-/// without registering it with any pool.
+/// Why [`fit`] cannot keep the tolerances it was told to: the links that keep theirs take more
+/// spheres than the budget has once every other link with geometry has one.
+#[derive(Debug)]
+pub(crate) struct Shortfall {
+    /// Per link, the spheres its cover takes at its kept tolerance: 0 for a link not kept.
+    pub(crate) taken: Vec<usize>,
+    /// The links with geometry not kept, each of which takes a sphere at least.
+    pub(crate) others: usize,
+}
+
+/// Spheres for each link's meshes (in the link frame), at most `o.budget` in total. A link's
+/// tolerance is its entry of `kept`, which no budget scales, or `o.tolerance` where that is
+/// `None`. Where the budget reaches every tolerance, each closed link's overhang is at most its
+/// tolerance times the least growth, from 1 to `BOUND_GROWTH`, the budget affords; otherwise at
+/// most twice its tolerance at its own scale: 1 for a kept one, and for the others the smallest
+/// factor the budget the kept links leave can achieve; but for the parts the module doc names. A
+/// [`Shortfall`] where the kept links' covers and one sphere for each other link with geometry
+/// are more than the budget. A budget of `usize::MAX` reaches every tolerance: the covers pick as
+/// many spheres as the tolerances take, at most one per sample. With `surface` (a held object's,
+/// whose budget is that), one link's spheres contain those points of its surface in place of
+/// random samples, its candidates take in its samples' medial balls ([`LinkFit::new`]), and one
+/// cover reaches them within the tolerance, with no scale to search for. With `parallel`, the work
+/// runs on the current rayon pool; without, on the calling thread alone, without registering it
+/// with any pool.
 pub(crate) fn fit(
     links: &[Vec<TriMesh>],
-    tolerances: &[f32],
+    kept: &[Option<f32>],
     o: &SphereOptions,
     parallel: bool,
     surface: Option<&[(Vec3, Vec3)]>,
-) -> Fitted {
+) -> Result<Fitted, Shortfall> {
     debug_assert!(o.check().is_ok(), "callers check the options");
     debug_assert_eq!(
         links.len(),
-        tolerances.len(),
-        "callers give each link a tolerance"
+        kept.len(),
+        "callers say of each link whether it is kept"
     );
     debug_assert!(
         surface.is_none() || links.len() == 1,
         "a surface is one link's"
     );
+    let tolerances: Vec<f32> = kept.iter().map(|t| t.unwrap_or(o.tolerance)).collect();
+    let tolerances = tolerances.as_slice();
+    let kept: Vec<bool> = kept.iter().map(Option::is_some).collect();
+    let kept = kept.as_slice();
+    // Link `i`'s scale where the others' is `scale`.
+    let at = |i: usize, scale: f32| if kept[i] { 1.0 } else { scale };
     let mut rng = Rng::new(o.rng_seed);
     let mut fits: Vec<Option<LinkFit>> = links
         .iter()
@@ -874,11 +917,12 @@ pub(crate) fn fit(
     // at most `BOUND_GROWTH` overhangs to reach every dense sample. Refining adds samples, so the
     // covers may outgrow the budget: then search again from that scale, which only grows.
     let cover = |fits: &mut [Option<LinkFit>], scale: f32, growth: f32| -> Vec<Vec<usize>> {
-        fits.iter_mut()
-            .zip(tolerances)
-            .map(|(f, &tolerance)| {
-                f.as_mut()
-                    .map_or(vec![], |f| f.refined_cover(tolerance * scale, growth))
+        let links = fits.iter_mut().zip(tolerances).enumerate();
+        links
+            .map(|(i, (f, &tolerance))| {
+                f.as_mut().map_or(vec![], |f| {
+                    f.refined_cover(tolerance * at(i, scale), growth)
+                })
             })
             .collect()
     };
@@ -907,7 +951,29 @@ pub(crate) fn fit(
         let covers = cover(&mut fits, 1.0, 1.0);
         (1.0, grown(&fits, &covers))
     } else {
-        let mut scale = search_scale(&fits, tolerances, o, None);
+        // The kept links' covers, which no scale changes, take their spheres first; the others
+        // share what is left.
+        let mut left = o.budget;
+        if kept.contains(&true) {
+            let links = fits.iter_mut().zip(tolerances).zip(kept);
+            let taken: Vec<usize> = links
+                .map(|((f, &tolerance), &kept)| match f {
+                    Some(f) if kept => f.refined_cover(tolerance, BOUND_GROWTH).len(),
+                    _ => 0,
+                })
+                .collect();
+            let others = fits
+                .iter()
+                .zip(kept)
+                .filter(|(f, kept)| f.is_some() && !**kept);
+            let others = others.count();
+            let named: usize = taken.iter().sum();
+            if named + others > o.budget {
+                return Err(Shortfall { taken, others });
+            }
+            left -= named;
+        }
+        let mut scale = search_scale(&fits, tolerances, kept, left, None);
         let mut picks: Option<Vec<Vec<usize>>> = None;
         for _ in 0..MAX_SEARCHES {
             let covers = cover(&mut fits, scale, BOUND_GROWTH);
@@ -915,15 +981,15 @@ pub(crate) fn fit(
                 picks = Some(covers);
                 break;
             }
-            scale = search_scale(&fits, tolerances, o, Some(scale));
+            scale = search_scale(&fits, tolerances, kept, left, Some(scale));
         }
         // Past the searches, the covers the last one counted, which keep to the budget.
         let picks = picks.unwrap_or_else(|| {
-            fits.iter()
-                .zip(tolerances)
-                .map(|(f, &tolerance)| {
+            let links = fits.iter().zip(tolerances).enumerate();
+            links
+                .map(|(i, (f, &tolerance))| {
                     f.as_ref()
-                        .map_or(vec![], |f| f.greedy(tolerance * scale, usize::MAX).0)
+                        .map_or(vec![], |f| f.greedy(tolerance * at(i, scale), usize::MAX).0)
                 })
                 .collect()
         });
@@ -967,12 +1033,12 @@ pub(crate) fn fit(
             }
         }
     }
-    Fitted {
+    Ok(Fitted {
         overhang: fitted.iter().map(|f| f.1).fold(0.0, f32::max),
         relative_overhang: relative(&fitted),
         spheres: fitted.into_iter().map(|f| f.0).collect(),
         scale,
-    }
+    })
 }
 
 /// Spheres for an attached object's `shapes` (in its link's frame) without fitting, where every

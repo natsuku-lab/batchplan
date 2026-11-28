@@ -42,9 +42,13 @@ value_class! {
     SphereOptions(batchplan::SphereOptions) {
         /// Spheres for the whole robot, at most. It caps the robot's own spheres only: an object
         /// it holds (`AttachedObject.spheres`, `Held.spheres`) takes as many as its tolerance does.
+        /// The links `RobotOptions.sphere_tolerances` names take what their tolerances need first,
+        /// and the rest share what is left.
         budget: usize,
         /// How far spheres may reach beyond the geometry (meters) before the fit spends more of
-        /// the budget. When the budget cannot reach it, the fit uses the smallest overhang it can.
+        /// the budget: every link's but those `RobotOptions.sphere_tolerances` names. When the
+        /// budget cannot reach it, the fit uses the smallest overhang it can, the same for every
+        /// link it applies to, with the spheres the named links leave.
         /// An object a robot holds always reaches it, however many spheres that takes, and is
         /// held whole by its spheres unless `max_overhang` holds them back.
         tolerance: f32,
@@ -250,7 +254,12 @@ value_class! {
         spheres: batchplan::SphereOptions,
         /// Per link, by name: how far its spheres may reach beyond its geometry (meters), in place
         /// of `spheres.tolerance`, as fingers fitted tighter than the arm so they can grasp small
-        /// objects.
+        /// objects. A tolerance named here is kept: these links take the spheres they need first,
+        /// and the links not named share what the budget leaves, all at `spheres.tolerance`
+        /// scaled up by one factor where it is short. Name the hands' links to give them the
+        /// budget first. A budget that cannot hold the named links, with one sphere for each other
+        /// link, is a `LoadError` that says how many spheres they take: raise the budget or name
+        /// fewer links.
         sphere_tolerances: HashMap<String, f32>,
         /// A MoveIt SRDF's text, whose disabled collision pairs are added to the collision
         /// model's.
@@ -484,6 +493,15 @@ impl LinkQualification {
         self.0.spheres
     }
 
+    /// The tolerance its spheres were fitted to (meters): its own, where
+    /// `RobotOptions.sphere_tolerances` names it, which the fit keeps; else
+    /// `SphereOptions.tolerance` scaled up by what the budget left the links not named. `None`
+    /// for spheres a collision model gave and an attached object's.
+    #[getter]
+    fn tolerance(&self) -> Option<f64> {
+        self.0.tolerance.map(field::shortest)
+    }
+
     /// How far its spheres reach beyond its geometry, at most (meters).
     #[getter]
     fn overhang(&self) -> f64 {
@@ -515,15 +533,17 @@ impl LinkQualification {
         let batchplan::LinkQualification {
             link,
             spheres,
+            tolerance,
             overhang,
             uncovered,
             gap,
             thickness,
             ..
         } = &self.0;
+        let tolerance = tolerance.map_or("None".to_string(), |t| t.to_string());
         format!(
-            "LinkQualification(link={link:?}, spheres={spheres}, overhang={overhang}, \
-             uncovered={uncovered}, gap={gap}, thickness={thickness})"
+            "LinkQualification(link={link:?}, spheres={spheres}, tolerance={tolerance}, \
+             overhang={overhang}, uncovered={uncovered}, gap={gap}, thickness={thickness})"
         )
     }
 }

@@ -119,6 +119,8 @@ print(free)  # (): nothing
 print(blocked[0])  # the deepest overlap: a link of the hand in the ball, obstacle 1
 ```
 
+Each link `sphere_tolerances` names keeps its tolerance and takes the spheres it needs first; the others share what the budget leaves, and `link.tolerance` says what each was fitted to. A budget too small for the links named raises `LoadError` with how many spheres they take.
+
 `device.evaluate(worlds, item_world, q, weights)` gives the same configurations' clearances, collision cost and its gradient as arrays (`Evaluation`).
 
 ## Live motion

@@ -16,7 +16,7 @@ use crate::description::{
 };
 use crate::error::{self, Error, ensure_input, input};
 use crate::gripper::{Gripper, GripperCalibration};
-use crate::spheres::{self, Qualification, SphereOptions};
+use crate::spheres::{self, LinkQualification, Qualification, SphereOptions};
 use crate::types::Pose;
 use crate::world::{self, Obstacle};
 
@@ -334,9 +334,13 @@ pub struct RobotOptions {
     pub spheres: SphereOptions,
     /// Per link, by name: how far its spheres may reach beyond its geometry (meters), in place of
     /// `spheres.tolerance`, as fingers fitted tighter than the arm so they can grasp small objects.
-    /// Each link's spheres reach as far as its tolerance, or where the budget cannot reach every
-    /// tolerance, as far as every tolerance scaled up by one factor: a tighter link costs the
-    /// others overhang.
+    /// A tolerance named here is kept: these links take the spheres their tolerances need first,
+    /// and the links not named share what the budget leaves, at `spheres.tolerance` scaled up by
+    /// one factor where it is short, so a tighter named link costs the others overhang. To give a
+    /// hand the budget first, name its links. A budget that cannot hold the named links, with one
+    /// sphere for each other link with geometry, is an `Error::Load` that says how many spheres
+    /// they take and which take the most: raise the budget, or name fewer links. Naming every
+    /// link asks for all of them. [`LinkQualification::tolerance`] reports what each link got.
     pub sphere_tolerances: HashMap<String, f32>,
     /// A MoveIt SRDF's text, whose disabled collision pairs are added to the collision model's.
     pub srdf: Option<String>,
@@ -415,6 +419,9 @@ pub struct Robot {
     collision_model: CollisionModel,
     /// How spheres are fitted to its links (`RobotOptions::spheres`), which `qualify` samples by.
     sphere_options: SphereOptions,
+    /// Per link with geometry, the tolerance its spheres were fitted to as it loaded: none where
+    /// the options gave the collision model.
+    fitted_tolerances: HashMap<String, f32>,
     /// Names of attached objects, each a fixed link at the end of `links`.
     attached: Vec<String>,
     /// The links locked joints move.
@@ -725,10 +732,8 @@ impl Robot {
             "a budget of {} spheres cannot cover {with_geometry} links with geometry",
             o.budget
         );
-        let tolerances: Vec<f32> = self
-            .links
-            .iter()
-            .map(|link| tolerances.get(&link.name).copied().unwrap_or(o.tolerance))
+        let kept: Vec<Option<f32>> = (self.links.iter())
+            .map(|link| tolerances.get(&link.name).copied())
             .collect();
         if o.max_overhang.is_some() {
             for (link, meshes) in self.links.iter().zip(&meshes) {
@@ -742,12 +747,39 @@ impl Robot {
             }
         }
         let fitted = spheres::fit(
-            &meshes,
-            &tolerances,
-            o,
-            /* parallel */ true,
-            /* surface */ None,
-        );
+            &meshes, &kept, o, /* parallel */ true, /* surface */ None,
+        )
+        .map_err(|short| {
+            let named: usize = short.taken.iter().sum();
+            let mut most: Vec<(usize, &str)> = (short.taken.iter().copied())
+                .zip(self.links.iter().map(|l| l.name.as_str()))
+                .filter(|&(taken, _)| taken > 0)
+                .collect();
+            most.sort_by_key(|&(taken, name)| (Reverse(taken), name));
+            let most: Vec<String> = (most.iter().take(3))
+                .map(|(taken, name)| format!("'{name}' {taken}"))
+                .collect();
+            let (others, room) = match short.others {
+                0 => (String::new(), ""),
+                1 => (
+                    ", and the one other link with geometry one at least".to_string(),
+                    ", where the other link has one sphere: give it room above that",
+                ),
+                n => (
+                    format!(", and the {n} other links with geometry one each at least"),
+                    ", where every other link has one sphere: give them room above that",
+                ),
+            };
+            anyhow!(
+                "the links sphere_tolerances names take {named} spheres at their \
+                 tolerances{others}, more than the budget of {}: raise SphereOptions::budget to {} \
+                 or more{room}; or name fewer links, or loosen their tolerances (those that take \
+                 the most: {})",
+                o.budget,
+                named + short.others,
+                most.join(", ")
+            )
+        })?;
         if let Some(limit) = o.max_overhang {
             let bare = self
                 .links
@@ -766,13 +798,27 @@ impl Robot {
         let held = o.max_overhang.map_or_else(String::new, |limit| {
             format!(", each held to {:.1} mm beyond it", limit * 1e3)
         });
+        // The tolerances `sphere_tolerances` names are kept; the others share one scale.
+        let scaled = match tolerances.len() {
+            0 => "every tolerance".to_string(),
+            1 => "the tolerance sphere_tolerances names kept and every other".to_string(),
+            n => format!("the {n} tolerances sphere_tolerances names kept and every other"),
+        };
         let source = format!(
             "fitted by batchplan: spheres reach up to {:.1} mm beyond the geometry and up to {:.2} \
-             times their link's tolerance, with every tolerance scaled by {:.2} for the budget{held}",
+             times their link's tolerance, with {scaled} scaled by {:.2} for the budget{held}",
             fitted.overhang * 1e3,
             fitted.relative_overhang,
             fitted.scale
         );
+        let links = self.links.iter().zip(&kept).zip(&meshes);
+        self.fitted_tolerances = links
+            .filter(|(_, meshes)| !meshes.is_empty())
+            .map(|((link, kept), _)| {
+                let tolerance = kept.unwrap_or(o.tolerance * fitted.scale);
+                (link.name.clone(), tolerance)
+            })
+            .collect();
         let mut model = CollisionModel {
             source: Some(source),
             ..Default::default()
@@ -1450,12 +1496,11 @@ impl Robot {
                 .iter()
                 .map(|s| [s.center.x, s.center.y, s.center.z, s.radius])
                 .collect();
-            links.extend(spheres::measure(
-                &link.name,
-                &meshes,
-                &spheres,
-                &self.sphere_options,
-            ));
+            let measured = spheres::measure(&link.name, &meshes, &spheres, &self.sphere_options);
+            links.extend(measured.map(|measured| LinkQualification {
+                tolerance: self.fitted_tolerances.get(&link.name).copied(),
+                ..measured
+            }));
         }
         Ok(Qualification {
             links,
@@ -2426,6 +2471,7 @@ fn kinematics(desc: &RobotDescription, o: &RobotOptions) -> Result<Robot> {
         default_q,
         collision_model: CollisionModel::default(),
         sphere_options: o.spheres,
+        fitted_tolerances: HashMap::new(),
         attached: vec![],
         locked,
         parts: vec![],
@@ -2505,13 +2551,8 @@ fn covered(shapes: &[Obstacle], o: &SphereOptions) -> error::Result<Vec<[f32; 4]
         tolerance: o.tolerance - spare,
         ..*o
     };
-    let fitted = spheres::fit(
-        &links,
-        &[unbounded.tolerance],
-        &unbounded,
-        parallel,
-        Some(&surface),
-    );
+    let fitted = spheres::fit(&links, &[None], &unbounded, parallel, Some(&surface))
+        .expect("a surface's cover has no budget to fall short of");
     let spared = |[x, y, z, radius]: [f32; 4]| [x, y, z, radius + spare];
     let fitted: Vec<[f32; 4]> = fitted.spheres.into_iter().flatten().map(spared).collect();
     // A direct cover within the tolerance of no more spheres than the fit's, as a disc's one layer.

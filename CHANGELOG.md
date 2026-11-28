@@ -8,6 +8,19 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** a tolerance `RobotOptions::sphere_tolerances` names is kept. Those links take the
+  spheres their tolerances need first, each reaching at most twice its own; the links not named
+  share what the budget leaves, at `SphereOptions::tolerance` scaled up by one factor where it is
+  short. Before, every tolerance was scaled up by the same factor, so a tight one was not met and
+  cost every other link overhang. Robots loaded with `sphere_tolerances` fit differently, and a
+  budget that cannot hold the named links, with one sphere for each other link, is now a load
+  error that says how many spheres they take, which take the most and the budget that would do.
+  To give a hand the budget first, name its links. Robots loaded without `sphere_tolerances` fit
+  as before, sphere for sphere. `LinkQualification::tolerance` reports what each link's spheres
+  were fitted to.
+
 ### Fixed
 
 - A link whose self-collision buffer is negative, narrowing its spheres for the robot's own

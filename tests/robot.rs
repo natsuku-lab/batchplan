@@ -1783,7 +1783,13 @@ fn qualification_measures_how_the_spheres_fit_each_link() {
         after.overhang > before.overhang + 0.02,
         "{before:?} then {after:?}"
     );
-    assert_eq!(link(&fitted, "base_link"), link(&hand_tuned, "base_link"));
+    let (fitted, hand_tuned) = (link(&fitted, "base_link"), link(&hand_tuned, "base_link"));
+    let measured =
+        |l: &batchplan::LinkQualification| (l.spheres, l.overhang, l.uncovered, l.gap, l.thickness);
+    assert_eq!(measured(&fitted), measured(&hand_tuned));
+    // What the fit aimed for, which a model given with the options does not say.
+    let default = SphereOptions::default().tolerance;
+    assert!(fitted.tolerance.is_some_and(|t| t > default) && hand_tuned.tolerance.is_none());
 }
 
 #[test]
@@ -1908,22 +1914,25 @@ fn fitted_spheres_keep_each_links_tolerance_and_reach_less_as_the_budget_grows()
             l.overhang * 1e3
         );
     }
-    // Budgets that do not: the jaws held to 1 mm reach less far with every doubling.
+    // Budgets that do not: the jaws keep 2 mm, and the links not named reach less far with
+    // every doubling, 12.7, 5.5 and 5.0 mm.
     let mut before = f32::INFINITY;
-    for budget in [128, 256, 512] {
-        let (_, links) = fit(budget, 0.001);
-        let jaw = links
-            .iter()
-            .filter(|l| jaws.contains(&l.link.as_str()))
-            .map(|l| l.overhang)
-            .fold(0.0, f32::max);
+    for budget in [512, 1024, 2048] {
+        let (_, links) = fit(budget, 0.002);
+        let (named, others): (Vec<_>, Vec<_>) =
+            links.iter().partition(|l| jaws.contains(&l.link.as_str()));
+        let farthest = |links: &[&batchplan::LinkQualification]| {
+            links.iter().map(|l| l.overhang).fold(0.0, f32::max)
+        };
+        assert!(farthest(&named) <= 2.0 * 0.002 + 1e-5, "{named:?}");
+        let arm = farthest(&others);
         assert!(
-            jaw < 0.9 * before,
-            "at {budget} spheres the jaws reach {:.2} mm, at half as many {:.2} mm",
-            jaw * 1e3,
+            arm < before,
+            "at {budget} spheres the arm reaches {:.2} mm, at half as many {:.2} mm",
+            arm * 1e3,
             before * 1e3
         );
-        before = jaw;
+        before = arm;
     }
 }
 
@@ -1980,14 +1989,16 @@ fn spheres_reach_at_most_twice_their_scaled_tolerance() {
 fn a_budget_past_the_tolerances_holds_spheres_tighter() {
     let dir = scratch("stand-budget");
     std::fs::write(dir.join("stand.urdf"), STAND).unwrap();
-    // Spheres, each link's reach over its tolerance, and the source.
-    let fit = |budget: usize, feet: f32, top: f32| {
+    // Spheres, each link's reach over its tolerance, and the source, with the default tolerance 2
+    // cm and `named` as `sphere_tolerances`.
+    let fit = |budget: usize, named: &[(&str, f32)]| {
         let options = RobotOptions {
             spheres: SphereOptions {
                 budget,
+                tolerance: 0.02,
                 ..Default::default()
             },
-            sphere_tolerances: [("feet".to_string(), feet), ("box".to_string(), top)].into(),
+            sphere_tolerances: named.iter().map(|&(l, t)| (l.to_string(), t)).collect(),
             ..Default::default()
         };
         let robot = Robot::load(dir.join("stand.urdf"), &options).unwrap();
@@ -2001,7 +2012,7 @@ fn a_budget_past_the_tolerances_holds_spheres_tighter() {
             .unwrap()
             .links
             .iter()
-            .map(|l| l.overhang / options.sphere_tolerances[&l.link])
+            .map(|l| l.overhang / options.sphere_tolerances.get(&l.link).unwrap_or(&0.02))
             .collect();
         (
             spheres,
@@ -2010,12 +2021,13 @@ fn a_budget_past_the_tolerances_holds_spheres_tighter() {
         )
     };
     let farthest = |reach: &[f32]| reach.iter().copied().fold(0.0, f32::max);
-    let (fewer, before, source) = fit(384, 0.02, 0.02);
+    let both = [("feet", 0.02), ("box", 0.02)];
+    let (fewer, before, source) = fit(384, &both);
     assert!(
         source.contains("scaled by 1.00"),
         "the budget held the tolerances back: {source}"
     );
-    let (spheres, after, _) = fit(512, 0.02, 0.02);
+    let (spheres, after, _) = fit(512, &both);
     // The least growth 512 spheres afford is about 1.21.
     assert!(
         farthest(&after) > 1.05 && farthest(&after) < 1.3,
@@ -2025,9 +2037,10 @@ fn a_budget_past_the_tolerances_holds_spheres_tighter() {
         spheres > fewer && farthest(&after) < 0.9 * farthest(&before),
         "{spheres} spheres reach {after:?} times their tolerances, {fewer} reach {before:?}"
     );
-    // Each link its own tolerance, one way round and the other: the source names the larger.
-    for (feet, top) in [(0.04, 0.01), (0.01, 0.04)] {
-        let (_, reach, source) = fit(512, feet, top);
+    // The box held to its own tolerance, tighter and looser than the feet's, which the budget
+    // scales: the source names the larger reach over a link's own tolerance.
+    for (budget, top) in [(512, 0.01), (256, 0.04)] {
+        let (_, reach, source) = fit(budget, &[("box", top)]);
         let relative: f32 = source
             .split("and up to ")
             .nth(1)
@@ -2047,7 +2060,7 @@ fn links_given_a_tighter_tolerance_get_spheres_that_reach_less_far() {
     let fit = |tolerances: &[(&str, f32)]| {
         let options = RobotOptions {
             spheres: SphereOptions {
-                budget: 256,
+                budget: 512,
                 ..Default::default()
             },
             sphere_tolerances: tolerances
@@ -2058,7 +2071,7 @@ fn links_given_a_tighter_tolerance_get_spheres_that_reach_less_far() {
         };
         let robot = Robot::load(common::asset(SO101), &options).unwrap();
         let spheres: usize = robot.collision_model().spheres.values().map(Vec::len).sum();
-        assert!(spheres <= 256, "{spheres} spheres");
+        assert!(spheres <= 512, "{spheres} spheres");
         robot.qualify().unwrap().links
     };
     let even = fit(&[]);
@@ -2094,6 +2107,71 @@ fn links_given_a_tighter_tolerance_get_spheres_that_reach_less_far() {
             "{err}"
         );
     }
+}
+
+/// The SO-101 at `budget` spheres with its jaws held to `jaw`: its links' qualification, or the
+/// load error's message.
+fn jaws_held(budget: usize, jaw: f32) -> Result<Vec<batchplan::LinkQualification>, String> {
+    let options = RobotOptions {
+        spheres: SphereOptions {
+            budget,
+            ..Default::default()
+        },
+        sphere_tolerances: ["gripper_link", "moving_jaw_so101_v1_link"]
+            .map(|l| (l.to_string(), jaw))
+            .into(),
+        ..Default::default()
+    };
+    match Robot::load(common::asset(SO101), &options) {
+        Ok(robot) => {
+            let spheres: usize = robot.collision_model().spheres.values().map(Vec::len).sum();
+            assert!(
+                spheres <= budget,
+                "{spheres} spheres over a budget of {budget}"
+            );
+            Ok(robot.qualify().unwrap().links)
+        }
+        Err(Error::Load { message, .. }) => Err(message),
+        Err(other) => panic!("a load error, got {other}"),
+    }
+}
+
+/// A tolerance `sphere_tolerances` names is kept where the budget is short: at 512 spheres the
+/// SO-101's links not named take the default tolerance scaled up by more than half, all by one
+/// factor, and reach within twice that; its jaws, held to 2 mm, reach within twice that, where one
+/// scale for every link would have let them reach past it. Where the jaws alone take more than the
+/// budget, loading says what budget would hold them.
+#[test]
+fn a_named_tolerance_is_kept_and_the_links_not_named_share_what_is_left() {
+    let jaws = ["gripper_link", "moving_jaw_so101_v1_link"];
+    let links = jaws_held(512, 0.002).unwrap();
+    let default = SphereOptions::default().tolerance;
+    let mut scales = vec![];
+    for l in &links {
+        let tolerance = l.tolerance.expect("fitted as it loaded");
+        if jaws.contains(&l.link.as_str()) {
+            assert_eq!(tolerance, 0.002, "{l:?}");
+        } else {
+            scales.push(tolerance / default);
+        }
+        assert!(
+            l.overhang <= 2.0 * tolerance + 1e-5,
+            "{} reaches {:.2} mm, past twice its tolerance of {:.2} mm",
+            l.link,
+            l.overhang * 1e3,
+            tolerance * 1e3
+        );
+    }
+    assert!(
+        scales.iter().all(|&s| s == scales[0]) && scales[0] > 1.5,
+        "the links not named share one scale, well above 1: {scales:?}"
+    );
+    // At 256 spheres the jaws alone take more: an error that names the budget that holds them.
+    let message = jaws_held(256, 0.002).unwrap_err();
+    let needed: usize = (message.split("budget to ").nth(1))
+        .and_then(|rest| rest.split(' ').next()?.parse().ok())
+        .unwrap_or_else(|| panic!("{message}"));
+    assert!(needed > 256, "{message}");
 }
 
 /// A part's base places its part by its rotation made unit, and is checked as other poses are:
