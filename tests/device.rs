@@ -1714,25 +1714,16 @@ fn a_robot_mounted_on_a_table_is_not_in_collision_with_it() {
     }
 }
 
-/// A turntable arm: a continuous joint about z carrying a 40 cm arm along x, and a shoulder.
-const TURNTABLE: &str = r#"<robot name="turntable">
-  <link name="base"/>
-  <link name="table"><collision><origin xyz="0.2 0 0.05"/><geometry><box size="0.4 0.06 0.06"/></geometry></collision></link>
-  <link name="arm"><collision><origin xyz="0.1 0 0"/><geometry><box size="0.2 0.05 0.05"/></geometry></collision></link>
-  <joint name="turn" type="continuous"><parent link="base"/><child link="table"/><origin xyz="0 0 0.1"/><axis xyz="0 0 1"/></joint>
-  <joint name="shoulder" type="revolute"><parent link="table"/><child link="arm"/><origin xyz="0.4 0 0.05"/>
-    <axis xyz="0 1 0"/><limit lower="-1" upper="1" velocity="2" effort="1"/></joint>
-</robot>"#;
-
 /// A continuous joint has no limits on any device: IK seeded past a turn steps on from there, to a
-/// target farther round still, where a joint held within a turn would stop at pi.
+/// target farther round still, where a joint held within a turn stops at pi. The one test of a
+/// continuous joint in the kernels: a GPU that clamped it to a turn would fail nothing else.
 #[test]
 fn ik_takes_a_continuous_joint_past_a_turn_on_every_device() {
     let options = RobotOptions {
         ee_links: vec!["arm".into()],
         ..RobotOptions::default()
     };
-    let robot = Robot::from_urdf(TURNTABLE, &options).unwrap();
+    let robot = Robot::from_urdf(common::TURNTABLE, &options).unwrap();
     assert_eq!(robot.continuous(), [true, false]);
     let (seed, there) = (vec![5.0, 0.2], [5.2, 0.35]);
     assert!(seed[0] > std::f32::consts::PI && there[0] > seed[0]);

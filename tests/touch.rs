@@ -324,7 +324,7 @@ fn links_that_touch_their_table_in_every_configuration_are_found() {
     // A turntable turns without limit, its table always in a slab level with it.
     let dir = std::env::temp_dir().join(format!("batchplan-turntable-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("turntable.urdf"), TURNTABLE).unwrap();
+    std::fs::write(dir.join("turntable.urdf"), common::TURNTABLE).unwrap();
     let turntable = Robot::load(dir.join("turntable.urdf"), &Default::default()).unwrap();
     assert_eq!(turntable.continuous(), [true, false]);
     let slab = Obstacle::cuboid(Vec3::new(0.0, 0.0, 0.04), Vec3::new(1.0, 1.0, 0.1));
@@ -334,16 +334,6 @@ fn links_that_touch_their_table_in_every_configuration_are_found() {
         "{touches:?}"
     );
 }
-
-/// A turntable arm: a continuous joint about z carrying a 40 cm table along x, and an arm.
-const TURNTABLE: &str = r#"<robot name="turntable">
-  <link name="base"/>
-  <link name="table"><collision><origin xyz="0.2 0 0.05"/><geometry><box size="0.4 0.06 0.06"/></geometry></collision></link>
-  <link name="arm"><collision><origin xyz="0.1 0 0"/><geometry><box size="0.2 0.05 0.05"/></geometry></collision></link>
-  <joint name="turn" type="continuous"><parent link="base"/><child link="table"/><origin xyz="0 0 0.1"/><axis xyz="0 0 1"/></joint>
-  <joint name="shoulder" type="revolute"><parent link="table"/><child link="arm"/><origin xyz="0.4 0 0.05"/>
-    <axis xyz="0 1 0"/><limit lower="-1" upper="1" velocity="2" effort="1"/></joint>
-</robot>"#;
 
 #[test]
 fn fingers_named_in_the_options_are_the_hands_fingers() {

@@ -2708,16 +2708,17 @@ fn constraint_slots(item_region: &[Option<Arc<Region>>], slots: usize) -> Vec<Ve
     out
 }
 
-/// Adapter limits the kernels need beyond what wgpu guarantees; empty when the adapter suffices.
-/// The workgroup memory the kernels of a robot of `dof` joints declare, in bytes (kernels.wgsl):
-/// `grads`, a gradient per thread, and the reductions' `partial` and `reduced`. An adapter's limit
-/// on it is the one size a robot can outgrow, so it is checked per robot (`kernels_for`), not per
-/// adapter.
+/// The most workgroup memory a kernel of a robot of `dof` joints uses, in bytes (kernels.wgsl):
+/// `grads`, a gradient per thread, with the reductions' `partial`, in the kernels that reduce a
+/// gradient. A pipeline is charged for the variables its entry point uses, and those that use
+/// `reduced` use no `grads`. An adapter's limit on it is the one size a robot can outgrow, so it is
+/// checked per robot (`kernels_for`), not per adapter.
 fn workgroup_storage(dof: usize) -> u32 {
     let (float, vector) = (4, 16);
-    WORKGROUP * dof as u32 * float + WORKGROUP * vector + vector
+    WORKGROUP * (dof as u32 * float + vector)
 }
 
+/// Adapter limits the kernels need beyond what wgpu guarantees; empty when the adapter suffices.
 fn unmet_limits(l: &wgpu::Limits) -> Vec<String> {
     let storage = READ_ONLY_STORAGE + READ_WRITE_STORAGE;
     let mut unmet = vec![];
@@ -3223,11 +3224,9 @@ fn f() {
         let generated = robot_wgsl(&robot, /* grids */ true);
         let elsewhere = [generated.as_str(), include_str!("grid.wgsl")];
         assert!(elsewhere.iter().all(|w| !w.contains("var<workgroup>")));
-        assert_eq!(WORKGROUP, 64);
-        assert_eq!(workgroup_storage(7), 256 * 7 + 1040);
-        // WebGPU's baseline of 16 KiB holds 59 joints and not 60.
+        // WebGPU's baseline of 16 KiB holds 60 joints and not 61.
         let baseline = wgpu::Limits::defaults().max_compute_workgroup_storage_size;
-        assert!(workgroup_storage(59) <= baseline && workgroup_storage(60) > baseline);
+        assert!(workgroup_storage(60) <= baseline && workgroup_storage(61) > baseline);
     }
 
     #[test]

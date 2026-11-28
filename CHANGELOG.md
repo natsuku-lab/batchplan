@@ -15,11 +15,11 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   link out by was narrowed with them, so `evaluate`, IK, searches and the GPU kernels skipped the
   link while `contacts` reported the collision. The bound now holds each sphere whole. Robots
   without a negative buffer are unchanged.
-- A collision sphere of zero radius inside an obstacle read as clear in path searches, shortcuts
-  and spline checks (the SIMD checks) with no margin, where `evaluate` and the kernels read a
+- A collision sphere of zero radius inside a box read as clear in path searches, shortcuts and
+  spline checks (the SIMD checks) with no margin, where `evaluate` and the kernels read a
   collision.
-- A robot with more joints than an adapter's workgroup memory holds (60 at WebGPU's baseline of
-  16 KiB, 124 on Metal) is an `Error::Gpu` that says so when its device is made, not a pipeline
+- A robot with more joints than an adapter's workgroup memory holds (61 at WebGPU's baseline of
+  16 KiB, 125 at 32 KiB) is an `Error::Gpu` that says so when its device is made, not a pipeline
   that fails to build.
 - On the GPU, a distance grid built from occupancy of one kind (all free or all occupied) no
   longer reads past its lookup table before the grid is refused, and is refused after one

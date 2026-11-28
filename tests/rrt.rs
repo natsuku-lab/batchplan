@@ -338,16 +338,6 @@ fn plan_solves_every_problem_rrt_connect_reaches() {
     }
 }
 
-/// A turntable arm: a continuous joint about z carrying a 40 cm arm along x, and a shoulder.
-const TURNTABLE: &str = r#"<robot name="turntable">
-  <link name="base"/>
-  <link name="table"><collision><origin xyz="0.2 0 0.05"/><geometry><box size="0.4 0.06 0.06"/></geometry></collision></link>
-  <link name="arm"><collision><origin xyz="0.1 0 0"/><geometry><box size="0.2 0.05 0.05"/></geometry></collision></link>
-  <joint name="turn" type="continuous"><parent link="base"/><child link="table"/><origin xyz="0 0 0.1"/><axis xyz="0 0 1"/></joint>
-  <joint name="shoulder" type="revolute"><parent link="table"/><child link="arm"/><origin xyz="0.4 0 0.05"/>
-    <axis xyz="0 1 0"/><limit lower="-1" upper="1" velocity="2" effort="1"/></joint>
-</robot>"#;
-
 /// How far each joint moves along `path` (`[k, dof]` waypoints or control points).
 fn travel(path: &[f32], n: usize) -> Vec<f32> {
     (0..n)
@@ -412,7 +402,7 @@ fn a_continuous_joint_at_infinity_is_an_input_error() {
     // A continuous joint's range has no limits, so only finiteness rules infinity out.
     let dir = std::env::temp_dir().join(format!("batchplan-infinite-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("turntable.urdf"), TURNTABLE).unwrap();
+    std::fs::write(dir.join("turntable.urdf"), common::TURNTABLE).unwrap();
     let robot = Robot::load(dir.join("turntable.urdf"), &RobotOptions::default()).unwrap();
     let device = Device::cpu(&robot).unwrap();
     let worlds = device.upload(&[World::default()]).unwrap();
@@ -435,7 +425,7 @@ fn a_continuous_joint_at_infinity_is_an_input_error() {
 fn continuous_joints_turn_the_short_way_unless_it_is_blocked() {
     let dir = std::env::temp_dir().join(format!("batchplan-turntable-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("turntable.urdf"), TURNTABLE).unwrap();
+    std::fs::write(dir.join("turntable.urdf"), common::TURNTABLE).unwrap();
     let robot = Robot::load(dir.join("turntable.urdf"), &RobotOptions::default()).unwrap();
     assert_eq!(robot.continuous(), [true, false]);
     // From 2.6 rad to -2.6 rad is 1.08 rad through pi, or 5.2 rad the long way.

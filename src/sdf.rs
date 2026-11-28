@@ -2049,7 +2049,9 @@ pub(crate) const FAR: u32 = u32::MAX;
 
 /// What the GPU's `finish` stores for every point of a grid of one kind, which has no distances
 /// (grids.wgsl): half-float NaNs, which no distance is.
+#[cfg(feature = "gpu")]
 pub(crate) const ALL_FREE: u16 = 0xfffe;
+#[cfg(feature = "gpu")]
 pub(crate) const ALL_OCCUPIED: u16 = 0xffff;
 
 /// One-dimensional squared distance transform: the lower envelope of parabolas rooted at the
