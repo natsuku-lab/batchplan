@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionModel, CollisionWeights, Device, Error, GripperCalibration, JointLimits, Obstacle,
-    Part, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, SphereOptions, Trajectory, World,
+    CollisionModel, CollisionWeights, Device, Error, Frame, GripperCalibration, IkOptions,
+    IkProblem, JointLimits, Obstacle, Part, PlanOptions, PlanProblem, Pose, Robot, RobotOptions,
+    SphereOptions, Trajectory, World,
 };
 use glam::{DMat3, DVec3, Mat3, Quat, Vec3};
 use mesh_loader::Loader;
@@ -2989,5 +2990,135 @@ fn an_outer_reach_bound_keeps_fk_poses_and_accounts_for_ik_tolerance() {
             .unwrap()
             .hand_reach(0)
             .is_none()
+    );
+}
+
+/// The Panda with `frames` added and `ee_link` its hand's frame unless `hand` names another.
+fn panda_with(frames: Vec<Frame>, hand: &str) -> Result<Robot, Error> {
+    let options = RobotOptions {
+        ee_links: vec![hand.into()],
+        frames,
+        ..common::panda_options()
+    };
+    Robot::load(common::asset("franka/franka_panda.urdf"), &options)
+}
+
+fn same_pose(a: Pose, b: Pose) -> bool {
+    a.position.distance(b.position) < 1e-5 && a.rotation.dot(b.rotation).abs() > 1.0 - 1e-6
+}
+
+/// A frame the options add is a hand's IK frame where `ee_links` names it: fixed to its parent at
+/// its pose, a parent that is another frame's pose composed in. On the Panda, a frame 5 cm along
+/// the tool frame and another on it turned a quarter turn about y: its pose is the tool frame's
+/// composed with both, IK reaches poses of it, its tip is how far the hand reaches along the tool
+/// frame's x axis, and the fingers point along its -x, where the Panda as loaded reads them along
+/// its z. A model fitted without the frames loads with them.
+#[test]
+fn a_frame_the_options_add_is_a_hands_frame_where_named() {
+    let plain = common::panda().unwrap();
+    let ahead = Pose::new(Vec3::new(0.0, 0.0, 0.05), Quat::IDENTITY);
+    let turn = Pose::new(
+        Vec3::new(0.01, 0.0, 0.0),
+        Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+    );
+    let frames = vec![
+        Frame::new("turned", "ahead", turn),
+        Frame::new("ahead", "ee_link", ahead),
+    ];
+    let turned = panda_with(frames, "turned").unwrap();
+    let mut rng = Rng::new(3);
+    for _ in 0..20 {
+        let q = random_q(&plain, &mut rng);
+        let wanted = plain.ee_pose(&q, 0).mul_pose(ahead).mul_pose(turn);
+        assert!(same_pose(turned.ee_pose(&q, 0), wanted), "at {q:?}");
+    }
+    assert!(
+        turned.link_pose(plain.default_q(), "ahead").is_none(),
+        "a frame no hand names is no link"
+    );
+    let on_link = panda_with(vec![Frame::new("palm", "panda_hand", turn)], "palm").unwrap();
+    let q = plain.default_q();
+    let hand = plain.link_pose(q, "panda_hand").unwrap();
+    assert!(same_pose(on_link.ee_pose(q, 0), hand.mul_pose(turn)));
+
+    // IK to poses of the turned frame lands them.
+    let device = Device::cpu(&turned).unwrap();
+    let worlds = device.upload(&[World::default()]).unwrap();
+    let targets: Vec<Pose> = (0..8)
+        .map(|_| turned.ee_pose(&random_q(&turned, &mut rng), 0))
+        .collect();
+    let problems: Vec<IkProblem> = targets.iter().map(|&t| IkProblem::new(0, t)).collect();
+    let o = IkOptions::default();
+    let solved = batchplan::solve_ik(&device, &worlds, &problems, &o).unwrap();
+    let landed = (0..targets.len()).filter(|&p| {
+        solved.best(p).is_some_and(|q| {
+            let at = turned.ee_pose(q, 0);
+            at.position.distance(targets[p].position) < o.position_tolerance
+                && at.rotation.angle_between(targets[p].rotation) < o.rotation_tolerance
+        })
+    });
+    assert!(landed.count() >= 7, "IK lands poses of the frame");
+
+    // The tip and the fingers follow the turn: along the tool frame's x, the fingers along -x.
+    let spheres = plain.hand_spheres(0);
+    let along_x = spheres.iter().map(|s| s.center.x - 0.01 + s.radius);
+    let along_x = along_x.fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        (turned.tip(0) - along_x).abs() < 1e-5,
+        "{} against {along_x}",
+        turned.tip(0)
+    );
+    let pointing = |robot: &Robot| robot.qualify().unwrap().finger_directions[0].unwrap();
+    let (loaded, after) = (pointing(&plain), pointing(&turned));
+    assert!(
+        loaded.dot(Vec3::Z) > 0.999,
+        "the Panda's fingers point along z: {loaded}"
+    );
+    assert!(after.dot(Vec3::NEG_X) > 0.999, "turned, along -x: {after}");
+    assert_eq!(turned.hand_links(0).len(), plain.hand_links(0).len() + 1);
+    assert_eq!(turned.finger_links(0), plain.finger_links(0));
+}
+
+/// Frames are refused by name where their name is a link's or another frame's, their pose no
+/// pose, or their parents no link or frame or lead back to them.
+#[test]
+fn frames_are_refused_by_name() {
+    let at = |name: &str, parent: &str| Frame::new(name, parent, Pose::IDENTITY);
+    let refused = |frames: Vec<Frame>, wanted: &str| {
+        let hand = frames[0].name.clone();
+        match panda_with(frames, &hand) {
+            Err(Error::Input(message)) => assert!(message.contains(wanted), "{message}"),
+            other => panic!("an input error naming {wanted}, got {other:?}"),
+        }
+    };
+    let cases = [
+        (
+            vec![at("panda_hand", "panda_link8")],
+            "frame 'panda_hand' has the name of a link",
+        ),
+        (
+            vec![at("tool", "wrist")],
+            "its parent 'wrist' is no link or frame",
+        ),
+        (
+            vec![at("a", "b"), at("b", "a")],
+            "frame 'a': its parents lead back to 'a'",
+        ),
+        (
+            vec![at("a", "a")],
+            "frame 'a': its parents lead back to 'a'",
+        ),
+        (
+            vec![at("a", "ee_link"), at("a", "panda_hand")],
+            "two frames are named 'a'",
+        ),
+    ];
+    for (frames, wanted) in cases {
+        refused(frames, wanted);
+    }
+    let skewed = Pose::new(Vec3::ZERO, Quat::from_xyzw(0.0, 0.0, 0.0, 2.0));
+    refused(
+        vec![Frame::new("a", "ee_link", skewed)],
+        "frame 'a': its pose",
     );
 }

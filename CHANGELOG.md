@@ -8,6 +8,21 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ## [Unreleased]
 
+### Added
+
+- `RobotOptions::frames` and `Frame { name, parent, pose }` (`Frame::new`): named frames a caller
+  adds to a robot of any format, each fixed to a link, a frame of the description (an MJCF
+  `<site>`) or another of them, a link of the robot where `ee_links` names it, as a site is. A
+  hand whose tool frame does not keep the convention (z out of the hand along the fingers, y
+  along their travel) takes one turned to fit, with no edit to its file. A frame that takes a
+  link's or another frame's name, an unknown parent, parents that lead back to it and a pose that
+  is no rotation are input errors that name it. Frames have no geometry, so a collision model
+  loads with or without them. Python: `bp.Frame` and `RobotOptions(frames=[...])`.
+- `Qualification::finger_directions`: per hand, which way its fingers point in its IK frame,
+  measured from its palm's origin to the middle of its fingers' spheres; near (0, 0, 1) where the
+  frame keeps the convention `grasps`, `pick`, `place`, `handover` and `Robot::tip` rely on.
+  Python: `Qualification.finger_directions`.
+
 ### Changed
 
 - **Breaking:** a tolerance `RobotOptions::sphere_tolerances` names is kept. Those links take the

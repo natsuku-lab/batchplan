@@ -730,6 +730,16 @@ pub struct Qualification {
     pub links: Vec<LinkQualification>,
     /// Per hand: how far its spheres reach past its IK frame ([`Robot::tip`](crate::Robot::tip)).
     pub tips: Vec<f32>,
+    /// Per hand: which way its fingers point in its IK frame, a unit vector, measured from the
+    /// robot at its default configuration: from where the hand is fixed to the arm (the origin of
+    /// its palm, the first link at or above the frame with spheres) to the middle of its fingers'
+    /// spheres ([`Robot::finger_links`](crate::Robot::finger_links)). A hand whose frame keeps the
+    /// convention [`RobotOptions::ee_links`](crate::RobotOptions::ee_links) states, z out of the
+    /// hand, reads near (0, 0, 1): the Panda's (0, 0, 1) to a thousandth. One that reads otherwise
+    /// approaches its grasps, and measures its tip, along another axis than its fingers: give it
+    /// a frame turned to fit ([`RobotOptions::frames`](crate::RobotOptions::frames)). `None` for a
+    /// hand without finger spheres, such as a suction cup or a bare flange.
+    pub finger_directions: Vec<Option<Vec3>>,
 }
 
 /// How well one link's spheres fit its geometry.
