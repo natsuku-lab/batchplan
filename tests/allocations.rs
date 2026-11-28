@@ -1,6 +1,7 @@
 //! Batched calls build each problem's search on the thread that runs it, so the memory a search
 //! grows belongs to that thread's allocator arena. Built on the calling thread, every thread of a
-//! batch waited for the caller's arena lock. A global allocator of this file's own counts the
+//! batch waited for the caller's arena lock. A normal servo step allocates no more than it did
+//! before steps named what they slow for. A global allocator of this file's own counts the
 //! calling thread's allocations.
 
 #[path = "../examples/common/mod.rs"]
@@ -9,8 +10,11 @@ mod common;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
+use batchplan::glam::Vec3;
 use batchplan::rrt::{self, RrtOptions, RrtProblem};
-use batchplan::{Device, PlanOptions, shortcut};
+use batchplan::{
+    Device, JointState, Obstacle, PlanOptions, Pose, ServoOptions, ServoStatus, World, shortcut,
+};
 
 struct Counting;
 
@@ -128,4 +132,28 @@ fn batches_build_their_searches_on_the_threads_that_run_them() {
         shortened <= 3.0,
         "shortcut allocates {shortened:.1} per path on the calling thread"
     );
+}
+
+/// A normal servo step, the one every control period runs, makes no allocation for what only
+/// steps that slow, halt or stall need.
+#[test]
+fn a_normal_servo_step_allocates_as_before_it_named_contacts() {
+    let robot = common::panda().unwrap();
+    let device = Device::cpu(&robot).unwrap();
+    let start = robot.default_q().to_vec();
+    let hand = robot.ee_pose(&start, 0);
+    let wall = Obstacle::cuboid(hand.position + Vec3::new(0.3, 0.0, 0.0), Vec3::splat(0.05));
+    let worlds = device.upload(&[World::new(vec![wall])]).unwrap();
+    let target = Pose::new(hand.position + Vec3::new(0.0, 0.1, 0.0), hand.rotation);
+    let state = JointState {
+        position: start,
+        ..JointState::new(robot.dof())
+    };
+    let o = ServoOptions::default();
+    let step = || batchplan::servo(&device, &worlds, 0, &state, target, &o).unwrap();
+    assert_eq!(step().status, ServoStatus::Normal);
+    let made = allocations(|| drop(step()));
+    // 32, counted before steps that slow or halt named what for and steps at rest could stall: what
+    // a normal step adds for either would show here.
+    assert!(made <= 32, "a normal servo step allocates {made} times");
 }

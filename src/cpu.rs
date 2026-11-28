@@ -1184,7 +1184,9 @@ impl Reach {
     }
 
     /// Joint velocities that move hand `hand` at `twist` (m/s, then rad/s) from `q`, by damped
-    /// least squares as `reach` steps: `J^T (J J^T + damping^2 I)^-1 twist`.
+    /// least squares as `reach` steps: `J^T y`, with `y = (J J^T + damping^2 I)^-1 twist` solved in
+    /// the task space, rows unweighted. Returns them and `y`, from which the twist they give the
+    /// hand, `J J^T y`, is `twist - damping^2 y` without a product with `J`.
     pub(crate) fn velocity(
         &mut self,
         robot: &Robot,
@@ -1192,7 +1194,7 @@ impl Reach {
         q: &[f32],
         twist: [f32; 6],
         damping: f32,
-    ) -> &[f32] {
+    ) -> (&[f32], [f32; 6]) {
         let o = IkOptions {
             damping,
             rotation_weight: 1.0,
@@ -1202,8 +1204,15 @@ impl Reach {
         robot.fk_into(q, &mut self.fk);
         hand_system(robot, &self.fk, hand, &o, None, &mut self.jac, &mut a);
         self.dq.fill(0.0);
-        add_jt(&self.jac, &chol6_solve(&a, twist), &mut self.dq);
-        &self.dq
+        let y = chol6_solve(&a, twist);
+        add_jt(&self.jac, &y, &mut self.dq);
+        (&self.dq, y)
+    }
+
+    /// The hand's Jacobian [`Reach::velocity`] last built: 6 rows, the linear velocity's then the
+    /// angular's, unweighted, of one column per joint.
+    pub(crate) fn jacobian(&self) -> &[f32] {
+        &self.jac
     }
 
     /// Hand `hand`'s pose at `q`.

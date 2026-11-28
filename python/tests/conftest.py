@@ -39,6 +39,25 @@ def gripper_of(robot: bp.Robot) -> bp.Gripper:
     return robot.gripper(0, bp.GripperCalibration(0.08, 0.0, {}))
 
 
+def sweep(robot: bp.Robot, device: bp.Device, holding: bp.Held | None = None) -> bp.Trajectory:
+    """A sweep across the front of `tasks_panda`, at half speed, holding `holding`.
+
+    Fast enough that a box ahead needs a replan, slow enough that a way around exists.
+    """
+    start = [-1.2, -0.6, 0.0, -2.2, 0.0, 1.6, 0.8]
+    goal = [1.2, -0.4, 0.3, -2.0, 0.3, 1.9, 0.5]
+    worlds = device.upload([bp.World()])
+    path = bp.plan(device, worlds, [bp.PlanProblem(0, start, goal, holding=holding)]).best(0)
+    assert path is not None, "a free sweep plans"
+    return bp.Trajectory(robot, path, 0.5)
+
+
+def box_at(robot: bp.Robot, trajectory: bp.Trajectory, t: float) -> bp.Obstacle:
+    """A box 10 cm wide over where the hand is at time `t` of `trajectory`."""
+    hand = robot.ee_pose(trajectory.at(t).position)
+    return bp.Obstacle.cuboid(hand.position, (0.05, 0.05, 0.05))
+
+
 def devices(robot: bp.Robot) -> list[bp.Device]:
     """The CPU, and a GPU when one exists.
 

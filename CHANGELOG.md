@@ -24,6 +24,19 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   colliders it owns. A body without colliding geoms has no shapes.
   In Python, `World.bodies` and `Body`. `scripts/validate_bodies.py` checks both calls against
   MuJoCo.
+- `ServoStep::contacts`: what a `servo` step that slows or halts does so for, nearest first, as
+  `Device::contacts` lists it, at the configuration of the braking path that comes nearest. Empty
+  for every other step, which allocates nothing for it.
+- `ServoStatus::Stalled`: a `servo` step whose joints free to move give the hand less than a
+  hundredth of the motion asked: a target out of reach, one a singularity keeps the hand from, or
+  one only joints at the ends of their ranges could bring it to. Such a step was `Normal` before,
+  for as long as the robot kept trying.
+- Python binds live motion: `Follower(robot, world, trajectory, now, options)` with `tick(device,
+  worlds, now, measured)`, `trajectory` and `began`, `FollowerOptions`, `Detour` (its `from` as
+  `from_`), `Tick` and `FollowStatus`; `servo(device, worlds, world, state, target, options)` with
+  `ServoOptions`, `ServoStep` (with `contacts`) and `ServoStatus` (with `Stalled`). A tick or a
+  step lets go of the interpreter while it checks and replans, and ticks of one follower from
+  several threads take turns.
 
 ### Changed
 
