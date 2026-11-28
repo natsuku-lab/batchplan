@@ -479,7 +479,36 @@ fn a_batch_past_what_32_bits_count_is_refused_before_it_is_allocated() {
 
 #[test]
 fn clearances_are_exact_up_to_the_margins() {
-    let robot = common::panda().unwrap();
+    exact_up_to_the_margins(&common::panda().unwrap(), /* self_counted */ true);
+}
+
+/// A self-collision buffer may narrow a link's spheres for the robot's own checks. The world's
+/// checks still measure each sphere whole, and rule a link out by a bounding sphere that holds
+/// them whole: with every link's buffer as narrow as a model may make it, no close obstacle is
+/// skipped, on any device.
+#[test]
+fn links_with_narrowed_self_buffers_keep_their_world_clearances() {
+    let mut model = common::panda_options().collision_model.unwrap();
+    let mut narrowed = 0;
+    for (link, spheres) in &model.spheres {
+        let smallest = spheres.iter().map(|s| s[3]).fold(f32::INFINITY, f32::min);
+        if smallest.is_finite() {
+            let buffer = -0.9 * smallest;
+            model.self_collision_buffer.insert(link.clone(), buffer);
+            narrowed += 1;
+        }
+    }
+    assert!(narrowed > 5, "only {narrowed} links have spheres to narrow");
+    let options = RobotOptions {
+        collision_model: Some(model),
+        ..common::panda_options()
+    };
+    let robot = Robot::load(common::asset("franka/franka_panda.urdf"), &options).unwrap();
+    // Narrowed so, few of the robot's own links come close: only the world's are counted.
+    exact_up_to_the_margins(&robot, /* self_counted */ false);
+}
+
+fn exact_up_to_the_margins(robot: &Robot, self_counted: bool) {
     let (n, items) = (robot.dof(), 4000);
     let mut rng = Rng::new(5);
     let q: Vec<f32> = (0..items * n)
@@ -500,7 +529,7 @@ fn clearances_are_exact_up_to_the_margins() {
         self_margin: 10.0,
         ..CollisionWeights::NONE
     };
-    for d in common::devices(&robot) {
+    for d in common::devices(robot) {
         let worlds = d.upload(&scene).unwrap();
         let exact = d.evaluate(&worlds, &item_world, &q, &everything).unwrap();
         let gated = d.evaluate(&worlds, &item_world, &q, &near).unwrap();
@@ -524,7 +553,7 @@ fn clearances_are_exact_up_to_the_margins() {
                 }
             }
             assert!(
-                close > 100 && bounded > 20,
+                (kind == "self" && !self_counted) || (close > 100 && bounded > 20),
                 "{}: {kind}: {close} close, {bounded} bounded",
                 d.name()
             );
@@ -1681,6 +1710,44 @@ fn a_robot_mounted_on_a_table_is_not_in_collision_with_it() {
             result.best(0).is_some(),
             "{}: no plan on the table",
             d.name()
+        );
+    }
+}
+
+/// A continuous joint has no limits on any device: IK seeded past a turn steps on from there, to a
+/// target farther round still, where a joint held within a turn stops at pi. The one test of a
+/// continuous joint in the kernels: a GPU that clamped it to a turn would fail nothing else.
+#[test]
+fn ik_takes_a_continuous_joint_past_a_turn_on_every_device() {
+    let options = RobotOptions {
+        ee_links: vec!["arm".into()],
+        ..RobotOptions::default()
+    };
+    let robot = Robot::from_urdf(common::TURNTABLE, &options).unwrap();
+    assert_eq!(robot.continuous(), [true, false]);
+    let (seed, there) = (vec![5.0, 0.2], [5.2, 0.35]);
+    assert!(seed[0] > std::f32::consts::PI && there[0] > seed[0]);
+    let problem = IkProblem {
+        world: 0,
+        targets: vec![Some(robot.ee_pose(&there, 0))],
+        seed: Some(seed),
+        hold: vec![],
+        holding: None,
+    };
+    let one_seed = IkOptions {
+        seeds: 1,
+        ..IkOptions::default()
+    };
+    for d in common::devices(&robot) {
+        let worlds = d.upload(&[World::default()]).unwrap();
+        let ik = batchplan::solve_ik(&d, &worlds, std::slice::from_ref(&problem), &one_seed);
+        let ik = ik.unwrap();
+        let q = ik.solution(0);
+        assert!(
+            ik.success[0] && (q[0] - there[0]).abs() < 0.02 && (q[1] - there[1]).abs() < 0.02,
+            "{}: solved {q:?}, success {}",
+            d.name(),
+            ik.success[0]
         );
     }
 }

@@ -350,11 +350,12 @@ impl Lanes {
             .enumerate()
             .filter(|&(link, &[_, count])| count > 0 && !robot.links[link].chain.is_empty())
             .map(|(link, &[first, count])| {
+                let [x, y, z, radius] = robot.link_bounds[link];
                 (
                     link,
                     first as usize,
                     (first + count) as usize,
-                    robot.link_bounds[link],
+                    [x, y, z, radius.max(POINT)],
                 )
             })
             .collect();
@@ -411,7 +412,7 @@ impl Lanes {
                 .iter()
                 .map(|&[first, count]| (first as usize, (first + count) as usize))
                 .collect(),
-            radius: robot.spheres.iter().map(|s| s.radius).collect(),
+            radius: robot.spheres.iter().map(|s| s.radius.max(POINT)).collect(),
             self_radius: robot
                 .spheres
                 .iter()
@@ -919,6 +920,12 @@ fn grid_reached<S: Simd>(grid: &GridBox, p: V3<S>, r: F<S>) -> fearless_simd::ma
     within(&around, p, r - grid.sunk)
 }
 
+/// The radius the lanes give a sphere of none, and a link's bounding sphere of none: [`within`]
+/// compares squares, where a point inside an obstacle is no nearer than a radius of zero, so a
+/// sphere of zero radius buried in a box read as clear. Its square is still above zero in `f32`,
+/// and no other radius is changed by it.
+const POINT: f32 = 1e-18;
+
 /// The lanes where `p` is nearer `o` than `r` (positive): its distance (`distance`) below `r`,
 /// compared squared where that is exact.
 #[inline(always)]
@@ -1204,7 +1211,9 @@ mod tests {
     /// the scalar twin of the GPU kernels.
     /// With `arm`, the inputs must collide and miss both ways; otherwise the clearances must
     /// still follow the configuration.
-    fn lanes_match_the_scalar_twin(robot: &Robot, arm: bool) {
+    /// Returns how many of its configurations are in an obstacle, of those `keeps` was held to
+    /// without a margin.
+    fn lanes_match_the_scalar_twin(robot: &Robot, arm: bool) -> usize {
         let device = Device::cpu(robot).unwrap();
         // The third world lets the tip touch the tilted box and a middle link the grid.
         let checked: Vec<&str> = (0..robot.links.len())
@@ -1290,14 +1299,20 @@ mod tests {
         // boundary: the world kept at a margin, no self-collision, and with `apart`, links kept
         // that far apart, as splines keep them. A wide margin keeps the twin from letting a link's
         // bounding sphere stand in for its spheres, which `keeps` always checks.
-        let (margin, apart) = (0.01, 0.01);
+        let apart = 0.01;
         let exact = CollisionWeights {
             margin: 10.0,
             self_margin: 10.0,
             ..CollisionWeights::NONE
         };
         let scalar = device.evaluate(&worlds, &item_world, &q, &exact).unwrap();
-        for level in [Level::new(), Level::baseline()] {
+        // Without a margin too, where a sphere of no radius is nearer nothing than its radius.
+        let levels = [Level::new(), Level::baseline()];
+        let cases = levels
+            .into_iter()
+            .flat_map(|level| [(level, 0.01), (level, 0.0)]);
+        let mut buried = 0;
+        for (level, margin) in cases {
             let mut lanes = Lanes::new(robot);
             lanes.level = level;
             let mut scratch = lanes.scratch();
@@ -1327,6 +1342,7 @@ mod tests {
                     not += 1
                 }
                 near += usize::from(keeps && !apart_kept);
+                buried += usize::from(margin == 0.0 && w < 0.0);
             }
             assert!(
                 !arm || (kept > 50 && not > 50 && near > 10),
@@ -1343,6 +1359,7 @@ mod tests {
             hi - lo > 1e-3,
             "{name}: world clearances should follow the configuration"
         );
+        buried
     }
 
     /// The box test the searches run before a grid's lookups reaches as far as those lookups
@@ -1534,5 +1551,38 @@ mod tests {
         )
         .unwrap();
         lanes_match_the_scalar_twin(&ur5e, /* arm */ true);
+        // Self-collision buffers that narrow every link's spheres as far as a model may: the
+        // world's checks still rule a link out by its spheres whole.
+        let cached = || CollisionModel::load("assets/franka/panda_collision.json").unwrap();
+        let fingers = [
+            ("panda_finger_joint1".to_string(), 0.04),
+            ("panda_finger_joint2".to_string(), 0.04),
+        ];
+        let with = |model: CollisionModel| {
+            let options = RobotOptions {
+                lock_joints: HashMap::from(fingers.clone()),
+                collision_model: Some(model),
+                ..Default::default()
+            };
+            Robot::load("assets/franka/franka_panda.urdf", &options).unwrap()
+        };
+        let mut narrowed = cached();
+        for (link, spheres) in &narrowed.spheres {
+            let smallest = spheres.iter().map(|s| s[3]).fold(f32::INFINITY, f32::min);
+            if smallest.is_finite() {
+                let buffer = -0.9 * smallest;
+                narrowed.self_collision_buffer.insert(link.clone(), buffer);
+            }
+        }
+        let buried = lanes_match_the_scalar_twin(&with(narrowed), /* arm */ false);
+        assert!(buried > 50, "narrowed buffers: {buried} in an obstacle");
+        // Spheres of no radius: points, which collide where they are inside an obstacle.
+        let mut points = cached();
+        for sphere in points.spheres.values_mut().flatten() {
+            sphere[3] = 0.0;
+        }
+        points.self_collision_buffer.clear();
+        let buried = lanes_match_the_scalar_twin(&with(points), /* arm */ false);
+        assert!(buried > 50, "points: {buried} in an obstacle");
     }
 }

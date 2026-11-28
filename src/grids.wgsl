@@ -35,6 +35,10 @@
 @group(0) @binding(10) var<storage, read> table: array<u32>;
 
 const FAR: u32 = 0xffffffffu;
+// What `finish` stores for every point of a grid of one kind, which has no distances: half-float
+// NaNs, which no distance is (`sdf::ALL_FREE`, `sdf::ALL_OCCUPIED`).
+const ALL_FREE: u32 = 0xfffeu;
+const ALL_OCCUPIED: u32 = 0xffffu;
 
 const UNSEEN: u32 = 0u;
 const FREE: u32 = 1u;
@@ -346,8 +350,15 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
         if n >= G.points {
             break;
         }
-        let entry = table[to_solid[n]];
-        word |= select(entry & 0xffffu, entry >> 16u, is_set(n)) << (16u * b);
+        // With no point of the other kind anywhere there is no distance to look up, and `FAR` is
+        // no index into the table: the value says which kind, and the host refuses the grid.
+        let squared = to_solid[n];
+        var value = select(ALL_FREE, ALL_OCCUPIED, is_set(n));
+        if squared != FAR {
+            let entry = table[squared];
+            value = select(entry & 0xffffu, entry >> 16u, is_set(n));
+        }
+        word |= value << (16u * b);
     }
     to_free[w] = word;
 }

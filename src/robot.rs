@@ -879,9 +879,12 @@ impl Robot {
             .map(|link| {
                 let own: Vec<&CollisionSphere> = on(link).map(|s| &held[s]).collect();
                 let center = own.iter().map(|s| s.center).sum::<Vec3>() / own.len().max(1) as f32;
+                // Every sphere whole, for the world's checks, and with its self-collision buffer
+                // where that widens it, for the robot's own: a buffer that narrows a sphere must
+                // not narrow what the world's checks rule a link out by.
                 let radius = own
                     .iter()
-                    .map(|s| (s.center - center).length() + s.radius + s.self_buffer)
+                    .map(|s| (s.center - center).length() + s.radius + s.self_buffer.max(0.0))
                     .fold(0.0, f32::max);
                 [center.x, center.y, center.z, radius]
             })

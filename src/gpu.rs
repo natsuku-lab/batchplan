@@ -21,9 +21,7 @@ use crate::error::{Error, Result};
 use crate::ik::IkOptions;
 use crate::lanes::Lanes;
 use crate::robot::{JointKind, Robot};
-use crate::sdf::{
-    self, DepthImage, FAR, Layout, Occlusion, Occupancy, RobotMask, SdfGrid, Weighing,
-};
+use crate::sdf::{self, DepthImage, Layout, Occlusion, Occupancy, RobotMask, SdfGrid, Weighing};
 use crate::trajopt::{LINE_SEARCH, MAX_HISTORY, PlanOptions};
 use crate::types::{JointPaths, Pose};
 use crate::world::{self, Obstacle, World};
@@ -1246,8 +1244,15 @@ impl RobotBuffers {
             .flat_map(|lp| [[lp.a, lp.b], [skip + lp.first, lp.count]])
             .chain(robot.self_pairs.iter().copied())
             .collect();
-        // Continuous joints are unbounded: clamping to infinite limits leaves them as they are.
-        let gpu_limits: Vec<[f32; 2]> = (0..robot.dof()).map(|j| robot.bounds(j).into()).collect();
+        // Continuous joints are unbounded. Their limits go up as `world::FAR`, which no joint
+        // reaches, not as infinities: a shader may assume its floats finite, and then `clamp`
+        // between infinities need not leave a value as it is.
+        let gpu_limits: Vec<[f32; 2]> = (0..robot.dof())
+            .map(|j| {
+                let (lower, upper) = robot.bounds(j);
+                [lower.max(-world::FAR), upper.min(world::FAR)]
+            })
+            .collect();
 
         Self {
             links: storage(device, "links", &gpu_links),
@@ -1267,6 +1272,19 @@ fn kernels_for(
     built: &Mutex<HashMap<String, Arc<KernelSets>>>,
     robot: &Robot,
 ) -> Result<Arc<KernelSets>> {
+    let (needs, has) = (
+        workgroup_storage(robot.dof()),
+        device.limits().max_compute_workgroup_storage_size,
+    );
+    if needs > has {
+        return Err(Error::Gpu(format!(
+            "the kernels of a robot of {} joints need {needs} bytes of workgroup memory; {} ({:?}) \
+             has {has}",
+            robot.dof(),
+            info.name,
+            info.backend
+        )));
+    }
     let robot_source = robot_wgsl(robot, /* grids */ false);
     let mut built = built
         .lock()
@@ -2082,10 +2100,13 @@ impl Backend for GpuBackend {
             &[(&kernels.finish, params, points.div_ceil(2))],
         );
         let words: Vec<u32> = self.read(bindings[4], points.div_ceil(2))?;
-        if self.read::<u32>(bindings[3], 1)?[0] == FAR {
-            return Err(sdf::one_kind(self.read::<u32>(bindings[2], 1)?[0] & 1 == 1));
+        let values = &bytemuck::cast_slice::<u32, u16>(&words)[..points];
+        // A grid of one kind: `finish` says so, and which, in every value.
+        match values.first() {
+            Some(&sdf::ALL_OCCUPIED) => Err(sdf::one_kind(/* first_occupied */ true)),
+            Some(&sdf::ALL_FREE) => Err(sdf::one_kind(/* first_occupied */ false)),
+            _ => Ok(values.to_vec()),
         }
-        Ok(bytemuck::cast_slice::<u32, u16>(&words)[..points].to_vec())
     }
 
     fn checked<'w>(&self, worlds: &'w Worlds) -> &'w CpuWorlds {
@@ -2687,6 +2708,16 @@ fn constraint_slots(item_region: &[Option<Arc<Region>>], slots: usize) -> Vec<Ve
     out
 }
 
+/// The most workgroup memory a kernel of a robot of `dof` joints uses, in bytes (kernels.wgsl):
+/// `grads`, a gradient per thread, with the reductions' `partial`, in the kernels that reduce a
+/// gradient. A pipeline is charged for the variables its entry point uses, and those that use
+/// `reduced` use no `grads`. An adapter's limit on it is the one size a robot can outgrow, so it is
+/// checked per robot (`kernels_for`), not per adapter.
+fn workgroup_storage(dof: usize) -> u32 {
+    let (float, vector) = (4, 16);
+    WORKGROUP * (dof as u32 * float + vector)
+}
+
 /// Adapter limits the kernels need beyond what wgpu guarantees; empty when the adapter suffices.
 fn unmet_limits(l: &wgpu::Limits) -> Vec<String> {
     let storage = READ_ONLY_STORAGE + READ_WRITE_STORAGE;
@@ -3166,6 +3197,36 @@ fn f() {
         assert_eq!(choose(&[warp.clone(), radeon.clone()], None).unwrap(), 1);
         assert_eq!(choose(&[warp, radeon, geforce], None).unwrap(), 2);
         assert_eq!(choose(&[weak, llvmpipe], None).unwrap(), 1);
+    }
+
+    /// The workgroup memory a robot's kernels are held to is all the kernels declare: a
+    /// declaration added to kernels.wgsl without its bytes here would pass the check and fail
+    /// where the pipelines are built.
+    #[test]
+    fn workgroup_storage_counts_every_declaration() {
+        let declared: Vec<&str> = include_str!("kernels.wgsl")
+            .lines()
+            .filter(|l| l.starts_with("var<workgroup>"))
+            .collect();
+        assert_eq!(
+            declared,
+            [
+                "var<workgroup> grads: array<f32, WORKGROUP * MAX_DOF>;",
+                "var<workgroup> partial: array<vec4<f32>, WORKGROUP>;",
+                "var<workgroup> reduced: vec4<f32>;",
+            ]
+        );
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/ur5e/ur_description/urdf/ur5e.urdf"
+        );
+        let robot = Robot::load(path, &crate::RobotOptions::default()).expect("the UR5e loads");
+        let generated = robot_wgsl(&robot, /* grids */ true);
+        let elsewhere = [generated.as_str(), include_str!("grid.wgsl")];
+        assert!(elsewhere.iter().all(|w| !w.contains("var<workgroup>")));
+        // WebGPU's baseline of 16 KiB holds 60 joints and not 61.
+        let baseline = wgpu::Limits::defaults().max_compute_workgroup_storage_size;
+        assert!(workgroup_storage(60) <= baseline && workgroup_storage(61) > baseline);
     }
 
     #[test]
