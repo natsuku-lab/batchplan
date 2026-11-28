@@ -38,6 +38,12 @@ const MAX_POINTS: u64 = 1 << 26;
 /// Grids whose diagonal reaches 4,096 voxels are refused.
 const MAX_DIAGONAL: f64 = (1 << 24) as f64;
 
+// The distance transform on the GPU (`meet` in grids.wgsl) packs a line's sites and where their
+// parabolas meet into 16 bits each, and takes the meeting point from a squared distance plus a
+// squared index in 32 signed bits. A diagonal under 2^24 keeps every axis under 4,096 points, so
+// indices fit and the sum stays under 2^25. Past 2^29, or with an axis past 65,535, they would not.
+const _: () = assert!(MAX_DIAGONAL <= (1u64 << 24) as f64);
+
 /// How builders lay out a grid.
 #[derive(Clone, Copy, Debug)]
 pub struct SdfOptions {
@@ -2040,6 +2046,11 @@ fn column_pass(
 
 /// No site along the line.
 pub(crate) const FAR: u32 = u32::MAX;
+
+/// What the GPU's `finish` stores for every point of a grid of one kind, which has no distances
+/// (grids.wgsl): half-float NaNs, which no distance is.
+pub(crate) const ALL_FREE: u16 = 0xfffe;
+pub(crate) const ALL_OCCUPIED: u16 = 0xffff;
 
 /// One-dimensional squared distance transform: the lower envelope of parabolas rooted at the
 /// values below `FAR`.
