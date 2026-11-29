@@ -25,6 +25,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Changed
 
+- **Breaking:** `RobotOptions` gains `frames`: a literal that lists every field sets
+  `frames: vec![]`.
 - **Breaking:** a tolerance `RobotOptions::sphere_tolerances` names is kept. Those links take the
   spheres their tolerances need first, each reaching at most twice its own; the links not named
   share what the budget leaves, at `SphereOptions::tolerance` scaled up by one factor where it is

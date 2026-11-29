@@ -735,9 +735,12 @@ pub struct Qualification {
     /// its palm, the first link at or above the frame with spheres) to the middle of its fingers'
     /// spheres ([`Robot::finger_links`](crate::Robot::finger_links)). A hand whose frame keeps the
     /// convention [`RobotOptions::ee_links`](crate::RobotOptions::ee_links) states, z out of the
-    /// hand, reads near (0, 0, 1): the Panda's (0, 0, 1) to a thousandth. One that reads otherwise
-    /// approaches its grasps, and measures its tip, along another axis than its fingers: give it
-    /// a frame turned to fit ([`RobotOptions::frames`](crate::RobotOptions::frames)). `None` for a
+    /// hand, has z as its largest part, positive: the Panda's reads (0, 0, 1) to a thousandth, and a
+    /// hand that grips with one moving jaw leans toward that jaw (the SO-101's reads (-0.30, -0.01,
+    /// 0.95)), since the reading takes in how far the fingers sit to one side. One whose largest
+    /// part is along another axis approaches its grasps, and measures its tip, along another axis
+    /// than its fingers: give it a frame turned to fit
+    /// ([`RobotOptions::frames`](crate::RobotOptions::frames)). `None` for a
     /// hand without finger spheres, such as a suction cup or a bare flange.
     pub finger_directions: Vec<Option<Vec3>>,
 }
@@ -755,7 +758,8 @@ pub struct LinkQualification {
     /// the fit keeps; else [`SphereOptions::tolerance`] scaled up by what the budget left the links
     /// not named, the same for all of them. Closed geometry's spheres reach at most twice it, but
     /// for parts thinner than a tenth of a millimeter and vertices whose averaged normal leads out
-    /// of the geometry. `None` for spheres not fitted as the robot loaded: a
+    /// of the geometry, and as far as the fit's dense samples show it (one per 3 x 3 mm of
+    /// surface): a tolerance far below that spacing can be passed by a little between samples. `None` for spheres not fitted as the robot loaded: a
     /// collision model's ([`RobotOptions::collision_model`](crate::RobotOptions::collision_model))
     /// and an attached object's.
     pub tolerance: Option<f32>,

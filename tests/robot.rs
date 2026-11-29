@@ -2174,6 +2174,22 @@ fn a_named_tolerance_is_kept_and_the_links_not_named_share_what_is_left() {
         .and_then(|rest| rest.split(',').next()?.parse().ok())
         .unwrap_or_else(|| panic!("{message}"));
     assert!(needed > 256, "{message}");
+    // The two budgets it names are the thresholds it says they are. At the first, every link not
+    // named is fitted at the default tolerance, and with one sphere fewer it is not.
+    let unscaled = |budget: usize| {
+        let links = jaws_held(budget, 0.002).unwrap();
+        let others = links.iter().filter(|l| !jaws.contains(&l.link.as_str()));
+        others
+            .map(|l| l.tolerance.expect("fitted as it loaded"))
+            .all(|t| t == default)
+    };
+    assert!(unscaled(needed) && !unscaled(needed - 1), "{message}");
+    // At the second it loads, and with one sphere fewer it is refused.
+    let least: usize = (message.split("loads at all with a budget of ").nth(1))
+        .and_then(|rest| rest.split(',').next()?.parse().ok())
+        .unwrap_or_else(|| panic!("{message}"));
+    assert!(least < needed, "{message}");
+    assert!(jaws_held(least, 0.002).is_ok() && jaws_held(least - 1, 0.002).is_err());
 }
 
 /// A part's base places its part by its rotation made unit, and is checked as other poses are:

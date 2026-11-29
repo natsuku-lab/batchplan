@@ -517,9 +517,10 @@ impl Qualification {
     /// Per hand: which way its fingers point in its IK frame, a unit `(x, y, z)`, measured from
     /// the robot at its default configuration: from where the hand is fixed to the arm (its
     /// palm's origin) to the middle of its fingers' spheres. A hand whose frame keeps the
-    /// convention `RobotOptions.ee_links` states, z out of the hand, reads near `(0, 0, 1)`; one
-    /// that reads otherwise approaches its grasps, and measures its tip, along another axis than
-    /// its fingers: give it a frame turned to fit (`RobotOptions.frames`). `None` for a hand
+    /// convention `RobotOptions.ee_links` states, z out of the hand, has z as its largest part, positive
+    /// (a hand with one moving jaw leans toward that jaw); one whose largest part is along another
+    /// axis approaches its grasps, and measures its tip, along another axis than its fingers: give
+    /// it a frame turned to fit (`RobotOptions.frames`). `None` for a hand
     /// without finger spheres.
     #[getter]
     fn finger_directions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {

@@ -108,7 +108,7 @@ qualification = robot.qualify()  # reads the meshes: about as long as fitting sp
 for link in qualification.links:
     print(f"{link.link}: {link.overhang * 1e3:.1f} mm past it, {link.uncovered:.1%} uncovered")
 print(f"the fingertips reach {qualification.tips[0] * 1e3:.1f} mm past the tool frame")
-print(qualification.finger_directions[0])  # near (0, 0, 1): the fingers point along z
+print(qualification.finger_directions[0])  # z largest and positive: the fingers point along z
 
 device = bp.Device.cpu(robot)
 scene = bp.World.load("assets/menagerie/franka_emika_panda/scene.xml")  # the floor, not the Panda
