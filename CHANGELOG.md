@@ -205,8 +205,9 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   spline checks (the SIMD checks) with no margin, where `evaluate` and the kernels read a
   collision.
 - A robot with more joints than an adapter's workgroup memory holds (61 at WebGPU's baseline of
-  16 KiB, 125 at 32 KiB) is an `Error::Gpu` that says so when its device is made, not a pipeline
-  that fails to build.
+  16 KiB, 125 at 32 KiB) runs on a GPU, where its device was refused: the lanes of a
+  configuration pass each other as many joints as fit, in more rounds. A robot that fits runs as
+  it did.
 - On the GPU, a distance grid built from occupancy of one kind (all free or all occupied) no
   longer reads past its lookup table before the grid is refused, and is refused after one
   readback, not three.

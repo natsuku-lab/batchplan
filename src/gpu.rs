@@ -181,23 +181,25 @@ shader_struct! {
 /// Rounds of a loop written out at most: longer ones stay loops.
 const WRITTEN_OUT: usize = 32;
 
-/// `source` with its loops of a known count written out: the body of each
-/// `for (var x = 0u; x < count; x++) {` once per round, with `x` its number, where `count` is a
-/// number, the joints (`n`, `P.n_dof` or `MAX_DOF`: `dof`), `DOF4` (`dof.div_ceil(4)`), `HANDS`
-/// (`hands`) or `LINE_STEPS`, up to `WRITTEN_OUT`, and the body neither breaks nor continues.
-/// Written out, every index into the kernels' private arrays over the joints is a constant, so
-/// they stay in registers: Metal and RADV do not unroll these loops themselves, even with constant
-/// counts and no loop counters. With them left as loops, plans of 16 problems took 1.34-1.36x as
-/// long on a Radeon 8060S and IK of up to 100 targets 1.03-1.14x on an M4 Pro; with only the
-/// stacked hands' loops over four joints to a vector (`DOF4`) left, IK of two hands that share
-/// joints took 1.04-1.07x on the M4 Pro (six rounds alternated with this build). The source keeps
-/// its loops, to read beside `cpu.rs`.
-fn loops_written_out(source: &str, dof: usize, hands: usize) -> String {
+/// `source` with its loops of a known count written out: the body of each `for (var x = 0u; x <
+/// count; x++) {` once per round, with `x` its number, where `count` is a number, the joints (`n`,
+/// `P.n_dof` or `MAX_DOF`: `dof`), `DOF4` (`dof.div_ceil(4)`), `STAGED` or `STAGES`
+/// (`staged_joints`), `HANDS` (`hands`) or `LINE_STEPS`, up to `WRITTEN_OUT`, and the body neither
+/// breaks nor continues. Written out, every index into the kernels' private arrays over the joints
+/// is a constant, so they stay in registers: Metal and RADV do not unroll these loops themselves,
+/// even with constant counts and no loop counters. With them left as loops, plans of 16 problems
+/// took 1.34-1.36x as long on a Radeon 8060S and IK of up to 100 targets 1.03-1.14x on an M4 Pro;
+/// with only the stacked hands' loops over four joints to a vector (`DOF4`) left, IK of two hands
+/// that share joints took 1.04-1.07x on the M4 Pro (six rounds alternated with this build). The
+/// source keeps its loops, to read beside `cpu.rs`.
+fn loops_written_out(source: &str, dof: usize, hands: usize, staged: usize) -> String {
     let lines: Vec<&str> = source.lines().collect();
     let count = |bound: &str| {
         let rounds = match bound {
             "n" | "P.n_dof" | "MAX_DOF" => dof,
             "DOF4" => dof.div_ceil(4),
+            "STAGED" => staged,
+            "STAGES" => dof.div_ceil(staged),
             "HANDS" => hands,
             "LINE_STEPS" => LINE_SEARCH.len(),
             literal => literal.strip_suffix('u')?.parse().ok()?,
@@ -1229,20 +1231,23 @@ fn kernels_for(
     built: &Mutex<Built>,
     robot: &Robot,
 ) -> Result<Arc<Kernels>> {
-    let (needs, has) = (
-        workgroup_storage(robot.dof()),
-        device.limits().max_compute_workgroup_storage_size,
+    let room = device.limits().max_compute_workgroup_storage_size;
+    kernels_staged(device, info, built, robot, staged_joints(robot.dof(), room))
+}
+
+/// [`kernels_for`], the lanes of a configuration passing each other `staged` joints a round.
+fn kernels_staged(
+    device: &wgpu::Device,
+    info: &wgpu::AdapterInfo,
+    built: &Mutex<Built>,
+    robot: &Robot,
+    staged: usize,
+) -> Result<Arc<Kernels>> {
+    let robot_source = format!(
+        "{}const STAGED: u32 = {staged}u;\nconst STAGES: u32 = {}u;\n",
+        robot_wgsl(robot),
+        robot.dof().div_ceil(staged)
     );
-    if needs > has {
-        return Err(Error::Gpu(format!(
-            "the kernels of a robot of {} joints need {needs} bytes of workgroup memory; {} ({:?}) \
-             has {has}",
-            robot.dof(),
-            info.name,
-            info.backend
-        )));
-    }
-    let robot_source = robot_wgsl(robot);
     let mut built = built
         .lock()
         .expect("no thread panics while holding the kernel cache");
@@ -1254,7 +1259,7 @@ fn kernels_for(
         info,
         &robot_source,
         built.grids,
-        (robot.dof(), robot.hands()),
+        (robot.dof(), robot.hands(), staged),
     )?);
     built.kernels.insert(robot_source, kernels.clone());
     Ok(kernels)
@@ -1267,7 +1272,7 @@ fn build_kernels(
     info: &wgpu::AdapterInfo,
     robot_source: &str,
     grids: bool,
-    (dof, hands): (usize, usize),
+    (dof, hands, staged): (usize, usize, usize),
 ) -> Result<Kernels> {
     // Constants and shared structs are generated from their Rust definitions.
     let source = [
@@ -1288,7 +1293,7 @@ fn build_kernels(
         GpuSphere::WGSL,
         GpuObstacle::WGSL,
         robot_source,
-        &loops_written_out(include_str!("kernels.wgsl"), dof, hands),
+        &loops_written_out(include_str!("kernels.wgsl"), dof, hands, staged),
         include_str!("grid.wgsl"),
     ]
     .concat();
@@ -1312,21 +1317,21 @@ fn build_kernels(
     )]
     // SAFETY: what is given up is naga's loop counters alone, which guard against loops that never
     // end; these kernels have none (`kernel_loops_are_counted`). Each loop is a `for` over a `u32`
-    // whose body leaves the counter alone and whose step is `++`, `+= LANES` (1 or 8) or
-    // `+= WORKGROUP` (64) up to a bound, or `>>= 1u` down to zero. The bounds are constants of the
-    // robot (MAX_DOF, DOF4, HANDS, STACK, LINE_STEPS, MAX_HISTORY) or counts the host sets and
-    // checks before a dispatch: joints, spheres, pairs and obstacles of buffers this backend sized
-    // (`RobotBuffers`, `upload_worlds`); items within `u32` (`device::fits_batch`); shapes
-    // (`Device::check_batch`); at least 7 control points (`Device::trajopt`, `PlanOptions::check`,
-    // so `P.points - 3u` and `- 6u` do not wrap), at least one sample per span and 1 to MAX_HISTORY
-    // steps of history (`PlanOptions::check`), which `lbfgs_direction` keeps its count within; IK
-    // steps per pass up to `IK_MOST_STEPS`. A step of one ends at any bound, so those to counts
-    // read at run time (a robot's link pairs past those written out, a path's constraints,
-    // `P.per_target`, `P.samples`) need no more than being `u32`. A loop that steps by a stride
-    // ends only where its bound stays a stride below where the counter wraps: those over spheres
-    // and pairs go to ranges of buffers this backend sized, and those over a path's samples and
-    // control points to products no larger than the path's optimizer state, which
-    // `Device::trajopt` keeps within half of `u32` (`trajopt::path_state`).
+    // whose body leaves the counter alone and whose step is `++`, `+= LANES` (1 or 8) or `+=
+    // WORKGROUP` (64) up to a bound, or `>>= 1u` down to zero. The bounds are constants of the
+    // robot (MAX_DOF, DOF4, STAGED, STAGES, HANDS, STACK, LINE_STEPS, MAX_HISTORY) or counts the
+    // host sets and checks before a dispatch: joints, spheres, pairs and obstacles of buffers this
+    // backend sized (`RobotBuffers`, `upload_worlds`); items within `u32` (`device::fits_batch`);
+    // shapes (`Device::check_batch`); at least 7 control points (`Device::trajopt`,
+    // `PlanOptions::check`, so `P.points - 3u` and `- 6u` do not wrap), at least one sample per
+    // span and 1 to MAX_HISTORY steps of history (`PlanOptions::check`), which `lbfgs_direction`
+    // keeps its count within; IK steps per pass up to `IK_MOST_STEPS`. A step of one ends at any
+    // bound, so those to counts read at run time (a robot's link pairs past those written out, a
+    // path's constraints, `P.per_target`, `P.samples`) need no more than being `u32`. A loop that
+    // steps by a stride ends only where its bound stays a stride below where the counter wraps:
+    // those over spheres and pairs go to ranges of buffers this backend sized, and those over a
+    // path's samples and control points to products no larger than the path's optimizer state,
+    // which `Device::trajopt` keeps within half of `u32` (`trajopt::path_state`).
     let module = unsafe { device.create_shader_module_trusted(descriptor, checks) };
 
     let buffer_entry = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
@@ -2686,14 +2691,15 @@ fn constraint_slots(item_region: &[Option<Arc<Region>>], slots: usize) -> Vec<Ve
     out
 }
 
-/// The most workgroup memory a kernel of a robot of `dof` joints uses, in bytes (kernels.wgsl):
-/// `grads`, a gradient per thread, with the reductions' `partial`, in the kernels that reduce a
-/// gradient. A pipeline is charged for the variables its entry point uses, and those that use
-/// `reduced` use no `grads`. An adapter's limit on it is the one size a robot can outgrow, so it is
-/// checked per robot (`kernels_for`), not per adapter.
-fn workgroup_storage(dof: usize) -> u32 {
+/// The joints the lanes of a configuration pass each other a round (`grads` in kernels.wgsl), for
+/// a robot of `dof` joints on an adapter with `room` bytes of workgroup memory: all of them where
+/// a float per thread and joint fits beside the reductions' `partial`, as many as fit otherwise,
+/// in more rounds. A pipeline is charged for the variables its entry point uses, and those that
+/// use `reduced` use no `grads`.
+fn staged_joints(dof: usize, room: u32) -> usize {
     let (float, vector) = (4, 16);
-    WORKGROUP * (dof as u32 * float + vector)
+    let fit = (room / WORKGROUP).saturating_sub(vector) / float;
+    dof.min(fit as usize)
 }
 
 /// Adapter limits the kernels need beyond what wgpu guarantees; empty when the adapter suffices.
@@ -2710,6 +2716,12 @@ fn unmet_limits(l: &wgpu::Limits) -> Vec<String> {
         || l.max_compute_invocations_per_workgroup < WORKGROUP
     {
         unmet.push(format!("{WORKGROUP}-wide compute workgroups"));
+    }
+    if staged_joints(1, l.max_compute_workgroup_storage_size) == 0 {
+        unmet.push(format!(
+            "workgroup memory for a joint a thread (has {} bytes)",
+            l.max_compute_workgroup_storage_size
+        ));
     }
     unmet
 }
@@ -3005,7 +3017,7 @@ fn f() {
     }
 }
 ";
-        let written = loops_written_out(source, 2, 2);
+        let written = loops_written_out(source, 2, 2, 2);
         // The joints' loop: `j` alone is numbered, not in `jac`, `sj`, `obj` or the member `.c`.
         assert!(
             written.contains("jac[0u] = cross(sj.c, obj) * 2.0;"),
@@ -3042,7 +3054,7 @@ fn f() {
         let kernels = include_str!("kernels.wgsl");
         let over_joints = "for (var j = 0u; j < n; j++) {";
         assert!(kernels.matches(over_joints).count() > 10);
-        let built = loops_written_out(kernels, 7, 1);
+        let built = loops_written_out(kernels, 7, 1, 7);
         assert!(!built.contains(over_joints) && !built.contains("j < MAX_DOF; j++"));
         // `n` is the joints wherever the kernels name it: loops to `n` are written out as such.
         let named = kernels.matches("let n = ").count();
@@ -3304,6 +3316,72 @@ fn f() {
         assert!(Arc::ptr_eq(&shared, &gpu.kernels));
     }
 
+    /// No adapter the suite runs on is small enough to need rounds for a robot it holds, so they
+    /// are forced here: four joints a round for the UR5e's six.
+    #[test]
+    fn joints_passed_in_rounds_give_what_one_round_gives() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/ur5e/ur_description/urdf/ur5e.urdf"
+        );
+        let robot = Robot::load(path, &crate::RobotOptions::default()).expect("the UR5e loads");
+        let gpu = match GpuBackend::new(&robot, None) {
+            Ok(gpu) => gpu,
+            Err(e) if std::env::var("BATCHPLAN_REQUIRE_GPU").is_err() => {
+                eprintln!("skipping GPU: {e}");
+                return;
+            }
+            Err(e) => panic!("no GPU: {e}"),
+        };
+        let kernels = kernels_staged(&gpu.device, &gpu.info, &gpu.built, &robot, 4)
+            .expect("the kernels build");
+        assert!(!Arc::ptr_eq(&kernels, &gpu.kernels));
+        let in_rounds = crate::Device::new(Box::new(GpuBackend {
+            kernels,
+            ..gpu.clone()
+        }));
+        let in_one = crate::Device::new(Box::new(gpu));
+        let world = World::new(vec![Obstacle::cuboid(
+            Vec3::new(0.4, 0.0, 0.3),
+            Vec3::splat(0.15),
+        )]);
+        let mut rng = crate::rng::Rng::new(5);
+        let mut random = || -> Vec<f32> {
+            let joints = robot.lower().iter().zip(robot.upper());
+            joints.map(|(&lo, &hi)| rng.range(lo, hi)).collect()
+        };
+        // Few enough configurations that each takes eight lanes (`lanes_for`).
+        let q: Vec<f32> = (0..64).flat_map(|_| random()).collect();
+        let problems: Vec<crate::IkProblem> = (0..8)
+            .map(|_| crate::IkProblem::new(0, robot.ee_pose(&random(), 0)))
+            .collect();
+        let run = |device: &crate::Device| {
+            let worlds = device
+                .upload(std::slice::from_ref(&world))
+                .expect("it uploads");
+            let weights = crate::CollisionWeights {
+                world: 1.0,
+                self_collision: 1.0,
+                margin: 0.05,
+                self_margin: 0.02,
+            };
+            let gradient = device
+                .evaluate(&worlds, &[0; 64], &q, &weights)
+                .expect("it evaluates")
+                .gradient;
+            let ik = crate::solve_ik(device, &worlds, &problems, &crate::IkOptions::default())
+                .expect("it solves")
+                .q;
+            (gradient, ik)
+        };
+        let (gradient, ik) = run(&in_one);
+        assert!(
+            gradient.chunks(6).any(|g| g[4] != 0.0),
+            "the fifth joint, which the second round carries, has a gradient to carry"
+        );
+        assert_eq!(run(&in_rounds), (gradient, ik));
+    }
+
     /// An adapter as wgpu describes it, with limits that suffice or WebGPU's defaults.
     fn adapter(
         name: &str,
@@ -3389,7 +3467,7 @@ fn f() {
         assert_eq!(
             declared,
             [
-                "var<workgroup> grads: array<f32, WORKGROUP * MAX_DOF>;",
+                "var<workgroup> grads: array<f32, WORKGROUP * STAGED>;",
                 "var<workgroup> partial: array<vec4<f32>, WORKGROUP>;",
                 "var<workgroup> reduced: vec4<f32>;",
             ]
@@ -3402,9 +3480,12 @@ fn f() {
         let generated = robot_wgsl(&robot);
         let elsewhere = [generated.as_str(), include_str!("grid.wgsl")];
         assert!(elsewhere.iter().all(|w| !w.contains("var<workgroup>")));
-        // WebGPU's baseline of 16 KiB holds 60 joints and not 61.
+        // WebGPU's baseline of 16 KiB holds 60 joints a round: a robot of 61 takes two.
         let baseline = wgpu::Limits::defaults().max_compute_workgroup_storage_size;
-        assert!(workgroup_storage(60) <= baseline && workgroup_storage(61) > baseline);
+        assert_eq!(
+            (staged_joints(60, baseline), staged_joints(61, baseline)),
+            (60, 60)
+        );
     }
 
     #[test]
