@@ -670,7 +670,7 @@ def test_measured_start_correction_is_opt_in_and_retained(tasks_robot):
         worlds = device.upload([bp.World()])
         with pytest.raises(bp.InputError, match="start"):
             bp.plan(device, worlds, [problem])
-        result = bp.plan(device, worlds, [problem], bp.PlanOptions(start_tolerance=0.001))
+        result = bp.plan(device, worlds, [problem], bp.PlanOptions(start_limit_tolerance=0.001))
         manual = bp.plan(device, worlds, [bp.PlanProblem(0, corrected, goal)])
         assert result.best(0) is not None, result.failures
         np.testing.assert_array_equal(result.best(0), manual.best(0))

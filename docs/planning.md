@@ -54,7 +54,7 @@ fn main() -> Result<(), Error> {
 
 `PlanProblem::new(world, start, goal)` plans from rest with every joint free to move; set the other fields on top of it (`PlanProblem { hold, ..PlanProblem::new(world, start, goal) }`). `holding` plans with an object in a hand, each problem its own ([holding objects](robots.md#holding-objects)); `IkProblem` and `ToolPath` take it too.
 
-A goal (`Goal`) is a configuration or the hands' poses. `PlanProblem::new` takes a `Pose` for a one-handed robot, and `Goal::Poses` takes a pose or `None` per hand (`RobotOptions::ee_links`); for `None`, the joints only that hand moves stay where `start` has them. `plan` solves IK for every pose goal of the call in one batch, seeded from each start, keeping its `hold`, its `holding` and its `constraints` (`PlanOptions::goal_ik` sets the seeds, iterations and tolerances). The path ends at the collision-free solution nearest the start, counting each solution at its nearest whole turn, as the path reaches it ([goals a turn away](#goals-a-turn-away)). Poses no seed reaches collision-free are solved again with four times the seeds, up to sixteen times: in clutter, more seeds reach what the first miss. The first round counts toward a `time_budget` and always runs; later rounds do not start once the budget has passed, and their problems fail as `OutOfTime`. `PlanResult::problems` keeps the goals as given. To choose among the solutions yourself, by clearance or by branch, solve IK ([above](#inverse-kinematics)) and plan to the configuration.
+A goal (`Goal`) is a configuration or the hands' poses. `PlanProblem::new` takes a `Pose` for a one-handed robot, and `Goal::Poses` takes a pose or `None` per hand (`RobotOptions::ee_links`); for `None`, the joints only that hand moves stay where `start` has them. `plan` solves IK for every pose goal of the call in one batch, seeded from each start and around it, keeping its `hold`, its `holding` and its `constraints` (`PlanOptions::goal_ik` sets the seeds, iterations and tolerances): seed `s` of `n` draws each joint the targets move within `s / (n - 1)` of its range of the start, so the spreads grow evenly to the whole range, as `solve_ik` draws every seed. Where the seed at the start falls short of the poses, as against a joint limit, seeds near it still come to solutions near it, and an arm whose hand is at its pose already stays about where it is. The path ends at the collision-free solution nearest the start, counting each solution at its nearest whole turn, as the path reaches it ([goals a turn away](#goals-a-turn-away)). Poses no seed reaches collision-free are solved again with four times the seeds, up to sixteen times: in clutter, more seeds reach what the first miss. The first round counts toward a `time_budget` and always runs; later rounds do not start once the budget has passed, and their problems fail as `OutOfTime`. `PlanResult::problems` keeps the goals as given. To choose among the solutions yourself, by clearance or by branch, solve IK ([above](#inverse-kinematics)) and plan to the configuration.
 
 A plan into a grasp ends with the fingers around the object: let the hand touch it ([allowed contacts](perception.md#allowed-contacts)), and the rest of the arm still keeps clear of it.
 
@@ -91,9 +91,9 @@ Continuous joints are unbounded, and joints whose range spans more than a turn (
 
 ### Measured starts at joint limits
 
-Starts outside the joint limits are input errors by default. A measured state just past a stop can opt into correction with `PlanOptions { start_tolerance: 0.001, ..Default::default() }`: each bounded joint at most that far outside its limits is clamped to the nearest limit, in radians or meters for prismatic joints. A larger violation is an `Error::Input` naming the joint and value. The tolerance must be finite and nonnegative; zero keeps strict validation. Continuous joints keep their values, including whole turns, and a nonfinite start is always refused.
+Starts outside the joint limits are input errors by default. A measured state just past a stop can opt into correction with `PlanOptions { start_limit_tolerance: 0.001, ..Default::default() }`: each bounded joint at most that far outside its limits is clamped to the nearest limit, in radians or meters for prismatic joints. A larger violation is an `Error::Input` naming the joint and value. The tolerance must be finite and nonnegative; zero keeps strict validation. Continuous joints keep their values, including whole turns, and a nonfinite start is always refused.
 
-Correction happens before IK, collision and constraint checks. Goals, held-joint rules and start velocities and accelerations remain unchanged: a joint goal still needs to be within its limits and to agree with the corrected start on held joints, and a moving start still needs a feasible path. The caller's inputs stay intact; `PlanResult::problems` holds the starts actually planned. `ToolPathOptions::start_tolerance` does the same for `follow`, whose hand path starts at the corrected configuration. `pick`, `place` and `handover` use `TaskOptions::plan.start_tolerance` for their initial states, even when a task omits its transit, and retain the corrected starts in their results. Python uses the same options, for example `bp.PlanOptions(start_tolerance=0.001)`.
+Correction happens before IK, collision and constraint checks. Goals, held-joint rules and start velocities and accelerations remain unchanged: a joint goal still needs to be within its limits and to agree with the corrected start on held joints, and a moving start still needs a feasible path. The caller's inputs stay intact; `PlanResult::problems` holds the starts actually planned. `ToolPathOptions::start_limit_tolerance` does the same for `follow`, whose hand path starts at the corrected configuration. `pick`, `place` and `handover` use `TaskOptions::plan.start_limit_tolerance` for their initial states, even when a task omits its transit, and retain the corrected starts in their results. Python uses the same options, for example `bp.PlanOptions(start_limit_tolerance=0.001)`.
 
 ### Time budgets and determinism
 
@@ -456,6 +456,57 @@ fn onto_held(
 5. The way from the start to the meeting, the object in the giver's hand.
 
 Run the transit and the approach, close the taker's gripper, open the giver's, then run the departure. Each plan names its `meeting` and the taker's `held`. `handover_poses(&robot, start, &held, to)` proposes meetings where both arms reach, in front of and halfway between their shoulders, the object at its tilt in the giver's hand with its held end toward the giver; `handover_grasps(&held)` turns the giver's grasp to the object's other end, from the same side and from the other. Each hand needs its own end: pick the object toward one with `ShapeGraspOptions::along` (0.75 holds it three quarters of the way to an end). A bar too short for both hands leaves them no room, and the failure names the links of both arms that collide.
+
+Once the taker holds it, the giver's hand is still at the object, its hand links inside the object's spheres (on two Pandas, its palm reads about a centimeter in): a plan or a straight move of the giver from there, holding the object by the taker, is `StartCollides` (for `follow`, `ToolPathStop::Collision` at `fraction` 0), its contacts naming one of the giver's hand links and `"held by hand 1"`. Name the giver's hand links in the taker's hold, its `Held::touch_links` ([holding objects](robots.md#holding-objects)), and they may touch the object while the giver backs off. `start_limit_tolerance` is no help here: it forgives joint limits, not contacts. The giver backing straight off what the taker now holds, then going home:
+
+```rust,no_run
+use batchplan::{
+    Device, Error, Held, PlanOptions, PlanProblem, PlanResult, Pose, ToolPath, ToolPathOptions,
+    ToolPathResult, Worlds,
+};
+
+/// Hand `giver` from `start` straight to `away`, then its arm to `home`, in world `world`, while
+/// the taker holds the object by its hold `taker` (a handover's `TaskPlan::held`) and its arm
+/// stays still: `home` keeps the taker's joints where `start` has them.
+fn back_off(
+    device: &Device,
+    worlds: &Worlds,
+    world: u32,
+    start: &[f32],
+    taker: &Held,
+    giver: usize,
+    away: Pose,
+    home: &[f32],
+) -> Result<(ToolPathResult, Option<PlanResult>), Error> {
+    let robot = device.robot();
+    let held = Held {
+        touch_links: robot.hand_links(giver).into_iter().map(String::from).collect(),
+        ..taker.clone()
+    };
+    let still = robot.hand_joints(taker.hand);
+    let retreat = ToolPath {
+        world,
+        start: start.to_vec(),
+        hand: giver,
+        waypoints: vec![away],
+        hold: still.clone(),
+        holding: Some(held.clone()),
+    };
+    let followed = batchplan::follow(device, worlds, &[retreat], &ToolPathOptions::default())?;
+    if followed.stopped[0].is_some() {
+        return Ok((followed, None));
+    }
+    let path = &followed.paths[0];
+    let end = path[path.len() - robot.dof()..].to_vec();
+    let going_home = PlanProblem {
+        hold: still,
+        holding: Some(held),
+        ..PlanProblem::new(world, end, home)
+    };
+    let planned = batchplan::plan(device, worlds, &[going_home], &PlanOptions::default())?;
+    Ok((followed, Some(planned)))
+}
+```
 
 ## Joining motions
 

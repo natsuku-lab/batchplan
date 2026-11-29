@@ -68,7 +68,7 @@ fn input<T>(result: Result<T, Error>) {
 
 fn options() -> PlanOptions {
     PlanOptions {
-        start_tolerance: TOLERANCE,
+        start_limit_tolerance: TOLERANCE,
         ..PlanOptions::default()
     }
 }
@@ -170,7 +170,7 @@ fn corrected_batches_match_explicit_starts_and_keep_continuous_and_held_joints()
         // Within the tolerance and no farther, of a start alone: past it, a start that is no
         // number, a held joint's start, and a goal are refused, not moved.
         let o = PlanOptions {
-            start_tolerance: 0.125,
+            start_limit_tolerance: 0.125,
             ..options()
         };
         for at in [1.125f32, -1.125] {
@@ -205,7 +205,7 @@ fn corrected_batches_match_explicit_starts_and_keep_continuous_and_held_joints()
             &worlds,
             &paths,
             &ToolPathOptions {
-                start_tolerance: TOLERANCE,
+                start_limit_tolerance: TOLERANCE,
                 ..ToolPathOptions::default()
             },
         )
@@ -260,7 +260,7 @@ fn corrected_starts_still_undergo_collision_and_constraint_checks() {
             &worlds,
             &[path(&robot, measured.clone())],
             &ToolPathOptions {
-                start_tolerance: TOLERANCE,
+                start_limit_tolerance: TOLERANCE,
                 ..ToolPathOptions::default()
             },
         )

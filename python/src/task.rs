@@ -61,7 +61,7 @@ value_class! {
         held_spheres: batchplan::SphereOptions,
         /// IK at each grasp or release.
         ik: batchplan::IkOptions,
-        /// The planned paths from the start; start_tolerance also corrects the task's initial
+        /// The planned paths from the start; start_limit_tolerance also corrects the task's initial
         /// configuration, even when its transit is disabled.
         plan: batchplan::PlanOptions,
         /// The straight moves.

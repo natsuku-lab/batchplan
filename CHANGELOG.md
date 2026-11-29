@@ -69,9 +69,28 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   and tool paths are within 1.3% either way, clearances between 3.4% less and 1.0% more, and
   clearances in a world with no obstacle at all up to 2.3% slower. Results are the same to the
   bit.
+- **Breaking:** `PlanOptions::start_tolerance` and `ToolPathOptions::start_tolerance` are
+  `start_limit_tolerance`, in Python too (`bp.PlanOptions(start_limit_tolerance=...)`), and
+  `TaskOptions::plan.start_limit_tolerance` for tasks: the name says what it forgives, a start a
+  little past its joint limits, and never a contact. A start against what a hand holds
+  (`"held by hand N"`) is let touch it by the hand's links in `Held::touch_links`, which
+  `PlanFailure::StartCollides`, `ToolPathStop::Collision`, `IkFailure::Collides`, `AGENTS.md`
+  and the planning guide's handover section now say, the last with an example of a giver backing
+  off what the taker holds.
+- **Breaking:** `plan` draws the seeds of its goal IK for pose goals around the start, at spreads
+  growing evenly to the joints' whole ranges (seed `s` of `n` within `s / (n - 1)` of each joint's
+  range), where it drew them over the whole ranges: where the seed at the start falls short of the
+  poses, as against a joint limit, the path still ends on a branch near the start, and an arm
+  whose hand is at its pose already stays about where it is. Calls and options are unchanged, but
+  plans to pose goals may end at other solutions than 0.14.0's. `solve_ik` draws its seeds as
+  before.
 
 ### Fixed
 
+- A plan to a joint goal treated every joint's values a whole turn apart as one pose, a joint
+  that slides included: on a slide with more than 2π m of travel a plan could end 2π m from its
+  goal where that was nearer the start (asked from -3.5 m to 3.5 m, a cart ended at -2.78 m).
+  Only joints that turn have whole turns now.
 - `evaluate` on a CPU device handed every batch to the device's threads, however small: a call of
   a few configurations waited on them and set them spinning. It now checks a batch of up to 16
   on the calling thread, to the same bits. On `Device::cpu`, a `servo` step (median) takes 2.9 to

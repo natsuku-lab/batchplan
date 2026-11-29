@@ -121,9 +121,16 @@ fn a_pose_goal_ends_at_the_solution_nearest_the_start() {
         nearest != 0,
         "the seed from the start is not the nearest solution"
     );
-    let result = batchplan::plan(&device, &worlds, &[PlanProblem::new(0, start, target)], &o);
+    // Goal IK draws its seeds around the start, so it finds this solution or a nearer one.
+    let problem = PlanProblem::new(0, start.clone(), target);
+    let result = batchplan::plan(&device, &worlds, &[problem], &o);
     let path = result.unwrap().best(0).unwrap().to_vec();
-    assert_eq!(&path[path.len() - robot.dof()..], ik.solution(nearest));
+    let end = &path[path.len() - robot.dof()..];
+    let (ends, nearest) = (apart(end, &start), apart(ik.solution(nearest), &start));
+    assert!(
+        ends <= nearest + 1e-4,
+        "ends {ends} rad away, against {nearest}"
+    );
 }
 
 #[test]
@@ -177,7 +184,10 @@ fn nearest_turn(robot: &Robot, from: &[f32], q: &[f32]) -> Vec<f32> {
 #[test]
 fn a_pose_goal_ends_at_the_nearest_turn_of_its_solutions() {
     // The UR5e's joints span two turns, and the path ends at a solution's nearest turn: the
-    // solution nearest the start counts there, not where IK left it.
+    // solution nearest the start counts there, not where IK left it. With two seeds, goal IK's
+    // second spans the joints' whole ranges, drawn as `solve_ik` draws it, so `solve_ik` shows the
+    // two solutions `plan` chooses between: the start's is nearer as IK leaves them, the other's
+    // nearer turned.
     let robot = Robot::load(
         common::asset("ur5e/ur_description/urdf/ur5e.urdf"),
         &RobotOptions::default(),
@@ -187,27 +197,30 @@ fn a_pose_goal_ends_at_the_nearest_turn_of_its_solutions() {
     let table = Obstacle::cuboid(Vec3::new(0.0, 0.0, -0.02), Vec3::new(1.0, 1.0, 0.02));
     let worlds = device.upload(&[World::new(vec![table])]).unwrap();
     let start = robot.default_q().to_vec();
-    let target = down(Vec3::new(0.4, 0.2, 0.3));
-    let o = PlanOptions::default();
+    let target = down(Vec3::new(0.3, -0.3, 0.2));
+    let o = PlanOptions {
+        goal_ik: IkOptions {
+            seeds: 2,
+            rng_seed: 18,
+            ..IkOptions::default()
+        },
+        ..PlanOptions::default()
+    };
     let problem = IkProblem {
         seed: Some(start.clone()),
         ..IkProblem::new(0, target)
     };
     let ik = batchplan::solve_ik(&device, &worlds, &[problem], &o.goal_ik).unwrap();
-    let solutions: Vec<&[f32]> = (0..o.goal_ik.seeds)
-        .filter(|&i| ik.success[i])
-        .map(|i| ik.solution(i))
-        .collect();
+    assert!(ik.success[0] && ik.success[1], "both seeds reach the pose");
     let turned = |q: &[f32]| apart(&nearest_turn(&robot, &start, q), &start);
-    let nearest = |of: &dyn Fn(&[f32]) -> f32| {
-        (0..solutions.len())
-            .min_by(|&a, &b| of(solutions[a]).total_cmp(&of(solutions[b])))
-            .unwrap()
-    };
-    let (as_left, as_turned) = (nearest(&|q| apart(q, &start)), nearest(&turned));
+    let (raw, at_turns) = (
+        [0, 1].map(|i| apart(ik.solution(i), &start)),
+        [0, 1].map(|i| turned(ik.solution(i))),
+    );
     assert!(
-        as_left != as_turned,
-        "the solution IK leaves nearest is not the nearest turned"
+        raw[0] < raw[1] && at_turns[1] < at_turns[0],
+        "the start's solution is nearer as IK leaves it ({raw:?} rad), the other turned \
+         ({at_turns:?} rad)"
     );
     let result = batchplan::plan(
         &device,
@@ -217,10 +230,11 @@ fn a_pose_goal_ends_at_the_nearest_turn_of_its_solutions() {
     );
     let path = result.unwrap().best(0).unwrap().to_vec();
     let end = &path[path.len() - robot.dof()..];
-    let (ends, nearest_end) = (apart(end, &start), turned(solutions[as_turned]));
+    let ends = apart(end, &start);
     assert!(
-        (ends - nearest_end).abs() < 1e-4,
-        "ends {ends} rad away, against {nearest_end}"
+        (ends - at_turns[1]).abs() < 1e-4,
+        "ends {ends} rad away, against {}",
+        at_turns[1]
     );
 }
 
@@ -397,4 +411,190 @@ fn malformed_pose_goals_are_input_errors() {
         e.to_string().contains("goal_ik needs at least one seed"),
         "{e}"
     );
+}
+
+/// Two Pandas' joints, left and right interleaved: a start, and a configuration with the left arm
+/// moved from there and the right where the start has it.
+struct Scene {
+    start: [f32; 14],
+    near: [f32; 14],
+}
+
+/// The left arm 1.86 rad from the start.
+const LEFT_MOVES: Scene = Scene {
+    start: [
+        -0.33885595,
+        -0.047607243,
+        -1.617928,
+        -1.5251446,
+        -0.41979742,
+        0.2057777,
+        -2.3555548,
+        -2.5652342,
+        -0.45822468,
+        0.046064854,
+        1.2898675,
+        1.6765668,
+        1.2719432,
+        0.9773671,
+    ],
+    near: [
+        0.61572504,
+        -0.047607243,
+        -0.79861003,
+        -1.5251446,
+        0.41970426,
+        0.2057777,
+        -3.0718,
+        -2.5652342,
+        -0.9469948,
+        0.046064854,
+        1.618768,
+        1.6765668,
+        0.72958004,
+        0.9773671,
+    ],
+};
+
+/// The left arm 0.25 rad from the start.
+const LEFT_NUDGES: Scene = Scene {
+    start: [
+        0.63185734,
+        0.21900862,
+        -0.65311736,
+        -1.7628,
+        0.42099863,
+        -0.7109251,
+        -3.0718,
+        -3.0718,
+        -0.7570529,
+        0.012297809,
+        1.805428,
+        2.2873898,
+        0.86052895,
+        1.3239173,
+    ],
+    near: [
+        0.81684077,
+        0.21900862,
+        -0.6119466,
+        -1.7628,
+        0.4549872,
+        -0.7109251,
+        -3.0718,
+        -3.0718,
+        -0.9052307,
+        0.012297809,
+        1.7943194,
+        2.2873898,
+        0.9029777,
+        1.3239173,
+    ],
+};
+
+/// The solution nearest `start` of IK from it with `o`.
+fn nearest_solution(
+    device: &Device,
+    worlds: &batchplan::Worlds,
+    start: &[f32],
+    targets: &[Option<Pose>],
+    o: &IkOptions,
+) -> Option<Vec<f32>> {
+    let problem = IkProblem {
+        targets: targets.to_vec(),
+        seed: Some(start.to_vec()),
+        ..IkProblem::new(0, Pose::IDENTITY)
+    };
+    let ik = batchplan::solve_ik(device, worlds, &[problem], o).unwrap();
+    ik.nearest(0, start).map(<[f32]>::to_vec)
+}
+
+/// Where the plan from `start` to `targets` ends.
+fn planned_end(
+    device: &Device,
+    worlds: &batchplan::Worlds,
+    start: &[f32],
+    targets: &[Option<Pose>],
+) -> Vec<f32> {
+    let problem = PlanProblem::new(0, start, Goal::Poses(targets.to_vec()));
+    let result = batchplan::plan(device, worlds, &[problem], &PlanOptions::default()).unwrap();
+    let path = result.best(0).unwrap();
+    path[path.len() - start.len()..].to_vec()
+}
+
+#[test]
+fn a_pose_goal_ends_on_the_branch_near_the_start() {
+    // The left hand's pose has a solution 1.86 rad from the start, which the seed at the start
+    // falls short of; seeds drawn over the whole range come to the pose only on branches twice as
+    // far, as a plan's goal IK did, where seeds drawn around the start come to the near one.
+    let robot = common::two_pandas().unwrap();
+    let device = Device::cpu(&robot).unwrap();
+    let worlds = device.upload(&[World::default()]).unwrap();
+    let Scene { start, near } = LEFT_MOVES;
+    let targets = [Some(robot.ee_pose(&near, 0)), None];
+    let goal_ik = PlanOptions::default().goal_ik;
+    let start_only = IkOptions {
+        seeds: 1,
+        ..goal_ik
+    };
+    let at_start = nearest_solution(&device, &worlds, &start, &targets, &start_only);
+    assert!(at_start.is_none(), "the seed at the start falls short");
+    let near = nearest_solution(&device, &worlds, &near, &targets, &start_only).unwrap();
+    let far = nearest_solution(&device, &worlds, &start, &targets, &goal_ik).unwrap();
+    assert!(
+        apart(&near, &start) < 1.9 && apart(&far, &start) > 3.5,
+        "IK reaches the pose {} rad from the start and, seeded over the whole range, no nearer \
+         than {} rad",
+        apart(&near, &start),
+        apart(&far, &start)
+    );
+    let end = planned_end(&device, &worlds, &start, &targets);
+    assert!(
+        apart(&end, &start) < 1.9,
+        "the path ends {} rad from the start",
+        apart(&end, &start)
+    );
+}
+
+#[test]
+fn a_hand_posed_where_it_is_keeps_its_arm_where_it_was() {
+    // Both hands given poses, the right the one it has: seeds drawn over the whole range redraw
+    // the right arm too, and the solution nearest the start they come to swings it to another
+    // branch, as a plan's goal IK did. Without a pose for it, the right arm's joints stay too.
+    let robot = common::two_pandas().unwrap();
+    let device = Device::cpu(&robot).unwrap();
+    let worlds = device.upload(&[World::default()]).unwrap();
+    let Scene { start, near } = LEFT_NUDGES;
+    let right = robot.hand_joints(1);
+    let turned = |q: &[f32]| {
+        (right.iter())
+            .map(|&j| (q[j] - start[j]).abs())
+            .fold(0.0, f32::max)
+    };
+    let posed = [
+        Some(robot.ee_pose(&near, 0)),
+        Some(robot.ee_pose(&start, 1)),
+    ];
+    let goal_ik = PlanOptions::default().goal_ik;
+    let far = nearest_solution(&device, &worlds, &start, &posed, &goal_ik).unwrap();
+    assert!(
+        turned(&far) > 1.0,
+        "seeded over the whole range, the nearest solution turns a right joint {} rad",
+        turned(&far)
+    );
+    let unposed = [posed[0], None];
+    for targets in [posed, unposed] {
+        let end = planned_end(&device, &worlds, &start, &targets);
+        assert!(
+            turned(&end) < 0.05 && apart(&end, &start) < 0.5,
+            "the right hand {}: the path ends {} rad from the start, a right joint {} rad",
+            if targets[1].is_some() {
+                "posed"
+            } else {
+                "without a pose"
+            },
+            apart(&end, &start),
+            turned(&end)
+        );
+    }
 }

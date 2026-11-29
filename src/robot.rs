@@ -441,6 +441,8 @@ pub struct Robot {
     pub(crate) upper: Vec<f32>,
     /// Joints that turn without limit; their values wrap every 2π.
     pub(crate) continuous: Vec<bool>,
+    /// Joints that turn, whose values a whole turn apart are one pose; the others slide.
+    pub(crate) turns: Vec<bool>,
     pub(crate) max_velocity: Vec<f32>,
     pub(crate) max_acceleration: Vec<f32>,
     pub(crate) max_jerk: Vec<f32>,
@@ -1226,13 +1228,12 @@ impl Robot {
 
     /// `q` with each continuous joint turned by whole turns to lie within half a turn of `from`.
     pub(crate) fn turn_toward(&self, from: &[f32], q: &mut [f32]) {
-        use std::f32::consts::{PI, TAU};
         let continuous = q
             .iter_mut()
             .enumerate()
             .filter(|&(j, _)| self.continuous[j]);
         for (j, v) in continuous {
-            *v = from[j] + (*v - from[j] + PI).rem_euclid(TAU) - PI;
+            *v = turned_toward(from[j], *v);
         }
     }
 
@@ -1241,26 +1242,9 @@ impl Robot {
     /// joint whose range spans more than a turn at its value nearest `start`, then, for each such
     /// joint, the same with it a turn further either way where its limits allow. All are one pose.
     pub(crate) fn goal_variants(&self, start: &[f32], goal: &[f32]) -> Vec<Vec<f32>> {
-        use std::f32::consts::TAU;
-        let mut base = goal.to_vec();
-        self.turn_toward(start, &mut base);
-        // Each wide joint's values, nearest the start first.
-        let turns: Vec<Vec<f32>> = (0..goal.len())
-            .map(|j| {
-                if self.continuous[j] {
-                    return vec![base[j]];
-                }
-                let mut values: Vec<f32> = (-2..=2)
-                    .map(|k| goal[j] + k as f32 * TAU)
-                    .filter(|v| (self.lower[j]..=self.upper[j]).contains(v))
-                    .collect();
-                values.sort_by(|a, b| (a - start[j]).abs().total_cmp(&(b - start[j]).abs()));
-                values
-            })
+        let base: Vec<f32> = (0..goal.len())
+            .map(|j| self.nearest_turn(j, start[j], goal[j]))
             .collect();
-        for (j, t) in turns.iter().enumerate() {
-            base[j] = t[0];
-        }
         let mut variants = vec![base.clone()];
         let distance = |q: &[f32]| {
             q.iter()
@@ -1269,8 +1253,14 @@ impl Robot {
                 .sum::<f32>()
         };
         let mut flips = vec![];
-        for (j, t) in turns.iter().enumerate() {
-            for &v in &t[1..] {
+        for j in (0..goal.len()).filter(|&j| !self.continuous[j]) {
+            // The joint's other turns within its limits, nearest the start first.
+            let mut others: Vec<f32> = self
+                .turns_within(j, goal[j])
+                .filter(|&v| v != base[j])
+                .collect();
+            others.sort_by(|a, b| (a - start[j]).abs().total_cmp(&(b - start[j]).abs()));
+            for v in others {
                 let mut q = base.clone();
                 q[j] = v;
                 flips.push(q);
@@ -1281,11 +1271,44 @@ impl Robot {
         variants
     }
 
-    /// An `Error::Input` for a `start_tolerance` no start can be corrected within.
-    pub(crate) fn check_start_tolerance(tolerance: f32) -> error::Result<()> {
+    /// The squared joint-space distance from `start` to the first of
+    /// [`Robot::goal_variants`]`(start, goal)`, the nearest, without building the others.
+    pub(crate) fn nearest_turn_distance(&self, start: &[f32], goal: &[f32]) -> f32 {
+        let nearest = (0..goal.len()).map(|j| self.nearest_turn(j, start[j], goal[j]));
+        nearest.zip(start).map(|(a, b)| (a - b).powi(2)).sum()
+    }
+
+    /// Joint `j` at `goal` as the nearest of [`Robot::goal_variants`] has it: a continuous joint
+    /// turned the short way ([`Robot::turn_toward`]), any other at the first of its whole turns
+    /// within its limits nearest `start`, or as given where none is.
+    fn nearest_turn(&self, j: usize, start: f32, goal: f32) -> f32 {
+        if self.continuous[j] {
+            return turned_toward(start, goal);
+        }
+        let mut nearest = None::<f32>;
+        for v in self.turns_within(j, goal) {
+            if nearest.is_none_or(|n| (v - start).abs() < (n - start).abs()) {
+                nearest = Some(v);
+            }
+        }
+        nearest.unwrap_or(goal)
+    }
+
+    /// Joint `j`'s value `goal` and, for a joint that turns, its turns two either way, those
+    /// within its limits.
+    fn turns_within(&self, j: usize, goal: f32) -> impl Iterator<Item = f32> {
+        let (lower, upper) = (self.lower[j], self.upper[j]);
+        let most = if self.turns[j] { 2 } else { 0 };
+        (-most..=most)
+            .map(move |k| goal + k as f32 * std::f32::consts::TAU)
+            .filter(move |v| (lower..=upper).contains(v))
+    }
+
+    /// An `Error::Input` for a `start_limit_tolerance` no start can be corrected within.
+    pub(crate) fn check_start_limit_tolerance(tolerance: f32) -> error::Result<()> {
         ensure_input!(
             tolerance.is_finite() && tolerance >= 0.0,
-            "start_tolerance must be finite and nonnegative, got {tolerance}"
+            "start_limit_tolerance must be finite and nonnegative, got {tolerance}"
         );
         Ok(())
     }
@@ -1303,7 +1326,7 @@ impl Robot {
         if tolerance == 0.0 {
             return Ok(Cow::Borrowed(items));
         }
-        Self::check_start_tolerance(tolerance)?;
+        Self::check_start_limit_tolerance(tolerance)?;
         let mut changed = false;
         for (i, item) in items.iter().enumerate() {
             let q = start(item);
@@ -2260,6 +2283,7 @@ fn kinematics(desc: &RobotDescription, o: &RobotOptions) -> Result<Robot> {
     let moving = |j: usize| desc.joints[j].kind != JointType::Fixed;
     let mut dof_of: HashMap<usize, usize> = HashMap::new();
     let (mut dof_names, mut lower, mut upper, mut continuous) = (vec![], vec![], vec![], vec![]);
+    let mut turns = vec![];
     let (mut max_velocity, mut max_acceleration, mut max_jerk) = (vec![], vec![], vec![]);
     let or_default = |v: f32, default: f32| if v.is_finite() { v } else { default };
     let actuated = order
@@ -2279,6 +2303,7 @@ fn kinematics(desc: &RobotDescription, o: &RobotOptions) -> Result<Robot> {
             (None, _) => (joint.lower, joint.upper),
         };
         continuous.push(joint.kind == JointType::Continuous && limits.position.is_none());
+        turns.push(joint.kind != JointType::Prismatic);
         ensure!(
             lo.is_finite() && hi.is_finite(),
             "joint '{}' has no position limits; give them in RobotOptions::joint_limits",
@@ -2508,6 +2533,7 @@ fn kinematics(desc: &RobotDescription, o: &RobotOptions) -> Result<Robot> {
         lower,
         upper,
         continuous,
+        turns,
         max_velocity,
         max_acceleration,
         max_jerk,
@@ -2793,6 +2819,12 @@ impl Robot {
         let middle = middles.iter().sum::<Vec3>() / middles.len() as f32;
         (fk.rot[frame].transpose() * (middle - fk.pos[palm])).try_normalize()
     }
+}
+
+/// `v` turned by whole turns to lie within half a turn of `from`.
+fn turned_toward(from: f32, v: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    from + (v - from + PI).rem_euclid(TAU) - PI
 }
 
 #[cfg(test)]

@@ -273,7 +273,9 @@ pub enum IkFailure {
     /// iterations than were given.
     Unreachable,
     /// Seeds reach the targets, but only in collision: what the one with the most clearance
-    /// collides with ([`Device::contacts`]).
+    /// collides with ([`Device::contacts`]). A link against what a hand holds (`"held by hand
+    /// 1"`) may be of a hand that works on it: name that hand's links ([`Robot::hand_links`]) in
+    /// the hold's [`Held::touch_links`], and they may touch it.
     Collides {
         /// Its contacts, nearest first.
         contacts: Vec<Contact>,
@@ -374,19 +376,7 @@ pub fn solve_ik(
     problems: &[IkProblem],
     o: &IkOptions,
 ) -> Result<IkResult> {
-    check(device.robot(), worlds, problems, o)?;
-    let placed = hands_placed(device.robot(), problems)?;
-    let problems = placed.as_ref();
-    let holds: Vec<Option<&Held>> = problems.iter().map(|p| p.holding.as_ref()).collect();
-    let parts = held::by_hold(device, &holds, |on, items| {
-        solved(on, worlds, &held::subset(problems, items), o)
-    })?;
-    Ok(IkResult::gather(
-        problems,
-        device.robot().dof(),
-        o.seeds,
-        parts,
-    ))
+    seeded(device, worlds, problems, o, Seeds::Uniform)
 }
 
 /// `problems` with a pose for every hand that holds a problem's object together with one given a
@@ -500,12 +490,13 @@ fn check(robot: &Robot, worlds: &Worlds, problems: &[IkProblem], o: &IkOptions) 
 /// device's pool costs more than it saves.
 const SEEDED_ALONE: usize = 4096;
 
-/// [`solve_ik`] for `problems`, checked, holding what `device` holds.
+/// [`solve_ik`] for `problems`, checked, holding what `device` holds, seeded as `spread` says.
 fn solved(
     device: &Device,
     worlds: &Worlds,
     problems: &[IkProblem],
     o: &IkOptions,
+    spread: Seeds,
 ) -> Result<IkResult> {
     let robot = device.robot();
     let n = robot.dof();
@@ -526,6 +517,9 @@ fn solved(
     let hand_joints: Vec<Vec<usize>> = (0..hands).map(|h| robot.hand_joints(h)).collect();
     // A problem's seeds: its own start, then random configurations of the joints its targets
     // move, drawn from its own generator, so they do not depend on where it is in the batch.
+    // Drawn around the start, seed `s` of `o.seeds` takes each joint within `s / (o.seeds - 1)`
+    // of its range of the start (a continuous joint within that of half a turn), so the spreads
+    // grow evenly to the whole range, which the last seed is drawn from as uniform seeds are.
     let seed = |p: &IkProblem, seeds: &mut [f32]| {
         let mut moved = vec![false; n];
         let targeted = p.targets.iter().enumerate().filter(|(_, t)| t.is_some());
@@ -551,7 +545,20 @@ fn solved(
             if s > 0 {
                 let drawn = (0..n).filter(|&j| moved[j]);
                 for j in drawn {
-                    q[j] = rng.range(robot.lower[j], robot.upper[j]);
+                    let (lo, hi) = (robot.lower[j], robot.upper[j]);
+                    q[j] = match spread {
+                        Seeds::Uniform => rng.range(lo, hi),
+                        Seeds::AroundTheSeed => {
+                            let f = s as f32 / (o.seeds - 1) as f32;
+                            if robot.continuous[j] {
+                                let r = 0.5 * f * (hi - lo);
+                                rng.range(start[j] - r, start[j] + r)
+                            } else {
+                                let r = f * (hi - lo);
+                                rng.range((start[j] - r).max(lo), (start[j] + r).min(hi))
+                            }
+                        }
+                    };
                 }
             }
         }
@@ -598,4 +605,50 @@ fn solved(
         self_clearance: column(3),
         success: solved.iter().map(arrived).collect(),
     })
+}
+
+/// How a problem's seeds after its first are drawn.
+#[derive(Clone, Copy, Debug)]
+enum Seeds {
+    /// Uniformly within the joint limits.
+    Uniform,
+    /// Around the problem's seed, at spreads growing to the whole range (see `solved`).
+    AroundTheSeed,
+}
+
+/// [`solve_ik`] with each problem's seeds drawn around its seed, as `plan` solves pose goals: the
+/// path ends at the solution nearest the start, and where the seed from the start falls short of
+/// the targets, seeds drawn near it still come to solutions near it, an arm whose hand is at its
+/// target already mostly where it was, which seeds drawn over the whole range leave far. The
+/// problems' seeds must be within the joint limits.
+pub(crate) fn solve_ik_near(
+    device: &Device,
+    worlds: &Worlds,
+    problems: &[IkProblem],
+    o: &IkOptions,
+) -> Result<IkResult> {
+    seeded(device, worlds, problems, o, Seeds::AroundTheSeed)
+}
+
+/// [`solve_ik`], its seeds drawn as `seeds` says.
+fn seeded(
+    device: &Device,
+    worlds: &Worlds,
+    problems: &[IkProblem],
+    o: &IkOptions,
+    seeds: Seeds,
+) -> Result<IkResult> {
+    check(device.robot(), worlds, problems, o)?;
+    let placed = hands_placed(device.robot(), problems)?;
+    let problems = placed.as_ref();
+    let holds: Vec<Option<&Held>> = problems.iter().map(|p| p.holding.as_ref()).collect();
+    let parts = held::by_hold(device, &holds, |on, items| {
+        solved(on, worlds, &held::subset(problems, items), o, seeds)
+    })?;
+    Ok(IkResult::gather(
+        problems,
+        device.robot().dof(),
+        o.seeds,
+        parts,
+    ))
 }

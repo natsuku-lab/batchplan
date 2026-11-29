@@ -87,8 +87,9 @@ value_class! {
     PlanOptions(batchplan::PlanOptions) {
         /// Largest start-position violation to clamp, in radians (meters for prismatic joints).
         /// Default 0 is strict. Larger violations are errors; continuous joints stay unchanged.
-        /// Goals and start velocities stay unchanged.
-        start_tolerance: f32,
+        /// Goals and start velocities stay unchanged. It forgives joint limits, not contacts:
+        /// see `PlanFailure.StartCollides`.
+        start_limit_tolerance: f32,
         /// Seeds trajectory optimization runs per problem, besides the searched path: its spline,
         /// the straight lines to the goal and its equivalents, then bends through random via
         /// points. 0 keeps the searched path as it is.
@@ -184,8 +185,9 @@ value_class! {
         /// Poses are a `Pose` for a robot with one hand, or a `Pose` or `None` per hand (for
         /// `None`, the joints only that hand moves stay where `start` has them), and come back as
         /// that tuple. `plan`
-        /// solves IK for them from `start` (`PlanOptions.goal_ik`, with more seeds where those
-        /// find nothing collision-free), and the path ends at the collision-free solution nearest
+        /// solves IK for them from `start`, its other seeds drawn around it at spreads growing to
+        /// the joints' whole ranges (`PlanOptions.goal_ik`, with more seeds where those find
+        /// nothing collision-free), and the path ends at the collision-free solution nearest
         /// `start`, up to whole turns, that keeps the problem's constraints.
         goal: batchplan::Goal,
         /// How the robot is already moving at `start`, to replan mid-motion; `None` starts at
@@ -258,7 +260,10 @@ impl Field for batchplan::Goal {
 /// Why a problem of a `PlanResult` has no valid path, the first thing that stopped it.
 #[pyclass(module = "batchplan", frozen)]
 pub(crate) enum PlanFailure {
-    /// The start collides, with `contacts`, nearest first: plan from a free state.
+    /// The start collides, with `contacts`, nearest first: plan from a free state. A link against
+    /// what a hand holds (`"held by hand 1"`) may be of a hand that has let go of it and has
+    /// still to back off, or of one that works on it: name that hand's links
+    /// (`Robot.hand_links`) in the hold's `Held.touch_links`, and they may touch it.
     StartCollides { contacts: Py<PyAny> },
     /// The goal collides, and so does every equivalent of it a whole turn away; for a pose
     /// goal, IK reaches the poses only in collision, at the solution with the most clearance.

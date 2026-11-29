@@ -275,7 +275,9 @@ pub(crate) enum IkFailure {
     /// iterations than were given.
     Unreachable(),
     /// Seeds reach the targets, but only in collision: what the one with the most clearance
-    /// collides with, nearest first.
+    /// collides with, nearest first. A link against what a hand holds (`"held by hand 1"`) may
+    /// be of a hand that works on it: name that hand's links (`Robot.hand_links`) in the hold's
+    /// `Held.touch_links`, and they may touch it.
     Collides { contacts: Py<PyAny> },
     /// A reason these bindings don't know yet, as batchplan describes it.
     Other { description: String },

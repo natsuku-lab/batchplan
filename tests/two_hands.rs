@@ -12,9 +12,9 @@ use std::path::PathBuf;
 use batchplan::live::{Follower, FollowerOptions};
 use batchplan::{
     Contact, Device, Error, Goal, Grip, GripperCalibration, HandGrasps, Handover, Held, Hold,
-    IkProblem, JoinOptions, Obstacle, Pick, Place, PlanOptions, PlanProblem, Pose, Release, Robot,
-    Sequence, ShapeGraspOptions, TaskFailure, TaskOptions, TaskPlan, TaskStep, ToolPath,
-    ToolPathOptions, ToolPathStop, Trajectory, World, Worlds,
+    IkProblem, JoinOptions, Obstacle, Pick, Place, PlanFailure, PlanOptions, PlanProblem, Pose,
+    Release, Robot, Sequence, ShapeGraspOptions, TaskFailure, TaskOptions, TaskPlan, TaskStep,
+    ToolPath, ToolPathOptions, ToolPathStop, Trajectory, World, Worlds,
 };
 use glam::{Quat, Vec3};
 
@@ -681,10 +681,10 @@ fn a_hand_that_does_not_hold_leaves_those_that_do_alone() {
 }
 
 /// A hand that has let go of what the other still holds backs off it: with both hands at the
-/// bar, the left holding it alone, the right hand's straight move back and its plan away stop
-/// where they start, its hand against the held bar; with the right hand's links among those the
-/// bar may touch (`Held::touch_links`), both go through, and the links are let touch it, not
-/// kept at it. A link the robot lacks is an input error that names it and its problem.
+/// bar, the left holding it alone, the right hand's straight move back stops where it starts and
+/// its plan away is `StartCollides`, against the held bar; with the right hand's links among
+/// those the bar may touch (`Held::touch_links`), both go through, and the links are let touch
+/// it, not kept at it. A link the robot lacks is an input error that names it and its problem.
 #[test]
 fn a_hand_that_let_go_backs_off_what_the_other_holds() {
     let robot = common::two_pandas().unwrap();
@@ -741,8 +741,15 @@ fn a_hand_that_let_go_backs_off_what_the_other_holds() {
         };
         let plans = [away(&alone), away(&touching)];
         let planned = batchplan::plan(&device, &worlds, &plans, &PlanOptions::default()).unwrap();
+        let against_the_bar = |c: &Contact| match c {
+            Contact::SelfCollision { links, .. } => links.iter().any(|l| l == "held by hand 0"),
+            _ => false,
+        };
         assert!(
-            planned.best(0).is_none() && planned.best(1).is_some(),
+            matches!(
+                &planned.failures[0],
+                Some(PlanFailure::StartCollides { contacts }) if contacts.iter().any(against_the_bar)
+            ) && planned.best(1).is_some(),
             "{name}: {:?}",
             planned.failures
         );
