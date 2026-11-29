@@ -52,8 +52,10 @@ pub struct ToolPathOptions {
     /// Largest start-position violation to clamp to a joint's limit, in radians (meters for
     /// prismatic joints): 0, strict. Must be finite and nonnegative. Larger violations are input
     /// errors; continuous joints are unchanged. The hand's path and collision checks start from
-    /// the corrected configuration, which the result's problem retains.
-    pub start_tolerance: f32,
+    /// the corrected configuration, which the result's problem retains. It forgives joint limits,
+    /// not contacts: a start against what a hand holds stops as [`ToolPathStop::Collision`],
+    /// which says what to do.
+    pub start_limit_tolerance: f32,
     /// Largest step of the hand between configurations (meters): 5 mm, at least 10 µm.
     pub step: f32,
     /// Largest turn of the hand between configurations (radians): 0.05, at least 1e-5.
@@ -72,7 +74,7 @@ pub struct ToolPathOptions {
 impl Default for ToolPathOptions {
     fn default() -> Self {
         Self {
-            start_tolerance: 0.0,
+            start_limit_tolerance: 0.0,
             step: 0.005,
             rotation_step: 0.05,
             precision: 0.001,
@@ -148,7 +150,10 @@ pub enum ToolPathStop {
         /// The pose it stops before.
         at: Pose,
     },
-    /// The hand's next step collides.
+    /// The hand's next step collides. At the start (`fraction` 0), a link against what a hand
+    /// holds (`"held by hand 1"` among [`ToolPathResult::contacts`]) may be of a hand that has
+    /// let go of it and backs off, or one that works on it: name that hand's links
+    /// ([`Robot::hand_links`]) in the hold's [`Held::touch_links`], and they may touch it.
     Collision {
         /// The pose it stops before.
         at: Pose,
@@ -176,7 +181,7 @@ pub fn follow(
     let robot = device.robot();
     let corrected = robot.correct_starts(
         paths,
-        o.start_tolerance,
+        o.start_limit_tolerance,
         "path",
         |p| &p.start,
         |p| &mut p.start,
@@ -194,7 +199,7 @@ impl ToolPathOptions {
     /// An `Error::Input` naming the first option [`follow`] cannot run with, as the call itself
     /// returns it: for a host to refuse options when they are set.
     pub fn check(&self) -> Result<()> {
-        Robot::check_start_tolerance(self.start_tolerance)?;
+        Robot::check_start_limit_tolerance(self.start_limit_tolerance)?;
         let steps = MIN_STEP..f32::INFINITY;
         ensure_input!(
             steps.contains(&self.step) && steps.contains(&self.rotation_step),

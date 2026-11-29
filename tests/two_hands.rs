@@ -12,9 +12,9 @@ use std::path::PathBuf;
 use batchplan::live::{Follower, FollowerOptions};
 use batchplan::{
     Contact, Device, Error, Goal, Grip, GripperCalibration, HandGrasps, Handover, Held, Hold,
-    IkProblem, JoinOptions, Obstacle, Pick, Place, PlanOptions, PlanProblem, Pose, Release, Robot,
-    Sequence, ShapeGraspOptions, TaskFailure, TaskOptions, TaskPlan, TaskStep, ToolPath,
-    ToolPathOptions, ToolPathStop, Trajectory, World, Worlds,
+    IkProblem, JoinOptions, Obstacle, Pick, Place, PlanFailure, PlanOptions, PlanProblem, Pose,
+    Release, Robot, Sequence, ShapeGraspOptions, TaskFailure, TaskOptions, TaskPlan, TaskStep,
+    ToolPath, ToolPathOptions, ToolPathStop, Trajectory, World, Worlds,
 };
 use glam::{Quat, Vec3};
 
@@ -753,6 +753,133 @@ fn a_hand_that_let_go_backs_off_what_the_other_holds() {
         input(
             batchplan::follow(&device, &worlds, &[off(&alone), off(&unknown)], &o),
             "path 1: the held object may touch 'right_panda_elbow', which is no link of the robot",
+        );
+    }
+}
+
+/// After a handover, the hand that gave the object still has a finger a few millimeters into what
+/// the other hand now holds, and its palm near it: holding it so, a plan of the giver's arm away is `StartCollides` and
+/// its straight move back stops at the start, each naming the finger and the held object; with the
+/// giver's links in `Held::touch_links`, both go through.
+#[test]
+fn a_giver_with_a_finger_in_what_the_taker_holds_backs_off_with_its_touch_links() {
+    let robot = common::two_pandas().unwrap();
+    for device in common::devices(&robot) {
+        let name = device.name();
+        let worlds = device.upload(&[common::tray_scene()]).unwrap();
+        let start = holding_at(&device, &worlds, LOW, robot.default_q());
+        // A ball the left hand holds, against the outside of a right finger's tip, the contact
+        // 2.5 mm deep as `contacts` reads it (the self-collision buffer included).
+        let fingers = robot.finger_links(1);
+        // A finger's sphere farthest from its link's origin, in the world, and its radius.
+        let tip = |link: &str| {
+            let pose = robot.link_pose(&start, link).unwrap();
+            let spheres = robot.collision_model().spheres[link].iter();
+            let placed = spheres.map(|s| {
+                (
+                    pose.position + pose.rotation * Vec3::new(s[0], s[1], s[2]),
+                    s[3],
+                )
+            });
+            let from_origin = |c: &(Vec3, f32)| c.0.distance(pose.position);
+            placed
+                .max_by(|a, b| from_origin(a).total_cmp(&from_origin(b)))
+                .unwrap()
+        };
+        let ((finger, radius), (other, _)) = (tip(fingers[0]), tip(fingers[1]));
+        let (ball, out) = (0.02, (finger - other).normalize());
+        let held_at = |center: Vec3| Held {
+            hand: 0,
+            object: Obstacle::sphere(Vec3::ZERO, ball),
+            grasp: Pose::new(center, Quat::IDENTITY)
+                .inverse()
+                .mul_pose(robot.ee_pose(&start, 0)),
+            also: vec![],
+            ..bar()
+        };
+        let contacts = |held: &Held| {
+            let holding = [Some(held)];
+            let all = device.contacts_holding(&worlds, &[0], &start, 0.0, &holding);
+            all.unwrap().remove(0)
+        };
+        let into_finger = |c: &Contact, by: f32| match c {
+            Contact::SelfCollision { links, distance } => {
+                links.contains(&fingers[0].to_string())
+                    && links.contains(&"held by hand 0".to_string())
+                    && (*distance - by).abs() < 1e-3
+            }
+            _ => false,
+        };
+        let touching_at = finger + out * (radius + ball);
+        let read = contacts(&held_at(touching_at))
+            .iter()
+            .find_map(|c| match c {
+                Contact::SelfCollision { links, distance }
+                    if links.contains(&fingers[0].to_string()) =>
+                {
+                    Some(*distance)
+                }
+                _ => None,
+            });
+        let taker = held_at(touching_at + out * (-0.0025 - read.unwrap()));
+        let deep = |c: &Contact| into_finger(c, -0.0025);
+        let giver = robot.hand_links(1);
+        let of_the_giver = |c: &Contact| match c {
+            Contact::SelfCollision { links, .. } => {
+                links.iter().any(|l| giver.contains(&l.as_str()))
+                    && links.contains(&"held by hand 0".to_string())
+            }
+            _ => false,
+        };
+        let now = contacts(&taker);
+        assert!(
+            now.iter().any(deep) && now.iter().all(of_the_giver),
+            "{name}: the finger is 2.5 mm into the ball, and only the giver's hand touches it: \
+             {now:?}"
+        );
+        let touching = Held {
+            touch_links: robot.hand_links(1).into_iter().map(String::from).collect(),
+            ..taker.clone()
+        };
+        let n = robot.dof();
+        let home: Vec<f32> = (0..n)
+            .map(|j| match robot.hand_joints(1).contains(&j) {
+                true => robot.default_q()[j],
+                false => start[j],
+            })
+            .collect();
+        let away = |held: &Held| PlanProblem {
+            hold: robot.hand_joints(0),
+            holding: Some(held.clone()),
+            ..PlanProblem::new(0, start.clone(), home.clone())
+        };
+        let plans = [away(&taker), away(&touching)];
+        let planned = batchplan::plan(&device, &worlds, &plans, &PlanOptions::default()).unwrap();
+        assert!(
+            matches!(
+                &planned.failures[0],
+                Some(PlanFailure::StartCollides { contacts }) if contacts.iter().any(deep)
+            ) && planned.best(1).is_some(),
+            "{name}: {:?}",
+            planned.failures
+        );
+        let at = robot.ee_pose(&start, 1);
+        let back = Pose::new(at.position - at.rotation * Vec3::Z * 0.1, at.rotation);
+        let off = |held: &Held| ToolPath {
+            hold: robot.hand_joints(0),
+            ..straight(&start, 1, vec![back], Some(held.clone()))
+        };
+        let o = ToolPathOptions::default();
+        let followed = batchplan::follow(&device, &worlds, &[off(&taker), off(&touching)], &o);
+        let followed = followed.unwrap();
+        assert!(
+            matches!(followed.stopped[0], Some(ToolPathStop::Collision { .. }))
+                && followed.contacts[0].iter().any(deep)
+                && followed.fraction == [0.0, 1.0],
+            "{name}: {:?}, {:?}, {:?}",
+            followed.fraction,
+            followed.stopped,
+            followed.contacts[0]
         );
     }
 }

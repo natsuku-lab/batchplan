@@ -14,8 +14,9 @@ value_class! {
     ToolPathOptions(batchplan::ToolPathOptions) {
         /// Largest start-position violation to clamp, in radians (meters for prismatic joints).
         /// Default 0 is strict. Larger violations are errors; continuous joints stay unchanged.
-        /// The path begins at the corrected configuration.
-        start_tolerance: f32,
+        /// The path begins at the corrected configuration. It forgives joint limits, not
+        /// contacts: see `ToolPathStop.Collision`.
+        start_limit_tolerance: f32,
         /// Largest step of the hand between configurations (meters): 5 mm, at least 10 µm.
         step: f32,
         /// Largest turn of the hand between configurations (radians): 0.05, at least 1e-5.
@@ -97,7 +98,10 @@ pub(crate) enum ToolPathStop {
     /// its joint limits, at a singularity the arm cannot step through, or where the joints a path
     /// holds (`ToolPath.hold`) leave too few to keep the hand on it.
     Unreachable { at: Py<PyAny> },
-    /// The hand's next step collides.
+    /// The hand's next step collides. At the start (`fraction` 0), a link against what a hand
+    /// holds (`"held by hand 1"` among `ToolPathResult.contacts`) may be of a hand that has let
+    /// go of it and backs off, or of one that works on it: name that hand's links
+    /// (`Robot.hand_links`) in the hold's `Held.touch_links`, and they may touch it.
     Collision { at: Py<PyAny> },
     /// Configurations reach the poses on either side of this one, but the joints would jump
     /// between them, as a wrist spins half a turn at a singularity.

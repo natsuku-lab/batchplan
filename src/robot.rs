@@ -1281,11 +1281,11 @@ impl Robot {
         variants
     }
 
-    /// An `Error::Input` for a `start_tolerance` no start can be corrected within.
-    pub(crate) fn check_start_tolerance(tolerance: f32) -> error::Result<()> {
+    /// An `Error::Input` for a `start_limit_tolerance` no start can be corrected within.
+    pub(crate) fn check_start_limit_tolerance(tolerance: f32) -> error::Result<()> {
         ensure_input!(
             tolerance.is_finite() && tolerance >= 0.0,
-            "start_tolerance must be finite and nonnegative, got {tolerance}"
+            "start_limit_tolerance must be finite and nonnegative, got {tolerance}"
         );
         Ok(())
     }
@@ -1303,7 +1303,7 @@ impl Robot {
         if tolerance == 0.0 {
             return Ok(Cow::Borrowed(items));
         }
-        Self::check_start_tolerance(tolerance)?;
+        Self::check_start_limit_tolerance(tolerance)?;
         let mut changed = false;
         for (i, item) in items.iter().enumerate() {
             let q = start(item);
@@ -2792,6 +2792,31 @@ impl Robot {
         }
         let middle = middles.iter().sum::<Vec3>() / middles.len() as f32;
         (fk.rot[frame].transpose() * (middle - fk.pos[palm])).try_normalize()
+    }
+}
+
+impl Robot {
+    /// The squared joint-space distance from `start` to the first of
+    /// [`Robot::goal_variants`]`(start, goal)`, the nearest, without building the others.
+    pub(crate) fn nearest_turn_distance(&self, start: &[f32], goal: &[f32]) -> f32 {
+        use std::f32::consts::{PI, TAU};
+        let nearest = (0..goal.len()).map(|j| {
+            if self.continuous[j] {
+                return start[j] + (goal[j] - start[j] + PI).rem_euclid(TAU) - PI;
+            }
+            // The first of the whole turns within the limits nearest the start, as
+            // `goal_variants` sorts them.
+            let mut best = None::<f32>;
+            for k in -2..=2 {
+                let v = goal[j] + k as f32 * TAU;
+                let within = (self.lower[j]..=self.upper[j]).contains(&v);
+                if within && best.is_none_or(|b| (v - start[j]).abs() < (b - start[j]).abs()) {
+                    best = Some(v);
+                }
+            }
+            best.unwrap_or(goal[j])
+        });
+        nearest.zip(start).map(|(a, b)| (a - b).powi(2)).sum()
     }
 }
 

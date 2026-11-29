@@ -412,7 +412,7 @@ pub struct TaskOptions {
     pub held_spheres: SphereOptions,
     /// IK at each grasp or release.
     pub ik: IkOptions,
-    /// The planned paths from the start. `start_tolerance` applies to the task's initial
+    /// The planned paths from the start. `start_limit_tolerance` applies to the task's initial
     /// configuration too, even when its transit is disabled; the result retains a corrected start.
     pub plan: PlanOptions,
     /// The straight moves, and a turn's, which follows it at half its precision: the other half
@@ -730,7 +730,7 @@ fn checked_picks<'a>(
     let robot = device.robot();
     let corrected = robot.correct_starts(
         tasks,
-        o.plan.start_tolerance,
+        o.plan.start_limit_tolerance,
         "task",
         |t| &t.start,
         |t| &mut t.start,
@@ -1199,7 +1199,7 @@ pub fn place(
     let robot = device.robot();
     let corrected = robot.correct_starts(
         tasks,
-        o.plan.start_tolerance,
+        o.plan.start_limit_tolerance,
         "task",
         |t| &t.start,
         |t| &mut t.start,
@@ -3076,7 +3076,7 @@ pub fn turn(
 ) -> Result<TaskResult<Turn>> {
     let corrected = device.robot().correct_starts(
         tasks,
-        o.plan.start_tolerance,
+        o.plan.start_limit_tolerance,
         "task",
         |t| &t.start,
         |t| &mut t.start,
@@ -3098,7 +3098,7 @@ pub fn pull(
 ) -> Result<TaskResult<Pull>> {
     let corrected = device.robot().correct_starts(
         tasks,
-        o.plan.start_tolerance,
+        o.plan.start_limit_tolerance,
         "task",
         |t| &t.start,
         |t| &mut t.start,

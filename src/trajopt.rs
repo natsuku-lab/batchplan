@@ -37,8 +37,10 @@ pub struct PlanOptions {
     /// Largest start-position violation to clamp to a joint's limit, in radians (meters for
     /// prismatic joints): 0, strict. Must be finite and nonnegative. Larger violations are input
     /// errors; continuous joints are unchanged. Collision and constraint checks use the corrected
-    /// start, which the result's problem retains. Goals and start velocities are unchanged.
-    pub start_tolerance: f32,
+    /// start, which the result's problem retains. Goals and start velocities are unchanged. It
+    /// forgives joint limits, not contacts: a start against what a hand holds is
+    /// [`PlanFailure::StartCollides`], which says what to do.
+    pub start_limit_tolerance: f32,
     /// Seeds trajectory optimization runs per problem, besides the searched path: its spline, the
     /// straight lines to the goal and its equivalents, then bends through random via points.
     /// Problems searched to within 2% of the straight line are not optimized (their seeds stay
@@ -98,7 +100,7 @@ pub const MAX_HISTORY: usize = 8;
 impl Default for PlanOptions {
     fn default() -> Self {
         Self {
-            start_tolerance: 0.0,
+            start_limit_tolerance: 0.0,
             seeds: 0,
             control_points: 24,
             samples_per_span: 3,
@@ -131,7 +133,7 @@ impl PlanOptions {
     /// returns it, those of its search, shortcuts and goal IK included: for a host to refuse
     /// options when they are set.
     pub fn check(&self) -> Result<()> {
-        Robot::check_start_tolerance(self.start_tolerance)?;
+        Robot::check_start_limit_tolerance(self.start_limit_tolerance)?;
         ensure_input!(
             self.seeds
                 .checked_add(1)
@@ -241,10 +243,10 @@ pub enum Goal {
     Joints(Vec<f32>),
     /// Each hand's pose (see `RobotOptions::ee_links`), or `None` for a hand without one: the
     /// joints only that hand moves stay where `start` has them. `plan` solves IK for them from
-    /// `start` ([`PlanOptions::goal_ik`],
-    /// with more seeds where those find nothing collision-free), and the path ends at the
-    /// collision-free solution nearest `start`, up to whole turns, that keeps the problem's
-    /// constraints.
+    /// `start`, its other seeds drawn around it at spreads growing to the joints' whole ranges
+    /// ([`PlanOptions::goal_ik`], with more seeds where those find nothing collision-free), and the
+    /// path ends at the collision-free solution nearest `start`, up to whole turns, that keeps the
+    /// problem's constraints.
     Poses(Vec<Option<Pose>>),
 }
 
@@ -302,7 +304,10 @@ impl From<Pose> for Goal {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum PlanFailure {
-    /// The start collides ([`Device::contacts`] says with what): plan from a free state.
+    /// The start collides ([`Device::contacts`] says with what): plan from a free state. A link
+    /// against what a hand holds (`"held by hand 1"`) may be of a hand that has let go of it and
+    /// has still to back off, or of one that works on it: name that hand's links
+    /// ([`Robot::hand_links`]) in the hold's [`Held::touch_links`], and they may touch it.
     StartCollides {
         /// What it collides with, nearest first.
         contacts: Vec<Contact>,
@@ -422,7 +427,7 @@ pub fn plan(
     let robot = device.robot();
     let corrected = robot.correct_starts(
         problems,
-        o.start_tolerance,
+        o.start_limit_tolerance,
         "problem",
         |p| &p.start,
         |p| &mut p.start,
@@ -507,11 +512,12 @@ const GOAL_SEED_GROWTH: usize = 4;
 const GOAL_SEED_LIMIT: usize = 16;
 
 /// Turns each pose goal of `problems` into the configuration it ends at: IK in one batch from the
-/// start, keeping the problem's held joints and what it holds, and of the solutions that keep its
-/// constraints, the nearest the start up to whole turns, as the path ends at the nearest of each
-/// solution's turns (`search_goals`). Problems IK finds nothing collision-free for are solved again
-/// with more seeds, until `deadline`; those still without one fail, as `GoalCollides` where IK
-/// reached the poses in collision and `GoalUnreachable` otherwise, or `OutOfTime`.
+/// start, its other seeds drawn around it (`ik::solve_ik_near`), keeping the problem's held joints
+/// and what it holds, and of the solutions that keep its constraints, the nearest the start up to
+/// whole turns, as the path ends at the nearest of each solution's turns (`search_goals`).
+/// Problems IK finds nothing collision-free for are solved again with more seeds, until
+/// `deadline`; those still without one fail, as `GoalCollides` where IK reached the poses in
+/// collision and `GoalUnreachable` otherwise, or `OutOfTime`.
 fn resolve(
     device: &Device,
     worlds: &Worlds,
@@ -546,25 +552,19 @@ fn resolve(
                 }
             })
             .collect();
-        let solved = ik::solve_ik(device, worlds, &ik_problems, &ik_options)?;
+        let solved = ik::solve_ik_near(device, worlds, &ik_problems, &ik_options)?;
         let mut still = vec![];
         for (k, &pi) in open.iter().enumerate() {
             let p = &problems[pi];
-            let distance = |q: &[f32]| -> f32 {
-                let nearest = &robot.goal_variants(&p.start, q)[0];
-                nearest
-                    .iter()
-                    .zip(&p.start)
-                    .map(|(a, b)| (a - b).powi(2))
-                    .sum()
-            };
+            // Each solution's distance once: seeds drawn near the start arrive by the thousands.
             let nearest = (k * seeds..(k + 1) * seeds)
                 .filter(|&i| solved.success[i])
                 .map(|i| solved.solution(i))
                 .filter(|q| constraint::breach(robot, &p.constraints, q).is_none())
-                .min_by(|a, b| distance(a).total_cmp(&distance(b)));
+                .map(|q| (robot.nearest_turn_distance(&p.start, q), q))
+                .min_by(|a, b| a.0.total_cmp(&b.0));
             match nearest {
-                Some(q) => out.problems[pi].goal = Goal::Joints(q.to_vec()),
+                Some((_, q)) => out.problems[pi].goal = Goal::Joints(q.to_vec()),
                 None => still.push((k, pi)),
             }
         }
