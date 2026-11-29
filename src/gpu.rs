@@ -2638,7 +2638,10 @@ impl GpuBackend {
         let params = self.uniform(&self.params(items, w));
         let world_buf = storage(&self.device, "item world", item_world);
         let no_targets = storage::<[f32; 4]>(&self.device, "unused targets", &[]);
-        // Frames, where they live in `aux`, are written before they are read.
+        // Frames, where they live in `aux`, are written before they are read. A buffer past
+        // `SPARE_BYTES` is made for the call: against keeping four of them, `evaluate` of 4,096 to
+        // 8,192 configurations of two Pandas, four UR5es or eight took 6-12% longer on an M4 Pro
+        // and as long on a Radeon 8060S, IK and plans as long on both (four rounds alternated).
         let aux = if self.uses_frames() {
             self.lend(wgpu::BufferUsages::STORAGE, (self.frame_floats(items) * 4) as u64)
         } else {
