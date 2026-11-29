@@ -430,15 +430,19 @@ under 1% is where the code sits. Every trajectory is the same to the bit (a dige
 maps of 212 plans, their stops, caps near their ends and 48 replans, on both machines and builds).
 
 On, the same examples with `--torque`, and `--payload 3` carrying a 3 kg block 6 cm out from the
-palm (the Panda's rating), three rounds, the best, at a load of 5.7 to 10.5 on the Ryzen and 6.3 to
-8.1 on the M4 Pro:
+palm (the Panda's rating), the best of three runs on 2026-11-29 at 01d4f77, at a load of 17 to 27 on
+the Ryzen and 18 to 23 on the M4 Pro (the timing runs on one thread; the load is other work). Since
+this release the example's straight moves last longer on average (1.137 s against 1.026 s) because
+more of its 128 moves reach their end (91 against 86), from the tool path's retry at a joint limit;
+timing them costs more per path only with their length (on the Ryzen, 187 µs against 179 at the
+commits either side of that change):
 
 | | Ryzen, off | `--torque` | `--payload 3` | M4 Pro, off | `--torque` | `--payload 3` |
 |---|---:|---:|---:|---:|---:|---:|
-| Planned from rest (438) | 236 µs | 452 µs | 526 µs | 174 µs | 346 µs | 403 µs |
-| The hand's straight moves (121) | 180 µs | 425 µs | 429 µs | 125 µs | 323 µs | 325 µs |
-| Replanned while moving (61) | 348 µs | 593 µs | 830 µs | 255 µs | 453 µs | 646 µs |
-| Stopped a quarter of the way (438) | 741 µs | 933 µs | 1,147 µs | 558 µs | 715 µs | 899 µs |
+| Planned from rest (438) | 234 µs | 451 µs | 525 µs | 174 µs | 342 µs | 404 µs |
+| The hand's straight moves (121) | 186 µs | 444 µs | 448 µs | 129 µs | 337 µs | 340 µs |
+| Replanned while moving (61) | 345 µs | 593 µs | 830 µs | 254 µs | 454 µs | 639 µs |
+| Stopped a quarter of the way (438) | 743 µs | 931 µs | 1,146 µs | 557 µs | 713 µs | 898 µs |
 
 The time goes to the inverse dynamics at every stage, the table of `A`, `B` and `G` (one
 kinematics pass and one sweep per stage: 0.45 µs on the Ryzen and 0.37 µs on the M4 Pro for the
