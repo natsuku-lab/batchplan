@@ -23,6 +23,10 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   purpose, as where the collision meshes overstate the links. In Python,
   `qualify(pair_meshes=True)`, `Qualification.ignored`, `IgnoredPair`, `IgnoreReason` and
   `PairMeshes`.
+- `World::names`, `World::named` and `World::add_body`: a world keeps what a scene file calls
+  each obstacle (`World::load` names each for its body, or a geom of the world body by its own
+  name), adds a simulator's body named for it, and finds a task's `support` or a `Touch`'s
+  obstacles by name. Python: `World.names`, `World.named`, `World.with_body`.
 - The oracle (`python/oracle/`, `python -m oracle`): a two-armed robot of the repository's own
   in MuJoCo, driven through pick, place, handover, two-handed, bin, servo and follower tasks by
   the Python package alone, each measured in the simulator; a release check, not shipped
@@ -94,6 +98,7 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 - **Breaking:** `Robot::qualify` takes `&QualifyOptions` (`QualifyOptions::default()` for what it
   measured before).
+- **Breaking:** `World` gains `names`: a literal that lists every field sets `names: vec![]`.
 - **Breaking:** `RobotOptions::default_q` takes the default configuration by joint name
   (`HashMap<String, f32>`, as an SRDF's `group_state` does), not in `Robot::joint_names` order,
   which a caller could learn only by loading the robot first; joints not named rest as before. A

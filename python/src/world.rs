@@ -315,6 +315,11 @@ value_class! {
         obstacles: Vec<batchplan::Obstacle>,
         /// Links allowed to touch particular obstacles.
         touch: Vec<batchplan::Touch>,
+        /// What each obstacle is called: `names[k]` names `obstacles[k]`, and obstacles past the
+        /// end, or named `""`, have none. Several may share a name, as the parts of one body do.
+        /// `World.load` names each by the file's body (or the world's own geom), `with_body` by
+        /// the body, and `named` finds them. Uploading refuses more names than obstacles.
+        names: Vec<String>,
     }
     methods {
         #[new]
@@ -334,7 +339,9 @@ value_class! {
         /// file is left out, so a scene that includes its robot loads as what the robot plans
         /// around. Planes become slabs below their surface, ellipsoids their bounding boxes, and
         /// meshes distance grids of their convex hulls, as MuJoCo collides them, laid out by
-        /// `options` (`SdfOptions()` if not given). The world has no touches. Raises `LoadError`
+        /// `options` (`SdfOptions()` if not given). Each obstacle is named (`names`) for the body
+        /// it belongs to, or a geom of the world body by its own name, so a table is
+        /// `world.named("table")`. The world has no touches. Raises `LoadError`
         /// naming the file where it cannot be read or understood, OpenUSD files among them:
         /// these builds leave out the library's `usd` feature.
         #[staticmethod]
@@ -374,9 +381,22 @@ value_class! {
                 .to_py(py)
         }
 
+        /// The indices of the obstacles named `name`, in order: empty where none is, and for `""`.
+        fn named(&self, name: &str) -> Vec<usize> {
+            self.0.named(name)
+        }
+
+        /// A copy with `body`'s shapes added where its frame is at `pose`, named for the body
+        /// (Rust's `World::add_body`): a simulator's body where it is now.
+        fn with_body(&self, body: &Body, pose: &Pose) -> Self {
+            let mut world = self.0.clone();
+            world.add_body(&body.0, pose.0);
+            Self(world)
+        }
+
         /// A copy without obstacle `obstacle`, as a hand picking it up takes it (Rust's
-        /// `World::remove`): its touches go with it, and the touches of the obstacles after it
-        /// follow them down.
+        /// `World::remove`): its touches and name go with it, and those of the obstacles after
+        /// it follow them down.
         fn without(&self, obstacle: usize) -> PyResult<Self> {
             let mut world = self.0.clone();
             world.remove(obstacle).or_raise()?;

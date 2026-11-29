@@ -217,7 +217,7 @@ def handover(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     del o.holds[0]
     o.holds[1] = (o.measured_hold(plan.held, name), name)
     goal = on_table(rng, (0.4, 0.5), (-0.2, -0.1), TABLE_TOP + 0.015, math.pi / 4)
-    table = o.under(o.world([name]), o.holds[1][0].object.placed(goal))
+    table = o.world([name]).named(o.support)
     o.place(1, bp.place_poses(held.object, goal, 0), table)
     return placed(o, name, goal, result)
 
@@ -239,12 +239,13 @@ def peg_in_cap(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     # made of a disk and a ring of walls is gripped across two walls. So the pick sees the cap
     # as the solid cylinder around it, in place of its parts.
     world = o.world()
-    parts = set(o.index["cap"])
+    parts = set(world.named("cap"))
     around = bp.Pose((0.0, 0.0, 0.05))
     solid = bp.Obstacle.cylinder((0, 0, 0), 0.0215, 0.05).placed(o.pose("cap").mul_pose(around))
     kept = [ob for k, ob in enumerate(world.obstacles) if k not in parts]
+    names = [n for k, n in enumerate(world.names) if k not in parts]
     touch = [t for t in world.touch if t.obstacle not in parts]
-    world = bp.World([*kept, solid], touch=touch)
+    world = bp.World([*kept, solid], touch=touch, names=[*names, "cap"])
 
     # The right hand takes the cap from the side, its top open to the peg, and prefers its own
     # side (its z axis toward +y), its wrist away from where the left arm will come down.
@@ -297,9 +298,9 @@ def carry_long(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     start = on_table(rng, (0.42, 0.48), (-0.03, 0.03), TABLE_TOP + 0.025, math.pi / 12)
     o.reset({**PARKED, "long_box": start})
     world = o.world()
-    index = o.index["long_box"][0]
+    index = world.named("long_box")[0]
     obstacle = world.obstacles[index]
-    support = o.under(world, obstacle)
+    support = world.named(o.support)
     floor = o.top(world, support)
     options = bp.ShapeGraspOptions(along=0.75)
     # The left hand takes the end toward +y, the right the end toward -y.
@@ -334,7 +335,7 @@ def carry_long(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
         + np.array((rng.uniform(-0.1, -0.06), rng.uniform(-0.04, 0.04), 0.0)),
         start.rotation,
     )
-    table = o.under(o.world(["long_box"]), o.holds[0][0].object.placed(goal))
+    table = o.world(["long_box"]).named(o.support)
     worlds = o.upload(o.world(["long_box"]))
     place = bp.Place(0, o.q(), held, bp.place_poses(held.object, goal, 0), support=table)
     outcome = o.timed(bp.place, o.device, worlds, [place]).outcomes[0]
@@ -397,14 +398,13 @@ def bin_drop(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     falls = o.timed(bp.falls_into, o.device, [problem], [surface_of(o, ["bin", "bin_cube"])])[0]
     if not falls:
         raise Refused("falls_into: no fall into the bin")
-    o.world(["cube"])
     # Falls come nearest `near` first, each costing its distance, and one onto the cube already
     # in the bin is a fall: it is held in. Those deepest under the rim (`sunk`) land on the
     # bin's floor, so they cost least.
     result.notes["falls (sunk mm)"] = sorted({round(f.sunk * 1e3) for f in falls})
     deepest = sorted(falls, key=lambda fall: -fall.sunk)[:16]
     releases = [bp.Release.from_(fall).replace(cost=-fall.sunk) for fall in deepest]
-    plan = o.place(1, releases, o.index["bin"])
+    plan = o.place(1, releases, o.world(["cube"]).named("bin"))
     o.hold(1.0)
     at = np.asarray(o.pose("cube").position)
     floor = TABLE_TOP + 0.008 + 0.02
@@ -419,18 +419,18 @@ def bin_take(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     """The right hand takes a cube out of a bin, from above, and sets it on the table."""
     o.reset(PARKED)
     world = o.world()
-    floor_index = o.index["bin"][0]
+    floor_index = world.named("bin")[0]
     o.pick(
         1,
         "bin_cube",
         world=world,
-        index=o.index["bin_cube"][0],
+        index=world.named("bin_cube")[0],
         support=[floor_index],
         keep=from_above,
         lift=(0.0, 0.0, 0.12),
     )
     goal = on_table(rng, (0.4, 0.5), (-0.14, -0.04), TABLE_TOP + 0.02, math.pi / 4)
-    table = o.under(o.world(["bin_cube"]), o.holds[1][0].object.placed(goal))
+    table = o.world(["bin_cube"]).named(o.support)
     o.place(1, bp.place_poses(o.holds[1][0].object, goal, 0), table)
     return placed(o, "bin_cube", goal, result, turns=4)
 
@@ -444,13 +444,15 @@ def command(o: Oracle, state: bp.JointState, seconds: float) -> None:
         o.step(o.holding(), target)
 
 
-def named(o: Oracle, contacts) -> set[str]:
-    """What contacts name, the world's obstacles by the body they belong to."""
+def named(world: bp.World, contacts) -> set[str]:
+    """What contacts name, the world's obstacles by their names in it."""
     names = set()
-    owner = {k: name for name, ks in o.index.items() for k in ks}
     for contact in contacts:
         if isinstance(contact, bp.Contact.World):
-            names.add(owner.get(contact.obstacle, f"fixed obstacle {contact.obstacle}"))
+            k = contact.obstacle
+            names.add(
+                world.names[k] if k < len(world.names) and world.names[k] else f"obstacle {k}"
+            )
         elif isinstance(contact, bp.Contact.SelfCollision):
             names.add("/".join(contact.links))
     return names
@@ -487,14 +489,15 @@ def servo_intruder(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
         there = min(max((t - 0.5) / 0.5, 0.0), 1.0) - min(max((t - 4.5) / 0.5, 0.0), 1.0)
         intruder_at(o, far + there * (crossing - far))
         target = bp.Pose(np.asarray(start.position) + travel * min(1.0, t / 4.0), start.rotation)
-        worlds = o.upload(o.world())
+        world = o.world()
+        worlds = o.upload(world)
         begin = time.perf_counter()
         step = o.timed(bp.servo, o.device, worlds, 0, state, target, options)
         times.append(time.perf_counter() - begin)
         kind = type(step.status).__name__
         statuses[kind] = statuses.get(kind, 0) + 1
         if step.contacts:
-            slowed_for |= named(o, step.contacts)
+            slowed_for |= named(world, step.contacts)
         state = step.state
         touched = len(o.measured.touched)
         command(o, state, options.dt)
@@ -538,13 +541,14 @@ def follower_intruder(o: Oracle, rng: np.random.Generator, result: Result) -> bo
         # In from the table's far side, in place before the hand is a tenth of the way.
         slid = min(max((now - 0.02 * duration) / (0.08 * duration), 0.0), 1.0)
         intruder_at(o, away + slid * (ahead - away))
-        worlds = o.upload(o.world())
+        world = o.world()
+        worlds = o.upload(world)
         tick = o.timed(follower.tick, o.device, worlds, now, o.state())
         last = tick.status
         kind = type(last).__name__
         statuses[kind] = statuses.get(kind, 0) + 1
         if isinstance(last, (bp.FollowStatus.Stopping, bp.FollowStatus.Collides)):
-            stopped_for |= named(o, last.contacts)
+            stopped_for |= named(world, last.contacts)
         touched = len(o.measured.touched)
         command(o, tick.state, dt)
         if len(o.measured.touched) > touched and "first touch" not in result.notes:

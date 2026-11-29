@@ -69,6 +69,7 @@ class Oracle:
         description: The robot's description.
         device: "cpu" or "gpu".
         robot: The robot, if already loaded (`description.load()` otherwise).
+        support: What props stand on, by its name in the scene: a task's `support`.
     """
 
     def __init__(
@@ -77,9 +78,11 @@ class Oracle:
         description: Description,
         device: str = "cpu",
         robot: bp.Robot | None = None,
+        support: str = "table",
     ):
         """Makes the robot's device, loads the scene into MuJoCo and batchplan, and maps them."""
         self.description = description
+        self.support = support
         self.robot = robot or description.load()
         self.device = bp.Device.gpu(self.robot) if device == "gpu" else bp.Device.cpu(self.robot)
         self.device.warmup()
@@ -274,38 +277,19 @@ class Oracle:
     def world(self, without: Iterable[str] = ()) -> bp.World:
         """The fixed scene and every body where the simulator has it now, but `without`.
 
-        A body a hand holds may touch that hand's links. `self.index` gives each body's
-        obstacles.
+        Each obstacle is named for its body (`World.named`). A body a hand holds may touch that
+        hand's links.
         """
         without = set(without)
-        obstacles = list(self.fixed.obstacles)
-        touch = list(self.mounted)
-        self.index: dict[str, list[int]] = {}
-        held = {name: hand for hand, (_, name) in self.holds.items()}
+        world = self.fixed
         for name, body in self.bodies.items():
-            if name in without:
-                continue
-            shapes = body.at(self.pose(name))
-            self.index[name] = list(range(len(obstacles), len(obstacles) + len(shapes)))
-            if name in held:
-                links = self.robot.hand_links(held[name])
-                touch.extend(bp.Touch(k, links) for k in self.index[name])
-            obstacles.extend(shapes)
-        return bp.World(obstacles, touch=touch)
-
-    def under(self, world: bp.World, obstacle: bp.Obstacle) -> list[int]:
-        """What an obstacle stands on: the fixed obstacles within a centimeter of its bottom.
-
-        By index, as `Pick.support` and `Place.support` take them.
-
-        LIBRARY: `World.load` names nothing it loads, so the table a prop stands on is found by
-        geometry.
-        """
-        bounds = obstacle.bounds()
-        reach = (bounds.upper_corner[2] - bounds.lower_corner[2]) / 2 + 0.01
-        center = tuple(obstacle.pose.position)
-        fixed = range(len(self.fixed.obstacles))
-        return [k for k in fixed if world.obstacles[k].distance(center).value < reach]
+            if name not in without:
+                world = world.with_body(body, self.pose(name))
+        touch = list(self.mounted)
+        for hand, (_, name) in self.holds.items():
+            links = self.robot.hand_links(hand)
+            touch.extend(bp.Touch(k, links) for k in world.named(name))
+        return world.replace(touch=touch)
 
     def top(self, world: bp.World, support: list[int]) -> float:
         """The height of the highest top among `support`, which stand unrotated."""
@@ -384,9 +368,9 @@ class Oracle:
         """
         if world is None:
             world = self.world()
-            index = self.index[name][0]
+            index = world.named(name)[0]
         obstacle = world.obstacles[index]
-        support = support if support is not None else self.under(world, obstacle)
+        support = support if support is not None else world.named(self.support)
         floor = self.top(world, support)
         grasps = self.grasps(hand, obstacle, floor, options or bp.ShapeGraspOptions())
         kept = [g for g in grasps if keep is None or keep(g)]
@@ -415,7 +399,9 @@ class Oracle:
         by its grasp, for every goal, in one call. Returns the goal it was set down at.
         """
         world = self.world([name])
-        object = self.world().obstacles[self.index[name][0]]
+        whole = self.world()
+        object = whole.obstacles[whole.named(name)[0]]
+        table = world.named(self.support)
         chosen: list = []
 
         def choose(plans: tuple) -> bp.TaskPlan:
@@ -426,7 +412,7 @@ class Oracle:
                     plan.end,
                     plan.held,
                     bp.place_poses(object, goal, turns),
-                    support=self.under(world, object.placed(goal)),
+                    support=table,
                 )
                 for goal in goals
                 for plan in plans
@@ -441,8 +427,7 @@ class Oracle:
         self.pick(hand, name, choose=choose)
         goal = chosen[0]
         held = self.holds[hand][0]
-        support = self.under(self.world([name]), held.object.placed(goal))
-        self.place(hand, bp.place_poses(held.object, goal, turns), support)
+        self.place(hand, bp.place_poses(held.object, goal, turns), table)
         return goal
 
     def measured_hold(

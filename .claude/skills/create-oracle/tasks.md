@@ -5,7 +5,7 @@ Read the section for the task you are building. `AGENTS.md`'s table gives the ca
 ## Every task
 
 - **Start from the simulator's state** (`oracle.q()`), never from a plan's `end`: the robot settles a few mrad away.
-- **Supports by geometry.** `World.load` names nothing, so the table a prop stands on is the fixed obstacle within a centimeter of its bottom (`Oracle.under`).
+- **Supports by name.** `World.load` names each obstacle for its body or geom, and `World.with_body` for the body: a task's `support` is `world.named("table")` (`Oracle(support=...)`), and a body's obstacles are `world.named(body)`.
 - **Reach.** Most early refusals (`Unreachable` at the grasp or the release, `Depart: Unreachable`) were poses past the arm's reach. Place props and goals where the arm reaches with its hand pointing down, and keep lifts short.
 - **A body another hand holds** stays in the world, where the simulator has it, with a `Touch` for the holding hand's links (`Oracle.world`); otherwise the other hand's plans pass through it.
 
