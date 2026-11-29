@@ -1747,35 +1747,97 @@ fn a_can_seen_from_above_reaches_down_to_the_box_it_stands_on() {
 
 #[test]
 fn a_depth_no_camera_reads_changes_nothing_else() {
-    // One pixel far too near or far too far, where the camera read nothing: a depth whose
-    // inverse or whose noise is no number. The look ends, and sees what it saw without it.
-    let things = || {
-        vec![
-            block(
-                Vec3::new(0.5, 0.0, 0.03),
-                Vec3::new(0.07, 0.07, 0.03),
-                [200, 200, 30],
-            ),
-            can(Vec3::new(0.5, 0.0, 0.09), 0.03, 0.03, [20, 20, 20]),
-        ]
-    };
-    let clean = frame_of(things());
+    // One pixel, where the camera read nothing or in the middle of the box, whose depth is no
+    // reading: a negative or a value that is not finite, as `View::image` says, or one far too
+    // near or far too far, whose inverse or whose noise is no number. The look ends, and sees
+    // what it sees with that pixel at zero.
+    let clean = frame_of(vec![
+        block(
+            Vec3::new(0.5, 0.0, 0.03),
+            Vec3::new(0.07, 0.07, 0.03),
+            [200, 200, 30],
+        ),
+        can(Vec3::new(0.5, 0.0, 0.09), 0.03, 0.03, [20, 20, 20]),
+    ]);
     let nothing = (clean.depth.iter())
         .position(|z| *z == 0.0)
         .expect("a pixel off the table");
-    let usual = seen(&[&clean], &Scene::default());
-    assert_eq!(usual.objects.len(), 2, "{:?}", usual.objects);
-    for depth in [1e30, 1e-40] {
-        let mut frame = frame_of(things());
-        frame.depth[nothing] = depth;
-        let scene = seen(&[&frame], &Scene::default());
-        assert_eq!(
-            scene.objects, usual.objects,
-            "with a depth of {depth} m in one pixel"
-        );
-        assert_eq!(
-            scene.labels, usual.labels,
-            "with a depth of {depth} m in one pixel"
+    let on_the_box: Vec<usize> = (0..clean.shows.len())
+        .filter(|&i| clean.shows[i] == Some(1))
+        .collect();
+    for pixel in [nothing, on_the_box[on_the_box.len() / 2]] {
+        let mut zero = clean.clone();
+        zero.depth[pixel] = 0.0;
+        let usual = seen(&[&zero], &Scene::default());
+        assert_eq!(usual.objects.len(), 2, "{:?}", usual.objects);
+        let depths = [
+            -0.0,
+            -0.5,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1e30,
+            1e-40,
+        ];
+        for depth in depths {
+            let mut frame = zero.clone();
+            frame.depth[pixel] = depth;
+            let scene = seen(&[&frame], &Scene::default());
+            assert_eq!(
+                scene.objects, usual.objects,
+                "with a depth of {depth} m at pixel {pixel}"
+            );
+            assert_eq!(
+                scene.labels, usual.labels,
+                "with a depth of {depth} m at pixel {pixel}"
+            );
+        }
+    }
+}
+
+/// Through a pinhole whose focal lengths differ, whose principal point lies off the image's middle
+/// along both axes by tens of pixels, onto an image that is not the tests' shape, a box and a can
+/// are each one object of their shape, size and middle, on the table: a look takes each axis of
+/// the image by its own focal length and centre.
+#[test]
+fn a_box_and_a_can_through_an_uneven_pinhole_are_as_they_were_built() {
+    let k = batchplan::Intrinsics {
+        fx: 280.0,
+        fy: 330.0,
+        cx: 196.0,
+        cy: 92.0,
+    };
+    let (box_at, box_half) = (Vec3::new(0.5, -0.1, 0.03), Vec3::new(0.04, 0.06, 0.03));
+    let (can_at, radius, half_height) = (Vec3::new(0.5, 0.1, 0.05), 0.035, 0.05);
+    let things = [
+        table(),
+        block(box_at, box_half, [200, 30, 30]),
+        can(can_at, radius, half_height, [30, 30, 200]),
+    ];
+    let frame = Frame::through(&things, looking(EYE, MIDDLE), k, (352, 224));
+    let scene = seen(&[&frame], &Scene::default());
+    assert_eq!(scene.objects.len(), 2, "{:?}", scene.objects);
+    let built = [
+        ("the box", 1, [box_half.x, box_half.y], box_at, box_half.z),
+        ("the can", 2, [radius; 2], can_at, half_height),
+    ];
+    for (what, thing, across, middle, tall) in built {
+        let (object, share) = object_of(&scene, &frame, thing);
+        let object = &scene.objects[object];
+        let shaped = match thing {
+            1 => matches!(object.shape, Shape::Cuboid { .. }),
+            _ => matches!(object.shape, Shape::Cylinder { .. }),
+        };
+        let ([narrow, wide], center, half) = sizes(&object.shape);
+        assert!(
+            shaped
+                && share > 0.95
+                && (narrow - across[0]).abs() < 0.004
+                && (wide - across[1]).abs() < 0.004
+                && (half - tall).abs() < 0.003
+                && center.distance(middle) < 0.005
+                && object.on == Some(Support::Known(0)),
+            "{what} holds {share} of its pixels: {object:?}"
         );
     }
 }

@@ -538,6 +538,63 @@ fn a_look_with_no_cameras_sees_nothing() {
     assert!(blind.memory.objects().is_empty() && blind.memory.next_id() == 0);
 }
 
+/// A pixel of the box, read unfiltered as no camera reads it: a negative or a value that is not
+/// finite, which `Camera::image` takes for no reading, or one far too near or far too far, whose
+/// inverse or whose noise is no number. `observe` sees what it sees with that pixel at zero; and
+/// where the value is no reading, the depth it keeps, filtered, reads where and what it reads
+/// then.
+#[test]
+fn a_depth_no_camera_reads_changes_nothing_observe_sees() {
+    let robot = panda();
+    let device = Device::cpu(&robot).expect("a CPU device");
+    let things = reaching_over_a_tray(&robot, &OVER_THE_CAN);
+    let rendered = render(&things);
+    let locked = HashMap::new();
+    let stance = Stance {
+        q: &OVER_THE_CAN,
+        locked: &locked,
+        padding: padding(&rendered, &rendered, things.len() - 1),
+    };
+    let on_the_box: Vec<usize> = (0..rendered[0].shows.len())
+        .filter(|&i| rendered[0].shows[i] == Some(1))
+        .collect();
+    let pixel = on_the_box[on_the_box.len() / 2];
+    let mut zero = rendered;
+    zero[0].depth[pixel] = 0.0;
+    let look = |frames: &[Frame; 2]| {
+        let cameras = cameras(frames, [0, 0], 0.0);
+        observe(&device, &cameras, &stance, &memory(&device)).expect("a look")
+    };
+    let usual = look(&zero);
+    assert!(usual.memory.objects().len() >= 3, "the first look sees");
+    let reads = |z: f32| z.is_finite() && z > 0.0;
+    let kept = |seen: &Observed| seen.kept.image(0).expect("a kept view").depth.to_vec();
+    let as_kept = |seen: &Observed| {
+        let mut pairs = kept(seen).into_iter().zip(kept(&usual));
+        pairs.all(|(z, was)| reads(z) == reads(was) && (!reads(z) || z == was))
+    };
+    let depths = [
+        -0.0,
+        -0.5,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        1e30,
+        1e-40,
+    ];
+    for at in depths {
+        let mut frames = zero.clone();
+        frames[0].depth[pixel] = at;
+        let seen = look(&frames);
+        assert!(
+            seen.kept.scene() == usual.kept.scene()
+                && seen.memory.objects() == usual.memory.objects()
+                && (reads(at) || as_kept(&seen)),
+            "with a depth of {at} m at pixel {pixel}"
+        );
+    }
+}
+
 /// The far and the near camera stated 5 mm over where they read from: with `off_by` 5 mm the table
 /// is the table's, through each camera, no object is made of it and the map holds nothing no shape
 /// explains; with 0, on exact depth, whose three deviations at the table are under 5 mm, the

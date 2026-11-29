@@ -344,7 +344,8 @@ fn malformed_batches_are_errors_on_every_device() {
             let mut shortened = PlanOptions::default();
             shortened.shortcut.resolution = resolution;
             for o in [searched, shortened] {
-                let planned = batchplan::plan(&d, &worlds, &[reach.clone()], &o).map(|_| ());
+                let reaching = std::slice::from_ref(&reach);
+                let planned = batchplan::plan(&d, &worlds, reaching, &o).map(|_| ());
                 assert!(input(planned), "{name}: plan at a spacing of {resolution}");
             }
             let joined = batchplan::join(&d, &worlds, &[], &JoinOptions { resolution });
@@ -747,6 +748,211 @@ fn exact_up_to_the_margins(robot: &Robot, self_counted: bool) {
                 d.name()
             );
         }
+    }
+}
+
+/// Obstacles of no size, which a world accepts: a panel of no thickness, a rod and a point (a box
+/// with one, two and three half extents of nothing), a ball of no radius, a cylinder of no radius
+/// (a line) and of no height (a disc), and capsules of no radius (a line) and of no length (a
+/// ball), all turned. Each is measured as its closed form says, from the moving links' spheres
+/// placed by their links' poses, by the CPU's scalar check, by its lanes (the clearances IK
+/// reports, which come from the eight-at-a-time check) and by every device's; and a search does
+/// not pass through a panel of no thickness standing across the hand's way.
+#[test]
+fn obstacles_of_no_size_are_measured_and_kept_out_of_on_every_device() {
+    let robot = common::panda().unwrap();
+    let n = robot.dof();
+    let turn = Quat::from_rotation_z(0.5) * Quat::from_rotation_x(0.3);
+    let at = Vec3::new(0.45, 0.1, 0.45);
+    let boxed = |half: Vec3| Obstacle::Cuboid {
+        center: at,
+        half_extents: half,
+        rotation: turn,
+    };
+    let cylinder = |radius, half_height| Obstacle::Cylinder {
+        center: at,
+        rotation: turn,
+        radius,
+        half_height,
+    };
+    let capsule = |radius, half_length| Obstacle::Capsule {
+        center: at,
+        rotation: turn,
+        radius,
+        half_length,
+    };
+    // Each shape, and the distance from a point in its own frame to it.
+    type Measure = fn(Vec3) -> f32;
+    let (panel, rod) = (Vec3::new(0.15, 0.12, 0.0), Vec3::new(0.15, 0.0, 0.0));
+    let shapes: [(&str, Obstacle, Measure); 8] = [
+        ("a panel", boxed(panel), |l| {
+            l.distance(l.clamp(-Vec3::new(0.15, 0.12, 0.0), Vec3::new(0.15, 0.12, 0.0)))
+        }),
+        ("a rod", boxed(rod), |l| {
+            l.distance(l.clamp(-Vec3::new(0.15, 0.0, 0.0), Vec3::new(0.15, 0.0, 0.0)))
+        }),
+        ("a point", boxed(Vec3::ZERO), |l| l.length()),
+        ("a ball of no radius", Obstacle::sphere(at, 0.0), |l| {
+            l.length()
+        }),
+        ("a line", cylinder(0.0, 0.15), |l| {
+            l.distance(Vec3::Z * l.z.clamp(-0.15, 0.15))
+        }),
+        ("a disc", cylinder(0.12, 0.0), |l| {
+            let across = l.truncate().length();
+            (across - across.min(0.12)).hypot(l.z)
+        }),
+        ("a capsule of no radius", capsule(0.0, 0.15), |l| {
+            l.distance(Vec3::Z * l.z.clamp(-0.15, 0.15))
+        }),
+        ("a capsule of no length", capsule(0.08, 0.0), |l| {
+            l.length() - 0.08
+        }),
+    ];
+    // The moving links' spheres, placed: links no joint moves are not checked against the world.
+    let model = robot.collision_model().clone();
+    let (rest, bent) = (robot.default_q().to_vec(), vec![0.3; n]);
+    let moving: Vec<(&String, &Vec<[f32; 4]>)> = (model.spheres.iter())
+        .filter(|(link, spheres)| {
+            let pose = |q: &[f32]| robot.link_pose(q, link).expect("a link of the robot");
+            !spheres.is_empty() && pose(&rest) != pose(&bent)
+        })
+        .collect();
+    assert!(moving.len() > 5, "{} moving links", moving.len());
+    let clearance = |q: &[f32], measure: Measure| {
+        let mut least = f32::INFINITY;
+        for (link, spheres) in &moving {
+            let pose = robot.link_pose(q, link).expect("a link of the robot");
+            for s in spheres.iter() {
+                let center = pose.position + pose.rotation * Vec3::new(s[0], s[1], s[2]);
+                least = least.min(measure(turn.inverse() * (center - at)) - s[3]);
+            }
+        }
+        least
+    };
+    // Configurations near each shape, some of them through it: 160 within 10 cm, 40 colliding.
+    let mut rng = Rng::new(17);
+    let (mut item_world, mut q, mut expected) = (vec![], vec![], vec![]);
+    for (w, (name, _, measure)) in shapes.iter().enumerate() {
+        let (mut near, mut through) = (0, 0);
+        let mut tried = 0;
+        while near < 160 || through < 40 {
+            tried += 1;
+            assert!(tried < 200_000, "{name}: {near} near and {through} through");
+            let at: Vec<f32> = (0..n)
+                .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
+                .collect();
+            let c = clearance(&at, *measure);
+            if c >= 0.1 || (c >= 0.0 && near >= 160) || (c < 0.0 && through >= 40) {
+                continue;
+            }
+            near += usize::from(c >= 0.0);
+            through += usize::from(c < 0.0);
+            item_world.push(w as u32);
+            q.extend(at);
+            expected.push(c);
+        }
+    }
+    let scene: Vec<World> = shapes
+        .iter()
+        .map(|(_, o, _)| World::new(vec![o.clone()]))
+        .collect();
+    let everything = CollisionWeights {
+        margin: 10.0,
+        self_margin: 10.0,
+        ..CollisionWeights::NONE
+    };
+    let unmoved = IkOptions {
+        seeds: 1,
+        kept: 1,
+        iterations: 0,
+        screening: 0,
+        ..IkOptions::default()
+    };
+    let seeded: Vec<IkProblem> = (q.chunks(n).zip(&item_world))
+        .map(|(at, &w)| IkProblem {
+            seed: Some(at.to_vec()),
+            ..IkProblem::new(w, robot.ee_pose(at, 0))
+        })
+        .collect();
+    for d in common::devices(&robot) {
+        let name = d.name();
+        let worlds = d.upload(&scene).unwrap();
+        let exact = d.evaluate(&worlds, &item_world, &q, &everything).unwrap();
+        let checked = d
+            .evaluate(&worlds, &item_world, &q, &CollisionWeights::NONE)
+            .unwrap();
+        let ik = batchplan::solve_ik(&d, &worlds, &seeded, &unmoved).unwrap();
+        assert_eq!(ik.q, q, "{name}: IK left its seeds where they start");
+        for (i, &c) in expected.iter().enumerate() {
+            let shape = shapes[item_world[i] as usize].0;
+            let measured = exact.world_clearance[i];
+            assert!(
+                (measured - c).abs() < 2e-5,
+                "{name}: {shape}: item {i} measured {measured} m from it, {c} m by its closed form"
+            );
+            let (scalar, lanes) = (checked.world_clearance[i], ik.world_clearance[i]);
+            assert!(
+                (scalar - lanes).abs() < 2e-5 && (scalar < 0.0) == (c < 0.0),
+                "{name}: {shape}: item {i} {scalar} m checked, {lanes} m by IK, {c} m by its \
+                 closed form"
+            );
+        }
+    }
+
+    // A panel of no thickness standing across the hand's way as the first joint turns.
+    let start = robot.default_q().to_vec();
+    let mut goal = start.clone();
+    goal[0] += 1.2;
+    let across = Quat::from_rotation_z(0.6);
+    let wall = Obstacle::Cuboid {
+        center: across * Vec3::new(0.32, 0.0, 0.45),
+        half_extents: Vec3::new(0.14, 0.0, 0.12),
+        rotation: across,
+    };
+    let walled = [World::new(vec![wall])];
+    let cpu = Device::cpu(&robot).unwrap();
+    let on_cpu = cpu.upload(&walled).unwrap();
+    let (from, to) = (&start, &goal);
+    let line: Vec<f32> = (0..=100)
+        .flat_map(|k| {
+            let t = k as f32 / 100.0;
+            (0..n).map(move |j| from[j] + t * (to[j] - from[j]))
+        })
+        .collect();
+    let met = cpu
+        .evaluate(&on_cpu, &[0; 101], &line, &CollisionWeights::NONE)
+        .unwrap();
+    assert!(
+        (0..101).any(|i| !met.collision_free(i)),
+        "the straight line goes through the panel"
+    );
+    for d in common::devices(&robot) {
+        let name = d.name();
+        let worlds = d.upload(&walled).unwrap();
+        let problem = PlanProblem::new(0, start.clone(), goal.clone());
+        let result = batchplan::plan(&d, &worlds, &[problem], &PlanOptions::default()).unwrap();
+        let path = result
+            .best(0)
+            .unwrap_or_else(|| panic!("{name}: {:?}", result.failures[0]));
+        let samples = Trajectory::try_new(&robot, path, 1.0)
+            .unwrap()
+            .sample(1000.0)
+            .unwrap()
+            .positions;
+        let items = vec![0; samples.len() / n];
+        let e = cpu
+            .evaluate(&on_cpu, &items, &samples, &CollisionWeights::NONE)
+            .unwrap();
+        let deepest = e
+            .world_clearance
+            .iter()
+            .copied()
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            deepest > -1e-3,
+            "{name}: the path goes {deepest} m into the panel"
+        );
     }
 }
 
