@@ -1411,11 +1411,13 @@ fn build_kernels(
     // (`Device::check_batch`); at least 7 control points (`Device::trajopt`, `PlanOptions::check`,
     // so `P.points - 3u` and `- 6u` do not wrap), at least one sample per span and 1 to MAX_HISTORY
     // steps of history (`PlanOptions::check`), which `lbfgs_direction` keeps its count within; IK
-    // steps per pass up to `IK_MOST_STEPS`. A loop that steps by a stride ends only where its bound
-    // stays a stride below where the counter wraps: those over spheres and pairs go to ranges of
-    // buffers this backend sized, and those over a path's samples and control points to products
-    // no larger than the path's optimizer state, which `Device::trajopt` keeps within half of
-    // `u32` (`trajopt::path_state`).
+    // steps per pass up to `IK_MOST_STEPS`. A step of one ends at any bound, so those to counts
+    // read at run time (a robot's link pairs past those written out, a path's constraints,
+    // `P.per_target`, `P.samples`) need no more than being `u32`. A loop that steps by a stride
+    // ends only where its bound stays a stride below where the counter wraps: those over spheres
+    // and pairs go to ranges of buffers this backend sized, and those over a path's samples and
+    // control points to products no larger than the path's optimizer state, which
+    // `Device::trajopt` keeps within half of `u32` (`trajopt::path_state`).
     let module = unsafe { device.create_shader_module_trusted(descriptor, checks) };
 
     let buffer_entry = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
@@ -1754,10 +1756,10 @@ impl GpuBackend {
             .built
             .lock()
             .expect("no thread panics while holding the kernel cache");
-        built.grids = true;
         for kernels in built.kernels.values() {
             kernels.build_gridded(&self.device, &self.info)?;
         }
+        built.grids = true;
         Ok(())
     }
 
