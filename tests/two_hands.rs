@@ -1737,6 +1737,40 @@ fn what_an_object_is_set_on_stays_where_it_is() {
         left.contains(&torso) && right.contains(&torso),
         "both hands move on the torso"
     );
+    // The devices agree on the collision gradient of a robot whose joint carries two branches
+    // with joints of their own: each arm's forces reach the torso's joint apart from the other's.
+    let mut rng = batchplan::rng::Rng::new(23);
+    let mut random = || -> Vec<f32> {
+        let joints = robot.lower().iter().zip(robot.upper());
+        joints.map(|(&lo, &hi)| rng.range(lo, hi)).collect()
+    };
+    let q: Vec<f32> = (0..200).flat_map(|_| random()).collect();
+    let weights = batchplan::CollisionWeights {
+        world: 1.0,
+        self_collision: 1.0,
+        margin: 0.05,
+        self_margin: 0.02,
+    };
+    let gradients: Vec<(String, Vec<f32>)> = common::devices(&robot)
+        .iter()
+        .map(|device| {
+            let worlds = device.upload(&[common::tray_scene()]).unwrap();
+            let evaluated = device.evaluate(&worlds, &[0; 200], &q, &weights);
+            (device.name(), evaluated.unwrap().gradient)
+        })
+        .collect();
+    let reference = &gradients[0].1;
+    let on_the_torso = reference.chunks(robot.dof()).filter(|g| g[torso] != 0.0);
+    assert!(
+        on_the_torso.count() > 20,
+        "too few configurations push on the torso's joint"
+    );
+    let scale = reference.iter().fold(1.0f32, |m, g| m.max(g.abs()));
+    for (name, gradient) in &gradients[1..] {
+        let apart = gradient.iter().zip(reference);
+        let worst = apart.fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(worst / scale < 1e-3, "{name}: gradient off by {worst}");
+    }
     let o = TaskOptions::default();
     let cube = cube_in_the_right();
     for device in common::devices(&robot) {

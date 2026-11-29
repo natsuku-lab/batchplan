@@ -499,9 +499,8 @@ fn collision(
     var wmin = FAR;
     var smin = FAR;
 ";
-    // World collision walks each moving subtree leaves-first so a single running wrench per
-    // active branch (`wf_s`, `wm_s`) accumulates children into parents and projects each joint
-    // once, rather than keeping per-link wrenches in private variables or re-projecting per link.
+    // World collision walks each moving subtree leaves-first, so that one running wrench per
+    // active branch (`wf_s`, `wm_s`) takes children into parents and projects each joint once.
     let nl = links.len();
     let has_spheres: Vec<bool> = (0..nl)
         .map(|i| robot.sphere_ranges[i][1] > 0 && !links[i].chain.is_empty())
