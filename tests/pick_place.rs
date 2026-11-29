@@ -355,9 +355,14 @@ fn boxes_that_cannot_be_set_down_as_asked_are_set_down_turned() {
     let robot = common::panda().unwrap();
     let half = Vec3::new(0.02, 0.03, 0.03);
     let table = Obstacle::cuboid(Vec3::new(0.4, 0.0, -0.02), Vec3::new(0.7, 0.8, 0.02));
-    // (The box's yaw, the place pose's): with `fixture_ik` the second and the fourth need the half
-    // turn, on an M3 Max and a Ryzen.
-    let yaws = [(0.0, 0.0), (0.0, 2.75), (0.5, 0.5), (0.25, 2.75)];
+    // (The box's yaw, the place pose's.) IK has one seed below, the configuration the arm is in,
+    // so whether a pose is set down as asked is the wrist's to decide; with random seeds too,
+    // some find another arm for it, and which do differs by platform. Under one seed the place
+    // yaws that need the half turn form one band: 2.56 to 3.14 rad for a box lying at 0, 2.58 to
+    // 3.37 at 0.25, alike on an M4 Pro, an M3 Max and a Ryzen, with four times the iterations,
+    // other step limits, and the place pose 1 cm off. The second and the fourth sit 0.29 rad or
+    // more inside it; the first and the third are far outside it.
+    let yaws = [(0.0, 0.0), (0.0, 2.85), (0.5, 0.5), (0.25, 2.95)];
     let mut worlds = vec![];
     let mut tasks = vec![];
     for (w, &(lying, placed)) in yaws.iter().enumerate() {
@@ -375,10 +380,9 @@ fn boxes_that_cannot_be_set_down_as_asked_are_set_down_turned() {
         });
     }
     let cpu = Device::cpu(&robot).unwrap();
-    // Whether a place pose can be reached as asked is IK's to find, and differs by its options
-    // and a little by platform: these four were chosen under this IK.
     let mut o = PickPlaceOptions::default();
     o.task.ik = common::fixture_ik();
+    o.task.ik.seeds = 1;
     let demos = datagen::pick_and_place(&cpu, &worlds, &tasks, &o).unwrap();
     let done: Vec<u32> = demos.iter().map(|d| d.world).collect();
     assert_eq!(done, [0, 1, 2, 3]);
