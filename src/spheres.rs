@@ -749,6 +749,92 @@ pub struct Qualification {
     /// joint moves them. Empty for a robot whose description gives every link with geometry a
     /// mass.
     pub massless: Vec<String>,
+    /// Every pair of links the collision model never checks against each other, in the order of
+    /// [`CollisionModel::ignored_pairs`](crate::CollisionModel::ignored_pairs), with why: a
+    /// contact between them goes unseen. With [`QualifyOptions::pair_meshes`], each the fit
+    /// decided on its spheres or samples also says what its meshes can do.
+    pub ignored: Vec<IgnoredPair>,
+}
+
+/// What [`Robot::qualify`](crate::Robot::qualify) measures besides the spheres.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QualifyOptions {
+    /// For each ignored pair the fit decided on its spheres or samples
+    /// ([`IgnoreReason::OverlapAtDefault`], [`IgnoreReason::NeverColliding`]), what its meshes can
+    /// do within the joint limits ([`IgnoredPair::meshes`]). Off by default: it takes seconds,
+    /// 2 to 17 s for the repository's robots on 32 threads of a Ryzen and 30 s for a two-armed
+    /// robot of dense meshes.
+    pub pair_meshes: bool,
+}
+
+/// A pair of links never checked against each other ([`Qualification::ignored`]).
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct IgnoredPair {
+    /// The two links' names, sorted.
+    pub links: [String; 2],
+    /// Why the pair is never checked.
+    pub reason: IgnoreReason,
+    /// What its meshes can do within the joint limits, where asked for
+    /// ([`QualifyOptions::pair_meshes`]) and the pair was ignored on its spheres or samples.
+    pub meshes: Option<PairMeshes>,
+}
+
+/// Why a pair of links is never checked ([`IgnoredPair::reason`]).
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum IgnoreReason {
+    /// A link and its nearest ancestor with geometry, as MoveIt's setup assistant skips them.
+    Adjacent,
+    /// The SRDF ([`RobotOptions::srdf`](crate::RobotOptions::srdf)) disables it.
+    Srdf,
+    /// The description excludes it: an MJCF `<contact><exclude>`.
+    Excluded,
+    /// The collision model given with the options
+    /// ([`RobotOptions::collision_model`](crate::RobotOptions::collision_model)) lists it.
+    Model,
+    /// An attached object and the link it is attached to, or a link it may touch
+    /// ([`AttachedObject::touch_links`](crate::AttachedObject::touch_links)).
+    Attached,
+    /// Their spheres overlap at the default configuration, where the fit takes them to be in
+    /// contact by design.
+    OverlapAtDefault,
+    /// Their meshes never intersected in this many configurations drawn at random within the
+    /// limits ([`SphereOptions::self_collision_samples`]).
+    NeverColliding {
+        /// How many configurations the fit drew.
+        samples: usize,
+    },
+}
+
+/// What an ignored pair's meshes can do within the joint limits ([`IgnoredPair::meshes`]).
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum PairMeshes {
+    /// They cannot meet at any joint values within the limits: branch and bound on their
+    /// distance over the joints that move one against the other, each cell's bound their convex
+    /// hulls' distance (less how far a hull leaves a vertex out), or where the hulls meet, the
+    /// meshes' own, against how far any point of either can move over the cell.
+    Apart,
+    /// They meet: the proof, a search for contact or configurations drawn at random brought them
+    /// together, and this is the deepest found. Evidence, not a bound: depth is how far any of
+    /// one link's surface points, at most 3 mm apart and at most 6,000 a link, lies inside the
+    /// other, so a contact shallower than that spacing can read as none, and a deeper meeting no
+    /// draw or climb reached goes unseen. The robot's checks miss their contacts. For a pair
+    /// ignored for overlapping at rest, more spheres on the two links ([`SphereOptions::budget`],
+    /// or [`RobotOptions::sphere_tolerances`](crate::RobotOptions::sphere_tolerances) for them)
+    /// until they no longer overlap there; for one never seen colliding, more
+    /// [`SphereOptions::self_collision_samples`]; for either, load with the robot's collision model
+    /// less the pair in `self_collision_ignore`.
+    Meet {
+        /// The deepest either link was found inside the other (meters).
+        depth: f32,
+    },
+    /// Neither proven apart within the proof's work nor found meeting.
+    Undecided {
+        /// The least distance between the meshes found (meters).
+        distance: f32,
+    },
 }
 
 /// How well one link's spheres fit its geometry.
@@ -1356,12 +1442,16 @@ fn box_cells(half: Vec3, tolerance: f32, budget: usize) -> Option<UVec3> {
 /// Link pairs not worth checking for self-collision, by the rules of MoveIt's setup assistant:
 /// adjacent links, pairs whose spheres already overlap at the default configuration, and pairs
 /// whose geometry never touches across random configurations. The last rule uses the meshes, not
-/// the spheres, so the spheres' overhang does not keep pairs that cannot actually collide.
+/// the spheres, so the spheres' overhang does not keep pairs that cannot actually collide. With
+/// each pair, sorted by name, the rule that rules it out.
 pub(crate) fn ignore_pairs(
     robot: &Robot,
     geometry: &[Vec<TriMesh>],
     o: &SphereOptions,
-) -> BTreeMap<String, Vec<String>> {
+) -> (
+    BTreeMap<String, Vec<String>>,
+    BTreeMap<[String; 2], IgnoreReason>,
+) {
     let links = robot.links.len();
     let solids: Vec<Option<ParryMesh>> = geometry
         .iter()
@@ -1377,13 +1467,13 @@ pub(crate) fn ignore_pairs(
         })
         .collect();
     // Pairs as (lower index, higher index); a link's parent always has the lower index.
-    let mut ignore = BTreeSet::new();
+    let mut ignore = BTreeMap::new();
     let solid_links = (0..links).filter(|&l| solids[l].is_some());
     for l in solid_links {
         let mut p = robot.links[l].parent;
         while let Some(i) = p {
             if solids[i].is_some() {
-                ignore.insert((i, l));
+                ignore.insert((i, l), IgnoreReason::Adjacent);
                 break;
             }
             p = robot.links[i].parent;
@@ -1391,7 +1481,9 @@ pub(crate) fn ignore_pairs(
     }
     let pairs: Vec<(usize, usize)> = (0..links)
         .flat_map(|a| (a + 1..links).map(move |b| (a, b)))
-        .filter(|&(a, b)| solids[a].is_some() && solids[b].is_some() && !ignore.contains(&(a, b)))
+        .filter(|&(a, b)| {
+            solids[a].is_some() && solids[b].is_some() && !ignore.contains_key(&(a, b))
+        })
         .collect();
     let touching = |q: &[f32]| -> Vec<bool> {
         let fk = robot.fk(q);
@@ -1440,17 +1532,28 @@ pub(crate) fn ignore_pairs(
             |a, b| a.iter().zip(&b).map(|(x, y)| x | y).collect(),
         );
     for (k, &pair) in pairs.iter().enumerate() {
-        if at_default.contains(&pair) || !ever[k] {
-            ignore.insert(pair);
+        if at_default.contains(&pair) {
+            ignore.insert(pair, IgnoreReason::OverlapAtDefault);
+        } else if !ever[k] {
+            let samples = o.self_collision_samples;
+            ignore.insert(pair, IgnoreReason::NeverColliding { samples });
         }
     }
     let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (a, b) in ignore {
-        out.entry(robot.links[a].name.clone())
-            .or_default()
-            .push(robot.links[b].name.clone());
+    let mut reasons = BTreeMap::new();
+    for ((a, b), reason) in ignore {
+        let (a, b) = (&robot.links[a].name, &robot.links[b].name);
+        out.entry(a.clone()).or_default().push(b.clone());
+        reasons.insert(sorted(a, b), reason);
     }
-    out
+    (out, reasons)
+}
+
+/// Two links' names, sorted, as [`IgnoredPair::links`] has them.
+pub(crate) fn sorted(a: &str, b: &str) -> [String; 2] {
+    let mut pair = [a.to_string(), b.to_string()];
+    pair.sort();
+    pair
 }
 
 // What a fit runs once for a link, or not at all without a limit, is kept here, after the
@@ -1458,7 +1561,7 @@ pub(crate) fn ignore_pairs(
 // build on x86.
 
 /// One mesh of a link's geometry.
-struct Solid {
+pub(crate) struct Solid {
     /// For distances to its surface, and the side of its nearest face.
     mesh: ParryMesh,
     /// Whether its surface is closed: every edge borders as many triangles that run along it one
@@ -1468,7 +1571,7 @@ struct Solid {
 }
 
 /// `meshes` as points are tested against them, without those parry cannot build.
-fn solids(meshes: &[TriMesh]) -> Arc<[Solid]> {
+pub(crate) fn solids(meshes: &[TriMesh]) -> Arc<[Solid]> {
     let flags = TriMeshFlags::MERGE_DUPLICATE_VERTICES
         | TriMeshFlags::DELETE_DEGENERATE_TRIANGLES
         | TriMeshFlags::ORIENTED;
@@ -1510,7 +1613,7 @@ fn overhang(solids: &[Solid], spheres: &[[f32; 4]]) -> f32 {
 }
 
 /// How deep points lie inside a link's solids, one at a time.
-struct Depths<'a> {
+pub(crate) struct Depths<'a> {
     solids: &'a [Solid],
     /// Per solid that is closed, its surface, for what winds around a point.
     surfaces: Vec<Option<Surface<'a>>>,
@@ -1519,7 +1622,7 @@ struct Depths<'a> {
 }
 
 impl<'a> Depths<'a> {
-    fn new(solids: &'a [Solid]) -> Self {
+    pub(crate) fn new(solids: &'a [Solid]) -> Self {
         let surface = |s: &'a Solid| {
             s.closed
                 .then(|| Surface::new(s.mesh.vertices(), s.mesh.indices()))
@@ -1541,7 +1644,7 @@ impl<'a> Depths<'a> {
     /// there that crosses no face of a solid it is inside, or where it is outside them all, its
     /// distance to the nearest, negative. Inside a closed solid is where its surface winds around
     /// the point, and inside one with open edges the inner side of its nearest face.
-    fn at(&self, p: Vec3) -> f32 {
+    pub(crate) fn at(&self, p: Vec3) -> f32 {
         use parry3d::query::PointQuery;
 
         let (mut deepest, mut nearest) = (None::<f32>, f32::INFINITY);

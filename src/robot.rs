@@ -482,6 +482,11 @@ pub struct Robot {
     /// Per link with geometry, the tolerance its spheres were fitted to as it loaded: none where
     /// the options gave the collision model.
     fitted_tolerances: HashMap<String, f32>,
+    /// Why the collision model ignores each pair it does, by the pair's sorted names, where this
+    /// robot's loading knows: the fit's rules, an SRDF, the description, an attached object. The
+    /// pairs a given model lists for no reason known here are its own
+    /// ([`spheres::IgnoreReason::Model`]).
+    ignore_reasons: BTreeMap<[String; 2], spheres::IgnoreReason>,
     /// Names of attached objects, each a fixed link at the end of `links`.
     attached: Vec<String>,
     /// The links locked joints move.
@@ -733,12 +738,20 @@ impl Robot {
         };
         if let Some(srdf) = &o.srdf {
             for (a, b) in crate::urdf::srdf_disabled_pairs(srdf)? {
+                let reasons = &mut robot.ignore_reasons;
+                reasons
+                    .entry(spheres::sorted(&a, &b))
+                    .or_insert(spheres::IgnoreReason::Srdf);
                 model.self_collision_ignore.entry(a).or_default().push(b);
             }
         }
         // Pairs the description rules out, which a model saved with them has already: those
         // that name no link of the robot's, as a body of the scene, drop out with the model's.
         for [a, b] in &desc.ignore {
+            let reasons = &mut robot.ignore_reasons;
+            reasons
+                .entry(spheres::sorted(a, b))
+                .or_insert(spheres::IgnoreReason::Excluded);
             if !model.ignores(a, b) {
                 let ignored = &mut model.self_collision_ignore;
                 ignored.entry(a.clone()).or_default().push(b.clone());
@@ -898,7 +911,8 @@ impl Robot {
             }
         }
         self.set_collision_model(model.clone())?;
-        model.self_collision_ignore = spheres::ignore_pairs(self, &meshes, o);
+        (model.self_collision_ignore, self.ignore_reasons) =
+            spheres::ignore_pairs(self, &meshes, o);
         Ok(model)
     }
 
@@ -1094,6 +1108,13 @@ impl Robot {
             .or_default();
         ignored.push(object.link.clone());
         ignored.extend(object.touch_links.iter().cloned());
+        let touching = std::iter::once(&object.link).chain(&object.touch_links);
+        for link in touching {
+            let pair = spheres::sorted(&object.name, link);
+            robot
+                .ignore_reasons
+                .insert(pair, spheres::IgnoreReason::Attached);
+        }
         robot
             .set_collision_model(model)
             .map_err(|e| input!("{e:#}"))?;
@@ -1118,6 +1139,9 @@ impl Robot {
         let mut model = self.collision_model.clone();
         model.spheres.remove(name);
         model.self_collision_ignore.remove(name);
+        robot
+            .ignore_reasons
+            .retain(|pair, _| !pair.iter().any(|l| l == name));
         robot
             .set_collision_model(model)
             .map_err(|e| input!("{e:#}"))?;
@@ -1575,21 +1599,16 @@ impl Robot {
     }
 
     /// How well the collision spheres fit the robot's geometry, link by link, how far each hand's
-    /// reach past its frame, and which way its fingers point in it: what to check before planning
-    /// with a new robot or a hand-tuned collision model ([`Qualification`]). Measured against the
-    /// geometry spheres are fitted to ([`RobotOptions::spheres`]), with its seed; reads mesh
-    /// files, so it takes about as long as fitting. An `Error::Load` where a mesh cannot be read.
-    pub fn qualify(&self) -> error::Result<Qualification> {
-        let mut links = vec![];
-        for (i, link) in self.links.iter().enumerate() {
-            let [first, count] = self.sphere_ranges[i];
-            if count == 0 || link.shapes.is_empty() {
-                continue;
-            }
-            let meshes = link
-                .shapes
-                .iter()
-                .map(Shape::mesh)
+    /// reach past its frame, which way its fingers point in it, and the pairs of links never
+    /// checked and why: what to check before planning with a new robot or a hand-tuned collision
+    /// model ([`Qualification`]). Measured against the geometry spheres are fitted to
+    /// ([`RobotOptions::spheres`]), with its seed; reads mesh files, so it takes about as long as
+    /// fitting, and [`spheres::QualifyOptions::pair_meshes`] seconds more. An `Error::Load` where
+    /// a mesh cannot be read.
+    pub fn qualify(&self, o: &spheres::QualifyOptions) -> error::Result<Qualification> {
+        let meshes_of = |link: &Link| {
+            let meshes = link.shapes.iter().map(Shape::mesh);
+            meshes
                 .collect::<Result<Vec<TriMesh>>>()
                 .map_err(|e| Error::Load {
                     path: self
@@ -1598,7 +1617,15 @@ impl Robot {
                         .map(|p| p.path.clone())
                         .unwrap_or_default(),
                     message: format!("link '{}': {e:#}", link.name),
-                })?;
+                })
+        };
+        let mut links = vec![];
+        for (i, link) in self.links.iter().enumerate() {
+            let [first, count] = self.sphere_ranges[i];
+            if count == 0 || link.shapes.is_empty() {
+                continue;
+            }
+            let meshes = meshes_of(link)?;
             let own = &self.spheres[first as usize..(first + count) as usize];
             let spheres: Vec<[f32; 4]> = own
                 .iter()
@@ -1623,7 +1650,56 @@ impl Robot {
                 .map(|h| self.finger_direction(h))
                 .collect(),
             massless: massless.map(|(link, _)| link.name.clone()).collect(),
+            ignored: self.ignored_pairs(o, meshes_of)?,
         })
+    }
+
+    /// Every pair the collision model ignores that names two of the robot's links, with why
+    /// ([`Qualification::ignored`]), and where `o` asks, what the meshes of each the fit decided on
+    /// its spheres or samples can do (`meshes_of` reads a link's).
+    fn ignored_pairs(
+        &self,
+        o: &spheres::QualifyOptions,
+        meshes_of: impl Fn(&Link) -> error::Result<Vec<TriMesh>>,
+    ) -> error::Result<Vec<spheres::IgnoredPair>> {
+        use spheres::IgnoreReason;
+
+        let index = |name: &str| self.links.iter().position(|l| l.name == name);
+        let named = self.collision_model.ignored_pairs().into_iter();
+        let mut ignored: Vec<spheres::IgnoredPair> = named
+            .filter(|[a, b]| index(a).is_some() && index(b).is_some())
+            .map(|links| {
+                let reason = self.ignore_reasons.get(&links).cloned();
+                spheres::IgnoredPair {
+                    reason: reason.unwrap_or(IgnoreReason::Model),
+                    links,
+                    meshes: None,
+                }
+            })
+            .collect();
+        if !o.pair_meshes {
+            return Ok(ignored);
+        }
+        let fitted = |p: &spheres::IgnoredPair| {
+            let rule = matches!(p.reason, IgnoreReason::OverlapAtDefault);
+            rule || matches!(p.reason, IgnoreReason::NeverColliding { .. })
+        };
+        let measured: Vec<usize> = (0..ignored.len())
+            .filter(|&k| fitted(&ignored[k]))
+            .collect();
+        let geometry = self
+            .links
+            .iter()
+            .map(meshes_of)
+            .collect::<error::Result<Vec<_>>>()?;
+        let pairs: Vec<(usize, usize)> = (measured.iter())
+            .filter_map(|&k| Some((index(&ignored[k].links[0])?, index(&ignored[k].links[1])?)))
+            .collect();
+        let found = crate::pairs::measure(self, &geometry, &pairs, self.sphere_options.rng_seed);
+        for (k, meshes) in measured.into_iter().zip(found) {
+            ignored[k].meshes = Some(meshes);
+        }
+        Ok(ignored)
     }
 
     /// Hand `hand` as a parallel-jaw gripper ([`Gripper`]) with the widths, finger joints and
@@ -2596,6 +2672,7 @@ fn kinematics(desc: &RobotDescription, o: &RobotOptions) -> Result<Robot> {
         collision_model: CollisionModel::default(),
         sphere_options: o.spheres,
         fitted_tolerances: HashMap::new(),
+        ignore_reasons: BTreeMap::new(),
         attached: vec![],
         locked,
         parts: vec![],

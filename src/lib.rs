@@ -55,6 +55,7 @@ mod loops;
 pub mod meshes;
 mod mjcf;
 pub mod npy;
+mod pairs;
 mod reach;
 mod rest;
 pub mod rng;
@@ -105,7 +106,10 @@ pub use sdf::{
     SdfGrid, SdfOptions, Weighing,
 };
 pub use shortcut::ShortcutOptions;
-pub use spheres::{LinkQualification, Qualification, SphereOptions};
+pub use spheres::{
+    IgnoreReason, IgnoredPair, LinkQualification, PairMeshes, Qualification, QualifyOptions,
+    SphereOptions,
+};
 pub use surface::{Grasp, Surface, SurfaceGraspOptions, grasps_on};
 pub use task::{
     CandidateStop, HandGrasps, Hold, Pick, PickBody, Place, Pull, Release, ShapeGraspOptions,

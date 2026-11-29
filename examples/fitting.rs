@@ -11,7 +11,7 @@ use std::time::Instant;
 use anyhow::Result;
 use rayon::ThreadPoolBuilder;
 
-use batchplan::{Robot, RobotOptions, SphereOptions};
+use batchplan::{QualifyOptions, Robot, RobotOptions, SphereOptions};
 
 fn hash(robot: &Robot) -> Result<u64> {
     let mut value = 0xcbf29ce484222325u64;
@@ -82,7 +82,7 @@ fn main() -> Result<()> {
                 let expected = hash(&reference)?;
                 let count: usize = reference.collision_model().spheres.values().map(Vec::len).sum();
                 anyhow::ensure!(count <= budget, "the fit exceeded its budget");
-                let qualification = reference.qualify()?;
+                let qualification = reference.qualify(&QualifyOptions::default())?;
                 let overhang = qualification
                     .links
                     .iter()

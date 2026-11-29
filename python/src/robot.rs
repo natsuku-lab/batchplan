@@ -560,6 +560,15 @@ impl Qualification {
         PyTuple::new(py, &self.0.massless)
     }
 
+    /// Every pair of links the collision model never checks against each other, as
+    /// `CollisionModel.ignored_pairs` orders them, each an `IgnoredPair` that says why: a contact
+    /// between them goes unseen.
+    #[getter]
+    fn ignored<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let pairs = self.0.ignored.iter().cloned().map(IgnoredPair);
+        PyTuple::new(py, pairs)
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "Qualification({} links, tips={:?}, finger_directions={:?})",
@@ -567,6 +576,118 @@ impl Qualification {
             self.0.tips,
             self.0.finger_directions
         )
+    }
+}
+
+/// A pair of links never checked against each other (`Qualification.ignored`).
+#[pyclass(module = "batchplan", frozen)]
+pub(crate) struct IgnoredPair(batchplan::IgnoredPair);
+
+#[pymethods]
+impl IgnoredPair {
+    /// The two links' names, sorted.
+    #[getter]
+    fn links(&self) -> (String, String) {
+        let [a, b] = self.0.links.clone();
+        (a, b)
+    }
+
+    /// Why the pair is never checked, an `IgnoreReason`.
+    #[getter]
+    fn reason(&self) -> IgnoreReason {
+        IgnoreReason::new(&self.0.reason)
+    }
+
+    /// What its meshes can do within the joint limits, a `PairMeshes`, where
+    /// `qualify(pair_meshes=True)` asked and the fit ignored the pair on its spheres or samples;
+    /// else `None`.
+    #[getter]
+    fn meshes(&self) -> Option<PairMeshes> {
+        self.0.meshes.as_ref().map(PairMeshes::new)
+    }
+
+    fn __repr__(&self) -> String {
+        let batchplan::IgnoredPair {
+            links,
+            reason,
+            meshes,
+            ..
+        } = &self.0;
+        format!("IgnoredPair(links={links:?}, reason={reason:?}, meshes={meshes:?})")
+    }
+}
+
+/// Why a pair of links is never checked (`IgnoredPair.reason`).
+#[pyclass(module = "batchplan", frozen)]
+pub(crate) enum IgnoreReason {
+    /// A link and its nearest ancestor with geometry.
+    Adjacent(),
+    /// The SRDF (`RobotOptions.srdf`) disables it.
+    Srdf(),
+    /// The description excludes it: an MJCF `<contact><exclude>`.
+    Excluded(),
+    /// The collision model given with the options lists it.
+    Model(),
+    /// An attached object and the link it is attached to, or a link it may touch.
+    Attached(),
+    /// Their spheres overlap at the default configuration.
+    OverlapAtDefault(),
+    /// Their meshes never intersected in `samples` configurations drawn at random
+    /// (`SphereOptions.self_collision_samples`).
+    NeverColliding { samples: usize },
+    /// A reason these bindings don't know yet, as batchplan describes it.
+    Other { description: String },
+}
+
+impl IgnoreReason {
+    fn new(reason: &batchplan::IgnoreReason) -> Self {
+        use batchplan::IgnoreReason as R;
+        match reason {
+            R::Adjacent => Self::Adjacent(),
+            R::Srdf => Self::Srdf(),
+            R::Excluded => Self::Excluded(),
+            R::Model => Self::Model(),
+            R::Attached => Self::Attached(),
+            R::OverlapAtDefault => Self::OverlapAtDefault(),
+            R::NeverColliding { samples } => Self::NeverColliding { samples: *samples },
+            other => Self::Other {
+                description: format!("{other:?}"),
+            },
+        }
+    }
+}
+
+/// What an ignored pair's meshes can do within the joint limits (`IgnoredPair.meshes`).
+#[pyclass(module = "batchplan", frozen)]
+pub(crate) enum PairMeshes {
+    /// They cannot meet at any joint values within the limits, by branch and bound on their
+    /// distance.
+    Apart(),
+    /// They meet, `depth` deep at the deepest found (meters): evidence, not a bound. Depth is how
+    /// far any of one link's surface points, at most 3 mm apart and at most 6,000 a link, lies
+    /// inside the other. The robot's checks can miss their contacts up to this deep.
+    Meet { depth: f64 },
+    /// Neither proven apart nor found meeting; `distance` is the least found (meters).
+    Undecided { distance: f64 },
+    /// An outcome these bindings don't know yet, as batchplan describes it.
+    Other { description: String },
+}
+
+impl PairMeshes {
+    fn new(meshes: &batchplan::PairMeshes) -> Self {
+        use batchplan::PairMeshes as M;
+        match meshes {
+            M::Apart => Self::Apart(),
+            M::Meet { depth } => Self::Meet {
+                depth: field::shortest(*depth),
+            },
+            M::Undecided { distance } => Self::Undecided {
+                distance: field::shortest(*distance),
+            },
+            other => Self::Other {
+                description: format!("{other:?}"),
+            },
+        }
     }
 }
 
@@ -897,12 +1018,17 @@ impl Robot {
     }
 
     /// How well the collision spheres fit the robot's geometry, link by link, how far each hand's
-    /// spheres reach past its IK frame, and which way its fingers point in it: what to check
-    /// before planning with a new robot or a hand-tuned collision model. Measured against the
-    /// geometry the spheres are fitted to, with `RobotOptions.spheres`' seed. It reads the mesh
-    /// files, so it takes about as long as fitting; raises `LoadError` where a mesh cannot be read.
-    fn qualify(&self, py: Python<'_>) -> PyResult<Qualification> {
-        let qualified = py.detach(|| self.0.qualify()).or_raise()?;
+    /// spheres reach past its IK frame, which way its fingers point in it, and the pairs of links
+    /// never checked and why: what to check before planning with a new robot or a hand-tuned
+    /// collision model. Measured against the geometry the spheres are fitted to, with
+    /// `RobotOptions.spheres`' seed. It reads the mesh files, so it takes about as long as
+    /// fitting, and `pair_meshes` (off by default) seconds more: for each pair the fit ignored on
+    /// its spheres or samples, what its meshes can do (`IgnoredPair.meshes`). Raises `LoadError`
+    /// where a mesh cannot be read.
+    #[pyo3(signature = (pair_meshes = false))]
+    fn qualify(&self, py: Python<'_>, pair_meshes: bool) -> PyResult<Qualification> {
+        let o = batchplan::QualifyOptions { pair_meshes };
+        let qualified = py.detach(|| self.0.qualify(&o)).or_raise()?;
         Ok(Qualification(qualified, Cached::default()))
     }
 
