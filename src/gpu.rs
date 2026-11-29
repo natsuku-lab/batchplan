@@ -1882,9 +1882,17 @@ struct RobotBuffers {
 }
 
 impl RobotBuffers {
-    fn new(device: &wgpu::Device, robot: &Robot) -> Self {
+    fn new(device: &wgpu::Device, robot: &Robot) -> Result<Self> {
+        // Where frames are stored, a link's parent and its frame's slot share `GpuLink::parent`, 16
+        // bits each: a field of its own would grow every robot's links from 128 bytes to 144.
+        let links = robot.links.len();
+        if robot.self_link_pairs.len() > UNROLLED_LINK_PAIRS && links >= 0xffff {
+            return Err(Error::Gpu(format!(
+                "a robot of {links} links and more than {UNROLLED_LINK_PAIRS} self-collision link \
+                 pairs: the GPU kernels address at most 65,534 links of such a robot"
+            )));
+        }
         let (slot, _) = stored_links(robot);
-        assert!(robot.links.len() < 0xffff, "robot exceeds 65534 links");
         let gpu_links: Vec<GpuLink> = robot
             .links
             .iter()
@@ -1942,12 +1950,12 @@ impl RobotBuffers {
             })
             .collect();
 
-        Self {
+        Ok(Self {
             links: storage(device, "links", &gpu_links),
             spheres: storage(device, "spheres", &gpu_spheres),
             pairs: storage(device, "pairs", &gpu_pairs),
             limits: storage(device, "limits", &gpu_limits),
-        }
+        })
     }
 }
 
@@ -2252,7 +2260,7 @@ impl GpuBackend {
 
         let built = Arc::default();
         let kernels = kernels_for(&device, &info, &built, robot)?;
-        let buffers = RobotBuffers::new(&device, robot);
+        let buffers = RobotBuffers::new(&device, robot)?;
         let (grids, grid_buffers) = Default::default();
         let lanes = Arc::new(Lanes::new(robot));
         let pool = ThreadPoolBuilder::new()
@@ -2715,7 +2723,7 @@ impl Backend for GpuBackend {
 
     fn with_robot(&self, robot: &Robot) -> Result<Box<dyn Backend>> {
         let kernels = kernels_for(&self.device, &self.info, &self.built, robot)?;
-        let buffers = RobotBuffers::new(&self.device, robot);
+        let buffers = RobotBuffers::new(&self.device, robot)?;
         let lanes = Arc::new(Lanes::new(robot));
         Ok(Box::new(Self {
             robot: robot.clone(),
