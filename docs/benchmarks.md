@@ -185,7 +185,7 @@ No joint of these moves meets its limit, and they take what they took before `fo
 
 - **The constraint costs**, at 5°, 0.02 ms more per problem alone and 3% more length. A batch takes longer because constrained searches take no help from idle threads, and its longest search sets its time.
 - **Optimization** with 4 seeds takes 86–106 ms for the batch and keeps every bound; the optimized lengths are of the shortest valid seed.
-- **Two arms carrying a tray level** over a block 25 cm tall (two Pandas, the right hand pinned in the left hand's frame, the left within 5° of straight down), from below the block's top to 5 places beyond it: 5 of 5 solved, 1.21 ms per problem alone, 1.6 ms in one batch. Optimization shortens the paths by 4% (2.460 to 2.369 rad on average): the shortcuts' projected walks leave it less to take out.
+- **Two arms carrying a tray level** over a block 25 cm tall (two Pandas, the right hand pinned in the left hand's frame, the left within 5° of straight down), from below the block's top to 5 places beyond it: 5 of 5 solved, 1.20 ms per problem alone, 1.6 ms in one batch (the best of six runs, three of them at 64d3208, whose default sphere budget the two Pandas' spheres do not take). Optimization shortens the paths by 4% (2.460 to 2.369 rad on average): the shortcuts' projected walks leave it less to take out.
 
 ## Picking and placing
 
@@ -501,12 +501,13 @@ batched across tasks.
 | 512 tasks | M4 Pro GPU | M4 Pro CPU, 14 threads | Radeon 8060S | Ryzen CPU (32 threads) |
 |---|---|---|---|---|
 | Handovers | 510 of 512 | 510 of 512 | 510 of 512 | 510 of 512 |
-| Time | 0.47 s | 0.48 s | 0.35 s | 0.39 s |
-| Episodes/s | 1,089 | 1,073 | 1,447 | 1,309 |
+| Time | 0.47 s | 0.47 s | 0.35 s | 0.39 s |
+| Episodes/s | 1,089 | 1,087 | 1,457 | 1,309 |
 
-Each figure is the best of three runs per device of the one-unit build on 2026-11-29 at 01d4f77:
-on the Ryzen and its Radeon at a load of 4.7 to 7.0 (with glibc's heap trimming off, three more
-runs were within 1%), on the M4 Pro at 5.5 to 5.9. The 510 episodes contain about 110 minutes of
+Each figure is the best of six runs per device of the one-unit build in two sessions on
+2026-11-29, at 01d4f77 and at 64d3208, whose default sphere budget for two arms these arms (fitted
+once and kept in `spheres.json`) do not take: on the Ryzen and its Radeon at a load of 4.7 to 7.0
+(with glibc's heap trimming off, as many more runs were within 3%), on the M4 Pro at 5.5 to 6.4. The 510 episodes contain about 110 minutes of
 motion at 30 fps, with a 12.6 s median episode (12.7 s on the Ryzen). The two failures occur at
 grasp IK.
 
