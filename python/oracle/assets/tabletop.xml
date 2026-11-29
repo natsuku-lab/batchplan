@@ -1,0 +1,61 @@
+<!-- A table with props on it, for the oracle's picks, places and handovers. Every prop is free
+     and the intruder a mocap body: World.bodies reads them, World.load the table and the floor.
+     Tasks move the props before they start. -->
+<mujoco model="tabletop">
+  <include file="duo.xml"/>
+
+  <visual>
+    <headlight diffuse="0.6 0.6 0.6" ambient="0.3 0.3 0.3" specular="0 0 0"/>
+    <global azimuth="160" elevation="-25"/>
+    <quality shadowsize="2048"/>
+  </visual>
+
+  <default>
+    <default class="prop">
+      <geom density="400" friction="1.0 0.01 0.001" condim="4" solref="0.005 1"/>
+    </default>
+  </default>
+
+  <worldbody>
+    <light pos="0.5 0 2.2" dir="0 0 -1" directional="true"/>
+    <camera name="overview" pos="1.65 0 1.55" xyaxes="0 1 0 -0.55 0 0.84"/>
+    <geom name="floor" type="plane" size="3 3 0.05" rgba="0.55 0.58 0.6 1"/>
+    <body name="table">
+      <geom name="table" type="box" pos="0.55 0 0.35" size="0.42 0.62 0.35" rgba="0.62 0.5 0.38 1"/>
+    </body>
+    <!-- Moved by script, as a person's hand or another robot would. It starts out of reach, under
+         the floor. -->
+    <body name="intruder" mocap="true" pos="0.5 0 -0.5">
+      <geom name="intruder" type="sphere" size="0.05" rgba="0.9 0.2 0.2 0.6"/>
+    </body>
+    <body name="box" pos="0.45 0.1 0.725">
+      <freejoint name="box"/>
+      <geom class="prop" type="box" size="0.02 0.03 0.025" rgba="0.85 0.3 0.25 1"/>
+    </body>
+    <body name="can_lying" pos="0.45 -0.15 0.725" euler="90 0 0">
+      <freejoint name="can_lying"/>
+      <geom class="prop" type="cylinder" size="0.025 0.05" rgba="0.25 0.5 0.85 1"/>
+    </body>
+    <body name="can_standing" pos="0.58 0 0.75">
+      <freejoint name="can_standing"/>
+      <geom class="prop" type="cylinder" size="0.025 0.05" rgba="0.3 0.7 0.4 1"/>
+    </body>
+    <body name="cube" pos="0.4 0.3 0.72">
+      <freejoint name="cube"/>
+      <geom class="prop" type="box" size="0.02 0.02 0.02" rgba="0.9 0.75 0.2 1"/>
+    </body>
+    <!-- A bin 12.4 cm square inside, its walls 6.8 cm high, and a cube in it. -->
+    <body name="bin" pos="0.5 -0.32 0.7">
+      <freejoint name="bin"/>
+      <geom class="prop" density="2000" rgba="0.5 0.5 0.55 1" type="box" pos="0 0 0.004" size="0.07 0.07 0.004"/>
+      <geom class="prop" density="2000" rgba="0.5 0.5 0.55 1" type="box" pos="0.066 0 0.038" size="0.004 0.07 0.03"/>
+      <geom class="prop" density="2000" rgba="0.5 0.5 0.55 1" type="box" pos="-0.066 0 0.038" size="0.004 0.07 0.03"/>
+      <geom class="prop" density="2000" rgba="0.5 0.5 0.55 1" type="box" pos="0 0.066 0.038" size="0.062 0.004 0.03"/>
+      <geom class="prop" density="2000" rgba="0.5 0.5 0.55 1" type="box" pos="0 -0.066 0.038" size="0.062 0.004 0.03"/>
+    </body>
+    <body name="bin_cube" pos="0.5 -0.32 0.728">
+      <freejoint name="bin_cube"/>
+      <geom class="prop" type="box" size="0.02 0.02 0.02" rgba="0.6 0.3 0.8 1"/>
+    </body>
+  </worldbody>
+</mujoco>

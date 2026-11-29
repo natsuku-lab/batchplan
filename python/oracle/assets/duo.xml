@@ -1,0 +1,198 @@
+<!-- A two-armed robot written for the oracle: a pedestal, two 7-joint arms (yaw, then pitch and
+     roll in turn), and on each a parallel gripper whose second finger follows the first. Every
+     shape is a primitive. Joint ranges are in degrees. -->
+<mujoco model="duo">
+  <compiler angle="degree" autolimits="true"/>
+  <option timestep="0.002" integrator="implicitfast" cone="elliptic" impratio="10"/>
+
+  <default>
+    <default class="duo">
+      <joint armature="0.05" damping="0.5"/>
+      <geom density="800" rgba="0.82 0.84 0.86 1"/>
+      <default class="link">
+        <geom type="capsule"/>
+      </default>
+      <default class="palm">
+        <geom rgba="0.25 0.25 0.28 1"/>
+      </default>
+      <default class="pad">
+        <geom type="box" rgba="0.2 0.2 0.22 1" friction="1.5 0.02 0.002" condim="4"/>
+      </default>
+      <!-- Each class is a joint's damping and its position servo's gain and force limit. Each
+           arm joint also has a velocity actuator below, fed the trajectory's velocity. -->
+      <default class="shoulder">
+        <joint damping="2"/>
+        <position kp="3000" forcerange="-250 250"/>
+      </default>
+      <default class="elbow">
+        <joint damping="1"/>
+        <position kp="2000" forcerange="-150 150"/>
+      </default>
+      <default class="wrist">
+        <position kp="600" forcerange="-60 60"/>
+      </default>
+      <default class="finger">
+        <joint type="slide" range="0 0.045" damping="5" armature="0.01"/>
+        <position kp="600" ctrlrange="0 0.045" forcerange="-25 25"/>
+      </default>
+    </default>
+  </default>
+
+  <worldbody>
+    <body name="base" childclass="duo">
+      <geom name="pedestal" type="box" pos="-0.06 0 0.35" size="0.13 0.42 0.35"
+        rgba="0.3 0.32 0.36 1"/>
+      <body name="left_link1" pos="0 0.28 0.70" gravcomp="1">
+        <joint name="left_j1" class="shoulder" axis="0 0 1" range="-170 170"/>
+        <geom class="link" type="cylinder" fromto="0 0 0 0 0 0.10" size="0.06"/>
+        <body name="left_link2" pos="0 0 0.15" gravcomp="1">
+          <joint name="left_j2" class="shoulder" axis="0 1 0" range="-115 115"/>
+          <geom class="link" type="cylinder" fromto="0 -0.06 0 0 0.06 0" size="0.055"/>
+          <geom class="link" fromto="0 0 0.03 0 0 0.10" size="0.045"/>
+          <body name="left_link3" pos="0 0 0.15" gravcomp="1">
+            <joint name="left_j3" class="shoulder" axis="0 0 1" range="-170 170"/>
+            <geom class="link" fromto="0 0 0 0 0 0.09" size="0.045"/>
+            <body name="left_link4" pos="0 0 0.15" gravcomp="1">
+              <joint name="left_j4" class="elbow" axis="0 1 0" range="-125 125"/>
+              <geom class="link" type="cylinder" fromto="0 -0.05 0 0 0.05 0" size="0.05"/>
+              <geom class="link" fromto="0 0 0.03 0 0 0.09" size="0.04"/>
+              <body name="left_link5" pos="0 0 0.14" gravcomp="1">
+                <joint name="left_j5" class="wrist" axis="0 0 1" range="-170 170"/>
+                <geom class="link" fromto="0 0 0 0 0 0.08" size="0.04"/>
+                <body name="left_link6" pos="0 0 0.14" gravcomp="1">
+                  <joint name="left_j6" class="wrist" axis="0 1 0" range="-120 120"/>
+                  <geom class="link" type="cylinder" fromto="0 -0.045 0 0 0.045 0" size="0.045"/>
+                  <body name="left_link7" pos="0 0 0.065" gravcomp="1">
+                    <joint name="left_j7" class="wrist" axis="0 0 1" range="-175 175"/>
+                    <geom class="link" type="cylinder" fromto="0 0 0 0 0 0.025" size="0.04"/>
+                    <body name="left_hand" pos="0 0 0.025" gravcomp="1">
+                      <geom class="palm" type="box" pos="0 0 0.02" size="0.025 0.06 0.02"/>
+                      <!-- The tool frame between the pads, 2 cm short of the fingertips. Its x axis
+                           runs along the fingers and its y axis along the closing direction. -->
+                      <site name="left_tcp" pos="0 0 0.08" euler="0 -90 0" size="0.005"/>
+                      <body name="left_finger_a" pos="0 0 0.04" gravcomp="1">
+                        <joint name="left_finger" class="finger" axis="0 1 0"/>
+                        <geom class="pad" pos="0 0.006 0.03" size="0.01 0.006 0.03"/>
+                      </body>
+                      <body name="left_finger_b" pos="0 0 0.04" gravcomp="1">
+                        <joint name="left_finger_mimic" class="finger" axis="0 -1 0"/>
+                        <geom class="pad" pos="0 -0.006 0.03" size="0.01 0.006 0.03"/>
+                      </body>
+                    </body>
+                  </body>
+                </body>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+      <body name="right_link1" pos="0 -0.28 0.70" gravcomp="1">
+        <joint name="right_j1" class="shoulder" axis="0 0 1" range="-170 170"/>
+        <geom class="link" type="cylinder" fromto="0 0 0 0 0 0.10" size="0.06"/>
+        <body name="right_link2" pos="0 0 0.15" gravcomp="1">
+          <joint name="right_j2" class="shoulder" axis="0 1 0" range="-115 115"/>
+          <geom class="link" type="cylinder" fromto="0 -0.06 0 0 0.06 0" size="0.055"/>
+          <geom class="link" fromto="0 0 0.03 0 0 0.10" size="0.045"/>
+          <body name="right_link3" pos="0 0 0.15" gravcomp="1">
+            <joint name="right_j3" class="shoulder" axis="0 0 1" range="-170 170"/>
+            <geom class="link" fromto="0 0 0 0 0 0.09" size="0.045"/>
+            <body name="right_link4" pos="0 0 0.15" gravcomp="1">
+              <joint name="right_j4" class="elbow" axis="0 1 0" range="-125 125"/>
+              <geom class="link" type="cylinder" fromto="0 -0.05 0 0 0.05 0" size="0.05"/>
+              <geom class="link" fromto="0 0 0.03 0 0 0.09" size="0.04"/>
+              <body name="right_link5" pos="0 0 0.14" gravcomp="1">
+                <joint name="right_j5" class="wrist" axis="0 0 1" range="-170 170"/>
+                <geom class="link" fromto="0 0 0 0 0 0.08" size="0.04"/>
+                <body name="right_link6" pos="0 0 0.14" gravcomp="1">
+                  <joint name="right_j6" class="wrist" axis="0 1 0" range="-120 120"/>
+                  <geom class="link" type="cylinder" fromto="0 -0.045 0 0 0.045 0" size="0.045"/>
+                  <body name="right_link7" pos="0 0 0.065" gravcomp="1">
+                    <joint name="right_j7" class="wrist" axis="0 0 1" range="-175 175"/>
+                    <geom class="link" type="cylinder" fromto="0 0 0 0 0 0.025" size="0.04"/>
+                    <body name="right_hand" pos="0 0 0.025" gravcomp="1">
+                      <geom class="palm" type="box" pos="0 0 0.02" size="0.025 0.06 0.02"/>
+                      <!-- The tool frame between the pads, 2 cm short of the fingertips. Its x axis
+                           runs along the fingers and its y axis along the closing direction. -->
+                      <site name="right_tcp" pos="0 0 0.08" euler="0 -90 0" size="0.005"/>
+                      <body name="right_finger_a" pos="0 0 0.04" gravcomp="1">
+                        <joint name="right_finger" class="finger" axis="0 1 0"/>
+                        <geom class="pad" pos="0 0.006 0.03" size="0.01 0.006 0.03"/>
+                      </body>
+                      <body name="right_finger_b" pos="0 0 0.04" gravcomp="1">
+                        <joint name="right_finger_mimic" class="finger" axis="0 -1 0"/>
+                        <geom class="pad" pos="0 -0.006 0.03" size="0.01 0.006 0.03"/>
+                      </body>
+                    </body>
+                  </body>
+                </body>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+
+  <!-- Links one apart along each arm never collide. -->
+  <contact>
+    <exclude body1="base" body2="left_link2"/>
+    <exclude body1="left_link1" body2="left_link3"/>
+    <exclude body1="left_link2" body2="left_link4"/>
+    <exclude body1="left_link3" body2="left_link5"/>
+    <exclude body1="left_link4" body2="left_link6"/>
+    <exclude body1="left_link5" body2="left_link7"/>
+    <exclude body1="left_link6" body2="left_hand"/>
+    <exclude body1="left_link7" body2="left_finger_a"/>
+    <exclude body1="left_link7" body2="left_finger_b"/>
+    <exclude body1="left_finger_a" body2="left_finger_b"/>
+    <exclude body1="base" body2="right_link2"/>
+    <exclude body1="right_link1" body2="right_link3"/>
+    <exclude body1="right_link2" body2="right_link4"/>
+    <exclude body1="right_link3" body2="right_link5"/>
+    <exclude body1="right_link4" body2="right_link6"/>
+    <exclude body1="right_link5" body2="right_link7"/>
+    <exclude body1="right_link6" body2="right_hand"/>
+    <exclude body1="right_link7" body2="right_finger_a"/>
+    <exclude body1="right_link7" body2="right_finger_b"/>
+    <exclude body1="right_finger_a" body2="right_finger_b"/>
+  </contact>
+
+  <!-- The second finger of each hand follows the first. -->
+  <equality>
+    <joint joint1="left_finger_mimic" joint2="left_finger" polycoef="0 1 0 0 0"/>
+    <joint joint1="right_finger_mimic" joint2="right_finger" polycoef="0 1 0 0 0"/>
+  </equality>
+
+  <actuator>
+    <position name="left_j1" class="shoulder" joint="left_j1"/>
+    <position name="left_j2" class="shoulder" joint="left_j2"/>
+    <position name="left_j3" class="shoulder" joint="left_j3"/>
+    <position name="left_j4" class="elbow" joint="left_j4"/>
+    <position name="left_j5" class="wrist" joint="left_j5"/>
+    <position name="left_j6" class="wrist" joint="left_j6"/>
+    <position name="left_j7" class="wrist" joint="left_j7"/>
+    <position name="left_finger" class="finger" joint="left_finger"/>
+    <position name="right_j1" class="shoulder" joint="right_j1"/>
+    <position name="right_j2" class="shoulder" joint="right_j2"/>
+    <position name="right_j3" class="shoulder" joint="right_j3"/>
+    <position name="right_j4" class="elbow" joint="right_j4"/>
+    <position name="right_j5" class="wrist" joint="right_j5"/>
+    <position name="right_j6" class="wrist" joint="right_j6"/>
+    <position name="right_j7" class="wrist" joint="right_j7"/>
+    <position name="right_finger" class="finger" joint="right_finger"/>
+    <velocity name="left_j1_velocity" joint="left_j1" kv="120" forcerange="-150 150"/>
+    <velocity name="left_j2_velocity" joint="left_j2" kv="120" forcerange="-150 150"/>
+    <velocity name="left_j3_velocity" joint="left_j3" kv="120" forcerange="-150 150"/>
+    <velocity name="left_j4_velocity" joint="left_j4" kv="60" forcerange="-80 80"/>
+    <velocity name="left_j5_velocity" joint="left_j5" kv="12" forcerange="-30 30"/>
+    <velocity name="left_j6_velocity" joint="left_j6" kv="12" forcerange="-30 30"/>
+    <velocity name="left_j7_velocity" joint="left_j7" kv="12" forcerange="-30 30"/>
+    <velocity name="right_j1_velocity" joint="right_j1" kv="120" forcerange="-150 150"/>
+    <velocity name="right_j2_velocity" joint="right_j2" kv="120" forcerange="-150 150"/>
+    <velocity name="right_j3_velocity" joint="right_j3" kv="120" forcerange="-150 150"/>
+    <velocity name="right_j4_velocity" joint="right_j4" kv="60" forcerange="-80 80"/>
+    <velocity name="right_j5_velocity" joint="right_j5" kv="12" forcerange="-30 30"/>
+    <velocity name="right_j6_velocity" joint="right_j6" kv="12" forcerange="-30 30"/>
+    <velocity name="right_j7_velocity" joint="right_j7" kv="12" forcerange="-30 30"/>
+  </actuator>
+</mujoco>
