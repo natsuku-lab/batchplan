@@ -773,11 +773,19 @@ pub struct ServoOptions {
     pub slow_within: f32,
     /// See `slow_within`.
     pub halt_within: f32,
-    /// Damping of the least-squares solve near singularities: 0.05. Along a direction the arm
-    /// moves the hand in weakly, with singular value `s`, the solve gives the hand `s² / (s² +
-    /// damping²)` of the motion asked, so more damping reads steps near a singular pose as
-    /// [`ServoStatus::Stalled`] sooner, with the hand still creeping on. Little or none makes the
-    /// solve, and with it the status, erratic near a singular pose.
+    /// The least damping of the least-squares solve: 0.05. Along a direction the arm moves the
+    /// hand in weakly, with singular value `s`, the solve gives the hand `s² / (s² + damping²)` of
+    /// the motion asked, so more damping reads steps near a singular pose as
+    /// [`ServoStatus::Stalled`] sooner, with the hand still creeping on. The hand's weakest
+    /// direction is damped by more where the joints could not follow what this much asks along
+    /// it: by the least that keeps the speed asked of them within their velocity limits, and its
+    /// change within their acceleration and jerk limits, on the way into the singular pose. So
+    /// with a fifth of this a step away from singular poses is nearly the undamped one, and the
+    /// arms tried (two Pandas, a UR5e, chains with a slide and with a mimic follower) still come
+    /// to rest at full stretch toward a target out of reach, stalled once; crossing a singular
+    /// pose the hand can pass its speed caps for some steps, by up to 1.3 times. With none at all
+    /// the solve is singular at a singular pose: the status changes back and forth there, hundreds
+    /// of times on some reaches, and the hand passes its caps by up to 2.4 times.
     pub damping: f32,
 }
 
@@ -862,13 +870,6 @@ const AT_REST: f32 = 1e-3;
 /// joints turning back and a reach to near full stretch, which keeps more than a quarter.
 const STUCK: f32 = 1e-2;
 
-/// The least conditioning of the solve's factor ([`Reach::velocity`]) at which [`share`] takes the
-/// share from the solve's task-space identity: its rounding, about `f32::EPSILON` over the
-/// conditioning, stays under a hundredth of [`STUCK`]. On the Panda the two differ by 4.7e-4 at
-/// most above this, by up to 0.011 below it, and without bound where a pivot was floored. Below,
-/// the Jacobian's product.
-const TRUSTED: f32 = 100.0 * f32::EPSILON / STUCK;
-
 /// One servo step from `state` toward the hand at `target`, in world `world` of `worlds`: the
 /// joint state that best follows the hand velocity the pose's error asks for, within the joints'
 /// velocity, acceleration and jerk limits. It is slowed where braking from that state would bring
@@ -951,8 +952,8 @@ pub fn servo(
     ];
     // The state it commands at full speed and the one braking now, each checked along its braking
     // path, with the state it starts in, in one batch.
-    let (qdot, full, share) = full_speed(robot, state, twist, at_target, o);
-    let brake = command(robot, state, &vec![0.0; n], o.dt, None);
+    let (full, share) = full_speed(robot, state, twist, at_target, o);
+    let brake = command(robot, state, &vec![0.0; n], o.dt);
     let mut configs = q.clone();
     for s in [&full, &brake] {
         configs.extend(braking_path(robot, s, o.dt));
@@ -980,8 +981,7 @@ pub fn servo(
     } else if ahead < now && ahead < o.slow_within {
         // As fast as an even deceleration to rest at the halt clearance allows, so it gets there.
         let scale = ((ahead - o.halt_within) / (o.slow_within - o.halt_within)).sqrt();
-        let slowed: Vec<f32> = qdot.iter().map(|v| v * scale).collect();
-        let out = command(robot, state, &slowed, o.dt, None);
+        let (out, _) = full_speed(robot, state, twist.map(|t| t * scale), at_target, o);
         (out, ServoStatus::Slowing { clearance: ahead })
     } else {
         (full, ServoStatus::Normal)
@@ -1017,10 +1017,10 @@ pub fn servo(
     })
 }
 
-/// The joint velocities that move the hand at `twist` from `state`, none at the target, the state
-/// at full speed [`command`] gives for them, and the [`share`] of `twist` the joints it leaves free
-/// give the hand (`None` at the target). Out of line, so the solve's buffers take no room in
-/// [`servo`]'s frame.
+/// The state at full speed toward `twist` from `state`: the one [`command`] gives for the joint
+/// velocities that best move the hand at `twist` within what each joint may be asked
+/// ([`in_place_of`]), none at the target; and the [`share`] of `twist` they give the hand (`None`
+/// at the target). Out of line, so the solve's buffers take no room in [`servo`]'s frame.
 #[inline(never)]
 fn full_speed(
     robot: &Robot,
@@ -1028,58 +1028,94 @@ fn full_speed(
     twist: [f32; 6],
     at_target: bool,
     o: &ServoOptions,
-) -> (Vec<f32>, JointState, Option<f32>) {
+) -> (JointState, Option<f32>) {
+    let mut qdot = vec![0.0; robot.dof()];
     if at_target {
-        let qdot = vec![0.0; robot.dof()];
-        let full = command(robot, state, &qdot, o.dt, None);
-        return (qdot, full, None);
+        return (command(robot, state, &qdot, o.dt), None);
     }
     let mut reach = Reach::new(robot);
-    let (qdot, solved, conditioning) =
-        reach.velocity(robot, o.hand, &state.position, twist, o.damping);
-    let qdot = qdot.to_vec();
-    let mut lost = [0.0; 6];
-    let full = command(
-        robot,
-        state,
-        &qdot,
-        o.dt,
-        Some((reach.jacobian(), &mut lost)),
-    );
-    let share = if conditioning >= TRUSTED {
-        share(&solved, &lost, &twist, o.damping)
-    } else {
-        share_of_product(reach.jacobian(), &qdot, &lost, &twist)
-    };
-    (qdot, full, share)
-}
-
-/// The share of the hand's `twist` asked of a step that the solve's joint velocities give it along
-/// that twist, less `lost`, the twist of the joints held at the ends of their ranges: what they
-/// give, less `lost`, dotted with `twist`, over `twist` dotted with itself, linear and angular
-/// parts unweighted as the solve weighs them. What they give is `twist - damping^2 solved`, with
-/// `solved` the solve's task-space solution ([`Reach::velocity`]). `None` for a step asked no
-/// motion.
-fn share(solved: &[f32; 6], lost: &[f32; 6], twist: &[f32; 6], damping: f32) -> Option<f32> {
-    let dot = |a: &[f32; 6]| a.iter().zip(twist).map(|(a, b)| a * b).sum::<f32>();
-    let asked = dot(twist);
-    if asked == 0.0 {
-        return None;
+    let bound = |j: usize, wanted: f32| in_place_of(robot, state, j, wanted, o.dt);
+    let q = &state.position;
+    reach.velocity(robot, o.hand, q, twist, o.damping, bound, &mut qdot);
+    // The solve weighs the twist's linear and angular parts as one, and near a weak direction
+    // gives more of one for less of the other: the joints not held are slowed as one where
+    // the hand would pass either cap.
+    let n = robot.dof();
+    let held = reach.held();
+    let mut given = [0.0f32; 6];
+    for (r, given) in given.iter_mut().enumerate() {
+        let row = &reach.jacobian()[r * n..(r + 1) * n];
+        for j in 0..n {
+            *given += row[j] * if held[j].is_nan() { qdot[j] } else { held[j] };
+        }
     }
-    Some(1.0 - (damping * damping * dot(solved) + dot(lost)) / asked)
+    let linear = Vec3::new(given[0], given[1], given[2]).length();
+    let angular = Vec3::new(given[3], given[4], given[5]).length();
+    let within = (o.linear / linear).min(o.angular / angular);
+    if within < 1.0 {
+        for j in (0..n).filter(|&j| held[j].is_nan()) {
+            qdot[j] *= within;
+        }
+    }
+    // A held joint is asked what got it held, which `track` clips or brakes as the solve took
+    // it to.
+    let full = track(robot, state, &qdot, o.dt);
+    // What each joint gives the hand: what it is asked, within its velocity limit, but for a
+    // joint braked for an end of its range that no longer turns the way asked and would be
+    // braked again on a step from the state commanded: that one, what its braking leaves it. A
+    // joint still turning toward its end while it brakes is not held there yet, nor is one
+    // brought to rest a hair short of its end that the next step lets creep on.
+    for (j, &held) in reach.held().iter().enumerate() {
+        let vmax = robot.max_velocity()[j];
+        let stopped = !held.is_nan()
+            && braked_for_end(robot, state, j, qdot[j], o.dt).is_some()
+            && full.velocity[j] * qdot[j] <= 0.0
+            && braked_for_end(robot, &full, j, qdot[j], o.dt).is_some();
+        qdot[j] = if stopped {
+            held
+        } else {
+            qdot[j].clamp(-vmax, vmax)
+        };
+    }
+    (full, share(reach.jacobian(), &qdot, &twist))
 }
 
-/// [`share`] from the Jacobian's product with the solve's joint velocities, `jacobian` (6 rows of
-/// one column per joint) times `qdot`, for a solve whose task-space identity rounds too far to
-/// trust ([`TRUSTED`]). Out of line, as only solves with little or no damping near a singular pose
-/// ask it.
-#[inline(never)]
-fn share_of_product(
-    jacobian: &[f32],
-    qdot: &[f32],
-    lost: &[f32; 6],
-    twist: &[f32; 6],
+/// The velocity joint `j` will have a period on in place of `wanted`, where [`command`] would not
+/// take it there from `state`: its velocity limit, or what braking for an end of its range
+/// leaves it ([`braked_for_end`]). `None` for a velocity `command` follows as asked.
+fn in_place_of(robot: &Robot, state: &JointState, j: usize, wanted: f32, dt: f32) -> Option<f32> {
+    let vmax = robot.max_velocity()[j];
+    let within = wanted.clamp(-vmax, vmax);
+    braked_for_end(robot, state, j, wanted, dt).or_else(|| (within != wanted).then_some(within))
+}
+
+/// The velocity joint `j` will have a period on from `state` where, asked `wanted`, [`command`]
+/// would brake it for the end of its range it is asked toward: what braking leaves it.
+fn braked_for_end(
+    robot: &Robot,
+    state: &JointState,
+    j: usize,
+    wanted: f32,
+    dt: f32,
 ) -> Option<f32> {
+    let (vmax, amax, jmax) = (
+        robot.max_velocity()[j],
+        robot.max_acceleration()[j],
+        robot.max_jerk()[j],
+    );
+    let from = (state.position[j], state.velocity[j], state.acceleration[j]);
+    let (lo, hi) = robot.bounds(j);
+    let (p, v, a) = joint_step(from, wanted.clamp(-vmax, vmax), amax, jmax, dt);
+    let rest = p + v.signum() * braking_distance(v, a, amax, jmax, dt);
+    let toward = (rest > hi && wanted > 0.0) || (rest < lo && wanted < 0.0);
+    toward.then(|| joint_step(from, 0.0, amax, jmax, dt).1)
+}
+
+/// The share of the hand's `twist` asked of a step that the joint velocities `qdot` give it along
+/// that twist: `jacobian` (6 rows of one column per joint) times `qdot`, dotted with `twist`, over
+/// `twist` dotted with itself, linear and angular parts unweighted as the solve weighs them.
+/// `None` for a step asked no motion.
+fn share(jacobian: &[f32], qdot: &[f32], twist: &[f32; 6]) -> Option<f32> {
     let n = qdot.len();
     let asked: f32 = twist.iter().map(|t| t * t).sum();
     if asked == 0.0 {
@@ -1089,7 +1125,7 @@ fn share_of_product(
     for r in 0..6 {
         let row = &jacobian[r * n..(r + 1) * n];
         let given: f32 = row.iter().zip(qdot).map(|(a, b)| a * b).sum();
-        along += (given - lost[r]) * twist[r];
+        along += given * twist[r];
     }
     Some(along / asked)
 }
@@ -1127,19 +1163,7 @@ fn slowed_for(
 /// The state one period `dt` on from `state` that tracks the joint velocities `qdot`: within the
 /// velocity, acceleration and jerk limits, reaching each velocity without overshooting it, and
 /// braking a joint instead where braking any later would carry it past the end of its range.
-/// Given `lost`, a Jacobian (6 rows of one column per joint) and a twist, it adds to the twist
-/// what each joint it so brakes for the end `qdot` asks it toward, no longer moves the way `qdot`
-/// asks, and would brake too on a step from the state it commands, would have given the hand at
-/// its velocity in `qdot`. A joint still turning toward its end while it brakes is not held yet,
-/// nor is one brought to rest a hair short of its end that the next step lets creep on.
-fn command(
-    robot: &Robot,
-    state: &JointState,
-    qdot: &[f32],
-    dt: f32,
-    mut lost: Option<(&[f32], &mut [f32; 6])>,
-) -> JointState {
-    let n = robot.dof();
+fn command(robot: &Robot, state: &JointState, qdot: &[f32], dt: f32) -> JointState {
     let (vmax, amax, jmax) = (
         robot.max_velocity(),
         robot.max_acceleration(),
@@ -1152,44 +1176,93 @@ fn command(
         let (lo, hi) = robot.bounds(j);
         let (mut p, mut v, mut a) = step(qdot[j].clamp(-vmax[j], vmax[j]));
         let rest = p + v.signum() * braking_distance(v, a, amax[j], jmax[j], dt);
-        let braked = !(lo..=hi).contains(&rest);
-        if braked {
+        if !(lo..=hi).contains(&rest) {
             (p, v, a) = step(0.0);
         }
         out.position[j] = p.clamp(lo, hi);
         out.velocity[j] = if p < lo || p > hi { 0.0 } else { v };
         out.acceleration[j] = a;
-        // The end it brakes for lies the way it is asked, not behind a joint turned back.
-        let toward = (rest > hi && qdot[j] > 0.0) || (rest < lo && qdot[j] < 0.0);
-        if braked
-            && toward
-            && out.velocity[j] * qdot[j] <= 0.0
-            && let Some((jacobian, twist)) = lost.as_mut()
-            && brakes_again(robot, &out, j, qdot[j], dt)
-        {
-            for r in 0..6 {
-                twist[r] += jacobian[r * n + j] * qdot[j];
-            }
-        }
     }
     out
 }
 
-/// Whether a step from joint `j`'s commanded state in `out` toward the velocity `wanted` would be
-/// braked for the end of its range, as [`command`] brakes one: no creeping on from where it is.
-/// Out of line, as only joints braked at their ends ask it.
-#[inline(never)]
-fn brakes_again(robot: &Robot, out: &JointState, j: usize, wanted: f32, dt: f32) -> bool {
+/// [`command`] for joint velocities solved together: the joints move toward `qdot` as one, so the
+/// hand's motion turns toward the one asked along a straight line and not by each joint's own
+/// pace. Each joint's change of velocity is the same share of what it is asked, the least any
+/// joint's limits allow (its acceleration limit, and reaching its velocity without overshooting
+/// it); the accelerations that gives are approached by one share too, the least any joint's jerk
+/// limit allows. A joint never accelerates toward its velocity harder than it would alone, and
+/// one `command` would brake for an end of its range is braked as there, apart from the rest.
+fn track(robot: &Robot, state: &JointState, qdot: &[f32], dt: f32) -> JointState {
+    let n = robot.dof();
     let (vmax, amax, jmax) = (
-        robot.max_velocity()[j],
-        robot.max_acceleration()[j],
-        robot.max_jerk()[j],
+        robot.max_velocity(),
+        robot.max_acceleration(),
+        robot.max_jerk(),
     );
-    let from = (out.position[j], out.velocity[j], out.acceleration[j]);
-    let (p, v, a) = joint_step(from, wanted.clamp(-vmax, vmax), amax, jmax, dt);
-    let rest = p + v.signum() * braking_distance(v, a, amax, jmax, dt);
-    let (lo, hi) = robot.bounds(j);
-    !(lo..=hi).contains(&rest)
+    let from = |j: usize| (state.position[j], state.velocity[j], state.acceleration[j]);
+    let asked = |j: usize| qdot[j].clamp(-vmax[j], vmax[j]);
+    let rests_past = |j: usize, (p, v, a): (f32, f32, f32)| {
+        let (lo, hi) = robot.bounds(j);
+        let rest = p + v.signum() * braking_distance(v, a, amax[j], jmax[j], dt);
+        !(lo..=hi).contains(&rest)
+    };
+    let braked = |j: usize| rests_past(j, joint_step(from(j), asked(j), amax[j], jmax[j], dt));
+    // The share of its change of velocity every joint makes this period.
+    let mut share = 1.0f32;
+    for j in (0..n).filter(|&j| !braked(j)) {
+        let change = asked(j) - state.velocity[j];
+        if change != 0.0 {
+            // As `alone` paces it, written so a change too small for an `f32` there is whole.
+            let settle =
+                2.0 * dt / ((dt * dt / 4.0 + 2.0 * change.abs() / jmax[j]).sqrt() + dt / 2.0);
+            share = share.min(settle).min(amax[j] * dt / change.abs());
+        }
+    }
+    // And the share of the way to those accelerations.
+    let toward = |j: usize| share * (asked(j) - state.velocity[j]) / dt;
+    let mut reach = 1.0f32;
+    for j in (0..n).filter(|&j| !braked(j)) {
+        let change = (toward(j) - state.acceleration[j]).abs();
+        if change > jmax[j] * dt {
+            reach = reach.min(jmax[j] * dt / change);
+        }
+    }
+    let mut out = JointState::new(n);
+    for j in 0..n {
+        let (p0, v0, a0) = from(j);
+        let mut next = joint_step(from(j), 0.0, amax[j], jmax[j], dt);
+        if !braked(j) {
+            let change = asked(j) - v0;
+            let own = alone(change, amax[j], jmax[j], dt);
+            let mut a = a0 + reach * (toward(j) - a0);
+            // No harder toward its velocity than alone: an acceleration it could not shed in time.
+            a = if change >= 0.0 {
+                a.min(own.max(a0 - jmax[j] * dt))
+            } else {
+                a.max(own.min(a0 + jmax[j] * dt))
+            };
+            let v = v0 + a * dt;
+            let together = (p0 + v * dt, v, a);
+            if !rests_past(j, together) {
+                next = together;
+            }
+        }
+        let (lo, hi) = robot.bounds(j);
+        let (p, v, a) = next;
+        out.position[j] = p.clamp(lo, hi);
+        out.velocity[j] = if p < lo || p > hi { 0.0 } else { v };
+        out.acceleration[j] = a;
+    }
+    out
+}
+
+/// The acceleration with which one joint alone makes for a velocity `change` away: reaching it
+/// without overshooting it, since easing an acceleration to zero at the jerk limit gains about
+/// a²/2j + a dt/2 more, and within its acceleration limit.
+fn alone(change: f32, amax: f32, jmax: f32, dt: f32) -> f32 {
+    let settle = jmax * ((dt * dt / 4.0 + 2.0 * change.abs() / jmax).sqrt() - dt / 2.0);
+    (change.signum() * settle.min(change.abs() / dt)).clamp(-amax, amax)
 }
 
 /// One joint's position, velocity and acceleration a period `dt` on from `from`, tracking the
@@ -1203,13 +1276,7 @@ fn joint_step(
     dt: f32,
 ) -> (f32, f32, f32) {
     let (p0, v0, a0) = from;
-    // The acceleration that reaches the wanted velocity without overshooting it: easing it to
-    // zero at the jerk limit gains about a²/2j + a dt/2 more.
-    let dv = wanted - v0;
-    let settle = jmax * ((dt * dt / 4.0 + 2.0 * dv.abs() / jmax).sqrt() - dt / 2.0);
-    let a = (dv.signum() * settle.min(dv.abs() / dt))
-        .clamp(-amax, amax)
-        .clamp(a0 - jmax * dt, a0 + jmax * dt);
+    let a = alone(wanted - v0, amax, jmax, dt).clamp(a0 - jmax * dt, a0 + jmax * dt);
     let v = v0 + a * dt;
     (p0 + v * dt, v, a)
 }
@@ -1249,69 +1316,4 @@ fn braking_distance(v: f32, a: f32, amax: f32, jmax: f32, dt: f32) -> f32 {
         2.0 * (v1 / jmax).sqrt()
     };
     v1 * dt + v1 * push / jmax + v1 * brake / 2.0
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::rng::Rng;
-    use std::collections::HashMap;
-
-    use crate::robot::{CollisionModel, RobotOptions};
-
-    /// The share from the solve's task-space solution is the share of the twist its joint
-    /// velocities give the hand, `J qdot`, to rounding: at random configurations of the Panda, at
-    /// one stretched out where the solve gives the hand almost none, and for random twists.
-    #[test]
-    fn the_share_from_the_solve_is_the_jacobians_product() {
-        let fingers = ["panda_finger_joint1", "panda_finger_joint2"].map(|j| (j.into(), 0.04));
-        let options = RobotOptions {
-            ee_links: vec!["ee_link".into()],
-            lock_joints: HashMap::from(fingers),
-            default_q: Some(vec![0.0, -1.3, 0.0, -2.5, 0.0, 1.5, 0.8]),
-            collision_model: Some(CollisionModel::default()),
-            ..Default::default()
-        };
-        let robot = Robot::load("assets/franka/franka_panda.urdf", &options).expect("the Panda");
-        let n = robot.dof();
-        let mut rng = Rng::new(5);
-        let mut cases: Vec<(Vec<f32>, [f32; 6])> = (0..64)
-            .map(|_| {
-                let q = (0..n).map(|j| rng.range(robot.lower()[j], robot.upper()[j]));
-                (q.collect(), std::array::from_fn(|_| rng.range(-0.3, 0.3)))
-            })
-            .collect();
-        // Stretched out toward +x, as a servo to a target out of reach that way leaves it, and
-        // asked to go on.
-        let mut stretched = robot.default_q().to_vec();
-        (stretched[1], stretched[3], stretched[5]) = (1.07, -0.467, 1.84);
-        cases.push((stretched, [0.1, 0.0, 0.0, 0.0, 0.0, 0.0]));
-        let mut reach = Reach::new(&robot);
-        let mut least = f32::INFINITY;
-        for (q, twist) in &cases {
-            let damping = 0.05;
-            let (qdot, solved, conditioning) = reach.velocity(&robot, 0, q, *twist, damping);
-            assert!(conditioning >= TRUSTED, "at {q:?}: {conditioning}");
-            let qdot = qdot.to_vec();
-            let jacobian = reach.jacobian();
-            let given: [f32; 6] = std::array::from_fn(|r| {
-                let row = &jacobian[r * n..(r + 1) * n];
-                row.iter().zip(&qdot).map(|(a, b)| a * b).sum()
-            });
-            let asked: f32 = twist.iter().map(|t| t * t).sum();
-            let product = given.iter().zip(twist).map(|(g, t)| g * t).sum::<f32>() / asked;
-            let from_solve = share(&solved, &[0.0; 6], twist, damping).expect("a twist");
-            // To rounding: within a hundredth of the share a step stalls below. Along a servo to
-            // a target out of reach the two differ by 1.3e-5 at most.
-            assert!(
-                (product - from_solve).abs() < 1e-4,
-                "at {q:?}: {product} from the product, {from_solve} from the solve"
-            );
-            least = least.min(product);
-        }
-        assert!(
-            least < 0.1,
-            "a configuration where the hand gets little of the twist: {least}"
-        );
-    }
 }

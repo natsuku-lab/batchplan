@@ -1195,13 +1195,23 @@ impl Reach {
         false
     }
 
-    /// Joint velocities that move hand `hand` at `twist` (m/s, then rad/s) from `q`, by damped
-    /// least squares as `reach` steps: `J^T y`, with `y = (J J^T + damping^2 I)^-1 twist` solved in
-    /// the task space, rows unweighted. Returns them, `y`, from which the twist they give the
-    /// hand, `J J^T y`, is `twist - damping^2 y` without a product with `J`, and how far that
-    /// identity holds in `f32`: the factor's least pivot over its largest, zero where a pivot was
-    /// floored, as without damping where `J J^T` is singular. Its rounding is about
-    /// `f32::EPSILON` over this.
+    /// Joint velocities into `out` that move hand `hand` at `twist` (m/s, then rad/s) from `q`, by
+    /// damped least squares as `reach` steps: `J^T y`, with `y = (J J^T + damping^2 I)^-1 twist`
+    /// solved in the task space, rows unweighted. `bound` says, of a joint and the velocity asked
+    /// of it, the velocity it will have instead where it cannot have that one: a joint so bound
+    /// is held at it and the others solved again for what it leaves of the twist
+    /// ([`Reach::hold`]), so the free joints' velocities are the least-squares ones beside the
+    /// held, not those of a solve that took every joint to follow. A held joint's entry of `out`
+    /// stays what was asked of it when it was held, and [`Reach::held`] has what it is held at.
+    /// In each of those solves the weakest direction of the hand's motion, as the joints left
+    /// free give it, is damped by more than `damping` where they could not follow what the solve
+    /// asks along it ([`Reach::ease`]): a joint held at rest solves as one that is not there.
+    /// Where `damping` covers that and `bound` holds no joint, the velocities are the plain
+    /// solve's as it is.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a solve's inputs, its joints' bounds and where it writes"
+    )]
     pub(crate) fn velocity(
         &mut self,
         robot: &Robot,
@@ -1209,7 +1219,9 @@ impl Reach {
         q: &[f32],
         twist: [f32; 6],
         damping: f32,
-    ) -> (&[f32], [f32; 6], f32) {
+        mut bound: impl FnMut(usize, f32) -> Option<f32>,
+        out: &mut [f32],
+    ) {
         let o = IkOptions {
             damping,
             rotation_weight: 1.0,
@@ -1218,18 +1230,25 @@ impl Reach {
         let mut a = [0.0f32; 36];
         robot.fk_into(q, &mut self.fk);
         hand_system(robot, &self.fk, hand, &o, None, &mut self.jac, &mut a);
-        self.dq.fill(0.0);
+        out.fill(0.0);
         let y = chol6_solve(&a, twist);
-        add_jt(&self.jac, &y, &mut self.dq);
-        let pivots = [0, 1, 2, 3, 4, 5].map(|i| a[i * 7] * a[i * 7]);
-        let largest = pivots.iter().copied().fold(0.0, f32::max);
-        let pivot = pivots.iter().copied().fold(f32::INFINITY, f32::min);
-        let conditioning = if pivot <= PIVOT_FLOOR {
-            0.0
-        } else {
-            pivot / largest
-        };
-        (&self.dq, y, conditioning)
+        add_jt(&self.jac, &y, out);
+        // The solve again with its weakest direction damped further, where it must be.
+        self.dq.fill(f32::NAN);
+        if let Some(extra) = self.ease(robot, hand, &a, &twist, damping, &y, out) {
+            let (_, _, y) = among_free(&self.jac, &self.dq, twist, damping, Some(&extra));
+            out.fill(0.0);
+            add_jt(&self.jac, &y, out);
+        }
+        // What each joint is held at: none where it is free.
+        let mut held = false;
+        for (j, at) in self.dq.iter_mut().enumerate() {
+            *at = bound(j, out[j]).unwrap_or(f32::NAN);
+            held |= !at.is_nan();
+        }
+        if held {
+            self.hold(robot, hand, twist, damping, &mut bound, out);
+        }
     }
 
     /// The hand's Jacobian [`Reach::velocity`] last built: 6 rows, the linear velocity's then the
@@ -2210,6 +2229,293 @@ impl Backend for CpuBackend {
     }
 }
 
+/// Rounds of inverse iteration [`Reach::ease`] takes from the solve's answer, which already leans
+/// on the hand's weakest direction, toward that direction. Each leaves of the next weakest
+/// direction's part the ratio of the two's damped squared singular values, so where the weakest
+/// is a quarter of the next or less, as wherever it needs more damping, the answer's lean and
+/// two rounds leave a sixty-fourth of it (`weakest_direction_is_found` holds them to it).
+const WEAKEST_ROUNDS: usize = 2;
+
+/// The peaks of what a joint direction is asked as it closes in on a singular pose, damped by
+/// `d`. With its singular value `s = x d`, its speed is the twist asked of it times
+/// `g = s / (s^2 + d^2)`, which peaks at `1 / (2 d)` (the velocity limit's term), and `s` falls
+/// at that speed times how fast the direction's own motion changes it. Its acceleration is then
+/// `g g'`, which is `x (1 - x^2) / (1 + x^2)^3` over `d^3` and peaks at `ACCELERATION_CLOSING`;
+/// its jerk is that one's derivative times `g`, peaking at `JERK_CLOSING` over `d^5`. Where the
+/// rest of the motion changes `s`, its acceleration is `g'`, at most 1 over `d^2`, and its jerk
+/// `g''`, peaking at `JERK_CROSSING` over `d^3`. `the_peaks_ease_damps_by` recomputes them.
+const ACCELERATION_CLOSING: f32 = 0.2174;
+const JERK_CLOSING: f32 = 0.2097;
+const JERK_CROSSING: f32 = 1.4565;
+
+fn dot6(a: &[f32; 6], b: &[f32; 6]) -> f32 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
+}
+
+/// The unit direction of the hand's motion a solve leans on most, its weakest where that is
+/// weaker than the rest: [`WEAKEST_ROUNDS`] of inverse iteration on the solve's `factor` from its
+/// answer `y`. `None` for an answer of no length, or none that is a number.
+fn weakest(factor: &[f32; 36], y: &[f32; 6]) -> Option<[f32; 6]> {
+    let mut u = *y;
+    for round in 0..=WEAKEST_ROUNDS {
+        let norm = dot6(&u, &u).sqrt();
+        if !(norm > 0.0 && norm.is_finite()) {
+            return None;
+        }
+        u = u.map(|x| x / norm);
+        if round < WEAKEST_ROUNDS {
+            u = chol6_solve(factor, u);
+        }
+    }
+    Some(u)
+}
+
+/// The solve among the joints left free, `held` not a number for them, for what the joints held
+/// at their velocities leave of `twist`: `(J_F J_F^T + damping^2 I + extra) y = twist - J_H held`,
+/// with `extra` that much more along a unit direction ([`Reach::ease`]). Returns the system's
+/// factor, what is left of the twist, and `y`: the free joints' velocities are their columns'
+/// products with it. Summed as `hand_system` sums, so a joint held at rest leaves the system of
+/// the robot without it.
+fn among_free(
+    jac: &[f32],
+    held: &[f32],
+    twist: [f32; 6],
+    damping: f32,
+    extra: Option<&([f32; 6], f32)>,
+) -> ([f32; 36], [f32; 6], [f32; 6]) {
+    let n = held.len();
+    let (mut a, mut rest) = ([0.0f32; 36], twist);
+    for r in 0..6 {
+        let row = &jac[r * n..(r + 1) * n];
+        for c in 0..=r {
+            let other = &jac[c * n..(c + 1) * n];
+            let mut s = 0.0;
+            for j in 0..n {
+                if held[j].is_nan() {
+                    s += row[j] * other[j];
+                }
+            }
+            if r == c {
+                s += damping * damping;
+            }
+            if let Some((u, more)) = extra {
+                s += more * u[r] * u[c];
+            }
+            a[r * 6 + c] = s;
+            a[c * 6 + r] = s;
+        }
+        for j in 0..n {
+            if !held[j].is_nan() {
+                rest[r] -= row[j] * held[j];
+            }
+        }
+    }
+    chol6(&mut a);
+    let y = chol6_solve(&a, rest);
+    (a, rest, y)
+}
+
+impl Reach {
+    /// The weakest direction of the hand's motion as the joints left free give it, and how much
+    /// more it must be damped (added to the square of `damping` along it), where those joints
+    /// could not follow what a solve among them asks along it; `None` where `damping` covers it.
+    /// Near a singular pose that direction's joints are asked the twist along it over its
+    /// singular value, a speed that rises and falls faster than they may accelerate, and
+    /// tracking it within their limits loses the hand's direction. The damping the direction
+    /// needs is the least with which, at any singular value on the way to zero, the speed asked
+    /// of its joints is within their velocity limits and changes within their acceleration and
+    /// jerk limits, as its own motion and the rest of the robot's change the singular value (the
+    /// Jacobian's derivative along each). Given the solve among the free joints (`self.dq` not a
+    /// number for them, and what each other joint is held at): its `factor`, the twist `rest` it
+    /// solved for, its answer `y` and, in `plain`, the free joints' velocities.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the solve's inputs and what it gave"
+    )]
+    fn ease(
+        &self,
+        robot: &Robot,
+        hand: usize,
+        factor: &[f32; 36],
+        rest: &[f32; 6],
+        damping: f32,
+        y: &[f32; 6],
+        plain: &[f32],
+    ) -> Option<([f32; 6], f32)> {
+        let (n, ee) = (robot.dof(), robot.ee_links[hand]);
+        let u = weakest(factor, y)?;
+        let asked = dot6(&u, rest).abs();
+        // Its joint direction among the free joints, `J_F^T u`, whose length is its singular
+        // value: each joint's part in the unit direction, by which its limits bound the motion
+        // along it.
+        let (jac, held) = (&self.jac, &self.dq);
+        let along = |j: usize| {
+            if held[j].is_nan() {
+                (0..6).map(|r| jac[r * n + j] * u[r]).sum::<f32>()
+            } else {
+                0.0
+            }
+        };
+        let sigma = (0..n).map(|j| along(j) * along(j)).sum::<f32>().sqrt();
+        // A direction no free joint moves the hand along asks nothing of them: one whose squared
+        // singular value a factor would floor.
+        if sigma * sigma <= PIVOT_FLOOR || asked == 0.0 {
+            return None;
+        }
+        let (mut velocity, mut acceleration, mut jerk) = (0.0f32, 0.0f32, 0.0f32);
+        let mut own = 0.0;
+        for j in (0..n).filter(|&j| held[j].is_nan()) {
+            let part = along(j) / sigma;
+            own += part * plain[j];
+            velocity = velocity.max(part.abs() / robot.max_velocity[j]);
+            acceleration = acceleration.max(part.abs() / robot.max_acceleration[j]);
+            jerk = jerk.max(part.abs() / robot.max_jerk[j]);
+        }
+        // How fast its singular value changes: per unit of motion along it (`closing`), and under
+        // the rest of the robot's motion (`crossing`). Each is `u . (dJ/dt) v`, the Jacobian's
+        // change summed over pairs of joints: the one nearer the base turns the other's column.
+        let fk = &self.fk;
+        let (mut turned, mut turned_rest) = (Vec3::ZERO, Vec3::ZERO);
+        let (mut closing, mut crossing) = ([Vec3::ZERO; 2], [Vec3::ZERO; 2]);
+        for (i, dof) in robot.chain(ee) {
+            let m = fk.rate(
+                i,
+                &robot.links[i]
+                    .joint
+                    .actuation()
+                    .expect("chain links have moving joints")
+                    .1,
+            );
+            let slide = m * fk.dpoint(i, fk.pos[ee]);
+            let turn = if fk.slides[i] {
+                Vec3::ZERO
+            } else {
+                m * fk.axis[i]
+            };
+            let part = along(dof) / sigma;
+            // A held joint moves as it is held, and has no part in the direction.
+            let moves = if held[dof].is_nan() {
+                plain[dof]
+            } else {
+                held[dof]
+            };
+            let rest = moves - own * part;
+            closing[0] += part * (2.0 * turned + part * turn).cross(slide);
+            closing[1] += part * turned.cross(turn);
+            crossing[0] +=
+                part * (turned_rest + rest * turn).cross(slide) + rest * turned.cross(slide);
+            crossing[1] += part * turned_rest.cross(turn);
+            turned += part * turn;
+            turned_rest += rest * turn;
+        }
+        let (linear, angular) = (Vec3::new(u[0], u[1], u[2]), Vec3::new(u[3], u[4], u[5]));
+        let closing = (linear.dot(closing[0]) + angular.dot(closing[1])).abs();
+        let crossing = (linear.dot(crossing[0]) + angular.dot(crossing[1])).abs();
+        // Each limit's term, as a power of the damping it needs: covered where none exceeds
+        // that power of `damping`.
+        let by_velocity = 0.5 * asked * velocity;
+        let closing_acceleration = ACCELERATION_CLOSING * asked * asked * closing * acceleration;
+        let closing_jerk = JERK_CLOSING * asked * asked * asked * closing * closing * jerk;
+        let crossing_acceleration = asked * crossing * acceleration;
+        let crossing_jerk = JERK_CROSSING * asked * crossing * crossing * jerk;
+        let (d2, d3) = (damping * damping, damping * damping * damping);
+        let covered = by_velocity <= damping
+            && closing_acceleration <= d3
+            && closing_jerk <= d3 * d2
+            && crossing_acceleration <= d2
+            && crossing_jerk <= d3;
+        if covered {
+            return None;
+        }
+        let needs = by_velocity
+            .max(closing_acceleration.cbrt())
+            .max(closing_jerk.powf(0.2))
+            .max(crossing_acceleration.sqrt())
+            .max(crossing_jerk.cbrt());
+        let more = needs * needs - d2;
+        let eases = more > 0.0 && more.is_finite();
+        if !eases {
+            return None;
+        }
+        Some((u, more))
+    }
+
+    /// What [`Reach::velocity`] last held each joint at: not a number for a joint left free.
+    pub(crate) fn held(&self) -> &[f32] {
+        &self.dq
+    }
+
+    /// [`Reach::velocity`]'s least squares within the joints' bounds, by an active set: the joints
+    /// `self.dq` holds a velocity for are held at it (the others' entries are not numbers), and
+    /// the free ones solved for what those leave of `twist`, their weakest direction damped
+    /// further where it must be ([`Reach::ease`], on that solve). Each round then holds the free
+    /// joints the solve asks past their bounds, or, where it asks none, frees the held joint it
+    /// would ask furthest back inside its bounds, until neither is left: in `out` the free
+    /// joints' least-squares velocities beside the held, and for each held joint what was asked
+    /// of it when it was held. Twice as many rounds as joints bound it.
+    fn hold(
+        &mut self,
+        robot: &Robot,
+        hand: usize,
+        twist: [f32; 6],
+        damping: f32,
+        bound: &mut impl FnMut(usize, f32) -> Option<f32>,
+        out: &mut [f32],
+    ) {
+        let n = out.len();
+        let asked = |jac: &[f32], j: usize, y: &[f32; 6]| {
+            (0..6).map(|r| jac[r * n + j] * y[r]).sum::<f32>()
+        };
+        for _ in 0..2 * n {
+            let (factor, rest, mut y) = among_free(&self.jac, &self.dq, twist, damping, None);
+            for j in (0..n).filter(|&j| self.dq[j].is_nan()) {
+                out[j] = asked(&self.jac, j, &y);
+            }
+            if let Some(extra) = self.ease(robot, hand, &factor, &rest, damping, &y, out) {
+                y = among_free(&self.jac, &self.dq, twist, damping, Some(&extra)).2;
+            }
+            let mut more = false;
+            for j in 0..n {
+                if self.dq[j].is_nan() {
+                    out[j] = asked(&self.jac, j, &y);
+                    if let Some(at) = bound(j, out[j]) {
+                        self.dq[j] = at;
+                        more = true;
+                    }
+                }
+            }
+            if more {
+                continue;
+            }
+            // Free, a joint held at a bound is asked what the free ones' solve asks of its
+            // column: back inside its bounds, holding it there is not the least squares.
+            let mut back: Option<(usize, f32)> = None;
+            for j in 0..n {
+                if self.dq[j].is_nan() {
+                    continue;
+                }
+                let free = asked(&self.jac, j, &y);
+                let by = (free - self.dq[j]).abs();
+                if bound(j, free) != Some(self.dq[j]) && back.is_none_or(|(_, most)| by > most) {
+                    back = Some((j, by));
+                }
+            }
+            match back {
+                Some((j, _)) => self.dq[j] = f32::NAN,
+                None => break,
+            }
+        }
+        // Out of rounds: what is still asked past a bound is held there, the rest as solved.
+        for j in 0..n {
+            if self.dq[j].is_nan()
+                && let Some(at) = bound(j, out[j])
+            {
+                self.dq[j] = at;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use glam::{Quat, Vec3};
@@ -2506,5 +2812,75 @@ mod tests {
         );
         assert!(optimizer.finished());
         assert_eq!(split, whole);
+    }
+
+    /// The constants [`Reach::ease`] damps by are the peaks its derivation names.
+    #[test]
+    fn the_peaks_ease_damps_by() {
+        let g = |x: f64| x / (1.0 + x * x);
+        let f = |x: f64| x * (1.0 - x * x) / (1.0 + x * x).powi(3);
+        let (mut acceleration, mut jerk, mut crossing) = (0.0f64, 0.0f64, 0.0f64);
+        for k in 1..200_000 {
+            let x = f64::from(k) * 1e-4;
+            acceleration = acceleration.max(f(x).abs());
+            let df = (f(x + 1e-6) - f(x - 1e-6)) / 2e-6;
+            jerk = jerk.max((df * g(x)).abs());
+            crossing = crossing.max(((g(x + 1e-4) - 2.0 * g(x) + g(x - 1e-4)) / 1e-8).abs());
+        }
+        assert!((acceleration - f64::from(ACCELERATION_CLOSING)).abs() < 1e-4);
+        assert!((jerk - f64::from(JERK_CLOSING)).abs() < 1e-4);
+        assert!((crossing - f64::from(JERK_CROSSING)).abs() < 1e-3);
+    }
+
+    /// From a solve's answer, [`weakest`] leaves of the other directions' part what
+    /// [`WEAKEST_ROUNDS`] says: for systems of known directions whose weakest is a quarter of
+    /// the next or less, a sixty-fourth of their part in the twist, relative to the weakest's.
+    #[test]
+    fn weakest_direction_is_found() {
+        let mut rng = Rng::new(3);
+        let dot = |a: &[f32; 6], b: &[f32; 6]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
+        let mut worst = 0.0f32;
+        for case in 0..200 {
+            // Orthonormal directions by Gram-Schmidt, squares rising by 4 or more from the first.
+            let mut q = [[0.0f32; 6]; 6];
+            for i in 0..6 {
+                let mut v: [f32; 6] = std::array::from_fn(|_| rng.range(-1.0, 1.0));
+                for prev in &q[..i] {
+                    let along = dot(&v, prev);
+                    for r in 0..6 {
+                        v[r] -= along * prev[r];
+                    }
+                }
+                let norm = dot(&v, &v).sqrt();
+                q[i] = v.map(|x| x / norm);
+            }
+            let first = 10f32.powf(rng.range(-4.0, -1.0));
+            let mut squares = [first; 6];
+            for i in 1..6 {
+                squares[i] = squares[i - 1] * rng.range(4.0, 8.0);
+            }
+            let mut a = [0.0f32; 36];
+            for r in 0..6 {
+                for c in 0..6 {
+                    a[r * 6 + c] = (0..6).map(|i| squares[i] * q[i][r] * q[i][c]).sum();
+                }
+            }
+            chol6(&mut a);
+            let twist: [f32; 6] = std::array::from_fn(|_| rng.range(-0.3, 0.3));
+            let u = weakest(&a, &chol6_solve(&a, twist)).expect("an answer");
+            let (on, asked) = (dot(&u, &q[0]).abs(), dot(&twist, &q[0]).abs());
+            let off = (1.0 - on * on).max(0.0).sqrt();
+            let rest = (dot(&twist, &twist) - asked * asked).max(0.0).sqrt();
+            // What rounding leaves besides: the factor's, of a system conditioned to 1e7.
+            assert!(
+                off <= rest / asked / 64.0 + 2e-3,
+                "case {case}: {off} off the weakest, the twist {rest} off it and {asked} on"
+            );
+            worst = worst.max(off * asked / rest);
+        }
+        assert!(
+            worst > 1.0 / 640.0,
+            "the bound is within ten times of what the rounds leave: {worst}"
+        );
     }
 }
