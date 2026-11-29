@@ -166,6 +166,16 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   driver's shader cache empty. The pipelines for distance grids are built by the first upload of
   a world that holds one (0.93 s on the M4 Pro, 0.29 s on the Radeon) or by `Device::warmup`
   before it, for every robot on the device, and with the kernels of any robot shape built after.
+- Robots of many links run several times faster on a GPU. Past 64 pairs of links checked for
+  self-collision (two arms, a robot of many joints) the kernels kept each link's frame in arrays
+  indexed at run time, which drivers keep in memory; each configuration's frames are now placed
+  once per kinematics pass, in workgroup memory where they fit and in device memory otherwise.
+  Against the build before, six rounds alternated, for two Pandas: plans of 16 problems in 128 ms
+  on an M4 Pro where they took 773, and 58 ms on a Radeon 8060S where they took 181; IK with the
+  push at 500 targets 45% and 23% less. For a robot of 48 joints: IK at 100 targets in 145 ms
+  where it took 650, and 142 ms where it took 385; `evaluate` of 4,096 configurations 69% and 65%
+  less. One class takes more: `evaluate` of 8,192 configurations of two Pandas on the Radeon,
+  0.93 ms where it took 0.82. Robots of at most 64 such pairs take the kernels they had.
 - Collision gradients on a GPU cost less: a link's force and moment go to the joints as the
   kernels walk the robot from its leaves, in place of a force and a moment kept per link until
   the end. Against the build before, six rounds alternated: on a Radeon 8060S IK with the push at
