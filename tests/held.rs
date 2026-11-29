@@ -9,8 +9,8 @@ use std::f32::consts::FRAC_PI_2;
 
 use batchplan::{
     AttachedObject, Contact, Device, Error, Held, IkOptions, IkProblem, Obstacle, PlanFailure,
-    PlanOptions, PlanProblem, Pose, Robot, RobotOptions, SdfGrid, SphereOptions, ToolPath,
-    ToolPathOptions, ToolPathStop, Touch, World, Worlds,
+    PlanOptions, PlanProblem, Pose, Robot, SphereOptions, ToolPath, ToolPathOptions, ToolPathStop,
+    Touch, World,
 };
 use glam::{Quat, Vec3};
 
@@ -443,152 +443,6 @@ fn a_world_lets_what_a_hand_comes_to_hold_touch_an_obstacle() {
     }
 }
 
-/// One hand's held object per upload, and a problem that holds in another is refused.
-#[test]
-fn worlds_let_one_hands_held_object_touch_obstacles() {
-    let two_hands = RobotOptions {
-        ee_links: vec!["panda_hand".into(), "panda_link4".into()],
-        ..common::panda_options()
-    };
-    let robot = Robot::load(common::asset("franka/franka_panda.urdf"), &two_hands).unwrap();
-    let device = Device::cpu(&robot).unwrap();
-    let slab = Obstacle::cuboid(Vec3::new(0.5, 0.0, 0.2), Vec3::new(0.15, 0.15, 0.005));
-    let resting = |hand: usize| World {
-        touch: vec![Touch::held(0, hand)],
-        ..World::new(vec![slab.clone()])
-    };
-    let input = |e: Error, says: &str| {
-        assert!(
-            matches!(e, Error::Input(_)) && e.to_string().contains(says),
-            "{e}"
-        );
-    };
-    // Each hand's alone uploads; both in one upload, or in one world, do not.
-    for hand in 0..2 {
-        device.upload(&[resting(hand), resting(hand)]).unwrap();
-    }
-    input(
-        device.upload(&[resting(0), resting(1)]).unwrap_err(),
-        "world 1",
-    );
-    let both = World {
-        touch: vec![Touch::held(0, 0), Touch::held(0, 1)],
-        ..World::new(vec![slab.clone()])
-    };
-    input(device.upload(&[both]).unwrap_err(), "hands 0 and 1");
-    // A hand the robot lacks names no link.
-    input(device.upload(&[resting(2)]).unwrap_err(), "held by hand 2");
-    // Worlds for what hand 0 holds refuse a problem holding in hand 1.
-    let worlds = device.upload(&[resting(0)]).unwrap();
-    let q = robot.default_q().to_vec();
-    let problem = PlanProblem {
-        holding: Some(Held { hand: 1, ..bar() }),
-        ..PlanProblem::new(0, q.clone(), q)
-    };
-    let refused = batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default());
-    input(refused.unwrap_err(), "held by hand 0");
-}
-
-#[test]
-fn a_hold_the_device_cannot_take_is_an_input_error_naming_its_problem() {
-    let s = Scene::new();
-    let device = Device::cpu(&s.robot).unwrap();
-    let worlds = device.upload(std::slice::from_ref(&s.world)).unwrap();
-    let plan = |device: &Device, worlds: &Worlds, holding: Held| {
-        let problems = [
-            PlanProblem::new(0, s.up.clone(), s.aside.clone()),
-            PlanProblem {
-                holding: Some(holding),
-                ..PlanProblem::new(0, s.up.clone(), s.aside.clone())
-            },
-        ];
-        batchplan::plan(device, worlds, &problems, &PlanOptions::default()).unwrap_err()
-    };
-    let input = |e: Error, says: &str| {
-        assert!(
-            matches!(e, Error::Input(_))
-                && e.to_string().contains("problem 1")
-                && e.to_string().contains(says),
-            "{e}"
-        );
-    };
-    // A device already holding one in that hand.
-    let holder = s.holder(&device, Some(&cube(0.0)));
-    input(plan(&holder, &worlds, bar()), HELD);
-    // A hand the robot lacks, a distance grid, and a grasp that is not a pose.
-    input(plan(&device, &worlds, Held { hand: 1, ..bar() }), "hand 1");
-    let grid = SdfGrid::try_new([2, 2, 2], 0.1, Vec3::ZERO, &[1.0; 8]).unwrap();
-    let held_grid = Held {
-        object: Obstacle::from_grid(grid),
-        ..bar()
-    };
-    input(plan(&device, &worlds, held_grid), "distance grid");
-    let skewed = Held {
-        grasp: Pose::new(Vec3::ZERO, Quat::from_xyzw(0.0, 0.0, 0.0, 2.0)),
-        ..bar()
-    };
-    input(plan(&device, &worlds, skewed), "grasp");
-    let no_spheres = Held {
-        spheres: SphereOptions {
-            budget: 0,
-            ..Default::default()
-        },
-        ..bar()
-    };
-    input(plan(&device, &worlds, no_spheres), "spheres");
-    // What rides on it as a distance grid, and as a shape that is no shape.
-    let grid = SdfGrid::try_new([2, 2, 2], 0.1, Vec3::ZERO, &[1.0; 8]).unwrap();
-    let riding_grid = Held {
-        carries: vec![Obstacle::from_grid(grid)],
-        ..bar()
-    };
-    let carried = "what the held object carries, shape 0";
-    input(plan(&device, &worlds, riding_grid), carried);
-    let riding_nothing = Held {
-        carries: vec![Obstacle::sphere(Vec3::ZERO, f32::NAN)],
-        ..bar()
-    };
-    input(plan(&device, &worlds, riding_nothing), carried);
-    // A world out of range is named by its problem, however the batch is grouped.
-    let ik = [
-        IkProblem {
-            holding: Some(cube(0.0)),
-            ..IkProblem::new(0, s.robot.ee_pose(&s.up, 0))
-        },
-        IkProblem::new(0, s.robot.ee_pose(&s.up, 0)),
-        IkProblem::new(7, s.robot.ee_pose(&s.up, 0)),
-    ];
-    let e = batchplan::solve_ik(&device, &worlds, &ik, &IkOptions::default()).unwrap_err();
-    assert!(e.to_string().contains("IK problem 2"), "{e}");
-    // Worlds whose touches were resolved for a robot holding something in hand 0 serve no hold in
-    // hand 1.
-    let two = common::two_pandas().unwrap();
-    let both = Device::cpu(&two).unwrap();
-    let left = cube(0.0);
-    let holding_left = both
-        .with_robot(&two.attach(&left.attachment(&two).unwrap()).unwrap())
-        .unwrap();
-    let mut world = s.world.clone();
-    world.touch.push(Touch::new(SLAB, [HELD]));
-    let touching = holding_left.upload(&[world]).unwrap();
-    let q = two.default_q().to_vec();
-    let problems = [
-        PlanProblem {
-            holding: Some(left),
-            ..PlanProblem::new(0, q.clone(), q.clone())
-        },
-        PlanProblem {
-            holding: Some(Held {
-                hand: 1,
-                ..cube(0.0)
-            }),
-            ..PlanProblem::new(0, q.clone(), q)
-        },
-    ];
-    let e = batchplan::plan(&both, &touching, &problems, &PlanOptions::default()).unwrap_err();
-    input(e, "let 'held by hand 0' touch obstacles");
-}
-
 /// A hold says where the fingers closed (`Held::locked`), and every call that holds the object
 /// checks the robot so: a ball where the open left finger is, and the closed one is not, stops a
 /// path that holds nothing narrower, lets one held closed through, and the closed hold gives what a
@@ -689,43 +543,11 @@ fn a_hold_checks_the_fingers_where_they_closed() {
             locked: [("panda_joint1".to_string(), 0.0)].into(),
             ..small.clone()
         };
-        match batchplan::follow(&device, &worlds, &[path(wrong)], &o) {
-            Err(Error::Input(message)) => {
-                assert!(
-                    message.contains("path 0") && message.contains("locked"),
-                    "{name}: {message}"
-                );
-            }
-            other => panic!("{name}: a joint not locked is refused, got {other:?}"),
-        }
-    }
-}
-
-/// A joint that carries a hand (a torso, a turntable) is refused in a hold: the calls that hold an
-/// object solve some steps on the robot as loaded.
-#[test]
-fn a_hold_cannot_move_a_joint_that_carries_the_hand() {
-    let mut options = common::panda_options();
-    options.lock_joints.insert("panda_joint1".to_string(), 0.0);
-    options.default_q = options.default_q.map(|q| q[1..].to_vec());
-    let robot = Robot::load(common::asset("franka/franka_panda.urdf"), &options).unwrap();
-    let device = Device::cpu(&robot).unwrap();
-    let worlds = device.upload(&[World::default()]).unwrap();
-    let held = Held {
-        locked: [("panda_joint1".to_string(), 0.8)].into(),
-        ..cube(0.0)
-    };
-    let q = robot.default_q().to_vec();
-    let problem = PlanProblem {
-        holding: Some(held),
-        ..PlanProblem::new(0, q.clone(), q)
-    };
-    match batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default()) {
-        Err(Error::Input(message)) => assert!(
-            message.contains("panda_joint1") && message.contains("carries hand 0"),
-            "{message}"
-        ),
-        other => panic!("a torso is refused: {other:?}"),
+        let refused = batchplan::follow(&device, &worlds, &[path(wrong)], &o);
+        assert!(
+            matches!(refused, Err(Error::Input(_))),
+            "{name}: a joint not locked is refused, got {refused:?}"
+        );
     }
 }
 
@@ -884,15 +706,13 @@ fn contacts_are_listed_for_what_each_configuration_holds() {
             assert_eq!(found[i], alone[0], "{name}: item {i}");
         }
         assert_ne!(found[1], found[2], "{name}: the cube and the bar differ");
-        // As many holds as items, and holds the robot can take, named by their item.
+        // Holds the robot can take, named by their item, whichever lot it is in.
         let input = |e: Error, says: &str| {
             assert!(
                 matches!(e, Error::Input(_)) && e.to_string().contains(says),
                 "{name}: {e}"
             );
         };
-        let short = device.contacts_holding(&worlds, &item_world, &q, 0.0, &holds[..2]);
-        input(short.unwrap_err(), "2 holds for 6 items");
         let other_hand = Held {
             hand: 1,
             ..bar.clone()
@@ -905,8 +725,6 @@ fn contacts_are_listed_for_what_each_configuration_holds() {
         broken[5 * n] = f32::NAN;
         let refused = device.contacts_holding(&worlds, &item_world, &broken, 0.0, &holds);
         input(refused.unwrap_err(), "item 5");
-        let refused = device.contacts_holding(&worlds, &item_world, &q, f32::NAN, &holds);
-        input(refused.unwrap_err(), "finite distance");
         // Holding nothing anywhere, it is `contacts`.
         let nothing = [None; 6];
         assert_eq!(

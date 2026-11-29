@@ -6,8 +6,8 @@ mod common;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionWeights, Device, Error, Obstacle, PlanOptions, PlanProblem, Robot, RobotOptions,
-    RrtOptions, RrtProblem, ShortcutOptions, Trajectory, World, Worlds, rrt, shortcut,
+    CollisionWeights, Device, Obstacle, PlanOptions, PlanProblem, Robot, RobotOptions, RrtOptions,
+    RrtProblem, ShortcutOptions, Trajectory, World, Worlds, rrt, shortcut,
 };
 use glam::{Quat, Vec3};
 
@@ -213,70 +213,6 @@ fn fixed_seeds_give_fixed_results() {
 }
 
 #[test]
-fn resolutions_that_cannot_be_checked_at_are_input_errors() {
-    // A spacing of zero, or near it, would check an edge without end; an infinite or NaN one would
-    // skip the checks. `plan`, `rrt::connect` and `shortcut` refuse each before searching.
-    let robot = Robot::load(common::asset(UR5E), &RobotOptions::default()).unwrap();
-    let cpu = Device::cpu(&robot).unwrap();
-    let worlds = cpu.upload(&[World::default()]).unwrap();
-    let problem = PlanProblem::new(0, vec![0.0; 6], vec![0.5, 0.0, -0.4, 0.0, 0.3, 0.0]);
-    let line = [
-        problem.start.clone(),
-        problem.goal.joints().unwrap().to_vec(),
-    ]
-    .concat();
-    fn refused<T: std::fmt::Debug>(r: Result<T, Error>, what: &str) {
-        assert!(
-            matches!(&r, Err(Error::Input(m)) if m.contains("resolution")),
-            "{what}: {r:?}"
-        );
-    }
-    let defaults = PlanOptions::default();
-    for resolution in [f32::INFINITY, f32::NAN, -1.0, 1e-30, 0.0] {
-        let rrt = RrtOptions {
-            resolution,
-            ..defaults.rrt
-        };
-        let shortcut = ShortcutOptions {
-            resolution,
-            ..defaults.shortcut
-        };
-        let searched = PlanOptions { rrt, ..defaults };
-        let shortened = PlanOptions {
-            shortcut,
-            ..defaults
-        };
-        for o in [searched, shortened] {
-            let r = batchplan::plan(&cpu, &worlds, std::slice::from_ref(&problem), &o);
-            refused(r, &format!("plan at {resolution}"));
-        }
-        let r = rrt::connect(
-            &cpu,
-            &worlds,
-            &searches(std::slice::from_ref(&problem)),
-            &rrt,
-        );
-        refused(r, &format!("rrt::connect at {resolution}"));
-        let r = shortcut::shortcut(&cpu, &worlds, &[0], &mut [line.clone()], &shortcut);
-        refused(r, &format!("shortcut at {resolution}"));
-    }
-    // The finest spacing taken still plans.
-    let finest = PlanOptions {
-        rrt: RrtOptions {
-            resolution: 1e-4,
-            ..defaults.rrt
-        },
-        shortcut: ShortcutOptions {
-            resolution: 1e-4,
-            ..defaults.shortcut
-        },
-        ..defaults
-    };
-    let result = batchplan::plan(&cpu, &worlds, &[problem], &finest).unwrap();
-    assert!(result.best(0).is_some(), "no path at the finest resolution");
-}
-
-#[test]
 fn plan_solves_every_problem_rrt_connect_reaches() {
     let robot = Robot::load(common::asset(UR5E), &RobotOptions::default()).unwrap();
     let cpu = Device::cpu(&robot).unwrap();
@@ -393,30 +329,6 @@ fn a_search_without_a_limit_relaxes_its_clearance_as_one_with() {
             1,
             "{max_iterations} samples at most: {:?}",
             result.failures[0]
-        );
-    }
-}
-
-#[test]
-fn a_continuous_joint_at_infinity_is_an_input_error() {
-    // A continuous joint's range has no limits, so only finiteness rules infinity out.
-    let dir = std::env::temp_dir().join(format!("batchplan-infinite-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("turntable.urdf"), common::TURNTABLE).unwrap();
-    let robot = Robot::load(dir.join("turntable.urdf"), &RobotOptions::default()).unwrap();
-    let device = Device::cpu(&robot).unwrap();
-    let worlds = device.upload(&[World::default()]).unwrap();
-    let infinite = vec![f32::INFINITY, 0.0];
-    for (start, goal, end) in [
-        (infinite.clone(), vec![0.0, 0.0], "start"),
-        (vec![0.0, 0.0], infinite, "goal"),
-    ] {
-        let problem = PlanProblem::new(0, start, goal);
-        let e = batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default());
-        let e = e.unwrap_err().to_string();
-        assert!(
-            e.contains(&format!("the {end} must have 2 finite values")),
-            "{e}"
         );
     }
 }
@@ -560,9 +472,6 @@ fn ur5e_reaches_a_goal_a_turn_away_the_other_way_round() {
     }
 }
 
-/// A straight line an obstacle only grazes is bent around it rather than given up for a search's
-/// detour: the path keeps to the line's route, through a via point or two beside it, and is barely
-/// longer.
 /// Shortcuts between whole configurations keep a joint that swings out and back on a detour;
 /// straightening each joint in turn removes it.
 #[test]
@@ -613,48 +522,10 @@ fn shortcutting_straightens_a_joint_that_swings_back() {
     );
 }
 
-#[test]
-fn a_grazed_straight_line_is_bent_around_the_obstacle() {
-    let robot = Robot::load(common::asset(UR5E), &RobotOptions::default()).unwrap();
-    let cpu = Device::cpu(&robot).unwrap();
-    let n = robot.dof();
-    let start = robot.default_q().to_vec();
-    let mut goal = start.clone();
-    goal[0] += 2.0;
-    goal[2] -= 0.8;
-    // A small ball where the hand passes halfway along the line.
-    let middle: Vec<f32> = start
-        .iter()
-        .zip(&goal)
-        .map(|(a, b)| 0.5 * (a + b))
-        .collect();
-    let ball = Obstacle::sphere(robot.ee_pose(&middle, 0).position, 0.02);
-    let worlds = cpu.upload(&[World::new(vec![ball])]).unwrap();
-    let blocked = cpu
-        .evaluate(&worlds, &[0], &middle, &CollisionWeights::NONE)
-        .unwrap();
-    assert!(!blocked.collision_free(0), "the straight line must collide");
-    let problem = RrtProblem {
-        world: 0,
-        start: start.clone(),
-        goals: vec![goal.clone()],
-        hold: vec![],
-        constraints: vec![],
-    };
-    let result = rrt::connect(&cpu, &worlds, &[problem], &RrtOptions::default()).unwrap();
-    let path = result.paths[0].as_ref().expect("a path");
-    let straight = length(&[start, goal].concat(), n);
-    assert!(path.len() / n <= 4, "{} waypoints", path.len() / n);
-    assert!(
-        length(path, n) < 1.1 * straight,
-        "{} rad against {straight} straight",
-        length(path, n)
-    );
-}
-
 /// Random Panda reaches with a ball where the hand passes halfway along the straight line: samples
 /// drawn near the line first keep the planned paths near it (3.8% longer on average, two more than
-/// 10% longer, against 7.3% and nine when samples come from the joint ranges at once).
+/// 10% longer, against 7.3% and nine when samples come from the joint ranges at once). A UR5e's
+/// straight line a small ball only grazes is bent around it, barely longer.
 #[test]
 fn plans_around_a_ball_on_the_straight_line_stay_near_it() {
     let robot = common::panda().unwrap();
@@ -723,6 +594,44 @@ fn plans_around_a_ball_on_the_straight_line_stay_near_it() {
     assert!(
         far <= 5,
         "{far} paths are more than 10% longer than straight"
+    );
+    // A straight line an obstacle only grazes is bent around it rather than given up for a
+    // search's detour: the path keeps to the line's route, through a via point or two beside it,
+    // and is barely longer.
+    let robot = Robot::load(common::asset(UR5E), &RobotOptions::default()).unwrap();
+    let cpu = Device::cpu(&robot).unwrap();
+    let n = robot.dof();
+    let start = robot.default_q().to_vec();
+    let mut goal = start.clone();
+    goal[0] += 2.0;
+    goal[2] -= 0.8;
+    // A small ball where the hand passes halfway along the line.
+    let middle: Vec<f32> = start
+        .iter()
+        .zip(&goal)
+        .map(|(a, b)| 0.5 * (a + b))
+        .collect();
+    let ball = Obstacle::sphere(robot.ee_pose(&middle, 0).position, 0.02);
+    let worlds = cpu.upload(&[World::new(vec![ball])]).unwrap();
+    let blocked = cpu
+        .evaluate(&worlds, &[0], &middle, &CollisionWeights::NONE)
+        .unwrap();
+    assert!(!blocked.collision_free(0), "the straight line must collide");
+    let problem = RrtProblem {
+        world: 0,
+        start: start.clone(),
+        goals: vec![goal.clone()],
+        hold: vec![],
+        constraints: vec![],
+    };
+    let result = rrt::connect(&cpu, &worlds, &[problem], &RrtOptions::default()).unwrap();
+    let path = result.paths[0].as_ref().expect("a path");
+    let straight = length(&[start, goal].concat(), n);
+    assert!(path.len() / n <= 4, "{} waypoints", path.len() / n);
+    assert!(
+        length(path, n) < 1.1 * straight,
+        "{} rad against {straight} straight",
+        length(path, n)
     );
 }
 

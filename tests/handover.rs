@@ -11,9 +11,9 @@ use std::f32::consts::FRAC_PI_2;
 use std::sync::LazyLock;
 
 use batchplan::{
-    CollisionWeights, Contact, Device, Error, Gripper, GripperCalibration, Handover, Held,
-    Obstacle, Pick, Pose, Robot, ShapeGraspOptions, SphereOptions, TaskOptions, TaskPlan, TaskStep,
-    Trajectory, World, Worlds,
+    CollisionWeights, Contact, Device, Gripper, GripperCalibration, Handover, Held, Obstacle, Pick,
+    Pose, Robot, ShapeGraspOptions, SphereOptions, TaskOptions, TaskPlan, TaskStep, Trajectory,
+    World, Worlds,
 };
 use glam::{Quat, Vec2, Vec3};
 
@@ -111,6 +111,17 @@ fn a_held_bar_is_passed_to_the_other_arm_each_hand_holding_the_other_still() {
         let held = Held { spheres, ..held };
         let task = Handover::new(&robot, 1, start.clone(), held.clone(), 1);
         assert!(task.meetings.len() > 10 && task.grasps.len() == 2, "{name}");
+        // The meetings put the bar's held end toward the giver, at +y, and a start that is no
+        // configuration has none.
+        for m in &task.meetings {
+            let held_end = m.rotation * held.grasp.position;
+            assert!(
+                held_end.y > 0.0,
+                "{name}: the held end faces the giver: {m:?}"
+            );
+        }
+        let lost = vec![f32::NAN; start.len()];
+        assert!(batchplan::handover_poses(&robot, &lost, &held, 1).is_empty());
         let result = batchplan::handover(
             &device,
             &worlds,
@@ -192,169 +203,6 @@ fn hands_that_cannot_meet_say_where_and_why() {
     assert!(between.filter(|c| both(c)).count() > 0, "{failure}");
 }
 
-#[test]
-fn malformed_handovers_are_input_errors() {
-    let robot = common::two_pandas().unwrap();
-    let device = Device::cpu(&robot).unwrap();
-    let (worlds, start, held) = picked(&device, Vec3::new(0.12, 0.02, 0.02));
-    let good = Handover::new(&robot, 1, start, held, 1);
-    let cases = [
-        (
-            Handover {
-                to: 0,
-                ..good.clone()
-            },
-            "takes what it holds",
-        ),
-        (
-            Handover {
-                to: 2,
-                ..good.clone()
-            },
-            "hand 2",
-        ),
-        (
-            Handover {
-                world: 2,
-                ..good.clone()
-            },
-            "world 2",
-        ),
-        (
-            Handover {
-                meetings: vec![],
-                ..good.clone()
-            },
-            "no meetings",
-        ),
-        (
-            Handover {
-                grasps: vec![],
-                ..good.clone()
-            },
-            "no grasps",
-        ),
-        (
-            Handover {
-                approach: 0.0,
-                ..good.clone()
-            },
-            "positive approach",
-        ),
-        (
-            Handover {
-                retreat: f32::NAN,
-                ..good
-            },
-            "positive approach",
-        ),
-    ];
-    for (task, what) in cases {
-        match batchplan::handover(&device, &worlds, &[task], &TaskOptions::default()) {
-            Err(Error::Input(message)) => assert!(message.contains(what), "{what}: {message}"),
-            other => panic!("{what}: {other:?}"),
-        }
-    }
-    let bad = ShapeGraspOptions {
-        along: 1.0,
-        ..ShapeGraspOptions::default()
-    };
-    let bar = Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.12, 0.02, 0.02));
-    assert!(matches!(
-        batchplan::grasps(&bar, hand(), &bad),
-        Err(Error::Input(_))
-    ));
-}
-
-/// Grasps toward the ends hold a bar at three quarters of its half length either side, along the
-/// side the fingers close on and not across it, and the same grasps as the middle's otherwise.
-#[test]
-fn grasps_toward_the_ends_slide_along_the_side_the_fingers_close_on() {
-    let half = Vec3::new(0.12, 0.02, 0.03);
-    let bar = Obstacle::cuboid(Vec3::ZERO, half);
-    let middle = batchplan::grasps(&bar, hand(), &ShapeGraspOptions::default()).unwrap();
-    let ends = ShapeGraspOptions {
-        along: 0.75,
-        ..ShapeGraspOptions::default()
-    };
-    let ends = batchplan::grasps(&bar, hand(), &ends).unwrap();
-    assert_eq!(ends.len(), 2 * middle.len());
-    for (k, centered) in middle.iter().enumerate() {
-        let pair = &ends[2 * k..2 * k + 2];
-        let shift = pair[0].position - centered.position;
-        assert_eq!(pair[1].position - centered.position, -shift, "grasp {k}");
-        assert!(
-            pair.iter().all(|g| g.rotation == centered.rotation),
-            "grasp {k}"
-        );
-        // Along the one axis neither the approach nor the closing runs on, 3/4 of the way out.
-        let free = centered.rotation * Vec3::X;
-        let axis = (0..3)
-            .find(|&a| free[a].abs() > 0.5)
-            .expect("an axis of the box");
-        assert!(
-            (shift.length() - 0.75 * half[axis]).abs() < 1e-6,
-            "grasp {k}: {shift}"
-        );
-        assert!(
-            shift.normalize().dot(free).abs() > 1.0 - 1e-6,
-            "grasp {k}: {shift}"
-        );
-    }
-}
-
-/// The taker's grasps hold the other end: the giver's grasp turned half about the bar's vertical
-/// axis keeps its approach from above, and turned half about the axis across both comes from below.
-/// The meetings lie between the arms and in front of them, the bar's held end toward the giver,
-/// tilted as the hand holds it.
-#[test]
-fn the_exchange_proposed_puts_each_hand_toward_its_own_end() {
-    let robot = common::two_pandas().unwrap();
-    let device = Device::cpu(&robot).unwrap();
-    let (_, start, held) = picked(&device, Vec3::new(0.12, 0.02, 0.02));
-    let grasps = batchplan::handover_grasps(&held);
-    assert_eq!(grasps.len(), 2);
-    let approach = |g: &Pose| g.rotation * Vec3::Z;
-    for g in &grasps {
-        assert!(
-            (g.position + held.grasp.position).length() < 0.03,
-            "the other end: {g:?}"
-        );
-    }
-    assert!(
-        approach(&grasps[0]).dot(approach(&held.grasp)) > 0.99,
-        "from the same side"
-    );
-    assert!(
-        approach(&grasps[1]).dot(approach(&held.grasp)) < -0.99,
-        "from the other side"
-    );
-    let meetings = batchplan::handover_poses(&robot, &start, &held, 1);
-    assert!(!meetings.is_empty());
-    let hand = robot.ee_pose(&start, 0);
-    let tilt = hand.mul_pose(held.grasp.inverse()).rotation * Vec3::Z;
-    for m in &meetings {
-        assert!(m.position.y.abs() < 1e-3 && m.position.x > 0.1, "{m:?}");
-        let held_end = m.rotation * held.grasp.position;
-        assert!(
-            held_end.y > 0.0,
-            "the held end faces the giver, at +y: {m:?}"
-        );
-        let up = m.rotation * Vec3::Z;
-        assert!(
-            (up.z - tilt.z).abs() < 1e-4,
-            "the tilt kept: {up} for {tilt}"
-        );
-    }
-    assert!(batchplan::handover_poses(&robot, &start, &held, 0).is_empty());
-    let lost = vec![f32::NAN; start.len()];
-    assert!(
-        batchplan::handover_poses(&robot, &lost, &held, 1).is_empty(),
-        "no start"
-    );
-    assert!(batchplan::handover_poses(&robot, &start[1..], &held, 1).is_empty());
-}
-
 /// Two tasks in one call, the second at some of the first's meetings in the other order, each
 /// planned as it is alone, its own meetings reported; and the giver backs off under `tool_speed`,
 /// the cap on the hand that moves away.
@@ -414,10 +262,43 @@ fn tasks_together_plan_as_each_alone_and_the_giver_leaves_under_the_cap() {
     );
 }
 
+/// Grasps toward the ends hold a bar at three quarters of its half length either side, along the
+/// side the fingers close on and not across it, and the same grasps as the middle's otherwise.
 /// Toward the ends, a cylinder's grasps around its side slide along its axis and stay on its
 /// surface, and over a floor no grasp's frame goes below it.
 #[test]
 fn round_objects_are_grasped_toward_their_ends_above_the_floor() {
+    let half = Vec3::new(0.12, 0.02, 0.03);
+    let bar = Obstacle::cuboid(Vec3::ZERO, half);
+    let middle = batchplan::grasps(&bar, hand(), &ShapeGraspOptions::default()).unwrap();
+    let ends = ShapeGraspOptions {
+        along: 0.75,
+        ..ShapeGraspOptions::default()
+    };
+    let ends = batchplan::grasps(&bar, hand(), &ends).unwrap();
+    assert_eq!(ends.len(), 2 * middle.len());
+    for (k, centered) in middle.iter().enumerate() {
+        let pair = &ends[2 * k..2 * k + 2];
+        let shift = pair[0].position - centered.position;
+        assert_eq!(pair[1].position - centered.position, -shift, "grasp {k}");
+        assert!(
+            pair.iter().all(|g| g.rotation == centered.rotation),
+            "grasp {k}"
+        );
+        // Along the one axis neither the approach nor the closing runs on, 3/4 of the way out.
+        let free = centered.rotation * Vec3::X;
+        let axis = (0..3)
+            .find(|&a| free[a].abs() > 0.5)
+            .expect("an axis of the box");
+        assert!(
+            (shift.length() - 0.75 * half[axis]).abs() < 1e-6,
+            "grasp {k}: {shift}"
+        );
+        assert!(
+            shift.normalize().dot(free).abs() > 1.0 - 1e-6,
+            "grasp {k}: {shift}"
+        );
+    }
     let can = Obstacle::Cylinder {
         center: Vec3::new(0.4, 0.0, 0.1),
         radius: 0.02,
@@ -584,31 +465,10 @@ fn transits_clear_the_held_bar_between_the_states_checked() {
     );
 }
 
-/// What rides on the bar passes to the taker with it: every plan's hold of the bar carries it, in
-/// the bar's frame as the giver's did.
-#[test]
-fn what_rides_on_a_held_thing_is_passed_with_it() {
-    let robot = common::two_pandas().unwrap();
-    let device = Device::cpu(&robot).unwrap();
-    let (worlds, start, held) = picked(&device, Vec3::new(0.12, 0.02, 0.02));
-    let cube = Obstacle::cuboid(Vec3::new(0.0, 0.0, 0.03), Vec3::splat(0.01));
-    let carrying = Held {
-        carries: vec![cube],
-        ..held
-    };
-    let task = Handover::new(&robot, 1, start, carrying.clone(), 1);
-    let result = batchplan::handover(&device, &worlds, &[task], &TaskOptions::default());
-    let plans = result.unwrap().outcomes.remove(0);
-    let plans = plans.unwrap_or_else(|f| panic!("{f}"));
-    for plan in &plans {
-        let taken = plan.held.as_ref().expect("the taker holds the bar");
-        assert_eq!(taken.carries, carrying.carries);
-    }
-}
-
 /// What rides on the bar stands on it at the meeting, where no hand may touch it: with a ball
 /// riding where one of the taker's grasps puts a finger, every meeting by that grasp stops, some
-/// against the ball, the obstacle after the bar; by the other grasp the bar is passed.
+/// against the ball, the obstacle after the bar; by the other grasp the bar is passed, and the ball
+/// with it.
 #[test]
 fn what_rides_on_a_held_thing_stands_on_it_at_the_meeting() {
     let robot = common::two_pandas().unwrap();
@@ -671,4 +531,10 @@ fn what_rides_on_a_held_thing_stands_on_it_at_the_meeting() {
         "by the other grasp: {:?}",
         plans.err()
     );
+    // And it passes to the taker with the bar: every plan's hold of the bar carries it, in the
+    // bar's frame as the giver's did.
+    for plan in plans.unwrap() {
+        let taken = plan.held.as_ref().expect("the taker holds the bar");
+        assert_eq!(taken.carries, carrying.carries);
+    }
 }

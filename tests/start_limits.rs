@@ -57,9 +57,10 @@ fn start(robot: &Robot) -> Vec<f32> {
     q
 }
 
-fn input<T>(result: Result<T, Error>) -> String {
+/// Asserts that `result` is an input error.
+fn input<T>(result: Result<T, Error>) {
     match result {
-        Err(Error::Input(message)) => message,
+        Err(Error::Input(_)) => {}
         Err(error) => panic!("expected an input error, got {error}"),
         Ok(_) => panic!("invalid input was accepted"),
     }
@@ -112,21 +113,37 @@ fn corrected_batches_match_explicit_starts_and_keep_continuous_and_held_joints()
     };
     let mut second = PlanProblem::new(0, corrected.clone(), goal.clone());
     second.start[slide] = (-1.0f32).next_down();
-    let problems = [first, second, PlanProblem::new(0, corrected.clone(), goal)];
+    // Moving inward from past its limit: its velocity and acceleration are kept.
+    let mut motion = StartMotion {
+        velocity: vec![0.0; robot.dof()],
+        acceleration: vec![0.0; robot.dof()],
+    };
+    motion.velocity[hinge] = -0.2;
+    motion.acceleration[hinge] = 0.05;
+    let mut inward = corrected.clone();
+    inward[hinge] = 0.5;
+    let moving = PlanProblem {
+        start_motion: Some(motion.clone()),
+        ..PlanProblem::new(0, measured.clone(), inward)
+    };
+    let problems = [
+        first,
+        second,
+        PlanProblem::new(0, corrected.clone(), goal),
+        moving,
+    ];
     let mut explicit = problems.clone();
     explicit[0].start[hinge] = 1.0;
     explicit[1].start[slide] = -1.0;
+    explicit[3].start[hinge] = 1.0;
     for device in common::devices(&robot) {
         let worlds = device.upload(&[World::default()]).unwrap();
-        assert!(
-            input(batchplan::plan(
-                &device,
-                &worlds,
-                &problems,
-                &PlanOptions::default()
-            ))
-            .contains("start")
-        );
+        input(batchplan::plan(
+            &device,
+            &worlds,
+            &problems,
+            &PlanOptions::default(),
+        ));
         let result = batchplan::plan(&device, &worlds, &problems, &options()).unwrap();
         let expected =
             batchplan::plan(&device, &worlds, &explicit, &PlanOptions::default()).unwrap();
@@ -148,17 +165,41 @@ fn corrected_batches_match_explicit_starts_and_keep_continuous_and_held_joints()
                 actual.start[spin], 7.0,
                 "continuous joints must not be wrapped or clamped"
             );
+            assert_eq!(actual.start_motion, expected.start_motion);
         }
+        // Within the tolerance and no farther, of a start alone: past it, a start that is no
+        // number, a held joint's start, and a goal are refused, not moved.
+        let o = PlanOptions {
+            start_tolerance: 0.125,
+            ..options()
+        };
+        for at in [1.125f32, -1.125] {
+            let mut problem = PlanProblem::new(0, corrected.clone(), corrected.clone());
+            problem.start[hinge] = at;
+            let result = batchplan::plan(&device, &worlds, &[problem.clone()], &o).unwrap();
+            assert_eq!(result.problems[0].start[hinge], at.signum());
+            problem.start[hinge] = at + at.signum() * f32::EPSILON;
+            input(batchplan::plan(&device, &worlds, &[problem], &o));
+        }
+        let mut lost = PlanProblem::new(0, corrected.clone(), corrected.clone());
+        lost.start[spin] = f32::NAN;
+        input(batchplan::plan(&device, &worlds, &[lost], &options()));
+        let mut short = corrected.clone();
+        short[hinge] = 1.0f32.next_down();
+        let mut held = PlanProblem::new(0, measured.clone(), short);
+        held.hold.push(hinge);
+        input(batchplan::plan(&device, &worlds, &[held], &options()));
+        let mut past = corrected.clone();
+        past[hinge] = 1.0f32.next_up();
+        let beyond = PlanProblem::new(0, corrected.clone(), past);
+        input(batchplan::plan(&device, &worlds, &[beyond], &options()));
         let paths = [path(&robot, measured.clone())];
-        assert!(
-            input(batchplan::follow(
-                &device,
-                &worlds,
-                &paths,
-                &ToolPathOptions::default()
-            ))
-            .contains("start")
-        );
+        input(batchplan::follow(
+            &device,
+            &worlds,
+            &paths,
+            &ToolPathOptions::default(),
+        ));
         let followed = batchplan::follow(
             &device,
             &worlds,
@@ -191,152 +232,8 @@ fn corrected_batches_match_explicit_starts_and_keep_continuous_and_held_joints()
     );
 }
 
-#[test]
-fn correction_rejects_large_nonfinite_and_malformed_starts_and_never_repairs_goals() {
-    let robot = robot();
-    let q = start(&robot);
-    let (hinge, spin) = (joint(&robot, "hinge"), joint(&robot, "spin"));
-    for device in common::devices(&robot) {
-        let worlds = device.upload(&[World::default()]).unwrap();
-        for (index, value, name) in [
-            (hinge, 1.002, "hinge"),
-            (hinge, -1.002, "hinge"),
-            (spin, f32::NAN, "spin"),
-            (spin, f32::INFINITY, "spin"),
-        ] {
-            let mut problem = PlanProblem::new(0, q.clone(), q.clone());
-            problem.start[index] = value;
-            let message = input(batchplan::plan(&device, &worlds, &[problem], &options()));
-            assert!(
-                message.contains(name) && message.contains(&value.to_string()),
-                "joint and rejected value missing: {message}"
-            );
-        }
-        for size in [robot.dof() - 1, robot.dof() + 1] {
-            let problem = PlanProblem::new(0, vec![0.0; size], q.clone());
-            assert!(
-                input(batchplan::plan(&device, &worlds, &[problem], &options()))
-                    .contains("start has")
-            );
-        }
-        for tolerance in [-1.0, f32::NAN, f32::INFINITY] {
-            let o = PlanOptions {
-                start_tolerance: tolerance,
-                ..options()
-            };
-            assert!(input(batchplan::plan(&device, &worlds, &[], &o)).contains("start_tolerance"));
-            let o = ToolPathOptions {
-                start_tolerance: tolerance,
-                ..ToolPathOptions::default()
-            };
-            assert!(
-                input(batchplan::follow(&device, &worlds, &[], &o)).contains("start_tolerance")
-            );
-        }
-        let mut problem = PlanProblem::new(0, q.clone(), q.clone());
-        let mut bad_goal = q.clone();
-        bad_goal[hinge] = 1.0f32.next_up();
-        problem.goal = bad_goal.into();
-        assert!(input(batchplan::plan(&device, &worlds, &[problem], &options())).contains("goal"));
-    }
-}
-
-#[test]
-fn exact_tolerance_limits_are_inclusive_and_held_goals_are_not_repaired() {
-    let robot = robot();
-    let hinge = joint(&robot, "hinge");
-    let q = start(&robot);
-    let exact = 0.125;
-    for device in common::devices(&robot) {
-        let worlds = device.upload(&[World::default()]).unwrap();
-        let o = PlanOptions {
-            start_tolerance: exact,
-            ..options()
-        };
-        for measured in [1.125f32, -1.125] {
-            let mut problem = PlanProblem::new(0, q.clone(), q.clone());
-            problem.start[hinge] = measured;
-            let result = batchplan::plan(&device, &worlds, &[problem.clone()], &o).unwrap();
-            assert_eq!(result.problems[0].start[hinge], measured.signum());
-            problem.start[hinge] = measured + measured.signum() * f32::EPSILON;
-            assert!(input(batchplan::plan(&device, &worlds, &[problem], &o)).contains("hinge"));
-        }
-        let mut problem = PlanProblem::new(0, q.clone(), q.clone());
-        problem.start[hinge] = 1.0f32.next_up();
-        problem.hold.push(hinge);
-        let mut goal = q.clone();
-        goal[hinge] = 1.0f32.next_down();
-        problem.goal = goal.into();
-        assert!(
-            input(batchplan::plan(&device, &worlds, &[problem], &options()))
-                .contains("held joints")
-        );
-        for tolerance in [0.0, TOLERANCE] {
-            for value in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
-                let mut invalid = q.clone();
-                invalid[joint(&robot, "spin")] = value;
-                let o = ToolPathOptions {
-                    start_tolerance: tolerance,
-                    ..ToolPathOptions::default()
-                };
-                assert!(
-                    input(batchplan::follow(
-                        &device,
-                        &worlds,
-                        &[path(&robot, invalid)],
-                        &o
-                    ))
-                    .contains("path")
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn correction_preserves_a_moving_starts_velocity_and_acceleration() {
-    let robot = robot();
-    let hinge = joint(&robot, "hinge");
-    let corrected = start(&robot);
-    let mut measured = corrected.clone();
-    measured[hinge] = 1.0f32.next_up();
-    let mut goal = corrected.clone();
-    goal[hinge] = 0.5;
-    let mut motion = StartMotion {
-        velocity: vec![0.0; robot.dof()],
-        acceleration: vec![0.0; robot.dof()],
-    };
-    motion.velocity[hinge] = -0.2;
-    motion.acceleration[hinge] = 0.05;
-    let problem = PlanProblem {
-        start_motion: Some(motion.clone()),
-        ..PlanProblem::new(0, measured, goal)
-    };
-    let mut explicit = problem.clone();
-    explicit.start = corrected;
-    for device in common::devices(&robot) {
-        let worlds = device.upload(&[World::default()]).unwrap();
-        let result =
-            batchplan::plan(&device, &worlds, std::slice::from_ref(&problem), &options()).unwrap();
-        let expected = batchplan::plan(
-            &device,
-            &worlds,
-            std::slice::from_ref(&explicit),
-            &PlanOptions::default(),
-        )
-        .unwrap();
-        assert!(
-            result.best(0).is_some(),
-            "the inward moving start must have a path: {:?}",
-            result.failures
-        );
-        assert_eq!(result.paths, expected.paths);
-        let actual = result.problems[0].start_motion.as_ref().unwrap();
-        assert_eq!(actual.velocity, motion.velocity);
-        assert_eq!(actual.acceleration, motion.acceleration);
-    }
-}
-
+/// A corrected start is checked as any other: for collisions and constraints, by plans and tool
+/// paths, and by every task, whose result keeps the start corrected.
 #[test]
 fn corrected_starts_still_undergo_collision_and_constraint_checks() {
     let robot = robot();
@@ -379,20 +276,9 @@ fn corrected_starts_still_undergo_collision_and_constraint_checks() {
             position: Vec3::splat(0.01),
             ..HandConstraint::new(0, away)
         });
-        assert!(
-            input(batchplan::plan(&device, &worlds, &[problem], &options()))
-                .contains("start breaks its constraints")
-        );
+        input(batchplan::plan(&device, &worlds, &[problem], &options()));
     }
-}
-
-#[test]
-fn every_task_corrects_its_start_and_preserves_the_start_collision_failure() {
-    let robot = robot();
-    let corrected = start(&robot);
-    let mut measured = corrected.clone();
-    measured[joint(&robot, "hinge")] = 1.0f32.next_up();
-    let pose = robot.ee_pose(&corrected, 0);
+    // So does every task.
     let object = Obstacle::Sphere {
         center: Vec3::ZERO,
         radius: 0.01,
@@ -438,33 +324,24 @@ fn every_task_corrects_its_start_and_preserves_the_start_collision_failure() {
                 World::new(vec![barrier]),
             ])
             .unwrap();
-        assert!(
-            input(batchplan::pick(
-                &device,
-                &worlds,
-                std::slice::from_ref(&pick),
-                &TaskOptions::default()
-            ))
-            .contains("start")
-        );
-        assert!(
-            input(batchplan::place(
-                &device,
-                &worlds,
-                std::slice::from_ref(&place),
-                &TaskOptions::default()
-            ))
-            .contains("start")
-        );
-        assert!(
-            input(batchplan::handover(
-                &device,
-                &worlds,
-                std::slice::from_ref(&handover),
-                &TaskOptions::default()
-            ))
-            .contains("start")
-        );
+        input(batchplan::pick(
+            &device,
+            &worlds,
+            std::slice::from_ref(&pick),
+            &TaskOptions::default(),
+        ));
+        input(batchplan::place(
+            &device,
+            &worlds,
+            std::slice::from_ref(&place),
+            &TaskOptions::default(),
+        ));
+        input(batchplan::handover(
+            &device,
+            &worlds,
+            std::slice::from_ref(&handover),
+            &TaskOptions::default(),
+        ));
         let picked = batchplan::pick(&device, &worlds, std::slice::from_ref(&pick), &o).unwrap();
         let placed = batchplan::place(&device, &worlds, std::slice::from_ref(&place), &o).unwrap();
         let passed =

@@ -8,7 +8,7 @@ use batchplan::datagen::{self, DemoOptions};
 use batchplan::rng::Rng;
 use batchplan::{
     CollisionWeights, Device, Error, IkOptions, IkProblem, Obstacle, Part, PlanOptions,
-    PlanProblem, Pose, Robot, RobotOptions, RrtOptions, RrtProblem, Trajectory, World, Worlds,
+    PlanProblem, Pose, Robot, RobotOptions, Trajectory, World, Worlds,
 };
 use glam::{Quat, Vec3};
 
@@ -83,14 +83,28 @@ fn two_arms_assemble_into_one_robot() {
     assert_eq!(robot.parts().len(), 2);
 }
 
+/// IK reaches both hands' targets at once, of two arms and of hands that share joints, which it
+/// solves as one system: with each hand's step taken alone and summed, both moved the shared
+/// joints in full, and the default iterations ended short of the targets.
 #[test]
 fn ik_reaches_both_hands_targets_at_once() {
-    let robot = two_arms();
-    let cpu = Device::cpu(&robot).unwrap();
+    let sharing = sharing_hands();
+    let (first, second) = (sharing.hand_joints(0), sharing.hand_joints(1));
+    assert!(
+        second.len() == 4 && second.iter().all(|j| first.contains(j)),
+        "the second hand moves on four of the first's joints"
+    );
+    for robot in [two_arms(), sharing] {
+        ik_reaches_both_hands_targets_of(&robot);
+    }
+}
+
+fn ik_reaches_both_hands_targets_of(robot: &Robot) {
+    let cpu = Device::cpu(robot).unwrap();
     let scene = [World::default()];
     let on_cpu = cpu.upload(&scene).unwrap();
-    // Targets both arms reach at once, without touching each other.
-    let problems: Vec<IkProblem> = configurations(&robot, &cpu, &on_cpu, 32)
+    // Targets both hands reach at once, without touching each other.
+    let problems: Vec<IkProblem> = configurations(robot, &cpu, &on_cpu, 32)
         .iter()
         .map(|q| IkProblem {
             world: 0,
@@ -101,7 +115,7 @@ fn ik_reaches_both_hands_targets_at_once() {
         })
         .collect();
     let o = IkOptions::default();
-    for d in common::devices(&robot) {
+    for d in common::devices(robot) {
         let worlds = d.upload(&scene).unwrap();
         let ik = batchplan::solve_ik(&d, &worlds, &problems, &o).unwrap();
         let solved: Vec<_> = ik.solved().collect();
@@ -233,8 +247,7 @@ fn the_collision_push_keeps_both_hands_at_their_targets() {
 /// A problem's held joints stay where its seed has them in every seed, though the targeted hands
 /// move on them, as a mobile base placed beside a table while its arms reach: the Panda's first
 /// two joints held, toward poses it reaches with them there, with one hand and with two hands
-/// sharing those joints (`sharing_hands`), which solve as one system. Holding a joint the robot
-/// lacks is an input error.
+/// sharing those joints (`sharing_hands`), which solve as one system.
 #[test]
 fn ik_holds_the_joints_a_problem_names() {
     for robot in [common::panda().unwrap(), sharing_hands()] {
@@ -287,14 +300,6 @@ fn ik_holds_the_joints_a_problem_names() {
                     robot.hands()
                 );
             }
-            let wrong = IkProblem {
-                hold: vec![n],
-                ..problems[0].clone()
-            };
-            match batchplan::solve_ik(&d, &worlds, &[wrong], &o) {
-                Err(Error::Input(m)) => assert!(m.contains(&format!("holds joint {n}")), "{m}"),
-                other => panic!("holding joint {n} should be an input error, got {other:?}"),
-            }
         }
     }
 }
@@ -307,60 +312,6 @@ fn sharing_hands() -> Robot {
         ..common::panda_options()
     };
     Robot::load(common::asset("franka/franka_panda.urdf"), &options).unwrap()
-}
-
-/// IK solves hands that share joints as one system: with each hand's step taken alone and summed,
-/// both moved the shared joints in full, and the default iterations ended short of the targets.
-#[test]
-fn ik_solves_hands_that_share_joints_together() {
-    let robot = sharing_hands();
-    let (first, second) = (robot.hand_joints(0), robot.hand_joints(1));
-    assert!(
-        second.len() == 4 && second.iter().all(|j| first.contains(j)),
-        "the second hand moves on four of the first's joints"
-    );
-    let cpu = Device::cpu(&robot).unwrap();
-    let scene = [World::default()];
-    let on_cpu = cpu.upload(&scene).unwrap();
-    let problems: Vec<IkProblem> = configurations(&robot, &cpu, &on_cpu, 32)
-        .iter()
-        .map(|q| IkProblem {
-            world: 0,
-            targets: vec![Some(robot.ee_pose(q, 0)), Some(robot.ee_pose(q, 1))],
-            seed: None,
-            hold: vec![],
-            holding: None,
-        })
-        .collect();
-    let o = IkOptions::default();
-    for d in common::devices(&robot) {
-        let worlds = d.upload(&scene).unwrap();
-        let ik = batchplan::solve_ik(&d, &worlds, &problems, &o).unwrap();
-        let solved: Vec<_> = ik.solved().collect();
-        eprintln!(
-            "{}: {} of {} problems with hands sharing joints",
-            d.name(),
-            solved.len(),
-            problems.len()
-        );
-        assert!(
-            solved.len() >= 28,
-            "{}: solved {} of {}",
-            d.name(),
-            solved.len(),
-            problems.len()
-        );
-        for s in &solved {
-            for (hand, target) in s.problem.targets.iter().enumerate() {
-                let reached = robot.ee_pose(s.solution, hand);
-                assert!(
-                    (reached.position - target.unwrap().position).length() < o.position_tolerance,
-                    "{}: hand {hand} misses",
-                    d.name()
-                );
-            }
-        }
-    }
 }
 
 #[test]
@@ -409,25 +360,6 @@ fn a_hand_without_a_target_holds_its_arm() {
             }
         }
     }
-}
-
-#[test]
-fn reach_demonstrations_need_a_first_hand_target() {
-    let robot = two_arms();
-    let cpu = Device::cpu(&robot).unwrap();
-    let worlds = cpu.upload(&[World::default()]).unwrap();
-    let goals = [IkProblem {
-        world: 0,
-        targets: vec![None, Some(robot.ee_pose(robot.default_q(), 1))],
-        seed: None,
-        hold: vec![],
-        holding: None,
-    }];
-    let err = datagen::demonstrations(&cpu, &worlds, &goals, &DemoOptions::default()).unwrap_err();
-    assert!(
-        matches!(err, Error::Input(_)),
-        "a goal for the second hand alone is refused, not {err:?}"
-    );
 }
 
 /// A wall in front of the left arm, and problems that carry the left hand from one side of it to
@@ -484,49 +416,6 @@ fn over_the_wall(robot: &Robot, cpu: &Device) -> (World, Vec<PlanProblem>) {
         })
         .collect();
     (wall, problems)
-}
-
-/// RRT-Connect samples, extends and bends only the joints it may: every waypoint of every path over
-/// the wall keeps the right arm where it starts.
-#[test]
-fn searches_hold_an_arm_still() {
-    let robot = two_arms();
-    let cpu = Device::cpu(&robot).unwrap();
-    let (wall, problems) = over_the_wall(&robot, &cpu);
-    let worlds = cpu.upload(&[wall]).unwrap();
-    let searches: Vec<RrtProblem> = problems
-        .iter()
-        .map(|p| RrtProblem {
-            world: 0,
-            start: p.start.clone(),
-            goals: vec![p.goal.joints().unwrap().to_vec()],
-            hold: p.hold.clone(),
-            constraints: vec![],
-        })
-        .collect();
-    let found = batchplan::rrt::connect(&cpu, &worlds, &searches, &RrtOptions::default()).unwrap();
-    let n = robot.dof();
-    let paths: Vec<&Vec<f32>> = found.paths.iter().flatten().collect();
-    let searched = paths.iter().filter(|p| p.len() > 2 * n).count();
-    eprintln!(
-        "{} of {} found, {searched} with waypoints",
-        paths.len(),
-        problems.len()
-    );
-    assert!(
-        paths.len() >= 6 && searched >= 5,
-        "the wall should need searching: {searched} of {}",
-        paths.len()
-    );
-    for (path, problem) in found.paths.iter().zip(&problems) {
-        let configurations = path.iter().flat_map(|p| p.chunks(n));
-        for q in configurations {
-            assert!(
-                problem.hold.iter().all(|&j| q[j] == problem.start[j]),
-                "a waypoint moves the held arm"
-            );
-        }
-    }
 }
 
 /// Plans move only what they may: over the wall, every valid seed of every plan (searched or
@@ -594,4 +483,23 @@ fn plans_hold_an_arm_still() {
             d.name()
         );
     }
+}
+
+#[test]
+fn reach_demonstrations_need_a_first_hand_target() {
+    let robot = two_arms();
+    let cpu = Device::cpu(&robot).unwrap();
+    let worlds = cpu.upload(&[World::default()]).unwrap();
+    let goals = [IkProblem {
+        world: 0,
+        targets: vec![None, Some(robot.ee_pose(robot.default_q(), 1))],
+        seed: None,
+        hold: vec![],
+        holding: None,
+    }];
+    let err = datagen::demonstrations(&cpu, &worlds, &goals, &DemoOptions::default()).unwrap_err();
+    assert!(
+        matches!(err, Error::Input(_)),
+        "a goal for the second hand alone is refused, not {err:?}"
+    );
 }

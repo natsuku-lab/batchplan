@@ -117,9 +117,12 @@ fn a_wall_reads_with_the_deviation_the_camera_states() {
     }
 }
 
+/// What the reference cameras can read: nothing nearer than the least distance and everything
+/// just past it, each reading a whole count of the unit, finer than the noise, and none past
+/// sixteen bits of counts.
 #[test]
 fn nothing_reads_nearer_than_the_least_distance_and_everything_just_past_it_does() {
-    for camera in [D435, D405] {
+    for (camera, z) in [(D435, 0.7), (D405, 0.3)] {
         let least = camera.least(K.fx);
         // Five deviations of the matching's error to either side of the farthest disparity the
         // camera searches.
@@ -146,7 +149,38 @@ fn nothing_reads_nearer_than_the_least_distance_and_everything_just_past_it_does
                 .all(|&depth| depth > 0.0),
             "{camera:?} at {past} m"
         );
+
+        let read = wall(z).sensed(camera, 6);
+        let counts: Vec<f32> = (read.depth.iter())
+            .filter(|&&depth| depth > 0.0)
+            .map(|depth| depth / camera.unit as f32)
+            .collect();
+        assert!(
+            counts
+                .iter()
+                .all(|count| (count - count.round()).abs() < 1e-2),
+            "{camera:?} at {z} m"
+        );
+        // The noise spans many counts: the unit is finer than it.
+        let mut whole: Vec<i64> = counts.iter().map(|count| count.round() as i64).collect();
+        whole.sort_unstable();
+        whole.dedup();
+        assert!(
+            whole.len() > 5,
+            "{camera:?} at {z} m reads {} counts",
+            whole.len()
+        );
     }
+    // 20 m is 20,000 counts of a D435's 1 mm and 200,000 of a D405's 0.1 mm, which 16 bits do
+    // not hold: both read its disparity, under a pixel, and only the D435 gives a reading.
+    let (held, past) = (wall(20.0).sensed(D435, 7), wall(20.0).sensed(D405, 7));
+    let margin = disparity_at(D435, 20.0).ceil() as usize + 1;
+    let rows = held.depth.chunks(WIDTH);
+    assert!(
+        rows.flat_map(|row| &row[margin..])
+            .all(|&depth| depth > 0.0)
+    );
+    assert!(past.depth.iter().all(|&depth| depth == 0.0));
 }
 
 #[test]
@@ -226,40 +260,4 @@ fn jitter_reads_between_the_surfaces_by_an_edge_and_nowhere_else() {
         between > 50,
         "{between} readings between the box and the wall"
     );
-}
-
-#[test]
-fn a_reading_is_a_whole_count_of_the_unit_and_none_past_sixteen_bits() {
-    for (camera, z) in [(D435, 0.7), (D405, 0.3)] {
-        let read = wall(z).sensed(camera, 6);
-        let counts: Vec<f32> = (read.depth.iter())
-            .filter(|&&depth| depth > 0.0)
-            .map(|depth| depth / camera.unit as f32)
-            .collect();
-        assert!(
-            counts
-                .iter()
-                .all(|count| (count - count.round()).abs() < 1e-2),
-            "{camera:?} at {z} m"
-        );
-        // The noise spans many counts: the unit is finer than it.
-        let mut whole: Vec<i64> = counts.iter().map(|count| count.round() as i64).collect();
-        whole.sort_unstable();
-        whole.dedup();
-        assert!(
-            whole.len() > 5,
-            "{camera:?} at {z} m reads {} counts",
-            whole.len()
-        );
-    }
-    // 20 m is 20,000 counts of a D435's 1 mm and 200,000 of a D405's 0.1 mm, which 16 bits do
-    // not hold: both read its disparity, under a pixel, and only the D435 gives a reading.
-    let (held, past) = (wall(20.0).sensed(D435, 7), wall(20.0).sensed(D405, 7));
-    let margin = disparity_at(D435, 20.0).ceil() as usize + 1;
-    let rows = held.depth.chunks(WIDTH);
-    assert!(
-        rows.flat_map(|row| &row[margin..])
-            .all(|&depth| depth > 0.0)
-    );
-    assert!(past.depth.iter().all(|&depth| depth == 0.0));
 }

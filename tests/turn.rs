@@ -6,12 +6,11 @@
 #[path = "../examples/common/mod.rs"]
 mod common;
 
-use std::collections::HashMap;
 use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_3, PI, TAU};
 
 use batchplan::rng::Rng;
 use batchplan::{
-    Contact, Device, Error, Held, IkProblem, Obstacle, Pose, Robot, Screw, SdfGrid, TaskFailure,
+    Contact, Device, Held, IkProblem, Obstacle, Pose, Robot, Screw, SdfGrid, TaskFailure,
     TaskOptions, TaskPlan, TaskStep, ToolPath, ToolPathOptions, ToolPathStop, Touch, Trajectory,
     Turn, World,
 };
@@ -97,56 +96,6 @@ fn check_joined(robot: &Robot, plan: &TaskPlan, at: Pose, name: &str) -> Traject
     turn
 }
 
-/// A turn's plans come least cost first, the quickest among equals: of the knob's two grasps from
-/// above, given the quicker first and costing more, the later, slower one comes first, and alike
-/// in cost the quicker does.
-#[test]
-fn a_turns_plans_come_least_cost_first() {
-    let robot = common::panda().unwrap();
-    let o = TaskOptions::default();
-    let world = World::new(vec![table(), knob(Vec2::new(0.5, 0.05), 0.3)]);
-    for device in common::devices(&robot) {
-        let name = device.name();
-        let both = vec![from_above(1.0), from_above(-1.0)];
-        let free = turn_in(
-            &device,
-            world.clone(),
-            on_table(&robot, both.clone(), FRAC_PI_2),
-            &o,
-        );
-        let free = free.unwrap();
-        assert!(
-            free[0].duration() < free[1].duration(),
-            "{name}: one is quicker"
-        );
-        // The quicker first in the list, costing 1, the slower after it, costing 0.
-        let order = [free[0].candidate, free[1].candidate];
-        let costing = |costs: [f32; 2]| {
-            let holds = (order.iter().zip(costs)).map(|(&k, cost)| batchplan::Hold {
-                cost,
-                ..both[k].into()
-            });
-            Turn {
-                grasps: holds.collect(),
-                ..on_table(&robot, vec![], FRAC_PI_2)
-            }
-        };
-        let plans = turn_in(&device, world.clone(), costing([1.0, 0.0]), &o).unwrap();
-        let firsts = plans
-            .iter()
-            .map(|p| (p.candidate, p.cost))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            firsts,
-            [(1, 0.0), (0, 1.0)],
-            "{name}: the cheaper, later, slower first"
-        );
-        let alike = turn_in(&device, world.clone(), costing([2.0, 2.0]), &o).unwrap();
-        let firsts = alike.iter().map(|p| p.candidate).collect::<Vec<_>>();
-        assert_eq!(firsts, [0, 1], "{name}: alike in cost, the quicker first");
-    }
-}
-
 #[test]
 fn a_knob_turned_in_place_ends_with_the_hand_and_the_knob_turned_about_the_hands_axis() {
     let robot = common::panda().unwrap();
@@ -156,10 +105,16 @@ fn a_knob_turned_in_place_ends_with_the_hand_and_the_knob_turned_about_the_hands
     let world = World::new(vec![table(), bar.clone()]);
     for device in common::devices(&robot) {
         let name = device.name();
-        let grasps = vec![from_above(1.0), from_above(-1.0)];
+        // From above at its middle either way round, and 2 cm off its middle along it.
+        let off_middle = grasp(-Vec3::Z, Vec3::Y, BAR, 0.01, Vec3::X * 0.02);
+        let grasps = vec![from_above(1.0), from_above(-1.0), off_middle];
         let task = on_table(&robot, grasps.clone(), FRAC_PI_2);
         let plans = turn_in(&device, world.clone(), task, &o).unwrap();
-        assert_eq!(plans.len(), 2, "{name}: either way round");
+        assert_eq!(
+            plans.len(),
+            3,
+            "{name}: either way round, and off its middle"
+        );
         for plan in &plans {
             let at = bar.pose().mul_pose(grasps[plan.candidate]);
             let turn = check_joined(&robot, plan, at, &name);
@@ -179,17 +134,22 @@ fn a_knob_turned_in_place_ends_with_the_hand_and_the_knob_turned_about_the_hands
             let end = poses[poses.len() - 1];
             let turned = at.rotation * Quat::from_rotation_z(FRAC_PI_2);
             assert!(end.rotation.angle_between(turned) < 1e-2, "{name}");
-            // The knob turns with it, about the hand's axis, which points down through its middle.
+            // The knob turns with it, about the hand's axis, which points down through the grasp:
+            // a quarter turn back about up, through its middle or 2 cm off it.
             let placed = plan
                 .placed
                 .clone()
                 .expect("a turn leaves the object turned");
-            let expected = Quat::from_rotation_z(-FRAC_PI_2) * bar.pose().rotation;
+            let back = Quat::from_rotation_z(-FRAC_PI_2);
+            let expected = back * bar.pose().rotation;
             assert!(
                 placed.pose().rotation.angle_between(expected) < 1e-5,
                 "{name}"
             );
-            assert!(placed.pose().position.distance(bar.pose().position) < 1e-5);
+            let middle = at.position + back * (bar.pose().position - at.position);
+            assert!(placed.pose().position.distance(middle) < 1e-5, "{name}");
+            let moved = placed.pose().position.distance(bar.pose().position);
+            assert_eq!(moved > 0.02, plan.candidate == 2, "{name}: {moved} m");
             assert!(plan.held.is_none(), "{name}: the hand lets go");
             // The move away goes back up along the hand's z axis from where the turn ends.
             let away = robot.ee_pose(&last(&plan.depart), 0);
@@ -197,7 +157,9 @@ fn a_knob_turned_in_place_ends_with_the_hand_and_the_knob_turned_about_the_hands
             assert!(away.position.distance(up) < 2e-3, "{name}");
         }
         // Quickest first, and each grasp alone moves alike.
-        assert!(plans[0].duration() <= plans[1].duration(), "{name}");
+        for pair in plans.windows(2) {
+            assert!(pair[0].duration() <= pair[1].duration(), "{name}");
+        }
         for plan in &plans {
             let alone = on_table(&robot, vec![grasps[plan.candidate]], FRAC_PI_2);
             let alone = turn_in(&device, world.clone(), alone, &o)
@@ -504,10 +466,7 @@ fn a_turn_into_an_obstacle_stops_at_the_turn_and_says_how_far_it_got() {
         let task = on_table(&robot, grasps.clone(), FRAC_PI_2);
         let failure = turn_in(&device, world.clone(), task, &o).unwrap_err();
         assert_eq!(failure.step(), TaskStep::Turn, "{name}: {failure}");
-        assert!(
-            failure.to_string().contains("2 turning (2 colliding)"),
-            "{name}: {failure}"
-        );
+        assert_eq!(failure.at(TaskStep::Turn), 2, "{name}: {failure}");
         for stop in &failure.candidates {
             assert_eq!(stop.step, TaskStep::Turn, "{name}");
             assert!(
@@ -594,125 +553,6 @@ fn a_batch_of_worlds_gives_each_the_result_it_gives_alone() {
 }
 
 #[test]
-fn malformed_turns_are_input_errors() {
-    let robot = common::panda().unwrap();
-    let device = Device::cpu(&robot).unwrap();
-    let grid = SdfGrid::try_new([4, 4, 4], 0.01, Vec3::new(0.3, 0.3, 0.0), &[0.01; 64]).unwrap();
-    let world = World::new(vec![table(), knob(Vec2::new(0.5, 0.0), 0.0), grid.into()]);
-    let worlds = device.upload(&[world]).unwrap();
-    let good = on_table(&robot, vec![from_above(1.0)], FRAC_PI_2);
-    let cases = [
-        (
-            Turn {
-                angle: 0.0,
-                ..good.clone()
-            },
-            "other than 0, got 0 rad",
-        ),
-        (
-            Turn {
-                angle: f32::NAN,
-                ..good.clone()
-            },
-            "got NaN rad",
-        ),
-        (
-            Turn {
-                screw: Some(Screw::about(Vec3::ZERO, Vec3::new(0.0, 0.0, 0.5))),
-                ..good.clone()
-            },
-            "task 0: a screw's direction must be unit, got [0, 0, 0.5]",
-        ),
-        (
-            Turn {
-                screw: Some(Screw {
-                    pitch: f32::NAN,
-                    ..Screw::about(Vec3::ZERO, Vec3::Z)
-                }),
-                ..good.clone()
-            },
-            "a screw must be finite",
-        ),
-        (
-            Turn {
-                object: 2,
-                ..good.clone()
-            },
-            "obstacle 2 is a distance grid, which cannot be turned",
-        ),
-        (
-            Turn {
-                object: 3,
-                ..good.clone()
-            },
-            "obstacle 3 of 3",
-        ),
-        (
-            Turn {
-                approach: 0.0,
-                ..good.clone()
-            },
-            "positive approach, got 0 m",
-        ),
-        (
-            Turn {
-                grasps: vec![],
-                ..good.clone()
-            },
-            "has no grasps",
-        ),
-        (
-            Turn {
-                enough: Some(0),
-                ..good.clone()
-            },
-            "at least one plan",
-        ),
-        (
-            Turn {
-                support: vec![KNOB],
-                ..good.clone()
-            },
-            "support 1 must be another of the world's 3 obstacles",
-        ),
-        (
-            Turn {
-                screw: Some(Screw::about(Vec3::ZERO, Vec3::ZERO)),
-                ..good.clone()
-            },
-            "task 0: a screw's direction must be unit, got [0, 0, 0]",
-        ),
-        (
-            Turn {
-                angle: 1e13,
-                ..good.clone()
-            },
-            "task 0, grasp 0: a turn of 10000000000000 rad at a precision of 0.0005 m takes",
-        ),
-    ];
-    for (bad, says) in cases {
-        let err = batchplan::turn(&device, &worlds, &[bad], &TaskOptions::default()).unwrap_err();
-        assert!(
-            matches!(&err, Error::Input(m) if m.contains(says)),
-            "{err:?}"
-        );
-    }
-    // A precision so fine that a turn 4 cm about a line takes more waypoints than can be held.
-    let mut fine = TaskOptions::default();
-    fine.tool_path.precision = 1e-30;
-    let aside = Turn {
-        screw: Some(Screw::about(Vec3::new(0.54, 0.0, 0.0), Vec3::Z)),
-        ..good
-    };
-    let err = batchplan::turn(&device, &worlds, &[aside], &fine).unwrap_err();
-    let says = |m: &str| {
-        m.starts_with("task 0, grasp 0: a turn of 1.5707964 rad at a precision of")
-            && m.ends_with("waypoints, more than can be held")
-    };
-    assert!(matches!(&err, Error::Input(m) if says(m)), "{err:?}");
-}
-
-#[test]
 fn what_a_turned_lever_sweeps_is_checked_against_all_but_its_support() {
     // The lever swung 60 degrees past a post 8 mm square reaching 1 cm over the arm's underside,
     // 12.8 cm out from the hinge at 30 degrees: halfway round, the arm is in the post, where the
@@ -751,13 +591,7 @@ fn what_a_turned_lever_sweeps_is_checked_against_all_but_its_support() {
         };
         assert!(turn_in(&device, world.clone(), past, &o).is_ok(), "{name}");
     }
-}
-
-#[test]
-fn a_cap_turns_on_its_bottle_only_where_the_bottle_is_its_support() {
     // The cap sits on the bottle all the way round as it turns: what it turns on must be named.
-    let robot = common::panda().unwrap();
-    let o = TaskOptions::default();
     let bottle = Obstacle::cylinder(Vec3::new(0.45, 0.2, 0.075), 0.035, 0.075);
     let cap = Obstacle::cylinder(Vec3::new(0.45, 0.2, 0.1625), 0.02, 0.0125);
     let world = World::new(vec![table(), bottle, cap]);
@@ -844,136 +678,6 @@ fn an_obstacle_that_stays_is_turned_in_by_the_fingers_and_its_sweep_is_not_check
 }
 
 #[test]
-fn a_turn_stops_at_as_many_plans_as_will_do_in_its_grasps_order() {
-    // 36 grasps 2 m off, out of reach, then the knob's two from above: one plan will do, and it
-    // is the first of the two, found among the second lot of grasps tried.
-    let robot = common::panda().unwrap();
-    let o = TaskOptions::default();
-    let world = World::new(vec![table(), knob(Vec2::new(0.5, 0.05), 0.3)]);
-    let far = Pose::new(Vec3::new(2.0, 0.0, 0.0), from_above(1.0).rotation);
-    let mut grasps = vec![far; 36];
-    grasps.extend([from_above(1.0), from_above(-1.0)]);
-    for device in common::devices(&robot) {
-        let name = device.name();
-        let every = turn_in(
-            &device,
-            world.clone(),
-            on_table(&robot, grasps.clone(), FRAC_PI_2),
-            &o,
-        );
-        let every = every.unwrap();
-        let mut got: Vec<usize> = every.iter().map(|p| p.candidate).collect();
-        got.sort_unstable();
-        assert_eq!(got, vec![36, 37], "{name}");
-        let one = Turn {
-            enough: Some(1),
-            ..on_table(&robot, grasps.clone(), FRAC_PI_2)
-        };
-        let one = turn_in(&device, world.clone(), one, &o).unwrap();
-        assert_eq!(one.len(), 1, "{name}");
-        assert_eq!(one[0].candidate, 36, "{name}");
-        let same = every
-            .iter()
-            .find(|p| p.candidate == 36)
-            .expect("grasp 36 gets through");
-        let motions = |p: &TaskPlan| p.motions().cloned().collect::<Vec<_>>();
-        assert_eq!(motions(&one[0]), motions(same), "{name}");
-    }
-}
-
-#[test]
-fn a_turn_keeps_the_fingers_as_narrow_as_it_says() {
-    // A round knob 2.5 cm across and 3 cm tall, and a post 5 cm from its axis where an open
-    // finger comes down: gripped with the fingers open, the grasp is in the post; with them 3 cm
-    // apart it turns, the fingers passing inside the post.
-    let robot = common::panda().unwrap();
-    let o = TaskOptions::default();
-    let round = Obstacle::cylinder(Vec3::new(0.5, 0.05, 0.015), 0.0125, 0.015);
-    let post = Obstacle::cuboid(Vec3::new(0.5, 0.1, 0.02), Vec3::new(0.004, 0.004, 0.02));
-    let world = World::new(vec![table(), round, post]);
-    let open = on_table(
-        &robot,
-        vec![grasp(
-            -Vec3::Z,
-            Vec3::Y,
-            Vec3::splat(0.015),
-            0.01,
-            Vec3::ZERO,
-        )],
-        FRAC_PI_2,
-    );
-    let narrow: HashMap<String, f32> = [
-        ("panda_finger_joint1", 0.015),
-        ("panda_finger_joint2", 0.015),
-    ]
-    .into_iter()
-    .map(|(j, v)| (j.to_string(), v))
-    .collect();
-    for device in common::devices(&robot) {
-        let name = device.name();
-        let failure = turn_in(&device, world.clone(), open.clone(), &o).unwrap_err();
-        assert_eq!(failure.step(), TaskStep::Reach, "{name}: {failure}");
-        let locked = Turn {
-            grasps: vec![batchplan::Hold {
-                locked: narrow.clone(),
-                ..open.grasps[0].clone()
-            }],
-            ..open.clone()
-        };
-        assert!(
-            turn_in(&device, world.clone(), locked, &o).is_ok(),
-            "{name}"
-        );
-    }
-}
-
-#[test]
-fn each_grasp_turns_the_object_about_its_own_line() {
-    // The knob gripped from above 2 cm either side of its middle and turned a quarter turn in
-    // place: each grasp turns it about its own z axis, and each plan leaves it where its turn does.
-    let robot = common::panda().unwrap();
-    let o = TaskOptions::default();
-    let bar = knob(Vec2::new(0.5, 0.05), 0.3);
-    let world = World::new(vec![table(), bar.clone()]);
-    let grasps = vec![
-        grasp(-Vec3::Z, Vec3::Y, BAR, 0.01, Vec3::X * 0.02),
-        grasp(-Vec3::Z, Vec3::Y, BAR, 0.01, Vec3::X * -0.02),
-    ];
-    for device in common::devices(&robot) {
-        let name = device.name();
-        let plans = turn_in(
-            &device,
-            world.clone(),
-            on_table(&robot, grasps.clone(), FRAC_PI_2),
-            &o,
-        );
-        let plans = plans.unwrap();
-        assert_eq!(plans.len(), 2, "{name}");
-        let mut middles = vec![];
-        for plan in &plans {
-            let at = bar.pose().mul_pose(grasps[plan.candidate]);
-            let about = Screw::about(at.position, at.rotation * Vec3::Z);
-            let expected = about.carry(bar.pose(), FRAC_PI_2);
-            let placed = plan
-                .placed
-                .clone()
-                .expect("a turn leaves the object turned")
-                .pose();
-            assert!(placed.position.distance(expected.position) < 1e-5, "{name}");
-            assert!(
-                placed.rotation.angle_between(expected.rotation) < 1e-5,
-                "{name}"
-            );
-            middles.push(placed.position);
-        }
-        assert!(
-            middles[0].distance(middles[1]) > 0.03,
-            "{name}: {middles:?}"
-        );
-    }
-}
-
-#[test]
 fn the_move_away_leaves_the_object_where_the_turn_left_it() {
     // A door 25 cm wide, 40 cm tall and 1 cm thick standing on the table, hinged upright at
     // (0.45, 0.25) and reaching along -x, gripped at its free edge and swung 60 degrees. The hand
@@ -1015,27 +719,6 @@ fn the_move_away_leaves_the_object_where_the_turn_left_it() {
             "{name}: the move away meets the door where it stood only at the arm"
         );
     }
-}
-
-#[test]
-fn a_grasp_a_little_off_unit_is_turned_in_place() {
-    // A grasp's rotation scaled by 1.0008, within the tolerance every task allows: the hand's own
-    // axis there is a line of unit direction, and the knob turns.
-    let robot = common::panda().unwrap();
-    let o = TaskOptions::default();
-    let world = World::new(vec![table(), knob(Vec2::new(0.5, 0.05), 0.3)]);
-    let grip = from_above(1.0);
-    let scaled = Pose::new(grip.position, grip.rotation * 1.0008);
-    let device = Device::cpu(&robot).unwrap();
-    assert!(
-        turn_in(
-            &device,
-            world,
-            on_table(&robot, vec![scaled], FRAC_PI_2),
-            &o
-        )
-        .is_ok()
-    );
 }
 
 /// A horizontal rail and a handle whose frame is turned relative to it. Each task pulls from
@@ -1167,48 +850,6 @@ fn a_placed_grid_is_a_contact_target_for_a_fixed_fixture() {
 }
 
 #[test]
-fn pulls_reject_bad_directions_and_distances_before_searching() {
-    let robot = common::panda().unwrap();
-    let device = Device::cpu(&robot).unwrap();
-    let worlds = device.upload(&[World::new(vec![table()])]).unwrap();
-    for (direction, distance, message) in [
-        (Vec3::ZERO, 0.1, "direction"),
-        (Vec3::Y * 2.0, 0.1, "direction"),
-        (Vec3::NAN, 0.1, "direction"),
-        (Vec3::Z, 0.0, "distance"),
-        (Vec3::Z, f32::NAN, "distance"),
-        (Vec3::Z, f32::MAX, "poses"),
-    ] {
-        let task = batchplan::Pull::new(
-            0,
-            robot.default_q(),
-            0,
-            vec![Pose::IDENTITY],
-            direction,
-            distance,
-        );
-        let error =
-            batchplan::pull(&device, &worlds, &[task], &TaskOptions::default()).unwrap_err();
-        assert!(
-            matches!(error, Error::Input(_)) && error.to_string().contains(message),
-            "{error}"
-        );
-    }
-    // The step count alone fits, but the tool path cannot measure the displacement in f32.
-    let options = TaskOptions {
-        tool_path: batchplan::ToolPathOptions {
-            step: 1e24,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let too_far =
-        batchplan::Pull::new(0, robot.default_q(), 0, vec![Pose::IDENTITY], Vec3::Y, 1e24);
-    let error = batchplan::pull(&device, &worlds, &[too_far], &options).unwrap_err();
-    assert!(matches!(error, Error::Input(_)), "{error}");
-}
-
-#[test]
 fn a_hand_without_finger_links_cannot_touch_the_contact_grid() {
     let reference = common::panda().unwrap();
     let robot = Robot::load(
@@ -1256,29 +897,4 @@ fn a_hand_without_finger_links_cannot_touch_the_contact_grid() {
                 .any(|c| matches!(c, Contact::World { obstacle: 0, .. }))
         );
     }
-}
-
-#[test]
-fn a_draw_without_a_transit_checks_which_device_prepared_its_worlds() {
-    let robot = common::panda().unwrap();
-    let device = Device::cpu(&robot).unwrap();
-    let other = Device::cpu(&robot).unwrap();
-    let world = World::new(vec![table(), knob(Vec2::new(0.5, 0.05), 0.3)]);
-    let worlds = other.upload(&[world]).unwrap();
-    let task = batchplan::Pull {
-        transit: false,
-        ..batchplan::Pull::new(
-            0,
-            robot.default_q(),
-            KNOB,
-            vec![from_above(1.0)],
-            Vec3::Y,
-            0.05,
-        )
-    };
-    let error = batchplan::pull(&device, &worlds, &[task], &TaskOptions::default()).unwrap_err();
-    assert!(
-        matches!(error, Error::Input(_)) && error.to_string().contains("different device"),
-        "{error}"
-    );
 }

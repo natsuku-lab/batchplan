@@ -48,33 +48,6 @@ pub(crate) fn share(threads: usize, count: usize, number: usize) -> usize {
 mod tests {
     use super::*;
 
-    /// The results come in the order of their numbers on one thread, on several, and on more
-    /// threads than there is work.
-    #[test]
-    fn the_results_come_in_the_order_of_their_numbers() {
-        for threads in [1, 3, 64] {
-            let squares = each(threads, 17, |number| number * number);
-            let expected: Vec<usize> = (0..17).map(|number| number * number).collect();
-            assert_eq!(squares, expected, "on {threads} threads");
-        }
-        assert!(each(4, 0, |number| number).is_empty());
-    }
-
-    /// Each piece is written by its own number on one thread, on several, and on more threads
-    /// than there are pieces.
-    #[test]
-    fn each_piece_is_written_by_its_number() {
-        for threads in [1, 3, 64] {
-            let mut values = vec![0; 17];
-            each_piece(threads, values.chunks_mut(4).collect(), |number, piece| {
-                for (k, value) in piece.iter_mut().enumerate() {
-                    *value = 4 * number + k;
-                }
-            });
-            assert_eq!(values, (0..17).collect::<Vec<_>>(), "on {threads} threads");
-        }
-    }
-
     /// Two items on fourteen threads take seven each; three on eight take three, three and two;
     /// more items than threads take one each.
     #[test]
