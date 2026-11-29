@@ -335,6 +335,12 @@ fn wg_frame_bytes(n_stored: usize) -> usize {
 /// KiB of a Radeon 8060S (RADV) took IK of 100 targets 334 ms where their frames in device memory
 /// took 141, and `evaluate` of 4,096 configurations 9.4 ms where it took 3.4 (four rounds
 /// alternated).
+///
+/// Frames always in device memory, measured the same way, were never slower on the Radeon (plans
+/// of 16 problems for two Pandas 47.5 ms against 58.1, `evaluate` of 4,096 configurations of four
+/// UR5es 0.69 against 1.08) and mixed on an M4 Pro: IK with the push at 10 targets for two Pandas
+/// 5.00 against 4.46 ms, but their plans of 16 problems 112.7 against 128.3 and four UR5es'
+/// `evaluate` of 4,096 1.70 against 2.38.
 fn use_wg_frames(robot: &Robot, staged: usize, room: u32) -> bool {
     if robot.self_link_pairs.len() <= UNROLLED_LINK_PAIRS {
         return false;
