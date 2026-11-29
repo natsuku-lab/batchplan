@@ -40,6 +40,7 @@ uv venv .venv --python 3.12 && uv pip install --python .venv/bin/python "lerobot
 In the same `.venv`:
 - Rendering camera videos into an export with MuJoCo: `uv pip install --python .venv/bin/python mujoco fast-simplification`, then `scripts/replay_mujoco.py <dataset> <out_dir>`. It reads `meta/replay.json` (finger joints, cameras), which the exporting example writes.
 - Checking scene bodies (`World::bodies`, `World::load`) against MuJoCo: `(cd python && uv run --with mujoco python ../scripts/validate_bodies.py [scene.xml ...])`, on its own scenes without an argument.
+- Checking an MJCF robot against MuJoCo (kinematics, joints, contact excludes, self-collision, IK, plans): `(cd python && uv run python ../scripts/validate_mjcf.py model.xml [--ee SITE ...] [--lock JOINT=VALUE ...])`. `python/tests/test_mujoco.py` runs both scripts' checks; the dev group's `mujoco-core` brings MuJoCo.
 - Checking USD loading against Pixar's `usd-core`: `uv pip install --python .venv/bin/python usd-core && .venv/bin/python scripts/validate_usd.py`, which runs `examples/usd_fk.rs` (feature `usd`) for batchplan's side.
 
 ## Design rules

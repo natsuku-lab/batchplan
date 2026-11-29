@@ -201,6 +201,13 @@ def test_goals_are_configurations_or_a_pose_per_hand(ur5e_robot):
         bp.plan(device, worlds, [bp.PlanProblem(0, start, (target, None))])
 
 
+def test_ik_takes_targets_as_a_plan_takes_its_goals_poses(ur5e_robot):
+    left, right = bp.Pose((0.4, 0.2, 0.3), DOWN), bp.Pose((0.3, -0.3, 0.4), DOWN)
+    goal = bp.PlanProblem(0, ur5e_robot.default_q, (left, right)).goal
+    problem = bp.IkProblem(0, (left, right))  # was a TypeError
+    assert problem.targets == goal and bp.IkProblem(0, targets=goal).targets == goal
+
+
 def test_pose_goals_out_of_reach_say_so(ur5e_robot):
     device = bp.Device.cpu(ur5e_robot)
     worlds = device.upload([bp.World()])
