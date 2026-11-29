@@ -347,28 +347,69 @@ def carry_long(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     return placed(o, "long_box", goal, result)
 
 
+def surface_of(o: Oracle, bodies: list[str], spacing: float = 0.004) -> bp.Surface:
+    """Points on the top and sides of the boxes of `bodies`, with their normals.
+
+    As the simulator has them: what cameras over the table would see of them.
+
+    LIBRARY: `falls_into` and `rests_on` take a `Surface`, which only cameras or points make: a
+    simulator's (or a caller's) known shapes have no way into one, so they are sampled here.
+    """
+    points, normals = [], []
+    for name in bodies:
+        body = o.model.body(name).id
+        geoms = [g for g in range(o.model.ngeom) if o.model.geom_bodyid[g] == body]
+        for g in geoms:
+            assert o.model.geom_type[g] == mujoco.mjtGeom.mjGEOM_BOX, "a box"
+            half = o.model.geom_size[g]
+            center = o.data.geom_xpos[g]
+            frame = o.data.geom_xmat[g].reshape(3, 3)
+            for k in range(3):
+                for sign in (-1.0, 1.0):
+                    normal = frame[:, k] * sign
+                    if normal[2] < -0.1:
+                        continue
+                    u, v = (j for j in range(3) if j != k)
+                    us = np.arange(-half[u], half[u] + 1e-9, spacing)
+                    vs = np.arange(-half[v], half[v] + 1e-9, spacing)
+                    for a in us:
+                        for b in vs:
+                            local = np.zeros(3)
+                            local[k], local[u], local[v] = sign * half[k], a, b
+                            points.append(center + frame @ local)
+                            normals.append(normal)
+    return bp.Surface(np.array(points), np.array(normals))
+
+
 def bin_drop(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
-    """The right hand picks up a cube and lets it fall into a bin."""
+    """The right hand lets a cube fall into a bin, where `falls_into` finds room by another."""
     cube = on_table(rng, (0.4, 0.5), (-0.12, -0.04), TABLE_TOP + 0.02, math.pi / 4)
-    # The bin empty: the cube that lives in it is out on the table's far edge.
-    o.reset({**PARKED, "cube": cube, "bin_cube": bp.Pose((0.88, -0.3, TABLE_TOP + 0.02))})
+    # The cube already in the bin sits in a corner: room for another lies in the opposite one.
+    corner = np.asarray(PARKED["bin"].position) + np.array((0.03, 0.03, 0.028))
+    o.reset({**PARKED, "cube": cube, "bin_cube": bp.Pose(corner)})
     o.pick(1, "cube")
-    o.world(["cube"])
-    walls = o.index["bin"]
-    # LIBRARY: `falls_into` is not bound in Python, so the release is written by hand: over the
-    # bin's middle, the cube's bottom 2 cm over the walls' tops, falling to the bin's floor.
+    held = o.holds[1][0]
     middle = np.asarray(o.pose("bin").position)
-    rest = TABLE_TOP + 0.008 + 0.02
-    over = 0.068 + 0.02 - 0.008
-    over_bin = bp.Pose((middle[0], middle[1], rest + over), yaw(rng.uniform(0.0, 1.0)))
-    release = bp.Release(over_bin, drop=over)
-    o.place(1, [release], walls)
+    problem = bp.RestProblem(held.object, 0, near=tuple(middle))
+    falls = o.timed(bp.falls_into, o.device, [problem], [surface_of(o, ["bin", "bin_cube"])])[0]
+    if not falls:
+        raise Refused("falls_into: no fall into the bin")
+    o.world(["cube"])
+    # Falls come nearest `near` first, each costing its distance, and one onto the cube already
+    # in the bin is a fall: it is held in. Those deepest under the rim (`sunk`) land on the
+    # bin's floor, so they cost least.
+    result.notes["falls (sunk mm)"] = sorted({round(f.sunk * 1e3) for f in falls})
+    deepest = sorted(falls, key=lambda fall: -fall.sunk)[:16]
+    releases = [bp.Release.from_(fall).replace(cost=-fall.sunk) for fall in deepest]
+    plan = o.place(1, releases, o.index["bin"])
     o.hold(1.0)
     at = np.asarray(o.pose("cube").position)
-    inside = np.abs(at[:2] - middle[:2])
-    result.position_error = float(np.linalg.norm(at[:2] - middle[:2]))
-    result.notes["cube over the bin's floor (mm)"] = round(float(at[2] - rest) * 1e3, 1)
-    return bool(np.all(inside < 0.062 - 0.02) and abs(at[2] - rest) < 0.005)
+    floor = TABLE_TOP + 0.008 + 0.02
+    # How far from where the place expected it to land.
+    result.position_error = distance(o.pose("cube"), plan.placed.pose)
+    result.notes["cube over the bin's floor (mm)"] = round(float(at[2] - floor) * 1e3, 1)
+    inside = bool(np.all(np.abs(at[:2] - middle[:2]) < 0.062 - 0.02))
+    return inside and abs(at[2] - floor) < 0.005
 
 
 def bin_take(o: Oracle, rng: np.random.Generator, result: Result) -> bool:

@@ -64,7 +64,7 @@ expected to fail with the name of its finding (`EXPECTED` in `__main__.py`).
 | d | `handover` | The left hand picks a box toward one end, hands it to the right, which sets it down: the box against its goal. |
 | e | `peg-in-cap` | The right hand holds a cap, the left seats a peg in it from above: how far the peg is off the cap's axis and short of seated. |
 | f | `carry-long` | Two hands pick a long box by its ends and set it down together: the box against its goal. |
-| g1 | `bin-drop` | The right hand lets a cube fall into a bin: whether it lies inside, on the bin's floor. |
+| g1 | `bin-drop` | The right hand lets a cube fall into a bin with a cube in a corner already, where `falls_into` finds room: whether it lies inside, on the bin's floor, and how far from where the place expected it. |
 | g2 | `bin-take` | The right hand takes a cube out of the bin from above and sets it on the table: the cube against its goal. |
 | h | `servo-intruder` | The left hand servos after a target sweeping across while the intruder comes down onto its way, waits and leaves: the statuses, what the steps slowed or halted for, and how far the hand ends from the target. |
 | i | `follower-intruder` | A planned reach runs under a `Follower` while the intruder moves into its way: whether it replans and arrives, and how far the hand ends from its goal. |
