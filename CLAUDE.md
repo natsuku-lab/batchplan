@@ -90,7 +90,7 @@ How the pieces work is in [`docs/architecture.md`](docs/architecture.md) and eac
 - **Continuous joints** are checked and clamped with `Robot::bounds` / `Robot::within`, never `lower` / `upper`.
 - **Timing does not depend on how finely a path is split.** A path split at its spans' middles (`spline::split`) is the same curve and must time within 3% of it (`a_split_path_takes_as_long`): `join` splits paths to space them alike, and tool paths are dense.
 - **Being removed: leave working, add nothing in their style.**
-  - Kernel loops written out as source and algebra generated per robot (`loops_written_out`, `least_squares_wgsl`, `WRITTEN_OUT`): naga's loop counters are off behind one audited `unsafe` block (`build_kernels`), and IK's algebra in ordinary WGSL over vectors, which keeps it in registers without either, replaces them once it is as fast on every class.
+  - Kernel loops written out as source (`loops_written_out`, `WRITTEN_OUT`): naga's loop counters are off behind one audited `unsafe` block (`build_kernels`) and one hand's least squares is ordinary WGSL over vectors (`Chol6`); the loops still written out (over the joints, and over the stacked hands' vectors of four joints) go when what they index stays in registers without a constant index.
   - The cutoff on screened IK seeds (`SCREENED_SEEDS`), which a selection that is a reduction does not need.
   - Type parameters and duplicated functions that exist only to steer the inliner.
   - Private arrays indexed at run time in the collision kernels past 64 link pairs or 32 joints (Mesa's RADV spills them, DX12's FXC refuses them): the answer is spheres placed in the world once per forward-kinematics pass, not more unrolling.

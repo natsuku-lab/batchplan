@@ -183,18 +183,21 @@ const WRITTEN_OUT: usize = 32;
 
 /// `source` with its loops of a known count written out: the body of each
 /// `for (var x = 0u; x < count; x++) {` once per round, with `x` its number, where `count` is a
-/// number, the joints (`n`, `P.n_dof` or `MAX_DOF`: `dof`), `HANDS` (`hands`) or `LINE_STEPS`, up
-/// to `WRITTEN_OUT`, and the body neither breaks nor continues. Written out, every index into the
-/// kernels' private arrays over the joints is a constant, so they stay in registers: Metal and
-/// RADV do not unroll these loops themselves, even with constant counts and no loop counters. With
-/// them left as loops, IK of two hands that share joints took 1.25-1.38x as long on an M4 Pro and
-/// 1.05-1.07x on a Radeon 8060S (six rounds alternated with this build). The source keeps its
-/// loops, to read beside `cpu.rs`.
+/// number, the joints (`n`, `P.n_dof` or `MAX_DOF`: `dof`), `DOF4` (`dof.div_ceil(4)`), `HANDS`
+/// (`hands`) or `LINE_STEPS`, up to `WRITTEN_OUT`, and the body neither breaks nor continues.
+/// Written out, every index into the kernels' private arrays over the joints is a constant, so
+/// they stay in registers: Metal and RADV do not unroll these loops themselves, even with constant
+/// counts and no loop counters. With them left as loops, plans of 16 problems took 1.34-1.36x as
+/// long on a Radeon 8060S and IK of up to 100 targets 1.03-1.14x on an M4 Pro; with only the
+/// stacked hands' loops over four joints to a vector (`DOF4`) left, IK of two hands that share
+/// joints took 1.04-1.07x on the M4 Pro (six rounds alternated with this build). The source keeps
+/// its loops, to read beside `cpu.rs`.
 fn loops_written_out(source: &str, dof: usize, hands: usize) -> String {
     let lines: Vec<&str> = source.lines().collect();
     let count = |bound: &str| {
         let rounds = match bound {
             "n" | "P.n_dof" | "MAX_DOF" => dof,
+            "DOF4" => dof.div_ceil(4),
             "HANDS" => hands,
             "LINE_STEPS" => LINE_SEARCH.len(),
             literal => literal.strip_suffix('u')?.parse().ok()?,
@@ -270,94 +273,6 @@ fn write_out(lines: &[&str], count: &dyn Fn(&str) -> Option<usize>, out: &mut St
     }
 }
 
-/// One hand's damped least squares for a robot of `dof` joints, every sum written out term by
-/// term, so that `jac` and `chol` are indexed by constants alone and stay in registers. Written as
-/// loops in kernels.wgsl (constant counts, no loop counters, [`loops_written_out`] applied), IK
-/// of one hand took 1.3-2.7x as long on an M4 Pro and 1.9-5.5x on a Radeon 8060S, the most for
-/// small batches without collision spheres (six rounds alternated). Mirrors, in `cpu.rs`, the columns
-/// `hand_jacobian` leaves out, `hand_system`, `chol6`, `chol6_solve`, and `add_jt` as `ik_step`
-/// uses it for the step and for the push, in their order of operations.
-fn least_squares_wgsl(dof: usize) -> String {
-    use std::fmt::Write;
-    let jac = |r: usize, j: usize| format!("jac[{}u]", r * dof + j);
-    let chol = |i: usize, j: usize| format!("chol[{}u]", i * 6 + j);
-    let mut w = String::from(
-        "\n// With joints held (P.held), zeroes the columns of jac `moving` leaves out: theirs.\nfn hold_columns() {\n    if (P.held == 1u) {\n",
-    );
-    for j in 0..dof {
-        let _ = writeln!(w, "        if (!moving[{j}u]) {{");
-        for r in 0..6 {
-            let _ = writeln!(w, "            {} = 0.0;", jac(r, j));
-        }
-        w += "        }\n";
-    }
-    w += "    }\n}\n\n// Factors the damped normal matrix in `chol` in place (Cholesky, lower).\nfn chol6() {\n    var s: f32;\n";
-    for i in 0..6 {
-        for j in 0..=i {
-            let _ = writeln!(w, "    s = {};", chol(i, j));
-            for k in 0..j {
-                let _ = writeln!(w, "    s -= {} * {};", chol(i, k), chol(j, k));
-            }
-            if i == j {
-                let _ = writeln!(w, "    {} = sqrt(max(s, 1e-12));", chol(i, j));
-            } else {
-                let _ = writeln!(w, "    {} = s / {};", chol(i, j), chol(j, j));
-            }
-        }
-    }
-    w += "}\n\n// (J J^T + damping^2 I)^-1 b, by the factors in `chol`.\nfn chol6_solve(b: array<f32, 6>) -> array<f32, 6> {\n    var s: f32;\n";
-    for i in 0..6 {
-        let _ = writeln!(w, "    s = b[{i}u];");
-        for k in 0..i {
-            let _ = writeln!(w, "    s -= {} * y{k};", chol(i, k));
-        }
-        let _ = writeln!(w, "    let y{i} = s / {};", chol(i, i));
-    }
-    for i in (0..6).rev() {
-        let _ = writeln!(w, "    s = y{i};");
-        for k in i + 1..6 {
-            let _ = writeln!(w, "    s -= {} * x{k};", chol(k, i));
-        }
-        let _ = writeln!(w, "    let x{i} = s / {};", chol(i, i));
-    }
-    w += "    return array<f32, 6>(x0, x1, x2, x3, x4, x5);\n}\n\n// Hand h's Jacobian into `jac`, and its damped normal matrix, factored, into `chol`.\nfn hand_system(h: u32) {\n    ee_jacobian(h);\n    hold_columns();\n    var s: f32;\n";
-    for r in 0..6 {
-        for c in 0..=r {
-            w += "    s = 0.0;\n";
-            for j in 0..dof {
-                let _ = writeln!(w, "    s += {} * {};", jac(r, j), jac(c, j));
-            }
-            if r == c {
-                w += "    s += P.damping * P.damping;\n";
-            }
-            let _ = writeln!(w, "    {} = s;\n    {} = s;", chol(r, c), chol(c, r));
-        }
-    }
-    w += "    chol6();\n}\n\n// Hand h's step toward its target, J^T (J J^T + damping^2 I)^-1 e, into `dq`.\nfn pose_step(h: u32, dq: ptr<function, array<f32, MAX_DOF>>) {\n    let ep = goal_pos[h].xyz - ee_pos(h);\n    let eo = rot_log(goal_rot[h] * transpose(ee_rot(h))).xyz * P.rotation_weight;\n    hand_system(h);\n    let y = chol6_solve(array<f32, 6>(ep.x, ep.y, ep.z, eo.x, eo.y, eo.z));\n    var s: f32;\n";
-    let transposed = |w: &mut String, x: &str, out: &str| {
-        for j in 0..dof {
-            w.push_str("    s = 0.0;\n");
-            for r in 0..6 {
-                let _ = writeln!(w, "    s += {} * {x}[{r}u];", jac(r, j));
-            }
-            let _ = writeln!(w, "    (*{out})[{j}u] += s;");
-        }
-    };
-    transposed(&mut w, "y", "dq");
-    w += "}\n\n// J^T (J J^T + damping^2 I)^-1 J grad for the system in jac and chol, into `push`.\nfn null_part(push: ptr<function, array<f32, MAX_DOF>>) {\n    var s: f32;\n    var jg: array<f32, 6>;\n";
-    for r in 0..6 {
-        w += "    s = 0.0;\n";
-        for j in 0..dof {
-            let _ = writeln!(w, "    s += {} * grad[{j}u];", jac(r, j));
-        }
-        let _ = writeln!(w, "    jg[{r}u] = s;");
-    }
-    w += "    let z = chol6_solve(jg);\n";
-    transposed(&mut w, "z", "push");
-    w += "}\n";
-    w
-}
-
 /// The robot-specific part of the kernels: forward kinematics, the end effector's Jacobian and
 /// the collision cost, written out link by link. Each link's frame (`rot_i`, `pos_i`) and collision
 /// wrench (`force_i`, `moment_i`, about the world origin) is its own private variable indexed only
@@ -368,10 +283,7 @@ fn robot_wgsl(robot: &Robot) -> String {
     use std::fmt::Write;
     let links = &robot.links;
     let dof = robot.dof();
-    let mut w = format!(
-        "const MAX_DOF: u32 = {dof}u;\nconst JAC_LEN: u32 = {}u;\n",
-        6 * dof
-    );
+    let mut w = format!("const MAX_DOF: u32 = {dof}u;\n");
     // Joint motion per unit of the actuated joint: the multiplier for a linear curve, the curve's
     // slope at the current configuration (computed by fk) for others.
     let nonlinear = |i: usize| {
@@ -447,15 +359,16 @@ fn robot_wgsl(robot: &Robot) -> String {
     let hands = &robot.ee_links;
     let _ = writeln!(w, "\nconst HANDS: u32 = {}u;", hands.len());
     // IK solves hands that share joints as one system (`ik_step`), whose Jacobian is a single
-    // value for other robots: their kernels never touch it. Every robot factors its system in
-    // `STACK_CHOL` values, one hand's 36 where no hands share joints.
+    // value for other robots, as its factor in `chol` (`STACK_CHOL`) is: their kernels never touch
+    // either, one hand's system being a `Chol6`.
     let stacked = robot.hands_share_joints();
     let stack = if stacked { 6 * hands.len() } else { 6 };
+    let dof4 = dof.div_ceil(4);
     let _ = writeln!(
         w,
-        "const STACKED: bool = {stacked};\nconst STACK: u32 = {stack}u;\nconst STACK_JAC: u32 = {}u;\nconst STACK_CHOL: u32 = {}u;",
-        if stacked { stack * dof } else { 1 },
-        stack * stack,
+        "const STACKED: bool = {stacked};\nconst STACK: u32 = {stack}u;\nconst STACK_JAC4: u32 = {}u;\nconst STACK_CHOL: u32 = {}u;",
+        if stacked { stack * dof4 } else { 1 },
+        if stacked { stack * stack } else { 1 },
     );
     let cases = |w: &mut String, body: &dyn Fn(&mut String, usize)| {
         w.push_str("    switch h {\n");
@@ -483,12 +396,11 @@ fn robot_wgsl(robot: &Robot) -> String {
             hands[0]
         );
     }
-    w += "\n// Hand h's Jacobian into `jac` (6 x MAX_DOF, row-major; rotation rows scaled by\n";
+    w += "\n// Hand h's Jacobian into `jac_p` and `jac_o` (rotation columns scaled by\n";
     w += "// P.rotation_weight), its moving joints root first, mimic joints adding into their leader.\n";
     w += "fn ee_jacobian(h: u32) {\n";
-    for k in 0..6 * dof {
-        let _ = writeln!(w, "    jac[{k}u] = 0.0;");
-    }
+    w += "    jac_p = array<vec3<f32>, MAX_DOF>();\n";
+    w += "    jac_o = array<vec3<f32>, MAX_DOF>();\n";
     cases(&mut w, &|w, ee| {
         for (i, d) in robot.chain(ee) {
             let _ = writeln!(
@@ -504,17 +416,14 @@ fn robot_wgsl(robot: &Robot) -> String {
                     "            let jp = m * cross(a, pos_{ee} - pos_{i});\n            let jo = m * a * P.rotation_weight;"
                 );
             }
-            for (r, c) in ["jp.x", "jp.y", "jp.z", "jo.x", "jo.y", "jo.z"]
-                .iter()
-                .enumerate()
-            {
-                let _ = writeln!(w, "            jac[{r}u * MAX_DOF + {d}u] += {c};");
-            }
+            let _ = writeln!(
+                w,
+                "            jac_p[{d}u] += jp;\n            jac_o[{d}u] += jo;"
+            );
             w.push_str("            }\n");
         }
     });
     w += "}\n";
-    w += &least_squares_wgsl(dof);
     w += "\n// Marks in `moving` the joints hand h moves.\nfn mark_moving(h: u32) {\n";
     cases(&mut w, &|w, ee| {
         for (_, d) in robot.chain(ee) {
@@ -1405,8 +1314,8 @@ fn build_kernels(
     // end; these kernels have none (`kernel_loops_are_counted`). Each loop is a `for` over a `u32`
     // whose body leaves the counter alone and whose step is `++`, `+= LANES` (1 or 8) or
     // `+= WORKGROUP` (64) up to a bound, or `>>= 1u` down to zero. The bounds are constants of the
-    // robot (MAX_DOF, HANDS, STACK, LINE_STEPS, MAX_HISTORY) or counts the host sets and checks
-    // before a dispatch: joints, spheres, pairs and obstacles of buffers this backend sized
+    // robot (MAX_DOF, DOF4, HANDS, STACK, LINE_STEPS, MAX_HISTORY) or counts the host sets and
+    // checks before a dispatch: joints, spheres, pairs and obstacles of buffers this backend sized
     // (`RobotBuffers`, `upload_worlds`); items within `u32` (`device::fits_batch`); shapes
     // (`Device::check_batch`); at least 7 control points (`Device::trajopt`, `PlanOptions::check`,
     // so `P.points - 3u` and `- 6u` do not wrap), at least one sample per span and 1 to MAX_HISTORY
@@ -2994,6 +2903,7 @@ mod tests {
                     shapes: vec![crate::Obstacle::cuboid(Vec3::ZERO, Vec3::splat(0.05))],
                     touch_links: vec![],
                     spheres: crate::SphereOptions::default(),
+                    inertial: None,
                 })
                 .expect("the box attaches")
         };

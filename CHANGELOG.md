@@ -141,6 +141,10 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   driver's shader cache empty. The pipelines for distance grids are built by the first upload of
   a world that holds one (0.93 s on the M4 Pro, 0.29 s on the Radeon) or by `Device::warmup`
   before it, for every robot on the device, and with the kernels of any robot shape built after.
+- IK of two hands that share joints takes less again on a GPU, their stacked system held four
+  joints to a vector: against the build without it, six rounds alternated, 10-20% less on a
+  Radeon 8060S and up to 5% less on an M4 Pro. One hand's least squares is ordinary WGSL in
+  place of code generated per robot, at the same speed.
 
 ### Fixed
 
