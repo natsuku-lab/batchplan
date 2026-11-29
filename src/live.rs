@@ -1257,7 +1257,6 @@ fn track(robot: &Robot, state: &JointState, qdot: &[f32], dt: f32) -> JointState
 /// The acceleration with which one joint alone makes for a velocity `change` away: reaching it
 /// without overshooting it, since easing an acceleration to zero at the jerk limit gains about
 /// a²/2j + a dt/2 more, and within its acceleration limit.
-#[inline(always)]
 fn alone(change: f32, amax: f32, jmax: f32, dt: f32) -> f32 {
     let settle = jmax * ((dt * dt / 4.0 + 2.0 * change.abs() / jmax).sqrt() - dt / 2.0);
     (change.signum() * settle.min(change.abs() / dt)).clamp(-amax, amax)

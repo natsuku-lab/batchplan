@@ -141,6 +141,11 @@ fn subjects() -> Result<Vec<Subject>> {
     let slide = r#"<joint name="slide" type="prismatic"><parent link="base"/>
         <child link="carriage"/><axis xyz="1 0 0"/>
         <limit lower="-0.5" upper="0.5" velocity="0.5" effort="1"/></joint>"#;
+    let fixed_at_end = r#"<joint name="slide" type="fixed"><parent link="base"/>
+        <child link="carriage"/><origin xyz="0.5 0 0"/></joint>"#;
+    let pinned = r#"<joint name="slide" type="prismatic"><parent link="base"/>
+        <child link="carriage"/><axis xyz="1 0 0"/>
+        <limit lower="0.5" upper="0.5" velocity="0.5" effort="1"/></joint>"#;
     let rigid = r#"<joint name="elbow2" type="fixed"><parent link="fore"/><child link="fore2"/>
         <origin xyz="0 0 0.2"/></joint>"#;
     let follower = r#"<joint name="elbow2" type="revolute"><parent link="fore"/>
@@ -191,11 +196,35 @@ fn subjects() -> Result<Vec<Subject>> {
             "follower",
             chain("follower", fixed, follower)?,
             0,
-            bent,
+            bent.clone(),
             false,
         ),
         arm("two-pandas0", two.clone(), 0, two_start.clone(), false),
         arm("two-pandas1", two, 1, two_start, false),
+        // The slide chain with its slide at the end of its travel, the same arm with the slide
+        // fixed there, and with the slide's travel shut to that one place: a joint held at rest
+        // in the solve is to move the hand as one that is not there.
+        arm(
+            "slide-end",
+            chain("slide-end", slide, rigid)?,
+            0,
+            [vec![0.5], bent.clone()].concat(),
+            false,
+        ),
+        arm(
+            "slide-fixed",
+            chain("slide-fixed", fixed_at_end, rigid)?,
+            0,
+            bent.clone(),
+            false,
+        ),
+        arm(
+            "slide-pinned",
+            chain("slide-pinned", pinned, rigid)?,
+            0,
+            [vec![0.5], bent].concat(),
+            false,
+        ),
         Subject {
             name: "panda-j7",
             robot: wrist,

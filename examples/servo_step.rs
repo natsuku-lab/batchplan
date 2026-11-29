@@ -1,12 +1,13 @@
 //! Times single servo steps of the Panda on a CPU device, each call timed on its own: a `Normal`
 //! step without collision spheres and one with them, 30 steps into a 10 cm reach among a table
 //! and two boxes none of the arm comes near, and the first `Slowing` step toward a wall. Prints
-//! the best, the lower quartile and the median of 4000 calls of each, at a damping (0.05), on a
-//! device of `threads` threads (0, one per core, as `Device::cpu`): a step's collision check is
-//! handed to the device's threads, which costs a device of one thread per core several times what
-//! the step's own work does.
+//! the best, the lower quartile and the median of `calls` calls of each (4000), at a damping
+//! (0.05), on a device of `threads` threads (0, one per core, as `Device::cpu`): a step's collision
+//! check is handed to the device's threads, which costs a device of one thread per core several
+//! times what the step's own work does. `only` (`bare`, `spheres` or `slowing`) times one of them,
+//! as for counting a step's instructions: the difference between two runs of different `calls`.
 //!
-//!   cargo run --release --example servo_step [-- damping [threads]]
+//!   cargo run --release --example servo_step [-- damping [threads [calls [only]]]]
 
 #[path = "common/mod.rs"]
 mod common;
@@ -21,25 +22,24 @@ use batchplan::{
 
 type Result<T> = std::result::Result<T, batchplan::Error>;
 
-const CALLS: usize = 4000;
-
-/// The best, lower quartile and median time of `CALLS` steps from `state` (microseconds).
+/// The best, lower quartile and median time of `calls` steps from `state` (microseconds).
 fn timed(
+    calls: usize,
     device: &Device,
     worlds: &Worlds,
     state: &JointState,
     target: Pose,
     o: &ServoOptions,
 ) -> Result<[f64; 3]> {
-    let mut times = Vec::with_capacity(CALLS);
-    for _ in 0..CALLS {
+    let mut times = Vec::with_capacity(calls);
+    for _ in 0..calls {
         let started = Instant::now();
         let step = batchplan::servo(device, worlds, 0, state, target, o)?;
         times.push(started.elapsed().as_secs_f64() * 1e6);
         drop(step);
     }
     times.sort_by(f64::total_cmp);
-    Ok([times[0], times[CALLS / 4], times[CALLS / 2]])
+    Ok([times[0], times[calls / 4], times[calls / 2]])
 }
 
 fn main() -> Result<()> {
@@ -48,6 +48,11 @@ fn main() -> Result<()> {
     let threads = args
         .get(2)
         .map_or(0, |t| t.parse().expect("a number of threads"));
+    let calls = args
+        .get(3)
+        .map_or(4000, |c| c.parse().expect("a number of calls"));
+    let only = args.get(4).map(String::as_str);
+    let timing = |case: &str| only.is_none_or(|only| only == case);
     let o = ServoOptions {
         damping,
         ..Default::default()
@@ -89,11 +94,13 @@ fn main() -> Result<()> {
             ServoStatus::Normal,
             "a step in motion, nothing near"
         );
-        print(
-            &format!("normal, {kind}"),
-            timed(&device, &worlds, &state, target, &o)?,
-        );
-        if kind != "spheres" {
+        if timing(if kind == "spheres" { "spheres" } else { "bare" }) {
+            print(
+                &format!("normal, {kind}"),
+                timed(calls, &device, &worlds, &state, target, &o)?,
+            );
+        }
+        if kind != "spheres" || !timing("slowing") {
             continue;
         }
         // Toward a wall 25 cm ahead of the hand: the first step that slows.
@@ -118,7 +125,7 @@ fn main() -> Result<()> {
         };
         print(
             &format!("slowing, {kind}"),
-            timed(&device, &walled, &slowing, toward, &o)?,
+            timed(calls, &device, &walled, &slowing, toward, &o)?,
         );
     }
     Ok(())
