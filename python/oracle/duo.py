@@ -39,6 +39,7 @@ DUO = Description(
             closed=0.0,
             joints={f"{side}_finger": OPEN, f"{side}_finger_mimic": OPEN},
             gap=2 * OPEN,
+            closed_joints={f"{side}_finger": 0.0},
         )
         for side in SIDES
     ),

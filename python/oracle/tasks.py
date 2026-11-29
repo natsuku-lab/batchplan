@@ -530,7 +530,6 @@ def follower_intruder(o: Oracle, rng: np.random.Generator, result: Result) -> bo
     stopped_for: set[str] = set()
     last = None
     dt = 0.01
-    replans = 0
     for k in range(round((3 * duration + 6) / dt)):
         now = k * dt
         # In from the table's far side, in place before the hand is a tenth of the way.
@@ -547,20 +546,8 @@ def follower_intruder(o: Oracle, rng: np.random.Generator, result: Result) -> bo
         command(o, tick.state, dt)
         if len(o.measured.touched) > touched and "first touch" not in result.notes:
             result.notes["first touch"] = f"{now:.2f} s, {kind}"
-        if isinstance(last, bp.FollowStatus.Arrived):
+        if isinstance(last, (bp.FollowStatus.Arrived, bp.FollowStatus.Blocked)):
             break
-        if isinstance(last, bp.FollowStatus.Blocked):
-            # LIBRARY: a blocked follower is done; the guide says to plan again from where the
-            # robot rests, so the oracle plans once more and follows that.
-            if replans:
-                break
-            replans += 1
-            again = bp.PlanProblem(0, o.q(), [goal, None])
-            plans = o.timed(bp.plan, o.device, worlds, [again])
-            if plans.best(0) is None:
-                result.notes["plan from blocked"] = str(plans.failures[0])
-                break
-            follower = bp.Follower(o.robot, 0, bp.Trajectory(o.robot, plans.best(0), 0.4), now)
     o.hold(0.3)
     result.position_error = distance(o.hand_pose(0), goal)
     result.rotation_error = angle_between(o.hand_pose(0), goal)
@@ -568,8 +555,6 @@ def follower_intruder(o: Oracle, rng: np.random.Generator, result: Result) -> bo
     if stopped_for:
         result.notes["stopped for"] = sorted(stopped_for)
     result.notes["planned (s)"] = round(duration, 2)
-    if replans:
-        result.notes["planned again from blocked"] = replans
     arrived = isinstance(last, bp.FollowStatus.Arrived)
     return arrived and statuses.get("Replanned", 0) > 0 and result.position_error < 0.005
 

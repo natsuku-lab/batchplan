@@ -47,8 +47,7 @@ def explain(failure: bp.TaskFailure) -> str:
     steps: dict[str, int] = {}
     pairs: dict[str, int] = {}
     for stop in failure.candidates:
-        step = repr(stop.step).rsplit(".", 1)[-1]
-        key = f"{step}: {type(stop.why).__name__ if stop.why else 'no path'}"
+        key = f"{stop.step.name}: {type(stop.why).__name__ if stop.why else 'no path'}"
         steps[key] = steps.get(key, 0) + 1
         for contact in stop.contacts[:2]:
             if isinstance(contact, bp.Contact.World):
@@ -84,7 +83,8 @@ class Oracle:
         self.robot = robot or description.load()
         self.device = bp.Device.gpu(self.robot) if device == "gpu" else bp.Device.cpu(self.robot)
         self.device.warmup()
-        if device == "gpu":
+        self.on_gpu = device == "gpu"
+        if self.on_gpu:
             self.warm_holding()
         self.model = mujoco.MjModel.from_xml_path(str(scene))
         self.data = mujoco.MjData(self.model)
@@ -110,12 +110,25 @@ class Oracle:
         self.measured = Measured()
         # What each hand holds: its hold, and the body's name.
         self.holds: dict[int, tuple[bp.Held, str]] = {}
-        # LIBRARY: naming the finger joints' closed values here is refused for a collision model
-        # fitted with the fingers locked; the guides' own example names none, as this does.
         self.grippers = [
-            self.robot.gripper(k, bp.GripperCalibration(hand.gap, 0.0, {}))
+            self.robot.gripper(k, bp.GripperCalibration(hand.gap, 0.0, hand.closed_joints))
             for k, hand in enumerate(description.hands)
         ]
+
+    def warm_onto(self, support: bp.Held, held: bp.Held) -> None:
+        """Builds the GPU kernels of the three robots a place of `held` onto `support` runs on.
+
+        As `docs/devices.md` says: holding the support, holding both, and holding both with the
+        object let touch the support.
+        """
+        holding = self.robot.attach(support.attachment(self.robot))
+        touching = held.replace(touch_links=[*held.touch_links, f"held by hand {support.hand}"])
+        for robot in (
+            holding,
+            holding.attach(held.attachment(holding)),
+            holding.attach(touching.attachment(holding)),
+        ):
+            self.device.with_robot(robot).warmup()
 
     def warm_holding(self) -> None:
         """Builds the GPU kernels for holding something in each hand, and in every hand at once.
@@ -344,18 +357,7 @@ class Oracle:
     def grasps(
         self, hand: int, obstacle: bp.Obstacle, floor: float, options: bp.ShapeGraspOptions
     ) -> tuple[bp.Pose, ...]:
-        """Grasps of a primitive as it stands, the fingers kept 5 mm over `floor`.
-
-        LIBRARY: with a floor, `grasps` leaves out side grasps that point up by any amount, as
-        grasps from below: a cylinder the simulator has settled 0.1 mrad off upright loses half
-        its side grasps. So an obstacle within a degree of upright is set upright first.
-        """
-        rotation = np.asarray(obstacle.pose.rotation, dtype=float)
-        x, y, _, _ = rotation
-        if 2.0 * math.hypot(x, y) < math.radians(1.0):
-            z, w = rotation[2], rotation[3]
-            upright = (0.0, 0.0, z / math.hypot(z, w), w / math.hypot(z, w))
-            obstacle = obstacle.placed(bp.Pose(obstacle.pose.position, upright))
+        """Grasps of a primitive as it stands, the fingers kept 5 mm over `floor`."""
         return bp.grasps(obstacle, self.grippers[hand], options.replace(floor=floor + 0.005))
 
     def pick(
@@ -432,6 +434,8 @@ class Oracle:
         without = [name] + ([self.holds[onto][1]] if onto is not None else [])
         worlds = self.upload(self.world(without))
         support_hold = self.holds[onto][0] if onto is not None else None
+        if support_hold is not None and self.on_gpu:
+            self.warm_onto(support_hold, held)
         task = bp.Place(
             0, self.q(), held, releases, support=support, onto=support_hold, lower=lower
         )

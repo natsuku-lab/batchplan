@@ -34,6 +34,9 @@ class Hand:
     joints: dict[str, float]
     # The pads' distance apart when open, for `GripperCalibration.loaded_gap`.
     gap: float
+    # The finger joints' values with the pads together, for `GripperCalibration.closed`: none
+    # where the gripper's openings are not known.
+    closed_joints: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

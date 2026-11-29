@@ -15,8 +15,8 @@ Read the section for the task you are building. `AGENTS.md`'s table gives the ca
 
 ## Pick and place (`pick_place`, `cylinder_lying`, `cylinder_standing`)
 
-- **Gripper:** `robot.gripper(hand, GripperCalibration(gap, 0.0, {}))`. Naming the finger joints' closed values is refused for a collision model fitted with the fingers locked.
-- **Grasps:** `grasps(obstacle as it stands in the world, gripper, ShapeGraspOptions(floor=support top + 5 mm))`. With a floor, side grasps that point up by any amount count as grasps from below and are dropped, so a prop the simulator settled a hair off upright loses half of them: set an obstacle within a degree of upright exactly upright before asking (`Oracle.grasps`).
+- **Gripper:** `robot.gripper(hand, GripperCalibration(gap, 0.0, closed))`, `closed` the finger joints' values with the pads together (`Hand.closed_joints`). With a collision model fitted with the fingers locked, a hold at another opening than the loaded one is refused: grasp at the loaded opening, or fit the model with the fingers free.
+- **Grasps:** `grasps(obstacle as it stands in the world, gripper, ShapeGraspOptions(floor=support top + 5 mm))`.
 - **Steering the grasp** (from the side, from one side): filter the poses, or price them with `Hold(pose, cost=...)` so the cheapest plan that gets through runs first. Plans that get through come back least cost first.
 - **After closing,** measure the grasp the fingers settled on, `object_pose.inverse().mul_pose(hand_pose)`, and hold that (`held.replace(grasp=...)`): the planned grasp is off by the slip.
 - **Place:** the world without the object, `place_poses(held.object, goal, turns)` with the goal's height its resting height on the support, `Place.support` the table.
@@ -30,6 +30,7 @@ Pick toward one end (`ShapeGraspOptions(along=0.75)`), then `Handover(robot, wor
 - A hold is one shape and a pick's fingers may touch one part of a body: a hollow support gripped across two walls is picked as the solid cylinder around it, in its parts' place in the world.
 - The support is where the docs say: `robot.ee_pose(q, onto.hand).mul_pose(onto.grasp.inverse())`.
 - **`Place.lower` must exceed how deep the object goes in.** Otherwise the move in begins with the object inside the support, which the transit may not touch, and every candidate stops at `Transit: no path` with no contacts.
+- On a GPU the place runs on three robots, whose kernels its first call builds inside its planning time: `Oracle.place` warms them first (`Oracle.warm_onto`), as `docs/devices.md` says.
 - Present the support with a `plan` holding it (`PlanProblem(..., holding=held)`) where the other arm reaches over it, and grip it from the side, away from where the other arm comes down.
 
 ## Two hands on one object (`carry_long`)
@@ -48,4 +49,4 @@ Pick toward one end (`ShapeGraspOptions(along=0.75)`), then `Handover(robot, wor
 
 ## Following a plan while the world moves (`follower_intruder`)
 
-`Follower.tick(device, worlds, now, measured_state)` each period, the worlds uploaded again. An obstacle must be in place before the hand comes near it, or every tick reads `Collides`. A follower that ends `Blocked` is done: plan again from where the robot rests and follow that, and record it.
+`Follower.tick(device, worlds, now, measured_state)` each period, the worlds uploaded again. An obstacle must be in place before the hand comes near it, or every tick reads `Collides`. A follower that ends `Blocked` found no way on: record it as the task's result.
