@@ -513,18 +513,18 @@ These settings are part of the measured workload.
 
 Planning runs on spheres. `benchmark --meshes` checks each successful plan against the meshes with [`MeshModel`](robots.md#checking-against-meshes), at 4× the planner's validation density.
 
-cuRobo's hand-tuned Panda spheres leave parts of its meshes uncovered, by up to 18 mm on `panda_link5`, so a path that only just clears the spheres can graze an obstacle on the meshes. That is why plans keep a [clearance](planning.md#planning-a-path) away from their ends, wider while searching than while shortcutting. On the Ryzen, one run each:
+cuRobo's hand-tuned Panda spheres leave parts of its meshes uncovered, by up to 18 mm on `panda_link5`, so a path that only just clears the spheres can graze an obstacle on the meshes. That is why plans keep a [clearance](planning.md#planning-a-path) away from their ends, wider while searching than while shortcutting. On the Ryzen's CPU device, one run each on 2026-11-29 at 01d4f77, at a load of 16 to 30 (the runs' own threads included):
 
 | Clearance, searching / shortcutting | Plan | Clear on the meshes | Path length (median) | Planning, problems/s |
 |---|---|---|---|---|
-| none | 95.5% | 56.8% | 3.43 rad | 26,991 |
-| 1 cm / 1 cm | 98.0% | 92.7% | 3.46 rad | 23,405 |
-| 1.5 cm / 1 cm (the default) | 98.0% | 93.1% | 3.46 rad | 22,822 |
-| 2 cm / 0.75 cm | 98.0% | 92.2% | 3.46 rad | 22,852 |
-| 2 cm / 1.25 cm | 98.0% | 93.5% | 3.46 rad | 23,587 |
-| 2 cm / 2 cm | 98.0% | 93.9% | 3.50 rad | 23,189 |
+| none | 95.5% | 56.5% | 3.43 rad | 42,853 |
+| 1 cm / 1 cm | 97.9% | 92.6% | 3.46 rad | 35,967 |
+| 1.5 cm / 1 cm (the default) | 97.9% | 92.9% | 3.46 rad | 35,368 |
+| 2 cm / 0.75 cm | 97.9% | 91.8% | 3.46 rad | 35,653 |
+| 2 cm / 1.25 cm | 97.9% | 93.3% | 3.46 rad | 35,187 |
+| 2 cm / 2 cm | 97.9% | 93.5% | 3.50 rad | 34,489 |
 
-Without clearance, paths pull taut against the spheres: they are the shortest, but the judge's denser samples find some of them touching, and 4 in 10 problems end with a path that touches the meshes. Below 1 cm in shortcuts, paths get no shorter but graze the meshes more often. On these spheres, a clearance costs 13–15% of planning throughput and its width little: the runs that keep one are within 4% of each other, all set by the longest searches, which helpers speed.
+Without clearance, paths pull taut against the spheres: they are the shortest, but the judge's denser samples find some of them touching, and 4 in 10 problems end with a path that touches the meshes. Below 1 cm in shortcuts, paths get no shorter but graze the meshes more often. On these spheres, a clearance costs 16–20% of planning throughput and its width little: the runs that keep one are within 5% of each other, all set by the longest searches, which helpers speed.
 
 Spheres fitted to the meshes (`--spheres fitted`) cover them completely, but their 3 cm overhang puts most of these tight scenes' starts or goals in collision: 40% of the problems have free ends on them.
 
@@ -538,16 +538,17 @@ analysis.
 
 The greedy cover finds a candidate's samples in columns as wide as the median candidate reaches,
 and growing the spheres to their samples finds a sample's spheres among about one cell per
-sphere. With those, against `b6ffaaa` without them, in three alternating rounds on the M4 Pro
-with one caller thread, at a load of 3.0 to 3.8, with the same checksums; the best and the
-second-best of the rounds' best times, in milliseconds:
+sphere. Against `b6ffaaa` without them, in three alternating rounds on the M4 Pro, they took 7 to
+23% off each fit below, with the same checksums. On 2026-11-29 at 01d4f77, in three alternating
+rounds of the one-unit and sixteen-unit builds on the M4 Pro with one caller thread, at a load of
+4.8 to 5.6, the best and the second-best of the rounds' best times, in milliseconds:
 
-| Model / sphere budget | One unit before | One unit after | Sixteen before | Sixteen after |
-|---|---:|---:|---:|---:|
-| Stand / 512 | 339.4 / 344.1 | 262.5 / 263.3 | 353.4 / 354.1 | 272.3 / 278.8 |
-| Panda / 1,200 | 314.6 / 315.4 | 266.2 / 270.4 | 321.6 / 321.6 | 274.6 / 281.3 |
-| SO-101 / 700 | 126.6 / 127.4 | 116.8 / 117.8 | 130.4 / 131.1 | 120.9 / 124.2 |
-| UR5e / 1,200 | 219.5 / 220.1 | 193.7 / 194.7 | 225.6 / 225.7 | 198.6 / 204.9 |
+| Model / sphere budget | One unit | Sixteen units |
+|---|---:|---:|
+| Stand / 512 | 280.5 / 281.4 | 285.7 / 287.0 |
+| Panda / 1,200 | 283.3 / 283.5 | 286.6 / 287.0 |
+| SO-101 / 700 | 124.4 / 124.6 | 126.8 / 127.1 |
+| UR5e / 1,200 | 207.7 / 208.7 | 209.7 / 210.2 |
 
 ```bash
 cargo run --release --example fitting -- 1 stand 512 0 3
