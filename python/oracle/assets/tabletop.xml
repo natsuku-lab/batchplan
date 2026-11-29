@@ -40,6 +40,11 @@
       <freejoint name="can_standing"/>
       <geom class="prop" type="cylinder" size="0.025 0.05" rgba="0.3 0.7 0.4 1"/>
     </body>
+    <!-- A bar long enough for two hands to hold at once, to pass from one to the other. -->
+    <body name="bar" pos="0.45 0.15 0.715">
+      <freejoint name="bar"/>
+      <geom class="prop" type="box" size="0.015 0.08 0.015" rgba="0.9 0.5 0.1 1"/>
+    </body>
     <body name="cube" pos="0.4 0.3 0.72">
       <freejoint name="cube"/>
       <geom class="prop" type="box" size="0.02 0.02 0.02" rgba="0.9 0.75 0.2 1"/>

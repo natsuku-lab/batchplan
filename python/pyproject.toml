@@ -28,6 +28,8 @@ dev = [
 [tool.maturin]
 module-name = "batchplan._native"
 profile = "release"
+# The oracle is a release check of the package, not part of it.
+exclude = [{ path = "oracle/**", format = "sdist" }]
 
 [tool.uv]
 # Rebuild the extension when the bindings or the library change.
@@ -52,7 +54,9 @@ ignore = ["D100", "D103", "D104"]
 convention = "google"
 
 [tool.ruff.lint.isort]
-known-first-party = ["batchplan", "conftest"]
+known-first-party = ["batchplan", "conftest", "oracle"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# The oracle (oracle/), a release check beside the package, which one test runs.
+pythonpath = ["."]

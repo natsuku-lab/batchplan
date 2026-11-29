@@ -16,7 +16,8 @@ import mujoco
 import numpy as np
 
 import batchplan as bp
-from oracle import robot as duo
+from oracle import duo
+from oracle.description import Description
 
 SAMPLES = 2000
 
@@ -36,11 +37,13 @@ def scene_world(robot: bp.Robot, scene) -> bp.World:
     return world.replace(touch=world.always_touching(robot))
 
 
-def mujoco_pairs(model, data, q: np.ndarray, qpos: np.ndarray) -> set[frozenset]:
+def mujoco_pairs(
+    model, data, q: np.ndarray, qpos: np.ndarray, fingers: dict[str, float]
+) -> set[frozenset]:
     """The pairs of the robot's bodies MuJoCo finds touching at `q`, the fingers open."""
     data.qpos[:] = model.qpos0
     data.qpos[qpos] = q
-    for name, value in duo.FINGERS.items():
+    for name, value in fingers.items():
         data.qpos[model.joint(name).qposadr[0]] = value
     mujoco.mj_forward(model, data)
     pairs = set()
@@ -52,24 +55,17 @@ def mujoco_pairs(model, data, q: np.ndarray, qpos: np.ndarray) -> set[frozenset]
     return pairs
 
 
-def main() -> None:
-    """Prints the qualification, and writes the spheres with `--write`."""
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--write", action="store_true", help="save the fitted spheres")
-    args = parser.parse_args()
-
+def qualify(description: Description, scenes: list, write: bool) -> None:
+    """Prints a robot's qualification against MuJoCo, and writes its spheres if `write`."""
+    fingers = {name: v for hand in description.hands for name, v in hand.joints.items()}
+    options = description.options(fitted=False)
     sited = bp.Robot.load(
-        duo.ROBOT,
-        bp.RobotOptions(
-            ee_links=[f"{side}_tcp" for side in duo.SIDES],
-            lock_joints=duo.FINGERS,
-            spheres=duo.SPHERES,
-            sphere_tolerances=duo.TOLERANCES,
-        ),
+        description.robot,
+        options.replace(ee_links=[hand.at for hand in description.hands], frames=[]),
     )
     print(f"fingers in the sites' frames: {directions(sited)}")
 
-    robot = duo.load(fitted=False)
+    robot = bp.Robot.load(description.robot, options)
     qualification = robot.qualify()
     print(f"fingers in the turned frames: {directions(robot)}")
     print(f"tips: {', '.join(f'{t * 1e3:.1f} mm' for t in qualification.tips)}")
@@ -85,20 +81,16 @@ def main() -> None:
     print(f"{total} spheres; {sum(len(v) for v in model.self_collision_ignore.values())} pairs ignored")
 
     pairs = [(a, b) for a, others in model.self_collision_ignore.items() for b in others]
-    for side in duo.SIDES:
-        within = [p for p in pairs if all(n.startswith(side) for n in p)]
-        print(f"pairs of the {side} arm never checked: {len(within)}")
-    across = [p for p in pairs if p[0].split("_")[0] != p[1].split("_")[0] and "base" not in p]
-    print(f"pairs across the arms never checked: {len(across)} {across}")
+    print(f"pairs never checked: {len(pairs)}")
 
     device = bp.Device.cpu(robot)
-    for scene in (duo.TABLETOP, duo.ASSEMBLY):
+    for scene in scenes:
         world = scene_world(robot, scene)
         worlds = device.upload([world])
         free, *_ = device.contacts(worlds, [0], [robot.default_q], 0.0)
         print(f"{scene.name} at the default configuration: {free or 'touches nothing'}")
 
-    mj = mujoco.MjModel.from_xml_path(str(duo.ROBOT))
+    mj = mujoco.MjModel.from_xml_path(str(description.robot))
     data = mujoco.MjData(mj)
     qpos = np.array([mj.joint(n).qposadr[0] for n in robot.joint_names])
     rng = np.random.default_rng(0)
@@ -107,13 +99,13 @@ def main() -> None:
 
     worst = 0.0
     for q in samples[:200]:
-        mujoco_pairs(mj, data, q, qpos)
-        for hand, side in enumerate(duo.SIDES):
-            site = mj.site(f"{side}_tcp").id
+        mujoco_pairs(mj, data, q, qpos, fingers)
+        for hand, described in enumerate(description.hands):
+            site = mj.site(described.at).id
             rotation = np.zeros(4)
             mujoco.mju_mat2Quat(rotation, data.site_xmat[site])
             sim = bp.Pose(data.site_xpos[site], rotation, scalar_first=True)
-            sim = sim.mul_pose(duo.QUARTER_ABOUT_Y)
+            sim = sim.mul_pose(described.frame.pose)
             ours = robot.ee_pose(q, hand)
             worst = max(worst, float(np.linalg.norm(np.subtract(sim.position, ours.position))))
     print(f"hand frames against MuJoCo's sites: {worst * 1e3:.3f} mm at most")
@@ -127,7 +119,7 @@ def main() -> None:
     }
     for q, contacts in zip(samples, ours):
         found = {frozenset(c.links) for c in contacts if isinstance(c, bp.Contact.SelfCollision)}
-        for pair in mujoco_pairs(mj, data, q, qpos):
+        for pair in mujoco_pairs(mj, data, q, qpos, fingers):
             seen[pair] = seen.get(pair, 0) + 1
             if pair not in found:
                 missed[pair] = missed.get(pair, 0) + 1
@@ -138,9 +130,17 @@ def main() -> None:
         print(f"  missed {names}: {count} of {seen[pair]} ({why})")
     if not missed:
         print("  batchplan finds every one")
-    if args.write:
-        model.save(duo.COLLISION_MODEL)
-        print(f"wrote {duo.COLLISION_MODEL.name}")
+    if write and description.collision_model is not None:
+        model.save(description.collision_model)
+        print(f"wrote {description.collision_model.name}")
+
+
+def main() -> None:
+    """Qualifies the oracle's robot, and writes its spheres with `--write`."""
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--write", action="store_true", help="save the fitted spheres")
+    args = parser.parse_args()
+    qualify(duo.DUO, [duo.TABLETOP, duo.ASSEMBLY], args.write)
 
 
 if __name__ == "__main__":
