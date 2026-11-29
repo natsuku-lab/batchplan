@@ -596,6 +596,7 @@ impl TaskStep {
             Self::Approach => "Approach",
             Self::Depart => "Depart",
             Self::Transit => "Transit",
+            Self::Timing => "Timing",
         }
     }
 }
