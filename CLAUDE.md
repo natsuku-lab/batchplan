@@ -25,6 +25,7 @@ cargo run --release --features lerobot --example datagen -- --lerobot data/lerob
 REMOTE=user@host SSH_OPTS='...' scripts/sync.sh '<command>'     # rsync to ~/batchplan on a GPU box and run there
 (cd demos && cargo clippy --release --all-targets && cargo run --release --bin handover -- 16 --save handover.rrd)   # Rerun demos: handover, pick, tasks, perception, replan (demos/README.md)
 (cd python && BATCHPLAN_REQUIRE_GPU=1 uv run pytest)            # the Python bindings (python/, PyO3 and maturin), built and tested through `import batchplan`
+(cd python && uv run --with mujoco python -m oracle --device both)   # the oracle (python/oracle/): a two-armed robot's tasks in MuJoCo through the Python package, measured in the simulator; a release check (docs/oracle.md)
 cargo test --release -p batchplan-miru                          # miru (miru/), the workspace's other crate: what depth cameras show, as objects; its own rules and commands are in miru/AGENTS.md
 ```
 
@@ -99,6 +100,7 @@ How the pieces work is in [`docs/architecture.md`](docs/architecture.md) and eac
 
 - `README.md` is for people who use the library: the pitch, install, three quick-start snippets, the comparison, links and limitations. Everything else lives in `docs/`, one page per topic (`docs/README.md` indexes them). A page owns its topic; others link to it rather than repeat it.
 - `AGENTS.md` is for coding agents that use the library: conventions, lifecycle, a task-to-call table, qualifying a robot, the output contract, a diagnosis checklist and footguns, each linking to the page that owns it. A change to what an agent must know (a convention, a failure reason, a call's cost) updates it too.
+- `.claude/skills/create-oracle/` takes an agent from an MJCF robot and a list of tasks to a running oracle (`python/oracle/` is its worked example); `.agents/skills/create-oracle` links the folder for Codex. Write it from a finished oracle: a change to the oracle's code or what it found updates it.
 - `AGENTS.override.md` links to this file, so Codex reads it here instead of `AGENTS.md`. `.agents/skills/` gives Codex the max-speed skill and the two reviewers, the library's and `miru`'s. Codex follows a linked skill folder but not a linked `SKILL.md`, so each reviewer's file lives there and `.claude/agents/reviewer.md` and `.claude/agents/miru-reviewer.md` link to them.
 - Every Rust block in the README, `AGENTS.md` and the guides compiles as a doctest (`lib.rs`, `mod guides`; the README and `training-data.md` need `--features lerobot`). Mark them `rust,no_run` and run each once by hand when it changes.
 - Numbers in the docs come from runs you can name: `docs/benchmarks.md` says how each was measured and how to reproduce it. When a change moves a number, rerun it and update every page that quotes it.

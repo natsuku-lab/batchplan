@@ -10,6 +10,10 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Added
 
+- The oracle (`python/oracle/`, `python -m oracle`): a two-armed robot of the repository's own
+  in MuJoCo, driven through pick, place, handover, two-handed, bin, servo and follower tasks by
+  the Python package alone, each measured in the simulator; a release check, not shipped
+  ([oracle](docs/oracle.md)).
 - `RobotOptions::frames` and `Frame { name, parent, pose }` (`Frame::new`): named frames a caller
   adds to a robot of any format, each fixed to a link, a frame of the description (an MJCF
   `<site>`) or another of them, a link of the robot where `ee_links` names it, as a site is. A
