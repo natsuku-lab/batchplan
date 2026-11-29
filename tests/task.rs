@@ -13,8 +13,8 @@ use batchplan::rng::Rng;
 use batchplan::{
     CandidateStop, Contact, Device, Error, Gripper, GripperCalibration, HandConstraint, Held, Hold,
     IkOptions, IkProblem, Obstacle, Pick, Place, Pose, Release, Robot, RobotOptions, SdfGrid,
-    SdfOptions, ShapeGraspOptions, Surface, SurfaceGraspOptions, TaskFailure, TaskOptions,
-    TaskPlan, TaskStep, ToolPathStop, Touch, Trajectory, World, Worlds,
+    ShapeGraspOptions, Surface, SurfaceGraspOptions, TaskFailure, TaskOptions, TaskPlan, TaskStep,
+    ToolPathStop, Touch, Trajectory, World, Worlds,
 };
 use glam::{Mat3, Quat, Vec3};
 
