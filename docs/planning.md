@@ -457,24 +457,55 @@ fn onto_held(
 
 Run the transit and the approach, close the taker's gripper, open the giver's, then run the departure. Each plan names its `meeting` and the taker's `held`. `handover_poses(&robot, start, &held, to)` proposes meetings where both arms reach, in front of and halfway between their shoulders, the object at its tilt in the giver's hand with its held end toward the giver; `handover_grasps(&held)` turns the giver's grasp to the object's other end, from the same side and from the other. Each hand needs its own end: pick the object toward one with `ShapeGraspOptions::along` (0.75 holds it three quarters of the way to an end). A bar too short for both hands leaves them no room, and the failure names the links of both arms that collide.
 
-Once the taker holds it, the giver's fingers are still at the object, often a few millimeters into it as its spheres read it: a plan or a straight move of the giver from there, holding the object by the taker, is `StartCollides` (for `follow`, `ToolPathStop::Collision` at `fraction` 0), its contacts naming a finger and `"held by hand 1"`. Name the giver's links in the taker's hold, `Held::touch_links` (`robot.hand_links(giver)`), and they may touch the object while the giver backs off; nothing else may, and they are kept nowhere. `start_limit_tolerance` is no help here: it forgives joint limits, not contacts. In Python, the giver backing straight off what the taker now holds, and then going home:
+Once the taker holds it, the giver's hand is still at the object, its hand links inside the object's spheres (on two Pandas, its palm reads about a centimeter in): a plan or a straight move of the giver from there, holding the object by the taker, is `StartCollides` (for `follow`, `ToolPathStop::Collision` at `fraction` 0), its contacts naming one of the giver's hand links and `"held by hand 1"`. Name the giver's hand links in the taker's hold, its `Held::touch_links` ([holding objects](robots.md#holding-objects)), and they may touch the object while the giver backs off. `start_limit_tolerance` is no help here: it forgives joint limits, not contacts. The giver backing straight off what the taker now holds, then going home:
 
-```python
-import batchplan as bp
+```rust,no_run
+use batchplan::{
+    Device, Error, Held, PlanOptions, PlanProblem, PlanResult, Pose, ToolPath, ToolPathOptions,
+    ToolPathResult, Worlds,
+};
 
-
-def back_off(device, worlds, robot, start, taker, shape, grasp, giver, away, home):
-    """The giver's hand from `start` to the pose `away`, then its arm to `home` (a configuration),
-    while hand `taker` holds `shape` by `grasp` and its arm stays still."""
-    held = bp.Held(taker, shape, grasp, touch_links=robot.hand_links(giver))
-    still = robot.hand_joints(taker)
-    retreat = bp.ToolPath(0, start, [away], hand=giver, hold=still, holding=held)
-    followed = bp.follow(device, worlds, [retreat])
-    if followed.stopped[0] is not None:
-        return followed, None
-    end = followed.paths[0][-1]
-    planned = bp.plan(device, worlds, [bp.PlanProblem(0, end, home, hold=still, holding=held)])
-    return followed, planned
+/// Hand `giver` from `start` straight to `away`, then its arm to `home`, in world `world`, while
+/// the taker holds the object by its hold `taker` (a handover's `TaskPlan::held`) and its arm
+/// stays still: `home` keeps the taker's joints where `start` has them.
+fn back_off(
+    device: &Device,
+    worlds: &Worlds,
+    world: u32,
+    start: &[f32],
+    taker: &Held,
+    giver: usize,
+    away: Pose,
+    home: &[f32],
+) -> Result<(ToolPathResult, Option<PlanResult>), Error> {
+    let robot = device.robot();
+    let held = Held {
+        touch_links: robot.hand_links(giver).into_iter().map(String::from).collect(),
+        ..taker.clone()
+    };
+    let still = robot.hand_joints(taker.hand);
+    let retreat = ToolPath {
+        world,
+        start: start.to_vec(),
+        hand: giver,
+        waypoints: vec![away],
+        hold: still.clone(),
+        holding: Some(held.clone()),
+    };
+    let followed = batchplan::follow(device, worlds, &[retreat], &ToolPathOptions::default())?;
+    if followed.stopped[0].is_some() {
+        return Ok((followed, None));
+    }
+    let path = &followed.paths[0];
+    let end = path[path.len() - robot.dof()..].to_vec();
+    let going_home = PlanProblem {
+        hold: still,
+        holding: Some(held),
+        ..PlanProblem::new(world, end, home)
+    };
+    let planned = batchplan::plan(device, worlds, &[going_home], &PlanOptions::default())?;
+    Ok((followed, Some(planned)))
+}
 ```
 
 ## Joining motions

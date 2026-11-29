@@ -184,7 +184,10 @@ fn nearest_turn(robot: &Robot, from: &[f32], q: &[f32]) -> Vec<f32> {
 #[test]
 fn a_pose_goal_ends_at_the_nearest_turn_of_its_solutions() {
     // The UR5e's joints span two turns, and the path ends at a solution's nearest turn: the
-    // solution nearest the start counts there, not where IK left it.
+    // solution nearest the start counts there, not where IK left it. With two seeds, goal IK's
+    // second spans the joints' whole ranges, drawn as `solve_ik` draws it, so `solve_ik` shows the
+    // two solutions `plan` chooses between: the start's is nearer as IK leaves them, the other's
+    // nearer turned.
     let robot = Robot::load(
         common::asset("ur5e/ur_description/urdf/ur5e.urdf"),
         &RobotOptions::default(),
@@ -194,27 +197,30 @@ fn a_pose_goal_ends_at_the_nearest_turn_of_its_solutions() {
     let table = Obstacle::cuboid(Vec3::new(0.0, 0.0, -0.02), Vec3::new(1.0, 1.0, 0.02));
     let worlds = device.upload(&[World::new(vec![table])]).unwrap();
     let start = robot.default_q().to_vec();
-    let target = down(Vec3::new(0.4, 0.2, 0.3));
-    let o = PlanOptions::default();
+    let target = down(Vec3::new(0.3, -0.3, 0.2));
+    let o = PlanOptions {
+        goal_ik: IkOptions {
+            seeds: 2,
+            rng_seed: 18,
+            ..IkOptions::default()
+        },
+        ..PlanOptions::default()
+    };
     let problem = IkProblem {
         seed: Some(start.clone()),
         ..IkProblem::new(0, target)
     };
     let ik = batchplan::solve_ik(&device, &worlds, &[problem], &o.goal_ik).unwrap();
-    let solutions: Vec<&[f32]> = (0..o.goal_ik.seeds)
-        .filter(|&i| ik.success[i])
-        .map(|i| ik.solution(i))
-        .collect();
+    assert!(ik.success[0] && ik.success[1], "both seeds reach the pose");
     let turned = |q: &[f32]| apart(&nearest_turn(&robot, &start, q), &start);
-    let nearest = |of: &dyn Fn(&[f32]) -> f32| {
-        (0..solutions.len())
-            .min_by(|&a, &b| of(solutions[a]).total_cmp(&of(solutions[b])))
-            .unwrap()
-    };
-    let (as_left, as_turned) = (nearest(&|q| apart(q, &start)), nearest(&turned));
+    let (raw, at_turns) = (
+        [0, 1].map(|i| apart(ik.solution(i), &start)),
+        [0, 1].map(|i| turned(ik.solution(i))),
+    );
     assert!(
-        as_left != as_turned,
-        "the solution IK leaves nearest is not the nearest turned"
+        raw[0] < raw[1] && at_turns[1] < at_turns[0],
+        "the start's solution is nearer as IK leaves it ({raw:?} rad), the other turned \
+         ({at_turns:?} rad)"
     );
     let result = batchplan::plan(
         &device,
@@ -224,10 +230,11 @@ fn a_pose_goal_ends_at_the_nearest_turn_of_its_solutions() {
     );
     let path = result.unwrap().best(0).unwrap().to_vec();
     let end = &path[path.len() - robot.dof()..];
-    let (ends, nearest_end) = (apart(end, &start), turned(solutions[as_turned]));
+    let ends = apart(end, &start);
     assert!(
-        (ends - nearest_end).abs() < 1e-4,
-        "ends {ends} rad away, against {nearest_end}"
+        (ends - at_turns[1]).abs() < 1e-4,
+        "ends {ends} rad away, against {}",
+        at_turns[1]
     );
 }
 

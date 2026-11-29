@@ -1226,13 +1226,12 @@ impl Robot {
 
     /// `q` with each continuous joint turned by whole turns to lie within half a turn of `from`.
     pub(crate) fn turn_toward(&self, from: &[f32], q: &mut [f32]) {
-        use std::f32::consts::{PI, TAU};
         let continuous = q
             .iter_mut()
             .enumerate()
             .filter(|&(j, _)| self.continuous[j]);
         for (j, v) in continuous {
-            *v = from[j] + (*v - from[j] + PI).rem_euclid(TAU) - PI;
+            *v = turned_toward(from[j], *v);
         }
     }
 
@@ -1241,26 +1240,9 @@ impl Robot {
     /// joint whose range spans more than a turn at its value nearest `start`, then, for each such
     /// joint, the same with it a turn further either way where its limits allow. All are one pose.
     pub(crate) fn goal_variants(&self, start: &[f32], goal: &[f32]) -> Vec<Vec<f32>> {
-        use std::f32::consts::TAU;
-        let mut base = goal.to_vec();
-        self.turn_toward(start, &mut base);
-        // Each wide joint's values, nearest the start first.
-        let turns: Vec<Vec<f32>> = (0..goal.len())
-            .map(|j| {
-                if self.continuous[j] {
-                    return vec![base[j]];
-                }
-                let mut values: Vec<f32> = (-2..=2)
-                    .map(|k| goal[j] + k as f32 * TAU)
-                    .filter(|v| (self.lower[j]..=self.upper[j]).contains(v))
-                    .collect();
-                values.sort_by(|a, b| (a - start[j]).abs().total_cmp(&(b - start[j]).abs()));
-                values
-            })
+        let base: Vec<f32> = (0..goal.len())
+            .map(|j| self.nearest_turn(j, start[j], goal[j]))
             .collect();
-        for (j, t) in turns.iter().enumerate() {
-            base[j] = t[0];
-        }
         let mut variants = vec![base.clone()];
         let distance = |q: &[f32]| {
             q.iter()
@@ -1269,8 +1251,14 @@ impl Robot {
                 .sum::<f32>()
         };
         let mut flips = vec![];
-        for (j, t) in turns.iter().enumerate() {
-            for &v in &t[1..] {
+        for j in (0..goal.len()).filter(|&j| !self.continuous[j]) {
+            // The joint's other turns within its limits, nearest the start first.
+            let mut others: Vec<f32> = self
+                .turns_within(j, goal[j])
+                .filter(|&v| v != base[j])
+                .collect();
+            others.sort_by(|a, b| (a - start[j]).abs().total_cmp(&(b - start[j]).abs()));
+            for v in others {
                 let mut q = base.clone();
                 q[j] = v;
                 flips.push(q);
@@ -1279,6 +1267,37 @@ impl Robot {
         flips.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
         variants.extend(flips);
         variants
+    }
+
+    /// The squared joint-space distance from `start` to the first of
+    /// [`Robot::goal_variants`]`(start, goal)`, the nearest, without building the others.
+    pub(crate) fn nearest_turn_distance(&self, start: &[f32], goal: &[f32]) -> f32 {
+        let nearest = (0..goal.len()).map(|j| self.nearest_turn(j, start[j], goal[j]));
+        nearest.zip(start).map(|(a, b)| (a - b).powi(2)).sum()
+    }
+
+    /// Joint `j` at `goal` as the nearest of [`Robot::goal_variants`] has it: a continuous joint
+    /// turned the short way ([`Robot::turn_toward`]), any other at the first of its whole turns
+    /// within its limits nearest `start`, or as given where none is.
+    fn nearest_turn(&self, j: usize, start: f32, goal: f32) -> f32 {
+        if self.continuous[j] {
+            return turned_toward(start, goal);
+        }
+        let mut nearest = None::<f32>;
+        for v in self.turns_within(j, goal) {
+            if nearest.is_none_or(|n| (v - start).abs() < (n - start).abs()) {
+                nearest = Some(v);
+            }
+        }
+        nearest.unwrap_or(goal)
+    }
+
+    /// Joint `j`'s value `goal` and its turns two either way, those within its limits.
+    fn turns_within(&self, j: usize, goal: f32) -> impl Iterator<Item = f32> {
+        let (lower, upper) = (self.lower[j], self.upper[j]);
+        (-2..=2)
+            .map(move |k| goal + k as f32 * std::f32::consts::TAU)
+            .filter(move |v| (lower..=upper).contains(v))
     }
 
     /// An `Error::Input` for a `start_limit_tolerance` no start can be corrected within.
@@ -2795,29 +2814,10 @@ impl Robot {
     }
 }
 
-impl Robot {
-    /// The squared joint-space distance from `start` to the first of
-    /// [`Robot::goal_variants`]`(start, goal)`, the nearest, without building the others.
-    pub(crate) fn nearest_turn_distance(&self, start: &[f32], goal: &[f32]) -> f32 {
-        use std::f32::consts::{PI, TAU};
-        let nearest = (0..goal.len()).map(|j| {
-            if self.continuous[j] {
-                return start[j] + (goal[j] - start[j] + PI).rem_euclid(TAU) - PI;
-            }
-            // The first of the whole turns within the limits nearest the start, as
-            // `goal_variants` sorts them.
-            let mut best = None::<f32>;
-            for k in -2..=2 {
-                let v = goal[j] + k as f32 * TAU;
-                let within = (self.lower[j]..=self.upper[j]).contains(&v);
-                if within && best.is_none_or(|b| (v - start[j]).abs() < (b - start[j]).abs()) {
-                    best = Some(v);
-                }
-            }
-            best.unwrap_or(goal[j])
-        });
-        nearest.zip(start).map(|(a, b)| (a - b).powi(2)).sum()
-    }
+/// `v` turned by whole turns to lie within half a turn of `from`.
+fn turned_toward(from: f32, v: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    from + (v - from + PI).rem_euclid(TAU) - PI
 }
 
 #[cfg(test)]

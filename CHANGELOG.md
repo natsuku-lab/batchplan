@@ -75,17 +75,15 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   little past its joint limits, and never a contact. A start against what a hand holds
   (`"held by hand N"`) is let touch it by the hand's links in `Held::touch_links`, which
   `PlanFailure::StartCollides`, `ToolPathStop::Collision`, `IkFailure::Collides`, `AGENTS.md`
-  and the planning guide's handover section now say, the last with a Python example of a giver
-  backing off what the taker holds.
-- `plan` draws the seeds of its goal IK for pose goals around the start, at spreads growing evenly
-  to the joints' whole ranges (seed `s` of `n` within `s / (n - 1)` of each joint's range), where
-  it drew them over the whole ranges: where the seed at the start falls short of the poses, as
-  against a joint limit, the path still ends on a branch near the start, and an arm whose hand is
-  at its pose already stays about where it is. On two Pandas, of 195 goals posing one hand that
-  have a solution near the start, 4 ended on a far branch and none do now; of 195 posing both
-  hands, 19 and now 3. Plans to the test scenes' pose goals solve the same problems, by paths 1%
-  (one Panda) to 24% (two Pandas) shorter. Calls and options are unchanged; plans to pose goals
-  may end at other solutions than 0.14.0's. `solve_ik` draws its seeds as before.
+  and the planning guide's handover section now say, the last with an example of a giver backing
+  off what the taker holds.
+- **Breaking:** `plan` draws the seeds of its goal IK for pose goals around the start, at spreads
+  growing evenly to the joints' whole ranges (seed `s` of `n` within `s / (n - 1)` of each joint's
+  range), where it drew them over the whole ranges: where the seed at the start falls short of the
+  poses, as against a joint limit, the path still ends on a branch near the start, and an arm
+  whose hand is at its pose already stays about where it is. Calls and options are unchanged, but
+  plans to pose goals may end at other solutions than 0.14.0's. `solve_ik` draws its seeds as
+  before.
 
 ### Fixed
 
