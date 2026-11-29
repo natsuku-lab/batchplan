@@ -1089,6 +1089,8 @@ fn traj_costs(
 ) {
     let per_item = path_samples();
     if (FRAMES_IN_AUX) {
+        // One lane group per sample, taking the line-search steps in turn, so `aux` holds a
+        // quarter of the frames one per step would.
         let at = lane_of(item_index(gid, nwg), P.n_items * per_item);
         let idx = at.x;
         let item = idx / per_item;
@@ -1096,6 +1098,8 @@ fn traj_costs(
         let span = sample / P.samples;
         let w = basis(sample_u(sample % P.samples));
         let going = at.z == 1u && aux[over_at(item)] < 0.5;
+        // Bound by a name `loops_written_out` does not know, so the loop stays one: written out,
+        // it would be four copies of fk() and collision() in this kernel.
         let line_steps = LINE_STEPS;
         for (var c = 0u; c < line_steps; c++) {
             let alpha = line_search(c);
@@ -1121,33 +1125,33 @@ fn traj_costs(
                 aux[costs_at(item) + c * per_item + sample] = c3.x;
             }
         }
-        return;
-    }
-    let at = lane_of(item_index(gid, nwg), P.n_items * LINE_STEPS * per_item);
-    let idx = at.x;
-    let item = idx / (LINE_STEPS * per_item);
-    let c = idx / per_item % LINE_STEPS;
-    let sample = idx % per_item;
-    let span = sample / P.samples;
-    let w = basis(sample_u(sample % P.samples));
-    let alpha = line_search(c);
-    // A path whose optimization is over is left out; its lanes still meet at the barriers.
-    let going = aux[over_at(item)] < 0.5;
-    var part = vec3<f32>(0.0);
-    if (going) {
-        for (var j = 0u; j < MAX_DOF; j++) {
-            q[j] = w.x * candidate(item, span, j, alpha) + w.y * candidate(item, span + 1u, j, alpha)
-                + w.z * candidate(item, span + 2u, j, alpha) + w.w * candidate(item, span + 3u, j, alpha);
+    } else {
+        let at = lane_of(item_index(gid, nwg), P.n_items * LINE_STEPS * per_item);
+        let idx = at.x;
+        let item = idx / (LINE_STEPS * per_item);
+        let c = idx / per_item % LINE_STEPS;
+        let sample = idx % per_item;
+        let span = sample / P.samples;
+        let w = basis(sample_u(sample % P.samples));
+        let alpha = line_search(c);
+        // A path whose optimization is over is left out; its lanes still meet at the barriers.
+        let going = aux[over_at(item)] < 0.5;
+        var part = vec3<f32>(0.0);
+        if (going) {
+            for (var j = 0u; j < MAX_DOF; j++) {
+                q[j] = w.x * candidate(item, span, j, alpha) + w.y * candidate(item, span + 1u, j, alpha)
+                    + w.z * candidate(item, span + 2u, j, alpha) + w.w * candidate(item, span + 3u, j, alpha);
+            }
+            fk(at.x);
+            part = collision(at.x, item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, false, at.y);
+            if (CONSTRAINED && at.y == 0u) {
+                part.x += constraint_cost(at.x, item, false);
+            }
         }
-        fk(at.x);
-        part = collision(at.x, item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, false, at.y);
-        if (CONSTRAINED && at.y == 0u) {
-            part.x += constraint_cost(at.x, item, false);
+        let c3 = group_collision(lid, part);
+        if (going && at.z == 1u && at.y == 0u) {
+            aux[costs_at(item) + c * per_item + sample] = c3.x;
         }
-    }
-    let c3 = group_collision(lid, part);
-    if (going && at.z == 1u && at.y == 0u) {
-        aux[costs_at(item) + c * per_item + sample] = c3.x;
     }
 }
 
@@ -1388,6 +1392,14 @@ fn lbfgs_direction(
     }
 }
 
+// Configuration `cfg`'s collision gradient, and its constraints' if CONSTRAINED, into `grad`.
+fn sample_gradient(cfg: u32, item: u32, lane: u32) {
+    collision(cfg, item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, true, lane);
+    if (CONSTRAINED && lane == 0u) {
+        _ = constraint_cost(cfg, item, true);
+    }
+}
+
 // One lane group per collision sample: writes d(collision cost)/dq at that point of the curve, and
 // the constraints' if CONSTRAINED.
 @compute @workgroup_size(WORKGROUP)
@@ -1416,12 +1428,16 @@ fn traj_samples(
         if (!FRAMES_IN_AUX || at.y == 0u) {
             fk(at.x);
         }
+        if (!FRAMES_IN_AUX) {
+            sample_gradient(at.x, item, at.y);
+        }
     }
-    fk_barrier();
-    if (going) {
-        collision(at.x, item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, true, at.y);
-        if (CONSTRAINED && at.y == 0u) {
-            _ = constraint_cost(at.x, item, true);
+    // Stored frames are read past the barrier by every lane of the configuration; a robot's
+    // frames in registers keep the checks in the block above, where they compile as one.
+    if (FRAMES_IN_AUX) {
+        fk_barrier();
+        if (going) {
+            sample_gradient(at.x, item, at.y);
         }
     }
     group_grad(lid);
