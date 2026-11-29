@@ -155,7 +155,7 @@ Check these before raising budgets:
    | `Unsupported` | Nothing flagged lies under it: flag the support's points. |
 
    On `Unheld` or `Tips`, a `blocked` point that is not the support's is part of what the object would lie against, left unflagged.
-7. **Tool paths.** `ToolPathResult::stopped` says why a path stops short and `fraction` how far it got. Where a step fails after one was clamped to a joint's limit, `follow` retries it holding the joints at their limits and solving the others on, so `Unreachable` means the joints left cannot keep the hand on the path: past the arm's reach, at a limit on an arm with no joint to spare (six joints), at a singularity, or with too few joints left by `hold` ([tool paths](docs/planning.md#moving-the-hand-along-a-path)).
+7. **Tool paths.** `ToolPathResult::stopped` says why a path stops short and `fraction` how far it got. `Collision` at `fraction` 0 is a start that collides, however short the path, with its `contacts`. Where a step fails after one was clamped to a joint's limit, `follow` retries it holding the joints at their limits and solving the others on, so `Unreachable` means the joints left cannot keep the hand on the path: past the arm's reach, at a limit on an arm with no joint to spare (six joints), at a singularity, or with too few joints left by `hold` ([tool paths](docs/planning.md#moving-the-hand-along-a-path)).
 
 ### Footguns
 

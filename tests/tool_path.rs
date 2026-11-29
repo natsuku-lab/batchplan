@@ -9,8 +9,8 @@ use std::f32::consts::{FRAC_PI_2, PI};
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionModel, CollisionWeights, Contact, Device, Error, HandSpeed, Obstacle, Pose, Robot,
-    RobotOptions, Screw, ToolPath, ToolPathOptions, ToolPathResult, ToolPathStop, Touch,
+    CollisionModel, CollisionWeights, Contact, Device, Error, HandSpeed, Held, Obstacle, Pose,
+    Robot, RobotOptions, Screw, ToolPath, ToolPathOptions, ToolPathResult, ToolPathStop, Touch,
     Trajectory, World,
 };
 use glam::{Quat, Vec3};
@@ -373,6 +373,68 @@ fn paths_that_do_not_move_the_hand_are_covered() {
     assert_eq!(result.fraction[0], 1.0);
     assert_eq!(result.stopped[0], None);
     assert!(result.paths[0].is_empty());
+}
+
+#[test]
+fn a_start_that_collides_stops_a_path_that_does_not_move_the_hand() {
+    // The hand in an obstacle, or a ball it holds 20 cm past it in one the bare hand clears; a
+    // path that does not move the hand, which has no step whose check would see the start.
+    let robot = common::panda().unwrap();
+    let hand = robot.ee_pose(robot.default_q(), 0);
+    let out = Pose::new(Vec3::new(0.0, 0.0, 0.2), Quat::IDENTITY);
+    let ball = Held {
+        hand: 0,
+        object: Obstacle::sphere(Vec3::ZERO, 0.03),
+        grasp: out.inverse(),
+        also: vec![],
+        touch_links: vec![],
+        locked: Default::default(),
+        spheres: Default::default(),
+        carries: vec![],
+        payload: None,
+    };
+    let scenes = [
+        (None, Obstacle::sphere(hand.position, 0.05)),
+        (
+            Some(ball),
+            Obstacle::sphere(hand.mul_pose(out).position, 0.02),
+        ),
+    ];
+    for device in common::devices(&robot) {
+        let name = device.name();
+        for (holding, obstacle) in &scenes {
+            let path = ToolPath {
+                holding: holding.clone(),
+                ..path(&robot, vec![hand])
+            };
+            let world = World::new(vec![obstacle.clone()]);
+            let result = follow(&device, world.clone(), std::slice::from_ref(&path));
+            let what = format!("{name}, holding {}", holding.is_some());
+            assert_eq!(result.fraction[0], 0.0, "{what}");
+            assert!(
+                matches!(result.stopped[0], Some(ToolPathStop::Collision { .. })),
+                "{what}: {:?}",
+                result.stopped[0]
+            );
+            assert!(
+                !result.contacts[0].is_empty(),
+                "{what}: names what it touches"
+            );
+            assert!(result.paths[0].is_empty(), "{what}: no motion");
+            // Only the ball collides where it is held.
+            let bare = ToolPath {
+                holding: None,
+                ..path
+            };
+            let clear = if holding.is_some() {
+                world
+            } else {
+                World::default()
+            };
+            let free = follow(&device, clear, &[bare]);
+            assert_eq!((free.fraction[0], free.stopped[0]), (1.0, None), "{what}");
+        }
+    }
 }
 
 #[test]

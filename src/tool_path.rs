@@ -97,7 +97,7 @@ pub struct ToolPathResult {
     pub problems: Vec<ToolPath>,
     /// Per path: how much of it the motion covers, from 0 to 1, in steps: each stretch between
     /// poses counts its length over `step` or its turn over `rotation_step`, whichever is more. A
-    /// path that does not move the hand is covered.
+    /// path that does not move the hand is covered, unless its start collides.
     pub fraction: Vec<f32>,
     /// Per path: why the motion stops short, where it does.
     pub stopped: Vec<Option<ToolPathStop>>,
@@ -106,7 +106,7 @@ pub struct ToolPathResult {
     /// [`Trajectory::try_new`](crate::Trajectory::try_new). It stops only where it must to keep
     /// the precision, as at a sharp turn. Empty where it reaches nothing past the start.
     pub paths: Vec<Vec<f32>>,
-    /// Per path stopped by a collision: what the hand's next step collides with
+    /// Per path stopped by a collision: what the hand's next step, or the start, collides with
     /// ([`Device::contacts`](crate::Device::contacts)), nearest first. Empty for the rest.
     pub contacts: Vec<Vec<Contact>>,
 }
@@ -151,10 +151,12 @@ pub enum ToolPathStop {
         /// The pose it stops before.
         at: Pose,
     },
-    /// The hand's next step collides. At the start (`fraction` 0), a link against what a hand
-    /// holds (`"held by hand 1"` among [`ToolPathResult::contacts`]) may be of a hand that has
-    /// let go of it and backs off, or one that works on it: name that hand's links
-    /// ([`Robot::hand_links`]) in the hold's [`Held::touch_links`], and they may touch it.
+    /// The hand's next step collides, or the start does: then the motion covers none of the path,
+    /// as a plan from it fails with [`PlanFailure::StartCollides`](crate::PlanFailure). At the
+    /// start, a link against what a hand holds (`"held by hand 1"` among
+    /// [`ToolPathResult::contacts`]) may be of a hand that has let go of it and backs off, or one
+    /// that works on it: name that hand's links ([`Robot::hand_links`]) in the hold's
+    /// [`Held::touch_links`], and they may touch it.
     Collision {
         /// The pose it stops before.
         at: Pose,
@@ -453,6 +455,9 @@ enum Stage {
     Spline,
     /// Wait for the spline's answer.
     Checking,
+    /// Wait for the answer for the start alone, which a motion that reaches no pose past it has no
+    /// spline to check with.
+    Start,
     Done,
 }
 
@@ -577,7 +582,7 @@ impl<'a, O: Others> Follow<'a, O> {
     }
 
     fn fraction(&self) -> f32 {
-        if self.points.len() < 2 {
+        if self.points.len() < 2 && self.stop.is_none() {
             return 1.0;
         }
         self.reached.last().map_or(0.0, |p| p.along)
@@ -888,6 +893,20 @@ impl<O: Others> Search for Follow<'_, O> {
         }
         if self.reached.len() < 2 {
             self.control.clear();
+            // A start the spline's check has not found colliding is checked as its samples are.
+            if !matches!(self.stop, Some(ToolPathStop::Collision { .. })) {
+                let mut samples = edges::reuse(buffer);
+                samples.extend_from_slice(&self.q[..self.n]);
+                self.stage = Stage::Start;
+                return Some(EdgeQuery {
+                    world: self.world,
+                    edges: samples,
+                    wanted: None,
+                    spacing: 0.0,
+                    keep: None,
+                    region: None,
+                });
+            }
             self.finish();
             return None;
         }
@@ -913,6 +932,17 @@ impl<O: Others> Search for Follow<'_, O> {
     }
 
     fn answer(&mut self, answer: usize) {
+        if self.stage == Stage::Start {
+            if answer == 0 {
+                self.collided.clear();
+                self.collided.extend_from_slice(&self.q[..self.n]);
+                self.stop = Some(ToolPathStop::Collision {
+                    at: self.points[0].pose(),
+                });
+            }
+            self.finish();
+            return;
+        }
         let samples = *self.starts.last().expect("a spline has an end sample") + 1;
         if answer >= samples {
             self.finish();

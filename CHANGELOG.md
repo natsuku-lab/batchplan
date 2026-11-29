@@ -228,6 +228,12 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   box is along the axes of the frame the pose is in.
 - How to warm up a place onto what another hand holds on a GPU, whose first call built three
   robots' kernels inside its planning time ([devices](docs/devices.md#make-once-warm-up-reuse)).
+- `follow` checks the start of a path that reaches no pose past it, as a path's steps are checked:
+  a path that does not move the hand, or stops before its first step, from a start that collides
+  (with the world, the robot's own links, or what `holding` holds) stops at `fraction` 0 with
+  `ToolPathStop::Collision` and the start's contacts, as `plan` fails with `StartCollides`. It
+  used to report a path that does not move the hand covered, and one stopped before its first
+  step `Unreachable`.
 
 ## [0.14.0] - 2026-11-28
 
