@@ -8,9 +8,9 @@ import pytest
 
 pytest.importorskip("mujoco")
 
-from oracle import duo  # noqa: E402 - only once MuJoCo is known to be there
-from oracle.oracle import Oracle  # noqa: E402
-from oracle.tasks import TASKS, run  # noqa: E402
+from oracle import duo
+from oracle.oracle import Oracle
+from oracle.tasks import TASKS, run
 
 
 @pytest.mark.parametrize("key", ["a", "b"])

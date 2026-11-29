@@ -33,7 +33,9 @@ def line(result: Result) -> str:
     parts.append(f"plan {result.planning_ms:7.0f} ms")
     parts.append(f"{result.steps} steps")
     if result.touched:
-        parts.append("touched " + ", ".join(f"{k} {v * 1e3:.1f} mm" for k, v in result.touched.items()))
+        parts.append(
+            "touched " + ", ".join(f"{k} {v * 1e3:.1f} mm" for k, v in result.touched.items())
+        )
     if result.error:
         parts.append(f"\n      {result.error}")
     for key, value in result.notes.items():
@@ -44,7 +46,9 @@ def line(result: Result) -> str:
 
 def summary(results: list[Result]) -> str:
     """Successes, measured numbers and planning time per task and device."""
-    rows = [f"{'task':18} {'device':6} {'ok':>6} {'off (mm)':>9} {'track':>7} {'plan (ms)':>10}  note"]
+    rows = [
+        f"{'task':18} {'device':6} {'ok':>6} {'off (mm)':>9} {'track':>7} {'plan (ms)':>10}  note"
+    ]
     groups: dict[tuple[str, str], list[Result]] = {}
     for result in results:
         groups.setdefault((result.task, result.device), []).append(result)
@@ -81,7 +85,9 @@ def main() -> int:
         elif key in TASKS:
             plan.append((key, args.seeds or 1))
         else:
-            parser.error(f"no task {given!r}: {', '.join(f'{k} ({n})' for k, (n, _, _) in TASKS.items())}")
+            parser.error(
+                f"no task {given!r}: {', '.join(f'{k} ({n})' for k, (n, _, _) in TASKS.items())}"
+            )
     devices = ("cpu", "gpu") if args.device == "both" else (args.device,)
 
     robot = duo.DUO.load()

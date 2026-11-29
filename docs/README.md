@@ -18,6 +18,7 @@ The [README](../README.md) is the front door: what batchplan is, how to install 
 | [`training-data.md`](training-data.md) | Reaches with recoveries, pick-and-place episodes, handovers between two arms, reset states, and exporting to NumPy or LeRobot v3.0. |
 | [`devices.md`](devices.md) | GPU and CPU devices, which GPUs work, and running inside a robot's control process. |
 | [`python.md`](python.md) | The `batchplan` Python package: installing it, how its calls map to Rust's (frozen values, read-only arrays, quaternions scalar last, exceptions per error kind), threads, and what it binds so far. |
+| [`oracle.md`](oracle.md) | The oracle: a scripted two-armed robot in MuJoCo that uses the Python package as a person would, its tasks measured in the simulator; a release check. |
 | [`benchmarks.md`](benchmarks.md) | Planner comparisons, CPU/GPU scaling, tool paths and constraints, tasks and turns, grasps and rests of what cameras see, perception, held objects' and robots' spheres, joins and timing, servo tracking, handovers, and the commands that reproduce them. |
 
 ## Working on batchplan

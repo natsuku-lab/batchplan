@@ -1,0 +1,50 @@
+# Tasks: the call, and what goes wrong
+
+Read the section for the task you are building. `AGENTS.md`'s table gives the call for every task and its checklist the order to diagnose a refusal in; this adds what building an oracle in MuJoCo showed and those do not say. Each section names the function of `python/oracle/tasks.py` that does it.
+
+## Every task
+
+- **Start from the simulator's state** (`oracle.q()`), never from a plan's `end`: the robot settles a few mrad away.
+- **Supports by geometry.** `World.load` names nothing, so the table a prop stands on is the fixed obstacle within a centimeter of its bottom (`Oracle.under`).
+- **Reach.** Most early refusals (`Unreachable` at the grasp or the release, `Depart: Unreachable`) were poses past the arm's reach. Place props and goals where the arm reaches with its hand pointing down, and keep lifts short.
+- **A body another hand holds** stays in the world, where the simulator has it, with a `Touch` for the holding hand's links (`Oracle.world`); otherwise the other hand's plans pass through it.
+
+## A reach (`reach_both`)
+
+`plan` with a `PlanProblem` whose goal is a `Pose` or `None` per hand (`None` keeps that arm where it is). A pose goal may end on an IK branch far from the start: record each joint's travel, and treat a swing of more than about a radian on a short reach as a finding.
+
+## Pick and place (`pick_place`, `cylinder_lying`, `cylinder_standing`)
+
+- **Gripper:** `robot.gripper(hand, GripperCalibration(gap, 0.0, {}))`. Naming the finger joints' closed values is refused for a collision model fitted with the fingers locked.
+- **Grasps:** `grasps(obstacle as it stands in the world, gripper, ShapeGraspOptions(floor=support top + 5 mm))`. With a floor, side grasps that point up by any amount count as grasps from below and are dropped, so a prop the simulator settled a hair off upright loses half of them: set an obstacle within a degree of upright exactly upright before asking (`Oracle.grasps`).
+- **Steering the grasp** (from the side, from one side): filter the poses, or price them with `Hold(pose, cost=...)` so the cheapest plan that gets through runs first. Plans that get through come back least cost first.
+- **After closing,** measure the grasp the fingers settled on, `object_pose.inverse().mul_pose(hand_pose)`, and hold that (`held.replace(grasp=...)`): the planned grasp is off by the slip.
+- **Place:** the world without the object, `place_poses(held.object, goal, turns)` with the goal's height its resting height on the support, `Place.support` the table.
+
+## A handover (`handover`)
+
+Pick toward one end (`ShapeGraspOptions(along=0.75)`), then `Handover(robot, world, q, held, to)`. The object must be long enough for two palms side by side along it: a 6 cm box failed every one of 72 candidates. Close the taker, open the giver, then run the departure; the taker's hold is the plan's `held`, measured again.
+
+## Onto what another hand holds (`peg_in_cap`)
+
+- A hold is one shape and a pick's fingers may touch one part of a body: a hollow support gripped across two walls is picked as the solid cylinder around it, in its parts' place in the world.
+- The support is where the docs say: `robot.ee_pose(q, onto.hand).mul_pose(onto.grasp.inverse())`.
+- **`Place.lower` must exceed how deep the object goes in.** Otherwise the move in begins with the object inside the support, which the transit may not touch, and every candidate stops at `Transit: no path` with no contacts.
+- Present the support with a `plan` holding it (`PlanProblem(..., holding=held)`) where the other arm reaches over it, and grip it from the side, away from where the other arm comes down.
+
+## Two hands on one object (`carry_long`)
+
+`Pick(..., also=HandGrasps(other_hand, grasps))`: the two lists go together entry by entry, so pass the product of each hand's grasps toward its own end (`along=0.75`, split by the grasp's position along the object). Close both, lift, then `place` with the plan's `held`, which names both hands.
+
+## Into and out of a container (`bin_drop`, `bin_take`)
+
+- Python does not bind `falls_into`: a `Release(pose over the opening, drop=height)` with the container's shapes as `Place.support`. Nothing checks where the object lands, so empty the container or measure the landing yourself.
+- Out of it: grasps from above, the container's floor as the support and the grasps' floor, a lift that clears the walls.
+
+## Servoing after a moving target (`servo_intruder`)
+
+`servo` at the control period, each step from the state the last returned (not the measured one), the world uploaded again each step with the obstacle where the simulator has it. Name what a step slowed or halted for through `ServoStep.contacts`. An obstacle that moves into the robot gives `Halted` with a clearance below zero: that is the scenario, so bring obstacles in from away from the arm and take them out the same way.
+
+## Following a plan while the world moves (`follower_intruder`)
+
+`Follower.tick(device, worlds, now, measured_state)` each period, the worlds uploaded again. An obstacle must be in place before the hand comes near it, or every tick reads `Collides`. A follower that ends `Blocked` is done: plan again from where the robot rests and follow that, and record it.

@@ -29,8 +29,7 @@ def directions(robot: bp.Robot) -> str:
 
 
 def scene_world(robot: bp.Robot, scene) -> bp.World:
-    """A scene as its file has it: the fixed obstacles, the bodies where the file puts them, and
-    the links that always touch something."""
+    """A scene as its file has it, with the links that always touch something."""
     world = bp.World.load(scene)
     shapes = [s for body in bp.World.bodies(scene) for s in body.at(body.pose)]
     world = world.replace(obstacles=[*world.obstacles, *shapes])
@@ -78,10 +77,8 @@ def qualify(description: Description, scenes: list, write: bool) -> None:
         )
     model = robot.collision_model
     total = sum(len(s) for s in model.spheres.values())
-    print(f"{total} spheres; {sum(len(v) for v in model.self_collision_ignore.values())} pairs ignored")
-
     pairs = [(a, b) for a, others in model.self_collision_ignore.items() for b in others]
-    print(f"pairs never checked: {len(pairs)}")
+    print(f"{total} spheres; {len(pairs)} pairs of links never checked")
 
     device = bp.Device.cpu(robot)
     for scene in scenes:
@@ -117,7 +114,7 @@ def qualify(description: Description, scenes: list, write: bool) -> None:
     ignored = {
         frozenset((a, b)) for a, others in model.self_collision_ignore.items() for b in others
     }
-    for q, contacts in zip(samples, ours):
+    for q, contacts in zip(samples, ours, strict=True):
         found = {frozenset(c.links) for c in contacts if isinstance(c, bp.Contact.SelfCollision)}
         for pair in mujoco_pairs(mj, data, q, qpos, fingers):
             seen[pair] = seen.get(pair, 0) + 1

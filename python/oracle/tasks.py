@@ -1,5 +1,6 @@
-"""The oracle's tasks: each sets a scene up from a seed, runs the oracle, and measures the outcome
-in the simulator, never from what the planner believes.
+"""The oracle's tasks, each measured in the simulator, never by what the planner believes.
+
+Each sets a scene up from a seed and runs the oracle.
 
 Each task is a function of an `Oracle` (on the scene the task names) and a seed, returning a
 `Result`. `TASKS` lists them in order, with the scene each needs.
@@ -29,7 +30,7 @@ PARKED = {
     "bar": bp.Pose((0.75, 0.3, TABLE_TOP + 0.015)),
     "bin": bp.Pose((0.52, -0.36, TABLE_TOP)),
     "bin_cube": bp.Pose((0.52, -0.36, TABLE_TOP + 0.028)),
-    "peg": bp.Pose((0.9, 0.3, TABLE_TOP + 0.045)),
+    "peg": bp.Pose((0.9, 0.3, TABLE_TOP + 0.07)),
     "cap": bp.Pose((0.9, -0.3, TABLE_TOP)),
     "long_box": bp.Pose((0.88, 0.0, TABLE_TOP + 0.025)),
 }
@@ -98,24 +99,26 @@ def placed(
     symmetric_axis: bool = False,
     turns: int = 2,
 ):
-    """Measures a prop against its goal once it has settled, and says whether it got there: a
-    box's turn up to its `turns` symmetric turns about z, a cylinder's axis either way."""
+    """Measures a settled prop against its goal, and says whether it got there.
+
+    A box's turn counts up to its `turns` symmetric turns about z, a cylinder's axis either way.
+    """
     o.hold(0.5)
     at = o.pose(name)
     result.position_error = distance(at, goal)
     if symmetric_axis:
         result.rotation_error = axis_angle(at, goal)
     else:
-        turned = [goal.mul_pose(bp.Pose((0, 0, 0), yaw(2 * math.pi * k / turns))) for k in range(turns)]
+        turned = [
+            goal.mul_pose(bp.Pose((0, 0, 0), yaw(2 * math.pi * k / turns))) for k in range(turns)
+        ]
         result.rotation_error = min(angle_between(at, t) for t in turned)
     return result.position_error < PLACED_WITHIN and result.rotation_error < TURNED_WITHIN
 
 
 def on_table(rng: np.random.Generator, x: tuple, y: tuple, z: float, turn: float = 0.0) -> bp.Pose:
     """A pose at a random spot in a box of the table, turned up to `turn` about z."""
-    return bp.Pose(
-        (rng.uniform(*x), rng.uniform(*y), z), yaw(rng.uniform(-turn, turn))
-    )
+    return bp.Pose((rng.uniform(*x), rng.uniform(*y), z), yaw(rng.uniform(-turn, turn)))
 
 
 def hand_down(o: Oracle, hand: int, position) -> bp.Pose:
@@ -132,7 +135,9 @@ def reach_both(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     o.reset(PARKED)
     goals = [
         hand_down(o, 0, (rng.uniform(0.38, 0.5), rng.uniform(0.12, 0.3), rng.uniform(0.82, 0.92))),
-        hand_down(o, 1, (rng.uniform(0.38, 0.5), rng.uniform(-0.3, -0.12), rng.uniform(0.82, 0.92))),
+        hand_down(
+            o, 1, (rng.uniform(0.38, 0.5), rng.uniform(-0.3, -0.12), rng.uniform(0.82, 0.92))
+        ),
     ]
     start = o.q()
     trajectory = o.reach(goals)
@@ -152,7 +157,7 @@ def pick_place(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     o.reset({**PARKED, "box": start})
     goal = on_table(rng, (0.38, 0.5), (-0.06, 0.06), TABLE_TOP + 0.025, math.pi / 2)
     o.pick(0, "box")
-    table = o.under(o.world(["box"]), goal.position)
+    table = o.under(o.world(["box"]), o.holds[0][0].object.placed(goal))
     held = o.holds[0][0]
     o.place(0, bp.place_poses(held.object, goal, 0), table)
     return placed(o, "box", goal, result)
@@ -167,7 +172,7 @@ def cylinder_lying(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     goal = on_table(rng, (0.4, 0.5), (-0.06, 0.04), TABLE_TOP + 0.025, math.pi / 3).mul_pose(lying)
     o.pick(1, "can_lying")
     held = o.holds[1][0]
-    table = o.under(o.world(["can_lying"]), goal.position)
+    table = o.under(o.world(["can_lying"]), o.holds[1][0].object.placed(goal))
     o.place(1, bp.place_poses(held.object, goal, 8), table)
     return placed(o, "can_lying", goal, result, symmetric_axis=True)
 
@@ -179,7 +184,7 @@ def cylinder_standing(o: Oracle, rng: np.random.Generator, result: Result) -> bo
     goal = on_table(rng, (0.38, 0.5), (-0.04, 0.06), TABLE_TOP + 0.05)
     o.pick(0, "can_standing")
     held = o.holds[0][0]
-    table = o.under(o.world(["can_standing"]), goal.position)
+    table = o.under(o.world(["can_standing"]), o.holds[0][0].object.placed(goal))
     o.place(0, bp.place_poses(held.object, goal, 8), table)
     return placed(o, "can_standing", goal, result, symmetric_axis=True)
 
@@ -205,7 +210,7 @@ def handover(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     del o.holds[0]
     o.holds[1] = (o.measured_hold(plan.held, name), name)
     goal = on_table(rng, (0.4, 0.5), (-0.2, -0.1), TABLE_TOP + 0.015, math.pi / 4)
-    table = o.under(o.world([name]), goal.position)
+    table = o.under(o.world([name]), o.holds[1][0].object.placed(goal))
     o.place(1, bp.place_poses(held.object, goal, 0), table)
     return placed(o, name, goal, result)
 
@@ -216,9 +221,11 @@ def from_above(grasp: bp.Pose) -> bool:
 
 
 def peg_in_cap(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
-    """The right hand picks up a cap and holds it; the left picks up a peg from above and seats
-    it in the cap (1.5 mm of clearance), the hands close together."""
-    peg = on_table(rng, (0.4, 0.48), (0.1, 0.2), TABLE_TOP + 0.045)
+    """The left hand seats a peg in a cap the right hand holds, 1.5 mm of clearance.
+
+    The right hand picks the cap up and holds it; the left picks the peg up from above.
+    """
+    peg = on_table(rng, (0.4, 0.48), (0.1, 0.2), TABLE_TOP + 0.07)
     cap = on_table(rng, (0.4, 0.48), (-0.2, -0.1), TABLE_TOP, math.pi)
     o.reset({**PARKED, "peg": peg, "cap": cap})
     # LIBRARY: a hold is one shape, and a pick's fingers may touch one part of a body: a cap
@@ -226,28 +233,51 @@ def peg_in_cap(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     # as the solid cylinder around it, in place of its parts.
     world = o.world()
     parts = set(o.index["cap"])
-    around = bp.Pose((0.0, 0.0, 0.03))
-    solid = bp.Obstacle.cylinder((0, 0, 0), 0.0215, 0.03).placed(o.pose("cap").mul_pose(around))
+    around = bp.Pose((0.0, 0.0, 0.05))
+    solid = bp.Obstacle.cylinder((0, 0, 0), 0.0215, 0.05).placed(o.pose("cap").mul_pose(around))
     kept = [ob for k, ob in enumerate(world.obstacles) if k not in parts]
     touch = [t for t in world.touch if t.obstacle not in parts]
     world = bp.World([*kept, solid], touch=touch)
-    o.pick(1, "cap", lift=(0.0, 0.0, 0.15), world=world, index=len(kept), offset=around)
-    o.pick(0, "peg", bp.ShapeGraspOptions(depth=0.015), lift=(0.0, 0.0, 0.2), keep=from_above)
+
+    # The right hand takes the cap from the side, its top open to the peg, and prefers its own
+    # side (its z axis toward +y), its wrist away from where the left arm will come down.
+    def from_the_side(grasp: bp.Pose) -> bool:
+        return abs(float(axis(grasp)[2])) < 0.5
+
+    def toward_left(grasp: bp.Pose) -> float:
+        return -float(axis(solid.pose.mul_pose(grasp))[1])
+
+    o.pick(
+        1,
+        "cap",
+        bp.ShapeGraspOptions(along=0.4),
+        lift=(0.0, 0.0, 0.15),
+        world=world,
+        index=len(kept),
+        offset=around,
+        keep=from_the_side,
+        cost=toward_left,
+    )
+    o.pick(0, "peg", bp.ShapeGraspOptions(depth=0.01), lift=(0.0, 0.0, 0.1), keep=from_above)
     cap_held = o.holds[1][0]
-    # The right hand brings the cap, upright, to the middle, where the left hand reaches over it.
-    middle = bp.Pose((0.44, -0.03, 0.8), o.pose("cap").mul_pose(around).rotation)
+    # The right hand brings the cap, upright, low and toward the left arm, which reaches over it:
+    # the arms are short for a 14 cm peg over a 10 cm cap.
+    middle = bp.Pose((0.42, 0.06, 0.77), o.pose("cap").mul_pose(around).rotation)
     o.reach([None, middle.mul_pose(cap_held.grasp)], holding=1)
     # Where the cap is, as the place guide gives it, and the peg seated in it: its bottom on the
-    # disk, 1 cm over the cap's base, the peg 9 cm long.
+    # disk, 1 cm over the cap's base, the peg 14 cm long.
     support = o.robot.ee_pose(o.q(), 1).mul_pose(cap_held.grasp.inverse())
-    seat = bp.Pose((0.0, 0.0, 0.01 + 0.045 - 0.03))
+    seat = bp.Pose((0.0, 0.0, 0.01 + 0.07 - 0.05))
     releases = bp.place_poses(o.holds[0][0].object, support.mul_pose(seat), 8)
-    o.place(0, releases, [], onto=1)
+    # Lowered 11 cm, from with the peg clear over the rim: it goes 9 cm into the cap. With less,
+    # the move in begins with the peg in the cap, which the transit may not touch, and every
+    # candidate stopped at `Transit: no path`, with nothing said of why.
+    o.place(0, releases, [], onto=1, lower=(0.0, 0.0, -0.11))
     o.hold(0.5)
     # The peg in the cap's frame: on its axis, and as deep as the disk lets it go.
     inside = o.pose("cap").inverse().mul_pose(o.pose("peg"))
     radial = float(np.linalg.norm(np.asarray(inside.position)[:2]))
-    depth = float(inside.position[2]) - (0.01 + 0.045)
+    depth = float(inside.position[2]) - (0.01 + 0.07)
     result.position_error = math.hypot(radial, depth)
     result.rotation_error = axis_angle(inside, bp.Pose.IDENTITY)
     result.notes["off the cap's axis (mm)"] = round(radial * 1e3, 1)
@@ -262,7 +292,7 @@ def carry_long(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     world = o.world()
     index = o.index["long_box"][0]
     obstacle = world.obstacles[index]
-    support = o.under(world, obstacle.pose.position)
+    support = o.under(world, obstacle)
     floor = o.top(world, support)
     options = bp.ShapeGraspOptions(along=0.75)
     # The left hand takes the end toward +y, the right the end toward -y.
@@ -293,10 +323,11 @@ def carry_long(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     held = plan.held
     o.holds[0] = (held, "long_box")
     goal = bp.Pose(
-        np.asarray(start.position) + (rng.uniform(-0.1, -0.06), rng.uniform(-0.04, 0.04), 0.0),
+        np.asarray(start.position)
+        + np.array((rng.uniform(-0.1, -0.06), rng.uniform(-0.04, 0.04), 0.0)),
         start.rotation,
     )
-    table = o.under(o.world(["long_box"]), goal.position)
+    table = o.under(o.world(["long_box"]), o.holds[0][0].object.placed(goal))
     worlds = o.upload(o.world(["long_box"]))
     place = bp.Place(0, o.q(), held, bp.place_poses(held.object, goal, 0), support=table)
     outcome = o.timed(bp.place, o.device, worlds, [place]).outcomes[0]
@@ -332,7 +363,7 @@ def bin_drop(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     at = np.asarray(o.pose("cube").position)
     inside = np.abs(at[:2] - middle[:2])
     result.position_error = float(np.linalg.norm(at[:2] - middle[:2]))
-    result.notes["cube height over the bin's floor (mm)"] = round((at[2] - rest) * 1e3, 1)
+    result.notes["cube over the bin's floor (mm)"] = round(float(at[2] - rest) * 1e3, 1)
     return bool(np.all(inside < 0.062 - 0.02) and abs(at[2] - rest) < 0.005)
 
 
@@ -341,10 +372,17 @@ def bin_take(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     o.reset(PARKED)
     world = o.world()
     floor_index = o.index["bin"][0]
-    o.pick(1, "bin_cube", world=world, index=o.index["bin_cube"][0], support=[floor_index],
-           keep=from_above, lift=(0.0, 0.0, 0.12))
+    o.pick(
+        1,
+        "bin_cube",
+        world=world,
+        index=o.index["bin_cube"][0],
+        support=[floor_index],
+        keep=from_above,
+        lift=(0.0, 0.0, 0.12),
+    )
     goal = on_table(rng, (0.4, 0.5), (-0.14, -0.04), TABLE_TOP + 0.02, math.pi / 4)
-    table = o.under(o.world(["bin_cube"]), goal.position)
+    table = o.under(o.world(["bin_cube"]), o.holds[1][0].object.placed(goal))
     o.place(1, bp.place_poses(o.holds[1][0].object, goal, 0), table)
     return placed(o, "bin_cube", goal, result, turns=4)
 
@@ -377,15 +415,17 @@ def intruder_at(o: Oracle, position) -> None:
 
 
 def servo_intruder(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
-    """The left hand servos toward a target sweeping 30 cm across while the intruder comes down
-    onto its way, waits there and leaves: the hand slows, says what for, halts if it must, and
-    goes on to the target once the way is clear."""
+    """The left hand servos after a moving target while the intruder blocks its way.
+
+    The target sweeps 30 cm across; the intruder comes onto its way, waits there and leaves. The
+    hand slows, says what for, halts if it must, and goes on once the way is clear.
+    """
     o.reset(PARKED)
     options = bp.ServoOptions(hand=0)
     start = o.hand_pose(0)
     travel = np.array((0.0, -0.3, 0.0))
     crossing = np.asarray(start.position) + 0.75 * travel + (rng.uniform(-0.02, 0.02), 0.0, 0.0)
-    high = crossing + (0.0, 0.0, 0.4)
+    far = crossing + np.array((0.45, 0.0, 0.0))
     state = bp.JointState(o.q())
     statuses: dict[str, int] = {}
     slowed_for: set[str] = set()
@@ -394,9 +434,10 @@ def servo_intruder(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     target = start
     for k in range(1000):
         t = k * options.dt
-        # Down over 0.5 s from t = 0.5 s, there until t = 4.5 s, then back up.
-        down = min(max((t - 0.5) / 0.5, 0.0), 1.0) - min(max((t - 4.5) / 0.5, 0.0), 1.0)
-        intruder_at(o, high + down * (crossing - high))
+        # In from the table's far side over 0.5 s from t = 0.5 s, there until t = 4.5 s, then
+        # back out the way it came: away from the arm.
+        there = min(max((t - 0.5) / 0.5, 0.0), 1.0) - min(max((t - 4.5) / 0.5, 0.0), 1.0)
+        intruder_at(o, far + there * (crossing - far))
         target = bp.Pose(np.asarray(start.position) + travel * min(1.0, t / 4.0), start.rotation)
         worlds = o.upload(o.world())
         begin = time.perf_counter()
@@ -423,11 +464,13 @@ def servo_intruder(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
 
 
 def follower_intruder(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
-    """A planned reach of the left hand runs under a `Follower`, at 40% of full speed, while the
-    intruder slides in from the far side of the table onto its way: the follower replans around
-    it and arrives."""
+    """A planned reach runs under a `Follower` while the intruder slides onto its way.
+
+    The left hand's reach runs at 40% of full speed; the intruder comes in from the table's far
+    side onto the middle of it. The follower replans around it and arrives.
+    """
     o.reset(PARKED)
-    goal = hand_down(o, 0, (rng.uniform(0.4, 0.45), rng.uniform(0.02, 0.08), 0.82))
+    goal = hand_down(o, 0, (rng.uniform(0.36, 0.4), rng.uniform(-0.04, 0.0), 0.86))
     worlds = o.upload(o.world())
     problem = bp.PlanProblem(0, o.q(), [goal, None])
     plans = o.timed(bp.plan, o.device, worlds, [problem])
@@ -436,8 +479,8 @@ def follower_intruder(o: Oracle, rng: np.random.Generator, result: Result) -> bo
     trajectory = bp.Trajectory(o.robot, plans.best(0), 0.4)
     follower = bp.Follower(o.robot, 0, trajectory, 0.0)
     duration = trajectory.duration
-    ahead = np.asarray(o.robot.ee_pose(trajectory.at(0.65 * duration).position, 0).position)
-    away = ahead + (0.45, 0.0, 0.0)
+    ahead = np.asarray(o.robot.ee_pose(trajectory.at(0.5 * duration).position, 0).position)
+    away = ahead + np.array((0.45, 0.0, 0.0))
     statuses: dict[str, int] = {}
     stopped_for: set[str] = set()
     last = None
@@ -445,7 +488,8 @@ def follower_intruder(o: Oracle, rng: np.random.Generator, result: Result) -> bo
     replans = 0
     for k in range(round((3 * duration + 6) / dt)):
         now = k * dt
-        slid = min(max((now - 0.15 * duration) / 0.3, 0.0), 1.0)
+        # In from the table's far side, in place before the hand is a tenth of the way.
+        slid = min(max((now - 0.02 * duration) / (0.08 * duration), 0.0), 1.0)
         intruder_at(o, away + slid * (ahead - away))
         worlds = o.upload(o.world())
         tick = o.timed(follower.tick, o.device, worlds, now, o.state())
@@ -479,6 +523,8 @@ def follower_intruder(o: Oracle, rng: np.random.Generator, result: Result) -> bo
     if stopped_for:
         result.notes["stopped for"] = sorted(stopped_for)
     result.notes["planned (s)"] = round(duration, 2)
+    if replans:
+        result.notes["planned again from blocked"] = replans
     arrived = isinstance(last, bp.FollowStatus.Arrived)
     return arrived and statuses.get("Replanned", 0) > 0 and result.position_error < 0.005
 
@@ -507,7 +553,7 @@ def run(o: Oracle, key: str, seed: int, device: str) -> Result:
         result.success = bool(task(o, np.random.default_rng(seed), result))
     except Refused as refusal:
         result.error = str(refusal)
-    except Exception as error:  # noqa: BLE001 - a run that raises is a result, with its trace
+    except Exception as error:
         result.error = f"{type(error).__name__}: {error}"
         result.notes["trace"] = traceback.format_exc(limit=4)
     measured = o.measured

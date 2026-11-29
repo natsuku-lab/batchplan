@@ -50,8 +50,11 @@ class Description:
     collision_model: Path | None = None
 
     def options(self, fitted: bool = True) -> bp.RobotOptions:
-        """The options the robot loads with: the hands' frames, the fingers locked open, the
-        home, and the committed spheres (`fitted=False` fits them again)."""
+        """The options the robot loads with.
+
+        The hands' frames, the fingers locked open, the home, and the committed spheres
+        (`fitted=False` fits them again).
+        """
         fingers = {name: value for hand in self.hands for name, value in hand.joints.items()}
         options = bp.RobotOptions(
             ee_links=[hand.frame.name for hand in self.hands],
@@ -74,9 +77,11 @@ class Description:
 
 @dataclass(frozen=True)
 class Actuators:
-    """Which of a MuJoCo model's actuators drive each planned joint, read from the model: a
-    position servo per joint, and a velocity term where it has one (fed the trajectory's
-    velocity)."""
+    """Which of a MuJoCo model's actuators drive each planned joint, read from the model.
+
+    A position servo per joint, and a velocity term where it has one, fed the trajectory's
+    velocity.
+    """
 
     position: np.ndarray
     # Per joint, the velocity actuator's index, or -1.
@@ -84,8 +89,11 @@ class Actuators:
 
     @staticmethod
     def of(model: mujoco.MjModel, joints: list[str]) -> "Actuators":
-        """The actuators of `joints`, by what each transmits to and its bias: a position servo's
-        bias pulls toward its command (`biasprm[1]` < 0), a velocity term's only damps."""
+        """The actuators of `joints`, by what each transmits to and its bias.
+
+        A position servo's bias pulls toward its command (`biasprm[1]` < 0); a velocity term's
+        only damps.
+        """
         position, velocity = [], []
         for name in joints:
             joint = model.joint(name).id
