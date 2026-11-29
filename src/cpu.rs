@@ -419,7 +419,7 @@ struct Stack {
 
 /// Signed distance from `o` to `p` and its gradient. Mirrors `obstacle_distance` in kernels.wgsl.
 // In line in the loops over primitives, which hold no grid: against the call `collision` made
-// before, `evaluate` takes 17% to 23% less time on the Ryzen and 16% to 19% on the M4 Pro, IK 11%
+// before, `evaluate` takes 16% to 23% less time on the Ryzen and 16% to 19% on the M4 Pro, IK 11%
 // to 17% and 12% to 14%, trajectory optimization 37% to 40% and 34% to 36%. Out of line, the
 // Ryzen lost 75% to 89% wherever the function read the point's y and z in one load from the
 // caller's two stores of it, which it cannot forward.

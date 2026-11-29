@@ -63,11 +63,12 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 - The CPU's collision checks take a world's primitive obstacles and its distance grids apart, split
   when the world is uploaded, in one compiled copy for every world (27% to 41% less code in the
   searches' checks). With the grid's lookup out of the loops over primitives, those loops take the
-  primitives' distances in line. On a Ryzen AI Max+ 395 and an M4 Pro, `evaluate` takes 15% to 23%
-  less time, IK 10% to 17%, trajectory optimization 34% to 40%, `contacts` 19% to 22%, and plans
-  among distance grids 4% to 8%; clearances, searches without grids and tool paths are within 1%
-  either way, and calls in a world with no obstacle at all up to 2% slower. Results are the same to
-  the bit.
+  primitives' distances in line. On a Ryzen AI Max+ 395 and an M4 Pro, `evaluate` takes 16% to 23%
+  less time, IK 11% to 17% (4% to 6% for a robot of 400 spheres), trajectory optimization 34% to
+  40%, `contacts` 19% to 22%, and searches among distance grids 3% to 8%. Searches without grids
+  and tool paths are within 1.3% either way, clearances between 3.4% less and 1.0% more, and
+  clearances in a world with no obstacle at all up to 2.3% slower. Results are the same to the
+  bit.
 
 ### Fixed
 

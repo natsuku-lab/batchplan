@@ -4,9 +4,10 @@
 #[path = "../examples/common/mod.rs"]
 mod common;
 
+use batchplan::rng::Rng;
 use batchplan::{
-    AttachedObject, CollisionWeights, Device, Error, IkOptions, IkProblem, MeshModel, Obstacle,
-    PlanOptions, PlanProblem, Robot, SphereOptions, Touch, World,
+    AttachedObject, CollisionWeights, Contact, Device, Error, IkOptions, IkProblem, MeshModel,
+    Obstacle, PlanOptions, PlanProblem, Robot, SdfGrid, SphereOptions, Touch, World,
 };
 use glam::Vec3;
 
@@ -40,6 +41,40 @@ fn links_touch_only_the_obstacles_the_world_lets_them() {
     // An obstacle around the forearm, which no hand link reaches.
     let forearm = robot.link_pose(&q, "panda_link5").unwrap().position;
     let around_forearm = Obstacle::sphere(forearm, 0.08);
+    // A grid, a box, a grid and a sphere, in that order, and configurations all over the joints'
+    // ranges.
+    let ball = |center: Vec3, radius: f32| {
+        let (cells, voxel, origin) = (21u32, 0.01, center - Vec3::splat(0.1));
+        let at = |i: u32| {
+            let cell = Vec3::new(
+                (i % cells) as f32,
+                (i / cells % cells) as f32,
+                (i / cells / cells) as f32,
+            );
+            (origin + cell * voxel).distance(center) - radius
+        };
+        let values: Vec<f32> = (0..cells * cells * cells).map(at).collect();
+        Obstacle::from_grid(SdfGrid::try_new([cells; 3], voxel, origin, &values).unwrap())
+    };
+    let among_grids = vec![
+        ball(Vec3::new(0.45, 0.0, 0.45), 0.06),
+        Obstacle::cuboid(Vec3::new(0.5, 0.2, 0.3), Vec3::new(0.05, 0.1, 0.15)),
+        ball(Vec3::new(0.3, -0.25, 0.55), 0.05),
+        Obstacle::sphere(Vec3::new(0.2, 0.3, 0.6), 0.08),
+    ];
+    let model = robot.collision_model();
+    let every_link: Vec<&str> = model.spheres.keys().map(String::as_str).collect();
+    let mut rng = Rng::new(5);
+    let n = robot.dof();
+    let many: Vec<f32> = (0..500 * n)
+        .map(|i| rng.range(robot.lower()[i % n], robot.upper()[i % n]))
+        .collect();
+    let pushed = CollisionWeights {
+        world: 100.0,
+        self_collision: 0.0,
+        margin: 0.05,
+        self_margin: 0.0,
+    };
     for device in common::devices(&robot) {
         let name = device.name();
         let clearance = |world: &World| world_clearance(&device, world, &q);
@@ -64,6 +99,46 @@ fn links_touch_only_the_obstacles_the_world_lets_them() {
             clearance(&touching(vec![around_forearm.clone()], 0, &hand)) < 0.0,
             "{name}: links not named still collide with a touched obstacle"
         );
+        // A touch stays with its obstacle where a world holds distance grids among the others:
+        // an obstacle every link may touch is as good as gone, a box after a grid and a grid
+        // after a box, and contacts name each obstacle by its place in the world.
+        for touched in [1, 2] {
+            let mut without = World::new(among_grids.clone());
+            without.remove(touched).unwrap();
+            let worlds = [
+                World::new(among_grids.clone()),
+                touching(among_grids.clone(), touched, &every_link),
+                without,
+            ];
+            let uploaded = device.upload(&worlds).unwrap();
+            let evaluated = |world: u32| {
+                let item_world = vec![world; many.len() / robot.dof()];
+                device
+                    .evaluate(&uploaded, &item_world, &many, &pushed)
+                    .unwrap()
+            };
+            let (whole, skipped, removed) = (evaluated(0), evaluated(1), evaluated(2));
+            assert_ne!(
+                whole.world_clearance, removed.world_clearance,
+                "{name}: obstacle {touched} must be in reach to test anything"
+            );
+            assert_eq!(
+                skipped.world_clearance, removed.world_clearance,
+                "{name}: obstacle {touched}, which every link may touch, still counts"
+            );
+            assert_eq!(skipped.cost, removed.cost, "{name}: obstacle {touched}");
+        }
+        let worlds = device.upload(&[World::new(among_grids.clone())]).unwrap();
+        let item_world = vec![0; many.len() / robot.dof()];
+        let contacts = device.contacts(&worlds, &item_world, &many, 0.0).unwrap();
+        for k in 0..among_grids.len() {
+            let named =
+                |c: &Contact| matches!(c, Contact::World { obstacle, .. } if *obstacle == k);
+            assert!(
+                contacts.iter().flatten().any(named),
+                "{name}: no contact names obstacle {k} by its place in the world"
+            );
+        }
     }
 }
 
