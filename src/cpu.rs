@@ -1195,13 +1195,19 @@ impl Reach {
         false
     }
 
-    /// Joint velocities that move hand `hand` at `twist` (m/s, then rad/s) from `q`, by damped
-    /// least squares as `reach` steps: `J^T y`, with `y = (J J^T + damping^2 I)^-1 twist` solved in
-    /// the task space, rows unweighted. Returns them, `y`, from which the twist they give the
-    /// hand, `J J^T y`, is `twist - damping^2 y` without a product with `J`, and how far that
-    /// identity holds in `f32`: the factor's least pivot over its largest, zero where a pivot was
-    /// floored, as without damping where `J J^T` is singular. Its rounding is about
-    /// `f32::EPSILON` over this.
+    /// Joint velocities into `out` that move hand `hand` at `twist` (m/s, then rad/s) from `q`, by
+    /// damped least squares as `reach` steps: `J^T y`, with `y = (J J^T + damping^2 I)^-1 twist`
+    /// solved in the task space, rows unweighted. `bound` says, of a joint and the velocity asked
+    /// of it, the velocity it will have instead where it cannot have that one: a joint so bound
+    /// is held at it and the others solved again for what it leaves of the twist
+    /// ([`Reach::hold`]), so the free joints' velocities are the least-squares ones beside the
+    /// held, not those of a solve that took every joint to follow. A held joint's entry of `out`
+    /// stays what was asked of it when it was held, and [`Reach::held`] has what it is held at.
+    /// Where `bound` holds none, the velocities are the solve's as it is.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a solve's inputs, its joints' bounds and where it writes"
+    )]
     pub(crate) fn velocity(
         &mut self,
         robot: &Robot,
@@ -1209,7 +1215,9 @@ impl Reach {
         q: &[f32],
         twist: [f32; 6],
         damping: f32,
-    ) -> (&[f32], [f32; 6], f32) {
+        mut bound: impl FnMut(usize, f32) -> Option<f32>,
+        out: &mut [f32],
+    ) {
         let o = IkOptions {
             damping,
             rotation_weight: 1.0,
@@ -1218,18 +1226,18 @@ impl Reach {
         let mut a = [0.0f32; 36];
         robot.fk_into(q, &mut self.fk);
         hand_system(robot, &self.fk, hand, &o, None, &mut self.jac, &mut a);
-        self.dq.fill(0.0);
+        out.fill(0.0);
         let y = chol6_solve(&a, twist);
-        add_jt(&self.jac, &y, &mut self.dq);
-        let pivots = [0, 1, 2, 3, 4, 5].map(|i| a[i * 7] * a[i * 7]);
-        let largest = pivots.iter().copied().fold(0.0, f32::max);
-        let pivot = pivots.iter().copied().fold(f32::INFINITY, f32::min);
-        let conditioning = if pivot <= PIVOT_FLOOR {
-            0.0
-        } else {
-            pivot / largest
-        };
-        (&self.dq, y, conditioning)
+        add_jt(&self.jac, &y, out);
+        // What each joint is held at: none where it is free.
+        let mut held = false;
+        for (j, at) in self.dq.iter_mut().enumerate() {
+            *at = bound(j, out[j]).unwrap_or(f32::NAN);
+            held |= !at.is_nan();
+        }
+        if held {
+            self.hold(twist, damping, &mut bound, out);
+        }
     }
 
     /// The hand's Jacobian [`Reach::velocity`] last built: 6 rows, the linear velocity's then the
@@ -2207,6 +2215,115 @@ impl Backend for CpuBackend {
         self.pool
             .install(|| sdf::integrate(grid, log_odds, image, robot, weighing));
         Ok(())
+    }
+}
+
+/// [`chol6`], written again for [`Reach::hold`]'s factors: with a caller more, `chol6` itself
+/// falls out of line of `hand_system`, which every IK step runs.
+#[inline(never)]
+fn chol6_again(a: &mut [f32; 36]) {
+    for i in 0..6 {
+        for j in 0..=i {
+            let mut s = a[i * 6 + j];
+            for k in 0..j {
+                s -= a[i * 6 + k] * a[j * 6 + k];
+            }
+            a[i * 6 + j] = if i == j {
+                s.max(PIVOT_FLOOR).sqrt()
+            } else {
+                s / a[j * 6 + j]
+            };
+        }
+    }
+}
+
+impl Reach {
+    /// What [`Reach::velocity`] last held each joint at: not a number for a joint left free.
+    pub(crate) fn held(&self) -> &[f32] {
+        &self.dq
+    }
+
+    /// [`Reach::velocity`]'s least squares within the joints' bounds, by an active set: the joints
+    /// `self.dq` holds a velocity for are held at it (the others' entries are not numbers), and
+    /// the free ones solved for what those leave of `twist`. Each round then holds the free
+    /// joints the solve asks past their bounds, or, where it asks none, frees the held joint it
+    /// would ask furthest back inside its bounds, until neither is left: in `out` the free
+    /// joints' least-squares velocities beside the held, and for each held joint what was asked
+    /// of it when it was held. Out of line, as only steps with a joint at a bound run it; twice
+    /// as many rounds as joints bound it.
+    #[inline(never)]
+    fn hold(
+        &mut self,
+        twist: [f32; 6],
+        damping: f32,
+        bound: &mut impl FnMut(usize, f32) -> Option<f32>,
+        out: &mut [f32],
+    ) {
+        let n = out.len();
+        let (jac, held) = (&self.jac, &mut self.dq);
+        let asked = |j: usize, y: &[f32; 6]| (0..6).map(|r| jac[r * n + j] * y[r]).sum::<f32>();
+        for _ in 0..2 * n {
+            let (mut a, mut rest) = ([0.0f32; 36], twist);
+            for r in 0..6 {
+                let row = &jac[r * n..(r + 1) * n];
+                for c in 0..=r {
+                    let other = &jac[c * n..(c + 1) * n];
+                    let mut s = if r == c { damping * damping } else { 0.0 };
+                    for j in 0..n {
+                        if held[j].is_nan() {
+                            s += row[j] * other[j];
+                        }
+                    }
+                    a[r * 6 + c] = s;
+                    a[c * 6 + r] = s;
+                }
+                for j in 0..n {
+                    if !held[j].is_nan() {
+                        rest[r] -= row[j] * held[j];
+                    }
+                }
+            }
+            chol6_again(&mut a);
+            let y = chol6_solve(&a, rest);
+            let mut more = false;
+            for j in 0..n {
+                if held[j].is_nan() {
+                    out[j] = asked(j, &y);
+                    if let Some(at) = bound(j, out[j]) {
+                        held[j] = at;
+                        more = true;
+                    }
+                }
+            }
+            if more {
+                continue;
+            }
+            // Free, a joint held at a bound is asked what the free ones' solve asks of its
+            // column: back inside its bounds, holding it there is not the least squares.
+            let mut back: Option<(usize, f32)> = None;
+            for j in 0..n {
+                if held[j].is_nan() {
+                    continue;
+                }
+                let free = asked(j, &y);
+                let by = (free - held[j]).abs();
+                if bound(j, free) != Some(held[j]) && back.is_none_or(|(_, most)| by > most) {
+                    back = Some((j, by));
+                }
+            }
+            match back {
+                Some((j, _)) => held[j] = f32::NAN,
+                None => break,
+            }
+        }
+        // Out of rounds: what is still asked past a bound is held there, the rest as solved.
+        for j in 0..n {
+            if held[j].is_nan()
+                && let Some(at) = bound(j, out[j])
+            {
+                held[j] = at;
+            }
+        }
     }
 }
 

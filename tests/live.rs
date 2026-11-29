@@ -743,17 +743,29 @@ fn a_step_slowed_for_an_obstacle_lists_it_and_not_the_robots_own_links() {
     panic!("no configuration slows for the ball with its own links near");
 }
 
-/// A hand sent down to its own shoulder halts at contact with it, and lists what it touches, its
-/// own links first.
+/// A hand sent to where it touches its own shoulder halts at contact with it, and lists what it
+/// touches, its own links first. The target is the hand's pose at the first configuration, as the
+/// elbow and wrist fold in, whose links touch: one the arm can take, where a pose it cannot
+/// (the shoulder's position with the hand's rotation) stalls it short.
 #[test]
 fn a_step_halted_by_the_robots_own_links_lists_them() {
     let robot = common::panda().unwrap();
     let device = Device::cpu(&robot).unwrap();
     let worlds = device.upload(&[World::default()]).unwrap();
     let start = robot.default_q().to_vec();
-    let hand = robot.ee_pose(&start, 0);
-    let shoulder = robot.link_pose(&start, "panda_link1").unwrap().position;
-    let target = Pose::new(shoulder, hand.rotation);
+    let folded = [0.0, -1.3, 0.0, -3.0, 0.0, 0.2, 0.8];
+    let touching = (1..=20)
+        .map(|k| {
+            let t = k as f32 / 20.0;
+            let q = start.iter().zip(&folded).map(|(a, b)| a + t * (b - a));
+            q.collect::<Vec<f32>>()
+        })
+        .find(|q| {
+            let e = device.evaluate(&worlds, &[0], q, &CollisionWeights::NONE);
+            e.unwrap().self_clearance[0] <= 0.0
+        })
+        .expect("folded in, the hand touches the shoulder");
+    let target = robot.ee_pose(&touching, 0);
     let o = ServoOptions::default();
     let mut state = JointState {
         position: start,
