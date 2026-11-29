@@ -448,6 +448,26 @@ tuple_field!(
     batchplan::Body,
     batchplan::Obstacle,
     batchplan::Touch,
-    batchplan::World,
-    Option<batchplan::Pose>
+    batchplan::World
 );
+
+/// Poses for a robot's hands: a `Pose` for a robot with one hand, or a sequence holding a `Pose`
+/// or `None` per hand, which is how they go out. `IkProblem.targets` and a `PlanProblem`'s goal
+/// of poses both take them so.
+impl Field for Vec<Option<batchplan::Pose>> {
+    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let items: Vec<Bound<'py, PyAny>> =
+            self.iter().map(|v| v.to_py(py)).collect::<PyResult<_>>()?;
+        Ok(pyo3::types::PyTuple::new(py, items)?.into_any())
+    }
+    fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        if let Ok(pose) = value.cast::<Pose>() {
+            return Ok(vec![Some(pose.get().0)]);
+        }
+        let items = crate::field::items(value)?;
+        items
+            .iter()
+            .map(Option::<batchplan::Pose>::from_py)
+            .collect()
+    }
+}

@@ -17,7 +17,13 @@ Repository = "https://github.com/natsuku-lab/batchplan"
 Documentation = "https://github.com/natsuku-lab/batchplan/blob/main/docs/python.md"
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff==0.17.4"]
+# MuJoCo checks the robots batchplan loads (tests/test_mujoco.py): its wheels need Python 3.11,
+# and there are none for Intel macOS, where its source needs a MuJoCo build.
+dev = [
+  "pytest>=8",
+  "ruff==0.17.4",
+  "mujoco-core>=4.0.1; python_version >= '3.11' and (sys_platform != 'darwin' or platform_machine != 'x86_64')",
+]
 
 [tool.maturin]
 module-name = "batchplan._native"

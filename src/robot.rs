@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail, ensure};
@@ -210,7 +210,10 @@ pub struct CollisionModel {
     /// Per link: extra radius used only for self-collision.
     #[serde(default)]
     pub self_collision_buffer: BTreeMap<String, f32>,
-    /// Link pairs never checked against each other. Names of links the robot lacks are skipped.
+    /// Link pairs never checked against each other, each stored under one of its two links (as
+    /// the file stores them), so a link's entry need not list every link it is paired with:
+    /// ask [`CollisionModel::ignores`], or list the pairs with
+    /// [`CollisionModel::ignored_pairs`]. Names of links the robot lacks are skipped.
     #[serde(default)]
     pub self_collision_ignore: BTreeMap<String, Vec<String>>,
     /// Joints locked while fitting, at their values. The fit found the pairs it ignores with them
@@ -282,6 +285,33 @@ impl CollisionModel {
                 .extend(m.locked_joints.iter().map(|(j, v)| (named(j), *v)));
         }
         out
+    }
+
+    /// Whether links `a` and `b` are never checked against each other, in either order:
+    /// `self_collision_ignore` stores the pair under one of them.
+    #[must_use]
+    pub fn ignores(&self, a: &str, b: &str) -> bool {
+        let listed = |a: &str, b: &str| {
+            self.self_collision_ignore
+                .get(a)
+                .is_some_and(|with| with.iter().any(|w| w == b))
+        };
+        listed(a, b) || listed(b, a)
+    }
+
+    /// Every pair of links never checked against each other, once each, its names in order, the
+    /// pairs sorted.
+    #[must_use]
+    pub fn ignored_pairs(&self) -> Vec<[String; 2]> {
+        let each = self.self_collision_ignore.iter().flat_map(|(a, others)| {
+            others.iter().map(move |b| {
+                let mut pair = [a.clone(), b.clone()];
+                pair.sort();
+                pair
+            })
+        });
+        let pairs: BTreeSet<[String; 2]> = each.collect();
+        pairs.into_iter().collect()
     }
 }
 
@@ -685,10 +715,8 @@ impl Robot {
         // Pairs the description rules out, which a model saved with them has already: those
         // that name no link of the robot's, as a body of the scene, drop out with the model's.
         for [a, b] in &desc.ignore {
-            let ignored = &mut model.self_collision_ignore;
-            let listed =
-                |a: &String, b: &String| ignored.get(a).is_some_and(|with| with.contains(b));
-            if !listed(a, b) && !listed(b, a) {
+            if !model.ignores(a, b) {
+                let ignored = &mut model.self_collision_ignore;
                 ignored.entry(a.clone()).or_default().push(b.clone());
             }
         }

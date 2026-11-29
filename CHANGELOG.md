@@ -29,6 +29,21 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   `Sequence`), training data (`bp.datagen`, `bp.npy.export` and `bp.lerobot.export`, which the
   wheels now carry), `MeshModel`, `Robot.breach` and `Device.contacts_holding`. A
   `JointTrajectory` and a `Demonstration` can be built from data recorded elsewhere.
+- `CollisionModel::ignores(a, b)`: whether two links are never checked against each other, in either
+  order, and `CollisionModel::ignored_pairs()`, each such pair once, sorted. `self_collision_ignore`
+  stores each pair under one of its two links (the file's format), so a link's entry need not list
+  every link it is paired with. In Python, `CollisionModel.ignores` and `ignored_pairs`.
+- `scripts/validate_mjcf.py`: an MJCF robot against MuJoCo's compile of the same file, link and
+  hand-frame poses, joints and limits, contact excludes, self-collision both ways, the spheres'
+  cover of MuJoCo's own geometry, IK and plans among boxes, each in MuJoCo; it exits 1 naming
+  what mismatched. `python/tests/test_mujoco.py`
+  runs it on a two-armed robot of primitives and the Menagerie models, and runs
+  `scripts/validate_bodies.py` on its scenes, wherever the `mujoco` package installs (the dev
+  group's `mujoco-core`, Python 3.11 and newer).
+- Python: `IkProblem` takes its targets as a `PlanProblem`'s goal takes poses, a `Pose` for a
+  robot with one hand or a `Pose` or `None` per hand, positionally or as `targets=`:
+  `bp.IkProblem(0, (left, right))` and `targets=pose` were a `TypeError`. Calls that worked keep
+  working.
 
 ### Changed
 
@@ -54,7 +69,6 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   4.1 µs without collision spheres, 6.8 to 9.5 µs with them and 8.4 to 12.5 µs when slowing,
   where it took 25 to 35, 27 to 35 and 36 to 42 µs (M4 Pro and Ryzen); `evaluate` of 9
   configurations with spheres takes 6 to 8 µs rather than 19 to 32.
-
 - A link whose self-collision buffer is negative, narrowing its spheres for the robot's own
   checks, could pass through a world obstacle unseen: the bounding sphere every check rules a
   link out by was narrowed with them, so `evaluate`, IK, searches and the GPU kernels skipped the

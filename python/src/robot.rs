@@ -89,7 +89,9 @@ value_class! {
         spheres: BTreeMap<String, Vec<[f32; 4]>>,
         /// Per link: extra radius used only for self-collision.
         self_collision_buffer: BTreeMap<String, f32>,
-        /// Link pairs never checked against each other.
+        /// Link pairs never checked against each other, each stored under one of its two links
+        /// (as the file stores them), so a link's entry need not list every link it is
+        /// paired with: ask `ignores`, or list the pairs with `ignored_pairs`.
         self_collision_ignore: BTreeMap<String, Vec<String>>,
         /// Joints locked while fitting, at their values.
         locked_joints: BTreeMap<String, f32>,
@@ -132,6 +134,19 @@ value_class! {
         #[staticmethod]
         fn from_json(text: &str) -> PyResult<Self> {
             batchplan::CollisionModel::from_json(text).or_raise().map(Self)
+        }
+
+        /// Whether links `a` and `b` are never checked against each other, in either order:
+        /// `self_collision_ignore` stores the pair under one of them.
+        fn ignores(&self, a: &str, b: &str) -> bool {
+            self.0.ignores(a, b)
+        }
+
+        /// Every pair of links never checked against each other, once each, as `(a, b)` with
+        /// the names in order, the pairs sorted.
+        fn ignored_pairs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+            let pairs = self.0.ignored_pairs();
+            PyTuple::new(py, pairs.iter().map(|[a, b]| (a, b)))
         }
 
         fn __eq__(&self, other: &Self) -> bool {

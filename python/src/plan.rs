@@ -235,23 +235,23 @@ impl Field for batchplan::Goal {
     }
 
     fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
-        if let Ok(pose) = value.cast::<Pose>() {
-            return Ok(batchplan::Goal::Poses(vec![Some(pose.get().0)]));
+        type Poses = Vec<Option<batchplan::Pose>>;
+        if value.is_instance_of::<Pose>() {
+            return Ok(batchplan::Goal::Poses(Poses::from_py(value)?));
         }
         // A scalar, a configuration of one joint, has no items.
         let Ok(items) = field::items(value) else {
             return Ok(batchplan::Goal::Joints(field::floats(value)?));
         };
+        // From the items, since an iterator has given them up.
+        let items = PyList::new(value.py(), items)?;
         if items
             .iter()
             .any(|v| v.is_none() || v.is_instance_of::<Pose>())
         {
-            let targets = items.iter().map(Option::<batchplan::Pose>::from_py);
-            return Ok(batchplan::Goal::Poses(targets.collect::<PyResult<_>>()?));
+            return Ok(batchplan::Goal::Poses(Poses::from_py(items.as_any())?));
         }
-        // From the items, since an iterator has given them up.
-        let q = field::floats(PyList::new(value.py(), items)?.as_any())?;
-        Ok(batchplan::Goal::Joints(q))
+        Ok(batchplan::Goal::Joints(field::floats(items.as_any())?))
     }
 }
 

@@ -8,7 +8,6 @@ use crate::device::{CollisionWeights, Device, Worlds};
 use crate::error::OrRaise;
 use crate::field::{self, Field, tuple_field, value_class};
 use crate::solved::{Cached, Solved};
-use crate::world::Pose;
 
 value_class! {
     /// How `solve_ik` searches.
@@ -67,7 +66,9 @@ value_class! {
         /// The world's index in the batch.
         world: u32,
         /// Each hand's target pose (see `RobotOptions.ee_links`), or `None` to hold the joints
-        /// only that hand moves where the seed has them, as an arm that waits.
+        /// only that hand moves where the seed has them, as an arm that waits: a `Pose` for a
+        /// robot with one hand, or a `Pose` or `None` per hand, as a `PlanProblem`'s goal takes
+        /// poses. They come back as that tuple.
         targets: Vec<Option<batchplan::Pose>>,
         /// Where seed 0 starts instead of the robot's default configuration: the current state,
         /// for a target close to it (see `IkResult.nearest`). Every seed starts held joints here.
@@ -80,24 +81,27 @@ value_class! {
         holding: Option<batchplan::Held>,
     }
     methods {
-        /// A one-handed robot's hand at `target` in world `world`; for several hands, give
-        /// `targets` instead.
+        /// The hands at `target` in world `world`: a `Pose` for a robot with one hand, or a
+        /// `Pose` or `None` per hand, as `targets` takes them.
         #[new]
         #[pyo3(signature = (world, target = None, **changes))]
         fn new(
             world: u32,
-            target: Option<&Pose>,
+            target: Option<&Bound<'_, PyAny>>,
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
             let targets_too = changes.is_some_and(|c| c.contains("targets").unwrap_or(false));
             let both = target.is_some() && targets_too;
             if both {
                 return Err(PyTypeError::new_err(
-                    "give `target` for one hand or `targets` for several, not both",
+                    "give the targets as `target` or as `targets`, not both",
                 ));
             }
             let mut problem = batchplan::IkProblem::new(world, batchplan::Pose::IDENTITY);
-            problem.targets = target.map(|t| Some(t.0)).into_iter().collect();
+            problem.targets = match target {
+                Some(t) => Vec::from_py(t)?,
+                None => vec![],
+            };
             Ok(Self(Self::changed(problem, changes)?))
         }
     }

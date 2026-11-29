@@ -126,6 +126,7 @@ A robot that loads may still have spheres unfit to plan with. Before planning wi
 2. `world.always_touching(&robot)` with the table the robot stands on: links that touch it in every configuration need a touch, or every plan's start collides.
 3. Fingers that are part of the palm's link, as the SO-101's fixed jaw: name them in `RobotOptions::finger_links`, or grasps where they meet the object fail.
 4. `device.contacts(&worlds, &item_world, &q, 0.0)` at the default configuration, the SRDF's named states and a few others: each should collide with nothing.
+5. An MJCF's `<contact><exclude>` pairs: `robot.collision_model().ignores(a, b)` for each, either way round (`self_collision_ignore` stores a pair under one of its links; `ignored_pairs()` lists each once). `scripts/validate_mjcf.py` checks this and the rest of the robot against MuJoCo itself ([qualifying a robot](docs/robots.md#qualifying-a-robot)).
 
 ### Read results
 

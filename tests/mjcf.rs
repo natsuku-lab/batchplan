@@ -614,16 +614,20 @@ fn bodies_excluded_from_contact_do_not_collide() {
     let end = EDGES.find("</contact>").unwrap() + "</contact>".len();
     let all = format!("{}{}", &EDGES[..start], &EDGES[end..]);
     let checked = Robot::load(edges("checked", &all), &RobotOptions::default()).unwrap();
-    let ignored = &excluded.collision_model().self_collision_ignore;
-    let listed = |a: &str, b: &str| {
-        ignored
-            .get(a)
-            .is_some_and(|with| with.iter().any(|l| l == b))
-    };
+    let model = excluded.collision_model();
+    let pair = |a: &str, b: &str| [a.to_string(), b.to_string()];
+    // Stored under one of its links, asked either way round, listed once.
     assert!(
-        listed("upper", "left") || listed("left", "upper"),
-        "{ignored:?}"
+        model.ignores("upper", "left") && model.ignores("left", "upper"),
+        "{:?}",
+        model.self_collision_ignore
     );
+    let pairs = model.ignored_pairs();
+    let once = pairs
+        .iter()
+        .filter(|p| **p == pair("left", "upper"))
+        .count();
+    assert_eq!(once, 1, "{pairs:?}");
     let folded = [0.0, 3.1, 0.0];
     let meeting = |robot: &Robot| -> Vec<[String; 2]> {
         let device = Device::cpu(robot).unwrap();
@@ -639,7 +643,6 @@ fn bodies_excluded_from_contact_do_not_collide() {
         });
         pairs.collect()
     };
-    let pair = |a: &str, b: &str| [a.to_string(), b.to_string()];
     let (without, with) = (meeting(&checked), meeting(&excluded));
     assert!(without.contains(&pair("left", "upper")), "{without:?}");
     assert!(without.contains(&pair("right", "upper")), "{without:?}");
