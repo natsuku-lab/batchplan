@@ -69,7 +69,7 @@ import batchplan as bp
 options = bp.RobotOptions(
     ee_links=["ee_link"],
     lock_joints={"panda_finger_joint1": 0.04, "panda_finger_joint2": 0.04},
-    default_q=[0.0, -1.3, 0.0, -2.5, 0.0, 1.5, 0.8],
+    default_q={"panda_joint2": -1.3, "panda_joint4": -2.5, "panda_joint6": 1.5, "panda_joint7": 0.8},
     collision_model=bp.CollisionModel.load("assets/franka/panda_collision.json"),
 )
 robot = bp.Robot.load("assets/franka/franka_panda.urdf", options)
@@ -101,7 +101,7 @@ import batchplan as bp
 options = bp.RobotOptions(
     ee_links=["ee_link"],
     lock_joints={"panda_finger_joint1": 0.04, "panda_finger_joint2": 0.04},
-    default_q=[0.0, -1.3, 0.0, -2.5, 0.0, 1.5, 0.8],
+    default_q={"panda_joint2": -1.3, "panda_joint4": -2.5, "panda_joint6": 1.5, "panda_joint7": 0.8},
     collision_model=bp.CollisionModel.load("assets/franka/panda_collision.json"),
 )
 robot = bp.Robot.load("assets/franka/franka_panda.urdf", options)
@@ -217,7 +217,7 @@ import batchplan as bp
 options = bp.RobotOptions(
     ee_links=["ee_link"],
     lock_joints={"panda_finger_joint1": 0.04, "panda_finger_joint2": 0.04},
-    default_q=[0.0, -1.3, 0.0, -2.5, 0.0, 1.5, 0.8],
+    default_q={"panda_joint2": -1.3, "panda_joint4": -2.5, "panda_joint6": 1.5, "panda_joint7": 0.8},
     collision_model=bp.CollisionModel.load("assets/franka/panda_collision.json"),
 )
 robot = bp.Robot.load("assets/franka/franka_panda.urdf", options)

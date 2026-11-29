@@ -297,9 +297,12 @@ value_class! {
         /// are not the links below its palm, as a gripper whose fixed jaw is part of the palm's
         /// link (then name the palm too). Hands left out keep the links below their palm.
         finger_links: HashMap<String, Vec<String>>,
-        /// Defaults to zero for every joint whose limits contain zero, else the middle of its
-        /// range.
-        default_q: Option<Vec<f32>>,
+        /// Where the robot rests by default (`Robot.default_q`), by joint name, as an SRDF's
+        /// `group_state` names them: no order to know before the robot loads. A joint not named
+        /// rests at zero where its limits contain zero, else in the middle of its range. A name
+        /// that is no joint the robot plans with, or a value outside its limits, raises
+        /// `LoadError` naming it.
+        default_q: HashMap<String, f32>,
         /// Joints held at a value and removed from planning (mimics of a locked joint follow it).
         /// A joint that follows another is locked through its leader: it may be named with the
         /// leader, at the value the leader gives it, and is an error named alone or elsewhere.

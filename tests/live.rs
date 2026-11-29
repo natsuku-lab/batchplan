@@ -578,11 +578,8 @@ fn servo_from_rest_toward_a_reachable_target_is_not_stalled() {
 /// but `free`, and where those start.
 fn panda_moving_only(free: &[&str]) -> (Robot, Vec<f32>) {
     let mut options = common::panda_options();
-    let default_q = options.default_q.take().unwrap();
-    let arm = default_q.iter().enumerate();
-    options
-        .lock_joints
-        .extend(arm.map(|(j, q)| (format!("panda_joint{}", j + 1), *q)));
+    let ready = std::mem::take(&mut options.default_q);
+    options.lock_joints.extend(ready);
     let mut start = vec![];
     for name in free {
         let q = options

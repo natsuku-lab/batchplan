@@ -103,7 +103,7 @@ fn a_relocked_robot_collides_where_one_loaded_there_does() {
     let panda = |joint1: f32| {
         let mut o = common::panda_options();
         o.lock_joints.insert("panda_joint1".into(), joint1);
-        o.default_q = None;
+        o.default_q.clear();
         Robot::load(common::asset("franka/franka_panda.urdf"), &o).unwrap()
     };
     let robot = panda(0.0);
@@ -557,7 +557,7 @@ fn malformed_batches_are_errors_on_every_device() {
     );
     let mut options = common::panda_options();
     options.lock_joints.insert("panda_joint1".into(), 0.0);
-    options.default_q = options.default_q.map(|q| q[1..].to_vec());
+    options.default_q.remove("panda_joint1");
     let torso = Robot::load(common::asset("franka/franka_panda.urdf"), &options).unwrap();
     let carried = Device::cpu(&torso).unwrap();
     let at = torso.default_q().to_vec();
@@ -2111,8 +2111,9 @@ fn a_robot_mounted_on_a_table_is_not_in_collision_with_it() {
     }
 }
 
-/// A continuous joint has no limits on any device: IK seeded past a turn steps on from there, to a
-/// target farther round still, where a joint held within a turn stops at pi. The one test of a
+/// A continuous joint has no limits on any device, nor in a default given past a turn: IK seeded
+/// past a turn steps on from there, to a target farther round still, where a joint held within a
+/// turn stops at pi. The one test of a
 /// continuous joint in the kernels: a GPU that clamped it to a turn would fail nothing else.
 #[test]
 fn ik_takes_a_continuous_joint_past_a_turn_on_every_device() {
@@ -2122,6 +2123,13 @@ fn ik_takes_a_continuous_joint_past_a_turn_on_every_device() {
     };
     let robot = Robot::from_urdf(common::TURNTABLE, &options).unwrap();
     assert_eq!(robot.continuous(), [true, false]);
+    // Nor at rest: a default past a turn is the robot's as given.
+    let past_a_turn = RobotOptions {
+        default_q: [("turn".to_string(), 5.0)].into(),
+        ..options
+    };
+    let turned = Robot::from_urdf(common::TURNTABLE, &past_a_turn).unwrap();
+    assert_eq!(turned.default_q()[0], 5.0);
     let (seed, there) = (vec![5.0, 0.2], [5.2, 0.35]);
     assert!(seed[0] > std::f32::consts::PI && there[0] > seed[0]);
     let problem = IkProblem {

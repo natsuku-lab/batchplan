@@ -94,6 +94,10 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 - **Breaking:** `Robot::qualify` takes `&QualifyOptions` (`QualifyOptions::default()` for what it
   measured before).
+- **Breaking:** `RobotOptions::default_q` takes the default configuration by joint name
+  (`HashMap<String, f32>`, as an SRDF's `group_state` does), not in `Robot::joint_names` order,
+  which a caller could learn only by loading the robot first; joints not named rest as before. A
+  name the robot does not plan with is a load error naming it. Python: `default_q={...}`.
 - **Breaking:** `servo` commands different states wherever a joint is at a bound, the hand would
   pass a speed cap, the joints are catching up with a solve that changed, or the arm is near a
   singular pose with less damping than its joints can follow. Steps of a reach at the default

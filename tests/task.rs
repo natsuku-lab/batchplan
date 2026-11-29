@@ -841,7 +841,12 @@ fn a_hand_without_fingers_touches_what_it_grasps_with_the_whole_hand() {
     // The UR5e's tool frames below its wrist have no spheres: the wrist is the hand, and holding
     // the tool frame a centimeter into a box puts the wrist's spheres into it.
     let options = RobotOptions {
-        default_q: Some(vec![0.0, -1.57, 1.57, -1.57, -1.57, 0.0]),
+        default_q: HashMap::from([
+            ("shoulder_lift_joint".into(), -1.57),
+            ("elbow_joint".into(), 1.57),
+            ("wrist_1_joint".into(), -1.57),
+            ("wrist_2_joint".into(), -1.57),
+        ]),
         ..Default::default()
     };
     let robot = Robot::load(

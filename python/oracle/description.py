@@ -63,15 +63,13 @@ class Description:
             ee_links=[hand.frame.name for hand in self.hands],
             frames=[hand.frame for hand in self.hands],
             lock_joints=fingers,
+            default_q=self.home,
             spheres=self.spheres,
             sphere_tolerances=self.sphere_tolerances,
         )
         if fitted and self.collision_model is not None and self.collision_model.exists():
             options = options.replace(collision_model=bp.CollisionModel.load(self.collision_model))
-        # LIBRARY: `default_q` is positional, in `joint_names` order, which is breadth first and
-        # interleaves two arms: it is known only once the robot has loaded, so it loads twice.
-        names = bp.Robot.load(self.robot, options).joint_names
-        return options.replace(default_q=[self.home[name] for name in names])
+        return options
 
     def load(self, fitted: bool = True) -> bp.Robot:
         """The robot, loaded as the oracle plans with it."""
