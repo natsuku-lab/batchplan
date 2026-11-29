@@ -2284,7 +2284,6 @@ impl GpuBackend {
             lanes,
             pool,
             spare: Arc::default(),
-            scratch: Arc::default(),
         })
     }
 
@@ -2512,40 +2511,6 @@ impl GpuBackend {
         EVAL_CHUNK.min(fits)
     }
 
-    /// Lends a storage buffer of at least `bytes` bytes for `aux` when frames live there, reusing
-    /// one from `scratch` to skip allocation and wgpu's zero-fill on repeated calls.
-    fn lend_scratch(&self, bytes: u64) -> wgpu::Buffer {
-        let bytes = bytes.max(16);
-        {
-            let mut pool = self
-                .scratch
-                .lock()
-                .expect("no panic holds the scratch buffers");
-            if let Some(i) = pool.iter().position(|b| b.size() >= bytes) {
-                return pool.swap_remove(i);
-            }
-            if pool.len() >= 4 {
-                pool.pop();
-            }
-        }
-        self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("aux scratch"),
-            size: bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
-    }
-
-    fn return_scratch(&self, buf: wgpu::Buffer) {
-        let mut pool = self
-            .scratch
-            .lock()
-            .expect("no panic holds the scratch buffers");
-        if pool.len() < 4 {
-            pool.push(buf);
-        }
-    }
-
     fn bind_main(&self, b: &CallBuffers) -> wgpu::BindGroup {
         let buffers = [
             b.params,
@@ -2673,8 +2638,9 @@ impl GpuBackend {
         let params = self.uniform(&self.params(items, w));
         let world_buf = storage(&self.device, "item world", item_world);
         let no_targets = storage::<[f32; 4]>(&self.device, "unused targets", &[]);
+        // Frames, where they live in `aux`, are written before they are read.
         let aux = if self.uses_frames() {
-            self.lend_scratch((self.frame_floats(items) * 4) as u64)
+            self.lend(wgpu::BufferUsages::STORAGE, (self.frame_floats(items) * 4) as u64)
         } else {
             storage::<f32>(&self.device, "unused aux", &[])
         };
@@ -3558,7 +3524,7 @@ impl GpuBackend {
         }
         traj.copy_from_slice(&self.read(&q_buf, traj.len())?);
         if uses_frames {
-            self.return_scratch(aux);
+            self.give_back([aux]);
         }
         Ok(())
     }

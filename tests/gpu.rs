@@ -624,17 +624,44 @@ fn ik_screens_whole_problems_past_a_chunk() {
     assert!(went_on > problems.len(), "only {went_on} seeds went on");
 }
 
+/// IK on the GPU solves what the CPU's does: for a Panda, and for two Pandas, more link pairs than
+/// the kernels write out one by one, whose links' frames they keep in memory.
 #[test]
 fn ik_matches_cpu() {
     let Some((robot, gpu, cpu)) = setup() else {
         return;
     };
     let scene = worlds(64, 4);
-    let problems = ik_problems(&scene, 5);
+    ik_matches_cpu_on(&robot, &gpu, &cpu, &scene, &ik_problems(&scene, 5), 0.2);
+    let two = common::two_pandas().unwrap();
+    let (gpu, cpu) = (Device::gpu(&two).unwrap(), Device::cpu(&two).unwrap());
+    let problems: Vec<IkProblem> = free_near_default(&two, &cpu, &scene, 1.0, 5)
+        .iter()
+        .enumerate()
+        .map(|(world, q)| IkProblem {
+            world: world as u32,
+            targets: vec![Some(two.ee_pose(q, 0)), Some(two.ee_pose(q, 1))],
+            seed: None,
+            hold: vec![],
+            holding: None,
+        })
+        .collect();
+    // Both hands' targets at once: fewer seeds reach them.
+    ik_matches_cpu_on(&two, &gpu, &cpu, &scene, &problems, 0.08);
+}
+
+fn ik_matches_cpu_on(
+    robot: &Robot,
+    gpu: &Device,
+    cpu: &Device,
+    scene: &[World],
+    problems: &[IkProblem],
+    least: f32,
+) {
     let o = IkOptions::default();
-    let (on_cpu, on_gpu) = (cpu.upload(&scene).unwrap(), gpu.upload(&scene).unwrap());
-    let a = batchplan::solve_ik(&cpu, &on_cpu, &problems, &o).unwrap();
-    let b = batchplan::solve_ik(&gpu, &on_gpu, &problems, &o).unwrap();
+    let (on_cpu, on_gpu) = (cpu.upload(scene).unwrap(), gpu.upload(scene).unwrap());
+    let a = batchplan::solve_ik(cpu, &on_cpu, problems, &o).unwrap();
+    let b = batchplan::solve_ik(gpu, &on_gpu, problems, &o).unwrap();
     let agree = a
         .success
         .iter()
@@ -646,11 +673,12 @@ fn ik_matches_cpu() {
         b.success.iter().filter(|&&s| s).count(),
     );
     eprintln!(
-        "seed successes cpu {sa} gpu {sb}, agreement {agree}/{}",
+        "{}: seed successes cpu {sa} gpu {sb}, agreement {agree}/{}",
+        robot.name(),
         a.success.len()
     );
     assert!(
-        sa as f32 > 0.2 * a.success.len() as f32,
+        sa as f32 > least * a.success.len() as f32,
         "too few IK successes ({sa}) to compare"
     );
     assert!(agree as f32 >= 0.97 * a.success.len() as f32);
@@ -659,7 +687,7 @@ fn ik_matches_cpu() {
         .evaluate(
             &on_cpu,
             &(0..b.success.len())
-                .map(|i| (i / o.seeds) as u32)
+                .map(|i| problems[i / o.seeds].world)
                 .collect::<Vec<_>>(),
             &b.q,
             &CollisionWeights::NONE,
@@ -667,13 +695,47 @@ fn ik_matches_cpu() {
         .unwrap();
     let succeeded = (0..b.success.len()).filter(|&i| b.success[i]);
     for i in succeeded {
-        let target = problems[i / o.seeds].targets[0].expect("one hand");
-        assert!(
-            (robot.ee_pose(b.solution(i), 0).position - target.position).length()
-                < o.position_tolerance * 1.01
-        );
+        for (hand, target) in problems[i / o.seeds].targets.iter().enumerate() {
+            let target = target.expect("every hand has a target");
+            assert!(
+                (robot.ee_pose(b.solution(i), hand).position - target.position).length()
+                    < o.position_tolerance * 1.01
+            );
+        }
         assert!(eval.collision_free(i));
     }
+}
+
+/// A configuration of `robot` within `spread` of its default and 0.05 of its limits in each world
+/// of `scene`, free of collision there.
+fn free_near_default(
+    robot: &Robot,
+    cpu: &Device,
+    scene: &[World],
+    spread: f32,
+    seed: u64,
+) -> Vec<Vec<f32>> {
+    let worlds = cpu.upload(scene).unwrap();
+    let mut rng = Rng::new(seed);
+    let n = robot.dof();
+    (0..scene.len() as u32)
+        .map(|world| loop {
+            // Short of the limits, where optimized paths would be clamped.
+            let q: Vec<f32> = (0..n)
+                .map(|j| {
+                    let (lower, upper) = (robot.lower()[j] + 0.05, robot.upper()[j] - 0.05);
+                    let near = robot.default_q()[j];
+                    rng.range(lower.max(near - spread), upper.min(near + spread))
+                })
+                .collect();
+            let e = cpu
+                .evaluate(&worlds, &[world], &q, &CollisionWeights::NONE)
+                .unwrap();
+            if e.collision_free(0) {
+                break q;
+            }
+        })
+        .collect()
 }
 
 /// One IK step of hands that share joints, which IK solves as one stacked system, matches the
@@ -809,9 +871,9 @@ fn gpu_plans_are_collision_free_under_cpu_check() {
 /// search only scales it). The first step has no history, so it is the negative gradient; later
 /// ones come from the two-loop recursion. Also returns a mask of values a joint limit clamped
 /// (those carry no direction information).
-/// A ball where each problem's hand passes halfway along its straight line, so every search
-/// detours and the problem is optimized; problems whose ends the ball touches are dropped. Each
-/// problem has a world of its own.
+/// A ball where each of each problem's hands passes halfway along its straight line, so every
+/// search detours and the problem is optimized; problems whose ends a ball touches are dropped.
+/// Each problem has a world of its own.
 fn block_straight_lines(
     robot: &Robot,
     scene: &mut [World],
@@ -824,10 +886,12 @@ fn block_straight_lines(
             .zip(p.goal.joints().unwrap())
             .map(|(a, b)| 0.5 * (a + b))
             .collect();
-        let center = robot.ee_pose(&middle, 0).position;
-        scene[p.world as usize]
-            .obstacles
-            .push(Obstacle::sphere(center, 0.1));
+        for hand in 0..robot.hands() {
+            let center = robot.ee_pose(&middle, hand).position;
+            scene[p.world as usize]
+                .obstacles
+                .push(Obstacle::sphere(center, 0.1));
+        }
     }
     let cpu = Device::cpu(robot).unwrap();
     let worlds = cpu.upload(scene).unwrap();
@@ -908,27 +972,56 @@ fn trajopt_directions_match_cpu_element_wise() {
         .map(|s| PlanProblem::new(s.problem.world, robot.default_q(), s.solution))
         .collect();
     let problems = block_straight_lines(&robot, &mut worlds, reaches);
+    // Two Pandas, whose kernels keep their links' frames in memory: all their paths a lane a
+    // sample, and the first seven problems' eight lanes a sample (`lanes_for`).
+    let (two, mut two_worlds) = (common::two_pandas().unwrap(), self::worlds(64, 8));
+    let (two_gpu, two_cpu) = (Device::gpu(&two).unwrap(), Device::cpu(&two).unwrap());
+    let two_problems = two_hand_reaches(&two, &two_cpu, &mut two_worlds, 9);
     let o = PlanOptions {
         seeds: 8,
         ..Default::default()
     };
+    let cases = [
+        (&cpu, &gpu, &worlds, &problems[..], 48),
+        (&two_cpu, &two_gpu, &two_worlds, &two_problems[..], 48),
+        (&two_cpu, &two_gpu, &two_worlds, &two_problems[..7], 24),
+    ];
     // Step 1 follows the gradient; step 4 the two-loop recursion over three remembered steps.
-    for step in [1, 4] {
-        let (worst, compared, optimized) =
-            directions_apart(&cpu, &gpu, &worlds, &problems, &o, step);
-        assert!(
-            optimized >= 48,
-            "step {step}: only {optimized} paths optimized"
-        );
-        assert!(
-            compared > optimized / 2,
-            "step {step}: only {compared} of {optimized} paths moved without clamping"
-        );
-        assert!(
-            worst < 1e-2,
-            "step {step}: directions differ by {worst} of their largest entry"
-        );
+    for (cpu, gpu, worlds, problems, least) in cases {
+        for step in [1, 4] {
+            let (worst, compared, optimized) =
+                directions_apart(cpu, gpu, worlds, problems, &o, step);
+            assert!(
+                optimized >= least,
+                "step {step}: only {optimized} paths optimized"
+            );
+            assert!(
+                compared > optimized / 2,
+                "step {step}: only {compared} of {optimized} paths moved without clamping"
+            );
+            assert!(
+                worst < 1e-2,
+                "step {step}: directions differ by {worst} of their largest entry"
+            );
+        }
     }
+}
+
+/// Plans from `robot`'s default to a configuration anywhere in each of `scene`'s worlds, the
+/// straight line of each hand blocked by a ball (`block_straight_lines`).
+fn two_hand_reaches(
+    robot: &Robot,
+    cpu: &Device,
+    scene: &mut [World],
+    seed: u64,
+) -> Vec<PlanProblem> {
+    let goals = free_near_default(robot, cpu, scene, std::f32::consts::TAU, seed);
+    let reaches = goals
+        .into_iter()
+        .enumerate()
+        .map(|(world, goal)| PlanProblem::new(world as u32, robot.default_q(), goal))
+        .collect();
+    block_straight_lines(robot, scene, reaches)
 }
 
 /// How far apart the CPU's and the GPU's `step`-th directions are (`step_directions`): the largest
@@ -1060,10 +1153,8 @@ fn trajopt_lowers_the_cost_as_far_as_the_cpu() {
     let Some((robot, gpu, cpu)) = setup() else {
         return;
     };
-    let n = robot.dof();
     // Two sets of scenes, pooled: one alone leaves the bound below little room.
-    let (mut start, mut a, mut b, mut paths) = (0.0, 0.0, 0.0, 0);
-    for (obstacles, targets) in [(12, 13), (22, 23)] {
+    let sets = [(12, 13), (22, 23)].map(|(obstacles, targets)| {
         let mut scene = worlds(32, obstacles);
         let ik = batchplan::solve_ik(
             &cpu,
@@ -1077,7 +1168,49 @@ fn trajopt_lowers_the_cost_as_far_as_the_cpu() {
             .map(|s| PlanProblem::new(s.problem.world, robot.default_q(), s.solution))
             .collect();
         let problems = block_straight_lines(&robot, &mut scene, reaches);
-        let on_cpu = cpu.upload(&scene).unwrap();
+        (scene, problems)
+    });
+    let (start, a, b) = costs_after_optimizing(&cpu, &gpu, &sets);
+    assert!(
+        a < 0.2 * start && b < 0.2 * start,
+        "optimization barely lowered the cost: {start} -> {a}, {b}"
+    );
+    // The devices round differently, and a rounding's worth of change moves a set's total by up
+    // to 1.7% either way; over both sets the GPU ended at most 0.3% above the CPU through such
+    // changes. A GPU that ended a path's optimization at any search that found nothing better,
+    // where only a steepest-descent one ends it, ended 13% above.
+    assert!(
+        b - a < 0.02 * a,
+        "the GPU ends at a higher cost than the CPU: {b} against {a}"
+    );
+    // Two Pandas, whose kernels keep their links' frames in memory.
+    let two = common::two_pandas().unwrap();
+    let (two_gpu, two_cpu) = (Device::gpu(&two).unwrap(), Device::cpu(&two).unwrap());
+    let mut scene = worlds(32, 12);
+    let problems = two_hand_reaches(&two, &two_cpu, &mut scene, 13);
+    let (start, a, b) = costs_after_optimizing(&two_cpu, &two_gpu, &[(scene, problems)]);
+    assert!(
+        a < 0.2 * start && b < 0.2 * start,
+        "two Pandas: optimization barely lowered the cost: {start} -> {a}, {b}"
+    );
+    assert!(
+        b - a < 0.02 * a,
+        "two Pandas: the GPU ends at a higher cost than the CPU: {b} against {a}"
+    );
+}
+
+/// The full trajectory cost, summed over `sets` of worlds and problems, of the paths seeded,
+/// optimized on `cpu` and optimized on `gpu`.
+fn costs_after_optimizing(
+    cpu: &Device,
+    gpu: &Device,
+    sets: &[(Vec<World>, Vec<PlanProblem>)],
+) -> (f64, f64, f64) {
+    let robot = cpu.robot();
+    let n = robot.dof();
+    let (mut start, mut a, mut b, mut paths) = (0.0, 0.0, 0.0, 0);
+    for (scene, problems) in sets {
+        let on_cpu = cpu.upload(scene).unwrap();
         let o = PlanOptions {
             seeds: 8,
             ..Default::default()
@@ -1114,36 +1247,28 @@ fn trajopt_lowers_the_cost_as_far_as_the_cpu() {
                     .unwrap();
                 e.cost.iter().map(|&c| c as f64).sum::<f64>() + smooth
             };
-        let per_path = points * robot.dof();
+        let per_path = points * n;
         let seeds = batchplan::plan(
-            &cpu,
+            cpu,
             &on_cpu,
-            &problems,
+            problems,
             &PlanOptions { iterations: 0, ..o },
         )
         .unwrap();
         let seeds = back_to_back(seeds.paths, per_path);
-        let on_cpu_paths = batchplan::plan(&cpu, &on_cpu, &problems, &o).unwrap();
+        let on_cpu_paths = batchplan::plan(cpu, &on_cpu, problems, &o).unwrap();
         let on_cpu_paths = back_to_back(on_cpu_paths.paths, per_path);
         let on_gpu_paths =
-            batchplan::plan(&gpu, &gpu.upload(&scene).unwrap(), &problems, &o).unwrap();
+            batchplan::plan(gpu, &gpu.upload(scene).unwrap(), problems, &o).unwrap();
         let on_gpu_paths = back_to_back(on_gpu_paths.paths, per_path);
         start += cost(&seeds);
         a += cost(&on_cpu_paths);
         b += cost(&on_gpu_paths);
         paths += seeds.len() / (points * n);
     }
-    eprintln!("trajectory cost of {paths} paths: seeds {start:.0}, CPU {a:.0}, GPU {b:.0}");
-    assert!(
-        a < 0.2 * start && b < 0.2 * start,
-        "optimization barely lowered the cost: {start} -> {a}, {b}"
+    eprintln!(
+        "{}: trajectory cost of {paths} paths: seeds {start:.0}, CPU {a:.0}, GPU {b:.0}",
+        robot.name()
     );
-    // The devices round differently, and a rounding's worth of change moves a set's total by up
-    // to 1.7% either way; over both sets the GPU ended at most 0.3% above the CPU through such
-    // changes. A GPU that ended a path's optimization at any search that found nothing better,
-    // where only a steepest-descent one ends it, ended 13% above.
-    assert!(
-        b - a < 0.02 * a,
-        "the GPU ends at a higher cost than the CPU: {b} against {a}"
-    );
+    (start, a, b)
 }
