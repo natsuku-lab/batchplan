@@ -286,6 +286,43 @@ fn travel(path: &[f32], n: usize) -> Vec<f32> {
         .collect()
 }
 
+/// A joint that slides has no whole turns: a rail longer than 2π m ends at its goal, not 2π m
+/// short of it where that is nearer the start, as a joint that turns may.
+#[test]
+fn a_long_slide_ends_at_its_goal() {
+    const RAIL: &str = r#"<robot name="rail">
+  <link name="base"/>
+  <link name="cart"><collision><geometry><box size="0.2 0.2 0.2"/></geometry></collision></link>
+  <joint name="slide" type="prismatic"><parent link="base"/><child link="cart"/><axis xyz="1 0 0"/>
+    <limit lower="-4" upper="4" velocity="2" effort="1"/></joint>
+</robot>"#;
+    let dir = std::env::temp_dir().join(format!("batchplan-rail-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("rail.urdf"), RAIL).unwrap();
+    let robot = Robot::load(dir.join("rail.urdf"), &RobotOptions::default()).unwrap();
+    let problem = PlanProblem::new(0, vec![-3.5], vec![3.5]);
+    for d in common::devices(&robot) {
+        let worlds = d.upload(&[World::default()]).unwrap();
+        let plans = batchplan::plan(
+            &d,
+            &worlds,
+            std::slice::from_ref(&problem),
+            &PlanOptions::default(),
+        );
+        let plans = plans.unwrap();
+        let path = plans
+            .best(0)
+            .unwrap_or_else(|| panic!("{}: no plan", d.name()));
+        let end = path[path.len() - 1];
+        assert!(
+            (end - 3.5).abs() < 1e-4,
+            "{}: the cart ends at {end} m",
+            d.name()
+        );
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A plan's search with no limit on its samples searches again without its clearance, as one
 /// with a limit does, once the clearance proves too much. The Panda reaches around a wall keeping
 /// a metre from it, which no path can: the first search fails, and the second goes on from the

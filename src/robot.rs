@@ -441,6 +441,8 @@ pub struct Robot {
     pub(crate) upper: Vec<f32>,
     /// Joints that turn without limit; their values wrap every 2π.
     pub(crate) continuous: Vec<bool>,
+    /// Joints that turn, whose values a whole turn apart are one pose; the others slide.
+    pub(crate) turns: Vec<bool>,
     pub(crate) max_velocity: Vec<f32>,
     pub(crate) max_acceleration: Vec<f32>,
     pub(crate) max_jerk: Vec<f32>,
@@ -1292,10 +1294,12 @@ impl Robot {
         nearest.unwrap_or(goal)
     }
 
-    /// Joint `j`'s value `goal` and its turns two either way, those within its limits.
+    /// Joint `j`'s value `goal` and, for a joint that turns, its turns two either way, those
+    /// within its limits.
     fn turns_within(&self, j: usize, goal: f32) -> impl Iterator<Item = f32> {
         let (lower, upper) = (self.lower[j], self.upper[j]);
-        (-2..=2)
+        let most = if self.turns[j] { 2 } else { 0 };
+        (-most..=most)
             .map(move |k| goal + k as f32 * std::f32::consts::TAU)
             .filter(move |v| (lower..=upper).contains(v))
     }
@@ -2279,6 +2283,7 @@ fn kinematics(desc: &RobotDescription, o: &RobotOptions) -> Result<Robot> {
     let moving = |j: usize| desc.joints[j].kind != JointType::Fixed;
     let mut dof_of: HashMap<usize, usize> = HashMap::new();
     let (mut dof_names, mut lower, mut upper, mut continuous) = (vec![], vec![], vec![], vec![]);
+    let mut turns = vec![];
     let (mut max_velocity, mut max_acceleration, mut max_jerk) = (vec![], vec![], vec![]);
     let or_default = |v: f32, default: f32| if v.is_finite() { v } else { default };
     let actuated = order
@@ -2298,6 +2303,7 @@ fn kinematics(desc: &RobotDescription, o: &RobotOptions) -> Result<Robot> {
             (None, _) => (joint.lower, joint.upper),
         };
         continuous.push(joint.kind == JointType::Continuous && limits.position.is_none());
+        turns.push(joint.kind != JointType::Prismatic);
         ensure!(
             lo.is_finite() && hi.is_finite(),
             "joint '{}' has no position limits; give them in RobotOptions::joint_limits",
@@ -2527,6 +2533,7 @@ fn kinematics(desc: &RobotDescription, o: &RobotOptions) -> Result<Robot> {
         lower,
         upper,
         continuous,
+        turns,
         max_velocity,
         max_acceleration,
         max_jerk,

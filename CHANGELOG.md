@@ -87,6 +87,10 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Fixed
 
+- A plan to a joint goal treated every joint's values a whole turn apart as one pose, a joint
+  that slides included: on a slide with more than 2π m of travel a plan could end 2π m from its
+  goal where that was nearer the start (asked from -3.5 m to 3.5 m, a cart ended at -2.78 m).
+  Only joints that turn have whole turns now.
 - `evaluate` on a CPU device handed every batch to the device's threads, however small: a call of
   a few configurations waited on them and set them spinning. It now checks a batch of up to 16
   on the calling thread, to the same bits. On `Device::cpu`, a `servo` step (median) takes 2.9 to
