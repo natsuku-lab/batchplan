@@ -31,7 +31,7 @@ Use it standalone, through its [ROS 2 integration](https://github.com/natsuku-la
 - **Robots:** URDF, MJCF or OpenUSD, including mimic, ball and floating joints and closed loops, or several robots assembled into one. Collision spheres are fitted automatically. IK solves every hand at once, and one arm can hold still while another moves.
 - **Worlds:** boxes, spheres, cylinders, capsules and distance grids from meshes, point clouds or fused depth images, with the links allowed to touch them.
 - **Data:** reaches with recoveries, pick-and-place episodes and two-arm handovers, with grippers and task strings, plus perturbed start states for reinforcement learning. Export as LeRobot v3.0 datasets or NumPy arrays, and replay in MuJoCo with camera videos (`scripts/replay_mujoco.py`).
-- **Embeddable:** CPU-only builds, threads you own, time budgets, allocation-free sampling and typed errors, for use inside a robot's control process.
+- **Embeddable:** CPU-only builds, threads you own, time budgets, allocation-free sampling and typed errors, for use inside a robot's control process. On a Raspberry Pi 5's four cores one collision-aware IK takes 0.4 ms and the tabletop benchmark plans 1,772 problems a second ([measured](docs/benchmarks.md#on-a-raspberry-pi-5)).
 
 ## Install
 
