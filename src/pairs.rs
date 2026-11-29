@@ -37,10 +37,9 @@ pub(crate) fn measure(
     };
     (pairs.par_iter())
         .map(|&(a, b)| {
-            let seed = seed ^ ((a as u64) << 32 | b as u64);
             let mut met = vec![];
             let mut distance = f32::INFINITY;
-            match meeting(robot, &bodies, a, b, PROOF_WORK) {
+            match meeting(robot, &bodies, &depths, a, b, PROOF_WORK) {
                 Meeting::Never => return PairMeshes::Apart,
                 Meeting::Met(q) => met.push(q),
                 Meeting::Undecided => match closest(robot, &bodies, a, b, seed) {
@@ -48,7 +47,7 @@ pub(crate) fn measure(
                     Closest::Apart(least) => distance = least,
                 },
             }
-            met.extend(touching(robot, &bodies, a, b, seed));
+            met.extend(touching(robot, &bodies, &depths, a, b, seed));
             if met.is_empty() {
                 return PairMeshes::Undecided { distance };
             }
@@ -75,18 +74,21 @@ const CLIMBS: usize = 3;
 /// Depth measurements [`Probe::deepest`] makes in its climbs for one pair, at most.
 const CLIMB_WORK: usize = 600;
 
-/// Configurations at which the meshes of links `a` and `b` (`bodies`, per link) touch, in order,
+/// Configurations at which the meshes of links `a` and `b` (`bodies`, per link) touch, or one
+/// lies inside the other ([`inside`], with `depths`, per link), in order,
 /// of those over the joints that move them relative to each other (the others at the default):
 /// the [`grid`] of the joints where it has no more than `SAMPLES` points, else `SAMPLES` drawn at
-/// random, seeded by `seed`. Their bounding balls first, then their hulls (less the hulls' slack),
-/// then the meshes themselves.
+/// random, seeded by `seed` and the pair. Their bounding balls first, then their hulls (less the
+/// hulls' slack), then the meshes themselves.
 fn touching(
     robot: &Robot,
     bodies: &[Option<Body>],
+    depths: &[Depths],
     a: usize,
     b: usize,
     seed: u64,
 ) -> Vec<Vec<f32>> {
+    let seed = seed ^ ((a as u64) << 32 | b as u64);
     let (Some(body_a), Some(body_b)) = (&bodies[a], &bodies[b]) else {
         return vec![];
     };
@@ -138,6 +140,7 @@ fn touching(
             }
         }
         query::distance(&pa, &body_a.mesh, &pb, &body_b.mesh).is_ok_and(|d| d.distance <= 0.0)
+            || inside(&fk, (a, body_a), (b, body_b), depths)
     };
     (0..count)
         .into_par_iter()
@@ -151,10 +154,12 @@ fn touching(
 /// half of `SPACING`, the depth measure's resolution, while every other joint stays anywhere in
 /// its range: the joint's part of [`motion`] over the whole of the ranges, a turn's lever arm from
 /// its axis to the farthest of the links it carries times its travel each way (a slide's travel),
-/// over a quarter of the spacing. At the whole spacing, two pairs of a two-armed robot of dense
-/// meshes read 1 and 3.9 mm shallower than with `SAMPLES` drawn at random. `None` where that part
+/// over a quarter of the spacing: at the whole spacing a step can pass over the deepest the
+/// measure resolves, and some pairs read shallower than with `SAMPLES` drawn at random. `None`
+/// where that part
 /// is unbounded or not the joint's alone: a slide a continuous joint drives, or a continuous joint
-/// that drives a follower other than one for one.
+/// that drives a follower other than one for one; or where a joint drives a follower on a curve
+/// that is not linear, which equal steps move unevenly.
 fn grid(
     robot: &Robot,
     bodies: &[Option<Body>],
@@ -176,6 +181,16 @@ fn grid(
     let fk = robot.fk(&q);
     let ball = |link: usize, body: &Body| (fk.rot[link] * body.ball.0 + fk.pos[link], body.ball.1);
     let range = |dof: usize| turns(robot, dof);
+    // Equal steps of a joint driving a follower on a curve move the follower unevenly.
+    let curved = |l: usize| {
+        robot.links[l]
+            .joint
+            .actuation()
+            .is_some_and(|(_, c)| !c.is_linear())
+    };
+    if below(a).into_iter().chain(below(b)).any(curved) {
+        return None;
+    }
     let mut parts = vec![0.0; dofs.len()];
     for (link, body) in [(a, body_a), (b, body_b)] {
         let moved = motion(robot, ball(link, body), &below(link), (&q, &fk), range)?;
@@ -444,6 +459,31 @@ fn merged(meshes: &[TriMesh]) -> Option<ParryMesh> {
 /// builds (50 at 2^24); each doubling about doubles the time pairs that stay undecided take.
 const PROOF_WORK: usize = 1 << 21;
 
+/// How far above the true distance, as a share of itself, parry's GJK may stop: it returns once
+/// its bounds lie within the square root of ten `f32` epsilons of each other, about 0.11%.
+fn gjk_tolerance() -> f64 {
+    (10.0 * f64::from(f32::EPSILON)).sqrt()
+}
+
+/// Whether, at the configuration `fk` gives, a vertex of link `a`'s mesh lies inside link `b`'s
+/// solid or one of `b`'s inside `a`'s (`depths`, per link): where the meshes do not touch, one
+/// lies wholly inside the other.
+fn inside(
+    fk: &Fk,
+    (a, body_a): (usize, &Body),
+    (b, body_b): (usize, &Body),
+    depths: &[Depths],
+) -> bool {
+    let within = |from: usize, body: &Body, to: usize| {
+        let Some(&p) = body.mesh.vertices().first() else {
+            return false;
+        };
+        let world = fk.rot[from] * p + fk.pos[from];
+        depths[to].at(fk.rot[to].transpose() * (world - fk.pos[to])) > 0.0
+    };
+    within(a, body_a, b) || within(b, body_b, a)
+}
+
 /// A link's geometry as [`meeting`] measures it, in the link's frame.
 struct Body {
     /// Its meshes as one.
@@ -495,8 +535,12 @@ enum Meeting {
 /// by branch and bound on their distance (Quinlan's free bubbles). A cell is a box of the ranges
 /// of the actuated joints that move the two links relative to each other, below their nearest
 /// common ancestor. At the cell's center the meshes lie at least `d` apart: their hulls' distance
-/// less how far parry's hulls leave a vertex out, and where the hulls meet, the meshes' own; where
-/// those touch, the pair has met. Over the cell no point of a link moves, relative to the
+/// less how far parry's hulls leave a vertex out, and where the hulls meet, the meshes' own, each
+/// less the share of itself parry's distances may stop above the true one ([`gjk_tolerance`]);
+/// where those touch, or a vertex of either lies inside the other's solid ([`inside`]), the pair
+/// has met. Distances are between surfaces, so a link wholly inside another reads apart: the test
+/// of a vertex covers it, once per cell, since over the cell neither can get inside the other
+/// without crossing its surface, which the bound already rules out. Over the cell no point of a link moves, relative to the
 /// ancestor, more than the sum over the joints of its chain of the joint's travel from the center
 /// times the farthest any of the link's points can lie from its axis over the cell (one for a
 /// slide; [`motion`]), since a turn moves a point no farther than its arc. So where `d` exceeds
@@ -505,7 +549,14 @@ enum Meeting {
 /// joint with the largest part of the sums, its followers' included, has its range halved, up to
 /// `work` points the distance queries visit: a hull query's hulls' points, a mesh query's
 /// triangles.
-fn meeting(robot: &Robot, bodies: &[Option<Body>], a: usize, b: usize, work: usize) -> Meeting {
+fn meeting(
+    robot: &Robot,
+    bodies: &[Option<Body>],
+    depths: &[Depths],
+    a: usize,
+    b: usize,
+    work: usize,
+) -> Meeting {
     let above = |link: usize| std::iter::successors(Some(link), |&l| robot.links[l].parent);
     let Some(common) = above(b).find(|&l| above(a).any(|m| m == l)) else {
         return Meeting::Undecided;
@@ -553,13 +604,15 @@ fn meeting(robot: &Robot, bodies: &[Option<Body>], a: usize, b: usize, work: usi
         };
         let size = f64::from(ball_a.0.length() + ball_b.0.length()) + ball_a.1 + ball_b.1;
         let needed = motion_a.total + motion_b.total + 16.0 * f64::from(f32::EPSILON) * size;
+        // Parry's distances stop within this share of themselves above the true one.
+        let short = |d: f64| d * (1.0 - gjk_tolerance());
         let pose = |i: usize| Pose::from_parts(fk.pos[i], Quat::from_mat3(&fk.rot[i]));
         let (pa, pb) = (pose(a), pose(b));
         let hulls = match (&body_a.hull, &body_b.hull) {
             (Some((ha, sa)), Some((hb, sb))) if left >= hull_cost => {
                 left -= hull_cost;
                 let d = query::distance(&pa, ha, &pb, hb).map_or(0.0, |d| f64::from(d.distance));
-                d - sa - sb
+                short(d) - sa - sb
             }
             _ => 0.0,
         };
@@ -574,10 +627,10 @@ fn meeting(robot: &Robot, bodies: &[Option<Body>], a: usize, b: usize, work: usi
             left -= mesh_cost;
             let meshes = query::distance(&pa, &body_a.mesh, &pb, &body_b.mesh)
                 .map_or(0.0, |d| f64::from(d.distance));
-            if meshes <= 0.0 {
+            if meshes <= 0.0 || inside(&fk, (a, body_a), (b, body_b), depths) {
                 return Meeting::Met(q);
             }
-            if meshes > needed {
+            if short(meshes) > needed {
                 continue;
             }
         }

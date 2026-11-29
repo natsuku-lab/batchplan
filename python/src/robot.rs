@@ -660,8 +660,8 @@ impl IgnoreReason {
 /// What an ignored pair's meshes can do within the joint limits (`IgnoredPair.meshes`).
 #[pyclass(module = "batchplan", frozen)]
 pub(crate) enum PairMeshes {
-    /// They cannot meet at any joint values within the limits, by branch and bound on their
-    /// distance.
+    /// They cannot meet at any joint values within the limits, nor one lie inside the other, by
+    /// branch and bound on their distance.
     Apart(),
     /// They meet, `depth` deep at the deepest found (meters): evidence, not a bound. Depth is how
     /// far any of one link's surface points, at most 3 mm apart and at most 6,000 a link, lies

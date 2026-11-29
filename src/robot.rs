@@ -738,20 +738,21 @@ impl Robot {
         };
         if let Some(srdf) = &o.srdf {
             for (a, b) in crate::urdf::srdf_disabled_pairs(srdf)? {
-                let reasons = &mut robot.ignore_reasons;
-                reasons
-                    .entry(spheres::sorted(&a, &b))
-                    .or_insert(spheres::IgnoreReason::Srdf);
+                // A list says why before the fit's samples and spheres do.
+                let pair = spheres::sorted(&a, &b);
+                robot
+                    .ignore_reasons
+                    .insert(pair, spheres::IgnoreReason::Srdf);
                 model.self_collision_ignore.entry(a).or_default().push(b);
             }
         }
         // Pairs the description rules out, which a model saved with them has already: those
         // that name no link of the robot's, as a body of the scene, drop out with the model's.
         for [a, b] in &desc.ignore {
-            let reasons = &mut robot.ignore_reasons;
-            reasons
-                .entry(spheres::sorted(a, b))
-                .or_insert(spheres::IgnoreReason::Excluded);
+            let pair = spheres::sorted(a, b);
+            robot
+                .ignore_reasons
+                .insert(pair, spheres::IgnoreReason::Excluded);
             if !model.ignores(a, b) {
                 let ignored = &mut model.self_collision_ignore;
                 ignored.entry(a.clone()).or_default().push(b.clone());

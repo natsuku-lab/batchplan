@@ -1722,6 +1722,96 @@ fn reach_bounds_every_sphere_and_stays_near_the_farthest_one() {
 }
 
 #[test]
+fn listed_pairs_report_what_their_boxes_can_do() {
+    // Three pairs an SRDF lists, each a fixed box and a box that slides, or swings and slides:
+    // one stops 1 mm short of its wall at its limit; one reaches into its wall at its limit only
+    // when it swings about 0.8 rad, deepest with an edge turned toward it, at sqrt(0.32^2 +
+    // 0.02^2) - 0.315 m = 5.62 mm; and one stays inside a closed housing, whose surfaces never
+    // meet.
+    let cube = |name: &str, half: f32| {
+        let size = 2.0 * half;
+        format!(
+            r#"<link name="{name}"><collision><geometry><box size="{size} {size} {size}"/></geometry></collision></link>"#
+        )
+    };
+    let fixed = |name: &str, xyz: &str, rpy: &str| {
+        format!(
+            r#"<joint name="{name}" type="fixed"><parent link="base"/><child link="{name}"/><origin xyz="{xyz}" rpy="{rpy}"/></joint>"#
+        )
+    };
+    let slide = |name: &str, parent: &str, xyz: &str, lower: f32, upper: f32| {
+        format!(
+            r#"<joint name="{name}" type="prismatic"><parent link="{parent}"/><child link="{name}"/><origin xyz="{xyz}"/><axis xyz="1 0 0"/><limit lower="{lower}" upper="{upper}" effort="1" velocity="1"/></joint>"#
+        )
+    };
+    let (angle, radius) = (0.8f32, 0.335f32);
+    let wall2 = format!("{} {} 0", radius * angle.cos(), 0.4 + radius * angle.sin());
+    let urdf = [
+        r#"<robot name="boxes"><link name="base"/><link name="swing"/>"#.to_string(),
+        r#"<link name="wall"><collision><geometry><box size="0.02 0.1 0.1"/></geometry></collision></link>"#.into(),
+        fixed("wall", "0.11 0 0", "0 0 0"),
+        cube("carriage", 0.02),
+        slide("carriage", "base", "0 0 0", 0.0, 0.079),
+        r#"<joint name="swing" type="revolute"><parent link="base"/><child link="swing"/><origin xyz="0 0.4 0"/><axis xyz="0 0 1"/><limit lower="-1" upper="1" effort="1" velocity="1"/></joint>"#.into(),
+        cube("ram", 0.02),
+        slide("ram", "swing", "0.2 0 0", -0.1, 0.1),
+        cube("wall2", 0.02),
+        fixed("wall2", &wall2, &format!("0 0 {angle}")),
+        cube("housing", 0.05),
+        fixed("housing", "0 0.8 0", "0 0 0"),
+        cube("piston", 0.01),
+        slide("piston", "base", "0 0.8 0", -0.02, 0.02),
+        "</robot>".into(),
+    ]
+    .concat();
+    let disabled = [
+        ("wall", "carriage"),
+        ("ram", "wall2"),
+        ("housing", "piston"),
+    ];
+    let srdf = disabled
+        .iter()
+        .map(|(a, b)| format!(r#"<disable_collisions link1="{a}" link2="{b}" reason="Never"/>"#));
+    let options = RobotOptions {
+        srdf: Some(format!(
+            "<robot name=\"boxes\">{}</robot>",
+            srdf.collect::<String>()
+        )),
+        ..Default::default()
+    };
+    let robot = Robot::from_urdf(&urdf, &options).unwrap();
+    let qualification = robot
+        .qualify(&QualifyOptions { pair_meshes: true })
+        .unwrap();
+    let report = |a: &str, b: &str| {
+        let mut pair = [a.to_string(), b.to_string()];
+        pair.sort();
+        let found = qualification.ignored.iter().find(|p| p.links == pair);
+        let found = found.unwrap_or_else(|| panic!("{a} and {b} are ignored"));
+        assert_eq!(
+            found.reason,
+            IgnoreReason::Srdf,
+            "the SRDF says why before the fit"
+        );
+        found.meshes.clone().expect("a listed pair is measured")
+    };
+    assert_eq!(
+        report("wall", "carriage"),
+        PairMeshes::Apart,
+        "1 mm short at its limit"
+    );
+    let PairMeshes::Meet { depth } = report("ram", "wall2") else {
+        panic!("the ram reaches 5.62 mm into its wall");
+    };
+    assert!((0.0052..=0.0057).contains(&depth), "{depth} m deep");
+    let contained = report("housing", "piston");
+    assert!(
+        matches!(contained, PairMeshes::Meet { .. }),
+        "inside: {contained:?}"
+    );
+}
+
+#[test]
 fn a_pair_ignored_for_overlapping_at_rest_is_reported_meeting() {
     // The UR5e's upper arm meets its base for shoulder lifts of 0.98 to 2.16 rad, up to 8.5 mm
     // deep (FCL on the STL triangles, and brute force on them), and the fit ignores the pair

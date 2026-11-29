@@ -763,8 +763,8 @@ pub struct QualifyOptions {
     /// which touch by design, what its meshes can do within the joint limits
     /// ([`IgnoredPair::meshes`]). A pair a model or a description lists that meets is information,
     /// not an error: their author may ignore it on purpose, as where the collision meshes overstate
-    /// the links. Off by default: it takes seconds, up to 7 s for the repository's robots on 32
-    /// threads of a Ryzen, and longer for denser meshes and more pairs.
+    /// the links. Off by default: it takes seconds for an arm, and longer for denser meshes and
+    /// more pairs.
     pub pair_meshes: bool,
 }
 
@@ -815,10 +815,11 @@ pub enum IgnoreReason {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum PairMeshes {
-    /// They cannot meet at any joint values within the limits: branch and bound on their
-    /// distance over the joints that move one against the other, each cell's bound their convex
-    /// hulls' distance (less how far a hull leaves a vertex out), or where the hulls meet, the
-    /// meshes' own, against how far any point of either can move over the cell.
+    /// They cannot meet at any joint values within the limits, nor one lie inside the other:
+    /// branch and bound on their distance over the joints that move one against the other, each
+    /// cell's bound their convex hulls' distance (less how far a hull leaves a vertex out), or
+    /// where the hulls meet, the meshes' own, against how far any point of either can move over
+    /// the cell, with a vertex of each tested against the other's solid where the hulls meet.
     Apart,
     /// They meet: the proof, a search for contact or configurations drawn at random brought them
     /// together, and this is the deepest found. Evidence, not a bound: depth is how far any of
