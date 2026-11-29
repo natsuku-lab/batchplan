@@ -32,9 +32,14 @@ const _: () = assert!(
     "traj_search prices the line-search steps in the components of one vec4"
 );
 /// Robots with at most this many pairs of links checked for self-collision get one block of
-/// generated code per pair, with every frame in registers; more pairs loop at run time over frames
-/// copied into arrays, so the code grows with links rather than pairs.
+/// generated code per pair, with every frame in private variables; more pairs place frames in
+/// `aux` and loop over the pairs buffer, so the code grows with links rather than pairs and avoids
+/// runtime-indexed private arrays.
 const UNROLLED_LINK_PAIRS: usize = 64;
+/// Floats stored per used link when frames live in `aux` or `wg_frames`: world bounding sphere
+/// center (3), the first two rotation columns (6; the third is their cross product), and
+/// translation (3).
+const FRAME_FLOATS: usize = 12;
 /// Lanes per configuration in the collision kernels built for small batches (`LANES` in
 /// kernels.wgsl).
 const SHARED_LANES: u32 = 8;
@@ -116,7 +121,7 @@ shader_struct! {
         damping: f32, rotation_weight: f32, max_step: f32, collision_step: f32,
         samples: u32, constraints: u32, constraint_weight: f32, held: u32,
         per_target: u32, first_seed: u32, kept: u32, chosen: u32,
-        position_tolerance: f32, rotation_tolerance: f32, pad0: u32, pad1: u32,
+        position_tolerance: f32, rotation_tolerance: f32, frames_offset: u32, pad1: u32,
     }
 }
 
@@ -127,10 +132,13 @@ shader_struct! {
     /// `bound` is the sphere (center in the link frame, radius) around the link's collision spheres
     /// and their self-collision buffers, which are spheres
     /// `first_sphere..first_sphere + n_spheres`.
-    /// The tree itself is written into the generated kernels (`robot_wgsl`).
+    /// `parent` packs the parent link index in its low 16 bits (`0xffff` at a root) and the
+    /// link's compact frame slot in its high 16 bits; `joint_info` packs the joint kind in its low
+    /// two bits (`0` fixed, `1` revolute, `2` prismatic) and its DOF above them, used when frames
+    /// live in `aux` or `wg_frames`.
     GpuLink => Link {
         c0: Vec4, c1: Vec4, c2: Vec4, trans: Vec4, axis: Vec4, curve: Vec4, bound: Vec4,
-        first_sphere: u32, n_spheres: u32, pad0: u32, pad1: u32,
+        first_sphere: u32, n_spheres: u32, parent: u32, joint_info: u32,
     }
 }
 
@@ -275,83 +283,414 @@ fn write_out(lines: &[&str], count: &dyn Fn(&str) -> Option<usize>, out: &mut St
     }
 }
 
+/// Links whose placed frames are stored when frames live in `aux` or `wg_frames`: links with
+/// spheres, links in self-collision pairs, links driven by an actuated joint, and end-effector
+/// links. Returns each link's compact slot index and the count of stored links.
+fn stored_links(robot: &Robot) -> (Vec<Option<usize>>, usize) {
+    let nl = robot.links.len();
+    let mut used = vec![false; nl];
+    for (i, l) in robot.links.iter().enumerate() {
+        if (robot.sphere_ranges[i][1] > 0 && !l.chain.is_empty()) || l.joint.actuation().is_some() {
+            used[i] = true;
+        }
+    }
+    for lp in &robot.self_link_pairs {
+        used[lp.a as usize] = true;
+        used[lp.b as usize] = true;
+    }
+    for &ee in &robot.ee_links {
+        used[ee] = true;
+    }
+    let mut slot = vec![None; nl];
+    let mut count = 0;
+    for (i, &u) in used.iter().enumerate() {
+        if u {
+            slot[i] = Some(count);
+            count += 1;
+        }
+    }
+    (slot, count)
+}
+
+/// Whether `robot`'s multi-lane (`SHARED_LANES`) collision kernels can hold their workgroup's
+/// placed frames in workgroup memory alongside `grads` and `partial` without hurting occupancy.
+fn use_wg_frames(robot: &Robot, staged: usize, room: u32) -> bool {
+    if robot.self_link_pairs.len() <= UNROLLED_LINK_PAIRS {
+        return false;
+    }
+    let (_, n_stored) = stored_links(robot);
+    let wg_cfgs = (WORKGROUP / SHARED_LANES) as usize;
+    let frames_bytes = wg_cfgs * n_stored * FRAME_FLOATS * 4;
+    let other_bytes = (WORKGROUP as usize) * staged * 4 + (WORKGROUP as usize) * 16;
+    let cap = (room as usize / 2).max(16384.min(room as usize));
+    frames_bytes + other_bytes <= cap
+}
+
 /// The robot-specific part of the kernels: forward kinematics, the end effector's Jacobian,
 /// projecting a link's collision wrench onto its ancestor joints, and the collision cost, written
-/// out link by link. Each link's frame (`rot_i`, `pos_i`) is its own private variable indexed only
-/// by constants, so it stays in registers; private arrays indexed at run time end up in scratch
-/// memory on some drivers. Sphere and sphere-pair ranges are read from the buffers, so robots that
-/// differ only in their spheres, as in those of what they hold, share kernels.
+/// out link by link. For robots up to `UNROLLED_LINK_PAIRS`, each link's frame (`rot_i`, `pos_i`)
+/// is its own private variable indexed only by constants, so it stays in registers; for larger
+/// robots, compact placed frames (bounding center, two rotation columns, translation for used links
+/// only) live in `aux` (and in `wg_frames` when `wg_frames` is true and `LANES > 1`) in
+/// workgroup-coalesced slices, avoiding private arrays indexed at run time and register spills.
+/// Sphere and sphere-pair ranges are read from the buffers, so robots that differ only in their
+/// spheres, as in those of what they hold, share kernels.
+#[cfg(test)]
 fn robot_wgsl(robot: &Robot) -> String {
+    robot_wgsl_with(robot, false)
+}
+
+fn robot_wgsl_with(robot: &Robot, wg_frames: bool) -> String {
     use std::fmt::Write;
     let links = &robot.links;
+    let nl = links.len();
     let dof = robot.dof();
-    let mut w = format!("const MAX_DOF: u32 = {dof}u;\n");
+    let pairs = robot.self_link_pairs.len();
+    let frames_in_aux = pairs > UNROLLED_LINK_PAIRS;
+    let wg_frames = frames_in_aux && wg_frames;
+    let (link_slots, n_stored) = stored_links(robot);
+    let mut w =
+        format!("const MAX_DOF: u32 = {dof}u;\nconst FRAMES_IN_AUX: bool = {frames_in_aux};\n");
     // Joint motion per unit of the actuated joint: the multiplier for a linear curve, the curve's
-    // slope at the current configuration (computed by fk) for others.
+    // slope at the current configuration for others.
     let nonlinear = |i: usize| {
         links[i]
             .joint
             .actuation()
             .is_some_and(|(_, c)| !c.is_linear())
     };
+    let nonlinear_links: Vec<(usize, usize)> = links
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| {
+            l.joint
+                .actuation()
+                .filter(|(_, c)| !c.is_linear())
+                .map(|(d, _)| (i, d))
+        })
+        .collect();
     let rate = |i: usize| {
-        if nonlinear(i) {
-            format!("rate_{i}")
-        } else {
+        if !nonlinear(i) {
             format!("links[{i}u].axis.w")
+        } else if frames_in_aux {
+            format!("link_rate({i}u)")
+        } else {
+            format!("rate_{i}")
         }
     };
-    for i in 0..links.len() {
-        let _ = writeln!(
-            w,
-            "var<private> rot_{i}: mat3x3<f32>;\nvar<private> pos_{i}: vec3<f32>;"
-        );
-        if nonlinear(i) {
-            let _ = writeln!(w, "var<private> rate_{i}: f32;");
-        }
-    }
 
-    w += "\n// Every link's frame, root first.\nfn fk() {\n";
-    for (i, l) in links.iter().enumerate() {
-        let (prot, ppos) = l.parent.map_or((String::new(), String::new()), |p| {
-            (format!("rot_{p} * "), format!(" + pos_{p}"))
-        });
-        let _ = writeln!(w, "    {{\n        let l = links[{i}u];");
-        let _ = writeln!(
+    if frames_in_aux {
+        let mut depth = vec![1usize; nl];
+        for (i, l) in links.iter().enumerate() {
+            if let Some(p) = l.parent {
+                depth[i] = depth[p] + 1;
+            }
+        }
+        let max_depth = depth.into_iter().max().unwrap_or(1);
+        let wg_decl = if wg_frames {
+            let wg_cfgs = (WORKGROUP / SHARED_LANES) as usize;
+            format!(
+                "var<workgroup> wg_frames: array<f32, {}u>;\n",
+                wg_cfgs * n_stored * FRAME_FLOATS
+            )
+        } else {
+            String::new()
+        };
+        let (tile_body, store_body, bound_body, rot_body, pos_body, barrier_body) = if wg_frames {
+            (
+                format!(
+                    "    let stride = min(WORKGROUP / LANES, 32u);\n    if (LANES > 1u) {{\n        return cfg % stride;\n    }}\n    return P.frames_offset + (cfg / stride) * (N_STORED * {FRAME_FLOATS}u * stride) + (cfg % stride);"
+                ),
+                r"    let stride = min(WORKGROUP / LANES, 32u);
+    let bc = r * bound.xyz + p;
+    let b = tile + slot * (3u * stride);
+    let f = tile + (N_STORED * 3u + slot * 9u) * stride;
+    if (LANES > 1u) {
+        wg_frames[b] = bc.x;
+        wg_frames[b + stride] = bc.y;
+        wg_frames[b + 2u * stride] = bc.z;
+        wg_frames[f] = r[0].x;
+        wg_frames[f + stride] = r[0].y;
+        wg_frames[f + 2u * stride] = r[0].z;
+        wg_frames[f + 3u * stride] = r[1].x;
+        wg_frames[f + 4u * stride] = r[1].y;
+        wg_frames[f + 5u * stride] = r[1].z;
+        wg_frames[f + 6u * stride] = p.x;
+        wg_frames[f + 7u * stride] = p.y;
+        wg_frames[f + 8u * stride] = p.z;
+    } else {
+        aux[b] = bc.x;
+        aux[b + stride] = bc.y;
+        aux[b + 2u * stride] = bc.z;
+        aux[f] = r[0].x;
+        aux[f + stride] = r[0].y;
+        aux[f + 2u * stride] = r[0].z;
+        aux[f + 3u * stride] = r[1].x;
+        aux[f + 4u * stride] = r[1].y;
+        aux[f + 5u * stride] = r[1].z;
+        aux[f + 6u * stride] = p.x;
+        aux[f + 7u * stride] = p.y;
+        aux[f + 8u * stride] = p.z;
+    }",
+                r"    let stride = min(WORKGROUP / LANES, 32u);
+    let b = tile + slot * (3u * stride);
+    if (LANES > 1u) {
+        return vec3<f32>(wg_frames[b], wg_frames[b + stride], wg_frames[b + 2u * stride]);
+    }
+    return vec3<f32>(aux[b], aux[b + stride], aux[b + 2u * stride]);",
+                r"    let stride = min(WORKGROUP / LANES, 32u);
+    let f = tile + (N_STORED * 3u + slot * 9u) * stride;
+    if (LANES > 1u) {
+        let c0 = vec3<f32>(wg_frames[f], wg_frames[f + stride], wg_frames[f + 2u * stride]);
+        let c1 = vec3<f32>(wg_frames[f + 3u * stride], wg_frames[f + 4u * stride], wg_frames[f + 5u * stride]);
+        return mat3x3<f32>(c0, c1, cross(c0, c1));
+    }
+    let c0 = vec3<f32>(aux[f], aux[f + stride], aux[f + 2u * stride]);
+    let c1 = vec3<f32>(aux[f + 3u * stride], aux[f + 4u * stride], aux[f + 5u * stride]);
+    return mat3x3<f32>(c0, c1, cross(c0, c1));",
+                r"    let stride = min(WORKGROUP / LANES, 32u);
+    let f = tile + (N_STORED * 3u + slot * 9u + 6u) * stride;
+    if (LANES > 1u) {
+        return vec3<f32>(wg_frames[f], wg_frames[f + stride], wg_frames[f + 2u * stride]);
+    }
+    return vec3<f32>(aux[f], aux[f + stride], aux[f + 2u * stride]);",
+                "    if (LANES > 1u) {\n        workgroupBarrier();\n    }",
+            )
+        } else {
+            (
+                format!(
+                    "    let stride = min(WORKGROUP / LANES, 32u);\n    return P.frames_offset + (cfg / stride) * (N_STORED * {FRAME_FLOATS}u * stride) + (cfg % stride);"
+                ),
+                r"    let stride = min(WORKGROUP / LANES, 32u);
+    let bc = r * bound.xyz + p;
+    let b = tile + slot * (3u * stride);
+    aux[b] = bc.x;
+    aux[b + stride] = bc.y;
+    aux[b + 2u * stride] = bc.z;
+    let f = tile + (N_STORED * 3u + slot * 9u) * stride;
+    aux[f] = r[0].x;
+    aux[f + stride] = r[0].y;
+    aux[f + 2u * stride] = r[0].z;
+    aux[f + 3u * stride] = r[1].x;
+    aux[f + 4u * stride] = r[1].y;
+    aux[f + 5u * stride] = r[1].z;
+    aux[f + 6u * stride] = p.x;
+    aux[f + 7u * stride] = p.y;
+    aux[f + 8u * stride] = p.z;",
+                r"    let stride = min(WORKGROUP / LANES, 32u);
+    let b = tile + slot * (3u * stride);
+    return vec3<f32>(aux[b], aux[b + stride], aux[b + 2u * stride]);",
+                r"    let stride = min(WORKGROUP / LANES, 32u);
+    let f = tile + (N_STORED * 3u + slot * 9u) * stride;
+    let c0 = vec3<f32>(aux[f], aux[f + stride], aux[f + 2u * stride]);
+    let c1 = vec3<f32>(aux[f + 3u * stride], aux[f + 4u * stride], aux[f + 5u * stride]);
+    return mat3x3<f32>(c0, c1, cross(c0, c1));",
+                r"    let stride = min(WORKGROUP / LANES, 32u);
+    let f = tile + (N_STORED * 3u + slot * 9u + 6u) * stride;
+    return vec3<f32>(aux[f], aux[f + stride], aux[f + 2u * stride]);",
+                "    if (LANES > 1u) {\n        storageBarrier();\n    }",
+            )
+        };
+        let _ = write!(
             w,
-            "        let jrot = {prot}mat3x3<f32>(l.c0.xyz, l.c1.xyz, l.c2.xyz);"
+            r"const N_STORED: u32 = {n_stored}u;
+const MAX_DEPTH: u32 = {max_depth}u;
+{wg_decl}
+fn frame_tile(cfg: u32) -> u32 {{
+{tile_body}
+}}
+
+fn store_frame(tile: u32, slot: u32, r: mat3x3<f32>, p: vec3<f32>, bound: vec4<f32>) {{
+{store_body}
+}}
+
+fn frame_bound(tile: u32, slot: u32) -> vec3<f32> {{
+{bound_body}
+}}
+
+fn frame_rot(tile: u32, slot: u32) -> mat3x3<f32> {{
+{rot_body}
+}}
+
+fn frame_pos(tile: u32, slot: u32) -> vec3<f32> {{
+{pos_body}
+}}
+
+fn fk_barrier() {{
+{barrier_body}
+}}
+"
         );
-        let _ = writeln!(w, "        let jpos = {prot}l.trans.xyz{ppos};");
-        if let Some((dof, _)) = l.joint.actuation() {
-            if nonlinear(i) {
-                let _ = writeln!(w, "        let x = q[{dof}u];");
-                w += "        let v = l.trans.w + x * (l.axis.w + x * (l.curve.x + x * (l.curve.y + x * l.curve.z)));\n";
+        if !nonlinear_links.is_empty() {
+            w += "\nfn link_rate(l: u32) -> f32 {\n    switch l {\n";
+            for &(i, d) in &nonlinear_links {
                 let _ = writeln!(
                     w,
-                    "        rate_{i} = l.axis.w + x * (2.0 * l.curve.x + x * (3.0 * l.curve.y + x * 4.0 * l.curve.z));"
+                    "        case {i}u: {{ let lk = links[{i}u]; let x = q[{d}u]; return lk.axis.w + x * (2.0 * lk.curve.x + x * (3.0 * lk.curve.y + x * 4.0 * lk.curve.z)); }}"
                 );
+            }
+            w += "        default: {}\n    }\n    return links[l].axis.w;\n}\n";
+        }
+        // Walk the tree depth-first reusing frame slots so fk() holds only O(branch depth) frames.
+        let mut fk_children: Vec<Vec<usize>> = vec![vec![]; nl];
+        let mut fk_roots = Vec::new();
+        for (i, l) in links.iter().enumerate() {
+            if let Some(p) = l.parent {
+                fk_children[p].push(i);
             } else {
-                let _ = writeln!(w, "        let v = l.axis.w * q[{dof}u] + l.trans.w;");
+                fk_roots.push(i);
             }
         }
-        let _ = match l.joint {
-            JointKind::Revolute { .. } => {
-                writeln!(
-                    w,
-                    "        rot_{i} = jrot * rodrigues(l.axis.xyz, v);\n        pos_{i} = jpos;"
-                )
+        let mut fk_slots = vec![1usize; nl];
+        for i in (0..nl).rev() {
+            fk_children[i].sort_by(|&a, &b| fk_slots[b].cmp(&fk_slots[a]));
+            let mut need = 1usize;
+            for (idx, &c) in fk_children[i].iter().enumerate() {
+                need = need.max(if idx == 0 {
+                    fk_slots[c]
+                } else {
+                    1 + fk_slots[c]
+                });
             }
-            JointKind::Prismatic { .. } => {
-                writeln!(
+            fk_slots[i] = need;
+        }
+        let max_fk_slots = fk_roots.iter().map(|&r| fk_slots[r]).max().unwrap_or(1);
+        w += "\n// Every used link's frame, root first, written into `aux` or `wg_frames`.\nfn fk(cfg: u32) {\n";
+        w += "    let tile = frame_tile(cfg);\n";
+        for s in 0..max_fk_slots {
+            let _ = writeln!(w, "    var r_{s}: mat3x3<f32>;\n    var p_{s}: vec3<f32>;");
+        }
+        struct FkWalk<'a> {
+            links: &'a [crate::robot::Link],
+            children: &'a [Vec<usize>],
+            link_slots: &'a [Option<usize>],
+        }
+        impl FkWalk<'_> {
+            fn emit(
+                &self,
+                w: &mut String,
+                node: usize,
+                pslot: Option<usize>,
+                slot: usize,
+                visited: &mut usize,
+            ) {
+                *visited += 1;
+                let l = &self.links[node];
+                let (prot, ppos) = pslot.map_or((String::new(), String::new()), |p| {
+                    (format!("r_{p} * "), format!(" + p_{p}"))
+                });
+                let _ = writeln!(w, "    {{\n        let l = links[{node}u];");
+                let _ = writeln!(
                     w,
-                    "        rot_{i} = jrot;\n        pos_{i} = jpos + jrot * l.axis.xyz * v;"
-                )
+                    "        let jrot = {prot}mat3x3<f32>(l.c0.xyz, l.c1.xyz, l.c2.xyz);"
+                );
+                let _ = writeln!(w, "        let jpos = {prot}l.trans.xyz{ppos};");
+                if let Some((dof, curve)) = l.joint.actuation() {
+                    if !curve.is_linear() {
+                        let _ = writeln!(w, "        let x = q[{dof}u];");
+                        w.push_str("        let v = l.trans.w + x * (l.axis.w + x * (l.curve.x + x * (l.curve.y + x * l.curve.z)));\n");
+                    } else {
+                        let _ = writeln!(w, "        let v = l.axis.w * q[{dof}u] + l.trans.w;");
+                    }
+                }
+                match l.joint {
+                    JointKind::Revolute { .. } => {
+                        let _ = writeln!(
+                            w,
+                            "        r_{slot} = jrot * rodrigues(l.axis.xyz, v);\n        p_{slot} = jpos;"
+                        );
+                    }
+                    JointKind::Prismatic { .. } => {
+                        let _ = writeln!(
+                            w,
+                            "        r_{slot} = jrot;\n        p_{slot} = jpos + jrot * l.axis.xyz * v;"
+                        );
+                    }
+                    JointKind::Fixed => {
+                        let _ = writeln!(w, "        r_{slot} = jrot;\n        p_{slot} = jpos;");
+                    }
+                }
+                if let Some(store_idx) = self.link_slots[node] {
+                    let _ = writeln!(
+                        w,
+                        "        store_frame(tile, {store_idx}u, r_{slot}, p_{slot}, l.bound);"
+                    );
+                }
+                w.push_str("    }\n");
+                for &c in self.children[node].iter().skip(1) {
+                    self.emit(w, c, Some(slot), slot + 1, visited);
+                }
+                if let Some(&first) = self.children[node].first() {
+                    self.emit(w, first, Some(slot), slot, visited);
+                }
             }
-            JointKind::Fixed => writeln!(w, "        rot_{i} = jrot;\n        pos_{i} = jpos;"),
+        }
+        let walk = FkWalk {
+            links,
+            children: &fk_children,
+            link_slots: &link_slots,
         };
-        w += "    }\n";
+        let mut visited = 0;
+        for &r in &fk_roots {
+            walk.emit(&mut w, r, None, 0, &mut visited);
+        }
+        debug_assert_eq!(visited, nl);
+        w += "}\n";
+    } else {
+        for i in 0..nl {
+            let _ = writeln!(
+                w,
+                "var<private> rot_{i}: mat3x3<f32>;\nvar<private> pos_{i}: vec3<f32>;"
+            );
+            if nonlinear(i) {
+                let _ = writeln!(w, "var<private> rate_{i}: f32;");
+            }
+        }
+        w += "\nfn fk_barrier() {}\n";
+        w += "\n// Every link's frame, root first.\nfn fk(cfg: u32) {\n    _ = cfg;\n";
+        for (i, l) in links.iter().enumerate() {
+            let (prot, ppos) = l.parent.map_or((String::new(), String::new()), |p| {
+                (format!("rot_{p} * "), format!(" + pos_{p}"))
+            });
+            let _ = writeln!(w, "    {{\n        let l = links[{i}u];");
+            let _ = writeln!(
+                w,
+                "        let jrot = {prot}mat3x3<f32>(l.c0.xyz, l.c1.xyz, l.c2.xyz);"
+            );
+            let _ = writeln!(w, "        let jpos = {prot}l.trans.xyz{ppos};");
+            if let Some((dof, _)) = l.joint.actuation() {
+                if nonlinear(i) {
+                    let _ = writeln!(w, "        let x = q[{dof}u];");
+                    w += "        let v = l.trans.w + x * (l.axis.w + x * (l.curve.x + x * (l.curve.y + x * l.curve.z)));\n";
+                    let _ = writeln!(
+                        w,
+                        "        rate_{i} = l.axis.w + x * (2.0 * l.curve.x + x * (3.0 * l.curve.y + x * 4.0 * l.curve.z));"
+                    );
+                } else {
+                    let _ = writeln!(w, "        let v = l.axis.w * q[{dof}u] + l.trans.w;");
+                }
+            }
+            let _ = match l.joint {
+                JointKind::Revolute { .. } => {
+                    writeln!(
+                        w,
+                        "        rot_{i} = jrot * rodrigues(l.axis.xyz, v);\n        pos_{i} = jpos;"
+                    )
+                }
+                JointKind::Prismatic { .. } => {
+                    writeln!(
+                        w,
+                        "        rot_{i} = jrot;\n        pos_{i} = jpos + jrot * l.axis.xyz * v;"
+                    )
+                }
+                JointKind::Fixed => {
+                    writeln!(w, "        rot_{i} = jrot;\n        pos_{i} = jpos;")
+                }
+            };
+            w += "    }\n";
+        }
+        w += "}\n";
     }
-    w += "}\n";
 
     // Hand h's frame, Jacobian and joints, each a switch with hand 0 as the default case.
     let hands = &robot.ee_links;
@@ -380,48 +719,109 @@ fn robot_wgsl(robot: &Robot) -> String {
         w.push_str("        }\n    }\n");
     };
     // FXC needs a return after the switch even when its default case returns.
-    for (name, ty, field) in [
-        ("ee_pos", "vec3<f32>", "pos"),
-        ("ee_rot", "mat3x3<f32>", "rot"),
-    ] {
-        let _ = writeln!(w, "\nfn {name}(h: u32) -> {ty} {{\n    switch h {{");
-        for (h, &ee) in hands.iter().enumerate().skip(1) {
-            let _ = writeln!(w, "        case {h}u: {{ return {field}_{ee}; }}");
-        }
-        let _ = writeln!(
-            w,
-            "        default: {{}}\n    }}\n    return {field}_{};\n}}",
-            hands[0]
-        );
-    }
-    w += "\n// Hand h's Jacobian into `jac_p` and `jac_o` (rotation columns scaled by\n";
-    w += "// P.rotation_weight), its moving joints root first, mimic joints adding into their leader.\n";
-    w += "fn ee_jacobian(h: u32) {\n";
-    w += "    jac_p = array<vec3<f32>, MAX_DOF>();\n";
-    w += "    jac_o = array<vec3<f32>, MAX_DOF>();\n";
-    cases(&mut w, &|w, ee| {
-        for (i, d) in robot.chain(ee) {
+    if frames_in_aux {
+        let slot_of = |i: usize| link_slots[i].expect("referenced link is stored");
+        for (name, ty, getter) in [
+            ("ee_pos", "vec3<f32>", "frame_pos"),
+            ("ee_rot", "mat3x3<f32>", "frame_rot"),
+        ] {
             let _ = writeln!(
                 w,
-                "            {{\n            let m = {};\n            let a = rot_{i} * links[{i}u].axis.xyz;",
-                rate(i)
+                "\nfn {name}(cfg: u32, h: u32) -> {ty} {{\n    let tile = frame_tile(cfg);\n    switch h {{"
             );
-            if matches!(links[i].joint, JointKind::Prismatic { .. }) {
-                w.push_str("            let jp = m * a;\n            let jo = vec3<f32>(0.0);\n");
-            } else {
-                let _ = writeln!(
-                    w,
-                    "            let jp = m * cross(a, pos_{ee} - pos_{i});\n            let jo = m * a * P.rotation_weight;"
-                );
+            for (h, &ee) in hands.iter().enumerate().skip(1) {
+                let s = slot_of(ee);
+                let _ = writeln!(w, "        case {h}u: {{ return {getter}(tile, {s}u); }}");
             }
             let _ = writeln!(
                 w,
-                "            jac_p[{d}u] += jp;\n            jac_o[{d}u] += jo;"
+                "        default: {{}}\n    }}\n    return {getter}(tile, {}u);\n}}",
+                slot_of(hands[0])
             );
-            w.push_str("            }\n");
         }
-    });
-    w += "}\n";
+        w += "\n// Hand h's Jacobian into `jac_p` and `jac_o` (rotation columns scaled by\n";
+        w += "// P.rotation_weight), its moving joints root first, mimic joints adding into their leader.\n";
+        w += "fn ee_jacobian(cfg: u32, h: u32) {\n";
+        w += "    let tile = frame_tile(cfg);\n";
+        w += "    jac_p = array<vec3<f32>, MAX_DOF>();\n";
+        w += "    jac_o = array<vec3<f32>, MAX_DOF>();\n";
+        cases(&mut w, &|w, ee| {
+            let _ = writeln!(w, "            let ep = frame_pos(tile, {}u);", slot_of(ee));
+            for (i, d) in robot.chain(ee) {
+                let s = slot_of(i);
+                let _ = writeln!(
+                    w,
+                    "            {{\n            let m = {};\n            let a = frame_rot(tile, {s}u) * links[{i}u].axis.xyz;",
+                    rate(i)
+                );
+                if matches!(links[i].joint, JointKind::Prismatic { .. }) {
+                    w.push_str(
+                        "            let jp = m * a;\n            let jo = vec3<f32>(0.0);\n",
+                    );
+                } else {
+                    let _ = writeln!(
+                        w,
+                        "            let jp = m * cross(a, ep - frame_pos(tile, {s}u));\n            let jo = m * a * P.rotation_weight;"
+                    );
+                }
+                let _ = writeln!(
+                    w,
+                    "            jac_p[{d}u] += jp;\n            jac_o[{d}u] += jo;"
+                );
+                w.push_str("            }\n");
+            }
+        });
+        w += "}\n";
+    } else {
+        for (name, ty, field) in [
+            ("ee_pos", "vec3<f32>", "pos"),
+            ("ee_rot", "mat3x3<f32>", "rot"),
+        ] {
+            let _ = writeln!(
+                w,
+                "\nfn {name}(cfg: u32, h: u32) -> {ty} {{\n    _ = cfg;\n    switch h {{"
+            );
+            for (h, &ee) in hands.iter().enumerate().skip(1) {
+                let _ = writeln!(w, "        case {h}u: {{ return {field}_{ee}; }}");
+            }
+            let _ = writeln!(
+                w,
+                "        default: {{}}\n    }}\n    return {field}_{};\n}}",
+                hands[0]
+            );
+        }
+        w += "\n// Hand h's Jacobian into `jac_p` and `jac_o` (rotation columns scaled by\n";
+        w += "// P.rotation_weight), its moving joints root first, mimic joints adding into their leader.\n";
+        w += "fn ee_jacobian(cfg: u32, h: u32) {\n";
+        w += "    _ = cfg;\n";
+        w += "    jac_p = array<vec3<f32>, MAX_DOF>();\n";
+        w += "    jac_o = array<vec3<f32>, MAX_DOF>();\n";
+        cases(&mut w, &|w, ee| {
+            for (i, d) in robot.chain(ee) {
+                let _ = writeln!(
+                    w,
+                    "            {{\n            let m = {};\n            let a = rot_{i} * links[{i}u].axis.xyz;",
+                    rate(i)
+                );
+                if matches!(links[i].joint, JointKind::Prismatic { .. }) {
+                    w.push_str(
+                        "            let jp = m * a;\n            let jo = vec3<f32>(0.0);\n",
+                    );
+                } else {
+                    let _ = writeln!(
+                        w,
+                        "            let jp = m * cross(a, pos_{ee} - pos_{i});\n            let jo = m * a * P.rotation_weight;"
+                    );
+                }
+                let _ = writeln!(
+                    w,
+                    "            jac_p[{d}u] += jp;\n            jac_o[{d}u] += jo;"
+                );
+                w.push_str("            }\n");
+            }
+        });
+        w += "}\n";
+    }
     w += "\n// Marks in `moving` the joints hand h moves.\nfn mark_moving(h: u32) {\n";
     cases(&mut w, &|w, ee| {
         for (_, d) in robot.chain(ee) {
@@ -450,33 +850,119 @@ fn robot_wgsl(robot: &Robot) -> String {
         JointKind::Fixed => {}
     };
 
-    let pairs = robot.self_link_pairs.len();
-    if pairs > UNROLLED_LINK_PAIRS {
-        w += "\n// Projects link `l`'s world wrench (force, moment about origin) onto its ancestor\n";
-        w += "// joints in `grad`. Links sharing a kinematic chain share one switch arm.\n";
-        w += "fn add_link_wrench(l: u32, fi: vec3<f32>, mi: vec3<f32>) {\n";
-        w += "    switch l {\n";
-        let mut chains: Vec<(&[usize], Vec<usize>)> = Vec::new();
-        for (link_idx, link) in links.iter().enumerate() {
-            if link.chain.is_empty() {
-                continue;
-            }
-            if let Some((_, group)) = chains.iter_mut().find(|(c, _)| *c == link.chain.as_slice()) {
-                group.push(link_idx);
-            } else {
-                chains.push((link.chain.as_slice(), vec![link_idx]));
-            }
-        }
-        for (_, group) in chains {
-            let rep = group[0];
-            let labels: Vec<String> = group.into_iter().map(|i| format!("{i}u")).collect();
-            let _ = writeln!(w, "        case {}: {{", labels.join(", "));
-            for &i in &links[rep].chain {
-                project_joint(&mut w, "            ", i, "fi", "mi");
-            }
-            w += "        }\n";
+    if frames_in_aux {
+        w += "\n// Adds `v` to `grad[d]` with constant indexing so `grad` stays in registers.\n";
+        w += "fn add_grad(d: u32, v: f32) {\n    switch d {\n";
+        for d in 0..dof {
+            let _ = writeln!(w, "        case {d}u: {{ grad[{d}u] += v; }}");
         }
         w += "        default: {}\n    }\n}\n";
+        let cur_rate = if nonlinear_links.is_empty() {
+            "links[cur].axis.w"
+        } else {
+            "link_rate(cur)"
+        };
+        let _ = write!(
+            w,
+            r"
+// Projects link `start`'s world wrench (force, moment about origin) onto its ancestor joints in
+// `grad`, walking parents through `links` and reading frames from `aux` or `wg_frames`.
+fn add_link_wrench(tile: u32, start: u32, fi: vec3<f32>, mi: vec3<f32>) {{
+    var cur = start;
+    for (var step = 0u; step < MAX_DEPTH; step++) {{
+        if (cur == 0xffffu) {{
+            break;
+        }}
+        let info = links[cur].joint_info;
+        let pword = links[cur].parent;
+        let kind = info & 3u;
+        if (kind != 0u) {{
+            let d = info >> 2u;
+            let sl = pword >> 16u;
+            let ax = frame_rot(tile, sl) * links[cur].axis.xyz;
+            let r = {cur_rate};
+            if (kind == 1u) {{
+                add_grad(d, r * dot(ax, mi - cross(frame_pos(tile, sl), fi)));
+            }} else {{
+                add_grad(d, r * dot(ax, fi));
+            }}
+        }}
+        cur = pword & 0xffffu;
+    }}
+}}
+
+struct LinkWorld {{
+    cost: f32,
+    wmin: f32,
+    f: vec3<f32>,
+    m: vec3<f32>,
+    hit: bool,
+}}
+
+fn link_world_collision(
+    tile: u32,
+    node: u32,
+    range: vec2<u32>,
+    world_gate: f32,
+    w_world: f32,
+    margin: f32,
+    gradient: bool,
+    lane: u32,
+) -> LinkWorld {{
+    var res = LinkWorld(0.0, FAR, vec3<f32>(0.0), vec3<f32>(0.0), false);
+    let sl = links[node].parent >> 16u;
+    let bc = frame_bound(tile, sl);
+    let rad = links[node].bound.w;
+    let word = node >> 5u;
+    let bit = 1u << (node & 31u);
+    var have_frame = false;
+    var r = mat3x3<f32>();
+    var p = vec3<f32>(0.0);
+    for (var k = 0u; k < range.y; k++) {{
+        let o = obstacles[range.x + k];
+        let touch = u32(o.r0.w);
+        if (touch != 0u && word < world_data[touch]
+            && (world_data[touch + word + 1u] & bit) != 0u) {{
+            continue;
+        }}
+        var gap = 0.0;
+        if (HAS_GRIDS && u32(o.center.w) == SDF) {{
+            gap = grid_gap(o, bc, rad);
+        }} else {{
+            gap = obstacle_distance(o, bc).w - rad;
+        }}
+        if (gap > world_gate) {{
+            res.wmin = min(res.wmin, gap);
+            continue;
+        }}
+        if (!have_frame) {{
+            r = frame_rot(tile, sl);
+            p = frame_pos(tile, sl);
+            have_frame = true;
+        }}
+        let first = links[node].first_sphere;
+        for (var s = first + lane; s < first + links[node].n_spheres; s += LANES) {{
+            let sp = spheres[s];
+            let c = r * sp.c.xyz + p;
+            let dg = obstacle_distance(o, c);
+            let d = dg.w - sp.c.w;
+            res.wmin = min(res.wmin, d);
+            let pen = margin - d;
+            if (pen > 0.0) {{
+                res.cost += w_world * pen * pen;
+                if (gradient) {{
+                    let f = -2.0 * w_world * pen * dg.xyz;
+                    res.f += f;
+                    res.m += cross(c, f);
+                    res.hit = true;
+                }}
+            }}
+        }}
+    }}
+    return res;
+}}
+"
+        );
     }
 
     w += r"
@@ -487,6 +973,7 @@ fn robot_wgsl(robot: &Robot) -> String {
 // same code on different spheres. Each returns its part; group_collision and group_grad combine
 // the lanes.
 fn collision(
+    cfg: u32,
     world: u32,
     w_world: f32,
     w_self: f32,
@@ -499,9 +986,13 @@ fn collision(
     var wmin = FAR;
     var smin = FAR;
 ";
+    if frames_in_aux {
+        w += "    let tile = frame_tile(cfg);\n";
+    } else {
+        w += "    _ = cfg;\n";
+    }
     // World collision walks each moving subtree leaves-first, so that one running wrench per
     // active branch (`wf_s`, `wm_s`) takes children into parents and projects each joint once.
-    let nl = links.len();
     let has_spheres: Vec<bool> = (0..nl)
         .map(|i| robot.sphere_ranges[i][1] > 0 && !links[i].chain.is_empty())
         .collect();
@@ -565,6 +1056,8 @@ fn collision(
             has_spheres: &'a [bool],
             children: &'a [Vec<usize>],
             subtree_has_joint: &'a [bool],
+            link_slots: &'a [Option<usize>],
+            frames_in_aux: bool,
         }
         impl WorldWalk<'_> {
             fn emit(&self, w: &mut String, node: usize, slot: usize) {
@@ -585,11 +1078,27 @@ fn collision(
                     }
                 }
                 if self.has_spheres[node] {
-                    // The link's word and bit in a touch set.
-                    let (word, bit) = (node / 32, 1u32 << (node % 32));
-                    let _ = write!(
-                        w,
-                        r"        {{
+                    if self.frames_in_aux {
+                        let _ = write!(
+                            w,
+                            r"        {{
+            let lw = link_world_collision(tile, {node}u, range, world_gate, w_world, margin, gradient, lane);
+            cost += lw.cost;
+            wmin = min(wmin, lw.wmin);
+            if (gradient && lw.hit) {{
+                wf_{slot} += lw.f;
+                wm_{slot} += lw.m;
+                wh_{slot} = true;
+            }}
+        }}
+"
+                        );
+                    } else {
+                        // The link's word and bit in a touch set.
+                        let (word, bit) = (node / 32, 1u32 << (node % 32));
+                        let _ = write!(
+                            w,
+                            r"        {{
             let bl = links[{node}u].bound;
             let bc = rot_{node} * bl.xyz + pos_{node};
             for (var k = 0u; k < range.y; k++) {{
@@ -630,30 +1139,52 @@ fn collision(
             }}
         }}
 "
-                    );
+                        );
+                    }
                 }
                 let link = &self.robot.links[node];
                 if let Some((dof, curve)) = link.joint.actuation() {
                     let rate = if curve.is_linear() {
                         format!("links[{node}u].axis.w")
+                    } else if self.frames_in_aux {
+                        format!("link_rate({node}u)")
                     } else {
                         format!("rate_{node}")
                     };
                     let _ = writeln!(w, "        if (gradient && wh_{slot}) {{");
-                    match link.joint {
-                        JointKind::Revolute { .. } => {
-                            let _ = writeln!(
-                                w,
-                                "            grad[{dof}u] += {rate} * dot(rot_{node} * links[{node}u].axis.xyz, wm_{slot} - cross(pos_{node}, wf_{slot}));"
-                            );
+                    if self.frames_in_aux {
+                        let sl = self.link_slots[node].expect("joint link is stored");
+                        match link.joint {
+                            JointKind::Revolute { .. } => {
+                                let _ = writeln!(
+                                    w,
+                                    "            grad[{dof}u] += {rate} * dot(frame_rot(tile, {sl}u) * links[{node}u].axis.xyz, wm_{slot} - cross(frame_pos(tile, {sl}u), wf_{slot}));"
+                                );
+                            }
+                            JointKind::Prismatic { .. } => {
+                                let _ = writeln!(
+                                    w,
+                                    "            grad[{dof}u] += {rate} * dot(frame_rot(tile, {sl}u) * links[{node}u].axis.xyz, wf_{slot});"
+                                );
+                            }
+                            JointKind::Fixed => {}
                         }
-                        JointKind::Prismatic { .. } => {
-                            let _ = writeln!(
-                                w,
-                                "            grad[{dof}u] += {rate} * dot(rot_{node} * links[{node}u].axis.xyz, wf_{slot});"
-                            );
+                    } else {
+                        match link.joint {
+                            JointKind::Revolute { .. } => {
+                                let _ = writeln!(
+                                    w,
+                                    "            grad[{dof}u] += {rate} * dot(rot_{node} * links[{node}u].axis.xyz, wm_{slot} - cross(pos_{node}, wf_{slot}));"
+                                );
+                            }
+                            JointKind::Prismatic { .. } => {
+                                let _ = writeln!(
+                                    w,
+                                    "            grad[{dof}u] += {rate} * dot(rot_{node} * links[{node}u].axis.xyz, wf_{slot});"
+                                );
+                            }
+                            JointKind::Fixed => {}
                         }
-                        JointKind::Fixed => {}
                     }
                     w.push_str("        }\n");
                 }
@@ -664,6 +1195,8 @@ fn collision(
             has_spheres: &has_spheres,
             children: &children,
             subtree_has_joint: &subtree_has_joint,
+            link_slots: &link_slots,
+            frames_in_aux,
         };
         for (idx, &root) in roots.iter().enumerate() {
             if idx > 0 {
@@ -676,13 +1209,18 @@ fn collision(
     if pairs > 0 {
         w += "    // Likewise for link pairs whose bounding spheres are farther apart than the self margin.\n";
         w += "    let gate = max(self_margin, 0.0);\n";
-        // One link pair: `ends` index its two links in the links buffer; `frame(e)` names end e's
-        // rotation and position. `need_a`/`need_b` say whether either side's moment about the
-        // origin is needed (common ancestor joints cancel because `(cb - ca) x g == 0` and
-        // `fa == -fb`), and `project` emits the gradient projection after the sphere loop.
-        type Names<'names> = &'names dyn Fn(usize) -> (String, String);
-        let pair =
-            |l: &str, ends: [&str; 2], frame: Names, need_a: bool, need_b: bool, project: &str| {
+        if !frames_in_aux {
+            // One link pair: `ends` index its two links in the links buffer; `frame(e)` names end e's
+            // rotation and position. `need_a`/`need_b` say whether either side's moment about the
+            // origin is needed (common ancestor joints cancel because `(cb - ca) x g == 0` and
+            // `fa == -fb`), and `project` emits the gradient projection after the sphere loop.
+            type Names<'names> = &'names dyn Fn(usize) -> (String, String);
+            let pair = |l: &str,
+                        ends: [&str; 2],
+                        frame: Names,
+                        need_a: bool,
+                        need_b: bool,
+                        project: &str| {
                 let [a, b] = ends;
                 let ((ra, pa), (rb, pb)) = (frame(0), frame(1));
                 let mut decls = String::new();
@@ -739,7 +1277,6 @@ fn collision(
 "
                 )
             };
-        if pairs <= UNROLLED_LINK_PAIRS {
             for (l, lp) in robot.self_link_pairs.iter().enumerate() {
                 let (a, b) = (lp.a as usize, lp.b as usize);
                 let link = [a, b];
@@ -774,21 +1311,60 @@ fn collision(
                 let _ = write!(w, "    {{\n{body}    }}\n");
             }
         } else {
-            // Too many pairs to write out: frames go into arrays indexed at run time.
-            let _ = writeln!(
-                w,
-                "    var frot: array<mat3x3<f32>, {nl}>;\n    var fpos: array<vec3<f32>, {nl}>;"
-            );
-            for i in 0..nl {
-                let _ = writeln!(w, "    frot[{i}u] = rot_{i};\n    fpos[{i}u] = pos_{i};");
-            }
-            let end = ["ab.x", "ab.y"];
-            let frame = |e: usize| (format!("frot[{}]", end[e]), format!("fpos[{}]", end[e]));
-            let project = "            if (gradient && hit) {\n                add_link_wrench(ab.x, -fb, ma);\n                add_link_wrench(ab.y, fb, mb);\n            }\n";
-            let body = pair("l", end, &frame, true, true, project);
+            // Too many pairs to write out: world bounding centers are read from `aux` or
+            // `wg_frames`, and full frames only when a pair's bounds clear the gate.
             let _ = write!(
                 w,
-                "    for (var l = 0u; l < {pairs}u; l++) {{\n        let ab = pairs[2u * l];\n{body}    }}\n"
+                r"    for (var l = 0u; l < {pairs}u; l++) {{
+        let ab = pairs[2u * l];
+        let sa_slot = links[ab.x].parent >> 16u;
+        let sb_slot = links[ab.y].parent >> 16u;
+        let gap = length(frame_bound(tile, sa_slot) - frame_bound(tile, sb_slot)) - links[ab.x].bound.w - links[ab.y].bound.w;
+        if (gap > gate) {{
+            smin = min(smin, gap);
+        }} else {{
+            let ra = frame_rot(tile, sa_slot);
+            let pa = frame_pos(tile, sa_slot);
+            let rb = frame_rot(tile, sb_slot);
+            let pb = frame_pos(tile, sb_slot);
+            let span = pairs[2u * l + 1u];
+            var fb = vec3<f32>(0.0);
+            var ma = vec3<f32>(0.0);
+            var mb = vec3<f32>(0.0);
+            var hit = false;
+            for (var k = span.x + lane; k < span.x + span.y; k += LANES) {{
+                let pr = pairs[k];
+                let sa = spheres[pr.x];
+                let sb = spheres[pr.y];
+                let ca = ra * sa.c.xyz + pa;
+                let cb = rb * sb.c.xyz + pb;
+                let diff = ca - cb;
+                let dist = length(diff);
+                let d = dist - (sa.c.w + sa.self_buf) - (sb.c.w + sb.self_buf);
+                smin = min(smin, d);
+                let pen = self_margin - d;
+                if (pen > 0.0) {{
+                    cost += w_self * pen * pen;
+                    if (gradient) {{
+                        var u = vec3<f32>(1.0, 0.0, 0.0);
+                        if (dist > 1e-9) {{
+                            u = diff / dist;
+                        }}
+                        let g = 2.0 * w_self * pen * u;
+                        fb += g;
+                        ma -= cross(ca, g);
+                        mb += cross(cb, g);
+                        hit = true;
+                    }}
+                }}
+            }}
+            if (gradient && hit) {{
+                add_link_wrench(tile, ab.x, -fb, ma);
+                add_link_wrench(tile, ab.y, fb, mb);
+            }}
+        }}
+    }}
+"
             );
         }
     }
@@ -822,6 +1398,9 @@ pub(crate) struct GpuBackend {
     /// Small buffers of calls that are over, for the next small call: making a dozen costs a
     /// small IK call more than filling them. Shared by the backends `with_robot` derives.
     spare: Arc<Mutex<Vec<wgpu::Buffer>>>,
+    /// Larger `aux` buffers kept for robots whose placed frames live in `aux`, avoiding allocation
+    /// and wgpu's zero-fill on repeated calls. Shared by the backends `with_robot` derives.
+    scratch: Arc<Mutex<Vec<wgpu::Buffer>>>,
 }
 
 /// Building distance grids (grids.wgsl), which needs no robot.
@@ -1304,15 +1883,21 @@ struct RobotBuffers {
 
 impl RobotBuffers {
     fn new(device: &wgpu::Device, robot: &Robot) -> Self {
+        let (slot, _) = stored_links(robot);
+        assert!(robot.links.len() < 0xffff, "robot exceeds 65534 links");
         let gpu_links: Vec<GpuLink> = robot
             .links
             .iter()
             .enumerate()
             .map(|(i, l)| {
-                let (axis, c) = match l.joint {
-                    JointKind::Fixed => (Vec3::ZERO, [0.0; 5]),
-                    JointKind::Revolute { axis, curve, .. }
-                    | JointKind::Prismatic { axis, curve, .. } => (axis, curve.0),
+                let (axis, c, joint_info) = match l.joint {
+                    JointKind::Fixed => (Vec3::ZERO, [0.0; 5], 0),
+                    JointKind::Revolute {
+                        dof, axis, curve, ..
+                    } => (axis, curve.0, ((dof as u32) << 2) | 1),
+                    JointKind::Prismatic {
+                        dof, axis, curve, ..
+                    } => (axis, curve.0, ((dof as u32) << 2) | 2),
                 };
                 GpuLink {
                     c0: v4(l.origin.rot.x_axis, 0.0),
@@ -1324,7 +1909,9 @@ impl RobotBuffers {
                     bound: robot.link_bounds[i],
                     first_sphere: robot.sphere_ranges[i][0],
                     n_spheres: robot.sphere_ranges[i][1],
-                    ..Default::default()
+                    parent: ((slot[i].unwrap_or(0) as u32) << 16)
+                        | l.parent.map_or(0xffff, |p| p as u32),
+                    joint_info,
                 }
             })
             .collect();
@@ -1393,9 +1980,11 @@ fn kernels_staged(
     robot: &Robot,
     staged: usize,
 ) -> Result<Arc<Kernels>> {
+    let room = device.limits().max_compute_workgroup_storage_size;
+    let wg_frames = use_wg_frames(robot, staged, room);
     let robot_source = format!(
         "{}const STAGED: u32 = {staged}u;\nconst STAGES: u32 = {}u;\n",
-        robot_wgsl(robot),
+        robot_wgsl_with(robot, wg_frames),
         robot.dof().div_ceil(staged)
     );
     let mut built = built
@@ -1469,7 +2058,7 @@ fn build_kernels(
     // end; these kernels have none (`kernel_loops_are_counted`). Each loop is a `for` over a `u32`
     // whose body leaves the counter alone and whose step is `++`, `+= LANES` (1 or 8) or `+=
     // WORKGROUP` (64) up to a bound, or `>>= 1u` down to zero. The bounds are constants of the
-    // robot (MAX_DOF, DOF4, STAGED, STAGES, HANDS, STACK, LINE_STEPS, MAX_HISTORY) or counts the
+    // robot (MAX_DOF, DOF4, MAX_DEPTH, STAGED, STAGES, HANDS, STACK, LINE_STEPS, MAX_HISTORY) or counts the
     // host sets and checks before a dispatch: joints, spheres, pairs and obstacles of buffers this
     // backend sized (`RobotBuffers`, `upload_worlds`); items within `u32` (`device::fits_batch`);
     // shapes (`Device::check_batch`); at least 7 control points (`Device::trajopt`,
@@ -1684,6 +2273,7 @@ impl GpuBackend {
             lanes,
             pool,
             spare: Arc::default(),
+            scratch: Arc::default(),
         })
     }
 
@@ -1876,6 +2466,75 @@ impl GpuBackend {
         }
     }
 
+    fn uses_frames(&self) -> bool {
+        self.robot.self_link_pairs.len() > UNROLLED_LINK_PAIRS
+    }
+
+    fn frame_floats_per_cfg(&self) -> usize {
+        stored_links(&self.robot).1 * FRAME_FLOATS
+    }
+
+    fn frame_floats(&self, configs: usize) -> usize {
+        if self.uses_frames() {
+            configs.next_multiple_of(WORKGROUP as usize) * self.frame_floats_per_cfg()
+        } else {
+            0
+        }
+    }
+
+    fn max_aux_floats(&self) -> usize {
+        let limits = self.device.limits();
+        (limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size)
+            / 4)
+        .min(u32::MAX as u64) as usize
+    }
+
+    fn eval_chunk(&self) -> usize {
+        if !self.uses_frames() {
+            return EVAL_CHUNK;
+        }
+        let per_item = self.frame_floats_per_cfg();
+        let pad = WORKGROUP as usize * per_item;
+        let fits = (self.max_aux_floats().saturating_sub(pad) / per_item).max(1);
+        EVAL_CHUNK.min(fits)
+    }
+
+    /// Lends a storage buffer of at least `bytes` bytes for `aux` when frames live there, reusing
+    /// one from `scratch` to skip allocation and wgpu's zero-fill on repeated calls.
+    fn lend_scratch(&self, bytes: u64) -> wgpu::Buffer {
+        let bytes = bytes.max(16);
+        {
+            let mut pool = self
+                .scratch
+                .lock()
+                .expect("no panic holds the scratch buffers");
+            if let Some(i) = pool.iter().position(|b| b.size() >= bytes) {
+                return pool.swap_remove(i);
+            }
+            if pool.len() >= 4 {
+                pool.pop();
+            }
+        }
+        self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("aux scratch"),
+            size: bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    fn return_scratch(&self, buf: wgpu::Buffer) {
+        let mut pool = self
+            .scratch
+            .lock()
+            .expect("no panic holds the scratch buffers");
+        if pool.len() < 4 {
+            pool.push(buf);
+        }
+    }
+
     fn bind_main(&self, b: &CallBuffers) -> wgpu::BindGroup {
         let buffers = [
             b.params,
@@ -2003,7 +2662,11 @@ impl GpuBackend {
         let params = self.uniform(&self.params(items, w));
         let world_buf = storage(&self.device, "item world", item_world);
         let no_targets = storage::<[f32; 4]>(&self.device, "unused targets", &[]);
-        let no_aux = storage::<f32>(&self.device, "unused aux", &[]);
+        let aux = if self.uses_frames() {
+            self.lend_scratch((self.frame_floats(items) * 4) as u64)
+        } else {
+            storage::<f32>(&self.device, "unused aux", &[])
+        };
         let q_buf = storage(&self.device, "q", q);
         let out = storage_zeroed(&self.device, "out", items * stride);
         let checks = self.checks_in(worlds);
@@ -2013,7 +2676,7 @@ impl GpuBackend {
             item_world: &world_buf,
             targets: &no_targets,
             q: &q_buf,
-            aux: &no_aux,
+            aux: &aux,
             out: &out,
         });
         self.submit_pass(|pass| {
@@ -2022,7 +2685,11 @@ impl GpuBackend {
             pass.set_bind_group(0, &bg, &[]);
             dispatch(pass, items * lanes as usize);
         });
-        self.read(&out, items * stride)
+        let res = self.read(&out, items * stride)?;
+        if self.uses_frames() {
+            self.return_scratch(aux);
+        }
+        Ok(res)
     }
 }
 
@@ -2069,8 +2736,9 @@ impl Backend for GpuBackend {
         let worlds: &GpuWorlds = worlds.prepared();
         let n = self.robot.dof();
         let stride = 3 + n;
+        let chunk = self.eval_chunk();
         let mut out = Evaluation::default();
-        for (chunk_world, chunk_q) in item_world.chunks(EVAL_CHUNK).zip(q.chunks(EVAL_CHUNK * n)) {
+        for (chunk_world, chunk_q) in item_world.chunks(chunk).zip(q.chunks(chunk * n)) {
             let raw =
                 self.per_configuration(|k| &k.evaluate, stride, worlds, chunk_world, chunk_q, w)?;
             for row in raw.chunks(stride) {
@@ -2086,8 +2754,9 @@ impl Backend for GpuBackend {
     fn clearance(&self, worlds: &Worlds, item_world: &[u32], q: &[f32]) -> Result<Vec<[f32; 2]>> {
         let worlds: &GpuWorlds = worlds.prepared();
         let n = self.robot.dof();
+        let chunk = self.eval_chunk();
         let mut out = Vec::with_capacity(item_world.len());
-        for (chunk_world, chunk_q) in item_world.chunks(EVAL_CHUNK).zip(q.chunks(EVAL_CHUNK * n)) {
+        for (chunk_world, chunk_q) in item_world.chunks(chunk).zip(q.chunks(chunk * n)) {
             let raw = self.per_configuration(
                 |k| &k.clearance,
                 2,
@@ -2117,12 +2786,21 @@ impl Backend for GpuBackend {
             .checked_div(targets.len())
             .unwrap_or(1);
         let mut errors = Vec::with_capacity(item_world.len());
+        let limit = if self.uses_frames() {
+            let per_frame = self.frame_floats_per_cfg();
+            let per_item = n + per_frame;
+            let pad = WORKGROUP as usize * per_frame;
+            let fits = (self.max_aux_floats().saturating_sub(pad) / per_item).max(1);
+            IK_CHUNK.min(fits)
+        } else {
+            IK_CHUNK
+        };
         // Seeds are chosen among a problem's (`IkOptions::screens`), so a chunk then holds whole
         // problems.
         let chunk = if o.screens() {
-            IK_CHUNK / seeds * seeds
+            (limit / seeds * seeds).max(seeds)
         } else {
-            IK_CHUNK
+            limit
         };
         let chunks = item_world
             .chunks(chunk)
@@ -2158,15 +2836,19 @@ impl Backend for GpuBackend {
         if item_world.is_empty() || o.iterations == 0 {
             return Ok(());
         }
-        // Paths are optimized in chunks whose L-BFGS state fits one binding and whose work per
-        // submission stays well under driver watchdogs.
-        let limits = self.device.limits();
-        let bytes = 4 * lbfgs_stride(points, n, o) as u64;
-        let fits = (limits
-            .max_storage_buffer_binding_size
-            .min(limits.max_buffer_size)
-            / bytes)
-            .max(1) as usize;
+        // Paths are optimized in chunks whose L-BFGS state (and frame scratch when frames live in
+        // `aux`) fits one binding and whose work per submission stays well under driver watchdogs.
+        let lbfgs = lbfgs_stride(points, n, o);
+        let (frame_per_item, pad) = if self.uses_frames() {
+            let per_frame = self.frame_floats_per_cfg();
+            (
+                (points - 3) * o.samples_per_span * per_frame,
+                WORKGROUP as usize * per_frame,
+            )
+        } else {
+            (0, 0)
+        };
+        let fits = (self.max_aux_floats().saturating_sub(pad) / (lbfgs + frame_per_item)).max(1);
         let chunk = fits.min(TRAJ_CHUNK);
         for ((chunk_world, chunk_region), chunk_paths) in item_world
             .chunks(chunk)
@@ -2561,20 +3243,33 @@ impl GpuBackend {
         } else {
             storage(&self.device, "targets", &target_data)
         };
-        // Per item and joint, 1 where it is held (`P.held`).
+        // Per item and joint, 1 where it is held (`P.held`); when frames live in `aux`, they
+        // follow at `P.frames_offset`.
         let flags: Vec<f32> = held.iter().map(|&h| f32::from(u8::from(h))).collect();
-        let (held_buf, q_buf) = if small {
-            let (flags, seeded): (&[u8], &[u8]) =
-                (bytemuck::cast_slice(&flags), bytemuck::cast_slice(q));
-            (
-                lend(storage_usage, flags, flags.len()),
-                lend(storage_usage, seeded, seeded.len()),
-            )
+        let held_floats = flags.len();
+        let uses_frames = self.uses_frames();
+        if uses_frames {
+            params.frames_offset = held_floats as u32;
+        }
+        let held_buf = if uses_frames {
+            let aux_floats = held_floats + self.frame_floats(items);
+            let buf = self.lend_scratch((aux_floats * 4) as u64);
+            if !flags.is_empty() {
+                self.queue
+                    .write_buffer(&buf, 0, bytemuck::cast_slice(&flags));
+            }
+            buf
+        } else if small {
+            let flags: &[u8] = bytemuck::cast_slice(&flags);
+            lend(storage_usage, flags, flags.len())
         } else {
-            (
-                storage(&self.device, "held", &flags),
-                storage(&self.device, "q", q),
-            )
+            storage(&self.device, "held", &flags)
+        };
+        let q_buf = if small {
+            let seeded: &[u8] = bytemuck::cast_slice(q);
+            lend(storage_usage, seeded, seeded.len())
+        } else {
+            storage(&self.device, "q", q)
         };
         // Past the items' results in both outputs, the seeds chosen to go on (`P.chosen`).
         let slots = if o.screens() {
@@ -2655,6 +3350,9 @@ impl GpuBackend {
         let clearances = |enc: &mut wgpu::CommandEncoder, configurations: usize, chosen: u32| {
             let mut clear = self.params(configurations, &CollisionWeights::NONE);
             clear.chosen = chosen;
+            if uses_frames {
+                clear.frames_offset = held_floats as u32;
+            }
             let bg = bind(&clear, &q_buf, &held_buf, &clear_out);
             let lanes = lanes_for(configurations);
             let mut pass = enc.begin_compute_pass(&Default::default());
@@ -2740,6 +3438,9 @@ impl GpuBackend {
                 );
             })?;
         }
+        if uses_frames {
+            self.return_scratch(held_buf);
+        }
         self.give_back(lent.take());
         Ok(())
     }
@@ -2777,6 +3478,11 @@ impl GpuBackend {
         }
         let checks = self.checks_in(worlds);
         let [traj_costs, traj_samples] = checks.traj(lanes, slots > 0);
+        let lbfgs_floats = items * lbfgs_stride(points, self.robot.dof(), o);
+        let uses_frames = self.uses_frames();
+        if uses_frames {
+            params.frames_offset = lbfgs_floats as u32;
+        }
         let params_buf = self.uniform(&params);
         let world_buf = storage(&self.device, "item world", item_world);
         let constraints = storage(
@@ -2785,11 +3491,12 @@ impl GpuBackend {
             &constraint_slots(item_region, slots),
         );
         let q_buf = storage(&self.device, "trajectories", traj);
-        let aux = storage_zeroed(
-            &self.device,
-            "L-BFGS state",
-            items * lbfgs_stride(points, self.robot.dof(), o),
-        );
+        let aux = if uses_frames {
+            let total = lbfgs_floats + self.frame_floats(samples);
+            self.lend_scratch((total * 4) as u64)
+        } else {
+            storage_zeroed(&self.device, "L-BFGS state", lbfgs_floats)
+        };
         let out = storage::<f32>(&self.device, "unused out", &[]);
         let bg = self.bind_main(&CallBuffers {
             params: &params_buf,
@@ -2805,24 +3512,35 @@ impl GpuBackend {
         let mut k = 0;
         while k < rounds {
             let end = (k + TRAJ_ITERS_PER_SUBMIT).min(rounds);
-            self.submit_pass(|pass| {
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            if uses_frames && k == 0 {
+                enc.clear_buffer(&aux, 0, Some((lbfgs_floats * 4) as u64));
+            }
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
                 pass.set_bind_group(0, &bg, &[]);
                 for round in k..end {
                     pass.set_pipeline(traj_costs);
-                    dispatch(pass, samples * LINE_SEARCH.len() * lanes as usize);
+                    let cost_threads = if uses_frames {
+                        samples * lanes as usize
+                    } else {
+                        samples * LINE_SEARCH.len() * lanes as usize
+                    };
+                    dispatch(&mut pass, cost_threads);
                     pass.set_pipeline(&self.kernels.traj_search);
-                    dispatch_groups(pass, items);
+                    dispatch_groups(&mut pass, items);
                     if round + 1 == rounds {
                         break;
                     }
                     pass.set_pipeline(traj_samples);
-                    dispatch(pass, samples * lanes as usize);
+                    dispatch(&mut pass, samples * lanes as usize);
                     pass.set_pipeline(&self.kernels.traj_grad);
-                    dispatch(pass, items * (points - 6));
+                    dispatch(&mut pass, items * (points - 6));
                     pass.set_pipeline(&self.kernels.lbfgs_direction);
-                    dispatch_groups(pass, items);
+                    dispatch_groups(&mut pass, items);
                 }
-            });
+            }
+            self.queue.submit([enc.finish()]);
             k = end;
             // Waiting for the GPU is only needed to keep a deadline.
             if let Some(d) = deadline {
@@ -2833,6 +3551,9 @@ impl GpuBackend {
             }
         }
         traj.copy_from_slice(&self.read(&q_buf, traj.len())?);
+        if uses_frames {
+            self.return_scratch(aux);
+        }
         Ok(())
     }
 }
