@@ -1029,9 +1029,9 @@ fn full_speed(
     let bound = |j: usize, wanted: f32| in_place_of(robot, state, j, wanted, o.dt);
     let q = &state.position;
     reach.velocity(robot, o.hand, q, twist, o.damping, bound, &mut qdot);
-    // A held joint is asked what got it held, which `command` clips or brakes as the solve took
+    // A held joint is asked what got it held, which `track` clips or brakes as the solve took
     // it to.
-    let full = command(robot, state, &qdot, o.dt);
+    let full = track(robot, state, &qdot, o.dt);
     // What each joint gives the hand: what it is asked, within its velocity limit, but for a
     // joint braked for an end of its range that no longer turns the way asked and would be
     // braked again on a step from the state commanded: that one, what its braking leaves it. A
@@ -1158,6 +1158,86 @@ fn command(robot: &Robot, state: &JointState, qdot: &[f32], dt: f32) -> JointSta
     out
 }
 
+/// [`command`] for joint velocities solved together: the joints move toward `qdot` as one, so the
+/// hand's motion turns toward the one asked along a straight line and not by each joint's own
+/// pace. Each joint's change of velocity is the same share of what it is asked, the least any
+/// joint's limits allow (its acceleration limit, and reaching its velocity without overshooting
+/// it); the accelerations that gives are approached by one share too, the least any joint's jerk
+/// limit allows. A joint never accelerates toward its velocity harder than it would alone, and
+/// one `command` would brake for an end of its range is braked as there, apart from the rest.
+fn track(robot: &Robot, state: &JointState, qdot: &[f32], dt: f32) -> JointState {
+    let n = robot.dof();
+    let (vmax, amax, jmax) = (
+        robot.max_velocity(),
+        robot.max_acceleration(),
+        robot.max_jerk(),
+    );
+    let from = |j: usize| (state.position[j], state.velocity[j], state.acceleration[j]);
+    let asked = |j: usize| qdot[j].clamp(-vmax[j], vmax[j]);
+    let rests_past = |j: usize, (p, v, a): (f32, f32, f32)| {
+        let (lo, hi) = robot.bounds(j);
+        let rest = p + v.signum() * braking_distance(v, a, amax[j], jmax[j], dt);
+        !(lo..=hi).contains(&rest)
+    };
+    let braked = |j: usize| rests_past(j, joint_step(from(j), asked(j), amax[j], jmax[j], dt));
+    // The share of its change of velocity every joint makes this period.
+    let mut share = 1.0f32;
+    for j in (0..n).filter(|&j| !braked(j)) {
+        let change = asked(j) - state.velocity[j];
+        if change != 0.0 {
+            // As `alone` paces it, written so a change too small for an `f32` there is whole.
+            let settle =
+                2.0 * dt / ((dt * dt / 4.0 + 2.0 * change.abs() / jmax[j]).sqrt() + dt / 2.0);
+            share = share.min(settle).min(amax[j] * dt / change.abs());
+        }
+    }
+    // And the share of the way to those accelerations.
+    let toward = |j: usize| share * (asked(j) - state.velocity[j]) / dt;
+    let mut reach = 1.0f32;
+    for j in (0..n).filter(|&j| !braked(j)) {
+        let change = (toward(j) - state.acceleration[j]).abs();
+        if change > jmax[j] * dt {
+            reach = reach.min(jmax[j] * dt / change);
+        }
+    }
+    let mut out = JointState::new(n);
+    for j in 0..n {
+        let (p0, v0, a0) = from(j);
+        let mut next = joint_step(from(j), 0.0, amax[j], jmax[j], dt);
+        if !braked(j) {
+            let change = asked(j) - v0;
+            let own = alone(change, amax[j], jmax[j], dt);
+            let mut a = a0 + reach * (toward(j) - a0);
+            // No harder toward its velocity than alone: an acceleration it could not shed in time.
+            a = if change >= 0.0 {
+                a.min(own.max(a0 - jmax[j] * dt))
+            } else {
+                a.max(own.min(a0 + jmax[j] * dt))
+            };
+            let v = v0 + a * dt;
+            let together = (p0 + v * dt, v, a);
+            if !rests_past(j, together) {
+                next = together;
+            }
+        }
+        let (lo, hi) = robot.bounds(j);
+        let (p, v, a) = next;
+        out.position[j] = p.clamp(lo, hi);
+        out.velocity[j] = if p < lo || p > hi { 0.0 } else { v };
+        out.acceleration[j] = a;
+    }
+    out
+}
+
+/// The acceleration with which one joint alone makes for a velocity `change` away: reaching it
+/// without overshooting it, since easing an acceleration to zero at the jerk limit gains about
+/// a²/2j + a dt/2 more, and within its acceleration limit.
+#[inline(always)]
+fn alone(change: f32, amax: f32, jmax: f32, dt: f32) -> f32 {
+    let settle = jmax * ((dt * dt / 4.0 + 2.0 * change.abs() / jmax).sqrt() - dt / 2.0);
+    (change.signum() * settle.min(change.abs() / dt)).clamp(-amax, amax)
+}
+
 /// One joint's position, velocity and acceleration a period `dt` on from `from`, tracking the
 /// velocity `wanted` within the acceleration and jerk limits `amax` and `jmax`.
 #[inline(always)]
@@ -1169,13 +1249,7 @@ fn joint_step(
     dt: f32,
 ) -> (f32, f32, f32) {
     let (p0, v0, a0) = from;
-    // The acceleration that reaches the wanted velocity without overshooting it: easing it to
-    // zero at the jerk limit gains about a²/2j + a dt/2 more.
-    let dv = wanted - v0;
-    let settle = jmax * ((dt * dt / 4.0 + 2.0 * dv.abs() / jmax).sqrt() - dt / 2.0);
-    let a = (dv.signum() * settle.min(dv.abs() / dt))
-        .clamp(-amax, amax)
-        .clamp(a0 - jmax * dt, a0 + jmax * dt);
+    let a = alone(wanted - v0, amax, jmax, dt).clamp(a0 - jmax * dt, a0 + jmax * dt);
     let v = v0 + a * dt;
     (p0 + v * dt, v, a)
 }
