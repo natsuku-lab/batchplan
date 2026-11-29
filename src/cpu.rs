@@ -670,9 +670,8 @@ fn collision<const GRADIENT: bool, const CLEARANCE: bool>(
 
 /// `collision`'s loop over obstacles for the distance grids of `run`, against `link`'s spheres
 /// about `bc` within `radius` of it: the cost, the world clearance and whether a wrench was added,
-/// from those so far. Out of line, so that the loop over primitives every world runs carries
-/// nothing of a grid's.
-#[inline(never)]
+/// from those so far. A function of its own, so that the loop over primitives every world runs
+/// carries nothing of a grid's.
 #[expect(
     clippy::too_many_arguments,
     reason = "what `collision`'s loop over obstacles holds for the grids it hands over"

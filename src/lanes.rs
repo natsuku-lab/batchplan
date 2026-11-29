@@ -806,6 +806,8 @@ impl Lanes {
     /// `clearance`'s least world clearance from the world's distance grids. Out of line, entered
     /// at the caller's SIMD level again (`vectorize`), so that the loop over primitives every world
     /// runs carries nothing of a grid's.
+    // Inlined, clearances without grids took 0.9% to 1.3% more instructions on an M3 Max at one
+    // and sixteen codegen units; on the Ryzen the same within 0.6%.
     #[inline(never)]
     fn grids_clearance<S: Simd>(&self, simd: S, world: &CpuWorld, s: &LaneScratch) -> F<S> {
         simd.vectorize(
@@ -842,6 +844,8 @@ impl Lanes {
 
     /// Whether every lane keeps `margin` from the world's distance grids, as `keeps` judges the
     /// primitives. Out of line, as `grids_clearance` is.
+    // Inlined, searches without grids took 0.8% to 0.9% longer on the Ryzen at one codegen unit and
+    // 0.4% to 0.7% more instructions on an M3 Max at one and sixteen.
     #[inline(never)]
     fn grids_keep<S: Simd>(
         &self,
