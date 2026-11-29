@@ -320,15 +320,18 @@ fn wg_frame_bytes(n_stored: usize) -> usize {
 }
 
 /// Whether `robot`'s multi-lane collision kernels keep their workgroup's frames in workgroup
-/// memory: where they fit in the adapter's `room` beside `grads` (`staged` joints a thread) and
-/// `partial`.
+/// memory: where they fit with `grads` (`staged` joints a thread) and `partial` in half the
+/// adapter's `room`, so that a second workgroup fits beside each. Eight UR5es' 37 KiB in the 64
+/// KiB of a Radeon 8060S (RADV) took IK of 100 targets 334 ms where their frames in device memory
+/// took 141, and `evaluate` of 4,096 configurations 9.4 ms where it took 3.4 (four rounds
+/// alternated).
 fn use_wg_frames(robot: &Robot, staged: usize, room: u32) -> bool {
     if robot.self_link_pairs.len() <= UNROLLED_LINK_PAIRS {
         return false;
     }
     let (_, n_stored) = stored_links(robot);
     let others = WORKGROUP as usize * (staged * 4 + 16);
-    wg_frame_bytes(n_stored) + others <= room as usize
+    wg_frame_bytes(n_stored) + others <= room as usize / 2
 }
 
 /// The robot-specific part of the kernels: forward kinematics, the end effector's Jacobian,
@@ -4364,7 +4367,7 @@ fn f() {
         );
         // Stored frames add one declaration, which `use_wg_frames` counts with `grads` (a float a
         // thread and joint) and `partial` (a vector a thread): the frames are kept there exactly
-        // when all three fit.
+        // when all three fit in half the room.
         let stored = robot_wgsl_with(&two, /* wg_frames */ true);
         let declared: Vec<&str> = stored
             .lines()
@@ -4379,7 +4382,7 @@ fn f() {
         };
         let floats = floats.unwrap_or_else(|| panic!("declared: {declared:?}"));
         let staged = two.dof();
-        let room = (floats * 4 + WORKGROUP as usize * (staged * 4 + 16)) as u32;
+        let room = 2 * (floats * 4 + WORKGROUP as usize * (staged * 4 + 16)) as u32;
         assert!(use_wg_frames(&two, staged, room) && !use_wg_frames(&two, staged, room - 1));
     }
 
