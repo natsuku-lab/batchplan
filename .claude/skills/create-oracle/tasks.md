@@ -5,7 +5,7 @@ Read the section for the task you are building. `AGENTS.md`'s table gives the ca
 ## Every task
 
 - **Start from the simulator's state** (`oracle.q()`), never from a plan's `end`: the robot settles a few mrad away.
-- **Supports by geometry.** `World.load` names nothing, so the table a prop stands on is the fixed obstacle within a centimeter of its bottom (`Oracle.under`).
+- **Supports by name.** `World.load` names each obstacle for its body or geom, and `World.with_body` for the body: a task's `support` is `world.named("table")` (`Oracle(support=...)`), and a body's obstacles are `world.named(body)`.
 - **Reach.** Most early refusals (`Unreachable` at the grasp or the release, `Depart: Unreachable`) were poses past the arm's reach. Place props and goals where the arm reaches with its hand pointing down, and keep lifts short.
 - **A body another hand holds** stays in the world, where the simulator has it, with a `Touch` for the holding hand's links (`Oracle.world`); otherwise the other hand's plans pass through it.
 
@@ -16,7 +16,7 @@ Read the section for the task you are building. `AGENTS.md`'s table gives the ca
 ## Pick and place (`pick_place`, `cylinder_lying`, `cylinder_standing`)
 
 - **Gripper:** `robot.gripper(hand, GripperCalibration(gap, 0.0, closed))`, `closed` the finger joints' values with the pads together (`Hand.closed_joints`). With a collision model fitted with the fingers locked, a hold at another opening than the loaded one is refused: grasp at the loaded opening, or fit the model with the fingers free.
-- **Grasps:** `grasps(obstacle as it stands in the world, gripper, ShapeGraspOptions(floor=support top + 5 mm))`.
+- **Grasps:** `grasps(obstacle as it stands in the world, gripper, ShapeGraspOptions(floor=support top + 5 mm))`; for a body of several shapes, see [onto what another hand holds](#onto-what-another-hand-holds-peg_in_cap).
 - **Steering the grasp** (from the side, from one side): filter the poses, or price them with `Hold(pose, cost=...)` so the cheapest plan that gets through runs first. Plans that get through come back least cost first.
 - **After closing,** measure the grasp the fingers settled on, `object_pose.inverse().mul_pose(hand_pose)`, and hold that (`held.replace(grasp=...)`): the planned grasp is off by the slip.
 - **Place:** the world without the object, `place_poses(held.object, goal, turns)` with the goal's height its resting height on the support, `Place.support` the table.
@@ -28,7 +28,7 @@ Pick toward one end (`ShapeGraspOptions(along=0.75)`), then `Handover(robot, wor
 
 ## Onto what another hand holds (`peg_in_cap`)
 
-- A hold is one shape and a pick's fingers may touch one part of a body: a hollow support gripped across two walls is picked as the solid cylinder around it, in its parts' place in the world.
+- A body of several shapes (a cap of a disk and a ring of walls) is picked as one thing: `Pick(object=its first obstacle, parts=the rest)`, grasps from `grasps_on` of `Surface.from_shapes(its shapes, RestOptions().touching)` with `shell=None`, each moved into the first shape's frame (`Oracle.pick` does both for any body `world.named` finds several of). Keep grasps that close across the whole cap, the IK frame on its axis: a grasp of one wall puts a finger inside, in the peg's way. The hold's frame is its first shape's, so measure the hold with that shape's pose in the body (`Body.shapes[0].pose`).
 - The support is where the docs say: `robot.ee_pose(q, onto.hand).mul_pose(onto.grasp.inverse())`.
 - **`Place.lower` must exceed how deep the object goes in.** Otherwise the move in begins with the object inside the support, which the transit may not touch, and every candidate stops at `TaskStep.Transit` as a collision, with the support's held link in its contacts.
 - On a GPU the place runs on three robots, whose kernels its first call builds inside its planning time: `Oracle.place` warms them first (`Oracle.warm_onto`), as `docs/devices.md` says.
@@ -40,7 +40,7 @@ Pick toward one end (`ShapeGraspOptions(along=0.75)`), then `Handover(robot, wor
 
 ## Into and out of a container (`bin_drop`, `bin_take`)
 
-- Into it: `falls_into(device, [RestProblem(held.object, 0, near=the opening's middle)], [surface])`, then `place` with `Release.from_(fall)` for each fall and the container's shapes as `Place.support`. It takes a `Surface`; a simulator's known shapes become one by sampling points with their normals on what a camera over the table would see (`surface_of`).
+- Into it: `falls_into(device, [RestProblem(held.object, 0, near=the opening's middle)], [surface])`, then `place` with `Release.from_(fall)` for each fall and the container's shapes as `Place.support`. It takes a `Surface`: the container's shapes, and what is in it, become one with `Surface.from_shapes(shapes, RestOptions().touching)`.
 - A fall onto what is already in the container is a fall: it is held in where the rim stands as high over where it lands as its middle over its bottom. Falls come nearest `near` first, each costing its distance, and a place runs the least cost first: to land on the floor, price each release by how deep under the rim it lands (`Release.from_(fall).replace(cost=-fall.sunk)`). Where the container's floor has no room past `RestOptions.clearance`, the only falls are onto what is in it.
 - Out of it: grasps from above, the container's floor as the support and the grasps' floor, a lift that clears the walls.
 

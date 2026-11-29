@@ -7,7 +7,7 @@ use super::shape::Turned;
 use crate::surface::Surface;
 
 /// The most cells a surface is kept in: past it, `rests_on` asks for wider ones.
-pub(super) const MOST_CELLS: f32 = (1 << 22) as f32;
+pub(crate) const MOST_CELLS: f32 = (1 << 22) as f32;
 
 /// A support point whose normal's z is under this faces down: it holds nothing up, and blocks,
 /// unless it was seen from above where that is asked for (`RestOptions::seen_from_above_holds`).

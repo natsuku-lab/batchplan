@@ -26,12 +26,20 @@ pub fn panda_options() -> RobotOptions {
     RobotOptions {
         ee_links: vec!["ee_link".into()],
         lock_joints: HashMap::from(fingers),
-        default_q: Some(vec![0.0, -1.3, 0.0, -2.5, 0.0, 1.5, 0.8]),
+        default_q: panda_ready(),
         collision_model: Some(
             CollisionModel::load(asset("franka/panda_collision.json")).expect("Panda spheres"),
         ),
         ..Default::default()
     }
+}
+
+/// The Panda's ready pose by joint name: what `panda_options` gives as its `default_q`.
+pub fn panda_ready() -> HashMap<String, f32> {
+    let ready = [0.0, -1.3, 0.0, -2.5, 0.0, 1.5, 0.8].iter().enumerate();
+    ready
+        .map(|(k, &q)| (format!("panda_joint{}", k + 1), q))
+        .collect()
 }
 
 pub fn panda() -> Result<Robot, batchplan::Error> {
@@ -73,41 +81,21 @@ pub fn two_pandas_with(ee_links: &[&str]) -> Result<Robot, batchplan::Error> {
     };
     let parts = [arm("left_", 0.35), arm("right_", -0.35)];
     let spheres = one.collision_model.as_ref().expect("Panda spheres");
-    let mut options = RobotOptions {
+    let prefixed = |map: &HashMap<String, f32>| -> HashMap<String, f32> {
+        let each = ["left_", "right_"].iter();
+        each.flat_map(|p| map.iter().map(move |(j, v)| (format!("{p}{j}"), *v)))
+            .collect()
+    };
+    let options = RobotOptions {
         ee_links: ee_links.iter().map(|&link| link.into()).collect(),
-        lock_joints: ["left_", "right_"]
-            .iter()
-            .flat_map(|p| {
-                one.lock_joints
-                    .iter()
-                    .map(move |(j, v)| (format!("{p}{j}"), *v))
-            })
-            .collect(),
+        lock_joints: prefixed(&one.lock_joints),
+        default_q: prefixed(&one.default_q),
         collision_model: Some(CollisionModel::assemble(&[
             ("left_", spheres),
             ("right_", spheres),
         ])),
         ..Default::default()
     };
-    // Joints come breadth first, the arms interleaved: each takes its ready pose by name.
-    let names = Robot::assemble(&parts, &options)?.joint_names().to_vec();
-    let single = Robot::load(asset("franka/franka_panda.urdf"), &one)?;
-    let ready = |name: &str| {
-        let joint = name
-            .trim_start_matches("left_")
-            .trim_start_matches("right_");
-        single
-            .joint_names()
-            .iter()
-            .position(|j| j == joint)
-            .map(|k| single.default_q()[k])
-    };
-    options.default_q = Some(
-        names
-            .iter()
-            .map(|n| ready(n).expect("a Panda joint"))
-            .collect(),
-    );
     Robot::assemble(&parts, &options)
 }
 

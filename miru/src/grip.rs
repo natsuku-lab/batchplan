@@ -591,10 +591,16 @@ impl Observed {
     /// returned, with its fingers locked as they closed. Only identified body material
     /// leaves. Where an occupied or unexplored part of the room stayed in the lift world,
     /// its collision shape is marked occupied in the fused map. This coarse projection errs
-    /// toward collision; later looks update it with the map's usual weighing.
+    /// toward collision; later looks update it with the map's usual weighing. A hold of several
+    /// shapes (`Held::parts`) is an `Error::Input`: a memory does not model one.
     pub fn picked(&self, grip: &Gripped, held: &Held) -> Result<Memory> {
         let picked = &grip.pickup;
         let id = picked.id;
+        ensure_input!(
+            held.parts.is_empty(),
+            "the hold of object {id} has {} shapes (`Held::parts`), which a memory does not model",
+            held.parts.len() + 1
+        );
         ensure_input!(
             self.memory.current(&picked.source) && self.memory.current(&self.kept.map),
             "the pick of object {id} needs the same look that supplied its grip"

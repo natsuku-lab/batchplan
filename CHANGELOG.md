@@ -23,6 +23,23 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   purpose, as where the collision meshes overstate the links. In Python,
   `qualify(pair_meshes=True)`, `Qualification.ignored`, `IgnoredPair`, `IgnoreReason` and
   `PairMeshes`.
+- `Pick::parts`: an object of several shapes (a cap of a disk and a ring of walls, a mug and its
+  handle) is picked up as one thing. The fingers may touch any of its shapes, so a grasp closes
+  across them; they leave with it, and the hold has them as they are (`Held::parts`): every call
+  that holds it checks them, a place sets them down with it (`TaskPlan::carried`), and what is
+  set on it (`Place::onto`) may touch them as it may the object. Python: `Pick(parts=[...])`,
+  `Held.parts`.
+- `Surface::from_shapes`: known shapes (boxes, spheres, cylinders, capsules and distance grids,
+  so a scene file's meshes and hulls) become the points over their surfaces with the normals out
+  of them, every point of a surface within half the spacing asked of one (`RestOptions::touching`
+  for `rests_on` and `falls_into`, so every cell over a top holds one), a point inside another of
+  the shapes left out. More points than four times the cells `rests_on` reads at most is an input
+  error naming the largest shape. A simulator's or a caller's support or container needs no
+  camera. Python: `Surface.from_shapes`.
+- `World::names`, `World::named` and `World::add_body`: a world keeps what a scene file calls
+  each obstacle (`World::load` names each for its body, or a geom of the world body by its own
+  name), adds a simulator's body named for it, and finds a task's `support` or a `Touch`'s
+  obstacles by name. Python: `World.names`, `World.named`, `World.with_body`.
 - The oracle (`python/oracle/`, `python -m oracle`): a two-armed robot of the repository's own
   in MuJoCo, driven through pick, place, handover, two-handed, bin, servo and follower tasks by
   the Python package alone, each measured in the simulator; a release check, not shipped
@@ -94,6 +111,21 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 - **Breaking:** `Robot::qualify` takes `&QualifyOptions` (`QualifyOptions::default()` for what it
   measured before).
+- **Breaking:** `Held` and `Pick` gain `parts`: a literal that lists every field sets
+  `parts: vec![]`.
+- **Breaking:** `TaskPlan::falling` is a `Vec<Obstacle>`, the object and then each of its parts
+  falling, empty where nothing falls, in place of an `Option` of the object alone. Python: a
+  tuple, empty in place of `None`.
+- miru's `Act::Picked` and `Observed::picked` refuse a hold of several shapes (`Held::parts`)
+  with an input error: a memory does not model one yet (`miru/docs/status.md`).
+- A place stops a release at which a part of the held object (`Held::parts`) sinks into a support
+  deeper than the hold's spheres reach past it, at `TaskStep::Reach`: rests and falls are found
+  for `Held::object` alone.
+- **Breaking:** `World` gains `names`: a literal that lists every field sets `names: vec![]`.
+- **Breaking:** `RobotOptions::default_q` takes the default configuration by joint name
+  (`HashMap<String, f32>`, as an SRDF's `group_state` does), not in `Robot::joint_names` order,
+  which a caller could learn only by loading the robot first; joints not named rest as before. A
+  name the robot does not plan with is a load error naming it. Python: `default_q={...}`.
 - **Breaking:** `servo` commands different states wherever a joint is at a bound, the hand would
   pass a speed cap, the joints are catching up with a solve that changed, or the arm is near a
   singular pose with less damping than its joints can follow. Steps of a reach at the default

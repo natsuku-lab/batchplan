@@ -80,7 +80,11 @@ pub fn panda() -> Result<Robot> {
     let options = RobotOptions {
         ee_links: vec!["ee_link".into()],
         lock_joints: fingers.into_iter().collect(),
-        default_q: Some(vec![0.0, -1.3, 0.0, -2.5, 0.0, 1.5, 0.8]),
+        default_q: [-1.3, 0.0, -2.5, 0.0, 1.5, 0.8]
+            .iter()
+            .enumerate()
+            .map(|(k, &q)| (format!("panda_joint{}", k + 2), q))
+            .collect(),
         collision_model: Some(CollisionModel::load(
             Path::new(ASSETS).join("franka/panda_collision.json"),
         )?),

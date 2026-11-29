@@ -106,14 +106,8 @@ fn chain(name: &str, first: &str, elbow: &str) -> Result<Robot> {
 /// `ee_links`, and where `free` starts.
 fn panda_moving_only(free: &str, ee_links: &[&str]) -> Result<(Robot, Vec<f32>)> {
     let mut options = bare(common::panda_options());
-    let ready = options
-        .default_q
-        .take()
-        .expect("the Panda's options give a ready pose");
-    let arm = ready.iter().enumerate();
-    options
-        .lock_joints
-        .extend(arm.map(|(j, q)| (format!("panda_joint{}", j + 1), *q)));
+    let ready = std::mem::take(&mut options.default_q);
+    options.lock_joints.extend(ready);
     let start = options
         .lock_joints
         .remove(free)
@@ -171,9 +165,12 @@ fn subjects() -> Result<Vec<Subject>> {
         start,
         kind: Kind::Arm { panda },
     };
-    let panda_start = common::panda_options()
-        .default_q
-        .expect("the Panda's options give a ready pose");
+    let panda_start = Robot::load(
+        common::asset("franka/franka_panda.urdf"),
+        &common::panda_options(),
+    )?
+    .default_q()
+    .to_vec();
     let two_start = two.default_q().to_vec();
     Ok(vec![
         arm("panda", panda(5.0, 50.0)?, 0, panda_start.clone(), true),

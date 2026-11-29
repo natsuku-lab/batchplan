@@ -355,8 +355,12 @@ pub struct RobotOptions {
     /// (then name the palm too). [`Robot::finger_links`] returns them; hands left out keep the
     /// links below their palm.
     pub finger_links: HashMap<String, Vec<String>>,
-    /// Defaults to zero for every joint whose limits contain zero, else the middle of its range.
-    pub default_q: Option<Vec<f32>>,
+    /// Where the robot rests by default ([`Robot::default_q`]), by joint name, as an SRDF's
+    /// `group_state` names them: no order to know before the robot loads. A joint not named rests
+    /// at zero where its limits contain zero, else in the middle of its range. A name that is no
+    /// joint the robot plans with ([`Robot::joint_names`]: a locked joint's value is its lock's),
+    /// or a value outside the joint's limits, is a load error naming it.
+    pub default_q: HashMap<String, f32>,
     /// Joints held at a value and removed from planning (mimics of a locked joint follow it). A
     /// joint that follows another is locked through its leader: it may be named with the leader,
     /// at the value the leader gives it, and is an error named alone or at another value.
@@ -427,7 +431,7 @@ impl Default for RobotOptions {
             ee_links: vec![],
             frames: vec![],
             finger_links: HashMap::new(),
-            default_q: None,
+            default_q: HashMap::new(),
             lock_joints: HashMap::new(),
             joint_limits: HashMap::new(),
             package_dirs: vec![],
@@ -697,7 +701,7 @@ impl Robot {
             // Loops are solved on the tree they leave open, with every joint planned.
             let open = RobotOptions {
                 lock_joints: HashMap::new(),
-                default_q: None,
+                default_q: HashMap::new(),
                 ..o.clone()
             };
             closed = crate::loops::close_loops(desc, &kinematics(desc, &open)?)?;
@@ -2624,35 +2628,32 @@ fn kinematics(desc: &RobotDescription, o: &RobotOptions) -> Result<Robot> {
             .collect::<anyhow::Result<Vec<usize>>>()?;
         fingers[at] = Some(found);
     }
-    let default_q = match &o.default_q {
-        Some(q) => {
-            ensure!(
-                q.len() == dof_names.len(),
-                "default_q has {} values but the robot has {} actuated joints",
-                q.len(),
-                dof_names.len()
-            );
-            if let Some(j) = (0..q.len()).find(|&j| !(lower[j]..=upper[j]).contains(&q[j])) {
-                bail!(
-                    "default_q puts joint '{}' at {} outside [{}, {}]",
+    let mut unknown: Vec<&String> = (o.default_q.keys())
+        .filter(|name| !dof_names.contains(name))
+        .collect();
+    unknown.sort();
+    ensure!(
+        unknown.is_empty(),
+        "default_q names {unknown:?}, which the robot does not plan with: its joints are \
+         {dof_names:?}"
+    );
+    let default_q = (0..dof_names.len())
+        .map(|j| match o.default_q.get(&dof_names[j]) {
+            Some(&q) => {
+                // A continuous joint takes any angle, whatever turn its limits name.
+                ensure!(
+                    q.is_finite() && (continuous[j] || (lower[j]..=upper[j]).contains(&q)),
+                    "default_q puts joint '{}' at {q} outside [{}, {}]",
                     dof_names[j],
-                    q[j],
                     lower[j],
                     upper[j]
                 );
+                Ok(q)
             }
-            q.clone()
-        }
-        None => (0..dof_names.len())
-            .map(|j| {
-                if (lower[j]..=upper[j]).contains(&0.0) {
-                    0.0
-                } else {
-                    0.5 * (lower[j] + upper[j])
-                }
-            })
-            .collect(),
-    };
+            None if (lower[j]..=upper[j]).contains(&0.0) => Ok(0.0),
+            None => Ok(0.5 * (lower[j] + upper[j])),
+        })
+        .collect::<Result<Vec<f32>>>()?;
     for (limits, scale, what) in [
         (&mut max_velocity, o.velocity_scale, "velocity_scale"),
         (

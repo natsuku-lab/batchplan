@@ -29,6 +29,7 @@ fn bar() -> Held {
         )
     };
     Held {
+        parts: vec![],
         carries: vec![],
         touch_links: vec![],
         hand: 0,
@@ -324,6 +325,7 @@ fn a_hold_another_hand_cannot_share_is_an_input_error() {
     ];
     // A device that holds something in a hand already cannot take a hold that hand shares.
     let cube = Held {
+        parts: vec![],
         carries: vec![],
         touch_links: vec![],
         hand: 1,
@@ -1354,6 +1356,7 @@ fn bar_in_the_left() -> Held {
 /// A 4 cm cube the right hand holds from above, its fingers closing across the bar's length.
 fn cube_in_the_right() -> Held {
     Held {
+        parts: vec![],
         carries: vec![],
         touch_links: vec![],
         hand: 1,
@@ -1711,13 +1714,11 @@ fn pandas_on_a_torso() -> Robot {
         ])),
         ..Default::default()
     };
-    let ready = one.default_q.as_ref().expect("the Panda's ready pose");
-    let names = Robot::load(&path, &options).unwrap().joint_names().to_vec();
-    let at = |name: &String| match name.rsplit_once("panda_joint") {
-        Some((_, k)) => ready[k.parse::<usize>().unwrap() - 1],
-        None => 0.0,
-    };
-    options.default_q = Some(names.iter().map(at).collect());
+    let ready = ["left_", "right_"].into_iter().flat_map(|prefix| {
+        let joints = one.default_q.iter();
+        joints.map(move |(joint, value)| (format!("{prefix}{joint}"), *value))
+    });
+    options.default_q = ready.collect();
     let robot = Robot::load(&path, &options).unwrap();
     std::fs::remove_file(&path).unwrap();
     robot

@@ -30,8 +30,6 @@ const BLOCKS: [Vec3; 4] = [
 /// The two arms as one robot, `left_` and `right_`, each with its grasp point (`tcp`) as a hand.
 /// Spheres are fitted to one arm once and kept in `spheres.json` beside it.
 pub fn two_rebots(dir: &Path) -> Result<Robot> {
-    use anyhow::Context;
-
     let urdf = dir.join("DM/urdf/ReBot_Arm_DM_tcp.urdf");
     anyhow::ensure!(
         urdf.exists(),
@@ -42,6 +40,9 @@ pub fn two_rebots(dir: &Path) -> Result<Robot> {
         RobotOptions {
             ee_links: vec![format!("{prefix}tcp")],
             lock_joints: HashMap::from([(format!("{prefix}finger_left"), FINGERS_OPEN)]),
+            default_q: (READY.iter().enumerate())
+                .map(|(k, &q)| (format!("{prefix}joint{}", k + 1), q))
+                .collect(),
             // The description's 50-200 rad/s are motor limits, not the arm's.
             velocity_scale: 0.06,
             ..Default::default()
@@ -71,34 +72,20 @@ pub fn two_rebots(dir: &Path) -> Result<Robot> {
     };
     let parts = [part("left_", BASE_Y), part("right_", -BASE_Y)];
     let (left, right) = (arm("left_"), arm("right_"));
-    let mut options = RobotOptions {
+    let options = RobotOptions {
         ee_links: [left.ee_links, right.ee_links].concat(),
         lock_joints: left
             .lock_joints
             .into_iter()
             .chain(right.lock_joints)
             .collect(),
+        default_q: left.default_q.into_iter().chain(right.default_q).collect(),
         collision_model: Some(CollisionModel::assemble(&[
             ("left_", &spheres),
             ("right_", &spheres),
         ])),
         ..arm("")
     };
-    // Joints come breadth first, the arms interleaved: each takes its ready pose by name.
-    let names = Robot::assemble(&parts, &options)?.joint_names().to_vec();
-    let ready = |name: &str| -> Option<f32> {
-        let joint = name
-            .trim_start_matches("left_")
-            .trim_start_matches("right_");
-        let k: usize = joint.strip_prefix("joint")?.parse().ok()?;
-        READY.get(k.checked_sub(1)?).copied()
-    };
-    options.default_q = Some(
-        names
-            .iter()
-            .map(|n| ready(n).context("a reBot joint"))
-            .collect::<Result<_>>()?,
-    );
     Ok(Robot::assemble(&parts, &options)?)
 }
 

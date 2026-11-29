@@ -363,7 +363,9 @@ pub(crate) fn load(path: &Path) -> Result<Model> {
     for world in model.children("worldbody") {
         for g in world.children("geom") {
             if let Some((true, shape)) = out.geom(g, "main")? {
-                out.scene.push(shape);
+                let attrs = Attrs(g.attrs.clone());
+                let name = attrs.get("name").unwrap_or_default().to_string();
+                out.scene.push((name, shape));
             }
         }
         for body in world.children("body") {
@@ -510,7 +512,7 @@ struct Builder<'model> {
     solids: &'model HashMap<String, String>,
     links: Vec<LinkDesc>,
     joints: Vec<JointDesc>,
-    scene: Vec<Shape>,
+    scene: Vec<(String, Shape)>,
     bodies: Vec<BodyDesc>,
     frames: Vec<FrameDesc>,
 }
@@ -790,11 +792,14 @@ impl Builder<'_> {
         Ok((!solids.is_empty()).then_some(LinkMass::Solids { solids, least }))
     }
 
-    /// Adds the collision geometry of a jointless body subtree to the scene.
+    /// Adds the collision geometry of a jointless body subtree to the scene, named for the body.
     fn static_body(&mut self, body: &Element, parent: Transform, inherited: &str) -> Result<()> {
-        let frame = parent.mul(&self.compiler.frame(&Attrs(body.attrs.clone()))?);
+        let attrs = Attrs(body.attrs.clone());
+        let frame = parent.mul(&self.compiler.frame(&attrs)?);
+        let name = attrs.get("name").unwrap_or_default().to_string();
         let shapes = self.shapes(body, frame, inherited)?;
-        self.scene.extend(shapes);
+        self.scene
+            .extend(shapes.into_iter().map(|shape| (name.clone(), shape)));
         Ok(())
     }
 

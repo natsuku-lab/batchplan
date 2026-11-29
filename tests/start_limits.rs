@@ -284,6 +284,7 @@ fn corrected_starts_still_undergo_collision_and_constraint_checks() {
         radius: 0.01,
     };
     let held = Held {
+        parts: vec![],
         carries: vec![],
         touch_links: vec![],
         also: vec![],

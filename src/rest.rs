@@ -15,4 +15,5 @@ mod shape;
 mod statics;
 
 pub use fall::{Fall, falls_into};
+pub(crate) use field::MOST_CELLS;
 pub use search::{Blocking, Rest, RestFailure, RestOptions, RestProblem, rest_failures, rests_on};

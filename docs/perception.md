@@ -54,7 +54,7 @@ Link names are resolved when the worlds are uploaded, against the device's robot
 
 ### Bodies that move
 
-`World::load` reads what a scene file fixes in place. What moves, `World::bodies(path, &SdfOptions)` reads: the bodies a simulator moves, by name, each with its collision shapes in its own frame. `body.at(pose)` places them with the body's frame at `pose`, as the simulator has it now: MuJoCo's `data.xpos` and `data.xquat` for the body, whose quaternion puts its scalar first (reorder it for glam; in Python, pass `scalar_first=True` to `Pose`). Together the two hold every colliding shape of the file but the robot's, each once.
+`World::load` reads what a scene file fixes in place. What moves, `World::bodies(path, &SdfOptions)` reads: the bodies a simulator moves, by name, each with its collision shapes in its own frame. `body.at(pose)` places them with the body's frame at `pose`, as the simulator has it now: MuJoCo's `data.xpos` and `data.xquat` for the body, whose quaternion puts its scalar first (reorder it for glam; in Python, pass `scalar_first=True` to `Pose`). Together the two hold every colliding shape of the file but the robot's, each once. Both keep the file's names: `World::load` names each obstacle (`World::names`) for the body it belongs to, or a geom of the world body by its own name, and `world.add_body(&body, pose)` adds a body's shapes named for it, so `world.named("table")` gives a task's `support` and a `Touch` its obstacles.
 
 - In MJCF, a body is a named body directly in the world body whose subtree has no joint but a free joint of its own (`<freejoint>`, or `type="free"`, from its class or its body's `childclass` too), or none on a mocap body (`mocap="true"`). `body.pose` is its frame where the file places it.
 - Its shapes are the colliding geoms of its whole subtree, nested bodies included, read as `World::load` reads them: primitives exact, meshes as distance grids of their convex hulls laid out by the options.
@@ -85,7 +85,7 @@ fn main() -> Result<(), Error> {
         let position = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32);
         // MuJoCo puts the quaternion's scalar first, glam last.
         let rotation = Quat::from_xyzw(q[1] as f32, q[2] as f32, q[3] as f32, q[0] as f32);
-        world.obstacles.extend(body.at(Pose::new(position, rotation)));
+        world.add_body(body, Pose::new(position, rotation));
     }
     Ok(())
 }

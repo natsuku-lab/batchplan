@@ -741,7 +741,7 @@ pub(crate) fn load(path: &Path, variants: &[(String, String)]) -> Result<Model> 
                     .collision
                     .push(shape);
             }
-            None => scene.push(shape),
+            None => scene.push((link_name(c), shape)),
         }
     }
     Ok(Model {

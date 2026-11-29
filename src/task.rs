@@ -41,6 +41,7 @@ use crate::held::{self, Fitted, Grip, Held};
 use crate::ik::{self, IkFailure, IkOptions, IkProblem, IkResult};
 use crate::robot::Robot;
 use crate::spheres::SphereOptions;
+use crate::surface::Surface;
 use crate::timing::{HandSpeed, Near, Trajectory};
 use crate::tool_path::{self, ToolPath, ToolPathOptions, ToolPathResult, ToolPathStop};
 use crate::trajopt::{self, PlanFailure, PlanOptions, PlanProblem};
@@ -157,6 +158,14 @@ pub struct Pick {
     pub object: usize,
     /// What moves when `object` is only the contact part. None lifts that obstacle alone.
     pub body: Option<PickBody>,
+    /// The object's other shapes, by index, as [`World::named`] finds a body's: a cap of a disk
+    /// and a ring of walls, a mug and its handle. The fingers may touch them as they may
+    /// `object`, so a grasp may close across them; they leave with it, and the hold has them as
+    /// they are ([`Held::parts`]), each placed in its frame: every call that holds it checks
+    /// them, a place sets them down with it, and what is set on it may touch them. Each once,
+    /// and none of them `object`, a support, one of `body`'s other parts or a distance grid.
+    /// Empty: none.
+    pub parts: Vec<usize>,
     /// Ways of holding the object, each a pose of the hand's IK frame in the object's frame (its
     /// center and rotation), the fingers' locks and a cost; any one will do. [`grasps`] proposes
     /// poses for a box, ball, cylinder or capsule, [`Hold::new`] holds a grasp of a surface.
@@ -192,9 +201,9 @@ pub struct Pick {
     /// orders what comes back, not what is tried. A task none gets through has tried every one,
     /// and says where each stopped.
     pub enough: Option<usize>,
-    /// What it picks weighs, in the frame of the shape it lifts (`body`'s, or the obstacle's), for
-    /// a robot that keeps torque limits ([`RobotOptions::torque`](crate::RobotOptions::torque)):
-    /// the move away carries it, and [`TaskPlan::held`] gives it as [`Held::payload`]. `None`: it
+    /// What it picks weighs, with its `parts`, in the frame of the shape it lifts (`body`'s, or the
+    /// obstacle's), for a robot that keeps torque limits
+    /// ([`RobotOptions::torque`](crate::RobotOptions::torque)): the move away carries it, and [`TaskPlan::held`] gives it as [`Held::payload`]. `None`: it
     /// weighs nothing, and the arm keeps its own limits only.
     pub payload: Option<Inertial>,
 }
@@ -213,7 +222,7 @@ impl Pick {
                 departure.obstacles.len()
             );
         }
-        self.lift_in(departure, &self.parts(), self.hand)
+        self.lift_in(departure, &self.leaving(), self.hand)
     }
 
     fn lift_in(&self, departure: &World, parts: &[usize], hand: usize) -> Result<World> {
@@ -237,6 +246,29 @@ impl Pick {
             self.object,
             world.obstacles.len()
         );
+        let others = self
+            .body
+            .as_ref()
+            .map_or(&[][..], |body| &body.other_parts[..]);
+        for (k, &part) in self.parts.iter().enumerate() {
+            let obstacle = world.obstacles.get(part);
+            ensure_input!(
+                part != self.object
+                    && !self.parts[..k].contains(&part)
+                    && !self.support.contains(&part)
+                    && !others.contains(&part),
+                "{what}: part {part} must be another obstacle than the object {}, its parts {:?}, \
+                 its supports {:?} and its body's other parts {others:?}",
+                self.object,
+                &self.parts[..k],
+                self.support
+            );
+            ensure_input!(
+                obstacle.is_some_and(|o| !matches!(o, Obstacle::Sdf { .. })),
+                "{what}: part {part} must be one of the world's {} obstacles and no distance grid",
+                world.obstacles.len()
+            );
+        }
         if let Some(body) = &self.body {
             for (k, &part) in body.other_parts.iter().enumerate() {
                 ensure_input!(
@@ -255,15 +287,15 @@ impl Pick {
     }
 
     /// The indices removed on lift, in increasing order. An ordinary pick borrows its one index.
-    fn parts(&self) -> Cow<'_, [usize]> {
-        let Some(body) = self
+    fn leaving(&self) -> Cow<'_, [usize]> {
+        let others = self
             .body
             .as_ref()
-            .filter(|body| !body.other_parts.is_empty())
-        else {
+            .map_or(&[][..], |body| &body.other_parts[..]);
+        if others.is_empty() && self.parts.is_empty() {
             return Cow::Borrowed(std::slice::from_ref(&self.object));
-        };
-        let mut parts = body.other_parts.clone();
+        }
+        let mut parts = [others, &self.parts].concat();
         parts.push(self.object);
         parts.sort_unstable();
         Cow::Owned(parts)
@@ -288,6 +320,7 @@ impl Pick {
             hand: 0,
             object,
             body: None,
+            parts: vec![],
             grasps: grasps.into_iter().map(Into::into).collect(),
             also: None,
             approach: 0.1,
@@ -528,24 +561,26 @@ pub struct TaskPlan {
     pub depart: Trajectory,
     /// After a pick, what the hand holds; after a handover, what the taker holds. After a place
     /// onto what another hand holds ([`Place::onto`]), that hold as it is now: its
-    /// [`Held::carries`] with the object appended, where the plan sets it down in the frame of
-    /// what holds it (whose pose is `robot.ee_pose(q, onto.hand).mul_pose(onto.grasp.inverse())`
-    /// where the hand lets go), less the release's drop. Every call after that holds it carries
-    /// the object.
+    /// [`Held::carries`] with the object and its parts ([`Held::parts`]) appended, where the plan
+    /// sets them down in the frame of what holds it (whose pose is
+    /// `robot.ee_pose(q, onto.hand).mul_pose(onto.grasp.inverse())` where the hand lets go), less
+    /// the release's drop. Every call after that holds it carries the object.
     pub held: Option<Held>,
     /// After a place, the object where it was set down, to add to the world; after a turn, the
     /// object where the turn leaves it, to put in the world in its place, or where it stood where
     /// it stays ([`Turn::stays`]). After a place onto what another hand holds, it rides there
     /// too ([`TaskPlan::held`]): leave it out of a world for a call that holds that.
     pub placed: Option<Obstacle>,
-    /// After a place of an object that carries others ([`Held::carries`]), each of them where it
-    /// then stands, in the world's frame and in `carries`' order, to add to the world with
-    /// `placed`. Empty for every other plan.
+    /// After a place of an object of several shapes ([`Held::parts`]) or one that carries others
+    /// ([`Held::carries`]), each of its parts and then each of those where it then stands, in the
+    /// world's frame and in their order, to add to the world with `placed`. Empty for every other
+    /// plan.
     pub carried: Vec<Obstacle>,
-    /// For a place with a positive fall, the released body as checked during departure.
-    /// It encloses the release, the expected landing and the translation between them.
-    /// Check the follower against this obstacle with the releasing fingers allowed to touch it.
-    pub falling: Option<Obstacle>,
+    /// For a place with a positive fall, the released object as checked during departure: the
+    /// object and then each of its parts ([`Held::parts`]), each enclosing it where it is let go,
+    /// where it lands and the way between. Check the follower against these obstacles with the
+    /// releasing fingers allowed to touch them. Empty for every other plan.
+    pub falling: Vec<Obstacle>,
     /// After a place that says how far its hand may open ([`Place::open`]), which of those the
     /// hand lets go at and moves away with, by index.
     pub opening: Option<usize>,
@@ -600,12 +635,15 @@ pub struct CandidateStop {
     /// IK solution with the most clearance that reaches the grasp or release, holding the object
     /// at the solution nearest the rest where every one collides holding it (a place), or at the
     /// straight move's next step. Empty for the rest. Obstacles are numbered as in the task's
-    /// world; in a place, `world.obstacles.len()` is the object where it is set down, and in a
-    /// handover, the object where it changes hands, and what rides on it ([`Held::carries`]) the
-    /// obstacles after that, in its order. In a place onto what another hand holds
-    /// ([`Place::onto`]), what rides on that hold stands in its own place, which nothing may
-    /// touch: from `world.obstacles.len()` where the hand lets go and on the move in, and after
-    /// the object on the move away.
+    /// world; on a place's move away, `world.obstacles.len()` is the object where it is set
+    /// down, and in a handover, the object where it changes hands; its parts ([`Held::parts`])
+    /// are the obstacles after that, in their order, and what rides on it ([`Held::carries`]) the
+    /// obstacles after those. In a place onto what another hand holds ([`Place::onto`]), what
+    /// rides on that hold stands in its own place, which nothing may touch: from
+    /// `world.obstacles.len()` where the hand lets go and on the move in, and after the object,
+    /// its parts and what rides on it on the move away. A part of the object sunk into a support
+    /// where it lands stops its release at [`TaskStep::Reach`], each support it is in named with
+    /// the held object's link and how deep the part goes (a negative distance).
     pub contacts: Vec<Contact>,
     /// At [`TaskStep::Turn`]: how far the hand turned before it stopped (radians, signed as the
     /// task's angle), from the configuration at the grasp that turned it farthest, whose stop
@@ -944,8 +982,8 @@ fn check_picks(robot: &Robot, worlds: &Worlds, tasks: &[Pick], o: &TaskOptions) 
     let mut checked: Vec<&HashMap<String, f32>> = vec![];
     for (i, t) in tasks.iter().enumerate() {
         let world = check_task(robot, worlds, i, &Steps::of_pick(t), &t.start, t.hand)?;
+        t.check_parts(world, format_args!("task {i}"))?;
         if let Some(body) = &t.body {
-            t.check_parts(world, format_args!("task {i}"))?;
             ensure_input!(
                 !matches!(body.shape, Obstacle::Sdf { .. }),
                 "task {i}: a distance grid cannot be carried as the pick body"
@@ -1080,7 +1118,9 @@ fn picked(
                 if let Some(also) = &t.also {
                     touching.extend(links(also.hand));
                 }
-                w.touch.push(Touch::new(t.object, touching));
+                let parts = std::iter::once(t.object).chain(t.parts.iter().copied());
+                w.touch
+                    .extend(parts.map(|k| Touch::new(k, touching.clone())));
                 w
             })
             .collect();
@@ -1115,7 +1155,7 @@ fn picked(
         let holder = |k: usize, held: &Held| fitted.holder(device, robot, k, held);
         // The worlds a hand lifts in: each without its object, the held link of that hand's
         // tasks touching their supports.
-        let removed: Vec<_> = tasks.iter().map(Pick::parts).collect();
+        let removed: Vec<_> = tasks.iter().map(Pick::leaving).collect();
         let lifting = |hand: usize| {
             tasks
                 .iter()
@@ -1323,13 +1363,15 @@ impl Onto<'_> {
             .mul_pose(self.held.grasp.rigid().inverse())
     }
 
-    /// The hold after `object`, in the world's frame, is set on it where `robot` lets go at `q`:
-    /// carrying the object too, in its own frame.
-    fn carrying(&self, robot: &Robot, q: &[f32], object: &Obstacle) -> Held {
+    /// The hold after an object's `shapes` (it and its parts), in the world's frame, are set on it
+    /// where `robot` lets go at `q`: carrying them too, each in its own frame.
+    fn carrying(&self, robot: &Robot, q: &[f32], shapes: &[Obstacle]) -> Held {
         let on = self.support_at(robot, q).inverse();
-        let on = on.mul_pose(object.pose().rigid());
         let mut held = self.held.clone();
-        held.carries.push(object.placed(on));
+        let placed = shapes
+            .iter()
+            .map(|s| s.placed(on.mul_pose(s.pose().rigid())));
+        held.carries.extend(placed);
         held
     }
 
@@ -1488,9 +1530,49 @@ fn placed(
             })
             .collect()
     };
+    // Rests and falls are found for `Held::object` alone, and the object may touch its supports
+    // where it arrives: a part of it (`Held::parts`) sunk into one where it lands is no rest. Each
+    // task's parts, covered as `Surface::from_shapes` covers them at the step their spheres reach
+    // past them by, are checked against its supports there: one deeper in a support than that
+    // stops the release.
+    let sinking: Vec<Option<Surface>> = tasks
+        .iter()
+        .map(|t| match t.held.parts.is_empty() || t.support.is_empty() {
+            true => Ok(None),
+            false => Surface::from_shapes(&t.held.parts, t.held.spheres.tolerance).map(Some),
+        })
+        .collect::<Result<_>>()?;
+    for c in live(&mut candidates, TaskStep::Reach) {
+        let (t, Some(parts)) = (&tasks[c.task], &sinking[c.task]) else {
+            continue;
+        };
+        let release = t.releases[c.index];
+        let mut lands = release.pose.rigid();
+        lands.position.z -= release.drop;
+        let world = &worlds[t.world as usize];
+        let support = t.support.iter().map(|&s| {
+            let depth =
+                |p: &Vec3| world.obstacles[s].distance(lands.position + lands.rotation * *p);
+            let deepest = parts.points.iter().map(|p| depth(p).value);
+            (s, deepest.fold(f32::INFINITY, f32::min))
+        });
+        let sunk: Vec<Contact> = support
+            .filter(|&(_, deepest)| deepest < -t.held.spheres.tolerance)
+            .map(|(obstacle, distance)| Contact::World {
+                link: held::held_link(t.held.hand),
+                obstacle,
+                distance,
+            })
+            .collect();
+        if !sunk.is_empty() {
+            c.stop = Some(ToolPathStop::Collision { at: c.poses[1] });
+            c.contacts = sunk;
+        }
+    }
     let mut arrived: Vec<(usize, Worlds)> = vec![];
     let as_loaded = HashMap::new();
-    let mut reaching = live(&mut candidates, TaskStep::Reach);
+    let reaching = live(&mut candidates, TaskStep::Reach).into_iter();
+    let mut reaching: Vec<&mut Candidate> = reaching.filter(|c| c.stop.is_none()).collect();
     if !reaching.is_empty() {
         for c in &reaching {
             if arrived.iter().all(|(hand, _)| *hand != c.hand) {
@@ -1625,16 +1707,19 @@ fn placed(
                 let t = &tasks[c.task];
                 let mut w = worlds[Steps::of_place(t).depart_world as usize].clone();
                 let release = t.releases[c.index];
-                let released = t.held.object.placed(release.pose);
-                w.obstacles.push(released.falling(release.drop));
-                let object = w.obstacles.len() - 1;
+                let first = w.obstacles.len();
+                let released = t.held.shapes_at(release.pose);
+                w.obstacles
+                    .extend(released.map(|shape| shape.falling(release.drop)));
                 let mut letting_go = fingers(robot, t.held.hand);
                 for grip in &t.held.also {
                     letting_go.extend(fingers(robot, grip.hand));
                 }
                 // Where it lies it rests on what it was set on.
                 letting_go.extend(onto.map(|onto| onto.link.as_str()));
-                w.touch.push(Touch::new(object, letting_go));
+                let shapes = first..w.obstacles.len();
+                w.touch
+                    .extend(shapes.map(|k| Touch::new(k, letting_go.clone())));
                 // What rides on it is set down with it, touched by no hand.
                 let riders = t.held.carried_at(release.pose);
                 w.obstacles
@@ -1747,9 +1832,9 @@ fn placed(
     let leaves = |c: &Candidate| {
         let t = &tasks[c.task];
         let release = t.releases[c.index];
-        let placed = t.held.object.placed(landing(release));
-        let held = onto.map(|onto| onto.carrying(robot, &c.grasped, &placed));
-        (held, Some(placed), release.cost)
+        let shapes: Vec<Obstacle> = t.held.shapes_at(landing(release)).collect();
+        let held = onto.map(|onto| onto.carrying(robot, &c.grasped, &shapes));
+        (held, Some(shapes[0].clone()), release.cost)
     };
     // What it sets down weighs on the transit and the move in, and what it leaves held, on the
     // move away.
@@ -1767,10 +1852,13 @@ fn placed(
             for plan in plans {
                 let release = task.releases[plan.candidate];
                 if release.drop > 0.0 {
-                    let released = task.held.object.placed(release.pose);
-                    plan.falling = Some(released.falling(release.drop));
+                    let released = task.held.shapes_at(release.pose);
+                    plan.falling = released.map(|s| s.falling(release.drop)).collect();
                 }
-                plan.carried = task.held.carried_at(landing(release)).collect();
+                let parts = task.held.shapes_at(landing(release)).skip(1);
+                plan.carried = parts
+                    .chain(task.held.carried_at(landing(release)))
+                    .collect();
             }
         }
     }
@@ -2734,7 +2822,7 @@ pub(crate) fn choose(
             held,
             placed,
             carried: vec![],
-            falling: None,
+            falling: vec![],
             opening: c.opening,
             meeting: c.giver.as_ref().map(|g| g.meeting),
         })
@@ -2793,7 +2881,8 @@ pub(crate) fn fingers(robot: &Robot, hand: usize) -> Vec<&str> {
 /// What `task`'s grasp `index` leaves the hand holding, with the second hand of a pick by two at
 /// its grasp of the pair.
 fn held(task: &Pick, worlds: &Worlds, index: usize, spheres: SphereOptions) -> Held {
-    let part = &worlds[task.world as usize].obstacles[task.object];
+    let obstacles = &worlds[task.world as usize].obstacles;
+    let part = &obstacles[task.object];
     // A grasp of the part as one of what is carried.
     let carried = |grasp: Pose| match &task.body {
         Some(body) => body
@@ -2805,11 +2894,16 @@ fn held(task: &Pick, worlds: &Worlds, index: usize, spheres: SphereOptions) -> H
         None => grasp,
     };
     let shape = task.body.as_ref().map_or(part, |body| &body.shape);
+    // Each of the object's other shapes where it stands in the frame of what is held.
+    let frame = shape.pose().rigid().inverse();
+    let parts = task.parts.iter().map(|&k| &obstacles[k]);
+    let parts = parts.map(|p| p.placed(frame.mul_pose(p.pose().rigid())));
     let also = task.also.iter().map(|also| Grip {
         hand: also.hand,
         grasp: carried(also.grasps[index].pose),
     });
     Held {
+        parts: parts.collect(),
         carries: vec![],
         touch_links: vec![],
         also: also.collect(),
@@ -3531,6 +3625,7 @@ fn articulated(
             _ => {
                 let t = &tasks[c.task];
                 let held = Held {
+                    parts: vec![],
                     carries: vec![],
                     touch_links: vec![],
                     also: vec![],

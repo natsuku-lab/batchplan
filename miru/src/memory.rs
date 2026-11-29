@@ -157,8 +157,8 @@ pub enum Act {
     ///
     /// What rode on it ([`Memory::riders`]) is set down with it: each among the objects again
     /// under its id, its shape where `at` and its place in the object's frame
-    /// (`Held::carries`) put it, the place a place plan's `TaskPlan::carried` gives, standing on
-    /// it and unseen.
+    /// (`Held::carries`) put it, the place a place plan's `TaskPlan::carried` gives after the
+    /// object's parts (`Held::parts`, none for a hold a memory takes), standing on it and unseen.
     ///
     /// Where it is not solid the map holds it, and the room it takes up where it lies is never
     /// seen, as a push leaves it, until a look reads it there; so for each thing that rode on it.
@@ -408,7 +408,8 @@ impl Memory {
     /// [`Act::Picked`] says), a let-go or a loss of what no hand holds, a pick into a hand that
     /// holds something already or that the robot has not, a pose or a distance that is no number,
     /// a pick whose hold carries what the memory does not know rides on the object
-    /// ([`Act::Picked`]) and a let-go onto a hold that does not follow from the memory's
+    /// ([`Act::Picked`]), a pick by a hold of several shapes (`Held::parts`), which a memory does
+    /// not model, and a let-go onto a hold that does not follow from the memory's
     /// ([`Under::Held`]) are an `Error::Input` naming the act.
     pub fn after(&self, acts: &[Act]) -> Result<Memory> {
         let mut memory = self.clone();
@@ -425,6 +426,12 @@ impl Memory {
     fn act(&mut self, k: usize, act: &Act, set_down: &mut SetDown) -> Result<()> {
         match act {
             Act::Picked { id, held } => {
+                ensure_input!(
+                    held.parts.is_empty(),
+                    "act {k} picks object {id} by a hold of {} shapes (`Held::parts`), which a \
+                     memory does not model: a hold of one shape and what rides on it",
+                    held.parts.len() + 1
+                );
                 let hand = held.hand;
                 let also = held.also.iter().map(|grip| grip.hand);
                 let hands: Vec<usize> = std::iter::once(hand).chain(also).collect();

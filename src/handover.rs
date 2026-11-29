@@ -197,9 +197,11 @@ pub fn handover(
             touching.extend(task::fingers(robot, t.to));
             for &meeting in &t.meetings {
                 let mut w = worlds[t.world as usize].clone();
-                w.obstacles.push(t.held.object.placed(meeting));
-                let object = w.obstacles.len() - 1;
-                w.touch.push(Touch::new(object, touching.iter().copied()));
+                let first = w.obstacles.len();
+                w.obstacles.extend(t.held.shapes_at(meeting));
+                let shapes = first..w.obstacles.len();
+                w.touch
+                    .extend(shapes.map(|k| Touch::new(k, touching.iter().copied())));
                 // What rides on it stands with it, touched by no hand.
                 w.obstacles.extend(t.held.carried_at(meeting));
                 meetings.push(w);
@@ -258,6 +260,7 @@ pub fn handover(
     let leaves = |c: &Candidate| {
         let t = &tasks[c.task];
         let held = Held {
+            parts: t.held.parts.clone(),
             carries: t.held.carries.clone(),
             touch_links: vec![],
             also: vec![],

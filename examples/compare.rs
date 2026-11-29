@@ -131,7 +131,11 @@ fn panda(inputs: &Path, limits: Option<&Limits>) -> Result<(Robot, Vec<String>)>
     let options = RobotOptions {
         ee_links: vec!["panda_hand".into()],
         joint_limits,
-        default_q: Some(vec![0.0, -0.785, 0.0, -2.356, 0.0, 1.571, 0.785]),
+        default_q: [-0.785, 0.0, -2.356, 0.0, 1.571, 0.785]
+            .iter()
+            .enumerate()
+            .map(|(k, &q)| (format!("panda_joint{}", k + 2), q))
+            .collect(),
         collision_model: Some(model),
         srdf: Some(
             std::fs::read_to_string(&srdf)

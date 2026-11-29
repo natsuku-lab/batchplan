@@ -1504,6 +1504,7 @@ fn block(mass: f32) -> Held {
         touch_links: vec![],
         locked: HashMap::new(),
         spheres: SphereOptions::default(),
+        parts: vec![],
         carries: vec![],
     }
 }

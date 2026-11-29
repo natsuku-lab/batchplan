@@ -3478,6 +3478,7 @@ fn a_band_flags_exactly_the_readings_behind_a_thing_of_a_flag() {
     let padding = 0.01;
     // A box 6 by 6 by 16 cm in the hand, a table 30 cm under the hand and a block on it.
     let held = Held {
+        parts: vec![],
         carries: vec![],
         touch_links: vec![],
         also: vec![],
@@ -4530,6 +4531,7 @@ fn a_mask_leaves_out_what_a_hand_holds() {
     let q = robot.default_q().to_vec();
     // A box 6 by 6 by 16 cm, the hand's frame 4 cm over its middle.
     let held = Held {
+        parts: vec![],
         carries: vec![],
         touch_links: vec![],
         also: vec![],
@@ -4682,6 +4684,7 @@ fn a_mask_holds_the_fingers_where_a_hold_locks_them() {
         .into();
     let closed = robot.relock(&shut).unwrap();
     let open = Held {
+        parts: vec![],
         carries: vec![],
         touch_links: vec![],
         also: vec![],

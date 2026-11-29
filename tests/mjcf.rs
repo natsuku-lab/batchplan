@@ -980,7 +980,8 @@ fn a_body_placed_carries_every_shape_with_it() {
 }
 
 /// What a file fixes in place is `World::load`'s, what moves is `World::bodies`', and together
-/// they hold each thing once: a floor, a jointless table, a free mug and a mocap hand.
+/// they hold each thing once, by its name: a floor, a jointless table, a free mug and a mocap
+/// hand.
 #[test]
 fn a_scene_is_its_fixed_world_and_its_bodies_each_thing_once() {
     let path = scratch("split").join("scene.xml");
@@ -997,12 +998,13 @@ fn a_scene_is_its_fixed_world_and_its_bodies_each_thing_once() {
     let fixed = World::load(&path, &SdfOptions::default()).unwrap();
     let bodies = World::bodies(&path, &SdfOptions::default()).unwrap();
     assert_eq!(names(&bodies), ["mug", "hand"]);
-    let mut all = fixed.obstacles;
+    let mut world = fixed;
     for b in &bodies {
-        all.extend(b.at(b.pose));
+        world.add_body(b, b.pose);
     }
-    assert_eq!(all.len(), 4, "{all:?}");
-    // A point inside each thing and nothing else: exactly one obstacle holds it.
+    assert_eq!(world.obstacles.len(), 4, "{:?}", world.obstacles);
+    // A point inside each thing and nothing else: exactly one obstacle holds it, the one named
+    // for it.
     let inside = [
         ("floor", Vec3::new(2.0, 2.0, -0.02)),
         ("table", Vec3::new(0.5, 0.0, 0.1)),
@@ -1010,8 +1012,10 @@ fn a_scene_is_its_fixed_world_and_its_bodies_each_thing_once() {
         ("hand", Vec3::new(0.0, 0.5, 0.5)),
     ];
     for (thing, p) in inside {
-        let holding = all.iter().filter(|o| o.distance(p).value < 0.0).count();
-        assert_eq!(holding, 1, "{thing} is held by {holding} obstacles");
+        let holding: Vec<usize> = (0..world.obstacles.len())
+            .filter(|&k| world.obstacles[k].distance(p).value < 0.0)
+            .collect();
+        assert_eq!(holding, world.named(thing), "{thing}: {:?}", world.names);
     }
 }
 

@@ -15,8 +15,9 @@ use crate::robot::Transform;
 /// A model file's robot and scene.
 pub(crate) struct Model {
     pub(crate) robot: RobotDescription,
-    /// Static collision geometry, with origins in the world frame.
-    pub(crate) scene: Vec<Shape>,
+    /// Static collision geometry, with origins in the world frame, each with the name of what it
+    /// belongs to in the file (empty where that has none).
+    pub(crate) scene: Vec<(String, Shape)>,
     /// Bodies that move as one piece, by name: what a caller places, never in `scene`.
     pub(crate) bodies: Vec<BodyDesc>,
 }
@@ -782,7 +783,7 @@ pub(crate) fn load_robot(
 }
 
 /// Loads a scene's static geometry, choosing the format by file extension.
-pub(crate) fn load_scene(path: &Path) -> Result<Vec<Shape>> {
+pub(crate) fn load_scene(path: &Path) -> Result<Vec<(String, Shape)>> {
     match extension(path).as_deref() {
         Some("xml" | "mjcf") => Ok(crate::mjcf::load(path)?.scene),
         Some("usd" | "usda" | "usdc" | "usdz") => Ok(load_usd(path, &[])?.scene),

@@ -112,7 +112,7 @@ fn parallel_jaw_motion_matches_the_calibrated_stroke_on_both_sides() {
 fn an_unchanged_torso_lock_does_not_change_jaw_qualification() {
     let mut options = common::panda_options();
     options.lock_joints.insert("panda_joint1".into(), 0.0);
-    options.default_q.as_mut().unwrap().remove(0);
+    options.default_q.remove("panda_joint1");
     let robot = Robot::load(common::asset("franka/franka_panda.urdf"), &options).unwrap();
     let mut closed = HashMap::from([
         ("panda_finger_joint1".into(), 0.0),
@@ -157,7 +157,7 @@ fn jaw_axes_and_coupled_limits_are_checked_even_far_from_the_origin() {
         let options = RobotOptions {
             ee_links: vec!["palm".into()],
             lock_joints: HashMap::from([("l".into(), 0.04), ("r".into(), 0.04)]),
-            default_q: Some(vec![position]),
+            default_q: HashMap::from([("base_slide".into(), position)]),
             collision_model: Some(model.clone()),
             ..Default::default()
         };
@@ -303,7 +303,7 @@ fn a_hinged_jaw_converts_widths_but_does_not_slide() {
         ee_links: vec!["palm".into()],
         finger_links: HashMap::from([("palm".into(), vec!["jaw".into()])]),
         lock_joints: HashMap::from([("hinge".into(), 0.6)]),
-        default_q: Some(vec![0.0]),
+        default_q: HashMap::from([("arm".into(), 0.0)]),
         collision_model: Some(model),
         ..Default::default()
     };
@@ -528,7 +528,7 @@ fn relocked_joints_move_their_links_as_a_robot_loaded_there() {
     let panda = |joint1: f32, finger: f32| {
         let mut o = common::panda_options();
         o.lock_joints.insert("panda_joint1".into(), joint1);
-        o.default_q = None;
+        o.default_q.clear();
         o.lock_joints.insert("panda_finger_joint1".into(), finger);
         Robot::load(common::asset("franka/franka_panda.urdf"), &o).unwrap()
     };
@@ -1236,11 +1236,14 @@ fn load_errors_name_the_problem() {
     let message = err(
         &panda,
         RobotOptions {
-            default_q: Some(vec![0.0; 6]),
+            default_q: HashMap::from([("panda_joint8".into(), 0.0)]),
             ..common::panda_options()
         },
     );
-    assert!(message.contains("default_q has 6 values"), "{message}");
+    assert!(
+        message.contains("default_q names [\"panda_joint8\"]"),
+        "{message}"
+    );
     let every_joint = (1..=7)
         .map(|j| (format!("panda_joint{j}"), 0.0))
         .chain(common::panda_options().lock_joints);

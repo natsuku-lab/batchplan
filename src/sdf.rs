@@ -459,7 +459,7 @@ impl DepthImage<'_> {
             let pose = robot
                 .ee_pose(q, held.hand)
                 .mul_pose(held.grasp.rigid().inverse());
-            std::iter::once(held.object.placed(pose)).chain(held.carried_at(pose))
+            held.shapes_at(pose).chain(held.carried_at(pose))
         });
         let mask = RobotMask {
             on_robot: vec![],
@@ -3295,7 +3295,11 @@ mod tests {
         ];
         let options = RobotOptions {
             lock_joints: HashMap::from(fingers),
-            default_q: Some(vec![0.0, -1.3, 0.0, -2.5, 0.0, 1.5, 0.8]),
+            default_q: [-1.3, 0.0, -2.5, 0.0, 1.5, 0.8]
+                .iter()
+                .enumerate()
+                .map(|(k, &q)| (format!("panda_joint{}", k + 2), q))
+                .collect(),
             collision_model: Some(
                 CollisionModel::load("assets/franka/panda_collision.json").unwrap(),
             ),

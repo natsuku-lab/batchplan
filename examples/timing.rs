@@ -86,6 +86,7 @@ fn main() -> Result<()> {
                 touch_links: vec![],
                 locked: Default::default(),
                 spheres: Default::default(),
+                parts: vec![],
                 carries: vec![],
             };
             planner.attach(&held.attachment(&planner)?)?

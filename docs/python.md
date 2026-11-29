@@ -69,7 +69,7 @@ import batchplan as bp
 options = bp.RobotOptions(
     ee_links=["ee_link"],
     lock_joints={"panda_finger_joint1": 0.04, "panda_finger_joint2": 0.04},
-    default_q=[0.0, -1.3, 0.0, -2.5, 0.0, 1.5, 0.8],
+    default_q={"panda_joint2": -1.3, "panda_joint4": -2.5, "panda_joint6": 1.5, "panda_joint7": 0.8},
     collision_model=bp.CollisionModel.load("assets/franka/panda_collision.json"),
 )
 robot = bp.Robot.load("assets/franka/franka_panda.urdf", options)
@@ -101,7 +101,7 @@ import batchplan as bp
 options = bp.RobotOptions(
     ee_links=["ee_link"],
     lock_joints={"panda_finger_joint1": 0.04, "panda_finger_joint2": 0.04},
-    default_q=[0.0, -1.3, 0.0, -2.5, 0.0, 1.5, 0.8],
+    default_q={"panda_joint2": -1.3, "panda_joint4": -2.5, "panda_joint6": 1.5, "panda_joint7": 0.8},
     collision_model=bp.CollisionModel.load("assets/franka/panda_collision.json"),
 )
 robot = bp.Robot.load("assets/franka/franka_panda.urdf", options)
@@ -207,7 +207,7 @@ worlds = device.upload([bp.World([bp.Obstacle.from_grid(grid)])])
 
 ## Grasps of what cameras see
 
-`grasps_on(device, gripper, surfaces, options)` finds a parallel gripper's grasps of any shape from points on it, as [grasps](grasps.md) explains: per surface, a tuple of `Grasp` (its `pose`, `contacts` `(2, 3)`, `one_sided`, `opening`, `width`, `unseen_span`, `closes_on`, `moment`). A `Surface` is points `(n, 3)` with their normals, a flag per point for the object (`object`) and where each was seen from (`seen_from`); `Surface.from_depth(device, image, object, robot_mask, radius)` reads one from a depth image, `Surface.from_points` from a cloud, and `surface.join(other)` returns the two views as one, where Rust adds them in place. `options.order_for_turn(gripper, grasps, screw)` returns the grasps in the order a turn wants them. A pick takes each grasp in the object's frame, its fingers locked where it comes in:
+`grasps_on(device, gripper, surfaces, options)` finds a parallel gripper's grasps of any shape from points on it, as [grasps](grasps.md) explains: per surface, a tuple of `Grasp` (its `pose`, `contacts` `(2, 3)`, `one_sided`, `opening`, `width`, `unseen_span`, `closes_on`, `moment`). A `Surface` is points `(n, 3)` with their normals, a flag per point for the object (`object`) and where each was seen from (`seen_from`); `Surface.from_depth(device, image, object, robot_mask, radius)` reads one from a depth image, `Surface.from_points` from a cloud, `Surface.from_shapes(shapes, spacing)` from known shapes, and `surface.join(other)` returns the two views as one, where Rust adds them in place. `options.order_for_turn(gripper, grasps, screw)` returns the grasps in the order a turn wants them. A pick takes each grasp in the object's frame, its fingers locked where it comes in:
 
 ```python
 import numpy as np
@@ -217,7 +217,7 @@ import batchplan as bp
 options = bp.RobotOptions(
     ee_links=["ee_link"],
     lock_joints={"panda_finger_joint1": 0.04, "panda_finger_joint2": 0.04},
-    default_q=[0.0, -1.3, 0.0, -2.5, 0.0, 1.5, 0.8],
+    default_q={"panda_joint2": -1.3, "panda_joint4": -2.5, "panda_joint6": 1.5, "panda_joint7": 0.8},
     collision_model=bp.CollisionModel.load("assets/franka/panda_collision.json"),
 )
 robot = bp.Robot.load("assets/franka/franka_panda.urdf", options)

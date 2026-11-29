@@ -88,7 +88,11 @@ pub fn panda_with_hands(ee_links: &[&str]) -> Robot {
     let options = RobotOptions {
         ee_links: ee_links.iter().map(|link| link.to_string()).collect(),
         lock_joints: HashMap::from(fingers),
-        default_q: Some(vec![0.0, -1.3, 0.0, -2.5, 0.0, 1.5, 0.8]),
+        default_q: [0.0, -1.3, 0.0, -2.5, 0.0, 1.5, 0.8]
+            .iter()
+            .enumerate()
+            .map(|(k, &q)| (format!("panda_joint{}", k + 1), q))
+            .collect(),
         collision_model: Some(spheres),
         ..Default::default()
     };
@@ -123,16 +127,14 @@ pub fn two_pandas() -> Robot {
         ])),
         ..Default::default()
     };
-    // Joints come breadth first, the arms interleaved: each takes its ready pose by name.
-    let names = Robot::assemble(&parts, &options).expect("two Pandas");
-    let ready = (names.joint_names().iter()).map(|name| {
-        let joint = name
-            .trim_start_matches("left_")
-            .trim_start_matches("right_");
-        let k = single.joint_names().iter().position(|j| j == joint);
-        single.default_q()[k.expect("a Panda joint")]
-    });
-    options.default_q = Some(ready.collect());
+    // Each arm at the single Panda's ready pose, by joint name.
+    options.default_q = ["left_", "right_"]
+        .iter()
+        .flat_map(|prefix| {
+            let joints = single.joint_names().iter().zip(single.default_q());
+            joints.map(move |(joint, &q)| (format!("{prefix}{joint}"), q))
+        })
+        .collect();
     Robot::assemble(&parts, &options).expect("two Pandas")
 }
 
@@ -150,6 +152,7 @@ pub fn held_from_above(shape: &Shape, hand: usize, off: f32) -> Held {
     let down = Vec3::NEG_Z;
     let across = down.cross(along);
     Held {
+        parts: vec![],
         carries: vec![],
         touch_links: vec![],
         also: vec![],

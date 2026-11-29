@@ -70,6 +70,14 @@ pub struct World {
     /// between them is not a collision, anywhere batchplan checks one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub touch: Vec<Touch>,
+    /// What each obstacle is called, as a scene's named objects are: `names[k]` names
+    /// `obstacles[k]`, and obstacles past the end, or named `""`, have none. Several obstacles
+    /// may share a name, as the parts of one body do. [`World::load`] names each by the file's
+    /// body (or the geom or prim of the world's own), [`World::add_body`] by the body, and
+    /// [`World::named`] finds them, for a task's `support` or a [`Touch`]. Uploading refuses
+    /// more names than obstacles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
 }
 
 /// Links that may touch one obstacle of a [`World`]. Their names are resolved when the world is
@@ -136,11 +144,32 @@ impl World {
         World {
             obstacles,
             touch: vec![],
+            names: vec![],
         }
     }
 
+    /// The indices of the obstacles named `name`, in order: empty where none is, and for `""`,
+    /// which names nothing.
+    #[must_use]
+    pub fn named(&self, name: &str) -> Vec<usize> {
+        let names = self.names.iter().enumerate();
+        let named = names.filter(|(_, n)| !name.is_empty() && *n == name);
+        named.map(|(k, _)| k).collect()
+    }
+
+    /// Adds `body`'s shapes with its frame at `pose` ([`Body::at`]), named for the body: as a
+    /// simulator's body where it is now.
+    pub fn add_body(&mut self, body: &Body, pose: Pose) {
+        let shapes = body.at(pose);
+        self.names.resize(self.obstacles.len(), String::new());
+        self.names
+            .extend(std::iter::repeat_n(body.name.clone(), shapes.len()));
+        self.obstacles.extend(shapes);
+    }
+
     /// Takes obstacle `obstacle` out of the world, as a hand picking it up does, and returns it.
-    /// Its touches go with it, and the touches of the obstacles after it follow them down.
+    /// Its touches and its name go with it, and those of the obstacles after it follow them
+    /// down.
     pub fn remove(&mut self, obstacle: usize) -> Result<Obstacle> {
         let count = self.obstacles.len();
         if obstacle >= count {
@@ -151,6 +180,9 @@ impl World {
             if t.obstacle > obstacle {
                 t.obstacle -= 1;
             }
+        }
+        if obstacle < self.names.len() {
+            self.names.remove(obstacle);
         }
         Ok(self.obstacles.remove(obstacle))
     }
@@ -219,7 +251,9 @@ impl World {
     /// bounding boxes; meshes become distance grids laid out by `grids`, as convex hulls where the
     /// format collides them that way (MJCF always, USD with `physics:approximation =
     /// "convexHull"`). Robots in the same file are left out. With [`World::bodies`], every
-    /// colliding shape of the file but the robot's, each once.
+    /// colliding shape of the file but the robot's, each once. Each is named ([`World::names`])
+    /// for the body it belongs to, or a geom or prim of the world's own by its own name, so a
+    /// table is `world.named("table")`.
     pub fn load(path: impl AsRef<Path>, grids: &SdfOptions) -> Result<World> {
         let path = path.as_ref();
         Self::read(path, grids).map_err(|e| Error::Load {
@@ -232,9 +266,12 @@ impl World {
         let scene = crate::description::load_scene(path)?;
         let obstacles = scene
             .iter()
-            .map(|s| obstacle(s, grids))
+            .map(|(_, s)| obstacle(s, grids))
             .collect::<anyhow::Result<_>>()?;
-        Ok(World::new(obstacles))
+        Ok(World {
+            names: scene.into_iter().map(|(name, _)| name).collect(),
+            ..World::new(obstacles)
+        })
     }
 }
 
@@ -296,6 +333,13 @@ impl World {
                     self.obstacles.len()
                 )));
             }
+        }
+        if self.names.len() > self.obstacles.len() {
+            return Err(Error::Input(format!(
+                "{} names for {} obstacles",
+                self.names.len(),
+                self.obstacles.len()
+            )));
         }
         Ok(())
     }
