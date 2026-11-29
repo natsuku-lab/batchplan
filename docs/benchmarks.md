@@ -116,16 +116,16 @@ On the exact scenes, 16 cores: from the start and goal to a timed trajectory wit
 - **plan:** plan from the start to the set's first IK solution, as in the comparison above;
 - **IK + plan:** plan to the goal pose: `plan` solves IK from the start and ends at the nearest collision-free solution ([pose goals](planning.md#planning-a-path)).
 
-Success requires the final `panda_hand` position within 1 cm of the goal, a timed trajectory passing `Trajectory::check`, and independent CPU collision checks at 4× the planner's validation density. These runs use cuRobo's spheres, which ship with batchplan. The timings are medians of three runs, each started with the machine's load under 6: the M4 Pro's with the code of bf2f5b9 (its GPU also drives its display), the Ryzen's and the Radeon's with the code of 9d49051. All were taken without `--meshes`, which only the mesh column was run with: in runs with it, in another session, the Ryzen's and the Radeon's IK + plan read 3,048 and 2,510 problems/s. "Free ends" counts the problems whose start and given IK solution are collision-free on these spheres, which caps what planning can reach. Throughput runs each set as one batch; time per problem covers the first 20 problems of each set, one at a time.
+Success requires the final `panda_hand` position within 1 cm of the goal, a timed trajectory passing `Trajectory::check`, and independent CPU collision checks at 4× the planner's validation density. These runs use cuRobo's spheres, which ship with batchplan. Each timing is the best of three runs on 2026-11-29 with the code of 01d4f77: the M4 Pro's at a load of 3.9 to 5.2 (its GPU also drives its display), the Ryzen's and the Radeon's at 5.2 to 8.9, with glibc's allocator as it comes (with its heap trimming off, `MALLOC_MMAP_THRESHOLD_=33554432 MALLOC_TRIM_THRESHOLD_=-1`, three more runs were within 2%). All were taken without `--meshes`, which only the mesh column was run with: in a run with it, the Ryzen's and the Radeon's IK + plan read 9,068 and 5,077 problems/s. "Free ends" counts the problems whose start and given IK solution are collision-free on these spheres, which caps what planning can reach. Throughput runs each set as one batch; time per problem covers the first 20 problems of each set, one at a time.
 
 | Device | Free ends | Plan | IK + plan | IK + plan, clear on meshes | Plan, problems/s | Plan, time per problem (median / p98) | IK + plan, problems/s | IK + plan, time per problem (mean / p98) |
 |---|---|---|---|---|---|---|---|---|
-| M4 Pro CPU, 14 threads | 98.1% | 97.9% | 98.3% | 92.1% | 19,278 | 0.2 / 2.7 ms | 2,565 | 1 / 6 ms |
-| M4 Pro GPU | 98.1% | 97.9% | 98.3% | 92.2% | 22,734 | 0.2 / 1.4 ms | 3,300 | 5 / 14 ms |
-| Ryzen AI Max+ 395, 32 threads | 98.1% | 97.9% | 98.3% | 92.2% | 38,158 | 0.1 / 1.1 ms | 3,344 | 1 / 2 ms |
-| Radeon 8060S | 98.1% | 97.9% | 98.3% | 92.1% | 34,121 | 0.1 / 1.1 ms | 6,225 | 5 / 8 ms |
+| M4 Pro CPU, 14 threads | 98.1% | 97.9% | 98.3% | 92.5% | 23,523 | 0.2 / 1.5 ms | 7,031 | 1 / 2 ms |
+| M4 Pro GPU | 98.1% | 97.9% | 98.3% | 92.5% | 22,451 | 0.2 / 1.6 ms | 6,546 | 3 / 7 ms |
+| Ryzen AI Max+ 395, 32 threads | 98.1% | 97.9% | 98.3% | 92.4% | 39,544 | 0.1 / 1.1 ms | 10,211 | under 1 / 2 ms |
+| Radeon 8060S | 98.1% | 97.9% | 98.3% | 92.3% | 33,109 | 0.1 / 1.1 ms | 11,592 | 2 / 4 ms |
 
-Planning runs on CPU threads on both devices; the GPU accelerates goal IK. The motions take 1.3–3.2 s at the median across sets and keep the Panda's checked limits. Mesh clearance is lower for pose goals because those goals are selected using spheres too.
+Planning runs on CPU threads on both devices; the GPU accelerates goal IK. The motions take 1.3–3.4 s at the median across sets and keep the Panda's checked limits. Mesh clearance is lower for pose goals because those goals are selected using spheres too.
 
 ## GPU and CPU throughput
 
@@ -138,10 +138,10 @@ Every device solves the same 484 of 512 targets and plans all 484.
 
 | Machine | IK seeds/s, GPU / CPU (64 per target, 4 of them past the first 8 steps) | Planning, problems/s | End to end, GPU | End to end, CPU |
 |---|---|---|---|---|
-| Ryzen AI Max+ 395 and Radeon 8060S | 4,520,000 / 1,422,000 | 379,000 | **56,602 problems/s** | 19,800 problems/s (32 threads) |
-| M4 Pro | 1,244,000 / 1,050,000 | 221,000 | **16,857 problems/s** | 14,479 problems/s (14 threads) |
+| Ryzen AI Max+ 395 and Radeon 8060S | 5,554,000 / 1,629,000 | 363,000 | **66,921 problems/s** | 22,463 problems/s (32 threads) |
+| M4 Pro | 1,706,000 / 1,177,000 | 231,000 | **22,586 problems/s** | 16,160 problems/s (14 threads) |
 
-Each figure is the best of the runs on 2026-11-26 with the default build: five on the Ryzen, back to back with other 32-thread runs (load 17 to 25), and ten on the M4 Pro in two sessions (load under 3). GPU warm-up and display activity affect these times, the M4 Pro's GPU most: at 512 its runs gave 9,797 to 16,857 problems/s end to end.
+Each figure is the best of three runs on 2026-11-29 with the default build at 01d4f77, back to back: on the Ryzen at a load of 7.4 (the runs' own threads included), with glibc's allocator as it comes, and on the M4 Pro at 6.0 to 6.5. GPU warm-up and display activity affect these times, the M4 Pro's GPU most: at 512 its runs gave 16,575 to 22,586 problems/s end to end, and at one problem a call 144 to 485. With glibc's heap trimming off (`MALLOC_MMAP_THRESHOLD_=33554432 MALLOC_TRIM_THRESHOLD_=-1`, three more runs), the Radeon reaches 23,464 problems/s at 64 a call and 78,962 at 512, and every other figure is within 5% of the table: whether glibc hands back the freed pages of a call's megabytes of seeds depends on earlier allocations.
 
 Uploading the 512 worlds, which the example times first, takes 0.1 ms on the M4 Pro's CPU and 0.2 ms on its GPU: preparing each obstacle for the CPU's checks and, on the GPU, one buffer write. A distance grid adds its values, uploaded once however many worlds share it.
 
@@ -149,11 +149,11 @@ By batch size, end to end, in solved problems per second (the best of the same r
 
 | Problems per call | M4 Pro GPU | M4 Pro CPU | Radeon 8060S | Ryzen CPU |
 |---|---|---|---|---|
-| 1 | 127 | **2,869** | 665 | **4,050** |
-| 8 | 982 | **6,802** | 4,597 | **8,482** |
-| 64 | 3,964 | **11,188** | **19,620** | 17,422 |
-| 512 | **16,857** | 14,479 | **56,602** | 19,800 |
-| 4,096 | **24,864** | 15,324 | **76,956** | 19,988 |
+| 1 | 485 | **2,819** | 764 | **3,946** |
+| 8 | 3,002 | **6,998** | 5,344 | **9,400** |
+| 64 | 10,777 | **11,837** | **20,476** | 18,978 |
+| 512 | **22,586** | 16,160 | **66,921** | 22,463 |
+| 4,096 | **33,727** | 16,821 | **98,772** | 22,451 |
 
 For this workload the CPU is faster at small batches; the Radeon overtakes its CPU at 64 problems per call and the M4 Pro's GPU its own at 512.
 
