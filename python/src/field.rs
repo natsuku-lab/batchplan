@@ -291,9 +291,27 @@ impl Field for [f32; 2] {
 /// that lets other classes hold it, which with `or Other` also takes what `Other` takes and
 /// turns it into the value (`From`). Every field of the Rust struct is named, as a getter or under
 /// `hidden`, so a field added to it fails to build here until the class covers it. A field whose
-/// name Python reserves takes another with `as`: `from as "from_": f32`.
+/// name Python reserves takes another with `as`: `from as "from_": f32`. A class of a submodule
+/// names it with `in`: `ExportOptions(batchplan::npy::ExportOptions) in "batchplan.npy" { .. }`.
 macro_rules! value_class {
     (
+        $(#[$meta:meta])*
+        $name:ident($($inner:ident)::+) in $module:literal $($rest:tt)*
+    ) => {
+        $crate::field::value_class! {
+            @class $module; $(#[$meta])* $name($($inner)::+) $($rest)*
+        }
+    };
+    (
+        $(#[$meta:meta])*
+        $name:ident($($inner:ident)::+) $($rest:tt)*
+    ) => {
+        $crate::field::value_class! {
+            @class "batchplan"; $(#[$meta])* $name($($inner)::+) $($rest)*
+        }
+    };
+    (
+        @class $module:literal;
         $(#[$meta:meta])*
         $name:ident($($inner:ident)::+) $(or $($other:ident)::+)? {
             $( $(#[$fmeta:meta])* $field:ident $(as $py:literal)?: $ty:ty ),* $(,)?
@@ -302,7 +320,7 @@ macro_rules! value_class {
         $( methods { $($methods:tt)* } )?
     ) => {
         $(#[$meta])*
-        #[pyclass(module = "batchplan", frozen)]
+        #[pyclass(module = $module, frozen)]
         #[derive(Clone)]
         pub(crate) struct $name(pub(crate) $($inner)::+);
 

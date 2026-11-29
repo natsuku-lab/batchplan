@@ -1,15 +1,23 @@
 //! Python bindings for batchplan: the `batchplan._native` module the `batchplan` package
 //! re-exports. Each module here binds the library module of its name.
 
+mod datagen;
 mod device;
 mod error;
 mod field;
 mod held;
 mod ik;
+mod join;
+mod lerobot;
 mod live;
+mod meshes;
+mod npy;
 mod plan;
+mod rest;
 mod robot;
+mod sdf;
 mod solved;
+mod surface;
 mod task;
 mod timing;
 mod tool_path;
@@ -54,6 +62,14 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     tool_path::register(m)?;
     live::register(m)?;
     task::register(m)?;
+    sdf::register(m)?;
+    surface::register(m)?;
+    rest::register(m)?;
+    join::register(m)?;
+    meshes::register(m)?;
+    datagen::register(m)?;
+    npy::register(m)?;
+    lerobot::register(m)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

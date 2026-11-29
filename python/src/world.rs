@@ -204,6 +204,18 @@ impl Obstacle {
         )))
     }
 
+    /// A distance grid (`SdfGrid`) in world coordinates, its frame the world's, where grids built
+    /// from points, depth images and maps belong; `placed` moves it. Obstacles of one grid share
+    /// its values.
+    #[staticmethod]
+    fn from_grid(grid: &crate::sdf::SdfGrid) -> Self {
+        Self(batchplan::Obstacle::Sdf {
+            grid: grid.0.clone(),
+            center: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+        })
+    }
+
     /// The obstacle moved so that its frame (center and rotation) is `pose`: the center it was
     /// made at is replaced. Spheres keep no rotation.
     fn placed(&self, pose: &Pose) -> Self {

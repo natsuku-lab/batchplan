@@ -751,6 +751,21 @@ impl Robot {
         Ok(self.0.hand_reach(hand).map(HandReach))
     }
 
+    /// Why configuration `q` breaks `constraints` (`HandConstraint`s), if it does: the
+    /// constraint, the bound and by how much, in words; `None` where it keeps them. Bounds below
+    /// IK's precision count as `plan` counts them, so this is the test a plan's start and goals
+    /// must pass. Raises `InputError` for constraints the robot can't keep, as `plan` refuses
+    /// them, or a `q` without one finite value per joint.
+    fn breach(
+        &self,
+        constraints: &Bound<'_, PyAny>,
+        q: &Bound<'_, PyAny>,
+    ) -> PyResult<Option<String>> {
+        let constraints = Vec::<batchplan::HandConstraint>::from_py(constraints)?;
+        let q = Vec::<f32>::from_py(q)?;
+        self.0.breach(&constraints, &q).or_raise()
+    }
+
     /// World pose of hand `hand`'s IK target frame at configuration `q`.
     #[pyo3(signature = (q, hand = 0))]
     fn ee_pose(&self, q: &Bound<'_, PyAny>, hand: usize) -> PyResult<Pose> {
