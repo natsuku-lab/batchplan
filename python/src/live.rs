@@ -349,11 +349,12 @@ value_class! {
         /// Clearance where it would come to rest at which it brakes to rest instead (meters):
         /// 2 mm.
         halt_within: f32,
-        /// Damping of the least-squares solve near singularities: 0.05. Along a direction the arm
-        /// moves the hand in weakly, with singular value `s`, the solve gives the hand
+        /// The least damping of the least-squares solve: 0.05. Along a direction the arm moves the
+        /// hand in weakly, with singular value `s`, the solve gives the hand
         /// `s² / (s² + damping²)` of the motion asked, so more damping reads steps near a singular
-        /// pose as `ServoStatus.Stalled` sooner, with the hand still creeping on. Little or none
-        /// makes the solve, and with it the status, erratic near a singular pose.
+        /// pose as `ServoStatus.Stalled` sooner, with the hand still creeping on. The hand's
+        /// weakest direction is damped by more where the joints could not follow what this much
+        /// asks along it. With none at all the status changes back and forth at a singular pose.
         damping: f32,
     }
     methods {

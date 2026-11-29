@@ -780,9 +780,12 @@ pub struct ServoOptions {
     /// direction is damped by more where the joints could not follow what this much asks along
     /// it: by the least that keeps the speed asked of them within their velocity limits, and its
     /// change within their acceleration and jerk limits, on the way into the singular pose. So
-    /// with little damping a step away from singular poses is nearly the undamped one, and the
-    /// arm still comes to rest at full stretch toward a target out of reach. With none at all the
-    /// solve is singular at a singular pose, and the status can change back and forth there.
+    /// with a fifth of this a step away from singular poses is nearly the undamped one, and the
+    /// arms tried (two Pandas, a UR5e, chains with a slide and with a mimic follower) still come
+    /// to rest at full stretch toward a target out of reach, stalled once; crossing a singular
+    /// pose the hand can pass its speed caps for some steps, by up to 1.3 times. With none at all
+    /// the solve is singular at a singular pose: the status changes back and forth there, hundreds
+    /// of times on some reaches, and the hand passes its caps by up to 2.4 times.
     pub damping: f32,
 }
 

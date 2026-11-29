@@ -847,18 +847,21 @@ fn a_reach_to_near_full_stretch_is_not_stalled() {
     assert!(!statuses.contains(&ServoStatus::Stalled), "{statuses:?}");
 }
 
-/// Across a singular configuration the hand keeps within its speed cap. The solve weighs the
-/// twist's linear and angular parts as one and there gives more of one for less of the other:
-/// without the joints slowed as one for it, the hand goes at 1.19 times its cap on this reach.
-/// What is allowed over the cap is what a period's turn of the joints changes of the hand's speed
-/// for the same joint velocities: the fastest joint's limit times the period.
+/// The hand keeps within its speed cap on two reaches that pass it otherwise. Across a singular
+/// configuration the solve, which weighs the twist's linear and angular parts as one, gives more
+/// of one for less of the other: without the joints slowed as one for it, the hand goes at 1.19
+/// times its cap. And toward a point in reach with a rotation the hand cannot take there, the
+/// solve keeps changing what it asks while the joints catch up: paced each on its own they take
+/// the hand at 1.52 times its cap, moved toward what is asked as one they keep it. What is
+/// allowed over the cap is what a period's turn of the joints changes of the hand's speed for
+/// the same joint velocities: the fastest joint's limit times the period.
 #[test]
-fn servo_keeps_the_hand_within_its_speed_cap_across_a_singular_pose() {
+fn servo_keeps_the_hand_within_its_speed_cap() {
     let robot = common::panda().unwrap();
     let device = Device::cpu(&robot).unwrap();
     let worlds = device.upload(&[World::default()]).unwrap();
     // From one side of a singular configuration of the Panda to the hand's pose on the other.
-    let start = [
+    let beside = vec![
         -2.6383536,
         1.4741462,
         0.51978594,
@@ -867,24 +870,37 @@ fn servo_keeps_the_hand_within_its_speed_cap_across_a_singular_pose() {
         0.9116355,
         0.81535345,
     ];
-    let target = Pose::new(
+    let across = Pose::new(
         Vec3::new(-0.43152663, -0.49706757, 0.22205469),
         Quat::from_xyzw(-0.4135636, 0.83885545, -0.03062412, 0.35263148),
     );
-    let o = ServoOptions::default();
-    let (states, statuses, _) = servo_until(&device, &worlds, &start, target, 2500);
-    assert_eq!(statuses.last(), Some(&ServoStatus::Arrived));
-    let fastest = robot.max_velocity().iter().copied().fold(0.0, f32::max);
-    let mut most = 0.0f32;
-    for w in states.windows(2) {
-        let moved =
-            robot.ee_pose(&w[1].position, 0).position - robot.ee_pose(&w[0].position, 0).position;
-        most = most.max(moved.length() / o.dt);
-    }
-    assert!(
-        most <= o.linear * (1.0 + fastest * o.dt),
-        "the hand reaches {most} m/s"
+    // And from the ready pose to a point ahead with a rotation the hand cannot take there.
+    let ready = robot.default_q().to_vec();
+    let turned = Pose::new(
+        Vec3::new(0.5, 0.0, 0.5413129),
+        Quat::from_xyzw(0.70708793, -0.0051624333, -0.70708793, 0.0051624337),
     );
+    let o = ServoOptions::default();
+    let fastest = robot.max_velocity().iter().copied().fold(0.0, f32::max);
+    for (start, target, arrives) in [(beside, across, true), (ready, turned, false)] {
+        let (states, statuses, _) = servo_until(&device, &worlds, &start, target, 2500);
+        assert_eq!(
+            statuses.last() == Some(&ServoStatus::Arrived),
+            arrives,
+            "{:?}",
+            statuses.last()
+        );
+        let mut most = 0.0f32;
+        for w in states.windows(2) {
+            let moved = robot.ee_pose(&w[1].position, 0).position
+                - robot.ee_pose(&w[0].position, 0).position;
+            most = most.max(moved.length() / o.dt);
+        }
+        assert!(
+            most <= o.linear * (1.0 + fastest * o.dt),
+            "the hand reaches {most} m/s"
+        );
+    }
 }
 
 /// With a joint at the end of its range the others bring the hand the rest of the way: the joint
