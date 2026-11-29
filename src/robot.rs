@@ -1666,16 +1666,30 @@ impl Robot {
         use spheres::IgnoreReason;
 
         let index = |name: &str| self.links.iter().position(|l| l.name == name);
+        // Each link's nearest ancestor with geometry, as the fit pairs adjacent links.
+        let solid = |l: usize| !self.links[l].shapes.is_empty();
+        let ancestor = |l: usize| {
+            let mut above = std::iter::successors(self.links[l].parent, |&p| self.links[p].parent);
+            above.find(|&p| solid(p))
+        };
+        let adjacent = |a: usize, b: usize| {
+            solid(a) && solid(b) && (ancestor(a) == Some(b) || ancestor(b) == Some(a))
+        };
         let named = self.collision_model.ignored_pairs().into_iter();
         let mut ignored: Vec<spheres::IgnoredPair> = named
-            .filter(|[a, b]| index(a).is_some() && index(b).is_some())
-            .map(|links| {
-                let reason = self.ignore_reasons.get(&links).cloned();
-                spheres::IgnoredPair {
-                    reason: reason.unwrap_or(IgnoreReason::Model),
+            .filter_map(|links| {
+                let (a, b) = (index(&links[0])?, index(&links[1])?);
+                let known = self.ignore_reasons.get(&links).cloned();
+                let reason = match known {
+                    Some(IgnoreReason::Attached) => IgnoreReason::Attached,
+                    _ if adjacent(a, b) => IgnoreReason::Adjacent,
+                    known => known.unwrap_or(IgnoreReason::Model),
+                };
+                Some(spheres::IgnoredPair {
+                    reason,
                     links,
                     meshes: None,
-                }
+                })
             })
             .collect();
         if !o.pair_meshes {

@@ -438,11 +438,10 @@ fn merged(meshes: &[TriMesh]) -> Option<ParryMesh> {
     ParryMesh::with_flags(vertices, triangles, TriMeshFlags::MERGE_DUPLICATE_VERTICES).ok()
 }
 
-/// Points [`meeting`]'s distance queries visit for one pair of links, at most. At 2^21, on 32
-/// threads of a Ryzen, it proves the Menagerie UR5e's one pair that cannot meet (undecided at
-/// 2^20), 16 of the fitted Panda's 45 candidate pairs (22 at 2^24) and 40 of a 16-joint two-armed
-/// robot's 190 (50 at 2^24), adding 0.01, 0.17 and 0.17 s to their fits; a two-armed robot of
-/// dense meshes takes 5.6 s for its 153, against 2.7 at 2^20 and 30 at 2^24.
+/// Points [`meeting`]'s distance queries visit for one pair of links, at most. At 2^21 it proves
+/// the Menagerie UR5e's one pair that cannot meet (undecided at 2^20), 16 of the fitted Panda's 45
+/// non-adjacent pairs (22 at 2^24) and 40 of the 190 of the two-armed robot `test_mujoco.py`
+/// builds (50 at 2^24); each doubling about doubles the time pairs that stay undecided take.
 const PROOF_WORK: usize = 1 << 21;
 
 /// A link's geometry as [`meeting`] measures it, in the link's frame.

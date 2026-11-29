@@ -764,7 +764,7 @@ pub struct QualifyOptions {
     /// ([`IgnoredPair::meshes`]). A pair a model or a description lists that meets is information,
     /// not an error: their author may ignore it on purpose, as where the collision meshes overstate
     /// the links. Off by default: it takes seconds, up to 7 s for the repository's robots on 32
-    /// threads of a Ryzen and 30 s for a two-armed robot of dense meshes.
+    /// threads of a Ryzen, and longer for denser meshes and more pairs.
     pub pair_meshes: bool,
 }
 
@@ -787,6 +787,8 @@ pub struct IgnoredPair {
 #[non_exhaustive]
 pub enum IgnoreReason {
     /// A link and its nearest ancestor with geometry, as MoveIt's setup assistant skips them.
+    /// Decided by the robot's tree, whoever listed the pair: a pair a given model, an SRDF or the
+    /// description lists reads as adjacent too where it is.
     Adjacent,
     /// The SRDF ([`RobotOptions::srdf`](crate::RobotOptions::srdf)) disables it.
     Srdf,
