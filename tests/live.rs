@@ -1011,8 +1011,10 @@ fn a_box_ahead_of_the_takeover_stops_the_robot_before_it() {
     );
 }
 
+/// A replan that a box put in its way before it takes over is planned again, around both boxes,
+/// as when what it went around moves on: a stop there left the robot blocked short of its goal.
 #[test]
-fn a_pending_replan_that_collides_is_dropped_for_a_stop() {
+fn a_pending_replan_that_collides_is_planned_again() {
     let robot = common::panda().unwrap();
     let device = Device::cpu(&robot).unwrap();
     let first = sweep(&robot, &device);
@@ -1044,11 +1046,21 @@ fn a_pending_replan_that_collides_is_dropped_for_a_stop() {
         s += 0.01;
     }
     let tick = follower.tick(&device, &worlds, t + DT, None).unwrap();
-    assert!(
-        matches!(&tick.status, FollowStatus::Stopping { contacts } if names(contacts, 1)),
-        "the stop is for the small box: {:?}",
-        tick.status
-    );
+    let FollowStatus::Replanned {
+        at: again,
+        trajectory,
+    } = &tick.status
+    else {
+        panic!("planned again: {:?}", tick.status);
+    };
+    assert!(*again > at, "it takes over later, {again} s against {at} s");
+    let along = (0..=100).map(|k| trajectory.duration() * k as f32 / 100.0);
+    for s in along {
+        assert!(
+            clear(&device, &worlds, &state_at(trajectory, s).position),
+            "the new replan at {s:.2} s of it"
+        );
+    }
 }
 
 #[test]

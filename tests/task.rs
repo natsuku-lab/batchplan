@@ -1434,6 +1434,30 @@ fn every_grasp_from_above_over_a_floor_keeps_the_overlap_in_the_object() {
         .map(|g| at.mul_pose(*g).position.distance(at.position))
         .fold(0.0, f32::max);
     assert!(far < 0.05, "a grasp {far} m from the package");
+    // A can a simulator settled 0.1 mrad off upright keeps the side grasps it has upright, from
+    // every way round: tilted up by that little, none comes from below.
+    let can = |tilt: f32| {
+        let upright = Pose::new(Vec3::new(0.4, 0.0, 0.05), Quat::from_rotation_x(tilt));
+        Obstacle::cylinder(Vec3::ZERO, 0.0215, 0.05).placed(upright)
+    };
+    let o = ShapeGraspOptions {
+        floor: Some(0.005),
+        ..ShapeGraspOptions::default()
+    };
+    let sides = |tilt: f32| {
+        let object = can(tilt);
+        let grasps = batchplan::grasps(&object, hand(), &o).unwrap();
+        let level = grasps.iter().filter(|g| {
+            let z = object.pose().rotation * g.rotation * Vec3::Z;
+            z.z.abs() < 0.5
+        });
+        level.count()
+    };
+    let upright = sides(0.0);
+    assert!(upright >= 2 * o.turns, "{upright} side grasps upright");
+    for tilt in [1e-4, -1e-4] {
+        assert_eq!(sides(tilt), upright, "tilted {tilt} rad");
+    }
     // A package 1.85 cm tall, fingertips 2 cm past the frame and a floor 5 mm over the table: at
     // the package's top the frame would put them 6.5 mm below the floor, and above it they reach
     // 13.5 mm in.
@@ -1753,8 +1777,10 @@ fn each_step_runs_in_the_world_its_task_names() {
             picked[3]
         );
         assert!(picked[4].is_ok(), "{name}: {:?}", picked[4]);
+        // Where the move in begins, the finger is on the post, which the transit's world keeps
+        // it from: a collision there, naming the post.
         assert!(
-            all_stop(stopped(5), TaskStep::Transit, None),
+            all_stop(stopped(5), TaskStep::Transit, Some(the_post)),
             "{name}: {:?}",
             picked[5]
         );
@@ -1828,7 +1854,7 @@ fn each_step_runs_in_the_world_its_task_names() {
         );
         assert!(placed[4].is_ok(), "{name}: {:?}", placed[4]);
         assert!(
-            all_stop(stopped(5), TaskStep::Transit, None),
+            all_stop(stopped(5), TaskStep::Transit, Some(the_post)),
             "{name}: {:?}",
             placed[5]
         );

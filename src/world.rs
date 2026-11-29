@@ -567,8 +567,9 @@ impl Obstacle {
         }
     }
 
-    /// The smallest box along the frame's axes that holds the obstacle, in the frame its pose is
-    /// in: every point the obstacle holds lies within it. A distance grid's is that of its points'
+    /// The smallest box that holds the obstacle along the axes of the frame its pose is in, not
+    /// its own: for an obstacle of a world, a box along the world's axes. Every point the
+    /// obstacle holds lies within it. A distance grid's is that of its points'
     /// box, grown by how far the grid reads solid past it.
     #[must_use]
     pub fn bounds(&self) -> Bounds {

@@ -116,7 +116,8 @@ pub(crate) enum FollowStatus {
     Following(),
     /// The rest of the motion collided; `trajectory` takes over at `at` (seconds, on the caller's
     /// clock), from the state the old one reaches then. Until then the follower keeps commanding
-    /// the old one, and `Follower.trajectory` is still it.
+    /// the old one, and `Follower.trajectory` is still it. A replan that collides before it takes
+    /// over is replaced: a later `Replanned` drops the one before.
     Replanned { at: f64, trajectory: Py<PyAny> },
     /// No way around in time, or none sought without `FollowerOptions.replan`: stopping on its
     /// path, the stop clear. `contacts` is what the rest of the motion collided with where it was

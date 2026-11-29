@@ -43,7 +43,7 @@ use crate::robot::Robot;
 use crate::spheres::SphereOptions;
 use crate::timing::{HandSpeed, Near, Trajectory};
 use crate::tool_path::{self, ToolPath, ToolPathOptions, ToolPathResult, ToolPathStop};
-use crate::trajopt::{self, PlanOptions, PlanProblem};
+use crate::trajopt::{self, PlanFailure, PlanOptions, PlanProblem};
 use crate::types::{Pose, Screw};
 use crate::world::{Obstacle, Touch, World};
 
@@ -592,7 +592,9 @@ pub struct CandidateStop {
     /// The step it did not get past.
     pub step: TaskStep,
     /// What stopped it there: a pose out of reach, a collision or a jump at the start, at IK and
-    /// at the straight moves; nothing for a transit no plan was found for.
+    /// at the straight moves; at the transit, a collision where the move in begins, which the
+    /// transit's world does not let it touch (as an object lowered into what another hand holds
+    /// from too near), or nothing where no plan was found.
     pub why: Option<ToolPathStop>,
     /// For a collision, what collides ([`Device::contacts`]), nearest first: at the start, at the
     /// IK solution with the most clearance that reaches the grasp or release, holding the object
@@ -1932,8 +1934,10 @@ pub struct ShapeGraspOptions {
     /// `tip` past the frame, so one sits lower where the closing direction is not level. A grasp
     /// from above that would take them lower holds the object less deep, its frame above the
     /// object if need be, and one that leaves less than `overlap` of the fingers in it is left
-    /// out, as are grasps from below and from the side whose lower finger would be under the
-    /// floor. `None` for no floor.
+    /// out, as are grasps from the side whose lower finger would be under the floor, and grasps
+    /// from below: tilted up so far that the hand behind the frame, as far back as its spheres
+    /// reach, would drop past the room the frame and the open fingertips keep over the floor. So
+    /// a side grasp of an object a hair off upright stays. `None` for no floor.
     pub floor: Option<f32>,
     /// The least the fingers reach into the object, from their tips, in a grasp from above over a
     /// `floor` (meters): 1 cm, as MoveIt Grasps' minimum depth for the Panda. An object whose top
@@ -2009,6 +2013,17 @@ pub fn grasps(object: &Obstacle, gripper: &Gripper, o: &ShapeGraspOptions) -> Re
         .map_err(|e| input!("the object to grasp: {e}, got {object:?}"))?;
     let fits = |width: f32| width <= capacity;
     let placed = object.pose();
+    // How far the hand reaches back from its frame, against its z axis, as its spheres do: a
+    // grasp tilted up by `a` (its z axis's height) lowers that end of the hand by about this
+    // times `a`. A hand without spheres is taken as reaching back without end, so that every
+    // grasp tilted up counts as from below.
+    let behind = match gripper.spheres() {
+        [] => f32::INFINITY,
+        spheres => spheres
+            .iter()
+            .map(|s| s.radius - s.center.z)
+            .fold(0.0, f32::max),
+    };
     // The hand's z axis along `toward`, its fingers closing along `closing`, `depth` in from a
     // surface `surface` from the frame's origin and `shift` along it, or less deep where that takes
     // the frame or an open finger below the floor; none where that leaves less than `overlap` of
@@ -2037,9 +2052,17 @@ pub fn grasps(object: &Obstacle, gripper: &Gripper, o: &ShapeGraspOptions) -> Re
                 }
             }
             let shallow = down < -1e-6 && depth + tip < o.overlap;
-            let under = points.iter().any(|&p| height(depth, p) < floor - 1e-6);
-            // From below, the rest of the hand would be lower still.
-            if down > 1e-6 || shallow || under {
+            let lowest = points
+                .iter()
+                .map(|&p| height(depth, p))
+                .fold(f32::INFINITY, f32::min);
+            let under = lowest < floor - 1e-6;
+            // From below, the rest of the hand lies lower still: a grasp tilted up is one where
+            // that takes the hand behind the frame past the room its frame and open fingertips
+            // keep over the floor. A grasp from the side of an object the simulator or a camera
+            // has a hair off upright keeps it.
+            let from_below = down > 1e-6 && behind * down > lowest - floor;
+            if from_below || shallow || under {
                 return None;
             }
         }
@@ -2628,6 +2651,16 @@ pub(crate) fn transit(
         let c = &mut live[keeping[solved.index]];
         c.transit = solved.solution.to_vec();
         c.passed += 1;
+    }
+    // Where the move in begins collides in the transit's world, as an object set into what another
+    // hand holds and lowered too short a way begins inside it, which it may touch only from there
+    // on: a collision there, with what collides, rather than a search that found no way.
+    for (k, failure) in result.failures.iter().enumerate() {
+        if let Some(PlanFailure::GoalCollides { contacts }) = failure {
+            let c = &mut live[keeping[k]];
+            c.stop = Some(ToolPathStop::Collision { at: c.poses[0] });
+            c.contacts.clone_from(contacts);
+        }
     }
     Ok(())
 }

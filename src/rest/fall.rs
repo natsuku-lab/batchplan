@@ -9,9 +9,9 @@
 //! lands let go straight down there, on the support or on anything else in the way. A hollow of
 //! those heights is found as the hollows of a terrain are, by flooding it from its edge inward,
 //! lowest first, which gives every spot the level it would have to rise to before it could
-//! leave (Barnes et al., Priority-Flood, 2014). The object is held in where that level is more
-//! than the height of its own middle above where it lands: its weight is then under the rim it
-//! would have to cross.
+//! leave (Barnes et al., Priority-Flood, 2014). The object is held in where that level is at
+//! least the height of its own middle above where it lands: its weight is then no higher than the
+//! rim it would have to cross.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
@@ -76,8 +76,11 @@ impl From<&Fall> for crate::Release {
 /// at each turn, the object lands at some height, on the support or on anything else there, as
 /// what is already in a basket; a hollow is where it would have to rise from that height to get
 /// out of the support any way, sliding over it as it is turned. It is held in where the
-/// hollow's rim is higher over where it lands than its own middle is, so that its weight lies
-/// under the rim. A hollow needs a floor, or a wall sloping in under the object, seen that far
+/// hollow's rim is at least as high over where it lands as its own middle is, so that its weight
+/// lies no higher than the rim. What it lands on counts as the floor does: a fall onto what is
+/// already in a basket is a fall wherever that holds, and where the floor has no room for the
+/// object and its clearance, the only falls are onto what is there. [`Fall::sunk`] tells them
+/// apart: to have it land as deep as it can, price each fall by it (a release's cost, say). A hollow needs a floor, or a wall sloping in under the object, seen that far
 /// down somewhere in it: what no camera saw is no floor, and an upright wall is read as its
 /// top. Walls with a gap the object could pass through hold nothing in: whether it can leave is
 /// asked of it worn down by a level disc of half the diagonal between spots, which also takes a
