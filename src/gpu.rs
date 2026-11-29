@@ -312,18 +312,23 @@ fn stored_links(robot: &Robot) -> (Vec<Option<usize>>, usize) {
     (slot, count)
 }
 
-/// Whether `robot`'s multi-lane (`SHARED_LANES`) collision kernels can hold their workgroup's
-/// placed frames in workgroup memory alongside `grads` and `partial` without hurting occupancy.
+/// Bytes of workgroup memory the frames of a robot with `n_stored` stored links take in the
+/// multi-lane (`SHARED_LANES`) collision kernels (`wg_frames`): those of each configuration a
+/// workgroup holds.
+fn wg_frame_bytes(n_stored: usize) -> usize {
+    (WORKGROUP / SHARED_LANES) as usize * n_stored * FRAME_FLOATS * 4
+}
+
+/// Whether `robot`'s multi-lane collision kernels keep their workgroup's frames in workgroup
+/// memory: where they fit in the adapter's `room` beside `grads` (`staged` joints a thread) and
+/// `partial`.
 fn use_wg_frames(robot: &Robot, staged: usize, room: u32) -> bool {
     if robot.self_link_pairs.len() <= UNROLLED_LINK_PAIRS {
         return false;
     }
     let (_, n_stored) = stored_links(robot);
-    let wg_cfgs = (WORKGROUP / SHARED_LANES) as usize;
-    let frames_bytes = wg_cfgs * n_stored * FRAME_FLOATS * 4;
-    let other_bytes = (WORKGROUP as usize) * staged * 4 + (WORKGROUP as usize) * 16;
-    let cap = (room as usize / 2).max(16384.min(room as usize));
-    frames_bytes + other_bytes <= cap
+    let others = WORKGROUP as usize * (staged * 4 + 16);
+    wg_frame_bytes(n_stored) + others <= room as usize
 }
 
 /// The robot-specific part of the kernels: forward kinematics, the end effector's Jacobian,
@@ -388,10 +393,9 @@ fn robot_wgsl_with(robot: &Robot, wg_frames: bool) -> String {
         }
         let max_depth = depth.into_iter().max().unwrap_or(1);
         let wg_decl = if wg_frames {
-            let wg_cfgs = (WORKGROUP / SHARED_LANES) as usize;
             format!(
                 "var<workgroup> wg_frames: array<f32, {}u>;\n",
-                wg_cfgs * n_stored * FRAME_FLOATS
+                wg_frame_bytes(n_stored) / 4
             )
         } else {
             String::new()
@@ -399,9 +403,9 @@ fn robot_wgsl_with(robot: &Robot, wg_frames: bool) -> String {
         let (tile_body, store_body, bound_body, rot_body, pos_body, barrier_body) = if wg_frames {
             (
                 format!(
-                    "    let stride = min(WORKGROUP / LANES, 32u);\n    if (LANES > 1u) {{\n        return cfg % stride;\n    }}\n    return P.frames_offset + (cfg / stride) * (N_STORED * {FRAME_FLOATS}u * stride) + (cfg % stride);"
+                    "    let stride = WORKGROUP / LANES;\n    if (LANES > 1u) {{\n        return cfg % stride;\n    }}\n    return P.frames_offset + (cfg / stride) * (N_STORED * {FRAME_FLOATS}u * stride) + (cfg % stride);"
                 ),
-                r"    let stride = min(WORKGROUP / LANES, 32u);
+                r"    let stride = WORKGROUP / LANES;
     let bc = r * bound.xyz + p;
     let b = tile + slot * (3u * stride);
     let f = tile + (N_STORED * 3u + slot * 9u) * stride;
@@ -432,13 +436,13 @@ fn robot_wgsl_with(robot: &Robot, wg_frames: bool) -> String {
         aux[f + 7u * stride] = p.y;
         aux[f + 8u * stride] = p.z;
     }",
-                r"    let stride = min(WORKGROUP / LANES, 32u);
+                r"    let stride = WORKGROUP / LANES;
     let b = tile + slot * (3u * stride);
     if (LANES > 1u) {
         return vec3<f32>(wg_frames[b], wg_frames[b + stride], wg_frames[b + 2u * stride]);
     }
     return vec3<f32>(aux[b], aux[b + stride], aux[b + 2u * stride]);",
-                r"    let stride = min(WORKGROUP / LANES, 32u);
+                r"    let stride = WORKGROUP / LANES;
     let f = tile + (N_STORED * 3u + slot * 9u) * stride;
     if (LANES > 1u) {
         let c0 = vec3<f32>(wg_frames[f], wg_frames[f + stride], wg_frames[f + 2u * stride]);
@@ -448,7 +452,7 @@ fn robot_wgsl_with(robot: &Robot, wg_frames: bool) -> String {
     let c0 = vec3<f32>(aux[f], aux[f + stride], aux[f + 2u * stride]);
     let c1 = vec3<f32>(aux[f + 3u * stride], aux[f + 4u * stride], aux[f + 5u * stride]);
     return mat3x3<f32>(c0, c1, cross(c0, c1));",
-                r"    let stride = min(WORKGROUP / LANES, 32u);
+                r"    let stride = WORKGROUP / LANES;
     let f = tile + (N_STORED * 3u + slot * 9u + 6u) * stride;
     if (LANES > 1u) {
         return vec3<f32>(wg_frames[f], wg_frames[f + stride], wg_frames[f + 2u * stride]);
@@ -459,9 +463,9 @@ fn robot_wgsl_with(robot: &Robot, wg_frames: bool) -> String {
         } else {
             (
                 format!(
-                    "    let stride = min(WORKGROUP / LANES, 32u);\n    return P.frames_offset + (cfg / stride) * (N_STORED * {FRAME_FLOATS}u * stride) + (cfg % stride);"
+                    "    let stride = WORKGROUP / LANES;\n    return P.frames_offset + (cfg / stride) * (N_STORED * {FRAME_FLOATS}u * stride) + (cfg % stride);"
                 ),
-                r"    let stride = min(WORKGROUP / LANES, 32u);
+                r"    let stride = WORKGROUP / LANES;
     let bc = r * bound.xyz + p;
     let b = tile + slot * (3u * stride);
     aux[b] = bc.x;
@@ -477,15 +481,15 @@ fn robot_wgsl_with(robot: &Robot, wg_frames: bool) -> String {
     aux[f + 6u * stride] = p.x;
     aux[f + 7u * stride] = p.y;
     aux[f + 8u * stride] = p.z;",
-                r"    let stride = min(WORKGROUP / LANES, 32u);
+                r"    let stride = WORKGROUP / LANES;
     let b = tile + slot * (3u * stride);
     return vec3<f32>(aux[b], aux[b + stride], aux[b + 2u * stride]);",
-                r"    let stride = min(WORKGROUP / LANES, 32u);
+                r"    let stride = WORKGROUP / LANES;
     let f = tile + (N_STORED * 3u + slot * 9u) * stride;
     let c0 = vec3<f32>(aux[f], aux[f + stride], aux[f + 2u * stride]);
     let c1 = vec3<f32>(aux[f + 3u * stride], aux[f + 4u * stride], aux[f + 5u * stride]);
     return mat3x3<f32>(c0, c1, cross(c0, c1));",
-                r"    let stride = min(WORKGROUP / LANES, 32u);
+                r"    let stride = WORKGROUP / LANES;
     let f = tile + (N_STORED * 3u + slot * 9u + 6u) * stride;
     return vec3<f32>(aux[f], aux[f + stride], aux[f + 2u * stride]);",
                 "    if (LANES > 1u) {\n        storageBarrier();\n    }",
@@ -851,7 +855,9 @@ fn fk_barrier() {{
     };
 
     if frames_in_aux {
-        w += "\n// Adds `v` to `grad[d]` with constant indexing so `grad` stays in registers.\n";
+        // A private array indexed at run time in a loop, as `grad[d]` in `add_link_wrench`'s walk
+        // up the tree would be, is refused by DX12's FXC and spilled by RADV.
+        w += "\n// Adds `v` to `grad[d]`, indexing `grad` only by constants.\n";
         w += "fn add_grad(d: u32, v: f32) {\n    switch d {\n";
         for d in 0..dof {
             let _ = writeln!(w, "        case {d}u: {{ grad[{d}u] += v; }}");
