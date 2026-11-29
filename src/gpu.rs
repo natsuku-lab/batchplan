@@ -2646,7 +2646,10 @@ impl GpuBackend {
         // 8,192 configurations of two Pandas, four UR5es or eight took 6-12% longer on an M4 Pro
         // and as long on a Radeon 8060S, IK and plans as long on both (four rounds alternated).
         let aux = if self.uses_frames() {
-            self.lend(wgpu::BufferUsages::STORAGE, (self.frame_floats(items) * 4) as u64)
+            self.lend(
+                wgpu::BufferUsages::STORAGE,
+                (self.frame_floats(items) * 4) as u64,
+            )
         } else {
             storage::<f32>(&self.device, "unused aux", &[])
         };
@@ -3236,7 +3239,11 @@ impl GpuBackend {
         }
         let held_buf = if uses_frames {
             let flags: &[u8] = bytemuck::cast_slice(&flags);
-            lend(storage_usage, flags, flags.len() + 4 * self.frame_floats(items))
+            lend(
+                storage_usage,
+                flags,
+                flags.len() + 4 * self.frame_floats(items),
+            )
         } else if small {
             let flags: &[u8] = bytemuck::cast_slice(&flags);
             lend(storage_usage, flags, flags.len())
@@ -3851,8 +3858,14 @@ mod tests {
             let ball = crate::Obstacle::sphere(Vec3::ZERO, 0.02);
             let cube = crate::Obstacle::cuboid(Vec3::ZERO, Vec3::splat(0.1));
             let ((few, small), (many, large)) = (holding(ball), holding(cube));
-            assert!(few < many, "{link}: the two objects are covered by as many spheres");
-            assert!(small == large, "{link}: the larger box changes the kernels' code");
+            assert!(
+                few < many,
+                "{link}: the two objects are covered by as many spheres"
+            );
+            assert!(
+                small == large,
+                "{link}: the larger box changes the kernels' code"
+            );
         }
     }
 

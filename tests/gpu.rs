@@ -719,20 +719,22 @@ fn free_near_default(
     let mut rng = Rng::new(seed);
     let n = robot.dof();
     (0..scene.len() as u32)
-        .map(|world| loop {
-            // Short of the limits, where optimized paths would be clamped.
-            let q: Vec<f32> = (0..n)
-                .map(|j| {
-                    let (lower, upper) = (robot.lower()[j] + 0.05, robot.upper()[j] - 0.05);
-                    let near = robot.default_q()[j];
-                    rng.range(lower.max(near - spread), upper.min(near + spread))
-                })
-                .collect();
-            let e = cpu
-                .evaluate(&worlds, &[world], &q, &CollisionWeights::NONE)
-                .unwrap();
-            if e.collision_free(0) {
-                break q;
+        .map(|world| {
+            loop {
+                // Short of the limits, where optimized paths would be clamped.
+                let q: Vec<f32> = (0..n)
+                    .map(|j| {
+                        let (lower, upper) = (robot.lower()[j] + 0.05, robot.upper()[j] - 0.05);
+                        let near = robot.default_q()[j];
+                        rng.range(lower.max(near - spread), upper.min(near + spread))
+                    })
+                    .collect();
+                let e = cpu
+                    .evaluate(&worlds, &[world], &q, &CollisionWeights::NONE)
+                    .unwrap();
+                if e.collision_free(0) {
+                    break q;
+                }
             }
         })
         .collect()
@@ -1248,18 +1250,12 @@ fn costs_after_optimizing(
                 e.cost.iter().map(|&c| c as f64).sum::<f64>() + smooth
             };
         let per_path = points * n;
-        let seeds = batchplan::plan(
-            cpu,
-            &on_cpu,
-            problems,
-            &PlanOptions { iterations: 0, ..o },
-        )
-        .unwrap();
+        let seeds =
+            batchplan::plan(cpu, &on_cpu, problems, &PlanOptions { iterations: 0, ..o }).unwrap();
         let seeds = back_to_back(seeds.paths, per_path);
         let on_cpu_paths = batchplan::plan(cpu, &on_cpu, problems, &o).unwrap();
         let on_cpu_paths = back_to_back(on_cpu_paths.paths, per_path);
-        let on_gpu_paths =
-            batchplan::plan(gpu, &gpu.upload(scene).unwrap(), problems, &o).unwrap();
+        let on_gpu_paths = batchplan::plan(gpu, &gpu.upload(scene).unwrap(), problems, &o).unwrap();
         let on_gpu_paths = back_to_back(on_gpu_paths.paths, per_path);
         start += cost(&seeds);
         a += cost(&on_cpu_paths);
