@@ -1398,9 +1398,6 @@ pub(crate) struct GpuBackend {
     /// Small buffers of calls that are over, for the next small call: making a dozen costs a
     /// small IK call more than filling them. Shared by the backends `with_robot` derives.
     spare: Arc<Mutex<Vec<wgpu::Buffer>>>,
-    /// Larger `aux` buffers kept for robots whose placed frames live in `aux`, avoiding allocation
-    /// and wgpu's zero-fill on repeated calls. Shared by the backends `with_robot` derives.
-    scratch: Arc<Mutex<Vec<wgpu::Buffer>>>,
 }
 
 /// Building distance grids (grids.wgsl), which needs no robot.
@@ -2695,7 +2692,7 @@ impl GpuBackend {
         });
         let res = self.read(&out, items * stride)?;
         if self.uses_frames() {
-            self.return_scratch(aux);
+            self.give_back([aux]);
         }
         Ok(res)
     }
@@ -3260,13 +3257,8 @@ impl GpuBackend {
             params.frames_offset = held_floats as u32;
         }
         let held_buf = if uses_frames {
-            let aux_floats = held_floats + self.frame_floats(items);
-            let buf = self.lend_scratch((aux_floats * 4) as u64);
-            if !flags.is_empty() {
-                self.queue
-                    .write_buffer(&buf, 0, bytemuck::cast_slice(&flags));
-            }
-            buf
+            let flags: &[u8] = bytemuck::cast_slice(&flags);
+            lend(storage_usage, flags, flags.len() + 4 * self.frame_floats(items))
         } else if small {
             let flags: &[u8] = bytemuck::cast_slice(&flags);
             lend(storage_usage, flags, flags.len())
@@ -3446,9 +3438,6 @@ impl GpuBackend {
                 );
             })?;
         }
-        if uses_frames {
-            self.return_scratch(held_buf);
-        }
         self.give_back(lent.take());
         Ok(())
     }
@@ -3499,9 +3488,12 @@ impl GpuBackend {
             &constraint_slots(item_region, slots),
         );
         let q_buf = storage(&self.device, "trajectories", traj);
+        // A buffer kept from an earlier call holds what that call left: the L-BFGS state is cleared
+        // before the first round, and the frames past it are written before they are read.
         let aux = if uses_frames {
             let total = lbfgs_floats + self.frame_floats(samples);
-            self.lend_scratch((total * 4) as u64)
+            let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+            self.lend(usage, (total * 4) as u64)
         } else {
             storage_zeroed(&self.device, "L-BFGS state", lbfgs_floats)
         };
@@ -3861,30 +3853,56 @@ mod tests {
     /// device warmed up holding one object builds nothing when it holds another.
     #[test]
     fn a_held_object_of_any_size_shares_the_kernels() {
+        // One arm, its frames in registers, and one of two arms, theirs stored (`stored_links`).
+        for (robot, link) in [(ur5e(), "tool0"), (two_ur5es(), "left_tool0")] {
+            let holding = |shape: crate::Obstacle| {
+                let held = robot
+                    .attach(&crate::AttachedObject {
+                        name: "box".into(),
+                        link: link.into(),
+                        shapes: vec![shape],
+                        touch_links: vec![],
+                        spheres: crate::SphereOptions::default(),
+                        inertial: None,
+                    })
+                    .expect("the box attaches");
+                let spheres = held.sphere_ranges.last().expect("the box's link")[1];
+                let sources = [false, true].map(|wg_frames| robot_wgsl_with(&held, wg_frames));
+                (spheres, sources)
+            };
+            let ball = crate::Obstacle::sphere(Vec3::ZERO, 0.02);
+            let cube = crate::Obstacle::cuboid(Vec3::ZERO, Vec3::splat(0.1));
+            let ((few, small), (many, large)) = (holding(ball), holding(cube));
+            assert!(few < many, "{link}: the two objects are covered by as many spheres");
+            assert!(small == large, "{link}: the larger box changes the kernels' code");
+        }
+    }
+
+    fn ur5e() -> Robot {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/assets/ur5e/ur_description/urdf/ur5e.urdf"
         );
-        let robot = Robot::load(path, &crate::RobotOptions::default()).expect("the UR5e loads");
-        let holding = |shape: crate::Obstacle| {
-            let held = robot
-                .attach(&crate::AttachedObject {
-                    name: "box".into(),
-                    link: "tool0".into(),
-                    shapes: vec![shape],
-                    touch_links: vec![],
-                    spheres: crate::SphereOptions::default(),
-                    inertial: None,
-                })
-                .expect("the box attaches");
-            let spheres = held.sphere_ranges.last().expect("the box's link")[1];
-            (spheres, robot_wgsl(&held))
+        Robot::load(path, &crate::RobotOptions::default()).expect("the UR5e loads")
+    }
+
+    /// Two UR5e arms 80 cm apart: more link pairs than are written out one by one, so their
+    /// kernels loop over the pairs and read stored frames.
+    fn two_ur5es() -> Robot {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/ur5e/ur_description/urdf/ur5e.urdf"
+        );
+        let arm = |prefix: &str, y: f32| crate::Part {
+            path: path.into(),
+            prefix: prefix.into(),
+            base: crate::Pose::new(Vec3::new(0.0, y, 0.0), Quat::IDENTITY),
         };
-        let ball = crate::Obstacle::sphere(Vec3::ZERO, 0.02);
-        let cube = crate::Obstacle::cuboid(Vec3::ZERO, Vec3::splat(0.1));
-        let ((few, small), (many, large)) = (holding(ball), holding(cube));
-        assert!(few < many, "the two objects are covered by as many spheres");
-        assert!(small == large, "the larger box changes the kernels' code");
+        let options = crate::RobotOptions::default();
+        let two = Robot::assemble(&[arm("left_", 0.4), arm("right_", -0.4)], &options)
+            .expect("two UR5e arms assemble");
+        assert!(two.self_link_pairs.len() > UNROLLED_LINK_PAIRS);
+        two
     }
 
     /// Loops of a known count are written out, their variable numbered where it stands alone;
@@ -3975,25 +3993,12 @@ fn f() {
     /// far below where the counter would wrap.
     #[test]
     fn kernel_loops_are_counted() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/assets/ur5e/ur_description/urdf/ur5e.urdf"
-        );
-        let options = crate::RobotOptions::default();
-        let one = Robot::load(path, &options).expect("the UR5e loads");
-        // Two arms have more link pairs than are written out one by one, so their kernel loops
-        // over the pairs.
-        let arm = |prefix: &str, y: f32| crate::Part {
-            path: path.into(),
-            prefix: prefix.into(),
-            base: crate::Pose::new(Vec3::new(0.0, y, 0.0), Quat::IDENTITY),
-        };
-        let two = Robot::assemble(&[arm("left_", 0.4), arm("right_", -0.4)], &options)
-            .expect("two UR5e arms assemble");
-        assert!(two.self_link_pairs.len() > UNROLLED_LINK_PAIRS);
+        let one = ur5e();
+        let two = two_ur5es();
         let sources = [
             robot_wgsl(&one),
             robot_wgsl(&two),
+            robot_wgsl_with(&two, /* wg_frames */ true),
             include_str!("kernels.wgsl").to_owned(),
             include_str!("grid.wgsl").to_owned(),
         ];
@@ -4372,13 +4377,9 @@ fn f() {
                 "var<workgroup> reduced: vec4<f32>;",
             ]
         );
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/assets/ur5e/ur_description/urdf/ur5e.urdf"
-        );
-        let robot = Robot::load(path, &crate::RobotOptions::default()).expect("the UR5e loads");
-        let generated = robot_wgsl(&robot);
-        let elsewhere = [generated.as_str(), include_str!("grid.wgsl")];
+        let two = two_ur5es();
+        let generated = [robot_wgsl(&ur5e()), robot_wgsl(&two)];
+        let elsewhere = [&generated[0], &generated[1], include_str!("grid.wgsl")];
         assert!(elsewhere.iter().all(|w| !w.contains("var<workgroup>")));
         // WebGPU's baseline of 16 KiB holds 60 joints a round: a robot of 61 takes two.
         let baseline = wgpu::Limits::defaults().max_compute_workgroup_storage_size;
@@ -4386,6 +4387,25 @@ fn f() {
             (staged_joints(60, baseline), staged_joints(61, baseline)),
             (60, 60)
         );
+        // Stored frames add one declaration, which `use_wg_frames` counts with `grads` (a float a
+        // thread and joint) and `partial` (a vector a thread): the frames are kept there exactly
+        // when all three fit.
+        let stored = robot_wgsl_with(&two, /* wg_frames */ true);
+        let declared: Vec<&str> = stored
+            .lines()
+            .filter(|l| l.starts_with("var<workgroup>"))
+            .collect();
+        let floats: Option<usize> = match declared[..] {
+            [one] => one
+                .strip_prefix("var<workgroup> wg_frames: array<f32, ")
+                .and_then(|rest| rest.strip_suffix("u>;"))
+                .and_then(|count| count.parse().ok()),
+            _ => None,
+        };
+        let floats = floats.unwrap_or_else(|| panic!("declared: {declared:?}"));
+        let staged = two.dof();
+        let room = (floats * 4 + WORKGROUP as usize * (staged * 4 + 16)) as u32;
+        assert!(use_wg_frames(&two, staged, room) && !use_wg_frames(&two, staged, room - 1));
     }
 
     #[test]
