@@ -84,6 +84,8 @@ class Oracle:
         self.robot = robot or description.load()
         self.device = bp.Device.gpu(self.robot) if device == "gpu" else bp.Device.cpu(self.robot)
         self.device.warmup()
+        if device == "gpu":
+            self.warm_holding()
         self.model = mujoco.MjModel.from_xml_path(str(scene))
         self.data = mujoco.MjData(self.model)
         self.dt = self.model.opt.timestep
@@ -114,6 +116,23 @@ class Oracle:
             self.robot.gripper(k, bp.GripperCalibration(hand.gap, 0.0, {}))
             for k, hand in enumerate(description.hands)
         ]
+
+    def warm_holding(self) -> None:
+        """Builds the GPU kernels for holding something in each hand, and in every hand at once.
+
+        As the lifecycle in `AGENTS.md` says: otherwise the first call that holds builds them
+        inside its planning time.
+        """
+        box = bp.Obstacle.cuboid((0.0, 0.0, 0.0), (0.02, 0.02, 0.02))
+        grasp = bp.Pose((0.0, 0.0, 0.0))
+        hands = range(len(self.description.hands))
+        holds = [bp.Held(hand, box, grasp) for hand in hands]
+        if len(hands) > 1:
+            others = [bp.Grip(hand, grasp) for hand in hands if hand != 0]
+            holds.append(bp.Held(0, box, grasp, also=others))
+        for held in holds:
+            holding = self.robot.attach(held.attachment(self.robot))
+            self.device.with_robot(holding).warmup()
 
     # The simulator.
 

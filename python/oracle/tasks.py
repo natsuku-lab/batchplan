@@ -68,9 +68,13 @@ def yaw(angle: float) -> tuple[float, float, float, float]:
 
 
 def angle_between(a: bp.Pose, b: bp.Pose) -> float:
-    """The angle of the rotation from one pose's rotation to the other's."""
-    dot = abs(float(np.dot(a.rotation, b.rotation)))
-    return 2.0 * math.acos(min(1.0, dot))
+    """The angle of the rotation from one pose's rotation to the other's.
+
+    From the relative rotation's vector part, which keeps small angles that an arccosine of the
+    quaternions' dot product loses to single precision.
+    """
+    x, y, z, w = (float(c) for c in a.inverse().mul_pose(b).rotation)
+    return 2.0 * math.atan2(math.sqrt(x * x + y * y + z * z), abs(w))
 
 
 def axis(pose: bp.Pose, k: int = 2) -> np.ndarray:
@@ -544,9 +548,11 @@ TASKS = {
 }
 
 
-def run(o: Oracle, key: str, seed: int, device: str) -> Result:
-    """Runs one task on one seed, catching what ends it early."""
-    name, _, task = TASKS[key]
+def run(o: Oracle, name: str, task, seed: int, device: str) -> Result:
+    """Runs one task on one seed, catching what ends it early, and measures it.
+
+    The task is a function of the oracle, a random generator and the result it fills in.
+    """
     result = Result(task=name, seed=seed, device=device)
     begin = time.perf_counter()
     try:

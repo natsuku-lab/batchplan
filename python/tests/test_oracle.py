@@ -15,7 +15,7 @@ from oracle.tasks import TASKS, run
 
 @pytest.mark.parametrize("key", ["a", "b"])
 def test_the_oracle_runs_a_task(key):
-    oracle = Oracle(TASKS[key][1], duo.DUO, "cpu")
-    result = run(oracle, key, 0, "cpu")
+    name, scene, task = TASKS[key]
+    result = run(Oracle(scene, duo.DUO, "cpu"), name, task, 0, "cpu")
     assert result.success, result
     assert result.steps > 0 and result.planning_ms > 0.0, "it planned and ran in the simulator"

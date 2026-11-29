@@ -14,6 +14,7 @@ import sys
 from dataclasses import asdict
 
 from oracle import duo
+from oracle.description import Description
 from oracle.oracle import Oracle
 from oracle.tasks import TASKS, Result, run
 
@@ -65,42 +66,51 @@ def summary(results: list[Result]) -> str:
     return "\n".join(rows)
 
 
-def main() -> int:
-    """Runs the tasks asked for; non-zero when any run fails."""
+def main(
+    tasks: dict, description: Description, expected: dict[str, str], alias: dict | None = None
+) -> int:
+    """Runs the tasks asked for; non-zero when any run fails.
+
+    `tasks` maps a key to a task's name, its scene and its function, as `oracle.tasks.TASKS`
+    does; `expected` a key to the finding its task fails by; `alias` a key to another task's key
+    and its seeds, as `j` is `b` over 20.
+    """
+    alias = alias or {}
     parser = argparse.ArgumentParser(description="Runs the oracle's tasks in MuJoCo.")
-    names = {name: key for key, (name, _, _) in TASKS.items()}
+    names = {name: key for key, (name, _, _) in tasks.items()}
     parser.add_argument("--task", nargs="*", default=None, help="letters or names; all if none")
     parser.add_argument("--seed", type=int, default=0, help="the first seed")
-    parser.add_argument("--seeds", type=int, default=None, help="seeds per task (1; j: 20)")
+    parser.add_argument("--seeds", type=int, default=None, help="seeds per task (1)")
     parser.add_argument("--device", choices=("cpu", "gpu", "both"), default="cpu")
     parser.add_argument("--json", default=None, help="write the results here")
     args = parser.parse_args()
 
-    asked = args.task or list(TASKS)
+    asked = args.task or list(tasks)
     plan = []
     for given in asked:
         key = names.get(given, given)
-        if key == "j":
-            plan.append(("b", args.seeds or 20))
-        elif key in TASKS:
+        if key in alias:
+            plan.append((alias[key][0], args.seeds or alias[key][1]))
+        elif key in tasks:
             plan.append((key, args.seeds or 1))
         else:
             parser.error(
-                f"no task {given!r}: {', '.join(f'{k} ({n})' for k, (n, _, _) in TASKS.items())}"
+                f"no task {given!r}: {', '.join(f'{k} ({n})' for k, (n, _, _) in tasks.items())}"
             )
     devices = ("cpu", "gpu") if args.device == "both" else (args.device,)
 
-    robot = duo.DUO.load()
+    robot = description.load()
     results: list[Result] = []
     for device in devices:
         oracles: dict = {}
         for key, seeds in plan:
-            scene = TASKS[key][1]
+            scene = tasks[key][1]
             if scene not in oracles:
-                oracles[scene] = Oracle(scene, duo.DUO, device, robot)
+                oracles[scene] = Oracle(scene, description, device, robot)
             for seed in range(args.seed, args.seed + seeds):
-                result = run(oracles[scene], key, seed, device)
-                result.expected = EXPECTED.get(key)
+                name, _, task = tasks[key]
+                result = run(oracles[scene], name, task, seed, device)
+                result.expected = expected.get(key)
                 results.append(result)
                 print(line(result), flush=True)
     print()
@@ -112,4 +122,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(TASKS, duo.DUO, EXPECTED, {"j": ("b", 20)}))
