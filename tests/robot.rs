@@ -805,10 +805,7 @@ fn fitted_spheres_contain_the_link_surfaces() {
         let robot = load(path);
         let model = robot.collision_model();
         let total: usize = model.spheres.values().map(Vec::len).sum();
-        assert!(
-            total <= SphereOptions::default().budget,
-            "{path}: {total} spheres"
-        );
+        assert!(total <= 64, "{path}: {total} spheres for a single arm");
         let mut rng = Rng::new(99);
         let mut worst = 0.0f32;
         for (link, triangles) in link_triangles(path, &root) {
@@ -1525,7 +1522,7 @@ fn robots_past_the_old_kernel_limits_work_on_every_device() {
     std::fs::write(dir.join("snake.urdf"), snake_urdf(40)).unwrap();
     let options = RobotOptions {
         spheres: SphereOptions {
-            budget: 200,
+            budget: Some(200),
             ..Default::default()
         },
         ..Default::default()
@@ -1973,7 +1970,7 @@ fn fitted_spheres_keep_each_links_tolerance_and_reach_less_as_the_budget_grows()
     let fit = |budget: usize, jaw: f32| {
         let options = RobotOptions {
             spheres: SphereOptions {
-                budget,
+                budget: Some(budget),
                 ..Default::default()
             },
             sphere_tolerances: jaws.iter().map(|l| (l.to_string(), jaw)).collect(),
@@ -2023,7 +2020,7 @@ fn fitted_spheres_keep_each_links_tolerance_and_reach_less_as_the_budget_grows()
     std::fs::write(dir.join("fin.urdf"), urdf).unwrap();
     let options = RobotOptions {
         spheres: SphereOptions {
-            budget: 256,
+            budget: Some(256),
             ..Default::default()
         },
         ..Default::default()
@@ -2042,7 +2039,7 @@ fn fitted_spheres_keep_each_links_tolerance_and_reach_less_as_the_budget_grows()
     std::fs::write(dir.join("stand.urdf"), STAND).unwrap();
     let options = RobotOptions {
         spheres: SphereOptions {
-            budget: 1024,
+            budget: Some(1024),
             tolerance: 0.02,
             rng_seed: 13,
             ..Default::default()
@@ -2104,7 +2101,7 @@ fn spheres_reach_at_most_twice_their_scaled_tolerance() {
     for budget in [256, 1024] {
         let options = RobotOptions {
             spheres: SphereOptions {
-                budget,
+                budget: Some(budget),
                 ..Default::default()
             },
             ..Default::default()
@@ -2143,7 +2140,7 @@ fn a_budget_past_the_tolerances_holds_spheres_tighter() {
     let fit = |budget: usize, named: &[(&str, f32)]| {
         let options = RobotOptions {
             spheres: SphereOptions {
-                budget,
+                budget: Some(budget),
                 tolerance: 0.02,
                 ..Default::default()
             },
@@ -2209,7 +2206,7 @@ fn links_given_a_tighter_tolerance_get_spheres_that_reach_less_far() {
     let fit = |tolerances: &[(&str, f32)]| {
         let options = RobotOptions {
             spheres: SphereOptions {
-                budget: 512,
+                budget: Some(512),
                 ..Default::default()
             },
             sphere_tolerances: tolerances
@@ -2263,7 +2260,7 @@ fn links_given_a_tighter_tolerance_get_spheres_that_reach_less_far() {
 fn jaws_held(budget: usize, jaw: f32) -> Result<Vec<batchplan::LinkQualification>, String> {
     let options = RobotOptions {
         spheres: SphereOptions {
-            budget,
+            budget: Some(budget),
             ..Default::default()
         },
         sphere_tolerances: ["gripper_link", "moving_jaw_so101_v1_link"]
@@ -2412,7 +2409,7 @@ fn spheres_held_to_an_overhang_reach_no_farther_and_the_gap_says_what_they_leave
     let fit = |max_overhang: Option<f32>| {
         let options = RobotOptions {
             spheres: SphereOptions {
-                budget: 48,
+                budget: Some(48),
                 max_overhang,
                 ..Default::default()
             },
@@ -2484,7 +2481,7 @@ fn spheres_held_to_an_overhang_reach_no_farther_and_the_gap_says_what_they_leave
     let limit = 0.002;
     let options = RobotOptions {
         spheres: SphereOptions {
-            budget: 256,
+            budget: Some(256),
             max_overhang: Some(limit),
             ..Default::default()
         },
@@ -2980,7 +2977,7 @@ fn a_limit_on_overhang_holds_supplied_models_and_names_what_it_refuses() {
             ..Default::default()
         },
         SphereOptions {
-            budget: 0,
+            budget: Some(0),
             ..Default::default()
         },
     ];

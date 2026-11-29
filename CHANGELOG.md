@@ -109,6 +109,23 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Changed
 
+- **Breaking:** `SphereOptions::budget` is an `Option<usize>`. `None`, the default, derives the
+  budget from the robot: six spheres for each link a joint moves that has collision geometry, and
+  at least 64 for each hand (64 for a robot of none). A robot with one hand and at most ten such
+  links keeps 64 and fits the same spheres as before, byte for byte (the Panda, both UR5e
+  descriptions, the SO-101, the 2F-85). Every other robot fitted at the default gets more spheres,
+  fits tighter and checks slower: two arms get at least 128 (two UR5e arms reach 31 mm past their
+  meshes where 42, and CPU `evaluate` of 100,000 configurations takes 16.0 ms where 7.5), and so
+  does an arm carrying a hand of several links (the UR5e URDF with the 2F-85: 15 links, 90
+  spheres, 17.4 ms where 12.1; a Panda arm with the 2F-85 would get 96). `evaluate` and IK take
+  1.1 to 2.7 times as long on the CPU and the GPU, and plans change both ways: the two UR5e arms
+  solve 16 of 16 problems where 8, two Pandas 10 where 16 (`examples/sphere_budget.rs`,
+  [benchmarks](docs/benchmarks.md#fitting-collision-spheres)). `Some(64)` gives the old default.
+  `Qualification::budget` (a `SphereBudget`) reports what the robot got and whether it was
+  derived, and the load errors name it and say whether it was. For an object a robot holds, the
+  budget still caps nothing and only chooses its direct cover; `None` there is 64, as before.
+  Python: `SphereOptions(budget=None)` by default, an int as before, `Qualification.budget`,
+  `SphereBudget`.
 - **Breaking:** `Robot::qualify` takes `&QualifyOptions` (`QualifyOptions::default()` for what it
   measured before).
 - **Breaking:** `Held` and `Pick` gain `parts`: a literal that lists every field sets

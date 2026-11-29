@@ -105,7 +105,7 @@ fn a_held_bar_is_passed_to_the_other_arm_each_hand_holding_the_other_still() {
         let (worlds, start, held) = picked(&device, half);
         // Held with spheres of the caller's choosing, which the taker's hold keeps.
         let spheres = SphereOptions {
-            budget: 48,
+            budget: Some(48),
             ..Default::default()
         };
         let held = Held { spheres, ..held };
@@ -438,7 +438,7 @@ fn transits_clear_the_held_bar_between_the_states_checked() {
     let device = Device::cpu(&robot).unwrap();
     let (worlds, start, held) = picked(&device, Vec3::new(0.1, 0.02, 0.02));
     let spheres = SphereOptions {
-        budget: 48,
+        budget: Some(48),
         tolerance: 0.008,
         ..Default::default()
     };

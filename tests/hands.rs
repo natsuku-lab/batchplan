@@ -8,7 +8,7 @@ use batchplan::datagen::{self, DemoOptions};
 use batchplan::rng::Rng;
 use batchplan::{
     CollisionWeights, Device, Error, IkOptions, IkProblem, Obstacle, Part, PlanOptions,
-    PlanProblem, Pose, Robot, RobotOptions, Trajectory, World, Worlds,
+    PlanProblem, Pose, Robot, RobotOptions, SphereOptions, Trajectory, World, Worlds,
 };
 use glam::{Quat, Vec3};
 
@@ -16,6 +16,11 @@ const UR5E: &str = "ur5e/ur_description/urdf/ur5e.urdf";
 
 /// Two UR5e arms a metre apart, facing the same way.
 fn two_arms() -> Robot {
+    two_arms_within(None)
+}
+
+/// [`two_arms`] with their spheres fitted within `budget`.
+fn two_arms_within(budget: Option<usize>) -> Robot {
     let part = |prefix: &str, y: f32| Part {
         path: common::asset(UR5E).into(),
         prefix: prefix.into(),
@@ -23,6 +28,10 @@ fn two_arms() -> Robot {
     };
     let options = RobotOptions {
         ee_links: vec!["left_tool0".into(), "right_tool0".into()],
+        spheres: SphereOptions {
+            budget,
+            ..Default::default()
+        },
         ..Default::default()
     };
     Robot::assemble(&[part("left_", 0.5), part("right_", -0.5)], &options).unwrap()
@@ -81,6 +90,14 @@ fn two_arms_assemble_into_one_robot() {
         );
     }
     assert_eq!(robot.parts().len(), 2);
+    // The default budget is derived from the robot: a single arm keeps 64, and each of two arms
+    // keeps at least that, though their twelve links a joint moves would take six each.
+    let budget = |robot: &Robot| {
+        let budget = robot.qualify(&Default::default()).unwrap().budget;
+        budget.map(|b| (b.spheres, b.derived))
+    };
+    assert_eq!(budget(&single), Some((64, true)));
+    assert_eq!(budget(&robot), Some((128, true)));
 }
 
 /// IK reaches both hands' targets at once, of two arms and of hands that share joints, which it
@@ -422,7 +439,11 @@ fn over_the_wall(robot: &Robot, cpu: &Device) -> (World, Vec<PlanProblem>) {
 /// optimized) and every timed sample keeps the right arm where it starts.
 #[test]
 fn plans_hold_an_arm_still() {
-    let robot = two_arms();
+    // At the derived 128 spheres the left arm's `base_link_inertia` and `upper_arm_link` no longer
+    // overlap at rest and are checked (their meshes meet up to 8.5 mm deep), and hands low across
+    // the wall become rare: drawing the problems took 256 s and 2 optimized seeds were valid. The
+    // budget this test was written at keeps it about holding an arm.
+    let robot = two_arms_within(Some(64));
     let cpu = Device::cpu(&robot).unwrap();
     let n = robot.dof();
     let (wall, problems) = over_the_wall(&robot, &cpu);

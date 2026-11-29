@@ -54,7 +54,7 @@ pub fn two_rebots(dir: &Path) -> Result<Robot> {
         Err(_) => {
             let fit = RobotOptions {
                 spheres: SphereOptions {
-                    budget: 128,
+                    budget: Some(128),
                     voxel_size: 0.005,
                     ..Default::default()
                 },

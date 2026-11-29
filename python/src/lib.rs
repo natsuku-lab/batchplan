@@ -50,6 +50,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<robot::Robot>()?;
     m.add_class::<robot::HandReach>()?;
     m.add_class::<robot::Qualification>()?;
+    m.add_class::<robot::SphereBudget>()?;
     m.add_class::<robot::LinkQualification>()?;
     m.add_class::<robot::IgnoredPair>()?;
     m.add_class::<robot::IgnoreReason>()?;

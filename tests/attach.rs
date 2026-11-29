@@ -23,7 +23,7 @@ fn held_box(touch_links: &[&str]) -> AttachedObject {
         )],
         touch_links: touch_links.iter().map(|s| s.to_string()).collect(),
         spheres: SphereOptions {
-            budget: 12,
+            budget: Some(12),
             ..Default::default()
         },
         inertial: None,
@@ -299,12 +299,12 @@ fn a_held_objects_spheres_hold_all_of_it() {
 
     let robot = common::panda().unwrap();
     let options = |budget: usize, tolerance: f32| SphereOptions {
-        budget,
+        budget: Some(budget),
         tolerance,
         ..Default::default()
     };
     let limited = |budget: usize, limit: f32| SphereOptions {
-        budget,
+        budget: Some(budget),
         max_overhang: Some(limit),
         ..Default::default()
     };
@@ -857,7 +857,7 @@ fn held_cuboids_cover_every_thickness_regime_and_boundary() {
                 .attach(&AttachedObject {
                     shapes: vec![shape.clone()],
                     spheres: SphereOptions {
-                        budget: 1,
+                        budget: Some(1),
                         tolerance,
                         ..Default::default()
                     },

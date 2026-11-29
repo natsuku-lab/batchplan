@@ -17,7 +17,7 @@ use crate::description::{
 use crate::dynamics::{self, Dynamics, Inertial, TorqueOptions};
 use crate::error::{self, Error, ensure_input, input};
 use crate::gripper::{Gripper, GripperCalibration};
-use crate::spheres::{self, LinkQualification, Qualification, SphereOptions};
+use crate::spheres::{self, LinkQualification, Qualification, SphereBudget, SphereOptions};
 use crate::timing::JointState;
 use crate::types::Pose;
 use crate::world::{self, Obstacle};
@@ -486,6 +486,9 @@ pub struct Robot {
     /// Per link with geometry, the tolerance its spheres were fitted to as it loaded: none where
     /// the options gave the collision model.
     fitted_tolerances: HashMap<String, f32>,
+    /// The budget those spheres were fitted within: none where the options gave the collision
+    /// model.
+    fitted_budget: Option<SphereBudget>,
     /// Why the collision model ignores each pair it does, by the pair's sorted names, where this
     /// robot's loading knows: the fit's rules, an SRDF, the description, an attached object. The
     /// pairs a given model lists for no reason known here are its own
@@ -814,10 +817,23 @@ impl Robot {
             .map(|link| link.shapes.iter().map(|s| s.mesh()).collect())
             .collect::<Result<_>>()?;
         let with_geometry = meshes.iter().filter(|m| !m.is_empty()).count();
+        let moving = (self.links.iter().zip(&meshes))
+            .filter(|(link, meshes)| !link.chain.is_empty() && !meshes.is_empty())
+            .count();
+        let budget = o.budget_for(moving, self.ee_links.len());
+        let budget_named = if budget.derived {
+            format!(
+                "the budget of {} spheres derived from the robot's {moving} links a joint moves \
+                 with geometry and its {} hands (SphereOptions::budget None)",
+                budget.spheres,
+                self.ee_links.len()
+            )
+        } else {
+            format!("the budget of {} spheres", budget.spheres)
+        };
         ensure!(
-            o.budget >= with_geometry,
-            "a budget of {} spheres cannot cover {with_geometry} links with geometry",
-            o.budget
+            budget.spheres >= with_geometry,
+            "{budget_named} cannot cover {with_geometry} links with geometry"
         );
         let kept: Vec<Option<f32>> = (self.links.iter())
             .map(|link| tolerances.get(&link.name).copied())
@@ -834,7 +850,12 @@ impl Robot {
             }
         }
         let fitted = spheres::fit(
-            &meshes, &kept, o, /* parallel */ true, /* surface */ None,
+            &meshes,
+            &kept,
+            budget.spheres,
+            o,
+            /* parallel */ true,
+            /* surface */ None,
         )
         .map_err(|short| {
             let named: usize = short.taken.iter().sum();
@@ -860,10 +881,9 @@ impl Robot {
                 )
             };
             anyhow!(
-                "the links sphere_tolerances names do not fit the budget of {} spheres:\n- they \
-                 take {named} spheres at their tolerances, the most {}{lines}\n- or loosen a \
-                 named tolerance, or name fewer links",
-                o.budget,
+                "the links sphere_tolerances names do not fit {budget_named}:\n- they take \
+                 {named} spheres at their tolerances, the most {}{lines}\n- or loosen a named \
+                 tolerance, or name fewer links",
                 most.join(", ")
             )
         })?;
@@ -906,6 +926,7 @@ impl Robot {
                 (link.name.clone(), tolerance)
             })
             .collect();
+        self.fitted_budget = Some(budget);
         let mut model = CollisionModel {
             source: Some(source),
             ..Default::default()
@@ -1656,6 +1677,7 @@ impl Robot {
                 .collect(),
             massless: massless.map(|(link, _)| link.name.clone()).collect(),
             ignored: self.ignored_pairs(o, meshes_of)?,
+            budget: self.fitted_budget,
         })
     }
 
@@ -2693,6 +2715,7 @@ fn kinematics(desc: &RobotDescription, o: &RobotOptions) -> Result<Robot> {
         collision_model: CollisionModel::default(),
         sphere_options: o.spheres,
         fitted_tolerances: HashMap::new(),
+        fitted_budget: None,
         ignore_reasons: BTreeMap::new(),
         attached: vec![],
         locked,
@@ -2726,6 +2749,10 @@ pub(crate) fn placed_spheres(spheres: &[[f32; 4]], pose: Pose) -> Vec<[f32; 4]> 
     spheres.iter().map(place).collect()
 }
 
+/// The budget that chooses an object's direct cover where its options give none
+/// ([`SphereOptions::budget`]): the 64 it has always had, which the robot's rule does not change.
+const OBJECT_BUDGET: usize = 64;
+
 /// [`object_spheres`] for `shapes` as they are placed: spheres that hold all of them and reach no
 /// farther past them than the tolerance, however many that takes. Covered directly where the
 /// budget has a cover within it, which holds them by construction, or by their surfaces' tiles
@@ -2741,15 +2768,13 @@ pub(crate) fn placed_spheres(spheres: &[[f32; 4]], pose: Pose) -> Vec<[f32; 4]> 
 /// global pool. (A one-thread pool on the calling thread would leave it registered with rayon for
 /// good, and every parallel loop it started afterwards would run on that one thread.)
 fn covered(shapes: &[Obstacle], o: &SphereOptions) -> error::Result<Vec<[f32; 4]>> {
+    let budget = o.budget.unwrap_or(OBJECT_BUDGET);
     // A direct cover within the budget of no more spheres than the tiles, else the tiles.
     let tiles = spheres::cover_tiles(shapes, o);
-    let direct = SphereOptions {
-        budget: tiles
-            .as_ref()
-            .map_or(o.budget, |tiles| o.budget.min(tiles.len())),
-        ..*o
-    };
-    if let Some(covered) = spheres::cover_primitives(shapes, &direct) {
+    let direct = tiles
+        .as_ref()
+        .map_or(budget, |tiles| budget.min(tiles.len()));
+    if let Some(covered) = spheres::cover_primitives(shapes, direct, o) {
         return Ok(covered);
     }
     if let Some(tiles) = tiles {
@@ -2770,20 +2795,22 @@ fn covered(shapes: &[Obstacle], o: &SphereOptions) -> error::Result<Vec<[f32; 4]
     let links = [meshes];
     let parallel = rayon::current_thread_index().is_some();
     let unbounded = SphereOptions {
-        budget: usize::MAX,
         tolerance: o.tolerance - spare,
         ..*o
     };
-    let fitted = spheres::fit(&links, &[None], &unbounded, parallel, Some(&surface))
-        .expect("a surface's cover has no budget to fall short of");
+    let fitted = spheres::fit(
+        &links,
+        &[None],
+        usize::MAX,
+        &unbounded,
+        parallel,
+        Some(&surface),
+    )
+    .expect("a surface's cover has no budget to fall short of");
     let spared = |[x, y, z, radius]: [f32; 4]| [x, y, z, radius + spare];
     let fitted: Vec<[f32; 4]> = fitted.spheres.into_iter().flatten().map(spared).collect();
     // A direct cover within the tolerance of no more spheres than the fit's, as a disc's one layer.
-    let direct = SphereOptions {
-        budget: fitted.len(),
-        ..*o
-    };
-    Ok(spheres::cover_primitives(shapes, &direct).unwrap_or(fitted))
+    Ok(spheres::cover_primitives(shapes, fitted.len(), o).unwrap_or(fitted))
 }
 
 /// An attached object's shape, placed in its link's frame.

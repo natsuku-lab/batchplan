@@ -44,12 +44,20 @@ value_class! {
 value_class! {
     /// How spheres are fitted to a robot's links.
     SphereOptions(batchplan::SphereOptions) {
-        /// Spheres for the whole robot, at most. It caps the robot's own spheres only: an object
-        /// it holds (`AttachedObject.spheres`, `Held.spheres`) takes as many as its tolerance does.
-        /// The links `RobotOptions.sphere_tolerances` names take what their tolerances need first,
-        /// and the rest share what is left; a budget too small for them is a `LoadError` with the
-        /// budget that fits the robot as asked.
-        budget: usize,
+        /// For a robot's links, spheres for the whole robot, at most. `None`, the default, derives
+        /// it from the robot: six spheres for each link a joint moves that has collision geometry,
+        /// and at least 64 for each hand (`RobotOptions.ee_links`; 64 for a robot of none), so a
+        /// robot with one hand and at most ten such links gets 64, an arm with a hand of several
+        /// links six for each (90 for the UR5e with the 2F-85), and two arms at least 128
+        /// (`Qualification.budget` reports what it got). More spheres fit tighter and take longer
+        /// to check. The links `RobotOptions.sphere_tolerances` names take what their tolerances
+        /// need first, and the rest share what is left; a budget too small for them is a
+        /// `LoadError` with the budget that fits the robot as asked. For an object a robot holds
+        /// (`AttachedObject.spheres`, `Held.spheres`) it caps nothing: the object takes as many
+        /// spheres as its tolerance does, and the budget only chooses whether its boxes, spheres,
+        /// capsules and thin cylinders are covered directly (no more spheres than this) or by
+        /// tiles of their surfaces or a fit. `None` there is 64.
+        budget: Option<usize>,
         /// How far spheres may reach beyond the geometry (meters) before the fit spends more of
         /// the budget: every link's but those `RobotOptions.sphere_tolerances` names. When the
         /// budget cannot reach it, the fit uses the smallest overhang it can, the same for every
@@ -572,13 +580,53 @@ impl Qualification {
         PyTuple::new(py, pairs)
     }
 
+    /// The budget the spheres were fitted within as the robot loaded, a `SphereBudget` that says
+    /// whether it was given or derived from the robot (`SphereOptions.budget`); what it left each
+    /// link is its `tolerance`. `None` where the options gave the collision model.
+    #[getter]
+    fn budget(&self) -> Option<SphereBudget> {
+        self.0.budget.map(SphereBudget)
+    }
+
     fn __repr__(&self) -> String {
+        let budget = self
+            .0
+            .budget
+            .map_or_else(|| "None".to_string(), |b| SphereBudget(b).__repr__());
         format!(
-            "Qualification({} links, tips={:?}, finger_directions={:?})",
+            "Qualification({} links, tips={:?}, finger_directions={:?}, budget={budget})",
             self.0.links.len(),
             self.0.tips,
             self.0.finger_directions
         )
+    }
+}
+
+/// The budget a robot's spheres were fitted within (`Qualification.budget`).
+#[pyclass(module = "batchplan", frozen)]
+pub(crate) struct SphereBudget(batchplan::SphereBudget);
+
+#[pymethods]
+impl SphereBudget {
+    /// Spheres for the whole robot, at most.
+    #[getter]
+    fn spheres(&self) -> usize {
+        self.0.spheres
+    }
+
+    /// Whether it was derived from the robot, where `SphereOptions.budget` is `None`, rather than
+    /// given.
+    #[getter]
+    fn derived(&self) -> bool {
+        self.0.derived
+    }
+
+    fn __repr__(&self) -> String {
+        let batchplan::SphereBudget {
+            spheres, derived, ..
+        } = self.0;
+        let derived = if derived { "True" } else { "False" };
+        format!("SphereBudget(spheres={spheres}, derived={derived})")
     }
 }
 
