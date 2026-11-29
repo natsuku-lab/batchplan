@@ -2503,8 +2503,10 @@ impl GpuBackend {
             return Ok(());
         }
         let checks = self.checks_in(worlds);
+        let has_spheres = !self.robot.spheres.is_empty();
+        let pushes = o.pushes() && has_spheres;
         // Lanes split the collision checks, which IK makes only to push away from obstacles.
-        let lanes = if o.collision_step > 0.0 {
+        let lanes = if pushes {
             ik_lanes(items, self.robot.spheres.len())
         } else {
             1
@@ -2513,7 +2515,7 @@ impl GpuBackend {
         params.damping = o.damping;
         params.rotation_weight = o.rotation_weight;
         params.max_step = o.max_step;
-        params.collision_step = o.collision_step;
+        params.collision_step = if pushes { o.collision_step } else { 0.0 };
         params.held = u32::from(!held.is_empty());
         params.per_target = seeds as u32;
         params.first_seed = first as u32;
@@ -2581,17 +2583,19 @@ impl GpuBackend {
         } else {
             0
         };
-        // Every float of both that is read is written first.
+        // Every float of both that is read is written first. A robot without spheres runs neither
+        // clearance pass and needs `clear_out` only as `ik_select`'s `aux` buffer when screening.
         let floats = items * 2 + slots;
+        let clear_floats = if has_spheres || slots > 0 { floats } else { 0 };
         let (out, clear_out) = if small {
             (
                 lend(storage_usage, &[], 4 * floats),
-                lend(storage_usage, &[], 4 * floats),
+                lend(storage_usage, &[], 4 * clear_floats),
             )
         } else {
             (
                 storage_zeroed(&self.device, "ik errors", floats),
-                storage_zeroed(&self.device, "clearance", floats),
+                storage_zeroed(&self.device, "clearance", clear_floats),
             )
         };
         let uniform_usage = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
@@ -2661,15 +2665,18 @@ impl GpuBackend {
         };
         if slots == 0 {
             stage(&mut enc, &mut params, lanes, items, o.iterations);
-            clearances(&mut enc, items, 0);
+            if has_spheres {
+                clearances(&mut enc, items, 0);
+            }
         } else {
             // Every seed's screening; then each seed finds its place among its problem's, from
             // the errors and clearances; then those chosen take the other steps. The choice counts
-            // collisions where the steps push away from them (`IkOptions::pushes`): elsewhere the
-            // kernel leaves the clearances unread, which a small call's buffer still has from
-            // the call before, and all are found at the end.
+            // collisions where the steps push away from them (`IkOptions::pushes` on a robot with
+            // spheres): elsewhere the kernel leaves the clearances unread, which a small call's
+            // buffer still has from the call before, and all are found at the end when the robot
+            // has spheres.
             stage(&mut enc, &mut params, lanes, items, o.screening);
-            if o.pushes() {
+            if pushes {
                 clearances(&mut enc, items, 0);
             }
             let chosen = (items * 2) as u32;
@@ -2680,7 +2687,7 @@ impl GpuBackend {
             choice.rotation_weight = o.rotation_weight;
             choice.position_tolerance = o.position_tolerance;
             choice.rotation_tolerance = o.rotation_tolerance;
-            choice.collision_step = f32::from(u8::from(o.pushes()));
+            choice.collision_step = f32::from(u8::from(pushes));
             // The errors and the clearances where the kernel reads and writes, and the
             // configurations where it writes nothing.
             let choice_bg = bind(&choice, &out, &clear_out, &q_buf);
@@ -2690,7 +2697,7 @@ impl GpuBackend {
                 pass.set_bind_group(0, &choice_bg, &[]);
                 dispatch(&mut pass, items);
             }
-            let lanes = if o.pushes() {
+            let lanes = if pushes {
                 ik_lanes(slots, self.robot.spheres.len())
             } else {
                 1
@@ -2704,22 +2711,36 @@ impl GpuBackend {
                 slots,
                 o.iterations - o.screening,
             );
-            if o.pushes() {
-                clearances(&mut enc, slots, chosen);
-            } else {
-                clearances(&mut enc, items, 0);
+            if has_spheres {
+                if pushes {
+                    clearances(&mut enc, slots, chosen);
+                } else {
+                    clearances(&mut enc, items, 0);
+                }
             }
         }
-        let parts = [
-            (&q_buf, q.len()),
-            (&out, items * 2),
-            (&clear_out, items * 2),
-        ];
-        self.read_into(enc, parts, |[solved, errors, clear]: [&[f32]; 3]| {
-            q.copy_from_slice(solved);
-            let items = errors.chunks(2).zip(clear.chunks(2));
-            results.extend(items.map(|(e, c)| [e[0], e[1], c[0], c[1]]));
-        })?;
+        if has_spheres {
+            let parts = [
+                (&q_buf, q.len()),
+                (&out, items * 2),
+                (&clear_out, items * 2),
+            ];
+            self.read_into(enc, parts, |[solved, errors, clear]: [&[f32]; 3]| {
+                q.copy_from_slice(solved);
+                let items = errors.chunks(2).zip(clear.chunks(2));
+                results.extend(items.map(|(e, c)| [e[0], e[1], c[0], c[1]]));
+            })?;
+        } else {
+            let parts = [(&q_buf, q.len()), (&out, items * 2)];
+            self.read_into(enc, parts, |[solved, errors]: [&[f32]; 2]| {
+                q.copy_from_slice(solved);
+                results.extend(
+                    errors
+                        .chunks(2)
+                        .map(|e| [e[0], e[1], world::FAR, world::FAR]),
+                );
+            })?;
+        }
         self.give_back(lent.take());
         Ok(())
     }
