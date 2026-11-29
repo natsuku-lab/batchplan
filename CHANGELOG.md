@@ -23,6 +23,13 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   purpose, as where the collision meshes overstate the links. In Python,
   `qualify(pair_meshes=True)`, `Qualification.ignored`, `IgnoredPair`, `IgnoreReason` and
   `PairMeshes`.
+- `Surface::from_shapes`: known shapes (boxes, spheres, cylinders, capsules and distance grids,
+  so a scene file's meshes and hulls) become the points over their surfaces with the normals out
+  of them, every point of a surface within half the spacing asked of one (`RestOptions::touching`
+  for `rests_on` and `falls_into`, so every cell over a top holds one), a point inside another of
+  the shapes left out. More points than four times the cells `rests_on` reads at most is an input
+  error naming the largest shape. A simulator's or a caller's support or container needs no
+  camera. Python: `Surface.from_shapes`.
 - `World::names`, `World::named` and `World::add_body`: a world keeps what a scene file calls
   each obstacle (`World::load` names each for its body, or a geom of the world body by its own
   name), adds a simulator's body named for it, and finds a task's `support` or a `Touch`'s

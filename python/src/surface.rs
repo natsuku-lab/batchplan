@@ -94,6 +94,24 @@ value_class! {
                 .map(Self)
         }
 
+        /// Points over the surfaces of known `shapes` (`Obstacle`s), each with the unit normal
+        /// out of its shape, every point of a surface within half of `spacing` of one: for
+        /// `rests_on` and `falls_into`, `RestOptions().touching`, the cells they read the support
+        /// in, so every cell over a top holds one. Too many points in all is an `InputError`. A
+        /// point inside another of the shapes is left out, and a distance grid's surface is where
+        /// its distance is zero. Every point is the object's; where it was seen from is not known.
+        #[staticmethod]
+        fn from_shapes(
+            py: Python<'_>,
+            shapes: &Bound<'_, PyAny>,
+            spacing: f32,
+        ) -> PyResult<Self> {
+            let shapes = Vec::<batchplan::Obstacle>::from_py(shapes)?;
+            py.detach(|| batchplan::Surface::from_shapes(&shapes, spacing))
+                .or_raise()
+                .map(Self)
+        }
+
         /// A copy with `other`'s points after this surface's: two views of one scene as one
         /// surface (Rust's `Surface::join`, which adds them in place). Where one of the two says
         /// which of its points are the object's and the other does not, every point of the other

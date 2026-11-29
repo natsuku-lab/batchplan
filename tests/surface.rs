@@ -14,7 +14,8 @@ use batchplan::glam::{Mat3, Quat, Vec2, Vec3};
 use batchplan::rng::Rng;
 use batchplan::{
     DepthImage, Device, Error, Grasp, Gripper, GripperCalibration, HandSphere, Intrinsics,
-    Obstacle, Pose, Robot, Screw, Surface, SurfaceGraspOptions, grasps_on,
+    Obstacle, Pose, RestOptions, RestProblem, Robot, Screw, SdfGrid, SdfOptions, Surface,
+    SurfaceGraspOptions, falls_into, grasps_on,
 };
 
 /// Points 2 mm apart: a fingertip's patch of 5 mm holds a few dozen.
@@ -2864,4 +2865,163 @@ fn insertion_overlap_comes_from_both_fingers() {
             "the fingers reach more than one insertion"
         );
     }
+}
+
+/// Known shapes of every kind become points on their surfaces with the normals out of them, every
+/// point of each surface within half the spacing asked of one, so that every cell that wide over a
+/// box's top holds one however the box is turned, and shapes that overlap give the surface of what
+/// they make together, fine enough that a cube let go over a bin of five boxes falls onto its
+/// floor.
+#[test]
+fn known_shapes_become_their_surface_as_finely_as_asked() {
+    let turned = Quat::from_euler(batchplan::glam::EulerRot::XYZ, 0.3, -0.5, 0.9);
+    let at = |shape: Obstacle| shape.placed(Pose::new(Vec3::new(0.1, -0.2, 0.3), turned));
+    // A box as a mesh: its distance grid's surface.
+    let corners: Vec<Vec3> = (0..8)
+        .map(|c| {
+            Vec3::new(
+                [-1.0, 1.0][c & 1],
+                [-1.0, 1.0][c >> 1 & 1],
+                [-1.0, 1.0][c >> 2],
+            )
+        })
+        .map(|c| c * 0.02)
+        .collect();
+    let triangles = [
+        [0, 2, 1],
+        [1, 2, 3],
+        [4, 5, 6],
+        [5, 7, 6],
+        [0, 1, 4],
+        [1, 5, 4],
+        [2, 6, 3],
+        [3, 6, 7],
+        [0, 4, 2],
+        [2, 4, 6],
+        [1, 3, 5],
+        [3, 7, 5],
+    ];
+    let grids = SdfOptions {
+        voxel: 0.005,
+        padding: 0.01,
+    };
+    let grid = SdfGrid::from_mesh(&corners, &triangles, &grids).unwrap();
+    let shapes = [
+        at(Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.03, 0.02, 0.01))),
+        at(Obstacle::sphere(Vec3::ZERO, 0.025)),
+        at(Obstacle::cylinder(Vec3::ZERO, 0.02, 0.03)),
+        at(Obstacle::capsule(Vec3::ZERO, 0.015, 0.02)),
+        at(Obstacle::from_grid(grid)),
+    ];
+    let mut rng = Rng::new(5);
+    for spacing in [SPACING, 0.007] {
+        for shape in &shapes {
+            let grid = matches!(shape, Obstacle::Sdf { .. });
+            let s = Surface::from_shapes(std::slice::from_ref(shape), spacing).unwrap();
+            // On the surface, each normal out of it.
+            let step = 1e-3;
+            for (p, n) in s.points.iter().zip(&s.normals) {
+                assert!(
+                    shape.distance(*p).value.abs() < 1e-4,
+                    "{shape:?}: {p} off it"
+                );
+                let out = shape.distance(*p + *n * step).value;
+                let tolerance = if grid { step / 2.0 } else { 1e-4 };
+                assert!(
+                    (out - step).abs() < tolerance,
+                    "{shape:?}: {n} at {p} out {out}"
+                );
+            }
+            // Points of the surface, as far from the nearest point as half the spacing at most.
+            let bounds = shape.bounds();
+            let mut checked = 0;
+            while checked < 500 {
+                let low = bounds.lower_corner;
+                let span = bounds.upper_corner - low;
+                let mut q = low + span * Vec3::new(rng.uniform(), rng.uniform(), rng.uniform());
+                for _ in 0..8 {
+                    let d = shape.distance(q);
+                    q -= d.gradient * (d.value / d.gradient.length_squared());
+                }
+                if shape.distance(q).value.abs() > 1e-5 {
+                    continue;
+                }
+                checked += 1;
+                let nearest = (s.points.iter())
+                    .map(|p| p.distance(q))
+                    .fold(f32::INFINITY, f32::min);
+                assert!(
+                    nearest <= spacing / 2.0,
+                    "{shape:?}: {q} lies {nearest} m from the nearest of {} points",
+                    s.points.len()
+                );
+            }
+        }
+    }
+    // Each cell over a box's top, turned about the vertical, holds a point of the top.
+    let spacing = RestOptions::default().touching;
+    for degrees in [10.0f32, 45.0] {
+        let turn = Quat::from_rotation_z(degrees.to_radians());
+        let top = Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.04, 0.03, 0.01));
+        let top = top.placed(Pose::new(Vec3::new(0.0013, -0.0007, 0.0), turn));
+        let s = Surface::from_shapes(std::slice::from_ref(&top), spacing).unwrap();
+        let on_top = |p: Vec2| {
+            (turn.inverse() * (p.extend(0.0) - Vec3::new(0.0013, -0.0007, 0.0)))
+                .truncate()
+                .abs()
+                .cmple(Vec2::new(0.04, 0.03))
+                .all()
+        };
+        let cell = |p: Vec3| (p.truncate() / spacing).floor().as_ivec2();
+        let held: std::collections::HashSet<_> = (s.points.iter().zip(&s.normals))
+            .filter(|(_, n)| n.z > 0.9)
+            .map(|(p, _)| cell(*p))
+            .collect();
+        let (mut cells, mut empty) = (0, 0);
+        for i in -30..30 {
+            for j in -30..30 {
+                let low = Vec2::new(i as f32, j as f32) * spacing;
+                let corners = [Vec2::ZERO, Vec2::X, Vec2::Y, Vec2::ONE].map(|c| low + c * spacing);
+                if corners.into_iter().all(on_top) {
+                    cells += 1;
+                    empty += usize::from(!held.contains(&batchplan::glam::IVec2::new(i, j)));
+                }
+            }
+        }
+        assert!(cells > 500, "{cells} cells over the top");
+        assert_eq!(
+            empty, 0,
+            "{empty} of {cells} cells over a top turned {degrees} degrees"
+        );
+    }
+    // A bin of a floor 1 cm thick and four walls standing on the table through it, 5 cm tall.
+    let wall =
+        |x: f32, y: f32, half: Vec2| Obstacle::cuboid(Vec3::new(x, y, 0.025), half.extend(0.025));
+    let bin = [
+        Obstacle::cuboid(Vec3::new(0.0, 0.0, 0.005), Vec3::new(0.06, 0.06, 0.005)),
+        wall(0.058, 0.0, Vec2::new(0.002, 0.06)),
+        wall(-0.058, 0.0, Vec2::new(0.002, 0.06)),
+        wall(0.0, 0.058, Vec2::new(0.06, 0.002)),
+        wall(0.0, -0.058, Vec2::new(0.06, 0.002)),
+    ];
+    let o = RestOptions::default();
+    let s = Surface::from_shapes(&bin, o.touching).unwrap();
+    for p in &s.points {
+        let deepest = bin
+            .iter()
+            .map(|b| b.distance(*p).value)
+            .fold(f32::INFINITY, f32::min);
+        assert!(deepest > -1e-4, "{p} lies {deepest} m inside the bin");
+    }
+    let cube = Obstacle::cuboid(Vec3::ZERO, Vec3::splat(0.02));
+    let problem = RestProblem::new(cube, 0);
+    let falls = falls_into(&device(), &[problem], &[s], &o)
+        .unwrap()
+        .remove(0);
+    let floor = falls.iter().filter(|f| (f.sunk - 0.04).abs() < o.touching);
+    assert!(
+        floor.count() > 0,
+        "{} falls, none onto the floor",
+        falls.len()
+    );
 }

@@ -351,40 +351,6 @@ def carry_long(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     return placed(o, "long_box", goal, result)
 
 
-def surface_of(o: Oracle, bodies: list[str], spacing: float = 0.004) -> bp.Surface:
-    """Points on the top and sides of the boxes of `bodies`, with their normals.
-
-    As the simulator has them: what cameras over the table would see of them.
-
-    LIBRARY: `falls_into` and `rests_on` take a `Surface`, which only cameras or points make: a
-    simulator's (or a caller's) known shapes have no way into one, so they are sampled here.
-    """
-    points, normals = [], []
-    for name in bodies:
-        body = o.model.body(name).id
-        geoms = [g for g in range(o.model.ngeom) if o.model.geom_bodyid[g] == body]
-        for g in geoms:
-            assert o.model.geom_type[g] == mujoco.mjtGeom.mjGEOM_BOX, "a box"
-            half = o.model.geom_size[g]
-            center = o.data.geom_xpos[g]
-            frame = o.data.geom_xmat[g].reshape(3, 3)
-            for k in range(3):
-                for sign in (-1.0, 1.0):
-                    normal = frame[:, k] * sign
-                    if normal[2] < -0.1:
-                        continue
-                    u, v = (j for j in range(3) if j != k)
-                    us = np.arange(-half[u], half[u] + 1e-9, spacing)
-                    vs = np.arange(-half[v], half[v] + 1e-9, spacing)
-                    for a in us:
-                        for b in vs:
-                            local = np.zeros(3)
-                            local[k], local[u], local[v] = sign * half[k], a, b
-                            points.append(center + frame @ local)
-                            normals.append(normal)
-    return bp.Surface(np.array(points), np.array(normals))
-
-
 def bin_drop(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     """The right hand lets a cube fall into a bin, where `falls_into` finds room by another."""
     cube = on_table(rng, (0.4, 0.5), (-0.12, -0.04), TABLE_TOP + 0.02, math.pi / 4)
@@ -395,7 +361,10 @@ def bin_drop(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     held = o.holds[1][0]
     middle = np.asarray(o.pose("bin").position)
     problem = bp.RestProblem(held.object, 0, near=tuple(middle))
-    falls = o.timed(bp.falls_into, o.device, [problem], [surface_of(o, ["bin", "bin_cube"])])[0]
+    world = o.world(["cube"])
+    shapes = [world.obstacles[k] for name in ("bin", "bin_cube") for k in world.named(name)]
+    surface = bp.Surface.from_shapes(shapes, bp.RestOptions().touching)
+    falls = o.timed(bp.falls_into, o.device, [problem], [surface])[0]
     if not falls:
         raise Refused("falls_into: no fall into the bin")
     # Falls come nearest `near` first, each costing its distance, and one onto the cube already
@@ -404,7 +373,7 @@ def bin_drop(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     result.notes["falls (sunk mm)"] = sorted({round(f.sunk * 1e3) for f in falls})
     deepest = sorted(falls, key=lambda fall: -fall.sunk)[:16]
     releases = [bp.Release.from_(fall).replace(cost=-fall.sunk) for fall in deepest]
-    plan = o.place(1, releases, o.world(["cube"]).named("bin"))
+    plan = o.place(1, releases, world.named("bin"))
     o.hold(1.0)
     at = np.asarray(o.pose("cube").position)
     floor = TABLE_TOP + 0.008 + 0.02

@@ -63,10 +63,10 @@
 //! unnoticed.
 
 use std::collections::{HashMap, HashSet};
-use std::f32::consts::TAU;
+use std::f32::consts::{FRAC_PI_2, PI, SQRT_2, TAU};
 use std::ops::Range;
 
-use glam::{Mat3, Quat, Vec2, Vec3};
+use glam::{Mat3, Quat, UVec3, Vec2, Vec3};
 use parry3d::utils::SymmetricEigen3;
 use rayon::prelude::*;
 
@@ -74,8 +74,9 @@ use crate::device::Device;
 use crate::error::{Result, ensure_input, input};
 use crate::gripper::Gripper;
 use crate::robot::HandSphere;
-use crate::sdf::{DepthImage, RobotMask};
+use crate::sdf::{DepthImage, RobotMask, SdfGrid};
 use crate::types::{Pose, Screw};
+use crate::world::Obstacle;
 
 /// Points on the surfaces seen and the normals out of them, in one frame: what [`grasps_on`]
 /// finds grasps on.
@@ -211,6 +212,69 @@ impl Surface {
             object: vec![],
             seen_from: vec![seen_from; points.len()],
         })
+    }
+
+    /// Points over the surfaces of known `shapes`, each with the unit normal out of its shape, as
+    /// a simulator or a caller has them: what cameras that saw every side would read. Every point
+    /// of a box's, ball's, cylinder's or capsule's surface lies within half of `spacing` (meters)
+    /// of one, so that a disk that wide, and so each cell that wide, wholly over a top seen from
+    /// above holds one, however the shape is turned: for [`rests_on`](crate::rests_on) and
+    /// [`falls_into`](crate::falls_into), [`RestOptions::touching`](crate::RestOptions::touching),
+    /// the cells they read the support in. The points lie a step of `spacing` over root two apart,
+    /// which puts every point of a square lattice within half of `spacing` of one of its corners.
+    /// A distance grid's surface is where its distance is zero, which lies outside what it was
+    /// built from by up to half a voxel's diagonal, as a grid errs toward collision; its points
+    /// are a lattice that fine moved onto it, and cover it about as closely. A point inside
+    /// another of the shapes is left out, so that shapes which overlap, as a bin's walls on its
+    /// floor, give the surface of what they make together. Every point is the object's, and where
+    /// it was seen from is not known.
+    ///
+    /// Every point of a shape is sampled, so a floor's slab gives its whole top: pass the shapes
+    /// about where the object goes. Shapes that would give more points than the top and bottom of
+    /// the widest support `rests_on` reads (four million cells) at two points a cell are an
+    /// `Error::Input` naming the largest, as is a `spacing` that is not finite and positive.
+    pub fn from_shapes(shapes: &[Obstacle], spacing: f32) -> Result<Self> {
+        ensure_input!(
+            spacing > 0.0 && spacing.is_finite(),
+            "a finite positive spacing, got {spacing} m"
+        );
+        let step = spacing / SQRT_2;
+        let counts: Vec<f64> = shapes.iter().map(|s| estimated(s, step)).collect();
+        let total: f64 = counts.iter().sum();
+        if let Some(k) = (0..shapes.len()).max_by(|&a, &b| counts[a].total_cmp(&counts[b]))
+            && total > MOST_POINTS
+        {
+            return Err(input!(
+                "shape {k} gives about {:.0} points at a spacing of {spacing} m, and the {} shapes \
+                 together about {total:.0}, more than {MOST_POINTS}: pass the shapes about where \
+                 the object goes, or a wider spacing; got {:?}",
+                counts[k],
+                shapes.len(),
+                shapes[k]
+            ));
+        }
+        let bounds: Vec<_> = shapes.iter().map(Obstacle::bounds).collect();
+        let mut surface = Surface::default();
+        let mut sampled = vec![];
+        for (k, shape) in shapes.iter().enumerate() {
+            sampled.clear();
+            on_shape(shape, step, &mut sampled);
+            for &(point, normal) in &sampled {
+                let inside = |j: usize| {
+                    let b = &bounds[j];
+                    j != k
+                        && point.cmpge(b.lower_corner).all()
+                        && point.cmple(b.upper_corner).all()
+                        && shapes[j].distance(point).value < -ROUNDING
+                };
+                if (0..shapes.len()).any(inside) {
+                    continue;
+                }
+                surface.points.push(point);
+                surface.normals.push(normal);
+            }
+        }
+        Ok(surface)
     }
 
     /// Adds `other`'s points after this surface's: two views of one scene as one surface. Where
@@ -2240,6 +2304,190 @@ impl Default for SurfaceGraspOptions {
             close_on: None,
             clearance: 0.0,
             first_touch: true,
+        }
+    }
+}
+
+/// The most points [`Surface::from_shapes`] makes: the top and bottom of a support of the most
+/// cells `rests_on` reads, at the two points a cell its step puts on a face.
+const MOST_POINTS: f64 = 4.0 * crate::rest::MOST_CELLS as f64;
+
+/// About how many points [`on_shape`] puts on `shape` at `step`: its area over a step squared,
+/// and for a grid, as many as its lattice puts in the band about the zero in each cell the zero
+/// passes through.
+fn estimated(shape: &Obstacle, step: f32) -> f64 {
+    let (pi, step) = (std::f64::consts::PI, f64::from(step));
+    match *shape {
+        Obstacle::Cuboid { half_extents, .. } => {
+            let h = half_extents.as_dvec3();
+            8.0 * (h.x * h.y + h.y * h.z + h.z * h.x) / (step * step)
+        }
+        Obstacle::Sphere { radius, .. } => 4.0 * pi * f64::from(radius).powi(2) / (step * step),
+        Obstacle::Cylinder {
+            radius,
+            half_height,
+            ..
+        } => {
+            let r = f64::from(radius);
+            2.0 * pi * r * (2.0 * f64::from(half_height) + r) / (step * step)
+        }
+        Obstacle::Capsule {
+            radius,
+            half_length,
+            ..
+        } => {
+            let r = f64::from(radius);
+            4.0 * pi * r * (f64::from(half_length) + r) / (step * step)
+        }
+        Obstacle::Sdf { ref grid, .. } => {
+            let per_cell = f64::from(lattice_step(grid, step as f32).0);
+            crossed(grid).count() as f64 * 3f64.sqrt() * per_cell * per_cell
+        }
+    }
+}
+
+/// Points over `shape`'s surface, no farther apart than `spacing` along it, each with the unit
+/// normal out of the shape, in the shape's world frame.
+fn on_shape(shape: &Obstacle, spacing: f32, out: &mut Vec<(Vec3, Vec3)>) {
+    let pose = shape.pose();
+    let mut push = |p: Vec3, n: Vec3| {
+        out.push((pose.position + pose.rotation * p, pose.rotation * n));
+    };
+    match *shape {
+        Obstacle::Cuboid { half_extents, .. } => {
+            for (k, sign) in (0..3).flat_map(|k| [(k, -1.0), (k, 1.0)]) {
+                let (u, v) = ((k + 1) % 3, (k + 2) % 3);
+                let mut normal = Vec3::ZERO;
+                normal[k] = sign;
+                for a in evenly(-half_extents[u], half_extents[u], spacing) {
+                    for b in evenly(-half_extents[v], half_extents[v], spacing) {
+                        let mut p = normal * half_extents[k];
+                        (p[u], p[v]) = (a, b);
+                        push(p, normal);
+                    }
+                }
+            }
+        }
+        Obstacle::Sphere { radius, .. } => zone(radius, 0.0, 0.0..PI, spacing, &mut push),
+        Obstacle::Cylinder {
+            radius,
+            half_height,
+            ..
+        } => {
+            side(radius, half_height, spacing, &mut push);
+            for z in [-half_height, half_height] {
+                for rho in evenly(0.0, radius, spacing) {
+                    for d in circle(rho, spacing) {
+                        push((d * rho).extend(z), Vec3::Z * z.signum());
+                    }
+                }
+            }
+        }
+        Obstacle::Capsule {
+            radius,
+            half_length,
+            ..
+        } => {
+            side(radius, half_length, spacing, &mut push);
+            zone(radius, half_length, 0.0..FRAC_PI_2, spacing, &mut push);
+            zone(radius, -half_length, FRAC_PI_2..PI, spacing, &mut push);
+        }
+        Obstacle::Sdf { ref grid, .. } => on_grid(grid, spacing, &mut push),
+    }
+}
+
+/// Points where `grid`'s distance is zero, no farther apart than `spacing`, each with the unit
+/// normal out of it, in the grid's frame: a lattice that fine over each cell the zero passes
+/// through, its points within half a step's diagonal of it moved onto it along the gradient.
+fn on_grid(grid: &SdfGrid, spacing: f32, push: &mut impl FnMut(Vec3, Vec3)) {
+    let (per_cell, step) = lattice_step(grid, spacing);
+    let band = step * 3f32.sqrt() / 2.0;
+    let lattice: Vec<Vec3> = cube(per_cell).map(|c| (c.as_vec3() + 0.5) * step).collect();
+    for low in crossed(grid) {
+        for &offset in &lattice {
+            let mut p = low + offset;
+            if grid.distance(p).value.abs() > band {
+                continue;
+            }
+            // Newton's steps onto the zero of the cell's interpolation.
+            for _ in 0..4 {
+                let d = grid.distance(p);
+                let length = d.gradient.length_squared();
+                if length == 0.0 {
+                    break;
+                }
+                p -= d.gradient * (d.value / length);
+            }
+            let d = grid.distance(p);
+            if d.value.abs() <= ROUNDING {
+                push(p, d.gradient.normalize_or_zero());
+            }
+        }
+    }
+}
+
+/// How many steps a lattice no coarser than `spacing` takes across each of `grid`'s cells, and
+/// how long they are.
+fn lattice_step(grid: &SdfGrid, spacing: f32) -> (u32, f32) {
+    let per_cell = (grid.voxel / spacing).ceil().max(1.0) as u32;
+    (per_cell, grid.voxel / per_cell as f32)
+}
+
+/// The `n` points of a cube `n` to a side, x fastest.
+fn cube(n: u32) -> impl Iterator<Item = UVec3> {
+    (0..n.pow(3)).map(move |c| UVec3::new(c % n, c / n % n, c / n / n))
+}
+
+/// The lower corners of the cells of `grid` its zero passes through: those with a corner at or
+/// under zero and one at or over it.
+fn crossed(grid: &SdfGrid) -> impl Iterator<Item = Vec3> + '_ {
+    let corners: Vec<Vec3> = cube(2).map(|c| c.as_vec3() * grid.voxel).collect();
+    let [nx, ny, nz] = grid.dims.map(|n| n.saturating_sub(1));
+    let cells =
+        (0..nz).flat_map(move |k| (0..ny).flat_map(move |j| (0..nx).map(move |i| (i, j, k))));
+    let lows = cells.map(|(i, j, k)| grid.origin + UVec3::new(i, j, k).as_vec3() * grid.voxel);
+    lows.filter(move |&low| {
+        let values = corners.iter().map(|&c| grid.distance(low + c).value);
+        let (least, most) = values.fold((f32::INFINITY, f32::NEG_INFINITY), |(l, m), v| {
+            (l.min(v), m.max(v))
+        });
+        least <= 0.0 && most >= 0.0
+    })
+}
+
+/// From `low` to `high`, both included, in even steps no longer than `spacing`.
+fn evenly(low: f32, high: f32, spacing: f32) -> impl Iterator<Item = f32> {
+    let steps = ((high - low) / spacing).ceil() as usize;
+    (0..=steps).map(move |k| match steps {
+        0 => low,
+        _ => low + (high - low) * k as f32 / steps as f32,
+    })
+}
+
+/// Directions round a circle of `radius`, their points on it no farther apart than `spacing`:
+/// one at a radius of zero.
+fn circle(radius: f32, spacing: f32) -> impl Iterator<Item = Vec2> {
+    let count = ((TAU * radius / spacing).ceil() as usize).max(1);
+    (0..count).map(move |j| Vec2::from_angle(TAU * j as f32 / count as f32))
+}
+
+/// The side of a cylinder along z of `radius`, from `-half` to `half`.
+fn side(radius: f32, half: f32, spacing: f32, push: &mut impl FnMut(Vec3, Vec3)) {
+    for z in evenly(-half, half, spacing) {
+        for d in circle(radius, spacing) {
+            push((d * radius).extend(z), d.extend(0.0));
+        }
+    }
+}
+
+/// The band of a sphere of `radius` about `(0, 0, z)` between the angles `polar` from its +z
+/// axis.
+fn zone(radius: f32, z: f32, polar: Range<f32>, spacing: f32, push: &mut impl FnMut(Vec3, Vec3)) {
+    for angle in evenly(polar.start, polar.end, spacing / radius) {
+        let (sin, cos) = angle.sin_cos();
+        for d in circle(radius * sin, spacing) {
+            let normal = (d * sin).extend(cos);
+            push(normal * radius + Vec3::Z * z, normal);
         }
     }
 }

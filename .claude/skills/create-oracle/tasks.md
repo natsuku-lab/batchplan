@@ -40,7 +40,7 @@ Pick toward one end (`ShapeGraspOptions(along=0.75)`), then `Handover(robot, wor
 
 ## Into and out of a container (`bin_drop`, `bin_take`)
 
-- Into it: `falls_into(device, [RestProblem(held.object, 0, near=the opening's middle)], [surface])`, then `place` with `Release.from_(fall)` for each fall and the container's shapes as `Place.support`. It takes a `Surface`; a simulator's known shapes become one by sampling points with their normals on what a camera over the table would see (`surface_of`).
+- Into it: `falls_into(device, [RestProblem(held.object, 0, near=the opening's middle)], [surface])`, then `place` with `Release.from_(fall)` for each fall and the container's shapes as `Place.support`. It takes a `Surface`: the container's shapes, and what is in it, become one with `Surface.from_shapes(shapes, RestOptions().touching)`.
 - A fall onto what is already in the container is a fall: it is held in where the rim stands as high over where it lands as its middle over its bottom. Falls come nearest `near` first, each costing its distance, and a place runs the least cost first: to land on the floor, price each release by how deep under the rim it lands (`Release.from_(fall).replace(cost=-fall.sunk)`). Where the container's floor has no room past `RestOptions.clearance`, the only falls are onto what is in it.
 - Out of it: grasps from above, the container's floor as the support and the grasps' floor, a lift that clears the walls.
 
