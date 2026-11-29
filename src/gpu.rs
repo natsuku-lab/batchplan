@@ -87,6 +87,16 @@ const IK_CHUNK: usize = 1 << 16;
 /// The largest buffer kept for later calls, and how many are.
 const SPARE_BYTES: u64 = 1 << 16;
 const SPARE_BUFFERS: usize = 64;
+/// What the buffers of stored frames are made for (`aux`, where frames live there): the one kind
+/// past `SPARE_BYTES` a device keeps, one buffer of it, up to `KEPT_FRAMES_BYTES`.
+const FRAMES_USAGE: wgpu::BufferUsages =
+    wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::COPY_DST);
+/// The largest frames buffer kept: the power of two above the largest of the calls where keeping
+/// one was measured to pay, `evaluate` of 8,192 configurations of two Pandas (9 MiB) and of 4,096
+/// of four UR5es (6 MiB) and of eight (12 MiB), and far below what a trajectory chunk at the
+/// binding limit asks for. Kept, they took 1.52, 1.51 and 5.43 ms on an M4 Pro where a buffer made
+/// for each call took 1.73, 1.72 and 5.76 (four rounds alternated); on a Radeon 8060S as long.
+const KEPT_FRAMES_BYTES: u64 = 1 << 24;
 const TRAJ_ITERS_PER_SUBMIT: u32 = 8;
 const TRAJ_CHUNK: usize = 1 << 13;
 
@@ -2445,11 +2455,12 @@ impl GpuBackend {
             })
     }
 
-    /// A buffer of `usage` with room for `bytes`: one kept from an earlier call where a small one
-    /// fits (its contents are whatever that call left), or a new one.
+    /// A buffer of `usage` with room for `bytes`: one kept from an earlier call where a small one,
+    /// or a frames buffer up to `KEPT_FRAMES_BYTES`, fits (its contents are whatever that call
+    /// left), or a new one.
     fn lend(&self, usage: wgpu::BufferUsages, bytes: u64) -> wgpu::Buffer {
         let bytes = bytes.max(16);
-        if bytes <= SPARE_BYTES {
+        if bytes <= SPARE_BYTES || (usage == FRAMES_USAGE && bytes <= KEPT_FRAMES_BYTES) {
             let mut spare = self.spare.lock().expect("no panic holds the spare buffers");
             let fits = |b: &wgpu::Buffer| b.usage() == usage && b.size() >= bytes;
             if let Some(i) = spare.iter().position(fits) {
@@ -2469,12 +2480,21 @@ impl GpuBackend {
         })
     }
 
-    /// Keeps the small ones of `buffers`, whose work is over, for later calls.
+    /// Keeps the small ones of `buffers`, whose work is over, for later calls, and the largest
+    /// frames buffer up to `KEPT_FRAMES_BYTES` in place of a smaller one kept.
     fn give_back(&self, buffers: impl IntoIterator<Item = wgpu::Buffer>) {
         let mut spare = self.spare.lock().expect("no panic holds the spare buffers");
         for b in buffers {
-            if b.size() <= SPARE_BYTES && spare.len() < SPARE_BUFFERS {
-                spare.push(b);
+            if b.size() <= SPARE_BYTES {
+                if spare.len() < SPARE_BUFFERS {
+                    spare.push(b);
+                }
+            } else if b.usage() == FRAMES_USAGE && b.size() <= KEPT_FRAMES_BYTES {
+                match spare.iter().position(|kept| kept.size() > SPARE_BYTES) {
+                    Some(i) if spare[i].size() < b.size() => spare[i] = b,
+                    Some(_) => {}
+                    None => spare.push(b),
+                }
             }
         }
     }
@@ -2641,15 +2661,9 @@ impl GpuBackend {
         let params = self.uniform(&self.params(items, w));
         let world_buf = storage(&self.device, "item world", item_world);
         let no_targets = storage::<[f32; 4]>(&self.device, "unused targets", &[]);
-        // Frames, where they live in `aux`, are written before they are read. A buffer past
-        // `SPARE_BYTES` is made for the call: against keeping four of them, `evaluate` of 4,096 to
-        // 8,192 configurations of two Pandas, four UR5es or eight took 6-12% longer on an M4 Pro
-        // and as long on a Radeon 8060S, IK and plans as long on both (four rounds alternated).
+        // Frames, where they live in `aux`, are written before they are read.
         let aux = if self.uses_frames() {
-            self.lend(
-                wgpu::BufferUsages::STORAGE,
-                (self.frame_floats(items) * 4) as u64,
-            )
+            self.lend(FRAMES_USAGE, (self.frame_floats(items) * 4) as u64)
         } else {
             storage::<f32>(&self.device, "unused aux", &[])
         };
@@ -3240,7 +3254,7 @@ impl GpuBackend {
         let held_buf = if uses_frames {
             let flags: &[u8] = bytemuck::cast_slice(&flags);
             lend(
-                storage_usage,
+                FRAMES_USAGE,
                 flags,
                 flags.len() + 4 * self.frame_floats(items),
             )
@@ -3477,8 +3491,7 @@ impl GpuBackend {
         // before the first round, and the frames past it are written before they are read.
         let aux = if uses_frames {
             let total = lbfgs_floats + self.frame_floats(samples);
-            let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
-            self.lend(usage, (total * 4) as u64)
+            self.lend(FRAMES_USAGE, (total * 4) as u64)
         } else {
             storage_zeroed(&self.device, "L-BFGS state", lbfgs_floats)
         };
