@@ -1377,7 +1377,7 @@ fn rests_do_not_depend_on_the_threads_the_batch_or_the_device() {
         Device::cpu_threads(&robot, 1).unwrap(),
         Device::cpu(&robot).unwrap(),
     ];
-    match Device::gpu(&robot) {
+    match common::gpu(&robot) {
         Ok(gpu) => devices.push(gpu),
         Err(e) if std::env::var("BATCHPLAN_REQUIRE_GPU").is_err() => eprintln!("skipping GPU: {e}"),
         Err(e) => panic!("no GPU: {e}"),
@@ -2403,7 +2403,7 @@ fn falls_do_not_depend_on_the_threads_the_batch_or_the_device() {
     ];
     let one = Device::cpu_threads(&robot, 1).unwrap();
     let mut devices = vec![Device::cpu(&robot).unwrap()];
-    match Device::gpu(&robot) {
+    match common::gpu(&robot) {
         Ok(gpu) => devices.push(gpu),
         Err(e) if std::env::var("BATCHPLAN_REQUIRE_GPU").is_err() => eprintln!("skipping GPU: {e}"),
         Err(e) => panic!("no GPU: {e}"),
@@ -3251,7 +3251,7 @@ fn why_none_is_the_same_alone_in_a_batch_and_on_any_device_and_says_nothing_wher
         Device::cpu_threads(&robot, 1).unwrap(),
         Device::cpu(&robot).unwrap(),
     ];
-    match Device::gpu(&robot) {
+    match common::gpu(&robot) {
         Ok(gpu) => devices.push(gpu),
         Err(e) if std::env::var("BATCHPLAN_REQUIRE_GPU").is_err() => eprintln!("skipping GPU: {e}"),
         Err(e) => panic!("no GPU: {e}"),

@@ -17,7 +17,7 @@ use glam::{EulerRot, Quat, Vec2, Vec3};
 
 fn setup() -> Option<(Robot, Device, Device)> {
     let robot = common::panda().unwrap();
-    match Device::gpu(&robot) {
+    match common::gpu(&robot) {
         Ok(gpu) => {
             eprintln!("using {}", gpu.name());
             let cpu = Device::cpu(&robot).unwrap();
@@ -634,7 +634,7 @@ fn ik_matches_cpu() {
     let scene = worlds(64, 4);
     ik_matches_cpu_on(&robot, &gpu, &cpu, &scene, &ik_problems(&scene, 5), 0.2);
     let two = common::two_pandas().unwrap();
-    let (gpu, cpu) = (Device::gpu(&two).unwrap(), Device::cpu(&two).unwrap());
+    let (gpu, cpu) = (common::gpu(&two).unwrap(), Device::cpu(&two).unwrap());
     let problems: Vec<IkProblem> = free_near_default(&two, &cpu, &scene, 1.0, 5)
         .iter()
         .enumerate()
@@ -753,7 +753,7 @@ fn ik_steps_of_hands_sharing_joints_match_cpu() {
         ..common::panda_options()
     };
     let robot = Robot::load(common::asset("franka/franka_panda.urdf"), &options).unwrap();
-    let (gpu, cpu) = (Device::gpu(&robot).unwrap(), Device::cpu(&robot).unwrap());
+    let (gpu, cpu) = (common::gpu(&robot).unwrap(), Device::cpu(&robot).unwrap());
     let scene = worlds(32, 6);
     let mut rng = Rng::new(7);
     let random = |rng: &mut Rng| -> Vec<f32> {
@@ -977,7 +977,7 @@ fn trajopt_directions_match_cpu_element_wise() {
     // Two Pandas, whose kernels keep their links' frames in memory: all their paths a lane a
     // sample, and the first seven problems' eight lanes a sample (`lanes_for`).
     let (two, mut two_worlds) = (common::two_pandas().unwrap(), self::worlds(64, 8));
-    let (two_gpu, two_cpu) = (Device::gpu(&two).unwrap(), Device::cpu(&two).unwrap());
+    let (two_gpu, two_cpu) = (common::gpu(&two).unwrap(), Device::cpu(&two).unwrap());
     let two_problems = two_hand_reaches(&two, &two_cpu, &mut two_worlds, 9);
     let o = PlanOptions {
         seeds: 8,
@@ -1091,7 +1091,7 @@ fn constrained_trajopt_directions_match_cpu_element_wise() {
         })
         .collect();
     let two = common::two_pandas().unwrap();
-    let (two_cpu, two_gpu) = (Device::cpu(&two).unwrap(), Device::gpu(&two).unwrap());
+    let (two_cpu, two_gpu) = (Device::cpu(&two).unwrap(), common::gpu(&two).unwrap());
     let tray = vec![common::tray_scene()];
     let carrying = two_cpu.upload(&tray).unwrap();
     let common::TrayCarries {
@@ -1187,7 +1187,7 @@ fn trajopt_lowers_the_cost_as_far_as_the_cpu() {
     );
     // Two Pandas, whose kernels keep their links' frames in memory.
     let two = common::two_pandas().unwrap();
-    let (two_gpu, two_cpu) = (Device::gpu(&two).unwrap(), Device::cpu(&two).unwrap());
+    let (two_gpu, two_cpu) = (common::gpu(&two).unwrap(), Device::cpu(&two).unwrap());
     let mut scene = worlds(32, 12);
     let problems = two_hand_reaches(&two, &two_cpu, &mut scene, 13);
     let (start, a, b) = costs_after_optimizing(&two_cpu, &two_gpu, &[(scene, problems)]);

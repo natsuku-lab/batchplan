@@ -2435,7 +2435,7 @@ fn grasps_do_not_depend_on_the_threads_the_batch_or_the_device() {
         .collect();
     assert!(alone[0].len() > 100 && alone[1].len() > 100 && alone[2].is_empty());
     let mut devices = vec![one, Device::cpu(&robot).unwrap()];
-    match Device::gpu(&robot) {
+    match common::gpu(&robot) {
         Ok(gpu) => devices.push(gpu),
         Err(e) if std::env::var("BATCHPLAN_REQUIRE_GPU").is_err() => eprintln!("skipping GPU: {e}"),
         Err(e) => panic!("no GPU: {e}"),

@@ -72,8 +72,12 @@ def devices(robot: bp.Robot) -> list[bp.Device]:
     try:
         found.append(bp.Device.gpu(robot))
     except bp.GpuError:
-        if os.environ.get("BATCHPLAN_REQUIRE_GPU"):
-            raise
+        # `Device.gpu` leaves software renderers out: Mesa's llvmpipe, as on CI, is taken by name.
+        try:
+            found.append(bp.Device.gpu(robot, name="llvmpipe"))
+        except bp.GpuError:
+            if os.environ.get("BATCHPLAN_REQUIRE_GPU"):
+                raise
     return found
 
 

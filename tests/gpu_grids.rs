@@ -16,7 +16,7 @@ use glam::{Quat, UVec3, Vec3};
 
 fn setup() -> Option<(Robot, Device, Device)> {
     let robot = common::panda().unwrap();
-    match Device::gpu(&robot) {
+    match common::gpu(&robot) {
         Ok(gpu) => {
             eprintln!("using {}", gpu.name());
             let cpu = Device::cpu(&robot).unwrap();

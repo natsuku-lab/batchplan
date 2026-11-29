@@ -33,7 +33,7 @@ A call that holds builds the kernels of the robot holding so the first time, ins
 
 ## Which GPUs
 
-The kernels use only core features: 32-bit floats, and no subgroups, float atomics or extensions. Any adapter wgpu exposes through Vulkan, Metal or DX12 should work if it allows 12 storage buffers per shader stage and 64-wide compute workgroups. Desktop drivers allow far more; browser WebGPU and some embedded GPUs do not. `Device::gpu` skips adapters that fall short; if none qualifies, its error names each adapter and what it lacks. OpenGL adapters are not used, nor is DX12's software renderer, which every Windows machine has: a machine with no other adapter gets the error, and `Device::cpu`. A DX12 adapter's kernels are compiled as wgpu compiles them: by DXC if `dxcompiler.dll` is on the path, and otherwise by Microsoft's older FXC, which took 3.6 minutes to make a device on the software renderer where DXC took 7 s, and whose kernels returned a grasp half a metre off there. `Device::gpu_named(&robot, "radeon")` picks an adapter by name.
+The kernels use only core features: 32-bit floats, and no subgroups, float atomics or extensions. Any adapter wgpu exposes through Vulkan, Metal or DX12 should work if it allows 12 storage buffers per shader stage and 64-wide compute workgroups. Desktop drivers allow far more; browser WebGPU and some embedded GPUs do not. `Device::gpu` skips adapters that fall short; if none qualifies, its error names each adapter and what it lacks. OpenGL adapters are not used, nor are software renderers, which run the kernels on the CPU (Mesa's llvmpipe, SwiftShader, and DX12's WARP, which every Windows machine has): a machine with no other adapter gets the error, and `Device::cpu`, which is faster on the same cores. On a Raspberry Pi 5's four cores, the 512-problem `bench` solved 507 problems a second on llvmpipe and 1,772 on the CPU device. `Device::gpu_named(&robot, "llvmpipe")` still takes one by name, as the tests do on CI. A DX12 adapter's kernels are compiled as wgpu compiles them: by DXC if `dxcompiler.dll` is on the path, and otherwise by Microsoft's older FXC, which took 3.6 minutes to make a device on the software renderer where DXC took 7 s, and whose kernels returned a grasp half a metre off there. `Device::gpu_named(&robot, "radeon")` picks an adapter by name.
 
 | Adapter | Status |
 |---|---|
@@ -41,7 +41,7 @@ The kernels use only core features: 32-bit floats, and no subgroups, float atomi
 | Apple M4 Pro (Metal), macOS | Verified: all tests pass |
 | NVIDIA GeForce RTX 4090, driver 595.112.07 (Vulkan), Ubuntu 22.04 | Verified at 0.15.0: all tests pass but one. Trajectory optimization among distance grids ends 5% above the CPU's cost there (1607.7 against 1531.3), where `gpu_grids::trajopt_lowers_the_cost_past_grids_as_far_as_the_cpu` allows 2% |
 | NVIDIA Tesla T4, driver 595.91 (Vulkan), Ubuntu 24.04 | Verified at an early version (14 tests); not re-run since |
-| Mesa llvmpipe (Vulkan on the CPU) | Verified in CI |
+| Mesa llvmpipe (Vulkan on the CPU) | Verified in CI, by name: `Device::gpu` leaves it out, as it was 3.5 times slower than the CPU device on a Raspberry Pi 5 |
 | Other NVIDIA cards and Jetson, Intel, DX12 on Windows | Untested |
 | DX12's software renderer (WARP, "Microsoft Basic Render Driver") | Not used unless named: on four cores it had not finished one pick after 82 minutes, where the CPU device takes 16 ms |
 
