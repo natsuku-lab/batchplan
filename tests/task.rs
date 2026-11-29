@@ -2974,7 +2974,7 @@ fn a_pick_can_fit_its_carried_cylinder_beside_a_wall() {
     assert_eq!(f.candidates[0].step, TaskStep::Depart);
     let precise = TaskOptions {
         held_spheres: batchplan::SphereOptions {
-            budget: 256,
+            budget: Some(256),
             tolerance: 0.001,
             ..Default::default()
         },

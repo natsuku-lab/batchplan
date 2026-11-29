@@ -144,7 +144,7 @@ fn main() -> Result<()> {
         &RobotOptions {
             collision_model: None,
             spheres: SphereOptions {
-                budget: 400,
+                budget: Some(400),
                 ..SphereOptions::default()
             },
             ..common::panda_options()

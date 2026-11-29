@@ -108,7 +108,7 @@ pub use sdf::{
 pub use shortcut::ShortcutOptions;
 pub use spheres::{
     IgnoreReason, IgnoredPair, LinkQualification, PairMeshes, Qualification, QualifyOptions,
-    SphereOptions,
+    SphereBudget, SphereOptions,
 };
 pub use surface::{Grasp, Surface, SurfaceGraspOptions, grasps_on};
 pub use task::{

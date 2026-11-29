@@ -57,7 +57,7 @@ fn main() -> Result<()> {
                 grasp: Pose::IDENTITY,
                 locked: Default::default(),
                 spheres: SphereOptions {
-                    budget,
+                    budget: Some(budget),
                     tolerance,
                     ..Default::default()
                 },

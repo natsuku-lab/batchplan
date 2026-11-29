@@ -68,7 +68,7 @@ fn main() -> Result<()> {
             for budget in budgets {
                 let mut options = RobotOptions {
                     spheres: SphereOptions {
-                        budget,
+                        budget: Some(budget),
                         self_collision_samples: samples,
                         ..Default::default()
                     },

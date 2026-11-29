@@ -42,14 +42,26 @@ use crate::world::{self, Obstacle};
 /// How spheres are fitted to a robot's links.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SphereOptions {
-    /// Spheres for the whole robot, at most. It caps the robot's own spheres only: an object it
-    /// holds ([`AttachedObject::spheres`](crate::AttachedObject::spheres),
-    /// [`Held::spheres`](crate::Held::spheres)) takes as many as its `tolerance` does. The links
+    /// For a robot's links, spheres for the whole robot, at most. `None`, the default, derives it
+    /// from the robot: six spheres for each link a joint moves that has collision geometry, and at
+    /// least 64 for each hand ([`RobotOptions::ee_links`](crate::RobotOptions::ee_links); 64 for
+    /// a robot of none), so a robot with one hand and at most ten such links gets 64, an arm with
+    /// a hand of several links six for each (90 for the UR5e with the 2F-85), and two arms at
+    /// least 128 ([`Qualification::budget`] reports what it got). More spheres fit tighter and take longer
+    /// to check, more than in proportion as the robot's own pairs multiply. The links
     /// [`RobotOptions::sphere_tolerances`](crate::RobotOptions::sphere_tolerances) names take what
     /// their tolerances need first, and the rest share what is left: a budget that cannot hold the
     /// named links with one sphere for each other link is a load error that says how many spheres
     /// they take, the budget at which the robot fits as asked, and the least that loads at all.
-    pub budget: usize,
+    ///
+    /// For an object a robot holds ([`AttachedObject::spheres`](crate::AttachedObject::spheres),
+    /// [`Held::spheres`](crate::Held::spheres)), it caps nothing: the object takes as many spheres
+    /// as its `tolerance` does. It only chooses how its boxes, spheres, capsules and thin
+    /// cylinders are covered: directly, cell by cell, where that takes no more spheres than this
+    /// and than tiles of their surfaces; otherwise by those tiles, or fitted. `None` there is 64,
+    /// what it has always been; a smaller `Some(n)` leaves larger direct covers to the tiles or
+    /// the fit, and a larger one lets them be taken.
+    pub budget: Option<usize>,
     /// How far spheres may reach beyond the geometry (meters) before the fit spends more of the
     /// budget: every link's but those
     /// [`RobotOptions::sphere_tolerances`](crate::RobotOptions::sphere_tolerances) names. When the
@@ -85,7 +97,7 @@ impl SphereOptions {
     /// Why these options cannot fit spheres, if they cannot.
     pub(crate) fn check(&self) -> Result<(), String> {
         let positive = |v: f32| v.is_finite() && v > 0.0;
-        if self.budget == 0 || !positive(self.tolerance) || !positive(self.voxel_size) {
+        if self.budget == Some(0) || !positive(self.tolerance) || !positive(self.voxel_size) {
             return Err(format!(
                 "sphere fitting needs a budget of at least one sphere and positive tolerance and voxel size, got {self:?}"
             ));
@@ -99,12 +111,42 @@ impl SphereOptions {
         }
         Ok(())
     }
+
+    /// The budget of a robot with `moving` links that a joint moves and that have geometry, and
+    /// `hands` hands: the one given, or else [`derived_budget`]'s.
+    pub(crate) fn budget_for(&self, moving: usize, hands: usize) -> SphereBudget {
+        match self.budget {
+            Some(spheres) => SphereBudget {
+                spheres,
+                derived: false,
+            },
+            None => SphereBudget {
+                spheres: derived_budget(moving, hands),
+                derived: true,
+            },
+        }
+    }
+}
+
+/// The budget of a robot whose [`SphereOptions::budget`] is `None`, from its `moving` links (those
+/// a joint moves that have collision geometry) and its `hands`: six spheres for each such link,
+/// and at least 64 for each hand (64 for a robot of none). The floor is the budget a single arm
+/// has always had, so each arm of a robot keeps at least what it fits with alone, and a robot
+/// with one hand and at most ten such links keeps 64 and the spheres it fitted before. Six a link is the density
+/// those 64 give a seven-joint arm with a hand of three links (the Panda's ten), kept for a robot
+/// of more links: an arm carrying a hand of several links (15 links on the UR5e with the 2F-85:
+/// 90 spheres) or arms of more than ten such links each. At a fixed 64, two arms' spheres
+/// reached 6 to 8 cm past their meshes, and pairs whose spheres then overlapped at rest were
+/// dropped from the checks though they collide. Links no joint moves, as a base or a pedestal,
+/// are not counted, and share the budget all the same.
+fn derived_budget(moving: usize, hands: usize) -> usize {
+    (6 * moving).max(64 * hands.max(1))
 }
 
 impl Default for SphereOptions {
     fn default() -> Self {
         Self {
-            budget: 64,
+            budget: None,
             tolerance: 0.005,
             max_overhang: None,
             voxel_size: 0.01,
@@ -754,6 +796,22 @@ pub struct Qualification {
     /// contact between them goes unseen. With [`QualifyOptions::pair_meshes`], each but adjacent
     /// links and attached objects also says what its meshes can do.
     pub ignored: Vec<IgnoredPair>,
+    /// The budget the spheres were fitted within as the robot loaded, and whether the options gave
+    /// it or it was derived from the robot ([`SphereOptions::budget`]); what it left each link is
+    /// its [`tolerance`](LinkQualification::tolerance). `None` where the options gave the collision
+    /// model ([`RobotOptions::collision_model`](crate::RobotOptions::collision_model)).
+    pub budget: Option<SphereBudget>,
+}
+
+/// The budget a robot's spheres were fitted within ([`Qualification::budget`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SphereBudget {
+    /// Spheres for the whole robot, at most.
+    pub spheres: usize,
+    /// Whether it was derived from the robot, where [`SphereOptions::budget`] is `None`, rather
+    /// than given.
+    pub derived: bool,
 }
 
 /// What [`Robot::qualify`](crate::Robot::qualify) measures besides the spheres.
@@ -984,7 +1042,7 @@ pub(crate) struct Shortfall {
     pub(crate) others_as_asked: usize,
 }
 
-/// Spheres for each link's meshes (in the link frame), at most `o.budget` in total. A link's
+/// Spheres for each link's meshes (in the link frame), at most `budget` in total. A link's
 /// tolerance is its entry of `kept`, which no budget scales, or `o.tolerance` where that is
 /// `None`. Where the budget reaches every tolerance, each closed link's overhang is at most its
 /// tolerance times the least growth, from 1 to `BOUND_GROWTH`, the budget affords; otherwise at
@@ -1001,6 +1059,7 @@ pub(crate) struct Shortfall {
 pub(crate) fn fit(
     links: &[Vec<TriMesh>],
     kept: &[Option<f32>],
+    budget: usize,
     o: &SphereOptions,
     parallel: bool,
     surface: Option<&[(Vec3, Vec3)]>,
@@ -1067,7 +1126,7 @@ pub(crate) fn fit(
     } else {
         // The kept links' covers, which no scale changes, take their spheres first; the others
         // share what is left.
-        let mut left = o.budget;
+        let mut left = budget;
         if kept.contains(&true) {
             let links = fits.iter_mut().zip(tolerances).zip(kept);
             let taken: Vec<usize> = links
@@ -1082,7 +1141,7 @@ pub(crate) fn fit(
                 .filter(|(f, kept)| f.is_some() && !**kept);
             let others = others.count();
             let named: usize = taken.iter().sum();
-            if named + others > o.budget {
+            if named + others > budget {
                 // What the links not named take unscaled, counted only where the fit is refused.
                 let links = fits.iter_mut().zip(tolerances).zip(kept);
                 let others_as_asked = links
@@ -1103,7 +1162,7 @@ pub(crate) fn fit(
         let mut picks: Option<Vec<Vec<usize>>> = None;
         for _ in 0..MAX_SEARCHES {
             let covers = cover(&mut fits, scale, BOUND_GROWTH);
-            if total(&covers) <= o.budget {
+            if total(&covers) <= budget {
                 picks = Some(covers);
                 break;
             }
@@ -1127,7 +1186,7 @@ pub(crate) fn fit(
             let within = |growth: f32| {
                 let mut trial = fits.clone();
                 let covers = cover(&mut trial, 1.0, growth);
-                (total(&covers) <= o.budget).then_some((trial, covers))
+                (total(&covers) <= budget).then_some((trial, covers))
             };
             let mut best = within(1.0);
             if best.is_none() {
@@ -1180,7 +1239,11 @@ pub(crate) fn fit(
 /// and within the tolerance on a thin wide shape in fewer spheres than a fit. Under
 /// `o.max_overhang` the covers are those within the smaller of it and the tolerance, and where the
 /// budget has none within it, the shapes are left to the fit, which holds its spheres to it.
-pub(crate) fn cover_primitives(shapes: &[Obstacle], o: &SphereOptions) -> Option<Vec<[f32; 4]>> {
+pub(crate) fn cover_primitives(
+    shapes: &[Obstacle],
+    budget: usize,
+    o: &SphereOptions,
+) -> Option<Vec<[f32; 4]>> {
     if shapes.iter().any(|s| matches!(s, Obstacle::Sdf { .. })) {
         return None;
     }
@@ -1192,7 +1255,7 @@ pub(crate) fn cover_primitives(shapes: &[Obstacle], o: &SphereOptions) -> Option
         .filter(|s| matches!(s, Obstacle::Sphere { .. }))
         .count();
     let rest = shapes.len() - balls;
-    let each = o.budget.checked_sub(balls)?.checked_div(rest).unwrap_or(0);
+    let each = budget.checked_sub(balls)?.checked_div(rest).unwrap_or(0);
     if rest > 0 && each == 0 {
         return None;
     }

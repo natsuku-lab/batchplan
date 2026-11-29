@@ -90,7 +90,7 @@ fn a_one_thread_device_works_on_its_one_thread() {
             shapes: vec![Obstacle::sphere(Vec3::new(0.0, 0.0, 0.1), 0.03)],
             touch_links: vec!["panda_leftfinger".into(), "panda_rightfinger".into()],
             spheres: SphereOptions {
-                budget: 4,
+                budget: Some(4),
                 ..Default::default()
             },
             inertial: None,

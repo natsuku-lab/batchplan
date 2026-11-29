@@ -558,6 +558,35 @@ cargo run --release --example fitting -- 14 panda 1200 10000 3
 cargo run --release --config 'profile.release.package.batchplan.codegen-units=16' --example fitting -- 1 so101 700 0 3
 ```
 
+The default budget is derived from the robot ([collision spheres](robots.md#collision-spheres)): 64 for one hand of at most ten links a joint moves, else six a link and at least 64 a hand. `examples/sphere_budget.rs` measures what that costs on the repository's robots it raises past 64: two UR5e arms a metre apart (128 spheres), two Pandas 70 cm apart with their fingers held open (128), and the UR5e URDF carrying the 2F-85 on its flange (90), each against a budget of 64. Overhang and the pairs ignored for overlapping at rest (and how many of those meet, with `pair_meshes`) come from `qualify`; "free" is the share of 100,000 configurations drawn uniformly within the joint limits whose spheres are free of self-collision. Every call runs in an empty world: `evaluate` of those 100,000; IK with the default options, the push away from collisions among them, for 100 targets of every hand, each its pose at a configuration free at both budgets; and plans of 16 between such configurations, the same problems at both budgets (solved counts in brackets). Each time is the best of five runs after one, and the best of three rounds that alternate the two budgets; overhang, pairs and free shares are the same every run. On the Ryzen AI Max+ 395 and its Radeon 8060S, at a load of 9 to 14 from other work:
+
+| Robot, budget | Overhang, most / median | Overlapping at rest (meeting) | Free | CPU `evaluate` | CPU IK | CPU plans | GPU `evaluate` | GPU IK | GPU plans | Loading |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Two UR5e, 64 | 41.9 / 37.5 mm | 2 (2) | 32.4% | 7.5 ms | 6.5 ms (94) | 8.7 ms (8) | 3.9 ms | 1.7 ms | 8.6 ms | 0.30 s |
+| Two UR5e, 128 | 31.1 / 27.2 mm | 1 (1) | 27.7% | 16.0 ms | 10.9 ms (97) | 2.8 ms (16) | 5.1 ms | 4.5 ms | 2.8 ms | 0.30 s |
+| Two Pandas, 64 | 47.2 / 39.2 mm | 4 (0) | 4.0% | 10.6 ms | 8.3 ms (80) | 0.8 ms (16) | 6.1 ms | 5.1 ms | 0.7 ms | 0.27 s |
+| Two Pandas, 128 | 30.4 / 26.2 mm | 1 (0) | 12.3% | 14.0 ms | 9.5 ms (87) | 26.9 ms (10) | 6.8 ms | 6.5 ms | 25.4 ms | 0.25 s |
+| UR5e with the 2F-85, 64 | 33.1 / 29.7 mm | 16 (8) | 11.9% | 12.1 ms | 7.2 ms (100) | 9.6 ms (9) | 2.0 ms | 2.0 ms | 9.9 ms | 0.43 s |
+| UR5e with the 2F-85, 90 | 30.7 / 25.2 mm | 9 (8) | 33.2% | 17.4 ms | 9.2 ms (100) | 19.9 ms (12) | 2.8 ms | 3.2 ms | 19.9 ms | 0.42 s |
+
+On the M4 Pro, the same way, at a load of 16 to 23 from other work:
+
+| Robot, budget | CPU `evaluate` | CPU IK | CPU plans | GPU `evaluate` | GPU IK | GPU plans |
+|---|---|---|---|---|---|---|
+| Two UR5e, 64 | 9.0 ms | 8.5 ms (95) | 11.8 ms (8) | 5.3 ms | 4.9 ms | 11.7 ms |
+| Two UR5e, 128 | 18.2 ms | 15.7 ms (97) | 3.9 ms (16) | 10.0 ms | 12.6 ms | 3.9 ms |
+| Two Pandas, 64 | 12.5 ms | 10.7 ms (79) | 1.0 ms (16) | 11.2 ms | 8.4 ms | 1.0 ms |
+| Two Pandas, 128 | 16.5 ms | 13.0 ms (88) | 35.0 ms (10) | 12.7 ms | 11.1 ms | 34.6 ms |
+| UR5e with the 2F-85, 64 | 14.2 ms | 10.1 ms (100) | 13.4 ms (9) | 7.0 ms | 6.5 ms | 13.3 ms |
+| UR5e with the 2F-85, 90 | 21.1 ms | 13.2 ms (100) | 29.2 ms (12) | 10.1 ms | 10.2 ms | 28.4 ms |
+
+`evaluate` and IK take 1.1 to 2.7 times as long at the derived budget, the most for the two UR5e arms' IK on a GPU. Plans move both ways: the two UR5e arms solve all 16 problems where 64 spheres solved 8, in a third of the time; the two Pandas solve 10 where 64 spheres solved 16, with three pairs checked that 64 spheres dropped for overlapping at rest, none of which `pair_meshes` finds meeting.
+
+```bash
+for round in 1 2 3; do for budget in 64 derived; do cargo run --release --example sphere_budget -- $budget; done; done
+cargo run --release --example sphere_budget -- derived --pairs   # and 64: the pairs that overlap at rest
+```
+
 ## Reproducing
 
 This workspace builds batchplan as one codegen unit (`Cargo.toml`); measurements before [#55](https://github.com/natsuku-lab/batchplan/pull/55) used sixteen unless stated otherwise. A crate that depends on batchplan builds it with its own profile; to build it as here, add `[profile.release.package.batchplan]` with `codegen-units = 1` to that crate's `Cargo.toml`.
