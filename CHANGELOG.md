@@ -79,6 +79,28 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Changed
 
+- **Breaking:** `servo` commands different states wherever a joint is at a bound, the hand would
+  pass a speed cap, the joints are catching up with a solve that changed, or the arm is near a
+  singular pose with less damping than its joints can follow. Steps of a reach at the default
+  options that meet none of these are what they were but for the first of each motion, where the
+  joints now speed up together.
+  - A joint asked past its velocity limit, or toward an end of its range it must brake for, is
+    held in the solve at the velocity it will have, and the others are solved for the rest of
+    the hand's motion: a chain whose slide ran out of travel used to stop short of a pose its
+    other joints reach, and now arrives.
+  - The joints move toward what the solve asks as one, each by the same share of its change of
+    velocity, so the hand's motion turns toward the one asked along a straight line; and they
+    are slowed as one where the hand would pass `linear` or `angular`. Crossing a singular pose
+    the hand used to reach 1.2 times its cap; it now keeps within 1% of it.
+  - `ServoOptions::damping` is the least damping. The hand's weakest direction is damped by
+    more where the joints could not follow what the solve asks along it: the least that keeps
+    their speed, acceleration and jerk within their limits on the way into a singular pose.
+    With a fifth of the default damping, a Panda sent toward a target out of reach used to swing
+    its hand back 0.29 m at ten times its cap; it now stalls once at full stretch.
+  - A step is `Stalled` by the share of the twist asked that the velocities asked of the joints
+    give the hand, measured with the Jacobian. A pose the arm cannot take (a point in reach
+    with a rotation it cannot have there) stalls it where no joint motion brings the pose
+    nearer; clipped joint by joint, it used to go on past that.
 - **Breaking:** a place or pick whose move in begins where the transit's world does not let it
   be, as an object lowered into what another hand holds from too near, stops at
   `TaskStep::Transit` as a collision (`CandidateStop::why` is `ToolPathStop::Collision`, with what

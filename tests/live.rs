@@ -16,8 +16,8 @@ mod common;
 use batchplan::glam::{Quat, Vec3};
 use batchplan::rng::Rng;
 use batchplan::{
-    AttachedObject, CollisionWeights, Contact, Detour, Device, Error, FollowStatus, Follower,
-    FollowerOptions, HandConstraint, HandSpeed, Held, JoinOptions, JointState, Obstacle,
+    AttachedObject, CollisionModel, CollisionWeights, Contact, Detour, Device, Error, FollowStatus,
+    Follower, FollowerOptions, HandConstraint, HandSpeed, Held, JoinOptions, JointState, Obstacle,
     PlanOptions, PlanProblem, Pose, Robot, RobotOptions, RrtOptions, SdfGrid, Sequence,
     ServoOptions, ServoStatus, SphereOptions, ToolPath, ToolPathOptions, Trajectory, World, Worlds,
 };
@@ -845,6 +845,149 @@ fn a_reach_to_near_full_stretch_is_not_stalled() {
     let statuses = servo_statuses(&device, &worlds, &start, target, 1500, &o);
     assert_eq!(statuses.last(), Some(&ServoStatus::Arrived));
     assert!(!statuses.contains(&ServoStatus::Stalled), "{statuses:?}");
+}
+
+/// Across a singular configuration the hand keeps within its speed cap. The solve weighs the
+/// twist's linear and angular parts as one and there gives more of one for less of the other:
+/// without the joints slowed as one for it, the hand goes at 1.19 times its cap on this reach.
+/// What is allowed over the cap is what a period's turn of the joints changes of the hand's speed
+/// for the same joint velocities: the fastest joint's limit times the period.
+#[test]
+fn servo_keeps_the_hand_within_its_speed_cap_across_a_singular_pose() {
+    let robot = common::panda().unwrap();
+    let device = Device::cpu(&robot).unwrap();
+    let worlds = device.upload(&[World::default()]).unwrap();
+    // From one side of a singular configuration of the Panda to the hand's pose on the other.
+    let start = [
+        -2.6383536,
+        1.4741462,
+        0.51978594,
+        -0.39016455,
+        -0.28500944,
+        0.9116355,
+        0.81535345,
+    ];
+    let target = Pose::new(
+        Vec3::new(-0.43152663, -0.49706757, 0.22205469),
+        Quat::from_xyzw(-0.4135636, 0.83885545, -0.03062412, 0.35263148),
+    );
+    let o = ServoOptions::default();
+    let (states, statuses, _) = servo_until(&device, &worlds, &start, target, 2500);
+    assert_eq!(statuses.last(), Some(&ServoStatus::Arrived));
+    let fastest = robot.max_velocity().iter().copied().fold(0.0, f32::max);
+    let mut most = 0.0f32;
+    for w in states.windows(2) {
+        let moved =
+            robot.ee_pose(&w[1].position, 0).position - robot.ee_pose(&w[0].position, 0).position;
+        most = most.max(moved.length() / o.dt);
+    }
+    assert!(
+        most <= o.linear * (1.0 + fastest * o.dt),
+        "the hand reaches {most} m/s"
+    );
+}
+
+/// With a joint at the end of its range the others bring the hand the rest of the way: the joint
+/// is held there in the solve, and the others solved for all of what is left. A chain on a slide
+/// reaches for a pose its slide runs out of travel toward; solved as if the slide went on and
+/// braked for its end afterwards, the turning joints move only their part and the hand never
+/// arrives.
+#[test]
+fn servo_reaches_on_with_a_joint_at_the_end_of_its_range() {
+    let limit = r#"<limit lower="-2.8" upper="2.8" velocity="2" effort="1"/>"#;
+    let urdf = format!(
+        r#"<robot name="slide"><link name="base"/><link name="carriage"/><link name="shoulder"/>
+        <link name="upper"/><link name="fore"/><link name="w1"/><link name="w2"/><link name="ee"/>
+        <joint name="slide" type="prismatic"><parent link="base"/><child link="carriage"/>
+          <axis xyz="1 0 0"/><limit lower="-0.5" upper="0.5" velocity="0.5" effort="1"/></joint>
+        <joint name="pan" type="revolute"><parent link="carriage"/><child link="shoulder"/>
+          <origin xyz="0 0 0.3"/><axis xyz="0 0 1"/>{limit}</joint>
+        <joint name="lift" type="revolute"><parent link="shoulder"/><child link="upper"/>
+          <axis xyz="0 1 0"/>{limit}</joint>
+        <joint name="elbow" type="revolute"><parent link="upper"/><child link="fore"/>
+          <origin xyz="0 0 0.4"/><axis xyz="0 1 0"/>{limit}</joint>
+        <joint name="wrist1" type="revolute"><parent link="fore"/><child link="w1"/>
+          <origin xyz="0 0 0.4"/><axis xyz="0 1 0"/>{limit}</joint>
+        <joint name="wrist2" type="revolute"><parent link="w1"/><child link="w2"/>
+          <origin xyz="0 0 0.08"/><axis xyz="0 0 1"/>{limit}</joint>
+        <joint name="wrist3" type="revolute"><parent link="w2"/><child link="ee"/>
+          <origin xyz="0 0 0.08"/><axis xyz="1 0 0"/>{limit}</joint></robot>"#
+    );
+    let options = RobotOptions {
+        ee_links: vec!["ee".into()],
+        collision_model: Some(CollisionModel::default()),
+        ..Default::default()
+    };
+    let robot = Robot::from_urdf(&urdf, &options).unwrap();
+    let device = Device::cpu(&robot).unwrap();
+    let worlds = device.upload(&[World::default()]).unwrap();
+    let start = [0.1, 0.3, 0.6, 1.0, 0.5, 0.3, 0.2];
+    // A millimeter short of where the hand ends reaching 1.5 m outward from there.
+    let target = Pose::new(
+        Vec3::new(1.132478, 0.6048513, 0.5363044),
+        Quat::from_xyzw(0.04745891, 0.8777669, 0.059711717, 0.47297713),
+    );
+    let (states, statuses, _) = servo_until(&device, &worlds, &start, target, 2500);
+    let at_end = states
+        .iter()
+        .filter(|s| robot.upper()[0] - s.position[0] < 1e-3)
+        .count();
+    assert!(
+        at_end > 50,
+        "the slide is at the end of its travel on {at_end} steps"
+    );
+    assert_eq!(statuses.last(), Some(&ServoStatus::Arrived));
+    within_limits(&robot, &states, ServoOptions::default().dt);
+}
+
+/// With a fifth of the default damping, a servo toward a target out of reach stretches out and
+/// stalls there once, the hand never backing away: near the singular pose the solve's weakest
+/// direction is damped by what the joints can follow. Without that they arrive at full stretch
+/// too fast to stop, the solve turns over and the hand swings back 0.29 m.
+#[test]
+fn servo_with_little_damping_stalls_once_short_of_a_target_out_of_reach() {
+    let robot = common::panda().unwrap();
+    let device = Device::cpu(&robot).unwrap();
+    let worlds = device.upload(&[World::default()]).unwrap();
+    let start = robot.default_q().to_vec();
+    let hand = robot.ee_pose(&start, 0);
+    let target = Pose::new(hand.position + Vec3::new(1.5, 0.0, 0.0), hand.rotation);
+    let o = ServoOptions {
+        damping: 0.01,
+        ..Default::default()
+    };
+    let statuses = servo_statuses(&device, &worlds, &start, target, 2500, &o);
+    let stalled = statuses
+        .iter()
+        .position(|s| *s == ServoStatus::Stalled)
+        .expect("it stalls");
+    assert!(
+        statuses[..stalled]
+            .iter()
+            .all(|s| *s == ServoStatus::Normal)
+            && statuses[stalled..]
+                .iter()
+                .all(|s| *s == ServoStatus::Stalled),
+        "normal, then stalled from step {stalled} on"
+    );
+    // The hand never backs away from the target: by no more than the default damping's run is
+    // held to at its end.
+    let mut state = JointState {
+        position: start,
+        ..JointState::new(robot.dof())
+    };
+    let mut least = f32::INFINITY;
+    for k in 0..2500 {
+        let step = batchplan::servo(&device, &worlds, 0, &state, target, &o).unwrap();
+        least = least.min(step.error);
+        assert!(
+            step.error - least < 1e-4,
+            "step {k}: {} m away, having come {least} m near",
+            step.error
+        );
+        state = step.state;
+    }
+    assert!(least > 0.5, "the target is out of reach: {least} m");
 }
 
 /// Moving well one way, then sent to a target the other way: its joints turn back, each commanded
