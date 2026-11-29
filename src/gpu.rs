@@ -275,9 +275,9 @@ fn write_out(lines: &[&str], count: &dyn Fn(&str) -> Option<usize>, out: &mut St
     }
 }
 
-/// The robot-specific part of the kernels: forward kinematics, the end effector's Jacobian and
-/// the collision cost, written out link by link. Each link's frame (`rot_i`, `pos_i`) and collision
-/// wrench (`force_i`, `moment_i`, about the world origin) is its own private variable indexed only
+/// The robot-specific part of the kernels: forward kinematics, the end effector's Jacobian,
+/// projecting a link's collision wrench onto its ancestor joints, and the collision cost, written
+/// out link by link. Each link's frame (`rot_i`, `pos_i`) is its own private variable indexed only
 /// by constants, so it stays in registers; private arrays indexed at run time end up in scratch
 /// memory on some drivers. Sphere and sphere-pair ranges are read from the buffers, so robots that
 /// differ only in their spheres, as in those of what they hold, share kernels.
@@ -305,10 +305,6 @@ fn robot_wgsl(robot: &Robot) -> String {
         let _ = writeln!(
             w,
             "var<private> rot_{i}: mat3x3<f32>;\nvar<private> pos_{i}: vec3<f32>;"
-        );
-        let _ = writeln!(
-            w,
-            "var<private> force_{i}: vec3<f32>;\nvar<private> moment_{i}: vec3<f32>;"
         );
         if nonlinear(i) {
             let _ = writeln!(w, "var<private> rate_{i}: f32;");
@@ -434,6 +430,55 @@ fn robot_wgsl(robot: &Robot) -> String {
     });
     w += "}\n";
 
+    let project_joint = |w: &mut String, indent: &str, i: usize, f: &str, m: &str| match links[i]
+        .joint
+    {
+        JointKind::Revolute { dof, .. } => {
+            let _ = writeln!(
+                w,
+                "{indent}grad[{dof}u] += {} * dot(rot_{i} * links[{i}u].axis.xyz, {m} - cross(pos_{i}, {f}));",
+                rate(i)
+            );
+        }
+        JointKind::Prismatic { dof, .. } => {
+            let _ = writeln!(
+                w,
+                "{indent}grad[{dof}u] += {} * dot(rot_{i} * links[{i}u].axis.xyz, {f});",
+                rate(i)
+            );
+        }
+        JointKind::Fixed => {}
+    };
+
+    let pairs = robot.self_link_pairs.len();
+    if pairs > UNROLLED_LINK_PAIRS {
+        w += "\n// Projects link `l`'s world wrench (force, moment about origin) onto its ancestor\n";
+        w += "// joints in `grad`. Links sharing a kinematic chain share one switch arm.\n";
+        w += "fn add_link_wrench(l: u32, fi: vec3<f32>, mi: vec3<f32>) {\n";
+        w += "    switch l {\n";
+        let mut chains: Vec<(&[usize], Vec<usize>)> = Vec::new();
+        for (link_idx, link) in links.iter().enumerate() {
+            if link.chain.is_empty() {
+                continue;
+            }
+            if let Some((_, group)) = chains.iter_mut().find(|(c, _)| *c == link.chain.as_slice()) {
+                group.push(link_idx);
+            } else {
+                chains.push((link.chain.as_slice(), vec![link_idx]));
+            }
+        }
+        for (_, group) in chains {
+            let rep = group[0];
+            let labels: Vec<String> = group.into_iter().map(|i| format!("{i}u")).collect();
+            let _ = writeln!(w, "        case {}: {{", labels.join(", "));
+            for &i in &links[rep].chain {
+                project_joint(&mut w, "            ", i, "fi", "mi");
+            }
+            w += "        }\n";
+        }
+        w += "        default: {}\n    }\n}\n";
+    }
+
     w += r"
 // Collision cost of the configuration last passed to fk(); with `gradient`, adds d(cost)/dq into
 // `grad`. Returns (cost, world clearance, self clearance). Callers pass `gradient` as a constant,
@@ -453,90 +498,228 @@ fn collision(
     var cost = 0.0;
     var wmin = FAR;
     var smin = FAR;
-    var touched = false;
-    let range = world_ranges[world];
-    if (gradient) {
 ";
-    for i in 0..links.len() {
-        let _ = writeln!(
-            w,
-            "        force_{i} = vec3<f32>(0.0);\n        moment_{i} = vec3<f32>(0.0);"
-        );
+    // World collision walks each moving subtree leaves-first so a single running wrench per
+    // active branch (`wf_s`, `wm_s`) accumulates children into parents and projects each joint
+    // once, rather than keeping per-link wrenches in private variables or re-projecting per link.
+    let nl = links.len();
+    let has_spheres: Vec<bool> = (0..nl)
+        .map(|i| robot.sphere_ranges[i][1] > 0 && !links[i].chain.is_empty())
+        .collect();
+    let mut active = has_spheres.clone();
+    let mut children: Vec<Vec<usize>> = vec![vec![]; nl];
+    let mut roots = Vec::new();
+    for i in (0..nl).rev() {
+        if !active[i] {
+            continue;
+        }
+        match links[i].parent {
+            Some(p) if !links[p].chain.is_empty() => {
+                active[p] = true;
+                children[p].push(i);
+            }
+            _ => roots.push(i),
+        }
     }
-    w += "    }\n";
-    w += "    // An obstacle farther from a link's bounding sphere than the margin cannot add cost through\n";
-    w += "    // the link's spheres; the gap bounds their clearance from below, a distance grid's by its\n";
-    w += "    // box (grid_gap). Links no joint moves are not checked against the world (see `collision`\n";
-    w += "    // in cpu.rs).\n";
-    w += "    let world_gate = max(margin, 0.0);\n";
-    let checked = (0..links.len())
-        .filter(|&i| robot.sphere_ranges[i][1] > 0 && !robot.links[i].chain.is_empty());
-    for i in checked {
-        // The link's word and bit in a touch set.
-        let (word, bit) = (i / 32, 1u32 << (i % 32));
-        let _ = write!(
-            w,
-            r"    {{
-        let bl = links[{i}u].bound;
-        let bc = rot_{i} * bl.xyz + pos_{i};
-        for (var k = 0u; k < range.y; k++) {{
-            let o = obstacles[range.x + k];
-            let touch = u32(o.r0.w);
-            if (touch != 0u && {word}u < world_data[touch]
-                && (world_data[touch + {word}u + 1u] & {bit}u) != 0u) {{
-                continue;
-            }}
-            var gap = 0.0;
-            if (HAS_GRIDS && u32(o.center.w) == SDF) {{
-                gap = grid_gap(o, bc, bl.w);
-            }} else {{
-                gap = obstacle_distance(o, bc).w - bl.w;
-            }}
-            if (gap > world_gate) {{
-                wmin = min(wmin, gap);
-                continue;
-            }}
-            let first = links[{i}u].first_sphere;
-            for (var s = first + lane; s < first + links[{i}u].n_spheres; s += LANES) {{
-                let sp = spheres[s];
-                let c = rot_{i} * sp.c.xyz + pos_{i};
-                let dg = obstacle_distance(o, c);
-                let d = dg.w - sp.c.w;
-                wmin = min(wmin, d);
-                let pen = margin - d;
-                if (pen > 0.0) {{
-                    cost += w_world * pen * pen;
-                    if (gradient) {{
-                        let f = -2.0 * w_world * pen * dg.xyz;
-                        force_{i} += f;
-                        moment_{i} += cross(c, f);
-                        touched = true;
+    roots.reverse();
+    let mut subtree_has_joint = vec![false; nl];
+    let mut slots_needed = vec![1usize; nl];
+    for i in (0..nl).rev() {
+        if !active[i] {
+            continue;
+        }
+        children[i].reverse();
+        subtree_has_joint[i] = links[i].joint.actuation().is_some()
+            || children[i].iter().any(|&c| subtree_has_joint[c]);
+        // Put the heaviest joint-bearing child first so it reuses the parent's accumulator slot.
+        children[i].sort_by(|&a, &b| {
+            (slots_needed[b], subtree_has_joint[b]).cmp(&(slots_needed[a], subtree_has_joint[a]))
+        });
+        let mut need = 1usize;
+        for (idx, &c) in children[i].iter().enumerate() {
+            let child_need = if idx == 0 || !subtree_has_joint[c] {
+                slots_needed[c]
+            } else {
+                1 + slots_needed[c]
+            };
+            need = need.max(child_need);
+        }
+        slots_needed[i] = need;
+    }
+    let max_slots = roots.iter().map(|&r| slots_needed[r]).max().unwrap_or(0);
+    if !roots.is_empty() {
+        w += "    let range = world_ranges[world];\n";
+        w += "    // An obstacle farther from a link's bounding sphere than the margin cannot add cost through\n";
+        w += "    // the link's spheres; the gap bounds their clearance from below, a distance grid's by its\n";
+        w += "    // box (grid_gap). Links no joint moves are not checked against the world (see `collision`\n";
+        w += "    // in cpu.rs).\n";
+        w += "    {\n";
+        w += "        let world_gate = max(margin, 0.0);\n";
+        for s in 0..max_slots {
+            let _ = writeln!(
+                w,
+                "        var wf_{s} = vec3<f32>(0.0);\n        var wm_{s} = vec3<f32>(0.0);\n        var wh_{s} = false;"
+            );
+        }
+        struct WorldWalk<'a> {
+            robot: &'a Robot,
+            has_spheres: &'a [bool],
+            children: &'a [Vec<usize>],
+            subtree_has_joint: &'a [bool],
+        }
+        impl WorldWalk<'_> {
+            fn emit(&self, w: &mut String, node: usize, slot: usize) {
+                for (idx, &c) in self.children[node].iter().enumerate() {
+                    if idx == 0 || !self.subtree_has_joint[c] {
+                        self.emit(w, c, slot);
+                    } else {
+                        let next = slot + 1;
+                        let _ = writeln!(
+                            w,
+                            "        if (gradient) {{ wf_{next} = vec3<f32>(0.0); wm_{next} = vec3<f32>(0.0); wh_{next} = false; }}"
+                        );
+                        self.emit(w, c, next);
+                        let _ = writeln!(
+                            w,
+                            "        if (gradient && wh_{next}) {{ wf_{slot} += wf_{next}; wm_{slot} += wm_{next}; wh_{slot} = true; }}"
+                        );
+                    }
+                }
+                if self.has_spheres[node] {
+                    // The link's word and bit in a touch set.
+                    let (word, bit) = (node / 32, 1u32 << (node % 32));
+                    let _ = write!(
+                        w,
+                        r"        {{
+            let bl = links[{node}u].bound;
+            let bc = rot_{node} * bl.xyz + pos_{node};
+            for (var k = 0u; k < range.y; k++) {{
+                let o = obstacles[range.x + k];
+                let touch = u32(o.r0.w);
+                if (touch != 0u && {word}u < world_data[touch]
+                    && (world_data[touch + {word}u + 1u] & {bit}u) != 0u) {{
+                    continue;
+                }}
+                var gap = 0.0;
+                if (HAS_GRIDS && u32(o.center.w) == SDF) {{
+                    gap = grid_gap(o, bc, bl.w);
+                }} else {{
+                    gap = obstacle_distance(o, bc).w - bl.w;
+                }}
+                if (gap > world_gate) {{
+                    wmin = min(wmin, gap);
+                    continue;
+                }}
+                let first = links[{node}u].first_sphere;
+                for (var s = first + lane; s < first + links[{node}u].n_spheres; s += LANES) {{
+                    let sp = spheres[s];
+                    let c = rot_{node} * sp.c.xyz + pos_{node};
+                    let dg = obstacle_distance(o, c);
+                    let d = dg.w - sp.c.w;
+                    wmin = min(wmin, d);
+                    let pen = margin - d;
+                    if (pen > 0.0) {{
+                        cost += w_world * pen * pen;
+                        if (gradient) {{
+                            let f = -2.0 * w_world * pen * dg.xyz;
+                            wf_{slot} += f;
+                            wm_{slot} += cross(c, f);
+                            wh_{slot} = true;
+                        }}
                     }}
                 }}
             }}
         }}
-    }}
 "
-        );
+                    );
+                }
+                let link = &self.robot.links[node];
+                if let Some((dof, curve)) = link.joint.actuation() {
+                    let rate = if curve.is_linear() {
+                        format!("links[{node}u].axis.w")
+                    } else {
+                        format!("rate_{node}")
+                    };
+                    let _ = writeln!(w, "        if (gradient && wh_{slot}) {{");
+                    match link.joint {
+                        JointKind::Revolute { .. } => {
+                            let _ = writeln!(
+                                w,
+                                "            grad[{dof}u] += {rate} * dot(rot_{node} * links[{node}u].axis.xyz, wm_{slot} - cross(pos_{node}, wf_{slot}));"
+                            );
+                        }
+                        JointKind::Prismatic { .. } => {
+                            let _ = writeln!(
+                                w,
+                                "            grad[{dof}u] += {rate} * dot(rot_{node} * links[{node}u].axis.xyz, wf_{slot});"
+                            );
+                        }
+                        JointKind::Fixed => {}
+                    }
+                    w.push_str("        }\n");
+                }
+            }
+        }
+        let walk = WorldWalk {
+            robot,
+            has_spheres: &has_spheres,
+            children: &children,
+            subtree_has_joint: &subtree_has_joint,
+        };
+        for (idx, &root) in roots.iter().enumerate() {
+            if idx > 0 {
+                w += "        if (gradient) { wf_0 = vec3<f32>(0.0); wm_0 = vec3<f32>(0.0); wh_0 = false; }\n";
+            }
+            walk.emit(&mut w, root, 0);
+        }
+        w += "    }\n";
     }
-    w += "    // Likewise for link pairs whose bounding spheres are farther apart than the self margin.\n";
-    w += "    let gate = max(self_margin, 0.0);\n";
-    // One link pair: `ends` index its two links in the links buffer; `frame(e)` names end e's
-    // rotation and position, `wrench(e)` its force and moment accumulators.
-    type Names<'names> = &'names dyn Fn(usize) -> (String, String);
-    let pair = |l: &str, ends: [&str; 2], frame: Names, wrench: Names| {
-        let [a, b] = ends;
-        let ((ra, pa), (rb, pb)) = (frame(0), frame(1));
-        let ((fa, ma), (fb, mb)) = (wrench(0), wrench(1));
-        format!(
-            r"        let ba = links[{a}].bound;
+    if pairs > 0 {
+        w += "    // Likewise for link pairs whose bounding spheres are farther apart than the self margin.\n";
+        w += "    let gate = max(self_margin, 0.0);\n";
+        // One link pair: `ends` index its two links in the links buffer; `frame(e)` names end e's
+        // rotation and position. `need_a`/`need_b` say whether either side's moment about the
+        // origin is needed (common ancestor joints cancel because `(cb - ca) x g == 0` and
+        // `fa == -fb`), and `project` emits the gradient projection after the sphere loop.
+        type Names<'names> = &'names dyn Fn(usize) -> (String, String);
+        let pair =
+            |l: &str, ends: [&str; 2], frame: Names, need_a: bool, need_b: bool, project: &str| {
+                let [a, b] = ends;
+                let ((ra, pa), (rb, pb)) = (frame(0), frame(1));
+                let mut decls = String::new();
+                let mut accum = String::new();
+                if need_a || need_b {
+                    decls += "            var fb = vec3<f32>(0.0);\n";
+                    if need_a {
+                        decls += "            var ma = vec3<f32>(0.0);\n";
+                    }
+                    if need_b {
+                        decls += "            var mb = vec3<f32>(0.0);\n";
+                    }
+                    decls += "            var hit = false;\n";
+                    accum += "                        var u = vec3<f32>(1.0, 0.0, 0.0);\n";
+                    accum += "                        if (dist > 1e-9) {\n";
+                    accum += "                            u = diff / dist;\n";
+                    accum += "                        }\n";
+                    accum += "                        let g = 2.0 * w_self * pen * u;\n";
+                    accum += "                        fb += g;\n";
+                    if need_a {
+                        accum += "                        ma -= cross(ca, g);\n";
+                    }
+                    if need_b {
+                        accum += "                        mb += cross(cb, g);\n";
+                    }
+                    accum += "                        hit = true;\n";
+                }
+                format!(
+                    r"        let ba = links[{a}].bound;
         let bb = links[{b}].bound;
         let gap = length({ra} * ba.xyz + {pa} - {rb} * bb.xyz - {pb}) - ba.w - bb.w;
         if (gap > gate) {{
             smin = min(smin, gap);
         }} else {{
             let span = pairs[2u * {l} + 1u];
-            for (var k = span.x + lane; k < span.x + span.y; k += LANES) {{
+{decls}            for (var k = span.x + lane; k < span.x + span.y; k += LANES) {{
                 let pr = pairs[k];
                 let sa = spheres[pr.x];
                 let sb = spheres[pr.y];
@@ -550,99 +733,67 @@ fn collision(
                 if (pen > 0.0) {{
                     cost += w_self * pen * pen;
                     if (gradient) {{
-                        var u = vec3<f32>(1.0, 0.0, 0.0);
-                        if (dist > 1e-9) {{
-                            u = diff / dist;
-                        }}
-                        let g = 2.0 * w_self * pen * u;
-                        {fa} -= g;
-                        {ma} -= cross(ca, g);
-                        {fb} += g;
-                        {mb} += cross(cb, g);
-                        touched = true;
-                    }}
+{accum}                    }}
                 }}
             }}
-        }}
+{project}        }}
 "
-        )
-    };
-    let pairs = robot.self_link_pairs.len();
-    if pairs <= UNROLLED_LINK_PAIRS {
-        for (l, lp) in robot.self_link_pairs.iter().enumerate() {
-            let link = [lp.a, lp.b];
-            let frame = |e: usize| (format!("rot_{}", link[e]), format!("pos_{}", link[e]));
-            let wrench = |e: usize| (format!("force_{}", link[e]), format!("moment_{}", link[e]));
-            let body = pair(
-                &format!("{l}u"),
-                [&format!("{}u", lp.a), &format!("{}u", lp.b)],
-                &frame,
-                &wrench,
-            );
-            let _ = write!(w, "    {{\n{body}    }}\n");
-        }
-    } else {
-        // Too many pairs to write out: frames go into arrays indexed at run time.
-        let nl = links.len();
-        let _ = writeln!(
-            w,
-            "    var frot: array<mat3x3<f32>, {nl}>;\n    var fpos: array<vec3<f32>, {nl}>;"
-        );
-        let _ = writeln!(
-            w,
-            "    var fforce: array<vec3<f32>, {nl}>;\n    var fmoment: array<vec3<f32>, {nl}>;"
-        );
-        for i in 0..nl {
-            let _ = writeln!(w, "    frot[{i}u] = rot_{i};\n    fpos[{i}u] = pos_{i};");
-        }
-        let end = ["ab.x", "ab.y"];
-        let frame = |e: usize| (format!("frot[{}]", end[e]), format!("fpos[{}]", end[e]));
-        let wrench = |e: usize| {
-            (
-                format!("fforce[{}]", end[e]),
-                format!("fmoment[{}]", end[e]),
-            )
-        };
-        let body = pair("l", end, &frame, &wrench);
-        let _ = write!(
-            w,
-            "    for (var l = 0u; l < {pairs}u; l++) {{\n        let ab = pairs[2u * l];\n{body}    }}\n"
-        );
-        w += "    if (gradient) {\n";
-        for i in 0..nl {
-            let _ = writeln!(
-                w,
-                "        force_{i} += fforce[{i}u];\n        moment_{i} += fmoment[{i}u];"
-            );
-        }
-        w += "    }\n";
-    }
-    w += "    // Each link's wrench reaches the joints at and above it, leaves first.\n";
-    w += "    if (gradient && touched) {\n";
-    for (i, l) in links.iter().enumerate().rev() {
-        let _ = match l.joint {
-            JointKind::Revolute { dof, .. } => writeln!(
-                w,
-                "        grad[{dof}u] += {} * dot(rot_{i} * links[{i}u].axis.xyz, moment_{i} - cross(pos_{i}, force_{i}));",
-                rate(i)
-            ),
-            JointKind::Prismatic { dof, .. } => {
-                writeln!(
-                    w,
-                    "        grad[{dof}u] += {} * dot(rot_{i} * links[{i}u].axis.xyz, force_{i});",
-                    rate(i)
                 )
+            };
+        if pairs <= UNROLLED_LINK_PAIRS {
+            for (l, lp) in robot.self_link_pairs.iter().enumerate() {
+                let (a, b) = (lp.a as usize, lp.b as usize);
+                let link = [a, b];
+                let frame = |e: usize| (format!("rot_{}", link[e]), format!("pos_{}", link[e]));
+                let common = links[a]
+                    .chain
+                    .iter()
+                    .zip(&links[b].chain)
+                    .take_while(|(x, y)| x == y)
+                    .count();
+                let only_a = &links[a].chain[common..];
+                let only_b = &links[b].chain[common..];
+                let mut project = String::new();
+                if !only_a.is_empty() || !only_b.is_empty() {
+                    project += "            if (gradient && hit) {\n";
+                    for &i in only_a {
+                        project_joint(&mut project, "                ", i, "-fb", "ma");
+                    }
+                    for &i in only_b {
+                        project_joint(&mut project, "                ", i, "fb", "mb");
+                    }
+                    project += "            }\n";
+                }
+                let body = pair(
+                    &format!("{l}u"),
+                    [&format!("{a}u"), &format!("{b}u")],
+                    &frame,
+                    !only_a.is_empty(),
+                    !only_b.is_empty(),
+                    &project,
+                );
+                let _ = write!(w, "    {{\n{body}    }}\n");
             }
-            JointKind::Fixed => Ok(()),
-        };
-        if let Some(p) = l.parent {
+        } else {
+            // Too many pairs to write out: frames go into arrays indexed at run time.
             let _ = writeln!(
                 w,
-                "        force_{p} += force_{i};\n        moment_{p} += moment_{i};"
+                "    var frot: array<mat3x3<f32>, {nl}>;\n    var fpos: array<vec3<f32>, {nl}>;"
+            );
+            for i in 0..nl {
+                let _ = writeln!(w, "    frot[{i}u] = rot_{i};\n    fpos[{i}u] = pos_{i};");
+            }
+            let end = ["ab.x", "ab.y"];
+            let frame = |e: usize| (format!("frot[{}]", end[e]), format!("fpos[{}]", end[e]));
+            let project = "            if (gradient && hit) {\n                add_link_wrench(ab.x, -fb, ma);\n                add_link_wrench(ab.y, fb, mb);\n            }\n";
+            let body = pair("l", end, &frame, true, true, project);
+            let _ = write!(
+                w,
+                "    for (var l = 0u; l < {pairs}u; l++) {{\n        let ab = pairs[2u * l];\n{body}    }}\n"
             );
         }
     }
-    w += "    }\n    return vec3<f32>(cost, wmin, smin);\n}\n";
+    w += "    return vec3<f32>(cost, wmin, smin);\n}\n";
     w
 }
 
