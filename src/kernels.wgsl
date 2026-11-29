@@ -608,7 +608,10 @@ fn ik_step(target_base: u32, world: u32, lid: u32, lane: u32) {
 // no early returns, because the lanes meet at barriers: invocations past the end work on the last
 // configuration and write nothing.
 override LANES: u32 = 1u;
-var<workgroup> grads: array<f32, WORKGROUP * MAX_DOF>;
+// What the lanes of a configuration pass each other, STAGED joints a round in STAGES rounds: a
+// robot's joints in one round where the adapter's workgroup memory holds a float per thread and
+// joint (`staged_joints` in gpu.rs), as it does for most.
+var<workgroup> grads: array<f32, WORKGROUP * STAGED>;
 
 // The configuration and lane of invocation `thread` among `configurations`, and whether it has
 // work of its own.
@@ -638,49 +641,59 @@ fn group_collision(lid: u32, c: vec3<f32>) -> vec3<f32> {
     return partial[lid & ~(lanes - 1u)].xyz;
 }
 
-// Sums the lanes' partial gradients in `grad`; every lane gets the total.
+// Sums the lanes' partial gradients in `grad`; every lane gets the total. A round past the joints'
+// end reads the last joint again and writes nothing; its indices are clamped as well as guarded,
+// because a constant index past an array's end does not validate even where it is never reached.
 fn group_grad(lid: u32) {
     let lanes = LANES;
-    let n = MAX_DOF;
     if (lanes == 1u) {
         return;
     }
-    workgroupBarrier();
-    for (var j = 0u; j < n; j++) {
-        grads[lid * MAX_DOF + j] = grad[j];
-    }
-    workgroupBarrier();
-    for (var stride = lanes / 2u; stride > 0u; stride >>= 1u) {
-        if ((lid & (lanes - 1u)) < stride) {
-            for (var j = 0u; j < n; j++) {
-                grads[lid * MAX_DOF + j] += grads[(lid + stride) * MAX_DOF + j];
-            }
+    for (var c = 0u; c < STAGES; c++) {
+        let base = c * STAGED;
+        workgroupBarrier();
+        for (var j = 0u; j < STAGED; j++) {
+            grads[lid * STAGED + j] = grad[min(base + j, MAX_DOF - 1u)];
         }
         workgroupBarrier();
-    }
-    let first = (lid & ~(lanes - 1u)) * MAX_DOF;
-    for (var j = 0u; j < n; j++) {
-        grad[j] = grads[first + j];
+        for (var stride = lanes / 2u; stride > 0u; stride >>= 1u) {
+            if ((lid & (lanes - 1u)) < stride) {
+                for (var j = 0u; j < STAGED; j++) {
+                    grads[lid * STAGED + j] += grads[(lid + stride) * STAGED + j];
+                }
+            }
+            workgroupBarrier();
+        }
+        let first = (lid & ~(lanes - 1u)) * STAGED;
+        for (var j = 0u; j < STAGED; j++) {
+            if (base + j < MAX_DOF) {
+                grad[min(base + j, MAX_DOF - 1u)] = grads[first + j];
+            }
+        }
     }
 }
 
 // Gives every lane of a configuration the configuration its first lane has in `q`.
 fn lead(lid: u32) {
     let lanes = LANES;
-    let n = MAX_DOF;
     if (lanes == 1u) {
         return;
     }
-    workgroupBarrier();
-    if ((lid & (lanes - 1u)) == 0u) {
-        for (var j = 0u; j < n; j++) {
-            grads[lid * MAX_DOF + j] = q[j];
+    for (var c = 0u; c < STAGES; c++) {
+        let base = c * STAGED;
+        workgroupBarrier();
+        if ((lid & (lanes - 1u)) == 0u) {
+            for (var j = 0u; j < STAGED; j++) {
+                grads[lid * STAGED + j] = q[min(base + j, MAX_DOF - 1u)];
+            }
         }
-    }
-    workgroupBarrier();
-    let first = (lid & ~(lanes - 1u)) * MAX_DOF;
-    for (var j = 0u; j < n; j++) {
-        q[j] = grads[first + j];
+        workgroupBarrier();
+        let first = (lid & ~(lanes - 1u)) * STAGED;
+        for (var j = 0u; j < STAGED; j++) {
+            if (base + j < MAX_DOF) {
+                q[min(base + j, MAX_DOF - 1u)] = grads[first + j];
+            }
+        }
     }
 }
 
