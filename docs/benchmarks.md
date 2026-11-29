@@ -157,6 +157,10 @@ By batch size, end to end, in solved problems per second (the best of the same r
 
 For this workload the CPU is faster at small batches; the Radeon overtakes its CPU at 64 problems per call and the M4 Pro's GPU its own at 512.
 
+### On a Raspberry Pi 5
+
+The same 512 problems on a Raspberry Pi 5 (16 GB, four Cortex-A76 cores, Raspberry Pi OS on Debian 13), the CPU device on its four threads: IK at 127,913 seeds a second, planning at 28,527 problems a second, and 1,772 solved problems a second end to end, the same 484 of 512 solved and all of them planned. `cargo run --release --example latency -- --cpu` there: IK of one target with collision spheres and the push away from obstacles in 0.377 ms, plans of 16 problems of 4 optimized seeds in 80.6 ms. Each figure is the best of three runs back to back on 2026-11-29 at 01d4f77, at a 1-minute load of about 4 (the runs' own threads), the board at 47 °C with its fan on automatic and never throttled (`vcgencmd get_throttled` read `0x0` after). Its GPU is not used: batchplan needs 12 storage buffers per shader stage and the Pi's V3D allows 8 ([devices](devices.md)).
+
 ## Tool paths
 
 `examples/tool_paths.rs` times `follow` on the Panda from its ready pose: 64 straight 10 cm moves in random directions, and 64 pours (half a radian about a random axis while the hand moves 3 mm). A move at a time on a one-thread device is the median over the 64 of each one's median of five; a batch of 64 on every thread, the median of 200 calls after 20. Each figure is the best of three runs on 2026-11-29 at 01d4f77, on the Ryzen at a load of 21 to 29 and on the M4 Pro at 17 to 26, the runs' own threads included.
