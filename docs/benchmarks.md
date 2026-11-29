@@ -159,12 +159,12 @@ For this workload the CPU is faster at small batches; the Radeon overtakes its C
 
 ## Tool paths
 
-`examples/tool_paths.rs` times `follow` on the Panda from its ready pose: 64 straight 10 cm moves in random directions, and 64 pours (half a radian about a random axis while the hand moves 3 mm). A move at a time on a one-thread device is the median over the 64 of each one's median of five; a batch of 64 on every thread, the median of 200 calls after 20.
+`examples/tool_paths.rs` times `follow` on the Panda from its ready pose: 64 straight 10 cm moves in random directions, and 64 pours (half a radian about a random axis while the hand moves 3 mm). A move at a time on a one-thread device is the median over the 64 of each one's median of five; a batch of 64 on every thread, the median of 200 calls after 20. Each figure is the best of three runs on 2026-11-29 at 01d4f77, on the Ryzen at a load of 21 to 29 and on the M4 Pro at 17 to 26, the runs' own threads included.
 
 | Machine | One move, one thread | 64 moves | 64 pours |
 |---|---|---|---|
-| Ryzen AI Max+ 395, 32 threads (at 2c98826) | 0.042 ms | 0.27 ms | 0.20 ms |
-| M4 Pro, 14 threads (at bf2f5b9, the median of three runs) | 0.035 ms | 0.37 ms | 0.24 ms |
+| Ryzen AI Max+ 395, 32 threads | 0.041 ms | 0.28 ms | 0.20 ms |
+| M4 Pro, 14 threads | 0.035 ms | 0.37 ms | 0.23 ms |
 
 These are end-to-end `follow` measurements, including path construction and checking.
 
@@ -189,20 +189,20 @@ No joint of these moves meets its limit, and they take what they took before `fo
 
 ## Picking and placing
 
-`examples/tasks.rs` picks a box out of clutter on 64 random tabletops and sets it down at a free spot: a table, a box 3–7 cm wide and 4–10 cm tall, 2–5 more boxes up to 30 cm tall, and a spot 12 cm clear of them. Each `pick` tries every grasp `grasps` proposes for the box (16 or 24), each `place` both of its turns at the spot (`place_poses`). Times are the best of five calls of each size, after a first call that compiles the GPU's kernels: on the Ryzen and its Radeon the median of three runs, each started with the machine's load under 6; on the M4 Pro the median of five runs of the one-unit build, at a load of 6.7 to 21.
+`examples/tasks.rs` picks a box out of clutter on 64 random tabletops and sets it down at a free spot: a table, a box 3–7 cm wide and 4–10 cm tall, 2–5 more boxes up to 30 cm tall, and a spot 12 cm clear of them. Each `pick` tries every grasp `grasps` proposes for the box (16 or 24), each `place` both of its turns at the spot (`place_poses`). Times are the best of five calls of each size, after a first call that compiles the GPU's kernels, and the best of three runs of the one-unit build on 2026-11-29 at 01d4f77: on the Ryzen and its Radeon at a load of 19 to 29 (with glibc's heap trimming off, three more runs were within the runs' spread), on the M4 Pro at 17 to 26, the runs' own threads included.
 
 | Device | Pick, 1 task | 16 | 64 | Place, 1 task | 16 | Through |
 |---|---|---|---|---|---|---|
-| Ryzen AI Max+ 395, 32 threads | 6.8 ms | 82 ms | 323 ms | 2.4 ms | 12.1 ms | 63 of 64 picks, every place |
-| Radeon 8060S | 9.6 ms | 31 ms | 107 ms | 6.7 ms | 17.2 ms | the same |
-| M4 Pro, 14 threads | 4.5 ms | 36.2 ms | 138 ms | 1.8 ms | 8.8 ms | the same |
-| M4 Pro's GPU | 6.4 ms | 24.3 ms | 89.6 ms | 3.9 ms | 10.7 ms | the same |
+| Ryzen AI Max+ 395, 32 threads | 3.8 ms | 26.9 ms | 104 ms | 2.1 ms | 8.0 ms | 63 of 64 picks, every place |
+| Radeon 8060S | 4.7 ms | 13.3 ms | 45.4 ms | 3.7 ms | 9.7 ms | the same |
+| M4 Pro, 14 threads | 4.2 ms | 34.7 ms | 131 ms | 1.6 ms | 8.2 ms | the same |
+| M4 Pro's GPU | 5.4 ms | 20.9 ms | 76.9 ms | 3.6 ms | 9.9 ms | the same |
 
 The failed pick has every grasp blocked or out of reach. Grasp IK dominates picking; the GPU gains from batching tasks. Place candidates are checked with their held objects, grouped by hold.
 
 ## Turning things about a line
 
-`examples/turns.rs` turns things with the Panda (`turn`): a knob, a bar 9 × 2.5 cm standing 3 cm proud of a dial 9 cm across on a box, its grips found on what two 640×480 depth images see (`grasps_on`, `narrow`, the floor at the dial's top) and ordered by their moment about its axis (`Grasp::moment`), turned a quarter turn about the axis; a cap 4 cm across unscrewed half a turn up a thread of 5 mm a turn; a lever 15 cm long swung 60 degrees about its hinge; a wheel 20 cm across turned 45 degrees by its rim, these three by the grips `grasps` proposes; and 64 such knobs at random places and turns, each in a world of its own, in one call. Times are the quickest of five calls in the one-unit build: on the M4 Pro with its 14 threads, the least of twelve runs in two sessions on 2026-11-26 (one on battery, one on the charger, which agreed), the CPU device at a load of 1.8 to 9.6 and its GPU (Metal) at 3.3 to 11.0; and on the Ryzen AI Max+ 395 with its 32 threads, the least of six runs, the CPU device at 1.13 to 16.53 and its Radeon 8060S (RADV) at 15.62 to 21.14, most of it the runs' own threads. "First plan" is the call with `enough: Some(1)`, which tries the grips in their order 32 at a time; the cap's, the lever's and the wheel's times are every grip's and the first plan's. The table was measured again on 2026-11-28, when `follow` came to retry a pose its clamped steps stop short of with a step clamped, holding the joints at their limits (the counts above): the least of two to six runs of each, alternated with as many of the code before, on the M4 Pro's CPU at a load of 8.9 to 12.3 and its GPU at 11.5 to 14.6, and on the Radeon at 6.2 to 8.6. The Ryzen's CPU row was measured on 2026-11-29, when a path that has taken the retry came to solve within the ranges from then on, which made the cap 15 to 20% quicker on the Ryzen, the wheel 15% and the 64 knobs 7%: the least of two runs at a load of 2.2 to 17.5, alternated with the code before, against which the cap took 30 to 45% longer, the lever and the wheel 5 to 15%, the 64 knobs 12 to 13% and the knob the same. A pose the clamped steps fail at with a step clamped is reached for again, whether the retry gets there or not. Of the steps' time over the whole example, summed over threads (one instrumented run of each on an M3 Max), the paths that meet no limit took 32 µs each with and without the retry; those that meet one, 65 µs each before, 183 when every pose was clamped first and 103 since a path that has taken the retry solves within the ranges.
+`examples/turns.rs` turns things with the Panda (`turn`): a knob, a bar 9 × 2.5 cm standing 3 cm proud of a dial 9 cm across on a box, its grips found on what two 640×480 depth images see (`grasps_on`, `narrow`, the floor at the dial's top) and ordered by their moment about its axis (`Grasp::moment`), turned a quarter turn about the axis; a cap 4 cm across unscrewed half a turn up a thread of 5 mm a turn; a lever 15 cm long swung 60 degrees about its hinge; a wheel 20 cm across turned 45 degrees by its rim, these three by the grips `grasps` proposes; and 64 such knobs at random places and turns, each in a world of its own, in one call. Times are the quickest of five calls in the one-unit build, the least of three runs on 2026-11-29 at 01d4f77: on the M4 Pro with its 14 threads, the CPU device and its GPU (Metal) at a load of 17 to 26; and on the Ryzen AI Max+ 395 with its 32 threads, the CPU device and its Radeon 8060S (RADV) at 17 to 30, the runs' own threads included (with glibc's heap trimming off, three more runs of each were within their spread). "First plan" is the call with `enough: Some(1)`, which tries the grips in their order 32 at a time; the cap's, the lever's and the wheel's times are every grip's and the first plan's. Since `follow` retries a pose its clamped steps stop short of with a step clamped, holding the joints at their limits (the counts above), a pose the clamped steps fail at with a step clamped is reached for again, whether the retry gets there or not, and a path that has taken the retry solves within the ranges from then on: against the code before the retry, in alternated runs on the Ryzen on 2026-11-29, the cap took 30 to 45% longer, the lever and the wheel 5 to 15%, the 64 knobs 12 to 13% and the knob the same. Of the steps' time over the whole example, summed over threads (two instrumented runs of each on the M4 Pro, the lesser), the paths that meet no limit took 29 µs each with and without the retry; those that meet one, 59 µs each before and 93 since.
 
 | | Grips | Through | Where the rest stop |
 |---|---|---|---|
@@ -214,10 +214,10 @@ The failed pick has every grasp blocked or out of reach. Grasp IK dominates pick
 
 | Device | Knob, every grip | Knob, first plan | Cap | Lever | Wheel | 64 knobs, first plans |
 |---|---|---|---|---|---|---|
-| M4 Pro, 14 threads | 502 ms | 17.9 ms | 19.5 / 20.1 ms | 7.2 / 7.1 ms | 7.6 / 7.7 ms | 1,071 ms |
-| M4 Pro's GPU | 510 ms | 21.9 ms | 22.7 / 24.4 ms | 9.3 / 8.5 ms | 9.3 / 9.5 ms | 1,109 ms |
-| Ryzen AI Max+ 395, 32 threads | 361 ms | 14.2 ms | 15.8 / 15.2 ms | 7.0 / 6.1 ms | 6.8 / 6.6 ms | 848 ms |
-| Radeon 8060S | 354 ms | 16.8 ms | 20.4 / 20.2 ms | 8.6 / 8.2 ms | 9.0 / 9.0 ms | 857 ms |
+| M4 Pro, 14 threads | 440 ms | 16.5 ms | 16.2 / 16.1 ms | 6.2 / 6.1 ms | 6.8 / 6.7 ms | 977 ms |
+| M4 Pro's GPU | 453 ms | 20.4 ms | 19.3 / 18.9 ms | 7.7 / 7.5 ms | 8.5 / 8.4 ms | 970 ms |
+| Ryzen AI Max+ 395, 32 threads | 362 ms | 14.3 ms | 15.5 / 14.7 ms | 6.6 / 6.1 ms | 6.8 / 6.6 ms | 848 ms |
+| Radeon 8060S | 351 ms | 15.7 ms | 16.8 / 17.3 ms | 7.8 / 7.7 ms | 8.0 / 7.4 ms | 800 ms |
 
 The counts are the same on both devices of each machine and on every run, but at the knob the two machines differ: of its 972 grips, 799 make its turn from the configuration IK finds nearest the start, which a pick would take, and 834 from some configuration IK finds at the grip, all of which get past the turn, on the M4 Pro, and 797 and 836 on the Ryzen; the cap, the lever, the wheel and the 64 knobs are alike on both. Every configuration IK finds at a grasp is followed through the turn: at the knob, 4 to 35 at the default IK's 64 seeds on the M4 Pro and 5 to 36 on the Ryzen, the median 19 on both, over the 859 grips it finds any at (the example prints it), so following them is most of a call that tries every grip; one that stops at its first plan tries 32 grips.
 
@@ -323,7 +323,7 @@ The budget does not cap what a hand holds: each shape takes what its tolerance t
 
 ## Joining motions
 
-`examples/join.rs` [joins](planning.md#joining-motions) pick-like motions on one arm in free space: a transit planned from home or the last pre-grasp to a random pre-grasp configuration, then the hand's straight move in along its z (5 cm on the reBot, 3 cm on the SO-101); or the straight move back out, then the transit to the next pre-grasp. Each sequence is timed with its motions one after another, and joined; the Ryzen AI Max+ 395, 32 threads, three runs each started with the machine's load under 6.
+`examples/join.rs` [joins](planning.md#joining-motions) pick-like motions on one arm in free space: a transit planned from home or the last pre-grasp to a random pre-grasp configuration, then the hand's straight move in along its z (5 cm on the reBot, 3 cm on the SO-101); or the straight move back out, then the transit to the next pre-grasp. Each sequence is timed with its motions one after another, and joined; the Ryzen AI Max+ 395, 32 threads, three runs on 2026-11-29 at 01d4f77, at a load of 16 to 23 (the runs' own threads included), the counts the same in each.
 
 | Blend radius | reBot B601-DM, 60 sequences: joined | Sooner, mean (most) | SO-101, 34 sequences: joined | Sooner, mean (most) |
 |---|---|---|---|---|
@@ -331,8 +331,8 @@ The budget does not cap what a hand holds: each shape takes what its tolerance t
 | 5 cm | 52 | 5.8% (15.0%) | 33 | 8.4% (17.0%) |
 | 10 cm | 45 | 5.6% (19.9%) | 29 | 7.1% (18.3%) |
 
-No sequence finished later than running its motions separately. Joining took 15–23 ms for the
-reBot batch and 7–9 ms for the SO-101 batch. Tight turns may retain their stops when a blend
+No sequence finished later than running its motions separately. Joining took 12–14 ms for the
+reBot batch and 6–8 ms for the SO-101 batch, the best of the runs at each radius. Tight turns may retain their stops when a blend
 cannot improve duration under the jerk limit.
 
 ## Replanning while moving
@@ -429,15 +429,15 @@ under 1% is where the code sits. Every trajectory is the same to the bit (a dige
 maps of 212 plans, their stops, caps near their ends and 48 replans, on both machines and builds).
 
 On, the same examples with `--torque`, and `--payload 3` carrying a 3 kg block 6 cm out from the
-palm (the Panda's rating), three rounds, the best, at a load of 5.7 to 10.5 on the Ryzen and 6.3 to
-8.1 on the M4 Pro:
+palm (the Panda's rating), the best of three runs on 2026-11-29 at 01d4f77, at a load of 17 to 27 on
+the Ryzen and 18 to 23 on the M4 Pro (the timing runs on one thread; the load is other work):
 
 | | Ryzen, off | `--torque` | `--payload 3` | M4 Pro, off | `--torque` | `--payload 3` |
 |---|---:|---:|---:|---:|---:|---:|
-| Planned from rest (438) | 236 µs | 452 µs | 526 µs | 174 µs | 346 µs | 403 µs |
-| The hand's straight moves (121) | 180 µs | 425 µs | 429 µs | 125 µs | 323 µs | 325 µs |
-| Replanned while moving (61) | 348 µs | 593 µs | 830 µs | 255 µs | 453 µs | 646 µs |
-| Stopped a quarter of the way (438) | 741 µs | 933 µs | 1,147 µs | 558 µs | 715 µs | 899 µs |
+| Planned from rest (438) | 234 µs | 451 µs | 525 µs | 174 µs | 342 µs | 404 µs |
+| The hand's straight moves (121) | 186 µs | 444 µs | 448 µs | 129 µs | 337 µs | 340 µs |
+| Replanned while moving (61) | 345 µs | 593 µs | 830 µs | 254 µs | 454 µs | 639 µs |
+| Stopped a quarter of the way (438) | 743 µs | 931 µs | 1,146 µs | 557 µs | 713 µs | 898 µs |
 
 The time goes to the inverse dynamics at every stage, the table of `A`, `B` and `G` (one
 kinematics pass and one sweep per stage: 0.45 µs on the Ryzen and 0.37 µs on the M4 Pro for the
