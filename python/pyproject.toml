@@ -58,5 +58,3 @@ known-first-party = ["batchplan", "conftest", "oracle"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-# The oracle (oracle/), a release check beside the package, which one test runs.
-pythonpath = ["."]
