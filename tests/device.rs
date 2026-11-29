@@ -193,6 +193,15 @@ fn malformed_batches_are_errors_on_every_device() {
             "a sheet of no thickness",
             held(Obstacle::cuboid(at, Vec3::new(0.03, 0.03, 0.0)), Some(0.0)),
         ),
+        // Accepted, the object's spheres would stand in for that link's, and what the link
+        // collides with would go unchecked.
+        (
+            "a name a link already has",
+            AttachedObject {
+                name: "panda_link3".into(),
+                ..held(Obstacle::cuboid(at, Vec3::splat(0.02)), None)
+            },
+        ),
     ] {
         let attached = robot.attach(&object).map(|_| ());
         assert!(
@@ -248,6 +257,19 @@ fn malformed_batches_are_errors_on_every_device() {
                 Err(Error::Input(_))
             ),
             "{name}: a configuration that is not finite"
+        );
+        // Accepted, a margin that is no number gives a penetrating configuration no cost and no
+        // gradient.
+        let no_margin = CollisionWeights {
+            margin: f32::NAN,
+            ..none
+        };
+        assert!(
+            matches!(
+                d.evaluate(&worlds, &[0], &q, &no_margin),
+                Err(Error::Input(_))
+            ),
+            "{name}: a margin that is not a number"
         );
         let target = robot.ee_pose(&q, 0);
         assert!(

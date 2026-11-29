@@ -10,7 +10,8 @@ use std::ops::Range;
 use batchplan::datagen::{self, Handover, Origin, PickPlace, PickPlaceOptions, RecoveryOptions};
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionWeights, Device, Obstacle, Pick, Place, Pose, TaskOptions, TaskStep, Touch, World,
+    CollisionWeights, Device, Error, Obstacle, Pick, Place, Pose, TaskOptions, TaskStep, Touch,
+    World,
 };
 use glam::{Mat3, Quat, Vec3};
 
@@ -874,4 +875,26 @@ fn reset_states_carry_the_block_in_the_hand_holding_it() {
             d.name()
         );
     }
+}
+
+/// A place pose that is not upright is refused: carried out, the object would be set down tilted
+/// on the table and exported as a demonstration.
+#[test]
+fn a_tilted_place_is_refused() {
+    let robot = common::panda().unwrap();
+    let d = Device::cpu(&robot).unwrap();
+    let (worlds, tasks) = scenes(1);
+    let tilted = PickPlace {
+        place: Pose {
+            rotation: Quat::from_rotation_x(0.5),
+            ..tasks[0].place
+        },
+        ..tasks[0].clone()
+    };
+    let refused = datagen::pick_and_place(&d, &worlds, &[tilted], &PickPlaceOptions::default());
+    assert!(
+        matches!(refused, Err(Error::Input(_))),
+        "{:?}",
+        refused.err()
+    );
 }

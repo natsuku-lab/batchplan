@@ -4,10 +4,11 @@
 #[path = "../examples/common/mod.rs"]
 mod common;
 
+use batchplan::datagen::{self, DemoOptions};
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionWeights, Device, IkOptions, IkProblem, Obstacle, Part, PlanOptions, PlanProblem, Pose,
-    Robot, RobotOptions, Trajectory, World, Worlds,
+    CollisionWeights, Device, Error, IkOptions, IkProblem, Obstacle, Part, PlanOptions,
+    PlanProblem, Pose, Robot, RobotOptions, Trajectory, World, Worlds,
 };
 use glam::{Quat, Vec3};
 
@@ -482,4 +483,23 @@ fn plans_hold_an_arm_still() {
             d.name()
         );
     }
+}
+
+#[test]
+fn reach_demonstrations_need_a_first_hand_target() {
+    let robot = two_arms();
+    let cpu = Device::cpu(&robot).unwrap();
+    let worlds = cpu.upload(&[World::default()]).unwrap();
+    let goals = [IkProblem {
+        world: 0,
+        targets: vec![None, Some(robot.ee_pose(robot.default_q(), 1))],
+        seed: None,
+        hold: vec![],
+        holding: None,
+    }];
+    let err = datagen::demonstrations(&cpu, &worlds, &goals, &DemoOptions::default()).unwrap_err();
+    assert!(
+        matches!(err, Error::Input(_)),
+        "a goal for the second hand alone is refused, not {err:?}"
+    );
 }
