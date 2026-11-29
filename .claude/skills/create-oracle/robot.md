@@ -29,7 +29,7 @@ Done when the reach of step 5 tracks at a few mrad.
 - `Hand.gap` is the pads' distance apart at those joint values: measure it in MuJoCo, between the pads' inner faces, rather than reading it off a datasheet.
 - A site that already has z along the fingers and y along their travel still takes a `Frame` in the description: one at the identity pose (`Frame(name, site, Pose.IDENTITY)`).
 - `robot.hand_links` and `robot.finger_links` may name frames the loader made where a joint sits off its body's origin, which are no MuJoCo body; and a linkage gripper's finger links include its drivers and spring links. The oracle lets every finger link touch what the hand grasps, so for such a gripper narrow `Oracle.contact_pairs` to the pads' bodies, or the check of unwanted contacts is looser than it reads.
-- **Tolerances for the fingers:** name the links that touch what is grasped (the pads, and the links holding them) at about 3 mm, a linkage's other links looser (5 to 6 mm), and the gripper's base at about a centimeter; 2 mm costs well over a hundred spheres a link. Then take the budget the load error names.
+- **Tolerances for the fingers:** [`spheres.md`](spheres.md#tolerances-link-by-link) gives them link by link, and what a tight one costs.
 
 ## A home configuration
 
