@@ -41,6 +41,13 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Fixed
 
+- `evaluate` on a CPU device handed every batch to the device's threads, however small: a call of
+  a few configurations waited on them and set them spinning. It now checks a batch of up to 16
+  on the calling thread, to the same bits. On `Device::cpu`, a `servo` step (median) takes 2.9 to
+  4.1 µs without collision spheres, 6.8 to 9.5 µs with them and 8.4 to 12.5 µs when slowing,
+  where it took 25 to 35, 27 to 35 and 36 to 42 µs (M4 Pro and Ryzen); `evaluate` of 9
+  configurations with spheres takes 6 to 8 µs rather than 19 to 32.
+
 - A link whose self-collision buffer is negative, narrowing its spheres for the robot's own
   checks, could pass through a world obstacle unseen: the bounding sphere every check rules a
   link out by was narrowed with them, so `evaluate`, IK, searches and the GPU kernels skipped the

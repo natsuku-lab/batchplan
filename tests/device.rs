@@ -865,6 +865,20 @@ fn evaluation_does_not_depend_on_the_batch() {
             "{}: gradient",
             d.name()
         );
+        // The CPU checks a batch this small on the calling thread, a larger one on its pool: the
+        // same code, so the same bits.
+        if d.name().starts_with("cpu") {
+            for k in 1..=130 {
+                let small = d.evaluate(&worlds, &vec![0; k], &q[..k * n], &w).unwrap();
+                assert!(
+                    small.world_clearance == batched.world_clearance[..k]
+                        && small.self_clearance == batched.self_clearance[..k]
+                        && small.cost == batched.cost[..k]
+                        && small.gradient == batched.gradient[..k * n],
+                    "{k} configurations differ from the same in a large batch"
+                );
+            }
+        }
     }
 }
 

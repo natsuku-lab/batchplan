@@ -36,12 +36,22 @@ type Lanes8<'a> = (&'a mut [[f32; 2]], (&'a [f32], &'a [u32]));
 /// Batches of clearances checked on the calling thread rather than the pool's.
 const SMALL_BATCH: usize = 1024;
 
+/// Batches of configurations `evaluate` checks on the calling thread rather than the pool's. On a
+/// device of a thread per core, with the Panda's spheres among three boxes, the calling thread
+/// took 1.8, 8.2, 14 and 27 µs for 1, 9, 16 and 32 configurations on the Ryzen, the pool 6.5, 19,
+/// 15 and 16 µs; on the M4 Pro the calling thread was faster up to 64 (39 µs against 49), the
+/// pool from 128. The smaller of the two; without spheres the calling thread is faster further.
+const SMALL_EVALUATION: usize = 16;
+
 pub(crate) struct CpuBackend {
     robot: Robot,
     /// The robot prepared for checking eight configurations at a time.
     lanes: Arc<Lanes>,
     /// All batched work runs here, never on rayon's global pool.
     pool: Arc<ThreadPool>,
+    /// The working memory of a batch `evaluate` checks on the calling thread, kept for the next;
+    /// a call that finds it in use makes its own.
+    spare: Mutex<Option<Scratch>>,
 }
 
 impl CpuBackend {
@@ -104,6 +114,7 @@ impl CpuBackend {
             robot: robot.clone(),
             lanes: Arc::new(Lanes::new(robot)),
             pool: Arc::new(pool),
+            spare: Mutex::new(None),
         })
     }
 }
@@ -1953,6 +1964,7 @@ impl Backend for CpuBackend {
             robot: robot.clone(),
             lanes: Arc::new(Lanes::new(robot)),
             pool: self.pool.clone(),
+            spare: Mutex::new(None),
         }))
     }
 
@@ -1980,6 +1992,37 @@ impl Backend for CpuBackend {
             cost: vec![0.0; items],
             gradient: vec![0.0; items * n],
         };
+        let one = |scratch: &mut Scratch, qi: &[f32], s: u32, g: &mut [f32]| {
+            self.robot.fk_into(qi, &mut scratch.fk);
+            let world = &prepared[s as usize];
+            let c = collision::<true, true>(
+                &self.robot,
+                world,
+                &scratch.fk,
+                w,
+                g,
+                &mut scratch.collision,
+            );
+            (c.world_clearance, c.self_clearance, c.cost)
+        };
+        if items <= SMALL_EVALUATION {
+            // Handing a batch this small to the pool's threads costs more than checking it here.
+            let kept = self
+                .spare
+                .try_lock()
+                .ok()
+                .and_then(|mut spare| spare.take());
+            let mut scratch = kept.unwrap_or_else(|| Scratch::new(&self.robot));
+            for i in 0..items {
+                let (qi, g) = (&q[i * n..][..n], &mut out.gradient[i * n..][..n]);
+                (out.world_clearance[i], out.self_clearance[i], out.cost[i]) =
+                    one(&mut scratch, qi, item_world[i], g);
+            }
+            if let Ok(mut spare) = self.spare.try_lock() {
+                *spare = Some(scratch);
+            }
+            return Ok(out);
+        }
         let rows = out
             .world_clearance
             .par_iter_mut()
@@ -1991,17 +2034,7 @@ impl Backend for CpuBackend {
                 .for_each_init(
                     || Scratch::new(&self.robot),
                     |scratch, ((((wc, sc), cost), g), (qi, &s))| {
-                        self.robot.fk_into(qi, &mut scratch.fk);
-                        let world = &prepared[s as usize];
-                        let c = collision::<true, true>(
-                            &self.robot,
-                            world,
-                            &scratch.fk,
-                            w,
-                            g,
-                            &mut scratch.collision,
-                        );
-                        (*wc, *sc, *cost) = (c.world_clearance, c.self_clearance, c.cost);
+                        (*wc, *sc, *cost) = one(scratch, qi, s, g);
                     },
                 )
         });
