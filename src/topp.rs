@@ -352,15 +352,11 @@ fn timed_map<T: TorqueLimits>(
                     }
                 }
             }
-            let floor = torque.bound(i, &mut b);
             let mut own = (f64::NEG_INFINITY, f64::INFINITY);
             let ordered = b
                 .lower
                 .iter()
                 .all(|&l| b.upper.iter().all(|&u| narrow(l, u, &mut own)));
-            if let Some(floor) = floor {
-                own.0 = own.0.max(floor);
-            }
             b.own = ordered.then_some(own);
             b
         })
@@ -368,6 +364,7 @@ fn timed_map<T: TorqueLimits>(
     if let Some(hand) = hand {
         hand.slow_around(&mut stage_bounds);
     }
+    torque.restrict(&mut stage_bounds);
     // The next stage's interval as a lower and an upper line: next.0 <= x + 2 step u <= next.1.
     let next_lines = |next: (f64, f64)| {
         (
@@ -965,9 +962,8 @@ trait TorqueLimits: Copy {
     /// Whether it keeps any.
     const KEPT: bool;
 
-    /// Adds stage `i`'s torque limits to its bounds ([`Torques::lines`]): the least x they
-    /// allow, `None` without them.
-    fn bound(self, i: usize, b: &mut Bounds) -> Option<f64>;
+    /// Adds each stage's torque limits to its bounds ([`Torques::lines`]).
+    fn restrict(self, stages: &mut [Bounds]);
 
     /// The share of the room past gravity's torque the motion at `s` (ṡ = `sd`, s̈ = `sdd`)
     /// takes of the limits scaled by `scale` ([`Torques::ratio`]), or 0 where it can take no more
@@ -983,9 +979,7 @@ impl TorqueLimits for Unlimited {
     const KEPT: bool = false;
 
     #[inline(always)]
-    fn bound(self, _: usize, _: &mut Bounds) -> Option<f64> {
-        None
-    }
+    fn restrict(self, _: &mut [Bounds]) {}
 
     #[inline(always)]
     fn share(self, _: f32, _: f32, _: f32, _: f32, _: f32) -> f32 {
@@ -996,8 +990,16 @@ impl TorqueLimits for Unlimited {
 impl TorqueLimits for &Torques {
     const KEPT: bool = true;
 
-    fn bound(self, i: usize, b: &mut Bounds) -> Option<f64> {
-        Some(self.lines(i, b))
+    fn restrict(self, stages: &mut [Bounds]) {
+        for (i, b) in stages.iter_mut().enumerate() {
+            let floor = self.lines(i, b);
+            let mut own = (floor, f64::INFINITY);
+            let ordered = b
+                .lower
+                .iter()
+                .all(|&l| b.upper.iter().all(|&u| narrow(l, u, &mut own)));
+            b.own = ordered.then_some(own);
+        }
     }
 
     fn share(self, s: f32, sd: f32, sdd: f32, scale: f32, under: f32) -> f32 {
