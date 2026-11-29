@@ -189,6 +189,22 @@ impl PlanOptions {
     }
 }
 
+/// Floats of optimizer state a GPU keeps for one path of `points` control points (`lbfgs_stride` in
+/// kernels.wgsl): the collision gradient per sample, the line search's costs, the L-BFGS vectors
+/// and six scalars. `None` past half of what a `u32` indexes: the kernels index it by `u32`, and
+/// their loops that step a workgroup at a time end only while their bounds stay that far below
+/// where a counter wraps.
+pub(crate) fn path_state(points: usize, dof: usize, o: &PlanOptions) -> Option<usize> {
+    let samples = points.checked_sub(3)?.checked_mul(o.samples_per_span)?;
+    let per_sample = dof.checked_add(LINE_SEARCH.len())?;
+    let vectors = (4 + 2 * o.history).checked_mul(points)?.checked_mul(dof)?;
+    let floats = samples
+        .checked_mul(per_sample)?
+        .checked_add(vectors)?
+        .checked_add(6)?;
+    (floats <= i32::MAX as usize).then_some(floats)
+}
+
 /// A path from a start to a goal, in one world.
 #[derive(Clone, Debug)]
 pub struct PlanProblem {

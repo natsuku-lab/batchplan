@@ -22,7 +22,7 @@ use crate::ik::IkOptions;
 use crate::lanes::Lanes;
 use crate::robot::{JointKind, Robot};
 use crate::sdf::{self, DepthImage, Layout, Occlusion, Occupancy, RobotMask, SdfGrid, Weighing};
-use crate::trajopt::{LINE_SEARCH, MAX_HISTORY, PlanOptions};
+use crate::trajopt::{self, LINE_SEARCH, MAX_HISTORY, PlanOptions};
 use crate::types::{JointPaths, Pose};
 use crate::world::{self, Obstacle, World};
 
@@ -183,15 +183,21 @@ const WRITTEN_OUT: usize = 32;
 
 /// `source` with its loops of a known count written out: the body of each
 /// `for (var x = 0u; x < count; x++) {` once per round, with `x` its number, where `count` is a
-/// number, the joints (`n`, `P.n_dof` or `MAX_DOF`: `dof`), `HANDS` (`hands`) or `LINE_STEPS`, up
-/// to `WRITTEN_OUT`, and the body neither breaks nor continues. naga counts every loop's rounds
-/// to rule out endless ones, and these loops are short and many: counting them costs IK a quarter
-/// of its time. The source keeps its loops, to read beside `cpu.rs`.
+/// number, the joints (`n`, `P.n_dof` or `MAX_DOF`: `dof`), `DOF4` (`dof.div_ceil(4)`), `HANDS`
+/// (`hands`) or `LINE_STEPS`, up to `WRITTEN_OUT`, and the body neither breaks nor continues.
+/// Written out, every index into the kernels' private arrays over the joints is a constant, so
+/// they stay in registers: Metal and RADV do not unroll these loops themselves, even with constant
+/// counts and no loop counters. With them left as loops, plans of 16 problems took 1.34-1.36x as
+/// long on a Radeon 8060S and IK of up to 100 targets 1.03-1.14x on an M4 Pro; with only the
+/// stacked hands' loops over four joints to a vector (`DOF4`) left, IK of two hands that share
+/// joints took 1.04-1.07x on the M4 Pro (six rounds alternated with this build). The source keeps
+/// its loops, to read beside `cpu.rs`.
 fn loops_written_out(source: &str, dof: usize, hands: usize) -> String {
     let lines: Vec<&str> = source.lines().collect();
     let count = |bound: &str| {
         let rounds = match bound {
             "n" | "P.n_dof" | "MAX_DOF" => dof,
+            "DOF4" => dof.div_ceil(4),
             "HANDS" => hands,
             "LINE_STEPS" => LINE_SEARCH.len(),
             literal => literal.strip_suffix('u')?.parse().ok()?,
@@ -267,194 +273,17 @@ fn write_out(lines: &[&str], count: &dyn Fn(&str) -> Option<usize>, out: &mut St
     }
 }
 
-/// Spheres on a link of the robot's own, and sphere pairs of a pair of them, from which their loops
-/// take two rounds at a time: naga counts a loop's rounds, and a link of many spheres has many. No
-/// robot measured is slower from these counts than with one round at a time; from 16 and 64,
-/// cuRobo's Panda, whose hand has 18 spheres and 72 pairs with each of four links, ran 1% slower,
-/// and from 24 and 64 a UR5e 1% (0.11.0's benchmarks page, "How the speed came"). What a robot
-/// holds is left out whatever its size, so that holding another object builds no kernels.
-const PAIRED_SPHERES: u32 = 24;
-const PAIRED_PAIRS: u32 = 128;
-
-/// `source` with each `for (var x = a; x < b; x += LANES) {` taking two rounds at a time, the
-/// second where it is still below `b`: the same rounds in the same order, half as many counted.
-fn rounds_paired(source: &str) -> String {
-    let lines: Vec<&str> = source.lines().collect();
-    let mut out = String::with_capacity(source.len() * 2);
-    let header = |line: &str| {
-        let rest = line.trim_start().strip_prefix("for (var ")?;
-        let (variable, rest) = rest.split_once(" = ")?;
-        let (_, rest) = rest.split_once("; ")?;
-        let rest = rest.strip_prefix(variable)?.strip_prefix(" < ")?;
-        let (bound, rest) = rest.split_once("; ")?;
-        let strided = rest == format!("{variable} += LANES) {{");
-        strided.then(|| (variable.to_owned(), bound.to_owned()))
-    };
-    let mut at = 0;
-    while at < lines.len() {
-        let line = lines[at];
-        at += 1;
-        let Some((variable, bound)) = header(line) else {
-            out.extend([line, "\n"]);
-            continue;
-        };
-        // The body: the lines up to the brace that closes the loop.
-        let (first, mut open) = (at, 1);
-        while open > 0 {
-            let braces = |brace: char| lines[at].matches(brace).count() as isize;
-            open += braces('{') - braces('}');
-            at += 1;
-        }
-        let body = lines[first..at - 1].join("\n") + "\n";
-        let (head, close) = (line.trim_end_matches("LANES) {"), lines[at - 1]);
-        let second = format!("({variable} + LANES)");
-        out.extend([head, "2u * LANES) {\n{\n", &body, "}\n"]);
-        out.extend(["if (", &second, " < ", &bound, ") {\n"]);
-        renamed(&body, &variable, &second, &mut out);
-        out.extend(["}\n", close, "\n"]);
-    }
-    out
-}
-
-/// One hand's damped least squares for a robot of `dof` joints, every sum written out term by
-/// term: the loops they would be are short and many, and naga counts each loop's iterations to
-/// rule out endless ones, which cost IK a quarter of its time. Mirrors, in `cpu.rs`, the columns
-/// `hand_jacobian` leaves out, `hand_system`, `chol6`, `chol6_solve`, and `add_jt` as `ik_step`
-/// uses it for the step and for the push, in their order of operations.
-fn least_squares_wgsl(dof: usize) -> String {
-    use std::fmt::Write;
-    let jac = |r: usize, j: usize| format!("jac[{}u]", r * dof + j);
-    let chol = |i: usize, j: usize| format!("chol[{}u]", i * 6 + j);
-    let mut w = String::from(
-        "\n// With joints held (P.held), zeroes the columns of jac `moving` leaves out: theirs.\nfn hold_columns() {\n    if (P.held == 1u) {\n",
-    );
-    for j in 0..dof {
-        let _ = writeln!(w, "        if (!moving[{j}u]) {{");
-        for r in 0..6 {
-            let _ = writeln!(w, "            {} = 0.0;", jac(r, j));
-        }
-        w += "        }\n";
-    }
-    w += "    }\n}\n\n// Factors the damped normal matrix in `chol` in place (Cholesky, lower).\nfn chol6() {\n    var s: f32;\n";
-    for i in 0..6 {
-        for j in 0..=i {
-            let _ = writeln!(w, "    s = {};", chol(i, j));
-            for k in 0..j {
-                let _ = writeln!(w, "    s -= {} * {};", chol(i, k), chol(j, k));
-            }
-            if i == j {
-                let _ = writeln!(w, "    {} = sqrt(max(s, 1e-12));", chol(i, j));
-            } else {
-                let _ = writeln!(w, "    {} = s / {};", chol(i, j), chol(j, j));
-            }
-        }
-    }
-    w += "}\n\n// (J J^T + damping^2 I)^-1 b, by the factors in `chol`.\nfn chol6_solve(b: array<f32, 6>) -> array<f32, 6> {\n    var s: f32;\n";
-    for i in 0..6 {
-        let _ = writeln!(w, "    s = b[{i}u];");
-        for k in 0..i {
-            let _ = writeln!(w, "    s -= {} * y{k};", chol(i, k));
-        }
-        let _ = writeln!(w, "    let y{i} = s / {};", chol(i, i));
-    }
-    for i in (0..6).rev() {
-        let _ = writeln!(w, "    s = y{i};");
-        for k in i + 1..6 {
-            let _ = writeln!(w, "    s -= {} * x{k};", chol(k, i));
-        }
-        let _ = writeln!(w, "    let x{i} = s / {};", chol(i, i));
-    }
-    w += "    return array<f32, 6>(x0, x1, x2, x3, x4, x5);\n}\n\n// Hand h's Jacobian into `jac`, and its damped normal matrix, factored, into `chol`.\nfn hand_system(h: u32) {\n    ee_jacobian(h);\n    hold_columns();\n    var s: f32;\n";
-    for r in 0..6 {
-        for c in 0..=r {
-            w += "    s = 0.0;\n";
-            for j in 0..dof {
-                let _ = writeln!(w, "    s += {} * {};", jac(r, j), jac(c, j));
-            }
-            if r == c {
-                w += "    s += P.damping * P.damping;\n";
-            }
-            let _ = writeln!(w, "    {} = s;\n    {} = s;", chol(r, c), chol(c, r));
-        }
-    }
-    w += "    chol6();\n}\n\n// Hand h's step toward its target, J^T (J J^T + damping^2 I)^-1 e, into `dq`.\nfn pose_step(h: u32, dq: ptr<function, array<f32, MAX_DOF>>) {\n    let ep = goal_pos[h].xyz - ee_pos(h);\n    let eo = rot_log(goal_rot[h] * transpose(ee_rot(h))).xyz * P.rotation_weight;\n    hand_system(h);\n    let y = chol6_solve(array<f32, 6>(ep.x, ep.y, ep.z, eo.x, eo.y, eo.z));\n    var s: f32;\n";
-    let transposed = |w: &mut String, x: &str, out: &str| {
-        for j in 0..dof {
-            w.push_str("    s = 0.0;\n");
-            for r in 0..6 {
-                let _ = writeln!(w, "    s += {} * {x}[{r}u];", jac(r, j));
-            }
-            let _ = writeln!(w, "    (*{out})[{j}u] += s;");
-        }
-    };
-    transposed(&mut w, "y", "dq");
-    w += "}\n\n// J^T (J J^T + damping^2 I)^-1 J grad for the system in jac and chol, into `push`.\nfn null_part(push: ptr<function, array<f32, MAX_DOF>>) {\n    var s: f32;\n    var jg: array<f32, 6>;\n";
-    for r in 0..6 {
-        w += "    s = 0.0;\n";
-        for j in 0..dof {
-            let _ = writeln!(w, "    s += {} * grad[{j}u];", jac(r, j));
-        }
-        let _ = writeln!(w, "    jg[{r}u] = s;");
-    }
-    w += "    let z = chol6_solve(jg);\n";
-    transposed(&mut w, "z", "push");
-    w += "}\n";
-    w
-}
-
-/// The kernels' gate on a link's spheres against an obstacle, in worlds without distance grids:
-/// a grid, were there one, would have every sphere looked up.
-const UNGATED: &str = "            if (u32(o.center.w) != SDF) {
-                let gap = obstacle_distance(o, bc).w - bl.w;
-                if (gap > world_gate) {
-                    wmin = min(wmin, gap);
-                    continue;
-                }
-            }
-";
-
-/// The gate in worlds with distance grids, which rules a grid out by its box.
-const GATED: &str = "            var gap = 0.0;
-            if (u32(o.center.w) == SDF) {
-                gap = grid_gap(o, bc, bl.w);
-            } else {
-                gap = obstacle_distance(o, bc).w - bl.w;
-            }
-            if (gap > world_gate) {
-                wmin = min(wmin, gap);
-                continue;
-            }
-";
-
-/// At least how far a distance grid is from every point within a radius of another, by its box:
-/// the kernels' twin of `cpu::grid_gap`, in the kernels of worlds with grids alone.
-const GRID_GAP: &str = "
-// At least how far the distance grid o is from every point within `radius` of p, where that is
-// positive: by its box (o.r1.w: what its values outside the box may lie below the distance to
-// it). Mirrors `grid_gap` in cpu.rs.
-fn grid_gap(o: Obstacle, p: vec3<f32>, radius: f32) -> f32 {
-    let v = p - o.center.xyz;
-    let half = (vec3<f32>(f32(o.nx), f32(o.ny), f32(o.nz)) - 1.0) * (0.5 * o.half.w);
-    let lp = vec3<f32>(dot(o.r0.xyz, v), dot(o.r1.xyz, v), dot(o.r2.xyz, v)) - (o.half.xyz + half);
-    return length(max(abs(lp) - half, vec3<f32>(0.0))) - radius + o.r1.w;
-}
-";
-
 /// The robot-specific part of the kernels: forward kinematics, the end effector's Jacobian and
 /// the collision cost, written out link by link. Each link's frame (`rot_i`, `pos_i`) and collision
 /// wrench (`force_i`, `moment_i`, about the world origin) is its own private variable indexed only
 /// by constants, so it stays in registers; private arrays indexed at run time end up in scratch
 /// memory on some drivers. Sphere and sphere-pair ranges are read from the buffers, so robots that
-/// differ only in the spheres of what they hold share kernels, as do robots whose own links'
-/// spheres stay on one side of `PAIRED_SPHERES` and `PAIRED_PAIRS`.
-fn robot_wgsl(robot: &Robot, grids: bool) -> String {
+/// differ only in their spheres, as in those of what they hold, share kernels.
+fn robot_wgsl(robot: &Robot) -> String {
     use std::fmt::Write;
     let links = &robot.links;
     let dof = robot.dof();
-    let mut w = format!(
-        "const MAX_DOF: u32 = {dof}u;\nconst JAC_LEN: u32 = {}u;\n",
-        6 * dof
-    );
+    let mut w = format!("const MAX_DOF: u32 = {dof}u;\n");
     // Joint motion per unit of the actuated joint: the multiplier for a linear curve, the curve's
     // slope at the current configuration (computed by fk) for others.
     let nonlinear = |i: usize| {
@@ -529,14 +358,16 @@ fn robot_wgsl(robot: &Robot, grids: bool) -> String {
     // Hand h's frame, Jacobian and joints, each a switch with hand 0 as the default case.
     let hands = &robot.ee_links;
     let _ = writeln!(w, "\nconst HANDS: u32 = {}u;", hands.len());
-    // IK solves hands that share joints as one system (`ik_step`); its buffers stay a single
-    // value for other robots, whose kernels never touch them.
+    // IK solves hands that share joints as one system (`ik_step`), whose Jacobian is a single
+    // value for other robots, as its factor in `chol` (`STACK_CHOL`) is: their kernels never touch
+    // either, one hand's system being a `Chol6`.
     let stacked = robot.hands_share_joints();
     let stack = if stacked { 6 * hands.len() } else { 6 };
+    let dof4 = dof.div_ceil(4);
     let _ = writeln!(
         w,
-        "const STACKED: bool = {stacked};\nconst STACK: u32 = {stack}u;\nconst STACK_JAC: u32 = {}u;\nconst STACK_CHOL: u32 = {}u;",
-        if stacked { stack * dof } else { 1 },
+        "const STACKED: bool = {stacked};\nconst STACK: u32 = {stack}u;\nconst STACK_JAC4: u32 = {}u;\nconst STACK_CHOL: u32 = {}u;",
+        if stacked { stack * dof4 } else { 1 },
         if stacked { stack * stack } else { 1 },
     );
     let cases = |w: &mut String, body: &dyn Fn(&mut String, usize)| {
@@ -565,12 +396,11 @@ fn robot_wgsl(robot: &Robot, grids: bool) -> String {
             hands[0]
         );
     }
-    w += "\n// Hand h's Jacobian into `jac` (6 x MAX_DOF, row-major; rotation rows scaled by\n";
+    w += "\n// Hand h's Jacobian into `jac_p` and `jac_o` (rotation columns scaled by\n";
     w += "// P.rotation_weight), its moving joints root first, mimic joints adding into their leader.\n";
     w += "fn ee_jacobian(h: u32) {\n";
-    for k in 0..6 * dof {
-        let _ = writeln!(w, "    jac[{k}u] = 0.0;");
-    }
+    w += "    jac_p = array<vec3<f32>, MAX_DOF>();\n";
+    w += "    jac_o = array<vec3<f32>, MAX_DOF>();\n";
     cases(&mut w, &|w, ee| {
         for (i, d) in robot.chain(ee) {
             let _ = writeln!(
@@ -586,17 +416,14 @@ fn robot_wgsl(robot: &Robot, grids: bool) -> String {
                     "            let jp = m * cross(a, pos_{ee} - pos_{i});\n            let jo = m * a * P.rotation_weight;"
                 );
             }
-            for (r, c) in ["jp.x", "jp.y", "jp.z", "jo.x", "jo.y", "jo.z"]
-                .iter()
-                .enumerate()
-            {
-                let _ = writeln!(w, "            jac[{r}u * MAX_DOF + {d}u] += {c};");
-            }
+            let _ = writeln!(
+                w,
+                "            jac_p[{d}u] += jp;\n            jac_o[{d}u] += jo;"
+            );
             w.push_str("            }\n");
         }
     });
     w += "}\n";
-    w += &least_squares_wgsl(dof);
     w += "\n// Marks in `moving` the joints hand h moves.\nfn mark_moving(h: u32) {\n";
     cases(&mut w, &|w, ee| {
         for (_, d) in robot.chain(ee) {
@@ -636,25 +463,17 @@ fn collision(
     }
     w += "    }\n";
     w += "    // An obstacle farther from a link's bounding sphere than the margin cannot add cost through\n";
-    if grids {
-        w += "    // the link's spheres; the gap bounds their clearance from below, a distance grid's by its\n";
-        w += "    // box (grid_gap). Links no joint moves are not checked against the world (see `collision`\n";
-        w += "    // in cpu.rs).\n";
-    } else {
-        w += "    // the link's spheres; the gap bounds their clearance from below. Distance grids are\n";
-        w += "    // interpolated, not exact, so their spheres are always checked. Links no joint moves are not\n";
-        w += "    // checked against the world (see `collision` in cpu.rs).\n";
-    }
+    w += "    // the link's spheres; the gap bounds their clearance from below, a distance grid's by its\n";
+    w += "    // box (grid_gap). Links no joint moves are not checked against the world (see `collision`\n";
+    w += "    // in cpu.rs).\n";
     w += "    let world_gate = max(margin, 0.0);\n";
     let checked = (0..links.len())
         .filter(|&i| robot.sphere_ranges[i][1] > 0 && !robot.links[i].chain.is_empty());
-    let gate = if grids { GATED } else { UNGATED };
     for i in checked {
         // The link's word and bit in a touch set.
         let (word, bit) = (i / 32, 1u32 << (i % 32));
-        let mut block = String::new();
         let _ = write!(
-            block,
+            w,
             r"    {{
         let bl = links[{i}u].bound;
         let bc = rot_{i} * bl.xyz + pos_{i};
@@ -665,7 +484,17 @@ fn collision(
                 && (world_data[touch + {word}u + 1u] & {bit}u) != 0u) {{
                 continue;
             }}
-{gate}            let first = links[{i}u].first_sphere;
+            var gap = 0.0;
+            if (HAS_GRIDS && u32(o.center.w) == SDF) {{
+                gap = grid_gap(o, bc, bl.w);
+            }} else {{
+                gap = obstacle_distance(o, bc).w - bl.w;
+            }}
+            if (gap > world_gate) {{
+                wmin = min(wmin, gap);
+                continue;
+            }}
+            let first = links[{i}u].first_sphere;
             for (var s = first + lane; s < first + links[{i}u].n_spheres; s += LANES) {{
                 let sp = spheres[s];
                 let c = rot_{i} * sp.c.xyz + pos_{i};
@@ -687,10 +516,6 @@ fn collision(
     }}
 "
         );
-        if i < robot.own_links() && robot.sphere_ranges[i][1] >= PAIRED_SPHERES {
-            block = rounds_paired(&block);
-        }
-        w += &block;
     }
     w += "    // Likewise for link pairs whose bounding spheres are farther apart than the self margin.\n";
     w += "    let gate = max(self_margin, 0.0);\n";
@@ -746,16 +571,12 @@ fn collision(
             let link = [lp.a, lp.b];
             let frame = |e: usize| (format!("rot_{}", link[e]), format!("pos_{}", link[e]));
             let wrench = |e: usize| (format!("force_{}", link[e]), format!("moment_{}", link[e]));
-            let mut body = pair(
+            let body = pair(
                 &format!("{l}u"),
                 [&format!("{}u", lp.a), &format!("{}u", lp.b)],
                 &frame,
                 &wrench,
             );
-            let own = (lp.a.max(lp.b) as usize) < robot.own_links();
-            if own && lp.count >= PAIRED_PAIRS {
-                body = rounds_paired(&body);
-            }
             let _ = write!(w, "    {{\n{body}    }}\n");
         }
     } else {
@@ -820,9 +641,6 @@ fn collision(
         }
     }
     w += "    }\n    return vec3<f32>(cost, wmin, smin);\n}\n";
-    if grids {
-        w += GRID_GAP;
-    }
     w
 }
 
@@ -836,10 +654,10 @@ pub(crate) struct GpuBackend {
     info: wgpu::AdapterInfo,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    kernels: Arc<KernelSets>,
-    /// Kernels built on this device, by their robot-specific source. Every backend derived with
-    /// `with_robot` shares it, so attaching and detaching objects compiles each robot shape once.
-    built: Arc<Mutex<HashMap<String, Arc<KernelSets>>>>,
+    kernels: Arc<Kernels>,
+    /// Kernels built on this device. Every backend derived with `with_robot` shares them, so
+    /// attaching and detaching objects compiles each robot shape once.
+    built: Arc<Mutex<Built>>,
     buffers: RobotBuffers,
     /// The grid kernels, built on first use and shared like `built`.
     grids: Arc<OnceLock<GridKernels>>,
@@ -860,8 +678,8 @@ struct GridKernels {
     depth_occupancy: wgpu::ComputePipeline,
     depth_hits: wgpu::ComputePipeline,
     map_update: wgpu::ComputePipeline,
-    /// `map_update` when one image decides ([`Weighing::Latest`]): compiled from a source whose
-    /// `HIT` and `MISS` differ, so the default's is as it was.
+    /// `map_update` when one image decides ([`Weighing::Latest`]): built with its own `HIT` and
+    /// `MISS`.
     map_update_latest: wgpu::ComputePipeline,
     edt_pass: wgpu::ComputePipeline,
     finish: wgpu::ComputePipeline,
@@ -872,45 +690,31 @@ impl GridKernels {
         use crate::sdf::{
             CLAMP, HIT, LATEST_HIT, LATEST_MISS, MISS, OCCLUDED, SHADOWED, UNOBSERVED,
         };
-        let source = |hit: i8, miss: i8| {
-            [
-                "alias Vec4 = vec4<f32>;\n",
-                &format!("const WORKGROUP: u32 = {WORKGROUP}u;\n"),
-                &format!(
-                    "const HIT: i32 = {hit};\nconst MISS: i32 = {miss};\nconst UNOBSERVED: i32 = {UNOBSERVED};\nconst SHADOWED: i32 = {SHADOWED};\nconst OCCLUDED: i32 = {OCCLUDED};\n"
-                ),
-                &format!("const CLAMP_LO: i32 = {};\nconst CLAMP_HI: i32 = {};\n", CLAMP.0, CLAMP.1),
-                GpuGridParams::WGSL,
-                include_str!("grids.wgsl"),
-            ]
-            .concat()
-        };
+        let source = [
+            "alias Vec4 = vec4<f32>;\n",
+            &format!("const WORKGROUP: u32 = {WORKGROUP}u;\n"),
+            &format!(
+                "override HIT: i32 = {HIT};\noverride MISS: i32 = {MISS};\nconst UNOBSERVED: i32 = {UNOBSERVED};\nconst SHADOWED: i32 = {SHADOWED};\nconst OCCLUDED: i32 = {OCCLUDED};\n"
+            ),
+            &format!("const CLAMP_LO: i32 = {};\nconst CLAMP_HI: i32 = {};\n", CLAMP.0, CLAMP.1),
+            GpuGridParams::WGSL,
+            include_str!("grids.wgsl"),
+        ]
+        .concat();
         let cannot = |e: wgpu::Error| {
             Error::Gpu(format!(
                 "{} ({:?}) cannot build the grid kernels: {e}",
                 info.name, info.backend
             ))
         };
-        // Drivers compile each pipeline on the thread that asks for it: both modules, then every
-        // pipeline, are built on threads of their own.
-        let sources = [
-            ("grids", source(HIT, MISS)),
-            ("grids, latest", source(LATEST_HIT, LATEST_MISS)),
-        ];
-        let modules = together(sources.into_iter().map(|(label, source)| {
-            move || {
-                scoped(device, || {
-                    device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some(label),
-                        source: wgpu::ShaderSource::Wgsl(source.into()),
-                    })
-                })
-            }
-        }));
-        // The modules' own failures first: every pipeline would repeat them.
-        let modules: std::result::Result<Vec<_>, _> = modules.into_iter().collect();
-        let modules = modules.map_err(cannot)?;
-        let (module, latest) = (&modules[0], &modules[1]);
+        let module = scoped(device, || {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("grids"),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            })
+        });
+        // The module's own failures first: every pipeline would repeat them.
+        let module = module.map_err(cannot)?;
         let entry = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -945,16 +749,22 @@ impl GridKernels {
             (layout, pipeline_layout)
         })
         .map_err(cannot)?;
-        let each = [
-            (module, "depth_occupancy"),
-            (module, "depth_hits"),
-            (module, "map_update"),
-            (latest, "map_update"),
-            (module, "edt_pass"),
-            (module, "finish"),
+        let latest = [
+            ("HIT", f64::from(LATEST_HIT)),
+            ("MISS", f64::from(LATEST_MISS)),
         ];
-        let built = together(each.into_iter().map(|(module, entry)| {
-            let pipeline_layout = &pipeline_layout;
+        let each: [(&str, &[(&str, f64)]); 6] = [
+            ("depth_occupancy", &[]),
+            ("depth_hits", &[]),
+            ("map_update", &[]),
+            ("map_update", &latest),
+            ("edt_pass", &[]),
+            ("finish", &[]),
+        ];
+        // Drivers compile each pipeline on the thread that asks for it: every pipeline is built on
+        // a thread of its own.
+        let built = together(each.into_iter().map(|(entry, constants)| {
+            let (pipeline_layout, module) = (&pipeline_layout, &module);
             move || {
                 scoped(device, || {
                     device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -962,7 +772,10 @@ impl GridKernels {
                         layout: Some(pipeline_layout),
                         module,
                         entry_point: Some(entry),
-                        compilation_options: Default::default(),
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants,
+                            ..Default::default()
+                        },
                         cache: None,
                     })
                 })
@@ -1024,14 +837,9 @@ impl GridBuffers {
     }
 }
 
-/// The compiled kernels for one robot shape.
+/// The compiled kernels for one robot shape: one module, and its pipelines.
 struct Kernels {
     layout0: wgpu::BindGroupLayout,
-    /// One lane per configuration, for large batches and IK without the push (`ik_lanes`).
-    single: CollisionKernels,
-    /// SHARED_LANES per configuration, for batches too small to fill the GPU with one, and IK of
-    /// robots with many spheres (`ik_lanes`).
-    shared: CollisionKernels,
     ik_select: wgpu::ComputePipeline,
     traj_search: wgpu::ComputePipeline,
     traj_grad: wgpu::ComputePipeline,
@@ -1039,63 +847,23 @@ struct Kernels {
     /// The module and layout every pipeline is built from, for those built when first needed.
     module: wgpu::ShaderModule,
     layout: wgpu::PipelineLayout,
+    /// The kernels that check collision in worlds without distance grids.
+    plain: Checks,
+    /// Those for worlds with them (`HAS_GRIDS` in kernels.wgsl), built when the device first
+    /// uploads a world that holds one (`GpuBackend::upload_worlds`).
+    gridded: OnceLock<Checks>,
+}
+
+/// The kernels that check collision, for worlds with distance grids or for worlds without.
+struct Checks {
+    /// One lane per configuration, for large batches and IK without the push (`ik_lanes`).
+    single: CollisionKernels,
+    /// SHARED_LANES per configuration, for batches too small to fill the GPU with one, and IK of
+    /// robots with many spheres (`ik_lanes`).
+    shared: CollisionKernels,
     /// The trajectory kernels that keep constraints, for one lane and SHARED_LANES, built the
-    /// first time a constrained path is optimized (`KernelSets::constrain`).
+    /// first time a constrained path is optimized (`Kernels::constrain`).
     constrained: OnceLock<[TrajKernels; 2]>,
-}
-
-/// A robot's kernels twice: as uploads without distance grids run them, and with the code that
-/// rules a grid out by its box, as uploads that hold one do (`GpuBackend::kernels_in`).
-struct KernelSets {
-    plain: Kernels,
-    gated: Kernels,
-}
-
-impl KernelSets {
-    /// Builds both sets' trajectory kernels that keep constraints, side by side, unless they are
-    /// built. Both at once, so that the first constrained path among grids compiles nothing
-    /// where one without grids came first, and the other way round.
-    fn constrain(&self, device: &wgpu::Device, info: &wgpu::AdapterInfo) -> Result<()> {
-        let sets = [&self.plain, &self.gated];
-        if sets.iter().all(|set| set.constrained.get().is_some()) {
-            return Ok(());
-        }
-        let each = sets.into_iter().flat_map(|set| {
-            let lanes = [1, SHARED_LANES].into_iter();
-            lanes
-                .flat_map(move |lanes| ["traj_costs", "traj_samples"].map(move |e| (set, e, lanes)))
-        });
-        let pipelines = together(each.map(|(set, entry, lanes)| {
-            move || {
-                pipeline(
-                    device,
-                    &set.layout,
-                    &set.module,
-                    entry,
-                    lanes,
-                    /* constrained */ true,
-                )
-            }
-        }));
-        let pipelines: std::result::Result<Vec<_>, _> = pipelines.into_iter().collect();
-        let mut pipelines = pipelines
-            .map_err(|e| {
-                Error::Gpu(format!(
-                    "{} ({:?}) cannot build the constrained trajectory kernels: {e}",
-                    info.name, info.backend
-                ))
-            })?
-            .into_iter();
-        let mut traj = || TrajKernels {
-            traj_costs: pipelines.next().expect("eight pipelines"),
-            traj_samples: pipelines.next().expect("eight pipelines"),
-        };
-        for set in sets {
-            let built = [traj(), traj()];
-            set.constrained.get_or_init(|| built);
-        }
-        Ok(())
-    }
 }
 
 /// The per-sample trajectory kernels, built to keep constraints.
@@ -1113,7 +881,96 @@ struct CollisionKernels {
     traj_samples: wgpu::ComputePipeline,
 }
 
-impl Kernels {
+/// What a pipeline is built for: `LANES`, `CONSTRAINED` and `HAS_GRIDS` in kernels.wgsl.
+#[derive(Clone, Copy)]
+struct Constants {
+    lanes: u32,
+    constrained: bool,
+    grids: bool,
+}
+
+/// The entries of `CollisionKernels`, in its order.
+const COLLISION: [&str; 5] = [
+    "evaluate_main",
+    "clearance_main",
+    "ik_main",
+    "traj_costs",
+    "traj_samples",
+];
+
+/// The pipelines of `Checks` for worlds with distance grids (`grids`) or without, in the order
+/// `Checks::from_built` takes them: the collision kernels for one lane and for SHARED_LANES.
+fn check_entries(grids: bool) -> impl Iterator<Item = (&'static str, Constants)> {
+    [1, SHARED_LANES].into_iter().flat_map(move |lanes| {
+        let constants = Constants {
+            lanes,
+            constrained: false,
+            grids,
+        };
+        COLLISION.map(|entry| (entry, constants))
+    })
+}
+
+/// The trajectory kernels that keep constraints, for one lane and SHARED_LANES.
+fn constrained_entries(grids: bool) -> impl Iterator<Item = (&'static str, Constants)> {
+    [1, SHARED_LANES].into_iter().flat_map(move |lanes| {
+        let constants = Constants {
+            lanes,
+            constrained: true,
+            grids,
+        };
+        ["traj_costs", "traj_samples"].map(|entry| (entry, constants))
+    })
+}
+
+fn next_pipeline(built: &mut impl Iterator<Item = wgpu::ComputePipeline>) -> wgpu::ComputePipeline {
+    built.next().expect("a pipeline for every entry")
+}
+
+impl CollisionKernels {
+    fn from_built(built: &mut impl Iterator<Item = wgpu::ComputePipeline>) -> Self {
+        Self {
+            evaluate: next_pipeline(built),
+            clearance: next_pipeline(built),
+            ik: next_pipeline(built),
+            traj_costs: next_pipeline(built),
+            traj_samples: next_pipeline(built),
+        }
+    }
+}
+
+impl TrajKernels {
+    /// Both lane counts' kernels from `built`, in the order of `constrained_entries`.
+    fn from_built(built: &mut impl Iterator<Item = wgpu::ComputePipeline>) -> [Self; 2] {
+        [(); 2].map(|()| Self {
+            traj_costs: next_pipeline(built),
+            traj_samples: next_pipeline(built),
+        })
+    }
+}
+
+impl Checks {
+    /// The checks from `built`, in the order of `check_entries`, then `constrained_entries` with
+    /// `constrained`.
+    fn from_built(
+        built: &mut impl Iterator<Item = wgpu::ComputePipeline>,
+        constrained: bool,
+    ) -> Self {
+        let (single, shared) = (
+            CollisionKernels::from_built(built),
+            CollisionKernels::from_built(built),
+        );
+        let kept = OnceLock::new();
+        if constrained {
+            kept.get_or_init(|| TrajKernels::from_built(built));
+        }
+        Self {
+            single,
+            shared,
+            constrained: kept,
+        }
+    }
+
     /// The collision kernels for `lanes` (from `lanes_for` or `ik_lanes`).
     fn collision(&self, lanes: u32) -> &CollisionKernels {
         if lanes == 1 {
@@ -1124,7 +981,7 @@ impl Kernels {
     }
 
     /// The per-sample trajectory kernels for `lanes`: costs, then gradients, keeping constraints
-    /// with `constrained`, once `KernelSets::constrain` has built those.
+    /// with `constrained`, once `Kernels::constrain` has built those.
     fn traj(&self, lanes: u32, constrained: bool) -> [&wgpu::ComputePipeline; 2] {
         if !constrained {
             let c = self.collision(lanes);
@@ -1134,6 +991,70 @@ impl Kernels {
         let built = built.expect("a constrained path's kernels are built before it is optimized");
         let t = &built[usize::from(lanes != 1)];
         [&t.traj_costs, &t.traj_samples]
+    }
+}
+
+impl Kernels {
+    /// The kernels that check collision in worlds with distance grids (`grids`) or without.
+    fn checks(&self, grids: bool) -> &Checks {
+        if !grids {
+            return &self.plain;
+        }
+        let built = self.gridded.get();
+        built.expect("a device builds the kernels for grids when it first uploads one")
+    }
+
+    /// The pipelines of `entries`, each built on a thread of its own: drivers compile a pipeline
+    /// on the thread that asks for it, and each takes a tenth of a second or more.
+    fn build(
+        &self,
+        device: &wgpu::Device,
+        info: &wgpu::AdapterInfo,
+        what: &str,
+        entries: impl Iterator<Item = (&'static str, Constants)>,
+    ) -> Result<std::vec::IntoIter<wgpu::ComputePipeline>> {
+        built_pipelines(device, info, &self.layout, &self.module, what, entries)
+    }
+
+    /// Builds the kernels that check collision in worlds with distance grids unless they are
+    /// built, with those that keep constraints where the plain ones have them.
+    fn build_gridded(&self, device: &wgpu::Device, info: &wgpu::AdapterInfo) -> Result<()> {
+        if self.gridded.get().is_some() {
+            return Ok(());
+        }
+        let constrained = self.plain.constrained.get().is_some();
+        let kept =
+            constrained_entries(/* grids */ true).take(if constrained { usize::MAX } else { 0 });
+        let entries = check_entries(/* grids */ true).chain(kept);
+        let what = "the kernels for distance grids";
+        let mut built = self.build(device, info, what, entries)?;
+        let checks = Checks::from_built(&mut built, constrained);
+        self.gridded.get_or_init(|| checks);
+        Ok(())
+    }
+
+    /// Builds the trajectory kernels that keep constraints for each kind of world whose kernels
+    /// are built, side by side, unless they are built.
+    fn constrain(&self, device: &wgpu::Device, info: &wgpu::AdapterInfo) -> Result<()> {
+        let kinds = [(Some(&self.plain), false), (self.gridded.get(), true)];
+        let missing: Vec<(&Checks, bool)> = kinds
+            .into_iter()
+            .filter_map(|(checks, grids)| Some((checks?, grids)))
+            .filter(|(checks, _)| checks.constrained.get().is_none())
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let entries = missing
+            .iter()
+            .flat_map(|&(_, grids)| constrained_entries(grids));
+        let what = "the constrained trajectory kernels";
+        let mut built = self.build(device, info, what, entries)?;
+        for (checks, _) in missing {
+            let traj = TrajKernels::from_built(&mut built);
+            checks.constrained.get_or_init(|| traj);
+        }
+        Ok(())
     }
 }
 
@@ -1152,18 +1073,50 @@ fn together<T: Send>(jobs: impl Iterator<Item = impl FnOnce() -> T + Send>) -> V
     })
 }
 
-/// The pipeline for kernel `entry` with `lanes` per configuration, keeping constraints with
-/// `constrained` (`LANES`, `CONSTRAINED` in kernels.wgsl).
+/// The pipelines of `entries` from `module`, each built on a thread of its own (`together`), or
+/// the first error, which says the adapter cannot build `what`.
+fn built_pipelines(
+    device: &wgpu::Device,
+    info: &wgpu::AdapterInfo,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    what: &str,
+    entries: impl Iterator<Item = (&'static str, Constants)>,
+) -> Result<std::vec::IntoIter<wgpu::ComputePipeline>> {
+    let built = together(
+        entries
+            .map(|(entry, constants)| move || pipeline(device, layout, module, entry, constants)),
+    );
+    let built: std::result::Result<Vec<_>, _> = built.into_iter().collect();
+    let built = built.map_err(|e| {
+        Error::Gpu(format!(
+            "{} ({:?}) cannot build {what}: {e}",
+            info.name, info.backend
+        ))
+    })?;
+    Ok(built.into_iter())
+}
+
+/// The pipeline for kernel `entry`, built for `constants`.
 fn pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     module: &wgpu::ShaderModule,
     entry: &str,
-    lanes: u32,
-    constrained: bool,
+    constants: Constants,
 ) -> std::result::Result<wgpu::ComputePipeline, wgpu::Error> {
-    let lanes = ("LANES", f64::from(lanes));
-    let constants = [lanes, ("CONSTRAINED", 1.0)];
+    // Overrides left at their defaults (false) are not passed, so a module need not declare them.
+    let flags = [
+        ("CONSTRAINED", constants.constrained),
+        ("HAS_GRIDS", constants.grids),
+    ];
+    let set = flags
+        .into_iter()
+        .filter(|&(_, on)| on)
+        .map(|(name, _)| (name, 1.0));
+    let constants: Vec<_> = std::iter::once(("LANES", f64::from(constants.lanes)))
+        .chain(set)
+        .collect();
     // A failure, wgpu's or the driver's, is an error, not a panic: wgpu keeps error scopes by
     // thread, and each pipeline is built on one of its own (`together`).
     let refused = device.push_error_scope(wgpu::ErrorFilter::Internal);
@@ -1174,11 +1127,7 @@ fn pipeline(
         module,
         entry_point: Some(entry),
         compilation_options: wgpu::PipelineCompilationOptions {
-            constants: if constrained {
-                &constants
-            } else {
-                &constants[..1]
-            },
+            constants: &constants,
             // Every kernel writes its workgroup memory before reading it.
             zero_initialize_workgroup_memory: false,
         },
@@ -1263,15 +1212,23 @@ impl RobotBuffers {
     }
 }
 
-/// The kernels for `robot`'s shape, built on `device` unless `built` already holds them: those
-/// that uploads without distance grids run and, beside them, those that rule grids out, the two
-/// sets at once on threads of their own.
+/// The kernels built on a device, by their robot-specific source, and whether the device has
+/// uploaded a world that holds a distance grid, from when on every robot's kernels have pipelines
+/// for grids too.
+#[derive(Default)]
+struct Built {
+    kernels: HashMap<String, Arc<Kernels>>,
+    grids: bool,
+}
+
+/// The kernels for `robot`'s shape, built on `device` unless `built` already holds them, with the
+/// pipelines for distance grids where the device has uploaded one.
 fn kernels_for(
     device: &wgpu::Device,
     info: &wgpu::AdapterInfo,
-    built: &Mutex<HashMap<String, Arc<KernelSets>>>,
+    built: &Mutex<Built>,
     robot: &Robot,
-) -> Result<Arc<KernelSets>> {
+) -> Result<Arc<Kernels>> {
     let (needs, has) = (
         workgroup_storage(robot.dof()),
         device.limits().max_compute_workgroup_storage_size,
@@ -1285,32 +1242,31 @@ fn kernels_for(
             info.backend
         )));
     }
-    let robot_source = robot_wgsl(robot, /* grids */ false);
+    let robot_source = robot_wgsl(robot);
     let mut built = built
         .lock()
         .expect("no thread panics while holding the kernel cache");
-    if let Some(kernels) = built.get(&robot_source) {
+    if let Some(kernels) = built.kernels.get(&robot_source) {
         return Ok(kernels.clone());
     }
-    let counts = (robot.dof(), robot.hands());
-    let sources = [&robot_source, &robot_wgsl(robot, /* grids */ true)];
-    let mut sets = together(
-        sources
-            .into_iter()
-            .map(|source| move || build_kernels(device, info, source, counts)),
-    )
-    .into_iter();
-    let mut next = || sets.next().expect("two sets of kernels");
-    let (plain, gated) = (next()?, next()?);
-    let kernels = Arc::new(KernelSets { plain, gated });
-    built.insert(robot_source, kernels.clone());
+    let kernels = Arc::new(build_kernels(
+        device,
+        info,
+        &robot_source,
+        built.grids,
+        (robot.dof(), robot.hands()),
+    )?);
+    built.kernels.insert(robot_source, kernels.clone());
     Ok(kernels)
 }
 
+/// A robot's module from its robot-specific source, and its pipelines: those for distance grids
+/// too with `grids`.
 fn build_kernels(
     device: &wgpu::Device,
     info: &wgpu::AdapterInfo,
     robot_source: &str,
+    grids: bool,
     (dof, hands): (usize, usize),
 ) -> Result<Kernels> {
     // Constants and shared structs are generated from their Rust definitions.
@@ -1343,7 +1299,35 @@ fn build_kernels(
         label: Some("batchplan kernels"),
         source: wgpu::ShaderSource::Wgsl(source.into()),
     };
-    let module = device.create_shader_module(descriptor);
+    // Every check stays but the counter naga adds to each loop to stop one that never ends: bounds
+    // checks on buffers and arrays, guards on integer division, and those for ray queries and mesh
+    // shaders, which the kernels have none of.
+    let checks = wgpu::ShaderRuntimeChecks {
+        force_loop_bounding: false,
+        ..wgpu::ShaderRuntimeChecks::checked()
+    };
+    #[expect(
+        unsafe_code,
+        reason = "wgpu builds shaders without its loop counters only for callers who vouch for them"
+    )]
+    // SAFETY: what is given up is naga's loop counters alone, which guard against loops that never
+    // end; these kernels have none (`kernel_loops_are_counted`). Each loop is a `for` over a `u32`
+    // whose body leaves the counter alone and whose step is `++`, `+= LANES` (1 or 8) or
+    // `+= WORKGROUP` (64) up to a bound, or `>>= 1u` down to zero. The bounds are constants of the
+    // robot (MAX_DOF, DOF4, HANDS, STACK, LINE_STEPS, MAX_HISTORY) or counts the host sets and
+    // checks before a dispatch: joints, spheres, pairs and obstacles of buffers this backend sized
+    // (`RobotBuffers`, `upload_worlds`); items within `u32` (`device::fits_batch`); shapes
+    // (`Device::check_batch`); at least 7 control points (`Device::trajopt`, `PlanOptions::check`,
+    // so `P.points - 3u` and `- 6u` do not wrap), at least one sample per span and 1 to MAX_HISTORY
+    // steps of history (`PlanOptions::check`), which `lbfgs_direction` keeps its count within; IK
+    // steps per pass up to `IK_MOST_STEPS`. A step of one ends at any bound, so those to counts
+    // read at run time (a robot's link pairs past those written out, a path's constraints,
+    // `P.per_target`, `P.samples`) need no more than being `u32`. A loop that steps by a stride
+    // ends only where its bound stays a stride below where the counter wraps: those over spheres
+    // and pairs go to ranges of buffers this backend sized, and those over a path's samples and
+    // control points to products no larger than the path's optimizer state, which
+    // `Device::trajopt` keeps within half of `u32` (`trajopt::path_state`).
+    let module = unsafe { device.create_shader_module_trusted(descriptor, checks) };
 
     let buffer_entry = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
         binding,
@@ -1373,20 +1357,6 @@ fn build_kernels(
         bind_group_layouts: &[Some(&layout0)],
         immediate_size: 0,
     });
-    // Drivers compile each pipeline on the thread that asks for it, and each takes a tenth of a
-    // second or more: every pipeline is asked for on a thread of its own.
-    let collision = [
-        "evaluate_main",
-        "clearance_main",
-        "ik_main",
-        "traj_costs",
-        "traj_samples",
-    ];
-    let rest = ["ik_select", "traj_search", "traj_grad", "lbfgs_direction"];
-    let each = [1, SHARED_LANES]
-        .into_iter()
-        .flat_map(|lanes| collision.map(|entry| (entry, lanes)))
-        .chain(rest.map(|entry| (entry, 1)));
     let cannot = |e: wgpu::Error| {
         Error::Gpu(format!(
             "{} ({:?}) cannot build the kernels: {e}",
@@ -1397,45 +1367,46 @@ fn build_kernels(
     if let Some(e) = pollster::block_on(scope.pop()) {
         return Err(cannot(e));
     }
-    let built = together(each.map(|(entry, lanes)| {
-        let (pl_main, module) = (&pl_main, &module);
-        move || {
-            pipeline(
-                device, pl_main, module, entry, lanes, /* constrained */ false,
-            )
-        }
-    }));
-    let built: std::result::Result<Vec<_>, _> = built.into_iter().collect();
-    let mut built = built.map_err(cannot)?.into_iter();
-    let mut next = || built.next().expect("a pipeline for every entry");
-    let mut collision = || CollisionKernels {
-        evaluate: next(),
-        clearance: next(),
-        ik: next(),
-        traj_costs: next(),
-        traj_samples: next(),
+    let single = Constants {
+        lanes: 1,
+        constrained: false,
+        grids: false,
     };
-    let (single, shared) = (collision(), collision());
-    let (ik_select, traj_search, traj_grad, lbfgs_direction) = (next(), next(), next(), next());
-
+    let rest = ["ik_select", "traj_search", "traj_grad", "lbfgs_direction"];
+    let gridded = check_entries(/* grids */ true).take(if grids { 2 * COLLISION.len() } else { 0 });
+    let entries = check_entries(/* grids */ false)
+        .chain(rest.map(|entry| (entry, single)))
+        .chain(gridded);
+    let what = "the kernels";
+    let mut built = built_pipelines(device, info, &pl_main, &module, what, entries)?;
+    let plain = Checks::from_built(&mut built, /* constrained */ false);
+    let (ik_select, traj_search, traj_grad, lbfgs_direction) = (
+        next_pipeline(&mut built),
+        next_pipeline(&mut built),
+        next_pipeline(&mut built),
+        next_pipeline(&mut built),
+    );
+    let kept = OnceLock::new();
+    if grids {
+        kept.get_or_init(|| Checks::from_built(&mut built, /* constrained */ false));
+    }
     Ok(Kernels {
         layout0,
-        single,
-        shared,
         ik_select,
         traj_search,
         traj_grad,
         lbfgs_direction,
         module,
         layout: pl_main,
-        constrained: OnceLock::new(),
+        plain,
+        gridded: kept,
     })
 }
 
 /// Worlds in device memory: every world's obstacles, each world's `[first, count]` range of them,
 /// and the distance grids they use, each stored once.
 struct GpuWorlds {
-    /// Whether a world holds a distance grid: their calls run the kernels that rule grids out.
+    /// Whether a world holds a distance grid: their calls run the pipelines built for grids.
     grids: bool,
     obstacles: wgpu::Buffer,
     ranges: wgpu::Buffer,
@@ -1535,7 +1506,7 @@ impl GpuBackend {
         }))
         .map_err(|e| Error::Gpu(format!("requesting GPU device: {e}")))?;
 
-        let built = Arc::new(Mutex::new(HashMap::new()));
+        let built = Arc::default();
         let kernels = kernels_for(&device, &info, &built, robot)?;
         let buffers = RobotBuffers::new(&device, robot);
         let (grids, grid_buffers) = Default::default();
@@ -1673,8 +1644,12 @@ impl GpuBackend {
                 self.info.name
             )));
         }
+        let grids = !grid_offsets.is_empty();
+        if grids {
+            self.build_for_grids()?;
+        }
         Ok(GpuWorlds {
-            grids: !grid_offsets.is_empty(),
+            grids,
             obstacles: storage(&self.device, "obstacles", &obstacles),
             ranges: storage(&self.device, "world ranges", &ranges),
             data: storage(&self.device, "world data", &words),
@@ -1682,14 +1657,25 @@ impl GpuBackend {
         })
     }
 
-    /// The kernels that calls in `worlds` run: those that rule grids out where one of the worlds
-    /// uploaded holds a grid, and otherwise those without that code.
-    fn kernels_in(&self, worlds: &GpuWorlds) -> &Kernels {
-        if worlds.grids {
-            &self.kernels.gated
-        } else {
-            &self.kernels.plain
+    /// Builds the pipelines for distance grids of every robot's kernels on the device, unless they
+    /// are built, and those of robots it builds kernels for later: the first upload that holds a
+    /// grid pays for them, never a call.
+    fn build_for_grids(&self) -> Result<()> {
+        let mut built = self
+            .built
+            .lock()
+            .expect("no thread panics while holding the kernel cache");
+        for kernels in built.kernels.values() {
+            kernels.build_gridded(&self.device, &self.info)?;
         }
+        built.grids = true;
+        Ok(())
+    }
+
+    /// The collision kernels that calls in `worlds` run: those for distance grids where one of the
+    /// worlds uploaded holds a grid, and otherwise those whose grid code folds away.
+    fn checks_in(&self, worlds: &GpuWorlds) -> &Checks {
+        self.kernels.checks(worlds.grids)
     }
 
     fn uniform(&self, params: &GpuParams) -> wgpu::Buffer {
@@ -1735,7 +1721,7 @@ impl GpuBackend {
         }
     }
 
-    fn bind_main(&self, kernels: &Kernels, b: &CallBuffers) -> wgpu::BindGroup {
+    fn bind_main(&self, b: &CallBuffers) -> wgpu::BindGroup {
         let buffers = [
             b.params,
             &self.buffers.links,
@@ -1761,7 +1747,7 @@ impl GpuBackend {
             .collect();
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
-            layout: &kernels.layout0,
+            layout: &self.kernels.layout0,
             entries: &entries,
         })
     }
@@ -1865,22 +1851,19 @@ impl GpuBackend {
         let no_aux = storage::<f32>(&self.device, "unused aux", &[]);
         let q_buf = storage(&self.device, "q", q);
         let out = storage_zeroed(&self.device, "out", items * stride);
-        let kernels = self.kernels_in(worlds);
-        let bg = self.bind_main(
-            kernels,
-            &CallBuffers {
-                params: &params,
-                worlds,
-                item_world: &world_buf,
-                targets: &no_targets,
-                q: &q_buf,
-                aux: &no_aux,
-                out: &out,
-            },
-        );
+        let checks = self.checks_in(worlds);
+        let bg = self.bind_main(&CallBuffers {
+            params: &params,
+            worlds,
+            item_world: &world_buf,
+            targets: &no_targets,
+            q: &q_buf,
+            aux: &no_aux,
+            out: &out,
+        });
         self.submit_pass(|pass| {
             let lanes = lanes_for(items);
-            pass.set_pipeline(kernel(kernels.collision(lanes)));
+            pass.set_pipeline(kernel(checks.collision(lanes)));
             pass.set_bind_group(0, &bg, &[]);
             dispatch(pass, items * lanes as usize);
         });
@@ -2114,9 +2097,11 @@ impl Backend for GpuBackend {
     }
 
     fn build_all(&self) -> Result<()> {
-        // The constrained kernels and the kernels that build grids, side by side.
-        let jobs: [&(dyn Fn() -> Result<()> + Sync); 2] = [
+        // The constrained kernels, the pipelines for distance grids (which the first upload that
+        // holds one would build) and the kernels that build grids, side by side.
+        let jobs: [&(dyn Fn() -> Result<()> + Sync); 3] = [
             &|| self.kernels.constrain(&self.device, &self.info),
+            &|| self.build_for_grids(),
             &|| self.grid_kernels().map(|_| ()),
         ];
         together(jobs.into_iter().map(|job| move || job()))
@@ -2343,8 +2328,7 @@ fn transform_steps<'a>(
 
 /// Floats of L-BFGS state per path; must match `lbfgs_stride` in kernels.wgsl.
 fn lbfgs_stride(points: usize, n: usize, o: &PlanOptions) -> usize {
-    let samples = (points - 3) * o.samples_per_span;
-    samples * n + LINE_SEARCH.len() * samples + (4 + 2 * o.history) * points * n + 6
+    trajopt::path_state(points, n, o).expect("`Device::trajopt` checked that a path's state fits")
 }
 
 impl GpuBackend {
@@ -2362,7 +2346,7 @@ impl GpuBackend {
         if items == 0 {
             return Ok(());
         }
-        let kernels = self.kernels_in(worlds);
+        let checks = self.checks_in(worlds);
         // Lanes split the collision checks, which IK makes only to push away from obstacles.
         let lanes = if o.collision_step > 0.0 {
             ik_lanes(items, self.robot.spheres.len())
@@ -2458,18 +2442,15 @@ impl GpuBackend {
         let bind =
             |params: &GpuParams, q: &wgpu::Buffer, aux: &wgpu::Buffer, out: &wgpu::Buffer| {
                 let bytes = bytemuck::bytes_of(params);
-                self.bind_main(
-                    kernels,
-                    &CallBuffers {
-                        params: &lend(uniform_usage, bytes, bytes.len()),
-                        worlds,
-                        item_world: &world_buf,
-                        targets: &target_buf,
-                        q,
-                        aux,
-                        out,
-                    },
-                )
+                self.bind_main(&CallBuffers {
+                    params: &lend(uniform_usage, bytes, bytes.len()),
+                    worlds,
+                    item_world: &world_buf,
+                    targets: &target_buf,
+                    q,
+                    aux,
+                    out,
+                })
             };
         // Passes share a submission up to the work of `IK_ITERS_PER_SUBMIT` steps of a full chunk
         // and `IK_MOST_STEPS` steps, so a small call is one submission; everything is read back
@@ -2500,7 +2481,7 @@ impl GpuBackend {
                 }
                 let bg = bind(params, &q_buf, &held_buf, &out);
                 let mut pass = enc.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&kernels.collision(lanes).ik);
+                pass.set_pipeline(&checks.collision(lanes).ik);
                 pass.set_bind_group(0, &bg, &[]);
                 dispatch(&mut pass, configurations * lanes as usize);
                 open = (open.0 + work, open.1 + params.iterations);
@@ -2518,7 +2499,7 @@ impl GpuBackend {
             let bg = bind(&clear, &q_buf, &held_buf, &clear_out);
             let lanes = lanes_for(configurations);
             let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&kernels.collision(lanes).clearance);
+            pass.set_pipeline(&checks.collision(lanes).clearance);
             pass.set_bind_group(0, &bg, &[]);
             dispatch(&mut pass, configurations * lanes as usize);
         };
@@ -2549,7 +2530,7 @@ impl GpuBackend {
             let choice_bg = bind(&choice, &out, &clear_out, &q_buf);
             {
                 let mut pass = enc.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&kernels.ik_select);
+                pass.set_pipeline(&self.kernels.ik_select);
                 pass.set_bind_group(0, &choice_bg, &[]);
                 dispatch(&mut pass, items);
             }
@@ -2618,8 +2599,8 @@ impl GpuBackend {
         if slots > 0 {
             self.kernels.constrain(&self.device, &self.info)?;
         }
-        let kernels = self.kernels_in(worlds);
-        let [traj_costs, traj_samples] = kernels.traj(lanes, slots > 0);
+        let checks = self.checks_in(worlds);
+        let [traj_costs, traj_samples] = checks.traj(lanes, slots > 0);
         let params_buf = self.uniform(&params);
         let world_buf = storage(&self.device, "item world", item_world);
         let constraints = storage(
@@ -2634,18 +2615,15 @@ impl GpuBackend {
             items * lbfgs_stride(points, self.robot.dof(), o),
         );
         let out = storage::<f32>(&self.device, "unused out", &[]);
-        let bg = self.bind_main(
-            kernels,
-            &CallBuffers {
-                params: &params_buf,
-                worlds,
-                item_world: &world_buf,
-                targets: &constraints,
-                q: &q_buf,
-                aux: &aux,
-                out: &out,
-            },
-        );
+        let bg = self.bind_main(&CallBuffers {
+            params: &params_buf,
+            worlds,
+            item_world: &world_buf,
+            targets: &constraints,
+            q: &q_buf,
+            aux: &aux,
+            out: &out,
+        });
         // The first round only prices the seeds: their directions are still zero.
         let rounds = o.iterations + 1;
         let mut k = 0;
@@ -2656,16 +2634,16 @@ impl GpuBackend {
                 for round in k..end {
                     pass.set_pipeline(traj_costs);
                     dispatch(pass, samples * LINE_SEARCH.len() * lanes as usize);
-                    pass.set_pipeline(&kernels.traj_search);
+                    pass.set_pipeline(&self.kernels.traj_search);
                     dispatch_groups(pass, items);
                     if round + 1 == rounds {
                         break;
                     }
                     pass.set_pipeline(traj_samples);
                     dispatch(pass, samples * lanes as usize);
-                    pass.set_pipeline(&kernels.traj_grad);
+                    pass.set_pipeline(&self.kernels.traj_grad);
                     dispatch(pass, items * (points - 6));
-                    pass.set_pipeline(&kernels.lbfgs_direction);
+                    pass.set_pipeline(&self.kernels.lbfgs_direction);
                     dispatch_groups(pass, items);
                 }
             });
@@ -2816,12 +2794,13 @@ mod tests {
             }
             Err(e) => panic!("no GPU: {e}"),
         };
-        let (plain, gated) = (&gpu.kernels.plain, &gpu.kernels.gated);
+        let (plain, gridded) = (&gpu.kernels.plain, &gpu.kernels.gridded);
+        // A device that has seen no distance grid has built no pipelines for one.
         assert!(plain.constrained.get().is_none() && gpu.grids.get().is_none());
-        assert!(gated.constrained.get().is_none());
+        assert!(gridded.get().is_none());
         gpu.build_all().expect("the kernels build");
         assert!(plain.constrained.get().is_some() && gpu.grids.get().is_some());
-        assert!(gated.constrained.get().is_some());
+        assert!(gridded.get().is_some());
     }
 
     /// A pipeline that cannot be built is an error where it is asked for, on whatever thread, as
@@ -2841,22 +2820,17 @@ mod tests {
             }
             Err(e) => panic!("no GPU: {e}"),
         };
-        let (device, kernels) = (&gpu.device, &gpu.kernels.plain);
+        let (device, kernels) = (&gpu.device, &gpu.kernels);
+        let one = Constants {
+            lanes: 1,
+            constrained: false,
+            grids: false,
+        };
         let built = together(
             ["evaluate_main", "no_such_kernel"]
                 .into_iter()
                 .map(|entry| {
-                    let constrained = false;
-                    move || {
-                        pipeline(
-                            device,
-                            &kernels.layout,
-                            &kernels.module,
-                            entry,
-                            1,
-                            constrained,
-                        )
-                    }
+                    move || pipeline(device, &kernels.layout, &kernels.module, entry, one)
                 }),
         );
         assert!(built[0].is_ok() && built[1].is_err());
@@ -2900,11 +2874,10 @@ mod tests {
             bind_group_layouts: &[Some(&group)],
             immediate_size: 0,
         });
-        let constrained = false;
         let wide = together(
             [(); 1]
                 .into_iter()
-                .map(|()| || pipeline(device, &layout, &module, "wide", 1, constrained)),
+                .map(|()| || pipeline(device, &layout, &module, "wide", one)),
         );
         assert!(
             wide[0].is_err() || gpu.info.backend != wgpu::Backend::Metal,
@@ -2912,18 +2885,28 @@ mod tests {
         );
     }
 
-    /// Uploads without distance grids run kernels without the code that rules grids out; those
-    /// with a grid run the kernels built beside them, which have it.
+    /// The pipelines for distance grids are built by the first upload that holds one, for every
+    /// robot's kernels on the device and for those built after it; calls in worlds without a grid
+    /// run the others.
     #[test]
-    fn only_worlds_with_grids_run_the_kernels_that_rule_grids_out() {
+    fn the_first_upload_of_a_grid_builds_its_pipelines() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/assets/ur5e/ur_description/urdf/ur5e.urdf"
         );
         let robot = Robot::load(path, &crate::RobotOptions::default()).expect("the UR5e loads");
-        let plain = robot_wgsl(&robot, /* grids */ false);
-        let gated = robot_wgsl(&robot, /* grids */ true);
-        assert!(!plain.contains("grid_gap") && gated.contains("grid_gap(o, bc, bl.w)"));
+        let holding = |link: &str| {
+            robot
+                .attach(&crate::AttachedObject {
+                    name: "box".into(),
+                    link: link.into(),
+                    shapes: vec![crate::Obstacle::cuboid(Vec3::ZERO, Vec3::splat(0.05))],
+                    touch_links: vec![],
+                    spheres: crate::SphereOptions::default(),
+                    inertial: None,
+                })
+                .expect("the box attaches")
+        };
         let gpu = match GpuBackend::new(&robot, None) {
             Ok(gpu) => gpu,
             Err(e) if std::env::var("BATCHPLAN_REQUIRE_GPU").is_err() => {
@@ -2932,6 +2915,14 @@ mod tests {
             }
             Err(e) => panic!("no GPU: {e}"),
         };
+        let kernels = |robot: &Robot| {
+            kernels_for(&gpu.device, &gpu.info, &gpu.built, robot).expect("the kernels build")
+        };
+        let before = kernels(&holding("tool0"));
+        assert!(
+            !Arc::ptr_eq(&before, &gpu.kernels),
+            "holding builds kernels of its own"
+        );
         let boxes = World::new(vec![Obstacle::cuboid(
             Vec3::new(0.5, 0.0, 0.2),
             Vec3::splat(0.1),
@@ -2939,14 +2930,19 @@ mod tests {
         let without = gpu
             .upload_worlds(std::slice::from_ref(&boxes))
             .expect("the world uploads");
-        assert!(!without.grids && std::ptr::eq(gpu.kernels_in(&without), &gpu.kernels.plain));
+        assert!(!without.grids && std::ptr::eq(gpu.checks_in(&without), &gpu.kernels.plain));
+        assert!(gpu.kernels.gridded.get().is_none() && before.gridded.get().is_none());
         let grid = SdfGrid::try_new([2, 2, 2], 0.1, Vec3::ZERO, &[0.5; 8]).expect("a grid");
         let mut with_a_grid = boxes;
         with_a_grid.obstacles.push(Obstacle::from(grid));
         let with = gpu
             .upload_worlds(&[with_a_grid])
             .expect("the world uploads");
-        assert!(with.grids && std::ptr::eq(gpu.kernels_in(&with), &gpu.kernels.gated));
+        let gridded = gpu.kernels.gridded.get().expect("built by the upload");
+        assert!(with.grids && std::ptr::eq(gpu.checks_in(&with), gridded));
+        assert!(before.gridded.get().is_some());
+        let after = kernels(&holding("wrist_1_link"));
+        assert!(!Arc::ptr_eq(&after, &before) && after.gridded.get().is_some());
     }
 
     /// What a robot holds changes none of its kernels' code, however many spheres cover it: a
@@ -2970,52 +2966,13 @@ mod tests {
                 })
                 .expect("the box attaches");
             let spheres = held.sphere_ranges.last().expect("the box's link")[1];
-            (spheres, robot_wgsl(&held, /* grids */ false))
+            (spheres, robot_wgsl(&held))
         };
         let ball = crate::Obstacle::sphere(Vec3::ZERO, 0.02);
         let cube = crate::Obstacle::cuboid(Vec3::ZERO, Vec3::splat(0.1));
         let ((few, small), (many, large)) = (holding(ball), holding(cube));
-        assert!(
-            few < PAIRED_SPHERES && many >= PAIRED_SPHERES,
-            "{few} and {many} spheres lie on one side of where a link's loops pair up"
-        );
+        assert!(few < many, "the two objects are covered by as many spheres");
         assert!(small == large, "the larger box changes the kernels' code");
-    }
-
-    /// A lane's loop over a link's spheres takes its rounds two at a time, the second where the
-    /// link still has a sphere for it; other loops stay.
-    #[test]
-    fn a_strided_loop_takes_its_rounds_in_pairs() {
-        let source = "\
-for (var k = 0u; k < range.y; k++) {
-    for (var s = first + lane; s < first + count; s += LANES) {
-        let sp = spheres[s];
-        cost += sp.c.w;
-    }
-}
-";
-        let paired = rounds_paired(source);
-        assert!(
-            paired.contains("for (var k = 0u; k < range.y; k++) {"),
-            "{paired}"
-        );
-        assert!(
-            paired.contains("for (var s = first + lane; s < first + count; s += 2u * LANES) {"),
-            "{paired}"
-        );
-        assert!(paired.contains("let sp = spheres[s];"), "{paired}");
-        assert!(
-            paired.contains("if ((s + LANES) < first + count) {"),
-            "{paired}"
-        );
-        // The second round reads its own sphere; `sp` and `spheres` keep their names.
-        assert!(
-            paired.contains("let sp = spheres[(s + LANES)];"),
-            "{paired}"
-        );
-        assert_eq!(paired.matches("cost += sp.c.w;").count(), 2, "{paired}");
-        let braces = |brace: char| paired.matches(brace).count();
-        assert_eq!(braces('{'), braces('}'));
     }
 
     /// Loops of a known count are written out, their variable numbered where it stands alone;
@@ -3086,14 +3043,234 @@ fn f() {
         let over_joints = "for (var j = 0u; j < n; j++) {";
         assert!(kernels.matches(over_joints).count() > 10);
         let built = loops_written_out(kernels, 7, 1);
-        assert!(!built.contains(over_joints) && !built.contains("j < P.n_dof; j++"));
+        assert!(!built.contains(over_joints) && !built.contains("j < MAX_DOF; j++"));
         // `n` is the joints wherever the kernels name it: loops to `n` are written out as such.
         let named = kernels.matches("let n = ").count();
-        assert_eq!(named, kernels.matches("let n = P.n_dof;").count());
+        let joints = ["let n = MAX_DOF;", "let n = P.n_dof;"].map(|n| kernels.matches(n).count());
+        assert_eq!(named, joints[0] + joints[1]);
         assert!(named > 5);
         // Braces still pair up.
         let braces = |text: &str, brace: char| text.matches(brace).count();
         assert_eq!(braces(&built, '{'), braces(&built, '}'));
+    }
+
+    /// The kernels are built without naga's loop counters, which is sound only while none of their
+    /// loops can run forever. Each must be a `for` whose body assigns neither its counter nor a
+    /// name in its bound, of one of three kinds: a step of one up to a bound, which ends within
+    /// 2^32 rounds whatever the bound (or up to and including an enclosing loop's counter, itself
+    /// below its own bound); a halving down to zero; or a stride of `LANES` or `WORKGROUP` up to
+    /// one of the bounds listed here, each a count `build_kernels`' `SAFETY` comment says stays
+    /// far below where the counter would wrap.
+    #[test]
+    fn kernel_loops_are_counted() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/ur5e/ur_description/urdf/ur5e.urdf"
+        );
+        let options = crate::RobotOptions::default();
+        let one = Robot::load(path, &options).expect("the UR5e loads");
+        // Two arms have more link pairs than are written out one by one, so their kernel loops
+        // over the pairs.
+        let arm = |prefix: &str, y: f32| crate::Part {
+            path: path.into(),
+            prefix: prefix.into(),
+            base: crate::Pose::new(Vec3::new(0.0, y, 0.0), Quat::IDENTITY),
+        };
+        let two = Robot::assemble(&[arm("left_", 0.4), arm("right_", -0.4)], &options)
+            .expect("two UR5e arms assemble");
+        assert!(two.self_link_pairs.len() > UNROLLED_LINK_PAIRS);
+        let sources = [
+            robot_wgsl(&one),
+            robot_wgsl(&two),
+            include_str!("kernels.wgsl").to_owned(),
+            include_str!("grid.wgsl").to_owned(),
+        ];
+        // A strided loop's bound, and what the function it is in may set each name in it to. An
+        // index in brackets is written `#`.
+        type Names = [(&'static str, &'static [&'static str])];
+        let joints: &[&str] = &["MAX_DOF", "P.n_dof"];
+        let points: &Names = &[("tn", &["P.points"]), ("n", joints)];
+        let strided: [(&str, &Names); 7] = [
+            ("per_item", &[("per_item", &["path_samples()"])]),
+            ("tn * n", points),
+            ("(tn - 3u) * n", points),
+            ("(P.points - 3u) * MAX_DOF", &[]),
+            ("end", &[("end", &["(P.points - 3u) * MAX_DOF"])]),
+            (
+                "first + links[#].n_spheres",
+                &[("first", &["links[#].first_sphere"])],
+            ),
+            ("span.x + span.y", &[("span", &["pairs[#]"])]),
+        ];
+        let is_name = |c: char| c.is_alphanumeric() || c == '_';
+        // Whether `line` assigns `name`, or takes a pointer to it.
+        let assigns = |line: &str, name: &str| {
+            line.match_indices(name).any(|(at, _)| {
+                let before = line[..at].chars().next_back();
+                let after = line[at + name.len()..].trim_start();
+                let whole =
+                    before.is_none_or(|c| !is_name(c) && c != '.') && !after.starts_with(is_name);
+                let pointer = before == Some('&') && !line[..at].ends_with("&&");
+                let compares = ["==", "<", ">", "!="];
+                let sets = [
+                    "=", "+=", "-=", "*=", "/=", "%=", "|=", "&=", "^=", "++", "--",
+                ];
+                whole
+                    && (pointer
+                        || !compares.iter().any(|c| after.starts_with(c))
+                            && sets.iter().any(|s| after.starts_with(s))
+                        || after.starts_with(">>=")
+                        || after.starts_with("<<="))
+            })
+        };
+        // An index in brackets as `#`.
+        let indexed = |text: &str| {
+            let mut out = String::new();
+            let mut depth = 0;
+            for c in text.chars() {
+                match c {
+                    '[' => {
+                        depth += 1;
+                        if depth == 1 {
+                            out.push_str("[#");
+                        }
+                    }
+                    ']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            out.push(']');
+                        }
+                    }
+                    _ if depth == 0 => out.push(c),
+                    _ => {}
+                }
+            }
+            out
+        };
+        let mut loops = [0; 3];
+        for source in &sources {
+            // The loops a line is inside: the names their bodies must leave alone, and the depth
+            // of braces each was opened at.
+            let mut open: Vec<(Vec<String>, i32)> = vec![];
+            let mut depth = 0;
+            // What the function a line is in has set each name to, with `let`.
+            let mut set: HashMap<String, Vec<String>> = HashMap::new();
+            for line in source.lines() {
+                let line = line.split("//").next().unwrap_or("").trim();
+                let words: Vec<&str> = line.split(|c: char| !is_name(c)).collect();
+                assert!(
+                    !words.contains(&"while") && !words.contains(&"loop"),
+                    "a loop that is not a counted `for`: {line}"
+                );
+                if line.starts_with("fn ") {
+                    set.clear();
+                }
+                if let Some((name, value)) = line
+                    .strip_prefix("let ")
+                    .and_then(|rest| rest.strip_suffix(';'))
+                    .and_then(|rest| rest.split_once(" = "))
+                {
+                    set.entry(name.to_owned()).or_default().push(indexed(value));
+                }
+                let header = line
+                    .strip_prefix("for (")
+                    .and_then(|rest| rest.split_once(") {"));
+                if let Some((header, _)) = header {
+                    let parts: Vec<&str> = header.split(';').map(str::trim).collect();
+                    assert_eq!(parts.len(), 3, "a `for` not of three parts: {line}");
+                    let counter = parts[0]
+                        .strip_prefix("var ")
+                        .and_then(|rest| rest.split_once(" = "))
+                        .map(|(name, _)| name)
+                        .unwrap_or_else(|| panic!("a `for` without a counter of its own: {line}"));
+                    let step = parts[2].strip_prefix(counter).map(str::trim);
+                    let bound = |than: &str| {
+                        parts[1]
+                            .strip_prefix(counter)
+                            .and_then(|rest| rest.trim_start().strip_prefix(than))
+                            .filter(|rest| !rest.starts_with('='))
+                            .map(str::trim)
+                    };
+                    let encloses = |name: &str| open.iter().any(|(names, _)| names[0] == name);
+                    let mut names = vec![counter.to_owned()];
+                    match step {
+                        Some("++") => {
+                            let upto = parts[1]
+                                .strip_prefix(counter)
+                                .and_then(|rest| rest.trim_start().strip_prefix("<="))
+                                .map(str::trim);
+                            match (bound("<"), upto) {
+                                (Some(bound), _) => {
+                                    let named = bound
+                                        .split(|c: char| !is_name(c) && c != '.')
+                                        .filter(|w| w.starts_with(|c: char| c.is_alphabetic()))
+                                        .filter(|w| !w.contains('.'))
+                                        .map(str::to_owned);
+                                    names.extend(named);
+                                }
+                                (None, Some(outer)) => assert!(
+                                    encloses(outer),
+                                    "a `for` up to and including what is no enclosing counter: \
+                                     {line}"
+                                ),
+                                (None, None) => panic!("a `for` by one without a bound: {line}"),
+                            }
+                            loops[0] += 1;
+                        }
+                        Some(">>= 1u") => {
+                            assert_eq!(
+                                bound(">"),
+                                Some("0u"),
+                                "a halving not down to zero: {line}"
+                            );
+                            loops[1] += 1;
+                        }
+                        Some("+= LANES" | "+= WORKGROUP") => {
+                            let bound = bound("<").unwrap_or_else(|| {
+                                panic!("a strided `for` without a bound: {line}")
+                            });
+                            let known = strided
+                                .iter()
+                                .find(|(known, _)| *known == indexed(bound))
+                                .unwrap_or_else(|| panic!("a strided `for` to {bound}: {line}"));
+                            for &(name, values) in known.1 {
+                                let given = set.get(name).map_or(&[][..], Vec::as_slice);
+                                assert!(
+                                    !given.is_empty()
+                                        && given.iter().all(|v| values.contains(&v.as_str())),
+                                    "a strided `for` to {bound}, where {name} is {given:?}: {line}"
+                                );
+                                names.push(name.to_owned());
+                            }
+                            loops[2] += 1;
+                        }
+                        _ => panic!("a `for` without a known step: {line}"),
+                    }
+                    assert!(
+                        !encloses(counter),
+                        "a counter named as one around it: {line}"
+                    );
+                    open.push((names, depth));
+                } else {
+                    assert!(!words.contains(&"for"), "a `for` not on one line: {line}");
+                    for (names, _) in &open {
+                        let assigned = names.iter().find(|name| assigns(line, name));
+                        assert!(
+                            assigned.is_none(),
+                            "a loop's body assigns {assigned:?}, its counter or its bound: {line}"
+                        );
+                    }
+                }
+                depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+                open.retain(|&(_, opened)| depth > opened);
+            }
+            assert!(open.is_empty() && depth == 0, "braces that do not pair up");
+        }
+        let [by_one, halving, by_stride] = loops;
+        assert!(
+            by_one > 50 && halving >= 4 && by_stride >= 14,
+            "{by_one} loops by one, {halving} halving and {by_stride} strided: the scan misses them"
+        );
     }
 
     /// A robot relocked (`Robot::relock`) differs only in the link origins the kernels read from
@@ -3222,7 +3399,7 @@ fn f() {
             "/assets/ur5e/ur_description/urdf/ur5e.urdf"
         );
         let robot = Robot::load(path, &crate::RobotOptions::default()).expect("the UR5e loads");
-        let generated = robot_wgsl(&robot, /* grids */ true);
+        let generated = robot_wgsl(&robot);
         let elsewhere = [generated.as_str(), include_str!("grid.wgsl")];
         assert!(elsewhere.iter().all(|w| !w.contains("var<workgroup>")));
         // WebGPU's baseline of 16 KiB holds 60 joints and not 61.

@@ -7,7 +7,9 @@
 // classified differently.
 //
 // Generated before this file: `GridParams`, `WORKGROUP`, and sdf.rs's `HIT`, `MISS`, `CLAMP_LO`,
-// `CLAMP_HI`, `UNOBSERVED`, `SHADOWED` and `OCCLUDED`.
+// `CLAMP_HI`, `UNOBSERVED`, `SHADOWED` and `OCCLUDED`. `HIT` and `MISS` are overrides, which the
+// pipeline of `map_update` for one image's say (`Weighing::Latest`) sets to sdf.rs's
+// `LATEST_HIT` and `LATEST_MISS`.
 
 @group(0) @binding(0) var<uniform> G: GridParams;
 // Per pixel, row by row: the depth reading (0 without one). The robot mask: one bit per pixel,

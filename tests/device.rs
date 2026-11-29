@@ -377,6 +377,18 @@ fn malformed_batches_are_errors_on_every_device() {
                 "{name}: join at a spacing of {resolution}"
             );
         }
+        // A path with more optimizer state than a `u32` indexes is refused before any of it is
+        // allocated: a GPU's loop over its samples would never end.
+        let dense = PlanOptions {
+            seeds: 1,
+            samples_per_span: (u32::MAX / 4) as usize,
+            ..PlanOptions::default()
+        };
+        let planned = batchplan::plan(&d, &worlds, std::slice::from_ref(&reach), &dense);
+        assert!(
+            input(planned.map(|_| ())),
+            "{name}: a path of 2^30 samples a span"
+        );
         let mut finest = PlanOptions::default();
         (finest.rrt.resolution, finest.shortcut.resolution) = (1e-4, 1e-4);
         let planned = batchplan::plan(&d, &worlds, &[reach], &finest).unwrap();

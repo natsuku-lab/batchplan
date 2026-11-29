@@ -126,6 +126,25 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 - **Breaking:** `Held`, `AttachedObject` and `Pick` have a new field (`payload`, `inertial`,
   `payload`), and `JointLimits` and `RobotOptions` one each (`torque`): struct literals that name
   every field name it (`None`).
+- The GPU runs faster on worlds without distance grids. On an M4 Pro, against `main` before
+  this change: the
+  MotionBenchMaker and MπNets problems (2,600, 4 optimized seeds) plan at 815 problems/s instead
+  of 554 and batch-1 in 14.2 ms instead of 17.5 (median); 256 plans of 4 optimized seeds take
+  20% less time; IK with the push away from obstacles 11-24% less (24% for a UR5e among clutter),
+  and for two hands that share joints 15-17% less; `evaluate` of 100,000 configurations 11% less.
+  IK without collision spheres is unchanged within 4%. On a Radeon 8060S (RADV): the 2,600
+  problems at 1,880 problems/s instead of 1,458, 256 plans 14% less, IK with the push 3-20% less,
+  two hands 5-8% less, clearance of 100,000 configurations 19% less; IK without collision spheres
+  unchanged within 9%.
+- A GPU device builds 14 pipelines for its robot instead of 28: `Device::gpu` for a Panda takes
+  1.17 s instead of 1.54 on an M4 Pro and 0.31 s instead of 0.54 on a Radeon 8060S with the
+  driver's shader cache empty. The pipelines for distance grids are built by the first upload of
+  a world that holds one (0.93 s on the M4 Pro, 0.29 s on the Radeon) or by `Device::warmup`
+  before it, for every robot on the device, and with the kernels of any robot shape built after.
+- IK of two hands that share joints takes less again on a GPU, their stacked system held four
+  joints to a vector: against the build without it, six rounds alternated, 10-20% less on a
+  Radeon 8060S and up to 5% less on an M4 Pro. One hand's least squares is ordinary WGSL in
+  place of code generated per robot, at the same speed.
 
 ### Fixed
 
