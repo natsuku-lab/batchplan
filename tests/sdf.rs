@@ -30,7 +30,7 @@ fn devices() -> &'static [Device] {
     DEVICES.get_or_init(|| {
         let robot = common::panda().unwrap();
         let mut devices = vec![Device::cpu(&robot).unwrap()];
-        match Device::gpu(&robot) {
+        match common::gpu(&robot) {
             Ok(gpu) => devices.push(gpu),
             Err(e) if std::env::var("BATCHPLAN_REQUIRE_GPU").is_err() => {
                 eprintln!("skipping GPU: {e}")

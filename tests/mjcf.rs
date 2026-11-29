@@ -455,7 +455,7 @@ fn nonlinear_joint_equalities_follow_their_polynomial_on_every_device() {
         checked += 1;
     }
     assert!(checked > 20, "only {checked} configurations touch the box");
-    match Device::gpu(&robot) {
+    match common::gpu(&robot) {
         Ok(gpu) => {
             let e = gpu
                 .evaluate(&gpu.upload(&scene).unwrap(), &vec![0; 400], &q, &w)

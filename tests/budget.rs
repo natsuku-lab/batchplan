@@ -146,7 +146,7 @@ fn a_tiny_time_budget_returns_after_at_most_one_more_chunk() {
 fn a_busy_global_pool_does_not_hold_up_gpu_plans() {
     let _alone = ALONE.lock().expect("another timed test panicked");
     let robot = common::panda().unwrap();
-    let gpu = match Device::gpu(&robot) {
+    let gpu = match common::gpu(&robot) {
         Ok(gpu) => gpu,
         Err(e) if std::env::var("BATCHPLAN_REQUIRE_GPU").is_err() => {
             return eprintln!("skipping GPU: {e}");

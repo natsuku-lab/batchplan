@@ -232,7 +232,8 @@ impl Device {
     }
 
     /// The fastest GPU wgpu finds: Vulkan on Linux and Windows, Metal on macOS, DX12 as fallback.
-    /// An error when built without the `gpu` feature.
+    /// Software renderers (llvmpipe, SwiftShader, WARP) only through [`Device::gpu_named`]. An
+    /// error when built without the `gpu` feature.
     pub fn gpu(robot: &Robot) -> Result<Self> {
         Self::gpu_adapter(robot, None)
     }

@@ -190,14 +190,18 @@ pub fn devices(robot: &Robot) -> Vec<(&'static str, Device)> {
     ];
     let cpus = cpus.map(|(name, device)| (name, device.expect("a CPU device")));
     #[cfg(feature = "gpu")]
-    let gpu = match Device::gpu(robot) {
-        Ok(gpu) => Some(("the GPU", gpu)),
-        Err(e) if std::env::var("BATCHPLAN_REQUIRE_GPU").is_err() => {
-            eprintln!("skipping GPU: {e}");
-            None
-        }
-        Err(e) => panic!("no GPU: {e}"),
-    };
+    let gpu =
+        match Device::gpu(robot).or_else(|e| match e.to_string().contains("software renderer") {
+            true => Device::gpu_named(robot, "llvmpipe"),
+            false => Err(e),
+        }) {
+            Ok(gpu) => Some(("the GPU", gpu)),
+            Err(e) if std::env::var("BATCHPLAN_REQUIRE_GPU").is_err() => {
+                eprintln!("skipping GPU: {e}");
+                None
+            }
+            Err(e) => panic!("no GPU: {e}"),
+        };
     #[cfg(not(feature = "gpu"))]
     let gpu = {
         eprintln!("skipping GPU: miru's `gpu` feature is off");

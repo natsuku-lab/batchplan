@@ -109,6 +109,13 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Changed
 
+- **Breaking:** `Device::gpu` no longer chooses any software renderer (an adapter wgpu reports as
+  `DeviceType::Cpu`: Mesa's llvmpipe, SwiftShader, DX12's WARP), where before it left out only
+  WARP: on a machine with no hardware adapter that qualifies it fails, naming the renderer it left
+  out, so `Device::gpu(..).or_else(|_| Device::cpu(..))` falls to the CPU device, which is faster
+  on the same cores. On a Raspberry Pi 5, whose V3D adapter does not qualify, `Device::gpu` had
+  taken llvmpipe and solved 507 problems a second of the 512-problem `bench`, where the CPU device
+  solves 1,772. Name one with `Device::gpu_named(&robot, "llvmpipe")`.
 - **Breaking:** `SphereOptions::budget` is an `Option<usize>`. `None`, the default, derives the
   budget from the robot: six spheres for each link a joint moves that has collision geometry, and
   at least 64 for each hand (64 for a robot of none). A robot with one hand and at most ten such

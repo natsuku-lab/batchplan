@@ -2201,17 +2201,19 @@ struct CallBuffers<'call> {
     out: &'call wgpu::Buffer,
 }
 
-/// Whether an adapter is DX12's software renderer (WARP, "Microsoft Basic Render Driver"), which
-/// every Windows machine has. On a four-core machine it took 185 s to warm up and had not
-/// finished one pick after 82 minutes, where the CPU device picks in 16 ms. Mesa's llvmpipe, the
-/// software Vulkan the tests run on, is no such adapter.
-fn software_dx12(info: &wgpu::AdapterInfo) -> bool {
-    info.backend == wgpu::Backend::Dx12 && info.device_type == wgpu::DeviceType::Cpu
+/// Whether an adapter is a software renderer, running the kernels on the CPU: Mesa's llvmpipe
+/// (lavapipe), SwiftShader, or DX12's WARP ("Microsoft Basic Render Driver"), which every Windows
+/// machine has. The CPU device is faster on the same cores. On a four-core machine WARP took 185 s
+/// to warm up and had not finished one pick after 82 minutes, where the CPU device picks in 16 ms.
+/// On a Raspberry Pi 5's four cores, llvmpipe solved 507 problems a second of the 512-problem
+/// `bench`, the CPU device 1,772.
+fn software(info: &wgpu::AdapterInfo) -> bool {
+    info.device_type == wgpu::DeviceType::Cpu
 }
 
 /// Which of `adapters`, each with its limits, runs the kernels: the first whose name contains
 /// `name` (any if `None`) and whose limits suffice, discrete GPUs before integrated ones before
-/// the rest. OpenGL adapters are skipped, and DX12's software renderer unless it is named.
+/// the rest. OpenGL adapters are skipped, and software renderers unless they are named.
 fn choose(adapters: &[(wgpu::AdapterInfo, wgpu::Limits)], name: Option<&str>) -> Result<usize> {
     let wanted = name.map(str::to_lowercase);
     let rank = |t: wgpu::DeviceType| match t {
@@ -2227,9 +2229,10 @@ fn choose(adapters: &[(wgpu::AdapterInfo, wgpu::Limits)], name: Option<&str>) ->
         match &wanted {
             _ if info.backend == wgpu::Backend::Gl => {}
             Some(wanted) if !info.name.to_lowercase().contains(wanted) => {}
-            None if software_dx12(info) => rejected.push(format!(
-                "{} ({:?}) is a software renderer, which did not finish a pick in over an \
-                 hour: it is used only when named",
+            None if software(info) => rejected.push(format!(
+                "{} ({:?}) is a software renderer, which runs the kernels on the CPU slower \
+                 than Device::cpu on the same cores: it is used only when named \
+                 (Device::gpu_named)",
                 info.name, info.backend
             )),
             _ => accepted.push(index),
@@ -3694,7 +3697,7 @@ mod tests {
             "/assets/ur5e/ur_description/urdf/ur5e.urdf"
         );
         let robot = Robot::load(path, &crate::RobotOptions::default()).expect("the UR5e loads");
-        let gpu = match GpuBackend::new(&robot, None) {
+        let gpu = match hardware_or_llvmpipe(&robot) {
             Ok(gpu) => gpu,
             Err(e) if std::env::var("BATCHPLAN_REQUIRE_GPU").is_err() => {
                 eprintln!("skipping GPU: {e}");
@@ -3720,7 +3723,7 @@ mod tests {
             "/assets/ur5e/ur_description/urdf/ur5e.urdf"
         );
         let robot = Robot::load(path, &crate::RobotOptions::default()).expect("the UR5e loads");
-        let gpu = match GpuBackend::new(&robot, None) {
+        let gpu = match hardware_or_llvmpipe(&robot) {
             Ok(gpu) => gpu,
             Err(e) if std::env::var("BATCHPLAN_REQUIRE_GPU").is_err() => {
                 eprintln!("skipping GPU: {e}");
@@ -3815,7 +3818,7 @@ mod tests {
                 })
                 .expect("the box attaches")
         };
-        let gpu = match GpuBackend::new(&robot, None) {
+        let gpu = match hardware_or_llvmpipe(&robot) {
             Ok(gpu) => gpu,
             Err(e) if std::env::var("BATCHPLAN_REQUIRE_GPU").is_err() => {
                 eprintln!("skipping GPU: {e}");
@@ -4215,7 +4218,7 @@ fn f() {
             ..Default::default()
         };
         let robot = Robot::load(path, &o).expect("the UR5e loads");
-        let gpu = match GpuBackend::new(&robot, None) {
+        let gpu = match hardware_or_llvmpipe(&robot) {
             Ok(gpu) => gpu,
             Err(e) if std::env::var("BATCHPLAN_REQUIRE_GPU").is_err() => {
                 eprintln!("skipping GPU: {e}");
@@ -4240,7 +4243,7 @@ fn f() {
             "/assets/ur5e/ur_description/urdf/ur5e.urdf"
         );
         let robot = Robot::load(path, &crate::RobotOptions::default()).expect("the UR5e loads");
-        let gpu = match GpuBackend::new(&robot, None) {
+        let gpu = match hardware_or_llvmpipe(&robot) {
             Ok(gpu) => gpu,
             Err(e) if std::env::var("BATCHPLAN_REQUIRE_GPU").is_err() => {
                 eprintln!("skipping GPU: {e}");
@@ -4297,6 +4300,17 @@ fn f() {
         assert_eq!(run(&in_rounds), (gradient, ik));
     }
 
+    /// The adapter `Device::gpu` chooses, or Mesa's llvmpipe by name where it left that out as a
+    /// software renderer, as on CI. Any other error stays.
+    fn hardware_or_llvmpipe(robot: &Robot) -> Result<GpuBackend> {
+        GpuBackend::new(robot, None).or_else(|e| {
+            match e.to_string().contains("software renderer") {
+                true => GpuBackend::new(robot, Some("llvmpipe")),
+                false => Err(e),
+            }
+        })
+    }
+
     /// An adapter as wgpu describes it, with limits that suffice or WebGPU's defaults.
     fn adapter(
         name: &str,
@@ -4315,11 +4329,11 @@ fn f() {
         (info, limits)
     }
 
-    /// DX12's software renderer, which every Windows machine has, is chosen only by name: a
-    /// machine with nothing else gets an error that says so, and the CPU device. A real adapter
-    /// goes before it, Mesa's software Vulkan is still chosen, and discrete GPUs come first.
+    /// Software renderers (DX12's WARP, which every Windows machine has, and Mesa's llvmpipe on
+    /// Vulkan) are chosen only by name: a machine with nothing else gets an error that says so,
+    /// and the CPU device. A real adapter goes before them, and discrete GPUs come first.
     #[test]
-    fn the_software_renderer_of_dx12_is_chosen_only_by_name() {
+    fn software_renderers_are_chosen_only_by_name() {
         use wgpu::{Backend, DeviceType};
 
         let warp = adapter(
@@ -4366,8 +4380,17 @@ fn f() {
         let said = message(&alone, Some("radeon"));
         assert_eq!(said, "no Vulkan, Metal or DX12 adapter named like 'radeon'");
         assert_eq!(choose(&[warp.clone(), radeon.clone()], None).unwrap(), 1);
-        assert_eq!(choose(&[warp, radeon, geforce], None).unwrap(), 2);
-        assert_eq!(choose(&[weak, llvmpipe], None).unwrap(), 1);
+        assert_eq!(choose(&[warp, radeon.clone(), geforce], None).unwrap(), 2);
+        let said = message(&[weak.clone(), llvmpipe.clone()], None);
+        assert!(
+            said.contains("llvmpipe") && said.contains("only when named"),
+            "{said}"
+        );
+        assert_eq!(
+            choose(&[weak, llvmpipe.clone()], Some("llvmpipe")).unwrap(),
+            1
+        );
+        assert_eq!(choose(&[llvmpipe, radeon], None).unwrap(), 1);
     }
 
     /// The workgroup memory a robot's kernels are held to is all the kernels declare: a

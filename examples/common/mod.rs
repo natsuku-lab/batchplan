@@ -53,11 +53,20 @@ pub fn panda_closed() -> HashMap<String, f32> {
     HashMap::from(closed)
 }
 
-/// A CPU device for `robot`, and a GPU device when there is an adapter. Without one, tests skip
-/// the GPU unless `BATCHPLAN_REQUIRE_GPU` is set.
+/// The GPU device `Device::gpu` makes, or one on Mesa's llvmpipe by name where `Device::gpu`
+/// left it out as a software renderer, as on CI. Any other error stays.
+pub fn gpu(robot: &Robot) -> Result<Device, batchplan::Error> {
+    Device::gpu(robot).or_else(|e| match e.to_string().contains("software renderer") {
+        true => Device::gpu_named(robot, "llvmpipe"),
+        false => Err(e),
+    })
+}
+
+/// A CPU device for `robot`, and a GPU device when there is an adapter ([`gpu`]). Without one,
+/// tests skip the GPU unless `BATCHPLAN_REQUIRE_GPU` is set.
 pub fn devices(robot: &Robot) -> Vec<Device> {
     let mut devices = vec![Device::cpu(robot).unwrap()];
-    match Device::gpu(robot) {
+    match gpu(robot) {
         Ok(gpu) => devices.push(gpu),
         Err(e) if std::env::var("BATCHPLAN_REQUIRE_GPU").is_err() => eprintln!("skipping GPU: {e}"),
         Err(e) => panic!("no GPU: {e}"),
