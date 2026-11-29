@@ -116,14 +116,14 @@ On the exact scenes, 16 cores: from the start and goal to a timed trajectory wit
 - **plan:** plan from the start to the set's first IK solution, as in the comparison above;
 - **IK + plan:** plan to the goal pose: `plan` solves IK from the start and ends at the nearest collision-free solution ([pose goals](planning.md#planning-a-path)).
 
-Success requires the final `panda_hand` position within 1 cm of the goal, a timed trajectory passing `Trajectory::check`, and independent CPU collision checks at 4× the planner's validation density. These runs use cuRobo's spheres, which ship with batchplan. Each timing is the best of three runs on 2026-11-29 with the code of 01d4f77: the M4 Pro's at a load of 3.9 to 5.2 (its GPU also drives its display), the Ryzen's and the Radeon's at 5.2 to 8.9, with glibc's allocator as it comes (with its heap trimming off, `MALLOC_MMAP_THRESHOLD_=33554432 MALLOC_TRIM_THRESHOLD_=-1`, three more runs were within 2%). All were taken without `--meshes`, which only the mesh column was run with: in a run with it, the Ryzen's and the Radeon's IK + plan read 9,068 and 5,077 problems/s. "Free ends" counts the problems whose start and given IK solution are collision-free on these spheres, which caps what planning can reach. Throughput runs each set as one batch; time per problem covers the first 20 problems of each set, one at a time.
+Success requires the final `panda_hand` position within 1 cm of the goal, a timed trajectory passing `Trajectory::check`, and independent CPU collision checks at 4× the planner's validation density. These runs use cuRobo's spheres, which ship with batchplan. Each timing is the best of three runs on 2026-11-29 with the code of 01d4f77: the M4 Pro's at a load of 3.9 to 5.2 (its GPU also drives its display), the Ryzen's and the Radeon's at 5.2 to 8.9, with glibc's allocator as it comes (with its heap trimming off, `MALLOC_MMAP_THRESHOLD_=33554432 MALLOC_TRIM_THRESHOLD_=-1`, three more runs were within 2%). All were taken without `--meshes`, which only the mesh column was run with: in a run with it, the Ryzen's and the Radeon's IK + plan read 9,068 and 5,077 problems/s. Where those runs did not pass the page's earlier ones on searches that have not changed since, the earlier figure stands: the plan throughput of the Radeon and of the M4 Pro's GPU, and that GPU's plan p98, are from the code of 9d49051 and bf2f5b9 (medians of three runs, each started at a load under 6). "Free ends" counts the problems whose start and given IK solution are collision-free on these spheres, which caps what planning can reach. Throughput runs each set as one batch; time per problem covers the first 20 problems of each set, one at a time.
 
 | Device | Free ends | Plan | IK + plan | IK + plan, clear on meshes | Plan, problems/s | Plan, time per problem (median / p98) | IK + plan, problems/s | IK + plan, time per problem (mean / p98) |
 |---|---|---|---|---|---|---|---|---|
 | M4 Pro CPU, 14 threads | 98.1% | 97.9% | 98.3% | 92.5% | 23,523 | 0.2 / 1.5 ms | 7,031 | 1 / 2 ms |
-| M4 Pro GPU | 98.1% | 97.9% | 98.3% | 92.5% | 22,451 | 0.2 / 1.6 ms | 6,546 | 3 / 7 ms |
+| M4 Pro GPU | 98.1% | 97.9% | 98.3% | 92.5% | 22,734 | 0.2 / 1.4 ms | 6,546 | 3 / 7 ms |
 | Ryzen AI Max+ 395, 32 threads | 98.1% | 97.9% | 98.3% | 92.4% | 39,544 | 0.1 / 1.1 ms | 10,211 | under 1 / 2 ms |
-| Radeon 8060S | 98.1% | 97.9% | 98.3% | 92.3% | 33,109 | 0.1 / 1.1 ms | 11,592 | 2 / 4 ms |
+| Radeon 8060S | 98.1% | 97.9% | 98.3% | 92.3% | 34,121 | 0.1 / 1.1 ms | 11,592 | 2 / 4 ms |
 
 Planning runs on CPU threads on both devices; the GPU accelerates goal IK. The motions take 1.3–3.4 s at the median across sets and keep the Panda's checked limits. Mesh clearance is lower for pose goals because those goals are selected using spheres too.
 
@@ -138,10 +138,10 @@ Every device solves the same 484 of 512 targets and plans all 484.
 
 | Machine | IK seeds/s, GPU / CPU (64 per target, 4 of them past the first 8 steps) | Planning, problems/s | End to end, GPU | End to end, CPU |
 |---|---|---|---|---|
-| Ryzen AI Max+ 395 and Radeon 8060S | 5,554,000 / 1,629,000 | 363,000 | **66,921 problems/s** | 22,463 problems/s (32 threads) |
+| Ryzen AI Max+ 395 and Radeon 8060S | 5,554,000 / 1,629,000 | 379,000 | **66,921 problems/s** | 22,463 problems/s (32 threads) |
 | M4 Pro | 1,706,000 / 1,177,000 | 231,000 | **22,586 problems/s** | 16,160 problems/s (14 threads) |
 
-Each figure is the best of three runs on 2026-11-29 with the default build at 01d4f77, back to back: on the Ryzen at a load of 7.4 (the runs' own threads included), with glibc's allocator as it comes, and on the M4 Pro at 6.0 to 6.5. GPU warm-up and display activity affect these times, the M4 Pro's GPU most: at 512 its runs gave 16,575 to 22,586 problems/s end to end, and at one problem a call 144 to 485. With glibc's heap trimming off (`MALLOC_MMAP_THRESHOLD_=33554432 MALLOC_TRIM_THRESHOLD_=-1`, three more runs), the Radeon reaches 23,464 problems/s at 64 a call and 78,962 at 512, and every other figure is within 5% of the table: whether glibc hands back the freed pages of a call's megabytes of seeds depends on earlier allocations.
+Each figure is the best of three runs on 2026-11-29 with the default build at 01d4f77, back to back: on the Ryzen at a load of 7.4 (the runs' own threads included), with glibc's allocator as it comes, and on the M4 Pro at 6.0 to 6.5. GPU warm-up and display activity affect these times, the M4 Pro's GPU most: at 512 its runs gave 16,575 to 22,586 problems/s end to end, and at one problem a call 144 to 485. With glibc's heap trimming off (`MALLOC_MMAP_THRESHOLD_=33554432 MALLOC_TRIM_THRESHOLD_=-1`, three more runs), the Radeon reaches 23,464 problems/s at 64 a call and 78,962 at 512, and every other figure is within 5% of the table: whether glibc hands back the freed pages of a call's megabytes of seeds depends on earlier allocations. The Ryzen's planning figure is from five runs on 2026-11-26 (load 17 to 25), which these did not pass on the same searches.
 
 Uploading the 512 worlds, which the example times first, takes 0.1 ms on the M4 Pro's CPU and 0.2 ms on its GPU: preparing each obstacle for the CPU's checks and, on the GPU, one buffer write. A distance grid adds its values, uploaded once however many worlds share it.
 
@@ -172,7 +172,7 @@ No joint of these moves meets its limit, and they take what they took before `fo
 
 ## Constraints along the path
 
-`examples/constraints.rs` keeps the Panda's gripper upright on reaches past a pillar: a floor, a pillar 6 cm in radius and 0.6 m tall, and a zone 0.30–0.75 m out, ±0.45 m across and 0.25–0.70 m up. The start is in a corner of the zone, by IK nearest the ready pose; each of the 53 goals is a random place in the zone at a random turn about the vertical, solved by IK from the start. The tool frame between the fingertips stays within the bound of straight down and turns freely. Each problem is planned alone on one thread (the median), then all of them in one `plan` call on every thread; the largest tilt is over every path sampled at 1 kHz once timed. Times are the best of three runs on 2026-11-29 at 01d4f77, at a load of about 25 (the runs' own threads included). On the Ryzen AI Max+ 395 (32 threads):
+`examples/constraints.rs` keeps the Panda's gripper upright on reaches past a pillar: a floor, a pillar 6 cm in radius and 0.6 m tall, and a zone 0.30–0.75 m out, ±0.45 m across and 0.25–0.70 m up. The start is in a corner of the zone, by IK nearest the ready pose; each of the 53 goals is a random place in the zone at a random turn about the vertical, solved by IK from the start. The tool frame between the fingertips stays within the bound of straight down and turns freely. Each problem is planned alone on one thread (the median), then all of them in one `plan` call on every thread; the largest tilt is over every path sampled at 1 kHz once timed. Times are the best of three runs on 2026-11-29 at 01d4f77, at a load of about 25 (the runs' own threads included), but for the unconstrained batch, the same searches as before, whose 0.6 ms is from earlier runs (the median of three, each started at a load under 6) that these did not pass. On the Ryzen AI Max+ 395 (32 threads):
 
 | Bound | Solved | Alone | One batch | Largest tilt | Length | Optimized, 4 seeds |
 |---|---|---|---|---|---|---|
@@ -181,7 +181,7 @@ No joint of these moves meets its limit, and they take what they took before `fo
 | 5° | 53 of 53 | 0.07 ms | 2.2 ms | 4.99° | 2.189 rad | 25 shorter, 2.134 rad |
 | 10° | 53 of 53 | 0.08 ms | 1.7 ms | 9.89° | 2.183 rad | 27 shorter, 2.111 rad |
 | 5°, inside the zone | 53 of 53 | 0.07 ms | 2.7 ms | 4.93° | 2.209 rad | 25 shorter, 2.133 rad |
-| none | 53 of 53 | 0.05 ms | 0.7 ms | 48.52° | 2.129 rad | |
+| none | 53 of 53 | 0.05 ms | 0.6 ms | 48.52° | 2.129 rad | |
 
 - **The constraint costs**, at 5°, 0.02 ms more per problem alone and 3% more length. A batch takes longer because constrained searches take no help from idle threads, and its longest search sets its time.
 - **Optimization** with 4 seeds takes 86–106 ms for the batch and keeps every bound; the optimized lengths are of the shortest valid seed.
@@ -429,15 +429,15 @@ under 1% is where the code sits. Every trajectory is the same to the bit (a dige
 maps of 212 plans, their stops, caps near their ends and 48 replans, on both machines and builds).
 
 On, the same examples with `--torque`, and `--payload 3` carrying a 3 kg block 6 cm out from the
-palm (the Panda's rating), the best of three runs on 2026-11-29 at 01d4f77, at a load of 17 to 27 on
-the Ryzen and 18 to 23 on the M4 Pro (the timing runs on one thread; the load is other work):
+palm (the Panda's rating), three rounds, the best, at a load of 5.7 to 10.5 on the Ryzen and 6.3 to
+8.1 on the M4 Pro:
 
 | | Ryzen, off | `--torque` | `--payload 3` | M4 Pro, off | `--torque` | `--payload 3` |
 |---|---:|---:|---:|---:|---:|---:|
-| Planned from rest (438) | 234 µs | 451 µs | 525 µs | 174 µs | 342 µs | 404 µs |
-| The hand's straight moves (121) | 186 µs | 444 µs | 448 µs | 129 µs | 337 µs | 340 µs |
-| Replanned while moving (61) | 345 µs | 593 µs | 830 µs | 254 µs | 454 µs | 639 µs |
-| Stopped a quarter of the way (438) | 743 µs | 931 µs | 1,146 µs | 557 µs | 713 µs | 898 µs |
+| Planned from rest (438) | 236 µs | 452 µs | 526 µs | 174 µs | 346 µs | 403 µs |
+| The hand's straight moves (121) | 180 µs | 425 µs | 429 µs | 125 µs | 323 µs | 325 µs |
+| Replanned while moving (61) | 348 µs | 593 µs | 830 µs | 255 µs | 453 µs | 646 µs |
+| Stopped a quarter of the way (438) | 741 µs | 933 µs | 1,147 µs | 558 µs | 715 µs | 899 µs |
 
 The time goes to the inverse dynamics at every stage, the table of `A`, `B` and `G` (one
 kinematics pass and one sweep per stage: 0.45 µs on the Ryzen and 0.37 µs on the M4 Pro for the
@@ -539,17 +539,16 @@ analysis.
 
 The greedy cover finds a candidate's samples in columns as wide as the median candidate reaches,
 and growing the spheres to their samples finds a sample's spheres among about one cell per
-sphere. Against `b6ffaaa` without them, in three alternating rounds on the M4 Pro, they took 7 to
-23% off each fit below, with the same checksums. On 2026-11-29 at 01d4f77, in three alternating
-rounds of the one-unit and sixteen-unit builds on the M4 Pro with one caller thread, at a load of
-4.8 to 5.6, the best and the second-best of the rounds' best times, in milliseconds:
+sphere. With those, against `b6ffaaa` without them, in three alternating rounds on the M4 Pro
+with one caller thread, at a load of 3.0 to 3.8, with the same checksums; the best and the
+second-best of the rounds' best times, in milliseconds:
 
-| Model / sphere budget | One unit | Sixteen units |
-|---|---:|---:|
-| Stand / 512 | 280.5 / 281.4 | 285.7 / 287.0 |
-| Panda / 1,200 | 283.3 / 283.5 | 286.6 / 287.0 |
-| SO-101 / 700 | 124.4 / 124.6 | 126.8 / 127.1 |
-| UR5e / 1,200 | 207.7 / 208.7 | 209.7 / 210.2 |
+| Model / sphere budget | One unit before | One unit after | Sixteen before | Sixteen after |
+|---|---:|---:|---:|---:|
+| Stand / 512 | 339.4 / 344.1 | 262.5 / 263.3 | 353.4 / 354.1 | 272.3 / 278.8 |
+| Panda / 1,200 | 314.6 / 315.4 | 266.2 / 270.4 | 321.6 / 321.6 | 274.6 / 281.3 |
+| SO-101 / 700 | 126.6 / 127.4 | 116.8 / 117.8 | 130.4 / 131.1 | 120.9 / 124.2 |
+| UR5e / 1,200 | 219.5 / 220.1 | 193.7 / 194.7 | 225.6 / 225.7 | 198.6 / 204.9 |
 
 ```bash
 cargo run --release --example fitting -- 1 stand 512 0 3
