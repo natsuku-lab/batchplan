@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionModel, CollisionWeights, Device, Distance, JointLimits, Obstacle, Pose, Robot,
+    CollisionModel, CollisionWeights, Device, Distance, Frame, JointLimits, Obstacle, Pose, Robot,
     RobotOptions, SdfOptions, World,
 };
 use glam::{DAffine3, DMat3, DQuat, DVec3, Quat, Vec3};
@@ -574,6 +574,34 @@ fn a_site_names_a_hands_frame() {
 
     let unknown = load_error(&path, &at("wrist"));
     assert!(unknown.contains("unknown ee_link 'wrist'"), "{unknown}");
+}
+
+/// A frame the options add may stand on a site, its pose composed with the site's.
+#[test]
+fn a_frame_the_options_add_stands_on_a_site() {
+    let path = edges("frames", EDGES);
+    let at = |frames: Vec<Frame>| RobotOptions {
+        ee_links: vec![frames[0].name.clone()],
+        frames,
+        ..Default::default()
+    };
+    let q = [0.4, -0.7, 0.01];
+    let turn = Pose::new(Vec3::new(0.0, 0.0, 0.02), Quat::from_rotation_x(0.3));
+    let tcp = Robot::load(
+        &path,
+        &RobotOptions {
+            ee_links: vec!["tcp".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let on_site = Robot::load(&path, &at(vec![Frame::new("grasp", "tcp", turn)])).unwrap();
+    let (got, wanted) = (on_site.ee_pose(&q, 0), tcp.ee_pose(&q, 0).mul_pose(turn));
+    assert!(got.position.distance(wanted.position) < 1e-6, "{got:?}");
+    assert!(
+        got.rotation.dot(wanted.rotation).abs() > 1.0 - 1e-6,
+        "{got:?}"
+    );
 }
 
 /// Bodies an MJCF excludes from contact are links that never collide: folded back, the fingers

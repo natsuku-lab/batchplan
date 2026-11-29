@@ -94,7 +94,7 @@ pub use rest::{
     rests_on,
 };
 pub use robot::{
-    AttachedObject, CollisionModel, HandSphere, JointLimits, Part, Robot, RobotOptions,
+    AttachedObject, CollisionModel, Frame, HandSphere, JointLimits, Part, Robot, RobotOptions,
 };
 pub use rrt::{RrtOptions, RrtProblem, RrtResult};
 pub use sdf::{

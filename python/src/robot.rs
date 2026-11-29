@@ -42,9 +42,14 @@ value_class! {
     SphereOptions(batchplan::SphereOptions) {
         /// Spheres for the whole robot, at most. It caps the robot's own spheres only: an object
         /// it holds (`AttachedObject.spheres`, `Held.spheres`) takes as many as its tolerance does.
+        /// The links `RobotOptions.sphere_tolerances` names take what their tolerances need first,
+        /// and the rest share what is left; a budget too small for them is a `LoadError` with the
+        /// budget that fits the robot as asked.
         budget: usize,
         /// How far spheres may reach beyond the geometry (meters) before the fit spends more of
-        /// the budget. When the budget cannot reach it, the fit uses the smallest overhang it can.
+        /// the budget: every link's but those `RobotOptions.sphere_tolerances` names. When the
+        /// budget cannot reach it, the fit uses the smallest overhang it can, the same for every
+        /// link it applies to, with the spheres the named links leave.
         /// An object a robot holds always reaches it, however many spheres that takes, and is
         /// held whole by its spheres unless `max_overhang` holds them back.
         tolerance: f32,
@@ -164,7 +169,43 @@ value_class! {
     }
 }
 
-tuple_field!(batchplan::Part, (String, batchplan::CollisionModel));
+value_class! {
+    /// A named frame fixed to a link, or to another frame, as an MJCF `<site>` is
+    /// (`RobotOptions.frames`): a hand's IK frame where the description has none that keeps the
+    /// convention `RobotOptions.ee_links` states, such as a tool frame turned so its z axis points
+    /// along the fingers.
+    Frame(batchplan::Frame) {
+        /// Its name, which no link and no other frame of the robot has.
+        name: String,
+        /// What it is fixed to: a link, a frame of the description (an MJCF `<site>`), or another
+        /// of `RobotOptions.frames`. A name that is a link's and a site's means the link.
+        parent: String,
+        /// Its pose in its parent's frame.
+        pose: batchplan::Pose,
+    }
+    methods {
+        /// The frame `name` fixed to `parent` at `pose` (the parent's own frame if not given).
+        #[new]
+        #[pyo3(signature = (name, parent, pose = None))]
+        fn new(name: String, parent: String, pose: Option<&Pose>) -> Self {
+            Self(batchplan::Frame::new(
+                name,
+                parent,
+                pose.map_or(batchplan::Pose::IDENTITY, |p| p.0),
+            ))
+        }
+
+        fn __eq__(&self, other: &Self) -> bool {
+            self.0 == other.0
+        }
+    }
+}
+
+tuple_field!(
+    batchplan::Part,
+    batchplan::Frame,
+    (String, batchplan::CollisionModel)
+);
 
 /// One of a hand's collision spheres, in the hand's IK frame (`Robot.hand_spheres`).
 #[pyclass(module = "batchplan", frozen)]
@@ -220,10 +261,19 @@ value_class! {
     RobotOptions(batchplan::RobotOptions) {
         /// Root of the planned tree; defaults to the description's root link.
         base_link: Option<String>,
-        /// IK target frames, one per hand (end effector): links by name, or an MJCF's named
-        /// `<site>`s on the robot's bodies. Defaults to the link with the most actuated joints
-        /// above it. Set it for robots with grippers, and name each hand of a robot with several.
+        /// IK target frames, one per hand (end effector): links by name, an MJCF's named
+        /// `<site>`s on the robot's bodies, or `frames`. Defaults to the link with the most
+        /// actuated joints above it. Set it for robots with grippers, and name each hand of a
+        /// robot with several. A hand's frame has its z axis out of the hand, along its fingers,
+        /// and they open along its y axis: grasps approach along z, and `Robot.tip` measures along
+        /// it. `Qualification.finger_directions` says which way a hand's fingers point in its
+        /// frame.
         ee_links: Vec<String>,
+        /// Named frames fixed to links (`Frame`), as an MJCF's `<site>`s are, for a description
+        /// of any format: a tool frame the description lacks, or one of its frames turned so its
+        /// z axis points along the fingers. A frame is a link of the robot where `ee_links` names
+        /// it, and only there.
+        frames: Vec<batchplan::Frame>,
         /// Per hand, by its link in `ee_links`: the links it grips with, for a hand whose fingers
         /// are not the links below its palm, as a gripper whose fixed jaw is part of the palm's
         /// link (then name the palm too). Hands left out keep the links below their palm.
@@ -250,7 +300,14 @@ value_class! {
         spheres: batchplan::SphereOptions,
         /// Per link, by name: how far its spheres may reach beyond its geometry (meters), in place
         /// of `spheres.tolerance`, as fingers fitted tighter than the arm so they can grasp small
-        /// objects.
+        /// objects. A tolerance named here is kept: these links take the spheres they need first,
+        /// and the links not named share what the budget leaves, all at `spheres.tolerance`
+        /// scaled up by one factor where it is short. Name the hands' links to give them the
+        /// budget first. A kept tolerance bounds overhang at up to twice it, and halving one about
+        /// doubles the spheres its link takes: name the links that need it, at the loosest
+        /// tolerance the task allows. A budget that cannot hold the named links, with one sphere
+        /// for each other link, is a `LoadError` that says how many spheres they take, the budget
+        /// at which the robot fits as asked, and the least that loads at all.
         sphere_tolerances: HashMap<String, f32>,
         /// A MoveIt SRDF's text, whose disabled collision pairs are added to the collision
         /// model's.
@@ -457,11 +514,26 @@ impl Qualification {
         PyTuple::new(py, self.0.tips.iter().copied().map(field::shortest))
     }
 
+    /// Per hand: which way its fingers point in its IK frame, a unit `(x, y, z)`, measured from
+    /// the robot at its default configuration: from where the hand is fixed to the arm (its
+    /// palm's origin) to the middle of its fingers' spheres. A hand whose frame keeps the
+    /// convention `RobotOptions.ee_links` states, z out of the hand, has z as its largest part,
+    /// positive (a hand with one moving jaw leans toward that jaw); one whose largest part is along
+    /// another axis approaches its grasps, and measures its tip, along another axis than its
+    /// fingers: give it a frame turned to fit (`RobotOptions.frames`). `None` for a hand
+    /// without finger spheres.
+    #[getter]
+    fn finger_directions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let directions = self.0.finger_directions.iter().map(|d| d.to_py(py));
+        PyTuple::new(py, directions.collect::<PyResult<Vec<_>>>()?)
+    }
+
     fn __repr__(&self) -> String {
         format!(
-            "Qualification({} links, tips={:?})",
+            "Qualification({} links, tips={:?}, finger_directions={:?})",
             self.0.links.len(),
-            self.0.tips
+            self.0.tips,
+            self.0.finger_directions
         )
     }
 }
@@ -482,6 +554,15 @@ impl LinkQualification {
     #[getter]
     fn spheres(&self) -> usize {
         self.0.spheres
+    }
+
+    /// The tolerance its spheres were fitted to (meters): its own, where
+    /// `RobotOptions.sphere_tolerances` names it, which the fit keeps; else
+    /// `SphereOptions.tolerance` scaled up by what the budget left the links not named. `None`
+    /// for spheres a collision model gave and an attached object's.
+    #[getter]
+    fn tolerance(&self) -> Option<f64> {
+        self.0.tolerance.map(field::shortest)
     }
 
     /// How far its spheres reach beyond its geometry, at most (meters).
@@ -515,15 +596,17 @@ impl LinkQualification {
         let batchplan::LinkQualification {
             link,
             spheres,
+            tolerance,
             overhang,
             uncovered,
             gap,
             thickness,
             ..
         } = &self.0;
+        let tolerance = tolerance.map_or("None".to_string(), |t| t.to_string());
         format!(
-            "LinkQualification(link={link:?}, spheres={spheres}, overhang={overhang}, \
-             uncovered={uncovered}, gap={gap}, thickness={thickness})"
+            "LinkQualification(link={link:?}, spheres={spheres}, tolerance={tolerance}, \
+             overhang={overhang}, uncovered={uncovered}, gap={gap}, thickness={thickness})"
         )
     }
 }
@@ -719,7 +802,10 @@ impl Robot {
 
     /// How far hand `hand`'s spheres reach past its IK frame along the frame's z axis at the
     /// default configuration (meters): how much deeper than a grasp the fingertips go, for
-    /// `ShapeGraspOptions.tip`. Negative where every sphere stays short of the frame.
+    /// `ShapeGraspOptions.tip`. Negative where every sphere stays short of the frame. Along z, as
+    /// a hand's frame points out of the hand (`RobotOptions.ee_links`): for a frame whose fingers
+    /// point another way (`Qualification.finger_directions`) it measures something else, until a
+    /// frame turned to fit stands in (`RobotOptions.frames`).
     fn tip(&self, hand: usize) -> PyResult<f64> {
         self.check_hand(hand)?;
         Ok(field::shortest(self.0.tip(hand)))
@@ -758,11 +844,11 @@ impl Robot {
         py.detach(|| self.0.attach(&object.0)).or_raise().map(Self)
     }
 
-    /// How well the collision spheres fit the robot's geometry, link by link, and how far each
-    /// hand's spheres reach past its IK frame: what to check before planning with a new robot or
-    /// a hand-tuned collision model. Measured against the geometry the spheres are fitted to,
-    /// with `RobotOptions.spheres`' seed. It reads the mesh files, so it takes about as long as
-    /// fitting; raises `LoadError` where a mesh cannot be read.
+    /// How well the collision spheres fit the robot's geometry, link by link, how far each hand's
+    /// spheres reach past its IK frame, and which way its fingers point in it: what to check
+    /// before planning with a new robot or a hand-tuned collision model. Measured against the
+    /// geometry the spheres are fitted to, with `RobotOptions.spheres`' seed. It reads the mesh
+    /// files, so it takes about as long as fitting; raises `LoadError` where a mesh cannot be read.
     fn qualify(&self, py: Python<'_>) -> PyResult<Qualification> {
         let qualified = py.detach(|| self.0.qualify()).or_raise()?;
         Ok(Qualification(qualified, Cached::default()))

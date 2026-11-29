@@ -16,7 +16,7 @@ use crate::description::{
 };
 use crate::error::{self, Error, ensure_input, input};
 use crate::gripper::{Gripper, GripperCalibration};
-use crate::spheres::{self, Qualification, SphereOptions};
+use crate::spheres::{self, LinkQualification, Qualification, SphereOptions};
 use crate::types::Pose;
 use crate::world::{self, Obstacle};
 
@@ -304,10 +304,17 @@ pub struct JointLimits {
 pub struct RobotOptions {
     /// Root of the planned tree; defaults to the description's root link.
     pub base_link: Option<String>,
-    /// IK target frames, one per hand (end effector): links by name, or an MJCF's named `<site>`s
-    /// on the robot's bodies. Defaults to the link with the most actuated joints above it. Set it
-    /// for robots with grippers, and name each hand of a robot with several.
+    /// IK target frames, one per hand (end effector): links by name, an MJCF's named `<site>`s
+    /// on the robot's bodies, or `frames`. Defaults to the link with the most actuated joints
+    /// above it. Set it for robots with grippers, and name each hand of a robot with several. A
+    /// hand's frame has its z axis out of the hand, along its fingers, and they open along its y
+    /// axis: grasps approach along z, and [`Robot::tip`] measures along it.
+    /// [`Qualification::finger_directions`] says which way a hand's fingers point in its frame.
     pub ee_links: Vec<String>,
+    /// Named frames fixed to links, as an MJCF's `<site>`s are, for a description of any format:
+    /// a tool frame the description lacks, or one of its frames turned so its z axis points along
+    /// the fingers. A frame is a link of the robot where `ee_links` names it, and only there.
+    pub frames: Vec<Frame>,
     /// Per hand, by its link in `ee_links`: the links it grips with, for a hand whose fingers are
     /// not the links below its palm, as a gripper whose fixed jaw is part of the palm's link
     /// (then name the palm too). [`Robot::finger_links`] returns them; hands left out keep the
@@ -334,9 +341,17 @@ pub struct RobotOptions {
     pub spheres: SphereOptions,
     /// Per link, by name: how far its spheres may reach beyond its geometry (meters), in place of
     /// `spheres.tolerance`, as fingers fitted tighter than the arm so they can grasp small objects.
-    /// Each link's spheres reach as far as its tolerance, or where the budget cannot reach every
-    /// tolerance, as far as every tolerance scaled up by one factor: a tighter link costs the
-    /// others overhang.
+    /// A tolerance named here is kept: these links take the spheres their tolerances need first,
+    /// and the links not named share what the budget leaves, at `spheres.tolerance` scaled up by
+    /// one factor where it is short, so a tighter named link costs the others overhang. To give a
+    /// hand the budget first, name its links. A kept tolerance bounds a link's overhang at up to
+    /// twice it, and halving one about doubles the spheres the link takes: name the links that
+    /// need it, at the loosest tolerance the task allows. A budget that cannot hold the named
+    /// links, with one sphere for each other link with geometry, is an `Error::Load` that says how
+    /// many spheres they take and which take the most, the budget at which the robot fits as
+    /// asked (every other link at `spheres.tolerance`), and the least budget that loads at all,
+    /// with one sphere for each other link. Naming every link asks for all of them.
+    /// [`LinkQualification::tolerance`] reports what each link got.
     pub sphere_tolerances: HashMap<String, f32>,
     /// A MoveIt SRDF's text, whose disabled collision pairs are added to the collision model's.
     pub srdf: Option<String>,
@@ -365,6 +380,7 @@ impl Default for RobotOptions {
         Self {
             base_link: None,
             ee_links: vec![],
+            frames: vec![],
             finger_links: HashMap::new(),
             default_q: None,
             lock_joints: HashMap::new(),
@@ -415,6 +431,9 @@ pub struct Robot {
     collision_model: CollisionModel,
     /// How spheres are fitted to its links (`RobotOptions::spheres`), which `qualify` samples by.
     sphere_options: SphereOptions,
+    /// Per link with geometry, the tolerance its spheres were fitted to as it loaded: none where
+    /// the options gave the collision model.
+    fitted_tolerances: HashMap<String, f32>,
     /// Names of attached objects, each a fixed link at the end of `links`.
     attached: Vec<String>,
     /// The links locked joints move.
@@ -534,16 +553,18 @@ impl Robot {
             prefix: String::new(),
             base: Pose::IDENTITY,
         };
-        description::load_robot(path, &o.package_dirs, &o.variants)
-            .and_then(|description| Self::from_description(&description, o))
+        let load = |e: anyhow::Error| Error::Load {
+            path: path.to_path_buf(),
+            message: format!("{e:#}"),
+        };
+        let description = description::load_robot(path, &o.package_dirs, &o.variants);
+        let description = with_frames(description.map_err(load)?, &o.frames)?;
+        Self::from_description(&description, o)
             .map(|robot| Robot {
                 parts: vec![part],
                 ..robot
             })
-            .map_err(|e| Error::Load {
-                path: path.to_path_buf(),
-                message: format!("{e:#}"),
-            })
+            .map_err(load)
     }
 
     /// Loads a robot from a URDF's text, as ROS publishes it on `/robot_description`. Its mesh
@@ -551,9 +572,10 @@ impl Robot {
     /// absolute.
     pub fn from_urdf(urdf: &str, o: &RobotOptions) -> error::Result<Self> {
         o.spheres.check().map_err(Error::Input)?;
-        crate::urdf::from_text(urdf, None, &o.package_dirs)
-            .and_then(|description| Self::from_description(&description, o))
-            .map_err(|e| Error::Input(format!("URDF: {e:#}")))
+        let urdf_error = |e: anyhow::Error| Error::Input(format!("URDF: {e:#}"));
+        let description = crate::urdf::from_text(urdf, None, &o.package_dirs);
+        let description = with_frames(description.map_err(urdf_error)?, &o.frames)?;
+        Self::from_description(&description, o).map_err(urdf_error)
     }
 
     /// A robot made of several descriptions, such as two arms at a table: each part's link and
@@ -583,8 +605,9 @@ impl Robot {
             descriptions.push((description, part.prefix.clone(), base));
         }
         let first = parts.first().map_or_else(PathBuf::new, |p| p.path.clone());
-        description::assemble(descriptions)
-            .and_then(|description| Self::from_description(&description, o))
+        let description = description::assemble(descriptions).map_err(|e| load_error(&first, e))?;
+        let description = with_frames(description, &o.frames)?;
+        Self::from_description(&description, o)
             .map(|robot| Robot {
                 parts: parts.to_vec(),
                 ..robot
@@ -725,10 +748,8 @@ impl Robot {
             "a budget of {} spheres cannot cover {with_geometry} links with geometry",
             o.budget
         );
-        let tolerances: Vec<f32> = self
-            .links
-            .iter()
-            .map(|link| tolerances.get(&link.name).copied().unwrap_or(o.tolerance))
+        let kept: Vec<Option<f32>> = (self.links.iter())
+            .map(|link| tolerances.get(&link.name).copied())
             .collect();
         if o.max_overhang.is_some() {
             for (link, meshes) in self.links.iter().zip(&meshes) {
@@ -742,12 +763,39 @@ impl Robot {
             }
         }
         let fitted = spheres::fit(
-            &meshes,
-            &tolerances,
-            o,
-            /* parallel */ true,
-            /* surface */ None,
-        );
+            &meshes, &kept, o, /* parallel */ true, /* surface */ None,
+        )
+        .map_err(|short| {
+            let named: usize = short.taken.iter().sum();
+            let mut most: Vec<(usize, &str)> = (short.taken.iter().copied())
+                .zip(self.links.iter().map(|l| l.name.as_str()))
+                .filter(|&(taken, _)| taken > 0)
+                .collect();
+            most.sort_by_key(|&(taken, name)| (Reverse(taken), name));
+            let most: Vec<String> = (most.iter().take(3))
+                .map(|(taken, name)| format!("'{name}' {taken}"))
+                .collect();
+            let as_asked = named + short.others_as_asked;
+            let lines = if short.others == 0 {
+                format!("\n- the robot fits as asked with a budget of {as_asked}")
+            } else {
+                format!(
+                    "\n- the robot fits as asked with a budget of {as_asked}, every other link \
+                     with geometry ({}) at SphereOptions::tolerance\n- it loads at all with a \
+                     budget of {}, one sphere for each other link, which then reaches far past \
+                     its geometry",
+                    short.others,
+                    named + short.others
+                )
+            };
+            anyhow!(
+                "the links sphere_tolerances names do not fit the budget of {} spheres:\n- they \
+                 take {named} spheres at their tolerances, the most {}{lines}\n- or loosen a \
+                 named tolerance, or name fewer links",
+                o.budget,
+                most.join(", ")
+            )
+        })?;
         if let Some(limit) = o.max_overhang {
             let bare = self
                 .links
@@ -766,13 +814,27 @@ impl Robot {
         let held = o.max_overhang.map_or_else(String::new, |limit| {
             format!(", each held to {:.1} mm beyond it", limit * 1e3)
         });
+        // The tolerances `sphere_tolerances` names are kept; the others share one scale.
+        let scaled = match tolerances.len() {
+            0 => "every tolerance".to_string(),
+            1 => "the tolerance sphere_tolerances names kept and every other".to_string(),
+            n => format!("the {n} tolerances sphere_tolerances names kept and every other"),
+        };
         let source = format!(
             "fitted by batchplan: spheres reach up to {:.1} mm beyond the geometry and up to {:.2} \
-             times their link's tolerance, with every tolerance scaled by {:.2} for the budget{held}",
+             times their link's tolerance, with {scaled} scaled by {:.2} for the budget{held}",
             fitted.overhang * 1e3,
             fitted.relative_overhang,
             fitted.scale
         );
+        let links = self.links.iter().zip(&kept).zip(&meshes);
+        self.fitted_tolerances = links
+            .filter(|(_, meshes)| !meshes.is_empty())
+            .map(|((link, kept), _)| {
+                let tolerance = kept.unwrap_or(o.tolerance * fitted.scale);
+                (link.name.clone(), tolerance)
+            })
+            .collect();
         let mut model = CollisionModel {
             source: Some(source),
             ..Default::default()
@@ -1411,7 +1473,10 @@ impl Robot {
     /// How far hand `hand`'s spheres reach past its IK frame along the frame's z axis at the
     /// default configuration (meters): how much deeper than a grasp the fingertips go, for
     /// [`ShapeGraspOptions::tip`](crate::ShapeGraspOptions::tip). Negative where every sphere stays
-    /// short of the frame.
+    /// short of the frame. Along z, as a hand's frame points out of the hand
+    /// ([`RobotOptions::ee_links`]): for a frame whose fingers point another way
+    /// ([`Qualification::finger_directions`]) it measures something else, such as a camera
+    /// bracket's reach, until a frame turned to fit stands in ([`RobotOptions::frames`]).
     #[must_use]
     pub fn tip(&self, hand: usize) -> f32 {
         self.hand_spheres(hand)
@@ -1420,11 +1485,11 @@ impl Robot {
             .fold(f32::NEG_INFINITY, f32::max)
     }
 
-    /// How well the collision spheres fit the robot's geometry, link by link, and how far each
-    /// hand's reach past its frame: what to check before planning with a new robot or a
-    /// hand-tuned collision model ([`Qualification`]). Measured against the geometry spheres are
-    /// fitted to ([`RobotOptions::spheres`]), with its seed; reads mesh files, so it takes about
-    /// as long as fitting. An `Error::Load` where a mesh cannot be read.
+    /// How well the collision spheres fit the robot's geometry, link by link, how far each hand's
+    /// reach past its frame, and which way its fingers point in it: what to check before planning
+    /// with a new robot or a hand-tuned collision model ([`Qualification`]). Measured against the
+    /// geometry spheres are fitted to ([`RobotOptions::spheres`]), with its seed; reads mesh
+    /// files, so it takes about as long as fitting. An `Error::Load` where a mesh cannot be read.
     pub fn qualify(&self) -> error::Result<Qualification> {
         let mut links = vec![];
         for (i, link) in self.links.iter().enumerate() {
@@ -1450,16 +1515,18 @@ impl Robot {
                 .iter()
                 .map(|s| [s.center.x, s.center.y, s.center.z, s.radius])
                 .collect();
-            links.extend(spheres::measure(
-                &link.name,
-                &meshes,
-                &spheres,
-                &self.sphere_options,
-            ));
+            let measured = spheres::measure(&link.name, &meshes, &spheres, &self.sphere_options);
+            links.extend(measured.map(|measured| LinkQualification {
+                tolerance: self.fitted_tolerances.get(&link.name).copied(),
+                ..measured
+            }));
         }
         Ok(Qualification {
             links,
             tips: (0..self.hands()).map(|h| self.tip(h)).collect(),
+            finger_directions: (0..self.hands())
+                .map(|h| self.finger_direction(h))
+                .collect(),
         })
     }
 
@@ -2426,6 +2493,7 @@ fn kinematics(desc: &RobotDescription, o: &RobotOptions) -> Result<Robot> {
         default_q,
         collision_model: CollisionModel::default(),
         sphere_options: o.spheres,
+        fitted_tolerances: HashMap::new(),
         attached: vec![],
         locked,
         parts: vec![],
@@ -2505,13 +2573,8 @@ fn covered(shapes: &[Obstacle], o: &SphereOptions) -> error::Result<Vec<[f32; 4]
         tolerance: o.tolerance - spare,
         ..*o
     };
-    let fitted = spheres::fit(
-        &links,
-        &[unbounded.tolerance],
-        &unbounded,
-        parallel,
-        Some(&surface),
-    );
+    let fitted = spheres::fit(&links, &[None], &unbounded, parallel, Some(&surface))
+        .expect("a surface's cover has no budget to fall short of");
     let spared = |[x, y, z, radius]: [f32; 4]| [x, y, z, radius + spare];
     let fitted: Vec<[f32; 4]> = fitted.spheres.into_iter().flatten().map(spared).collect();
     // A direct cover within the tolerance of no more spheres than the fit's, as a disc's one layer.
@@ -2569,6 +2632,139 @@ fn attached_shape(shape: &Obstacle) -> error::Result<Shape> {
         ),
         Obstacle::Sdf { .. } => return Err(input!("attached objects cannot be distance grids")),
     })
+}
+
+/// A named frame fixed to a link, or to another frame, as an MJCF `<site>` is
+/// ([`RobotOptions::frames`]): a hand's IK frame where the description has none that keeps the
+/// convention [`RobotOptions::ee_links`] states, such as a tool frame turned so its z axis points
+/// along the fingers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Frame {
+    /// Its name, which no link and no other frame of the robot has.
+    pub name: String,
+    /// What it is fixed to: a link, a frame of the description (an MJCF `<site>`), or another of
+    /// [`RobotOptions::frames`]. A name that is a link's and a site's means the link.
+    pub parent: String,
+    /// Its pose in its parent's frame.
+    pub pose: Pose,
+}
+
+impl Frame {
+    /// The frame `name` fixed to `parent` at `pose`.
+    #[must_use]
+    pub fn new(name: impl Into<String>, parent: impl Into<String>, pose: Pose) -> Self {
+        Self {
+            name: name.into(),
+            parent: parent.into(),
+            pose,
+        }
+    }
+}
+
+/// `desc` with `frames` among its own, each fixed to the link its parents lead to with the poses
+/// between composed: an `Error::Input` naming a frame that has the name of a link or of another
+/// frame, a pose that is not one, or parents that are no link or frame or lead back to it.
+fn with_frames(mut desc: RobotDescription, frames: &[Frame]) -> error::Result<RobotDescription> {
+    let is_link = |name: &str| desc.links.iter().any(|l| l.name == name);
+    let its = |name: &str| desc.frames.iter().find(|f| f.name == name);
+    for (k, frame) in frames.iter().enumerate() {
+        let name = &frame.name;
+        ensure_input!(
+            !is_link(name),
+            "frame '{name}' has the name of a link of the robot"
+        );
+        ensure_input!(
+            its(name).is_none(),
+            "frame '{name}' has the name of a frame of the description"
+        );
+        ensure_input!(
+            frames[..k].iter().all(|f| f.name != *name),
+            "two frames are named '{name}'"
+        );
+        ensure_input!(
+            frame.pose.is_unit(),
+            "frame '{name}': its pose must be finite with a unit rotation, got {:?}",
+            frame.pose
+        );
+    }
+    let mut resolved = vec![];
+    for frame in frames {
+        // Up its parents to a link, or to a frame of the description, which is fixed to one.
+        let (mut at, mut origin, mut seen) = (frame, Transform::IDENTITY, vec![&frame.name]);
+        let (link, origin) = loop {
+            let pose = Transform {
+                rot: world::frame(at.pose.rotation),
+                trans: at.pose.position,
+            };
+            origin = pose.mul(&origin);
+            if is_link(&at.parent) {
+                break (at.parent.clone(), origin);
+            }
+            if let Some(site) = its(&at.parent) {
+                break (site.link.clone(), site.origin.mul(&origin));
+            }
+            let parent = frames.iter().find(|f| f.name == at.parent).ok_or_else(|| {
+                input!(
+                    "frame '{}': its parent '{}' is no link or frame of the robot",
+                    frame.name,
+                    at.parent
+                )
+            })?;
+            ensure_input!(
+                !seen.contains(&&parent.name),
+                "frame '{}': its parents lead back to '{}'",
+                frame.name,
+                parent.name
+            );
+            seen.push(&parent.name);
+            at = parent;
+        };
+        resolved.push(FrameDesc {
+            name: frame.name.clone(),
+            link,
+            origin,
+        });
+    }
+    desc.frames.extend(resolved);
+    Ok(desc)
+}
+
+impl Robot {
+    /// Which way hand `hand`'s fingers point in its IK frame
+    /// ([`Qualification::finger_directions`]): from the origin of its palm, the first link at or
+    /// above its frame with spheres, which is where the hand is fixed to the arm, to the middle of
+    /// its finger links' spheres, each link weighed alike, at the default configuration. From the
+    /// palm rather than the frame, which may lie between the pads at the fingers' middle; and not
+    /// along the fingers' longest extent, which for fingers that stand wider apart than they are
+    /// long is the way they open.
+    fn finger_direction(&self, hand: usize) -> Option<Vec3> {
+        let fk = self.fk(&self.default_q);
+        let frame = self.ee_links[hand];
+        let has_spheres = |link: usize| self.sphere_ranges[link][1] > 0;
+        let ancestors = |link: usize| std::iter::successors(Some(link), |&l| self.links[l].parent);
+        let palm = ancestors(frame).find(|&l| has_spheres(l)).unwrap_or(frame);
+        // The robot's own fingers: an object a hand holds points nowhere.
+        let names = self.finger_links(hand);
+        let own = self.links.len() - self.attached.len();
+        let finger = |l: &usize| has_spheres(*l) && names.contains(&self.links[*l].name.as_str());
+        let fingers = (0..own).filter(finger);
+        let middles: Vec<Vec3> = fingers
+            .map(|link| {
+                let [first, count] = self.sphere_ranges[link];
+                let spheres = &self.spheres[first as usize..(first + count) as usize];
+                let centers = spheres
+                    .iter()
+                    .map(|s| fk.rot[link] * s.center + fk.pos[link]);
+                let sum: Vec3 = centers.sum();
+                sum / count as f32
+            })
+            .collect();
+        if middles.is_empty() {
+            return None;
+        }
+        let middle = middles.iter().sum::<Vec3>() / middles.len() as f32;
+        (fk.rot[frame].transpose() * (middle - fk.pos[palm])).try_normalize()
+    }
 }
 
 #[cfg(test)]
