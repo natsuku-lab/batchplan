@@ -551,6 +551,8 @@ impl Qualification {
     fn finger_directions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let directions = self.0.finger_directions.iter().map(|d| d.to_py(py));
         PyTuple::new(py, directions.collect::<PyResult<Vec<_>>>()?)
+    }
+
     /// Links with geometry and no mass, and links whose mass the description defines by a rule
     /// its loader does not follow: what to look at before `RobotOptions.torque`.
     #[getter]
