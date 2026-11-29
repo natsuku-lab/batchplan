@@ -163,6 +163,20 @@ value_class! {
         fn new(pose: &Pose, changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
             Ok(Self(Self::changed(batchplan::Release::from(pose.0), changes)?))
         }
+
+        /// Rust's `Release::from`: from a `Rest`, the object set down where it rests, and from a
+        /// `Fall`, let go there to drop as it does, each at its cost; from a `Pose`, set down
+        /// there at cost 0.
+        #[staticmethod]
+        fn from_(source: &Bound<'_, PyAny>) -> PyResult<Self> {
+            if let Ok(rest) = source.cast::<crate::rest::Rest>() {
+                return Ok(Self(batchplan::Release::from(&rest.get().0)));
+            }
+            if let Ok(fall) = source.cast::<crate::rest::Fall>() {
+                return Ok(Self(batchplan::Release::from(&fall.get().0)));
+            }
+            Ok(Self(batchplan::Release::from(batchplan::Pose::from_py(source)?)))
+        }
     }
 }
 

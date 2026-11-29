@@ -153,6 +153,44 @@ impl JointTrajectory {
 
 #[pymethods]
 impl JointTrajectory {
+    /// Samples `dt` seconds apart, `duration` seconds from the first to the last, of `positions`,
+    /// `velocities` and `accelerations` `(samples, dof)` each: a demonstration's joints, for one
+    /// recorded elsewhere.
+    #[new]
+    fn py_new(
+        py: Python<'_>,
+        dt: f32,
+        duration: f32,
+        positions: &Bound<'_, PyAny>,
+        velocities: &Bound<'_, PyAny>,
+        accelerations: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let shape: Vec<usize> = py
+            .import("numpy")?
+            .call_method1("shape", (positions,))?
+            .extract()?;
+        let &[_, dof] = shape.as_slice() else {
+            return Err(crate::error::InputError::new_err(format!(
+                "positions need the shape (samples, dof), got {shape:?}"
+            )));
+        };
+        if dof == 0 {
+            return Err(crate::error::InputError::new_err(
+                "positions need at least one joint, got the shape (samples, 0)",
+            ));
+        }
+        let rows = |v: &Bound<'_, PyAny>| field::rows(v, dof, "a trajectory's samples");
+        let trajectory = batchplan::JointTrajectory {
+            dof,
+            dt,
+            duration,
+            positions: rows(positions)?,
+            velocities: rows(velocities)?,
+            accelerations: rows(accelerations)?,
+        };
+        Self::new(py, trajectory)
+    }
+
     fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
         self.positions.bind(py).len()
     }
@@ -323,6 +361,29 @@ impl Field for batchplan::Trajectory {
     }
     fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
         Ok(value.cast::<Trajectory>()?.get().0.clone())
+    }
+}
+
+/// A `JointTrajectory`, for the classes that hold one (a demonstration's joints).
+impl Field for batchplan::JointTrajectory {
+    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        Ok(Bound::new(py, JointTrajectory::new(py, self.clone())?)?.into_any())
+    }
+    fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let py = value.py();
+        let t = value.cast::<JointTrajectory>()?.get();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the times went out as the shortest decimal of an f32, which reads back as it"
+        )]
+        Ok(batchplan::JointTrajectory {
+            dof: t.dof,
+            dt: t.dt as f32,
+            duration: t.duration as f32,
+            positions: field::floats(t.positions.bind(py))?,
+            velocities: field::floats(t.velocities.bind(py))?,
+            accelerations: field::floats(t.accelerations.bind(py))?,
+        })
     }
 }
 

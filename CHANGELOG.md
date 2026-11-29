@@ -22,6 +22,13 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   measured from its palm's origin to the middle of its fingers' spheres; near (0, 0, 1) where the
   frame keeps the convention `grasps`, `pick`, `place`, `handover` and `Robot::tip` rely on.
   Python: `Qualification.finger_directions`.
+- Python binds the rest of the library: depth images, robot masks, distance grids and fused maps
+  (`DepthImage`, `RobotMask`, `SdfGrid`, `OccupancyMap`, `Occlusion`, `Obstacle.from_grid`,
+  `sdf.on_shapes`), grasps of a surface (`grasps_on`, `Surface`, `Grasp.moment`), rests and falls
+  (`rests_on`, `falls_into`, `rest_failures`, `Release.from_`), joining motions (`join`,
+  `Sequence`), training data (`bp.datagen`, `bp.npy.export` and `bp.lerobot.export`, which the
+  wheels now carry), `MeshModel`, `Robot.breach` and `Device.contacts_holding`. A
+  `JointTrajectory` and a `Demonstration` can be built from data recorded elsewhere.
 
 ### Changed
 

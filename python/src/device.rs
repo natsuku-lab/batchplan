@@ -204,6 +204,33 @@ impl Device {
         contacts.to_py(py)
     }
 
+    /// `contacts` for configurations that hold objects: `holding[item]` is what item `item` holds
+    /// (a `Held`), or `None`. The device is the one that does not hold them, as for a problem's
+    /// `holding`: what a held object comes near is listed under its link, `"held by hand N"`, and
+    /// what it may touch is the worlds' `Touch.held`. Raises as `contacts` does, and where the
+    /// holds are not one per item or one is a hold the robot cannot take, naming its item.
+    fn contacts_holding<'py>(
+        &self,
+        py: Python<'py>,
+        worlds: &Worlds,
+        item_world: &Bound<'_, PyAny>,
+        q: &Bound<'_, PyAny>,
+        within: f32,
+        holding: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let item_world = Vec::<u32>::from_py(item_world)?;
+        let q = field::rows(q, self.device.robot().dof(), "q")?;
+        let holds = field::items(holding)?
+            .into_iter()
+            .map(|h| Option::<batchplan::Held>::from_py(&h));
+        let holds: Vec<Option<batchplan::Held>> = holds.collect::<PyResult<_>>()?;
+        let holding: Vec<Option<&batchplan::Held>> = holds.iter().map(Option::as_ref).collect();
+        let contacts = py
+            .detach(|| (self.device).contacts_holding(&worlds.0, &item_world, &q, within, &holding))
+            .or_raise()?;
+        contacts.to_py(py)
+    }
+
     /// The collision cost `weights` define, its gradient and the clearances of each row of `q`,
     /// `(items, dof)`, in world `item_world[row]`. `CollisionWeights()`, the default, weighs
     /// nothing and measures clearances only. A clearance is exact below its margin and wherever
