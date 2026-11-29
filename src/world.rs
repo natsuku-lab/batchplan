@@ -372,6 +372,18 @@ impl LinkSets {
         let word = link / 64;
         word < self.words && self.bits[obstacle * self.words + word] >> (link % 64) & 1 == 1
     }
+
+    /// The sets of `obstacles`, in that order: obstacle `obstacles[j]`'s is set `j`.
+    pub(crate) fn of(&self, obstacles: &[usize]) -> Self {
+        let words = self.words;
+        let rows = obstacles
+            .iter()
+            .flat_map(|&k| &self.bits[k * words..(k + 1) * words]);
+        Self {
+            bits: rows.copied().collect(),
+            words,
+        }
+    }
 }
 
 impl From<SdfGrid> for Obstacle {

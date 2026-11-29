@@ -1114,18 +1114,15 @@ fn traj_grad(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgro
     if (aux[over_at(item)] > 0.5) {
         return;
     }
+    // A free point, three pinned on either side: t - 2 and t + 2 are points, t - i a span.
     let t = idx % free + 3u;
     let n = P.n_dof;
-    let spans = tn - 3u;
     let base = (item * tn + t) * n;
     for (var j = 0u; j < n; j++) {
         grad[j] = 0.0;
     }
     // Control point t is point i of span t - i.
     for (var i = 0u; i < 4u; i++) {
-        if (t < i || t - i >= spans) {
-            continue;
-        }
         for (var s = 0u; s < P.samples; s++) {
             let w = basis(sample_u(s))[i];
             let g = item * lbfgs_stride() + ((t - i) * P.samples + s) * n;
@@ -1140,12 +1137,8 @@ fn traj_grad(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgro
         let qp = qbuf[base + n + j];
         var g = 2.0 * P.velocity_weight * (2.0 * q0 - qm - qp);
         g += 2.0 * P.acceleration_weight * -2.0 * (qp - 2.0 * q0 + qm);
-        if (t >= 2u) {
-            g += 2.0 * P.acceleration_weight * (q0 - 2.0 * qm + qbuf[base - 2u * n + j]);
-        }
-        if (t + 2u < tn) {
-            g += 2.0 * P.acceleration_weight * (qbuf[base + 2u * n + j] - 2.0 * qp + q0);
-        }
+        g += 2.0 * P.acceleration_weight * (q0 - 2.0 * qm + qbuf[base - 2u * n + j]);
+        g += 2.0 * P.acceleration_weight * (qbuf[base + 2u * n + j] - 2.0 * qp + q0);
         aux[grad_at(item) + t * n + j] = grad[j] + g;
     }
 }

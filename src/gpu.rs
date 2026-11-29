@@ -1674,7 +1674,7 @@ impl GpuBackend {
             )));
         }
         Ok(GpuWorlds {
-            grids: cpu.first().is_some_and(|world| world.among_grids),
+            grids: !grid_offsets.is_empty(),
             obstacles: storage(&self.device, "obstacles", &obstacles),
             ranges: storage(&self.device, "world ranges", &ranges),
             data: storage(&self.device, "world data", &words),

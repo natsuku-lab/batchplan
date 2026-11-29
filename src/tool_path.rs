@@ -588,7 +588,7 @@ impl<'a, O: Others> Follow<'a, O> {
             while let Some(&(to, splits)) = self.pending.last() {
                 let k = self.reached.len() - 1;
                 self.next.copy_from_slice(&self.q[k * n..(k + 1) * n]);
-                let reached = self.reach.reach::<O>(
+                let reached = self.reach.reach(
                     self.robot,
                     self.hand,
                     &to.target(),
@@ -614,7 +614,7 @@ impl<'a, O: Others> Follow<'a, O> {
                 let halfway = Point::between(&from, &to, 0.5);
                 let [position, rotation] =
                     self.reach
-                        .error::<O>(self.robot, self.hand, &halfway.target(), &self.between);
+                        .error(self.robot, self.hand, &halfway.target(), &self.between);
                 let on_path = position <= self.o.precision
                     && rotation <= self.o.rotation_precision
                     && self.others.kept(
@@ -761,7 +761,7 @@ impl<'a, O: Others> Follow<'a, O> {
             for s in 1..PRECISION_SAMPLES {
                 let u = s as f32 / PRECISION_SAMPLES as f32;
                 spline::blend(&self.control, n, span, spline::basis(u), &mut self.between);
-                let pose = self.reach.pose::<O>(self.robot, self.hand, &self.between);
+                let pose = self.reach.pose(self.robot, self.hand, &self.between);
                 let [position, rotation] =
                     self.reached[k].deviation(&self.reached[k + 1], &pose, self.o);
                 if position <= self.o.precision
@@ -998,7 +998,7 @@ impl Partners {
         partner: &Partner,
         q: &[f32],
     ) -> (Vec3, Mat3) {
-        let there = reach.pose::<Self>(robot, hand, q).mul_pose(partner.place);
+        let there = reach.pose(robot, hand, q).mul_pose(partner.place);
         (there.position, Mat3::from_quat(there.rotation))
     }
 }
@@ -1014,7 +1014,7 @@ impl Others for Partners {
     ) -> bool {
         self.0.iter().all(|partner| {
             let target = Self::target(robot, reach, hand, partner, q);
-            reach.reach::<Self>(robot, partner.hand, &target, q, ik, Some(&partner.moving))
+            reach.reach(robot, partner.hand, &target, q, ik, Some(&partner.moving))
         })
     }
 
@@ -1028,7 +1028,7 @@ impl Others for Partners {
     ) -> bool {
         self.0.iter().all(|partner| {
             let target = Self::target(robot, reach, hand, partner, q);
-            let [position, rotation] = reach.error::<Self>(robot, partner.hand, &target, q);
+            let [position, rotation] = reach.error(robot, partner.hand, &target, q);
             position <= o.precision && rotation <= o.rotation_precision
         })
     }
