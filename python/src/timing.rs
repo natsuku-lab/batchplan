@@ -7,7 +7,7 @@ use pyo3::types::PyTuple;
 use batchplan::glam::Vec3;
 
 use crate::device::Device;
-use crate::error::OrRaise;
+use crate::error::{InputError, OrRaise};
 use crate::field::{self, Field, value_class};
 use crate::plan::StartMotion;
 use crate::robot::Robot;
@@ -333,10 +333,16 @@ impl Trajectory {
     }
 
     /// Verifies the trajectory is safe to run on `robot`: finite, at rest at both ends, within
-    /// every position limit, and within every velocity, acceleration and jerk limit. Raises
-    /// `UnsafeError` if not.
+    /// every position limit, and within every velocity, acceleration and jerk limit, and where
+    /// the robot keeps torque limits, every torque limit. Raises `UnsafeError` if not.
     fn check(&self, robot: &Robot) -> PyResult<()> {
         self.0.check(&robot.0).or_raise()
+    }
+
+    /// Each joint's largest torque along the trajectory as a share of its limit on that side:
+    /// 1 at the limit, 0 for a joint without one. For a robot loaded with `RobotOptions.torque`.
+    fn torque_load<'py>(&self, py: Python<'py>, robot: &Robot) -> PyResult<Bound<'py, PyAny>> {
+        self.0.torque_load(&robot.0).or_raise()?.to_py(py)
     }
 
     /// `check` for a trajectory that starts in motion (`Trajectory.moving`): it must start at
@@ -390,16 +396,19 @@ impl Field for batchplan::JointTrajectory {
 /// Times each of `paths` (control points, `(points, dof)` each) as `Trajectory` times one, on
 /// the device's threads: the paths a call planned, timed in one call. With `hand_speeds`, one
 /// list of `HandSpeed` per path, each path keeps its hands under its list's caps as
-/// `Trajectory.with_hand_speed` does, before `speed_scale` slows it. A tuple holding each path's
-/// trajectory, or the error it would raise alone, in the paths' order.
+/// `Trajectory.with_hand_speed` does, and with `holding`, one `Held` or `None` per path, each is
+/// timed carrying what it holds where the robot keeps torque limits, before `speed_scale` slows
+/// it. A tuple holding each path's trajectory, or the error it would raise alone, in the paths'
+/// order.
 #[pyfunction]
-#[pyo3(signature = (device, paths, speed_scale = 1.0, hand_speeds = None))]
+#[pyo3(signature = (device, paths, speed_scale = 1.0, hand_speeds = None, holding = None))]
 pub(crate) fn time<'py>(
     py: Python<'py>,
     device: &Device,
     paths: &Bound<'py, PyAny>,
     speed_scale: f32,
     hand_speeds: Option<&Bound<'py, PyAny>>,
+    holding: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyTuple>> {
     use pyo3::IntoPyObjectExt;
     let paths = paths.try_iter()?.map(|path| field::floats(&path?));
@@ -412,9 +421,29 @@ pub(crate) fn time<'py>(
             .collect::<PyResult<Vec<_>>>()?,
         None => vec![],
     };
-    let lists: Vec<&[batchplan::HandSpeed]> = speeds.iter().map(Vec::as_slice).collect();
+    let holds = match holding {
+        Some(holds) => field::items(holds)?
+            .iter()
+            .map(Option::<batchplan::Held>::from_py)
+            .collect::<PyResult<Vec<_>>>()?,
+        None => vec![],
+    };
+    if !speeds.is_empty() && !holds.is_empty() && speeds.len() != holds.len() {
+        return Err(InputError::new_err(format!(
+            "{} lists of hand speeds and {} holds: give one of each per path",
+            speeds.len(),
+            holds.len()
+        )));
+    }
+    let count = speeds.len().max(holds.len());
+    let each: Vec<batchplan::PathTiming<'_>> = (0..count)
+        .map(|i| batchplan::PathTiming {
+            hand_speeds: speeds.get(i).map_or(&[][..], Vec::as_slice),
+            holding: holds.get(i).and_then(Option::as_ref),
+        })
+        .collect();
     let timed = py
-        .detach(|| batchplan::time(&device.device, &slices, speed_scale, &lists))
+        .detach(|| batchplan::time(&device.device, &slices, speed_scale, &each))
         .or_raise()?;
     let each = timed.into_iter().map(|timed| match timed.or_raise() {
         Ok(trajectory) => Trajectory(trajectory).into_bound_py_any(py),

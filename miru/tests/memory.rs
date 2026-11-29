@@ -972,6 +972,7 @@ fn grasped(memory: &Memory, id: u32) -> Held {
         grasp: Pose::new(Vec3::new(0.0, 0.0, -0.02), Quat::IDENTITY),
         locked: HashMap::new(),
         spheres: SphereOptions::default(),
+        payload: None,
     }
 }
 
@@ -1843,6 +1844,7 @@ fn a_hold_keeps_its_fingers_where_it_closed_them() {
             grasp: Pose::IDENTITY,
             locked: closed.clone(),
             spheres: SphereOptions::default(),
+            payload: None,
         };
         assert!(
             in_room(&placed(&robot, pose), &room)
@@ -1891,6 +1893,7 @@ fn a_hold_a_restart_brings_back_is_held_and_let_go_as_its_shape() {
         grasp: Pose::new(Vec3::new(0.0, 0.0, -0.02), Quat::IDENTITY),
         locked: HashMap::new(),
         spheres: SphereOptions::default(),
+        payload: None,
     };
     let id = fresh.next_id() + 7;
     let pick = |id: u32, held: &Held| Act::Picked {
@@ -2653,6 +2656,7 @@ fn a_grasp_of_the_rim_separates_its_own_readings() {
                     .mul_pose(part.pose().mul_pose(split.grasp)),
                 locked: HashMap::new(),
                 spheres: Default::default(),
+                payload: None,
             };
             let after = seen.picked(&split, &held).unwrap();
             let next = after.world(&device, &Step::default()).unwrap();
@@ -5005,6 +5009,7 @@ fn plank() -> Held {
         ),
         locked: HashMap::new(),
         spheres: SphereOptions::default(),
+        payload: None,
     }
 }
 

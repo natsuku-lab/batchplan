@@ -15,6 +15,10 @@
 //!   them. Prims holding geometry, such as visual groups, do not.
 //! - Revolute limits and angular velocity limits are degrees, as UsdPhysics and PhysX author them.
 //! - Mimic joints come from `NewtonMimicAPI` or `PhysxMimicJointAPI`.
+//! - A body's mass is its `PhysicsMassAPI`'s where that authors mass, centre of mass and inertia;
+//!   what PhysX would compute from the colliders is left unknown. Torque limits come from a
+//!   drive's `maxForce` and from `MjcActuator`s (`mjc:gear` times `mjc:forceRange`), armature from
+//!   `mjc:armature` or `physxJoint:armature`.
 //! - Lengths are scaled by `metersPerUnit` (USD's fallback is centimeters) and Y-up stages are
 //!   turned Z-up.
 
@@ -29,9 +33,10 @@ use openusd::usd::{Prim, PrimPredicate, SchemaBase, SchemaKind, Stage, TimeCode}
 use openusd_schemas::geom::{Imageable, Xformable};
 
 use crate::description::{
-    BodyDesc, Curve, Geometry, JointDesc, JointType, LinkDesc, LoopClosure, Mimic, Model,
-    RobotDescription, Shape, TriMesh,
+    BodyDesc, Curve, Geometry, JointDesc, JointType, LinkDesc, LinkMass, LoopClosure, Mimic, Model,
+    RobotDescription, Shape, TriMesh, UNLIMITED,
 };
+use crate::dynamics::Inertial;
 use crate::mjcf::WORLD;
 use crate::robot::Transform;
 
@@ -338,6 +343,11 @@ pub(crate) fn load(path: &Path, variants: &[(String, String)]) -> Result<Model> 
         Some(Value::Float(m)) => m as f64,
         _ => 0.01,
     };
+    let kilograms = match stage.stage_metadata("kilogramsPerUnit")? {
+        Some(Value::Double(m)) => m,
+        Some(Value::Float(m)) => m as f64,
+        _ => 1.0,
+    };
     let up = match stage.stage_metadata("upAxis")? {
         Some(Value::Token(t)) => t.as_str().to_string(),
         _ => "Y".to_string(),
@@ -373,6 +383,9 @@ pub(crate) fn load(path: &Path, variants: &[(String, String)]) -> Result<Model> 
     // drives. A stage with neither drives every joint.
     let mut driven: HashSet<String> = HashSet::new();
     let mut any_drive = false;
+    // What the MuJoCo actuators on each joint give together (`mjc:gear` times `mjc:forceRange`),
+    // unlimited where one of them is not.
+    let mut forces: HashMap<String, [f32; 2]> = HashMap::new();
     for p in &paths {
         let prim = l.stage.prim(p.as_str())?;
         let kind = prim
@@ -409,6 +422,25 @@ pub(crate) fn load(path: &Path, variants: &[(String, String)]) -> Result<Model> 
                     );
                 } else {
                     driven.insert(t.path().to_string());
+                    let range = (
+                        scalar(&prim, "mjc:forceRange:min")?,
+                        scalar(&prim, "mjc:forceRange:max")?,
+                    );
+                    let gear = match value(&prim, "mjc:gear")? {
+                        Some(Value::DoubleVec(g)) => g.first().copied().unwrap_or(1.0),
+                        _ => 1.0,
+                    };
+                    let geared = match range {
+                        (Some(lo), Some(hi))
+                            if lo <= hi && boolean_or(&prim, "mjc:forceLimited", true)? =>
+                        {
+                            let (a, b) = ((gear * lo) as f32, (gear * hi) as f32);
+                            [a.min(b), a.max(b)]
+                        }
+                        _ => UNLIMITED,
+                    };
+                    let total = forces.entry(t.path().to_string()).or_insert([0.0, 0.0]);
+                    *total = [total[0] + geared[0], total[1] + geared[1]];
                 }
             }
         }
@@ -590,6 +622,36 @@ pub(crate) fn load(path: &Path, variants: &[(String, String)]) -> Result<Model> 
         } else {
             spring_ref
         } as f32;
+        // A drive's force limit, in mass, stage units and seconds: an angular drive's is a
+        // torque, so two lengths.
+        let (drive, lengths) = match j.kind {
+            JointType::Prismatic => ("drive:linear:physics:maxForce", 1),
+            _ => ("drive:angular:physics:maxForce", 2),
+        };
+        if let Some(f) = scalar(&prim, drive)?.filter(|f| f.is_finite() && *f > 0.0 && *f < 1e30) {
+            let f = (f * kilograms * l.meters.powi(lengths)) as f32;
+            j.torque = [-f, f];
+        }
+        if let Some(&[lo, hi]) = forces.get(&path) {
+            j.torque = [j.torque[0].max(lo), j.torque[1].min(hi)];
+        }
+        // MjcJointAPI keeps MJCF's armature; PhysX's is in mass and stage units.
+        j.armature = match scalar(&prim, "mjc:armature")? {
+            Some(a) => a as f32,
+            None => {
+                let physx = scalar(&prim, "physxJoint:armature")?.unwrap_or(0.0);
+                let lengths = if j.kind == JointType::Prismatic { 0 } else { 2 };
+                (physx * kilograms * l.meters.powi(lengths)) as f32
+            }
+        };
+    }
+    // Each body's mass, as its `PhysicsMassAPI` authors it in full.
+    for b in &bodies {
+        let prim = l.stage.prim(b.as_str())?;
+        let mass = body_mass(&prim, l.meters, kilograms)?;
+        if let Some(link) = links.iter_mut().find(|link| link.name == link_name(b)) {
+            link.mass = mass;
+        }
     }
     // Loop closures hold their joint's two anchor points together; a point is exact for spherical
     // joints and enough for planar loops.
@@ -779,7 +841,35 @@ fn joint_from(
         actuated: true,
         stiffness: 0.0,
         spring_ref: 0.0,
+        torque: UNLIMITED,
+        armature: 0.0,
     })
+}
+
+/// A rigid body's mass in its frame, from `PhysicsMassAPI`: where its mass, centre of mass or
+/// inertia is not authored, PhysX computes it from the colliders and their density, which is not
+/// translated here.
+fn body_mass(prim: &Prim, meters: f64, kilograms: f64) -> Result<LinkMass> {
+    let mass = scalar(prim, "physics:mass")?.filter(|m| *m > 0.0);
+    let centre = vec3(prim, "physics:centerOfMass")?.filter(|c| c.is_finite());
+    let diagonal = vec3(prim, "physics:diagonalInertia")?.filter(|d| d.max_element() > 0.0);
+    let (Some(mass), Some(centre), Some(diagonal)) = (mass, centre, diagonal) else {
+        return Ok(LinkMass::Unknown(
+            "its PhysicsMassAPI does not author all of its mass, centre of mass and inertia,              which PhysX then computes from its colliders"
+                .to_string(),
+        ));
+    };
+    let axes = quat(prim, "physics:principalAxes")?
+        .filter(|q| q.length_squared() > 0.0)
+        .unwrap_or(DQuat::IDENTITY)
+        .normalize()
+        .as_quat();
+    let body = Inertial {
+        mass: (mass * kilograms) as f32,
+        centre_of_mass: (centre * meters).as_vec3(),
+        inertia: Mat3::from_diagonal((diagonal * kilograms * meters * meters).as_vec3()),
+    };
+    Ok(LinkMass::Given(body.turned(axes)))
 }
 
 /// `NewtonMimicAPI` (follower = coef0 + coef1 * leader, coef0 in the follower's units, degrees for

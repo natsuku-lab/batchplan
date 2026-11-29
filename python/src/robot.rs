@@ -9,6 +9,7 @@ use pyo3::types::{PyDict, PyTuple};
 use crate::error::{InputError, OrRaise};
 use crate::field::{self, Field, tuple_field, value_class};
 use crate::solved::Cached;
+use crate::timing::JointState;
 use crate::world::Pose;
 
 value_class! {
@@ -23,6 +24,9 @@ value_class! {
         acceleration: Option<f32>,
         /// rad/s³ or m/s³.
         jerk: Option<f32>,
+        /// N m or N, each way: replaces the description's torque (or force) limit, for
+        /// `RobotOptions.torque`.
+        torque: Option<f32>,
     }
     methods {
         #[new]
@@ -340,6 +344,12 @@ value_class! {
         acceleration_scale: f32,
         /// Scales every joint's jerk limit, in (0, 1].
         jerk_scale: f32,
+        /// Keeps every joint's torque within its limit wherever a trajectory is timed, stopped or
+        /// checked, from the links' masses and the joints' torque limits the description gives,
+        /// under this gravity. Opt-in: timing takes 1.3 to 2.6 times as long with it. An object
+        /// held (`Held.payload`) or attached (`AttachedObject.inertial`) without a mass weighs
+        /// nothing: the arm keeps its own limits only. `None`: torque is not kept.
+        torque: Option<batchplan::TorqueOptions>,
     }
     hidden { variants }
     methods {
@@ -541,6 +551,11 @@ impl Qualification {
     fn finger_directions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let directions = self.0.finger_directions.iter().map(|d| d.to_py(py));
         PyTuple::new(py, directions.collect::<PyResult<Vec<_>>>()?)
+    /// Links with geometry and no mass, and links whose mass the description defines by a rule
+    /// its loader does not follow: what to look at before `RobotOptions.torque`.
+    #[getter]
+    fn massless<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, &self.0.massless)
     }
 
     fn __repr__(&self) -> String {
@@ -898,6 +913,22 @@ impl Robot {
 
     fn __repr__(&self) -> String {
         format!("Robot(name={:?}, dof={})", self.0.name(), self.0.dof())
+    }
+
+    /// Each joint's `(least, greatest)` torque (force, for a prismatic joint), N m or N:
+    /// infinite where there is none.
+    #[getter]
+    fn torque_limits(&self) -> Vec<(f64, f64)> {
+        let limits = self.0.torque_limits().iter();
+        limits
+            .map(|&[lo, hi]| (field::shortest(lo), field::shortest(hi)))
+            .collect()
+    }
+
+    /// The torques that move the robot through `state` (a `JointState`) under the gravity of
+    /// `RobotOptions.torque`: its inverse dynamics, with each joint's armature.
+    fn torque<'py>(&self, py: Python<'py>, state: &JointState) -> PyResult<Bound<'py, PyAny>> {
+        self.0.torque(&state.0).or_raise()?.to_py(py)
     }
 }
 

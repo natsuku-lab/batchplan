@@ -432,6 +432,7 @@ fn a_held_object_sits_in_the_hand_as_its_grasp_holds_it() {
             hand: 0,
             object: Obstacle::cuboid(Vec3::ZERO, HALF),
             grasp,
+            payload: None,
         };
         let attached = held.attachment(&robot).unwrap();
         assert_eq!(attached.link, "ee_link");
@@ -881,6 +882,7 @@ fn a_place_names_the_object_it_sets_down_after_its_worlds_obstacles() {
         hand: 0,
         object: Obstacle::cuboid(Vec3::ZERO, tall),
         grasp: Pose::new(Vec3::Z * 0.01, top_across().rotation),
+        payload: None,
     };
     let to = Pose::new(Vec3::new(0.45, 0.0, tall.z), Quat::IDENTITY);
     let place = Place {
@@ -2387,6 +2389,7 @@ fn as_many_holds_as_fill_a_stack_at_once_are_placed_in_one_call() {
                 hand: 0,
                 object: object.clone(),
                 grasp: Pose::new(top().position - Vec3::Z * k as f32 * 4e-6, top().rotation),
+                payload: None,
             };
             Place {
                 support: vec![TABLE],
@@ -2783,6 +2786,7 @@ fn the_release_sweep_stops_a_palm_below_the_falling_object() {
         grasp: grasp(Vec3::Z, Vec3::X),
         locked: Default::default(),
         spheres: Default::default(),
+        payload: None,
     };
     let release = Pose::new(Vec3::new(0.5, -0.12, 0.55), Quat::IDENTITY);
     let task = Place {

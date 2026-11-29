@@ -556,6 +556,7 @@ fn a_blend_is_checked_with_what_the_hand_holds() {
         hand: 0,
         object: Obstacle::sphere(Vec3::ZERO, 0.02),
         grasp: Pose::new(Vec3::Z * -0.06, Quat::IDENTITY),
+        payload: None,
     };
     let ready = robot.ee_pose(robot.default_q(), 0);
     let down = ready.rotation * Vec3::Z;

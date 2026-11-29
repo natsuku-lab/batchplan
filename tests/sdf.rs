@@ -3486,6 +3486,7 @@ fn a_band_flags_exactly_the_readings_behind_a_thing_of_a_flag() {
         grasp: Pose::new(Vec3::new(0.0, 0.0, -0.04), Quat::IDENTITY),
         locked: Default::default(),
         spheres: SphereOptions::default(),
+        payload: None,
     };
     let object = held
         .object
@@ -4537,6 +4538,7 @@ fn a_mask_leaves_out_what_a_hand_holds() {
         grasp: Pose::new(Vec3::new(0.0, 0.0, -0.04), Quat::IDENTITY),
         locked: Default::default(),
         spheres: SphereOptions::default(),
+        payload: None,
     };
     let pose = robot.ee_pose(&q, 0).mul_pose(held.grasp.inverse());
     let object = held.object.placed(pose);
@@ -4688,6 +4690,7 @@ fn a_mask_holds_the_fingers_where_a_hold_locks_them() {
         grasp: Pose::IDENTITY,
         locked: Default::default(),
         spheres: SphereOptions::default(),
+        payload: None,
     };
     let held = Held {
         locked: shut,

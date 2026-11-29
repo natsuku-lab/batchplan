@@ -3,6 +3,7 @@
 
 mod datagen;
 mod device;
+mod dynamics;
 mod error;
 mod field;
 mod held;
@@ -59,6 +60,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     plan::register(m)?;
     timing::register(m)?;
     held::register(m)?;
+    dynamics::register(m)?;
     tool_path::register(m)?;
     live::register(m)?;
     task::register(m)?;

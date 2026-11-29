@@ -161,6 +161,7 @@ pub fn held_from_above(shape: &Shape, hand: usize, off: f32) -> Held {
         ),
         locked: HashMap::new(),
         spheres: SphereOptions::default(),
+        payload: None,
     }
 }
 

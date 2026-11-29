@@ -25,7 +25,8 @@ Guide: [robots.md](robots.md).
 | `hands`, `hand_joints(hand)`, `hand_links(hand)`, `finger_links(hand)`, `tip(hand)`, `hand_spheres(hand)`, `ee_pose(q, hand)`, `link_pose(q, link)` | Hands and forward kinematics: a hand's joints, its links with its fingers (for allowed contacts), its fingers alone, how far its spheres reach past its frame, and those spheres in its frame (`HandSphere`). |
 | `spheres(q)`, `reach()` | Every collision sphere at a configuration, and a bound on how far they reach from the base in any. |
 | `hand_reach(hand)`, `HandReach::excludes(pose, &IkOptions)` | An outer bound on a hand's IK targets (`None` for a chain with a prismatic or relockable joint, or fewer than two moving joints); `excludes` is true only for a pose beyond it, IK's tolerances allowed ([guide](robots.md#kinematics)). |
-| `qualify()` | How well the spheres fit the geometry (`Qualification`): per link (`LinkQualification`) the `tolerance` it was fitted to, the `overhang`, the `uncovered` share of the surface, how deep the `gap` and the `thickness`, and each hand's tip and which way its fingers point in its frame (`finger_directions`) ([guide](robots.md#qualifying-a-robot)). |
+| `qualify()` | How well the spheres fit the geometry (`Qualification`): per link (`LinkQualification`) the `tolerance` it was fitted to, the `overhang`, the `uncovered` share of the surface, how deep the `gap` and the `thickness`, each hand's tip and which way its fingers point in its frame (`finger_directions`), and the links with geometry and no mass (`massless`) ([guide](robots.md#qualifying-a-robot)). |
+| `torque_limits()`, `torque(&JointState)` | Each joint's torque (force) limits, and the robot's inverse dynamics at a state, for a robot loaded with `RobotOptions::torque` ([guide](planning.md#torque-limits)). |
 | `breach(constraints, q)` | Why a configuration breaks `HandConstraint`s, if it does, tested as `plan` tests its start and goals: to keep only goals that keep them before planning. |
 | `MeshModel::try_new(&robot)`, `MeshModel::clearance` | Clearances on the links' meshes instead of the spheres, to check plans against the real geometry: a `Clearance` (`world`, `self_collision`) per configuration ([guide](robots.md#checking-against-meshes)). |
 
@@ -161,12 +162,13 @@ Guide: [planning.md](planning.md#executable-trajectories).
 | | |
 |---|---|
 | `Trajectory::try_new(&robot, control_points, speed_scale)` | A rest-to-rest trajectory within the robot's velocity, acceleration and jerk limits. |
-| `time(&device, &paths, speed_scale, &hand_speeds)` | Many paths timed in one call on the device's threads, each as `Trajectory::try_new` times it, or under its own caps (`&[]` for none): its trajectory or its error, in order. |
+| `time(&device, &paths, speed_scale, &each)` | Many paths timed in one call on the device's threads, each as `Trajectory::try_new` times it, or under its own caps and carrying what it holds (`PathTiming`; `&[]` for none): its trajectory or its error, in order. |
 | `Trajectory::with_hand_speed(&robot, control_points, &[HandSpeed])` | The same, with hands under caps on their speed and on how fast they turn, along the whole path or only near a point (`HandSpeed::near`, a `Near`). |
 | `Trajectory::moving(&robot, control_points, &StartMotion)` | A trajectory that starts in motion, for a path planned with `start_motion`. |
 | `duration()`, `at(t, &mut JointState)`, `sample(hz)`, `start()`, `end()` | Its length in seconds, the state at a time without allocating, samples at a fixed rate (`JointTrajectory`), and the configurations it starts at and comes to rest at. |
 | `stop(&robot, t)` | A controlled stop along the path from time `t`. |
 | `check(&robot)`, `check_from(&robot, &start)` | Verifying a trajectory before running it. |
+| `torque_load(&robot)` | Each joint's largest torque as a share of its limit, for a robot that keeps torque limits ([guide](planning.md#torque-limits)). |
 
 ## Live motion
 

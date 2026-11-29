@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use batchplan::glam::{Quat, Vec3};
+use batchplan::glam::{Mat3, Quat, Vec3};
 use numpy::{AllowTypeChange, Element, PyArray1, PyArrayLike1, PyArrayMethods};
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyTypeError;
@@ -272,6 +272,17 @@ impl Field for Vec<[f32; 4]> {
             )));
         }
         Ok(floats(value)?.as_chunks::<4>().0.to_vec())
+    }
+}
+
+/// A 3x3 matrix, `(3, 3)` row by row.
+impl Field for Mat3 {
+    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        array(py, &self.transpose().to_cols_array(), &[3, 3])
+    }
+    fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let rows = floats_of(value, 9, "a 3x3 matrix")?;
+        Ok(Mat3::from_cols_slice(&rows).transpose())
     }
 }
 

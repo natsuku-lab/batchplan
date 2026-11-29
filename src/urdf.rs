@@ -3,12 +3,14 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use glam::Vec3;
+use glam::{Mat3, Vec3};
 use roxmltree::Document;
 
 use crate::description::{
-    Curve, Geometry, JointDesc, JointType, LinkDesc, Mimic, RobotDescription, Shape,
+    Curve, Geometry, JointDesc, JointType, LinkDesc, LinkMass, Mimic, RobotDescription, Shape,
+    UNLIMITED,
 };
+use crate::dynamics::Inertial;
 use crate::robot::Transform;
 
 pub(crate) fn load(path: &Path, package_dirs: &[PathBuf]) -> Result<RobotDescription> {
@@ -52,6 +54,7 @@ pub(crate) fn from_text(
                         .map(|c| (&c.origin, &c.geometry))
                         .collect(),
                 )?,
+                mass: mass(&l.inertial),
             })
         })
         .collect::<Result<_>>()?;
@@ -104,6 +107,13 @@ pub(crate) fn from_text(
                 actuated: true,
                 stiffness: 0.0,
                 spring_ref: 0.0,
+                // `effort` bounds the motor's torque both ways; 0, as urdf-rs reads one not given,
+                // bounds nothing.
+                torque: match limit(j.limit.effort) {
+                    e if e.is_finite() => [-e, e],
+                    _ => UNLIMITED,
+                },
+                armature: 0.0,
             })
         })
         .collect::<Result<_>>()?;
@@ -115,6 +125,31 @@ pub(crate) fn from_text(
         frames: vec![],
         ignore: vec![],
     })
+}
+
+/// A link's `<inertial>`: its mass at the origin it gives, its inertia turned from that origin's
+/// axes into the link's. A link without one reads as mass 0, as urdf-rs gives it: massless.
+fn mass(inertial: &urdf_rs::Inertial) -> LinkMass {
+    if inertial.mass.value <= 0.0 {
+        return LinkMass::Massless;
+    }
+    let i = &inertial.inertia;
+    let [ixx, ixy, ixz, iyy, iyz, izz] =
+        [i.ixx, i.ixy, i.ixz, i.iyy, i.iyz, i.izz].map(|v| v as f32);
+    let inertia = Mat3::from_cols(
+        Vec3::new(ixx, ixy, ixz),
+        Vec3::new(ixy, iyy, iyz),
+        Vec3::new(ixz, iyz, izz),
+    );
+    let at = pose(&inertial.origin);
+    LinkMass::Given(
+        Inertial {
+            mass: inertial.mass.value as f32,
+            centre_of_mass: Vec3::ZERO,
+            inertia,
+        }
+        .moved(&at),
+    )
 }
 
 fn pose(p: &urdf_rs::Pose) -> Transform {

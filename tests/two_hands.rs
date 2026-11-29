@@ -40,6 +40,7 @@ fn bar() -> Held {
         }],
         locked: Default::default(),
         spheres: Default::default(),
+        payload: None,
     }
 }
 
@@ -331,6 +332,7 @@ fn a_hold_another_hand_cannot_share_is_an_input_error() {
         grasp: Pose::IDENTITY,
         locked: Default::default(),
         spheres: Default::default(),
+        payload: None,
     };
     let busy = robot.attach(&cube.attachment(&robot).unwrap()).unwrap();
     let busy = device.with_robot(&busy).unwrap();
@@ -1360,6 +1362,7 @@ fn cube_in_the_right() -> Held {
         also: vec![],
         locked: Default::default(),
         spheres: Default::default(),
+        payload: None,
     }
 }
 

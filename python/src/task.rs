@@ -249,6 +249,10 @@ value_class! {
         /// plans are the first that many in the grasps' order, least cost first and the quickest
         /// among equals.
         enough: Option<usize>,
+        /// What it picks weighs (`Inertial`), in the frame of the shape it lifts, for a robot that
+        /// keeps torque limits: the move away carries it, and `TaskPlan.held` gives it as
+        /// `Held.payload`. `None`: it weighs nothing.
+        payload: Option<batchplan::Inertial>,
     }
     methods {
         /// The world for executing the lift with the returned hold attached.

@@ -6,13 +6,15 @@ mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::collections::HashMap;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    Device, Error, HandSpeed, IkProblem, JointState, Near, PlanOptions, PlanProblem, Robot,
-    RobotOptions, StartMotion, Trajectory, World,
+    Device, Error, HandSpeed, Held, IkProblem, Inertial, JointLimits, JointState, Near, Obstacle,
+    PathTiming, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, SphereOptions, StartMotion,
+    TorqueOptions, Trajectory, World,
 };
-use glam::Vec3;
+use glam::{Quat, Vec3};
 
 /// Counts allocations made by the current thread, so other test threads cannot interfere.
 struct CountingAllocator;
@@ -229,7 +231,13 @@ fn many_paths_are_timed_in_one_call_as_each_alone() {
                 }
             })
             .collect();
-        let lists: Vec<&[HandSpeed]> = caps.iter().map(Vec::as_slice).collect();
+        let lists: Vec<PathTiming> = caps
+            .iter()
+            .map(|caps| PathTiming {
+                hand_speeds: caps,
+                ..Default::default()
+            })
+            .collect();
         let (full, half) = (
             batchplan::time(&device, &paths, 1.0, &lists).unwrap(),
             batchplan::time(&device, &paths, 0.5, &lists).unwrap(),
@@ -1450,5 +1458,172 @@ fn motions_can_be_stopped_before_they_brake_for_their_end() {
     assert!(
         50 * early_slow <= early,
         "{early_slow} of {early} stops in a motion's first fifth take longer than going on"
+    );
+}
+
+/// The Panda with Franka's acceleration and jerk limits, so that its torques can bind, keeping
+/// them where `torque` is on.
+fn torqued_panda(torque: bool) -> Robot {
+    let mut options = common::panda_options();
+    let limits = [
+        (15.0, 7500.0),
+        (7.5, 3750.0),
+        (10.0, 5000.0),
+        (12.5, 6250.0),
+        (15.0, 7500.0),
+        (20.0, 10000.0),
+        (20.0, 10000.0),
+    ];
+    for (j, (acceleration, jerk)) in limits.into_iter().enumerate() {
+        let limits = JointLimits {
+            acceleration: Some(acceleration),
+            jerk: Some(jerk),
+            ..Default::default()
+        };
+        options
+            .joint_limits
+            .insert(format!("panda_joint{}", j + 1), limits);
+    }
+    options.torque = torque.then(TorqueOptions::default);
+    Robot::load(common::asset("franka/franka_panda.urdf"), &options).unwrap()
+}
+
+/// A block held 6 cm out from the palm, weighing `mass` kg.
+fn block(mass: f32) -> Held {
+    let object = Obstacle::Cuboid {
+        center: Vec3::ZERO,
+        half_extents: Vec3::new(0.04, 0.04, 0.06),
+        rotation: Quat::IDENTITY,
+    };
+    Held {
+        hand: 0,
+        grasp: Pose::new(Vec3::new(0.0, 0.0, -0.06), Quat::IDENTITY),
+        payload: Some(Inertial::solid(mass, &object).unwrap()),
+        object,
+        also: vec![],
+        touch_links: vec![],
+        locked: HashMap::new(),
+        spheres: SphereOptions::default(),
+        carries: vec![],
+    }
+}
+
+/// A payload past what the Panda's limits are rated for (5 kg; Franka gives 3) is timed within
+/// every joint's torque limit: sampled at 1 kHz, the inverse dynamics of the arm carrying it stay
+/// within them. Where the timing that ignores torque would break them, it takes longer than the
+/// arm alone, and at least 5% less time than that timing stretched until its torques fit, as a
+/// timing that keeps torque at every stage does and one that only stretches its map does not.
+/// One path gravity alone breaks is refused, naming that.
+#[test]
+fn a_payload_is_timed_within_the_torque_limits() {
+    let robot = torqued_panda(/* torque */ true);
+    let held = block(5.0);
+    let carrying = robot.attach(&held.attachment(&robot).unwrap()).unwrap();
+    let device = Device::cpu(&robot).unwrap();
+    let paths = planned(&robot, 16);
+    let slices: Vec<&[f32]> = paths.iter().map(Vec::as_slice).collect();
+    let alone = batchplan::time(&device, &slices, 1.0, &[]).unwrap();
+    let holding = PathTiming {
+        holding: Some(&held),
+        ..Default::default()
+    };
+    let loaded = batchplan::time(&device, &slices, 1.0, &vec![holding; paths.len()]).unwrap();
+    let unkept = torqued_panda(/* torque */ false);
+    let worst = |t: &Trajectory| {
+        t.torque_load(&carrying)
+            .unwrap()
+            .into_iter()
+            .fold(0.0, f32::max)
+    };
+    let n = robot.dof();
+    let (mut broken, mut refused) = (0, 0);
+    for ((path, alone), loaded) in paths.iter().zip(alone).zip(loaded) {
+        let loaded = match loaded {
+            Ok(loaded) => loaded,
+            Err(Error::Unsafe(message)) if message.contains("against gravity") => {
+                refused += 1;
+                continue;
+            }
+            Err(other) => panic!("{other}"),
+        };
+        loaded.check(&carrying).unwrap();
+        let samples = loaded.sample(1000.0).unwrap();
+        for k in 0..samples.positions.len() / n {
+            let state = JointState {
+                position: samples.positions[k * n..(k + 1) * n].to_vec(),
+                velocity: samples.velocities[k * n..(k + 1) * n].to_vec(),
+                acceleration: samples.accelerations[k * n..(k + 1) * n].to_vec(),
+            };
+            let torque = carrying.torque(&state).unwrap();
+            for (j, (&t, &[lo, hi])) in torque.iter().zip(robot.torque_limits()).enumerate() {
+                assert!(
+                    t <= hi * 1.002 && t >= lo * 1.002,
+                    "joint {j} needs {t} N m at {} s, past [{lo}, {hi}]",
+                    k as f32 / 1000.0
+                );
+            }
+        }
+        let ignoring = Trajectory::try_new(&unkept, path, 1.0).unwrap();
+        if worst(&ignoring) <= 1.01 {
+            continue;
+        }
+        broken += 1;
+        let alone = alone.unwrap();
+        assert!(
+            loaded.duration() > alone.duration(),
+            "{} s carrying it, {} s without",
+            loaded.duration(),
+            alone.duration()
+        );
+        // The least stretch of the timing that ignores torque that keeps it, by bisection.
+        let (mut low, mut high) = (1.0f32, 4.0f32);
+        for _ in 0..30 {
+            let middle = 0.5 * (low + high);
+            let mut stretched = ignoring.clone();
+            stretched.knot_interval *= middle;
+            if worst(&stretched) <= 1.0 {
+                high = middle;
+            } else {
+                low = middle;
+            }
+        }
+        let share = loaded.duration() / (ignoring.duration() * high);
+        assert!(share < 0.95, "{share} of the stretched timing's duration");
+    }
+    assert!(
+        broken * 2 >= paths.len() && refused <= 1,
+        "of {} motions, {broken} would break a limit timed without torque and {refused} are \
+         refused",
+        paths.len()
+    );
+}
+
+/// Gravity alone needs more torque than the shoulder has holding 20 kg out at arm's length: the
+/// timing refuses the path, naming the joint.
+#[test]
+fn a_payload_gravity_alone_breaks_is_refused() {
+    let robot = torqued_panda(/* torque */ true);
+    let device = Device::cpu(&robot).unwrap();
+    let from: [f32; 7] = [0.0, 1.2, 0.0, -0.3, 0.0, 1.5, 0.8];
+    let to: [f32; 7] = [0.3, 1.2, 0.0, -0.3, 0.0, 1.5, 0.8];
+    let mut path = from.repeat(3);
+    path.extend((0..7).map(|j| 0.5 * (from[j] + to[j])));
+    path.extend(to.repeat(3));
+    let held = block(20.0);
+    let holding = PathTiming {
+        holding: Some(&held),
+        ..Default::default()
+    };
+    let timed = batchplan::time(&device, &[path.as_slice()], 1.0, &[holding]).unwrap();
+    match timed.into_iter().next().unwrap() {
+        Err(Error::Unsafe(message)) => assert!(
+            message.contains("'panda_joint2'") && message.contains("against gravity"),
+            "{message}"
+        ),
+        other => panic!("timed it: {other:?}"),
+    }
+    assert!(
+        Trajectory::try_new(&robot, &path, 1.0).is_ok(),
+        "the arm alone holds itself there"
     );
 }

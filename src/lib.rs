@@ -36,6 +36,7 @@ mod cpu;
 pub mod datagen;
 mod description;
 pub mod device;
+mod dynamics;
 mod edges;
 pub mod error;
 #[cfg(feature = "gpu")]
@@ -77,6 +78,7 @@ pub mod world;
 
 pub use constraint::HandConstraint;
 pub use device::{CollisionWeights, Contact, Device, Evaluation, Worlds};
+pub use dynamics::{Inertial, TorqueOptions};
 pub use error::Error;
 pub use gripper::{Gripper, GripperCalibration};
 pub use handover::{Handover, handover, handover_grasps, handover_poses};
@@ -109,7 +111,7 @@ pub use task::{
     TaskFailure, TaskOptions, TaskPlan, TaskResult, TaskStep, Turn, grasps, pick, place,
     place_poses, pull, turn,
 };
-pub use timing::{HandSpeed, JointState, Near, Trajectory, time};
+pub use timing::{HandSpeed, JointState, Near, PathTiming, Trajectory, time};
 pub use tool_path::{ToolPath, ToolPathOptions, ToolPathResult, ToolPathStop, follow};
 pub use trajopt::{Goal, PlanFailure, PlanOptions, PlanProblem, PlanResult, plan};
 pub use types::{JointTrajectory, Pose, Screw, Solved, StartMotion};

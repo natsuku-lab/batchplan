@@ -272,6 +272,7 @@ fn held_objects_and_real_robots_are_checked_as_meshes() {
             )],
             touch_links: vec![],
             spheres: SphereOptions::default(),
+            inertial: None,
         })
         .unwrap();
     // Straight, the tool's tip is at x = 1.1; a sphere 0.1 m beyond it.

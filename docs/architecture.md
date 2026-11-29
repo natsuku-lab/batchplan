@@ -51,6 +51,7 @@ src/
 ├── held.rs          # Held: a held object's spheres, its devices, problems grouped by hold
 ├── timing.rs        # Trajectory: a path timed within the limits; stops; moving starts
 ├── topp.rs          # time-optimal timing (TOPP-RA), smoothed for jerk
+├── dynamics.rs      # masses and torque limits: inverse dynamics (RNEA) for torque-limited timing
 ├── live.rs          # Follower and servo: running a motion while the world changes
 │
 │   training data
@@ -144,7 +145,7 @@ The robot is a set of spheres; obstacles are boxes, spheres, cylinders, capsules
 
 ## Timing
 
-A `Trajectory` is the path plus a time map `s = σ(t)`, itself a uniform cubic B-spline. `Trajectory::try_new` keeps the faster of uniform timing (exact along the whole curve) and time-optimal timing: TOPP-RA on the path parameter, with the jerk limit as a cap on speed, smoothed into the time map, solved again slower where the map overshoots a limit, and stretched by what overshoot remains. Map spans are sized by the path and, for finely split paths, by the time the jerk limit takes to swing acceleration. A start in motion is timed from its speed along the path, with the full limits at the start easing over two spans to those that leave the stretch's margin, and where no map fits, the nearest stretched with its start set again. Its candidate maps are turned down at a quarter of the checking density, and one kept is also measured where it crosses the path's knots. A controlled stop brakes to rest along the path.
+A `Trajectory` is the path plus a time map `s = σ(t)`, itself a uniform cubic B-spline. `Trajectory::try_new` keeps the faster of uniform timing (exact along the whole curve) and time-optimal timing: TOPP-RA on the path parameter, with the jerk limit as a cap on speed, smoothed into the time map, solved again slower where the map overshoots a limit, and stretched by what overshoot remains. Map spans are sized by the path and, for finely split paths, by the time the jerk limit takes to swing acceleration. A start in motion is timed from its speed along the path, with the full limits at the start easing over two spans to those that leave the stretch's margin, and where no map fits, the nearest stretched with its start set again. Its candidate maps are turned down at a quarter of the checking density, and one kept is also measured where it crosses the path's knots. A controlled stop brakes to rest along the path. With torque limits on (`RobotOptions::torque`), each stage also carries `τ = A s̈ + B ṡ² + G` per joint, from one kinematics pass and one recursive Newton-Euler sweep over the moving links (each with the fixed links and held objects it carries) that gives all three coefficients at once (`dynamics.rs`): two more lines per joint, as acceleration's, and between stages a cubic through the span's stages for the smoothed map's checks. `check` measures the torques by the inverse dynamics itself. Without the option no table is built, and the stages and checks are as they were.
 
 ## Live motion
 

@@ -26,6 +26,7 @@ fn held_box(touch_links: &[&str]) -> AttachedObject {
             budget: 12,
             ..Default::default()
         },
+        inertial: None,
     }
 }
 
@@ -717,6 +718,7 @@ fn a_hands_spheres_take_in_what_it_holds() {
         shapes: vec![Obstacle::sphere(Vec3::new(0.0, 0.03, 0.12), 0.02)],
         touch_links: FINGERS.iter().map(|s| s.to_string()).collect(),
         spheres: SphereOptions::default(),
+        inertial: None,
     };
     let holding = robot.attach(&ball).unwrap();
     let q = holding.default_q();

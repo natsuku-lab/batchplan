@@ -292,6 +292,7 @@ fn corrected_starts_still_undergo_collision_and_constraint_checks() {
         grasp: Pose::IDENTITY,
         locked: HashMap::new(),
         spheres: Default::default(),
+        payload: None,
     };
     let pick = Pick::new(0, measured.clone(), 1, vec![Pose::IDENTITY]);
     let place = Place::new(1, measured.clone(), held.clone(), vec![pose]);

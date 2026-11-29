@@ -2316,6 +2316,7 @@ mod tests {
             shapes: vec![Obstacle::cuboid(Vec3::Z * 0.2, Vec3::new(0.02, 0.02, 0.1))],
             touch_links: vec![],
             spheres: crate::SphereOptions::default(),
+            inertial: None,
         };
         let holding = robot.attach(&held).expect("the bar attaches");
         for robot in [&robot, &holding] {

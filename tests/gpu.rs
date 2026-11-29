@@ -252,6 +252,7 @@ fn touches_past_the_first_word_match_cpu() {
                 shapes: vec![Obstacle::sphere(at, 0.01)],
                 touch_links: vec![],
                 spheres: SphereOptions::default(),
+                inertial: None,
             })
             .unwrap();
     }
@@ -391,6 +392,7 @@ fn touches_past_the_first_word_match_cpu() {
             shapes: vec![Obstacle::sphere(Vec3::Z * 0.1, 0.03)],
             touch_links: vec![],
             spheres: SphereOptions::default(),
+            inertial: None,
         })
         .unwrap();
     let cup = bare_cpu.with_robot(&other).unwrap();
@@ -449,6 +451,7 @@ fn a_derived_device_checks_grids_with_its_own_robots_kernels() {
             )],
             touch_links: robot.hand_links(0).iter().map(|l| l.to_string()).collect(),
             spheres: SphereOptions::default(),
+            inertial: None,
         })
         .unwrap();
     let weights = CollisionWeights {
