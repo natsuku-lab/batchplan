@@ -597,6 +597,10 @@ fn joints_locked_when_the_model_was_fitted_stay_there() {
     assert!(matches!(cut, Err(batchplan::Error::Input(_))), "{cut:?}");
     let reloaded = Robot::load(&path, &locked(Some(0.3), Some(model.clone()))).unwrap();
     let moved = HashMap::from([("elbow_flex".into(), -1.0)]);
+    // A gripper's calibration may name the joint closed elsewhere: it moves nothing.
+    let calibration = GripperCalibration::new(0.08, 0.0, moved.clone());
+    let gripper = fitted.gripper(0, &calibration);
+    assert!(gripper.is_ok(), "{gripper:?}");
     for robot in [&fitted, &reloaded] {
         let message = format!("{}", robot.relock(&moved).unwrap_err());
         assert!(

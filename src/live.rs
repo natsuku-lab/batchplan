@@ -129,7 +129,9 @@ pub enum FollowStatus {
     Following,
     /// The rest of the motion collided; `trajectory` takes over at `at` (seconds, on the caller's
     /// clock), from the state the old one reaches then. Until then the follower keeps commanding
-    /// the old one, and [`Follower::trajectory`] is still it.
+    /// the old one, and [`Follower::trajectory`] is still it. A replan that collides before it
+    /// takes over is dropped: a later `Replanned` replaces it, and a `Following` before `at`
+    /// keeps the old trajectory, which is then clear.
     Replanned {
         /// When the new trajectory takes over.
         at: f32,
@@ -452,7 +454,7 @@ impl Follower {
             });
         }
         let hit = self.first_collision(checked, worlds, &rest)?;
-        let Some(hit) = hit else {
+        let Some(mut hit) = hit else {
             let status = if self.stopping {
                 FollowStatus::Stopping {
                     contacts: self.stopped_for.clone(),
@@ -468,9 +470,27 @@ impl Follower {
                 status: hit.collides(),
             });
         }
-        // A pending replan that collides is dropped for a stop: another would start after the
-        // takeover, on the stretch of this trajectory that was found to collide.
-        let pending = self.next.take().is_some();
+        // A pending replan that collides, as where what it went around has moved since, is
+        // dropped, and the rest of the motion is this trajectory alone: where that is clear, it is
+        // followed on; where it collides, it is planned again as at any tick, from where this
+        // trajectory is no sooner than `budget + lead` on and before where it collides.
+        if self.next.take().is_some() {
+            let alone = [Stretch {
+                trajectory: &self.trajectory,
+                began: self.began,
+                from: t,
+                to: duration,
+            }];
+            match self.first_collision(checked, worlds, &alone)? {
+                Some(sooner) => hit = sooner,
+                None => {
+                    return Ok(Tick {
+                        state,
+                        status: FollowStatus::Following,
+                    });
+                }
+            }
+        }
         let soonest = t + self.o.budget + self.o.lead;
         // Whether it may replan, and from when: everywhere as `replan` says; with a detour, for a
         // collision within its window and from no sooner than it opens, or anywhere along the
@@ -490,7 +510,7 @@ impl Follower {
         // Between the states its plan was checked at, the trajectory may stray past a bound.
         let keeps =
             || constraint::breach(&self.robot, &self.o.constraints, &from.position).is_none();
-        if may && !pending && self.began + start < hit.at && start < duration && keeps() {
+        if may && self.began + start < hit.at && start < duration && keeps() {
             let motion = StartMotion {
                 velocity: from.velocity.clone(),
                 acceleration: from.acceleration.clone(),

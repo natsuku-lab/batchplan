@@ -822,6 +822,9 @@ impl Robot {
 
     /// Names of the links of hand `hand`, for `Touch`: the first link at or above its frame that
     /// has collision spheres and every link below that one, its fingers and any object it holds.
+    /// Links, not bodies: an MJCF body whose joint sits off its origin, or that has several
+    /// joints, loads as a link named `body/joint` for each such joint, without geometry, then the
+    /// body's own; those names are no MuJoCo body's.
     fn hand_links<'py>(&self, py: Python<'py>, hand: usize) -> PyResult<Bound<'py, PyAny>> {
         self.check_hand(hand)?;
         let links: Vec<String> = self
@@ -861,6 +864,8 @@ impl Robot {
     /// Hand `hand` as a parallel-jaw gripper with the widths, finger joints and friction a
     /// caller measured of it, for every call that grasps with it. A calibration that contradicts
     /// itself or the model raises `InputError`; `Gripper.sliding` says whether its jaws slide.
+    /// Its `closed` joints may be ones the collision model was fitted with locked: a hold at
+    /// another opening than the loaded one relocks them, which `Robot.relock` then refuses.
     fn gripper(&self, hand: usize, calibration: &GripperCalibration) -> PyResult<Gripper> {
         self.0.gripper(hand, &calibration.0).or_raise().map(Gripper)
     }

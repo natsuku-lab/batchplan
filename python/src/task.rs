@@ -31,8 +31,10 @@ value_class! {
         /// A height the hand's frame and its open fingers stay above, in the frame the object is
         /// placed in (meters): the top of the table it stands on, and room to spare. A grasp from
         /// above that would take them lower holds the object less deep, and one that leaves less
-        /// than `overlap` of the fingers in it is left out, as are grasps from below and from the
-        /// side whose lower finger would be under the floor. `None` for no floor.
+        /// than `overlap` of the fingers in it is left out, as are grasps from the side whose lower
+        /// finger would be under the floor, and grasps from below: tilted up so far that the hand
+        /// behind the frame, as far back as its spheres reach, would drop past the room the frame
+        /// and the open fingertips keep over the floor. `None` for no floor.
         floor: Option<f32>,
         /// The least the fingers reach into the object, from their tips, in a grasp from above
         /// over a `floor` (meters): 1 cm. An object whose top is less than this over the floor has
@@ -581,6 +583,24 @@ pub(crate) enum TaskStep {
     Timing,
 }
 
+#[pymethods]
+impl TaskStep {
+    /// The step's name, as `TaskStep.Reach` is `"Reach"`.
+    #[getter]
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Start => "Start",
+            Self::Reach => "Reach",
+            Self::Turn => "Turn",
+            Self::Pull => "Pull",
+            Self::Approach => "Approach",
+            Self::Depart => "Depart",
+            Self::Transit => "Transit",
+            Self::Timing => "Timing",
+        }
+    }
+}
+
 impl TaskStep {
     fn new(step: batchplan::TaskStep) -> PyResult<Self> {
         Ok(match step {
@@ -758,7 +778,8 @@ impl CandidateStop {
     }
 
     /// What stopped it there: a pose out of reach, a collision or a jump at the start, at IK and
-    /// at the straight moves; `None` for a transit no plan was found for.
+    /// at the straight moves; at the transit, a collision where the move in begins, which the
+    /// transit's world does not let it touch, or `None` where no plan was found.
     #[getter]
     fn why<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         self.0.why.to_py(py)

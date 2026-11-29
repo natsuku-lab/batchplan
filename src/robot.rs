@@ -1144,6 +1144,7 @@ impl Robot {
     /// ([`CollisionModel::locked_joints`]), or a value is not finite.
     pub fn relock(&self, joints: &HashMap<String, f32>) -> error::Result<Robot> {
         self.check_locks(joints)?;
+        self.check_fitted(joints)?;
         let mut robot = self.clone();
         for held in &mut robot.locked {
             if let Some(&value) = joints.get(&held.joint) {
@@ -1173,6 +1174,18 @@ impl Robot {
                     held.joint
                 );
             }
+            ensure_input!(
+                value.is_finite(),
+                "joint '{name}' locked at {value}, not a finite value"
+            );
+        }
+        Ok(())
+    }
+
+    /// Refuses to move a joint from where it was locked when the collision model was fitted
+    /// ([`CollisionModel::locked_joints`]): the pairs the model ignores were found there alone.
+    fn check_fitted(&self, joints: &HashMap<String, f32>) -> error::Result<()> {
+        for (name, &value) in joints {
             if let Some(&fitted) = self.collision_model.locked_joints.get(name) {
                 ensure_input!(
                     value == fitted,
@@ -1181,10 +1194,6 @@ impl Robot {
                      load with that model (RobotOptions::collision_model)"
                 );
             }
-            ensure_input!(
-                value.is_finite(),
-                "joint '{name}' locked at {value}, not a finite value"
-            );
         }
         Ok(())
     }
@@ -1497,7 +1506,9 @@ impl Robot {
     /// Names of the links of hand `hand`, for [`Touch`](crate::Touch): the first link at or
     /// above its frame that has collision spheres (the Panda's `panda_hand`, above its tool frame)
     /// and every link below that one, its fingers and any object it holds, with the fingers
-    /// [`RobotOptions::finger_links`] names.
+    /// [`RobotOptions::finger_links`] names. Links, not bodies: an MJCF body whose joint sits off
+    /// its origin, or that has several joints, loads as a link named `body/joint` for each such
+    /// joint, without geometry, then the body's own; those names are no MuJoCo body's.
     #[must_use]
     pub fn hand_links(&self, hand: usize) -> Vec<&str> {
         let below = self.below_hand(hand, /* with_palm */ true);
@@ -1638,7 +1649,10 @@ impl Robot {
     /// floating-point step, the gripper's [`opening`](Gripper::opening) is the capacity, so
     /// generation, projection and commands share its exact representation. A calibration that
     /// contradicts itself or the model (a capacity past the loaded gap or not past the closed one,
-    /// a joint the robot was not loaded with locked) is an `Error::Input`.
+    /// a joint the robot was not loaded with locked) is an `Error::Input`. A `closed` joint may be
+    /// one the collision model was fitted with locked ([`CollisionModel::locked_joints`]): the
+    /// calibration moves nothing, and grasps at the loaded opening keep the fingers there; a hold
+    /// at another opening relocks them, which [`Robot::relock`] refuses for such a model.
     pub fn gripper(&self, hand: usize, calibration: &GripperCalibration) -> error::Result<Gripper> {
         let GripperCalibration {
             loaded_gap,

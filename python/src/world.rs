@@ -228,7 +228,8 @@ impl Obstacle {
         Pose(self.0.pose())
     }
 
-    /// The smallest box along the frame's axes that holds it, in the frame its pose is in.
+    /// The smallest box that holds it along the axes of the frame its pose is in, not its own:
+    /// for an obstacle of a world, a box along the world's axes.
     fn bounds(&self) -> Bounds {
         Bounds(self.0.bounds())
     }
