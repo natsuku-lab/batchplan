@@ -381,7 +381,7 @@ samples once per check rather than in every span. The trajectories are the same 
 (`a45d2fd`), in four alternating rounds on the Ryzen with batchplan built as one codegen unit, at
 a load of 4.8 to 6.9; the best of the rounds, per trajectory:
 
-| | 0.12.0 | Now |
+| | 0.12.0 | After |
 |---|---:|---:|
 | Planned from rest (438) | 301 µs | 234 µs |
 | The hand's straight moves (121) | 222 µs | 179 µs |
@@ -411,7 +411,7 @@ cargo run --release --config 'profile.release.package.batchplan.codegen-units=16
 `RobotOptions::torque` is opt-in. Off, `examples/timing.rs` (the fastest of five passes per kind,
 on one thread) against `bc3639f`, in alternating rounds, the best of the rounds, per trajectory:
 
-| | Ryzen, `bc3639f` | Ryzen, now | M4 Pro, `bc3639f` | M4 Pro, now |
+| | Ryzen, `bc3639f` | Ryzen, with it | M4 Pro, `bc3639f` | M4 Pro, with it |
 |---|---:|---:|---:|---:|
 | Planned from rest (438) | 234.3 µs | 235.9 µs | 172.1 µs | 174.3 µs |
 | The hand's straight moves (121) | 178.6 µs | 179.5 µs | 124.6 µs | 124.8 µs |
