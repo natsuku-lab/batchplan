@@ -4300,11 +4300,15 @@ fn f() {
         assert_eq!(run(&in_rounds), (gradient, ik));
     }
 
-    /// The adapter `Device::gpu` chooses, or Mesa's llvmpipe by name where there is none, as on
-    /// CI.
+    /// The adapter `Device::gpu` chooses, or Mesa's llvmpipe by name where it left that out as a
+    /// software renderer, as on CI. Any other error stays.
     fn hardware_or_llvmpipe(robot: &Robot) -> Result<GpuBackend> {
-        GpuBackend::new(robot, None)
-            .or_else(|e| GpuBackend::new(robot, Some("llvmpipe")).map_err(|_| e))
+        GpuBackend::new(robot, None).or_else(|e| {
+            match e.to_string().contains("software renderer") {
+                true => GpuBackend::new(robot, Some("llvmpipe")),
+                false => Err(e),
+            }
+        })
     }
 
     /// An adapter as wgpu describes it, with limits that suffice or WebGPU's defaults.

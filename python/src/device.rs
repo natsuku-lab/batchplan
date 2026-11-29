@@ -134,8 +134,8 @@ impl Device {
     }
 
     /// A GPU through wgpu: the fastest one found (Vulkan on Linux and Windows, Metal on macOS,
-    /// DX12 as fallback), or the first adapter whose name contains `name` (case-insensitive), e.g.
-    /// `"radv"` or `"llvmpipe"`.
+    /// DX12 as fallback, and software renderers such as llvmpipe only by name), or the first
+    /// adapter whose name contains `name` (case-insensitive), e.g. `"radv"` or `"llvmpipe"`.
     #[staticmethod]
     #[pyo3(signature = (robot, name = None))]
     fn gpu(py: Python<'_>, robot: Py<Robot>, name: Option<&str>) -> PyResult<Self> {

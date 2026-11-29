@@ -484,7 +484,12 @@ mod tests {
 
     fn devices(robot: &Robot) -> Vec<Device> {
         let mut out = vec![Device::cpu(robot).unwrap()];
-        match Device::gpu(robot).or_else(|e| Device::gpu_named(robot, "llvmpipe").map_err(|_| e)) {
+        let gpu =
+            Device::gpu(robot).or_else(|e| match e.to_string().contains("software renderer") {
+                true => Device::gpu_named(robot, "llvmpipe"),
+                false => Err(e),
+            });
+        match gpu {
             Ok(gpu) => out.push(gpu),
             Err(e) if std::env::var("BATCHPLAN_REQUIRE_GPU").is_err() => {
                 eprintln!("skipping GPU: {e}")

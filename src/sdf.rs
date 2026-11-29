@@ -4131,9 +4131,12 @@ mod tests {
     #[test]
     fn every_device_classifies_depth_images_alike() {
         let robot = panda();
-        let gpu = match Device::gpu(&robot)
-            .or_else(|e| Device::gpu_named(&robot, "llvmpipe").map_err(|_| e))
-        {
+        let gpu =
+            Device::gpu(&robot).or_else(|e| match e.to_string().contains("software renderer") {
+                true => Device::gpu_named(&robot, "llvmpipe"),
+                false => Err(e),
+            });
+        let gpu = match gpu {
             Ok(gpu) => gpu,
             Err(e) if std::env::var("BATCHPLAN_REQUIRE_GPU").is_err() => {
                 return eprintln!("skipping GPU: {e}");
