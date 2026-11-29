@@ -348,17 +348,16 @@ fn a_box_is_neither_lifted_nor_lowered_into_a_ledge_nor_set_down_into_a_slab() {
     assert_eq!(stops.collect::<Vec<_>>(), lifted_lowered_released);
 }
 
-/// A box the wrist cannot set down as asked (its last joint meets its limit on the way down) is
-/// set down turned half way round, which it cannot tell apart; the others as asked, each episode's
-/// goal and box where its own task says.
+/// A box that cannot be set down as asked is set down turned half way round, which it cannot tell
+/// apart; the others as asked, each episode's goal and box where its own task says.
 #[test]
 fn boxes_that_cannot_be_set_down_as_asked_are_set_down_turned() {
     let robot = common::panda().unwrap();
     let half = Vec3::new(0.02, 0.03, 0.03);
     let table = Obstacle::cuboid(Vec3::new(0.4, 0.0, -0.02), Vec3::new(0.7, 0.8, 0.02));
     // (The box's yaw, the place pose's): with `fixture_ik` the second and the fourth need the half
-    // turn, on an M4 Pro, a Ryzen and CI's runner.
-    let yaws = [(0.0, 0.0), (0.75, -1.75), (0.5, 0.5), (0.25, 2.75)];
+    // turn, on an M3 Max and a Ryzen.
+    let yaws = [(0.0, 0.0), (0.0, 2.75), (0.5, 0.5), (0.25, 2.75)];
     let mut worlds = vec![];
     let mut tasks = vec![];
     for (w, &(lying, placed)) in yaws.iter().enumerate() {

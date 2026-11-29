@@ -142,10 +142,11 @@ impl ToolPathResult {
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum ToolPathStop {
-    /// No configuration near the last one reaches this pose: it lies beyond the arm's reach or
-    /// its joint limits, at a singularity the arm cannot step through, or where the joints a path
-    /// holds ([`ToolPath::hold`]) leave too few to keep the hand on it; or another hand that
-    /// holds the object with it ([`ToolPath::holding`]) cannot reach its place there.
+    /// No configuration near the last one reaches this pose: it lies beyond the arm's reach or at
+    /// joint limits the other joints cannot make up for, at a singularity the arm cannot step
+    /// through, or where the joints a path holds ([`ToolPath::hold`]) leave too few to keep the
+    /// hand on it; or another hand that holds the object with it ([`ToolPath::holding`]) cannot
+    /// reach its place there.
     Unreachable {
         /// The pose it stops before.
         at: Pose,
@@ -502,6 +503,8 @@ struct Follow<'a, O> {
     scratch: Vec<f32>,
     solved: Vec<f32>,
     others: O,
+    /// Whether a pose was reached by the retry within the joints' ranges ([`Follow::walk`]).
+    retried: bool,
 }
 
 impl<'a, O: Others> Follow<'a, O> {
@@ -543,6 +546,7 @@ impl<'a, O: Others> Follow<'a, O> {
             scratch: vec![],
             solved: vec![],
             others,
+            retried: false,
         }
     }
 
@@ -592,21 +596,19 @@ impl<'a, O: Others> Follow<'a, O> {
             self.pending.push((self.points[p], 0));
             while let Some(&(to, splits)) = self.pending.last() {
                 let k = self.reached.len() - 1;
-                self.next.copy_from_slice(&self.q[k * n..(k + 1) * n]);
-                let reached = self.reach.reach(
-                    self.robot,
-                    self.hand,
-                    &to.target(),
-                    &mut self.next,
-                    &self.ik,
-                    self.free.as_deref(),
-                ) && self.others.reach(
-                    self.robot,
-                    &mut self.reach,
-                    self.hand,
-                    &mut self.next,
-                    &self.ik,
-                );
+                // Clamped steps first; where they fail with a step clamped, the pose again from
+                // the same configuration, solved within the ranges. A path that has taken that
+                // retry solves within them from then on: it has left the clamped steps' motion.
+                let reached = if self.retried {
+                    self.reaches(k, &to, /* within */ true)
+                } else {
+                    let clamped = self.reaches(k, &to, /* within */ false);
+                    let retried = !clamped
+                        && self.reach.clamped()
+                        && self.reaches(k, &to, /* within */ true);
+                    self.retried = retried;
+                    clamped || retried
+                };
                 if !reached {
                     self.stop = Some(ToolPathStop::Unreachable { at: to.pose() });
                     return;
@@ -644,6 +646,31 @@ impl<'a, O: Others> Follow<'a, O> {
                 }
             }
         }
+    }
+
+    /// Steps configuration `k` on to `to` (into `next`), with the other hands that hold the object,
+    /// their steps clamped to the joints' ranges or, `within`, solved within them
+    /// ([`Reach::reach`]). Whether every hand got there.
+    fn reaches(&mut self, k: usize, to: &Point, within: bool) -> bool {
+        let n = self.n;
+        self.next.copy_from_slice(&self.q[k * n..(k + 1) * n]);
+        self.reach.clamped();
+        self.reach.reach(
+            self.robot,
+            self.hand,
+            &to.target(),
+            &mut self.next,
+            &self.ik,
+            self.free.as_deref(),
+            within,
+        ) && self.others.reach(
+            self.robot,
+            &mut self.reach,
+            self.hand,
+            &mut self.next,
+            &self.ik,
+            within,
+        )
     }
 
     /// Keeps the first `k` configurations, the next of which was found to collide.
@@ -923,7 +950,8 @@ impl<O: Others> Search for Follow<'_, O> {
 /// code that follows it without this.
 trait Others: Send {
     /// Steps `q`, which has hand `hand` where its path does, on to where each other hand keeps
-    /// its grasp. Whether each got there.
+    /// its grasp, `within` the joints' ranges as [`Reach::reach`] takes it. Whether each got
+    /// there.
     fn reach(
         &self,
         robot: &Robot,
@@ -931,6 +959,7 @@ trait Others: Send {
         hand: usize,
         q: &mut [f32],
         ik: &IkOptions,
+        within: bool,
     ) -> bool;
 
     /// Whether each other hand keeps its grasp at `q`, within the path's precisions.
@@ -946,7 +975,15 @@ trait Others: Send {
 
 impl Others for () {
     #[inline(always)]
-    fn reach(&self, _: &Robot, _: &mut Reach, _: usize, _: &mut [f32], _: &IkOptions) -> bool {
+    fn reach(
+        &self,
+        _: &Robot,
+        _: &mut Reach,
+        _: usize,
+        _: &mut [f32],
+        _: &IkOptions,
+        _: bool,
+    ) -> bool {
         true
     }
 
@@ -1016,10 +1053,19 @@ impl Others for Partners {
         hand: usize,
         q: &mut [f32],
         ik: &IkOptions,
+        within: bool,
     ) -> bool {
         self.0.iter().all(|partner| {
             let target = Self::target(robot, reach, hand, partner, q);
-            reach.reach(robot, partner.hand, &target, q, ik, Some(&partner.moving))
+            reach.reach(
+                robot,
+                partner.hand,
+                &target,
+                q,
+                ik,
+                Some(&partner.moving),
+                within,
+            )
         })
     }
 
