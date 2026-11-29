@@ -2060,7 +2060,10 @@ pub fn grasps(object: &Obstacle, gripper: &Gripper, o: &ShapeGraspOptions) -> Re
             // From below, the rest of the hand lies lower still: a grasp tilted up is one where
             // that takes the hand behind the frame past the room its frame and open fingertips
             // keep over the floor. A grasp from the side of an object the simulator or a camera
-            // has a hair off upright keeps it.
+            // has a hair off upright keeps it. cuRobo's `plan_grasp` and RoboKit filter no
+            // direction: the palm's collision at the grasp decides, which `pick` checks at
+            // `TaskStep::Reach` too; this leaves out early, by the hand's own reach behind its
+            // frame, grasps that check would find in the floor.
             let from_below = down > 1e-6 && behind * down > lowest - floor;
             if from_below || shallow || under {
                 return None;
