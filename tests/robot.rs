@@ -1414,10 +1414,10 @@ fn every_test_arm_loads_spherizes_and_plans() {
 /// Evaluates 500 random configurations among `scene`'s obstacles on every device, checks that the
 /// devices agree on clearances and gradients and that enough configurations carry cost, and
 /// returns the devices.
+/// Every device's evaluation, and the clearances its IK reports, match the CPU's, for 500
+/// configurations and for 5,000: on a GPU, eight lanes each and one.
 fn devices_agree(robot: &Robot, scene: &[World]) -> Vec<Device> {
     let mut rng = Rng::new(17);
-    let q: Vec<f32> = (0..500).flat_map(|_| random_q(robot, &mut rng)).collect();
-    let item_world = vec![0; 500];
     let w = CollisionWeights {
         world: 1.0,
         self_collision: 1.0,
@@ -1425,43 +1425,67 @@ fn devices_agree(robot: &Robot, scene: &[World]) -> Vec<Device> {
         self_margin: 0.02,
     };
     let devices = common::devices(robot);
-    let reference = devices[0]
-        .evaluate(&devices[0].upload(scene).unwrap(), &item_world, &q, &w)
-        .unwrap();
-    assert!(
-        reference.cost.iter().filter(|&&c| c > 0.0).count() > 50,
-        "too few configurations carry cost"
-    );
-    for d in &devices {
-        let e = d
-            .evaluate(&d.upload(scene).unwrap(), &item_world, &q, &w)
-            .unwrap();
-        for i in 0..500 {
-            assert!(
-                (e.world_clearance[i] - reference.world_clearance[i]).abs() < 1e-4,
-                "{}: clearance",
-                d.name()
-            );
-            assert!(
-                (e.self_clearance[i] - reference.self_clearance[i]).abs() < 1e-4,
-                "{}: self clearance",
-                d.name()
-            );
-        }
-        let scale = reference
-            .gradient
-            .iter()
-            .fold(1.0f32, |m, g| m.max(g.abs()));
-        let worst = e
-            .gradient
-            .iter()
-            .zip(&reference.gradient)
-            .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+    let worlds: Vec<_> = devices.iter().map(|d| d.upload(scene).unwrap()).collect();
+    let cpu = |item_world: &[u32], q: &[f32], w: &CollisionWeights| {
+        devices[0].evaluate(&worlds[0], item_world, q, w).unwrap()
+    };
+    for count in [500, 5000] {
+        let q: Vec<f32> = (0..count).flat_map(|_| random_q(robot, &mut rng)).collect();
+        let item_world = vec![0; count];
+        let reference = cpu(&item_world, &q, &w);
         assert!(
-            worst / scale < 1e-3,
-            "{}: gradient off by {worst}",
-            d.name()
+            reference.cost.iter().filter(|&&c| c > 0.0).count() > count / 10,
+            "too few configurations carry cost"
         );
+        // Seeds where one IK step leaves them, whose clearances IK measures.
+        let target = robot.ee_pose(&random_q(robot, &mut rng), 0);
+        let o = IkOptions {
+            seeds: count,
+            iterations: 1,
+            screening: 0,
+            ..IkOptions::default()
+        };
+        for (d, worlds) in devices.iter().zip(&worlds) {
+            let e = d.evaluate(worlds, &item_world, &q, &w).unwrap();
+            for i in 0..count {
+                assert!(
+                    (e.world_clearance[i] - reference.world_clearance[i]).abs() < 1e-4,
+                    "{}, {count}: clearance",
+                    d.name()
+                );
+                assert!(
+                    (e.self_clearance[i] - reference.self_clearance[i]).abs() < 1e-4,
+                    "{}, {count}: self clearance",
+                    d.name()
+                );
+            }
+            let scale = reference
+                .gradient
+                .iter()
+                .fold(1.0f32, |m, g| m.max(g.abs()));
+            let worst = e
+                .gradient
+                .iter()
+                .zip(&reference.gradient)
+                .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(
+                worst / scale < 1e-3,
+                "{}, {count}: gradient off by {worst}",
+                d.name()
+            );
+            let problem = IkProblem::new(0, target);
+            let ik = batchplan::solve_ik(d, worlds, &[problem], &o).unwrap();
+            let measured = cpu(&item_world, &ik.q, &CollisionWeights::NONE);
+            for i in 0..count {
+                let (world, own) = (measured.world_clearance[i], measured.self_clearance[i]);
+                assert!(
+                    (ik.world_clearance[i] - world).abs() < 1e-4
+                        && (ik.self_clearance[i] - own).abs() < 1e-4,
+                    "{}, {count}: IK's clearances of seed {i}",
+                    d.name()
+                );
+            }
+        }
     }
     devices
 }

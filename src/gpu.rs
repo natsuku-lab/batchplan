@@ -87,6 +87,16 @@ const IK_CHUNK: usize = 1 << 16;
 /// The largest buffer kept for later calls, and how many are.
 const SPARE_BYTES: u64 = 1 << 16;
 const SPARE_BUFFERS: usize = 64;
+/// What the buffers of stored frames are made for (`aux`, where frames live there): the one kind
+/// past `SPARE_BYTES` a device keeps, one buffer of it, up to `KEPT_FRAMES_BYTES`.
+const FRAMES_USAGE: wgpu::BufferUsages =
+    wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::COPY_DST);
+/// The largest frames buffer kept: the power of two above the largest of the calls where keeping
+/// one was measured to pay, `evaluate` of 8,192 configurations of two Pandas (9 MiB) and of 4,096
+/// of four UR5es (6 MiB) and of eight (12 MiB), and far below what a trajectory chunk at the
+/// binding limit asks for. Kept, they took 1.52, 1.51 and 5.43 ms on an M4 Pro where a buffer made
+/// for each call took 1.73, 1.72 and 5.76 (four rounds alternated); on a Radeon 8060S as long.
+const KEPT_FRAMES_BYTES: u64 = 1 << 24;
 const TRAJ_ITERS_PER_SUBMIT: u32 = 8;
 const TRAJ_CHUNK: usize = 1 << 13;
 
@@ -312,18 +322,32 @@ fn stored_links(robot: &Robot) -> (Vec<Option<usize>>, usize) {
     (slot, count)
 }
 
-/// Whether `robot`'s multi-lane (`SHARED_LANES`) collision kernels can hold their workgroup's
-/// placed frames in workgroup memory alongside `grads` and `partial` without hurting occupancy.
+/// Bytes of workgroup memory the frames of a robot with `n_stored` stored links take in the
+/// multi-lane (`SHARED_LANES`) collision kernels (`wg_frames`): those of each configuration a
+/// workgroup holds.
+fn wg_frame_bytes(n_stored: usize) -> usize {
+    (WORKGROUP / SHARED_LANES) as usize * n_stored * FRAME_FLOATS * 4
+}
+
+/// Whether `robot`'s multi-lane collision kernels keep their workgroup's frames in workgroup
+/// memory: where they fit with `grads` (`staged` joints a thread) and `partial` in half the
+/// adapter's `room`, so that a second workgroup fits beside each. Eight UR5es' 37 KiB in the 64
+/// KiB of a Radeon 8060S (RADV) took IK of 100 targets 334 ms where their frames in device memory
+/// took 141, and `evaluate` of 4,096 configurations 9.4 ms where it took 3.4 (four rounds
+/// alternated).
+///
+/// Frames always in device memory, measured the same way, were never slower on the Radeon (plans
+/// of 16 problems for two Pandas 47.5 ms against 58.1, `evaluate` of 4,096 configurations of four
+/// UR5es 0.69 against 1.08) and mixed on an M4 Pro: IK with the push at 10 targets for two Pandas
+/// 5.00 against 4.46 ms, but their plans of 16 problems 112.7 against 128.3 and four UR5es'
+/// `evaluate` of 4,096 1.70 against 2.38.
 fn use_wg_frames(robot: &Robot, staged: usize, room: u32) -> bool {
     if robot.self_link_pairs.len() <= UNROLLED_LINK_PAIRS {
         return false;
     }
     let (_, n_stored) = stored_links(robot);
-    let wg_cfgs = (WORKGROUP / SHARED_LANES) as usize;
-    let frames_bytes = wg_cfgs * n_stored * FRAME_FLOATS * 4;
-    let other_bytes = (WORKGROUP as usize) * staged * 4 + (WORKGROUP as usize) * 16;
-    let cap = (room as usize / 2).max(16384.min(room as usize));
-    frames_bytes + other_bytes <= cap
+    let others = WORKGROUP as usize * (staged * 4 + 16);
+    wg_frame_bytes(n_stored) + others <= room as usize / 2
 }
 
 /// The robot-specific part of the kernels: forward kinematics, the end effector's Jacobian,
@@ -388,10 +412,9 @@ fn robot_wgsl_with(robot: &Robot, wg_frames: bool) -> String {
         }
         let max_depth = depth.into_iter().max().unwrap_or(1);
         let wg_decl = if wg_frames {
-            let wg_cfgs = (WORKGROUP / SHARED_LANES) as usize;
             format!(
                 "var<workgroup> wg_frames: array<f32, {}u>;\n",
-                wg_cfgs * n_stored * FRAME_FLOATS
+                wg_frame_bytes(n_stored) / 4
             )
         } else {
             String::new()
@@ -399,9 +422,9 @@ fn robot_wgsl_with(robot: &Robot, wg_frames: bool) -> String {
         let (tile_body, store_body, bound_body, rot_body, pos_body, barrier_body) = if wg_frames {
             (
                 format!(
-                    "    let stride = min(WORKGROUP / LANES, 32u);\n    if (LANES > 1u) {{\n        return cfg % stride;\n    }}\n    return P.frames_offset + (cfg / stride) * (N_STORED * {FRAME_FLOATS}u * stride) + (cfg % stride);"
+                    "    let stride = WORKGROUP / LANES;\n    if (LANES > 1u) {{\n        return cfg % stride;\n    }}\n    return P.frames_offset + (cfg / stride) * (N_STORED * {FRAME_FLOATS}u * stride) + (cfg % stride);"
                 ),
-                r"    let stride = min(WORKGROUP / LANES, 32u);
+                r"    let stride = WORKGROUP / LANES;
     let bc = r * bound.xyz + p;
     let b = tile + slot * (3u * stride);
     let f = tile + (N_STORED * 3u + slot * 9u) * stride;
@@ -432,13 +455,13 @@ fn robot_wgsl_with(robot: &Robot, wg_frames: bool) -> String {
         aux[f + 7u * stride] = p.y;
         aux[f + 8u * stride] = p.z;
     }",
-                r"    let stride = min(WORKGROUP / LANES, 32u);
+                r"    let stride = WORKGROUP / LANES;
     let b = tile + slot * (3u * stride);
     if (LANES > 1u) {
         return vec3<f32>(wg_frames[b], wg_frames[b + stride], wg_frames[b + 2u * stride]);
     }
     return vec3<f32>(aux[b], aux[b + stride], aux[b + 2u * stride]);",
-                r"    let stride = min(WORKGROUP / LANES, 32u);
+                r"    let stride = WORKGROUP / LANES;
     let f = tile + (N_STORED * 3u + slot * 9u) * stride;
     if (LANES > 1u) {
         let c0 = vec3<f32>(wg_frames[f], wg_frames[f + stride], wg_frames[f + 2u * stride]);
@@ -448,7 +471,7 @@ fn robot_wgsl_with(robot: &Robot, wg_frames: bool) -> String {
     let c0 = vec3<f32>(aux[f], aux[f + stride], aux[f + 2u * stride]);
     let c1 = vec3<f32>(aux[f + 3u * stride], aux[f + 4u * stride], aux[f + 5u * stride]);
     return mat3x3<f32>(c0, c1, cross(c0, c1));",
-                r"    let stride = min(WORKGROUP / LANES, 32u);
+                r"    let stride = WORKGROUP / LANES;
     let f = tile + (N_STORED * 3u + slot * 9u + 6u) * stride;
     if (LANES > 1u) {
         return vec3<f32>(wg_frames[f], wg_frames[f + stride], wg_frames[f + 2u * stride]);
@@ -459,9 +482,9 @@ fn robot_wgsl_with(robot: &Robot, wg_frames: bool) -> String {
         } else {
             (
                 format!(
-                    "    let stride = min(WORKGROUP / LANES, 32u);\n    return P.frames_offset + (cfg / stride) * (N_STORED * {FRAME_FLOATS}u * stride) + (cfg % stride);"
+                    "    let stride = WORKGROUP / LANES;\n    return P.frames_offset + (cfg / stride) * (N_STORED * {FRAME_FLOATS}u * stride) + (cfg % stride);"
                 ),
-                r"    let stride = min(WORKGROUP / LANES, 32u);
+                r"    let stride = WORKGROUP / LANES;
     let bc = r * bound.xyz + p;
     let b = tile + slot * (3u * stride);
     aux[b] = bc.x;
@@ -477,15 +500,15 @@ fn robot_wgsl_with(robot: &Robot, wg_frames: bool) -> String {
     aux[f + 6u * stride] = p.x;
     aux[f + 7u * stride] = p.y;
     aux[f + 8u * stride] = p.z;",
-                r"    let stride = min(WORKGROUP / LANES, 32u);
+                r"    let stride = WORKGROUP / LANES;
     let b = tile + slot * (3u * stride);
     return vec3<f32>(aux[b], aux[b + stride], aux[b + 2u * stride]);",
-                r"    let stride = min(WORKGROUP / LANES, 32u);
+                r"    let stride = WORKGROUP / LANES;
     let f = tile + (N_STORED * 3u + slot * 9u) * stride;
     let c0 = vec3<f32>(aux[f], aux[f + stride], aux[f + 2u * stride]);
     let c1 = vec3<f32>(aux[f + 3u * stride], aux[f + 4u * stride], aux[f + 5u * stride]);
     return mat3x3<f32>(c0, c1, cross(c0, c1));",
-                r"    let stride = min(WORKGROUP / LANES, 32u);
+                r"    let stride = WORKGROUP / LANES;
     let f = tile + (N_STORED * 3u + slot * 9u + 6u) * stride;
     return vec3<f32>(aux[f], aux[f + stride], aux[f + 2u * stride]);",
                 "    if (LANES > 1u) {\n        storageBarrier();\n    }",
@@ -851,7 +874,9 @@ fn fk_barrier() {{
     };
 
     if frames_in_aux {
-        w += "\n// Adds `v` to `grad[d]` with constant indexing so `grad` stays in registers.\n";
+        // A private array indexed at run time in a loop, as `grad[d]` in `add_link_wrench`'s walk
+        // up the tree would be, is refused by DX12's FXC and spilled by RADV.
+        w += "\n// Adds `v` to `grad[d]`, indexing `grad` only by constants.\n";
         w += "fn add_grad(d: u32, v: f32) {\n    switch d {\n";
         for d in 0..dof {
             let _ = writeln!(w, "        case {d}u: {{ grad[{d}u] += v; }}");
@@ -1398,9 +1423,6 @@ pub(crate) struct GpuBackend {
     /// Small buffers of calls that are over, for the next small call: making a dozen costs a
     /// small IK call more than filling them. Shared by the backends `with_robot` derives.
     spare: Arc<Mutex<Vec<wgpu::Buffer>>>,
-    /// Larger `aux` buffers kept for robots whose placed frames live in `aux`, avoiding allocation
-    /// and wgpu's zero-fill on repeated calls. Shared by the backends `with_robot` derives.
-    scratch: Arc<Mutex<Vec<wgpu::Buffer>>>,
 }
 
 /// Building distance grids (grids.wgsl), which needs no robot.
@@ -1882,9 +1904,17 @@ struct RobotBuffers {
 }
 
 impl RobotBuffers {
-    fn new(device: &wgpu::Device, robot: &Robot) -> Self {
+    fn new(device: &wgpu::Device, robot: &Robot) -> Result<Self> {
+        // Where frames are stored, a link's parent and its frame's slot share `GpuLink::parent`, 16
+        // bits each: a field of its own would grow every robot's links from 128 bytes to 144.
+        let links = robot.links.len();
+        if robot.self_link_pairs.len() > UNROLLED_LINK_PAIRS && links >= 0xffff {
+            return Err(Error::Gpu(format!(
+                "a robot of {links} links and more than {UNROLLED_LINK_PAIRS} self-collision link \
+                 pairs: the GPU kernels address at most 65,534 links of such a robot"
+            )));
+        }
         let (slot, _) = stored_links(robot);
-        assert!(robot.links.len() < 0xffff, "robot exceeds 65534 links");
         let gpu_links: Vec<GpuLink> = robot
             .links
             .iter()
@@ -1942,12 +1972,12 @@ impl RobotBuffers {
             })
             .collect();
 
-        Self {
+        Ok(Self {
             links: storage(device, "links", &gpu_links),
             spheres: storage(device, "spheres", &gpu_spheres),
             pairs: storage(device, "pairs", &gpu_pairs),
             limits: storage(device, "limits", &gpu_limits),
-        }
+        })
     }
 }
 
@@ -2252,7 +2282,7 @@ impl GpuBackend {
 
         let built = Arc::default();
         let kernels = kernels_for(&device, &info, &built, robot)?;
-        let buffers = RobotBuffers::new(&device, robot);
+        let buffers = RobotBuffers::new(&device, robot)?;
         let (grids, grid_buffers) = Default::default();
         let lanes = Arc::new(Lanes::new(robot));
         let pool = ThreadPoolBuilder::new()
@@ -2273,7 +2303,6 @@ impl GpuBackend {
             lanes,
             pool,
             spare: Arc::default(),
-            scratch: Arc::default(),
         })
     }
 
@@ -2432,11 +2461,12 @@ impl GpuBackend {
             })
     }
 
-    /// A buffer of `usage` with room for `bytes`: one kept from an earlier call where a small one
-    /// fits (its contents are whatever that call left), or a new one.
+    /// A buffer of `usage` with room for `bytes`: one kept from an earlier call where a small one,
+    /// or a frames buffer up to `KEPT_FRAMES_BYTES`, fits (its contents are whatever that call
+    /// left), or a new one.
     fn lend(&self, usage: wgpu::BufferUsages, bytes: u64) -> wgpu::Buffer {
         let bytes = bytes.max(16);
-        if bytes <= SPARE_BYTES {
+        if bytes <= SPARE_BYTES || (usage == FRAMES_USAGE && bytes <= KEPT_FRAMES_BYTES) {
             let mut spare = self.spare.lock().expect("no panic holds the spare buffers");
             let fits = |b: &wgpu::Buffer| b.usage() == usage && b.size() >= bytes;
             if let Some(i) = spare.iter().position(fits) {
@@ -2456,12 +2486,21 @@ impl GpuBackend {
         })
     }
 
-    /// Keeps the small ones of `buffers`, whose work is over, for later calls.
+    /// Keeps the small ones of `buffers`, whose work is over, for later calls, and the largest
+    /// frames buffer up to `KEPT_FRAMES_BYTES` in place of a smaller one kept.
     fn give_back(&self, buffers: impl IntoIterator<Item = wgpu::Buffer>) {
         let mut spare = self.spare.lock().expect("no panic holds the spare buffers");
         for b in buffers {
-            if b.size() <= SPARE_BYTES && spare.len() < SPARE_BUFFERS {
-                spare.push(b);
+            if b.size() <= SPARE_BYTES {
+                if spare.len() < SPARE_BUFFERS {
+                    spare.push(b);
+                }
+            } else if b.usage() == FRAMES_USAGE && b.size() <= KEPT_FRAMES_BYTES {
+                match spare.iter().position(|kept| kept.size() > SPARE_BYTES) {
+                    Some(i) if spare[i].size() < b.size() => spare[i] = b,
+                    Some(_) => {}
+                    None => spare.push(b),
+                }
             }
         }
     }
@@ -2499,40 +2538,6 @@ impl GpuBackend {
         let pad = WORKGROUP as usize * per_item;
         let fits = (self.max_aux_floats().saturating_sub(pad) / per_item).max(1);
         EVAL_CHUNK.min(fits)
-    }
-
-    /// Lends a storage buffer of at least `bytes` bytes for `aux` when frames live there, reusing
-    /// one from `scratch` to skip allocation and wgpu's zero-fill on repeated calls.
-    fn lend_scratch(&self, bytes: u64) -> wgpu::Buffer {
-        let bytes = bytes.max(16);
-        {
-            let mut pool = self
-                .scratch
-                .lock()
-                .expect("no panic holds the scratch buffers");
-            if let Some(i) = pool.iter().position(|b| b.size() >= bytes) {
-                return pool.swap_remove(i);
-            }
-            if pool.len() >= 4 {
-                pool.pop();
-            }
-        }
-        self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("aux scratch"),
-            size: bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
-    }
-
-    fn return_scratch(&self, buf: wgpu::Buffer) {
-        let mut pool = self
-            .scratch
-            .lock()
-            .expect("no panic holds the scratch buffers");
-        if pool.len() < 4 {
-            pool.push(buf);
-        }
     }
 
     fn bind_main(&self, b: &CallBuffers) -> wgpu::BindGroup {
@@ -2662,8 +2667,9 @@ impl GpuBackend {
         let params = self.uniform(&self.params(items, w));
         let world_buf = storage(&self.device, "item world", item_world);
         let no_targets = storage::<[f32; 4]>(&self.device, "unused targets", &[]);
+        // Frames, where they live in `aux`, are written before they are read.
         let aux = if self.uses_frames() {
-            self.lend_scratch((self.frame_floats(items) * 4) as u64)
+            self.lend(FRAMES_USAGE, (self.frame_floats(items) * 4) as u64)
         } else {
             storage::<f32>(&self.device, "unused aux", &[])
         };
@@ -2687,7 +2693,7 @@ impl GpuBackend {
         });
         let res = self.read(&out, items * stride)?;
         if self.uses_frames() {
-            self.return_scratch(aux);
+            self.give_back([aux]);
         }
         Ok(res)
     }
@@ -2715,7 +2721,7 @@ impl Backend for GpuBackend {
 
     fn with_robot(&self, robot: &Robot) -> Result<Box<dyn Backend>> {
         let kernels = kernels_for(&self.device, &self.info, &self.built, robot)?;
-        let buffers = RobotBuffers::new(&self.device, robot);
+        let buffers = RobotBuffers::new(&self.device, robot)?;
         let lanes = Arc::new(Lanes::new(robot));
         Ok(Box::new(Self {
             robot: robot.clone(),
@@ -3252,13 +3258,12 @@ impl GpuBackend {
             params.frames_offset = held_floats as u32;
         }
         let held_buf = if uses_frames {
-            let aux_floats = held_floats + self.frame_floats(items);
-            let buf = self.lend_scratch((aux_floats * 4) as u64);
-            if !flags.is_empty() {
-                self.queue
-                    .write_buffer(&buf, 0, bytemuck::cast_slice(&flags));
-            }
-            buf
+            let flags: &[u8] = bytemuck::cast_slice(&flags);
+            lend(
+                FRAMES_USAGE,
+                flags,
+                flags.len() + 4 * self.frame_floats(items),
+            )
         } else if small {
             let flags: &[u8] = bytemuck::cast_slice(&flags);
             lend(storage_usage, flags, flags.len())
@@ -3438,9 +3443,6 @@ impl GpuBackend {
                 );
             })?;
         }
-        if uses_frames {
-            self.return_scratch(held_buf);
-        }
         self.give_back(lent.take());
         Ok(())
     }
@@ -3491,9 +3493,11 @@ impl GpuBackend {
             &constraint_slots(item_region, slots),
         );
         let q_buf = storage(&self.device, "trajectories", traj);
+        // A buffer kept from an earlier call holds what that call left: the L-BFGS state is cleared
+        // before the first round, and the frames past it are written before they are read.
         let aux = if uses_frames {
             let total = lbfgs_floats + self.frame_floats(samples);
-            self.lend_scratch((total * 4) as u64)
+            self.lend(FRAMES_USAGE, (total * 4) as u64)
         } else {
             storage_zeroed(&self.device, "L-BFGS state", lbfgs_floats)
         };
@@ -3552,7 +3556,7 @@ impl GpuBackend {
         }
         traj.copy_from_slice(&self.read(&q_buf, traj.len())?);
         if uses_frames {
-            self.return_scratch(aux);
+            self.give_back([aux]);
         }
         Ok(())
     }
@@ -3853,30 +3857,62 @@ mod tests {
     /// device warmed up holding one object builds nothing when it holds another.
     #[test]
     fn a_held_object_of_any_size_shares_the_kernels() {
+        // One arm, its frames in registers, and one of two arms, theirs stored (`stored_links`).
+        for (robot, link) in [(ur5e(), "tool0"), (two_ur5es(), "left_tool0")] {
+            let holding = |shape: crate::Obstacle| {
+                let held = robot
+                    .attach(&crate::AttachedObject {
+                        name: "box".into(),
+                        link: link.into(),
+                        shapes: vec![shape],
+                        touch_links: vec![],
+                        spheres: crate::SphereOptions::default(),
+                        inertial: None,
+                    })
+                    .expect("the box attaches");
+                let spheres = held.sphere_ranges.last().expect("the box's link")[1];
+                let sources = [false, true].map(|wg_frames| robot_wgsl_with(&held, wg_frames));
+                (spheres, sources)
+            };
+            let ball = crate::Obstacle::sphere(Vec3::ZERO, 0.02);
+            let cube = crate::Obstacle::cuboid(Vec3::ZERO, Vec3::splat(0.1));
+            let ((few, small), (many, large)) = (holding(ball), holding(cube));
+            assert!(
+                few < many,
+                "{link}: the two objects are covered by as many spheres"
+            );
+            assert!(
+                small == large,
+                "{link}: the larger box changes the kernels' code"
+            );
+        }
+    }
+
+    fn ur5e() -> Robot {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/assets/ur5e/ur_description/urdf/ur5e.urdf"
         );
-        let robot = Robot::load(path, &crate::RobotOptions::default()).expect("the UR5e loads");
-        let holding = |shape: crate::Obstacle| {
-            let held = robot
-                .attach(&crate::AttachedObject {
-                    name: "box".into(),
-                    link: "tool0".into(),
-                    shapes: vec![shape],
-                    touch_links: vec![],
-                    spheres: crate::SphereOptions::default(),
-                    inertial: None,
-                })
-                .expect("the box attaches");
-            let spheres = held.sphere_ranges.last().expect("the box's link")[1];
-            (spheres, robot_wgsl(&held))
+        Robot::load(path, &crate::RobotOptions::default()).expect("the UR5e loads")
+    }
+
+    /// Two UR5e arms 80 cm apart: more link pairs than are written out one by one, so their
+    /// kernels loop over the pairs and read stored frames.
+    fn two_ur5es() -> Robot {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/ur5e/ur_description/urdf/ur5e.urdf"
+        );
+        let arm = |prefix: &str, y: f32| crate::Part {
+            path: path.into(),
+            prefix: prefix.into(),
+            base: crate::Pose::new(Vec3::new(0.0, y, 0.0), Quat::IDENTITY),
         };
-        let ball = crate::Obstacle::sphere(Vec3::ZERO, 0.02);
-        let cube = crate::Obstacle::cuboid(Vec3::ZERO, Vec3::splat(0.1));
-        let ((few, small), (many, large)) = (holding(ball), holding(cube));
-        assert!(few < many, "the two objects are covered by as many spheres");
-        assert!(small == large, "the larger box changes the kernels' code");
+        let options = crate::RobotOptions::default();
+        let two = Robot::assemble(&[arm("left_", 0.4), arm("right_", -0.4)], &options)
+            .expect("two UR5e arms assemble");
+        assert!(two.self_link_pairs.len() > UNROLLED_LINK_PAIRS);
+        two
     }
 
     /// Loops of a known count are written out, their variable numbered where it stands alone;
@@ -3967,25 +4003,12 @@ fn f() {
     /// far below where the counter would wrap.
     #[test]
     fn kernel_loops_are_counted() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/assets/ur5e/ur_description/urdf/ur5e.urdf"
-        );
-        let options = crate::RobotOptions::default();
-        let one = Robot::load(path, &options).expect("the UR5e loads");
-        // Two arms have more link pairs than are written out one by one, so their kernel loops
-        // over the pairs.
-        let arm = |prefix: &str, y: f32| crate::Part {
-            path: path.into(),
-            prefix: prefix.into(),
-            base: crate::Pose::new(Vec3::new(0.0, y, 0.0), Quat::IDENTITY),
-        };
-        let two = Robot::assemble(&[arm("left_", 0.4), arm("right_", -0.4)], &options)
-            .expect("two UR5e arms assemble");
-        assert!(two.self_link_pairs.len() > UNROLLED_LINK_PAIRS);
+        let one = ur5e();
+        let two = two_ur5es();
         let sources = [
             robot_wgsl(&one),
             robot_wgsl(&two),
+            robot_wgsl_with(&two, /* wg_frames */ true),
             include_str!("kernels.wgsl").to_owned(),
             include_str!("grid.wgsl").to_owned(),
         ];
@@ -4364,13 +4387,9 @@ fn f() {
                 "var<workgroup> reduced: vec4<f32>;",
             ]
         );
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/assets/ur5e/ur_description/urdf/ur5e.urdf"
-        );
-        let robot = Robot::load(path, &crate::RobotOptions::default()).expect("the UR5e loads");
-        let generated = robot_wgsl(&robot);
-        let elsewhere = [generated.as_str(), include_str!("grid.wgsl")];
+        let two = two_ur5es();
+        let generated = [robot_wgsl(&ur5e()), robot_wgsl(&two)];
+        let elsewhere = [&generated[0], &generated[1], include_str!("grid.wgsl")];
         assert!(elsewhere.iter().all(|w| !w.contains("var<workgroup>")));
         // WebGPU's baseline of 16 KiB holds 60 joints a round: a robot of 61 takes two.
         let baseline = wgpu::Limits::defaults().max_compute_workgroup_storage_size;
@@ -4378,6 +4397,25 @@ fn f() {
             (staged_joints(60, baseline), staged_joints(61, baseline)),
             (60, 60)
         );
+        // Stored frames add one declaration, which `use_wg_frames` counts with `grads` (a float a
+        // thread and joint) and `partial` (a vector a thread): the frames are kept there exactly
+        // when all three fit in half the room.
+        let stored = robot_wgsl_with(&two, /* wg_frames */ true);
+        let declared: Vec<&str> = stored
+            .lines()
+            .filter(|l| l.starts_with("var<workgroup>"))
+            .collect();
+        let floats: Option<usize> = match declared[..] {
+            [one] => one
+                .strip_prefix("var<workgroup> wg_frames: array<f32, ")
+                .and_then(|rest| rest.strip_suffix("u>;"))
+                .and_then(|count| count.parse().ok()),
+            _ => None,
+        };
+        let floats = floats.unwrap_or_else(|| panic!("declared: {declared:?}"));
+        let staged = two.dof();
+        let room = 2 * (floats * 4 + WORKGROUP as usize * (staged * 4 + 16)) as u32;
+        assert!(use_wg_frames(&two, staged, room) && !use_wg_frames(&two, staged, room - 1));
     }
 
     #[test]
