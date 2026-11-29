@@ -58,7 +58,7 @@ expected to fail with the name of its finding (`EXPECTED` in `__main__.py`).
 | | Task | What it measures in the simulator |
 |---|---|---|
 | a | `reach-both` | Both hands to a pose each in one plan: each hand's distance and turn from its goal, and the largest joint travel. |
-| b | `pick-place` | The left hand picks a box and sets it down elsewhere, turned: the box's distance and turn (up to its half turns) from its goal. |
+| b | `pick-place` | The left hand picks a box and sets it down elsewhere, turned, at the first of four sampled goals some way of picking it up reaches (a place planned from every pick plan, for every goal, in one call): the box's distance and turn (up to its half turns) from that goal. |
 | c1 | `cylinder-lying` | The right hand picks a cylinder lying on its side and sets it down lying: its distance from the goal and the angle between their axes. |
 | c2 | `cylinder-standing` | The same for a standing cylinder, by the left hand. |
 | d | `handover` | The left hand picks a box toward one end, hands it to the right, which sets it down: the box against its goal. |

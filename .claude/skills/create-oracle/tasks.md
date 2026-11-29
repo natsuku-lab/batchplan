@@ -20,6 +20,7 @@ Read the section for the task you are building. `AGENTS.md`'s table gives the ca
 - **Steering the grasp** (from the side, from one side): filter the poses, or price them with `Hold(pose, cost=...)` so the cheapest plan that gets through runs first. Plans that get through come back least cost first.
 - **After closing,** measure the grasp the fingers settled on, `object_pose.inverse().mul_pose(hand_pose)`, and hold that (`held.replace(grasp=...)`): the planned grasp is off by the slip.
 - **Place:** the world without the object, `place_poses(held.object, goal, turns)` with the goal's height its resting height on the support, `Place.support` the table.
+- **A goal the chosen grasp cannot reach:** a pick runs one grasp, and a goal at the edge of the arm's reach may suit none but another. Plan the place from every pick plan's `end`, holding by its `held`, for every goal you would accept, in one `place` call, and run the pick that gets one through (`Oracle.pick_and_place`).
 
 ## A handover (`handover`)
 
