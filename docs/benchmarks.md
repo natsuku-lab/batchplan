@@ -172,20 +172,20 @@ No joint of these moves meets its limit, and they take what they took before `fo
 
 ## Constraints along the path
 
-`examples/constraints.rs` keeps the Panda's gripper upright on reaches past a pillar: a floor, a pillar 6 cm in radius and 0.6 m tall, and a zone 0.30–0.75 m out, ±0.45 m across and 0.25–0.70 m up. The start is in a corner of the zone, by IK nearest the ready pose; each of the 53 goals is a random place in the zone at a random turn about the vertical, solved by IK from the start. The tool frame between the fingertips stays within the bound of straight down and turns freely. Each problem is planned alone on one thread (the median), then all of them in one `plan` call on every thread; the largest tilt is over every path sampled at 1 kHz once timed. Times are the median of three runs, each started with the machine's load under 6 but one of the 5° row's, at 11. On the Ryzen AI Max+ 395 (32 threads):
+`examples/constraints.rs` keeps the Panda's gripper upright on reaches past a pillar: a floor, a pillar 6 cm in radius and 0.6 m tall, and a zone 0.30–0.75 m out, ±0.45 m across and 0.25–0.70 m up. The start is in a corner of the zone, by IK nearest the ready pose; each of the 53 goals is a random place in the zone at a random turn about the vertical, solved by IK from the start. The tool frame between the fingertips stays within the bound of straight down and turns freely. Each problem is planned alone on one thread (the median), then all of them in one `plan` call on every thread; the largest tilt is over every path sampled at 1 kHz once timed. Times are the best of three runs on 2026-11-29 at 01d4f77, at a load of about 25 (the runs' own threads included). On the Ryzen AI Max+ 395 (32 threads):
 
 | Bound | Solved | Alone | One batch | Largest tilt | Length | Optimized, 4 seeds |
 |---|---|---|---|---|---|---|
-| 1° | 53 of 53 | 0.14 ms | 3.5 ms | 0.56° | 2.211 rad | 26 shorter, 2.149 rad |
-| 2° | 53 of 53 | 0.11 ms | 3.6 ms | 1.24° | 2.194 rad | 25 shorter, 2.143 rad |
-| 5° | 53 of 53 | 0.09 ms | 2.7 ms | 4.99° | 2.189 rad | 25 shorter, 2.134 rad |
-| 10° | 53 of 53 | 0.09 ms | 2.1 ms | 9.89° | 2.183 rad | 27 shorter, 2.111 rad |
-| 5°, inside the zone | 53 of 53 | 0.09 ms | 3.4 ms | 4.93° | 2.209 rad | 25 shorter, 2.133 rad |
-| none | 53 of 53 | 0.06 ms | 0.6 ms | 48.52° | 2.129 rad | |
+| 1° | 53 of 53 | 0.12 ms | 2.9 ms | 0.56° | 2.211 rad | 26 shorter, 2.149 rad |
+| 2° | 53 of 53 | 0.10 ms | 2.8 ms | 1.24° | 2.194 rad | 25 shorter, 2.143 rad |
+| 5° | 53 of 53 | 0.07 ms | 2.2 ms | 4.99° | 2.189 rad | 25 shorter, 2.134 rad |
+| 10° | 53 of 53 | 0.08 ms | 1.7 ms | 9.89° | 2.183 rad | 27 shorter, 2.111 rad |
+| 5°, inside the zone | 53 of 53 | 0.07 ms | 2.7 ms | 4.93° | 2.209 rad | 25 shorter, 2.133 rad |
+| none | 53 of 53 | 0.05 ms | 0.7 ms | 48.52° | 2.129 rad | |
 
-- **The constraint costs**, at 5°, 0.03 ms more per problem alone and 3% more length. A batch takes longer because constrained searches take no help from idle threads, and its longest search sets its time.
-- **Optimization** with 4 seeds takes 129–155 ms for the batch and keeps every bound; the optimized lengths are of the shortest valid seed.
-- **Two arms carrying a tray level** over a block 25 cm tall (two Pandas, the right hand pinned in the left hand's frame, the left within 5° of straight down), from below the block's top to 5 places beyond it: 5 of 5 solved, 1.40 ms per problem alone, 1.9 ms in one batch. Optimization shortens the paths by 4% (2.460 to 2.369 rad on average): the shortcuts' projected walks leave it less to take out.
+- **The constraint costs**, at 5°, 0.02 ms more per problem alone and 3% more length. A batch takes longer because constrained searches take no help from idle threads, and its longest search sets its time.
+- **Optimization** with 4 seeds takes 86–106 ms for the batch and keeps every bound; the optimized lengths are of the shortest valid seed.
+- **Two arms carrying a tray level** over a block 25 cm tall (two Pandas, the right hand pinned in the left hand's frame, the left within 5° of straight down), from below the block's top to 5 places beyond it: 5 of 5 solved, 1.21 ms per problem alone, 1.6 ms in one batch. Optimization shortens the paths by 4% (2.460 to 2.369 rad on average): the shortcuts' projected walks leave it less to take out.
 
 ## Picking and placing
 
