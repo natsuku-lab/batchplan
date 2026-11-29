@@ -107,6 +107,13 @@ pub fn handover(
         t.held.check(robot, worlds, &format!("task {i}"))?;
         t.held.check_one_hand(&format!("task {i}"))?;
         ensure_input!(
+            t.held.payload.is_none() || robot.dynamics.gravity.is_none(),
+            "task {i}: hands it to the other hand with a payload of {} kg, and how its weight is \
+             shared between the arms as it passes is not determined: torque limits are kept for an \
+             object one hand holds",
+            t.held.payload.map_or(0.0, |p| p.mass)
+        );
+        ensure_input!(
             t.to != t.held.hand,
             "task {i}: hand {} takes what it holds already",
             t.to
@@ -248,7 +255,7 @@ pub fn handover(
         task::transit(&holders[h], worlds, group, &constraints, &o.plan)
     })?;
 
-    let outcomes = task::choose(device, tasks.len(), &candidates, o, |c| {
+    let leaves = |c: &Candidate| {
         let t = &tasks[c.task];
         let held = Held {
             carries: t.held.carries.clone(),
@@ -259,8 +266,13 @@ pub fn handover(
             hand: t.to,
             object: t.held.object.clone(),
             grasp: t.grasps[c.index % t.grasps.len()],
+            payload: t.held.payload,
         };
         (Some(held), None, 0.0)
+    };
+    // A held object with a mass is refused above, where the robot keeps torque limits.
+    let outcomes = task::choose(device, tasks.len(), &candidates, o, leaves, |_| {
+        Ok([None; 3])
     })?;
     Ok(TaskResult {
         problems: tasks.to_vec(),

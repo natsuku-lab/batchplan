@@ -18,7 +18,9 @@
 
 use glam::Vec3;
 
-use crate::robot::{Fk, Robot};
+use crate::dynamics::{Carried, Dynamics};
+use crate::error::{self, Error};
+use crate::robot::{Fk, JointKind, Robot};
 use crate::spline::{self, BASIS_D3};
 use crate::timing::{HandSpeed, Near};
 
@@ -205,28 +207,45 @@ fn along(robot: &Robot, cp: &[f32], mut each: impl FnMut(&Fk, &[f32])) {
 /// checking density first; where that finds no map, the path is timed again with every candidate
 /// measured at the full density, which steers the refinement to maps the coarse measure misses.
 /// Without `thorough`, that second pass is left out. With `hand`, the hand's speed keeps under its
-/// caps as the joints keep their limits.
+/// caps as the joints keep their limits; with `torque`, the joints keep their torque limits too.
 pub(crate) fn time_map(
     robot: &Robot,
     cp: &[f32],
     start_speed: Option<f64>,
     hand: Option<&HandRates>,
+    torque: Option<&Torques>,
     thorough: bool,
 ) -> Option<(f32, Vec<f32>)> {
-    timed_map(robot, cp, start_speed, hand, /* full */ false).or_else(|| {
+    match torque {
+        None => time_map_by(robot, cp, start_speed, hand, Unlimited, thorough),
+        Some(torque) => time_map_by(robot, cp, start_speed, hand, torque, thorough),
+    }
+}
+
+/// [`time_map`], compiled for one kind of torque limits.
+fn time_map_by<T: TorqueLimits>(
+    robot: &Robot,
+    cp: &[f32],
+    start_speed: Option<f64>,
+    hand: Option<&HandRates>,
+    torque: T,
+    thorough: bool,
+) -> Option<(f32, Vec<f32>)> {
+    timed_map(robot, cp, start_speed, hand, torque, /* full */ false).or_else(|| {
         start_speed
             .filter(|_| thorough)
-            .and_then(|_| timed_map(robot, cp, start_speed, hand, /* full */ true))
+            .and_then(|_| timed_map(robot, cp, start_speed, hand, torque, /* full */ true))
     })
 }
 
 /// [`time_map`], with `full` measuring each of a given start's candidates at the full checking
 /// density rather than at a quarter of it first.
-fn timed_map(
+fn timed_map<T: TorqueLimits>(
     robot: &Robot,
     cp: &[f32],
     start_speed: Option<f64>,
     hand: Option<&HandRates>,
+    torque: T,
     full: bool,
 ) -> Option<(f32, Vec<f32>)> {
     let n = robot.dof();
@@ -345,6 +364,7 @@ fn timed_map(
     if let Some(hand) = hand {
         hand.slow_around(&mut stage_bounds);
     }
+    torque.restrict(&mut stage_bounds);
     // The next stage's interval as a lower and an upper line: next.0 <= x + 2 step u <= next.1.
     let next_lines = |next: (f64, f64)| {
         (
@@ -516,6 +536,7 @@ fn timed_map(
                     robot,
                     cp,
                     hand,
+                    torque,
                     tau as f32,
                     &points,
                     samples,
@@ -585,7 +606,7 @@ fn timed_map(
     }
     let (knot, points) = match (best, start_speed) {
         (Some(best), _) => best,
-        (None, Some(speed)) => return restretched(robot, cp, hand, speed, nearest?),
+        (None, Some(speed)) => return restretched(robot, cp, hand, torque, speed, nearest?),
         (None, None) => return None,
     };
     match start_speed {
@@ -594,6 +615,7 @@ fn timed_map(
                 robot,
                 cp,
                 hand,
+                torque,
                 knot,
                 &points,
                 CHECK_SAMPLES,
@@ -614,10 +636,11 @@ fn timed_map(
 /// rest runs slower. `nearest` is the candidate needing the least stretch: that stretch, its knot
 /// interval and its points. `None` if the start's points would overtake the map's next, or a
 /// stretch leaves more to take out than the one before it did: it is not converging.
-fn restretched(
+fn restretched<T: TorqueLimits>(
     robot: &Robot,
     cp: &[f32],
     hand: Option<&HandRates>,
+    torque: T,
     speed: f64,
     nearest: (f32, f32, Vec<f32>),
 ) -> Option<(f32, Vec<f32>)> {
@@ -635,6 +658,7 @@ fn restretched(
             robot,
             cp,
             hand,
+            torque,
             knot,
             &points,
             CHECK_SAMPLES,
@@ -740,6 +764,22 @@ const SHY: f32 = 1.0 - 1e-6;
 pub(crate) fn within_limits(
     robot: &Robot,
     cp: &[f32],
+    torque: Option<&Torques>,
+    knot: f32,
+    points: &[f32],
+    from: f32,
+) -> bool {
+    match torque {
+        None => within_limits_by(robot, cp, Unlimited, knot, points, from),
+        Some(torque) => within_limits_by(robot, cp, torque, knot, points, from),
+    }
+}
+
+/// [`within_limits`], compiled for one kind of torque limits.
+fn within_limits_by<T: TorqueLimits>(
+    robot: &Robot,
+    cp: &[f32],
+    torque: T,
     knot: f32,
     points: &[f32],
     from: f32,
@@ -748,6 +788,7 @@ pub(crate) fn within_limits(
         robot,
         cp,
         None,
+        torque,
         knot,
         points,
         CHECK_SAMPLES,
@@ -766,16 +807,18 @@ pub(crate) fn within_limits(
 /// on x that limit needs there. The limits are `target` of the robot's; with `eased`, the path
 /// position of a given start and how many of velocity, acceleration and jerk it eases, those ease
 /// from the full limits there to `target` over `START_RAMP` path spans, and a hand's caps with
-/// them.
+/// them. With `torque`, each joint's torque keeps its limit, which a motion stretched by `k` in
+/// time needs `1/k²` of beyond gravity's, eased with acceleration.
 /// Once the stretch passes `beaten`, it returns what it has found.
 #[expect(
     clippy::too_many_arguments,
     reason = "private, with four callers that each set the sampling apart"
 )]
-fn assess(
+fn assess<T: TorqueLimits>(
     robot: &Robot,
     cp: &[f32],
     hand: Option<&HandRates>,
+    torque: T,
     knot: f32,
     points: &[f32],
     samples: usize,
@@ -886,6 +929,21 @@ fn assess(
                     factor = factor.min(ratio.powf(-2.0 / (order + 1) as f32));
                 }
             }
+            if T::KEPT {
+                let (sd, sdd) = (map(weights[1]) / knot, map(weights[2]) / (knot * knot));
+                let relief = if eased_orders > 1 { relief } else { 1.0 };
+                let ratio = torque.share(s, sd, sdd, target * relief, floor[1].min(1.0) * SHY);
+                if ratio > floor[1] {
+                    let root = ratio.sqrt();
+                    if root > k {
+                        k = root;
+                        floor = floors(k);
+                    }
+                }
+                if ratio > 1.0 {
+                    factor = factor.min(1.0 / ratio);
+                }
+            }
             if factor < 1.0 {
                 overshoots.push((s, factor * 0.98));
             }
@@ -895,6 +953,298 @@ fn assess(
         }
     }
     (k, overshoots)
+}
+
+/// What a timing keeps of the joints' torques: nothing ([`Unlimited`]), or their limits
+/// ([`Torques`]). Timing is generic over it, so one without torque limits is compiled without
+/// their checks.
+// One copy, measured: a torque pass after `assess` times stops 30% slower (M4 Pro), as it no longer
+// drops a candidate once torques beat it; an `Option` in `assess` slows timing off 1.5-3% (Ryzen).
+trait TorqueLimits: Copy {
+    /// Whether it keeps any.
+    const KEPT: bool;
+
+    /// Adds each stage's torque limits to its bounds ([`Torques::lines`]).
+    fn restrict(self, stages: &mut [Bounds]);
+
+    /// The share of the room past gravity's torque the motion at `s` (ṡ = `sd`, s̈ = `sdd`)
+    /// takes of the limits scaled by `scale` ([`Torques::ratio`]), or 0 where it can take no more
+    /// than `under`.
+    fn share(self, s: f32, sd: f32, sdd: f32, scale: f32, under: f32) -> f32;
+}
+
+/// No torque limits.
+#[derive(Clone, Copy)]
+struct Unlimited;
+
+impl TorqueLimits for Unlimited {
+    const KEPT: bool = false;
+
+    #[inline(always)]
+    fn restrict(self, _: &mut [Bounds]) {}
+
+    #[inline(always)]
+    fn share(self, _: f32, _: f32, _: f32, _: f32, _: f32) -> f32 {
+        0.0
+    }
+}
+
+impl TorqueLimits for &Torques {
+    const KEPT: bool = true;
+
+    fn restrict(self, stages: &mut [Bounds]) {
+        for (i, b) in stages.iter_mut().enumerate() {
+            let (lower, upper) = (b.lower.len(), b.upper.len());
+            let floor = self.lines(i, b);
+            // The stage's own lines were narrowed as it was built: what is left are the pairs a
+            // torque line is in.
+            let own = b.own.and_then(|(least, most)| {
+                let mut own = (least.max(floor), most);
+                let ordered = b.lower[lower..]
+                    .iter()
+                    .all(|&l| b.upper.iter().all(|&u| narrow(l, u, &mut own)))
+                    && b.lower[..lower]
+                        .iter()
+                        .all(|&l| b.upper[upper..].iter().all(|&u| narrow(l, u, &mut own)));
+                ordered.then_some(own)
+            });
+            b.own = own;
+        }
+    }
+
+    fn share(self, s: f32, sd: f32, sdd: f32, scale: f32, under: f32) -> f32 {
+        match self.clear(s, sd, sdd, scale, under) {
+            true => 0.0,
+            false => self.ratio(s, sd, sdd, scale),
+        }
+    }
+}
+
+/// The torque each joint needs along a path as `τ = A s̈ + B ṡ² + G`, from the robot's inverse
+/// dynamics at every stage ([`Dynamics::coefficients`]), and the joints' torque limits. Between
+/// stages the coefficients are interpolated by the cubic through the four stages of the span
+/// nearest the point: they are smooth within a path span, and bend where the path's third
+/// derivative jumps, at its knots, which are stages.
+pub(crate) struct Torques {
+    /// Per stage: `A`, `B` and `G` of every joint, `[stages + 1, 3, n]`.
+    table: Vec<f32>,
+    lower: Vec<f32>,
+    upper: Vec<f32>,
+    n: usize,
+    spans: usize,
+    /// Per span, bounds `[α, β]` on what any motion there takes of the room its limits leave:
+    /// `ratio(s, ṡ, s̈, scale) <= (α |s̈| + β ṡ²) / scale` anywhere along the span, so most
+    /// samples are ruled out without interpolating.
+    bounds: Vec<[f32; 2]>,
+}
+
+/// How far a cubic through four evenly spaced values may stray past the largest of them, between
+/// the first and the last: its Lebesgue constant.
+const LEBESGUE: f32 = 1.632;
+
+impl Torques {
+    /// The torques along `cp` carrying `carried`; `None` where the robot keeps no torque limits.
+    pub(crate) fn new(robot: &Robot, cp: &[f32], carried: Option<&Carried>) -> Option<Self> {
+        let dynamics = Dynamics::new(robot, carried)?;
+        let n = robot.dof();
+        let spans = cp.len() / n - 3;
+        let stages = spans * STAGES_PER_SPAN;
+        let mut ws = dynamics.workspace(robot);
+        let mut table = vec![0.0f32; (stages + 1) * 3 * n];
+        let (mut q, mut first, mut second) = (vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]);
+        for (i, row) in table.chunks_exact_mut(3 * n).enumerate() {
+            let s = i as f64 / STAGES_PER_SPAN as f64;
+            let span = (s as usize).min(spans - 1);
+            let u = (s - span as f64) as f32;
+            spline::blend(cp, n, span, spline::basis(u), &mut q);
+            spline::blend(cp, n, span, spline::basis_d1(u), &mut first);
+            spline::blend(cp, n, span, spline::basis_d2(u), &mut second);
+            dynamics.coefficients(robot, &q, &first, &second, &mut ws, row);
+        }
+        let limits = robot.torque_limits();
+        let (lower, upper): (Vec<f32>, Vec<f32>) = limits.iter().map(|l| (l[0], l[1])).unzip();
+        let bounds = (0..spans)
+            .map(|span| {
+                let rows =
+                    &table[span * STAGES_PER_SPAN * 3 * n..][..(STAGES_PER_SPAN + 1) * 3 * n];
+                let mut bound = [0.0f32; 2];
+                for j in 0..n {
+                    let column = |k: usize| rows.chunks_exact(3 * n).map(move |row| row[k * n + j]);
+                    let largest = |k: usize| column(k).fold(0.0f32, |m, v| m.max(v.abs()));
+                    let (least, most) = column(2)
+                        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), g| {
+                            (lo.min(g), hi.max(g))
+                        });
+                    // Gravity's torque between stages, as far as interpolation can carry it.
+                    let stray = (LEBESGUE - 1.0) * (most - least);
+                    let room = (upper[j] - most - stray).min(least - stray - lower[j]);
+                    for (b, k) in bound.iter_mut().zip([0, 1]) {
+                        let share = match room > 0.0 {
+                            true => LEBESGUE * largest(k) / room,
+                            false => f32::INFINITY,
+                        };
+                        *b = b.max(share);
+                    }
+                }
+                bound
+            })
+            .collect();
+        Some(Self {
+            table,
+            lower,
+            upper,
+            n,
+            spans,
+            bounds,
+        })
+    }
+
+    /// Whether no joint's torque at `s` (ṡ = `sd`, s̈ = `sdd`) can take more than `under` of
+    /// the room its limits (scaled by `scale`) leave: then [`Torques::ratio`] is below it.
+    fn clear(&self, s: f32, sd: f32, sdd: f32, scale: f32, under: f32) -> bool {
+        let span = (s.max(0.0) as usize).min(self.spans - 1);
+        let [alpha, beta] = self.bounds[span];
+        alpha * sdd.abs() + beta * sd * sd <= under * scale
+    }
+
+    /// [`Torques::new`], refused with an `Error::Unsafe` where gravity alone needs more torque than
+    /// a joint has at a stage ([`Torques::hold_against_gravity`]). Kept out of line: a timing
+    /// without torque limits only asks.
+    #[inline(never)]
+    pub(crate) fn held(
+        robot: &Robot,
+        cp: &[f32],
+        carried: Option<&Carried>,
+    ) -> error::Result<Option<Self>> {
+        let torques = Self::new(robot, cp, carried);
+        if let Some(torques) = &torques {
+            torques.hold_against_gravity(robot)?;
+        }
+        Ok(torques)
+    }
+
+    /// An `Error::Unsafe` where gravity alone needs more torque than a joint has at a stage: no
+    /// timing holds the path there, and no stop could.
+    fn hold_against_gravity(&self, robot: &Robot) -> error::Result<()> {
+        let n = self.n;
+        for (i, row) in self.table.chunks_exact(3 * n).enumerate() {
+            for j in 0..n {
+                let g = row[2 * n + j];
+                if !(g >= self.lower[j] && g <= self.upper[j]) {
+                    let slides = robot.links.iter().any(
+                        |link| matches!(link.joint, JointKind::Prismatic { dof, .. } if dof == j),
+                    );
+                    return Err(Error::Unsafe(format!(
+                        "joint '{}' needs {g} {} against gravity {} spans along the path, past \
+                         its limits [{}, {}]: no timing holds it there",
+                        robot.joint_names()[j],
+                        if slides { "N" } else { "N m" },
+                        i as f32 / STAGES_PER_SPAN as f32,
+                        self.lower[j],
+                        self.upper[j]
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds stage `i`'s torque limits to its bounds: per joint, `lower - G <= A u + B x <= upper -
+    /// G`, two lines where `A` is not zero, else bounds on x. Returns the least x they allow (they
+    /// may need speed where gravity pulls past a limit that motion relieves).
+    fn lines(&self, i: usize, b: &mut Bounds) -> f64 {
+        let n = self.n;
+        let row = &self.table[i * 3 * n..(i + 1) * 3 * n];
+        let mut floor = f64::NEG_INFINITY;
+        for j in 0..n {
+            let (a, d, g) = (
+                f64::from(row[j]),
+                f64::from(row[n + j]),
+                f64::from(row[2 * n + j]),
+            );
+            let (lo, hi) = (f64::from(self.lower[j]) - g, f64::from(self.upper[j]) - g);
+            if a.abs() > 1e-9 {
+                let line = |bound: f64| (-d / a, bound / a);
+                let (below, above) = if a > 0.0 { (lo, hi) } else { (hi, lo) };
+                if below.is_finite() {
+                    b.lower.push(line(below));
+                }
+                if above.is_finite() {
+                    b.upper.push(line(above));
+                }
+            } else if d.abs() > 1e-9 {
+                let (cap, least) = if d > 0.0 {
+                    (hi / d, lo / d)
+                } else {
+                    (lo / d, hi / d)
+                };
+                b.cap = b.cap.min(cap);
+                floor = floor.max(least);
+            }
+        }
+        floor
+    }
+
+    /// The first of the four stages interpolated at `s` and their weights.
+    fn near(&self, s: f32) -> (usize, [f32; 4]) {
+        let span = (s.max(0.0) as usize).min(self.spans - 1);
+        let t = ((s - span as f32) * STAGES_PER_SPAN as f32).clamp(0.0, STAGES_PER_SPAN as f32);
+        let base = (t as usize).saturating_sub(1).min(STAGES_PER_SPAN - 3);
+        let x = t - base as f32;
+        let weights = [
+            -(x - 1.0) * (x - 2.0) * (x - 3.0) / 6.0,
+            x * (x - 2.0) * (x - 3.0) / 2.0,
+            -x * (x - 1.0) * (x - 3.0) / 2.0,
+            x * (x - 1.0) * (x - 2.0) / 6.0,
+        ];
+        (span * STAGES_PER_SPAN + base, weights)
+    }
+
+    /// The largest share, over the joints, of what a joint's limit leaves beyond gravity's torque
+    /// (scaled by `scale`) that the motion at `s` (ṡ = `sd`, s̈ = `sdd`) takes: 1 at a limit. A motion that scales by `1/k` in time takes `1/k²` of it.
+    fn ratio(&self, s: f32, sd: f32, sdd: f32, scale: f32) -> f32 {
+        let n = self.n;
+        let (first, w) = self.near(s);
+        let rows = &self.table[first * 3 * n..(first + 4) * 3 * n];
+        let x = sd * sd;
+        let mut most = 0.0f32;
+        for j in 0..n {
+            let at = |k: usize| {
+                let v = |m: usize| rows[m * 3 * n + k * n + j];
+                w[0] * v(0) + w[1] * v(1) + w[2] * v(2) + w[3] * v(3)
+            };
+            let (a, b, g) = (at(0), at(1), at(2));
+            let motion = a * sdd + b * x;
+            if motion == 0.0 {
+                continue;
+            }
+            let room = scale
+                * if motion > 0.0 {
+                    self.upper[j] - g
+                } else {
+                    g - self.lower[j]
+                };
+            most = most.max(if room > 0.0 {
+                motion.abs() / room
+            } else {
+                f32::INFINITY
+            });
+        }
+        most
+    }
+
+    /// The smallest knot interval at which uniform timing (ṡ = 1/h, s̈ = 0) keeps the torques,
+    /// sampled as densely as time maps are checked.
+    pub(crate) fn uniform_knot(&self) -> f32 {
+        let mut most = 0.0f32;
+        for k in 0..=self.spans * CHECK_SAMPLES {
+            let s = k as f32 / CHECK_SAMPLES as f32;
+            if !self.clear(s, 1.0, 0.0, 1.0, most) {
+                most = most.max(self.ratio(s, 1.0, 0.0, 1.0));
+            }
+        }
+        most.sqrt() * STRETCH_MARGIN
+    }
 }
 
 #[cfg(test)]

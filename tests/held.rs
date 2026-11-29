@@ -28,6 +28,7 @@ fn cube(inset: f32) -> Held {
         hand: 0,
         object: Obstacle::cuboid(Vec3::ZERO, Vec3::splat(0.05)),
         grasp: Pose::new(Vec3::new(0.0, 0.0, -inset), Quat::IDENTITY),
+        payload: None,
     }
 }
 
@@ -42,6 +43,7 @@ fn bar() -> Held {
         hand: 0,
         object: Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.02, 0.02, 0.12)),
         grasp: Pose::new(Vec3::ZERO, Quat::from_rotation_y(FRAC_PI_2)),
+        payload: None,
     }
 }
 
@@ -500,6 +502,7 @@ fn a_hold_checks_the_fingers_where_they_closed() {
         hand: 0,
         object: Obstacle::sphere(Vec3::ZERO, 0.004),
         grasp: Pose::IDENTITY,
+        payload: None,
     };
     let held_closed = Held {
         locked: closed,
@@ -583,6 +586,7 @@ fn a_held_plate_passes_a_neighbor_a_few_millimeters_away_with_finer_spheres() {
             shapes: vec![cylinder.clone()],
             touch_links: vec![],
             spheres: coarse,
+            inertial: None,
         })
         .unwrap();
     let past_side = |s: &[f32; 4]| Vec3::new(s[0], s[1], 0.0).length() + s[3] - radius;
@@ -608,6 +612,7 @@ fn a_held_plate_passes_a_neighbor_a_few_millimeters_away_with_finer_spheres() {
         grasp: Pose::new(hand.position - at, hand.rotation),
         locked: Default::default(),
         spheres,
+        payload: None,
     };
     // Within the 5 mm the default asks for, which leave room for where IK puts the hand (to 1 mm
     // and 0.01 rad).

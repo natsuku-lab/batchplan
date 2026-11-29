@@ -367,6 +367,7 @@ fn a_long_turn_the_nearest_configuration_cannot_make_is_made_by_another() {
         grasp: from_above(1.0),
         locked: Default::default(),
         spheres: Default::default(),
+        payload: None,
     };
     let without = World {
         touch: vec![Touch::held(TABLE, 0)],

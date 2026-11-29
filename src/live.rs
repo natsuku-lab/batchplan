@@ -24,6 +24,7 @@ use glam::Vec3;
 use crate::constraint::{self, HandConstraint};
 use crate::cpu::Reach;
 use crate::device::{CollisionWeights, Contact, Device, Worlds};
+use crate::dynamics::Carried;
 use crate::error::{Result, ensure_input};
 use crate::held::{self, Held};
 use crate::robot::Robot;
@@ -211,6 +212,8 @@ pub struct Follower {
     /// (`Device::instance`): that of the last tick that checked the rest of the motion.
     holder: Option<(u64, Arc<Device>)>,
     o: FollowerOptions,
+    /// What it holds as mass, where the robot keeps torque limits.
+    carried: Option<Carried>,
 }
 
 /// Where a follower with a [`Detour`] is: on the trajectory it was given, on a detour toward
@@ -333,6 +336,10 @@ impl Follower {
             leg: Leg::Joined,
             left: None,
             holder: None,
+            carried: match &o.holding {
+                Some(held) => held.carried(robot)?,
+                None => None,
+            },
             o,
         })
     }
@@ -503,7 +510,13 @@ impl Follower {
             };
             let planned = crate::plan(device, worlds, &[problem], &options)?;
             if let Some(path) = planned.best(0)
-                && let Ok(next) = Trajectory::moving(&self.robot, path, &motion)
+                && let Ok(next) = Trajectory::moving_by(
+                    &self.robot,
+                    path,
+                    &motion,
+                    /* thorough */ true,
+                    self.carried.as_ref(),
+                )
             {
                 let at = self.began + start;
                 self.next = Some((next.clone(), at));
@@ -518,7 +531,10 @@ impl Follower {
         }
         // No way around in time, or none wanted: stop on the path. A path that ends sooner than any
         // stop would runs to its end, the quickest way to rest.
-        let Ok(stop) = self.trajectory.stop(&self.robot, t) else {
+        let Ok(stop) = self
+            .trajectory
+            .stop_carrying(&self.robot, t, self.carried.as_ref())
+        else {
             return Ok(Tick {
                 state,
                 status: hit.collides(),
@@ -605,10 +621,17 @@ impl Follower {
             };
             let result = crate::plan(device, worlds, &[problem], &options)?;
             result.best(0).and_then(|path| {
+                let carried = self.carried.as_ref();
                 let timed = if moving {
-                    Trajectory::moving(&self.robot, path, &motion)
+                    Trajectory::moving_by(
+                        &self.robot,
+                        path,
+                        &motion,
+                        /* thorough */ true,
+                        carried,
+                    )
                 } else {
-                    Trajectory::try_new(&self.robot, path, 1.0)
+                    Trajectory::capped(&self.robot, path, 1.0, &[], carried)
                 };
                 timed.ok()
             })
@@ -633,7 +656,7 @@ impl Follower {
             self.left.get_or_insert(t);
         }
         let still: Vec<f32> = position.iter().copied().cycle().take(7 * n).collect();
-        self.trajectory = Trajectory::try_new(&self.robot, &still, 1.0)?;
+        self.trajectory = Trajectory::capped(&self.robot, &still, 1.0, &[], self.carried.as_ref())?;
         self.stopping = true;
         state.position = position;
         Ok(Tick {

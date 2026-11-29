@@ -1622,6 +1622,7 @@ fn rests_found_on_what_a_camera_sees_are_set_down_by_place() {
             Vec3::Z * 0.005,
             Quat::from_mat3(&Mat3::from_cols(Vec3::Y, Vec3::X, Vec3::NEG_Z)),
         ),
+        payload: None,
     };
     let world = World::new(scene.to_vec());
     let worlds = device.upload(&[world]).unwrap();

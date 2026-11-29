@@ -404,6 +404,69 @@ cargo run --release --example timing
 cargo run --release --config 'profile.release.package.batchplan.codegen-units=16' --example timing
 ```
 
+## Timing with torque limits
+
+`RobotOptions::torque` is opt-in. Off, `examples/timing.rs` (the fastest of five passes per kind,
+on one thread) against `bc3639f`, in alternating rounds, the best of the rounds, per trajectory:
+
+| | Ryzen, `bc3639f` | Ryzen, now | M4 Pro, `bc3639f` | M4 Pro, now |
+|---|---:|---:|---:|---:|
+| Planned from rest (438) | 234.3 µs | 235.9 µs | 172.1 µs | 174.3 µs |
+| The hand's straight moves (121) | 178.6 µs | 179.5 µs | 124.6 µs | 124.8 µs |
+| Replanned while moving (61) | 346.2 µs | 347.5 µs | 255.2 µs | 256.7 µs |
+| Stopped a quarter of the way (438) | 742.8 µs | 740.9 µs | 560.4 µs | 559.8 µs |
+
+Three rounds each, at a load of 1.0 on the Ryzen and 7.9 on the M4 Pro, batchplan built as one
+codegen unit. Built in sixteen, five rounds on the Ryzen at a load of 1.6 to 1.9 gave 241.7,
+183.9, 356.6 and 752.3 µs against 243.6, 184.5, 358.0 and 752.9 µs, and three on the M4 Pro at 7.0
+to 7.4 gave 180.0, 131.0, 268.4 and 551.3 µs against 177.5, 128.8, 263.1 and 547.4 µs. Timing
+without torque limits is generic over them (`topp::Unlimited`), and the copy it runs is the size
+of `bc3639f`'s to the byte in the sixteen-unit builds (`assess`, `timed_map`, the stage bounds),
+16 bytes longer in `timed_map` in the one-unit build: what moves the Ryzen's one-unit timings by
+under 1% is where the code sits. Every trajectory is the same to the bit (a digest over the time
+maps of 212 plans, their stops, caps near their ends and 48 replans, on both machines and builds).
+
+On, the same examples with `--torque`, and `--payload 3` carrying a 3 kg block 6 cm out from the
+palm (the Panda's rating), three rounds, the best, at a load of 5.7 to 10.5 on the Ryzen and 6.3 to
+8.1 on the M4 Pro:
+
+| | Ryzen, off | `--torque` | `--payload 3` | M4 Pro, off | `--torque` | `--payload 3` |
+|---|---:|---:|---:|---:|---:|---:|
+| Planned from rest (438) | 236 µs | 452 µs | 526 µs | 174 µs | 346 µs | 403 µs |
+| The hand's straight moves (121) | 180 µs | 425 µs | 429 µs | 125 µs | 323 µs | 325 µs |
+| Replanned while moving (61) | 348 µs | 593 µs | 830 µs | 255 µs | 453 µs | 646 µs |
+| Stopped a quarter of the way (438) | 741 µs | 933 µs | 1,147 µs | 558 µs | 715 µs | 899 µs |
+
+The time goes to the inverse dynamics at every stage, the table of `A`, `B` and `G` (one
+kinematics pass and one sweep per stage: 0.45 µs on the Ryzen and 0.37 µs on the M4 Pro for the
+Panda's 7 joints, 0.80 and 0.63 µs for two Pandas' 14, on a path of 21 spans, a probe that is not
+among the examples), and to the checks of the smoothed map, which bounds per span rule out away from
+the limits. Under the URDF's limits (no acceleration or jerk given: 5 rad/s² and 50 rad/s³) the arm
+alone never reaches its torques, and the durations are those without the option. Carrying 3 kg,
+motions from rest take 2.1950 s on average against 2.1730 s, replans from a moving start 3.5668 s
+against 3.5443 s with 4 of 61 refused (no timing from that start keeps the torques), and 432 of the
+438 stops are found.
+
+On 110 random Panda motions, under the URDF's limits and under Franka's (accelerations of 7.5 to
+20 rad/s², jerks of 3,750 to 10,000 rad/s³), the mean duration and which limit each timed
+trajectory comes nearest, sampled at 1 kHz (a probe that is not among the examples):
+
+| | Mean duration | Velocity | Acceleration | Jerk | Torque | Refused |
+|---|---:|---:|---:|---:|---:|---:|
+| URDF limits, alone | 2.1658 s | 60 | 36 | 14 | 0 | 0 |
+| URDF limits, 3 kg | 2.1687 s | 55 | 27 | 13 | 15 | 0 |
+| Franka's limits, alone | 1.7201 s | 57 | 53 | 0 | 0 | 0 |
+| Franka's limits, 3 kg | 1.7643 s | 34 | 26 | 0 | 50 | 0 |
+| Franka's limits, 5 kg | 1.9029 s | 2 | 3 | 0 | 12 | 93 |
+
+Timed without torque limits, the 3 kg motions under Franka's limits take 1.7201 s and break them;
+at 5 kg, gravity alone needs more than a joint has along 93 of the 110 paths, which are refused.
+
+```bash
+cargo run --release --example timing -- --torque
+cargo run --release --example timing -- --payload 3
+```
+
 ## Tracking on the SO-101's servos
 
 `examples/so101_tracking.rs` times random motions of the SO-101 in free space under several limits, and `scripts/so101_tracking.py` plays them in MuJoCo through the model of its Feetech STS3215 (7.4 V) servos that [BAM](https://github.com/Rhoban/bam) identified from recorded trajectories (model m6: the firmware's rate-limited P controller, PWM and supply limits, load-dependent friction). It measures the largest gap between the arm and the trajectory while it runs, the median over the motions, any joint. Each motion starts settled under gravity, and every 2 ms step sends that step's target. The stock arm powers these servos from 5 V; BAM identified them at 7.4 V. Gain 16 is what LeRobot sets; 32 is the firmware's default.

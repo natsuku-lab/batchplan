@@ -1302,6 +1302,7 @@ fn rod() -> Held {
         grasp: Pose::new(Vec3::new(0.0, 0.0, -0.12), Quat::IDENTITY),
         locked: Default::default(),
         spheres: Default::default(),
+        payload: None,
     }
 }
 
@@ -1564,6 +1565,7 @@ fn a_follower_holding_an_object_checks_the_robot_of_each_ticks_device() {
             shapes: vec![Obstacle::cuboid(beside, Vec3::splat(0.015))],
             touch_links: vec![],
             spheres: SphereOptions::default(),
+            inertial: None,
         };
         let with_camera = robot.attach(&camera).unwrap();
         let filming = device.with_robot(&with_camera).unwrap();

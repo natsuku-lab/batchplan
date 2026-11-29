@@ -60,6 +60,7 @@ fn main() -> Result<()> {
                     tolerance,
                     ..Default::default()
                 },
+                payload: None,
             };
             let start = Instant::now();
             let holding = robot.attach(&held.attachment(&robot)?)?;

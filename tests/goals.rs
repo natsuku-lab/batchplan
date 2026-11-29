@@ -255,6 +255,7 @@ fn pose_goals_keep_what_the_hand_holds() {
         hand: 0,
         object: Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.02, 0.3, 0.02)),
         grasp: Pose::IDENTITY,
+        payload: None,
     };
     let rotation = Quat::from_xyzw(0.1089, -0.5573, -0.5139, 0.6430).normalize();
     let target = Pose::new(Vec3::new(0.1056, -0.1596, 0.4082), rotation);

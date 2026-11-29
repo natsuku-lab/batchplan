@@ -823,8 +823,10 @@ fn runs_from_start(robot: &Robot, problem: &PlanProblem, path: &[f32], thorough:
         velocity: m.velocity.clone(),
         acceleration: m.acceleration.clone(),
     };
-    Trajectory::moving_by(robot, path, m, thorough)
-        .is_ok_and(|t| t.check_from(robot, &start).is_ok())
+    // A robot holding an object has it as a link, with its mass. The timing keeps the torques, so
+    // the check leaves them out.
+    Trajectory::moving_by(robot, path, m, thorough, None)
+        .is_ok_and(|t| t.check_start(robot, &start).is_ok())
 }
 
 /// Iterations RRT-Connect gets to find a path keeping the clearance before it searches without.

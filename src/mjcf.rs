@@ -3,7 +3,10 @@
 //! `childclass`, the compiler's angle units, mesh directory and Euler sequence, every orientation
 //! form, bodies with several joints, free (`freejoint` or `type="free"`) and ball joints,
 //! `fromto`, `<equality><joint>` as mimic joints, named `<site>`s as frames a hand's frame may be
-//! named by, and `<contact><exclude>` as pairs of links that never collide.
+//! named by, and `<contact><exclude>` as pairs of links that never collide. For torque limits: each
+//! body's `<inertial>` (or, as MuJoCo's `inertiafromgeom` says, the mass of its geoms), joint
+//! `armature` and `actuatorfrcrange`, and each joint actuator's `gear` times its `forcerange` (a
+//! motor's `ctrlrange` where it has none).
 //!
 //! Body subtrees that contain a joint are the robot; bodies with no joint anywhere below them, and
 //! geoms placed directly in the world body, are the scene. Named top-level bodies that move as one
@@ -20,9 +23,10 @@ use glam::{Mat3, Quat, Vec3};
 use roxmltree::{Document, Node};
 
 use crate::description::{
-    BodyDesc, Curve, FrameDesc, Geometry, JointDesc, JointType, LinkDesc, LoopClosure, Mimic,
-    Model, RobotDescription, Shape,
+    BodyDesc, Curve, FrameDesc, Geometry, JointDesc, JointType, LinkDesc, LinkMass, LoopClosure,
+    Mimic, Model, RobotDescription, Shape, Solid, UNLIMITED,
 };
+use crate::dynamics::Inertial;
 use crate::robot::Transform;
 
 /// The world body's link name.
@@ -86,6 +90,15 @@ struct Compiler {
     meshdir: PathBuf,
     /// Whether free bodies without children have their frames moved to their inertial frames.
     alignfree: bool,
+    /// When a body's mass comes from its geoms (`inertiafromgeom`): `None` for "auto", where it
+    /// has no `<inertial>`.
+    inertia_from_geoms: Option<bool>,
+    /// Least mass of every body (`boundmass`).
+    bound_mass: f32,
+    /// A compiler setting that changes every body's mass in a way not translated here, by name.
+    rescaled: Option<&'static str>,
+    /// The geom groups whose geoms weigh (`inertiagrouprange`).
+    weighed: [i64; 2],
 }
 
 /// Attribute defaults per class and element tag; "main" is the root class.
@@ -265,6 +278,10 @@ pub(crate) fn load(path: &Path) -> Result<Model> {
         eulerseq: "xyz".chars().collect(),
         meshdir: dir.to_path_buf(),
         alignfree: false,
+        inertia_from_geoms: None,
+        bound_mass: 0.0,
+        rescaled: None,
+        weighed: [0, 5],
     };
     for c in model.children("compiler") {
         if let Some(angle) = c.attr("angle") {
@@ -284,9 +301,33 @@ pub(crate) fn load(path: &Path) -> Result<Model> {
         if let Some(align) = c.attr("alignfree") {
             compiler.alignfree = boolean("alignfree", align)?;
         }
+        let a = Attrs(c.attrs.clone());
+        compiler.inertia_from_geoms = match a.get("inertiafromgeom") {
+            None | Some("auto") => compiler.inertia_from_geoms,
+            Some(v) => Some(boolean("inertiafromgeom", v)?),
+        };
+        let scalar = |name: &str| -> Result<Option<f32>> {
+            Ok(a.floats(name)?.and_then(|v| v.first().copied()))
+        };
+        compiler.bound_mass = scalar("boundmass")?.unwrap_or(compiler.bound_mass);
+        if let Some(range) = a.floats("inertiagrouprange")? {
+            ensure!(range.len() == 2, "inertiagrouprange needs 2 numbers");
+            compiler.weighed = [range[0] as i64, range[1] as i64];
+        }
+        if scalar("boundinertia")?.is_some_and(|m| m > 0.0) {
+            compiler.rescaled = Some("boundinertia");
+        }
+        if scalar("settotalmass")?.is_some_and(|m| m > 0.0) {
+            compiler.rescaled = Some("settotalmass");
+        }
+        if a.get("balanceinertia") == Some("true") {
+            compiler.rescaled = Some("balanceinertia");
+        }
     }
     let defaults = Defaults::collect(&model)?;
     let mut meshes = HashMap::new();
+    // Meshes whose mass MuJoCo takes otherwise than from their convex hull, and how.
+    let mut solids: HashMap<String, String> = HashMap::new();
     for asset in model.children("asset") {
         for m in asset.children("mesh") {
             let a = Attrs(defaults.resolve(m, "main")?);
@@ -299,6 +340,9 @@ pub(crate) fn load(path: &Path) -> Result<Model> {
                     .map_or_else(|| file.to_string(), |s| s.to_string_lossy().into_owned())
             });
             let scale = a.vec3("scale")?.unwrap_or(Vec3::ONE);
+            if let Some(mode) = a.get("inertia") {
+                solids.insert(name.clone(), mode.to_string());
+            }
             meshes.insert(name, (compiler.meshdir.join(file), scale));
         }
     }
@@ -306,6 +350,7 @@ pub(crate) fn load(path: &Path) -> Result<Model> {
         compiler: &compiler,
         defaults: &defaults,
         meshes: &meshes,
+        solids: &solids,
         links: vec![LinkDesc {
             name: WORLD.into(),
             ..Default::default()
@@ -383,6 +428,47 @@ pub(crate) fn load(path: &Path) -> Result<Model> {
     for j in &mut out.joints {
         j.actuated = !any_actuator || driven.contains(&j.name.as_str());
     }
+    // What the actuators on each joint give together, where every one of them is limited:
+    // `gear` times its force range, or a motor's control range, which its force follows.
+    let mut forces: HashMap<String, [f32; 2]> = HashMap::new();
+    for actuators in model.children("actuator") {
+        for act in &actuators.children {
+            let Some(joint) = act.attr("joint") else {
+                continue;
+            };
+            let a = Attrs(defaults.resolve_actuator(act)?);
+            let gear = a
+                .floats("gear")?
+                .and_then(|g| g.first().copied())
+                .unwrap_or(1.0);
+            let range = |name: &str, limited: &str| -> Result<Option<[f32; 2]>> {
+                let range = a.floats(name)?;
+                let on = match a.get(limited).unwrap_or("auto") {
+                    "auto" => range.is_some(),
+                    v => boolean(limited, v)?,
+                };
+                Ok(range
+                    .filter(|r| on && r.len() == 2 && r[0] <= r[1])
+                    .map(|r| [r[0], r[1]]))
+            };
+            let force = match range("forcerange", "forcelimited")? {
+                Some(r) => Some(r),
+                None if act.tag == "motor" => range("ctrlrange", "ctrllimited")?,
+                None => None,
+            };
+            let geared = force.map_or(UNLIMITED, |[lo, hi]| {
+                let (a, b) = (gear * lo, gear * hi);
+                [a.min(b), a.max(b)]
+            });
+            let total = forces.entry(joint.to_string()).or_insert([0.0, 0.0]);
+            *total = [total[0] + geared[0], total[1] + geared[1]];
+        }
+    }
+    for j in &mut out.joints {
+        if let Some(&[lo, hi]) = forces.get(&j.name) {
+            j.torque = [j.torque[0].max(lo), j.torque[1].min(hi)];
+        }
+    }
     // Pairs of bodies MuJoCo excludes from contact.
     let mut ignore = vec![];
     for contact in model.children("contact") {
@@ -420,6 +506,8 @@ struct Builder<'model> {
     compiler: &'model Compiler,
     defaults: &'model Defaults,
     meshes: &'model HashMap<String, (PathBuf, Vec3)>,
+    /// Meshes whose mass MuJoCo takes otherwise than from their convex hull, and how.
+    solids: &'model HashMap<String, String>,
     links: Vec<LinkDesc>,
     joints: Vec<JointDesc>,
     scene: Vec<Shape>,
@@ -501,6 +589,15 @@ impl Builder<'_> {
                     .unwrap_or(0.0))
             };
             let spring_ref = scalar("springref")?;
+            let force_range = ja.floats("actuatorfrcrange")?;
+            let force_limited = match ja.get("actuatorfrclimited").unwrap_or("auto") {
+                "auto" => force_range.is_some(),
+                v => boolean("actuatorfrclimited", v)?,
+            };
+            let torque = match force_range {
+                Some(r) if force_limited && r.len() == 2 && r[0] <= r[1] => [r[0], r[1]],
+                _ => UNLIMITED,
+            };
             self.links.push(LinkDesc {
                 name: child.clone(),
                 ..Default::default()
@@ -529,6 +626,8 @@ impl Builder<'_> {
                 } else {
                     self.compiler.angle(spring_ref)
                 },
+                torque,
+                armature: scalar("armature")?,
             });
             (link, origin, anchor) = (child, Transform::IDENTITY, pos);
         }
@@ -544,6 +643,14 @@ impl Builder<'_> {
                 origin.mul(&translation(-anchor)),
             ));
         }
+        let mass = self.mass(body, &class)?;
+        let desc = self
+            .links
+            .iter_mut()
+            .rev()
+            .find(|l| l.name == name)
+            .expect("added above");
+        desc.mass = mass;
         for g in body.children("geom") {
             if let Some((true, shape)) = self.geom(g, &class)? {
                 let desc = self
@@ -574,6 +681,113 @@ impl Builder<'_> {
             self.body(child, &name, Transform::IDENTITY, &class)?;
         }
         Ok(())
+    }
+
+    /// A body's mass in its frame: its `<inertial>`, or where MuJoCo takes it from its geoms
+    /// (`inertiafromgeom`), those, read where masses are asked for; at least `boundmass`.
+    fn mass(&self, body: &Element, class: &str) -> Result<LinkMass> {
+        if let Some(rule) = self.compiler.rescaled {
+            return Ok(LinkMass::Unknown(format!(
+                "the compiler's {rule} changes every body's mass"
+            )));
+        }
+        let inertial = body.children("inertial").next();
+        let from_geoms = self
+            .compiler
+            .inertia_from_geoms
+            .unwrap_or_else(|| inertial.is_none());
+        let least = self.compiler.bound_mass;
+        // Without geoms that weigh, MuJoCo keeps the body's `<inertial>`.
+        if from_geoms && let Some(mass) = self.geoms_mass(body, class)? {
+            return Ok(mass);
+        }
+        let Some(i) = inertial else {
+            return Ok(if least > 0.0 {
+                LinkMass::Given(Inertial {
+                    mass: least,
+                    ..Inertial::MASSLESS
+                })
+            } else {
+                LinkMass::Massless
+            });
+        };
+        let a = Attrs(i.attrs.clone());
+        let mass = a
+            .floats("mass")?
+            .and_then(|m| m.first().copied())
+            .context("<inertial> without a mass")?;
+        let frame = self.compiler.frame(&a)?;
+        let inertia = match (a.floats("diaginertia")?, a.floats("fullinertia")?) {
+            (Some(d), None) if d.len() == 3 => {
+                let diagonal = Mat3::from_diagonal(Vec3::new(d[0], d[1], d[2]));
+                frame.rot * diagonal * frame.rot.transpose()
+            }
+            // In the body's axes: MuJoCo turns the inertial frame to its principal axes.
+            (None, Some(f)) if f.len() == 6 => Mat3::from_cols(
+                Vec3::new(f[0], f[3], f[4]),
+                Vec3::new(f[3], f[1], f[5]),
+                Vec3::new(f[4], f[5], f[2]),
+            ),
+            _ => bail!("<inertial> needs diaginertia (3 numbers) or fullinertia (6)"),
+        };
+        Ok(LinkMass::Given(Inertial {
+            mass: mass.max(least),
+            centre_of_mass: frame.trans,
+            inertia,
+        }))
+    }
+
+    /// A body's mass as MuJoCo takes it from its geoms: each a solid of its `mass` or its
+    /// `density` (1000 kg/m³ by default), of the geoms in the groups that weigh
+    /// (`inertiagrouprange`). A mesh weighs as its convex hull (`inertia="convex"`), as itself
+    /// (`"exact"`), or by MuJoCo's default (`"legacy"`), which is the mesh's own where it is
+    /// convex and overestimates it where not: unknown there, as where a geom's mass is spread
+    /// otherwise (`shellinertia`, `inertia="shell"`). `None` where no geom weighs.
+    fn geoms_mass(&self, body: &Element, class: &str) -> Result<Option<LinkMass>> {
+        let mut solids = vec![];
+        for g in body.children("geom") {
+            let a = Attrs(self.defaults.resolve(g, class)?);
+            let group = a.get("group").map_or(Ok(0), str::parse::<i64>)?;
+            if group < self.compiler.weighed[0] || group > self.compiler.weighed[1] {
+                continue;
+            }
+            if a.get("shellinertia") == Some("true") {
+                return Ok(Some(LinkMass::Unknown(
+                    "a geom with shellinertia".to_string(),
+                )));
+            }
+            let mode = a.get("mesh").map(|mesh| (mesh, self.solids.get(mesh)));
+            let (exact, convex_only) = match mode {
+                None => (false, false),
+                Some((_, None)) => (false, true),
+                Some((_, Some(m))) if m == "legacy" => (false, true),
+                Some((_, Some(m))) if m == "convex" => (false, false),
+                Some((_, Some(m))) if m == "exact" => (true, false),
+                Some((mesh, Some(m))) => {
+                    return Ok(Some(LinkMass::Unknown(format!(
+                        "mesh '{mesh}' with inertia=\"{m}\""
+                    ))));
+                }
+            };
+            let scalar = |name: &str| -> Result<Option<f32>> {
+                Ok(a.floats(name)?.and_then(|v| v.first().copied()))
+            };
+            let (mass, density) = (scalar("mass")?, scalar("density")?.unwrap_or(1000.0));
+            if let Some((_, mut shape)) = self.geom(g, class)? {
+                // The mesh itself, not the hull it collides as.
+                if exact && let Geometry::ConvexHull(mesh) = shape.geometry {
+                    shape.geometry = *mesh;
+                }
+                solids.push(Solid {
+                    shape,
+                    density,
+                    mass,
+                    convex_only,
+                });
+            }
+        }
+        let least = self.compiler.bound_mass;
+        Ok((!solids.is_empty()).then_some(LinkMass::Solids { solids, least }))
     }
 
     /// Adds the collision geometry of a jointless body subtree to the scene.
@@ -762,5 +976,48 @@ fn translation(t: Vec3) -> Transform {
     Transform {
         rot: Mat3::IDENTITY,
         trans: t,
+    }
+}
+
+/// The elements of `<actuator>` that a class's defaults share: MuJoCo keeps one actuator default
+/// per class, which each of these sets.
+const ACTUATORS: [&str; 9] = [
+    "general",
+    "motor",
+    "position",
+    "velocity",
+    "intvelocity",
+    "damper",
+    "cylinder",
+    "muscle",
+    "adhesion",
+];
+
+impl Defaults {
+    /// An actuator's attributes over its class's actuator defaults, which every kind of actuator
+    /// shares.
+    fn resolve_actuator(&self, el: &Element) -> Result<Vec<(String, String)>> {
+        let class = el.attr("class").unwrap_or("main");
+        let mut chain = vec![class.to_string()];
+        while let Some(p) = self.parent.get(chain.last().expect("starts with a class")) {
+            chain.push(p.clone());
+        }
+        ensure!(
+            class == "main" || self.parent.contains_key(class),
+            "unknown default class '{class}'"
+        );
+        let mut out: Vec<(String, String)> = vec![];
+        for c in chain.iter().rev() {
+            for tag in ACTUATORS {
+                let given = self.attrs.get(&(c.clone(), tag.to_string()));
+                for (k, v) in given.into_iter().flatten() {
+                    set(&mut out, k, v);
+                }
+            }
+        }
+        for (k, v) in &el.attrs {
+            set(&mut out, k, v);
+        }
+        Ok(out)
     }
 }

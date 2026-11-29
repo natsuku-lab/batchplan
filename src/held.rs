@@ -12,6 +12,7 @@ use glam::{Mat3, Vec3};
 
 use crate::constraint::{self, HandConstraint};
 use crate::device::{Device, Worlds};
+use crate::dynamics::{Carried, Inertial};
 use crate::error::{Result, ensure_input, input};
 use crate::robot::{self, AttachedObject, Fk, Robot};
 use crate::spheres::SphereOptions;
@@ -67,6 +68,13 @@ pub struct Held {
     /// [`TaskPlan::held`]: crate::TaskPlan::held
     /// [`TaskPlan::carried`]: crate::TaskPlan::carried
     pub carries: Vec<Obstacle>,
+    /// Its mass in its own frame, with what it carries, for a robot that keeps torque limits
+    /// ([`RobotOptions::torque`](crate::RobotOptions::torque)): every motion that holds it is
+    /// timed, stopped and checked carrying it. [`Inertial::solid`] spreads a mass through
+    /// `object`. `None`: it weighs nothing, and the arm keeps its own limits only. Hands that hold
+    /// it together ([`Held::also`]) cannot carry a mass: how its weight is shared between the arms
+    /// is not determined.
+    pub payload: Option<Inertial>,
 }
 
 impl Held {
@@ -93,7 +101,46 @@ impl Held {
                 .chain(self.touch_links.iter().cloned())
                 .collect(),
             spheres: self.spheres,
+            inertial: self.payload.map(|payload| in_frame(&payload, in_hand)),
         })
+    }
+
+    /// What `robot` carries holding it, for timing: its payload in its hand's IK link's frame;
+    /// `None` where it has none, or the robot keeps no torque limits. An `Error::Input` where
+    /// hands hold it together and it has a mass to share between them.
+    pub(crate) fn carried(&self, robot: &Robot) -> Result<Option<Carried>> {
+        let Some(payload) = self.payload.filter(|_| robot.dynamics.gravity.is_some()) else {
+            return Ok(None);
+        };
+        ensure_input!(
+            self.also.is_empty(),
+            "hands {} hold an object of {} kg together, and how its weight is shared between the \
+             arms is not determined: torque limits are kept for an object one hand holds",
+            self.hands()
+                .map(|(hand, _)| hand.to_string())
+                .collect::<Vec<_>>()
+                .join(" and "),
+            payload.mass
+        );
+        ensure_input!(
+            self.hand < robot.hands(),
+            "hand {} of {}",
+            self.hand,
+            robot.hands()
+        );
+        // A robot that has it attached carries its mass already.
+        let link = held_link(self.hand);
+        ensure_input!(
+            robot.links.iter().all(|l| l.name != link),
+            "hand {} holds an object of {} kg, and the robot has it attached already ('{link}'): \
+             its mass would count twice; time on the robot without it",
+            self.hand,
+            payload.mass
+        );
+        Ok(Some(Carried {
+            link: robot.ee_links[self.hand],
+            inertial: in_frame(&payload, self.grasp.rigid().inverse()),
+        }))
     }
 
     /// What it carries ([`Held::carries`]), in order, with the object's frame at `pose`.
@@ -326,6 +373,10 @@ impl Held {
             "{what}: the held grasp must be finite with a unit rotation, got {:?}",
             self.grasp
         );
+        if let Some(fault) = self.payload.as_ref().and_then(Inertial::fault) {
+            return Err(input!("{what}: the held object's payload has {fault}"));
+        }
+        self.carried(robot).map_err(|e| input!("{what}: {e}"))?;
         Ok(())
     }
 
@@ -373,6 +424,14 @@ pub(crate) fn check_locked(robot: &Robot, locked: &HashMap<String, f32>, what: &
         .relock(locked)
         .map(|_| ())
         .map_err(|e| input!("{what}: its locked joints: {e}"))
+}
+
+/// `inertial`, given in a frame, in the frame where that one is at `pose`.
+fn in_frame(inertial: &Inertial, pose: Pose) -> Inertial {
+    inertial.moved(&robot::Transform {
+        rot: Mat3::from_quat(pose.rotation),
+        trans: pose.position,
+    })
 }
 
 /// The name of the link an object held by `hand` is attached as.
@@ -663,6 +722,7 @@ mod tests {
                 shapes: vec![Obstacle::sphere(Vec3::new(0.0, 0.0, -1.0), 0.01)],
                 touch_links: vec![],
                 spheres: SphereOptions::default(),
+                inertial: None,
             };
             robot = robot.attach(&ball).expect("a ball attaches");
         }
@@ -699,6 +759,7 @@ mod tests {
             hand: 0,
             object: Obstacle::cylinder(Vec3::ZERO, 0.03, 0.06),
             grasp: Pose::IDENTITY,
+            payload: None,
         };
         let first = Fitted::new(&device, &robot, &[&can]).unwrap();
         let holder = holders(&device, &robot, &[&can]).unwrap().remove(0);
@@ -764,6 +825,7 @@ mod tests {
                     hand: 0,
                     object: object.clone(),
                     grasp,
+                    payload: None,
                 })
             })
             .collect();
@@ -795,6 +857,7 @@ mod tests {
                 hand: 0,
                 object: Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.02, 0.02, 0.05)),
                 grasp: Pose::new(Vec3::new(0.0, 0.0, 0.28), rotation),
+                payload: None,
             };
             let attached = robot.attach(&held.attachment(&robot).unwrap()).unwrap();
             let holding = held.holding(&robot, &own, &[]).unwrap();

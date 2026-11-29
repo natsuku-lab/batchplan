@@ -171,6 +171,7 @@ fn malformed_batches_are_errors_on_every_device() {
             max_overhang,
             ..SphereOptions::default()
         },
+        inertial: None,
     };
     let at = Vec3::new(0.0, 0.0, 0.1);
     let off_unit = Obstacle::Cylinder {
@@ -506,6 +507,7 @@ fn malformed_batches_are_errors_on_every_device() {
         hand,
         object: Obstacle::sphere(Vec3::ZERO, 0.02),
         grasp: Pose::new(Vec3::new(0.0, 0.0, -0.05), Quat::IDENTITY),
+        payload: None,
     };
     let cpu = Device::cpu(&robot).unwrap();
     let worlds = cpu.upload(&scene).unwrap();

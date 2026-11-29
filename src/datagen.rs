@@ -252,6 +252,7 @@ pub fn reset_states(
                     shapes: vec![object],
                     touch_links,
                     spheres: options,
+                    inertial: None,
                 };
                 holder = device.with_robot(&robot.attach_with(&attached, || Ok(placed))?)?;
                 &holder
@@ -1044,6 +1045,7 @@ pub fn handover(
                 hand: t.to,
                 object: worlds[t.world as usize].obstacles[t.object].placed(Pose::IDENTITY),
                 grasp: takes[e.task],
+                payload: None,
             };
             let start = last(&e.leave, n);
             set_down(

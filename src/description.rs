@@ -6,9 +6,10 @@ use std::f32::consts::{PI, TAU};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use glam::Vec3;
+use glam::{DMat3, DVec3, Vec3};
 use mesh_loader::Loader;
 
+use crate::dynamics::Inertial;
 use crate::robot::Transform;
 
 /// A model file's robot and scene.
@@ -72,6 +73,33 @@ pub(crate) struct LoopClosure {
 pub(crate) struct LinkDesc {
     pub(crate) name: String,
     pub(crate) collision: Vec<Shape>,
+    pub(crate) mass: LinkMass,
+}
+
+/// What a description says of a link's mass.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) enum LinkMass {
+    /// In the link's frame.
+    Given(Inertial),
+    /// None: a frame, or a link the description gives no mass.
+    #[default]
+    Massless,
+    /// A mass the format defines by a rule this loader does not follow, and why.
+    Unknown(String),
+    /// Solids filling shapes, as MuJoCo takes a body's mass from its geoms, at least `least` kg in
+    /// all: read only where masses are asked for, since meshes must be read.
+    Solids { solids: Vec<Solid>, least: f32 },
+}
+
+/// A shape filled evenly, of `density` (kg/m³), or weighing `mass` kg where that is given.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Solid {
+    pub(crate) shape: Shape,
+    pub(crate) density: f32,
+    pub(crate) mass: Option<f32>,
+    /// A convex hull whose mass is the mesh's own, as MuJoCo's legacy mesh inertia takes it:
+    /// known only where the mesh is convex, its hull.
+    pub(crate) convex_only: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,7 +141,15 @@ pub(crate) struct JointDesc {
     /// joints where closure alone does not.
     pub(crate) stiffness: f32,
     pub(crate) spring_ref: f32,
+    /// The least and the greatest torque (force, for a prismatic joint) its motor gives;
+    /// infinite where the description gives none.
+    pub(crate) torque: [f32; 2],
+    /// Rotor inertia reflected through the gearbox (MJCF `armature`): kg m², or kg.
+    pub(crate) armature: f32,
 }
+
+/// No torque limit.
+pub(crate) const UNLIMITED: [f32; 2] = [f32::NEG_INFINITY, f32::INFINITY];
 
 impl JointDesc {
     pub(crate) fn fixed(name: &str, parent: &str, child: &str, origin: Transform) -> Self {
@@ -133,6 +169,8 @@ impl JointDesc {
             actuated: false,
             stiffness: 0.0,
             spring_ref: 0.0,
+            torque: UNLIMITED,
+            armature: 0.0,
         }
     }
 }
@@ -167,6 +205,13 @@ impl Curve {
     pub(crate) fn slope(&self, x: f32) -> f32 {
         let c = self.0;
         c[1] + x * (2.0 * c[2] + x * (3.0 * c[3] + x * 4.0 * c[4]))
+    }
+
+    /// d² value / dx².
+    #[inline]
+    pub(crate) fn second(&self, x: f32) -> f32 {
+        let c = self.0;
+        2.0 * c[2] + x * (6.0 * c[3] + x * 12.0 * c[4])
     }
 
     /// `(value(x), slope(x))`, with a shortcut for linear curves (most joints).
@@ -210,7 +255,7 @@ impl Curve {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Shape {
     /// Shape frame relative to its link frame.
     pub(crate) origin: Transform,
@@ -218,7 +263,7 @@ pub(crate) struct Shape {
 }
 
 /// Primitive sizes are half extents; round primitives are aligned with their local z axis.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Geometry {
     Box {
         half: Vec3,
@@ -254,7 +299,7 @@ pub(crate) enum Geometry {
 }
 
 /// A triangle mesh with outward-facing (counterclockwise) triangles.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct TriMesh {
     pub(crate) vertices: Vec<Vec3>,
     pub(crate) triangles: Vec<[u32; 3]>,
@@ -314,6 +359,28 @@ impl Shape {
             *v = self.origin.rot * *v + self.origin.trans;
         }
         Ok(mesh)
+    }
+
+    /// A solid of `density` (kg/m³) filling the shape evenly, in its link's frame, or of `mass`
+    /// kg where that is given: closed forms for primitives, the exact integrals over the closed
+    /// triangle mesh for the rest (a convex hull's, for a hull). A plane has none.
+    pub(crate) fn solid(&self, density: f32, mass: Option<f32>) -> Result<Inertial> {
+        let (volume, centre, inertia) = self.geometry.unit_solid()?;
+        let mass = match mass {
+            Some(m) => m,
+            None => (f64::from(density) * volume) as f32,
+        };
+        let per_volume = if volume > 0.0 {
+            f64::from(mass) / volume
+        } else {
+            0.0
+        };
+        let own = Inertial {
+            mass,
+            centre_of_mass: centre.as_vec3(),
+            inertia: (inertia * per_volume).as_mat3(),
+        };
+        Ok(own.moved(&self.origin))
     }
 }
 
@@ -385,6 +452,98 @@ impl Geometry {
         mesh.orient_outward();
         Ok(mesh)
     }
+
+    /// A solid of unit density filling the geometry, in its own frame: its volume, its centroid,
+    /// and its inertia about the centroid.
+    fn unit_solid(&self) -> Result<(f64, DVec3, DMat3)> {
+        use std::f64::consts::PI;
+        let diagonal = |d: [f64; 3]| DMat3::from_diagonal(DVec3::from_array(d));
+        Ok(match *self {
+            Geometry::Box { half } => {
+                let h = half.as_dvec3();
+                let v = 8.0 * h.x * h.y * h.z;
+                let i = [
+                    h.y * h.y + h.z * h.z,
+                    h.x * h.x + h.z * h.z,
+                    h.x * h.x + h.y * h.y,
+                ];
+                (v, DVec3::ZERO, diagonal(i.map(|x| x * v / 3.0)))
+            }
+            Geometry::Sphere { radius } => {
+                let r = f64::from(radius);
+                let v = 4.0 / 3.0 * PI * r.powi(3);
+                (v, DVec3::ZERO, diagonal([0.4 * v * r * r; 3]))
+            }
+            Geometry::Ellipsoid { radii } => {
+                let a = radii.as_dvec3();
+                let v = 4.0 / 3.0 * PI * a.x * a.y * a.z;
+                let i = [
+                    a.y * a.y + a.z * a.z,
+                    a.x * a.x + a.z * a.z,
+                    a.x * a.x + a.y * a.y,
+                ];
+                (v, DVec3::ZERO, diagonal(i.map(|x| x * v / 5.0)))
+            }
+            Geometry::Cylinder {
+                radius,
+                half_length,
+            } => {
+                let (r, h) = (f64::from(radius), 2.0 * f64::from(half_length));
+                let v = PI * r * r * h;
+                let across = v * (3.0 * r * r + h * h) / 12.0;
+                (v, DVec3::ZERO, diagonal([across, across, v * r * r / 2.0]))
+            }
+            Geometry::Capsule {
+                radius,
+                half_length,
+            } => {
+                // The cylinder and the two hemispheres, each hemisphere's centre of mass 3r/8 past
+                // its flat face: MuJoCo's formula.
+                let (r, h) = (f64::from(radius), 2.0 * f64::from(half_length));
+                let (cylinder, ball) = (PI * r * r * h, 4.0 / 3.0 * PI * r.powi(3));
+                let across = cylinder * (3.0 * r * r + h * h) / 12.0
+                    + ball * (0.4 * r * r + h * h / 4.0 + 3.0 * r * h / 8.0);
+                let axial = cylinder * r * r / 2.0 + ball * 0.4 * r * r;
+                (
+                    cylinder + ball,
+                    DVec3::ZERO,
+                    diagonal([across, across, axial]),
+                )
+            }
+            Geometry::Plane => (0.0, DVec3::ZERO, DMat3::ZERO),
+            Geometry::Mesh { .. } | Geometry::TriMesh(_) | Geometry::ConvexHull(_) => {
+                mesh_solid(&self.mesh()?)?
+            }
+        })
+    }
+}
+
+/// A solid of unit density bounded by a closed, outward-facing triangle mesh: its volume, its
+/// centroid and its inertia about the centroid, summed over the tetrahedra each triangle makes
+/// with the origin.
+fn mesh_solid(mesh: &TriMesh) -> Result<(f64, DVec3, DMat3)> {
+    let (mut volume, mut first) = (0.0f64, DVec3::ZERO);
+    // The second moments, ∫ x xᵀ dV.
+    let mut second = DMat3::ZERO;
+    for &t in &mesh.triangles {
+        let [a, b, c] = mesh.corners(t).map(|v| v.as_dvec3());
+        let det = a.dot(b.cross(c));
+        volume += det / 6.0;
+        first += det / 24.0 * (a + b + c);
+        let outer = |u: DVec3, w: DVec3| DMat3::from_cols(u * w.x, u * w.y, u * w.z);
+        let sum = a + b + c;
+        second += (outer(a, a) + outer(b, b) + outer(c, c) + outer(sum, sum)) * (det / 120.0);
+    }
+    if volume <= 1e-15 {
+        bail!("a mesh that encloses no volume has no mass to spread");
+    }
+    let centre = first / volume;
+    let about =
+        second - DMat3::from_cols(centre * centre.x, centre * centre.y, centre * centre.z) * volume;
+    let inertia = DMat3::from_diagonal(DVec3::splat(
+        about.x_axis.x + about.y_axis.y + about.z_axis.z,
+    )) - about;
+    Ok((volume, centre, inertia))
 }
 
 fn sphere_mesh(radii: Vec3, sectors: u32) -> TriMesh {
@@ -671,4 +830,36 @@ fn load_usd(path: &Path, _: &[(String, String)]) -> Result<Model> {
         "{}: rebuild with `--features usd` to load OpenUSD files",
         path.display()
     )
+}
+
+impl LinkMass {
+    /// The mass worked out: solids summed, where their meshes can be read (else what is unknown).
+    pub(crate) fn resolved(&self) -> LinkMass {
+        let LinkMass::Solids { solids, least } = self else {
+            return self.clone();
+        };
+        let mut total = Inertial::MASSLESS;
+        for s in solids {
+            if s.convex_only
+                && let Geometry::ConvexHull(mesh) = &s.shape.geometry
+            {
+                let volumes = (mesh.unit_solid(), s.shape.geometry.unit_solid());
+                let (Ok((own, ..)), Ok((hull, ..))) = volumes else {
+                    return LinkMass::Unknown("its geoms' meshes cannot be read".to_string());
+                };
+                if (hull - own).abs() > 1e-3 * hull {
+                    return LinkMass::Unknown(format!(
+                        "a mesh geom that is not convex ({own:.3e} m³ in a hull of {hull:.3e} \
+                         m³), whose mass MuJoCo's legacy mesh inertia overestimates"
+                    ));
+                }
+            }
+            match s.shape.solid(s.density, s.mass) {
+                Ok(solid) => total = total.with(&solid),
+                Err(e) => return LinkMass::Unknown(format!("its geoms' mass: {e:#}")),
+            }
+        }
+        total.mass = total.mass.max(*least);
+        LinkMass::Given(total)
+    }
 }

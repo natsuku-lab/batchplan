@@ -64,6 +64,11 @@ value_class! {
         /// another hand holds gives that hold with its object added (`TaskPlan.held`). Empty:
         /// nothing.
         carries: Vec<batchplan::Obstacle>,
+        /// Its mass in its own frame, with what it carries (`Inertial`), for a robot that keeps
+        /// torque limits (`RobotOptions.torque`): every motion that holds it is timed, stopped and
+        /// checked carrying it. `None`: it weighs nothing, and the arm keeps its own limits only.
+        /// Hands that hold it together cannot carry a mass.
+        payload: Option<batchplan::Inertial>,
     }
     methods {
         #[new]
@@ -83,6 +88,7 @@ value_class! {
                 hand,
                 object: object.0.clone(),
                 grasp: grasp.0,
+                payload: None,
             };
             Ok(Self(Self::changed(held, changes)?))
         }
@@ -112,6 +118,9 @@ value_class! {
         /// past them, however many spheres that takes, which `budget` does not cap. A single shape
         /// is fitted in its own frame, so where it sits on `link` does not change its spheres.
         spheres: batchplan::SphereOptions,
+        /// Its mass in `link`'s frame (`Inertial`), which a robot that keeps torque limits
+        /// carries. `None`: it weighs nothing.
+        inertial: Option<batchplan::Inertial>,
     }
     methods {
         #[new]
@@ -128,6 +137,7 @@ value_class! {
                 shapes: Vec::from_py(shapes)?,
                 touch_links: Vec::new(),
                 spheres: batchplan::SphereOptions::default(),
+                inertial: None,
             };
             Ok(Self(Self::changed(object, changes)?))
         }

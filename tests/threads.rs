@@ -93,6 +93,7 @@ fn a_one_thread_device_works_on_its_one_thread() {
                 budget: 4,
                 ..Default::default()
             },
+            inertial: None,
         })
         .unwrap();
     device.with_robot(&held).unwrap();

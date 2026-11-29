@@ -33,8 +33,9 @@ use rayon::prelude::*;
 
 use crate::constraint::{self, HandConstraint};
 use crate::device::{Contact, Device, Worlds};
+use crate::dynamics::{Carried, Inertial};
 use crate::edges::{self, Deferred, EdgeQuery, Search, Wanted};
-use crate::error::{Result, ensure_input, input};
+use crate::error::{Error, Result, ensure_input, input};
 use crate::gripper::Gripper;
 use crate::held::{self, Fitted, Grip, Held};
 use crate::ik::{self, IkFailure, IkOptions, IkProblem, IkResult};
@@ -191,6 +192,11 @@ pub struct Pick {
     /// orders what comes back, not what is tried. A task none gets through has tried every one,
     /// and says where each stopped.
     pub enough: Option<usize>,
+    /// What it picks weighs, in the frame of the shape it lifts (`body`'s, or the obstacle's), for
+    /// a robot that keeps torque limits ([`RobotOptions::torque`](crate::RobotOptions::torque)):
+    /// the move away carries it, and [`TaskPlan::held`] gives it as [`Held::payload`]. `None`: it
+    /// weighs nothing, and the arm keeps its own limits only.
+    pub payload: Option<Inertial>,
 }
 
 impl Pick {
@@ -289,6 +295,7 @@ impl Pick {
             support: vec![],
             constraints: vec![],
             enough: None,
+            payload: None,
         }
     }
 }
@@ -479,6 +486,11 @@ pub enum TaskStep {
     /// The planned path from the start to where the move in begins. A task without its transit
     /// skips it.
     Transit,
+    /// Timing its motions: no timing keeps them within the joints' limits, as where gravity alone
+    /// needs more torque than a joint has carrying the object ([`RobotOptions::torque`]).
+    ///
+    /// [`RobotOptions::torque`]: crate::RobotOptions::torque
+    Timing,
 }
 
 const STEPS: [TaskStep; 6] = [
@@ -644,6 +656,7 @@ impl fmt::Display for TaskFailure {
             TaskStep::Approach,
             TaskStep::Depart,
             TaskStep::Transit,
+            TaskStep::Timing,
         ] {
             let here: Vec<&CandidateStop> =
                 self.candidates.iter().filter(|c| c.step == step).collect();
@@ -658,6 +671,7 @@ impl fmt::Display for TaskFailure {
                 TaskStep::Approach => "moving in",
                 TaskStep::Depart => "moving away",
                 TaskStep::Transit => "with no path from the start",
+                TaskStep::Timing => "timed past a joint's torque limit",
             };
             write!(f, "{} {} {doing}", if first { "" } else { "," }, here.len())?;
             first = false;
@@ -1163,11 +1177,16 @@ fn picked(
         &o.plan,
     )?;
 
-    let outcomes = choose(device, tasks.len(), &candidates, o, |c| {
-        let t = &tasks[c.task];
-        let held = held(t, worlds, c.index, o.held_spheres);
-        (Some(held), None, t.grasps[c.index].cost)
-    })?;
+    let picked = |c: &Candidate| held(&tasks[c.task], worlds, c.index, o.held_spheres);
+    let outcomes = choose(
+        device,
+        tasks.len(),
+        &candidates,
+        o,
+        |c| (Some(picked(c)), None, tasks[c.task].grasps[c.index].cost),
+        // What it picks weighs on the move away.
+        |c| Ok([None, None, picked(c).carried(robot)?]),
+    )?;
     Ok(TaskResult {
         problems: tasks.to_vec(),
         outcomes,
@@ -1723,13 +1742,24 @@ fn placed(
         at.position.z -= release.drop;
         at
     };
-    let mut outcomes = choose(device, tasks.len(), &candidates, o, |c| {
+    let leaves = |c: &Candidate| {
         let t = &tasks[c.task];
         let release = t.releases[c.index];
         let placed = t.held.object.placed(landing(release));
         let held = onto.map(|onto| onto.carrying(robot, &c.grasped, &placed));
         (held, Some(placed), release.cost)
-    })?;
+    };
+    // What it sets down weighs on the transit and the move in, and what it leaves held, on the
+    // move away.
+    let carrying = |c: &Candidate| {
+        let carried = tasks[c.task].held.carried(robot)?;
+        let after = match leaves(c).0 {
+            Some(held) => held.carried(robot)?,
+            None => None,
+        };
+        Ok([carried, carried, after])
+    };
+    let mut outcomes = choose(device, tasks.len(), &candidates, o, leaves, carrying)?;
     for (task, outcome) in tasks.iter().zip(&mut outcomes) {
         if let Ok(plans) = outcome {
             for plan in plans {
@@ -2604,13 +2634,15 @@ pub(crate) fn transit(
 
 /// Each task's candidates that passed every step, timed, least cost first and the quickest among
 /// equals ([`by_cost`]), with what they leave held and placed and what each costs (`leaves`); or
-/// where each candidate stopped.
+/// where each candidate stopped. `carrying` gives what the transit, the move in and the move away
+/// carry as mass ([`Held::carried`]).
 pub(crate) fn choose(
     device: &Device,
     tasks: usize,
     candidates: &[Candidate],
     o: &TaskOptions,
     leaves: impl Fn(&Candidate) -> (Option<Held>, Option<Obstacle>, f32) + Sync,
+    carrying: impl Fn(&Candidate) -> Result<[Option<Carried>; 3]> + Sync,
 ) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
     let robot = device.robot();
     let complete: Vec<&Candidate> = candidates
@@ -2618,8 +2650,10 @@ pub(crate) fn choose(
         .filter(|c| c.passed == STEPS.len())
         .collect();
     // A robot holding an object keeps its joints and their limits, so the bare robot times every
-    // motion. Timing is most of what is left to do, so the device's threads share it.
+    // motion, carrying the object's mass where it keeps torque limits. Timing is most of what is
+    // left to do, so the device's threads share it.
     let time = |c: &&Candidate| -> Result<TaskPlan> {
+        let [on_transit, on_approach, on_depart] = carrying(c)?;
         // The cap on the straight moves; with `tool_speed_near`, it holds near the hand's
         // position at `q`.
         let speed = |hand: usize, q: &[f32]| HandSpeed {
@@ -2635,25 +2669,32 @@ pub(crate) fn choose(
         // The move in ends at the grasp or release, and the move away starts there.
         let (in_end, away_start) = (&c.approach[c.approach.len() - n..], &c.depart[..n]);
         // A second hand is held under the cap on its own move too.
-        let capped = |path: &[f32], hand: usize, q: &[f32]| match &c.partner {
-            None => Trajectory::with_hand_speed(robot, path, &[speed(hand, q)]),
-            Some(partner) => {
-                let caps = [speed(hand, q), speed(partner.hand, q)];
-                Trajectory::with_hand_speed(robot, path, &caps)
-            }
-        };
+        let capped =
+            |path: &[f32], hand: usize, q: &[f32], carried: Option<&Carried>| match &c.partner {
+                None => Trajectory::capped(robot, path, 1.0, &[speed(hand, q)], carried),
+                Some(partner) => {
+                    let caps = [speed(hand, q), speed(partner.hand, q)];
+                    Trajectory::capped(robot, path, 1.0, &caps, carried)
+                }
+            };
         let (held, placed, cost) = leaves(c);
         Ok(TaskPlan {
             candidate: c.index,
             cost,
             transit: match c.transits {
-                true => Some(Trajectory::try_new(robot, &c.transit, 1.0)?),
+                true => Some(Trajectory::capped(
+                    robot,
+                    &c.transit,
+                    1.0,
+                    &[],
+                    on_transit.as_ref(),
+                )?),
                 false => None,
             },
-            approach: capped(&c.approach, c.hand, in_end)?,
+            approach: capped(&c.approach, c.hand, in_end, on_approach.as_ref())?,
             turn: None,
             pull: None,
-            depart: capped(&c.depart, c.away_hand(), away_start)?,
+            depart: capped(&c.depart, c.away_hand(), away_start, on_depart.as_ref())?,
             held,
             placed,
             carried: vec![],
@@ -2662,11 +2703,16 @@ pub(crate) fn choose(
             meeting: c.giver.as_ref().map(|g| g.meeting),
         })
     };
-    let timed: Vec<TaskPlan> =
-        device.install(|| complete.par_iter().map(time).collect::<Result<_>>())?;
+    let timed: Vec<Result<TaskPlan>> = device.install(|| complete.par_iter().map(time).collect());
+    // A candidate whose motions no timing keeps within the limits (a torque gravity alone breaks)
+    // stops there, as one that fails a step does.
     let mut plans: Vec<Vec<TaskPlan>> = vec![vec![]; tasks];
     for (c, plan) in complete.iter().zip(timed) {
-        plans[c.task].push(plan);
+        match plan {
+            Ok(plan) => plans[c.task].push(plan),
+            Err(Error::Unsafe(_)) => {}
+            Err(other) => return Err(other),
+        }
     }
     Ok(plans
         .into_iter()
@@ -2677,7 +2723,7 @@ pub(crate) fn choose(
                 return Err(TaskFailure {
                     candidates: mine
                         .map(|c| CandidateStop {
-                            step: STEPS[c.passed],
+                            step: STEPS.get(c.passed).copied().unwrap_or(TaskStep::Timing),
                             why: c.stop,
                             contacts: c.contacts.clone(),
                             turned: None,
@@ -2736,6 +2782,7 @@ fn held(task: &Pick, worlds: &Worlds, index: usize, spheres: SphereOptions) -> H
         object: shape.placed(Pose::IDENTITY),
         grasp: carried(task.grasps[index].pose),
         spheres,
+        payload: task.payload,
     }
 }
 
@@ -3457,6 +3504,7 @@ fn articulated(
                         .placed(Pose::IDENTITY),
                     grasp: t.grasps[c.index].pose,
                     spheres: o.held_spheres,
+                    payload: None,
                 };
                 grips.push((held, vec![i]));
             }
@@ -3577,10 +3625,18 @@ fn articulated(
         &o.plan,
     )?;
 
-    let mut outcomes = choose(device, tasks.len(), &candidates, o, |c| {
-        let cost = tasks[c.task].grasps[c.index].cost;
-        (None, (!pull).then(|| placed[id(c)].clone()), cost)
-    })?;
+    let mut outcomes = choose(
+        device,
+        tasks.len(),
+        &candidates,
+        o,
+        |c| {
+            let cost = tasks[c.task].grasps[c.index].cost;
+            (None, (!pull).then(|| placed[id(c)].clone()), cost)
+        },
+        // What the hand turns or pulls stays where it is fixed.
+        |_| Ok([None; 3]),
+    )?;
     // Each plan's turn, timed with the hand under the tool speed all along it, which the hand
     // holds the object through, the plans then in their order again ([`by_cost`]); and how far
     // each stop at the turn got.

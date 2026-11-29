@@ -1543,6 +1543,7 @@ mod tests {
                 )],
                 touch_links: vec!["panda_leftfinger".into(), "panda_rightfinger".into()],
                 spheres: SphereOptions::default(),
+                inertial: None,
             })
             .unwrap();
         lanes_match_the_scalar_twin(&held, /* arm */ true);

@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use batchplan::rng::Rng;
 use batchplan::{
     CollisionModel, CollisionWeights, Device, Error, Frame, GripperCalibration, IkOptions,
-    IkProblem, JointLimits, Obstacle, Part, PlanOptions, PlanProblem, Pose, Robot, RobotOptions,
-    SphereOptions, Trajectory, World,
+    IkProblem, JointLimits, JointState, Obstacle, Part, PlanOptions, PlanProblem, Pose, Robot,
+    RobotOptions, SphereOptions, TorqueOptions, Trajectory, World,
 };
 use glam::{DMat3, DVec3, Mat3, Quat, Vec3};
 use mesh_loader::Loader;
@@ -3138,4 +3138,71 @@ fn frames_are_refused_by_name() {
         vec![Frame::new("a", "ee_link", skewed)],
         "frame 'a': its pose",
     );
+}
+
+/// A revolute joint about y carrying an arm whose inertial frame is turned, and a slider along
+/// the arm: the inverse dynamics match the closed form of a body in a rotating plane, with its
+/// gravity, centripetal and Coriolis terms.
+#[test]
+fn inverse_dynamics_match_a_swinging_arm_with_a_slider() {
+    let (m1, length, m2, g) = (2.0f64, 0.4f64, 1.5f64, 9.81f64);
+    let (diagonal, rpy) = ([0.02f64, 0.05, 0.03], [0.3f64, 0.5, 0.7]);
+    let urdf = format!(
+        r#"<robot name="swing">
+  <link name="base"/>
+  <link name="arm"><inertial><origin xyz="{length} 0 0" rpy="{} {} {}"/><mass value="{m1}"/>
+    <inertia ixx="{}" ixy="0" ixz="0" iyy="{}" iyz="0" izz="{}"/></inertial></link>
+  <link name="slider"><inertial><mass value="{m2}"/>
+    <inertia ixx="0.001" ixy="0" ixz="0" iyy="0.002" iyz="0" izz="0.003"/></inertial></link>
+  <joint name="swing" type="revolute"><parent link="base"/><child link="arm"/><axis xyz="0 1 0"/>
+    <limit lower="-3" upper="3" velocity="1" effort="100"/></joint>
+  <joint name="slide" type="prismatic"><parent link="arm"/><child link="slider"/>
+    <axis xyz="1 0 0"/><limit lower="0" upper="1" velocity="1" effort="100"/></joint>
+</robot>"#,
+        rpy[0], rpy[1], rpy[2], diagonal[0], diagonal[1], diagonal[2]
+    );
+    let options = RobotOptions {
+        torque: Some(TorqueOptions::default()),
+        ..Default::default()
+    };
+    let robot = Robot::from_urdf(&urdf, &options).unwrap();
+    // The arm's inertia about y, in the arm's axes, from the turned inertial frame.
+    let turn = DMat3::from_rotation_z(rpy[2])
+        * DMat3::from_rotation_y(rpy[1])
+        * DMat3::from_rotation_x(rpy[0]);
+    let about_y = (turn * DMat3::from_diagonal(DVec3::from_array(diagonal)) * turn.transpose())
+        .y_axis
+        .y;
+    assert!(
+        (about_y - diagonal[1]).abs() > 1e-3,
+        "the turn changes the inertia the swing sees"
+    );
+    let mut rng = Rng::new(5);
+    for _ in 0..16 {
+        let mut draw = |lo: f32, hi: f32| rng.range(lo, hi);
+        let (q, r) = (draw(-3.0, 3.0), draw(0.1, 0.9));
+        let (dq, dr, ddq, ddr) = (
+            draw(-2.0, 2.0),
+            draw(-1.0, 1.0),
+            draw(-5.0, 5.0),
+            draw(-3.0, 3.0),
+        );
+        let state = JointState {
+            position: vec![q, r],
+            velocity: vec![dq, dr],
+            acceleration: vec![ddq, ddr],
+        };
+        let torque = robot.torque(&state).unwrap();
+        let [q, r, dq, dr, ddq, ddr] = [q, r, dq, dr, ddq, ddr].map(f64::from);
+        let swing = (about_y + m1 * length * length + 0.002 + m2 * r * r) * ddq
+            + 2.0 * m2 * r * dr * dq
+            - (m1 * length + m2 * r) * g * q.cos();
+        let slide = m2 * ddr - m2 * r * dq * dq - m2 * g * q.sin();
+        for (got, want) in torque.iter().zip([swing, slide]) {
+            assert!(
+                (f64::from(*got) - want).abs() < 1e-4 * (1.0 + want.abs()),
+                "{got} N m (N), the closed form {want}, at {state:?}"
+            );
+        }
+    }
 }

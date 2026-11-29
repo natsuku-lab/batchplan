@@ -236,6 +236,7 @@ fn a_held_object_may_touch_what_the_world_lets_it() {
             )],
             touch_links: vec!["panda_leftfinger".into(), "panda_rightfinger".into()],
             spheres: SphereOptions::default(),
+            inertial: None,
         })
         .unwrap();
     let bottom = held.link_pose(&q, "panda_hand").unwrap();

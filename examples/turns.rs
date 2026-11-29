@@ -389,6 +389,7 @@ fn from_nearest(
                 grasp: thing.grips[g].pose,
                 locked: HashMap::new(),
                 spheres: Default::default(),
+                payload: None,
             };
             for (rank, &i) in found.iter().enumerate() {
                 paths.push(ToolPath {

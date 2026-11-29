@@ -11,12 +11,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::constraint::{self, HandConstraint};
 use crate::description::{
-    self, Curve, FrameDesc, Geometry, JointDesc, JointType, LinkDesc, RobotDescription, Shape,
-    TriMesh,
+    self, Curve, FrameDesc, Geometry, JointDesc, JointType, LinkDesc, LinkMass, RobotDescription,
+    Shape, TriMesh,
 };
+use crate::dynamics::{self, Dynamics, Inertial, TorqueOptions};
 use crate::error::{self, Error, ensure_input, input};
 use crate::gripper::{Gripper, GripperCalibration};
 use crate::spheres::{self, LinkQualification, Qualification, SphereOptions};
+use crate::timing::JointState;
 use crate::types::Pose;
 use crate::world::{self, Obstacle};
 
@@ -327,6 +329,9 @@ pub struct JointLimits {
     pub acceleration: Option<f32>,
     /// rad/s³ or m/s³.
     pub jerk: Option<f32>,
+    /// N m or N, each way: replaces the description's torque (or force) limit, for
+    /// [`RobotOptions::torque`].
+    pub torque: Option<f32>,
 }
 
 /// How [`Robot::load`] and [`Robot::assemble`] build a robot from its description.
@@ -403,6 +408,16 @@ pub struct RobotOptions {
     pub acceleration_scale: f32,
     /// Scales every joint's jerk limit, in (0, 1].
     pub jerk_scale: f32,
+    /// Keeps every joint's torque within its limit wherever a trajectory is timed, stopped or
+    /// checked, from the links' masses and the joints' torque limits the description gives
+    /// ([`JointLimits::torque`] replaces one) under this gravity. Opt-in: timing a path takes 1.3
+    /// to 2.6 times as long with it ([`Trajectory`](crate::Trajectory)). An object held
+    /// ([`Held::payload`](crate::Held::payload)) or attached
+    /// ([`AttachedObject::inertial`]) without a mass weighs nothing: the arm keeps its own
+    /// limits only. Loading fails where a moving link's mass is unknown
+    /// ([`Qualification::massless`] lists those, and the links with geometry and no mass), the
+    /// description gives no mass, or no joint a torque limit. `None`: torque is not kept.
+    pub torque: Option<TorqueOptions>,
 }
 
 impl Default for RobotOptions {
@@ -427,6 +442,7 @@ impl Default for RobotOptions {
             velocity_scale: 1.0,
             acceleration_scale: 1.0,
             jerk_scale: 1.0,
+            torque: None,
         }
     }
 }
@@ -472,6 +488,8 @@ pub struct Robot {
     locked: Vec<LockedLink>,
     /// The descriptions it was loaded from.
     parts: Vec<Part>,
+    /// Its masses and torque limits.
+    pub(crate) dynamics: dynamics::Model,
 }
 
 /// A robot description placed in a robot made of several (see [`Robot::assemble`]).
@@ -502,6 +520,10 @@ pub struct AttachedObject {
     /// them, however many spheres that takes, which `budget` does not cap. A single shape is fitted
     /// in its own frame, so where it sits on `link` does not change its spheres.
     pub spheres: SphereOptions,
+    /// Its mass in `link`'s frame, which a robot that keeps torque limits
+    /// ([`RobotOptions::torque`]) carries. `None`: it weighs nothing, and the arm keeps its own
+    /// limits only.
+    pub inertial: Option<Inertial>,
 }
 
 /// How far to one side of the hand's IK frame the middle of a finger's spheres lies, at least,
@@ -723,6 +745,7 @@ impl Robot {
             }
         }
         robot.set_collision_model(model)?;
+        robot.dynamics = dynamics::Model::new(desc, &robot, o)?;
         Ok(robot)
     }
 
@@ -1034,6 +1057,9 @@ impl Robot {
                 .map_err(|e| input!("'{}' shape {k}: {e}, got {shape:?}", object.name))?;
         }
         ensure_input!(!shapes.is_empty(), "'{}' has no shapes", object.name);
+        if let Some(fault) = object.inertial.as_ref().and_then(Inertial::fault) {
+            return Err(input!("'{}' has {fault}", object.name));
+        }
         let fitted = spheres().map_err(|e| match e {
             Error::Input(message) => input!("'{}': {message}", object.name),
             other => other,
@@ -1057,6 +1083,9 @@ impl Robot {
             shapes,
         });
         robot.attached.push(object.name.clone());
+        let mass = object.inertial.map_or(LinkMass::Massless, LinkMass::Given);
+        robot.dynamics.links.push(mass);
+        robot.dynamics.armature.push(0.0);
         let mut model = self.collision_model.clone();
         model.spheres.insert(object.name.clone(), fitted);
         let ignored = model
@@ -1087,6 +1116,10 @@ impl Robot {
         let mut robot = self.clone();
         robot.attached.remove(index);
         // Attached objects are leaves after every robot link, so no other link refers to this one.
+        if let Some(link) = robot.links.iter().position(|l| l.name == name) {
+            robot.dynamics.links.remove(link);
+            robot.dynamics.armature.remove(link);
+        }
         robot.links.retain(|l| l.name != name);
         let mut model = self.collision_model.clone();
         model.spheres.remove(name);
@@ -1572,12 +1605,19 @@ impl Robot {
                 ..measured
             }));
         }
+        let massless = self.links.iter().zip(&self.dynamics.links);
+        let massless = massless.filter(|(link, mass)| match mass.resolved() {
+            LinkMass::Given(inertial) => inertial.mass <= 0.0 && !link.shapes.is_empty(),
+            LinkMass::Massless | LinkMass::Solids { .. } => !link.shapes.is_empty(),
+            LinkMass::Unknown(_) => true,
+        });
         Ok(Qualification {
             links,
             tips: (0..self.hands()).map(|h| self.tip(h)).collect(),
             finger_directions: (0..self.hands())
                 .map(|h| self.finger_direction(h))
                 .collect(),
+            massless: massless.map(|(link, _)| link.name.clone()).collect(),
         })
     }
 
@@ -2551,6 +2591,7 @@ fn kinematics(desc: &RobotDescription, o: &RobotOptions) -> Result<Robot> {
         attached: vec![],
         locked,
         parts: vec![],
+        dynamics: dynamics::Model::default(),
     })
 }
 
@@ -2825,6 +2866,45 @@ impl Robot {
 fn turned_toward(from: f32, v: f32) -> f32 {
     use std::f32::consts::{PI, TAU};
     from + (v - from + PI).rem_euclid(TAU) - PI
+}
+
+impl Robot {
+    /// Each joint's least and greatest torque (force, for a prismatic joint), N m or N: its
+    /// description's or [`JointLimits::torque`]; infinite where there is none. A joint that
+    /// others follow (mimics, a loop's passive joints) bears their torques too.
+    #[must_use]
+    pub fn torque_limits(&self) -> &[[f32; 2]] {
+        &self.dynamics.torque
+    }
+
+    /// The torques (forces, for prismatic joints) that move the robot through `state`'s
+    /// position at its velocities and accelerations, under the gravity of
+    /// [`RobotOptions::torque`]: its inverse dynamics, by the recursive Newton-Euler algorithm,
+    /// with each joint's armature. An `Error::Input` where the robot was loaded without torque
+    /// limits, or the state's sizes are not the robot's joints.
+    pub fn torque(&self, state: &JointState) -> error::Result<Vec<f32>> {
+        let n = self.dof();
+        ensure_input!(
+            [&state.position, &state.velocity, &state.acceleration]
+                .iter()
+                .all(|v| v.len() == n),
+            "a state needs {n} positions, velocities and accelerations"
+        );
+        let dynamics = Dynamics::new(self, None).ok_or_else(|| {
+            input!("the robot was loaded without torque limits: set RobotOptions::torque")
+        })?;
+        let mut ws = dynamics.workspace(self);
+        let mut out = vec![0.0; n];
+        dynamics.inverse(
+            self,
+            &state.position,
+            &state.velocity,
+            &state.acceleration,
+            &mut ws,
+            &mut out,
+        );
+        Ok(out)
+    }
 }
 
 #[cfg(test)]

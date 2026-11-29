@@ -2966,6 +2966,7 @@ mod tests {
                     shapes: vec![shape],
                     touch_links: vec![],
                     spheres: crate::SphereOptions::default(),
+                    inertial: None,
                 })
                 .expect("the box attaches");
             let spheres = held.sphere_ranges.last().expect("the box's link")[1];

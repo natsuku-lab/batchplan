@@ -743,6 +743,12 @@ pub struct Qualification {
     /// ([`RobotOptions::frames`](crate::RobotOptions::frames)). `None` for a
     /// hand without finger spheres, such as a suction cup or a bare flange.
     pub finger_directions: Vec<Option<Vec3>>,
+    /// Links with geometry and no mass, and links whose mass the description defines by a rule
+    /// its loader does not follow: what to look at before keeping torque limits
+    /// ([`RobotOptions::torque`](crate::RobotOptions::torque)), which the second refuses where a
+    /// joint moves them. Empty for a robot whose description gives every link with geometry a
+    /// mass.
+    pub massless: Vec<String>,
 }
 
 /// How well one link's spheres fit its geometry.

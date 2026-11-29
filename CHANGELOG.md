@@ -44,6 +44,33 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   robot with one hand or a `Pose` or `None` per hand, positionally or as `targets=`:
   `bp.IkProblem(0, (left, right))` and `targets=pose` were a `TypeError`. Calls that worked keep
   working.
+- Joint torque limits in timing, opt-in: `RobotOptions::torque: Some(TorqueOptions { gravity })`
+  keeps every joint's torque within its limit wherever a trajectory is timed, stopped or checked,
+  from the links' masses and the joints' torque limits the description gives (URDF `<inertial>`
+  and `effort`; MJCF `<inertial>` or the mass of a body's geoms as MuJoCo computes it,
+  `armature`, `actuatorfrcrange`
+  and joint actuators' `gear` times `forcerange`; OpenUSD `PhysicsMassAPI`, drive `maxForce` and
+  `MjcActuator` force ranges). `JointLimits::torque` replaces a joint's limit. The torque along a
+  path is TOPP's `A s̈ + B ṡ² + G`, from the recursive Newton-Euler algorithm at every stage.
+  Loading with it refuses a robot whose moving links' masses are unknown, that gives no mass or no
+  torque limit; `Qualification::massless` lists links with geometry and no mass. A path along
+  which gravity alone needs more torque than a joint has is `Error::Unsafe`, naming the joint; in
+  `pick` and `place` it is that candidate's own outcome, and a task none of whose candidates
+  remains stops at `TaskStep::Timing`. `None`, the default, times every path as before, to the
+  bit.
+- What a hand carries weighs on its timing: `Held::payload`, `AttachedObject::inertial` and
+  `Pick::payload` take an `Inertial { mass, centre_of_mass, inertia }` (`Inertial::solid` spreads
+  a mass through a shape), carried by tasks, `time`, a `Follower`'s replans and stops, and a robot
+  it is attached to. Without one, a held object weighs nothing. A payload in a hand whose object
+  the device's robot has attached already would count twice, and is an input error. Hands that
+  hold an object together, and a handover, refuse a payload: how its weight is shared is not
+  determined.
+- `Robot::torque(&JointState)`, the inverse dynamics at a state; `Robot::torque_limits()`;
+  `Trajectory::torque_load(&robot)`, each joint's largest torque as a share of its limit.
+- Python: `TorqueOptions`, `Inertial`, `RobotOptions.torque`, `JointLimits.torque`,
+  `Held.payload`, `AttachedObject.inertial`, `Pick.payload`, `Robot.torque`,
+  `Robot.torque_limits`, `Trajectory.torque_load`, `Qualification.massless`, and `time(...,
+  holding=...)`.
 
 ### Changed
 
@@ -84,6 +111,11 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   whose hand is at its pose already stays about where it is. Calls and options are unchanged, but
   plans to pose goals may end at other solutions than 0.14.0's. `solve_ik` draws its seeds as
   before.
+- **Breaking:** `time` takes a `PathTiming` per path (`hand_speeds` and `holding`) in place of a
+  list of hand speeds per path: `&[]` still caps nothing.
+- **Breaking:** `Held`, `AttachedObject` and `Pick` have a new field (`payload`, `inertial`,
+  `payload`), and `JointLimits` and `RobotOptions` one each (`torque`): struct literals that name
+  every field name it (`None`).
 
 ### Fixed
 
