@@ -128,6 +128,15 @@ impl Held {
             self.hand,
             robot.hands()
         );
+        // A robot that has it attached carries its mass already.
+        let link = held_link(self.hand);
+        ensure_input!(
+            robot.links.iter().all(|l| l.name != link),
+            "hand {} holds an object of {} kg, and the robot has it attached already ('{link}'): \
+             its mass would count twice; time on the robot without it",
+            self.hand,
+            payload.mass
+        );
         Ok(Some(Carried {
             link: robot.ee_links[self.hand],
             inertial: in_frame(&payload, self.grasp.rigid().inverse()),

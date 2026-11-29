@@ -20,7 +20,7 @@ use glam::Vec3;
 
 use crate::dynamics::{Carried, Dynamics};
 use crate::error::{self, Error};
-use crate::robot::{Fk, Robot};
+use crate::robot::{Fk, JointKind, Robot};
 use crate::spline::{self, BASIS_D3};
 use crate::timing::{HandSpeed, Near};
 
@@ -958,6 +958,8 @@ fn assess<T: TorqueLimits>(
 /// What a timing keeps of the joints' torques: nothing ([`Unlimited`]), or their limits
 /// ([`Torques`]). Timing is generic over it, so one without torque limits is compiled without
 /// their checks.
+// One copy, measured: a torque pass after `assess` times stops 30% slower (M4 Pro), as it no longer
+// drops a candidate once torques beat it; an `Option` in `assess` slows timing off 1.5-3% (Ryzen).
 trait TorqueLimits: Copy {
     /// Whether it keeps any.
     const KEPT: bool;
@@ -992,13 +994,21 @@ impl TorqueLimits for &Torques {
 
     fn restrict(self, stages: &mut [Bounds]) {
         for (i, b) in stages.iter_mut().enumerate() {
+            let (lower, upper) = (b.lower.len(), b.upper.len());
             let floor = self.lines(i, b);
-            let mut own = (floor, f64::INFINITY);
-            let ordered = b
-                .lower
-                .iter()
-                .all(|&l| b.upper.iter().all(|&u| narrow(l, u, &mut own)));
-            b.own = ordered.then_some(own);
+            // The stage's own lines were narrowed as it was built: what is left are the pairs a
+            // torque line is in.
+            let own = b.own.and_then(|(least, most)| {
+                let mut own = (least.max(floor), most);
+                let ordered = b.lower[lower..]
+                    .iter()
+                    .all(|&l| b.upper.iter().all(|&u| narrow(l, u, &mut own)))
+                    && b.lower[..lower]
+                        .iter()
+                        .all(|&l| b.upper[upper..].iter().all(|&u| narrow(l, u, &mut own)));
+                ordered.then_some(own)
+            });
+            b.own = own;
         }
     }
 
@@ -1121,10 +1131,14 @@ impl Torques {
             for j in 0..n {
                 let g = row[2 * n + j];
                 if !(g >= self.lower[j] && g <= self.upper[j]) {
+                    let slides = robot.links.iter().any(
+                        |link| matches!(link.joint, JointKind::Prismatic { dof, .. } if dof == j),
+                    );
                     return Err(Error::Unsafe(format!(
-                        "joint '{}' needs {g} N m against gravity {} spans along the path, past \
+                        "joint '{}' needs {g} {} against gravity {} spans along the path, past \
                          its limits [{}, {}]: no timing holds it there",
                         robot.joint_names()[j],
+                        if slides { "N" } else { "N m" },
                         i as f32 / STAGES_PER_SPAN as f32,
                         self.lower[j],
                         self.upper[j]

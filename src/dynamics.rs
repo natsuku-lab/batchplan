@@ -16,8 +16,6 @@
 //! `armature z̈` to its joint's torque.
 
 use anyhow::{Result, bail};
-#[cfg(feature = "usd")]
-use glam::Quat;
 use glam::{Mat3, Vec3};
 
 use crate::description::{Curve, LinkMass, RobotDescription};
@@ -112,7 +110,8 @@ impl Inertial {
             }
         };
         let pose = shape.pose();
-        let turn = Mat3::from_quat(pose.rotation);
+        // Worlds take a rotation within rounding of unit length, and normalise it.
+        let turn = Mat3::from_quat(pose.rotation.normalize());
         Ok(Inertial {
             mass,
             centre_of_mass: pose.position,
@@ -127,15 +126,6 @@ impl Inertial {
             centre_of_mass: frame.rot * self.centre_of_mass + frame.trans,
             inertia: frame.rot * self.inertia * frame.rot.transpose(),
         }
-    }
-
-    /// The same body with its frame turned by `rotation`, as [`Inertial::moved`].
-    #[cfg(feature = "usd")]
-    pub(crate) fn turned(&self, rotation: Quat) -> Inertial {
-        self.moved(&Transform {
-            rot: Mat3::from_quat(rotation),
-            trans: Vec3::ZERO,
-        })
     }
 
     /// The two bodies, given in one frame, as one.

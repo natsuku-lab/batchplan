@@ -855,21 +855,26 @@ fn body_mass(prim: &Prim, meters: f64, kilograms: f64) -> Result<LinkMass> {
     let diagonal = vec3(prim, "physics:diagonalInertia")?.filter(|d| d.max_element() > 0.0);
     let (Some(mass), Some(centre), Some(diagonal)) = (mass, centre, diagonal) else {
         return Ok(LinkMass::Unknown(
-            "its PhysicsMassAPI does not author all of its mass, centre of mass and inertia,              which PhysX then computes from its colliders"
+            "its PhysicsMassAPI does not author all of its mass, centre of mass and inertia, \
+             which PhysX then computes from its colliders"
                 .to_string(),
         ));
     };
+    // The principal axes turn the inertia; the centre of mass is in the body's own axes.
     let axes = quat(prim, "physics:principalAxes")?
         .filter(|q| q.length_squared() > 0.0)
         .unwrap_or(DQuat::IDENTITY)
         .normalize()
         .as_quat();
-    let body = Inertial {
+    let (turn, diagonal) = (
+        Mat3::from_quat(axes),
+        Mat3::from_diagonal((diagonal * kilograms * meters * meters).as_vec3()),
+    );
+    Ok(LinkMass::Given(Inertial {
         mass: (mass * kilograms) as f32,
         centre_of_mass: (centre * meters).as_vec3(),
-        inertia: Mat3::from_diagonal((diagonal * kilograms * meters * meters).as_vec3()),
-    };
-    Ok(LinkMass::Given(body.turned(axes)))
+        inertia: turn * diagonal * turn.transpose(),
+    }))
 }
 
 /// `NewtonMimicAPI` (follower = coef0 + coef1 * leader, coef0 in the follower's units, degrees for

@@ -427,14 +427,15 @@ under 1% is where the code sits. Every trajectory is the same to the bit (a dige
 maps of 212 plans, their stops, caps near their ends and 48 replans, on both machines and builds).
 
 On, the same examples with `--torque`, and `--payload 3` carrying a 3 kg block 6 cm out from the
-palm (the Panda's rating), two rounds, the best:
+palm (the Panda's rating), three rounds, the best, at a load of 5.7 to 10.5 on the Ryzen and 6.3 to
+8.1 on the M4 Pro:
 
 | | Ryzen, off | `--torque` | `--payload 3` | M4 Pro, off | `--torque` | `--payload 3` |
 |---|---:|---:|---:|---:|---:|---:|
-| Planned from rest (438) | 236 µs | 463 µs | 538 µs | 174 µs | 370 µs | 433 µs |
-| The hand's straight moves (121) | 180 µs | 420 µs | 424 µs | 125 µs | 325 µs | 331 µs |
-| Replanned while moving (61) | 348 µs | 605 µs | 839 µs | 255 µs | 476 µs | 669 µs |
-| Stopped a quarter of the way (438) | 741 µs | 931 µs | 1,147 µs | 558 µs | 716 µs | 901 µs |
+| Planned from rest (438) | 236 µs | 452 µs | 526 µs | 174 µs | 346 µs | 403 µs |
+| The hand's straight moves (121) | 180 µs | 425 µs | 429 µs | 125 µs | 323 µs | 325 µs |
+| Replanned while moving (61) | 348 µs | 593 µs | 830 µs | 255 µs | 453 µs | 646 µs |
+| Stopped a quarter of the way (438) | 741 µs | 933 µs | 1,147 µs | 558 µs | 715 µs | 899 µs |
 
 The time goes to the inverse dynamics at every stage, the table of `A`, `B` and `G` (one
 kinematics pass and one sweep per stage: 0.45 µs on the Ryzen and 0.37 µs on the M4 Pro for the
@@ -460,8 +461,6 @@ trajectory comes nearest, sampled at 1 kHz (a probe that is not among the exampl
 
 Timed without torque limits, the 3 kg motions under Franka's limits take 1.7201 s and break them;
 at 5 kg, gravity alone needs more than a joint has along 93 of the 110 paths, which are refused.
-On the tabletop reaches of `tests/trajectory.rs` with 5 kg under Franka's limits, each motion whose
-torque-blind timing breaks a limit is timed at 64% to 90% of that timing stretched until it fits.
 
 ```bash
 cargo run --release --example timing -- --torque

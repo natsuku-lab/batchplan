@@ -8,7 +8,10 @@ mod common;
 use std::f32::consts::{FRAC_PI_2, PI};
 
 use batchplan::rng::Rng;
-use batchplan::{CollisionWeights, Device, Pose, Robot, RobotOptions, SdfOptions, World};
+use batchplan::{
+    CollisionWeights, Device, JointState, Pose, Robot, RobotOptions, SdfOptions, TorqueOptions,
+    World,
+};
 use glam::{DAffine3, DMat3, DVec3, Quat, Vec3};
 
 fn affine(p: Pose) -> DAffine3 {
@@ -91,14 +94,18 @@ fn usd_follows_physics_conventions() {
 
 #[test]
 fn newton_ur5e_matches_the_mjcf_it_was_converted_from() {
+    let options = RobotOptions {
+        torque: Some(TorqueOptions::default()),
+        ..Default::default()
+    };
     let usd = Robot::load(
         common::asset("newton/universal_robots_ur5e/usd_structured/ur5e.usda"),
-        &RobotOptions::default(),
+        &options,
     )
     .unwrap();
     let mjcf = Robot::load(
         common::asset("menagerie/universal_robots_ur5e/ur5e.xml"),
-        &RobotOptions::default(),
+        &options,
     )
     .unwrap();
     assert_eq!(usd.joint_names(), mjcf.joint_names());
@@ -131,6 +138,30 @@ fn newton_ur5e_matches_the_mjcf_it_was_converted_from() {
     assert!(
         !usd.collision_model().spheres.is_empty(),
         "capsule colliders give spheres"
+    );
+    // Their masses, armature and torque limits: the torques that move them alike.
+    assert_eq!(usd.torque_limits(), mjcf.torque_limits());
+    let mut worst = 0.0f32;
+    for _ in 0..100 {
+        let mut draw =
+            |lo: f32, hi: f32| -> Vec<f32> { (0..6).map(|_| rng.range(lo, hi)).collect() };
+        let state = JointState {
+            position: draw(-3.0, 3.0),
+            velocity: draw(-2.0, 2.0),
+            acceleration: draw(-10.0, 10.0),
+        };
+        let (a, b) = (usd.torque(&state).unwrap(), mjcf.torque(&state).unwrap());
+        let largest = b.iter().fold(0.0f32, |m, t| m.max(t.abs()));
+        assert!(largest > 1.0, "the state needs torque");
+        let gap = a
+            .iter()
+            .zip(&b)
+            .fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
+        worst = worst.max(gap / largest);
+    }
+    assert!(
+        worst < 1e-4,
+        "USD and MJCF UR5e torques differ by {worst} of the largest"
     );
 }
 

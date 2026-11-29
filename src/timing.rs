@@ -71,7 +71,9 @@ pub struct PathTiming<'a> {
     pub hand_speeds: &'a [HandSpeed],
     /// What it holds: where the robot keeps torque limits
     /// ([`RobotOptions::torque`](crate::RobotOptions::torque)), it is timed carrying the object's
-    /// [`Held::payload`]. `None`: nothing.
+    /// [`Held::payload`]. Give the device for the robot without it: one whose robot has the object
+    /// attached ([`Held::attachment`]) carries its mass already, and an object with a payload in
+    /// that hand is an `Error::Input`. `None`: nothing.
     pub holding: Option<&'a Held>,
 }
 
@@ -875,7 +877,8 @@ impl Trajectory {
             });
             if let Some((j, torque, [lo, hi])) = over {
                 return Err(Error::Unsafe(format!(
-                    "joint {j} needs torque {torque}, past its limits [{lo}, {hi}]"
+                    "joint '{}' needs torque {torque}, past its limits [{lo}, {hi}]",
+                    robot.joint_names()[j]
                 )));
             }
         }

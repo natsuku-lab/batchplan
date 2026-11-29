@@ -12,9 +12,9 @@ use std::sync::LazyLock;
 use batchplan::rng::Rng;
 use batchplan::{
     CandidateStop, Contact, Device, Error, Gripper, GripperCalibration, HandConstraint, Held, Hold,
-    IkOptions, IkProblem, Obstacle, Pick, Place, Pose, Release, Robot, RobotOptions, SdfGrid,
-    ShapeGraspOptions, Surface, SurfaceGraspOptions, TaskFailure, TaskOptions, TaskPlan, TaskStep,
-    ToolPathStop, Touch, Trajectory, World, Worlds,
+    IkOptions, IkProblem, Inertial, Obstacle, Pick, Place, Pose, Release, Robot, RobotOptions,
+    SdfGrid, ShapeGraspOptions, Surface, SurfaceGraspOptions, TaskFailure, TaskOptions, TaskPlan,
+    TaskStep, ToolPathStop, TorqueOptions, Touch, Trajectory, World, Worlds,
 };
 use glam::{Mat3, Quat, Vec3};
 
@@ -415,6 +415,27 @@ fn a_task_none_of_whose_grasps_gets_through_says_where_and_why_each_stopped() {
     let f = pick_in(&device, scene(vec![cage]), tops(), &o).unwrap_err();
     assert!(stops(&f, TaskStep::Start, collides), "{f}");
     assert!(names(&f, 2), "{:?}", f.candidates);
+    // Lifting 40 kg, gravity alone breaks a torque limit: that pick stops at its timing, and the
+    // 0.5 kg pick in the same call goes through, as it would alone.
+    let options = RobotOptions {
+        torque: Some(TorqueOptions::default()),
+        ..common::panda_options()
+    };
+    let torqued = Robot::load(common::asset("franka/franka_panda.urdf"), &options).unwrap();
+    let device = Device::cpu(&torqued).unwrap();
+    let worlds = device.upload(&[scene(vec![])]).unwrap();
+    let box_ = Obstacle::cuboid(Vec3::ZERO, HALF);
+    let weighing = |kg: f32| Pick {
+        payload: Some(Inertial::solid(kg, &box_).unwrap()),
+        ..pick_from(&torqued, vec![top(), top_reversed(), top_across()])
+    };
+    let picked = batchplan::pick(&device, &worlds, &[weighing(0.5), weighing(40.0)], &o).unwrap();
+    assert!(picked.outcomes[0].is_ok(), "{:?}", picked.outcomes[0]);
+    let f = picked.outcomes[1].as_ref().unwrap_err();
+    assert!(
+        f.candidates.iter().all(|c| c.step == TaskStep::Timing),
+        "{f}"
+    );
 }
 
 #[test]

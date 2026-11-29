@@ -2,8 +2,9 @@
 
 MuJoCo compiles each model's masses, armature and joints itself, so this checks what the MJCF
 loader translates and the recursive Newton-Euler sweep together: on the Menagerie's Panda (its
-fingers one joint here, two held together there) and UR5e, and on a chain whose bodies take their
-masses from their geoms, a primitive of each kind and a mesh. Damping, friction, springs and
+fingers one joint here, two held together there) and UR5e, on a chain whose bodies take their
+masses from their geoms, a primitive of each kind and a mesh, and on one that takes them from
+geoms but for a body that has an `<inertial>` and no geoms. Damping, friction, springs and
 constraints are off on MuJoCo's side: batchplan's torques have none of them.
 """
 
@@ -43,6 +44,25 @@ SOLIDS = """<mujoco model="solids">
 </mujoco>
 """
 
+# Masses from geoms everywhere (`inertiafromgeom="true"`), where MuJoCo keeps the `<inertial>` of a
+# body with no geoms.
+FROM_GEOMS = """<mujoco model="from_geoms">
+  <compiler angle="radian" inertiafromgeom="true"/>
+  <worldbody>
+    <body name="a" pos="0 0 0.3">
+      <joint name="turn" axis="0 1 0"/>
+      <inertial pos="0.3 0 0.05" mass="2" diaginertia="0.01 0.02 0.03"/>
+      <body name="b" pos="0.4 0 0">
+        <joint name="lift" axis="0 1 0" range="-2 2"/>
+        <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.05"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator><motor joint="turn" ctrlrange="-30 30"/></actuator>
+</mujoco>
+"""
+INLINE = {"solids": SOLIDS, "from_geoms": FROM_GEOMS}
+
 
 def without_meshes(path, out):
     """The model at `path` without its mesh assets and the geoms of them, written to `out`.
@@ -60,13 +80,14 @@ def without_meshes(path, out):
 
 
 @pytest.mark.parametrize(
-    "name", ["franka_emika_panda/panda.xml", "universal_robots_ur5e/ur5e.xml", "solids"]
+    "name",
+    ["franka_emika_panda/panda.xml", "universal_robots_ur5e/ur5e.xml", "solids", "from_geoms"],
 )
 def test_inverse_dynamics_match_mujoco(name, tmp_path):
-    if name == "solids":
+    if name in INLINE:
         meshes = ASSETS / "franka/meshes/collision"
-        path = tmp_path / "solids.xml"
-        path.write_text(SOLIDS.format(meshes=meshes))
+        path = tmp_path / f"{name}.xml"
+        path.write_text(INLINE[name].format(meshes=meshes))
         compiled = path
     else:
         path = ASSETS / "menagerie" / name

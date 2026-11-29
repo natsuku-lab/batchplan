@@ -54,13 +54,17 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   path is TOPP's `A s̈ + B ṡ² + G`, from the recursive Newton-Euler algorithm at every stage.
   Loading with it refuses a robot whose moving links' masses are unknown, that gives no mass or no
   torque limit; `Qualification::massless` lists links with geometry and no mass. A path along
-  which gravity alone needs more torque than a joint has is `Error::Unsafe`, naming the joint.
-  `None`, the default, times every path as before, to the bit.
+  which gravity alone needs more torque than a joint has is `Error::Unsafe`, naming the joint; in
+  `pick` and `place` it is that candidate's own outcome, and a task none of whose candidates
+  remains stops at `TaskStep::Timing`. `None`, the default, times every path as before, to the
+  bit.
 - What a hand carries weighs on its timing: `Held::payload`, `AttachedObject::inertial` and
   `Pick::payload` take an `Inertial { mass, centre_of_mass, inertia }` (`Inertial::solid` spreads
   a mass through a shape), carried by tasks, `time`, a `Follower`'s replans and stops, and a robot
-  it is attached to. Without one, a held object weighs nothing. Hands that hold an object
-  together, and a handover, refuse a payload: how its weight is shared is not determined.
+  it is attached to. Without one, a held object weighs nothing. A payload in a hand whose object
+  the device's robot has attached already would count twice, and is an input error. Hands that
+  hold an object together, and a handover, refuse a payload: how its weight is shared is not
+  determined.
 - `Robot::torque(&JointState)`, the inverse dynamics at a state; `Robot::torque_limits()`;
   `Trajectory::torque_load(&robot)`, each joint's largest torque as a share of its limit.
 - Python: `TorqueOptions`, `Inertial`, `RobotOptions.torque`, `JointLimits.torque`,

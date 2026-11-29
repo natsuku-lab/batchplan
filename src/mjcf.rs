@@ -697,8 +697,9 @@ impl Builder<'_> {
             .inertia_from_geoms
             .unwrap_or_else(|| inertial.is_none());
         let least = self.compiler.bound_mass;
-        if from_geoms {
-            return self.geoms_mass(body, class);
+        // Without geoms that weigh, MuJoCo keeps the body's `<inertial>`.
+        if from_geoms && let Some(mass) = self.geoms_mass(body, class)? {
+            return Ok(mass);
         }
         let Some(i) = inertial else {
             return Ok(if least > 0.0 {
@@ -741,8 +742,8 @@ impl Builder<'_> {
     /// (`inertiagrouprange`). A mesh weighs as its convex hull (`inertia="convex"`), as itself
     /// (`"exact"`), or by MuJoCo's default (`"legacy"`), which is the mesh's own where it is
     /// convex and overestimates it where not: unknown there, as where a geom's mass is spread
-    /// otherwise (`shellinertia`, `inertia="shell"`).
-    fn geoms_mass(&self, body: &Element, class: &str) -> Result<LinkMass> {
+    /// otherwise (`shellinertia`, `inertia="shell"`). `None` where no geom weighs.
+    fn geoms_mass(&self, body: &Element, class: &str) -> Result<Option<LinkMass>> {
         let mut solids = vec![];
         for g in body.children("geom") {
             let a = Attrs(self.defaults.resolve(g, class)?);
@@ -751,7 +752,9 @@ impl Builder<'_> {
                 continue;
             }
             if a.get("shellinertia") == Some("true") {
-                return Ok(LinkMass::Unknown("a geom with shellinertia".to_string()));
+                return Ok(Some(LinkMass::Unknown(
+                    "a geom with shellinertia".to_string(),
+                )));
             }
             let mode = a.get("mesh").map(|mesh| (mesh, self.solids.get(mesh)));
             let (exact, convex_only) = match mode {
@@ -761,9 +764,9 @@ impl Builder<'_> {
                 Some((_, Some(m))) if m == "convex" => (false, false),
                 Some((_, Some(m))) if m == "exact" => (true, false),
                 Some((mesh, Some(m))) => {
-                    return Ok(LinkMass::Unknown(format!(
+                    return Ok(Some(LinkMass::Unknown(format!(
                         "mesh '{mesh}' with inertia=\"{m}\""
-                    )));
+                    ))));
                 }
             };
             let scalar = |name: &str| -> Result<Option<f32>> {
@@ -784,14 +787,7 @@ impl Builder<'_> {
             }
         }
         let least = self.compiler.bound_mass;
-        Ok(match solids.is_empty() {
-            true if least > 0.0 => LinkMass::Given(Inertial {
-                mass: least,
-                ..Inertial::MASSLESS
-            }),
-            true => LinkMass::Massless,
-            false => LinkMass::Solids { solids, least },
-        })
+        Ok((!solids.is_empty()).then_some(LinkMass::Solids { solids, least }))
     }
 
     /// Adds the collision geometry of a jointless body subtree to the scene.

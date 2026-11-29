@@ -577,6 +577,8 @@ pub(crate) enum TaskStep {
     Depart,
     /// The planned path from the start to where the move in begins.
     Transit,
+    /// Timing its motions: none keeps the joints' limits, as a torque gravity alone breaks.
+    Timing,
 }
 
 impl TaskStep {
@@ -589,6 +591,7 @@ impl TaskStep {
             batchplan::TaskStep::Approach => Self::Approach,
             batchplan::TaskStep::Depart => Self::Depart,
             batchplan::TaskStep::Transit => Self::Transit,
+            batchplan::TaskStep::Timing => Self::Timing,
             other => {
                 return Err(crate::error::Error::new_err(format!(
                     "batchplan reported a step these bindings don't know: {other:?}"
@@ -606,6 +609,7 @@ impl TaskStep {
             Self::Approach => batchplan::TaskStep::Approach,
             Self::Depart => batchplan::TaskStep::Depart,
             Self::Transit => batchplan::TaskStep::Transit,
+            Self::Timing => batchplan::TaskStep::Timing,
         }
     }
 }

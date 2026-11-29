@@ -35,7 +35,7 @@ use crate::constraint::{self, HandConstraint};
 use crate::device::{Contact, Device, Worlds};
 use crate::dynamics::{Carried, Inertial};
 use crate::edges::{self, Deferred, EdgeQuery, Search, Wanted};
-use crate::error::{Result, ensure_input, input};
+use crate::error::{Error, Result, ensure_input, input};
 use crate::gripper::Gripper;
 use crate::held::{self, Fitted, Grip, Held};
 use crate::ik::{self, IkFailure, IkOptions, IkProblem, IkResult};
@@ -486,6 +486,11 @@ pub enum TaskStep {
     /// The planned path from the start to where the move in begins. A task without its transit
     /// skips it.
     Transit,
+    /// Timing its motions: no timing keeps them within the joints' limits, as where gravity alone
+    /// needs more torque than a joint has carrying the object ([`RobotOptions::torque`]).
+    ///
+    /// [`RobotOptions::torque`]: crate::RobotOptions::torque
+    Timing,
 }
 
 const STEPS: [TaskStep; 6] = [
@@ -651,6 +656,7 @@ impl fmt::Display for TaskFailure {
             TaskStep::Approach,
             TaskStep::Depart,
             TaskStep::Transit,
+            TaskStep::Timing,
         ] {
             let here: Vec<&CandidateStop> =
                 self.candidates.iter().filter(|c| c.step == step).collect();
@@ -665,6 +671,7 @@ impl fmt::Display for TaskFailure {
                 TaskStep::Approach => "moving in",
                 TaskStep::Depart => "moving away",
                 TaskStep::Transit => "with no path from the start",
+                TaskStep::Timing => "timed past a joint's torque limit",
             };
             write!(f, "{} {} {doing}", if first { "" } else { "," }, here.len())?;
             first = false;
@@ -2696,11 +2703,16 @@ pub(crate) fn choose(
             meeting: c.giver.as_ref().map(|g| g.meeting),
         })
     };
-    let timed: Vec<TaskPlan> =
-        device.install(|| complete.par_iter().map(time).collect::<Result<_>>())?;
+    let timed: Vec<Result<TaskPlan>> = device.install(|| complete.par_iter().map(time).collect());
+    // A candidate whose motions no timing keeps within the limits (a torque gravity alone breaks)
+    // stops there, as one that fails a step does.
     let mut plans: Vec<Vec<TaskPlan>> = vec![vec![]; tasks];
     for (c, plan) in complete.iter().zip(timed) {
-        plans[c.task].push(plan);
+        match plan {
+            Ok(plan) => plans[c.task].push(plan),
+            Err(Error::Unsafe(_)) => {}
+            Err(other) => return Err(other),
+        }
     }
     Ok(plans
         .into_iter()
@@ -2711,7 +2723,7 @@ pub(crate) fn choose(
                 return Err(TaskFailure {
                     candidates: mine
                         .map(|c| CandidateStop {
-                            step: STEPS[c.passed],
+                            step: STEPS.get(c.passed).copied().unwrap_or(TaskStep::Timing),
                             why: c.stop,
                             contacts: c.contacts.clone(),
                             turned: None,
