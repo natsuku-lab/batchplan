@@ -2,9 +2,10 @@
 // Mirrors src/cpu.rs function for function. gpu.rs prepends the constants (obstacle kinds,
 // MAX_HISTORY, LINE_STEPS and line_search) and the shared structs (Params, Link, Sphere, Obstacle),
 // generated from their Rust definitions so the two sides cannot drift apart, and the code written
-// for the robot (`robot_wgsl`): MAX_DOF, HANDS, fk(), ee_pos(h), ee_rot(h), ee_jacobian(h),
-// mark_moving(h), collision(), and STACKED with the sizes of the system IK solves for hands that
-// share joints (STACK, STACK_JAC4, STACK_CHOL).
+// for the robot (`robot_wgsl`): MAX_DOF, FRAMES_IN_AUX, HANDS, fk(cfg), fk_barrier(),
+// ee_pos(cfg, h), ee_rot(cfg, h), ee_jacobian(cfg, h), mark_moving(h), collision(cfg, ...), and
+// STACKED with the sizes of the system IK solves for hands that share joints (STACK, STACK_JAC4,
+// STACK_CHOL).
 
 @group(0) @binding(0) var<uniform> P: Params;
 @group(0) @binding(1) var<storage, read> links: array<Link>;
@@ -258,8 +259,8 @@ fn hold_columns() {
 }
 
 // Hand h's Jacobian into `jac_p`/`jac_o`, and its damped normal matrix, factored, as a `Chol6`.
-fn hand_system(h: u32) -> Chol6 {
-    ee_jacobian(h);
+fn hand_system(cfg: u32, h: u32) -> Chol6 {
+    ee_jacobian(cfg, h);
     hold_columns();
     let d2 = P.damping * P.damping;
     var g = Gram(
@@ -361,11 +362,11 @@ fn pack_stack_rows(
 
 // The targeted hands' Jacobians into stack_jac and their damped normal matrix, factored, into
 // chol; returns the rows. Mirrors `stack_system` in cpu.rs.
-fn stack_system(target_base: u32) -> u32 {
+fn stack_system(cfg: u32, target_base: u32) -> u32 {
     var m = 0u;
     for (var h = 0u; h < HANDS; h++) {
         if (targets[target_base + h * 4u].w > 0.5) {
-            ee_jacobian(h);
+            ee_jacobian(cfg, h);
             hold_columns();
             for (var k = 0u; k < DOF4; k++) {
                 let i = k * 4u;
@@ -475,20 +476,25 @@ fn load_goals(item: u32, target_base: u32) {
 // -collision_step (grad - J^T (J J^T + damping^2 I)^-1 J grad). Hands on separate arms solve each
 // alone, the stacked system being block-diagonal; hands that share joints (STACKED) solve it
 // whole. Mirrors `ik_step` in cpu.rs.
-fn ik_step(target_base: u32, world: u32, lid: u32, lane: u32) {
+fn ik_step(cfg: u32, valid: bool, target_base: u32, world: u32, lid: u32, lane: u32) {
     let n = MAX_DOF;
-    fk();
+    if (!FRAMES_IN_AUX || (valid && lane == 0u)) {
+        fk(cfg);
+    }
+    fk_barrier();
     let pushes = P.collision_step > 0.0;
     if (pushes) {
         for (var j = 0u; j < n; j++) {
             grad[j] = 0.0;
         }
-        collision(world, P.w_world, P.w_self, P.margin, P.self_margin, true, lane);
+        if (!FRAMES_IN_AUX || valid) {
+            collision(cfg, world, P.w_world, P.w_self, P.margin, P.self_margin, true, lane);
+        }
         group_grad(lid);
     }
     // The lanes of a configuration split its collision gradient; the step from it is one piece of
     // work, which the first lane does and the others take the configuration from.
-    if (lane == 0u) {
+    if (lane == 0u && (!FRAMES_IN_AUX || valid)) {
         var dq: array<f32, MAX_DOF>;
         // One hand, the usual case, keeps its system in jac_p, jac_o and last_chol for the push: a
         // loop over hands around this code costs 4-10% of IK throughput on an M4 Pro's GPU. HANDS
@@ -497,13 +503,13 @@ fn ik_step(target_base: u32, world: u32, lid: u32, lane: u32) {
         var last_chol = Chol6();
         var rows = 0u;
         if (HANDS == 1u) {
-            let ep = goal_pos[0u].xyz - ee_pos(0u);
-            let eo = rot_log(goal_rot[0u] * transpose(ee_rot(0u))).xyz * P.rotation_weight;
-            last_chol = hand_system(0u);
+            let ep = goal_pos[0u].xyz - ee_pos(cfg, 0u);
+            let eo = rot_log(goal_rot[0u] * transpose(ee_rot(cfg, 0u))).xyz * P.rotation_weight;
+            last_chol = hand_system(cfg, 0u);
             let y = chol6_solve(last_chol, ep, eo);
             dq = jac_t(y[0], y[1]);
         } else if (STACKED) {
-            rows = stack_system(target_base);
+            rows = stack_system(cfg, target_base);
             var e: array<f32, STACK>;
             var r = 0u;
             for (var h = 0u; h < HANDS; h++) {
@@ -511,8 +517,8 @@ fn ik_step(target_base: u32, world: u32, lid: u32, lane: u32) {
                 let gp = targets[t];
                 if (gp.w > 0.5) {
                     let gr = mat3x3<f32>(targets[t + 1u].xyz, targets[t + 2u].xyz, targets[t + 3u].xyz);
-                    let ep = gp.xyz - ee_pos(h);
-                    let eo = rot_log(gr * transpose(ee_rot(h))).xyz * P.rotation_weight;
+                    let ep = gp.xyz - ee_pos(cfg, h);
+                    let eo = rot_log(gr * transpose(ee_rot(cfg, h))).xyz * P.rotation_weight;
                     e[r] = ep.x;
                     e[r + 1u] = ep.y;
                     e[r + 2u] = ep.z;
@@ -526,9 +532,9 @@ fn ik_step(target_base: u32, world: u32, lid: u32, lane: u32) {
         } else {
             for (var h = 0u; h < HANDS; h++) {
                 if (goal_pos[h].w > 0.5) {
-                    let ep = goal_pos[h].xyz - ee_pos(h);
-                    let eo = rot_log(goal_rot[h] * transpose(ee_rot(h))).xyz * P.rotation_weight;
-                    last_chol = hand_system(h);
+                    let ep = goal_pos[h].xyz - ee_pos(cfg, h);
+                    let eo = rot_log(goal_rot[h] * transpose(ee_rot(cfg, h))).xyz * P.rotation_weight;
+                    last_chol = hand_system(cfg, h);
                     let y = chol6_solve(last_chol, ep, eo);
                     dq = add_dof(dq, jac_t(y[0], y[1]));
                     last = h;
@@ -565,7 +571,7 @@ fn ik_step(target_base: u32, world: u32, lid: u32, lane: u32) {
                 push = null_part(last_chol);
                 for (var h = 0u; h < HANDS; h++) {
                     if (goal_pos[h].w > 0.5 && h != last) {
-                        push = add_dof(push, null_part(hand_system(h)));
+                        push = add_dof(push, null_part(hand_system(cfg, h)));
                     }
                 }
             }
@@ -706,16 +712,23 @@ fn evaluate_main(
 ) {
     let at = lane_of(item_index(gid, nwg), P.n_items);
     let item = at.x;
+    let valid = at.z == 1u;
     let n = MAX_DOF;
     for (var j = 0u; j < n; j++) {
         q[j] = qbuf[item * n + j];
         grad[j] = 0.0;
     }
-    fk();
-    let part = collision(item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, true, at.y);
+    if (!FRAMES_IN_AUX || (valid && at.y == 0u)) {
+        fk(at.x);
+    }
+    fk_barrier();
+    var part = vec3<f32>(0.0, FAR, FAR);
+    if (!FRAMES_IN_AUX || valid) {
+        part = collision(at.x, item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, true, at.y);
+    }
     let c = group_collision(lid, part);
     group_grad(lid);
-    if (at.z == 1u && at.y == 0u) {
+    if (valid && at.y == 0u) {
         let base = item * (3u + n);
         outbuf[base] = c.y;
         outbuf[base + 1u] = c.z;
@@ -746,13 +759,21 @@ fn clearance_main(
 ) {
     let at = lane_of(item_index(gid, nwg), P.n_items);
     let item = item_of(at.x);
+    let valid = at.z == 1u;
     let n = MAX_DOF;
     for (var j = 0u; j < n; j++) {
         q[j] = qbuf[item * n + j];
     }
-    fk();
-    let c = group_collision(lid, collision(item_world[item], 0.0, 0.0, 0.0, 0.0, false, at.y));
-    if (at.z == 1u && at.y == 0u) {
+    if (!FRAMES_IN_AUX || (valid && at.y == 0u)) {
+        fk(at.x);
+    }
+    fk_barrier();
+    var part = vec3<f32>(0.0, FAR, FAR);
+    if (!FRAMES_IN_AUX || valid) {
+        part = collision(at.x, item_world[item], 0.0, 0.0, 0.0, 0.0, false, at.y);
+    }
+    let c = group_collision(lid, part);
+    if (valid && at.y == 0u) {
         outbuf[item * 2u] = c.y;
         outbuf[item * 2u + 1u] = c.z;
     }
@@ -769,6 +790,7 @@ fn ik_main(
 ) {
     let at = lane_of(item_index(gid, nwg), P.n_items);
     let item = item_of(at.x);
+    let valid = at.z == 1u;
     let n = MAX_DOF;
     for (var j = 0u; j < n; j++) {
         q[j] = qbuf[item * n + j];
@@ -777,13 +799,13 @@ fn ik_main(
     let target_base = target_offset(item, 0u);
     load_goals(item, target_base);
     for (var it = 0u; it < P.iterations; it++) {
-        ik_step(target_base, world, lid, at.y);
+        ik_step(at.x, valid, target_base, world, lid, at.y);
     }
-    if (at.z == 1u && at.y == 0u) {
+    if (valid && at.y == 0u) {
         for (var j = 0u; j < n; j++) {
             qbuf[item * n + j] = q[j];
         }
-        fk();
+        fk(at.x);
         var errors = vec2<f32>(0.0);
         for (var h = 0u; h < HANDS; h++) {
             if (STACKED) {
@@ -791,13 +813,13 @@ fn ik_main(
                 let gp = targets[t];
                 if (gp.w > 0.5) {
                     let gr = mat3x3<f32>(targets[t + 1u].xyz, targets[t + 2u].xyz, targets[t + 3u].xyz);
-                    let pos_err = length(gp.xyz - ee_pos(h));
-                    let rot_err = rot_log(gr * transpose(ee_rot(h))).w;
+                    let pos_err = length(gp.xyz - ee_pos(at.x, h));
+                    let rot_err = rot_log(gr * transpose(ee_rot(at.x, h))).w;
                     errors = max(errors, vec2<f32>(pos_err, rot_err));
                 }
             } else if (goal_pos[h].w > 0.5) {
-                let pos_err = length(goal_pos[h].xyz - ee_pos(h));
-                let rot_err = rot_log(goal_rot[h] * transpose(ee_rot(h))).w;
+                let pos_err = length(goal_pos[h].xyz - ee_pos(at.x, h));
+                let rot_err = rot_log(goal_rot[h] * transpose(ee_rot(at.x, h))).w;
                 errors = max(errors, vec2<f32>(pos_err, rot_err));
             }
         }
@@ -922,11 +944,11 @@ override CONSTRAINED: bool = false;
 const CONSTRAINT_VEC4S: u32 = 5u;
 
 // Adds hand h's Jacobian, transposed, times the rate (linear, angular) into `grad`.
-fn add_hand_rate(h: u32, linear: vec3<f32>, angular: vec3<f32>) {
+fn add_hand_rate(cfg: u32, h: u32, linear: vec3<f32>, angular: vec3<f32>) {
     if (all(linear == vec3<f32>(0.0)) && all(angular == vec3<f32>(0.0))) {
         return;
     }
-    ee_jacobian(h);
+    ee_jacobian(cfg, h);
     for (var j = 0u; j < MAX_DOF; j++) {
         grad[j] += dot(linear, jac_p[j]) + dot(angular, jac_o[j]);
     }
@@ -952,7 +974,7 @@ fn angle_past(y: f32, x: f32, bound: f32) -> f32 {
 // The cost past item `item`'s constraints of the configuration last passed to fk(), as
 // Region::cost in constraint.rs; with `gradient`, adds its d(cost)/dq into `grad`. ee_jacobian()
 // reads P.rotation_weight, which constrained optimizations set to 1.
-fn constraint_cost(item: u32, gradient: bool) -> f32 {
+fn constraint_cost(cfg: u32, item: u32, gradient: bool) -> f32 {
     var cost = 0.0;
     let w = P.constraint_weight;
     for (var k = 0u; k < P.constraints; k++) {
@@ -967,8 +989,8 @@ fn constraint_cost(item: u32, gradient: bool) -> f32 {
         let yc = targets[t + 3u];
         let hand = u32(c.w);
         let relative = half.w >= 0.0;
-        let p = ee_pos(hand);
-        let r = ee_rot(hand);
+        let p = ee_pos(cfg, hand);
+        let r = ee_rot(cfg, hand);
         let reference = mat3x3<f32>(xc.xyz, yc.xyz, zc.xyz);
         // The frame where this configuration has it: the world's, or the other hand's.
         var s = reference;
@@ -976,8 +998,8 @@ fn constraint_cost(item: u32, gradient: bool) -> f32 {
         var axes = mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0));
         var origin = vec3<f32>(0.0);
         if (relative) {
-            let rf = ee_rot(u32(half.w));
-            origin = ee_pos(u32(half.w));
+            let rf = ee_rot(cfg, u32(half.w));
+            origin = ee_pos(cfg, u32(half.w));
             s = rf * reference;
             center = origin + rf * c.xyz;
             axes = rf;
@@ -1036,9 +1058,9 @@ fn constraint_cost(item: u32, gradient: bool) -> f32 {
             frame_angular -= g * (s * rate);
         }
         if (gradient) {
-            add_hand_rate(hand, hand_linear, hand_angular);
+            add_hand_rate(cfg, hand, hand_linear, hand_angular);
             if (relative) {
-                add_hand_rate(u32(half.w), frame_linear, frame_angular);
+                add_hand_rate(cfg, u32(half.w), frame_linear, frame_angular);
             }
         }
     }
@@ -1066,6 +1088,41 @@ fn traj_costs(
     @builtin(local_invocation_index) lid: u32,
 ) {
     let per_item = path_samples();
+    if (FRAMES_IN_AUX) {
+        let at = lane_of(item_index(gid, nwg), P.n_items * per_item);
+        let idx = at.x;
+        let item = idx / per_item;
+        let sample = idx % per_item;
+        let span = sample / P.samples;
+        let w = basis(sample_u(sample % P.samples));
+        let going = at.z == 1u && aux[over_at(item)] < 0.5;
+        let line_steps = LINE_STEPS;
+        for (var c = 0u; c < line_steps; c++) {
+            let alpha = line_search(c);
+            var part = vec3<f32>(0.0);
+            if (going) {
+                for (var j = 0u; j < MAX_DOF; j++) {
+                    q[j] = w.x * candidate(item, span, j, alpha) + w.y * candidate(item, span + 1u, j, alpha)
+                        + w.z * candidate(item, span + 2u, j, alpha) + w.w * candidate(item, span + 3u, j, alpha);
+                }
+                if (at.y == 0u) {
+                    fk(at.x);
+                }
+            }
+            fk_barrier();
+            if (going) {
+                part = collision(at.x, item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, false, at.y);
+                if (CONSTRAINED && at.y == 0u) {
+                    part.x += constraint_cost(at.x, item, false);
+                }
+            }
+            let c3 = group_collision(lid, part);
+            if (going && at.y == 0u) {
+                aux[costs_at(item) + c * per_item + sample] = c3.x;
+            }
+        }
+        return;
+    }
     let at = lane_of(item_index(gid, nwg), P.n_items * LINE_STEPS * per_item);
     let idx = at.x;
     let item = idx / (LINE_STEPS * per_item);
@@ -1082,10 +1139,10 @@ fn traj_costs(
             q[j] = w.x * candidate(item, span, j, alpha) + w.y * candidate(item, span + 1u, j, alpha)
                 + w.z * candidate(item, span + 2u, j, alpha) + w.w * candidate(item, span + 3u, j, alpha);
         }
-        fk();
-        part = collision(item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, false, at.y);
+        fk(at.x);
+        part = collision(at.x, item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, false, at.y);
         if (CONSTRAINED && at.y == 0u) {
-            part.x += constraint_cost(item, false);
+            part.x += constraint_cost(at.x, item, false);
         }
     }
     let c3 = group_collision(lid, part);
@@ -1348,7 +1405,7 @@ fn traj_samples(
     let n = MAX_DOF;
     let base = (item * P.points + span) * n;
     // A path whose optimization is over is left out; its lanes still meet at the barriers.
-    let going = aux[over_at(item)] < 0.5;
+    let going = (!FRAMES_IN_AUX || at.z == 1u) && aux[over_at(item)] < 0.5;
     for (var j = 0u; j < n; j++) {
         grad[j] = 0.0;
     }
@@ -1356,10 +1413,15 @@ fn traj_samples(
         for (var j = 0u; j < n; j++) {
             q[j] = w.x * qbuf[base + j] + w.y * qbuf[base + n + j] + w.z * qbuf[base + 2u * n + j] + w.w * qbuf[base + 3u * n + j];
         }
-        fk();
-        collision(item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, true, at.y);
+        if (!FRAMES_IN_AUX || at.y == 0u) {
+            fk(at.x);
+        }
+    }
+    fk_barrier();
+    if (going) {
+        collision(at.x, item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, true, at.y);
         if (CONSTRAINED && at.y == 0u) {
-            _ = constraint_cost(item, true);
+            _ = constraint_cost(at.x, item, true);
         }
     }
     group_grad(lid);
