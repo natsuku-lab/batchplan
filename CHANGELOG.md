@@ -14,13 +14,14 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   (`Qualification::ignored`, `IgnoredPair`) and why (`IgnoreReason`: adjacent, an SRDF, an MJCF
   `<contact><exclude>`, a given model's list, an attached object, spheres that overlap at the
   default configuration, or meshes never seen colliding in the fit's samples). With
-  `QualifyOptions::pair_meshes` (off by default; 2 to 30 s a robot on 32 threads of a Ryzen), each
-  pair the fit ignored on its spheres or samples also says what its meshes can do within the joint
-  limits (`PairMeshes`): proven apart by branch and bound on their distance, found meeting and the
-  deepest a search found, or neither. On the UR5e URDF, `base_link_inertia` and `upper_arm_link`
-  are ignored for overlapping at rest and meet up to 8.5 mm deep. In Python,
-  `qualify(pair_meshes=True)`, `Qualification.ignored`, `IgnoredPair`, `IgnoreReason` and
-  `PairMeshes`.
+  `QualifyOptions::pair_meshes` (off by default; up to 30 s a robot on 32 threads of a Ryzen), each
+  ignored pair but adjacent links and attached objects also says what its meshes can do within the
+  joint limits (`PairMeshes`): proven apart by branch and bound on their distance, found meeting
+  and the deepest a search found, or neither. On the UR5e URDF, `base_link_inertia` and
+  `upper_arm_link` are ignored for overlapping at rest and meet up to 8.5 mm deep. A listed pair
+  that meets is information, not an error: its author may ignore it on purpose, as where the
+  collision meshes overstate the links. In Python, `qualify(pair_meshes=True)`,
+  `Qualification.ignored`, `IgnoredPair`, `IgnoreReason` and `PairMeshes`.
 - The oracle (`python/oracle/`, `python -m oracle`): a two-armed robot of the repository's own
   in MuJoCo, driven through pick, place, handover, two-handed, bin, servo and follower tasks by
   the Python package alone, each measured in the simulator; a release check, not shipped

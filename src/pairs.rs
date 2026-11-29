@@ -18,8 +18,8 @@ use crate::spheres::{self, Depths, PairMeshes};
 /// What the meshes of each pair of links in `pairs` (`geometry`, per link, in its frame) can do
 /// within the joint limits, the random choices seeded by `seed`: [`meeting`] proves them apart
 /// or finds them touching; where it does neither, [`closest`] searches for contact. A pair found
-/// touching anywhere (by the proof, the search, or one of `SAMPLES` configurations of the joints
-/// between the two links drawn at random) is measured for how deep it goes ([`deepest`]).
+/// touching anywhere (by the proof, the search, or one of the configurations of the joints between
+/// the two links [`touching`] takes) is measured for how deep it goes ([`Probe::deepest`]).
 pub(crate) fn measure(
     robot: &Robot,
     geometry: &[Vec<TriMesh>],
@@ -59,9 +59,11 @@ pub(crate) fn measure(
         .collect()
 }
 
-/// Configurations [`touching`] draws for a pair: more than the 100,000 the depths it was checked
-/// against were sampled over (the deepest of each pair's contacts among 100,000 configurations of
-/// the whole robot), so that a contact as rare as one in 10,000 is drawn about thirteen times.
+/// Configurations [`touching`] takes for a pair, at most: more than the 100,000 the depths it was
+/// checked against were sampled over (the deepest of each pair's contacts among 100,000
+/// configurations of the whole robot), so that a contact as rare as one in 10,000 is drawn about
+/// thirteen times. A pair whose joints a grid covers more finely in fewer takes the grid instead
+/// ([`grid`]).
 const SAMPLES: usize = 1 << 17;
 
 /// Of [`touching`]'s contacts, how many [`Probe::deepest`] measures, spread evenly over them.
@@ -73,10 +75,11 @@ const CLIMBS: usize = 3;
 /// Depth measurements [`Probe::deepest`] makes in its climbs for one pair, at most.
 const CLIMB_WORK: usize = 600;
 
-/// Configurations at which the meshes of links `a` and `b` (`bodies`, per link) touch, of
-/// `SAMPLES` drawn at random over the joints that move them relative to each other (the others
-/// at the default), seeded by `seed`, in the order drawn: their bounding balls, then their hulls
-/// (less the hulls' slack), then the meshes themselves.
+/// Configurations at which the meshes of links `a` and `b` (`bodies`, per link) touch, in order,
+/// of those over the joints that move them relative to each other (the others at the default):
+/// the [`grid`] of the joints where it has no more than `SAMPLES` points, else `SAMPLES` drawn at
+/// random, seeded by `seed`. Their bounding balls first, then their hulls (less the hulls' slack),
+/// then the meshes themselves.
 fn touching(
     robot: &Robot,
     bodies: &[Option<Body>],
@@ -88,9 +91,30 @@ fn touching(
         return vec![];
     };
     let dofs = between(robot, a, b);
+    let steps = grid(robot, bodies, a, b, &dofs);
+    let count = steps.as_ref().map_or(SAMPLES, |steps| {
+        let points = steps.iter().map(|&n| n + 1);
+        points.fold(1usize, |all, n| all.saturating_mul(n))
+    });
+    let (steps, count) = match steps {
+        Some(steps) if count <= SAMPLES => (Some(steps), count),
+        _ => (None, SAMPLES),
+    };
     let draw = |k: usize| {
-        let mut rng = Rng::new(seed.wrapping_add((k as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
         let mut q = robot.default_q.clone();
+        if let Some(steps) = &steps {
+            // Point `k` of the grid, the first joint's index varying fastest.
+            let mut rest = k;
+            for (&dof, &n) in dofs.iter().zip(steps) {
+                let (lo, hi) = turns(robot, dof);
+                let at = rest % (n + 1);
+                rest /= n + 1;
+                let along = if n == 0 { 0.5 } else { at as f64 / n as f64 };
+                q[dof] = (lo + (hi - lo) * along) as f32;
+            }
+            return q;
+        }
+        let mut rng = Rng::new(seed.wrapping_add((k as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
         for &dof in &dofs {
             let (lo, hi) = turns(robot, dof);
             q[dof] = rng.range(lo as f32, hi as f32);
@@ -115,11 +139,62 @@ fn touching(
         }
         query::distance(&pa, &body_a.mesh, &pb, &body_b.mesh).is_ok_and(|d| d.distance <= 0.0)
     };
-    (0..SAMPLES)
+    (0..count)
         .into_par_iter()
         .map(draw)
         .filter(touches)
         .collect()
+}
+
+/// Per joint of `dofs` (those between links `a` and `b`, as [`between`] lists them), how many
+/// equal steps across its range move no point of either link (`bodies`, per link) farther than
+/// half of `SPACING`, the depth measure's resolution, while every other joint stays anywhere in
+/// its range: the joint's part of [`motion`] over the whole of the ranges, a turn's lever arm from
+/// its axis to the farthest of the links it carries times its travel each way (a slide's travel),
+/// over a quarter of the spacing. At the whole spacing, two pairs of a two-armed robot of dense
+/// meshes read 1 and 3.9 mm shallower than with `SAMPLES` drawn at random. `None` where that part
+/// is unbounded or not the joint's alone: a slide a continuous joint drives, or a continuous joint
+/// that drives a follower other than one for one.
+fn grid(
+    robot: &Robot,
+    bodies: &[Option<Body>],
+    a: usize,
+    b: usize,
+    dofs: &[usize],
+) -> Option<Vec<usize>> {
+    let (Some(body_a), Some(body_b)) = (&bodies[a], &bodies[b]) else {
+        return None;
+    };
+    let above = |link: usize| std::iter::successors(Some(link), |&l| robot.links[l].parent);
+    let common = above(b).find(|&l| above(a).any(|m| m == l))?;
+    let below = |link: usize| -> Vec<usize> { above(link).take_while(|&l| l != common).collect() };
+    let mut q = robot.default_q.clone();
+    for &dof in dofs {
+        let (lo, hi) = turns(robot, dof);
+        q[dof] = (0.5 * (lo + hi)) as f32;
+    }
+    let fk = robot.fk(&q);
+    let ball = |link: usize, body: &Body| (fk.rot[link] * body.ball.0 + fk.pos[link], body.ball.1);
+    let range = |dof: usize| turns(robot, dof);
+    let mut parts = vec![0.0; dofs.len()];
+    for (link, body) in [(a, body_a), (b, body_b)] {
+        let moved = motion(robot, ball(link, body), &below(link), (&q, &fk), range)?;
+        let narrowed: f64 = moved.terms.iter().map(|&(_, term)| term).sum();
+        // A joint whose part no cut narrows moves the link however the others are gridded.
+        if moved.total > narrowed * (1.0 + 1e-9) + 1e-12 {
+            return None;
+        }
+        for (dof, term) in moved.terms {
+            parts[dofs.binary_search(&dof).ok()?] += term;
+        }
+    }
+    let steps = |part: f64| (4.0 * part / f64::from(SPACING)).ceil();
+    Some(
+        parts
+            .into_iter()
+            .map(|part| steps(part).min(usize::MAX as f64) as usize)
+            .collect(),
+    )
 }
 
 /// What [`Probe::deepest`] measures depth with.

@@ -751,19 +751,20 @@ pub struct Qualification {
     pub massless: Vec<String>,
     /// Every pair of links the collision model never checks against each other, in the order of
     /// [`CollisionModel::ignored_pairs`](crate::CollisionModel::ignored_pairs), with why: a
-    /// contact between them goes unseen. With [`QualifyOptions::pair_meshes`], each the fit
-    /// decided on its spheres or samples also says what its meshes can do.
+    /// contact between them goes unseen. With [`QualifyOptions::pair_meshes`], each but adjacent
+    /// links and attached objects also says what its meshes can do.
     pub ignored: Vec<IgnoredPair>,
 }
 
 /// What [`Robot::qualify`](crate::Robot::qualify) measures besides the spheres.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct QualifyOptions {
-    /// For each ignored pair the fit decided on its spheres or samples
-    /// ([`IgnoreReason::OverlapAtDefault`], [`IgnoreReason::NeverColliding`]), what its meshes can
-    /// do within the joint limits ([`IgnoredPair::meshes`]). Off by default: it takes seconds,
-    /// 2 to 17 s for the repository's robots on 32 threads of a Ryzen and 30 s for a two-armed
-    /// robot of dense meshes.
+    /// For each ignored pair but [`IgnoreReason::Adjacent`] and [`IgnoreReason::Attached`] ones,
+    /// which touch by design, what its meshes can do within the joint limits
+    /// ([`IgnoredPair::meshes`]). A pair a model or a description lists that meets is information,
+    /// not an error: their author may ignore it on purpose, as where the collision meshes overstate
+    /// the links. Off by default: it takes seconds, up to 7 s for the repository's robots on 32
+    /// threads of a Ryzen and 30 s for a two-armed robot of dense meshes.
     pub pair_meshes: bool,
 }
 
@@ -776,7 +777,8 @@ pub struct IgnoredPair {
     /// Why the pair is never checked.
     pub reason: IgnoreReason,
     /// What its meshes can do within the joint limits, where asked for
-    /// ([`QualifyOptions::pair_meshes`]) and the pair was ignored on its spheres or samples.
+    /// ([`QualifyOptions::pair_meshes`]), the pair is neither adjacent nor attached, and both links
+    /// have geometry.
     pub meshes: Option<PairMeshes>,
 }
 

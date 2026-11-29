@@ -1655,8 +1655,9 @@ impl Robot {
     }
 
     /// Every pair the collision model ignores that names two of the robot's links, with why
-    /// ([`Qualification::ignored`]), and where `o` asks, what the meshes of each the fit decided on
-    /// its spheres or samples can do (`meshes_of` reads a link's).
+    /// ([`Qualification::ignored`]), and where `o` asks, what the meshes of each can do but those
+    /// of adjacent links, attached objects and links without geometry (`meshes_of` reads a
+    /// link's).
     fn ignored_pairs(
         &self,
         o: &spheres::QualifyOptions,
@@ -1680,21 +1681,25 @@ impl Robot {
         if !o.pair_meshes {
             return Ok(ignored);
         }
-        let fitted = |p: &spheres::IgnoredPair| {
-            let rule = matches!(p.reason, IgnoreReason::OverlapAtDefault);
-            rule || matches!(p.reason, IgnoreReason::NeverColliding { .. })
+        // A link and its parent, or an object and what holds it, touch by design.
+        let by_design = |p: &spheres::IgnoredPair| {
+            matches!(p.reason, IgnoreReason::Adjacent | IgnoreReason::Attached)
         };
-        let measured: Vec<usize> = (0..ignored.len())
-            .filter(|&k| fitted(&ignored[k]))
-            .collect();
         let geometry = self
             .links
             .iter()
             .map(meshes_of)
             .collect::<error::Result<Vec<_>>>()?;
-        let pairs: Vec<(usize, usize)> = (measured.iter())
-            .filter_map(|&k| Some((index(&ignored[k].links[0])?, index(&ignored[k].links[1])?)))
-            .collect();
+        // The pairs to measure, as link indices: those with geometry on both links.
+        let solid = |name: &str| index(name).filter(|&l| !geometry[l].is_empty());
+        let mut measured = vec![];
+        let mut pairs = vec![];
+        for (k, pair) in ignored.iter().enumerate().filter(|(_, p)| !by_design(p)) {
+            if let (Some(a), Some(b)) = (solid(&pair.links[0]), solid(&pair.links[1])) {
+                measured.push(k);
+                pairs.push((a, b));
+            }
+        }
         let found = crate::pairs::measure(self, &geometry, &pairs, self.sphere_options.rng_seed);
         for (k, meshes) in measured.into_iter().zip(found) {
             ignored[k].meshes = Some(meshes);

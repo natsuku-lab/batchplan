@@ -599,8 +599,8 @@ impl IgnoredPair {
     }
 
     /// What its meshes can do within the joint limits, a `PairMeshes`, where
-    /// `qualify(pair_meshes=True)` asked and the fit ignored the pair on its spheres or samples;
-    /// else `None`.
+    /// `qualify(pair_meshes=True)` asked, the pair is neither adjacent nor attached, and both links
+    /// have geometry; else `None`.
     #[getter]
     fn meshes(&self) -> Option<PairMeshes> {
         self.0.meshes.as_ref().map(PairMeshes::new)
@@ -1022,9 +1022,9 @@ impl Robot {
     /// never checked and why: what to check before planning with a new robot or a hand-tuned
     /// collision model. Measured against the geometry the spheres are fitted to, with
     /// `RobotOptions.spheres`' seed. It reads the mesh files, so it takes about as long as
-    /// fitting, and `pair_meshes` (off by default) seconds more: for each pair the fit ignored on
-    /// its spheres or samples, what its meshes can do (`IgnoredPair.meshes`). Raises `LoadError`
-    /// where a mesh cannot be read.
+    /// fitting, and `pair_meshes` (off by default) seconds more: for each ignored pair but adjacent
+    /// links and attached objects, what its meshes can do (`IgnoredPair.meshes`). Raises
+    /// `LoadError` where a mesh cannot be read.
     #[pyo3(signature = (pair_meshes = false))]
     fn qualify(&self, py: Python<'_>, pair_meshes: bool) -> PyResult<Qualification> {
         let o = batchplan::QualifyOptions { pair_meshes };
