@@ -10,7 +10,7 @@ use fearless_simd::{Level, Simd, f32x8};
 use glam::{Mat3, Vec3};
 
 use crate::constraint::Region;
-use crate::cpu::{CpuWorld, GridBox, Prepared};
+use crate::cpu::{CpuWorld, GridBox, PlacedGrid, Prepared};
 use crate::robot::{JointKind, Robot};
 use crate::sdf;
 use crate::world::FAR;
@@ -602,14 +602,11 @@ impl Lanes {
             let bc = M3::load(simd, &s.rot[link])
                 .times(Vec3::new(b[0], b[1], b[2]))
                 .add(V3::load(simd, &s.pos[link]));
-            for (k, o) in world.obstacles.iter().enumerate() {
-                if world.touch.contains(k, link) {
+            for (j, o) in world.primitives.iter().enumerate() {
+                if world.primitive_touch.contains(j, link) {
                     continue;
                 }
-                let gap = match o {
-                    Prepared::Sdf { .. } => grid_gap(&world.boxes[k], bc, b[3]),
-                    _ => distance(o, bc) - b[3],
-                };
+                let gap = distance(o, bc) - b[3];
                 let near = gap.simd_le(zero);
                 if near.any_true() {
                     wmin =
@@ -618,6 +615,9 @@ impl Lanes {
                     wmin = wmin.min(gap);
                 }
             }
+        }
+        if !world.grids.is_empty() {
+            wmin = wmin.min(self.grids_clearance(simd, world, s));
         }
         let mut smin = far;
         for (a, b, spheres) in &self.pairs {
@@ -719,8 +719,8 @@ impl Lanes {
         for &(link, first, end, b) in self.world_links.iter().rev() {
             let bc = self.bound_center(simd, link, s);
             let reach = margin + b[3];
-            let near = world.obstacles.iter().zip(&world.bounds).enumerate();
-            for (k, (o, bound)) in near {
+            let near = world.primitives.iter().zip(&world.bounds).enumerate();
+            for (j, (o, bound)) in near {
                 // The sphere around the obstacle out of reach first, which most are: a fraction of
                 // the exact test, which follows. Then whether the link may touch it.
                 let r = reach + bound.radius;
@@ -729,16 +729,12 @@ impl Lanes {
                     .length_squared()
                     .simd_lt(r * r)
                     .any_true()
-                    || world.touch.contains(k, link)
+                    || world.primitive_touch.contains(j, link)
                 {
                     continue;
                 }
                 // Within the link's bounding sphere's reach of an obstacle, check its spheres.
-                let reached = match o {
-                    Prepared::Sdf { .. } => grid_reached(&world.boxes[k], bc, reach),
-                    _ => within(o, bc, reach),
-                };
-                if !reached.any_true() {
+                if !within(o, bc, reach).any_true() {
                     continue;
                 }
                 self.place(simd, link, s);
@@ -749,6 +745,9 @@ impl Lanes {
                     }
                 }
             }
+        }
+        if !world.grids.is_empty() && !self.grids_keep(simd, world, margin, s) {
+            return false;
         }
         let apart = F::simd_from(simd, apart);
         for ((a, b, _), (tight, groups)) in self.pairs.iter().zip(&self.pair_groups) {
@@ -802,6 +801,82 @@ impl Lanes {
             }
         }
         true
+    }
+
+    /// `clearance`'s least world clearance from the world's distance grids. Out of line, entered
+    /// at the caller's SIMD level again (`vectorize`), so that the loop over primitives every world
+    /// runs carries nothing of a grid's.
+    #[inline(never)]
+    fn grids_clearance<S: Simd>(&self, simd: S, world: &CpuWorld, s: &LaneScratch) -> F<S> {
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                let zero = F::splat(simd, 0.0);
+                let mut wmin = F::splat(simd, FAR);
+                for &(link, first, end, b) in &self.world_links {
+                    let bc = M3::load(simd, &s.rot[link])
+                        .times(Vec3::new(b[0], b[1], b[2]))
+                        .add(V3::load(simd, &s.pos[link]));
+                    for (j, g) in world.grids.iter().enumerate() {
+                        if world.grid_touch.contains(j, link) {
+                            continue;
+                        }
+                        let gap = grid_gap(&g.bounds, bc, b[3]);
+                        let near = gap.simd_le(zero);
+                        wmin = wmin.min(if near.any_true() {
+                            let mut least = F::splat(simd, FAR);
+                            for i in first..end {
+                                let p = V3::load(simd, &s.centers[i]);
+                                least = least.min(grid_values(g, p) - self.radius[i]);
+                            }
+                            near.select(least, gap)
+                        } else {
+                            gap
+                        });
+                    }
+                }
+                wmin
+            },
+        )
+    }
+
+    /// Whether every lane keeps `margin` from the world's distance grids, as `keeps` judges the
+    /// primitives. Out of line, as `grids_clearance` is.
+    #[inline(never)]
+    fn grids_keep<S: Simd>(
+        &self,
+        simd: S,
+        world: &CpuWorld,
+        margin: F<S>,
+        s: &mut LaneScratch,
+    ) -> bool {
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                for &(link, first, end, b) in self.world_links.iter().rev() {
+                    let bc = self.bound_center(simd, link, s);
+                    let reach = margin + b[3];
+                    for (j, g) in world.grids.iter().enumerate() {
+                        if world.grid_touch.contains(j, link)
+                            || !grid_reached(&g.bounds, bc, reach).any_true()
+                        {
+                            continue;
+                        }
+                        self.place(simd, link, s);
+                        for i in first..end {
+                            let p = V3::load(simd, &s.centers[i]);
+                            if grid_values(g, p)
+                                .simd_lt(margin + self.radius[i])
+                                .any_true()
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                true
+            },
+        )
     }
 }
 
@@ -928,7 +1003,7 @@ fn within<S: Simd>(o: &Prepared, p: V3<S>, r: F<S>) -> fearless_simd::mask32x8<S
             let reach = r + radius;
             (l.x * l.x + l.y * l.y + z * z).simd_lt(reach * reach)
         }
-        Prepared::Cylinder { .. } | Prepared::Sdf { .. } => distance(o, p).simd_lt(r),
+        Prepared::Cylinder { .. } => distance(o, p).simd_lt(r),
     }
 }
 
@@ -1040,23 +1115,22 @@ fn distance<S: Simd>(o: &Prepared, p: V3<S>) -> F<S> {
             let z = l.z - l.z.max(-h).min(h);
             (l.x * l.x + l.y * l.y + z * z).sqrt() - radius
         }
-        Prepared::Sdf {
-            rot,
-            center,
-            ref grid,
-        } => {
-            let (x, y, z): ([f32; LANES], [f32; LANES], [f32; LANES]) =
-                (p.x.into(), p.y.into(), p.z.into());
-            // The lookup `world::sdf_distance` makes, without its gradient.
-            let into = rot.transpose();
-            F::simd_from(
-                simd,
-                std::array::from_fn::<f32, LANES, _>(|l| {
-                    sdf::grid_value(grid, into * (Vec3::new(x[l], y[l], z[l]) - center))
-                }),
-            )
-        }
     }
+}
+
+/// The values of `g` at `p` in every lane: the lookup `world::sdf_distance` makes, without its
+/// gradient.
+#[inline(always)]
+fn grid_values<S: Simd>(g: &PlacedGrid, p: V3<S>) -> F<S> {
+    let (x, y, z): ([f32; LANES], [f32; LANES], [f32; LANES]) =
+        (p.x.into(), p.y.into(), p.z.into());
+    let into = g.rot.transpose();
+    F::simd_from(
+        p.x.simd,
+        std::array::from_fn::<f32, LANES, _>(|l| {
+            sdf::grid_value(&g.grid, into * (Vec3::new(x[l], y[l], z[l]) - g.center))
+        }),
+    )
 }
 
 #[cfg(test)]

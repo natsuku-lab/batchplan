@@ -114,8 +114,9 @@ impl CpuBackend {
     }
 }
 
-/// Obstacle with its rotation matrix precomputed. An `upright` box is turned about the world's z
-/// axis only, so its z axis is the world's and the SIMD lanes rotate points in the plane alone.
+/// A primitive obstacle with its rotation matrix precomputed. An `upright` box is turned about the
+/// world's z axis only, so its z axis is the world's and the SIMD lanes rotate points in the plane
+/// alone. Distance grids are kept apart (`PlacedGrid`).
 pub(crate) enum Prepared {
     Cuboid {
         rot: Mat3,
@@ -139,17 +140,19 @@ pub(crate) enum Prepared {
         radius: f32,
         half_length: f32,
     },
-    Sdf {
-        rot: Mat3,
-        center: Vec3,
-        grid: Arc<SdfGrid>,
-    },
+}
+
+/// A distance grid placed in a world (turned by `rot` about `center`), with its box.
+pub(crate) struct PlacedGrid {
+    pub(crate) rot: Mat3,
+    pub(crate) center: Vec3,
+    pub(crate) grid: Arc<SdfGrid>,
+    pub(crate) bounds: GridBox,
 }
 
 /// The box a distance grid's points fill (`mid`, `half`, turned by `rot`) and what the grid's
 /// values outside it are at least, less the distance to the box (`sunk`): what rules a grid out
-/// for a link far from it. Kept beside the obstacles (`CpuWorld::boxes`), so that an obstacle's
-/// record stays as small as the checks of worlds without grids have always scanned.
+/// for a link far from it.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct GridBox {
     pub(crate) rot: Mat3,
@@ -173,7 +176,7 @@ impl GridBox {
 
 impl Prepared {
     /// A sphere around the obstacle, a hair wide, so a test against it never rules out what the
-    /// exact test would not. A distance grid has none: its box rules it out (`grid_gap`).
+    /// exact test would not.
     fn bounding_sphere(&self) -> BoundingSphere {
         let (center, radius) = match *self {
             Prepared::Cuboid { center, half, .. } => (center, half.length()),
@@ -190,7 +193,6 @@ impl Prepared {
                 half_length,
                 ..
             } => (center, radius + half_length),
-            Prepared::Sdf { center, .. } => (center, f32::INFINITY),
         };
         BoundingSphere {
             center,
@@ -206,16 +208,30 @@ pub(crate) struct BoundingSphere {
     pub(crate) radius: f32,
 }
 
-/// A world's obstacles, prepared, and the sphere around each, which checks (`Lanes::keeps`) test
-/// first: most obstacles are out of reach of a link, and the spheres, kept apart from the
-/// obstacles, scan faster than the obstacles' whole records. With them, the links that may touch
-/// each obstacle, which every check skips.
+/// Consecutive obstacles of a world of one kind: `first..end` of its grids, or of its primitives,
+/// the first of them its obstacle `obstacle`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Run {
+    pub(crate) grids: bool,
+    pub(crate) first: usize,
+    pub(crate) end: usize,
+    pub(crate) obstacle: usize,
+}
+
+/// A world's obstacles, prepared, split by kind once: the primitives, with the sphere around each,
+/// which checks (`Lanes::keeps`) test first, and the distance grids. The checks take the
+/// primitives in loops in which grids do not appear, and the grids in functions of their own, so
+/// that what a grid needs is no part of the code every world runs. Where a check's result depends
+/// on the order it takes obstacles in (a sum of costs), it takes them in the world's order, a run
+/// of one kind at a time (`runs`). With them, the links that may touch each obstacle, which every
+/// check skips: by primitive, by grid and by the world's obstacle.
 pub(crate) struct CpuWorld {
-    pub(crate) obstacles: Vec<Prepared>,
+    pub(crate) primitives: Vec<Prepared>,
     pub(crate) bounds: Vec<BoundingSphere>,
-    /// In a world that holds a distance grid, each grid's box at its obstacle's index, unread for
-    /// the other obstacles; none in a world without one.
-    pub(crate) boxes: Vec<GridBox>,
+    pub(crate) grids: Vec<PlacedGrid>,
+    pub(crate) runs: Vec<Run>,
+    pub(crate) primitive_touch: LinkSets,
+    pub(crate) grid_touch: LinkSets,
     pub(crate) touch: LinkSets,
 }
 
@@ -228,11 +244,11 @@ pub(crate) fn prepare(robot: &Robot, worlds: &[World]) -> Result<CpuWorlds> {
         .iter()
         .enumerate()
         .map(|(i, s)| {
-            let mut grids = false;
-            let obstacles: Vec<Prepared> = s
-                .obstacles
-                .iter()
-                .map(|o| match *o {
+            let (mut primitives, mut grids) = (vec![], vec![]);
+            let (mut primitive_obstacles, mut grid_obstacles) = (vec![], vec![]);
+            let mut runs: Vec<Run> = vec![];
+            for (k, o) in s.obstacles.iter().enumerate() {
+                let prepared = match *o {
                     Obstacle::Cuboid {
                         center,
                         half_extents,
@@ -241,72 +257,85 @@ pub(crate) fn prepare(robot: &Robot, worlds: &[World]) -> Result<CpuWorlds> {
                         let rot = world::frame(rotation);
                         let upright =
                             rot.z_axis == Vec3::Z && rot.x_axis.z == 0.0 && rot.y_axis.z == 0.0;
-                        Prepared::Cuboid {
+                        Some(Prepared::Cuboid {
                             rot,
                             center,
                             half: half_extents,
                             upright,
-                        }
+                        })
                     }
-                    Obstacle::Sphere { center, radius } => Prepared::Sphere { center, radius },
+                    Obstacle::Sphere { center, radius } => {
+                        Some(Prepared::Sphere { center, radius })
+                    }
                     Obstacle::Cylinder {
                         center,
                         rotation,
                         radius,
                         half_height,
-                    } => Prepared::Cylinder {
+                    } => Some(Prepared::Cylinder {
                         rot: world::frame(rotation),
                         center,
                         radius,
                         half_height,
-                    },
+                    }),
                     Obstacle::Capsule {
                         center,
                         rotation,
                         radius,
                         half_length,
-                    } => Prepared::Capsule {
+                    } => Some(Prepared::Capsule {
                         rot: world::frame(rotation),
                         center,
                         radius,
                         half_length,
-                    },
+                    }),
                     Obstacle::Sdf {
                         ref grid,
                         center,
                         rotation,
                     } => {
-                        grids = true;
-                        Prepared::Sdf {
-                            rot: world::frame(rotation),
+                        let rot = world::frame(rotation);
+                        grids.push(PlacedGrid {
+                            rot,
                             center,
                             grid: grid.clone(),
-                        }
+                            bounds: GridBox::of(grid, rot, center),
+                        });
+                        grid_obstacles.push(k);
+                        None
                     }
-                })
-                .collect();
-            // A world without a grid keeps no boxes: its upload does what it did before grids had
-            // them.
-            let box_of = |o: &Prepared| match *o {
-                Prepared::Sdf {
-                    rot,
-                    center,
-                    ref grid,
-                } => GridBox::of(grid, rot, center),
-                _ => GridBox::default(),
-            };
-            let boxes: Vec<GridBox> = match grids {
-                true => obstacles.iter().map(box_of).collect(),
-                false => vec![],
-            };
-            let bounds = obstacles.iter().map(Prepared::bounding_sphere).collect();
+                };
+                let is_grid = prepared.is_none();
+                if let Some(prepared) = prepared {
+                    primitives.push(prepared);
+                    primitive_obstacles.push(k);
+                }
+                let at = if is_grid {
+                    grids.len()
+                } else {
+                    primitives.len()
+                };
+                match runs.last_mut() {
+                    Some(run) if run.grids == is_grid => run.end = at,
+                    _ => runs.push(Run {
+                        grids: is_grid,
+                        first: at - 1,
+                        end: at,
+                        obstacle: k,
+                    }),
+                }
+            }
+            let bounds = primitives.iter().map(Prepared::bounding_sphere).collect();
             let touch = s
                 .touch_sets(robot)
                 .map_err(|e| Error::Input(format!("world {i}: {e}")))?;
             Ok(CpuWorld {
-                obstacles,
+                primitives,
                 bounds,
-                boxes,
+                grids,
+                runs,
+                primitive_touch: touch.of(&primitive_obstacles),
+                grid_touch: touch.of(&grid_obstacles),
                 touch,
             })
         })
@@ -389,11 +418,14 @@ struct Stack {
 }
 
 /// Signed distance from `o` to `p` and its gradient. Mirrors `obstacle_distance` in kernels.wgsl.
-// Out of line: inlined, as an x86 build of sixteen codegen units then has it, IK took 0.5% to 0.8%
-// longer on the Ryzen. The three other builds (one unit, and the M4 Pro's) keep it out of line
-// either way, to the same code.
-#[inline(never)]
-fn obstacle_distance(o: &Prepared, p: Vec3) -> (f32, Vec3) {
+// In line in the loops over primitives, which hold no grid: against the call `collision` made
+// before, `evaluate` takes 17% to 23% less time on the Ryzen and 16% to 19% on the M4 Pro, IK 11%
+// to 17% and 12% to 14%, trajectory optimization 37% to 40% and 34% to 36%. Out of line, the
+// Ryzen lost 75% to 89% wherever the function read the point's y and z in one load from the
+// caller's two stores of it, which it cannot forward.
+#[inline(always)]
+fn obstacle_distance(o: &Prepared, p: &Vec3) -> (f32, Vec3) {
+    let p = *p;
     match *o {
         Prepared::Cuboid {
             rot, center, half, ..
@@ -411,34 +443,6 @@ fn obstacle_distance(o: &Prepared, p: Vec3) -> (f32, Vec3) {
             radius,
             half_length,
         } => world::capsule_distance(rot, center, radius, half_length, p),
-        Prepared::Sdf {
-            rot,
-            center,
-            ref grid,
-        } => grid_distance(rot, center, grid, p),
-    }
-}
-
-/// A distance grid's lookup (`world::sdf_distance`).
-// Out of line: inlined into `obstacle_distance`, it gives every check of a box or a sphere its
-// stack frame and saved registers. On the Ryzen, at one codegen unit and at sixteen, `evaluate`
-// took 69% to 89% longer, IK 53% to 74% and trajectory optimization 140% to 170%; on the M4 Pro,
-// 4% to 7%, 2% to 6% and 5%.
-#[inline(never)]
-fn grid_distance(rot: Mat3, center: Vec3, grid: &SdfGrid, p: Vec3) -> (f32, Vec3) {
-    world::sdf_distance(rot, center, grid, p)
-}
-
-/// Distance without a gradient: a grid's value alone, which costs less than its gradient.
-fn obstacle_value(o: &Prepared, p: Vec3) -> f32 {
-    match *o {
-        Prepared::Sdf {
-            rot,
-            center,
-            ref grid,
-            ..
-        } => sdf::grid_value(grid, rot.transpose() * (p - center)),
-        _ => obstacle_distance(o, p).0,
     }
 }
 
@@ -447,18 +451,45 @@ fn obstacle_value(o: &Prepared, p: Vec3) -> f32 {
 /// values outside the box may lie below the distance to it. A grid's values are interpolated, so
 /// its own distance from `p` bounds nothing. Mirrors `grid_gap` in the kernels of worlds with
 /// grids.
-// Out of line, as the grid's lookup is (`grid_distance`): inlined into `collision`'s loop over the
-// obstacles, it cost worlds without a grid, against the copy of the checks they had of their own,
-// 2.3% more instructions in `evaluate` and 1.4% in trajectory optimization on the M4 Pro (out of
-// line, 1.0% and 0.4%), and IK and trajectory optimization 1.2% and 1.7% on the Ryzen (0.4%,
-// 0.6%), at one codegen unit.
-#[inline(never)]
 pub(crate) fn grid_gap(grid: &GridBox, p: Vec3, radius: f32) -> f32 {
     world::box_distance(grid.rot, grid.mid, grid.half, p)
         .0
         .max(0.0)
         - radius
         + grid.sunk
+}
+
+/// Sphere `$s`'s part, at distance `$dist` from an obstacle along `$g`, of `collision`'s world
+/// clearance `$wmin`, its cost `$cost` and link `$link`'s wrench: written where `collision` takes
+/// the primitives and where `grid_run` takes the grids, so that each is the code it was.
+macro_rules! world_sphere {
+    (
+        $robot:ident,
+        $w:ident,
+        $sc:ident,
+        $s:ident,
+        $link:ident,
+        $dist:expr,
+        $g:expr,
+        $cost:ident,
+        $wmin:ident,
+        $touched:ident,
+        $force:ident,
+        $moment:ident
+    ) => {{
+        let d = $dist - $robot.spheres[$s].radius;
+        $wmin = $wmin.min(d);
+        let pen = $w.margin - d;
+        if pen > 0.0 {
+            $cost += $w.world * pen * pen;
+            if GRADIENT {
+                let f = -2.0 * $w.world * pen * $g;
+                $force[$link] += f;
+                $moment[$link] += $sc[$s].cross(f);
+                $touched = true;
+            }
+        }
+    }};
 }
 
 /// Collision cost of the configuration behind `fk`; adds d(cost)/dq into `grad`.
@@ -500,31 +531,37 @@ fn collision<const GRADIENT: bool, const CLEARANCE: bool>(
         }
         let b = robot.link_bounds[link];
         let bc = rot[link] * Vec3::new(b[0], b[1], b[2]) + pos[link];
-        for (k, o) in world.obstacles.iter().enumerate() {
-            if world.touch.contains(k, link) {
+        // The world's obstacles in their order, a run of one kind at a time, so that the cost sums
+        // in that order.
+        for run in &world.runs {
+            if run.grids {
+                (cost, wmin, touched) = grid_run::<GRADIENT>(
+                    robot,
+                    world,
+                    run,
+                    (link, bc, b[3]),
+                    sc,
+                    w,
+                    (cost, wmin, touched),
+                    (force.as_mut_slice(), moment.as_mut_slice()),
+                );
                 continue;
             }
-            let gap = match o {
-                Prepared::Sdf { .. } => grid_gap(&world.boxes[k], bc, b[3]),
-                _ => obstacle_distance(o, bc).0 - b[3],
-            };
-            if gap > world_gate {
-                wmin = wmin.min(gap);
-                continue;
-            }
-            for s in first as usize..(first + count) as usize {
-                let (dist, g) = obstacle_distance(o, sc[s]);
-                let d = dist - robot.spheres[s].radius;
-                wmin = wmin.min(d);
-                let pen = w.margin - d;
-                if pen > 0.0 {
-                    cost += w.world * pen * pen;
-                    if GRADIENT {
-                        let f = -2.0 * w.world * pen * g;
-                        force[link] += f;
-                        moment[link] += sc[s].cross(f);
-                        touched = true;
-                    }
+            for j in run.first..run.end {
+                if world.primitive_touch.contains(j, link) {
+                    continue;
+                }
+                let o = &world.primitives[j];
+                let gap = obstacle_distance(o, &bc).0 - b[3];
+                if gap > world_gate {
+                    wmin = wmin.min(gap);
+                    continue;
+                }
+                for s in first as usize..(first + count) as usize {
+                    let (dist, g) = obstacle_distance(o, &sc[s]);
+                    world_sphere!(
+                        robot, w, sc, s, link, dist, g, cost, wmin, touched, force, moment
+                    );
                 }
             }
         }
@@ -631,6 +668,47 @@ fn collision<const GRADIENT: bool, const CLEARANCE: bool>(
     }
 }
 
+/// `collision`'s loop over obstacles for the distance grids of `run`, against `link`'s spheres
+/// about `bc` within `radius` of it: the cost, the world clearance and whether a wrench was added,
+/// from those so far. Out of line, so that the loop over primitives every world runs carries
+/// nothing of a grid's.
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what `collision`'s loop over obstacles holds for the grids it hands over"
+)]
+fn grid_run<const GRADIENT: bool>(
+    robot: &Robot,
+    world: &CpuWorld,
+    run: &Run,
+    (link, bc, radius): (usize, Vec3, f32),
+    sc: &[Vec3],
+    w: &CollisionWeights,
+    (mut cost, mut wmin, mut touched): (f32, f32, bool),
+    (force, moment): (&mut [Vec3], &mut [Vec3]),
+) -> (f32, f32, bool) {
+    let [first, count] = robot.sphere_ranges[link];
+    let world_gate = w.margin.max(0.0);
+    for j in run.first..run.end {
+        if world.grid_touch.contains(j, link) {
+            continue;
+        }
+        let g = &world.grids[j];
+        let gap = grid_gap(&g.bounds, bc, radius);
+        if gap > world_gate {
+            wmin = wmin.min(gap);
+            continue;
+        }
+        for s in first as usize..(first + count) as usize {
+            let (dist, gradient) = world::sdf_distance(g.rot, g.center, &g.grid, sc[s]);
+            world_sphere!(
+                robot, w, sc, s, link, dist, gradient, cost, wmin, touched, force, moment
+            );
+        }
+    }
+    (cost, wmin, touched)
+}
+
 /// Every link and obstacle, and every pair of links checked against each other, whose spheres
 /// come nearer than `within` at the configuration behind `fk` in `world`, nearest first
 /// (`Device::contacts`): `collision`'s distances, without its gates, skipping what it skips.
@@ -645,21 +723,31 @@ pub(crate) fn contacts(robot: &Robot, world: &CpuWorld, fk: &Fk, within: f32) ->
         if count == 0 || robot.links[link].chain.is_empty() {
             continue;
         }
-        for (k, o) in world.obstacles.iter().enumerate() {
-            if world.touch.contains(k, link) {
-                continue;
-            }
-            let mut distance = FAR;
-            for s in first as usize..(first + count) as usize {
-                let d = obstacle_value(o, center(s));
-                distance = distance.min(d - robot.spheres[s].radius);
-            }
-            if distance < within {
-                out.push(Contact::World {
-                    link: name(link),
-                    obstacle: k,
-                    distance,
-                });
+        // In the world's order, so that contacts as near as each other keep it.
+        for run in &world.runs {
+            for j in run.first..run.end {
+                let k = run.obstacle + j - run.first;
+                if world.touch.contains(k, link) {
+                    continue;
+                }
+                let value = |p: Vec3| match run.grids {
+                    true => {
+                        let g = &world.grids[j];
+                        sdf::grid_value(&g.grid, g.rot.transpose() * (p - g.center))
+                    }
+                    false => obstacle_distance(&world.primitives[j], &p).0,
+                };
+                let mut distance = FAR;
+                for s in first as usize..(first + count) as usize {
+                    distance = distance.min(value(center(s)) - robot.spheres[s].radius);
+                }
+                if distance < within {
+                    out.push(Contact::World {
+                        link: name(link),
+                        obstacle: k,
+                        distance,
+                    });
+                }
             }
         }
     }

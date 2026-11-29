@@ -60,12 +60,14 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   To give a hand the budget first, name its links. Robots loaded without `sphere_tolerances` fit
   as before, sphere for sphere. `LinkQualification::tolerance` reports what each link's spheres
   were fitted to.
-- The CPU's collision checks are one compiled copy for worlds with distance grids and without:
-  the searches' checks are 27% (M4 Pro) to 41% (x86) less code. Among distance grids, IK takes 4% less time and
-  trajectory optimization 9% less on a Ryzen AI Max+ 395 (2% to 5% fewer instructions on an M4
-  Pro). Without grids, IK and `evaluate` take up to 1.5% longer on the Ryzen (up to 1.9% more
-  instructions on the M4 Pro), and `evaluate` among grids up to 1.8% (3.7% on the M4 Pro);
-  searches, clearances and tool paths are within 1.5%.
+- The CPU's collision checks take a world's primitive obstacles and its distance grids apart, split
+  when the world is uploaded, in one compiled copy for every world (27% to 41% less code in the
+  searches' checks). With the grid's lookup out of the loops over primitives, those loops take the
+  primitives' distances in line. On a Ryzen AI Max+ 395 and an M4 Pro, `evaluate` takes 15% to 23%
+  less time, IK 10% to 17%, trajectory optimization 34% to 40%, `contacts` 19% to 22%, and plans
+  among distance grids 4% to 8%; clearances, searches without grids and tool paths are within 1%
+  either way, and calls in a world with no obstacle at all up to 2% slower. Results are the same to
+  the bit.
 
 ### Fixed
 
