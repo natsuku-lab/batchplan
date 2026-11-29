@@ -31,7 +31,7 @@ The large wins are structural, and they come from removing a constraint, not fro
 - **Touch only what can change.** Voxels in the camera's frustum, obstacles within a bound's reach, the rows a step moved.
 - **A selection is a reduction.** The best K of N is a pass with workgroup memory, not N squared reads.
 - **Subgroup operations** (`Features::SUBGROUP`), where the adapter has them, replace trees of shared-memory barriers.
-- **naga counts every loop round** unless the module is created trusted with loop bounding off, which takes one audited `unsafe`. Counted, runtime loops cost hands that share joints 13-20% and optimized plans 4-7% on an M4 Pro.
+- **Loop counters off is necessary, not sufficient.** naga counts every loop round unless the module is created trusted with loop bounding off (one audited `unsafe`). Even then Metal and RADV do not unroll the joint loops, and a small private array (`jac`, `chol`) stays in registers only where every index is a constant: write the loops out (one-hand IK was 1.3-5.5x slower as plain loops, two-hand IK 1.05-1.38x).
 - **Private arrays indexed at run time** spill to scratch on Mesa's RADV and do not compile under DX12's FXC. The cure is less state per thread, not more unrolling.
 - **Time the whole call.** A piece made faster alone can slow the kernel it lives in.
 - **On the CPU, an inlining attribute needs a measurement** in its comment, at one codegen unit and at sixteen, on x86 and on Apple silicon: LLVM decides differently per build and per architecture, and Cargo builds a dependency in sixteen.

@@ -28,7 +28,7 @@ use crate::gpu::GpuBackend;
 use crate::ik::{IkOptions, IkProblem};
 use crate::robot::Robot;
 use crate::sdf::{DepthImage, Layout, Occupancy, RobotMask, Weighing};
-use crate::trajopt::PlanOptions;
+use crate::trajopt::{self, PlanOptions};
 use crate::types::{JointPaths, Pose};
 use crate::world::World;
 
@@ -634,6 +634,15 @@ impl Device {
             self.robot().dof()
         );
         ensure_input!(paths.points >= 7, "paths need at least 7 control points");
+        ensure_input!(
+            trajopt::path_state(paths.points, paths.dof, o).is_some(),
+            "{} control points of {} samples per span and {} joints are more than a path's \
+             optimization holds ({} values)",
+            paths.points,
+            o.samples_per_span,
+            paths.dof,
+            i32::MAX
+        );
         self.check_batch(
             worlds,
             item_world,

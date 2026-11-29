@@ -1,5 +1,6 @@
 // Distance grids as the kernels read them, included in kernels.wgsl, which binds `world_data`:
-// every grid's half floats, two per word.
+// every grid's half floats, two per word. Pipelines built with HAS_GRIDS false never reach this
+// code, which folds away.
 
 fn grid_value(o: Obstacle, n: u32) -> f32 {
     let pair = unpack2x16float(world_data[o.grid + (n >> 1u)]);
@@ -41,4 +42,14 @@ fn grid_distance(o: Obstacle, p: vec3<f32>) -> vec4<f32> {
     let away = length(outside);
     let g = select(inside, outside / max(away, 1e-30), x != c);
     return vec4<f32>(g, lerp(y0, y1, f.z) + away);
+}
+
+// At least how far the distance grid o is from every point within `radius` of p, where that is
+// positive: by its box (o.r1.w: what its values outside the box may lie below the distance to
+// it). Mirrors `grid_gap` in cpu.rs.
+fn grid_gap(o: Obstacle, p: vec3<f32>, radius: f32) -> f32 {
+    let v = p - o.center.xyz;
+    let half = (vec3<f32>(f32(o.nx), f32(o.ny), f32(o.nz)) - 1.0) * (0.5 * o.half.w);
+    let lp = vec3<f32>(dot(o.r0.xyz, v), dot(o.r1.xyz, v), dot(o.r2.xyz, v)) - (o.half.xyz + half);
+    return length(max(abs(lp) - half, vec3<f32>(0.0))) - radius + o.r1.w;
 }

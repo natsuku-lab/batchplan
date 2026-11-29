@@ -5,7 +5,7 @@
 // for the robot (`robot_wgsl`): MAX_DOF, JAC_LEN, HANDS, fk(), ee_pos(h), ee_rot(h),
 // ee_jacobian(h), mark_moving(h), collision(), one hand's damped least squares written out term
 // by term (hold_columns, hand_system, chol6, chol6_solve, pose_step, null_part), and STACKED with
-// the stacked system's sizes (STACK, STACK_JAC, STACK_CHOL).
+// the sizes of the system IK solves (STACK, STACK_JAC, STACK_CHOL).
 
 @group(0) @binding(0) var<uniform> P: Params;
 @group(0) @binding(1) var<storage, read> links: array<Link>;
@@ -27,20 +27,23 @@
 @group(0) @binding(12) var<storage, read_write> outbuf: array<f32>;
 
 const FAR: f32 = 1e30;
+// Pipelines for worlds that hold a distance grid are built with HAS_GRIDS true, when the device
+// first uploads one; without, the grid code folds away.
+override HAS_GRIDS: bool = false;
 
 var<private> q: array<f32, MAX_DOF>;
 var<private> grad: array<f32, MAX_DOF>;
 var<private> jac: array<f32, JAC_LEN>;  // 6 x MAX_DOF, row-major
-var<private> chol: array<f32, 36>;
+// The damped normal matrix IK solves, factored: one hand's (6 x 6), or the stacked hands' (STACKED).
+var<private> chol: array<f32, STACK_CHOL>;
 // IK: each hand's target (position with w = 1 when it has one, rotation), loaded once per item,
 // and the joints the targeted hands move.
 var<private> goal_pos: array<vec4<f32>, HANDS>;
 var<private> goal_rot: array<mat3x3<f32>, HANDS>;
 var<private> moving: array<bool, MAX_DOF>;
 // IK when the hands share joints (STACKED): the targeted hands' Jacobians stacked, 6 rows each in
-// hand order (STACK x MAX_DOF, row-major), and their damped normal matrix, factored.
+// hand order (STACK x MAX_DOF, row-major).
 var<private> stack_jac: array<f32, STACK_JAC>;
-var<private> stack_chol: array<f32, STACK_CHOL>;
 
 fn item_index(gid: vec3<u32>, nwg: vec3<u32>) -> u32 {
     return gid.x + gid.y * nwg.x * 64u;
@@ -108,7 +111,7 @@ fn obstacle_distance(o: Obstacle, p: vec3<f32>) -> vec4<f32> {
             d = dz;
             gl = axial;
         }
-    } else if (kind == SDF) {
+    } else if (HAS_GRIDS && kind == SDF) {
         let gd = grid_distance(o, lp);
         d = gd.w;
         gl = gd.xyz;
@@ -147,10 +150,49 @@ fn rot_log(r: mat3x3<f32>) -> vec4<f32> {
     return vec4<f32>(normalize(axis) * theta, theta);
 }
 
+// Factors the stacked hands' m x m damped normal matrix in `chol` in place (Cholesky, lower).
+// Mirrors `chol` in cpu.rs.
+fn factor(m: u32) {
+    for (var i = 0u; i < m; i++) {
+        for (var j = 0u; j <= i; j++) {
+            var s = chol[i * m + j];
+            for (var k = 0u; k < j; k++) {
+                s -= chol[i * m + k] * chol[j * m + k];
+            }
+            if (i == j) {
+                chol[i * m + j] = sqrt(max(s, 1e-12));
+            } else {
+                chol[i * m + j] = s / chol[j * m + j];
+            }
+        }
+    }
+}
+
+// (J J^T + damping^2 I)^-1 b for the m rows factored in `chol`. Mirrors `chol_solve` in cpu.rs.
+fn solve(b: array<f32, STACK>, m: u32) -> array<f32, STACK> {
+    var x = b;
+    for (var i = 0u; i < m; i++) {
+        var s = x[i];
+        for (var k = 0u; k < i; k++) {
+            s -= chol[i * m + k] * x[k];
+        }
+        x[i] = s / chol[i * m + i];
+    }
+    for (var ii = 0u; ii < m; ii++) {
+        let i = m - 1u - ii;
+        var s = x[i];
+        for (var k = i + 1u; k < m; k++) {
+            s -= chol[k * m + i] * x[k];
+        }
+        x[i] = s / chol[i * m + i];
+    }
+    return x;
+}
+
 // The targeted hands' Jacobians into stack_jac and their damped normal matrix, factored, into
-// stack_chol; returns the rows. Mirrors `stack_system` in cpu.rs.
+// chol; returns the rows. Mirrors `stack_system` in cpu.rs.
 fn stack_system() -> u32 {
-    let n = P.n_dof;
+    let n = MAX_DOF;
     var m = 0u;
     for (var h = 0u; h < HANDS; h++) {
         if (goal_pos[h].w > 0.5) {
@@ -173,46 +215,19 @@ fn stack_system() -> u32 {
             if (r == c) {
                 s += P.damping * P.damping;
             }
-            stack_chol[r * m + c] = s;
-            stack_chol[c * m + r] = s;
+            chol[r * m + c] = s;
+            chol[c * m + r] = s;
         }
     }
-    for (var i = 0u; i < m; i++) {
-        for (var j = 0u; j <= i; j++) {
-            var s = stack_chol[i * m + j];
-            for (var k = 0u; k < j; k++) {
-                s -= stack_chol[i * m + k] * stack_chol[j * m + k];
-            }
-            if (i == j) {
-                stack_chol[i * m + j] = sqrt(max(s, 1e-12));
-            } else {
-                stack_chol[i * m + j] = s / stack_chol[j * m + j];
-            }
-        }
-    }
+    factor(m);
     return m;
 }
 
-// (J J^T + damping^2 I)^-1 b for the m rows factored in stack_chol, then J^T of that added into
+// (J J^T + damping^2 I)^-1 b for the m stacked rows factored in chol, then J^T of that added into
 // `out`. Mirrors cpu.rs's `chol_solve` and `add_jt`.
 fn stack_solve(b: array<f32, STACK>, m: u32, out: ptr<function, array<f32, MAX_DOF>>) {
-    var x = b;
-    for (var i = 0u; i < m; i++) {
-        var s = x[i];
-        for (var k = 0u; k < i; k++) {
-            s -= stack_chol[i * m + k] * x[k];
-        }
-        x[i] = s / stack_chol[i * m + i];
-    }
-    for (var ii = 0u; ii < m; ii++) {
-        let i = m - 1u - ii;
-        var s = x[i];
-        for (var k = i + 1u; k < m; k++) {
-            s -= stack_chol[k * m + i] * x[k];
-        }
-        x[i] = s / stack_chol[i * m + i];
-    }
-    for (var j = 0u; j < P.n_dof; j++) {
+    let x = solve(b, m);
+    for (var j = 0u; j < MAX_DOF; j++) {
         for (var r = 0u; r < m; r++) {
             (*out)[j] += stack_jac[r * MAX_DOF + j] * x[r];
         }
@@ -234,8 +249,8 @@ fn load_goals(item: u32) {
         }
     }
     if (P.held == 1u) {
-        for (var j = 0u; j < P.n_dof; j++) {
-            if (aux[item * P.n_dof + j] > 0.5) {
+        for (var j = 0u; j < MAX_DOF; j++) {
+            if (aux[item * MAX_DOF + j] > 0.5) {
                 moving[j] = false;
             }
         }
@@ -248,7 +263,7 @@ fn load_goals(item: u32) {
 // alone, the stacked system being block-diagonal; hands that share joints (STACKED) solve it
 // whole. Mirrors `ik_step` in cpu.rs.
 fn ik_step(world: u32, lid: u32, lane: u32) {
-    let n = P.n_dof;
+    let n = MAX_DOF;
     fk();
     let pushes = P.collision_step > 0.0;
     if (pushes) {
@@ -391,7 +406,7 @@ fn group_collision(lid: u32, c: vec3<f32>) -> vec3<f32> {
 // Sums the lanes' partial gradients in `grad`; every lane gets the total.
 fn group_grad(lid: u32) {
     let lanes = LANES;
-    let n = P.n_dof;
+    let n = MAX_DOF;
     if (lanes == 1u) {
         return;
     }
@@ -417,7 +432,7 @@ fn group_grad(lid: u32) {
 // Gives every lane of a configuration the configuration its first lane has in `q`.
 fn lead(lid: u32) {
     let lanes = LANES;
-    let n = P.n_dof;
+    let n = MAX_DOF;
     if (lanes == 1u) {
         return;
     }
@@ -443,7 +458,7 @@ fn evaluate_main(
 ) {
     let at = lane_of(item_index(gid, nwg), P.n_items);
     let item = at.x;
-    let n = P.n_dof;
+    let n = MAX_DOF;
     for (var j = 0u; j < n; j++) {
         q[j] = qbuf[item * n + j];
         grad[j] = 0.0;
@@ -483,7 +498,7 @@ fn clearance_main(
 ) {
     let at = lane_of(item_index(gid, nwg), P.n_items);
     let item = item_of(at.x);
-    let n = P.n_dof;
+    let n = MAX_DOF;
     for (var j = 0u; j < n; j++) {
         q[j] = qbuf[item * n + j];
     }
@@ -506,7 +521,7 @@ fn ik_main(
 ) {
     let at = lane_of(item_index(gid, nwg), P.n_items);
     let item = item_of(at.x);
-    let n = P.n_dof;
+    let n = MAX_DOF;
     for (var j = 0u; j < n; j++) {
         q[j] = qbuf[item * n + j];
     }
@@ -596,12 +611,12 @@ fn path_samples() -> u32 {
 // history, then six scalars: cost, history count, newest slot, started, pending, over. Mirrors
 // lbfgs_stride in gpu.rs and the Lbfgs struct in cpu.rs.
 fn lbfgs_stride() -> u32 {
-    let tn = P.points * P.n_dof;
-    return path_samples() * P.n_dof + LINE_STEPS * path_samples() + (4u + 2u * P.history) * tn + 6u;
+    let tn = P.points * MAX_DOF;
+    return path_samples() * MAX_DOF + LINE_STEPS * path_samples() + (4u + 2u * P.history) * tn + 6u;
 }
 
 fn costs_at(item: u32) -> u32 {
-    return item * lbfgs_stride() + path_samples() * P.n_dof;
+    return item * lbfgs_stride() + path_samples() * MAX_DOF;
 }
 
 fn grad_at(item: u32) -> u32 {
@@ -609,19 +624,19 @@ fn grad_at(item: u32) -> u32 {
 }
 
 fn prev_grad_at(item: u32) -> u32 {
-    return grad_at(item) + P.points * P.n_dof;
+    return grad_at(item) + P.points * MAX_DOF;
 }
 
 fn dir_at(item: u32) -> u32 {
-    return prev_grad_at(item) + P.points * P.n_dof;
+    return prev_grad_at(item) + P.points * MAX_DOF;
 }
 
 fn pending_step_at(item: u32) -> u32 {
-    return dir_at(item) + P.points * P.n_dof;
+    return dir_at(item) + P.points * MAX_DOF;
 }
 
 fn steps_at(item: u32, slot: u32) -> u32 {
-    return pending_step_at(item) + (1u + slot) * P.points * P.n_dof;
+    return pending_step_at(item) + (1u + slot) * P.points * MAX_DOF;
 }
 
 fn changes_at(item: u32, slot: u32) -> u32 {
@@ -654,7 +669,7 @@ fn add_hand_rate(h: u32, linear: vec3<f32>, angular: vec3<f32>) {
         return;
     }
     ee_jacobian(h);
-    for (var j = 0u; j < P.n_dof; j++) {
+    for (var j = 0u; j < MAX_DOF; j++) {
         let jp = vec3<f32>(jac[j], jac[MAX_DOF + j], jac[2u * MAX_DOF + j]);
         let jo = vec3<f32>(jac[3u * MAX_DOF + j], jac[4u * MAX_DOF + j], jac[5u * MAX_DOF + j]);
         grad[j] += dot(linear, jp) + dot(angular, jo);
@@ -777,8 +792,8 @@ fn constraint_cost(item: u32, gradient: bool) -> f32 {
 // Control point t, joint j of the candidate path x + alpha d: free points move and are clamped
 // to the joint range, the three pinned at each end stay.
 fn candidate(item: u32, t: u32, j: u32, alpha: f32) -> f32 {
-    let i = t * P.n_dof + j;
-    let x = qbuf[item * P.points * P.n_dof + i];
+    let i = t * MAX_DOF + j;
+    let x = qbuf[item * P.points * MAX_DOF + i];
     if (t < 3u || t >= P.points - 3u) {
         return x;
     }
@@ -807,7 +822,7 @@ fn traj_costs(
     let going = aux[over_at(item)] < 0.5;
     var part = vec3<f32>(0.0);
     if (going) {
-        for (var j = 0u; j < P.n_dof; j++) {
+        for (var j = 0u; j < MAX_DOF; j++) {
             q[j] = w.x * candidate(item, span, j, alpha) + w.y * candidate(item, span + 1u, j, alpha)
                 + w.z * candidate(item, span + 2u, j, alpha) + w.w * candidate(item, span + 3u, j, alpha);
         }
@@ -883,7 +898,7 @@ fn traj_search(
     if (item >= P.n_items) {
         return;
     }
-    let n = P.n_dof;
+    let n = MAX_DOF;
     let tn = P.points;
     let per_item = path_samples();
     let sc = scalars_at(item);
@@ -950,7 +965,7 @@ fn traj_search(
 // The dot products a.b and c.e over a path's free control points, uniform in every invocation.
 fn lbfgs_dots(lid: u32, a: u32, b: u32, c: u32, e: u32) -> vec2<f32> {
     var part = vec4<f32>(0.0);
-    for (var i = 3u * P.n_dof + lid; i < (P.points - 3u) * P.n_dof; i += WORKGROUP) {
+    for (var i = 3u * MAX_DOF + lid; i < (P.points - 3u) * MAX_DOF; i += WORKGROUP) {
         part.x += aux[a + i] * aux[b + i];
         part.y += aux[c + i] * aux[e + i];
     }
@@ -970,8 +985,8 @@ fn lbfgs_direction(
     if (item >= P.n_items) {
         return;
     }
-    let first = 3u * P.n_dof + lid;
-    let end = (P.points - 3u) * P.n_dof;
+    let first = 3u * MAX_DOF + lid;
+    let end = (P.points - 3u) * MAX_DOF;
     let m = P.history;
     let sc = scalars_at(item);
     if (uniform_aux(lid, over_at(item)) > 0.5) {
@@ -1074,7 +1089,7 @@ fn traj_samples(
     let item = idx / per_item;
     let span = (idx % per_item) / P.samples;
     let w = basis(sample_u(idx % P.samples));
-    let n = P.n_dof;
+    let n = MAX_DOF;
     let base = (item * P.points + span) * n;
     // A path whose optimization is over is left out; its lanes still meet at the barriers.
     let going = aux[over_at(item)] < 0.5;
