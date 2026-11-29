@@ -372,13 +372,15 @@ class Oracle:
         offset: bp.Pose = bp.Pose.IDENTITY,
         keep=None,
         cost=None,
+        choose=None,
     ) -> bp.Held:
         """Picks a body up with a hand, by grasps of its shape, and runs the pick.
 
         By default the body is one shape, its obstacle in `self.world()`. Otherwise `world` holds
         it as obstacle `index`, whose frame is at `offset` in the body's frame. `keep` filters
-        the grasps, and `cost` prices each (`Hold.cost`: the cheapest plan runs). Returns the
-        hold, with the grasp the simulator shows once the fingers have closed.
+        the grasps, and `cost` prices each (`Hold.cost`). The cheapest plan runs, or the one
+        `choose` picks of them all. Returns the hold, with the grasp the simulator shows once the
+        fingers have closed.
         """
         if world is None:
             world = self.world()
@@ -396,7 +398,7 @@ class Oracle:
         outcome = self.timed(bp.pick, self.device, worlds, [task]).outcomes[0]
         if isinstance(outcome, bp.TaskFailure):
             raise Refused(f"pick {name}: {outcome}; {explain(outcome)}")
-        plan = outcome[0]
+        plan = outcome[0] if choose is None else choose(outcome)
         allowed = self.contact_pairs(hand, name)
         self.execute(plan.transit)
         self.execute(plan.approach, allowed)
@@ -405,6 +407,43 @@ class Oracle:
         held = self.measured_hold(plan.held, name, offset)
         self.holds[hand] = (held, name)
         return held
+
+    def pick_and_place(self, hand: int, name: str, goals: list[bp.Pose], turns: int) -> bp.Pose:
+        """Picks a body up and sets it down at the first of `goals` a way of picking it reaches.
+
+        As the planning guide composes them: a place planned from every pick plan's end, holding
+        by its grasp, for every goal, in one call. Returns the goal it was set down at.
+        """
+        world = self.world([name])
+        object = self.world().obstacles[self.index[name][0]]
+        chosen: list = []
+
+        def choose(plans: tuple) -> bp.TaskPlan:
+            worlds = self.upload(world)
+            places = [
+                bp.Place(
+                    0,
+                    plan.end,
+                    plan.held,
+                    bp.place_poses(object, goal, turns),
+                    support=self.under(world, object.placed(goal)),
+                )
+                for goal in goals
+                for plan in plans
+            ]
+            outcomes = self.timed(bp.place, self.device, worlds, places).outcomes
+            for k, outcome in enumerate(outcomes):
+                if not isinstance(outcome, bp.TaskFailure):
+                    chosen.append(goals[k // len(plans)])
+                    return plans[k % len(plans)]
+            raise Refused(f"place {name}: no pick reaches any of {len(goals)} goals")
+
+        self.pick(hand, name, choose=choose)
+        goal = chosen[0]
+        held = self.holds[hand][0]
+        support = self.under(self.world([name]), held.object.placed(goal))
+        self.place(hand, bp.place_poses(held.object, goal, turns), support)
+        return goal
 
     def measured_hold(
         self, held: bp.Held, name: str, offset: bp.Pose = bp.Pose.IDENTITY

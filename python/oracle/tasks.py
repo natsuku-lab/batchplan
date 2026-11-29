@@ -34,6 +34,9 @@ PARKED = {
     "cap": bp.Pose((0.9, -0.3, TABLE_TOP)),
     "long_box": bp.Pose((0.88, 0.0, TABLE_TOP + 0.025)),
 }
+# Goals sampled for each set-down, of which the first some way of picking the prop up reaches is
+# the one: a goal sampled at the edge of the arm's reach may suit no grasp.
+GOALS = 4
 # How near a set-down prop must come to its goal, in the simulator.
 PLACED_WITHIN = 0.01
 TURNED_WITHIN = 0.1
@@ -159,11 +162,12 @@ def pick_place(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     """Pick a box with the left hand and set it down elsewhere on the table, turned."""
     start = on_table(rng, (0.38, 0.5), (0.1, 0.24), TABLE_TOP + 0.025, math.pi / 4)
     o.reset({**PARKED, "box": start})
-    goal = on_table(rng, (0.38, 0.5), (-0.06, 0.06), TABLE_TOP + 0.025, math.pi / 2)
-    o.pick(0, "box")
-    table = o.under(o.world(["box"]), o.holds[0][0].object.placed(goal))
-    held = o.holds[0][0]
-    o.place(0, bp.place_poses(held.object, goal, 0), table)
+    goals = [
+        on_table(rng, (0.38, 0.5), (-0.06, 0.06), TABLE_TOP + 0.025, math.pi / 2)
+        for _ in range(GOALS)
+    ]
+    goal = o.pick_and_place(0, "box", goals, 0)
+    result.notes["goal"] = goals.index(goal)
     return placed(o, "box", goal, result)
 
 
@@ -173,11 +177,12 @@ def cylinder_lying(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     start = on_table(rng, (0.4, 0.5), (-0.22, -0.1), TABLE_TOP + 0.025, math.pi / 3)
     start = start.mul_pose(lying)
     o.reset({**PARKED, "can_lying": start})
-    goal = on_table(rng, (0.4, 0.5), (-0.06, 0.04), TABLE_TOP + 0.025, math.pi / 3).mul_pose(lying)
-    o.pick(1, "can_lying")
-    held = o.holds[1][0]
-    table = o.under(o.world(["can_lying"]), o.holds[1][0].object.placed(goal))
-    o.place(1, bp.place_poses(held.object, goal, 8), table)
+    goals = [
+        on_table(rng, (0.4, 0.5), (-0.06, 0.04), TABLE_TOP + 0.025, math.pi / 3).mul_pose(lying)
+        for _ in range(GOALS)
+    ]
+    goal = o.pick_and_place(1, "can_lying", goals, 8)
+    result.notes["goal"] = goals.index(goal)
     return placed(o, "can_lying", goal, result, symmetric_axis=True)
 
 
@@ -185,11 +190,9 @@ def cylinder_standing(o: Oracle, rng: np.random.Generator, result: Result) -> bo
     """Pick a standing cylinder with the left hand, and set it down standing elsewhere."""
     start = on_table(rng, (0.4, 0.52), (0.06, 0.2), TABLE_TOP + 0.05)
     o.reset({**PARKED, "can_standing": start})
-    goal = on_table(rng, (0.38, 0.5), (-0.04, 0.06), TABLE_TOP + 0.05)
-    o.pick(0, "can_standing")
-    held = o.holds[0][0]
-    table = o.under(o.world(["can_standing"]), o.holds[0][0].object.placed(goal))
-    o.place(0, bp.place_poses(held.object, goal, 8), table)
+    goals = [on_table(rng, (0.38, 0.5), (-0.04, 0.06), TABLE_TOP + 0.05) for _ in range(GOALS)]
+    goal = o.pick_and_place(0, "can_standing", goals, 8)
+    result.notes["goal"] = goals.index(goal)
     return placed(o, "can_standing", goal, result, symmetric_axis=True)
 
 
@@ -274,8 +277,8 @@ def peg_in_cap(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     seat = bp.Pose((0.0, 0.0, 0.01 + 0.07 - 0.05))
     releases = bp.place_poses(o.holds[0][0].object, support.mul_pose(seat), 8)
     # Lowered 11 cm, from with the peg clear over the rim: it goes 9 cm into the cap. With less,
-    # the move in begins with the peg in the cap, which the transit may not touch, and every
-    # candidate stopped at `Transit: no path`, with nothing said of why.
+    # the move in begins with the peg in the cap, which the transit may not touch: every candidate
+    # stops at the transit as a collision of the peg with the cap's held link.
     o.place(0, releases, [], onto=1, lower=(0.0, 0.0, -0.11))
     o.hold(0.5)
     # The peg in the cap's frame: on its axis, and as deep as the disk lets it go.

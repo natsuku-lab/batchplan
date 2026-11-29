@@ -29,7 +29,7 @@ Pick toward one end (`ShapeGraspOptions(along=0.75)`), then `Handover(robot, wor
 
 - A hold is one shape and a pick's fingers may touch one part of a body: a hollow support gripped across two walls is picked as the solid cylinder around it, in its parts' place in the world.
 - The support is where the docs say: `robot.ee_pose(q, onto.hand).mul_pose(onto.grasp.inverse())`.
-- **`Place.lower` must exceed how deep the object goes in.** Otherwise the move in begins with the object inside the support, which the transit may not touch, and every candidate stops at `Transit: no path` with no contacts.
+- **`Place.lower` must exceed how deep the object goes in.** Otherwise the move in begins with the object inside the support, which the transit may not touch, and every candidate stops at `TaskStep.Transit` as a collision, with the support's held link in its contacts.
 - On a GPU the place runs on three robots, whose kernels its first call builds inside its planning time: `Oracle.place` warms them first (`Oracle.warm_onto`), as `docs/devices.md` says.
 - Present the support with a `plan` holding it (`PlanProblem(..., holding=held)`) where the other arm reaches over it, and grip it from the side, away from where the other arm comes down.
 
