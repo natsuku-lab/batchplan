@@ -4,7 +4,7 @@ Read the section for the task you are building. `AGENTS.md`'s table gives the ca
 
 ## Every task
 
-- **Start from the simulator's state** (`oracle.q()`), never from a plan's `end`: the robot settles a few mrad away.
+- **Start from the simulator's state** (`oracle.q()`), never from a plan's `end`: the robot settles a few mrad away, at times a hair past a joint limit. `start_limit_tolerance` on `PlanOptions` and `ToolPathOptions` (and `TaskOptions.plan` for `pick`, `place` and `handover`) clamps a start that far past a limit to it; a start in contact is still refused, by name.
 - **Supports by name.** `World.load` names each obstacle for its body or geom, and `World.with_body` for the body: a task's `support` is `world.named("table")` (`Oracle(support=...)`), and a body's obstacles are `world.named(body)`.
 - **Reach.** Most early refusals (`Unreachable` at the grasp or the release, `Depart: Unreachable`) were poses past the arm's reach. Place props and goals where the arm reaches with its hand pointing down, and keep lifts short.
 - **A body another hand holds** stays in the world, where the simulator has it, with a `Touch` for the holding hand's links (`Oracle.world`); otherwise the other hand's plans pass through it.
