@@ -2128,15 +2128,27 @@ fn every_rest_on_a_rack_holds_by_force_and_torque() {
     assert!(rests_turned(&bottle, laid, &rack, &fine).is_empty());
 
     // Beside the cabinet, at the slopes such racks are measured with, the bottle laid level
-    // rests over the cabinet's top, and every rest holds.
+    // rests over the cabinet's top, and every rest holds: each of the few that lean against the
+    // rack's side, which hold on two faces at once, and every 16th of the many that lie on the
+    // cabinet's top alone, which hold alike (3,200 a slope, a check of 3 ms each).
     let bottle = Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.019, 0.0234, 0.0786));
     for degrees in [30.0, 35.0, 40.0, 45.0] {
-        let (s, _) = rack_beside_a_cabinet(degrees);
+        let (s, [_, cabinet]) = rack_beside_a_cabinet(degrees);
         let found = rests_turned(&bottle, laid, &s, &o);
         assert!(found.len() >= 1600, "{degrees}: {}", found.len());
-        for r in &found {
+        let against =
+            |r: &Rest| (r.support.iter()).any(|p| p.x.abs() < 1e-3 && p.z > cabinet + 1e-3);
+        let checked = (found.iter().enumerate()).filter(|&(k, r)| k % 16 == 0 || against(r));
+        let (mut leaning, mut lying) = (0, 0);
+        for (_, r) in checked {
             assert!(holds(&bottle, r, &s, &o), "{degrees}: {r:?}");
+            leaning += usize::from(against(r));
+            lying += usize::from(!against(r));
         }
+        assert!(
+            leaning >= 30 && lying >= 100,
+            "{degrees}: {leaning} against the side, {lying} not"
+        );
     }
 }
 

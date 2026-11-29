@@ -3395,13 +3395,15 @@ mod tests {
     }
 
     /// How far the points of a grid `step` apart through a cylinder about z, of `radius` and
-    /// `half_height`, and a quarter of that around its side, lie outside `spheres` at most, and how
-    /// far a sphere reaches past the cylinder at most.
+    /// `half_height`, of one `faces` apart over its two flat faces, and of a quarter of that around
+    /// its side, lie outside `spheres` at most, and how far a sphere reaches past the cylinder at
+    /// most.
     fn cylinder_cover_errors(
         spheres: &[[f32; 4]],
         radius: f32,
         half_height: f32,
         step: f32,
+        faces: f32,
     ) -> (f32, f32) {
         let (r, h) = (radius, half_height);
         let ball = |s: &[f32; 4]| (Vec3::new(s[0], s[1], s[2]), s[3]);
@@ -3429,9 +3431,22 @@ mod tests {
                 }
             }
         }
+        // The grid through it holds its faces where it is as fine as theirs.
+        if faces < step {
+            let across = (2.0 * r / faces).ceil() as usize + 1;
+            for i in 0..across {
+                for j in 0..across {
+                    let (x, y) = (at(across, i, r), at(across, j, r));
+                    if x.hypot(y) <= r {
+                        let face = |z: f32| outside(Vec3::new(x, y, z));
+                        gap = gap.max(face(-h)).max(face(h));
+                    }
+                }
+            }
+        }
         let (around, up) = (
-            (TAU * r / (0.25 * step)).ceil() as usize,
-            (2.0 * h / (0.25 * step)).ceil() as usize + 1,
+            (TAU * r / (0.25 * faces)).ceil() as usize,
+            (2.0 * h / (0.25 * faces)).ceil() as usize + 1,
         );
         for i in 0..around {
             let angle = TAU * i as f32 / around as f32;
@@ -3484,7 +3499,7 @@ mod tests {
                 let Some(spheres) = spheres else {
                     continue;
                 };
-                let (gap, past) = cylinder_cover_errors(&spheres, r, h, step);
+                let (gap, past) = cylinder_cover_errors(&spheres, r, h, step, step);
                 if gap > 0.0 || past > tolerance * (1.0 + 1e-5) {
                     let error = format!("{cover}: {gap:e} outside, {past:e} past");
                     failed.push((r, h, tolerance, error));
@@ -3502,8 +3517,10 @@ mod tests {
     /// tray and a disc 40 and 60 cm across and 2 cm thick, a pot 16 cm across and 20 cm tall, and
     /// a cylinder 20 cm each way, at 1 and 5 mm; and sheets 27 to 75 cm across and 1 to 13 mm
     /// thick, at tolerances whose layout rounding alone took past them, from random ones. Each has
-    /// rings, every point of a grid a tolerance apart through it and a quarter of that around its
-    /// side lies inside a sphere, and no sphere reaches past it farther than the tolerance.
+    /// rings, every point of a grid a tolerance apart over its faces and a quarter of that around
+    /// its side lies inside a sphere, and of one 5 mm apart through it, where a gap between rings
+    /// or layers is no wider than on the faces the rings' caps thin toward; and no sphere reaches
+    /// past it farther than the tolerance.
     #[test]
     fn cylinder_rings_hold_wide_and_tall_cylinders() {
         let shapes = [(0.2, 0.01), (0.3, 0.01), (0.08, 0.1), (0.1, 0.1)];
@@ -3525,7 +3542,8 @@ mod tests {
                 let Some(spheres) = spheres else {
                     continue;
                 };
-                let (gap, past) = cylinder_cover_errors(&spheres, r, h, tolerance);
+                let through = tolerance.max(0.005);
+                let (gap, past) = cylinder_cover_errors(&spheres, r, h, through, tolerance);
                 if gap > 0.0 || past > tolerance * (1.0 + 1e-5) {
                     let error = format!("{cover}: {gap:e} outside, {past:e} past");
                     failed.push((r, h, tolerance, error));

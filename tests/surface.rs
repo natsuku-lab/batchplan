@@ -1755,20 +1755,36 @@ fn met_past_the_patches(
 ) -> f32 {
     let closing = g.pose.rotation * Vec3::Y;
     let width = g.width();
+    let fingers = hand.iter().filter(|sphere| sphere.side != 0.0);
+    let sweeps: Vec<(Vec3, Vec3, f32)> = fingers
+        .map(|sphere| {
+            let center = g.pose.position + g.pose.rotation * sphere.center;
+            let at = |opening: f32| center - closing * (sphere.side * (gap - opening) / 2.0);
+            (at(g.opening), at(width), sphere.radius - inset)
+        })
+        .collect();
+    // Only points in the box about the sweeps can be met: the box is a cheap test of each point
+    // before the sweeps' distances, with a margin for rounding.
+    let (mut lower, mut upper) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+    for &(a, b, r) in &sweeps {
+        lower = lower.min(a.min(b) - r.max(0.0) - 1e-4);
+        upper = upper.max(a.max(b) + r.max(0.0) + 1e-4);
+    }
+    let near = points
+        .iter()
+        .filter(|p| p.cmpge(lower).all() && p.cmple(upper).all());
     let mut most = 0.0f32;
-    for sphere in hand.iter().filter(|sphere| sphere.side != 0.0) {
-        let center = g.pose.position + g.pose.rotation * sphere.center;
-        let at = |opening: f32| center - closing * (sphere.side * (gap - opening) / 2.0);
-        let (a, b) = (at(g.opening), at(width));
-        for &p in points {
-            let past = (p - g.pose.position).dot(closing).abs() - width / 2.0;
-            if past <= most {
-                continue;
-            }
+    for &p in near {
+        let past = (p - g.pose.position).dot(closing).abs() - width / 2.0;
+        if past <= most {
+            continue;
+        }
+        let met = sweeps.iter().any(|&(a, b, radius)| {
             let t = ((p - a).dot(b - a) / (b - a).length_squared().max(1e-12)).clamp(0.0, 1.0);
-            if p.distance(a + (b - a) * t) <= sphere.radius - inset {
-                most = past;
-            }
+            p.distance(a + (b - a) * t) <= radius
+        });
+        if met {
+            most = past;
         }
     }
     most
@@ -1826,17 +1842,25 @@ fn grasps_whose_fingers_meet_the_object_before_their_patches_come_after_the_rest
         lots.iter().any(|(_, lot)| lot.late_before_a_later_turn),
         "{lots:?}"
     );
-    let turns = |found: &[Grasp]| {
-        first_touch_order(found, &hand, OPEN, &bowl, 0.0).map(|(_, lot)| lot.steps)
-    };
-    assert_eq!(turns(&found), turns(&plain), "from above before a turn");
+    let ordered = first_touch_order(&found, &hand, OPEN, &bowl, 0.0);
+    let turns = |lots: &[(bool, Lot); 2]| lots.each_ref().map(|(_, lot)| lot.steps.clone());
+    assert_eq!(turns(&ordered), turns(&lots), "from above before a turn");
     // Every grasp of two seen sides of this bowl closes onto its patches first; of one, level
     // grasps across the leaning wall are among the late. Fingers that may come in narrower are
     // swept from where they come in.
-    for narrow in [false, true] {
-        let o = SurfaceGraspOptions { narrow, ..o };
-        let [(_, both), (_, one)] =
-            first_touch_order(&grasps_by(&seen, &rubber, &o), &hand, OPEN, &bowl, 0.0);
+    assert!(
+        !o.narrow,
+        "the grasps found are those of fingers that come in as wide as open"
+    );
+    let narrower = first_touch_order(
+        &grasps_by(&seen, &rubber, &SurfaceGraspOptions { narrow: true, ..o }),
+        &hand,
+        OPEN,
+        &bowl,
+        0.0,
+    );
+    for (narrow, lots) in [(false, ordered), (true, narrower)] {
+        let [(_, both), (_, one)] = lots;
         assert!(both.clean > 0 && both.out_of_order.is_none(), "{both:?}");
         let narrower = !narrow || (one.narrower_clean > 0 && one.narrower_late > 0);
         assert!(
