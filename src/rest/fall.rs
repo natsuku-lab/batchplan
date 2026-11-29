@@ -75,18 +75,19 @@ impl From<&Fall> for crate::Release {
 /// is that it cannot leave. Let go straight down over each spot [`RestOptions::spacing`] apart,
 /// at each turn, the object lands at some height, on the support or on anything else there, as
 /// what is already in a basket; a hollow is where it would have to rise from that height to get
-/// out of the support any way, sliding over it as it is turned. It is held in where the
-/// hollow's rim is at least as high over where it lands as its own middle is, so that its weight
-/// lies no higher than the rim. What it lands on counts as the floor does: a fall onto what is
-/// already in a basket is a fall wherever that holds, and where the floor has no room for the
-/// object and its clearance, the only falls are onto what is there. [`Fall::sunk`] tells them
-/// apart: to have it land as deep as it can, price each fall by it (a release's cost, say). A hollow needs a floor, or a wall sloping in under the object, seen that far
-/// down somewhere in it: what no camera saw is no floor, and an upright wall is read as its
-/// top. Walls with a gap the object could pass through hold nothing in: whether it can leave is
-/// asked of it worn down by a level disc of half the diagonal between spots, which also takes a
-/// gap up to that much narrower than it for one it passes. An object that leaves less than
-/// [`RestOptions::touching`] of itself so worn, any way, has no falls: it could slip between the
-/// points seen of a solid wall. Space the spots nearer for it.
+/// out of the support any way, sliding over it as it is turned. It is held in where the hollow's
+/// rim is at least as high over where it lands as its own middle is, so that its weight lies no
+/// higher than the rim. What it lands on counts as the floor does: a fall onto what is already in a
+/// basket is a fall wherever that holds, and where the floor has no room for the object and its
+/// clearance, the only falls are onto what is there. [`Fall::sunk`] tells them apart: to have it
+/// land as deep as it can, price each fall by it (a release's cost, say). A hollow needs a floor,
+/// or a wall sloping in under the object, seen that far down somewhere in it: what no camera saw is
+/// no floor, and an upright wall is read as its top. Walls with a gap the object could pass through
+/// hold nothing in: whether it can leave is asked of it worn down by a level disc of half the
+/// diagonal between spots, which also takes a gap up to that much narrower than it for one it
+/// passes. An object that leaves less than [`RestOptions::touching`] of itself so worn, any way,
+/// has no falls: it could slip between the points seen of a solid wall. Space the spots nearer for
+/// it.
 ///
 /// The spots lie within the rectangle, seen from above, that bounds the support's points, and a
 /// hollow is found only where its rim lies inside it: a support that stands beside the hollow has

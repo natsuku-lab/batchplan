@@ -1,6 +1,7 @@
 //! Live motion through its interface: a follower replans around a box moved into its path and
-//! takes over from the state the robot is in then, stops on its path when there is no time or its
-//! replan collides, and says so when no stop is short enough; one that keeps its path, as along a
+//! takes over from the state the robot is in then, stops on its path when there is no time, plans
+//! again when its replan collides before taking over (or keeps a trajectory clear again), and says
+//! so when no stop is short enough; one that keeps its path, as along a
 //! tool path, stops on it and holds a robot held back where it is; replans keep the trajectory's
 //! constraints, and stop where they cannot start inside them; one that holds an object checks,
 //! stops and replans with it in the hand; servo steps slow and halt before a wall without entering
@@ -1011,34 +1012,80 @@ fn a_box_ahead_of_the_takeover_stops_the_robot_before_it() {
     );
 }
 
-/// A replan that a box put in its way before it takes over is planned again, around both boxes,
-/// as when what it went around moves on: a stop there left the robot blocked short of its goal.
+/// From `after` to `before` (seconds) along `replan`, the center of the robot's sphere that is
+/// farthest outside every sphere of the robot along `first`, and its distance outside them.
+fn astray(
+    robot: &Robot,
+    replan: &Trajectory,
+    first: &Trajectory,
+    after: f32,
+    before: f32,
+) -> (Vec3, f32) {
+    let samples =
+        |from: f32, to: f32| (0..=100).map(move |k| from + (to - from) * k as f32 / 100.0);
+    let along: Vec<[f32; 4]> = samples(0.0, first.duration())
+        .flat_map(|u| robot.spheres(&state_at(first, u).position))
+        .collect();
+    let outside = |p: Vec3| {
+        let each = along.iter();
+        each.map(|&[x, y, z, r]| p.distance(Vec3::new(x, y, z)) - r)
+            .fold(f32::INFINITY, f32::min)
+    };
+    samples(after.max(0.0), before.min(replan.duration()))
+        .flat_map(|s| robot.spheres(&state_at(replan, s).position))
+        .map(|[x, y, z, _]| Vec3::new(x, y, z))
+        .map(|p| (p, outside(p)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .expect("samples")
+}
+
+/// A follower on the sweep with `budget`, a box `half` wide each way where the hand is at `when`
+/// of the sweep that appears at `appears` (seconds), ticked from then until it replans: the follower, the sweep, the
+/// box, the time of the tick that replanned, and the replan with its takeover.
+fn replanning(
+    robot: &Robot,
+    device: &Device,
+    budget: f32,
+    (when, half): (f32, f32),
+    appears: f32,
+) -> (Follower, Trajectory, Obstacle, f32, f32, Trajectory) {
+    let first = sweep(robot, device);
+    let o = FollowerOptions {
+        budget,
+        ..Default::default()
+    };
+    let mut follower = Follower::try_new(robot, 0, first.clone(), 0.0, o).unwrap();
+    let hand = state_at(&first, when * first.duration()).position;
+    let big = Obstacle::cuboid(robot.ee_pose(&hand, 0).position, Vec3::splat(half));
+    let worlds = device.upload(&[World::new(vec![big.clone()])]).unwrap();
+    let mut t = appears;
+    loop {
+        let tick = follower.tick(device, &worlds, t, None).unwrap();
+        if let FollowStatus::Replanned { at, trajectory } = tick.status {
+            return (follower, first, big, t, at, trajectory);
+        }
+        assert_eq!(tick.status, FollowStatus::Following);
+        t += DT;
+    }
+}
+
+/// A replan that something put in its way before it takes over is dropped. Where the old
+/// trajectory still collides, it is planned again around both, from before that collision: a stop
+/// there left the robot blocked short of its goal, and a replan from past it would take over onto
+/// a collision. Where the old trajectory is clear again, as when the box it went around is taken
+/// away, the follower keeps to it and arrives.
 #[test]
 fn a_pending_replan_that_collides_is_planned_again() {
     let robot = common::panda().unwrap();
     let device = Device::cpu(&robot).unwrap();
-    let first = sweep(&robot, &device);
-    let duration = first.duration();
-    let o = FollowerOptions {
-        budget: 0.3,
-        ..Default::default()
-    };
-    let mut follower = Follower::try_new(&robot, 0, first.clone(), 0.0, o).unwrap();
-    let big = box_at(&robot, &first, 0.6 * duration);
-    let mut worlds = device.upload(&[World::new(vec![big.clone()])]).unwrap();
-    let mut t = 0.1 * duration;
-    let (at, replan) = loop {
-        let tick = follower.tick(&device, &worlds, t, None).unwrap();
-        if let FollowStatus::Replanned { at, trajectory } = tick.status {
-            break (at, trajectory);
-        }
-        assert_eq!(tick.status, FollowStatus::Following);
-        t += DT;
-    };
+    let duration = sweep(&robot, &device).duration();
+
     // A box on the replan a second after it takes over, clear of the old trajectory before.
+    let (mut follower, first, big, t, at, replan) =
+        replanning(&robot, &device, 0.3, (0.6, 0.05), 0.1 * duration);
     let hand = robot.ee_pose(&state_at(&replan, 1.0).position, 0).position;
     let small = Obstacle::cuboid(hand, Vec3::splat(0.04));
-    worlds = device.upload(&[World::new(vec![big, small])]).unwrap();
+    let worlds = device.upload(&[World::new(vec![big, small])]).unwrap();
     assert!(!clear(&device, &worlds, &state_at(&replan, 1.0).position));
     let mut s = t;
     while s <= at {
@@ -1061,6 +1108,100 @@ fn a_pending_replan_that_collides_is_planned_again() {
             "the new replan at {s:.2} s of it"
         );
     }
+
+    // Just before the replan takes over, the box is taken away and a 4 mm cube put on the replan
+    // where its hand is farthest from the old trajectory's, clear of the old trajectory all
+    // along: the follower keeps to that and arrives.
+    let (mut follower, first, big, mut t, at, replan) =
+        replanning(&robot, &device, 1.2, (0.6, 0.05), 0.1 * duration);
+    let boxed = device.upload(&[World::new(vec![big])]).unwrap();
+    while t + 2.0 * DT < at {
+        t += DT;
+        let tick = follower.tick(&device, &boxed, t, None).unwrap();
+        assert_eq!(tick.status, FollowStatus::Following);
+    }
+    // Within the budget of the tick, so that no replan could start before the replan meets it.
+    let (on, outside) = astray(&robot, &replan, &first, 0.0, at - t + 1.1);
+    assert!(
+        outside > 0.01,
+        "the replan strays {outside} m from the old trajectory"
+    );
+    let cube = Obstacle::cuboid(on, Vec3::splat(0.002));
+    let worlds = device.upload(&[World::new(vec![cube])]).unwrap();
+    assert!(
+        !clear_along(&device, &worlds, &replan),
+        "the cube is on the replan"
+    );
+    let mut s = t;
+    while s <= first.duration() {
+        assert!(clear(&device, &worlds, &state_at(&first, s).position));
+        s += 0.01;
+    }
+    let mut statuses = vec![];
+    while t < 2.0 * first.duration() {
+        t += DT;
+        let tick = follower.tick(&device, &worlds, t, None).unwrap();
+        statuses.push(tick.status.clone());
+        if matches!(tick.status, FollowStatus::Arrived | FollowStatus::Blocked) {
+            break;
+        }
+    }
+    let followed = statuses[..statuses.len() - 1]
+        .iter()
+        .all(|s| *s == FollowStatus::Following);
+    assert!(followed, "{statuses:?}");
+    assert_eq!(
+        statuses.last(),
+        Some(&FollowStatus::Arrived),
+        "{statuses:?}"
+    );
+
+    // A 2 cm box the old trajectory passes through from `enters` to `leaves`, appearing a second
+    // before it enters, so the replan takes over about 0.2 s before. A tenth of a second before
+    // that, a cube on the replan past the budget: the old trajectory enters the box within the
+    // budget, so no replan can start before it does, and the robot stops rather than take over a
+    // replan from past the box, where the old trajectory is clear again.
+    let first = sweep(&robot, &device);
+    let thin = box_at(&robot, &first, 0.6 * duration);
+    let thin = Obstacle::cuboid(thin.pose().position, Vec3::splat(0.01));
+    let boxed = device.upload(&[World::new(vec![thin])]).unwrap();
+    let meeting: Vec<f32> = (0..=400)
+        .map(|k| duration * k as f32 / 400.0)
+        .filter(|&s| !clear(&device, &boxed, &state_at(&first, s).position))
+        .collect();
+    let (enters, leaves) = (meeting[0], meeting[meeting.len() - 1]);
+    let (mut follower, first, big, _, at, replan) =
+        replanning(&robot, &device, 0.8, (0.6, 0.01), enters - 1.0);
+    let now = at - 0.1;
+    assert!(
+        now + 0.8 > leaves,
+        "the budget reaches past the box, at {leaves} s"
+    );
+    let after = now + 0.9 - at;
+    let (on, outside) = astray(&robot, &replan, &first, after, f32::INFINITY);
+    assert!(
+        outside > 0.01,
+        "the replan strays {outside} m from the old trajectory"
+    );
+    let cube = Obstacle::cuboid(on, Vec3::splat(0.002));
+    let worlds = device.upload(&[World::new(vec![big, cube])]).unwrap();
+    assert!(
+        !clear_along(&device, &worlds, &replan),
+        "the cube is on the replan"
+    );
+    let collides = (0..100)
+        .map(|k| now + 0.8 * k as f32 / 100.0)
+        .find(|&s| !clear(&device, &worlds, &state_at(&first, s).position));
+    assert!(
+        collides.is_some(),
+        "the old trajectory meets the box within the budget"
+    );
+    let tick = follower.tick(&device, &worlds, now, None).unwrap();
+    assert!(
+        matches!(tick.status, FollowStatus::Stopping { .. }),
+        "the old trajectory meets the box at {collides:?} s: {:?}",
+        tick.status
+    );
 }
 
 #[test]

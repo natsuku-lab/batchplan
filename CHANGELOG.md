@@ -71,9 +71,15 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   `Held.payload`, `AttachedObject.inertial`, `Pick.payload`, `Robot.torque`,
   `Robot.torque_limits`, `Trajectory.torque_load`, `Qualification.massless`, and `time(...,
   holding=...)`.
+- Python: `TaskStep.name`.
 
 ### Changed
 
+- **Breaking:** a place or pick whose move in begins where the transit's world does not let it
+  be, as an object lowered into what another hand holds from too near, stops at
+  `TaskStep::Transit` as a collision (`CandidateStop::why` is `ToolPathStop::Collision`, with what
+  collides in `contacts`), where it stopped with no reason, as a transit no plan was found for.
+  `TaskFailure`'s sentence calls the step "planning the transit".
 - **Breaking:** `RobotOptions` gains `frames`: a literal that lists every field sets
   `frames: vec![]`.
 - **Breaking:** a tolerance `RobotOptions::sphere_tolerances` names is kept. Those links take the
@@ -149,19 +155,16 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   a cylinder a simulator had settled 0.1 mrad off upright lost half its side grasps. A grasp is
   from below where the tilt drops the hand behind its frame, as far back as its spheres reach,
   past the room its frame and open fingertips keep over the floor.
-- A place whose move in begins where the transit's world does not let the object be, as one
-  lowered into what another hand holds from too near, stopped every candidate at the transit with
-  no reason. It now stops there as a collision, with what collides.
 - `Robot::gripper` refused `closed` joints the collision model was fitted with locked; the
   calibration moves nothing, so it takes them, and a hold at another opening is refused where it
   relocks them, as before.
 - A `Follower` whose pending replan collided before taking over, as where what it went around
-  moved on, stopped and ended `Blocked`; it now plans again, and the later `Replanned` replaces
-  the one before.
+  moved on, stopped and ended `Blocked`; it now plans again, the later `Replanned` replacing the
+  one before, or where its own trajectory is clear again keeps to it (`Following`).
 - `falls_into`, `Robot::hand_links` and `Obstacle::bounds` say what they do: a fall onto what is
   already in a container counts where the rim is at least as high as the object's middle (price
   falls by `sunk` to have it land deepest); hand links may be an MJCF's `body/joint` links; the
-  box is along the axes of the frame the pose is in. Python's `TaskStep` has `name`.
+  box is along the axes of the frame the pose is in.
 - How to warm up a place onto what another hand holds on a GPU, whose first call built three
   robots' kernels inside its planning time ([devices](docs/devices.md#make-once-warm-up-reuse)).
 

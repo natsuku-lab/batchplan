@@ -1458,6 +1458,51 @@ fn every_grasp_from_above_over_a_floor_keeps_the_overlap_in_the_object() {
     for tilt in [1e-4, -1e-4] {
         assert_eq!(sides(tilt), upright, "tilted {tilt} rad");
     }
+    // Tilted 0.2 to 0.5 rad, every grasp that points up and the floor leaves out has the hand
+    // behind its fingers, as its spheres place it, under the floor; and every one it keeps keeps
+    // the hand's far end behind its frame, as far back as its spheres reach, over the floor, its
+    // frame and fingertips (`lowest`) lowered by that reach times the tilt.
+    let floor = o.floor.expect("a floor");
+    let spheres = hand().spheres();
+    let behind = spheres
+        .iter()
+        .map(|s| s.radius - s.center.z)
+        .fold(0.0, f32::max);
+    let palm_under = |object: &Obstacle, g: &Pose| {
+        let at = object.pose().mul_pose(*g);
+        let palm = spheres.iter().filter(|s| !s.finger);
+        palm.map(|s| (at.position + at.rotation * s.center).z - s.radius)
+            .any(|bottom| bottom < floor)
+    };
+    let (mut left_out, mut kept_up) = (0, 0);
+    for tilt in [0.2, 0.3, 0.4, 0.5] {
+        let object = can(tilt);
+        let every = ShapeGraspOptions { floor: None, ..o };
+        let all = batchplan::grasps(&object, hand(), &every).unwrap();
+        let kept = batchplan::grasps(&object, hand(), &o).unwrap();
+        let up = |g: &Pose| (object.pose().rotation * g.rotation * Vec3::Z).z;
+        let same = |a: &Pose, b: &Pose| {
+            a.position.distance(b.position) < 1e-5 && a.rotation.angle_between(b.rotation) < 1e-5
+        };
+        for g in all.iter().filter(|g| up(g) > 1e-6) {
+            if kept.iter().any(|k| same(g, k)) {
+                kept_up += 1;
+                let back = lowest(&object, g, &o) - behind * up(g);
+                assert!(
+                    back >= floor - 1e-5,
+                    "tilted {tilt} rad, {g:?} kept, its back at {back}"
+                );
+            } else {
+                left_out += 1;
+                assert!(
+                    palm_under(&object, g),
+                    "tilted {tilt} rad, {g:?} left out over the floor"
+                );
+            }
+        }
+    }
+    assert!(kept_up > 0, "the floor keeps grasps that point up a little");
+    assert!(left_out > 0, "the floor leaves out grasps that point up");
     // A package 1.85 cm tall, fingertips 2 cm past the frame and a floor 5 mm over the table: at
     // the package's top the frame would put them 6.5 mm below the floor, and above it they reach
     // 13.5 mm in.

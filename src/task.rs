@@ -672,7 +672,7 @@ impl fmt::Display for TaskFailure {
                 TaskStep::Pull => "pulling",
                 TaskStep::Approach => "moving in",
                 TaskStep::Depart => "moving away",
-                TaskStep::Transit => "with no path from the start",
+                TaskStep::Transit => "planning the transit",
                 TaskStep::Timing => "timed past a joint's torque limit",
             };
             write!(f, "{} {} {doing}", if first { "" } else { "," }, here.len())?;

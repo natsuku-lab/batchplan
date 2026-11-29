@@ -130,7 +130,8 @@ pub enum FollowStatus {
     /// The rest of the motion collided; `trajectory` takes over at `at` (seconds, on the caller's
     /// clock), from the state the old one reaches then. Until then the follower keeps commanding
     /// the old one, and [`Follower::trajectory`] is still it. A replan that collides before it
-    /// takes over is replaced: a later `Replanned` drops the one before.
+    /// takes over is dropped: a later `Replanned` replaces it, and a `Following` before `at`
+    /// keeps the old trajectory, which is then clear.
     Replanned {
         /// When the new trajectory takes over.
         at: f32,
@@ -470,8 +471,9 @@ impl Follower {
             });
         }
         // A pending replan that collides, as where what it went around has moved since, is
-        // dropped and planned again, as at any tick, from where this trajectory is no sooner than
-        // `budget + lead` on: before where this trajectory collides, checked alone, if it does.
+        // dropped, and the rest of the motion is this trajectory alone: where that is clear, it is
+        // followed on; where it collides, it is planned again as at any tick, from where this
+        // trajectory is no sooner than `budget + lead` on and before where it collides.
         if self.next.take().is_some() {
             let alone = [Stretch {
                 trajectory: &self.trajectory,
@@ -479,8 +481,14 @@ impl Follower {
                 from: t,
                 to: duration,
             }];
-            if let Some(sooner) = self.first_collision(checked, worlds, &alone)? {
-                hit = sooner;
+            match self.first_collision(checked, worlds, &alone)? {
+                Some(sooner) => hit = sooner,
+                None => {
+                    return Ok(Tick {
+                        state,
+                        status: FollowStatus::Following,
+                    });
+                }
             }
         }
         let soonest = t + self.o.budget + self.o.lead;

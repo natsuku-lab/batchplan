@@ -131,7 +131,7 @@ def test_a_task_no_grasp_gets_through_says_where_each_stopped(tasks_robot):
     grasps = bp.grasps(far, gripper_of(tasks_robot), options)
     failure = bp.pick(device, worlds, [bp.Pick(0, tasks_robot.default_q, 1, grasps)]).outcomes[0]
     assert isinstance(failure, bp.TaskFailure)
-    assert failure.step == bp.TaskStep.Reach and failure.step.name == "Reach"
+    assert failure.step == bp.TaskStep.Reach
     assert failure.at(bp.TaskStep.Reach) == len(grasps)
     assert all(isinstance(c.why, bp.ToolPathStop.Unreachable) for c in failure.candidates)
     assert all(c.step == bp.TaskStep.Reach and c.contacts == () for c in failure.candidates)
