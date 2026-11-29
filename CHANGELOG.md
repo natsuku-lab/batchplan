@@ -8,6 +8,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-11-29
+
 ### Added
 
 - `Robot::qualify` reports every pair of links the collision model never checks
@@ -1201,7 +1203,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 Earlier releases have no notes beyond their commits.
 
-[Unreleased]: https://github.com/natsuku-lab/batchplan/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/natsuku-lab/batchplan/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/natsuku-lab/batchplan/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/natsuku-lab/batchplan/compare/v0.13.2...v0.14.0
 [0.13.2]: https://github.com/natsuku-lab/batchplan/compare/v0.13.1...v0.13.2
 [0.13.1]: https://github.com/natsuku-lab/batchplan/compare/v0.13.0...v0.13.1
