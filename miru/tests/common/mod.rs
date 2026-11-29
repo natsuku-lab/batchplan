@@ -152,6 +152,7 @@ pub fn held_from_above(shape: &Shape, hand: usize, off: f32) -> Held {
     let down = Vec3::NEG_Z;
     let across = down.cross(along);
     Held {
+        parts: vec![],
         carries: vec![],
         touch_links: vec![],
         also: vec![],

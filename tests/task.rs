@@ -445,6 +445,7 @@ fn a_held_object_sits_in_the_hand_as_its_grasp_holds_it() {
     // From above, and from two sides: grasps that are not their own inverse.
     for grasp in [top(), grasp(Vec3::X, Vec3::Y), grasp(-Vec3::Y, Vec3::Z)] {
         let held = Held {
+            parts: vec![],
             carries: vec![],
             touch_links: vec![],
             also: vec![],
@@ -900,6 +901,7 @@ fn a_place_names_the_object_it_sets_down_after_its_worlds_obstacles() {
     let world = World::new(vec![scene(vec![]).obstacles[TABLE].clone()]);
     let tall = Vec3::new(HALF.x, HALF.y, 0.06);
     let held = Held {
+        parts: vec![],
         carries: vec![],
         touch_links: vec![],
         also: vec![],
@@ -996,7 +998,9 @@ fn placing_above_a_rest_returns_its_landing_and_the_checked_fall() {
         assert_eq!(plan.candidate, 40);
         let landed = plan.placed.as_ref().unwrap();
         assert!(landed.pose().position.distance(rest.position) < 1e-6);
-        let swept = plan.falling.unwrap();
+        let [swept] = &plan.falling[..] else {
+            panic!("one object falls: {:?}", plan.falling);
+        };
         let top = release.position + Vec3::Z * HALF.z;
         let bottom = rest.position - Vec3::Z * HALF.z;
         assert!(swept.distance(top).value < 1e-6 && swept.distance(bottom).value < 1e-6);
@@ -1005,7 +1009,7 @@ fn placing_above_a_rest_returns_its_landing_and_the_checked_fall() {
             ..task.clone()
         };
         let exact = run(&on).unwrap().outcomes.remove(0).unwrap().remove(0);
-        assert!(exact.falling.is_none());
+        assert!(exact.falling.is_empty());
         assert_eq!(exact.placed.unwrap().pose(), release);
         assert_eq!(exact.approach.control_points, plan.approach.control_points);
         for invalid in [f32::NAN, -drop] {
@@ -2478,6 +2482,7 @@ fn as_many_holds_as_fill_a_stack_at_once_are_placed_in_one_call() {
     let places: Vec<Place> = (0..WAYS)
         .map(|k| {
             let held = Held {
+                parts: vec![],
                 carries: vec![],
                 touch_links: vec![],
                 also: vec![],
@@ -2828,6 +2833,124 @@ fn gripping_one_part_lifts_the_whole_body_and_keeps_its_neighbors() {
     );
 }
 
+/// An object of two shapes, the box cut in two across x, is picked up by a grasp that closes
+/// across both, a finger in each, and the hold has the other shape where it stood. A place checks
+/// that shape too: where only it meets a block it takes the next release; the fingers may touch it
+/// as they let go, so the hand opens no wider than it must; it sets both down; and a release that
+/// rests the object with its other shape sunk into the table, as a lid on its top disk with its
+/// rim inside, is refused.
+#[test]
+fn an_object_of_two_shapes_is_gripped_across_them_and_set_down_whole() {
+    let robot = common::panda().unwrap();
+    let device = Device::cpu(&robot).unwrap();
+    let o = TaskOptions::default();
+    let whole = scene(vec![]).obstacles[BOX].clone();
+    let center = whole.pose().position;
+    let half = Vec3::new(HALF.x / 2.0, HALF.y, HALF.z);
+    let left = Obstacle::cuboid(center - Vec3::X * half.x, half);
+    let right = Obstacle::cuboid(center + Vec3::X * half.x, half);
+    let mut world = scene(vec![left.clone()]);
+    world.obstacles[BOX] = right.clone();
+    // `top` closes along x, a finger in each half.
+    let grasp = right
+        .pose()
+        .inverse()
+        .mul_pose(whole.pose().mul_pose(top()));
+    let fingers = |at: f32| -> HashMap<String, f32> {
+        [("panda_finger_joint1", at), ("panda_finger_joint2", at)]
+            .map(|(joint, at)| (joint.to_string(), at))
+            .into()
+    };
+    let task = Pick {
+        parts: vec![2],
+        grasps: locked_at(&[Hold::from(grasp)], [fingers(0.01)]),
+        ..pick_from(&robot, vec![])
+    };
+    let table = world.obstacles[TABLE].clone();
+    let after = task.lift_world(&world).unwrap();
+    assert_eq!(after.obstacles, [table]);
+    // Where the right half is set down first, a block only the left half meets, beside the
+    // fingers.
+    let first = right.pose().position - Vec3::Y * 0.4;
+    let block = Obstacle::cuboid(first + Vec3::new(-0.024, 0.024, 0.0), Vec3::splat(0.006));
+    let mut blocked = after.clone();
+    blocked.obstacles.push(block);
+    let worlds = device.upload(&[world, after, blocked]).unwrap();
+    let picked = batchplan::pick(&device, &worlds, &[task], &o).unwrap();
+    let picked = picked.outcomes[0].as_ref().unwrap();
+    let held = picked[0].held.clone().unwrap();
+    assert_eq!(held.object, right.placed(Pose::IDENTITY));
+    let [part] = &held.parts[..] else {
+        panic!("the hold has the left half alone: {:?}", held.parts);
+    };
+    let at = part.pose().position;
+    assert!(
+        at.distance(-Vec3::X * HALF.x) < 1e-6,
+        "the left half at {at} in the right's frame"
+    );
+    assert_eq!(part.placed(Pose::IDENTITY), left.placed(Pose::IDENTITY));
+
+    let second = first + Vec3::X * 0.1;
+    let place = Place {
+        support: vec![TABLE],
+        // Opened to 1.5 cm a finger, both are still in the halves.
+        open: vec![fingers(0.015), fingers(0.04)],
+        ..Place::new(
+            2,
+            picked[0].end(),
+            held.clone(),
+            [first, second]
+                .map(|p| Pose::new(p, Quat::IDENTITY))
+                .to_vec(),
+        )
+    };
+    let placed = batchplan::place(&device, &worlds, &[place], &o).unwrap();
+    let placed = placed.outcomes[0].as_ref().unwrap();
+    assert!(
+        placed.iter().all(|p| p.candidate == 1),
+        "the left half meets the block"
+    );
+    assert_eq!(
+        placed[0].opening,
+        Some(0),
+        "the hand opens no wider than it must"
+    );
+    let [set_down] = &placed[0].carried[..] else {
+        panic!("the left half is set down alone: {:?}", placed[0].carried);
+    };
+    let at = set_down.pose().position;
+    assert!(
+        at.distance(second - Vec3::X * HALF.x) < 1e-5,
+        "the left half set down at {at}"
+    );
+
+    // The left half hanging 1 cm under the right: rested on the right, it is in the table.
+    let hanging = Held {
+        parts: vec![part.placed(Pose::new(
+            part.pose().position - Vec3::Z * 0.01,
+            Quat::IDENTITY,
+        ))],
+        ..held
+    };
+    let lid = Place {
+        support: vec![TABLE],
+        ..Place::new(
+            1,
+            picked[0].end(),
+            hanging,
+            [second, second + Vec3::Z * 0.01]
+                .map(|p| Pose::new(p, Quat::IDENTITY))
+                .to_vec(),
+        )
+    };
+    let placed = batchplan::place(&device, &worlds, &[lid], &o).unwrap();
+    let placed = placed.outcomes[0].as_ref().unwrap();
+    assert!(
+        placed.iter().all(|p| p.candidate == 1),
+        "the left half sunk into the table"
+    );
+}
+
 #[test]
 fn a_pick_can_fit_its_carried_cylinder_beside_a_wall() {
     let robot = common::panda().unwrap();
@@ -2875,6 +2998,7 @@ fn a_pick_can_fit_its_carried_cylinder_beside_a_wall() {
 fn the_release_sweep_stops_a_palm_below_the_falling_object() {
     let robot = common::panda().unwrap();
     let held = Held {
+        parts: vec![],
         carries: vec![],
         touch_links: vec![],
         also: vec![],

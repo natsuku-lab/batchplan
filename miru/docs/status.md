@@ -189,6 +189,10 @@ Untested: riders of two holds at once, a carrier two hands hold (`Held::also`; i
 held against the views where the hand its thing is fixed to has them), riders of the other convex
 shapes (a cylinder, a sphere, a capsule), and a rider seen against the robot's links behind it.
 
+Not modelled: a hold of several shapes (`Held::parts`, as batchplan's `Pick::parts` gives one).
+A memory reads a hold as its object and what rides on it, so `Act::Picked` and
+`Observed::picked` refuse one with an input error naming it.
+
 ## Time
 
 `score -- <set> --observe [--threads 1]` times `miru::observe` on each look, on a CPU device of

@@ -548,6 +548,7 @@ fn a_blend_is_checked_with_what_the_hand_holds() {
     // inside the turn at its height: the motions pass it, the hand passes over it, and the blend
     // the motions join within takes the carried ball through it.
     let held = Held {
+        parts: vec![],
         carries: vec![],
         touch_links: vec![],
         also: vec![],

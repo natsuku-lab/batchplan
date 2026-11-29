@@ -23,6 +23,12 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   purpose, as where the collision meshes overstate the links. In Python,
   `qualify(pair_meshes=True)`, `Qualification.ignored`, `IgnoredPair`, `IgnoreReason` and
   `PairMeshes`.
+- `Pick::parts`: an object of several shapes (a cap of a disk and a ring of walls, a mug and its
+  handle) is picked up as one thing. The fingers may touch any of its shapes, so a grasp closes
+  across them; they leave with it, and the hold has them as they are (`Held::parts`): every call
+  that holds it checks them, a place sets them down with it (`TaskPlan::carried`), and what is
+  set on it (`Place::onto`) may touch them as it may the object. Python: `Pick(parts=[...])`,
+  `Held.parts`.
 - `Surface::from_shapes`: known shapes (boxes, spheres, cylinders, capsules and distance grids,
   so a scene file's meshes and hulls) become the points over their surfaces with the normals out
   of them, every point of a surface within half the spacing asked of one (`RestOptions::touching`
@@ -105,6 +111,16 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 - **Breaking:** `Robot::qualify` takes `&QualifyOptions` (`QualifyOptions::default()` for what it
   measured before).
+- **Breaking:** `Held` and `Pick` gain `parts`: a literal that lists every field sets
+  `parts: vec![]`.
+- **Breaking:** `TaskPlan::falling` is a `Vec<Obstacle>`, the object and then each of its parts
+  falling, empty where nothing falls, in place of an `Option` of the object alone. Python: a
+  tuple, empty in place of `None`.
+- miru's `Act::Picked` and `Observed::picked` refuse a hold of several shapes (`Held::parts`)
+  with an input error: a memory does not model one yet (`miru/docs/status.md`).
+- A place stops a release at which a part of the held object (`Held::parts`) sinks into a support
+  deeper than the hold's spheres reach past it, at `TaskStep::Reach`: rests and falls are found
+  for `Held::object` alone.
 - **Breaking:** `World` gains `names`: a literal that lists every field sets `names: vec![]`.
 - **Breaking:** `RobotOptions::default_q` takes the default configuration by joint name
   (`HashMap<String, f32>`, as an SRDF's `group_state` does), not in `Robot::joint_names` order,

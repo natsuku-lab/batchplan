@@ -350,34 +350,58 @@ class Oracle:
         name: str,
         options: bp.ShapeGraspOptions | None = None,
         lift: tuple[float, float, float] = (0.0, 0.0, 0.1),
-        world: bp.World | None = None,
-        index: int | None = None,
         support: list[int] | None = None,
-        offset: bp.Pose = bp.Pose.IDENTITY,
         keep=None,
         cost=None,
         choose=None,
     ) -> bp.Held:
-        """Picks a body up with a hand, by grasps of its shape, and runs the pick.
+        """Picks a body up with a hand, by grasps of its shapes, and runs the pick.
 
-        By default the body is one shape, its obstacle in `self.world()`. Otherwise `world` holds
-        it as obstacle `index`, whose frame is at `offset` in the body's frame. `keep` filters
-        the grasps, and `cost` prices each (`Hold.cost`). The cheapest plan runs, or the one
-        `choose` picks of them all. Returns the hold, with the grasp the simulator shows once the
-        fingers have closed.
+        A body of one shape by `grasps` of it (`options`); one of several by `grasps_on` of the
+        surface of them all, each grasp in its first shape's frame and the others its `parts`.
+        `keep` filters the grasps, and `cost` prices each (`Hold.cost`). The cheapest plan runs,
+        or the one `choose` picks of them all. Returns the hold, with the grasp the simulator
+        shows once the fingers have closed.
         """
-        if world is None:
-            world = self.world()
-            index = world.named(name)[0]
+        world = self.world()
+        index, *parts = world.named(name)
         obstacle = world.obstacles[index]
         support = support if support is not None else world.named(self.support)
         floor = self.top(world, support)
-        grasps = self.grasps(hand, obstacle, floor, options or bp.ShapeGraspOptions())
-        kept = [g for g in grasps if keep is None or keep(g)]
+        if parts:
+            shapes = [world.obstacles[k] for k in (index, *parts)]
+            surface = bp.Surface.from_shapes(shapes, bp.RestOptions().touching)
+            options = bp.SurfaceGraspOptions(floor=floor + 0.005, shell=None)
+            gripper = self.grippers[hand]
+            found = bp.grasps_on(self.device, gripper, [surface], options)[0]
+            to_object = obstacle.pose.inverse()
+            grasps = [
+                bp.Hold.at_opening(to_object.mul_pose(g.pose), g.opening, gripper) for g in found
+            ]
+        else:
+            poses = self.grasps(hand, obstacle, floor, options or bp.ShapeGraspOptions())
+            grasps = [bp.Hold(pose) for pose in poses]
+        kept = [h for h in grasps if keep is None or keep(h.pose)]
         if not kept:
             raise Refused(f"pick {name}: none of its {len(grasps)} grasps kept")
-        grasps = kept if cost is None else [bp.Hold(g, cost=cost(g)) for g in kept]
-        task = bp.Pick(0, self.q(), index, grasps, hand=hand, support=support, lift=lift)
+        grasps = kept if cost is None else [h.replace(cost=cost(h.pose)) for h in kept]
+        # Priced, the cheapest that gets through runs: tried cheapest first, the first to get
+        # through is that one (`Pick.enough`), and the rest are not tried.
+        enough = None
+        if cost is not None and choose is None:
+            grasps.sort(key=lambda h: h.cost)
+            enough = 1
+        task = bp.Pick(
+            0,
+            self.q(),
+            index,
+            grasps,
+            hand=hand,
+            support=support,
+            lift=lift,
+            parts=parts,
+            enough=enough,
+        )
         worlds = self.upload(world)
         outcome = self.timed(bp.pick, self.device, worlds, [task]).outcomes[0]
         if isinstance(outcome, bp.TaskFailure):
@@ -388,7 +412,7 @@ class Oracle:
         self.execute(plan.approach, allowed)
         self.grip(hand, True, allowed)
         self.execute(plan.depart, allowed)
-        held = self.measured_hold(plan.held, name, offset)
+        held = self.measured_hold(plan.held, name, self.bodies[name].shapes[0].pose)
         self.holds[hand] = (held, name)
         return held
 

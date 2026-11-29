@@ -1037,6 +1037,7 @@ pub fn handover(
         .map(|e| {
             let t = &tasks[e.task];
             let held = Held {
+                parts: vec![],
                 carries: vec![],
                 touch_links: vec![],
                 also: vec![],

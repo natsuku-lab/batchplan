@@ -98,7 +98,7 @@ def test_a_picked_box_is_carried_and_set_down(tasks_robot):
         assert [r.drop for r in place.releases] == [0.0, 0.0], "poses set it down there"
         costly = place.replace(releases=[bp.Release(p, cost=1.0) for p in poses])
         costed = bp.place(device, without, [costly]).outcomes[0]
-        assert costed[0].cost == 1.0 and costed[0].falling is None, costed
+        assert costed[0].cost == 1.0 and costed[0].falling == (), costed
         far = place.replace(releases=[bp.Pose((2.0, 0.0, HALF[2]))])
         assert isinstance(bp.place(device, without, [far]).outcomes[0], bp.TaskFailure)
         with pytest.raises(bp.InputError, match="finite"):

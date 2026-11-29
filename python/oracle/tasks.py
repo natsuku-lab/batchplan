@@ -235,47 +235,32 @@ def peg_in_cap(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     peg = on_table(rng, (0.4, 0.48), (0.1, 0.2), TABLE_TOP + 0.07)
     cap = on_table(rng, (0.4, 0.48), (-0.2, -0.1), TABLE_TOP, math.pi)
     o.reset({**PARKED, "peg": peg, "cap": cap})
-    # LIBRARY: a hold is one shape, and a pick's fingers may touch one part of a body: a cap
-    # made of a disk and a ring of walls is gripped across two walls. So the pick sees the cap
-    # as the solid cylinder around it, in place of its parts.
-    world = o.world()
-    parts = set(world.named("cap"))
-    around = bp.Pose((0.0, 0.0, 0.05))
-    solid = bp.Obstacle.cylinder((0, 0, 0), 0.0215, 0.05).placed(o.pose("cap").mul_pose(around))
-    kept = [ob for k, ob in enumerate(world.obstacles) if k not in parts]
-    names = [n for k, n in enumerate(world.names) if k not in parts]
-    touch = [t for t in world.touch if t.obstacle not in parts]
-    world = bp.World([*kept, solid], touch=touch, names=[*names, "cap"])
+    # The cap is a disk and a ring of walls: a hold of them all, its frame the disk's.
+    disk = o.bodies["cap"].shapes[0].pose
 
-    # The right hand takes the cap from the side, its top open to the peg, and prefers its own
-    # side (its z axis toward +y), its wrist away from where the left arm will come down.
+    # The right hand takes the cap from the side, across it (between the fingertips on its axis,
+    # a finger outside each wall), within 2 cm of its middle (5 cm up), its top open to the peg, and
+    # prefers its own side (its z axis toward +y), its wrist away from where the left arm will
+    # come down.
     def from_the_side(grasp: bp.Pose) -> bool:
-        return abs(float(axis(grasp)[2])) < 0.5
+        at = np.asarray(disk.mul_pose(grasp).position)
+        across = float(np.hypot(at[0], at[1])) < 0.005
+        return across and abs(at[2] - 0.05) < 0.02 and abs(float(axis(grasp)[2])) < 0.5
 
     def toward_left(grasp: bp.Pose) -> float:
-        return -float(axis(solid.pose.mul_pose(grasp))[1])
+        return -float(axis(o.pose("cap").mul_pose(disk).mul_pose(grasp))[1])
 
-    o.pick(
-        1,
-        "cap",
-        bp.ShapeGraspOptions(along=0.4),
-        lift=(0.0, 0.0, 0.15),
-        world=world,
-        index=len(kept),
-        offset=around,
-        keep=from_the_side,
-        cost=toward_left,
-    )
+    o.pick(1, "cap", lift=(0.0, 0.0, 0.15), keep=from_the_side, cost=toward_left)
     o.pick(0, "peg", bp.ShapeGraspOptions(depth=0.01), lift=(0.0, 0.0, 0.1), keep=from_above)
     cap_held = o.holds[1][0]
     # The right hand brings the cap, upright, low and toward the left arm, which reaches over it:
     # the arms are short for a 14 cm peg over a 10 cm cap.
-    middle = bp.Pose((0.42, 0.06, 0.77), o.pose("cap").mul_pose(around).rotation)
-    o.reach([None, middle.mul_pose(cap_held.grasp)], holding=1)
+    middle = bp.Pose((0.42, 0.06, 0.72), o.pose("cap").rotation)
+    o.reach([None, middle.mul_pose(disk).mul_pose(cap_held.grasp)], holding=1)
     # Where the cap is, as the place guide gives it, and the peg seated in it: its bottom on the
     # disk, 1 cm over the cap's base, the peg 14 cm long.
     support = o.robot.ee_pose(o.q(), 1).mul_pose(cap_held.grasp.inverse())
-    seat = bp.Pose((0.0, 0.0, 0.01 + 0.07 - 0.05))
+    seat = disk.inverse().mul_pose(bp.Pose((0.0, 0.0, 0.01 + 0.07)))
     releases = bp.place_poses(o.holds[0][0].object, support.mul_pose(seat), 8)
     # Lowered 11 cm, from with the peg clear over the rim: it goes 9 cm into the cap. With less,
     # the move in begins with the peg in the cap, which the transit may not touch: every candidate
@@ -387,17 +372,8 @@ def bin_drop(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
 def bin_take(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     """The right hand takes a cube out of a bin, from above, and sets it on the table."""
     o.reset(PARKED)
-    world = o.world()
-    floor_index = world.named("bin")[0]
-    o.pick(
-        1,
-        "bin_cube",
-        world=world,
-        index=world.named("bin_cube")[0],
-        support=[floor_index],
-        keep=from_above,
-        lift=(0.0, 0.0, 0.12),
-    )
+    floor = o.world().named("bin")[0]
+    o.pick(1, "bin_cube", support=[floor], keep=from_above, lift=(0.0, 0.0, 0.12))
     goal = on_table(rng, (0.4, 0.5), (-0.14, -0.04), TABLE_TOP + 0.02, math.pi / 4)
     table = o.world(["bin_cube"]).named(o.support)
     o.place(1, bp.place_poses(o.holds[1][0].object, goal, 0), table)

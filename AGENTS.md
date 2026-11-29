@@ -93,6 +93,7 @@ fn main() -> Result<(), Error> {
 | Picking up and setting down | `robot.gripper` once per hand, then `grasps`, `pick`, `place` | [tasks](docs/planning.md#picking-up-and-setting-down) |
 | Preferring some candidates, and stopping at enough plans | `Hold::cost`, `Release::cost`, `Pick::enough`, `Place::enough`; among tasks, the least `TaskPlan::cost` | [costs](docs/planning.md#costs-and-how-many-will-do) |
 | Picking up a body by one part | `Pick::object` (the part gripped), `Pick::body`, then `Pick::lift_world` for the lift | [bodies](docs/planning.md#worlds-bodies-and-other-arms) |
+| Picking up an object of several shapes (a cap of a disk and walls, a mug and its handle) | `Pick::object` one of `world.named(name)`, `Pick::parts` the rest; grasps across them from `grasps_on` of `Surface::from_shapes`; the hold carries them all | [bodies](docs/planning.md#worlds-bodies-and-other-arms) |
 | Fingers held at an opening other than as loaded | `Hold::new(pose, opening, &gripper)` per grasp, `Held::locked`, `Place::open`: many openings in one call | [finger openings](docs/grasps.md#finger-openings) |
 | Grasps of a measured object of any shape (a rim, a handle) | `Surface::from_depth` per camera, `join`, then `grasps_on`; in a pick, `Hold::new(pose, grasp.opening, &gripper)` | [grasps](docs/grasps.md#grasps-of-what-cameras-see) |
 | Grasps whose fingers close on one reading | `SurfaceGraspOptions::close_on`, then `Grasp::closes_on` | [closing on a point](docs/grasps.md#closing-on-a-point) |

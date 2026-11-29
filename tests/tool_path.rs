@@ -390,6 +390,7 @@ fn a_start_that_collides_stops_a_path_that_does_not_move_the_hand() {
         touch_links: vec![],
         locked: Default::default(),
         spheres: Default::default(),
+        parts: vec![],
         carries: vec![],
         payload: None,
     };

@@ -26,6 +26,16 @@ pub struct Held {
     pub hand: usize,
     /// Its shape in its own frame: centered at the origin, unrotated.
     pub object: Obstacle,
+    /// Its other shapes, where it is several, as a cap of a disk and a ring of walls: each placed
+    /// in the object's frame. They are the object as `object` is: what may touch it may touch
+    /// them, they touch it and one another freely, a place sets them down where it lets go, and
+    /// what is set on the object (a place onto it, [`Place::onto`](crate::Place::onto)) may
+    /// touch them as it may `object`. Each is covered by spheres of its own, by `spheres`, fitted
+    /// in its own frame. A [`Pick`](crate::Pick)'s `parts` give a pick's. Rests and falls
+    /// ([`rests_on`](crate::rests_on), [`falls_into`](crate::falls_into)) are found for `object`
+    /// alone: a place stops a release at which a part sinks into a support deeper than the
+    /// spheres reach past it ([`SphereOptions::tolerance`]). Empty: `object` alone.
+    pub parts: Vec<Obstacle>,
     /// The hand's IK frame in the object's frame: the grasp that holds it.
     pub grasp: Pose,
     /// Other hands that hold it too, each by its grasp, as two hands carry a tray: none, `hand`
@@ -79,17 +89,17 @@ pub struct Held {
 
 impl Held {
     /// The object as `robot` holds it, for [`Robot::attach`]: fixed to the hand's IK frame as the
-    /// link `"held by hand {hand}"`, its shapes the object and then what it carries
-    /// ([`Held::carries`]), and free to touch the links ([`Robot::hand_links`]) of every hand that
-    /// holds it and its [`Held::touch_links`]. Attached so, several shapes are fitted with spheres
-    /// together; the calls that hold it fit each shape on its own.
+    /// link `"held by hand {hand}"`, its shapes the object, its parts ([`Held::parts`]) and then
+    /// what it carries ([`Held::carries`]), and free to touch the links ([`Robot::hand_links`]) of
+    /// every hand that holds it and its [`Held::touch_links`]. Attached so, several shapes are
+    /// fitted with spheres together; the calls that hold it fit each shape on its own.
     pub fn attachment(&self, robot: &Robot) -> Result<AttachedObject> {
         let hands = self.hands().map(|(hand, _)| hand);
         if let Some(hand) = hands.clone().find(|&hand| hand >= robot.hands()) {
             return Err(input!("hand {hand} of {}", robot.hands()));
         }
         let in_hand = self.grasp.rigid().inverse();
-        let mut shapes = vec![self.object.placed(in_hand)];
+        let mut shapes: Vec<Obstacle> = self.shapes_at(in_hand).collect();
         shapes.extend(self.carried_at(in_hand));
         Ok(AttachedObject {
             name: held_link(self.hand),
@@ -147,6 +157,12 @@ impl Held {
     pub(crate) fn carried_at(&self, pose: Pose) -> impl Iterator<Item = Obstacle> + '_ {
         let place = move |rider: &Obstacle| rider.placed(pose.mul_pose(rider.pose().rigid()));
         self.carries.iter().map(place)
+    }
+
+    /// The object and its parts ([`Held::parts`]), in order, with its frame at `pose`.
+    pub(crate) fn shapes_at(&self, pose: Pose) -> impl Iterator<Item = Obstacle> + '_ {
+        let place = move |part: &Obstacle| part.placed(pose.mul_pose(part.pose().rigid()));
+        std::iter::once(self.object.placed(pose)).chain(self.parts.iter().map(place))
     }
 
     /// Every hand that holds it with its grasp, `hand` first.
@@ -358,6 +374,14 @@ impl Held {
             .placed(Pose::IDENTITY)
             .check()
             .map_err(|e| input!("{what}: the held object: {e}, got {:?}", self.object))?;
+        for (k, part) in self.parts.iter().enumerate() {
+            ensure_input!(
+                !matches!(part, Obstacle::Sdf { .. }),
+                "{what}: the held object's part {k} is a distance grid, which cannot be held"
+            );
+            part.check()
+                .map_err(|e| input!("{what}: the held object's part {k}: {e}, got {part:?}"))?;
+        }
         for (k, rider) in self.carries.iter().enumerate() {
             ensure_input!(
                 !matches!(rider, Obstacle::Sdf { .. }),
@@ -382,8 +406,8 @@ impl Held {
 
     /// `robot` holding the object as [`Held::attachment`] attaches it, with `spheres` fitted to
     /// the object in its own frame and placed by the grasp, as attaching it would place them, and
-    /// `riders`, per shape it carries, that shape's spheres in its own frame, placed where it
-    /// rides.
+    /// `riders`, per part and then per shape it carries, that shape's spheres in its own frame,
+    /// placed where it stands.
     fn holding(
         &self,
         robot: &Robot,
@@ -392,7 +416,8 @@ impl Held {
     ) -> Result<Robot> {
         let in_hand = self.grasp.rigid().inverse();
         let mut placed = robot::placed_spheres(spheres, in_hand);
-        for (rider, spheres) in self.carries.iter().zip(riders) {
+        let others = self.parts.iter().chain(&self.carries);
+        for (rider, spheres) in others.zip(riders) {
             let at = in_hand.mul_pose(rider.pose().rigid());
             placed.extend(robot::placed_spheres(spheres, at));
         }
@@ -581,15 +606,16 @@ impl Fits {
     }
 }
 
-/// Held objects' spheres: each object, and each shape one carries, fitted once, in its own frame,
-/// to be placed by each grasp of it where attaching each would fit them again.
+/// Held objects' spheres: each object, each of its parts and each shape one carries, fitted once,
+/// in its own frame, to be placed by each grasp of it where attaching each would fit them again.
 pub(crate) struct Fitted {
     /// Per object, its spheres.
     spheres: Vec<Arc<[[f32; 4]]>>,
     /// Per held object, which of them it has.
     object_of: Vec<usize>,
-    /// Per held object that carries others, its index among the held and which of them each
-    /// shape it carries has, in its order; none for those that carry nothing.
+    /// Per held object of several shapes or that carries others, its index among the held and
+    /// which of them each part and then each shape it carries has, in their order; none for the
+    /// rest.
     riders_of: Vec<(usize, Vec<usize>)>,
 }
 
@@ -610,8 +636,8 @@ fn fitted_as(
 }
 
 impl Fitted {
-    /// Each object among `helds`, and each shape one carries, as the device keeps it ([`Fits`]),
-    /// or fitted once, in parallel.
+    /// Each object among `helds`, each of its parts and each shape one carries, as the device keeps
+    /// it ([`Fits`]), or fitted once, in parallel.
     pub(crate) fn new(device: &Device, robot: &Robot, helds: &[&Held]) -> Result<Self> {
         // Each object at its own origin, as `Held::attachment` places it, with the options it fits
         // by: one object held with two sets of options is fitted twice.
@@ -625,11 +651,9 @@ impl Fitted {
                 held.object.placed(Pose::IDENTITY),
                 options,
             ));
-            if !held.carries.is_empty() {
-                let own = held
-                    .carries
-                    .iter()
-                    .map(|rider| rider.placed(Pose::IDENTITY));
+            if !(held.parts.is_empty() && held.carries.is_empty()) {
+                let others = held.parts.iter().chain(&held.carries);
+                let own = others.map(|rider| rider.placed(Pose::IDENTITY));
                 let riders = own.map(|rider| fitted_as(&mut objects, rider, options));
                 riders_of.push((k, riders.collect()));
             }
@@ -751,6 +775,7 @@ mod tests {
         let robot = panda();
         let device = Device::cpu(&robot).unwrap();
         let can = Held {
+            parts: vec![],
             carries: vec![],
             touch_links: vec![],
             also: vec![],
@@ -817,6 +842,7 @@ mod tests {
             .iter()
             .flat_map(|object| {
                 grasps.map(|grasp| Held {
+                    parts: vec![],
                     carries: vec![],
                     touch_links: vec![],
                     also: vec![],
@@ -849,6 +875,7 @@ mod tests {
         let own = [[0.0, 0.0, 0.03, 0.03], [0.0, 0.0, -0.03, 0.03]];
         let spheres = |rotation: Quat| {
             let held = Held {
+                parts: vec![],
                 carries: vec![],
                 touch_links: vec![],
                 also: vec![],

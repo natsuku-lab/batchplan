@@ -459,7 +459,7 @@ impl DepthImage<'_> {
             let pose = robot
                 .ee_pose(q, held.hand)
                 .mul_pose(held.grasp.rigid().inverse());
-            std::iter::once(held.object.placed(pose)).chain(held.carried_at(pose))
+            held.shapes_at(pose).chain(held.carried_at(pose))
         });
         let mask = RobotMask {
             on_robot: vec![],

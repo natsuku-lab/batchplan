@@ -59,6 +59,10 @@ value_class! {
         /// past it, however many spheres that takes, which `budget` does not cap. A smaller
         /// tolerance fits closer, with more.
         spheres: batchplan::SphereOptions,
+        /// Its other shapes, where it is several (a cap of a disk and a ring of walls), each
+        /// placed in the object's frame: they are the object as `object` is, and what is set on it
+        /// may touch them. `Pick.parts` gives a pick's. Empty: `object` alone.
+        parts: Vec<batchplan::Obstacle>,
         /// What rides on the object, set on or into it: each a shape placed in the object's
         /// frame. Every call that holds the object checks them as part of it. A place onto what
         /// another hand holds gives that hold with its object added (`TaskPlan.held`). Empty:
@@ -80,6 +84,7 @@ value_class! {
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
             let held = batchplan::Held {
+                parts: vec![],
                 carries: vec![],
                 touch_links: vec![],
                 also: vec![],

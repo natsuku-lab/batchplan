@@ -511,6 +511,7 @@ fn malformed_batches_are_errors_on_every_device() {
     // other than the one the worlds' touches were resolved for; and one that moves a joint carrying
     // the hand, which the calls that hold it solve some steps without.
     let ball = |hand: usize| Held {
+        parts: vec![],
         carries: vec![],
         touch_links: vec![],
         also: vec![],

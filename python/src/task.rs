@@ -226,6 +226,10 @@ value_class! {
         object: usize,
         /// The whole body carried when the fingers grasp a part of it.
         body: Option<batchplan::PickBody>,
+        /// The object's other shapes, by index, as `World.named` finds a body's: the fingers may
+        /// touch them as they may `object`, they leave with it, and the hold has them as they are
+        /// (`Held.parts`). Empty: none.
+        parts: Vec<usize>,
         /// Ways of holding the object (`Hold`s, or poses held with the fingers as loaded), each
         /// in the object's frame (its center and rotation); any one will do. `grasps` proposes
         /// poses for a box, ball, cylinder or capsule.
@@ -717,18 +721,21 @@ impl TaskPlan {
         self.0.placed.clone().map(Obstacle)
     }
 
-    /// After a place of an object that carries others (`Held.carries`), each of them where it
-    /// then stands, in the world's frame and in `carries`' order; empty for every other plan.
+    /// After a place of an object of several shapes (`Held.parts`) or one that carries others
+    /// (`Held.carries`), each of its parts and then each of those where it then stands, in the
+    /// world's frame and in their order; empty for every other plan.
     #[getter]
     fn carried<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let carried: Vec<Obstacle> = self.0.carried.iter().cloned().map(Obstacle).collect();
         PyTuple::new(py, carried)
     }
 
-    /// The released object's collision enclosure during departure for a place with a fall.
+    /// For a place with a fall, the released object's collision enclosures during departure: the
+    /// object's and then each of its parts' (`Held.parts`). Empty for every other plan.
     #[getter]
-    fn falling(&self) -> Option<Obstacle> {
-        self.0.falling.clone().map(Obstacle)
+    fn falling<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let falling: Vec<Obstacle> = self.0.falling.iter().cloned().map(Obstacle).collect();
+        PyTuple::new(py, falling)
     }
 
     /// After a place that says how far its hand may open (`Place.open`), which of those the

@@ -16,7 +16,7 @@ Read the section for the task you are building. `AGENTS.md`'s table gives the ca
 ## Pick and place (`pick_place`, `cylinder_lying`, `cylinder_standing`)
 
 - **Gripper:** `robot.gripper(hand, GripperCalibration(gap, 0.0, closed))`, `closed` the finger joints' values with the pads together (`Hand.closed_joints`). With a collision model fitted with the fingers locked, a hold at another opening than the loaded one is refused: grasp at the loaded opening, or fit the model with the fingers free.
-- **Grasps:** `grasps(obstacle as it stands in the world, gripper, ShapeGraspOptions(floor=support top + 5 mm))`.
+- **Grasps:** `grasps(obstacle as it stands in the world, gripper, ShapeGraspOptions(floor=support top + 5 mm))`; for a body of several shapes, see [onto what another hand holds](#onto-what-another-hand-holds-peg_in_cap).
 - **Steering the grasp** (from the side, from one side): filter the poses, or price them with `Hold(pose, cost=...)` so the cheapest plan that gets through runs first. Plans that get through come back least cost first.
 - **After closing,** measure the grasp the fingers settled on, `object_pose.inverse().mul_pose(hand_pose)`, and hold that (`held.replace(grasp=...)`): the planned grasp is off by the slip.
 - **Place:** the world without the object, `place_poses(held.object, goal, turns)` with the goal's height its resting height on the support, `Place.support` the table.
@@ -28,7 +28,7 @@ Pick toward one end (`ShapeGraspOptions(along=0.75)`), then `Handover(robot, wor
 
 ## Onto what another hand holds (`peg_in_cap`)
 
-- A hold is one shape and a pick's fingers may touch one part of a body: a hollow support gripped across two walls is picked as the solid cylinder around it, in its parts' place in the world.
+- A body of several shapes (a cap of a disk and a ring of walls) is picked as one thing: `Pick(object=its first obstacle, parts=the rest)`, grasps from `grasps_on` of `Surface.from_shapes(its shapes, RestOptions().touching)` with `shell=None`, each moved into the first shape's frame (`Oracle.pick` does both for any body `world.named` finds several of). Keep grasps that close across the whole cap, the IK frame on its axis: a grasp of one wall puts a finger inside, in the peg's way. The hold's frame is its first shape's, so measure the hold with that shape's pose in the body (`Body.shapes[0].pose`).
 - The support is where the docs say: `robot.ee_pose(q, onto.hand).mul_pose(onto.grasp.inverse())`.
 - **`Place.lower` must exceed how deep the object goes in.** Otherwise the move in begins with the object inside the support, which the transit may not touch, and every candidate stops at `TaskStep.Transit` as a collision, with the support's held link in its contacts.
 - On a GPU the place runs on three robots, whose kernels its first call builds inside its planning time: `Oracle.place` warms them first (`Oracle.warm_onto`), as `docs/devices.md` says.

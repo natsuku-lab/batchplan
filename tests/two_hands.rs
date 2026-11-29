@@ -29,6 +29,7 @@ fn bar() -> Held {
         )
     };
     Held {
+        parts: vec![],
         carries: vec![],
         touch_links: vec![],
         hand: 0,
@@ -324,6 +325,7 @@ fn a_hold_another_hand_cannot_share_is_an_input_error() {
     ];
     // A device that holds something in a hand already cannot take a hold that hand shares.
     let cube = Held {
+        parts: vec![],
         carries: vec![],
         touch_links: vec![],
         hand: 1,
@@ -1354,6 +1356,7 @@ fn bar_in_the_left() -> Held {
 /// A 4 cm cube the right hand holds from above, its fingers closing across the bar's length.
 fn cube_in_the_right() -> Held {
     Held {
+        parts: vec![],
         carries: vec![],
         touch_links: vec![],
         hand: 1,
