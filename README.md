@@ -269,13 +269,13 @@ Planning runs on CPU threads on either device; IK and trajectory optimization al
 
 | Problems per call | M4 Pro GPU | M4 Pro CPU (14 cores) | Radeon 8060S GPU | Ryzen AI Max+ 395 CPU (16 cores) |
 |---|---|---|---|---|
-| 1 | 127 | **2,869** | 665 | **4,050** |
-| 8 | 982 | **6,802** | 4,597 | **8,482** |
-| 64 | 3,964 | **11,188** | **19,620** | 17,422 |
-| 512 | **16,857** | 14,479 | **56,602** | 19,800 |
-| 4,096 | **24,864** | 15,324 | **76,956** | 19,988 |
+| 1 | 485 | **2,819** | 764 | **3,946** |
+| 8 | 3,002 | **6,998** | 5,344 | **9,400** |
+| 64 | 10,777 | **11,837** | **20,476** | 18,978 |
+| 512 | **22,586** | 16,160 | **66,921** | 22,463 |
+| 4,096 | **33,727** | 16,821 | **98,772** | 22,451 |
 
-A GPU call costs 1.5 ms on the Radeon (8 ms on the M4 Pro), so one problem at a time runs 6–23 times faster on the CPU; the GPU overtakes it at 64 problems per call on the Radeon and at 512 on the M4 Pro, and at 4,096 it solves 1.6–3.9 times as many.
+A GPU call costs 1.3 ms on the Radeon (2.1 ms on the M4 Pro), so one problem at a time runs 5–6 times faster on the CPU; the GPU overtakes it at 64 problems per call on the Radeon and at 512 on the M4 Pro, and at 4,096 it solves 2.0–4.4 times as many.
 
 ### When another library fits better
 
@@ -321,7 +321,7 @@ A GPU call costs 1.5 ms on the Radeon (8 ms on the M4 Pro), so one problem at a 
 - **Timing.** Jerk is kept within its limit by smoothing the time-optimal profile, slowing it where the smoothed map overshoots and stretching what remains, which costs time where a path turns sharply at speed: a wide blend through a sharp turn gains little over stopping ([joining motions](docs/benchmarks.md#joining-motions)). `Trajectory::check` samples each trajectory at a fixed density, so it can miss a short jerk overshoot between its samples.
 - **Small batches on a GPU.** A GPU call costs milliseconds however small the batch, so below a few hundred problems per call the CPU is faster ([Batches and the GPU](#batches-and-the-gpu)). Planning itself runs on CPU threads on either device.
 - **Generated pick-and-place and handovers.** `datagen`'s episodes grasp upright boxes from above and have no recoveries; `pick` and `place` themselves take other shapes and grasps. Camera videos come from replaying the episodes in MuJoCo, kinematically: no physics checks the grasps.
-- **Maturity.** batchplan is before 1.0, and its interface may change between minor versions ([changelog](CHANGELOG.md)). It is tested on AMD (Vulkan) and Apple (Metal) GPUs; on NVIDIA, only earlier versions ran (on a T4).
+- **Maturity.** batchplan is before 1.0, and its interface may change between minor versions ([changelog](CHANGELOG.md)). It is tested on AMD (Vulkan) and Apple (Metal) GPUs, and on an NVIDIA RTX 4090 (Vulkan) at 0.15.0, with [one known difference](docs/devices.md#which-gpus).
 
 ## License
 
