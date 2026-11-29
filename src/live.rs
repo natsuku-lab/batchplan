@@ -1029,6 +1029,26 @@ fn full_speed(
     let bound = |j: usize, wanted: f32| in_place_of(robot, state, j, wanted, o.dt);
     let q = &state.position;
     reach.velocity(robot, o.hand, q, twist, o.damping, bound, &mut qdot);
+    // The solve weighs the twist's linear and angular parts as one, and near a weak direction
+    // gives more of one for less of the other: the joints not held are slowed as one where
+    // the hand would pass either cap.
+    let n = robot.dof();
+    let held = reach.held();
+    let mut given = [0.0f32; 6];
+    for (r, given) in given.iter_mut().enumerate() {
+        let row = &reach.jacobian()[r * n..(r + 1) * n];
+        for j in 0..n {
+            *given += row[j] * if held[j].is_nan() { qdot[j] } else { held[j] };
+        }
+    }
+    let linear = Vec3::new(given[0], given[1], given[2]).length();
+    let angular = Vec3::new(given[3], given[4], given[5]).length();
+    let within = (o.linear / linear).min(o.angular / angular);
+    if within < 1.0 {
+        for j in (0..n).filter(|&j| held[j].is_nan()) {
+            qdot[j] *= within;
+        }
+    }
     // A held joint is asked what got it held, which `track` clips or brakes as the solve took
     // it to.
     let full = track(robot, state, &qdot, o.dt);
