@@ -497,13 +497,14 @@ batched across tasks.
 | 512 tasks | M4 Pro GPU | M4 Pro CPU, 14 threads | Radeon 8060S | Ryzen CPU (32 threads) |
 |---|---|---|---|---|
 | Handovers | 510 of 512 | 510 of 512 | 510 of 512 | 510 of 512 |
-| Time | 0.55 s | 0.49 s | 0.81–0.90 s | 0.97–1.19 s |
-| Episodes/s | about 930 | about 1,040 | 566–628 | 428–525 |
+| Time | 0.47 s | 0.48 s | 0.35 s | 0.39 s |
+| Episodes/s | 1,089 | 1,073 | 1,447 | 1,309 |
 
-On the Ryzen and its Radeon, three runs per device, each started with load under 6; on the M4
-Pro, the median of five runs of the one-unit build, at a load of 6.7 to 21, and the episodes a
-second that median gives. The 510 episodes contain about 110–111 minutes of motion at 30 fps,
-with a 12.6 s median episode. The two failures occur at grasp IK.
+Each figure is the best of three runs per device of the one-unit build on 2026-11-29 at 01d4f77:
+on the Ryzen and its Radeon at a load of 4.7 to 7.0 (with glibc's heap trimming off, three more
+runs were within 1%), on the M4 Pro at 5.5 to 5.9. The 510 episodes contain about 110 minutes of
+motion at 30 fps, with a 12.6 s median episode (12.7 s on the Ryzen). The two failures occur at
+grasp IK.
 
 This fixture uses up to 30,000 search samples rather than the default 10,000 for its difficult
 two-arm carries, four block sizes to share held-object models, and four seeds kept for place IK.
