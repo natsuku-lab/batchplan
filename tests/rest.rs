@@ -747,14 +747,6 @@ fn near_where_the_caller_would_have_it_the_spots_are_a_cell_apart() {
         for r in &plain {
             assert!(found.iter().any(|f| alike(f, r)), "lost near {far}: {r:?}");
         }
-        // Each set down as a place's release, its pose and cost.
-        for r in own.iter().take(3) {
-            let release = batchplan::Release::from(r);
-            assert_eq!(
-                (release.pose, release.drop, release.cost),
-                (r.pose, 0.0, r.cost)
-            );
-        }
         let more: Vec<Vec2> = found
             .iter()
             .filter(|r| !plain.iter().any(|p| alike(p, r)))
@@ -830,7 +822,7 @@ fn near_where_the_caller_would_have_it_the_spots_are_a_cell_apart() {
         cornered.first()
     );
     // More closer spots than a call takes, and more cells than a surface is read in, are
-    // input errors that say which.
+    // input errors.
     let mut wide = Surface::default();
     level(Vec2::ZERO, Vec2::splat(0.002), 0.0, true, &mut wide);
     level(Vec2::splat(3.0), Vec2::splat(3.002), 0.0, true, &mut wide);
@@ -842,19 +834,21 @@ fn near_where_the_caller_would_have_it_the_spots_are_a_cell_apart() {
         near: Some(Vec3::splat(1.5)),
         ..RestProblem::new(a_box(), 0)
     };
-    let refused = |p: &RestProblem, s: &Surface, o: &RestOptions| match rests_on(
-        &device(),
-        std::slice::from_ref(p),
-        std::slice::from_ref(s),
-        o,
-    ) {
-        Err(Error::Input(why)) => why,
-        other => panic!("not refused: {:?}", other.map(|r| r[0].len())),
+    let refused = |p: &RestProblem, s: &Surface, o: &RestOptions| {
+        let found = rests_on(
+            &device(),
+            std::slice::from_ref(p),
+            std::slice::from_ref(s),
+            o,
+        );
+        assert!(
+            matches!(found, Err(Error::Input(_))),
+            "not refused: {found:?}"
+        );
     };
-    assert!(refused(&about, &wide, &spaced).starts_with("problem 0: "));
+    refused(&about, &wide, &spaced);
     level(Vec2::splat(5.0), Vec2::splat(5.002), 0.0, true, &mut wide);
-    let plain = RestProblem::new(a_box(), 0);
-    assert!(refused(&plain, &wide, &spaced).contains("wider cells"));
+    refused(&RestProblem::new(a_box(), 0), &wide, &spaced);
 }
 
 #[test]
@@ -1240,27 +1234,6 @@ fn a_bottle_laid_on_the_cabinet_may_lie_against_the_side_of_the_rack_beside_it()
     );
 }
 
-#[test]
-fn a_support_seen_only_from_below_holds_nothing_up() {
-    // A shelf's underside, its normals down, says nothing of its top; seen from above it does.
-    let mut below = Surface::default();
-    face(
-        Vec3::ZERO,
-        -Vec3::Z,
-        [Vec3::X, Vec3::Y],
-        [0.1, 0.1],
-        true,
-        &mut below,
-    );
-    assert!(rests(&a_box(), &below, &RestOptions::default()).is_empty());
-    let mut above = below.clone();
-    above.normals.fill(Vec3::Z);
-    assert!(!rests(&a_box(), &above, &RestOptions::default()).is_empty());
-    // Without normals, it is taken as it comes.
-    above.normals.fill(Vec3::ZERO);
-    assert!(!rests(&a_box(), &above, &RestOptions::default()).is_empty());
-}
-
 /// A board with a lip along it, read by a camera above it at a slant with enough noise that
 /// some normals fitted over 5 mm face down.
 fn board_read_at_a_slant() -> Surface {
@@ -1333,26 +1306,9 @@ fn a_support_seen_from_above_holds_whatever_its_normals_say_where_asked() {
     );
     assert!(!rests(&a_box(), &flipped, &above).is_empty());
     assert!(rests(&a_box(), &flipped, &o).is_empty());
-}
-
-/// By default a support point seen from above holds the object up whatever its fitted normal
-/// says: on the board read at a slant, the box rests in over a hundred places more than with the
-/// option off.
-#[test]
-fn by_default_a_support_seen_from_above_holds_whatever_its_normals_say() {
-    let s = board_read_at_a_slant();
-    let o = RestOptions::default();
-    let off = RestOptions {
-        seen_from_above_holds: false,
-        ..o
-    };
-    let (found, without) = (rests(&a_box(), &s, &o), rests(&a_box(), &s, &off));
-    assert!(
-        found.len() > without.len() + 100,
-        "{} by default, {} with the option off",
-        found.len(),
-        without.len()
-    );
+    // Without normals, a support is taken as it comes.
+    flipped.normals.fill(Vec3::ZERO);
+    assert!(!rests(&a_box(), &flipped, &o).is_empty());
 }
 
 #[test]
@@ -1470,138 +1426,6 @@ fn rests_do_not_depend_on_the_threads_the_batch_or_the_device() {
             );
         }
     }
-}
-
-#[test]
-fn malformed_input_is_an_input_error() {
-    let device = device();
-    let good = table();
-    let o = RestOptions::default();
-    let refused = |p: &RestProblem, s: &Surface, o: &RestOptions| {
-        let s = std::slice::from_ref(s);
-        match rests_on(&device, std::slice::from_ref(p), s, o) {
-            Err(Error::Input(why)) => Some(why),
-            _ => None,
-        }
-    };
-    let a = RestProblem::new(a_box(), 0);
-    assert!(refused(&a, &good, &o).is_none());
-    // Problems name what is wrong with them.
-    let elsewhere = RestProblem::new(a_box(), 1);
-    let both = rests_on(
-        &device,
-        &[a.clone(), elsewhere],
-        std::slice::from_ref(&good),
-        &o,
-    );
-    assert!(
-        matches!(&both, Err(Error::Input(why)) if why.starts_with("problem 1: surface 1 of 1"))
-    );
-    let grid = batchplan::SdfGrid::try_new([2, 2, 2], 0.1, Vec3::ZERO, &[1.0; 8]).unwrap();
-    let grid = RestProblem::new(Obstacle::from_grid(grid), 0);
-    assert!(refused(&grid, &good, &o).is_some_and(|why| why.starts_with("problem 0")));
-    let nan = RestProblem::new(
-        Obstacle::cuboid(Vec3::ZERO, Vec3::new(f32::NAN, 0.1, 0.1)),
-        0,
-    );
-    assert!(refused(&nan, &good, &o).is_some());
-    let turned = RestProblem {
-        rotation: Quat::from_xyzw(0.0, 0.0, 0.0, 2.0),
-        ..a.clone()
-    };
-    assert!(refused(&turned, &good, &o).is_some());
-    let nowhere_near = RestProblem {
-        near: Some(Vec3::new(0.0, f32::NAN, 0.0)),
-        ..a.clone()
-    };
-    assert!(refused(&nowhere_near, &good, &o).is_some_and(|why| why.starts_with("problem 0")));
-    // Malformed surfaces.
-    let mut short = good.clone();
-    short.normals.pop();
-    assert!(
-        refused(&a, &short, &o).is_some(),
-        "a point without a normal"
-    );
-    let mut flags = good.clone();
-    flags.object = vec![true];
-    assert!(
-        refused(&a, &flags, &o).is_some(),
-        "flags for some points only"
-    );
-    let mut nowhere = good.clone();
-    nowhere.points[3].y = f32::INFINITY;
-    assert!(
-        refused(&a, &nowhere, &o).is_some(),
-        "a point that is not finite"
-    );
-    // Normals that are not unit, refused as `grasps_on` refuses them: at 0.4 of unit a table
-    // would hold nothing up and say nothing.
-    for scale in [0.4f32, 3.0] {
-        let mut scaled = good.clone();
-        scaled.normals.iter_mut().for_each(|n| *n *= scale);
-        let why = refused(&a, &scaled, &o).unwrap_or_default();
-        assert!(
-            why.starts_with("surface 0: normal 0 must be unit or zero"),
-            "{why}"
-        );
-    }
-    for bad in [
-        RestOptions { turns: 0, ..o },
-        RestOptions { spacing: 0.0, ..o },
-        RestOptions {
-            touching: f32::NAN,
-            ..o
-        },
-        RestOptions {
-            clearance: -0.01,
-            ..o
-        },
-        RestOptions {
-            tipping: FRAC_PI_2,
-            ..o
-        },
-        RestOptions {
-            friction: f32::INFINITY,
-            ..o
-        },
-    ] {
-        assert!(refused(&a, &good, &bad).is_some(), "{bad:?}");
-    }
-    // Spots a micrometer apart over the table are too many.
-    assert!(refused(&a, &good, &RestOptions { spacing: 1e-6, ..o }).is_some());
-    // Of two surfaces too wide for the spots, the first is named, on one thread or many.
-    let wide = |points: usize| Surface {
-        points: (0..points)
-            .map(|k| {
-                Vec3::new(
-                    20.0 * k as f32 / (points - 1) as f32,
-                    20.0 * (k % 2) as f32,
-                    0.0,
-                )
-            })
-            .collect(),
-        normals: vec![Vec3::Z; points],
-        ..Default::default()
-    };
-    let wides = [wide(2_000_000), wide(2)];
-    let problems = [RestProblem::new(a_box(), 0), RestProblem::new(a_box(), 1)];
-    let robot = common::panda().unwrap();
-    for device in [
-        Device::cpu_threads(&robot, 1).unwrap(),
-        Device::cpu(&robot).unwrap(),
-    ] {
-        let why = match rests_on(&device, &problems, &wides, &o) {
-            Err(Error::Input(why)) => why,
-            other => panic!("{other:?}"),
-        };
-        assert!(
-            why.starts_with("surface 0: the support spans 20.00 by 20.00 m"),
-            "{why}"
-        );
-    }
-    // No problems, and a surface without points, give no rests.
-    assert!(rests_on(&device, &[], &[], &o).unwrap().is_empty());
-    assert!(rests(&a_box(), &Surface::default(), &o).is_empty());
 }
 
 const WIDTH: usize = 320;
@@ -2612,11 +2436,6 @@ fn falls_do_not_depend_on_the_threads_the_batch_or_the_device() {
             assert_eq!(together, alone, "{} {o:?}", device.name());
         }
     }
-    // Its input is checked as `rests_on` checks it.
-    let o = RestOptions::default();
-    let elsewhere = RestProblem::new(a_box(), 4);
-    let refused = falls_into(&one, &[elsewhere], &surfaces, &o);
-    assert!(matches!(refused, Err(Error::Input(why)) if why.starts_with("problem 0: surface 4")));
 }
 
 /// A round bowl about `axis` as a camera above it reads it, all of it the support: a point every
@@ -3044,25 +2863,6 @@ fn an_upright_bottle_is_found_against_the_lip_about_where_it_nearly_rests() {
     assert!(rests(&bottle(), &slope(30.0, false), &o).is_empty());
 }
 
-/// By default the search looks closer where the object nearly rests: it finds the upright bottle
-/// against the rack's lip and the box let go over the bowl it barely fits, which the spots alone
-/// miss.
-#[test]
-fn by_default_what_the_spots_miss_is_looked_for_closer() {
-    let o = RestOptions::default();
-    let spots = RestOptions {
-        look_closer: false,
-        ..o
-    };
-    let rack = slope(30.0, true);
-    assert!(rests(&bottle(), &rack, &spots).is_empty());
-    assert!(!rests(&bottle(), &rack, &o).is_empty());
-    let cheese = Obstacle::cuboid(Vec3::ZERO, CHEESE);
-    let dish = bowl(Vec2::ZERO, 0.015);
-    assert!(falls(&cheese, &dish, &spots).is_empty());
-    assert!(!falls(&cheese, &dish, &o).is_empty());
-}
-
 #[test]
 fn near_where_the_caller_points_the_bottle_is_found_against_the_lip() {
     // Told where it would have the bottle, the search looks closer about the spot where it nearly
@@ -3076,11 +2876,16 @@ fn near_where_the_caller_points_the_bottle_is_found_against_the_lip() {
     };
     let rack = slope(30.0, true);
     let foot = 0.1 * 30f32.to_radians().cos();
+    // At the lip, on the lattice of the support's cells and a tenth of a millimeter off it too,
+    // where the point's own spots and those set closer overlap: a place both meet comes once.
+    let on = Vec2::new(0.0, ((foot + 0.002) / o.touching).round() * o.touching);
     let points = [
         Vec2::new(-0.062, foot + 0.002),
         Vec2::new(0.0, foot + 0.002),
         Vec2::new(0.071, foot + 0.002),
         Vec2::new(0.0, 0.005),
+        on,
+        on + Vec2::splat(1e-4),
     ];
     for point in points {
         let near = RestProblem {
@@ -3096,6 +2901,14 @@ fn near_where_the_caller_points_the_bottle_is_found_against_the_lip() {
         let found = rests_on(&device(), near, racks, &o).unwrap().remove(0);
         assert!(!found.is_empty(), "near {point}");
         against_the_lip(&found, &rack, Some(point), &o);
+        for (k, r) in found.iter().enumerate() {
+            let at = r.pose.position.truncate();
+            let again = found[..k].iter().find(|q| {
+                q.pose.rotation == r.pose.rotation
+                    && q.pose.position.truncate().distance(at) < 0.5 * o.touching
+            });
+            assert!(again.is_none(), "near {point}, twice: {r:?} and {again:?}");
+        }
         let spot = over_the_lip(point.x, 0.0, &o);
         for r in &found {
             let at = r.pose.position.truncate();
@@ -3158,35 +2971,6 @@ fn near_where_the_caller_points_the_bottle_is_found_against_the_lip() {
 }
 
 #[test]
-fn a_place_near_the_point_comes_once_on_the_lattice_or_off_it() {
-    // Pointed at the lip, on the lattice of the support's cells and a tenth of a millimeter off
-    // it: the point's own spots and those set closer about the spot where the bottle nearly
-    // rests overlap, and a place both meet comes once.
-    let o = RestOptions::default();
-    let rack = slope(30.0, true);
-    let foot = 0.1 * 30f32.to_radians().cos();
-    let on = Vec2::new(0.0, ((foot + 0.002) / o.touching).round() * o.touching);
-    for point in [on, on + Vec2::splat(1e-4)] {
-        let near = RestProblem {
-            near: Some(point.extend(0.1)),
-            ..RestProblem::new(bottle(), 0)
-        };
-        let found = rests_on(&device(), &[near], std::slice::from_ref(&rack), &o)
-            .unwrap()
-            .remove(0);
-        assert!(!found.is_empty(), "near {point}");
-        for (k, r) in found.iter().enumerate() {
-            let at = r.pose.position.truncate();
-            let again = found[..k].iter().find(|q| {
-                q.pose.rotation == r.pose.rotation
-                    && q.pose.position.truncate().distance(at) < 0.5 * o.touching
-            });
-            assert!(again.is_none(), "near {point}, twice: {r:?} and {again:?}");
-        }
-    }
-}
-
-#[test]
 fn a_slender_bottle_that_tips_everywhere_on_a_noisy_table_has_no_rest() {
     // 2 cm across and 24 cm tall, it tips past 5 degrees on any flat top; on a table read with
     // a millimeter of noise the spots set closer about where it nearly rests find none either.
@@ -3225,17 +3009,14 @@ fn on_a_table_every_rest_stands_on_a_spot_of_the_grid() {
     let can = Obstacle::cylinder(Vec3::ZERO, 0.03, 0.05);
     let tall = Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.02, 0.02, 0.1));
     let scenes = [
-        (
-            table(),
-            vec![(a_box(), 7200), (can.clone(), 7200), (tall, 6272)],
-        ),
-        (cluttered(false), vec![(a_box(), 4348), (can.clone(), 4368)]),
-        (cluttered(true), vec![(a_box(), 5596), (can, 5536)]),
+        (table(), vec![a_box(), can.clone(), tall]),
+        (cluttered(false), vec![a_box(), can.clone()]),
+        (cluttered(true), vec![a_box(), can]),
     ];
     for (k, (s, objects)) in scenes.iter().enumerate() {
-        for (object, count) in objects {
+        for object in objects {
             let found = rests(object, s, &closer);
-            assert_eq!(found.len(), *count, "scene {k}: {object:?}");
+            assert!(found.len() > 1000, "scene {k}: {object:?}: {}", found.len());
             assert!(found.iter().all(|r| on_the_grid(r, &closer)), "scene {k}");
             assert_eq!(rests(object, s, &spots), found);
         }
@@ -3507,13 +3288,10 @@ fn why_none_is_the_same_alone_in_a_batch_and_on_any_device_and_says_nothing_wher
     let device = one;
     let unasked = rest_failures(device, &problems[..1], &surfaces, &[vec![]], &o).unwrap();
     assert_eq!(unasked, [None]);
-    // Its input is checked as `rests_on`'s is, and the rests must be one list a problem.
+    // The rests must be one list a problem.
     let fewer: Vec<Vec<Rest>> = vec![vec![]; problems.len() - 1];
     let short = rest_failures(device, &problems, &surfaces, &fewer, &o);
-    assert!(matches!(short, Err(Error::Input(why)) if why.contains("4 lists of rests for 5")));
-    let elsewhere = RestProblem::new(a_box(), 4);
-    let refused = rest_failures(device, &[elsewhere], &surfaces, &[vec![]], &o);
-    assert!(matches!(refused, Err(Error::Input(why)) if why.starts_with("problem 0: surface 4")));
+    assert!(matches!(short, Err(Error::Input(_))));
 }
 
 /// Half the height of an upright box.

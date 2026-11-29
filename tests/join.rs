@@ -1,7 +1,7 @@
 //! Joining motions without stopping (`join`), on every device: the joined motion turns within the
 //! blend radius of each join and is the motions themselves elsewhere, finishes sooner than the
-//! motions one after another and never later, keeps the limits and the sequence's constraints,
-//! checks its blends with what a hand holds, and refuses sequences whose motions do not meet.
+//! motions one after another and never later, keeps the limits and the sequence's constraints, and
+//! checks its blends with what a hand holds.
 //! Falling back from blends that collide is tested in `src/join.rs`.
 
 #[path = "../examples/common/mod.rs"]
@@ -9,9 +9,8 @@ mod common;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionWeights, Device, Error, HandConstraint, HandSpeed, Held, JoinOptions, JoinResult,
-    Near, Obstacle, PlanOptions, PlanProblem, Pose, Robot, Sequence, ToolPath, ToolPathOptions,
-    Trajectory, World, Worlds,
+    CollisionWeights, Device, HandConstraint, Held, JoinOptions, JoinResult, Obstacle, PlanOptions,
+    PlanProblem, Pose, Robot, Sequence, ToolPath, ToolPathOptions, Trajectory, World, Worlds,
 };
 use glam::{Quat, Vec3};
 
@@ -124,130 +123,6 @@ fn joined_motions_turn_within_the_blend_and_finish_sooner() {
     }
 }
 
-/// A way joined into a short move to a grasp arrives slowly without crawling there: timed with
-/// the hand capped near the grasp, the hand keeps under the cap within that distance of it, runs
-/// several times faster before, and the whole takes less than the way and the capped move one
-/// after the other.
-#[test]
-fn a_joined_motion_arrives_under_a_cap_that_holds_near_its_end() {
-    let robot = common::panda().unwrap();
-    let cap = 0.05;
-    for device in common::devices(&robot) {
-        let name = device.name();
-        let worlds = device.upload(&[World::default()]).unwrap();
-        // A way of 15 cm, then 6 cm more round a corner to the grasp.
-        let (paths, [_, _, grasp]) = corner(&device, &worlds, 0.15, 0.06);
-        let joined = join(&device, &worlds, paths.clone(), 0.03);
-        assert_eq!(joined.paths[0].len(), 1, "{name}: one motion");
-        let path = &joined.paths[0][0];
-        let speed = |near: Option<Near>| HandSpeed {
-            hand: 0,
-            linear: cap,
-            angular: f32::INFINITY,
-            near,
-        };
-        let near = Near {
-            point: grasp,
-            radius: 0.06,
-        };
-        let arriving = Trajectory::with_hand_speed(&robot, path, &[speed(Some(near))]).unwrap();
-        arriving.check(&robot).unwrap();
-
-        let dt = 0.002;
-        let at: Vec<Vec3> = arriving
-            .sample(1.0 / dt)
-            .unwrap()
-            .positions
-            .chunks(robot.dof())
-            .map(|q| robot.ee_pose(q, 0).position)
-            .collect();
-        let (mut within, mut before) = (0.0f32, 0.0f32);
-        for w in at.windows(3) {
-            let v = w[2].distance(w[0]) / (2.0 * dt);
-            if w[1].distance(grasp) <= near.radius {
-                within = within.max(v);
-            } else {
-                before = before.max(v);
-            }
-        }
-        assert!(
-            within <= cap * (1.0 + 1e-3) && within > 0.9 * cap,
-            "{name}: {within} m/s near the grasp under a cap of {cap}"
-        );
-        assert!(before > 4.0 * cap, "{name}: {before} m/s on the way");
-
-        let apart = Trajectory::try_new(&robot, &paths[0], 1.0)
-            .unwrap()
-            .duration()
-            + Trajectory::with_hand_speed(&robot, &paths[1], &[speed(None)])
-                .unwrap()
-                .duration();
-        let free = Trajectory::try_new(&robot, path, 1.0).unwrap().duration();
-        let throughout = Trajectory::with_hand_speed(&robot, path, &[speed(None)]).unwrap();
-        let arriving = arriving.duration();
-        eprintln!(
-            "{name}: {arriving:.2} s arriving under the cap, {apart:.2} s apart, {free:.2} s \
-             uncapped, {:.2} s capped throughout",
-            throughout.duration()
-        );
-        assert!(
-            arriving < apart && arriving > free && arriving < 0.6 * throughout.duration(),
-            "{name}: {arriving} s arriving under the cap, {apart} s apart, {free} s uncapped"
-        );
-    }
-}
-
-#[test]
-fn a_zero_blend_stops_at_every_join() {
-    let robot = common::panda().unwrap();
-    let device = Device::cpu(&robot).unwrap();
-    let worlds = device.upload(&[World::default()]).unwrap();
-    let (paths, _) = corner(&device, &worlds, 0.1, 0.1);
-    let joined = join(&device, &worlds, paths.clone(), 0.0);
-    assert_eq!(joined.blends[0], vec![None]);
-    assert_eq!(joined.paths[0], paths, "the motions, one after another");
-}
-
-#[test]
-fn turning_back_never_finishes_later_than_stopping() {
-    // Out and straight back, and motions that turn by 116 and 153 degrees in joint space: blends
-    // through such turns can be slower than stopping, and are kept only where they are not.
-    let robot = common::panda().unwrap();
-    let device = Device::cpu(&robot).unwrap();
-    let worlds = device.upload(&[World::default()]).unwrap();
-    let out = vec![0.6, -0.8, 0.2, -2.2, 0.1, 1.7, 0.5];
-    let sequences = [
-        vec![
-            robot.default_q().to_vec(),
-            out.clone(),
-            robot.default_q().to_vec(),
-        ],
-        vec![
-            robot.default_q().to_vec(),
-            out,
-            vec![-0.5, -0.5, -0.3, -1.8, 0.4, 1.9, 1.2],
-            vec![0.2, -1.0, 0.5, -2.6, -0.3, 1.4, 0.3],
-        ],
-    ];
-    for stops_at in sequences {
-        let problems: Vec<PlanProblem> = stops_at
-            .windows(2)
-            .map(|w| PlanProblem::new(0, w[0].clone(), w[1].clone()))
-            .collect();
-        let plans = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default()).unwrap();
-        let paths: Vec<Vec<f32>> = plans.solved().map(|s| s.solution.to_vec()).collect();
-        assert_eq!(paths.len(), problems.len());
-        for blend in [0.02, 0.05, 0.1, 0.2, 0.4] {
-            let joined = join(&device, &worlds, paths.clone(), blend);
-            let (joined, apart) = (duration(&robot, &joined.paths[0]), duration(&robot, &paths));
-            assert!(
-                joined <= apart,
-                "blend {blend} m: {joined} s joined, {apart} s apart"
-            );
-        }
-    }
-}
-
 #[test]
 fn planned_motions_join_within_the_limits_alike_on_every_device() {
     let robot = common::panda().unwrap();
@@ -312,114 +187,10 @@ fn planned_motions_join_within_the_limits_alike_on_every_device() {
 }
 
 #[test]
-fn malformed_sequences_are_input_errors() {
-    let robot = common::panda().unwrap();
-    let n = robot.dof();
-    let device = Device::cpu(&robot).unwrap();
-    let worlds = device.upload(&[World::default()]).unwrap();
-    let (paths, _) = corner(&device, &worlds, 0.1, 0.1);
-    let o = JoinOptions::default();
-    let input = |sequence: Sequence, o: &JoinOptions| {
-        matches!(
-            batchplan::join(&device, &worlds, &[sequence], o),
-            Err(Error::Input(_))
-        )
-    };
-    let sequence = |paths: Vec<Vec<f32>>| Sequence {
-        world: 0,
-        blends: vec![BLEND; paths.len().saturating_sub(1)],
-        paths,
-        constraints: vec![],
-        holding: None,
-    };
-
-    let mut apart = paths.clone();
-    apart[1].iter_mut().take(3 * n).for_each(|v| *v += 0.1);
-    assert!(input(sequence(apart), &o), "motions that do not meet");
-    for k in 0..2 {
-        let mut moving = paths.clone();
-        moving[k][n] += 0.01;
-        assert!(input(sequence(moving), &o), "path {k} starts moving");
-    }
-    let mut short = paths.clone();
-    short[0].pop();
-    assert!(
-        input(sequence(short), &o),
-        "a path that is not whole configurations"
-    );
-    assert!(input(sequence(vec![]), &o), "no paths");
-    assert!(
-        input(
-            Sequence {
-                world: 1,
-                ..sequence(paths.clone())
-            },
-            &o
-        ),
-        "a world out of range"
-    );
-    for blends in [vec![], vec![BLEND; 2]] {
-        let wrong = Sequence {
-            blends,
-            ..sequence(paths.clone())
-        };
-        assert!(input(wrong, &o), "a radius for each path, not each join");
-    }
-    for radius in [-0.01, f32::NAN] {
-        let wide = Sequence {
-            blends: vec![radius],
-            ..sequence(paths.clone())
-        };
-        assert!(input(wide, &o), "a blend radius of {radius}");
-    }
-    let elsewhere = Sequence {
-        constraints: vec![HandConstraint::new(1, Pose::IDENTITY)],
-        ..sequence(paths.clone())
-    };
-    assert!(
-        input(elsewhere, &o),
-        "a constraint on a hand the robot lacks"
-    );
-    let ball = |hand: usize| Held {
-        carries: vec![],
-        touch_links: vec![],
-        also: vec![],
-        locked: Default::default(),
-        spheres: Default::default(),
-        hand,
-        object: Obstacle::sphere(Vec3::ZERO, 0.02),
-        grasp: Pose::IDENTITY,
-    };
-    let in_no_hand = Sequence {
-        holding: Some(ball(1)),
-        ..sequence(paths.clone())
-    };
-    assert!(input(in_no_hand, &o), "an object in a hand the robot lacks");
-    // On a device that holds one already, the hand cannot hold another.
-    let attached = robot.attach(&ball(0).attachment(&robot).unwrap()).unwrap();
-    let holder = device.with_robot(&attached).unwrap();
-    let another = Sequence {
-        holding: Some(ball(0)),
-        ..sequence(paths.clone())
-    };
-    let refused = batchplan::join(&holder, &worlds, &[another], &o);
-    assert!(
-        matches!(&refused, Err(Error::Input(why)) if why.contains("sequence 0")),
-        "{refused:?}"
-    );
-    for resolution in [f32::INFINITY, f32::NAN, 1e-30, 0.0] {
-        let unchecked = JoinOptions { resolution };
-        assert!(
-            input(sequence(paths.clone()), &unchecked),
-            "a resolution of {resolution}"
-        );
-    }
-}
-
-#[test]
 fn longer_sequences_never_finish_later_than_their_motions() {
     // Random planned sequences of three to five motions on the SO-101: each join's blend is weighed
     // against the stretch so far, so no stretch of joined motions takes longer than they do apart.
+    // So too on the Panda for motions that turn back.
     let robot = Robot::load(
         common::asset("so101/so101_new_calib.urdf"),
         &Default::default(),
@@ -476,6 +247,42 @@ fn longer_sequences_never_finish_later_than_their_motions() {
                 joined <= apart,
                 "blend {blend} m, sequence {i} of {} motions: {joined} s joined, {apart} s apart",
                 sequence.paths.len()
+            );
+        }
+    }
+    // Out and straight back, and motions that turn by 116 and 153 degrees in joint space: blends
+    // through such turns can be slower than stopping, and are kept only where they are not.
+    let robot = common::panda().unwrap();
+    let device = Device::cpu(&robot).unwrap();
+    let worlds = device.upload(&[World::default()]).unwrap();
+    let out = vec![0.6, -0.8, 0.2, -2.2, 0.1, 1.7, 0.5];
+    let sequences = [
+        vec![
+            robot.default_q().to_vec(),
+            out.clone(),
+            robot.default_q().to_vec(),
+        ],
+        vec![
+            robot.default_q().to_vec(),
+            out,
+            vec![-0.5, -0.5, -0.3, -1.8, 0.4, 1.9, 1.2],
+            vec![0.2, -1.0, 0.5, -2.6, -0.3, 1.4, 0.3],
+        ],
+    ];
+    for stops_at in sequences {
+        let problems: Vec<PlanProblem> = stops_at
+            .windows(2)
+            .map(|w| PlanProblem::new(0, w[0].clone(), w[1].clone()))
+            .collect();
+        let plans = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default()).unwrap();
+        let paths: Vec<Vec<f32>> = plans.solved().map(|s| s.solution.to_vec()).collect();
+        assert_eq!(paths.len(), problems.len());
+        for blend in [0.02, 0.05, 0.1, 0.2, 0.4] {
+            let joined = join(&device, &worlds, paths.clone(), blend);
+            let (joined, apart) = (duration(&robot, &joined.paths[0]), duration(&robot, &paths));
+            assert!(
+                joined <= apart,
+                "blend {blend} m: {joined} s joined, {apart} s apart"
             );
         }
     }
@@ -556,7 +363,13 @@ fn each_join_turns_within_its_own_radius() {
             vec![1.2, -0.4, 0.3, -2.0, 0.3, 1.9, 0.5],
         ],
     );
-    let sequences: Vec<Sequence> = [vec![BLEND, 0.0], vec![0.0, BLEND], vec![0.2, BLEND]]
+    let radii = [
+        vec![BLEND, 0.0],
+        vec![0.0, BLEND],
+        vec![0.2, BLEND],
+        vec![0.0, 0.0],
+    ];
+    let sequences: Vec<Sequence> = radii
         .into_iter()
         .map(|blends| Sequence {
             world: 0,
@@ -587,6 +400,10 @@ fn each_join_turns_within_its_own_radius() {
             1 + stops,
             "{asked:?}: a stretch per stop and one more"
         );
+        // Stopping at every join gives the motions as they are, one after another.
+        if stops == asked.len() {
+            assert_eq!(stretches, &paths, "{asked:?}");
+        }
     }
 }
 

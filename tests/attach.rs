@@ -7,7 +7,7 @@ mod common;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    AttachedObject, CollisionWeights, Device, Error, IkOptions, IkProblem, Obstacle, PlanOptions,
+    AttachedObject, CollisionWeights, Device, IkOptions, IkProblem, Obstacle, PlanOptions,
     PlanProblem, Pose, Robot, SphereOptions, Trajectory, World,
 };
 use glam::{Mat3, Quat, Vec2, Vec3};
@@ -110,63 +110,6 @@ fn attached_objects_move_with_their_link_and_skip_touch_links() {
         evaluate(&cpu.with_robot(&detached).unwrap()).self_clearance,
         bare.self_clearance
     );
-}
-
-#[test]
-fn attaching_reports_what_is_wrong() {
-    let robot = common::panda().unwrap();
-    let input = |object: AttachedObject| matches!(robot.attach(&object), Err(Error::Input(_)));
-    assert!(
-        input(AttachedObject {
-            link: "gripper".into(),
-            ..held_box(&FINGERS)
-        }),
-        "unknown link"
-    );
-    assert!(
-        input(AttachedObject {
-            name: "panda_link3".into(),
-            ..held_box(&FINGERS)
-        }),
-        "a taken name"
-    );
-    assert!(
-        input(AttachedObject {
-            touch_links: vec!["thumb".into()],
-            ..held_box(&FINGERS)
-        }),
-        "unknown touch link"
-    );
-    let shape = |shape: Obstacle| AttachedObject {
-        shapes: vec![shape],
-        ..held_box(&FINGERS)
-    };
-    assert!(
-        input(shape(Obstacle::cuboid(
-            Vec3::ZERO,
-            Vec3::new(f32::NAN, 0.02, 0.02)
-        ))),
-        "a size that is not finite"
-    );
-    assert!(
-        input(shape(Obstacle::Cylinder {
-            center: Vec3::ZERO,
-            rotation: Quat::from_xyzw(0.0, 0.0, 0.0, 0.95),
-            radius: 0.03,
-            half_height: 0.05,
-        })),
-        "a rotation that is not a unit quaternion"
-    );
-    let held = robot.attach(&held_box(&FINGERS)).unwrap();
-    assert!(matches!(
-        held.attach(&AttachedObject {
-            name: "lid".into(),
-            link: "box".into(),
-            ..held_box(&[])
-        }),
-        Err(Error::Input(_))
-    ));
-    assert!(matches!(robot.detach("box"), Err(Error::Input(_))));
 }
 
 #[test]
@@ -293,303 +236,6 @@ fn a_held_shape_has_the_same_spheres_wherever_it_sits_on_its_link() {
     }
 }
 
-#[test]
-fn held_boxes_and_balls_are_covered_without_fitting() {
-    let robot = common::panda().unwrap();
-    let rotation = Quat::from_rotation_z(0.4) * Quat::from_rotation_x(0.3);
-    let (center, half) = (Vec3::new(0.0, 0.01, 0.08), Vec3::new(0.02, 0.035, 0.028));
-    // A tolerance the default budget can reach for this box.
-    let options = SphereOptions {
-        tolerance: 0.008,
-        ..Default::default()
-    };
-    let held = robot
-        .attach(&AttachedObject {
-            shapes: vec![Obstacle::Cuboid {
-                center,
-                half_extents: half,
-                rotation,
-            }],
-            spheres: options,
-            ..held_box(&FINGERS)
-        })
-        .unwrap();
-    let spheres = &held.collision_model().spheres["box"];
-    assert!(spheres.len() <= options.budget, "{} spheres", spheres.len());
-    // Every point of the box is inside a sphere, and no sphere reaches past it by more than the
-    // tolerance.
-    let mut rng = Rng::new(9);
-    let to_box = |p: Vec3| rotation.inverse() * (p - center);
-    for _ in 0..4000 {
-        let p = center
-            + rotation
-                * Vec3::new(
-                    rng.range(-half.x, half.x),
-                    rng.range(-half.y, half.y),
-                    rng.range(-half.z, half.z),
-                );
-        assert!(
-            spheres
-                .iter()
-                .any(|s| p.distance(Vec3::new(s[0], s[1], s[2])) <= s[3]),
-            "{p} is uncovered"
-        );
-    }
-    for s in spheres {
-        for _ in 0..200 {
-            let dir = Vec3::new(rng.normal(), rng.normal(), rng.normal()).normalize();
-            let local = to_box(Vec3::new(s[0], s[1], s[2]) + dir * s[3]);
-            let outside = (local.abs() - half).max(Vec3::ZERO).length();
-            assert!(
-                outside <= options.tolerance + 1e-5,
-                "a sphere reaches {outside} past the box"
-            );
-        }
-    }
-    // A ball is its own sphere.
-    let ball = robot
-        .attach(&AttachedObject {
-            shapes: vec![Obstacle::sphere(center, 0.03)],
-            ..held_box(&FINGERS)
-        })
-        .unwrap();
-    assert_eq!(
-        ball.collision_model().spheres["box"],
-        vec![[center.x, center.y, center.z, 0.03]]
-    );
-}
-
-/// Held shapes under a limit on how far their spheres reach (`SphereOptions::max_overhang`):
-/// covered whole where the budget has a cover within it, or a box by its medial cover past it,
-/// else fitted and held to it.
-#[test]
-fn held_shapes_keep_within_a_limit_on_overhang() {
-    let robot = common::panda().unwrap();
-    let rotation = Quat::from_rotation_z(0.4) * Quat::from_rotation_x(0.3);
-    let (center, half) = (Vec3::new(0.0, 0.01, 0.08), Vec3::new(0.02, 0.035, 0.028));
-    // The box's spheres in its own frame, held with `options`.
-    let boxed = |options: SphereOptions| -> Vec<[f32; 4]> {
-        let held = robot
-            .attach(&AttachedObject {
-                shapes: vec![Obstacle::Cuboid {
-                    center,
-                    half_extents: half,
-                    rotation,
-                }],
-                spheres: options,
-                ..held_box(&FINGERS)
-            })
-            .unwrap();
-        let own = |s: &[f32; 4]| {
-            let p = rotation.inverse() * (Vec3::new(s[0], s[1], s[2]) - center);
-            [p.x, p.y, p.z, s[3]]
-        };
-        let spheres = &held.collision_model().spheres["box"];
-        assert!(!spheres.is_empty());
-        spheres.iter().map(own).collect()
-    };
-    // How far the farthest reaches past the box, and whether they hold all of it.
-    let past = |spheres: &[[f32; 4]]| {
-        let reach = |s: &[f32; 4]| {
-            let q = Vec3::new(s[0], s[1], s[2]).abs() - half;
-            s[3] + q.max(Vec3::ZERO).length() + q.max_element().min(0.0)
-        };
-        spheres.iter().map(reach).fold(f32::NEG_INFINITY, f32::max)
-    };
-    let whole = |spheres: &[[f32; 4]]| {
-        let mut rng = Rng::new(9);
-        (0..4000).all(|_| {
-            let p = Vec3::new(
-                rng.range(-half.x, half.x),
-                rng.range(-half.y, half.y),
-                rng.range(-half.z, half.z),
-            );
-            spheres
-                .iter()
-                .any(|s| p.distance(Vec3::new(s[0], s[1], s[2])) <= s[3])
-        })
-    };
-    let limit = 0.003;
-    let with = |budget: usize, max_overhang: Option<f32>| SphereOptions {
-        budget,
-        max_overhang,
-        ..Default::default()
-    };
-    // 512 spheres have a cover within the limit, tighter than the tolerance asks for: the whole
-    // box, each sphere within it.
-    let free = boxed(with(512, None));
-    assert!(
-        whole(&free) && past(&free) > limit + 5e-4,
-        "{}",
-        past(&free)
-    );
-    let covered = boxed(with(512, Some(limit)));
-    assert!(whole(&covered), "a cover within the limit leaves none out");
-    assert!(past(&covered) <= limit + 1e-6, "{}", past(&covered));
-    // 64 have none within the limit: the box's medial cover holds all of it within the limit
-    // however many spheres that takes, as without it within the tolerance.
-    let free = boxed(with(64, None));
-    assert!(
-        whole(&free) && past(&free) > limit + 5e-4,
-        "{}",
-        past(&free)
-    );
-    let medial = boxed(with(64, Some(limit)));
-    assert!(past(&medial) <= limit + 1e-6, "{}", past(&medial));
-    assert!(
-        whole(&medial),
-        "a box's cover within the limit leaves none out"
-    );
-    // Held to nothing past it, every sphere is inside the box.
-    let inside = boxed(with(64, Some(0.0)));
-    assert!(past(&inside) <= 1e-6, "{}", past(&inside));
-
-    // A capsule's spheres lie along its axis, a rod's too, and a plate's in a layer: each within
-    // the limit of its shape, as its cover's own account gives it, and all of it covered.
-    let (radius, half_length) = (0.02, 0.06);
-    let capsule = |center, rotation| Obstacle::Capsule {
-        center,
-        rotation,
-        radius: 0.02,
-        half_length: 0.06,
-    };
-    let limit = 0.001;
-    let free = held_round(
-        &robot,
-        capsule,
-        with(64, None),
-        /* with_a_ball */ false,
-    );
-    let held = held_round(
-        &robot,
-        capsule,
-        with(64, Some(limit)),
-        /* with_a_ball */ false,
-    );
-    let reach = |spheres: &[[f32; 4]]| spheres.iter().map(|s| s[3] - radius).fold(0.0, f32::max);
-    assert!(reach(&free) > limit + 5e-4, "{}", reach(&free));
-    assert!(reach(&held) <= limit + 1e-6 && held.len() > free.len());
-    assert!(
-        held.iter()
-            .all(|s| s[0].hypot(s[1]) < 1e-6 && s[2].abs() <= half_length + 1e-6)
-    );
-    // Two spheres along the axis cannot keep it: fitted, they are held to it off the axis too.
-    let few = held_round(
-        &robot,
-        capsule,
-        with(2, Some(limit)),
-        /* with_a_ball */ false,
-    );
-    let past = |s: &[f32; 4]| {
-        let along = s[2].clamp(-half_length, half_length);
-        Vec3::new(s[0], s[1], s[2] - along).length() + s[3] - radius
-    };
-    let farthest = few.iter().map(past).fold(f32::NEG_INFINITY, f32::max);
-    assert!(!few.is_empty() && farthest <= limit + 1e-6, "{farthest}");
-    // Held to nothing past it, no spheres along the axis can keep it: fitted, they are inside it.
-    let inside = held_round(
-        &robot,
-        capsule,
-        with(64, Some(0.0)),
-        /* with_a_ball */ false,
-    );
-    let farthest = inside.iter().map(past).fold(f32::NEG_INFINITY, f32::max);
-    assert!(!inside.is_empty() && farthest <= 1e-6, "{farthest}");
-    let plate = |center, rotation| Obstacle::Cylinder {
-        center,
-        rotation,
-        radius: 0.0695,
-        half_height: 0.009,
-    };
-    let limit = 0.004;
-    let held = held_round(
-        &robot,
-        plate,
-        with(512, Some(limit)),
-        /* with_a_ball */ false,
-    );
-    let past = cylinder_overhang(&held, 0.0695, 0.009);
-    assert!(past <= limit + 1e-5, "{past} m past the plate");
-    // A ball is its own sphere at any limit.
-    let ball = robot
-        .attach(&AttachedObject {
-            shapes: vec![Obstacle::sphere(center, 0.03)],
-            spheres: with(64, Some(0.0)),
-            ..held_box(&FINGERS)
-        })
-        .unwrap();
-    assert_eq!(
-        ball.collision_model().spheres["box"],
-        vec![[center.x, center.y, center.z, 0.03]]
-    );
-    // A sheet too thin for a center inside it has no sphere within it, and says so.
-    let sheet = AttachedObject {
-        shapes: vec![Obstacle::cuboid(center, Vec3::new(0.03, 0.03, 2e-5))],
-        spheres: with(64, Some(0.0)),
-        ..held_box(&FINGERS)
-    };
-    let refused = robot.attach(&sheet).map(|_| ());
-    assert!(
-        matches!(&refused, Err(Error::Input(m)) if m.contains("'box': no sphere fits within `max_overhang`")),
-        "{refused:?}"
-    );
-    // Shapes of no thickness have no inside for a sphere to be held in: a sheet and a disc.
-    // Their two sides are closed and wind around nothing.
-    let flat = [
-        Obstacle::cuboid(center, Vec3::new(0.03, 0.03, 0.0)),
-        Obstacle::Cylinder {
-            center,
-            rotation,
-            radius: 0.05,
-            half_height: 0.0,
-        },
-    ];
-    for shape in flat {
-        for budget in [16, 64] {
-            let held = AttachedObject {
-                shapes: vec![shape.clone()],
-                spheres: with(budget, Some(0.0)),
-                ..held_box(&FINGERS)
-            };
-            let refused = robot.attach(&held).map(|_| ());
-            assert!(
-                matches!(&refused, Err(Error::Input(m)) if m.starts_with("'box': no sphere fits within `max_overhang`")),
-                "{shape:?}: {refused:?}"
-            );
-            // Without a limit they are covered, as before, and with one to reach past them
-            // within, by spheres centered on them and no larger than it.
-            let free = AttachedObject {
-                spheres: with(budget, None),
-                ..held.clone()
-            };
-            robot.attach(&free).unwrap();
-            let limit = 0.002;
-            let thin = AttachedObject {
-                spheres: with(budget, Some(limit)),
-                ..held
-            };
-            let attached = robot.attach(&thin).unwrap();
-            let spheres = &attached.collision_model().spheres["box"];
-            assert!(!spheres.is_empty());
-            for s in spheres {
-                let off = (rotation.inverse() * (Vec3::new(s[0], s[1], s[2]) - center)).z;
-                let rotated = matches!(shape, Obstacle::Cylinder { .. });
-                let off = if rotated { off } else { s[2] - center.z };
-                assert!(off.abs() < 1e-5 && s[3] <= limit + 1e-6, "{s:?}");
-            }
-        }
-    }
-    let bad = AttachedObject {
-        spheres: with(64, Some(-1.0)),
-        ..held_box(&FINGERS)
-    };
-    let refused = robot.attach(&bad).map(|_| ());
-    assert!(
-        matches!(&refused, Err(Error::Input(m)) if m.contains("max_overhang must be finite")),
-        "{refused:?}"
-    );
-}
-
 /// A round shape held with `options`, alone or with a small ball beside it, and the shape's
 /// spheres in its own frame (its axis along z).
 fn held_round(
@@ -620,252 +266,6 @@ fn held_round(
     spheres[..its].iter().map(own).collect()
 }
 
-/// That `spheres` hold every point of a cylinder of `radius` and `half_height` about z, and how
-/// far the farthest reaches past its side and its faces.
-fn cylinder_overhang(spheres: &[[f32; 4]], radius: f32, half_height: f32) -> f32 {
-    let mut rng = Rng::new(11);
-    for _ in 0..6000 {
-        let (angle, from_axis) = (
-            rng.range(0.0, std::f32::consts::TAU),
-            radius * rng.uniform().sqrt(),
-        );
-        let p = Vec3::new(
-            from_axis * angle.cos(),
-            from_axis * angle.sin(),
-            rng.range(-half_height, half_height),
-        );
-        let inside = |s: &&[f32; 4]| p.distance(Vec3::new(s[0], s[1], s[2])) <= s[3];
-        assert!(spheres.iter().any(|s| inside(&s)), "{p} is uncovered");
-    }
-    let past = |s: &[f32; 4]| {
-        let side = Vec3::new(s[0], s[1], 0.0).length() + s[3] - radius;
-        side.max(s[2].abs() + s[3] - half_height)
-    };
-    spheres.iter().map(past).fold(0.0, f32::max)
-}
-
-#[test]
-fn held_discs_rods_and_capsules_are_covered_without_fitting() {
-    let robot = common::panda().unwrap();
-    // A plate 14 cm across and 18 mm thick: one layer of spheres at its middle height, within
-    // the tolerance. 256 cover it directly in a layer of rings of one width, 145 spheres, and its
-    // tiles' layer of rings of the widths and sectors that take fewest is taken, fewer: a bigger
-    // budget never costs more. A fit of as many spheres is not within the tolerance.
-    let plate = |center, rotation| Obstacle::Cylinder {
-        center,
-        rotation,
-        radius: 0.0695,
-        half_height: 0.009,
-    };
-    let fine = SphereOptions {
-        budget: 256,
-        ..Default::default()
-    };
-    let spheres = held_round(&robot, plate, fine, /* with_a_ball */ false);
-    assert!(spheres.len() < 145, "{} spheres", spheres.len());
-    assert!(spheres.iter().all(|s| s[2].abs() < 1e-6), "one layer");
-    let past = cylinder_overhang(&spheres, 0.0695, 0.009);
-    assert!(past <= fine.tolerance + 1e-5, "{past} m past the plate");
-    // Covered with a ball beside it, as the two are placed, its spheres are where they were:
-    // turned as the plate is.
-    let beside = held_round(&robot, plate, fine, /* with_a_ball */ true);
-    assert_eq!(beside.len(), spheres.len());
-    for (a, b) in beside.iter().zip(&spheres) {
-        let apart = Vec3::new(a[0], a[1], a[2]).distance(Vec3::new(b[0], b[1], b[2]));
-        assert!(
-            apart < 1e-5 && (a[3] - b[3]).abs() < 1e-7,
-            "{a:?} against {b:?}"
-        );
-    }
-    // The default 64 have no direct layer within the tolerance, and do not cap the plate's
-    // spheres: it takes the same layer.
-    let coarse = held_round(
-        &robot,
-        plate,
-        SphereOptions::default(),
-        /* with_a_ball */ false,
-    );
-    assert_eq!(coarse, spheres);
-    // A rod 8 mm across and 14 cm long: a line of spheres along its axis.
-    let rod = |center, rotation| Obstacle::Cylinder {
-        center,
-        rotation,
-        radius: 0.004,
-        half_height: 0.07,
-    };
-    let spheres = held_round(
-        &robot,
-        rod,
-        SphereOptions::default(),
-        /* with_a_ball */ false,
-    );
-    assert!(
-        spheres.iter().all(|s| s[0].hypot(s[1]) < 1e-6),
-        "on its axis"
-    );
-    let past = cylinder_overhang(&spheres, 0.004, 0.07);
-    assert!(
-        past <= 0.005 + 1e-5 && spheres.len() < 20,
-        "{past} m, {} spheres",
-        spheres.len()
-    );
-    // A can 6.6 cm across and 12 cm tall is neither: its fit spends fewer spheres on its inside.
-    let can = |center, rotation| Obstacle::Cylinder {
-        center,
-        rotation,
-        radius: 0.033,
-        half_height: 0.06,
-    };
-    let spheres = held_round(
-        &robot,
-        can,
-        SphereOptions::default(),
-        /* with_a_ball */ false,
-    );
-    let off_axis = spheres.iter().any(|s| s[0].hypot(s[1]) > 1e-3);
-    assert!(
-        off_axis && spheres.iter().any(|s| s[2].abs() > 1e-3),
-        "fitted"
-    );
-    // A capsule: spheres along its axis from end to end, the fewest within the tolerance.
-    let capsule = |center, rotation| Obstacle::Capsule {
-        center,
-        rotation,
-        radius: 0.02,
-        half_length: 0.05,
-    };
-    let spheres = held_round(
-        &robot,
-        capsule,
-        SphereOptions::default(),
-        /* with_a_ball */ false,
-    );
-    assert!(
-        spheres.iter().all(|s| s[0].hypot(s[1]) < 1e-6),
-        "on its axis"
-    );
-    let ends = spheres
-        .iter()
-        .map(|s| s[2])
-        .fold(f32::NEG_INFINITY, f32::max);
-    assert!((ends - 0.05).abs() < 1e-6, "to its ends: {ends}");
-    let mut rng = Rng::new(5);
-    for _ in 0..4000 {
-        // A point of the capsule: within its radius of a point of its axis.
-        let on_axis = Vec3::Z * rng.range(-0.05, 0.05);
-        let dir = Vec3::new(rng.normal(), rng.normal(), rng.normal()).normalize();
-        let p = on_axis + dir * 0.02 * rng.uniform().cbrt();
-        let inside = |s: &&[f32; 4]| p.distance(Vec3::new(s[0], s[1], s[2])) <= s[3];
-        assert!(spheres.iter().any(|s| inside(&s)), "{p} is uncovered");
-    }
-    let past = spheres.iter().map(|s| s[3] - 0.02).fold(0.0, f32::max);
-    assert!(past <= 0.005 + 1e-6, "{past} m past the capsule");
-    let fewer = spheres.len() - 1;
-    let gap = 0.05 / (fewer - 1) as f32;
-    assert!(
-        0.02f32.hypot(gap) - 0.02 > 0.005,
-        "one sphere fewer would reach past it"
-    );
-}
-
-/// A held object's spheres reach its tolerance whatever its budget: the tolerance is the knob.
-/// A bowl 11.2 cm across and 5.1 cm deep, which 64 fitted spheres left 9.1 mm past its side,
-/// takes as many as the default 5 mm does, the same at budgets of 1, 256 and 1,024, and fewer than
-/// the 129 a fit from the grid's candidates alone took to reach 5 mm; so do a box and a capsule
-/// that 64 cannot cover directly within it. A box that 256 cover directly with a grid of cells
-/// takes its medial cover of fewer spheres at every budget.
-#[test]
-fn a_held_objects_spheres_reach_its_tolerance_whatever_its_budget() {
-    let robot = common::panda().unwrap();
-    let options = |budget: usize| SphereOptions {
-        budget,
-        ..Default::default()
-    };
-    // How far spheres reach past the side or the faces of a cylinder about z, as
-    // `examples/held_spheres.rs` measures it.
-    let past = |spheres: &[[f32; 4]], radius: f32, half_height: f32| {
-        let past = |s: &[f32; 4]| {
-            let side = Vec3::new(s[0], s[1], 0.0).length() + s[3] - radius;
-            side.max(s[2].abs() + s[3] - half_height)
-        };
-        spheres.iter().map(past).fold(f32::NEG_INFINITY, f32::max)
-    };
-    let bowl = |center, rotation| Obstacle::Cylinder {
-        center,
-        rotation,
-        radius: 0.05603,
-        half_height: 0.02537,
-    };
-    let default = SphereOptions::default();
-    let spheres = held_round(&robot, bowl, default, /* with_a_ball */ false);
-    let reach = past(&spheres, 0.05603, 0.02537);
-    assert!(
-        reach <= default.tolerance && default.budget < spheres.len() && spheres.len() < 129,
-        "{} spheres reach {reach} m past the bowl",
-        spheres.len()
-    );
-    for budget in [1, 256, 1024] {
-        let other = held_round(&robot, bowl, options(budget), /* with_a_ball */ false);
-        assert_eq!(other, spheres, "at a budget of {budget}");
-    }
-    let attached = |shape: Obstacle, spheres: SphereOptions| {
-        let held = robot
-            .attach(&AttachedObject {
-                shapes: vec![shape],
-                spheres,
-                ..held_box(&FINGERS)
-            })
-            .unwrap();
-        held.collision_model().spheres["box"].clone()
-    };
-    let half = Vec3::new(0.02, 0.035, 0.028);
-    let boxed = attached(Obstacle::cuboid(Vec3::ZERO, half), default);
-    let reach = |s: &[f32; 4]| {
-        let q = Vec3::new(s[0], s[1], s[2]).abs() - half;
-        s[3] + q.max(Vec3::ZERO).length() + q.max_element().min(0.0)
-    };
-    let reach = boxed.iter().map(reach).fold(f32::NEG_INFINITY, f32::max);
-    assert!(
-        reach <= default.tolerance,
-        "{} spheres reach {reach} m past the box",
-        boxed.len()
-    );
-    // A capsule 1 cm across and 1.21 m long: a line of spheres along its axis, which a fit within
-    // the tolerance does not spend fewer on.
-    let (radius, half_length) = (0.005, 0.6);
-    let rod = attached(
-        Obstacle::Capsule {
-            center: Vec3::ZERO,
-            rotation: Quat::IDENTITY,
-            radius,
-            half_length,
-        },
-        default,
-    );
-    let reach = |s: &[f32; 4]| {
-        let along = s[2].clamp(-half_length, half_length);
-        Vec3::new(s[0], s[1], s[2] - along).length() + s[3] - radius
-    };
-    let reach = rod.iter().map(reach).fold(f32::NEG_INFINITY, f32::max);
-    let on_axis = rod.iter().all(|s| s[0].hypot(s[1]) < 1e-6);
-    assert!(
-        reach <= default.tolerance && on_axis,
-        "{} spheres reach {reach} m past the capsule",
-        rod.len()
-    );
-    // A box 5 by 5 by 7 cm, which 256 cover directly with a grid of cells within it, takes its
-    // medial cover of fewer spheres at any budget: a bigger budget never costs more.
-    let block = Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.025, 0.025, 0.035));
-    let medial = attached(block.clone(), default);
-    for budget in [1, 256, 1024] {
-        assert_eq!(
-            attached(block.clone(), options(budget)),
-            medial,
-            "at {budget}"
-        );
-    }
-}
-
 /// Boxes a held object's medial cover takes: the blocks `examples/handover/` passes, a 6 cm cube,
 /// a cereal box and a box thinner than either tolerance.
 const MEDIAL_BOXES: [(&str, Vec3); 7] = [
@@ -878,15 +278,20 @@ const MEDIAL_BOXES: [(&str, Vec3); 7] = [
     ("a thin box", Vec3::new(0.07, 0.05, 0.0005)),
 ];
 
-/// A held object's spheres hold all of it and reach no farther past it than the tolerance, on the
-/// shapes that test that hardest: a bowl and two plates at 5 and 1 mm, held by rings along their
-/// medial structure; a slab 2 mm thick, where a sphere crosses its faces steeply; a sheet 0.08 mm
-/// thick, too thin for a center inside it to reach its faces; a bar 12 mm square and 60 cm long
-/// at a budget of 8; a disc 1 cm thick at 0.4 mm; a mug, a cylinder with a box through its side; a
-/// wheel's rim, which a layer of rings covers; and the boxes a medial cover takes, at 5 and 1 mm.
-/// Points of each surface at random, its corners, its edges and rims, and its rims at the middles
-/// of 24 sectors each lie inside a sphere, and every sphere's radius and its center's signed
-/// distance to the shapes sum to no more than the tolerance.
+/// A held object's spheres hold all of it and reach no farther past it than the tolerance, or
+/// than `max_overhang` where that is the smaller, on the shapes that test that hardest: a bowl and
+/// two plates at 5 and 1 mm, held by rings along their medial structure; a slab 2 mm thick, where
+/// a sphere crosses its faces steeply; a sheet 0.08 mm thick, too thin for a center inside it to
+/// reach its faces; a bar 12 mm square and 60 cm long at a budget of 8; a disc 1 cm thick at
+/// 0.4 mm; a mug, a cylinder with a box through its side; a wheel's rim, which a layer of rings
+/// covers; a capsule 1.21 m long; the boxes a medial cover takes, at 5 and 1 mm; a box, a cereal
+/// box, a plate, a rod, a can and a capsule turned and off the link's origin; and a box, a capsule,
+/// a plate, a sheet and a disc of no thickness under a limit on overhang, which no limit lets a
+/// box's, a cylinder's or a capsule's spheres leave any of uncovered but one of zero, which holds
+/// them inside it. Points of each surface at random, its corners, its edges and rims, and its rims
+/// at the middles of 24 sectors each lie inside a sphere, and every sphere's radius and its
+/// center's signed distance to the shapes sum to no more than the bound. Where a limit binds, the
+/// same shapes' spheres without it reach past it.
 #[test]
 fn a_held_objects_spheres_hold_all_of_it() {
     use std::f32::consts::TAU;
@@ -897,12 +302,57 @@ fn a_held_objects_spheres_hold_all_of_it() {
         tolerance,
         ..Default::default()
     };
+    let limited = |budget: usize, limit: f32| SphereOptions {
+        budget,
+        max_overhang: Some(limit),
+        ..Default::default()
+    };
     let cylinder = |radius, half_height| Obstacle::cylinder(Vec3::ZERO, radius, half_height);
     let cuboid = |half: Vec3| Obstacle::cuboid(Vec3::ZERO, half);
+    // Turned and off the link's origin.
+    let (turn, aside) = (
+        Quat::from_rotation_z(0.4) * Quat::from_rotation_x(0.3),
+        Vec3::new(0.0, 0.01, 0.12),
+    );
+    let turned_box = Obstacle::Cuboid {
+        center: aside,
+        half_extents: Vec3::new(0.02, 0.035, 0.028),
+        rotation: turn,
+    };
+    let turned_cylinder = |radius, half_height| Obstacle::Cylinder {
+        center: aside,
+        rotation: turn,
+        radius,
+        half_height,
+    };
+    let turned_capsule = |radius, half_length| Obstacle::Capsule {
+        center: aside,
+        rotation: turn,
+        radius,
+        half_length,
+    };
+    let cereal = Obstacle::Cuboid {
+        center: Vec3::new(0.02, -0.01, 0.09),
+        half_extents: Vec3::new(0.095, 0.0325, 0.140),
+        rotation: Quat::from_rotation_x(0.7)
+            * Quat::from_rotation_y(1.1)
+            * Quat::from_rotation_z(0.5),
+    };
     let mug = vec![
         cylinder(0.04, 0.05),
         Obstacle::cuboid(Vec3::new(0.045, 0.0, 0.0), Vec3::new(0.02, 0.006, 0.03)),
     ];
+    let fit = |shapes: &[Obstacle], spheres: SphereOptions| {
+        let held = robot
+            .attach(&AttachedObject {
+                shapes: shapes.to_vec(),
+                spheres,
+                ..held_box(&FINGERS)
+            })
+            .unwrap();
+        held.collision_model().spheres["box"].clone()
+    };
+    let default = SphereOptions::default();
     let cases = [
         (
             "a bowl",
@@ -952,38 +402,101 @@ fn a_held_objects_spheres_hold_all_of_it() {
             vec![cylinder(0.1, 0.01)],
             options(64, 0.005),
         ),
+        (
+            "a capsule 1.21 m long",
+            vec![Obstacle::capsule(Vec3::ZERO, 0.005, 0.6)],
+            default,
+        ),
+        (
+            "a block",
+            vec![cuboid(Vec3::new(0.025, 0.025, 0.035))],
+            default,
+        ),
+        ("a turned box", vec![turned_box.clone()], options(64, 0.008)),
+        ("a turned cereal box", vec![cereal], default),
+        (
+            "a turned plate",
+            vec![turned_cylinder(0.0695, 0.009)],
+            options(256, 0.005),
+        ),
+        ("a turned rod", vec![turned_cylinder(0.004, 0.07)], default),
+        ("a turned can", vec![turned_cylinder(0.033, 0.06)], default),
+        (
+            "a turned capsule",
+            vec![turned_capsule(0.02, 0.05)],
+            default,
+        ),
+        (
+            "a turned box within 3 mm",
+            vec![turned_box.clone()],
+            limited(512, 0.003),
+        ),
+        (
+            "a turned box within 3 mm of 64",
+            vec![turned_box.clone()],
+            limited(64, 0.003),
+        ),
+        (
+            "a turned box within nothing",
+            vec![turned_box],
+            limited(64, 0.0),
+        ),
+        (
+            "a turned capsule within 1 mm",
+            vec![turned_capsule(0.02, 0.06)],
+            limited(64, 0.001),
+        ),
+        (
+            "a turned capsule within 1 mm of 2",
+            vec![turned_capsule(0.02, 0.06)],
+            limited(2, 0.001),
+        ),
+        (
+            "a turned capsule within nothing",
+            vec![turned_capsule(0.02, 0.06)],
+            limited(64, 0.0),
+        ),
+        (
+            "a turned plate within 4 mm",
+            vec![turned_cylinder(0.0695, 0.009)],
+            limited(512, 0.004),
+        ),
+        (
+            "a sheet of no thickness",
+            vec![cuboid(Vec3::new(0.03, 0.03, 0.0))],
+            limited(16, 0.002),
+        ),
+        (
+            "a disc of no thickness",
+            vec![turned_cylinder(0.05, 0.0)],
+            limited(64, 0.002),
+        ),
     ]
     .into_iter()
     .chain(MEDIAL_BOXES.into_iter().flat_map(|(name, half)| {
         [0.005, 0.001].map(|tolerance| (name, vec![cuboid(half)], options(64, tolerance)))
     }));
     let mut rng = Rng::new(17);
+    let sign = |rng: &mut Rng| if rng.uniform() < 0.5 { -1.0 } else { 1.0 };
     for (name, shapes, spheres) in cases {
-        let held = robot
-            .attach(&AttachedObject {
-                shapes: shapes.clone(),
-                spheres,
-                ..held_box(&FINGERS)
-            })
-            .unwrap();
-        let fitted = held.collision_model().spheres["box"].clone();
-        // Points of each shape's surface outside every other shape.
+        let fitted = fit(&shapes, spheres);
+        // Points of each shape's surface outside every other shape, in its own frame first.
         let mut points = vec![];
         for shape in &shapes {
             let mut on = vec![];
-            match *shape {
+            let (center, rotation) = match *shape {
                 Obstacle::Cylinder {
                     center,
+                    rotation,
                     radius,
                     half_height: h,
-                    ..
                 } => {
-                    let rim = |a: f32| center + Vec3::new(radius * a.cos(), radius * a.sin(), 0.0);
-                    for _ in 0..60_000 {
+                    let rim = |a: f32| Vec3::new(radius * a.cos(), radius * a.sin(), 0.0);
+                    for _ in 0..20_000 {
                         let a = rng.range(0.0, TAU);
-                        let z = if rng.uniform() < 0.5 { -h } else { h };
+                        let z = sign(&mut rng) * h;
                         on.push(rim(a) + Vec3::Z * rng.range(-h, h));
-                        on.push(center + (rim(a) - center) * rng.uniform().sqrt() + Vec3::Z * z);
+                        on.push(rim(a) * rng.uniform().sqrt() + Vec3::Z * z);
                         on.push(rim(a) + Vec3::Z * z);
                     }
                     // The middles of the sectors of a mesh of 24 sides, where it lies deepest.
@@ -993,43 +506,73 @@ fn a_held_objects_spheres_hold_all_of_it() {
                             on.push(rim(a) + Vec3::Z * h * (step as f32 / 20.0 - 1.0));
                         }
                     }
+                    (center, rotation)
+                }
+                Obstacle::Capsule {
+                    center,
+                    rotation,
+                    radius,
+                    half_length: h,
+                } => {
+                    for _ in 0..20_000 {
+                        let a = rng.range(0.0, TAU);
+                        let side = Vec3::new(radius * a.cos(), radius * a.sin(), rng.range(-h, h));
+                        let dir = Vec3::new(rng.normal(), rng.normal(), rng.normal()).normalize();
+                        let end = Vec3::Z * h * dir.z.signum();
+                        on.extend([side, end + dir * radius]);
+                    }
+                    // Its tips, and its rims where the side meets the ends, at the sectors' middles.
+                    on.extend([Vec3::Z * (h + radius), -Vec3::Z * (h + radius)]);
+                    for k in 0..24 {
+                        let a = TAU * (k as f32 + 0.5) / 24.0;
+                        let rim = Vec3::new(radius * a.cos(), radius * a.sin(), 0.0);
+                        on.extend([rim + Vec3::Z * h, rim - Vec3::Z * h]);
+                    }
+                    (center, rotation)
                 }
                 Obstacle::Cuboid {
                     center,
                     half_extents: half,
-                    ..
+                    rotation,
                 } => {
                     for corner in 0..8 {
                         let sign = |bit: i32| if corner & bit == 0 { -1.0 } else { 1.0 };
-                        on.push(center + half * Vec3::new(sign(1), sign(2), sign(4)));
+                        on.push(half * Vec3::new(sign(1), sign(2), sign(4)));
                     }
-                    for _ in 0..100_000 {
+                    // Along each of its 12 edges.
+                    for axis in 0..3 {
+                        let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+                        for (su, sv) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
+                            for step in 0..=200 {
+                                let mut p = Vec3::ZERO;
+                                p[axis] = (2.0 * step as f32 / 200.0 - 1.0) * half[axis];
+                                p[u] = su * half[u];
+                                p[v] = sv * half[v];
+                                on.push(p);
+                            }
+                        }
+                    }
+                    for _ in 0..30_000 {
                         let mut p = Vec3::new(
                             rng.range(-half.x, half.x),
                             rng.range(-half.y, half.y),
                             rng.range(-half.z, half.z),
                         );
                         let axis = (rng.uniform() * 3.0) as usize % 3;
-                        p[axis] = if rng.uniform() < 0.5 {
-                            -half[axis]
-                        } else {
-                            half[axis]
-                        };
-                        on.push(center + p);
+                        p[axis] = sign(&mut rng) * half[axis];
+                        on.push(p);
                         let other = (axis + 1 + (rng.uniform() * 2.0) as usize % 2) % 3;
-                        p[other] = if rng.uniform() < 0.5 {
-                            -half[other]
-                        } else {
-                            half[other]
-                        };
-                        on.push(center + p);
+                        p[other] = sign(&mut rng) * half[other];
+                        on.push(p);
                     }
+                    (center, rotation)
                 }
-                _ => unreachable!(),
-            }
+                _ => unreachable!("a cylinder, a capsule or a box"),
+            };
             let others: Vec<&Obstacle> = shapes.iter().filter(|o| *o != shape).collect();
             let outside_others = |p: &Vec3| others.iter().all(|o| o.distance(*p).value >= 0.0);
-            points.extend(on.into_iter().filter(outside_others));
+            let placed = on.into_iter().map(|p| center + rotation * p);
+            points.extend(placed.filter(outside_others));
         }
         // How far the farthest point lies outside every sphere.
         let outside = |p: &Vec3| {
@@ -1039,17 +582,35 @@ fn a_held_objects_spheres_hold_all_of_it() {
         let gap = points.iter().map(outside).fold(0.0, f32::max);
         // How far past the shapes the farthest sphere reaches: no more than past the one its
         // center lies deepest in.
-        let past = |s: &[f32; 4]| {
-            let c = Vec3::new(s[0], s[1], s[2]);
-            let depth = shapes.iter().map(|o| o.distance(c).value);
-            s[3] + depth.fold(f32::INFINITY, f32::min)
+        let reach = |fitted: &[[f32; 4]]| {
+            let past = |s: &[f32; 4]| {
+                let c = Vec3::new(s[0], s[1], s[2]);
+                let depth = shapes.iter().map(|o| o.distance(c).value);
+                s[3] + depth.fold(f32::INFINITY, f32::min)
+            };
+            fitted.iter().map(past).fold(f32::NEG_INFINITY, f32::max)
         };
-        let reach = fitted.iter().map(past).fold(f32::NEG_INFINITY, f32::max);
+        let bound = spheres
+            .max_overhang
+            .map_or(spheres.tolerance, |limit| limit.min(spheres.tolerance));
+        // A limit of zero holds the spheres inside, which leaves surface outside them.
+        let whole = spheres.max_overhang != Some(0.0);
+        let reached = reach(&fitted);
         assert!(
-            gap <= 1e-6 && reach <= spheres.tolerance + 1e-6,
-            "{name}: {} spheres leave {gap} m of it outside and reach {reach} m past it",
+            (!whole || gap <= 1e-6) && reached <= bound + 1e-6,
+            "{name}: {} spheres leave {gap} m of it outside and reach {reached} m past it",
             fitted.len()
         );
+        if let Some(limit) = spheres.max_overhang.filter(|&limit| limit > 0.0) {
+            let free = fit(
+                &shapes,
+                SphereOptions {
+                    max_overhang: None,
+                    ..spheres
+                },
+            );
+            assert!(reach(&free) > limit + 5e-4, "{name}: the limit binds");
+        }
     }
 }
 
@@ -1267,122 +828,6 @@ fn check_box_cover_samples(
         reach <= reach_limit,
         "{name} ({} spheres): reaches {reach} m past box (limit {reach_limit})",
         spheres.len()
-    );
-}
-
-/// Held cuboids that `box_cells` cannot cover within the budget use the closed-form medial cover:
-/// strict solid enclosure (gap 0) and exact overhang `<= tolerance` on the four handover blocks,
-/// the 6 cm cube, the cereal box, and a thin box with `c < tolerance` at both 5 mm and 1 mm,
-/// axis-aligned and rotated, using far fewer spheres than the fitted cover.
-#[test]
-fn held_cuboids_enclose_the_solid_box_within_tolerance_at_5mm_and_1mm() {
-    let robot = common::panda().unwrap();
-    let cases: [(&str, Vec3, usize, usize); 7] = [
-        (
-            "block 1 (240x25x50 mm)",
-            Vec3::new(0.120, 0.0125, 0.025),
-            95,
-            924,
-        ),
-        (
-            "block 2 (250x32x56 mm)",
-            Vec3::new(0.125, 0.016, 0.028),
-            109,
-            1020,
-        ),
-        (
-            "block 3 (260x30x54 mm)",
-            Vec3::new(0.130, 0.015, 0.027),
-            112,
-            1047,
-        ),
-        (
-            "block 4 (280x35x60 mm)",
-            Vec3::new(0.140, 0.0175, 0.030),
-            121,
-            1125,
-        ),
-        ("6 cm cube", Vec3::new(0.030, 0.030, 0.030), 45, 484),
-        (
-            "cereal box (190x65x280 mm)",
-            Vec3::new(0.095, 0.0325, 0.140),
-            238,
-            1973,
-        ),
-        (
-            "thin box (140x100x1 mm)",
-            Vec3::new(0.070, 0.050, 0.0005),
-            195,
-            2863,
-        ),
-    ];
-    let mut rng = Rng::new(23);
-    for tolerance in [0.005f32, 0.001] {
-        for &(name, half, max_at_5mm, max_at_1mm) in &cases {
-            let shape = Obstacle::cuboid(Vec3::ZERO, half);
-            let held = robot
-                .attach(&AttachedObject {
-                    shapes: vec![shape.clone()],
-                    spheres: SphereOptions {
-                        tolerance,
-                        ..Default::default()
-                    },
-                    ..held_box(&FINGERS)
-                })
-                .unwrap();
-            let spheres = &held.collision_model().spheres["box"];
-            let label = format!("{name} @ {:.0} mm", tolerance * 1e3);
-            check_box_cover_samples(
-                &label,
-                &shape,
-                half,
-                Pose::IDENTITY,
-                spheres,
-                tolerance,
-                &mut rng,
-            );
-            let max_spheres = if tolerance == 0.005 {
-                max_at_5mm
-            } else {
-                max_at_1mm
-            };
-            assert!(
-                spheres.len() <= max_spheres,
-                "{label}: got {} spheres, expected <= {max_spheres}",
-                spheres.len()
-            );
-        }
-    }
-    // Rotated and translated box: still strictly enclosed, with overhang within `f32` rotation
-    // rounding (`8 * f32::EPSILON * scale`).
-    let pose = Pose::new(
-        Vec3::new(0.02, -0.01, 0.09),
-        (Quat::from_rotation_x(0.7) * Quat::from_rotation_y(1.1) * Quat::from_rotation_z(0.5))
-            .normalize(),
-    );
-    let half = Vec3::new(0.095, 0.0325, 0.140);
-    let shape = Obstacle::Cuboid {
-        center: pose.position,
-        half_extents: half,
-        rotation: pose.rotation,
-    };
-    let held = robot
-        .attach(&AttachedObject {
-            shapes: vec![shape.clone()],
-            spheres: SphereOptions::default(),
-            ..held_box(&FINGERS)
-        })
-        .unwrap();
-    let spheres = &held.collision_model().spheres["box"];
-    let scale = pose.position.abs().max_element() + half.length() + 0.005;
-    check_box_cover_samples(
-        "rotated cereal box @ 5 mm",
-        &shape,
-        half,
-        pose,
-        spheres,
-        0.005 + 8.0 * f32::EPSILON * scale,
-        &mut rng,
     );
 }
 

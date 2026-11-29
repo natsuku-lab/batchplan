@@ -92,20 +92,30 @@ fn plans_say_whether_the_search_the_spline_or_the_time_ran_out() {
         (0..problems.len()).all(|p| result.best(p).is_some() == result.failures[p].is_none()),
         "a failure for every problem without a path, and none for the rest"
     );
-    // No time at all: nothing is searched.
+    // No time at all: nothing is searched, and no optimization starts, on any device.
     let no_time = PlanOptions {
+        seeds: 4,
         time_budget: Some(Duration::ZERO),
         ..PlanOptions::default()
     };
-    let result = batchplan::plan(&device, &worlds, &problems, &no_time).unwrap();
-    assert!(
-        result
-            .failures
-            .iter()
-            .all(|f| *f == Some(PlanFailure::OutOfTime)),
-        "{:?}",
-        result.failures
-    );
+    for d in common::devices(&robot) {
+        let worlds = d.upload(&scene).unwrap();
+        let result = batchplan::plan(&d, &worlds, &problems, &no_time).unwrap();
+        assert!(
+            result
+                .failures
+                .iter()
+                .all(|f| *f == Some(PlanFailure::OutOfTime)),
+            "{}: {:?}",
+            d.name(),
+            result.failures
+        );
+        assert!(
+            result.valid.iter().all(|&v| !v),
+            "{}: a seed was planned or optimized",
+            d.name()
+        );
+    }
     // Moving fast toward a ball it cannot brake short of, on a Panda slowed to a fifth of its
     // acceleration: the way back is free, but no spline that continues the motion misses the ball.
     let slowed = Robot::load(

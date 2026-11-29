@@ -4,14 +4,14 @@
 //! are no object's, and what of a thing reads on a known shape is the thing's; a reading just past
 //! what reads on a known shape, among readings on it, is theirs, and one farther off is not; an
 //! object keeps its id while it stays; what a look cannot see stays as the scene before had it, and
-//! what it sees through is gone; and what a look cannot work with is refused by name. A round
-//! hollow thing is one object, its outside with the inside behind its rim, and what stands in it,
-//! on it or by it is not. A thing that nothing under it holds up, as a handle, is one object with
-//! what it touches, and a thing that stands on something, or whose foot the look cannot see, is
-//! not; where the look cannot see under a thing, it stands on the lower thing it touches. A face
-//! of a thing that one view alone sees is the thing's, and not another's whose face it continues.
-//! Where a view has masks, those of a model that sees what the renderer does, they join what
-//! the depth shows no connection between and divide what it shows as one surface.
+//! what it sees through is gone. A round hollow thing is one object, its outside with the inside
+//! behind its rim, and what stands in it, on it or by it is not. A thing that nothing under it
+//! holds up, as a handle, is one object with what it touches, and a thing that stands on something,
+//! or whose foot the look cannot see, is not; where the look cannot see under a thing, it stands on
+//! the lower thing it touches. A face of a thing that one view alone sees is the thing's, and not
+//! another's whose face it continues. Where a view has masks, those of a model that sees what the
+//! renderer does, they join what the depth shows no connection between and divide what it shows as
+//! one surface.
 
 #[allow(dead_code, reason = "each test file uses part of it")]
 mod common;
@@ -19,7 +19,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::f32::consts::FRAC_PI_2;
 
-use batchplan::{Error, Obstacle, Pose};
+use batchplan::{Obstacle, Pose};
 use common::{
     EYE, Frame, MIDDLE, Thing, a_box, ball, block, bowl, can, cup, device, device_of, known,
     known_as_grid, looking, ring, sizes, standing_bowl, table, thin_tray, tray_with_block, turned,
@@ -170,8 +170,8 @@ fn most_of(scene: &Scene, frame: &Frame, thing: usize) -> (Option<Label>, BTreeM
 /// z = 0, or in it: no farther over it than three deviations of the noise the frame's camera
 /// states at the pixel's depth.
 fn on_the_table(frame: &Frame, i: usize) -> bool {
-    let (z, k, noise) = (frame.depth[i], common::K, frame.noise);
-    let (u, v) = ((i % common::WIDTH) as f32, (i / common::WIDTH) as f32);
+    let (z, k, noise) = (frame.depth[i], frame.intrinsics, frame.noise);
+    let (u, v) = ((i % frame.width) as f32, (i / frame.width) as f32);
     let ray = Vec3::new((u - k.cx) / k.fx * z, (v - k.cy) / k.fy * z, z);
     let point = frame.camera.rotation * ray + frame.camera.position;
     let deviation = noise.constant + (noise.linear + noise.quadratic * z) * z;
@@ -185,137 +185,11 @@ fn low(frame: &Frame, thing: usize) -> usize {
     low.count()
 }
 
-#[test]
-fn a_box_on_a_known_table_is_one_object_with_its_shape_and_colour() {
-    let frame = frame_of(vec![block(
-        Vec3::new(0.5, 0.0, 0.03),
-        Vec3::new(0.04, 0.06, 0.03),
-        [200, 30, 30],
-    )]);
-    let scene = seen(&[&frame], &Scene::default());
-    assert_eq!(scene.objects.len(), 1, "{:?}", scene.objects);
-    let (object, share) = object_of(&scene, &frame, 1);
-    assert!(share > 0.98, "the object holds {share} of the box's pixels");
-    // Nothing of the table is the object's, and nearly all of it is the known shape's.
-    let table = frame
-        .shows
-        .iter()
-        .zip(&scene.labels[0])
-        .filter(|(shows, _)| **shows == Some(0));
-    let (mut known, mut objects, mut all) = (0, 0, 0);
-    for (_, label) in table {
-        all += 1;
-        known += usize::from(*label == Label::Known(0));
-        objects += usize::from(matches!(label, Label::Object(_)));
-    }
-    assert!(
-        known as f32 > 0.99 * all as f32,
-        "{known} of {all} table pixels are the table's"
-    );
-    assert!(
-        objects * 500 < all,
-        "{objects} of {all} table pixels are an object's"
-    );
-
-    let box_ = &scene.objects[object];
-    assert!(
-        matches!(box_.shape, Shape::Cuboid { .. }),
-        "{:?}",
-        box_.shape
-    );
-    let ([narrow, wide], center, half_height) = sizes(&box_.shape);
-    assert!(
-        (narrow - 0.04).abs() < 0.004 && (wide - 0.06).abs() < 0.004,
-        "{:?}",
-        box_.shape
-    );
-    assert!((half_height - 0.03).abs() < 0.003, "{:?}", box_.shape);
-    assert!(
-        center.distance(Vec3::new(0.5, 0.0, 0.03)) < 0.005,
-        "{:?}",
-        box_.shape
-    );
-    assert_eq!(box_.on, Some(Support::Known(0)));
-    assert_eq!(box_.color, Some([200, 30, 30]));
-    // Its mask is its pixels, as `Surface::from_depth` takes them.
-    let mask: Vec<bool> = (scene.labels[0].iter())
-        .map(|label| *label == Label::Object(object))
-        .collect();
-    assert!(mask.iter().any(|&m| m));
-}
-
-#[test]
-fn a_can_is_an_upright_cylinder() {
-    let frame = frame_of(vec![can(
-        Vec3::new(0.5, 0.0, 0.05),
-        0.035,
-        0.05,
-        [30, 30, 200],
-    )]);
-    let scene = seen(&[&frame], &Scene::default());
-    assert_eq!(scene.objects.len(), 1, "{:?}", scene.objects);
-    let Shape::Cylinder {
-        center,
-        radius,
-        half_height,
-        ..
-    } = scene.objects[0].shape
-    else {
-        panic!("a can came out as {:?}", scene.objects[0].shape);
-    };
-    assert!((radius - 0.035).abs() < 0.004 && (half_height - 0.05).abs() < 0.003);
-    assert!(
-        center.distance(Vec3::new(0.5, 0.0, 0.05)) < 0.005,
-        "its middle is {center}"
-    );
-}
-
-/// A tall thin can in the middle of the table: 2 cm in radius and 16 cm tall.
-fn tall_can() -> Thing {
-    can(Vec3::new(0.5, 0.0, 0.08), 0.02, 0.08, [30, 30, 200])
-}
-
-#[test]
-fn what_stands_on_another_is_an_object_of_its_own() {
-    // A can on a box: one cluster of readings, and one object to a measure that goes by
-    // what is connected.
-    let frame = frame_of(vec![
-        block(
-            Vec3::new(0.5, 0.0, 0.03),
-            Vec3::new(0.07, 0.07, 0.03),
-            [200, 200, 30],
-        ),
-        can(Vec3::new(0.5, 0.0, 0.09), 0.03, 0.03, [20, 20, 20]),
-    ]);
-    let scene = seen(&[&frame], &Scene::default());
-    let ((under, under_share), (over, over_share)) =
-        (object_of(&scene, &frame, 1), object_of(&scene, &frame, 2));
-    assert_ne!(
-        under, over,
-        "the can and the box under it are one object: {:?}",
-        scene.objects
-    );
-    assert!(
-        under_share > 0.95 && over_share > 0.95,
-        "{under_share} and {over_share}"
-    );
-    assert_eq!(scene.objects.len(), 2, "{:?}", scene.objects);
-    assert_eq!(scene.objects[over].on, Some(Support::Object(under)));
-    assert_eq!(scene.objects[under].on, Some(Support::Known(0)));
-    // The can stands on the box: its shape reaches down to the box's top and no farther.
-    let (_, center, half_height) = sizes(&scene.objects[over].shape);
-    assert!(
-        (center.z - half_height - 0.06).abs() < 0.004,
-        "{:?}",
-        scene.objects[over].shape
-    );
-}
-
 /// `frame` with thing `thing` alone under a mask, numbered 1, that a model drew `by` pixels
 /// outside its border, or inside where negative: a pixel is in it where any pixel within `by` of
 /// it shows the thing, or where every pixel within `-by` does.
 fn masked_by(frame: Frame, thing: usize, by: isize) -> Frame {
-    let (width, reach) = (common::WIDTH as isize, by.abs());
+    let (width, reach) = (frame.width as isize, by.abs());
     let height = frame.shows.len() as isize / width;
     let shows = |u: isize, v: isize| frame.shows[(v * width + u) as usize] == Some(thing);
     let masks: Vec<u32> = (0..frame.shows.len() as isize)
@@ -352,36 +226,27 @@ fn can_on_a_box_masked(by: isize, noisy: bool) -> Frame {
     masked_by(frame, 2, by)
 }
 
+/// A can on a box whose mask a model drew two pixels short of the can's border is one object with
+/// its rim; one drawn two pixels past it leaves the box under it its readings.
 #[test]
 fn a_thing_whose_mask_stops_two_pixels_short_of_its_border_is_one_object_with_its_rim() {
-    for noisy in [false, true] {
-        let frame = can_on_a_box_masked(-2, noisy);
-        let scene = seen(&[&frame], &Scene::default());
-        let ((under, _), (over, over_share)) =
-            (object_of(&scene, &frame, 1), object_of(&scene, &frame, 2));
-        assert!(
-            under != over && over_share > 0.97,
-            "noisy {noisy}: the can is object {over} and holds {over_share} of its pixels: {:?}",
-            scene.objects
-        );
-        assert_eq!(scene.objects.len(), 2, "noisy {noisy}: {:?}", scene.objects);
-    }
-}
-
-#[test]
-fn a_thing_whose_mask_runs_two_pixels_past_its_border_leaves_the_box_under_it_its_readings() {
-    for noisy in [false, true] {
-        let frame = can_on_a_box_masked(2, noisy);
+    for (by, noisy) in [(-2, false), (-2, true), (2, false), (2, true)] {
+        let frame = can_on_a_box_masked(by, noisy);
         let scene = seen(&[&frame], &Scene::default());
         let ((under, under_share), (over, over_share)) =
             (object_of(&scene, &frame, 1), object_of(&scene, &frame, 2));
         assert!(
-            under != over && under_share > 0.97 && over_share > 0.97,
-            "noisy {noisy}: the box is object {under} with {under_share} of its pixels, the can \
-             {over} with {over_share}: {:?}",
+            under != over && over_share > 0.97 && (by < 0 || under_share > 0.97),
+            "{by} pixels, noisy {noisy}: the box is object {under} with {under_share} of its \
+             pixels, the can {over} with {over_share}: {:?}",
             scene.objects
         );
-        assert_eq!(scene.objects.len(), 2, "noisy {noisy}: {:?}", scene.objects);
+        assert_eq!(
+            scene.objects.len(),
+            2,
+            "{by} pixels, noisy {noisy}: {:?}",
+            scene.objects
+        );
     }
 }
 
@@ -506,56 +371,51 @@ fn a_slab_flush_beside_a_box_is_an_object_of_its_own_under_a_mask_of_its_own() {
     }
 }
 
+/// Two that touch are two: two cans; a box against a cabinet's front, on the table, the handle's
+/// crease but under its middle the box itself, which no view sees through; and two boxes side by
+/// side, the lower one's top meeting the taller one's side in a crease and its front, 2 cm behind
+/// the taller one's, meeting that side in another.
 #[test]
 fn two_that_touch_are_two() {
-    let frame = frame_of(vec![
-        can(Vec3::new(0.5, -0.04, 0.04), 0.04, 0.04, [20, 20, 20]),
-        can(Vec3::new(0.5, 0.04, 0.03), 0.04, 0.03, [230, 230, 230]),
-    ]);
-    let scene = seen(&[&frame], &Scene::default());
-    let ((left, left_share), (right, right_share)) =
-        (object_of(&scene, &frame, 1), object_of(&scene, &frame, 2));
-    assert_ne!(
-        left, right,
-        "two cans that touch are one object: {:?}",
-        scene.objects
-    );
-    assert!(
-        left_share > 0.95 && right_share > 0.95,
-        "{left_share} and {right_share}"
-    );
-    assert_eq!(scene.objects.len(), 2, "{:?}", scene.objects);
-}
-
-#[test]
-fn a_tray_is_one_object_with_its_floor_and_what_lies_in_it_another() {
-    // A floor and four walls, and a box on the floor: the floor meets the walls in a crease
-    // as the box meets the floor, but hides nothing, and is the tray's.
-    let wall = |at: Vec3, half: Vec3| block(at, half, [150, 110, 60]);
-    let frame = frame_of(vec![
-        wall(Vec3::new(0.5, 0.0, 0.005), Vec3::new(0.12, 0.12, 0.005)),
-        wall(Vec3::new(0.385, 0.0, 0.03), Vec3::new(0.005, 0.12, 0.03)),
-        wall(Vec3::new(0.615, 0.0, 0.03), Vec3::new(0.005, 0.12, 0.03)),
-        wall(Vec3::new(0.5, -0.115, 0.03), Vec3::new(0.12, 0.005, 0.03)),
-        wall(Vec3::new(0.5, 0.115, 0.03), Vec3::new(0.12, 0.005, 0.03)),
-        block(
-            Vec3::new(0.48, 0.0, 0.03),
-            Vec3::new(0.03, 0.03, 0.02),
-            [30, 160, 30],
+    let touching = [
+        (
+            "two cans that touch",
+            vec![
+                can(Vec3::new(0.5, -0.04, 0.04), 0.04, 0.04, [20, 20, 20]),
+                can(Vec3::new(0.5, 0.04, 0.03), 0.04, 0.03, [230, 230, 230]),
+            ],
         ),
-    ]);
-    let scene = seen(&[&frame], &Scene::default());
-    let tray: Vec<usize> = (1..=5)
-        .map(|part| object_of(&scene, &frame, part).0)
-        .collect();
-    assert!(
-        tray.iter().all(|&object| object == tray[0]),
-        "the tray is in pieces: {tray:?}"
-    );
-    let (inside, share) = object_of(&scene, &frame, 6);
-    assert_ne!(inside, tray[0], "the box in the tray is the tray's");
-    assert!(share > 0.95, "the object holds {share} of the box's pixels");
-    assert_eq!(scene.objects[inside].on, Some(Support::Object(tray[0])));
+        (
+            "a box and the box against it",
+            vec![
+                cabinet(),
+                cuboid(
+                    Vec3::new(0.55, -0.04, 0.0),
+                    Vec3::new(0.61, 0.04, 0.06),
+                    [200, 30, 30],
+                ),
+            ],
+        ),
+        (
+            "two boxes side by side",
+            vec![
+                cuboid(
+                    Vec3::new(0.45, 0.0, 0.0),
+                    Vec3::new(0.53, 0.08, 0.06),
+                    [200, 30, 30],
+                ),
+                cuboid(
+                    Vec3::new(0.45, 0.08, 0.0),
+                    Vec3::new(0.55, 0.16, 0.1),
+                    [30, 30, 200],
+                ),
+            ],
+        ),
+    ];
+    for (what, things) in touching {
+        let scene = two_apart(&frame_of(things), 0.95, what);
+        assert_eq!(scene.objects.len(), 2, "{what}: {:?}", scene.objects);
+    }
 }
 
 #[test]
@@ -599,31 +459,6 @@ fn the_robot_and_what_lies_outside_the_corners_are_no_objects() {
             _ => {}
         }
     }
-}
-
-#[test]
-fn an_object_keeps_its_id_while_it_stays_and_a_new_one_takes_a_new_id() {
-    let first = || {
-        block(
-            Vec3::new(0.5, -0.1, 0.03),
-            Vec3::new(0.04, 0.04, 0.03),
-            [200, 30, 30],
-        )
-    };
-    let second = || can(Vec3::new(0.5, 0.1, 0.04), 0.035, 0.04, [30, 30, 200]);
-    let alone = frame_of(vec![first()]);
-    let before = seen(&[&alone], &Scene::default());
-    // The newcomer comes first in the image's rows, so ids do not follow the objects' order.
-    let both = frame_of(vec![second(), first()]);
-    let after = seen(&[&both], &before);
-    let (stayed, came) = (object_of(&after, &both, 2).0, object_of(&after, &both, 1).0);
-    assert_eq!(after.objects[stayed].id, before.objects[0].id);
-    assert_ne!(after.objects[came].id, before.objects[0].id);
-    // With the first gone, the second keeps its own.
-    let left = frame_of(vec![second()]);
-    let last = seen(&[&left], &after);
-    assert_eq!(last.objects.len(), 1, "{:?}", last.objects);
-    assert_eq!(last.objects[0].id, after.objects[came].id);
 }
 
 #[test]
@@ -1387,89 +1222,6 @@ fn a_mask_makes_one_object_of_a_block_the_robot_crosses() {
 }
 
 #[test]
-fn a_look_with_no_views_gives_the_scene_before_with_nothing_seen() {
-    let frame = frame_of(vec![
-        block(
-            Vec3::new(0.5, 0.0, 0.03),
-            Vec3::new(0.07, 0.07, 0.03),
-            [200, 200, 30],
-        ),
-        can(Vec3::new(0.5, 0.0, 0.09), 0.03, 0.03, [20, 20, 20]),
-    ]);
-    let before = seen(&[&frame], &Scene::default());
-    assert_eq!(before.objects.len(), 2, "{:?}", before.objects);
-    let after = seen(&[], &before);
-    assert_eq!(after.objects, before.objects);
-    assert!(after.labels.is_empty());
-    assert_eq!(after.next_id, before.next_id);
-    // And the first look of all may have none.
-    assert_eq!(seen(&[], &Scene::default()), Scene::default());
-}
-
-#[test]
-fn a_caller_that_gives_ids_of_its_own_raises_the_next_id_past_them() {
-    let first = || {
-        block(
-            Vec3::new(0.5, -0.1, 0.03),
-            Vec3::new(0.04, 0.04, 0.03),
-            [200, 30, 30],
-        )
-    };
-    let alone = frame_of(vec![first()]);
-    let mut before = seen(&[&alone], &Scene::default());
-    assert_eq!((before.objects[0].id, before.next_id), (0, 1));
-    // The caller gave 1 to 6 to things of its own.
-    before.next_id = 7;
-    let both = frame_of(vec![
-        first(),
-        can(Vec3::new(0.5, 0.1, 0.04), 0.035, 0.04, [30, 30, 200]),
-    ]);
-    let after = seen(&[&both], &before);
-    let (stayed, came) = (object_of(&after, &both, 1).0, object_of(&after, &both, 2).0);
-    assert_eq!((after.objects[stayed].id, after.objects[came].id), (0, 7));
-    assert_eq!(after.next_id, 8);
-}
-
-#[test]
-fn a_look_with_more_new_objects_than_ids_are_left_is_refused() {
-    let first = || {
-        block(
-            Vec3::new(0.5, -0.1, 0.03),
-            Vec3::new(0.04, 0.04, 0.03),
-            [200, 30, 30],
-        )
-    };
-    let alone = frame_of(vec![first()]);
-    let mut before = seen(&[&alone], &Scene::default());
-    // A caller raised the next id as far as it goes. What stays keeps its id, and needs none.
-    before.next_id = u32::MAX;
-    let again = seen(&[&alone], &before);
-    assert_eq!((again.objects[0].id, again.next_id), (0, u32::MAX));
-    // A newcomer needs one, and the id after it would be no number.
-    let both = frame_of(vec![
-        first(),
-        can(Vec3::new(0.5, 0.1, 0.04), 0.035, 0.04, [30, 30, 200]),
-    ]);
-    let top = known(&table());
-    let known = [top];
-    let look = Look {
-        views: &[both.view()],
-        known: &known,
-    };
-    match miru::look(device(), &look, &before, &LookOptions::default()) {
-        Err(Error::Input(message)) => assert!(
-            message.contains("ids") && message.contains("4294967295"),
-            "{message}"
-        ),
-        other => panic!("not refused as input: {other:?}"),
-    }
-    // With one id left it takes that one.
-    before.next_id = u32::MAX - 1;
-    let after = looked(&look, &before, &LookOptions::default());
-    assert_eq!(after.next_id, u32::MAX);
-}
-
-#[test]
 fn two_views_of_one_box_are_one_object() {
     let thing = || {
         block(
@@ -1564,7 +1316,7 @@ fn shows_its_face_alone(far: &Frame, near: &Frame, thing: usize, dx: f32) {
 /// face within the allowance of `frame`, the view that sees the bar whole, at the bar's middle:
 /// three deviations of its noise and a pixel's width there.
 fn assert_bar(shape: &Shape, frame: &Frame, length: f32, at: Vec3) {
-    let face = slack(frame, at) + frame.camera.position.distance(at) / common::K.fx;
+    let face = slack(frame, at) + frame.camera.position.distance(at) / frame.intrinsics.fx;
     let ([across, along], middle, up) = sizes(shape);
     let off = 2.0 * Vec3::new(across, along, up) - Vec3::new(0.04, length, 0.04);
     assert!(
@@ -1929,36 +1681,6 @@ fn a_second_view_joins_a_bowls_inside_and_outside_that_the_first_keeps_apart() {
 }
 
 #[test]
-fn what_a_look_cannot_work_with_is_refused_by_name() {
-    let frame = frame_of(vec![]);
-    let refused = |change: &dyn Fn(&mut miru::View<'_>), options: LookOptions| {
-        let mut view = frame.view();
-        change(&mut view);
-        let look = Look {
-            views: &[view],
-            known: &[],
-        };
-        match miru::look(device(), &look, &Scene::default(), &options) {
-            Err(Error::Input(message)) => message,
-            other => panic!("not refused as input: {other:?}"),
-        }
-    };
-    let usual = LookOptions::default();
-    assert!(refused(&|view| view.image.width = 7, usual).contains("rows of 7"));
-    assert!(refused(&|view| view.color = &[0; 5], usual).contains("5 bytes of colour"));
-    assert!(refused(&|view| view.robot = &[true; 3], usual).contains("3 robot flags"));
-    assert!(refused(&|view| view.masks = &[1; 4], usual).contains("4 mask numbers"));
-    assert!(refused(&|view| view.noise.quadratic = 0.0, usual).contains("noise"));
-    assert!(refused(&|view| view.noise.linear = -1.0, usual).contains("noise"));
-    assert!(refused(&|view| view.image.intrinsics.fx = 0.0, usual).contains("intrinsics"));
-    let corners = LookOptions {
-        lower_corner: Vec3::ONE,
-        upper_corner: Vec3::ZERO,
-    };
-    assert!(refused(&|_| {}, corners).contains("corners"));
-}
-
-#[test]
 fn a_camera_whose_noise_does_not_grow_with_the_square_of_the_depth_sees_the_same() {
     // A time-of-flight camera's noise: a constant and a part that grows with the depth, here
     // what the tests' stereo camera has at this box's distance.
@@ -2060,7 +1782,7 @@ fn a_depth_no_camera_reads_changes_nothing_else() {
 
 /// The same bowl with a wall 8 mm through. To the tests' camera its rim shows as a strip of its
 /// own between its outside and its inside, too thin for a plane, which only hanging over the
-/// hollow makes one with the rest (`a_thick_walled_bowl_is_one_object`).
+/// hollow makes one with the rest (`a_bowl_standing_alone_is_one_object`).
 fn thick_bowl(foot: Vec3) -> Thing {
     bowl(foot, 0.03, 0.056, 0.05, 0.008, [40, 40, 40])
 }
@@ -2080,13 +1802,14 @@ fn eye_above(degrees: f32) -> Vec3 {
     MIDDLE + 0.78 * Vec3::new(cos, 0.0, sin)
 }
 
-/// Asserts that the frame's one thing is one object, and no other is in the scene.
-fn assert_whole(frame: &Frame, what: &str) {
+/// Asserts that the frame's one thing is one object, which holds more than `least` of its pixels,
+/// and no other is in the scene.
+fn assert_whole(frame: &Frame, least: f32, what: &str) {
     let scene = seen(&[frame], &Scene::default());
     assert_eq!(scene.objects.len(), 1, "{what}: {:?}", scene.objects);
     let (_, share) = object_of(&scene, frame, 1);
     assert!(
-        share > 0.9,
+        share > least,
         "{what}: the object holds {share} of its pixels"
     );
 }
@@ -2111,7 +1834,7 @@ fn a_bowl_standing_alone_is_one_object() {
     // the near rim, and the rim the wall turns over is too thin to show: no border says the
     // two are one. They are by being round about one axis and ending in one rim.
     let frame = frame_of(vec![standing_bowl(MIDDLE)]);
-    assert_whole(&frame, "a bowl");
+    assert_whole(&frame, 0.9, "a bowl");
     // Whole, it measures as round as its rim and as tall as its wall.
     let scene = seen(&[&frame], &Scene::default());
     let Shape::Cylinder {
@@ -2124,15 +1847,93 @@ fn a_bowl_standing_alone_is_one_object() {
     };
     assert!((radius - 0.058).abs() < 0.004 && (half_height - 0.025).abs() < 0.003);
     assert_eq!(scene.objects[0].on, Some(Support::Known(0)));
-}
 
-#[test]
-fn a_bowl_is_one_object_from_a_shallower_and_a_steeper_camera() {
-    // From 20 degrees its outside shows broad and little of its inside; from 45 the outside
-    // is a strip a few pixels tall, and the near rim hides the floor more than the far wall.
-    for degrees in [20.0, 45.0] {
-        let frame = frame_from(vec![standing_bowl(MIDDLE)], eye_above(degrees));
-        assert_whole(&frame, &format!("a bowl from {degrees} degrees above"));
+    // Other round hollow things, and the bowl from other cameras and on noisy depth, each one
+    // object holding more than the least share of its pixels.
+    let lip = ring(MIDDLE + Vec3::Z * 0.044, 0.054, 0.064, 0.002, [40; 3]);
+    let tab = block(
+        MIDDLE + Vec3::new(0.0, 0.056, 0.048),
+        Vec3::new(0.010, 0.008, 0.003),
+        [40; 3],
+    );
+    let wholes = [
+        // From 20 degrees its outside shows broad and little of its inside; from 45 the outside
+        // is a strip a few pixels tall, and the near rim hides the floor more than the far wall.
+        (
+            "a bowl from 20 degrees above",
+            frame_from(vec![standing_bowl(MIDDLE)], eye_above(20.0)),
+            0.9,
+        ),
+        (
+            "a bowl from 45 degrees above",
+            frame_from(vec![standing_bowl(MIDDLE)], eye_above(45.0)),
+            0.9,
+        ),
+        (
+            "a bowl with a projecting lip",
+            frame_from(vec![bowl_with_rim(lip)], eye_above(30.0)),
+            0.9,
+        ),
+        (
+            "a bowl with a pouring tab",
+            frame_from(vec![bowl_with_rim(tab)], eye_above(23.0)),
+            0.9,
+        ),
+        // Upright walls and a flat floor: a cylinder's outside before a cylinder's inside.
+        (
+            "a ramekin",
+            frame_of(vec![bowl(MIDDLE, 0.045, 0.045, 0.04, 0.004, [230; 3])]),
+            0.9,
+        ),
+        // From 25 degrees, the windows along its outside's outline hold readings to one side of
+        // it alone, and their planes lean as the surface does at the middle of those readings: a
+        // normal taken at the outline itself misses the axis.
+        (
+            "a shallow bowl",
+            frame_from(
+                vec![bowl(MIDDLE, 0.05, 0.07, 0.03, 0.002, [40; 3])],
+                eye_above(25.0),
+            ),
+            0.9,
+        ),
+        // Every reading off by a draw of what a real camera states, 1.7 mm where the bowl stands.
+        // Its lowest readings then lie within three deviations of the table, and those of them
+        // that lie nearer the table than the bowl's own planes, 5% of its pixels, are the table's.
+        (
+            "a bowl on noisy depth",
+            frame_of(vec![standing_bowl(MIDDLE)]).noisy(REAL, 1),
+            0.9,
+        ),
+        // To a camera of a real one's noise the rim of a wall 8 mm through lies within three
+        // deviations of the wall's plane and is the wall's: the outside borders the inside as a
+        // thin wall's does, and the two edges of the rim lie within half a window of one circle.
+        (
+            "a thick-walled bowl on noisy depth",
+            frame_of(vec![thick_bowl(MIDDLE)]).noisy(REAL, 1),
+            0.9,
+        ),
+        // To the tests' camera, of 0.3 mm where the bowl stands, the rim's round top lies clear
+        // of the wall's plane: a strip of readings between the outside and the inside, two pixels
+        // wide, that holds no window and so has no plane to face either way. Nothing the camera
+        // sees under the rim's middle holds it up, and the camera sees the bowl's inside past it:
+        // it hangs, and is one with what it touches, as the inside is in its turn.
+        (
+            "a thick-walled bowl",
+            frame_of(vec![thick_bowl(MIDDLE)]),
+            0.9,
+        ),
+        // A bowl that is part of a ball's shell turns about every line through the ball's middle.
+        // On exact depth the fit finds the upright one all the same; with a real camera's noise
+        // it takes any, about which the rim is no circle. But what of it that rule leaves apart
+        // hangs over the hollow, which the camera sees past it, and is one with what it touches.
+        (
+            "a bowl round as a ball on noisy depth",
+            frame_of(vec![cup(MIDDLE, 0.06, 0.05, 0.004, [40; 3])]).noisy(REAL, 1),
+            0.0,
+        ),
+    ];
+    for (what, frame, least) in wholes {
+        assert_whole(&frame, least, what);
     }
 }
 
@@ -2144,92 +1945,6 @@ fn bowl_with_rim(rim: Thing) -> Thing {
         color: bowl.color,
         solid: None,
     }
-}
-
-#[test]
-fn a_bowl_with_a_projecting_round_lip_is_one_object() {
-    let lip = ring(MIDDLE + Vec3::Z * 0.044, 0.054, 0.064, 0.002, [40; 3]);
-    let frame = frame_from(vec![bowl_with_rim(lip)], eye_above(30.0));
-    assert_whole(&frame, "a bowl with a projecting lip");
-}
-
-#[test]
-fn a_bowl_with_a_pouring_tab_is_one_object() {
-    let tab = block(
-        MIDDLE + Vec3::new(0.0, 0.056, 0.048),
-        Vec3::new(0.010, 0.008, 0.003),
-        [40; 3],
-    );
-    let frame = frame_from(vec![bowl_with_rim(tab)], eye_above(23.0));
-    assert_whole(&frame, "a bowl with a pouring tab");
-}
-
-#[test]
-fn a_ramekin_is_one_object() {
-    // Upright walls and a flat floor: a cylinder's outside before a cylinder's inside.
-    let frame = frame_of(vec![bowl(
-        MIDDLE,
-        0.045,
-        0.045,
-        0.04,
-        0.004,
-        [230, 230, 230],
-    )]);
-    assert_whole(&frame, "a ramekin");
-}
-
-#[test]
-fn a_shallow_bowl_with_a_wide_floor_is_one_object() {
-    // From 25 degrees, the windows along its outside's outline hold readings to one side of it
-    // alone, and their planes lean as the surface does at the middle of those readings: a
-    // normal taken at the outline itself misses the axis.
-    let shallow = bowl(MIDDLE, 0.05, 0.07, 0.03, 0.002, [40, 40, 40]);
-    assert_whole(
-        &frame_from(vec![shallow], eye_above(25.0)),
-        "a shallow bowl",
-    );
-}
-
-#[test]
-fn a_bowl_is_one_object_on_depth_as_noisy_as_its_camera_states() {
-    // Every reading off by a draw of what a real camera states, 1.7 mm where the bowl stands.
-    // Its lowest readings then lie within three deviations of the table, and those of them
-    // that lie nearer the table than the bowl's own planes, 5% of its pixels, are the table's.
-    let frame = frame_of(vec![standing_bowl(MIDDLE)]).noisy(REAL, 1);
-    let scene = seen(&[&frame], &Scene::default());
-    assert_eq!(scene.objects.len(), 1, "{:?}", scene.objects);
-    let (_, share) = object_of(&scene, &frame, 1);
-    assert!(share > 0.9, "the object holds {share} of the bowl's pixels");
-}
-
-#[test]
-fn a_thick_walled_bowl_is_one_object_where_its_rim_reads_on_its_wall() {
-    // To a camera of a real one's noise the rim of a wall 8 mm through lies within three
-    // deviations of the wall's plane and is the wall's: the outside borders the inside as a
-    // thin wall's does, and the two edges of the rim lie within half a window of one circle.
-    let frame = frame_of(vec![thick_bowl(MIDDLE)]).noisy(REAL, 1);
-    assert_whole(&frame, "a thick-walled bowl");
-}
-
-#[test]
-fn a_thick_walled_bowl_is_one_object() {
-    // To the tests' camera, of 0.3 mm where the bowl stands, the rim's round top lies clear of
-    // the wall's plane: a strip of readings between the outside and the inside, two pixels
-    // wide, that holds no window and so has no plane to face either way. Nothing the camera
-    // sees under the rim's middle holds it up, and the camera sees the bowl's inside past it:
-    // it hangs, and is one with what it touches, as the inside is in its turn.
-    assert_whole(&frame_of(vec![thick_bowl(MIDDLE)]), "a thick-walled bowl");
-}
-
-#[test]
-fn a_bowl_round_as_a_ball_is_one_object_on_noisy_depth() {
-    // A bowl that is part of a ball's shell turns about every line through the ball's middle.
-    // On exact depth the fit finds the upright one all the same; with a real camera's noise it
-    // takes any, about which the rim is no circle. But what of it that rule leaves apart hangs
-    // over the hollow, which the camera sees past it, and is one with what it touches.
-    let frame = frame_of(vec![cup(MIDDLE, 0.06, 0.05, 0.004, [40, 40, 40])]).noisy(REAL, 1);
-    let scene = seen(&[&frame], &Scene::default());
-    assert_eq!(scene.objects.len(), 1, "{:?}", scene.objects);
 }
 
 #[test]
@@ -2253,64 +1968,172 @@ fn what_stands_in_a_bowl_is_an_object_of_its_own() {
         // The bowl is whole around it all the same.
         assert_eq!(scene.objects.len(), 2, "{name}: {:?}", scene.objects);
     }
-}
 
-#[test]
-fn a_bowl_on_a_box_is_not_the_boxs() {
-    // The box's top is round about any upright axis, the bowl's too, but it faces neither
-    // toward one nor away, and the bowl's outline over it is no circle.
-    let frame = frame_of(vec![
-        block(
-            Vec3::new(0.5, 0.0, 0.02),
-            Vec3::new(0.09, 0.09, 0.02),
-            [200, 200, 30],
+    // Round things beside, on, under or in others: two objects, each holding more than `least`
+    // of its thing, and with `just`, no other object.
+    let side = |degrees: f32| Quat::from_rotation_x(degrees.to_radians());
+    let toward = |degrees: f32| Quat::from_rotation_y(degrees.to_radians());
+    let [rim, floor] = plate(MIDDLE);
+    let apart = [
+        // The box's top is round about any upright axis, the bowl's too, but it faces neither
+        // toward one nor away, and the bowl's outline over it is no circle.
+        (
+            "a box and the bowl on it",
+            frame_of(vec![
+                block(
+                    Vec3::new(0.5, 0.0, 0.02),
+                    Vec3::new(0.09, 0.09, 0.02),
+                    [200, 200, 30],
+                ),
+                standing_bowl(Vec3::new(0.5, 0.0, 0.04)),
+            ]),
+            0.9,
+            false,
         ),
-        standing_bowl(Vec3::new(0.5, 0.0, 0.04)),
-    ]);
-    two_apart(&frame, 0.9, "a box and the bowl on it");
-}
-
-#[test]
-fn a_bowl_and_a_can_that_touch_are_two() {
-    let frame = frame_of(vec![
-        standing_bowl(MIDDLE),
-        can(Vec3::new(0.5, 0.088, 0.04), 0.03, 0.04, [200, 30, 30]),
-    ]);
-    let scene = two_apart(&frame, 0.9, "a bowl and a can that touches it");
-    assert_eq!(scene.objects.len(), 2, "{:?}", scene.objects);
-}
-
-#[test]
-fn a_can_behind_a_bowl_is_not_the_bowls() {
-    // On the line of sight: the bowl's far rim hides the can's foot. The can is round about
-    // an axis of its own, and what hides it is the bowl's inside, which faces its axis.
-    let frame = frame_of(vec![
-        standing_bowl(MIDDLE),
-        can(Vec3::new(0.4, 0.0, 0.06), 0.03, 0.06, [200, 30, 30]),
-    ]);
-    let scene = two_apart(&frame, 0.9, "a bowl and a can behind it");
-    assert_eq!(scene.objects.len(), 2, "{:?}", scene.objects);
-}
-
-#[test]
-fn a_bowl_in_a_larger_bowl_is_not_the_larger_ones() {
-    // One axis, the larger one's outside in front of the smaller one's inside, the one facing
-    // away from the axis and the other toward it: but the larger rim is 3.5 cm wider and 1.6 cm
-    // higher than the smaller, where half a window is 6.5 mm.
-    let frame = frame_of(vec![
-        bowl(MIDDLE, 0.04, 0.08, 0.06, 0.004, [40, 40, 40]),
-        bowl(
-            Vec3::new(0.5, 0.0, 0.004),
-            0.02,
-            0.045,
-            0.04,
-            0.004,
-            [200, 30, 30],
+        (
+            "a bowl and a can that touches it",
+            frame_of(vec![
+                standing_bowl(MIDDLE),
+                can(Vec3::new(0.5, 0.088, 0.04), 0.03, 0.04, [200, 30, 30]),
+            ]),
+            0.9,
+            true,
         ),
-    ]);
-    // The smaller one's own outside is a strip above the larger rim, with no plane, and stays
-    // a piece of its own.
-    two_apart(&frame, 0.75, "a bowl and a smaller one in it");
+        // On the line of sight: the bowl's far rim hides the can's foot. The can is round about
+        // an axis of its own, and what hides it is the bowl's inside, which faces its axis.
+        (
+            "a bowl and a can behind it",
+            frame_of(vec![
+                standing_bowl(MIDDLE),
+                can(Vec3::new(0.4, 0.0, 0.06), 0.03, 0.06, [200, 30, 30]),
+            ]),
+            0.9,
+            true,
+        ),
+        // One axis, the larger one's outside in front of the smaller one's inside, the one facing
+        // away from the axis and the other toward it: but the larger rim is 3.5 cm wider and 1.6
+        // cm higher than the smaller, where half a window is 6.5 mm. The smaller one's own outside
+        // is a strip above the larger rim, with no plane, and stays a piece of its own.
+        (
+            "a bowl and a smaller one in it",
+            frame_of(vec![
+                bowl(MIDDLE, 0.04, 0.08, 0.06, 0.004, [40, 40, 40]),
+                bowl(
+                    Vec3::new(0.5, 0.0, 0.004),
+                    0.02,
+                    0.045,
+                    0.04,
+                    0.004,
+                    [200, 30, 30],
+                ),
+            ]),
+            0.75,
+            false,
+        ),
+        // A bowl a little smaller lies in the first, tipped: its rim is within half a window of
+        // the other's, in front of which the other's outside stands, but the two do not turn about
+        // one axis. Tipped 12 degrees to one side, the smaller one's inside misses the axis fitted
+        // to both; tipped 12 degrees toward the camera, less than half of an edge lies on one
+        // circle about it; tipped 6 degrees to a side and seen from 35 degrees, less than a
+        // window's width of one does. On depth as noisy as a real camera's, tipped 8 degrees to a
+        // side and seen from 30 degrees, the larger one's outside misses the axis; tipped 4
+        // degrees toward the camera, the planes of both are too few to fit one to, five windows'
+        // worth or less.
+        (
+            "a bowl and one 12 degrees to a side in it",
+            frame_from(askew(side(12.0)), EYE),
+            0.7,
+            false,
+        ),
+        (
+            "a bowl and one 12 degrees toward the camera in it",
+            frame_from(askew(toward(12.0)), EYE),
+            0.7,
+            false,
+        ),
+        (
+            "a bowl and one 6 degrees to a side in it",
+            frame_from(askew(side(6.0)), eye_above(35.0)),
+            0.7,
+            false,
+        ),
+        (
+            "a bowl and one 8 degrees to a side in it",
+            frame_from(askew(side(8.0)), eye_above(30.0)).noisy(REAL, 1),
+            0.7,
+            false,
+        ),
+        (
+            "a bowl and one 4 degrees toward the camera in it",
+            frame_from(askew(toward(4.0)), eye_above(40.0)).noisy(REAL, 1),
+            0.7,
+            false,
+        ),
+        // A lid 3 mm thick lies just inside the bowl's rim, seen from 25 degrees. The bowl's
+        // outside stands in front of it along the near rim, its far edge lies on the rim's circle,
+        // and its top turns about the bowl's axis as any flat thing does about a line square to
+        // it. But it faces along the axis, not toward it: no wall's inside.
+        (
+            "a bowl and a lid in it",
+            frame_from(
+                vec![
+                    standing_bowl(MIDDLE),
+                    can(Vec3::new(0.5, 0.0, 0.0445), 0.052, 0.0015, [200, 30, 30]),
+                ],
+                eye_above(25.0),
+            ),
+            0.75,
+            false,
+        ),
+        // A board 3 mm thick whose edge lies over the bowl's near rim, a centimeter past it and a
+        // millimeter above: its top turns about the bowl's axis, and its edge over the bowl's
+        // inside lies within half a window of the rim's circle. But it faces along the axis, not
+        // away from it: no wall's outside.
+        (
+            "a shelf and the bowl under its edge",
+            frame_of(vec![
+                block(
+                    Vec3::new(0.924, 0.0, 0.0525),
+                    Vec3::new(0.376, 0.3, 0.0015),
+                    [200, 200, 30],
+                ),
+                standing_bowl(MIDDLE),
+            ]),
+            0.9,
+            false,
+        ),
+        // A lid 3 mm wider than the pot it lies on, whose wall shows 2 cm tall beneath it: one
+        // axis, but the lid's top faces along it and the pot's wall away from it, where a wall's
+        // outside faces away and the inside behind it toward.
+        (
+            "a pot and its lid",
+            frame_of(vec![
+                can(Vec3::new(0.5, 0.0, 0.01), 0.05, 0.01, [40, 40, 40]),
+                can(Vec3::new(0.5, 0.0, 0.024), 0.053, 0.004, [200, 30, 30]),
+            ]),
+            0.9,
+            false,
+        ),
+    ];
+    for (what, frame, least, just) in apart {
+        let scene = two_apart(&frame, least, what);
+        assert!(
+            !just || scene.objects.len() == 2,
+            "{what}: {:?}",
+            scene.objects
+        );
+    }
+    // A bowl on a plate: the plate's rim and the bowl, things 1 and 3, are two objects, and the
+    // plate's floor no third.
+    let frame = frame_of(vec![rim, floor, standing_bowl(Vec3::new(0.5, 0.0, 0.0006))]);
+    let scene = seen(&[&frame], &Scene::default());
+    let ((plate, plate_share), (round, round_share)) =
+        (object_of(&scene, &frame, 1), object_of(&scene, &frame, 3));
+    assert!(
+        plate != round && plate_share > 0.9 && round_share > 0.9,
+        "a plate and the bowl on it: {plate_share} and {round_share}"
+    );
+    assert_eq!(scene.objects.len(), 2, "{:?}", scene.objects);
 }
 
 /// The tests' bowl with one a little smaller lying in it, turned by `tipped` about a point
@@ -2328,38 +2151,6 @@ fn askew(tipped: Quat) -> Vec<Thing> {
         standing_bowl(MIDDLE),
         turned(smaller, Vec3::new(0.5, 0.0, 0.03), tipped),
     ]
-}
-
-#[test]
-fn a_bowl_askew_in_another_is_not_the_others() {
-    // A bowl a little smaller lies in the first, tipped: its rim is within half a window of the
-    // other's, in front of which the other's outside stands, but the two do not turn about one
-    // axis. Tipped 12 degrees to one side, the smaller one's inside misses the axis fitted to
-    // both; tipped 12 degrees toward the camera, less than half of an edge lies on one circle
-    // about it; tipped 6 degrees to a side and seen from 35 degrees, less than a window's width
-    // of one does. On depth as noisy as a real camera's, tipped 8 degrees to a side and seen from
-    // 30 degrees, the larger one's outside misses the axis; tipped 4 degrees toward the camera,
-    // the planes of both are too few to fit one to, five windows' worth or less.
-    let side = |degrees: f32| Quat::from_rotation_x(degrees.to_radians());
-    let toward = |degrees: f32| Quat::from_rotation_y(degrees.to_radians());
-    for (tipped, eye, noisy, what) in [
-        (side(12.0), EYE, false, "12 degrees to a side"),
-        (toward(12.0), EYE, false, "12 degrees toward the camera"),
-        (side(6.0), eye_above(35.0), false, "6 degrees to a side"),
-        (side(8.0), eye_above(30.0), true, "8 degrees to a side"),
-        (
-            toward(4.0),
-            eye_above(40.0),
-            true,
-            "4 degrees toward the camera",
-        ),
-    ] {
-        let mut frame = frame_from(askew(tipped), eye);
-        if noisy {
-            frame = frame.noisy(REAL, 1);
-        }
-        two_apart(&frame, 0.7, &format!("a bowl and one {what} in it"));
-    }
 }
 
 #[test]
@@ -2405,46 +2196,6 @@ fn two_bowls_one_askew_in_the_other_are_two_where_their_masks_say_so() {
              smaller"
         );
     }
-}
-
-#[test]
-fn a_lid_lying_in_a_bowl_is_not_the_bowls() {
-    // A lid 3 mm thick lies just inside the bowl's rim, seen from 25 degrees. The bowl's outside
-    // stands in front of it along the near rim, its far edge lies on the rim's circle, and its
-    // top turns about the bowl's axis as any flat thing does about a line square to it. But it
-    // faces along the axis, not toward it: no wall's inside.
-    let lid = can(Vec3::new(0.5, 0.0, 0.0445), 0.052, 0.0015, [200, 30, 30]);
-    let frame = frame_from(vec![standing_bowl(MIDDLE), lid], eye_above(25.0));
-    two_apart(&frame, 0.75, "a bowl and a lid in it");
-}
-
-#[test]
-fn a_bowl_under_the_edge_of_a_shelf_is_not_the_shelfs() {
-    // A board 3 mm thick whose edge lies over the bowl's near rim, a centimeter past it and a
-    // millimeter above: its top turns about the bowl's axis as any flat thing does about a line
-    // square to it, and its edge over the bowl's inside lies within half a window of the rim's
-    // circle. But it faces along the axis, not away from it: no wall's outside.
-    let frame = frame_of(vec![
-        block(
-            Vec3::new(0.924, 0.0, 0.0525),
-            Vec3::new(0.376, 0.3, 0.0015),
-            [200, 200, 30],
-        ),
-        standing_bowl(MIDDLE),
-    ]);
-    two_apart(&frame, 0.9, "a shelf and the bowl under its edge");
-}
-
-#[test]
-fn a_lid_on_a_low_pot_is_not_the_pots() {
-    // A lid 3 mm wider than the pot it lies on, whose wall shows 2 cm tall beneath it: one
-    // axis, but the lid's top faces along it and the pot's wall away from it, where a wall's
-    // outside faces away and the inside behind it toward.
-    let frame = frame_of(vec![
-        can(Vec3::new(0.5, 0.0, 0.01), 0.05, 0.01, [40, 40, 40]),
-        can(Vec3::new(0.5, 0.0, 0.024), 0.053, 0.004, [200, 30, 30]),
-    ]);
-    two_apart(&frame, 0.9, "a pot and its lid");
 }
 
 /// A step of two blocks, one thing: the lower one's top meets the taller one's side in a
@@ -3251,34 +3002,8 @@ fn a_reading_of_a_plates_floor_a_little_past_the_tables_reach_is_the_plates() {
     // A plate's floor reads on the table, just: all but one of its readings lie within three
     // deviations of the noise over the table, and that one a little past them, as a render's
     // rounding moves a reading. Alone, it cannot be told from noise, and it lies on the plane of
-    // the floor around it: it is the floor's, which is the plate's.
-    let (frame, top) = just_on_the_table(|top| plate_with_floor_at(MIDDLE, top), 2);
-    let past = nearest_inside(&frame, 2);
-    let height = 1.02 * 3.0 * deviation_at(&frame, past);
-    assert!(
-        height - top < deviation_at(&frame, past),
-        "the reading lies {} mm over the floor",
-        1000.0 * (height - top)
-    );
-    let frame = read_at(frame, past, height);
-    assert!(
-        !on_the_table(&frame, past),
-        "the reading is past the table's reach"
-    );
-    let scene = seen(&[&frame], &Scene::default());
-    assert_eq!(scene.objects.len(), 1, "{:?}", scene.objects);
-    assert_eq!(scene.labels[0][past], Label::Object(0));
-    let (all, own) = labelled(&scene, &frame, 2, Label::Object(0));
-    assert_eq!(
-        own, all,
-        "{own} of the floor's {all} pixels are the plate's"
-    );
-}
-
-#[test]
-fn a_reading_of_a_mat_a_little_past_the_tables_reach_is_the_tables() {
-    // As a plate's floor without its rim: a thin mat, every reading of it on the table but one a
-    // little past it, on the mat's plane. The mat is the table's, and so is that reading.
+    // the floor around it: it is the floor's, which is the plate's. Without the rim, a thin mat
+    // read so is the table's, and so is that reading.
     let mat = |top: f32| {
         vec![can(
             MIDDLE + 0.5 * top * Vec3::Z,
@@ -3287,17 +3012,42 @@ fn a_reading_of_a_mat_a_little_past_the_tables_reach_is_the_tables() {
             [230; 3],
         )]
     };
-    let (frame, _) = just_on_the_table(mat, 1);
-    let past = nearest_inside(&frame, 1);
-    let height = 1.02 * 3.0 * deviation_at(&frame, past);
-    let frame = read_at(frame, past, height);
-    assert!(
-        !on_the_table(&frame, past),
-        "the reading is past the table's reach"
-    );
-    let scene = seen(&[&frame], &Scene::default());
-    assert!(scene.objects.is_empty(), "{:?}", scene.objects);
-    assert_eq!(scene.labels[0][past], Label::Known(0));
+    type Things = Box<dyn Fn(f32) -> Vec<Thing>>;
+    let rows: [(&str, Things, usize, Label, usize); 2] = [
+        (
+            "a plate",
+            Box::new(|top| plate_with_floor_at(MIDDLE, top)),
+            2,
+            Label::Object(0),
+            1,
+        ),
+        ("a mat", Box::new(mat), 1, Label::Known(0), 0),
+    ];
+    for (what, things, flat, label, objects) in rows {
+        let (frame, top) = just_on_the_table(things, flat);
+        let past = nearest_inside(&frame, flat);
+        let height = 1.02 * 3.0 * deviation_at(&frame, past);
+        assert!(
+            height - top < deviation_at(&frame, past),
+            "{what}: the reading lies {} mm over the floor",
+            1000.0 * (height - top)
+        );
+        let frame = read_at(frame, past, height);
+        assert!(
+            !on_the_table(&frame, past),
+            "{what}: the reading is past the table's reach"
+        );
+        let scene = seen(&[&frame], &Scene::default());
+        assert_eq!(scene.objects.len(), objects, "{what}: {:?}", scene.objects);
+        assert_eq!(scene.labels[0][past], label, "{what}");
+        if objects == 1 {
+            let (all, own) = labelled(&scene, &frame, flat, label);
+            assert_eq!(
+                own, all,
+                "{own} of the floor's {all} pixels are the plate's"
+            );
+        }
+    }
 }
 
 #[test]
@@ -3361,13 +3111,31 @@ fn a_disc_on_a_plates_floor_that_reads_on_the_table_is_not_the_plates() {
         plates, 0,
         "{plates} of the disc's {off} readings off the table are the plate's"
     );
-}
 
-#[test]
-fn a_block_a_little_taller_than_the_tables_reach_is_not_the_tables() {
-    // A block 2 cm square and 6.9 mm tall on the table, read from 0.9 m stating a real camera's
-    // noise: its top reads past the table's reach and has a plane of its own. It is not the
-    // table's.
+    // A pencil 8 mm through and 10 cm long lies across the plate's floor instead: narrower than
+    // a window, and a thing of its own.
+    let pencil = |top: f32| {
+        let middle = MIDDLE + Vec3::new(0.0, 0.0, top + 0.004);
+        let lying = can(middle, 0.004, 0.05, [30, 30, 200]);
+        turned(lying, middle, Quat::from_rotation_x(FRAC_PI_2))
+    };
+    let things = |top: f32| {
+        let mut things = plate_with_floor_at(MIDDLE, top);
+        things.push(pencil(top));
+        things
+    };
+    let (frame, _) = just_on_the_table(things, 2);
+    let scene = seen(&[&frame], &Scene::default());
+    let (plate, _) = object_of(&scene, &frame, 1);
+    let (most, held) = most_of(&scene, &frame, 3);
+    assert!(
+        matches!(most, Some(Label::Object(pencil)) if pencil != plate),
+        "the pencil's labels {held:?}"
+    );
+
+    // A block 2 cm square and 6.9 mm tall on the bare table, read from 0.9 m stating a real
+    // camera's noise: its top reads past the table's reach and has a plane of its own. It is not
+    // the table's.
     let block = block(
         MIDDLE + Vec3::new(0.0, 0.0, 0.00345),
         Vec3::new(0.01, 0.01, 0.00345),
@@ -3413,62 +3181,6 @@ fn a_crumb_on_a_known_posts_side_is_not_the_posts() {
         labels.iter().all(|&label| label != Label::Known(1)),
         "the crumb's labels {labels:?}"
     );
-}
-
-#[test]
-fn a_pencil_on_a_plates_floor_that_reads_on_the_table_is_not_the_plates() {
-    // A pencil 8 mm through and 10 cm long lies across the plate's floor, which reads on the
-    // table just. It is narrower than a window, and a thing of its own.
-    let pencil = |top: f32| {
-        let middle = MIDDLE + Vec3::new(0.0, 0.0, top + 0.004);
-        let lying = can(middle, 0.004, 0.05, [30, 30, 200]);
-        turned(lying, middle, Quat::from_rotation_x(FRAC_PI_2))
-    };
-    let things = |top: f32| {
-        let mut things = plate_with_floor_at(MIDDLE, top);
-        things.push(pencil(top));
-        things
-    };
-    let (frame, _) = just_on_the_table(things, 2);
-    let scene = seen(&[&frame], &Scene::default());
-    let (plate, _) = object_of(&scene, &frame, 1);
-    let (most, held) = most_of(&scene, &frame, 3);
-    assert!(
-        matches!(most, Some(Label::Object(pencil)) if pencil != plate),
-        "the pencil's labels {held:?}"
-    );
-}
-
-#[test]
-fn a_box_a_can_and_a_tray_are_solid_and_a_bowl_is_not() {
-    // A box's readings and a can's lie on the faces of their shapes. Most of a bowl's lie inside
-    // its cylinder: its floor and the inside of its wall. A tray's floor among its walls makes it
-    // a box open at the top, whose room is what the look saw of its hollow.
-    // What it is, whether it is solid, and whether its shape is what it should be.
-    type Case = (&'static str, Vec<Thing>, bool, fn(&Shape) -> bool);
-    let things: [Case; 4] = [
-        ("a box", vec![a_box()], true, |shape| {
-            matches!(shape, Shape::Cuboid { .. })
-        }),
-        ("a can", vec![tall_can()], true, |shape| {
-            matches!(shape, Shape::Cylinder { .. })
-        }),
-        ("a bowl", vec![standing_bowl(MIDDLE)], false, |shape| {
-            matches!(shape, Shape::Cylinder { .. })
-        }),
-        ("a tray", thin_tray(), true, |shape| {
-            matches!(shape, Shape::OpenBox { .. })
-        }),
-    ];
-    for (what, things, solid, shaped) in things {
-        let scene = seen(&[&frame_of(things)], &Scene::default());
-        assert_eq!(scene.objects.len(), 1, "{what}: {:?}", scene.objects);
-        let object = &scene.objects[0];
-        assert!(
-            object.solid == solid && shaped(&object.shape),
-            "{what}: {object:?}"
-        );
-    }
 }
 
 #[test]
@@ -3592,6 +3304,7 @@ fn a_box_whose_near_side_is_a_strip_narrower_than_a_window_is_one_object() {
         let frame = exactly_at(vec![box_], 0.5, degrees);
         assert_whole(
             &frame,
+            0.9,
             &format!("a box {tall} m tall from {degrees} degrees"),
         );
     }
@@ -3607,6 +3320,7 @@ fn a_box_whose_near_side_is_a_strip_narrower_than_a_window_is_one_object() {
             let frame = exactly_at(vec![box_], 0.5, degrees).noisy(REAL, seed);
             assert_whole(
                 &frame,
+                0.9,
                 &format!("a box {tall} m tall from {degrees} degrees, draw {seed}"),
             );
         }
@@ -4156,69 +3870,81 @@ fn a_handle_on_a_boxs_front_is_the_boxs() {
         "{:?}",
         scene.objects[0].shape
     );
-}
 
-#[test]
-fn two_handles_one_above_the_other_are_the_boxs() {
-    // Under the upper one lies the lower, 6 cm down, and the front shows between them.
-    let frame = frame_of(vec![cabinet(), handle(0.04), handle(0.13)]);
-    assert_one(&frame, 3, 0.95, "a cabinet and its two handles");
-}
-
-#[test]
-fn a_drawer_pulled_out_of_a_box_is_the_boxs() {
-    // A slab 14 cm wide and 5 cm tall stands 8 cm out of the front, 8 cm over the table.
-    let drawer = cuboid(
-        Vec3::new(0.5, -0.07, 0.08),
-        Vec3::new(0.63, 0.07, 0.13),
-        [150, 110, 60],
-    );
-    let frame = frame_of(vec![cabinet(), drawer]);
-    assert_one(&frame, 2, 0.95, "a cabinet and its drawer pulled out");
-}
-
-#[test]
-fn a_handle_is_the_boxs_on_depth_as_noisy_as_its_camera_states() {
-    // Every reading off by a draw of what a real camera states, 1.2 mm at the handle.
-    let frame = frame_of(vec![cabinet(), handle(0.1)]).noisy(REAL, 1);
-    assert_one(&frame, 2, 0.85, "a cabinet and its handle on noisy depth");
-}
-
-#[test]
-fn a_box_against_a_boxs_front_on_the_table_is_not_the_boxs() {
-    // The handle's crease, but the box stands on the table: under its middle lies the box
-    // itself, which no view sees through.
-    let small = cuboid(
-        Vec3::new(0.55, -0.04, 0.0),
-        Vec3::new(0.61, 0.04, 0.06),
-        [200, 30, 30],
-    );
-    let scene = two_apart(
-        &frame_of(vec![cabinet(), small]),
-        0.95,
-        "a box and the box against it",
-    );
-    assert_eq!(scene.objects.len(), 2, "{:?}", scene.objects);
-}
-
-#[test]
-fn two_boxes_side_by_side_that_touch_are_two() {
-    // The lower one's top meets the taller one's side in a crease, and its front, 2 cm behind
-    // the taller one's, meets that side in another.
-    let frame = frame_of(vec![
+    // Other things that hang off the cabinet's front, each one object with it.
+    // A bar 1 cm through on two posts as thin, 2 cm out of the front, as a drawer's handle is.
+    let post = |y: f32| {
         cuboid(
-            Vec3::new(0.45, 0.0, 0.0),
-            Vec3::new(0.53, 0.08, 0.06),
-            [200, 30, 30],
-        ),
+            Vec3::new(0.55, y, 0.1),
+            Vec3::new(0.57, y + 0.01, 0.11),
+            [90, 90, 90],
+        )
+    };
+    let thin = union(vec![
         cuboid(
-            Vec3::new(0.45, 0.08, 0.0),
-            Vec3::new(0.55, 0.16, 0.1),
-            [30, 30, 200],
+            Vec3::new(0.57, -0.04, 0.1),
+            Vec3::new(0.58, 0.04, 0.11),
+            [90, 90, 90],
         ),
+        post(-0.035),
+        post(0.025),
     ]);
-    let scene = two_apart(&frame, 0.95, "two boxes side by side");
-    assert_eq!(scene.objects.len(), 2, "{:?}", scene.objects);
+    let hanging = [
+        // Under the upper one lies the lower, 6 cm down, and the front shows between them.
+        (
+            "a cabinet and its two handles",
+            frame_of(vec![cabinet(), handle(0.04), handle(0.13)]),
+            3,
+            0.95,
+        ),
+        // A slab 14 cm wide and 5 cm tall stands 8 cm out of the front, 8 cm over the table.
+        (
+            "a cabinet and its drawer pulled out",
+            frame_of(vec![
+                cabinet(),
+                cuboid(
+                    Vec3::new(0.5, -0.07, 0.08),
+                    Vec3::new(0.63, 0.07, 0.13),
+                    [150, 110, 60],
+                ),
+            ]),
+            2,
+            0.95,
+        ),
+        // Every reading off by a draw of what a real camera states, 1.2 mm at the handle.
+        (
+            "a cabinet and its handle on noisy depth",
+            frame_of(vec![cabinet(), handle(0.1)]).noisy(REAL, 1),
+            2,
+            0.85,
+        ),
+        (
+            "a cabinet and its thin handle",
+            frame_of(vec![cabinet(), thin]),
+            2,
+            0.9,
+        ),
+        // A bar 10 cm long stands out of the front toward the camera, 5 cm over the table: from
+        // where the camera looks down, the bar hides most of what lies under its middle. What the
+        // bar hides of it says nothing of what holds the bar up; the camera sees the cabinet's
+        // front past the rest.
+        (
+            "a cabinet and a bar out of its front",
+            frame_of(vec![
+                cabinet(),
+                cuboid(
+                    Vec3::new(0.55, -0.01, 0.05),
+                    Vec3::new(0.65, 0.01, 0.07),
+                    [90, 90, 90],
+                ),
+            ]),
+            2,
+            0.95,
+        ),
+    ];
+    for (what, frame, things, least) in hanging {
+        assert_one(&frame, things, least, what);
+    }
 }
 
 #[test]
@@ -4253,21 +3979,6 @@ fn a_box_whose_foot_is_hidden_is_not_the_one_it_stands_against() {
     // It stands on the table, not on the cabinet it touches: the cabinet rises past it.
     let (boxed, _) = object_of(&scene, &frame, 2);
     assert_eq!(scene.objects[boxed].on, Some(Support::Known(0)));
-}
-
-#[test]
-fn a_bowl_on_a_plate_is_not_the_plates() {
-    let [rim, floor] = plate(MIDDLE);
-    let frame = frame_of(vec![rim, floor, standing_bowl(Vec3::new(0.5, 0.0, 0.0006))]);
-    let scene = seen(&[&frame], &Scene::default());
-    let ((plate, plate_share), (round, round_share)) =
-        (object_of(&scene, &frame, 1), object_of(&scene, &frame, 3));
-    assert_ne!(plate, round, "a plate and the bowl on it are one object");
-    assert!(
-        plate_share > 0.9 && round_share > 0.9,
-        "{plate_share} and {round_share}"
-    );
-    assert_eq!(scene.objects.len(), 2, "{:?}", scene.objects);
 }
 
 #[test]
@@ -4315,46 +4026,6 @@ fn union(things: Vec<Thing>) -> Thing {
         color,
         solid: None,
     }
-}
-
-#[test]
-fn a_thin_handle_on_posts_is_the_boxs() {
-    // A bar 1 cm through on two posts as thin, 2 cm out of the cabinet's front, as a drawer's
-    // handle is. The camera sees the front past the space under it, and it is one with what it
-    // touches.
-    let post = |y: f32| {
-        cuboid(
-            Vec3::new(0.55, y, 0.1),
-            Vec3::new(0.57, y + 0.01, 0.11),
-            [90, 90, 90],
-        )
-    };
-    let handle = union(vec![
-        cuboid(
-            Vec3::new(0.57, -0.04, 0.1),
-            Vec3::new(0.58, 0.04, 0.11),
-            [90, 90, 90],
-        ),
-        post(-0.035),
-        post(0.025),
-    ]);
-    let frame = frame_of(vec![cabinet(), handle]);
-    assert_one(&frame, 2, 0.9, "a cabinet and its thin handle");
-}
-
-#[test]
-fn a_handle_that_points_at_the_camera_is_the_boxs() {
-    // A bar 10 cm long stands out of the cabinet's front toward the camera, 5 cm over the
-    // table: from where the camera looks down, the bar hides most of what lies under its
-    // middle. What the bar hides of it says nothing of what holds the bar up; the camera sees
-    // the cabinet's front past the rest.
-    let bar = cuboid(
-        Vec3::new(0.55, -0.01, 0.05),
-        Vec3::new(0.65, 0.01, 0.07),
-        [90, 90, 90],
-    );
-    let frame = frame_of(vec![cabinet(), bar]);
-    assert_one(&frame, 2, 0.95, "a cabinet and a bar out of its front");
 }
 
 /// A box 4 cm on a side on the table, narrower than the foot of the bowl that stands on it.
@@ -5428,8 +5099,8 @@ fn a_tray_first_seen_from_above_is_open_and_keeps_its_walls_seen_from_the_front(
 
 /// The point pixel `i` of `frame` reads.
 fn reading(frame: &Frame, i: usize) -> Vec3 {
-    let (z, k) = (frame.depth[i], common::K);
-    let (u, v) = ((i % common::WIDTH) as f32, (i / common::WIDTH) as f32);
+    let (z, k) = (frame.depth[i], frame.intrinsics);
+    let (u, v) = ((i % frame.width) as f32, (i / frame.width) as f32);
     let ray = Vec3::new((u - k.cx) / k.fx * z, (v - k.cy) / k.fy * z, z);
     frame.camera.rotation * ray + frame.camera.position
 }

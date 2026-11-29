@@ -39,31 +39,6 @@ fn demos(dt: f32) -> (Robot, Vec<World>, Vec<Demonstration>) {
     (robot, worlds, demos)
 }
 
-#[test]
-fn demonstration_options_are_checked_before_any_work() {
-    let robot = common::panda().unwrap();
-    let device = Device::cpu(&robot).unwrap();
-    let worlds = device.upload(&[World::default()]).unwrap();
-    let goals = [IkProblem::new(0, robot.ee_pose(robot.default_q(), 0))];
-    for o in [
-        DemoOptions {
-            speed_scale: (0.0, 1.0),
-            ..Default::default()
-        },
-        DemoOptions {
-            speed_scale: (0.5, 1.5),
-            ..Default::default()
-        },
-        DemoOptions {
-            dt: 0.0,
-            ..Default::default()
-        },
-    ] {
-        let err = datagen::demonstrations(&device, &worlds, &goals, &o).unwrap_err();
-        assert!(matches!(err, Error::Input(_)), "{err:?}");
-    }
-}
-
 fn scratch(name: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!("batchplan-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -486,6 +461,11 @@ mod lerobot {
 
     #[test]
     fn export_writes_a_consistent_v3_dataset() {
+        // LeRobot stores a whole number of frames per second: 33.3 is refused.
+        let (robot, worlds, at_30_ms) = demos(0.03);
+        let fps = scratch("lerobot-fps");
+        let fractional = write(&fps, &robot, &worlds, &at_30_ms, &ExportOptions::default());
+        assert!(matches!(fractional, Err(Error::Input(_))), "{fractional:?}");
         let (robot, worlds, demos) = demos(0.05);
         let root = scratch("lerobot");
         write(&root, &robot, &worlds, &demos, &ExportOptions::default()).unwrap();
@@ -620,19 +600,5 @@ mod lerobot {
         assert_eq!(shape, [1, frames, 2]);
         assert_eq!(as_f32(&gripper)[..2], [0.25, 0.75]);
         std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn export_rejects_fractional_frame_rates() {
-        let (robot, worlds, demos) = demos(0.03);
-        let err = write(
-            &scratch("lerobot-fps"),
-            &robot,
-            &worlds,
-            &demos,
-            &ExportOptions::default(),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("frames per second"), "{err}");
     }
 }

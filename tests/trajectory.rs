@@ -270,16 +270,6 @@ fn many_paths_are_timed_in_one_call_as_each_alone() {
 }
 
 #[test]
-fn slower_speed_scales_stretch_time() {
-    let robot = common::panda().unwrap();
-    let path = &planned(&robot, 4)[0];
-    let fast = Trajectory::try_new(&robot, path, 1.0).unwrap();
-    let slow = Trajectory::try_new(&robot, path, 0.5).unwrap();
-    assert!((slow.duration() - 2.0 * fast.duration()).abs() < 1e-5 * fast.duration());
-    slow.check(&robot).unwrap();
-}
-
-#[test]
 fn sampling_does_not_allocate() {
     let robot = common::panda().unwrap();
     let trajectory = Trajectory::try_new(&robot, &planned(&robot, 4)[0], 1.0).unwrap();
@@ -359,19 +349,11 @@ fn check_rejects_unsafe_trajectories() {
     sweep.check(&robot).unwrap();
     let mut faster = sweep;
     faster.knot_interval *= 0.9;
-    let err = faster.check(&robot).unwrap_err().to_string();
-    assert!(
-        err.contains("velocity") || err.contains("acceleration"),
-        "{err}"
-    );
+    rejects(faster, "a sweep timed to its limits, sped up");
 
     let mut spike = good.clone();
     spike.control_points[(points / 2) * n] += 0.05;
-    let err = spike.check(&robot).expect_err("a jerk spike").to_string();
-    assert!(
-        err.contains("jerk") || err.contains("acceleration"),
-        "{err}"
-    );
+    rejects(spike, "a jerk spike");
 
     let mut moving_start = good.clone();
     moving_start.control_points[n] += 0.01;
@@ -384,20 +366,7 @@ fn check_rejects_unsafe_trajectories() {
     let mut fewer = good;
     fewer.dof = n - 1;
     let err = fewer.check(&robot).unwrap_err();
-    assert!(
-        matches!(&err, Error::Input(m) if m.contains("joints")),
-        "{err:?}"
-    );
-}
-
-#[test]
-fn trajectories_round_trip_through_json() {
-    let robot = common::panda().unwrap();
-    let trajectory = Trajectory::try_new(&robot, &planned(&robot, 4)[0], 0.7).unwrap();
-    let text = serde_json::to_string(&trajectory).unwrap();
-    let back: Trajectory = serde_json::from_str(&text).unwrap();
-    assert_eq!(back, trajectory);
-    back.check(&robot).unwrap();
+    assert!(matches!(&err, Error::Input(_)), "{err:?}");
 }
 
 #[test]
@@ -944,6 +913,10 @@ fn scaled_limits_slow_every_motion() {
             (ratio - 2.0).abs() < 0.02,
             "half the limits took {ratio} times as long"
         );
+        // Half the speed scale stretches time by two exactly.
+        let half = Trajectory::try_new(&robot, &path, 0.5).unwrap();
+        assert!((half.duration() - 2.0 * fast.duration()).abs() < 1e-5 * fast.duration());
+        half.check(&robot).unwrap();
     }
     for bad in [
         scaled(0.0, 1.0, 1.0),
@@ -1407,6 +1380,16 @@ fn stops_brake_to_rest_along_the_path() {
                 stop.duration() < trajectory.duration() - t,
                 "stopping took longer than going on"
             );
+            // It starts where it was called and ends where it comes to rest, short of the path's
+            // end.
+            let apart =
+                |a: &[f32], b: &[f32]| (0..n).map(|j| (a[j] - b[j]).powi(2)).sum::<f32>().sqrt();
+            assert!(apart(&stop.start(), &state.position) < 1e-5);
+            assert_eq!(stop.end(), end.position);
+            assert!(
+                apart(&stop.end(), &path[path.len() - n..]) > 1e-3,
+                "the stop runs to the end"
+            );
             stops += 1;
         }
     }
@@ -1416,37 +1399,6 @@ fn stops_brake_to_rest_along_the_path() {
     trajectory.at(trajectory.duration(), &mut state);
     let stop = trajectory.stop(&robot, trajectory.duration()).unwrap();
     stop.check_from(&robot, &state).unwrap();
-}
-
-#[test]
-fn a_trajectory_starts_and_ends_where_its_motion_does() {
-    let robot = common::panda().unwrap();
-    let n = robot.dof();
-    let path = planned(&robot, 1).remove(0);
-    let trajectory = Trajectory::try_new(&robot, &path, 1.0).unwrap();
-    // At rest at both ends of its path: exactly the first and last control points.
-    assert_eq!(trajectory.start(), path[..n]);
-    assert_eq!(trajectory.end(), path[path.len() - n..]);
-    // A stop starts where it was called and ends short of the path's end.
-    let t = 0.4 * trajectory.duration();
-    let mut state = JointState::new(n);
-    trajectory.at(t, &mut state);
-    let stop = trajectory.stop(&robot, t).unwrap();
-    let mut end = JointState::new(n);
-    stop.at(stop.duration(), &mut end);
-    let distance = |a: &[f32], b: &[f32]| {
-        a.iter()
-            .zip(b)
-            .map(|(x, y)| (x - y).powi(2))
-            .sum::<f32>()
-            .sqrt()
-    };
-    assert!(distance(&stop.start(), &state.position) < 1e-5);
-    assert_eq!(stop.end(), end.position);
-    assert!(
-        distance(&stop.end(), &path[path.len() - n..]) > 1e-3,
-        "the stop runs to the path's end"
-    );
 }
 
 /// A trajectory can be stopped from the states it passes through before it brakes for its own

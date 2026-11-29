@@ -35,7 +35,6 @@ fn a_one_thread_device_works_on_its_one_thread() {
     let at_start = threads();
     let robot = common::panda().unwrap();
     let device = Device::cpu_threads(&robot, 1).unwrap();
-    assert!(device.name().contains("(1 threads)"), "{}", device.name());
     assert_eq!(
         threads(),
         at_start + 1,

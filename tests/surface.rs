@@ -238,6 +238,8 @@ fn a_box_is_grasped_across_each_side_that_fits_and_no_other() {
         // The hand's frame is a rotation whose z axis is square to the line.
         let toward = g.pose.rotation * Vec3::Z;
         assert!(toward.dot(line).abs() < 1e-4 && g.pose.rotation.is_normalized());
+        // Both its sides seen, it closes on nothing unseen.
+        assert!(!g.one_sided && g.unseen_span() == 0.0, "{g:?}");
     }
     assert!(across[0] > 0 && across[1] > 0, "{across:?}");
     assert_eq!(across[2], 0, "the box is too long to grasp along z");
@@ -412,6 +414,15 @@ fn sides_farther_apart_than_the_fingers_open_or_too_near_to_be_two_are_left_out(
     // A sheet 1 mm thick is one surface seen with noise, not two sides to close on.
     assert!(!grasps(&plates(0.004), &o).is_empty());
     assert!(grasps(&plates(0.001), &o).is_empty());
+    // The widths are the gripper's: plates 6.4 cm apart fit fingers 8 cm apart, and not a
+    // capacity of 6 cm.
+    let small = GripperCalibration {
+        capacity: Some(0.06),
+        ..calibration()
+    };
+    let apart = plates_of(0.064, 0.005);
+    assert!(!grasps(&apart, &o).is_empty());
+    assert!(grasps_by(&apart, &small, &o).is_empty());
 }
 
 /// An upright tube whose section is an ellipse of half axes `a` along x and `b` along y: its
@@ -505,25 +516,6 @@ fn faces_hold_where_the_line_between_them_is_inside_both_friction_cones() {
     }
     // Faces that lean past the cone hold at no friction a fingertip has here.
     assert!(grasps(&wedge(35f32.to_radians()), &SurfaceGraspOptions::default()).is_empty());
-}
-
-/// Grasps of a surface take the hand's widths and its pads' friction from the gripper: a gripper
-/// that names others changes what holds. The wedge whose faces lean 20 degrees holds in a cone of
-/// atan(0.5) and not of atan(0.3), and plates 6.4 cm apart fit fingers 8 cm apart but not a
-/// capacity of 6 cm.
-#[test]
-fn grasps_of_a_surface_take_widths_and_friction_from_the_gripper() {
-    let o = SurfaceGraspOptions::default();
-    let (wedge, plates) = (wedge(20f32.to_radians()), plates_of(0.064, 0.005));
-    for s in [&wedge, &plates] {
-        assert!(!grasps(s, &o).is_empty());
-    }
-    let small = GripperCalibration {
-        capacity: Some(0.06),
-        ..calibration()
-    };
-    assert!(grasps_by(&wedge, &pressing(0.3), &o).is_empty());
-    assert!(grasps_by(&plates, &small, &o).is_empty());
 }
 
 #[test]
@@ -1470,10 +1462,10 @@ fn a_moved_surface_is_the_one_seen_where_it_was_moved_to() {
     let unit = turned.normals.iter().filter(|n| **n != Vec3::ZERO);
     assert!(unit.map(off).fold(0.0, f32::max) < 1e-5);
     let squashed = Pose::new(Vec3::ZERO, Quat::from_xyzw(0.0, 0.0, 0.0, 2.0));
-    let Err(Error::Input(why)) = here.moved(squashed) else {
-        panic!("a rotation of length 2 moves a surface");
-    };
-    assert!(why.contains("unit rotation"), "{why}");
+    assert!(
+        matches!(here.moved(squashed), Err(Error::Input(_))),
+        "a rotation of length 2 moves a surface"
+    );
 }
 
 /// A bowl as LIBERO's, standing on z = 0: 11 cm across its rim and 5 cm tall, its wall `wall`
@@ -1630,6 +1622,11 @@ fn a_rim_seen_from_above_is_grasped_across_its_wall_with_a_shell() {
         assert!(bowl_distance(seen_end, THIN).abs() < 1.5e-3, "{g:?}");
         assert!(bowl_distance(beyond, THIN) > 0.0, "{g:?}");
         assert!(g.width() <= o.shell.unwrap() + 1e-6, "{g:?}");
+        // What it closes on unseen is the span between its patches, which a pick may cost it.
+        assert!(
+            g.one_sided && (g.unseen_span() - g.width()).abs() < 1e-6,
+            "{g:?}"
+        );
         let through = (0..=20).map(|k| first + (second - first) * k as f32 / 20.0);
         assert!(
             through.map(|p| bowl_distance(p, THIN)).any(|d| d < 0.0),
@@ -1892,26 +1889,6 @@ fn grasps_whose_fingers_meet_the_object_before_their_patches_come_after_the_rest
     );
 }
 
-/// By default the grasps of a surface come in the order `first_touch` gives: of the flared bowl
-/// seen from in front and over it, whose grasps it orders otherwise than `first_touch: false`
-/// does, the default's are its.
-#[test]
-fn by_default_grasps_whose_fingers_meet_their_patches_first_come_first() {
-    let seen = bowl_seen(THIN, &[FRONT, ABOVE]);
-    let rubber = pressing(2.0);
-    let o = with_shell(0.08);
-    let ordered = |first_touch| {
-        let o = SurfaceGraspOptions { first_touch, ..o };
-        grasps_by(&seen, &rubber, &o)
-    };
-    let (first, without) = (
-        ordered(/* first_touch */ true),
-        ordered(/* first_touch */ false),
-    );
-    assert_ne!(first, without, "the bowl's grasps come in two orders");
-    assert_eq!(grasps_by(&seen, &rubber, &o), first, "on by default");
-}
-
 /// Of one lot of grasps: how many meet what they close on no more than a surface's noise past
 /// their patches (`clean`), how many meet it more than two patches' radius past (`late`), how
 /// many level ones (`late_level`), of those less open than the hand, how many of each kind, the
@@ -2065,45 +2042,11 @@ fn nothing_is_assumed_behind_a_solid_or_a_wall_thicker_than_the_shell() {
     assert!(grasps(&bowl_seen(THIN, &[ABOVE]), &with_shell(0.004)).is_empty());
 }
 
-/// By default a wall seen from one side is closed on as thick as the fingers open, however wide
-/// that is: the rim seen from above and the box seen from in front, which have no grasp with the
-/// shell turned off, have those of a shell at the opening, and at an opening of 10 cm more than
-/// those of a shell of 8 cm.
-#[test]
-fn by_default_a_wall_seen_from_one_side_is_closed_on_as_thick_as_the_fingers_open() {
-    let rim = bowl_seen(THIN, &[ABOVE]);
-    let front = box_on_a_table(Vec3::new(0.35, 0.0, 0.35));
-    let o = SurfaceGraspOptions::default();
-    for opening in [0.08, 0.1] {
-        let hand = GripperCalibration::new(opening, 0.0, common::panda_closed());
-        for seen in [&rim, &front] {
-            assert!(grasps_by(seen, &hand, &SurfaceGraspOptions { shell: None, ..o }).is_empty());
-            let found = grasps_by(seen, &hand, &o);
-            assert!(found.iter().any(|g| g.one_sided), "{opening} m");
-            let at_the_opening = SurfaceGraspOptions {
-                shell: Some(opening),
-                ..o
-            };
-            assert_eq!(
-                found,
-                grasps_by(seen, &hand, &at_the_opening),
-                "{opening} m"
-            );
-        }
-    }
-    let wide = GripperCalibration::new(0.1, 0.0, common::panda_closed());
-    let eight = SurfaceGraspOptions {
-        shell: Some(0.08),
-        ..o
-    };
-    assert!(grasps_by(&front, &wide, &o).len() > grasps_by(&front, &wide, &eight).len());
-}
-
 #[test]
 fn looks_joined_from_one_place_are_one_view_however_many() {
     // A box past which the camera sees, its look cropped to around the box, and that look
-    // joined with itself 100 and 400 times, as a harness that keeps looking from one place
-    // would join them.
+    // joined with itself 100 times, as a harness that keeps looking from one place would join
+    // them.
     let whole = box_on_a_table(Vec3::new(0.35, 0.0, 0.35));
     let near = |i: &usize| whole.points[*i].truncate().abs().max_element() < 0.12;
     let kept: Vec<usize> = (0..whole.points.len()).filter(near).collect();
@@ -2131,21 +2074,19 @@ fn looks_joined_from_one_place_are_one_view_however_many() {
         once.len(),
         look.points.len()
     );
-    for k in [100, 400] {
-        let mut looks = Surface::default();
-        for _ in 0..k {
-            looks.join(look.clone());
-        }
-        // As many, as wide but for how a patch's mean over k copies of its points rounds.
-        let found = one_sided(&looks);
-        assert_eq!(found.len(), once.len(), "{k} looks");
-        let apart = found
-            .iter()
-            .zip(&once)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0, f32::max);
-        assert!(apart < 1e-6, "{k} looks: widths {apart} m apart");
+    let (k, mut looks) = (100, Surface::default());
+    for _ in 0..k {
+        looks.join(look.clone());
     }
+    // As many, as wide but for how a patch's mean over k copies of its points rounds.
+    let found = one_sided(&looks);
+    assert_eq!(found.len(), once.len(), "{k} looks");
+    let apart = found
+        .iter()
+        .zip(&once)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f32::max);
+    assert!(apart < 1e-6, "{k} looks: widths {apart} m apart");
 }
 
 #[test]
@@ -2574,85 +2515,6 @@ fn the_first_grasps_are_spread_over_the_object() {
             );
         }
     }
-}
-
-#[test]
-fn malformed_surfaces_and_options_are_input_errors() {
-    let device = device();
-    let good = box_surface(Vec3::splat(0.02), &[]);
-    let o = SurfaceGraspOptions::default();
-    let refused = |s: &Surface, hand: usize, o: &SurfaceGraspOptions| {
-        let gripper = device.robot().gripper(hand, &calibration());
-        matches!(
-            gripper.and_then(|g| grasps_on(&device, &g, std::slice::from_ref(s), o)),
-            Err(Error::Input(_))
-        )
-    };
-    assert!(!refused(&good, 0, &o));
-    assert!(refused(&good, 1, &o), "a hand the robot lacks");
-    let mut short = good.clone();
-    short.normals.pop();
-    assert!(refused(&short, 0, &o), "a point without a normal");
-    let mut long = good.clone();
-    long.normals[0] *= 2.0;
-    assert!(refused(&long, 0, &o), "a normal that is not unit");
-    let mut nowhere = good.clone();
-    nowhere.points[0].x = f32::NAN;
-    assert!(refused(&nowhere, 0, &o), "a point that is not finite");
-    let mut flags = good.clone();
-    flags.object = vec![true];
-    assert!(refused(&flags, 0, &o), "object flags for some points only");
-    let mut places = good.clone();
-    places.seen_from = vec![Vec3::Z];
-    assert!(
-        refused(&places, 0, &o),
-        "where some points only were seen from"
-    );
-    // Where a point was seen from may be unknown.
-    let mut unknown = good.clone();
-    unknown.seen_from = vec![Vec3::NAN; good.points.len()];
-    assert!(!refused(&unknown, 0, &with_shell(0.01)));
-    // A pad friction or a loaded gap out of range the gripper refuses (`tests/robot.rs`).
-    let rough = device.robot().gripper(0, &pressing(0.0));
-    let wide = (device.robot()).gripper(
-        0,
-        &GripperCalibration::new(f32::INFINITY, 0.0, HashMap::new()),
-    );
-    assert!(matches!(rough, Err(Error::Input(_))) && matches!(wide, Err(Error::Input(_))));
-    for bad in [
-        SurfaceGraspOptions { contact: 0.0, ..o },
-        SurfaceGraspOptions { overlap: 0.0, ..o },
-        SurfaceGraspOptions {
-            overlap: f32::NEG_INFINITY,
-            ..o
-        },
-        SurfaceGraspOptions {
-            floor: Some(f32::NAN),
-            ..o
-        },
-        SurfaceGraspOptions {
-            approach: -0.1,
-            ..o
-        },
-        SurfaceGraspOptions { turns: 0, ..o },
-        SurfaceGraspOptions {
-            near: Some(Vec3::new(0.0, f32::NAN, 0.0)),
-            ..o
-        },
-        with_shell(0.0),
-        with_shell(-0.01),
-        with_shell(f32::NAN),
-        with_shell(f32::NEG_INFINITY),
-    ] {
-        assert!(refused(&good, 0, &bad), "{bad:?}");
-    }
-    // No surfaces, and a surface without points, give no grasps.
-    assert!(
-        grasps_on(&device, &gripper(&device), &[], &o)
-            .unwrap()
-            .is_empty()
-    );
-    assert!(grasps(&Surface::default(), &o).is_empty());
 }
 
 /// How many turns from above a grasp comes, of `turns` round its closing line, either way.

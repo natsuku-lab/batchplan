@@ -57,28 +57,15 @@ fn opposite_grips_over_a_measured_disk_follow_the_surface_frame() {
     assert!((bar.grasps[0].rotation * Vec3::Y).dot(bar.grasps[1].rotation * Vec3::Y) < -0.999);
 }
 
+/// No single grip over a disk is measured on a surface missing one: the disk hidden, the bar split
+/// in two, a reading between the bar and the disk, separate posts where the disk's edge would be,
+/// or a ray seen through the face the disk would have.
 #[test]
 fn a_hidden_disk_two_bars_and_an_intervening_surface_have_no_single_grip() {
-    for s in [sample(false, false), sample(true, true)] {
-        assert!(
-            BarOnDisk::measure(&s, Vec3::Z, DEPTH, RESOLUTION)
-                .unwrap()
-                .is_none()
-        );
-    }
-    let mut s = sample(true, false);
-    s.points.push(Vec3::new(0.0, 0.0, 0.025));
-    s.object.push(false);
-    s.seen_from.push(Vec3::Z);
-    assert!(
-        BarOnDisk::measure(&s, Vec3::Z, DEPTH, RESOLUTION)
-            .unwrap()
-            .is_none()
-    );
-}
-
-#[test]
-fn separate_posts_do_not_supply_a_circular_face() {
+    let mut between = sample(true, false);
+    between.points.push(Vec3::new(0.0, 0.0, 0.025));
+    between.object.push(false);
+    between.seen_from.push(Vec3::Z);
     let mut posts = Surface::default();
     let scene = sample(true, false);
     for (p, ours) in scene.points.into_iter().zip(scene.object) {
@@ -93,23 +80,21 @@ fn separate_posts_do_not_supply_a_circular_face() {
             posts.object.push(ours);
         }
     }
-    assert!(
-        BarOnDisk::measure(&posts, Vec3::Z, DEPTH, RESOLUTION)
-            .unwrap()
-            .is_none()
-    );
-}
-
-#[test]
-fn a_ray_through_the_proposed_face_refutes_it() {
     let mut window = sample(true, false);
-
     window.points.push(Vec3::new(0.0, 0.03, -0.02));
     window.seen_from.push(Vec3::new(0.0, 0.03, 0.3));
     window.object.push(false);
-    assert!(
-        BarOnDisk::measure(&window, Vec3::Z, DEPTH, RESOLUTION)
-            .unwrap()
-            .is_none()
-    );
+    for s in [
+        sample(false, false),
+        sample(true, true),
+        between,
+        posts,
+        window,
+    ] {
+        assert!(
+            BarOnDisk::measure(&s, Vec3::Z, DEPTH, RESOLUTION)
+                .unwrap()
+                .is_none()
+        );
+    }
 }
