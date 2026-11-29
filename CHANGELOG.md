@@ -166,6 +166,15 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   driver's shader cache empty. The pipelines for distance grids are built by the first upload of
   a world that holds one (0.93 s on the M4 Pro, 0.29 s on the Radeon) or by `Device::warmup`
   before it, for every robot on the device, and with the kernels of any robot shape built after.
+- Collision gradients on a GPU cost less: a link's force and moment go to the joints as the
+  kernels walk the robot from its leaves, in place of a force and a moment kept per link until
+  the end. Against the build before, six rounds alternated: on a Radeon 8060S IK with the push at
+  1,000 targets takes 17% less, among clutter 17% (16-19% with a distance grid in the world), a
+  399-sphere robot's 10-24%, two Pandas' IK 11-30% and a 48-joint robot's 8-10%; on an M4 Pro
+  IK with the push 8-11% less, among clutter 10%, a 399-sphere robot's 11-14%, two Pandas' IK and
+  plans 1-10%. Three classes take more on the M4 Pro: IK among clutter with a distance grid in
+  the world 2.5-2.8%, and a 48-joint robot's IK at 100 targets 2.9%. IK for a robot without
+  collision spheres skips its collision passes (on the Radeon 7-26% less at 1 to 10 targets).
 - IK of two hands that share joints takes less again on a GPU, their stacked system held four
   joints to a vector: against the build without it, six rounds alternated, 10-20% less on a
   Radeon 8060S and up to 5% less on an M4 Pro. One hand's least squares is ordinary WGSL in
