@@ -155,12 +155,6 @@ def reports(robot):
 # Mismatches a robot shows for what the library does, each by its robot, check and kind: the
 # rest of that check must hold all the same.
 KNOWN = {
-    ("two arms", "self_collision", "overlap at default"): (
-        "pairs whose spheres overlap at the default configuration are never checked, and with "
-        "the default budget of 64 spheres for 21 links l_link5's and l_link7's do (63 mm past the "
-        "links), though the links are 70 mm apart there; MuJoCo has them up to 12 mm deep in 5% "
-        "of configurations"
-    ),
     ("two arms", "self_collision", "never touched"): (
         "pairs that never touched in the 10,000 configurations the fit samples are never "
         "checked, and contacts between the arms as rare as a few in 20,000 configurations "
