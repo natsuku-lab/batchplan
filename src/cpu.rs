@@ -1142,6 +1142,12 @@ pub(crate) struct Reach {
     fk: Fk,
     jac: Vec<f32>,
     dq: Vec<f32>,
+    /// [`Reach::within`]'s step while [`Reach::hold`] solves it: sized at its first call, so a
+    /// reach that meets no limit, and a servo step, allocate nothing for it.
+    bounded: Vec<f32>,
+    /// Whether a step of the reaches since [`Reach::clamped`] was last asked was clamped to the
+    /// joints' ranges.
+    clamped: bool,
 }
 
 impl Reach {
@@ -1151,13 +1157,22 @@ impl Reach {
             fk: Fk::new(robot.links.len()),
             jac: vec![0.0; 6 * n],
             dq: vec![0.0; n],
+            bounded: vec![],
+            clamped: false,
         }
     }
 
     /// Steps `q` toward hand `hand`'s `target` until it is within `o`'s tolerances or
     /// `o.iterations` steps have run, as `ik_step` does without its collision push, moving only
-    /// the joints `moving` marks where it is given. Returns whether it got there.
+    /// the joints `moving` marks where it is given. Each step is clamped to the joints' ranges;
+    /// `within`, a step that would take a joint past its range is solved within them instead
+    /// ([`Reach::within`]): that joint stops at its limit and the others make up what they can of
+    /// the hand's motion. Returns whether it got there.
     #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a solve's inputs, the joints it moves and how it keeps their ranges"
+    )]
     pub(crate) fn reach(
         &mut self,
         robot: &Robot,
@@ -1166,6 +1181,7 @@ impl Reach {
         q: &mut [f32],
         o: &IkOptions,
         moving: Option<&[bool]>,
+        within: bool,
     ) -> bool {
         let mut a = [0.0f32; 36];
         for step in 0..=o.iterations {
@@ -1182,14 +1198,24 @@ impl Reach {
             self.dq.fill(0.0);
             add_jt(&self.jac, &chol6_solve(&a, e), &mut self.dq);
             let largest = self.dq.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-            let scale = if largest > o.max_step {
+            let mut scale = if largest > o.max_step {
                 o.max_step / largest
             } else {
                 1.0
             };
+            let past = |(j, (&qj, &d)): (usize, (&f32, &f32))| {
+                let (lo, hi) = robot.bounds(j);
+                let next = qj + d * scale;
+                next < lo || next > hi
+            };
+            if within && q.iter().zip(&self.dq).enumerate().any(past) {
+                scale = self.within(robot, hand, q, e, o, scale);
+            }
             for (j, qj) in q.iter_mut().enumerate() {
                 let (lo, hi) = robot.bounds(j);
-                *qj = (*qj + self.dq[j] * scale).clamp(lo, hi);
+                let next = *qj + self.dq[j] * scale;
+                *qj = next.clamp(lo, hi);
+                self.clamped |= *qj != next;
             }
         }
         false
@@ -1247,7 +1273,9 @@ impl Reach {
             held |= !at.is_nan();
         }
         if held {
-            self.hold(robot, hand, twist, damping, &mut bound, out);
+            self.hold(
+                robot, hand, twist, damping, /* ease */ true, &mut bound, out,
+            );
         }
     }
 
@@ -2445,20 +2473,32 @@ impl Reach {
         &self.dq
     }
 
-    /// [`Reach::velocity`]'s least squares within the joints' bounds, by an active set: the joints
-    /// `self.dq` holds a velocity for are held at it (the others' entries are not numbers), and
-    /// the free ones solved for what those leave of `twist`, their weakest direction damped
-    /// further where it must be ([`Reach::ease`], on that solve). Each round then holds the free
+    /// Whether a step of the reaches since this was last asked was clamped to the joints' ranges,
+    /// changing a joint's value.
+    pub(crate) fn clamped(&mut self) -> bool {
+        std::mem::take(&mut self.clamped)
+    }
+
+    /// The least squares of [`Reach::velocity`] and [`Reach::within`] within the joints' bounds,
+    /// by an active set: the joints `self.dq` holds a value for are held at it (the others'
+    /// entries are not numbers), and the free ones solved for what those leave of `twist`, with
+    /// `ease` their weakest direction damped further where it must be ([`Reach::ease`], on that
+    /// solve: a notion of velocities, not of a tool path's steps). Each round then holds the free
     /// joints the solve asks past their bounds, or, where it asks none, frees the held joint it
     /// would ask furthest back inside its bounds, until neither is left: in `out` the free
     /// joints' least-squares velocities beside the held, and for each held joint what was asked
     /// of it when it was held. Twice as many rounds as joints bound it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a solve's inputs, how it damps, its joints' bounds and where it writes"
+    )]
     fn hold(
         &mut self,
         robot: &Robot,
         hand: usize,
         twist: [f32; 6],
         damping: f32,
+        ease: bool,
         bound: &mut impl FnMut(usize, f32) -> Option<f32>,
         out: &mut [f32],
     ) {
@@ -2471,7 +2511,7 @@ impl Reach {
             for j in (0..n).filter(|&j| self.dq[j].is_nan()) {
                 out[j] = asked(&self.jac, j, &y);
             }
-            if let Some(extra) = self.ease(robot, hand, &factor, &rest, damping, &y, out) {
+            if ease && let Some(extra) = self.ease(robot, hand, &factor, &rest, damping, &y, out) {
                 y = among_free(&self.jac, &self.dq, twist, damping, Some(&extra)).2;
             }
             let mut more = false;
@@ -2512,6 +2552,57 @@ impl Reach {
             {
                 self.dq[j] = at;
             }
+        }
+    }
+
+    /// [`Reach::reach`]'s step `self.dq` for hand `hand`, toward the pose error `e`, solved again
+    /// within the joints' ranges at `q`, for a step `scale` would take past one: [`Reach::hold`]'s
+    /// active set, without the servo's further damping, each joint's step bounded by its range
+    /// less where it is, over `scale`, so that the step scaled lands a joint at its limit and the
+    /// others solve for what it leaves. The step's scale, returned: `scale`, or less where the
+    /// free joints now ask more than `o.max_step` allows, which leaves the held joints short of
+    /// their limits.
+    fn within(
+        &mut self,
+        robot: &Robot,
+        hand: usize,
+        q: &[f32],
+        e: [f32; 6],
+        o: &IkOptions,
+        scale: f32,
+    ) -> f32 {
+        let mut bound = |j: usize, asked: f32| {
+            let (lo, hi) = robot.bounds(j);
+            let next = q[j] + asked * scale;
+            if next > hi {
+                Some((hi - q[j]) / scale)
+            } else if next < lo {
+                Some((lo - q[j]) / scale)
+            } else {
+                None
+            }
+        };
+        // The step solved in `step` while `self.dq` holds what each joint is held at.
+        let mut step = std::mem::take(&mut self.bounded);
+        step.clear();
+        step.extend_from_slice(&self.dq);
+        for j in 0..step.len() {
+            self.dq[j] = bound(j, step[j]).unwrap_or(f32::NAN);
+        }
+        self.hold(
+            robot, hand, e, o.damping, /* ease */ false, &mut bound, &mut step,
+        );
+        for (d, &solved) in self.dq.iter_mut().zip(&step) {
+            if d.is_nan() {
+                *d = solved;
+            }
+        }
+        self.bounded = step;
+        let largest = self.dq.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        if largest * scale > o.max_step {
+            o.max_step / largest
+        } else {
+            scale
         }
     }
 }

@@ -9,8 +9,8 @@ use std::f32::consts::{FRAC_PI_2, PI};
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionModel, CollisionWeights, Contact, Device, Error, HandSpeed, Obstacle, Pose, Robot,
-    RobotOptions, Screw, ToolPath, ToolPathOptions, ToolPathResult, ToolPathStop, Touch,
+    CollisionModel, CollisionWeights, Contact, Device, Error, HandSpeed, Held, Obstacle, Pose,
+    Robot, RobotOptions, Screw, ToolPath, ToolPathOptions, ToolPathResult, ToolPathStop, Touch,
     Trajectory, World,
 };
 use glam::{Quat, Vec3};
@@ -376,6 +376,68 @@ fn paths_that_do_not_move_the_hand_are_covered() {
 }
 
 #[test]
+fn a_start_that_collides_stops_a_path_that_does_not_move_the_hand() {
+    // The hand in an obstacle, or a ball it holds 20 cm past it in one the bare hand clears; a
+    // path that does not move the hand, which has no step whose check would see the start.
+    let robot = common::panda().unwrap();
+    let hand = robot.ee_pose(robot.default_q(), 0);
+    let out = Pose::new(Vec3::new(0.0, 0.0, 0.2), Quat::IDENTITY);
+    let ball = Held {
+        hand: 0,
+        object: Obstacle::sphere(Vec3::ZERO, 0.03),
+        grasp: out.inverse(),
+        also: vec![],
+        touch_links: vec![],
+        locked: Default::default(),
+        spheres: Default::default(),
+        carries: vec![],
+        payload: None,
+    };
+    let scenes = [
+        (None, Obstacle::sphere(hand.position, 0.05)),
+        (
+            Some(ball),
+            Obstacle::sphere(hand.mul_pose(out).position, 0.02),
+        ),
+    ];
+    for device in common::devices(&robot) {
+        let name = device.name();
+        for (holding, obstacle) in &scenes {
+            let path = ToolPath {
+                holding: holding.clone(),
+                ..path(&robot, vec![hand])
+            };
+            let world = World::new(vec![obstacle.clone()]);
+            let result = follow(&device, world.clone(), std::slice::from_ref(&path));
+            let what = format!("{name}, holding {}", holding.is_some());
+            assert_eq!(result.fraction[0], 0.0, "{what}");
+            assert!(
+                matches!(result.stopped[0], Some(ToolPathStop::Collision { .. })),
+                "{what}: {:?}",
+                result.stopped[0]
+            );
+            assert!(
+                !result.contacts[0].is_empty(),
+                "{what}: names what it touches"
+            );
+            assert!(result.paths[0].is_empty(), "{what}: no motion");
+            // Only the ball collides where it is held.
+            let bare = ToolPath {
+                holding: None,
+                ..path
+            };
+            let clear = if holding.is_some() {
+                world
+            } else {
+                World::default()
+            };
+            let free = follow(&device, clear, &[bare]);
+            assert_eq!((free.fraction[0], free.stopped[0]), (1.0, None), "{what}");
+        }
+    }
+}
+
+#[test]
 fn motions_keep_the_joint_limits() {
     // Starts near the joints' limits and moves in every direction: joints run into their limits
     // and stay there while the others carry on.
@@ -419,6 +481,53 @@ fn motions_keep_the_joint_limits() {
 }
 
 #[test]
+fn a_joint_at_its_limit_holds_there_while_the_others_carry_the_hand_on() {
+    // 20 cm back and down from a start leaning back on the shoulder (joint 1): the line takes it
+    // to its lower limit, past which the other joints keep the hand on the line.
+    let robot = common::panda().unwrap();
+    let n = robot.dof();
+    let start = vec![
+        -0.042_613_793,
+        -1.487_046_8,
+        0.234_709_05,
+        -2.547_146,
+        -0.911_143_36,
+        1.906_407_4,
+        0.970_041_8,
+    ];
+    let hand = robot.ee_pose(&start, 0);
+    let end = Pose::new(
+        hand.position + 0.2 * Vec3::new(-0.9306, -0.2827, -0.2324).normalize(),
+        hand.rotation,
+    );
+    let o = ToolPathOptions::default();
+    for device in common::devices(&robot) {
+        let name = device.name();
+        let line = ToolPath {
+            start: start.clone(),
+            ..path(&robot, vec![end])
+        };
+        let result = follow(&device, World::default(), &[line]);
+        assert_eq!(result.fraction[0], 1.0, "{name}: {:?}", result.stopped[0]);
+        let control = &result.paths[0];
+        let shoulder = control.chunks(n).map(|q| q[1]);
+        let lowest = shoulder.fold(f32::INFINITY, f32::min);
+        assert!(
+            lowest - robot.lower()[1] < 1e-4,
+            "{name}: the shoulder gets to {lowest}, not to its limit"
+        );
+        Trajectory::try_new(&robot, control, 1.0)
+            .unwrap()
+            .check(&robot)
+            .unwrap();
+        for pose in hand_poses(&robot, control) {
+            let off = off_segment(pose.position, hand.position, end.position);
+            assert!(off <= o.precision + 1e-4, "{name}: {off} m off the line");
+        }
+    }
+}
+
+#[test]
 fn turning_while_moving_a_little_keeps_the_precision_without_stopping() {
     // Pours: up to a radian of turn about any axis while the hand moves half a millimetre to six,
     // from configurations around the default.
@@ -454,20 +563,29 @@ fn turning_while_moving_a_little_keeps_the_precision_without_stopping() {
         .filter(|&i| result.fraction[i] == 1.0)
         .collect();
     assert!(covered.len() > 100, "only {} pours covered", covered.len());
-    // Each motion rests at its two ends; a stop on the way rests a third time.
-    let mut stops = 0;
+    // Each motion rests at its two ends; a stop on the way rests a third time. A joint that
+    // arrives at its limit and stays makes the spline rest there by design, whatever the steps
+    // that took it there, so every pour that touches a limit is left out.
+    let at_limit = |q: &[f32]| {
+        (0..n).any(|j| q[j] - robot.lower()[j] < 1e-4 || robot.upper()[j] - q[j] < 1e-4)
+    };
+    let (mut stops, mut free) = (0, 0);
     for &i in &covered {
         let control: Vec<&[f32]> = result.paths[i].chunks(n).collect();
+        if control.iter().any(|q| at_limit(q)) {
+            continue;
+        }
+        free += 1;
         let rests = control
             .windows(3)
             .filter(|w| w[0] == w[1] && w[1] == w[2])
             .count();
         stops += rests - 2;
     }
+    assert!(free > 100, "only {free} pours keep off the limits");
     assert!(
-        stops <= covered.len() / 50,
-        "{stops} stops on the way in {} pours",
-        covered.len()
+        stops <= free / 50,
+        "{stops} stops on the way in {free} pours"
     );
     for &i in covered.iter().take(20) {
         let (from, to) = (robot.ee_pose(&paths[i].start, 0), paths[i].waypoints[0]);

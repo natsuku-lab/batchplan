@@ -171,6 +171,19 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   Radeon 8060S and up to 5% less on an M4 Pro. One hand's least squares is ordinary WGSL in
   place of code generated per robot, at the same speed.
 
+- **Breaking:** where `follow`'s clamped steps stop at a pose with a joint at its limit, it
+  retries that pose from the configuration before, holding each joint a step would carry past its
+  limit there and solving the other joints for what it leaves of the hand's motion. A redundant
+  arm (the Panda) now carries on along paths that stopped there (`Unreachable`): on the turn
+  example's knob, 805 of its 972 grips get through rather than 779, and a box `datagen` set down
+  turned half way round because its wrist ran out of range is set down as asked. Every call that
+  follows a tool path inherits it (`pick` and `place`'s moves in and away, `turn`, `pull`,
+  handovers, two-handed carries, `datagen`). Every path the clamped steps complete is the same to
+  the bit. A pose the clamped steps fail at with a step clamped is reached for again, whether the
+  retry gets there or not, and a path that has taken the retry solves within the ranges from then
+  on: on the Ryzen the turn example's cap takes 30 to 45% longer, its 64 knobs 12 to 13%
+  ([benchmarks](docs/benchmarks.md#turning-things-about-a-line)).
+
 ### Fixed
 
 - A plan to a joint goal treated every joint's values a whole turn apart as one pose, a joint
@@ -215,6 +228,12 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   box is along the axes of the frame the pose is in.
 - How to warm up a place onto what another hand holds on a GPU, whose first call built three
   robots' kernels inside its planning time ([devices](docs/devices.md#make-once-warm-up-reuse)).
+- `follow` checks the start of a path that reaches no pose past it, as a path's steps are checked:
+  a path that does not move the hand, or stops before its first step, from a start that collides
+  (with the world, the robot's own links, or what `holding` holds) stops at `fraction` 0 with
+  `ToolPathStop::Collision` and the start's contacts, as `plan` fails with `StartCollides`. It
+  used to report a path that does not move the hand covered, and one stopped before its first
+  step `Unreachable`.
 
 ## [0.14.0] - 2026-11-28
 
