@@ -29,12 +29,12 @@ version = "0.16.0"
 glam = { version = "0.33", features = ["serde"] }
 # `batchplan-miru`'s requirement on batchplan names the version above; the release workflow checks
 # that the two match.
-batchplan = { path = ".", version = "0.16.0", default-features = false }
+batchplan = { path = ".", version = "0.16.0", default-features = false, features = ["plan"] }
 
 [dependencies]
 anyhow = "1"
-bytemuck = { version = "1", features = ["derive"] }
-fearless_simd = "1.1"
+bytemuck = { version = "1", features = ["derive"], optional = true }
+fearless_simd = { version = "1.1", optional = true }
 glam = { workspace = true }
 half = "2"
 mesh-loader = "0.1"
@@ -54,11 +54,15 @@ arrow-schema = { version = "60", optional = true }
 parquet = { version = "60", optional = true, default-features = false, features = ["arrow", "snap"] }
 
 [features]
-default = ["gpu"]
+default = ["gpu", "plan"]
+# Batched IK, collision-free planning, Cartesian follow, task synthesis, and dataset export.
+# Disable with `default-features = false` for onboard controllers that only need kinematics,
+# inverse dynamics (`Robot::torque`), trajectory evaluation/braking, and CPU collision checking.
+plan = ["dep:bytemuck", "dep:fearless_simd"]
 # Run batches on GPUs through wgpu. Without it, only `Device::cpu` works, for boards without one.
-gpu = ["dep:wgpu", "dep:pollster"]
+gpu = ["plan", "dep:wgpu", "dep:pollster"]
 # Export demonstrations as LeRobot v3.0 datasets (adds the Arrow/Parquet dependencies).
-lerobot = ["dep:arrow-array", "dep:arrow-schema", "dep:parquet"]
+lerobot = ["plan", "dep:arrow-array", "dep:arrow-schema", "dep:parquet"]
 # Load robots and scenes from OpenUSD (adds the pure-Rust openusd crates, which need Rust 1.96).
 usd = ["dep:openusd", "dep:openusd-schemas"]
 
@@ -110,3 +114,211 @@ libc = "0.2"
 [[example]]
 name = "usd_fk"
 required-features = ["usd"]
+
+[[example]]
+name = "bench"
+required-features = ["plan"]
+
+[[example]]
+name = "benchmark"
+required-features = ["plan"]
+
+[[example]]
+name = "compare"
+required-features = ["plan"]
+
+[[example]]
+name = "constraints"
+required-features = ["plan"]
+
+[[example]]
+name = "control_loop"
+required-features = ["plan"]
+
+[[example]]
+name = "datagen"
+required-features = ["plan"]
+
+[[example]]
+name = "depth"
+required-features = ["plan"]
+
+[[example]]
+name = "handover"
+required-features = ["plan"]
+
+[[example]]
+name = "join"
+required-features = ["plan"]
+
+[[example]]
+name = "latency"
+required-features = ["plan"]
+
+[[example]]
+name = "perception"
+required-features = ["plan"]
+
+[[example]]
+name = "servo_probe"
+required-features = ["plan"]
+
+[[example]]
+name = "servo_step"
+required-features = ["plan"]
+
+[[example]]
+name = "so101_tracking"
+required-features = ["plan"]
+
+[[example]]
+name = "sphere_budget"
+required-features = ["plan"]
+
+[[example]]
+name = "surface_grasps"
+required-features = ["plan"]
+
+[[example]]
+name = "surface_rests"
+required-features = ["plan"]
+
+[[example]]
+name = "tasks"
+required-features = ["plan"]
+
+[[example]]
+name = "timing"
+required-features = ["plan"]
+
+[[example]]
+name = "tool_paths"
+required-features = ["plan"]
+
+[[example]]
+name = "turns"
+required-features = ["plan"]
+
+[[test]]
+name = "attach"
+required-features = ["plan"]
+
+[[test]]
+name = "budget"
+required-features = ["plan"]
+
+[[test]]
+name = "constraints"
+required-features = ["plan"]
+
+[[test]]
+name = "cpu"
+required-features = ["plan"]
+
+[[test]]
+name = "device"
+required-features = ["plan"]
+
+[[test]]
+name = "export"
+required-features = ["plan"]
+
+[[test]]
+name = "failures"
+required-features = ["plan"]
+
+[[test]]
+name = "goals"
+required-features = ["plan"]
+
+[[test]]
+name = "gpu"
+required-features = ["plan"]
+
+[[test]]
+name = "gpu_grids"
+required-features = ["plan"]
+
+[[test]]
+name = "handover"
+required-features = ["plan"]
+
+[[test]]
+name = "hands"
+required-features = ["plan"]
+
+[[test]]
+name = "held"
+required-features = ["plan"]
+
+[[test]]
+name = "join"
+required-features = ["plan"]
+
+[[test]]
+name = "live"
+required-features = ["plan"]
+
+[[test]]
+name = "mjcf"
+required-features = ["plan"]
+
+[[test]]
+name = "pick_place"
+required-features = ["plan"]
+
+[[test]]
+name = "rest"
+required-features = ["plan"]
+
+[[test]]
+name = "robot"
+required-features = ["plan"]
+
+[[test]]
+name = "rrt"
+required-features = ["plan"]
+
+[[test]]
+name = "sdf"
+required-features = ["plan"]
+
+[[test]]
+name = "start_limits"
+required-features = ["plan"]
+
+[[test]]
+name = "surface"
+required-features = ["plan"]
+
+[[test]]
+name = "task"
+required-features = ["plan"]
+
+[[test]]
+name = "threads"
+required-features = ["plan"]
+
+[[test]]
+name = "tool_path"
+required-features = ["plan"]
+
+[[test]]
+name = "touch"
+required-features = ["plan"]
+
+[[test]]
+name = "trajectory"
+required-features = ["plan"]
+
+[[test]]
+name = "turn"
+required-features = ["plan"]
+
+[[test]]
+name = "two_hands"
+required-features = ["plan"]
+
+[[test]]
+name = "usd"
+required-features = ["plan", "usd"]

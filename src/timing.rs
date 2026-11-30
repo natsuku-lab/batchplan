@@ -325,6 +325,7 @@ impl Trajectory {
 
     /// When this trajectory passes where `stop`, a [`Trajectory::stop`] of it, comes to rest: the
     /// time its map first reaches the stop's last path parameter.
+    #[cfg(feature = "plan")]
     pub(crate) fn time_where_stopped(&self, stop: &Self) -> f32 {
         // A stop drops the spans before the one it starts in, which shifts its path parameter.
         let dropped = (self.control_points.len() - stop.control_points.len()) / self.dof;
@@ -640,12 +641,12 @@ impl Trajectory {
             "trajectory has {} joints, the robot has {n}",
             self.dof
         );
-        let dynamics = Dynamics::new(robot, None).ok_or_else(|| {
+        let dynamics = robot.cached_dynamics.as_deref().ok_or_else(|| {
             input!("the robot was loaded without torque limits: set RobotOptions::torque")
         })?;
         let limits = robot.torque_limits();
         let mut load = vec![0.0f32; n];
-        self.torques(robot, &dynamics, |torque| {
+        self.torques(robot, dynamics, |torque| {
             for j in 0..n {
                 let limit = if torque[j] >= 0.0 {
                     limits[j][1]
@@ -666,7 +667,7 @@ impl Trajectory {
     fn torques(&self, robot: &Robot, dynamics: &Dynamics, mut each: impl FnMut(&[f32]) -> bool) {
         let n = self.dof;
         let (cp, tp, h) = (&self.control_points, &self.time_points, self.knot_interval);
-        let mut ws = dynamics.workspace(robot);
+        let mut ws = crate::dynamics::InverseWorkspace::default();
         let (mut torque, mut q) = (vec![0.0f32; n], vec![0.0f32; n]);
         if h <= 0.0 {
             let rest = vec![0.0f32; n];
@@ -699,6 +700,7 @@ impl Trajectory {
     }
 
     /// [`Self::check_from`] but for the torques: for a trajectory just timed, which keeps them.
+    #[cfg(feature = "plan")]
     pub(crate) fn check_start(&self, robot: &Robot, start: &JointState) -> Result<()> {
         self.verify(robot, Some(start), /* torque */ false)
     }
@@ -863,10 +865,10 @@ impl Trajectory {
                 }
             }
         }
-        if let Some(dynamics) = Dynamics::new(robot, None).filter(|_| torque) {
+        if let Some(dynamics) = robot.cached_dynamics.as_deref().filter(|_| torque) {
             let limits = robot.torque_limits();
             let mut over = None;
-            self.torques(robot, &dynamics, |torque| {
+            self.torques(robot, dynamics, |torque| {
                 let past = (0..n).find(|&j| {
                     let [lo, hi] = limits[j];
                     // False for NaN too.

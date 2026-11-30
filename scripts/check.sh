@@ -17,8 +17,10 @@ for crate in . demos python; do
 done
 cargo clippy --all-targets
 cargo clippy --all-targets --features lerobot,usd
+cargo clippy --all-targets --no-default-features --features plan
 cargo clippy --all-targets --no-default-features
 cargo doc --no-deps --features lerobot,usd
+cargo doc --no-deps --no-default-features
 cargo clippy -p batchplan-miru --all-targets
 cargo clippy -p batchplan-miru --all-targets --features gpu
 cargo doc --no-deps -p batchplan-miru

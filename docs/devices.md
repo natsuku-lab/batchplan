@@ -56,10 +56,18 @@ See [Benchmarks](benchmarks.md).
 
 batchplan can run inside a robot's own controller process, next to a fixed-rate control loop.
 
-- **CPU-only builds.** `default-features = false` drops the `gpu` feature and wgpu with it (CI builds that for `aarch64-unknown-linux-gnu`). `Device::gpu` then returns an error.
+- **Onboard and CPU-only builds.** `default-features = false` drops both the `gpu` and `plan`
+  features (no wgpu, no planners/IK/grasping/datagen, no `fearless_simd`), leaving
+  kinematics, inverse dynamics (`Robot::torque`, `Robot::torque_into`), trajectory evaluation and
+  braking (`Trajectory::at`, `Trajectory::stop`), and CPU collision checking (`Device::evaluate`,
+  `Device::contacts`). Add `features = ["plan"]` for a CPU-only planner build without wgpu. CI
+  builds both for `aarch64-unknown-linux-gnu`. Without `gpu`, `Device::gpu` returns an error.
 - **Threads you control.** `Device::cpu_threads(&robot, n)` starts `n` workers and runs every batch on them, but for batches too small to be worth handing over (a servo step's checks, a few clearances, a single search), which run on the calling thread, never on rayon's global pool. Some work runs on the current rayon pool instead: loading a robot that needs sphere fitting, building mesh grids, the host's share of grid building, and timing `datagen`'s episodes. Call these inside your own pool's `install` to keep them there. `Robot::attach` covers boxes and spheres directly and fits other shapes on your pool if called inside one, otherwise on the calling thread alone.
 - **Time budgets.** `PlanOptions::time_budget` returns the valid paths found within the budget ([Planning](planning.md#time-budgets-and-determinism)). Searches check it before every edge check; optimization checks it between rounds (on a GPU, between submissions of several rounds).
-- **Allocation-free sampling.** `trajectory.at(t, &mut state)` writes position, velocity and acceleration without allocating.
+- **Allocation-free control ticks.** `trajectory.at(t, &mut state)` writes position, velocity and
+  acceleration without allocating, and `robot.torque_into(&state, &mut effort)` writes inverse
+  dynamics torques using the robot's cached rigid-body tree and a reusable thread-local workspace
+  without allocating.
 - **Typed errors.** Every public function returns `batchplan::Error`, whose kind a host can act on: `Input` (shapes, indices, options, geometry), `Load` (a robot or scene file, with its path), `Gpu`, `Threads`, `Unsafe` (a trajectory that breaks a limit) and `Write`.
 
 `examples/control_loop.rs` puts these together, shaped like a ros2_control controller. A planner thread with a two-thread CPU device plans reaches under a 500 ms budget, checks each trajectory, and hands it over through a latest-value slot. A 50 Hz loop takes a new trajectory when one is ready, without waiting on a lock, and samples it with `at(t)`; otherwise it holds its pose.

@@ -82,6 +82,7 @@ pub struct Solved<'result, P> {
 /// A batch of joint-space paths with a shared control-point count, row-major `[len, points, dof]`,
 /// as trajectory optimization runs them. Each path is a uniform cubic B-spline over its control
 /// points (see [`crate::timing`]).
+#[cfg(feature = "plan")]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct JointPaths {
     /// Joints per configuration.
@@ -92,6 +93,7 @@ pub(crate) struct JointPaths {
     pub(crate) positions: Vec<f32>,
 }
 
+#[cfg(feature = "plan")]
 impl JointPaths {
     pub(crate) fn zeros(len: usize, points: usize, dof: usize) -> Self {
         Self {

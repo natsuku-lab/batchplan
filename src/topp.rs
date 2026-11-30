@@ -1045,7 +1045,14 @@ const LEBESGUE: f32 = 1.632;
 impl Torques {
     /// The torques along `cp` carrying `carried`; `None` where the robot keeps no torque limits.
     pub(crate) fn new(robot: &Robot, cp: &[f32], carried: Option<&Carried>) -> Option<Self> {
-        let dynamics = Dynamics::new(robot, carried)?;
+        let owned;
+        let dynamics = match carried {
+            None => robot.cached_dynamics.as_deref()?,
+            Some(c) => {
+                owned = Dynamics::new(robot, Some(c))?;
+                &owned
+            }
+        };
         let n = robot.dof();
         let spans = cp.len() / n - 3;
         let stages = spans * STAGES_PER_SPAN;
@@ -1247,7 +1254,7 @@ impl Torques {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "plan"))]
 mod tests {
     use std::collections::HashMap;
 

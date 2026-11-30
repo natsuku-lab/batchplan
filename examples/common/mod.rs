@@ -2,14 +2,16 @@
 #![allow(dead_code, reason = "each example and test uses part of it")]
 
 use std::collections::HashMap;
-use std::f32::consts::{FRAC_PI_2, PI};
+#[cfg(feature = "plan")]
+use std::f32::consts::FRAC_PI_2;
+use std::f32::consts::PI;
 
+#[cfg(feature = "plan")]
 use batchplan::datagen::PickPlace;
 use batchplan::rng::Rng;
-use batchplan::{
-    CollisionModel, CollisionWeights, Device, HandConstraint, IkOptions, IkProblem, Obstacle, Part,
-    PlanProblem, Pose, Robot, RobotOptions, World,
-};
+use batchplan::{CollisionModel, Device, Obstacle, Part, Pose, Robot, RobotOptions, World};
+#[cfg(feature = "plan")]
+use batchplan::{CollisionWeights, HandConstraint, IkOptions, IkProblem, PlanProblem};
 use glam::{Quat, Vec3};
 
 pub fn asset(path: &str) -> String {
@@ -108,19 +110,6 @@ pub fn two_pandas_with(ee_links: &[&str]) -> Result<Robot, batchplan::Error> {
     Robot::assemble(&parts, &options)
 }
 
-/// The IK these fixtures' starts and goals come from, fixed so they, and the numbers measured on
-/// them, do not move with `IkOptions::default()`: 32 seeds, each taking all of 60 steps of at
-/// most 0.3 rad.
-pub fn fixture_ik() -> IkOptions {
-    IkOptions {
-        seeds: 32,
-        iterations: 60,
-        screening: 0,
-        max_step: 0.3,
-        ..IkOptions::default()
-    }
-}
-
 /// A table at z = 0 (the robot base height) with 2-6 random boxes in front of the robot.
 pub fn tabletop(rng: &mut Rng) -> World {
     let mut obstacles = vec![Obstacle::cuboid(
@@ -143,6 +132,21 @@ pub fn tabletop(rng: &mut Rng) -> World {
     World::new(obstacles)
 }
 
+#[cfg(feature = "plan")]
+/// The IK these fixtures' starts and goals come from, fixed so they, and the numbers measured
+/// on them, do not move with `IkOptions::default()`: 32 seeds, each taking all of 60 steps of at
+/// most 0.3 rad.
+pub fn fixture_ik() -> IkOptions {
+    IkOptions {
+        seeds: 32,
+        iterations: 60,
+        screening: 0,
+        max_step: 0.3,
+        ..IkOptions::default()
+    }
+}
+
+#[cfg(feature = "plan")]
 /// A top-down grasp pose (gripper z axis pointing down) in free space above the table.
 pub fn grasp_target(world: &World, rng: &mut Rng) -> Pose {
     loop {
@@ -161,6 +165,7 @@ pub fn grasp_target(world: &World, rng: &mut Rng) -> Pose {
     }
 }
 
+#[cfg(feature = "plan")]
 /// A table under any robot and three posts within its reach; none of them touch the default pose.
 pub fn tabletop_for(robot: &Robot, cpu: &Device, rng: &mut Rng) -> World {
     let mut reach = 0.0f32;
@@ -216,6 +221,7 @@ pub fn tabletop_for(robot: &Robot, cpu: &Device, rng: &mut Rng) -> World {
     world
 }
 
+#[cfg(feature = "plan")]
 /// A table with its top at z = 0, two tall boxes, and a small box to move across the table: the
 /// world and the task. The small box is the world's last obstacle.
 pub fn pick_place_scene(world: u32, rng: &mut Rng) -> (World, PickPlace) {
@@ -258,6 +264,7 @@ pub fn pick_place_scene(world: u32, rng: &mut Rng) -> (World, PickPlace) {
     )
 }
 
+#[cfg(feature = "plan")]
 /// UR5e motions from the default pose (arm straight out over the table) to far goals in tabletop
 /// worlds; `above_table` keeps the shoulder within the half turn above the table.
 pub fn far_reaches(
@@ -297,6 +304,7 @@ pub fn far_reaches(
     (scene, problems)
 }
 
+#[cfg(feature = "plan")]
 /// 64 tabletop reaches from the default pose, the worlds they live in, and their IK goals.
 pub fn reaches(robot: &Robot) -> (Vec<World>, Vec<PlanProblem>) {
     let mut rng = Rng::new(41);
@@ -321,6 +329,7 @@ pub fn reaches(robot: &Robot) -> (Vec<World>, Vec<PlanProblem>) {
     (scene, problems)
 }
 
+#[cfg(feature = "plan")]
 /// `reaches` with a ball where each hand passes halfway along its straight line, so every search
 /// detours and optimization has work to do; problems whose ends the ball touches are dropped.
 pub fn blocked_reaches(robot: &Robot) -> (Vec<World>, Vec<PlanProblem>) {
@@ -356,6 +365,7 @@ pub fn blocked_reaches(robot: &Robot) -> (Vec<World>, Vec<PlanProblem>) {
 pub const ZONE_MIN: Vec3 = Vec3::new(0.30, -0.45, 0.25);
 pub const ZONE_MAX: Vec3 = Vec3::new(0.75, 0.45, 0.70);
 
+#[cfg(feature = "plan")]
 /// The upright reaches' scene: a floor under the robot, and a pillar in the zone between the
 /// start of `upright_reaches` and many of its goals.
 pub fn pillar_scene() -> World {
@@ -370,17 +380,20 @@ pub fn pillar_scene() -> World {
     World::new(vec![floor, pillar])
 }
 
+#[cfg(feature = "plan")]
 /// The Panda's gripper pointing straight down, turned `yaw` about the vertical.
 pub fn upright(yaw: f32) -> Quat {
     Quat::from_rotation_x(PI) * Quat::from_rotation_z(yaw)
 }
 
+#[cfg(feature = "plan")]
 /// Where `upright_reaches` starts the gripper: in a corner of the zone, between the pillar and the
 /// robot's right.
 pub fn zone_corner() -> Vec3 {
     ZONE_MIN + 0.12 * (ZONE_MAX - ZONE_MIN)
 }
 
+#[cfg(feature = "plan")]
 /// Reaches with the gripper upright in `pillar_scene` (world 0 of `worlds`): from the zone's corner,
 /// solved by IK nearest the robot's ready pose, to `count` places in the zone (`upright_goals`).
 /// The start, and the goals IK reached.
@@ -403,6 +416,7 @@ pub fn upright_reaches(
     Ok((start, goals))
 }
 
+#[cfg(feature = "plan")]
 /// `count` places in the zone at random turns about the vertical, the gripper upright, each solved
 /// by IK from `start` and the solution nearest it kept: the goals IK reached.
 pub fn upright_goals(
@@ -432,6 +446,7 @@ pub fn upright_goals(
         .collect())
 }
 
+#[cfg(feature = "plan")]
 /// The scene of `tray_carries`: a block 25 cm tall in front of two arms (`two_pandas`).
 pub fn tray_scene() -> World {
     World::new(vec![Obstacle::cuboid(
@@ -440,11 +455,13 @@ pub fn tray_scene() -> World {
     )])
 }
 
+#[cfg(feature = "plan")]
 /// A tray at `at` turned `yaw` about the vertical.
 pub fn tray(at: Vec3, yaw: f32) -> Pose {
     Pose::new(at, Quat::from_rotation_z(yaw))
 }
 
+#[cfg(feature = "plan")]
 /// Two arms (`two_pandas`) holding a tray at `tray`, each gripper pointing down and closing across
 /// an edge 12 cm either side of its middle, its narrow side to the other's and turned half a turn
 /// from it, so that one hand's place in the other's frame turns as well: the left hand at its
@@ -469,6 +486,7 @@ pub fn tray_grip(
     Ok(solved.nearest(0, seed).map(<[f32]>::to_vec))
 }
 
+#[cfg(feature = "plan")]
 /// Two arms carrying a tray (`tray_carries`).
 pub struct TrayCarries {
     pub start: Vec<f32>,
@@ -478,6 +496,7 @@ pub struct TrayCarries {
     pub goals: Vec<Vec<f32>>,
 }
 
+#[cfg(feature = "plan")]
 /// Two arms carrying a tray over the block of `tray_scene` (world 0 of `worlds`), from below its
 /// top to places beyond it at turns about the vertical, where no straight walk gets.
 pub fn tray_carries(
@@ -515,6 +534,7 @@ pub fn tray_carries(
     })
 }
 
+#[cfg(feature = "plan")]
 /// A tray carried level by two arms: the right hand pinned to `place` in the left hand's frame,
 /// the left within `tilt` of straight down.
 pub fn carried_level(place: Pose, tilt: f32) -> [HandConstraint; 2] {

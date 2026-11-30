@@ -8,6 +8,24 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ## [Unreleased]
 
+### Added
+
+- Zero-allocation inverse dynamics for real-time control loops: `Robot::torque_into` reuses a
+  prebuilt rigid-body dynamics tree cached on `Robot` (invalidated automatically by `attach`,
+  `detach` and `relock`) and a thread-local workspace, running a direct single-sweep Featherstone
+  RNEA pass instead of the three-sweep TOPP decomposition. `Robot::torque`, `Trajectory::torque_load`
+  and `Trajectory::check` use the same cached dynamics and single-sweep pass.
+
+### Changed
+
+- **Breaking:** Batched IK, collision-free planning, Cartesian `follow`, task synthesis (`pick`,
+  `place`, `pull`, `turn`, `handover`), resting-pose search, `Follower`/`servo` and dataset export
+  now sit behind the default `plan` Cargo feature (`default = ["gpu", "plan"]`). Onboard
+  controllers can depend on `batchplan` with `default-features = false` for kinematics,
+  `Robot::torque` / `torque_into`, trajectory evaluation/braking (`Trajectory::at` / `stop`), and
+  CPU collision checking without compiling the planning stack, `fearless_simd` or `wgpu`.
+  CPU-only planning builds use `default-features = false, features = ["plan"]`.
+
 ## [0.16.0] - 2026-11-30
 
 ### Added

@@ -353,7 +353,36 @@ struct State {
 pub(crate) struct Workspace {
     fk: Fk,
     states: Vec<State>,
-    coefficients: Vec<f32>,
+}
+
+/// One body's motion and subtree wrench in a single-sweep inverse dynamics pass
+/// ([`Dynamics::inverse`]).
+#[derive(Clone, Copy, Default)]
+struct InverseState {
+    origin: Vec3,
+    spin: Vec3,
+    turning: Vec3,
+    speeding: Vec3,
+    force: Vec3,
+    moment: Vec3,
+    slope: f32,
+    acceleration: f32,
+}
+
+/// What [`Dynamics::inverse`] reuses across calls on the same thread without allocating.
+#[derive(Default)]
+pub(crate) struct InverseWorkspace {
+    fk: Fk,
+    states: Vec<InverseState>,
+}
+
+impl InverseWorkspace {
+    fn ensure(&mut self, links: usize, bodies: usize) {
+        self.fk.ensure(links);
+        if self.states.len() < bodies {
+            self.states.resize(bodies, InverseState::default());
+        }
+    }
 }
 
 impl Dynamics {
@@ -409,7 +438,6 @@ impl Dynamics {
         Workspace {
             fk: Fk::new(robot.links.len()),
             states: vec![State::default(); self.bodies.len()],
-            coefficients: vec![0.0; 3 * self.dof],
         }
     }
 
@@ -526,22 +554,166 @@ impl Dynamics {
     }
 
     /// The torques that move the robot through `q` at velocities `velocity` and accelerations
-    /// `acceleration` against gravity, into `out`.
+    /// `acceleration` against gravity, into `out` (single-sweep Featherstone RNEA with base
+    /// acceleration `-gravity`).
     pub(crate) fn inverse(
         &self,
         robot: &Robot,
         q: &[f32],
         velocity: &[f32],
         acceleration: &[f32],
-        ws: &mut Workspace,
+        ws: &mut InverseWorkspace,
         out: &mut [f32],
     ) {
         let n = self.dof;
-        let mut coefficients = std::mem::take(&mut ws.coefficients);
-        self.coefficients(robot, q, velocity, acceleration, ws, &mut coefficients);
-        for j in 0..n {
-            out[j] = coefficients[n + j] + coefficients[2 * n + j];
+        ws.ensure(robot.links.len(), self.bodies.len());
+        robot.fk_into(q, &mut ws.fk);
+        let fk = &ws.fk;
+        let states = &mut ws.states[..self.bodies.len()];
+        let base_accel = -self.gravity;
+        // Base to tip: each body's motion (with `-gravity` folded into base acceleration) and
+        // the wrench its own inertia requires.
+        for (b, body) in self.bodies.iter().enumerate() {
+            let i = body.link;
+            let (rot, origin, axis) = (fk.rot[i], fk.pos[i], fk.axis[i]);
+            let slope = fk.rate(i, &body.curve);
+            let (d1, d2) = (velocity[body.dof], acceleration[body.dof]);
+            let rate = slope * d1;
+            let joint_accel = slope * d2 + body.curve.second(q[body.dof]) * d1 * d1;
+            let (p_origin, w, p_turning, p_speeding) = match body.parent {
+                Some(p) => {
+                    let parent = states[p];
+                    (parent.origin, parent.spin, parent.turning, parent.speeding)
+                }
+                None => (origin, Vec3::ZERO, Vec3::ZERO, base_accel),
+            };
+            let r = origin - p_origin;
+            let (spin, turning, speeding) = if body.prismatic {
+                (
+                    w,
+                    p_turning,
+                    p_speeding
+                        + p_turning.cross(r)
+                        + w.cross(w.cross(r))
+                        + 2.0 * w.cross(axis * rate)
+                        + axis * joint_accel,
+                )
+            } else {
+                (
+                    w + axis * rate,
+                    p_turning + axis * joint_accel + w.cross(axis * rate),
+                    p_speeding + p_turning.cross(r) + w.cross(w.cross(r)),
+                )
+            };
+            let m = body.inertial.mass;
+            let c = rot * body.inertial.centre_of_mass;
+            let inertia = rot * body.inertial.inertia * rot.transpose();
+            let force = m * (speeding + turning.cross(c) + spin.cross(spin.cross(c)));
+            let moment = inertia * turning + spin.cross(inertia * spin) + c.cross(force);
+            states[b] = InverseState {
+                origin,
+                spin,
+                turning,
+                speeding,
+                force,
+                moment,
+                slope,
+                acceleration: joint_accel,
+            };
         }
-        ws.coefficients = coefficients;
+        // Tip to base: project each subtree wrench onto the joint axis and add motor armature.
+        out[..n].fill(0.0);
+        for (b, body) in self.bodies.iter().enumerate().rev() {
+            let s = states[b];
+            let axis = fk.axis[body.link];
+            let mut torque = if body.prismatic {
+                axis.dot(s.force)
+            } else {
+                axis.dot(s.moment)
+            };
+            torque += body.armature * s.acceleration;
+            out[body.dof] += s.slope * torque;
+            if let Some(p) = body.parent {
+                let arm = s.origin - states[p].origin;
+                states[p].force += s.force;
+                states[p].moment += s.moment + arm.cross(s.force);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::rng::Rng;
+    use crate::robot::{CollisionModel, RobotOptions};
+
+    #[test]
+    fn inverse_matches_three_sweep_coefficients_at_nonzero_motion() {
+        let mut options = RobotOptions {
+            ee_links: vec!["ee_link".into()],
+            lock_joints: HashMap::from([
+                ("panda_finger_joint1".into(), 0.04),
+                ("panda_finger_joint2".into(), 0.04),
+            ]),
+            collision_model: Some(
+                CollisionModel::load("assets/franka/panda_collision.json").unwrap(),
+            ),
+            torque: Some(TorqueOptions::default()),
+            ..Default::default()
+        };
+        let robot = Robot::load("assets/franka/franka_panda.urdf", &options).unwrap();
+        let dynamics = robot.cached_dynamics.as_deref().expect("torque enabled");
+        let n = robot.dof();
+        let mut coeff_ws = dynamics.workspace(&robot);
+        let mut inv_ws = InverseWorkspace::default();
+        let mut coeff = vec![0.0; 3 * n];
+        let mut direct = vec![0.0; n];
+        let mut rng = Rng::new(7);
+        for _ in 0..32 {
+            let q: Vec<f32> = (0..n)
+                .map(|j| rng.range(robot.lower[j] * 0.8, robot.upper[j] * 0.8))
+                .collect();
+            let v: Vec<f32> = (0..n).map(|_| rng.range(-1.5, 1.5)).collect();
+            let a: Vec<f32> = (0..n).map(|_| rng.range(-3.0, 3.0)).collect();
+            dynamics.coefficients(&robot, &q, &v, &a, &mut coeff_ws, &mut coeff);
+            dynamics.inverse(&robot, &q, &v, &a, &mut inv_ws, &mut direct);
+            for j in 0..n {
+                let reference = coeff[n + j] + coeff[2 * n + j];
+                assert!(
+                    (direct[j] - reference).abs() < 1e-4,
+                    "joint {j}: single-sweep {} != three-sweep {reference}",
+                    direct[j]
+                );
+            }
+        }
+        // Also verify with a prismatic locked joint freed on the Panda fingers (mass + prismatic).
+        options.lock_joints.clear();
+        let with_fingers = Robot::load("assets/franka/franka_panda.urdf", &options).unwrap();
+        let dyn_f = with_fingers
+            .cached_dynamics
+            .as_deref()
+            .expect("torque enabled");
+        let nf = with_fingers.dof();
+        let mut cws = dyn_f.workspace(&with_fingers);
+        let mut cbuf = vec![0.0; 3 * nf];
+        let mut dbuf = vec![0.0; nf];
+        let q: Vec<f32> = (0..nf)
+            .map(|j| rng.range(with_fingers.lower[j] * 0.5, with_fingers.upper[j] * 0.5))
+            .collect();
+        let v: Vec<f32> = (0..nf).map(|_| rng.range(-0.5, 0.5)).collect();
+        let a: Vec<f32> = (0..nf).map(|_| rng.range(-1.0, 1.0)).collect();
+        dyn_f.coefficients(&with_fingers, &q, &v, &a, &mut cws, &mut cbuf);
+        dyn_f.inverse(&with_fingers, &q, &v, &a, &mut inv_ws, &mut dbuf);
+        for j in 0..nf {
+            let reference = cbuf[nf + j] + cbuf[2 * nf + j];
+            assert!(
+                (dbuf[j] - reference).abs() < 1e-4,
+                "prismatic+revolute joint {j}: {} != {reference}",
+                dbuf[j]
+            );
+        }
     }
 }

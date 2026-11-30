@@ -12,23 +12,28 @@ use std::fmt;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "plan")]
 use std::time::Instant;
 
 use rayon::ThreadPool;
 use rayon::prelude::*;
 
+#[cfg(feature = "plan")]
 use crate::constraint::Region;
-use crate::error::{Result, ensure_input, input};
-use crate::held::{self, Fits, Held};
-
 use crate::cpu::{CpuBackend, CpuWorlds};
+#[cfg(feature = "plan")]
 use crate::edges::Search;
+use crate::error::{Result, ensure_input, input};
 #[cfg(feature = "gpu")]
 use crate::gpu::GpuBackend;
+use crate::held::{self, Fits, Held};
+#[cfg(feature = "plan")]
 use crate::ik::{IkOptions, IkProblem};
 use crate::robot::Robot;
 use crate::sdf::{DepthImage, Layout, Occupancy, RobotMask, Weighing};
+#[cfg(feature = "plan")]
 use crate::trajopt::{self, PlanOptions};
+#[cfg(feature = "plan")]
 use crate::types::{JointPaths, Pose};
 use crate::world::World;
 
@@ -155,6 +160,10 @@ pub struct Device {
     /// The hardware it runs on, which the devices made from it share and its worlds name.
     id: u64,
     /// This device alone, among those that share its hardware.
+    #[cfg_attr(
+        not(feature = "plan"),
+        allow(dead_code, reason = "read by held caches under `plan`")
+    )]
     instance: u64,
     backend: Box<dyn Backend>,
     /// Held objects' spheres, shared with the devices made from this one.
@@ -334,34 +343,38 @@ impl Device {
     pub fn warmup(&self) -> Result<()> {
         self.backend.build_all()?;
         let robot = self.robot();
-        let n = robot.dof();
         let worlds = self.upload(&[World::default()])?;
         let q = robot.default_q();
         self.evaluate(&worlds, &[0], q, &CollisionWeights::NONE)?;
-        let target = (0..robot.hands())
-            .map(|h| Some(robot.ee_pose(q, h)))
-            .collect();
-        let problem = IkProblem {
-            targets: target,
-            ..IkProblem::new(0, Pose::IDENTITY)
-        };
-        let ik = IkOptions {
-            seeds: 1,
-            iterations: 1,
-            ..IkOptions::default()
-        };
-        crate::solve_ik(self, &worlds, &[problem], &ik)?;
-        let points = 7;
-        let mut paths = JointPaths::zeros(1, points, n);
-        for p in 0..points {
-            paths.path_mut(0)[p * n..(p + 1) * n].copy_from_slice(q);
+        #[cfg(feature = "plan")]
+        {
+            let n = robot.dof();
+            let target = (0..robot.hands())
+                .map(|h| Some(robot.ee_pose(q, h)))
+                .collect();
+            let problem = IkProblem {
+                targets: target,
+                ..IkProblem::new(0, Pose::IDENTITY)
+            };
+            let ik = IkOptions {
+                seeds: 1,
+                iterations: 1,
+                ..IkOptions::default()
+            };
+            crate::solve_ik(self, &worlds, &[problem], &ik)?;
+            let points = 7;
+            let mut paths = JointPaths::zeros(1, points, n);
+            for p in 0..points {
+                paths.path_mut(0)[p * n..(p + 1) * n].copy_from_slice(q);
+            }
+            let o = PlanOptions {
+                iterations: 1,
+                control_points: points,
+                ..PlanOptions::default()
+            };
+            self.trajopt(&worlds, &[0], &[None], &mut paths, &o, None)?;
         }
-        let o = PlanOptions {
-            iterations: 1,
-            control_points: points,
-            ..PlanOptions::default()
-        };
-        self.trajopt(&worlds, &[0], &[None], &mut paths, &o, None)
+        Ok(())
     }
 
     /// What runs the batches: the GPU adapter and its API, or the CPU's thread count.
@@ -493,6 +506,7 @@ impl Device {
 
     /// A number no other device has, those made from this one with [`Device::with_robot`]
     /// included: what is built for one device and its robot is kept by it.
+    #[cfg(feature = "plan")]
     pub(crate) fn instance(&self) -> u64 {
         self.instance
     }
@@ -532,6 +546,7 @@ impl Device {
     }
 
     /// Runs every search to its end, or to `deadline` (see `edges`).
+    #[cfg(feature = "plan")]
     pub(crate) fn search(
         &self,
         worlds: &Worlds,
@@ -545,6 +560,7 @@ impl Device {
 
     /// World and self clearance of each configuration (`[items, dof]`), without cost or gradient:
     /// what validity checks need. Exact up to zero (see [`Evaluation`]).
+    #[cfg(feature = "plan")]
     pub(crate) fn clearance(
         &self,
         worlds: &Worlds,
@@ -589,6 +605,7 @@ impl Device {
             .integrate(grid, log_odds, image, robot, weighing)
     }
 
+    #[cfg(feature = "plan")]
     pub(crate) fn ik(
         &self,
         worlds: &Worlds,
@@ -619,6 +636,7 @@ impl Device {
 
     /// Optimizes `paths` in place, each in its world, keeping its constraints (`Region::inset`) if
     /// it has any; stops early once `deadline` passes.
+    #[cfg(feature = "plan")]
     pub(crate) fn trajopt(
         &self,
         worlds: &Worlds,
@@ -714,6 +732,7 @@ impl Device {
 
 /// Whether a batch of `problems` with `each` seeds or paths apiece is no more items than the
 /// kernels' 32-bit indices count.
+#[cfg(feature = "plan")]
 pub(crate) fn fits_batch(problems: usize, each: usize) -> bool {
     let items = problems.checked_mul(each);
     items.is_some_and(|items| u32::try_from(items).is_ok())
@@ -756,8 +775,10 @@ pub(crate) trait Backend: Send + Sync {
     ) -> Result<Evaluation>;
     /// `[world, self]` clearance per configuration, computed as `evaluate` does with zero weights
     /// and margins, without the gradient.
+    #[cfg(feature = "plan")]
     fn clearance(&self, worlds: &Worlds, item_world: &[u32], q: &[f32]) -> Result<Vec<[f32; 2]>>;
     /// Runs every search to its end, or to `deadline`, each on one CPU thread (see `edges`).
+    #[cfg(feature = "plan")]
     fn search(&self, worlds: &Worlds, searches: &mut [&mut dyn Search], deadline: Option<Instant>);
     /// Runs IK in place on `q` (`[items, dof]`) toward `targets` (`[problems, hands]`, `None` for a
     /// hand held still; each problem's consecutive items, as many to every problem, share its
@@ -768,6 +789,7 @@ pub(crate) trait Backend: Send + Sync {
     /// screen (`IkOptions::screens`), items are `IkOptions::seeds` to a problem, and past the
     /// screening only `kept` of each problem's take steps (`IkOptions::standing`), collisions
     /// counting in the choice where the steps push away from them (`IkOptions::pushes`).
+    #[cfg(feature = "plan")]
     fn ik(
         &self,
         worlds: &Worlds,
@@ -779,6 +801,7 @@ pub(crate) trait Backend: Send + Sync {
     ) -> Result<Vec<[f32; 4]>>;
     /// Optimizes each path's control points in place, holding the three at each end fixed, and
     /// stops between rounds once `deadline` passes.
+    #[cfg(feature = "plan")]
     fn trajopt(
         &self,
         worlds: &Worlds,
