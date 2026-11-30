@@ -8,6 +8,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-11-30
+
 ### Added
 
 - Native simultaneous independent multi-hand `follow`: `ToolPath::also` (`HandPath`) tracks
@@ -44,9 +46,6 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 - `plan` with `start_limit_tolerance > 0` now clamps held joints in `Goal::Joints` when they match
   a raw `start` joint clamped to its limit, avoiding the `start_limit_tolerance` + `hold`
   catch-22 on joint-goal problems.
-- Restored zero-cost unguarded collision hot paths on GPU (separate lazy shader module for guarded
-  touches) and CPU/SIMD (out-of-line guarded helpers and zero duplicate `IkProblem` clones in
-  `solve_ik`).
 
 ### Changed
 
@@ -1249,7 +1248,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 Earlier releases have no notes beyond their commits.
 
-[Unreleased]: https://github.com/natsuku-lab/batchplan/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/natsuku-lab/batchplan/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/natsuku-lab/batchplan/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/natsuku-lab/batchplan/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/natsuku-lab/batchplan/compare/v0.13.2...v0.14.0
 [0.13.2]: https://github.com/natsuku-lab/batchplan/compare/v0.13.1...v0.13.2
