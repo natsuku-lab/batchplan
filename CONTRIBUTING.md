@@ -116,9 +116,11 @@ batch of changes rather than for each one.
      requires the tagged commit to be on `main` with a successful core CI push run on that exact
      commit, checks that the tag names the crates' version and that `cargo semver-checks` passes. It
      builds and tests Python wheels for Linux (x86-64 and ARM64), macOS (Intel and Apple Silicon)
-     and Windows (x86-64), and builds and tests the source distribution. Once these pass, it
-     publishes batchplan to crates.io, then `batchplan-miru` once batchplan's version is on the
-     index, and the Python package to PyPI as `batches`.
+     and Windows (x86-64), and builds and tests the source distribution. Once these pass, macOS
+     aside, it publishes batchplan to crates.io, then `batchplan-miru` once batchplan's version is
+     on the index, and the Python package to PyPI as `batches`. The macOS wheels join the PyPI
+     release when they pass: GitHub often cancels a macOS job it found no runner for, and then
+     rerunning the failed jobs adds them.
      Rust's `0.10.0-beta.1` becomes Python's `0.10.0b1`; the import remains `batchplan`.
      Both registries use trusted publishing through `.github/workflows/release.yml` in the
      `release` environment, restricted to `v*` tags. No upload token is stored in GitHub.
