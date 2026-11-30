@@ -30,9 +30,23 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 - Composing obstacle transforms and direct MuJoCo world sync: `Obstacle::transformed(pose)`
   composes `pose` on top of an obstacle's local frame (distinct from `Obstacle::placed`, which
   replaces it), `SdfGrid::from_convex_hull` builds a convex-hull distance grid, `Robot::link_names`
-  lists link names, and Python's `World.sync_from_mujoco(model, data, ...)` reads live colliding
-  MuJoCo geoms directly (including concave multi-geom fixtures, cylinders, articulated flaps and
-  cached mesh convex-hull grids).
+  lists link names, Python's `World.sync_from_mujoco(model, data, ...)` reads live colliding
+  MuJoCo geoms directly via zero-copy NumPy buffers (including concave multi-geom fixtures,
+  cylinders, articulated flaps and cached mesh convex-hull grids without converting excluded
+  meshes), and Python's `Held.from_mujoco_body(model, data, body_name, robot, hand, q, ...)`
+  builds multi-geom `Held` objects directly from live MuJoCo bodies.
+
+### Fixed
+
+- `Held::shapes_at` and `Held::holding` now preserve `Held::object`'s local pose (matching
+  `Held::parts` and `Held::carries`) instead of overwriting it with `placed()`, preventing
+  offset MuJoCo bodies from sinking into supports below their base.
+- `plan` with `start_limit_tolerance > 0` now clamps held joints in `Goal::Joints` when they match
+  a raw `start` joint clamped to its limit, avoiding the `start_limit_tolerance` + `hold`
+  catch-22 on joint-goal problems.
+- Restored zero-cost unguarded collision hot paths on GPU (separate lazy shader module for guarded
+  touches) and CPU/SIMD (out-of-line guarded helpers and zero duplicate `IkProblem` clones in
+  `solve_ik`).
 
 ### Changed
 

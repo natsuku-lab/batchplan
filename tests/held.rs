@@ -796,3 +796,97 @@ fn as_many_holds_as_fill_a_stack_at_once_are_planned_in_one_call() {
         assert_eq!(a.solution, b.solution);
     }
 }
+
+/// A held object whose primary shape sits offset in the body's frame (like a MuJoCo mug whose
+/// body origin is at its base `z = 0` and cuboid center is at `(0, 0, +0.048)`) keeps that local
+/// offset in `Held::attachment`, `contacts_holding` and planning — never sinking into a table
+/// below its base.
+#[test]
+fn held_object_preserves_local_offset_in_attachment_and_collision() {
+    let s = Scene::new();
+    let q = s.robot.default_q();
+    let ee = s.robot.ee_pose(q, 0);
+    // Body origin at `z = 0`, cuboid of half-height 0.048 centered at `(0, 0, +0.048)` (base at 0).
+    let mug_local = Obstacle::cuboid(Vec3::new(0.0, 0.0, 0.048), Vec3::new(0.035, 0.035, 0.048));
+    // Place the body origin in world so the hand grasps its top (+0.096 m along body Z = world Z).
+    let body_pose = Pose::new(ee.position - Vec3::new(0.0, 0.0, 0.096), Quat::IDENTITY);
+    let grasp = body_pose.inverse().mul_pose(ee);
+    let held = Held {
+        hand: 0,
+        object: mug_local,
+        parts: vec![],
+        grasp,
+        also: vec![],
+        touch_links: vec![],
+        locked: Default::default(),
+        spheres: Default::default(),
+        carries: vec![],
+        payload: None,
+    };
+    // 1. Attachment preserves the local offset in the hand's frame.
+    let att = held.attachment(&s.robot).unwrap();
+    let expected_center = ee.inverse().mul_pose(Pose::new(
+        body_pose.position + Vec3::new(0.0, 0.0, 0.048),
+        Quat::IDENTITY,
+    ));
+    assert!(
+        att.shapes[0]
+            .pose()
+            .position
+            .distance(expected_center.position)
+            < 1e-4,
+        "attachment wiped local offset: got {:?}, expected {:?}",
+        att.shapes[0].pose().position,
+        expected_center.position
+    );
+    // 2. Table 2 cm below the mug's base (`body_pose.position.z - 0.02`): must NOT collide.
+    //    If `Held::holding` dropped `(0, 0, +0.048)`, the mug would sink 48 mm into this table.
+    let table_free = Obstacle::cuboid(
+        Vec3::new(
+            body_pose.position.x,
+            body_pose.position.y,
+            body_pose.position.z - 0.02 - 0.02,
+        ),
+        Vec3::new(0.15, 0.15, 0.02),
+    );
+    // Table raised right through the mug's middle (`body_pose.position.z + 0.048`): MUST collide.
+    let table_hit = Obstacle::cuboid(
+        Vec3::new(
+            body_pose.position.x,
+            body_pose.position.y,
+            body_pose.position.z + 0.048,
+        ),
+        Vec3::new(0.15, 0.15, 0.02),
+    );
+    for device in common::devices(&s.robot) {
+        let worlds = device
+            .upload(&[
+                World::new(vec![table_free.clone()]),
+                World::new(vec![table_hit.clone()]),
+            ])
+            .unwrap();
+        let contacts = device
+            .contacts_holding(
+                &worlds,
+                &[0, 1],
+                &[q, q].concat(),
+                0.0,
+                &[Some(&held), Some(&held)],
+            )
+            .unwrap();
+        assert!(
+            contacts[0].is_empty(),
+            "{}: held object with local offset sank into table below base: {:?}",
+            device.name(),
+            contacts[0]
+        );
+        assert!(
+            contacts[1].iter().any(
+                |c| matches!(c, batchplan::Contact::World { link, .. } if link == "held by hand 0")
+            ),
+            "{}: held object should collide with table through its middle: {:?}",
+            device.name(),
+            contacts[1]
+        );
+    }
+}

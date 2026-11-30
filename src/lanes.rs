@@ -598,23 +598,25 @@ impl Lanes {
         let zero = F::splat(simd, 0.0);
         let far = F::splat(simd, FAR);
         let mut wmin = far;
-        for &(link, first, end, b) in &self.world_links {
-            let bc = M3::load(simd, &s.rot[link])
-                .times(Vec3::new(b[0], b[1], b[2]))
-                .add(V3::load(simd, &s.pos[link]));
-            for (j, o) in world.primitives.iter().enumerate() {
-                if world.primitive_touch.contains(j, link) {
-                    continue;
-                }
-                let shift = world.primitive_touch.guard(j, link).unwrap_or(0.0);
-                let gap = distance(o, bc) - (b[3] + shift);
-                let near = gap.simd_le(zero);
-                if near.any_true() {
-                    wmin = wmin.min(
-                        near.select(self.spheres_clearance(simd, o, first, end, s) - shift, gap),
-                    );
-                } else {
-                    wmin = wmin.min(gap);
+        if world.primitive_touch.has_guards() {
+            wmin = wmin.min(self.primitives_clearance_guarded(simd, world, s));
+        } else {
+            for &(link, first, end, b) in &self.world_links {
+                let bc = M3::load(simd, &s.rot[link])
+                    .times(Vec3::new(b[0], b[1], b[2]))
+                    .add(V3::load(simd, &s.pos[link]));
+                for (j, o) in world.primitives.iter().enumerate() {
+                    if world.primitive_touch.contains(j, link) {
+                        continue;
+                    }
+                    let gap = distance(o, bc) - b[3];
+                    let near = gap.simd_le(zero);
+                    if near.any_true() {
+                        wmin = wmin
+                            .min(near.select(self.spheres_clearance(simd, o, first, end, s), gap));
+                    } else {
+                        wmin = wmin.min(gap);
+                    }
                 }
             }
         }
@@ -718,13 +720,15 @@ impl Lanes {
             return false;
         }
         let margin = F::simd_from(simd, margin);
-        let zero = F::splat(simd, 0.0);
-        let guarded = world.primitive_touch.has_guards();
-        for &(link, first, end, b) in self.world_links.iter().rev() {
-            let bc = self.bound_center(simd, link, s);
-            let reach = margin + b[3];
-            let near = world.primitives.iter().zip(&world.bounds).enumerate();
-            if !guarded {
+        if world.primitive_touch.has_guards() {
+            if !self.primitives_keep_guarded(simd, world, margin, s) {
+                return false;
+            }
+        } else {
+            for &(link, first, end, b) in self.world_links.iter().rev() {
+                let bc = self.bound_center(simd, link, s);
+                let reach = margin + b[3];
+                let near = world.primitives.iter().zip(&world.bounds).enumerate();
                 for (j, (o, bound)) in near {
                     // The sphere around the obstacle out of reach first, which most are: a fraction
                     // of the exact test, which follows. Then whether the link may touch it.
@@ -747,50 +751,6 @@ impl Lanes {
                         if within(o, V3::load(simd, &s.centers[i]), margin + self.radius[i])
                             .any_true()
                         {
-                            return false;
-                        }
-                    }
-                }
-            } else {
-                for (j, (o, bound)) in near {
-                    if world.primitive_touch.contains(j, link) {
-                        continue;
-                    }
-                    let guard = world.primitive_touch.guard(j, link);
-                    let pair_margin = match guard {
-                        None => margin,
-                        Some(c) if c <= 0.0 => F::splat(simd, c),
-                        Some(c) => margin.max(F::splat(simd, c)),
-                    };
-                    let pair_reach = pair_margin + b[3];
-                    let r = (pair_reach + bound.radius).max(zero);
-                    if !bc
-                        .sub(V3::splat(simd, bound.center))
-                        .length_squared()
-                        .simd_lt(r * r)
-                        .any_true()
-                    {
-                        continue;
-                    }
-                    let negative = guard.is_some_and(|c| c < 0.0);
-                    let close = if negative {
-                        distance(o, bc).simd_lt(pair_reach)
-                    } else {
-                        within(o, bc, pair_reach)
-                    };
-                    if !close.any_true() {
-                        continue;
-                    }
-                    self.place(simd, link, s);
-                    for i in first..end {
-                        let c = V3::load(simd, &s.centers[i]);
-                        let sr = pair_margin + self.radius[i];
-                        let hit = if negative {
-                            distance(o, c).simd_lt(sr)
-                        } else {
-                            within(o, c, sr)
-                        };
-                        if hit.any_true() {
                             return false;
                         }
                     }
@@ -857,10 +817,153 @@ impl Lanes {
     /// `clearance`'s least world clearance from the world's distance grids. Out of line, entered
     /// at the caller's SIMD level again (`vectorize`), so that the loop over primitives every world
     /// runs carries nothing of a grid's.
+    /// `clearance` over primitives when the world carries guarded touches, out of line from
+    /// unguarded worlds (mirroring `grids_clearance`).
+    #[inline(never)]
+    fn primitives_clearance_guarded<S: Simd>(
+        &self,
+        simd: S,
+        world: &CpuWorld,
+        s: &LaneScratch,
+    ) -> F<S> {
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                let zero = F::splat(simd, 0.0);
+                let mut wmin = F::splat(simd, FAR);
+                for &(link, first, end, b) in &self.world_links {
+                    let bc = M3::load(simd, &s.rot[link])
+                        .times(Vec3::new(b[0], b[1], b[2]))
+                        .add(V3::load(simd, &s.pos[link]));
+                    for (j, o) in world.primitives.iter().enumerate() {
+                        if world.primitive_touch.contains(j, link) {
+                            continue;
+                        }
+                        let shift = world.primitive_touch.guard(j, link).unwrap_or(0.0);
+                        let gap = distance(o, bc) - (b[3] + shift);
+                        let near = gap.simd_le(zero);
+                        if near.any_true() {
+                            wmin = wmin.min(near.select(
+                                self.spheres_clearance(simd, o, first, end, s) - shift,
+                                gap,
+                            ));
+                        } else {
+                            wmin = wmin.min(gap);
+                        }
+                    }
+                }
+                wmin
+            },
+        )
+    }
+
+    /// `keeps_with` over primitives when the world carries guarded touches, out of line from
+    /// unguarded worlds (mirroring `grids_keep`).
+    #[inline(never)]
+    fn primitives_keep_guarded<S: Simd>(
+        &self,
+        simd: S,
+        world: &CpuWorld,
+        margin: F<S>,
+        s: &mut LaneScratch,
+    ) -> bool {
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                let zero = F::splat(simd, 0.0);
+                for &(link, first, end, b) in self.world_links.iter().rev() {
+                    let bc = self.bound_center(simd, link, s);
+                    let near = world.primitives.iter().zip(&world.bounds).enumerate();
+                    for (j, (o, bound)) in near {
+                        if world.primitive_touch.contains(j, link) {
+                            continue;
+                        }
+                        let guard = world.primitive_touch.guard(j, link);
+                        let pair_margin = match guard {
+                            None => margin,
+                            Some(c) if c <= 0.0 => F::splat(simd, c),
+                            Some(c) => margin.max(F::splat(simd, c)),
+                        };
+                        let pair_reach = pair_margin + b[3];
+                        let r = (pair_reach + bound.radius).max(zero);
+                        if !bc
+                            .sub(V3::splat(simd, bound.center))
+                            .length_squared()
+                            .simd_lt(r * r)
+                            .any_true()
+                        {
+                            continue;
+                        }
+                        let negative = guard.is_some_and(|c| c < 0.0);
+                        let close = if negative {
+                            distance(o, bc).simd_lt(pair_reach)
+                        } else {
+                            within(o, bc, pair_reach)
+                        };
+                        if !close.any_true() {
+                            continue;
+                        }
+                        self.place(simd, link, s);
+                        for i in first..end {
+                            let c = V3::load(simd, &s.centers[i]);
+                            let sr = pair_margin + self.radius[i];
+                            let hit = if negative {
+                                distance(o, c).simd_lt(sr)
+                            } else {
+                                within(o, c, sr)
+                            };
+                            if hit.any_true() {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                true
+            },
+        )
+    }
+
     // Inlined, clearances without grids took 0.9% to 1.3% more instructions on an M3 Max at one
     // and sixteen codegen units; on the Ryzen the same within 0.6%.
     #[inline(never)]
     fn grids_clearance<S: Simd>(&self, simd: S, world: &CpuWorld, s: &LaneScratch) -> F<S> {
+        if world.grid_touch.has_guards() {
+            return self.grids_clearance_guarded(simd, world, s);
+        }
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                let zero = F::splat(simd, 0.0);
+                let mut wmin = F::splat(simd, FAR);
+                for &(link, first, end, b) in &self.world_links {
+                    let bc = M3::load(simd, &s.rot[link])
+                        .times(Vec3::new(b[0], b[1], b[2]))
+                        .add(V3::load(simd, &s.pos[link]));
+                    for (j, g) in world.grids.iter().enumerate() {
+                        if world.grid_touch.contains(j, link) {
+                            continue;
+                        }
+                        let gap = grid_gap(&g.bounds, bc, b[3]);
+                        let near = gap.simd_le(zero);
+                        wmin = wmin.min(if near.any_true() {
+                            let mut least = F::splat(simd, FAR);
+                            for i in first..end {
+                                let p = V3::load(simd, &s.centers[i]);
+                                least = least.min(grid_values(g, p) - self.radius[i]);
+                            }
+                            near.select(least, gap)
+                        } else {
+                            gap
+                        });
+                    }
+                }
+                wmin
+            },
+        )
+    }
+
+    #[inline(never)]
+    fn grids_clearance_guarded<S: Simd>(&self, simd: S, world: &CpuWorld, s: &LaneScratch) -> F<S> {
         simd.vectorize(
             #[inline(always)]
             || {
@@ -900,6 +1003,46 @@ impl Lanes {
     // 0.4% to 0.7% more instructions on an M3 Max at one and sixteen.
     #[inline(never)]
     fn grids_keep<S: Simd>(
+        &self,
+        simd: S,
+        world: &CpuWorld,
+        margin: F<S>,
+        s: &mut LaneScratch,
+    ) -> bool {
+        if world.grid_touch.has_guards() {
+            return self.grids_keep_guarded(simd, world, margin, s);
+        }
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                for &(link, first, end, b) in self.world_links.iter().rev() {
+                    let bc = self.bound_center(simd, link, s);
+                    let reach = margin + b[3];
+                    for (j, g) in world.grids.iter().enumerate() {
+                        if world.grid_touch.contains(j, link)
+                            || !grid_reached(&g.bounds, bc, reach).any_true()
+                        {
+                            continue;
+                        }
+                        self.place(simd, link, s);
+                        for i in first..end {
+                            let p = V3::load(simd, &s.centers[i]);
+                            if grid_values(g, p)
+                                .simd_lt(margin + self.radius[i])
+                                .any_true()
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                true
+            },
+        )
+    }
+
+    #[inline(never)]
+    fn grids_keep_guarded<S: Simd>(
         &self,
         simd: S,
         world: &CpuWorld,
