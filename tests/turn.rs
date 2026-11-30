@@ -327,6 +327,7 @@ fn solutions(
         seed: Some(start.to_vec()),
         hold: vec![],
         holding: None,
+        tool_offsets: vec![],
     };
     let o = TaskOptions::default();
     let solved = batchplan::solve_ik(device, worlds, &[problem], &o.ik).unwrap();
@@ -401,6 +402,9 @@ fn a_long_turn_the_nearest_configuration_cannot_make_is_made_by_another() {
                 waypoints: waypoints.clone(),
                 hold: vec![],
                 holding: Some(held.clone()),
+                also: vec![],
+                tool_offset: None,
+                tolerance: None,
             })
             .collect();
         let followed = batchplan::follow(&device, &worlds, &paths, &along).unwrap();

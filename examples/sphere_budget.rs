@@ -158,6 +158,7 @@ fn timings(
             seed: None,
             hold: vec![],
             holding: None,
+            tool_offsets: vec![],
         })
         .collect();
     let mut solved = 0;

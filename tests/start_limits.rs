@@ -77,16 +77,12 @@ fn path(robot: &Robot, q: Vec<f32>) -> ToolPath {
     let mut goal = start(robot);
     goal[joint(robot, "slide")] = 0.3;
     ToolPath {
-        world: 0,
-        start: q,
-        hand: 0,
-        waypoints: vec![robot.ee_pose(&goal, 0)],
         hold: vec![
             joint(robot, "hinge"),
             joint(robot, "spin"),
             joint(robot, "other"),
         ],
-        holding: None,
+        ..ToolPath::new(0, q, 0, vec![robot.ee_pose(&goal, 0)])
     }
 }
 

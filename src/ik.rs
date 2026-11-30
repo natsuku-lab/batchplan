@@ -134,6 +134,10 @@ pub struct IkProblem {
     /// it ([`Held::also`]), a target for one of them places the others at their grasps, and the
     /// result's problem has their targets.
     pub holding: Option<Held>,
+    /// Optional per-hand tool frame offset in each hand's IK frame (empty, or one `Option<Pose>`
+    /// per hand): each targeted hand's pose in `targets` targets that offset frame (such as a held
+    /// object's frame, a mug's spout or a brush's tip) instead of the hand's IK frame itself.
+    pub tool_offsets: Vec<Option<Pose>>,
 }
 
 impl IkProblem {
@@ -147,6 +151,39 @@ impl IkProblem {
             seed: None,
             hold: Vec::new(),
             holding: None,
+            tool_offsets: Vec::new(),
+        }
+    }
+
+    /// Targets `held`'s object frame at `target` in world `world`, holding `held`.
+    #[must_use]
+    pub fn for_held(robot: &Robot, world: u32, held: Held, target: Pose) -> Self {
+        Self::for_held_offset(robot, world, held, Pose::IDENTITY, target)
+    }
+
+    /// Targets a feature at `in_object` (in `held`'s object frame, such as a mug's spout or a
+    /// plate's centre) at `target` in world `world`, holding `held`.
+    #[must_use]
+    pub fn for_held_offset(
+        robot: &Robot,
+        world: u32,
+        held: Held,
+        in_object: Pose,
+        target: Pose,
+    ) -> Self {
+        let mut targets = vec![None; robot.hands()];
+        let mut tool_offsets = vec![None; robot.hands()];
+        if held.hand < robot.hands() {
+            targets[held.hand] = Some(target);
+            tool_offsets[held.hand] = Some(held.offset_in_hand(in_object));
+        }
+        Self {
+            world,
+            targets,
+            seed: None,
+            hold: Vec::new(),
+            holding: Some(held),
+            tool_offsets,
         }
     }
 }
@@ -379,22 +416,60 @@ pub fn solve_ik(
     seeded(device, worlds, problems, o, Seeds::Uniform)
 }
 
-/// `problems` with a pose for every hand that holds a problem's object together with one given a
-/// pose ([`Held::also`]): where its grasp puts it. Out of line, so that `solve_ik` is the code it
-/// is without hands that hold together, which few calls have.
-#[inline(never)]
-fn hands_placed<'a>(robot: &Robot, problems: &'a [IkProblem]) -> Result<Cow<'a, [IkProblem]>> {
-    let together = |p: &IkProblem| p.holding.as_ref().is_some_and(|held| !held.also.is_empty());
-    if !problems.iter().any(together) {
-        return Ok(Cow::Borrowed(problems));
-    }
-    let mut placed = problems.to_vec();
-    for (i, p) in placed.iter_mut().enumerate() {
-        if let Some(held) = &p.holding {
-            held.place_hands(robot, &mut p.targets, &format!("IK problem {i}"))?;
+/// Converts tool-frame targets in `targets` to hand IK-frame targets using `tool_offsets`.
+pub(crate) fn apply_tool_offsets(targets: &mut [Option<Pose>], offsets: &[Option<Pose>]) {
+    for (target, offset) in targets.iter_mut().zip(offsets.iter()) {
+        if let (Some(t), Some(off)) = (target, offset) {
+            *t = t.rigid().mul_pose(off.rigid().inverse());
         }
     }
-    Ok(Cow::Owned(placed))
+}
+
+/// Prepared IK problems: the solving copy (with tool offsets applied and partners placed) and the
+/// reported copy kept in [`IkResult::problems`].
+struct PlacedProblems<'a> {
+    solving: Cow<'a, [IkProblem]>,
+    reported: Cow<'a, [IkProblem]>,
+}
+
+/// `problems` prepared for solving: each problem's `tool_offsets` folded into its `targets` (and
+/// cleared on the solving copy), and a pose placed for every hand that holds a problem's object
+/// together with one given a pose ([`Held::also`]). Out of line, so that `solve_ik` is the code it
+/// is without either, which few calls have.
+#[inline(never)]
+fn hands_placed<'a>(robot: &Robot, problems: &'a [IkProblem]) -> Result<PlacedProblems<'a>> {
+    let needs_work = |p: &IkProblem| {
+        p.tool_offsets.iter().any(Option::is_some)
+            || p.holding.as_ref().is_some_and(|held| !held.also.is_empty())
+    };
+    if !problems.iter().any(needs_work) {
+        return Ok(PlacedProblems {
+            solving: Cow::Borrowed(problems),
+            reported: Cow::Borrowed(problems),
+        });
+    }
+    let mut solving = problems.to_vec();
+    let mut reported = problems.to_vec();
+    for (i, (solve, report)) in solving.iter_mut().zip(reported.iter_mut()).enumerate() {
+        apply_tool_offsets(&mut solve.targets, &solve.tool_offsets);
+        solve.tool_offsets.clear();
+        if let Some(held) = &solve.holding {
+            held.place_hands(robot, &mut solve.targets, &format!("IK problem {i}"))?;
+            // Copy placed partner targets onto the reported problem wherever the hand has no
+            // tool_offset of its own, keeping tool-frame targets and tool_offsets intact so
+            // re-solving in `failures` stays idempotent.
+            for (h, (rt, st)) in report.targets.iter_mut().zip(&solve.targets).enumerate() {
+                let has_offset = report.tool_offsets.get(h).copied().flatten().is_some();
+                if !has_offset {
+                    *rt = *st;
+                }
+            }
+        }
+    }
+    Ok(PlacedProblems {
+        solving: Cow::Owned(solving),
+        reported: Cow::Owned(reported),
+    })
 }
 
 impl IkOptions {
@@ -467,6 +542,15 @@ fn check(robot: &Robot, worlds: &Worlds, problems: &[IkProblem], o: &IkOptions) 
         ensure_input!(
             p.targets.iter().flatten().all(Pose::is_unit),
             "IK problem {i}: targets need a finite position and a unit-quaternion rotation"
+        );
+        ensure_input!(
+            p.tool_offsets.is_empty() || p.tool_offsets.len() == hands,
+            "IK problem {i}: tool_offsets must be empty or have one entry per hand ({hands}), got {}",
+            p.tool_offsets.len()
+        );
+        ensure_input!(
+            p.tool_offsets.iter().flatten().all(Pose::is_unit),
+            "IK problem {i}: tool_offsets need a finite position and a unit-quaternion rotation"
         );
         if let Some(seed) = &p.seed {
             ensure_input!(
@@ -640,15 +724,12 @@ fn seeded(
 ) -> Result<IkResult> {
     check(device.robot(), worlds, problems, o)?;
     let placed = hands_placed(device.robot(), problems)?;
-    let problems = placed.as_ref();
-    let holds: Vec<Option<&Held>> = problems.iter().map(|p| p.holding.as_ref()).collect();
+    let solving = placed.solving.as_ref();
+    let holds: Vec<Option<&Held>> = solving.iter().map(|p| p.holding.as_ref()).collect();
     let parts = held::by_hold(device, &holds, |on, items| {
-        solved(on, worlds, &held::subset(problems, items), o, seeds)
+        solved(on, worlds, &held::subset(solving, items), o, seeds)
     })?;
-    Ok(IkResult::gather(
-        problems,
-        device.robot().dof(),
-        o.seeds,
-        parts,
-    ))
+    let mut result = IkResult::gather(solving, device.robot().dof(), o.seeds, parts);
+    result.problems = placed.reported.into_owned();
+    Ok(result)
 }

@@ -117,7 +117,9 @@ pub use task::{
     place_poses, pull, turn,
 };
 pub use timing::{HandSpeed, JointState, Near, PathTiming, Trajectory, time};
-pub use tool_path::{ToolPath, ToolPathOptions, ToolPathResult, ToolPathStop, follow};
+pub use tool_path::{
+    HandPath, PoseTolerance, ToolPath, ToolPathOptions, ToolPathResult, ToolPathStop, follow,
+};
 pub use trajopt::{Goal, PlanFailure, PlanOptions, PlanProblem, PlanResult, plan};
 pub use types::{JointTrajectory, Pose, Screw, Solved, StartMotion};
 pub use world::{Body, Bounds, Distance, Obstacle, Touch, World};

@@ -174,7 +174,8 @@ impl MeshModel {
             .zip(item_world)
             .map(|(q, &w)| {
                 let w = w as usize;
-                let [world, self_collision] = self.clearances(&placed[w], &touch[w], q);
+                let [world, self_collision] =
+                    self.clearances(&placed[w], &worlds[w].obstacles, &touch[w], q);
                 Clearance {
                     world,
                     self_collision,
@@ -185,7 +186,13 @@ impl MeshModel {
 
     /// Branch and bound: pairs in order of their bounding spheres' gap, which stops the search
     /// once it reaches the nearest distance found; then each pair's hulls, then its meshes.
-    fn clearances(&self, obstacles: &[Placed], touch: &LinkSets, q: &[f32]) -> [f32; 2] {
+    fn clearances(
+        &self,
+        obstacles: &[Placed],
+        shapes: &[Obstacle],
+        touch: &LinkSets,
+        q: &[f32],
+    ) -> [f32; 2] {
         let fk = self.robot.fk(q);
         let pose = |i: usize| Pose::from_parts(fk.pos[i], Quat::from_mat3(&fk.rot[i]));
         let bound = |i: usize, m: &LinkMesh| (fk.rot[i] * m.bound.0 + fk.pos[i], m.bound.1);
@@ -225,18 +232,33 @@ impl MeshModel {
                     .filter(move |&(o, _)| !touch.contains(o, i));
                 untouched.map(move |(o, obstacle)| {
                     let (Placed::Solid(_, _, around) | Placed::Grid(.., around)) = obstacle;
-                    (gap(bound(i, link), *around), k, o)
+                    let shift = touch.guard(o, i).unwrap_or(0.0);
+                    (gap(bound(i, link), *around) - shift, k, o)
                 })
             })
             .collect();
         let world = nearest(world_pairs, &|k, o, best| {
             let (i, link) = links[k];
+            let shift = touch.guard(o, i).unwrap_or(0.0);
             match &obstacles[o] {
                 Placed::Solid(at, shape, _) => {
-                    if apart(&pose(i), &link.hull, at, shape) >= best {
+                    let hull = apart(&pose(i), &link.hull, at, shape);
+                    if (shift >= 0.0 && (hull - shift).max(0.0) >= best)
+                        || (hull > 0.0 && hull - shift >= best)
+                    {
                         return best;
                     }
-                    apart(&pose(i), &link.mesh, at, shape)
+                    let d = apart(&pose(i), &link.mesh, at, shape);
+                    if d == 0.0 && shift < 0.0 {
+                        let nearest = link
+                            .surface
+                            .iter()
+                            .map(|&p| shapes[o].distance(fk.rot[i] * p + fk.pos[i]).value)
+                            .fold(f32::INFINITY, f32::min);
+                        (nearest - SURFACE_SPACING - shift).max(0.0)
+                    } else {
+                        (d - shift).max(0.0)
+                    }
                 }
                 Placed::Grid(grid, centre, rotation, _) => {
                     let to_grid = rotation.inverse();
@@ -251,7 +273,7 @@ impl MeshModel {
                             .0
                         })
                         .fold(f32::INFINITY, f32::min);
-                    (nearest - SURFACE_SPACING).max(0.0)
+                    (nearest - SURFACE_SPACING - shift).max(0.0)
                 }
             }
         });

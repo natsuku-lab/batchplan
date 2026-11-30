@@ -42,6 +42,9 @@ fn main() -> Result<()> {
         waypoints: vec![to],
         hold: vec![],
         holding: None,
+        also: vec![],
+        tool_offset: None,
+        tolerance: None,
     };
     let moves: Vec<ToolPath> = (0..64)
         .map(|_| path(Pose::new(hand.position + direction() * 0.1, hand.rotation)))

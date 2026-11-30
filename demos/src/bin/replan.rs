@@ -278,6 +278,7 @@ fn main() -> Result<()> {
                         hold: vec![],
                         constraints: vec![],
                         holding: None,
+                        tool_offsets: vec![],
                     })
                     .collect();
                 let options = PlanOptions {

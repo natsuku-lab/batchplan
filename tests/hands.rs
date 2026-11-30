@@ -129,6 +129,7 @@ fn ik_reaches_both_hands_targets_of(robot: &Robot) {
             seed: None,
             hold: vec![],
             holding: None,
+            tool_offsets: vec![],
         })
         .collect();
     let o = IkOptions::default();
@@ -188,6 +189,7 @@ fn the_collision_push_keeps_both_hands_at_their_targets() {
         seed: Some(q.clone()),
         hold: vec![],
         holding: None,
+        tool_offsets: vec![],
     };
     let o = IkOptions {
         seeds: 1,
@@ -245,6 +247,7 @@ fn the_collision_push_keeps_both_hands_at_their_targets() {
         seed: Some(q.clone()),
         hold: vec![],
         holding: None,
+        tool_offsets: vec![],
     };
     for d in common::devices(&robot) {
         let worlds = d.upload(&scene).unwrap();
@@ -287,6 +290,7 @@ fn ik_holds_the_joints_a_problem_names() {
                     seed: Some(seed.clone()),
                     hold: hold.clone(),
                     holding: None,
+                    tool_offsets: vec![],
                 }
             })
             .collect();
@@ -348,6 +352,7 @@ fn a_hand_without_a_target_holds_its_arm() {
             seed: Some(w[0].clone()),
             hold: vec![],
             holding: None,
+            tool_offsets: vec![],
         })
         .collect();
     for d in common::devices(&robot) {
@@ -429,6 +434,7 @@ fn over_the_wall(robot: &Robot, cpu: &Device) -> (World, Vec<PlanProblem>) {
                 hold: right.clone(),
                 constraints: vec![],
                 holding: None,
+                tool_offsets: vec![],
             }
         })
         .collect();
@@ -517,6 +523,7 @@ fn reach_demonstrations_need_a_first_hand_target() {
         seed: None,
         hold: vec![],
         holding: None,
+        tool_offsets: vec![],
     }];
     let err = datagen::demonstrations(&cpu, &worlds, &goals, &DemoOptions::default()).unwrap_err();
     assert!(

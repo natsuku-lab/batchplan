@@ -3129,6 +3129,9 @@ fn the_split_world_reaches_a_grip_and_lifts_only_attributable_material() {
             waypoints: vec![Pose::new(g.pose.position + Vec3::Z * 0.01, g.pose.rotation)],
             hold: vec![],
             holding: None,
+            also: vec![],
+            tool_offset: None,
+            tolerance: None,
         };
         let followed = batchplan::follow(
             &device,

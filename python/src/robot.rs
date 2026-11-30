@@ -885,6 +885,13 @@ impl Robot {
         self.0.joint_names().to_vec().to_py(py)
     }
 
+    /// Every link of the robot, by name, in tree order.
+    #[getter]
+    fn link_names<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let names: Vec<String> = self.0.link_names().into_iter().map(String::from).collect();
+        names.to_py(py)
+    }
+
     /// Each joint's lower position limit (radians, or meters for prismatic joints).
     #[getter]
     fn lower<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {

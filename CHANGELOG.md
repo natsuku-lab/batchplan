@@ -8,6 +8,38 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ## [Unreleased]
 
+### Added
+
+- Native simultaneous independent multi-hand `follow`: `ToolPath::also` (`HandPath`) tracks
+  multiple hands through independent synchronized waypoints in a single full-robot trajectory with
+  inter-arm self-collision checking (solving coupled shared joints as one stacked DLS system and
+  disjoint arms simultaneously). Python: `HandPath`, `ToolPath(..., also=[...])`.
+- Held-object and custom TCP-offset targeting in `plan`, `solve_ik` and `follow`:
+  `PlanProblem::tool_offsets`, `IkProblem::tool_offsets`, `ToolPath::tool_offset`,
+  `HandPath::tool_offset`, `for_held` / `for_held_offset` constructors, and `Held::object_pose`,
+  `Held::object_offset`, `Held::offset_in_hand` and `Held::hand_pose`. In `follow`, straight
+  moves, turns and tolerances are tracked directly at the offset frame.
+- Partial-DoF and per-axis pose tolerances in `follow`: `PoseTolerance` (`exact`, `position_only`,
+  `axis_aligned`, or per-axis position/rotation tolerances with optional world-frame position) on
+  `ToolPath::tolerance` and `HandPath::tolerance`, allowing unconstrained spin/roll/yaw or finite
+  slack bands without triggering `ToolPathStop::Unreachable` near wrist limits.
+- Per-pair guarded clearance / surface-sliding margins: `Touch::clearance`, `Touch::guarded` and
+  `Touch::held_guarded` across CPU scalar, CPU SIMD, GPU kernels, `contacts` and `MeshModel` —
+  negative or zero margins allow smooth sliding along a surface without RRT/trajopt repulsion
+  while still blocking deeper penetration; positive margins enforce extra standoff.
+- Composing obstacle transforms and direct MuJoCo world sync: `Obstacle::transformed(pose)`
+  composes `pose` on top of an obstacle's local frame (distinct from `Obstacle::placed`, which
+  replaces it), `SdfGrid::from_convex_hull` builds a convex-hull distance grid, `Robot::link_names`
+  lists link names, and Python's `World.sync_from_mujoco(model, data, ...)` reads live colliding
+  MuJoCo geoms directly (including concave multi-geom fixtures, cylinders, articulated flaps and
+  cached mesh convex-hull grids).
+
+### Changed
+
+- **Breaking:** `ToolPath` gained `also`, `tool_offset` and `tolerance` (plus `ToolPath::new`);
+  `PlanProblem` and `IkProblem` gained `tool_offsets`; `Touch` gained `clearance`. Struct literals
+  constructing them directly should add the new fields or use struct update syntax with `::new`.
+
 ## [0.15.0] - 2026-11-29
 
 ### Added

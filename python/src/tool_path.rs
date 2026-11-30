@@ -1,5 +1,6 @@
 //! Moving a hand along a path of poses.
 
+use batchplan::glam::Vec3;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
@@ -8,6 +9,99 @@ use crate::device::{Device, Worlds};
 use crate::error::OrRaise;
 use crate::field::{self, Field, tuple_field, value_class};
 use crate::solved::Cached;
+
+value_class! {
+    /// Per-axis pose tolerances for `ToolPath` and `HandPath`.
+    ///
+    /// An infinite component (`float("inf")`, or `>= pi` for a rotation axis) leaves that axis
+    /// unconstrained: `PoseTolerance.axis_aligned` constrains position and the tool's z axis
+    /// while letting the hand spin freely about z; `PoseTolerance.position_only` constrains
+    /// position alone.
+    PoseTolerance(batchplan::PoseTolerance) {
+        /// Allowed position error along each axis (meters: x, y, z). `inf` leaves an axis free.
+        position: Vec3,
+        /// Allowed rotation error about each axis of the target pose (radians: x, y, z).
+        /// `inf` (or `>= pi`) leaves that axis free.
+        rotation: Vec3,
+        /// Whether `position` is measured along the world's axes (`True`) or the target pose's
+        /// local axes (`False`, default).
+        world_position: bool,
+    }
+    methods {
+        /// Per-axis tolerances: `position` (meters) and `rotation` (radians), each a 3-vector.
+        #[new]
+        #[pyo3(signature = (position, rotation, *, world_position = false))]
+        fn new(
+            position: &Bound<'_, PyAny>,
+            rotation: &Bound<'_, PyAny>,
+            world_position: bool,
+        ) -> PyResult<Self> {
+            Ok(Self(batchplan::PoseTolerance {
+                position: Vec3::from_py(position)?,
+                rotation: Vec3::from_py(rotation)?,
+                world_position,
+            }))
+        }
+
+        /// Tight isotropic tolerances on all 6 DoF (meters and radians).
+        #[staticmethod]
+        fn exact(position: f32, rotation: f32) -> Self {
+            Self(batchplan::PoseTolerance::exact(position, rotation))
+        }
+
+        /// Constrains position within `position` (meters) and leaves orientation free.
+        #[staticmethod]
+        fn position_only(position: f32) -> Self {
+            Self(batchplan::PoseTolerance::position_only(position))
+        }
+
+        /// Constrains position within `position` (meters) and the tool's z axis within `tilt`
+        /// (radians), leaving spin about z completely free.
+        #[staticmethod]
+        fn axis_aligned(position: f32, tilt: f32) -> Self {
+            Self(batchplan::PoseTolerance::axis_aligned(position, tilt))
+        }
+
+        fn __eq__(&self, other: &Self) -> bool {
+            self.0 == other.0
+        }
+    }
+}
+
+value_class! {
+    /// Another hand's synchronized path in a multi-hand `ToolPath`: its waypoints run in
+    /// lockstep with the primary hand's.
+    HandPath(batchplan::HandPath) {
+        /// The hand (`RobotOptions.ee_links`).
+        hand: usize,
+        /// Poses this hand passes through after its start, in the robot's frame; must have the
+        /// same length as the primary `ToolPath.waypoints`.
+        waypoints: Vec<batchplan::Pose>,
+        /// Optional frame fixed in `hand`'s IK frame that `waypoints` target (in `hand`'s frame).
+        tool_offset: Option<batchplan::Pose>,
+        /// Optional per-axis pose tolerances for this hand.
+        tolerance: Option<batchplan::PoseTolerance>,
+    }
+    methods {
+        /// Hand `hand` through `waypoints`, targeting its IK frame with full 6-DoF precision.
+        #[new]
+        #[pyo3(signature = (hand, waypoints, **changes))]
+        fn new(
+            hand: usize,
+            waypoints: &Bound<'_, PyAny>,
+            changes: Option<&Bound<'_, PyDict>>,
+        ) -> PyResult<Self> {
+            let path = batchplan::HandPath::new(hand, Vec::from_py(waypoints)?);
+            Ok(Self(Self::changed(path, changes)?))
+        }
+
+        fn __eq__(&self, other: &Self) -> bool {
+            self.0 == other.0
+        }
+    }
+}
+
+tuple_field!(batchplan::HandPath);
 
 value_class! {
     /// How `follow` tracks a path.
@@ -47,24 +141,28 @@ value_class! {
 }
 
 value_class! {
-    /// A path for one hand to follow from a start configuration.
+    /// A path for one or more hands to follow synchronously from a start configuration.
     ToolPath(batchplan::ToolPath) {
         /// Index of its world in the uploaded batch.
         world: u32,
-        /// Where the robot starts; the path starts at the hand's pose there.
+        /// Where the robot starts; each hand's path starts at its tracked frame's pose there.
         start: Vec<f32>,
-        /// The hand that follows the path. Only the joints that move it move.
+        /// The primary hand that follows `waypoints`.
         hand: usize,
-        /// Poses the hand passes through after its start, in the robot's frame.
+        /// Poses the primary hand (or its `tool_offset` frame) passes through after its start.
         waypoints: Vec<batchplan::Pose>,
-        /// Joints that stay where `start` has them along the whole path, as an arm that holds an
-        /// object another hand reaches for (`Robot.hand_joints` lists an arm's) where the two
-        /// share joints. The hand follows the path with the joints left; where they cannot keep
-        /// it on the path, its motion stops there.
+        /// Additional hands that follow independent synchronized paths at the same time as
+        /// `hand`, waypoint by waypoint, in a single collision-checked trajectory.
+        also: Vec<batchplan::HandPath>,
+        /// Joints that stay where `start` has them along the whole path.
         hold: Vec<usize>,
         /// An object a hand holds, as a pick leaves it: checked as part of the robot, as
         /// attaching it (`Held.attachment`) would check it. `None` holds nothing.
         holding: Option<batchplan::Held>,
+        /// Optional frame fixed in `hand`'s IK frame that `waypoints` target (in `hand`'s frame).
+        tool_offset: Option<batchplan::Pose>,
+        /// Optional per-axis pose tolerances for `hand`.
+        tolerance: Option<batchplan::PoseTolerance>,
     }
     methods {
         /// Hand 0 from `start` through `waypoints` in world `world`, holding nothing.
@@ -76,14 +174,35 @@ value_class! {
             waypoints: &Bound<'_, PyAny>,
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
-            let path = batchplan::ToolPath {
+            let path = batchplan::ToolPath::new(
                 world,
-                start: Vec::from_py(start)?,
-                hand: 0,
-                waypoints: Vec::from_py(waypoints)?,
-                hold: vec![],
-                holding: None,
-            };
+                Vec::from_py(start)?,
+                0,
+                Vec::from_py(waypoints)?,
+            );
+            Ok(Self(Self::changed(path, changes)?))
+        }
+
+        /// Follows `waypoints` directly on `held`'s object frame (or a feature at `offset` in the
+        /// object's frame, such as a mug's spout or a brush's tip) in world `world`.
+        #[staticmethod]
+        #[pyo3(signature = (world, start, held, waypoints, offset = None, **changes))]
+        fn for_held(
+            world: u32,
+            start: &Bound<'_, PyAny>,
+            held: &crate::held::Held,
+            waypoints: &Bound<'_, PyAny>,
+            offset: Option<&crate::world::Pose>,
+            changes: Option<&Bound<'_, PyDict>>,
+        ) -> PyResult<Self> {
+            let in_object = offset.map(|p| p.0).unwrap_or(batchplan::Pose::IDENTITY);
+            let path = batchplan::ToolPath::for_held_offset(
+                world,
+                Vec::from_py(start)?,
+                held.0.clone(),
+                in_object,
+                Vec::from_py(waypoints)?,
+            );
             Ok(Self(Self::changed(path, changes)?))
         }
     }
@@ -253,6 +372,8 @@ pub(crate) fn follow(
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PoseTolerance>()?;
+    m.add_class::<HandPath>()?;
     m.add_class::<ToolPathOptions>()?;
     m.add_class::<ToolPath>()?;
     m.add_class::<ToolPathStop>()?;

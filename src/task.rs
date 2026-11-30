@@ -2515,6 +2515,7 @@ fn solve(
             seed: Some(c.rest.clone()),
             hold: c.still.clone(),
             holding: None,
+            tool_offsets: vec![],
         })
         .collect();
     ik::solve_ik(device, worlds, &problems, o)
@@ -2670,6 +2671,9 @@ pub(crate) fn straight(
                 (Some(giver), Leg::Away) => giver.hold_away.clone(),
             },
             holding: None,
+            also: vec![],
+            tool_offset: None,
+            tolerance: None,
         })
         .collect();
     let result = tool_path::follow(device, worlds, &paths, &o.tool_path)?;
@@ -3584,13 +3588,13 @@ fn articulated(
     }
 
     // Every try's turn: where it is whole, its motion (`made`); where not, how far it got.
-    let path_of = |c: &Candidate| ToolPath {
-        world: c.task as u32,
-        start: c.grasped.clone(),
-        hand: c.hand,
-        waypoints: ways[id(c)].clone(),
-        hold: vec![],
-        holding: None,
+    let path_of = |c: &Candidate| {
+        ToolPath::new(
+            c.task as u32,
+            c.grasped.clone(),
+            c.hand,
+            ways[id(c)].clone(),
+        )
     };
     let mut made: Vec<Vec<f32>> = vec![vec![]; tries.len()];
     let mut progress: Vec<Option<f32>> = vec![None; tries.len()];
@@ -4141,12 +4145,8 @@ fn by_two_hands(
         let paths: Vec<ToolPath> = holding
             .iter()
             .map(|(world, c)| ToolPath {
-                world: *world,
-                start: c.grasped.clone(),
-                hand: c.hand,
-                waypoints: vec![goal(c)],
-                hold: vec![],
                 holding: c.partner.as_ref().map(|partner| partner.held.clone()),
+                ..ToolPath::new(*world, c.grasped.clone(), c.hand, vec![goal(c)])
             })
             .collect();
         let mut result = tool_path::followed(device, worlds, &paths, &o.tool_path)?;
@@ -4191,12 +4191,8 @@ fn by_two_hands(
                     _ => earlier[k][earlier[k].len() - n..].to_vec(),
                 };
                 ToolPath {
-                    world: *world,
-                    start,
-                    hand,
-                    waypoints: vec![to],
                     hold,
-                    holding: None,
+                    ..ToolPath::new(*world, start, hand, vec![to])
                 }
             })
             .collect();

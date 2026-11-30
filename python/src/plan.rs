@@ -202,6 +202,10 @@ value_class! {
         /// An object a hand holds along the path, as a pick leaves it: checked as part of the
         /// robot, as attaching it (`Held.attachment`) would check it. `None` holds nothing.
         holding: Option<batchplan::Held>,
+        /// Optional per-hand tool frame offset in each hand's IK frame (empty, a single `Pose`,
+        /// or a `Pose` or `None` per hand): for a pose goal, each targeted hand's pose targets
+        /// that offset frame instead of the hand's IK frame.
+        tool_offsets: Vec<Option<batchplan::Pose>>,
     }
     methods {
         /// From `start` at rest to `goal` (a configuration or poses) in world `world`, every joint
@@ -218,6 +222,31 @@ value_class! {
                 world,
                 Vec::<f32>::from_py(start)?,
                 batchplan::Goal::from_py(goal)?,
+            );
+            Ok(Self(Self::changed(problem, changes)?))
+        }
+
+        /// Plans from `start` at rest to place `held`'s object frame (or a feature at `offset` in
+        /// the object's frame) at `goal` in world `world`, holding `held`.
+        #[staticmethod]
+        #[pyo3(signature = (robot, world, start, held, goal, offset = None, **changes))]
+        fn for_held(
+            robot: &crate::robot::Robot,
+            world: u32,
+            start: &Bound<'_, PyAny>,
+            held: &crate::held::Held,
+            goal: &Pose,
+            offset: Option<&Pose>,
+            changes: Option<&Bound<'_, PyDict>>,
+        ) -> PyResult<Self> {
+            let in_object = offset.map(|p| p.0).unwrap_or(batchplan::Pose::IDENTITY);
+            let problem = batchplan::PlanProblem::for_held_offset(
+                &robot.0,
+                world,
+                Vec::<f32>::from_py(start)?,
+                held.0.clone(),
+                in_object,
+                goal.0,
             );
             Ok(Self(Self::changed(problem, changes)?))
         }

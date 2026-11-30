@@ -12,7 +12,7 @@ A `World` is a list of obstacles, and the links allowed to touch some of them. W
 | `Capsule { center, rotation, radius, half_length }` | a capsule around its local z segment |
 | `Sdf { grid, center, rotation }` | a signed distance grid, for any other shape |
 
-`Obstacle::cuboid(center, half_extents)`, `sphere`, `cylinder` and `capsule` build the primitives axis-aligned, and `.placed(pose)` moves and turns one. `Obstacle::from(grid)` puts a grid in world coordinates, where grids built from points and depth images belong. Primitives are exact.
+`Obstacle::cuboid(center, half_extents)`, `sphere`, `cylinder` and `capsule` build the primitives axis-aligned. `.placed(pose)` replaces an obstacle's frame (centre and rotation) with `pose`, whereas `.transformed(pose)` composes `pose` on top of its existing frame (`self.placed(pose.mul_pose(self.pose()))`), keeping any local offset and rotation when moving a body's shapes. `Obstacle::from(grid)` puts a grid in world coordinates, where grids built from points and depth images belong. Primitives are exact.
 
 ## Changing a scene
 
@@ -48,6 +48,10 @@ fn main() -> Result<(), Error> {
 
 Link names are resolved when the worlds are uploaded, against the device's robot; an unknown name, or an obstacle index past the end, is an input error. A held object is a link of the robot holding it ([holding objects](robots.md#holding-objects)): a world where it may rest on a table names it with `Touch::held(obstacle, hand)` on the device that holds nothing, or by its link on the device for a robot that holds it. Links that touch the table a robot stands on in every configuration need a touch too: `world.always_touching(&robot)` finds them ([mounted robots](robots.md#collision-spheres)).
 
+**Guarded surface sliding and per-pair clearance bounds (`Touch::guarded`, `Touch::held_guarded`).** A plain `Touch::new` ignores contact between the link and obstacle altogether (`clearance: None`), which can let a hand plunge through a tabletop or fixture. `Touch::guarded(obstacle, links, clearance)` (and `Touch::held_guarded(obstacle, hand, clearance)`) sets a per-pair minimum signed distance instead:
+- `clearance <= 0.0` (e.g. `0.0` or `-0.004` m for 4 mm sphere overhang) bypasses the planner's global standoff clearance and soft repulsion so the hand or held object can slide smoothly along a tabletop, rack divider or enclosure mouth, while still colliding, repelling and reporting contacts if spheres penetrate deeper than `clearance`.
+- `clearance > 0.0` (e.g. `0.02` m) requires at least `clearance` meters of separation everywhere (IK, planning, `follow`, `evaluate`, `contacts`).
+
 ## Scenes
 
 `World::load(path, &SdfOptions)` reads the static geometry of an MJCF or OpenUSD scene as obstacles. Planes become slabs and ellipsoids their bounding boxes. Meshes become distance grids of their convex hulls where the format collides them that way: MJCF always (as MuJoCo does), USD when `physics:approximation` is `convexHull`. Other USD approximations use the exact mesh.
@@ -62,7 +66,7 @@ Link names are resolved when the worlds are uploaded, against the device's robot
 - MuJoCo moves the frame of a free body without children to its inertial frame where `<compiler alignfree="true"/>` or `<freejoint align="true"/>` says so, and its shapes, placed by the frame it reports, would be misplaced: `World::bodies` refuses such a body by name. Set the attribute false, for all bodies or on that body's `<freejoint>`.
 - In OpenUSD (feature `usd`), a body is a rigid body (`PhysicsRigidBodyAPI`) that no joint names as `physics:body0` or `physics:body1`, free or kinematic, with the colliders it owns; `World::load` reads the colliders outside rigid bodies, so the split holds there too. `Robot::load` keeps such a body as a link fixed where it is authored.
 
-`scripts/validate_bodies.py` checks all of this against MuJoCo itself, on its own scenes or yours.
+`scripts/validate_bodies.py` checks all of this against MuJoCo itself, on its own scenes or yours. In Python, `World.sync_from_mujoco(model, data, robot=robot, exclude=...)` also reads every live colliding MuJoCo geom directly from `(model, data)` at its current `geom_xpos` and `geom_xmat` (including concave multi-geom fixtures, rotated cylinders, articulated flaps/doors/drawers, and cached convex-hull distance grids for meshes).
 
 ```rust,no_run
 use batchplan::glam::{Quat, Vec3};

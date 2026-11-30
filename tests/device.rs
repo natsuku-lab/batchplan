@@ -2139,6 +2139,7 @@ fn ik_takes_a_continuous_joint_past_a_turn_on_every_device() {
         seed: Some(seed),
         hold: vec![],
         holding: None,
+        tool_offsets: vec![],
     };
     let one_seed = IkOptions {
         seeds: 1,
@@ -2187,6 +2188,7 @@ fn seeded_ik_stays_on_the_branch_it_starts_from() {
             seed: Some(here.clone()),
             hold: vec![],
             holding: None,
+            tool_offsets: vec![],
         };
         let ik = batchplan::solve_ik(&d, &worlds, &[seeded], &one_seed).unwrap();
         let q = ik
