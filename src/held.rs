@@ -24,7 +24,8 @@ use crate::world::Obstacle;
 pub struct Held {
     /// The hand holding it: with several, the one whose frame the object is fixed to.
     pub hand: usize,
-    /// Its shape in its own frame: centered at the origin, unrotated.
+    /// Its shape in the held object's frame (centered at the origin or offset in the body's frame;
+    /// its local pose is preserved when placed, like [`Held::parts`]). Must not be a distance grid.
     pub object: Obstacle,
     /// Its other shapes, where it is several, as a cap of a disk and a ring of walls: each placed
     /// in the object's frame. They are the object as `object` is: what may touch it may touch
@@ -182,14 +183,14 @@ impl Held {
 
     /// What it carries ([`Held::carries`]), in order, with the object's frame at `pose`.
     pub(crate) fn carried_at(&self, pose: Pose) -> impl Iterator<Item = Obstacle> + '_ {
-        let place = move |rider: &Obstacle| rider.placed(pose.mul_pose(rider.pose().rigid()));
+        let place = move |rider: &Obstacle| rider.transformed(pose);
         self.carries.iter().map(place)
     }
 
     /// The object and its parts ([`Held::parts`]), in order, with its frame at `pose`.
     pub(crate) fn shapes_at(&self, pose: Pose) -> impl Iterator<Item = Obstacle> + '_ {
-        let place = move |part: &Obstacle| part.placed(pose.mul_pose(part.pose().rigid()));
-        std::iter::once(self.object.placed(pose)).chain(self.parts.iter().map(place))
+        let place = move |shape: &Obstacle| shape.transformed(pose);
+        std::iter::once(&self.object).chain(&self.parts).map(place)
     }
 
     /// Every hand that holds it with its grasp, `hand` first.
@@ -396,9 +397,8 @@ impl Held {
             !matches!(self.object, Obstacle::Sdf { .. }),
             "{what}: the held object is a distance grid, which cannot be held"
         );
-        // In its own frame, as it is attached.
+        // In the object's frame, preserving any local offset.
         self.object
-            .placed(Pose::IDENTITY)
             .check()
             .map_err(|e| input!("{what}: the held object: {e}, got {:?}", self.object))?;
         for (k, part) in self.parts.iter().enumerate() {
@@ -442,7 +442,8 @@ impl Held {
         riders: &[&[[f32; 4]]],
     ) -> Result<Robot> {
         let in_hand = self.grasp.rigid().inverse();
-        let mut placed = robot::placed_spheres(spheres, in_hand);
+        let mut placed =
+            robot::placed_spheres(spheres, in_hand.mul_pose(self.object.pose().rigid()));
         let others = self.parts.iter().chain(&self.carries);
         for (rider, spheres) in others.zip(riders) {
             let at = in_hand.mul_pose(rider.pose().rigid());

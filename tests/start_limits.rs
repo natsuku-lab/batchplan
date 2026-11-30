@@ -185,6 +185,27 @@ fn corrected_batches_match_explicit_starts_and_keep_continuous_and_held_joints()
         let mut held = PlanProblem::new(0, measured.clone(), short);
         held.hold.push(hinge);
         input(batchplan::plan(&device, &worlds, &[held], &options()));
+        // A joint goal copied from a raw measured start past its limit (within tolerance) on a
+        // held joint clamps both start and held goal together, avoiding the hold+limit catch-22.
+        let mut raw_past = corrected.clone();
+        raw_past[hinge] = 1.005;
+        let mut goal_copy = raw_past.clone();
+        goal_copy[slide] = 0.4;
+        let held_copy = PlanProblem {
+            hold: vec![hinge, spin],
+            ..PlanProblem::new(0, raw_past, goal_copy)
+        };
+        let o_tol = PlanOptions {
+            start_limit_tolerance: 0.02,
+            ..PlanOptions::default()
+        };
+        let res_copy = batchplan::plan(&device, &worlds, &[held_copy], &o_tol).unwrap();
+        assert!(
+            res_copy.best(0).is_some(),
+            "held joint copied from raw start must plan"
+        );
+        assert_eq!(res_copy.problems[0].start[hinge], 1.0);
+        assert_eq!(res_copy.problems[0].goal.joints().unwrap()[hinge], 1.0);
         let mut past = corrected.clone();
         past[hinge] = 1.0f32.next_up();
         let beyond = PlanProblem::new(0, corrected.clone(), past);

@@ -368,6 +368,10 @@ fn robot_wgsl(robot: &Robot) -> String {
 }
 
 fn robot_wgsl_with(robot: &Robot, wg_frames: bool) -> String {
+    robot_wgsl_inner(robot, wg_frames, false)
+}
+
+fn robot_wgsl_inner(robot: &Robot, wg_frames: bool, guarded: bool) -> String {
     use std::fmt::Write;
     let links = &robot.links;
     let nl = links.len();
@@ -946,7 +950,12 @@ fn link_world_collision(
     var have_frame = false;
     var r = mat3x3<f32>();
     var p = vec3<f32>(0.0);
-    for (var k = 0u; k < range.y; k++) {{
+"
+        );
+        if guarded {
+            let _ = writeln!(
+                w,
+                r"    for (var k = 0u; k < range.y; k++) {{
         let o = obstacles[range.x + k];
         let touch = u32(o.r0.w);
         if (touch != 0u && word < world_data[touch]
@@ -1000,9 +1009,56 @@ fn link_world_collision(
         }}
     }}
     return res;
-}}
-"
-        );
+}}"
+            );
+        } else {
+            let _ = writeln!(
+                w,
+                r"    for (var k = 0u; k < range.y; k++) {{
+        let o = obstacles[range.x + k];
+        let touch = u32(o.r0.w);
+        if (touch != 0u && word < world_data[touch]
+            && (world_data[touch + word + 1u] & bit) != 0u) {{
+            continue;
+        }}
+        var gap = 0.0;
+        if (HAS_GRIDS && u32(o.center.w) == SDF) {{
+            gap = grid_gap(o, bc, rad);
+        }} else {{
+            gap = obstacle_distance(o, bc).w - rad;
+        }}
+        if (gap > world_gate) {{
+            res.wmin = min(res.wmin, gap);
+            continue;
+        }}
+        if (!have_frame) {{
+            r = frame_rot(tile, sl);
+            p = frame_pos(tile, sl);
+            have_frame = true;
+        }}
+        let first = links[node].first_sphere;
+        for (var s = first + lane; s < first + links[node].n_spheres; s += LANES) {{
+            let sp = spheres[s];
+            let c = r * sp.c.xyz + p;
+            let dg = obstacle_distance(o, c);
+            let d = dg.w - sp.c.w;
+            res.wmin = min(res.wmin, d);
+            let pen = margin - d;
+            if (pen > 0.0) {{
+                res.cost += w_world * pen * pen;
+                if (gradient) {{
+                    let f = -2.0 * w_world * pen * dg.xyz;
+                    res.f += f;
+                    res.m += cross(c, f);
+                    res.hit = true;
+                }}
+            }}
+        }}
+    }}
+    return res;
+}}"
+            );
+        }
     }
 
     w += r"
@@ -1098,6 +1154,7 @@ fn collision(
             subtree_has_joint: &'a [bool],
             link_slots: &'a [Option<usize>],
             frames_in_aux: bool,
+            guarded: bool,
         }
         impl WorldWalk<'_> {
             fn emit(&self, w: &mut String, node: usize, slot: usize) {
@@ -1133,7 +1190,7 @@ fn collision(
         }}
 "
                         );
-                    } else {
+                    } else if self.guarded {
                         // The link's word and bit in a touch set.
                         let (word, bit) = (node / 32, 1u32 << (node % 32));
                         let _ = write!(
@@ -1178,6 +1235,53 @@ fn collision(
                     let d = dg.w - sp.c.w - pair_clear;
                     wmin = min(wmin, d);
                     let pen = pair_margin - d;
+                    if (pen > 0.0) {{
+                        cost += w_world * pen * pen;
+                        if (gradient) {{
+                            let f = -2.0 * w_world * pen * dg.xyz;
+                            wf_{slot} += f;
+                            wm_{slot} += cross(c, f);
+                            wh_{slot} = true;
+                        }}
+                    }}
+                }}
+            }}
+        }}
+"
+                        );
+                    } else {
+                        // The link's word and bit in a touch set.
+                        let (word, bit) = (node / 32, 1u32 << (node % 32));
+                        let _ = write!(
+                            w,
+                            r"        {{
+            let bl = links[{node}u].bound;
+            let bc = rot_{node} * bl.xyz + pos_{node};
+            for (var k = 0u; k < range.y; k++) {{
+                let o = obstacles[range.x + k];
+                let touch = u32(o.r0.w);
+                if (touch != 0u && {word}u < world_data[touch]
+                    && (world_data[touch + {word}u + 1u] & {bit}u) != 0u) {{
+                    continue;
+                }}
+                var gap = 0.0;
+                if (HAS_GRIDS && u32(o.center.w) == SDF) {{
+                    gap = grid_gap(o, bc, bl.w);
+                }} else {{
+                    gap = obstacle_distance(o, bc).w - bl.w;
+                }}
+                if (gap > world_gate) {{
+                    wmin = min(wmin, gap);
+                    continue;
+                }}
+                let first = links[{node}u].first_sphere;
+                for (var s = first + lane; s < first + links[{node}u].n_spheres; s += LANES) {{
+                    let sp = spheres[s];
+                    let c = rot_{node} * sp.c.xyz + pos_{node};
+                    let dg = obstacle_distance(o, c);
+                    let d = dg.w - sp.c.w;
+                    wmin = min(wmin, d);
+                    let pen = margin - d;
                     if (pen > 0.0) {{
                         cost += w_world * pen * pen;
                         if (gradient) {{
@@ -1249,6 +1353,7 @@ fn collision(
             subtree_has_joint: &subtree_has_joint,
             link_slots: &link_slots,
             frames_in_aux,
+            guarded,
         };
         for (idx, &root) in roots.iter().enumerate() {
             if idx > 0 {
@@ -1627,11 +1732,25 @@ struct Kernels {
     /// The module and layout every pipeline is built from, for those built when first needed.
     module: wgpu::ShaderModule,
     layout: wgpu::PipelineLayout,
-    /// The kernels that check collision in worlds without distance grids.
+    /// The kernels that check collision in worlds without distance grids or guarded touches.
     plain: Checks,
-    /// Those for worlds with them (`HAS_GRIDS` in kernels.wgsl), built when the device first
-    /// uploads a world that holds one (`GpuBackend::upload_worlds`).
+    /// Those for worlds with distance grids (`HAS_GRIDS` in kernels.wgsl), built when the device
+    /// first uploads one (`GpuBackend::upload_worlds`).
     gridded: OnceLock<Checks>,
+    /// Robot-specific WGSL with guarded-touch checks and its `(dof, hands, staged)` shape, kept to
+    /// compile `guarded` lazily only if a guarded world is uploaded (zero shader change otherwise).
+    guarded_source: String,
+    shape: (usize, usize, usize),
+    /// The module and collision kernels for worlds with guarded touches (and grids), built when
+    /// the device first uploads one (`GpuBackend::upload_worlds`).
+    guarded: OnceLock<GuardedChecks>,
+}
+
+/// Separate shader module and pipelines for worlds with guarded touches, so unguarded worlds keep
+/// their shader byte-for-byte free of guard code.
+struct GuardedChecks {
+    module: wgpu::ShaderModule,
+    checks: Checks,
 }
 
 /// The kernels that check collision, for worlds with distance grids or for worlds without.
@@ -1775,8 +1894,14 @@ impl Checks {
 }
 
 impl Kernels {
-    /// The kernels that check collision in worlds with distance grids (`grids`) or without.
-    fn checks(&self, grids: bool) -> &Checks {
+    /// The kernels that check collision in worlds with guarded touches, distance grids or neither.
+    fn checks(&self, grids: bool, guards: bool) -> &Checks {
+        if guards {
+            let built = self.guarded.get();
+            return &built
+                .expect("a device builds the kernels for guarded touches when it first uploads one")
+                .checks;
+        }
         if !grids {
             return &self.plain;
         }
@@ -1813,6 +1938,25 @@ impl Kernels {
         Ok(())
     }
 
+    /// Builds the module and kernels for worlds with guarded touches (and grids) unless they are
+    /// built, with those that keep constraints where the plain ones have them.
+    fn build_guarded(&self, device: &wgpu::Device, info: &wgpu::AdapterInfo) -> Result<()> {
+        if self.guarded.get().is_some() {
+            return Ok(());
+        }
+        let module = compile_module(device, info, &self.guarded_source, self.shape)?;
+        let constrained = self.plain.constrained.get().is_some();
+        let kept =
+            constrained_entries(/* grids */ true).take(if constrained { usize::MAX } else { 0 });
+        let entries = check_entries(/* grids */ true).chain(kept);
+        let what = "the kernels for guarded touches";
+        let mut built = built_pipelines(device, info, &self.layout, &module, what, entries)?;
+        let checks = Checks::from_built(&mut built, constrained);
+        self.guarded
+            .get_or_init(|| GuardedChecks { module, checks });
+        Ok(())
+    }
+
     /// Builds the trajectory kernels that keep constraints for each kind of world whose kernels
     /// are built, side by side, unless they are built.
     fn constrain(&self, device: &wgpu::Device, info: &wgpu::AdapterInfo) -> Result<()> {
@@ -1822,17 +1966,31 @@ impl Kernels {
             .filter_map(|(checks, grids)| Some((checks?, grids)))
             .filter(|(checks, _)| checks.constrained.get().is_none())
             .collect();
-        if missing.is_empty() {
-            return Ok(());
+        if !missing.is_empty() {
+            let entries = missing
+                .iter()
+                .flat_map(|&(_, grids)| constrained_entries(grids));
+            let what = "the constrained trajectory kernels";
+            let mut built = self.build(device, info, what, entries)?;
+            for (checks, _) in missing {
+                let traj = TrajKernels::from_built(&mut built);
+                checks.constrained.get_or_init(|| traj);
+            }
         }
-        let entries = missing
-            .iter()
-            .flat_map(|&(_, grids)| constrained_entries(grids));
-        let what = "the constrained trajectory kernels";
-        let mut built = self.build(device, info, what, entries)?;
-        for (checks, _) in missing {
+        if let Some(guarded) = self.guarded.get()
+            && guarded.checks.constrained.get().is_none()
+        {
+            let what = "the constrained guarded trajectory kernels";
+            let mut built = built_pipelines(
+                device,
+                info,
+                &self.layout,
+                &guarded.module,
+                what,
+                constrained_entries(/* grids */ true),
+            )?;
             let traj = TrajKernels::from_built(&mut built);
-            checks.constrained.get_or_init(|| traj);
+            guarded.checks.constrained.get_or_init(|| traj);
         }
         Ok(())
     }
@@ -2015,6 +2173,7 @@ impl RobotBuffers {
 struct Built {
     kernels: HashMap<String, Arc<Kernels>>,
     grids: bool,
+    guards: bool,
 }
 
 /// The kernels for `robot`'s shape, built on `device` unless `built` already holds them, with the
@@ -2039,10 +2198,10 @@ fn kernels_staged(
 ) -> Result<Arc<Kernels>> {
     let room = device.limits().max_compute_workgroup_storage_size;
     let wg_frames = use_wg_frames(robot, staged, room);
+    let stages = robot.dof().div_ceil(staged);
     let robot_source = format!(
-        "{}const STAGED: u32 = {staged}u;\nconst STAGES: u32 = {}u;\n",
+        "{}const STAGED: u32 = {staged}u;\nconst STAGES: u32 = {stages}u;\n",
         robot_wgsl_with(robot, wg_frames),
-        robot.dof().div_ceil(staged)
     );
     let mut built = built
         .lock()
@@ -2050,26 +2209,30 @@ fn kernels_staged(
     if let Some(kernels) = built.kernels.get(&robot_source) {
         return Ok(kernels.clone());
     }
+    let guarded_source = format!(
+        "{}const STAGED: u32 = {staged}u;\nconst STAGES: u32 = {stages}u;\n",
+        robot_wgsl_inner(robot, wg_frames, true),
+    );
     let kernels = Arc::new(build_kernels(
         device,
         info,
         &robot_source,
+        guarded_source,
         built.grids,
+        built.guards,
         (robot.dof(), robot.hands(), staged),
     )?);
     built.kernels.insert(robot_source, kernels.clone());
     Ok(kernels)
 }
 
-/// A robot's module from its robot-specific source, and its pipelines: those for distance grids
-/// too with `grids`.
-fn build_kernels(
+/// Compiles `robot_source` with `kernels.wgsl` and `grid.wgsl` into a validated shader module.
+fn compile_module(
     device: &wgpu::Device,
     info: &wgpu::AdapterInfo,
     robot_source: &str,
-    grids: bool,
     (dof, hands, staged): (usize, usize, usize),
-) -> Result<Kernels> {
+) -> Result<wgpu::ShaderModule> {
     // Constants and shared structs are generated from their Rust definitions.
     let source = [
         "alias Vec4 = vec4<f32>;\n",
@@ -2129,6 +2292,28 @@ fn build_kernels(
     // path's samples and control points to products no larger than the path's optimizer state,
     // which `Device::trajopt` keeps within half of `u32` (`trajopt::path_state`).
     let module = unsafe { device.create_shader_module_trusted(descriptor, checks) };
+    if let Some(e) = pollster::block_on(scope.pop()) {
+        return Err(Error::Gpu(format!(
+            "{} ({:?}) cannot build the kernels: {e}",
+            info.name, info.backend
+        )));
+    }
+    Ok(module)
+}
+
+/// A robot's module from its robot-specific source, and its pipelines: those for distance grids
+/// and guarded touches too where `grids` / `guards` are set.
+fn build_kernels(
+    device: &wgpu::Device,
+    info: &wgpu::AdapterInfo,
+    robot_source: &str,
+    guarded_source: String,
+    grids: bool,
+    guards: bool,
+    shape: (usize, usize, usize),
+) -> Result<Kernels> {
+    let module = compile_module(device, info, robot_source, shape)?;
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
 
     let buffer_entry = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
         binding,
@@ -2191,6 +2376,23 @@ fn build_kernels(
     if grids {
         kept.get_or_init(|| Checks::from_built(&mut built, /* constrained */ false));
     }
+    let kept_guards = OnceLock::new();
+    if guards {
+        let gmod = compile_module(device, info, &guarded_source, shape)?;
+        let mut gbuilt = built_pipelines(
+            device,
+            info,
+            &pl_main,
+            &gmod,
+            "the kernels for guarded touches",
+            check_entries(/* grids */ true),
+        )?;
+        let gchecks = Checks::from_built(&mut gbuilt, /* constrained */ false);
+        kept_guards.get_or_init(|| GuardedChecks {
+            module: gmod,
+            checks: gchecks,
+        });
+    }
     Ok(Kernels {
         layout0,
         ik_select,
@@ -2201,6 +2403,9 @@ fn build_kernels(
         layout: pl_main,
         plain,
         gridded: kept,
+        guarded_source,
+        shape,
+        guarded: kept_guards,
     })
 }
 
@@ -2209,6 +2414,8 @@ fn build_kernels(
 struct GpuWorlds {
     /// Whether a world holds a distance grid: their calls run the pipelines built for grids.
     grids: bool,
+    /// Whether a world holds a guarded touch: their calls run the pipelines built for guards.
+    guards: bool,
     obstacles: wgpu::Buffer,
     ranges: wgpu::Buffer,
     /// Distance grids and touch sets (`GpuObstacle`).
@@ -2456,11 +2663,16 @@ impl GpuBackend {
             )));
         }
         let grids = !grid_offsets.is_empty();
+        let guards = cpu.iter().any(|w| w.touch.has_guards());
         if grids {
             self.build_for_grids()?;
         }
+        if guards {
+            self.build_for_guards()?;
+        }
         Ok(GpuWorlds {
             grids,
+            guards,
             obstacles: storage(&self.device, "obstacles", &obstacles),
             ranges: storage(&self.device, "world ranges", &ranges),
             data: storage(&self.device, "world data", &words),
@@ -2483,10 +2695,25 @@ impl GpuBackend {
         Ok(())
     }
 
-    /// The collision kernels that calls in `worlds` run: those for distance grids where one of the
-    /// worlds uploaded holds a grid, and otherwise those whose grid code folds away.
+    /// Builds the pipelines for guarded touches of every robot's kernels on the device, unless
+    /// they are built, and those of robots it builds kernels for later.
+    fn build_for_guards(&self) -> Result<()> {
+        let mut built = self
+            .built
+            .lock()
+            .expect("no thread panics while holding the kernel cache");
+        for kernels in built.kernels.values() {
+            kernels.build_guarded(&self.device, &self.info)?;
+        }
+        built.guards = true;
+        Ok(())
+    }
+
+    /// The collision kernels that calls in `worlds` run: those for guarded touches or distance
+    /// grids where one of the worlds uploaded holds them, and otherwise those whose guard and grid
+    /// code folds away.
     fn checks_in(&self, worlds: &GpuWorlds) -> &Checks {
-        self.kernels.checks(worlds.grids)
+        self.kernels.checks(worlds.grids, worlds.guards)
     }
 
     fn uniform(&self, params: &GpuParams) -> wgpu::Buffer {

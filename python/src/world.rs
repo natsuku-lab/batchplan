@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use batchplan::glam::{Mat3, Quat, Vec3};
+use numpy::{PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
@@ -588,53 +589,76 @@ struct MeshKey {
 }
 
 impl MeshKey {
-    fn new(verts: &[Vec3], o: batchplan::SdfOptions) -> Self {
-        let bits: Vec<[u32; 3]> = verts
-            .iter()
-            .map(|v| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()])
-            .collect();
+    fn hash_slice(raw: &[f32], o: batchplan::SdfOptions) -> u64 {
         let mut h = DefaultHasher::new();
-        bits.hash(&mut h);
+        (raw.len() / 3).hash(&mut h);
+        for c in raw.as_chunks::<3>().0 {
+            [c[0].to_bits(), c[1].to_bits(), c[2].to_bits()].hash(&mut h);
+        }
         o.voxel.to_bits().hash(&mut h);
         o.padding.to_bits().hash(&mut h);
+        h.finish()
+    }
+
+    fn matches_slice(&self, hash: u64, raw: &[f32], o: batchplan::SdfOptions) -> bool {
+        self.hash == hash
+            && self.voxel == o.voxel.to_bits()
+            && self.padding == o.padding.to_bits()
+            && self.verts.len() * 3 == raw.len()
+            && self.verts.iter().zip(raw.as_chunks::<3>().0).all(|(a, b)| {
+                a[0] == b[0].to_bits() && a[1] == b[1].to_bits() && a[2] == b[2].to_bits()
+            })
+    }
+
+    fn from_slice(hash: u64, raw: &[f32], o: batchplan::SdfOptions) -> Self {
+        let verts = raw
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|c| [c[0].to_bits(), c[1].to_bits(), c[2].to_bits()])
+            .collect();
         Self {
-            hash: h.finish(),
-            verts: bits,
+            hash,
+            verts,
             voxel: o.voxel.to_bits(),
             padding: o.padding.to_bits(),
         }
-    }
-
-    fn matches(&self, other: &Self) -> bool {
-        self.hash == other.hash
-            && self.voxel == other.voxel
-            && self.padding == other.padding
-            && self.verts == other.verts
     }
 }
 
 type HullCache = Mutex<VecDeque<(MeshKey, Arc<batchplan::SdfGrid>)>>;
 
-/// Bounded LRU cache of convex-hull distance grids built from MuJoCo mesh geoms.
-fn cached_hull_grid(
-    verts: &[Vec3],
+/// Bounded LRU cache of convex-hull distance grids built from MuJoCo mesh geoms. Cache hits do no
+/// heap allocation and never convert excluded meshes.
+fn cached_hull_grid_f32(
+    raw: &[f32],
     options: batchplan::SdfOptions,
 ) -> PyResult<Arc<batchplan::SdfGrid>> {
     static CACHE: OnceLock<HullCache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
-    let key = MeshKey::new(verts, options);
+    let hash = MeshKey::hash_slice(raw, options);
     {
         let mut guard = cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(pos) = guard.iter().position(|(k, _)| k.matches(&key)) {
+        if let Some(pos) = guard
+            .iter()
+            .position(|(k, _)| k.matches_slice(hash, raw, options))
+        {
             let entry = guard.remove(pos).expect("index is in range");
             let grid = entry.1.clone();
             guard.push_front(entry);
             return Ok(grid);
         }
     }
-    let grid = Arc::new(batchplan::SdfGrid::from_convex_hull(verts, &options).or_raise()?);
+    let verts: Vec<Vec3> = raw
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|c| Vec3::new(c[0], c[1], c[2]))
+        .collect();
+    let grid = Arc::new(batchplan::SdfGrid::from_convex_hull(&verts, &options).or_raise()?);
+    let key = MeshKey::from_slice(hash, raw, options);
     let mut guard = cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -660,8 +684,77 @@ fn read_mj_names(names: &[u8], adrs: &[i32]) -> Vec<String> {
         .collect()
 }
 
-fn attr_ints(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<i32>> {
-    obj.getattr(name)?.call_method0("tolist")?.extract()
+/// Extracts a 1D `int32` NumPy attribute zero-copy when C-contiguous (MuJoCo's default).
+fn attr_i32_vec(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<i32>> {
+    let attr = obj.getattr(name)?;
+    if let Ok(arr) = attr.extract::<PyReadonlyArray1<'_, i32>>()
+        && let Ok(slice) = arr.as_slice()
+    {
+        return Ok(slice.to_vec());
+    }
+    attr.call_method0("tolist")?.extract()
+}
+
+/// Extracts a 2D `float64` NumPy attribute as a flat slice (`rows * cols`) zero-copy when
+/// C-contiguous.
+fn attr_f64_flat(obj: &Bound<'_, PyAny>, name: &str, cols: usize) -> PyResult<Vec<f64>> {
+    let attr = obj.getattr(name)?;
+    if let Ok(arr) = attr.extract::<PyReadonlyArray2<'_, f64>>()
+        && let Ok(slice) = arr.as_slice()
+    {
+        return Ok(slice.to_vec());
+    }
+    let rows: Vec<Vec<f64>> = attr
+        .call_method1("reshape", ((-1i64, cols as i64),))?
+        .call_method0("tolist")?
+        .extract()?;
+    Ok(rows.into_iter().flatten().collect())
+}
+
+/// Lazy zero-copy view of `model.mesh_vert` (`float32` in MuJoCo, with `float64` fallback),
+/// loaded only when a non-excluded colliding mesh geom is encountered.
+enum MeshVerts<'py> {
+    F32(PyReadonlyArray2<'py, f32>),
+    F64(Vec<f32>),
+}
+
+impl<'py> MeshVerts<'py> {
+    fn load(model: &Bound<'py, PyAny>) -> PyResult<Self> {
+        let attr = model.getattr("mesh_vert")?;
+        if let Ok(arr) = attr.extract::<PyReadonlyArray2<'py, f32>>()
+            && arr.as_slice().is_ok()
+        {
+            return Ok(Self::F32(arr));
+        }
+        if let Ok(arr) = attr.extract::<PyReadonlyArray2<'py, f64>>()
+            && let Ok(slice) = arr.as_slice()
+        {
+            return Ok(Self::F64(slice.iter().map(|&v| v as f32).collect()));
+        }
+        let rows: Vec<[f64; 3]> = attr.call_method0("tolist")?.extract()?;
+        Ok(Self::F64(
+            rows.into_iter()
+                .flat_map(|v| [v[0] as f32, v[1] as f32, v[2] as f32])
+                .collect(),
+        ))
+    }
+
+    fn slice(&self, adr: usize, num: usize) -> &[f32] {
+        let full = match self {
+            Self::F32(arr) => arr.as_slice().expect("verified contiguous"),
+            Self::F64(v) => v.as_slice(),
+        };
+        &full[adr * 3..(adr + num) * 3]
+    }
+}
+
+fn mat3_from_row_major_f64(m: &[f64]) -> (Mat3, Quat) {
+    let rot_mat = Mat3::from_cols(
+        Vec3::new(m[0] as f32, m[3] as f32, m[6] as f32),
+        Vec3::new(m[1] as f32, m[4] as f32, m[7] as f32),
+        Vec3::new(m[2] as f32, m[5] as f32, m[8] as f32),
+    );
+    (rot_mat, Quat::from_mat3(&rot_mat).normalize())
 }
 
 fn sync_mujoco_world(
@@ -675,11 +768,11 @@ fn sync_mujoco_world(
     let ngeom: usize = model.getattr("ngeom")?.extract()?;
     let nbody: usize = model.getattr("nbody")?.extract()?;
     let names_bytes: Vec<u8> = model.getattr("names")?.extract()?;
-    let body_names = read_mj_names(&names_bytes, &attr_ints(model, "name_bodyadr")?);
-    let geom_names = read_mj_names(&names_bytes, &attr_ints(model, "name_geomadr")?);
-    let jnt_names = read_mj_names(&names_bytes, &attr_ints(model, "name_jntadr")?);
-    let body_parentid = attr_ints(model, "body_parentid")?;
-    let jnt_bodyid = attr_ints(model, "jnt_bodyid")?;
+    let body_names = read_mj_names(&names_bytes, &attr_i32_vec(model, "name_bodyadr")?);
+    let geom_names = read_mj_names(&names_bytes, &attr_i32_vec(model, "name_geomadr")?);
+    let jnt_names = read_mj_names(&names_bytes, &attr_i32_vec(model, "name_jntadr")?);
+    let body_parentid = attr_i32_vec(model, "body_parentid")?;
+    let jnt_bodyid = attr_i32_vec(model, "jnt_bodyid")?;
 
     let mut excluded_names: HashSet<String> = HashSet::new();
     if let Some(ex) = exclude {
@@ -718,27 +811,17 @@ fn sync_mujoco_world(
         }
     }
 
-    let geom_type = attr_ints(model, "geom_type")?;
-    let geom_contype = attr_ints(model, "geom_contype")?;
-    let geom_conaffinity = attr_ints(model, "geom_conaffinity")?;
-    let geom_bodyid = attr_ints(model, "geom_bodyid")?;
-    let geom_dataid = attr_ints(model, "geom_dataid")?;
-    let geom_size: Vec<[f64; 3]> = model
-        .getattr("geom_size")?
-        .call_method0("tolist")?
-        .extract()?;
-    let geom_xpos: Vec<[f64; 3]> = data
-        .getattr("geom_xpos")?
-        .call_method0("tolist")?
-        .extract()?;
-    let geom_xmat: Vec<Vec<f64>> = data
-        .getattr("geom_xmat")?
-        .call_method1("reshape", ((ngeom, 9usize),))?
-        .call_method0("tolist")?
-        .extract()?;
+    let geom_type = attr_i32_vec(model, "geom_type")?;
+    let geom_contype = attr_i32_vec(model, "geom_contype")?;
+    let geom_conaffinity = attr_i32_vec(model, "geom_conaffinity")?;
+    let geom_bodyid = attr_i32_vec(model, "geom_bodyid")?;
+    let geom_dataid = attr_i32_vec(model, "geom_dataid")?;
+    let geom_size = attr_f64_flat(model, "geom_size", 3)?;
+    let geom_xpos = attr_f64_flat(data, "geom_xpos", 3)?;
+    let geom_xmat = attr_f64_flat(data, "geom_xmat", 9)?;
 
     let sdf_opts = sdf_options.map(|o| o.0).unwrap_or_default();
-    let mut mesh_vert: Option<Vec<[f64; 3]>> = None;
+    let mut mesh_vert: Option<MeshVerts<'_>> = None;
     let mut mesh_vertadr: Option<Vec<i32>> = None;
     let mut mesh_vertnum: Option<Vec<i32>> = None;
 
@@ -756,19 +839,10 @@ fn sync_mujoco_world(
         if !gname.is_empty() && excluded_names.contains(gname) {
             continue;
         }
-        let pos = Vec3::new(
-            geom_xpos[g][0] as f32,
-            geom_xpos[g][1] as f32,
-            geom_xpos[g][2] as f32,
-        );
-        let m = &geom_xmat[g];
-        let rot_mat = Mat3::from_cols(
-            Vec3::new(m[0] as f32, m[3] as f32, m[6] as f32),
-            Vec3::new(m[1] as f32, m[4] as f32, m[7] as f32),
-            Vec3::new(m[2] as f32, m[5] as f32, m[8] as f32),
-        );
-        let rot = Quat::from_mat3(&rot_mat).normalize();
-        let sz = geom_size[g];
+        let xp = &geom_xpos[g * 3..(g + 1) * 3];
+        let pos = Vec3::new(xp[0] as f32, xp[1] as f32, xp[2] as f32);
+        let (rot_mat, rot) = mat3_from_row_major_f64(&geom_xmat[g * 9..(g + 1) * 9]);
+        let sz = &geom_size[g * 3..(g + 1) * 3];
         let obstacle = match geom_type[g] {
             MJ_GEOM_PLANE => batchplan::Obstacle::Cuboid {
                 center: pos - rot_mat * Vec3::Z * PLANE_SLAB,
@@ -798,24 +872,15 @@ fn sync_mujoco_world(
             },
             MJ_GEOM_MESH => {
                 if mesh_vert.is_none() {
-                    mesh_vert = Some(
-                        model
-                            .getattr("mesh_vert")?
-                            .call_method0("tolist")?
-                            .extract()?,
-                    );
-                    mesh_vertadr = Some(attr_ints(model, "mesh_vertadr")?);
-                    mesh_vertnum = Some(attr_ints(model, "mesh_vertnum")?);
+                    mesh_vert = Some(MeshVerts::load(model)?);
+                    mesh_vertadr = Some(attr_i32_vec(model, "mesh_vertadr")?);
+                    mesh_vertnum = Some(attr_i32_vec(model, "mesh_vertnum")?);
                 }
                 let mid = geom_dataid[g] as usize;
                 let adr = mesh_vertadr.as_ref().expect("loaded")[mid] as usize;
                 let num = mesh_vertnum.as_ref().expect("loaded")[mid] as usize;
-                let raw = &mesh_vert.as_ref().expect("loaded")[adr..adr + num];
-                let verts: Vec<Vec3> = raw
-                    .iter()
-                    .map(|v| Vec3::new(v[0] as f32, v[1] as f32, v[2] as f32))
-                    .collect();
-                let grid = cached_hull_grid(&verts, sdf_opts)?;
+                let raw = mesh_vert.as_ref().expect("loaded").slice(adr, num);
+                let grid = cached_hull_grid_f32(raw, sdf_opts)?;
                 batchplan::Obstacle::Sdf {
                     grid,
                     center: pos,
@@ -846,4 +911,148 @@ fn sync_mujoco_world(
         touch: touches,
         names,
     })
+}
+
+/// Reads a MuJoCo body's live world pose and all colliding geoms of that body (and its subtree
+/// when `include_subtree` is true) expressed as primitive `Obstacle`s in the body's frame. Mesh
+/// geoms become tight oriented cuboids in their own geom frame (since `Held` does not hold SDF
+/// grids).
+pub(crate) fn mujoco_body_shapes(
+    model: &Bound<'_, PyAny>,
+    data: &Bound<'_, PyAny>,
+    body_name: &str,
+    include_subtree: bool,
+    exclude: Option<&Bound<'_, PyAny>>,
+) -> PyResult<(batchplan::Pose, Vec<batchplan::Obstacle>)> {
+    let ngeom: usize = model.getattr("ngeom")?.extract()?;
+    let nbody: usize = model.getattr("nbody")?.extract()?;
+    let names_bytes: Vec<u8> = model.getattr("names")?.extract()?;
+    let body_names = read_mj_names(&names_bytes, &attr_i32_vec(model, "name_bodyadr")?);
+    let geom_names = read_mj_names(&names_bytes, &attr_i32_vec(model, "name_geomadr")?);
+    let body_parentid = attr_i32_vec(model, "body_parentid")?;
+
+    let root = body_names
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find_map(|(b, name)| (name == body_name).then_some(b))
+        .ok_or_else(|| {
+            crate::error::InputError::new_err(format!("MuJoCo body '{body_name}' not found"))
+        })?;
+
+    let mut excluded_names: HashSet<String> = HashSet::new();
+    if let Some(ex) = exclude {
+        for name in Vec::<String>::from_py(ex)? {
+            excluded_names.insert(name);
+        }
+    }
+    let mut wanted = vec![false; nbody];
+    wanted[root] = true;
+    if include_subtree {
+        for b in (root + 1)..nbody {
+            let p = body_parentid[b] as usize;
+            if p < nbody && wanted[p] && !excluded_names.contains(&body_names[b]) {
+                wanted[b] = true;
+            }
+        }
+    }
+
+    let body_xpos = attr_f64_flat(data, "xpos", 3)?;
+    let body_xmat = attr_f64_flat(data, "xmat", 9)?;
+    let bp = &body_xpos[root * 3..(root + 1) * 3];
+    let (_, brot) = mat3_from_row_major_f64(&body_xmat[root * 9..(root + 1) * 9]);
+    let body_pose = batchplan::Pose::new(Vec3::new(bp[0] as f32, bp[1] as f32, bp[2] as f32), brot);
+    let inv_body = body_pose.inverse();
+
+    let geom_type = attr_i32_vec(model, "geom_type")?;
+    let geom_contype = attr_i32_vec(model, "geom_contype")?;
+    let geom_conaffinity = attr_i32_vec(model, "geom_conaffinity")?;
+    let geom_bodyid = attr_i32_vec(model, "geom_bodyid")?;
+    let geom_dataid = attr_i32_vec(model, "geom_dataid")?;
+    let geom_size = attr_f64_flat(model, "geom_size", 3)?;
+    let geom_xpos = attr_f64_flat(data, "geom_xpos", 3)?;
+    let geom_xmat = attr_f64_flat(data, "geom_xmat", 9)?;
+
+    let mut mesh_vert: Option<MeshVerts<'_>> = None;
+    let mut mesh_vertadr: Option<Vec<i32>> = None;
+    let mut mesh_vertnum: Option<Vec<i32>> = None;
+
+    let mut shapes = Vec::new();
+    for g in 0..ngeom {
+        if geom_contype[g] == 0 && geom_conaffinity[g] == 0 {
+            continue;
+        }
+        let b = geom_bodyid[g] as usize;
+        if b >= nbody || !wanted[b] {
+            continue;
+        }
+        let gname = geom_names.get(g).map(String::as_str).unwrap_or("");
+        if !gname.is_empty() && excluded_names.contains(gname) {
+            continue;
+        }
+        let xp = &geom_xpos[g * 3..(g + 1) * 3];
+        let (_, grot) = mat3_from_row_major_f64(&geom_xmat[g * 9..(g + 1) * 9]);
+        let gpose = batchplan::Pose::new(Vec3::new(xp[0] as f32, xp[1] as f32, xp[2] as f32), grot);
+        let in_body = inv_body.mul_pose(gpose);
+        let sz = &geom_size[g * 3..(g + 1) * 3];
+        let shape = match geom_type[g] {
+            MJ_GEOM_SPHERE => batchplan::Obstacle::Sphere {
+                center: in_body.position,
+                radius: sz[0] as f32,
+            },
+            MJ_GEOM_CAPSULE => batchplan::Obstacle::Capsule {
+                center: in_body.position,
+                rotation: in_body.rotation,
+                radius: sz[0] as f32,
+                half_length: sz[1] as f32,
+            },
+            MJ_GEOM_ELLIPSOID | MJ_GEOM_BOX => batchplan::Obstacle::Cuboid {
+                center: in_body.position,
+                half_extents: Vec3::new(sz[0] as f32, sz[1] as f32, sz[2] as f32),
+                rotation: in_body.rotation,
+            },
+            MJ_GEOM_CYLINDER => batchplan::Obstacle::Cylinder {
+                center: in_body.position,
+                rotation: in_body.rotation,
+                radius: sz[0] as f32,
+                half_height: sz[1] as f32,
+            },
+            MJ_GEOM_MESH => {
+                if mesh_vert.is_none() {
+                    mesh_vert = Some(MeshVerts::load(model)?);
+                    mesh_vertadr = Some(attr_i32_vec(model, "mesh_vertadr")?);
+                    mesh_vertnum = Some(attr_i32_vec(model, "mesh_vertnum")?);
+                }
+                let mid = geom_dataid[g] as usize;
+                let adr = mesh_vertadr.as_ref().expect("loaded")[mid] as usize;
+                let num = mesh_vertnum.as_ref().expect("loaded")[mid] as usize;
+                let raw = mesh_vert.as_ref().expect("loaded").slice(adr, num);
+                if num == 0 {
+                    continue;
+                }
+                let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+                for c in raw.as_chunks::<3>().0 {
+                    let p = Vec3::new(c[0], c[1], c[2]);
+                    lo = lo.min(p);
+                    hi = hi.max(p);
+                }
+                let center = 0.5 * (lo + hi);
+                let half = (0.5 * (hi - lo)).max(Vec3::splat(1e-4));
+                batchplan::Obstacle::cuboid(center, half).transformed(in_body)
+            }
+            other => {
+                return Err(crate::error::InputError::new_err(format!(
+                    "body '{body_name}' geom {g} ('{gname}') has unsupported MuJoCo geom type \
+                     {other} for Held"
+                )));
+            }
+        };
+        shapes.push(shape);
+    }
+    if shapes.is_empty() {
+        return Err(crate::error::InputError::new_err(format!(
+            "MuJoCo body '{body_name}' has no colliding geoms"
+        )));
+    }
+    Ok((body_pose, shapes))
 }

@@ -466,6 +466,34 @@ macro_rules! world_sphere {
     (
         $robot:ident,
         $w:ident,
+        $sc:ident,
+        $s:ident,
+        $link:ident,
+        $dist:expr,
+        $g:expr,
+        $cost:ident,
+        $wmin:ident,
+        $touched:ident,
+        $force:ident,
+        $moment:ident
+    ) => {{
+        let d = $dist - $robot.spheres[$s].radius;
+        $wmin = $wmin.min(d);
+        let pen = $w.margin - d;
+        if pen > 0.0 {
+            $cost += $w.world * pen * pen;
+            if GRADIENT {
+                let f = -2.0 * $w.world * pen * $g;
+                $force[$link] += f;
+                $moment[$link] += $sc[$s].cross(f);
+                $touched = true;
+            }
+        }
+    }};
+    (
+        guarded,
+        $robot:ident,
+        $w:ident,
         $shift:expr,
         $margin:expr,
         $sc:ident,
@@ -527,6 +555,7 @@ fn collision<const GRADIENT: bool, const CLEARANCE: bool>(
     // same way in every configuration, as a mounted robot's base rests on its table. Links may
     // touch the obstacles the world lets them.
     let world_gate = w.margin.max(0.0);
+    let guarded = world.primitive_touch.has_guards();
     for (link, &[first, count]) in robot.sphere_ranges.iter().enumerate() {
         if count == 0 || robot.links[link].chain.is_empty() {
             continue;
@@ -549,38 +578,33 @@ fn collision<const GRADIENT: bool, const CLEARANCE: bool>(
                 );
                 continue;
             }
+            if guarded {
+                (cost, wmin, touched) = primitive_run_guarded::<GRADIENT>(
+                    robot,
+                    world,
+                    run,
+                    (link, bc, b[3]),
+                    sc,
+                    w,
+                    (cost, wmin, touched),
+                    (force.as_mut_slice(), moment.as_mut_slice()),
+                );
+                continue;
+            }
             for j in run.first..run.end {
                 if world.primitive_touch.contains(j, link) {
                     continue;
                 }
-                let (shift, pair_margin, pair_gate) = match world.primitive_touch.guard(j, link) {
-                    None => (0.0, w.margin, world_gate),
-                    Some(c) if c <= 0.0 => (c, 0.0, 0.0),
-                    Some(c) => (c, w.margin, world_gate),
-                };
                 let o = &world.primitives[j];
-                let gap = obstacle_distance(o, &bc).0 - b[3] - shift;
-                if gap > pair_gate {
+                let gap = obstacle_distance(o, &bc).0 - b[3];
+                if gap > world_gate {
                     wmin = wmin.min(gap);
                     continue;
                 }
                 for s in first as usize..(first + count) as usize {
                     let (dist, g) = obstacle_distance(o, &sc[s]);
                     world_sphere!(
-                        robot,
-                        w,
-                        shift,
-                        pair_margin,
-                        sc,
-                        s,
-                        link,
-                        dist,
-                        g,
-                        cost,
-                        wmin,
-                        touched,
-                        force,
-                        moment
+                        robot, w, sc, s, link, dist, g, cost, wmin, touched, force, moment
                     );
                 }
             }
@@ -688,6 +712,64 @@ fn collision<const GRADIENT: bool, const CLEARANCE: bool>(
     }
 }
 
+/// `collision`'s loop over primitive obstacles for worlds with guarded clearances: out of line so
+/// unguarded worlds run the loop over primitives without extra branches or registers.
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what `collision`'s loop over obstacles holds for the guarded run it hands over"
+)]
+fn primitive_run_guarded<const GRADIENT: bool>(
+    robot: &Robot,
+    world: &CpuWorld,
+    run: &Run,
+    (link, bc, radius): (usize, Vec3, f32),
+    sc: &[Vec3],
+    w: &CollisionWeights,
+    (mut cost, mut wmin, mut touched): (f32, f32, bool),
+    (force, moment): (&mut [Vec3], &mut [Vec3]),
+) -> (f32, f32, bool) {
+    let [first, count] = robot.sphere_ranges[link];
+    let world_gate = w.margin.max(0.0);
+    for j in run.first..run.end {
+        if world.primitive_touch.contains(j, link) {
+            continue;
+        }
+        let (shift, pair_margin, pair_gate) = match world.primitive_touch.guard(j, link) {
+            None => (0.0, w.margin, world_gate),
+            Some(c) if c <= 0.0 => (c, 0.0, 0.0),
+            Some(c) => (c, w.margin, world_gate),
+        };
+        let o = &world.primitives[j];
+        let gap = obstacle_distance(o, &bc).0 - radius - shift;
+        if gap > pair_gate {
+            wmin = wmin.min(gap);
+            continue;
+        }
+        for s in first as usize..(first + count) as usize {
+            let (dist, g) = obstacle_distance(o, &sc[s]);
+            world_sphere!(
+                guarded,
+                robot,
+                w,
+                shift,
+                pair_margin,
+                sc,
+                s,
+                link,
+                dist,
+                g,
+                cost,
+                wmin,
+                touched,
+                force,
+                moment
+            );
+        }
+    }
+    (cost, wmin, touched)
+}
+
 /// `collision`'s loop over obstacles for the distance grids of `run`, against `link`'s spheres
 /// about `bc` within `radius` of it: the cost, the world clearance and whether a wrench was added,
 /// from those so far. A function of its own, so that the loop over primitives every world runs
@@ -697,6 +779,56 @@ fn collision<const GRADIENT: bool, const CLEARANCE: bool>(
     reason = "what `collision`'s loop over obstacles holds for the grids it hands over"
 )]
 fn grid_run<const GRADIENT: bool>(
+    robot: &Robot,
+    world: &CpuWorld,
+    run: &Run,
+    (link, bc, radius): (usize, Vec3, f32),
+    sc: &[Vec3],
+    w: &CollisionWeights,
+    (mut cost, mut wmin, mut touched): (f32, f32, bool),
+    (force, moment): (&mut [Vec3], &mut [Vec3]),
+) -> (f32, f32, bool) {
+    if world.grid_touch.has_guards() {
+        return grid_run_guarded::<GRADIENT>(
+            robot,
+            world,
+            run,
+            (link, bc, radius),
+            sc,
+            w,
+            (cost, wmin, touched),
+            (force, moment),
+        );
+    }
+    let [first, count] = robot.sphere_ranges[link];
+    let world_gate = w.margin.max(0.0);
+    for j in run.first..run.end {
+        if world.grid_touch.contains(j, link) {
+            continue;
+        }
+        let g = &world.grids[j];
+        let gap = grid_gap(&g.bounds, bc, radius);
+        if gap > world_gate {
+            wmin = wmin.min(gap);
+            continue;
+        }
+        for s in first as usize..(first + count) as usize {
+            let (dist, gradient) = world::sdf_distance(g.rot, g.center, &g.grid, sc[s]);
+            world_sphere!(
+                robot, w, sc, s, link, dist, gradient, cost, wmin, touched, force, moment
+            );
+        }
+    }
+    (cost, wmin, touched)
+}
+
+/// `grid_run` for worlds with guarded grid clearances, out of line from unguarded grid worlds.
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what `grid_run` holds for the guarded grids it hands over"
+)]
+fn grid_run_guarded<const GRADIENT: bool>(
     robot: &Robot,
     world: &CpuWorld,
     run: &Run,
@@ -726,6 +858,7 @@ fn grid_run<const GRADIENT: bool>(
         for s in first as usize..(first + count) as usize {
             let (dist, gradient) = world::sdf_distance(g.rot, g.center, &g.grid, sc[s]);
             world_sphere!(
+                guarded,
                 robot,
                 w,
                 shift,

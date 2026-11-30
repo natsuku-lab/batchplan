@@ -730,6 +730,8 @@ fn seeded(
         solved(on, worlds, &held::subset(solving, items), o, seeds)
     })?;
     let mut result = IkResult::gather(solving, device.robot().dof(), o.seeds, parts);
-    result.problems = placed.reported.into_owned();
+    if let Cow::Owned(reported) = placed.reported {
+        result.problems = reported;
+    }
     Ok(result)
 }

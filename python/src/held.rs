@@ -38,7 +38,8 @@ value_class! {
     Held(batchplan::Held) {
         /// The hand holding it: with several, the one whose frame the object is fixed to.
         hand: usize,
-        /// Its shape in its own frame: centered at the origin, unrotated.
+        /// Its shape in the held object's frame (centered at the origin or offset in the body's
+        /// frame; its local pose is preserved when placed, like `parts`).
         object: batchplan::Obstacle,
         /// The hand's IK frame in the object's frame: the grasp that holds it.
         grasp: batchplan::Pose,
@@ -128,6 +129,71 @@ value_class! {
         /// brush's tip) expressed in `hand`'s IK frame.
         fn offset_in_hand(&self, in_object: &Pose) -> Pose {
             Pose(self.0.offset_in_hand(in_object.0))
+        }
+
+        /// Builds a `Held` directly from a live MuJoCo body (after `mj_forward`), preserving its
+        /// body-frame origin, all colliding geoms (primary shape as `object` and remaining geoms
+        /// as `parts`, with mesh geoms wrapped as tight geom-local cuboids), and the live `grasp`
+        /// computed from `robot.ee_pose(q, hand)`. Extra keyword arguments (`touch_links`,
+        /// `locked`, `spheres`, `also`, `carries`, `payload`, `grasp`) override defaults.
+        #[staticmethod]
+        #[pyo3(signature = (
+            model,
+            data,
+            body_name,
+            robot,
+            hand,
+            q,
+            *,
+            include_subtree = true,
+            exclude = None,
+            **changes
+        ))]
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "Python static constructor matching MuJoCo model/data + robot/hand/q + kwargs"
+        )]
+        fn from_mujoco_body(
+            model: &Bound<'_, PyAny>,
+            data: &Bound<'_, PyAny>,
+            body_name: &str,
+            robot: &Robot,
+            hand: usize,
+            q: &Bound<'_, PyAny>,
+            include_subtree: bool,
+            exclude: Option<&Bound<'_, PyAny>>,
+            changes: Option<&Bound<'_, PyDict>>,
+        ) -> PyResult<Self> {
+            let q = crate::field::floats_of(q, robot.0.dof(), "a configuration")?;
+            if hand >= robot.0.hands() {
+                return Err(crate::error::InputError::new_err(format!(
+                    "hand {hand} of {}",
+                    robot.0.hands()
+                )));
+            }
+            let (body_pose, mut shapes) = crate::world::mujoco_body_shapes(
+                model,
+                data,
+                body_name,
+                include_subtree,
+                exclude,
+            )?;
+            let ee = robot.0.ee_pose(&q, hand);
+            let grasp = body_pose.inverse().mul_pose(ee);
+            let object = shapes.remove(0);
+            let held = batchplan::Held {
+                hand,
+                object,
+                parts: shapes,
+                grasp,
+                also: vec![],
+                touch_links: vec![],
+                locked: Default::default(),
+                spheres: Default::default(),
+                carries: vec![],
+                payload: None,
+            };
+            Ok(Self(Self::changed(held, changes)?))
         }
 
         /// The pose of `hand`'s IK frame that places the held object's frame at `object_pose`.

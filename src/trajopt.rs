@@ -486,13 +486,29 @@ pub fn plan(
         .time_budget
         .and_then(|budget| Instant::now().checked_add(budget));
     let robot = device.robot();
-    let corrected = robot.correct_starts(
+    let mut corrected = robot.correct_starts(
         problems,
         o.start_limit_tolerance,
         "problem",
         |p| &p.start,
         |p| &mut p.start,
     )?;
+    // When `start_limit_tolerance` clamped a held joint in `start`, a joint goal copied from the
+    // raw `start` carries that same out-of-limit value on the held joint: clamp it to match.
+    if let Cow::Owned(ref mut probs) = corrected {
+        let n = robot.dof();
+        for (raw, p) in problems.iter().zip(probs.iter_mut()) {
+            if let Goal::Joints(goal) = &mut p.goal
+                && goal.len() == n
+            {
+                for &j in &p.hold {
+                    if j < n && p.start[j] != raw.start[j] && goal[j] == raw.start[j] {
+                        goal[j] = p.start[j];
+                    }
+                }
+            }
+        }
+    }
     let given = corrected.as_ref();
     let pinned = hands_pinned(robot, given)?;
     let problems = pinned.as_ref();

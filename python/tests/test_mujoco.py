@@ -299,3 +299,92 @@ def test_world_sync_from_mujoco_matches_live_geoms_and_excludes_robot(tmp_path):
     flap_obs2 = world2.obstacles[world2.named("flap")[0]]
     np.testing.assert_allclose(flap_obs2.pose.position, data.geom_xpos[flap_gid], atol=1e-5)
     assert np.linalg.norm(flap_obs2.pose.position - flap_obs.pose.position) > 0.05
+
+
+def test_sync_from_mujoco_skips_excluded_high_poly_meshes_and_held_from_mujoco_body(tmp_path):
+    """Cached sync_from_mujoco skips excluded meshes and Held.from_mujoco_body keeps offsets."""
+    import time
+
+    import batchplan as bp
+
+    mujoco = pytest.importorskip("mujoco")
+
+    # Build a 20,000-vertex excluded visual mesh on the robot + a small colliding scene mesh +
+    # a multi-geom mug body whose origin is at its base z = 0 (offset cuboid + handle + mesh rim).
+    rng = np.random.default_rng(0)
+    big_pts = rng.uniform(-0.05, 0.05, size=(20_000, 3))
+    big_str = " ".join(f"{x:.4f} {y:.4f} {z:.4f}" for x, y, z in big_pts)
+    rim_verts = (
+        "-0.03 -0.03 0  0.03 -0.03 0  0.03 0.03 0  -0.03 0.03 0  "
+        "-0.03 -0.03 0.01  0.03 -0.03 0.01  0.03 0.03 0.01  -0.03 0.03 0.01"
+    )
+    xml = f"""<mujoco model="mesh_perf_and_held">
+  <asset>
+    <mesh name="huge_robot_visual" vertex="{big_str}"/>
+    <mesh name="small_wedge" vertex="0 0 0  0.08 0 0  0 0.06 0  0 0 0.05"/>
+    <mesh name="mug_rim" vertex="{rim_verts}"/>
+  </asset>
+  <worldbody>
+    <geom name="table" type="box" pos="0 0 -0.02" size="0.5 0.5 0.02"/>
+    <body name="arm_base" pos="0 0 0">
+      <geom type="mesh" mesh="huge_robot_visual" contype="0" conaffinity="0"/>
+      <body name="arm_link1" pos="0.3 0 0.2">
+        <joint name="arm_j1" axis="0 0 1" range="-180 180"/>
+        <geom type="capsule" fromto="0 0 0 0 0 0.05" size="0.02"/>
+      </body>
+    </body>
+    <body name="scene_wedge" pos="0.5 0.2 0.02">
+      <geom name="wedge_g" type="mesh" mesh="small_wedge"/>
+    </body>
+    <body name="coffee_mug" pos="0.3 0 0.1">
+      <geom name="mug_body" type="box" pos="0 0 0.048" size="0.035 0.035 0.048"/>
+      <geom name="mug_handle" type="cylinder" pos="0.045 0 0.05" size="0.01 0.025"/>
+      <geom name="mug_rim_g" type="mesh" mesh="mug_rim" pos="0 0 0.096"/>
+    </body>
+  </worldbody>
+</mujoco>"""
+    robot_xml = """<mujoco model="arm">
+  <worldbody>
+    <body name="arm_base" pos="0 0 0">
+      <body name="arm_link1" pos="0.3 0 0.2">
+        <joint name="arm_j1" axis="0 0 1" range="-180 180"/>
+        <geom type="capsule" fromto="0 0 0 0 0 0.05" size="0.02"/>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>"""
+    scene = tmp_path / "perf.xml"
+    scene.write_text(xml)
+    rpath = tmp_path / "arm.xml"
+    rpath.write_text(robot_xml)
+    model = mujoco.MjModel.from_xml_path(str(scene))
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    robot = bp.Robot.load(rpath, bp.RobotOptions(ee_links=["arm_link1"]))
+
+    # 1st call populates cache; 2nd call must NOT convert the 20k excluded robot vertices.
+    w1 = bp.World.sync_from_mujoco(model, data, robot=robot, exclude=["coffee_mug"])
+    assert len(w1.named("scene_wedge")) == 1
+    t0 = time.perf_counter()
+    for _ in range(10):
+        w2 = bp.World.sync_from_mujoco(model, data, robot=robot, exclude=["coffee_mug"])
+    avg_ms = (time.perf_counter() - t0) * 1e3 / 10.0
+    assert len(w2.named("scene_wedge")) == 1
+    assert avg_ms < 5.0, f"cached sync_from_mujoco took {avg_ms:.2f} ms (expected < 5 ms)"
+
+    # Held.from_mujoco_body builds multi-geom Held preserving body-frame origin & offsets.
+    q = robot.default_q
+    held = bp.Held.from_mujoco_body(model, data, "coffee_mug", robot, 0, q)
+    assert len(held.parts) == 2
+    np.testing.assert_allclose(held.object.pose.position, [0.0, 0.0, 0.048], atol=1e-5)
+    np.testing.assert_allclose(held.object_pose(robot, q).position, [0.3, 0.0, 0.1], atol=1e-5)
+    # Table sits 10 cm below mug base (z = 0 vs base z = 0.1): zero contacts on CPU and GPU.
+    dev = bp.Device.cpu(robot)
+    worlds = dev.upload([w2])
+    contacts = dev.contacts_holding(worlds, [0], q.reshape(1, -1), 0.0, [held])
+    assert contacts == ((),)
+    # Table raised to z = 0.08 (still 2 cm below mug base z = 0.1): still zero contacts (would
+    # have plunged 28 mm deep if Held wiped the +0.048 m local offset).
+    high_table = bp.World([bp.Obstacle.cuboid([0.3, 0.0, 0.06], [0.2, 0.2, 0.02])])
+    worlds_high = dev.upload([high_table])
+    assert dev.contacts_holding(worlds_high, [0], q.reshape(1, -1), 0.0, [held]) == ((),)
