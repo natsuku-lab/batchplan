@@ -7,6 +7,44 @@ use std::collections::HashMap;
 
 use crate::robot::HandSphere;
 
+/// The nearest two patches may be (meters): closer, they are one surface's noise, not two sides.
+#[cfg_attr(
+    not(feature = "plan"),
+    allow(dead_code, reason = "used by surface grasping under `plan`")
+)]
+pub(crate) const THINNEST: f32 = 0.0025;
+
+/// How many openings a gripper whose fingers may come in narrower is stepped through: few enough
+/// that a call's grasps share them, and 5 mm apart for a hand that opens 8 cm.
+pub(crate) const OPENINGS: i32 = 16;
+
+/// The narrowest opening index for a gripper of `capacity` closing on `width` with step `step`.
+#[cfg_attr(
+    not(feature = "plan"),
+    allow(dead_code, reason = "used by surface grasping under `plan`")
+)]
+pub(crate) fn last_opening(capacity: f32, width: f32, step: f32) -> i32 {
+    (((capacity - width) / 2.0 / step + 1e-3) as i32).clamp(0, OPENINGS - 1)
+}
+
+/// The smallest contact or preshape whose width a measured hand must be able to reach.
+pub(crate) fn smallest_gap(capacity: f32) -> f32 {
+    let step = capacity / (2 * OPENINGS) as f32;
+    THINNEST.min(capacity - 2.0 * last_opening(capacity, THINNEST, step) as f32 * step)
+}
+
+/// The openings a hand whose pads stand `gap` apart as loaded and that grasps up to `capacity`
+/// comes in at where it may come in narrower, widest first: `gap`, then 15/16 of `capacity` and
+/// each sixteenth of it less, to 1/16.
+pub(crate) fn openings(gap: f32, capacity: f32) -> Vec<f32> {
+    let step = capacity / (2 * OPENINGS) as f32;
+    let at = |k: i32| {
+        let origin = if k > 0 { capacity } else { gap };
+        origin - 2.0 * k as f32 * step
+    };
+    (0..OPENINGS).map(at).collect()
+}
+
 /// What a caller measures of a parallel-jaw hand, once, for
 /// [`Robot::gripper`](crate::Robot::gripper).
 #[derive(Clone, Debug, PartialEq)]
@@ -97,7 +135,7 @@ impl Gripper {
     /// joints' values ([`locked_at`](Self::locked_at)).
     #[must_use]
     pub fn openings(&self) -> Vec<f32> {
-        crate::surface::openings(self.opening, self.capacity)
+        openings(self.opening, self.capacity)
     }
 
     /// The friction between a pad and what it presses on.

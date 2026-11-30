@@ -14,6 +14,7 @@ impl Rng {
     /// A generator for one problem: `seed` mixed with the bits of `values`, the problem's own
     /// numbers. A problem draws alike wherever it is in a batch, and problems whose numbers differ
     /// draw independently.
+    #[cfg(feature = "plan")]
     pub(crate) fn for_problem(seed: u64, values: impl IntoIterator<Item = f32>) -> Self {
         let mut mixed = Self(seed);
         for v in values {

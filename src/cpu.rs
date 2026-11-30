@@ -7,33 +7,50 @@
 )]
 
 use std::any::Any;
+#[cfg(feature = "plan")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "plan")]
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "plan")]
 use fearless_simd::dispatch;
-use glam::{Mat3, Quat, Vec2, Vec3};
+#[cfg(feature = "plan")]
+use glam::Quat;
+use glam::{Mat3, Vec2, Vec3};
+#[cfg(feature = "plan")]
+use rayon::Yield;
 use rayon::prelude::*;
-use rayon::{ThreadPool, ThreadPoolBuilder, Yield};
+use rayon::{ThreadPool, ThreadPoolBuilder};
 
+#[cfg(feature = "plan")]
 use crate::constraint::{CostScratch, Region};
 use crate::device::{Backend, CollisionWeights, Contact, Evaluation, Worlds};
+#[cfg(feature = "plan")]
 use crate::edges::{self, EdgeScratch, Search};
 use crate::error::{Error, Result};
+#[cfg(feature = "plan")]
 use crate::ik::IkOptions;
+#[cfg(feature = "plan")]
 use crate::lanes::{LANES, LaneScratch, Lanes};
 use crate::robot::{Fk, JointKind, Robot};
+#[cfg(feature = "plan")]
 use crate::rrt::HELPERS;
 use crate::sdf::{self, DepthImage, Layout, Occupancy, RobotMask, SdfGrid, Weighing};
+#[cfg(feature = "plan")]
 use crate::spline;
+#[cfg(feature = "plan")]
 use crate::trajopt::{LINE_SEARCH, MAX_HISTORY, PlanOptions};
+#[cfg(feature = "plan")]
 use crate::types::{JointPaths, Pose};
 use crate::world::{self, FAR, LinkSets, Obstacle, World};
 
 /// Up to eight clearances out, their configurations and their worlds.
+#[cfg(feature = "plan")]
 type Lanes8<'a> = (&'a mut [[f32; 2]], (&'a [f32], &'a [u32]));
 
 /// Batches of clearances checked on the calling thread rather than the pool's.
+#[cfg(feature = "plan")]
 const SMALL_BATCH: usize = 1024;
 
 /// Batches of configurations `evaluate` checks on the calling thread rather than the pool's. On a
@@ -46,6 +63,7 @@ const SMALL_EVALUATION: usize = 16;
 pub(crate) struct CpuBackend {
     robot: Robot,
     /// The robot prepared for checking eight configurations at a time.
+    #[cfg(feature = "plan")]
     lanes: Arc<Lanes>,
     /// All batched work runs here, never on rayon's global pool.
     pool: Arc<ThreadPool>,
@@ -57,6 +75,7 @@ pub(crate) struct CpuBackend {
 impl CpuBackend {
     /// World and self clearance of each configuration of `q` in its world of `prepared`
     /// (`Backend::clearance`).
+    #[cfg(feature = "plan")]
     fn clearances(&self, prepared: &CpuWorlds, item_world: &[u32], q: &[f32]) -> Vec<[f32; 2]> {
         let n = self.robot.dof();
         let level = self.lanes.level();
@@ -107,6 +126,7 @@ impl CpuBackend {
             .map_err(|e| Error::Threads(format!("starting the CPU device's threads: {e}")))?;
         Ok(Self {
             robot: robot.clone(),
+            #[cfg(feature = "plan")]
             lanes: Arc::new(Lanes::new(robot)),
             pool: Arc::new(pool),
             spare: Mutex::new(None),
@@ -122,6 +142,10 @@ pub(crate) enum Prepared {
         rot: Mat3,
         center: Vec3,
         half: Vec3,
+        #[cfg_attr(
+            not(feature = "plan"),
+            allow(dead_code, reason = "read by SIMD lanes under `plan`")
+        )]
         upright: bool,
     },
     Sphere {
@@ -203,6 +227,10 @@ impl Prepared {
 
 /// A sphere around an obstacle (`Prepared::bounding_sphere`).
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(
+    not(feature = "plan"),
+    allow(dead_code, reason = "read by SIMD lanes under `plan`")
+)]
 pub(crate) struct BoundingSphere {
     pub(crate) center: Vec3,
     pub(crate) radius: f32,
@@ -227,6 +255,10 @@ pub(crate) struct Run {
 /// check skips: by primitive, by grid and by the world's obstacle.
 pub(crate) struct CpuWorld {
     pub(crate) primitives: Vec<Prepared>,
+    #[cfg_attr(
+        not(feature = "plan"),
+        allow(dead_code, reason = "read by SIMD lanes under `plan`")
+    )]
     pub(crate) bounds: Vec<BoundingSphere>,
     pub(crate) grids: Vec<PlacedGrid>,
     pub(crate) runs: Vec<Run>,
@@ -360,26 +392,38 @@ struct CollisionBuffers {
 /// thread and reuse it, so they neither allocate nor clear more than the robot needs.
 struct Scratch {
     fk: Fk,
+    #[cfg(feature = "plan")]
     q: Vec<f32>,
     collision: CollisionBuffers,
     /// IK: a hand's Jacobian (6 x dof, row-major), the step, the collision gradient, its part in
     /// the targeted hands' row spaces, and which joints the targeted hands move.
+    #[cfg(feature = "plan")]
     jac: Vec<f32>,
+    #[cfg(feature = "plan")]
     dq: Vec<f32>,
+    #[cfg(feature = "plan")]
     grad: Vec<f32>,
+    #[cfg(feature = "plan")]
     push: Vec<f32>,
+    #[cfg(feature = "plan")]
     moving: Vec<bool>,
     /// IK on a robot whose hands share joints (`Robot::hands_share_joints`), else empty.
+    #[cfg(feature = "plan")]
     stack: Stack,
     /// IK: whether the item holds joints, which `moving` then leaves out.
+    #[cfg(feature = "plan")]
     holding: bool,
     /// Trajectory optimization: the working memory of a constraint's cost.
+    #[cfg(feature = "plan")]
     constraint: CostScratch,
 }
 
 impl Scratch {
     fn new(robot: &Robot) -> Self {
-        let (n, links) = (robot.dof(), robot.links.len());
+        let links = robot.links.len();
+        #[cfg(feature = "plan")]
+        let n = robot.dof();
+        #[cfg(feature = "plan")]
         let rows = if robot.hands_share_joints() {
             6 * robot.hands()
         } else {
@@ -387,23 +431,32 @@ impl Scratch {
         };
         Self {
             fk: Fk::new(links),
+            #[cfg(feature = "plan")]
             q: vec![0.0; n],
             collision: CollisionBuffers {
                 centers: vec![Vec3::ZERO; robot.spheres.len()],
                 force: vec![Vec3::ZERO; links],
                 moment: vec![Vec3::ZERO; links],
             },
+            #[cfg(feature = "plan")]
             jac: vec![0.0; 6 * n],
+            #[cfg(feature = "plan")]
             dq: vec![0.0; n],
+            #[cfg(feature = "plan")]
             grad: vec![0.0; n],
+            #[cfg(feature = "plan")]
             push: vec![0.0; n],
+            #[cfg(feature = "plan")]
             moving: vec![false; n],
+            #[cfg(feature = "plan")]
             stack: Stack {
                 jac: vec![0.0; rows * n],
                 normal: vec![0.0; rows * rows],
                 rhs: vec![0.0; rows],
             },
+            #[cfg(feature = "plan")]
             holding: false,
+            #[cfg(feature = "plan")]
             constraint: CostScratch::new(robot),
         }
     }
@@ -411,6 +464,7 @@ impl Scratch {
 
 /// The targeted hands' system solved as one (`stack_system`): their Jacobians stacked (6 rows
 /// each), their damped normal matrix factored, and a right-hand side.
+#[cfg(feature = "plan")]
 struct Stack {
     jac: Vec<f32>,
     normal: Vec<f32>,
@@ -941,6 +995,7 @@ pub(crate) fn contacts(robot: &Robot, world: &CpuWorld, fk: &Fk, within: f32) ->
     out
 }
 
+#[cfg(feature = "plan")]
 /// Rotation vector (axis * angle) of `r`. Must stay in sync with `rot_log` in kernels.wgsl.
 /// Pinned into `pose_error`, as `chol6` is into `hand_system`.
 #[inline(always)]
@@ -967,9 +1022,11 @@ pub(crate) fn rot_log(r: Mat3) -> (Vec3, f32) {
     ((r.col(k) + Vec3::AXES[k]).normalize() * theta, theta)
 }
 
+#[cfg(feature = "plan")]
 /// The least a pivot of [`chol6`] and [`chol`] is taken to be, so a singular system still solves.
 const PIVOT_FLOOR: f32 = 1e-12;
 
+#[cfg(feature = "plan")]
 /// In-place Cholesky factorization of a 6x6 SPD matrix (row-major, lower triangle used).
 #[inline]
 fn chol6(a: &mut [f32; 36]) {
@@ -988,6 +1045,7 @@ fn chol6(a: &mut [f32; 36]) {
     }
 }
 
+#[cfg(feature = "plan")]
 fn chol6_solve(l: &[f32; 36], b: [f32; 6]) -> [f32; 6] {
     let mut y = [0.0; 6];
     for i in 0..6 {
@@ -1008,6 +1066,7 @@ fn chol6_solve(l: &[f32; 36], b: [f32; 6]) -> [f32; 6] {
     x
 }
 
+#[cfg(feature = "plan")]
 /// `chol6` for an `m x m` matrix, the stacked hands' (`stack_system`).
 fn chol(a: &mut [f32], m: usize) {
     for i in 0..m {
@@ -1025,6 +1084,7 @@ fn chol(a: &mut [f32], m: usize) {
     }
 }
 
+#[cfg(feature = "plan")]
 /// `chol6_solve` for an `m x m` factor, in place.
 fn chol_solve(l: &[f32], m: usize, b: &mut [f32]) {
     for i in 0..m {
@@ -1043,6 +1103,7 @@ fn chol_solve(l: &[f32], m: usize, b: &mut [f32]) {
     }
 }
 
+#[cfg(feature = "plan")]
 /// Pose error of link `ee`: (6-vector [position; rotation_weight * rotation], |position|, angle).
 #[inline]
 fn pose_error(
@@ -1057,6 +1118,7 @@ fn pose_error(
     ([ep.x, ep.y, ep.z, eo.x, eo.y, eo.z], ep.length(), angle)
 }
 
+#[cfg(feature = "plan")]
 /// Hand `h`'s Jacobian into `jac` (6 x dof, row-major) and its damped normal matrix, factored, into
 /// `a`; with `moving`, only those joints' columns. Mirrors `hand_system` in kernels.wgsl, which
 /// holds the system as 3 x 3 blocks.
@@ -1091,6 +1153,7 @@ fn hand_system(
     chol6(a);
 }
 
+#[cfg(feature = "plan")]
 /// The targeted hands' Jacobians stacked, 6 rows each in hand order, into `s.jac`, and their damped
 /// normal matrix, factored, into `s.normal`; with `moving`, only those joints' columns; the number
 /// of rows. Mirrors `stack_system` in kernels.wgsl.
@@ -1132,6 +1195,7 @@ fn stack_system(
     m
 }
 
+#[cfg(feature = "plan")]
 /// Hand `h`'s Jacobian into `jac` (6 x dof, row-major), the rotation rows scaled by the options'
 /// rotation weight; with `moving`, the columns of joints it leaves out (held ones) zero.
 #[inline]
@@ -1173,6 +1237,7 @@ fn hand_jacobian(
     }
 }
 
+#[cfg(feature = "plan")]
 /// `out += jac^T x`, `jac` holding a row per entry of `x`.
 #[inline]
 fn add_jt(jac: &[f32], x: &[f32], out: &mut [f32]) {
@@ -1184,10 +1249,12 @@ fn add_jt(jac: &[f32], x: &[f32], out: &mut [f32]) {
     }
 }
 
+#[cfg(feature = "plan")]
 /// The largest joint change, in radians or meters, of an IK step that is not taken: a few times
 /// what an `f32` resolves at a joint's range. The GPU's kernels are generated with it.
 pub(crate) const IK_REST: f32 = 1e-6;
 
+#[cfg(feature = "plan")]
 /// One damped-least-squares IK step toward the targeted hands' poses (`targets`, one per hand),
 /// then a collision push in the null space of their Jacobian: with `J` the targeted hands'
 /// Jacobians stacked and `A = J J^T + damping^2 I`, the step is `J^T A^-1 e` toward the targets,
@@ -1308,6 +1375,7 @@ fn ik_step(
     moved > IK_REST
 }
 
+#[cfg(feature = "plan")]
 /// One active task-space row for [`Reach::reach_rows`]: linear (`angular = false`) or angular
 /// (`angular = true`), projected along unit world vector `direction` at `ee` (with tracked point
 /// `point` in world coordinates for linear rows) and residual `residual` (already scaled by
@@ -1321,6 +1389,7 @@ pub(crate) struct TaskRow {
     pub(crate) angular: bool,
 }
 
+#[cfg(feature = "plan")]
 /// Damped least squares toward one hand's pose with nothing else in the step: how a tool path
 /// (`tool_path`) moves from one configuration to the next. One per path, reused along it.
 pub(crate) struct Reach {
@@ -1341,6 +1410,7 @@ pub(crate) struct Reach {
     clamped: bool,
 }
 
+#[cfg(feature = "plan")]
 impl Reach {
     pub(crate) fn new(robot: &Robot) -> Self {
         let n = robot.dof();
@@ -1723,6 +1793,7 @@ impl Reach {
     clippy::too_many_arguments,
     reason = "the scalar twin of a kernel, which takes the same inputs"
 )]
+#[cfg(feature = "plan")]
 fn traj_sample_grad<const REGION: bool>(
     robot: &Robot,
     world: &CpuWorld,
@@ -1757,6 +1828,7 @@ fn traj_sample_grad<const REGION: bool>(
     }
 }
 
+#[cfg(feature = "plan")]
 /// Gradient of the trajectory cost w.r.t. free control point `t`: the collision gradients of the
 /// samples it shapes, each weighted by its basis value there, plus smoothness on the control
 /// points. A free point has three pinned ones on either side, so `t - 2` and `t + 2` are points of
@@ -1792,6 +1864,7 @@ fn traj_grad(
     }
 }
 
+#[cfg(feature = "plan")]
 /// Control point `t`, joint `j` of the candidate path `x + alpha d`: free points move and are
 /// clamped to the joint range, the three pinned at each end stay. Must match `candidate` in
 /// kernels.wgsl.
@@ -1811,6 +1884,7 @@ fn candidate(robot: &Robot, x: &[f32], d: &[f32], alpha: f32, t: usize, j: usize
     clippy::too_many_arguments,
     reason = "the scalar twin of a kernel, which takes the same inputs"
 )]
+#[cfg(feature = "plan")]
 fn traj_cost<const REGION: bool>(
     robot: &Robot,
     world: &CpuWorld,
@@ -1845,6 +1919,7 @@ fn traj_cost<const REGION: bool>(
     }
 }
 
+#[cfg(feature = "plan")]
 /// One path's L-BFGS state, as kernels.wgsl keeps it in `aux`.
 struct Lbfgs {
     /// Collision cost per line-search step and sample.
@@ -1864,6 +1939,7 @@ struct Lbfgs {
     pending: bool,
 }
 
+#[cfg(feature = "plan")]
 impl Lbfgs {
     fn new(points: usize, n: usize, samples: usize, o: &PlanOptions) -> Self {
         let tn = points * n;
@@ -1884,6 +1960,7 @@ impl Lbfgs {
     }
 }
 
+#[cfg(feature = "plan")]
 /// Line search: the trajectory cost of each step along the direction; the cheapest moves the path
 /// if it lowers the cost, otherwise the history resets. Must match `traj_search` in kernels.wgsl.
 fn traj_search(robot: &Robot, x: &mut [f32], st: &mut Lbfgs, o: &PlanOptions) {
@@ -1932,6 +2009,7 @@ fn traj_search(robot: &Robot, x: &mut [f32], st: &mut Lbfgs, o: &PlanOptions) {
     st.pending = true;
 }
 
+#[cfg(feature = "plan")]
 /// Records the last step and the gradient change it caused, then the L-BFGS two-loop recursion
 /// for the next direction; steepest descent scaled to `initial_step` without history or when
 /// the recursion fails to descend. Must match `lbfgs_direction` in kernels.wgsl.
@@ -2012,6 +2090,7 @@ fn lbfgs_direction(st: &mut Lbfgs, n: usize, o: &PlanOptions) {
     }
 }
 
+#[cfg(feature = "plan")]
 /// `f(scratch, index, chunk)` over `size`-long chunks of `data`: on the pool's threads, each with
 /// its own scratch, when `parallel`; otherwise in order with `scratch`.
 fn each_chunk<T: Send>(
@@ -2033,6 +2112,7 @@ fn each_chunk<T: Send>(
     }
 }
 
+#[cfg(feature = "plan")]
 /// Optimizes one path's control points in place in `world`, holding the three at each end fixed,
 /// keeping `region`'s constraints if any, and stops between rounds once `deadline` passes. With
 /// `parallel`, its samples are spread over the current pool's threads.
@@ -2049,6 +2129,7 @@ pub(crate) fn optimize_path(
     optimizer.run(robot, world, tr, o.iterations, deadline, parallel);
 }
 
+#[cfg(feature = "plan")]
 /// One path's trajectory optimization (`optimize_path`), run a few rounds at a time: each `run`
 /// goes on where the last stopped, so the rounds take the same steps however they are split.
 pub(crate) struct PathOptimizer {
@@ -2065,6 +2146,7 @@ pub(crate) struct PathOptimizer {
     over: bool,
 }
 
+#[cfg(feature = "plan")]
 impl PathOptimizer {
     pub(crate) fn new(
         robot: &Robot,
@@ -2178,9 +2260,11 @@ impl PathOptimizer {
     }
 }
 
+#[cfg(feature = "plan")]
 /// How long a thread of a batch with no search to help sleeps before it looks again.
 const WAIT: Duration = Duration::from_micros(100);
 
+#[cfg(feature = "plan")]
 /// Runs every search to its end, or to `deadline`, on `pool`'s threads: each takes the next search
 /// until none is left, as VAMP's batches run, so no thread waits on another's share and each keeps
 /// one scratch. Then threads help the searches still running long, checking their edges ahead of
@@ -2314,6 +2398,7 @@ pub(crate) fn run_searches(
 }
 
 impl CpuBackend {
+    #[cfg(feature = "plan")]
     /// `iterations` IK steps at most on each item of a call (its worlds, the items' worlds, the
     /// problems' targets and the joints held), every item to the end: each item's largest
     /// position and rotation errors over its targeted hands.
@@ -2402,6 +2487,7 @@ impl Backend for CpuBackend {
     fn with_robot(&self, robot: &Robot) -> Result<Box<dyn Backend>> {
         Ok(Box::new(Self {
             robot: robot.clone(),
+            #[cfg(feature = "plan")]
             lanes: Arc::new(Lanes::new(robot)),
             pool: self.pool.clone(),
             spare: Mutex::new(None),
@@ -2481,10 +2567,12 @@ impl Backend for CpuBackend {
         Ok(out)
     }
 
+    #[cfg(feature = "plan")]
     fn clearance(&self, worlds: &Worlds, item_world: &[u32], q: &[f32]) -> Result<Vec<[f32; 2]>> {
         Ok(self.clearances(worlds.prepared(), item_world, q))
     }
 
+    #[cfg(feature = "plan")]
     fn search(&self, worlds: &Worlds, searches: &mut [&mut dyn Search], deadline: Option<Instant>) {
         let prepared: &CpuWorlds = worlds.prepared();
         run_searches(
@@ -2497,6 +2585,7 @@ impl Backend for CpuBackend {
         );
     }
 
+    #[cfg(feature = "plan")]
     fn ik(
         &self,
         worlds: &Worlds,
@@ -2595,6 +2684,7 @@ impl Backend for CpuBackend {
         Ok(solved)
     }
 
+    #[cfg(feature = "plan")]
     fn trajopt(
         &self,
         worlds: &Worlds,
@@ -2665,6 +2755,7 @@ impl Backend for CpuBackend {
     }
 }
 
+#[cfg(feature = "plan")]
 /// Rounds of inverse iteration [`Reach::ease`] takes from the solve's answer, which already leans
 /// on the hand's weakest direction, toward that direction. Each leaves of the next weakest
 /// direction's part the ratio of the two's damped squared singular values, so where the weakest
@@ -2672,6 +2763,7 @@ impl Backend for CpuBackend {
 /// two rounds leave a sixty-fourth of it (`weakest_direction_is_found` holds them to it).
 const WEAKEST_ROUNDS: usize = 2;
 
+#[cfg(feature = "plan")]
 /// The peaks of what a joint direction is asked as it closes in on a singular pose, damped by
 /// `d`. With its singular value `s = x d`, its speed is the twist asked of it times
 /// `g = s / (s^2 + d^2)`, which peaks at `1 / (2 d)` (the velocity limit's term), and `s` falls
@@ -2681,13 +2773,17 @@ const WEAKEST_ROUNDS: usize = 2;
 /// rest of the motion changes `s`, its acceleration is `g'`, at most 1 over `d^2`, and its jerk
 /// `g''`, peaking at `JERK_CROSSING` over `d^3`. `the_peaks_ease_damps_by` recomputes them.
 const ACCELERATION_CLOSING: f32 = 0.2174;
+#[cfg(feature = "plan")]
 const JERK_CLOSING: f32 = 0.2097;
+#[cfg(feature = "plan")]
 const JERK_CROSSING: f32 = 1.4565;
 
+#[cfg(feature = "plan")]
 fn dot6(a: &[f32; 6], b: &[f32; 6]) -> f32 {
     a.iter().zip(b).map(|(a, b)| a * b).sum()
 }
 
+#[cfg(feature = "plan")]
 /// The unit direction of the hand's motion a solve leans on most, its weakest where that is
 /// weaker than the rest: [`WEAKEST_ROUNDS`] of inverse iteration on the solve's `factor` from its
 /// answer `y`. `None` for an answer of no length, or none that is a number.
@@ -2706,6 +2802,7 @@ fn weakest(factor: &[f32; 36], y: &[f32; 6]) -> Option<[f32; 6]> {
     Some(u)
 }
 
+#[cfg(feature = "plan")]
 /// The solve among the joints left free, `held` not a number for them, for what the joints held
 /// at their velocities leave of `twist`: `(J_F J_F^T + damping^2 I + extra) y = twist - J_H held`,
 /// with `extra` that much more along a unit direction ([`Reach::ease`]). Returns the system's
@@ -2751,6 +2848,7 @@ fn among_free(
     (a, rest, y)
 }
 
+#[cfg(feature = "plan")]
 impl Reach {
     /// The weakest direction of the hand's motion as the joints left free give it, and how much
     /// more it must be damped (added to the square of `damping` along it), where those joints
@@ -3138,6 +3236,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "plan")]
     #[test]
     fn lbfgs_direction_applies_the_bfgs_inverse_hessian() {
         // Three remembered steps in a ring of four, newest in slot 0 after wrapping around; the
@@ -3214,6 +3313,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "plan")]
     #[test]
     fn a_failed_line_search_resets_the_history() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/franka");
@@ -3250,6 +3350,7 @@ mod tests {
 
     /// Repairs run the optimizer a round at a time and check each round's path, so its rounds
     /// split over calls must take the steps of one uninterrupted run.
+    #[cfg(feature = "plan")]
     #[test]
     fn split_optimization_rounds_take_the_same_steps() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/franka");
@@ -3314,6 +3415,7 @@ mod tests {
     }
 
     /// The constants [`Reach::ease`] damps by are the peaks its derivation names.
+    #[cfg(feature = "plan")]
     #[test]
     fn the_peaks_ease_damps_by() {
         let g = |x: f64| x / (1.0 + x * x);
@@ -3334,6 +3436,7 @@ mod tests {
     /// From a solve's answer, [`weakest`] leaves of the other directions' part what
     /// [`WEAKEST_ROUNDS`] says: for systems of known directions whose weakest is a quarter of
     /// the next or less, a sixty-fourth of their part in the twist, relative to the weakest's.
+    #[cfg(feature = "plan")]
     #[test]
     fn weakest_direction_is_found() {
         let mut rng = Rng::new(3);

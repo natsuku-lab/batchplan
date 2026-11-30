@@ -321,6 +321,7 @@ impl World {
 
 /// Worlds as JSON with each distance grid written once: `{"grids": [...], "worlds": [...]}`,
 /// where an `sdf` obstacle names its grid by index.
+#[cfg(feature = "plan")]
 pub(crate) fn worlds_json(worlds: &[World]) -> serde_json::Result<serde_json::Value> {
     let mut grids: Vec<&Arc<SdfGrid>> = vec![];
     let worlds = worlds
@@ -679,6 +680,7 @@ impl Obstacle {
     }
 
     /// A single collision obstacle enclosing every position on a vertical fall at fixed attitude.
+    #[cfg(feature = "plan")]
     pub(crate) fn falling(self, distance: f32) -> Self {
         if distance == 0.0 {
             return self;
@@ -1097,6 +1099,7 @@ impl Body {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "plan")]
     #[test]
     fn a_vertical_fall_encloses_every_translated_body() {
         let span = 0.14;

@@ -1,3 +1,10 @@
+#![cfg_attr(
+    not(feature = "plan"),
+    allow(
+        dead_code,
+        reason = "path sampling and splitting helpers are used under `plan`"
+    )
+)]
 //! Uniform cubic B-splines, the shape of every planned path. Span `k` of a spline blends control
 //! points `k..k + 4`; a path's first three and last three control points are equal, so it starts
 //! and ends at rest. `basis` in kernels.wgsl mirrors `basis`.

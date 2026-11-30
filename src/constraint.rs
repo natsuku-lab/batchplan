@@ -1,3 +1,10 @@
+#![cfg_attr(
+    not(feature = "plan"),
+    allow(
+        dead_code,
+        reason = "projection and trajopt helpers are used under `plan`"
+    )
+)]
 //! Constraints on where a hand may be along a path ([`HandConstraint`]): its origin inside a box,
 //! its z axis within a cone around a reference axis (its tilt), and its turn about that axis (its
 //! twist), all measured from a pose in the world or in another hand's frame, as two hands holding

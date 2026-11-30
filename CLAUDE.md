@@ -9,14 +9,14 @@ batchplan is a Rust library for batched, collision-aware robot motion generation
 ## Commands
 
 ```bash
-cargo build --release --all-targets [--features lerobot] [--no-default-features]   # without `gpu`: CPU only, no wgpu
+cargo build --release --all-targets [--features lerobot] [--no-default-features [--features plan]]   # without `gpu`: CPU only, no wgpu; without `plan`: onboard kinematics/dynamics/collision/timing only
 BATCHPLAN_REQUIRE_GPU=1 cargo test --release                    # every test, the guides' code included; without the env var, GPU tests skip silently when no adapter exists
 BATCHPLAN_REQUIRE_GPU=1 cargo test --release --features lerobot # + the export tests and the README's and training-data guide's code
 BATCHPLAN_REQUIRE_GPU=1 cargo test --release --features usd     # + the OpenUSD tests
 cargo test --release --test gpu trajopt_directions_match_cpu_element_wise   # one test of one file in tests/
 cargo fmt --check && cargo +nightly fmt --check -- --config imports_granularity=Module,hex_literal_case=Lower,format_macro_matchers=true   # 100 columns; the second checks the style guide's nightly-only options (CI runs both)
-cargo clippy --release --all-targets [--features lerobot,usd | --no-default-features]   # zero warnings everywhere; CI denies them (lints in Cargo.toml)
-cargo build --release --lib --target aarch64-unknown-linux-gnu --no-default-features     # the CPU-only robot build CI checks
+cargo clippy --release --all-targets [--features lerobot,usd | --no-default-features [--features plan]]   # zero warnings everywhere; CI denies them (lints in Cargo.toml)
+cargo build --release --lib --target aarch64-unknown-linux-gnu --no-default-features [--features plan]     # the onboard and CPU-only robot builds CI checks
 cargo doc --no-deps --features lerobot,usd                      # keep at zero warnings
 scripts/check.sh                                                # every lint CI runs (rustfmt stable and nightly, clippy in each feature set, docs), on the library and demos/, warnings denied; run before every push
 git tag -a v0.10.0 -m "batchplan 0.10.0" && git push origin v0.10.0   # a release or a beta (v0.10.0-beta.1), cut as CONTRIBUTING.md#releases says; release.yml runs cargo semver-checks and publishes to crates.io

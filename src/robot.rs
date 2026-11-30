@@ -1,9 +1,12 @@
 //! Robot model: a kinematic tree with collision spheres, built from a robot description file.
 
+#[cfg(feature = "plan")]
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail, ensure};
 use glam::{Mat3, Quat, Vec3};
@@ -462,6 +465,10 @@ pub struct Robot {
     /// Joints that turn without limit; their values wrap every 2π.
     pub(crate) continuous: Vec<bool>,
     /// Joints that turn, whose values a whole turn apart are one pose; the others slide.
+    #[cfg_attr(
+        not(feature = "plan"),
+        allow(dead_code, reason = "read by trajectory optimization under `plan`")
+    )]
     pub(crate) turns: Vec<bool>,
     pub(crate) max_velocity: Vec<f32>,
     pub(crate) max_acceleration: Vec<f32>,
@@ -502,6 +509,9 @@ pub struct Robot {
     parts: Vec<Part>,
     /// Its masses and torque limits.
     pub(crate) dynamics: dynamics::Model,
+    /// Prebuilt rigid-body tree for zero-rebuild inverse dynamics (`Robot::torque` / `torque_into`)
+    /// and trajectory torque checks; `None` when loaded without `RobotOptions::torque`.
+    pub(crate) cached_dynamics: Option<Arc<Dynamics>>,
 }
 
 /// A robot description placed in a robot made of several (see [`Robot::assemble`]).
@@ -562,7 +572,7 @@ pub struct HandSphere {
 
 /// World-frame kinematic state for one configuration, per link. Hot loops reuse one per thread
 /// through [`Robot::fk_into`].
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct Fk {
     pub(crate) rot: Vec<Mat3>,
     pub(crate) pos: Vec<Vec3>,
@@ -583,6 +593,16 @@ impl Fk {
             axis: vec![Vec3::ZERO; links],
             slides: vec![false; links],
             rate: vec![0.0; links],
+        }
+    }
+
+    pub(crate) fn ensure(&mut self, links: usize) {
+        if self.rot.len() < links {
+            self.rot.resize(links, Mat3::IDENTITY);
+            self.pos.resize(links, Vec3::ZERO);
+            self.axis.resize(links, Vec3::ZERO);
+            self.slides.resize(links, false);
+            self.rate.resize(links, 0.0);
         }
     }
 
@@ -767,6 +787,7 @@ impl Robot {
         }
         robot.set_collision_model(model)?;
         robot.dynamics = dynamics::Model::new(desc, &robot, o)?;
+        robot.refresh_dynamics();
         Ok(robot)
     }
 
@@ -1144,6 +1165,7 @@ impl Robot {
         robot
             .set_collision_model(model)
             .map_err(|e| input!("{e:#}"))?;
+        robot.refresh_dynamics();
         Ok(robot)
     }
 
@@ -1171,6 +1193,7 @@ impl Robot {
         robot
             .set_collision_model(model)
             .map_err(|e| input!("{e:#}"))?;
+        robot.refresh_dynamics();
         Ok(robot)
     }
 
@@ -1196,6 +1219,7 @@ impl Robot {
                 robot.links[held.link].origin = held.origin(value);
             }
         }
+        robot.refresh_dynamics();
         Ok(robot)
     }
 
@@ -1319,6 +1343,7 @@ impl Robot {
     }
 
     /// `q` with each continuous joint turned by whole turns to lie within half a turn of `from`.
+    #[cfg(feature = "plan")]
     pub(crate) fn turn_toward(&self, from: &[f32], q: &mut [f32]) {
         let continuous = q
             .iter_mut()
@@ -1333,6 +1358,7 @@ impl Robot {
     /// `goal` with continuous joints turned the short way (see [`Robot::turn_toward`]) and each
     /// joint whose range spans more than a turn at its value nearest `start`, then, for each such
     /// joint, the same with it a turn further either way where its limits allow. All are one pose.
+    #[cfg(feature = "plan")]
     pub(crate) fn goal_variants(&self, start: &[f32], goal: &[f32]) -> Vec<Vec<f32>> {
         let base: Vec<f32> = (0..goal.len())
             .map(|j| self.nearest_turn(j, start[j], goal[j]))
@@ -1365,6 +1391,7 @@ impl Robot {
 
     /// The squared joint-space distance from `start` to the first of
     /// [`Robot::goal_variants`]`(start, goal)`, the nearest, without building the others.
+    #[cfg(feature = "plan")]
     pub(crate) fn nearest_turn_distance(&self, start: &[f32], goal: &[f32]) -> f32 {
         let nearest = (0..goal.len()).map(|j| self.nearest_turn(j, start[j], goal[j]));
         nearest.zip(start).map(|(a, b)| (a - b).powi(2)).sum()
@@ -1373,6 +1400,7 @@ impl Robot {
     /// Joint `j` at `goal` as the nearest of [`Robot::goal_variants`] has it: a continuous joint
     /// turned the short way ([`Robot::turn_toward`]), any other at the first of its whole turns
     /// within its limits nearest `start`, or as given where none is.
+    #[cfg(feature = "plan")]
     fn nearest_turn(&self, j: usize, start: f32, goal: f32) -> f32 {
         if self.continuous[j] {
             return turned_toward(start, goal);
@@ -1388,6 +1416,7 @@ impl Robot {
 
     /// Joint `j`'s value `goal` and, for a joint that turns, its turns two either way, those
     /// within its limits.
+    #[cfg(feature = "plan")]
     fn turns_within(&self, j: usize, goal: f32) -> impl Iterator<Item = f32> {
         let (lower, upper) = (self.lower[j], self.upper[j]);
         let most = if self.turns[j] { 2 } else { 0 };
@@ -1397,6 +1426,7 @@ impl Robot {
     }
 
     /// An `Error::Input` for a `start_limit_tolerance` no start can be corrected within.
+    #[cfg(feature = "plan")]
     pub(crate) fn check_start_limit_tolerance(tolerance: f32) -> error::Result<()> {
         ensure_input!(
             tolerance.is_finite() && tolerance >= 0.0,
@@ -1407,6 +1437,7 @@ impl Robot {
 
     /// Corrects a batch's starts within `tolerance`, keeping the original batch when none change.
     /// Zero leaves validation to the caller's strict path, without another pass over the starts.
+    #[cfg(feature = "plan")]
     pub(crate) fn correct_starts<'a, T: Clone>(
         &self,
         items: &'a [T],
@@ -1454,6 +1485,7 @@ impl Robot {
     }
 
     /// Whether `q` is within every joint's limits.
+    #[cfg(feature = "plan")]
     pub(crate) fn within(&self, q: &[f32]) -> bool {
         q.iter().enumerate().all(|(j, &v)| {
             let (lo, hi) = self.bounds(j);
@@ -1506,6 +1538,7 @@ impl Robot {
     /// An outer bound for hand `hand`'s IK targets. None for an absent hand, a chain with a
     /// prismatic or relockable joint, or fewer than two moving joints. The bound allows the
     /// full circle at every revolute joint, including joints with restricted travel.
+    #[cfg(feature = "plan")]
     #[must_use]
     pub fn hand_reach(&self, hand: usize) -> Option<crate::HandReach> {
         let mut path = Vec::new();
@@ -1521,6 +1554,7 @@ impl Robot {
     }
 
     /// The prefix of the part hand `hand`'s frame belongs to (`left_`), on a robot made of parts.
+    #[cfg(feature = "plan")]
     pub(crate) fn hand_prefix(&self, hand: usize) -> Option<&str> {
         let link = &self.links[self.ee_links[hand]].name;
         self.parts
@@ -1544,6 +1578,7 @@ impl Robot {
 
     /// Whether two hands share a joint, as the arms on a mobile base or a torso do: IK then
     /// solves their targets as one system.
+    #[cfg(feature = "plan")]
     pub(crate) fn hands_share_joints(&self) -> bool {
         let joints: Vec<Vec<usize>> = (0..self.hands()).map(|h| self.hand_joints(h)).collect();
         joints.iter().enumerate().any(|(h, a)| {
@@ -1596,6 +1631,7 @@ impl Robot {
     }
 
     /// The joints other hands move and hand `hand` does not, sorted: they wait while it works.
+    #[cfg(feature = "plan")]
     pub(crate) fn idle_joints(&self, hand: usize) -> Vec<usize> {
         let mine = self.hand_joints(hand);
         let mut others: Vec<usize> = (0..self.hands())
@@ -1842,7 +1878,7 @@ impl Robot {
         closed_gap: f32,
         closed: &HashMap<String, f32>,
     ) -> bool {
-        if closed_gap > crate::surface::smallest_gap(capacity) {
+        if closed_gap > crate::gripper::smallest_gap(capacity) {
             return false;
         }
         let frame = &self.links[self.ee_links[hand]];
@@ -2727,6 +2763,7 @@ fn kinematics(desc: &RobotDescription, o: &RobotOptions) -> Result<Robot> {
         locked,
         parts: vec![],
         dynamics: dynamics::Model::default(),
+        cached_dynamics: None,
     })
 }
 
@@ -3002,12 +3039,19 @@ impl Robot {
 }
 
 /// `v` turned by whole turns to lie within half a turn of `from`.
+#[cfg(feature = "plan")]
 fn turned_toward(from: f32, v: f32) -> f32 {
     use std::f32::consts::{PI, TAU};
     from + (v - from + PI).rem_euclid(TAU) - PI
 }
 
 impl Robot {
+    /// Rebuilds the cached rigid-body dynamics tree after loading, attaching, detaching, or
+    /// relocking joints.
+    fn refresh_dynamics(&mut self) {
+        self.cached_dynamics = Dynamics::new(self, None).map(Arc::new);
+    }
+
     /// Each joint's least and greatest torque (force, for a prismatic joint), N m or N: its
     /// description's or [`JointLimits::torque`]; infinite where there is none. A joint that
     /// others follow (mimics, a loop's passive joints) bears their torques too.
@@ -3016,12 +3060,14 @@ impl Robot {
         &self.dynamics.torque
     }
 
-    /// The torques (forces, for prismatic joints) that move the robot through `state`'s
+    /// Writes the torques (forces, for prismatic joints) that move the robot through `state`'s
     /// position at its velocities and accelerations, under the gravity of
-    /// [`RobotOptions::torque`]: its inverse dynamics, by the recursive Newton-Euler algorithm,
-    /// with each joint's armature. An `Error::Input` where the robot was loaded without torque
-    /// limits, or the state's sizes are not the robot's joints.
-    pub fn torque(&self, state: &JointState) -> error::Result<Vec<f32>> {
+    /// [`RobotOptions::torque`], into `out`: its inverse dynamics by the recursive Newton-Euler
+    /// algorithm, with each joint's armature. Reuses the prebuilt rigid-body tree and a
+    /// thread-local workspace so steady-state calls in a fixed-rate control loop make no heap
+    /// allocations. An `Error::Input` where the robot was loaded without torque limits, or
+    /// `state` or `out` does not match the robot's joints.
+    pub fn torque_into(&self, state: &JointState, out: &mut [f32]) -> error::Result<()> {
         let n = self.dof();
         ensure_input!(
             [&state.position, &state.velocity, &state.acceleration]
@@ -3029,19 +3075,40 @@ impl Robot {
                 .all(|v| v.len() == n),
             "a state needs {n} positions, velocities and accelerations"
         );
-        let dynamics = Dynamics::new(self, None).ok_or_else(|| {
+        ensure_input!(
+            out.len() == n,
+            "torque output has {} entries, expected {n}",
+            out.len()
+        );
+        let dynamics = self.cached_dynamics.as_deref().ok_or_else(|| {
             input!("the robot was loaded without torque limits: set RobotOptions::torque")
         })?;
-        let mut ws = dynamics.workspace(self);
-        let mut out = vec![0.0; n];
-        dynamics.inverse(
-            self,
-            &state.position,
-            &state.velocity,
-            &state.acceleration,
-            &mut ws,
-            &mut out,
-        );
+        thread_local! {
+            static WORKSPACE: RefCell<dynamics::InverseWorkspace> =
+                RefCell::new(dynamics::InverseWorkspace::default());
+        }
+        WORKSPACE.with(|cell| {
+            let mut ws = cell.borrow_mut();
+            dynamics.inverse(
+                self,
+                &state.position,
+                &state.velocity,
+                &state.acceleration,
+                &mut ws,
+                out,
+            );
+        });
+        Ok(())
+    }
+
+    /// The torques (forces, for prismatic joints) that move the robot through `state`'s
+    /// position at its velocities and accelerations, under the gravity of
+    /// [`RobotOptions::torque`]: its inverse dynamics, by the recursive Newton-Euler algorithm,
+    /// with each joint's armature. An `Error::Input` where the robot was loaded without torque
+    /// limits, or the state's sizes are not the robot's joints.
+    pub fn torque(&self, state: &JointState) -> error::Result<Vec<f32>> {
+        let mut out = vec![0.0; self.dof()];
+        self.torque_into(state, &mut out)?;
         Ok(out)
     }
 }

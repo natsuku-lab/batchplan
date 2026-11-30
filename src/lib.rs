@@ -3,15 +3,20 @@
 //!
 //! - **Batch-first.** Every query covers many seeds, problems and worlds at once; a [`Device`]
 //!   checks each batch and runs it in parallel on a GPU or on all CPU cores.
-//! - **Separate algorithms over shared types.** [`ik`], [`trajopt`], [`tool_path`], [`task`],
-//!   [`timing`], [`datagen`] and the exporters ([`npy`], `lerobot`) are independent modules that
-//!   take a `Device` and exchange the [`types`]; there are no planner plugins or runtime
-//!   configuration. Results keep the problems they answer (`solved()`).
+//! - **Separate algorithms over shared types.** `ik`, `trajopt`, `tool_path`, `task`, [`timing`],
+//!   `datagen` and the exporters (`npy`, `lerobot`) are independent modules (the planning,
+//!   grasping and export modules behind the default `plan` feature) that take a `Device` and
+//!   exchange the [`types`]; there are no planner plugins or runtime configuration. Results keep
+//!   the problems they answer (`solved()`).
 //! - **Standalone.** No middleware. Robots load from URDF, MJCF or OpenUSD; collision spheres are
-//!   fitted to their geometry or loaded from a committed collision-model file. Datasets export to
-//!   LeRobot v3.0 with the optional `lerobot` feature.
+//!   fitted to their geometry or loaded from a committed collision-model file. Onboard controllers
+//!   can disable default features (`default-features = false`) for kinematics, inverse dynamics
+//!   ([`Robot::torque`]), trajectory evaluation/braking, and CPU collision checking without
+//!   compiling the planners. Datasets export to LeRobot v3.0 with the optional `lerobot` feature.
 //!
 //! ```no_run
+//! # #[cfg(feature = "plan")]
+//! # fn main() -> anyhow::Result<()> {
 //! use batchplan::{Device, PlanOptions, PlanProblem, Robot, RobotOptions, World};
 //! let robot = Robot::load("assets/ur5e/ur_description/urdf/ur5e.urdf", &RobotOptions::default())?;
 //! let device = Device::gpu(&robot)?;
@@ -20,7 +25,10 @@
 //! let problems = vec![PlanProblem::new(0, robot.default_q(), goal)];
 //! let result = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default())?;
 //! println!("solved: {}", result.best(0).is_some());
-//! # anyhow::Ok(())
+//! # Ok(())
+//! # }
+//! # #[cfg(not(feature = "plan"))]
+//! # fn main() {}
 //! ```
 
 // The library's own rules: from Google's Rust style guide, documented public items, `#[must_use]`
@@ -28,48 +36,71 @@
 // `pub(crate)`, no `unsafe` but the one block that builds the kernels without naga's loop
 // counters (`gpu::build_kernels`), and no environment variables read (clippy.toml).
 #![warn(missing_docs, missing_debug_implementations, unreachable_pub)]
+#![cfg_attr(
+    not(feature = "plan"),
+    allow(
+        rustdoc::broken_intra_doc_links,
+        reason = "core docs cross-reference optional `plan` items"
+    )
+)]
 #![deny(unsafe_code)]
 #![warn(clippy::must_use_candidate, clippy::return_self_not_must_use)]
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::disallowed_methods))]
 
 mod constraint;
 mod cpu;
+#[cfg(feature = "plan")]
 pub mod datagen;
 mod description;
 pub mod device;
 mod dynamics;
+#[cfg(feature = "plan")]
 mod edges;
 pub mod error;
 #[cfg(feature = "gpu")]
 mod gpu;
 mod gripper;
+#[cfg(feature = "plan")]
 mod handover;
 mod held;
+#[cfg(feature = "plan")]
 pub mod ik;
+#[cfg(feature = "plan")]
 pub mod join;
+#[cfg(feature = "plan")]
 mod lanes;
 #[cfg(feature = "lerobot")]
 pub mod lerobot;
+#[cfg(feature = "plan")]
 pub mod live;
 mod loops;
-pub mod meshes;
+mod meshes;
 mod mjcf;
+#[cfg(feature = "plan")]
 pub mod npy;
 mod pairs;
+#[cfg(feature = "plan")]
 mod reach;
+#[cfg(feature = "plan")]
 mod rest;
 pub mod rng;
 pub mod robot;
+#[cfg(feature = "plan")]
 pub mod rrt;
 pub mod sdf;
+#[cfg(feature = "plan")]
 pub mod shortcut;
 pub mod spheres;
 mod spline;
+#[cfg(feature = "plan")]
 mod surface;
+#[cfg(feature = "plan")]
 pub mod task;
 pub mod timing;
+#[cfg(feature = "plan")]
 pub mod tool_path;
 mod topp;
+#[cfg(feature = "plan")]
 pub mod trajopt;
 pub mod types;
 mod urdf;
@@ -83,16 +114,22 @@ pub use device::{CollisionWeights, Contact, Device, Evaluation, Worlds};
 pub use dynamics::{Inertial, TorqueOptions};
 pub use error::Error;
 pub use gripper::{Gripper, GripperCalibration};
+#[cfg(feature = "plan")]
 pub use handover::{Handover, handover, handover_grasps, handover_poses};
 pub use held::{Grip, Held};
+#[cfg(feature = "plan")]
 pub use ik::{IkFailure, IkOptions, IkProblem, IkResult, solve_ik};
+#[cfg(feature = "plan")]
 pub use join::{JoinOptions, JoinResult, Sequence, join};
+#[cfg(feature = "plan")]
 pub use live::{
     Detour, FollowStatus, Follower, FollowerOptions, ServoOptions, ServoStatus, ServoStep, Tick,
     servo,
 };
 pub use meshes::{Clearance, MeshModel};
+#[cfg(feature = "plan")]
 pub use reach::HandReach;
+#[cfg(feature = "plan")]
 pub use rest::{
     Blocking, Fall, Rest, RestFailure, RestOptions, RestProblem, falls_into, rest_failures,
     rests_on,
@@ -100,26 +137,32 @@ pub use rest::{
 pub use robot::{
     AttachedObject, CollisionModel, Frame, HandSphere, JointLimits, Part, Robot, RobotOptions,
 };
+#[cfg(feature = "plan")]
 pub use rrt::{RrtOptions, RrtProblem, RrtResult};
 pub use sdf::{
     DepthFilter, DepthImage, Intrinsics, MapCounts, Occlusion, OccupancyMap, OnShape, RobotMask,
     SdfGrid, SdfOptions, Weighing,
 };
+#[cfg(feature = "plan")]
 pub use shortcut::ShortcutOptions;
 pub use spheres::{
     IgnoreReason, IgnoredPair, LinkQualification, PairMeshes, Qualification, QualifyOptions,
     SphereBudget, SphereOptions,
 };
+#[cfg(feature = "plan")]
 pub use surface::{Grasp, Surface, SurfaceGraspOptions, grasps_on};
+#[cfg(feature = "plan")]
 pub use task::{
     CandidateStop, HandGrasps, Hold, Pick, PickBody, Place, Pull, Release, ShapeGraspOptions,
     TaskFailure, TaskOptions, TaskPlan, TaskResult, TaskStep, Turn, grasps, pick, place,
     place_poses, pull, turn,
 };
 pub use timing::{HandSpeed, JointState, Near, PathTiming, Trajectory, time};
+#[cfg(feature = "plan")]
 pub use tool_path::{
     HandPath, PoseTolerance, ToolPath, ToolPathOptions, ToolPathResult, ToolPathStop, follow,
 };
+#[cfg(feature = "plan")]
 pub use trajopt::{Goal, PlanFailure, PlanOptions, PlanProblem, PlanResult, plan};
 pub use types::{JointTrajectory, Pose, Screw, Solved, StartMotion};
 pub use world::{Body, Bounds, Distance, Obstacle, Touch, World};
@@ -128,7 +171,7 @@ pub use world::{Body, Bounds, Distance, Obstacle, Touch, World};
 pub use glam;
 
 /// Compiles the code in the README and the guides under `docs/`.
-#[cfg(doctest)]
+#[cfg(all(doctest, feature = "plan"))]
 mod guides {
     #[cfg(feature = "lerobot")]
     #[doc = include_str!("../README.md")]

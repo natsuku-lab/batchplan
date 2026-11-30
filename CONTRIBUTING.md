@@ -8,7 +8,8 @@ Thanks for helping. Issues and pull requests are welcome at
 ```bash
 cargo build --release --all-targets --features lerobot,usd
 BATCHPLAN_REQUIRE_GPU=1 cargo test --release --features lerobot,usd   # fails rather than skips the GPU tests without an adapter
-cargo test --release --no-default-features                            # the CPU-only build
+cargo test --release --no-default-features --features plan            # the CPU-only planner build
+cargo test --release --no-default-features                            # the onboard control build (no planners or GPU)
 cargo clippy --release --all-targets --features lerobot,usd           # zero warnings; CI denies them
 cargo doc --no-deps --features lerobot,usd                            # zero warnings
 (cd demos && cargo clippy --release --all-targets)                    # the Rerun demos, a crate of their own

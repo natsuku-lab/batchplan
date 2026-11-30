@@ -2,7 +2,7 @@
 
 What the test suite pins down, so you know what to rely on.
 
-`BATCHPLAN_REQUIRE_GPU=1 cargo test --release` runs every test, including the code in these guides, which compiles as doctests. `--features lerobot` adds the export tests and the README's and training-data guide's code, `--features usd` the OpenUSD tests, and `--no-default-features` runs the CPU-only build's. All configurations pass on a Ryzen AI Max+ 395 with a Radeon 8060S (Vulkan) and on an M4 Pro (Metal); CI runs them on Linux with the kernels on Mesa's llvmpipe. Earlier versions also passed on an NVIDIA T4 (Vulkan).
+`BATCHPLAN_REQUIRE_GPU=1 cargo test --release` runs every test, including the code in these guides, which compiles as doctests. `--features lerobot` adds the export tests and the README's and training-data guide's code, `--features usd` the OpenUSD tests, `--no-default-features --features plan` the CPU-only planner build's, and `--no-default-features` the onboard control build's. All configurations pass on a Ryzen AI Max+ 395 with a Radeon 8060S (Vulkan) and on an M4 Pro (Metal); CI runs them on Linux with the kernels on Mesa's llvmpipe. Earlier versions also passed on an NVIDIA T4 (Vulkan).
 
 ## Devices agree
 
@@ -174,7 +174,8 @@ What the test suite pins down, so you know what to rely on.
 ```bash
 BATCHPLAN_REQUIRE_GPU=1 cargo test --release                       # fail instead of skipping GPU tests without a GPU
 BATCHPLAN_REQUIRE_GPU=1 cargo test --release --features lerobot,usd
-cargo test --release --no-default-features                         # the CPU-only build
+cargo test --release --no-default-features --features plan          # the CPU-only planner build
+cargo test --release --no-default-features                         # the onboard control build
 ```
 
 Without `BATCHPLAN_REQUIRE_GPU`, tests that need a GPU skip silently when no adapter exists. `scripts/validate_lerobot.py` and `scripts/validate_usd.py` check exports and USD loading against the reference Python packages (`lerobot`, Pixar's `usd-core`) in a virtual environment. The first also loads datasets with the camera videos `scripts/replay_mujoco.py` renders.

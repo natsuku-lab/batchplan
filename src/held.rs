@@ -1,3 +1,10 @@
+#![cfg_attr(
+    not(feature = "plan"),
+    allow(
+        dead_code,
+        reason = "multi-hand hold planning helpers are used under `plan`"
+    )
+)]
 //! A hand holding an object ([`Held`]), for every call that solves, plans or follows with one: each
 //! object fitted with spheres once, a device holding it on the same hardware, and a call's items
 //! grouped by what they hold, a batch for each. Hands that hold one object together

@@ -469,38 +469,10 @@ impl Grasp {
 /// surface is and how it faces.
 const SUPPORT: usize = 3;
 
-/// The nearest two patches may be (meters): closer, they are one surface's noise, not two sides.
-const THINNEST: f32 = 0.0025;
+use crate::gripper::{OPENINGS, THINNEST, last_opening};
 
 /// How far a hand that is not clear is drawn back at a time (meters).
 const BACK: f32 = 0.002;
-
-/// How many openings fingers that may come in narrower ([`SurfaceGraspOptions::narrow`]) are tried
-/// at, evenly from as far as they open to closed: few enough that a call's grasps share them, and 5
-/// mm apart for a hand that opens 8 cm, a quarter of a fingertip's patch to each finger.
-const OPENINGS: i32 = 16;
-
-/// The smallest contact or preshape whose width a measured hand must be able to reach.
-pub(crate) fn smallest_gap(capacity: f32) -> f32 {
-    let step = capacity / (2 * OPENINGS) as f32;
-    THINNEST.min(capacity - 2.0 * last_opening(capacity, THINNEST, step) as f32 * step)
-}
-
-fn last_opening(capacity: f32, width: f32, step: f32) -> i32 {
-    (((capacity - width) / 2.0 / step + 1e-3) as i32).clamp(0, OPENINGS - 1)
-}
-
-/// The openings a hand whose pads stand `gap` apart as loaded and that grasps up to `capacity`
-/// comes in at where it may come in narrower, widest first, as [`narrowed`] steps them: `gap`,
-/// then 15/16 of `capacity` and each sixteenth of it less, to 1/16.
-pub(crate) fn openings(gap: f32, capacity: f32) -> Vec<f32> {
-    let step = capacity / (2 * OPENINGS) as f32;
-    let at = |k: i32| {
-        let origin = if k > 0 { capacity } else { gap };
-        origin - 2.0 * k as f32 * step
-    };
-    (0..OPENINGS).map(at).collect()
-}
 
 /// How [`grasps_on`] proposes grasps of what cameras see for a parallel gripper whose IK frame
 /// lies between its fingertips, its z axis pointing out of the hand and its y axis along the
