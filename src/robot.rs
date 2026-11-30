@@ -1282,6 +1282,12 @@ impl Robot {
         &self.dof_names
     }
 
+    /// Every link of the robot, by name, in tree order.
+    #[must_use]
+    pub fn link_names(&self) -> Vec<&str> {
+        self.links.iter().map(|l| l.name.as_str()).collect()
+    }
+
     /// Each joint's lower position limit (radians, or meters for prismatic joints).
     #[must_use]
     pub fn lower(&self) -> &[f32] {

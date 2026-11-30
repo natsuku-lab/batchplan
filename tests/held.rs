@@ -273,6 +273,9 @@ fn each_tool_path_holds_its_own_object() {
                     waypoints: vec![s.robot.ee_pose(s.goal(i), 0)],
                     hold: vec![],
                     holding,
+                    also: vec![],
+                    tool_offset: None,
+                    tolerance: None,
                 })
                 .collect();
             let all = batchplan::follow(&device, &worlds, &paths, &o).unwrap();
@@ -430,6 +433,9 @@ fn a_world_lets_what_a_hand_comes_to_hold_touch_an_obstacle() {
             waypoints: vec![s.robot.ee_pose(&s.ready, 0)],
             hold: vec![],
             holding: Some(held.clone()),
+            also: vec![],
+            tool_offset: None,
+            tolerance: None,
         };
         let paths = [lower(0), lower(1)];
         let o = ToolPathOptions::default();
@@ -520,6 +526,9 @@ fn a_hold_checks_the_fingers_where_they_closed() {
         waypoints: vec![up],
         hold: vec![],
         holding: Some(holding),
+        also: vec![],
+        tool_offset: None,
+        tolerance: None,
     };
     let o = ToolPathOptions::default();
     for device in common::devices(&robot) {
@@ -639,6 +648,9 @@ fn a_held_plate_passes_a_neighbor_a_few_millimeters_away_with_finer_spheres() {
             waypoints: vec![Pose::new(hand.position - toward * 0.05, hand.rotation)],
             hold: vec![],
             holding: Some(plate(spheres)),
+            also: vec![],
+            tool_offset: None,
+            tolerance: None,
         };
         // Or held within 4 mm of it, which leaves some of it outside them.
         let held_in = SphereOptions {

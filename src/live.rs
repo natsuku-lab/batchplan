@@ -523,6 +523,7 @@ impl Follower {
                 hold: vec![],
                 constraints: self.o.constraints.clone(),
                 holding: self.o.holding.clone(),
+                tool_offsets: vec![],
             };
             let options = PlanOptions {
                 time_budget: Some(Duration::from_secs_f32(self.o.budget.max(1e-3))),
@@ -634,6 +635,7 @@ impl Follower {
                 hold: vec![],
                 constraints: self.o.constraints.clone(),
                 holding: self.o.holding.clone(),
+                tool_offsets: vec![],
             };
             let options = PlanOptions {
                 time_budget: Some(Duration::from_secs_f32(self.o.budget.max(1e-3))),

@@ -466,6 +466,8 @@ macro_rules! world_sphere {
     (
         $robot:ident,
         $w:ident,
+        $shift:expr,
+        $margin:expr,
         $sc:ident,
         $s:ident,
         $link:ident,
@@ -477,9 +479,9 @@ macro_rules! world_sphere {
         $force:ident,
         $moment:ident
     ) => {{
-        let d = $dist - $robot.spheres[$s].radius;
+        let d = $dist - $robot.spheres[$s].radius - $shift;
         $wmin = $wmin.min(d);
-        let pen = $w.margin - d;
+        let pen = $margin - d;
         if pen > 0.0 {
             $cost += $w.world * pen * pen;
             if GRADIENT {
@@ -551,16 +553,34 @@ fn collision<const GRADIENT: bool, const CLEARANCE: bool>(
                 if world.primitive_touch.contains(j, link) {
                     continue;
                 }
+                let (shift, pair_margin, pair_gate) = match world.primitive_touch.guard(j, link) {
+                    None => (0.0, w.margin, world_gate),
+                    Some(c) if c <= 0.0 => (c, 0.0, 0.0),
+                    Some(c) => (c, w.margin, world_gate),
+                };
                 let o = &world.primitives[j];
-                let gap = obstacle_distance(o, &bc).0 - b[3];
-                if gap > world_gate {
+                let gap = obstacle_distance(o, &bc).0 - b[3] - shift;
+                if gap > pair_gate {
                     wmin = wmin.min(gap);
                     continue;
                 }
                 for s in first as usize..(first + count) as usize {
                     let (dist, g) = obstacle_distance(o, &sc[s]);
                     world_sphere!(
-                        robot, w, sc, s, link, dist, g, cost, wmin, touched, force, moment
+                        robot,
+                        w,
+                        shift,
+                        pair_margin,
+                        sc,
+                        s,
+                        link,
+                        dist,
+                        g,
+                        cost,
+                        wmin,
+                        touched,
+                        force,
+                        moment
                     );
                 }
             }
@@ -692,16 +712,34 @@ fn grid_run<const GRADIENT: bool>(
         if world.grid_touch.contains(j, link) {
             continue;
         }
+        let (shift, pair_margin, pair_gate) = match world.grid_touch.guard(j, link) {
+            None => (0.0, w.margin, world_gate),
+            Some(c) if c <= 0.0 => (c, 0.0, 0.0),
+            Some(c) => (c, w.margin, world_gate),
+        };
         let g = &world.grids[j];
-        let gap = grid_gap(&g.bounds, bc, radius);
-        if gap > world_gate {
+        let gap = grid_gap(&g.bounds, bc, radius) - shift;
+        if gap > pair_gate {
             wmin = wmin.min(gap);
             continue;
         }
         for s in first as usize..(first + count) as usize {
             let (dist, gradient) = world::sdf_distance(g.rot, g.center, &g.grid, sc[s]);
             world_sphere!(
-                robot, w, sc, s, link, dist, gradient, cost, wmin, touched, force, moment
+                robot,
+                w,
+                shift,
+                pair_margin,
+                sc,
+                s,
+                link,
+                dist,
+                gradient,
+                cost,
+                wmin,
+                touched,
+                force,
+                moment
             );
         }
     }
@@ -729,6 +767,7 @@ pub(crate) fn contacts(robot: &Robot, world: &CpuWorld, fk: &Fk, within: f32) ->
                 if world.touch.contains(k, link) {
                     continue;
                 }
+                let shift = world.touch.guard(k, link).unwrap_or(0.0);
                 let value = |p: Vec3| match run.grids {
                     true => {
                         let g = &world.grids[j];
@@ -738,7 +777,7 @@ pub(crate) fn contacts(robot: &Robot, world: &CpuWorld, fk: &Fk, within: f32) ->
                 };
                 let mut distance = FAR;
                 for s in first as usize..(first + count) as usize {
-                    distance = distance.min(value(center(s)) - robot.spheres[s].radius);
+                    distance = distance.min(value(center(s)) - robot.spheres[s].radius - shift);
                 }
                 if distance < within {
                     out.push(Contact::World {
@@ -772,7 +811,7 @@ pub(crate) fn contacts(robot: &Robot, world: &CpuWorld, fk: &Fk, within: f32) ->
 /// Rotation vector (axis * angle) of `r`. Must stay in sync with `rot_log` in kernels.wgsl.
 /// Pinned into `pose_error`, as `chol6` is into `hand_system`.
 #[inline(always)]
-fn rot_log(r: Mat3) -> (Vec3, f32) {
+pub(crate) fn rot_log(r: Mat3) -> (Vec3, f32) {
     let m = |row: usize, col: usize| r.col(col)[row];
     let cos_t = ((m(0, 0) + m(1, 1) + m(2, 2) - 1.0) * 0.5).clamp(-1.0, 1.0);
     let v = 0.5 * Vec3::new(m(2, 1) - m(1, 2), m(0, 2) - m(2, 0), m(1, 0) - m(0, 1));
@@ -1136,6 +1175,19 @@ fn ik_step(
     moved > IK_REST
 }
 
+/// One active task-space row for [`Reach::reach_rows`]: linear (`angular = false`) or angular
+/// (`angular = true`), projected along unit world vector `direction` at `ee` (with tracked point
+/// `point` in world coordinates for linear rows) and residual `residual` (already scaled by
+/// `rotation_weight` when angular).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TaskRow {
+    pub(crate) ee: usize,
+    pub(crate) point: Vec3,
+    pub(crate) direction: Vec3,
+    pub(crate) residual: f32,
+    pub(crate) angular: bool,
+}
+
 /// Damped least squares toward one hand's pose with nothing else in the step: how a tool path
 /// (`tool_path`) moves from one configuration to the next. One per path, reused along it.
 pub(crate) struct Reach {
@@ -1145,6 +1197,12 @@ pub(crate) struct Reach {
     /// [`Reach::within`]'s step while [`Reach::hold`] solves it: sized at its first call, so a
     /// reach that meets no limit, and a servo step, allocate nothing for it.
     bounded: Vec<f32>,
+    /// Scratch buffers for [`Reach::reach_rows`], sized lazily on first use.
+    rows: Vec<TaskRow>,
+    rjac: Vec<f32>,
+    rnormal: Vec<f32>,
+    rrhs: Vec<f32>,
+    rrest: Vec<f32>,
     /// Whether a step of the reaches since [`Reach::clamped`] was last asked was clamped to the
     /// joints' ranges.
     clamped: bool,
@@ -1158,6 +1216,11 @@ impl Reach {
             jac: vec![0.0; 6 * n],
             dq: vec![0.0; n],
             bounded: vec![],
+            rows: vec![],
+            rjac: vec![],
+            rnormal: vec![],
+            rrhs: vec![],
+            rrest: vec![],
             clamped: false,
         }
     }
@@ -1291,6 +1354,218 @@ impl Reach {
         robot.fk_into(q, &mut self.fk);
         let ee = robot.ee_links[hand];
         Pose::new(self.fk.pos[ee], Quat::from_mat3(&self.fk.rot[ee]))
+    }
+
+    /// Runs FK at `q` into the reach's scratch buffer and hands it to `f`.
+    #[inline]
+    pub(crate) fn with_fk<R>(&mut self, robot: &Robot, q: &[f32], f: impl FnOnce(&Fk) -> R) -> R {
+        robot.fk_into(q, &mut self.fk);
+        f(&self.fk)
+    }
+
+    /// Steps `q` toward task-space rows supplied by `build(&fk, &mut rows) -> bool` (returning
+    /// `true` once converged), using damped least squares on the active rows and optional
+    /// active-set joint-limit projection (`within`). Moving only joints `moving` marks where
+    /// given.
+    pub(crate) fn reach_rows(
+        &mut self,
+        robot: &Robot,
+        q: &mut [f32],
+        o: &IkOptions,
+        moving: Option<&[bool]>,
+        within: bool,
+        mut build: impl FnMut(&Fk, &mut Vec<TaskRow>) -> bool,
+    ) -> bool {
+        let n = robot.dof();
+        let d2 = o.damping * o.damping;
+        for step in 0..=o.iterations {
+            robot.fk_into(q, &mut self.fk);
+            self.rows.clear();
+            if build(&self.fk, &mut self.rows) {
+                return true;
+            }
+            if step == o.iterations || self.rows.is_empty() {
+                break;
+            }
+            let m = self.rows.len();
+            self.rjac.clear();
+            self.rjac.resize(m * n, 0.0);
+            self.rrhs.clear();
+            for (r, row) in self.rows.iter().enumerate() {
+                self.rrhs.push(row.residual);
+                let out = &mut self.rjac[r * n..(r + 1) * n];
+                for (link_i, dof) in robot.chain(row.ee) {
+                    if let Some(allowed) = moving
+                        && !allowed[dof]
+                    {
+                        continue;
+                    }
+                    let rate = self.fk.rate(
+                        link_i,
+                        &robot.links[link_i]
+                            .joint
+                            .actuation()
+                            .expect("chain links have moving joints")
+                            .1,
+                    );
+                    if row.angular {
+                        if !self.fk.slides[link_i] {
+                            let jo = rate * self.fk.axis[link_i] * o.rotation_weight;
+                            out[dof] += row.direction.dot(jo);
+                        }
+                    } else {
+                        let jp = rate * self.fk.dpoint(link_i, row.point);
+                        out[dof] += row.direction.dot(jp);
+                    }
+                }
+            }
+            self.rnormal.clear();
+            self.rnormal.resize(m * m, 0.0);
+            for r in 0..m {
+                let row = &self.rjac[r * n..(r + 1) * n];
+                for c in 0..=r {
+                    let other = &self.rjac[c * n..(c + 1) * n];
+                    let mut s = 0.0;
+                    for j in 0..n {
+                        s += row[j] * other[j];
+                    }
+                    if r == c {
+                        s += d2;
+                    }
+                    self.rnormal[r * m + c] = s;
+                    self.rnormal[c * m + r] = s;
+                }
+            }
+            chol(&mut self.rnormal, m);
+            self.rrest.clear();
+            self.rrest.extend_from_slice(&self.rrhs);
+            chol_solve(&self.rnormal, m, &mut self.rrest);
+            self.dq.fill(0.0);
+            add_jt(&self.rjac, &self.rrest, &mut self.dq);
+            let largest = self.dq.iter().fold(0.0f32, |mx, v| mx.max(v.abs()));
+            let mut scale = if largest > o.max_step {
+                o.max_step / largest
+            } else {
+                1.0
+            };
+            let past = |(j, (&qj, &d)): (usize, (&f32, &f32))| {
+                let (lo, hi) = robot.bounds(j);
+                let next = qj + d * scale;
+                next < lo || next > hi
+            };
+            if within && q.iter().zip(&self.dq).enumerate().any(past) {
+                scale = self.within_rows(robot, q, m, o, scale);
+            }
+            for (j, qj) in q.iter_mut().enumerate() {
+                let (lo, hi) = robot.bounds(j);
+                let next = *qj + self.dq[j] * scale;
+                *qj = next.clamp(lo, hi);
+                self.clamped |= *qj != next;
+            }
+        }
+        false
+    }
+
+    /// Active-set joint-limit projection for [`Reach::reach_rows`], analogous to [`Reach::within`].
+    fn within_rows(
+        &mut self,
+        robot: &Robot,
+        q: &[f32],
+        m: usize,
+        o: &IkOptions,
+        scale: f32,
+    ) -> f32 {
+        let n = robot.dof();
+        let d2 = o.damping * o.damping;
+        let bound = |j: usize, asked: f32| {
+            let (lo, hi) = robot.bounds(j);
+            let next = q[j] + asked * scale;
+            if next > hi {
+                Some((hi - q[j]) / scale)
+            } else if next < lo {
+                Some((lo - q[j]) / scale)
+            } else {
+                None
+            }
+        };
+        let mut step = std::mem::take(&mut self.bounded);
+        step.clear();
+        step.extend_from_slice(&self.dq);
+        for j in 0..n {
+            self.dq[j] = bound(j, step[j]).unwrap_or(f32::NAN);
+        }
+        let asked =
+            |jac: &[f32], j: usize, y: &[f32]| (0..m).map(|r| jac[r * n + j] * y[r]).sum::<f32>();
+        for _ in 0..2 * n {
+            // Solve for the remaining residual among free joints.
+            self.rrest.clear();
+            self.rrest.extend_from_slice(&self.rrhs);
+            for j in 0..n {
+                if !self.dq[j].is_nan() {
+                    let h = self.dq[j];
+                    for r in 0..m {
+                        self.rrest[r] -= self.rjac[r * n + j] * h;
+                    }
+                }
+            }
+            for r in 0..m {
+                for c in 0..=r {
+                    let mut s = 0.0;
+                    for j in 0..n {
+                        if self.dq[j].is_nan() {
+                            s += self.rjac[r * n + j] * self.rjac[c * n + j];
+                        }
+                    }
+                    if r == c {
+                        s += d2;
+                    }
+                    self.rnormal[r * m + c] = s;
+                    self.rnormal[c * m + r] = s;
+                }
+            }
+            chol(&mut self.rnormal, m);
+            chol_solve(&self.rnormal, m, &mut self.rrest);
+            let mut more = false;
+            for j in 0..n {
+                if self.dq[j].is_nan() {
+                    step[j] = asked(&self.rjac, j, &self.rrest);
+                    if let Some(at) = bound(j, step[j]) {
+                        self.dq[j] = at;
+                        more = true;
+                    }
+                }
+            }
+            if more {
+                continue;
+            }
+            let mut back: Option<(usize, f32)> = None;
+            for j in 0..n {
+                if self.dq[j].is_nan() {
+                    continue;
+                }
+                let free = asked(&self.rjac, j, &self.rrest);
+                let by = (free - self.dq[j]).abs();
+                if bound(j, free) != Some(self.dq[j]) && back.is_none_or(|(_, most)| by > most) {
+                    back = Some((j, by));
+                }
+            }
+            match back {
+                Some((j, _)) => self.dq[j] = f32::NAN,
+                None => break,
+            }
+        }
+        for j in 0..n {
+            if self.dq[j].is_nan() {
+                self.dq[j] = bound(j, step[j]).unwrap_or(step[j]);
+            }
+        }
+        self.bounded = step;
+        let largest = self.dq.iter().fold(0.0f32, |mx, v| mx.max(v.abs()));
+        if largest * scale > o.max_step {
+            o.max_step / largest
+        } else {
+            scale
+        }
     }
 
     /// How far hand `hand` is from `target` at `q`: meters, and radians.

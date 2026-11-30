@@ -117,6 +117,9 @@ fn main() -> Result<()> {
                     .collect(),
                 hold: vec![],
                 holding: None,
+                also: vec![],
+                tool_offset: None,
+                tolerance: None,
             }
         })
         .collect();

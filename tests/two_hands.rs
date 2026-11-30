@@ -476,12 +476,8 @@ fn a_follower_keeps_both_hands_on_what_it_holds() {
 /// Hand `hand`'s straight move from `start` through `waypoints`, holding `holding`.
 fn straight(start: &[f32], hand: usize, waypoints: Vec<Pose>, holding: Option<Held>) -> ToolPath {
     ToolPath {
-        world: 0,
-        start: start.to_vec(),
-        hand,
-        waypoints,
-        hold: vec![],
         holding,
+        ..ToolPath::new(0, start, hand, waypoints)
     }
 }
 

@@ -418,3 +418,372 @@ fn fingers_named_in_the_options_are_the_hands_fingers() {
         );
     }
 }
+
+#[test]
+fn guarded_clearance_allows_sliding_and_blocks_plunging_on_both_devices() {
+    let robot = common::panda().unwrap();
+    let q = robot.default_q();
+    let hand = robot.ee_pose(q, 0);
+    // Find the lowest sphere z of the hand at default_q so we can place a tabletop right under it.
+    let hand_links = robot.hand_links(0);
+    let tip_z = robot
+        .hand_spheres(0)
+        .iter()
+        .map(|s| (hand.position + (hand.rotation * s.center)).z - s.radius)
+        .fold(f32::INFINITY, f32::min);
+    // Tabletop pad under the hand whose top sits 6 mm ABOVE the lowest hand sphere (d = -6 mm).
+    let half_z = 0.02;
+    let table = Obstacle::cuboid(
+        Vec3::new(hand.position.x, hand.position.y, tip_z + 0.006 - half_z),
+        Vec3::new(0.12, 0.18, half_z),
+    );
+    // Deep tabletop 30 mm ABOVE the lowest hand sphere (unguarded d = -30 mm).
+    let deep_table = Obstacle::cuboid(
+        Vec3::new(hand.position.x, hand.position.y, tip_z + 0.030 - half_z),
+        Vec3::new(0.12, 0.18, half_z),
+    );
+    // Standoff table 10 mm BELOW the lowest hand sphere (unguarded d = +10 mm).
+    let near_table = Obstacle::cuboid(
+        Vec3::new(hand.position.x, hand.position.y, tip_z - 0.010 - half_z),
+        Vec3::new(0.12, 0.18, half_z),
+    );
+    // World 0: unguarded grazing table (collides at -6 mm).
+    let w_bare = World::new(vec![table.clone()]);
+    // World 1: guarded sliding -12 mm on grazing table (free: -6 mm >= -12 mm, d_eff = +6 mm).
+    let w_slide = World {
+        touch: vec![Touch::guarded(0, hand_links.iter().copied(), -0.012)],
+        ..World::new(vec![table])
+    };
+    // World 2: guarded sliding -12 mm on deep table (collides: -30 mm < -12 mm, d_eff = -18 mm).
+    let w_plunge = World {
+        touch: vec![Touch::guarded(0, hand_links.iter().copied(), -0.012)],
+        ..World::new(vec![deep_table.clone()])
+    };
+    // World 3: binary Touch on deep table (blindly allows plunging).
+    let w_binary = World {
+        touch: vec![Touch::new(0, hand_links.iter().copied())],
+        ..World::new(vec![deep_table])
+    };
+    // World 4: positive standoff +20 mm on near table 10 mm away (collides: +10 mm < +20 mm).
+    let w_standoff = World {
+        touch: vec![Touch::guarded(0, hand_links.iter().copied(), 0.020)],
+        ..World::new(vec![near_table])
+    };
+    let scenes = [w_bare, w_slide, w_plunge, w_binary, w_standoff];
+    let weights = CollisionWeights {
+        world: 100.0,
+        self_collision: 100.0,
+        margin: 0.012,
+        self_margin: 0.005,
+    };
+    let item_world = [0, 1, 2, 3, 4];
+    let qs: Vec<f32> = (0..5).flat_map(|_| q.iter().copied()).collect();
+    let devices = common::devices(&robot);
+    let mut evals = vec![];
+    for d in &devices {
+        let worlds = d.upload(&scenes).unwrap();
+        let eval = d.evaluate(&worlds, &item_world, &qs, &weights).unwrap();
+        let contacts = d.contacts(&worlds, &item_world, &qs, 0.0).unwrap();
+        // World 0: bare collides (-6 mm), non-zero cost, reported in contacts.
+        assert!(
+            eval.world_clearance[0] < -0.004,
+            "{}: {:?}",
+            d.name(),
+            eval.world_clearance
+        );
+        assert!(eval.cost[0] > 0.0);
+        assert!(!contacts[0].is_empty());
+        // World 1: guarded sliding (-12 mm) is FREE (+6 mm), ZERO cost (no repulsion while sliding), no contacts.
+        assert!(
+            eval.world_clearance[1] > 0.004,
+            "{}: sliding clearance {}",
+            d.name(),
+            eval.world_clearance[1]
+        );
+        assert_eq!(
+            eval.cost[1],
+            0.0,
+            "{}: sliding should have zero repulsion cost",
+            d.name()
+        );
+        assert!(contacts[1].is_empty(), "{}: {:?}", d.name(), contacts[1]);
+        // World 2: guarded sliding (-12 mm) BLOCKS plunging (-30 mm -> d_eff = -18 mm), non-zero cost & gradient.
+        assert!(
+            eval.world_clearance[2] < -0.015,
+            "{}: plunging clearance {}",
+            d.name(),
+            eval.world_clearance[2]
+        );
+        assert!(
+            eval.cost[2] > 0.0,
+            "{}: plunging must add penalty",
+            d.name()
+        );
+        assert!(
+            !contacts[2].is_empty(),
+            "{}: plunging must report contact",
+            d.name()
+        );
+        // World 3: binary Touch ignores deep plunge completely.
+        assert!(eval.world_clearance[3] > 0.0);
+        assert!(contacts[3].is_empty());
+        // World 4: positive standoff (+20 mm) flags obstacle 10 mm away as colliding (-10 mm).
+        assert!(
+            eval.world_clearance[4] < -0.008,
+            "{}: standoff clearance {}",
+            d.name(),
+            eval.world_clearance[4]
+        );
+        assert!(!contacts[4].is_empty());
+        // Slide along tabletop with follow (sideways 8 cm): succeeds on World 1, fails on World 0.
+        let across = batchplan::Pose::new(hand.position + Vec3::new(0.0, 0.08, 0.0), hand.rotation);
+        let plunge = batchplan::Pose::new(hand.position - Vec3::new(0.0, 0.0, 0.03), hand.rotation);
+        let paths = [
+            batchplan::ToolPath::new(0, q, 0, vec![across]),
+            batchplan::ToolPath::new(1, q, 0, vec![across]),
+            batchplan::ToolPath::new(1, q, 0, vec![plunge]),
+        ];
+        let moved =
+            batchplan::follow(d, &worlds, &paths, &batchplan::ToolPathOptions::default()).unwrap();
+        assert_eq!(moved.fraction[0], 0.0, "{}: bare start collides", d.name());
+        assert_eq!(
+            moved.fraction[1],
+            1.0,
+            "{}: guarded slide completes",
+            d.name()
+        );
+        assert!(
+            moved.fraction[2] < 1.0
+                && matches!(
+                    moved.stopped[2],
+                    Some(batchplan::ToolPathStop::Collision { .. })
+                ),
+            "{}: guarded plunge must stop on collision: {:?} ({})",
+            d.name(),
+            moved.stopped[2],
+            moved.fraction[2]
+        );
+        // Planning a sideways move while grazing the table succeeds on World 1 despite RRT's 15 mm
+        // clearance.
+        let problem = PlanProblem::new(1, q, across);
+        let planned = batchplan::plan(d, &worlds, &[problem], &PlanOptions::default()).unwrap();
+        assert!(
+            planned.best(0).is_some(),
+            "{}: guarded slide plan failed: {:?}",
+            d.name(),
+            planned.failures[0]
+        );
+        // L-BFGS (`seeds: 2`) validates a guarded sliding path whose clearance past the guard is
+        // +1 mm (smaller than SPLINE_MARGIN = 2 mm) at every sample (pure base-yaw rotation keeps
+        // Z constant), which would fail if `validate` subtracted `keep.margin(q)` from guarded
+        // pairs. Setting `control_points` or a small waypoint detour forces L-BFGS to run.
+        let mut q_yaw = q.to_vec();
+        q_yaw[0] += 0.08;
+        let mut tight_world = World::new(vec![scenes[0].obstacles[0].clone()]);
+        tight_world
+            .touch
+            .push(Touch::guarded(0, robot.hand_links(0), -0.007));
+        let tight_worlds = d.upload(&[tight_world]).unwrap();
+        let tight_plan = batchplan::plan(
+            d,
+            &tight_worlds,
+            &[PlanProblem::new(0, q, q_yaw)],
+            &PlanOptions {
+                seeds: 2,
+                rrt: batchplan::rrt::RrtOptions {
+                    max_iterations: 0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            tight_plan.best(0).is_some(),
+            "{}: guarded plan at +1 mm above negative guard failed: valid={:?}, fail={:?}",
+            d.name(),
+            tight_plan.valid,
+            tight_plan.failures[0]
+        );
+        evals.push(eval);
+    }
+    // CPU and GPU parity on costs, clearances and gradients with guarded clearances.
+    if evals.len() == 2 {
+        for i in 0..5 {
+            assert!(
+                (evals[0].world_clearance[i] - evals[1].world_clearance[i]).abs() < 1e-4,
+                "clearance mismatch at {i}: {} vs {}",
+                evals[0].world_clearance[i],
+                evals[1].world_clearance[i]
+            );
+            assert!(
+                (evals[0].cost[i] - evals[1].cost[i]).abs() < 1e-3 * (1.0 + evals[0].cost[i]),
+                "cost mismatch at {i}: {} vs {}",
+                evals[0].cost[i],
+                evals[1].cost[i]
+            );
+        }
+        for (j, (&a, &b)) in evals[0].gradient.iter().zip(&evals[1].gradient).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-2 * (1.0 + a.abs()),
+                "gradient mismatch at {j}: {a} vs {b}"
+            );
+        }
+    }
+}
+
+#[test]
+fn guarded_clearance_works_for_sdf_held_objects_and_mesh_model() {
+    let robot = common::panda().unwrap();
+    let q = robot.default_q();
+    let hand = robot.ee_pose(q, 0);
+    let hand_links: Vec<String> = robot.hand_links(0).into_iter().map(String::from).collect();
+    let min_z = robot
+        .hand_spheres(0)
+        .iter()
+        .map(|s| (hand.position + hand.rotation * s.center).z - s.radius)
+        .fold(f32::INFINITY, f32::min);
+    // 1. SDF grid obstacle with guarded sliding clearance on CPU and GPU.
+    let pad_center = Vec3::new(hand.position.x, hand.position.y, min_z - 0.025 + 0.004);
+    let pad_half = Vec3::new(0.06, 0.08, 0.025);
+    let verts: Vec<Vec3> = (0..8)
+        .map(|i| {
+            Vec3::new(
+                if i & 1 != 0 { pad_half.x } else { -pad_half.x },
+                if i & 2 != 0 { pad_half.y } else { -pad_half.y },
+                if i & 4 != 0 { pad_half.z } else { -pad_half.z },
+            )
+        })
+        .collect();
+    let grid = batchplan::SdfGrid::from_convex_hull(
+        &verts,
+        &batchplan::SdfOptions {
+            voxel: 0.01,
+            padding: 0.04,
+        },
+    )
+    .unwrap();
+    let sdf_obs =
+        Obstacle::from_grid(grid).placed(batchplan::Pose::new(pad_center, glam::Quat::IDENTITY));
+    let mut sdf_guarded = World::new(vec![sdf_obs.clone()]);
+    sdf_guarded
+        .touch
+        .push(Touch::guarded(0, hand_links.clone(), -0.025));
+    let mut sdf_deep = World::new(vec![sdf_obs.placed(batchplan::Pose::new(
+        pad_center + Vec3::new(0.0, 0.0, 0.035),
+        glam::Quat::IDENTITY,
+    ))]);
+    sdf_deep.touch.push(Touch::guarded(0, hand_links, -0.012));
+
+    // 2. Held object guarded against a surface via `Touch::held_guarded`.
+    let held_ball = Obstacle::sphere(Vec3::ZERO, 0.025);
+    let held = batchplan::Held {
+        hand: 0,
+        object: held_ball,
+        parts: vec![],
+        grasp: batchplan::Pose::IDENTITY,
+        also: vec![],
+        touch_links: vec![],
+        locked: Default::default(),
+        spheres: Default::default(),
+        carries: vec![],
+        payload: None,
+    };
+    let held_bottom = hand.position.z - 0.025;
+    let table_top = held_bottom + 0.005; // held box grazes 5 mm into the table
+    let table = Obstacle::cuboid(
+        Vec3::new(hand.position.x, hand.position.y, table_top - 0.02),
+        Vec3::new(0.08, 0.08, 0.02),
+    );
+    let mut held_world = World::new(vec![table]);
+    held_world.touch.push(Touch::held_guarded(0, 0, -0.012));
+    let mut held_plunge = World::new(vec![Obstacle::cuboid(
+        Vec3::new(hand.position.x, hand.position.y, held_bottom + 0.025 - 0.02),
+        Vec3::new(0.08, 0.08, 0.02),
+    )]);
+    held_plunge.touch.push(Touch::held_guarded(0, 0, -0.012));
+
+    let q2: Vec<f32> = [q, q].concat();
+    let q3: Vec<f32> = [q, q, q].concat();
+    let weights = CollisionWeights {
+        world: 100.0,
+        self_collision: 100.0,
+        margin: 0.015,
+        self_margin: 0.005,
+    };
+    let mut sdf_evals = Vec::new();
+    for d in common::devices(&robot) {
+        let worlds = d.upload(&[sdf_guarded.clone(), sdf_deep.clone()]).unwrap();
+        let eval = d.evaluate(&worlds, &[0, 1], &q2, &weights).unwrap();
+        assert!(
+            eval.world_clearance[0] > 0.0 && eval.cost[0] == 0.0,
+            "{}: guarded SDF graze should be free: c={}, cost={}",
+            d.name(),
+            eval.world_clearance[0],
+            eval.cost[0]
+        );
+        assert!(
+            eval.world_clearance[1] < 0.0 && eval.cost[1] > 0.0,
+            "{}: guarded SDF plunge should collide: c={}, cost={}",
+            d.name(),
+            eval.world_clearance[1],
+            eval.cost[1]
+        );
+        sdf_evals.push(eval);
+
+        // Held object guarded check via contacts_holding.
+        let hworlds = d
+            .upload(&[held_world.clone(), held_plunge.clone()])
+            .unwrap();
+        let c = d
+            .contacts_holding(&hworlds, &[0, 1], &q2, 0.0, &[Some(&held), Some(&held)])
+            .unwrap();
+        assert!(
+            c[0].is_empty(),
+            "{}: held_guarded graze should have no contacts: {:?}",
+            d.name(),
+            c[0]
+        );
+        assert!(
+            !c[1].is_empty(),
+            "{}: held_guarded plunge must report contact",
+            d.name()
+        );
+    }
+    if sdf_evals.len() == 2 {
+        for i in 0..2 {
+            assert!(
+                (sdf_evals[0].world_clearance[i] - sdf_evals[1].world_clearance[i]).abs() < 2e-4,
+                "SDF guard parity {i}: {} vs {}",
+                sdf_evals[0].world_clearance[i],
+                sdf_evals[1].world_clearance[i]
+            );
+        }
+    }
+
+    // 3. MeshModel reports 0.0 (collision) when a link plunges past a negative guard on both
+    //    solid primitives and SDF grids, and > 0.0 when clear of the guard.
+    let meshes = batchplan::MeshModel::try_new(&robot).unwrap();
+    let solid_plunge = {
+        let mut w = World::new(vec![Obstacle::cuboid(
+            Vec3::new(hand.position.x, hand.position.y, min_z + 0.04),
+            Vec3::new(0.08, 0.08, 0.04),
+        )]);
+        w.touch.push(Touch::guarded(0, robot.hand_links(0), -0.012));
+        w
+    };
+    let solid_safe = {
+        let mut w = World::new(vec![Obstacle::cuboid(
+            Vec3::new(hand.position.x, hand.position.y, min_z - 0.03),
+            Vec3::new(0.08, 0.08, 0.025),
+        )]);
+        w.touch.push(Touch::guarded(0, robot.hand_links(0), -0.012));
+        w
+    };
+    let mc = meshes
+        .clearance(&[solid_plunge, solid_safe, sdf_deep], &[0, 1, 2], &q3)
+        .unwrap();
+    assert_eq!(mc[0].world, 0.0, "MeshModel solid plunge must read 0.0");
+    assert!(mc[1].world > 0.01, "MeshModel solid safe must read > 0");
+    assert_eq!(mc[2].world, 0.0, "MeshModel SDF plunge must read 0.0");
+}

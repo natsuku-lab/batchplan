@@ -919,6 +919,7 @@ pub fn handover(
                 seed: Some(e.up.end().to_vec()),
                 hold: vec![],
                 holding: None,
+                tool_offsets: vec![],
             }
         })
         .collect();
@@ -988,13 +989,8 @@ pub fn handover(
             .map(|(path, fraction)| (fraction == 1.0 && !path.is_empty()).then_some(path))
             .collect())
     };
-    let path = |e: &Exchange, hand: usize, start: &[f32], to: Pose| ToolPath {
-        world: e.standing,
-        start: start.to_vec(),
-        hand,
-        waypoints: vec![to],
-        hold: vec![],
-        holding: None,
+    let path = |e: &Exchange, hand: usize, start: &[f32], to: Pose| {
+        ToolPath::new(e.standing, start, hand, vec![to])
     };
     let taking = going.iter().map(|e| {
         let object = standing[e.standing as usize]

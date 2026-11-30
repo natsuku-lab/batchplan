@@ -152,6 +152,9 @@ fn main() -> Result<()> {
                 waypoints: vec![Pose::new(to, pose.rotation)],
                 hold: vec![],
                 holding: None,
+                also: vec![],
+                tool_offset: None,
+                tolerance: None,
             }
         })
         .collect();

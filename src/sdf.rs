@@ -1716,6 +1716,42 @@ impl SdfGrid {
         Self::conservative(dims, o.voxel, origin, distances)
     }
 
+    /// A distance grid for the convex hull of `vertices`, as MuJoCo collides meshes: negative
+    /// inside the hull, erring toward collision as [`SdfGrid::from_mesh`] does. Refuses non-finite
+    /// vertices or points with no 3D convex hull.
+    pub fn from_convex_hull(vertices: &[Vec3], o: &SdfOptions) -> Result<Self> {
+        ensure_input!(
+            vertices.len() >= 4,
+            "a convex hull needs at least 4 vertices, got {}",
+            vertices.len()
+        );
+        ensure_input!(
+            vertices.iter().all(|v| v.is_finite()),
+            "mesh vertices must be finite"
+        );
+        let (verts, tris) = parry3d::transformation::try_convex_hull(vertices)
+            .map_err(|e| input!("no convex hull: {e}"))?;
+        let (lo, hi) = bounds(&verts);
+        let extent = (hi - lo).max_element() as f64;
+        let volume = tris
+            .iter()
+            .map(|&[a, b, c]| {
+                verts[a as usize].as_dvec3().dot(
+                    verts[b as usize]
+                        .as_dvec3()
+                        .cross(verts[c as usize].as_dvec3()),
+                )
+            })
+            .sum::<f64>()
+            .abs()
+            / 6.0;
+        ensure_input!(
+            extent > 0.0 && volume > 1e-9 * extent * extent * extent,
+            "vertices are degenerate or coplanar (no 3D convex hull)"
+        );
+        Self::from_mesh(&verts, &tris, o)
+    }
+
     /// The distance field of surface points, such as a point cloud. Voxels holding a point are
     /// solid; the inside of a closed surface reads as free beyond its shell of voxels.
     pub fn from_points(device: &Device, points: &[Vec3], o: &SdfOptions) -> Result<Self> {

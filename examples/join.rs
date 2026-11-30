@@ -95,6 +95,9 @@ fn main() -> Result<()> {
             waypoints: vec![to],
             hold: vec![],
             holding: None,
+            also: vec![],
+            tool_offset: None,
+            tolerance: None,
         };
         let followed = batchplan::follow(&device, &worlds, &[path], &o)?;
         Ok((followed.fraction[0] == 1.0).then(|| followed.paths[0].clone()))

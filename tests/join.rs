@@ -48,6 +48,9 @@ fn corner(device: &Device, worlds: &Worlds, down: f32, side: f32) -> (Vec<Vec<f3
             waypoints: vec![Pose::new(to, start.rotation)],
             hold: vec![],
             holding: None,
+            also: vec![],
+            tool_offset: None,
+            tolerance: None,
         };
         let followed = batchplan::follow(device, worlds, &[path], &o).unwrap();
         assert_eq!(followed.fraction[0], 1.0, "{:?}", followed.stopped[0]);
@@ -581,6 +584,9 @@ fn a_blend_is_checked_with_what_the_hand_holds() {
                 waypoints: vec![Pose::new(to, ready.rotation)],
                 hold: vec![],
                 holding: Some(held.clone()),
+                also: vec![],
+                tool_offset: None,
+                tolerance: None,
             };
             let o = ToolPathOptions::default();
             let followed = batchplan::follow(&device, &worlds, &[path], &o).unwrap();

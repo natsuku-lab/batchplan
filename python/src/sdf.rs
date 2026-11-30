@@ -571,6 +571,22 @@ impl SdfGrid {
             .map(|grid| Self(Arc::new(grid)))
     }
 
+    /// The distance field of the convex hull of `vertices` `(n, 3)`, as MuJoCo collides meshes.
+    /// `SdfOptions()` if not given.
+    #[staticmethod]
+    #[pyo3(signature = (vertices, options = None))]
+    fn from_convex_hull(
+        py: Python<'_>,
+        vertices: &Bound<'_, PyAny>,
+        options: Option<&SdfOptions>,
+    ) -> PyResult<Self> {
+        let vertices = Vec::<Vec3>::from_py(vertices)?;
+        let options = options.map(|o| o.0).unwrap_or_default();
+        py.detach(|| batchplan::SdfGrid::from_convex_hull(&vertices, &options))
+            .or_raise()
+            .map(|grid| Self(Arc::new(grid)))
+    }
+
     /// The distance field of surface points `(n, 3)`, such as a point cloud: voxels holding a
     /// point are solid. Built on `device`. `SdfOptions()` if not given.
     #[staticmethod]

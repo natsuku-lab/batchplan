@@ -1983,6 +1983,9 @@ fn line(robot: &Robot, device: &Device) -> (Trajectory, Vec3, Vec3) {
         waypoints: vec![to],
         hold: vec![],
         holding: None,
+        also: vec![],
+        tool_offset: None,
+        tolerance: None,
     };
     let result = batchplan::follow(device, &worlds, &[path], &ToolPathOptions::default()).unwrap();
     assert_eq!(result.fraction[0], 1.0, "{:?}", result.stopped[0]);
@@ -2376,6 +2379,9 @@ fn joined_into_a_move_in(
         waypoints: vec![Pose::new(bottom, ready.rotation)],
         hold: vec![],
         holding: None,
+        also: vec![],
+        tool_offset: None,
+        tolerance: None,
     };
     let moved = batchplan::follow(device, &worlds, &[path], &ToolPathOptions::default()).unwrap();
     assert_eq!(moved.fraction[0], 1.0, "{:?}", moved.stopped[0]);

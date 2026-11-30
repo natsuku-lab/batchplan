@@ -204,3 +204,98 @@ def test_scene_bodies_are_what_mujoco_compiles(tmp_path, capsys):
     paths = validate_bodies.own_scenes(tmp_path)
     matched = [validate_bodies.validate(path, rng) for path in paths]
     assert all(matched), capsys.readouterr().out
+
+
+def test_world_sync_from_mujoco_matches_live_geoms_and_excludes_robot(tmp_path):
+    import mujoco
+
+    import batchplan as bp
+
+    xml = """<mujoco model="sync_scene">
+  <compiler angle="degree"/>
+  <asset>
+    <mesh name="wedge" vertex="0 0 0  0.06 0 0  0 0.06 0  0 0 0.06"/>
+  </asset>
+  <worldbody>
+    <geom name="floor" type="plane" size="2 2 0.1"/>
+    <geom name="visual_only" type="sphere" size="0.5" pos="0 0 1" contype="0" conaffinity="0"/>
+    <body name="rack" pos="0.45 0.0 0.2" euler="0 0 30">
+      <geom name="rack_base" type="box" size="0.08 0.12 0.01"/>
+      <geom name="rack_post_l" type="cylinder" size="0.012 0.06" pos="0 0.1 0.07" euler="15 0 0"/>
+      <geom name="rack_post_r" type="cylinder" size="0.012 0.06" pos="0 -0.1 0.07" euler="-15 0 0"/>
+    </body>
+    <body name="flap" pos="0.3 0.25 0.15">
+      <joint name="flap_hinge" type="hinge" axis="1 0 0" range="-90 90"/>
+      <geom name="flap_plate" type="box" size="0.06 0.05 0.005" pos="0 0.05 0"/>
+    </body>
+    <body name="wedge_prop" pos="0.35 -0.2 0.05">
+      <freejoint/>
+      <geom name="wedge_geom" type="mesh" mesh="wedge"/>
+    </body>
+    <body name="held_prop" pos="0.2 0.0 0.3">
+      <freejoint/>
+      <geom type="cylinder" size="0.02 0.04"/>
+    </body>
+    <body name="arm_base" pos="0 0 0">
+      <geom type="box" size="0.05 0.05 0.05"/>
+      <body name="arm_link1" pos="0 0 0.1">
+        <joint name="arm_j1" axis="0 0 1" range="-180 180"/>
+        <geom type="capsule" fromto="0 0 0 0 0 0.2" size="0.03"/>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>"""
+    robot_xml = """<mujoco model="arm">
+  <compiler angle="degree"/>
+  <worldbody>
+    <body name="arm_base" pos="0 0 0">
+      <geom type="box" size="0.05 0.05 0.05"/>
+      <body name="arm_link1" pos="0 0 0.1">
+        <joint name="arm_j1" axis="0 0 1" range="-180 180"/>
+        <geom type="capsule" fromto="0 0 0 0 0 0.2" size="0.03"/>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>"""
+    scene = tmp_path / "sync_scene.xml"
+    scene.write_text(xml)
+    robot_path = tmp_path / "arm.xml"
+    robot_path.write_text(robot_xml)
+    model = mujoco.MjModel.from_xml_path(str(scene))
+    data = mujoco.MjData(model)
+    robot = bp.Robot.load(robot_path, bp.RobotOptions(ee_links=["arm_link1"]))
+
+    # Swing the hinged box flap to 60 deg and move the free wedge prop.
+    data.qpos[model.joint("flap_hinge").qposadr[0]] = np.deg2rad(60.0)
+    mujoco.mj_forward(model, data)
+
+    world = bp.World.sync_from_mujoco(model, data, robot=robot, exclude=["held_prop"])
+    assert len(world.named("floor")) == 1
+    assert len(world.named("rack")) == 3
+    assert len(world.named("flap")) == 1
+    assert len(world.named("wedge_prop")) == 1
+    # Robot, visual-only geom, and excluded body are omitted.
+    assert world.named("arm_base") == []
+    assert world.named("arm_link1") == []
+    assert world.named("held_prop") == []
+    assert world.named("visual_only") == []
+    assert len(world.obstacles) == 6
+
+    # Verify live flap position and rotated rack cylinders match MuJoCo geom_xpos to 1e-5 m.
+    flap_obs = world.obstacles[world.named("flap")[0]]
+    flap_gid = model.geom("flap_plate").id
+    np.testing.assert_allclose(flap_obs.pose.position, data.geom_xpos[flap_gid], atol=1e-5)
+    for rack_idx, gname in zip(
+        world.named("rack"), ("rack_base", "rack_post_l", "rack_post_r"), strict=True
+    ):
+        gid = model.geom(gname).id
+        obs = world.obstacles[rack_idx]
+        np.testing.assert_allclose(obs.pose.position, data.geom_xpos[gid], atol=1e-5)
+
+    # Swing flap to -45 deg and re-sync: obstacle tracks live pose directly.
+    data.qpos[model.joint("flap_hinge").qposadr[0]] = np.deg2rad(-45.0)
+    mujoco.mj_forward(model, data)
+    world2 = bp.World.sync_from_mujoco(model, data, robot=robot, exclude=["held_prop"])
+    flap_obs2 = world2.obstacles[world2.named("flap")[0]]
+    np.testing.assert_allclose(flap_obs2.pose.position, data.geom_xpos[flap_gid], atol=1e-5)
+    assert np.linalg.norm(flap_obs2.pose.position - flap_obs.pose.position) > 0.05

@@ -644,6 +644,7 @@ fn ik_matches_cpu() {
             seed: None,
             hold: vec![],
             holding: None,
+            tool_offsets: vec![],
         })
         .collect();
     // Both hands' targets at once: fewer seeds reach them.
@@ -770,6 +771,7 @@ fn ik_steps_of_hands_sharing_joints_match_cpu() {
                 seed: Some(random(&mut rng)),
                 hold: vec![],
                 holding: None,
+                tool_offsets: vec![],
             }
         })
         .collect();

@@ -1114,6 +1114,7 @@ fn ik_takes_the_solution_nearest_the_start() {
             seed: Some(start.to_vec()),
             hold: vec![],
             holding: None,
+            tool_offsets: vec![],
         };
         let solved =
             batchplan::solve_ik(&device, &uploaded, &[problem], &IkOptions::default()).unwrap();

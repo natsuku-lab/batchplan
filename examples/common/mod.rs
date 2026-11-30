@@ -461,11 +461,9 @@ pub fn tray_grip(
     let left = tray.mul_pose(grasp(1.0));
     let right = right.map_or_else(|| tray.mul_pose(grasp(-1.0)), |r| left.mul_pose(r));
     let problem = IkProblem {
-        world: 0,
         targets: vec![Some(left), Some(right)],
         seed: Some(seed.to_vec()),
-        hold: vec![],
-        holding: None,
+        ..IkProblem::new(0, Pose::IDENTITY)
     };
     let solved = batchplan::solve_ik(device, worlds, &[problem], &fixture_ik())?;
     Ok(solved.nearest(0, seed).map(<[f32]>::to_vec))

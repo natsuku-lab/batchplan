@@ -231,6 +231,10 @@ pub struct PlanProblem {
     /// `constraints` that pin them, `start` and a configuration `goal` must have them there, and
     /// a pose goal for one of them places the others.
     pub holding: Option<Held>,
+    /// Optional per-hand tool frame offset in each hand's IK frame (empty, or one `Option<Pose>`
+    /// per hand): for [`Goal::Poses`], each targeted hand's pose targets that offset frame (such
+    /// as a held object's frame, a mug's spout or a brush's tip) instead of the hand's IK frame.
+    pub tool_offsets: Vec<Option<Pose>>,
 }
 
 impl PlanProblem {
@@ -245,6 +249,47 @@ impl PlanProblem {
             hold: Vec::new(),
             constraints: Vec::new(),
             holding: None,
+            tool_offsets: Vec::new(),
+        }
+    }
+
+    /// Plans from `start` at rest to place `held`'s object frame at `goal` in world `world`,
+    /// holding `held`.
+    pub fn for_held(
+        robot: &Robot,
+        world: u32,
+        start: impl Into<Vec<f32>>,
+        held: Held,
+        goal: Pose,
+    ) -> Self {
+        Self::for_held_offset(robot, world, start, held, Pose::IDENTITY, goal)
+    }
+
+    /// Plans from `start` at rest to place a feature at `in_object` (in `held`'s object frame,
+    /// such as a plate's centre or a mug's spout) at `goal` in world `world`, holding `held`.
+    pub fn for_held_offset(
+        robot: &Robot,
+        world: u32,
+        start: impl Into<Vec<f32>>,
+        held: Held,
+        in_object: Pose,
+        goal: Pose,
+    ) -> Self {
+        let mut targets = vec![None; robot.hands()];
+        let mut tool_offsets = vec![None; robot.hands()];
+        if held.hand < robot.hands() {
+            targets[held.hand] = Some(goal);
+            tool_offsets[held.hand] = Some(held.offset_in_hand(in_object));
+        }
+        Self {
+            world,
+            start: start.into(),
+            goal: Goal::Poses(targets),
+            start_motion: None,
+            hold: Vec::new(),
+            constraints: Vec::new(),
+            holding: Some(held),
+            tool_offsets,
         }
     }
 }
@@ -506,7 +551,15 @@ fn hands_pinned<'a>(robot: &Robot, problems: &'a [PlanProblem]) -> Result<Cow<'a
             }
         }
         if let Goal::Poses(targets) = &p.goal {
-            held.place_hands(robot, &mut targets.clone(), &format!("problem {pi}"))?;
+            if let Some(pose) = targets.iter().flatten().find(|t| !t.is_unit()) {
+                return Err(crate::error::input!(
+                    "problem {pi}: goal pose must be finite with a unit rotation, got {pose:?}"
+                ));
+            }
+            check_tool_offsets(robot, pi, &p.goal, &p.tool_offsets)?;
+            let mut adjusted = targets.clone();
+            ik::apply_tool_offsets(&mut adjusted, &p.tool_offsets);
+            held.place_hands(robot, &mut adjusted, &format!("problem {pi}"))?;
         }
         if let Cow::Owned(constraints) = held::pinned(Some(held), &p.constraints) {
             p.constraints = constraints;
@@ -565,6 +618,7 @@ fn resolve(
                     seed: Some(p.start.clone()),
                     hold: p.hold.clone(),
                     holding: p.holding.clone(),
+                    tool_offsets: p.tool_offsets.clone(),
                 }
             })
             .collect();
@@ -580,7 +634,10 @@ fn resolve(
                 .map(|q| (robot.nearest_turn_distance(&p.start, q), q))
                 .min_by(|a, b| a.0.total_cmp(&b.0));
             match nearest {
-                Some((_, q)) => out.problems[pi].goal = Goal::Joints(q.to_vec()),
+                Some((_, q)) => {
+                    out.problems[pi].goal = Goal::Joints(q.to_vec());
+                    out.problems[pi].tool_offsets.clear();
+                }
                 None => still.push((k, pi)),
             }
         }
@@ -672,6 +729,7 @@ fn check(robot: &Robot, worlds: &Worlds, problems: &[PlanProblem], o: &PlanOptio
                 ));
             }
         }
+        check_tool_offsets(robot, pi, &p.goal, &p.tool_offsets)?;
         if !p.constraints.is_empty() {
             constraint::check(robot, &p.constraints, &format!("problem {pi}"))?;
             let mut ends = vec![("start", &p.start)];
@@ -705,6 +763,35 @@ fn check(robot: &Robot, worlds: &Worlds, problems: &[PlanProblem], o: &PlanOptio
         if let Some(held) = &p.holding {
             held.check(robot, worlds, &format!("problem {pi}"))?;
         }
+    }
+    Ok(())
+}
+
+/// Validates `tool_offsets` for problem `pi` against `robot` and `goal`.
+fn check_tool_offsets(
+    robot: &Robot,
+    pi: usize,
+    goal: &Goal,
+    offsets: &[Option<Pose>],
+) -> Result<()> {
+    if offsets.is_empty() {
+        return Ok(());
+    }
+    ensure_input!(
+        offsets.len() == robot.hands(),
+        "problem {pi}: tool_offsets must be empty or have one entry per hand ({}), got {}",
+        robot.hands(),
+        offsets.len()
+    );
+    ensure_input!(
+        offsets.iter().flatten().all(Pose::is_unit),
+        "problem {pi}: tool_offsets need a finite position and a unit-quaternion rotation"
+    );
+    if matches!(goal, Goal::Joints(_)) {
+        ensure_input!(
+            offsets.iter().all(Option::is_none),
+            "problem {pi}: tool_offsets apply only to pose goals, not joint goals"
+        );
     }
     Ok(())
 }
@@ -1689,7 +1776,8 @@ fn validate(
             })
             .collect()
     });
-    let min_clearance = (0..items)
+    let mut guard_checks: Vec<(usize, f32, GuardCheck)> = vec![];
+    let mut min_clearance: Vec<f32> = (0..items)
         .map(|i| {
             if !keeps[i] {
                 return f32::NAN;
@@ -1699,11 +1787,18 @@ fn validate(
                 ends: vec![q[..n].to_vec(), q[q.len() - n..].to_vec()],
                 ..rule.clone()
             };
-            (from[i]..from[i + 1])
+            let guarded = worlds[item_world[i] as usize]
+                .touch
+                .iter()
+                .any(|t| t.clearance.is_some());
+            let mut raw_min = f32::INFINITY;
+            let min = (from[i]..from[i + 1])
                 .map(|s| {
                     let q = &dense[s * n..(s + 1) * n];
+                    let self_gap = clear.self_clearance[s] - keep.apart_margin(q);
+                    raw_min = raw_min.min(clear.world_clearance[s]).min(self_gap);
                     let world = clear.world_clearance[s] - keep.margin(q);
-                    world.min(clear.self_clearance[s] - keep.apart_margin(q))
+                    world.min(self_gap)
                 })
                 // NaN marks the path invalid rather than vanishing in a minimum.
                 .fold(f32::INFINITY, |m, c| {
@@ -1712,11 +1807,62 @@ fn validate(
                     } else {
                         m.min(c)
                     }
-                })
+                });
+            // In a guarded world, a sample with `0 <= world_clearance < keep.margin(q)` may pass
+            // per-pair guard margins even though subtracting `keep.margin(q)` from the minimum
+            // makes it negative: verify against `Lanes::keeps_with` via `device.search`.
+            if guarded && min < 0.0 && raw_min >= 0.0 {
+                guard_checks.push((
+                    i,
+                    raw_min,
+                    GuardCheck {
+                        query: Some(EdgeQuery {
+                            world: item_world[i],
+                            edges: q.to_vec(),
+                            wanted: None,
+                            spacing: 0.0,
+                            keep: Some(Arc::new(keep)),
+                            region: None,
+                        }),
+                        total: from[i + 1] - from[i],
+                        ok: false,
+                    },
+                ));
+            }
+            min
         })
         .collect();
+    if !guard_checks.is_empty() {
+        let mut refs: Vec<&mut dyn Search> = guard_checks
+            .iter_mut()
+            .map(|(_, _, check)| check as &mut dyn Search)
+            .collect();
+        device.search(worlds, &mut refs, None)?;
+        for (i, raw_min, check) in guard_checks {
+            if check.ok {
+                min_clearance[i] = raw_min;
+            }
+        }
+    }
     let lengths = (0..items).map(|i| shortcut::length(item(i), n)).collect();
     Ok((min_clearance, lengths))
+}
+
+/// Checks one path's dense samples against `Lanes::keeps_with` for worlds with guarded touches.
+struct GuardCheck {
+    query: Option<EdgeQuery>,
+    total: usize,
+    ok: bool,
+}
+
+impl Search for GuardCheck {
+    fn request(&mut self, _buffer: &mut Vec<f32>) -> Option<EdgeQuery> {
+        self.query.take()
+    }
+
+    fn answer(&mut self, answer: usize) {
+        self.ok = answer == self.total;
+    }
 }
 
 /// Sets every control point's `hold` joints to `start`'s values: optimization moves every joint,
@@ -2132,6 +2278,87 @@ mod tests {
         assert!(kept[0].is_nan(), "the tilted path is valid: {}", kept[0]);
     }
 
+    /// Validation accepts a path sliding 1 mm above a negative guard (less than `SPLINE_MARGIN =
+    /// 2 mm`) while still rejecting an unguarded obstacle 1 mm away.
+    #[test]
+    fn validation_accepts_guarded_sliding_paths_below_spline_margin() {
+        use crate::world::{Obstacle, Touch, World};
+        use glam::Vec3;
+
+        let fingers = [
+            ("panda_finger_joint1".to_string(), 0.04),
+            ("panda_finger_joint2".to_string(), 0.04),
+        ];
+        let options = RobotOptions {
+            lock_joints: HashMap::from(fingers),
+            ..Default::default()
+        };
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/franka/franka_panda.urdf"
+        );
+        let robot = Robot::load(path, &options).unwrap();
+        let device = Device::cpu(&robot).unwrap();
+        let (n, start) = (robot.dof(), robot.default_q().to_vec());
+        let hand = robot.ee_pose(&start, 0);
+        let tip_z = robot
+            .hand_spheres(0)
+            .iter()
+            .map(|s| (hand.position + hand.rotation * s.center).z - s.radius)
+            .fold(f32::INFINITY, f32::min);
+        let half_z = 0.02;
+        // Pure base-yaw motion keeps Z constant along the entire path; 1.0 rad travel puts the
+        // midpoint past `clearance_ramp` so `keep.margin(q)` reaches full `SPLINE_MARGIN` (2 mm).
+        let mut end = start.clone();
+        end[0] += 1.0;
+        let mut mid = start.clone();
+        mid[0] += 0.5;
+        let mid_hand = robot.ee_pose(&mid, 0);
+        // World 0: pad 6 mm above tip_z with guard -7 mm (+1 mm past guard, < 2 mm SPLINE_MARGIN).
+        let mut guarded = World::new(vec![Obstacle::cuboid(
+            Vec3::new(
+                mid_hand.position.x,
+                mid_hand.position.y,
+                tip_z + 0.006 - half_z,
+            ),
+            Vec3::new(0.25, 0.25, half_z),
+        )]);
+        guarded
+            .touch
+            .push(Touch::guarded(0, robot.hand_links(0), -0.007));
+        // World 1: unguarded pad 1 mm below tip_z (+1 mm clearance, < 2 mm SPLINE_MARGIN).
+        let unguarded = World::new(vec![Obstacle::cuboid(
+            Vec3::new(
+                mid_hand.position.x,
+                mid_hand.position.y,
+                tip_z - 0.001 - half_z,
+            ),
+            Vec3::new(0.25, 0.25, half_z),
+        )]);
+        let worlds = device.upload(&[guarded, unguarded]).unwrap();
+        let mut paths = JointPaths::zeros(2, 11, n);
+        for item in 0..2 {
+            for (k, point) in paths.path_mut(item).chunks_mut(n).enumerate() {
+                let t = k as f32 / 10.0;
+                for j in 0..n {
+                    point[j] = start[j] + (end[j] - start[j]) * t;
+                }
+            }
+        }
+        let o = PlanOptions::default();
+        let (clear, _) = validate(&device, &worlds, &paths, &[0, 1], &[None, None], &o).unwrap();
+        assert!(
+            clear[0] >= 0.0,
+            "guarded slide at +1 mm must validate: {}",
+            clear[0]
+        );
+        assert!(
+            clear[1] < 0.0,
+            "unguarded obstacle at +1 mm (< 2 mm spline margin) must fail: {}",
+            clear[1]
+        );
+    }
+
     /// A problem searched to within `OPTIMIZE_SLACK` of its straight line keeps its spline without
     /// optimization, unless the spline grew: no spline at the seeds' count followed the path, and
     /// the seeds were optimized before splines grew.
@@ -2206,13 +2433,8 @@ mod tests {
         let goal = vec![1.0, 0.2, 0.5, 0.2, -1.0, 0.2];
         let hold = vec![1, 3, 5];
         let problem = |hold: &[usize]| PlanProblem {
-            world: 0,
-            start: start.clone(),
-            goal: Goal::Joints(goal.clone()),
-            start_motion: None,
             hold: hold.to_vec(),
-            constraints: vec![],
-            holding: None,
+            ..PlanProblem::new(0, start.clone(), goal.clone())
         };
         let (held, free) = (
             search_goals(&robot, &problem(&hold)),

@@ -5357,3 +5357,57 @@ fn solid_on_a_face() -> SdfGrid {
         .collect();
     SdfGrid::try_new(dims, voxel, Vec3::new(0.02, 0.03, -0.01), &values).unwrap()
 }
+
+#[test]
+fn from_convex_hull_is_conservative_and_rejects_degenerate_inputs() {
+    let (lo, hi) = (Vec3::new(-0.08, -0.05, -0.04), Vec3::new(0.08, 0.05, 0.04));
+    let mut vertices: Vec<Vec3> = (0..8)
+        .map(|i| Vec3::select(BVec3::new(i & 1 != 0, i & 2 != 0, i & 4 != 0), hi, lo))
+        .collect();
+    // Add interior points that must not alter the convex hull.
+    vertices.push(Vec3::ZERO);
+    vertices.push(Vec3::new(0.02, -0.01, 0.01));
+    let o = SdfOptions {
+        voxel: 0.01,
+        padding: 0.05,
+    };
+    let grid = SdfGrid::from_convex_hull(&vertices, &o).unwrap();
+    let mut rng = Rng::new(7);
+    let diag = shift(o.voxel);
+    for _ in 0..500 {
+        let p = Vec3::new(
+            rng.range(lo.x - 0.04, hi.x + 0.04),
+            rng.range(lo.y - 0.04, hi.y + 0.04),
+            rng.range(lo.z - 0.04, hi.z + 0.04),
+        );
+        let d = grid.distance(p).value;
+        let exact = box_distance(lo, hi, p);
+        // Conservative invariant: grid distance never exceeds true distance and stays within a
+        // voxel diagonal below it.
+        assert!(
+            d <= exact + 1e-4 && d >= exact - 2.0 * diag - 1e-3,
+            "at {p}: grid={d}, exact={exact}"
+        );
+    }
+    // Reject < 4 vertices, coplanar vertices, and non-finite vertices.
+    assert!(matches!(
+        SdfGrid::from_convex_hull(&vertices[..3], &o),
+        Err(Error::Input(_))
+    ));
+    let coplanar = vec![
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.1, 0.0, 0.0),
+        Vec3::new(0.0, 0.1, 0.0),
+        Vec3::new(0.1, 0.1, 0.0),
+    ];
+    assert!(matches!(
+        SdfGrid::from_convex_hull(&coplanar, &o),
+        Err(Error::Input(_))
+    ));
+    let mut bad = vertices.clone();
+    bad[0].x = f32::NAN;
+    assert!(matches!(
+        SdfGrid::from_convex_hull(&bad, &o),
+        Err(Error::Input(_))
+    ));
+}

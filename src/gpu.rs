@@ -190,6 +190,9 @@ shader_struct! {
     /// touch the obstacle are a bit set in `world_data` from word `r0.w` (a float, exact below
     /// 2^24, since touch sets come first): its length in words, then link `l` bit `l % 32` of the
     /// `l / 32`-th word. Word 0 holds no set, so `r0.w` is 0 when no link may touch the obstacle.
+    /// Per-link guarded clearances (`Touch::clearance`) sit in `world_data` from word `r2.w` (0
+    /// when none): its length in links, then `bitcast<u32>(clearance)` per link (`FAR` where
+    /// unguarded).
     GpuObstacle => Obstacle {
         center: Vec4, half: Vec4, r0: Vec4, r1: Vec4, r2: Vec4,
         nx: u32, ny: u32, nz: u32, grid: u32,
@@ -950,13 +953,25 @@ fn link_world_collision(
             && (world_data[touch + word + 1u] & bit) != 0u) {{
             continue;
         }}
+        var pair_clear = 0.0;
+        var pair_margin = margin;
+        var pair_gate = world_gate;
+        let guard_off = u32(o.r2.w);
+        if (guard_off != 0u && node < world_data[guard_off]) {{
+            let gc = bitcast<f32>(world_data[guard_off + 1u + node]);
+            if (gc < 1e20) {{
+                pair_clear = gc;
+                pair_margin = select(0.0, margin, gc > 0.0);
+                pair_gate = max(pair_margin, 0.0);
+            }}
+        }}
         var gap = 0.0;
         if (HAS_GRIDS && u32(o.center.w) == SDF) {{
-            gap = grid_gap(o, bc, rad);
+            gap = grid_gap(o, bc, rad) - pair_clear;
         }} else {{
-            gap = obstacle_distance(o, bc).w - rad;
+            gap = obstacle_distance(o, bc).w - rad - pair_clear;
         }}
-        if (gap > world_gate) {{
+        if (gap > pair_gate) {{
             res.wmin = min(res.wmin, gap);
             continue;
         }}
@@ -970,9 +985,9 @@ fn link_world_collision(
             let sp = spheres[s];
             let c = r * sp.c.xyz + p;
             let dg = obstacle_distance(o, c);
-            let d = dg.w - sp.c.w;
+            let d = dg.w - sp.c.w - pair_clear;
             res.wmin = min(res.wmin, d);
-            let pen = margin - d;
+            let pen = pair_margin - d;
             if (pen > 0.0) {{
                 res.cost += w_world * pen * pen;
                 if (gradient) {{
@@ -1133,13 +1148,25 @@ fn collision(
                     && (world_data[touch + {word}u + 1u] & {bit}u) != 0u) {{
                     continue;
                 }}
+                var pair_clear = 0.0;
+                var pair_margin = margin;
+                var pair_gate = world_gate;
+                let guard_off = u32(o.r2.w);
+                if (guard_off != 0u && {node}u < world_data[guard_off]) {{
+                    let gc = bitcast<f32>(world_data[guard_off + 1u + {node}u]);
+                    if (gc < 1e20) {{
+                        pair_clear = gc;
+                        pair_margin = select(0.0, margin, gc > 0.0);
+                        pair_gate = max(pair_margin, 0.0);
+                    }}
+                }}
                 var gap = 0.0;
                 if (HAS_GRIDS && u32(o.center.w) == SDF) {{
-                    gap = grid_gap(o, bc, bl.w);
+                    gap = grid_gap(o, bc, bl.w) - pair_clear;
                 }} else {{
-                    gap = obstacle_distance(o, bc).w - bl.w;
+                    gap = obstacle_distance(o, bc).w - bl.w - pair_clear;
                 }}
-                if (gap > world_gate) {{
+                if (gap > pair_gate) {{
                     wmin = min(wmin, gap);
                     continue;
                 }}
@@ -1148,9 +1175,9 @@ fn collision(
                     let sp = spheres[s];
                     let c = rot_{node} * sp.c.xyz + pos_{node};
                     let dg = obstacle_distance(o, c);
-                    let d = dg.w - sp.c.w;
+                    let d = dg.w - sp.c.w - pair_clear;
                     wmin = min(wmin, d);
-                    let pen = margin - d;
+                    let pen = pair_margin - d;
                     if (pen > 0.0) {{
                         cost += w_world * pen * pen;
                         if (gradient) {{
@@ -2394,6 +2421,13 @@ impl GpuBackend {
                     obstacles[last].r0[3] = touches.len() as f32;
                     touches.push(2 * set.len() as u32);
                     touches.extend(set.iter().flat_map(|&w| [w as u32, (w >> 32) as u32]));
+                }
+                let guards = prepared.touch.guard_row(k);
+                if guards.iter().any(|&g| g < 1e20) {
+                    let last = obstacles.len() - 1;
+                    obstacles[last].r2[3] = touches.len() as f32;
+                    touches.push(guards.len() as u32);
+                    touches.extend(guards.iter().map(|&g| g.to_bits()));
                 }
             }
         }

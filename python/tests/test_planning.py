@@ -676,3 +676,128 @@ def test_measured_start_correction_is_opt_in_and_retained(tasks_robot):
         np.testing.assert_array_equal(result.best(0), manual.best(0))
         np.testing.assert_array_equal(result.problems[0].start, corrected)
         np.testing.assert_array_equal(problem.start, measured)
+
+
+def test_transformed_guarded_clearance_for_held_and_pose_tolerance(tasks_robot):
+    # Obstacle.transformed composes local offsets instead of overwriting them like placed().
+    local = bp.Pose((0.1, -0.05, 0.02), (0.0, 0.0, math.sin(0.3), math.cos(0.3)))
+    body = bp.Pose((0.4, 0.2, 0.3), (0.0, math.sin(0.2), 0.0, math.cos(0.2)))
+    cyl = bp.Obstacle.cylinder((0.0, 0.0, 0.0), 0.02, 0.05).placed(local)
+    moved = cyl.transformed(body)
+    expected = body.mul_pose(local)
+    np.testing.assert_allclose(moved.pose.position, expected.position, atol=1e-5)
+
+    # Guarded clearance allows sliding while blocking plunging.
+    q = tasks_robot.default_q
+    hand = tasks_robot.ee_pose(q, 0)
+    tip_z = min(
+        float(hand.mul_pose(bp.Pose(s.center)).position[2] - s.radius)
+        for s in tasks_robot.hand_spheres(0)
+    )
+    table = bp.Obstacle.cuboid(
+        (float(hand.position[0]), float(hand.position[1]), tip_z + 0.005 - 0.02),
+        (0.12, 0.18, 0.02),
+    )
+    links = tasks_robot.hand_links(0)
+    w_slide = bp.World([table], touch=[bp.Touch.guarded(0, links, -0.012)])
+    assert w_slide.touch[0].clearance == pytest.approx(-0.012)
+    device = bp.Device.cpu(tasks_robot)
+    worlds = device.upload([w_slide])
+    across = bp.Pose(hand.position + np.array([0.0, 0.06, 0.0]), hand.rotation)
+    plunge = bp.Pose(hand.position - np.array([0.0, 0.0, 0.03]), hand.rotation)
+    res = bp.follow(
+        device,
+        worlds,
+        [bp.ToolPath(0, q, [across]), bp.ToolPath(0, q, [plunge])],
+    )
+    assert res.fraction[0] == 1.0
+    assert res.fraction[1] < 1.0 and isinstance(res.stopped[1], bp.ToolPathStop.Collision)
+
+    # Held-object / custom TCP offset targeting in follow, solve_ik and plan.
+    mug = bp.Obstacle.cylinder((0.0, 0.0, 0.0), 0.03, 0.05)
+    held = bp.Held(0, mug, bp.Pose((0.03, 0.0, 0.0)))
+    spout = bp.Pose((-0.03, 0.0, 0.04))
+    spout_start = held.object_pose(tasks_robot, q).mul_pose(spout)
+    tilt = bp.Pose((0.0, 0.0, 0.0), (math.sin(0.3), 0.0, 0.0, math.cos(0.3)))
+    pour_end = bp.Pose(spout_start.position, tilt.mul_pose(spout_start).rotation)
+    empty = device.upload([bp.World()])
+    followed = bp.follow(
+        device,
+        empty,
+        [bp.ToolPath.for_held(0, q, held, [pour_end], offset=spout)],
+    )
+    assert followed.fraction[0] == 1.0, followed.stopped[0]
+    goal_spout = bp.Pose(spout_start.position + np.array([0.04, 0.05, -0.04]), spout_start.rotation)
+    ik = bp.solve_ik(
+        device,
+        empty,
+        [bp.IkProblem.for_held(tasks_robot, 0, held, goal_spout, offset=spout)],
+    )
+    assert ik.best(0) is not None
+    reached = held.object_pose(tasks_robot, ik.best(0)).mul_pose(spout)
+    np.testing.assert_allclose(reached.position, goal_spout.position, atol=2e-3)
+    planned = bp.plan(
+        device,
+        empty,
+        [bp.PlanProblem.for_held(tasks_robot, 0, q, held, goal_spout, offset=spout)],
+    )
+    assert planned.best(0) is not None
+
+    # Partial-DoF PoseTolerance.axis_aligned completes near a wrist limit.
+    q_lim = q.copy()
+    q_lim[6] = tasks_robot.upper[6] - 0.01
+    h0 = tasks_robot.ee_pose(q_lim, 0)
+    spin = bp.Pose((0.0, 0.0, 0.0), (0.0, 0.0, math.sin(0.9), math.cos(0.9)))
+    down = bp.Pose(h0.position - np.array([0.0, 0.0, 0.1]), h0.mul_pose(spin).rotation)
+    tol_res = bp.follow(
+        device,
+        empty,
+        [
+            bp.ToolPath(0, q_lim, [down], hold=[4]),
+            bp.ToolPath(
+                0,
+                q_lim,
+                [down],
+                hold=[4],
+                tolerance=bp.PoseTolerance.axis_aligned(0.001, 0.01),
+            ),
+        ],
+    )
+    assert tol_res.fraction[0] < 1.0
+    assert tol_res.fraction[1] == 1.0
+
+
+def test_simultaneous_multi_hand_follow():
+    urdf = ASSETS / "franka/franka_panda.urdf"
+    model = bp.CollisionModel.load(ASSETS / "franka/panda_collision.json")
+    parts = [
+        bp.Part(urdf, "left_", bp.Pose((0.0, 0.4, 0.0))),
+        bp.Part(urdf, "right_", bp.Pose((0.0, -0.4, 0.0))),
+    ]
+    ready = {
+        f"{side}panda_joint{j}": v
+        for side in ("left_", "right_")
+        for j, v in ((2, -0.785), (4, -2.356), (6, 1.571), (7, 0.785))
+    }
+    lock = {f"{side}panda_finger_joint{j}": 0.04 for side in ("left_", "right_") for j in (1, 2)}
+    robot = bp.Robot.assemble(
+        parts,
+        bp.RobotOptions(
+            ee_links=["left_ee_link", "right_ee_link"],
+            default_q=ready,
+            lock_joints=lock,
+            collision_model=bp.CollisionModel.assemble([("left_", model), ("right_", model)]),
+        ),
+    )
+    q = robot.default_q
+    l0, r0 = robot.ee_pose(q, 0), robot.ee_pose(q, 1)
+    l1 = bp.Pose(l0.position + np.array([0.05, 0.04, -0.04]), l0.rotation)
+    r1 = bp.Pose(r0.position + np.array([0.05, -0.04, 0.04]), r0.rotation)
+    device = bp.Device.cpu(robot)
+    worlds = device.upload([bp.World()])
+    path = bp.ToolPath(0, q, [l1], hand=0, also=[bp.HandPath(1, [r1])])
+    res = bp.follow(device, worlds, [path])
+    assert res.fraction[0] == 1.0, res.stopped[0]
+    end = res.paths[0][-1]
+    np.testing.assert_allclose(robot.ee_pose(end, 0).position, l1.position, atol=1e-3)
+    np.testing.assert_allclose(robot.ee_pose(end, 1).position, r1.position, atol=1e-3)

@@ -606,11 +606,13 @@ impl Lanes {
                 if world.primitive_touch.contains(j, link) {
                     continue;
                 }
-                let gap = distance(o, bc) - b[3];
+                let shift = world.primitive_touch.guard(j, link).unwrap_or(0.0);
+                let gap = distance(o, bc) - (b[3] + shift);
                 let near = gap.simd_le(zero);
                 if near.any_true() {
-                    wmin =
-                        wmin.min(near.select(self.spheres_clearance(simd, o, first, end, s), gap));
+                    wmin = wmin.min(
+                        near.select(self.spheres_clearance(simd, o, first, end, s) - shift, gap),
+                    );
                 } else {
                     wmin = wmin.min(gap);
                 }
@@ -716,32 +718,81 @@ impl Lanes {
             return false;
         }
         let margin = F::simd_from(simd, margin);
+        let zero = F::splat(simd, 0.0);
+        let guarded = world.primitive_touch.has_guards();
         for &(link, first, end, b) in self.world_links.iter().rev() {
             let bc = self.bound_center(simd, link, s);
             let reach = margin + b[3];
             let near = world.primitives.iter().zip(&world.bounds).enumerate();
-            for (j, (o, bound)) in near {
-                // The sphere around the obstacle out of reach first, which most are: a fraction of
-                // the exact test, which follows. Then whether the link may touch it.
-                let r = reach + bound.radius;
-                if !bc
-                    .sub(V3::splat(simd, bound.center))
-                    .length_squared()
-                    .simd_lt(r * r)
-                    .any_true()
-                    || world.primitive_touch.contains(j, link)
-                {
-                    continue;
-                }
-                // Within the link's bounding sphere's reach of an obstacle, check its spheres.
-                if !within(o, bc, reach).any_true() {
-                    continue;
-                }
-                self.place(simd, link, s);
-                for i in first..end {
-                    if within(o, V3::load(simd, &s.centers[i]), margin + self.radius[i]).any_true()
+            if !guarded {
+                for (j, (o, bound)) in near {
+                    // The sphere around the obstacle out of reach first, which most are: a fraction
+                    // of the exact test, which follows. Then whether the link may touch it.
+                    let r = reach + bound.radius;
+                    if !bc
+                        .sub(V3::splat(simd, bound.center))
+                        .length_squared()
+                        .simd_lt(r * r)
+                        .any_true()
+                        || world.primitive_touch.contains(j, link)
                     {
-                        return false;
+                        continue;
+                    }
+                    // Within the link's bounding sphere's reach of an obstacle, check its spheres.
+                    if !within(o, bc, reach).any_true() {
+                        continue;
+                    }
+                    self.place(simd, link, s);
+                    for i in first..end {
+                        if within(o, V3::load(simd, &s.centers[i]), margin + self.radius[i])
+                            .any_true()
+                        {
+                            return false;
+                        }
+                    }
+                }
+            } else {
+                for (j, (o, bound)) in near {
+                    if world.primitive_touch.contains(j, link) {
+                        continue;
+                    }
+                    let guard = world.primitive_touch.guard(j, link);
+                    let pair_margin = match guard {
+                        None => margin,
+                        Some(c) if c <= 0.0 => F::splat(simd, c),
+                        Some(c) => margin.max(F::splat(simd, c)),
+                    };
+                    let pair_reach = pair_margin + b[3];
+                    let r = (pair_reach + bound.radius).max(zero);
+                    if !bc
+                        .sub(V3::splat(simd, bound.center))
+                        .length_squared()
+                        .simd_lt(r * r)
+                        .any_true()
+                    {
+                        continue;
+                    }
+                    let negative = guard.is_some_and(|c| c < 0.0);
+                    let close = if negative {
+                        distance(o, bc).simd_lt(pair_reach)
+                    } else {
+                        within(o, bc, pair_reach)
+                    };
+                    if !close.any_true() {
+                        continue;
+                    }
+                    self.place(simd, link, s);
+                    for i in first..end {
+                        let c = V3::load(simd, &s.centers[i]);
+                        let sr = pair_margin + self.radius[i];
+                        let hit = if negative {
+                            distance(o, c).simd_lt(sr)
+                        } else {
+                            within(o, c, sr)
+                        };
+                        if hit.any_true() {
+                            return false;
+                        }
                     }
                 }
             }
@@ -823,13 +874,14 @@ impl Lanes {
                         if world.grid_touch.contains(j, link) {
                             continue;
                         }
-                        let gap = grid_gap(&g.bounds, bc, b[3]);
+                        let shift = world.grid_touch.guard(j, link).unwrap_or(0.0);
+                        let gap = grid_gap(&g.bounds, bc, b[3]) - shift;
                         let near = gap.simd_le(zero);
                         wmin = wmin.min(if near.any_true() {
                             let mut least = F::splat(simd, FAR);
                             for i in first..end {
                                 let p = V3::load(simd, &s.centers[i]);
-                                least = least.min(grid_values(g, p) - self.radius[i]);
+                                least = least.min(grid_values(g, p) - (self.radius[i] + shift));
                             }
                             near.select(least, gap)
                         } else {
@@ -859,18 +911,29 @@ impl Lanes {
             || {
                 for &(link, first, end, b) in self.world_links.iter().rev() {
                     let bc = self.bound_center(simd, link, s);
-                    let reach = margin + b[3];
                     for (j, g) in world.grids.iter().enumerate() {
-                        if world.grid_touch.contains(j, link)
-                            || !grid_reached(&g.bounds, bc, reach).any_true()
-                        {
+                        if world.grid_touch.contains(j, link) {
+                            continue;
+                        }
+                        let guard = world.grid_touch.guard(j, link);
+                        let pair_margin = match guard {
+                            None => margin,
+                            Some(c) if c <= 0.0 => F::splat(simd, c),
+                            Some(c) => margin.max(F::splat(simd, c)),
+                        };
+                        let reached = if guard.is_some_and(|c| c < 0.0) {
+                            grid_gap(&g.bounds, bc, b[3]).simd_lt(pair_margin)
+                        } else {
+                            grid_reached(&g.bounds, bc, pair_margin + b[3])
+                        };
+                        if !reached.any_true() {
                             continue;
                         }
                         self.place(simd, link, s);
                         for i in first..end {
                             let p = V3::load(simd, &s.centers[i]);
                             if grid_values(g, p)
-                                .simd_lt(margin + self.radius[i])
+                                .simd_lt(pair_margin + self.radius[i])
                                 .any_true()
                             {
                                 return false;
@@ -1621,5 +1684,109 @@ mod tests {
         points.self_collision_buffer.clear();
         let buried = lanes_match_the_scalar_twin(&with(points), /* arm */ false);
         assert!(buried > 50, "points: {buried} in an obstacle");
+    }
+
+    #[test]
+    fn guarded_clearances_match_scalar_twin() {
+        let robot = Robot::load(
+            "assets/ur5e/ur_description/urdf/ur5e.urdf",
+            &RobotOptions::default(),
+        )
+        .unwrap();
+        let checked: Vec<&str> = (0..robot.links.len())
+            .filter(|&i| robot.sphere_ranges[i][1] > 0 && !robot.links[i].chain.is_empty())
+            .map(|i| robot.links[i].name.as_str())
+            .collect();
+        let guarded = World {
+            touch: vec![
+                Touch::guarded(0, [checked[checked.len() - 1]], -0.025),
+                Touch::guarded(1, [checked[checked.len() - 1]], 0.03),
+                Touch::guarded(5, [checked[checked.len() / 2]], -0.02),
+                Touch::guarded(6, [checked[checked.len() / 2]], 0.025),
+            ],
+            ..scene(1.0)
+        };
+        let device = Device::cpu(&robot).unwrap();
+        let worlds = device.upload(std::slice::from_ref(&guarded)).unwrap();
+        let n = robot.dof();
+        let mut rng = Rng::new(13);
+        let items = 512;
+        let q: Vec<f32> = (0..items)
+            .flat_map(|_| {
+                (0..n)
+                    .map(|j| rng.range(robot.lower[j].max(-3.2), robot.upper[j].min(3.2)))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let item_world = vec![0u32; items];
+        let lanes = device.clearance(&worlds, &item_world, &q).unwrap();
+        let scalar = device
+            .evaluate(&worlds, &item_world, &q, &CollisionWeights::NONE)
+            .unwrap();
+        let exact = CollisionWeights {
+            margin: 10.0,
+            self_margin: 10.0,
+            ..CollisionWeights::NONE
+        };
+        let scalar_exact = device.evaluate(&worlds, &item_world, &q, &exact).unwrap();
+        let prepared = crate::cpu::prepare(&robot, std::slice::from_ref(&guarded)).unwrap();
+        let mut lane_checker = Lanes::new(&robot);
+        lane_checker.level = Level::new();
+        let mut scratch = lane_checker.scratch();
+        let (mut kept, mut blocked) = (0, 0);
+        // Also test positive margin (like RRT's 15 mm): negative guards bypass it while positive
+        // guards take max(margin, c) and unguarded pairs enforce margin.
+        let unguarded_world = World::new(guarded.obstacles);
+        let unguarded_worlds = device.upload(&[unguarded_world]).unwrap();
+        let raw_exact = device
+            .evaluate(&unguarded_worlds, &item_world, &q, &exact)
+            .unwrap();
+        let mut margin_kept = 0;
+        let mut margin_blocked = 0;
+        for i in 0..items {
+            assert!(
+                (lanes[i][0] - scalar.world_clearance[i]).abs() <= 2e-5,
+                "item {i}: {} vs {}",
+                lanes[i][0],
+                scalar.world_clearance[i]
+            );
+            let (w, sc) = (
+                scalar_exact.world_clearance[i],
+                scalar_exact.self_clearance[i],
+            );
+            if w.abs() < 1e-4 || sc.abs() < 1e-4 {
+                continue;
+            }
+            let qi = &q[i * n..(i + 1) * n];
+            let ok = fearless_simd::dispatch!(lane_checker.level, simd => {
+                lane_checker.keeps(simd, &prepared[0], qi, [0.0; LANES], [0.0; LANES], None, &mut scratch)
+            });
+            assert_eq!(ok, w >= 0.0 && sc >= 0.0, "item {i}: w={w}, sc={sc}");
+            if ok {
+                kept += 1;
+            } else {
+                blocked += 1;
+            }
+            // With margin = 0.015: a state that keeps 0.015 on the unguarded world and >= 0 on the
+            // guarded world must pass, and any state with w < 0 or sc < 0 must fail.
+            let ok_m = fearless_simd::dispatch!(lane_checker.level, simd => {
+                lane_checker.keeps(simd, &prepared[0], qi, [0.015; LANES], [0.0; LANES], None, &mut scratch)
+            });
+            if w < -1e-4 || sc < -1e-4 {
+                assert!(!ok_m, "item {i}: margin check accepted colliding state");
+            } else if w > 0.016 && raw_exact.world_clearance[i] > 0.016 && sc > 1e-4 {
+                assert!(ok_m, "item {i}: margin check rejected clearly free state");
+            }
+            if ok_m {
+                margin_kept += 1;
+            } else {
+                margin_blocked += 1;
+            }
+        }
+        assert!(kept > 20 && blocked > 20, "kept={kept}, blocked={blocked}");
+        assert!(
+            margin_kept > 10 && margin_blocked > 20,
+            "margin_kept={margin_kept}, margin_blocked={margin_blocked}"
+        );
     }
 }

@@ -80,26 +80,58 @@ pub struct World {
     pub names: Vec<String>,
 }
 
-/// Links that may touch one obstacle of a [`World`]. Their names are resolved when the world is
-/// uploaded, against the robot of the device it is uploaded to; devices made from that one with
-/// [`Device::with_robot`](crate::Device::with_robot) for an attached object keep them. What a
-/// problem's held object may touch is named with [`Touch::held`], on the device that holds
-/// nothing; a world uploaded to a device that holds an object names its link.
+/// Links that may touch one obstacle of a [`World`], or keep a per-pair clearance bound against
+/// it. Their names are resolved when the world is uploaded, against the robot of the device it is
+/// uploaded to; devices made from that one with [`Device::with_robot`](crate::Device::with_robot)
+/// for an attached object keep them. What a problem's held object may touch is named with
+/// [`Touch::held`] or [`Touch::held_guarded`], on the device that holds nothing; a world uploaded
+/// to a device that holds an object names its link.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Touch {
     /// The obstacle's index in [`World::obstacles`].
     pub obstacle: usize,
     /// Links of the robot, such as a hand's ([`Robot::hand_links`](crate::Robot::hand_links)).
     pub links: Vec<String>,
+    /// Minimum allowed signed distance (meters) between `links` and `obstacle`, or `None` to
+    /// ignore contact between them altogether (binary allowed contact, as [`Touch::new`]
+    /// creates).
+    ///
+    /// With `Some(clearance)`:
+    /// - `clearance <= 0.0` (e.g. `0.0` or `-0.005` for guarded surface sliding): the pair
+    ///   bypasses the planner's global standoff clearance and soft margin so the link can slide
+    ///   along the surface without repulsion, while still colliding and repelling if spheres go
+    ///   deeper than `clearance`.
+    /// - `clearance > 0.0` (e.g. `0.02`): requires at least `clearance` meters of separation
+    ///   everywhere (IK, planning, `follow`, `evaluate`, `contacts`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clearance: Option<f32>,
 }
 
 impl Touch {
-    /// Lets `links` touch obstacle `obstacle`: `Touch::new(0, robot.hand_links(0))`.
+    /// Lets `links` touch obstacle `obstacle` freely: `Touch::new(0, robot.hand_links(0))`.
     #[must_use]
     pub fn new<S: Into<String>>(obstacle: usize, links: impl IntoIterator<Item = S>) -> Touch {
         Touch {
             obstacle,
             links: links.into_iter().map(Into::into).collect(),
+            clearance: None,
+        }
+    }
+
+    /// Sets a per-pair minimum signed distance `clearance` (meters) between `links` and obstacle
+    /// `obstacle`: negative or zero for guarded surface sliding (e.g. `-0.004` lets spheres graze
+    /// 4 mm into a tabletop or rack divider without plunging through it), positive for extra
+    /// standoff.
+    #[must_use]
+    pub fn guarded<S: Into<String>>(
+        obstacle: usize,
+        links: impl IntoIterator<Item = S>,
+        clearance: f32,
+    ) -> Touch {
+        Touch {
+            obstacle,
+            links: links.into_iter().map(Into::into).collect(),
+            clearance: Some(clearance),
         }
     }
 
@@ -112,6 +144,18 @@ impl Touch {
         Touch {
             obstacle,
             links: vec![held::held_link(hand)],
+            clearance: None,
+        }
+    }
+
+    /// Sets a per-pair minimum signed distance `clearance` (meters) between what hand `hand` holds
+    /// and obstacle `obstacle`, as [`Touch::guarded`] does for a robot link.
+    #[must_use]
+    pub fn held_guarded(obstacle: usize, hand: usize, clearance: f32) -> Touch {
+        Touch {
+            obstacle,
+            links: vec![held::held_link(hand)],
+            clearance: Some(clearance),
         }
     }
 }
@@ -206,9 +250,9 @@ impl World {
                     .collect::<Vec<f32>>()
             }));
         let allowed = |obstacle: usize, link: &str| {
-            self.touch
-                .iter()
-                .any(|t| t.obstacle == obstacle && t.links.iter().any(|l| l == link))
+            self.touch.iter().any(|t| {
+                t.obstacle == obstacle && t.clearance.is_none() && t.links.iter().any(|l| l == link)
+            })
         };
         // Per obstacle, the moving links with spheres that touch it in every sample so far.
         let mut touching: Vec<Vec<usize>> = (0..self.obstacles.len())
@@ -333,6 +377,13 @@ impl World {
                     self.obstacles.len()
                 )));
             }
+            if let Some(c) = t.clearance
+                && (!c.is_finite() || c.abs() >= 1e10)
+            {
+                return Err(Error::Input(format!(
+                    "touch {k}: clearance must be finite, got {c}"
+                )));
+            }
         }
         if self.names.len() > self.obstacles.len() {
             return Err(Error::Input(format!(
@@ -345,16 +396,22 @@ impl World {
     }
 
     /// The links allowed to touch each obstacle, by index in `robot`'s links: `words` 64-bit
-    /// words per obstacle, link `l` bit `l % 64` of word `l / 64`. Empty, with no words, when no
-    /// link may touch anything.
+    /// words per obstacle for binary touches, plus `guards` (`links` floats per obstacle, `FAR`
+    /// where unguarded) when any touch sets a per-pair `clearance`. Empty when no link may touch
+    /// anything.
     pub(crate) fn touch_sets(&self, robot: &Robot) -> Result<LinkSets> {
         if self.touch.is_empty() {
             return Ok(LinkSets::default());
         }
         // What a hand may come to hold is the link after the robot's own, as holding it adds it.
         let held = self.held_touch(robot)?.map(held::held_link);
-        let words = (robot.links.len() + usize::from(held.is_some())).div_ceil(64);
+        let n_links = robot.links.len() + usize::from(held.is_some());
+        let has_binary = self.touch.iter().any(|t| t.clearance.is_none());
+        let has_guards = self.touch.iter().any(|t| t.clearance.is_some());
+        let words = if has_binary { n_links.div_ceil(64) } else { 0 };
         let mut bits = vec![0u64; self.obstacles.len() * words];
+        let links = if has_guards { n_links } else { 0 };
+        let mut guards = vec![FAR; self.obstacles.len() * links];
         for (k, t) in self.touch.iter().enumerate() {
             for name in &t.links {
                 let own = robot.links.iter().position(|l| &l.name == name);
@@ -366,10 +423,21 @@ impl World {
                             robot.name()
                         ))
                     })?;
-                bits[t.obstacle * words + link / 64] |= 1 << (link % 64);
+                match t.clearance {
+                    None => bits[t.obstacle * words + link / 64] |= 1 << (link % 64),
+                    Some(c) => {
+                        let slot = &mut guards[t.obstacle * links + link];
+                        *slot = slot.min(c);
+                    }
+                }
             }
         }
-        Ok(LinkSets { bits, words })
+        Ok(LinkSets {
+            bits,
+            words,
+            guards,
+            links,
+        })
     }
 
     /// The hand whose held object the world's touches name ([`Touch::held`]) though `robot` holds
@@ -394,27 +462,53 @@ impl World {
     }
 }
 
-/// The links allowed to touch each obstacle of a world ([`World::touch_sets`]).
+/// The links allowed to touch each obstacle of a world ([`World::touch_sets`]), and any per-pair
+/// guarded clearance bounds (`guards`, `FAR` where unguarded).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LinkSets {
     bits: Vec<u64>,
     words: usize,
+    guards: Vec<f32>,
+    links: usize,
 }
 
 impl LinkSets {
-    /// Obstacle `obstacle`'s set: link `l` is bit `l % 64` of word `l / 64`. Empty when no link
-    /// may touch anything.
+    /// Obstacle `obstacle`'s binary touch set: link `l` is bit `l % 64` of word `l / 64`. Empty
+    /// when no link may touch anything.
     #[cfg(feature = "gpu")]
     pub(crate) fn row(&self, obstacle: usize) -> &[u64] {
         &self.bits[obstacle * self.words..(obstacle + 1) * self.words]
     }
 
-    /// Whether `link` may touch obstacle `obstacle`. Links beyond those the sets were built for,
-    /// such as an object attached since, touch nothing.
+    /// Obstacle `obstacle`'s per-link guarded clearance row (`FAR` where unguarded). Empty when
+    /// no obstacle in the world has guarded clearances.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn guard_row(&self, obstacle: usize) -> &[f32] {
+        &self.guards[obstacle * self.links..(obstacle + 1) * self.links]
+    }
+
+    /// Whether any obstacle in this set has a guarded clearance bound.
+    #[inline]
+    pub(crate) fn has_guards(&self) -> bool {
+        !self.guards.is_empty()
+    }
+
+    /// Whether `link` may touch obstacle `obstacle` freely (binary touch). Links beyond those the
+    /// sets were built for, such as an object attached since, touch nothing.
     #[inline(always)]
     pub(crate) fn contains(&self, obstacle: usize, link: usize) -> bool {
         let word = link / 64;
         word < self.words && self.bits[obstacle * self.words + word] >> (link % 64) & 1 == 1
+    }
+
+    /// The per-pair minimum allowed signed distance between `link` and `obstacle`, if guarded.
+    #[inline]
+    pub(crate) fn guard(&self, obstacle: usize, link: usize) -> Option<f32> {
+        if link >= self.links {
+            return None;
+        }
+        let v = self.guards[obstacle * self.links + link];
+        (v < 1e20).then_some(v)
     }
 
     /// The sets of `obstacles`, in that order: obstacle `obstacles[j]`'s is set `j`.
@@ -423,9 +517,15 @@ impl LinkSets {
         let rows = obstacles
             .iter()
             .flat_map(|&k| &self.bits[k * words..(k + 1) * words]);
+        let links = self.links;
+        let guard_rows = obstacles
+            .iter()
+            .flat_map(|&k| &self.guards[k * links..(k + 1) * links]);
         Self {
             bits: rows.copied().collect(),
             words,
+            guards: guard_rows.copied().collect(),
+            links,
         }
     }
 }
@@ -527,8 +627,10 @@ impl Obstacle {
         }
     }
 
-    /// The obstacle moved so that its frame (centre and rotation) is `pose`. Spheres keep no
-    /// rotation.
+    /// The obstacle moved so that its frame (centre and rotation) is `pose`, replacing any centre
+    /// and rotation it already has. Spheres keep no rotation. To compose `pose` on top of the
+    /// obstacle's current frame (such as placing a local geom by its body's pose), use
+    /// [`Obstacle::transformed`].
     #[must_use]
     pub fn placed(&self, pose: Pose) -> Obstacle {
         let (center, rotation) = (pose.position, pose.rotation);
@@ -565,6 +667,15 @@ impl Obstacle {
                 rotation,
             },
         }
+    }
+
+    /// The obstacle moved by `pose`, composing on top of its current frame
+    /// (`self.placed(pose.mul_pose(self.pose()))`): for a shape given in a body's frame,
+    /// `shape.transformed(body_pose)` places it in the world while keeping its local offset and
+    /// rotation. Unlike [`Obstacle::placed`], which replaces the frame. Spheres keep no rotation.
+    #[must_use]
+    pub fn transformed(&self, pose: Pose) -> Obstacle {
+        self.placed(pose.mul_pose(self.pose()))
     }
 
     /// A single collision obstacle enclosing every position on a vertical fall at fixed attitude.
@@ -978,8 +1089,7 @@ impl Body {
     /// them where the file has them.
     #[must_use]
     pub fn at(&self, pose: Pose) -> Vec<Obstacle> {
-        let shapes = self.shapes.iter();
-        shapes.map(|s| s.placed(pose.mul_pose(s.pose()))).collect()
+        self.shapes.iter().map(|s| s.transformed(pose)).collect()
     }
 }
 
@@ -1023,6 +1133,41 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn transformed_composes_local_frame_unlike_placed() {
+        let local = Pose::new(
+            Vec3::new(0.1, -0.05, 0.02),
+            Quat::from_rotation_x(0.4) * Quat::from_rotation_z(-0.7),
+        );
+        let body = Pose::new(Vec3::new(0.4, 0.2, 0.3), Quat::from_rotation_y(0.6));
+        let composed = body.mul_pose(local);
+        let grid = SdfGrid::try_new([2, 2, 2], 0.02, Vec3::ZERO, &[-0.01; 8]).unwrap();
+        let shapes = [
+            Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.02, 0.03, 0.04)).placed(local),
+            Obstacle::sphere(local.position, 0.03),
+            Obstacle::cylinder(Vec3::ZERO, 0.02, 0.05).placed(local),
+            Obstacle::capsule(Vec3::ZERO, 0.02, 0.05).placed(local),
+            Obstacle::from_grid(grid).placed(local),
+        ];
+        for shape in shapes {
+            let moved = shape.transformed(body);
+            assert!(
+                moved.pose().position.distance(composed.position) < 1e-6,
+                "{shape:?}: {:?} vs {:?}",
+                moved.pose().position,
+                composed.position
+            );
+            if !matches!(shape, Obstacle::Sphere { .. }) {
+                assert!(
+                    moved.pose().rotation.angle_between(composed.rotation) < 1e-6,
+                    "{shape:?}"
+                );
+            }
+            // `placed` replaces the frame instead of composing.
+            assert!(shape.placed(body).pose().position.distance(body.position) < 1e-6);
         }
     }
 }

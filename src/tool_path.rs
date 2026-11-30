@@ -5,31 +5,152 @@
 //! for collision, cutting it back to where it collides. Where the hand holds an object with other
 //! hands ([`Held::also`]), each step takes them along, kept at their grasps (`Partners`).
 
+use std::f32::consts::PI;
+
 use glam::{Mat3, Quat, Vec3};
 
-use crate::cpu::Reach;
+use crate::cpu::{self, Reach, TaskRow};
 use crate::device::{Contact, Device, Worlds};
 use crate::edges::{self, Deferred, EdgeQuery, Search};
 use crate::error::{Result, ensure_input};
 use crate::held::{self, Held};
 use crate::ik::IkOptions;
 use crate::lanes::LANES;
-use crate::robot::Robot;
+use crate::robot::{Fk, Robot};
 use crate::spline;
 use crate::types::Pose;
 
-/// A path for one hand to follow from a start configuration.
+/// Per-axis pose tolerances for [`ToolPath`] and [`HandPath`]: how far the tracked frame may
+/// stray from each interpolated pose along the path.
+///
+/// An infinite component (`f32::INFINITY`, or `>= PI` for a rotation axis) leaves that axis
+/// unconstrained:
+/// - [`PoseTolerance::axis_aligned`] constrains position and the tool's z axis while letting the
+///   hand spin freely about z (downward descent, sweep, insertion).
+/// - [`PoseTolerance::position_only`] constrains position alone.
+/// - Setting one rotation axis to `f32::INFINITY` constrains the direction of that axis to the
+///   target's without gimbal lock or branch cuts at π; setting finite per-axis slack (e.g.
+///   `rotation: Vec3::new(0.02, 0.02, 0.4)`) allows free motion inside the slack band while
+///   keeping the pose within the tolerance everywhere along the spline.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PoseTolerance {
+    /// Allowed position error along each axis (meters: x, y, z). `f32::INFINITY` leaves an axis
+    /// free.
+    pub position: Vec3,
+    /// Allowed rotation error about each axis of the target pose (radians: x, y, z).
+    /// `f32::INFINITY` (or `>= PI`) leaves that axis free.
+    pub rotation: Vec3,
+    /// Whether `position` is measured along the world's axes (`true`) or the target pose's local
+    /// axes (`false`, default).
+    pub world_position: bool,
+}
+
+impl PoseTolerance {
+    /// Per-axis tolerances in the target pose's frame.
+    #[must_use]
+    pub const fn new(position: Vec3, rotation: Vec3) -> Self {
+        Self {
+            position,
+            rotation,
+            world_position: false,
+        }
+    }
+
+    /// Tight isotropic tolerances on all 6 DoF (meters and radians).
+    #[must_use]
+    pub const fn exact(position: f32, rotation: f32) -> Self {
+        Self {
+            position: Vec3::splat(position),
+            rotation: Vec3::splat(rotation),
+            world_position: false,
+        }
+    }
+
+    /// Constrains position within `position` (meters) along all three axes and leaves orientation
+    /// completely free.
+    #[must_use]
+    pub const fn position_only(position: f32) -> Self {
+        Self {
+            position: Vec3::splat(position),
+            rotation: Vec3::INFINITY,
+            world_position: false,
+        }
+    }
+
+    /// Constrains position within `position` (meters) and the tool's z axis within `tilt`
+    /// (radians) of the target's z axis, leaving spin about z completely free.
+    #[must_use]
+    pub const fn axis_aligned(position: f32, tilt: f32) -> Self {
+        Self {
+            position: Vec3::splat(position),
+            rotation: Vec3::new(tilt, tilt, f32::INFINITY),
+            world_position: false,
+        }
+    }
+
+    /// Validates that every component is positive (finite or `+INFINITY`).
+    pub(crate) fn check(&self, what: &str) -> Result<()> {
+        let valid = |v: f32| !v.is_nan() && v > 0.0;
+        ensure_input!(
+            self.position.to_array().into_iter().all(valid)
+                && self.rotation.to_array().into_iter().all(valid),
+            "{what}: pose tolerances must be positive (or infinity), got position {} m, rotation {} rad",
+            self.position,
+            self.rotation
+        );
+        Ok(())
+    }
+}
+
+/// Another hand's synchronized path in a multi-hand [`ToolPath`]: its waypoints run in lockstep
+/// with the primary hand's, each waypoint `k` reached at the same phase as the primary hand's
+/// waypoint `k`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HandPath {
+    /// The hand (`RobotOptions::ee_links`).
+    pub hand: usize,
+    /// Poses this hand passes through after its start, in the robot's frame; must have the same
+    /// length as the primary [`ToolPath::waypoints`].
+    pub waypoints: Vec<Pose>,
+    /// Optional frame fixed in `hand`'s IK frame that `waypoints` target (in `hand`'s frame):
+    /// `None` targets `hand`'s IK frame itself.
+    pub tool_offset: Option<Pose>,
+    /// Optional per-axis pose tolerances for this hand; `None` tracks all 6 DoF within
+    /// [`ToolPathOptions::precision`] and [`ToolPathOptions::rotation_precision`].
+    pub tolerance: Option<PoseTolerance>,
+}
+
+impl HandPath {
+    /// Hand `hand` through `waypoints`, targeting its IK frame with full 6-DoF precision.
+    #[must_use]
+    pub fn new(hand: usize, waypoints: Vec<Pose>) -> Self {
+        Self {
+            hand,
+            waypoints,
+            tool_offset: None,
+            tolerance: None,
+        }
+    }
+}
+
+/// A path for one or more hands to follow synchronously from a start configuration.
 #[derive(Clone, Debug)]
 pub struct ToolPath {
     /// Index of its world in the uploaded batch.
     pub world: u32,
-    /// Where the robot starts; the path starts at the hand's pose there.
+    /// Where the robot starts; each hand's path starts at its tracked frame's pose there.
     pub start: Vec<f32>,
-    /// The hand that follows the path. Only the joints that move it move, and those that keep
-    /// other hands on what it holds with them (`holding`).
+    /// The primary hand that follows `waypoints`. Only the joints that move it (and any hands in
+    /// `also`, plus those that keep other hands on what it holds with them in `holding`) move.
     pub hand: usize,
-    /// Poses the hand passes through after its start, in the robot's frame.
+    /// Poses the primary hand (or its `tool_offset` frame) passes through after its start, in the
+    /// robot's frame.
     pub waypoints: Vec<Pose>,
+    /// Additional hands that follow independent synchronized paths at the same time as `hand`,
+    /// waypoint by waypoint, in a single collision-checked full-robot trajectory. Hands that
+    /// share joints solve as one coupled damped-least-squares system; independent arms solve
+    /// simultaneously in the same configuration and are checked against each other and the world.
+    pub also: Vec<HandPath>,
     /// Joints that stay where `start` has them along the whole path, as an arm that holds an
     /// object another hand reaches for (`Robot::hand_joints` lists an arm's) where the two share
     /// joints. The hand follows the path with the joints left; where they cannot keep it on the
@@ -44,6 +165,68 @@ pub struct ToolPath {
     /// keep up. A hand that does not hold it follows no path on joints that move one that does,
     /// unless the path holds them.
     pub holding: Option<Held>,
+    /// Optional frame fixed in `hand`'s IK frame that `waypoints` target (in `hand`'s frame):
+    /// `None` targets `hand`'s IK frame itself. Straight moves, turns, precisions and tolerances
+    /// are tracked at this frame (for example, rotating about a held mug's spout keeps the spout
+    /// fixed while the hand arcs around it).
+    pub tool_offset: Option<Pose>,
+    /// Optional per-axis pose tolerances for `hand`; `None` tracks all 6 DoF within
+    /// [`ToolPathOptions::precision`] and [`ToolPathOptions::rotation_precision`].
+    pub tolerance: Option<PoseTolerance>,
+}
+
+impl ToolPath {
+    /// One hand from `start` through `waypoints` in world `world`, holding nothing.
+    #[must_use]
+    pub fn new(world: u32, start: impl Into<Vec<f32>>, hand: usize, waypoints: Vec<Pose>) -> Self {
+        Self {
+            world,
+            start: start.into(),
+            hand,
+            waypoints,
+            also: vec![],
+            hold: vec![],
+            holding: None,
+            tool_offset: None,
+            tolerance: None,
+        }
+    }
+
+    /// Follows `waypoints` directly on `held`'s object frame in world `world`, holding `held`.
+    #[must_use]
+    pub fn for_held(
+        world: u32,
+        start: impl Into<Vec<f32>>,
+        held: Held,
+        waypoints: Vec<Pose>,
+    ) -> Self {
+        Self::for_held_offset(world, start, held, Pose::IDENTITY, waypoints)
+    }
+
+    /// Follows `waypoints` directly on a feature at `in_object` (in `held`'s object frame, such
+    /// as a mug's spout or a brush's tip) in world `world`, holding `held`.
+    #[must_use]
+    pub fn for_held_offset(
+        world: u32,
+        start: impl Into<Vec<f32>>,
+        held: Held,
+        in_object: Pose,
+        waypoints: Vec<Pose>,
+    ) -> Self {
+        let hand = held.hand;
+        let offset = held.offset_in_hand(in_object);
+        Self {
+            world,
+            start: start.into(),
+            hand,
+            waypoints,
+            also: vec![],
+            hold: vec![],
+            holding: Some(held),
+            tool_offset: Some(offset),
+            tolerance: None,
+        }
+    }
 }
 
 /// How [`follow`] tracks a path.
@@ -255,14 +438,70 @@ fn check(robot: &Robot, worlds: &Worlds, paths: &[ToolPath], o: &ToolPathOptions
                 "path {i}: holds joint {j} of a robot with {n}"
             ));
         }
-        let finite = |w: &Pose| w.position.is_finite() && w.rotation.is_finite();
         ensure_input!(
-            p.waypoints.iter().all(finite) && p.start.iter().all(|v| v.is_finite()),
-            "path {i} is not finite"
+            p.start.iter().all(|v| v.is_finite()),
+            "path {i} start is not finite"
         );
+        if let Some(pose) = p.waypoints.iter().find(|w| !w.is_unit()) {
+            return Err(crate::error::input!(
+                "path {i}: waypoint must be finite with a unit rotation, got {pose:?}"
+            ));
+        }
+        if let Some(off) = &p.tool_offset {
+            ensure_input!(
+                off.is_unit(),
+                "path {i}: tool_offset must be finite with a unit rotation, got {off:?}"
+            );
+        }
+        if let Some(tol) = &p.tolerance {
+            tol.check(&format!("path {i}"))?;
+        }
+        for (k, hp) in p.also.iter().enumerate() {
+            ensure_input!(
+                hp.hand < robot.hands(),
+                "path {i}: also[{k}] names hand {} of {}",
+                hp.hand,
+                robot.hands()
+            );
+            ensure_input!(
+                hp.hand != p.hand && p.also[..k].iter().all(|other| other.hand != hp.hand),
+                "path {i}: also[{k}] repeats hand {}",
+                hp.hand
+            );
+            ensure_input!(
+                hp.waypoints.len() == p.waypoints.len(),
+                "path {i}: also[{k}] has {} waypoints, expected {} to match the primary hand",
+                hp.waypoints.len(),
+                p.waypoints.len()
+            );
+            if let Some(pose) = hp.waypoints.iter().find(|w| !w.is_unit()) {
+                return Err(crate::error::input!(
+                    "path {i}: also[{k}] waypoint must be finite with a unit rotation, got {pose:?}"
+                ));
+            }
+            if let Some(off) = &hp.tool_offset {
+                ensure_input!(
+                    off.is_unit(),
+                    "path {i}: also[{k}] tool_offset must be finite with a unit rotation, got {off:?}"
+                );
+            }
+            if let Some(tol) = &hp.tolerance {
+                tol.check(&format!("path {i}: also[{k}]"))?;
+            }
+        }
         if let Some(held) = &p.holding {
             held.check(robot, worlds, &format!("path {i}"))?;
             held.check_moved_by(robot, p.hand, &p.hold, &format!("path {i}"))?;
+            for (k, hp) in p.also.iter().enumerate() {
+                if !held.also.is_empty() && held.hands().any(|(h, _)| h == hp.hand) {
+                    return Err(crate::error::input!(
+                        "path {i}: also[{k}] names hand {}, which holds the object together with \
+                         another hand (lead with one of the holding hands instead)",
+                        hp.hand
+                    ));
+                }
+                held.check_moved_by(robot, hp.hand, &p.hold, &format!("path {i}: also[{k}]"))?;
+            }
             if let Some(off) = held.off_its_grasps(robot, &p.start) {
                 return Err(crate::error::input!("path {i}: at the start, {off}"));
             }
@@ -271,9 +510,9 @@ fn check(robot: &Robot, worlds: &Worlds, paths: &[ToolPath], o: &ToolPathOptions
     Ok(())
 }
 
-/// [`follow`] for `paths`, checked, holding what `device` holds. A path whose hand holds its
-/// object with other hands has a search of another kind ([`Others`]): a call of one kind is one
-/// batch, and one of both a batch of each.
+/// [`follow`] for `paths`, checked, holding what `device` holds. Plain single-hand paths run the
+/// specialized fast path (`Follow<()>` or `Follow<Partners>`); paths with additional independent
+/// hands (`also`), a custom `tool_offset` or partial-DoF `tolerance` run [`FollowGeneral`].
 pub(crate) fn followed(
     device: &Device,
     worlds: &Worlds,
@@ -281,29 +520,45 @@ pub(crate) fn followed(
     o: &ToolPathOptions,
 ) -> Result<ToolPathResult> {
     let robot = device.robot();
+    let is_general = |path: &ToolPath| {
+        !path.also.is_empty() || path.tool_offset.is_some() || path.tolerance.is_some()
+    };
     let together = |path: &ToolPath| {
         let held = path.holding.as_ref();
         held.is_some_and(|held| held.partners(path.hand).next().is_some())
     };
-    let with_others = |path| Partners::of(robot, path);
-    if !paths.iter().any(together) {
-        return searched(device, worlds, paths, o, |_| ());
+    if !paths.iter().any(is_general) {
+        let with_others = |path| Partners::of(robot, path);
+        if !paths.iter().any(together) {
+            return searched(device, worlds, paths, o, |_| ());
+        }
+        if paths.iter().all(together) {
+            return searched(device, worlds, paths, o, with_others);
+        }
+        let (holding, alone): (Vec<usize>, Vec<usize>) =
+            (0..paths.len()).partition(|&i| together(&paths[i]));
+        let lone = searched(device, worlds, &held::subset(paths, &alone), o, |_| ())?;
+        let held = searched(
+            device,
+            worlds,
+            &held::subset(paths, &holding),
+            o,
+            with_others,
+        )?;
+        let parts = vec![(alone, lone), (holding, held)];
+        return Ok(ToolPathResult::gather(paths, parts));
     }
-    if paths.iter().all(together) {
-        return searched(device, worlds, paths, o, with_others);
+    if paths.iter().all(is_general) {
+        return searched_general(device, worlds, paths, o);
     }
-    let (holding, alone): (Vec<usize>, Vec<usize>) =
-        (0..paths.len()).partition(|&i| together(&paths[i]));
-    let lone = searched(device, worlds, &held::subset(paths, &alone), o, |_| ())?;
-    let held = searched(
-        device,
-        worlds,
-        &held::subset(paths, &holding),
-        o,
-        with_others,
-    )?;
-    let parts = vec![(alone, lone), (holding, held)];
-    Ok(ToolPathResult::gather(paths, parts))
+    let (general, plain): (Vec<usize>, Vec<usize>) =
+        (0..paths.len()).partition(|&i| is_general(&paths[i]));
+    let plain_res = followed(device, worlds, &held::subset(paths, &plain), o)?;
+    let general_res = searched_general(device, worlds, &held::subset(paths, &general), o)?;
+    Ok(ToolPathResult::gather(
+        paths,
+        vec![(plain, plain_res), (general, general_res)],
+    ))
 }
 
 /// [`followed`] for paths of one kind, `others` giving each its search's.
@@ -1112,5 +1367,1221 @@ impl Others for Partners {
             let [position, rotation] = reach.error(robot, partner.hand, &target, q);
             position <= o.precision && rotation <= o.rotation_precision
         })
+    }
+}
+
+/// [`followed`] for paths with multiple independent hands (`also`), a custom `tool_offset` or
+/// per-axis `tolerance`.
+fn searched_general(
+    device: &Device,
+    worlds: &Worlds,
+    paths: &[ToolPath],
+    o: &ToolPathOptions,
+) -> Result<ToolPathResult> {
+    let robot = device.robot();
+    let n = robot.dof();
+    let mut searches: Vec<_> = paths
+        .iter()
+        .map(|path| Deferred::new(None, move || FollowGeneral::new(robot, path, o)))
+        .collect();
+    let mut running: Vec<&mut dyn Search> =
+        searches.iter_mut().map(|s| s as &mut dyn Search).collect();
+    device.search(worlds, &mut running, None)?;
+    let mut result = ToolPathResult {
+        problems: paths.to_vec(),
+        fraction: Vec::with_capacity(paths.len()),
+        stopped: Vec::with_capacity(paths.len()),
+        paths: Vec::with_capacity(paths.len()),
+        contacts: vec![vec![]; paths.len()],
+    };
+    let (mut collided, mut item_world, mut q) = (vec![], vec![], vec![]);
+    for (i, search) in searches.into_iter().enumerate() {
+        let done = search.into_inner();
+        if matches!(done.stop, Some(ToolPathStop::Collision { .. })) {
+            let samples = done.collided.len() / n;
+            collided.push((i, item_world.len()..item_world.len() + samples));
+            item_world.extend(std::iter::repeat_n(paths[i].world, samples));
+            q.extend_from_slice(&done.collided);
+        }
+        result.fraction.push(done.covered);
+        result.stopped.push(done.stop);
+        result.paths.push(done.control);
+    }
+    let mut contacts = device.contacts(worlds, &item_world, &q, 0.0)?;
+    for (i, group) in collided {
+        if let Some(first) = contacts[group].iter_mut().find(|c| !c.is_empty()) {
+            result.contacts[i] = std::mem::take(first);
+        }
+    }
+    Ok(result)
+}
+
+/// How an axis's tolerance splits into a free deadband and an IK convergence tolerance.
+fn axis_band(tol: f32, default_tol: f32) -> (f32, f32) {
+    if !tol.is_finite() {
+        (f32::INFINITY, f32::INFINITY)
+    } else if tol <= default_tol {
+        (0.0, tol * TOLERANCE)
+    } else {
+        let deadband = (tol - default_tol).min(0.9 * tol);
+        (deadband, default_tol * TOLERANCE)
+    }
+}
+
+/// Signed distance past `[-deadband, deadband]`, or `0.0` inside it.
+#[inline]
+fn deadband_excess(err: f32, deadband: f32) -> f32 {
+    if err > deadband {
+        err - deadband
+    } else if err < -deadband {
+        err + deadband
+    } else {
+        0.0
+    }
+}
+
+/// How rotation tolerances are decomposed so free or slack axes never hit gimbal lock or π cuts.
+#[derive(Clone, Copy, Debug)]
+enum RotMode {
+    /// Orientation completely unconstrained.
+    Free,
+    /// One axis `free` unconstrained; the other two axes `(i, j)` align `axis[free]`.
+    AxisAlign {
+        free: usize,
+        i: usize,
+        j: usize,
+        isotropic: bool,
+    },
+    /// All three axes bounded, with `slack` significantly looser than `(i, j)`: swing-twist about
+    /// `slack`.
+    SwingTwist {
+        slack: usize,
+        i: usize,
+        j: usize,
+        isotropic_swing: bool,
+    },
+    /// Only one axis `only` bounded; the other two free.
+    SingleAxis { only: usize, i: usize, j: usize },
+    /// All three axes bounded comparably via `rot_log(R_c^T R_t)`.
+    Full,
+}
+
+/// Prepared per-axis tolerances for one tracked hand.
+#[derive(Clone, Copy, Debug)]
+struct ActiveTolerance {
+    pos_tol: Vec3,
+    pos_deadband: Vec3,
+    pos_ik: Vec3,
+    rot_tol: Vec3,
+    rot_deadband: Vec3,
+    rot_ik: Vec3,
+    world_position: bool,
+    rot_mode: RotMode,
+}
+
+impl ActiveTolerance {
+    fn new(tol: Option<PoseTolerance>, o: &ToolPathOptions) -> Self {
+        let raw = tol.unwrap_or_else(|| PoseTolerance::exact(o.precision, o.rotation_precision));
+        let mut pos_deadband = Vec3::ZERO;
+        let mut pos_ik = Vec3::ZERO;
+        for a in 0..3 {
+            let (db, ik) = axis_band(raw.position[a], o.precision);
+            pos_deadband[a] = db;
+            pos_ik[a] = ik;
+        }
+        let mut rot_tol = raw.rotation;
+        let mut rot_deadband = Vec3::ZERO;
+        let mut rot_ik = Vec3::ZERO;
+        let mut free = [false; 3];
+        for a in 0..3 {
+            if !rot_tol[a].is_finite() || rot_tol[a] >= PI {
+                rot_tol[a] = f32::INFINITY;
+                rot_deadband[a] = f32::INFINITY;
+                rot_ik[a] = f32::INFINITY;
+                free[a] = true;
+            } else {
+                let (db, ik) = axis_band(rot_tol[a], o.rotation_precision);
+                rot_deadband[a] = db;
+                rot_ik[a] = ik;
+            }
+        }
+        let n_free = free.iter().filter(|&&f| f).count();
+        let rot_mode = match n_free {
+            3 => RotMode::Free,
+            1 => {
+                let k = free.iter().position(|&f| f).expect("one free axis");
+                let (i, j) = ((k + 1) % 3, (k + 2) % 3);
+                RotMode::AxisAlign {
+                    free: k,
+                    i,
+                    j,
+                    isotropic: (rot_tol[i] - rot_tol[j]).abs() < 1e-6,
+                }
+            }
+            2 => {
+                let k = free.iter().position(|&f| !f).expect("one bounded axis");
+                let (i, j) = ((k + 1) % 3, (k + 2) % 3);
+                RotMode::SingleAxis { only: k, i, j }
+            }
+            _ => {
+                // Use swing-twist when one axis has noticeably more slack than the other two.
+                let k = (0..3)
+                    .max_by(|&a, &b| rot_tol[a].total_cmp(&rot_tol[b]))
+                    .expect("three axes");
+                let (i, j) = ((k + 1) % 3, (k + 2) % 3);
+                if rot_deadband[k] > 0.0 && rot_tol[k] > 2.0 * rot_tol[i].max(rot_tol[j]) {
+                    RotMode::SwingTwist {
+                        slack: k,
+                        i,
+                        j,
+                        isotropic_swing: (rot_tol[i] - rot_tol[j]).abs() < 1e-6,
+                    }
+                } else {
+                    RotMode::Full
+                }
+            }
+        };
+        Self {
+            pos_tol: raw.position,
+            pos_deadband,
+            pos_ik,
+            rot_tol,
+            rot_deadband,
+            rot_ik,
+            world_position: raw.world_position,
+            rot_mode,
+        }
+    }
+
+    /// Shortest world rotation vector bringing `R_c.col(k)` onto `R_t.col(k)`, its angle `alpha`,
+    /// and the signed twist of `R_c` past `R_t` about `R_t.col(k)` after removing the swing.
+    fn swing_twist(r_t: Mat3, r_c: Mat3, k: usize, i: usize, j: usize) -> (Vec3, f32, f32) {
+        let (u, a) = (r_t.col(k), r_c.col(k));
+        let cross = a.cross(u);
+        let sin_a = cross.length();
+        let cos_a = a.dot(u);
+        let alpha = sin_a.atan2(cos_a);
+        let (swing, q_swing) = if sin_a > 1e-6 {
+            let axis = cross / sin_a;
+            (axis * alpha, Quat::from_axis_angle(axis, alpha))
+        } else if cos_a > 0.0 {
+            (Vec3::ZERO, Quat::IDENTITY)
+        } else {
+            let axis = r_t.col(i);
+            (axis * PI, Quat::from_axis_angle(axis, PI))
+        };
+        let aligned_i = q_swing * r_c.col(i);
+        let twist = r_t.col(j).dot(aligned_i).atan2(r_t.col(i).dot(aligned_i));
+        (swing, alpha, twist)
+    }
+
+    /// Appends active [`TaskRow`]s for tracked frame `(ee, p_c, r_c)` toward `(p_t, r_t)` and
+    /// returns whether every constrained axis is within its IK tolerance.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "tracked frame, target frame, rotation weight and output rows"
+    )]
+    fn build_rows(
+        &self,
+        ee: usize,
+        p_c: Vec3,
+        r_c: Mat3,
+        p_t: Vec3,
+        r_t: Mat3,
+        rw: f32,
+        rows: &mut Vec<TaskRow>,
+    ) -> bool {
+        let mut converged = true;
+        // Position rows.
+        let basis = if self.world_position {
+            Mat3::IDENTITY
+        } else {
+            r_t
+        };
+        let dp = p_t - p_c;
+        for a in 0..3 {
+            if !self.pos_tol[a].is_finite() {
+                continue;
+            }
+            let dir = basis.col(a);
+            let e = dir.dot(dp);
+            let db = self.pos_deadband[a];
+            let excess = deadband_excess(e, db);
+            if excess.abs() >= self.pos_ik[a] {
+                converged = false;
+            }
+            if db == 0.0 || excess != 0.0 {
+                rows.push(TaskRow {
+                    ee,
+                    point: p_c,
+                    direction: dir,
+                    residual: if db == 0.0 { e } else { excess },
+                    angular: false,
+                });
+            }
+        }
+        // Helper to push a 2-axis swing constraint along `r_t.col(i)` and `r_t.col(j)`.
+        let push_swing = |swing: Vec3,
+                          alpha: f32,
+                          i: usize,
+                          j: usize,
+                          isotropic: bool,
+                          converged: &mut bool,
+                          rows: &mut Vec<TaskRow>| {
+            if isotropic {
+                let db = self.rot_deadband[i];
+                let excess = (alpha - db).max(0.0);
+                if excess >= self.rot_ik[i] {
+                    *converged = false;
+                }
+                if db == 0.0 || excess > 0.0 {
+                    let vec = if db == 0.0 || alpha <= 1e-9 {
+                        swing
+                    } else {
+                        swing * (excess / alpha)
+                    };
+                    for axis in [i, j] {
+                        let dir = r_t.col(axis);
+                        rows.push(TaskRow {
+                            ee,
+                            point: p_c,
+                            direction: dir,
+                            residual: dir.dot(vec) * rw,
+                            angular: true,
+                        });
+                    }
+                }
+            } else {
+                for axis in [i, j] {
+                    let dir = r_t.col(axis);
+                    let e = dir.dot(swing);
+                    let db = self.rot_deadband[axis];
+                    let excess = deadband_excess(e, db);
+                    if excess.abs() >= self.rot_ik[axis] {
+                        *converged = false;
+                    }
+                    if db == 0.0 || excess != 0.0 {
+                        rows.push(TaskRow {
+                            ee,
+                            point: p_c,
+                            direction: dir,
+                            residual: (if db == 0.0 { e } else { excess }) * rw,
+                            angular: true,
+                        });
+                    }
+                }
+            }
+        };
+        match self.rot_mode {
+            RotMode::Free => {}
+            RotMode::AxisAlign {
+                free: k,
+                i,
+                j,
+                isotropic,
+            } => {
+                let (swing, alpha, _) = Self::swing_twist(r_t, r_c, k, i, j);
+                push_swing(swing, alpha, i, j, isotropic, &mut converged, rows);
+            }
+            RotMode::SwingTwist {
+                slack: k,
+                i,
+                j,
+                isotropic_swing,
+            } => {
+                let (swing, alpha, twist) = Self::swing_twist(r_t, r_c, k, i, j);
+                push_swing(swing, alpha, i, j, isotropic_swing, &mut converged, rows);
+                let e = -twist;
+                let db = self.rot_deadband[k];
+                let excess = deadband_excess(e, db);
+                if excess.abs() >= self.rot_ik[k] {
+                    converged = false;
+                }
+                if db == 0.0 || excess != 0.0 {
+                    rows.push(TaskRow {
+                        ee,
+                        point: p_c,
+                        direction: r_t.col(k),
+                        residual: (if db == 0.0 { e } else { excess }) * rw,
+                        angular: true,
+                    });
+                }
+            }
+            RotMode::SingleAxis { only: k, i, j } => {
+                let (_, _, twist) = Self::swing_twist(r_t, r_c, k, i, j);
+                let e = -twist;
+                let db = self.rot_deadband[k];
+                let excess = deadband_excess(e, db);
+                if excess.abs() >= self.rot_ik[k] {
+                    converged = false;
+                }
+                if db == 0.0 || excess != 0.0 {
+                    rows.push(TaskRow {
+                        ee,
+                        point: p_c,
+                        direction: r_t.col(k),
+                        residual: (if db == 0.0 { e } else { excess }) * rw,
+                        angular: true,
+                    });
+                }
+            }
+            RotMode::Full => {
+                let (eo, _) = cpu::rot_log(r_c.transpose() * r_t);
+                for a in 0..3 {
+                    let e = eo[a];
+                    let db = self.rot_deadband[a];
+                    let excess = deadband_excess(e, db);
+                    if excess.abs() >= self.rot_ik[a] {
+                        converged = false;
+                    }
+                    if db == 0.0 || excess != 0.0 {
+                        rows.push(TaskRow {
+                            ee,
+                            point: p_c,
+                            direction: r_t.col(a),
+                            residual: (if db == 0.0 { e } else { excess }) * rw,
+                            angular: true,
+                        });
+                    }
+                }
+            }
+        }
+        converged
+    }
+
+    /// Whether `current` satisfies all constrained tolerances relative to `target`.
+    fn within(&self, target: &(Vec3, Mat3), current: &Pose) -> bool {
+        let (p_t, r_t) = *target;
+        let basis = if self.world_position {
+            Mat3::IDENTITY
+        } else {
+            r_t
+        };
+        let dp = p_t - current.position;
+        for a in 0..3 {
+            if self.pos_tol[a].is_finite() && basis.col(a).dot(dp).abs() > self.pos_tol[a] {
+                return false;
+            }
+        }
+        let r_c = Mat3::from_quat(current.rotation);
+        let check_swing = |swing: Vec3, alpha: f32, i: usize, j: usize, isotropic: bool| {
+            if isotropic {
+                alpha <= self.rot_tol[i]
+            } else {
+                r_t.col(i).dot(swing).abs() <= self.rot_tol[i]
+                    && r_t.col(j).dot(swing).abs() <= self.rot_tol[j]
+            }
+        };
+        match self.rot_mode {
+            RotMode::Free => true,
+            RotMode::AxisAlign {
+                free: k,
+                i,
+                j,
+                isotropic,
+            } => {
+                let (swing, alpha, _) = Self::swing_twist(r_t, r_c, k, i, j);
+                check_swing(swing, alpha, i, j, isotropic)
+            }
+            RotMode::SwingTwist {
+                slack: k,
+                i,
+                j,
+                isotropic_swing,
+            } => {
+                let (swing, alpha, twist) = Self::swing_twist(r_t, r_c, k, i, j);
+                check_swing(swing, alpha, i, j, isotropic_swing) && twist.abs() <= self.rot_tol[k]
+            }
+            RotMode::SingleAxis { only: k, i, j } => {
+                let (_, _, twist) = Self::swing_twist(r_t, r_c, k, i, j);
+                twist.abs() <= self.rot_tol[k]
+            }
+            RotMode::Full => {
+                let (eo, _) = cpu::rot_log(r_c.transpose() * r_t);
+                (0..3).all(|a| eo[a].abs() <= self.rot_tol[a])
+            }
+        }
+    }
+
+    /// How many steps a stretch from `a` to `b` takes along this hand's constrained axes.
+    fn steps(&self, a: &Pose, b: &Pose, o: &ToolPathOptions) -> f32 {
+        let basis = if self.world_position {
+            Mat3::IDENTITY
+        } else {
+            Mat3::from_quat(a.rotation)
+        };
+        let span = b.position - a.position;
+        let mut pos_sq = 0.0;
+        for axis in 0..3 {
+            if self.pos_tol[axis].is_finite() {
+                let d = basis.col(axis).dot(span);
+                pos_sq += d * d;
+            }
+        }
+        let pos_steps = pos_sq.sqrt() / o.step;
+        let turn = match self.rot_mode {
+            RotMode::Free => 0.0,
+            RotMode::AxisAlign { free: k, .. } => {
+                let axis = Vec3::AXES[k];
+                (a.rotation * axis).angle_between(b.rotation * axis)
+            }
+            RotMode::SingleAxis { only: k, i, j } => Self::swing_twist(
+                Mat3::from_quat(a.rotation),
+                Mat3::from_quat(b.rotation),
+                k,
+                i,
+                j,
+            )
+            .2
+            .abs(),
+            RotMode::SwingTwist { .. } | RotMode::Full => a.rotation.angle_between(b.rotation),
+        };
+        pos_steps.max(turn / o.rotation_step)
+    }
+
+    /// Whether `current` stays within this hand's tolerances of the segment from `from` to `to`.
+    fn on_segment(&self, from: &Pose, to: &Pose, current: &Pose) -> bool {
+        let basis = if self.world_position {
+            Mat3::IDENTITY
+        } else {
+            Mat3::from_quat(from.rotation)
+        };
+        let span = to.position - from.position;
+        let cur = current.position - from.position;
+        let (mut num_p, mut den_p) = (0.0, 0.0);
+        for a in 0..3 {
+            if self.pos_tol[a].is_finite() {
+                let w = 1.0 / (self.pos_tol[a] * self.pos_tol[a]);
+                let ds = basis.col(a).dot(span);
+                let dc = basis.col(a).dot(cur);
+                num_p += w * ds * dc;
+                den_p += w * ds * ds;
+            }
+        }
+        let along_span = if den_p > 1e-12 { num_p / den_p } else { 0.0 };
+        let (turned, along_turn) = match self.rot_mode {
+            RotMode::Free => (0.0, along_span),
+            RotMode::AxisAlign { free: k, i, j, .. } => {
+                let axis = Vec3::AXES[k];
+                let a0 = from.rotation * axis;
+                let a1 = to.rotation * axis;
+                let turn = a0.angle_between(a1);
+                let tol = self.rot_tol[i].min(self.rot_tol[j]);
+                let turned = (turn / tol).powi(2);
+                let along = if turn > 1e-6 {
+                    a0.angle_between(current.rotation * axis) / turn
+                } else {
+                    along_span
+                };
+                (turned, along)
+            }
+            RotMode::SingleAxis { only: k, i, j } => {
+                let r0 = Mat3::from_quat(from.rotation);
+                let (_, _, turn) = Self::swing_twist(r0, Mat3::from_quat(to.rotation), k, i, j);
+                let (_, _, cur) = Self::swing_twist(r0, Mat3::from_quat(current.rotation), k, i, j);
+                let tol = self.rot_tol[k];
+                let turned = (turn / tol).powi(2);
+                let along = if turn.abs() > 1e-6 {
+                    cur / turn
+                } else {
+                    along_span
+                };
+                (turned, along)
+            }
+            RotMode::SwingTwist { slack: k, i, j, .. } => {
+                let r0 = Mat3::from_quat(from.rotation);
+                let (s_to, swing_turn, twist_turn) =
+                    Self::swing_twist(r0, Mat3::from_quat(to.rotation), k, i, j);
+                let (s_cur, _, twist_cur) =
+                    Self::swing_twist(r0, Mat3::from_quat(current.rotation), k, i, j);
+                let swing_tol = self.rot_tol[i].min(self.rot_tol[j]);
+                let twist_tol = self.rot_tol[k];
+                let w_swing = (swing_turn / swing_tol).powi(2);
+                let w_twist = (twist_turn / twist_tol).powi(2);
+                let turned = w_swing + w_twist;
+                let along = if turned > 1e-12 {
+                    let a_swing = if swing_turn > 1e-6 {
+                        s_to.dot(s_cur) / (swing_turn * swing_turn)
+                    } else {
+                        along_span
+                    };
+                    let a_twist = if twist_turn.abs() > 1e-6 {
+                        twist_cur / twist_turn
+                    } else {
+                        along_span
+                    };
+                    (w_swing * a_swing + w_twist * a_twist) / turned
+                } else {
+                    along_span
+                };
+                (turned, along)
+            }
+            RotMode::Full => {
+                let turn = from.rotation.angle_between(to.rotation);
+                let tol = self.rot_tol.x.min(self.rot_tol.y).min(self.rot_tol.z);
+                let turned = (turn / tol).powi(2);
+                let along = if turn > 1e-6 {
+                    from.rotation.angle_between(current.rotation) / turn
+                } else {
+                    along_span
+                };
+                (turned, along)
+            }
+        };
+        let total = den_p + turned;
+        let share = if total > 0.0 { turned / total } else { 0.0 };
+        let t = (along_span + share * (along_turn - along_span)).clamp(0.0, 1.0);
+        let on = Pose::new(
+            from.position.lerp(to.position, t),
+            from.rotation.slerp(to.rotation, t),
+        );
+        self.within(&(on.position, Mat3::from_quat(on.rotation)), current)
+    }
+}
+
+/// One tracked hand of a [`FollowGeneral`] search.
+struct Track {
+    ee: usize,
+    offset: Pose,
+    offset_rot: Mat3,
+    tol: ActiveTolerance,
+    /// Joints of this hand's chain not held by `ToolPath::hold`.
+    free: Vec<bool>,
+}
+
+impl Track {
+    fn new(
+        robot: &Robot,
+        hand: usize,
+        offset: Option<Pose>,
+        tol: Option<PoseTolerance>,
+        hold: &[usize],
+        o: &ToolPathOptions,
+    ) -> Self {
+        let offset = offset.unwrap_or(Pose::IDENTITY).rigid();
+        let own = robot.hand_joints(hand);
+        let free = (0..robot.dof())
+            .map(|j| own.contains(&j) && !hold.contains(&j))
+            .collect();
+        Self {
+            ee: robot.ee_links[hand],
+            offset,
+            offset_rot: Mat3::from_quat(offset.rotation),
+            tol: ActiveTolerance::new(tol, o),
+            free,
+        }
+    }
+
+    #[inline]
+    fn frame_at(&self, fk: &Fk) -> (Vec3, Mat3) {
+        let p = fk.pos[self.ee] + fk.rot[self.ee] * self.offset.position;
+        let r = fk.rot[self.ee] * self.offset_rot;
+        (p, r)
+    }
+
+    #[inline]
+    fn pose_at(&self, fk: &Fk) -> Pose {
+        let (p, r) = self.frame_at(fk);
+        Pose::new(p, Quat::from_mat3(&r))
+    }
+}
+
+/// One synchronized step across all tracked hands.
+#[derive(Clone, Debug)]
+struct MultiPoint {
+    poses: Vec<Pose>,
+    along: f32,
+}
+
+impl MultiPoint {
+    fn between(a: &Self, b: &Self, t: f32) -> Self {
+        let poses = a
+            .poses
+            .iter()
+            .zip(&b.poses)
+            .map(|(pa, pb)| {
+                Pose::new(
+                    pa.position.lerp(pb.position, t),
+                    pa.rotation.slerp(pb.rotation, t),
+                )
+            })
+            .collect();
+        Self {
+            poses,
+            along: a.along + (b.along - a.along) * t,
+        }
+    }
+}
+
+/// General tool-path search supporting multiple synchronized independent hands (`ToolPath::also`),
+/// custom tool offsets (`ToolPath::tool_offset`), and per-axis pose tolerances
+/// (`ToolPath::tolerance`), plus any rigidly coupled [`Held::also`] partners.
+struct FollowGeneral<'a> {
+    robot: &'a Robot,
+    o: &'a ToolPathOptions,
+    world: u32,
+    hand: usize,
+    n: usize,
+    tracks: Vec<Track>,
+    /// True when any two tracks share a free joint and must solve as one coupled DLS system.
+    coupled: bool,
+    /// Union of all tracks' free joints (used when `coupled` is true and for holding fixed joints).
+    free: Vec<bool>,
+    points: Vec<MultiPoint>,
+    reach: Reach,
+    ik: IkOptions,
+    bounds: Vec<(f32, f32)>,
+    q: Vec<f32>,
+    reached: Vec<MultiPoint>,
+    pinned: Vec<bool>,
+    control: Vec<f32>,
+    spans: Vec<usize>,
+    starts: Vec<usize>,
+    stop: Option<ToolPathStop>,
+    collided: Vec<f32>,
+    stage: Stage,
+    covered: f32,
+    next: Vec<f32>,
+    between: Vec<f32>,
+    outside: Vec<bool>,
+    pending: Vec<(MultiPoint, u32)>,
+    pins: Vec<usize>,
+    rhs: Vec<f32>,
+    scratch: Vec<f32>,
+    solved: Vec<f32>,
+    partners: Option<Partners>,
+    retried: bool,
+}
+
+impl<'a> FollowGeneral<'a> {
+    fn new(robot: &'a Robot, path: &ToolPath, o: &'a ToolPathOptions) -> Self {
+        let n = robot.dof();
+        let mut tracks = Vec::with_capacity(1 + path.also.len());
+        tracks.push(Track::new(
+            robot,
+            path.hand,
+            path.tool_offset,
+            path.tolerance,
+            &path.hold,
+            o,
+        ));
+        for hp in &path.also {
+            tracks.push(Track::new(
+                robot,
+                hp.hand,
+                hp.tool_offset,
+                hp.tolerance,
+                &path.hold,
+                o,
+            ));
+        }
+        let mut free = vec![false; n];
+        let mut coupled = false;
+        for track in &tracks {
+            for (used, &moves) in free.iter_mut().zip(&track.free) {
+                if moves {
+                    if *used {
+                        coupled = true;
+                    }
+                    *used = true;
+                }
+            }
+        }
+        let partners = path
+            .holding
+            .as_ref()
+            .filter(|held| held.partners(path.hand).next().is_some())
+            .map(|_| Partners::of(robot, path));
+        if let Some(partners) = &partners {
+            for p in &partners.0 {
+                for (used, &moves) in free.iter_mut().zip(&p.moving) {
+                    *used |= moves;
+                }
+            }
+        }
+        let points = multi_points(robot, path, &tracks, o);
+        Self {
+            robot,
+            o,
+            world: path.world,
+            hand: path.hand,
+            n,
+            tracks,
+            coupled,
+            free,
+            points,
+            reach: Reach::new(robot),
+            ik: IkOptions {
+                iterations: o.iterations,
+                position_tolerance: o.precision * TOLERANCE,
+                rotation_tolerance: o.rotation_precision * TOLERANCE,
+                ..IkOptions::default()
+            },
+            bounds: (0..n).map(|j| robot.bounds(j)).collect(),
+            q: path.start.clone(),
+            reached: vec![],
+            pinned: vec![],
+            control: vec![],
+            spans: vec![],
+            starts: vec![],
+            stop: None,
+            collided: Vec::with_capacity(LANES * n),
+            stage: Stage::Steps,
+            covered: 0.0,
+            next: path.start.clone(),
+            between: vec![0.0; n],
+            outside: vec![],
+            pending: vec![],
+            pins: vec![],
+            rhs: vec![],
+            scratch: vec![],
+            solved: vec![],
+            partners,
+            retried: false,
+        }
+    }
+
+    fn finish(&mut self) {
+        self.covered = self.fraction();
+        self.stage = Stage::Done;
+        (self.points, self.reached, self.pending) = Default::default();
+        (
+            self.q,
+            self.next,
+            self.between,
+            self.rhs,
+            self.scratch,
+            self.solved,
+        ) = Default::default();
+        (
+            self.pinned,
+            self.outside,
+            self.pins,
+            self.spans,
+            self.starts,
+        ) = Default::default();
+        self.bounds = vec![];
+        self.free = vec![];
+    }
+
+    fn fraction(&self) -> f32 {
+        if self.points.len() < 2 && self.stop.is_none() {
+            return 1.0;
+        }
+        self.reached.last().map_or(0.0, |p| p.along)
+    }
+
+    fn walk(&mut self) {
+        let n = self.n;
+        self.reached.push(self.points[0].clone());
+        self.pinned.push(true);
+        for p in 1..self.points.len() {
+            self.pending.clear();
+            self.pending.push((self.points[p].clone(), 0));
+            while let Some((to, splits)) = self.pending.last().cloned() {
+                let k = self.reached.len() - 1;
+                let reached = if self.retried {
+                    self.reaches(k, &to, /* within */ true)
+                } else {
+                    let clamped = self.reaches(k, &to, /* within */ false);
+                    let retried = !clamped
+                        && self.reach.clamped()
+                        && self.reaches(k, &to, /* within */ true);
+                    self.retried = retried;
+                    clamped || retried
+                };
+                if !reached {
+                    self.stop = Some(ToolPathStop::Unreachable { at: to.poses[0] });
+                    return;
+                }
+                let from = &self.reached[k];
+                let at = &self.q[k * n..(k + 1) * n];
+                for ((b, a), z) in self.between.iter_mut().zip(at).zip(&self.next) {
+                    *b = 0.5 * (a + z);
+                }
+                let halfway = MultiPoint::between(from, &to, 0.5);
+                let tracks = &self.tracks;
+                let on_tracks = self.reach.with_fk(self.robot, &self.between, |fk| {
+                    tracks.iter().zip(&halfway.poses).all(|(track, target)| {
+                        let cur = track.pose_at(fk);
+                        track
+                            .tol
+                            .within(&(target.position, Mat3::from_quat(target.rotation)), &cur)
+                    })
+                });
+                let on_partners = self.partners.as_ref().is_none_or(|partners| {
+                    partners.kept(
+                        self.robot,
+                        &mut self.reach,
+                        self.hand,
+                        &self.between,
+                        self.o,
+                    )
+                });
+                if on_tracks && on_partners {
+                    self.pending.pop();
+                    self.q.extend_from_slice(&self.next);
+                    self.reached.push(to);
+                    self.pinned.push(false);
+                } else if splits == MAX_SPLITS {
+                    self.stop = Some(ToolPathStop::Jump { at: to.poses[0] });
+                    return;
+                } else {
+                    let top = self.pending.len() - 1;
+                    self.pending[top].1 = splits + 1;
+                    self.pending.push((halfway, splits + 1));
+                }
+            }
+        }
+    }
+
+    fn reaches(&mut self, k: usize, to: &MultiPoint, within: bool) -> bool {
+        let n = self.n;
+        self.next.copy_from_slice(&self.q[k * n..(k + 1) * n]);
+        self.reach.clamped();
+        let rw = self.ik.rotation_weight;
+        let ok = if self.coupled {
+            let targets: Vec<(Vec3, Mat3)> = to
+                .poses
+                .iter()
+                .map(|p| (p.position, Mat3::from_quat(p.rotation)))
+                .collect();
+            let tracks = &self.tracks;
+            self.reach.reach_rows(
+                self.robot,
+                &mut self.next,
+                &self.ik,
+                Some(&self.free),
+                within,
+                |fk, rows| {
+                    let mut converged = true;
+                    for (track, &(p_t, r_t)) in tracks.iter().zip(&targets) {
+                        let (p_c, r_c) = track.frame_at(fk);
+                        converged &= track.tol.build_rows(track.ee, p_c, r_c, p_t, r_t, rw, rows);
+                    }
+                    converged
+                },
+            )
+        } else {
+            let mut all = true;
+            for (track, target) in self.tracks.iter().zip(&to.poses) {
+                let (p_t, r_t) = (target.position, Mat3::from_quat(target.rotation));
+                let hit = self.reach.reach_rows(
+                    self.robot,
+                    &mut self.next,
+                    &self.ik,
+                    Some(&track.free),
+                    within,
+                    |fk, rows| {
+                        let (p_c, r_c) = track.frame_at(fk);
+                        track.tol.build_rows(track.ee, p_c, r_c, p_t, r_t, rw, rows)
+                    },
+                );
+                if !hit {
+                    all = false;
+                    break;
+                }
+            }
+            all
+        };
+        if !ok {
+            return false;
+        }
+        self.partners.as_ref().is_none_or(|partners| {
+            partners.reach(
+                self.robot,
+                &mut self.reach,
+                self.hand,
+                &mut self.next,
+                &self.ik,
+                within,
+            )
+        })
+    }
+
+    fn truncate(&mut self, k: usize) {
+        self.stop = Some(ToolPathStop::Collision {
+            at: self.reached[k].poses[0],
+        });
+        self.q.truncate(k * self.n);
+        self.reached.truncate(k);
+        self.pinned.truncate(k);
+        if let Some(last) = self.pinned.last_mut() {
+            *last = true;
+        }
+    }
+
+    fn fit(&mut self) {
+        let n = self.n;
+        if self.reached.len() == 2 {
+            for ((b, x), y) in self
+                .between
+                .iter_mut()
+                .zip(&self.q[..n])
+                .zip(&self.q[n..2 * n])
+            {
+                *b = 0.5 * (x + y);
+            }
+            let point = MultiPoint::between(&self.reached[0], &self.reached[1], 0.5);
+            self.q.splice(n..n, self.between.iter().copied());
+            self.reached.insert(1, point);
+            self.pinned.insert(1, false);
+        }
+        loop {
+            self.interpolate();
+            match self.stray() {
+                Some(k) => self.pinned[k] = true,
+                None => return,
+            }
+        }
+    }
+
+    fn interpolate(&mut self) {
+        let n = self.n;
+        self.control.clear();
+        self.spans.clear();
+        for _ in 0..3 {
+            self.control.extend_from_slice(&self.q[..n]);
+        }
+        self.pins.clear();
+        let pinned = (0..self.reached.len()).filter(|&k| self.pinned[k]);
+        self.pins.extend(pinned);
+        for pair in self.pins.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let r = b - a - 1;
+            self.solved.clear();
+            self.solved.resize(r * n, 0.0);
+            for j in 0..n {
+                self.rhs.clear();
+                let between = (a + 1..b).map(|k| 6.0 * self.q[k * n + j]);
+                self.rhs.extend(between);
+                if r > 0 {
+                    self.rhs[0] -= self.q[a * n + j];
+                    self.rhs[r - 1] -= self.q[b * n + j];
+                }
+                solve_one_four_one(&mut self.rhs, &mut self.scratch);
+                for (i, x) in self.rhs.iter().enumerate() {
+                    self.solved[i * n + j] = *x;
+                }
+            }
+            let held = (0..n).filter(|&j| !self.free[j]);
+            for j in held {
+                for i in 0..r {
+                    self.solved[i * n + j] = self.q[j];
+                }
+            }
+            self.control.extend_from_slice(&self.solved);
+            for _ in 0..3 {
+                self.control.extend_from_slice(&self.q[b * n..(b + 1) * n]);
+            }
+            if r == 0 {
+                self.spans.extend([a; 3]);
+            } else {
+                self.spans.extend([a, a]);
+                self.spans.extend(a + 1..b - 1);
+                self.spans.extend([b - 1, b - 1]);
+            }
+        }
+    }
+
+    fn stray(&mut self) -> Option<usize> {
+        let n = self.n;
+        self.outside.clear();
+        let past = |c: &[f32]| {
+            c.iter()
+                .zip(&self.bounds)
+                .any(|(&v, &(lo, hi))| v < lo - LIMIT_SLACK || v > hi + LIMIT_SLACK)
+        };
+        self.outside.extend(self.control.chunks(n).map(past));
+        for (span, &k) in self.spans.iter().enumerate() {
+            let outside = self.outside[span..span + 4].contains(&true);
+            if outside && let Some(pin) = [k + 1, k].into_iter().find(|&e| !self.pinned[e]) {
+                return Some(pin);
+            }
+            for s in 1..PRECISION_SAMPLES {
+                let u = s as f32 / PRECISION_SAMPLES as f32;
+                spline::blend(&self.control, n, span, spline::basis(u), &mut self.between);
+                let tracks = &self.tracks;
+                let (from, to) = (&self.reached[k], &self.reached[k + 1]);
+                let on_tracks = self.reach.with_fk(self.robot, &self.between, |fk| {
+                    tracks
+                        .iter()
+                        .zip(&from.poses)
+                        .zip(&to.poses)
+                        .all(|((track, a), b)| track.tol.on_segment(a, b, &track.pose_at(fk)))
+                });
+                let on_partners = self.partners.as_ref().is_none_or(|partners| {
+                    partners.kept(
+                        self.robot,
+                        &mut self.reach,
+                        self.hand,
+                        &self.between,
+                        self.o,
+                    )
+                });
+                if on_tracks && on_partners {
+                    continue;
+                }
+                let ends = if u <= 0.5 { [k, k + 1] } else { [k + 1, k] };
+                if let Some(pin) = ends.into_iter().find(|&e| !self.pinned[e]) {
+                    return Some(pin);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Synchronized step waypoints across all tracked hands of `path`, starting at each track's frame
+/// at `path.start`.
+fn multi_points(
+    robot: &Robot,
+    path: &ToolPath,
+    tracks: &[Track],
+    o: &ToolPathOptions,
+) -> Vec<MultiPoint> {
+    let fk = robot.fk(&path.start);
+    let starts: Vec<Pose> = tracks.iter().map(|t| t.pose_at(&fk)).collect();
+    let segs = path.waypoints.len();
+    let waypoint_at = |t: usize, w: usize| {
+        if t == 0 {
+            path.waypoints[w].rigid()
+        } else {
+            path.also[t - 1].waypoints[w].rigid()
+        }
+    };
+    let mut seq: Vec<Vec<Pose>> = Vec::with_capacity(segs + 1);
+    seq.push(starts);
+    for w in 0..segs {
+        seq.push((0..tracks.len()).map(|t| waypoint_at(t, w)).collect());
+    }
+    let seg_steps = |a: &[Pose], b: &[Pose]| {
+        tracks
+            .iter()
+            .enumerate()
+            .map(|(t, track)| track.tol.steps(&a[t], &b[t], o))
+            .fold(0.0f32, f32::max)
+    };
+    let total: f32 = seq.windows(2).map(|w| seg_steps(&w[0], &w[1])).sum();
+    let mut out = vec![MultiPoint {
+        poses: seq[0].clone(),
+        along: 0.0,
+    }];
+    if total == 0.0 {
+        return out;
+    }
+    let mut along = 0.0;
+    for pair in seq.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        let length = seg_steps(a, b);
+        if length == 0.0 {
+            continue;
+        }
+        let from = MultiPoint {
+            poses: a.clone(),
+            along: along / total,
+        };
+        along += length;
+        let to = MultiPoint {
+            poses: b.clone(),
+            along: along / total,
+        };
+        let count = length.ceil() as usize;
+        out.extend((1..=count).map(|i| MultiPoint::between(&from, &to, i as f32 / count as f32)));
+    }
+    out
+}
+
+impl Search for FollowGeneral<'_> {
+    fn request(&mut self, buffer: &mut Vec<f32>) -> Option<EdgeQuery> {
+        if self.stage == Stage::Steps {
+            if self.points.len() > 1 {
+                self.walk();
+            }
+            if let Some(last) = self.pinned.last_mut() {
+                *last = true;
+            }
+            self.stage = Stage::Spline;
+        }
+        if self.stage != Stage::Spline {
+            return None;
+        }
+        if self.reached.len() < 2 {
+            self.control.clear();
+            if !matches!(self.stop, Some(ToolPathStop::Collision { .. })) {
+                let mut samples = edges::reuse(buffer);
+                samples.extend_from_slice(&self.q[..self.n]);
+                self.stage = Stage::Start;
+                return Some(EdgeQuery {
+                    world: self.world,
+                    edges: samples,
+                    wanted: None,
+                    spacing: 0.0,
+                    keep: None,
+                    region: None,
+                });
+            }
+            self.finish();
+            return None;
+        }
+        self.fit();
+        let mut samples = edges::reuse(buffer);
+        spline::checked(
+            &self.control,
+            self.n,
+            CHECK_SAMPLES,
+            self.o.resolution,
+            &mut samples,
+            &mut self.starts,
+        );
+        self.stage = Stage::Checking;
+        Some(EdgeQuery {
+            world: self.world,
+            edges: samples,
+            wanted: None,
+            spacing: 0.0,
+            keep: None,
+            region: None,
+        })
+    }
+
+    fn answer(&mut self, answer: usize) {
+        if self.stage == Stage::Start {
+            if answer == 0 {
+                self.collided.clear();
+                self.collided.extend_from_slice(&self.q[..self.n]);
+                self.stop = Some(ToolPathStop::Collision {
+                    at: self.points[0].poses[0],
+                });
+            }
+            self.finish();
+            return;
+        }
+        let samples = *self.starts.last().expect("a spline has an end sample") + 1;
+        if answer >= samples {
+            self.finish();
+            return;
+        }
+        let last = self.spans.len() - 1;
+        let at = |sample: usize| {
+            let span = self
+                .starts
+                .partition_point(|&s| s <= sample)
+                .saturating_sub(1)
+                .min(last);
+            let (first, next) = (self.starts[span], self.starts[span + 1]);
+            (span, (sample - first) as f32 / (next - first) as f32)
+        };
+        let n = self.n;
+        self.collided.clear();
+        for sample in answer..(answer + LANES).min(samples) {
+            let (span, along) = at(sample);
+            let row = self.collided.len();
+            self.collided.resize(row + n, 0.0);
+            let weights = spline::basis(along);
+            spline::blend(&self.control, n, span, weights, &mut self.collided[row..]);
+        }
+        self.truncate(self.spans[at(answer).0] + 1);
+        self.stage = Stage::Spline;
     }
 }

@@ -88,6 +88,33 @@ pub struct Held {
 }
 
 impl Held {
+    /// Where the held object's frame stands in the world when `robot` is at `q`.
+    #[must_use]
+    pub fn object_pose(&self, robot: &Robot, q: &[f32]) -> Pose {
+        robot.ee_pose(q, self.hand).mul_pose(self.object_offset())
+    }
+
+    /// The held object's frame in `self.hand`'s IK frame (`grasp.inverse()`): pass as a
+    /// `tool_offset` to target the held object's frame directly.
+    #[must_use]
+    pub fn object_offset(&self) -> Pose {
+        self.grasp.rigid().inverse()
+    }
+
+    /// A frame given in the held object's frame (such as a mug's spout, a plate's centre or a
+    /// brush's tip) expressed in `self.hand`'s IK frame: pass as a `tool_offset` to target that
+    /// feature directly.
+    #[must_use]
+    pub fn offset_in_hand(&self, in_object: Pose) -> Pose {
+        self.object_offset().mul_pose(in_object)
+    }
+
+    /// The pose of `self.hand`'s IK frame that places the held object's frame at `object_pose`.
+    #[must_use]
+    pub fn hand_pose(&self, object_pose: Pose) -> Pose {
+        object_pose.mul_pose(self.grasp.rigid())
+    }
+
     /// The object as `robot` holds it, for [`Robot::attach`]: fixed to the hand's IK frame as the
     /// link `"held by hand {hand}"`, its shapes the object, its parts ([`Held::parts`]) and then
     /// what it carries ([`Held::carries`]), and free to touch the links ([`Robot::hand_links`]) of

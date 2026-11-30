@@ -363,6 +363,7 @@ fn from_nearest(
                 seed: Some(start.to_vec()),
                 hold: vec![],
                 holding: None,
+                tool_offsets: vec![],
             })
             .collect();
         let solved = batchplan::solve_ik(&on, &worlds, &problems, &o.ik)?;
@@ -400,6 +401,9 @@ fn from_nearest(
                     waypoints: waypoints.clone(),
                     hold: vec![],
                     holding: Some(held.clone()),
+                    also: vec![],
+                    tool_offset: None,
+                    tolerance: None,
                 });
                 whose.push((g, rank == 0));
             }

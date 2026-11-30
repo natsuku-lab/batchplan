@@ -198,6 +198,9 @@ fn main() -> Result<(), Error> {
         waypoints: vec![down],
         hold: vec![],
         holding: None,
+        also: vec![],
+        tool_offset: None,
+        tolerance: None,
     };
     let result = batchplan::follow(&device, &worlds, &[path], &ToolPathOptions::default())?;
     if let Some(why) = result.stopped[0] {
@@ -223,6 +226,9 @@ fn main() -> Result<(), Error> {
 - **How far it got.** A motion that cannot finish goes as far as it can. `fraction` says how much of the path it covers, by its steps, and `stopped` why it ended there: `Unreachable` (beyond reach, at joint limits the other joints cannot make up for, as on an arm of six joints, at a singularity IK cannot step through, or where the joints left by `hold` cannot keep the hand on the path), `Collision`, or `Jump` (configurations either side, but no motion between them keeps the hand on the path, as when IK leaps to another branch). Near a singularity, IK given more `iterations` may instead carry the arm through, swinging the wrist on the way while the hand keeps to the path. Each names the pose it stopped before. A start that collides stops the motion before it moves, however short the path, even one that does not move the hand: `Collision` at `fraction` 0, with what it collides with in `contacts`, as `plan` fails with `StartCollides`. `paths` holds the motion that does run, ready for timing.
 - **Timing.** `Trajectory::with_hand_speed` times the motion as fast as the joints' limits allow with the hand under caps on its speed and on how fast it turns ([below](#executable-trajectories)); `Trajectory::try_new` times it by the joints alone.
 - **Held by two hands.** A path whose hand holds its object with other hands (`holding`, a `Held` with `also`) takes them along, the object rigid between them as the start holds it. The start must have every hand at its grasp, to what a pin allows ([two hands](robots.md#holding-objects)); each then keeps the place in the path's hand's frame it has there: at every step it is moved to it, on the joints of its own chain that the path's hand does not move and the path does not `hold`, and between steps and along the spline it keeps within `precision` and `rotation_precision` of it, the step halved until it does. The motion stops where one cannot reach its place (`Unreachable`) or keep to it between steps (`Jump`). Either hand's path will do. A hand that does not hold the object follows no path on joints that move one that does, unless the path holds them: an input error.
+- **Independent simultaneous hands (`ToolPath::also`).** Additional hands (`HandPath { hand, waypoints, tool_offset, tolerance }`) follow independent synchronized waypoints in lockstep with the primary hand, waypoint by waypoint, in a single collision-checked full-robot trajectory (checking world collisions and inter-arm self-collision along the whole spline). Disjoint arms solve simultaneously on their own joints; hands that share joints (a torso or mobile base) solve as one coupled damped-least-squares system.
+- **Custom TCP / held-object offsets (`tool_offset`, `tool_offsets`, `for_held`).** `ToolPath::tool_offset` (and `HandPath::tool_offset`) specifies a frame fixed in the hand's IK frame (such as a held object's frame via `Held::object_offset`, or a mug's spout or brush's tip via `Held::offset_in_hand`). Waypoints, straight-line interpolation, rotations, precisions and tolerances are tracked at that offset frame (e.g. rotating about a mug spout keeps the spout stationary while the hand arcs around it). `ToolPath::for_held` / `for_held_offset`, `PlanProblem::for_held` / `for_held_offset` and `IkProblem::for_held` / `for_held_offset` (plus `PlanProblem::tool_offsets` / `IkProblem::tool_offsets`) target a held object or custom offset directly.
+- **Partial-DoF and per-axis tolerances (`PoseTolerance`).** `ToolPath::tolerance` (and `HandPath::tolerance`) relaxes unconstrained or slack axes in `follow`: `PoseTolerance::axis_aligned(pos, tilt)` constrains position and the tool's z axis while letting the hand spin freely about z (preventing `Unreachable` near wrist limits during descents, pours or sweeps); `PoseTolerance::position_only(pos)` constrains position alone; finite per-axis tolerances `(px, py, pz)` and `(rx, ry, rz)` allow free motion inside a slack band while keeping the spline within tolerance everywhere.
 - **Speed.** Paths are searches, run in parallel on the device's threads like plans. One 10 cm move takes 0.041 ms on one of the Ryzen's threads and 0.035 ms on the M4 Pro's; 64 take 0.28 ms on 32 threads and 0.37 ms on 14 ([Benchmarks](benchmarks.md#tool-paths)).
 
 ## Picking up and setting down
@@ -492,6 +498,9 @@ fn back_off(
         waypoints: vec![away],
         hold: still.clone(),
         holding: Some(held.clone()),
+        also: vec![],
+        tool_offset: None,
+        tolerance: None,
     };
     let followed = batchplan::follow(device, worlds, &[retreat], &ToolPathOptions::default())?;
     if followed.stopped[0].is_some() {

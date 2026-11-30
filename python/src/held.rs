@@ -104,6 +104,36 @@ value_class! {
         fn attachment(&self, robot: &Robot) -> PyResult<AttachedObject> {
             self.0.attachment(&robot.0).or_raise().map(AttachedObject)
         }
+
+        /// Where the held object's frame stands in the world when `robot` is at `q`.
+        fn object_pose(&self, robot: &Robot, q: &Bound<'_, PyAny>) -> PyResult<Pose> {
+            let q = crate::field::floats_of(q, robot.0.dof(), "a configuration")?;
+            if self.0.hand >= robot.0.hands() {
+                return Err(crate::error::InputError::new_err(format!(
+                    "hand {} of {}",
+                    self.0.hand,
+                    robot.0.hands()
+                )));
+            }
+            Ok(Pose(self.0.object_pose(&robot.0, &q)))
+        }
+
+        /// The held object's frame in `hand`'s IK frame (`grasp.inverse()`): pass as a
+        /// `tool_offset` to target the held object's frame directly.
+        fn object_offset(&self) -> Pose {
+            Pose(self.0.object_offset())
+        }
+
+        /// A frame given in the held object's frame (such as a mug's spout, a plate's centre or a
+        /// brush's tip) expressed in `hand`'s IK frame.
+        fn offset_in_hand(&self, in_object: &Pose) -> Pose {
+            Pose(self.0.offset_in_hand(in_object.0))
+        }
+
+        /// The pose of `hand`'s IK frame that places the held object's frame at `object_pose`.
+        fn hand_pose(&self, object_pose: &Pose) -> Pose {
+            Pose(self.0.hand_pose(object_pose.0))
+        }
     }
 }
 

@@ -1,8 +1,11 @@
 //! Poses, obstacles and worlds.
 
+use std::collections::{HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use batchplan::glam::{Quat, Vec3};
+use batchplan::glam::{Mat3, Quat, Vec3};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
@@ -217,9 +220,17 @@ impl Obstacle {
     }
 
     /// The obstacle moved so that its frame (center and rotation) is `pose`: the center it was
-    /// made at is replaced. Spheres keep no rotation.
+    /// made at is replaced. Spheres keep no rotation. To compose `pose` on top of the obstacle's
+    /// current frame (such as placing a local geom by its body's pose), use `transformed`.
     fn placed(&self, pose: &Pose) -> Self {
         Self(self.0.placed(pose.0))
+    }
+
+    /// The obstacle moved by `pose`, composing on top of its current frame
+    /// (`self.placed(pose.mul_pose(self.pose))`): keeps any local offset and rotation, unlike
+    /// `placed`, which replaces them. Spheres keep no rotation.
+    fn transformed(&self, pose: &Pose) -> Self {
+        Self(self.0.transformed(pose.0))
     }
 
     /// The obstacle's frame: its center and rotation.
@@ -260,18 +271,44 @@ impl Field for batchplan::Obstacle {
 }
 
 value_class! {
-    /// Links that may touch one obstacle of a `World`, as fingers touch what they grasp: contact
-    /// between them is not a collision. Names are resolved when the world is uploaded.
+    /// Links that may touch one obstacle of a `World`, or keep a per-pair clearance bound against
+    /// it. With `clearance=None` (default), contact between them is ignored altogether; with a
+    /// finite `clearance` (meters), negative or zero values allow guarded surface sliding while
+    /// still blocking deeper penetration, and positive values require extra standoff.
     Touch(batchplan::Touch) {
         /// The obstacle's index in `World.obstacles`.
         obstacle: usize,
         /// Links of the robot, such as a hand's (`Robot.hand_links`).
         links: Vec<String>,
+        /// Minimum allowed signed distance (meters), or `None` to ignore contact altogether.
+        clearance: Option<f32>,
     }
     methods {
         #[new]
-        fn new(obstacle: usize, links: &Bound<'_, PyAny>) -> PyResult<Self> {
-            Ok(Self(batchplan::Touch::new(obstacle, Vec::<String>::from_py(links)?)))
+        #[pyo3(signature = (obstacle, links, clearance = None))]
+        fn new(
+            obstacle: usize,
+            links: &Bound<'_, PyAny>,
+            clearance: Option<f32>,
+        ) -> PyResult<Self> {
+            let links = Vec::<String>::from_py(links)?;
+            let touch = match clearance {
+                None => batchplan::Touch::new(obstacle, links),
+                Some(c) => batchplan::Touch::guarded(obstacle, links, c),
+            };
+            Ok(Self(touch))
+        }
+
+        /// Sets a per-pair minimum signed distance `clearance` (meters) between `links` and
+        /// obstacle `obstacle`: negative or zero for guarded surface sliding, positive for extra
+        /// standoff.
+        #[staticmethod]
+        fn guarded(obstacle: usize, links: &Bound<'_, PyAny>, clearance: f32) -> PyResult<Self> {
+            Ok(Self(batchplan::Touch::guarded(
+                obstacle,
+                Vec::<String>::from_py(links)?,
+                clearance,
+            )))
         }
 
         /// Lets what hand `hand` holds touch obstacle `obstacle`, as an object rests on what it
@@ -280,6 +317,13 @@ value_class! {
         #[staticmethod]
         fn held(obstacle: usize, hand: usize) -> Self {
             Self(batchplan::Touch::held(obstacle, hand))
+        }
+
+        /// Sets a per-pair minimum signed distance `clearance` (meters) between what hand `hand`
+        /// holds and obstacle `obstacle`, as `Touch.guarded` does for a robot link.
+        #[staticmethod]
+        fn held_guarded(obstacle: usize, hand: usize, clearance: f32) -> Self {
+            Self(batchplan::Touch::held_guarded(obstacle, hand, clearance))
         }
 
         fn __eq__(&self, other: &Self) -> bool {
@@ -412,6 +456,36 @@ value_class! {
         ) -> PyResult<Bound<'py, PyAny>> {
             self.0.always_touching(&robot.0).to_py(py)
         }
+
+        /// Builds a `World` directly from a live MuJoCo `(model, data)` pair: reads every
+        /// colliding geom (`contype != 0 or conaffinity != 0`) at its current `data.geom_xpos`
+        /// and `data.geom_xmat`, covering static fixtures, concave multi-geom assemblies,
+        /// cylinders, capsules, meshes (as cached convex-hull distance grids), free bodies,
+        /// mocap bodies and articulated fixtures (flaps, doors, drawers).
+        ///
+        /// Pass `robot` to omit the robot's bodies automatically, `exclude` for body or geom
+        /// names to omit (such as a currently held object), `sdf_options` for mesh grids, and
+        /// `touch` for allowed or guarded contacts.
+        #[staticmethod]
+        #[pyo3(signature = (
+            model,
+            data,
+            *,
+            robot = None,
+            exclude = None,
+            sdf_options = None,
+            touch = None
+        ))]
+        fn sync_from_mujoco(
+            model: &Bound<'_, PyAny>,
+            data: &Bound<'_, PyAny>,
+            robot: Option<&crate::robot::Robot>,
+            exclude: Option<&Bound<'_, PyAny>>,
+            sdf_options: Option<&SdfOptions>,
+            touch: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<Self> {
+            sync_mujoco_world(model, data, robot, exclude, sdf_options, touch).map(Self)
+        }
     }
 }
 
@@ -491,4 +565,285 @@ impl Field for Vec<Option<batchplan::Pose>> {
             .map(Option::<batchplan::Pose>::from_py)
             .collect()
     }
+}
+
+/// MuJoCo geom type constants (`mjtGeom`).
+const MJ_GEOM_PLANE: i32 = 0;
+const MJ_GEOM_SPHERE: i32 = 2;
+const MJ_GEOM_CAPSULE: i32 = 3;
+const MJ_GEOM_ELLIPSOID: i32 = 4;
+const MJ_GEOM_CYLINDER: i32 = 5;
+const MJ_GEOM_BOX: i32 = 6;
+const MJ_GEOM_MESH: i32 = 7;
+
+/// Half thickness and half extent of the slab a MuJoCo plane becomes, matching `World::load`.
+const PLANE_SLAB: f32 = 0.05;
+const PLANE_EXTENT: f32 = 50.0;
+
+struct MeshKey {
+    hash: u64,
+    verts: Vec<[u32; 3]>,
+    voxel: u32,
+    padding: u32,
+}
+
+impl MeshKey {
+    fn new(verts: &[Vec3], o: batchplan::SdfOptions) -> Self {
+        let bits: Vec<[u32; 3]> = verts
+            .iter()
+            .map(|v| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()])
+            .collect();
+        let mut h = DefaultHasher::new();
+        bits.hash(&mut h);
+        o.voxel.to_bits().hash(&mut h);
+        o.padding.to_bits().hash(&mut h);
+        Self {
+            hash: h.finish(),
+            verts: bits,
+            voxel: o.voxel.to_bits(),
+            padding: o.padding.to_bits(),
+        }
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        self.hash == other.hash
+            && self.voxel == other.voxel
+            && self.padding == other.padding
+            && self.verts == other.verts
+    }
+}
+
+type HullCache = Mutex<VecDeque<(MeshKey, Arc<batchplan::SdfGrid>)>>;
+
+/// Bounded LRU cache of convex-hull distance grids built from MuJoCo mesh geoms.
+fn cached_hull_grid(
+    verts: &[Vec3],
+    options: batchplan::SdfOptions,
+) -> PyResult<Arc<batchplan::SdfGrid>> {
+    static CACHE: OnceLock<HullCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
+    let key = MeshKey::new(verts, options);
+    {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pos) = guard.iter().position(|(k, _)| k.matches(&key)) {
+            let entry = guard.remove(pos).expect("index is in range");
+            let grid = entry.1.clone();
+            guard.push_front(entry);
+            return Ok(grid);
+        }
+    }
+    let grid = Arc::new(batchplan::SdfGrid::from_convex_hull(verts, &options).or_raise()?);
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() >= 64 {
+        guard.pop_back();
+    }
+    guard.push_front((key, grid.clone()));
+    Ok(grid)
+}
+
+/// Reads null-terminated names from MuJoCo's `model.names` byte buffer at each `adr` offset.
+fn read_mj_names(names: &[u8], adrs: &[i32]) -> Vec<String> {
+    adrs.iter()
+        .map(|&adr| {
+            let start = adr as usize;
+            if adr < 0 || start >= names.len() {
+                return String::new();
+            }
+            let rest = &names[start..];
+            let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+            String::from_utf8_lossy(&rest[..end]).into_owned()
+        })
+        .collect()
+}
+
+fn attr_ints(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<i32>> {
+    obj.getattr(name)?.call_method0("tolist")?.extract()
+}
+
+fn sync_mujoco_world(
+    model: &Bound<'_, PyAny>,
+    data: &Bound<'_, PyAny>,
+    robot: Option<&crate::robot::Robot>,
+    exclude: Option<&Bound<'_, PyAny>>,
+    sdf_options: Option<&SdfOptions>,
+    touch: Option<&Bound<'_, PyAny>>,
+) -> PyResult<batchplan::World> {
+    let ngeom: usize = model.getattr("ngeom")?.extract()?;
+    let nbody: usize = model.getattr("nbody")?.extract()?;
+    let names_bytes: Vec<u8> = model.getattr("names")?.extract()?;
+    let body_names = read_mj_names(&names_bytes, &attr_ints(model, "name_bodyadr")?);
+    let geom_names = read_mj_names(&names_bytes, &attr_ints(model, "name_geomadr")?);
+    let jnt_names = read_mj_names(&names_bytes, &attr_ints(model, "name_jntadr")?);
+    let body_parentid = attr_ints(model, "body_parentid")?;
+    let jnt_bodyid = attr_ints(model, "jnt_bodyid")?;
+
+    let mut excluded_names: HashSet<String> = HashSet::new();
+    if let Some(ex) = exclude {
+        for name in Vec::<String>::from_py(ex)? {
+            excluded_names.insert(name);
+        }
+    }
+    let mut excluded_bodies = vec![false; nbody];
+    if let Some(r) = robot {
+        let link_set: HashSet<&str> = r.0.link_names().into_iter().collect();
+        let joint_set: HashSet<&str> = r.0.joint_names().iter().map(String::as_str).collect();
+        for (b, name) in body_names.iter().enumerate().skip(1) {
+            if link_set.contains(name.as_str()) {
+                excluded_bodies[b] = true;
+            }
+        }
+        for (j, name) in jnt_names.iter().enumerate() {
+            if joint_set.contains(name.as_str()) {
+                let b = jnt_bodyid[j] as usize;
+                if b > 0 && b < nbody {
+                    excluded_bodies[b] = true;
+                }
+            }
+        }
+    }
+    for (b, name) in body_names.iter().enumerate().skip(1) {
+        if excluded_names.contains(name) {
+            excluded_bodies[b] = true;
+        }
+    }
+    // Propagate body exclusions down the kinematic tree (MuJoCo orders parents before children).
+    for b in 1..nbody {
+        let p = body_parentid[b] as usize;
+        if p > 0 && p < nbody && excluded_bodies[p] {
+            excluded_bodies[b] = true;
+        }
+    }
+
+    let geom_type = attr_ints(model, "geom_type")?;
+    let geom_contype = attr_ints(model, "geom_contype")?;
+    let geom_conaffinity = attr_ints(model, "geom_conaffinity")?;
+    let geom_bodyid = attr_ints(model, "geom_bodyid")?;
+    let geom_dataid = attr_ints(model, "geom_dataid")?;
+    let geom_size: Vec<[f64; 3]> = model
+        .getattr("geom_size")?
+        .call_method0("tolist")?
+        .extract()?;
+    let geom_xpos: Vec<[f64; 3]> = data
+        .getattr("geom_xpos")?
+        .call_method0("tolist")?
+        .extract()?;
+    let geom_xmat: Vec<Vec<f64>> = data
+        .getattr("geom_xmat")?
+        .call_method1("reshape", ((ngeom, 9usize),))?
+        .call_method0("tolist")?
+        .extract()?;
+
+    let sdf_opts = sdf_options.map(|o| o.0).unwrap_or_default();
+    let mut mesh_vert: Option<Vec<[f64; 3]>> = None;
+    let mut mesh_vertadr: Option<Vec<i32>> = None;
+    let mut mesh_vertnum: Option<Vec<i32>> = None;
+
+    let mut obstacles = Vec::new();
+    let mut names = Vec::new();
+    for g in 0..ngeom {
+        if geom_contype[g] == 0 && geom_conaffinity[g] == 0 {
+            continue;
+        }
+        let b = geom_bodyid[g] as usize;
+        if b < nbody && excluded_bodies[b] {
+            continue;
+        }
+        let gname = geom_names.get(g).map(String::as_str).unwrap_or("");
+        if !gname.is_empty() && excluded_names.contains(gname) {
+            continue;
+        }
+        let pos = Vec3::new(
+            geom_xpos[g][0] as f32,
+            geom_xpos[g][1] as f32,
+            geom_xpos[g][2] as f32,
+        );
+        let m = &geom_xmat[g];
+        let rot_mat = Mat3::from_cols(
+            Vec3::new(m[0] as f32, m[3] as f32, m[6] as f32),
+            Vec3::new(m[1] as f32, m[4] as f32, m[7] as f32),
+            Vec3::new(m[2] as f32, m[5] as f32, m[8] as f32),
+        );
+        let rot = Quat::from_mat3(&rot_mat).normalize();
+        let sz = geom_size[g];
+        let obstacle = match geom_type[g] {
+            MJ_GEOM_PLANE => batchplan::Obstacle::Cuboid {
+                center: pos - rot_mat * Vec3::Z * PLANE_SLAB,
+                half_extents: Vec3::new(PLANE_EXTENT, PLANE_EXTENT, PLANE_SLAB),
+                rotation: rot,
+            },
+            MJ_GEOM_SPHERE => batchplan::Obstacle::Sphere {
+                center: pos,
+                radius: sz[0] as f32,
+            },
+            MJ_GEOM_CAPSULE => batchplan::Obstacle::Capsule {
+                center: pos,
+                rotation: rot,
+                radius: sz[0] as f32,
+                half_length: sz[1] as f32,
+            },
+            MJ_GEOM_ELLIPSOID | MJ_GEOM_BOX => batchplan::Obstacle::Cuboid {
+                center: pos,
+                half_extents: Vec3::new(sz[0] as f32, sz[1] as f32, sz[2] as f32),
+                rotation: rot,
+            },
+            MJ_GEOM_CYLINDER => batchplan::Obstacle::Cylinder {
+                center: pos,
+                rotation: rot,
+                radius: sz[0] as f32,
+                half_height: sz[1] as f32,
+            },
+            MJ_GEOM_MESH => {
+                if mesh_vert.is_none() {
+                    mesh_vert = Some(
+                        model
+                            .getattr("mesh_vert")?
+                            .call_method0("tolist")?
+                            .extract()?,
+                    );
+                    mesh_vertadr = Some(attr_ints(model, "mesh_vertadr")?);
+                    mesh_vertnum = Some(attr_ints(model, "mesh_vertnum")?);
+                }
+                let mid = geom_dataid[g] as usize;
+                let adr = mesh_vertadr.as_ref().expect("loaded")[mid] as usize;
+                let num = mesh_vertnum.as_ref().expect("loaded")[mid] as usize;
+                let raw = &mesh_vert.as_ref().expect("loaded")[adr..adr + num];
+                let verts: Vec<Vec3> = raw
+                    .iter()
+                    .map(|v| Vec3::new(v[0] as f32, v[1] as f32, v[2] as f32))
+                    .collect();
+                let grid = cached_hull_grid(&verts, sdf_opts)?;
+                batchplan::Obstacle::Sdf {
+                    grid,
+                    center: pos,
+                    rotation: rot,
+                }
+            }
+            other => {
+                return Err(crate::error::InputError::new_err(format!(
+                    "geom {g} ('{gname}') has unsupported MuJoCo geom type {other}"
+                )));
+            }
+        };
+        let label = if b > 0 {
+            let bname = body_names.get(b).map(String::as_str).unwrap_or("");
+            if !bname.is_empty() { bname } else { gname }
+        } else {
+            gname
+        };
+        obstacles.push(obstacle);
+        names.push(label.to_string());
+    }
+    let touches = touch
+        .map(Vec::<batchplan::Touch>::from_py)
+        .transpose()?
+        .unwrap_or_default();
+    Ok(batchplan::World {
+        obstacles,
+        touch: touches,
+        names,
+    })
 }
