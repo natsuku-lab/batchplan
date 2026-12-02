@@ -808,7 +808,9 @@ def test_simultaneous_multi_hand_follow():
     starts = [h.mul_pose(offset) for h in (l0, r0)]
     for moving in (1, 0):
         goals = list(starts)
-        goals[moving] = bp.Pose(np.add(goals[moving].position, (0.03, 0, 0)), goals[moving].rotation)
+        goals[moving] = bp.Pose(
+            np.add(goals[moving].position, (0.03, 0, 0)), goals[moving].rotation
+        )
         path = bp.ToolPath(
             0,
             q,
