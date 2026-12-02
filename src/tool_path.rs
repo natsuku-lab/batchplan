@@ -2412,6 +2412,7 @@ impl<'a> FollowGeneral<'a> {
         let n = self.n;
         self.next.copy_from_slice(&self.q[k * n..(k + 1) * n]);
         self.reach.clamped();
+        self.reach.set_fk(self.robot, &self.next);
         let rw = self.ik.rotation_weight;
         let ok = if self.coupled {
             let targets: Vec<(Vec3, Mat3)> = to

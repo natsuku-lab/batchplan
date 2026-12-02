@@ -1562,17 +1562,23 @@ impl Reach {
         &self.fk
     }
 
+    /// Sets the initial configuration for a series of row solves.
+    pub(crate) fn set_fk(&mut self, robot: &Robot, q: &[f32]) {
+        robot.fk_into(q, &mut self.fk);
+    }
+
     /// Runs FK at `q` into the reach's scratch buffer and hands it to `f`.
     #[inline]
     pub(crate) fn with_fk<R>(&mut self, robot: &Robot, q: &[f32], f: impl FnOnce(&Fk) -> R) -> R {
-        robot.fk_into(q, &mut self.fk);
+        self.set_fk(robot, q);
         f(&self.fk)
     }
 
     /// Steps `q` toward task-space rows supplied by `build(&fk, &mut rows) -> bool` (returning
     /// `true` once converged), using damped least squares on the active rows and optional
     /// active-set joint-limit projection (`within`). Moving only joints `moving` marks where
-    /// given.
+    /// given. Start the series with `set_fk(robot, q)`. Every solve leaves FK at its returned
+    /// configuration, so the next hand can continue directly from there.
     pub(crate) fn reach_rows(
         &mut self,
         robot: &Robot,
@@ -1585,7 +1591,6 @@ impl Reach {
         let n = robot.dof();
         let d2 = o.damping * o.damping;
         for step in 0..=o.iterations {
-            robot.fk_into(q, &mut self.fk);
             self.rows.clear();
             if build(&self.fk, &mut self.rows) {
                 return true;
@@ -1668,6 +1673,7 @@ impl Reach {
                 *qj = next.clamp(lo, hi);
                 self.clamped |= *qj != next;
             }
+            robot.fk_into(q, &mut self.fk);
         }
         false
     }
