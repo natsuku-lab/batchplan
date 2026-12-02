@@ -904,20 +904,19 @@ impl<'a, O: Others> Follow<'a, O> {
                     clamped || retried
                 };
                 if !reached {
+                    let fk = self.reach.last_fk();
                     let mut hands = vec![exact_residual(
                         self.robot,
-                        &mut self.reach,
+                        fk,
                         self.hand,
                         to.pose(),
-                        &self.next,
                         &self.ik,
                     )];
                     partner_residuals(
                         self.others.partners(),
                         self.robot,
-                        &mut self.reach,
+                        fk,
                         self.hand,
-                        &self.next,
                         &self.ik,
                         &mut hands,
                     );
@@ -1410,14 +1409,14 @@ impl Partners {
 
 fn exact_residual(
     robot: &Robot,
-    reach: &mut Reach,
+    fk: &Fk,
     hand: usize,
     target: Pose,
-    q: &[f32],
     ik: &IkOptions,
 ) -> HandResidual {
     let desired = (target.position, Mat3::from_quat(target.rotation));
-    let [position_error, rotation_error] = reach.error(robot, hand, &desired, q);
+    let (_, position_error, rotation_error) =
+        cpu::pose_error(fk, robot.ee_links[hand], &desired, 1.0);
     HandResidual {
         hand,
         target,
@@ -1430,15 +1429,18 @@ fn exact_residual(
 fn partner_residuals(
     partners: &[Partner],
     robot: &Robot,
-    reach: &mut Reach,
+    fk: &Fk,
     hand: usize,
-    q: &[f32],
     ik: &IkOptions,
     hands: &mut Vec<HandResidual>,
 ) {
+    if partners.is_empty() {
+        return;
+    }
+    let primary = robot.pose_of(fk, robot.ee_links[hand]);
     for partner in partners {
-        let target = reach.pose(robot, hand, q).mul_pose(partner.place);
-        hands.push(exact_residual(robot, reach, partner.hand, target, q, ik));
+        let target = primary.mul_pose(partner.place);
+        hands.push(exact_residual(robot, fk, partner.hand, target, ik));
     }
 }
 
@@ -2355,45 +2357,37 @@ impl<'a> FollowGeneral<'a> {
         }
     }
 
-    fn unreachable(&mut self, point: usize, to: &MultiPoint) -> ToolPathStop {
+    fn unreachable(&self, point: usize, to: &MultiPoint) -> ToolPathStop {
         let mut rows = Vec::new();
-        let mut hands = self.reach.with_fk(self.robot, &self.next, |fk| {
-            self.tracks
-                .iter()
-                .zip(&to.poses)
-                .map(|(track, &target)| {
-                    let (p, r) = track.frame_at(fk);
-                    let desired = Mat3::from_quat(target.rotation);
-                    rows.clear();
-                    let converged = track.tol.build_rows(
-                        track.ee,
-                        p,
-                        r,
-                        target.position,
-                        desired,
-                        self.ik.rotation_weight,
-                        &mut rows,
-                    );
-                    HandResidual {
-                        hand: track.hand,
-                        target,
-                        position_error: p.distance(target.position),
-                        rotation_error: cpu::rot_log(desired * r.transpose()).1,
-                        converged,
-                    }
-                })
-                .collect()
-        });
+        let fk = self.reach.last_fk();
+        let mut hands = self
+            .tracks
+            .iter()
+            .zip(&to.poses)
+            .map(|(track, &target)| {
+                let (p, r) = track.frame_at(fk);
+                let desired = Mat3::from_quat(target.rotation);
+                rows.clear();
+                let converged = track.tol.build_rows(
+                    track.ee,
+                    p,
+                    r,
+                    target.position,
+                    desired,
+                    self.ik.rotation_weight,
+                    &mut rows,
+                );
+                HandResidual {
+                    hand: track.hand,
+                    target,
+                    position_error: p.distance(target.position),
+                    rotation_error: cpu::rot_log(desired * r.transpose()).1,
+                    converged,
+                }
+            })
+            .collect();
         if let Some(partners) = &self.partners {
-            partner_residuals(
-                &partners.0,
-                self.robot,
-                &mut self.reach,
-                self.hand,
-                &self.next,
-                &self.ik,
-                &mut hands,
-            );
+            partner_residuals(&partners.0, self.robot, fk, self.hand, &self.ik, &mut hands);
         }
         let waypoint = source_waypoint(self.path.waypoints.len(), point, |w| {
             self.tracks
