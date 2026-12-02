@@ -10,6 +10,9 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Added
 
+- Rust and Python pose-goal problems offer `with_vertical_approach` to constrain a vertical
+  grasp replan for each targeted hand.
+
 - The worked MuJoCo oracle includes a constrained vertical approach for a grasp whose
   Cartesian path stopped short.
 - Python clients can measure which named MuJoCo pads contact a body and how far it moves

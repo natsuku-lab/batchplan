@@ -226,6 +226,16 @@ value_class! {
             Ok(Self(Self::changed(problem, changes)?))
         }
 
+        /// Bound each targeted hand origin to a vertical column about its goal, preserving the
+        /// problem's other constraints. Half-width is in world meters, tilt and twist in radians.
+        #[pyo3(signature = (robot, *, half_width, tilt, twist))]
+        fn with_vertical_approach(
+            &self, robot: &crate::robot::Robot, half_width: f32, tilt: f32, twist: f32,
+        ) -> PyResult<Self> {
+            self.0.clone().with_vertical_approach(&robot.0, half_width, tilt, twist)
+                .map(Self).or_raise()
+        }
+
         /// Plans from `start` at rest to place `held`'s object frame (or a feature at `offset` in
         /// the object's frame) at `goal` in world `world`, holding `held`.
         #[staticmethod]

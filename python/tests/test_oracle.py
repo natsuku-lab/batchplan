@@ -19,7 +19,7 @@ sys.path.append(str(Path(__file__).resolve().parents[1]))
 
 import batchplan as bp
 from oracle import duo
-from oracle.oracle import Oracle, vertical_approach
+from oracle.oracle import Oracle
 from oracle.tasks import PARKED, TASKS, run
 
 
@@ -42,9 +42,9 @@ def test_vertical_replan_keeps_each_hand_in_its_column():
     worlds = o.upload(o.world())
     problem = bp.PlanProblem(0, start, goals)
     for tilt, twist in ((0.001, 0.1), (0.1, 0.001)):
-        with pytest.raises(ValueError, match=r"at least 0\.01 rad"):
-            vertical_approach(o.robot, problem, half_width=0.003, tilt=tilt, twist=twist)
-    descent = vertical_approach(o.robot, problem, half_width=0.003, tilt=0.1, twist=0.1)
+        with pytest.raises(bp.InputError, match=r"at least 0\.01 rad"):
+            problem.with_vertical_approach(o.robot, half_width=0.003, tilt=tilt, twist=twist)
+    descent = problem.with_vertical_approach(o.robot, half_width=0.003, tilt=0.1, twist=0.1)
     result = bp.plan(o.device, worlds, [descent])
     path = result.best(0)
     assert path is not None, result.failures[0]
@@ -57,6 +57,6 @@ def test_vertical_replan_keeps_each_hand_in_its_column():
     goals[1] = bp.Pose(np.add(goals[1].position, (0.02, 0, 0)), goals[1].rotation)
     sideways = problem.replace(goal=goals)
     assert bp.plan(o.device, worlds, [sideways]).best(0) is not None
-    bounded = vertical_approach(o.robot, sideways, half_width=0.003, tilt=0.1, twist=0.1)
+    bounded = sideways.with_vertical_approach(o.robot, half_width=0.003, tilt=0.1, twist=0.1)
     with pytest.raises(bp.InputError, match="start breaks its constraints: hand 1"):
         bp.plan(o.device, worlds, [bounded])

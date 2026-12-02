@@ -57,7 +57,7 @@ expected to fail with the name of its finding (`EXPECTED` in `__main__.py`).
 
 A stopped Cartesian `follow` can leave a feasible grasp at its endpoint. A free-space plan
 to that pose may sweep an open finger through a neighboring part. For a vertical descent,
-`oracle.oracle.vertical_approach` adds bounds to an existing pose-goal problem. Pass the
+`PlanProblem.with_vertical_approach` adds bounds to an existing pose-goal problem. Pass the
 same grasp orientations selected for the approach, including the chosen orientation of a
 symmetric gripper. Keep the observed start and the same world, held object and contact allowances.
 If a prefix has already executed, remeasure the start and refresh the world first.
@@ -67,7 +67,7 @@ From `python/`, the example below lowers both hands from their measured poses in
 ```python
 import batchplan as bp
 from oracle import duo
-from oracle.oracle import Oracle, vertical_approach
+from oracle.oracle import Oracle
 from oracle.tasks import PARKED
 
 o = Oracle(duo.TABLETOP, duo.DUO)
@@ -78,7 +78,7 @@ for hand in range(o.robot.hands):
     pose = o.robot.ee_pose(start, hand)
     goals.append(bp.Pose(pose.position + [0, 0, -0.025], pose.rotation))
 problem = bp.PlanProblem(0, start, goals)
-bounded = vertical_approach(o.robot, problem, half_width=0.003, tilt=0.1, twist=0.1)
+bounded = problem.with_vertical_approach(o.robot, half_width=0.003, tilt=0.1, twist=0.1)
 plans = bp.plan(o.device, o.upload(o.world()), [bounded])
 path = plans.best(0)
 if path is None:
