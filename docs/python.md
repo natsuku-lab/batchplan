@@ -91,6 +91,29 @@ else:
     # transit=False has no plan.transit: plan.begin is where a way planned apart must end.
 ```
 
+### Measuring a grasp in MuJoCo
+
+After closing the fingers, record which pads touch the object and its pose in the hand frame.
+Take a second observation after lifting. Use the same MuJoCo object body, hand site and pad
+geom names for both measurements:
+
+```python
+from batchplan.mujoco import observe_grasp
+
+hand = dict(body="mug", site="tcp", pads=("left_pad", "right_pad"))
+closed = observe_grasp(data, **hand)
+# Move the arm, step MuJoCo and call mj_forward so poses and contacts describe the new state.
+lifted = observe_grasp(data, **hand)
+drift = lifted.drift_from(closed)
+print(lifted.touching, drift.translation, drift.rotation)  # geom names, meters, radians
+```
+
+`touching` includes a pad when it has an active rigid contact with a geom on the object body
+or its descendants. A configured MuJoCo contact margin can activate a contact before surfaces
+touch. The object pose comes from the simulator at both samples, even if all pads missed.
+Use the contact and drift measurements appropriate to the grasp before attaching the object
+or lowering it onto a support. Importing this adapter requires MuJoCo.
+
 ## Qualifying a robot
 
 Before planning with a new robot or a hand-tuned collision model, check its spheres and what its configurations collide with, as [qualifying a robot](robots.md#qualifying-a-robot) explains:
