@@ -213,10 +213,15 @@ tuple_field!(batchplan::ToolPath);
 /// Errors of one tracked frame at the last IK iterate of an unreachable Cartesian step.
 #[pyclass(module = "batchplan", frozen, get_all)]
 pub(crate) struct HandResidual {
+    /// Index in the robot's end effectors.
     hand: usize,
+    /// Interpolated target of the tracked frame, including its tool offset.
     target: crate::world::Pose,
+    /// Euclidean position error in meters over all axes.
     position_error: f32,
+    /// Angular distance in radians over all axes.
     rotation_error: f32,
+    /// Whether the constrained axes meet the step's IK tolerances.
     converged: bool,
 }
 
@@ -236,6 +241,7 @@ pub(crate) enum ToolPathStop {
     /// No configuration near the last one reaches this pose: it lies beyond the arm's reach or
     /// its joint limits, at a singularity the arm cannot step through, or where the joints a path
     /// holds (`ToolPath.hold`) leave too few to keep the hand on it.
+    #[pyo3(constructor = (at, waypoint = None, hands = Python::attach(|py| PyTuple::empty(py).unbind())))]
     Unreachable {
         at: Py<PyAny>,
         waypoint: Option<usize>,

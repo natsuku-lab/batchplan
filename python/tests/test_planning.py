@@ -828,3 +828,6 @@ def test_simultaneous_multi_hand_follow():
             assert h.position_error == pytest.approx(error, abs=1e-6)
             assert h.rotation_error < 1e-4
         assert stop.hands[moving].position_error > 0.001
+
+    untracked = bp.ToolPathStop.Unreachable(l0)
+    assert untracked.at == l0 and untracked.waypoint is None and untracked.hands == ()
