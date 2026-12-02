@@ -10,6 +10,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Added
 
+- Python clients can measure which named MuJoCo pads contact a body and how far it moves
+  relative to the hand between two observations.
 - Zero-allocation inverse dynamics for real-time control loops: `Robot::torque_into` reuses a
   prebuilt rigid-body dynamics tree cached on `Robot` (invalidated automatically by `attach`,
   `detach` and `relock`) and a thread-local workspace, running a direct single-sweep Featherstone

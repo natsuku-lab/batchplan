@@ -85,6 +85,7 @@ fn main() -> Result<(), Error> {
 | The hand along straight lines | `follow` | [tool paths](docs/planning.md#moving-the-hand-along-a-path) |
 | Multiple hands along independent synchronized straight lines | `ToolPath::also` (`HandPath`), checked for inter-arm self-collision | [tool paths](docs/planning.md#moving-the-hand-along-a-path) |
 | A Cartesian pour, sweep or descent with slack or free spin about an axis | `ToolPath::tolerance` (`PoseTolerance::axis_aligned`, `position_only`, or per-axis) | [tool paths](docs/planning.md#moving-the-hand-along-a-path) |
+| Checking a MuJoCo grasp after closing and lifting | `batchplan.mujoco.observe_grasp` at both poses, then `drift_from` and the named pad contacts | [measuring a grasp](docs/python.md#measuring-a-grasp-in-mujoco) |
 | Targeting a held object's frame or a custom TCP offset (spout, brush tip, plate centre) | `PlanProblem::for_held` / `for_held_offset`, `IkProblem::for_held`, `ToolPath::for_held` / `tool_offset` / `tool_offsets`, `Held::object_pose` / `offset_in_hand` | [tool paths](docs/planning.md#moving-the-hand-along-a-path) |
 | Sliding a hand or held object along a surface without blinding collision checking | `Touch::guarded(obstacle, links, clearance)` or `Touch::held_guarded(obstacle, hand, clearance)` | [allowed contacts](docs/perception.md#allowed-contacts) |
 | A hand kept upright, in a box or relative to another hand | `HandConstraint` on the problem | [constraints](docs/planning.md#constraints-along-the-path) |
