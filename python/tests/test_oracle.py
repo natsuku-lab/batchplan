@@ -52,11 +52,13 @@ def test_vertical_replan_keeps_each_hand_in_its_column():
     for hand, goal in enumerate(goals):
         assert np.linalg.norm(o.hand_pose(hand).position - goal.position) < 0.003
 
-    # The same right hand can reach a point 2 cm to the side in free space. It cannot
-    # recover a descent to it while staying inside the new goal's vertical column.
-    goals[1] = bp.Pose(np.add(goals[1].position, (0.02, 0, 0)), goals[1].rotation)
-    sideways = problem.replace(goal=goals)
-    assert bp.plan(o.device, worlds, [sideways]).best(0) is not None
-    bounded = sideways.with_vertical_approach(o.robot, half_width=0.003, tilt=0.1, twist=0.1)
-    with pytest.raises(bp.InputError, match="start breaks its constraints: hand 1"):
-        bp.plan(o.device, worlds, [bounded])
+    # Either hand can reach sideways in free space. Starting outside that hand's
+    # vertical column must reject its bounded recovery.
+    for hand, goal in enumerate(goals):
+        displaced = goals.copy()
+        displaced[hand] = bp.Pose(np.add(goal.position, (0.02, 0, 0)), goal.rotation)
+        sideways = problem.replace(goal=displaced)
+        assert bp.plan(o.device, worlds, [sideways]).best(0) is not None
+        bounded = sideways.with_vertical_approach(o.robot, half_width=0.003, tilt=0.1, twist=0.1)
+        with pytest.raises(bp.InputError, match=f"start breaks its constraints: hand {hand}"):
+            bp.plan(o.device, worlds, [bounded])

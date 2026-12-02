@@ -285,11 +285,11 @@ impl PlanProblem {
         );
         ensure_input!(
             half_width.is_finite() && half_width >= constraint::POSITION_FLOOR,
-            "column half-width must be finite and at least 1 mm"
+            "column half-width {half_width} m must be finite and at least 1 mm"
         );
         ensure_input!(
             tilt >= constraint::ROTATION_FLOOR && twist >= constraint::ROTATION_FLOOR,
-            "tilt and twist must each be at least 0.01 rad"
+            "tilt {tilt} rad and twist {twist} rad must each be at least 0.01 rad"
         );
         let fk = robot.fk(&self.start);
         for (hand, goal) in goals.iter().enumerate() {
