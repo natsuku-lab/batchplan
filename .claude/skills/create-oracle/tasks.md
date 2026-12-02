@@ -40,6 +40,8 @@ Read the section for the task you are building. `AGENTS.md`'s table gives the ca
 
 Pick toward one end (`ShapeGraspOptions(along=0.75)`), then `Handover(robot, world, q, held, to)`. The object must be long enough for two palms side by side along it: a 6 cm box failed every one of 72 candidates. Close the taker, open the giver, then run the departure; the taker's hold is the plan's `held`, measured again. For a short vessel, give the two hands distinct contact bands, such as upper rim and lower barrel. Command the object's upright pose for placement and check its tilt, its support and separation from both hands after withdrawal.
 
+For fragile payloads, measure the normal load on each finger at each physics step. Sum the contacts on that finger and track the peak. Record impacts against the table or tools separately. During transfer, check that the receiver supports the object while it clears the donor's open jaws. Before opening the receiver, check the object's height and support contact. Continue the rollout through withdrawal and settling to catch a released vessel rocking over.
+
 ## Onto what another hand holds (`peg_in_cap`)
 
 - A body of several shapes (a cap of a disk and a ring of walls) is picked as one thing: `Pick(object=its first obstacle, parts=the rest)`, grasps from `grasps_on` of `Surface.from_shapes(its shapes, RestOptions().touching)` with `shell=None`, each moved into the first shape's frame (`Oracle.pick` does both for any body `world.named` finds several of). Keep grasps that close across the whole cap, the IK frame on its axis: a grasp of one wall puts a finger inside, in the peg's way. The hold's frame is its first shape's, so measure the hold with that shape's pose in the body (`Body.shapes[0].pose`).
@@ -69,3 +71,6 @@ For a pour, log each item's source and receiver membership before lifting, after
 ## Following a plan while the world moves (`follower_intruder`)
 
 `Follower.tick(device, worlds, now, measured_state)` each period, the worlds uploaded again. An obstacle must be in place before the hand comes near it, or every tick reads `Collides`. A follower that ends `Blocked` found no way on: record it as the task's result.
+
+
+When the simulation clock advances during policy inference, repeat the episode with different inference delays. Step the moving obstacle under the previous control and measure its actual position as the hand enters the crossing. Check minimum separation, payload support and obstacle tilt through withdrawal. If the route includes a wait, bound it and resume from measured clearance.
