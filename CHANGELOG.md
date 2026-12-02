@@ -10,6 +10,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Added
 
+- The worked MuJoCo oracle includes a constrained vertical approach for a grasp whose
+  Cartesian path stopped short.
 - Python clients can measure which named MuJoCo pads contact a body and how far it moves
   relative to the hand between two observations.
 - Zero-allocation inverse dynamics for real-time control loops: `Robot::torque_into` reuses a
@@ -20,6 +22,9 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Changed
 
+- **Breaking:** Rust’s `ToolPathStop::Unreachable` carries the waypoint index and per-hand
+  residuals for a failed Cartesian solve. Match with `{ at, .. }` to read just the pose, and
+  borrow stops when inspecting them by index. The Python binding exposes the same diagnostics.
 - The `/create-oracle` skill now covers auditing existing MuJoCo policies, including missed grasps,
   cloth and tool contact, and placements that shift after release.
 - **Breaking:** Batched IK, collision-free planning, Cartesian `follow`, task synthesis (`pick`,
