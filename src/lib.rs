@@ -160,7 +160,8 @@ pub use task::{
 pub use timing::{HandSpeed, JointState, Near, PathTiming, Trajectory, time};
 #[cfg(feature = "plan")]
 pub use tool_path::{
-    HandPath, PoseTolerance, ToolPath, ToolPathOptions, ToolPathResult, ToolPathStop, follow,
+    HandPath, HandResidual, PoseTolerance, ToolPath, ToolPathOptions, ToolPathResult, ToolPathStop,
+    follow,
 };
 #[cfg(feature = "plan")]
 pub use trajopt::{Goal, PlanFailure, PlanOptions, PlanProblem, PlanResult, plan};

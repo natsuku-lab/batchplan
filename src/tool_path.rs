@@ -312,7 +312,7 @@ impl ToolPathResult {
         for (mine, mut part) in parts {
             for (k, &i) in mine.iter().enumerate() {
                 out.fraction[i] = part.fraction[k];
-                out.stopped[i] = part.stopped[k];
+                out.stopped[i] = part.stopped[k].take();
                 out.paths[i] = std::mem::take(&mut part.paths[k]);
                 out.contacts[i] = std::mem::take(&mut part.contacts[k]);
             }
@@ -321,8 +321,24 @@ impl ToolPathResult {
     }
 }
 
+/// One tracked frame at the last IK iterate of an unreachable Cartesian step.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct HandResidual {
+    /// Index in the robot's end effectors.
+    pub hand: usize,
+    /// Interpolated target of the tracked frame, including any tool offset.
+    pub target: Pose,
+    /// Full Euclidean position error in meters, including unconstrained axes.
+    pub position_error: f32,
+    /// Full angular distance in radians, including unconstrained axes.
+    pub rotation_error: f32,
+    /// Whether the constrained axes meet this step's IK tolerances at that iterate.
+    pub converged: bool,
+}
+
 /// Why a tool path's motion stops short.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum ToolPathStop {
     /// No configuration near the last one reaches this pose: it lies beyond the arm's reach or at
@@ -331,8 +347,12 @@ pub enum ToolPathStop {
     /// hand on it; or another hand that holds the object with it ([`ToolPath::holding`]) cannot
     /// reach its place there.
     Unreachable {
-        /// The pose it stops before.
+        /// The target of the first hand outside its IK tolerances at the final attempt.
         at: Pose,
+        /// Zero-based input waypoint the step was moving toward. Absent for task IK outside a path.
+        waypoint: Option<usize>,
+        /// Tracks in request order followed by any rigidly held partners. Empty for task IK.
+        hands: Vec<HandResidual>,
     },
     /// The hand's next step collides, or the start does: then the motion covers none of the path,
     /// as a plan from it fails with [`PlanFailure::StartCollides`](crate::PlanFailure). At the
@@ -352,6 +372,18 @@ pub enum ToolPathStop {
         /// The pose it stops before.
         at: Pose,
     },
+}
+
+impl ToolPathStop {
+    fn unreachable(waypoint: usize, hands: Vec<HandResidual>) -> Self {
+        let missed = hands.iter().find(|hand| !hand.converged);
+        let at = missed.unwrap_or(&hands[0]).target;
+        Self::Unreachable {
+            at,
+            waypoint: Some(waypoint),
+            hands,
+        }
+    }
 }
 
 /// Follows each path from its start as far as it goes ([`ToolPathResult`]), its steps checked for
@@ -725,6 +757,7 @@ struct Follow<'a, O> {
     n: usize,
     /// The path's poses a step apart, the start's first.
     points: Vec<Point>,
+    path: &'a ToolPath,
     reach: Reach,
     /// Each step's IK, holding configurations to a tenth of the precisions.
     ik: IkOptions,
@@ -768,7 +801,7 @@ struct Follow<'a, O> {
 }
 
 impl<'a, O: Others> Follow<'a, O> {
-    fn new(robot: &'a Robot, path: &ToolPath, o: &'a ToolPathOptions, others: O) -> Self {
+    fn new(robot: &'a Robot, path: &'a ToolPath, o: &'a ToolPathOptions, others: O) -> Self {
         let points = points(robot.ee_pose(&path.start, path.hand), &path.waypoints, o);
         Self {
             robot,
@@ -777,6 +810,7 @@ impl<'a, O: Others> Follow<'a, O> {
             hand: path.hand,
             n: robot.dof(),
             points,
+            path,
             reach: Reach::new(robot),
             ik: IkOptions {
                 iterations: o.iterations,
@@ -870,7 +904,33 @@ impl<'a, O: Others> Follow<'a, O> {
                     clamped || retried
                 };
                 if !reached {
-                    self.stop = Some(ToolPathStop::Unreachable { at: to.pose() });
+                    let mut hands = vec![exact_residual(
+                        self.robot,
+                        &mut self.reach,
+                        self.hand,
+                        to.pose(),
+                        &self.next,
+                        &self.ik,
+                    )];
+                    partner_residuals(
+                        self.others.partners(),
+                        self.robot,
+                        &mut self.reach,
+                        self.hand,
+                        &self.next,
+                        &self.ik,
+                        &mut hands,
+                    );
+                    let goals = &self.path.waypoints;
+                    let waypoint = source_waypoint(goals.len(), p, |w| {
+                        let start = if w == 0 {
+                            self.points[0].pose()
+                        } else {
+                            goals[w - 1]
+                        };
+                        exact_steps(&start, &goals[w], self.o)
+                    });
+                    self.stop = Some(ToolPathStop::unreachable(waypoint, hands));
                     return;
                 }
                 let from = self.reached[k];
@@ -1099,6 +1159,23 @@ fn solve_one_four_one(d: &mut [f32], scratch: &mut Vec<f32>) {
     }
 }
 
+fn exact_steps(a: &Pose, b: &Pose, o: &ToolPathOptions) -> f32 {
+    let turn = a.rotation.angle_between(b.rotation) / o.rotation_step;
+    (a.position.distance(b.position) / o.step).max(turn)
+}
+
+/// Recover an input waypoint only after a failure, counting the same steps as the path sampler.
+/// The final waypoint needs no count, so single-waypoint requests return immediately.
+fn source_waypoint(count: usize, point: usize, steps: impl Fn(usize) -> f32) -> usize {
+    let mut end = 0;
+    (0..count - 1)
+        .find(|&w| {
+            end += steps(w).ceil() as usize;
+            point <= end
+        })
+        .unwrap_or(count - 1)
+}
+
 /// The path's poses a step apart, from `start` through each waypoint. A path that does not move the
 /// hand is its start alone.
 #[inline(always)]
@@ -1106,10 +1183,7 @@ fn points(start: Pose, waypoints: &[Pose], o: &ToolPathOptions) -> Vec<Point> {
     let poses: Vec<Pose> = std::iter::once(start)
         .chain(waypoints.iter().copied())
         .collect();
-    let steps = |a: &Pose, b: &Pose| {
-        let turn = a.rotation.angle_between(b.rotation) / o.rotation_step;
-        (a.position.distance(b.position) / o.step).max(turn)
-    };
+    let steps = |a: &Pose, b: &Pose| exact_steps(a, b, o);
     let total: f32 = poses.windows(2).map(|w| steps(&w[0], &w[1])).sum();
     let mut points = vec![Point::at(start, 0.0)];
     if total == 0.0 {
@@ -1234,6 +1308,10 @@ impl<O: Others> Search for Follow<'_, O> {
 /// rest. Each kind is compiled into a search of its own, so a path of one hand is followed by the
 /// code that follows it without this.
 trait Others: Send {
+    fn partners(&self) -> &[Partner] {
+        &[]
+    }
+
     /// Steps `q`, which has hand `hand` where its path does, on to where each other hand keeps
     /// its grasp, `within` the joints' ranges as [`Reach::reach`] takes it. Whether each got
     /// there.
@@ -1330,7 +1408,45 @@ impl Partners {
     }
 }
 
+fn exact_residual(
+    robot: &Robot,
+    reach: &mut Reach,
+    hand: usize,
+    target: Pose,
+    q: &[f32],
+    ik: &IkOptions,
+) -> HandResidual {
+    let desired = (target.position, Mat3::from_quat(target.rotation));
+    let [position_error, rotation_error] = reach.error(robot, hand, &desired, q);
+    HandResidual {
+        hand,
+        target,
+        position_error,
+        rotation_error,
+        converged: position_error < ik.position_tolerance && rotation_error < ik.rotation_tolerance,
+    }
+}
+
+fn partner_residuals(
+    partners: &[Partner],
+    robot: &Robot,
+    reach: &mut Reach,
+    hand: usize,
+    q: &[f32],
+    ik: &IkOptions,
+    hands: &mut Vec<HandResidual>,
+) {
+    for partner in partners {
+        let target = reach.pose(robot, hand, q).mul_pose(partner.place);
+        hands.push(exact_residual(robot, reach, partner.hand, target, q, ik));
+    }
+}
+
 impl Others for Partners {
+    fn partners(&self) -> &[Partner] {
+        &self.0
+    }
+
     fn reach(
         &self,
         robot: &Robot,
@@ -1941,6 +2057,7 @@ impl ActiveTolerance {
 
 /// One tracked hand of a [`FollowGeneral`] search.
 struct Track {
+    hand: usize,
     ee: usize,
     offset: Pose,
     offset_rot: Mat3,
@@ -1964,6 +2081,7 @@ impl Track {
             .map(|j| own.contains(&j) && !hold.contains(&j))
             .collect();
         Self {
+            hand,
             ee: robot.ee_links[hand],
             offset,
             offset_rot: Mat3::from_quat(offset.rotation),
@@ -2028,6 +2146,7 @@ struct FollowGeneral<'a> {
     /// Union of all tracks' free joints (used when `coupled` is true and for holding fixed joints).
     free: Vec<bool>,
     points: Vec<MultiPoint>,
+    path: &'a ToolPath,
     reach: Reach,
     ik: IkOptions,
     bounds: Vec<(f32, f32)>,
@@ -2054,7 +2173,7 @@ struct FollowGeneral<'a> {
 }
 
 impl<'a> FollowGeneral<'a> {
-    fn new(robot: &'a Robot, path: &ToolPath, o: &'a ToolPathOptions) -> Self {
+    fn new(robot: &'a Robot, path: &'a ToolPath, o: &'a ToolPathOptions) -> Self {
         let n = robot.dof();
         let mut tracks = Vec::with_capacity(1 + path.also.len());
         tracks.push(Track::new(
@@ -2110,6 +2229,7 @@ impl<'a> FollowGeneral<'a> {
             coupled,
             free,
             points,
+            path,
             reach: Reach::new(robot),
             ik: IkOptions {
                 iterations: o.iterations,
@@ -2191,7 +2311,7 @@ impl<'a> FollowGeneral<'a> {
                     clamped || retried
                 };
                 if !reached {
-                    self.stop = Some(ToolPathStop::Unreachable { at: to.poses[0] });
+                    self.stop = Some(self.unreachable(p, &to));
                     return;
                 }
                 let from = &self.reached[k];
@@ -2233,6 +2353,65 @@ impl<'a> FollowGeneral<'a> {
                 }
             }
         }
+    }
+
+    fn unreachable(&mut self, point: usize, to: &MultiPoint) -> ToolPathStop {
+        let mut rows = Vec::new();
+        let mut hands = self.reach.with_fk(self.robot, &self.next, |fk| {
+            self.tracks
+                .iter()
+                .zip(&to.poses)
+                .map(|(track, &target)| {
+                    let (p, r) = track.frame_at(fk);
+                    let desired = Mat3::from_quat(target.rotation);
+                    rows.clear();
+                    let converged = track.tol.build_rows(
+                        track.ee,
+                        p,
+                        r,
+                        target.position,
+                        desired,
+                        self.ik.rotation_weight,
+                        &mut rows,
+                    );
+                    HandResidual {
+                        hand: track.hand,
+                        target,
+                        position_error: p.distance(target.position),
+                        rotation_error: cpu::rot_log(desired * r.transpose()).1,
+                        converged,
+                    }
+                })
+                .collect()
+        });
+        if let Some(partners) = &self.partners {
+            partner_residuals(
+                &partners.0,
+                self.robot,
+                &mut self.reach,
+                self.hand,
+                &self.next,
+                &self.ik,
+                &mut hands,
+            );
+        }
+        let waypoint = source_waypoint(self.path.waypoints.len(), point, |w| {
+            self.tracks
+                .iter()
+                .enumerate()
+                .map(|(t, track)| {
+                    let start = if w == 0 {
+                        self.points[0].poses[t]
+                    } else {
+                        track_waypoint(self.path, t, w - 1)
+                    };
+                    track
+                        .tol
+                        .steps(&start, &track_waypoint(self.path, t, w), self.o)
+                })
+                .fold(0.0f32, f32::max)
+        });
+        ToolPathStop::unreachable(waypoint, hands)
     }
 
     fn reaches(&mut self, k: usize, to: &MultiPoint, within: bool) -> bool {
@@ -2432,6 +2611,14 @@ impl<'a> FollowGeneral<'a> {
     }
 }
 
+fn track_waypoint(path: &ToolPath, t: usize, w: usize) -> Pose {
+    if t == 0 {
+        path.waypoints[w].rigid()
+    } else {
+        path.also[t - 1].waypoints[w].rigid()
+    }
+}
+
 /// Synchronized step waypoints across all tracked hands of `path`, starting at each track's frame
 /// at `path.start`.
 fn multi_points(
@@ -2443,17 +2630,14 @@ fn multi_points(
     let fk = robot.fk(&path.start);
     let starts: Vec<Pose> = tracks.iter().map(|t| t.pose_at(&fk)).collect();
     let segs = path.waypoints.len();
-    let waypoint_at = |t: usize, w: usize| {
-        if t == 0 {
-            path.waypoints[w].rigid()
-        } else {
-            path.also[t - 1].waypoints[w].rigid()
-        }
-    };
     let mut seq: Vec<Vec<Pose>> = Vec::with_capacity(segs + 1);
     seq.push(starts);
     for w in 0..segs {
-        seq.push((0..tracks.len()).map(|t| waypoint_at(t, w)).collect());
+        seq.push(
+            (0..tracks.len())
+                .map(|t| track_waypoint(path, t, w))
+                .collect(),
+        );
     }
     let seg_steps = |a: &[Pose], b: &[Pose]| {
         tracks

@@ -801,3 +801,35 @@ def test_simultaneous_multi_hand_follow():
     end = res.paths[0][-1]
     np.testing.assert_allclose(robot.ee_pose(end, 0).position, l1.position, atol=1e-3)
     np.testing.assert_allclose(robot.ee_pose(end, 1).position, r1.position, atol=1e-3)
+
+    # Hold both arms still and move only one requested tool feature. Its offset is in the
+    # hand frame, so measuring at the bare hand reports a spurious error on the stationary arm.
+    offset = bp.Pose([0.03, 0.01, -0.02])
+    starts = [h.mul_pose(offset) for h in (l0, r0)]
+    for moving in (1, 0):
+        goals = list(starts)
+        goals[moving] = bp.Pose(
+            np.add(goals[moving].position, (0.03, 0, 0)), goals[moving].rotation
+        )
+        path = bp.ToolPath(
+            0,
+            q,
+            [starts[0], goals[0]],
+            tool_offset=offset,
+            hold=list(range(robot.dof)),
+            also=[bp.HandPath(1, [starts[1], goals[1]], tool_offset=offset)],
+        )
+        stop = bp.follow(device, worlds, [path]).stopped[0]
+        assert isinstance(stop, bp.ToolPathStop.Unreachable)
+        assert stop.at.position[1] == pytest.approx(starts[moving].position[1])
+        assert stop.waypoint == 1
+        assert [h.hand for h in stop.hands] == [0, 1]
+        for h in stop.hands:
+            assert h.converged == (h.hand != moving)
+            error = np.linalg.norm(h.target.position - starts[h.hand].position)
+            assert h.position_error == pytest.approx(error, abs=1e-6)
+            assert h.rotation_error < 1e-4
+        assert stop.hands[moving].position_error > 0.001
+
+    untracked = bp.ToolPathStop.Unreachable(l0)
+    assert untracked.at == l0 and untracked.waypoint is None and untracked.hands == ()

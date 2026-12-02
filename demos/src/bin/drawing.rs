@@ -139,7 +139,7 @@ fn main() -> Result<()> {
     };
     let mut drawings = vec![];
     for (k, path) in result.paths.iter().enumerate() {
-        if let Some(why) = result.stopped[k] {
+        if let Some(why) = &result.stopped[k] {
             println!(
                 "arm {k}: stopped {:.0}% of the way, {why:?}",
                 100.0 * result.fraction[k]

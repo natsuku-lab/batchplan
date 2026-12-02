@@ -85,6 +85,7 @@ fn main() -> Result<(), Error> {
 | The hand along straight lines | `follow` | [tool paths](docs/planning.md#moving-the-hand-along-a-path) |
 | Multiple hands along independent synchronized straight lines | `ToolPath::also` (`HandPath`), checked for inter-arm self-collision | [tool paths](docs/planning.md#moving-the-hand-along-a-path) |
 | A Cartesian pour, sweep or descent with slack or free spin about an axis | `ToolPath::tolerance` (`PoseTolerance::axis_aligned`, `position_only`, or per-axis) | [tool paths](docs/planning.md#moving-the-hand-along-a-path) |
+| Checking a MuJoCo grasp after closing and lifting | `batchplan.mujoco.observe_grasp` at both poses, then `drift_from` and the named pad contacts | [measuring a grasp](docs/python.md#measuring-a-grasp-in-mujoco) |
 | Targeting a held object's frame or a custom TCP offset (spout, brush tip, plate centre) | `PlanProblem::for_held` / `for_held_offset`, `IkProblem::for_held`, `ToolPath::for_held` / `tool_offset` / `tool_offsets`, `Held::object_pose` / `offset_in_hand` | [tool paths](docs/planning.md#moving-the-hand-along-a-path) |
 | Sliding a hand or held object along a surface without blinding collision checking | `Touch::guarded(obstacle, links, clearance)` or `Touch::held_guarded(obstacle, hand, clearance)` | [allowed contacts](docs/perception.md#allowed-contacts) |
 | A hand kept upright, in a box or relative to another hand | `HandConstraint` on the problem | [constraints](docs/planning.md#constraints-along-the-path) |
@@ -161,7 +162,7 @@ Check these before raising budgets:
    | `Unsupported` | Nothing flagged lies under it: flag the support's points. |
 
    On `Unheld` or `Tips`, a `blocked` point that is not the support's is part of what the object would lie against, left unflagged.
-7. **Tool paths.** `ToolPathResult::stopped` says why a path stops short and `fraction` how far it got. `Collision` at `fraction` 0 is a start that collides, however short the path, with its `contacts`. Where a step fails after one was clamped to a joint's limit, `follow` retries it holding the joints at their limits and solving the others on, so `Unreachable` means the joints left cannot keep the hand on the path: past the arm's reach, at a limit on an arm with no joint to spare (six joints), at a singularity, or with too few joints left by `hold` ([tool paths](docs/planning.md#moving-the-hand-along-a-path)).
+7. **Tool paths.** For an unreachable Cartesian waypoint, inspect the requested waypoint index and each hand’s target, position error, rotation error and convergence. For a vertical approach with an alternative wrist configuration, see [replanning the approach](docs/oracle.md#replanning-a-vertical-approach). `ToolPathResult::stopped` says why a path stops short and `fraction` how far it got. `Collision` at `fraction` 0 is a start that collides, however short the path, with its `contacts`. Where a step fails after one was clamped to a joint's limit, `follow` retries it holding the joints at their limits and solving the others on, so `Unreachable` means the joints left cannot keep the hand on the path: past the arm's reach, at a limit on an arm with no joint to spare (six joints), at a singularity, or with too few joints left by `hold` ([tool paths](docs/planning.md#moving-the-hand-along-a-path)).
 
 ### Footguns
 

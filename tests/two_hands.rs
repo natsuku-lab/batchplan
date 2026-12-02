@@ -813,10 +813,21 @@ fn the_other_hand_keeps_its_grasp_between_steps() {
     };
     let stopped = batchplan::follow(&device, &worlds, &[held_still], &coarse).unwrap();
     assert_eq!(stopped.fraction[0], 0.0);
+    let Some(ToolPathStop::Unreachable {
+        at,
+        waypoint,
+        hands,
+    }) = &stopped.stopped[0]
+    else {
+        panic!("expected failed partner IK: {:?}", stopped.stopped);
+    };
+    assert_eq!(*waypoint, Some(0));
+    assert_eq!(hands.len(), 2);
+    assert!(hands[0].converged && !hands[1].converged, "{hands:?}");
+    assert_eq!((hands[1].hand, hands[1].target), (1, *at));
     assert!(
-        matches!(stopped.stopped[0], Some(ToolPathStop::Unreachable { .. })),
-        "{:?}",
-        stopped.stopped[0]
+        hands[1].position_error > 0.05 && hands[1].rotation_error > 0.4,
+        "{hands:?}"
     );
 }
 

@@ -388,3 +388,60 @@ def test_sync_from_mujoco_skips_excluded_high_poly_meshes_and_held_from_mujoco_b
     high_table = bp.World([bp.Obstacle.cuboid([0.3, 0.0, 0.06], [0.2, 0.2, 0.02])])
     worlds_high = dev.upload([high_table])
     assert dev.contacts_holding(worlds_high, [0], q.reshape(1, -1), 0.0, [held]) == ((),)
+
+
+def test_observe_grasp_across_a_lift():
+    """Only object/pad contacts count; a common rigid lift leaves the grasp unchanged."""
+    import mujoco
+
+    from batchplan.mujoco import observe_grasp
+
+    model = mujoco.MjModel.from_xml_string("""
+    <mujoco>
+      <worldbody>
+        <body name="hand" mocap="true">
+          <site name="tcp" pos=".01 0 0" euler="30 0 0"/>
+          <geom name="left" type="box" size=".01 .01 .02" pos="-.059 0 0"/>
+          <geom name="right" type="box" size=".01 .01 .02" pos=".059 0 0"/>
+          <geom name="palm" type="box" size=".03 .01 .02" pos="0 -.06 0"/>
+          <geom name="spare" type="sphere" size=".014" pos=".3 0 0"/>
+        </body>
+        <flexcomp name="cloth" type="grid" dim="2" count="3 3 1" spacing=".02 .02 .02"
+                  radius=".001" mass=".02" pos=".3 0 .01"><edge equality="true"/></flexcomp>
+        <body name="cargo">
+          <freejoint/>
+          <body name="shell">
+            <geom name="barrel" type="box" size=".05 .02 .02"/>
+          </body>
+        </body>
+      </worldbody>
+    </mujoco>""")
+    data = mujoco.MjData(model)
+    joint_start = model.jnt_qposadr[model.body("cargo").jntadr[0]]
+    cargo = data.qpos[joint_start : joint_start + 7]
+
+    def sample():
+        mujoco.mj_forward(model, data)
+        return observe_grasp(data, body="cargo", site="tcp", pads=("left", "right", "spare"))
+
+    before = sample()
+    assert before.touching == {"left", "right"}
+    assert any(model.geom("spare").id in pair and -1 in pair for pair in data.contact.geom), (
+        "the spare pad touches only the flex"
+    )
+
+    cargo[:3] = data.mocap_pos[0] = [0, 0, 0.3]
+    cargo[3:] = data.mocap_quat[0] = [np.cos(0.6), 0, 0, np.sin(0.6)]
+    lifted = sample()
+    assert lifted.touching == before.touching
+    assert lifted.drift_from(before) == pytest.approx((0, 0), abs=1e-6)
+
+    # Move the body off the fingers but against the palm in the rotated hand frame.
+    cargo[:3] += np.array([np.sin(1.2), -np.cos(1.2), 0]) * 0.043
+    cargo[3:] = [np.cos(0.7), 0, 0, np.sin(0.7)]
+    missed = sample()
+    assert missed.touching == set()
+    assert any(
+        set(pair) == {model.geom("palm").id, model.geom("barrel").id} for pair in data.contact.geom
+    ), "the palm still touches the barrel"
+    assert missed.drift_from(before) == pytest.approx((0.043, 0.2), abs=1e-6)
