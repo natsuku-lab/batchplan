@@ -1,6 +1,6 @@
 ---
 name: create-oracle
-description: Build an oracle for a robot - a scripted policy that drives an MJCF robot through manipulation tasks in MuJoCo with batchplan's Python package, every outcome measured in the simulator. Use when asked to create an oracle, a MuJoCo smoke suite for a robot against batchplan, or a scripted policy that plans with batchplan.
+description: Build or audit a scripted robot policy that uses batchplan for manipulation in MuJoCo. Use for MJCF robot oracles, task smoke suites, or diagnosing a policy that plans successfully but misses the physical task.
 ---
 
 # Create an oracle
@@ -23,21 +23,29 @@ Each `tasks.py` task depends on its scene's props and positions and on which arm
 |---|---|
 | Which call does a task, and how to read its refusal | `AGENTS.md`: "Choose the call", "Diagnose a failed request, in order" |
 | Is the robot fit to plan with | `AGENTS.md`: "Qualify the robot"; `docs/robots.md`: "Qualifying a robot" |
-| Spheres, budget, pairs never checked | [`spheres.md`](spheres.md) |
+| Spheres, budget, pairs never checked | [the collision sphere guide](../../../docs/robots.md#collision-spheres) |
 | A robot file you did not write (meshes, gains, the gripper's numbers, a home) | [`robot.md`](robot.md) |
 | The call for each kind of task, and what goes wrong in MuJoCo | [`tasks.md`](tasks.md) |
 | Starts, tolerances, timing, holding objects | `docs/planning.md`, `docs/placing.md` |
 | What the worked example measures and found | `docs/oracle.md` |
+
+## Auditing an existing oracle
+
+List the tasks, object variants, hand assignments and layouts supported by the benchmark. Run the current policy first. Save one row per episode with the task, layout, object variant, arm assignment and lock mode, seed, and platform. Record the first failed phase, fallback, contacts, final physical errors, success and simulated duration. Keep the original evaluator, horizon and randomized placements for the comparison. If reset itself creates penetrating props, record the contact pair and depth, correct the clearance and check both the original task difficulty and the new reset across seeds.
+
+Replay a representative episode of each observed outcome in MuJoCo Studio. Inspect the grasp, load transfer and release. For a placement, continue physics under the final actuator command for a stated settling interval and measure the object again. If success interrupts a retreat, also finish the planned withdrawal within the original horizon, settle, and check for finger recontact. Report both outcomes. For a tool, record tool-to-target contact and prohibited hand contact. When a task requires both arms, run it with each arm locked in turn. For a one-arm control with mirrored layouts, verify each layout with its designated arm. A replay can reveal a tipped object, an early success tick or a missed grasp even when every phase returned a plan.
+
+Retest a candidate on the same cases and on fresh seeds. Report success, sustained completion, unsolved phases and elapsed motion separately. Include timeouts in matched duration comparisons and identify them. Use the task-specific checks in [contact motions](tasks.md#contact-motions) when diagnosing the first physical divergence.
 
 ## Steps
 
 1. **Describe the robot.** Write its `Description` ([`robot.md`](robot.md) for a file you did not write). Done when the file loads in MuJoCo, `description.load()` loads, and every name in `robot.joint_names` is a joint of the MuJoCo model: the two orders differ (batchplan's is breadth first, two arms interleave), so map every value **by name**.
 2. **Check it against MuJoCo, then qualify it.** First `scripts/validate_mjcf.py robot.xml --ee <each hand's site> --lock <finger joint>=<open value> ...` (from `python/`, with `uv run`): batchplan's joints, kinematics, contact excludes, self-collision, IK, plans and sphere coverage against MuJoCo's compile of the same file, at default spheres; it names each mismatch and why. Fix the file until it passes. Then qualify the description's own spheres, as `AGENTS.md` ("Qualify the robot") says, through `qualify()`, which checks those against MuJoCo too. Act on each line:
    - *Finger directions:* z the largest part and positive in each hand's frame. Otherwise turn the frame (`Frame(name, site, pose)`; a site with x along the fingers takes a quarter turn about y) and qualify again.
-   - *Spheres:* the fingers' overhang and `tips` must leave room for the smallest object and the table under it, and every pair MuJoCo has touching must be one batchplan checks or one you have decided to leave. Where either fails, or the robot does not load on its budget, read [`spheres.md`](spheres.md): the budget, tolerances link by link, and each pair never checked with its remedy.
+   - *Spheres:* the fingers' overhang and `tips` must leave room for the smallest object and the table under it, and every pair MuJoCo has touching must be one batchplan checks or one you have decided to leave. Where either fails, or the robot does not load on its budget, read [the collision sphere guide](../../../docs/robots.md#collision-spheres): the budget, tolerances link by link, and each pair never checked with its remedy.
    - *Hand frames against MuJoCo's sites:* 0 mm; anything more means the frame or the joint mapping is wrong.
    - *The default configuration:* touches nothing in each scene.
-   Then save the spheres and commit them ([`spheres.md`](spheres.md#saving-them)). Done when every line reads as above.
+   Then save the spheres and commit them ([the collision sphere guide](../../../docs/robots.md#collision-spheres)). Done when every line reads as above.
 3. **Mirror the simulator.** Call `World.sync_from_mujoco(model, data, robot=robot, exclude=...)` at each step to read every colliding non-robot geom directly at its live `geom_xpos`/`geom_xmat` (handling static fixtures, concave multi-geom assemblies, rotated cylinders, cached convex-hull mesh grids, free/mocap bodies, and articulated flaps/doors/drawers without manual loops). Alternatively, load `World.load(scene)` and `World.bodies(scene)` once and add bodies with `with_body(body, Pose(xpos, xquat, scalar_first=True))`; when transforming a local `Obstacle` manually, use `obstacle.transformed(body_pose)` (composes on top of its local frame), never `obstacle.placed(body_pose)` (which overwrites its local offset and rotation). Leave a held body out of the world while a problem holds it (`holding`), and keep one another hand holds in the world with a `Touch` for that hand's links (or `Touch.guarded` / `Touch.held_guarded` when sliding along a surface). `scripts/validate_bodies.py` checks a scene's bodies against MuJoCo. Done when the default configuration plans a reach in the mirrored world.
 4. **Execute through the actuators.** Stream `trajectory.at(t)` every physics step: the position to the servos, the velocity to the velocity terms; then hold the end while the robot settles. **Tracking error** is the largest `|q - q_desired|` over the run: a few mrad means the model's gains and gravity compensation are sound; tens of mrad means they are not, and every later measurement is the controller's, so fix the model first ([`robot.md`](robot.md) says how).
 5. **Tasks, one at a time, simplest first:** a reach, then a pick and place, then the rest. For each kind of task, read [`tasks.md`](tasks.md) (the call, and what goes wrong that `AGENTS.md` does not say) alongside `AGENTS.md`'s "Choose the call" table and "Diagnose a failed request" checklist. When a call refuses, read every candidate's stop and contacts before changing anything: most refusals while building were the scene (out of reach, an obstacle moved into the robot), not the library. Done when the task passes on several seeds or fails for a reason recorded as a finding.

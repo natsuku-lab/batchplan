@@ -18,6 +18,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Changed
 
+- The `/create-oracle` skill now covers auditing existing MuJoCo policies, including missed grasps,
+  cloth and tool contact, and placements that shift after release.
 - **Breaking:** Batched IK, collision-free planning, Cartesian `follow`, task synthesis (`pick`,
   `place`, `pull`, `turn`, `handover`), resting-pose search, `Follower`/`servo` and dataset export
   now sit behind the default `plan` Cargo feature (`default = ["gpu", "plan"]`). Onboard
