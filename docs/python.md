@@ -94,18 +94,22 @@ else:
 ### Measuring a grasp in MuJoCo
 
 After closing the fingers, record which pads touch the object and its pose in the hand frame.
-Take a second observation after lifting. Use the same MuJoCo object body, hand site and pad
-geom names for both measurements:
+Pass the live simulation data and the command that executes the lift to this helper. It
+refreshes the poses and contacts after each motion.
 
 ```python
-from batchplan.mujoco import observe_grasp
+def measure_lift(data, lift, *, body, site, pads):
+    import mujoco
+    from batchplan.mujoco import observe_grasp
 
-hand = dict(body="mug", site="tcp", pads=("left_pad", "right_pad"))
-closed = observe_grasp(data, **hand)
-# Move the arm, step MuJoCo and call mj_forward so poses and contacts describe the new state.
-lifted = observe_grasp(data, **hand)
-drift = lifted.drift_from(closed)
-print(lifted.touching, drift.translation, drift.rotation)  # geom names, meters, radians
+    def sample():
+        mujoco.mj_forward(data.model, data)
+        return observe_grasp(data, body=body, site=site, pads=pads)
+
+    closed = sample()
+    lift()
+    lifted = sample()
+    return lifted.touching, lifted.drift_from(closed)
 ```
 
 `touching` includes a pad when it has an active rigid contact with a geom on the object body

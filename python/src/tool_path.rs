@@ -241,7 +241,9 @@ pub(crate) enum ToolPathStop {
     /// No configuration near the last one reaches this pose: it lies beyond the arm's reach or
     /// its joint limits, at a singularity the arm cannot step through, or where the joints a path
     /// holds (`ToolPath.hold`) leave too few to keep the hand on it.
-    #[pyo3(constructor = (at, waypoint = None, hands = Python::attach(|py| PyTuple::empty(py).unbind())))]
+    #[pyo3(constructor = (at, waypoint = None, hands = Python::attach(|py| {
+        PyTuple::empty(py).unbind()
+    })))]
     Unreachable {
         at: Py<PyAny>,
         waypoint: Option<usize>,
