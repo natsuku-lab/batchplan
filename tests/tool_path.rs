@@ -429,7 +429,11 @@ fn a_start_that_collides_stops_a_path_that_does_not_move_the_hand() {
                 World::default()
             };
             let free = follow(&device, clear, &[bare]);
-            assert_eq!((free.fraction[0], free.stopped[0]), (1.0, None), "{what}");
+            assert_eq!(
+                (free.fraction[0], free.stopped[0].as_ref()),
+                (1.0, None),
+                "{what}"
+            );
         }
     }
 }
@@ -1225,6 +1229,48 @@ fn coupled_shared_torso_multi_hand_follow_tracks_both_hands() {
     let end = &res.paths[0][res.paths[0].len() - robot.dof()..];
     assert!(robot.ee_pose(end, 0).position.distance(l1.position) <= 0.0025);
     assert!(robot.ee_pose(end, 1).position.distance(r1.position) <= 0.0025);
+    // A shared joint cannot turn the two aligned tool frames in opposite directions
+    // while all joints except that shared one are held.
+    let yaw = Quat::from_rotation_z(0.08);
+    let mut conflict = ToolPath::new(
+        0,
+        end,
+        0,
+        vec![Pose::new(l1.position, yaw * robot.ee_pose(end, 0).rotation)],
+    );
+    conflict.tolerance = Some(PoseTolerance::new(Vec3::INFINITY, Vec3::splat(0.001)));
+    conflict.also.push(HandPath {
+        tolerance: conflict.tolerance,
+        ..HandPath::new(
+            1,
+            vec![Pose::new(
+                r1.position,
+                yaw.inverse() * robot.ee_pose(end, 1).rotation,
+            )],
+        )
+    });
+    conflict.hold = (0..robot.dof())
+        .filter(|&j| robot.joint_names()[j] != "torso_yaw")
+        .collect();
+    let res =
+        batchplan::follow(&device, &worlds, &[conflict], &ToolPathOptions::default()).unwrap();
+    let Some(ToolPathStop::Unreachable {
+        waypoint, hands, ..
+    }) = &res.stopped[0]
+    else {
+        panic!(
+            "expected contradictory rotations to stop the two tracks: {:?}",
+            res.stopped
+        );
+    };
+    assert_eq!(*waypoint, Some(0));
+    assert_eq!(hands.len(), 2);
+    assert!(
+        hands
+            .iter()
+            .all(|h| !h.converged && h.rotation_error > 0.001),
+        "{hands:?}"
+    );
 }
 
 /// How far `p` lies from the line through `point` along the unit `direction`, and how far along it.

@@ -2540,7 +2540,13 @@ fn classify(
                 c.stop = Some(ToolPathStop::Collision { at });
                 c.contacts = contacts;
             }
-            Some(_) => c.stop = Some(ToolPathStop::Unreachable { at }),
+            Some(_) => {
+                c.stop = Some(ToolPathStop::Unreachable {
+                    at,
+                    waypoint: None,
+                    hands: vec![],
+                })
+            }
         }
     }
     Ok(())
@@ -2676,7 +2682,7 @@ pub(crate) fn straight(
             tolerance: None,
         })
         .collect();
-    let result = tool_path::follow(device, worlds, &paths, &o.tool_path)?;
+    let mut result = tool_path::follow(device, worlds, &paths, &o.tool_path)?;
     for (i, c) in live.iter_mut().enumerate() {
         let path = &result.paths[i];
         if covers(&result, i, o) {
@@ -2686,7 +2692,7 @@ pub(crate) fn straight(
             }
             c.passed += 1;
         } else {
-            c.stop = result.stopped[i];
+            c.stop = result.stopped[i].take();
             c.contacts.clone_from(&result.contacts[i]);
         }
     }
@@ -2852,7 +2858,7 @@ pub(crate) fn choose(
                     candidates: mine
                         .map(|c| CandidateStop {
                             step: STEPS.get(c.passed).copied().unwrap_or(TaskStep::Timing),
-                            why: c.stop,
+                            why: c.stop.clone(),
                             contacts: c.contacts.clone(),
                             turned: None,
                             pulled: None,
@@ -3603,7 +3609,7 @@ fn articulated(
             made[i] = std::mem::take(&mut r.paths[k]);
             c.passed += 1;
         } else {
-            c.stop = r.stopped[k];
+            c.stop = r.stopped[k].take();
             c.contacts = std::mem::take(&mut r.contacts[k]);
             progress[i] = Some(r.fraction[k] * tasks[c.task].motion.amount());
         }
@@ -4159,7 +4165,7 @@ fn by_two_hands(
                 }
                 c.passed += 1;
             } else {
-                c.stop = result.stopped[i];
+                c.stop = result.stopped[i].take();
                 c.contacts = std::mem::take(&mut result.contacts[i]);
             }
         }
@@ -4201,7 +4207,7 @@ fn by_two_hands(
         for (i, &k) in going.iter().enumerate() {
             let c = &mut *in_turn[k].1;
             if !covers(&result, i, o) {
-                c.stop = result.stopped[i];
+                c.stop = result.stopped[i].take();
                 c.contacts = std::mem::take(&mut result.contacts[i]);
                 continue;
             }

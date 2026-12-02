@@ -210,13 +210,37 @@ value_class! {
 
 tuple_field!(batchplan::ToolPath);
 
+/// Errors of one tracked frame at the last IK iterate of an unreachable Cartesian step.
+#[pyclass(module = "batchplan", frozen, get_all)]
+pub(crate) struct HandResidual {
+    hand: usize,
+    target: crate::world::Pose,
+    position_error: f32,
+    rotation_error: f32,
+    converged: bool,
+}
+
+#[pymethods]
+impl HandResidual {
+    fn __repr__(&self) -> String {
+        format!(
+            "HandResidual(hand={}, position_error={}, rotation_error={}, converged={})",
+            self.hand, self.position_error, self.rotation_error, self.converged
+        )
+    }
+}
+
 /// Why a tool path's motion stops short, and the pose it stops before (`at`).
 #[pyclass(module = "batchplan", frozen)]
 pub(crate) enum ToolPathStop {
     /// No configuration near the last one reaches this pose: it lies beyond the arm's reach or
     /// its joint limits, at a singularity the arm cannot step through, or where the joints a path
     /// holds (`ToolPath.hold`) leave too few to keep the hand on it.
-    Unreachable { at: Py<PyAny> },
+    Unreachable {
+        at: Py<PyAny>,
+        waypoint: Option<usize>,
+        hands: Py<PyTuple>,
+    },
     /// The hand's next step collides. At the start (`fraction` 0), a link against what a hand
     /// holds (`"held by hand 1"` among `ToolPathResult.contacts`) may be of a hand that has let
     /// go of it and backs off, or of one that works on it: name that hand's links
@@ -233,8 +257,17 @@ pub(crate) enum ToolPathStop {
 impl ToolPathStop {
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         Ok(match self {
-            Self::Unreachable { at } => {
-                format!("ToolPathStop.Unreachable(at={})", at.bind(py).repr()?)
+            Self::Unreachable {
+                at,
+                waypoint,
+                hands,
+            } => {
+                format!(
+                    "ToolPathStop.Unreachable(at={}, waypoint={}, hands={})",
+                    at.bind(py).repr()?,
+                    waypoint.into_pyobject(py)?.repr()?,
+                    hands.bind(py).repr()?
+                )
             }
             Self::Collision { at } => {
                 format!("ToolPathStop.Collision(at={})", at.bind(py).repr()?)
@@ -249,9 +282,24 @@ impl Field for batchplan::ToolPathStop {
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         use pyo3::IntoPyObjectExt;
         let mirror = match self {
-            batchplan::ToolPathStop::Unreachable { at } => ToolPathStop::Unreachable {
-                at: at.to_py(py)?.unbind(),
-            },
+            batchplan::ToolPathStop::Unreachable {
+                at,
+                waypoint,
+                hands,
+            } => {
+                let hands = hands.iter().map(|h| HandResidual {
+                    hand: h.hand,
+                    target: crate::world::Pose(h.target),
+                    position_error: h.position_error,
+                    rotation_error: h.rotation_error,
+                    converged: h.converged,
+                });
+                ToolPathStop::Unreachable {
+                    at: at.to_py(py)?.unbind(),
+                    waypoint: *waypoint,
+                    hands: PyTuple::new(py, hands)?.unbind(),
+                }
+            }
             batchplan::ToolPathStop::Collision { at } => ToolPathStop::Collision {
                 at: at.to_py(py)?.unbind(),
             },
@@ -374,6 +422,7 @@ pub(crate) fn follow(
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PoseTolerance>()?;
     m.add_class::<HandPath>()?;
+    m.add_class::<HandResidual>()?;
     m.add_class::<ToolPathOptions>()?;
     m.add_class::<ToolPath>()?;
     m.add_class::<ToolPathStop>()?;
