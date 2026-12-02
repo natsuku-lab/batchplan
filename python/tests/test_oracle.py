@@ -41,6 +41,9 @@ def test_vertical_replan_keeps_each_hand_in_its_column():
         goals.append(bp.Pose(np.add(pose.position, (0, 0, -0.025)), pose.rotation))
     worlds = o.upload(o.world())
     problem = bp.PlanProblem(0, start, goals)
+    for tilt, twist in ((0.001, 0.1), (0.1, 0.001)):
+        with pytest.raises(ValueError, match="at least 0.01 rad"):
+            vertical_approach(o.robot, problem, half_width=0.003, tilt=tilt, twist=twist)
     descent = vertical_approach(o.robot, problem, half_width=0.003, tilt=0.1, twist=0.1)
     result = bp.plan(o.device, worlds, [descent])
     path = result.best(0)

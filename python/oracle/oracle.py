@@ -48,7 +48,8 @@ def vertical_approach(
     """Constrain a hand-pose replan to vertical columns around its target hands.
 
     Half-width is in meters on each world x/y axis and leaves the same space beyond the
-    approach's endpoints in z. Tilt and twist are in radians about the requested hand pose.
+    approach's endpoints in z. Tilt and twist are in radians about the requested hand pose,
+    with a minimum of 0.01 rad each.
     The start must already fit every column. The caller supplies the same hand frames and
     selected grasp orientations as the stopped Cartesian motion.
     """
@@ -59,6 +60,8 @@ def vertical_approach(
         raise ValueError("vertical approach measures the hand origin; tool offsets are unsupported")
     if not math.isfinite(half_width) or half_width < 0.001:
         raise ValueError("column half-width must be finite and at least 1 mm")
+    if not (tilt >= 0.01 and twist >= 0.01):
+        raise ValueError("tilt and twist must each be at least 0.01 rad")
     constraints = list(problem.constraints)
     for hand, goal in enumerate(goals):
         if goal is None:

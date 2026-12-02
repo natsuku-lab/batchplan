@@ -88,7 +88,8 @@ o.execute(bp.Trajectory(o.robot, path))
 
 Each column bounds its hand origin around the target's world x and y coordinates, with
 `half_width` of room beyond its endpoints in z. The tilt and twist bounds are relative to the
-selected goal orientation. A start outside the column makes `plan` refuse the problem. Use
+selected goal orientation. The minimum half-width is 1 mm and each angular bound must be
+at least 0.01 rad, matching the planner’s resolution. A start outside the column makes `plan` refuse the problem. Use
 `follow` for an oblique approach, a custom tool offset, or motion that requires the hands to
 stay synchronized along the path. Even a valid plan bounds the modeled hand at checked states.
 Measure the actual fingers along the executed motion and confirm they hold the part after lift.
