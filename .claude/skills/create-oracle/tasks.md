@@ -72,5 +72,6 @@ For a pour, log each item's source and receiver membership before lifting, after
 
 `Follower.tick(device, worlds, now, measured_state)` each period, the worlds uploaded again. An obstacle must be in place before the hand comes near it, or every tick reads `Collides`. A follower that ends `Blocked` found no way on: record it as the task's result.
 
+When the simulation clock advances during policy inference, repeat the episode with different inference delays. Step the moving obstacle under the previous control and measure its actual position as the hand enters the crossing. Check minimum separation, payload support and obstacle tilt through withdrawal. Bound any wait for measured clearance.
 
-When the simulation clock advances during policy inference, repeat the episode with different inference delays. Step the moving obstacle under the previous control and measure its actual position as the hand enters the crossing. Check minimum separation, payload support and obstacle tilt through withdrawal. If the route includes a wait, bound it and resume from measured clearance.
+Before starting a handover, check the payload and both wrists against the space the obstacle can sweep through until the donor withdraws. A vase returning through the exchange hit the mug during staging in one trial and a wrist during gripper closure in another. Raising the exchange until both cleared the measured rim prevented both contacts.
