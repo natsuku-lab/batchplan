@@ -42,6 +42,35 @@ class Refused(Exception):
     """A call returned no plan: its failure, as the library said it."""
 
 
+def vertical_approach(
+    robot: bp.Robot, problem: bp.PlanProblem, *, half_width: float, tilt: float, twist: float
+) -> bp.PlanProblem:
+    """Constrain a hand-pose replan to vertical columns around its target hands.
+
+    Half-width is in meters on each world x/y axis and leaves the same space beyond the
+    approach's endpoints in z. Tilt and twist are in radians about the requested hand pose.
+    The start must already fit every column. The caller supplies the same hand frames and
+    selected grasp orientations as the stopped Cartesian motion.
+    """
+    goals = problem.goal
+    if not isinstance(goals, tuple) or len(goals) != robot.hands:
+        raise ValueError("vertical approach needs a pose or None per hand")
+    if any(offset is not None for offset in problem.tool_offsets):
+        raise ValueError("vertical approach measures the hand origin; tool offsets are unsupported")
+    if not math.isfinite(half_width) or half_width < 0.001:
+        raise ValueError("column half-width must be finite and at least 1 mm")
+    constraints = list(problem.constraints)
+    for hand, goal in enumerate(goals):
+        if goal is None:
+            continue
+        start_z = robot.ee_pose(problem.start, hand).position[2]
+        x, y, z = goal.position
+        center = bp.Pose((x, y, (start_z + z) / 2), goal.rotation)
+        extent = (half_width, half_width, abs(start_z - z) / 2 + half_width)
+        constraints.append(bp.HandConstraint(hand, center, position=extent, tilt=tilt, twist=twist))
+    return problem.replace(constraints=constraints)
+
+
 def explain(failure: bp.TaskFailure) -> str:
     """What a task's candidates stopped at, by step, and the contacts that stopped them most."""
     steps: dict[str, int] = {}
