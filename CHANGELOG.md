@@ -31,8 +31,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   borrow stops when inspecting them by index. The Python binding exposes the same diagnostics.
 - Cartesian `follow` reuses forward kinematics between independent hands and when reporting
   errors at an unreachable waypoint.
-- The `/create-oracle` skill now covers auditing existing MuJoCo policies, including missed grasps,
-  cloth and tool contact, and placements that shift after release.
+- The `/create-oracle` skill walks from the task’s success condition to an executed, measured rollout.
+  It includes separate guidance for robot setup, phase failures and audits of existing policies.
 - **Breaking:** Batched IK, collision-free planning, Cartesian `follow`, task synthesis (`pick`,
   `place`, `pull`, `turn`, `handover`), resting-pose search, `Follower`/`servo` and dataset export
   now sit behind the default `plan` Cargo feature (`default = ["gpu", "plan"]`). Onboard
