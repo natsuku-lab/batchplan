@@ -8,11 +8,12 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-02
+
 ### Added
 
 - Rust and Python pose-goal problems offer `with_vertical_approach` to constrain a vertical
-  grasp replan for each targeted hand.
-
+  approach for each targeted hand.
 - The worked MuJoCo oracle includes a constrained vertical approach for a grasp whose
   Cartesian path stopped short.
 - Python clients can measure which named MuJoCo pads contact a body and how far it moves
@@ -30,15 +31,21 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   borrow stops when inspecting them by index. The Python binding exposes the same diagnostics.
 - Cartesian `follow` reuses forward kinematics between independent hands and when reporting
   errors at an unreachable waypoint.
-- The `/create-oracle` skill now covers auditing existing MuJoCo policies, including missed grasps,
-  cloth and tool contact, and placements that shift after release.
+- The `/create-oracle` skill walks from the task’s success condition to an executed, measured rollout.
+  It includes separate guidance for robot setup, phase failures and audits of existing policies.
 - **Breaking:** Batched IK, collision-free planning, Cartesian `follow`, task synthesis (`pick`,
   `place`, `pull`, `turn`, `handover`), resting-pose search, `Follower`/`servo` and dataset export
   now sit behind the default `plan` Cargo feature (`default = ["gpu", "plan"]`). Onboard
   controllers can depend on `batchplan` with `default-features = false` for kinematics,
   `Robot::torque` / `torque_into`, trajectory evaluation/braking (`Trajectory::at` / `stop`), and
-  CPU collision checking without compiling the planning stack, `fearless_simd` or `wgpu`.
+  CPU collision checking without compiling the planning or GPU stack.
   CPU-only planning builds use `default-features = false, features = ["plan"]`.
+
+### Fixed
+
+- Cartesian paths avoid unnecessary interior stops when a pose tolerance admits continuous
+  motion or one joint reaches its limit while the others can keep moving. Repeated IK
+  configurations at either endpoint no longer introduce a reverse move or a timed dwell.
 
 ## [0.16.0] - 2026-11-30
 
@@ -1280,7 +1287,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 Earlier releases have no notes beyond their commits.
 
-[Unreleased]: https://github.com/natsuku-lab/batchplan/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/natsuku-lab/batchplan/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/natsuku-lab/batchplan/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/natsuku-lab/batchplan/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/natsuku-lab/batchplan/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/natsuku-lab/batchplan/compare/v0.13.2...v0.14.0

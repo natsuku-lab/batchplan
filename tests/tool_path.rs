@@ -69,6 +69,192 @@ fn a_straight_line_is_followed_within_its_precision() {
 }
 
 #[test]
+fn following_within_joint_limits_and_pose_bands_avoids_unnecessary_rests() {
+    let stage = r#"<robot name="stage"><link name="base"/><link name="carriage"/><link name="tool"/>
+      <joint name="x" type="prismatic"><parent link="base"/><child link="carriage"/>
+        <axis xyz="1 0 0"/><limit lower="-0.5" upper="0.05" velocity="0.4" effort="10"/></joint>
+      <joint name="y" type="prismatic"><parent link="carriage"/><child link="tool"/>
+        <axis xyz="0 1 0"/><limit lower="-0.5" upper="0.5" velocity="0.4" effort="10"/></joint>
+    </robot>"#;
+    let robot = Robot::from_urdf(
+        stage,
+        &RobotOptions {
+            ee_links: vec!["tool".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let corner = Vec3::new(0.05, 0.05, 0.0);
+    let end = Vec3::new(0.05, 0.15, 0.0);
+    let turn = path(
+        &robot,
+        vec![
+            Pose::new(corner, Quat::IDENTITY),
+            Pose::new(end, Quat::IDENTITY),
+        ],
+    );
+    // Hold X. The Y rail passes within the rotated tool's 10 mm box around the goal.
+    let yaw = Quat::from_rotation_z(PI / 3.0);
+    let local_goal = Vec3::new(0.093, 0.040, 0.0);
+    let rail = ToolPath {
+        hold: vec![0],
+        tool_offset: Some(Pose::new(Vec3::ZERO, yaw)),
+        tolerance: Some(PoseTolerance::position_only(0.010)),
+        ..path(&robot, vec![Pose::new(yaw * local_goal, yaw)])
+    };
+    let paths = [
+        turn.clone(),
+        ToolPath {
+            tolerance: Some(PoseTolerance::position_only(0.001)),
+            ..turn
+        },
+        rail.clone(),
+        ToolPath {
+            tolerance: Some(PoseTolerance::position_only(0.001)),
+            ..rail
+        },
+    ];
+    let device = Device::cpu(&robot).unwrap();
+    let result = follow(&device, World::default(), &paths);
+    assert!(
+        result.fraction[3] < 1.0,
+        "the locked rail cannot reach the 1 mm box"
+    );
+    for (i, control) in result.paths[..3].iter().enumerate() {
+        assert_eq!(result.fraction[i], 1.0, "{:?}", result.stopped[i]);
+        let knots: Vec<_> = control.chunks_exact(robot.dof()).collect();
+        let rests = knots
+            .windows(3)
+            .filter(|w| w[0] == w[1] && w[1] == w[2])
+            .count();
+        assert_eq!(rests, 2, "case {i} should rest only at its ends");
+        let trajectory = Trajectory::try_new(&robot, control, 1.0).unwrap();
+        trajectory.check(&robot).unwrap();
+        let poses = hand_poses(&robot, control);
+        let last = poses.last().unwrap().position;
+        if i < 2 {
+            assert!(last.distance(end) <= 0.001);
+            assert!(poses.iter().any(|p| p.position.distance(corner) <= 0.001));
+            for p in poses {
+                assert!(
+                    off_segment(p.position, Vec3::ZERO, corner)
+                        .min(off_segment(p.position, corner, end))
+                        <= 0.0011
+                );
+            }
+        } else {
+            assert!((yaw.conjugate() * last - local_goal).abs().max_element() <= 0.010);
+            for p in poses {
+                let at = yaw.conjugate() * p.position;
+                // Intersect each axis's allowed progress interval with the requested segment.
+                let lo = 0.0_f32
+                    .max((at.x - 0.010) / local_goal.x)
+                    .max((at.y - 0.010) / local_goal.y);
+                let hi = 1.0_f32
+                    .min((at.x + 0.010) / local_goal.x)
+                    .min((at.y + 0.010) / local_goal.y);
+                assert!(
+                    lo <= hi && at.z.abs() <= 0.010,
+                    "pose outside the rotated tolerance"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn poses_inside_an_endpoint_tolerance_do_not_reverse_the_motion() {
+    let rail = r#"<robot name="rail"><link name="base"/>
+      <link name="tool"><collision><geometry><sphere radius="0.002"/></geometry></collision></link>
+      <joint name="slide" type="prismatic"><parent link="base"/><child link="tool"/>
+        <axis xyz="1 0 0"/><limit lower="-0.5" upper="0.5" velocity="0.4" effort="10"/></joint>
+    </robot>"#;
+    let robot = Robot::from_urdf(rail, &RobotOptions::default()).unwrap();
+    let cpu = Device::cpu(&robot).unwrap();
+    let start = 0.125;
+    let target = |x| Pose::new(Vec3::X * x, Quat::IDENTITY);
+    let travel = |direction: f32, tolerance| ToolPath {
+        tolerance: Some(PoseTolerance::position_only(tolerance)),
+        ..ToolPath::new(
+            0,
+            vec![start],
+            0,
+            // The small reversal of the nominal target fits inside the final tolerance.
+            [0.105, 0.103, 0.104, 0.102]
+                .map(|distance| target(start + direction * distance))
+                .to_vec(),
+        )
+    };
+    let empty = cpu.upload(&[World::default()]).unwrap();
+    for direction in [-1.0, 1.0] {
+        for (step, tolerance) in [(0.005, 0.006), (0.005, 0.015), (0.010, 0.010)] {
+            let options = ToolPathOptions {
+                step,
+                ..Default::default()
+            };
+            let result =
+                batchplan::follow(&cpu, &empty, &[travel(direction, tolerance)], &options).unwrap();
+            assert_eq!(result.fraction[0], 1.0);
+            assert!(result.stopped[0].is_none());
+            let control = &result.paths[0];
+            let trajectory = Trajectory::try_new(&robot, control, 1.0).unwrap();
+            trajectory.check(&robot).unwrap();
+            let samples = trajectory.sample(500.0).unwrap().positions;
+            assert_eq!(samples[0], start);
+            let mut furthest = 0.0_f32;
+            for x in samples {
+                let distance = direction * (x - start);
+                assert!(
+                    distance >= furthest - 1e-6,
+                    "reversed by {} m",
+                    furthest - distance
+                );
+                furthest = furthest.max(distance);
+            }
+            assert!((furthest - 0.102).abs() <= tolerance);
+        }
+    }
+    // Just one moving edge remains after the first target step inside the tolerance.
+    let short = ToolPath {
+        tolerance: Some(PoseTolerance::position_only(0.006)),
+        ..ToolPath::new(0, vec![start], 0, vec![target(start + 0.008)])
+    };
+    let short = follow(&cpu, World::default(), &[short]);
+    assert_eq!(short.fraction[0], 1.0);
+    let points = &short.paths[0];
+    Trajectory::try_new(&robot, points, 1.0).unwrap();
+    assert!(points[3] > points[0] && points[points.len() - 4] < points[points.len() - 1]);
+    let stationary = ToolPath {
+        tolerance: Some(PoseTolerance::position_only(0.015)),
+        ..ToolPath::new(0, vec![start], 0, vec![target(start + 0.012)])
+    };
+    let clear = follow(&cpu, World::default(), std::slice::from_ref(&stationary));
+    assert_eq!(clear.fraction[0], 1.0);
+    assert_eq!(clear.paths[0].len(), 7);
+    assert!(clear.paths[0].iter().all(|&x| x == start));
+    Trajectory::try_new(&robot, &clear.paths[0], 1.0).unwrap();
+    let obstacle = |x| World::new(vec![Obstacle::sphere(Vec3::X * x, 0.003)]);
+    let forward = travel(1.0, 0.015);
+    let hit = follow(&cpu, obstacle(start), &[stationary, forward.clone()]);
+    for i in 0..2 {
+        assert!(matches!(
+            hit.stopped[i],
+            Some(ToolPathStop::Collision { .. })
+        ));
+        assert_eq!(hit.fraction[i], 0.0);
+        assert!(hit.paths[i].is_empty() && !hit.contacts[i].is_empty());
+    }
+    let hit = follow(&cpu, obstacle(start + 0.045), &[forward]);
+    assert!(matches!(
+        hit.stopped[0],
+        Some(ToolPathStop::Collision { .. })
+    ));
+    assert!((0.0..1.0).contains(&hit.fraction[0]) && hit.fraction[0] > 0.0);
+    assert!(!hit.contacts[0].is_empty());
+    Trajectory::try_new(&robot, &hit.paths[0], 1.0).unwrap();
+}
+
+#[test]
 fn a_hand_speed_cap_moves_the_hand_at_that_speed() {
     let robot = common::panda().unwrap();
     let start = robot.ee_pose(robot.default_q(), 0);

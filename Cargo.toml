@@ -22,14 +22,14 @@ exclude = ["demos", "python"]
 
 # The version of both crates, batchplan and `batchplan-miru`, released together under one tag.
 [workspace.package]
-version = "0.16.0"
+version = "0.17.0"
 
 # The math types in both crates' interfaces: one version, so a `Vec3` passes between them.
 [workspace.dependencies]
 glam = { version = "0.33", features = ["serde"] }
 # `batchplan-miru`'s requirement on batchplan names the version above; the release workflow checks
 # that the two match.
-batchplan = { path = ".", version = "0.16.0", default-features = false, features = ["plan"] }
+batchplan = { path = ".", version = "0.17.0", default-features = false, features = ["plan"] }
 
 [dependencies]
 anyhow = "1"
