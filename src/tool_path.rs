@@ -1,7 +1,7 @@
 //! Moving a hand along a set path: straight lines between poses and the shortest rotation between
 //! their rotations, followed from a start configuration by inverse kinematics a few millimeters at
-//! a time, as MoveIt's Cartesian paths are. Each path is a search (`edges`): it steps along on one
-//! of the device's threads, fits a spline through its steps, and asks for the spline to be checked
+//! a time. Each path is a search (`edges`): one of the device's threads steps along the path,
+//! fits a spline to its configurations and asks for the spline to be checked
 //! for collision, cutting it back to where it collides. Where the hand holds an object with other
 //! hands ([`Held::also`]), each step takes them along, kept at their grasps (`Partners`).
 
@@ -789,7 +789,7 @@ struct Follow<'a, O> {
     /// the next point, the pinned configurations, and the fit's solves.
     next: Vec<f32>,
     between: Vec<f32>,
-    outside: Vec<bool>,
+    clipped: Vec<bool>,
     pending: Vec<(Point, u32)>,
     pins: Vec<usize>,
     rhs: Vec<f32>,
@@ -833,7 +833,7 @@ impl<'a, O: Others> Follow<'a, O> {
             covered: 0.0,
             next: path.start.clone(),
             between: vec![0.0; robot.dof()],
-            outside: vec![],
+            clipped: vec![],
             pending: vec![],
             pins: vec![],
             rhs: vec![],
@@ -861,7 +861,7 @@ impl<'a, O: Others> Follow<'a, O> {
         ) = Default::default();
         (
             self.pinned,
-            self.outside,
+            self.clipped,
             self.pins,
             self.spans,
             self.starts,
@@ -1005,9 +1005,8 @@ impl<'a, O: Others> Follow<'a, O> {
         }
     }
 
-    /// The spline through every configuration (`control`), resting at the pinned ones, held to the
-    /// path's precision and the joint limits: a span that strays or leaves them pins the nearer
-    /// free configuration it runs between, and the fit is redone.
+    /// Fits a bounded spline to the IK configurations, resting at the pinned ones.
+    /// A span that strays from the requested path pins a nearby configuration and is refitted.
     fn fit(&mut self) {
         let n = self.n;
         if self.reached.len() == 2 {
@@ -1090,31 +1089,29 @@ impl<'a, O: Others> Follow<'a, O> {
         }
     }
 
-    /// The configuration to pin, if some span of the spline strays from the path or has a control
-    /// point past a joint limit: the nearer of the two configurations it runs between that is not
-    /// pinned yet. A span's curve stays within its control points, so one whose points keep the
-    /// limits keeps them along its whole length.
+    /// Bounds the controls, then finds a nearby free configuration to pin if a knot or span
+    /// strays from the requested path.
     fn stray(&mut self) -> Option<usize> {
         let n = self.n;
         // Each control point checked once, then each span by its four.
-        self.outside.clear();
-        let past = |c: &[f32]| {
-            c.iter()
-                .zip(&self.bounds)
-                .any(|(&v, &(lo, hi))| v < lo - LIMIT_SLACK || v > hi + LIMIT_SLACK)
-        };
-        self.outside.extend(self.control.chunks(n).map(past));
+        bound_controls(&mut self.control, &self.bounds, &mut self.clipped);
         for (span, &k) in self.spans.iter().enumerate() {
-            let outside = self.outside[span..span + 4].contains(&true);
-            if outside && let Some(pin) = [k + 1, k].into_iter().find(|&e| !self.pinned[e]) {
-                return Some(pin);
-            }
-            for s in 1..PRECISION_SAMPLES {
+            // A clipped control may shift the interpolated knot at the start of this step.
+            let check_knot = span > 0
+                && self.spans[span - 1] != k
+                && self.clipped[span..span + 3].contains(&true);
+            for s in usize::from(!check_knot)..PRECISION_SAMPLES {
                 let u = s as f32 / PRECISION_SAMPLES as f32;
                 spline::blend(&self.control, n, span, spline::basis(u), &mut self.between);
                 let pose = self.reach.pose(self.robot, self.hand, &self.between);
-                let [position, rotation] =
-                    self.reached[k].deviation(&self.reached[k + 1], &pose, self.o);
+                let [position, rotation] = if s == 0 {
+                    [
+                        self.reached[k].position.distance(pose.position),
+                        self.reached[k].rotation.angle_between(pose.rotation),
+                    ]
+                } else {
+                    self.reached[k].deviation(&self.reached[k + 1], &pose, self.o)
+                };
                 if position <= self.o.precision
                     && rotation <= self.o.rotation_precision
                     && self.others.kept(
@@ -1134,6 +1131,37 @@ impl<'a, O: Others> Follow<'a, O> {
             }
         }
         None
+    }
+}
+
+/// A cubic B-spline stays in the convex hull of its controls. Keep each joint inside its
+/// interval without making the other joints rest where that one reaches a limit.
+fn bound_controls(control: &mut [f32], bounds: &[(f32, f32)], clipped: &mut Vec<bool>) {
+    clipped.clear();
+    for point in control.chunks_exact_mut(bounds.len()) {
+        let mut changed = false;
+        for (value, &(lo, hi)) in point.iter_mut().zip(bounds) {
+            if *value < lo - LIMIT_SLACK || *value > hi + LIMIT_SLACK {
+                *value = value.clamp(lo, hi);
+                changed = true;
+            }
+        }
+        clipped.push(changed);
+    }
+}
+
+/// Progress of a spline sample along the chord between two IK configurations.
+fn chord_fraction(from: &[f32], to: &[f32], sample: &[f32]) -> f32 {
+    let (mut projection, mut length_sq) = (0.0, 0.0);
+    for ((&a, &b), &x) in from.iter().zip(to).zip(sample) {
+        let delta = b - a;
+        projection += (x - a) * delta;
+        length_sq += delta * delta;
+    }
+    if length_sq > 0.0 {
+        (projection / length_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
     }
 }
 
@@ -2164,7 +2192,7 @@ struct FollowGeneral<'a> {
     covered: f32,
     next: Vec<f32>,
     between: Vec<f32>,
-    outside: Vec<bool>,
+    clipped: Vec<bool>,
     pending: Vec<(MultiPoint, u32)>,
     pins: Vec<usize>,
     rhs: Vec<f32>,
@@ -2252,7 +2280,7 @@ impl<'a> FollowGeneral<'a> {
             covered: 0.0,
             next: path.start.clone(),
             between: vec![0.0; n],
-            outside: vec![],
+            clipped: vec![],
             pending: vec![],
             pins: vec![],
             rhs: vec![],
@@ -2277,7 +2305,7 @@ impl<'a> FollowGeneral<'a> {
         ) = Default::default();
         (
             self.pinned,
-            self.outside,
+            self.clipped,
             self.pins,
             self.spans,
             self.starts,
@@ -2560,29 +2588,44 @@ impl<'a> FollowGeneral<'a> {
 
     fn stray(&mut self) -> Option<usize> {
         let n = self.n;
-        self.outside.clear();
-        let past = |c: &[f32]| {
-            c.iter()
-                .zip(&self.bounds)
-                .any(|(&v, &(lo, hi))| v < lo - LIMIT_SLACK || v > hi + LIMIT_SLACK)
-        };
-        self.outside.extend(self.control.chunks(n).map(past));
+        bound_controls(&mut self.control, &self.bounds, &mut self.clipped);
         for (span, &k) in self.spans.iter().enumerate() {
-            let outside = self.outside[span..span + 4].contains(&true);
-            if outside && let Some(pin) = [k + 1, k].into_iter().find(|&e| !self.pinned[e]) {
-                return Some(pin);
-            }
-            for s in 1..PRECISION_SAMPLES {
+            // A clipped control may shift the interpolated knot at the start of this step.
+            let check_knot = span > 0
+                && self.spans[span - 1] != k
+                && self.clipped[span..span + 3].contains(&true);
+            for s in usize::from(!check_knot)..PRECISION_SAMPLES {
                 let u = s as f32 / PRECISION_SAMPLES as f32;
                 spline::blend(&self.control, n, span, spline::basis(u), &mut self.between);
                 let tracks = &self.tracks;
                 let (from, to) = (&self.reached[k], &self.reached[k + 1]);
                 let on_tracks = self.reach.with_fk(self.robot, &self.between, |fk| {
-                    tracks
-                        .iter()
-                        .zip(&from.poses)
-                        .zip(&to.poses)
-                        .all(|((track, a), b)| track.tol.on_segment(a, b, &track.pose_at(fk)))
+                    let mut poses = tracks.iter().zip(&from.poses).zip(&to.poses);
+                    if s > 0
+                        && poses
+                            .clone()
+                            .all(|((track, a), b)| track.tol.on_segment(a, b, &track.pose_at(fk)))
+                    {
+                        return true;
+                    }
+                    // The closest weighted pose may miss a per-axis band. The joint-space
+                    // chord supplies another phase to test against the same Cartesian limits.
+                    let t = if s == 0 {
+                        0.0
+                    } else {
+                        chord_fraction(
+                            &self.q[k * n..(k + 1) * n],
+                            &self.q[(k + 1) * n..(k + 2) * n],
+                            &self.between,
+                        )
+                    };
+                    poses.all(|((track, a), b)| {
+                        let target = (
+                            a.position.lerp(b.position, t),
+                            Mat3::from_quat(a.rotation.slerp(b.rotation, t)),
+                        );
+                        track.tol.within(&target, &track.pose_at(fk))
+                    })
                 });
                 let on_partners = self.partners.as_ref().is_none_or(|partners| {
                     partners.kept(

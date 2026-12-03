@@ -41,6 +41,11 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   CPU collision checking without compiling the planning or GPU stack.
   CPU-only planning builds use `default-features = false, features = ["plan"]`.
 
+### Fixed
+
+- Cartesian paths avoid unnecessary interior stops when a pose tolerance admits continuous
+  motion or one joint reaches its limit while the others can keep moving.
+
 ## [0.16.0] - 2026-11-30
 
 ### Added

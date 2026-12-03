@@ -69,6 +69,100 @@ fn a_straight_line_is_followed_within_its_precision() {
 }
 
 #[test]
+fn following_within_joint_limits_and_pose_bands_avoids_unnecessary_rests() {
+    let stage = r#"<robot name="stage"><link name="base"/><link name="carriage"/><link name="tool"/>
+      <joint name="x" type="prismatic"><parent link="base"/><child link="carriage"/>
+        <axis xyz="1 0 0"/><limit lower="-0.5" upper="0.05" velocity="0.4" effort="10"/></joint>
+      <joint name="y" type="prismatic"><parent link="carriage"/><child link="tool"/>
+        <axis xyz="0 1 0"/><limit lower="-0.5" upper="0.5" velocity="0.4" effort="10"/></joint>
+    </robot>"#;
+    let robot = Robot::from_urdf(
+        stage,
+        &RobotOptions {
+            ee_links: vec!["tool".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let corner = Vec3::new(0.05, 0.05, 0.0);
+    let end = Vec3::new(0.05, 0.15, 0.0);
+    let turn = path(
+        &robot,
+        vec![
+            Pose::new(corner, Quat::IDENTITY),
+            Pose::new(end, Quat::IDENTITY),
+        ],
+    );
+    // Hold X. The Y rail passes within the rotated tool's 10 mm box around the goal.
+    let yaw = Quat::from_rotation_z(PI / 3.0);
+    let local_goal = Vec3::new(0.093, 0.040, 0.0);
+    let rail = ToolPath {
+        hold: vec![0],
+        tool_offset: Some(Pose::new(Vec3::ZERO, yaw)),
+        tolerance: Some(PoseTolerance::position_only(0.010)),
+        ..path(&robot, vec![Pose::new(yaw * local_goal, yaw)])
+    };
+    let paths = [
+        turn.clone(),
+        ToolPath {
+            tolerance: Some(PoseTolerance::position_only(0.001)),
+            ..turn
+        },
+        rail.clone(),
+        ToolPath {
+            tolerance: Some(PoseTolerance::position_only(0.001)),
+            ..rail
+        },
+    ];
+    let device = Device::cpu(&robot).unwrap();
+    let result = follow(&device, World::default(), &paths);
+    assert!(
+        result.fraction[3] < 1.0,
+        "the locked rail cannot reach the 1 mm box"
+    );
+    for (i, control) in result.paths[..3].iter().enumerate() {
+        assert_eq!(result.fraction[i], 1.0, "{:?}", result.stopped[i]);
+        let knots: Vec<_> = control.chunks_exact(robot.dof()).collect();
+        let rests = knots
+            .windows(3)
+            .filter(|w| w[0] == w[1] && w[1] == w[2])
+            .count();
+        assert_eq!(rests, 2, "case {i} should rest only at its ends");
+        let trajectory = Trajectory::try_new(&robot, control, 1.0).unwrap();
+        trajectory.check(&robot).unwrap();
+        let poses = hand_poses(&robot, control);
+        let last = poses.last().unwrap().position;
+        if i < 2 {
+            assert!(last.distance(end) <= 0.001);
+            assert!(poses.iter().any(|p| p.position.distance(corner) <= 0.001));
+            for p in poses {
+                assert!(
+                    off_segment(p.position, Vec3::ZERO, corner)
+                        .min(off_segment(p.position, corner, end))
+                        <= 0.0011
+                );
+            }
+        } else {
+            assert!((yaw.conjugate() * last - local_goal).abs().max_element() <= 0.010);
+            for p in poses {
+                let at = yaw.conjugate() * p.position;
+                // Intersect each axis's allowed progress interval with the requested segment.
+                let lo = 0.0_f32
+                    .max((at.x - 0.010) / local_goal.x)
+                    .max((at.y - 0.010) / local_goal.y);
+                let hi = 1.0_f32
+                    .min((at.x + 0.010) / local_goal.x)
+                    .min((at.y + 0.010) / local_goal.y);
+                assert!(
+                    lo <= hi && at.z.abs() <= 0.010,
+                    "pose outside the rotated tolerance"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_hand_speed_cap_moves_the_hand_at_that_speed() {
     let robot = common::panda().unwrap();
     let start = robot.ee_pose(robot.default_q(), 0);
