@@ -849,6 +849,7 @@ impl<'a, O: Others> Follow<'a, O> {
     /// thread, and glibc frees memory from another thread's arena slowly.
     fn finish(&mut self) {
         self.covered = self.fraction();
+        trim_stationary_ends(&mut self.control, self.n);
         self.stage = Stage::Done;
         (self.points, self.reached, self.pending) = Default::default();
         (
@@ -1024,6 +1025,7 @@ impl<'a, O: Others> Follow<'a, O> {
             self.reached.insert(1, point);
             self.pinned.insert(1, false);
         }
+        pin_stationary_ends(&self.q, n, &mut self.pinned);
         loop {
             self.interpolate();
             match self.stray() {
@@ -1095,6 +1097,7 @@ impl<'a, O: Others> Follow<'a, O> {
         let n = self.n;
         // Each control point checked once, then each span by its four.
         bound_controls(&mut self.control, &self.bounds, &mut self.clipped);
+        bound_end_directions(&mut self.control, &self.q, n, &self.pins, &mut self.clipped);
         for (span, &k) in self.spans.iter().enumerate() {
             // A clipped control may shift the interpolated knot at the start of this step.
             let check_knot = span > 0
@@ -1131,6 +1134,82 @@ impl<'a, O: Others> Follow<'a, O> {
             }
         }
         None
+    }
+}
+
+/// Interpolating through the same endpoint twice can give the first moving span a tangent
+/// pointing backwards. Keep exactly stationary endpoint steps at rest while fitting.
+fn pin_stationary_ends(q: &[f32], n: usize, pinned: &mut [bool]) {
+    let points = q.chunks_exact(n);
+    for (point, pin) in points.clone().zip(pinned.iter_mut()).skip(1) {
+        if point != &q[..n] {
+            break;
+        }
+        *pin = true;
+    }
+    let last = &q[q.len() - n..];
+    for (point, pin) in points.rev().zip(pinned.iter_mut().rev()).skip(1) {
+        if point != last {
+            break;
+        }
+        *pin = true;
+    }
+}
+
+/// A span with four identical controls is constant. Only discard endpoint spans after
+/// checking collisions so the reported fraction still refers to the original IK steps.
+fn trim_stationary_ends(control: &mut Vec<f32>, n: usize) {
+    let points = control.chunks_exact(n);
+    let spare = points.len().saturating_sub(7);
+    if spare == 0 {
+        return;
+    }
+    let head = points
+        .clone()
+        .skip(3)
+        .take(spare)
+        .take_while(|&p| p == &control[..n])
+        .count();
+    let last = &control[control.len() - n..];
+    let tail = points
+        .rev()
+        .skip(3)
+        .take(spare - head)
+        .take_while(|&p| p == last)
+        .count();
+    control.truncate(control.len() - tail * n);
+    control.drain(..head * n);
+}
+
+/// The first free control fixes the direction out of a rest. Where the first two
+/// IK steps agree on a joint's direction, prevent that control from pointing behind
+/// the endpoint. Read the other end in reverse for the direction into its rest.
+fn bound_end_directions(
+    control: &mut [f32],
+    q: &[f32],
+    n: usize,
+    pins: &[usize],
+    clipped: &mut [bool],
+) {
+    let mut first = 3;
+    for pair in pins.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let free = b - a - 1;
+        if free > 0 {
+            for (c, anchor, near, far) in [
+                (first, a, a + 1, a + 2),
+                (first + free - 1, b, b - 1, b - 2),
+            ] {
+                for (j, value) in control[c * n..(c + 1) * n].iter_mut().enumerate() {
+                    let (x, y, z) = (q[anchor * n + j], q[near * n + j], q[far * n + j]);
+                    if (x <= y && y <= z && *value < x) || (x >= y && y >= z && *value > x) {
+                        *value = x;
+                        clipped[c] = true;
+                    }
+                }
+            }
+        }
+        first += free + 3;
     }
 }
 
@@ -2293,6 +2372,7 @@ impl<'a> FollowGeneral<'a> {
 
     fn finish(&mut self) {
         self.covered = self.fraction();
+        trim_stationary_ends(&mut self.control, self.n);
         self.stage = Stage::Done;
         (self.points, self.reached, self.pending) = Default::default();
         (
@@ -2529,6 +2609,7 @@ impl<'a> FollowGeneral<'a> {
             self.reached.insert(1, point);
             self.pinned.insert(1, false);
         }
+        pin_stationary_ends(&self.q, n, &mut self.pinned);
         loop {
             self.interpolate();
             match self.stray() {
@@ -2589,6 +2670,7 @@ impl<'a> FollowGeneral<'a> {
     fn stray(&mut self) -> Option<usize> {
         let n = self.n;
         bound_controls(&mut self.control, &self.bounds, &mut self.clipped);
+        bound_end_directions(&mut self.control, &self.q, n, &self.pins, &mut self.clipped);
         for (span, &k) in self.spans.iter().enumerate() {
             // A clipped control may shift the interpolated knot at the start of this step.
             let check_knot = span > 0

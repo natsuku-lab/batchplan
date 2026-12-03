@@ -44,7 +44,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 ### Fixed
 
 - Cartesian paths avoid unnecessary interior stops when a pose tolerance admits continuous
-  motion or one joint reaches its limit while the others can keep moving.
+  motion or one joint reaches its limit while the others can keep moving. Repeated IK
+  configurations at either endpoint no longer introduce a reverse move or a timed dwell.
 
 ## [0.16.0] - 2026-11-30
 

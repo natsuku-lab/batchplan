@@ -163,6 +163,87 @@ fn following_within_joint_limits_and_pose_bands_avoids_unnecessary_rests() {
 }
 
 #[test]
+fn poses_inside_an_endpoint_tolerance_do_not_reverse_the_motion() {
+    let rail = r#"<robot name="rail"><link name="base"/>
+      <link name="tool"><collision><geometry><sphere radius="0.002"/></geometry></collision></link>
+      <joint name="slide" type="prismatic"><parent link="base"/><child link="tool"/>
+        <axis xyz="1 0 0"/><limit lower="-0.5" upper="0.5" velocity="0.4" effort="10"/></joint>
+    </robot>"#;
+    let robot = Robot::from_urdf(rail, &RobotOptions::default()).unwrap();
+    let cpu = Device::cpu(&robot).unwrap();
+    let start = 0.125;
+    let target = |x| Pose::new(Vec3::X * x, Quat::IDENTITY);
+    let travel = |direction: f32, tolerance| ToolPath {
+        tolerance: Some(PoseTolerance::position_only(tolerance)),
+        ..ToolPath::new(
+            0,
+            vec![start],
+            0,
+            // The small reversal of the nominal target fits inside the final tolerance.
+            [0.105, 0.103, 0.104, 0.102]
+                .map(|distance| target(start + direction * distance))
+                .to_vec(),
+        )
+    };
+    let empty = cpu.upload(&[World::default()]).unwrap();
+    for direction in [-1.0, 1.0] {
+        for (step, tolerance) in [(0.005, 0.006), (0.005, 0.015), (0.010, 0.010)] {
+            let options = ToolPathOptions {
+                step,
+                ..Default::default()
+            };
+            let result =
+                batchplan::follow(&cpu, &empty, &[travel(direction, tolerance)], &options).unwrap();
+            assert_eq!(result.fraction[0], 1.0);
+            assert!(result.stopped[0].is_none());
+            let control = &result.paths[0];
+            let trajectory = Trajectory::try_new(&robot, control, 1.0).unwrap();
+            trajectory.check(&robot).unwrap();
+            let samples = trajectory.sample(500.0).unwrap().positions;
+            assert_eq!(samples[0], start);
+            let mut furthest = 0.0_f32;
+            for x in samples {
+                let distance = direction * (x - start);
+                assert!(
+                    distance >= furthest - 1e-6,
+                    "reversed by {} m",
+                    furthest - distance
+                );
+                furthest = furthest.max(distance);
+            }
+            assert!((furthest - 0.102).abs() <= tolerance);
+        }
+    }
+    let stationary = ToolPath {
+        tolerance: Some(PoseTolerance::position_only(0.015)),
+        ..ToolPath::new(0, vec![start], 0, vec![target(start + 0.012)])
+    };
+    let clear = follow(&cpu, World::default(), std::slice::from_ref(&stationary));
+    assert_eq!(clear.fraction[0], 1.0);
+    assert!(clear.paths[0].iter().all(|&x| x == start));
+    Trajectory::try_new(&robot, &clear.paths[0], 1.0).unwrap();
+    let obstacle = |x| World::new(vec![Obstacle::sphere(Vec3::X * x, 0.003)]);
+    let forward = travel(1.0, 0.015);
+    let hit = follow(&cpu, obstacle(start), &[stationary, forward.clone()]);
+    for i in 0..2 {
+        assert!(matches!(
+            hit.stopped[i],
+            Some(ToolPathStop::Collision { .. })
+        ));
+        assert_eq!(hit.fraction[i], 0.0);
+        assert!(hit.paths[i].is_empty() && !hit.contacts[i].is_empty());
+    }
+    let hit = follow(&cpu, obstacle(start + 0.045), &[forward]);
+    assert!(matches!(
+        hit.stopped[0],
+        Some(ToolPathStop::Collision { .. })
+    ));
+    assert!((0.0..1.0).contains(&hit.fraction[0]) && hit.fraction[0] > 0.0);
+    assert!(!hit.contacts[0].is_empty());
+    Trajectory::try_new(&robot, &hit.paths[0], 1.0).unwrap();
+}
+
+#[test]
 fn a_hand_speed_cap_moves_the_hand_at_that_speed() {
     let robot = common::panda().unwrap();
     let start = robot.ee_pose(robot.default_q(), 0);
