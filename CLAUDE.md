@@ -97,8 +97,6 @@ How the pieces work is in [`docs/architecture.md`](docs/architecture.md) and eac
 
 ## Docs
 
-- Study design precedents privately. In PR descriptions, release notes, documentation and code comments, describe what batchplan does in its own terms. Keep planner comparisons in the benchmarks.
-
 - `README.md` is for people who use the library: the pitch, install, three quick-start snippets, the comparison, links and limitations. Everything else lives in `docs/`, one page per topic (`docs/README.md` indexes them). A page owns its topic; others link to it rather than repeat it.
 - `AGENTS.md` is for coding agents that use the library: conventions, lifecycle, a task-to-call table, qualifying a robot, the output contract, a diagnosis checklist and footguns, each linking to the page that owns it. A change to what an agent must know (a convention, a failure reason, a call's cost) updates it too.
 - `.claude/skills/create-oracle/` takes an agent from an MJCF robot and a list of tasks to a running oracle (`python/oracle/` is its worked example); `.agents/skills/create-oracle` links the folder for Codex. Write it from a finished oracle: a change to the oracle's code or what it found updates it.
