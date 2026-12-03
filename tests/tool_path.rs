@@ -214,6 +214,16 @@ fn poses_inside_an_endpoint_tolerance_do_not_reverse_the_motion() {
             assert!((furthest - 0.102).abs() <= tolerance);
         }
     }
+    // Just one moving edge remains after the first target step inside the tolerance.
+    let short = ToolPath {
+        tolerance: Some(PoseTolerance::position_only(0.006)),
+        ..ToolPath::new(0, vec![start], 0, vec![target(start + 0.008)])
+    };
+    let short = follow(&cpu, World::default(), &[short]);
+    assert_eq!(short.fraction[0], 1.0);
+    let points = &short.paths[0];
+    Trajectory::try_new(&robot, points, 1.0).unwrap();
+    assert!(points[3] > points[0] && points[points.len() - 4] < points[points.len() - 1]);
     let stationary = ToolPath {
         tolerance: Some(PoseTolerance::position_only(0.015)),
         ..ToolPath::new(0, vec![start], 0, vec![target(start + 0.012)])

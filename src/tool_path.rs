@@ -1160,25 +1160,27 @@ fn pin_stationary_ends(q: &[f32], n: usize, pinned: &mut [bool]) {
 /// checking collisions so the reported fraction still refers to the original IK steps.
 fn trim_stationary_ends(control: &mut Vec<f32>, n: usize) {
     let points = control.chunks_exact(n);
-    let spare = points.len().saturating_sub(7);
-    if spare == 0 {
+    if control.is_empty() {
         return;
     }
     let head = points
         .clone()
         .skip(3)
-        .take(spare)
         .take_while(|&p| p == &control[..n])
         .count();
+    if head + 3 == points.len() {
+        control.truncate(7 * n);
+        return;
+    }
     let last = &control[control.len() - n..];
-    let tail = points
-        .rev()
-        .skip(3)
-        .take(spare - head)
-        .take_while(|&p| p == last)
-        .count();
+    let tail = points.rev().skip(3).take_while(|&p| p == last).count();
     control.truncate(control.len() - tail * n);
     control.drain(..head * n);
+    // A single moving edge can leave just its two endpoint triples. Subdivision gives
+    // the timing code at least seven controls without changing the checked motion.
+    if control.len() == 6 * n {
+        *control = spline::split(control, n);
+    }
 }
 
 /// The first free control fixes the direction out of a rest. Where the first two
