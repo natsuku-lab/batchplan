@@ -167,6 +167,7 @@ Check these before raising budgets:
 
 ### Footguns
 
+- For a contact move, keep `ToolPathOptions.precision` and `rotation_precision` tight enough for the working tip. Give the individual hand its allowed roll, yaw or lateral play with `PoseTolerance`. [Choosing contact tolerances](docs/planning.md#moving-the-hand-along-a-path)
 - glam's quaternion order is x, y, z, w; a w-first source passed straight through turns the hand ([conventions](#conventions)).
 - `PlanOptions::seeds` is 0: no trajectory optimization unless asked for ([trajectory optimization](docs/planning.md#trajectory-optimization-optional)).
 - A world's touches name links; what a problem's `holding` may touch is named with `Touch::held(obstacle, hand)`, one hand's per upload, on the device that holds nothing ([holding objects](docs/robots.md#holding-objects)).

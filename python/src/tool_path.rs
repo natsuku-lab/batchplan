@@ -115,9 +115,11 @@ value_class! {
         step: f32,
         /// Largest turn of the hand between configurations (radians): 0.05, at least 1e-5.
         rotation_step: f32,
-        /// How far the hand may stray from the path (meters): 1 mm.
+        /// Default position accuracy along the path, in meters (0.001). This also scales IK
+        /// convergence. Set per-axis contact allowances on the tracked hand with `PoseTolerance`.
         precision: f32,
-        /// How far its rotation may stray from the path's (radians): 0.01.
+        /// Default orientation accuracy along the path, in radians (0.01). This also scales IK
+        /// convergence. Give a hand intentional roll or yaw freedom with `PoseTolerance`.
         rotation_precision: f32,
         /// Joint-space spacing of collision checks, as `RrtOptions.resolution`.
         resolution: f32,

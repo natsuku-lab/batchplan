@@ -1,6 +1,6 @@
-# Diagnose a phase
+# Plan and diagnose contact motions
 
-Start at the first difference between intended motion and measured execution. Use the relevant observation below.
+Choose the physical transition below. When a rollout goes wrong, start with the first difference between the command and the observed motion.
 
 ## The planner stops
 
@@ -8,17 +8,41 @@ Read the [failed request](../../../AGENTS.md#diagnose-a-failed-request-in-order)
 
 For a stopped vertical approach, keep the selected wrist orientation and use [bounded approach recovery](../../../docs/oracle.md#replanning-a-vertical-approach) on the hand origin. Check the executed pads clear nearby parts. For other directions or a tool offset, use a [Cartesian tool path](../../../docs/planning.md#moving-the-hand-along-a-path). Coordinate simultaneous tool paths on the same robot with `ToolPath.also` so the planner checks both arms together.
 
+## Contact tolerances
+
+Keep `ToolPathOptions.precision` at least as tight as the smallest contact-axis tolerance. Choose `rotation_precision` for the alignment the working tip needs. These set default path accuracy and scale IK convergence. Batchplan defaults to 1 mm and 0.01 rad. Give each `ToolPath` or `HandPath` its own `PoseTolerance` for axes the task can relax. For a scoop, allow the wrist its available yaw while bounding pitch and the distance to the bowl. Position bands use the target frame unless `world_position=True`. Measure the tip-to-surface gap at the end of a descent and keep the contact-normal band within the seating depth. [Cartesian tool paths](../../../docs/planning.md#moving-the-hand-along-a-path)
+
+## One hand stays on a surface
+
+Carry the stationary hand’s `Touch.guarded` rule into each subsequent world while the other hand moves. Resolve the surface name again with `world.named(...)` after each rebuild. Obstacle indices can change when a body is excluded. Apply the same pad links and minimum signed distance until the anchor lifts. If a new call reports `StartCollides` or a Cartesian `Collision` at fraction zero, inspect the named pair. A pad resting at −10 mm in the collision model satisfied a −12 mm guard and violates a −8 mm guard. Keep the moving arm’s own clearance. [Guarded surface contact](../../../docs/perception.md#allowed-contacts)
+
 ## A grasp misses or slips
 
 Check pad contact at closure and again after lifting. Measure object motion relative to the hand. In MuJoCo, [observe_grasp](../../../docs/python.md#measuring-a-grasp-in-mujoco) provides both observations. Recompute the grasp from the live object before a bounded retry. For thin parts, inspect the pad’s lower edge against the support as well as the intended pinch point.
 
-For cloth, locate the material edge on the deformed mesh after each fold or pull. Check which patch was lifted and where it landed after release. A missed hem needs a fresh grasp. For a load riding on cloth, locate the load again before grasping it.
+## Insert into a fixed or held socket
 
-## A transfer or placement fails
+Align outside the opening. Once the grasp has settled, capture the hand pose in the object frame with `object_pose.inverse().mul_pose(hand_pose)`, using the planner’s hand frame. In MuJoCo, `Held.from_mujoco_body` captures this transform from the live body and measured joints. Reuse that `Held` through seating. Use later grasp observations to detect slip. If the part slipped, recover the grasp and measure it again.
 
-Check who supports the payload at each transition. During a handover verify receiver contact, donor clearance and receiver-only ownership. For a shared carry, supply the hand grasps together. For fragile payloads, sum normal contacts per finger at each physics step and track impacts separately. Check the receiving surface and object orientation before opening, then observe the payload through retreat and settling.
+Send the aligned approach and seating waypoints in one `follow` when contact permits a continuous stroke. When joining compatible paths, verify the entire blend stays within the insertion tolerances. [Joining motions](../../../docs/planning.md#joining-motions) Keep deliberate stops for probing or force checks. If the other hand holds the socket, keep that support in collision checking and allow the intended mating contacts. Verify insertion depth after withdrawal.
 
-For insertion onto a held support, keep the support in collision checking with contact allowed at the intended links. Begin the insertion far enough outside the opening for the transit to clear it. For a container or pour, check each item’s final containment and the swept tool and rim during withdrawal. [Pick and place operations](../../../docs/planning.md#picking-up-and-setting-down)
+## Hand over a short or rounded vessel
+
+Keep the donor upright on the upper band. If the wrists compete for space, move the receiver around the vessel to reach a separate lower band. Set its height from the distance the pads extend below the grasp and the clearance needed when the vessel rests on its base. Verify receiver pad contact, open the donor fully and check that its pads clear before retreat. Confirm the receiver alone supports the vessel through retreat. Watch a light vessel for tilt or drag.
+
+## Lift with both hands
+
+On opposing handles, match the pad heights and align each jaw’s closure axis with its handle before lifting. Set the primary hand’s measured grasp in `Held.grasp` and the partner’s in `Held.also`. Check the load’s tilt on lift-off. Opposing pad moments can rock a load even when both hands maintain contact. [Shared grasps](../../../docs/planning.md#moving-the-hand-along-a-path)
+
+## Fold or pull loaded cloth
+
+Locate the material edge on the deformed mesh after each fold or pull. Check which patch moved and where it landed after release. Before picking up a load, remeasure its pose and verify that the anchoring pads still press the cloth against its support. A brief contact high on a fold can vanish as the fold relaxes. If the anchor needs reseating near the base, use `plan` to reach a clear approach when a straight descent would clip the elbow or base. Confirm sustained support through pickup.
+
+If a MuJoCo `<flexcomp>` scene has a separate coplanar collision plane used only by the cloth, omit its named geom or dedicated body with `World.sync_from_mujoco(..., exclude=[...])`. Retain the real tabletop for the robot and payload and verify its presence in the planning world.
+
+## Place or pour
+
+Check the receiving surface and object orientation before opening. For fragile payloads, sum normal contacts per finger at each physics step and track impacts separately. For a container or pour, check each item’s final containment and the swept tool and rim during withdrawal. [Pick and place operations](../../../docs/planning.md#picking-up-and-setting-down)
 
 ## A tool moves but the workpiece does not
 
