@@ -35,9 +35,26 @@ Use it standalone, through its [ROS 2 integration](https://github.com/natsuku-la
 
 ## Install
 
+Add the planner to a Rust project with Cargo.
+
 ```bash
-cargo add batchplan                        # --features lerobot,usd for the optional features below
-pip install batches                       # Python bindings, imported as batchplan
+cargo add batchplan
+```
+
+For LeRobot dataset export, OpenUSD loading and miru depth perception, use these two commands.
+
+```bash
+cargo add batchplan --features lerobot,usd
+cargo add batchplan-miru --rename miru
+```
+
+The two features belong to `batchplan`. The optional perception crate is published as
+`batchplan-miru` and imported as `miru`. [Perception quick start](miru/README.md#adding-it)
+
+Install the Python bindings with pip.
+
+```bash
+pip install batches
 ```
 
 From Python, [batches on PyPI](https://pypi.org/project/batches/) binds the same calls as
