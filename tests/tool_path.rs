@@ -230,6 +230,7 @@ fn poses_inside_an_endpoint_tolerance_do_not_reverse_the_motion() {
     };
     let clear = follow(&cpu, World::default(), std::slice::from_ref(&stationary));
     assert_eq!(clear.fraction[0], 1.0);
+    assert_eq!(clear.paths[0].len(), 7);
     assert!(clear.paths[0].iter().all(|&x| x == start));
     Trajectory::try_new(&robot, &clear.paths[0], 1.0).unwrap();
     let obstacle = |x| World::new(vec![Obstacle::sphere(Vec3::X * x, 0.003)]);

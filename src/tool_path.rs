@@ -1137,6 +1137,23 @@ impl<'a, O: Others> Follow<'a, O> {
     }
 }
 
+/// Nominal poses can all fit the tolerance at the start. Represent that constant motion
+/// once. Every collision sample then maps to the start, while success retains the full
+/// progress recorded by the IK walk.
+fn fit_stationary(q: &[f32], n: usize, control: &mut Vec<f32>, spans: &mut Vec<usize>) -> bool {
+    let first = &q[..n];
+    if q[n..].chunks_exact(n).any(|p| p != first) {
+        return false;
+    }
+    control.clear();
+    for _ in 0..7 {
+        control.extend_from_slice(first);
+    }
+    spans.clear();
+    spans.resize(4, 0);
+    true
+}
+
 /// Interpolating through the same endpoint twice can give the first moving span a tangent
 /// pointing backwards. Keep exactly stationary endpoint steps at rest while fitting.
 fn pin_stationary_ends(q: &[f32], n: usize, pinned: &mut [bool]) {
@@ -1347,7 +1364,9 @@ impl<O: Others> Search for Follow<'_, O> {
             self.finish();
             return None;
         }
-        self.fit();
+        if !fit_stationary(&self.q, self.n, &mut self.control, &mut self.spans) {
+            self.fit();
+        }
         let mut samples = edges::reuse(buffer);
         spline::checked(
             &self.control,
@@ -2830,7 +2849,9 @@ impl Search for FollowGeneral<'_> {
             self.finish();
             return None;
         }
-        self.fit();
+        if !fit_stationary(&self.q, self.n, &mut self.control, &mut self.spans) {
+            self.fit();
+        }
         let mut samples = edges::reuse(buffer);
         spline::checked(
             &self.control,
