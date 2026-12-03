@@ -253,6 +253,65 @@ impl PlanProblem {
         }
     }
 
+    /// Adds a vertical column around each targeted hand origin in a pose-goal problem.
+    /// Its x/y half-width is in world meters. In z the column spans start to goal with
+    /// `half_width` beyond both. Tilt and twist (radians) refer to the goal rotation.
+    /// `plan` checks the start and the path against these and any existing constraints.
+    /// Tool offsets target a different frame and need a Cartesian tool path.
+    pub fn with_vertical_approach(
+        mut self,
+        robot: &Robot,
+        half_width: f32,
+        tilt: f32,
+        twist: f32,
+    ) -> Result<Self> {
+        let Goal::Poses(goals) = &self.goal else {
+            return Err(crate::Error::Input(
+                "a vertical approach needs hand pose goals".into(),
+            ));
+        };
+        ensure_input!(
+            goals.len() == robot.hands() && goals.iter().any(Option::is_some),
+            "a vertical approach needs one goal per hand and at least one target"
+        );
+        ensure_input!(
+            self.tool_offsets.iter().all(Option::is_none),
+            "a vertical approach measures hand origins; tool offsets need a tool path"
+        );
+        ensure_input!(
+            self.start.len() == robot.dof() && self.start.iter().all(|x| x.is_finite()),
+            "a vertical approach needs {} finite start joint positions",
+            robot.dof()
+        );
+        ensure_input!(
+            half_width.is_finite() && half_width >= constraint::POSITION_FLOOR,
+            "column half-width {half_width} m must be finite and at least 1 mm"
+        );
+        ensure_input!(
+            tilt >= constraint::ROTATION_FLOOR && twist >= constraint::ROTATION_FLOOR,
+            "tilt {tilt} rad and twist {twist} rad must each be at least 0.01 rad"
+        );
+        let fk = robot.fk(&self.start);
+        for (hand, goal) in goals.iter().enumerate() {
+            let Some(goal) = goal else { continue };
+            let start_z = fk.pos[robot.ee_links[hand]].z;
+            let mut center = *goal;
+            center.position.z = start_z.midpoint(goal.position.z);
+            self.constraints.push(HandConstraint {
+                position: glam::Vec3::new(
+                    half_width,
+                    half_width,
+                    (start_z - goal.position.z).abs() * 0.5 + half_width,
+                ),
+                tilt,
+                twist,
+                ..HandConstraint::new(hand, center)
+            });
+        }
+        constraint::check(robot, &self.constraints, "vertical approach")?;
+        Ok(self)
+    }
+
     /// Plans from `start` at rest to place `held`'s object frame at `goal` in world `world`,
     /// holding `held`.
     pub fn for_held(

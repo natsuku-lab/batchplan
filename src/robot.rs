@@ -2084,7 +2084,7 @@ impl Robot {
         Ok(constraint::breach(self, constraints, q))
     }
 
-    fn pose_of(&self, fk: &Fk, link: usize) -> Pose {
+    pub(crate) fn pose_of(&self, fk: &Fk, link: usize) -> Pose {
         Pose::new(fk.pos[link], Quat::from_mat3(&fk.rot[link]))
     }
 

@@ -80,9 +80,9 @@ impl HandConstraint {
 
 /// A bound below what IK solves to counts as IK's default tolerance (`IkOptions`): meters. Relative
 /// to another hand, twice it.
-const POSITION_FLOOR: f32 = 1e-3;
+pub(crate) const POSITION_FLOOR: f32 = 1e-3;
 /// The same for angles: radians.
-const ROTATION_FLOOR: f32 = 1e-2;
+pub(crate) const ROTATION_FLOOR: f32 = 1e-2;
 
 // `past` takes one `atan2` of the angle less its bound. The angle is within [0, pi] (its sine is
 // never negative), so with a bound above zero the difference stays inside (-pi, pi), clear of the

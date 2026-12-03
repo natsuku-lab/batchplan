@@ -116,7 +116,7 @@ Each contact (`Contact`) names a link and an obstacle, or two links, with the si
 
 ## Constraints along the path
 
-A `HandConstraint` bounds where a hand may be at every point of a plan, as a cup or a tray must be carried: its z axis within a cone (its tilt), its turn about that axis (its twist), and its origin within a box, in the world or in another hand's frame. `HandConstraint::new(hand, pose)` leaves all three free; set the ones that matter. `PlanProblem::constraints` takes any number of them, on any hands.
+A `HandConstraint` bounds where a hand may be at every point of a plan, as a cup or a tray must be carried: its z axis within a cone (its tilt), its turn about that axis (its twist), and its origin within a box, in the world or in another hand's frame. `HandConstraint::new(hand, pose)` leaves all three free; set the ones that matter. `PlanProblem::constraints` takes any number of them, on any hands. For a vertical grasp descent with a selected wrist orientation, [`PlanProblem::with_vertical_approach`](oracle.md#replanning-a-vertical-approach) bounds each targeted hand at once.
 
 ```rust,no_run
 use std::f32::consts::PI;

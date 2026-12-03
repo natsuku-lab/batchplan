@@ -10,6 +10,9 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Added
 
+- Rust and Python pose-goal problems offer `with_vertical_approach` to constrain a vertical
+  grasp replan for each targeted hand.
+
 - The worked MuJoCo oracle includes a constrained vertical approach for a grasp whose
   Cartesian path stopped short.
 - Python clients can measure which named MuJoCo pads contact a body and how far it moves
@@ -25,6 +28,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 - **Breaking:** Rust’s `ToolPathStop::Unreachable` carries the waypoint index and per-hand
   residuals for a failed Cartesian solve. Match with `{ at, .. }` to read just the pose, and
   borrow stops when inspecting them by index. The Python binding exposes the same diagnostics.
+- Cartesian `follow` reuses forward kinematics between independent hands and when reporting
+  errors at an unreachable waypoint.
 - The `/create-oracle` skill now covers auditing existing MuJoCo policies, including missed grasps,
   cloth and tool contact, and placements that shift after release.
 - **Breaking:** Batched IK, collision-free planning, Cartesian `follow`, task synthesis (`pick`,

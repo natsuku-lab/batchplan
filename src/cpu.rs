@@ -15,8 +15,6 @@ use std::time::{Duration, Instant};
 
 #[cfg(feature = "plan")]
 use fearless_simd::dispatch;
-#[cfg(feature = "plan")]
-use glam::Quat;
 use glam::{Mat3, Vec2, Vec3};
 #[cfg(feature = "plan")]
 use rayon::Yield;
@@ -1106,7 +1104,7 @@ fn chol_solve(l: &[f32], m: usize, b: &mut [f32]) {
 #[cfg(feature = "plan")]
 /// Pose error of link `ee`: (6-vector [position; rotation_weight * rotation], |position|, angle).
 #[inline]
-fn pose_error(
+pub(crate) fn pose_error(
     fk: &Fk,
     ee: usize,
     target: &(Vec3, Mat3),
@@ -1555,21 +1553,32 @@ impl Reach {
     #[inline]
     pub(crate) fn pose(&mut self, robot: &Robot, hand: usize, q: &[f32]) -> Pose {
         robot.fk_into(q, &mut self.fk);
-        let ee = robot.ee_links[hand];
-        Pose::new(self.fk.pos[ee], Quat::from_mat3(&self.fk.rot[ee]))
+        robot.pose_of(&self.fk, robot.ee_links[hand])
+    }
+
+    /// Immediately after `reach` or `reach_rows`, the FK of the configuration it returned,
+    /// including the final iterate of an unsuccessful solve.
+    pub(crate) fn last_fk(&self) -> &Fk {
+        &self.fk
+    }
+
+    /// Sets the initial configuration for a series of row solves.
+    pub(crate) fn set_fk(&mut self, robot: &Robot, q: &[f32]) {
+        robot.fk_into(q, &mut self.fk);
     }
 
     /// Runs FK at `q` into the reach's scratch buffer and hands it to `f`.
     #[inline]
     pub(crate) fn with_fk<R>(&mut self, robot: &Robot, q: &[f32], f: impl FnOnce(&Fk) -> R) -> R {
-        robot.fk_into(q, &mut self.fk);
+        self.set_fk(robot, q);
         f(&self.fk)
     }
 
     /// Steps `q` toward task-space rows supplied by `build(&fk, &mut rows) -> bool` (returning
     /// `true` once converged), using damped least squares on the active rows and optional
     /// active-set joint-limit projection (`within`). Moving only joints `moving` marks where
-    /// given.
+    /// given. Start the series with `set_fk(robot, q)`. Every solve leaves FK at its returned
+    /// configuration, so the next hand can continue directly from there.
     pub(crate) fn reach_rows(
         &mut self,
         robot: &Robot,
@@ -1582,7 +1591,6 @@ impl Reach {
         let n = robot.dof();
         let d2 = o.damping * o.damping;
         for step in 0..=o.iterations {
-            robot.fk_into(q, &mut self.fk);
             self.rows.clear();
             if build(&self.fk, &mut self.rows) {
                 return true;
@@ -1665,6 +1673,7 @@ impl Reach {
                 *qj = next.clamp(lo, hi);
                 self.clamped |= *qj != next;
             }
+            robot.fk_into(q, &mut self.fk);
         }
         false
     }
