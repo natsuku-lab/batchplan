@@ -1075,7 +1075,7 @@ impl Robot {
         Ok(())
     }
 
-    /// This robot holding `object`. Errors if the link is unknown or an attached object, the name
+    /// This robot holding `object`, fixed to one of its links ([`Robot::detach`] lets go). Errors if the link is unknown or an attached object, the name
     /// is taken, a shape is a distance grid, has a size that is negative or not finite, or a
     /// rotation that is not a unit quaternion (as [`Device::upload`](crate::Device::upload) refuses
     /// it), or the robot would exceed the kernel limits.

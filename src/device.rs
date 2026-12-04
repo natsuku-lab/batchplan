@@ -290,7 +290,8 @@ impl Device {
         })
     }
 
-    /// Prepares `worlds` for this device. Calls on other devices refuse the result. When a world
+    /// Prepares `worlds` for this device: the [`Worlds`] every batched call takes, which deref to
+    /// the worlds uploaded. Calls on other devices refuse the result. When a world
     /// lets links touch obstacles, so do devices made with [`Device::with_robot`] whose links
     /// differ by name from this one's where both have links: attaching an object, detaching the
     /// last one attached, or holding another of the same name keeps the worlds valid; an object of

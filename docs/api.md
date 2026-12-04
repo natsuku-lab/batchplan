@@ -35,7 +35,7 @@ Guide: [robots.md](robots.md).
 | `Robot::from_urdf(urdf, o)` | Loads a robot from a URDF's text, as ROS publishes it on `/robot_description`. |
 | `Robot::assemble(parts, o)` | A robot made of several descriptions, such as two arms at a table: each part's link and joint names get its prefix, its root link is fixed at its base, and the parts hang from one root link, `world`. |
 | `Robot::parts()` | The descriptions the robot was loaded from: one for `Robot::load`, its parts for `Robot::assemble`. |
-| `Robot::attach(object)` | This robot holding `object`. |
+| `Robot::attach(object)` | This robot holding `object`, fixed to one of its links (`Robot::detach` lets go). |
 | `Robot::detach(name)` | This robot without the attached object `name`. |
 | `Robot::relock(joints)` | This robot with joints it was loaded with locked (`RobotOptions::lock_joints`) held at new values, as a torso that has moved: the links they carry move, and nothing else changes, as if loaded there with the same collision model. |
 | `Robot::name()` | The robot name from its description. |
@@ -186,7 +186,7 @@ Guide: [devices.md](devices.md).
 | `Device::gpu(robot)` | The fastest GPU wgpu finds: Vulkan on Linux and Windows, Metal on macOS, DX12 as fallback. |
 | `Device::gpu_named(robot, name)` | The first adapter whose name contains `name` (case-insensitive), e.g. `"radv"` or `"llvmpipe"`. |
 | `Device::with_robot(robot)` | A device for `robot` on the same hardware: it shares this device's GPU or threads, and worlds uploaded to either work on both, except that worlds with touches need the links both robots have to match by name (`Device::upload`). |
-| `Device::upload(worlds)` | Prepares `worlds` for this device. |
+| `Device::upload(worlds)` | Prepares `worlds` for this device: the `Worlds` every batched call takes, which deref to the worlds uploaded. |
 | `Device::warmup()` | Pays now what the first calls would: builds the kernels a GPU builds when first needed (for constrained trajectory optimization and for distance grids), then runs one small call of each kind on the device's threads and GPU: a collision check, IK and a step of trajectory optimization. |
 | `Device::name()` | What runs the batches: the GPU adapter and its API, or the CPU's thread count. |
 | `Device::robot()` | The robot it plans for. |
