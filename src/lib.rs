@@ -201,3 +201,44 @@ mod guides {
     #[doc = include_str!("../docs/turning.md")]
     pub struct Turning;
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    /// A page with Rust in it is one `mod guides` compiles, and each block is `rust,no_run`: it
+    /// compiles on every test run and runs only by hand.
+    #[test]
+    fn every_guide_with_rust_compiles_as_doctests() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let guides = include_str!("lib.rs");
+        let mut pages = vec!["README.md".to_string(), "AGENTS.md".to_string()];
+        for entry in fs::read_dir(root.join("docs")).expect("docs/ is in the repository") {
+            let name = entry.expect("docs/ is readable").file_name();
+            pages.push(format!("docs/{}", name.to_string_lossy()));
+        }
+        for page in pages.iter().filter(|page| page.ends_with(".md")) {
+            let text = fs::read_to_string(root.join(page)).expect("a listed page is readable");
+            let fences: Vec<&str> = text
+                .lines()
+                .map(str::trim)
+                .filter(|line| line.starts_with("```rust"))
+                .collect();
+            if fences.is_empty() {
+                continue;
+            }
+            let included = format!("include_str!(\"../{page}\")");
+            assert!(
+                guides.contains(&included),
+                "{page} has Rust that `mod guides` does not compile"
+            );
+            for fence in fences {
+                assert_eq!(
+                    fence, "```rust,no_run",
+                    "{page}: a Rust block is marked otherwise"
+                );
+            }
+        }
+    }
+}
