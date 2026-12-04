@@ -56,7 +56,8 @@ second to measuring what it does.
      What miru needs that batchplan lacks is a batchplan primitive first.
    - In `Cargo.toml`, only the workspace's `members` line, the `[workspace.package]` and
      `[workspace.dependencies]` entries that give `batchplan-miru` its version and requirement, and
-     the comments beside them name miru (CI checks `src`, `tests` and `examples`).
+     the comments beside them name miru (CI checks the library's dependencies, `src`, `tests` and
+     `examples`).
    - A scene is the same on one thread and on many, and on a GPU device where there is one
      (`cargo test --release -p batchplan-miru`, the thread tests among them).
    Done when each of the five is run or read and its result is in your notes.

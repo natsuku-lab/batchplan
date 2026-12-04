@@ -29,8 +29,9 @@ cargo doc --no-deps -p batchplan-miru
 (cd demos && CARGO_TARGET_DIR="$CARGO_TARGET_DIR/demos" cargo clippy --release --all-targets)
 (cd python && CARGO_TARGET_DIR="$CARGO_TARGET_DIR/python" cargo clippy --all-targets)
 (cd python && uv run --only-group dev ruff check . && uv run --only-group dev ruff format --check .)
-# The library never depends on `miru`: nothing of the library's names it.
-if named=$(git grep -nw miru -- src tests examples); then
+# The library never depends on `miru`: no dependency of any kind, and nothing of it names it.
+cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; deps = [d["name"] for p in json.load(sys.stdin)["packages"] if p["name"] == "batchplan" for d in p["dependencies"]]; sys.exit("batchplan depends on batchplan-miru" if "batchplan-miru" in deps else 0)'
+if named=$(git grep -niw miru -- src tests examples); then
   echo "src, tests, examples: miru named:"; echo "$named"; exit 1
 fi
 # The repository is public: no committed file holds a home directory's path.

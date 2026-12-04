@@ -36,8 +36,10 @@ jobs:
       - run: cargo clippy -p batchplan-miru --all-targets
       - run: cargo clippy -p batchplan-miru --all-targets --features gpu
       - run: cargo doc --no-deps -p batchplan-miru
-      # The library never depends on `miru`: nothing of the library's names it.
-      - run: "! git grep -nw miru -- src tests examples"
+      # The library never depends on `miru`: no dependency of any kind, and nothing of it names it.
+      - run: >-
+          cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; deps = [d["name"] for p in json.load(sys.stdin)["packages"] if p["name"] == "batchplan" for d in p["dependencies"]]; sys.exit("batchplan depends on batchplan-miru" if "batchplan-miru" in deps else 0)'
+      - run: "! git grep -niw miru -- src tests examples"
       # The repository is public: no committed file holds a home directory's path.
       - run: "! git grep -naE '/(Users|home)/[A-Za-z]'"
 
