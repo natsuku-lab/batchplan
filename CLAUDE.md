@@ -129,5 +129,5 @@ The code follows [Google's Rust style guide](https://google.github.io/styleguide
   - Cover every class the change touches (CPU and GPU, each robot, batch sizes); none may regress.
 - **An inlining attribute carries its measurement.** `#[inline(always)]` or `#[inline(never)]` on hot code says in its comment what it bought and on which build; one without a measurement is removed and the removal measured. This workspace builds batchplan as one codegen unit (`Cargo.toml`) and a crate that depends on it builds it in sixteen, so a hot-path A/B covers both (`--config 'profile.release.package.batchplan.codegen-units=16'`), on x86 and on Apple silicon.
 - **`unwrap`/`expect` only for invariants you can prove.** Fallible paths return errors.
-- **The repo is public.** Keep hostnames, usernames and account details out of committed files.
+- **The repo is public.** Keep hostnames and account details out of committed files (CI fails on a home directory's path).
 - **Comments only for what the next reader can't quickly recover from the code.** No comments referencing conversation context. If a workaround needs a paragraph of justification, fix the code instead.

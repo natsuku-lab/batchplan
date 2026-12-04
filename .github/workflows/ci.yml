@@ -35,6 +35,8 @@ jobs:
       - run: cargo doc --no-deps -p batchplan-miru
       # The library never depends on `miru`: nothing of the library's names it.
       - run: "! git grep -nw miru -- src tests examples"
+      # The repository is public: no committed file holds a home directory's path.
+      - run: "! git grep -nIE '/(Users|home)/[A-Za-z]'"
 
   # The Rerun demos, a crate of their own.
   demos:

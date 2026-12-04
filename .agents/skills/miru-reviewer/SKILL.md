@@ -110,7 +110,7 @@ never from a switch. The table is how that rule is checked.
   no class. A missing or one-sided measurement is a finding.
 - **Docs.** Every claim near the change matches the code, `miru/docs/status.md`'s numbers come from
   runs it names, and `miru/AGENTS.md` gains only lasting rules.
-- **Public repo.** Committed files carry no hostnames, usernames, emails or local paths.
+- **Public repo.** Committed files carry no hostnames, usernames or emails (CI catches local paths).
 
 ## Recorded looks
 

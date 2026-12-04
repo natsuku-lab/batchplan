@@ -31,6 +31,10 @@ cargo doc --no-deps -p batchplan-miru
 if named=$(git grep -nw miru -- src tests examples); then
   echo "src, tests, examples: miru named:"; echo "$named"; exit 1
 fi
+# The repository is public: no committed file holds a home directory's path.
+if paths=$(git grep -nIE '/(Users|home)/[A-Za-z]'); then
+  echo "home directories named:"; echo "$paths"; exit 1
+fi
 # rustfmt leaves the bodies of the bindings' `value_class!` alone, so their lines are checked here.
 if long=$(grep -n '.\{101,\}' python/src/*.rs); then
   echo "python/src: lines over 100 columns:"; echo "$long"; exit 1

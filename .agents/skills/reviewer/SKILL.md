@@ -57,7 +57,7 @@ fixes; you leave their working tree as you found it.
   written against the last release: `cargo semver-checks --release-type minor` fails on it (it
   says major, which before 1.0 is the next minor version), or a call now behaves differently.
 - **Python.** A user-facing addition or change that applies to Python is bound in `python/`.
-- **Public repo.** Committed files carry no hostnames, usernames, emails or local paths.
+- **Public repo.** Committed files carry no hostnames, usernames or emails (CI catches local paths).
 
 ## Report
 
