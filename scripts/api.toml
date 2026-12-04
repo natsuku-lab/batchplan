@@ -1,0 +1,83 @@
+# The sections of docs/api.md, which scripts/api.py writes from the library's rustdoc. An item goes
+# to the section of the module that defines it; `items` lists the exceptions by name. A public item
+# whose module no section names fails the script.
+
+header = """
+# API
+
+Everything a program uses, by task, as its rustdoc's first sentence: written by `scripts/api.py`
+from the library's documentation, so edit the doc comment, not this page. Names are in
+`batchplan::*` unless a module is shown. [docs.rs](https://docs.rs/batchplan) has every signature
+and field; the guide named under each heading explains the behaviour.
+
+Every batched call has the same shape: a `Device`, the `Worlds` uploaded to it, a slice of problems
+that each name their world by index, and an options struct whose `Default` is a good start. Results
+keep the problems they answer: `best(problem)` gives one problem's answer, and `solved()` yields
+each solved problem with its index and answer.
+
+Options and problems are built with struct update syntax (`..Default::default()`,
+`..PlanProblem::new(..)`). Results, `Trajectory` and the enums that may grow are
+`#[non_exhaustive]`: read their fields, and give a `match` on them a wildcard arm.
+"""
+
+[[section]]
+title = "Robots"
+guide = "[robots.md](robots.md)"
+modules = ["robot", "spheres", "meshes", "reach", "dynamics"]
+
+[[section]]
+title = "Worlds and perception"
+guide = "[perception.md](perception.md)"
+modules = ["world", "sdf"]
+
+[[section]]
+title = "Devices"
+guide = "[devices.md](devices.md)"
+modules = ["device"]
+
+[[section]]
+title = "Inverse kinematics"
+guide = "[planning.md](planning.md#inverse-kinematics)"
+modules = ["ik"]
+
+[[section]]
+title = "Planning"
+guide = "[planning.md](planning.md#planning-a-path)"
+modules = ["trajopt", "rrt", "shortcut", "constraint", "tool_path", "join"]
+
+[[section]]
+title = "Tasks"
+guide = "[planning.md](planning.md#picking-up-and-setting-down)"
+modules = ["task", "held", "handover"]
+
+[[section]]
+title = "Grasps"
+guide = "[grasps.md](grasps.md)"
+modules = ["gripper", "surface"]
+items = ["grasps", "ShapeGraspOptions"]
+
+[[section]]
+title = "Placing"
+guide = "[placing.md](placing.md)"
+modules = ["rest"]
+items = ["place_poses"]
+
+[[section]]
+title = "Timing"
+guide = "[planning.md](planning.md#executable-trajectories)"
+modules = ["timing"]
+
+[[section]]
+title = "Live motion"
+guide = "[planning.md](planning.md#live-motion)"
+modules = ["live"]
+
+[[section]]
+title = "Training data"
+guide = "[training-data.md](training-data.md)"
+modules = ["datagen", "npy", "lerobot"]
+
+[[section]]
+title = "Shared types"
+guide = "[robots.md](robots.md) for poses and frames"
+modules = ["types", "error", "rng"]

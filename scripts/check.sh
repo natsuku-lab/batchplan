@@ -21,6 +21,8 @@ cargo clippy --all-targets --no-default-features --features plan
 cargo clippy --all-targets --no-default-features
 cargo doc --no-deps --features lerobot,usd
 cargo doc --no-deps --no-default-features
+# docs/api.md is written from the rustdoc, with the nightly scripts/api.py pins.
+scripts/api.py --check
 cargo clippy -p batchplan-miru --all-targets
 cargo clippy -p batchplan-miru --all-targets --features gpu
 cargo doc --no-deps -p batchplan-miru
