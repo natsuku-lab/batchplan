@@ -44,7 +44,7 @@ library). Where the guide leaves a choice to the codebase:
   field's own terms, such as `dof` and `q`, excepted). Results and enums that may grow are
   `#[non_exhaustive]`; options and problems keep struct literals, so struct update syntax works.
 - **Implementation.** `expect` says why it cannot fail, `for` loops replace sequential
-  `for_each`, iterator chains are named before a `for` loop, and assertions say why they hold.
+  `for_each`, iterator chains are named before a `for` loop.
 
 ## Changes
 

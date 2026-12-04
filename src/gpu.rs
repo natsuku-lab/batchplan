@@ -664,7 +664,10 @@ fn fk_barrier() {{
         for &r in &fk_roots {
             walk.emit(&mut w, r, None, 0, &mut visited);
         }
-        debug_assert_eq!(visited, nl);
+        debug_assert_eq!(
+            visited, nl,
+            "the links form a tree, so the walk from its roots reaches each once"
+        );
         w += "}\n";
     } else {
         for i in 0..nl {

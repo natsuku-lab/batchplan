@@ -45,7 +45,14 @@
 )]
 #![deny(unsafe_code)]
 #![warn(clippy::must_use_candidate, clippy::return_self_not_must_use)]
-#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::disallowed_methods))]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::unwrap_used,
+        clippy::disallowed_methods,
+        clippy::missing_assert_message
+    )
+)]
 
 mod constraint;
 mod cpu;
