@@ -459,13 +459,15 @@ fn keeps_apart<S: Simd>(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
+    use glam::{Quat, Vec3};
+
     use super::*;
     use crate::device::{self, Device};
     use crate::rng::Rng;
     use crate::robot::{CollisionModel, Robot, RobotOptions};
     use crate::world::{Obstacle, World};
-    use glam::{Quat, Vec3};
-    use std::collections::HashMap;
 
     fn panda() -> Robot {
         let fingers = [

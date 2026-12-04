@@ -11,7 +11,7 @@ cd "$(dirname "$0")/.."
 # build alone.
 export RUSTFLAGS="-D warnings" RUSTDOCFLAGS="-D warnings"
 export CARGO_TARGET_DIR="${CHECK_TARGET_DIR:-$PWD/target/check}"
-nightly=(--config imports_granularity=Module,hex_literal_case=Lower,format_macro_matchers=true)
+nightly=(--config imports_granularity=Module,group_imports=StdExternalCrate,hex_literal_case=Lower,format_macro_matchers=true)
 for crate in . demos python; do
   (cd "$crate" && cargo fmt --check && cargo +nightly fmt --check -- "${nightly[@]}")
 done

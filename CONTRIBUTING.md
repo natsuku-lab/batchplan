@@ -28,7 +28,7 @@ Format with stable rustfmt, then check the guide's options that only nightly rus
 ```bash
 cargo fmt
 rustup toolchain install nightly --profile minimal -c rustfmt
-cargo +nightly fmt --check -- --config imports_granularity=Module,hex_literal_case=Lower,format_macro_matchers=true
+cargo +nightly fmt --check -- --config imports_granularity=Module,group_imports=StdExternalCrate,hex_literal_case=Lower,format_macro_matchers=true
 ```
 
 Clippy checks what it can of the guide (`[lints]` in `Cargo.toml`, and `src/lib.rs` for the

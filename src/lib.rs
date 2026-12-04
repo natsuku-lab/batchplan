@@ -113,6 +113,8 @@ pub use constraint::HandConstraint;
 pub use device::{CollisionWeights, Contact, Device, Evaluation, Worlds};
 pub use dynamics::{Inertial, TorqueOptions};
 pub use error::Error;
+/// The math types in batchplan's interface (`Vec3`, `Quat`), so callers use the same version.
+pub use glam;
 pub use gripper::{Gripper, GripperCalibration};
 #[cfg(feature = "plan")]
 pub use handover::{Handover, handover, handover_grasps, handover_poses};
@@ -167,9 +169,6 @@ pub use tool_path::{
 pub use trajopt::{Goal, PlanFailure, PlanOptions, PlanProblem, PlanResult, plan};
 pub use types::{JointTrajectory, Pose, Screw, Solved, StartMotion};
 pub use world::{Body, Bounds, Distance, Obstacle, Touch, World};
-
-/// The math types in batchplan's interface (`Vec3`, `Quat`), so callers use the same version.
-pub use glam;
 
 /// Compiles the code in the README and the guides under `docs/`.
 #[cfg(all(doctest, feature = "plan"))]

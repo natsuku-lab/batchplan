@@ -1,10 +1,9 @@
 //! Timing paths into trajectories.
 
+use batchplan::glam::Vec3;
 use numpy::{PyArray1, PyArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
-
-use batchplan::glam::Vec3;
 
 use crate::device::Device;
 use crate::error::{InputError, OrRaise};

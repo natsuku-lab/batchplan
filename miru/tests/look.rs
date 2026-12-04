@@ -6986,12 +6986,13 @@ fn a_bowl_in_a_drawer_owns_its_wall_and_leaves_the_drawer() {
 }
 
 mod separating_wall {
-    use super::common::{
-        CAMERAS, D435, Frame, MIDDLE, Thing, block, device, known, looking, table,
-    };
     use batchplan::DepthFilter;
     use glam::Vec3;
     use miru::{Label, Look, LookOptions, Scene, Shape, Support};
+
+    use super::common::{
+        CAMERAS, D435, Frame, MIDDLE, Thing, block, device, known, looking, table,
+    };
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Case {
