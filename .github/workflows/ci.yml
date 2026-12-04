@@ -33,6 +33,8 @@ jobs:
       - run: cargo clippy -p batchplan-miru --all-targets
       - run: cargo clippy -p batchplan-miru --all-targets --features gpu
       - run: cargo doc --no-deps -p batchplan-miru
+      # The library never depends on `miru`: nothing of the library's names it.
+      - run: "! git grep -nw miru -- src tests examples"
 
   # The Rerun demos, a crate of their own.
   demos:

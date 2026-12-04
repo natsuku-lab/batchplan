@@ -27,6 +27,10 @@ cargo doc --no-deps -p batchplan-miru
 (cd demos && CARGO_TARGET_DIR="$CARGO_TARGET_DIR/demos" cargo clippy --release --all-targets)
 (cd python && CARGO_TARGET_DIR="$CARGO_TARGET_DIR/python" cargo clippy --all-targets)
 (cd python && uv run --only-group dev ruff check . && uv run --only-group dev ruff format --check .)
+# The library never depends on `miru`: nothing of the library's names it.
+if named=$(git grep -nw miru -- src tests examples); then
+  echo "src, tests, examples: miru named:"; echo "$named"; exit 1
+fi
 # rustfmt leaves the bodies of the bindings' `value_class!` alone, so their lines are checked here.
 if long=$(grep -n '.\{101,\}' python/src/*.rs); then
   echo "python/src: lines over 100 columns:"; echo "$long"; exit 1

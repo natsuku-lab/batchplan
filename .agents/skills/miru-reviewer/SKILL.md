@@ -54,10 +54,9 @@ second to measuring what it does.
    - Nothing miru computes is something batchplan already gives (a shape's distance, a pixel's
      point, a mask): search batchplan's interface before accepting new arithmetic of that kind.
      What miru needs that batchplan lacks is a batchplan primitive first.
-   - Nothing of batchplan names miru: `git grep -n miru -- src tests examples` shows nothing,
-     and in `Cargo.toml` only the workspace's `members` line, the `[workspace.package]` and
+   - In `Cargo.toml`, only the workspace's `members` line, the `[workspace.package]` and
      `[workspace.dependencies]` entries that give `batchplan-miru` its version and requirement, and
-     the comments beside them do.
+     the comments beside them name miru (CI checks `src`, `tests` and `examples`).
    - A scene is the same on one thread and on many, and on a GPU device where there is one
      (`cargo test --release -p batchplan-miru`, the thread tests among them).
    Done when each of the five is run or read and its result is in your notes.

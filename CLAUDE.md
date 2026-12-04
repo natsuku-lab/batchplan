@@ -71,7 +71,7 @@ These decisions are settled. Keep to them unless the user decides otherwise.
   - The core has no middleware and reads no environment variables; only tests and examples do (`BATCHPLAN_REQUIRE_GPU`, `BENCH_LLVMPIPE`).
   - The Python bindings are a crate of their own (`python/`), an adapter over the public API: each value class holds the Rust value and names every field (`value_class!`), so a field added in Rust fails to build there until it is bound.
   - LeRobot export is behind the `lerobot` cargo feature, so the Arrow/Parquet dependencies stay optional.
-  - `miru/` is a crate of its own in the workspace, published as package `batchplan-miru` with the library's version and in its release (its library is still `miru`): what depth cameras show, as objects. It is built on the library's public interface and the library never depends on it, in code, tests, examples or docs' code; what it needs of the library that the library does not offer becomes a public primitive of the library's first (`Device::install`, `sdf::on_shapes`).
+  - `miru/` is a crate of its own in the workspace, published as package `batchplan-miru` with the library's version and in its release (its library is still `miru`): what depth cameras show, as objects. It is built on the library's public interface (CI fails where `src`, `tests` or `examples` name it); what it needs of the library that the library does not offer becomes a public primitive of the library's first (`Device::install`, `sdf::on_shapes`).
 
 ## Invariants when editing
 

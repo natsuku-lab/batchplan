@@ -38,8 +38,8 @@ These are settled with the user. Keep to them unless the user decides otherwise.
 - **Built on batchplan, never the other way.** miru takes batchplan's types where the two
   meet: a `View` holds its `DepthImage`, the shapes a look knows are its `Obstacle`s,
   `Shape::solids` gives obstacles, errors are its `Error`, and a look runs on a `Device`'s
-  threads (`Device::install`). batchplan does not depend on miru, in code, tests or examples:
-  what a look needs of it that it does not offer becomes a public primitive of batchplan's
+  threads (`Device::install`). batchplan does not depend on miru (CI checks): what a look
+  needs of it that it does not offer becomes a public primitive of batchplan's
   first. The crate is published as `batchplan-miru`, with batchplan's version and release.
 - **The same on any machine's threads.** A scene does not depend on how many threads the device
   has, to the bit: each piece of work is one thread's alone and results are taken in the
