@@ -925,6 +925,10 @@ fn back_to_back(paths: Vec<Vec<f32>>, per_path: usize) -> Vec<f32> {
     all
 }
 
+/// Each path's step `step` of the optimizer, scaled to its largest entry. The line search scales
+/// each L-BFGS step, so steps compare by direction, not position: step 1 is the negative gradient,
+/// later steps the two-loop recursion. Outcomes compare through the full trajectory cost
+/// (`trajopt_lowers_the_cost_as_far_as_the_cpu`).
 fn step_directions(
     d: &Device,
     worlds: &[World],
