@@ -240,9 +240,9 @@ impl Device {
         Ok(Self::new(Box::new(CpuBackend::new(robot, threads)?)))
     }
 
-    /// The fastest GPU wgpu finds: Vulkan on Linux and Windows, Metal on macOS, DX12 as fallback.
-    /// Software renderers (llvmpipe, SwiftShader, WARP) only through [`Device::gpu_named`]. An
-    /// error when built without the `gpu` feature.
+    /// The fastest GPU wgpu finds, or an error when built without the default `gpu` feature:
+    /// Vulkan on Linux and Windows, Metal on macOS, DX12 as fallback. Software renderers
+    /// (llvmpipe, SwiftShader, WARP) only through [`Device::gpu_named`].
     pub fn gpu(robot: &Robot) -> Result<Self> {
         Self::gpu_adapter(robot, None)
     }

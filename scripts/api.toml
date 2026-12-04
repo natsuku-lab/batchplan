@@ -1,6 +1,7 @@
 # The sections of docs/api.md, which scripts/api.py writes from the library's rustdoc. An item goes
-# to the section of the module that defines it; `items` lists the exceptions by name. A public item
-# whose module no section names fails the script.
+# to the section of the module that defines it; `items` lists the exceptions by name, and every
+# re-export of another crate. A public item in no section fails the script. `[links]` gives rows
+# the guide sections that explain them; an anchor no guide has fails the script.
 
 header = """
 # API
@@ -81,3 +82,54 @@ modules = ["datagen", "npy", "lerobot"]
 title = "Shared types"
 guide = "[robots.md](robots.md) for poses and frames"
 modules = ["types", "error", "rng"]
+items = ["glam"]
+
+[links]
+"DepthImage::filtered" = ["perception.md#readings-between-two-surfaces"]
+"DepthImage::robot_mask" = ["perception.md#masking-the-robot"]
+"Grasp::closes_on" = ["grasps.md#closing-on-a-point"]
+"Grasp::unseen_span" = ["grasps.md#using-them-in-a-pick"]
+"Gripper" = ["grasps.md#finger-openings"]
+"HandConstraint::new" = ["planning.md#constraints-along-the-path"]
+"HandGrasps" = ["planning.md#two-hands"]
+"HandReach::excludes" = ["robots.md#kinematics"]
+"Held" = ["robots.md#holding-objects"]
+"Hold" = ["grasps.md#finger-openings", "planning.md#costs-and-how-many-will-do"]
+"MeshModel::try_new" = ["robots.md#checking-against-meshes"]
+"OccupancyMap::free" = ["perception.md#what-a-caller-knows-and-one-objects-part"]
+"OccupancyMap::take_surfaces" = ["perception.md#what-a-caller-knows-and-one-objects-part"]
+"OccupancyMap::try_new" = ["perception.md#fused-maps"]
+"Pick" = ["grasps.md#finger-openings"]
+"PickBody" = ["planning.md#worlds-bodies-and-other-arms"]
+"Place" = ["planning.md#onto-what-another-hand-holds"]
+"PlanFailure" = ["planning.md#why-a-problem-failed"]
+"PlanProblem::new" = ["robots.md#holding-objects"]
+"Release" = ["placing.md#releases"]
+"RestProblem::new" = ["placing.md#rests-on-what-cameras-see"]
+"Robot::attach" = ["robots.md#holding-objects"]
+"Robot::gripper" = ["grasps.md#the-gripper"]
+"Robot::qualify" = ["robots.md#qualifying-a-robot"]
+"Robot::relock" = ["robots.md#kinematics"]
+"Robot::torque_limits" = ["planning.md#torque-limits"]
+"RobotMask::with_band" = ["perception.md#shapes-the-caller-holds"]
+"RobotMask::with_shapes" = ["perception.md#shapes-the-caller-holds"]
+"SphereOptions" = ["robots.md#collision-spheres"]
+"Surface::from_depth" = ["grasps.md#grasps-of-what-cameras-see"]
+"SurfaceGraspOptions" = ["grasps.md#walls-seen-from-one-side", "grasps.md#fingers-that-come-in-narrower", "grasps.md#room-a-planner-needs", "grasps.md#closing-on-a-point", "grasps.md#what-comes-back"]
+"SurfaceGraspOptions::order_for_turn" = ["turning.md#turning-a-thing-about-an-axis"]
+"Touch" = ["perception.md#allowed-contacts"]
+"Touch::held" = ["robots.md#holding-objects"]
+"Trajectory::torque_load" = ["planning.md#torque-limits"]
+"World::bodies" = ["perception.md#bodies-that-move"]
+"falls_into" = ["placing.md#letting-go-into-a-container"]
+"follow" = ["planning.md#moving-the-hand-along-a-path"]
+"grasps" = ["planning.md#picking-up-and-setting-down"]
+"grasps_on" = ["grasps.md#grasps-of-what-cameras-see"]
+"handover" = ["planning.md#handing-over"]
+"join" = ["planning.md#joining-motions"]
+"place_poses" = ["planning.md#picking-up-and-setting-down"]
+"pull" = ["turning.md#drawing-a-handle-along-a-line"]
+"rest_failures" = ["placing.md#why-no-rest"]
+"rests_on" = ["placing.md#rests-on-what-cameras-see"]
+"sdf::on_shapes" = ["perception.md#shapes-the-caller-holds"]
+"turn" = ["turning.md#turning-a-thing-about-an-axis"]
