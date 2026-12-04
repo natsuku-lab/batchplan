@@ -25,7 +25,9 @@ and aarch64 Linux. [Verification](docs/verification.md) says what each test pins
 [CLAUDE.md](CLAUDE.md) holds the design rules, invariants, style decisions and working rules, for
 people and coding agents alike; [architecture.md](docs/architecture.md) says how the code fits
 together. `scripts/check.sh` runs rustfmt with the style guide's options, some of which only
-nightly rustfmt has (`rustup toolchain install nightly --profile minimal -c rustfmt`).
+nightly rustfmt has (`rustup toolchain install nightly --profile minimal -c rustfmt`), and
+checks `docs/api.md` against the rustdoc with a pinned nightly, `nightly-2026-10-21`
+(`rustup toolchain install "$(scripts/api.py --nightly)" --profile minimal`).
 
 ## Review
 
