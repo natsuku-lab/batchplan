@@ -182,49 +182,52 @@ fn a_held_bar_is_passed_to_the_other_arm_each_hand_holding_the_other_still() {
 
 /// A bar too short for two hands: every meeting puts them in each other's way, and the failure says
 /// so, naming links of both arms. A meeting past the giver's reach names the giver as the hand
-/// that misses, and by how far.
+/// that misses, and by how far, and the taker as one that reaches, on every device.
 #[test]
 fn hands_that_cannot_meet_say_where_and_why() {
     let robot = common::two_pandas().unwrap();
-    let device = Device::cpu(&robot).unwrap();
-    let (worlds, start, held) = picked(&device, Vec3::new(0.03, 0.02, 0.02));
-    let mut task = Handover::new(&robot, 1, start, held, 1);
-    // A meeting moved 80 cm toward the taker: in front of it, and more than 20 cm past where the
-    // giver's hand reaches (0.94 m from its shoulder).
-    let mut beyond = task.meetings[0];
-    beyond.position.y -= 0.8;
-    task.meetings.push(beyond);
-    let o = TaskOptions::default();
-    let result = batchplan::handover(&device, &worlds, std::slice::from_ref(&task), &o).unwrap();
-    let failure = match &result.outcomes[0] {
-        Ok(plans) => panic!("{} plans share a 6 cm bar", plans.len()),
-        Err(failure) => failure,
-    };
-    assert_eq!(failure.step(), TaskStep::Reach, "{failure}");
-    let both = |c: &Contact| match c {
-        Contact::SelfCollision { links, .. } => {
-            links[0].starts_with("left_") != links[1].starts_with("left_")
+    for device in common::devices(&robot) {
+        let name = device.name();
+        let (worlds, start, held) = picked(&device, Vec3::new(0.03, 0.02, 0.02));
+        let mut task = Handover::new(&robot, 1, start, held, 1);
+        // A meeting moved 80 cm toward the taker: in front of it, and more than 20 cm past where
+        // the giver's hand reaches (0.94 m from its shoulder).
+        let mut beyond = task.meetings[0];
+        beyond.position.y -= 0.8;
+        task.meetings.push(beyond);
+        let o = TaskOptions::default();
+        let tasks = std::slice::from_ref(&task);
+        let result = batchplan::handover(&device, &worlds, tasks, &o).unwrap();
+        let failure = match &result.outcomes[0] {
+            Ok(plans) => panic!("{name}: {} plans share a 6 cm bar", plans.len()),
+            Err(failure) => failure,
+        };
+        assert_eq!(failure.step(), TaskStep::Reach, "{name}: {failure}");
+        let both = |c: &Contact| match c {
+            Contact::SelfCollision { links, .. } => {
+                links[0].starts_with("left_") != links[1].starts_with("left_")
+            }
+            _ => false,
+        };
+        let between = failure.candidates.iter().flat_map(|c| &c.contacts);
+        assert!(between.filter(|c| both(c)).count() > 0, "{name}: {failure}");
+        let past = &failure.candidates[(task.meetings.len() - 1) * task.grasps.len()..];
+        for stop in past {
+            let Some(ToolPathStop::Unreachable { hands, .. }) = &stop.why else {
+                panic!("{name}: the meeting is out of the giver's reach: {stop:?}");
+            };
+            let [giver, taker] = &hands[..] else {
+                panic!("{name}: the giver and the taker: {hands:?}");
+            };
+            assert!(
+                (giver.hand, taker.hand) == (0, 1) && !giver.converged && taker.converged,
+                "{name}: the giver misses, the taker reaches: {hands:?}"
+            );
+            assert!(
+                giver.position_error > 0.2,
+                "{name}: the giver 20 cm short: {giver:?}"
+            );
         }
-        _ => false,
-    };
-    let between = failure.candidates.iter().flat_map(|c| &c.contacts);
-    assert!(between.filter(|c| both(c)).count() > 0, "{failure}");
-    let past = &failure.candidates[(task.meetings.len() - 1) * task.grasps.len()..];
-    for stop in past {
-        let Some(ToolPathStop::Unreachable { hands, .. }) = &stop.why else {
-            panic!("the meeting is out of the giver's reach: {stop:?}");
-        };
-        let [giver, taker] = &hands[..] else {
-            panic!("the giver and the taker: {hands:?}");
-        };
-        assert!(
-            (giver.hand, taker.hand) == (0, 1) && !giver.converged && taker.converged,
-            "the giver misses, the taker reaches: {hands:?}"
-        );
-        assert!(
-            giver.position_error > 0.2,
-            "the giver 20 cm short: {giver:?}"
-        );
     }
 }
 

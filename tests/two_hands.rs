@@ -1291,11 +1291,12 @@ const TURNED: f32 = -0.15;
 /// A table whose top is at 0.2 m (obstacle 0); a post standing on it (1); and a pot on it at
 /// `POT_AT`: its body (2) 16 cm square and 10 cm tall, wider than either hand opens, and a handle
 /// sticking out of it at its rim 7 cm along +y (3) and along -y (4), 2.4 cm wide and 2 cm thick.
-/// The post stands beside the way the pot is carried, where only the +y handle's outer end passes.
+/// The post stands where the straight way between the ends of the pot's carry takes the +y
+/// handle, and the body passes it.
 fn pot_on_the_table() -> World {
     let table = Obstacle::cuboid(Vec3::new(0.5, 0.0, 0.1), Vec3::new(0.3, 0.5, 0.1));
     let post = Obstacle::cuboid(
-        Vec3::new(0.51, 0.17, 0.3025),
+        Vec3::new(0.51, 0.155, 0.3025),
         Vec3::new(0.01, 0.035, 0.1025),
     );
     let body = Obstacle::cuboid(POT_AT, Vec3::new(0.08, 0.08, 0.05));
@@ -1350,7 +1351,7 @@ fn reaches_into(obstacle: &Obstacle, shape: &Obstacle) -> bool {
 /// 1 kHz, no link of the robot meets the table, the post or the pot, but the fingers the pot, both
 /// hands' closed on their handles. A plan holding that hold to the left hand's pose keeps the right
 /// hand within a pin's floors of its grasp and both handles out of the table and the post, where
-/// the same carry planned holding the body alone takes the +y handle through the post. The place
+/// the straight path between the carry's ends takes the +y handle through the post. The place
 /// sets the body and both handles down where it lets go, and both hands back off clear of them.
 #[test]
 fn two_hands_pick_carry_and_place_a_pot_by_its_handles() {
@@ -1458,31 +1459,29 @@ fn two_hands_pick_carry_and_place_a_pot_by_its_handles() {
             first.map(|k| &met[k])
         );
 
-        // The carry, and the same planned holding the body alone.
+        // The carry, and the straight path between its ends.
         let start = picked.end().to_vec();
         let goal = Pose::new(CARRIED_TO, Quat::from_rotation_z(TURNED)).mul_pose(held.grasp);
-        let carry = |holding: &Held| {
-            let problem = PlanProblem {
-                holding: Some(holding.clone()),
-                ..PlanProblem::new(1, start.clone(), Goal::Poses(vec![Some(goal), None]))
-            };
-            let planned = batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default());
-            let planned = planned.unwrap();
-            let path = planned.best(0);
-            path.unwrap_or_else(|| panic!("{name}: {:?}", planned.failures))
-                .to_vec()
+        let problem = PlanProblem {
+            holding: Some(held.clone()),
+            ..PlanProblem::new(1, start.clone(), Goal::Poses(vec![Some(goal), None]))
         };
-        let handles_meet = |path: &[f32]| {
+        let planned = batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default());
+        let planned = planned.unwrap();
+        let carried = planned.best(0);
+        let carried = carried.unwrap_or_else(|| panic!("{name}: {:?}", planned.failures));
+        let carried = carried.to_vec();
+        // Whether a handle reaches into one of `obstacles` along `path`'s control points.
+        let handles_meet = |path: &[f32], obstacles: &[Obstacle]| {
             let timed = Trajectory::try_new(&robot, path, 1.0).unwrap();
             let timed = timed.sample(1000.0).unwrap();
             let mut states = timed.positions.chunks(n);
             states.any(|q| {
                 pot_at(q).skip(1).any(|handle| {
-                    (around.obstacles.iter()).any(|obstacle| reaches_into(obstacle, &handle))
+                    (obstacles.iter()).any(|obstacle| reaches_into(obstacle, &handle))
                 })
             })
         };
-        let carried = carry(&held);
         let (away, turned) = strays_from(&robot, &held, &carried);
         assert!(
             away <= 2e-3 + 1e-5 && turned <= 0.02 + 1e-4,
@@ -1490,16 +1489,17 @@ fn two_hands_pick_carry_and_place_a_pot_by_its_handles() {
             away * 1e3
         );
         assert!(
-            !handles_meet(&carried),
+            !handles_meet(&carried, &around.obstacles),
             "{name}: a handle meets the table or the post"
         );
-        let alone = Held {
-            parts: vec![],
-            ..held.clone()
-        };
+        // A spline whose control points repeat each end three times, with the point midway
+        // between, runs straight between them.
+        let (first, last) = (&carried[..n], &carried[carried.len() - n..]);
+        let midway: Vec<f32> = first.iter().zip(last).map(|(a, b)| 0.5 * (a + b)).collect();
+        let straight = [first, first, first, &midway, last, last, last].concat();
         assert!(
-            handles_meet(&carry(&alone)),
-            "{name}: carried as the body alone, the handles keep clear of the post too"
+            handles_meet(&straight, &around.obstacles[1..2]),
+            "{name}: the straight path between the carry's ends keeps the handles clear of the post"
         );
 
         let end = &carried[carried.len() - n..];

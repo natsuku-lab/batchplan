@@ -312,9 +312,11 @@ pub(crate) enum PlanFailure {
     /// No configuration IK finds reaches the goal's poses within its tolerances, keeping the
     /// problem's held joints and constraints: they lie beyond the arm's reach or its joint limits,
     /// or need more seeds or iterations than `PlanOptions.goal_ik` gives. `hands` gives each hand
-    /// the goal's IK targets at its seed nearest the poses, as `IkFailure.Unreachable` does: the
-    /// hands not `converged` are those out of reach. Where every hand has converged, IK reached
-    /// the poses, but none of its solutions keeps the problem's constraints.
+    /// the goal's IK targets as `IkFailure.Unreachable` does, from the last round's solve again
+    /// without the push where `goal_ik` pushes: the hands not `converged` miss, the one with the
+    /// largest error at the seed nearest all the poses and any other at every seed. Where every
+    /// hand has converged, IK reached the poses, but none of its solutions keeps the problem's
+    /// constraints.
     GoalUnreachable { hands: Py<PyTuple> },
     /// The search drew every sample it may (`RrtOptions.max_iterations`) without joining the
     /// start to the goal: the way is blocked, or too narrow for the samples given.

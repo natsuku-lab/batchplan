@@ -442,10 +442,15 @@ pub enum PlanFailure {
     /// problem's held joints and constraints: they lie beyond the arm's reach or its joint limits,
     /// or need more seeds or iterations than [`PlanOptions::goal_ik`] gives.
     GoalUnreachable {
-        /// Each hand the goal's IK targets, at the seed of its last round nearest the poses, as
-        /// [`IkFailure::Unreachable`] gives them: the hands not `converged` are those out of
-        /// reach. Where every hand has converged, IK reached the poses (that round's seed nearest
-        /// them), but none of its solutions keeps the problem's constraints.
+        /// Each hand the goal's IK targets, as [`IkFailure::Unreachable`] gives them for the goal
+        /// IK's last round ([`ik::failures`]): with the push away from
+        /// obstacles on (`goal_ik`'s `collision_step`, as by default), from the seeds of that
+        /// round's solve again without the push, drawn after the start over the whole joint
+        /// range, not around the start as the rounds draw them; with it off, from that round's
+        /// own. The hands not `converged` miss: the one with the largest error at the seed
+        /// nearest all the poses, any other at every seed. Where every hand has converged, IK
+        /// reached the poses (that round's seed nearest them), but none of its solutions keeps
+        /// the problem's constraints.
         hands: Vec<HandResidual>,
     },
     /// The search drew every sample it may ([`RrtOptions::max_iterations`]) without joining the

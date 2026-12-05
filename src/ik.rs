@@ -306,9 +306,11 @@ impl IkResult {
 
 /// One hand where a pose is out of reach: its target, and how far from it the configuration that
 /// came nearest leaves it. That configuration is the last IK iterate of a tool path's step
-/// ([`ToolPathStop::Unreachable`](crate::ToolPathStop)), or the seed of IK nearest the targets
+/// ([`ToolPathStop::Unreachable`](crate::ToolPathStop)), or a seed of IK
 /// ([`IkFailure::Unreachable`], [`PlanFailure::GoalUnreachable`](crate::PlanFailure), and a task's
-/// candidate stopped at [`TaskStep::Reach`](crate::TaskStep)).
+/// candidate stopped at [`TaskStep::Reach`](crate::TaskStep)): the seed nearest all the targets,
+/// or for a hand that misses there, other than the one that misses most, the seed nearest its own
+/// target, so the hands of one failure need not be measured at one configuration.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct HandResidual {
@@ -368,14 +370,18 @@ pub enum IkFailure {
     /// iterations than were given.
     Unreachable {
         /// Each hand the problem targets, in hand order (those [`Held::also`] places at their
-        /// grasps among them), at the nearest seed of the solve that found the targets out of
-        /// reach: [`failures`]' solve without the push, or the result's where `collision_step`
-        /// is 0. The nearest seed is the one whose largest position error over these hands plus
+        /// grasps among them), measured on the host by forward kinematics of a seed of the solve
+        /// that found the targets out of reach ([`failures`]' solve without the push, or the
+        /// result's where `collision_step` is 0) at the frame its target names. That seed is the
+        /// one nearest the targets, whose largest position error over these hands plus
         /// `rotation_weight` times its largest rotation error is least ([`IkResult`]'s errors
-        /// per seed, which the screening ranks seeds by), the first on a tie; forward kinematics
-        /// of its configuration, on the host, measures each hand at the frame its target names.
-        /// The hands not `converged` are those out of reach. Where one lies far out, another's
-        /// errors are those of the seed that brought the far one nearest.
+        /// per seed, which the screening ranks seeds by), the first on a tie. A hand not
+        /// `converged` there, other than the one that misses most (the largest position error
+        /// plus `rotation_weight` times rotation error, the first on a tie), is measured instead
+        /// at the seed nearest its own target by that measure. So the hands not `converged`
+        /// miss, the one with the largest error at the seed nearest all the targets and any
+        /// other at every seed, and a hand `converged` reaches its pose at some seed: the hands'
+        /// residuals need not be of one configuration.
         hands: Vec<HandResidual>,
     },
     /// Seeds reach the targets, but only in collision: what the one with the most clearance
@@ -466,31 +472,58 @@ pub fn failures(
     Ok(out)
 }
 
-/// Each hand problem `problem` of `result` targets, at its seed nearest the targets, as
-/// [`IkFailure::Unreachable`] says.
+/// Each hand problem `problem` of `result` targets, as [`IkFailure::Unreachable`] says: at the
+/// seed nearest the targets, but a hand that misses there, other than the one that misses most, at
+/// the seed nearest its own target.
 pub(crate) fn nearest_hands(
     robot: &Robot,
     result: &IkResult,
     problem: usize,
     o: &IkOptions,
 ) -> Vec<HandResidual> {
-    let error = |k: usize| {
-        let error = result.position_error[k] + o.rotation_weight * result.rotation_error[k];
+    let error = |position: f32, rotation: f32| {
+        let error = position + o.rotation_weight * rotation;
         if error < FAR { error } else { FAR }
     };
-    let nearest = (problem * result.seeds..(problem + 1) * result.seeds)
-        .min_by(|&a, &b| error(a).total_cmp(&error(b)))
+    let off = |hand: &HandResidual| error(hand.position_error, hand.rotation_error);
+    let seeds = problem * result.seeds..(problem + 1) * result.seeds;
+    let seed_off = |k: usize| error(result.position_error[k], result.rotation_error[k]);
+    let nearest = (seeds.clone())
+        .min_by(|&a, &b| seed_off(a).total_cmp(&seed_off(b)))
         .expect("options that pass `check` give every problem a seed");
-    let fk = robot.fk(result.solution(nearest));
     let p = &result.problems[problem];
     let targeted = p.targets.iter().enumerate();
-    let targeted = targeted.filter_map(|(hand, target)| Some((hand, (*target)?)));
-    targeted
-        .map(|(hand, target)| {
+    let targeted: Vec<(usize, Pose, Option<Pose>)> = targeted
+        .filter_map(|(hand, target)| {
             let offset = p.tool_offsets.get(hand).copied().flatten();
-            HandResidual::measured(robot, &fk, hand, offset, target, o)
+            Some((hand, (*target)?, offset))
         })
-        .collect()
+        .collect();
+    let mut fk = robot.fk(result.solution(nearest));
+    let mut hands: Vec<HandResidual> = (targeted.iter())
+        .map(|&(hand, target, offset)| HandResidual::measured(robot, &fk, hand, offset, target, o))
+        .collect();
+    // The hand that misses most is measured where all the targets come nearest, and only another
+    // that misses there is looked for at every seed: searching every hand made a handover of 336
+    // candidates, most stopped out of reach, take 179 ms where it took 172 on the CPU.
+    let most = (0..hands.len()).min_by(|&a, &b| off(&hands[b]).total_cmp(&off(&hands[a])));
+    let short: Vec<usize> = (0..hands.len())
+        .filter(|&h| !hands[h].converged && Some(h) != most)
+        .collect();
+    if short.is_empty() {
+        return hands;
+    }
+    for k in seeds {
+        robot.fk_into(result.solution(k), &mut fk);
+        for &h in &short {
+            let (hand, target, offset) = targeted[h];
+            let here = HandResidual::measured(robot, &fk, hand, offset, target, o);
+            if off(&here) < off(&hands[h]) {
+                hands[h] = here;
+            }
+        }
+    }
+    hands
 }
 
 /// The seed of `problem` with the most clearance among those within `o`'s tolerances,

@@ -14,7 +14,7 @@ use batchplan::{
     PlanFailure, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, RrtOptions, StartMotion,
     World,
 };
-use glam::Vec3;
+use glam::{Quat, Vec3};
 
 /// A box around the hand at configuration `q`.
 fn around_hand(robot: &Robot, q: &[f32]) -> Obstacle {
@@ -226,11 +226,16 @@ fn ik_tells_a_pose_out_of_reach_from_one_reached_only_in_collision() {
 }
 
 /// A pose goal out of reach says which hand misses and by how far: the left Panda's pose 30 cm out
-/// past where its stretched arm puts the hand, the right's where it is.
+/// past where its stretched arm puts the hand, the right's one its arm reaches. A hand that misses
+/// at the seed nearest both poses, other than the one that misses most, is measured at the seed
+/// nearest its own, so the right reads converged wherever its pose is: where it is at the start,
+/// and poses IK reaches with the right hand alone where random configurations of its own arm put
+/// it, every other one at a tool frame 10 cm along the fingers and turned, the frame measured.
 #[test]
 fn a_pose_out_of_reach_names_the_hand_that_misses_and_by_how_far() {
     let robot = common::two_pandas().unwrap();
     let start = robot.default_q().to_vec();
+    let joint = |name: String| robot.joint_names().iter().position(|n| *n == name).unwrap();
     // The left arm straight out at its shoulder's height, the hand pointing on: 0.93 m from the
     // shoulder, within 2 cm of the farthest the hand reaches (0.94 m). A pose 30 cm farther out
     // is out of reach by 28 to 30 cm.
@@ -239,33 +244,78 @@ fn a_pose_out_of_reach_names_the_hand_that_misses_and_by_how_far() {
         .into_iter()
         .enumerate();
     for (k, value) in joints {
-        let name = format!("left_panda_joint{}", k + 1);
-        let j = robot.joint_names().iter().position(|n| *n == name).unwrap();
-        stretched[j] = value;
+        stretched[joint(format!("left_panda_joint{}", k + 1))] = value;
     }
     let shoulder = robot.link_pose(&stretched, "left_panda_link2").unwrap();
     let reached = robot.ee_pose(&stretched, 0);
     let out = (reached.position - shoulder.position).normalize();
     let far = Pose::new(reached.position + 0.3 * out, reached.rotation);
-    let here = robot.ee_pose(&start, 1);
-    let problem = PlanProblem::new(0, start, Goal::Poses(vec![Some(far), Some(here)]));
+    // The right hand's pose and tool frame in each problem: where it is, then 32 poses IK reaches
+    // with the right hand alone, drawn where random configurations of its arm put its hand.
+    let tool = Pose::new(Vec3::new(0.0, 0.0, 0.1), Quat::from_rotation_z(0.5));
+    let mut rights = vec![(robot.ee_pose(&start, 1), None)];
+    let cpu = Device::cpu(&robot).unwrap();
+    let empty = cpu.upload(&[World::default()]).unwrap();
+    let mut rng = Rng::new(3);
+    for _ in 0..100 {
+        if rights.len() > 32 {
+            break;
+        }
+        let mut q = start.clone();
+        for j in (1..=7).map(|k| joint(format!("right_panda_joint{k}"))) {
+            q[j] = rng.range(robot.lower()[j] + 0.1, robot.upper()[j] - 0.1);
+        }
+        let offset = (rights.len() % 2 == 0).then_some(tool);
+        let at = robot.ee_pose(&q, 1);
+        let right = offset.map_or(at, |offset| at.mul_pose(offset));
+        let alone = IkProblem {
+            targets: vec![None, Some(right)],
+            tool_offsets: vec![None, offset],
+            ..IkProblem::new(0, right)
+        };
+        let solved = batchplan::solve_ik(&cpu, &empty, &[alone], &IkOptions::default()).unwrap();
+        if solved.best(0).is_some() {
+            rights.push((right, offset));
+        }
+    }
+    assert_eq!(rights.len(), 33, "32 right poses IK reaches alone");
+    let problems: Vec<PlanProblem> = (rights.iter())
+        .map(|&(right, offset)| PlanProblem {
+            tool_offsets: vec![None, offset],
+            ..PlanProblem::new(0, start.clone(), Goal::Poses(vec![Some(far), Some(right)]))
+        })
+        .collect();
     for d in common::devices(&robot) {
+        let name = d.name();
         let worlds = d.upload(&[World::default()]).unwrap();
         let o = PlanOptions::default();
-        let result = batchplan::plan(&d, &worlds, std::slice::from_ref(&problem), &o).unwrap();
-        let name = d.name();
-        let Some(PlanFailure::GoalUnreachable { hands }) = &result.failures[0] else {
-            panic!("{name}: the left hand's pose is out of reach");
-        };
-        let named: Vec<(usize, Pose)> = hands.iter().map(|h| (h.hand, h.target)).collect();
-        assert_eq!(named, [(0, far), (1, here)], "{name}: each hand, in order");
-        let [left, right] = &hands[..] else {
-            unreachable!("two hands named");
-        };
-        assert!(
-            !left.converged && (0.27..0.3).contains(&left.position_error),
-            "{name}: the left hand 30 cm short: {left:?}"
-        );
-        assert!(right.converged, "{name}: the right hand there: {right:?}");
+        let result = batchplan::plan(&d, &worlds, &problems, &o).unwrap();
+        for (k, (failure, &(right_at, offset))) in result.failures.iter().zip(&rights).enumerate() {
+            let Some(PlanFailure::GoalUnreachable { hands }) = failure else {
+                panic!("{name}: the left hand's pose is out of reach: {failure:?}");
+            };
+            let named: Vec<(usize, Pose)> = hands.iter().map(|h| (h.hand, h.target)).collect();
+            assert_eq!(
+                named,
+                [(0, far), (1, right_at)],
+                "{name}: each hand, in order"
+            );
+            let [left, right] = &hands[..] else {
+                unreachable!("two hands named");
+            };
+            // With the right arm's pose drawn, the left's nearest seed may stop farther short.
+            let short = match k {
+                0 => 0.27..0.3,
+                _ => 0.27..f32::INFINITY,
+            };
+            assert!(
+                !left.converged && short.contains(&left.position_error),
+                "{name}: the left hand 30 cm short: {left:?}"
+            );
+            assert!(
+                right.converged,
+                "{name}: the right hand reaches its pose, at {offset:?}: {right:?}"
+            );
+        }
     }
 }

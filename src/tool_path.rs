@@ -339,8 +339,9 @@ pub enum ToolPathStop {
         /// Zero-based input waypoint the step was moving toward. Absent for task IK outside a path.
         waypoint: Option<usize>,
         /// Tracks in request order followed by any rigidly held partners. For a task's IK, each
-        /// hand it targets (a handover's giver and taker, both hands of a pick by two), as
-        /// [`IkFailure::Unreachable`](crate::IkFailure) gives them.
+        /// hand it targets, in hand order, each entry naming its hand (a handover's giver and
+        /// taker, both hands of a pick by two), as [`IkFailure::Unreachable`](crate::IkFailure)
+        /// gives them.
         hands: Vec<HandResidual>,
     },
     /// The hand's next step collides, or the start does: then the motion covers none of the path,
