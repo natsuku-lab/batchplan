@@ -313,8 +313,9 @@ impl IkResult {
 /// Otherwise it is a seed of IK ([`IkFailure::Unreachable`],
 /// [`PlanFailure::GoalUnreachable`](crate::PlanFailure), and a task's candidate stopped at
 /// [`TaskStep::Reach`](crate::TaskStep)): the seed nearest all the targets, or for a hand that
-/// misses there, other than the one that misses most, the seed nearest its own target, so the
-/// hands of one failure need not be measured at one configuration.
+/// misses there, other than the one that misses most, the seed nearest its own target of those
+/// where it converges, where any does, so the hands of one failure need not be measured at one
+/// configuration.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct HandResidual {
@@ -386,10 +387,10 @@ pub enum IkFailure {
         /// per seed, which the screening ranks seeds by), the first on a tie. A hand not
         /// `converged` there, other than the one that misses most (the largest position error
         /// plus `rotation_weight` times rotation error, the first on a tie), is measured instead
-        /// at the seed nearest its own target by that measure. So the hands not `converged`
-        /// miss, the one with the largest error at the seed nearest all the targets and any
-        /// other at every seed, and a hand `converged` reaches its pose at some seed: the hands'
-        /// residuals need not be of one configuration.
+        /// at the seed nearest its own target by that measure of those where it is `converged`,
+        /// where any is. So the hands not `converged` miss, the one with the largest error at the
+        /// seed nearest all the targets and any other at every seed, and a hand `converged`
+        /// reaches its pose at some seed: the hands' residuals need not be of one configuration.
         hands: Vec<HandResidual>,
     },
     /// Seeds reach the targets, but only in collision: what the one with the most clearance
@@ -482,7 +483,9 @@ pub fn failures(
 
 /// Each hand problem `problem` of `result` targets, as [`IkFailure::Unreachable`] says: at the
 /// seed nearest the targets, but a hand that misses there, other than the one that misses most, at
-/// the seed nearest its own target.
+/// the seed nearest its own target. A seed within the tolerances, of all the targets or of the
+/// hand's, comes before any that is not: [`PlanFailure::GoalUnreachable`](crate::PlanFailure)
+/// measures hands at seeds that reached them where no solution kept the constraints.
 pub(crate) fn nearest_hands(
     robot: &Robot,
     result: &IkResult,
@@ -494,10 +497,18 @@ pub(crate) fn nearest_hands(
         if error < FAR { error } else { FAR }
     };
     let off = |hand: &HandResidual| error(hand.position_error, hand.rotation_error);
+    // Within both tolerances first, then by the weighted error, which alone can put a seed just
+    // past one tolerance before one within both.
+    let rank = |within: bool, position: f32, rotation: f32| (!within, error(position, rotation));
+    let nearer = |a: (bool, f32), b: (bool, f32)| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1));
     let seeds = problem * result.seeds..(problem + 1) * result.seeds;
-    let seed_off = |k: usize| error(result.position_error[k], result.rotation_error[k]);
+    let seed_rank = |k: usize| {
+        let (position, rotation) = (result.position_error[k], result.rotation_error[k]);
+        let within = position < o.position_tolerance && rotation < o.rotation_tolerance;
+        rank(within, position, rotation)
+    };
     let nearest = (seeds.clone())
-        .min_by(|&a, &b| seed_off(a).total_cmp(&seed_off(b)))
+        .min_by(|&a, &b| nearer(seed_rank(a), seed_rank(b)))
         .expect("options that pass `check` give every problem a seed");
     let p = &result.problems[problem];
     let targeted = p.targets.iter().enumerate();
@@ -521,12 +532,14 @@ pub(crate) fn nearest_hands(
     if short.is_empty() {
         return hands;
     }
+    let hand_rank =
+        |hand: &HandResidual| rank(hand.converged, hand.position_error, hand.rotation_error);
     for k in seeds {
         robot.fk_into(result.solution(k), &mut fk);
         for &h in &short {
             let (hand, target, offset) = targeted[h];
             let here = HandResidual::measured(robot, &fk, hand, offset, target, o);
-            if off(&here) < off(&hands[h]) {
+            if nearer(hand_rank(&here), hand_rank(&hands[h])).is_lt() {
                 hands[h] = here;
             }
         }
