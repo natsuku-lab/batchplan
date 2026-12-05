@@ -5,12 +5,14 @@
 #[path = "../examples/common/mod.rs"]
 mod common;
 
+use std::f32::consts::FRAC_PI_2;
 use std::time::Duration;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionWeights, Contact, Device, IkFailure, IkOptions, IkProblem, Obstacle, PlanFailure,
-    PlanOptions, PlanProblem, Pose, Robot, RobotOptions, RrtOptions, StartMotion, World,
+    CollisionWeights, Contact, Device, Goal, IkFailure, IkOptions, IkProblem, Obstacle,
+    PlanFailure, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, RrtOptions, StartMotion,
+    World,
 };
 use glam::Vec3;
 
@@ -192,7 +194,11 @@ fn ik_tells_a_pose_out_of_reach_from_one_reached_only_in_collision() {
         let failures = batchplan::ik::failures(&d, &worlds, &result, &o).unwrap();
         let name = d.name();
         assert_eq!(failures[0], None, "{name}: solved");
-        assert_eq!(failures[1], Some(IkFailure::Unreachable), "{name}");
+        assert!(
+            matches!(failures[1], Some(IkFailure::Unreachable { .. })),
+            "{name}: {:?}",
+            failures[1]
+        );
         assert!(
             matches!(&failures[2], Some(IkFailure::Collides { contacts }) if hand_in(contacts, 0)),
             "{name}: {:?}",
@@ -216,5 +222,50 @@ fn ik_tells_a_pose_out_of_reach_from_one_reached_only_in_collision() {
             (0..problems.len()).all(|p| result.best(p).is_some() == failures[p].is_none()),
             "{name}: a failure for every unsolved problem, and none for the rest"
         );
+    }
+}
+
+/// A pose goal out of reach says which hand misses and by how far: the left Panda's pose 30 cm out
+/// past where its stretched arm puts the hand, the right's where it is.
+#[test]
+fn a_pose_out_of_reach_names_the_hand_that_misses_and_by_how_far() {
+    let robot = common::two_pandas().unwrap();
+    let start = robot.default_q().to_vec();
+    // The left arm straight out at its shoulder's height, the hand pointing on: 0.93 m from the
+    // shoulder, within 2 cm of the farthest the hand reaches (0.94 m). A pose 30 cm farther out
+    // is out of reach by 28 to 30 cm.
+    let mut stretched = start.clone();
+    let joints = [0.0, FRAC_PI_2, 0.0, -0.07, 0.0, 3.0]
+        .into_iter()
+        .enumerate();
+    for (k, value) in joints {
+        let name = format!("left_panda_joint{}", k + 1);
+        let j = robot.joint_names().iter().position(|n| *n == name).unwrap();
+        stretched[j] = value;
+    }
+    let shoulder = robot.link_pose(&stretched, "left_panda_link2").unwrap();
+    let reached = robot.ee_pose(&stretched, 0);
+    let out = (reached.position - shoulder.position).normalize();
+    let far = Pose::new(reached.position + 0.3 * out, reached.rotation);
+    let here = robot.ee_pose(&start, 1);
+    let problem = PlanProblem::new(0, start, Goal::Poses(vec![Some(far), Some(here)]));
+    for d in common::devices(&robot) {
+        let worlds = d.upload(&[World::default()]).unwrap();
+        let o = PlanOptions::default();
+        let result = batchplan::plan(&d, &worlds, std::slice::from_ref(&problem), &o).unwrap();
+        let name = d.name();
+        let Some(PlanFailure::GoalUnreachable { hands }) = &result.failures[0] else {
+            panic!("{name}: the left hand's pose is out of reach");
+        };
+        let named: Vec<(usize, Pose)> = hands.iter().map(|h| (h.hand, h.target)).collect();
+        assert_eq!(named, [(0, far), (1, here)], "{name}: each hand, in order");
+        let [left, right] = &hands[..] else {
+            unreachable!("two hands named");
+        };
+        assert!(
+            !left.converged && (0.27..0.3).contains(&left.position_error),
+            "{name}: the left hand 30 cm short: {left:?}"
+        );
+        assert!(right.converged, "{name}: the right hand there: {right:?}");
     }
 }

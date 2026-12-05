@@ -213,6 +213,7 @@ Guide: [planning.md](planning.md#inverse-kinematics).
 | `IkResult::best(problem)` | The successful seed with the most obstacle clearance. |
 | `IkResult::nearest(problem, q)` | The successful seed of `problem` nearest `q` (Euclidean in joint space), which keeps a small move on the same IK branch. |
 | `IkResult::solved()` | Every problem with a successful seed, with its best configuration. |
+| `HandResidual` | One hand where a pose is out of reach: its target, and how far from it the configuration that came nearest leaves it. Fields: `hand`, `target`, `position_error`, `rotation_error`, `converged`. |
 | `IkFailure` | Why a problem of an `IkResult` has no solution (`failures`). Variants: `Unreachable`, `Collides`. |
 | `ik::failures(device, worlds, result, o)` | Why each problem of `result`, solved by `solve_ik` with `o`, has no solution: `None` where it has one. |
 | `solve_ik(device, worlds, problems, o)` | Collision-free IK for each problem from `IkOptions::seeds` seeds at once, in one `IkResult`: every seed's configuration, its errors and its clearances. |
@@ -262,7 +263,6 @@ Guide: [planning.md](planning.md#planning-a-path).
 | `ToolPathOptions` | How `follow` tracks a path. Fields: `start_limit_tolerance`, `step`, `rotation_step`, `precision`, `rotation_precision`, `resolution`, `iterations`. |
 | `ToolPathOptions::check()` | An `Error::Input` naming the first option `follow` cannot run with, as the call itself returns it: for a host to refuse options when they are set. |
 | `ToolPathResult` | What `follow` did with each path. Fields: `problems`, `fraction`, `stopped`, `paths`, `contacts`. |
-| `HandResidual` | One tracked frame at the last IK iterate of an unreachable Cartesian step. Fields: `hand`, `target`, `position_error`, `rotation_error`, `converged`. |
 | `ToolPathStop` | Why a tool path's motion stops short. Variants: `Unreachable`, `Collision`, `Jump`. |
 | `follow(device, worlds, paths, o)` | Follows each path from its start as far as it goes (`ToolPathResult`), its steps checked for collision in its world. Guide: [moving the hand along a path](planning.md#moving-the-hand-along-a-path). |
 | `Sequence` | Motions to run one after another in one world, each path starting where the one before ends. Fields: `world`, `paths`, `blends`, `constraints`, `holding`. |

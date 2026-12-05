@@ -2522,8 +2522,8 @@ fn solve(
 }
 
 /// Why IK found nothing for the candidates `solved` (their IK, problem by candidate) has no
-/// solution for ([`ik::failures`]): a pose out of reach, or one reached only in collision, with
-/// what collides.
+/// solution for ([`ik::failures`]): a pose out of reach, with how near each hand came, or one
+/// reached only in collision, with what collides.
 fn classify(
     device: &Device,
     worlds: &Worlds,
@@ -2540,11 +2540,11 @@ fn classify(
                 c.stop = Some(ToolPathStop::Collision { at });
                 c.contacts = contacts;
             }
-            Some(_) => {
+            Some(IkFailure::Unreachable { hands }) => {
                 c.stop = Some(ToolPathStop::Unreachable {
                     at,
                     waypoint: None,
-                    hands: vec![],
+                    hands,
                 })
             }
         }

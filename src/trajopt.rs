@@ -22,7 +22,7 @@ use crate::device::{self, CollisionWeights, Contact, Device, Worlds};
 use crate::edges::{self, Deferred, EdgeQuery, Keep, Optimize, Search};
 use crate::error::{Result, ensure_input};
 use crate::held::{self, Held};
-use crate::ik::{self, IkFailure, IkOptions, IkProblem};
+use crate::ik::{self, HandResidual, IkFailure, IkOptions, IkProblem};
 use crate::rng::Rng;
 use crate::robot::{Fk, Robot};
 use crate::rrt::{self, Ahead, Connect, End, RrtOptions, RrtProblem, Sampling};
@@ -441,7 +441,13 @@ pub enum PlanFailure {
     /// No configuration IK finds reaches the goal's poses within its tolerances, keeping the
     /// problem's held joints and constraints: they lie beyond the arm's reach or its joint limits,
     /// or need more seeds or iterations than [`PlanOptions::goal_ik`] gives.
-    GoalUnreachable,
+    GoalUnreachable {
+        /// Each hand the goal's IK targets, at the seed of its last round nearest the poses, as
+        /// [`IkFailure::Unreachable`] gives them: the hands not `converged` are those out of
+        /// reach. Where every hand has converged, IK reached the poses (that round's seed nearest
+        /// them), but none of its solutions keeps the problem's constraints.
+        hands: Vec<HandResidual>,
+    },
     /// The search drew every sample it may ([`RrtOptions::max_iterations`]) without joining the
     /// start to the goal: the way is blocked, or too narrow for the samples given.
     NoPath,
@@ -726,13 +732,19 @@ fn resolve(
             break;
         }
         if seeds >= o.goal_ik.seeds * GOAL_SEED_LIMIT {
-            let failed = ik::failures(device, worlds, &solved, &ik_options)?;
+            let mut failed = ik::failures(device, worlds, &solved, &ik_options)?;
             for (k, pi) in still {
-                out.failures[pi] = Some(match &failed[k] {
-                    Some(IkFailure::Collides { contacts }) => PlanFailure::GoalCollides {
-                        contacts: contacts.clone(),
+                out.failures[pi] = Some(match failed[k].take() {
+                    Some(IkFailure::Collides { contacts }) => {
+                        PlanFailure::GoalCollides { contacts }
+                    }
+                    Some(IkFailure::Unreachable { hands }) => {
+                        PlanFailure::GoalUnreachable { hands }
+                    }
+                    // Solved, but no solution keeps the constraints.
+                    None => PlanFailure::GoalUnreachable {
+                        hands: ik::nearest_hands(robot, &solved, k, &ik_options),
                     },
-                    _ => PlanFailure::GoalUnreachable,
                 });
             }
             break;

@@ -8,6 +8,19 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** a pose out of reach says which hand misses and by how far.
+  `PlanFailure::GoalUnreachable` and `IkFailure::Unreachable` carry `hands`, a `HandResidual` for
+  each hand the IK targeted, at its seed nearest the poses; a task's candidate stopped at
+  `TaskStep::Reach` as `ToolPathStop::Unreachable` fills `hands` the same way (a handover's giver
+  and taker, both hands of a pick by two). They are measured by forward kinematics on the host,
+  from configurations IK returned, only for what failed. Match the variants as
+  `PlanFailure::GoalUnreachable { .. }` and `IkFailure::Unreachable { .. }`, or with `{ hands }`
+  to read them. `HandResidual` now lives in `ik` (`batchplan::ik::HandResidual`;
+  `batchplan::HandResidual` is unchanged). In Python, `PlanFailure.GoalUnreachable` and
+  `IkFailure.Unreachable` have the same `hands`.
+
 ## [0.17.0] - 2026-12-02
 
 ### Added

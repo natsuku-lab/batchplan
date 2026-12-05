@@ -9,6 +9,7 @@ use pyo3::types::{PyDict, PyList, PyTuple};
 use crate::device::{Device, Worlds};
 use crate::error::OrRaise;
 use crate::field::{self, Field, tuple_field, value_class};
+use crate::ik::HandResidual;
 use crate::solved::{Cached, Solved};
 use crate::world::Pose;
 
@@ -310,8 +311,11 @@ pub(crate) enum PlanFailure {
     GoalCollides { contacts: Py<PyAny> },
     /// No configuration IK finds reaches the goal's poses within its tolerances, keeping the
     /// problem's held joints and constraints: they lie beyond the arm's reach or its joint limits,
-    /// or need more seeds or iterations than `PlanOptions.goal_ik` gives.
-    GoalUnreachable(),
+    /// or need more seeds or iterations than `PlanOptions.goal_ik` gives. `hands` gives each hand
+    /// the goal's IK targets at its seed nearest the poses, as `IkFailure.Unreachable` does: the
+    /// hands not `converged` are those out of reach. Where every hand has converged, IK reached
+    /// the poses, but none of its solutions keeps the problem's constraints.
+    GoalUnreachable { hands: Py<PyTuple> },
     /// The search drew every sample it may (`RrtOptions.max_iterations`) without joining the
     /// start to the goal: the way is blocked, or too narrow for the samples given.
     NoPath(),
@@ -340,7 +344,12 @@ impl PlanFailure {
                     contacts.bind(py).repr()?
                 )
             }
-            Self::GoalUnreachable() => "PlanFailure.GoalUnreachable()".to_owned(),
+            Self::GoalUnreachable { hands } => {
+                format!(
+                    "PlanFailure.GoalUnreachable(hands={})",
+                    hands.bind(py).repr()?
+                )
+            }
             Self::NoPath() => "PlanFailure.NoPath()".to_owned(),
             Self::NoSpline() => "PlanFailure.NoSpline()".to_owned(),
             Self::OutOfTime() => "PlanFailure.OutOfTime()".to_owned(),
@@ -358,7 +367,9 @@ impl PlanFailure {
             batchplan::PlanFailure::GoalCollides { contacts } => Self::GoalCollides {
                 contacts: contacts.to_py(py)?.unbind(),
             },
-            batchplan::PlanFailure::GoalUnreachable => Self::GoalUnreachable(),
+            batchplan::PlanFailure::GoalUnreachable { hands } => Self::GoalUnreachable {
+                hands: HandResidual::tuple(py, hands)?,
+            },
             batchplan::PlanFailure::NoPath => Self::NoPath(),
             batchplan::PlanFailure::NoSpline => Self::NoSpline(),
             batchplan::PlanFailure::OutOfTime => Self::OutOfTime(),

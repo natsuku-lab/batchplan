@@ -294,13 +294,61 @@ impl IkResult {
     }
 }
 
+/// One hand where a pose is out of reach: its target, and how far from it the configuration that
+/// came nearest leaves it (the last IK iterate of a tool path's step, or the seed of IK nearest
+/// the targets).
+#[pyclass(module = "batchplan", frozen, get_all)]
+pub(crate) struct HandResidual {
+    /// Index in the robot's end effectors.
+    hand: usize,
+    /// The target of the frame measured: the hand's IK frame, or its tool offset where one is
+    /// given. On a tool path, interpolated between its waypoints.
+    target: crate::world::Pose,
+    /// Euclidean position error in meters over all axes.
+    position_error: f32,
+    /// Angular distance in radians over all axes.
+    rotation_error: f32,
+    /// Whether the constrained axes meet the IK's tolerances.
+    converged: bool,
+}
+
+#[pymethods]
+impl HandResidual {
+    fn __repr__(&self) -> String {
+        format!(
+            "HandResidual(hand={}, position_error={}, rotation_error={}, converged={})",
+            self.hand, self.position_error, self.rotation_error, self.converged
+        )
+    }
+}
+
+impl HandResidual {
+    /// `hands` as a tuple.
+    pub(crate) fn tuple(
+        py: Python<'_>,
+        hands: &[batchplan::HandResidual],
+    ) -> PyResult<Py<PyTuple>> {
+        let hands = hands.iter().map(|h| Self {
+            hand: h.hand,
+            target: crate::world::Pose(h.target),
+            position_error: h.position_error,
+            rotation_error: h.rotation_error,
+            converged: h.converged,
+        });
+        Ok(PyTuple::new(py, hands)?.unbind())
+    }
+}
+
 /// Why a problem of an `IkResult` has no solution.
 #[pyclass(module = "batchplan", frozen)]
 pub(crate) enum IkFailure {
     /// No seed reaches the targets within the tolerances, even without the push away from
     /// obstacles: they lie beyond the arm's reach or its joint limits, or need more seeds or
-    /// iterations than were given.
-    Unreachable(),
+    /// iterations than were given. `hands` gives each targeted hand, in hand order, at the seed
+    /// nearest the targets of the solve without the push: the one whose largest position error
+    /// over the hands plus `rotation_weight` times its largest rotation error is least. The hands
+    /// not `converged` are those out of reach.
+    Unreachable { hands: Py<PyTuple> },
     /// Seeds reach the targets, but only in collision: what the one with the most clearance
     /// collides with, nearest first. A link against what a hand holds (`"held by hand 1"`) may
     /// be of a hand that works on it: name that hand's links (`Robot.hand_links`) in the hold's
@@ -314,7 +362,9 @@ pub(crate) enum IkFailure {
 impl IkFailure {
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         Ok(match self {
-            Self::Unreachable() => "IkFailure.Unreachable()".to_owned(),
+            Self::Unreachable { hands } => {
+                format!("IkFailure.Unreachable(hands={})", hands.bind(py).repr()?)
+            }
             Self::Collides { contacts } => {
                 format!("IkFailure.Collides(contacts={})", contacts.bind(py).repr()?)
             }
@@ -361,7 +411,9 @@ pub(crate) fn failures<'py>(
     let mirrored = failures.into_iter().map(|f| {
         f.map(|f| {
             Ok(match f {
-                batchplan::IkFailure::Unreachable => IkFailure::Unreachable(),
+                batchplan::IkFailure::Unreachable { hands } => IkFailure::Unreachable {
+                    hands: HandResidual::tuple(py, &hands)?,
+                },
                 batchplan::IkFailure::Collides { contacts } => IkFailure::Collides {
                     contacts: contacts.to_py(py)?.unbind(),
                 },
@@ -379,6 +431,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<IkOptions>()?;
     m.add_class::<IkProblem>()?;
     m.add_class::<IkResult>()?;
+    m.add_class::<HandResidual>()?;
     m.add_class::<IkFailure>()?;
     m.add_class::<CollisionWeights>()?;
     m.add_function(wrap_pyfunction!(solve_ik, m)?)?;

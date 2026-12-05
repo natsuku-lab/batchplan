@@ -295,7 +295,14 @@ fn goal_ik_rounds_stop_once_the_time_budget_passes() {
     let result = batchplan::plan(&device, &worlds, std::slice::from_ref(&far), &at_once).unwrap();
     assert_eq!(result.failures[0], Some(PlanFailure::OutOfTime));
     let result = batchplan::plan(&device, &worlds, &[far], &PlanOptions::default()).unwrap();
-    assert_eq!(result.failures[0], Some(PlanFailure::GoalUnreachable));
+    assert!(
+        matches!(
+            result.failures[0],
+            Some(PlanFailure::GoalUnreachable { .. })
+        ),
+        "{:?}",
+        result.failures[0]
+    );
 }
 
 #[test]
@@ -319,7 +326,14 @@ fn pose_goals_out_of_reach_or_inside_an_obstacle_say_so() {
         "{:?}",
         result.failures
     );
-    assert_eq!(result.failures[1], Some(PlanFailure::GoalUnreachable));
+    assert!(
+        matches!(
+            result.failures[1],
+            Some(PlanFailure::GoalUnreachable { .. })
+        ),
+        "{:?}",
+        result.failures[1]
+    );
     assert!(
         matches!(&result.failures[2], Some(PlanFailure::GoalCollides { contacts }) if !contacts.is_empty()),
         "{:?}",
@@ -365,7 +379,13 @@ fn pose_goals_keep_held_joints_and_constraints() {
         ..PlanProblem::new(0, start, sideways)
     };
     let result = batchplan::plan(&device, &worlds, &[pinned], &PlanOptions::default()).unwrap();
-    assert_eq!(result.failures[0], Some(PlanFailure::GoalUnreachable));
+    // IK reaches the pose: what fails is the constraint, which every hand converged says.
+    assert!(
+        matches!(&result.failures[0], Some(PlanFailure::GoalUnreachable { hands })
+            if hands.len() == 1 && hands[0].converged),
+        "{:?}",
+        result.failures[0]
+    );
 }
 
 #[test]

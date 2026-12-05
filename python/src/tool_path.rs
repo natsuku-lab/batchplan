@@ -8,6 +8,7 @@ use pyo3::types::{PyDict, PyTuple};
 use crate::device::{Device, Worlds};
 use crate::error::OrRaise;
 use crate::field::{self, Field, tuple_field, value_class};
+use crate::ik::HandResidual;
 use crate::solved::Cached;
 
 value_class! {
@@ -212,31 +213,6 @@ value_class! {
 
 tuple_field!(batchplan::ToolPath);
 
-/// Errors of one tracked frame at the last IK iterate of an unreachable Cartesian step.
-#[pyclass(module = "batchplan", frozen, get_all)]
-pub(crate) struct HandResidual {
-    /// Index in the robot's end effectors.
-    hand: usize,
-    /// Interpolated target of the tracked frame, including its tool offset.
-    target: crate::world::Pose,
-    /// Euclidean position error in meters over all axes.
-    position_error: f32,
-    /// Angular distance in radians over all axes.
-    rotation_error: f32,
-    /// Whether the constrained axes meet the step's IK tolerances.
-    converged: bool,
-}
-
-#[pymethods]
-impl HandResidual {
-    fn __repr__(&self) -> String {
-        format!(
-            "HandResidual(hand={}, position_error={}, rotation_error={}, converged={})",
-            self.hand, self.position_error, self.rotation_error, self.converged
-        )
-    }
-}
-
 /// Why a tool path's motion stops short, and the pose it stops before (`at`).
 #[pyclass(module = "batchplan", frozen)]
 pub(crate) enum ToolPathStop {
@@ -296,20 +272,11 @@ impl Field for batchplan::ToolPathStop {
                 at,
                 waypoint,
                 hands,
-            } => {
-                let hands = hands.iter().map(|h| HandResidual {
-                    hand: h.hand,
-                    target: crate::world::Pose(h.target),
-                    position_error: h.position_error,
-                    rotation_error: h.rotation_error,
-                    converged: h.converged,
-                });
-                ToolPathStop::Unreachable {
-                    at: at.to_py(py)?.unbind(),
-                    waypoint: *waypoint,
-                    hands: PyTuple::new(py, hands)?.unbind(),
-                }
-            }
+            } => ToolPathStop::Unreachable {
+                at: at.to_py(py)?.unbind(),
+                waypoint: *waypoint,
+                hands: HandResidual::tuple(py, hands)?,
+            },
             batchplan::ToolPathStop::Collision { at } => ToolPathStop::Collision {
                 at: at.to_py(py)?.unbind(),
             },
@@ -432,7 +399,6 @@ pub(crate) fn follow(
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PoseTolerance>()?;
     m.add_class::<HandPath>()?;
-    m.add_class::<HandResidual>()?;
     m.add_class::<ToolPathOptions>()?;
     m.add_class::<ToolPath>()?;
     m.add_class::<ToolPathStop>()?;

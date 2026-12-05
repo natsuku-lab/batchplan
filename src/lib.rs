@@ -127,7 +127,7 @@ pub use gripper::{Gripper, GripperCalibration};
 pub use handover::{Handover, handover, handover_grasps, handover_poses};
 pub use held::{Grip, Held};
 #[cfg(feature = "plan")]
-pub use ik::{IkFailure, IkOptions, IkProblem, IkResult, solve_ik};
+pub use ik::{HandResidual, IkFailure, IkOptions, IkProblem, IkResult, solve_ik};
 #[cfg(feature = "plan")]
 pub use join::{JoinOptions, JoinResult, Sequence, join};
 #[cfg(feature = "plan")]
@@ -169,8 +169,7 @@ pub use task::{
 pub use timing::{HandSpeed, JointState, Near, PathTiming, Trajectory, time};
 #[cfg(feature = "plan")]
 pub use tool_path::{
-    HandPath, HandResidual, PoseTolerance, ToolPath, ToolPathOptions, ToolPathResult, ToolPathStop,
-    follow,
+    HandPath, PoseTolerance, ToolPath, ToolPathOptions, ToolPathResult, ToolPathStop, follow,
 };
 #[cfg(feature = "plan")]
 pub use trajopt::{Goal, PlanFailure, PlanOptions, PlanProblem, PlanResult, plan};

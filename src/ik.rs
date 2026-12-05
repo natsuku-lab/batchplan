@@ -7,11 +7,14 @@
 
 use std::borrow::Cow;
 
+use glam::Mat3;
+
+use crate::cpu;
 use crate::device::{self, CollisionWeights, Contact, Device, Worlds};
 use crate::error::{Result, ensure_input, input};
 use crate::held::{self, Held};
 use crate::rng::Rng;
-use crate::robot::Robot;
+use crate::robot::{Fk, Robot};
 use crate::types::{Pose, Solved};
 
 /// How [`solve_ik`] searches.
@@ -301,6 +304,61 @@ impl IkResult {
     }
 }
 
+/// One hand where a pose is out of reach: its target, and how far from it the configuration that
+/// came nearest leaves it. That configuration is the last IK iterate of a tool path's step
+/// ([`ToolPathStop::Unreachable`](crate::ToolPathStop)), or the seed of IK nearest the targets
+/// ([`IkFailure::Unreachable`], [`PlanFailure::GoalUnreachable`](crate::PlanFailure), and a task's
+/// candidate stopped at [`TaskStep::Reach`](crate::TaskStep)).
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct HandResidual {
+    /// Index in the robot's end effectors.
+    pub hand: usize,
+    /// The target of the frame measured: the hand's IK frame, or its tool offset where one is
+    /// given. On a tool path, interpolated between its waypoints.
+    pub target: Pose,
+    /// Full Euclidean position error in meters, including unconstrained axes.
+    pub position_error: f32,
+    /// Full angular distance in radians, including unconstrained axes.
+    pub rotation_error: f32,
+    /// Whether the constrained axes (every axis, but where a tool path's [`PoseTolerance`]
+    /// frees some) meet the IK's tolerances there.
+    ///
+    /// [`PoseTolerance`]: crate::PoseTolerance
+    pub converged: bool,
+}
+
+impl HandResidual {
+    /// Hand `hand`'s IK frame, moved by `offset` where one is given, where `fk` has it, against
+    /// `target`: converged within `o`'s tolerances on every axis.
+    pub(crate) fn measured(
+        robot: &Robot,
+        fk: &Fk,
+        hand: usize,
+        offset: Option<Pose>,
+        target: Pose,
+        o: &IkOptions,
+    ) -> Self {
+        let ee = robot.ee_links[hand];
+        let (mut position, mut rotation) = (fk.pos[ee], fk.rot[ee]);
+        if let Some(offset) = offset {
+            position += rotation * offset.position;
+            rotation *= Mat3::from_quat(offset.rotation);
+        }
+        let position_error = position.distance(target.position);
+        let rotation_error =
+            cpu::rot_log(Mat3::from_quat(target.rotation) * rotation.transpose()).1;
+        Self {
+            hand,
+            target,
+            position_error,
+            rotation_error,
+            converged: position_error < o.position_tolerance
+                && rotation_error < o.rotation_tolerance,
+        }
+    }
+}
+
 /// Why a problem of an [`IkResult`] has no solution ([`failures`]).
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -308,7 +366,18 @@ pub enum IkFailure {
     /// No seed reaches the targets within the tolerances, even without the push away from
     /// obstacles: they lie beyond the arm's reach or its joint limits, or need more seeds or
     /// iterations than were given.
-    Unreachable,
+    Unreachable {
+        /// Each hand the problem targets, in hand order (those [`Held::also`] places at their
+        /// grasps among them), at the nearest seed of the solve that found the targets out of
+        /// reach: [`failures`]' solve without the push, or the result's where `collision_step`
+        /// is 0. The nearest seed is the one whose largest position error over these hands plus
+        /// `rotation_weight` times its largest rotation error is least ([`IkResult`]'s errors
+        /// per seed, which the screening ranks seeds by), the first on a tie; forward kinematics
+        /// of its configuration, on the host, measures each hand at the frame its target names.
+        /// The hands not `converged` are those out of reach. Where one lies far out, another's
+        /// errors are those of the seed that brought the far one nearest.
+        hands: Vec<HandResidual>,
+    },
     /// Seeds reach the targets, but only in collision: what the one with the most clearance
     /// collides with ([`Device::contacts`]). A link against what a hand holds (`"held by hand
     /// 1"`) may be of a hand that works on it: name that hand's links ([`Robot::hand_links`]) in
@@ -357,8 +426,10 @@ pub fn failures(
             .collect();
         Some(solve_ik(device, worlds, &again, &unpushed)?)
     };
-    // Per failed problem, the reaching configuration whose contacts it reports, if any.
+    // Per failed problem, the reaching configuration whose contacts it reports, if any; else the
+    // solve that found it out of reach, and its place there.
     let mut colliding: Vec<(usize, u32, &[f32])> = vec![];
+    let mut out_of_reach: Vec<(usize, &IkResult, usize)> = vec![];
     for &p in &failed {
         let world = result.problems[p].world;
         if let Some(item) = reaching(result, p, o) {
@@ -368,9 +439,12 @@ pub fn failures(
                 .iter()
                 .position(|&u| u == p)
                 .expect("problems no seed reached were solved again");
-            if let Some(item) = reaching(again, k, &unpushed) {
-                colliding.push((p, world, again.solution(item)));
+            match reaching(again, k, &unpushed) {
+                Some(item) => colliding.push((p, world, again.solution(item))),
+                None => out_of_reach.push((p, again, k)),
             }
+        } else {
+            out_of_reach.push((p, result, p));
         }
     }
     // What each collides with, holding what its problem holds.
@@ -382,13 +456,41 @@ pub fn failures(
     let q: Vec<f32> = colliding.iter().flat_map(|&(_, _, q)| q).copied().collect();
     let contacts = device.contacts_holding(worlds, &item_world, &q, 0.0, &holds)?;
     let mut out: Vec<Option<IkFailure>> = vec![None; result.problems.len()];
-    for &p in &failed {
-        out[p] = Some(IkFailure::Unreachable);
-    }
     for (&(p, _, _), contacts) in colliding.iter().zip(contacts) {
         out[p] = Some(IkFailure::Collides { contacts });
     }
+    for (p, solved, k) in out_of_reach {
+        let hands = nearest_hands(device.robot(), solved, k, o);
+        out[p] = Some(IkFailure::Unreachable { hands });
+    }
     Ok(out)
+}
+
+/// Each hand problem `problem` of `result` targets, at its seed nearest the targets, as
+/// [`IkFailure::Unreachable`] says.
+pub(crate) fn nearest_hands(
+    robot: &Robot,
+    result: &IkResult,
+    problem: usize,
+    o: &IkOptions,
+) -> Vec<HandResidual> {
+    let error = |k: usize| {
+        let error = result.position_error[k] + o.rotation_weight * result.rotation_error[k];
+        if error < FAR { error } else { FAR }
+    };
+    let nearest = (problem * result.seeds..(problem + 1) * result.seeds)
+        .min_by(|&a, &b| error(a).total_cmp(&error(b)))
+        .expect("options that pass `check` give every problem a seed");
+    let fk = robot.fk(result.solution(nearest));
+    let p = &result.problems[problem];
+    let targeted = p.targets.iter().enumerate();
+    let targeted = targeted.filter_map(|(hand, target)| Some((hand, (*target)?)));
+    targeted
+        .map(|(hand, target)| {
+            let offset = p.tool_offsets.get(hand).copied().flatten();
+            HandResidual::measured(robot, &fk, hand, offset, target, o)
+        })
+        .collect()
 }
 
 /// The seed of `problem` with the most clearance among those within `o`'s tolerances,

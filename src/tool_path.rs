@@ -14,7 +14,7 @@ use crate::device::{Contact, Device, Worlds};
 use crate::edges::{self, Deferred, EdgeQuery, Search};
 use crate::error::{Result, ensure_input};
 use crate::held::{self, Held};
-use crate::ik::IkOptions;
+use crate::ik::{HandResidual, IkOptions};
 use crate::lanes::LANES;
 use crate::robot::{Fk, Robot};
 use crate::spline;
@@ -323,22 +323,6 @@ impl ToolPathResult {
     }
 }
 
-/// One tracked frame at the last IK iterate of an unreachable Cartesian step.
-#[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
-pub struct HandResidual {
-    /// Index in the robot's end effectors.
-    pub hand: usize,
-    /// Interpolated target of the tracked frame, including any tool offset.
-    pub target: Pose,
-    /// Full Euclidean position error in meters, including unconstrained axes.
-    pub position_error: f32,
-    /// Full angular distance in radians, including unconstrained axes.
-    pub rotation_error: f32,
-    /// Whether the constrained axes meet this step's IK tolerances at that iterate.
-    pub converged: bool,
-}
-
 /// Why a tool path's motion stops short.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -349,11 +333,14 @@ pub enum ToolPathStop {
     /// hand on it; or another hand that holds the object with it ([`ToolPath::holding`]) cannot
     /// reach its place there.
     Unreachable {
-        /// The target of the first hand outside its IK tolerances at the final attempt.
+        /// The target of the first hand outside its IK tolerances at the final attempt. For a
+        /// task's IK at the grasp or release, that pose of the task's hand.
         at: Pose,
         /// Zero-based input waypoint the step was moving toward. Absent for task IK outside a path.
         waypoint: Option<usize>,
-        /// Tracks in request order followed by any rigidly held partners. Empty for task IK.
+        /// Tracks in request order followed by any rigidly held partners. For a task's IK, each
+        /// hand it targets (a handover's giver and taker, both hands of a pick by two), as
+        /// [`IkFailure::Unreachable`](crate::IkFailure) gives them.
         hands: Vec<HandResidual>,
     },
     /// The hand's next step collides, or the start does: then the motion covers none of the path,
@@ -908,10 +895,11 @@ impl<'a, O: Others> Follow<'a, O> {
                 };
                 if !reached {
                     let fk = self.reach.last_fk();
-                    let mut hands = vec![exact_residual(
+                    let mut hands = vec![HandResidual::measured(
                         self.robot,
                         fk,
                         self.hand,
+                        None,
                         to.pose(),
                         &self.ik,
                     )];
@@ -1537,25 +1525,6 @@ impl Partners {
     }
 }
 
-fn exact_residual(
-    robot: &Robot,
-    fk: &Fk,
-    hand: usize,
-    target: Pose,
-    ik: &IkOptions,
-) -> HandResidual {
-    let desired = (target.position, Mat3::from_quat(target.rotation));
-    let (_, position_error, rotation_error) =
-        cpu::pose_error(fk, robot.ee_links[hand], &desired, 1.0);
-    HandResidual {
-        hand,
-        target,
-        position_error,
-        rotation_error,
-        converged: position_error < ik.position_tolerance && rotation_error < ik.rotation_tolerance,
-    }
-}
-
 fn partner_residuals(
     partners: &[Partner],
     robot: &Robot,
@@ -1570,7 +1539,14 @@ fn partner_residuals(
     let primary = robot.pose_of(fk, robot.ee_links[hand]);
     for partner in partners {
         let target = primary.mul_pose(partner.place);
-        hands.push(exact_residual(robot, fk, partner.hand, target, ik));
+        hands.push(HandResidual::measured(
+            robot,
+            fk,
+            partner.hand,
+            None,
+            target,
+            ik,
+        ));
     }
 }
 
