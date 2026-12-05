@@ -7,6 +7,7 @@ mod common;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::f32::consts::FRAC_PI_2;
 
 use batchplan::rng::Rng;
 use batchplan::{
@@ -223,6 +224,7 @@ fn many_paths_are_timed_in_one_call_as_each_alone() {
                     linear: 0.1,
                     angular: f32::INFINITY,
                     near,
+                    tool_offset: None,
                 };
                 match i % 3 {
                     0 => vec![],
@@ -938,15 +940,15 @@ fn scaled_limits_slow_every_motion() {
     }
 }
 
-/// How the hand moves along `trajectory`: the fastest it moves and turns, and how far, from
-/// central differences of its pose sampled 64 times per knot interval.
-fn hand_motion(robot: &Robot, trajectory: &Trajectory) -> ([f32; 2], [f32; 2]) {
+/// How the frame `tool` in the hand's moves along `trajectory`: the fastest it moves and turns,
+/// and how far, from central differences of its pose sampled 64 times per knot interval.
+fn hand_motion(robot: &Robot, trajectory: &Trajectory, tool: Pose) -> ([f32; 2], [f32; 2]) {
     let dt = trajectory.knot_interval / 64.0;
     let samples = trajectory.sample(1.0 / dt).unwrap();
     let poses: Vec<_> = samples
         .positions
         .chunks(robot.dof())
-        .map(|q| robot.ee_pose(q, 0))
+        .map(|q| robot.ee_pose(q, 0).mul_pose(tool))
         .collect();
     let (mut peaks, mut totals) = ([0.0f32; 2], [0.0f32; 2]);
     for w in poses.windows(3) {
@@ -965,6 +967,23 @@ fn hand_motion(robot: &Robot, trajectory: &Trajectory) -> ([f32; 2], [f32; 2]) {
     (peaks, totals)
 }
 
+/// The Panda's hand turning 1.6 rad about its own z axis, on its last joint alone, from the ready
+/// pose, in 16 spans as a planned path has them, and the tip of a tool 30 cm long it holds side
+/// on, in the hand's frame: the hand's frame stays where it is while the tip sweeps an arc.
+fn turning_in_place(robot: &Robot) -> (Vec<f32>, Pose) {
+    let start = robot.default_q();
+    let last = robot.dof() - 1;
+    let points = (0..19).map(|k| {
+        let mut q = start.to_vec();
+        q[last] += 1.6 * (k.clamp(2, 16) - 2) as f32 / 14.0;
+        q
+    });
+    let tip = Pose::new(Vec3::new(0.3, 0.0, 0.0), Quat::from_rotation_y(FRAC_PI_2));
+    (points.flatten().collect(), tip)
+}
+
+/// Caps on the hand's speed and turning hold and bind along planned paths; a cap at a tool's tip
+/// holds the tip, where the hand turns, under it.
 #[test]
 fn hand_speed_caps_hold_and_bind() {
     let robot = common::panda().unwrap();
@@ -973,7 +992,9 @@ fn hand_speed_caps_hold_and_bind() {
     for path in &paths {
         // Each cap alone, then both, at half how fast the joints' limits alone move the hand.
         let fastest = Trajectory::try_new(&robot, path, 1.0).unwrap();
-        let [linear, angular] = hand_motion(&robot, &fastest).0.map(|peak| peak / 2.0);
+        let [linear, angular] = hand_motion(&robot, &fastest, Pose::IDENTITY)
+            .0
+            .map(|peak| peak / 2.0);
         assert!(linear > 0.1 && angular > 0.1, "the hand barely moves");
         let caps = [
             [linear, f32::INFINITY],
@@ -986,10 +1007,11 @@ fn hand_speed_caps_hold_and_bind() {
                 linear: cap[0],
                 angular: cap[1],
                 near: None,
+                tool_offset: None,
             };
             let trajectory = Trajectory::with_hand_speed(&robot, path, &[speed]).unwrap();
             trajectory.check(&robot).unwrap();
-            let (peaks, totals) = hand_motion(&robot, &trajectory);
+            let (peaks, totals) = hand_motion(&robot, &trajectory, Pose::IDENTITY);
             // The least time the hand's travel and turn take at its caps.
             let at_caps = (totals[0] / cap[0]).max(totals[1] / cap[1]);
             ratios.push(trajectory.duration() / at_caps);
@@ -1016,6 +1038,7 @@ fn hand_speed_caps_hold_and_bind() {
         linear: f32::INFINITY,
         angular: f32::INFINITY,
         near: None,
+        tool_offset: None,
     };
     for path in &paths {
         assert_eq!(
@@ -1023,6 +1046,46 @@ fn hand_speed_caps_hold_and_bind() {
             Trajectory::try_new(&robot, path, 1.0).unwrap()
         );
     }
+    // A hand turning about its own frame holding a tool: capped at the tool's tip, the tip keeps
+    // under the cap; capped at the hand's frame, which stands still, the tip sweeps as fast as the
+    // wrist turns.
+    let (turn, tip) = turning_in_place(&robot);
+    let free = Trajectory::try_new(&robot, &turn, 1.0).unwrap();
+    let [moved, turned] = hand_motion(&robot, &free, Pose::IDENTITY).0;
+    assert!(
+        moved < 1e-3 && turned > 1.0,
+        "the hand moves at {moved} m/s and turns at {turned} rad/s"
+    );
+    let capped = |tool_offset: Option<Pose>| HandSpeed {
+        hand: 0,
+        linear: 0.1,
+        angular: f32::INFINITY,
+        near: None,
+        tool_offset,
+    };
+    let tip_speed = |tool_offset: Option<Pose>| {
+        let speed = capped(tool_offset);
+        let trajectory = Trajectory::with_hand_speed(&robot, &turn, &[speed]).unwrap();
+        trajectory.check(&robot).unwrap();
+        hand_motion(&robot, &trajectory, tip).0[0]
+    };
+    let (at_tip, at_hand) = (tip_speed(Some(tip)), tip_speed(None));
+    assert!(
+        at_tip <= 0.1 * (1.0 + 1e-3) && at_tip > 0.09,
+        "capped at the tip, the tip moves at {at_tip} m/s"
+    );
+    assert!(
+        at_hand > 0.4,
+        "capped at the hand, the tip moves at {at_hand} m/s"
+    );
+    let stretched = Pose {
+        rotation: tip.rotation * 2.0,
+        ..tip
+    };
+    assert!(matches!(
+        Trajectory::with_hand_speed(&robot, &turn, &[capped(Some(stretched))]),
+        Err(Error::Input(_))
+    ));
     let bad = [(1, 0.2, 0.5), (0, 0.0, 0.5), (0, 0.2, f32::NAN)];
     for (hand, linear, angular) in bad {
         let speed = HandSpeed {
@@ -1030,6 +1093,7 @@ fn hand_speed_caps_hold_and_bind() {
             linear,
             angular,
             near: None,
+            tool_offset: None,
         };
         assert!(matches!(
             Trajectory::with_hand_speed(&robot, &paths[0], &[speed]),
@@ -1038,17 +1102,14 @@ fn hand_speed_caps_hold_and_bind() {
     }
 }
 
-/// How fast hand `hand` moves along `trajectory`, 256 times per knot interval, and whether it is
-/// within `near` there, so the ball's very edge is measured. A sample's speed is read from its
-/// joint velocities: the hand's positions 5 ms of that motion either side of the sample, far
-/// enough apart for single precision.
-fn hand_speeds(
-    robot: &Robot,
-    trajectory: &Trajectory,
-    hand: usize,
-    near: &Near,
-) -> Vec<(bool, f32)> {
+/// How fast the frame `speed` caps moves along `trajectory` (its hand's, or its `tool_offset` in
+/// it), 256 times per knot interval, and whether it is within the cap's `near` there, so the
+/// ball's very edge is measured. A sample's speed is read from its joint velocities: the frame's
+/// positions 5 ms of that motion either side of the sample, far enough apart for single precision.
+fn hand_speeds(robot: &Robot, trajectory: &Trajectory, speed: &HandSpeed) -> Vec<(bool, f32)> {
     let n = robot.dof();
+    let near = speed.near.expect("a cap near a point");
+    let tool = speed.tool_offset.unwrap_or(Pose::IDENTITY);
     let samples = trajectory.sample(256.0 / trajectory.knot_interval).unwrap();
     let states = samples
         .positions
@@ -1058,7 +1119,7 @@ fn hand_speeds(
     let each = states.map(|(q, dq)| {
         let moved = |by: f32| -> Vec3 {
             let q: Vec<f32> = q.iter().zip(dq).map(|(q, dq)| q + by * dq).collect();
-            robot.ee_pose(&q, hand).position
+            robot.ee_pose(&q, speed.hand).mul_pose(tool).position
         };
         let inside = moved(0.0).distance(near.point) <= near.radius;
         (inside, moved(h).distance(moved(-h)) / (2.0 * h))
@@ -1087,6 +1148,7 @@ fn a_ball_the_hand_only_clips_slows_it_there_alone() {
             linear: cap,
             angular: f32::INFINITY,
             near: None,
+            tool_offset: None,
         };
         let throughout = Trajectory::with_hand_speed(&robot, path, &[whole]).unwrap();
         let dt = free.knot_interval / 64.0;
@@ -1114,7 +1176,7 @@ fn a_ball_the_hand_only_clips_slows_it_there_alone() {
                 };
                 let zoned = Trajectory::with_hand_speed(&robot, path, &[speed]).unwrap();
                 zoned.check(&robot).unwrap();
-                let speeds = hand_speeds(&robot, &zoned, 0, &near);
+                let speeds = hand_speeds(&robot, &zoned, &speed);
                 if !speeds.iter().any(|(inside, _)| *inside) {
                     continue;
                 }
@@ -1175,9 +1237,10 @@ fn a_hand_speed_near_a_point_follows_its_own_hand() {
         linear: 0.03,
         angular: f32::INFINITY,
         near: Some(near),
+        tool_offset: None,
     };
     let trajectory = Trajectory::with_hand_speed(&robot, path, &[speed]).unwrap();
-    let speeds = hand_speeds(&robot, &trajectory, 1, &near);
+    let speeds = hand_speeds(&robot, &trajectory, &speed);
     let (within, outside) = (peak(&speeds, true), peak(&speeds, false));
     assert!(
         within <= speed.linear * (1.0 + 1e-3) && within > 0.9 * speed.linear,
@@ -1189,7 +1252,8 @@ fn a_hand_speed_near_a_point_follows_its_own_hand() {
 
 /// A cap that holds near a point slows the hand there and nowhere else: a planned motion arrives
 /// at its goal under the cap, runs as fast as the joints allow before that, and takes little more
-/// than the capped stretch adds.
+/// than the capped stretch adds. At a tool's tip, it holds where the tip is near the point, though
+/// the hand is not.
 #[test]
 fn a_hand_speed_near_a_point_holds_there_alone() {
     let robot = common::panda().unwrap();
@@ -1205,6 +1269,7 @@ fn a_hand_speed_near_a_point_holds_there_alone() {
             linear: cap,
             angular: f32::INFINITY,
             near,
+            tool_offset: None,
         };
         let free = Trajectory::try_new(&robot, path, 1.0).unwrap();
         let whole = Trajectory::with_hand_speed(&robot, path, &[speed(None)]).unwrap();
@@ -1215,7 +1280,7 @@ fn a_hand_speed_near_a_point_holds_there_alone() {
             };
             let zoned = Trajectory::with_hand_speed(&robot, path, &[speed(Some(near))]).unwrap();
             zoned.check(&robot).unwrap();
-            let speeds = hand_speeds(&robot, &zoned, 0, &near);
+            let speeds = hand_speeds(&robot, &zoned, &speed(Some(near)));
             let (within, outside) = (peak(&speeds, true), peak(&speeds, false));
             assert!(
                 within <= cap * (1.0 + 1e-3),
@@ -1248,6 +1313,47 @@ fn a_hand_speed_near_a_point_holds_there_alone() {
         zoned_paths.iter().all(|&paths| paths >= 4),
         "{zoned_paths:?} paths reach speed outside the ball at their goal and at their start"
     );
+
+    // A ball the tip of a tool enters while the hand, turning about its own frame, stays outside
+    // it: capped at the tip, the turn slows in the ball and nowhere else; capped at the hand,
+    // nothing slows.
+    let (turn, tip) = turning_in_place(&robot);
+    let near = Near {
+        point: robot
+            .ee_pose(&turn[turn.len() - n..], 0)
+            .mul_pose(tip)
+            .position,
+        radius: 0.1,
+    };
+    let at = |tool_offset: Option<Pose>| HandSpeed {
+        hand: 0,
+        linear: cap,
+        angular: f32::INFINITY,
+        near: Some(near),
+        tool_offset,
+    };
+    let free = Trajectory::try_new(&robot, &turn, 1.0).unwrap();
+    let hand = hand_speeds(&robot, &free, &at(None));
+    assert!(
+        hand.iter().all(|(inside, _)| !inside),
+        "the hand enters the ball"
+    );
+    let at_hand = Trajectory::with_hand_speed(&robot, &turn, &[at(None)]).unwrap();
+    assert_eq!(at_hand, free);
+    let zoned = Trajectory::with_hand_speed(&robot, &turn, &[at(Some(tip))]).unwrap();
+    zoned.check(&robot).unwrap();
+    let speeds = hand_speeds(&robot, &zoned, &at(Some(tip)));
+    let (within, outside) = (peak(&speeds, true), peak(&speeds, false));
+    assert!(
+        within <= cap * (1.0 + 1e-3) && within > 0.9 * cap,
+        "the tip moves at {within} m/s in the ball under a cap of {cap}"
+    );
+    assert!(
+        outside > 4.0 * cap && zoned.duration() > free.duration(),
+        "the tip moves at {outside} m/s on the way, in {} s against {} s free",
+        zoned.duration(),
+        free.duration()
+    );
 }
 
 /// Several caps hold together: one at each end of a motion slows both ends, the tighter of two
@@ -1270,12 +1376,12 @@ fn hand_speeds_hold_together_each_where_it_is() {
             point,
             radius: 0.08,
         }),
+        tool_offset: None,
     };
     let both = [zone(ends[0], 0.04), zone(ends[1], 0.08)];
     let trajectory = Trajectory::with_hand_speed(&robot, path, &both).unwrap();
     for speed in both {
-        let near = speed.near.unwrap();
-        let speeds = hand_speeds(&robot, &trajectory, 0, &near);
+        let speeds = hand_speeds(&robot, &trajectory, &speed);
         let within = speeds.iter().filter(|(i, _)| *i).map(|(_, v)| *v);
         let within = within.fold(0.0, f32::max);
         assert!(
@@ -1300,17 +1406,18 @@ fn hand_speeds_hold_together_each_where_it_is() {
     let turning = HandSpeed {
         hand: 0,
         linear: f32::INFINITY,
-        angular: hand_motion(&robot, &alone(tight)).0[1] / 2.0,
+        angular: hand_motion(&robot, &alone(tight), Pose::IDENTITY).0[1] / 2.0,
         near: None,
+        tool_offset: None,
     };
     let mixed = Trajectory::with_hand_speed(&robot, path, &[tight, turning]).unwrap();
-    let turned = hand_motion(&robot, &mixed).0[1];
+    let turned = hand_motion(&robot, &mixed, Pose::IDENTITY).0[1];
     assert!(
         turned <= turning.angular * (1.0 + 1e-3) && turned > 0.9 * turning.angular,
         "the hand turns at {turned} rad/s under a cap of {}",
         turning.angular
     );
-    let speeds = hand_speeds(&robot, &mixed, 0, &tight.near.unwrap());
+    let speeds = hand_speeds(&robot, &mixed, &tight);
     let within = speeds.iter().filter(|(i, _)| *i).map(|(_, v)| *v);
     let within = within.fold(0.0, f32::max);
     assert!(

@@ -1994,6 +1994,7 @@ fn line(robot: &Robot, device: &Device) -> (Trajectory, Vec3, Vec3) {
         linear: 0.1,
         angular: f32::INFINITY,
         near: None,
+        tool_offset: None,
     };
     let trajectory = Trajectory::with_hand_speed(robot, &result.paths[0], &[speed]).unwrap();
     (trajectory, from.position, to.position)

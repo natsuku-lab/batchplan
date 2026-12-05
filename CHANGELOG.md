@@ -35,6 +35,12 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   left out, not drawn back. A `ShapeGraspOptions` literal needs the new field (`tilt: 0.0`);
   literals with `..ShapeGraspOptions::default()` are unaffected. In Python,
   `ShapeGraspOptions(tilt=0.5)`.
+- **Breaking:** a hand speed cap can measure a frame fixed in the hand, as a held tool's tip:
+  `HandSpeed::tool_offset` (in the hand's IK frame, as `Held::offset_in_hand` gives it) is the
+  frame whose speed `linear` caps and whose distance to `near` decides where the cap holds; a hand
+  that turns moves a tip faster than itself. `None` measures the hand's IK frame, as before, to
+  the bit. A `HandSpeed` literal needs the new field (`tool_offset: None`). In Python,
+  `HandSpeed(hand, 0.1, tool_offset=tip)`.
 
 ### Changed
 
