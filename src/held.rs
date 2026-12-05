@@ -368,12 +368,12 @@ impl Held {
             self.hand,
             robot.hands()
         );
-        let link = held_link(self.hand);
         ensure_input!(
-            robot.links.iter().all(|l| l.name != link),
-            "{what}: hand {} holds an object, and the robot already has '{link}': pass the device \
+            !holds(robot, self.hand),
+            "{what}: hand {} holds an object, and the robot already has '{}': pass the device \
              that does not hold it",
-            self.hand
+            self.hand,
+            held_link(self.hand)
         );
         for (k, grip) in self.also.iter().enumerate() {
             ensure_input!(
@@ -509,6 +509,12 @@ fn in_frame(inertial: &Inertial, pose: Pose) -> Inertial {
 /// The name of the link an object held by `hand` is attached as.
 pub(crate) fn held_link(hand: usize) -> String {
     format!("held by hand {hand}")
+}
+
+/// Whether hand `hand` of `robot` holds an object: one a device holds ([`Device::holding`]).
+pub(crate) fn holds(robot: &Robot, hand: usize) -> bool {
+    let link = held_link(hand);
+    robot.links.iter().any(|l| l.name == link)
 }
 
 /// Runs `run` on each group of items that hold alike (`holds`: per item, what it holds), with the
@@ -742,6 +748,13 @@ impl Fitted {
 pub(crate) fn holding(device: &Device, helds: &[Held]) -> Result<Device> {
     let mut robot = Cow::Borrowed(device.robot());
     for (k, held) in helds.iter().enumerate() {
+        ensure_input!(
+            held.also.is_empty(),
+            "held object {k}: hands {} and {} hold it together, and a device holds what one hand \
+             holds alone: give it as a problem's `holding`",
+            held.hand,
+            held.also.first().map_or(held.hand, |grip| grip.hand)
+        );
         held.check_on(&robot, &format!("held object {k}"))?;
         let holds = Fitted::new(device, &robot, &[held])?.hold(&robot, 0, held)?;
         robot = Cow::Owned(holds);

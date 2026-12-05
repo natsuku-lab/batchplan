@@ -299,9 +299,11 @@ impl Device {
     /// are links of the robot, checked against each other as any two are: for two that must meet,
     /// one names the other's link ([`Held::link_name`]) in its `touch_links`, the other held by
     /// this device or before it in `helds`. On the same hardware, as [`Device::with_robot`] makes
-    /// it, so worlds uploaded to this device serve it as [`Device::upload`] says. An
-    /// `Error::Input` names a hand that holds an object already, on this device or earlier in
-    /// `helds`, and a hold the robot cannot take, as a problem's would.
+    /// it, so worlds uploaded to this device serve it as [`Device::upload`] says. Tasks refuse a
+    /// hand it holds with. An `Error::Input` names a hand that holds an object already, on this
+    /// device or earlier in `helds`, the hands of a hold by more than one ([`Held::also`]), which
+    /// goes as a problem's `holding`, whose pins keep the hands on it, and a hold the robot cannot
+    /// take, as a problem's would.
     pub fn holding(&self, helds: &[Held]) -> Result<Self> {
         held::holding(self, helds)
     }

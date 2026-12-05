@@ -1824,7 +1824,8 @@ fn a_hand_sets_its_object_on_what_the_other_holds() {
 /// meets on the joints' straight way, the plan keeps both clear of it, sampled at 1 kHz. Held
 /// objects are checked against each other: the cube against the bar is a start in collision
 /// until the cube's `touch_links` names the bar's link. A hand that holds an object already is an
-/// input error naming it.
+/// input error naming it, as are a hold by both hands given to the device and a handover to the
+/// hand it holds with.
 #[test]
 fn a_device_holds_one_hands_object_and_a_problem_the_others() {
     let robot = common::two_pandas().unwrap();
@@ -1907,6 +1908,24 @@ fn a_device_holds_one_hands_object_and_a_problem_the_others() {
             ) && planned.best(1).is_some(),
             "{name}: {:?}",
             planned.failures
+        );
+
+        let together = Held {
+            also: vec![Grip {
+                hand: 1,
+                grasp: cube.grasp,
+            }],
+            ..bar.clone()
+        };
+        input(
+            device.holding(&[together]),
+            "hands 0 and 1 hold it together",
+        );
+        let to_the_bar = Handover::new(&robot, 0, start.clone(), cube.clone(), 0);
+        let o = TaskOptions::default();
+        input(
+            batchplan::handover(&holder, &worlds, &[to_the_bar], &o),
+            "task 0: hand 0 holds an object on this device",
         );
     }
     let device = Device::cpu(&robot).unwrap();

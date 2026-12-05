@@ -168,9 +168,10 @@ impl Device {
     /// carried. For objects held in different hands at once: a problem's `holding` on the device
     /// it gives holds its object on top. Held objects are checked against each other as any two
     /// links are: for two that must meet, one names the other's link (`Held.link_name()`) in its
-    /// `touch_links`. On the same hardware, so worlds uploaded to this device serve it. Raises
-    /// `InputError` naming a hand that holds an object already, here or earlier in `helds`, and a
-    /// hold the robot cannot take.
+    /// `touch_links`. On the same hardware, so worlds uploaded to this device serve it. Tasks
+    /// refuse a hand it holds with. Raises `InputError` naming a hand that holds an object
+    /// already, here or earlier in `helds`, the hands of a hold by more than one (`Held.also`),
+    /// which goes as a problem's `holding`, and a hold the robot cannot take.
     fn holding(&self, py: Python<'_>, helds: &Bound<'_, PyAny>) -> PyResult<Self> {
         let helds = Vec::<batchplan::Held>::from_py(helds)?;
         let device = py.detach(|| self.device.holding(&helds)).or_raise()?;
