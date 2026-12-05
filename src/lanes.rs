@@ -441,7 +441,9 @@ impl Lanes {
     /// configurations in an empty world and among a table's boxes, on an M3 Max and a Ryzen AI
     /// Max+ 395: the count holds each robot's time against the Panda's within 2.4 times, where
     /// the spheres alone are off by up to 12 (two arms' 1,050 spheres take 125 to 211 times the
-    /// Panda's 61, for their 349,335 pairs).
+    /// Panda's 61, for their 349,335 pairs). A world's obstacles add work it leaves out: among 24
+    /// boxes more the Panda's time grows 2.6 to 3 times and two arms' or a bare robot's not at
+    /// all, so there it is off by up to 4.2.
     pub(crate) fn clearance_work(&self) -> usize {
         self.work
     }
