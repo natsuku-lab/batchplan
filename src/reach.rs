@@ -120,11 +120,15 @@ impl HandReach {
         let axis = turn * self.axis;
         let nearest = to.dot(axis).hypot(to.cross(axis).length() - self.radius);
         // A rotation through angle a moves a point by at most a times its distance from
-        // the rotation centre, and never more than twice that distance.
+        // the rotation centre, and never more than twice that distance. IK measures its
+        // position error in f32, short by up to a few f32 epsilons of the error, which is the
+        // tolerance where it counts: far past `roundoff` once the tolerance is hundreds of
+        // metres. Eight cover the CPU's `length` (under two) and what WGSL allows the kernels'
+        // (under six).
+        let short = 1.0 + 8.0 * f64::from(f32::EPSILON);
+        let position = f64::from(options.position_tolerance) * short;
         let rotation = f64::from(options.rotation_tolerance).min(2.0);
-        let slack = f64::from(options.position_tolerance)
-            + rotation * (self.center.length() + self.radius)
-            + self.roundoff;
+        let slack = position + rotation * (self.center.length() + self.radius) + self.roundoff;
         nearest > self.arm + slack
     }
 }

@@ -160,6 +160,9 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   the reverse (a few that went through now stop, near a singularity, at a joint's limit or with
   joints held), and fewer that went through now meet a collision than collided and now go
   through. A path with no tolerance moves exactly as before.
+- `HandReach::excludes` no longer rules out a target IK solves at a position tolerance of hundreds
+  of metres or more, where IK's error in `f32` rounds short of the tolerance by more than the
+  bound allowed.
 
 ## [0.17.0] - 2026-12-02
 

@@ -3199,6 +3199,58 @@ fn an_outer_reach_bound_keeps_fk_poses_and_accounts_for_ik_tolerance() {
             .hand_reach(0)
             .is_none()
     );
+
+    // IK measures its position error in f32, which can round a long error short by a few f32
+    // epsilons of it, as at a tolerance of 2^20 m (orientation alone, in effect). The hand turns
+    // in place about z, so every seed's error is where the device measures this target, and each
+    // target is turned a radian from where the seeds start (the first at the default): the bound
+    // keeps every target IK takes and rules out only targets it does not, on every device.
+    let spun = r#"<robot name="spun">
+      <link name="base"/><link name="one"/><link name="tcp"/>
+      <joint name="a" type="revolute"><parent link="base"/><child link="one"/><axis xyz="0 0 1"/>
+        <limit lower="-3" upper="3" effort="1" velocity="1"/></joint>
+      <joint name="b" type="revolute"><parent link="one"/><child link="tcp"/><origin xyz="0 0 1"/>
+        <axis xyz="0 0 1"/><limit lower="-3" upper="3" effort="1" velocity="1"/></joint>
+    </robot>"#;
+    let path = dir.join("spun.urdf");
+    std::fs::write(&path, spun).unwrap();
+    let robot = Robot::load(&path, &options).unwrap();
+    let wide = IkOptions {
+        position_tolerance: 1_048_576.0,
+        rotation_tolerance: 1e-3,
+        ..Default::default()
+    };
+    let hand = Vec3::Z;
+    // Its error comes to 1,048,575.94 in f32, but 1,048,576.015 exactly.
+    let short = Vec3::new(741_456.2, 735_000.7, 97_614.375);
+    let exact = (short.as_dvec3() - hand.as_dvec3()).length();
+    assert!(exact > f64::from(wide.position_tolerance) + 0.01);
+    assert!((short - hand).length() < wide.position_tolerance);
+    let mut targets = vec![short];
+    for _ in 0..128 {
+        let way = Vec3::new(rng.normal(), rng.normal(), rng.normal()).normalize();
+        let past = rng.range(-12.0, 12.0) * f32::EPSILON;
+        targets.push(hand + way * wide.position_tolerance * (1.0 + past));
+    }
+    let problems: Vec<IkProblem> = (targets.iter())
+        .map(|&at| IkProblem::new(0, Pose::new(at, Quat::from_rotation_z(1.0))))
+        .collect();
+    let bound = robot.hand_reach(0).expect("two revolute joints");
+    let ruled_out = |p: &IkProblem| bound.excludes(p.targets[0].expect("a target"), &wide);
+    assert!(problems.iter().any(ruled_out), "the bound screens some");
+    for d in common::devices(&robot) {
+        let worlds = d.upload(&[World::default()]).unwrap();
+        let ik = batchplan::solve_ik(&d, &worlds, &problems, &wide).unwrap();
+        for (p, target) in targets.iter().enumerate() {
+            let measured = ik.position_error[p * wide.seeds];
+            assert_eq!(
+                ik.best(p).is_some(),
+                measured < wide.position_tolerance,
+                "{}: {target} measured {measured} off",
+                d.name()
+            );
+        }
+    }
 }
 
 /// The Panda with `frames` added and `ee_link` its hand's frame unless `hand` names another.
