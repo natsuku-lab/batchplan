@@ -136,6 +136,7 @@ fn main() -> Result<()> {
         linear: 0.15,
         angular: 1.0,
         near: None,
+        tool_offset: None,
     };
     let mut drawings = vec![];
     for (k, path) in result.paths.iter().enumerate() {

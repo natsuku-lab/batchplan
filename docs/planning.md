@@ -213,6 +213,7 @@ fn main() -> Result<(), Error> {
             linear: 0.05,
             angular: f32::INFINITY,
             near: None,
+            tool_offset: None,
         };
         let descent = Trajectory::with_hand_speed(&robot, &result.paths[0], &[speed])?;
         println!("lowered in {:.2} s", descent.duration());
@@ -561,6 +562,7 @@ let arriving = HandSpeed {
     linear: 0.05,
     angular: f32::INFINITY,
     near: Some(Near { point: grasp, radius: 0.06 }),
+    tool_offset: None,
 };
 for path in &joined.paths[0] {
     let trajectory = Trajectory::with_hand_speed(robot, path, &[arriving])?;
@@ -588,6 +590,8 @@ for path in &joined.paths[0] {
 Either is slowed by `speed_scale` (1.0 is as fast as the limits allow). Limits come from `RobotOptions::joint_limits` for joints it names, then from the robot description when it has them (URDF 1.2 `acceleration` and `jerk`), otherwise from `RobotOptions` (5 rad/s² and 50 rad/s³ by default). `Trajectory::with_hand_speed(&robot, path, &[HandSpeed])` keeps hands under caps too: `linear` on a hand's speed (m/s) and `angular` on how fast it turns (rad/s), where `f32::INFINITY` leaves one uncapped. Both timings keep them, and `check` checks the joints' limits only.
 
 A cap holds along the whole path, or, with `near: Some(Near { point, radius })`, only while the hand's frame is within `radius` of `point` (in the robot's frame): the motion slows as the hand enters that ball and runs as fast as the joints allow outside it. A ball as wide as the move to a grasp is long, around the grasp, covers that move and the first of the move away. Several caps hold together, each where it is, so one stretch from a grasp to a place can be slow at both ends.
+
+A cap measures the hand's IK frame unless it names another: `tool_offset: Some(offset)`, a frame fixed in the hand's (what a `ToolPath`'s `tool_offset` or `Held::offset_in_hand` gives), is the frame whose speed `linear` caps and whose distance to `near` decides where the cap holds. A held tool's tip moves faster than the hand wherever the hand turns: a hand turning about its own axis stands still while a tip 30 cm out moves 0.3 m/s for each radian per second, which a cap at the hand's frame leaves uncapped. How fast it turns is the hand's, whatever the offset. Drake's TOPP-RA takes the frame to limit the same way (`Toppra::AddFrameTranslationalSpeedLimit(constraint_frame, upper_limit)`).
 
 - **For control loops**: `trajectory.at(t, &mut state)` writes position, velocity and acceleration without allocating.
 - **For datasets**: `trajectory.sample(hz)` returns fixed-rate samples.

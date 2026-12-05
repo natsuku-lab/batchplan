@@ -266,6 +266,7 @@ fn a_hand_speed_cap_moves_the_hand_at_that_speed() {
         linear: 0.05,
         angular: f32::INFINITY,
         near: None,
+        tool_offset: None,
     };
     let trajectory = Trajectory::with_hand_speed(&robot, &result.paths[0], &[speed]).unwrap();
     // 2 s at the cap, and a little more to start and stop.

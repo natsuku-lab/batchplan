@@ -389,8 +389,8 @@ Guide: [planning.md](planning.md#executable-trajectories).
 | `PathTiming` | What one path of `time` keeps beside the robot's limits. Fields: `hand_speeds`, `holding`. |
 | `JointState` | Joint position, velocity and acceleration at one instant. Fields: `position`, `velocity`, `acceleration`. |
 | `JointState::new(dof)` | Zeros for `dof` joints, to fill with `Trajectory::at`. |
-| `HandSpeed` | Caps on how fast a hand moves, on top of the joints' limits, for `Trajectory::with_hand_speed`. Fields: `hand`, `linear`, `angular`, `near`. |
-| `Near` | The part of a path a `HandSpeed` holds on: where the hand's frame is within `radius` of `point`. Fields: `point`, `radius`. |
+| `HandSpeed` | Caps on how fast a hand moves, on top of the joints' limits, for `Trajectory::with_hand_speed`. Fields: `hand`, `linear`, `angular`, `near`, `tool_offset`. |
+| `Near` | The part of a path a `HandSpeed` holds on: where its capped frame (`HandSpeed::tool_offset`) is within `radius` of `point`. Fields: `point`, `radius`. |
 | `Trajectory` | A rest-to-rest joint trajectory: a path whose first three and last three control points are equal, and the time map that runs along it. Fields: `dof`, `control_points`, `knot_interval`, `time_points`. |
 | `Trajectory::try_new(robot, control_points, speed_scale)` | Times a planned path (`[points, dof]` control points, at least 7) as fast as the robot's velocity, acceleration and jerk limits allow, then slows it by `speed_scale` in (0, 1]. |
 | `Trajectory::with_hand_speed(robot, control_points, speeds)` | Times a planned path as fast as `Trajectory::try_new` does while each of `speeds` keeps its hand under its caps too: along the whole path, as a tool moved along one (`follow`) may need, or only near a point (`HandSpeed::near`), as a motion joined into the move to a grasp needs to arrive slowly. |

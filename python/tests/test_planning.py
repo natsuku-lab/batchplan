@@ -520,6 +520,12 @@ def test_trajectories_start_moving_stop_and_cap_the_hand(ur5e_robot):
     turning = bp.HandSpeed(0, angular=0.2)
     capped = bp.Trajectory.with_hand_speed(ur5e_robot, turn, turning)
     assert capped.duration > 2 * uncapped.duration, "0.2 rad/s slows two radians of the wrist"
+    # A cap at a tool's tip, 30 cm out from the axis the wrist turns about, where the hand's
+    # frame stands nearly still.
+    at_hand = bp.Trajectory.with_hand_speed(ur5e_robot, turn, bp.HandSpeed(0, 0.1))
+    tip = bp.HandSpeed(0, 0.1, tool_offset=bp.Pose((0.3, 0.0, 0.0)))
+    at_tip = bp.Trajectory.with_hand_speed(ur5e_robot, turn, tip)
+    assert at_tip.duration > 2 * at_hand.duration, "the tip sweeps faster than the hand moves"
 
     slowed = bp.Robot.load(
         ASSETS / "ur5e/ur_description/urdf/ur5e.urdf", bp.RobotOptions(velocity_scale=0.1)

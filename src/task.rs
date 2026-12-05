@@ -2855,6 +2855,7 @@ pub(crate) fn choose(
                 point: robot.ee_pose(q, hand).position,
                 radius,
             }),
+            tool_offset: None,
         };
         let n = robot.dof();
         // The move in ends at the grasp or release, and the move away starts there.
@@ -3870,6 +3871,7 @@ fn articulated(
             linear: o.tool_speed,
             angular: f32::INFINITY,
             near: None,
+            tool_offset: None,
         };
         let trajectory = Trajectory::with_hand_speed(robot, &made[tried], &[cap])?;
         if pull {
