@@ -305,13 +305,16 @@ impl IkResult {
 }
 
 /// One hand where a pose is out of reach: its target, and how far from it the configuration that
-/// came nearest leaves it. That configuration is the last iterate of the hand's own solve of a
-/// tool path's step, or of the solve of the hands that share joints with it, solved together
-/// ([`ToolPathStop::Unreachable`](crate::ToolPathStop)), or a seed of IK
-/// ([`IkFailure::Unreachable`], [`PlanFailure::GoalUnreachable`](crate::PlanFailure), and a task's
-/// candidate stopped at [`TaskStep::Reach`](crate::TaskStep)): the seed nearest all the targets,
-/// or for a hand that misses there, other than the one that misses most, the seed nearest its own
-/// target, so the hands of one failure need not be measured at one configuration.
+/// came nearest leaves it. On a tool path's step
+/// ([`ToolPathStop::Unreachable`](crate::ToolPathStop)), that configuration is, for a tracked
+/// hand, the last iterate of its own solve, or of the solve of the tracked hands that share joints
+/// with it, solved together; a hand that holds the object with the path's hand is solved only
+/// once every tracked hand reached its pose, and one not solved stands where the step began.
+/// Otherwise it is a seed of IK ([`IkFailure::Unreachable`],
+/// [`PlanFailure::GoalUnreachable`](crate::PlanFailure), and a task's candidate stopped at
+/// [`TaskStep::Reach`](crate::TaskStep)): the seed nearest all the targets, or for a hand that
+/// misses there, other than the one that misses most, the seed nearest its own target, so the
+/// hands of one failure need not be measured at one configuration.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct HandResidual {
@@ -325,9 +328,11 @@ pub struct HandResidual {
     /// Full angular distance in radians, including unconstrained axes.
     pub rotation_error: f32,
     /// Whether the constrained axes (every axis, but where a tool path's [`PoseTolerance`]
-    /// frees some) meet the IK's tolerances there. On a tool path, a hand that converged could
-    /// have taken the step: its own solve got there, or, solved together with hands it shares
-    /// joints with, it was there where that solve stopped for another's miss.
+    /// frees some) meet the IK's tolerances there. On a tool path, a tracked hand that converged
+    /// could have taken the step: its own solve got there, or, solved together with hands it
+    /// shares joints with, it was there where that solve stopped for another's miss. A hand that
+    /// holds the object with the path's hand and was not solved for the step is measured where
+    /// the step began, so it can read short without having been tried.
     ///
     /// [`PoseTolerance`]: crate::PoseTolerance
     pub converged: bool,

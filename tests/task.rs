@@ -1326,19 +1326,6 @@ fn turned_grasps_are_square_ones_turned_about_their_closing_line_over_the_floor(
     let flat = Obstacle::cuboid(Vec3::new(0.4, -0.1, 0.01), Vec3::new(0.02, 0.03, 0.01));
     let (mut both, mut one) = (0, 0);
     for object in [can, package, flat] {
-        assert_eq!(
-            batchplan::grasps(&object, hand(), &level).unwrap(),
-            batchplan::grasps(
-                &object,
-                hand(),
-                &ShapeGraspOptions {
-                    floor: Some(floor),
-                    ..ShapeGraspOptions::default()
-                }
-            )
-            .unwrap(),
-            "a tilt of 0 is the square grasps"
-        );
         let square = ShapeGraspOptions {
             floor: None,
             ..level

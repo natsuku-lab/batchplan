@@ -2285,13 +2285,11 @@ pub fn grasps(object: &Obstacle, gripper: &Gripper, o: &ShapeGraspOptions) -> Re
                 );
                 (String::new(), short)
             } else {
-                (
-                    format!(", turned {} rad either way,", o.tilt),
-                    String::new(),
-                )
+                let turned = format!(" turned grasps ({} rad either way)", o.tilt);
+                (turned, String::new())
             };
             input!(
-                "no grasp keeps the hand above the floor at {:.3} m: each of the {fitting} that fit between the fingers{turned} would take the frame or the open fingers, {:.1} cm apart and reaching {:.1} cm past it, lower{short}",
+                "no grasp keeps the hand above the floor at {:.3} m: each of the {fitting}{turned} that fit between the fingers would take the frame or the open fingers, {:.1} cm apart and reaching {:.1} cm past it, lower{short}",
                 o.floor.unwrap_or_default(),
                 open * 100.0,
                 tip * 100.0

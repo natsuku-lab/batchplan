@@ -60,10 +60,13 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Fixed
 
-- A tool path stopped as `ToolPathStop::Unreachable` lists each hand by its own solve: of hands
-  that share no joint, those after the one that missed went unsolved and read a step short, not
-  `converged`. Each is now solved for that step, so the hands not `converged` are the ones that
-  stopped the path. The path itself is unchanged, and the extra solves run only at a stop.
+- A tool path stopped as `ToolPathStop::Unreachable` lists each tracked hand by its own solve: of
+  hands that share no joint, those after the one that missed went unsolved and read a step short,
+  not `converged`. Each is now solved for that step, so of the tracked hands, those not
+  `converged` are the ones that stopped the path. A hand that holds the object with the path's
+  hand (`Held::also`) is still solved only once every tracked hand reached its pose, and where
+  one misses is listed where the step began. The path itself is unchanged, and the extra solves
+  run only at a stop.
 
 ## [0.17.0] - 2026-12-02
 
