@@ -435,6 +435,29 @@ pub fn failures(
     result: &IkResult,
     o: &IkOptions,
 ) -> Result<Vec<Option<IkFailure>>> {
+    failures_drawn(device, worlds, result, o, Seeds::Uniform)
+}
+
+/// [`failures`] for a result of [`solve_ik_near`].
+pub(crate) fn failures_near(
+    device: &Device,
+    worlds: &Worlds,
+    result: &IkResult,
+    o: &IkOptions,
+) -> Result<Vec<Option<IkFailure>>> {
+    failures_drawn(device, worlds, result, o, Seeds::AroundTheSeed)
+}
+
+/// [`failures`] for a result whose seeds were drawn as `seeds` says. Without the push, a problem a
+/// reach bound rules out is solved from the seeds its own solve would have drawn, as that solve
+/// would have run without the bound.
+fn failures_drawn(
+    device: &Device,
+    worlds: &Worlds,
+    result: &IkResult,
+    o: &IkOptions,
+    seeds: Seeds,
+) -> Result<Vec<Option<IkFailure>>> {
     o.check()?;
     ensure_input!(
         result.seeds == o.seeds,
@@ -449,11 +472,9 @@ pub fn failures(
         .copied()
         .filter(|&p| reaching(result, p, o).is_none())
         .collect();
-    let problems_of = |of: &[usize]| -> Vec<IkProblem> {
-        of.iter().map(|&p| result.problems[p].clone()).collect()
-    };
     // Those beyond a hand's reach took no steps, so they take them here.
-    let unreached_problems = problems_of(&unreached);
+    let unreached_problems = held::subset(&result.problems, &unreached);
+    check(device.robot(), worlds, &unreached_problems, o)?;
     let placed = hands_placed(device.robot(), &unreached_problems)?;
     let beyond = beyond_reach(device.robot(), &placed.solving, o);
     let again: Vec<usize> = unreached
@@ -468,14 +489,14 @@ pub fn failures(
     let retried = if again.is_empty() {
         None
     } else {
-        let again = problems_of(&again);
+        let again = held::subset(&result.problems, &again);
+        let spread = if o.collision_step == 0.0 {
+            seeds
+        } else {
+            Seeds::Uniform
+        };
         let unscreened = seeded(
-            device,
-            worlds,
-            &again,
-            &unpushed,
-            Seeds::Uniform,
-            /* screened */ false,
+            device, worlds, &again, &unpushed, spread, /* screened */ false,
         );
         Some(unscreened?)
     };
@@ -814,23 +835,18 @@ fn beyond_reach(robot: &Robot, problems: &[IkProblem], o: &IkOptions) -> Vec<boo
 }
 
 /// [`solve_ik`] for `problems`, checked, holding what `device` holds, seeded as `spread` says.
-/// With `screened`, problems beyond a hand's reach ([`beyond_reach`]) take no steps: their seeds
-/// are measured where they start, as with no iterations, and the others solve as they would alone.
+/// Those `beyond` marks take no steps: their seeds are measured where they start, as with no
+/// iterations, and the others solve as they would without them.
 fn solved(
     device: &Device,
     worlds: &Worlds,
     problems: &[IkProblem],
     o: &IkOptions,
     spread: Seeds,
-    screened: bool,
+    beyond: &[bool],
 ) -> Result<IkResult> {
-    let beyond = if screened {
-        beyond_reach(device.robot(), problems, o)
-    } else {
-        vec![]
-    };
     if !beyond.contains(&true) {
-        return stepped(device, worlds, problems, o, spread);
+        return stepping(device, worlds, problems, o, spread);
     }
     let unmoved = IkOptions {
         iterations: 0,
@@ -841,7 +857,7 @@ fn solved(
         let mine: Vec<usize> = (0..problems.len()).filter(|&p| beyond[p] == out).collect();
         if !mine.is_empty() {
             let these = held::subset(problems, &mine);
-            parts.push((mine, stepped(device, worlds, &these, options, spread)?));
+            parts.push((mine, stepping(device, worlds, &these, options, spread)?));
         }
     }
     let n = device.robot().dof();
@@ -849,7 +865,7 @@ fn solved(
 }
 
 /// [`solved`] for problems that each take `o`'s steps.
-fn stepped(
+fn stepping(
     device: &Device,
     worlds: &Worlds,
     problems: &[IkProblem],
@@ -1018,16 +1034,18 @@ fn seeded(
     check(device.robot(), worlds, problems, o)?;
     let placed = hands_placed(device.robot(), problems)?;
     let solving = placed.solving.as_ref();
+    // Of the targets IK solves for: a tool offset folded in, a hold's other hand placed. Holding
+    // an object leaves the hands' chains, and so their bounds, as they are.
+    let beyond = if screened {
+        beyond_reach(device.robot(), solving, o)
+    } else {
+        vec![false; solving.len()]
+    };
     let holds: Vec<Option<&Held>> = solving.iter().map(|p| p.holding.as_ref()).collect();
     let parts = held::by_hold(device, &holds, |on, items| {
-        solved(
-            on,
-            worlds,
-            &held::subset(solving, items),
-            o,
-            seeds,
-            screened,
-        )
+        let these = held::subset(solving, items);
+        let beyond: Vec<bool> = items.iter().map(|&i| beyond[i]).collect();
+        solved(on, worlds, &these, o, seeds, &beyond)
     })?;
     let mut result = IkResult::gather(solving, device.robot().dof(), o.seeds, parts);
     if let Cow::Owned(reported) = placed.reported {

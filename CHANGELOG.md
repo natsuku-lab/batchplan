@@ -70,11 +70,12 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   tool pose it can reach may still be reported missed. Calls without a tool offset are unchanged.
   On a GPU, a call with one reads the tool's error in a kernel of its own, which the first such
   call builds unless `Device::warmup` has.
-- `solve_ik` takes no steps for a problem with a target past the hand's reach bound
+- **Breaking:** `solve_ik` takes no steps for a problem with a target past the hand's reach bound
   (`Robot::hand_reach`, `HandReach::excludes` with the IK's options), which no configuration
   reaches within the tolerances: its seeds come back where they start, measured there as with
-  `iterations: 0`, none successful. `ik::failures` solves it once without the bound and the push,
-  as it solved such a problem before, so the reasons are what they were. A place over every spot
+  `iterations: 0`, none successful, so its seeds' errors no longer say how near the hand comes:
+  read that from `ik::failures`, which solves it once without the bound and the push, as it
+  solved such a problem before, so the reasons are what they were. A place over every spot
   of a table, or a plan to a pose too far away, no longer runs the pushed solve for the poses out
   of reach. The other problems of a call solve as they would without them, the same to the bit on
   the CPU; a GPU rounds IK by how many configurations it runs, which leaving those out can change.

@@ -1538,7 +1538,9 @@ fn refines_the_nearest(o: IkOptions) {
 /// whose hands IK stacks. Beside each of the Panda's, a target past the hand's reach bound
 /// (`Robot::hand_reach`) takes no steps and changes nothing of it: its seeds come back where they
 /// start, measured there, and its reasons solve it, without the push as well, so it is out of reach
-/// nearer than any seed starts.
+/// nearer than any seed starts. The bound is of the hand's own frame, which a tool offset moves: a
+/// tool's pose past it, where the hand's is in reach, solves, and one in reach, where the hand's is
+/// past it, is solved by its reasons.
 #[test]
 fn ik_does_not_depend_on_the_batch() {
     let stacked = RobotOptions {
@@ -1624,6 +1626,21 @@ fn ik_does_not_depend_on_the_batch() {
         .zip(beyond)
         .flat_map(|(near, far)| [near, far])
         .collect();
+    // A tool 1 m out along x from the hand at the first target, and one 1 m back.
+    let near = problems[0].targets[0].expect("a target");
+    let tool = |along: f32| Pose::new(near.rotation.inverse() * Vec3::X * along, Quat::IDENTITY);
+    let out = near.mul_pose(tool(1.0));
+    assert!(bound.excludes(out, &o) && !bound.excludes(near, &o));
+    let tools = [
+        IkProblem {
+            tool_offsets: vec![Some(tool(1.0))],
+            ..IkProblem::new(0, out)
+        },
+        IkProblem {
+            tool_offsets: vec![Some(tool(-1.0))],
+            ..IkProblem::new(0, near)
+        },
+    ];
     for d in common::devices(&robot) {
         let worlds = d.upload(&scene).unwrap();
         let batch = batchplan::solve_ik(&d, &worlds, &problems, &o).unwrap();
@@ -1687,6 +1704,30 @@ fn ik_does_not_depend_on_the_batch() {
                 d.name()
             );
         }
+        let ik = batchplan::solve_ik(&d, &worlds, &tools, &unpushed).unwrap();
+        assert!(
+            ik.best(0).is_some(),
+            "{}: the hand reaches its pose",
+            d.name()
+        );
+        let why = batchplan::ik::failures(&d, &worlds, &ik, &unpushed).unwrap();
+        let Some(batchplan::IkFailure::Unreachable { hands }) = &why[1] else {
+            panic!(
+                "{}: the hand's pose is out of reach: {:?}",
+                d.name(),
+                why[1]
+            );
+        };
+        // The tool frame where each seed starts, as the reasons measure it: none is where they
+        // leave the tool.
+        let tool_at = |item: usize| robot.ee_pose(ik.solution(item), 0).mul_pose(tool(-1.0));
+        let mut starts =
+            (o.seeds..2 * o.seeds).map(|i| tool_at(i).position.distance(near.position));
+        assert!(
+            !starts.any(|off| (off - hands[0].position_error).abs() < 1e-5),
+            "{}: {hands:?}",
+            d.name()
+        );
     }
 }
 
