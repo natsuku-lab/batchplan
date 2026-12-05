@@ -106,6 +106,13 @@ value_class! {
             self.0.attachment(&robot.0).or_raise().map(AttachedObject)
         }
 
+        /// The name of the link it is held as, `"held by hand {hand}"`: what another object's
+        /// `touch_links` names for the two to meet (`Device.holding`), and what contacts name it
+        /// by.
+        fn link_name(&self) -> String {
+            self.0.link_name()
+        }
+
         /// Where the held object's frame stands in the world when `robot` is at `q`.
         fn object_pose(&self, robot: &Robot, q: &Bound<'_, PyAny>) -> PyResult<Pose> {
             let q = crate::field::floats_of(q, robot.0.dof(), "a configuration")?;

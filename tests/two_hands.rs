@@ -1819,6 +1819,228 @@ fn a_hand_sets_its_object_on_what_the_other_holds() {
     }
 }
 
+/// A device that holds the bar in the left hand (`Device::holding`) holds the cube a problem
+/// gives the right on top: the left lowering the bar past a post that only the bar's far end
+/// meets on the joints' straight way, the plan keeps both clear of it, sampled at 1 kHz. Held
+/// objects are checked against each other: the cube against the bar is a start in collision
+/// until the cube's `touch_links` names the bar's link. A hand that holds an object already is an
+/// input error naming it, as are a hold by both hands given to the device and a handover to the
+/// hand it holds with.
+#[test]
+fn a_device_holds_one_hands_object_and_a_problem_the_others() {
+    let robot = common::two_pandas().unwrap();
+    let (bar, cube) = (bar_in_the_left(), cube_in_the_right());
+    let holding_the_bar = robot.attach(&bar.attachment(&robot).unwrap()).unwrap();
+    let mut posted = common::tray_scene();
+    let post = Obstacle::cuboid(BAR_AT + Vec3::new(0.0, -0.13, -0.075), Vec3::splat(0.02));
+    posted.obstacles.push(post);
+    for device in common::devices(&robot) {
+        let name = device.name();
+        let worlds = device.upload(&[posted.clone()]).unwrap();
+        let holder = device.holding(std::slice::from_ref(&bar)).unwrap();
+        // What checks the paths: the robot holding the bar as attached by hand.
+        let checker = device.with_robot(&holding_the_bar).unwrap();
+        let above = common::tray(Vec3::new(0.35, -0.3, 0.6), 0.0);
+        let start = each_holding(&device, &worlds, above);
+        let lowered = IkProblem {
+            seed: Some(start.clone()),
+            holding: Some(cube.clone()),
+            ..IkProblem {
+                targets: vec![
+                    Some(common::tray(BAR_AT - 0.15 * Vec3::Z, 0.0).mul_pose(bar.grasp)),
+                    Some(above.mul_pose(cube.grasp)),
+                ],
+                ..IkProblem::new(0, Pose::IDENTITY)
+            }
+        };
+        let goal = batchplan::solve_ik(&holder, &worlds, &[lowered], &common::fixture_ik());
+        let goal = goal
+            .unwrap()
+            .nearest(0, &start)
+            .expect("the bar lowers")
+            .to_vec();
+        let straight: Vec<f32> = (0..=50)
+            .flat_map(|k| {
+                let ends = start.iter().zip(&goal);
+                ends.map(move |(a, b)| a + (b - a) * k as f32 / 50.0)
+            })
+            .collect();
+        let met = checker.contacts_holding(&worlds, &[0; 51], &straight, 0.0, &[Some(&cube); 51]);
+        let met: Vec<Contact> = met.unwrap().into_iter().flatten().collect();
+        assert!(
+            !met.is_empty()
+                && met.iter().all(|c| matches!(c,
+                    Contact::World { link, obstacle: 1, .. } if *link == bar.link_name())),
+            "{name}: the straight way takes the bar alone through the post: {met:?}"
+        );
+        let lower = PlanProblem {
+            holding: Some(cube.clone()),
+            ..PlanProblem::new(0, start.clone(), goal.clone())
+        };
+        let planned = batchplan::plan(&holder, &worlds, &[lower], &PlanOptions::default());
+        let planned = planned.unwrap();
+        let path = planned.best(0);
+        let path = path.unwrap_or_else(|| panic!("{name}: {:?}", planned.failures));
+        let t = Trajectory::try_new(&robot, path, 1.0).unwrap();
+        assert_eq!(colliding(&checker, &worlds, &cube, &t), 0, "{name}");
+
+        let against = each_holding(&device, &worlds, cube_on_the_bar());
+        let touching = Held {
+            touch_links: vec![bar.link_name()],
+            ..cube.clone()
+        };
+        let away = |held: &Held| PlanProblem {
+            holding: Some(held.clone()),
+            ..PlanProblem::new(0, against.clone(), start.clone())
+        };
+        let plans = [away(&cube), away(&touching)];
+        let planned = batchplan::plan(&holder, &worlds, &plans, &PlanOptions::default()).unwrap();
+        let held_together = |c: &Contact| match c {
+            Contact::SelfCollision { links, .. } => {
+                links.contains(&bar.link_name()) && links.contains(&cube.link_name())
+            }
+            _ => false,
+        };
+        assert!(
+            matches!(
+                &planned.failures[0],
+                Some(PlanFailure::StartCollides { contacts }) if contacts.iter().any(held_together)
+            ) && planned.best(1).is_some(),
+            "{name}: {:?}",
+            planned.failures
+        );
+
+        let together = Held {
+            also: vec![Grip {
+                hand: 1,
+                grasp: cube.grasp,
+            }],
+            ..bar.clone()
+        };
+        input(
+            device.holding(&[together]),
+            "hands 0 and 1 hold it together",
+        );
+        let to_the_bar = Handover::new(&robot, 0, start.clone(), cube.clone(), 0);
+        let o = TaskOptions::default();
+        input(
+            batchplan::handover(&holder, &worlds, &[to_the_bar], &o),
+            "task 0: hand 0 holds an object on this device",
+        );
+    }
+    let device = Device::cpu(&robot).unwrap();
+    let holder = device.holding(std::slice::from_ref(&bar)).unwrap();
+    input(
+        holder.holding(std::slice::from_ref(&bar)),
+        "hand 0 holds an object",
+    );
+    input(
+        device.holding(&[bar.clone(), bar]),
+        "hand 0 holds an object",
+    );
+}
+
+/// The left hand picks the bar up off the block on a device whose right hand holds another bar by
+/// its end, reaching across the way the left takes with nothing held: the pick plans past it,
+/// every motion clear of it, sampled at 1 kHz: the way there and the lift where the pick plans
+/// them, the move in beside the block alone, where the fingers close on the bar.
+#[test]
+fn a_hand_picks_up_past_what_the_other_holds() {
+    let robot = common::two_pandas().unwrap();
+    let n = robot.dof();
+    let o = TaskOptions::default();
+    let pick = Pick {
+        support: vec![0],
+        ..Pick::new(0, robot.default_q(), 1, from_above(0))
+    };
+    let other = Held {
+        hand: 1,
+        grasp: Pose::new(Vec3::new(0.0, -0.12, 0.0), common::upright(-FRAC_PI_2)),
+        also: vec![],
+        ..bar()
+    };
+    let holding_it = robot.attach(&other.attachment(&robot).unwrap()).unwrap();
+    for device in common::devices(&robot) {
+        let name = device.name();
+        let worlds = device.upload(&[bar_on_the_block()]).unwrap();
+        let checker = device.with_robot(&holding_it).unwrap();
+        // The lift's world lets what the left hand holds touch the block: a link the checker
+        // names after the other bar's.
+        let lifting = checker
+            .upload(&[pick.lift_world(&bar_on_the_block()).unwrap()])
+            .unwrap();
+        let block = device.upload(&[common::tray_scene()]).unwrap();
+        let free = batchplan::pick(&device, &worlds, std::slice::from_ref(&pick), &o).unwrap();
+        let free = &free.outcomes[0].as_ref().unwrap()[0];
+        let transit = &free
+            .transit
+            .as_ref()
+            .expect("the pick plans its transit")
+            .control_points;
+        let points = transit.len() / n;
+        let middle = robot.ee_pose(&transit[points / 2 * n..][..n], 0).position;
+        // The other bar's free end, 3 cm past where the left hand passes halfway along that way.
+        let crossing = common::tray(middle - 0.13 * Vec3::Y, 0.0);
+        let problem = IkProblem {
+            seed: Some(robot.default_q().to_vec()),
+            ..IkProblem {
+                targets: vec![
+                    Some(robot.ee_pose(robot.default_q(), 0)),
+                    Some(crossing.mul_pose(other.grasp)),
+                ],
+                ..IkProblem::new(0, Pose::IDENTITY)
+            }
+        };
+        let solved = batchplan::solve_ik(&device, &worlds, &[problem], &common::fixture_ik());
+        let start = solved
+            .unwrap()
+            .nearest(0, robot.default_q())
+            .expect("in reach")
+            .to_vec();
+        let right = robot.hand_joints(1);
+        let way: Vec<f32> = transit
+            .chunks(n)
+            .flat_map(|q| (0..n).map(|j| if right.contains(&j) { start[j] } else { q[j] }))
+            .collect();
+        let met = checker
+            .contacts(&worlds, &vec![0; points], &way, 0.0)
+            .unwrap();
+        assert!(
+            met.iter().flatten().any(|c| matches!(c,
+                Contact::SelfCollision { links, .. } if links.contains(&other.link_name()))),
+            "{name}: the way the left takes with nothing held meets the other bar"
+        );
+        let holder = device.holding(std::slice::from_ref(&other)).unwrap();
+        let past = Pick {
+            start: start.clone(),
+            ..pick.clone()
+        };
+        let picked = batchplan::pick(&holder, &worlds, &[past], &o).unwrap();
+        let plans = picked.outcomes[0].as_ref();
+        let plans = plans.unwrap_or_else(|failure| panic!("{name}: {failure}"));
+        for plan in plans {
+            let what = format!("{name}: candidate {}", plan.candidate);
+            let held = plan.held.as_ref().expect("a pick holds what it picked up");
+            let transit = plan.transit.as_ref().expect("the pick plans its transit");
+            for (kind, t, worlds) in [
+                ("transit", transit, &worlds),
+                ("in", &plan.approach, &block),
+            ] {
+                let timed = t.sample(1000.0).unwrap();
+                let samples = timed.positions.len() / n;
+                let met = checker.contacts(worlds, &vec![0; samples], &timed.positions, 0.0);
+                let met = met.unwrap().into_iter().filter(|c| !c.is_empty()).count();
+                assert_eq!(met, 0, "{what}: the {kind} collides");
+            }
+            assert_eq!(
+                colliding(&checker, &lifting, held, &plan.depart),
+                0,
+                "{what}: the lift"
+            );
+        }
+    }
+}
+
 /// What an object is set on is what other hands hold, by a hold as good as any: the placing
 /// hand's own, a hand the robot lacks, an object two hands hold, and worlds that let the placing
 /// hand's object touch obstacles by its link are each an input error naming it.

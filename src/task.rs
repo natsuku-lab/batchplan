@@ -3117,6 +3117,11 @@ pub(crate) fn check_task<'a>(
         "task {i}: hand {hand} of {}",
         robot.hands()
     );
+    ensure_input!(
+        !held::holds(robot, hand),
+        "task {i}: hand {hand} holds an object on this device: work with another hand, or pass \
+         the device that does not hold it"
+    );
     constraint::check(robot, steps.constraints, &format!("task {i}"))?;
     if steps.transit
         && let Some(why) = constraint::breach(robot, steps.constraints, start)
@@ -4126,6 +4131,12 @@ fn check_second<'a>(
          hands",
         also.hand,
         robot.hands()
+    );
+    ensure_input!(
+        !held::holds(robot, also.hand),
+        "task {i}: hand {} takes hold too, and holds an object on this device: take hold with \
+         another hand, or pass the device that does not hold it",
+        also.hand
     );
     ensure_input!(
         also.grasps.len() == grasps,

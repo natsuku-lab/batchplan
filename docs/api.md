@@ -186,6 +186,7 @@ Guide: [devices.md](devices.md).
 | `Device::gpu(robot)` | The fastest GPU wgpu finds, or an error when built without the default `gpu` feature: Vulkan on Linux and Windows, Metal on macOS, DX12 as fallback. |
 | `Device::gpu_named(robot, name)` | The first adapter whose name contains `name` (case-insensitive), e.g. `"radv"` or `"llvmpipe"`. |
 | `Device::with_robot(robot)` | A device for `robot` on the same hardware: it shares this device's GPU or threads, and worlds uploaded to either work on both, except that worlds with touches need the links both robots have to match by name (`Device::upload`). |
+| `Device::holding(helds)` | This device with its robot holding each of `helds` as a call given it as its `holding` holds it: the fingers relocked to `Held::locked`, each shape covered by spheres of its own, kept by the device as a call's are, free to touch the links of the hands that hold it and its `Held::touch_links`, its payload carried where the robot keeps torque limits. |
 | `Device::upload(worlds)` | Prepares `worlds` for this device: the `Worlds` every batched call takes, which deref to the worlds uploaded. |
 | `Device::warmup()` | Pays now what the first calls would: builds the kernels a GPU builds when first needed (for constrained trajectory optimization and for distance grids), then runs one small call of each kind on the device's threads and GPU: a collision check, IK and a step of trajectory optimization. |
 | `Device::name()` | What runs the batches: the GPU adapter and its API, or the CPU's thread count. |
@@ -312,6 +313,7 @@ Guide: [planning.md](planning.md#picking-up-and-setting-down).
 | `Held::object_pose(robot, q)` | Where the held object's frame stands in the world when `robot` is at `q`. |
 | `Held::object_offset()` | The held object's frame in `self.hand`'s IK frame (`grasp.inverse()`): pass as a `tool_offset` to target the held object's frame directly. |
 | `Held::offset_in_hand(in_object)` | A frame given in the held object's frame (such as a mug's spout, a plate's centre or a brush's tip) expressed in `self.hand`'s IK frame: pass as a `tool_offset` to target that feature directly. |
+| `Held::link_name()` | The name of the link it is held as, `"held by hand {hand}"`: what another object's `Held::touch_links` names for the two to meet, as a cap meets its pen in the other hand (`Device::holding`), and what contacts name it by. |
 | `Held::hand_pose(object_pose)` | The pose of `self.hand`'s IK frame that places the held object's frame at `object_pose`. |
 | `Held::attachment(robot)` | The object as `robot` holds it, for `Robot::attach`: fixed to the hand's IK frame as the link `"held by hand {hand}"`, its shapes the object, its parts (`Held::parts`) and then what it carries (`Held::carries`), and free to touch the links (`Robot::hand_links`) of every hand that holds it and its `Held::touch_links`. |
 | `Grip` | Another hand's hold of an object a hand holds (`Held::also`). Fields: `hand`, `grasp`. |

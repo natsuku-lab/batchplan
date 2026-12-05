@@ -290,6 +290,24 @@ impl Device {
         })
     }
 
+    /// This device with its robot holding each of `helds` as a call given it as its `holding`
+    /// holds it: the fingers relocked to [`Held::locked`], each shape covered by spheres of its
+    /// own, kept by the device as a call's are, free to touch the links of the hands that hold it
+    /// and its [`Held::touch_links`], its payload carried where the robot keeps torque limits.
+    /// For objects held in different hands at once, as a pen in one hand and its cap in the
+    /// other: a problem's `holding` on the device it gives holds its object on top. Held objects
+    /// are links of the robot, checked against each other as any two are: for two that must meet,
+    /// one names the other's link ([`Held::link_name`]) in its `touch_links`, the other held by
+    /// this device or before it in `helds`. On the same hardware, as [`Device::with_robot`] makes
+    /// it, so worlds uploaded to this device serve it as [`Device::upload`] says. Tasks refuse a
+    /// hand it holds with. An `Error::Input` names a hand that holds an object already, on this
+    /// device or earlier in `helds`, the hands of a hold by more than one ([`Held::also`]), which
+    /// goes as a problem's `holding`, whose pins keep the hands on it, and a hold the robot cannot
+    /// take, as a problem's would.
+    pub fn holding(&self, helds: &[Held]) -> Result<Self> {
+        held::holding(self, helds)
+    }
+
     /// Prepares `worlds` for this device: the [`Worlds`] every batched call takes, which deref to
     /// the worlds uploaded. Calls on other devices refuse the result. When a world
     /// lets links touch obstacles, so do devices made with [`Device::with_robot`] whose links
