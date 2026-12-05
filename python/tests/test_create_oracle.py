@@ -1,0 +1,185 @@
+"""What the create-oracle skill (`.claude/skills/create-oracle/`) recommends holds when run."""
+
+import math
+
+import numpy as np
+
+import batchplan as bp
+from conftest import ASSETS
+
+QUARTER_ABOUT_Y = (0.0, math.sqrt(0.5), 0.0, math.sqrt(0.5))
+
+
+def hand_path(robot, q):
+    """The hand's position at each row of `q`, `(samples, 3)`."""
+    return np.array([robot.ee_pose(row).position for row in q])
+
+
+def speeds(points, dt):
+    """How fast a point moves between samples `dt` apart."""
+    return np.linalg.norm(np.diff(points, axis=0), axis=1) / dt
+
+
+def test_one_joined_motion_capped_near_the_grasp_beats_a_stop_start_chain(tasks_robot):
+    """Two motions joined end sooner than one after the other, under the same cap near the grasp.
+
+    A straight move to 10 cm over a grasp and the descent to it, every path timed with a cap of
+    5 cm/s within 5 cm of the grasp alone: the paths `join` returns, blended where the two meet,
+    end sooner than the two timed apart, come faster than the cap outside the ball, keep to it
+    inside, and end at the grasp.
+    """
+    device = bp.Device.cpu(tasks_robot)
+    worlds = device.upload([bp.World()])
+    q = tasks_robot.default_q
+    hand = tasks_robot.ee_pose(q)
+    grasp = bp.Pose(np.add(hand.position, (0.15, 0.1, -0.15)), hand.rotation)
+    above = bp.Pose(np.add(grasp.position, (0.0, 0.0, 0.1)), grasp.rotation)
+    over = bp.follow(device, worlds, [bp.ToolPath(0, q, [above])]).paths[0]
+    descent = bp.follow(device, worlds, [bp.ToolPath(0, over[-1], [grasp])]).paths[0]
+    near = bp.HandSpeed(0, 0.05, near=bp.Near(grasp.position, 0.05))
+
+    def timed(path):
+        return bp.Trajectory.with_hand_speed(tasks_robot, path, near)
+
+    chain = sum(timed(path).duration for path in (over, descent))
+    joined = bp.join(device, worlds, [bp.Sequence(0, [over, descent], [0.05])])
+    assert joined.blends[0][0] is not None, "the two blend"
+    ones = [timed(path) for path in joined.paths[0]]
+    assert sum(one.duration for one in ones) < chain * 0.97, ([o.duration for o in ones], chain)
+    inside, outside = [], []
+    for one in ones:
+        samples = one.sample(1000.0)
+        path = hand_path(tasks_robot, samples.positions)
+        within = np.linalg.norm(path[1:] - grasp.position, axis=1) < 0.045
+        moving = speeds(path, samples.dt)
+        inside.extend(moving[within])
+        outside.extend(moving[~within])
+    assert max(inside) <= 0.05 * 1.01, f"{max(inside)} m/s within the ball"
+    assert max(outside) > 0.05 * 2, f"{max(outside)} m/s outside it"
+    assert np.linalg.norm(path[-1] - grasp.position) < 0.002, "it ends at the grasp"
+
+
+def test_one_tool_path_through_a_corner_against_two_strokes(tasks_robot):
+    """One `ToolPath` through a turn ends sooner than its two strokes at 15 degrees, later at 90.
+
+    Two 10 cm strokes, the second turned down from the first, under one speed cap, against the two
+    followed and timed one after the other: at 15 degrees the one path passes the corner moving.
+    """
+    device = bp.Device.cpu(tasks_robot)
+    worlds = device.upload([bp.World()])
+    q = tasks_robot.default_q
+    hand = tasks_robot.ee_pose(q)
+    corner = bp.Pose(np.add(hand.position, (0.15, 0.1, -0.05)), hand.rotation)
+    before = bp.Pose(np.add(corner.position, (-0.1, 0.0, 0.0)), hand.rotation)
+    start = bp.follow(device, worlds, [bp.ToolPath(0, q, [before])]).paths[0][-1]
+    cap = bp.HandSpeed(0, 0.1)
+
+    def one_and_strokes(degrees):
+        """The one path's timing, and the two strokes' time, through a turn of `degrees`."""
+        turn = math.radians(degrees)
+        end = np.add(corner.position, (0.1 * math.cos(turn), 0.0, -0.1 * math.sin(turn)))
+        end = bp.Pose(end, hand.rotation)
+        both = bp.follow(device, worlds, [bp.ToolPath(0, start, [corner, end])]).paths[0]
+        first = bp.follow(device, worlds, [bp.ToolPath(0, start, [corner])]).paths[0]
+        second = bp.follow(device, worlds, [bp.ToolPath(0, first[-1], [end])]).paths[0]
+        strokes = (bp.Trajectory.with_hand_speed(tasks_robot, p, cap) for p in (first, second))
+        return bp.Trajectory.with_hand_speed(tasks_robot, both, cap), sum(
+            t.duration for t in strokes
+        )
+
+    one, strokes = one_and_strokes(15.0)
+    assert one.duration < strokes, (one.duration, strokes)
+    timed = one.sample(1000.0)
+    path = hand_path(tasks_robot, timed.positions)
+    nearest = np.linalg.norm(path - corner.position, axis=1)
+    assert nearest.min() < 0.001, f"the one path passes {nearest.min()} m from the corner"
+    at_corner = speeds(path, timed.dt)[min(nearest.argmin(), len(path) - 2)]
+    assert at_corner > 0.05, f"the hand passes the corner at {at_corner} m/s"
+    sharp, strokes = one_and_strokes(90.0)
+    assert sharp.duration > strokes * 1.03, (sharp.duration, strokes)
+
+
+def test_a_tools_tip_is_capped_through_its_offset_in_the_hand(tasks_robot):
+    """A cap at `tool_offset=held.offset_in_hand(tip)` holds the tip `held.object_pose` places.
+
+    A brush 30 cm long held by its end, the hand turning on its last joint: the tip, measured where
+    the hold puts it, moves at the cap and no faster.
+    """
+    brush = bp.Obstacle.cuboid((0.0, 0.0, 0.0), (0.01, 0.01, 0.15))
+    held = bp.Held(0, brush, bp.Pose((0.0, 0.0, -0.13), QUARTER_ABOUT_Y))
+    tip = bp.Pose((0.0, 0.0, 0.15))
+    q = np.array(tasks_robot.default_q)
+    path = np.array([q] * 19)
+    path[:, -1] += 1.6 * (np.clip(np.arange(19), 2, 16) - 2) / 14.0
+    at_tip = bp.HandSpeed(0, 0.1, tool_offset=held.offset_in_hand(tip))
+    timed = bp.Trajectory.with_hand_speed(tasks_robot, path, at_tip).sample(1000.0)
+    tips = [held.object_pose(tasks_robot, row).mul_pose(tip).position for row in timed.positions]
+    top = speeds(np.array(tips), timed.dt).max()
+    assert 0.09 < top < 0.101, f"the tip moves at {top} m/s"
+
+
+def two_pandas():
+    """Two Pandas 70 cm apart along y at the ready pose, fingers open, tool frames as hands."""
+    panda = ASSETS / "franka/franka_panda.urdf"
+    model = bp.CollisionModel.load(ASSETS / "franka/panda_collision.json")
+    parts = [
+        bp.Part(panda, "left_", bp.Pose((0.0, 0.35, 0.0))),
+        bp.Part(panda, "right_", bp.Pose((0.0, -0.35, 0.0))),
+    ]
+    both = bp.CollisionModel.assemble([("left_", model), ("right_", model)])
+    fingers = {f"{p}panda_finger_joint{j}": 0.04 for p in ("left_", "right_") for j in (1, 2)}
+    options = bp.RobotOptions(
+        ee_links=["left_ee_link", "right_ee_link"], lock_joints=fingers, collision_model=both
+    )
+    return bp.Robot.assemble(parts, options)
+
+
+def lowest_point(robot, q, hand):
+    """How low hand `hand`'s spheres reach at `q`, from `Robot.hand_spheres` alone."""
+    frame = robot.ee_pose(q, hand)
+    turn = bp.Pose(rotation=frame.rotation)
+    down = turn.inverse().mul_pose(bp.Pose((0.0, 0.0, -1.0))).position
+    reach = max(np.dot(s.center, down) + s.radius for s in robot.hand_spheres(hand))
+    return frame.position[2] - reach
+
+
+def about(axis, angle):
+    """A turn of `angle` about axis `axis` (0, 1, 2: x, y, z)."""
+    rotation = [0.0, 0.0, 0.0, math.cos(angle / 2)]
+    rotation[axis] = math.sin(angle / 2)
+    return bp.Pose(rotation=rotation)
+
+
+def test_a_pitched_hands_lowest_point_comes_from_its_spheres(tasks_robot):
+    """The hand's lowest point at any pitch comes from `Robot.hand_spheres`, as locked.
+
+    At pitches from straight down to side on, each with the jaw level and turned upright, a table
+    whose top is a millimeter under that point meets no link of the hand, and one a millimeter
+    over it does: with the fingers open as loaded, and relocked nearly shut, which moves the
+    lowest point by over a centimeter at one of the pitches.
+    """
+    shut = tasks_robot.relock({"panda_finger_joint1": 0.01, "panda_finger_joint2": 0.01})
+    lows = {}
+    for robot in (tasks_robot, shut):
+        device = bp.Device.cpu(robot)
+        free = device.upload([bp.World()])
+        links = set(robot.hand_links(0))
+        for pitch in (0.0, 0.5, 1.0, math.pi / 2):
+            for roll in (0.0, math.pi / 2):
+                turn = about(0, math.pi).mul_pose(about(1, pitch)).mul_pose(about(2, roll))
+                target = bp.Pose((0.45, 0.0, 0.4), turn.rotation)
+                ik = bp.solve_ik(
+                    device, free, [bp.IkProblem(0, target, seed=tasks_robot.default_q)]
+                )
+                q = ik.nearest(0, tasks_robot.default_q)
+                assert q is not None, (pitch, roll)
+                low = lowest_point(robot, q, 0)
+                lows.setdefault((pitch, roll), []).append(low)
+                for top, meets in ((low - 0.001, False), (low + 0.001, True)):
+                    table = bp.Obstacle.cuboid((0.45, 0.0, top - 0.05), (0.4, 0.4, 0.05))
+                    worlds = device.upload([bp.World([table])])
+                    met = device.contacts(worlds, [0], [q], 0.0)[0]
+                    hit = any(getattr(c, "link", None) in links for c in met)
+                    assert hit == meets, (pitch, roll, top, met)
+    moved = max(abs(shut_low - open_low) for open_low, shut_low in lows.values())
+    assert moved > 0.01, f"the fingers move the lowest point {moved} m at most"
