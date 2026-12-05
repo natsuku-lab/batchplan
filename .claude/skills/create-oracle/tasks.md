@@ -12,9 +12,15 @@ For a stopped vertical approach, keep the selected wrist orientation and use [bo
 
 Keep `ToolPathOptions.precision` at least as tight as the smallest contact-axis tolerance. Choose `rotation_precision` for the alignment the working tip needs. These set default path accuracy and scale IK convergence. Batchplan defaults to 1 mm and 0.01 rad. Give each `ToolPath` or `HandPath` its own `PoseTolerance` for axes the task can relax. For a scoop, allow the wrist its available yaw while bounding pitch and the distance to the bowl. Position bands use the target frame unless `world_position=True`. Measure the tip-to-surface gap at the end of a descent and keep the contact-normal band within the seating depth. [Cartesian tool paths](../../../docs/planning.md#moving-the-hand-along-a-path)
 
+Rotation bands are about the target’s axes: for a hand frame with Z along the fingers, Z is roll, and a wide roll band lets a `follow` end with the jaw turned by up to the band, each pad moved about the band times the pads’ half-width. An arm of fewer than six joints cannot hold every axis: give its targets slack about one it cannot turn the hand about. On a five-joint arm, slack about the hand’s X or Y completes a sideways move at a fixed orientation; slack about roll, which its wrist turns, does not.
+
 ## The arm stops between motions
 
 Send each phase as one motion. Pass consecutive motions, such as the move over a contact and the stroke down to it, to `join` as one `Sequence`, and time each path it returns with a cap that holds only near the contact, `Trajectory.with_hand_speed(robot, path, HandSpeed(hand, speed, near=Near(contact.position, radius)))`: the arm comes fast and arrives slowly. A join gains most where the motions carry on in about the same direction, and keeps a stop where a blend is not sooner as `Trajectory.try_new` times it, which leaves your cap out: time the joined paths against the motions apart. Give a stroke’s waypoints to one `ToolPath`: through a gentle turn the hand keeps moving and ends sooner than with separate strokes. Through a sharper one it slows, or stops where its motion would leave the path’s `precision`, so the outcome depends on the angle and on `precision`, and separate strokes can end sooner: time both at a corner. [Joining motions](../../../docs/planning.md#joining-motions)
+
+## Choose one orientation for a staged motion
+
+Give each candidate orientation, in preference order, one `ToolPath` from the measured configuration through every stage, with the other hand’s stages as a `HandPath` in `also`. Follow them all in one batch and take the first whose `fraction` is 1: its path runs every stage from where the arm is. Ask for clearance as a rule of the world, `Touch.guarded(obstacle, links, clearance)`, which stops a candidate that comes closer, and let the preference order choose among the rest. [Cartesian tool paths](../../../docs/planning.md#moving-the-hand-along-a-path)
 
 ## One hand stays on a surface
 
@@ -24,7 +30,9 @@ Carry the stationary hand’s `Touch.guarded` rule into each subsequent world wh
 
 Check pad contact at closure and again after lifting. Measure object motion relative to the hand. In MuJoCo, [observe_grasp](../../../docs/python.md#measuring-a-grasp-in-mujoco) provides both observations. Recompute the grasp from the live object before a bounded retry. For thin parts, inspect the pad’s lower edge against the support as well as the intended pinch point.
 
-## Fingertips at a height
+## A pitched or side-on hand
+
+For a pitched grasp of a shape with the jaw level, give `ShapeGraspOptions.tilt`: it turns each grasp about its closing line, so a level jaw stays level. [Turned grasps](../../../docs/planning.md#picking-up-and-setting-down)
 
 Set a pitched or side-on hand’s height from its lowest point, which `robot.hand_spheres(hand)` gives at any pitch, on the robot relocked at the grasp’s opening, `robot.relock(gripper.locked_at(opening))` (the loaded opening where the collision model locks the fingers): at some pitches the opening moves that point. It is the hand the planner checks, so it needs no height measured per robot. [Hands](../../../docs/robots.md#several-arms-several-hands)
 

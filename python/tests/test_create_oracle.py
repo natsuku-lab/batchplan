@@ -183,3 +183,92 @@ def test_a_pitched_hands_lowest_point_comes_from_its_spheres(tasks_robot):
                     assert hit == meets, (pitch, roll, top, met)
     moved = max(abs(shut_low - open_low) for open_low, shut_low in lows.values())
     assert moved > 0.01, f"the fingers move the lowest point {moved} m at most"
+
+
+def test_one_batch_of_tool_paths_chooses_a_staged_motions_orientation():
+    """The first candidate orientation whose one `ToolPath` through every stage is covered whole.
+
+    Both hands go down to a spot and back up, in preference order with their fingers opening
+    across y, then along x, as one batch. With nothing asked of the clearance, the first is
+    covered; guarded 1 cm off a post it passes 5 mm from (`Touch.guarded`), it stops and the
+    second is chosen, its path starting at the start configuration and ending at the last stage.
+    """
+    robot = two_pandas()
+    ready = [0.0, -0.785, 0.0, -2.356, 0.0, 1.571, 0.785]
+    q = [ready[int(name[-1]) - 1] for name in robot.joint_names]
+    down = about(0, math.pi)
+    candidates = [down, down.mul_pose(about(2, math.pi / 2))]
+    spots = [(0.5, 0.3, 0.2), (0.5, -0.3, 0.2)]
+
+    def stages(hand, turn):
+        """Over hand `hand`'s spot, down to it and back up, turned `turn`."""
+        x, y, z = spots[hand]
+        return [bp.Pose((x, y, z + up), turn.rotation) for up in (0.1, 0.0, 0.1)]
+
+    paths = [
+        bp.ToolPath(0, q, stages(0, turn), also=[bp.HandPath(1, stages(1, turn))])
+        for turn in candidates
+    ]
+    post = bp.Obstacle.cuboid((0.5, 0.417, 0.15), (0.01, 0.01, 0.15))
+    links = [*robot.hand_links(0), *robot.hand_links(1)]
+    device = bp.Device.cpu(robot)
+    for touch, first in (([], 0), ([bp.Touch.guarded(0, links, 0.01)], 1)):
+        result = bp.follow(device, device.upload([bp.World([post], touch=touch)]), paths)
+        chosen = next(k for k, covered in enumerate(result.fraction) if covered == 1.0)
+        assert chosen == first, (touch, result.fraction, result.stopped)
+    assert isinstance(result.stopped[0], bp.ToolPathStop.Collision), result.stopped[0]
+    path = np.array(result.paths[chosen])
+    assert np.allclose(path[0], q, atol=1e-6), "it starts at the start configuration"
+    for hand in (0, 1):
+        end = robot.ee_pose(path[-1], hand).position
+        assert np.linalg.norm(end - stages(hand, down)[-1].position) < 0.001, (hand, end)
+
+
+def test_a_wide_roll_band_leaves_the_jaw_turned(tasks_robot):
+    """`PoseTolerance.rotation`'s z is roll about the fingers of a hand frame with z along them.
+
+    A descent to a target turned 0.3 rad in roll from the hand ends turned to it with a tight
+    roll band, and still 0.3 rad off it with a band of 0.35.
+    """
+    device = bp.Device.cpu(tasks_robot)
+    free = device.upload([bp.World()])
+    q = tasks_robot.default_q
+    start = tasks_robot.ee_pose(q)
+    target = bp.Pose(
+        np.add(start.position, (0.0, 0.0, -0.1)), start.mul_pose(about(2, 0.3)).rotation
+    )
+    for band, left in ((0.01, 0.0), (0.35, 0.3)):
+        tolerance = bp.PoseTolerance((0.001, 0.001, 0.001), (0.01, 0.01, band))
+        result = bp.follow(device, free, [bp.ToolPath(0, q, [target], tolerance=tolerance)])
+        assert result.fraction[0] == 1.0, result.stopped[0]
+        end = tasks_robot.ee_pose(result.paths[0][-1])
+        turn = target.inverse().mul_pose(end)
+        roll = math.remainder(2 * math.atan2(turn.rotation[2], turn.rotation[3]), math.tau)
+        assert abs(abs(roll) - left) < 0.005, f"the jaw ends {roll} rad from the target"
+
+
+def test_a_five_joint_arm_needs_slack_on_an_axis_it_cannot_hold():
+    """A five-joint arm's sideways move at a fixed orientation needs slack about x or y.
+
+    The SO-101 moved 3 cm sideways stops at its first step, unless the target has slack about the
+    hand's x or y; slack about z, which its wrist turns, does not help.
+    """
+    so101 = bp.Robot.load(
+        ASSETS / "so101/so101_new_calib.urdf",
+        bp.RobotOptions(ee_links=["gripper_frame_link"], lock_joints={"gripper": 0.0}),
+    )
+    assert len(so101.default_q) == 5
+    device = bp.Device.cpu(so101)
+    free = device.upload([bp.World()])
+    q = [0.0, -0.3, 0.6, 0.8, 0.5]
+    here = so101.ee_pose(q)
+    aside = bp.Pose(np.add(here.position, (0.0, 0.03, 0.0)), here.rotation)
+    held = bp.follow(device, free, [bp.ToolPath(0, q, [aside])])
+    assert held.fraction[0] == 0.0, held.fraction[0]
+    assert isinstance(held.stopped[0], bp.ToolPathStop.Unreachable), held.stopped[0]
+    for axis, covered in ((0, 1.0), (1, 1.0), (2, 0.0)):
+        rotation = [0.01, 0.01, 0.01]
+        rotation[axis] = math.pi
+        tolerance = bp.PoseTolerance((0.001, 0.001, 0.001), tuple(rotation))
+        result = bp.follow(device, free, [bp.ToolPath(0, q, [aside], tolerance=tolerance)])
+        assert result.fraction[0] == covered, (axis, result.fraction[0], result.stopped[0])
