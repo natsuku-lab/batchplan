@@ -13,6 +13,7 @@ use crate::cpu;
 use crate::device::{self, CollisionWeights, Contact, Device, Worlds};
 use crate::error::{Result, ensure_input, input};
 use crate::held::{self, Held};
+use crate::reach::HandReach;
 use crate::rng::Rng;
 use crate::robot::{Fk, Robot};
 use crate::types::{Pose, Solved};
@@ -398,17 +399,17 @@ pub enum IkFailure {
         /// Each hand the problem targets, in hand order (those [`Held::also`] places at their
         /// grasps among them), measured on the host by forward kinematics of a seed of the solve
         /// that found the targets out of reach ([`failures`]' solve without the push, or the
-        /// result's where `collision_step` is 0) at the frame its target names. That seed is the
-        /// one nearest the targets, whose largest position error over these hands plus
-        /// `rotation_weight` times its largest rotation error is least ([`IkResult`]'s errors
-        /// per seed, which the screening ranks seeds by), the first on a tie. A hand not
-        /// `converged` there, other than the one of those that misses most (the largest position
-        /// error plus `rotation_weight` times rotation error, the first on a tie), is measured
-        /// instead at the seed nearest its own target by that measure of those where it is
-        /// `converged`, where any is. So at least one hand is not `converged`, and those not
-        /// `converged` miss, the one with the largest error of those that miss at the seed nearest
-        /// all the targets and any other at every seed, and a hand `converged` reaches its pose at
-        /// some seed: the hands' residuals need not be of one configuration.
+        /// result's where `collision_step` is 0 and no hand's reach bound rules a target out) at
+        /// the frame its target names. That seed is the one nearest the targets, whose largest
+        /// position error over these hands plus `rotation_weight` times its largest rotation error
+        /// is least ([`IkResult`]'s errors per seed, which the screening ranks seeds by), the first
+        /// on a tie. A hand not `converged` there, other than the one of those that misses most
+        /// (the largest position error plus `rotation_weight` times rotation error, the first on a
+        /// tie), is measured instead at the seed nearest its own target by that measure of those
+        /// where it is `converged`, where any is. So at least one hand is not `converged`, and
+        /// those not `converged` miss, the one with the largest error of those that miss at the
+        /// seed nearest all the targets and any other at every seed, and a hand `converged` reaches
+        /// its pose at some seed: the hands' residuals need not be of one configuration.
         hands: Vec<HandResidual>,
     },
     /// Seeds reach the targets, but only in collision: what the one with the most clearance
@@ -425,7 +426,9 @@ pub enum IkFailure {
 /// has one. The push away from obstacles can hold every seed off a pose that collides, so problems
 /// no seed reached are solved once more without it (`collision_step` 0): a pose reached then
 /// collides, one still not reached is out of reach. That solve costs what theirs did, so it runs
-/// only when asked for, here.
+/// only when asked for, here. A problem a hand's reach bound rules out, whose seeds took no steps
+/// in [`solve_ik`], is out of reach, and is solved there without the bound (and without the push,
+/// as the others), whatever `collision_step`, for how near each hand comes.
 pub fn failures(
     device: &Device,
     worlds: &Worlds,
@@ -446,18 +449,35 @@ pub fn failures(
         .copied()
         .filter(|&p| reaching(result, p, o).is_none())
         .collect();
+    let problems_of = |of: &[usize]| -> Vec<IkProblem> {
+        of.iter().map(|&p| result.problems[p].clone()).collect()
+    };
+    // Those beyond a hand's reach took no steps, so they take them here.
+    let unreached_problems = problems_of(&unreached);
+    let placed = hands_placed(device.robot(), &unreached_problems)?;
+    let beyond = beyond_reach(device.robot(), &placed.solving, o);
+    let again: Vec<usize> = unreached
+        .iter()
+        .zip(beyond)
+        .filter_map(|(&p, beyond)| (beyond || o.collision_step != 0.0).then_some(p))
+        .collect();
     let unpushed = IkOptions {
         collision_step: 0.0,
         ..*o
     };
-    let retried = if unreached.is_empty() || o.collision_step == 0.0 {
+    let retried = if again.is_empty() {
         None
     } else {
-        let again: Vec<IkProblem> = unreached
-            .iter()
-            .map(|&p| result.problems[p].clone())
-            .collect();
-        Some(solve_ik(device, worlds, &again, &unpushed)?)
+        let again = problems_of(&again);
+        let unscreened = seeded(
+            device,
+            worlds,
+            &again,
+            &unpushed,
+            Seeds::Uniform,
+            /* screened */ false,
+        );
+        Some(unscreened?)
     };
     // Per failed problem, the reaching configuration whose contacts it reports, if any; else the
     // solve that found it out of reach, and its place there.
@@ -467,14 +487,11 @@ pub fn failures(
         let world = result.problems[p].world;
         if let Some(item) = reaching(result, p, o) {
             colliding.push((p, world, result.solution(item)));
-        } else if let Some(again) = &retried {
-            let k = unreached
-                .iter()
-                .position(|&u| u == p)
-                .expect("problems no seed reached were solved again");
-            match reaching(again, k, &unpushed) {
-                Some(item) => colliding.push((p, world, again.solution(item))),
-                None => out_of_reach.push((p, again, k)),
+        } else if let Some((solved, k)) = (retried.as_ref()).zip(again.iter().position(|&u| u == p))
+        {
+            match reaching(solved, k, &unpushed) {
+                Some(item) => colliding.push((p, world, solved.solution(item))),
+                None => out_of_reach.push((p, solved, k)),
             }
         } else {
             out_of_reach.push((p, result, p));
@@ -584,13 +601,26 @@ fn reaching(result: &IkResult, problem: usize, o: &IkOptions) -> Option<usize> {
 /// the joints the targeted hands move drawn uniformly within joint limits. Problems that hold an
 /// object ([`IkProblem::holding`]) run as a batch for each object and grasp, in parallel, on the
 /// device's hardware; `device` must not hold one in that hand already.
+///
+/// A problem with a target that a hand's reach bound rules out ([`Robot::hand_reach`],
+/// [`HandReach::excludes`] with `o`) takes no steps: no configuration brings that hand within the
+/// tolerances of it. Its seeds come back where they start, as with `iterations: 0`, their errors
+/// and clearances measured there, and none succeeds; [`failures`] solves it without the bound to
+/// say how near each hand comes. The other problems solve as they would without it.
 pub fn solve_ik(
     device: &Device,
     worlds: &Worlds,
     problems: &[IkProblem],
     o: &IkOptions,
 ) -> Result<IkResult> {
-    seeded(device, worlds, problems, o, Seeds::Uniform)
+    seeded(
+        device,
+        worlds,
+        problems,
+        o,
+        Seeds::Uniform,
+        /* screened */ true,
+    )
 }
 
 /// Converts tool-frame targets in `targets` to hand IK-frame targets using `tool_offsets`.
@@ -771,8 +801,55 @@ fn check(robot: &Robot, worlds: &Worlds, problems: &[IkProblem], o: &IkOptions) 
 /// device's pool costs more than it saves.
 const SEEDED_ALONE: usize = 4096;
 
+/// Per problem, whether a hand's reach bound ([`Robot::hand_reach`]) rules out its target there:
+/// no configuration brings that hand within `o`'s tolerances of it, so no seed can solve the
+/// problem. The targets are of the hands' IK frames, as [`hands_placed`] leaves them.
+fn beyond_reach(robot: &Robot, problems: &[IkProblem], o: &IkOptions) -> Vec<bool> {
+    let bounds: Vec<Option<HandReach>> = (0..robot.hands()).map(|h| robot.hand_reach(h)).collect();
+    let rules_out = |p: &IkProblem| {
+        let mut hands = bounds.iter().zip(&p.targets);
+        hands.any(|pair| matches!(pair, (Some(bound), Some(target)) if bound.excludes(*target, o)))
+    };
+    problems.iter().map(rules_out).collect()
+}
+
 /// [`solve_ik`] for `problems`, checked, holding what `device` holds, seeded as `spread` says.
+/// With `screened`, problems beyond a hand's reach ([`beyond_reach`]) take no steps: their seeds
+/// are measured where they start, as with no iterations, and the others solve as they would alone.
 fn solved(
+    device: &Device,
+    worlds: &Worlds,
+    problems: &[IkProblem],
+    o: &IkOptions,
+    spread: Seeds,
+    screened: bool,
+) -> Result<IkResult> {
+    let beyond = if screened {
+        beyond_reach(device.robot(), problems, o)
+    } else {
+        vec![]
+    };
+    if !beyond.contains(&true) {
+        return stepped(device, worlds, problems, o, spread);
+    }
+    let unmoved = IkOptions {
+        iterations: 0,
+        ..*o
+    };
+    let mut parts = vec![];
+    for (out, options) in [(false, o), (true, &unmoved)] {
+        let mine: Vec<usize> = (0..problems.len()).filter(|&p| beyond[p] == out).collect();
+        if !mine.is_empty() {
+            let these = held::subset(problems, &mine);
+            parts.push((mine, stepped(device, worlds, &these, options, spread)?));
+        }
+    }
+    let n = device.robot().dof();
+    Ok(IkResult::gather(problems, n, o.seeds, parts))
+}
+
+/// [`solved`] for problems that each take `o`'s steps.
+fn stepped(
     device: &Device,
     worlds: &Worlds,
     problems: &[IkProblem],
@@ -918,23 +995,39 @@ pub(crate) fn solve_ik_near(
     problems: &[IkProblem],
     o: &IkOptions,
 ) -> Result<IkResult> {
-    seeded(device, worlds, problems, o, Seeds::AroundTheSeed)
+    seeded(
+        device,
+        worlds,
+        problems,
+        o,
+        Seeds::AroundTheSeed,
+        /* screened */ true,
+    )
 }
 
-/// [`solve_ik`], its seeds drawn as `seeds` says.
+/// [`solve_ik`], its seeds drawn as `seeds` says; with `screened`, problems beyond a hand's reach
+/// take no steps ([`solved`]).
 fn seeded(
     device: &Device,
     worlds: &Worlds,
     problems: &[IkProblem],
     o: &IkOptions,
     seeds: Seeds,
+    screened: bool,
 ) -> Result<IkResult> {
     check(device.robot(), worlds, problems, o)?;
     let placed = hands_placed(device.robot(), problems)?;
     let solving = placed.solving.as_ref();
     let holds: Vec<Option<&Held>> = solving.iter().map(|p| p.holding.as_ref()).collect();
     let parts = held::by_hold(device, &holds, |on, items| {
-        solved(on, worlds, &held::subset(solving, items), o, seeds)
+        solved(
+            on,
+            worlds,
+            &held::subset(solving, items),
+            o,
+            seeds,
+            screened,
+        )
     })?;
     let mut result = IkResult::gather(solving, device.robot().dof(), o.seeds, parts);
     if let Cow::Owned(reported) = placed.reported {

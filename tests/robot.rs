@@ -3050,23 +3050,66 @@ fn a_link_too_thin_for_a_sphere_inside_it_is_refused_by_name() {
     }
 }
 
+/// A hand's reach bound is a certificate: `solve_ik` leaves the targets it rules out untried, so it
+/// rules out no target IK accepts a configuration for. On every kind of chain the tests load (an
+/// arm, arms of parts, a second hand on an arm's fourth link, arms on a torso that turns, a frame
+/// the options add, MJCF's quaternions, five joints, a continuous joint), targets just inside both
+/// of IK's tolerances of a hand's pose at random configurations, moved away from the robot or
+/// any way and turned about any axis, are kept, and the pose 10 m away is ruled out. On a planar
+/// arm at full stretch, where the bound is exact, the tolerances count to the millimeter.
 #[test]
 fn an_outer_reach_bound_keeps_fk_poses_and_accounts_for_ik_tolerance() {
     let options = batchplan::IkOptions::default();
     let mut rng = Rng::new(407);
+    let link4 = RobotOptions {
+        ee_links: vec!["ee_link".into(), "panda_link4".into()],
+        ..common::panda_options()
+    };
+    let turned = Pose::new(
+        Vec3::new(0.01, 0.0, 0.05),
+        Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+    );
+    let mjcf = |path: &str, hand: &str| {
+        let options = RobotOptions {
+            ee_links: vec![hand.into()],
+            collision_model: Some(CollisionModel::default()),
+            ..Default::default()
+        };
+        Robot::load(common::asset(path), &options).unwrap()
+    };
     for robot in [
         common::panda().unwrap(),
         load(UR5E),
         common::two_pandas().unwrap(),
+        Robot::load(common::asset("franka/franka_panda.urdf"), &link4).unwrap(),
+        common::pandas_on_a_torso(),
+        panda_with(vec![Frame::new("turned", "ee_link", turned)], "turned").unwrap(),
+        mjcf("menagerie/franka_emika_panda/panda.xml", "hand"),
+        mjcf("menagerie/universal_robots_ur5e/ur5e.xml", "wrist_3_link"),
+        load(SO101),
+        Robot::from_urdf(common::TURNTABLE, &RobotOptions::default()).unwrap(),
     ] {
         for hand in 0..robot.hands() {
             let bound = robot.hand_reach(hand).expect("revolute chain");
-            for _ in 0..128 {
+            let unit = |rng: &mut Rng| Vec3::new(rng.normal(), rng.normal(), rng.normal());
+            let mut kept = vec![];
+            for _ in 0..256 {
                 let pose = robot.ee_pose(&random_q(&robot, &mut rng), hand);
-                assert!(!bound.excludes(pose, &options));
+                let axis = unit(&mut rng).normalize();
+                let turn = Quat::from_axis_angle(axis, 0.999 * options.rotation_tolerance);
+                let any_way = unit(&mut rng).normalize();
+                for way in [pose.position.normalize_or(Vec3::X), any_way] {
+                    let moved = pose.position + way * 0.999 * options.position_tolerance;
+                    kept.push(Pose::new(moved, turn * pose.rotation));
+                }
+                kept.push(pose);
                 let far = Pose::new(pose.position + Vec3::X * 10.0, pose.rotation);
                 assert!(bound.excludes(far, &options));
             }
+            let lost = kept
+                .iter()
+                .find(|&&target| bound.excludes(target, &options));
+            assert!(lost.is_none(), "hand {hand} loses {lost:?}");
         }
     }
 

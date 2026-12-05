@@ -1535,7 +1535,10 @@ fn refines_the_nearest(o: IkOptions) {
 /// A problem's IK solves alike alone and in a batch, its joints, errors and success to the bit:
 /// each problem draws its random seeds alike, and a problem without a tool reads its errors alike
 /// beside problems with tools. On a Panda, and on a Panda with a second hand at its fourth link,
-/// whose hands IK stacks.
+/// whose hands IK stacks. Beside each of the Panda's, a target past the hand's reach bound
+/// (`Robot::hand_reach`) takes no steps and changes nothing of it: its seeds come back where they
+/// start, measured there, and its reasons solve it, without the push as well, so it is out of reach
+/// nearer than any seed starts.
 #[test]
 fn ik_does_not_depend_on_the_batch() {
     let stacked = RobotOptions {
@@ -1600,6 +1603,89 @@ fn ik_does_not_depend_on_the_batch() {
             let random = |problem: usize| starts.solution(problem * o.seeds + 1).to_vec();
             assert_ne!(random(0), random(1), "{}", d.name());
             assert_eq!(random(0), random(2), "{}", d.name());
+        }
+    }
+    let robot = common::panda().unwrap();
+    let n = robot.dof();
+    let mut rng = Rng::new(9);
+    let problems: Vec<IkProblem> = (0..8)
+        .map(|_| IkProblem::new(0, common::grasp_target(&scene[0], &mut rng)))
+        .collect();
+    let bound = robot
+        .hand_reach(0)
+        .expect("the Panda's arm is a revolute chain");
+    let beyond = problems.iter().map(|p| {
+        let near = p.targets[0].expect("a target");
+        let far = Pose::new(near.position + Vec3::X * 2.0, near.rotation);
+        assert!(bound.excludes(far, &o), "2 m past where the hand reaches");
+        IkProblem::new(0, far)
+    });
+    let beside: Vec<IkProblem> = (problems.iter().cloned())
+        .zip(beyond)
+        .flat_map(|(near, far)| [near, far])
+        .collect();
+    for d in common::devices(&robot) {
+        let worlds = d.upload(&scene).unwrap();
+        let batch = batchplan::solve_ik(&d, &worlds, &problems, &o).unwrap();
+        let mixed = batchplan::solve_ik(&d, &worlds, &beside, &o).unwrap();
+        for (i, p) in problems.iter().enumerate() {
+            let alone = batchplan::solve_ik(&d, &worlds, std::slice::from_ref(p), &o).unwrap();
+            for (at, batch) in [(i, &batch), (2 * i, &mixed)] {
+                let items = at * o.seeds..(at + 1) * o.seeds;
+                assert_eq!(
+                    alone.q,
+                    batch.q[items.start * n..items.end * n],
+                    "{}: problem {i} at {at}",
+                    d.name()
+                );
+                assert_eq!(alone.success, batch.success[items], "{}", d.name());
+            }
+        }
+        // Without the push, which `failures` solves again without, a target out of reach is
+        // solved there all the same.
+        let unpushed = IkOptions {
+            collision_step: 0.0,
+            ..o
+        };
+        let solved = batchplan::solve_ik(&d, &worlds, &beside, &unpushed).unwrap();
+        let why = batchplan::ik::failures(&d, &worlds, &solved, &unpushed).unwrap();
+        for k in (1..beside.len()).step_by(2) {
+            let target = beside[k].targets[0].expect("a target");
+            let items = k * o.seeds..(k + 1) * o.seeds;
+            assert_eq!(
+                mixed.solution(items.start),
+                robot.default_q(),
+                "seed 0 unmoved"
+            );
+            let off = |item: usize| {
+                let at = robot.ee_pose(mixed.solution(item), 0);
+                at.position.distance(target.position)
+            };
+            for item in items.clone() {
+                let measured = (off(item) - mixed.position_error[item]).abs() < 1e-5;
+                assert!(measured && !mixed.success[item], "{}: {item}", d.name());
+            }
+            // The reasons solve it without the bound: the hand comes nearer than any seed starts.
+            let (unmoved, drawn) = (&solved.q[items.start * n..items.end * n], &mixed.q);
+            assert_eq!(
+                unmoved,
+                &drawn[items.start * n..items.end * n],
+                "{}: seeds that take no steps feel no push",
+                d.name()
+            );
+            let Some(batchplan::IkFailure::Unreachable { hands }) = &why[k] else {
+                panic!("{}: problem {k}: {:?}", d.name(), why[k]);
+            };
+            // Nearest as `failures` ranks them: position error plus weighted rotation error.
+            let error = |p: f32, r: f32| p + o.rotation_weight * r;
+            let starts = items.map(|i| error(mixed.position_error[i], mixed.rotation_error[i]));
+            let nearest = starts.fold(f32::INFINITY, f32::min);
+            let residual = error(hands[0].position_error, hands[0].rotation_error);
+            assert!(
+                !hands[0].converged && residual < nearest - 1e-4,
+                "{}: {hands:?}, the nearest seed {nearest} off",
+                d.name()
+            );
         }
     }
 }
