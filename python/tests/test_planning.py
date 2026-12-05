@@ -163,6 +163,8 @@ def test_unreachable_targets_say_so(ur5e_robot):
     result = bp.solve_ik(device, worlds, problems)
     failures = bp.ik_failures(device, worlds, result)
     assert isinstance(failures, tuple) and isinstance(failures[0], bp.IkFailure.Unreachable)
+    (hand,) = failures[0].hands
+    assert hand.hand == 0 and hand.target == target and not hand.converged, hand
     # Within ten meters of the target, a seed reaches it.
     loose = bp.IkOptions(position_tolerance=10.0, rotation_tolerance=10.0)
     assert not reach.excludes(target, loose)
@@ -214,7 +216,10 @@ def test_pose_goals_out_of_reach_say_so(ur5e_robot):
     far = bp.PlanProblem(0, ur5e_robot.default_q, bp.Pose((3.0, 0.0, 0.3), DOWN))
     failure = bp.plan(device, worlds, [far]).failures[0]
     assert isinstance(failure, bp.PlanFailure.GoalUnreachable)
-    assert repr(failure) == "PlanFailure.GoalUnreachable()"
+    assert repr(failure).startswith("PlanFailure.GoalUnreachable(hands=(HandResidual(hand=0,")
+    # The pose is 3 m out, past the UR5e's reach of under 1 m.
+    (hand,) = failure.hands
+    assert not hand.converged and hand.position_error > 1.5, hand
     # Within ten meters of the pose, a seed of the goal's IK reaches it.
     loose = bp.PlanOptions(goal_ik=bp.IkOptions(position_tolerance=10.0, rotation_tolerance=10.0))
     assert bp.plan(device, worlds, [far], loose).failures == (None,)

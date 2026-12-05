@@ -13,12 +13,13 @@ use std::collections::HashMap;
 
 use batchplan::{
     DepthFilter, DepthImage, Device, Gripper, GripperCalibration, Held, IkOptions, IkProblem,
-    Obstacle, Pose, RestOptions, RestProblem, Robot, RobotMask, Screw, ShapeGraspOptions,
+    Inertial, Obstacle, Pose, RestOptions, RestProblem, Robot, RobotMask, Screw, ShapeGraspOptions,
     SphereOptions, Surface, SurfaceGraspOptions, Weighing, World,
 };
 use common::{
-    CAMERAS, EYE, Frame, MIDDLE, NEAR, Stereo, Thing, arm, block, bowl, can, devices, known,
-    looking, panda, panda_closed, panda_gripper, panda_with_hands, table, thin_tray,
+    CAMERAS, EYE, Frame, HANDLES, MIDDLE, NEAR, POT, Stereo, Thing, arm, at_the_handles, block,
+    bowl, can, devices, holding_at, known, looking, panda, panda_closed, panda_gripper,
+    panda_with_hands, pot, table, thin_tray, two_pandas,
 };
 use glam::{Mat3, Quat, Vec3};
 use miru::{
@@ -62,6 +63,8 @@ a_knob_is_turned_by_its_bar_first | D435+D405 | no bar over the disk resolves | 
 a_box_seen_from_one_side_is_turned_from_above_its_middle | D435+D405 | no grip from above its middle in 1 groups | the box is fitted 14 x 6 cm and not solid, and a reading not the box's, 15 mm past its unseen side and 2 cm over the table, lies in both closing sweeps from above its fitted middle
 a_post_in_the_closing_gap_rules_the_grip_out | D435+D405 | no grip from above its middle | as in `a_box_seen_from_one_side_is_turned_from_above_its_middle`, without the post
 a_shelf_in_the_way_in_rules_the_grip_out | D435+D405 | no grip from above its middle | as in `a_box_seen_from_one_side_is_turned_from_above_its_middle`, without the shelf
+a_thing_of_several_shapes_let_go_stands_where_its_frame_puts_each_part | D435 | turned a quarter, the pot's first handle does not keep its id, which no object has, and a first look there makes no object of it | the handle, behind the body, shows in 42 pixels of the far view and none of the near: the look gives its readings to the body, as a first look at the pot there does, so the memory after it has no object of the handle's id
+a_thing_of_several_shapes_let_go_stands_where_its_frame_puts_each_part | D435+D405 | turned a quarter, the pot's first handle does not keep its id, which no object has, and a first look there makes no object of it | as through the D435
 what_a_held_thing_was_lifted_off_is_not_its_surface | D435 | 18 of the plank's 3404 points the box's | the box's readings within the padding of the plank are the hold's at the look, so the look fits the box from what lies under the padding, its top short of the true one by more than the noise reaches, and those of its top's readings that lie farther from that solid stay the plank's: 18 of 3,404; the rests land on the plank's top all the same
 what_a_held_thing_was_lifted_off_is_not_its_surface | D435+D405 | 20 of the plank's 3484 points the box's | as through the D435: 20 of 3,484
 what_a_held_thing_was_lifted_off_is_not_its_surface | exact at 2 cm | 59 of the plank's 4000 points the box's | as through the D435, the box fitted 9 mm short of its top: 59 of 4,000
@@ -452,10 +455,12 @@ fn what_would_go_wrong_unseen_is_refused() {
     let holding = memory(&device).after(&[
         Act::Picked {
             id: 0,
+            parts: vec![],
             held: plank(),
         },
         Act::Picked {
             id: 1,
+            parts: vec![],
             held: cube_in(1),
         },
     ]);
@@ -1064,6 +1069,7 @@ fn a_picked_thing_in_the_hand_is_no_object() {
         let picked = (seen.memory)
             .after(&[Act::Picked {
                 id,
+                parts: vec![],
                 held: held.clone(),
             }])
             .expect("a pick");
@@ -1118,6 +1124,7 @@ fn a_picked_thing_that_is_not_solid_leaves_the_map() {
         let picked = (seen.memory)
             .after(&[Act::Picked {
                 id: object.id,
+                parts: vec![],
                 held,
             }])
             .expect("a pick");
@@ -1178,7 +1185,11 @@ fn a_thing_let_go_is_seen_there_or_unseen_or_gone() {
         let frame = cover(&shape).pose();
         let held = grasped(&seen.memory, id);
         let picked = (seen.memory)
-            .after(&[Act::Picked { id, held }])
+            .after(&[Act::Picked {
+                id,
+                parts: vec![],
+                held,
+            }])
             .expect("a pick");
         // The memory after letting the box go moved by `by`, and a second look with the box there,
         // or nowhere.
@@ -1250,7 +1261,14 @@ fn a_lost_thing_is_found_under_a_new_id() {
         };
         let held = grasped(&seen.memory, id);
         let lost = (seen.memory)
-            .after(&[Act::Picked { id, held }, Act::Lost { id }])
+            .after(&[
+                Act::Picked {
+                    id,
+                    parts: vec![],
+                    held,
+                },
+                Act::Lost { id },
+            ])
             .expect("a pick and a loss");
         let mut wrong = vec![];
         if lost.held(0).is_some() || lost.objects().iter().any(|o| o.id == id) {
@@ -1385,7 +1403,11 @@ fn memories_after_different_holds_share_the_map() {
         .into_iter()
         .map(|held| {
             let memory = (seen.memory)
-                .after(&[Act::Picked { id: ids[0], held }])
+                .after(&[Act::Picked {
+                    id: ids[0],
+                    parts: vec![],
+                    held,
+                }])
                 .expect("a pick");
             let step = Step {
                 into: &[ids[1]],
@@ -1456,8 +1478,14 @@ fn a_plate_let_go_on_a_box_is_seen_there() {
         let frame = cover(&shape).pose();
         let at = Pose::new(frame.position + (on_box - on_table), frame.rotation);
         let held = grasped(&seen.memory, id);
-        let let_go =
-            (seen.memory).after(&[Act::Picked { id, held }, Act::LetGo { id, at, on: None }]);
+        let let_go = (seen.memory).after(&[
+            Act::Picked {
+                id,
+                parts: vec![],
+                held,
+            },
+            Act::LetGo { id, at, on: None },
+        ]);
         let let_go = let_go.expect("a pick and a let-go");
         let things = scene(on_box);
         let (_, after) = second_look(
@@ -1622,7 +1650,11 @@ fn a_thing_let_go_that_is_not_solid_is_never_seen_where_it_lies() {
         let at = Pose::new(frame.position + (to - from), frame.rotation);
         let let_go = (seen.memory)
             .after(&[
-                Act::Picked { id: bowl, held },
+                Act::Picked {
+                    id: bowl,
+                    parts: vec![],
+                    held,
+                },
                 Act::LetGo {
                     id: bowl,
                     at,
@@ -1715,6 +1747,7 @@ fn a_held_thing_carried_into_a_room_takes_the_step_into_it() {
         let picked = (seen.memory)
             .after(&[Act::Picked {
                 id: boxed,
+                parts: vec![],
                 held: held.clone(),
             }])
             .expect("a pick");
@@ -1855,7 +1888,11 @@ fn a_hold_keeps_its_fingers_where_it_closed_them() {
             "{camera}: open, a finger is in the room; closed, none is, and the cube is outside"
         );
         let picked = (seen.memory)
-            .after(&[Act::Picked { id: boxed, held }])
+            .after(&[Act::Picked {
+                id: boxed,
+                parts: vec![],
+                held,
+            }])
             .expect("a pick");
         let step = Step {
             reach: &[(0, pose)],
@@ -1901,6 +1938,7 @@ fn a_hold_a_restart_brings_back_is_held_and_let_go_as_its_shape() {
     let id = fresh.next_id() + 7;
     let pick = |id: u32, held: &Held| Act::Picked {
         id,
+        parts: vec![],
         held: held.clone(),
     };
     let restored = fresh
@@ -2029,6 +2067,7 @@ fn a_pick_takes_what_stands_on_the_thing_and_a_push_moves_it() {
         let picked = (seen.memory)
             .after(&[Act::Picked {
                 id: id(far_box),
+                parts: vec![],
                 held,
             }])
             .expect("a pick");
@@ -2105,7 +2144,11 @@ fn what_stood_on_a_picked_thing_is_in_a_memory() {
         };
         let held = grasped(&seen.memory, the_box);
         let picked = (seen.memory)
-            .after(&[Act::Picked { id: the_box, held }])
+            .after(&[Act::Picked {
+                id: the_box,
+                parts: vec![],
+                held,
+            }])
             .expect("a pick");
         let planned = picked.world(&device, &Step::default()).expect("a world");
         let nearest = (planned.world.obstacles.iter())
@@ -2162,7 +2205,11 @@ fn a_thing_let_go_against_another_keeps_both_ids() {
         let at = Pose::new(frame.position + (to - a), frame.rotation);
         let let_go = (seen.memory)
             .after(&[
-                Act::Picked { id: a_id, held },
+                Act::Picked {
+                    id: a_id,
+                    parts: vec![],
+                    held,
+                },
                 Act::LetGo {
                     id: a_id,
                     at,
@@ -2492,6 +2539,7 @@ fn a_thing_let_go_stands_on_what_it_was_set_down_on() {
         (seen.memory).after(&[
             Act::Picked {
                 id: a,
+                parts: vec![],
                 held: held.clone(),
             },
             Act::LetGo { id: a, at, on },
@@ -2525,6 +2573,7 @@ fn a_thing_let_go_stands_on_what_it_was_set_down_on() {
     );
     let lifted = (stacked.after(&[Act::Picked {
         id: b,
+        parts: vec![],
         held: grasped(&stacked, b),
     }]))
     .expect("a pick");
@@ -2666,7 +2715,11 @@ fn a_grasp_of_the_rim_separates_its_own_readings() {
             let next = after.world(&device, &Step::default()).unwrap();
             let prior = seen
                 .memory
-                .after(&[Act::Picked { id, held }])
+                .after(&[Act::Picked {
+                    id,
+                    parts: vec![],
+                    held,
+                }])
                 .unwrap()
                 .world(&device, &Step::default())
                 .unwrap();
@@ -4912,6 +4965,7 @@ fn a_thing_two_hands_hold_is_each_ones() {
     };
     let picked = |held: &Held| Act::Picked {
         id: the_box,
+        parts: vec![],
         held: held.clone(),
     };
     let holding = seen
@@ -4930,6 +4984,7 @@ fn a_thing_two_hands_hold_is_each_ones() {
         };
         let taken = holding.after(&[Act::Picked {
             id: the_bowl,
+            parts: vec![],
             held: bowl,
         }]);
         let Err(batchplan::Error::Input(why)) = taken else {
@@ -4983,6 +5038,7 @@ fn a_thing_two_hands_hold_is_each_ones() {
     };
     let both = one.after(&[Act::Picked {
         id: the_bowl,
+        parts: vec![],
         held: bowl,
     }]);
     let busy = both.expect("the second hand takes the bowl");
@@ -4999,6 +5055,629 @@ fn a_thing_two_hands_hold_is_each_ones() {
         panic!("both hands take the box while the second holds the bowl");
     };
     assert!(why.contains(&format!("object {the_bowl}")), "{why}");
+}
+
+/// What the tests call the three things of the pot ([`common::pot`]): things 1, 2 and 3 of
+/// [`pot_scene`].
+const POT_THINGS: [(usize, &str); 3] = [(1, "body"), (2, "first handle"), (3, "second handle")];
+
+/// The table, the pot moved by `by` from where it stands on it ([`common::pot`]), where there is
+/// one, and the arms at `q`, the last thing.
+fn pot_scene(robot: &Robot, q: &[f32], by: Option<Pose>) -> Vec<Thing> {
+    let mut things = vec![table()];
+    things.extend(by.into_iter().flat_map(pot));
+    things.push(arm(robot, q));
+    things
+}
+
+/// [`render`], with the masks of a model that gives each thing but the table a mask of its own.
+fn render_masked(things: &[Thing]) -> [Frame; 2] {
+    render(things).map(|frame| frame.masked(|thing| thing as u32))
+}
+
+/// The ids of the objects of `scene` that hold the most of the pot's body and of each handle,
+/// where they are three objects.
+fn pot_ids(scene: &Scene, rendered: &[Frame; 2]) -> Option<[u32; 3]> {
+    let [body, first, second] = POT_THINGS.map(|(thing, _)| id_of(scene, rendered, thing));
+    let ids = [body?, first?, second?];
+    (ids[0] != ids[1] && ids[0] != ids[2] && ids[1] != ids[2]).then_some(ids)
+}
+
+/// The room object `id` of `memory` takes up, as an obstacle.
+fn room_of(memory: &Memory, id: u32) -> Obstacle {
+    let object = memory.objects().iter().find(|object| object.id == id);
+    cover(&object.expect("the memory holds the object").shape)
+}
+
+/// The hold of the pot whose objects are `ids` ([`pot_ids`]) in `memory`, as batchplan's pick of
+/// it in the memory's world gives one: the object the first handle's room at its own frame's
+/// origin, the parts the body's room and the second handle's in that frame, hand 0 on the first
+/// handle and hand 1 on the second ([`at_the_handles`]).
+fn pot_held(memory: &Memory, [body, first, second]: [u32; 3]) -> Held {
+    let stood = room_of(memory, first).pose();
+    let in_frame = |pose: Pose| stood.inverse().mul_pose(pose);
+    let part = |id: u32| {
+        let room = room_of(memory, id);
+        room.placed(in_frame(room.pose()))
+    };
+    let [hand, other] = at_the_handles();
+    Held {
+        parts: vec![part(body), part(second)],
+        also: vec![batchplan::Grip {
+            hand: 1,
+            grasp: in_frame(other),
+        }],
+        object: room_of(memory, first).placed(Pose::IDENTITY),
+        grasp: in_frame(hand),
+        ..plank()
+    }
+}
+
+/// The pick of the pot whose objects are `ids` by `held`: the first handle, with the body and the
+/// second handle as its parts.
+fn pot_picked([body, first, second]: [u32; 3], held: &Held) -> Act {
+    Act::Picked {
+        id: first,
+        parts: vec![body, second],
+        held: held.clone(),
+    }
+}
+
+/// A pot two Pandas pick up by a handle each: the look, given a mask of each, makes three objects
+/// of it, and the pick names the first handle with the body and the second handle as its parts.
+/// Both hands then hold it, under the first handle's id, and none of the three is among the
+/// objects. A second look with the pot where the hands have it, raised, turned and tipped, makes
+/// no object of any of the three, and the map holds none of it. Hand 1 then lets go, which is the
+/// hold let go where it is and picked as hand 0 holds it alone, in one `after`: hand 1 holds
+/// nothing, the three are still among no objects, and a look with hand 1 back at its ready pose
+/// and the second handle bare makes no object of the pot either. So too where hand 0, the one the
+/// pot is fixed to, lets go instead, and the pot is picked as hand 1 holds it, by its grasp: a
+/// look with hand 0 back at its ready pose and the first handle bare makes no object of it.
+///
+/// With `--nocapture` it prints what each camera's first look made of the pot, which
+/// `docs/status.md` quotes.
+#[test]
+fn a_thing_of_several_shapes_in_two_hands_is_no_object() {
+    let robot = two_pandas();
+    let device = Device::cpu(&robot).expect("a CPU device");
+    let ready = robot.default_q().to_vec();
+    let things = pot_scene(&robot, &ready, Some(Pose::IDENTITY));
+    let rendered = render_masked(&things);
+    // Raised 15 cm, turned 0.3 rad about the vertical and tipped 0.15 rad, about its middle.
+    let turn = Quat::from_rotation_z(0.3) * Quat::from_rotation_x(0.15);
+    let raised = Pose::new(POT + Vec3::Z * 0.15 - turn * POT, turn);
+    let hands = at_the_handles();
+    let both = holding_at(&device, &ready, hands.map(|hand| raised.mul_pose(hand)));
+    // Where the pot is with hand 0 there: moved as the hand is from where it took the handle.
+    let carried = robot.ee_pose(&both, 0).mul_pose(hands[0].inverse());
+    // One hand back at its ready pose, the other where it was: hand 1 in `one`, hand 0 in
+    // `other`.
+    let [one, other] = [1, 0].map(|back| {
+        let mut q = both.clone();
+        for joint in robot.hand_joints(back) {
+            q[joint] = ready[joint];
+        }
+        let stays = 1 - back;
+        assert!(
+            robot.ee_pose(&q, stays).position == robot.ee_pose(&both, stays).position,
+            "hand {stays} stays where it holds the pot"
+        );
+        q
+    });
+    // Points of the pot where the hands have it: its wall at half its height, four ways from
+    // its middle, and the middle of each handle.
+    let wall = [Vec3::X, Vec3::Y, Vec3::NEG_X, Vec3::NEG_Y].map(|way| POT + way * 0.0875);
+    let of_the_pot: Vec<Vec3> = (wall.into_iter())
+        .chain(HANDLES.map(|at| POT + at))
+        .map(|p| carried.position + carried.rotation * p)
+        .collect();
+    let mut found = vec![];
+    for (c, (camera, ..)) in CAMERAS.iter().enumerate() {
+        let seed = 10 * c as u64;
+        let seen = first_look(&device, &things, &rendered, (c, seed), &ready, 0.0);
+        let scene = seen.kept.scene();
+        let Some(ids) = pot_ids(scene, &rendered) else {
+            found.push((*camera, Err("the pot is not three objects".to_string())));
+            continue;
+        };
+        let [body, first, _] = ids;
+        // Object `id` as the look gave it: what it stands on, and how large the room it takes
+        // up is.
+        let read_as = |id: u32| {
+            let object = scene.objects.iter().find(|object| object.id == id);
+            let object = object.expect("an object of the look");
+            let on = match object.on {
+                Some(Support::Known(0)) => "the table".to_string(),
+                Some(Support::Object(under)) if scene.objects[under].id == body => {
+                    "the body".to_string()
+                }
+                other => format!("{other:?}"),
+            };
+            let ([across, along], _, half_height) = common::sizes(&object.shape);
+            let room = [across, along, half_height].map(|half| 200.0 * half);
+            let solid = object.solid;
+            format!(
+                "on {on}, {:.1} by {:.1} by {:.1} cm, solid: {solid}",
+                room[0], room[1], room[2]
+            )
+        };
+        println!(
+            "{camera}: the pot is {} objects: its body {}; its first handle {}; its second {}",
+            scene.objects.len(),
+            read_as(body),
+            read_as(ids[1]),
+            read_as(ids[2])
+        );
+        // What the look read of the three as one surface: every reading there once, those of
+        // any of the three flagged, each with the normal it has in its own object's surface.
+        let surface = |ids: &[u32]| {
+            let surface = seen.kept.surface_of(&device, ids).expect("a sound look");
+            surface.expect("the look read them")
+        };
+        let (whole, each) = (surface(&ids), ids.map(|id| surface(&[id])));
+        assert!(
+            each.iter().all(|one| one.points == whole.points),
+            "{camera}: the pot's surface is every reading once"
+        );
+        let flagged = |one: &Surface, i: usize| one.object[i].then_some(one.normals[i]);
+        let mut read = [0; 3];
+        for i in 0..whole.points.len() {
+            let of: Vec<usize> = (0..3).filter(|&k| each[k].object[i]).collect();
+            assert!(of.len() <= 1, "{camera}: a reading is two objects'");
+            assert_eq!(
+                flagged(&whole, i),
+                of.first().and_then(|&k| flagged(&each[k], i)),
+                "{camera}: reading {i} of the pot's surface"
+            );
+            for k in of {
+                read[k] += 1;
+            }
+        }
+        assert!(
+            read.iter().all(|&its| its > 100),
+            "{camera}: the surface holds {read:?} readings of the pot's three objects"
+        );
+        let held = pot_held(&seen.memory, ids);
+        let picked = (seen.memory)
+            .after(&[pot_picked(ids, &held)])
+            .expect("a pick of the pot");
+        let held_apart = |memory: &Memory| memory.objects().iter().all(|o| !ids.contains(&o.id));
+        for hand in [0, 1] {
+            assert_eq!(
+                picked.held(hand),
+                Some((first, &held)),
+                "{camera}: hand {hand} holds the pot"
+            );
+        }
+        assert!(
+            held_apart(&picked),
+            "{camera}: picked, the pot is among the objects: {:?}",
+            picked.objects()
+        );
+        // A world for a configuration is made for the robot holding the pot, its parts attached.
+        let step = Step {
+            at: &[&both],
+            ..Step::default()
+        };
+        let planned = picked.world(&device, &step).expect("a world, the pot held");
+        assert!(
+            planned.of.iter().all(|of| !matches!(of, Of::Object(_))),
+            "{camera}: picked, the world holds {:?}",
+            planned.of
+        );
+
+        // A look at `things`, the arms at `q`, after `memory`: what is wrong with it, and the
+        // memory after it. Thing `bare` of the pot must show.
+        let look = |stage: &str, things: &[Thing], q: &[f32], memory: &Memory, bare: usize| {
+            let rendered = render_masked(things);
+            let shown: usize = (rendered.iter())
+                .map(|frame| frame.shows.iter().filter(|s| **s == Some(bare)).count())
+                .sum();
+            assert!(
+                shown > 200,
+                "{camera}: {stage}, thing {bare} of the pot shows in {shown} pixels"
+            );
+            let arm = things.len() - 1;
+            let (_, after) = looked(&device, &rendered, arm, (c, seed + 5), q, memory, None);
+            let mut wrong = vec![];
+            for (thing, name) in POT_THINGS {
+                if an_object_of(after.kept.scene(), &rendered, thing) {
+                    wrong.push(format!("{stage}, the pot's {name} is an object"));
+                }
+            }
+            let planned = (after.memory)
+                .world(&device, &Step::default())
+                .expect("a world");
+            let grids = planned.of.iter().zip(&planned.world.obstacles);
+            let mut grids = grids.filter(|(of, _)| **of != Of::Known(0));
+            if grids.any(|(_, grid)| of_the_pot.iter().any(|p| grid.distance(*p).value < 0.0)) {
+                wrong.push(format!(
+                    "{stage}, the world holds an obstacle within the pot"
+                ));
+            }
+            (wrong, after)
+        };
+        let in_both = pot_scene(&robot, &both, Some(carried));
+        let (mut wrong, seen_held) = look("in both hands", &in_both, &both, &picked, 1);
+        let after = seen_held.memory;
+        assert!(
+            held_apart(&after) && after.held(1) == Some((first, &held)),
+            "{camera}: a look changes nothing of the hold"
+        );
+        // The look gives no surface of what it saw in the hands as several shapes, by the
+        // object's id or a part's, whatever hold it is asked by.
+        let of_one_shape = Held {
+            parts: vec![],
+            ..held.clone()
+        };
+        for id in [first, body] {
+            let surface = (seen_held.kept).surface_held(&device, id, &of_one_shape, &both);
+            assert!(
+                matches!(surface, Err(batchplan::Error::Input(_))),
+                "{camera}: a surface of object {id}, held as part of several shapes"
+            );
+        }
+
+        let let_go = Act::LetGo {
+            id: first,
+            at: held.object_pose(&robot, &both),
+            on: None,
+        };
+        // Hand 1 lets go, or hand 0, the one the pot is fixed to, whose hold is then hand 1's by
+        // its grasp: each the hold let go where it is and picked as the other hand holds it.
+        let in_hand_0 = Held {
+            also: vec![],
+            ..held.clone()
+        };
+        let in_hand_1 = Held {
+            hand: 1,
+            grasp: held.also[0].grasp,
+            also: vec![],
+            ..held.clone()
+        };
+        let lets_go = [(0, in_hand_0, &one, 3), (1, in_hand_1, &other, 2)];
+        for (keeps, alone, q, bare) in lets_go {
+            let free = 1 - keeps;
+            let one_hand = after
+                .after(&[let_go.clone(), pot_picked(ids, &alone)])
+                .expect("a hand lets go");
+            assert_eq!(one_hand.held(keeps), Some((first, &alone)), "{camera}");
+            assert!(
+                one_hand.held(free).is_none() && held_apart(&one_hand),
+                "{camera}: hand {free} let go, it holds {:?} and the objects are {:?}",
+                one_hand.held(free),
+                one_hand.objects()
+            );
+            let in_one = pot_scene(&robot, q, Some(carried));
+            let stage = format!("in hand {keeps} alone");
+            wrong.extend(look(&stage, &in_one, q, &one_hand, bare).0);
+        }
+        found.push((*camera, outcome(&wrong)));
+    }
+    verdict(
+        "a_thing_of_several_shapes_in_two_hands_is_no_object",
+        &found,
+    );
+}
+
+/// The pot picked by its first handle with its body and second handle as parts, then let go 5 cm
+/// off and turned 0.3 rad past half a turn about the vertical: each of the three is among the objects again
+/// under its id, the shape it was, where the let-go's pose and its place in the first handle's
+/// frame put it, which is where the turn about the pot's middle takes it, the parts standing on
+/// the first handle and that on the table, and no hand holds anything. A look at the pot there
+/// keeps the three ids; a look at the table without it leaves none of them. Lost, the pot is in
+/// no hand and none of the three is among the objects. Let go 4 cm nearer the arms and turned a
+/// quarter turn instead, the first handle behind the body, in a few pixels of the far view and
+/// none of the near, a look keeps the three ids too.
+#[test]
+fn a_thing_of_several_shapes_let_go_stands_where_its_frame_puts_each_part() {
+    let robot = two_pandas();
+    let device = Device::cpu(&robot).expect("a CPU device");
+    let ready = robot.default_q().to_vec();
+    let things = pot_scene(&robot, &ready, Some(Pose::IDENTITY));
+    let rendered = render_masked(&things);
+    let arm = things.len() - 1;
+    // Past half a turn, each handle stands near where the other stood, in the cameras' view.
+    let turn = Quat::from_rotation_z(std::f32::consts::PI + 0.3);
+    let by = Pose::new(POT + Vec3::new(-0.04, 0.03, 0.0) - turn * POT, turn);
+    // A part's place matters only where the let-go turns the pot: moved alone, each part is as
+    // far from the others whatever frame its place is taken in.
+    assert!(
+        turn.angle_between(Quat::IDENTITY) > 0.4,
+        "the let-go turns the pot"
+    );
+    let set_down = render_masked(&pot_scene(&robot, &ready, Some(by)));
+    for (thing, name) in POT_THINGS {
+        let shown = |frame: &Frame| frame.shows.iter().filter(|s| **s == Some(thing)).count();
+        let shown: usize = set_down.iter().map(shown).sum();
+        assert!(
+            shown > 100,
+            "set down, the pot's {name} shows in {shown} pixels"
+        );
+    }
+    let empty = render_masked(&pot_scene(&robot, &ready, None));
+    // Let go 4 cm nearer the arms and turned a quarter turn, the first handle behind the body.
+    let quarter = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+    let quarter = Pose::new(POT + Vec3::new(-0.04, 0.0, 0.0) - quarter * POT, quarter);
+    let behind = pot_scene(&robot, &ready, Some(quarter));
+    let behind_rendered = render_masked(&behind);
+    let shown = behind_rendered.each_ref().map(|frame| {
+        let first_handle = frame.shows.iter().filter(|s| **s == Some(POT_THINGS[1].0));
+        first_handle.count()
+    });
+    assert!(
+        shown[0] < 100 && shown[1] == 0,
+        "turned a quarter, the first handle shows in {shown:?} pixels of the far and near views"
+    );
+    let mut found = vec![];
+    for (c, (camera, ..)) in CAMERAS.iter().enumerate() {
+        let seed = 10 * c as u64;
+        let seen = first_look(&device, &things, &rendered, (c, seed), &ready, 0.0);
+        let Some(ids) = pot_ids(seen.kept.scene(), &rendered) else {
+            found.push((*camera, Err("the pot is not three objects".to_string())));
+            continue;
+        };
+        let [body, first, second] = ids;
+        let held = pot_held(&seen.memory, ids);
+        let picked = (seen.memory)
+            .after(&[pot_picked(ids, &held)])
+            .expect("a pick of the pot");
+        let stood = ids.map(|id| room_of(&seen.memory, id));
+        let let_go = Act::LetGo {
+            id: first,
+            at: by.mul_pose(stood[1].pose()),
+            on: Some(Under::Known(0)),
+        };
+        let down = picked.after(&[let_go]).expect("a let-go of the pot");
+        assert!(
+            down.held(0).is_none() && down.held(1).is_none(),
+            "{camera}: let go, a hand holds"
+        );
+        for ((id, stood), (_, name)) in ids.iter().zip(&stood).zip(POT_THINGS) {
+            let (stands, wanted) = (room_of(&down, *id), by.mul_pose(stood.pose()));
+            let at = stands.pose();
+            assert!(
+                at.position.distance(wanted.position) < 1e-5
+                    && at.rotation.dot(wanted.rotation).abs() > 1.0 - 1e-6,
+                "{camera}: the pot's {name} stands at {at:?}, not {wanted:?}"
+            );
+            assert_eq!(
+                stands.placed(Pose::IDENTITY),
+                stood.placed(Pose::IDENTITY),
+                "{camera}: the pot's {name} is the shape it was"
+            );
+        }
+        let on = |id: u32| {
+            let object = down.objects().iter().find(|object| object.id == id);
+            object.expect("the pot's object").on
+        };
+        let under = down.objects().iter().position(|object| object.id == first);
+        let under = under.map(Support::Object);
+        assert_eq!(on(first), Some(Support::Known(0)), "{camera}: on the table");
+        assert!(
+            on(body) == under && on(second) == under,
+            "{camera}: the parts stand on the first handle"
+        );
+        let lost = picked.after(&[Act::Lost { id: first }]).expect("a loss");
+        assert!(
+            lost.held(0).is_none()
+                && lost.held(1).is_none()
+                && lost.objects().iter().all(|o| !ids.contains(&o.id)),
+            "{camera}: lost, the pot is held or among the objects"
+        );
+
+        let mut wrong = vec![];
+        let (_, there) = looked(&device, &set_down, arm, (c, seed + 5), &ready, &down, None);
+        for ((thing, name), id) in POT_THINGS.into_iter().zip(ids) {
+            if id_of(there.kept.scene(), &set_down, thing) != Some(id) {
+                wrong.push(format!("set down, the pot's {name} does not keep its id"));
+            }
+        }
+        // The table alone: the arms are thing 1.
+        let (_, gone) = looked(&device, &empty, 1, (c, seed + 5), &ready, &down, None);
+        if (gone.memory.objects().iter()).any(|object| ids.contains(&object.id)) {
+            wrong.push("its place seen empty, the pot is among the objects".to_string());
+        }
+        let let_go = Act::LetGo {
+            id: first,
+            at: quarter.mul_pose(stood[1].pose()),
+            on: Some(Under::Known(0)),
+        };
+        let turned = picked.after(&[let_go]).expect("a let-go of the pot");
+        let (_, there) = looked(
+            &device,
+            &behind_rendered,
+            arm,
+            (c, seed + 5),
+            &ready,
+            &turned,
+            None,
+        );
+        for ((thing, name), id) in POT_THINGS.into_iter().zip(ids) {
+            if id_of(there.kept.scene(), &behind_rendered, thing) == Some(id) {
+                continue;
+            }
+            let kept = there.memory.objects().iter().any(|object| object.id == id);
+            let fresh = first_look(
+                &device,
+                &behind,
+                &behind_rendered,
+                (c, seed + 5),
+                &ready,
+                0.0,
+            );
+            let own = an_object_of(fresh.kept.scene(), &behind_rendered, thing);
+            wrong.push(format!(
+                "turned a quarter, the pot's {name} does not keep its id, which {} object has, and \
+                 a first look there makes {} object of it",
+                if kept { "an" } else { "no" },
+                if own { "an" } else { "no" }
+            ));
+        }
+        found.push((*camera, outcome(&wrong)));
+    }
+    verdict(
+        "a_thing_of_several_shapes_let_go_stands_where_its_frame_puts_each_part",
+        &found,
+    );
+}
+
+/// A thing of several shapes is picked with the parts named, whatever each stands on: a cube on
+/// the table, the plank on that cube and a second cube on the plank are held as one, the plank
+/// with the cubes as its parts, and let go, all three are among the objects again. What a memory
+/// does not model of such a thing is refused, never taken for something else: parts and shapes of
+/// the hold of different lengths, a part named twice, that is the object or that is not among
+/// the objects, a hold a restart brings back with parts, a hold that carries, a let-go, a loss or
+/// a pick of a part alone (each naming the object it is a part of), a thing set on such a hold,
+/// such a hold set on another, a hold of one shape said to have a part or a payload it has not by
+/// a thing set on it (each naming the field), and a surface of one.
+#[test]
+fn a_thing_of_several_shapes_is_its_parts_as_named_and_nothing_a_memory_does_not_model() {
+    let robot = panda_with_hands(&["ee_link", "panda_link4"]);
+    let device = Device::cpu(&robot).expect("a CPU device");
+    // Object 0 a cube on the table, object 1 the plank on it and object 2 a cube on the plank,
+    // each a hold the memory never saw let go there.
+    let stands = |id: u32, held: Held, y: f32, on: Under| {
+        let let_go = Act::LetGo {
+            id,
+            at: Pose::new(Vec3::new(0.5, y, 0.02), Quat::IDENTITY),
+            on: Some(on),
+        };
+        [
+            Act::Picked {
+                id,
+                parts: vec![],
+                held,
+            },
+            let_go,
+        ]
+    };
+    let mut acts = stands(0, cube_in(0), 0.2, Under::Known(0)).to_vec();
+    acts.extend(stands(1, plank(), 0.0, Under::Object(0)));
+    acts.extend(stands(2, cube_in(0), -0.2, Under::Object(1)));
+    let standing = memory(&device).after(&acts).expect("three things stand");
+    let cube = cube_in(0).object;
+    let beside = |y: f32| cube.placed(Pose::new(Vec3::new(0.0, y, 0.0), Quat::IDENTITY));
+    let whole = Held {
+        parts: vec![beside(0.2), beside(-0.2)],
+        ..plank()
+    };
+    let pick = |id: u32, parts: &[u32], held: &Held| Act::Picked {
+        id,
+        parts: parts.to_vec(),
+        held: held.clone(),
+    };
+    // Refused, naming `named`.
+    let refused_naming = |memory: &Memory, acts: &[Act], named: &str| match memory.after(acts) {
+        Err(batchplan::Error::Input(why)) => assert!(why.contains(named), "{why}"),
+        other => panic!("{acts:?} are taken: {other:?}"),
+    };
+    let lengths = "as long as each other";
+    refused_naming(&standing, &[pick(1, &[], &whole)], lengths);
+    refused_naming(&standing, &[pick(1, &[0], &whole)], lengths);
+    refused_naming(&standing, &[pick(1, &[0, 2], &plank())], lengths);
+    refused_naming(&standing, &[pick(1, &[0, 0], &whole)], "named once");
+    refused_naming(&standing, &[pick(1, &[1, 2], &whole)], "named once");
+    refused_naming(&standing, &[pick(1, &[0, 9], &whole)], "object 9");
+    refused_naming(&standing, &[pick(9, &[10, 11], &whole)], "a restart");
+    let carrying = Held {
+        carries: vec![beside(0.1)],
+        ..whole.clone()
+    };
+    refused_naming(&standing, &[pick(1, &[0, 2], &carrying)], "`Held::carries`");
+
+    // The plank stands on one part and the other stands on it: both leave with it as named.
+    let holding = (standing.after(&[pick(1, &[0, 2], &whole)])).expect("a pick with its parts");
+    assert_eq!(holding.held(0), Some((1, &whole)), "the hold as given");
+    assert!(holding.objects().is_empty(), "{:?}", holding.objects());
+    let at = Pose::IDENTITY;
+    let down = holding.after(&[Act::LetGo {
+        id: 1,
+        at,
+        on: Some(Under::Known(0)),
+    }]);
+    let down = down.expect("a let-go");
+    let mut ids: Vec<u32> = down.objects().iter().map(|object| object.id).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, [0, 1, 2], "let go, the plank and its parts stand");
+    refused_naming(
+        &holding,
+        &[Act::LetGo {
+            id: 0,
+            at,
+            on: None,
+        }],
+        "object 1",
+    );
+    refused_naming(&holding, &[Act::Lost { id: 2 }], "object 1");
+    let alone = Held {
+        hand: 1,
+        ..cube_in(0)
+    };
+    refused_naming(&holding, &[pick(0, &[], &alone)], "object 1");
+
+    // A cube in hand 1, object 3, set on the thing of several shapes, and that set on the cube.
+    let both = holding.after(&[pick(3, &[], &alone)]);
+    let both = both.expect("hand 1 holds a cube the memory never saw");
+    let onto = |id: u32, held: Held| Act::LetGo {
+        id,
+        at,
+        on: Some(Under::Held(Box::new(held))),
+    };
+    let under = Held {
+        carries: vec![beside(0.1)],
+        ..whole.clone()
+    };
+    refused_naming(&both, &[onto(3, under)], "several shapes");
+    let under = Held {
+        carries: vec![whole.object.clone()],
+        ..alone
+    };
+    refused_naming(&both, &[onto(1, under)], "several shapes");
+    // Nor is a hold of one shape made one of several, or given another payload, by a thing set
+    // on it: the plank in hand 0, object 10, and a cube in hand 1, object 11, set on it.
+    let plank_and_cube =
+        memory(&device).after(&[pick(10, &[], &plank()), pick(11, &[], &cube_in(1))]);
+    let plank_and_cube = plank_and_cube.expect("a hand each holds a thing the memory never saw");
+    let carrying_the_cube = |held: Held| Held {
+        carries: vec![cube.clone()],
+        ..held
+    };
+    let with_a_part = carrying_the_cube(Held {
+        parts: vec![beside(0.2)],
+        ..plank()
+    });
+    refused_naming(
+        &plank_and_cube,
+        &[onto(11, with_a_part)],
+        "whose `parts` differs",
+    );
+    let weighed = Inertial::solid(1.0, &plank().object).expect("a mass");
+    let weighing = carrying_the_cube(Held {
+        payload: Some(weighed),
+        ..plank()
+    });
+    refused_naming(
+        &plank_and_cube,
+        &[onto(11, weighing)],
+        "whose `payload` differs",
+    );
+
+    // No look gives a surface of it.
+    let locked = HashMap::new();
+    let stance = Stance {
+        q: robot.default_q(),
+        locked: &locked,
+        padding: 0.0,
+    };
+    let seen = observe(&device, &[], &stance, &holding).expect("a look that sees nothing");
+    let surface = seen
+        .kept
+        .surface_held(&device, 1, &whole, robot.default_q());
+    assert!(
+        matches!(&surface, Err(batchplan::Error::Input(why)) if why.contains("several shapes")),
+        "a surface of a hold of several shapes: {surface:?}"
+    );
 }
 
 /// A plank 6 by 30 cm and 3 cm thick, held by hand 0 from above near one end, the hand's frame
@@ -5053,10 +5732,12 @@ fn cube_on_the_plank(device: &Device) -> Memory {
     let acts = [
         Act::Picked {
             id: 0,
+            parts: vec![],
             held: plank(),
         },
         Act::Picked {
             id: 1,
+            parts: vec![],
             held: cube_in(1),
         },
         Act::LetGo {
@@ -5101,6 +5782,7 @@ fn a_thing_set_on_what_a_hand_holds_rides_on_it() {
     let both = riding.after(&[
         Act::Picked {
             id: 2,
+            parts: vec![],
             held: cube_in(1),
         },
         Act::LetGo {
@@ -5229,6 +5911,7 @@ fn what_rides_is_set_down_with_what_carries_it() {
     assert!(lost.objects().is_empty(), "{:?}", lost.objects());
     let off = Act::Picked {
         id: 1,
+        parts: vec![],
         held: cube_in(1),
     };
     let taken = riding
@@ -5286,6 +5969,7 @@ fn a_hold_said_otherwise_carries_what_rode_on_it() {
     let carrying = plank_carrying(&[RIDES_AT]);
     let again = Act::Picked {
         id: 0,
+        parts: vec![],
         held: carrying.clone(),
     };
     let otherwise = riding
@@ -5296,6 +5980,7 @@ fn a_hold_said_otherwise_carries_what_rode_on_it() {
     assert!(otherwise.objects().is_empty());
     let bare = Act::Picked {
         id: 0,
+        parts: vec![],
         held: plank(),
     };
     refused(&riding, &[let_go.clone(), bare.clone()]);
@@ -5313,6 +5998,7 @@ fn a_hold_said_otherwise_carries_what_rode_on_it() {
         .after(&[
             Act::Picked {
                 id: 2,
+                parts: vec![],
                 held: cube_in(1),
             },
             Act::LetGo {
@@ -5325,6 +6011,7 @@ fn a_hold_said_otherwise_carries_what_rode_on_it() {
     assert_eq!(two.riders(0), [1, 2]);
     let again = |riders: &[Vec3]| Act::Picked {
         id: 0,
+        parts: vec![],
         held: plank_carrying(riders),
     };
     for wrong in [[second, first], [first, second + Vec3::X * 0.5]] {
@@ -5334,6 +6021,7 @@ fn a_hold_said_otherwise_carries_what_rode_on_it() {
     assert_eq!(both.expect("as they rode").riders(0), [1, 2]);
     let off = Act::Picked {
         id: 1,
+        parts: vec![],
         held: cube_in(1),
     };
     let one = two.after(&[let_go, off, again(&[second])]);
@@ -5354,6 +6042,7 @@ fn a_hold_a_restart_brings_back_carries_its_riders() {
     let carrying = plank_carrying(&[first, second]);
     let back = nothing.after(&[Act::Picked {
         id: 4,
+        parts: vec![],
         held: carrying.clone(),
     }]);
     let back = back.expect("a hold a restart brings back, carrying");
@@ -5380,11 +6069,19 @@ fn a_hold_a_restart_brings_back_carries_its_riders() {
         carries: vec![Obstacle::sphere(RIDES_AT, 0.02)],
         ..plank()
     };
-    refused(&nothing, &[Act::Picked { id: 4, held: ball }]);
     refused(
         &nothing,
         &[Act::Picked {
             id: 4,
+            parts: vec![],
+            held: ball,
+        }],
+    );
+    refused(
+        &nothing,
+        &[Act::Picked {
+            id: 4,
+            parts: vec![],
             held: plank_carrying(&[Vec3::NAN]),
         }],
     );
@@ -5633,6 +6330,7 @@ fn a_surface_seen_standing_is_carried_where_a_hold_has_it() {
 fn holding_the_plank(device: &Device) -> Memory {
     let held = Act::Picked {
         id: 0,
+        parts: vec![],
         held: plank(),
     };
     memory(device)
@@ -5764,6 +6462,7 @@ fn readings_two_holds_reach_are_neither_holds() {
     };
     let both = holding_the_plank(&device).after(&[Act::Picked {
         id: 1,
+        parts: vec![],
         held: cube.clone(),
     }]);
     let both = both.expect("hand 1 holds the cube");
@@ -6089,6 +6788,7 @@ fn cubes_on_the_plank(device: &Device, at: &[Vec3]) -> Memory {
         let acts = [
             Act::Picked {
                 id,
+                parts: vec![],
                 held: cube_in(1),
             },
             Act::LetGo {
@@ -6494,6 +7194,7 @@ fn a_rider_thinner_than_the_noise_is_unseen() {
     let acts = [
         Act::Picked {
             id: 1,
+            parts: vec![],
             held: Held {
                 object: plate,
                 ..cube_in(1)

@@ -8,6 +8,49 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ## [Unreleased]
 
+### Added
+
+- A handover's meetings can tilt what is held: `MeetingOptions::tilts`, angles the giver's hand
+  points from straight down toward the taker's side, each at eight turns of the hand about its own
+  axis at every position `handover_poses` proposes. A quarter turn has the hands side on. The
+  meetings that keep the object as the giver holds it have the giver's hand straight down after a
+  pick from above and the taker's straight up under it, which arms over a table as high as their
+  shoulders do not reach: every candidate stops at `TaskStep::Reach`. The tilted meetings come
+  after those, only where asked for. In Python, `MeetingOptions(tilts=[...])` as the last argument
+  of `handover_poses`, which may be left out.
+- miru's `Memory` holds a thing of several shapes that a look gave as an object each, as a pot
+  and its two handles: `Act::Picked` names the objects the hold's other shapes are (`parts`, as
+  many as `Held::parts`), whatever each stands on. They leave the objects with it, each
+  look's mask leaves them out, a let-go sets each down under its id where the pick's frame puts
+  it (where a place plan's `TaskPlan::carried` has it), and a hand of two that lets go is the
+  hold said otherwise, as before. Not modelled, and refused: a thing set on such a hold or such
+  a hold on another, `Kept::surface_held` of one, one a restart brings back, and
+  `Observed::picked` with one (`miru/docs/status.md`).
+- miru's `Kept::surface_of(device, ids)`: what a look read of several objects as one surface,
+  for `grasps_on` of a thing picked as one.
+
+### Changed
+
+- **Breaking:** a pose out of reach says which hand misses and by how far.
+  `PlanFailure::GoalUnreachable` and `IkFailure::Unreachable` carry `hands`, a `HandResidual` for
+  each hand the IK targeted, in hand order: at the seed nearest the poses, but a hand that misses
+  there, other than the one that misses most, at the seed nearest its own pose. So the hands not
+  `converged` miss, the one with the largest error at the seed nearest all the poses and any other
+  at every seed. A task's candidate stopped at `TaskStep::Reach` as `ToolPathStop::Unreachable`
+  fills `hands` the same way, each entry naming its hand (a handover's giver and taker, both hands
+  of a pick by two). They are measured by forward kinematics on the host, from configurations IK
+  returned, only for what failed. Match the variants as
+  `PlanFailure::GoalUnreachable { .. }` and `IkFailure::Unreachable { .. }`, or with `{ hands }`
+  to read them. `HandResidual` now lives in `ik` (`batchplan::ik::HandResidual`;
+  `batchplan::HandResidual` is unchanged). In Python, `PlanFailure.GoalUnreachable` and
+  `IkFailure.Unreachable` have the same `hands`.
+- **Breaking:** `handover_poses` takes `&MeetingOptions` (`MeetingOptions::default()` for the
+  meetings it gave before, which are `Handover::new`'s still).
+- **Breaking:** miru's `Act::Picked` gains `parts`: a literal sets `parts: vec![]` for a thing of
+  one shape, which is picked as before, with as many allocations, in about 160 ns of
+  `Memory::after` where it took 125 (one pick among three objects, on one core of a Ryzen AI
+  Max+ 395).
+
 ## [0.17.0] - 2026-12-02
 
 ### Added

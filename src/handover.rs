@@ -5,9 +5,9 @@
 //! [`handover_grasps`] propose the meetings and the grasps.
 
 use std::collections::HashMap;
-use std::f32::consts::PI;
+use std::f32::consts::{PI, TAU};
 
-use glam::{Quat, Vec2, Vec3};
+use glam::{Mat3, Quat, Vec2, Vec3};
 
 use crate::constraint::HandConstraint;
 use crate::device::{Device, Worlds};
@@ -63,7 +63,7 @@ impl Handover {
         let start = start.into();
         Self {
             world,
-            meetings: handover_poses(robot, &start, &held, to),
+            meetings: handover_poses(robot, &start, &held, to, &MeetingOptions::default()),
             grasps: handover_grasps(&held),
             start,
             held,
@@ -312,19 +312,41 @@ pub fn handover_grasps(held: &Held) -> Vec<Pose> {
         .collect()
 }
 
+/// How [`handover_poses`] proposes meetings.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MeetingOptions {
+    /// Angles the giver's hand points from straight down toward the taker's side (radians), for
+    /// meetings that turn the object as well: none by default. The meetings that keep the
+    /// object's tilt have the giver's hand as `start` has it: straight down after a pick from
+    /// above, and the taker's straight up under it. With a quarter turn here the hands meet side
+    /// on instead, each reaching in level from its own side, however the object was picked up.
+    /// For each angle, at every position, the giver's hand comes at eight turns about its own z
+    /// axis, the first with its closing direction in the upright plane through the shoulders,
+    /// since which turns an arm reaches depends on its wrist. These meetings come after the ones
+    /// that keep the tilt.
+    pub tilts: Vec<f32>,
+}
+
 /// Poses of `held`'s object where hand `to` may take it from the hand that holds it, for
 /// [`Handover::meetings`]. The two arms' shoulders, the first links on the way to each hand that
 /// the other hand's joints do not move, are taken where `start` has them, and the object goes where
 /// both reach, in front of them halfway between: 30, 45 and 60% of the way out to where either
 /// reaches no further, level with the shoulders, 0.3 rad above, or 0.3 or 0.6 rad below. At each it
 /// keeps its tilt in the giver's hand at `start`, turned about the
-/// vertical so that the end the giver holds faces the giver, and 0.4 rad either way. None where
-/// the shoulders stand above one another, or `start` or the hands do not fit the robot.
+/// vertical so that the end the giver holds faces the giver, and 0.4 rad either way; then, at each
+/// again, it is turned for each of [`MeetingOptions::tilts`]. None where the shoulders stand above
+/// one another, or `start`, the hands or a tilt do not fit the robot.
 #[must_use]
-pub fn handover_poses(robot: &Robot, start: &[f32], held: &Held, to: usize) -> Vec<Pose> {
+pub fn handover_poses(
+    robot: &Robot,
+    start: &[f32],
+    held: &Held,
+    to: usize,
+    o: &MeetingOptions,
+) -> Vec<Pose> {
     let from = held.hand;
     let hands = robot.hands();
-    let finite = start.iter().all(|v| v.is_finite());
+    let finite = start.iter().chain(&o.tilts).all(|v| v.is_finite());
     if start.len() != robot.dof() || !finite || from >= hands || to >= hands || from == to {
         return vec![];
     }
@@ -386,12 +408,30 @@ pub fn handover_poses(robot: &Robot, start: &[f32], held: &Held, to: usize) -> V
     } else {
         face.y.atan2(face.x) - end.y.atan2(end.x)
     };
-    let mut poses = vec![];
+    let mut centers = vec![];
     for out in MEETING_OUT {
         for rise in MEETING_RISE {
-            let center = middle + radius * out * (forward * rise.cos() + Vec3::Z * rise.sin());
-            for turn in MEETING_TURNS {
-                let rotation = Quat::from_rotation_z(yaw + turn) * object.rotation;
+            centers.push(middle + radius * out * (forward * rise.cos() + Vec3::Z * rise.sin()));
+        }
+    }
+    let mut poses = vec![];
+    for &center in &centers {
+        for turn in MEETING_TURNS {
+            let rotation = Quat::from_rotation_z(yaw + turn) * object.rotation;
+            poses.push(Pose::new(center, rotation.normalize()));
+        }
+    }
+    // The giver's hand `tilt` from straight down toward the taker's side, which is level, and its
+    // closing direction in the upright plane through the two; then turned about its own z axis.
+    let inward = level.cross(Vec3::Z);
+    for &tilt in &o.tilts {
+        let (sin, cos) = tilt.sin_cos();
+        let (points, closes) = (sin * inward - cos * Vec3::Z, cos * inward + sin * Vec3::Z);
+        let hand = Quat::from_mat3(&Mat3::from_cols(closes.cross(points), closes, points));
+        for &center in &centers {
+            for turn in 0..TILTED_TURNS {
+                let about = Quat::from_axis_angle(points, TAU * turn as f32 / TILTED_TURNS as f32);
+                let rotation = about * hand * held.grasp.rotation.inverse();
                 poses.push(Pose::new(center, rotation.normalize()));
             }
         }
@@ -404,6 +444,8 @@ pub fn handover_poses(robot: &Robot, start: &[f32], held: &Held, to: usize) -> V
 const MEETING_OUT: [f32; 3] = [0.3, 0.45, 0.6];
 const MEETING_RISE: [f32; 4] = [0.0, 0.3, -0.3, -0.6];
 const MEETING_TURNS: [f32; 3] = [0.0, 0.4, -0.4];
+/// How many turns about its own z axis the giver's hand takes at each tilted meeting.
+const TILTED_TURNS: usize = 8;
 /// How [`handover_poses`] samples each arm's reach.
 const REACH_SAMPLES: usize = 64;
 const REACH_SEED: u64 = 0x6a6f_696e;

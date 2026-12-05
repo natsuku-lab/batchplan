@@ -1,7 +1,8 @@
 # Grips of what was seen
 
 How to plan a grip on part of a measured thing, a turn of a control, a lift out of a container,
-and a place onto what a hand holds. Each call's rustdoc has its full contract.
+a place onto what a hand holds, and a pick of a thing the look gives as several objects. Each
+call's rustdoc has its full contract.
 
 ## Which object a point is on
 
@@ -145,6 +146,37 @@ its camera's deviations: there is a window of readings in the thing's place, on 
 inside it, and on nothing else of the hold; gone, failing that, a window of readings where their
 rays left the place, past it or onto its carrier where the place is longer along the ray than
 twice the allowance ([status](status.md#what-rides-on-a-held-thing)).
+
+## A thing the look gives as several objects
+
+A look gives a pot as its body and each handle, an object each, and which of them stands on
+which is the camera's to say ([status](status.md#a-thing-of-several-shapes)). To pick it up as
+one thing, by a handle in each hand:
+
+- **Grasps.** `kept.surface_of(&device, &[body, first, second])?` is what the look read of the
+  three as one surface, for `grasps_on`: a grasp closes on the readings of any of them, and none
+  is in another's way.
+- **The pick.** Plan batchplan's `pick` against `seen.memory.world(&device, &step)?`, the step
+  going into none of the three, so that each is one obstacle: `Pick::object` the obstacle of the
+  object the grasps are in the frame of, `Pick::parts` the obstacles of the others, and the
+  second hand's grasps in `Pick::also`. Obstacle `i` stands for an object where
+  `planned.of[i] == Of::Object(id)`.
+- **Telling the memory.** `Act::Picked { id, parts, held }` with the plan's hold: `id` the
+  object of `Pick::object`, and `parts[k]` the object whose shape `held.parts[k]` is. The three
+  leave the objects, `seen.memory.held(hand)` gives the hold for each hand, and each look leaves
+  the whole thing out.
+- **Setting it down.** After a place of that hold, `Act::LetGo { id, at, on }` with `at` the
+  pose of the plan's `TaskPlan::placed`: each of the three is among the objects again under its
+  id, where the plan's `placed` and `carried` have them.
+- **One hand lets go.** Let the thing go where it is and pick it as it is held then, in one
+  `after`: `Act::LetGo { id, at: held.object_pose(&robot, &q), on: None }`, then `Act::Picked`
+  with the same `parts` and the hold without that hand. Where that hand is `held.hand`, the one
+  the thing is fixed to, it is fixed to the hand that keeps it: the same `id`, and the hold
+  `Held { hand: grip.hand, grasp: grip.grasp, also, ..held }`, `grip` that hand's of
+  `held.also` and `also` the rest.
+
+A part that is not solid is held as the room it takes up, and what a memory does not model of
+such a hold is refused ([status](status.md#a-thing-of-several-shapes)).
 
 ## What the evidence covers
 

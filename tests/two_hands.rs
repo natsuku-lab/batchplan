@@ -1282,6 +1282,280 @@ fn two_hands_pick_carry_and_place_the_bar() {
     assert_eq!(placed.placed, Some(held.object.placed(release)));
 }
 
+/// Where the pot of `pot_on_the_table` stands at the pick, its body's center; where it is carried
+/// to, turned `TURNED` about the vertical; and where it is set down, 10 cm under that.
+const POT_AT: Vec3 = Vec3::new(0.38, 0.0, 0.25);
+const CARRIED_TO: Vec3 = Vec3::new(0.64, 0.0, 0.35);
+const TURNED: f32 = -0.15;
+
+/// A table whose top is at 0.2 m (obstacle 0); a post standing on it (1); and a pot on it at
+/// `POT_AT`: its body (2) 16 cm square and 10 cm tall, wider than either hand opens, and a handle
+/// sticking out of it at its rim 7 cm along +y (3) and along -y (4), 2.4 cm wide and 2 cm thick.
+/// The post stands where the straight way between the ends of the pot's carry takes the +y
+/// handle, and the body passes it.
+fn pot_on_the_table() -> World {
+    let table = Obstacle::cuboid(Vec3::new(0.5, 0.0, 0.1), Vec3::new(0.3, 0.5, 0.1));
+    let post = Obstacle::cuboid(
+        Vec3::new(0.51, 0.155, 0.3025),
+        Vec3::new(0.01, 0.035, 0.1025),
+    );
+    let body = Obstacle::cuboid(POT_AT, Vec3::new(0.08, 0.08, 0.05));
+    let handle = |side: f32| {
+        let at = POT_AT + Vec3::new(0.0, 0.115 * side, 0.04);
+        Obstacle::cuboid(at, Vec3::new(0.012, 0.035, 0.01))
+    };
+    World::new(vec![table, post, body, handle(1.0), handle(-1.0)])
+}
+
+/// Hand `hand`'s grasp of its handle of the pot, in the body's frame: the left's (hand 0) at +y,
+/// the right's at -y, from above, 2 cm out from the body, its fingers closed across the handle.
+fn on_its_handle(hand: usize) -> Hold {
+    let (side, arm) = if hand == 0 {
+        (1.0, "left_")
+    } else {
+        (-1.0, "right_")
+    };
+    let closed =
+        ["panda_finger_joint1", "panda_finger_joint2"].map(|j| (format!("{arm}{j}"), 0.012));
+    Hold {
+        pose: Pose::new(
+            Vec3::new(0.0, 0.1 * side, 0.04),
+            common::upright(FRAC_PI_2 * side),
+        ),
+        locked: HashMap::from(closed),
+        cost: 0.0,
+    }
+}
+
+/// Whether `obstacle` reaches into the box `shape`, at points 5 mm apart through it.
+fn reaches_into(obstacle: &Obstacle, shape: &Obstacle) -> bool {
+    let Obstacle::Cuboid { half_extents, .. } = *shape else {
+        panic!("a box, not {shape:?}");
+    };
+    let at = shape.pose();
+    let cells = (2.0 * half_extents / 0.005).ceil();
+    let grid = (0..=cells.x as u32).flat_map(|i| {
+        (0..=cells.y as u32).flat_map(move |j| {
+            (0..=cells.z as u32).map(move |k| Vec3::new(i as f32, j as f32, k as f32))
+        })
+    });
+    let mut points =
+        grid.map(|c| at.position + at.rotation * (half_extents * (2.0 * c / cells - 1.0)));
+    points.any(|p| obstacle.distance(p).value < 0.0)
+}
+
+/// A pot measured as a body and two handles, picked up by two hands, each closing on a handle of
+/// its own (`Pick::object` the body, `Pick::parts` the handles, `Pick::also` the right hand's
+/// grasp), carried past a post and set down further along the table. The pick's hold has both
+/// handles where they stand on the body, and the right hand's grip; along the lift, sampled at
+/// 1 kHz, no link of the robot meets the table, the post or the pot, but the fingers the pot, both
+/// hands' closed on their handles. A plan holding that hold to the left hand's pose keeps the right
+/// hand within a pin's floors of its grasp and both handles out of the table and the post, where
+/// the straight path between the carry's ends takes the +y handle through the post. The place
+/// sets the body and both handles down where it lets go, and both hands back off clear of them.
+#[test]
+fn two_hands_pick_carry_and_place_a_pot_by_its_handles() {
+    let robot = common::two_pandas().unwrap();
+    let n = robot.dof();
+    let o = TaskOptions::default();
+    let scene = pot_on_the_table();
+    let (body, handles) = (&scene.obstacles[2], &scene.obstacles[3..]);
+    let around = World::new(scene.obstacles[..2].to_vec());
+    let on_the_body: Vec<Pose> = (handles.iter())
+        .map(|handle| body.pose().inverse().mul_pose(handle.pose()))
+        .collect();
+    let pick = Pick {
+        parts: vec![3, 4],
+        also: Some(HandGrasps {
+            hand: 1,
+            grasps: vec![on_its_handle(1)],
+        }),
+        support: vec![0],
+        ..Pick::new(0, robot.default_q(), 2, [on_its_handle(0)])
+    };
+    let fingers: Vec<&str> = [0, 1]
+        .into_iter()
+        .flat_map(|hand| robot.finger_links(hand))
+        .collect();
+    for device in common::devices(&robot) {
+        let name = device.name();
+        let worlds = device.upload(&[scene.clone(), around.clone()]).unwrap();
+        let picked = batchplan::pick(&device, &worlds, std::slice::from_ref(&pick), &o).unwrap();
+        let picked = picked.outcomes[0].as_ref();
+        let picked = &picked.unwrap_or_else(|failure| panic!("{name}: {failure}"))[0];
+        let held = picked.held.clone().expect("a pick holds what it picks up");
+        assert_eq!(
+            held.object,
+            body.placed(Pose::IDENTITY),
+            "{name}: the hold is of the body"
+        );
+        assert_eq!(held.parts.len(), 2, "{name}: the hold has both handles");
+        let parts = held.parts.iter().zip(handles.iter().zip(&on_the_body));
+        for (part, (handle, at)) in parts {
+            assert_eq!(
+                part.placed(Pose::IDENTITY),
+                handle.placed(Pose::IDENTITY),
+                "{name}: a handle's shape"
+            );
+            let got = part.pose().position;
+            assert!(
+                got.distance(at.position) < 1e-6,
+                "{name}: a handle at {got} on the body, not {}",
+                at.position
+            );
+        }
+        let second = Grip {
+            hand: 1,
+            grasp: on_its_handle(1).pose,
+        };
+        assert_eq!(held.also, [second], "{name}: the right hand's grip");
+        // The body and its handles where the hands holding them have them at `q`.
+        let pot_at = |q: &[f32]| {
+            let moved = held.object_pose(&robot, q).mul_pose(body.pose().inverse());
+            scene.obstacles[2..]
+                .iter()
+                .map(move |shape| shape.transformed(moved))
+        };
+
+        // Along the lift the fingers alone touch the pot, on the robot with them closed on it.
+        let gripping = device
+            .with_robot(&robot.relock(&held.locked).unwrap())
+            .unwrap();
+        let lift = picked.depart.sample(1000.0).unwrap();
+        let lifting: Vec<World> = (lift.positions.chunks(n))
+            .map(|q| {
+                let mut world = around.clone();
+                world.obstacles.extend(pot_at(q));
+                let pot = 2..world.obstacles.len();
+                world.touch = pot
+                    .map(|k| batchplan::Touch::new(k, fingers.iter().copied()))
+                    .collect();
+                world
+            })
+            .collect();
+        let mut grasped = lifting[0].clone();
+        grasped.touch.clear();
+        let grasped = gripping.upload(&[grasped]).unwrap();
+        let met = gripping.contacts(&grasped, &[0], &lift.positions[..n], 0.0);
+        let met = met.unwrap().remove(0);
+        for hand in [0, 1] {
+            let closes = |contact: &Contact| {
+                matches!(contact, Contact::World { link, obstacle, .. }
+                    if *obstacle == 3 + hand && robot.finger_links(hand).contains(&link.as_str()))
+            };
+            assert!(
+                met.iter().any(closes),
+                "{name}: hand {hand}'s fingers close on its handle: {met:?}"
+            );
+        }
+        let items: Vec<u32> = (0..lifting.len() as u32).collect();
+        let lifting = gripping.upload(&lifting).unwrap();
+        let met = gripping.contacts(&lifting, &items, &lift.positions, 0.0);
+        let met = met.unwrap();
+        let first = met.iter().position(|contacts| !contacts.is_empty());
+        assert!(
+            first.is_none(),
+            "{name}: at {first:?} ms the lift meets {:?}",
+            first.map(|k| &met[k])
+        );
+
+        // The carry, and the straight path between its ends.
+        let start = picked.end().to_vec();
+        let goal = Pose::new(CARRIED_TO, Quat::from_rotation_z(TURNED)).mul_pose(held.grasp);
+        let problem = PlanProblem {
+            holding: Some(held.clone()),
+            ..PlanProblem::new(1, start.clone(), Goal::Poses(vec![Some(goal), None]))
+        };
+        let planned = batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default());
+        let planned = planned.unwrap();
+        let carried = planned.best(0);
+        let carried = carried.unwrap_or_else(|| panic!("{name}: {:?}", planned.failures));
+        let carried = carried.to_vec();
+        // Whether a handle reaches into one of `obstacles` along `path`'s control points.
+        let handles_meet = |path: &[f32], obstacles: &[Obstacle]| {
+            let timed = Trajectory::try_new(&robot, path, 1.0).unwrap();
+            let timed = timed.sample(1000.0).unwrap();
+            let mut states = timed.positions.chunks(n);
+            states.any(|q| {
+                pot_at(q).skip(1).any(|handle| {
+                    (obstacles.iter()).any(|obstacle| reaches_into(obstacle, &handle))
+                })
+            })
+        };
+        let (away, turned) = strays_from(&robot, &held, &carried);
+        assert!(
+            away <= 2e-3 + 1e-5 && turned <= 0.02 + 1e-4,
+            "{name}: the carry moves the right hand {:.2} mm and {turned:.4} rad off its grasp",
+            away * 1e3
+        );
+        assert!(
+            !handles_meet(&carried, &around.obstacles),
+            "{name}: a handle meets the table or the post"
+        );
+        // A spline whose control points repeat each end three times, with the point midway
+        // between, runs straight between them.
+        let (first, last) = (&carried[..n], &carried[carried.len() - n..]);
+        let midway: Vec<f32> = first.iter().zip(last).map(|(a, b)| 0.5 * (a + b)).collect();
+        let straight = [first, first, first, &midway, last, last, last].concat();
+        assert!(
+            handles_meet(&straight, &around.obstacles[1..2]),
+            "{name}: the straight path between the carry's ends keeps the handles clear of the post"
+        );
+
+        let end = &carried[carried.len() - n..];
+        let release = Pose::new(CARRIED_TO - Vec3::Z * 0.1, Quat::from_rotation_z(TURNED));
+        let place = Place {
+            support: vec![0],
+            ..Place::new(1, end.to_vec(), held.clone(), [release])
+        };
+        let placed = batchplan::place(&device, &worlds, &[place], &o).unwrap();
+        let plans = placed.outcomes[0].as_ref();
+        let plans = plans.unwrap_or_else(|failure| panic!("{name}: {failure}"));
+        for plan in plans {
+            assert_eq!(
+                plan.placed,
+                Some(body.placed(release)),
+                "{name}: the body set down where the hands let go"
+            );
+            let [left, right] = &plan.carried[..] else {
+                panic!("{name}: carried {:?}", plan.carried);
+            };
+            let set_down = [left, right]
+                .into_iter()
+                .zip(handles.iter().zip(&on_the_body));
+            for (set, (handle, at)) in set_down {
+                assert_eq!(
+                    set.placed(Pose::IDENTITY),
+                    handle.placed(Pose::IDENTITY),
+                    "{name}: a handle's shape"
+                );
+                let (got, wanted) = (set.pose(), release.mul_pose(*at));
+                assert!(
+                    got.position.distance(wanted.position) < 1e-5
+                        && got.rotation.dot(wanted.rotation).abs() > 1.0 - 1e-6,
+                    "{name}: a handle set down at {got:?}, not {wanted:?}"
+                );
+            }
+            // Both hands back off, the fingers open, clear of the pot where it stands.
+            let mut there = around.clone();
+            there
+                .obstacles
+                .extend(plan.placed.iter().chain(&plan.carried).cloned());
+            let there = device.upload(&[there]).unwrap();
+            let away = plan.depart.sample(1000.0).unwrap();
+            let samples = away.positions.len() / n;
+            let met = device.contacts(&there, &vec![0; samples], &away.positions, 0.0);
+            let met = met.unwrap();
+            let first = met.iter().position(|contacts| !contacts.is_empty());
+            assert!(
+                first.is_none(),
+                "{name}: at {first:?} ms backing off meets {:?}",
+                first.map(|k| &met[k])
+            );
+        }
+    }
+}
+
 /// What a task's plans come to, to tell two calls' apart: each plan's candidate, cost and
 /// motions' control points.
 fn plans_of(outcome: &Result<Vec<TaskPlan>, TaskFailure>) -> Vec<(usize, f32, Vec<Vec<f32>>)> {

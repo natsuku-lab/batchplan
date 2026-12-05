@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use batchplan::{
-    CollisionModel, DepthImage, Device, Gripper, GripperCalibration, Held, Intrinsics, Obstacle,
-    Part, Pose, Robot, RobotOptions, SdfGrid, SphereOptions,
+    CollisionModel, DepthImage, Device, Gripper, GripperCalibration, Held, IkOptions, IkProblem,
+    Intrinsics, Obstacle, Part, Pose, Robot, RobotOptions, SdfGrid, SphereOptions, World,
 };
 use glam::{Mat3, Quat, Vec2, Vec3};
 use miru::{Noise, Shape, View};
@@ -136,6 +136,21 @@ pub fn two_pandas() -> Robot {
         })
         .collect();
     Robot::assemble(&parts, &options).expect("two Pandas")
+}
+
+/// The configuration of a robot of two hands nearest `ready` with each hand at its target, in a
+/// world of the table alone.
+pub fn holding_at(device: &Device, ready: &[f32], targets: [Pose; 2]) -> Vec<f32> {
+    let table_only = device.upload(&[World::new(vec![known(&table())])]);
+    let table_only = table_only.expect("a world");
+    let problem = IkProblem {
+        seed: Some(ready.to_vec()),
+        targets: targets.map(Some).to_vec(),
+        ..IkProblem::new(0, Pose::IDENTITY)
+    };
+    let solved = batchplan::solve_ik(device, &table_only, &[problem], &IkOptions::default());
+    let solved = solved.expect("a sound problem");
+    solved.nearest(0, ready).expect("both hands reach").to_vec()
 }
 
 /// A hold by hand `hand` of the box `shape` from above, `off` along its longer side from its
@@ -371,6 +386,45 @@ pub fn turned(thing: Thing, about: Vec3, rotation: Quat) -> Thing {
         color,
         solid: None,
     }
+}
+
+/// `thing` moved rigidly by `by`.
+pub fn moved(thing: Thing, by: Pose) -> Thing {
+    let Thing {
+        distance, color, ..
+    } = thing;
+    Thing {
+        distance: Box::new(move |p: Vec3| distance(by.rotation.inverse() * (p - by.position))),
+        color,
+        solid: None,
+    }
+}
+
+/// Where the body of [`pot`] has its middle, standing on the table.
+pub const POT: Vec3 = Vec3::new(0.5, 0.0, 0.06);
+
+/// Where each of the pot's handles has its middle from the body's: at its rim, toward the arm
+/// of hand 0 of [`two_pandas`] and toward hand 1's.
+pub const HANDLES: [Vec3; 2] = [Vec3::new(0.0, 0.108, 0.04), Vec3::new(0.0, -0.108, 0.04)];
+
+/// A pot moved by `by` from where it stands on the table ([`POT`]), as the three things a mask
+/// model gives a mask each: its body, a hollow can 18 cm across and 12 cm tall with a wall and a
+/// floor 5 mm through, and a handle 4 cm square and 1.6 cm thick at each side of its rim
+/// ([`HANDLES`]), the first and the second.
+pub fn pot(by: Pose) -> [Thing; 3] {
+    let body = without(
+        can(POT, 0.09, 0.06, [60, 60, 70]),
+        can(POT + Vec3::Z * 0.005, 0.085, 0.06, [60, 60, 70]),
+    );
+    let handle = |at: Vec3| block(POT + at, Vec3::new(0.02, 0.02, 0.008), [20, 20, 20]);
+    [body, handle(HANDLES[0]), handle(HANDLES[1])].map(|thing| moved(thing, by))
+}
+
+/// Where each hand's IK frame takes the standing pot by a handle, from above its middle with
+/// the fingers closing along x.
+pub fn at_the_handles() -> [Pose; 2] {
+    let from_above = Quat::from_mat3(&Mat3::from_cols(Vec3::Y, Vec3::X, Vec3::NEG_Z));
+    HANDLES.map(|at| Pose::new(POT + at, from_above))
 }
 
 /// A table whose top is the plane z = 0, 1.2 m square around (0.5, 0).

@@ -29,6 +29,7 @@
 //! | [`Memory::after`] | The memory after acts: a pick, a let-go, a push, a loss ([`Act`]). |
 //! | [`Memory::world`] | The world to plan a [`Step`] against, each obstacle named ([`Of`]). |
 //! | [`Kept::surface`] | An object's readings, for `grasps_on`, `rests_on` and `falls_into`. |
+//! | [`Kept::surface_of`] | The readings of several objects picked as one thing, for `grasps_on`. |
 //! | [`Kept::surface_about`] | Every reading about a point, for a place into what stands there. |
 //! | [`Kept::surface_held`] | What a hand holds as a surface where a hold has it, to place onto. |
 //! | [`Kept::riding`] | Whether what rides on what a hand holds was seen there, unseen or gone. |

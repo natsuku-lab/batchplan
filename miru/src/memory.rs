@@ -133,7 +133,34 @@ pub enum Act {
     /// let go, it changed hands), let it go where it is and pick it as it is held then, in one
     /// [`Memory::after`]. A hold the memory never saw as an object, of a shape other than a box
     /// or a cylinder, has no let-go, and so cannot be told held otherwise: it can only be lost.
-    Picked { id: u32, held: Held },
+    ///
+    /// A thing of several shapes that a look gave as an object each, as a pot and its two
+    /// handles, is picked as one. `id` is the object the hold's frame is in (a pick's
+    /// `Pick::object`, whose shape `held.object` is), and `parts` are the ids of the objects its
+    /// other shapes are (a pick's `Pick::parts`, by [`Planned::of`]), each named once. `parts`
+    /// and `Held::parts` name the same parts, so they are as long as each other, which is
+    /// checked; their order is not read, for a let-go sets each part down by the memory's own
+    /// shape of it, and the hold's shapes are read only as batchplan's mask and attachment read
+    /// them, as one thing. An object the world gives as several obstacles, as a solid box open at
+    /// the top, is a part by one shape of the hold, as its room is, or cannot be one.
+    ///
+    /// The parts are taken as named, whatever each stands on: a look reads a handle as standing
+    /// on the pot's body or on the table by what its camera shows under it, and `id` may itself
+    /// stand on a part. They leave the objects with `id`, and so does what stands on any of
+    /// them, in turn, which is forgotten. The hold keeps each part as the object it was, where it
+    /// stood in the object's frame as the memory's shapes had them, and a let-go sets them down
+    /// with it under their ids ([`Act::LetGo`]). Each look's mask leaves them out with it. No
+    /// hand holds a part by itself: [`Memory::held`] gives the hold under `id`, and a pick, a
+    /// let-go or a loss of a part's id is refused, naming `id`. Refused as well: `parts` and
+    /// `Held::parts` of different lengths, naming both; a part that is `id`, that is named twice
+    /// or that is not among the objects; an `id` that is not among the objects, as what rides or
+    /// a hold a restart brings back; and a hold that carries (`Held::carries`), for nothing
+    /// rides on a hold of several shapes ([`Under::Held`]). Empty: a thing of one shape.
+    Picked {
+        id: u32,
+        parts: Vec<u32>,
+        held: Held,
+    },
     /// The hand that holds object `id` set it down, its frame (its shape's middle, turned as the
     /// shape was) at `at`: where a place plan's held object lies when it is let go. It is among
     /// the objects again with its id, its shape placed there, unseen, and the next look answers
@@ -155,10 +182,16 @@ pub enum Act {
     /// read gone is lost when the caller says so ([`Act::Lost`] of its id), and a look that sees
     /// the thing elsewhere finds it under a new id.
     ///
+    /// Its parts ([`Act::Picked`]) are set down with it: each among the objects again under its
+    /// id, its shape where `at` and its place in the object's frame put it, standing on the
+    /// object and unseen, so that a push or a pick of the object's id carries them along until a
+    /// look answers for each. For a hold a pick of batchplan's gave, set down by a place of its,
+    /// they are where the plan's `TaskPlan::carried` has the parts.
+    ///
     /// What rode on it ([`Memory::riders`]) is set down with it: each among the objects again
     /// under its id, its shape where `at` and its place in the object's frame
-    /// (`Held::carries`) put it, the place a place plan's `TaskPlan::carried` gives after the
-    /// object's parts (`Held::parts`, none for a hold a memory takes), standing on it and unseen.
+    /// (`Held::carries`) put it, the place a place plan's `TaskPlan::carried` gives, standing on
+    /// it and unseen.
     ///
     /// Where it is not solid the map holds it, and the room it takes up where it lies is never
     /// seen, as a push leaves it, until a look reads it there; so for each thing that rode on it.
@@ -169,11 +202,11 @@ pub enum Act {
     },
     /// The hand that holds object `id` lost it where nothing knows: it dropped, slipped, or was
     /// let go in the air. It is in no hand and among no objects, and the next look finds it under
-    /// whatever id it gives. What rode on it is lost with it. A rider's id ([`Memory::riders`])
-    /// is the rider lost alone, as for one a look read gone ([`Riding::Gone`]): in that same
-    /// [`Memory::after`], with no look between, what carried it no longer names it, so
-    /// [`Memory::held`] gives that hand's hold without it in `carries` and [`Memory::riders`] does
-    /// not list it, and a plan made from that hold does not carry it.
+    /// whatever id it gives. Its parts ([`Act::Picked`]) and what rode on it are lost with it. A
+    /// rider's id ([`Memory::riders`]) is the rider lost alone, as for one a look read gone
+    /// ([`Riding::Gone`]): in that same [`Memory::after`], with no look between, what carried it
+    /// no longer names it, so [`Memory::held`] gives that hand's hold without it in `carries` and
+    /// [`Memory::riders`] does not list it, and a plan made from that hold does not carry it.
     Lost { id: u32 },
     /// Object `id` and what stands on it, in turn, were pushed by `by`: their shapes move with
     /// them, unseen, and the next look keeps their ids where it finds them there. Where one was
@@ -212,13 +245,16 @@ pub struct Memory {
 }
 
 /// A hold, by one hand or by several (`Held::also`), and the object it was when it was taken:
-/// none for a hold the memory never saw as an object. With what rides on it, each the object it
-/// was let go as, in the order of `held.carries`.
+/// none for a hold the memory never saw as an object. With the objects its other shapes were
+/// ([`Act::Picked`]'s `parts`), in the order given, each with its shape's frame in the object's
+/// as they stood, and with what rides on it, each the object it was let go as, in the order of
+/// `held.carries`.
 #[derive(Clone, Debug)]
 struct Holding {
     id: u32,
     held: Held,
     object: Option<Object>,
+    parts: Vec<(Object, Pose)>,
     riders: Vec<Object>,
 }
 
@@ -363,7 +399,8 @@ impl Memory {
     }
 
     /// What hand `hand` holds, alone or with other hands (`Held::also`), with the id it had as an
-    /// object; none where it holds nothing.
+    /// object, for a thing of several shapes the object its frame is in ([`Act::Picked`]); none
+    /// where it holds nothing.
     #[must_use]
     pub fn held(&self, hand: usize) -> Option<(u32, &Held)> {
         let holding = self.holder(hand)?;
@@ -407,10 +444,11 @@ impl Memory {
     /// objects take up. An id no object has (but a pick's of a hold the memory never saw, as
     /// [`Act::Picked`] says), a let-go or a loss of what no hand holds, a pick into a hand that
     /// holds something already or that the robot has not, a pose or a distance that is no number,
-    /// a pick whose hold carries what the memory does not know rides on the object
-    /// ([`Act::Picked`]), a pick by a hold of several shapes (`Held::parts`), which a memory does
-    /// not model, and a let-go onto a hold that does not follow from the memory's
-    /// ([`Under::Held`]) are an `Error::Input` naming the act.
+    /// a pick whose hold carries what the memory does not know rides on the object, or whose parts
+    /// are not the objects its hold's other shapes are ([`Act::Picked`]), a pick, a let-go or a
+    /// loss of a part of what a hand holds, and a let-go onto a hold that does not follow from the
+    /// memory's, or with a hold of several shapes on either side ([`Under::Held`]), are an
+    /// `Error::Input` naming the act.
     pub fn after(&self, acts: &[Act]) -> Result<Memory> {
         let mut memory = self.clone();
         memory.acted |= !acts.is_empty();
@@ -425,13 +463,37 @@ impl Memory {
     /// let go so far in these acts: a pick of one in them carries those again.
     fn act(&mut self, k: usize, act: &Act, set_down: &mut SetDown) -> Result<()> {
         match act {
-            Act::Picked { id, held } => {
+            Act::Picked { id, parts, held } => {
                 ensure_input!(
-                    held.parts.is_empty(),
-                    "act {k} picks object {id} by a hold of {} shapes (`Held::parts`), which a \
-                     memory does not model: a hold of one shape and what rides on it",
-                    held.parts.len() + 1
+                    held.parts.len() == parts.len(),
+                    "act {k} picks object {id} by a hold with {} other shapes (`Held::parts`) and \
+                     names {} objects as its parts: the two name the same parts, so they are \
+                     as long as each other",
+                    held.parts.len(),
+                    parts.len()
                 );
+                ensure_input!(
+                    parts.is_empty() || held.carries.is_empty(),
+                    "act {k} picks object {id} with the parts {parts:?} by a hold that carries {} \
+                     things (`Held::carries`): nothing rides on a hold of several shapes",
+                    held.carries.len()
+                );
+                for (p, part) in parts.iter().enumerate() {
+                    ensure_input!(
+                        part != id && !parts[..p].contains(part),
+                        "act {k} picks object {id} with the parts {parts:?}: each part is \
+                         another object than object {id}, named once"
+                    );
+                }
+                let named = std::iter::once(id).chain(parts);
+                for named in named {
+                    if let Some(whole) = self.whole_of(*named) {
+                        return Err(input!(
+                            "act {k} picks object {named}, a part of object {whole}, which a hand \
+                             holds as one thing: name object {whole}"
+                        ));
+                    }
+                }
                 let hand = held.hand;
                 let also = held.also.iter().map(|grip| grip.hand);
                 let hands: Vec<usize> = std::iter::once(hand).chain(also).collect();
@@ -464,18 +526,31 @@ impl Memory {
                 let had = had.map(|at| set_down.swap_remove(at).1).unwrap_or_default();
                 // What rides on it from now on, and where the hold must say each rides.
                 let (mut riders, mut carried) = (vec![], vec![]);
+                // Its parts, each where it stood in the object's frame.
+                let mut kept = Vec::with_capacity(parts.len());
                 let object = match index {
                     Some(index) => {
                         let object = self.scene.objects[index].clone();
-                        let taken = self.take(index);
+                        let mut gone = self.standing(index);
+                        for part in parts {
+                            gone.extend(self.standing(self.index(k, *part)?));
+                        }
+                        let taken = self.take(&gone);
                         for taken in &taken {
                             if !taken.solid {
                                 let shape = taken.shape.obstacle();
                                 self.marks.push(Mark { shape, free: true });
                             }
                         }
-                        // Those that stand on it still, as they rode.
-                        for (rider, rode) in had {
+                        let to_object = object.shape.pose().inverse();
+                        for part in parts {
+                            let was = taken.iter().find(|taken| taken.id == *part);
+                            let was = was.expect("a part is a root of what was taken");
+                            kept.push((was.clone(), to_object.mul_pose(was.shape.pose())));
+                        }
+                        // Those that stand on it still, as they rode: on a thing of one shape.
+                        let rode = had.into_iter().filter(|_| parts.is_empty());
+                        for (rider, rode) in rode {
                             if let Some(again) = taken.iter().find(|taken| taken.id == rider) {
                                 riders.push(again.clone());
                                 carried.push(rode);
@@ -483,16 +558,24 @@ impl Memory {
                         }
                         Some(object)
                     }
-                    // A rider picked off what carries it.
-                    None => match self.unride(*id) {
-                        Some(rider) => Some(rider),
-                        None => {
-                            self.restarted(k, *id)?;
-                            riders = self.restarted_riders(k, *id, held)?;
-                            carried.clone_from(&held.carries);
-                            None
+                    None => {
+                        ensure_input!(
+                            parts.is_empty(),
+                            "act {k} picks object {id} with the parts {parts:?}, and object {id} \
+                             is not among the objects: what rides and a hold a restart brings \
+                             back are picked as one shape"
+                        );
+                        // A rider picked off what carries it.
+                        match self.unride(*id) {
+                            Some(rider) => Some(rider),
+                            None => {
+                                self.restarted(k, *id)?;
+                                riders = self.restarted_riders(k, *id, held)?;
+                                carried.clone_from(&held.carries);
+                                None
+                            }
                         }
-                    },
+                    }
                 };
                 ensure_input!(
                     held.carries == carried,
@@ -507,6 +590,7 @@ impl Memory {
                     id: *id,
                     held,
                     object,
+                    parts: kept,
                     riders,
                 });
             }
@@ -537,6 +621,7 @@ impl Memory {
                      unit rotation"
                 );
                 let mut holding = self.release(k, *id)?;
+                let parts = std::mem::take(&mut holding.parts);
                 let riders = std::mem::take(&mut holding.riders);
                 let carries = std::mem::take(&mut holding.held.carries);
                 let object = Self::object_of(k, holding)?;
@@ -546,6 +631,13 @@ impl Memory {
                     on: support,
                     ..object
                 });
+                for (part, place) in parts {
+                    self.lay(Object {
+                        shape: part.shape.placed(at.mul_pose(place)),
+                        on: Some(Support::Object(under)),
+                        ..part
+                    });
+                }
                 if !riders.is_empty() {
                     let rode = riders
                         .iter()
@@ -656,15 +748,24 @@ impl Memory {
             carrier.id != id,
             "act {k} lets go of object {id} on what hand {hand} holds, which is object {id} itself"
         );
+        ensure_input!(
+            carrier.held.parts.is_empty(),
+            "act {k} lets go of object {id} on what hand {hand} holds, object {}, a hold of {} \
+             shapes (`Held::parts`): nothing rides on a hold of several shapes",
+            carrier.id,
+            carrier.held.parts.len() + 1
+        );
         let kept = &carrier.held;
         let differs = [
             ("hand", held.hand == kept.hand),
             ("object", held.object == kept.object),
+            ("parts", held.parts == kept.parts),
             ("grasp", held.grasp == kept.grasp),
             ("also", held.also == kept.also),
             ("touch_links", held.touch_links == kept.touch_links),
             ("locked", held.locked == kept.locked),
             ("spheres", held.spheres == kept.spheres),
+            ("payload", held.payload == kept.payload),
         ];
         if let Some((field, _)) = differs.iter().find(|(_, same)| !same) {
             return Err(input!(
@@ -696,6 +797,12 @@ impl Memory {
             "act {k} lets go of object {id}, which carries {} others, on what hand {hand} holds",
             holding.riders.len()
         );
+        ensure_input!(
+            holding.parts.is_empty(),
+            "act {k} lets go of object {id}, a hold of {} shapes (`Held::parts`), on what hand \
+             {hand} holds: a thing of several shapes rides on no hold",
+            holding.held.parts.len() + 1
+        );
         let rider = Self::object_of(k, holding)?;
         let carrier = self.hands[at].as_mut().expect("the carrier holds on");
         carrier.riders.push(rider);
@@ -726,7 +833,21 @@ impl Memory {
         let holds = |holding: &Option<Holding>| holding.as_ref().is_some_and(|h| h.id == id);
         let hand = self.hands.iter().position(holds);
         let holding = hand.and_then(|hand| self.hands[hand].take());
-        holding.ok_or_else(|| input!("act {k} lets go of object {id}, which no hand holds"))
+        holding.ok_or_else(|| match self.whole_of(id) {
+            Some(whole) => input!(
+                "act {k} lets go of object {id}, a part of object {whole}, which a hand holds as \
+                 one thing: name object {whole}"
+            ),
+            None => input!("act {k} lets go of object {id}, which no hand holds"),
+        })
+    }
+
+    /// The id of the object a hand holds that object `id` is a part of ([`Act::Picked`]), where
+    /// it is one.
+    fn whole_of(&self, id: u32) -> Option<u32> {
+        let is_part = |holding: &&Holding| holding.parts.iter().any(|(part, _)| part.id == id);
+        let whole = self.hands.iter().flatten().find(is_part);
+        whole.map(|holding| holding.id)
     }
 
     /// The object `holding` took, for act `k`, which lets go of it; for a hold the memory never saw
@@ -795,10 +916,9 @@ impl Memory {
         standing
     }
 
-    /// Takes object `index` and what stands on it, in turn, out of the objects, what the rest
-    /// stand on numbered as they are left; the objects taken, in their order.
-    fn take(&mut self, index: usize) -> Vec<Object> {
-        let gone = self.standing(index);
+    /// Takes the objects `gone` out of the objects, what the rest stand on numbered as they are
+    /// left; the objects taken, in their order.
+    fn take(&mut self, gone: &[usize]) -> Vec<Object> {
         let mut now = vec![None; self.scene.objects.len()];
         let (mut kept, mut taken) = (vec![], vec![]);
         let objects = std::mem::take(&mut self.scene.objects)
@@ -1103,12 +1223,14 @@ pub struct Kept {
     riding: Vec<(u32, Riding)>,
 }
 
-/// A hold as a look saw it: the object's id and the ids of what rode on it, each hand of the hold
-/// (the one the object is fixed to first) with where its IK frame was at the look's stance, and
-/// per view, by pixel, the readings of the object and what rode on it ([`held_at`]).
+/// A hold as a look saw it: the object's id, the ids of its parts ([`Act::Picked`]) and of what
+/// rode on it, each hand of the hold (the one the object is fixed to first) with where its IK
+/// frame was at the look's stance, and per view, by pixel, the readings of the object and what
+/// rode on it ([`held_at`]).
 #[derive(Clone, Debug)]
 struct HeldAt {
     id: u32,
+    parts: Vec<u32>,
     riders: Vec<u32>,
     hands: Vec<(usize, Pose)>,
     readings: Vec<Vec<u32>>,
@@ -1197,23 +1319,28 @@ impl Kept {
     /// (`Surface::from_depth`, `Surface::join`). On `device`'s threads. None where no label of the
     /// look names the object: an id the look has not, or one it kept unseen.
     pub fn surface(&self, device: &Device, id: u32) -> Result<Option<Surface>> {
-        let Some(object) = self.scene.objects.iter().position(|object| object.id == id) else {
-            return Ok(None);
-        };
-        let label = Label::Object(object);
-        if !self
-            .scene
-            .labels
-            .iter()
-            .flatten()
-            .any(|named| *named == label)
-        {
+        self.surface_of(device, &[id])
+    }
+
+    /// The readings of the objects `ids` over the look's views as one surface, as
+    /// [`Kept::surface`] gives one object's: the readings the look's labels give any of them
+    /// flagged as the object's together. For the grasps of a thing the look gave as several
+    /// objects that is picked as one ([`Act::Picked`]'s `parts`), as a pot's body and its
+    /// handles: a grasp of the surface closes on the readings of any of them, and none of them is
+    /// in another's way. One call, not a surface of each joined: joined, every reading is there
+    /// once for each id and flagged in one copy alone. None where no label of the look names any
+    /// of them; an id the look has not, or one it kept unseen, adds nothing.
+    pub fn surface_of(&self, device: &Device, ids: &[u32]) -> Result<Option<Surface>> {
+        let objects = self.scene.objects.iter();
+        let wanted: Vec<bool> = objects.map(|object| ids.contains(&object.id)).collect();
+        let named = |label: &Label| matches!(label, Label::Object(object) if wanted[*object]);
+        if !self.scene.labels.iter().flatten().any(named) {
             return Ok(None);
         }
         let radius = SurfaceGraspOptions::default().contact;
         let mut joined: Option<Surface> = None;
         for (view, labels) in self.views.iter().zip(&self.scene.labels) {
-            let flags: Vec<bool> = labels.iter().map(|named| *named == label).collect();
+            let flags: Vec<bool> = labels.iter().map(named).collect();
             let image = view.image();
             let surface = Surface::from_depth(device, &image, &flags, Some(&view.robot), radius)?;
             match &mut joined {
@@ -1309,8 +1436,10 @@ impl Kept {
     /// unseen, or a held thing no camera read. On `device`'s threads, whose robot is the one the
     /// look was made on. An `Error::Input` names what was given for a hand the robot has not, a
     /// `q` of the wrong length or not finite, a grasp that is not finite with a unit rotation, an
-    /// object the look saw in other hands than `held.hand`, and an object that rode on what a hand
-    /// held at the look, whose readings are part of that thing's surface.
+    /// object the look saw in other hands than `held.hand`, an object that rode on what a hand
+    /// held at the look, whose readings are part of that thing's surface, and a hold of several
+    /// shapes (`Held::parts`), given or seen at the look, by its object's id or a part's: a look
+    /// gives no surface of one.
     pub fn surface_held(
         &self,
         device: &Device,
@@ -1332,6 +1461,22 @@ impl Kept {
             robot.dof()
         );
         let hand = robot.ee_pose(q, held.hand);
+        ensure_input!(
+            held.parts.is_empty(),
+            "the hold of object {id} is of {} shapes (`Held::parts`), and a look gives no surface \
+             of a hold of several shapes",
+            held.parts.len() + 1
+        );
+        let of_several =
+            |seen: &&HeldAt| seen.parts.contains(&id) || (seen.id == id && !seen.parts.is_empty());
+        if let Some(whole) = self.held.iter().find(of_several) {
+            return Err(input!(
+                "the look saw object {id} in a hand as object {} and its parts {:?}, one thing of \
+                 several shapes (`Held::parts`), and a look gives no surface of one",
+                whole.id,
+                whole.parts
+            ));
+        }
         if let Some(carrier) = self.held.iter().find(|seen| seen.riders.contains(&id)) {
             return Err(input!(
                 "object {id} rides on object {}: its readings are part of object {}'s surface",
@@ -1468,6 +1613,7 @@ fn held_at(
             let hands = std::iter::once(holding.held.hand).chain(held_by);
             held.push(HeldAt {
                 id: holding.id,
+                parts: holding.parts.iter().map(|(part, _)| part.id).collect(),
                 riders: holding.riders.iter().map(|rider| rider.id).collect(),
                 hands: hands
                     .map(|hand| (hand, robot.ee_pose(at.q, hand)))
@@ -1863,7 +2009,9 @@ pub enum Under {
     /// Refused, naming what was given: a hand that holds nothing, the hand that holds the thing
     /// let go, a hold that differs from the memory's in more than `carries` (it names the field),
     /// a `carries` that is not the memory's with the thing let go added last, at a finite pose
-    /// with a unit rotation, and a thing let go that carries others itself.
+    /// with a unit rotation, a thing let go that carries others itself, and a hold of several
+    /// shapes ([`Act::Picked`]'s `parts`) on either side: nothing rides on one, and one rides on
+    /// nothing.
     Held(Box<Held>),
 }
 
@@ -1881,6 +2029,7 @@ impl Memory {
         let id = self.scene.objects[index].id;
         let mut next = self.after(&[Act::Picked {
             id,
+            parts: vec![],
             held: held.clone(),
         }])?;
         for part in fixtures {
