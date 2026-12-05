@@ -28,6 +28,13 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   `Observed::picked` with one (`miru/docs/status.md`).
 - miru's `Kept::surface_of(device, ids)`: what a look read of several objects as one surface,
   for `grasps_on` of a thing picked as one.
+- **Breaking:** `grasps` can turn its grasps about their closing line: `ShapeGraspOptions::tilt`
+  (radians; 0, square, as before, to the bit) gives each grasp once turned each way, its frame
+  and closing line kept, for an arm that reaches a low object only pitched or a hand that takes
+  it in a handover and sets it down upright. Over a `floor`, a turned grasp the floor rules out is
+  left out, not drawn back. A `ShapeGraspOptions` literal needs the new field (`tilt: 0.0`);
+  literals with `..ShapeGraspOptions::default()` are unaffected. In Python,
+  `ShapeGraspOptions(tilt=0.5)`.
 
 ### Changed
 

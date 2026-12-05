@@ -24,7 +24,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::f32::consts::TAU;
+use std::f32::consts::{FRAC_PI_2, TAU};
 use std::fmt;
 use std::ops::Range;
 
@@ -2038,6 +2038,17 @@ pub struct ShapeGraspOptions {
     /// the hand that takes it. A ball's grasps, and a round object's from its ends or closing along
     /// its axis, stay in the middle; those closing around its side slide along the axis.
     pub along: f32,
+    /// How far each grasp is turned about its closing line, the hand's y axis through its frame,
+    /// from square to the side it faces (radians), in [0, pi/2): 0, square. Above 0, each grasp
+    /// comes once turned each way instead, its frame and closing line where the square grasp has
+    /// them, as deep as it would hold with no floor: first by `tilt`, which turns the hand's z
+    /// axis toward the square grasp's x axis (right-handed about y), then by `-tilt`. A side
+    /// grasp of an upright mug comes pitched down and pitched up: an arm whose shoulders stand
+    /// high over a low object may reach it only pitched, and a hand that takes it so in a
+    /// handover can set it down upright. Over a `floor`, a turned grasp is kept by the square
+    /// grasps' rules, its frame and open fingertips over the floor and not from below, but is
+    /// never drawn back to a shallower depth, and `overlap` is not asked of it.
+    pub tilt: f32,
 }
 
 impl Default for ShapeGraspOptions {
@@ -2049,6 +2060,7 @@ impl Default for ShapeGraspOptions {
             floor: None,
             overlap: 0.01,
             along: 0.0,
+            tilt: 0.0,
         }
     }
 }
@@ -2058,8 +2070,9 @@ impl Default for ShapeGraspOptions {
 /// [`capacity`](crate::Gripper::capacity)). A box is grasped on each
 /// face, closing along either axis of the face it fits across, each both ways round; a ball like
 /// a box its size; a cylinder or capsule from `turns` directions around its side, closing around
-/// it or along it, and from `turns` turns at each end. With a `floor`, the object's pose places
-/// it: pass a world's obstacle as it stands. An `Error::Input` saying why where no grasp fits: the
+/// it or along it, and from `turns` turns at each end; each turned both ways about its closing
+/// line where `tilt` is above 0. With a `floor`, the object's pose places it: pass a world's
+/// obstacle as it stands. An `Error::Input` saying why where no grasp fits: the
 /// object is wider than the gripper grasps every way, or every grasp would take the open fingers
 /// below the floor or hold less than `overlap` of them.
 pub fn grasps(object: &Obstacle, gripper: &Gripper, o: &ShapeGraspOptions) -> Result<Vec<Pose>> {
@@ -2093,6 +2106,11 @@ pub fn grasps(object: &Obstacle, gripper: &Gripper, o: &ShapeGraspOptions) -> Re
         o.along
     );
     ensure_input!(
+        (0.0..FRAC_PI_2).contains(&o.tilt),
+        "grasps turn about their closing line by an angle in [0, pi/2) radians, got {}",
+        o.tilt
+    );
+    ensure_input!(
         !matches!(object, Obstacle::Sdf { .. }),
         "a distance grid has no grasps"
     );
@@ -2115,31 +2133,50 @@ pub fn grasps(object: &Obstacle, gripper: &Gripper, o: &ShapeGraspOptions) -> Re
     // The hand's z axis along `toward`, its fingers closing along `closing`, `depth` in from a
     // surface `surface` from the frame's origin and `shift` along it, or less deep where that takes
     // the frame or an open finger below the floor; none where that leaves less than `overlap` of
-    // the fingers in the object.
+    // the fingers in the object. Turned by `turn` about `closing` through the frame's origin, as
+    // deep as with no floor, or none where the floor leaves it out.
     let mut fitting = 0;
-    let mut grasp = |toward: Vec3, closing: Vec3, surface: f32, shift: Vec3| {
+    let mut hold = |toward: Vec3, closing: Vec3, surface: f32, shift: Vec3, turn: f32| {
         fitting += 1;
-        let rotation = Quat::from_mat3(&Mat3::from_cols(closing.cross(toward), closing, toward));
+        let turned = turn != 0.0;
+        let square = Quat::from_mat3(&Mat3::from_cols(closing.cross(toward), closing, toward));
+        let rotation = if turned {
+            square * Quat::from_rotation_y(turn)
+        } else {
+            square
+        };
         let mut depth = o.depth.min(surface);
         if let Some(floor) = o.floor {
             // The frame, and the lower open fingertip: `tip` along the hand's z axis and half the
             // loaded gap across, lower where the closing direction is not level. `height` is
-            // that of a point `reach` along the z axis and `below` under it, at a depth `d`; the
-            // lowest sets how deep a grasp from above goes.
+            // that of a point `reach` along `toward` and `below` under it, at a depth `d`; the
+            // lowest sets how deep a grasp from above goes. Turned, the hand's z axis leans from
+            // `toward` to the square grasp's x axis, whose height is `aside`: the fingertip
+            // reaches `tip` by the turn's cosine along `toward` and by its sine along that axis.
+            // `rise` is the height of the hand's z axis.
             let down = (placed.rotation * toward).z;
             let spread = (placed.rotation * closing).z.abs() * open / 2.0;
-            let points = [(0.0, 0.0), (tip, spread)];
+            let mut points = [(0.0, 0.0), (tip, spread)];
+            let mut rise = down;
+            if turned {
+                let (sin, cos) = turn.sin_cos();
+                let aside = (placed.rotation * closing.cross(toward)).z;
+                points[1] = (tip * cos, spread - tip * sin * aside);
+                rise = cos * down + sin * aside;
+            }
             let base = placed.position.z + (placed.rotation * shift).z;
             let height =
                 |d: f32, (reach, below): (f32, f32)| base + down * (d - surface + reach) - below;
-            if down < -1e-6 {
+            // A square grasp from above is drawn back over the floor; a turned one keeps its depth.
+            let from_above = !turned && down < -1e-6;
+            if from_above {
                 for (reach, below) in points {
                     if height(depth, (reach, below)) < floor {
                         depth = surface - reach + (floor + below - base) / down;
                     }
                 }
             }
-            let shallow = down < -1e-6 && depth + tip < o.overlap;
+            let shallow = from_above && depth + tip < o.overlap;
             let lowest = points
                 .iter()
                 .map(|&p| height(depth, p))
@@ -2152,12 +2189,22 @@ pub fn grasps(object: &Obstacle, gripper: &Gripper, o: &ShapeGraspOptions) -> Re
             // direction: the palm's collision at the grasp decides, which `pick` checks at
             // `TaskStep::Reach` too; this leaves out early, by the hand's own reach behind its
             // frame, grasps that check would find in the floor.
-            let from_below = down > 1e-6 && behind * down > lowest - floor;
+            let from_below = rise > 1e-6 && behind * rise > lowest - floor;
             if from_below || shallow || under {
                 return None;
             }
         }
         Some(Pose::new(shift - toward * (surface - depth), rotation))
+    };
+    // Each grasp square, or turned by `tilt` each way.
+    let mut grasp = |toward: Vec3, closing: Vec3, surface: f32, shift: Vec3| {
+        let mut at = |turn: f32| hold(toward, closing, surface, shift, turn);
+        let held = if o.tilt == 0.0 {
+            [at(0.0), None]
+        } else {
+            [at(o.tilt), at(-o.tilt)]
+        };
+        held.into_iter().flatten()
     };
     // Where along a side of half length `half`, running along `side`, the grasps hold: the middle,
     // or toward each end.
@@ -2230,12 +2277,24 @@ pub fn grasps(object: &Obstacle, gripper: &Gripper, o: &ShapeGraspOptions) -> Re
                 capacity * 100.0
             )
         } else {
+            // Turned grasps are not drawn back, so `overlap` leaves none of them out.
+            let (turned, short) = if o.tilt == 0.0 {
+                let short = format!(
+                    ", or hold less than {:.1} cm of the fingers",
+                    o.overlap * 100.0
+                );
+                (String::new(), short)
+            } else {
+                (
+                    format!(", turned {} rad either way,", o.tilt),
+                    String::new(),
+                )
+            };
             input!(
-                "no grasp keeps the hand above the floor at {:.3} m: each of the {fitting} that fit between the fingers would take the frame or the open fingers, {:.1} cm apart and reaching {:.1} cm past it, lower, or hold less than {:.1} cm of the fingers",
+                "no grasp keeps the hand above the floor at {:.3} m: each of the {fitting} that fit between the fingers{turned} would take the frame or the open fingers, {:.1} cm apart and reaching {:.1} cm past it, lower{short}",
                 o.floor.unwrap_or_default(),
                 open * 100.0,
-                tip * 100.0,
-                o.overlap * 100.0
+                tip * 100.0
             )
         });
     }
@@ -2244,11 +2303,11 @@ pub fn grasps(object: &Obstacle, gripper: &Gripper, o: &ShapeGraspOptions) -> Re
 
 /// A box's grasps: from each face, closing along each axis of the face it fits across, both ways,
 /// at each of `shifts` along the face's other axis.
-fn sides(
+fn sides<P: IntoIterator<Item = Pose>>(
     half: Vec3,
     fits: &impl Fn(f32) -> bool,
     shifts: &impl Fn(Vec3, f32) -> Vec<Vec3>,
-    grasp: &mut impl FnMut(Vec3, Vec3, f32, Vec3) -> Option<Pose>,
+    grasp: &mut impl FnMut(Vec3, Vec3, f32, Vec3) -> P,
     out: &mut Vec<Pose>,
 ) {
     for face in 0..3 {

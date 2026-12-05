@@ -45,6 +45,15 @@ value_class! {
         /// 0, each grasp comes once toward each end; a hand that will pass the object to another
         /// (`handover`) holds it toward one end, as 0.75.
         along: f32,
+        /// How far each grasp is turned about its closing line, the hand's y axis through its
+        /// frame, from square to the side it faces (radians), in [0, pi/2): 0, square. Above 0,
+        /// each grasp comes once turned each way instead, its frame and closing line where the
+        /// square grasp has them, as deep as it would hold with no floor: first by `tilt`, which
+        /// turns the hand's z axis toward the square grasp's x axis, then by `-tilt`. A side grasp
+        /// of an upright mug comes pitched down and pitched up, for an arm that reaches a low
+        /// object only pitched. Over a `floor`, a turned grasp is kept by the square grasps'
+        /// rules but never drawn back to a shallower depth, and `overlap` is not asked of it.
+        tilt: f32,
     }
     methods {
         #[new]
