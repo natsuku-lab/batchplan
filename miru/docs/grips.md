@@ -170,7 +170,10 @@ one thing, by a handle in each hand:
   id, where the plan's `placed` and `carried` have them.
 - **One hand lets go.** Let the thing go where it is and pick it as it is held then, in one
   `after`: `Act::LetGo { id, at: held.object_pose(&robot, &q), on: None }`, then `Act::Picked`
-  with the same `parts` and the hold without that hand.
+  with the same `parts` and the hold without that hand. Where that hand is `held.hand`, the one
+  the thing is fixed to, it is fixed to the hand that keeps it: the same `id`, and the hold
+  `Held { hand: grip.hand, grasp: grip.grasp, also, ..held }`, `grip` that hand's of
+  `held.also` and `also` the rest.
 
 A part that is not solid is held as the room it takes up, and what a memory does not model of
 such a hold is refused ([status](status.md#a-thing-of-several-shapes)).

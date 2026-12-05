@@ -217,9 +217,10 @@ handle, the memory holds the three as one thing:
 |---|---|---|---|
 | `Kept::surface_of` of the three: every reading once, flagged where it is any of the three's, with the normal it has in its own object's surface | holds | holds | holds |
 | In both hands, raised 15 cm, turned and tipped: a look makes no object that is mostly any of the three, and no obstacle of the world after it lies within the pot | holds | holds | holds |
-| Hand 1 lets go and goes back to its ready pose, the second handle bare: the same | holds | holds | holds |
+| Either hand lets go and goes back to its ready pose, its handle bare (hand 0, the one the pot is fixed to, then the hold is hand 1's): the same | holds | holds | holds |
 | Let go 5 cm off and turned 0.3 rad past half a turn: each of the three is under its id where the turn takes it, the shape it was | holds | holds | holds |
 | A look at the pot there keeps the three ids, and a look at the bare table leaves none | holds | holds | holds |
+| Let go 4 cm nearer the arms and turned a quarter turn, the first handle behind the body: a look keeps the three ids | holds | gap | gap |
 
 `tests/batchplan.rs` runs the flow through the library on exact depth, on the CPU and the GPU:
 batchplan's `pick` of the first handle in the memory's world, with the body and the second handle
@@ -241,6 +242,15 @@ Gaps:
   over a low thing stops against it. A hold whose shapes the caller makes smaller than the rooms
   is taken as given: the memory reads a hold's shapes only through batchplan's mask and
   attachment.
+- **A part the views barely read when the thing is let go.** Let go 4 cm nearer the arms and
+  turned a quarter turn, the first handle stands behind the body: 42 pixels of the far view show
+  it, none of the near. On exact depth a look keeps the three ids. Through the D435, and the D435
+  with the D405 near, the look gives the handle's readings to the body, and the memory after it
+  has no object of the handle's id: the pot is two objects, and a caller's next `Act::Picked` of
+  it by its three ids is refused, for one of them is among no objects. A first look at the pot
+  standing there makes no object of the handle either, so it is the look's, not the memory's
+  (`a_thing_of_several_shapes_let_go_stands_where_its_frame_puts_each_part`). Let go turned 0.3
+  rad past half a turn, each handle in both views, the three keep their ids through every camera.
 
 Not modelled, each refused with an input error that names what was given:
 
@@ -255,8 +265,8 @@ Not modelled, each refused with an input error that names what was given:
   solid box open at the top's five, is no part by them: `parts` and `Held::parts` are as long
   as each other.
 
-Untested: a thing of several shapes one of whose parts is solid, a part no camera read when the
-thing is let go, and a slip of the thing in the hands past the stance's padding.
+Untested: a thing of several shapes one of whose parts is solid, and a slip of the thing in the
+hands past the stance's padding.
 
 ## Time
 

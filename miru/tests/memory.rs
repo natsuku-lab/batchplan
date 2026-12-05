@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 use batchplan::{
     DepthFilter, DepthImage, Device, Gripper, GripperCalibration, Held, IkOptions, IkProblem,
-    Obstacle, Pose, RestOptions, RestProblem, Robot, RobotMask, Screw, ShapeGraspOptions,
+    Inertial, Obstacle, Pose, RestOptions, RestProblem, Robot, RobotMask, Screw, ShapeGraspOptions,
     SphereOptions, Surface, SurfaceGraspOptions, Weighing, World,
 };
 use common::{
@@ -63,6 +63,8 @@ a_knob_is_turned_by_its_bar_first | D435+D405 | no bar over the disk resolves | 
 a_box_seen_from_one_side_is_turned_from_above_its_middle | D435+D405 | no grip from above its middle in 1 groups | the box is fitted 14 x 6 cm and not solid, and a reading not the box's, 15 mm past its unseen side and 2 cm over the table, lies in both closing sweeps from above its fitted middle
 a_post_in_the_closing_gap_rules_the_grip_out | D435+D405 | no grip from above its middle | as in `a_box_seen_from_one_side_is_turned_from_above_its_middle`, without the post
 a_shelf_in_the_way_in_rules_the_grip_out | D435+D405 | no grip from above its middle | as in `a_box_seen_from_one_side_is_turned_from_above_its_middle`, without the shelf
+a_thing_of_several_shapes_let_go_stands_where_its_frame_puts_each_part | D435 | turned a quarter, the pot's first handle does not keep its id, which no object has, and a first look there makes no object of it | the handle, behind the body, shows in 42 pixels of the far view and none of the near: the look gives its readings to the body, as a first look at the pot there does, so the memory after it has no object of the handle's id
+a_thing_of_several_shapes_let_go_stands_where_its_frame_puts_each_part | D435+D405 | turned a quarter, the pot's first handle does not keep its id, which no object has, and a first look there makes no object of it | as through the D435
 what_a_held_thing_was_lifted_off_is_not_its_surface | D435 | 18 of the plank's 3404 points the box's | the box's readings within the padding of the plank are the hold's at the look, so the look fits the box from what lies under the padding, its top short of the true one by more than the noise reaches, and those of its top's readings that lie farther from that solid stay the plank's: 18 of 3,404; the rests land on the plank's top all the same
 what_a_held_thing_was_lifted_off_is_not_its_surface | D435+D405 | 20 of the plank's 3484 points the box's | as through the D435: 20 of 3,484
 what_a_held_thing_was_lifted_off_is_not_its_surface | exact at 2 cm | 59 of the plank's 4000 points the box's | as through the D435, the box fitted 9 mm short of its top: 59 of 4,000
@@ -5128,7 +5130,9 @@ fn pot_picked([body, first, second]: [u32; 3], held: &Held) -> Act {
 /// no object of any of the three, and the map holds none of it. Hand 1 then lets go, which is the
 /// hold let go where it is and picked as hand 0 holds it alone, in one `after`: hand 1 holds
 /// nothing, the three are still among no objects, and a look with hand 1 back at its ready pose
-/// and the second handle bare makes no object of the pot either.
+/// and the second handle bare makes no object of the pot either. So too where hand 0, the one the
+/// pot is fixed to, lets go instead, and the pot is picked as hand 1 holds it, by its grasp: a
+/// look with hand 0 back at its ready pose and the first handle bare makes no object of it.
 ///
 /// With `--nocapture` it prints what each camera's first look made of the pot, which
 /// `docs/status.md` quotes.
@@ -5146,15 +5150,20 @@ fn a_thing_of_several_shapes_in_two_hands_is_no_object() {
     let both = holding_at(&device, &ready, hands.map(|hand| raised.mul_pose(hand)));
     // Where the pot is with hand 0 there: moved as the hand is from where it took the handle.
     let carried = robot.ee_pose(&both, 0).mul_pose(hands[0].inverse());
-    // Hand 1 back at its ready pose, hand 0 where it was.
-    let mut one = both.clone();
-    for joint in robot.hand_joints(1) {
-        one[joint] = ready[joint];
-    }
-    assert!(
-        robot.ee_pose(&one, 0).position == robot.ee_pose(&both, 0).position,
-        "hand 0 stays where it holds the pot"
-    );
+    // One hand back at its ready pose, the other where it was: hand 1 in `one`, hand 0 in
+    // `other`.
+    let [one, other] = [1, 0].map(|back| {
+        let mut q = both.clone();
+        for joint in robot.hand_joints(back) {
+            q[joint] = ready[joint];
+        }
+        let stays = 1 - back;
+        assert!(
+            robot.ee_pose(&q, stays).position == robot.ee_pose(&both, stays).position,
+            "hand {stays} stays where it holds the pot"
+        );
+        q
+    });
     // Points of the pot where the hands have it: its wall at half its height, four ways from
     // its middle, and the middle of each handle.
     let wall = [Vec3::X, Vec3::Y, Vec3::NEG_X, Vec3::NEG_Y].map(|way| POT + way * 0.0875);
@@ -5309,27 +5318,40 @@ fn a_thing_of_several_shapes_in_two_hands_is_no_object() {
             );
         }
 
-        let alone = Held {
-            also: vec![],
-            ..held.clone()
-        };
         let let_go = Act::LetGo {
             id: first,
             at: held.object_pose(&robot, &both),
             on: None,
         };
-        let one_hand = after
-            .after(&[let_go, pot_picked(ids, &alone)])
-            .expect("hand 1 lets go");
-        assert_eq!(one_hand.held(0), Some((first, &alone)), "{camera}");
-        assert!(
-            one_hand.held(1).is_none() && held_apart(&one_hand),
-            "{camera}: hand 1 let go, it holds {:?} and the objects are {:?}",
-            one_hand.held(1),
-            one_hand.objects()
-        );
-        let in_one = pot_scene(&robot, &one, Some(carried));
-        wrong.extend(look("in hand 0 alone", &in_one, &one, &one_hand, 3).0);
+        // Hand 1 lets go, or hand 0, the one the pot is fixed to, whose hold is then hand 1's by
+        // its grasp: each the hold let go where it is and picked as the other hand holds it.
+        let in_hand_0 = Held {
+            also: vec![],
+            ..held.clone()
+        };
+        let in_hand_1 = Held {
+            hand: 1,
+            grasp: held.also[0].grasp,
+            also: vec![],
+            ..held.clone()
+        };
+        let lets_go = [(0, in_hand_0, &one, 3), (1, in_hand_1, &other, 2)];
+        for (keeps, alone, q, bare) in lets_go {
+            let free = 1 - keeps;
+            let one_hand = after
+                .after(&[let_go.clone(), pot_picked(ids, &alone)])
+                .expect("a hand lets go");
+            assert_eq!(one_hand.held(keeps), Some((first, &alone)), "{camera}");
+            assert!(
+                one_hand.held(free).is_none() && held_apart(&one_hand),
+                "{camera}: hand {free} let go, it holds {:?} and the objects are {:?}",
+                one_hand.held(free),
+                one_hand.objects()
+            );
+            let in_one = pot_scene(&robot, q, Some(carried));
+            let stage = format!("in hand {keeps} alone");
+            wrong.extend(look(&stage, &in_one, q, &one_hand, bare).0);
+        }
         found.push((*camera, outcome(&wrong)));
     }
     verdict(
@@ -5344,7 +5366,9 @@ fn a_thing_of_several_shapes_in_two_hands_is_no_object() {
 /// frame put it, which is where the turn about the pot's middle takes it, the parts standing on
 /// the first handle and that on the table, and no hand holds anything. A look at the pot there
 /// keeps the three ids; a look at the table without it leaves none of them. Lost, the pot is in
-/// no hand and none of the three is among the objects.
+/// no hand and none of the three is among the objects. Let go 4 cm nearer the arms and turned a
+/// quarter turn instead, the first handle behind the body, in a few pixels of the far view and
+/// none of the near, a look keeps the three ids too.
 #[test]
 fn a_thing_of_several_shapes_let_go_stands_where_its_frame_puts_each_part() {
     let robot = two_pandas();
@@ -5372,6 +5396,19 @@ fn a_thing_of_several_shapes_let_go_stands_where_its_frame_puts_each_part() {
         );
     }
     let empty = render_masked(&pot_scene(&robot, &ready, None));
+    // Let go 4 cm nearer the arms and turned a quarter turn, the first handle behind the body.
+    let quarter = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+    let quarter = Pose::new(POT + Vec3::new(-0.04, 0.0, 0.0) - quarter * POT, quarter);
+    let behind = pot_scene(&robot, &ready, Some(quarter));
+    let behind_rendered = render_masked(&behind);
+    let shown = behind_rendered.each_ref().map(|frame| {
+        let first_handle = frame.shows.iter().filter(|s| **s == Some(POT_THINGS[1].0));
+        first_handle.count()
+    });
+    assert!(
+        shown[0] < 100 && shown[1] == 0,
+        "turned a quarter, the first handle shows in {shown:?} pixels of the far and near views"
+    );
     let mut found = vec![];
     for (c, (camera, ..)) in CAMERAS.iter().enumerate() {
         let seed = 10 * c as u64;
@@ -5441,6 +5478,42 @@ fn a_thing_of_several_shapes_let_go_stands_where_its_frame_puts_each_part() {
         if (gone.memory.objects().iter()).any(|object| ids.contains(&object.id)) {
             wrong.push("its place seen empty, the pot is among the objects".to_string());
         }
+        let let_go = Act::LetGo {
+            id: first,
+            at: quarter.mul_pose(stood[1].pose()),
+            on: Some(Under::Known(0)),
+        };
+        let turned = picked.after(&[let_go]).expect("a let-go of the pot");
+        let (_, there) = looked(
+            &device,
+            &behind_rendered,
+            arm,
+            (c, seed + 5),
+            &ready,
+            &turned,
+            None,
+        );
+        for ((thing, name), id) in POT_THINGS.into_iter().zip(ids) {
+            if id_of(there.kept.scene(), &behind_rendered, thing) == Some(id) {
+                continue;
+            }
+            let kept = there.memory.objects().iter().any(|object| object.id == id);
+            let fresh = first_look(
+                &device,
+                &behind,
+                &behind_rendered,
+                (c, seed + 5),
+                &ready,
+                0.0,
+            );
+            let own = an_object_of(fresh.kept.scene(), &behind_rendered, thing);
+            wrong.push(format!(
+                "turned a quarter, the pot's {name} does not keep its id, which {} object has, and \
+                 a first look there makes {} object of it",
+                if kept { "an" } else { "no" },
+                if own { "an" } else { "no" }
+            ));
+        }
         found.push((*camera, outcome(&wrong)));
     }
     verdict(
@@ -5456,7 +5529,8 @@ fn a_thing_of_several_shapes_let_go_stands_where_its_frame_puts_each_part() {
 /// the hold of different lengths, a part named twice, that is the object or that is not among
 /// the objects, a hold a restart brings back with parts, a hold that carries, a let-go, a loss or
 /// a pick of a part alone (each naming the object it is a part of), a thing set on such a hold,
-/// such a hold set on another, and a surface of one.
+/// such a hold set on another, a hold of one shape said to have a part or a payload it has not by
+/// a thing set on it (each naming the field), and a surface of one.
 #[test]
 fn a_thing_of_several_shapes_is_its_parts_as_named_and_nothing_a_memory_does_not_model() {
     let robot = panda_with_hands(&["ee_link", "panda_link4"]);
@@ -5560,6 +5634,34 @@ fn a_thing_of_several_shapes_is_its_parts_as_named_and_nothing_a_memory_does_not
         ..alone
     };
     refused_naming(&both, &[onto(1, under)], "several shapes");
+    // Nor is a hold of one shape made one of several, or given another payload, by a thing set
+    // on it: the plank in hand 0, object 10, and a cube in hand 1, object 11, set on it.
+    let plank_and_cube =
+        memory(&device).after(&[pick(10, &[], &plank()), pick(11, &[], &cube_in(1))]);
+    let plank_and_cube = plank_and_cube.expect("a hand each holds a thing the memory never saw");
+    let carrying_the_cube = |held: Held| Held {
+        carries: vec![cube.clone()],
+        ..held
+    };
+    let with_a_part = carrying_the_cube(Held {
+        parts: vec![beside(0.2)],
+        ..plank()
+    });
+    refused_naming(
+        &plank_and_cube,
+        &[onto(11, with_a_part)],
+        "whose `parts` differs",
+    );
+    let weighed = Inertial::solid(1.0, &plank().object).expect("a mass");
+    let weighing = carrying_the_cube(Held {
+        payload: Some(weighed),
+        ..plank()
+    });
+    refused_naming(
+        &plank_and_cube,
+        &[onto(11, weighing)],
+        "whose `payload` differs",
+    );
 
     // No look gives a surface of it.
     let locked = HashMap::new();

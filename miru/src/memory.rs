@@ -137,11 +137,12 @@ pub enum Act {
     /// A thing of several shapes that a look gave as an object each, as a pot and its two
     /// handles, is picked as one. `id` is the object the hold's frame is in (a pick's
     /// `Pick::object`, whose shape `held.object` is), and `parts` are the ids of the objects its
-    /// other shapes are, in the order of `Held::parts`: `held.parts[k]` is the shape of object
-    /// `parts[k]` (a pick's `Pick::parts[k]`, by [`Planned::of`]), so the two are as long as each
-    /// other, and each id is named once. An object the world gives as several obstacles, as a
-    /// solid box open at the top, is a part by one shape of the hold, as its room is, or cannot
-    /// be one.
+    /// other shapes are (a pick's `Pick::parts`, by [`Planned::of`]), each named once. `parts`
+    /// and `Held::parts` name the same parts, so they are as long as each other, which is
+    /// checked; their order is not read, for a let-go sets each part down by the memory's own
+    /// shape of it, and the hold's shapes are read only as batchplan's mask and attachment read
+    /// them, as one thing. An object the world gives as several obstacles, as a solid box open at
+    /// the top, is a part by one shape of the hold, as its room is, or cannot be one.
     ///
     /// The parts are taken as named, whatever each stands on: a look reads a handle as standing
     /// on the pot's body or on the table by what its camera shows under it, and `id` may itself
@@ -466,8 +467,8 @@ impl Memory {
                 ensure_input!(
                     held.parts.len() == parts.len(),
                     "act {k} picks object {id} by a hold with {} other shapes (`Held::parts`) and \
-                     names {} objects as its parts: `parts[k]` is the object whose shape \
-                     `held.parts[k]` is, so the two are as long as each other",
+                     names {} objects as its parts: the two name the same parts, so they are \
+                     as long as each other",
                     held.parts.len(),
                     parts.len()
                 );
@@ -530,11 +531,11 @@ impl Memory {
                 let object = match index {
                     Some(index) => {
                         let object = self.scene.objects[index].clone();
-                        let mut roots = vec![index];
+                        let mut gone = self.standing(index);
                         for part in parts {
-                            roots.push(self.index(k, *part)?);
+                            gone.extend(self.standing(self.index(k, *part)?));
                         }
-                        let taken = self.take(&roots);
+                        let taken = self.take(&gone);
                         for taken in &taken {
                             if !taken.solid {
                                 let shape = taken.shape.obstacle();
@@ -758,11 +759,13 @@ impl Memory {
         let differs = [
             ("hand", held.hand == kept.hand),
             ("object", held.object == kept.object),
+            ("parts", held.parts == kept.parts),
             ("grasp", held.grasp == kept.grasp),
             ("also", held.also == kept.also),
             ("touch_links", held.touch_links == kept.touch_links),
             ("locked", held.locked == kept.locked),
             ("spheres", held.spheres == kept.spheres),
+            ("payload", held.payload == kept.payload),
         ];
         if let Some((field, _)) = differs.iter().find(|(_, same)| !same) {
             return Err(input!(
@@ -913,11 +916,9 @@ impl Memory {
         standing
     }
 
-    /// Takes the objects `roots` and what stands on each, in turn, out of the objects, what the
-    /// rest stand on numbered as they are left; the objects taken, in their order.
-    fn take(&mut self, roots: &[usize]) -> Vec<Object> {
-        let standing = roots.iter().flat_map(|&root| self.standing(root));
-        let gone: Vec<usize> = standing.collect();
+    /// Takes the objects `gone` out of the objects, what the rest stand on numbered as they are
+    /// left; the objects taken, in their order.
+    fn take(&mut self, gone: &[usize]) -> Vec<Object> {
         let mut now = vec![None; self.scene.objects.len()];
         let (mut kept, mut taken) = (vec![], vec![]);
         let objects = std::mem::take(&mut self.scene.objects)

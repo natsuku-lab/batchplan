@@ -19,8 +19,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   after those, only where asked for. In Python, `MeetingOptions(tilts=[...])` as the last argument
   of `handover_poses`, which may be left out.
 - miru's `Memory` holds a thing of several shapes that a look gave as an object each, as a pot
-  and its two handles: `Act::Picked` names the objects the hold's other shapes are (`parts`, in
-  the order of `Held::parts`), whatever each stands on. They leave the objects with it, each
+  and its two handles: `Act::Picked` names the objects the hold's other shapes are (`parts`, as
+  many as `Held::parts`), whatever each stands on. They leave the objects with it, each
   look's mask leaves them out, a let-go sets each down under its id where the pick's frame puts
   it (where a place plan's `TaskPlan::carried` has it), and a hand of two that lets go is the
   hold said otherwise, as before. Not modelled, and refused: a thing set on such a hold or such
@@ -44,7 +44,9 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 - **Breaking:** `handover_poses` takes `&MeetingOptions` (`MeetingOptions::default()` for the
   meetings it gave before, which are `Handover::new`'s still).
 - **Breaking:** miru's `Act::Picked` gains `parts`: a literal sets `parts: vec![]` for a thing of
-  one shape, which is picked as before.
+  one shape, which is picked as before, with as many allocations, in about 160 ns of
+  `Memory::after` where it took 125 (one pick among three objects, on one core of a Ryzen AI
+  Max+ 395).
 
 ## [0.17.0] - 2026-12-02
 
