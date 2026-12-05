@@ -848,8 +848,10 @@ fn solved(
     if !beyond.contains(&true) {
         return stepping(device, worlds, problems, o, spread);
     }
+    // Without steps there is nothing to push: a GPU measures the seeds one lane each.
     let unmoved = IkOptions {
         iterations: 0,
+        collision_step: 0.0,
         ..*o
     };
     let mut parts = vec![];
