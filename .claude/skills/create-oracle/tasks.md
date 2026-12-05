@@ -14,7 +14,7 @@ Keep `ToolPathOptions.precision` at least as tight as the smallest contact-axis 
 
 ## The arm stops between motions
 
-Send each phase as one motion. Pass a transit and the stroke to a contact to `join` as one `Sequence`, and time its path with a cap that holds only near the contact, `Trajectory.with_hand_speed(robot, path, HandSpeed(hand, speed, near=Near(contact, radius)))`: the arm comes fast and arrives slowly, sooner than the transit and a capped stroke run one after the other. Give a stroke’s waypoints to one `ToolPath`, which keeps the hand moving through a gentle turn. A sharp corner slows the timing anyway, and two strokes that stop there can end sooner: time both. [Joining motions](../../../docs/planning.md#joining-motions)
+Send each phase as one motion. Pass consecutive motions, such as the move over a contact and the stroke down to it, to `join` as one `Sequence`, and time each path it returns with a cap that holds only near the contact, `Trajectory.with_hand_speed(robot, path, HandSpeed(hand, speed, near=Near(contact.position, radius)))`: the arm comes fast and arrives slowly. A join gains most where the motions carry on in about the same direction, and keeps a stop where a blend is not sooner as `Trajectory.try_new` times it, which leaves your cap out: time the joined paths against the motions apart. Give a stroke’s waypoints to one `ToolPath`: through a gentle turn the hand keeps moving and ends sooner than with separate strokes. Through a sharper one it slows, or stops where its motion would leave the path’s `precision`, so the outcome depends on the angle and on `precision`, and separate strokes can end sooner: time both at a corner. [Joining motions](../../../docs/planning.md#joining-motions)
 
 ## One hand stays on a surface
 
@@ -26,13 +26,13 @@ Check pad contact at closure and again after lifting. Measure object motion rela
 
 ## Fingertips at a height
 
-Set a pitched or side-on hand’s height from its lowest point: the frame’s height less the hand’s reach along the world’s down, `max(dot(s.center, d) + s.radius for s in robot.hand_spheres(hand))`, with `d` the world’s down in the hand’s frame. Relock the fingers to the grasp’s opening first (`robot.relock`); at some pitches the opening moves that point. It is the hand the planner checks, at any pitch, so it needs no height measured per robot. [Hands](../../../docs/robots.md#several-arms-several-hands)
+Set a pitched or side-on hand’s height from its lowest point, which `robot.hand_spheres(hand)` gives at any pitch, on the robot relocked at the grasp’s opening, `robot.relock(gripper.locked_at(opening))` (the loaded opening where the collision model locks the fingers): at some pitches the opening moves that point. It is the hand the planner checks, so it needs no height measured per robot. [Hands](../../../docs/robots.md#several-arms-several-hands)
 
 ## Insert into a fixed or held socket
 
 Align outside the opening. Once the grasp has settled, capture the hand pose in the object frame with `object_pose.inverse().mul_pose(hand_pose)`, using the planner’s hand frame. In MuJoCo, `Held.from_mujoco_body` captures this transform from the live body and measured joints. Reuse that `Held` through seating. Use later grasp observations to detect slip. If the part slipped, recover the grasp and measure it again.
 
-Send the aligned approach and seating waypoints in one `follow` when contact permits a continuous stroke. When joining compatible paths, verify the entire blend stays within the insertion tolerances. [Joining motions](../../../docs/planning.md#joining-motions) Keep deliberate stops for probing or force checks. If the other hand holds the socket, hold it on the device, `device.holding([socket])`, and pass the plug as each call’s `holding`, so every call checks both. Let them mate with `plug.replace(touch_links=[socket.link_name()])`. Verify insertion depth after withdrawal.
+Send the aligned approach and seating waypoints in one `follow` when contact permits a continuous stroke. When joining compatible paths, verify the entire blend stays within the insertion tolerances. [Joining motions](../../../docs/planning.md#joining-motions) Keep deliberate stops for probing or force checks. If the other hand holds the socket, make the device that holds it, `holder = device.holding([socket])`, and make every call on `holder`, with the plug as each call’s `holding`, so every call checks both. Give the seating stroke alone the plug that may touch the socket, `plug.replace(touch_links=[socket.link_name()])`. Verify insertion depth after withdrawal.
 
 ## Hand over a short or rounded vessel
 

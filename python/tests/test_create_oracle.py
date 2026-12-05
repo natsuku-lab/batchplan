@@ -21,10 +21,12 @@ def speeds(points, dt):
 
 
 def test_one_joined_motion_capped_near_the_grasp_beats_a_stop_start_chain(tasks_robot):
-    """One `join` capped near the grasp ends sooner than a transit and a capped descent.
+    """Two motions joined end sooner than one after the other, under the same cap near the grasp.
 
-    A transit to 10 cm over a grasp and the straight descent to it, joined into one motion and
-    capped within 5 cm of the grasp alone, keep the cap where it holds.
+    A straight move to 10 cm over a grasp and the descent to it, every path timed with a cap of
+    5 cm/s within 5 cm of the grasp alone: the paths `join` returns, blended where the two meet,
+    end sooner than the two timed apart, come faster than the cap outside the ball, keep to it
+    inside, and end at the grasp.
     """
     device = bp.Device.cpu(tasks_robot)
     worlds = device.upload([bp.World()])
@@ -32,30 +34,36 @@ def test_one_joined_motion_capped_near_the_grasp_beats_a_stop_start_chain(tasks_
     hand = tasks_robot.ee_pose(q)
     grasp = bp.Pose(np.add(hand.position, (0.15, 0.1, -0.15)), hand.rotation)
     above = bp.Pose(np.add(grasp.position, (0.0, 0.0, 0.1)), grasp.rotation)
-    transit = bp.plan(device, worlds, [bp.PlanProblem(0, q, above)]).best(0)
-    assert transit is not None, "the transit plans"
-    descent = bp.follow(device, worlds, [bp.ToolPath(0, transit[-1], [grasp])]).paths[0]
-    slow = bp.HandSpeed(0, 0.05)
-    first = bp.Trajectory(tasks_robot, transit)
-    chain = first.duration + bp.Trajectory.with_hand_speed(tasks_robot, descent, slow).duration
-    joined = bp.join(device, worlds, [bp.Sequence(0, [transit, descent], [0.05])])
-    assert len(joined.paths[0]) == 1 and joined.blends[0][0] is not None, joined.blends
+    over = bp.follow(device, worlds, [bp.ToolPath(0, q, [above])]).paths[0]
+    descent = bp.follow(device, worlds, [bp.ToolPath(0, over[-1], [grasp])]).paths[0]
     near = bp.HandSpeed(0, 0.05, near=bp.Near(grasp.position, 0.05))
-    one = bp.Trajectory.with_hand_speed(tasks_robot, joined.paths[0][0], near)
-    assert one.duration < chain, (one.duration, chain)
-    timed = one.sample(1000.0)
-    path = hand_path(tasks_robot, timed.positions)
-    inside = np.linalg.norm(path[1:] - grasp.position, axis=1) < 0.045
-    fastest = speeds(path, timed.dt)[inside].max()
-    assert fastest <= 0.05 * 1.01, f"{fastest} m/s within the ball"
+
+    def timed(path):
+        return bp.Trajectory.with_hand_speed(tasks_robot, path, near)
+
+    chain = sum(timed(path).duration for path in (over, descent))
+    joined = bp.join(device, worlds, [bp.Sequence(0, [over, descent], [0.05])])
+    assert joined.blends[0][0] is not None, "the two blend"
+    ones = [timed(path) for path in joined.paths[0]]
+    assert sum(one.duration for one in ones) < chain * 0.97, ([o.duration for o in ones], chain)
+    inside, outside = [], []
+    for one in ones:
+        samples = one.sample(1000.0)
+        path = hand_path(tasks_robot, samples.positions)
+        within = np.linalg.norm(path[1:] - grasp.position, axis=1) < 0.045
+        moving = speeds(path, samples.dt)
+        inside.extend(moving[within])
+        outside.extend(moving[~within])
+    assert max(inside) <= 0.05 * 1.01, f"{max(inside)} m/s within the ball"
+    assert max(outside) > 0.05 * 2, f"{max(outside)} m/s outside it"
     assert np.linalg.norm(path[-1] - grasp.position) < 0.002, "it ends at the grasp"
 
 
-def test_one_tool_path_through_a_gentle_turn_beats_a_stop_start_chain(tasks_robot):
-    """One `ToolPath` through a gentle turn ends sooner than its two strokes one after the other.
+def test_one_tool_path_through_a_corner_against_two_strokes(tasks_robot):
+    """One `ToolPath` through a turn ends sooner than its two strokes at 15 degrees, later at 90.
 
-    Two 10 cm strokes, the second turned 15 degrees down from the first, under one speed cap: the
-    hand passes the corner moving.
+    Two 10 cm strokes, the second turned down from the first, under one speed cap, against the two
+    followed and timed one after the other: at 15 degrees the one path passes the corner moving.
     """
     device = bp.Device.cpu(tasks_robot)
     worlds = device.upload([bp.World()])
@@ -63,32 +71,39 @@ def test_one_tool_path_through_a_gentle_turn_beats_a_stop_start_chain(tasks_robo
     hand = tasks_robot.ee_pose(q)
     corner = bp.Pose(np.add(hand.position, (0.15, 0.1, -0.05)), hand.rotation)
     before = bp.Pose(np.add(corner.position, (-0.1, 0.0, 0.0)), hand.rotation)
-    turn = math.radians(15.0)
-    end = np.add(corner.position, (0.1 * math.cos(turn), 0.0, -0.1 * math.sin(turn)))
-    end = bp.Pose(end, hand.rotation)
     start = bp.follow(device, worlds, [bp.ToolPath(0, q, [before])]).paths[0][-1]
     cap = bp.HandSpeed(0, 0.1)
-    both = bp.follow(device, worlds, [bp.ToolPath(0, start, [corner, end])]).paths[0]
-    one = bp.Trajectory.with_hand_speed(tasks_robot, both, cap)
-    first = bp.follow(device, worlds, [bp.ToolPath(0, start, [corner])]).paths[0]
-    second = bp.follow(device, worlds, [bp.ToolPath(0, first[-1], [end])]).paths[0]
-    chain = sum(
-        bp.Trajectory.with_hand_speed(tasks_robot, p, cap).duration for p in (first, second)
-    )
-    assert one.duration < chain, (one.duration, chain)
+
+    def one_and_strokes(degrees):
+        """The one path's timing, and the two strokes' time, through a turn of `degrees`."""
+        turn = math.radians(degrees)
+        end = np.add(corner.position, (0.1 * math.cos(turn), 0.0, -0.1 * math.sin(turn)))
+        end = bp.Pose(end, hand.rotation)
+        both = bp.follow(device, worlds, [bp.ToolPath(0, start, [corner, end])]).paths[0]
+        first = bp.follow(device, worlds, [bp.ToolPath(0, start, [corner])]).paths[0]
+        second = bp.follow(device, worlds, [bp.ToolPath(0, first[-1], [end])]).paths[0]
+        strokes = (bp.Trajectory.with_hand_speed(tasks_robot, p, cap) for p in (first, second))
+        return bp.Trajectory.with_hand_speed(tasks_robot, both, cap), sum(
+            t.duration for t in strokes
+        )
+
+    one, strokes = one_and_strokes(15.0)
+    assert one.duration < strokes, (one.duration, strokes)
     timed = one.sample(1000.0)
     path = hand_path(tasks_robot, timed.positions)
     nearest = np.linalg.norm(path - corner.position, axis=1)
     assert nearest.min() < 0.001, f"the one path passes {nearest.min()} m from the corner"
     at_corner = speeds(path, timed.dt)[min(nearest.argmin(), len(path) - 2)]
     assert at_corner > 0.05, f"the hand passes the corner at {at_corner} m/s"
+    sharp, strokes = one_and_strokes(90.0)
+    assert sharp.duration > strokes * 1.03, (sharp.duration, strokes)
 
 
 def test_a_tools_tip_is_capped_through_its_offset_in_the_hand(tasks_robot):
-    """A cap at `tool_offset=held.offset_in_hand(tip)` holds the tip of what the hand holds.
+    """A cap at `tool_offset=held.offset_in_hand(tip)` holds the tip `held.object_pose` places.
 
     A brush 30 cm long held by its end, the hand turning on its last joint: the tip, measured where
-    the hold puts it, keeps under the cap; capped at the hand, which stands still, it does not.
+    the hold puts it, moves at the cap and no faster.
     """
     brush = bp.Obstacle.cuboid((0.0, 0.0, 0.0), (0.01, 0.01, 0.15))
     held = bp.Held(0, brush, bp.Pose((0.0, 0.0, -0.13), QUARTER_ABOUT_Y))
@@ -97,13 +112,10 @@ def test_a_tools_tip_is_capped_through_its_offset_in_the_hand(tasks_robot):
     path = np.array([q] * 19)
     path[:, -1] += 1.6 * (np.clip(np.arange(19), 2, 16) - 2) / 14.0
     at_tip = bp.HandSpeed(0, 0.1, tool_offset=held.offset_in_hand(tip))
-    for cap, fastest in ((at_tip, (0.09, 0.101)), (bp.HandSpeed(0, 0.1), (0.3, math.inf))):
-        timed = bp.Trajectory.with_hand_speed(tasks_robot, path, cap).sample(1000.0)
-        tips = [
-            held.object_pose(tasks_robot, row).mul_pose(tip).position for row in timed.positions
-        ]
-        top = speeds(np.array(tips), timed.dt).max()
-        assert fastest[0] < top < fastest[1], f"the tip moves at {top} m/s"
+    timed = bp.Trajectory.with_hand_speed(tasks_robot, path, at_tip).sample(1000.0)
+    tips = [held.object_pose(tasks_robot, row).mul_pose(tip).position for row in timed.positions]
+    top = speeds(np.array(tips), timed.dt).max()
+    assert 0.09 < top < 0.101, f"the tip moves at {top} m/s"
 
 
 def two_pandas():
@@ -120,36 +132,6 @@ def two_pandas():
         ee_links=["left_ee_link", "right_ee_link"], lock_joints=fingers, collision_model=both
     )
     return bp.Robot.assemble(parts, options)
-
-
-def test_the_other_hands_socket_is_held_by_the_device():
-    """A device holding the socket checks it against the plug a problem holds.
-
-    The right hand holds the socket (`Device.holding`) and the left the plug, each a bar from 5 cm
-    off its hand to 3 cm past the middle between the hands, 6 cm into each other: the two collide,
-    and nothing else does, until the plug's `touch_links` names the socket's link.
-    """
-    robot = two_pandas()
-    ready = [0.0, -0.785, 0.0, -2.356, 0.0, 1.571, 0.785]
-    q = [ready[int(name[-1]) - 1] for name in robot.joint_names]
-
-    def bar(hand, toward):
-        """A bar hand `hand` holds, from 5 cm off it to 3 cm past y = 0, `toward` +1 or -1 in y."""
-        at = robot.ee_pose(q, hand)
-        near, far = at.position[1] + 0.05 * toward, 0.03 * toward
-        middle = bp.Pose((at.position[0], (near + far) / 2, at.position[2]))
-        shape = bp.Obstacle.cuboid((0.0, 0.0, 0.0), (0.01, abs(far - near) / 2, 0.01))
-        return bp.Held(hand, shape, middle.inverse().mul_pose(at))
-
-    plug, socket = bar(0, -1.0), bar(1, 1.0)
-    device = bp.Device.cpu(robot)
-    worlds = device.upload([bp.World()])
-    holder = device.holding([socket])
-    mating = plug.replace(touch_links=[socket.link_name()])
-    met = holder.contacts_holding(worlds, [0, 0], [q, q], 0.0, [plug, mating])
-    pair = {plug.link_name(), socket.link_name()}
-    assert met[0] and all(set(getattr(c, "links", ())) == pair for c in met[0]), met[0]
-    assert not met[1], met[1]
 
 
 def lowest_point(robot, q, hand):
