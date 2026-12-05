@@ -303,6 +303,9 @@ def test_a_bar_is_handed_from_one_arm_to_the_other():
     task = bp.Handover(robot, 1, plan.end, plan.held, 1)
     meetings = bp.handover_poses(robot, plan.end, plan.held, 1)
     assert task.meetings == meetings and len(meetings) > 10
+    side_on = bp.MeetingOptions(tilts=[math.pi / 2])
+    tilted = bp.handover_poses(robot, plan.end, plan.held, 1, side_on)
+    assert tilted[: len(meetings)] == meetings and len(tilted) > len(meetings)
     handed = bp.handover(device, worlds, [task])
     plans = handed.outcomes[0]
     assert len(plans) > 1, plans

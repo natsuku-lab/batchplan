@@ -11,9 +11,9 @@ use std::f32::consts::FRAC_PI_2;
 use std::sync::LazyLock;
 
 use batchplan::{
-    CollisionWeights, Contact, Device, Gripper, GripperCalibration, Handover, Held, Obstacle, Pick,
-    Pose, Robot, ShapeGraspOptions, SphereOptions, TaskOptions, TaskPlan, TaskStep, ToolPathStop,
-    Trajectory, World, Worlds,
+    CollisionModel, CollisionWeights, Contact, Device, Frame, Gripper, GripperCalibration,
+    Handover, Held, MeetingOptions, Obstacle, Pick, Pose, Robot, RobotOptions, ShapeGraspOptions,
+    SphereOptions, TaskOptions, TaskPlan, TaskStep, ToolPathStop, Trajectory, World, Worlds,
 };
 use glam::{Quat, Vec2, Vec3};
 
@@ -121,7 +121,8 @@ fn a_held_bar_is_passed_to_the_other_arm_each_hand_holding_the_other_still() {
             );
         }
         let lost = vec![f32::NAN; start.len()];
-        assert!(batchplan::handover_poses(&robot, &lost, &held, 1).is_empty());
+        let as_held = MeetingOptions::default();
+        assert!(batchplan::handover_poses(&robot, &lost, &held, 1, &as_held).is_empty());
         let result = batchplan::handover(
             &device,
             &worlds,
@@ -560,5 +561,113 @@ fn what_rides_on_a_held_thing_stands_on_it_at_the_meeting() {
     for plan in plans.unwrap() {
         let taken = plan.held.as_ref().expect("the taker holds the bar");
         assert_eq!(taken.carries, carrying.carries);
+    }
+}
+
+/// The oracle's two-armed robot as `python/oracle/duo.py` loads it: each hand's frame its site
+/// turned so that z runs along the fingers, the fingers locked open 8 cm, each arm bent at the
+/// elbow with its hand pointing down, and the committed spheres.
+fn duo() -> Robot {
+    let assets = concat!(env!("CARGO_MANIFEST_DIR"), "/python/oracle/assets");
+    let quarter = Pose::new(Vec3::ZERO, Quat::from_rotation_y(FRAC_PI_2));
+    let ready = [0.0f32, 30.0, 0.0, 90.0, 0.0, 60.0, 0.0];
+    let mut options = RobotOptions {
+        collision_model: Some(
+            CollisionModel::load(format!("{assets}/duo_collision.json")).unwrap(),
+        ),
+        ..Default::default()
+    };
+    for side in ["left", "right"] {
+        options.ee_links.push(format!("{side}_grasp"));
+        let frame = Frame::new(format!("{side}_grasp"), format!("{side}_tcp"), quarter);
+        options.frames.push(frame);
+        for finger in ["finger", "finger_mimic"] {
+            options.lock_joints.insert(format!("{side}_{finger}"), 0.04);
+        }
+        for (k, degrees) in ready.iter().enumerate() {
+            let joint = format!("{side}_j{}", k + 1);
+            options.default_q.insert(joint, degrees.to_radians());
+        }
+    }
+    Robot::load(format!("{assets}/duo.xml"), &options).unwrap()
+}
+
+/// A box picked from above, over a table as high as the arms' shoulders: at the meetings that
+/// keep it as the giver holds it, the giver's hand points straight down and the taker's straight
+/// up under it, which neither arm of the oracle's robot reaches clear of the table, so none
+/// passes it. Tilted a quarter turn, the hands meet side on, each reaching in level from its own
+/// side, and the box is passed at many of those. The meetings that keep its tilt still come
+/// first, as without the option.
+#[test]
+fn a_box_picked_from_above_is_passed_side_on_where_no_hand_reaches_under_it() {
+    let robot = duo();
+    let device = Device::cpu(&robot).unwrap();
+    let table = Obstacle::cuboid(Vec3::new(0.55, 0.0, 0.35), Vec3::new(0.42, 0.62, 0.35));
+    let half = Vec3::new(0.03, 0.03, 0.045);
+    let block = Obstacle::cuboid(Vec3::new(0.45, 0.15, 0.7 + half.z), half);
+    let worlds = device
+        .upload(&[
+            World::new(vec![table.clone(), block.clone()]),
+            World::new(vec![table]),
+        ])
+        .unwrap();
+    let hand = robot
+        .gripper(0, &GripperCalibration::new(0.08, 0.0, HashMap::new()))
+        .unwrap();
+    let over_the_table = ShapeGraspOptions {
+        floor: Some(0.705),
+        ..ShapeGraspOptions::default()
+    };
+    let grasps = batchplan::grasps(&block, &hand, &over_the_table).unwrap();
+    let from_above = grasps
+        .into_iter()
+        .filter(|g| (g.rotation * Vec3::Z).z < -0.9);
+    let pick = Pick {
+        support: vec![0],
+        ..Pick::new(0, robot.default_q(), 1, from_above)
+    };
+    let o = TaskOptions::default();
+    let picked = batchplan::pick(&device, &worlds, &[pick], &o).unwrap();
+    let plan = &picked.outcomes[0].as_ref().expect("the box is picked up")[0];
+    let (start, held) = (plan.end().to_vec(), plan.held.clone().unwrap());
+    let points = |pose: Pose| pose.rotation * Vec3::Z;
+    assert!(
+        points(robot.ee_pose(&start, 0)).z < -0.99,
+        "held from above"
+    );
+
+    let as_held = Handover::new(&robot, 1, start.clone(), held.clone(), 1);
+    let kept = as_held.meetings.len();
+    let side_on = MeetingOptions {
+        tilts: vec![FRAC_PI_2],
+    };
+    let tilted = Handover {
+        meetings: batchplan::handover_poses(&robot, &start, &held, 1, &side_on),
+        ..as_held.clone()
+    };
+    assert_eq!(
+        tilted.meetings[..kept],
+        as_held.meetings[..],
+        "the meetings that keep the tilt come first"
+    );
+    let more = tilted.meetings.len() - kept;
+    assert!(more > kept, "{more} tilted meetings after them");
+    let mut result = batchplan::handover(&device, &worlds, &[as_held, tilted.clone()], &o).unwrap();
+    let plans = result.outcomes.remove(1).unwrap_or_else(|f| panic!("{f}"));
+    let failure = result.outcomes.remove(0);
+    let failure = failure.expect_err("no hand reaches under a box held over the table");
+    assert_eq!(failure.step(), TaskStep::Reach, "{failure}");
+    assert!(plans.len() > 10, "{} plans to choose among", plans.len());
+    for plan in &plans {
+        let (m, g) = (
+            plan.candidate / tilted.grasps.len(),
+            plan.candidate % tilted.grasps.len(),
+        );
+        assert!(m >= kept, "candidate {} keeps the tilt", plan.candidate);
+        // The left hand gives from +y, reaching in level toward the right arm, which reaches back.
+        let gives = points(tilted.meetings[m].mul_pose(held.grasp));
+        let takes = points(tilted.meetings[m].mul_pose(tilted.grasps[g]));
+        assert!(gives.y < -0.999, "the giver points {gives}");
+        assert!(takes.y > 0.999, "the taker points {takes}");
     }
 }

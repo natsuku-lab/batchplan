@@ -124,7 +124,7 @@ pub use error::Error;
 pub use glam;
 pub use gripper::{Gripper, GripperCalibration};
 #[cfg(feature = "plan")]
-pub use handover::{Handover, handover, handover_grasps, handover_poses};
+pub use handover::{Handover, MeetingOptions, handover, handover_grasps, handover_poses};
 pub use held::{Grip, Held};
 #[cfg(feature = "plan")]
 pub use ik::{HandResidual, IkFailure, IkOptions, IkProblem, IkResult, solve_ik};

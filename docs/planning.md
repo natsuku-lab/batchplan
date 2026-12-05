@@ -463,7 +463,23 @@ fn onto_held(
 4. The giver's move away, `retreat` back along its z axis, with the taker's held still.
 5. The way from the start to the meeting, the object in the giver's hand.
 
-Run the transit and the approach, close the taker's gripper, open the giver's, then run the departure. Each plan names its `meeting` and the taker's `held`. `handover_poses(&robot, start, &held, to)` proposes meetings where both arms reach, in front of and halfway between their shoulders, the object at its tilt in the giver's hand with its held end toward the giver; `handover_grasps(&held)` turns the giver's grasp to the object's other end, from the same side and from the other. Each hand needs its own end: pick the object toward one with `ShapeGraspOptions::along` (0.75 holds it three quarters of the way to an end). A bar too short for both hands leaves them no room, and the failure names the links of both arms that collide.
+Run the transit and the approach, close the taker's gripper, open the giver's, then run the departure. Each plan names its `meeting` and the taker's `held`. `handover_poses(&robot, start, &held, to, &MeetingOptions::default())` proposes meetings where both arms reach, in front of and halfway between their shoulders, the object at its tilt in the giver's hand with its held end toward the giver; `handover_grasps(&held)` turns the giver's grasp to the object's other end, from the same side and from the other. Each hand needs its own end: pick the object toward one with `ShapeGraspOptions::along` (0.75 holds it three quarters of the way to an end). A bar too short for both hands leaves them no room, and the failure names the links of both arms that collide.
+
+Those meetings keep the object as the giver holds it. After a pick from above, the giver's hand points straight down at every one of them and the taker's straight up under it: where the arms cannot reach that, as over a table as high as their shoulders, every candidate stops at `TaskStep::Reach`. `MeetingOptions::tilts` adds meetings that turn the object as well: for each angle, the giver's hand points that far from straight down toward the taker's side, however the object was picked up, at eight turns about its own z axis at each position, since which turn an arm reaches depends on its wrist. A quarter turn has the hands side on, each reaching in level from its own side:
+
+```rust,no_run
+# use std::f32::consts::FRAC_PI_2;
+# use batchplan::{Handover, Held, MeetingOptions, Robot};
+# fn side_on(robot: &Robot, start: Vec<f32>, held: Held) -> Handover {
+let side_on = MeetingOptions { tilts: vec![FRAC_PI_2] };
+Handover {
+    meetings: batchplan::handover_poses(robot, &start, &held, 1, &side_on),
+    ..Handover::new(robot, 0, start, held, 1)
+}
+# }
+```
+
+The tilted meetings come after those that keep the tilt, eight at each position for each angle, and every meeting is tried with every grasp, so a call takes longer with them. The grasps `handover_grasps` gives hold the end the giver does not: of an object picked from above, its underside, and the taker can then set it down only the other way up. For a taker that holds it by a side, add the shape's grasps toward that end: those of `grasps(&held.object, &gripper, &ShapeGraspOptions { along: 0.5, .. })` with `grasp.position.dot(held.grasp.position) < 0.0`.
 
 Once the taker holds it, the giver's hand is still at the object, its hand links inside the object's spheres (on two Pandas, its palm reads about a centimeter in): a plan or a straight move of the giver from there, holding the object by the taker, is `StartCollides` (for `follow`, `ToolPathStop::Collision` at `fraction` 0), its contacts naming one of the giver's hand links and `"held by hand 1"`. Name the giver's hand links in the taker's hold, its `Held::touch_links` ([holding objects](robots.md#holding-objects)), and they may touch the object while the giver backs off. `start_limit_tolerance` is no help here: it forgives joint limits, not contacts. The giver backing straight off what the taker now holds, then going home:
 

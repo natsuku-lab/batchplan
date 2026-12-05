@@ -8,6 +8,17 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ## [Unreleased]
 
+### Added
+
+- A handover's meetings can tilt what is held: `MeetingOptions::tilts`, angles the giver's hand
+  points from straight down toward the taker's side, each at eight turns of the hand about its own
+  axis at every position `handover_poses` proposes. A quarter turn has the hands side on. The
+  meetings that keep the object as the giver holds it have the giver's hand straight down after a
+  pick from above and the taker's straight up under it, which arms over a table as high as their
+  shoulders do not reach: every candidate stops at `TaskStep::Reach`. The tilted meetings come
+  after those, only where asked for. In Python, `MeetingOptions(tilts=[...])` as the last argument
+  of `handover_poses`, which may be left out.
+
 ### Changed
 
 - **Breaking:** a pose out of reach says which hand misses and by how far.
@@ -20,6 +31,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   to read them. `HandResidual` now lives in `ik` (`batchplan::ik::HandResidual`;
   `batchplan::HandResidual` is unchanged). In Python, `PlanFailure.GoalUnreachable` and
   `IkFailure.Unreachable` have the same `hands`.
+- **Breaking:** `handover_poses` takes `&MeetingOptions` (`MeetingOptions::default()` for the
+  meetings it gave before, which are `Handover::new`'s still).
 
 ## [0.17.0] - 2026-12-02
 

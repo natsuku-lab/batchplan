@@ -319,7 +319,8 @@ Guide: [planning.md](planning.md#picking-up-and-setting-down).
 | `Handover::new(robot, world, start, held, to)` | `held` passed from its hand to hand `to` from `start` in world `world`: at the meetings `handover_poses` proposes, by the grasps `handover_grasps` gives, the taker moving in 10 cm and the giver backing off 10 cm, each along its z axis. |
 | `handover(device, worlds, tasks, o)` | Passes each task's held object to the hand that takes it, trying each meeting with each of the taker's grasps: candidate `meeting * grasps.len() + grasp`. Guide: [handing over](planning.md#handing-over). |
 | `handover_grasps(held)` | Grasps for the hand that takes `held`'s object from the hand that holds it, for `Handover::grasps`, in the object's frame. |
-| `handover_poses(robot, start, held, to)` | Poses of `held`'s object where hand `to` may take it from the hand that holds it, for `Handover::meetings`. |
+| `MeetingOptions` | How `handover_poses` proposes meetings. Fields: `tilts`. Guide: [handing over](planning.md#handing-over). |
+| `handover_poses(robot, start, held, to, o)` | Poses of `held`'s object where hand `to` may take it from the hand that holds it, for `Handover::meetings`. |
 
 ## Grasps
 

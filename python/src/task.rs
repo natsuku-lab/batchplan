@@ -374,6 +374,27 @@ value_class! {
 }
 
 value_class! {
+    /// How `handover_poses` proposes meetings.
+    MeetingOptions(batchplan::MeetingOptions) {
+        /// Angles the giver's hand points from straight down toward the taker's side (radians),
+        /// for meetings that turn the object as well: none by default. With a quarter turn the
+        /// hands meet side on, each reaching in level from its own side, where the meetings that
+        /// keep the object's tilt have the giver's hand straight down after a pick from above
+        /// and the taker's straight up under it. For each angle, at every position, the giver's
+        /// hand comes at eight turns about its own z axis. These meetings come after the ones
+        /// that keep the tilt.
+        tilts: Vec<f32>,
+    }
+    methods {
+        #[new]
+        #[pyo3(signature = (**changes))]
+        fn new(changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+            Ok(Self(Self::changed(Default::default(), changes)?))
+        }
+    }
+}
+
+value_class! {
     /// One hand passing the object it holds to another hand of the same robot.
     Handover(batchplan::Handover) {
         /// The world's index in the batch. The held object is not one of its obstacles.
@@ -1045,17 +1066,21 @@ pub(crate) fn handover_grasps<'py>(py: Python<'py>, held: &Held) -> PyResult<Bou
 
 /// Poses of `held`'s object where hand `to` may take it, for `Handover.meetings`: where both arms
 /// reach, in front of and halfway between their shoulders as `start` has them, the object at its
-/// tilt in the giver's hand, its held end facing the giver.
+/// tilt in the giver's hand, its held end facing the giver; then, at each place again, turned for
+/// each of `MeetingOptions.tilts`.
 #[pyfunction]
+#[pyo3(signature = (robot, start, held, to, options = None))]
 pub(crate) fn handover_poses<'py>(
     py: Python<'py>,
     robot: &Robot,
     start: &Bound<'_, PyAny>,
     held: &Held,
     to: usize,
+    options: Option<&MeetingOptions>,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let start = Vec::<f32>::from_py(start)?;
-    let poses = batchplan::handover_poses(&robot.0, &start, &held.0, to);
+    let options = options.map(|o| o.0.clone()).unwrap_or_default();
+    let poses = batchplan::handover_poses(&robot.0, &start, &held.0, to, &options);
     PyTuple::new(py, poses.into_iter().map(Pose))
 }
 
@@ -1099,6 +1124,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Pick>()?;
     m.add_class::<PickBody>()?;
     m.add_class::<Place>()?;
+    m.add_class::<MeetingOptions>()?;
     m.add_class::<Handover>()?;
     m.add_class::<Turn>()?;
     m.add_class::<Pull>()?;
