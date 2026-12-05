@@ -1297,6 +1297,95 @@ fn grasps_keep_the_hand_above_the_floor_or_say_why_there_are_none() {
     assert!(matches!(err, Error::Input(_)), "{err}");
 }
 
+/// Turned grasps of an upright can and of boxes standing on a table, over a floor 5 mm above its
+/// top: each is a square grasp, as deep as with no floor, turned about its own closing line toward
+/// its x axis and then away, in the square grasps' order. A twin that takes the frame, an open
+/// fingertip or the hand behind the frame under the floor is left out, and its other twin, which
+/// stays over it, kept. The 2 cm box keeps none: pitched down from its side, a fingertip dips
+/// under the floor, and from above, a grasp is not drawn back as a square one is.
+#[test]
+fn turned_grasps_are_square_ones_turned_about_their_closing_line_over_the_floor() {
+    let (floor, tilt) = (0.005, 0.5);
+    let o = ShapeGraspOptions {
+        floor: Some(floor),
+        tilt,
+        ..ShapeGraspOptions::default()
+    };
+    let level = ShapeGraspOptions { tilt: 0.0, ..o };
+    let spheres = hand().spheres();
+    let behind = spheres
+        .iter()
+        .map(|s| s.radius - s.center.z)
+        .fold(0.0, f32::max);
+    let can = Obstacle::cylinder(Vec3::ZERO, 0.03, 0.05)
+        .placed(Pose::new(Vec3::new(0.4, 0.0, 0.05), Quat::IDENTITY));
+    let package = Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.02, 0.03, 0.05)).placed(Pose::new(
+        Vec3::new(0.4, 0.1, 0.05),
+        Quat::from_rotation_z(0.3),
+    ));
+    let flat = Obstacle::cuboid(Vec3::new(0.4, -0.1, 0.01), Vec3::new(0.02, 0.03, 0.01));
+    let (mut both, mut one) = (0, 0);
+    for object in [can, package, flat] {
+        let square = ShapeGraspOptions {
+            floor: None,
+            ..level
+        };
+        let square = batchplan::grasps(&object, hand(), &square).unwrap();
+        let turned = batchplan::grasps(&object, hand(), &o).unwrap_or_default();
+        let mut kept = turned.iter().peekable();
+        for s in &square {
+            let (x, y, z) = (
+                s.rotation * Vec3::X,
+                s.rotation * Vec3::Y,
+                s.rotation * Vec3::Z,
+            );
+            let mut twins = 0;
+            for angle in [tilt, -tilt] {
+                let out = z * angle.cos() + x * angle.sin();
+                let twin = |g: &&Pose| {
+                    g.position.distance(s.position) < 1e-6
+                        && (g.rotation * Vec3::Y).distance(y) < 1e-5
+                        && (g.rotation * Vec3::Z).distance(out) < 1e-5
+                };
+                let up = (object.pose().rotation * out).z;
+                if let Some(g) = kept.next_if(twin) {
+                    twins += 1;
+                    let low = lowest(&object, g, &o);
+                    assert!(
+                        low >= floor - 1e-5 && low - behind * up.max(0.0) >= floor - 1e-5,
+                        "{object:?}: {g:?} kept, its lowest at {low}"
+                    );
+                } else {
+                    let g = Pose::new(
+                        s.position,
+                        Quat::from_mat3(&Mat3::from_cols(y.cross(out), y, out)),
+                    );
+                    let at = object.pose().mul_pose(g);
+                    let palm = spheres.iter().filter(|sphere| !sphere.finger);
+                    let palm_under = palm
+                        .map(|sphere| (at.position + at.rotation * sphere.center).z - sphere.radius)
+                        .any(|bottom| bottom < floor);
+                    assert!(
+                        lowest(&object, &g, &o) < floor || palm_under,
+                        "{object:?}: {g:?} left out over the floor"
+                    );
+                }
+            }
+            match twins {
+                2 => both += 1,
+                1 => one += 1,
+                _ => {}
+            }
+        }
+        assert!(
+            kept.next().is_none(),
+            "{object:?}: every turned grasp is a square one's twin"
+        );
+    }
+    assert!(both > 0, "the floor keeps both twins of some grasps");
+    assert!(one > 0, "and one twin of others");
+}
+
 /// A gripper whose pads stand 8 cm apart as loaded and that grasps 6 cm.
 fn grasping_six_cm() -> Gripper {
     let calibration = GripperCalibration {

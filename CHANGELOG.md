@@ -28,6 +28,13 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   `Observed::picked` with one (`miru/docs/status.md`).
 - miru's `Kept::surface_of(device, ids)`: what a look read of several objects as one surface,
   for `grasps_on` of a thing picked as one.
+- **Breaking:** `grasps` can turn its grasps about their closing line: `ShapeGraspOptions::tilt`
+  (radians; 0, square, as before, to the bit) gives each grasp once turned each way, its frame
+  and closing line kept, for an arm that reaches a low object only pitched or a hand that takes
+  it in a handover and sets it down upright. Over a `floor`, a turned grasp the floor rules out is
+  left out, not drawn back. A `ShapeGraspOptions` literal needs the new field (`tilt: 0.0`);
+  literals with `..ShapeGraspOptions::default()` are unaffected. In Python,
+  `ShapeGraspOptions(tilt=0.5)`.
 
 ### Changed
 
@@ -50,6 +57,16 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   one shape, which is picked as before, with as many allocations, in about 160 ns of
   `Memory::after` where it took 125 (one pick among three objects, on one core of a Ryzen AI
   Max+ 395).
+
+### Fixed
+
+- A tool path stopped as `ToolPathStop::Unreachable` lists each tracked hand by its own solve: of
+  hands that share no joint, those after the one that missed went unsolved and read a step short,
+  not `converged`. Each is now solved for that step, so of the tracked hands, those not
+  `converged` are the ones that stopped the path. A hand that holds the object with the path's
+  hand (`Held::also`) is still solved only once every tracked hand reached its pose, and where
+  one misses is listed where the step began. The path itself is unchanged, and the extra solves
+  run only at a stop.
 
 ## [0.17.0] - 2026-12-02
 

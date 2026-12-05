@@ -1459,6 +1459,74 @@ fn coupled_shared_torso_multi_hand_follow_tracks_both_hands() {
     );
 }
 
+/// Two arms that share no joint, each hand straight down: the left 30 cm, past where its joints
+/// let it go, the right 12 cm, which it goes alone. The two stop where the left alone does, and the
+/// stop lists the left short and the right converged: the right is solved for the step the left
+/// misses, not measured where it stood when the step began, more than the precision short.
+#[test]
+fn a_stop_lists_each_hand_that_shares_no_joint_by_its_own_solve() {
+    let robot = common::two_pandas().unwrap();
+    let start = robot.default_q().to_vec();
+    let down = |hand: usize, by: f32| {
+        let at = robot.ee_pose(&start, hand);
+        Pose::new(at.position - Vec3::Z * by, at.rotation)
+    };
+    let both = ToolPath {
+        also: vec![HandPath::new(1, vec![down(1, 0.12)])],
+        ..ToolPath::new(0, start.clone(), 0, vec![down(0, 0.3)])
+    };
+    // Each hand alone, by the search the two take (a tool offset takes it there).
+    let alone = |hand: usize, by: f32| ToolPath {
+        tool_offset: Some(Pose::IDENTITY),
+        ..ToolPath::new(0, start.clone(), hand, vec![down(hand, by)])
+    };
+    let o = ToolPathOptions::default();
+    let n = robot.dof();
+    for device in common::devices(&robot) {
+        let name = device.name();
+        let worlds = device.upload(&[World::default()]).unwrap();
+        let paths = [both.clone(), alone(0, 0.3), alone(1, 0.12)];
+        let followed = batchplan::follow(&device, &worlds, &paths, &o).unwrap();
+        let fraction = &followed.fraction;
+        assert!(
+            fraction[1] < 1.0 && fraction[2] == 1.0,
+            "{name}: the left alone stops and the right alone goes all the way: {fraction:?}"
+        );
+        assert_eq!(
+            fraction[0], fraction[1],
+            "{name}: the two stop where the left alone does"
+        );
+        let Some(ToolPathStop::Unreachable { hands, .. }) = &followed.stopped[0] else {
+            panic!(
+                "{name}: the left runs out of reach: {:?}",
+                followed.stopped[0]
+            );
+        };
+        let [left, right] = &hands[..] else {
+            panic!("{name}: the two hands: {hands:?}");
+        };
+        let last = &followed.paths[0][followed.paths[0].len() - n..];
+        let stood = robot
+            .ee_pose(last, 1)
+            .position
+            .distance(right.target.position);
+        assert!(
+            stood > o.precision,
+            "{name}: where the step began the right is {stood} m from its next pose"
+        );
+        assert!(
+            (left.hand, right.hand) == (0, 1) && !left.converged,
+            "{name}: the left stops the two: {hands:?}"
+        );
+        assert!(
+            right.converged
+                && right.position_error <= o.precision
+                && right.rotation_error <= o.rotation_precision,
+            "{name}: the right could have gone on: {hands:?}"
+        );
+    }
+}
+
 /// How far `p` lies from the line through `point` along the unit `direction`, and how far along it.
 fn about_line(p: Vec3, point: Vec3, direction: Vec3) -> (f32, f32) {
     let along = (p - point).dot(direction);
