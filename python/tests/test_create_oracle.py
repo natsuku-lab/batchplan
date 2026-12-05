@@ -186,12 +186,15 @@ def test_a_pitched_hands_lowest_point_comes_from_its_spheres(tasks_robot):
 
 
 def test_one_batch_of_tool_paths_chooses_a_staged_motions_orientation():
-    """The first candidate orientation whose one `ToolPath` through every stage is covered whole.
+    """The first candidate orientation whose `ToolPath` through the stages is covered whole.
 
     Both hands go down to a spot and back up, in preference order with their fingers opening
-    across y, then along x, as one batch. With nothing asked of the clearance, the first is
-    covered; guarded 1 cm off a post it passes 5 mm from (`Touch.guarded`), it stops and the
-    second is chosen, its path starting at the start configuration and ending at the last stage.
+    across y, then along x. Each candidate's IK at the first stage, in one batch, starts its path
+    through the rest, all followed in one batch; for arms already at the work, each path starts at
+    the measured configuration instead and runs every stage. Either way, with nothing asked of
+    the clearance the first is covered; guarded 1 cm off a post it passes 5 mm from
+    (`Touch.guarded`), the second is chosen. Its path starts at its IK solution, which a plan from
+    the measured configuration reaches, and ends at the last stage.
     """
     robot = two_pandas()
     ready = [0.0, -0.785, 0.0, -2.356, 0.0, 1.571, 0.785]
@@ -205,23 +208,40 @@ def test_one_batch_of_tool_paths_chooses_a_staged_motions_orientation():
         x, y, z = spots[hand]
         return [bp.Pose((x, y, z + up), turn.rotation) for up in (0.1, 0.0, 0.1)]
 
-    paths = [
-        bp.ToolPath(0, q, stages(0, turn), also=[bp.HandPath(1, stages(1, turn))])
-        for turn in candidates
-    ]
+    def path(start, turn, rest):
+        """Both hands from `start` through their stages from `rest` on, turned `turn`."""
+        return bp.ToolPath(
+            0, start, stages(0, turn)[rest:], also=[bp.HandPath(1, stages(1, turn)[rest:])]
+        )
+
+    def first_covered(paths):
+        """The index of the first of `paths` covered whole, with their result."""
+        result = bp.follow(device, worlds, paths)
+        return next(k for k, covered in enumerate(result.fraction) if covered == 1.0), result
+
     post = bp.Obstacle.cuboid((0.5, 0.417, 0.15), (0.01, 0.01, 0.15))
     links = [*robot.hand_links(0), *robot.hand_links(1)]
     device = bp.Device.cpu(robot)
     for touch, first in (([], 0), ([bp.Touch.guarded(0, links, 0.01)], 1)):
-        result = bp.follow(device, device.upload([bp.World([post], touch=touch)]), paths)
-        chosen = next(k for k, covered in enumerate(result.fraction) if covered == 1.0)
-        assert chosen == first, (touch, result.fraction, result.stopped)
-    assert isinstance(result.stopped[0], bp.ToolPathStop.Collision), result.stopped[0]
-    path = np.array(result.paths[chosen])
-    assert np.allclose(path[0], q, atol=1e-6), "it starts at the start configuration"
+        worlds = device.upload([bp.World([post], touch=touch)])
+        at_the_work, _ = first_covered([path(q, turn, 0) for turn in candidates])
+        firsts = [
+            bp.IkProblem(0, targets=[stages(h, turn)[0] for h in (0, 1)], seed=q)
+            for turn in candidates
+        ]
+        ik = bp.solve_ik(device, worlds, firsts)
+        starts = [(k, ik.nearest(k, q)) for k in range(len(candidates))]
+        solved = [(k, start) for k, start in starts if start is not None]
+        j, result = first_covered([path(start, candidates[k], 1) for k, start in solved])
+        chosen, start = solved[j]
+        assert at_the_work == chosen == first, (touch, at_the_work, chosen, result.fraction)
+    track = np.array(result.paths[j])
+    assert np.allclose(track[0], start, atol=1e-6), "it starts at its IK solution"
     for hand in (0, 1):
-        end = robot.ee_pose(path[-1], hand).position
+        end = robot.ee_pose(track[-1], hand).position
         assert np.linalg.norm(end - stages(hand, down)[-1].position) < 0.001, (hand, end)
+    transit = bp.plan(device, worlds, [bp.PlanProblem(0, q, start)])
+    assert transit.best(0) is not None, transit.failures[0]
 
 
 def test_a_wide_roll_band_leaves_the_jaw_turned(tasks_robot):

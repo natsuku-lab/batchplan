@@ -14,8 +14,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   or one `ToolPath` through a gentle turn), caps a held tool at its tip
   (`HandSpeed::tool_offset`), holds a socket in the other hand on the device (`Device::holding`),
   and sets a pitched hand's height from its spheres; the robots guide says how
-  (`Robot::hand_spheres`). It chooses a staged motion's orientation from one batch of tool
-  paths, and says what a roll band and an arm of five joints ask of `PoseTolerance`.
+  (`Robot::hand_spheres`). It chooses a staged motion's orientation from one batch of IK and
+  one of tool paths, and says what a roll band and an arm of five joints ask of `PoseTolerance`.
 - `Device::holding(&[Held])`: a device whose robot holds each object as a call given it as
   `holding` does (fingers relocked, spheres fitted per shape and kept, payload carried), on the
   same hardware, so a problem's `holding` holds a second object in another hand on top. One that

@@ -20,7 +20,7 @@ Send each phase as one motion. Pass consecutive motions, such as the move over a
 
 ## Choose one orientation for a staged motion
 
-Give each candidate orientation, in preference order, one `ToolPath` from the measured configuration through every stage, with the other hand’s stages as a `HandPath` in `also`. Follow them all in one batch and take the first whose `fraction` is 1: its path runs every stage from where the arm is. Ask for clearance as a rule of the world, `Touch.guarded(obstacle, links, clearance)`, which stops a candidate that comes closer, and let the preference order choose among the rest. [Cartesian tool paths](../../../docs/planning.md#moving-the-hand-along-a-path)
+Solve IK at the first stage for every candidate orientation, in preference order, in one `solve_ik` batch, each problem’s `targets` a pose per hand. Give each solved candidate one `ToolPath` from its IK solution through the remaining stages, with the other hand’s stages as a `HandPath` in `also`, and follow them all in one batch. Take the first in preference order whose `fraction` is 1: its start configuration is where to `plan` to. For an arm already at the work, skip the IK and start every candidate’s path at the measured configuration, through every stage: its first leg is a straight move from where the arm is. Ask for clearance with `Touch.guarded(obstacle, links, clearance)` in the world, which IK and `follow` both keep; `follow` keeps no collision margin of the device’s. [Cartesian tool paths](../../../docs/planning.md#moving-the-hand-along-a-path)
 
 ## One hand stays on a surface
 
