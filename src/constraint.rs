@@ -88,7 +88,10 @@ pub(crate) const ROTATION_FLOOR: f32 = 1e-2;
 // never negative), so with a bound above zero the difference stays inside (-pi, pi), clear of the
 // cut where the result would change sign. A floor of zero would let a bound of zero meet an angle
 // of pi there.
-const _: () = assert!(ROTATION_FLOOR > 0.0);
+const _: () = assert!(
+    ROTATION_FLOOR > 0.0,
+    "a bound of zero would meet atan2's cut at pi"
+);
 /// How far inside each bound projection lands: half the bound, up to these (meters, radians). The
 /// edges between projected states bulge out by a few milliradians, and the splines that cut their
 /// corners by more, which is the room they need; a wider bound needs no more of it.

@@ -11,13 +11,13 @@
 //!   timing of the same path, smoothed and stretched until velocity, acceleration and jerk, sampled
 //!   densely along it, keep their limits.
 
-use crate::error::{Error, Result, ensure_input, input};
 use glam::Vec3;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::device::Device;
 use crate::dynamics::{Carried, Dynamics};
+use crate::error::{Error, Result, ensure_input, input};
 use crate::held::Held;
 use crate::robot::Robot;
 use crate::spline::{self, BASIS_D3};

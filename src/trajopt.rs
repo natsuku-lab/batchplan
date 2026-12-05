@@ -2357,8 +2357,9 @@ mod tests {
     /// 2 mm`) while still rejecting an unguarded obstacle 1 mm away.
     #[test]
     fn validation_accepts_guarded_sliding_paths_below_spline_margin() {
-        use crate::world::{Obstacle, Touch, World};
         use glam::Vec3;
+
+        use crate::world::{Obstacle, Touch, World};
 
         let fingers = [
             ("panda_finger_joint1".to_string(), 0.04),

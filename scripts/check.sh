@@ -11,7 +11,7 @@ cd "$(dirname "$0")/.."
 # build alone.
 export RUSTFLAGS="-D warnings" RUSTDOCFLAGS="-D warnings"
 export CARGO_TARGET_DIR="${CHECK_TARGET_DIR:-$PWD/target/check}"
-nightly=(--config imports_granularity=Module,hex_literal_case=Lower,format_macro_matchers=true)
+nightly=(--config imports_granularity=Module,group_imports=StdExternalCrate,hex_literal_case=Lower,format_macro_matchers=true)
 for crate in . demos python; do
   (cd "$crate" && cargo fmt --check && cargo +nightly fmt --check -- "${nightly[@]}")
 done
@@ -21,12 +21,23 @@ cargo clippy --all-targets --no-default-features --features plan
 cargo clippy --all-targets --no-default-features
 cargo doc --no-deps --features lerobot,usd
 cargo doc --no-deps --no-default-features
+# docs/api.md is written from the rustdoc, with the nightly scripts/api.py pins.
+scripts/api.py --check
 cargo clippy -p batchplan-miru --all-targets
 cargo clippy -p batchplan-miru --all-targets --features gpu
 cargo doc --no-deps -p batchplan-miru
 (cd demos && CARGO_TARGET_DIR="$CARGO_TARGET_DIR/demos" cargo clippy --release --all-targets)
 (cd python && CARGO_TARGET_DIR="$CARGO_TARGET_DIR/python" cargo clippy --all-targets)
 (cd python && uv run --only-group dev ruff check . && uv run --only-group dev ruff format --check .)
+# The library never depends on `miru`: no dependency of any kind, and nothing of it names it.
+cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; deps = [d["name"] for p in json.load(sys.stdin)["packages"] if p["name"] == "batchplan" for d in p["dependencies"]]; sys.exit("batchplan depends on batchplan-miru" if "batchplan-miru" in deps else 0)'
+if named=$(git grep -niw miru -- src tests examples); then
+  echo "src, tests, examples: miru named:"; echo "$named"; exit 1
+fi
+# The repository is public: no committed file holds a home directory's path.
+if paths=$(git grep -naE '/(Users|home)/[A-Za-z]'); then
+  echo "home directories named:"; echo "$paths"; exit 1
+fi
 # rustfmt leaves the bodies of the bindings' `value_class!` alone, so their lines are checked here.
 if long=$(grep -n '.\{101,\}' python/src/*.rs); then
   echo "python/src: lines over 100 columns:"; echo "$long"; exit 1

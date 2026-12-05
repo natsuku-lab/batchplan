@@ -22,17 +22,26 @@ jobs:
       - run: cargo fmt --check
       # Google's Rust style guide's rustfmt options that only nightly rustfmt has.
       - run: rustup toolchain install nightly --profile minimal -c rustfmt
-      - run: cargo +nightly fmt --check -- --config imports_granularity=Module,hex_literal_case=Lower,format_macro_matchers=true
+      - run: cargo +nightly fmt --check -- --config imports_granularity=Module,group_imports=StdExternalCrate,hex_literal_case=Lower,format_macro_matchers=true
       - run: cargo clippy --all-targets
       - run: cargo clippy --all-targets --features lerobot,usd
       - run: cargo clippy --all-targets --no-default-features --features plan
       - run: cargo clippy --all-targets --no-default-features
       - run: cargo doc --no-deps --features lerobot,usd
       - run: cargo doc --no-deps --no-default-features
+      # docs/api.md is written from the rustdoc, with the nightly scripts/api.py pins.
+      - run: rustup toolchain install "$(scripts/api.py --nightly)" --profile minimal
+      - run: scripts/api.py --check
       # `miru`, the workspace's other crate: what depth cameras show, as objects.
       - run: cargo clippy -p batchplan-miru --all-targets
       - run: cargo clippy -p batchplan-miru --all-targets --features gpu
       - run: cargo doc --no-deps -p batchplan-miru
+      # The library never depends on `miru`: no dependency of any kind, and nothing of it names it.
+      - run: >-
+          cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; deps = [d["name"] for p in json.load(sys.stdin)["packages"] if p["name"] == "batchplan" for d in p["dependencies"]]; sys.exit("batchplan depends on batchplan-miru" if "batchplan-miru" in deps else 0)'
+      - run: "! git grep -niw miru -- src tests examples"
+      # The repository is public: no committed file holds a home directory's path.
+      - run: "! git grep -naE '/(Users|home)/[A-Za-z]'"
 
   # The Rerun demos, a crate of their own.
   demos:
@@ -47,7 +56,7 @@ jobs:
           workspaces: demos
       - run: cargo fmt --check
       - run: rustup toolchain install nightly --profile minimal -c rustfmt
-      - run: cargo +nightly fmt --check -- --config imports_granularity=Module,hex_literal_case=Lower,format_macro_matchers=true
+      - run: cargo +nightly fmt --check -- --config imports_granularity=Module,group_imports=StdExternalCrate,hex_literal_case=Lower,format_macro_matchers=true
       - run: cargo clippy --release --all-targets
 
   # The Python bindings, a crate of their own, tested through the package on llvmpipe as below.
@@ -65,7 +74,7 @@ jobs:
       - uses: astral-sh/setup-uv@v10.3.3  # tags only exact versions since v8
       - run: cargo fmt --check
       - run: rustup toolchain install nightly --profile minimal -c rustfmt
-      - run: cargo +nightly fmt --check -- --config imports_granularity=Module,hex_literal_case=Lower,format_macro_matchers=true
+      - run: cargo +nightly fmt --check -- --config imports_granularity=Module,group_imports=StdExternalCrate,hex_literal_case=Lower,format_macro_matchers=true
       - run: cargo clippy --all-targets
       # rustfmt leaves the bodies of `value_class!` alone; their lines are held to 100 columns here.
       - run: "! grep -n '.\\{101,\\}' src/*.rs"

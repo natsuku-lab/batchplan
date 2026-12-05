@@ -240,9 +240,9 @@ impl Device {
         Ok(Self::new(Box::new(CpuBackend::new(robot, threads)?)))
     }
 
-    /// The fastest GPU wgpu finds: Vulkan on Linux and Windows, Metal on macOS, DX12 as fallback.
-    /// Software renderers (llvmpipe, SwiftShader, WARP) only through [`Device::gpu_named`]. An
-    /// error when built without the `gpu` feature.
+    /// The fastest GPU wgpu finds, or an error when built without the default `gpu` feature:
+    /// Vulkan on Linux and Windows, Metal on macOS, DX12 as fallback. Software renderers
+    /// (llvmpipe, SwiftShader, WARP) only through [`Device::gpu_named`].
     pub fn gpu(robot: &Robot) -> Result<Self> {
         Self::gpu_adapter(robot, None)
     }
@@ -290,7 +290,8 @@ impl Device {
         })
     }
 
-    /// Prepares `worlds` for this device. Calls on other devices refuse the result. When a world
+    /// Prepares `worlds` for this device: the [`Worlds`] every batched call takes, which deref to
+    /// the worlds uploaded. Calls on other devices refuse the result. When a world
     /// lets links touch obstacles, so do devices made with [`Device::with_robot`] whose links
     /// differ by name from this one's where both have links: attaching an object, detaching the
     /// last one attached, or holding another of the same name keeps the worlds valid; an object of

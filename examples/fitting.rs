@@ -9,9 +9,8 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::Result;
-use rayon::ThreadPoolBuilder;
-
 use batchplan::{QualifyOptions, Robot, RobotOptions, SphereOptions};
+use rayon::ThreadPoolBuilder;
 
 fn hash(robot: &Robot) -> Result<u64> {
     let mut value = 0xcbf29ce484222325u64;

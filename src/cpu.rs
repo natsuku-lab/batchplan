@@ -719,7 +719,10 @@ fn collision<const GRADIENT: bool, const CLEARANCE: bool>(
         let cb = at(lp.b, bb);
         for run in pairs.chunks_exact(robot.sphere_ranges[lp.b as usize][1] as usize) {
             let first = run[0][0] as usize;
-            debug_assert!(run.iter().all(|p| p[0] as usize == first));
+            debug_assert!(
+                run.iter().all(|p| p[0] as usize == first),
+                "a run is one sphere of link a with every sphere of link b"
+            );
             let sa = &robot.spheres[first];
             let near = (sc[first] - cb).length() - bb[3] - (sa.radius + sa.self_buffer);
             if near > gate + 1e-5 {

@@ -42,7 +42,10 @@ const MAX_DIAGONAL: f64 = (1 << 24) as f64;
 // parabolas meet into 16 bits each, and takes the meeting point from a squared distance plus a
 // squared index in 32 signed bits. A diagonal under 2^24 keeps every axis under 4,096 points, so
 // indices fit and the sum stays under 2^25. Past 2^29, or with an axis past 65,535, they would not.
-const _: () = assert!(MAX_DIAGONAL <= (1u64 << 24) as f64);
+const _: () = assert!(
+    MAX_DIAGONAL <= (1u64 << 24) as f64,
+    "the GPU distance transform packs indices into 16 bits"
+);
 
 /// How builders lay out a grid.
 #[derive(Clone, Copy, Debug)]

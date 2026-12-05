@@ -403,6 +403,9 @@ fn reaching(result: &IkResult, problem: usize, o: &IkOptions) -> Option<usize> {
         .max_by(|&a, &b| clearance(a).total_cmp(&clearance(b)))
 }
 
+/// Collision-free IK for each problem from [`IkOptions::seeds`] seeds at once, in one
+/// [`IkResult`]: every seed's configuration, its errors and its clearances.
+///
 /// Seed 0 starts from the problem's seed or else the robot's default configuration, the rest with
 /// the joints the targeted hands move drawn uniformly within joint limits. Problems that hold an
 /// object ([`IkProblem::holding`]) run as a batch for each object and grasp, in parallel, on the
