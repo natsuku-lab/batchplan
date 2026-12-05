@@ -189,9 +189,73 @@ Untested: riders of two holds at once, a carrier two hands hold (`Held::also`; i
 held against the views where the hand its thing is fixed to has them), riders of the other convex
 shapes (a cylinder, a sphere, a capsule), and a rider seen against the robot's links behind it.
 
-Not modelled: a hold of several shapes (`Held::parts`, as batchplan's `Pick::parts` gives one).
-A memory reads a hold as its object and what rides on it, so `Act::Picked` and
-`Observed::picked` refuse one with an input error naming it.
+## A thing of several shapes
+
+`tests/memory.rs` renders a pot before two Pandas and reads it through the three cameras with a
+mask of each of its three things, as a mask model gives them: a hollow can 18 cm across and
+12 cm tall, its wall and floor 5 mm through, and a handle 4 cm square and 1.6 cm thick at each
+side of its rim, their tops 10.8 cm over the table (`cargo test --release -p batchplan-miru
+--test memory -- several_shapes --nocapture`, which prints what each camera's look makes of
+it). The look makes three objects of it through every camera, none of them solid, each the room
+it takes up:
+
+| | exact | D435 | D435 and D405 |
+|---|---|---|---|
+| The body | on the table, 18.0 by 18.0 by 12.0 cm | on the table, 19.7 by 20.6 by 12.3 cm | on the table, 19.4 by 20.9 by 12.7 cm |
+| The first handle | on the table, 4.2 by 4.5 by 10.9 cm | on the body, 4.9 by 7.1 by 3.6 cm | on the body, 5.5 by 7.4 by 11.0 cm |
+| The second handle | on the table, 4.2 by 4.5 by 10.9 cm | on the body, 5.7 by 6.1 by 4.1 cm | on the table, 4.1 by 6.0 by 11.6 cm |
+
+What a handle stands on is the camera's to say, by what it reads under the handle: the table on
+exact depth, the body through the D435, and one of each through the D435 with the D405 near. So
+which objects are one thing is not read off `Object::on`: a caller that picks the pot as one
+thing names its parts (`Act::Picked`'s `parts`), and the memory takes them as named.
+
+Picked by the first handle with the body and the second handle as its parts, a hand on each
+handle, the memory holds the three as one thing:
+
+| | exact | D435 | D435 and D405 |
+|---|---|---|---|
+| In both hands, raised 15 cm, turned and tipped: a look makes no object that is mostly any of the three, and no obstacle of the world after it lies within the pot | holds | holds | holds |
+| Hand 1 lets go and goes back to its ready pose, the second handle bare: the same | holds | holds | holds |
+| Let go 5 cm off and turned 0.3 rad past half a turn: each of the three is under its id where the turn takes it, the shape it was | holds | holds | holds |
+| A look at the pot there keeps the three ids, and a look at the bare table leaves none | holds | holds | holds |
+
+`tests/batchplan.rs` runs the flow through the library on exact depth, on the CPU and the GPU:
+batchplan's `pick` of the first handle in the memory's world, with the body and the second handle
+as `Pick::parts` and hand 1 on the second handle (`Pick::also`); the plan's hold told to the
+memory; `place` of the hold the memory then gives, turned 0.3 rad and 4 cm nearer the arms. Told
+the let-go at the plan's `TaskPlan::placed`, the memory has the three objects where the plan has
+its shapes (`placed`, and `TaskPlan::carried` in the parts' order), within 0.01 mm.
+
+Gaps:
+
+- **A part that is not solid is held as its room.** A look gives a thing that is not solid the
+  room it takes up, down to what it stands on, and a pick in the memory's world holds that room
+  as the part's shape. On exact depth each handle's room is a column 4.2 by 4.5 cm from the
+  table up to the handle's top, 10.9 cm of it under a handle 1.6 cm thick; through the D435,
+  which reads the handles as standing on the body, 3.6 and 4.1 cm. A caller loses what lies in
+  the column under each handle while the pot is held: each look's mask gives the readings there
+  to the hold, so a thing the pot is carried over is in no look and no map where the column
+  passes, and every plan keeps the column clear, so a place that sets the pot down with a handle
+  over a low thing stops against it. A hold whose shapes the caller makes smaller than the rooms
+  is taken as given: the memory reads a hold's shapes only through batchplan's mask and
+  attachment.
+
+Not modelled, each refused with an input error that names what was given:
+
+- **Nothing rides on a hold of several shapes, and it rides on nothing**: a let-go onto one, or
+  of one onto what another hand holds (`Under::Held`), so a lid set on a held pot cannot be told.
+- **No surface of one** from `Kept::surface_held`, by the hold given or as the look saw it in
+  the hands, so no rests on a held pot from its readings.
+- **A hold a restart brings back has no parts**: a pick with parts names objects the memory
+  holds, so after a restart with the pot in the hands the memory cannot be told it.
+- **A grip on a measured part** (`Observed::picked`) takes a hold of one shape.
+- **One shape of the hold for each part.** An object the world gives as several obstacles, as a
+  solid box open at the top's five, is no part by them: `parts` and `Held::parts` are as long
+  as each other.
+
+Untested: a thing of several shapes one of whose parts is solid, a part no camera read when the
+thing is let go, and a slip of the thing in the hands past the stance's padding.
 
 ## Time
 

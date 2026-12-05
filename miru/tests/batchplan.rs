@@ -15,17 +15,17 @@ use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 
 use batchplan::{
-    Device, Held, IkOptions, IkProblem, Obstacle, Pick, PickBody, Place, Pose, RestOptions,
-    RestProblem, Surface, TaskOptions, World, Worlds,
+    Device, HandGrasps, Held, Obstacle, Pick, PickBody, Place, Pose, RestOptions, RestProblem,
+    Surface, TaskOptions, World, Worlds,
 };
 use common::{
-    EYE, Frame, MIDDLE, NEAR, NOISE, arm, block, can, devices, held_from_above, known, looking,
-    panda, sizes, table, thin_tray, two_pandas,
+    EYE, Frame, MIDDLE, NEAR, NOISE, POT, arm, at_the_handles, block, can, devices,
+    held_from_above, holding_at, known, looking, panda, pot, sizes, table, thin_tray, two_pandas,
 };
 use glam::{Mat3, Quat, Vec3};
 use miru::{
     Act, Camera, Label, Look, LookOptions, Memory, MemoryOptions, Object, Observed, Of, Planned,
-    Scene, Shape, Stance, Step, observe,
+    Scene, Shape, Stance, Step, Under, observe,
 };
 
 #[test]
@@ -240,21 +240,6 @@ fn picked(
     plans[0].held.clone().expect("the pick's hold")
 }
 
-/// The configuration nearest the ready pose with each hand at its target, in a world of the
-/// table alone.
-fn holding_at(device: &Device, ready: &[f32], targets: [Pose; 2]) -> Vec<f32> {
-    let table_only = device.upload(&[World::new(vec![known(&table())])]);
-    let table_only = table_only.expect("a world");
-    let problem = IkProblem {
-        seed: Some(ready.to_vec()),
-        targets: targets.map(Some).to_vec(),
-        ..IkProblem::new(0, Pose::IDENTITY)
-    };
-    let solved = batchplan::solve_ik(device, &table_only, &[problem], &IkOptions::default());
-    let solved = solved.expect("a sound problem");
-    solved.nearest(0, ready).expect("both hands reach").to_vec()
-}
-
 /// The indices of the obstacles of `planned` that stand for object `id`.
 fn of_object(planned: &Planned, id: u32) -> Vec<usize> {
     let of = planned.of.iter().enumerate();
@@ -376,10 +361,12 @@ fn a_place_onto_what_a_hand_holds_is_planned_from_one_look() {
         let both = [
             Act::Picked {
                 id: plank.id,
+                parts: vec![],
                 held: holds_plank.clone(),
             },
             Act::Picked {
                 id: cube.id,
+                parts: vec![],
                 held: holds_cube.clone(),
             },
         ];
@@ -535,10 +522,12 @@ fn a_place_into_what_a_hand_holds_is_planned_from_one_look() {
         let both = [
             Act::Picked {
                 id: tray.id,
+                parts: vec![],
                 held: holds_tray.clone(),
             },
             Act::Picked {
                 id: cube.id,
+                parts: vec![],
                 held: holds_cube.clone(),
             },
         ];
@@ -558,6 +547,151 @@ fn a_place_into_what_a_hand_holds_is_planned_from_one_look() {
             1,
             "{name}: the tray carries the cube"
         );
+    }
+}
+
+/// The id of the object of `seen`'s look that holds the most of thing `thing`'s pixels in
+/// `frames`.
+fn id_showing(seen: &Observed, frames: &[Frame; 2], thing: usize) -> u32 {
+    let scene = seen.kept.scene();
+    let mut held = vec![0; scene.objects.len()];
+    for (labels, frame) in scene.labels.iter().zip(frames) {
+        for (label, shows) in labels.iter().zip(&frame.shows) {
+            if let Label::Object(object) = label
+                && *shows == Some(thing)
+            {
+                held[*object] += 1;
+            }
+        }
+    }
+    let most = (0..held.len()).max_by_key(|&object| held[object]);
+    scene.objects[most.expect("an object")].id
+}
+
+/// The flow of a pot two hands pick up by a handle each and set down again, through batchplan's
+/// own calls: two Pandas at their ready pose before a table with the pot on it, which the look,
+/// given a mask of each of its three things, makes three objects of. In the memory's world hand 0
+/// picks the first handle with the body and the second handle as its parts (`Pick::parts`),
+/// hand 1 on the second handle (`Pick::also`). The memory is told the plan's hold with the
+/// parts' ids in the order of the hold's shapes (`Act::Picked`), and a place of the hold it then
+/// gives, in the world it then gives, sets the pot down turned and nearer the arms. Told the
+/// let-go at the plan's `TaskPlan::placed`, the memory has each of the three objects where the
+/// library has its shape: the first handle at `placed`, and the body and the second handle at
+/// `TaskPlan::carried`, in the order of the parts. On exact depth, on a CPU device of one thread,
+/// of all of them, and on the GPU's where there is one.
+#[test]
+fn a_pot_two_hands_pick_by_its_handles_is_set_down_where_the_place_has_it() {
+    let robot = two_pandas();
+    let ready = robot.default_q().to_vec();
+    let mut things = vec![table()];
+    things.extend(pot(Pose::IDENTITY));
+    things.push(arm(&robot, &ready));
+    let (frames, padding) = read(&things);
+    let frames = frames.map(|frame| frame.masked(|thing| thing as u32));
+    let locked = HashMap::new();
+    let stance = Stance {
+        q: &ready,
+        locked: &locked,
+        padding,
+    };
+    // Set down 4 cm nearer the arms, turned 0.3 rad about the vertical through its middle. A
+    // part's place matters only where the place turns the pot.
+    let turn = Quat::from_rotation_z(0.3);
+    let by = Pose::new(POT + Vec3::new(-0.04, 0.0, 0.0) - turn * POT, turn);
+    assert!(
+        turn.angle_between(Quat::IDENTITY) > 0.2,
+        "the place turns the pot"
+    );
+    for (name, device) in devices(&robot) {
+        let memory = Memory::try_new(&device, vec![known(&table())], &MemoryOptions::default());
+        let seen = observe(
+            &device,
+            &cameras(&frames),
+            &stance,
+            &memory.expect("a memory"),
+        );
+        let seen = seen.expect("a look");
+        let [body, first, second] = [1, 2, 3].map(|thing| id_showing(&seen, &frames, thing));
+        assert!(
+            body != first && body != second && first != second,
+            "{name}: the pot is three objects"
+        );
+        let planned = seen
+            .memory
+            .world(&device, &Step::default())
+            .expect("a world");
+        let worlds = device.upload(std::slice::from_ref(&planned.world));
+        let worlds = worlds.expect("a world");
+        let index = |id: u32| match of_object(&planned, id)[..] {
+            [index] => index,
+            ref several => panic!("{name}: object {id} is obstacles {several:?}"),
+        };
+        let stood = planned.world.obstacles[index(first)].pose();
+        let grasps = at_the_handles().map(|hand| stood.inverse().mul_pose(hand));
+        let pick = Pick {
+            parts: vec![index(body), index(second)],
+            also: Some(HandGrasps {
+                hand: 1,
+                grasps: vec![grasps[1].into()],
+            }),
+            support: vec![0],
+            ..Pick::new(0, ready.clone(), index(first), [grasps[0]])
+        };
+        let mut picked = batchplan::pick(&device, &worlds, &[pick], &TaskOptions::default());
+        let plans = picked.as_mut().expect("a sound pick").outcomes.remove(0);
+        let plans = plans.unwrap_or_else(|failure| panic!("{name}: both hands pick: {failure}"));
+        let held = plans[0].held.clone().expect("the pick's hold");
+        assert!(
+            held.parts.len() == 2 && held.also.len() == 1,
+            "{name}: the pick's hold is of three shapes in two hands"
+        );
+        let told = Act::Picked {
+            id: first,
+            parts: vec![body, second],
+            held: held.clone(),
+        };
+        let holding = seen.memory.after(&[told]).expect("the pick told");
+        assert_eq!(holding.held(1), Some((first, &held)), "{name}");
+
+        let start = plans[0].end();
+        let step = Step {
+            at: &[start],
+            ..Step::default()
+        };
+        let planned = holding.world(&device, &step).expect("a world");
+        let worlds = device.upload(&[planned.world]).expect("a world");
+        let (_, held) = holding.held(0).expect("hand 0 holds the pot");
+        let place = Place {
+            support: vec![0],
+            ..Place::new(0, start, held.clone(), [by.mul_pose(stood)])
+        };
+        let placed = batchplan::place(&device, &worlds, &[place], &TaskOptions::default());
+        let plans = placed.expect("a sound place").outcomes.remove(0);
+        let plans = plans.unwrap_or_else(|failure| panic!("{name}: both hands place: {failure}"));
+        let set_down = plans[0].placed.as_ref().expect("the pot set down");
+        let parts = &plans[0].carried;
+        assert_eq!(parts.len(), 2, "{name}: the place sets both parts down");
+        let let_go = Act::LetGo {
+            id: first,
+            at: set_down.pose(),
+            on: Some(Under::Known(0)),
+        };
+        let down = holding.after(&[let_go]).expect("the let-go told");
+        for (id, wanted) in [(first, set_down), (body, &parts[0]), (second, &parts[1])] {
+            let object = down.objects().iter().find(|object| object.id == id);
+            let stands = room_of(&object.expect("the pot's object").shape);
+            let (at, to) = (stands.pose(), wanted.pose());
+            assert!(
+                at.position.distance(to.position) < 1e-5
+                    && at.rotation.dot(to.rotation).abs() > 1.0 - 1e-6,
+                "{name}: object {id} stands at {at:?}, and the place has it at {to:?}"
+            );
+            assert_eq!(
+                stands.placed(Pose::IDENTITY),
+                wanted.placed(Pose::IDENTITY),
+                "{name}: object {id} is the shape the place set down"
+            );
+        }
     }
 }
 

@@ -592,13 +592,15 @@ impl Observed {
     /// leaves. Where an occupied or unexplored part of the room stayed in the lift world,
     /// its collision shape is marked occupied in the fused map. This coarse projection errs
     /// toward collision; later looks update it with the map's usual weighing. A hold of several
-    /// shapes (`Held::parts`) is an `Error::Input`: a memory does not model one.
+    /// shapes (`Held::parts`) is an `Error::Input`: a grip is one object's, and a thing of several
+    /// is told picked with its parts' ids ([`Act::Picked`](crate::Act::Picked)).
     pub fn picked(&self, grip: &Gripped, held: &Held) -> Result<Memory> {
         let picked = &grip.pickup;
         let id = picked.id;
         ensure_input!(
             held.parts.is_empty(),
-            "the hold of object {id} has {} shapes (`Held::parts`), which a memory does not model",
+            "the hold of object {id} has {} shapes (`Held::parts`), and a grip is one object's: \
+             tell a pick of several with `Act::Picked` and its parts' ids",
             held.parts.len() + 1
         );
         ensure_input!(
