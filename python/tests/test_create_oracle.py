@@ -267,11 +267,12 @@ def test_a_wide_roll_band_leaves_the_jaw_turned(tasks_robot):
         assert abs(abs(roll) - left) < 0.005, f"the jaw ends {roll} rad from the target"
 
 
-def test_a_five_joint_arm_needs_slack_on_an_axis_it_cannot_hold():
-    """A five-joint arm's sideways move at a fixed orientation needs slack about x or y.
+def test_the_so101_needs_an_axis_freed_that_its_pose_decides():
+    """The SO-101, of five joints, moved 3 cm sideways at a fixed orientation.
 
-    The SO-101 moved 3 cm sideways stops at its first step, unless the target has slack about the
-    hand's x or y; slack about z, which its wrist turns, does not help.
+    Held about every axis, the move stops at its first step. In one batch per wrist roll, freed
+    about x or y (a band of pi) it completes and about z it does not; with a band of 0.1 rad, x
+    completes it and y does not at a wrist roll of 0, the other way round at -0.8.
     """
     so101 = bp.Robot.load(
         ASSETS / "so101/so101_new_calib.urdf",
@@ -280,15 +281,21 @@ def test_a_five_joint_arm_needs_slack_on_an_axis_it_cannot_hold():
     assert len(so101.default_q) == 5
     device = bp.Device.cpu(so101)
     free = device.upload([bp.World()])
-    q = [0.0, -0.3, 0.6, 0.8, 0.5]
-    here = so101.ee_pose(q)
-    aside = bp.Pose(np.add(here.position, (0.0, 0.03, 0.0)), here.rotation)
-    held = bp.follow(device, free, [bp.ToolPath(0, q, [aside])])
-    assert held.fraction[0] == 0.0, held.fraction[0]
-    assert isinstance(held.stopped[0], bp.ToolPathStop.Unreachable), held.stopped[0]
-    for axis, covered in ((0, 1.0), (1, 1.0), (2, 0.0)):
-        rotation = [0.01, 0.01, 0.01]
-        rotation[axis] = math.pi
-        tolerance = bp.PoseTolerance((0.001, 0.001, 0.001), tuple(rotation))
-        result = bp.follow(device, free, [bp.ToolPath(0, q, [aside], tolerance=tolerance)])
-        assert result.fraction[0] == covered, (axis, result.fraction[0], result.stopped[0])
+    for roll, banded in ((0.0, 0), (-0.8, 1)):
+        q = [0.0, -0.3, 0.6, 0.8, roll]
+        here = so101.ee_pose(q)
+        aside = bp.Pose(np.add(here.position, (0.0, 0.03, 0.0)), here.rotation)
+        paths = [bp.ToolPath(0, q, [aside])]
+        for band in (math.pi, 0.1):
+            for axis in range(3):
+                rotation = [0.01, 0.01, 0.01]
+                rotation[axis] = band
+                tolerance = bp.PoseTolerance((0.001, 0.001, 0.001), tuple(rotation))
+                paths.append(bp.ToolPath(0, q, [aside], tolerance=tolerance))
+        result = bp.follow(device, free, paths)
+        assert result.fraction[0] == 0.0, (roll, result.fraction[0])
+        assert isinstance(result.stopped[0], bp.ToolPathStop.Unreachable), result.stopped[0]
+        covered = [axis for axis in range(3) if result.fraction[1 + axis] == 1.0]
+        assert covered == [0, 1], (roll, "freed", result.fraction[1:4])
+        covered = [axis for axis in range(3) if result.fraction[4 + axis] == 1.0]
+        assert covered == [banded], (roll, "banded", result.fraction[4:7])
