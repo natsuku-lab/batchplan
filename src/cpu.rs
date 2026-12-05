@@ -47,19 +47,24 @@ use crate::world::{self, FAR, LinkSets, Obstacle, World};
 #[cfg(feature = "plan")]
 type Lanes8<'a> = (&'a mut [[f32; 2]], (&'a [f32], &'a [u32]));
 
-/// Batches of IK seeds whose `kept` are chosen on the calling thread rather than the pool's.
+/// The largest batch of clearances checked on the calling thread rather than the pool's, however
+/// little its work (`SMALL_WORK`): `Lanes::clearance_work` leaves the world out, and among many
+/// obstacles or a distance grid a robot whose configurations cost little alone costs far more, so
+/// a batch the pool's threads checked before stays theirs. Also the batches of IK seeds whose
+/// `kept` are chosen on the calling thread.
 #[cfg(feature = "plan")]
 const SMALL_BATCH: usize = 1024;
 
 /// The work (`Lanes::clearance_work`) from which a batch's clearances are checked on the pool's
 /// threads rather than the calling thread: that of 256 of the Panda's configurations, 1,478 each.
 /// Handing a batch over costs about the same time whatever the robot, so the cutoff counts work.
-/// Over 13 robots in three worlds (empty, a table's boxes, 24 boxes more), the pool took 0.68 of
-/// the calling thread's time for 256 of the Panda's configurations on a Ryzen AI Max+ 395 and
-/// 0.44 on an M3 Max, but 0.85 and 0.65 for 128 (medians of five runs over the worlds), and less
-/// than the calling thread for every robot's first batch past this work on both, as for 16
-/// configurations of two arms with 1,050 spheres (0.75). A batch of one run of eight has nothing
-/// to share.
+/// Over 13 robots in three worlds (empty, a table's boxes, 24 boxes more), 256 is the least power
+/// of two of the Panda's configurations for which the pool took at most 0.8 of the calling
+/// thread's time on both a Ryzen AI Max+ 395 and an M3 Max: 0.68 and 0.44, where 128 took 0.85
+/// and 0.65 (medians of five runs over the worlds). For each robot the first power of two of
+/// configurations past this work took less on the pool, and nine configurations of two arms with
+/// 1,050 spheres, their first batch past it, took 0.69 of the calling thread's time on both (0.93
+/// among the 24 boxes more). A batch of one run of eight has nothing to share.
 #[cfg(feature = "plan")]
 const SMALL_WORK: usize = 256 * 1478;
 
@@ -108,8 +113,8 @@ impl CpuBackend {
                 start = end;
             }
         };
-        let work = item_world.len() * self.lanes.clearance_work();
-        if item_world.len() <= LANES || work < SMALL_WORK {
+        let len = item_world.len();
+        if len <= LANES || (len <= SMALL_BATCH && len * self.lanes.clearance_work() < SMALL_WORK) {
             // Handing a batch this small to the pool's threads costs more than checking it here.
             let mut scratch = self.lanes.scratch();
             let chunks = out

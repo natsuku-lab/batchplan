@@ -79,12 +79,14 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   one shape, which is picked as before, with as many allocations, in about 160 ns of
   `Memory::after` where it took 125 (one pick among three objects, on one core of a Ryzen AI
   Max+ 395).
-- The CPU device hands a batch of clearances to its threads once the batch's work reaches that of
-  256 of the Panda's configurations, counting each robot's links, spheres and pairs of spheres it
-  checks for self-collision, rather than past 1,024 configurations whatever the robot, where its
-  threads were measured faster. The Panda's batches of 256 to 1,024 configurations go to the
-  threads, a robot's whose configurations cost more from fewer: one with 1,050 spheres, any batch
-  of more than eight, as the 64 seeds IK draws for one problem. Results are the same to the bit.
+- The CPU device checks a batch of up to 1,024 clearances on its threads, rather than on the
+  calling thread, once the batch's work reaches that of 256 of the Panda's configurations. A
+  configuration's work counts the robot's links, its spheres and the pairs of its spheres it
+  checks against each other. Before, every batch of up to 1,024 stayed on the calling thread,
+  whatever the robot. Now the Panda's batches of 256 to 1,024 configurations go to the threads, and
+  a robot whose configurations cost more sends fewer: one with 1,050 spheres sends any batch of
+  more than eight, as the 64 seeds IK draws for one problem. Batches of more than 1,024 go to the
+  threads as before. Results are the same to the bit.
 
 ### Fixed
 
