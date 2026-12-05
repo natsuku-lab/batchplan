@@ -472,16 +472,22 @@ fn failures_drawn(
         .copied()
         .filter(|&p| reaching(result, p, o).is_none())
         .collect();
-    // Those beyond a hand's reach took no steps, so they take them here.
-    let unreached_problems = held::subset(&result.problems, &unreached);
-    check(device.robot(), worlds, &unreached_problems, o)?;
-    let placed = hands_placed(device.robot(), &unreached_problems)?;
-    let beyond = beyond_reach(device.robot(), &placed.solving, o);
-    let again: Vec<usize> = unreached
-        .iter()
-        .zip(beyond)
-        .filter_map(|(&p, beyond)| (beyond || o.collision_step != 0.0).then_some(p))
-        .collect();
+    // With the push, every problem out of reach is solved again without it. Without, those beyond
+    // a hand's reach took no steps, so they take them here; with no steps to take, they are as
+    // their solve left them.
+    let again: Vec<usize> = if o.collision_step != 0.0 {
+        unreached
+    } else if unreached.is_empty() || o.iterations == 0 {
+        vec![]
+    } else {
+        let unreached_problems = held::subset(&result.problems, &unreached);
+        check(device.robot(), worlds, &unreached_problems, o)?;
+        let placed = hands_placed(device.robot(), &unreached_problems)?;
+        let beyond = beyond_reach(device.robot(), &placed.solving, o);
+        (unreached.iter().zip(beyond))
+            .filter_map(|(&p, beyond)| beyond.then_some(p))
+            .collect()
+    };
     let unpushed = IkOptions {
         collision_step: 0.0,
         ..*o
