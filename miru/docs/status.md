@@ -215,6 +215,7 @@ handle, the memory holds the three as one thing:
 
 | | exact | D435 | D435 and D405 |
 |---|---|---|---|
+| `Kept::surface_of` of the three: every reading once, flagged where it is any of the three's, with the normal it has in its own object's surface | holds | holds | holds |
 | In both hands, raised 15 cm, turned and tipped: a look makes no object that is mostly any of the three, and no obstacle of the world after it lies within the pot | holds | holds | holds |
 | Hand 1 lets go and goes back to its ready pose, the second handle bare: the same | holds | holds | holds |
 | Let go 5 cm off and turned 0.3 rad past half a turn: each of the three is under its id where the turn takes it, the shape it was | holds | holds | holds |

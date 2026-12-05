@@ -153,6 +153,9 @@ A look gives a pot as its body and each handle, an object each, and which of the
 which is the camera's to say ([status](status.md#a-thing-of-several-shapes)). To pick it up as
 one thing, by a handle in each hand:
 
+- **Grasps.** `kept.surface_of(&device, &[body, first, second])?` is what the look read of the
+  three as one surface, for `grasps_on`: a grasp closes on the readings of any of them, and none
+  is in another's way.
 - **The pick.** Plan batchplan's `pick` against `seen.memory.world(&device, &step)?`, the step
   going into none of the three, so that each is one obstacle: `Pick::object` the obstacle of the
   object the grasps are in the frame of, `Pick::parts` the obstacles of the others, and the

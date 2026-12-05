@@ -26,6 +26,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   hold said otherwise, as before. Not modelled, and refused: a thing set on such a hold or such
   a hold on another, `Kept::surface_held` of one, one a restart brings back, and
   `Observed::picked` with one (`miru/docs/status.md`).
+- miru's `Kept::surface_of(device, ids)`: what a look read of several objects as one surface,
+  for `grasps_on` of a thing picked as one.
 
 ### Changed
 

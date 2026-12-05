@@ -5199,6 +5199,35 @@ fn a_thing_of_several_shapes_in_two_hands_is_no_object() {
             read_as(ids[1]),
             read_as(ids[2])
         );
+        // What the look read of the three as one surface: every reading there once, those of
+        // any of the three flagged, each with the normal it has in its own object's surface.
+        let surface = |ids: &[u32]| {
+            let surface = seen.kept.surface_of(&device, ids).expect("a sound look");
+            surface.expect("the look read them")
+        };
+        let (whole, each) = (surface(&ids), ids.map(|id| surface(&[id])));
+        assert!(
+            each.iter().all(|one| one.points == whole.points),
+            "{camera}: the pot's surface is every reading once"
+        );
+        let flagged = |one: &Surface, i: usize| one.object[i].then_some(one.normals[i]);
+        let mut read = [0; 3];
+        for i in 0..whole.points.len() {
+            let of: Vec<usize> = (0..3).filter(|&k| each[k].object[i]).collect();
+            assert!(of.len() <= 1, "{camera}: a reading is two objects'");
+            assert_eq!(
+                flagged(&whole, i),
+                of.first().and_then(|&k| flagged(&each[k], i)),
+                "{camera}: reading {i} of the pot's surface"
+            );
+            for k in of {
+                read[k] += 1;
+            }
+        }
+        assert!(
+            read.iter().all(|&its| its > 100),
+            "{camera}: the surface holds {read:?} readings of the pot's three objects"
+        );
         let held = pot_held(&seen.memory, ids);
         let picked = (seen.memory)
             .after(&[pot_picked(ids, &held)])

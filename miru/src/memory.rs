@@ -1318,23 +1318,28 @@ impl Kept {
     /// (`Surface::from_depth`, `Surface::join`). On `device`'s threads. None where no label of the
     /// look names the object: an id the look has not, or one it kept unseen.
     pub fn surface(&self, device: &Device, id: u32) -> Result<Option<Surface>> {
-        let Some(object) = self.scene.objects.iter().position(|object| object.id == id) else {
-            return Ok(None);
-        };
-        let label = Label::Object(object);
-        if !self
-            .scene
-            .labels
-            .iter()
-            .flatten()
-            .any(|named| *named == label)
-        {
+        self.surface_of(device, &[id])
+    }
+
+    /// The readings of the objects `ids` over the look's views as one surface, as
+    /// [`Kept::surface`] gives one object's: the readings the look's labels give any of them
+    /// flagged as the object's together. For the grasps of a thing the look gave as several
+    /// objects that is picked as one ([`Act::Picked`]'s `parts`), as a pot's body and its
+    /// handles: a grasp of the surface closes on the readings of any of them, and none of them is
+    /// in another's way. One call, not a surface of each joined: joined, every reading is there
+    /// once for each id and flagged in one copy alone. None where no label of the look names any
+    /// of them; an id the look has not, or one it kept unseen, adds nothing.
+    pub fn surface_of(&self, device: &Device, ids: &[u32]) -> Result<Option<Surface>> {
+        let objects = self.scene.objects.iter();
+        let wanted: Vec<bool> = objects.map(|object| ids.contains(&object.id)).collect();
+        let named = |label: &Label| matches!(label, Label::Object(object) if wanted[*object]);
+        if !self.scene.labels.iter().flatten().any(named) {
             return Ok(None);
         }
         let radius = SurfaceGraspOptions::default().contact;
         let mut joined: Option<Surface> = None;
         for (view, labels) in self.views.iter().zip(&self.scene.labels) {
-            let flags: Vec<bool> = labels.iter().map(|named| *named == label).collect();
+            let flags: Vec<bool> = labels.iter().map(named).collect();
             let image = view.image();
             let surface = Surface::from_depth(device, &image, &flags, Some(&view.robot), radius)?;
             match &mut joined {
