@@ -272,6 +272,8 @@ pub(crate) struct Lanes {
     bounds: Vec<[f32; 4]>,
     /// The widest SIMD instructions the CPU has.
     level: Level,
+    /// What `clearance` costs per configuration (`clearance_work`).
+    work: usize,
 }
 
 /// Working memory for one call.
@@ -402,6 +404,8 @@ impl Lanes {
                 (tight, groups)
             })
             .collect();
+        let sphere_pairs: usize = pairs.iter().map(|(_, _, spheres)| spheres.len()).sum();
+        let work = 36 * robot.links.len() + 4 * robot.spheres.len() + sphere_pairs;
         Self {
             dof: robot.dof(),
             links,
@@ -422,11 +426,24 @@ impl Lanes {
             pair_groups,
             bounds: robot.link_bounds.clone(),
             level: Level::new(),
+            work,
         }
     }
 
     pub(crate) fn dof(&self) -> usize {
         self.dof
+    }
+
+    /// What `clearance` costs per configuration, in pairs of spheres checked: forward kinematics
+    /// takes as long per link as 36 pairs, placing a sphere as 4, and the self check one for each
+    /// pair of spheres of the link pairs it checks. Fitted to the calling thread's time per
+    /// configuration of 13 robots (with `Robot::attach`'s spheres, and with none), random
+    /// configurations in an empty world and among a table's boxes, on an M3 Max and a Ryzen AI
+    /// Max+ 395: the count holds each robot's time against the Panda's within 2.4 times, where
+    /// the spheres alone are off by up to 12 (two arms' 1,050 spheres take 125 to 211 times the
+    /// Panda's 61, for their 349,335 pairs).
+    pub(crate) fn clearance_work(&self) -> usize {
+        self.work
     }
 
     pub(crate) fn scratch(&self) -> LaneScratch {

@@ -47,9 +47,21 @@ use crate::world::{self, FAR, LinkSets, Obstacle, World};
 #[cfg(feature = "plan")]
 type Lanes8<'a> = (&'a mut [[f32; 2]], (&'a [f32], &'a [u32]));
 
-/// Batches of clearances checked on the calling thread rather than the pool's.
+/// Batches of configurations whose clearances are checked on the calling thread rather than the
+/// pool's, at most (fewer where each costs more, `SMALL_WORK`), and of IK seeds whose `kept` are
+/// chosen there.
 #[cfg(feature = "plan")]
 const SMALL_BATCH: usize = 1024;
+
+/// The work (`Lanes::clearance_work`) of the batches of clearances checked on the calling thread,
+/// at most: that of `SMALL_BATCH` configurations of the Panda, 1,478 each. Handing a batch to the
+/// pool costs about the same time whatever the robot, so what stays is counted in work, not in
+/// configurations: on an M3 Max and a Ryzen AI Max+ 395, 64 configurations of two arms with
+/// 1,050 spheres (354,327 each) took the calling thread 1.80 and 1.28 ms and the pool 0.39 and
+/// 0.40. A batch of one run of eight has nothing to share, and robots whose configurations cost
+/// less than the Panda's keep `SMALL_BATCH`.
+#[cfg(feature = "plan")]
+const SMALL_WORK: usize = SMALL_BATCH * 1478;
 
 /// Batches of configurations `evaluate` checks on the calling thread rather than the pool's. On a
 /// device of a thread per core, with the Panda's spheres among three boxes, the calling thread
@@ -96,7 +108,8 @@ impl CpuBackend {
                 start = end;
             }
         };
-        if item_world.len() <= SMALL_BATCH {
+        let small = (SMALL_WORK / self.lanes.clearance_work()).clamp(LANES, SMALL_BATCH);
+        if item_world.len() <= small {
             // Handing a batch this small to the pool's threads costs more than checking it here.
             let mut scratch = self.lanes.scratch();
             let chunks = out
