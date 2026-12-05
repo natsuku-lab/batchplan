@@ -10,6 +10,7 @@ use crate::error::{InputError, OrRaise};
 use crate::field::{self, Field, value_class};
 use crate::plan::StartMotion;
 use crate::robot::Robot;
+use crate::world::Pose;
 
 value_class! {
     /// Joint position, velocity and acceleration at one instant.
@@ -46,8 +47,8 @@ value_class! {
 }
 
 value_class! {
-    /// The part of a path a `HandSpeed` holds on: where the hand's frame is within `radius` of
-    /// `point`.
+    /// The part of a path a `HandSpeed` holds on: where its capped frame
+    /// (`HandSpeed.tool_offset`) is within `radius` of `point`.
     Near(batchplan::Near) {
         /// The point, in the robot's frame.
         point: Vec3,
@@ -71,24 +72,37 @@ value_class! {
     HandSpeed(batchplan::HandSpeed) {
         /// The hand, as `Robot.ee_pose` numbers them.
         hand: usize,
-        /// The largest speed of the hand's frame, meters per second.
+        /// The largest speed of the capped frame (`tool_offset`), meters per second.
         linear: f32,
         /// The largest rate at which it turns, radians per second.
         angular: f32,
-        /// Where the caps hold: while the hand's frame is this near a point, as on the last
+        /// Where the caps hold: while the capped frame is this near a point, as on the last
         /// centimeters to a grasp, with the rest of the path as fast as the joints allow.
         /// `None` caps the whole path.
         near: Option<batchplan::Near>,
+        /// The capped frame, fixed in the hand's IK frame, as `ToolPath.tool_offset` and
+        /// `Held.offset_in_hand` give it: a held tool's tip. Its position alone counts. `None`:
+        /// the hand's IK frame.
+        tool_offset: Option<batchplan::Pose>,
     }
     methods {
         #[new]
-        #[pyo3(signature = (hand, linear = f32::INFINITY, angular = f32::INFINITY, near = None))]
-        fn new(hand: usize, linear: f32, angular: f32, near: Option<&Near>) -> Self {
+        #[pyo3(signature = (
+            hand, linear = f32::INFINITY, angular = f32::INFINITY, near = None, tool_offset = None
+        ))]
+        fn new(
+            hand: usize,
+            linear: f32,
+            angular: f32,
+            near: Option<&Near>,
+            tool_offset: Option<&Pose>,
+        ) -> Self {
             Self(batchplan::HandSpeed {
                 hand,
                 linear,
                 angular,
                 near: near.map(|near| near.0),
+                tool_offset: tool_offset.map(|pose| pose.0),
             })
         }
     }

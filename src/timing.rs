@@ -22,7 +22,7 @@ use crate::held::Held;
 use crate::robot::Robot;
 use crate::spline::{self, BASIS_D3};
 use crate::topp::{self, CHECK_SAMPLES};
-use crate::types::{JointTrajectory, StartMotion};
+use crate::types::{JointTrajectory, Pose, StartMotion};
 
 /// Times each of `paths` as [`Trajectory::try_new`] times one, on the device's threads: the paths
 /// a call planned, timed in one call. With `each`, one per path, each path keeps its hands under
@@ -106,18 +106,23 @@ impl JointState {
 pub struct HandSpeed {
     /// The hand, as [`Robot::ee_pose`] numbers them.
     pub hand: usize,
-    /// The largest speed of the hand's frame, meters per second.
+    /// The largest speed of the capped frame ([`HandSpeed::tool_offset`]), meters per second.
     pub linear: f32,
     /// The largest rate at which it turns, radians per second.
     pub angular: f32,
-    /// Where the caps hold: while the hand's frame is this near a point, as on the last
+    /// Where the caps hold: while the capped frame is this near a point, as on the last
     /// centimeters to a grasp, with the rest of the path as fast as the joints allow. `None`
     /// caps the whole path.
     pub near: Option<Near>,
+    /// The capped frame, fixed in the hand's IK frame (in the hand's frame), as
+    /// [`ToolPath::tool_offset`](crate::ToolPath) and [`Held::offset_in_hand`] give it: a held
+    /// tool's tip, which moves faster than the hand where the hand turns. Its position alone
+    /// counts, as it turns with the hand. `None`: the hand's IK frame.
+    pub tool_offset: Option<Pose>,
 }
 
-/// The part of a path a [`HandSpeed`] holds on: where the hand's frame is within `radius` of
-/// `point`.
+/// The part of a path a [`HandSpeed`] holds on: where its capped frame
+/// ([`HandSpeed::tool_offset`]) is within `radius` of `point`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Near {
     /// The point, in the robot's frame.
@@ -199,6 +204,12 @@ impl Trajectory {
                 ensure_input!(
                     point.is_finite() && radius.is_finite() && radius > 0.0,
                     "a hand speed holds near a point within a positive radius, got {point} and {radius} m"
+                );
+            }
+            if let Some(offset) = speed.tool_offset {
+                ensure_input!(
+                    offset.is_unit(),
+                    "a hand speed's tool_offset must be finite with a unit rotation, got {offset:?}"
                 );
             }
         }

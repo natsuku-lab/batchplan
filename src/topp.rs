@@ -55,10 +55,11 @@ const SWING: [f64; 5] = [0.5, 0.7, 1.0, 1.4, 2.0];
 const SWUNG_AFTER: f32 = 1.1;
 const STEERED_AFTER: f32 = 1.3;
 
-/// How fast capped hands move along a path per unit of `s`, sampled densely, and the speeds they
-/// must keep under: meters and radians, per unit of `s` and per second. A hand's speed is its
-/// rate times ṡ, so its caps are velocity limits on `s` alone. A sample's rate is the largest of
-/// the caps that hold there ([`HandSpeed::near`]), zero where none does.
+/// How fast capped hands move along a path per unit of `s`, each at its capped frame
+/// ([`HandSpeed::tool_offset`]), sampled densely, and the speeds they must keep under: meters and
+/// radians, per unit of `s` and per second. A hand's speed is its rate times ṡ, so its caps are
+/// velocity limits on `s` alone. A sample's rate is the largest of the caps that hold there
+/// ([`HandSpeed::near`]), zero where none does.
 pub(crate) struct HandRates {
     rates: Vec<[f32; 2]>,
     /// Per stage of the timing, the largest rate of the caps that hold near a point at any
@@ -74,9 +75,14 @@ impl HandRates {
         let mut rates = Vec::with_capacity(samples);
         // One cap along the whole path, as a tool path's is: the hand's own rates under it.
         if let [whole @ HandSpeed { near: None, .. }] = caps {
-            along(robot, cp, |fk, dq| {
-                rates.push(robot.hand_velocity(fk, whole.hand, dq).map(Vec3::length));
-            });
+            match whole.tool_offset {
+                None => along(robot, cp, |fk, dq| {
+                    rates.push(robot.hand_velocity(fk, whole.hand, dq).map(Vec3::length));
+                }),
+                Some(tool) => along(robot, cp, |fk, dq| {
+                    rates.push(capped_frame(robot, fk, whole.hand, tool.position, dq).1);
+                }),
+            }
             return Self {
                 rates,
                 stages: vec![],
@@ -92,24 +98,30 @@ impl HandRates {
             true => tightest / limit,
             false => 0.0,
         };
-        let counts: Vec<[f32; 2]> = caps
-            .iter()
-            .map(|cap| [share(cap.linear, limits[0]), share(cap.angular, limits[1])])
-            .collect();
-        // The rates of the caps that hold near a point, apart: zero where the hand is away.
+        let counts =
+            |cap: &HandSpeed| [share(cap.linear, limits[0]), share(cap.angular, limits[1])];
+        // The caps of a hand's own frame apart from those of a tool's, which alone pay for the
+        // shift to it.
+        let (mut own, mut tools) = (vec![], vec![]);
+        for cap in caps {
+            match cap.tool_offset {
+                None => own.push((cap, counts(cap))),
+                Some(tool) => tools.push((cap, counts(cap), tool.position)),
+            }
+        }
+        // The rates of the caps that hold near a point, apart: zero where the frame is away.
         let mut near = Vec::with_capacity(samples);
         along(robot, cp, |fk, dq| {
             let (mut throughout, mut within) = ([0.0f32; 2], [0.0f32; 2]);
-            for (cap, counts) in caps.iter().zip(&counts) {
-                let rate = robot.hand_velocity(fk, cap.hand, dq).map(Vec3::length);
+            let mut keep = |cap: &HandSpeed, counts: [f32; 2], at: Vec3, rate: [f32; 2]| {
                 let most = match cap.near {
                     None => &mut throughout,
-                    // The hand may enter the ball before the next sample: within its travel
+                    // The frame may enter the ball before the next sample: within its travel
                     // between two of them counts as within.
                     Some(Near { point, radius }) => {
                         let reach = radius + rate[0] / HAND_SAMPLES_PER_SPAN as f32;
-                        if fk.pos[robot.ee_links[cap.hand]].distance(point) > reach {
-                            continue;
+                        if at.distance(point) > reach {
+                            return;
                         }
                         &mut within
                     }
@@ -118,6 +130,14 @@ impl HandRates {
                     most[0].max(rate[0] * counts[0]),
                     most[1].max(rate[1] * counts[1]),
                 ];
+            };
+            for &(cap, counts) in &own {
+                let rate = robot.hand_velocity(fk, cap.hand, dq).map(Vec3::length);
+                keep(cap, counts, fk.pos[robot.ee_links[cap.hand]], rate);
+            }
+            for &(cap, counts, offset) in &tools {
+                let (at, rate) = capped_frame(robot, fk, cap.hand, offset, dq);
+                keep(cap, counts, at, rate);
             }
             rates.push(throughout);
             near.push(within);
@@ -177,6 +197,18 @@ impl HandRates {
         }
         h * STRETCH_MARGIN
     }
+}
+
+/// Where the frame `offset` from hand `hand`'s IK frame (in that frame) stands at the
+/// configuration `fk` holds, with the joints moving at `dq`, and how fast it moves and turns:
+/// meters and radians per unit of what `dq` is per. It turns as the hand does, and moves at the
+/// hand's velocity plus the hand's angular velocity crossed with the arm from the hand's frame.
+fn capped_frame(robot: &Robot, fk: &Fk, hand: usize, offset: Vec3, dq: &[f32]) -> (Vec3, [f32; 2]) {
+    let ee = robot.ee_links[hand];
+    let arm = fk.rot[ee] * offset;
+    let [linear, angular] = robot.hand_velocity(fk, hand, dq);
+    let speeds = [(linear + angular.cross(arm)).length(), angular.length()];
+    (fk.pos[ee] + arm, speeds)
 }
 
 /// Calls `each` at every sample of a hand's rates along `cp`, in order, with the kinematics there

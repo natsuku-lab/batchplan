@@ -1082,6 +1082,7 @@ pub fn handover(
             point: robot.ee_pose(q, hand).position,
             radius,
         }),
+        tool_offset: None,
     };
     let exchanges: Vec<[Trajectory; 3]> = device.install(|| {
         done.par_iter()
