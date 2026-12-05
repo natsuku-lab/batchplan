@@ -982,12 +982,14 @@ fn turning_in_place(robot: &Robot) -> (Vec<f32>, Pose) {
     (points.flatten().collect(), tip)
 }
 
-/// Caps on the hand's speed and turning hold and bind along planned paths; a cap at a tool's tip
-/// holds the tip, where the hand turns, under it.
+/// Caps on the hand's speed and turning hold and bind along planned paths, as does a cap at a
+/// tool's tip, which the hand's turning swings as the hand moves; a cap at the tip holds the tip,
+/// where the hand turns in place, under it.
 #[test]
 fn hand_speed_caps_hold_and_bind() {
     let robot = common::panda().unwrap();
     let paths = planned(&robot, 8);
+    let (turn, tip) = turning_in_place(&robot);
     let mut ratios = vec![];
     for path in &paths {
         // Each cap alone, then both, at half how fast the joints' limits alone move the hand.
@@ -1024,6 +1026,20 @@ fn hand_speed_caps_hold_and_bind() {
                 "no cap of {cap:?} is close to binding: {peaks:?}"
             );
         }
+        let cap = hand_motion(&robot, &fastest, tip).0[0] / 2.0;
+        let at_tip = HandSpeed {
+            hand: 0,
+            linear: cap,
+            angular: f32::INFINITY,
+            near: None,
+            tool_offset: Some(tip),
+        };
+        let trajectory = Trajectory::with_hand_speed(&robot, path, &[at_tip]).unwrap();
+        let peak = hand_motion(&robot, &trajectory, tip).0[0];
+        assert!(
+            peak <= cap * (1.0 + 1e-3) && peak > 0.9 * cap,
+            "capped at {cap} m/s, the tip reaches {peak}"
+        );
     }
     let mean = ratios.iter().sum::<f32>() / ratios.len() as f32;
     eprintln!("duration against the caps' whole way: mean {mean:.3}");
@@ -1049,7 +1065,6 @@ fn hand_speed_caps_hold_and_bind() {
     // A hand turning about its own frame holding a tool: capped at the tool's tip, the tip keeps
     // under the cap; capped at the hand's frame, which stands still, the tip sweeps as fast as the
     // wrist turns.
-    let (turn, tip) = turning_in_place(&robot);
     let free = Trajectory::try_new(&robot, &turn, 1.0).unwrap();
     let [moved, turned] = hand_motion(&robot, &free, Pose::IDENTITY).0;
     assert!(

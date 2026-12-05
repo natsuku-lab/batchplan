@@ -1823,9 +1823,10 @@ fn a_hand_sets_its_object_on_what_the_other_holds() {
 /// gives the right on top: the left lowering the bar past a post that only the bar's far end
 /// meets on the joints' straight way, the plan keeps both clear of it, sampled at 1 kHz. Held
 /// objects are checked against each other: the cube against the bar is a start in collision
-/// until the cube's `touch_links` names the bar's link. A hand that holds an object already is an
-/// input error naming it, as are a hold by both hands given to the device and a handover to the
-/// hand it holds with.
+/// until the cube's `touch_links` names the bar's link, and so on a device that holds both. A
+/// hand that holds an object already is an input error naming it, as are a hold by both hands
+/// given to the device, a handover to the hand it holds with and a pick that takes hold with it
+/// too.
 #[test]
 fn a_device_holds_one_hands_object_and_a_problem_the_others() {
     let robot = common::two_pandas().unwrap();
@@ -1909,6 +1910,17 @@ fn a_device_holds_one_hands_object_and_a_problem_the_others() {
             "{name}: {:?}",
             planned.failures
         );
+        let both = device.holding(&[bar.clone(), cube.clone()]).unwrap();
+        let away = PlanProblem::new(0, against.clone(), start.clone());
+        let planned = batchplan::plan(&both, &worlds, &[away], &PlanOptions::default()).unwrap();
+        assert!(
+            matches!(
+                &planned.failures[0],
+                Some(PlanFailure::StartCollides { contacts }) if contacts.iter().any(held_together)
+            ),
+            "{name}: the device holding both: {:?}",
+            planned.failures
+        );
 
         let together = Held {
             also: vec![Grip {
@@ -1926,6 +1938,18 @@ fn a_device_holds_one_hands_object_and_a_problem_the_others() {
         input(
             batchplan::handover(&holder, &worlds, &[to_the_bar], &o),
             "task 0: hand 0 holds an object on this device",
+        );
+        let with_the_left_too = Pick {
+            hand: 1,
+            also: Some(HandGrasps {
+                hand: 0,
+                grasps: vec![Hold::from(bar.grasp)],
+            }),
+            ..Pick::new(0, start.clone(), 0, [cube.grasp])
+        };
+        input(
+            batchplan::pick(&holder, &worlds, &[with_the_left_too], &o),
+            "task 0: hand 0 takes hold too",
         );
     }
     let device = Device::cpu(&robot).unwrap();
