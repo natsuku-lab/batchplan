@@ -114,7 +114,7 @@ pub struct HandSpeed {
     /// centimeters to a grasp, with the rest of the path as fast as the joints allow. `None`
     /// caps the whole path.
     pub near: Option<Near>,
-    /// The capped frame, fixed in the hand's IK frame (in the hand's frame), as
+    /// The capped frame, fixed in the hand's IK frame, as
     /// [`ToolPath::tool_offset`](crate::ToolPath) and [`Held::offset_in_hand`] give it: a held
     /// tool's tip, which moves faster than the hand where the hand turns. Its position alone
     /// counts, as it turns with the hand. `None`: the hand's IK frame.

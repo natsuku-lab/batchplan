@@ -73,7 +73,10 @@ impl HandRates {
     pub(crate) fn new(robot: &Robot, cp: &[f32], caps: &[HandSpeed]) -> Self {
         let samples = (cp.len() / robot.dof() - 3) * HAND_SAMPLES_PER_SPAN + 1;
         let mut rates = Vec::with_capacity(samples);
-        // One cap along the whole path, as a tool path's is: the hand's own rates under it.
+        // One cap along the whole path, as a tool path's is: the capped frame's rates under it.
+        // The hand's own frame keeps off the shift a tool's takes: shifted by a zero arm, one cap
+        // timed 1.0% slower at sixteen codegen units (median of five alternated rounds, Panda
+        // paths on an Apple M3 Max; no change at one).
         if let [whole @ HandSpeed { near: None, .. }] = caps {
             match whole.tool_offset {
                 None => along(robot, cp, |fk, dq| {
@@ -101,7 +104,9 @@ impl HandRates {
         let counts =
             |cap: &HandSpeed| [share(cap.linear, limits[0]), share(cap.angular, limits[1])];
         // The caps of a hand's own frame apart from those of a tool's, which alone pay for the
-        // shift to it.
+        // shift to it: shifting all, three caps per sample timed 2.4% slower and two hands' caps
+        // 1.5% (median of five alternated rounds, Panda paths on an Apple M3 Max, one codegen
+        // unit; 2.0% and 0.9% at sixteen).
         let (mut own, mut tools) = (vec![], vec![]);
         for cap in caps {
             match cap.tool_offset {
