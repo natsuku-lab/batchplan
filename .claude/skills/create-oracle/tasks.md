@@ -12,6 +12,10 @@ For a stopped vertical approach, keep the selected wrist orientation and use [bo
 
 Keep `ToolPathOptions.precision` at least as tight as the smallest contact-axis tolerance. Choose `rotation_precision` for the alignment the working tip needs. These set default path accuracy and scale IK convergence. Batchplan defaults to 1 mm and 0.01 rad. Give each `ToolPath` or `HandPath` its own `PoseTolerance` for axes the task can relax. For a scoop, allow the wrist its available yaw while bounding pitch and the distance to the bowl. Position bands use the target frame unless `world_position=True`. Measure the tip-to-surface gap at the end of a descent and keep the contact-normal band within the seating depth. [Cartesian tool paths](../../../docs/planning.md#moving-the-hand-along-a-path)
 
+## The arm stops between motions
+
+Send each phase as one motion. Pass a transit and the stroke to a contact to `join` as one `Sequence`, and time its path with a cap that holds only near the contact, `Trajectory.with_hand_speed(robot, path, HandSpeed(hand, speed, near=Near(contact, radius)))`: the arm comes fast and arrives slowly, sooner than the transit and a capped stroke run one after the other. Give a stroke’s waypoints to one `ToolPath`, which keeps the hand moving through a gentle turn. A sharp corner slows the timing anyway, and two strokes that stop there can end sooner: time both. [Joining motions](../../../docs/planning.md#joining-motions)
+
 ## One hand stays on a surface
 
 Carry the stationary hand’s `Touch.guarded` rule into each subsequent world while the other hand moves. Resolve the surface name again with `world.named(...)` after each rebuild. Obstacle indices can change when a body is excluded. Apply the same pad links and minimum signed distance until the anchor lifts. If a new call reports `StartCollides` or a Cartesian `Collision` at fraction zero, inspect the named pair. A pad resting at −10 mm in the collision model satisfied a −12 mm guard and violates a −8 mm guard. Keep the moving arm’s own clearance. [Guarded surface contact](../../../docs/perception.md#allowed-contacts)
@@ -20,11 +24,15 @@ Carry the stationary hand’s `Touch.guarded` rule into each subsequent world wh
 
 Check pad contact at closure and again after lifting. Measure object motion relative to the hand. In MuJoCo, [observe_grasp](../../../docs/python.md#measuring-a-grasp-in-mujoco) provides both observations. Recompute the grasp from the live object before a bounded retry. For thin parts, inspect the pad’s lower edge against the support as well as the intended pinch point.
 
+## Fingertips at a height
+
+Set a pitched or side-on hand’s height from its lowest point: the frame’s height less the hand’s reach along the world’s down, `max(dot(s.center, d) + s.radius for s in robot.hand_spheres(hand))`, with `d` the world’s down in the hand’s frame. Relock the fingers to the grasp’s opening first (`robot.relock`); at some pitches the opening moves that point. It is the hand the planner checks, at any pitch, so it needs no height measured per robot. [Hands](../../../docs/robots.md#several-arms-several-hands)
+
 ## Insert into a fixed or held socket
 
 Align outside the opening. Once the grasp has settled, capture the hand pose in the object frame with `object_pose.inverse().mul_pose(hand_pose)`, using the planner’s hand frame. In MuJoCo, `Held.from_mujoco_body` captures this transform from the live body and measured joints. Reuse that `Held` through seating. Use later grasp observations to detect slip. If the part slipped, recover the grasp and measure it again.
 
-Send the aligned approach and seating waypoints in one `follow` when contact permits a continuous stroke. When joining compatible paths, verify the entire blend stays within the insertion tolerances. [Joining motions](../../../docs/planning.md#joining-motions) Keep deliberate stops for probing or force checks. If the other hand holds the socket, keep that support in collision checking and allow the intended mating contacts. Verify insertion depth after withdrawal.
+Send the aligned approach and seating waypoints in one `follow` when contact permits a continuous stroke. When joining compatible paths, verify the entire blend stays within the insertion tolerances. [Joining motions](../../../docs/planning.md#joining-motions) Keep deliberate stops for probing or force checks. If the other hand holds the socket, hold it on the device, `device.holding([socket])`, and pass the plug as each call’s `holding`, so every call checks both. Let them mate with `plug.replace(touch_links=[socket.link_name()])`. Verify insertion depth after withdrawal.
 
 ## Hand over a short or rounded vessel
 
@@ -46,7 +54,7 @@ Check the receiving surface and object orientation before opening. For fragile p
 
 ## A tool moves but the workpiece does not
 
-Plan the motion of the working tip, edge or other feature using its measured offset on the held object. Choose the stroke endpoints from the current workpiece and receiver geometry. Keep the intended contact local with a guarded clearance. Verify tool-to-workpiece contact and its physical effect after the tool withdraws.
+Plan the motion of the working tip, edge or other feature using its measured offset on the held object. Cap the stroke’s speed there too, `HandSpeed(hand, speed, tool_offset=held.offset_in_hand(tip))`: the tip moves faster than the hand wherever the wrist turns. Choose the stroke endpoints from the current workpiece and receiver geometry. Keep the intended contact local with a guarded clearance. Verify tool-to-workpiece contact and its physical effect after the tool withdraws.
 
 ## A moving obstacle returns
 
