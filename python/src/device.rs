@@ -162,6 +162,22 @@ impl Device {
         Ok(Self { device, robot })
     }
 
+    /// This device with its robot holding each of `helds` (`Held`s) as a call given it as its
+    /// `holding` holds it: fingers relocked to `Held.locked`, each shape covered by spheres of its
+    /// own, free to touch the links of the hands that hold it and its `touch_links`, its payload
+    /// carried. For objects held in different hands at once: a problem's `holding` on the device
+    /// it gives holds its object on top. Held objects are checked against each other as any two
+    /// links are: for two that must meet, one names the other's link (`Held.link_name()`) in its
+    /// `touch_links`. On the same hardware, so worlds uploaded to this device serve it. Raises
+    /// `InputError` naming a hand that holds an object already, here or earlier in `helds`, and a
+    /// hold the robot cannot take.
+    fn holding(&self, py: Python<'_>, helds: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let helds = Vec::<batchplan::Held>::from_py(helds)?;
+        let device = py.detach(|| self.device.holding(&helds)).or_raise()?;
+        let robot = Py::new(py, Robot(device.robot().clone()))?;
+        Ok(Self { device, robot })
+    }
+
     /// Prepares `worlds` for this device: every batched call takes the result. Errors if an
     /// obstacle has non-finite or negative sizes or a rotation that is not a unit quaternion,
     /// or if a touch names an obstacle the world lacks or a link the

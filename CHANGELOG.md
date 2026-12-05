@@ -10,6 +10,12 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Added
 
+- `Device::holding(&[Held])`: a device whose robot holds each object as a call given it as
+  `holding` does (fingers relocked, spheres fitted per shape and kept, payload carried), on the
+  same hardware, so a problem's `holding` holds a second object in another hand on top. One that
+  must meet the other names its link, `Held::link_name()`, in its `touch_links`. A hand that holds
+  one already is an input error naming it. In Python, `device.holding([held])` and
+  `held.link_name()`.
 - A handover's meetings can tilt what is held: `MeetingOptions::tilts`, angles the giver's hand
   points from straight down toward the taker's side, each at eight turns of the hand about its own
   axis at every position `handover_poses` proposes. A quarter turn has the hands side on. The
