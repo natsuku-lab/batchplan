@@ -295,8 +295,8 @@ impl IkResult {
 }
 
 /// One hand where a pose is out of reach: its target, and how far from it the configuration that
-/// came nearest leaves it (the last IK iterate of a tool path's step, or the seed of IK nearest
-/// the targets).
+/// came nearest leaves it (the last iterate of the hand's own solve of a tool path's step, or of
+/// the hands it shares joints with solved together, or the seed of IK nearest the targets).
 #[pyclass(module = "batchplan", frozen, get_all)]
 pub(crate) struct HandResidual {
     /// Index in the robot's end effectors.
@@ -308,7 +308,8 @@ pub(crate) struct HandResidual {
     position_error: f32,
     /// Angular distance in radians over all axes.
     rotation_error: f32,
-    /// Whether the constrained axes meet the IK's tolerances.
+    /// Whether the constrained axes meet the IK's tolerances: on a tool path, whether the hand
+    /// could have taken the step.
     converged: bool,
 }
 

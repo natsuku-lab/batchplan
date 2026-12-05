@@ -58,6 +58,13 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   `Memory::after` where it took 125 (one pick among three objects, on one core of a Ryzen AI
   Max+ 395).
 
+### Fixed
+
+- A tool path stopped as `ToolPathStop::Unreachable` lists each hand by its own solve: of hands
+  that share no joint, those after the one that missed went unsolved and read a step short, not
+  `converged`. Each is now solved for that step, so the hands not `converged` are the ones that
+  stopped the path. The path itself is unchanged, and the extra solves run only at a stop.
+
 ## [0.17.0] - 2026-12-02
 
 ### Added

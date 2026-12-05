@@ -338,10 +338,14 @@ pub enum ToolPathStop {
         at: Pose,
         /// Zero-based input waypoint the step was moving toward. Absent for task IK outside a path.
         waypoint: Option<usize>,
-        /// Tracks in request order followed by any rigidly held partners. For a task's IK, each
-        /// hand it targets, in hand order, each entry naming its hand (a handover's giver and
-        /// taker, both hands of a pick by two), as [`IkFailure::Unreachable`](crate::IkFailure)
-        /// gives them.
+        /// Tracks in request order followed by any rigidly held partners, each measured where its
+        /// own solve of the step left it ([`HandResidual`]): hands that share no joint are each
+        /// solved for the step, from where it began, even after one misses, and hands that share
+        /// one are solved together. The partners are solved one after another once every track
+        /// reached its pose, up to the first that misses: one not solved stands where the step
+        /// began. For a task's IK, each hand it targets, in hand order, each entry naming its
+        /// hand (a handover's giver and taker, both hands of a pick by two), as
+        /// [`IkFailure::Unreachable`](crate::IkFailure) gives them.
         hands: Vec<HandResidual>,
     },
     /// The hand's next step collides, or the start does: then the motion covers none of the path,
@@ -2211,6 +2215,25 @@ impl Track {
         let (p, r) = self.frame_at(fk);
         Pose::new(p, Quat::from_mat3(&r))
     }
+
+    /// Steps `q` toward `target` by this hand's own joints alone, from where `reach`'s FK has
+    /// it ([`Reach::reach_rows`]). Whether it got there.
+    fn reach(
+        &self,
+        robot: &Robot,
+        reach: &mut Reach,
+        q: &mut [f32],
+        ik: &IkOptions,
+        target: &Pose,
+        within: bool,
+    ) -> bool {
+        let (p_t, r_t) = (target.position, Mat3::from_quat(target.rotation));
+        let rw = ik.rotation_weight;
+        reach.reach_rows(robot, q, ik, Some(&self.free), within, |fk, rows| {
+            let (p_c, r_c) = self.frame_at(fk);
+            self.tol.build_rows(self.ee, p_c, r_c, p_t, r_t, rw, rows)
+        })
+    }
 }
 
 /// One synchronized step across all tracked hands.
@@ -2279,6 +2302,10 @@ struct FollowGeneral<'a> {
     solved: Vec<f32>,
     partners: Option<Partners>,
     retried: bool,
+    /// Where the last step's hands, solved one after another as they share no joint, stopped at
+    /// one that missed: the first hand after it, which went unsolved, and whether the step solved
+    /// within the joints' ranges. [`FollowGeneral::unreachable`] solves the rest.
+    unsolved: Option<(usize, bool)>,
 }
 
 impl<'a> FollowGeneral<'a> {
@@ -2367,6 +2394,7 @@ impl<'a> FollowGeneral<'a> {
             solved: vec![],
             partners,
             retried: false,
+            unsolved: None,
         }
     }
 
@@ -2465,7 +2493,18 @@ impl<'a> FollowGeneral<'a> {
         }
     }
 
-    fn unreachable(&self, point: usize, to: &MultiPoint) -> ToolPathStop {
+    /// The stop at point `point`, whose poses `to` the last step missed: each hand measured where
+    /// its own solve of the step left it. Hands left unsolved after one that missed are solved
+    /// here, from the configuration the step started at, so a hand that could have gone on reads
+    /// as converged.
+    fn unreachable(&mut self, point: usize, to: &MultiPoint) -> ToolPathStop {
+        if let Some((first, within)) = self.unsolved.take() {
+            let rest = self.tracks.iter().zip(&to.poses).skip(first);
+            for (track, target) in rest {
+                let (robot, ik) = (self.robot, &self.ik);
+                track.reach(robot, &mut self.reach, &mut self.next, ik, target, within);
+            }
+        }
         let mut rows = Vec::new();
         let fk = self.reach.last_fk();
         let mut hands = self
@@ -2520,6 +2559,7 @@ impl<'a> FollowGeneral<'a> {
         let n = self.n;
         self.next.copy_from_slice(&self.q[k * n..(k + 1) * n]);
         self.reach.clamped();
+        self.unsolved = None;
         self.reach.set_fk(self.robot, &self.next);
         let rw = self.ik.rotation_weight;
         let ok = if self.coupled {
@@ -2546,20 +2586,10 @@ impl<'a> FollowGeneral<'a> {
             )
         } else {
             let mut all = true;
-            for (track, target) in self.tracks.iter().zip(&to.poses) {
-                let (p_t, r_t) = (target.position, Mat3::from_quat(target.rotation));
-                let hit = self.reach.reach_rows(
-                    self.robot,
-                    &mut self.next,
-                    &self.ik,
-                    Some(&track.free),
-                    within,
-                    |fk, rows| {
-                        let (p_c, r_c) = track.frame_at(fk);
-                        track.tol.build_rows(track.ee, p_c, r_c, p_t, r_t, rw, rows)
-                    },
-                );
-                if !hit {
+            for (t, (track, target)) in self.tracks.iter().zip(&to.poses).enumerate() {
+                let (robot, ik) = (self.robot, &self.ik);
+                if !track.reach(robot, &mut self.reach, &mut self.next, ik, target, within) {
+                    self.unsolved = Some((t + 1, within));
                     all = false;
                     break;
                 }

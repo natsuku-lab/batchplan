@@ -305,7 +305,8 @@ impl IkResult {
 }
 
 /// One hand where a pose is out of reach: its target, and how far from it the configuration that
-/// came nearest leaves it. That configuration is the last IK iterate of a tool path's step
+/// came nearest leaves it. That configuration is the last iterate of the hand's own solve of a
+/// tool path's step, or of the solve of the hands that share joints with it, solved together
 /// ([`ToolPathStop::Unreachable`](crate::ToolPathStop)), or a seed of IK
 /// ([`IkFailure::Unreachable`], [`PlanFailure::GoalUnreachable`](crate::PlanFailure), and a task's
 /// candidate stopped at [`TaskStep::Reach`](crate::TaskStep)): the seed nearest all the targets,
@@ -324,7 +325,9 @@ pub struct HandResidual {
     /// Full angular distance in radians, including unconstrained axes.
     pub rotation_error: f32,
     /// Whether the constrained axes (every axis, but where a tool path's [`PoseTolerance`]
-    /// frees some) meet the IK's tolerances there.
+    /// frees some) meet the IK's tolerances there. On a tool path, a hand that converged could
+    /// have taken the step: its own solve got there, or, solved together with hands it shares
+    /// joints with, it was there where that solve stopped for another's miss.
     ///
     /// [`PoseTolerance`]: crate::PoseTolerance
     pub converged: bool,
