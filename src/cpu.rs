@@ -1404,16 +1404,20 @@ fn ik_step(
 }
 
 #[cfg(feature = "plan")]
-/// One active task-space row for [`Reach::reach_rows`]: linear (`angular = false`) or angular
+/// One task-space row for [`Reach::reach_rows`]: linear (`angular = false`) or angular
 /// (`angular = true`), projected along unit world vector `direction` at `ee` (with tracked point
-/// `point` in world coordinates for linear rows) and residual `residual` (already scaled by
-/// `rotation_weight` when angular).
+/// `point` in world coordinates for linear rows). `residual` is how far the frame lies from its
+/// target along it (for a swing past its cone, from the cone's edge) and `band` how far from it
+/// the frame may stay, both already scaled by `rotation_weight` when angular: a step's solve
+/// moves the frame by `residual` where `band` is zero, to the band's edge where it lies past it,
+/// and otherwise not past either edge.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TaskRow {
     pub(crate) ee: usize,
     pub(crate) point: Vec3,
     pub(crate) direction: Vec3,
     pub(crate) residual: f32,
+    pub(crate) band: f32,
     pub(crate) angular: bool,
 }
 
@@ -1606,9 +1610,13 @@ impl Reach {
 
     /// Steps `q` toward task-space rows supplied by `build(&fk, &mut rows) -> bool` (returning
     /// `true` once converged), using damped least squares on the active rows and optional
-    /// active-set joint-limit projection (`within`). Moving only joints `moving` marks where
-    /// given. Start the series with `set_fk(robot, q)`. Every solve leaves FK at its returned
-    /// configuration, so the next hand can continue directly from there.
+    /// active-set joint-limit projection (`within`). The active rows are those past their bands,
+    /// and those inside that the step, as `within` bounds it, would take past an edge, held at
+    /// it: a row left out moves freely under the step for the others, and a solve that drops it
+    /// once it is back inside pushes it out again by turns, zigzagging without converging. A step
+    /// clamped at the joint limits without `within` can still push one out. Moving only joints
+    /// `moving` marks where given. Start the series with `set_fk(robot, q)`. Every solve leaves
+    /// FK at its returned configuration, so the next hand can continue directly from there.
     pub(crate) fn reach_rows(
         &mut self,
         robot: &Robot,
@@ -1660,43 +1668,51 @@ impl Reach {
                     }
                 }
             }
-            self.rnormal.clear();
-            self.rnormal.resize(m * m, 0.0);
+            // The active rows lead: first each past its band, to the band's edge.
+            let mut active = 0;
             for r in 0..m {
-                let row = &self.rjac[r * n..(r + 1) * n];
-                for c in 0..=r {
-                    let other = &self.rjac[c * n..(c + 1) * n];
-                    let mut s = 0.0;
-                    for j in 0..n {
-                        s += row[j] * other[j];
-                    }
-                    if r == c {
-                        s += d2;
-                    }
-                    self.rnormal[r * m + c] = s;
-                    self.rnormal[c * m + r] = s;
+                let row = self.rows[r];
+                if row.residual.abs() > row.band {
+                    self.rrhs[r] = row.residual - row.band.copysign(row.residual);
+                    self.swap_rows(r, active, n);
+                    active += 1;
                 }
             }
-            chol(&mut self.rnormal, m);
-            self.rrest.clear();
-            self.rrest.extend_from_slice(&self.rrhs);
-            chol_solve(&self.rnormal, m, &mut self.rrest);
-            self.dq.fill(0.0);
-            add_jt(&self.rjac, &self.rrest, &mut self.dq);
-            let largest = self.dq.iter().fold(0.0f32, |mx, v| mx.max(v.abs()));
-            let mut scale = if largest > o.max_step {
-                o.max_step / largest
-            } else {
-                1.0
+            // Rows inside their bands that the step, as `within` bounds it, takes past an edge
+            // join, held at it.
+            let scale = loop {
+                self.solve_rows(active, n, d2);
+                let largest = self.dq.iter().fold(0.0f32, |mx, v| mx.max(v.abs()));
+                let mut scale = if largest > o.max_step {
+                    o.max_step / largest
+                } else {
+                    1.0
+                };
+                let past = |(j, (&qj, &d)): (usize, (&f32, &f32))| {
+                    let (lo, hi) = robot.bounds(j);
+                    let next = qj + d * scale;
+                    next < lo || next > hi
+                };
+                if within && q.iter().zip(&self.dq).enumerate().any(past) {
+                    scale = self.within_rows(robot, q, active, o, scale);
+                }
+                let mut joined = active;
+                for r in active..m {
+                    let row = self.rows[r];
+                    let jac = &self.rjac[r * n..(r + 1) * n];
+                    let moved: f32 = jac.iter().zip(&self.dq).map(|(a, b)| a * b).sum();
+                    let held = moved.clamp(row.residual - row.band, row.residual + row.band);
+                    if held != moved {
+                        self.rrhs[r] = held;
+                        self.swap_rows(r, joined, n);
+                        joined += 1;
+                    }
+                }
+                if joined == active {
+                    break scale;
+                }
+                active = joined;
             };
-            let past = |(j, (&qj, &d)): (usize, (&f32, &f32))| {
-                let (lo, hi) = robot.bounds(j);
-                let next = qj + d * scale;
-                next < lo || next > hi
-            };
-            if within && q.iter().zip(&self.dq).enumerate().any(past) {
-                scale = self.within_rows(robot, q, m, o, scale);
-            }
             for (j, qj) in q.iter_mut().enumerate() {
                 let (lo, hi) = robot.bounds(j);
                 let next = *qj + self.dq[j] * scale;
@@ -1706,6 +1722,45 @@ impl Reach {
             robot.fk_into(q, &mut self.fk);
         }
         false
+    }
+
+    /// The damped least-squares step `dq` for the first `m` rows of [`Reach::reach_rows`]'
+    /// Jacobian and right-hand sides, damped by `d2`.
+    fn solve_rows(&mut self, m: usize, n: usize, d2: f32) {
+        self.rnormal.clear();
+        self.rnormal.resize(m * m, 0.0);
+        for r in 0..m {
+            let row = &self.rjac[r * n..(r + 1) * n];
+            for c in 0..=r {
+                let other = &self.rjac[c * n..(c + 1) * n];
+                let mut s = 0.0;
+                for j in 0..n {
+                    s += row[j] * other[j];
+                }
+                if r == c {
+                    s += d2;
+                }
+                self.rnormal[r * m + c] = s;
+                self.rnormal[c * m + r] = s;
+            }
+        }
+        chol(&mut self.rnormal, m);
+        self.rrest.clear();
+        self.rrest.extend_from_slice(&self.rrhs[..m]);
+        chol_solve(&self.rnormal, m, &mut self.rrest);
+        self.dq.fill(0.0);
+        add_jt(&self.rjac, &self.rrest, &mut self.dq);
+    }
+
+    /// Swaps rows `a` and `b` of [`Reach::reach_rows`]' solve, of `n` joints each.
+    fn swap_rows(&mut self, a: usize, b: usize, n: usize) {
+        if a != b {
+            self.rows.swap(a, b);
+            self.rrhs.swap(a, b);
+            for j in 0..n {
+                self.rjac.swap(a * n + j, b * n + j);
+            }
+        }
     }
 
     /// Active-set joint-limit projection for [`Reach::reach_rows`], analogous to [`Reach::within`].
@@ -1741,7 +1796,7 @@ impl Reach {
         for _ in 0..2 * n {
             // Solve for the remaining residual among free joints.
             self.rrest.clear();
-            self.rrest.extend_from_slice(&self.rrhs);
+            self.rrest.extend_from_slice(&self.rrhs[..m]);
             for j in 0..n {
                 if !self.dq[j].is_nan() {
                     let h = self.dq[j];

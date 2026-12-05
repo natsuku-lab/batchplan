@@ -1804,8 +1804,9 @@ impl ActiveTolerance {
         (swing, alpha, twist)
     }
 
-    /// Appends active [`TaskRow`]s for tracked frame `(ee, p_c, r_c)` toward `(p_t, r_t)` and
-    /// returns whether every constrained axis is within its IK tolerance.
+    /// Appends a [`TaskRow`] for each constrained axis of tracked frame `(ee, p_c, r_c)` toward
+    /// `(p_t, r_t)`, its deadband as its band (a swing past its cone: toward the cone's edge, band
+    /// zero), and returns whether every constrained axis is within its IK tolerance.
     #[expect(
         clippy::too_many_arguments,
         reason = "tracked frame, target frame, rotation weight and output rows"
@@ -1839,15 +1840,14 @@ impl ActiveTolerance {
             if excess.abs() >= self.pos_ik[a] {
                 converged = false;
             }
-            if db == 0.0 || excess != 0.0 {
-                rows.push(TaskRow {
-                    ee,
-                    point: p_c,
-                    direction: dir,
-                    residual: if db == 0.0 { e } else { excess },
-                    angular: false,
-                });
-            }
+            rows.push(TaskRow {
+                ee,
+                point: p_c,
+                direction: dir,
+                residual: e,
+                band: db,
+                angular: false,
+            });
         }
         // Helper to push a 2-axis swing constraint along `r_t.col(i)` and `r_t.col(j)`.
         let push_swing = |swing: Vec3,
@@ -1863,22 +1863,22 @@ impl ActiveTolerance {
                 if excess >= self.rot_ik[i] {
                     *converged = false;
                 }
-                if db == 0.0 || excess > 0.0 {
-                    let vec = if db == 0.0 || alpha <= 1e-9 {
-                        swing
-                    } else {
-                        swing * (excess / alpha)
-                    };
-                    for axis in [i, j] {
-                        let dir = r_t.col(axis);
-                        rows.push(TaskRow {
-                            ee,
-                            point: p_c,
-                            direction: dir,
-                            residual: dir.dot(vec) * rw,
-                            angular: true,
-                        });
-                    }
+                // Past the cone, toward its edge; inside, each axis within the deadband.
+                let (vec, band) = if excess > 0.0 {
+                    (swing * (excess / alpha), 0.0)
+                } else {
+                    (swing, db * rw)
+                };
+                for axis in [i, j] {
+                    let dir = r_t.col(axis);
+                    rows.push(TaskRow {
+                        ee,
+                        point: p_c,
+                        direction: dir,
+                        residual: dir.dot(vec) * rw,
+                        band,
+                        angular: true,
+                    });
                 }
             } else {
                 for axis in [i, j] {
@@ -1889,15 +1889,14 @@ impl ActiveTolerance {
                     if excess.abs() >= self.rot_ik[axis] {
                         *converged = false;
                     }
-                    if db == 0.0 || excess != 0.0 {
-                        rows.push(TaskRow {
-                            ee,
-                            point: p_c,
-                            direction: dir,
-                            residual: (if db == 0.0 { e } else { excess }) * rw,
-                            angular: true,
-                        });
-                    }
+                    rows.push(TaskRow {
+                        ee,
+                        point: p_c,
+                        direction: dir,
+                        residual: e * rw,
+                        band: db * rw,
+                        angular: true,
+                    });
                 }
             }
         };
@@ -1926,15 +1925,14 @@ impl ActiveTolerance {
                 if excess.abs() >= self.rot_ik[k] {
                     converged = false;
                 }
-                if db == 0.0 || excess != 0.0 {
-                    rows.push(TaskRow {
-                        ee,
-                        point: p_c,
-                        direction: r_t.col(k),
-                        residual: (if db == 0.0 { e } else { excess }) * rw,
-                        angular: true,
-                    });
-                }
+                rows.push(TaskRow {
+                    ee,
+                    point: p_c,
+                    direction: r_t.col(k),
+                    residual: e * rw,
+                    band: db * rw,
+                    angular: true,
+                });
             }
             RotMode::SingleAxis { only: k, i, j } => {
                 let (_, _, twist) = Self::swing_twist(r_t, r_c, k, i, j);
@@ -1944,15 +1942,14 @@ impl ActiveTolerance {
                 if excess.abs() >= self.rot_ik[k] {
                     converged = false;
                 }
-                if db == 0.0 || excess != 0.0 {
-                    rows.push(TaskRow {
-                        ee,
-                        point: p_c,
-                        direction: r_t.col(k),
-                        residual: (if db == 0.0 { e } else { excess }) * rw,
-                        angular: true,
-                    });
-                }
+                rows.push(TaskRow {
+                    ee,
+                    point: p_c,
+                    direction: r_t.col(k),
+                    residual: e * rw,
+                    band: db * rw,
+                    angular: true,
+                });
             }
             RotMode::Full => {
                 let (eo, _) = cpu::rot_log(r_c.transpose() * r_t);
@@ -1963,15 +1960,14 @@ impl ActiveTolerance {
                     if excess.abs() >= self.rot_ik[a] {
                         converged = false;
                     }
-                    if db == 0.0 || excess != 0.0 {
-                        rows.push(TaskRow {
-                            ee,
-                            point: p_c,
-                            direction: r_t.col(a),
-                            residual: (if db == 0.0 { e } else { excess }) * rw,
-                            angular: true,
-                        });
-                    }
+                    rows.push(TaskRow {
+                        ee,
+                        point: p_c,
+                        direction: r_t.col(a),
+                        residual: e * rw,
+                        band: db * rw,
+                        angular: true,
+                    });
                 }
             }
         }

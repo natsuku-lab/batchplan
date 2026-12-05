@@ -1304,6 +1304,50 @@ fn partial_dof_pose_tolerance_completes_descent_at_wrist_limit() {
     assert!((p_wp.y - (hand0.position.y + 0.04)).abs() <= 0.0025);
     assert!((p_wp.z - (hand0.position.z - 0.04)).abs() <= 0.0025);
 
+    // Bands that differ by axis, along the world's axes and along the target's, on moves along a
+    // world axis that lie off each of the target's: a descent and a sweep. A step's solve once
+    // took only the axes past their bands, so its motion pushed the others out and the next took
+    // those by turns, zigzagging until its iterations ran out: the descent stopped with the
+    // target's axes, the sweep with the world's.
+    let bands = PoseTolerance::new(Vec3::new(0.002, 0.002, 0.001), Vec3::new(0.04, 0.04, 0.03));
+    let moves = [
+        (
+            [-0.245, -0.257, -0.202, -2.827, -0.799, 3.248, -1.745],
+            Vec3::new(0.0, 0.0, -0.12),
+        ),
+        (
+            [-1.936, -0.541, 1.799, -2.509, 1.005, 3.105, -2.484],
+            Vec3::new(0.0, 0.12, 0.0),
+        ),
+    ];
+    let mut banded = vec![];
+    for (from, by) in moves {
+        let hand = robot.ee_pose(&from, 0);
+        let along = hand.rotation.inverse() * by.normalize();
+        assert!(
+            along.abs().max_element() < 0.9,
+            "the move lies over 25 degrees off each of the target's axes: {along}"
+        );
+        let to = Pose::new(hand.position + by, hand.rotation);
+        for world_position in [true, false] {
+            banded.push(ToolPath {
+                tolerance: Some(PoseTolerance {
+                    world_position,
+                    ..bands
+                }),
+                ..ToolPath::new(0, from.to_vec(), 0, vec![to])
+            });
+        }
+    }
+    let res_banded = batchplan::follow(&device, &worlds, &banded, &o).unwrap();
+    let stopped: Vec<_> = res_banded
+        .stopped
+        .iter()
+        .enumerate()
+        .filter(|(_, stop)| stop.is_some())
+        .collect();
+    assert!(stopped.is_empty(), "banded paths stopped: {stopped:?}");
+
     // Non-unit / zero quaternions in waypoints and `for_held_offset` return Error::Input, never panic.
     let bad_zero = Pose::new(hand0.position, Quat::from_xyzw(0.0, 0.0, 0.0, 0.0));
     let bad_len = Pose::new(hand0.position, Quat::from_xyzw(0.0, 0.0, 0.0, 2.0));
