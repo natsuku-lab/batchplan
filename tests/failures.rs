@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionWeights, Contact, Device, Goal, HandConstraint, IkFailure, IkOptions, IkProblem,
-    Obstacle, PlanFailure, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, RrtOptions,
-    StartMotion, World,
+    CollisionModel, CollisionWeights, Contact, Device, Goal, HandConstraint, IkFailure, IkOptions,
+    IkProblem, Obstacle, PlanFailure, PlanOptions, PlanProblem, Pose, Robot, RobotOptions,
+    RrtOptions, StartMotion, World,
 };
 use glam::{Quat, Vec3};
 
@@ -221,6 +221,96 @@ fn ik_tells_a_pose_out_of_reach_from_one_reached_only_in_collision() {
         assert!(
             (0..problems.len()).all(|p| result.best(p).is_some() == failures[p].is_none()),
             "{name}: a failure for every unsolved problem, and none for the rest"
+        );
+    }
+}
+
+/// The collision gradient pushes a slide off its target throughout its travel. At the target
+/// its sphere is still 5 mm clear of the obstacle, so the solve without the push finds a free end.
+#[test]
+fn a_free_solution_found_without_the_push_can_end_a_plan() {
+    let robot = Robot::from_urdf(
+        r#"<robot name="slide"><link name="base"/><link name="tip"/>
+          <joint name="slide" type="prismatic"><parent link="base"/><child link="tip"/>
+            <axis xyz="1 0 0"/><limit lower="-0.02" upper="0" velocity="1" effort="1"/></joint>
+        </robot>"#,
+        &RobotOptions {
+            collision_model: Some(CollisionModel {
+                spheres: [("tip".into(), vec![[0.0, 0.0, 0.0, 0.01]])].into(),
+                ..Default::default()
+            }),
+            ..RobotOptions::default()
+        },
+    )
+    .unwrap();
+    let target = robot.ee_pose(&[0.0], 0);
+    let start = vec![-0.02];
+    let to = PlanProblem::new(0, start.clone(), target);
+    let kept = PlanProblem {
+        constraints: vec![HandConstraint {
+            position: Vec3::new(0.001, f32::INFINITY, f32::INFINITY),
+            ..HandConstraint::new(0, robot.ee_pose(&start, 0))
+        }],
+        ..to.clone()
+    };
+    let goals = [to, kept];
+    let problem = IkProblem {
+        seed: Some(start),
+        ..IkProblem::new(0, target)
+    };
+    let o = IkOptions {
+        seeds: 1,
+        damping: 0.5,
+        collision: CollisionWeights {
+            margin: 0.1,
+            ..IkOptions::default().collision
+        },
+        ..IkOptions::default()
+    };
+    let options = PlanOptions {
+        goal_ik: o,
+        ..PlanOptions::default()
+    };
+    for d in common::devices(&robot) {
+        let ball = Obstacle::sphere(target.position + 0.025 * Vec3::X, 0.01);
+        let worlds = d.upload(&[World::new(vec![ball])]).unwrap();
+        let problems = std::slice::from_ref(&problem);
+        let pushed = batchplan::solve_ik(&d, &worlds, problems, &o).unwrap();
+        let free = IkOptions {
+            collision_step: 0.0,
+            ..o
+        };
+        let unpushed = batchplan::solve_ik(&d, &worlds, problems, &free).unwrap();
+        assert!(
+            pushed.best(0).is_none() && pushed.position_error[0] > 0.015,
+            "the pushed seed stops at least 15 mm short"
+        );
+        assert!(
+            unpushed.success[0]
+                && unpushed.position_error[0] < 0.0001
+                && unpushed.world_clearance[0] > 0.004,
+            "the same seed reaches within 0.1 mm with more than 4 mm clearance"
+        );
+        let planned = batchplan::plan(&d, &worlds, &goals, &options).unwrap();
+        let end = planned
+            .best(0)
+            .unwrap_or_else(|| panic!("free goal: {:?}", planned.failures[0]));
+        assert!(
+            end.last().unwrap().abs() < o.position_tolerance,
+            "the path ends within tolerance of the target"
+        );
+        assert!(
+            matches!(&planned.failures[1], Some(PlanFailure::GoalUnreachable { hands })
+                if hands.len() == 1 && hands[0].converged),
+            "the free end breaches the constraint: {:?}",
+            planned.failures[1]
+        );
+        let why = batchplan::ik::failures(&d, &worlds, &pushed, &o).unwrap();
+        assert!(
+            matches!(&why[0], Some(IkFailure::Unreachable { hands })
+                if hands.len() == 1 && !hands[0].converged && hands[0].position_error > 0.015),
+            "the IK result reports where the pushed seed stopped: {:?}",
+            why[0]
         );
     }
 }

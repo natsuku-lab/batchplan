@@ -355,10 +355,12 @@ impl HandResidual {
 /// Why a problem of an `IkResult` has no solution.
 #[pyclass(module = "batchplan", frozen)]
 pub(crate) enum IkFailure {
-    /// No seed reaches the targets within the tolerances, even without the push away from
-    /// obstacles: they lie beyond the arm's reach or its joint limits, or need more seeds or
-    /// iterations than were given. `hands` gives each targeted hand, in hand order, at the seed of
-    /// the solve without the push nearest the targets (the least largest position error over the
+    /// No seed in the result reaches the targets within the tolerances. A target may be beyond
+    /// the arm's reach or a joint limit, or need more seeds or iterations. With obstacles inside
+    /// the collision margin, a smaller `collision_step` can let a seed reach a free pose.
+    /// If solving without the collision push finds a free solution, the original seeds give the
+    /// errors. If that solve still misses, its seeds give them. `hands` gives each targeted hand,
+    /// in hand order, at the seed nearest the targets (the least largest position error over the
     /// hands plus `rotation_weight` times largest rotation error), but a hand not `converged`
     /// there, other than the one of those that misses most, at the seed nearest its own target of
     /// those where it is `converged`, where any is. So at least one hand is not `converged`, and
@@ -412,11 +414,12 @@ pub(crate) fn solve_ik(
 }
 
 /// Why each problem of `result`, solved with `options`, has no solution: `None` where it has
-/// one. Problems no seed reached are solved once more without the push away from obstacles: a
-/// pose reached then collides, one still not reached is out of reach. That solve costs what theirs
-/// did, so it runs only when asked for, here. A problem past a hand's reach bound, whose seeds
-/// took no steps in `solve_ik`, is out of reach, and is solved there without the bound (and
-/// without the push, as the others), whatever `collision_step`, for how near each hand comes.
+/// one. Problems no seed reached are solved once more without the push away from obstacles.
+/// A retry that reaches only in collision supplies the contacts. If it finds a free solution,
+/// `Unreachable` describes where the original seeds stopped. That solve costs what theirs did, so
+/// it runs only when asked for, here. A problem past a hand's reach bound takes no steps in
+/// `solve_ik` and is solved here without the bound or the push, whatever `collision_step`, to
+/// measure how near each hand comes.
 #[pyfunction]
 #[pyo3(name = "ik_failures", signature = (device, worlds, result, options = None))]
 pub(crate) fn failures<'py>(

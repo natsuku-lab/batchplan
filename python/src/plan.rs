@@ -315,8 +315,8 @@ pub(crate) enum PlanFailure {
     /// No configuration IK finds reaches the goal's poses within its tolerances, keeping the
     /// problem's held joints and constraints: they lie beyond the arm's reach or its joint limits,
     /// or need more seeds or iterations than `PlanOptions.goal_ik` gives. `hands` gives each hand
-    /// the goal's IK targets as `IkFailure.Unreachable` does, from the last round's solve again
-    /// without the push where `goal_ik` pushes: the hands not `converged` miss, the one with the
+    /// the goal's IK targets as `IkFailure.Unreachable` does, from the last round or its retry
+    /// without the collision push. The hands not `converged` miss, the one with the
     /// largest error at the seed nearest all the poses and any other at every seed. Where every
     /// hand has converged, IK reached the poses, but none of its solutions keeps the problem's
     /// constraints.

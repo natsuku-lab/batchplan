@@ -22,7 +22,7 @@ use crate::device::{self, CollisionWeights, Contact, Device, Worlds};
 use crate::edges::{self, Deferred, EdgeQuery, Keep, Optimize, Search};
 use crate::error::{Result, ensure_input};
 use crate::held::{self, Held};
-use crate::ik::{self, HandResidual, IkFailure, IkOptions, IkProblem};
+use crate::ik::{self, HandResidual, IkFailure, IkOptions, IkProblem, IkResult, Seeds, Verdict};
 use crate::rng::Rng;
 use crate::robot::{Fk, Robot};
 use crate::rrt::{self, Ahead, Connect, End, RrtOptions, RrtProblem, Sampling};
@@ -446,17 +446,14 @@ pub enum PlanFailure {
     /// problem's held joints and constraints: they lie beyond the arm's reach or its joint limits,
     /// or need more seeds or iterations than [`PlanOptions::goal_ik`] gives.
     GoalUnreachable {
-        /// Each hand the goal's IK targets, as [`IkFailure::Unreachable`] gives them for the goal
-        /// IK's last round ([`ik::failures`]): with the push away from
-        /// obstacles on (`goal_ik`'s `collision_step`, as by default), from the seeds of that
-        /// round's solve again without the push, drawn after the start over the whole joint
-        /// range, not around the start as the rounds draw them; with it off, from that round's
-        /// own, which where the round took no steps (a pose past a hand's reach bound,
-        /// [`ik::solve_ik`]) take the steps it would have. The hands not `converged` miss: the one
-        /// with the largest error of those that miss at the seed nearest all the poses, any other
-        /// at every seed; where no seed reached the poses, at least one is not `converged`. Where
-        /// every hand has converged, IK reached the poses (that round's seed nearest them of those
-        /// that reached them), but none of its solutions keeps the problem's constraints.
+        /// Each targeted hand as [`IkFailure::Unreachable`] measures it, from the last goal IK
+        /// round or its retry. With the collision push on, the retry draws seeds after the start
+        /// over the whole joint range. With it off, a round that took no steps because of a
+        /// hand's reach bound retries its own seeds.
+        ///
+        /// When IK misses the poses, the hands show where the final solve fell short. When the
+        /// round or its retry finds free solutions but all break the constraints, the hands are
+        /// measured at the reaching seed nearest the poses in that solve and all read `converged`.
         hands: Vec<HandResidual>,
     },
     /// The search drew every sample it may ([`RrtOptions::max_iterations`]) without joining the
@@ -717,20 +714,8 @@ fn resolve(
         let solved = ik::solve_ik_near(device, worlds, &ik_problems, &ik_options)?;
         let mut still = vec![];
         for (k, &pi) in open.iter().enumerate() {
-            let p = &problems[pi];
-            // Each solution's distance once: seeds drawn near the start arrive by the thousands.
-            let nearest = (k * seeds..(k + 1) * seeds)
-                .filter(|&i| solved.success[i])
-                .map(|i| solved.solution(i))
-                .filter(|q| constraint::breach(robot, &p.constraints, q).is_none())
-                .map(|q| (robot.nearest_turn_distance(&p.start, q), q))
-                .min_by(|a, b| a.0.total_cmp(&b.0));
-            match nearest {
-                Some((_, q)) => {
-                    out.problems[pi].goal = Goal::Joints(q.to_vec());
-                    out.problems[pi].tool_offsets.clear();
-                }
-                None => still.push((k, pi)),
+            if !accept_goal(robot, &mut out.problems[pi], &solved, k) {
+                still.push((k, pi));
             }
         }
         if still.is_empty() {
@@ -743,16 +728,29 @@ fn resolve(
             break;
         }
         if seeds >= o.goal_ik.seeds * GOAL_SEED_LIMIT {
-            let mut failed = ik::failures_near(device, worlds, &solved, &ik_options)?;
+            let mut diagnosis =
+                ik::diagnose(device, worlds, &solved, &ik_options, Seeds::AroundTheSeed)?;
             for (k, pi) in still {
-                out.failures[pi] = Some(match failed[k].take() {
-                    Some(IkFailure::Collides { contacts }) => {
+                out.failures[pi] = Some(match diagnosis.verdicts[k].take() {
+                    Some(Verdict::Failed(IkFailure::Collides { contacts })) => {
                         PlanFailure::GoalCollides { contacts }
                     }
-                    Some(IkFailure::Unreachable { hands }) => {
+                    Some(Verdict::Failed(IkFailure::Unreachable { hands })) => {
                         PlanFailure::GoalUnreachable { hands }
                     }
-                    // Solved, but no solution keeps the constraints.
+                    Some(Verdict::FreeRetry(at)) => {
+                        let retry = diagnosis
+                            .retry
+                            .as_ref()
+                            .expect("`FreeRetry` is set only where `diagnose` ran the retry");
+                        if accept_goal(robot, &mut out.problems[pi], retry, at) {
+                            continue;
+                        }
+                        PlanFailure::GoalUnreachable {
+                            hands: ik::nearest_hands(robot, retry, at, &ik_options),
+                        }
+                    }
+                    // Solved in the original round, but no solution keeps the constraints.
                     None => PlanFailure::GoalUnreachable {
                         hands: ik::nearest_hands(robot, &solved, k, &ik_options),
                     },
@@ -764,6 +762,21 @@ fn resolve(
         seeds *= GOAL_SEED_GROWTH;
     }
     Ok(out)
+}
+
+/// Resolves the goal to the nearest free solution that keeps the problem's constraints.
+fn accept_goal(robot: &Robot, p: &mut PlanProblem, solved: &IkResult, k: usize) -> bool {
+    // Each solution's distance once: seeds drawn near the start arrive by the thousands.
+    let nearest = (k * solved.seeds..(k + 1) * solved.seeds)
+        .filter(|&i| solved.success[i])
+        .map(|i| solved.solution(i))
+        .filter(|q| constraint::breach(robot, &p.constraints, q).is_none())
+        .map(|q| (robot.nearest_turn_distance(&p.start, q), q))
+        .min_by(|a, b| a.0.total_cmp(&b.0));
+    let Some((_, q)) = nearest else { return false };
+    p.goal = Goal::Joints(q.to_vec());
+    p.tool_offsets.clear();
+    true
 }
 
 /// Whether `problems` and `o` can be planned for `robot` in `worlds`.
