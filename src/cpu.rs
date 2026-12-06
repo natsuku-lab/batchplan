@@ -1455,7 +1455,7 @@ impl Reach {
             robot.fk_into(q, &mut self.fk);
             let (e, position, rotation) =
                 pose_error(&self.fk, robot.ee_links[hand], target, o.rotation_weight);
-            if position < o.position_tolerance && rotation < o.rotation_tolerance {
+            if o.within(position, rotation) {
                 return true;
             }
             if step == o.iterations {

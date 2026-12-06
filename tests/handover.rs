@@ -660,6 +660,10 @@ fn a_box_picked_from_above_is_passed_side_on_where_no_hand_reaches_under_it() {
         tilts: vec![FRAC_PI_4],
     };
     let leaning = batchplan::handover_poses(&robot, &start, &held, 1, &part_way);
+    assert!(
+        leaning.len() > kept,
+        "no meetings tilted an eighth of a turn after them"
+    );
     for meeting in &leaning[kept..] {
         let gives = points(meeting.mul_pose(held.grasp));
         assert!(

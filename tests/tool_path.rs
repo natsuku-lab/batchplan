@@ -1508,9 +1508,35 @@ fn a_stop_lists_each_hand_that_shares_no_joint_by_its_own_solve() {
     ];
     let o = ToolPathOptions::default();
     let n = robot.dof();
+    // From the leaning start, the right's first step is past a solve clamped to the joints'
+    // ranges, as IK steps with the path's iterations and tolerances, nothing pushed or screened:
+    // it takes the step solved again within them.
+    let first_step = IkProblem {
+        targets: vec![
+            None,
+            Some(moved(&leaning, 1, o.step * BACK_AND_DOWN.normalize())),
+        ],
+        seed: Some(leaning.clone()),
+        ..IkProblem::new(0, Pose::IDENTITY)
+    };
+    let clamped = IkOptions {
+        iterations: o.iterations,
+        screening: 0,
+        collision_step: 0.0,
+        position_tolerance: o.precision / 10.0,
+        rotation_tolerance: o.rotation_precision / 10.0,
+        ..IkOptions::default()
+    };
     for device in common::devices(&robot) {
         let name = device.name();
         let worlds = device.upload(&[World::default()]).unwrap();
+        let first = std::slice::from_ref(&first_step);
+        let solved = batchplan::solve_ik(&device, &worlds, first, &clamped).unwrap();
+        let (position, rotation) = (solved.position_error[0], solved.rotation_error[0]);
+        assert!(
+            position >= clamped.position_tolerance || rotation >= clamped.rotation_tolerance,
+            "{name}: the right's first step is {position} m and {rotation} rad off without the retry"
+        );
         for (start, hold, left_to, right_to) in &pairs {
             let both = ToolPath {
                 hold: hold.clone(),

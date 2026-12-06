@@ -433,6 +433,28 @@ fn a_hand_within_its_tolerances_at_a_seed_reads_converged() {
                 "{name}: IK reaches the pose, and the constraint is what fails: {failure:?}"
             );
         }
+        // Of the same seeds, the one nearest the right's pose by the weighted sum alone is past
+        // the rotation tolerance in some plans: what a rotation tolerance past the turn's range,
+        // where the slide alone decides, reports there.
+        let loose = PlanOptions {
+            goal_ik: IkOptions {
+                rotation_tolerance: 1.0,
+                ..o
+            },
+            ..plan_options
+        };
+        let loosely = batchplan::plan(&d, &worlds, &plans, &loose).unwrap();
+        let passed_over = (loosely.failures.iter())
+            .filter(|failure| {
+                matches!(failure, Some(PlanFailure::GoalUnreachable { hands })
+                    if hands[0].rotation_error >= o.rotation_tolerance)
+            })
+            .count();
+        assert!(
+            passed_over > 4,
+            "{name}: {passed_over} plans whose seed nearest by the weighted sum misses the right's \
+             pose"
+        );
     }
 }
 

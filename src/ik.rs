@@ -66,6 +66,12 @@ pub(crate) const SCREENED_SEEDS: usize = 1 << 15;
 const FAR: f32 = 1e30;
 
 impl IkOptions {
+    /// Whether a configuration `position` meters and `rotation` radians from its target is within
+    /// both tolerances: IK's test of having reached it.
+    pub(crate) fn within(&self, position: f32, rotation: f32) -> bool {
+        position < self.position_tolerance && rotation < self.rotation_tolerance
+    }
+
     /// Whether only `kept` of a problem's seeds go on past the `screening`.
     pub(crate) fn screens(&self) -> bool {
         self.screening > 0
@@ -86,8 +92,7 @@ impl IkOptions {
     /// have arrived last (most would stay at rest); within each, the nearest first.
     pub(crate) fn standing(&self, seed: &[f32; 4]) -> (u8, f32) {
         let clear = device::collision_free([seed[2], seed[3]]);
-        let arrived =
-            clear && seed[0] < self.position_tolerance && seed[1] < self.rotation_tolerance;
+        let arrived = clear && self.within(seed[0], seed[1]);
         let error = seed[0] + self.rotation_weight * seed[1];
         let class = if arrived { 2 } else { u8::from(!clear) };
         (class, if error < FAR { error } else { FAR })
@@ -364,8 +369,7 @@ impl HandResidual {
             target,
             position_error,
             rotation_error,
-            converged: position_error < o.position_tolerance
-                && rotation_error < o.rotation_tolerance,
+            converged: o.within(position_error, rotation_error),
         }
     }
 }
@@ -505,8 +509,7 @@ pub(crate) fn nearest_hands(
     let seeds = problem * result.seeds..(problem + 1) * result.seeds;
     let seed_rank = |k: usize| {
         let (position, rotation) = (result.position_error[k], result.rotation_error[k]);
-        let within = position < o.position_tolerance && rotation < o.rotation_tolerance;
-        rank(within, position, rotation)
+        rank(o.within(position, rotation), position, rotation)
     };
     let nearest = (seeds.clone())
         .min_by(|&a, &b| nearer(seed_rank(a), seed_rank(b)))
@@ -557,10 +560,7 @@ pub(crate) fn nearest_hands(
 fn reaching(result: &IkResult, problem: usize, o: &IkOptions) -> Option<usize> {
     let clearance = |k: usize| result.world_clearance[k].min(result.self_clearance[k]);
     (problem * result.seeds..(problem + 1) * result.seeds)
-        .filter(|&k| {
-            result.position_error[k] < o.position_tolerance
-                && result.rotation_error[k] < o.rotation_tolerance
-        })
+        .filter(|&k| o.within(result.position_error[k], result.rotation_error[k]))
         .max_by(|&a, &b| clearance(a).total_cmp(&clearance(b)))
 }
 
@@ -837,11 +837,8 @@ fn solved(
     };
     let solved = device.ik(worlds, &item_world, &targets, &held, &mut q, stepped)?;
     let column = |c: usize| solved.iter().map(|seed| seed[c]).collect();
-    let arrived = |seed: &[f32; 4]| {
-        seed[0] < o.position_tolerance
-            && seed[1] < o.rotation_tolerance
-            && device::collision_free([seed[2], seed[3]])
-    };
+    let arrived =
+        |seed: &[f32; 4]| o.within(seed[0], seed[1]) && device::collision_free([seed[2], seed[3]]);
     Ok(IkResult {
         problems: problems.to_vec(),
         dof: n,
