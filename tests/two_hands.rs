@@ -2014,9 +2014,10 @@ fn a_device_holds_one_hands_object_and_a_problem_the_others() {
 }
 
 /// The left hand picks the bar up off the block on a device whose right hand holds another bar by
-/// its end, reaching across the way the left takes with nothing held: the pick plans past it,
-/// every motion clear of it, sampled at 1 kHz: the way there and the lift where the pick plans
-/// them, the move in beside the block alone, where the fingers close on the bar.
+/// its end, reaching across the way the left takes with nothing held, 2 cm or more from where it
+/// moves in: the pick plans past it, every motion clear of it, sampled at 1 kHz: the way there
+/// and the lift where the pick plans them, the move in beside the block alone, where the fingers
+/// close on the bar.
 #[test]
 fn a_hand_picks_up_past_what_the_other_holds() {
     let robot = common::two_pandas().unwrap();
@@ -2044,16 +2045,19 @@ fn a_hand_picks_up_past_what_the_other_holds() {
             .unwrap();
         let block = device.upload(&[common::tray_scene()]).unwrap();
         let free = batchplan::pick(&device, &worlds, std::slice::from_ref(&pick), &o).unwrap();
-        let free = &free.outcomes[0].as_ref().unwrap()[0];
-        let transit = &free
+        let free = free.outcomes[0].as_ref().unwrap();
+        let transit = &free[0]
             .transit
             .as_ref()
             .expect("the pick plans its transit")
             .control_points;
         let points = transit.len() / n;
-        let middle = robot.ee_pose(&transit[points / 2 * n..][..n], 0).position;
-        // The other bar's free end, 3 cm past where the left hand passes halfway along that way.
-        let crossing = common::tray(middle - 0.13 * Vec3::Y, 0.0);
+        let over = robot
+            .ee_pose(&transit[points * 2 / 5 * n..][..n], 0)
+            .position;
+        // The other bar 5 cm under where the left hand passes two fifths along that way, its free
+        // end there.
+        let crossing = common::tray(over - Vec3::new(0.0, 0.16, 0.05), 0.0);
         let problem = IkProblem {
             seed: Some(robot.default_q().to_vec()),
             ..IkProblem {
@@ -2071,10 +2075,12 @@ fn a_hand_picks_up_past_what_the_other_holds() {
             .expect("in reach")
             .to_vec();
         let right = robot.hand_joints(1);
-        let way: Vec<f32> = transit
-            .chunks(n)
-            .flat_map(|q| (0..n).map(|j| if right.contains(&j) { start[j] } else { q[j] }))
-            .collect();
+        let right_holding = |q: &[f32]| -> Vec<f32> {
+            q.chunks(n)
+                .flat_map(|q| (0..n).map(|j| if right.contains(&j) { start[j] } else { q[j] }))
+                .collect()
+        };
+        let way = right_holding(transit);
         let met = checker
             .contacts(&worlds, &vec![0; points], &way, 0.0)
             .unwrap();
@@ -2083,6 +2089,21 @@ fn a_hand_picks_up_past_what_the_other_holds() {
                 Contact::SelfCollision { links, .. } if links.contains(&other.link_name()))),
             "{name}: the way the left takes with nothing held meets the other bar"
         );
+        // A move in that passed the right arm or the other bar by a hair would get through or not
+        // by how the platform rounds.
+        for plan in free {
+            let moving_in = right_holding(&plan.approach.sample(1000.0).unwrap().positions);
+            let near = checker.contacts(&block, &vec![0; moving_in.len() / n], &moving_in, 0.02);
+            let across =
+                |links: &[String; 2]| links.iter().filter(|l| l.starts_with("left_")).count() == 1;
+            assert!(
+                near.unwrap().iter().flatten().all(|c| !matches!(c,
+                    Contact::SelfCollision { links, .. } if across(links))),
+                "{name}: candidate {}: the move in with nothing held comes within 2 cm of the \
+                 right arm or the other bar",
+                plan.candidate
+            );
+        }
         let holder = device.holding(std::slice::from_ref(&other)).unwrap();
         let past = Pick {
             start: start.clone(),
