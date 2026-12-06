@@ -1246,69 +1246,75 @@ fn ik_reports_the_clearances_evaluate_finds() {
 
 #[test]
 fn evaluation_does_not_depend_on_the_batch() {
-    // Small batches split each configuration's collision work across several GPU invocations,
-    // large ones give it one; the results must agree.
-    let robot = common::panda().unwrap();
-    let n = robot.dof();
-    let mut rng = Rng::new(13);
-    let q: Vec<f32> = (0..40_000 * n)
-        .map(|i| rng.range(robot.lower()[i % n], robot.upper()[i % n]))
-        .collect();
+    // Small batches split each configuration's collision work across several GPU invocations
+    // (up to 4,096 configurations), large ones give it one; the results must agree: the
+    // clearances to the bit, each the least of the same distances, and the cost and gradient,
+    // whose parts the invocations add in another order, within 1e-4. On the Panda and on two
+    // Pandas, past 64 link pairs, whose frames a GPU stores; weighted and with no weights.
     let scene = [common::tabletop(&mut Rng::new(4))];
-    let w = CollisionWeights {
+    let weighted = CollisionWeights {
         world: 1.0,
         self_collision: 1.0,
         margin: 0.05,
         self_margin: 0.02,
     };
-    let few = 64;
-    for d in common::devices(&robot) {
-        let worlds = d.upload(&scene).unwrap();
-        let alone = d
-            .evaluate(&worlds, &vec![0; few], &q[..few * n], &w)
-            .unwrap();
-        let batched = d.evaluate(&worlds, &vec![0; q.len() / n], &q, &w).unwrap();
-        assert!(
-            alone.cost.iter().filter(|&&c| c > 0.0).count() > 10,
-            "too few configurations carry cost"
-        );
-        let close = |a: &[f32], b: &[f32]| {
-            a.iter()
-                .zip(b)
-                .all(|(x, y)| (x - y).abs() <= 1e-4 * x.abs().max(1.0))
-        };
-        assert!(
-            close(&alone.world_clearance, &batched.world_clearance[..few]),
-            "{}: world clearance",
-            d.name()
-        );
-        assert!(
-            close(&alone.self_clearance, &batched.self_clearance[..few]),
-            "{}: self clearance",
-            d.name()
-        );
-        assert!(
-            close(&alone.cost, &batched.cost[..few]),
-            "{}: cost",
-            d.name()
-        );
-        assert!(
-            close(&alone.gradient, &batched.gradient[..few * n]),
-            "{}: gradient",
-            d.name()
-        );
-        // The CPU checks a batch this small on the calling thread, a larger one on its pool: the
-        // same code, so the same bits.
-        if d.name().starts_with("cpu") {
-            for k in 1..=130 {
-                let small = d.evaluate(&worlds, &vec![0; k], &q[..k * n], &w).unwrap();
+    let few = 4096;
+    for robot in [common::panda().unwrap(), common::two_pandas().unwrap()] {
+        let n = robot.dof();
+        let mut rng = Rng::new(13);
+        let q: Vec<f32> = (0..40_000 * n)
+            .map(|i| rng.range(robot.lower()[i % n], robot.upper()[i % n]))
+            .collect();
+        for d in common::devices(&robot) {
+            let worlds = d.upload(&scene).unwrap();
+            for w in [weighted, CollisionWeights::NONE] {
+                let call = format!("{}, {}, {w:?}", robot.name(), d.name());
+                let alone = d
+                    .evaluate(&worlds, &vec![0; few], &q[..few * n], &w)
+                    .unwrap();
+                let batched = d.evaluate(&worlds, &vec![0; q.len() / n], &q, &w).unwrap();
+                // A pair of links whose bounds are farther apart than the gate reports that gap:
+                // a self-clearance below it is a pair of spheres'.
+                let gate = w.self_margin;
+                let spheres = alone.self_clearance.iter().filter(|&&s| s < gate).count();
+                assert!(spheres > 200, "{call}: only {spheres} pairs of spheres");
                 assert!(
-                    small.world_clearance == batched.world_clearance[..k]
-                        && small.self_clearance == batched.self_clearance[..k]
-                        && small.cost == batched.cost[..k]
-                        && small.gradient == batched.gradient[..k * n],
-                    "{k} configurations differ from the same in a large batch"
+                    w.world == 0.0 || alone.cost.iter().filter(|&&c| c > 0.0).count() > 10,
+                    "{call}: too few configurations carry cost"
                 );
+                let clearances = [
+                    (&alone.world_clearance, &batched.world_clearance, "world"),
+                    (&alone.self_clearance, &batched.self_clearance, "self"),
+                ];
+                for (a, b, kind) in clearances {
+                    let pairs = a.iter().zip(&b[..few]);
+                    let differ = pairs.filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                    assert_eq!(differ, 0, "{call}: {kind} clearances of {few} differ");
+                }
+                let close = |a: &[f32], b: &[f32]| {
+                    a.iter()
+                        .zip(b)
+                        .all(|(x, y)| (x - y).abs() <= 1e-4 * x.abs().max(1.0))
+                };
+                assert!(close(&alone.cost, &batched.cost[..few]), "{call}: cost");
+                assert!(
+                    close(&alone.gradient, &batched.gradient[..few * n]),
+                    "{call}: gradient"
+                );
+                // The CPU checks a batch this small on the calling thread, a larger one on its
+                // pool: the same code, so the same bits.
+                if d.name().starts_with("cpu") {
+                    for k in 1..=130 {
+                        let small = d.evaluate(&worlds, &vec![0; k], &q[..k * n], &w).unwrap();
+                        assert!(
+                            small.world_clearance == batched.world_clearance[..k]
+                                && small.self_clearance == batched.self_clearance[..k]
+                                && small.cost == batched.cost[..k]
+                                && small.gradient == batched.gradient[..k * n],
+                            "{call}: {k} configurations differ from the same in a large batch"
+                        );
+                    }
+                }
             }
         }
     }
@@ -1921,10 +1927,10 @@ fn ik_does_not_depend_on_the_batch() {
             }
         }
     }
-    // So too for a robot whose frames are stored (two Pandas, past 64 link pairs), whose
-    // self-clearances a GPU rounds by its lane count: a problem past reach beside 65 in reach
-    // (8,320 seeds, one lane) comes back as among 65 of its own kind (4,160, one lane), and beside
-    // 2 (256 seeds, shared lanes) as among 2 (128, shared lanes).
+    // So too for a robot whose frames are stored (two Pandas, past 64 link pairs), whichever lanes
+    // a GPU measures the clearances at: a problem past reach beside 65 in reach (8,320 seeds, one
+    // lane) and beside 2 (256 seeds, shared lanes) comes back as among 65 of its own kind (4,160,
+    // one lane), and as with no iterations among 64 (4,096 seeds, shared lanes).
     let two = common::two_pandas().unwrap();
     let bound = two
         .hand_reach(0)
@@ -1946,12 +1952,17 @@ fn ik_does_not_depend_on_the_batch() {
     for d in common::devices(&two) {
         let worlds = d.upload(&scene).unwrap();
         let only_past = batchplan::solve_ik(&d, &worlds, &far, &o).unwrap();
-        let two_past = batchplan::solve_ik(&d, &worlds, &far[..2], &o).unwrap();
+        let unmoved_past = batchplan::solve_ik(&d, &worlds, &far[..64], &unmoved).unwrap();
         let few = batchplan::solve_ik(&d, &worlds, &beside[..4], &o).unwrap();
         let many = batchplan::solve_ik(&d, &worlds, &beside, &o).unwrap();
+        // With no weights, a self-clearance below zero is a pair of spheres'.
+        let spheres = unmoved_past.self_clearance.iter().filter(|&&s| s < 0.0);
+        assert!(spheres.count() > 100, "{}", d.name());
+        let differ = (0..64).filter(|&j| !same_bits(&only_past, j, &unmoved_past, j));
+        assert_eq!(differ.count(), 0, "{}: problems of 64 differ", d.name());
         for j in 0..far.len() {
             if j < 2 {
-                assert!(same_bits(&two_past, j, &few, 2 * j + 1), "{}", d.name());
+                assert!(same_bits(&only_past, j, &few, 2 * j + 1), "{}", d.name());
             }
             assert!(same_bits(&only_past, j, &many, 2 * j + 1), "{}", d.name());
         }
