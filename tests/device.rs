@@ -1744,8 +1744,8 @@ fn ik_does_not_depend_on_the_batch() {
             alike(&wide_past, i, &wide_mixed, 2 * i + 1);
         }
         // Without the push, which `failures` solves again without, a target out of reach is
-        // solved there all the same; both large (compacted) and small (overlaid) unpushed mixed
-        // batches match solving their reachable and frozen problems apart.
+        // solved there all the same; both large and small unpushed mixed batches match solving
+        // their reachable and frozen problems apart.
         let unpushed = IkOptions {
             collision_step: 0.0,
             ..o
@@ -1760,8 +1760,8 @@ fn ik_does_not_depend_on_the_batch() {
                 alike(&past, i, &unpushed_small, 2 * i + 1);
             }
         }
-        // A small unscreened mixed batch (no `ik_select` pass, overlaid path) also matches both
-        // its stepping and frozen problems.
+        // A small unscreened mixed batch (no `ik_select` pass, small shared-lane companion pass)
+        // also matches both its stepping and frozen problems.
         let odd = IkOptions {
             seeds: 7,
             screening: 0,
