@@ -2499,10 +2499,32 @@ impl<'a> FollowGeneral<'a> {
     /// as converged.
     fn unreachable(&mut self, point: usize, to: &MultiPoint) -> ToolPathStop {
         if let Some((first, within)) = self.unsolved.take() {
+            let from = (self.reached.len() - 1) * self.n;
             let rest = self.tracks.iter().zip(&to.poses).skip(first);
             for (track, target) in rest {
-                let (robot, ik) = (self.robot, &self.ik);
-                track.reach(robot, &mut self.reach, &mut self.next, ik, target, within);
+                let (robot, ik, next) = (self.robot, &self.ik, &mut self.next);
+                self.reach.clamped();
+                // As `walk` takes a step: a solve that a joint's limit clamped and left short runs
+                // again from where the step began, within the joints' ranges. No other track
+                // moves this one's joints.
+                if !track.reach(robot, &mut self.reach, next, ik, target, within)
+                    && !within
+                    && self.reach.clamped()
+                {
+                    let moved = track.free.iter().enumerate().filter(|&(_, &moves)| moves);
+                    for (j, _) in moved {
+                        next[j] = self.q[from + j];
+                    }
+                    self.reach.set_fk(robot, next);
+                    track.reach(
+                        robot,
+                        &mut self.reach,
+                        next,
+                        ik,
+                        target,
+                        /* within */ true,
+                    );
+                }
             }
         }
         let mut rows = Vec::new();

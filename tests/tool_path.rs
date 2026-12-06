@@ -668,24 +668,29 @@ fn motions_keep_the_joint_limits() {
     }
 }
 
+/// A Panda's start leaning back on the shoulder (joint 1), and the way back and down from it that
+/// takes the shoulder to its lower limit.
+const LEANING_BACK: [f32; 7] = [
+    -0.042_613_793,
+    -1.487_046_8,
+    0.234_709_05,
+    -2.547_146,
+    -0.911_143_36,
+    1.906_407_4,
+    0.970_041_8,
+];
+const BACK_AND_DOWN: Vec3 = Vec3::new(-0.9306, -0.2827, -0.2324);
+
 #[test]
 fn a_joint_at_its_limit_holds_there_while_the_others_carry_the_hand_on() {
     // 20 cm back and down from a start leaning back on the shoulder (joint 1): the line takes it
     // to its lower limit, past which the other joints keep the hand on the line.
     let robot = common::panda().unwrap();
     let n = robot.dof();
-    let start = vec![
-        -0.042_613_793,
-        -1.487_046_8,
-        0.234_709_05,
-        -2.547_146,
-        -0.911_143_36,
-        1.906_407_4,
-        0.970_041_8,
-    ];
+    let start = LEANING_BACK.to_vec();
     let hand = robot.ee_pose(&start, 0);
     let end = Pose::new(
-        hand.position + 0.2 * Vec3::new(-0.9306, -0.2827, -0.2324).normalize(),
+        hand.position + 0.2 * BACK_AND_DOWN.normalize(),
         hand.rotation,
     );
     let o = ToolPathOptions::default();
@@ -1460,71 +1465,130 @@ fn coupled_shared_torso_multi_hand_follow_tracks_both_hands() {
     );
 }
 
-/// Two arms that share no joint, each hand straight down: the left 30 cm, past where its joints
-/// let it go, the right 12 cm, which it goes alone. The two stop where the left alone does, and the
-/// stop lists the left short and the right converged: the right is solved for the step the left
-/// misses, not measured where it stood when the step began, more than the precision short.
+/// Two arms that share no joint. The left hand 30 cm straight down, past where its joints let it
+/// go, and the right 12 cm down, which it goes alone; and the left held still a step down, which
+/// it misses with no joint at a limit, and the right 20 cm back and down from a start whose
+/// shoulder is at its lower limit, which it goes alone only by the step solved again within the
+/// joints' ranges. Each pair stops where the left alone does, and the stop lists the left short
+/// and the right converged: the right is solved for the step the left misses, as a step is
+/// solved, not measured where it stood when the step began, more than the precision short.
 #[test]
 fn a_stop_lists_each_hand_that_shares_no_joint_by_its_own_solve() {
     let robot = common::two_pandas().unwrap();
+    let joint = |name: String| robot.joint_names().iter().position(|n| *n == name).unwrap();
+    let arm = |side: &str| -> Vec<usize> {
+        (1..=7)
+            .map(|k| joint(format!("{side}_panda_joint{k}")))
+            .collect()
+    };
     let start = robot.default_q().to_vec();
-    let down = |hand: usize, by: f32| {
-        let at = robot.ee_pose(&start, hand);
-        Pose::new(at.position - Vec3::Z * by, at.rotation)
+    let mut leaning = start.clone();
+    let right_arm = arm("right");
+    for (&j, value) in right_arm.iter().zip(LEANING_BACK) {
+        leaning[j] = value;
+    }
+    leaning[right_arm[1]] = robot.lower()[right_arm[1]];
+    let moved = |q: &[f32], hand: usize, by: Vec3| {
+        let at = robot.ee_pose(q, hand);
+        Pose::new(at.position + by, at.rotation)
     };
-    let both = ToolPath {
-        also: vec![HandPath::new(1, vec![down(1, 0.12)])],
-        ..ToolPath::new(0, start.clone(), 0, vec![down(0, 0.3)])
-    };
-    // Each hand alone, by the search the two take (a tool offset takes it there).
-    let alone = |hand: usize, by: f32| ToolPath {
-        tool_offset: Some(Pose::IDENTITY),
-        ..ToolPath::new(0, start.clone(), hand, vec![down(hand, by)])
-    };
+    let pairs = [
+        (
+            start.clone(),
+            vec![],
+            moved(&start, 0, -0.3 * Vec3::Z),
+            moved(&start, 1, -0.12 * Vec3::Z),
+        ),
+        (
+            leaning.clone(),
+            arm("left"),
+            moved(&leaning, 0, -0.05 * Vec3::Z),
+            moved(&leaning, 1, 0.2 * BACK_AND_DOWN.normalize()),
+        ),
+    ];
     let o = ToolPathOptions::default();
     let n = robot.dof();
+    // From the leaning start, the right's first step is past a solve clamped to the joints'
+    // ranges, as IK steps with the path's iterations and tolerances, nothing pushed or screened:
+    // it takes the step solved again within them.
+    let first_step = IkProblem {
+        targets: vec![
+            None,
+            Some(moved(&leaning, 1, o.step * BACK_AND_DOWN.normalize())),
+        ],
+        seed: Some(leaning.clone()),
+        ..IkProblem::new(0, Pose::IDENTITY)
+    };
+    let clamped = IkOptions {
+        iterations: o.iterations,
+        screening: 0,
+        collision_step: 0.0,
+        position_tolerance: o.precision / 10.0,
+        rotation_tolerance: o.rotation_precision / 10.0,
+        ..IkOptions::default()
+    };
     for device in common::devices(&robot) {
         let name = device.name();
         let worlds = device.upload(&[World::default()]).unwrap();
-        let paths = [both.clone(), alone(0, 0.3), alone(1, 0.12)];
-        let followed = batchplan::follow(&device, &worlds, &paths, &o).unwrap();
-        let fraction = &followed.fraction;
+        let first = std::slice::from_ref(&first_step);
+        let solved = batchplan::solve_ik(&device, &worlds, first, &clamped).unwrap();
+        let (position, rotation) = (solved.position_error[0], solved.rotation_error[0]);
         assert!(
-            fraction[1] < 1.0 && fraction[2] == 1.0,
-            "{name}: the left alone stops and the right alone goes all the way: {fraction:?}"
+            position >= clamped.position_tolerance || rotation >= clamped.rotation_tolerance,
+            "{name}: the right's first step is {position} m and {rotation} rad off without the retry"
         );
-        assert_eq!(
-            fraction[0], fraction[1],
-            "{name}: the two stop where the left alone does"
-        );
-        let Some(ToolPathStop::Unreachable { hands, .. }) = &followed.stopped[0] else {
-            panic!(
-                "{name}: the left runs out of reach: {:?}",
-                followed.stopped[0]
+        for (start, hold, left_to, right_to) in &pairs {
+            let both = ToolPath {
+                hold: hold.clone(),
+                also: vec![HandPath::new(1, vec![*right_to])],
+                ..ToolPath::new(0, start.clone(), 0, vec![*left_to])
+            };
+            // Each hand alone, by the search the two take (a tool offset takes it there).
+            let alone = |hand: usize, to: Pose| ToolPath {
+                hold: hold.clone(),
+                tool_offset: Some(Pose::IDENTITY),
+                ..ToolPath::new(0, start.clone(), hand, vec![to])
+            };
+            let paths = [both, alone(0, *left_to), alone(1, *right_to)];
+            let followed = batchplan::follow(&device, &worlds, &paths, &o).unwrap();
+            let fraction = &followed.fraction;
+            assert!(
+                fraction[1] < 1.0 && fraction[2] == 1.0,
+                "{name}: the left alone stops and the right alone goes all the way: {fraction:?}"
             );
-        };
-        let [left, right] = &hands[..] else {
-            panic!("{name}: the two hands: {hands:?}");
-        };
-        let last = &followed.paths[0][followed.paths[0].len() - n..];
-        let stood = robot
-            .ee_pose(last, 1)
-            .position
-            .distance(right.target.position);
-        assert!(
-            stood > o.precision,
-            "{name}: where the step began the right is {stood} m from its next pose"
-        );
-        assert!(
-            (left.hand, right.hand) == (0, 1) && !left.converged,
-            "{name}: the left stops the two: {hands:?}"
-        );
-        assert!(
-            right.converged
-                && right.position_error <= o.precision
-                && right.rotation_error <= o.rotation_precision,
-            "{name}: the right could have gone on: {hands:?}"
-        );
+            assert_eq!(
+                fraction[0], fraction[1],
+                "{name}: the two stop where the left alone does"
+            );
+            let Some(ToolPathStop::Unreachable { hands, .. }) = &followed.stopped[0] else {
+                panic!(
+                    "{name}: the left runs out of reach: {:?}",
+                    followed.stopped[0]
+                );
+            };
+            let [left, right] = &hands[..] else {
+                panic!("{name}: the two hands: {hands:?}");
+            };
+            let last = followed.paths[0].chunks(n).last().unwrap_or(start);
+            let stood = robot
+                .ee_pose(last, 1)
+                .position
+                .distance(right.target.position);
+            assert!(
+                stood > o.precision,
+                "{name}: where the step began the right is {stood} m from its next pose"
+            );
+            assert!(
+                (left.hand, right.hand) == (0, 1) && !left.converged,
+                "{name}: the left stops the two: {hands:?}"
+            );
+            assert!(
+                right.converged
+                    && right.position_error <= o.precision
+                    && right.rotation_error <= o.rotation_precision,
+                "{name}: the right could have gone on: {hands:?}"
+            );
+        }
     }
 }
 

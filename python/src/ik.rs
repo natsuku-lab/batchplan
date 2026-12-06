@@ -350,9 +350,10 @@ pub(crate) enum IkFailure {
     /// iterations than were given. `hands` gives each targeted hand, in hand order, at the seed of
     /// the solve without the push nearest the targets (the least largest position error over the
     /// hands plus `rotation_weight` times largest rotation error), but a hand not `converged`
-    /// there, other than the one that misses most, at the seed nearest its own target. So the
-    /// hands not `converged` miss, the one with the largest error at the seed nearest all the
-    /// targets and any other at every seed.
+    /// there, other than the one of those that misses most, at the seed nearest its own target of
+    /// those where it is `converged`, where any is. So at least one hand is not `converged`, and
+    /// those not `converged` miss, the one with the largest error of those that miss at the seed
+    /// nearest all the targets and any other at every seed.
     Unreachable { hands: Py<PyTuple> },
     /// Seeds reach the targets, but only in collision: what the one with the most clearance
     /// collides with, nearest first. A link against what a hand holds (`"held by hand 1"`) may

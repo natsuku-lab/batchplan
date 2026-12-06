@@ -447,10 +447,11 @@ pub enum PlanFailure {
         /// obstacles on (`goal_ik`'s `collision_step`, as by default), from the seeds of that
         /// round's solve again without the push, drawn after the start over the whole joint
         /// range, not around the start as the rounds draw them; with it off, from that round's
-        /// own. The hands not `converged` miss: the one with the largest error at the seed
-        /// nearest all the poses, any other at every seed. Where every hand has converged, IK
-        /// reached the poses (that round's seed nearest them), but none of its solutions keeps
-        /// the problem's constraints.
+        /// own. The hands not `converged` miss: the one with the largest error of those that miss
+        /// at the seed nearest all the poses, any other at every seed; where no seed reached the
+        /// poses, at least one is not `converged`. Where every hand has converged, IK reached the
+        /// poses (that round's seed nearest them of those that reached them), but none of its
+        /// solutions keeps the problem's constraints.
         hands: Vec<HandResidual>,
     },
     /// The search drew every sample it may ([`RrtOptions::max_iterations`]) without joining the

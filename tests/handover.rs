@@ -7,7 +7,7 @@
 mod common;
 
 use std::collections::HashMap;
-use std::f32::consts::FRAC_PI_2;
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
 use std::sync::LazyLock;
 
 use batchplan::{
@@ -600,7 +600,8 @@ fn duo() -> Robot {
 /// up under it, which neither arm of the oracle's robot reaches clear of the table, so none
 /// passes it. Tilted a quarter turn, the hands meet side on, each reaching in level from its own
 /// side, and the box is passed at many of those. The meetings that keep its tilt still come
-/// first, as without the option.
+/// first, as without the option. Tilted an eighth of a turn, the giver's hand leans that far from
+/// straight down toward the taker.
 #[test]
 fn a_box_picked_from_above_is_passed_side_on_where_no_hand_reaches_under_it() {
     let robot = duo();
@@ -655,6 +656,21 @@ fn a_box_picked_from_above_is_passed_side_on_where_no_hand_reaches_under_it() {
     );
     let more = tilted.meetings.len() - kept;
     assert!(more > kept, "{more} tilted meetings after them");
+    let part_way = MeetingOptions {
+        tilts: vec![FRAC_PI_4],
+    };
+    let leaning = batchplan::handover_poses(&robot, &start, &held, 1, &part_way);
+    assert!(
+        leaning.len() > kept,
+        "no meetings tilted an eighth of a turn after them"
+    );
+    for meeting in &leaning[kept..] {
+        let gives = points(meeting.mul_pose(held.grasp));
+        assert!(
+            (gives.z + FRAC_PI_4.cos()).abs() < 1e-4 && gives.y < 0.0,
+            "tilted an eighth of a turn, the giver points {gives}"
+        );
+    }
     let mut result = batchplan::handover(&device, &worlds, &[as_held, tilted.clone()], &o).unwrap();
     let plans = result.outcomes.remove(1).unwrap_or_else(|f| panic!("{f}"));
     let failure = result.outcomes.remove(0);
