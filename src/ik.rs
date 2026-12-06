@@ -13,7 +13,6 @@ use crate::cpu;
 use crate::device::{self, CollisionWeights, Contact, Device, Worlds};
 use crate::error::{Result, ensure_input, input};
 use crate::held::{self, Held};
-use crate::reach::HandReach;
 use crate::rng::Rng;
 use crate::robot::{Fk, Robot};
 use crate::types::{Pose, Solved};
@@ -630,10 +629,11 @@ fn reaching(result: &IkResult, problem: usize, o: &IkOptions) -> Option<usize> {
 /// device's hardware; `device` must not hold one in that hand already.
 ///
 /// A problem with a target that a hand's reach bound rules out ([`Robot::hand_reach`],
-/// [`HandReach::excludes`] with `o`) takes no steps: no configuration brings that hand within the
-/// tolerances of it. Its seeds come back where they start, as with `iterations: 0`, their errors
-/// and clearances measured there, and none succeeds; [`failures`] solves it without the bound to
-/// say how near each hand comes. The other problems solve as they would without it.
+/// [`HandReach::excludes`](crate::HandReach::excludes) with `o`) takes no steps: no configuration
+/// brings that hand within the tolerances of it. Its seeds come back where they start, as with
+/// `iterations: 0`, their errors and clearances measured there, and none succeeds; [`failures`]
+/// solves it without the bound to say how near each hand comes. The other problems solve as they
+/// would without it.
 pub fn solve_ik(
     device: &Device,
     worlds: &Worlds,
@@ -832,9 +832,8 @@ const SEEDED_ALONE: usize = 4096;
 /// no configuration brings that hand within `o`'s tolerances of it, so no seed can solve the
 /// problem. The targets are of the hands' IK frames, as [`hands_placed`] leaves them.
 fn beyond_reach(robot: &Robot, problems: &[IkProblem], o: &IkOptions) -> Vec<bool> {
-    let bounds: Vec<Option<HandReach>> = (0..robot.hands()).map(|h| robot.hand_reach(h)).collect();
     let rules_out = |p: &IkProblem| {
-        let mut hands = bounds.iter().zip(&p.targets);
+        let mut hands = robot.reach.iter().zip(&p.targets);
         hands.any(|pair| matches!(pair, (Some(bound), Some(target)) if bound.excludes(*target, o)))
     };
     problems.iter().map(rules_out).collect()
