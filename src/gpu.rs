@@ -350,9 +350,9 @@ fn uses_frames(robot: &Robot) -> bool {
 /// in `aux` and either a link spans multiple clusters or an object is attached. Keeping
 /// `!robot.attached.is_empty()` in the predicate ensures attaching a small vs multi-cluster object
 /// produces identical WGSL and never recompiles shaders, while single-cluster bare robots stay on
-/// `!HAS_CLUSTERS` so multi-lane kernels keep their flat-pair loop (measured +0.34–0.65 ms slower
-/// on Metal two-Pandas at 1 and 10 targets when `self_pair_collision` was live in multi-lane
-/// `ik_main`).
+/// `!HAS_CLUSTERS` so multi-lane stepping kernels keep their flat world-frame pair loop (keeping
+/// `self_pair_collision` out of multi-lane `ik_main`, where it costs +0.34–0.65 ms on Metal
+/// two-Pandas at 1 and 10 targets) and reporting kernels run `self_pair_clearance`.
 fn uses_clusters(robot: &Robot) -> bool {
     uses_frames(robot) && (robot.has_clusters || !robot.attached.is_empty())
 }
@@ -1340,6 +1340,118 @@ fn self_pair_collision(
     return res;
 }
 ";
+        if !clustered {
+            w += r"
+// Self-collision for clearance-reporting kernels on single-cluster stored-frame robots:
+// same tighter-link local frame and per-sphere bound pruning as `self_pair_collision`,
+// with the outer sphere loop strided by `LANES` so shared-lane kernels do not repeat outer
+// placements and bound tests on every lane while `LANES = 1` runs the same loop nest.
+fn self_pair_clearance(
+    tile: u32,
+    la_in: u32,
+    lb_in: u32,
+    sa_slot: u32,
+    sb_slot: u32,
+    ra_in: mat3x3<f32>,
+    pa_in: vec3<f32>,
+    rb_in: mat3x3<f32>,
+    pb_in: vec3<f32>,
+    gate: f32,
+    w_self: f32,
+    self_margin: f32,
+    smin_in: f32,
+    gradient: bool,
+    lane: u32,
+) -> SelfPair {
+    var res = SelfPair(0.0, smin_in, vec3<f32>(0.0), vec3<f32>(0.0), false);
+    let swap = links[la_in].bound.w < links[lb_in].bound.w;
+    var la = la_in;
+    var lb = lb_in;
+    var lb_slot = sb_slot;
+    var ra = ra_in;
+    var pa = pa_in;
+    var rb = rb_in;
+    var pb = pb_in;
+    if (swap) {
+        la = lb_in;
+        lb = la_in;
+        lb_slot = sa_slot;
+        ra = rb_in;
+        pa = pb_in;
+        rb = ra_in;
+        pb = pa_in;
+    }
+    let rbt = transpose(rb);
+    let r_rel = rbt * ra;
+    let t_rel = rbt * (pa - pb);
+    let x_loc = rbt[0];
+    let first = links[la].first_sphere;
+    let first_b = links[lb].first_sphere;
+    let nb = links[lb].n_spheres;
+    let buf_a = links[la].c0.w;
+    let buf_b = links[lb].c0.w;
+    let bb_loc = links[lb].bound;
+    var f_loc = vec3<f32>(0.0);
+    var m_loc = vec3<f32>(0.0);
+    let slack_gate = gate + 1e-5;
+    let need_cost = w_self != 0.0;
+    for (var ia = first + lane; ia < first + links[la].n_spheres; ia += LANES) {
+        let sa = spheres[ia].c;
+        let ra_s = sa.w + buf_a;
+        let p_a = r_rel * sa.xyz + t_rel;
+        let cut = select(res.smin + 1e-5, max(slack_gate, res.smin + 1e-5), need_cost);
+        if (length(p_a - bb_loc.xyz) - bb_loc.w - ra_s > cut) {
+            continue;
+        }
+        for (var ib = first_b; ib < first_b + nb; ib++) {
+            let sb = spheres[ib].c;
+            let rsum = ra_s + (sb.w + buf_b);
+            let diff = p_a - sb.xyz;
+            let dist = length(diff);
+            let d = dist - rsum;
+            res.smin = min(res.smin, d);
+            if (need_cost) {
+                let pen = self_margin - d;
+                if (pen > 0.0) {
+                    res.cost += w_self * pen * pen;
+                    if (gradient) {
+                        var u_loc = x_loc;
+                        if (dist > 1e-9) {
+                            u_loc = diff / dist;
+                        }
+                        let g_loc = 2.0 * w_self * pen * u_loc;
+                        f_loc += g_loc;
+                        m_loc += cross(sb.xyz, g_loc);
+                        res.hit = true;
+                    }
+                }
+            }
+        }
+    }
+    if (gradient && res.hit) {
+        var f_b = vec3<f32>(0.0);
+        var m_b = vec3<f32>(0.0);
+        if (LANES > 1u) {
+            let rb_h = frame_rot(tile, lb_slot);
+            let pb_h = frame_pos(tile, lb_slot);
+            f_b = rb_h * f_loc;
+            m_b = rb_h * m_loc + cross(pb_h, f_b);
+        } else {
+            f_b = rb * f_loc;
+            m_b = rb * m_loc + cross(pb, f_b);
+        }
+        if (swap) {
+            res.f = -f_b;
+            res.m = -m_b;
+        } else {
+            res.f = f_b;
+            res.m = m_b;
+        }
+    }
+    return res;
+}
+";
+        }
     }
 
     // Track a 32-bit moving-joint mask only on clustered multi-hand robots so single-hand IK skips
@@ -1808,16 +1920,38 @@ fn collision(
         } else {
             // Too many pairs to write out (or a multi-cluster link): world bounding centers are
             // read from `aux` or `wg_frames`, and full frames only when a pair's bounds clear the
-            // gate. Because `LANES` and `HAS_CLUSTERS` are compile-time constants, each pipeline
-            // compiles only one inner loop: single-cluster bare robots on multi-lane kernels stride
-            // their flat pair slice directly without bringing `self_pair_collision`'s registers
-            // into the kernel (avoiding +0.34–0.65 ms on Metal two-Pandas at 1 and 10 targets);
-            // single-lane kernels (22% faster on Metal two-Pandas at 100 targets: 14.4 → 11.2 ms)
-            // and clustered or object-holding robots call `self_pair_collision`.
+            // gate. Because `LANES`, `HAS_CLUSTERS` and each call site's `clearance` are
+            // compile-time constants, each pipeline compiles only one inner loop: clustered or
+            // object-holding robots call `self_pair_collision` everywhere; single-cluster bare
+            // robots call `self_pair_clearance` (outer sphere loop strided by `LANES`, same loop
+            // nest at every lane count) in reporting kernels (`evaluate_main`, `clearance_main`),
+            // the flat world-frame pair loop in multi-lane stepping kernels (keeping
+            // `self_pair_collision` out of multi-lane `ik_main`, avoiding +0.34–0.65 ms on Metal
+            // two-Pandas at 1 and 10 targets), and `self_pair_collision` in single-lane stepping
+            // kernels (22% faster on Metal two-Pandas IK at 100 targets: 14.4 → 11.2 ms).
+            // `self_pair_clearance` against the flat loop at shared lanes (two Pandas' `evaluate`
+            // of 64 to 4,096 configurations): 18–28% faster unweighted on an M4 Pro (Metal) and
+            // 15–27% on a Radeon 8060S (RADV), weighted within 3% and 2–11% faster; against
+            // `self_pair_collision` at one lane (8,192 and 100,000): 20–31% and 16–33% faster
+            // unweighted, weighted within 1.2% on Metal and 1.3% slower on RADV at 8,192
+            // (+0.012 ms), the same at 100,000.
             let skip_immobile = if use_move_mask {
                 "        if (partial_ik && (pairs[2u * l + 1u].x & moving_mask) == 0u) {\n            continue;\n        }\n"
             } else {
                 ""
+            };
+            let clearance_branch = if clustered {
+                "        if (LANES > 1u && !HAS_CLUSTERS) {"
+            } else {
+                r"        if (clearance) {
+            let sp = self_pair_clearance(tile, ab.x, ab.y, sa_slot, sb_slot, ra, pa, rb, pb, gate, w_self, self_margin, smin, gradient, lane);
+            cost += sp.cost;
+            smin = sp.smin;
+            if (gradient && sp.hit) {
+                add_link_wrench(tile, ab.x, -sp.f, -sp.m);
+                add_link_wrench(tile, ab.y, sp.f, sp.m);
+            }
+        } else if (LANES > 1u && !HAS_CLUSTERS) {"
             };
             let _ = write!(
                 w,
@@ -1843,7 +1977,7 @@ fn collision(
         let pa = frame_pos(tile, sa_slot);
         let rb = frame_rot(tile, sb_slot);
         let pb = frame_pos(tile, sb_slot);
-        if (LANES > 1u && !HAS_CLUSTERS) {{
+{clearance_branch}
             let span = pairs[2u * l + 1u];
             var fb = vec3<f32>(0.0);
             var ma = vec3<f32>(0.0);
@@ -4360,10 +4494,10 @@ impl GpuBackend {
                         dispatch(&mut pass, configurations);
                     }
                     if let Some(still_bg) = after {
-                        // A robot whose frames are stored rounds its self-clearances by lane
-                        // count, so its frozen items take one lane, as a call of frozen problems
-                        // alone measures them; other robots' measure alike at any lane count, and
-                        // in a small call stay on the steps' pipeline. On an M4 Pro the pass cost
+                        // Frozen items take zero steps and only measure starting pose errors on
+                        // lane 0: stored-frame robots take one lane (matching `all_frozen` without
+                        // idling lanes), while small calls on unstored-frame robots stay on the
+                        // steps' pipeline to skip a pipeline switch. On an M4 Pro the pass cost
                         // 16 / 14 us (best / median) with a switch to one lane, on the Panda's
                         // mixed call of 10, and 7 / 3 us on the Panda without spheres, which takes
                         // one lane throughout.
