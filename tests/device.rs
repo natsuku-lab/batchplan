@@ -1842,14 +1842,16 @@ fn ik_does_not_depend_on_the_batch() {
             d.name()
         );
     }
-    // So too for a robot whose frames are stored (two Pandas, past 64 link pairs): a problem past
-    // reach beside 33 in reach (4,224 seeds) and beside 2 (256) comes back as among its own kind.
+    // So too for a robot whose frames are stored (two Pandas, past 64 link pairs), whose
+    // self-clearances a GPU rounds by its lane count: a problem past reach beside 65 in reach
+    // (8,320 seeds, one lane) comes back as among 65 of its own kind (4,160, one lane), and beside
+    // 2 (256 seeds, shared lanes) as among 2 (128, shared lanes).
     let two = common::two_pandas().unwrap();
     let bound = two
         .hand_reach(0)
         .expect("the left Panda's arm is a revolute chain");
     let mut rng = Rng::new(11);
-    let pairs = (0..33).flat_map(|_| {
+    let pairs = (0..65).flat_map(|_| {
         let joints = two.lower().iter().zip(two.upper());
         let q: Vec<f32> = joints.map(|(&lo, &hi)| rng.range(lo, hi)).collect();
         let near = two.ee_pose(&q, 0);
@@ -1865,11 +1867,12 @@ fn ik_does_not_depend_on_the_batch() {
     for d in common::devices(&two) {
         let worlds = d.upload(&scene).unwrap();
         let only_past = batchplan::solve_ik(&d, &worlds, &far, &o).unwrap();
+        let two_past = batchplan::solve_ik(&d, &worlds, &far[..2], &o).unwrap();
         let few = batchplan::solve_ik(&d, &worlds, &beside[..4], &o).unwrap();
         let many = batchplan::solve_ik(&d, &worlds, &beside, &o).unwrap();
         for j in 0..far.len() {
             if j < 2 {
-                assert!(same_bits(&only_past, j, &few, 2 * j + 1), "{}", d.name());
+                assert!(same_bits(&two_past, j, &few, 2 * j + 1), "{}", d.name());
             }
             assert!(same_bits(&only_past, j, &many, 2 * j + 1), "{}", d.name());
         }
