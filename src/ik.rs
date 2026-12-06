@@ -640,12 +640,18 @@ fn hands_placed<'a>(robot: &Robot, problems: &'a [IkProblem]) -> Result<PlacedPr
         }
         if let Some(held) = &solve.holding {
             held.place_hands(robot, &mut solve.targets, &format!("IK problem {i}"))?;
-            // Copy placed partner targets onto the reported problem wherever the hand has no
-            // tool_offset of its own, keeping tool-frame targets and tool_offsets intact so
-            // re-solving in `failures` stays idempotent.
+            // The reported problem takes each placed target, at the hand's IK frame where the
+            // caller gave the hand no target, as the solve measures it; a tool-frame target given
+            // with an offset stays as given, so that solving the report again (`failures`) solves
+            // the same.
             for (h, (rt, st)) in report.targets.iter_mut().zip(&solve.targets).enumerate() {
-                let has_offset = report.tool_offsets.get(h).copied().flatten().is_some();
-                if !has_offset {
+                let offset = report.tool_offsets.get_mut(h);
+                if rt.is_none() {
+                    *rt = *st;
+                    if let Some(offset) = offset {
+                        *offset = None;
+                    }
+                } else if offset.is_none_or(|offset| offset.is_none()) {
                     *rt = *st;
                 }
             }

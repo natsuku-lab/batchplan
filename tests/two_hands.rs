@@ -12,9 +12,9 @@ use std::path::PathBuf;
 use batchplan::live::{Follower, FollowerOptions};
 use batchplan::{
     Contact, Device, Error, Goal, Grip, GripperCalibration, HandGrasps, Handover, Held, Hold,
-    IkProblem, JoinOptions, Obstacle, Pick, Place, PlanFailure, PlanOptions, PlanProblem, Pose,
-    Release, Robot, Sequence, ShapeGraspOptions, TaskFailure, TaskOptions, TaskPlan, TaskStep,
-    ToolPath, ToolPathOptions, ToolPathStop, Trajectory, World, Worlds,
+    IkFailure, IkProblem, JoinOptions, Obstacle, Pick, Place, PlanFailure, PlanOptions,
+    PlanProblem, Pose, Release, Robot, Sequence, ShapeGraspOptions, TaskFailure, TaskOptions,
+    TaskPlan, TaskStep, ToolPath, ToolPathOptions, ToolPathStop, Trajectory, World, Worlds,
 };
 use glam::{Quat, Vec3};
 
@@ -117,7 +117,8 @@ const LOW: Vec3 = Vec3::new(0.3, 0.0, 0.2);
 /// IK given the left hand's pose puts the right hand at its grasp, and says where in its
 /// problem, the left hand's pose as given; a pose of its own that keeps its pin is taken as its
 /// grasp, and one that breaks it is refused. The bar may touch both hands: held by the left alone
-/// it collides with the right there.
+/// it collides with the right there. With a tool on each hand, the right, given no pose, is placed
+/// and measured at its IK frame, its problem saying so, and a failure out of its reach names it.
 #[test]
 fn ik_places_the_other_hand_at_its_grasp() {
     let robot = common::two_pandas().unwrap();
@@ -179,6 +180,55 @@ fn ik_places_the_other_hand_at_its_grasp() {
         input(
             far,
             "IK problem 0: the pose given hand 1 is off its grasp of the object hand 0 holds",
+        );
+        // A tool on each hand: the left's pose is its tool's; at every seed the errors are the
+        // left's tool's and the right's IK frame's.
+        let tip = Pose::new(Vec3::new(0.0, 0.0, 0.1), Quat::IDENTITY);
+        let tooled = IkProblem {
+            targets: vec![Some(left.mul_pose(tip)), None],
+            tool_offsets: vec![Some(tip), Some(tip)],
+            ..problem(None)
+        };
+        let solved = batchplan::solve_ik(&device, &worlds, std::slice::from_ref(&tooled), &o);
+        let solved = solved.unwrap();
+        let reported = &solved.problems[0];
+        assert!(
+            reported.targets[1].is_some_and(|t| t.position.distance(right.position) < 1e-6)
+                && reported.tool_offsets[1].is_none(),
+            "{}: the right hand placed at its IK frame: {reported:?}",
+            device.name()
+        );
+        for k in 0..solved.seeds {
+            let q = solved.solution(k);
+            let tool = robot.ee_pose(q, 0).mul_pose(tip).position;
+            let tool = tool.distance(left.mul_pose(tip).position);
+            let hand = robot.ee_pose(q, 1).position.distance(right.position);
+            let read = solved.position_error[k];
+            assert!(
+                (read - tool.max(hand)).abs() < 1e-5,
+                "{}: seed {k} reads {read} m, the left's tool is {tool} m off, the right {hand} m",
+                device.name()
+            );
+        }
+        // The right's grasp 3 m off the bar, out of its reach.
+        let beyond = Grip {
+            grasp: Pose::new(Vec3::new(0.0, -3.0, 0.0), held.also[0].grasp.rotation),
+            ..held.also[0]
+        };
+        let beyond = IkProblem {
+            holding: Some(Held {
+                also: vec![beyond],
+                ..bar()
+            }),
+            ..tooled
+        };
+        let result = batchplan::solve_ik(&device, &worlds, &[beyond], &o).unwrap();
+        let failure = &batchplan::ik::failures(&device, &worlds, &result, &o).unwrap()[0];
+        assert!(
+            matches!(failure, Some(IkFailure::Unreachable { hands })
+                if hands.iter().any(|h| h.hand == 1 && !h.converged)),
+            "{}: the right hand short of its grasp: {failure:?}",
+            device.name()
         );
     }
 }

@@ -124,6 +124,11 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   up to a whole problem oversized the binding. Such calls now run the screening steps in chunks,
   rank each problem's seeds on the host, and finish the `kept` seeds in a second pass; calls whose
   seeds fit a chunk run as before, to the bit.
+- IK holding an object in two hands (`Held::also`), where the caller gave a hand it places a tool
+  offset but no target: `IkResult::problems` gives that hand the placed target, at its IK frame
+  and without the offset, as the solve measures it, and `IkFailure::Unreachable` and
+  `PlanFailure::GoalUnreachable` list it. It was left without a target there and unlisted, so a
+  failure where it alone missed could list only hands that reached their poses.
 - A tool path stopped as `ToolPathStop::Unreachable` lists each tracked hand by its own solve: of
   hands that share no joint, those after the one that missed went unsolved and read a step short,
   not `converged`. Each is now solved for that step, so of the tracked hands, those not
