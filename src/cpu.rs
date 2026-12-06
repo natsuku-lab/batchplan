@@ -4069,11 +4069,11 @@ mod tests {
 
     /// Two-level spatial clustering on scalar CPU (`collision`, `contacts`) and SIMD `Lanes`
     /// (`clearance`, `keeps`) matches an exact all-pairs reference on multi-cluster links (> 64
-    /// spheres/link) with overlapping cluster bounds, links in contact, a quartic mimic joint, and
-    /// a dense held object attached to a clustered link.
+    /// spheres/link) with overlapping cluster bounds, links in contact, a self buffer, a quartic
+    /// mimic joint, and a dense held object attached to a clustered link.
     #[test]
     fn clustered_self_collision_matches_all_pairs_reference() {
-        use crate::robot::{CLUSTER_MIN, Part};
+        use crate::robot::{CLUSTER_MIN, CLUSTER_SIZE, Part};
         use crate::types::Pose;
 
         let ur5e_path = concat!(
@@ -4091,10 +4091,16 @@ mod tests {
             },
         )
         .expect("dense UR5e loads");
-        let two_model = CollisionModel::assemble(&[
+        let mut two_model = CollisionModel::assemble(&[
             ("left_", one.collision_model()),
             ("right_", one.collision_model()),
         ]);
+        // A self buffer on every link, which a cluster's bound must hold as its link's does.
+        two_model.self_collision_buffer = two_model
+            .spheres
+            .keys()
+            .map(|link| (link.clone(), 0.01))
+            .collect();
         let arm = |prefix: &str, y: f32| Part {
             path: ur5e_path.into(),
             prefix: prefix.into(),
@@ -4224,6 +4230,26 @@ mod tests {
                 has_overlap,
                 "{label} must have clusters whose bounds overlap"
             );
+            // Each cluster's bound holds its spheres whole, with their self buffers, as every
+            // check that rules a cluster out relies on.
+            for &link in &multi_links {
+                let [first, count] = robot.sphere_ranges[link].map(|v| v as usize);
+                let base = robot.cluster_ranges[link][0] as usize;
+                let members = robot.spheres[first..first + count].chunks(CLUSTER_SIZE);
+                for (k, members) in members.enumerate() {
+                    let [x, y, z, radius] = robot.link_clusters[base + k];
+                    for s in members {
+                        let reach = (s.center - Vec3::new(x, y, z)).length()
+                            + s.radius
+                            + s.self_buffer.max(0.0);
+                        assert!(
+                            reach <= radius + 1e-6,
+                            "{label}: a sphere of link {link} reaches {reach} from its \
+                             cluster's centre, past its radius {radius}"
+                        );
+                    }
+                }
+            }
 
             let world = &prepare(robot, &[World::default()]).expect("empty world")[0];
             let n = robot.dof();

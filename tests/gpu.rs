@@ -1733,4 +1733,66 @@ fn clustered_links_match_all_pairs_and_cpu() {
             "GPU IK solution collides on all-pairs reference: self_clearance = {ref_smin}"
         );
     }
+
+    // One step of the push from configurations in collision, the right hand aimed at its own pose
+    // and the left one free: the GPU leaves out the link pairs no joint of the right arm moves,
+    // and must keep those where only the second link of the pair moves, a left link against a
+    // right one, which the CPU counts.
+    let colliding: Vec<usize> = (0..pool_n)
+        .filter(|&i| pool_eval.self_clearance[i] < 0.0)
+        .take(64)
+        .collect();
+    let steps: Vec<IkProblem> = colliding
+        .iter()
+        .map(|&i| {
+            let q = &pool_q[i * n..(i + 1) * n];
+            IkProblem {
+                targets: vec![None, Some(two_ur5e.ee_pose(q, 1))],
+                seed: Some(q.to_vec()),
+                ..IkProblem::new(0, Pose::IDENTITY)
+            }
+        })
+        .collect();
+    let one = IkOptions {
+        seeds: 1,
+        kept: 1,
+        iterations: 1,
+        screening: 0,
+        ..IkOptions::default()
+    };
+    let step_c = batchplan::solve_ik(&base_cpu, &on_cpu, &steps, &one).unwrap();
+    let step_g = batchplan::solve_ik(&base_gpu, &on_gpu, &steps, &one).unwrap();
+    let mut moved = 0;
+    for (k, &i) in colliding.iter().enumerate() {
+        let from = &pool_q[i * n..(i + 1) * n];
+        let by = |q: &[f32]| -> Vec<f32> {
+            q[k * n..(k + 1) * n]
+                .iter()
+                .zip(from)
+                .map(|(a, b)| a - b)
+                .collect()
+        };
+        let (dc, dg) = (by(&step_c.q), by(&step_g.q));
+        let size = dc.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if size < 1e-3 {
+            continue;
+        }
+        moved += 1;
+        let off = dc
+            .iter()
+            .zip(&dg)
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f32>()
+            .sqrt()
+            / size;
+        assert!(
+            off < 0.05,
+            "configuration {i}: the GPU's step is {off} of the CPU's off ({dg:?} against {dc:?})"
+        );
+    }
+    assert!(
+        moved >= 16,
+        "the push moved only {moved} of {} colliding configurations",
+        colliding.len()
+    );
 }
