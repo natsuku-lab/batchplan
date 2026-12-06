@@ -802,7 +802,8 @@ fn ik_steps_of_hands_sharing_joints_match_cpu() {
 /// With tool offsets, IK on the GPU reads each seed's position error at the tools, as the CPU does,
 /// and succeeds by it: two Pandas, whose hands it solves apart, and a Panda with a second hand at
 /// its fourth link, whose hands it stacks, each hand with a tool off it and turned, aimed where a
-/// random configuration puts the tools. Without steps both devices read the same seeds; with the
+/// random configuration puts the tools, and again with tools that only turn the hands, which the
+/// GPU reads without a tool's arm. Without steps both devices read the same seeds; with the
 /// default steps each reads its own solutions.
 #[test]
 fn ik_errors_at_tools_match_cpu() {
@@ -817,17 +818,19 @@ fn ik_errors_at_tools_match_cpu() {
         common::two_pandas().unwrap(),
         Robot::load(common::asset("franka/franka_panda.urdf"), &stacked).unwrap(),
     ];
-    let tools = [
+    let moved = [
         Pose::new(Vec3::new(0.1, -0.2, 0.4), Quat::from_rotation_y(0.7)),
         Pose::new(Vec3::new(0.0, 0.0, 0.3), Quat::from_rotation_z(0.5)),
     ];
+    let turned = moved.map(|tool| Pose::new(Vec3::ZERO, tool.rotation));
     let scene = worlds(16, 8);
     let still = IkOptions {
         iterations: 0,
         screening: 0,
         ..IkOptions::default()
     };
-    for robot in &robots {
+    let cases = robots.iter().flat_map(|r| [(r, moved), (r, turned)]);
+    for (robot, tools) in cases {
         let (gpu, cpu) = (common::gpu(robot).unwrap(), Device::cpu(robot).unwrap());
         let (on_cpu, on_gpu) = (cpu.upload(&scene).unwrap(), gpu.upload(&scene).unwrap());
         let mut rng = Rng::new(9);
@@ -858,8 +861,9 @@ fn ik_errors_at_tools_match_cpu() {
             let b = batchplan::solve_ik(&gpu, &on_gpu, &problems, &o).unwrap();
             let count = |r: &batchplan::IkResult| r.success.iter().filter(|&&s| s).count();
             eprintln!(
-                "{}, {} steps: seed successes cpu {} gpu {} of {}",
+                "{}, tools at {}, {} steps: seed successes cpu {} gpu {} of {}",
                 robot.name(),
+                tools[0].position,
                 o.iterations,
                 count(&a),
                 count(&b),
