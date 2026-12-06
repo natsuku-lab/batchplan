@@ -346,6 +346,28 @@ fn uses_frames(robot: &Robot) -> bool {
     robot.self_link_pairs.len() > UNROLLED_LINK_PAIRS || robot.has_robot_clusters()
 }
 
+/// Whether `robot`'s GPU kernels and buffers use the clustered relative-frame layout: frames live
+/// in `aux` and either a link spans multiple clusters or an object is attached. Keeping
+/// `!robot.attached.is_empty()` in the predicate ensures attaching a small vs multi-cluster object
+/// produces identical WGSL and never recompiles shaders, while single-cluster bare robots stay on
+/// `!HAS_CLUSTERS` so multi-lane kernels keep their flat-pair loop (measured +0.34–0.65 ms slower
+/// on Metal two-Pandas at 1 and 10 targets when `self_pair_collision` was live in multi-lane
+/// `ik_main`).
+fn uses_clusters(robot: &Robot) -> bool {
+    uses_frames(robot) && (robot.has_clusters || !robot.attached.is_empty())
+}
+
+/// 32-bit hash of the actuated DOFs moving any link in `link_ids` (`1u << (dof & 31)`),
+/// conservative above 32 DOF.
+fn dof_mask(robot: &Robot, link_ids: &[usize]) -> u32 {
+    link_ids.iter().fold(0u32, |mask, &idx| {
+        match robot.links[idx].joint.actuation() {
+            Some((d, _)) => mask | (1u32 << (d & 31)),
+            None => mask,
+        }
+    })
+}
+
 /// Whether `robot`'s multi-lane collision kernels keep their workgroup's frames in workgroup
 /// memory: where they fit with `grads` (`staged` joints a thread) and `partial` in half the
 /// adapter's `room`, so that a second workgroup fits beside each. Eight UR5es' 37 KiB in the 64
@@ -417,17 +439,13 @@ fn robot_wgsl_inner(robot: &Robot, wg_frames: bool, guarded: bool) -> String {
         })
         .collect();
     let has_nonlinear_mimics = !nonlinear_links.is_empty();
-    // Emit the clustered relative-frame helper when frames live in `aux` and either a link spans
-    // multiple clusters or an object is attached: keeping `!robot.attached.is_empty()` in the
-    // predicate ensures attaching a small vs multi-cluster object produces identical WGSL and never
-    // recompiles shaders, while single-cluster bare robots stay on `!HAS_CLUSTERS` so multi-lane
-    // kernels keep their flat-pair loop (measured +0.34–0.65 ms slower on Metal two-Pandas at 1
-    // and 10 targets when `self_pair_collision` was live in multi-lane `ik_main`).
-    let clustered = frames_in_aux && (robot.has_clusters || !robot.attached.is_empty());
-    let _ = writeln!(
-        w,
-        "const CLUSTER_SIZE: u32 = {CLUSTER_SIZE}u;\nconst N_LINK_PAIRS: u32 = {pairs}u;\nconst HAS_CLUSTERS: bool = {clustered};\nconst HAS_NONLINEAR_MIMICS: bool = {has_nonlinear_mimics};"
-    );
+    let clustered = uses_clusters(robot);
+    if frames_in_aux {
+        let _ = writeln!(
+            w,
+            "const CLUSTER_SIZE: u32 = {CLUSTER_SIZE}u;\nconst N_LINK_PAIRS: u32 = {pairs}u;\nconst HAS_CLUSTERS: bool = {clustered};\nconst HAS_NONLINEAR_MIMICS: bool = {has_nonlinear_mimics};"
+        );
+    }
     let rate = |i: usize| {
         if !nonlinear(i) {
             format!("links[{i}u].axis.w")
@@ -1215,7 +1233,7 @@ fn self_pair_collision(
                 } else {
                     let d_sb = p_a - cl_b.xyz;
                     let reach = slack_gate + cl_b.w + ra_s;
-                    if (reach < 0.0 || dot(d_sb, d_sb) > reach * reach) {
+                    if (dot(d_sb, d_sb) > reach * reach) {
                         continue;
                     }
                 }
@@ -1269,7 +1287,7 @@ fn self_pair_collision(
         } else {
             let d_sb = p_a - bb_loc.xyz;
             let reach = slack_gate + bb_loc.w + ra_s;
-            if (reach < 0.0 || dot(d_sb, d_sb) > reach * reach) {
+            if (dot(d_sb, d_sb) > reach * reach) {
                 continue;
             }
         }
@@ -1338,11 +1356,10 @@ fn self_pair_collision(
             let _ = writeln!(w, "    if (moving[{d}u]) {{ moving_mask |= {bit}u; }}");
         }
         w += "}\n";
-    } else {
-        w += "\nfn set_move_mask() {}\n";
     }
 
-    w += r"
+    if frames_in_aux {
+        w += r"
 // Collision cost of the configuration last passed to fk(); with `gradient`, adds d(cost)/dq into
 // `grad`. Returns (cost, world clearance, self clearance). Callers pass `gradient`, `clearance`
 // and `ik_only` as constants, so the compiler drops unused branches from each kernel. With
@@ -1366,24 +1383,39 @@ fn collision(
     var wmin = FAR;
     var smin = FAR;
 ";
+    } else {
+        w += r"
+// Collision cost of the configuration last passed to fk(); with `gradient`, adds d(cost)/dq into
+// `grad`. Returns (cost, world clearance, self clearance). Callers pass `gradient` as a constant,
+// so the compiler drops the gradient work from cost-only kernels. Lane `lane` of LANES takes every
+// LANES-th sphere of a link and every LANES-th sphere pair of a pair of links: all lanes run the
+// same code on different spheres. Each returns its part; group_collision and group_grad combine
+// the lanes.
+fn collision(
+    cfg: u32,
+    world: u32,
+    w_world: f32,
+    w_self: f32,
+    margin: f32,
+    self_margin: f32,
+    gradient: bool,
+    lane: u32,
+) -> vec3<f32> {
+    var cost = 0.0;
+    var wmin = FAR;
+    var smin = FAR;
+";
+    }
     if frames_in_aux {
         w += "    let tile = frame_tile(cfg);\n";
     } else {
         w += "    _ = cfg;\n";
     }
-    let dof_mask = |link_ids: &[usize]| -> u32 {
-        link_ids
-            .iter()
-            .fold(0u32, |mask, &idx| match links[idx].joint.actuation() {
-                Some((d, _)) => mask | (1u32 << (d & 31)),
-                None => mask,
-            })
-    };
-    let chain_masks: Vec<u32> = links.iter().map(|l| dof_mask(&l.chain)).collect();
+    let chain_masks: Vec<u32> = links.iter().map(|l| dof_mask(robot, &l.chain)).collect();
     let all_moving_mask: u32 = robot
         .ee_links
         .iter()
-        .fold(0u32, |mask, &ee| mask | dof_mask(&links[ee].chain));
+        .fold(0u32, |mask, &ee| mask | dof_mask(robot, &links[ee].chain));
     if use_move_mask {
         let _ = writeln!(
             w,
@@ -1688,7 +1720,7 @@ fn collision(
         }
         w += "    }\n";
     }
-    if !use_move_mask || (roots.is_empty() && pairs == 0) {
+    if frames_in_aux && (!use_move_mask || (roots.is_empty() && pairs == 0)) {
         w += "    _ = ik_only;\n";
     }
     if pairs > 0 {
@@ -1772,7 +1804,6 @@ fn collision(
 "
                 );
             }
-            w += "    _ = clearance;\n";
         } else {
             // Too many pairs to write out (or a multi-cluster link): world bounding centers are
             // read from `aux` or `wg_frames`, and full frames only when a pair's bounds clear the
@@ -1860,7 +1891,7 @@ fn collision(
 "
             );
         }
-    } else {
+    } else if frames_in_aux {
         w += "    _ = clearance;\n";
     }
     w += "    return vec3<f32>(cost, wmin, smin);\n}\n";
@@ -2473,14 +2504,7 @@ impl RobotBuffers {
                 }
             })
             .collect();
-        let frames_in_aux = uses_frames(robot);
-        // Emit the clustered relative-frame helper when frames live in `aux` and either a link spans
-        // multiple clusters or an object is attached: keeping `!robot.attached.is_empty()` in the
-        // predicate ensures attaching a small vs multi-cluster object produces identical WGSL and never
-        // recompiles shaders, while single-cluster bare robots stay on `!HAS_CLUSTERS` so multi-lane
-        // kernels keep their flat-pair loop (measured +0.34–0.65 ms slower on Metal two-Pandas at 1
-        // and 10 targets when `self_pair_collision` was live in multi-lane `ik_main`).
-        let clustered = frames_in_aux && (robot.has_clusters || !robot.attached.is_empty());
+        let clustered = uses_clusters(robot);
         let cluster_offset = robot.spheres.len() as u32;
         let mut gpu_spheres: Vec<GpuSphere> = robot
             .spheres
@@ -2493,14 +2517,6 @@ impl RobotBuffers {
                 pad2: 0,
             })
             .collect();
-        let dof_mask = |link_ids: &[usize]| -> u32 {
-            link_ids.iter().fold(0u32, |mask, &idx| {
-                match robot.links[idx].joint.actuation() {
-                    Some((d, _)) => mask | (1u32 << (d & 31)),
-                    None => mask,
-                }
-            })
-        };
         let pair_mask = |lp: &crate::robot::LinkPair| -> u32 {
             let (a, b) = (lp.a as usize, lp.b as usize);
             let common = robot.links[a]
@@ -2509,7 +2525,8 @@ impl RobotBuffers {
                 .zip(&robot.links[b].chain)
                 .take_while(|(x, y)| x == y)
                 .count();
-            dof_mask(&robot.links[a].chain[common..]) | dof_mask(&robot.links[b].chain[common..])
+            dof_mask(robot, &robot.links[a].chain[common..])
+                | dof_mask(robot, &robot.links[b].chain[common..])
         };
         let gpu_pairs: Vec<[u32; 2]> = if clustered {
             gpu_spheres.extend(robot.link_clusters.iter().map(|&c| GpuSphere {
@@ -2621,15 +2638,105 @@ fn kernels_staged(
     Ok(kernels)
 }
 
-/// Compiles `robot_source` with `kernels.wgsl` and `grid.wgsl` into a validated shader module.
-fn compile_module(
-    device: &wgpu::Device,
-    info: &wgpu::AdapterInfo,
-    robot_source: &str,
-    (dof, hands, staged): (usize, usize, usize),
-) -> Result<wgpu::ShaderModule> {
+/// Specializes `kernels.wgsl` for stored-frame robots (`frames_in_aux`) so robots whose frames
+/// live in registers keep the base `kernels.wgsl` source verbatim.
+fn specialize_kernels(source: &str, frames_in_aux: bool, use_move_mask: bool) -> Cow<'_, str> {
+    if !frames_in_aux {
+        return Cow::Borrowed(source);
+    }
+    let replace_exact = |s: &mut String, from: &str, to: &str, expected: usize| {
+        let count = s.matches(from).count();
+        assert_eq!(
+            count, expected,
+            "specialize_kernels: expected {expected} match(es) for `{from}`, found {count}"
+        );
+        *s = s.replace(from, to);
+    };
+    let mut s = source.to_owned();
+    if use_move_mask {
+        replace_exact(
+            &mut s,
+            "            if (aux[item * MAX_DOF + j] > 0.5) {\n                moving[j] = false;\n            }\n        }\n    }\n}",
+            "            if (aux[item * MAX_DOF + j] > 0.5) {\n                moving[j] = false;\n            }\n        }\n    }\n    set_move_mask();\n}",
+            1,
+        );
+    }
+    replace_exact(
+        &mut s,
+        "collision(cfg, world, P.w_world, P.w_self, P.margin, P.self_margin, true, lane);",
+        "collision(cfg, world, P.w_world, P.w_self, P.margin, P.self_margin, true, false, true, lane);",
+        1,
+    );
+    replace_exact(
+        &mut s,
+        "collision(at.x, item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, true, at.y);",
+        "collision(at.x, item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, true, true, false, at.y);",
+        1,
+    );
+    replace_exact(
+        &mut s,
+        "collision(at.x, item_world[item], 0.0, 0.0, 0.0, 0.0, false, at.y);",
+        "collision(at.x, item_world[item], 0.0, 0.0, 0.0, 0.0, false, true, false, at.y);",
+        1,
+    );
+    replace_exact(
+        &mut s,
+        "collision(at.x, item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, false, at.y);",
+        "collision(at.x, item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, false, false, false, at.y);",
+        2,
+    );
+    replace_exact(
+        &mut s,
+        "collision(cfg, item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, true, lane);",
+        "collision(cfg, item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, true, false, false, lane);",
+        1,
+    );
+    replace_exact(
+        &mut s,
+        "fn lead(lid: u32) {\n    let lanes = LANES;\n    if (lanes == 1u) {\n        return;\n    }",
+        "fn lead(lid: u32) {\n    let lanes = LANES;\n    if (lanes == 1u || (FRAMES_IN_AUX && !HAS_NONLINEAR_MIMICS)) {\n        return;\n    }",
+        1,
+    );
+    replace_exact(
+        &mut s,
+        "    for (var j = 0u; j < n; j++) {\n        q[j] = qbuf[item * n + j];\n        grad[j] = 0.0;\n    }",
+        "    if (!FRAMES_IN_AUX || HAS_NONLINEAR_MIMICS || (valid && at.y == 0u)) {\n        for (var j = 0u; j < n; j++) {\n            q[j] = qbuf[item * n + j];\n        }\n    }\n    for (var j = 0u; j < n; j++) {\n        grad[j] = 0.0;\n    }",
+        1,
+    );
+    replace_exact(
+        &mut s,
+        "    for (var j = 0u; j < n; j++) {\n        q[j] = qbuf[item * n + j];\n    }\n    if (!FRAMES_IN_AUX || (valid && at.y == 0u)) {\n        fk(at.x);\n    }",
+        "    if (!FRAMES_IN_AUX || (valid && at.y == 0u)) {\n        for (var j = 0u; j < n; j++) {\n            q[j] = qbuf[item * n + j];\n        }\n        fk(at.x);\n    }",
+        1,
+    );
+    replace_exact(
+        &mut s,
+        "    for (var j = 0u; j < n; j++) {\n        q[j] = qbuf[item * n + j];\n    }\n    let world = item_world[item];",
+        "    if (!FRAMES_IN_AUX || HAS_NONLINEAR_MIMICS || (valid && at.y == 0u)) {\n        for (var j = 0u; j < n; j++) {\n            q[j] = qbuf[item * n + j];\n        }\n    }\n    let world = item_world[item];",
+        1,
+    );
+    replace_exact(
+        &mut s,
+        "            if (going) {\n                for (var j = 0u; j < MAX_DOF; j++) {\n                    q[j] = w.x * candidate(item, span, j, alpha) + w.y * candidate(item, span + 1u, j, alpha)\n                        + w.z * candidate(item, span + 2u, j, alpha) + w.w * candidate(item, span + 3u, j, alpha);\n                }\n                if (at.y == 0u) {\n                    fk(at.x);\n                }\n            }",
+        "            if (going && at.y == 0u) {\n                for (var j = 0u; j < MAX_DOF; j++) {\n                    q[j] = w.x * candidate(item, span, j, alpha) + w.y * candidate(item, span + 1u, j, alpha)\n                        + w.z * candidate(item, span + 2u, j, alpha) + w.w * candidate(item, span + 3u, j, alpha);\n                }\n                fk(at.x);\n            }",
+        1,
+    );
+    replace_exact(
+        &mut s,
+        "        for (var j = 0u; j < n; j++) {\n            q[j] = w.x * qbuf[base + j] + w.y * qbuf[base + n + j] + w.z * qbuf[base + 2u * n + j] + w.w * qbuf[base + 3u * n + j];\n        }",
+        "        if (!FRAMES_IN_AUX || HAS_NONLINEAR_MIMICS || at.y == 0u) {\n            for (var j = 0u; j < n; j++) {\n                q[j] = w.x * qbuf[base + j] + w.y * qbuf[base + n + j] + w.z * qbuf[base + 2u * n + j] + w.w * qbuf[base + 3u * n + j];\n            }\n        }",
+        1,
+    );
+    Cow::Owned(s)
+}
+
+/// Assembles the full WGSL module source from `robot_source`, `kernels.wgsl` and `grid.wgsl`.
+fn module_source(robot_source: &str, (dof, hands, staged): (usize, usize, usize)) -> String {
+    let frames_in_aux = robot_source.contains("const FRAMES_IN_AUX: bool = true;");
+    let use_move_mask = robot_source.contains("fn set_move_mask()");
+    let kernels = specialize_kernels(include_str!("kernels.wgsl"), frames_in_aux, use_move_mask);
     // Constants and shared structs are generated from their Rust definitions.
-    let source = [
+    [
         "alias Vec4 = vec4<f32>;\n",
         &format!("const CUBOID: u32 = {CUBOID}u;\nconst SPHERE: u32 = {SPHERE}u;\n"),
         &format!("const CYLINDER: u32 = {CYLINDER}u;\nconst CAPSULE: u32 = {CAPSULE}u;\nconst SDF: u32 = {SDF}u;\n"),
@@ -2647,10 +2754,20 @@ fn compile_module(
         GpuSphere::WGSL,
         GpuObstacle::WGSL,
         robot_source,
-        &loops_written_out(include_str!("kernels.wgsl"), dof, hands, staged),
+        &loops_written_out(&kernels, dof, hands, staged),
         include_str!("grid.wgsl"),
     ]
-    .concat();
+    .concat()
+}
+
+/// Compiles `robot_source` with `kernels.wgsl` and `grid.wgsl` into a validated shader module.
+fn compile_module(
+    device: &wgpu::Device,
+    info: &wgpu::AdapterInfo,
+    robot_source: &str,
+    shape: (usize, usize, usize),
+) -> Result<wgpu::ShaderModule> {
+    let source = module_source(robot_source, shape);
     // The module's and the layouts' validation failures become errors, not panics; each
     // pipeline reports its own (`pipeline`).
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -4782,6 +4899,7 @@ fn f() {
             robot_wgsl(&two),
             robot_wgsl_with(&two, /* wg_frames */ true),
             include_str!("kernels.wgsl").to_owned(),
+            specialize_kernels(include_str!("kernels.wgsl"), true, true).into_owned(),
             include_str!("grid.wgsl").to_owned(),
         ];
         // A strided loop's bound, and what the function it is in may set each name in it to. An
