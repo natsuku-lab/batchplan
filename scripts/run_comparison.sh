@@ -49,7 +49,7 @@ run() {  # config round
       taskset -c "$cores" $py scripts/compare.py "${args[@]}"
       ;;
     vamp|ompl)
-      # compare_cpp links the image's OMPL, so the orchestrator runs in the image too.
+      # compare_cpp links the image's OMPL, so compare.py runs in the image too.
       docker run --rm --cpuset-cpus "$cores" --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/batchplan" \
         -w /batchplan "$image" bash -c "python3 scripts/compare.py ${args[*]}"
       ;;

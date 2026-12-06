@@ -4,10 +4,10 @@ What is measured, with the run that gives each number.
 
 ## The recorded sets
 
-Looks recorded by batchplan-orchestrator's LIBERO benchmark, kept outside this repository
+Looks recorded from a LIBERO benchmark in simulation, kept outside this repository
 (`examples/common/mod.rs` has their layout). Each look has two cameras: a table camera stated as
 an Intel RealSense D435i (2.8 mm at 1 m) and a hand camera stated as a D405 (14.2 mm at 1 m).
-Each view carries the robot's mask as the executor computed it.
+Each view carries the robot's mask as the executor that recorded the set computed it.
 
 - `rows4`: the first looks of 20 LIBERO scenes, on the simulator's exact depth.
 - `rows4-stereo`: the same tasks and seeds, with depth as the two stereo cameras read it.
@@ -16,7 +16,7 @@ Each view carries the robot's mask as the executor computed it.
 ## How a look is scored
 
 `cargo run --release -p batchplan-miru --example score -- <set>` scores miru's labels against the
-simulator's body under each pixel, by the rules of batchplan-orchestrator's perception scorecard.
+simulator's body under each pixel, by the rules below.
 `--recorded` scores the executor that recorded the set by the same rules. `--masks truth` gives
 miru the simulator's truth as every view's masks: no mask model says more, so what those rows
 leave is the look's own. The scorer gives `look` each view's depth as recorded, unfiltered, and

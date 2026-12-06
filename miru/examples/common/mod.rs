@@ -1,5 +1,4 @@
-//! Recorded looks, as batchplan-orchestrator's benchmark writes them (`bpo-bench looks`): a set is
-//! a folder of runs, and a run is one scene with its looks in order.
+//! Recorded looks: a set is a folder of runs, and a run is one scene with its looks in order.
 //!
 //! A run's `cell.json` has the shapes its world is known to hold, its `fixtures`: each a `pose`
 //! and a `shape`, a `box` of `half_extents` or a `cylinder` of `radius` and `half_height` along
@@ -66,7 +65,7 @@ pub struct Recorded {
     pub measured: usize,
     /// Per object that executor measured, its middle seen from above.
     pub centers: Vec<Vec2>,
-    /// The names of the simulator's objects, sorted as the scorecard sorts them.
+    /// The names of the simulator's objects, sorted.
     pub truth: Vec<String>,
     /// Per one of them, its origin seen from above, as the first of the look's frames poses it.
     pub origins: Vec<Vec2>,

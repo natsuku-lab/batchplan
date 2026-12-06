@@ -28,8 +28,8 @@ cargo run --release -p batchplan-miru --example score -- <set> --images <dir> [r
 open <dir>/r1-7-robot0_eye_in_hand.png <set>/r1/7/robot0_eye_in_hand.png  # what the look says beside what the camera saw
 ```
 
-A set is a folder of recorded looks as batchplan-orchestrator's benchmark writes them
-(`examples/common/mod.rs` has the layout); the sets live outside this repository.
+A set is a folder of recorded looks (`examples/common/mod.rs` has the layout); the sets live
+outside this repository.
 
 ## Design rules
 
