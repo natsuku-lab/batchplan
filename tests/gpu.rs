@@ -800,11 +800,12 @@ fn ik_steps_of_hands_sharing_joints_match_cpu() {
 }
 
 /// With tool offsets, IK on the GPU reads each seed's position error at the tools, as the CPU does,
-/// and succeeds by it: two Pandas, whose hands it solves apart, and a Panda with a second hand at
-/// its fourth link, whose hands it stacks, each hand with a tool off it and turned, aimed where a
-/// random configuration puts the tools, and again with tools that only turn the hands, which the
-/// GPU reads without a tool's arm. Without steps both devices read the same seeds; with the
-/// default steps each reads its own solutions.
+/// and succeeds by it: two Pandas, whose hands it solves apart, a Panda with a second hand at its
+/// fourth link, whose hands it stacks, and two dense UR5e arms, whose larger links it clusters
+/// (`dense_two_ur5es`), each hand with a tool off it and turned, aimed where a random configuration
+/// puts the tools, and again with tools that only turn the hands, which the GPU reads without a
+/// tool's arm. Without steps both devices read the same seeds; with the default steps each reads
+/// its own solutions.
 #[test]
 fn ik_errors_at_tools_match_cpu() {
     if setup().is_none() {
@@ -817,6 +818,7 @@ fn ik_errors_at_tools_match_cpu() {
     let robots = [
         common::two_pandas().unwrap(),
         Robot::load(common::asset("franka/franka_panda.urdf"), &stacked).unwrap(),
+        dense_two_ur5es(),
     ];
     let moved = [
         Pose::new(Vec3::new(0.1, -0.2, 0.4), Quat::from_rotation_y(0.7)),
@@ -1454,16 +1456,9 @@ fn public_all_pairs_self(
     }
 }
 
-/// Multi-cluster links (> 64 spheres/link, > 64 checked link pairs so the GPU enters
-/// `self_pair_collision`) match an independent all-pairs reference and CPU across cost, gradient,
-/// exact clearance (same winning link pair), named contacts, and IK, at both multi-lane and
-/// single-lane GPU batch sizes — covering overlapping cluster bounds, links in contact, a quartic
-/// mimic joint, and a dense held object attached to a clustered link.
-#[test]
-fn clustered_links_match_all_pairs_and_cpu() {
-    let Some(_) = setup() else {
-        return;
-    };
+/// Two UR5e arms of 512 spheres each, whose larger links hold more than 64 and so are clustered,
+/// and whose link pairs are more than 64, so that the GPU stores their frames.
+fn dense_two_ur5es() -> Robot {
     let ur5e_path = common::asset("ur5e/ur_description/urdf/ur5e.urdf");
     let one = Robot::load(
         &ur5e_path,
@@ -1485,7 +1480,7 @@ fn clustered_links_match_all_pairs_and_cpu() {
         prefix: prefix.into(),
         base: Pose::new(Vec3::new(0.0, y, 0.0), Quat::IDENTITY),
     };
-    let two_ur5e = Robot::assemble(
+    Robot::assemble(
         &[arm("left_", 0.35), arm("right_", -0.35)],
         &RobotOptions {
             ee_links: vec!["left_tool0".into(), "right_tool0".into()],
@@ -1493,7 +1488,20 @@ fn clustered_links_match_all_pairs_and_cpu() {
             ..Default::default()
         },
     )
-    .expect("dense two-UR5e assembles");
+    .expect("dense two-UR5e assembles")
+}
+
+/// Multi-cluster links (> 64 spheres/link, > 64 checked link pairs so the GPU enters
+/// `self_pair_collision`) match an independent all-pairs reference and CPU across cost, gradient,
+/// exact clearance (same winning link pair), named contacts, and IK, at both multi-lane and
+/// single-lane GPU batch sizes — covering overlapping cluster bounds, links in contact, a quartic
+/// mimic joint, and a dense held object attached to a clustered link.
+#[test]
+fn clustered_links_match_all_pairs_and_cpu() {
+    let Some(_) = setup() else {
+        return;
+    };
+    let two_ur5e = dense_two_ur5es();
 
     // Pick a moving link with > 64 spheres to attach a dense (> 64 spheres) held object to.
     let clustered_link = two_ur5e
