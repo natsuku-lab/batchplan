@@ -1361,10 +1361,11 @@ fn self_pair_collision(
     if frames_in_aux {
         w += r"
 // Collision cost of the configuration last passed to fk(); with `gradient`, adds d(cost)/dq into
-// `grad`. Returns (cost, world clearance, self clearance). Callers pass `gradient`, `clearance`
-// and `ik_only` as constants, so the compiler drops unused branches from each kernel. With
-// `ik_only`, links and self-collision pairs that no joint in `moving_mask` moves are skipped (their
-// gradient on every moving joint is identically zero). Lane `lane` of LANES takes every LANES-th
+// `grad`. Returns (cost, world clearance, self clearance). Callers pass `gradient` as a constant,
+// and `specialize_kernels` writes their `clearance` and `ik_only` in as constants, so the compiler
+// drops unused branches from each kernel. With `ik_only`, links and self-collision pairs that no
+// joint in `moving_mask` moves are skipped (their gradient on every moving joint is identically
+// zero). Lane `lane` of LANES takes every LANES-th
 // sphere of a link and every LANES-th inner sphere of a cluster pair: all lanes run the same code
 // on different spheres. Each returns its part; group_collision and group_grad combine the lanes.
 fn collision(
@@ -2638,12 +2639,16 @@ fn kernels_staged(
     Ok(kernels)
 }
 
-/// Specializes `kernels.wgsl` for stored-frame robots (`frames_in_aux`) so robots whose frames
-/// live in registers keep the base `kernels.wgsl` source verbatim. With these changes in the text
-/// every robot shares, behind constants that fold for the others, the Panda's GPU plans of 16 and
-/// 256 problems past obstacles took 1.3 to 2.1% longer on a Radeon 8060S (RADV) and its IK of
-/// 1,000 targets 6.3 to 7.4% longer at the lower quartile, in two alternated rounds against the
-/// text without them; on an M3 Max (Metal) they moved under 1% either way.
+/// `kernels.wgsl` as a robot whose frames are stored (`frames_in_aux`) compiles it; every other
+/// robot compiles the file as it is. Each rewrite asserts how many times its text appears, so one
+/// that stops matching fails the first build of such a robot. The rewrites stay out of the shared
+/// text because there, behind constants that fold them away for the other robots, they still cost
+/// those robots time on RADV: written into `kernels.wgsl` (`4784b8a` against `b5f5dc4` without
+/// them), they made the Panda's GPU `plan` of 16 and 256 problems from its default configuration
+/// past a ball at each hand's halfway pose (4 seeds) 1.3 to 2.1% slower on a Radeon 8060S (RADV),
+/// and its GPU `solve_ik` of 1,000 reachable targets 6.3 to 7.4% slower at the lower quartile, in
+/// two alternated rounds; on an M3 Max (Metal) they moved under 1% either way. They can go into
+/// the shared text when those two runs read the same on RADV with them there.
 fn specialize_kernels(source: &str, frames_in_aux: bool, use_move_mask: bool) -> Cow<'_, str> {
     if !frames_in_aux {
         return Cow::Borrowed(source);
@@ -2657,6 +2662,9 @@ fn specialize_kernels(source: &str, frames_in_aux: bool, use_move_mask: bool) ->
         *s = s.replace(from, to);
     };
     let mut s = source.to_owned();
+    // IK's push skips the links and link pairs no moving joint moves (`ik_only`) by the mask
+    // `set_move_mask` takes of `moving` once `load_goals` has cleared the joints held; only
+    // clustered robots of several hands have it (`robot_wgsl`).
     if use_move_mask {
         replace_exact(
             &mut s,
@@ -2665,6 +2673,11 @@ fn specialize_kernels(source: &str, frames_in_aux: bool, use_move_mask: bool) ->
             1,
         );
     }
+    // A stored-frame robot's `collision` takes two more constants after `gradient`: `clearance`,
+    // whether the caller reads the clearances (only `evaluate_main` and `clearance_main` do), and
+    // `ik_only`, for IK's push, which reads the gradient on moving joints alone. In order:
+    // `ik_step`, `evaluate_main`, `clearance_main`, `traj_costs`' two (the cost alone) and
+    // `sample_gradient`.
     replace_exact(
         &mut s,
         "collision(cfg, world, P.w_world, P.w_self, P.margin, P.self_margin, true, lane);",
@@ -2695,6 +2708,12 @@ fn specialize_kernels(source: &str, frames_in_aux: bool, use_move_mask: bool) ->
         "collision(cfg, item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, true, false, false, lane);",
         1,
     );
+    // Where frames are stored, lane 0 alone runs FK and takes the IK step, and the other lanes
+    // read the stored frames, not `q`, except that a gradient takes a non-linear mimic joint's rate
+    // at `q` in every lane. So without such a joint `lead` gives the other lanes nothing, and `q`
+    // is loaded in lane 0 alone: in `evaluate_main`, `ik_main` and `traj_samples`, which take a
+    // gradient, unless HAS_NONLINEAR_MIMICS; in `clearance_main` and `traj_costs`' line search,
+    // which take none, always. A kernel changed to read `q` past lane 0 must be changed here too.
     replace_exact(
         &mut s,
         "fn lead(lid: u32) {\n    let lanes = LANES;\n    if (lanes == 1u) {\n        return;\n    }",

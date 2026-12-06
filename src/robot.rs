@@ -455,15 +455,16 @@ impl Default for RobotOptions {
 }
 
 /// Maximum spheres per spatial bounding cluster on a link (four `SHARED_LANES` GPU passes per full
-/// cluster). Of 8, 16, 32 and 64, 32 gave the fastest GPU IK, 2 to 20% faster than the others at
-/// 1 to 100 targets with one hand aimed and with two, and stayed within 2% of 16 on the CPU: on a
-/// two-arm robot outside the repository whose links hold up to a few hundred spheres, on a Radeon
-/// 8060S (RADV) and an M3 Max (Metal), best of three alternated rounds.
+/// cluster). Of 8, 16, 32 and 64, 32 gave the fastest GPU IK on a Radeon 8060S (RADV) and an M3
+/// Max (Metal), taking 2 to 20% less time than the others at 1 to 100 targets with one hand aimed
+/// and with two, and its CPU IK of 100 targets with one hand aimed took within 2% of 16's on both
+/// machines: on a two-arm robot outside the repository of 1,050 spheres, up to 235 on a link, best
+/// of three alternated rounds.
 pub(crate) const CLUSTER_SIZE: usize = 32;
 /// Links with at most this many spheres stay a single un-reordered cluster, so small robots keep
 /// their exact sphere order and results, and medium links no small trailing cluster: with links of
-/// 33 to 64 spheres split in two (a minimum of 32), the same robot's GPU IK took up to 5.5% longer
-/// on RADV and no less on Metal.
+/// 33 to 64 spheres split in two (a minimum of 32), the same robot's GPU IK, whose links include
+/// one of 34 spheres, took up to 5.5% longer on RADV and 0 to 0.9% longer on Metal.
 pub(crate) const CLUSTER_MIN: usize = 2 * CLUSTER_SIZE;
 
 /// Spatially partitions `spheres` in place into balanced `CLUSTER_SIZE`-aligned chunks by

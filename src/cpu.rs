@@ -602,8 +602,8 @@ macro_rules! world_sphere {
 
 /// Collision cost of the configuration behind `fk`; adds d(cost)/dq into `grad`.
 /// Without `GRADIENT` only the cost and clearances are computed, as the WGSL `gradient` flag does.
-/// Without `CLEARANCE` the self clearance returned is not the nearest pair's: sphere pairs that
-/// cannot add to the cost are skipped, and it is at least the nearest pair's.
+/// Without `CLEARANCE` callers must not read the self clearance it returns: sphere pairs that
+/// cannot add to the cost are skipped, and on a robot with a split link none of them lowers it.
 // Inlined into every caller: once the cost-only form had two callers, LLVM stopped inlining it into
 // the line search, which cost 5% of CPU planning.
 #[inline(always)]
@@ -980,7 +980,7 @@ fn self_collision_clustered<const GRADIENT: bool, const CLEARANCE: bool>(
                         }
                     } else {
                         let reach = slack_gate + cb_r + ra_s;
-                        if reach < 0.0 || (sc[a] - cb_c).length_squared() > reach * reach {
+                        if (sc[a] - cb_c).length_squared() > reach * reach {
                             continue;
                         }
                     }
