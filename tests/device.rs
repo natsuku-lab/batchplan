@@ -1532,43 +1532,75 @@ fn refines_the_nearest(o: IkOptions) {
     }
 }
 
-/// A problem's IK solves alike alone and in a batch: each problem draws its random seeds alike.
+/// A problem's IK solves alike alone and in a batch, its joints, errors and success to the bit:
+/// each problem draws its random seeds alike, and a problem without a tool reads its errors alike
+/// beside problems with tools. On a Panda, and on a Panda with a second hand at its fourth link,
+/// whose hands IK stacks.
 #[test]
 fn ik_does_not_depend_on_the_batch() {
-    let robot = common::panda().unwrap();
-    let n = robot.dof();
+    let stacked = RobotOptions {
+        ee_links: vec!["panda_hand".into(), "panda_link4".into()],
+        ..common::panda_options()
+    };
+    let path = common::asset("franka/franka_panda.urdf");
+    let robots = [
+        common::panda().unwrap(),
+        Robot::load(&path, &stacked).unwrap(),
+    ];
     let scene = [common::tabletop(&mut Rng::new(4))];
-    let mut rng = Rng::new(9);
-    let problems: Vec<IkProblem> = (0..8)
-        .map(|_| IkProblem::new(0, common::grasp_target(&scene[0], &mut rng)))
-        .collect();
+    let tool = Pose::new(Vec3::new(0.0, 0.1, 0.3), Quat::from_rotation_x(0.4));
     let o = IkOptions::default();
-    for d in common::devices(&robot) {
-        let worlds = d.upload(&scene).unwrap();
-        let batch = batchplan::solve_ik(&d, &worlds, &problems, &o).unwrap();
-        for (i, p) in problems.iter().enumerate() {
-            let alone = batchplan::solve_ik(&d, &worlds, std::slice::from_ref(p), &o).unwrap();
-            let items = i * o.seeds..(i + 1) * o.seeds;
-            assert_eq!(
-                alone.q,
-                batch.q[items.start * n..items.end * n],
-                "{}: problem {i}",
-                d.name()
-            );
-            assert_eq!(alone.success, batch.success[items], "{}", d.name());
+    for robot in &robots {
+        let (n, hands) = (robot.dof(), robot.hands());
+        let mut rng = Rng::new(9);
+        // Each problem aims the hands where a random configuration puts them, every other one a
+        // tool on each hand.
+        let problems: Vec<IkProblem> = (0..16)
+            .map(|i| {
+                let q: Vec<f32> = (0..n)
+                    .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
+                    .collect();
+                let tool = (i % 2 == 1).then_some(tool);
+                let at = |h| {
+                    robot
+                        .ee_pose(&q, h)
+                        .mul_pose(tool.unwrap_or(Pose::IDENTITY))
+                };
+                IkProblem {
+                    targets: (0..hands).map(|h| Some(at(h))).collect(),
+                    tool_offsets: tool.map_or(vec![], |tool| vec![Some(tool); hands]),
+                    ..IkProblem::new(0, Pose::IDENTITY)
+                }
+            })
+            .collect();
+        for d in common::devices(robot) {
+            let worlds = d.upload(&scene).unwrap();
+            let batch = batchplan::solve_ik(&d, &worlds, &problems, &o).unwrap();
+            for (i, p) in problems.iter().enumerate() {
+                let alone = batchplan::solve_ik(&d, &worlds, std::slice::from_ref(p), &o).unwrap();
+                let items = i * o.seeds..(i + 1) * o.seeds;
+                let name = format!("{}, {}: problem {i}", robot.name(), d.name());
+                let joints = &batch.q[items.start * n..items.end * n];
+                assert_eq!(alone.q, joints, "{name}'s joints");
+                let errors = &batch.position_error[items.clone()];
+                assert_eq!(alone.position_error, errors, "{name}'s position errors");
+                let errors = &batch.rotation_error[items.clone()];
+                assert_eq!(alone.rotation_error, errors, "{name}'s rotation errors");
+                assert_eq!(alone.success, batch.success[items], "{name}'s successes");
+            }
+            // Unmoved, each seed is where it starts: problems that differ start from random seeds
+            // of their own, and a problem given twice from the same ones.
+            let unmoved = IkOptions { iterations: 0, ..o };
+            let twice = [
+                problems[0].clone(),
+                problems[1].clone(),
+                problems[0].clone(),
+            ];
+            let starts = batchplan::solve_ik(&d, &worlds, &twice, &unmoved).unwrap();
+            let random = |problem: usize| starts.solution(problem * o.seeds + 1).to_vec();
+            assert_ne!(random(0), random(1), "{}", d.name());
+            assert_eq!(random(0), random(2), "{}", d.name());
         }
-        // Unmoved, each seed is where it starts: problems that differ start from random seeds of
-        // their own, and a problem given twice from the same ones.
-        let unmoved = IkOptions { iterations: 0, ..o };
-        let twice = [
-            problems[0].clone(),
-            problems[1].clone(),
-            problems[0].clone(),
-        ];
-        let starts = batchplan::solve_ik(&d, &worlds, &twice, &unmoved).unwrap();
-        let random = |problem: usize| starts.solution(problem * o.seeds + 1).to_vec();
-        assert_ne!(random(0), random(1), "{}", d.name());
-        assert_eq!(random(0), random(2), "{}", d.name());
     }
 }
 
