@@ -1,15 +1,17 @@
-//! What the default sphere budget costs on the robots it raises past 64: two UR5e arms a metre
+//! What a sphere budget costs on the robots the default one raises past 64: two UR5e arms a metre
 //! apart, two Pandas 70 cm apart with their fingers held open, and a UR5e carrying the 2F-85. Each
-//! is fitted at a budget of 64 or at the budget derived from it (`SphereOptions::budget` `None`)
-//! and reports its spheres, how far they reach past the meshes (`qualify`; with `--pairs`, also
-//! the pairs ignored for overlapping at rest and how many of those meet), the share of 100,000
-//! configurations drawn uniformly within the joint limits that its spheres call free of
-//! self-collision, and the time to load. Then, on the CPU and on a GPU when there is one, the best
-//! of five runs after one: `evaluate` of those 100,000 configurations, IK with the default options
-//! (the push away from collisions among them) for 100 targets of every hand, each its pose at a
-//! configuration of the draw free at both budgets, and plans of 16 between such configurations,
-//! so both budgets solve the same problems. Every world is empty, so what is checked is the robot
-//! against itself. Compare the two budgets by running them in turn.
+//! is fitted at the budget given, a sphere count or the one derived (`SphereOptions::budget`
+//! `None`), and reports its spheres, the most on a link, how far they reach past the meshes
+//! (`qualify`; with `--pairs`, also the pairs ignored for overlapping at rest and how many of
+//! those meet), the share of 100,000 configurations drawn uniformly within the joint limits that
+//! its spheres call free of self-collision, and the time to load. Then, on the CPU and on a GPU
+//! when there is one, the best of five runs after one: `evaluate` of those 100,000
+//! configurations, IK with the default options (the push away from collisions among them) for 100
+//! targets of every hand, each its pose at a configuration of the draw free both at the budget
+//! given and at a second one (the derived budget, or 64 when the derived is given), and plans of
+//! 16 between such configurations, so that either budget solves the same problems. Every world is
+//! empty, so what is checked is the robot against itself. Compare two budgets, or two builds at
+//! one budget, by running them in turn.
 //!
 //!   cargo run --release --example sphere_budget -- <derived|N> [robot] [--pairs]
 //!

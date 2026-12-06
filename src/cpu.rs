@@ -806,12 +806,10 @@ fn collision<const GRADIENT: bool, const CLEARANCE: bool>(
 }
 
 /// `collision`'s self-collision pass for robots where at least one link spans multiple spatial
-/// clusters (`> CLUSTER_MIN` spheres). Factored out (taking and returning `(cost, smin, touched)`
-/// by value, as `primitive_run_guarded` does) and branched on once outside the link-pair loop:
-/// checking per link pair slowed two-Pandas CPU IK at 100 and 1,000 targets by 3–4% median on
-/// Ryzen (1-CGU and 16-CGU), while factoring by value restores parity (0 to -2%) and gives 4.6× on
-/// `evaluate` and 3.1× on IK for two UR5e arms at 1,024 spheres. Removing `#[inline(never)]`
-/// measured within 0.3% on both 1-CGU and 16-CGU, so it is omitted.
+/// clusters (`> CLUSTER_MIN` spheres). It takes and returns `(cost, smin, touched)` by value, as
+/// `primitive_run_guarded` does, and `collision` branches to it once, outside the link-pair loop:
+/// a branch per link pair took 3–4% (median) of two Pandas' CPU IK at 100 and 1,000 targets on a
+/// Ryzen AI Max+ 395, at one codegen unit and at sixteen.
 fn self_collision_clustered<const GRADIENT: bool, const CLEARANCE: bool>(
     robot: &Robot,
     w: &CollisionWeights,

@@ -334,18 +334,6 @@ fn wg_frame_bytes(n_stored: usize) -> usize {
     (WORKGROUP / SHARED_LANES) as usize * n_stored * FRAME_FLOATS * 4
 }
 
-/// Whether `robot`'s multi-lane collision kernels keep their workgroup's frames in workgroup
-/// memory: where they fit with `grads` (`staged` joints a thread) and `partial` in half the
-/// adapter's `room`, so that a second workgroup fits beside each. Eight UR5es' 37 KiB in the 64
-/// KiB of a Radeon 8060S (RADV) took IK of 100 targets 334 ms where their frames in device memory
-/// took 141, and `evaluate` of 4,096 configurations 9.4 ms where it took 3.4 (four rounds
-/// alternated).
-///
-/// Frames always in device memory, measured the same way, were never slower on the Radeon (plans
-/// of 16 problems for two Pandas 47.5 ms against 58.1, `evaluate` of 4,096 configurations of four
-/// UR5es 0.69 against 1.08) and mixed on an M4 Pro: IK with the push at 10 targets for two Pandas
-/// 5.00 against 4.46 ms, but their plans of 16 problems 112.7 against 128.3 and four UR5es'
-/// `evaluate` of 4,096 1.70 against 2.38.
 /// Whether `robot`'s GPU kernels store placed link frames in `aux` (or `wg_frames`) and loop over
 /// `self_link_pairs` instead of unrolling one block per pair: true when a robot has more than
 /// `UNROLLED_LINK_PAIRS` checked link pairs, or when any of its own (non-attached) links spans
@@ -358,6 +346,18 @@ fn uses_frames(robot: &Robot) -> bool {
     robot.self_link_pairs.len() > UNROLLED_LINK_PAIRS || robot.has_robot_clusters()
 }
 
+/// Whether `robot`'s multi-lane collision kernels keep their workgroup's frames in workgroup
+/// memory: where they fit with `grads` (`staged` joints a thread) and `partial` in half the
+/// adapter's `room`, so that a second workgroup fits beside each. Eight UR5es' 37 KiB in the 64
+/// KiB of a Radeon 8060S (RADV) took IK of 100 targets 334 ms where their frames in device memory
+/// took 141, and `evaluate` of 4,096 configurations 9.4 ms where it took 3.4 (four rounds
+/// alternated).
+///
+/// Frames always in device memory, measured the same way, were never slower on the Radeon (plans
+/// of 16 problems for two Pandas 47.5 ms against 58.1, `evaluate` of 4,096 configurations of four
+/// UR5es 0.69 against 1.08) and mixed on an M4 Pro: IK with the push at 10 targets for two Pandas
+/// 5.00 against 4.46 ms, but their plans of 16 problems 112.7 against 128.3 and four UR5es'
+/// `evaluate` of 4,096 1.70 against 2.38.
 fn use_wg_frames(robot: &Robot, staged: usize, room: u32) -> bool {
     if !uses_frames(robot) {
         return false;
@@ -369,11 +369,13 @@ fn use_wg_frames(robot: &Robot, staged: usize, room: u32) -> bool {
 
 /// The robot-specific part of the kernels: forward kinematics, the end effector's Jacobian,
 /// projecting a link's collision wrench onto its ancestor joints, and the collision cost, written
-/// out link by link. For robots up to `UNROLLED_LINK_PAIRS`, each link's frame (`rot_i`, `pos_i`)
-/// is its own private variable indexed only by constants, so it stays in registers; for larger
-/// robots, compact placed frames (bounding center, two rotation columns, translation for used links
-/// only) live in `aux` (and in `wg_frames` when `wg_frames` is true and `LANES > 1`) in
-/// workgroup-coalesced slices, avoiding private arrays indexed at run time and register spills.
+/// out link by link. For a robot whose frames are not stored (`uses_frames`: at most
+/// `UNROLLED_LINK_PAIRS` checked link pairs and no link of its own split into clusters), each
+/// link's frame (`rot_i`, `pos_i`) is its own private variable indexed only by constants, so it
+/// stays in registers; for the others, compact placed frames (bounding center, two rotation
+/// columns, translation for used links only) live in `aux` (and in `wg_frames` when `wg_frames` is
+/// true and `LANES > 1`) in workgroup-coalesced slices, avoiding private arrays indexed at run time
+/// and register spills.
 /// Sphere and sphere-pair ranges are read from the buffers, so robots that differ only in their
 /// spheres, as in those of what they hold, share kernels.
 #[cfg(test)]

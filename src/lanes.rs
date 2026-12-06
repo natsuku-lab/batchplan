@@ -866,9 +866,9 @@ impl Lanes {
     }
 
     /// `clearance`'s self-collision pass for robots where at least one link spans multiple spatial
-    /// clusters (`> CLUSTER_MIN` spheres). Factored out and gated once on `self.has_clusters` so
-    /// single-cluster robots skip cluster scratch placement and keep exact single-cluster loop
-    /// codegen (restoring 3–4% median on two-Pandas CPU IK at 100 and 1,000 targets).
+    /// clusters (`> CLUSTER_MIN` spheres), chosen once on `self.has_clusters`: a robot without
+    /// clusters places no cluster bounds and runs its own loop, where checking per link pair took
+    /// 3–4% (median) of two Pandas' CPU IK at 100 and 1,000 targets.
     fn self_clearance_clustered<S: Simd>(&self, simd: S, s: &mut LaneScratch) -> F<S> {
         simd.vectorize(
             #[inline(always)]
