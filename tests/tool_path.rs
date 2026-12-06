@@ -1128,7 +1128,8 @@ fn tool_offset_and_for_held_targets_in_follow_plan_and_ik() {
         let q_ik = ik.best(0).expect("for_held_offset IK solves");
         let reached_spout = held.object_pose(&robot, q_ik).mul_pose(spout_in_mug);
         assert!(
-            reached_spout.position.distance(target_spout.position) < 2e-3,
+            reached_spout.position.distance(target_spout.position)
+                < IkOptions::default().position_tolerance,
             "{}: IK spout error {}",
             d.name(),
             reached_spout.position.distance(target_spout.position)
