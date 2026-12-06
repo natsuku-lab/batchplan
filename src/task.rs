@@ -2579,8 +2579,8 @@ fn solve(
 }
 
 /// Why IK found nothing for the candidates `solved` (their IK, problem by candidate) has no
-/// solution for ([`ik::failures`]): a pose out of reach, with how near each hand came, or one
-/// reached only in collision, with what collides.
+/// solution for ([`ik::failures`]). A free configuration found only without the push leaves the
+/// candidate stopped at reach with the hand errors from its own solve.
 fn classify(
     device: &Device,
     worlds: &Worlds,
@@ -2597,7 +2597,9 @@ fn classify(
                 c.stop = Some(ToolPathStop::Collision { at });
                 c.contacts = contacts;
             }
-            Some(IkFailure::Unreachable { hands }) => {
+            Some(
+                IkFailure::Unreachable { hands } | IkFailure::ReachedWithoutPush { hands, .. },
+            ) => {
                 c.stop = Some(ToolPathStop::Unreachable {
                     at,
                     waypoint: None,
