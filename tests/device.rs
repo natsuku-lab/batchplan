@@ -1541,7 +1541,8 @@ fn refines_the_nearest(o: IkOptions) {
 /// whichever way a GPU takes the batch, and its reasons solve it, without the push as well, so it
 /// is out of reach nearer than any seed starts. The bound is of the hand's own frame, which a tool
 /// offset moves: a tool's pose past it, where the hand's is in reach, solves, and one in reach,
-/// where the hand's is past it, is solved by its reasons.
+/// where the hand's is past it, is solved by its reasons. Problems with tools in reach come back
+/// alike beside problems past reach, whose tools read their errors where they start.
 #[test]
 fn ik_does_not_depend_on_the_batch() {
     let stacked = RobotOptions {
@@ -1846,6 +1847,79 @@ fn ik_does_not_depend_on_the_batch() {
             "{}: {hands:?}",
             d.name()
         );
+    }
+    // With tools: problems in reach, each with a tool on the hand, beside problems past reach,
+    // every other one a tool's pose past it, come back to the bit as beside problems in reach in
+    // their place, at a GPU's shared lanes (eight problems) and at its single lane (eighty); those
+    // past reach as with no iterations, a tool's position error read at the tool. A tool's pose
+    // past the hand's bound, where the hand's own pose is in reach, is not past reach.
+    let grip = Pose::new(Vec3::new(0.0, 0.1, 0.3), Quat::from_rotation_x(0.4));
+    let gripping = |hand: Pose| IkProblem {
+        tool_offsets: vec![Some(grip)],
+        ..IkProblem::new(0, hand.mul_pose(grip))
+    };
+    let hand_at = |p: &IkProblem| p.targets[0].expect("a target");
+    let past_with_tools: Vec<IkProblem> = (far.iter().enumerate())
+        .map(|(i, p)| {
+            if i == 0 {
+                tools[0].clone()
+            } else if i % 2 == 1 {
+                let hand = hand_at(p);
+                assert!(
+                    bound.excludes_at(hand, grip.position, &o),
+                    "the tool's pose is past reach"
+                );
+                gripping(hand)
+            } else {
+                p.clone()
+            }
+        })
+        .collect();
+    let gripped: Vec<IkProblem> = problems.iter().map(|p| gripping(hand_at(p))).collect();
+    let with_tools: Vec<IkProblem> = (gripped.iter().zip(&past_with_tools))
+        .flat_map(|(near, far)| [near.clone(), far.clone()])
+        .collect();
+    let none_frozen: Vec<IkProblem> = (gripped.iter().enumerate())
+        .flat_map(|(i, near)| {
+            let beside = if i == 0 { &tools[0] } else { near };
+            [near.clone(), beside.clone()]
+        })
+        .collect();
+    for d in common::devices(&robot) {
+        let worlds = d.upload(&scene).unwrap();
+        for count in [8, with_tools.len()] {
+            let mixed = batchplan::solve_ik(&d, &worlds, &with_tools[..count], &o).unwrap();
+            let reference = batchplan::solve_ik(&d, &worlds, &none_frozen[..count], &o).unwrap();
+            let past = &past_with_tools[1..count / 2];
+            let only_past = batchplan::solve_ik(&d, &worlds, past, &o).unwrap();
+            let drawn = batchplan::solve_ik(&d, &worlds, &with_tools[..count], &unmoved).unwrap();
+            let name = format!("{}, {count} problems", d.name());
+            for p in (0..count).step_by(2).chain([1]) {
+                assert!(same_bits(&reference, p, &mixed, p), "{name}: problem {p}");
+            }
+            let moved = |p: usize| {
+                let items = p * o.seeds * n..(p + 1) * o.seeds * n;
+                mixed.q[items.clone()] != drawn.q[items]
+            };
+            assert!(moved(1), "{name}: the hand's pose is in reach");
+            for (j, problem) in past.iter().enumerate() {
+                let p = 2 * j + 3;
+                assert!(same_bits(&only_past, j, &mixed, p), "{name}: problem {p}");
+                assert!(!moved(p), "{name}: problem {p} takes no steps");
+                let target = problem.targets[0].expect("a target");
+                let tool = problem.tool_offsets.first().copied().flatten();
+                for item in p * o.seeds..(p + 1) * o.seeds {
+                    let at = robot.ee_pose(mixed.solution(item), 0);
+                    let at = at.mul_pose(tool.unwrap_or(Pose::IDENTITY));
+                    let off = at.position.distance(target.position);
+                    assert!(
+                        (off - mixed.position_error[item]).abs() < 1e-5,
+                        "{name}: problem {p}, seed {item} measured {}, {off} off",
+                        mixed.position_error[item]
+                    );
+                }
+            }
+        }
     }
     // So too for a robot whose frames are stored (two Pandas, past 64 link pairs), whose
     // self-clearances a GPU rounds by its lane count: a problem past reach beside 65 in reach
