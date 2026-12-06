@@ -105,6 +105,17 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   hand (`Held::also`) is still solved only once every tracked hand reached its pose, and where
   one misses is listed where the step began. The path itself is unchanged, and the extra solves
   run only at a stop.
+- A tool path with a `PoseTolerance` looser than the path's precisions, along the target's axes
+  or the world's, stops as `ToolPathStop::Unreachable` less often where it can go on. Each
+  iteration of a step's solve took only the axes past their bands, so its motion pushed others
+  out, which the next took by turns until the iterations ran out; with `world_position` on a
+  hand pitched off the world's axes, this stopped paths that went through with the target's axes
+  or no tolerance. An axis inside its band that an iteration would push out is now held at the
+  band's edge, and a swing inside its cone at the cone's edge on its way out, so such paths take
+  another motion within their bands: in random trials, far more that stopped now go through than
+  the reverse (a few that went through now stop, near a singularity, at a joint's limit or with
+  joints held), and fewer that went through now meet a collision than collided and now go
+  through. A path with no tolerance moves exactly as before.
 
 ## [0.17.0] - 2026-12-02
 

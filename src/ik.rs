@@ -321,6 +321,11 @@ impl IkResult {
 /// misses there, other than the one of those that misses most, the seed nearest its own target of
 /// those where it converges, where any does, so the hands of one failure need not be measured at
 /// one configuration.
+///
+/// For a hand under a tool path's [`PoseTolerance`](crate::PoseTolerance), both errors count the
+/// slack of its bands and the whole of its free axes, so a hand within its bands can read far from
+/// its target: `converged` is the test, each constrained axis within its band to the IK's
+/// tolerances.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct HandResidual {

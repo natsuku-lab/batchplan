@@ -309,7 +309,7 @@ fn add_dof(a: array<f32, MAX_DOF>, b: array<f32, MAX_DOF>) -> array<f32, MAX_DOF
 }
 
 // Factors the stacked hands' m x m damped normal matrix in `chol` in place (Cholesky, lower).
-// Mirrors `chol` in cpu.rs.
+// Mirrors `chol_rows` in cpu.rs.
 fn factor(m: u32) {
     for (var i = 0u; i < m; i++) {
         for (var j = 0u; j <= i; j++) {
@@ -326,7 +326,8 @@ fn factor(m: u32) {
     }
 }
 
-// (J J^T + damping^2 I)^-1 b for the m rows factored in `chol`. Mirrors `chol_solve` in cpu.rs.
+// (J J^T + damping^2 I)^-1 b for the m rows factored in `chol`.
+// Mirrors `chol_solve_rows` in cpu.rs.
 fn solve(b: array<f32, STACK>, m: u32) -> array<f32, STACK> {
     var x = b;
     for (var i = 0u; i < m; i++) {
@@ -421,7 +422,7 @@ fn stack_system(cfg: u32, target_base: u32) -> u32 {
 }
 
 // (J J^T + damping^2 I)^-1 b for the m stacked rows factored in chol, then J^T of that.
-// Mirrors cpu.rs's `chol_solve` and `add_jt`.
+// Mirrors cpu.rs's `chol_solve_rows` and `add_jt`.
 fn stack_solve(b: array<f32, STACK>, m: u32) -> array<f32, MAX_DOF> {
     let x = solve(b, m);
     var out4: array<vec4<f32>, DOF4>;
