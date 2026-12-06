@@ -435,3 +435,62 @@ fn a_hand_within_its_tolerances_at_a_seed_reads_converged() {
         }
     }
 }
+
+/// A failure out of reach leaves a hand short: the one that misses most of those that miss where
+/// the seeds come nearest all the targets, though a hand within its tolerances there misses by
+/// more. On one joint that turns two hands, 10 m and 30 cm out, up to 6 mrad: the far hand's pose
+/// is where the joint is at 0 but turned 9 mrad, within the rotation tolerance; the near hand's is
+/// 1.5 mm to one side, which it comes within a millimetre of past 1.7 mrad, where the far hand is
+/// 17 mm off. Without IK steps the seeds stay where they are drawn, and the seed at 0 is nearest.
+#[test]
+fn an_unreachable_failure_leaves_a_hand_short() {
+    let urdf = r#"<robot name="near_and_far">
+      <link name="base"/><link name="arm"/><link name="far"/><link name="near"/>
+      <joint name="turn" type="revolute"><parent link="base"/><child link="arm"/>
+        <axis xyz="0 0 1"/><limit lower="0" upper="0.006" velocity="1" effort="1"/></joint>
+      <joint name="to_far" type="fixed"><parent link="arm"/><child link="far"/>
+        <origin xyz="10 0 0"/></joint>
+      <joint name="to_near" type="fixed"><parent link="arm"/><child link="near"/>
+        <origin xyz="0.3 0 0"/></joint>
+    </robot>"#;
+    let options = RobotOptions {
+        ee_links: vec!["far".into(), "near".into()],
+        ..RobotOptions::default()
+    };
+    let robot = Robot::from_urdf(urdf, &options).unwrap();
+    let o = IkOptions {
+        iterations: 0,
+        collision_step: 0.0,
+        ..IkOptions::default()
+    };
+    let problem = IkProblem {
+        targets: vec![
+            Some(Pose::new(
+                Vec3::new(10.0, 0.0, 0.0),
+                Quat::from_rotation_z(-0.009),
+            )),
+            Some(Pose::new(Vec3::new(0.3, 0.0015, 0.0), Quat::IDENTITY)),
+        ],
+        seed: Some(vec![0.0]),
+        ..IkProblem::new(0, Pose::IDENTITY)
+    };
+    for d in common::devices(&robot) {
+        let name = d.name();
+        let worlds = d.upload(&[World::default()]).unwrap();
+        let result = batchplan::solve_ik(&d, &worlds, std::slice::from_ref(&problem), &o).unwrap();
+        let near_alone = (0..o.seeds)
+            .filter(|&k| result.solution(k)[0] > 0.0017)
+            .count();
+        assert!(
+            near_alone > 0,
+            "{name}: no seed where the near hand alone arrives"
+        );
+        let failure = &batchplan::ik::failures(&d, &worlds, &result, &o).unwrap()[0];
+        assert!(
+            matches!(failure, Some(IkFailure::Unreachable { hands })
+                if hands[0].converged && !hands[1].converged),
+            "{name}: no seed reaches both, the near hand short where the seeds come nearest: \
+             {failure:?}"
+        );
+    }
+}

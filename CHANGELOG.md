@@ -62,11 +62,12 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 - **Breaking:** a pose out of reach says which hand misses and by how far.
   `PlanFailure::GoalUnreachable` and `IkFailure::Unreachable` carry `hands`, a `HandResidual` for
   each hand the IK targeted, in hand order: at the seed nearest the poses, but a hand that misses
-  there, other than the one that misses most, at the seed nearest its own pose of those where it
-  reaches it, where any does. So the hands not `converged` miss, the one with the largest error at
-  the seed nearest all the poses and any other at every seed. A task's candidate stopped at
-  `TaskStep::Reach` as `ToolPathStop::Unreachable` fills `hands` the same way, each entry naming
-  its hand (a handover's giver and taker, both hands of a pick by two). They are measured by
+  there, other than the one of those that misses most, at the seed nearest its own pose of those
+  where it reaches it, where any does. So where no seed reaches the poses, at least one hand is
+  not `converged`, and those not `converged` miss, the one with the largest error of those that
+  miss at the seed nearest all the poses and any other at every seed. A task's candidate stopped
+  at `TaskStep::Reach` as `ToolPathStop::Unreachable` fills `hands` the same way, each entry
+  naming its hand (a handover's giver and taker, both hands of a pick by two). They are measured by
   forward kinematics on the host, from configurations IK returned, only for what failed. Match the
   variants as `PlanFailure::GoalUnreachable { .. }` and `IkFailure::Unreachable { .. }`, or with
   `{ hands }` to read them. `HandResidual` now lives in `ik` (`batchplan::ik::HandResidual`;

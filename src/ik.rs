@@ -313,9 +313,9 @@ impl IkResult {
 /// Otherwise it is a seed of IK ([`IkFailure::Unreachable`],
 /// [`PlanFailure::GoalUnreachable`](crate::PlanFailure), and a task's candidate stopped at
 /// [`TaskStep::Reach`](crate::TaskStep)): the seed nearest all the targets, or for a hand that
-/// misses there, other than the one that misses most, the seed nearest its own target of those
-/// where it converges, where any does, so the hands of one failure need not be measured at one
-/// configuration.
+/// misses there, other than the one of those that misses most, the seed nearest its own target of
+/// those where it converges, where any does, so the hands of one failure need not be measured at
+/// one configuration.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct HandResidual {
@@ -385,12 +385,13 @@ pub enum IkFailure {
         /// one nearest the targets, whose largest position error over these hands plus
         /// `rotation_weight` times its largest rotation error is least ([`IkResult`]'s errors
         /// per seed, which the screening ranks seeds by), the first on a tie. A hand not
-        /// `converged` there, other than the one that misses most (the largest position error
-        /// plus `rotation_weight` times rotation error, the first on a tie), is measured instead
-        /// at the seed nearest its own target by that measure of those where it is `converged`,
-        /// where any is. So the hands not `converged` miss, the one with the largest error at the
-        /// seed nearest all the targets and any other at every seed, and a hand `converged`
-        /// reaches its pose at some seed: the hands' residuals need not be of one configuration.
+        /// `converged` there, other than the one of those that misses most (the largest position
+        /// error plus `rotation_weight` times rotation error, the first on a tie), is measured
+        /// instead at the seed nearest its own target by that measure of those where it is
+        /// `converged`, where any is. So at least one hand is not `converged`, and those not
+        /// `converged` miss, the one with the largest error of those that miss at the seed nearest
+        /// all the targets and any other at every seed, and a hand `converged` reaches its pose at
+        /// some seed: the hands' residuals need not be of one configuration.
         hands: Vec<HandResidual>,
     },
     /// Seeds reach the targets, but only in collision: what the one with the most clearance
@@ -482,9 +483,9 @@ pub fn failures(
 }
 
 /// Each hand problem `problem` of `result` targets, as [`IkFailure::Unreachable`] says: at the
-/// seed nearest the targets, but a hand that misses there, other than the one that misses most, at
-/// the seed nearest its own target. A seed within the tolerances, of all the targets or of the
-/// hand's, comes before any that is not: [`PlanFailure::GoalUnreachable`](crate::PlanFailure)
+/// seed nearest the targets, but a hand that misses there, other than the one of those that misses
+/// most, at the seed nearest its own target. A seed within the tolerances, of all the targets or of
+/// the hand's, comes before any that is not: [`PlanFailure::GoalUnreachable`](crate::PlanFailure)
 /// measures hands at seeds that reached them where no solution kept the constraints.
 pub(crate) fn nearest_hands(
     robot: &Robot,
@@ -522,10 +523,14 @@ pub(crate) fn nearest_hands(
     let mut hands: Vec<HandResidual> = (targeted.iter())
         .map(|&(hand, target, offset)| HandResidual::measured(robot, &fk, hand, offset, target, o))
         .collect();
-    // The hand that misses most is measured where all the targets come nearest, and only another
-    // that misses there is looked for at every seed: searching every hand made a handover of 336
-    // candidates, most stopped out of reach, take 179 ms where it took 172 on the CPU.
-    let most = (0..hands.len()).min_by(|&a, &b| off(&hands[b]).total_cmp(&off(&hands[a])));
+    // Of the hands that miss where all the targets come nearest, the one that misses most is
+    // measured there, so that one at least reads short (a hand within its tolerances there can
+    // miss by more), and only the others are looked for at every seed: searching every hand made
+    // a handover of 336 candidates, most stopped out of reach, take 179 ms where it took 172 on
+    // the CPU.
+    let most = (0..hands.len())
+        .filter(|&h| !hands[h].converged)
+        .min_by(|&a, &b| off(&hands[b]).total_cmp(&off(&hands[a])));
     let short: Vec<usize> = (0..hands.len())
         .filter(|&h| !hands[h].converged && Some(h) != most)
         .collect();
