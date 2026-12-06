@@ -66,6 +66,9 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Changed
 
+- A pick, place, handover, turn or pull whose IK misses a grasp or release goes on with the free
+  configuration `ik::failures` finds without the push away from obstacles, where the candidate
+  stopped at the reach as out of reach: a task that succeeded before can plan an earlier candidate.
 - **Breaking:** IK with a tool offset (`IkProblem::tool_offsets`, `PlanProblem::tool_offsets`,
   `for_held`, `for_held_offset`) meets its tolerances at the tool, where `HandResidual` and
   `follow` measure it, not at the hand's IK frame, which a turned hand can leave within them
