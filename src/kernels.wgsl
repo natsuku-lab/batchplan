@@ -814,30 +814,18 @@ fn ik_main(
         fk(at.x);
         var errors = vec2<f32>(0.0);
         for (var h = 0u; h < HANDS; h++) {
-            let t = target_base + h * 4u;
             if (STACKED) {
+                let t = target_base + h * 4u;
                 let gp = targets[t];
                 if (gp.w > 0.5) {
                     let gr = mat3x3<f32>(targets[t + 1u].xyz, targets[t + 2u].xyz, targets[t + 3u].xyz);
-                    let er = ee_rot(at.x, h);
-                    var ep = gp.xyz - ee_pos(at.x, h);
-                    let off = vec3<f32>(targets[t + 1u].w, targets[t + 2u].w, targets[t + 3u].w);
-                    if (any(off != vec3<f32>(0.0))) {
-                        ep += gr * off - er * off;
-                    }
-                    let pos_err = length(ep);
-                    let rot_err = rot_log(gr * transpose(er)).w;
+                    let pos_err = length(gp.xyz - ee_pos(at.x, h));
+                    let rot_err = rot_log(gr * transpose(ee_rot(at.x, h))).w;
                     errors = max(errors, vec2<f32>(pos_err, rot_err));
                 }
             } else if (goal_pos[h].w > 0.5) {
-                let er = ee_rot(at.x, h);
-                var ep = goal_pos[h].xyz - ee_pos(at.x, h);
-                let off = vec3<f32>(targets[t + 1u].w, targets[t + 2u].w, targets[t + 3u].w);
-                if (any(off != vec3<f32>(0.0))) {
-                    ep += goal_rot[h] * off - er * off;
-                }
-                let pos_err = length(ep);
-                let rot_err = rot_log(goal_rot[h] * transpose(er)).w;
+                let pos_err = length(goal_pos[h].xyz - ee_pos(at.x, h));
+                let rot_err = rot_log(goal_rot[h] * transpose(ee_rot(at.x, h))).w;
                 errors = max(errors, vec2<f32>(pos_err, rot_err));
             }
         }
