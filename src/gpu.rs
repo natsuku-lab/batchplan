@@ -3045,20 +3045,19 @@ impl Backend for GpuBackend {
 
     fn ik(
         &self,
-        worlds: &Worlds,
+        worlds_in: &Worlds,
         item_world: &[u32],
         targets: &[Option<Pose>],
         held: &[bool],
         q: &mut [f32],
         o: &IkOptions,
     ) -> Result<Vec<[f32; 4]>> {
-        let worlds: &GpuWorlds = worlds.prepared();
+        let worlds: &GpuWorlds = worlds_in.prepared();
         let (n, hands) = (self.robot.dof(), self.robot.hands());
         // Items to a problem, whose targets they share.
         let seeds = (item_world.len() * hands)
             .checked_div(targets.len())
             .unwrap_or(1);
-        let mut errors = Vec::with_capacity(item_world.len());
         let limit = if self.uses_frames() {
             let per_frame = self.frame_floats_per_cfg();
             let per_item = n + per_frame;
@@ -3068,10 +3067,80 @@ impl Backend for GpuBackend {
         } else {
             IK_CHUNK
         };
+        if o.screens() && seeds > limit {
+            // One problem's seeds do not fit a single binding: screen across chunks, pick each
+            // problem's `kept` seeds on the host as `ik_select` does, and finish only those.
+            let screen = IkOptions {
+                iterations: o.screening,
+                screening: 0,
+                ..*o
+            };
+            let mut errors = self.ik(worlds_in, item_world, targets, held, q, &screen)?;
+            let keep = o.kept.min(seeds);
+            if keep == 0 {
+                return Ok(errors);
+            }
+            let pushes = o.pushes() && !self.robot.spheres.is_empty();
+            let standing = |e: &[f32; 4]| {
+                if pushes {
+                    o.standing(e)
+                } else {
+                    o.standing(&[e[0], e[1], 0.0, 0.0])
+                }
+            };
+            let n_problems = item_world.len() / seeds;
+            let mut chosen = Vec::with_capacity(n_problems * keep);
+            let mut order: Vec<usize> = (0..seeds).collect();
+            for p in 0..n_problems {
+                let base = p * seeds;
+                order.iter_mut().enumerate().for_each(|(i, slot)| *slot = i);
+                order.sort_by(|&a, &b| {
+                    let sa = standing(&errors[base + a]);
+                    let sb = standing(&errors[base + b]);
+                    sa.0.cmp(&sb.0)
+                        .then_with(|| sa.1.total_cmp(&sb.1))
+                        .then_with(|| a.cmp(&b))
+                });
+                chosen.extend(order[..keep].iter().map(|&i| base + i));
+            }
+            let mut kept_world = Vec::with_capacity(chosen.len());
+            let mut kept_q = Vec::with_capacity(chosen.len() * n);
+            let mut kept_held = if held.is_empty() {
+                Vec::new()
+            } else {
+                Vec::with_capacity(chosen.len() * n)
+            };
+            for &idx in &chosen {
+                kept_world.push(item_world[idx]);
+                kept_q.extend_from_slice(&q[idx * n..(idx + 1) * n]);
+                if !held.is_empty() {
+                    kept_held.extend_from_slice(&held[idx * n..(idx + 1) * n]);
+                }
+            }
+            let finish = IkOptions {
+                iterations: o.iterations - o.screening,
+                screening: 0,
+                ..*o
+            };
+            let kept_errors = self.ik(
+                worlds_in,
+                &kept_world,
+                targets,
+                &kept_held,
+                &mut kept_q,
+                &finish,
+            )?;
+            for (slot, &idx) in chosen.iter().enumerate() {
+                q[idx * n..(idx + 1) * n].copy_from_slice(&kept_q[slot * n..(slot + 1) * n]);
+                errors[idx] = kept_errors[slot];
+            }
+            return Ok(errors);
+        }
+        let mut errors = Vec::with_capacity(item_world.len());
         // Seeds are chosen among a problem's (`IkOptions::screens`), so a chunk then holds whole
         // problems.
         let chunk = if o.screens() {
-            (limit / seeds * seeds).max(seeds)
+            limit / seeds * seeds
         } else {
             limit
         };
@@ -4573,6 +4642,131 @@ fn f() {
                 false => Err(e),
             }
         })
+    }
+
+    /// When screening is on and a single problem's seeds do not fit one storage-buffer binding,
+    /// `GpuBackend::ik` screens across chunks on the host and finishes only the kept seeds,
+    /// matching an unconstrained GPU device without exceeding `max_storage_buffer_binding_size`.
+    #[test]
+    fn ik_screening_handles_seeds_above_binding_limit() {
+        let robot = two_ur5es();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let mut all = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+        let described: Vec<_> = all.iter().map(|a| (a.get_info(), a.limits())).collect();
+        let picked = choose(&described, None).or_else(|e| {
+            if e.to_string().contains("software renderer") {
+                choose(&described, Some("llvmpipe"))
+            } else {
+                Err(e)
+            }
+        });
+        let adapter = match picked {
+            Ok(i) => all.swap_remove(i),
+            Err(e) if std::env::var("BATCHPLAN_REQUIRE_GPU").is_err() => {
+                eprintln!("skipping GPU: {e}");
+                return;
+            }
+            Err(e) => panic!("no GPU: {e}"),
+        };
+        let info = adapter.get_info();
+        let mut limits = adapter.limits();
+        limits.max_storage_buffer_binding_size =
+            limits.max_storage_buffer_binding_size.min(262_144);
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("batchplan-tight-binding"),
+            required_features: wgpu::Features::empty(),
+            required_limits: limits,
+            experimental_features: wgpu::ExperimentalFeatures::default(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+        }))
+        .expect("tight-limit GPU device");
+        let built = Arc::default();
+        let kernels = kernels_for(&device, &info, &built, &robot).expect("kernels build");
+        let buffers = RobotBuffers::new(&device, &robot).expect("buffers build");
+        let lanes = Arc::new(Lanes::new(&robot));
+        let pool = Arc::new(ThreadPoolBuilder::new().build().expect("pool builds"));
+        let tight = GpuBackend {
+            robot: robot.clone(),
+            info,
+            device,
+            queue,
+            kernels,
+            built,
+            buffers,
+            grids: Arc::default(),
+            grid_buffers: Arc::default(),
+            spare: Arc::default(),
+            lanes,
+            pool,
+        };
+        let n = robot.dof();
+        let seeds = 512usize;
+        let per_frame = tight.frame_floats_per_cfg();
+        let pad = WORKGROUP as usize * per_frame;
+        let fits = (tight.max_aux_floats().saturating_sub(pad) / (n + per_frame)).max(1);
+        assert!(
+            fits < seeds,
+            "tight binding must hold fewer than one problem's seeds: fits={fits}, seeds={seeds}"
+        );
+
+        let full = hardware_or_llvmpipe(&robot).expect("full GPU device");
+        let tight_dev = crate::Device::new(Box::new(tight));
+        let full_dev = crate::Device::new(Box::new(full));
+        let world = World::new(vec![Obstacle::cuboid(
+            Vec3::new(0.6, 0.0, 0.2),
+            Vec3::splat(0.1),
+        )]);
+        let w_tight = tight_dev
+            .upload(std::slice::from_ref(&world))
+            .expect("upload tight");
+        let w_full = full_dev
+            .upload(std::slice::from_ref(&world))
+            .expect("upload full");
+        let q0 = vec![0.3f32; n];
+        let mut q1 = vec![-0.25f32; n];
+        q1[1] = -0.6;
+        q1[2] = 0.5;
+        let problems = [
+            crate::IkProblem::new(0, robot.ee_pose(&q0, 0)),
+            crate::IkProblem::new(0, robot.ee_pose(&q1, 0)),
+        ];
+        let o = IkOptions {
+            seeds,
+            ..IkOptions::default()
+        };
+        assert!(o.screens());
+        let expected =
+            crate::solve_ik(&full_dev, &w_full, &problems, &o).expect("full GPU solve_ik");
+        let got = crate::solve_ik(&tight_dev, &w_tight, &problems, &o).expect("tight GPU solve_ik");
+        for p in 0..problems.len() {
+            let a = expected
+                .best(p)
+                .unwrap_or_else(|| panic!("full GPU solved problem {p}"));
+            let b = got
+                .best(p)
+                .unwrap_or_else(|| panic!("tight GPU solved problem {p}"));
+            let max_dq = a
+                .iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_dq < 1e-4,
+                "problem {p}: tight vs full best q diff {max_dq:.2e}"
+            );
+        }
+        let max_all_dq = expected
+            .q
+            .iter()
+            .zip(&got.q)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_all_dq < 1e-4,
+            "tight vs full all-seed q diff {max_all_dq:.2e}"
+        );
+        assert_eq!(expected.success, got.success);
     }
 
     /// An adapter as wgpu describes it, with limits that suffice or WebGPU's defaults.

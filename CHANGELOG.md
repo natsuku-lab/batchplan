@@ -91,6 +91,13 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Fixed
 
+- GPU `solve_ik` failed with a `wgpu` storage-buffer binding-size validation error when screening
+  was enabled (`IkOptions::screening` with `kept < seeds`) and one problem's `seeds` exceeded the
+  configurations that fit a single GPU chunk (for example, on a robot whose link frames live in
+  storage memory on an adapter with a small `max_storage_buffer_binding_size`): rounding the chunk
+  up to a whole problem oversized the binding. Such calls now run the screening steps in chunks,
+  rank each problem's seeds on the host, and finish the `kept` seeds in a second pass; calls whose
+  seeds fit a chunk run as before, to the bit.
 - A tool path stopped as `ToolPathStop::Unreachable` lists each tracked hand by its own solve: of
   hands that share no joint, those after the one that missed went unsolved and read a step short,
   not `converged`. Each is now solved for that step, so of the tracked hands, those not
