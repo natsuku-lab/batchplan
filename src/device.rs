@@ -354,11 +354,11 @@ impl Device {
     /// Pays now what the first calls would: builds the kernels a GPU builds when first needed (for
     /// constrained trajectory optimization, for distance grids and for IK's tool offsets), then
     /// runs one small call of each kind on the device's threads and GPU: a collision check, IK and
-    /// a step of trajectory optimization. Call it once after making the device and before timing anything. A device
-    /// made with [`Device::with_robot`] for a robot of the same shape (the same one, or one
-    /// relocked) shares what it built; one for a robot of another shape, such as one holding an
-    /// object, builds kernels of its own, so warm it up too. Buffers grow to the largest batch they
-    /// have carried, so warm up with batches the size of those you time too.
+    /// a step of trajectory optimization. Call it once after making the device and before timing
+    /// anything. A device made with [`Device::with_robot`] for a robot of the same shape (the same
+    /// one, or one relocked) shares what it built; one for a robot of another shape, such as one
+    /// holding an object, builds kernels of its own, so warm it up too. Buffers grow to the largest
+    /// batch they have carried, so warm up with batches the size of those you time too.
     pub fn warmup(&self) -> Result<()> {
         self.backend.build_all()?;
         let robot = self.robot();
