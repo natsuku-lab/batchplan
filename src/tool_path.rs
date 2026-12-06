@@ -345,7 +345,8 @@ pub enum ToolPathStop {
         /// reached its pose, up to the first that misses: one not solved stands where the step
         /// began. For a task's IK, each hand it targets, in hand order, each entry naming its
         /// hand (a handover's giver and taker, both hands of a pick by two), as
-        /// [`IkFailure::Unreachable`](crate::IkFailure) gives them.
+        /// [`IkFailure::Unreachable`](crate::IkFailure) gives them. What the errors of a hand
+        /// under a [`PoseTolerance`] count is in [`HandResidual`]'s doc.
         hands: Vec<HandResidual>,
     },
     /// The hand's next step collides, or the start does: then the motion covers none of the path,
@@ -1806,7 +1807,8 @@ impl ActiveTolerance {
 
     /// Appends a [`TaskRow`] for each constrained axis of tracked frame `(ee, p_c, r_c)` toward
     /// `(p_t, r_t)`, its deadband as its band (a swing past its cone: toward the cone's edge, band
-    /// zero), and returns whether every constrained axis is within its IK tolerance.
+    /// zero; inside it: a disk pair), and returns whether every constrained axis is within its IK
+    /// tolerance.
     #[expect(
         clippy::too_many_arguments,
         reason = "tracked frame, target frame, rotation weight and output rows"
@@ -1847,6 +1849,7 @@ impl ActiveTolerance {
                 residual: e,
                 band: db,
                 angular: false,
+                disk: false,
             });
         }
         // Helper to push a 2-axis swing constraint along `r_t.col(i)` and `r_t.col(j)`.
@@ -1863,21 +1866,27 @@ impl ActiveTolerance {
                 if excess >= self.rot_ik[i] {
                     *converged = false;
                 }
-                // Past the cone, toward its edge; inside, each axis within the deadband.
-                let (vec, band) = if excess > 0.0 {
+                // Past the cone, toward its edge; inside, within it.
+                let (vec, band) = if db == 0.0 {
+                    (swing, 0.0)
+                } else if excess > 0.0 {
                     (swing * (excess / alpha), 0.0)
                 } else {
                     (swing, db * rw)
                 };
-                for axis in [i, j] {
-                    let dir = r_t.col(axis);
+                let residual = |axis: usize| r_t.col(axis).dot(vec) * rw;
+                // Inside the cone the two rows bound the swing together, within a disk: each
+                // alone within the band would let a diagonal step leave the cone.
+                let disk = band > 0.0 && residual(i).abs() <= band && residual(j).abs() <= band;
+                for (axis, disk) in [(i, disk), (j, false)] {
                     rows.push(TaskRow {
                         ee,
                         point: p_c,
-                        direction: dir,
-                        residual: dir.dot(vec) * rw,
+                        direction: r_t.col(axis),
+                        residual: residual(axis),
                         band,
                         angular: true,
+                        disk,
                     });
                 }
             } else {
@@ -1896,6 +1905,7 @@ impl ActiveTolerance {
                         residual: e * rw,
                         band: db * rw,
                         angular: true,
+                        disk: false,
                     });
                 }
             }
@@ -1932,6 +1942,7 @@ impl ActiveTolerance {
                     residual: e * rw,
                     band: db * rw,
                     angular: true,
+                    disk: false,
                 });
             }
             RotMode::SingleAxis { only: k, i, j } => {
@@ -1949,6 +1960,7 @@ impl ActiveTolerance {
                     residual: e * rw,
                     band: db * rw,
                     angular: true,
+                    disk: false,
                 });
             }
             RotMode::Full => {
@@ -1967,6 +1979,7 @@ impl ActiveTolerance {
                         residual: e * rw,
                         band: db * rw,
                         angular: true,
+                        disk: false,
                     });
                 }
             }

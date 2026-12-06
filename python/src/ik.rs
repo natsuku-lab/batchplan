@@ -298,7 +298,10 @@ impl IkResult {
 /// came nearest leaves it (for a tracked hand of a tool path's step, the last iterate of its own
 /// solve, or of the tracked hands it shares joints with solved together; for a hand that holds
 /// the object with the path's hand, where the step began unless every tracked hand reached its
-/// pose; otherwise the seed of IK nearest the targets).
+/// pose; otherwise the seed of IK nearest the targets). For a hand under a tool path's
+/// `PoseTolerance`, both errors count the slack of its bands and the whole of its free axes, so a
+/// hand within its bands can read far from its target: `converged` is the test, each constrained
+/// axis within its band to the IK's tolerances.
 #[pyclass(module = "batchplan", frozen, get_all)]
 pub(crate) struct HandResidual {
     /// Index in the robot's end effectors.

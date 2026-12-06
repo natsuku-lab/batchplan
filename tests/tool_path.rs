@@ -1304,50 +1304,6 @@ fn partial_dof_pose_tolerance_completes_descent_at_wrist_limit() {
     assert!((p_wp.y - (hand0.position.y + 0.04)).abs() <= 0.0025);
     assert!((p_wp.z - (hand0.position.z - 0.04)).abs() <= 0.0025);
 
-    // Bands that differ by axis, along the world's axes and along the target's, on moves along a
-    // world axis that lie off each of the target's: a descent and a sweep. A step's solve once
-    // took only the axes past their bands, so its motion pushed the others out and the next took
-    // those by turns, zigzagging until its iterations ran out: the descent stopped with the
-    // target's axes, the sweep with the world's.
-    let bands = PoseTolerance::new(Vec3::new(0.002, 0.002, 0.001), Vec3::new(0.04, 0.04, 0.03));
-    let moves = [
-        (
-            [-0.245, -0.257, -0.202, -2.827, -0.799, 3.248, -1.745],
-            Vec3::new(0.0, 0.0, -0.12),
-        ),
-        (
-            [-1.936, -0.541, 1.799, -2.509, 1.005, 3.105, -2.484],
-            Vec3::new(0.0, 0.12, 0.0),
-        ),
-    ];
-    let mut banded = vec![];
-    for (from, by) in moves {
-        let hand = robot.ee_pose(&from, 0);
-        let along = hand.rotation.inverse() * by.normalize();
-        assert!(
-            along.abs().max_element() < 0.9,
-            "the move lies over 25 degrees off each of the target's axes: {along}"
-        );
-        let to = Pose::new(hand.position + by, hand.rotation);
-        for world_position in [true, false] {
-            banded.push(ToolPath {
-                tolerance: Some(PoseTolerance {
-                    world_position,
-                    ..bands
-                }),
-                ..ToolPath::new(0, from.to_vec(), 0, vec![to])
-            });
-        }
-    }
-    let res_banded = batchplan::follow(&device, &worlds, &banded, &o).unwrap();
-    let stopped: Vec<_> = res_banded
-        .stopped
-        .iter()
-        .enumerate()
-        .filter(|(_, stop)| stop.is_some())
-        .collect();
-    assert!(stopped.is_empty(), "banded paths stopped: {stopped:?}");
-
     // Non-unit / zero quaternions in waypoints and `for_held_offset` return Error::Input, never panic.
     let bad_zero = Pose::new(hand0.position, Quat::from_xyzw(0.0, 0.0, 0.0, 0.0));
     let bad_len = Pose::new(hand0.position, Quat::from_xyzw(0.0, 0.0, 0.0, 2.0));
@@ -1388,6 +1344,172 @@ fn partial_dof_pose_tolerance_completes_descent_at_wrist_limit() {
         batchplan::plan(&device, &worlds, &[bad_off_plan], &PlanOptions::default()),
         Err(Error::Input(_))
     ));
+}
+
+/// A step's solve holds each axis inside its band that the step would push out, at the band's
+/// edge: one it leaves out moves freely under the step for the others, and taken by turns the
+/// axes zigzag until the iterations run out, stopping the path short where it can go on. Bands
+/// that differ by axis, along the world's axes and along the target's, on moves along a world
+/// axis that lie off each of the target's axes, a descent and a sweep, mix the axes so. A swing
+/// inside its cone is held within the cone, not within the square about it that a diagonal step
+/// leaves: the five-joint SO-101 stops so. Rows are held only while the step has a joint for
+/// each, and a held row that would stay inside without holding is let go: a Panda holding two
+/// joints under six rows stops in a corner of its bands otherwise.
+#[test]
+fn axes_inside_their_bands_are_held_so_banded_paths_go_through() {
+    let panda = common::panda().unwrap();
+    let so101 = Robot::load(
+        common::asset("so101/so101_new_calib.urdf"),
+        &RobotOptions::default(),
+    )
+    .unwrap();
+    let o = ToolPathOptions::default();
+    let bands = PoseTolerance::new(Vec3::new(0.002, 0.002, 0.001), Vec3::new(0.04, 0.04, 0.03));
+    let moves = [
+        (
+            [-0.245, -0.257, -0.202, -2.827, -0.799, 3.248, -1.745],
+            Vec3::new(0.0, 0.0, -0.12),
+        ),
+        (
+            [-1.936, -0.541, 1.799, -2.509, 1.005, 3.105, -2.484],
+            Vec3::new(0.0, 0.12, 0.0),
+        ),
+    ];
+    let mut banded = vec![];
+    for (from, by) in moves {
+        let hand = panda.ee_pose(&from, 0);
+        let along = hand.rotation.inverse() * by.normalize();
+        assert!(
+            along.abs().max_element() < 0.9,
+            "the move lies over 25 degrees off each of the target's axes: {along}"
+        );
+        let to = Pose::new(hand.position + by, hand.rotation);
+        for world_position in [true, false] {
+            let tolerance = Some(PoseTolerance {
+                world_position,
+                ..bands
+            });
+            let path = ToolPath {
+                tolerance,
+                ..ToolPath::new(0, from.to_vec(), 0, vec![to])
+            };
+            banded.push((&panda, path));
+        }
+    }
+    let cone = PoseTolerance::new(Vec3::new(0.003, 0.003, 0.002), Vec3::new(0.05, 0.05, 0.4));
+    let swing = [
+        Pose::new(
+            Vec3::new(0.27649722, -0.015223898, 0.36383066),
+            Quat::from_xyzw(0.053208522, -0.64260316, 0.6857054, 0.33769545),
+        ),
+        Pose::new(
+            Vec3::new(0.27699515, -0.0018150527, 0.38436186),
+            Quat::from_xyzw(0.05644867, -0.61940736, 0.6952923, 0.36016208),
+        ),
+    ];
+    let z = swing[1].rotation.inverse() * (swing[0].rotation * Vec3::Z);
+    let along = Vec3::new(-z.y, z.x, 0.0).normalize();
+    assert!(
+        along.abs().max_element() < 0.9,
+        "the turn between the waypoints swings the hand over 25 degrees off each of the target's \
+         swing axes: {along}"
+    );
+    for world_position in [true, false] {
+        let tolerance = Some(PoseTolerance {
+            world_position,
+            ..cone
+        });
+        let start = [
+            0.23033822,
+            -0.089003384,
+            -0.24334085,
+            -0.3843159,
+            0.31023955,
+            0.284401,
+        ];
+        let path = ToolPath {
+            tolerance,
+            ..ToolPath::new(0, start.to_vec(), 0, swing.to_vec())
+        };
+        banded.push((&so101, path));
+    }
+    let start = [
+        -0.46605116,
+        -0.7980763,
+        0.10039818,
+        -1.9484148,
+        0.23914212,
+        1.514233,
+        0.7335121,
+    ];
+    let waypoints = vec![
+        Pose::new(
+            Vec3::new(0.3226402, -0.051988307, 0.66151),
+            Quat::from_xyzw(0.97592723, -0.12663192, 0.16998217, -0.0513466),
+        ),
+        Pose::new(
+            Vec3::new(0.30585033, -0.0371929, 0.675101),
+            Quat::from_xyzw(0.96907884, -0.1250788, 0.20333824, -0.06241112),
+        ),
+    ];
+    let tolerance = PoseTolerance::new(Vec3::new(0.005, 0.005, 0.002), Vec3::new(0.06, 0.06, 0.05));
+    let held = ToolPath {
+        tolerance: Some(PoseTolerance {
+            world_position: true,
+            ..tolerance
+        }),
+        hold: vec![0, 3],
+        ..ToolPath::new(0, start.to_vec(), 0, waypoints)
+    };
+    banded.push((&panda, held));
+    let start = [
+        -0.39998668,
+        -1.7128,
+        -0.22971076,
+        -2.5569847,
+        -0.52440745,
+        1.2096099,
+        1.0694864,
+    ];
+    let to = Pose::new(
+        Vec3::new(-0.00089274533, -0.15616228, 0.53091025),
+        Quat::from_xyzw(0.8786876, -0.43613163, 0.16123535, 0.10816884),
+    );
+    let tolerance = PoseTolerance::new(Vec3::new(0.004, 0.004, 0.003), Vec3::new(0.08, 0.08, 0.04));
+    let held = ToolPath {
+        tolerance: Some(tolerance),
+        hold: vec![2, 4],
+        ..ToolPath::new(0, start.to_vec(), 0, vec![to])
+    };
+    banded.push((&panda, held));
+    for (i, (robot, path)) in banded.iter().enumerate() {
+        let device = Device::cpu(robot).unwrap();
+        let worlds = device.upload(&[World::default()]).unwrap();
+        let res = batchplan::follow(&device, &worlds, std::slice::from_ref(path), &o).unwrap();
+        assert!(
+            res.stopped[0].is_none(),
+            "banded path {i} stopped: {:?}",
+            res.stopped[0]
+        );
+        assert_eq!(res.fraction[0], 1.0, "banded path {i} went all the way");
+        let end = robot.ee_pose(&res.paths[0][res.paths[0].len() - robot.dof()..], 0);
+        let to = *path.waypoints.last().unwrap();
+        let tol = path.tolerance.unwrap();
+        let off = to.position - end.position;
+        let off = if tol.world_position {
+            off
+        } else {
+            to.rotation.inverse() * off
+        };
+        let turn = end.rotation.inverse() * to.rotation;
+        let turn = if turn.w < 0.0 { -turn } else { turn }.to_scaled_axis();
+        for a in 0..3 {
+            assert!(
+                off[a].abs() <= tol.position[a] && turn[a].abs() <= tol.rotation[a],
+                "banded path {i} ends within its bands along axis {a}: {off} m, {turn} rad"
+            );
+        }
+    }
 }
 
 #[test]

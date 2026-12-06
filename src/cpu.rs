@@ -1410,7 +1410,10 @@ fn ik_step(
 /// target along it (for a swing past its cone, from the cone's edge) and `band` how far from it
 /// the frame may stay, both already scaled by `rotation_weight` when angular: a step's solve
 /// moves the frame by `residual` where `band` is zero, to the band's edge where it lies past it,
-/// and otherwise not past either edge.
+/// and otherwise not past either edge. A `disk` row and the next, at right angles and each
+/// within `band`, bound the frame together within a disk of radius `band` (a swing inside its
+/// cone), not each within its own band: a step that would take it out holds it at the edge along
+/// the way out.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TaskRow {
     pub(crate) ee: usize,
@@ -1419,6 +1422,7 @@ pub(crate) struct TaskRow {
     pub(crate) residual: f32,
     pub(crate) band: f32,
     pub(crate) angular: bool,
+    pub(crate) disk: bool,
 }
 
 #[cfg(feature = "plan")]
@@ -1610,13 +1614,16 @@ impl Reach {
 
     /// Steps `q` toward task-space rows supplied by `build(&fk, &mut rows) -> bool` (returning
     /// `true` once converged), using damped least squares on the active rows and optional
-    /// active-set joint-limit projection (`within`). The active rows are those past their bands,
-    /// and those inside that the step, as `within` bounds it, would take past an edge, held at
-    /// it: a row left out moves freely under the step for the others, and a solve that drops it
-    /// once it is back inside pushes it out again by turns, zigzagging without converging. A step
-    /// clamped at the joint limits without `within` can still push one out. Moving only joints
-    /// `moving` marks where given. Start the series with `set_fk(robot, q)`. Every solve leaves
-    /// FK at its returned configuration, so the next hand can continue directly from there.
+    /// active-set joint-limit projection (`within`). The active rows are those with no band,
+    /// those past their bands, and those inside that the step, as `within` bounds it, would take
+    /// past an edge, held at it (a disk pair as one row, along the way out): a row left out moves
+    /// freely under the step for the others, and a solve that drops it once it is back inside
+    /// pushes it out again by turns, zigzagging without converging. Rows join while the step has
+    /// a joint for each, and one held that would stay inside without holding leaves again. A step
+    /// clamped at the joint limits without `within` can still push one out. With no row inside a
+    /// band, it is one solve of every row, in the order built. Moving only joints `moving` marks
+    /// where given. Start the series with `set_fk(robot, q)`. Every solve leaves FK at its
+    /// returned configuration, so the next hand can continue directly from there.
     pub(crate) fn reach_rows(
         &mut self,
         robot: &Robot,
@@ -1668,18 +1675,28 @@ impl Reach {
                     }
                 }
             }
-            // The active rows lead: first each past its band, to the band's edge.
+            // The active rows lead, in their order: first each with no band, and each past its
+            // band, to the band's edge.
             let mut active = 0;
             for r in 0..m {
                 let row = self.rows[r];
-                if row.residual.abs() > row.band {
-                    self.rrhs[r] = row.residual - row.band.copysign(row.residual);
-                    self.swap_rows(r, active, n);
+                if row.band == 0.0 || row.residual.abs() > row.band {
+                    if row.band > 0.0 {
+                        self.rrhs[r] = row.residual - row.band.copysign(row.residual);
+                    }
+                    self.move_row(r, active, n);
                     active += 1;
                 }
             }
             // Rows inside their bands that the step, as `within` bounds it, takes past an edge
-            // join, held at it.
+            // join, held at it, while the step has a joint for each row: past that, every row is
+            // met only in least squares, and those past their bands stop short of their edges. A
+            // held row whose multiplier pulls it toward its edge, which the step would keep inside
+            // its band, leaves again.
+            let free = (0..n).filter(|&j| (0..m).any(|r| self.rjac[r * n + j] != 0.0));
+            let free = free.count();
+            let past = active;
+            let mut released = 0;
             let scale = loop {
                 self.solve_rows(active, n, d2);
                 let largest = self.dq.iter().fold(0.0f32, |mx, v| mx.max(v.abs()));
@@ -1688,30 +1705,78 @@ impl Reach {
                 } else {
                     1.0
                 };
-                let past = |(j, (&qj, &d)): (usize, (&f32, &f32))| {
+                let beyond = |(j, (&qj, &d)): (usize, (&f32, &f32))| {
                     let (lo, hi) = robot.bounds(j);
                     let next = qj + d * scale;
                     next < lo || next > hi
                 };
-                if within && q.iter().zip(&self.dq).enumerate().any(past) {
+                if within && q.iter().zip(&self.dq).enumerate().any(beyond) {
                     scale = self.within_rows(robot, q, active, o, scale);
                 }
                 let mut joined = active;
-                for r in active..m {
+                let mut r = active;
+                while r < m {
                     let row = self.rows[r];
-                    let jac = &self.rjac[r * n..(r + 1) * n];
-                    let moved: f32 = jac.iter().zip(&self.dq).map(|(a, b)| a * b).sum();
+                    let moved = self.moved(r, n) * scale;
+                    if row.disk {
+                        // A disk the step takes the frame out of turns to the way out: that row
+                        // joins, held at the disk's edge, and the one across it stays in its band.
+                        let other = self.rows[r + 1];
+                        let a = row.residual - moved;
+                        let b = other.residual - self.moved(r + 1, n) * scale;
+                        let out = a.hypot(b);
+                        if out > row.band && joined < free {
+                            let (ca, cb) = (a / out, b / out);
+                            for j in 0..n {
+                                let (ji, jj) = (self.rjac[r * n + j], self.rjac[(r + 1) * n + j]);
+                                self.rjac[r * n + j] = ca * ji + cb * jj;
+                                self.rjac[(r + 1) * n + j] = ca * jj - cb * ji;
+                            }
+                            let residual = ca * row.residual + cb * other.residual;
+                            self.rows[r] = TaskRow {
+                                direction: ca * row.direction + cb * other.direction,
+                                residual,
+                                disk: false,
+                                ..row
+                            };
+                            self.rows[r + 1] = TaskRow {
+                                direction: ca * other.direction - cb * row.direction,
+                                residual: ca * other.residual - cb * row.residual,
+                                ..other
+                            };
+                            self.rrhs[r] = residual - row.band;
+                            self.move_row(r, joined, n);
+                            joined += 1;
+                        }
+                        r += 2;
+                        continue;
+                    }
                     let held = moved.clamp(row.residual - row.band, row.residual + row.band);
-                    if held != moved {
+                    if held != moved && joined < free {
                         self.rrhs[r] = held;
-                        self.swap_rows(r, joined, n);
+                        self.move_row(r, joined, n);
                         joined += 1;
                     }
+                    r += 1;
                 }
-                if joined == active {
-                    break scale;
+                if joined > active {
+                    active = joined;
+                    continue;
                 }
-                active = joined;
+                // A row held at the top of its range (`rrhs` above its residual) is one the step
+                // would carry past it, so its multiplier pulls the motion along it down, and one
+                // held at the bottom, up; one that pulls the other way stays in without holding.
+                let pull =
+                    |r: usize| self.rrest[r] * (self.rrhs[r] - self.rows[r].residual).signum();
+                let wrong = (past..active).filter(|&r| pull(r) > 0.0);
+                match wrong.max_by(|&a, &b| pull(a).total_cmp(&pull(b))) {
+                    Some(r) if released < m => {
+                        self.move_row(r, active - 1, n);
+                        active -= 1;
+                        released += 1;
+                    }
+                    _ => break scale,
+                }
             };
             for (j, qj) in q.iter_mut().enumerate() {
                 let (lo, hi) = robot.bounds(j);
@@ -1752,14 +1817,24 @@ impl Reach {
         add_jt(&self.rjac, &self.rrest, &mut self.dq);
     }
 
-    /// Swaps rows `a` and `b` of [`Reach::reach_rows`]' solve, of `n` joints each.
-    fn swap_rows(&mut self, a: usize, b: usize, n: usize) {
-        if a != b {
-            self.rows.swap(a, b);
-            self.rrhs.swap(a, b);
-            for j in 0..n {
-                self.rjac.swap(a * n + j, b * n + j);
-            }
+    /// How far the step `dq` moves the frame along row `r` of [`Reach::reach_rows`]' solve, of `n`
+    /// joints.
+    fn moved(&self, r: usize, n: usize) -> f32 {
+        let jac = &self.rjac[r * n..(r + 1) * n];
+        jac.iter().zip(&self.dq).map(|(a, b)| a * b).sum()
+    }
+
+    /// Moves row `from` of [`Reach::reach_rows`]' solve, of `n` joints each, to `to`, and the rows
+    /// between by one toward `from`, in their order.
+    fn move_row(&mut self, from: usize, to: usize, n: usize) {
+        if from > to {
+            self.rows[to..=from].rotate_right(1);
+            self.rrhs[to..=from].rotate_right(1);
+            self.rjac[to * n..(from + 1) * n].rotate_right(n);
+        } else if from < to {
+            self.rows[from..=to].rotate_left(1);
+            self.rrhs[from..=to].rotate_left(1);
+            self.rjac[from * n..(to + 1) * n].rotate_left(n);
         }
     }
 
