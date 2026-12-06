@@ -11,8 +11,8 @@ use crate::memory::Kept;
 use crate::scene::Label;
 
 /// How nearly a grip from above the fitted shape comes in along the line it turns about, as the
-/// least cosine of the angle between its z axis and `-up`: 0.99, about 8 degrees, the bound
-/// batchplan-orchestrator's turn took its grips from above a shape by, which these groups replace.
+/// least cosine of the angle between its z axis and `-up`: 0.99, about 8 degrees, the bound the
+/// grips from above a shape were taken by, which these groups replace.
 /// The shape's grasps come in along its own axes, so where its vertical is off `up`, as for a
 /// control on a slanted panel, whose shape is fitted upright, or for a box let go tilted, every
 /// grip from above it is off that line by as much: neither along it nor alike about it.

@@ -3937,9 +3937,9 @@ fn turn_gripper(robot: &Robot) -> Gripper {
     robot.gripper(0, &calibration).expect("the Panda's hand")
 }
 
-/// The options the turn tests ask grips with, as batchplan-orchestrator asks a turn's: the hand
-/// frame 5 mm below a crest, one direction about each closing line, fingers that may come in
-/// narrower and walls closed across from one side.
+/// The options the turn tests ask grips with: the hand frame 5 mm below a crest, one direction
+/// about each closing line, fingers that may come in narrower and walls closed across from one
+/// side.
 fn turn_options() -> (ShapeGraspOptions, SurfaceGraspOptions) {
     let shape = ShapeGraspOptions {
         depth: 0.005,
@@ -4156,8 +4156,8 @@ fn a_knob_is_turned_by_its_bar_first() {
     verdict("a_knob_is_turned_by_its_bar_first", &found);
 }
 
-/// A box 86 x 24 x 30 mm, the stove's control of batchplan-orchestrator's failed turn, standing
-/// on the table: the hand closes across its narrow width only.
+/// A box 86 x 24 x 30 mm, a stove's control that a turn failed on, standing on the table: the
+/// hand closes across its narrow width only.
 fn a_control() -> Thing {
     block(
         Vec3::new(0.5, 0.0, 0.015),

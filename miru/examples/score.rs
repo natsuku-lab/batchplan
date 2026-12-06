@@ -1,7 +1,6 @@
-//! Scores looks against the simulator's truth by the rules of batchplan-orchestrator's perception
-//! scorecard (`bpo-bench scorecard`: `scorecard.py` on its `exp/depth` branch, at 1e7d258), so
-//! that what `miru::look` makes of a recorded look and what the executor that recorded it measured
-//! are quoted under one definition.
+//! Scores looks against the simulator's truth by one set of rules (the verdicts below), so that
+//! what `miru::look` makes of a recorded look and what the executor that recorded it measured are
+//! quoted under one definition.
 //!
 //!   cargo run --release --example score -- <set> [--recorded | --masks truth|one
 //!       [--border <pixels>]] [--again] [--noise <factor>] [--shares] [--offsets] [--twin <set>]
@@ -50,10 +49,10 @@
 //! object's, a known shape's and nothing's, and the same of the pixels that show no truth object:
 //! what of a thing was left to the table, and what of the table was taken for a thing.
 //! `--offsets` adds, per kind of truth object, the median of how far a matched one's measured
-//! middle lies from its origin seen from above, over a look's cameras together: the scorecard's
-//! median offset. A measured middle is that of an object's shape, or with `--recorded` the
-//! `center` the executor gave. Beside it, how many of the matched objects are solid
-//! (`miru::Object::solid`), which the executor does not say.
+//! middle lies from its origin seen from above, over a look's cameras together. A measured
+//! middle is that of an object's shape, or with `--recorded` the `center` the executor gave.
+//! Beside it, how many of the matched objects are solid (`miru::Object::solid`), which the
+//! executor does not say.
 //! `--images` writes each view's labels as a PNG: an object in a colour of its own, known shapes
 //! dark, the robot light, nothing black. `--digest` adds one hash over every scene miru's looks
 //! gave, the `--again` ones among them, and over nothing else: two builds that give the same scenes
@@ -999,7 +998,7 @@ impl Counts {
     }
 
     /// Per truth object how it came out, or None for one not in view. Where two would do, the
-    /// first in order is taken, as the scorecard takes it.
+    /// first in order is taken.
     fn verdicts(&self) -> Vec<Option<Scored>> {
         let Self {
             shared,
