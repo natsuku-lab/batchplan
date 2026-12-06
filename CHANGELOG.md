@@ -8,6 +8,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-06
+
 ### Added
 
 - `IkFailure::ReachedWithoutPush { hands, configuration }`: where no seed reached the targets but
@@ -68,7 +70,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 - A pick, place, handover, turn or pull whose IK misses a grasp or release goes on with the free
   configuration `ik::failures` finds without the push away from obstacles, where the candidate
-  stopped at the reach as out of reach: a task that succeeded before can plan an earlier candidate.
+  stopped at the reach as colliding, with no contacts: a task that succeeded before can plan an
+  earlier candidate.
 - **Breaking:** IK with a tool offset (`IkProblem::tool_offsets`, `PlanProblem::tool_offsets`,
   `for_held`, `for_held_offset`) meets its tolerances at the tool, where `HandResidual` and
   `follow` measure it, not at the hand's IK frame, which a turned hand can leave within them
@@ -1462,7 +1465,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 Earlier releases have no notes beyond their commits.
 
-[Unreleased]: https://github.com/natsuku-lab/batchplan/compare/v0.17.0...HEAD
+[Unreleased]: https://github.com/natsuku-lab/batchplan/compare/v0.18.0...HEAD
+[0.18.0]: https://github.com/natsuku-lab/batchplan/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/natsuku-lab/batchplan/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/natsuku-lab/batchplan/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/natsuku-lab/batchplan/compare/v0.14.0...v0.15.0

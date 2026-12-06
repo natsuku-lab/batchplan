@@ -29,8 +29,8 @@ miru is optional: batchplan plans without it and does not depend on it.
 
 ```toml
 [dependencies]
-batchplan = "0.17"
-miru = { package = "batchplan-miru", version = "0.17" }
+batchplan = "0.18"
+miru = { package = "batchplan-miru", version = "0.18" }
 ```
 
 The package is `batchplan-miru` because the name `miru` is taken on crates.io; the library is
