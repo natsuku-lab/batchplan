@@ -1062,7 +1062,9 @@ impl Robot {
     }
 
     /// Every collision sphere at configuration `q`, in the robot's frame, `(n, 4)` as
-    /// `x, y, z, radius`, link by link: what the world is checked against.
+    /// `x, y, z, radius`, link by link: what the world is checked against. Within a link of more
+    /// than 64 spheres they come in the order of its clusters, not `collision_model`'s: do not pair
+    /// the two by index.
     fn spheres<'py>(&self, py: Python<'py>, q: &Bound<'_, PyAny>) -> PyResult<Bound<'py, PyAny>> {
         let q = self.configuration(q)?;
         self.0.spheres(&q).to_py(py)

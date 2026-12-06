@@ -79,6 +79,9 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   one shape, which is picked as before, with as many allocations, in about 160 ns of
   `Memory::after` where it took 125 (one pick among three objects, on one core of a Ryzen AI
   Max+ 395).
+- **Breaking:** `Robot::spheres` (Python's `Robot.spheres` too) lists the spheres of a link of
+  more than 64 in the order of its clusters (below), no longer in `collision_model()`'s, so code
+  must not pair the two by index within such a link.
 - The CPU device checks a batch of up to 1,024 clearances on its threads, rather than on the
   calling thread, once the batch's work reaches that of 256 of the Panda's configurations. A
   configuration's work counts the robot's links, its spheres and the pairs of its spheres it

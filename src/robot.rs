@@ -2079,7 +2079,8 @@ impl Robot {
 
     /// Every collision sphere at configuration `q`, in the robot's frame, as `[x, y, z, radius]`,
     /// link by link: what the world is checked against, to mask the robot out of a camera's view
-    /// or draw it.
+    /// or draw it. Within a link of more than 64 spheres they come in the order of its clusters,
+    /// not `collision_model()`'s: do not pair the two by index.
     #[must_use]
     pub fn spheres(&self, q: &[f32]) -> Vec<[f32; 4]> {
         let fk = self.fk(q);
