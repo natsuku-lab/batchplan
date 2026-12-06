@@ -1705,10 +1705,15 @@ fn ik_does_not_depend_on_the_batch() {
             alike(&full_batch, i, &mixed, 2 * i);
         }
         // A problem past the bound comes back as it does solved with no iterations, beside
-        // problems in reach (both shared-lane and single-lane) as among its own kind.
+        // problems in reach (both shared-lane and single-lane) as among its own kind; so too in a
+        // call small enough that its zero-step pass shares the lanes of the steps beside it.
         let past = batchplan::solve_ik(&d, &worlds, &far, &unmoved).unwrap();
         let only_past = batchplan::solve_ik(&d, &worlds, &far, &o).unwrap();
+        let few = batchplan::solve_ik(&d, &worlds, &beside[..4], &o).unwrap();
         for j in 0..far.len() {
+            if j < 2 {
+                assert!(same_bits(&only_past, j, &few, 2 * j + 1), "{}", d.name());
+            }
             if j < 32 {
                 alike(&past, j, &same_side, 2 * j + 1);
                 assert!(
