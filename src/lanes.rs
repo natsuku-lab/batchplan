@@ -383,7 +383,11 @@ impl Lanes {
             .iter()
             .map(|&[first, count]| (first as usize, count as usize))
             .collect();
-        let sphere_pairs: usize = pairs.iter().map(|(_, _, spheres)| spheres.len()).sum();
+        let sphere_pairs: usize = robot
+            .self_link_pairs
+            .iter()
+            .map(|lp| lp.count as usize)
+            .sum();
         let work = 36 * robot.links.len() + 4 * robot.spheres.len() + sphere_pairs;
         Self {
             dof: robot.dof(),
