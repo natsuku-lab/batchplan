@@ -601,7 +601,8 @@ tuple_field!(
 pub(crate) enum TaskStep {
     /// The start, checked for collision.
     Start,
-    /// IK at the grasp, or where the hand lets go.
+    /// IK at the grasp or release, using a free configuration found without the collision push
+    /// if the original seeds missed.
     Reach,
     /// A turn's turn, from a configuration at the grasp: checked before the straight moves.
     Turn,
@@ -816,7 +817,8 @@ impl CandidateStop {
 
     /// What stopped it there: a pose out of reach, a collision or a jump at the start, at IK and
     /// at the straight moves; at the transit, a collision where the move in begins, which the
-    /// transit's world does not let it touch, or `None` where no plan was found.
+    /// transit's world does not let it touch, or `None` where no plan was found. At `Reach`,
+    /// `Unreachable` means IK missed even without the collision push.
     #[getter]
     fn why<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         self.0.why.to_py(py)

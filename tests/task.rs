@@ -11,10 +11,11 @@ use std::sync::LazyLock;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CandidateStop, Contact, Device, Error, Gripper, GripperCalibration, HandConstraint, Held, Hold,
-    IkOptions, IkProblem, Inertial, Obstacle, Pick, Place, Pose, Release, Robot, RobotOptions,
-    SdfGrid, ShapeGraspOptions, Surface, SurfaceGraspOptions, TaskFailure, TaskOptions, TaskPlan,
-    TaskStep, ToolPathStop, TorqueOptions, Touch, Trajectory, World, Worlds,
+    CandidateStop, CollisionModel, CollisionWeights, Contact, Device, Error, Gripper,
+    GripperCalibration, HandConstraint, Held, Hold, IkFailure, IkOptions, IkProblem, Inertial,
+    Obstacle, Pick, Place, Pose, Pull, Release, Robot, RobotOptions, SdfGrid, ShapeGraspOptions,
+    Surface, SurfaceGraspOptions, TaskFailure, TaskOptions, TaskPlan, TaskStep, ToolPathStop,
+    TorqueOptions, Touch, Trajectory, World, Worlds,
 };
 use glam::{Mat3, Quat, Vec3};
 
@@ -203,6 +204,144 @@ fn the_quickest_grasp_that_gets_through_wins() {
                 plan.candidate
             );
         }
+    }
+}
+
+/// A slide's hand stays 5 mm clear of a ball at the grasp, inside the collision margin.
+#[test]
+fn a_pick_uses_the_free_grasp_found_without_the_push() {
+    let robot = Robot::from_urdf(
+        r#"<robot name="slide"><link name="base"/><link name="hand"/>
+          <joint name="slide" type="prismatic"><parent link="base"/><child link="hand"/>
+            <axis xyz="0 0 1"/><limit lower="-0.02" upper="0" velocity="1" effort="1"/></joint>
+        </robot>"#,
+        &RobotOptions {
+            collision_model: Some(CollisionModel {
+                spheres: [("hand".into(), vec![[0.0, 0.0, 0.0, 0.01]])].into(),
+                ..CollisionModel::default()
+            }),
+            ..RobotOptions::default()
+        },
+    )
+    .unwrap();
+    let at = robot.ee_pose(&[0.0], 0);
+    let task = Pick {
+        approach: 0.016,
+        lift: -0.012 * Vec3::Z,
+        ..Pick::new(0, vec![-0.02], 0, vec![Pose::IDENTITY])
+    };
+    let world = World::new(vec![
+        Obstacle::sphere(at.position, 0.003),
+        Obstacle::sphere(at.position + 0.025 * Vec3::Z, 0.01),
+    ]);
+    let mut touching = world.clone();
+    touching.touch.push(Touch::new(0, robot.hand_links(0)));
+    let o = TaskOptions {
+        ik: IkOptions {
+            seeds: 1,
+            damping: 0.5,
+            collision: CollisionWeights {
+                margin: 0.1,
+                ..IkOptions::default().collision
+            },
+            ..IkOptions::default()
+        },
+        ..TaskOptions::default()
+    };
+    for device in common::devices(&robot) {
+        let worlds = device.upload(std::slice::from_ref(&touching)).unwrap();
+        let problem = IkProblem {
+            seed: Some(task.start.clone()),
+            ..IkProblem::new(0, at)
+        };
+        let solved = batchplan::solve_ik(&device, &worlds, &[problem], &o.ik).unwrap();
+        assert!(
+            solved.best(0).is_none() && solved.position_error[0] > 0.015,
+            "the pushed seed misses by more than 15 mm"
+        );
+        let reasons = batchplan::ik::failures(&device, &worlds, &solved, &o.ik).unwrap();
+        let [Some(IkFailure::ReachedWithoutPush { configuration, .. })] = &reasons[..] else {
+            panic!("the grasp is reached free without the push: {reasons:?}");
+        };
+        let clearance = device
+            .evaluate(&worlds, &[0], configuration, &o.ik.collision)
+            .unwrap();
+        assert!(
+            (0.004..0.006).contains(&clearance.world_clearance[0]),
+            "5 mm clear at the grasp"
+        );
+        let loaded = device.upload(std::slice::from_ref(&world)).unwrap();
+        let picked = batchplan::pick(&device, &loaded, std::slice::from_ref(&task), &o).unwrap();
+        let plans = picked.outcomes[0].as_ref().unwrap();
+        let plan = &plans[0];
+        check_pick(&robot, &task.start, plan, at, task.lift);
+        assert!(
+            plan.approach.control_points.ends_with(configuration),
+            "the approach ends at the recovered grasp"
+        );
+        let held = plan.held.as_ref().unwrap();
+        let holder = device.holding(std::slice::from_ref(held)).unwrap();
+        let lifted = device.upload(&[task.lift_world(&world).unwrap()]).unwrap();
+        for (motion, on, scene) in [
+            (transit(plan), &device, &loaded),
+            (&plan.approach, &device, &worlds),
+            (&plan.depart, &holder, &lifted),
+        ] {
+            let samples = motion.sample(100.0).unwrap();
+            let checked = on
+                .evaluate(
+                    scene,
+                    &vec![0; samples.len()],
+                    &samples.positions,
+                    &o.ik.collision,
+                )
+                .unwrap();
+            assert!(
+                (0..samples.len()).all(|i| checked.collision_free(i)),
+                "clear throughout the pick"
+            );
+        }
+
+        // The same free hand pose at release, with an object that overlaps the ball by 5 mm.
+        let wider = Held {
+            object: Obstacle::sphere(Vec3::ZERO, 0.02),
+            ..held.clone()
+        };
+        let place = Place::new(0, task.start.clone(), wider, vec![at]);
+        let placed = batchplan::place(&device, &lifted, &[place], &o).unwrap();
+        let stop = placed.outcomes[0].as_ref().unwrap_err();
+        assert!(all_stop(stop, TaskStep::Reach, Some(0)), "{stop:?}");
+        let held_link = held.link_name();
+        let hits_ball =
+            |c: &Contact| matches!(c, Contact::World { link, .. } if *link == held_link);
+        assert!(
+            stop.candidates[0].contacts.iter().any(hits_ball),
+            "{stop:?}"
+        );
+
+        let pull = Pull {
+            approach: 0.004,
+            ..Pull::new(
+                0,
+                task.start.clone(),
+                0,
+                [Pose::IDENTITY],
+                Vec3::NEG_Z,
+                0.01,
+            )
+        };
+        let pulled = batchplan::pull(&device, &worlds, &[pull], &o).unwrap();
+        let plans = pulled.outcomes[0].as_ref().unwrap();
+        let draw = plans[0].pull.as_ref().expect("a pull plan has a draw");
+        assert!(
+            draw.control_points.starts_with(configuration),
+            "the draw starts at the recovered grasp"
+        );
+        let end = robot.ee_pose(&draw.end(), 0);
+        assert!(
+            end.position.distance(at.position - 0.01 * Vec3::Z) < o.tool_path.precision,
+            "the slide draws the handle 10 mm"
+        );
     }
 }
 

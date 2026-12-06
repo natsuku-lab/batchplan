@@ -504,7 +504,8 @@ impl Default for TaskOptions {
 pub enum TaskStep {
     /// The start, checked for collision. A task without its transit skips it.
     Start,
-    /// IK at the grasp, or where the hand lets go.
+    /// IK at the grasp or release, using a free configuration found without the collision push
+    /// if the original seeds missed.
     Reach,
     /// The turn of a [`turn`], the hand following the grasp about the screw from a configuration
     /// at the grasp: checked before the straight moves, which then run from the configurations
@@ -629,7 +630,8 @@ pub struct CandidateStop {
     /// What stopped it there: a pose out of reach, a collision or a jump at the start, at IK and
     /// at the straight moves; at the transit, a collision where the move in begins, which the
     /// transit's world does not let it touch (as an object lowered into what another hand holds
-    /// from too near), or nothing where no plan was found.
+    /// from too near), or nothing where no plan was found. At [`TaskStep::Reach`], `Unreachable`
+    /// means IK missed even without the collision push.
     pub why: Option<ToolPathStop>,
     /// For a collision, what collides ([`Device::contacts`]), nearest first: at the start, at the
     /// IK solution with the most clearance that reaches the grasp or release, holding the object
@@ -1618,9 +1620,14 @@ fn placed(
             lots => device.in_turns(lots, |_, lot| solve_lot(lot))?,
         };
         let mut solutions: Vec<Vec<f32>> = vec![];
-        for ((lot, _), solved) in lots.iter().zip(&solved) {
-            let lot = reaching[lot.clone()].iter().enumerate();
-            solutions.extend(lot.map(|(k, c)| nearest_first(solved, k, &c.rest)));
+        for ((lot, relocked), solved) in lots.iter().zip(&solved) {
+            let on = relocked.as_ref().unwrap_or(device);
+            let failures = ik::failures(on, worlds, solved, &o.ik)?;
+            let lot = reaching[lot.clone()].iter_mut().zip(failures);
+            solutions.extend(
+                lot.enumerate()
+                    .map(|(k, (c, f))| reach_solutions(c, solved, k, f)),
+            );
         }
         let mut mine: Vec<Vec<usize>> = holders.iter().map(|_| vec![]).collect();
         for (i, c) in reaching.iter().enumerate() {
@@ -1676,10 +1683,6 @@ fn placed(
             for (&i, contacts) in colliding.iter().zip(contacts) {
                 reaching[i].contacts = contacts;
             }
-        }
-        for ((lot, relocked), solved) in lots.iter().zip(&solved) {
-            let on = relocked.as_ref().unwrap_or(device);
-            classify(on, worlds, &mut reaching[lot.clone()], solved, &o.ik)?;
         }
     }
     let mut moving = by_holder(
@@ -2538,13 +2541,18 @@ pub(crate) fn reach(
         return Ok(());
     }
     let solved = solve(device, worlds, live, worlds_of, o)?;
-    for (i, c) in live.iter_mut().enumerate() {
-        if let Some(q) = solved.nearest(i, &c.rest) {
-            c.grasped = q.to_vec();
+    let failures = ik::failures(device, worlds, &solved, o)?;
+    for (i, (c, failure)) in live.iter_mut().zip(failures).enumerate() {
+        let grasped = match failure {
+            Some(failure) => classify(c, failure),
+            None => solved.nearest(i, &c.rest).map(<[f32]>::to_vec),
+        };
+        if let Some(q) = grasped {
+            c.grasped = q;
             c.past_reach();
         }
     }
-    classify(device, worlds, live, &solved, o)
+    Ok(())
 }
 
 /// IK at each candidate's grasp or release, in the world of `worlds` that `worlds_of` gives it,
@@ -2578,41 +2586,39 @@ fn solve(
     ik::solve_ik(device, worlds, &problems, o)
 }
 
-/// Why IK found nothing for the candidates `solved` (their IK, problem by candidate) has no
-/// solution for ([`ik::failures`]). A free configuration found only without the push leaves the
-/// candidate stopped at reach with the hand errors from its own solve.
-fn classify(
-    device: &Device,
-    worlds: &Worlds,
-    live: &mut [&mut Candidate],
-    solved: &IkResult,
-    o: &IkOptions,
-) -> Result<()> {
-    let failures = ik::failures(device, worlds, solved, o)?;
-    for (c, failure) in live.iter_mut().zip(failures) {
-        let at = c.poses[1];
-        match failure {
-            None => {}
-            Some(IkFailure::Collides { contacts }) => {
-                c.stop = Some(ToolPathStop::Collision { at });
-                c.contacts = contacts;
-            }
-            Some(
-                IkFailure::Unreachable { hands } | IkFailure::ReachedWithoutPush { hands, .. },
-            ) => {
-                c.stop = Some(ToolPathStop::Unreachable {
-                    at,
-                    waypoint: None,
-                    hands,
-                })
-            }
+/// Returns the free configuration [`ik::failures`] found without the push. Otherwise records
+/// what stopped the candidate at reach.
+fn classify(c: &mut Candidate, failure: IkFailure) -> Option<Vec<f32>> {
+    let at = c.poses[1];
+    let stop = match failure {
+        IkFailure::ReachedWithoutPush { configuration, .. } => return Some(configuration),
+        IkFailure::Collides { contacts } => {
+            c.contacts = contacts;
+            ToolPathStop::Collision { at }
         }
-    }
-    Ok(())
+        IkFailure::Unreachable { hands } => ToolPathStop::Unreachable {
+            at,
+            waypoint: None,
+            hands,
+        },
+    };
+    c.stop = Some(stop);
+    None
 }
 
-/// Problem `problem`'s collision-free solutions, nearest `q` first, as `[k, dof]`.
-fn nearest_first(result: &IkResult, problem: usize, q: &[f32]) -> Vec<f32> {
+/// A candidate's free configurations as `[k, dof]`, nearest its rest first, or the one found
+/// without the push.
+/// Records the reach stop where neither solve found one.
+fn reach_solutions(
+    c: &mut Candidate,
+    result: &IkResult,
+    problem: usize,
+    failure: Option<IkFailure>,
+) -> Vec<f32> {
+    if let Some(failure) = failure {
+        return classify(c, failure).unwrap_or_default();
+    }
+    let q = &c.rest;
     let distance = |item: usize| {
         let s = result.solution(item);
         s.iter().zip(q).map(|(a, b)| (a - b).powi(2)).sum::<f32>()
@@ -3651,11 +3657,11 @@ fn articulated(
     let touching = device.upload(&touching)?;
     if !reaching.is_empty() {
         let solved = solve(device, &touching, &reaching, &by_task, &o.ik)?;
-        for (k, c) in reaching.iter().enumerate() {
-            let found = nearest_first(&solved, k, &c.rest);
+        let failures = ik::failures(device, &touching, &solved, &o.ik)?;
+        for (k, (c, failure)) in reaching.iter_mut().zip(failures).enumerate() {
+            let found = reach_solutions(c, &solved, k, failure);
             tries.extend(found.chunks(n).map(|q| c.tried_from(q)));
         }
-        classify(device, &touching, &mut reaching, &solved, &o.ik)?;
     }
 
     // Every try's turn: where it is whole, its motion (`made`); where not, how far it got.
