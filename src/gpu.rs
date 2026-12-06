@@ -339,8 +339,8 @@ fn wg_frame_bytes(n_stored: usize) -> usize {
 /// `UNROLLED_LINK_PAIRS` checked link pairs, or when any of its own (non-attached) links spans
 /// multiple spatial clusters (`> CLUSTER_MIN` spheres). Checking `has_robot_clusters()` lets
 /// high-sphere robots with `<= 64` link pairs (such as two UR5e arms a metre apart at budget
-/// 1,024, 60 pairs: GPU `evaluate` 176 → 20.7 ms on RADV and 399 → 52.3 ms on Metal, GPU IK
-/// 197 → 21.9 ms and 388 → 36.7 ms) take the clustered relative-frame path without changing a bare
+/// 1,024, 60 pairs: GPU `evaluate` 175 → 19.3 ms on RADV and 396 → 52.5 ms on Metal, GPU IK
+/// 196 → 22.2 ms and 389 → 35.5 ms) take the clustered relative-frame path without changing a bare
 /// robot's kernel layout when an object of any size is attached.
 fn uses_frames(robot: &Robot) -> bool {
     robot.self_link_pairs.len() > UNROLLED_LINK_PAIRS || robot.has_robot_clusters()
