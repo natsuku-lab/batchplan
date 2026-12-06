@@ -2114,10 +2114,10 @@ struct Kernels {
     /// The module and collision kernels for worlds with guarded touches (and grids), built when
     /// the device first uploads one (`GpuBackend::upload_worlds`).
     guarded: OnceLock<GuardedChecks>,
-    /// Companion `ik_offset_readout` pipeline for calls with a non-zero tool offset, built lazily
-    /// from `module` on first use or in `build_all` (`LANES = 1`, no collision checks, so one
-    /// pipeline covers plain, gridded and guarded worlds while `ik_main` stays untouched).
-    offset_ik: OnceLock<wgpu::ComputePipeline>,
+    /// The `ik_offset_readout` pipeline for calls with a non-zero tool offset, built lazily from
+    /// `module` on first use or in `build_all` (`LANES = 1`, no collision checks, so one pipeline
+    /// covers plain, gridded and guarded worlds; `ik_main` is the same with or without tools).
+    ik_offset_readout: OnceLock<wgpu::ComputePipeline>,
 }
 
 /// Separate shader module and pipelines for worlds with guarded touches, so unguarded worlds keep
@@ -2333,12 +2333,12 @@ impl Kernels {
 
     /// The `ik_offset_readout` pipeline (`LANES = 1`), built lazily from the main module on first
     /// use.
-    fn ik_offset(
+    fn ik_offset_readout(
         &self,
         device: &wgpu::Device,
         info: &wgpu::AdapterInfo,
     ) -> Result<&wgpu::ComputePipeline> {
-        if let Some(built) = self.offset_ik.get() {
+        if let Some(built) = self.ik_offset_readout.get() {
             return Ok(built);
         }
         let single = Constants {
@@ -2354,7 +2354,7 @@ impl Kernels {
             std::iter::once(("ik_offset_readout", single)),
         )?;
         let pipe = next_pipeline(&mut built);
-        Ok(self.offset_ik.get_or_init(|| pipe))
+        Ok(self.ik_offset_readout.get_or_init(|| pipe))
     }
 
     /// Builds the trajectory kernels that keep constraints for each kind of world whose kernels
@@ -2974,7 +2974,7 @@ fn build_kernels(
         guarded_source,
         shape,
         guarded: kept_guards,
-        offset_ik: OnceLock::new(),
+        ik_offset_readout: OnceLock::new(),
     })
 }
 
@@ -3843,13 +3843,17 @@ impl Backend for GpuBackend {
 
     fn build_all(&self) -> Result<()> {
         // The constrained kernels, the pipelines for distance grids (which the first upload that
-        // holds one would build), the kernels that build grids and the tool-offset IK kernels,
+        // holds one would build), the kernels that build grids and the tool-offset IK readout,
         // side by side.
         let jobs: [&(dyn Fn() -> Result<()> + Sync); 4] = [
             &|| self.kernels.constrain(&self.device, &self.info),
             &|| self.build_for_grids(),
             &|| self.grid_kernels().map(|_| ()),
-            &|| self.kernels.ik_offset(&self.device, &self.info).map(|_| ()),
+            &|| {
+                self.kernels
+                    .ik_offset_readout(&self.device, &self.info)
+                    .map(|_| ())
+            },
         ];
         together(jobs.into_iter().map(|job| move || job()))
             .into_iter()
@@ -4133,26 +4137,26 @@ impl GpuBackend {
         // Per problem (`P.per_target` items, the first entered at its seed `P.first_seed`) and
         // hand: the IK-frame position with w = 1 when the hand has a target, then the IK-frame
         // rotation's columns with the tool offset position packed in their w lanes (0 when
-        // targeting the IK frame), read after the loop by `ik_offset_readout`.
+        // targeting the IK frame), read after each stage's last step by `ik_offset_readout`.
         let mut has_offset = false;
         let target_data: Vec<[f32; 4]> = targets
             .iter()
             .flat_map(|t| match t {
                 Some(t) => {
-                    has_offset |= t.offset != Vec3::ZERO;
+                    has_offset |= t.tool_position != Vec3::ZERO;
                     let r = Mat3::from_quat(t.pose.rotation);
                     [
                         v4(t.pose.position, 1.0),
-                        v4(r.x_axis, t.offset.x),
-                        v4(r.y_axis, t.offset.y),
-                        v4(r.z_axis, t.offset.z),
+                        v4(r.x_axis, t.tool_position.x),
+                        v4(r.y_axis, t.tool_position.y),
+                        v4(r.z_axis, t.tool_position.z),
                     ]
                 }
                 None => [[0.0; 4]; 4],
             })
             .collect();
-        let offset_ik = if has_offset {
-            Some(self.kernels.ik_offset(&self.device, &self.info)?)
+        let readout = if has_offset {
+            Some(self.kernels.ik_offset_readout(&self.device, &self.info)?)
         } else {
             None
         };
@@ -4259,7 +4263,7 @@ impl GpuBackend {
                 open = (open.0 + work, open.1 + params.iterations);
                 left -= params.iterations;
                 if left == 0 {
-                    if let Some(readout) = offset_ik {
+                    if let Some(readout) = readout {
                         pass.set_pipeline(readout);
                         dispatch(&mut pass, configurations);
                     }
@@ -4623,11 +4627,11 @@ mod tests {
         // A device that has seen no distance grid has built no pipelines for one.
         assert!(plain.constrained.get().is_none() && gpu.grids.get().is_none());
         assert!(gridded.get().is_none());
-        assert!(gpu.kernels.offset_ik.get().is_none());
+        assert!(gpu.kernels.ik_offset_readout.get().is_none());
         gpu.build_all().expect("the kernels build");
         assert!(plain.constrained.get().is_some() && gpu.grids.get().is_some());
         assert!(gridded.get().is_some());
-        assert!(gpu.kernels.offset_ik.get().is_some());
+        assert!(gpu.kernels.ik_offset_readout.get().is_some());
     }
 
     /// A pipeline that cannot be built is an error where it is asked for, on whatever thread, as

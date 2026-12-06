@@ -2918,8 +2918,8 @@ impl CpuBackend {
                                 let ee = self.robot.ee_links[h];
                                 let (_, mut pos_err, rot_err) =
                                     pose_error(&scratch.fk, ee, goal, o.rotation_weight);
-                                if target.offset != Vec3::ZERO {
-                                    let off = target.offset;
+                                if target.tool_position != Vec3::ZERO {
+                                    let off = target.tool_position;
                                     let arm = goal.1 * off - scratch.fk.rot[ee] * off;
                                     pos_err = (goal.0 - scratch.fk.pos[ee] + arm).length();
                                 }

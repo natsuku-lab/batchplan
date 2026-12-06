@@ -49,7 +49,10 @@ pub struct IkOptions {
     /// The collision cost that gradient comes from.
     pub collision: CollisionWeights,
     /// Largest position error of a successful seed (meters), measured at the hand's IK frame or,
-    /// where [`IkProblem::tool_offsets`] gives one, at the tool frame.
+    /// where [`IkProblem::tool_offsets`] gives one, at the tool frame. The steps drive the hand's
+    /// IK frame either way, so where an arm cannot cancel a turn left at the tool (one of five
+    /// joints, or with a joint at its limit), a tool pose it can reach may still be reported
+    /// missed.
     pub position_tolerance: f32,
     /// Largest rotation error of a successful seed (radians).
     pub rotation_tolerance: f32,
@@ -146,7 +149,10 @@ pub struct IkProblem {
     /// Optional per-hand tool frame offset in each hand's IK frame (empty, or one `Option<Pose>`
     /// per hand): each targeted hand's pose in `targets` targets that offset frame (such as a held
     /// object's frame, a mug's spout or a brush's tip) instead of the hand's IK frame itself, and
-    /// [`IkOptions::position_tolerance`] and [`IkOptions::rotation_tolerance`] are met there.
+    /// [`IkOptions::position_tolerance`] and [`IkOptions::rotation_tolerance`] are met there. The
+    /// steps drive the hand's IK frame toward the target moved back by the offset, so where an arm
+    /// cannot cancel a turn left at the tool (one of five joints, or with a joint at its limit), a
+    /// tool pose it can reach may still be reported missed.
     pub tool_offsets: Vec<Option<Pose>>,
 }
 
@@ -596,12 +602,12 @@ pub(crate) fn apply_tool_offsets(targets: &mut [Option<Pose>], offsets: &[Option
     }
 }
 
-/// One hand's IK-frame target paired with the tool offset position (`Vec3::ZERO` when targeting
-/// the hand's IK frame) at which position error is measured.
+/// One hand's IK-frame target paired with the tool offset's position in the hand's IK frame
+/// (`Vec3::ZERO` when targeting the hand's IK frame), where position error is measured.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct IkTarget {
     pub(crate) pose: Pose,
-    pub(crate) offset: Vec3,
+    pub(crate) tool_position: Vec3,
 }
 
 /// Prepared IK problems: the solving copy (with tool offsets applied and partners placed) and the
@@ -784,8 +790,11 @@ fn solved(
         .flat_map(|p| {
             p.targets.iter().enumerate().map(move |(h, &t)| {
                 let offset = p.tool_offsets.get(h).copied().flatten();
-                let offset = offset.map_or(Vec3::ZERO, |off| off.position);
-                t.map(|pose| IkTarget { pose, offset })
+                let tool_position = offset.map_or(Vec3::ZERO, |off| off.position);
+                t.map(|pose| IkTarget {
+                    pose,
+                    tool_position,
+                })
             })
         })
         .collect();

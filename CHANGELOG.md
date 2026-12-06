@@ -65,9 +65,11 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   while the tool misses by the offset times the rotation error: `IkResult::position_error`,
   `success`, the screening and `plan`'s goal IK read the tool's position. A solution with the
   hand within the tolerances and the tool past them is no longer one, and one with the tool
-  within them and the hand past them is. Calls without a tool offset are unchanged. On a GPU, a
-  call with one reads the tool's error in a kernel of its own, which the first such call builds
-  unless `Device::warmup` has.
+  within them and the hand past them is. The steps still drive the hand's IK frame, so where an
+  arm cannot cancel a turn left at the tool (one of five joints, or with a joint at its limit), a
+  tool pose it can reach may still be reported missed. Calls without a tool offset are unchanged.
+  On a GPU, a call with one reads the tool's error in a kernel of its own, which the first such
+  call builds unless `Device::warmup` has.
 - **Breaking:** a pose out of reach says which hand misses and by how far.
   `PlanFailure::GoalUnreachable` and `IkFailure::Unreachable` carry `hands`, a `HandResidual` for
   each hand the IK targeted, in hand order: at the seed nearest the poses, but a hand that misses

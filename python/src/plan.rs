@@ -206,7 +206,9 @@ value_class! {
         /// Optional per-hand tool frame offset in each hand's IK frame (empty, a single `Pose`,
         /// or a `Pose` or `None` per hand): for a pose goal, each targeted hand's pose targets
         /// that offset frame instead of the hand's IK frame, and `goal_ik`'s tolerances are met
-        /// there.
+        /// there. Its steps drive the hand's IK frame toward the target moved back by the offset,
+        /// so where an arm cannot cancel a turn left at the tool (one of five joints, or with a
+        /// joint at its limit), a tool pose it can reach may still be reported unreachable.
         tool_offsets: Vec<Option<batchplan::Pose>>,
     }
     methods {
