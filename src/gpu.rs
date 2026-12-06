@@ -131,7 +131,7 @@ shader_struct! {
         damping: f32, rotation_weight: f32, max_step: f32, collision_step: f32,
         samples: u32, constraints: u32, constraint_weight: f32, held: u32,
         per_target: u32, first_seed: u32, kept: u32, chosen: u32,
-        position_tolerance: f32, rotation_tolerance: f32, frames_offset: u32, items_offset: u32,
+        position_tolerance: f32, rotation_tolerance: f32, frames_offset: u32, frozen_offset: u32,
     }
 }
 
@@ -4106,43 +4106,21 @@ impl GpuBackend {
         }
         let any_frozen = o.iterations > 0 && batch.frozen.contains(&true);
         let all_frozen = any_frozen && batch.frozen.iter().all(|&f| f);
+        let mixed = any_frozen && !all_frozen;
         let held = if all_frozen { &[] } else { batch.held };
-        // Mixed chunks pack the stepping items' indices then the frozen ones' past `out`'s
-        // outputs and selection slots, so both share one upload, submission and readback.
-        let (active, still, indices) = if !any_frozen {
-            (items, 0, Vec::new())
-        } else if all_frozen {
-            (0, items, Vec::new())
-        } else {
-            let span = |p: usize| {
-                let lo = (p * seeds).saturating_sub(first);
-                lo..((p + 1) * seeds - first).min(items)
-            };
-            let mut indices = Vec::with_capacity(items);
-            for (p, &f) in batch.frozen.iter().enumerate() {
-                if !f {
-                    indices.extend(span(p).map(|i| i as f32));
-                }
-            }
-            let active = indices.len();
-            for (p, &f) in batch.frozen.iter().enumerate() {
-                if f {
-                    indices.extend(span(p).map(|i| i as f32));
-                }
-            }
-            (active, items - active, indices)
-        };
-        let mixed = !indices.is_empty();
         let checks = self.checks_in(worlds);
         let has_spheres = !self.robot.spheres.is_empty();
         let pushes = o.pushes() && has_spheres && o.iterations > 0 && !all_frozen;
-        // Lanes split the collision checks, which IK makes only to push away from obstacles.
+        // Lanes split the collision checks, which IK makes only to push away from obstacles. Taking
+        // the lane count from all the chunk's items keeps a mixed batch on the same pipeline as an
+        // unscreened batch of its size, avoiding the lane-switch cliff where half the items drop
+        // back to `SHARED_LANES` on stacked hands whose serial solve dominates collision.
         let lanes = if pushes {
-            ik_lanes(active, self.robot.spheres.len())
+            ik_lanes(items, self.robot.spheres.len())
         } else {
             1
         };
-        let mut params = self.params(if all_frozen { items } else { active }, &o.collision);
+        let mut params = self.params(items, &o.collision);
         params.damping = o.damping;
         params.rotation_weight = o.rotation_weight;
         params.max_step = o.max_step;
@@ -4178,8 +4156,11 @@ impl GpuBackend {
         // hand: the IK-frame position with w = 1 when the hand has a target, then the IK-frame
         // rotation's columns with the tool offset position packed in their w lanes (0 when
         // targeting the IK frame), read after each stage's last step by `ik_offset_readout`.
+        // On a mixed chunk, per-problem metadata follows at `P.frozen_offset`, packed four
+        // problems per vec4 (`-1` for a frozen problem, 1-based stepping rank otherwise), leaving
+        // every hand's target lanes untouched.
         let mut has_offset = false;
-        let target_data: Vec<[f32; 4]> = batch
+        let mut target_data: Vec<[f32; 4]> = batch
             .targets
             .iter()
             .flat_map(|t| match t {
@@ -4201,6 +4182,26 @@ impl GpuBackend {
         } else {
             None
         };
+        let mut active_problems = 0usize;
+        let frozen_offset = if mixed {
+            let base = target_data.len() as u32;
+            for chunk in batch.frozen.chunks(4) {
+                let mut slot = [0.0f32; 4];
+                for (lane, &frozen) in chunk.iter().enumerate() {
+                    slot[lane] = if frozen {
+                        -1.0
+                    } else {
+                        active_problems += 1;
+                        active_problems as f32
+                    };
+                }
+                target_data.push(slot);
+            }
+            base
+        } else {
+            0
+        };
+        params.frozen_offset = frozen_offset;
         let target_buf = if small {
             let bytes: &[u8] = bytemuck::cast_slice(&target_data);
             lend(storage_usage, bytes, bytes.len())
@@ -4234,35 +4235,34 @@ impl GpuBackend {
         } else {
             storage(&self.device, "q", q)
         };
-        // Past the items' results in both outputs, the seeds chosen to go on (`P.chosen`), and in
-        // `out` on a mixed chunk, the stepping items' indices then the frozen ones'.
-        let slots = if o.screens() && !all_frozen {
-            active / seeds * o.kept
+        // Past the items' results in both outputs, the stepping seeds chosen to go on (`P.chosen`).
+        let full_slots = if o.screens() && !all_frozen {
+            items / seeds * o.kept
         } else {
             0
+        };
+        let slots = if full_slots == 0 {
+            0
+        } else if mixed {
+            active_problems * o.kept
+        } else {
+            full_slots
         };
         // Every float of both that is read is written first. A robot without spheres runs neither
         // clearance pass and needs `clear_out` only as `ik_select`'s `aux` buffer when screening.
         let floats = items * 2 + slots;
-        let out_floats = floats + indices.len();
         let clear_floats = if has_spheres || slots > 0 { floats } else { 0 };
         let (out, clear_out) = if small {
             (
-                lend(storage_usage, &[], 4 * out_floats),
+                lend(storage_usage, &[], 4 * floats),
                 lend(storage_usage, &[], 4 * clear_floats),
             )
         } else {
             (
-                storage_zeroed(&self.device, "ik errors", out_floats),
+                storage_zeroed(&self.device, "ik errors", floats),
                 storage_zeroed(&self.device, "clearance", clear_floats),
             )
         };
-        let active_off = if mixed { floats as u32 } else { 0 };
-        if mixed {
-            let bytes: &[u8] = bytemuck::cast_slice(&indices);
-            self.queue.write_buffer(&out, active_off as u64 * 4, bytes);
-            params.chosen = active_off;
-        }
         let uniform_usage = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
         let bind =
             |params: &GpuParams, q: &wgpu::Buffer, aux: &wgpu::Buffer, out: &wgpu::Buffer| {
@@ -4277,18 +4277,6 @@ impl GpuBackend {
                     out,
                 })
             };
-        // A mixed chunk's frozen items measure their starting errors in one zero-step, single-lane
-        // dispatch inside the first stepping compute pass.
-        let frozen_bg = mixed.then(|| {
-            let mut still_params = params;
-            still_params.n_items = still as u32;
-            still_params.iterations = 0;
-            still_params.collision_step = 0.0;
-            still_params.held = 0;
-            still_params.chosen = active_off + active as u32;
-            bind(&still_params, &q_buf, &held_buf, &out)
-        });
-        let mut frozen_pass = frozen_bg.as_ref();
         // Passes share a submission up to the work of `IK_ITERS_PER_SUBMIT` steps of a full chunk
         // and `IK_MOST_STEPS` steps, so a small call is one submission; everything is read back
         // through one buffer after one wait.
@@ -4297,8 +4285,7 @@ impl GpuBackend {
         // The open submission's work (steps times configurations) and steps.
         let mut open = (0usize, 0u32);
         // `steps` IK steps of the call's `configurations` as `params` has them (`chosen`: where
-        // their indices are, or 0). No steps still write the errors. On a mixed chunk, the first
-        // pass also measures the frozen items with one lane each.
+        // their indices are, or 0). No steps still write the errors.
         let mut stage = |enc: &mut wgpu::CommandEncoder,
                          params: &mut GpuParams,
                          lanes: u32,
@@ -4322,13 +4309,6 @@ impl GpuBackend {
                 pass.set_pipeline(&checks.collision(lanes).ik);
                 pass.set_bind_group(0, &bg, &[]);
                 dispatch(&mut pass, configurations * lanes as usize);
-                if let Some(still_bg) = frozen_pass.take() {
-                    if lanes != 1 {
-                        pass.set_pipeline(&checks.collision(1).ik);
-                    }
-                    pass.set_bind_group(0, still_bg, &[]);
-                    dispatch(&mut pass, still);
-                }
                 open = (open.0 + work, open.1 + params.iterations);
                 left -= params.iterations;
                 if left == 0 {
@@ -4361,27 +4341,28 @@ impl GpuBackend {
                 clearances(&mut enc, items, 0);
             }
         } else if slots == 0 {
-            stage(&mut enc, &mut params, lanes, active, o.iterations);
+            stage(&mut enc, &mut params, lanes, items, o.iterations);
             if has_spheres {
                 clearances(&mut enc, items, 0);
             }
         } else {
-            // Every stepping seed's screening; then each finds its place among its problem's, from
-            // the errors and clearances; then those chosen take the other steps. The choice counts
-            // collisions where the steps push away from them (`IkOptions::pushes` on a robot with
-            // spheres): elsewhere the kernel leaves the clearances unread, which a small call's
-            // buffer still has from the call before, and all are found at the end when the robot
-            // has spheres.
-            stage(&mut enc, &mut params, lanes, active, o.screening);
+            // Every stepping seed's screening (frozen workgroups skip the step loop and measure
+            // where they start in the same dispatch); then each stepping seed finds its place
+            // among its problem's, from the errors and clearances; then those chosen take the
+            // other steps. The choice counts collisions where the steps push away from them
+            // (`IkOptions::pushes` on a robot with spheres): elsewhere the kernel leaves the
+            // clearances unread, which a small call's buffer still has from the call before, and
+            // all are found at the end when the robot has spheres.
+            stage(&mut enc, &mut params, lanes, items, o.screening);
             if pushes {
                 clearances(&mut enc, items, 0);
             }
             let chosen = (items * 2) as u32;
-            let mut choice = self.params(active, &CollisionWeights::NONE);
+            let mut choice = self.params(items, &CollisionWeights::NONE);
             choice.per_target = seeds as u32;
             choice.kept = o.kept as u32;
             choice.chosen = chosen;
-            choice.items_offset = active_off;
+            choice.frozen_offset = frozen_offset;
             choice.rotation_weight = o.rotation_weight;
             choice.position_tolerance = o.position_tolerance;
             choice.rotation_tolerance = o.rotation_tolerance;
@@ -4393,15 +4374,16 @@ impl GpuBackend {
                 let mut pass = enc.begin_compute_pass(&Default::default());
                 pass.set_pipeline(&self.kernels.ik_select);
                 pass.set_bind_group(0, &choice_bg, &[]);
-                dispatch(&mut pass, active);
+                dispatch(&mut pass, items);
             }
             let lanes = if pushes {
-                ik_lanes(slots, self.robot.spheres.len())
+                ik_lanes(full_slots, self.robot.spheres.len())
             } else {
                 1
             };
             params.n_items = slots as u32;
             params.chosen = chosen;
+            params.frozen_offset = 0;
             stage(
                 &mut enc,
                 &mut params,

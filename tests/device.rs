@@ -1610,8 +1610,10 @@ fn ik_does_not_depend_on_the_batch() {
     let robot = common::panda().unwrap();
     let n = robot.dof();
     let mut rng = Rng::new(9);
-    // Forty problems of 64 seeds share a GPU's lanes as eighty would not: beside as many past
-    // reach, those in reach keep the lanes they have among themselves.
+    // Forty problems of 64 seeds share a GPU's lanes as eighty do not: beside thirty-two past
+    // reach (64 problems = 4,096 seeds) those in reach keep the shared lanes and match `alone` to
+    // the bit; beside forty past reach (80 problems = 5,120 seeds) a GPU takes the single-lane
+    // pipeline of an 80-problem call, matching it to the bit, while the CPU matches `alone`.
     let problems: Vec<IkProblem> = (0..40)
         .map(|_| IkProblem::new(0, common::grasp_target(&scene[0], &mut rng)))
         .collect();
@@ -1645,10 +1647,13 @@ fn ik_does_not_depend_on_the_batch() {
     ];
     let unmoved = IkOptions { iterations: 0, ..o };
     let far: Vec<IkProblem> = beside.iter().skip(1).step_by(2).cloned().collect();
+    let full: Vec<IkProblem> = problems.iter().chain(&problems).cloned().collect();
     for d in common::devices(&robot) {
         let worlds = d.upload(&scene).unwrap();
         let batch = batchplan::solve_ik(&d, &worlds, &problems, &o).unwrap();
+        let same_side = batchplan::solve_ik(&d, &worlds, &beside[..64], &o).unwrap();
         let mixed = batchplan::solve_ik(&d, &worlds, &beside, &o).unwrap();
+        let full_batch = batchplan::solve_ik(&d, &worlds, &full, &o).unwrap();
         // Problem `at` of `a` against problem `bt` of `b`: the same seeds, measured alike, on the
         // CPU to the bit and on a GPU within 1e-4.
         let cpu = d.name().starts_with("cpu");
@@ -1690,13 +1695,22 @@ fn ik_does_not_depend_on_the_batch() {
         for (i, p) in problems.iter().enumerate() {
             let alone = batchplan::solve_ik(&d, &worlds, std::slice::from_ref(p), &o).unwrap();
             alike(&alone, 0, &batch, i);
-            alike(&alone, 0, &mixed, 2 * i);
+            if i < 32 {
+                alike(&alone, 0, &same_side, 2 * i);
+            }
+            if cpu {
+                alike(&alone, 0, &mixed, 2 * i);
+            }
+            alike(&full_batch, i, &mixed, 2 * i);
         }
         // A problem past the bound comes back as it does solved with no iterations, beside
-        // problems in reach as among its own kind.
+        // problems in reach (both shared-lane and single-lane) as among its own kind.
         let past = batchplan::solve_ik(&d, &worlds, &far, &unmoved).unwrap();
         let only_past = batchplan::solve_ik(&d, &worlds, &far, &o).unwrap();
         for j in 0..far.len() {
+            if j < 32 {
+                alike(&past, j, &same_side, 2 * j + 1);
+            }
             alike(&past, j, &mixed, 2 * j + 1);
             alike(&past, j, &only_past, j);
         }
