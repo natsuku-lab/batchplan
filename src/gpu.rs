@@ -2639,7 +2639,11 @@ fn kernels_staged(
 }
 
 /// Specializes `kernels.wgsl` for stored-frame robots (`frames_in_aux`) so robots whose frames
-/// live in registers keep the base `kernels.wgsl` source verbatim.
+/// live in registers keep the base `kernels.wgsl` source verbatim. With these changes in the text
+/// every robot shares, behind constants that fold for the others, the Panda's GPU plans of 16 and
+/// 256 problems past obstacles took 1.3 to 2.1% longer on a Radeon 8060S (RADV) and its IK of
+/// 1,000 targets 6.3 to 7.4% longer at the lower quartile, in two alternated rounds against the
+/// text without them; on an M3 Max (Metal) they moved under 1% either way.
 fn specialize_kernels(source: &str, frames_in_aux: bool, use_move_mask: bool) -> Cow<'_, str> {
     if !frames_in_aux {
         return Cow::Borrowed(source);
