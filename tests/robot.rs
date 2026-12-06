@@ -3251,6 +3251,18 @@ fn an_outer_reach_bound_keeps_fk_poses_and_accounts_for_ik_tolerance() {
             );
         }
     }
+    // A GPU measures the rotation error by `atan2`, which drivers approximate (RADV: to 1e-4
+    // rad), so it may take the hand's pose tilted that much past the tolerance. A tilt moves the
+    // first joint's axis, 1 m down the hand's, sideways by the angle in metres: the bound keeps a
+    // tilt just under 1e-4 rad past a tight tolerance, and rules out one of 1e-3.
+    let tight = IkOptions {
+        position_tolerance: 1e-6,
+        rotation_tolerance: 1e-6,
+        ..Default::default()
+    };
+    let tilted = |angle: f32| Pose::new(hand, Quat::from_rotation_x(angle));
+    assert!(!bound.excludes(tilted(1e-6 + 0.99e-4), &tight));
+    assert!(bound.excludes(tilted(1e-3), &tight));
 }
 
 /// The Panda with `frames` added and `ee_link` its hand's frame unless `hand` names another.

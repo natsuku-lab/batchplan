@@ -162,7 +162,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   through. A path with no tolerance moves exactly as before.
 - `HandReach::excludes` no longer rules out a target IK solves at a position tolerance of hundreds
   of metres or more, where IK's error in `f32` rounds short of the tolerance by more than the
-  bound allowed.
+  bound allowed, nor one a GPU solves turned up to 1e-4 rad past the rotation tolerance, where
+  its driver's `atan2` reads the rotation error short.
 
 ## [0.17.0] - 2026-12-02
 
