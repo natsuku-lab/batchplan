@@ -592,8 +592,18 @@ On the M4 Pro, the same way, at a load of 16 to 23 from other work:
 
 `evaluate` and IK take 1.1 to 2.7 times as long at the derived budget, the most for the two UR5e arms' IK on a GPU. Plans move both ways: the two UR5e arms solve all 16 problems where 64 spheres solved 8, in a third of the time; the two Pandas solve 10 where 64 spheres solved 16, with three pairs checked that 64 spheres dropped for overlapping at rest, none of which `pair_meshes` finds meeting.
 
+At a much finer budget of 1,024 spheres, links exceed 64 spheres (up to 178 on two UR5e arms and 104 on two Pandas) and self-collision groups each such link into 32-sphere spatial clusters on CPU and GPU. Before is `f28f5d1`, without clusters, and after is the change that adds them; both run the latter's `examples/sphere_budget.rs` (the former's takes only `64` or `derived`) with `-- 1024 two_ur5e` and `-- 1024 two_pandas`, the two builds in turn. Each time is the best of five calls after one, and the better of two rounds that alternate which build runs first. Each run started at a load of 0.2 to 5.1 on the Ryzen AI Max+ 395 and Radeon 8060S and 3.5 to 6.3 on the Apple M3 Max, which the runs' own threads raised to 7.3 and 7.4:
+
+| Machine | Robot, 1,024 spheres (max link) | Overhang, most / median | CPU `evaluate` before → after | CPU IK before → after | GPU `evaluate` before → after | GPU IK before → after |
+|---|---|---|---|---|---|---|
+| Ryzen AI Max+ 395 / Radeon 8060S | Two UR5e, 1,020 (178) | 15.4 / 10.0 mm | 656 → **143 ms** (4.6×) | 192 → **61.0 ms** (3.1×) | 175 → **19.3 ms** (9.1×) | 196 → **22.2 ms** (8.8×) |
+| Ryzen AI Max+ 395 / Radeon 8060S | Two Pandas, 1,019 (104) | 13.3 / 9.9 mm | 326 → **311 ms** | 57.3 → **45.9 ms** | 122 → **34.2 ms** (3.6×) | 131 → **30.9 ms** (4.2×) |
+| M3 Max (14 threads / Metal) | Two UR5e, 1,020 (178) | 15.4 / 10.0 mm | 804 → **175 ms** (4.6×) | 323 → **86.1 ms** (3.8×) | 396 → **52.5 ms** (7.5×) | 389 → **35.5 ms** (11.0×) |
+| M3 Max (14 threads / Metal) | Two Pandas, 1,019 (104) | 13.3 / 9.9 mm | 412 → **342 ms** | 98.0 → **63.8 ms** | 242 → **74.8 ms** (3.2×) | 178 → **40.4 ms** (4.4×) |
+
 ```bash
 for round in 1 2 3; do for budget in 64 derived; do cargo run --release --example sphere_budget -- $budget; done; done
+cargo run --release --example sphere_budget -- 1024 two_ur5e      # and two_pandas: clustered self-collision
 cargo run --release --example sphere_budget -- derived --pairs   # and 64: the pairs that overlap at rest
 ```
 

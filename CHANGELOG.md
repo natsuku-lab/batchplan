@@ -79,15 +79,34 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   one shape, which is picked as before, with as many allocations, in about 160 ns of
   `Memory::after` where it took 125 (one pick among three objects, on one core of a Ryzen AI
   Max+ 395).
+- **Breaking:** `Robot::spheres` (Python's `Robot.spheres` too) lists the spheres of a link of
+  more than 64 in the order of its clusters (below), no longer in `collision_model()`'s, so code
+  must not pair the two by index within such a link.
 - The CPU device checks a batch of up to 1,024 clearances on its threads, rather than on the
   calling thread, once the batch's work reaches that of 256 of the Panda's configurations. A
   configuration's work counts the robot's links, its spheres and the pairs of its spheres it
-  checks against each other. Before, every batch of up to 1,024 stayed on the calling thread,
+  checks against each other, or, for a pair of links one of which is split into clusters (below),
+  the pairs of their clusters. Before, every batch of up to 1,024 stayed on the calling thread,
   whatever the robot. Now the Panda's batches of 256 to 1,024 configurations go to the threads, and
-  a robot whose configurations cost more sends fewer: one with 1,050 spheres sends any batch of
-  more than eight, as the 64 seeds IK draws for one problem. Batches of more than 1,024 go to the
-  threads as before, except on a device of one thread, which checks every batch on the calling
-  thread: its one thread would do the same work after the handoff. Results are the same to the bit.
+  a robot whose configurations cost more sends fewer: two Pandas send batches of 57 or more, and
+  two UR5e arms fitted to 512 spheres each any batch of more than eight, as the 64 seeds IK draws
+  for one problem. Batches of more than 1,024 go to the threads as before, except on a device of
+  one thread, which checks every batch on the calling thread: its one thread would do the same
+  work after the handoff. Results are the same to the bit.
+- Self-collision groups links with more than 64 collision spheres into 32-sphere spatial bounding
+  clusters on both CPU (scalar and SIMD lanes) and GPU, and evaluates stored-frame GPU
+  self-collision in the tighter link's local frame (entering stored frames whenever a robot has
+  more than 64 checked link pairs or a non-attached link with more than 64 spheres). On multi-hand
+  clustered robots, single-hand IK also skips immobile links and pairs via a 32-bit moving-joint
+  mask; held objects of any sphere or cluster count share the same compiled GPU shaders. On
+  `examples/sphere_budget.rs -- 1024`, two UR5e arms (1,020 spheres, up to 178 on a link) speed up
+  by 9.1×/7.5× on GPU `evaluate` and 8.8×/11.0× on GPU IK (Radeon 8060S / M3 Max Metal), and
+  4.6×/4.6× on CPU `evaluate` and 3.1×/3.8× on CPU IK; two Pandas (1,019 spheres, up to 104 on a
+  link) speed up by 3.6×/3.2× on GPU `evaluate`, 4.2×/4.4× on GPU IK and 1.25×/1.5× on CPU IK.
+  Results stay equivalent within `f32` rounding, moving for robots with more than 64 spheres on a
+  link on CPU (whose spheres are spatially reordered and summed by cluster) and for robots with
+  stored frames on GPU; robots with at most 64 link pairs and at most 64 spheres per link are
+  unchanged to the bit.
 
 ### Fixed
 

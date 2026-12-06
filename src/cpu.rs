@@ -31,7 +31,7 @@ use crate::error::{Error, Result};
 use crate::ik::IkOptions;
 #[cfg(feature = "plan")]
 use crate::lanes::{LANES, LaneScratch, Lanes};
-use crate::robot::{Fk, JointKind, Robot};
+use crate::robot::{CLUSTER_SIZE, Fk, JointKind, Robot};
 #[cfg(feature = "plan")]
 use crate::rrt::HELPERS;
 use crate::sdf::{self, DepthImage, Layout, Occupancy, RobotMask, SdfGrid, Weighing};
@@ -62,9 +62,8 @@ const SMALL_BATCH: usize = 1024;
 /// of two of the Panda's configurations for which the pool took at most 0.8 of the calling
 /// thread's time on both a Ryzen AI Max+ 395 and an M3 Max: 0.68 and 0.44, where 128 took 0.85
 /// and 0.65 (medians of five runs over the worlds). For each robot the first power of two of
-/// configurations past this work took less on the pool, and nine configurations of two arms with
-/// 1,050 spheres, their first batch past it, took 0.69 of the calling thread's time on both (0.93
-/// among the 24 boxes more). A batch of one run of eight has nothing to share.
+/// configurations past this work took less on the pool; where the work runs over is in
+/// `Lanes::clearance_work`. A batch of one run of eight has nothing to share.
 #[cfg(feature = "plan")]
 const SMALL_WORK: usize = 256 * 1478;
 
@@ -603,8 +602,8 @@ macro_rules! world_sphere {
 
 /// Collision cost of the configuration behind `fk`; adds d(cost)/dq into `grad`.
 /// Without `GRADIENT` only the cost and clearances are computed, as the WGSL `gradient` flag does.
-/// Without `CLEARANCE` the self clearance returned is not the nearest pair's: sphere pairs that
-/// cannot add to the cost are skipped, and it is at least the nearest pair's.
+/// Without `CLEARANCE` callers must not read the self clearance it returns: sphere pairs that
+/// cannot add to the cost are skipped, and on a robot with a split link none of them lowers it.
 // Inlined into every caller: once the cost-only form had two callers, LLVM stopped inlining it into
 // the line search, which cost 5% of CPU planning.
 #[inline(always)]
@@ -690,73 +689,85 @@ fn collision<const GRADIENT: bool, const CLEARANCE: bool>(
         }
     }
     // Likewise for link pairs whose bounding spheres are farther apart than the self margin.
-    let gate = w.self_margin.max(0.0);
-    for lp in &robot.self_link_pairs {
-        let (ba, bb) = (
-            robot.link_bounds[lp.a as usize],
-            robot.link_bounds[lp.b as usize],
+    if robot.has_clusters {
+        (cost, smin, touched) = self_collision_clustered::<GRADIENT, CLEARANCE>(
+            robot,
+            w,
+            pos,
+            rot,
+            sc,
+            (cost, smin, touched),
+            (force, moment),
         );
-        let at = |link: u32, b: [f32; 4]| {
-            rot[link as usize] * Vec3::new(b[0], b[1], b[2]) + pos[link as usize]
-        };
-        let gap = (at(lp.a, ba) - at(lp.b, bb)).length() - ba[3] - bb[3];
-        if gap > gate {
-            smin = smin.min(gap);
-            continue;
-        }
-        let pairs = &robot.self_pairs[lp.first as usize..(lp.first + lp.count) as usize];
-        // One sphere pair's part of the cost and of its links' wrenches: written into both loops
-        // below, so that the one over every pair is the code it was.
-        macro_rules! pair {
-            ($a:expr, $b:expr) => {{
-                let (a, b) = ($a as usize, $b as usize);
-                let (sa, sb) = (&robot.spheres[a], &robot.spheres[b]);
-                let diff = sc[a] - sc[b];
-                let dist = diff.length();
-                let d = dist - (sa.radius + sa.self_buffer) - (sb.radius + sb.self_buffer);
-                smin = smin.min(d);
-                let pen = w.self_margin - d;
-                if pen > 0.0 && GRADIENT {
-                    let u = if dist > 1e-9 { diff / dist } else { Vec3::X };
-                    let g = 2.0 * w.self_collision * pen * u;
-                    let (la, lb) = (lp.a as usize, lp.b as usize);
-                    force[la] -= g;
-                    moment[la] -= sc[a].cross(g);
-                    force[lb] += g;
-                    moment[lb] += sc[b].cross(g);
-                    touched = true;
-                }
-                if pen > 0.0 {
-                    cost += w.self_collision * pen * pen;
-                }
-            }};
-        }
-        if CLEARANCE {
-            for &[a, b] in pairs {
-                pair!(a, b);
-            }
-            continue;
-        }
-        // The pairs come in runs, one sphere of link a with every sphere of link b
-        // (`Robot::self_pairs`). Where the clearance is not read, a sphere of a's past the margin
-        // from b's bounding sphere, and so from every sphere of b's, skips its run: such pairs
-        // add nothing to the cost or its gradient, and their number grows with the square of a
-        // robot's spheres. A hair past the margin, so that rounding never skips a pair that
-        // would have added.
-        let cb = at(lp.b, bb);
-        for run in pairs.chunks_exact(robot.sphere_ranges[lp.b as usize][1] as usize) {
-            let first = run[0][0] as usize;
-            debug_assert!(
-                run.iter().all(|p| p[0] as usize == first),
-                "a run is one sphere of link a with every sphere of link b"
+    } else {
+        let gate = w.self_margin.max(0.0);
+        for lp in &robot.self_link_pairs {
+            let (ba, bb) = (
+                robot.link_bounds[lp.a as usize],
+                robot.link_bounds[lp.b as usize],
             );
-            let sa = &robot.spheres[first];
-            let near = (sc[first] - cb).length() - bb[3] - (sa.radius + sa.self_buffer);
-            if near > gate + 1e-5 {
+            let at = |link: u32, b: [f32; 4]| {
+                rot[link as usize] * Vec3::new(b[0], b[1], b[2]) + pos[link as usize]
+            };
+            let gap = (at(lp.a, ba) - at(lp.b, bb)).length() - ba[3] - bb[3];
+            if gap > gate {
+                smin = smin.min(gap);
                 continue;
             }
-            for &[a, b] in run {
-                pair!(a, b);
+            let pairs = &robot.self_pairs[lp.first as usize..(lp.first + lp.count) as usize];
+            // One sphere pair's part of the cost and of its links' wrenches: written into both
+            // loops below, so that the one over every pair is the code it was.
+            macro_rules! pair {
+                ($a:expr, $b:expr) => {{
+                    let (a, b) = ($a as usize, $b as usize);
+                    let (sa, sb) = (&robot.spheres[a], &robot.spheres[b]);
+                    let diff = sc[a] - sc[b];
+                    let dist = diff.length();
+                    let d = dist - (sa.radius + sa.self_buffer) - (sb.radius + sb.self_buffer);
+                    smin = smin.min(d);
+                    let pen = w.self_margin - d;
+                    if pen > 0.0 && GRADIENT {
+                        let u = if dist > 1e-9 { diff / dist } else { Vec3::X };
+                        let g = 2.0 * w.self_collision * pen * u;
+                        let (la, lb) = (lp.a as usize, lp.b as usize);
+                        force[la] -= g;
+                        moment[la] -= sc[a].cross(g);
+                        force[lb] += g;
+                        moment[lb] += sc[b].cross(g);
+                        touched = true;
+                    }
+                    if pen > 0.0 {
+                        cost += w.self_collision * pen * pen;
+                    }
+                }};
+            }
+            if CLEARANCE {
+                for &[a, b] in pairs {
+                    pair!(a, b);
+                }
+                continue;
+            }
+            // The pairs come in runs, one sphere of link a with every sphere of link b
+            // (`Robot::self_pairs`). Where the clearance is not read, a sphere of a's past the
+            // margin from b's bounding sphere, and so from every sphere of b's, skips its run:
+            // such pairs add nothing to the cost or its gradient, and their number grows with the
+            // square of a robot's spheres. A hair past the margin, so that rounding never skips a
+            // pair that would have added.
+            let cb = at(lp.b, bb);
+            for run in pairs.chunks_exact(robot.sphere_ranges[lp.b as usize][1] as usize) {
+                let first = run[0][0] as usize;
+                debug_assert!(
+                    run.iter().all(|p| p[0] as usize == first),
+                    "a run is one sphere of link a with every sphere of link b"
+                );
+                let sa = &robot.spheres[first];
+                let near = (sc[first] - cb).length() - bb[3] - (sa.radius + sa.self_buffer);
+                if near > gate + 1e-5 {
+                    continue;
+                }
+                for &[a, b] in run {
+                    pair!(a, b);
+                }
             }
         }
     }
@@ -792,6 +803,228 @@ fn collision<const GRADIENT: bool, const CLEARANCE: bool>(
         world_clearance: wmin,
         self_clearance: smin,
     }
+}
+
+/// `collision`'s self-collision pass for robots where at least one link spans multiple spatial
+/// clusters (`> CLUSTER_MIN` spheres). It takes and returns `(cost, smin, touched)` by value, as
+/// `primitive_run_guarded` does, and `collision` branches to it once, outside the link-pair loop:
+/// a branch per link pair took 3–4% (median) of two Pandas' CPU IK at 100 and 1,000 targets on a
+/// Ryzen AI Max+ 395, at one codegen unit and at sixteen. Sphere pairs lower `smin` only with
+/// `CLEARANCE`: the callers without it (the IK step, trajopt's gradient and cost) never read the
+/// self clearance, and out of line the compiler cannot drop that update for them as it does where
+/// `collision` is inlined. Without `CLEARANCE`, a pair of unsplit links is walked as its two links'
+/// sphere ranges, with no lookup or bounds check per pair, not through its entries of
+/// `Robot::self_pairs`. The two are the same pairs in the same order because
+/// `Robot::set_collision_model` lists a checked link pair's sphere pairs as every sphere of its
+/// first link with every sphere of its second, one sphere of the first at a time, none left out;
+/// `a_link_pairs_sphere_pairs_come_one_sphere_of_its_first_link_at_a_time` fails if it stops.
+fn self_collision_clustered<const GRADIENT: bool, const CLEARANCE: bool>(
+    robot: &Robot,
+    w: &CollisionWeights,
+    pos: &[Vec3],
+    rot: &[Mat3],
+    sc: &[Vec3],
+    (mut cost, mut smin, mut touched): (f32, f32, bool),
+    (force, moment): (&mut [Vec3], &mut [Vec3]),
+) -> (f32, f32, bool) {
+    let at = |link: usize, b: [f32; 4]| rot[link] * Vec3::new(b[0], b[1], b[2]) + pos[link];
+    let gate = w.self_margin.max(0.0);
+    let slack_gate = gate + 1e-5;
+    let need_cost = GRADIENT || w.self_collision > 0.0;
+    for lp in &robot.self_link_pairs {
+        let (a_link, b_link) = (lp.a as usize, lp.b as usize);
+        let (ba, bb) = (robot.link_bounds[a_link], robot.link_bounds[b_link]);
+        let (ca_bound0, cb_bound0) = (at(a_link, ba), at(b_link, bb));
+        let gap = (ca_bound0 - cb_bound0).length() - ba[3] - bb[3];
+        if gap > gate {
+            smin = smin.min(gap);
+            continue;
+        }
+        let [ca_base0, nca0] = robot.cluster_ranges[a_link].map(|v| v as usize);
+        let [cb_base0, ncb0] = robot.cluster_ranges[b_link].map(|v| v as usize);
+        if nca0 == 1 && ncb0 == 1 {
+            // One sphere pair's part of the cost and of its links' wrenches, given each sphere and
+            // its centre.
+            macro_rules! pair {
+                ($sa:expr, $pa:expr, $sb:expr, $pb:expr) => {{
+                    let (sa, pa, sb, pb) = ($sa, $pa, $sb, $pb);
+                    let diff = pa - pb;
+                    let dist = diff.length();
+                    let d = dist - (sa.radius + sa.self_buffer) - (sb.radius + sb.self_buffer);
+                    if CLEARANCE {
+                        smin = smin.min(d);
+                    }
+                    let pen = w.self_margin - d;
+                    if pen > 0.0 && GRADIENT {
+                        let u = if dist > 1e-9 { diff / dist } else { Vec3::X };
+                        let g = 2.0 * w.self_collision * pen * u;
+                        force[a_link] -= g;
+                        moment[a_link] -= pa.cross(g);
+                        force[b_link] += g;
+                        moment[b_link] += pb.cross(g);
+                        touched = true;
+                    }
+                    if pen > 0.0 {
+                        cost += w.self_collision * pen * pen;
+                    }
+                }};
+            }
+            if CLEARANCE {
+                let pairs = &robot.self_pairs[lp.first as usize..(lp.first + lp.count) as usize];
+                for &[a, b] in pairs {
+                    let (a, b) = (a as usize, b as usize);
+                    pair!(&robot.spheres[a], sc[a], &robot.spheres[b], sc[b]);
+                }
+            } else {
+                // The link pair's sphere pairs, as the two links' ranges (see the doc). A sphere
+                // of a's past the margin from b's bounding sphere skips b's.
+                let [first_a, count_a] = robot.sphere_ranges[a_link].map(|v| v as usize);
+                let [first_b, count_b] = robot.sphere_ranges[b_link].map(|v| v as usize);
+                let a_side = &robot.spheres[first_a..first_a + count_a];
+                let (b_side, b_centers) = (
+                    &robot.spheres[first_b..first_b + count_b],
+                    &sc[first_b..first_b + count_b],
+                );
+                for (sa, &pa) in a_side.iter().zip(&sc[first_a..first_a + count_a]) {
+                    let near = (pa - cb_bound0).length() - bb[3] - (sa.radius + sa.self_buffer);
+                    if near > slack_gate {
+                        continue;
+                    }
+                    for (sb, &pb) in b_side.iter().zip(b_centers) {
+                        pair!(sa, pa, sb, pb);
+                    }
+                }
+            }
+            continue;
+        }
+        let swapped = ba[3] < bb[3];
+        let (la, lb, ca_base, nca, cb_base, ncb, cb_bound) = if swapped {
+            (b_link, a_link, cb_base0, ncb0, ca_base0, nca0, ca_bound0)
+        } else {
+            (a_link, b_link, ca_base0, nca0, cb_base0, ncb0, cb_bound0)
+        };
+        let lb_bound = robot.link_bounds[lb];
+        let [first_a, count_a] = robot.sphere_ranges[la].map(|v| v as usize);
+        let [first_b, count_b] = robot.sphere_ranges[lb].map(|v| v as usize);
+        // When `CLEARANCE` is true, prune only past `max(slack_gate, smin + 1e-5)` (or
+        // `smin + 1e-5` when cost/gradient are zero): exact branch-and-bound with zero
+        // discontinuity in `smin` across backends. When `CLEARANCE` is false, prune at
+        // `slack_gate` with squared distances.
+        for ca_i in 0..nca {
+            let cl_a = robot.link_clusters[ca_base + ca_i];
+            let ca_c = at(la, cl_a);
+            if nca > 1 {
+                if CLEARANCE {
+                    let cut = if need_cost {
+                        slack_gate.max(smin + 1e-5)
+                    } else {
+                        smin + 1e-5
+                    };
+                    if (ca_c - cb_bound).length() - cl_a[3] - lb_bound[3] > cut {
+                        continue;
+                    }
+                } else {
+                    let reach = slack_gate + cl_a[3] + lb_bound[3];
+                    if (ca_c - cb_bound).length_squared() > reach * reach {
+                        continue;
+                    }
+                }
+            }
+            let ca_r = cl_a[3];
+            let a_start = first_a + ca_i * CLUSTER_SIZE;
+            let a_end = if nca == 1 {
+                first_a + count_a
+            } else {
+                (a_start + CLUSTER_SIZE).min(first_a + count_a)
+            };
+            for cb_i in 0..ncb {
+                let (cb_c, cb_r) = if ncb > 1 {
+                    let cl_b = robot.link_clusters[cb_base + cb_i];
+                    let cb_c = at(lb, cl_b);
+                    if CLEARANCE {
+                        let cut = if need_cost {
+                            slack_gate.max(smin + 1e-5)
+                        } else {
+                            smin + 1e-5
+                        };
+                        if (ca_c - cb_c).length() - ca_r - cl_b[3] > cut {
+                            continue;
+                        }
+                    } else {
+                        let reach = slack_gate + ca_r + cl_b[3];
+                        if (ca_c - cb_c).length_squared() > reach * reach {
+                            continue;
+                        }
+                    }
+                    (cb_c, cl_b[3])
+                } else {
+                    (cb_bound, lb_bound[3])
+                };
+                let b_start = first_b + cb_i * CLUSTER_SIZE;
+                let b_end = if ncb == 1 {
+                    first_b + count_b
+                } else {
+                    (b_start + CLUSTER_SIZE).min(first_b + count_b)
+                };
+                for a in a_start..a_end {
+                    let sa = &robot.spheres[a];
+                    let ra_s = sa.radius + sa.self_buffer;
+                    if CLEARANCE {
+                        let cut = if need_cost {
+                            slack_gate.max(smin + 1e-5)
+                        } else {
+                            smin + 1e-5
+                        };
+                        if (sc[a] - cb_c).length() - cb_r - ra_s > cut {
+                            continue;
+                        }
+                    } else {
+                        let reach = slack_gate + cb_r + ra_s;
+                        if (sc[a] - cb_c).length_squared() > reach * reach {
+                            continue;
+                        }
+                    }
+                    for b in b_start..b_end {
+                        let sb = &robot.spheres[b];
+                        let rb_s = sb.radius + sb.self_buffer;
+                        let diff = sc[a] - sc[b];
+                        let dist = if CLEARANCE {
+                            diff.length()
+                        } else {
+                            let thresh = w.self_margin + ra_s + rb_s + 1e-5;
+                            let d2 = diff.length_squared();
+                            if thresh <= 0.0 || d2 >= thresh * thresh {
+                                continue;
+                            }
+                            d2.sqrt()
+                        };
+                        let d = if swapped {
+                            dist - rb_s - ra_s
+                        } else {
+                            dist - ra_s - rb_s
+                        };
+                        if CLEARANCE {
+                            smin = smin.min(d);
+                        }
+                        let pen = w.self_margin - d;
+                        if pen > 0.0 && GRADIENT {
+                            let u = if dist > 1e-9 { diff / dist } else { Vec3::X };
+                            let g = 2.0 * w.self_collision * pen * u;
+                            force[la] -= g;
+                            moment[la] -= sc[a].cross(g);
+                            force[lb] += g;
+                            moment[lb] += sc[b].cross(g);
+                            touched = true;
+                        }
+                        if pen > 0.0 {
+                            cost += w.self_collision * pen * pen;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (cost, smin, touched)
 }
 
 /// `collision`'s loop over primitive obstacles for worlds with guarded clearances: out of line so
@@ -3428,9 +3661,10 @@ mod tests {
         }
     }
 
-    /// The runs `collision` skips: a link pair's sphere pairs are every sphere of its first link
-    /// with every sphere of its second, one sphere of the first at a time, for a robot as loaded
-    /// and for one holding an object.
+    /// The runs `collision` skips, and the ranges `self_collision_clustered` walks in their place:
+    /// a link pair's sphere pairs are every sphere of its first link with every sphere of its
+    /// second, one sphere of the first at a time, for a robot as loaded and for one holding an
+    /// object.
     #[test]
     fn a_link_pairs_sphere_pairs_come_one_sphere_of_its_first_link_at_a_time() {
         let options = RobotOptions {
@@ -3755,5 +3989,572 @@ mod tests {
             worst > 1.0 / 640.0,
             "the bound is within ten times of what the rounds leave: {worst}"
         );
+    }
+
+    struct SelfRef {
+        cost: f32,
+        grad: Vec<f32>,
+        smin: f32,
+        closest: Option<[u32; 2]>,
+        contacts: Vec<Contact>,
+        last_cluster_hit: bool,
+    }
+
+    /// Exact all-pairs self-collision reference with no bounding-sphere or cluster pruning.
+    fn all_pairs_self_reference(
+        robot: &Robot,
+        fk: &Fk,
+        w: &CollisionWeights,
+        within: f32,
+    ) -> SelfRef {
+        let n = robot.dof();
+        let sc: Vec<Vec3> = robot
+            .spheres
+            .iter()
+            .map(|s| fk.rot[s.link] * s.center + fk.pos[s.link])
+            .collect();
+        let in_last_cluster = |s: u32, link: usize| -> bool {
+            let nc = robot.cluster_ranges[link][1] as usize;
+            nc > 1 && (s as usize - robot.sphere_ranges[link][0] as usize) / CLUSTER_SIZE == nc - 1
+        };
+        let mut cost = 0.0f32;
+        let mut smin = FAR;
+        let mut closest = None;
+        let mut last_cluster_hit = false;
+        let mut force = vec![Vec3::ZERO; robot.links.len()];
+        let mut moment = vec![Vec3::ZERO; robot.links.len()];
+        let mut out_contacts = Vec::new();
+        for lp in &robot.self_link_pairs {
+            let (la, lb) = (lp.a as usize, lp.b as usize);
+            let mut pair_min = FAR;
+            for &[a, b] in &robot.self_pairs[lp.first as usize..(lp.first + lp.count) as usize] {
+                let (sa, sb) = (&robot.spheres[a as usize], &robot.spheres[b as usize]);
+                let diff = sc[a as usize] - sc[b as usize];
+                let dist = diff.length();
+                let d = dist - (sa.radius + sa.self_buffer) - (sb.radius + sb.self_buffer);
+                if d < smin {
+                    smin = d;
+                    closest = Some([a, b]);
+                }
+                pair_min = pair_min.min(d);
+                let pen = w.self_margin - d;
+                if pen > 0.0 {
+                    last_cluster_hit |= in_last_cluster(a, la) || in_last_cluster(b, lb);
+                    cost += w.self_collision * pen * pen;
+                    let u = if dist > 1e-9 { diff / dist } else { Vec3::X };
+                    let g = 2.0 * w.self_collision * pen * u;
+                    force[la] -= g;
+                    moment[la] -= sc[a as usize].cross(g);
+                    force[lb] += g;
+                    moment[lb] += sc[b as usize].cross(g);
+                }
+            }
+            if pair_min < within {
+                out_contacts.push(Contact::SelfCollision {
+                    links: [robot.links[la].name.clone(), robot.links[lb].name.clone()],
+                    distance: pair_min,
+                });
+            }
+        }
+        out_contacts.sort_by(|a, b| a.distance().total_cmp(&b.distance()));
+        let mut grad = vec![0.0f32; n];
+        for i in (0..robot.links.len()).rev() {
+            let link = &robot.links[i];
+            let (f, m) = (force[i], moment[i]);
+            match link.joint {
+                JointKind::Revolute { dof, curve, .. } => {
+                    grad[dof] += fk.rate(i, &curve) * fk.axis[i].dot(m - fk.pos[i].cross(f));
+                }
+                JointKind::Prismatic { dof, curve, .. } => {
+                    grad[dof] += fk.rate(i, &curve) * fk.axis[i].dot(f);
+                }
+                JointKind::Fixed => {}
+            }
+            if let Some(p) = link.parent {
+                force[p] += f;
+                moment[p] += m;
+            }
+        }
+        SelfRef {
+            cost,
+            grad,
+            smin,
+            closest,
+            contacts: out_contacts,
+            last_cluster_hit,
+        }
+    }
+
+    /// Two-level spatial clustering on scalar CPU (`collision`, `contacts`) and SIMD `Lanes`
+    /// (`clearance`, `keeps`) matches an exact all-pairs reference on multi-cluster links (> 64
+    /// spheres/link) with overlapping cluster bounds, links in contact, a self buffer, a quartic
+    /// mimic joint, and a dense held object attached to a clustered link.
+    #[test]
+    fn clustered_self_collision_matches_all_pairs_reference() {
+        use crate::robot::{CLUSTER_MIN, CLUSTER_SIZE, Part};
+        use crate::types::Pose;
+
+        let ur5e_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/ur5e/ur_description/urdf/ur5e.urdf"
+        );
+        let one = Robot::load(
+            ur5e_path,
+            &RobotOptions {
+                spheres: crate::SphereOptions {
+                    budget: Some(512),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("dense UR5e loads");
+        let mut two_model = CollisionModel::assemble(&[
+            ("left_", one.collision_model()),
+            ("right_", one.collision_model()),
+        ]);
+        // A self buffer on every link, which a cluster's bound must hold as its link's does.
+        two_model.self_collision_buffer = two_model
+            .spheres
+            .keys()
+            .map(|link| (link.clone(), 0.01))
+            .collect();
+        let arm = |prefix: &str, y: f32| Part {
+            path: ur5e_path.into(),
+            prefix: prefix.into(),
+            base: Pose::new(Vec3::new(0.0, y, 0.0), Quat::IDENTITY),
+        };
+        let two_ur5e = Robot::assemble(
+            &[arm("left_", 0.35), arm("right_", -0.35)],
+            &RobotOptions {
+                ee_links: vec!["left_tool0".into(), "right_tool0".into()],
+                collision_model: Some(two_model),
+                ..Default::default()
+            },
+        )
+        .expect("dense two-UR5e assembles");
+
+        // Attach a dense (> CLUSTER_MIN spheres) object to a moving link that itself spans
+        // multiple clusters, so it sweeps across the workspace and hits other links at varied
+        // relative orientations.
+        let clustered_link = two_ur5e
+            .links
+            .iter()
+            .enumerate()
+            .find(|&(i, l)| !l.chain.is_empty() && two_ur5e.cluster_ranges[i][1] >= 3)
+            .expect("two_ur5e has a moving link with >= 3 clusters")
+            .1
+            .name
+            .clone();
+        let with_held = two_ur5e
+            .attach(&crate::AttachedObject {
+                name: "dense_bar".into(),
+                link: clustered_link,
+                shapes: vec![Obstacle::cuboid(
+                    Vec3::new(0.0, 0.06, 0.18),
+                    Vec3::new(0.025, 0.025, 0.08),
+                )],
+                touch_links: vec![],
+                spheres: crate::SphereOptions {
+                    tolerance: 0.0045,
+                    ..Default::default()
+                },
+                inertial: None,
+            })
+            .expect("dense bar attaches to clustered link");
+        assert!(
+            with_held.cluster_ranges.last().expect("attached link")[1] > 1,
+            "the held object itself must span multiple clusters"
+        );
+
+        // Quartic mimic-joint gripper with 80 spheres (3 clusters of 32/32/16) per link and
+        // overlapping cluster bounds.
+        let mimic_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/menagerie/robotiq_2f85/2f85.xml"
+        );
+        let bare = Robot::load(
+            mimic_path,
+            &RobotOptions {
+                collision_model: Some(CollisionModel::default()),
+                ..Default::default()
+            },
+        )
+        .expect("2f85 loads");
+        let mut mimic_spheres = std::collections::BTreeMap::new();
+        for link in &bare.links {
+            let list: Vec<[f32; 4]> = (0..80)
+                .map(|k| {
+                    let t = k as f32 / 79.0;
+                    [
+                        0.008 * (t - 0.5),
+                        0.014 * (t - 0.5),
+                        0.05 * (t - 0.5),
+                        0.0015 + 0.0015 * t,
+                    ]
+                })
+                .collect();
+            mimic_spheres.insert(link.name.clone(), list);
+        }
+        let mimic = Robot::load(
+            mimic_path,
+            &RobotOptions {
+                collision_model: Some(CollisionModel {
+                    spheres: mimic_spheres,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .expect("clustered 2f85 loads");
+
+        let w = CollisionWeights {
+            world: 0.0,
+            self_collision: 100.0,
+            margin: 0.0,
+            self_margin: 0.02,
+        };
+        let within = 0.05;
+
+        for (label, robot) in [
+            ("two_ur5e", &two_ur5e),
+            ("two_ur5e_held", &with_held),
+            ("2f85_mimic", &mimic),
+        ] {
+            assert!(
+                robot.has_clusters,
+                "{label} must enable multi-cluster paths"
+            );
+            let multi_links: Vec<usize> = (0..robot.links.len())
+                .filter(|&i| robot.cluster_ranges[i][1] >= 3)
+                .collect();
+            assert!(
+                !multi_links.is_empty(),
+                "{label} must have links with >= 3 clusters (> {CLUSTER_MIN} spheres)"
+            );
+            // Assert overlapping cluster bounds on at least one multi-cluster link.
+            let has_overlap = multi_links.iter().any(|&i| {
+                let [base, count] = robot.cluster_ranges[i].map(|v| v as usize);
+                (0..count).any(|a| {
+                    let ca = robot.link_clusters[base + a];
+                    (a + 1..count).any(|b| {
+                        let cb = robot.link_clusters[base + b];
+                        let d = Vec3::new(ca[0] - cb[0], ca[1] - cb[1], ca[2] - cb[2]).length();
+                        d < ca[3] + cb[3]
+                    })
+                })
+            });
+            assert!(
+                has_overlap,
+                "{label} must have clusters whose bounds overlap"
+            );
+            // Each cluster's bound holds its spheres whole, with their self buffers, as every
+            // check that rules a cluster out relies on.
+            for &link in &multi_links {
+                let [first, count] = robot.sphere_ranges[link].map(|v| v as usize);
+                let base = robot.cluster_ranges[link][0] as usize;
+                let members = robot.spheres[first..first + count].chunks(CLUSTER_SIZE);
+                for (k, members) in members.enumerate() {
+                    let [x, y, z, radius] = robot.link_clusters[base + k];
+                    for s in members {
+                        let reach = (s.center - Vec3::new(x, y, z)).length()
+                            + s.radius
+                            + s.self_buffer.max(0.0);
+                        assert!(
+                            reach <= radius + 1e-6,
+                            "{label}: a sphere of link {link} reaches {reach} from its \
+                             cluster's centre, past its radius {radius}"
+                        );
+                    }
+                }
+            }
+
+            let world = &prepare(robot, &[World::default()]).expect("empty world")[0];
+            let n = robot.dof();
+            let items = 256usize;
+            let mut rng = Rng::new(41);
+            let q_batch: Vec<f32> = (0..items)
+                .flat_map(|_| {
+                    (0..n)
+                        .map(|j| {
+                            rng.range(
+                                robot.lower()[j].max(-std::f32::consts::PI),
+                                robot.upper()[j].min(std::f32::consts::PI),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            let mut scratch = Scratch::new(robot);
+            let mut in_contact = 0usize;
+            let mut last_cluster_closest = 0usize;
+            let mut last_cluster_contact = 0usize;
+            let mut ref_smins = Vec::with_capacity(items);
+            let mut none_smins = Vec::with_capacity(items);
+            let exact_w = CollisionWeights {
+                self_margin: 10.0,
+                ..CollisionWeights::NONE
+            };
+
+            for idx in 0..items {
+                let q = &q_batch[idx * n..(idx + 1) * n];
+                robot.fk_into(q, &mut scratch.fk);
+                let SelfRef {
+                    cost: ref_cost,
+                    grad: ref_grad,
+                    smin: ref_smin,
+                    closest: ref_closest,
+                    contacts: ref_contacts,
+                    last_cluster_hit: ref_last_hit,
+                } = all_pairs_self_reference(robot, &scratch.fk, &w, within);
+                if ref_last_hit {
+                    last_cluster_contact += 1;
+                }
+                ref_smins.push(ref_smin);
+
+                // Check scalar collision (CLEARANCE=true and CLEARANCE=false), exact clearance
+                // (wide self_margin so link bounding spheres never stand in), and zero-margin
+                // clearance (the contract `Lanes::clearance` shares).
+                let mut g_full = vec![0.0; n];
+                let out_full = collision::<true, true>(
+                    robot,
+                    world,
+                    &scratch.fk,
+                    &w,
+                    &mut g_full,
+                    &mut scratch.collision,
+                );
+                let mut g_fast = vec![0.0; n];
+                let out_fast = collision::<true, false>(
+                    robot,
+                    world,
+                    &scratch.fk,
+                    &w,
+                    &mut g_fast,
+                    &mut scratch.collision,
+                );
+                let mut g_exact = vec![0.0; n];
+                let out_exact = collision::<false, true>(
+                    robot,
+                    world,
+                    &scratch.fk,
+                    &exact_w,
+                    &mut g_exact,
+                    &mut scratch.collision,
+                );
+                let mut g_none = vec![0.0; n];
+                let out_none = collision::<false, true>(
+                    robot,
+                    world,
+                    &scratch.fk,
+                    &CollisionWeights::NONE,
+                    &mut g_none,
+                    &mut scratch.collision,
+                );
+                none_smins.push(out_none.self_clearance);
+
+                assert!(
+                    (out_exact.self_clearance - ref_smin).abs() < 2e-5,
+                    "{label}[{idx}]: exact clearance {} vs ref {ref_smin}",
+                    out_exact.self_clearance
+                );
+                if ref_smin <= w.self_margin {
+                    assert!(
+                        (out_full.self_clearance - ref_smin).abs() < 2e-5,
+                        "{label}[{idx}]: near-margin clearance {} vs ref {ref_smin}",
+                        out_full.self_clearance
+                    );
+                } else {
+                    assert!(
+                        out_full.self_clearance > w.self_margin - 2e-5
+                            && out_full.self_clearance <= ref_smin + 2e-5,
+                        "{label}[{idx}]: far clearance {} vs ref {ref_smin}",
+                        out_full.self_clearance
+                    );
+                }
+                if ref_smin <= 0.0 {
+                    assert!(
+                        (out_none.self_clearance - ref_smin).abs() < 2e-5,
+                        "{label}[{idx}]: colliding zero-margin clearance {} vs ref {ref_smin}",
+                        out_none.self_clearance
+                    );
+                } else {
+                    assert!(
+                        out_none.self_clearance > -2e-5
+                            && out_none.self_clearance <= ref_smin + 2e-5,
+                        "{label}[{idx}]: clear zero-margin clearance {} vs ref {ref_smin}",
+                        out_none.self_clearance
+                    );
+                }
+                let cost_tol = 1e-4 * ref_cost.abs().max(1.0);
+                assert!(
+                    (out_full.cost - ref_cost).abs() <= cost_tol
+                        && (out_fast.cost - ref_cost).abs() <= cost_tol,
+                    "{label}[{idx}]: cost {} / {} vs ref {ref_cost}",
+                    out_full.cost,
+                    out_fast.cost
+                );
+                let g_norm = ref_grad.iter().map(|v| v * v).sum::<f32>().sqrt().max(1.0);
+                for (tag, got) in [("full", &g_full), ("fast", &g_fast)] {
+                    let g_err = got
+                        .iter()
+                        .zip(&ref_grad)
+                        .map(|(a, b)| (a - b).powi(2))
+                        .sum::<f32>()
+                        .sqrt();
+                    assert!(
+                        g_err <= 1e-3 * g_norm,
+                        "{label}[{idx}] ({tag}): grad err {g_err} (norm {g_norm})"
+                    );
+                }
+
+                // Named contacts match all-pairs reference, and the closest contact matches
+                // `self_clearance` and the exact closest sphere pair's links.
+                let got_contacts = contacts(robot, world, &scratch.fk, within);
+                assert_eq!(
+                    got_contacts.len(),
+                    ref_contacts.len(),
+                    "{label}[{idx}]: contact count mismatch"
+                );
+                for (a, b) in got_contacts.iter().zip(&ref_contacts) {
+                    match (a, b) {
+                        (
+                            Contact::SelfCollision {
+                                links: la,
+                                distance: da,
+                            },
+                            Contact::SelfCollision {
+                                links: lb,
+                                distance: db,
+                            },
+                        ) => {
+                            assert_eq!(la, lb, "{label}[{idx}]: contact links differ");
+                            assert!(
+                                (da - db).abs() < 1e-5,
+                                "{label}[{idx}]: contact dist {da} vs {db}"
+                            );
+                        }
+                        _ => panic!("{label}[{idx}]: unexpected contact kind {a:?} vs {b:?}"),
+                    }
+                }
+                if let Some([sa, sb]) = ref_closest {
+                    let (la, lb) = (
+                        robot.spheres[sa as usize].link,
+                        robot.spheres[sb as usize].link,
+                    );
+                    if ref_smin < within {
+                        let first = &got_contacts[0];
+                        assert!(
+                            (first.distance() - ref_smin).abs() < 1e-5,
+                            "{label}[{idx}]: nearest contact {} vs smin {ref_smin}",
+                            first.distance()
+                        );
+                        // Verify the winning link pair matches (order-preserving from `self_link_pairs`).
+                        let expected_links = [
+                            robot.links[la.min(lb)].name.clone(),
+                            robot.links[la.max(lb)].name.clone(),
+                        ];
+                        let matched = got_contacts.iter().any(|c| match c {
+                            Contact::SelfCollision { links, distance } => {
+                                *links == expected_links && (*distance - ref_smin).abs() < 1e-5
+                            }
+                            Contact::World { .. } => false,
+                        });
+                        assert!(
+                            matched,
+                            "{label}[{idx}]: closest pair {expected_links:?} not at smin {ref_smin}"
+                        );
+                    }
+                    let in_last_cluster = |s: u32, link: usize| -> bool {
+                        let nc = robot.cluster_ranges[link][1] as usize;
+                        if nc <= 1 {
+                            return false;
+                        }
+                        let offset = s as usize - robot.sphere_ranges[link][0] as usize;
+                        offset / CLUSTER_SIZE == nc - 1
+                    };
+                    if in_last_cluster(sa, la) || in_last_cluster(sb, lb) {
+                        last_cluster_closest += 1;
+                    }
+                }
+                if ref_smin < 0.0 {
+                    in_contact += 1;
+                }
+            }
+            assert!(
+                in_contact >= 10,
+                "{label}: only {in_contact} of {items} configs in self-contact"
+            );
+            assert!(
+                label == "two_ur5e_held" || last_cluster_closest >= 1,
+                "{label}: no config had closest pair in a link's last cluster"
+            );
+            assert!(
+                last_cluster_contact >= 5,
+                "{label}: only {last_cluster_contact} configs had a colliding pair in a link's last cluster"
+            );
+
+            // Check SIMD Lanes across full 8-lane chunks at best and baseline SIMD levels.
+            #[cfg(feature = "plan")]
+            {
+                use fearless_simd::Level;
+
+                use crate::lanes::{LANES, Lanes};
+
+                for level in [Level::new(), Level::baseline()] {
+                    let lanes = Lanes::new(robot);
+                    let mut lscratch = lanes.scratch();
+                    let mut out = vec![[0.0f32; 2]; items];
+                    for (chunk_q, chunk_out) in q_batch.chunks(n * LANES).zip(out.chunks_mut(LANES))
+                    {
+                        fearless_simd::dispatch!(level, simd => {
+                            lanes.clearance(simd, world, chunk_q, chunk_out, &mut lscratch)
+                        });
+                    }
+                    for (i, (&got, &expected)) in out.iter().zip(&none_smins).enumerate() {
+                        assert!(
+                            (got[1] - expected).abs() < 2e-5,
+                            "{label} lanes[{i}]: {} vs scalar {expected} (ref {})",
+                            got[1],
+                            ref_smins[i]
+                        );
+                    }
+                    // Also check `keeps` on full 8-lane batches (clear and colliding).
+                    let apart = 0.01f32;
+                    let mut all_clear_batches = 0usize;
+                    let mut colliding_batches = 0usize;
+                    for (chunk_q, chunk_ref) in
+                        q_batch.chunks(n * LANES).zip(ref_smins.chunks(LANES))
+                    {
+                        if chunk_ref
+                            .iter()
+                            .any(|&s| s.abs() < 1e-4 || (s - apart).abs() < 1e-4)
+                        {
+                            continue;
+                        }
+                        let (k0, ka) = fearless_simd::dispatch!(level, simd => {
+                            let z = [0.0; LANES];
+                            let a = [apart; LANES];
+                            (
+                                lanes.keeps(simd, world, chunk_q, z, z, None, &mut lscratch),
+                                lanes.keeps(simd, world, chunk_q, z, a, None, &mut lscratch),
+                            )
+                        });
+                        let exp0 = chunk_ref.iter().all(|&s| s > 0.0);
+                        let expa = chunk_ref.iter().all(|&s| s > apart);
+                        assert_eq!((k0, ka), (exp0, expa), "{label}: lanes keeps mismatch");
+                        if exp0 {
+                            all_clear_batches += 1;
+                        } else {
+                            colliding_batches += 1;
+                        }
+                    }
+                    assert!(
+                        colliding_batches > 0,
+                        "{label}: lanes keeps saw no colliding 8-lane batch ({all_clear_batches} clear)"
+                    );
+                }
+            }
+        }
     }
 }

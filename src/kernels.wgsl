@@ -5,7 +5,10 @@
 // for the robot (`robot_wgsl`): MAX_DOF, FRAMES_IN_AUX, HANDS, fk(cfg), fk_barrier(),
 // ee_pos(cfg, h), ee_rot(cfg, h), ee_jacobian(cfg, h), mark_moving(h), collision(cfg, ...), and
 // STACKED with the sizes of the system IK solves for hands that share joints (STACK, STACK_JAC4,
-// STACK_CHOL).
+// STACK_CHOL); for a robot whose frames are stored also CLUSTER_SIZE, N_LINK_PAIRS, HAS_CLUSTERS
+// and HAS_NONLINEAR_MIMICS, and set_move_mask() for a clustered one of several hands. Such a robot
+// compiles this text as `specialize_kernels` (gpu.rs) rewrites it: a change to a collision() call,
+// or one that has lanes other than 0 read `q`, must be made there too.
 
 @group(0) @binding(0) var<uniform> P: Params;
 @group(0) @binding(1) var<storage, read> links: array<Link>;
