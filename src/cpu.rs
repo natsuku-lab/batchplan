@@ -809,7 +809,15 @@ fn collision<const GRADIENT: bool, const CLEARANCE: bool>(
 /// clusters (`> CLUSTER_MIN` spheres). It takes and returns `(cost, smin, touched)` by value, as
 /// `primitive_run_guarded` does, and `collision` branches to it once, outside the link-pair loop:
 /// a branch per link pair took 3–4% (median) of two Pandas' CPU IK at 100 and 1,000 targets on a
-/// Ryzen AI Max+ 395, at one codegen unit and at sixteen.
+/// Ryzen AI Max+ 395, at one codegen unit and at sixteen. Sphere pairs lower `smin` only with
+/// `CLEARANCE`: the callers without it (the IK step, trajopt's gradient and cost) never read the
+/// self clearance, and out of line the compiler cannot drop that update for them as it does where
+/// `collision` is inlined. Without `CLEARANCE`, a pair of unsplit links is walked as its two links'
+/// sphere ranges, with no lookup or bounds check per pair, not through its entries of
+/// `Robot::self_pairs`. The two are the same pairs in the same order because
+/// `Robot::set_collision_model` lists a checked link pair's sphere pairs as every sphere of its
+/// first link with every sphere of its second, one sphere of the first at a time, none left out;
+/// `a_link_pairs_sphere_pairs_come_one_sphere_of_its_first_link_at_a_time` fails if it stops.
 fn self_collision_clustered<const GRADIENT: bool, const CLEARANCE: bool>(
     robot: &Robot,
     w: &CollisionWeights,
@@ -835,23 +843,25 @@ fn self_collision_clustered<const GRADIENT: bool, const CLEARANCE: bool>(
         let [ca_base0, nca0] = robot.cluster_ranges[a_link].map(|v| v as usize);
         let [cb_base0, ncb0] = robot.cluster_ranges[b_link].map(|v| v as usize);
         if nca0 == 1 && ncb0 == 1 {
-            let pairs = &robot.self_pairs[lp.first as usize..(lp.first + lp.count) as usize];
+            // One sphere pair's part of the cost and of its links' wrenches, given each sphere and
+            // its centre.
             macro_rules! pair {
-                ($a:expr, $b:expr) => {{
-                    let (a, b) = ($a as usize, $b as usize);
-                    let (sa, sb) = (&robot.spheres[a], &robot.spheres[b]);
-                    let diff = sc[a] - sc[b];
+                ($sa:expr, $pa:expr, $sb:expr, $pb:expr) => {{
+                    let (sa, pa, sb, pb) = ($sa, $pa, $sb, $pb);
+                    let diff = pa - pb;
                     let dist = diff.length();
                     let d = dist - (sa.radius + sa.self_buffer) - (sb.radius + sb.self_buffer);
-                    smin = smin.min(d);
+                    if CLEARANCE {
+                        smin = smin.min(d);
+                    }
                     let pen = w.self_margin - d;
                     if pen > 0.0 && GRADIENT {
                         let u = if dist > 1e-9 { diff / dist } else { Vec3::X };
                         let g = 2.0 * w.self_collision * pen * u;
                         force[a_link] -= g;
-                        moment[a_link] -= sc[a].cross(g);
+                        moment[a_link] -= pa.cross(g);
                         force[b_link] += g;
-                        moment[b_link] += sc[b].cross(g);
+                        moment[b_link] += pb.cross(g);
                         touched = true;
                     }
                     if pen > 0.0 {
@@ -860,20 +870,28 @@ fn self_collision_clustered<const GRADIENT: bool, const CLEARANCE: bool>(
                 }};
             }
             if CLEARANCE {
+                let pairs = &robot.self_pairs[lp.first as usize..(lp.first + lp.count) as usize];
                 for &[a, b] in pairs {
-                    pair!(a, b);
+                    let (a, b) = (a as usize, b as usize);
+                    pair!(&robot.spheres[a], sc[a], &robot.spheres[b], sc[b]);
                 }
             } else {
-                for run in pairs.chunks_exact(robot.sphere_ranges[b_link][1] as usize) {
-                    let first = run[0][0] as usize;
-                    let sa = &robot.spheres[first];
-                    let near =
-                        (sc[first] - cb_bound0).length() - bb[3] - (sa.radius + sa.self_buffer);
+                // The link pair's sphere pairs, as the two links' ranges (see the doc). A sphere
+                // of a's past the margin from b's bounding sphere skips b's.
+                let [first_a, count_a] = robot.sphere_ranges[a_link].map(|v| v as usize);
+                let [first_b, count_b] = robot.sphere_ranges[b_link].map(|v| v as usize);
+                let a_side = &robot.spheres[first_a..first_a + count_a];
+                let (b_side, b_centers) = (
+                    &robot.spheres[first_b..first_b + count_b],
+                    &sc[first_b..first_b + count_b],
+                );
+                for (sa, &pa) in a_side.iter().zip(&sc[first_a..first_a + count_a]) {
+                    let near = (pa - cb_bound0).length() - bb[3] - (sa.radius + sa.self_buffer);
                     if near > slack_gate {
                         continue;
                     }
-                    for &[a, b] in run {
-                        pair!(a, b);
+                    for (sb, &pb) in b_side.iter().zip(b_centers) {
+                        pair!(sa, pa, sb, pb);
                     }
                 }
             }
@@ -985,7 +1003,9 @@ fn self_collision_clustered<const GRADIENT: bool, const CLEARANCE: bool>(
                         } else {
                             dist - ra_s - rb_s
                         };
-                        smin = smin.min(d);
+                        if CLEARANCE {
+                            smin = smin.min(d);
+                        }
                         let pen = w.self_margin - d;
                         if pen > 0.0 && GRADIENT {
                             let u = if dist > 1e-9 { diff / dist } else { Vec3::X };
@@ -3641,9 +3661,10 @@ mod tests {
         }
     }
 
-    /// The runs `collision` skips: a link pair's sphere pairs are every sphere of its first link
-    /// with every sphere of its second, one sphere of the first at a time, for a robot as loaded
-    /// and for one holding an object.
+    /// The runs `collision` skips, and the ranges `self_collision_clustered` walks in their place:
+    /// a link pair's sphere pairs are every sphere of its first link with every sphere of its
+    /// second, one sphere of the first at a time, for a robot as loaded and for one holding an
+    /// object.
     #[test]
     fn a_link_pairs_sphere_pairs_come_one_sphere_of_its_first_link_at_a_time() {
         let options = RobotOptions {
