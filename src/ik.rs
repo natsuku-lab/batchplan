@@ -629,11 +629,12 @@ fn reaching(result: &IkResult, problem: usize, o: &IkOptions) -> Option<usize> {
 /// device's hardware; `device` must not hold one in that hand already.
 ///
 /// A problem with a target that a hand's reach bound rules out ([`Robot::hand_reach`],
-/// [`HandReach::excludes`](crate::HandReach::excludes) with `o`) takes no steps: no configuration
-/// brings that hand within the tolerances of it. Its seeds come back where they start, as with
-/// `iterations: 0`, their errors and clearances measured there, and none succeeds; [`failures`]
-/// solves it without the bound to say how near each hand comes. The other problems solve as they
-/// would without it.
+/// [`HandReach::excludes_at`](crate::HandReach::excludes_at) with `o`, at the hand's tool where it
+/// has one) takes no steps: no configuration brings that hand within the tolerances of it. Its
+/// seeds come back where they start, as with `iterations: 0`, their errors (the position error at
+/// the tool, as for every problem with one) and clearances measured there, and none succeeds;
+/// [`failures`] solves it without the bound to say how near each hand comes. The other problems
+/// solve as they would without it.
 pub fn solve_ik(
     device: &Device,
     worlds: &Worlds,
@@ -830,11 +831,16 @@ const SEEDED_ALONE: usize = 4096;
 
 /// Per problem, whether a hand's reach bound ([`Robot::hand_reach`]) rules out its target there:
 /// no configuration brings that hand within `o`'s tolerances of it, so no seed can solve the
-/// problem. The targets are of the hands' IK frames, as [`hands_placed`] leaves them.
+/// problem. The targets are of the hands' IK frames and the tolerances met at their tools, as
+/// [`hands_placed`] leaves them.
 fn beyond_reach(robot: &Robot, problems: &[IkProblem], o: &IkOptions) -> Vec<bool> {
     let rules_out = |p: &IkProblem| {
-        let mut hands = robot.reach.iter().zip(&p.targets);
-        hands.any(|pair| matches!(pair, (Some(bound), Some(target)) if bound.excludes(*target, o)))
+        let mut hands = robot.reach.iter().zip(&p.targets).enumerate();
+        hands.any(|(h, pair)| {
+            let tool = p.tool_offsets.get(h).copied().flatten();
+            let tool = tool.map_or(Vec3::ZERO, |offset| offset.position);
+            matches!(pair, (Some(bound), Some(target)) if bound.excludes_at(*target, tool, o))
+        })
     };
     problems.iter().map(rules_out).collect()
 }

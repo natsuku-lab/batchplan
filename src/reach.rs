@@ -1,6 +1,6 @@
 //! An outer bound on a serial chain's reachable hand poses, including the tool orientation.
 
-use glam::{DMat3, DVec3};
+use glam::{DMat3, DVec3, Vec3};
 
 use crate::robot::{JointKind, Link, Transform};
 use crate::{IkOptions, Pose};
@@ -15,7 +15,9 @@ pub struct HandReach {
     axis: DVec3,
     center: DVec3,
     radius: f64,
-    roundoff: f64,
+    /// The relative error of the chain's f32 transforms, and the length it scales (see `of`).
+    relative: f64,
+    scale: f64,
 }
 
 impl HandReach {
@@ -93,24 +95,31 @@ impl HandReach {
             radius,
             // The loaded transforms and the solver's FK use f32. Grow by the accumulated
             // relative error of their matrix products at the scale of this particular chain.
-            roundoff: (error / (1.0 - error)) * (1.0 + scale),
+            relative: error / (1.0 - error),
+            scale: 1.0 + scale,
         })
     }
 
     /// True only when even the closest point of the wrist circle lies beyond the arm's
     /// maximum reach, allowing both of IK's pose tolerances. An unusable pose or tolerance
-    /// supplies no bound.
-    ///
-    /// IK meets its tolerances at a tool offset (`IkProblem::tool_offsets`), where the IK frame
-    /// may stray up to `rotation_tolerance` times the offset's length farther: for a tool pose,
-    /// pass the IK frame's pose (`tool.mul_pose(offset.inverse())`) with `position_tolerance`
-    /// widened by that much.
+    /// supplies no bound. For a tool's pose, see [`HandReach::excludes_at`].
     #[must_use]
     pub fn excludes(&self, target: Pose, options: &IkOptions) -> bool {
+        self.excludes_at(target, Vec3::ZERO, options)
+    }
+
+    /// [`HandReach::excludes`] where IK meets its tolerances at `tool`, a point in the hand's IK
+    /// frame, as it does at a tool offset's position (`IkProblem::tool_offsets`): `target` is the
+    /// IK frame's pose, for a tool's pose `tool_pose.mul_pose(offset.inverse())`. A hand turned
+    /// within the rotation tolerance about the tool swings the wrist by the turn times its
+    /// distance from the tool, not from the IK frame. `solve_ik` screens a problem with a tool so.
+    #[must_use]
+    pub fn excludes_at(&self, target: Pose, tool: Vec3, options: &IkOptions) -> bool {
         // IK accepts slightly nonunit rotations and uses their unnormalized matrix. Only
         // apply the circle argument to rigid targets up to ordinary quaternion roundoff.
         if !target.is_unit()
             || (target.rotation.length_squared() - 1.0).abs() > 8.0 * f32::EPSILON
+            || !tool.is_finite()
             || !(options.position_tolerance > 0.0 && options.rotation_tolerance > 0.0)
         {
             return false;
@@ -119,19 +128,23 @@ impl HandReach {
         let to = (target.position.as_dvec3() - self.shoulder) + turn * self.center;
         let axis = turn * self.axis;
         let nearest = to.dot(axis).hypot(to.cross(axis).length() - self.radius);
-        // A rotation through angle a moves a point by at most a times its distance from
-        // the rotation centre, and never more than twice that distance. IK measures its
-        // position error in f32, short by up to a few f32 epsilons of the error, which is the
-        // tolerance where it counts: far past `roundoff` once the tolerance is hundreds of
-        // metres. Eight cover the CPU's `length` (under two) and what WGSL allows the kernels'
-        // (under six). It measures its rotation error by `atan2`, which GPU drivers approximate
-        // (RADV: to 1e-4 rad and 2e-5 of the angle), so a GPU may take a hand turned that much
-        // past the tolerance.
+        // A rotation through angle a moves a point by at most a times its distance from the
+        // rotation centre, where IK measures the position error (the tool), and never more than
+        // twice that distance. IK measures its position error in f32, short by up to a few f32
+        // epsilons of the error, which is the tolerance where it counts: far past `roundoff` once
+        // the tolerance is hundreds of metres. Eight cover the CPU's `length` (under two) and what
+        // WGSL allows the kernels' (under six). It measures its rotation error by `atan2`, which
+        // GPU drivers approximate (RADV: to 1e-4 rad and 2e-5 of the angle), so a GPU may take a
+        // hand turned that much past the tolerance.
         let short = 1.0 + 8.0 * f64::from(f32::EPSILON);
         let position = f64::from(options.position_tolerance) * short;
         let rotation = f64::from(options.rotation_tolerance) * (1.0 + 2e-5) + 1e-4;
         let rotation = rotation.min(2.0);
-        let slack = position + rotation * (self.center.length() + self.radius) + self.roundoff;
+        // The wrist circle turns about the tool, which lengthens the chain by its offset.
+        let tool = tool.as_dvec3();
+        let lever = (self.center - tool).length() + self.radius;
+        let roundoff = self.relative * (self.scale + tool.length());
+        let slack = position + rotation * lever + roundoff;
         nearest > self.arm + slack
     }
 }

@@ -3163,6 +3163,50 @@ fn an_outer_reach_bound_keeps_fk_poses_and_accounts_for_ik_tolerance() {
             ..tight
         }
     ));
+    // With a tool IK meets the tolerances there, so a hand turned about the tool within the
+    // rotation tolerance swings the wrist by the turn times its distance from the tool: a tool 2 m
+    // to the side of the stretched arm's hand, turned all but the tolerance about z, puts the
+    // hand's frame 2 cm past what the hand's own bound allows, and the straight arm reaches it.
+    // Moved 5 cm farther out, nothing does.
+    let turning = batchplan::IkOptions {
+        position_tolerance: 1e-6,
+        ..Default::default()
+    };
+    let side = Vec3::Y * 2.0;
+    let offset = Pose::new(side, Quat::IDENTITY);
+    let tool = Pose::new(
+        straight.mul_pose(offset).position,
+        Quat::from_rotation_z(0.999 * turning.rotation_tolerance),
+    );
+    let hand = tool.mul_pose(offset.inverse());
+    assert!(bound.excludes(hand, &turning), "past the hand's own bound");
+    assert!(!bound.excludes_at(hand, side, &turning));
+    let farther = Pose::new(hand.position + Vec3::X * 0.05, hand.rotation);
+    assert!(bound.excludes_at(farther, side, &turning));
+    // `solve_ik` screens a problem with a tool so: the turned tool's seeds take steps, and those
+    // of the pose farther out do not.
+    let problems = [tool, farther.mul_pose(offset)].map(|target| IkProblem {
+        tool_offsets: vec![Some(offset)],
+        ..IkProblem::new(0, target)
+    });
+    let unmoved = IkOptions {
+        iterations: 0,
+        ..turning
+    };
+    for d in common::devices(&robot) {
+        let worlds = d.upload(&[World::default()]).unwrap();
+        let ik = batchplan::solve_ik(&d, &worlds, &problems, &turning).unwrap();
+        let drawn = batchplan::solve_ik(&d, &worlds, &problems, &unmoved).unwrap();
+        let seeds =
+            |p: usize| p * turning.seeds * robot.dof()..(p + 1) * turning.seeds * robot.dof();
+        assert_ne!(ik.q[seeds(0)], drawn.q[seeds(0)], "{}: in reach", d.name());
+        assert_eq!(
+            ik.q[seeds(1)],
+            drawn.q[seeds(1)],
+            "{}: past reach",
+            d.name()
+        );
+    }
     let locked = RobotOptions {
         lock_joints: HashMap::from([("a".into(), 0.0)]),
         ..options.clone()

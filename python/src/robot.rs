@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
+use batchplan::glam::Vec3;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
@@ -517,17 +518,28 @@ pub(crate) struct HandReach(batchplan::HandReach);
 
 #[pymethods]
 impl HandReach {
-    /// Whether the requested pose lies beyond the arm even allowing IK's pose tolerances.
-    ///
-    /// IK meets its tolerances at a tool offset (`IkProblem.tool_offsets`), where the IK frame
-    /// may stray up to `rotation_tolerance` times the offset's length farther: for a tool pose,
-    /// pass the IK frame's pose (`tool.mul_pose(offset.inverse())`) with `position_tolerance`
-    /// widened by that much.
+    /// Whether the requested pose lies beyond the arm even allowing IK's pose tolerances. For a
+    /// tool's pose, see `excludes_at`.
     #[pyo3(signature = (target, options = None))]
     fn excludes(&self, target: &Pose, options: Option<&crate::ik::IkOptions>) -> bool {
         let defaults = batchplan::IkOptions::default();
         self.0
             .excludes(target.0, options.map_or(&defaults, |o| &o.0))
+    }
+
+    /// `excludes` where IK meets its tolerances at `tool`, a point in the hand's IK frame, as it
+    /// does at a tool offset's position (`IkProblem.tool_offsets`): `target` is the IK frame's
+    /// pose, for a tool's pose `tool_pose.mul_pose(offset.inverse())`.
+    #[pyo3(signature = (target, tool, options = None))]
+    fn excludes_at(
+        &self,
+        target: &Pose,
+        tool: &Bound<'_, PyAny>,
+        options: Option<&crate::ik::IkOptions>,
+    ) -> PyResult<bool> {
+        let defaults = batchplan::IkOptions::default();
+        let options = options.map_or(&defaults, |o| &o.0);
+        Ok(self.0.excludes_at(target.0, Vec3::from_py(tool)?, options))
     }
 }
 
