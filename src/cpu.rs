@@ -47,9 +47,26 @@ use crate::world::{self, FAR, LinkSets, Obstacle, World};
 #[cfg(feature = "plan")]
 type Lanes8<'a> = (&'a mut [[f32; 2]], (&'a [f32], &'a [u32]));
 
-/// Batches of clearances checked on the calling thread rather than the pool's.
+/// The largest batch of clearances a device of several threads checks on the calling thread rather
+/// than the pool's, however little its work (`SMALL_WORK`): `Lanes::clearance_work` leaves the
+/// world out, and among many obstacles or a distance grid a robot whose configurations cost little
+/// alone costs far more, so a batch the pool's threads checked before stays theirs. Also the
+/// batches of IK seeds whose `kept` are chosen on the calling thread.
 #[cfg(feature = "plan")]
 const SMALL_BATCH: usize = 1024;
+
+/// The work (`Lanes::clearance_work`) from which a batch's clearances are checked on the pool's
+/// threads rather than the calling thread: that of 256 of the Panda's configurations, 1,478 each.
+/// Handing a batch over costs about the same time whatever the robot, so the cutoff counts work.
+/// Over 13 robots in three worlds (empty, a table's boxes, 24 boxes more), 256 is the least power
+/// of two of the Panda's configurations for which the pool took at most 0.8 of the calling
+/// thread's time on both a Ryzen AI Max+ 395 and an M3 Max: 0.68 and 0.44, where 128 took 0.85
+/// and 0.65 (medians of five runs over the worlds). For each robot the first power of two of
+/// configurations past this work took less on the pool, and nine configurations of two arms with
+/// 1,050 spheres, their first batch past it, took 0.69 of the calling thread's time on both (0.93
+/// among the 24 boxes more). A batch of one run of eight has nothing to share.
+#[cfg(feature = "plan")]
+const SMALL_WORK: usize = 256 * 1478;
 
 /// Batches of configurations `evaluate` checks on the calling thread rather than the pool's. On a
 /// device of a thread per core, with the Panda's spheres among three boxes, the calling thread
@@ -71,6 +88,17 @@ pub(crate) struct CpuBackend {
 }
 
 impl CpuBackend {
+    /// Whether a batch of `len` clearances is checked on the calling thread rather than the pool's:
+    /// where handing it over costs more than checking it here. A pool of one thread checks a
+    /// batch one configuration after another, as the calling thread does, after the handoff and
+    /// its wake, so its device keeps every batch.
+    #[cfg(feature = "plan")]
+    fn keeps(&self, len: usize) -> bool {
+        self.pool.current_num_threads() == 1
+            || len <= LANES
+            || (len <= SMALL_BATCH && len * self.lanes.clearance_work() < SMALL_WORK)
+    }
+
     /// World and self clearance of each configuration of `q` in its world of `prepared`
     /// (`Backend::clearance`).
     #[cfg(feature = "plan")]
@@ -96,8 +124,7 @@ impl CpuBackend {
                 start = end;
             }
         };
-        if item_world.len() <= SMALL_BATCH {
-            // Handing a batch this small to the pool's threads costs more than checking it here.
+        if self.keeps(item_world.len()) {
             let mut scratch = self.lanes.scratch();
             let chunks = out
                 .chunks_mut(LANES)
@@ -3246,6 +3273,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A device of one thread checks every batch of clearances on the calling thread, one past the
+    /// cutoff's work too, which a device of two hands to its pool: a pool of one would check it
+    /// one configuration after another, as the calling thread does, after the handoff. The bits
+    /// are the same either way.
+    #[cfg(feature = "plan")]
+    #[test]
+    fn a_pool_of_one_thread_keeps_every_batch_of_clearances() {
+        let options = RobotOptions {
+            ee_links: vec!["panda_hand".into()],
+            collision_model: Some(
+                CollisionModel::load("assets/franka/panda_collision.json").expect("the model"),
+            ),
+            ..Default::default()
+        };
+        let robot = Robot::load("assets/franka/franka_panda.urdf", &options).expect("the Panda");
+        let one = CpuBackend::new(&robot, 1).expect("a thread");
+        let two = CpuBackend::new(&robot, 2).expect("two threads");
+        // Past the work of 256 of the Panda's configurations, and past 1,024 configurations.
+        let (past, many) = (1024, 4096);
+        assert!(
+            !two.keeps(past) && !two.keeps(many),
+            "two threads hand these over"
+        );
+        assert!(one.keeps(past) && one.keeps(many), "one thread keeps them");
+        let worlds = prepare(&robot, &[World::default()]).expect("an empty world");
+        let (n, mut rng) = (robot.dof(), Rng::new(5));
+        let q: Vec<f32> = (0..past * n)
+            .map(|k| rng.range(robot.lower()[k % n], robot.upper()[k % n]))
+            .collect();
+        let item_world = vec![0; past];
+        let bits = |c: Vec<[f32; 2]>| {
+            c.into_iter()
+                .flatten()
+                .map(f32::to_bits)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            bits(one.clearances(&worlds, &item_world, &q)),
+            bits(two.clearances(&worlds, &item_world, &q)),
+            "the calling thread and the pool check the same code"
+        );
     }
 
     #[cfg(feature = "plan")]
