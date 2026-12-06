@@ -2862,7 +2862,8 @@ impl CpuBackend {
     #[cfg(feature = "plan")]
     /// `iterations` IK steps at most on each item of a call (its worlds, the items' worlds, the
     /// problems' targets and the joints held), every item to the end: each item's largest
-    /// position and rotation errors over its targeted hands.
+    /// position and rotation errors over its targeted hands, the position error at the tool where
+    /// a target gives a tool offset.
     fn ik_steps(
         &self,
         (worlds, item_world, targets, held): (&Worlds, &[u32], &[Option<IkTarget>], &[bool]),

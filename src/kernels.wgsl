@@ -19,7 +19,8 @@
 @group(0) @binding(6) var<storage, read> world_ranges: array<vec2<u32>>;
 @group(0) @binding(7) var<storage, read> item_world: array<u32>;
 // IK targets: 4 vec4 per problem and hand (position with w = 1 when the hand has a target, rotation
-// columns); a problem's P.per_target items share them.
+// columns with the tool offset's position in their w lanes, 0 without one); a problem's
+// P.per_target items share them.
 @group(0) @binding(8) var<storage, read> targets: array<vec4<f32>>;
 // Touch sets (see Obstacle.r0.w), then distance grids, two half floats per word (Obstacle.grid).
 @group(0) @binding(9) var<storage, read> world_data: array<u32>;
@@ -52,7 +53,8 @@ const DOF4: u32 = (MAX_DOF + 3u) / 4u;
 // hand order (STACK x DOF4, row-major in vec4 chunks).
 var<private> stack_jac: array<vec4<f32>, STACK_JAC4>;
 
-// Where item `item`'s target for hand `h` starts in `targets` (four vec4s: position, rotation).
+// Where item `item`'s target for hand `h` starts in `targets` (four vec4s: position, rotation
+// columns with the tool offset's position in their w lanes).
 fn target_offset(item: u32, h: u32) -> u32 {
     return ((item + P.first_seed) / P.per_target * HANDS + h) * 4u;
 }
