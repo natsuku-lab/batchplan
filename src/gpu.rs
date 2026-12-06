@@ -2643,7 +2643,7 @@ fn kernels_staged(
 /// robot compiles the file as it is. Each rewrite asserts how many times its text appears, so one
 /// that stops matching fails the first build of such a robot. The rewrites stay out of the shared
 /// text because there, behind constants that fold them away for the other robots, they still cost
-/// those robots time on RADV: written into `kernels.wgsl` (`4784b8a` against `b5f5dc4` without
+/// those robots time on RADV: written into `kernels.wgsl` (against `b5f5dc4`, which is without
 /// them), they made the Panda's GPU `plan` of 16 and 256 problems from its default configuration
 /// past a ball at each hand's halfway pose (4 seeds) 1.3 to 2.1% slower on a Radeon 8060S (RADV),
 /// and its GPU `solve_ik` of 1,000 reachable targets 6.3 to 7.4% slower at the lower quartile, in
