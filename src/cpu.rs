@@ -1051,7 +1051,8 @@ pub(crate) fn rot_log(r: Mat3) -> (Vec3, f32) {
 }
 
 #[cfg(feature = "plan")]
-/// The least a pivot of [`chol6`] and [`chol`] is taken to be, so a singular system still solves.
+/// The least a pivot of [`chol6`] and [`chol_rows`] is taken to be, so a singular system still
+/// solves.
 const PIVOT_FLOOR: f32 = 1e-12;
 
 #[cfg(feature = "plan")]
@@ -1095,39 +1096,42 @@ fn chol6_solve(l: &[f32; 36], b: [f32; 6]) -> [f32; 6] {
 }
 
 #[cfg(feature = "plan")]
-/// `chol6` for an `m x m` matrix, the stacked hands' (`stack_system`).
-fn chol(a: &mut [f32], m: usize) {
-    for i in 0..m {
+/// `chol6` for rows `from..to` of a matrix held `stride` to a row (the stacked hands',
+/// `stack_system`, and a tool path's rows), its rows before `from` factored already: a row's
+/// factor depends on the rows before it alone.
+fn chol_rows(a: &mut [f32], stride: usize, from: usize, to: usize) {
+    for i in from..to {
         for j in 0..=i {
-            let mut s = a[i * m + j];
+            let mut s = a[i * stride + j];
             for k in 0..j {
-                s -= a[i * m + k] * a[j * m + k];
+                s -= a[i * stride + k] * a[j * stride + k];
             }
-            a[i * m + j] = if i == j {
+            a[i * stride + j] = if i == j {
                 s.max(PIVOT_FLOOR).sqrt()
             } else {
-                s / a[j * m + j]
+                s / a[j * stride + j]
             };
         }
     }
 }
 
 #[cfg(feature = "plan")]
-/// `chol6_solve` for an `m x m` factor, in place.
-fn chol_solve(l: &[f32], m: usize, b: &mut [f32]) {
+/// `chol6_solve` for the first `b.len()` rows of a factor held `stride` to a row, in place.
+fn chol_solve_rows(l: &[f32], stride: usize, b: &mut [f32]) {
+    let m = b.len();
     for i in 0..m {
         let mut s = b[i];
         for k in 0..i {
-            s -= l[i * m + k] * b[k];
+            s -= l[i * stride + k] * b[k];
         }
-        b[i] = s / l[i * m + i];
+        b[i] = s / l[i * stride + i];
     }
     for i in (0..m).rev() {
         let mut s = b[i];
         for k in i + 1..m {
-            s -= l[k * m + i] * b[k];
+            s -= l[k * stride + i] * b[k];
         }
-        b[i] = s / l[i * m + i];
+        b[i] = s / l[i * stride + i];
     }
 }
 
@@ -1219,7 +1223,7 @@ fn stack_system(
             normal[c * m + r] = s;
         }
     }
-    chol(normal, m);
+    chol_rows(normal, m, 0, m);
     m
 }
 
@@ -1271,9 +1275,13 @@ fn hand_jacobian(
 fn add_jt(jac: &[f32], x: &[f32], out: &mut [f32]) {
     let n = out.len();
     for j in 0..n {
+        // A local, so the sum stays in a register: through `out[j]` it is a store and a load
+        // per row.
+        let mut s = out[j];
         for (r, v) in x.iter().enumerate() {
-            out[j] += jac[r * n + j] * v;
+            s += jac[r * n + j] * v;
         }
+        out[j] = s;
     }
 }
 
@@ -1336,7 +1344,7 @@ fn ik_step(
         for ((h, target), e) in targeted.zip(stack.rhs.chunks_mut(6)) {
             e.copy_from_slice(&pose_error(fk, robot.ee_links[h], target, o.rotation_weight).0);
         }
-        chol_solve(&stack.normal, rows, &mut stack.rhs[..rows]);
+        chol_solve_rows(&stack.normal, rows, &mut stack.rhs[..rows]);
         add_jt(&stack.jac, &stack.rhs[..rows], dq);
     } else {
         for (h, target) in targets.iter().enumerate() {
@@ -1359,7 +1367,7 @@ fn ik_step(
                     *v += stack.jac[r * n + j] * grad[j];
                 }
             }
-            chol_solve(&stack.normal, rows, jg);
+            chol_solve_rows(&stack.normal, rows, jg);
             add_jt(&stack.jac, jg, push);
         } else {
             // The last hand's system is still in `jac` and `a`: its push first, then the others'.
@@ -1439,6 +1447,8 @@ pub(crate) struct Reach {
     rows: Vec<TaskRow>,
     rjac: Vec<f32>,
     rnormal: Vec<f32>,
+    /// [`Reach::solve_rows`]' factor, kept between the solves of a step.
+    rfactor: Vec<f32>,
     rrhs: Vec<f32>,
     rrest: Vec<f32>,
     /// Whether a step of the reaches since [`Reach::clamped`] was last asked was clamped to the
@@ -1458,6 +1468,7 @@ impl Reach {
             rows: vec![],
             rjac: vec![],
             rnormal: vec![],
+            rfactor: vec![],
             rrhs: vec![],
             rrest: vec![],
             clamped: false,
@@ -1620,7 +1631,7 @@ impl Reach {
     /// freely under the step for the others, and a solve that drops it once it is back inside
     /// pushes it out again by turns, zigzagging without converging. Rows join while the step has
     /// a joint for each, and one held that would stay inside without holding leaves again. A step
-    /// clamped at the joint limits without `within` can still push one out. With no row inside a
+    /// clamped at the joint limits without `within` can still push one out. With no row given a
     /// band, it is one solve of every row, in the order built. Moving only joints `moving` marks
     /// where given. Start the series with `set_fk(robot, q)`. Every solve leaves FK at its
     /// returned configuration, so the next hand can continue directly from there.
@@ -1644,6 +1655,8 @@ impl Reach {
                 break;
             }
             let m = self.rows.len();
+            let banded = self.rows.iter().any(|row| row.band > 0.0);
+            let lead = if banded { self.lead_rows() } else { m };
             self.rjac.clear();
             self.rjac.resize(m * n, 0.0);
             self.rrhs.clear();
@@ -1675,108 +1688,11 @@ impl Reach {
                     }
                 }
             }
-            // The active rows lead, in their order: first each with no band, and each past its
-            // band, to the band's edge.
-            let mut active = 0;
-            for r in 0..m {
-                let row = self.rows[r];
-                if row.band == 0.0 || row.residual.abs() > row.band {
-                    if row.band > 0.0 {
-                        self.rrhs[r] = row.residual - row.band.copysign(row.residual);
-                    }
-                    self.move_row(r, active, n);
-                    active += 1;
-                }
-            }
-            // Rows inside their bands that the step, as `within` bounds it, takes past an edge
-            // join, held at it, while the step has a joint for each row: past that, every row is
-            // met only in least squares, and those past their bands stop short of their edges. A
-            // held row whose multiplier pulls it toward its edge, which the step would keep inside
-            // its band, leaves again.
-            let free = (0..n).filter(|&j| (0..m).any(|r| self.rjac[r * n + j] != 0.0));
-            let free = free.count();
-            let past = active;
-            let mut released = 0;
-            let scale = loop {
-                self.solve_rows(active, n, d2);
-                let largest = self.dq.iter().fold(0.0f32, |mx, v| mx.max(v.abs()));
-                let mut scale = if largest > o.max_step {
-                    o.max_step / largest
-                } else {
-                    1.0
-                };
-                let beyond = |(j, (&qj, &d)): (usize, (&f32, &f32))| {
-                    let (lo, hi) = robot.bounds(j);
-                    let next = qj + d * scale;
-                    next < lo || next > hi
-                };
-                if within && q.iter().zip(&self.dq).enumerate().any(beyond) {
-                    scale = self.within_rows(robot, q, active, o, scale);
-                }
-                let mut joined = active;
-                let mut r = active;
-                while r < m {
-                    let row = self.rows[r];
-                    let moved = self.moved(r, n) * scale;
-                    if row.disk {
-                        // A disk the step takes the frame out of turns to the way out: that row
-                        // joins, held at the disk's edge, and the one across it stays in its band.
-                        let other = self.rows[r + 1];
-                        let a = row.residual - moved;
-                        let b = other.residual - self.moved(r + 1, n) * scale;
-                        let out = a.hypot(b);
-                        if out > row.band && joined < free {
-                            let (ca, cb) = (a / out, b / out);
-                            for j in 0..n {
-                                let (ji, jj) = (self.rjac[r * n + j], self.rjac[(r + 1) * n + j]);
-                                self.rjac[r * n + j] = ca * ji + cb * jj;
-                                self.rjac[(r + 1) * n + j] = ca * jj - cb * ji;
-                            }
-                            let residual = ca * row.residual + cb * other.residual;
-                            self.rows[r] = TaskRow {
-                                direction: ca * row.direction + cb * other.direction,
-                                residual,
-                                disk: false,
-                                ..row
-                            };
-                            self.rows[r + 1] = TaskRow {
-                                direction: ca * other.direction - cb * row.direction,
-                                residual: ca * other.residual - cb * row.residual,
-                                ..other
-                            };
-                            self.rrhs[r] = residual - row.band;
-                            self.move_row(r, joined, n);
-                            joined += 1;
-                        }
-                        r += 2;
-                        continue;
-                    }
-                    let held = moved.clamp(row.residual - row.band, row.residual + row.band);
-                    if held != moved && joined < free {
-                        self.rrhs[r] = held;
-                        self.move_row(r, joined, n);
-                        joined += 1;
-                    }
-                    r += 1;
-                }
-                if joined > active {
-                    active = joined;
-                    continue;
-                }
-                // A row held at the top of its range (`rrhs` above its residual) is one the step
-                // would carry past it, so its multiplier pulls the motion along it down, and one
-                // held at the bottom, up; one that pulls the other way stays in without holding.
-                let pull =
-                    |r: usize| self.rrest[r] * (self.rrhs[r] - self.rows[r].residual).signum();
-                let wrong = (past..active).filter(|&r| pull(r) > 0.0);
-                match wrong.max_by(|&a, &b| pull(a).total_cmp(&pull(b))) {
-                    Some(r) if released < m => {
-                        self.move_row(r, active - 1, n);
-                        active -= 1;
-                        released += 1;
-                    }
-                    _ => break scale,
-                }
+            let scale = if banded {
+                self.hold_rows(robot, q, o, within, lead)
+            } else {
+                self.solve_rows(0, m, n, d2);
+                self.step_scale(robot, q, m, o, within)
             };
             for (j, qj) in q.iter_mut().enumerate() {
                 let (lo, hi) = robot.bounds(j);
@@ -1789,12 +1705,155 @@ impl Reach {
         false
     }
 
+    /// The scale of [`Reach::reach_rows`]' step `dq`, solved for its first `m` rows: within
+    /// `max_step`, and with `within`, within the joints' limits.
+    fn step_scale(
+        &mut self,
+        robot: &Robot,
+        q: &[f32],
+        m: usize,
+        o: &IkOptions,
+        within: bool,
+    ) -> f32 {
+        let largest = self.dq.iter().fold(0.0f32, |mx, v| mx.max(v.abs()));
+        let scale = if largest > o.max_step {
+            o.max_step / largest
+        } else {
+            1.0
+        };
+        let beyond = |(j, (&qj, &d)): (usize, (&f32, &f32))| {
+            let (lo, hi) = robot.bounds(j);
+            let next = qj + d * scale;
+            next < lo || next > hi
+        };
+        if within && q.iter().zip(&self.dq).enumerate().any(beyond) {
+            self.within_rows(robot, q, m, o, scale)
+        } else {
+            scale
+        }
+    }
+
+    /// Puts first, in their order, the rows a solve with bands starts from: each with no band, and
+    /// each past its band. The rest follow in theirs. How many lead. It runs before the rows'
+    /// Jacobian is built, so that is built in this order.
+    fn lead_rows(&mut self) -> usize {
+        let mut lead = 0;
+        for r in 0..self.rows.len() {
+            let row = self.rows[r];
+            if row.band == 0.0 || row.residual.abs() > row.band {
+                self.rows[lead..=r].rotate_right(1);
+                lead += 1;
+            }
+        }
+        lead
+    }
+
+    /// [`Reach::reach_rows`]' step `dq` and its scale where some row has a band. The first
+    /// `active` rows are active ([`Reach::lead_rows`]), each past its band to the band's edge.
+    /// Rows inside their bands that the step, as `within` bounds it, takes past an edge join,
+    /// held at it, while the step has a joint for each row: past that, every row is met only in
+    /// least squares, and those past their bands stop short of their edges. A held row whose
+    /// multiplier pulls it toward its edge, which the step would keep inside its band, leaves
+    /// again. Each solve factors only the rows that joined or moved since the one before.
+    fn hold_rows(
+        &mut self,
+        robot: &Robot,
+        q: &[f32],
+        o: &IkOptions,
+        within: bool,
+        mut active: usize,
+    ) -> f32 {
+        let (m, n) = (self.rows.len(), robot.dof());
+        let d2 = o.damping * o.damping;
+        for r in 0..active {
+            let row = self.rows[r];
+            if row.band > 0.0 {
+                self.rrhs[r] = row.residual - row.band.copysign(row.residual);
+            }
+        }
+        let free = (0..n).filter(|&j| (0..m).any(|r| self.rjac[r * n + j] != 0.0));
+        let free = free.count();
+        let past = active;
+        let mut released = 0;
+        let mut factored = 0;
+        loop {
+            self.solve_rows(factored, active, n, d2);
+            factored = active;
+            let scale = self.step_scale(robot, q, active, o, within);
+            let mut joined = active;
+            let mut r = active;
+            while r < m {
+                let row = self.rows[r];
+                let moved = self.moved(r, n) * scale;
+                if row.disk {
+                    // A disk the step takes the frame out of turns to the way out: that row
+                    // joins, held at the disk's edge, and the one across it stays in its band.
+                    let other = self.rows[r + 1];
+                    let a = row.residual - moved;
+                    let b = other.residual - self.moved(r + 1, n) * scale;
+                    let out = a.hypot(b);
+                    if out > row.band && joined < free {
+                        let (ca, cb) = (a / out, b / out);
+                        for j in 0..n {
+                            let (ji, jj) = (self.rjac[r * n + j], self.rjac[(r + 1) * n + j]);
+                            self.rjac[r * n + j] = ca * ji + cb * jj;
+                            self.rjac[(r + 1) * n + j] = ca * jj - cb * ji;
+                        }
+                        let residual = ca * row.residual + cb * other.residual;
+                        self.rows[r] = TaskRow {
+                            direction: ca * row.direction + cb * other.direction,
+                            residual,
+                            disk: false,
+                            ..row
+                        };
+                        self.rows[r + 1] = TaskRow {
+                            direction: ca * other.direction - cb * row.direction,
+                            residual: ca * other.residual - cb * row.residual,
+                            ..other
+                        };
+                        self.rrhs[r] = residual - row.band;
+                        self.move_row(r, joined, n);
+                        joined += 1;
+                    }
+                    r += 2;
+                    continue;
+                }
+                let held = moved.clamp(row.residual - row.band, row.residual + row.band);
+                if held != moved && joined < free {
+                    self.rrhs[r] = held;
+                    self.move_row(r, joined, n);
+                    joined += 1;
+                }
+                r += 1;
+            }
+            if joined > active {
+                active = joined;
+                continue;
+            }
+            // A row held at the top of its range (`rrhs` above its residual) is one the step
+            // would carry past it, so its multiplier pulls the motion along it down, and one
+            // held at the bottom, up; one that pulls the other way stays in without holding.
+            let pull = |r: usize| self.rrest[r] * (self.rrhs[r] - self.rows[r].residual).signum();
+            let wrong = (past..active).filter(|&r| pull(r) > 0.0);
+            match wrong.max_by(|&a, &b| pull(a).total_cmp(&pull(b))) {
+                Some(r) if released < m => {
+                    self.move_row(r, active - 1, n);
+                    active -= 1;
+                    released += 1;
+                    factored = r;
+                }
+                _ => return scale,
+            }
+        }
+    }
+
     /// The damped least-squares step `dq` for the first `m` rows of [`Reach::reach_rows`]'
-    /// Jacobian and right-hand sides, damped by `d2`.
-    fn solve_rows(&mut self, m: usize, n: usize, d2: f32) {
-        self.rnormal.clear();
-        self.rnormal.resize(m * m, 0.0);
-        for r in 0..m {
+    /// Jacobian and right-hand sides, damped by `d2`. The factor of the first `from` rows stands
+    /// from the solve before, a row of it to each row built.
+    fn solve_rows(&mut self, from: usize, m: usize, n: usize, d2: f32) {
+        let stride = self.rows.len();
+        self.rfactor.resize(stride * stride, 0.0);
+        for r in from..m {
             let row = &self.rjac[r * n..(r + 1) * n];
             for c in 0..=r {
                 let other = &self.rjac[c * n..(c + 1) * n];
@@ -1805,14 +1864,13 @@ impl Reach {
                 if r == c {
                     s += d2;
                 }
-                self.rnormal[r * m + c] = s;
-                self.rnormal[c * m + r] = s;
+                self.rfactor[r * stride + c] = s;
             }
         }
-        chol(&mut self.rnormal, m);
+        chol_rows(&mut self.rfactor, stride, from, m);
         self.rrest.clear();
         self.rrest.extend_from_slice(&self.rrhs[..m]);
-        chol_solve(&self.rnormal, m, &mut self.rrest);
+        chol_solve_rows(&self.rfactor, stride, &mut self.rrest);
         self.dq.fill(0.0);
         add_jt(&self.rjac, &self.rrest, &mut self.dq);
     }
@@ -1849,6 +1907,7 @@ impl Reach {
     ) -> f32 {
         let n = robot.dof();
         let d2 = o.damping * o.damping;
+        self.rnormal.resize(m * m, 0.0);
         let bound = |j: usize, asked: f32| {
             let (lo, hi) = robot.bounds(j);
             let next = q[j] + asked * scale;
@@ -1895,8 +1954,8 @@ impl Reach {
                     self.rnormal[c * m + r] = s;
                 }
             }
-            chol(&mut self.rnormal, m);
-            chol_solve(&self.rnormal, m, &mut self.rrest);
+            chol_rows(&mut self.rnormal, m, 0, m);
+            chol_solve_rows(&self.rnormal, m, &mut self.rrest);
             let mut more = false;
             for j in 0..n {
                 if self.dq[j].is_nan() {

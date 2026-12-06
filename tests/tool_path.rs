@@ -1354,7 +1354,9 @@ fn partial_dof_pose_tolerance_completes_descent_at_wrist_limit() {
 /// inside its cone is held within the cone, not within the square about it that a diagonal step
 /// leaves: the five-joint SO-101 stops so. Rows are held only while the step has a joint for
 /// each, and a held row that would stay inside without holding is let go: a Panda holding two
-/// joints under six rows stops in a corner of its bands otherwise.
+/// joints under six rows stops in a corner of its bands otherwise. The rows held after one let go
+/// are factored again for the step's next solve: left on the factor built with the released row
+/// among them, a Panda's path stops little over half way.
 #[test]
 fn axes_inside_their_bands_are_held_so_banded_paths_go_through() {
     let panda = common::panda().unwrap();
@@ -1482,6 +1484,27 @@ fn axes_inside_their_bands_are_held_so_banded_paths_go_through() {
         ..ToolPath::new(0, start.to_vec(), 0, vec![to])
     };
     banded.push((&panda, held));
+    let start = [
+        -1.621299,
+        -0.60614914,
+        2.0236855,
+        -2.3549554,
+        -0.12139634,
+        3.218826,
+        -1.4054655,
+    ];
+    let to = Pose::new(
+        Vec3::new(0.5033548, 0.18752229, 0.21612167),
+        Quat::from_xyzw(0.08462396, 0.9257511, -0.03354895, 0.36701244),
+    );
+    let let_go = ToolPath {
+        tolerance: Some(PoseTolerance {
+            world_position: true,
+            ..tolerance
+        }),
+        ..ToolPath::new(0, start.to_vec(), 0, vec![to])
+    };
+    banded.push((&panda, let_go));
     for (i, (robot, path)) in banded.iter().enumerate() {
         let device = Device::cpu(robot).unwrap();
         let worlds = device.upload(&[World::default()]).unwrap();
