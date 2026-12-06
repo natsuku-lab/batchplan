@@ -22,7 +22,7 @@ use crate::device::{self, CollisionWeights, Contact, Device, Worlds};
 use crate::edges::{self, Deferred, EdgeQuery, Keep, Optimize, Search};
 use crate::error::{Result, ensure_input};
 use crate::held::{self, Held};
-use crate::ik::{self, HandResidual, IkFailure, IkOptions, IkProblem, IkResult, Seeds, Verdict};
+use crate::ik::{self, HandResidual, IkOptions, IkProblem, IkResult, Seeds, Verdict};
 use crate::rng::Rng;
 use crate::robot::{Fk, Robot};
 use crate::rrt::{self, Ahead, Connect, End, RrtOptions, RrtProblem, Sampling};
@@ -446,7 +446,7 @@ pub enum PlanFailure {
     /// problem's held joints and constraints: they lie beyond the arm's reach or its joint limits,
     /// or need more seeds or iterations than [`PlanOptions::goal_ik`] gives.
     GoalUnreachable {
-        /// Each targeted hand as [`IkFailure::Unreachable`] measures it, from the last goal IK
+        /// Each targeted hand as [`ik::IkFailure::Unreachable`] measures it, from the last goal IK
         /// round or its retry. With the collision push on, the retry draws seeds after the start
         /// over the whole joint range. With it off, a round that took no steps because of a
         /// hand's reach bound retries its own seeds.
@@ -732,17 +732,14 @@ fn resolve(
                 ik::diagnose(device, worlds, &solved, &ik_options, Seeds::AroundTheSeed)?;
             for (k, pi) in still {
                 out.failures[pi] = Some(match diagnosis.verdicts[k].take() {
-                    Some(Verdict::Failed(IkFailure::Collides { contacts })) => {
-                        PlanFailure::GoalCollides { contacts }
-                    }
-                    Some(Verdict::Failed(IkFailure::Unreachable { hands })) => {
-                        PlanFailure::GoalUnreachable { hands }
-                    }
-                    Some(Verdict::FreeRetry(at)) => {
+                    Some(Verdict::Collides(contacts)) => PlanFailure::GoalCollides { contacts },
+                    Some(Verdict::Unreachable(hands)) => PlanFailure::GoalUnreachable { hands },
+                    Some(Verdict::FreeRetry(item)) => {
                         let retry = diagnosis
                             .retry
                             .as_ref()
                             .expect("`FreeRetry` is set only where `diagnose` ran the retry");
+                        let at = item / retry.seeds;
                         if accept_goal(robot, &mut out.problems[pi], retry, at) {
                             continue;
                         }

@@ -215,8 +215,8 @@ Guide: [planning.md](planning.md#inverse-kinematics).
 | `IkResult::best(problem)` | The successful seed with the most obstacle clearance. |
 | `IkResult::nearest(problem, q)` | The successful seed of `problem` nearest `q` (Euclidean in joint space), which keeps a small move on the same IK branch. |
 | `IkResult::solved()` | Every problem with a successful seed, with its best configuration. |
-| `HandResidual` | One hand where a pose is out of reach: its target, and how far from it the configuration that came nearest leaves it. Fields: `hand`, `target`, `position_error`, `rotation_error`, `converged`. |
-| `IkFailure` | Why a problem of an `IkResult` has no solution (`failures`). Variants: `Unreachable`, `Collides`. |
+| `HandResidual` | A targeted hand and its errors at the configuration that came nearest. Fields: `hand`, `target`, `position_error`, `rotation_error`, `converged`. |
+| `IkFailure` | Why a problem of an `IkResult` has no solution (`failures`). Variants: `Unreachable`, `Collides`, `ReachedWithoutPush`. |
 | `ik::failures(device, worlds, result, o)` | Why each problem of `result`, solved by `solve_ik` with `o`, has no solution: `None` where it has one. |
 | `solve_ik(device, worlds, problems, o)` | Collision-free IK for each problem from `IkOptions::seeds` seeds at once, in one `IkResult`: every seed's configuration, its errors and its clearances. |
 

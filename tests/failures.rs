@@ -306,11 +306,21 @@ fn a_free_solution_found_without_the_push_can_end_a_plan() {
             planned.failures[1]
         );
         let why = batchplan::ik::failures(&d, &worlds, &pushed, &o).unwrap();
+        let Some(IkFailure::ReachedWithoutPush {
+            hands,
+            configuration,
+        }) = &why[0]
+        else {
+            panic!("a free solution exists without the push: {:?}", why[0]);
+        };
         assert!(
-            matches!(&why[0], Some(IkFailure::Unreachable { hands })
-                if hands.len() == 1 && !hands[0].converged && hands[0].position_error > 0.015),
-            "the IK result reports where the pushed seed stopped: {:?}",
-            why[0]
+            hands.len() == 1 && !hands[0].converged && hands[0].position_error > 0.015,
+            "the hands report where the pushed seed stopped: {hands:?}"
+        );
+        assert_eq!(
+            configuration,
+            unpushed.solution(0),
+            "the configuration is the single seed verified within tolerance and clear"
         );
     }
 }

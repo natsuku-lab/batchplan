@@ -301,11 +301,11 @@ impl IkResult {
     }
 }
 
-/// One hand where a pose is out of reach: its target, and how far from it the configuration that
-/// came nearest leaves it (for a tracked hand of a tool path's step, the last iterate of its own
-/// solve, or of the tracked hands it shares joints with solved together; for a hand that holds
-/// the object with the path's hand, where the step began unless every tracked hand reached its
-/// pose; otherwise the seed of IK nearest the targets). For a hand under a tool path's
+/// A targeted hand and its errors at the configuration that came nearest. For a tracked hand
+/// on a tool path, this is the last iterate of its solve, together with the tracked hands it
+/// shares joints with. A hand that holds the object with the path's hand stays where the step
+/// began unless every tracked hand reached its pose. For IK, the nearest seeds are chosen as
+/// `IkFailure.Unreachable` describes. For a hand under a tool path's
 /// `PoseTolerance`, both errors count the slack of its bands and the whole of its free axes, so a
 /// hand within its bands can read far from its target: `converged` is the test, each constrained
 /// axis within its band to the IK's tolerances.
@@ -355,11 +355,10 @@ impl HandResidual {
 /// Why a problem of an `IkResult` has no solution.
 #[pyclass(module = "batchplan", frozen)]
 pub(crate) enum IkFailure {
-    /// No seed in the result reaches the targets within the tolerances. A target may be beyond
-    /// the arm's reach or a joint limit, or need more seeds or iterations. With obstacles inside
-    /// the collision margin, a smaller `collision_step` can let a seed reach a free pose.
-    /// If solving without the collision push finds a free solution, the original seeds give the
-    /// errors. If that solve still misses, its seeds give them. `hands` gives each targeted hand,
+    /// No seed reaches the targets within the tolerances, even without the push away from
+    /// obstacles. A target may be beyond the arm's reach or a joint limit, or need more seeds
+    /// or iterations. When diagnosis solves without the push, its seeds give the errors.
+    /// Otherwise the original seeds give them. `hands` gives each targeted hand,
     /// in hand order, at the seed nearest the targets (the least largest position error over the
     /// hands plus `rotation_weight` times largest rotation error), but a hand not `converged`
     /// there, other than the one of those that misses most, at the seed nearest its own target of
@@ -372,6 +371,15 @@ pub(crate) enum IkFailure {
     /// be of a hand that works on it: name that hand's links (`Robot.hand_links`) in the hold's
     /// `Held.touch_links`, and they may touch it.
     Collides { contacts: Py<PyAny> },
+    /// No seed in the result reached the targets, but a seed reached them collision-free without
+    /// the push away from obstacles. `hands` gives the original hand errors as for `Unreachable`.
+    /// `configuration` gives the joint values in robot order of the reaching seed with the greatest
+    /// minimum world and self clearance. Use it as a joint goal or IK seed, or lower
+    /// `collision_step` or the collision margin to help `solve_ik` reach such poses itself.
+    ReachedWithoutPush {
+        hands: Py<PyTuple>,
+        configuration: Py<PyAny>,
+    },
     /// A reason these bindings don't know yet, as batchplan describes it.
     Other { description: String },
 }
@@ -386,6 +394,14 @@ impl IkFailure {
             Self::Collides { contacts } => {
                 format!("IkFailure.Collides(contacts={})", contacts.bind(py).repr()?)
             }
+            Self::ReachedWithoutPush {
+                hands,
+                configuration,
+            } => format!(
+                "IkFailure.ReachedWithoutPush(hands={}, configuration={})",
+                hands.bind(py).repr()?,
+                configuration.bind(py).repr()?
+            ),
             Self::Other { description } => format!("IkFailure.Other({description:?})"),
         })
     }
@@ -416,10 +432,10 @@ pub(crate) fn solve_ik(
 /// Why each problem of `result`, solved with `options`, has no solution: `None` where it has
 /// one. Problems no seed reached are solved once more without the push away from obstacles.
 /// A retry that reaches only in collision supplies the contacts. If it finds a free solution,
-/// `Unreachable` describes where the original seeds stopped. That solve costs what theirs did, so
-/// it runs only when asked for, here. A problem past a hand's reach bound takes no steps in
-/// `solve_ik` and is solved here without the bound or the push, whatever `collision_step`, to
-/// measure how near each hand comes.
+/// `ReachedWithoutPush` gives its configuration and the original hand errors. That solve costs
+/// what theirs did, so it runs only when asked for, here. A problem past a hand's reach bound
+/// takes no steps in `solve_ik` and is solved here without the bound or the push, whatever
+/// `collision_step`, to measure how near each hand comes.
 #[pyfunction]
 #[pyo3(name = "ik_failures", signature = (device, worlds, result, options = None))]
 pub(crate) fn failures<'py>(
@@ -441,6 +457,14 @@ pub(crate) fn failures<'py>(
                 },
                 batchplan::IkFailure::Collides { contacts } => IkFailure::Collides {
                     contacts: contacts.to_py(py)?.unbind(),
+                },
+                batchplan::IkFailure::ReachedWithoutPush {
+                    hands,
+                    configuration,
+                } => IkFailure::ReachedWithoutPush {
+                    hands: HandResidual::tuple(py, &hands)?,
+                    configuration: field::array(py, &configuration, &[configuration.len()])?
+                        .unbind(),
                 },
                 other => IkFailure::Other {
                     description: format!("{other:?}"),

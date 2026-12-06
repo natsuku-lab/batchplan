@@ -10,6 +10,9 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Added
 
+- `IkFailure::ReachedWithoutPush { hands, configuration }`: where no seed reached the targets but
+  the solve without the push away from obstacles did, free, `ik::failures` gives the original hand
+  errors and that joint configuration.
 - The `/create-oracle` skill sends each phase as one motion (`join` timed with `HandSpeed::near`,
   or one `ToolPath` through a gentle turn), caps a held tool at its tip
   (`HandSpeed::tool_offset`), holds a socket in the other hand on the device (`Device::holding`),
@@ -137,8 +140,7 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 - `plan` refused a pose goal as `GoalCollides` with no contacts, and `ik::failures` a target as
   `Collides` with none, when the solve without the push away from obstacles found a free solution:
-  `plan` now takes that solution as its goal, and `ik::failures` and a task's reach report
-  `Unreachable` with the original seeds' errors.
+  `plan` now takes that solution as its goal, and `ik::failures` reports `ReachedWithoutPush`.
 - GPU `solve_ik` failed with a `wgpu` storage-buffer binding-size validation error when screening
   was enabled (`IkOptions::screening` with `kept < seeds`) and one problem's `seeds` exceeded the
   configurations that fit a single GPU chunk (for example, on a robot whose link frames live in

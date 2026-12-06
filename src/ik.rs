@@ -317,13 +317,12 @@ impl IkResult {
     }
 }
 
-/// One hand where a pose is out of reach: its target, and how far from it the configuration that
-/// came nearest leaves it. On a tool path's step
+/// A targeted hand and its errors at the configuration that came nearest. On a tool path's step
 /// ([`ToolPathStop::Unreachable`](crate::ToolPathStop)), that configuration is, for a tracked
 /// hand, the last iterate of its own solve, or of the solve of the tracked hands that share joints
 /// with it, solved together; a hand that holds the object with the path's hand is solved only
 /// once every tracked hand reached its pose, and one not solved stands where the step began.
-/// Otherwise it is a seed of IK ([`IkFailure::Unreachable`],
+/// Otherwise it is a seed of IK ([`IkFailure::Unreachable`], [`IkFailure::ReachedWithoutPush`],
 /// [`PlanFailure::GoalUnreachable`](crate::PlanFailure), and a task's candidate stopped at
 /// [`TaskStep::Reach`](crate::TaskStep)): the seed nearest all the targets, or for a hand that
 /// misses there, other than the one of those that misses most, the seed nearest its own target of
@@ -391,20 +390,19 @@ impl HandResidual {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum IkFailure {
-    /// No seed in the result reaches the targets within the tolerances. A target may be beyond
-    /// the arm's reach or a joint limit, or need more seeds or iterations. With obstacles inside
-    /// the collision margin, a smaller `collision_step` can let a seed reach a free pose.
+    /// No seed reaches the targets within the tolerances, even without the push away from
+    /// obstacles. A target may be beyond the arm's reach or a joint limit, or need more seeds
+    /// or iterations.
     Unreachable {
         /// Each hand the problem targets, in hand order (those [`Held::also`] places at their
         /// grasps among them), measured on the host by forward kinematics of a seed of the solve
         /// that missed, at the frame its target names. Where [`failures`] retries without the
-        /// push and still misses, it uses the retry's seeds. Where the retry finds a free solution
-        /// or no retry was needed, it uses the original result's seeds. It takes the seed nearest
-        /// the targets, whose largest position error over these hands plus `rotation_weight` times
-        /// its largest rotation error is least ([`IkResult`]'s errors per seed), the first on
-        /// a tie. A hand not `converged` there, other than the one of those that misses most
-        /// (the largest position error plus `rotation_weight` times rotation error, the first on a
-        /// tie), is measured instead at the seed nearest its own target by that measure of those
+        /// push, it uses that solve's seeds. Otherwise it uses the original result's seeds.
+        /// It takes the seed nearest the targets, whose largest position error over these hands
+        /// plus `rotation_weight` times its largest rotation error is least ([`IkResult`]'s
+        /// errors per seed), the first on a tie. A hand not `converged` there, other than the
+        /// one of those that misses most (the largest position error plus `rotation_weight` times
+        /// rotation error, the first on a tie), is measured at the seed nearest its target of those
         /// where it is `converged`, where any is. So at least one hand is not `converged`, and
         /// those not `converged` miss, the one with the largest error of those that miss at the
         /// seed nearest all the targets and any other at every seed, and a hand `converged` reaches
@@ -419,16 +417,27 @@ pub enum IkFailure {
         /// Its contacts, nearest first.
         contacts: Vec<Contact>,
     },
+    /// No seed in the result reached the targets, but a seed reached them collision-free without
+    /// the push away from obstacles. Use its configuration as a joint goal or IK seed, or lower
+    /// `collision_step` or the collision margin to help [`solve_ik`] reach such poses itself.
+    ReachedWithoutPush {
+        /// Each targeted hand's residual in the original result, measured as for
+        /// [`Self::Unreachable`].
+        hands: Vec<HandResidual>,
+        /// Joint values in robot order of the reaching seed with the greatest minimum of world
+        /// and self clearance in the solve without the push.
+        configuration: Vec<f32>,
+    },
 }
 
 /// Why each problem of `result`, solved by [`solve_ik`] with `o`, has no solution: `None` where it
 /// has one. The push away from obstacles can hold every seed off a pose that collides, so problems
 /// no seed reached are solved once more without it (`collision_step` 0). A retry that reaches
-/// only in collision supplies the contacts. If it finds a free solution, `Unreachable` describes
-/// where the original seeds stopped. That solve costs what theirs did, so it runs
-/// only when asked for, here. A problem a hand's reach bound rules out, whose seeds took no steps
-/// in [`solve_ik`], is out of reach, and is solved there without the bound (and without the push,
-/// as the others), whatever `collision_step`, for how near each hand comes.
+/// only in collision supplies the contacts. [`IkFailure::ReachedWithoutPush`] gives a free
+/// solution and the original hand errors when the retry finds one. That solve costs what theirs
+/// did, so it runs only when asked for, here. A problem past a hand's reach bound took no steps
+/// in [`solve_ik`] and is solved here without the bound or the push, whatever `collision_step`,
+/// to measure how near each hand comes.
 pub fn failures(
     device: &Device,
     worlds: &Worlds,
@@ -438,11 +447,21 @@ pub fn failures(
     let diagnosis = diagnose(device, worlds, result, o, Seeds::Uniform)?;
     let verdicts = diagnosis.verdicts.into_iter().enumerate();
     Ok(verdicts
-        .map(|(p, verdict)| match verdict? {
-            Verdict::Failed(failure) => Some(failure),
-            Verdict::FreeRetry(_) => Some(IkFailure::Unreachable {
-                hands: nearest_hands(device.robot(), result, p, o),
-            }),
+        .map(|(p, verdict)| {
+            Some(match verdict? {
+                Verdict::Unreachable(hands) => IkFailure::Unreachable { hands },
+                Verdict::Collides(contacts) => IkFailure::Collides { contacts },
+                Verdict::FreeRetry(item) => {
+                    let retry = diagnosis
+                        .retry
+                        .as_ref()
+                        .expect("`FreeRetry` is set only where `diagnose` ran the retry");
+                    IkFailure::ReachedWithoutPush {
+                        hands: nearest_hands(device.robot(), result, p, o),
+                        configuration: retry.solution(item).to_vec(),
+                    }
+                }
+            })
         })
         .collect())
 }
@@ -450,8 +469,9 @@ pub fn failures(
 /// What diagnosis found for a problem with no solution in the original result.
 #[derive(Clone)]
 pub(crate) enum Verdict {
-    Failed(IkFailure),
-    /// The problem's index in the retry, where it has at least one free solution.
+    Unreachable(Vec<HandResidual>),
+    Collides(Vec<Contact>),
+    /// The item index of the reaching seed with the most clearance in the retry.
     FreeRetry(usize),
 }
 
@@ -532,7 +552,7 @@ pub(crate) fn diagnose(
         } else if let Some((solved, k)) = (retried.as_ref()).zip(again.iter().position(|&u| u == p))
         {
             match reaching(solved, k, &unpushed) {
-                Some(item) if solved.success[item] => verdicts[p] = Some(Verdict::FreeRetry(k)),
+                Some(item) if solved.success[item] => verdicts[p] = Some(Verdict::FreeRetry(item)),
                 Some(item) => colliding.push((p, world, solved.solution(item))),
                 None => out_of_reach.push((p, solved, k)),
             }
@@ -549,11 +569,11 @@ pub(crate) fn diagnose(
     let q: Vec<f32> = colliding.iter().flat_map(|&(_, _, q)| q).copied().collect();
     let contacts = device.contacts_holding(worlds, &item_world, &q, 0.0, &holds)?;
     for (&(p, _, _), contacts) in colliding.iter().zip(contacts) {
-        verdicts[p] = Some(Verdict::Failed(IkFailure::Collides { contacts }));
+        verdicts[p] = Some(Verdict::Collides(contacts));
     }
     for (p, solved, k) in out_of_reach {
         let hands = nearest_hands(device.robot(), solved, k, o);
-        verdicts[p] = Some(Verdict::Failed(IkFailure::Unreachable { hands }));
+        verdicts[p] = Some(Verdict::Unreachable(hands));
     }
     Ok(Diagnosis {
         verdicts,
