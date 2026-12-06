@@ -799,6 +799,100 @@ fn ik_steps_of_hands_sharing_joints_match_cpu() {
     assert!(apart < 1e-4, "one IK step differs by {apart} rad");
 }
 
+/// With tool offsets, IK on the GPU reads each seed's position error at the tools, as the CPU does,
+/// and succeeds by it: two Pandas, whose hands it solves apart, and a Panda with a second hand at
+/// its fourth link, whose hands it stacks, each hand with a tool off it and turned, aimed where a
+/// random configuration puts the tools. Without steps both devices read the same seeds; with the
+/// default steps each reads its own solutions.
+#[test]
+fn ik_errors_at_tools_match_cpu() {
+    if setup().is_none() {
+        return;
+    }
+    let stacked = RobotOptions {
+        ee_links: vec!["panda_hand".into(), "panda_link4".into()],
+        ..common::panda_options()
+    };
+    let robots = [
+        common::two_pandas().unwrap(),
+        Robot::load(common::asset("franka/franka_panda.urdf"), &stacked).unwrap(),
+    ];
+    let tools = [
+        Pose::new(Vec3::new(0.1, -0.2, 0.4), Quat::from_rotation_y(0.7)),
+        Pose::new(Vec3::new(0.0, 0.0, 0.3), Quat::from_rotation_z(0.5)),
+    ];
+    let scene = worlds(16, 8);
+    let still = IkOptions {
+        iterations: 0,
+        screening: 0,
+        ..IkOptions::default()
+    };
+    for robot in &robots {
+        let (gpu, cpu) = (common::gpu(robot).unwrap(), Device::cpu(robot).unwrap());
+        let (on_cpu, on_gpu) = (cpu.upload(&scene).unwrap(), gpu.upload(&scene).unwrap());
+        let mut rng = Rng::new(9);
+        let problems: Vec<IkProblem> = (0..scene.len() as u32)
+            .map(|world| {
+                let aim: Vec<f32> = (0..robot.dof())
+                    .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
+                    .collect();
+                let tool_at = |h: usize| robot.ee_pose(&aim, h).mul_pose(tools[h]);
+                IkProblem {
+                    world,
+                    targets: vec![Some(tool_at(0)), Some(tool_at(1))],
+                    seed: None,
+                    hold: vec![],
+                    holding: None,
+                    tool_offsets: tools.iter().copied().map(Some).collect(),
+                }
+            })
+            .collect();
+        // The largest distance of a tool from its target at configuration `q` of problem `p`.
+        let off = |q: &[f32], p: &IkProblem| {
+            let targets = p.targets.iter().flatten();
+            let tool_at = |h: usize| robot.ee_pose(q, h).mul_pose(tools[h]).position;
+            (targets.enumerate()).fold(0.0f32, |m, (h, t)| m.max(tool_at(h).distance(t.position)))
+        };
+        for o in [still, IkOptions::default()] {
+            let a = batchplan::solve_ik(&cpu, &on_cpu, &problems, &o).unwrap();
+            let b = batchplan::solve_ik(&gpu, &on_gpu, &problems, &o).unwrap();
+            let count = |r: &batchplan::IkResult| r.success.iter().filter(|&&s| s).count();
+            eprintln!(
+                "{}, {} steps: seed successes cpu {} gpu {} of {}",
+                robot.name(),
+                o.iterations,
+                count(&a),
+                count(&b),
+                a.success.len()
+            );
+            if o.iterations == 0 {
+                assert_eq!(a.q, b.q, "both devices draw the same seeds");
+                let apart = (a.rotation_error.iter().zip(&b.rotation_error))
+                    .fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
+                // Drivers' `atan2` is good to about 1e-4 rad.
+                assert!(apart < 2e-4, "rotation errors differ by {apart} rad");
+            } else {
+                assert!(count(&a) > 0 && count(&b) > 0, "no seed reaches its tools");
+            }
+            for (name, r) in [("cpu", &a), ("gpu", &b)] {
+                for k in 0..r.success.len() {
+                    let read = r.position_error[k];
+                    let tool = off(r.solution(k), &problems[k / o.seeds]);
+                    assert!(
+                        (read - tool).abs() < 1e-5,
+                        "{name}, {} steps: seed {k} reads {read} m, its tools are {tool} m off",
+                        o.iterations
+                    );
+                    assert!(
+                        !r.success[k] || tool < o.position_tolerance * 1.01,
+                        "{name}: seed {k} succeeds with its tools {tool} m off"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn gpu_plans_are_collision_free_under_cpu_check() {
     let Some((robot, gpu, cpu)) = setup() else {

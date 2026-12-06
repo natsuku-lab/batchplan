@@ -233,7 +233,8 @@ pub struct PlanProblem {
     pub holding: Option<Held>,
     /// Optional per-hand tool frame offset in each hand's IK frame (empty, or one `Option<Pose>`
     /// per hand): for [`Goal::Poses`], each targeted hand's pose targets that offset frame (such
-    /// as a held object's frame, a mug's spout or a brush's tip) instead of the hand's IK frame.
+    /// as a held object's frame, a mug's spout or a brush's tip) instead of the hand's IK frame,
+    /// and [`PlanOptions::goal_ik`]'s tolerances are met there.
     pub tool_offsets: Vec<Option<Pose>>,
 }
 

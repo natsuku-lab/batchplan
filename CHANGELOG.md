@@ -59,6 +59,13 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Changed
 
+- **Breaking:** IK with a tool offset (`IkProblem::tool_offsets`, `PlanProblem::tool_offsets`,
+  `for_held`, `for_held_offset`) meets its tolerances at the tool, where `HandResidual` and
+  `follow` measure it, not at the hand's IK frame, which a turned hand can leave within them
+  while the tool misses by the offset times the rotation error: `IkResult::position_error`,
+  `success`, the screening and `plan`'s goal IK read the tool's position. A solution with the
+  hand within the tolerances and the tool past them is no longer one, and one with the tool
+  within them and the hand past them is. Calls without a tool offset are unchanged.
 - **Breaking:** a pose out of reach says which hand misses and by how far.
   `PlanFailure::GoalUnreachable` and `IkFailure::Unreachable` carry `hands`, a `HandResidual` for
   each hand the IK targeted, in hand order: at the seed nearest the poses, but a hand that misses

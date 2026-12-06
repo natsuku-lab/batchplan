@@ -18,12 +18,12 @@ use crate::cpu::{self, CpuWorlds};
 use crate::device::{Backend, CollisionWeights, Evaluation, Worlds};
 use crate::edges::Search;
 use crate::error::{Error, Result};
-use crate::ik::IkOptions;
+use crate::ik::{IkOptions, IkTarget};
 use crate::lanes::Lanes;
 use crate::robot::{CLUSTER_SIZE, JointKind, Robot};
 use crate::sdf::{self, DepthImage, Layout, Occlusion, Occupancy, RobotMask, SdfGrid, Weighing};
 use crate::trajopt::{self, LINE_SEARCH, MAX_HISTORY, PlanOptions};
-use crate::types::{JointPaths, Pose};
+use crate::types::JointPaths;
 use crate::world::{self, Obstacle, World};
 
 const WORKGROUP: u32 = 64;
@@ -3581,7 +3581,7 @@ impl Backend for GpuBackend {
         &self,
         worlds_in: &Worlds,
         item_world: &[u32],
-        targets: &[Option<Pose>],
+        targets: &[Option<IkTarget>],
         held: &[bool],
         q: &mut [f32],
         o: &IkOptions,
@@ -4049,7 +4049,7 @@ impl GpuBackend {
     fn ik_chunk(
         &self,
         worlds: &GpuWorlds,
-        (item_world, targets, held): (&[u32], &[Option<Pose>], &[bool]),
+        (item_world, targets, held): (&[u32], &[Option<IkTarget>], &[bool]),
         (seeds, first): (usize, usize),
         q: &mut [f32],
         o: &IkOptions,
@@ -4097,17 +4097,19 @@ impl GpuBackend {
             storage(&self.device, "item world", item_world)
         };
         // Per problem (`P.per_target` items, the first entered at its seed `P.first_seed`) and
-        // hand: the position with w = 1 when the hand has a target, then the rotation's columns.
+        // hand: the IK-frame position with w = 1 when the hand has a target, then the IK-frame
+        // rotation's columns with the tool offset position packed in their w lanes (0 when
+        // targeting the IK frame), read after the loop to measure error at the tool frame.
         let target_data: Vec<[f32; 4]> = targets
             .iter()
             .flat_map(|t| match t {
                 Some(t) => {
-                    let r = Mat3::from_quat(t.rotation);
+                    let r = Mat3::from_quat(t.pose.rotation);
                     [
-                        v4(t.position, 1.0),
-                        v4(r.x_axis, 0.0),
-                        v4(r.y_axis, 0.0),
-                        v4(r.z_axis, 0.0),
+                        v4(t.pose.position, 1.0),
+                        v4(r.x_axis, t.offset.x),
+                        v4(r.y_axis, t.offset.y),
+                        v4(r.z_axis, t.offset.z),
                     ]
                 }
                 None => [[0.0; 4]; 4],

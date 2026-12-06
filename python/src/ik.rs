@@ -36,7 +36,8 @@ value_class! {
         collision_step: f32,
         /// The collision cost that gradient comes from.
         collision: batchplan::CollisionWeights,
-        /// Largest position error of a successful seed (meters).
+        /// Largest position error of a successful seed (meters), at the hand's IK frame or,
+        /// where `IkProblem.tool_offsets` gives one, at the tool frame.
         position_tolerance: f32,
         /// Largest rotation error of a successful seed (radians).
         rotation_tolerance: f32,
@@ -81,7 +82,7 @@ value_class! {
         holding: Option<batchplan::Held>,
         /// Optional per-hand tool frame offset in each hand's IK frame (empty, a single `Pose`,
         /// or a `Pose` or `None` per hand): each targeted hand's pose targets that offset frame
-        /// instead of the hand's IK frame.
+        /// instead of the hand's IK frame, and the IK tolerances are met there.
         tool_offsets: Vec<Option<batchplan::Pose>>,
     }
     methods {

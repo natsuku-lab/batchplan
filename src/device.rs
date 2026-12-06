@@ -28,7 +28,7 @@ use crate::error::{Result, ensure_input, input};
 use crate::gpu::GpuBackend;
 use crate::held::{self, Fits, Held};
 #[cfg(feature = "plan")]
-use crate::ik::{IkOptions, IkProblem};
+use crate::ik::{IkOptions, IkProblem, IkTarget};
 use crate::robot::Robot;
 use crate::sdf::{DepthImage, Layout, Occupancy, RobotMask, Weighing};
 #[cfg(feature = "plan")]
@@ -629,7 +629,7 @@ impl Device {
         &self,
         worlds: &Worlds,
         item_world: &[u32],
-        targets: &[Option<Pose>],
+        targets: &[Option<IkTarget>],
         held: &[bool],
         q: &mut [f32],
         o: &IkOptions,
@@ -801,10 +801,11 @@ pub(crate) trait Backend: Send + Sync {
     fn search(&self, worlds: &Worlds, searches: &mut [&mut dyn Search], deadline: Option<Instant>);
     /// Runs IK in place on `q` (`[items, dof]`) toward `targets` (`[problems, hands]`, `None` for a
     /// hand held still; each problem's consecutive items, as many to every problem, share its
-    /// targets), the joints `held` marks (`[items, dof]`, or empty for none) staying put;
-    /// returns each item's largest position and rotation errors over its targeted hands, then
-    /// the `[world, self]` clearance of its final configuration (as `clearance` gives it):
-    /// `[position error, rotation error, world clearance, self clearance]`. Where the options
+    /// targets, each pairing the hand's IK-frame pose with the tool offset position at which
+    /// position error is measured), the joints `held` marks (`[items, dof]`, or empty for none)
+    /// staying put; returns each item's largest position and rotation errors over its targeted
+    /// hands, then the `[world, self]` clearance of its final configuration (as `clearance` gives
+    /// it): `[position error, rotation error, world clearance, self clearance]`. Where the options
     /// screen (`IkOptions::screens`), items are `IkOptions::seeds` to a problem, and past the
     /// screening only `kept` of each problem's take steps (`IkOptions::standing`), collisions
     /// counting in the choice where the steps push away from them (`IkOptions::pushes`).
@@ -813,7 +814,7 @@ pub(crate) trait Backend: Send + Sync {
         &self,
         worlds: &Worlds,
         item_world: &[u32],
-        targets: &[Option<Pose>],
+        targets: &[Option<IkTarget>],
         held: &[bool],
         q: &mut [f32],
         o: &IkOptions,
