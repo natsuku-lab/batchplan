@@ -135,6 +135,10 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Fixed
 
+- `plan` refused a pose goal as `GoalCollides` with no contacts, and `ik::failures` a target as
+  `Collides` with none, when the solve without the push away from obstacles found a free solution:
+  `plan` now takes that solution as its goal, and `ik::failures` and a task's reach report
+  `Unreachable` with the original seeds' errors.
 - GPU `solve_ik` failed with a `wgpu` storage-buffer binding-size validation error when screening
   was enabled (`IkOptions::screening` with `kept < seeds`) and one problem's `seeds` exceeded the
   configurations that fit a single GPU chunk (for example, on a robot whose link frames live in
