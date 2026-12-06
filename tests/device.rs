@@ -1882,6 +1882,36 @@ fn ik_does_not_depend_on_the_batch() {
             assert!(same_bits(&only_past, j, &many, 2 * j + 1), "{}", d.name());
         }
     }
+    // Problems in reach measure the seeds chosen to go on at the lanes the call's every problem
+    // gives, as with none past reach: at 16 seeds a problem, of which 4 go on, 1,024 problems in
+    // reach choose 4,096 seeds, few enough to share lanes, and with one more problem 4,100, which
+    // take one lane each.
+    let sixteen = IkOptions { seeds: 16, ..o };
+    let near: Vec<IkProblem> = (0..1024)
+        .map(|_| {
+            let joints = two.lower().iter().zip(two.upper());
+            let q: Vec<f32> = joints.map(|(&lo, &hi)| rng.range(lo, hi)).collect();
+            let target = two.ee_pose(&q, 0);
+            IkProblem {
+                targets: vec![Some(target), None],
+                ..IkProblem::new(0, target)
+            }
+        })
+        .collect();
+    let one_past: Vec<IkProblem> = near.iter().chain(&far[..1]).cloned().collect();
+    let none_past: Vec<IkProblem> = near.iter().chain(&near[..1]).cloned().collect();
+    for d in common::devices(&two) {
+        let worlds = d.upload(&scene).unwrap();
+        let mixed = batchplan::solve_ik(&d, &worlds, &one_past, &sixteen).unwrap();
+        let in_reach = batchplan::solve_ik(&d, &worlds, &none_past, &sixteen).unwrap();
+        for p in 0..near.len() {
+            assert!(
+                same_bits(&in_reach, p, &mixed, p),
+                "{}: problem {p}",
+                d.name()
+            );
+        }
+    }
 }
 
 /// Whether problem `at` of `a` and problem `bt` of `b` come back alike to the bit: joints, both

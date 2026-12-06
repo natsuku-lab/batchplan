@@ -4111,10 +4111,10 @@ impl GpuBackend {
         let held = if all_frozen { &[] } else { batch.held };
         let has_spheres = !self.robot.spheres.is_empty();
         let pushes = o.pushes() && has_spheres && o.iterations > 0 && !all_frozen;
-        // Lanes split the collision checks, which IK makes only to push away from obstacles. Taking
-        // the lane count from all the chunk's items keeps a mixed batch on the same pipeline as an
-        // unscreened batch of its size, avoiding the lane-switch cliff where half the items drop
-        // back to `SHARED_LANES` on stacked hands whose serial solve dominates collision.
+        // Lanes split the collision checks, which IK makes only to push away from obstacles. A
+        // mixed chunk takes its lane count from all its items, frozen ones included, as a chunk of
+        // its size with none frozen does: a GPU rounds by its lane count, so its stepping problems
+        // return the bits they would with none frozen beside them.
         let lanes = if pushes {
             ik_lanes(items, self.robot.spheres.len())
         } else {
@@ -4378,24 +4378,24 @@ impl GpuBackend {
             }
         };
         // The clearances of the call's `configurations` (`chosen`, as above), from the
-        // configurations already on the GPU.
-        let clearances = |enc: &mut wgpu::CommandEncoder, configurations: usize, chosen: u32| {
-            let mut clear = self.params(configurations, &CollisionWeights::NONE);
-            clear.chosen = chosen;
-            if uses_frames {
-                clear.frames_offset = held_floats as u32;
-            }
-            let bg = bind(&clear, &q_buf, &held_buf, &clear_out);
-            let lanes = lanes_for(configurations);
-            let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&checks.collision(lanes).clearance);
-            pass.set_bind_group(0, &bg, &[]);
-            dispatch(&mut pass, configurations * lanes as usize);
-        };
+        // configurations already on the GPU, at `lanes` lanes each.
+        let clearances =
+            |enc: &mut wgpu::CommandEncoder, configurations: usize, chosen: u32, lanes: u32| {
+                let mut clear = self.params(configurations, &CollisionWeights::NONE);
+                clear.chosen = chosen;
+                if uses_frames {
+                    clear.frames_offset = held_floats as u32;
+                }
+                let bg = bind(&clear, &q_buf, &held_buf, &clear_out);
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&checks.collision(lanes).clearance);
+                pass.set_bind_group(0, &bg, &[]);
+                dispatch(&mut pass, configurations * lanes as usize);
+            };
         if all_frozen {
             stage(&mut enc, &mut params, 1, items, 0, None);
             if has_spheres {
-                clearances(&mut enc, items, 0);
+                clearances(&mut enc, items, 0, lanes_for(items));
             }
         } else if slots == 0 {
             stage(
@@ -4407,7 +4407,7 @@ impl GpuBackend {
                 frozen_bg.as_ref(),
             );
             if has_spheres {
-                clearances(&mut enc, items, 0);
+                clearances(&mut enc, items, 0, lanes_for(items));
             }
         } else {
             // Every stepping seed's screening (with the companion zero-step pass for frozen items
@@ -4426,7 +4426,7 @@ impl GpuBackend {
                 frozen_bg.as_ref(),
             );
             if pushes {
-                clearances(&mut enc, items, 0);
+                clearances(&mut enc, items, 0, lanes_for(items));
             }
             let chosen = (items * 2) as u32;
             let mut choice = self.params(items, &CollisionWeights::NONE);
@@ -4447,6 +4447,8 @@ impl GpuBackend {
                 pass.set_bind_group(0, &choice_bg, &[]);
                 dispatch(&mut pass, items);
             }
+            // The chosen seeds' steps and clearances take the lanes every problem's chosen seeds
+            // would, frozen problems' included, as the screening's do (see `lanes`).
             let lanes = if pushes {
                 ik_lanes(full_slots, self.robot.spheres.len())
             } else {
@@ -4464,9 +4466,9 @@ impl GpuBackend {
             );
             if has_spheres {
                 if pushes {
-                    clearances(&mut enc, slots, chosen);
+                    clearances(&mut enc, slots, chosen, lanes_for(full_slots));
                 } else {
-                    clearances(&mut enc, items, 0);
+                    clearances(&mut enc, items, 0, lanes_for(items));
                 }
             }
         }
