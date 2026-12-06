@@ -648,10 +648,9 @@ impl Device {
             batch.held.len(),
             q.len()
         );
-        ensure_input!(
+        debug_assert!(
             batch.frozen.is_empty() || batch.frozen.len() == problems,
-            "{} frozen flags for {problems} IK problems",
-            batch.frozen.len()
+            "IK freezes a call's problems by a flag for each, or passes none"
         );
         self.backend.ik(worlds, batch, q, o)
     }

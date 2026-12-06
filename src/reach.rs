@@ -135,10 +135,10 @@ impl HandReach {
         // the tolerance is hundreds of metres. Eight cover the CPU's `length` (under two) and what
         // WGSL allows the kernels' (under six). It measures its rotation error by `atan2`, which
         // GPU drivers approximate (RADV: to 1e-4 rad and 2e-5 of the angle), so a GPU may take a
-        // hand turned that much past the tolerance.
+        // hand turned by any angle a those leave within it: a <= (tolerance + 1e-4) / (1 - 2e-5).
         let short = 1.0 + 8.0 * f64::from(f32::EPSILON);
         let position = f64::from(options.position_tolerance) * short;
-        let rotation = f64::from(options.rotation_tolerance) * (1.0 + 2e-5) + 1e-4;
+        let rotation = (f64::from(options.rotation_tolerance) + 1e-4) / (1.0 - 2e-5);
         let rotation = rotation.min(2.0);
         // The wrist circle turns about the tool, which lengthens the chain by its offset.
         let tool = tool.as_dvec3();

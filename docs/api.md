@@ -86,7 +86,7 @@ Guide: [robots.md](robots.md).
 | `Clearance` | A configuration's clearances in meters: zero where meshes touch or overlap, `1e30` where there is nothing to measure. Fields: `world`, `self_collision`. |
 | `HandReach` | A necessary condition for a hand to reach a pose. |
 | `HandReach::excludes(target, options)` | True only when even the closest point of the wrist circle lies beyond the arm's maximum reach, allowing both of IK's pose tolerances. Guide: [kinematics](robots.md#kinematics). |
-| `HandReach::excludes_at(target, tool, options)` | `HandReach::excludes` where IK meets its tolerances at `tool`, a point in the hand's IK frame, as it does at a tool offset's position (`IkProblem::tool_offsets`): `target` is the IK frame's pose, for a tool's pose `tool_pose.mul_pose(offset.inverse())`. |
+| `HandReach::excludes_at(target, tool, options)` | `HandReach::excludes` where IK meets its tolerances at `tool`, a point in the hand's IK frame, as it does at a tool offset's position (`IkProblem::tool_offsets`): `target` is the IK frame's pose, for a tool's pose `tool_pose.mul_pose(offset.inverse())`. Guide: [kinematics](robots.md#kinematics). |
 | `TorqueOptions` | How `Robot::load` keeps joint torques within their limits (`RobotOptions::torque`). Fields: `gravity`. |
 | `Inertial` | A rigid body's mass and how it is spread, in a frame: its mass (kg), its centre of mass, and its inertia tensor about the centre of mass in the frame's axes (kg m²). Fields: `mass`, `centre_of_mass`, `inertia`. |
 | `Inertial::MASSLESS` | A body of nothing: no mass, no inertia. |
