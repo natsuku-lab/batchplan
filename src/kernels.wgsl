@@ -55,7 +55,7 @@ fn target_offset(item: u32, h: u32) -> u32 {
 }
 
 fn item_index(gid: vec3<u32>, nwg: vec3<u32>) -> u32 {
-    return gid.x + gid.y * nwg.x * 64u;
+    return gid.x + gid.y * nwg.x * WORKGROUP;
 }
 
 fn rodrigues(a: vec3<f32>, angle: f32) -> mat3x3<f32> {
