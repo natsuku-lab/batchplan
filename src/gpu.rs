@@ -298,57 +298,6 @@ fn write_out(lines: &[&str], count: &dyn Fn(&str) -> Option<usize>, out: &mut St
     }
 }
 
-/// Post-pass kernel appended only to the tool-offset shader module. Recomputes `outbuf[item * 2u]`
-/// (`position_error`) at the tool frame for items with a non-zero tool offset and returns without
-/// touching `outbuf` for zero-offset items, so zero-offset items keep `ik_main`'s exact bits.
-const IK_OFFSET_READOUT: &str = r"
-@compute @workgroup_size(WORKGROUP)
-fn ik_offset_readout(
-    @builtin(global_invocation_id) gid: vec3<u32>,
-    @builtin(num_workgroups) nwg: vec3<u32>,
-) {
-    let config = item_index(gid, nwg);
-    if (config >= P.n_items) {
-        return;
-    }
-    let item = item_of(config);
-    let target_base = target_offset(item, 0u);
-    var has_offset = false;
-    for (var h = 0u; h < HANDS; h++) {
-        let t = target_base + h * 4u;
-        if (targets[t].w > 0.5) {
-            let off = vec3<f32>(targets[t + 1u].w, targets[t + 2u].w, targets[t + 3u].w);
-            if (any(off != vec3<f32>(0.0))) {
-                has_offset = true;
-            }
-        }
-    }
-    if (!has_offset) {
-        return;
-    }
-    let n = MAX_DOF;
-    for (var j = 0u; j < n; j++) {
-        q[j] = qbuf[item * n + j];
-    }
-    fk(config);
-    var pos_err = 0.0;
-    for (var h = 0u; h < HANDS; h++) {
-        let t = target_base + h * 4u;
-        let gp = targets[t];
-        if (gp.w > 0.5) {
-            let gr = mat3x3<f32>(targets[t + 1u].xyz, targets[t + 2u].xyz, targets[t + 3u].xyz);
-            let off = vec3<f32>(targets[t + 1u].w, targets[t + 2u].w, targets[t + 3u].w);
-            var ep = gp.xyz - ee_pos(config, h);
-            if (any(off != vec3<f32>(0.0))) {
-                ep += gr * off - ee_rot(config, h) * off;
-            }
-            pos_err = max(pos_err, length(ep));
-        }
-    }
-    outbuf[item * 2u] = pos_err;
-}
-";
-
 /// Links whose placed frames are stored when frames live in `aux` or `wg_frames`: links with
 /// spheres, links in self-collision pairs, links driven by an actuated joint, and end-effector
 /// links. Returns each link's compact slot index and the count of stored links.
@@ -2158,18 +2107,16 @@ struct Kernels {
     /// Those for worlds with distance grids (`HAS_GRIDS` in kernels.wgsl), built when the device
     /// first uploads one (`GpuBackend::upload_worlds`).
     gridded: OnceLock<Checks>,
-    /// Robot-specific WGSL (unguarded and guarded) and its `(dof, hands, staged)` shape, kept to
-    /// compile guarded and tool-offset shader modules lazily only if needed (zero shader change
-    /// otherwise).
-    robot_source: String,
+    /// Robot-specific WGSL with guarded-touch checks and its `(dof, hands, staged)` shape, kept to
+    /// compile `guarded` lazily only if a guarded world is uploaded (zero shader change otherwise).
     guarded_source: String,
     shape: (usize, usize, usize),
     /// The module and collision kernels for worlds with guarded touches (and grids), built when
     /// the device first uploads one (`GpuBackend::upload_worlds`).
     guarded: OnceLock<GuardedChecks>,
-    /// Post-pass `ik_offset_readout` pipeline for calls with a non-zero tool offset, built lazily
-    /// on first use or in `build_all` (`LANES = 1`, no collision checks, so one pipeline covers
-    /// plain, gridded and guarded worlds while `ik_main` stays byte-for-byte free of offset code).
+    /// Companion `ik_offset_readout` pipeline for calls with a non-zero tool offset, built lazily
+    /// from `module` on first use or in `build_all` (`LANES = 1`, no collision checks, so one
+    /// pipeline covers plain, gridded and guarded worlds while `ik_main` stays untouched).
     offset_ik: OnceLock<wgpu::ComputePipeline>,
 }
 
@@ -2371,13 +2318,7 @@ impl Kernels {
         if self.guarded.get().is_some() {
             return Ok(());
         }
-        let module = compile_module(
-            device,
-            info,
-            &self.guarded_source,
-            self.shape,
-            /* tool_offset */ false,
-        )?;
+        let module = compile_module(device, info, &self.guarded_source, self.shape)?;
         let constrained = self.plain.constrained.get().is_some();
         let kept =
             constrained_entries(/* grids */ true).take(if constrained { usize::MAX } else { 0 });
@@ -2390,7 +2331,8 @@ impl Kernels {
         Ok(())
     }
 
-    /// The post-pass `ik_offset_readout` pipeline (`LANES = 1`), built lazily on first use.
+    /// The `ik_offset_readout` pipeline (`LANES = 1`), built lazily from the main module on first
+    /// use.
     fn ik_offset(
         &self,
         device: &wgpu::Device,
@@ -2399,24 +2341,15 @@ impl Kernels {
         if let Some(built) = self.offset_ik.get() {
             return Ok(built);
         }
-        let module = compile_module(
-            device,
-            info,
-            &self.robot_source,
-            self.shape,
-            /* tool_offset */ true,
-        )?;
         let single = Constants {
             lanes: 1,
             constrained: false,
             grids: false,
         };
         let what = "the tool-offset IK readout kernel";
-        let mut built = built_pipelines(
+        let mut built = self.build(
             device,
             info,
-            &self.layout,
-            &module,
             what,
             std::iter::once(("ik_offset_readout", single)),
         )?;
@@ -2726,7 +2659,7 @@ fn kernels_staged(
     let kernels = Arc::new(build_kernels(
         device,
         info,
-        robot_source.clone(),
+        &robot_source,
         guarded_source,
         built.grids,
         built.guards,
@@ -2850,20 +2783,11 @@ fn specialize_kernels(source: &str, frames_in_aux: bool, use_move_mask: bool) ->
     Cow::Owned(s)
 }
 
-/// Assembles the full WGSL module source from `robot_source`, `kernels.wgsl` and `grid.wgsl`; with
-/// `tool_offset`, the kernels end with [`IK_OFFSET_READOUT`] for the tool-offset post-pass kernel.
-fn module_source(
-    robot_source: &str,
-    (dof, hands, staged): (usize, usize, usize),
-    tool_offset: bool,
-) -> String {
+/// Assembles the full WGSL module source from `robot_source`, `kernels.wgsl` and `grid.wgsl`.
+fn module_source(robot_source: &str, (dof, hands, staged): (usize, usize, usize)) -> String {
     let frames_in_aux = robot_source.contains("const FRAMES_IN_AUX: bool = true;");
     let use_move_mask = robot_source.contains("fn set_move_mask()");
-    let mut kernels =
-        specialize_kernels(include_str!("kernels.wgsl"), frames_in_aux, use_move_mask);
-    if tool_offset {
-        kernels.to_mut().push_str(IK_OFFSET_READOUT);
-    }
+    let kernels = specialize_kernels(include_str!("kernels.wgsl"), frames_in_aux, use_move_mask);
     // Constants and shared structs are generated from their Rust definitions.
     [
         "alias Vec4 = vec4<f32>;\n",
@@ -2889,16 +2813,15 @@ fn module_source(
     .concat()
 }
 
-/// Compiles `robot_source` with `kernels.wgsl` and `grid.wgsl` into a validated shader module,
-/// with the tool-offset post-pass kernel where `tool_offset` is set ([`module_source`]).
+/// Compiles `robot_source` with `kernels.wgsl` and `grid.wgsl` into a validated shader module
+/// ([`module_source`]).
 fn compile_module(
     device: &wgpu::Device,
     info: &wgpu::AdapterInfo,
     robot_source: &str,
     shape: (usize, usize, usize),
-    tool_offset: bool,
 ) -> Result<wgpu::ShaderModule> {
-    let source = module_source(robot_source, shape, tool_offset);
+    let source = module_source(robot_source, shape);
     // The module's and the layouts' validation failures become errors, not panics; each
     // pipeline reports its own (`pipeline`).
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -2951,19 +2874,13 @@ fn compile_module(
 fn build_kernels(
     device: &wgpu::Device,
     info: &wgpu::AdapterInfo,
-    robot_source: String,
+    robot_source: &str,
     guarded_source: String,
     grids: bool,
     guards: bool,
     shape: (usize, usize, usize),
 ) -> Result<Kernels> {
-    let module = compile_module(
-        device,
-        info,
-        &robot_source,
-        shape,
-        /* tool_offset */ false,
-    )?;
+    let module = compile_module(device, info, robot_source, shape)?;
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
 
     let buffer_entry = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
@@ -3029,13 +2946,7 @@ fn build_kernels(
     }
     let kept_guards = OnceLock::new();
     if guards {
-        let gmod = compile_module(
-            device,
-            info,
-            &guarded_source,
-            shape,
-            /* tool_offset */ false,
-        )?;
+        let gmod = compile_module(device, info, &guarded_source, shape)?;
         let mut gbuilt = built_pipelines(
             device,
             info,
@@ -3060,7 +2971,6 @@ fn build_kernels(
         layout: pl_main,
         plain,
         gridded: kept,
-        robot_source,
         guarded_source,
         shape,
         guarded: kept_guards,
@@ -4342,19 +4252,15 @@ impl GpuBackend {
                     open = (0, 0);
                 }
                 let bg = bind(params, &q_buf, &held_buf, &out);
-                {
-                    let mut pass = enc.begin_compute_pass(&Default::default());
-                    pass.set_pipeline(&checks.collision(lanes).ik);
-                    pass.set_bind_group(0, &bg, &[]);
-                    dispatch(&mut pass, configurations * lanes as usize);
-                }
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&checks.collision(lanes).ik);
+                pass.set_bind_group(0, &bg, &[]);
+                dispatch(&mut pass, configurations * lanes as usize);
                 open = (open.0 + work, open.1 + params.iterations);
                 left -= params.iterations;
                 if left == 0 {
                     if let Some(readout) = offset_ik {
-                        let mut pass = enc.begin_compute_pass(&Default::default());
                         pass.set_pipeline(readout);
-                        pass.set_bind_group(0, &bg, &[]);
                         dispatch(&mut pass, configurations);
                     }
                     break;
@@ -5044,12 +4950,9 @@ fn f() {
         let joints = ["let n = MAX_DOF;", "let n = P.n_dof;"].map(|n| kernels.matches(n).count());
         assert_eq!(named, joints[0] + joints[1]);
         assert!(named > 5);
-        // Braces still pair up, including the tool-offset readout kernel.
+        // Braces still pair up.
         let braces = |text: &str, brace: char| text.matches(brace).count();
         assert_eq!(braces(&built, '{'), braces(&built, '}'));
-        let offset_built = loops_written_out(IK_OFFSET_READOUT, 7, 1, 7);
-        assert!(!offset_built.contains(over_joints) && !offset_built.contains("j < MAX_DOF; j++"));
-        assert_eq!(braces(&offset_built, '{'), braces(&offset_built, '}'));
     }
 
     /// The kernels are built without naga's loop counters, which is sound only while none of their
@@ -5069,7 +4972,6 @@ fn f() {
             robot_wgsl_with(&two, /* wg_frames */ true),
             include_str!("kernels.wgsl").to_owned(),
             specialize_kernels(include_str!("kernels.wgsl"), true, true).into_owned(),
-            IK_OFFSET_READOUT.to_owned(),
             include_str!("grid.wgsl").to_owned(),
         ];
         // A strided loop's bound, and what the function it is in may set each name in it to. An

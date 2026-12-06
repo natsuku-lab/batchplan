@@ -834,6 +834,57 @@ fn ik_main(
     }
 }
 
+// Companion single-lane (LANES = 1) readout dispatched in the same pass after `ik_main` when a
+// batch carries any non-zero tool offset: recomputes `outbuf[item * 2u]` (`position_error`) at the
+// tool frame for items with a non-zero offset and returns without touching `outbuf` for zero-offset
+// items, so they keep `ik_main`'s exact bits. Runs at LANES = 1 with no `collision()` call, so
+// `specialize_kernels` leaves it untouched.
+@compute @workgroup_size(WORKGROUP)
+fn ik_offset_readout(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let config = item_index(gid, nwg);
+    if (config >= P.n_items) {
+        return;
+    }
+    let item = item_of(config);
+    let target_base = target_offset(item, 0u);
+    var has_offset = false;
+    for (var h = 0u; h < HANDS; h++) {
+        let t = target_base + h * 4u;
+        if (targets[t].w > 0.5) {
+            let off = vec3<f32>(targets[t + 1u].w, targets[t + 2u].w, targets[t + 3u].w);
+            if (any(off != vec3<f32>(0.0))) {
+                has_offset = true;
+            }
+        }
+    }
+    if (!has_offset) {
+        return;
+    }
+    let n = MAX_DOF;
+    for (var j = 0u; j < n; j++) {
+        q[j] = qbuf[item * n + j];
+    }
+    fk(config);
+    var pos_err = 0.0;
+    for (var h = 0u; h < HANDS; h++) {
+        let t = target_base + h * 4u;
+        let gp = targets[t];
+        if (gp.w > 0.5) {
+            let gr = mat3x3<f32>(targets[t + 1u].xyz, targets[t + 2u].xyz, targets[t + 3u].xyz);
+            let off = vec3<f32>(targets[t + 1u].w, targets[t + 2u].w, targets[t + 3u].w);
+            var ep = gp.xyz - ee_pos(config, h);
+            if (any(off != vec3<f32>(0.0))) {
+                ep += gr * off - ee_rot(config, h) * off;
+            }
+            pos_err = max(pos_err, length(ep));
+        }
+    }
+    outbuf[item * 2u] = pos_err;
+}
+
 // Where seed `item` stands after the screening (the smaller goes on first), from its errors in
 // qbuf and, where the steps push away from collisions (P.collision_step above 0), its clearances
 // in aux: seeds on their way before those in collision, those that have
