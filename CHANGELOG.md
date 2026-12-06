@@ -86,7 +86,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   whatever the robot. Now the Panda's batches of 256 to 1,024 configurations go to the threads, and
   a robot whose configurations cost more sends fewer: one with 1,050 spheres sends any batch of
   more than eight, as the 64 seeds IK draws for one problem. Batches of more than 1,024 go to the
-  threads as before. Results are the same to the bit.
+  threads as before, except on a device of one thread, which checks every batch on the calling
+  thread: its one thread would do the same work after the handoff. Results are the same to the bit.
 
 ### Fixed
 
