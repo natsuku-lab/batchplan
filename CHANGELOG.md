@@ -56,6 +56,10 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   that turns moves a tip faster than itself. `None` measures the hand's IK frame, as before, to
   the bit. A `HandSpeed` literal needs the new field (`tool_offset: None`). In Python,
   `HandSpeed(hand, 0.1, tool_offset=tip)`.
+- `HandReach::excludes_at(target, tool, &options)`: the reach bound for a pose whose tolerances
+  IK meets at a tool, at `tool` in the hand's IK frame, as `solve_ik` screens a problem with a
+  tool offset. A hand turned within the rotation tolerance about the tool swings its wrist about
+  the tool, not the hand's frame. In Python, `HandReach.excludes_at`.
 
 ### Changed
 
@@ -70,6 +74,16 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   tool pose it can reach may still be reported missed. Calls without a tool offset are unchanged.
   On a GPU, a call with one reads the tool's error in a kernel of its own, which the first such
   call builds unless `Device::warmup` has.
+- **Breaking:** `solve_ik` takes no steps for a problem with a target past the hand's reach bound
+  (`Robot::hand_reach`, `HandReach::excludes_at` with the IK's options, at the hand's tool where it
+  has one), which no configuration reaches within the tolerances: its seeds come back where they
+  start, measured there as with `iterations: 0` (the position error at its tool where it has one),
+  none successful, so its seeds' errors no longer say how near the hand comes: read that from
+  `ik::failures`, which solves it once without the bound and the push, as it solved such a problem
+  before, so the reasons are what they were. A place over every spot of a table, or a plan to a pose
+  too far away, no longer runs the pushed solve for the poses out of reach. The other problems of a
+  call solve as before, to the bit on the CPU and on a GPU, whose lanes still count every
+  configuration of the call.
 - **Breaking:** a pose out of reach says which hand misses and by how far.
   `PlanFailure::GoalUnreachable` and `IkFailure::Unreachable` carry `hands`, a `HandResidual` for
   each hand the IK targeted, in hand order: at the seed nearest the poses, but a hand that misses
@@ -151,6 +165,10 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   the reverse (a few that went through now stop, near a singularity, at a joint's limit or with
   joints held), and fewer that went through now meet a collision than collided and now go
   through. A path with no tolerance moves exactly as before.
+- `HandReach::excludes` no longer rules out a target IK solves at a position tolerance of hundreds
+  of metres or more, where IK's error in `f32` rounds short of the tolerance by more than the
+  bound allowed, nor one a GPU solves turned up to 1e-4 rad past the rotation tolerance, where
+  its driver's `atan2` reads the rotation error short.
 
 ## [0.17.0] - 2026-12-02
 

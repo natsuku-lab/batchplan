@@ -158,7 +158,7 @@ def test_unreachable_targets_say_so(ur5e_robot):
     worlds = device.upload([bp.World()])
     target = bp.Pose((3.0, 0.0, 0.3), DOWN)
     reach = ur5e_robot.hand_reach()
-    assert reach.excludes(target)
+    assert reach.excludes(target) and reach.excludes_at(target, (0.0, 0.0, 0.1))
     problems = [bp.IkProblem(0, target)]
     result = bp.solve_ik(device, worlds, problems)
     failures = bp.ik_failures(device, worlds, result)

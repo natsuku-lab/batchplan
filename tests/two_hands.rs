@@ -7,7 +7,6 @@ mod common;
 
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
-use std::path::PathBuf;
 
 use batchplan::live::{Follower, FollowerOptions};
 use batchplan::{
@@ -2249,65 +2248,13 @@ fn one_call_sets_objects_on_a_held_thing_and_on_none() {
     );
 }
 
-/// Two Pandas 70 cm apart on a torso that turns about the vertical, loaded from a description
-/// written here: both hands move on the torso's joint.
-fn pandas_on_a_torso() -> Robot {
-    let panda = std::fs::read_to_string(common::asset("franka/franka_panda.urdf")).unwrap();
-    let links = &panda[panda.find("<link").unwrap()..panda.rfind("</robot>").unwrap()];
-    let meshes = common::asset("franka/meshes");
-    let arm = |prefix: &str, y: f32| {
-        let arm = links
-            .replace("name=\"", &format!("name=\"{prefix}"))
-            .replace("link=\"", &format!("link=\"{prefix}"))
-            .replace("filename=\"meshes", &format!("filename=\"{meshes}"));
-        format!(
-            "{arm}<joint name=\"{prefix}mount\" type=\"fixed\"><parent link=\"torso\"/>\
-             <child link=\"{prefix}base_link\"/><origin xyz=\"0 {y} 0\"/></joint>"
-        )
-    };
-    let description = format!(
-        "<robot name=\"pandas_on_a_torso\"><link name=\"world\"/><link name=\"torso\"/>\
-         <joint name=\"torso_joint\" type=\"revolute\"><parent link=\"world\"/>\
-         <child link=\"torso\"/><axis xyz=\"0 0 1\"/>\
-         <limit effort=\"87\" lower=\"-1\" upper=\"1\" velocity=\"1\"/></joint>{}{}</robot>",
-        arm("left_", 0.35),
-        arm("right_", -0.35)
-    );
-    let file = format!("batchplan-pandas-on-a-torso-{}.urdf", std::process::id());
-    let path: PathBuf = std::env::temp_dir().join(file);
-    std::fs::write(&path, description).unwrap();
-    let one = common::panda_options();
-    let spheres = one.collision_model.as_ref().expect("Panda spheres");
-    let locked = ["left_", "right_"].into_iter().flat_map(|prefix| {
-        let fingers = one.lock_joints.iter();
-        fingers.map(move |(joint, value)| (format!("{prefix}{joint}"), *value))
-    });
-    let mut options = batchplan::RobotOptions {
-        ee_links: vec!["left_ee_link".into(), "right_ee_link".into()],
-        lock_joints: locked.collect(),
-        collision_model: Some(batchplan::CollisionModel::assemble(&[
-            ("left_", spheres),
-            ("right_", spheres),
-        ])),
-        ..Default::default()
-    };
-    let ready = ["left_", "right_"].into_iter().flat_map(|prefix| {
-        let joints = one.default_q.iter();
-        joints.map(move |(joint, value)| (format!("{prefix}{joint}"), *value))
-    });
-    options.default_q = ready.collect();
-    let robot = Robot::load(&path, &options).unwrap();
-    std::fs::remove_file(&path).unwrap();
-    robot
-}
-
 /// On a robot whose arms hang from one torso, the place's hand moves on a joint that moves what
 /// its object is set on, and that joint stays where the start has it with the supporting arm's:
 /// the bar the left hand holds does not move while the right sets the cube on it, on a transit
 /// searched around a post that stands between the cube and the bar.
 #[test]
 fn what_an_object_is_set_on_stays_where_it_is() {
-    let robot = pandas_on_a_torso();
+    let robot = common::pandas_on_a_torso();
     let torso = robot.joint_names().iter().position(|j| j == "torso_joint");
     let torso = torso.expect("the torso's joint");
     let (left, right) = (robot.hand_joints(0), robot.hand_joints(1));

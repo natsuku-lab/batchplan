@@ -20,7 +20,8 @@
 @group(0) @binding(7) var<storage, read> item_world: array<u32>;
 // IK targets: 4 vec4 per problem and hand (position with w = 1 when the hand has a target, rotation
 // columns with the tool offset's position in their w lanes, 0 without one); a problem's
-// P.per_target items share them.
+// P.per_target items share them. On a mixed chunk, a value per problem follows at
+// P.frozen_offset, four to a vec4 (`problem_meta`).
 @group(0) @binding(8) var<storage, read> targets: array<vec4<f32>>;
 // Touch sets (see Obstacle.r0.w), then distance grids, two half floats per word (Obstacle.grid).
 @group(0) @binding(9) var<storage, read> world_data: array<u32>;
@@ -57,6 +58,14 @@ var<private> stack_jac: array<vec4<f32>, STACK_JAC4>;
 // columns with the tool offset's position in their w lanes).
 fn target_offset(item: u32, h: u32) -> u32 {
     return ((item + P.first_seed) / P.per_target * HANDS + h) * 4u;
+}
+
+// Per-problem mixed-chunk metadata packed past the targets at P.frozen_offset (four problems per
+// vec4): negative for a frozen problem, 1-based stepping rank otherwise.
+fn problem_meta(problem: u32) -> f32 {
+    let v = targets[P.frozen_offset + (problem >> 2u)];
+    let lane = problem & 3u;
+    return select(select(v.x, v.y, lane == 1u), select(v.z, v.w, lane == 3u), lane >= 2u);
 }
 
 fn item_index(gid: vec3<u32>, nwg: vec3<u32>) -> u32 {
@@ -745,8 +754,9 @@ fn evaluate_main(
     }
 }
 
-// The item a call's configuration `config` is: itself, or, of an IK problem's seeds, the one
-// chosen to go on (P.chosen: where ik_select wrote them, past the items' results in outbuf).
+// The item a call's configuration `config` is: itself, or the one P.chosen indexes in outbuf, past
+// the items' results: of an IK problem's seeds, one ik_select chose to go on, or on a mixed chunk
+// an item of the index table, stepping items first, then the frozen ones.
 fn item_of(config: u32) -> u32 {
     var item = config;
     if (P.chosen > 0u) {
@@ -901,7 +911,9 @@ fn standing(item: u32) -> vec2<f32> {
 // One IK seed per invocation, after the screening, with the items' [pos err, rot err] bound as
 // qbuf and their clearances as aux: counts the seeds of its problem (P.per_target consecutive
 // items) that stand before it, one that ties it going first if it is earlier, and, among the first
-// P.kept, writes its index at that place among its problem's, at P.chosen in both.
+// P.kept, writes its index at that place among its problem's, at P.chosen in both. On a mixed
+// chunk (P.frozen_offset > 0), `problem_meta(problem)` at the tail of `targets` is negative for a
+// frozen problem (skipped) and `rank + 1` for the `rank`-th stepping problem.
 @compute @workgroup_size(WORKGROUP)
 fn ik_select(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let item = item_index(gid, nwg);
@@ -909,6 +921,14 @@ fn ik_select(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgro
         return;
     }
     let problem = item / P.per_target;
+    var slot_problem = problem;
+    if (P.frozen_offset > 0u) {
+        let rank = problem_meta(problem);
+        if (rank < 0.0) {
+            return;
+        }
+        slot_problem = u32(rank) - 1u;
+    }
     let mine = standing(item);
     var place = 0u;
     for (var s = 0u; s < P.per_target; s++) {
@@ -918,7 +938,7 @@ fn ik_select(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgro
         place += u32(before);
     }
     if (place < P.kept) {
-        let at = P.chosen + problem * P.kept + place;
+        let at = P.chosen + slot_problem * P.kept + place;
         qbuf[at] = f32(item);
         aux[at] = f32(item);
     }

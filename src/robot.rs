@@ -577,6 +577,11 @@ pub struct Robot {
     /// Prebuilt rigid-body tree for zero-rebuild inverse dynamics (`Robot::torque` / `torque_into`)
     /// and trajectory torque checks; `None` when loaded without `RobotOptions::torque`.
     pub(crate) cached_dynamics: Option<Arc<Dynamics>>,
+    /// Per hand, its reach bound ([`Robot::hand_reach`]), found as the robot loads. A robot made
+    /// from this one keeps it: an attached object is a leaf off every hand's chain, and relocking
+    /// moves only locked joints' links, which leave a hand whose chain has one without a bound.
+    #[cfg(feature = "plan")]
+    pub(crate) reach: Vec<Option<crate::HandReach>>,
 }
 
 /// A robot description placed in a robot made of several (see [`Robot::assemble`]).
@@ -853,6 +858,10 @@ impl Robot {
         robot.set_collision_model(model)?;
         robot.dynamics = dynamics::Model::new(desc, &robot, o)?;
         robot.refresh_dynamics();
+        #[cfg(feature = "plan")]
+        {
+            robot.reach = (0..robot.hands()).map(|h| robot.chain_reach(h)).collect();
+        }
         Ok(robot)
     }
 
@@ -1626,8 +1635,14 @@ impl Robot {
     #[cfg(feature = "plan")]
     #[must_use]
     pub fn hand_reach(&self, hand: usize) -> Option<crate::HandReach> {
+        self.reach.get(hand).cloned().flatten()
+    }
+
+    /// [`Robot::hand_reach`], found from hand `hand`'s chain.
+    #[cfg(feature = "plan")]
+    fn chain_reach(&self, hand: usize) -> Option<crate::HandReach> {
         let mut path = Vec::new();
-        let mut at = Some(*self.ee_links.get(hand)?);
+        let mut at = Some(self.ee_links[hand]);
         while let Some(i) = at {
             if self.locked.iter().any(|joint| joint.link == i) {
                 return None;
@@ -2853,6 +2868,8 @@ fn kinematics(desc: &RobotDescription, o: &RobotOptions) -> Result<Robot> {
         parts: vec![],
         dynamics: dynamics::Model::default(),
         cached_dynamics: None,
+        #[cfg(feature = "plan")]
+        reach: vec![],
     })
 }
 

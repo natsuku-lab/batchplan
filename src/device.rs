@@ -28,7 +28,7 @@ use crate::error::{Result, ensure_input, input};
 use crate::gpu::GpuBackend;
 use crate::held::{self, Fits, Held};
 #[cfg(feature = "plan")]
-use crate::ik::{IkOptions, IkProblem, IkTarget};
+use crate::ik::{IkBatch, IkOptions, IkProblem};
 use crate::robot::Robot;
 use crate::sdf::{DepthImage, Layout, Occupancy, RobotMask, Weighing};
 #[cfg(feature = "plan")]
@@ -628,29 +628,31 @@ impl Device {
     pub(crate) fn ik(
         &self,
         worlds: &Worlds,
-        item_world: &[u32],
-        targets: &[Option<IkTarget>],
-        held: &[bool],
+        batch: IkBatch<'_>,
         q: &mut [f32],
         o: &IkOptions,
     ) -> Result<Vec<[f32; 4]>> {
-        self.check_batch(worlds, item_world, q.len(), self.robot().dof())?;
-        let (items, hands) = (item_world.len(), self.robot().hands());
-        let problems = targets.len() / hands;
+        self.check_batch(worlds, batch.item_world, q.len(), self.robot().dof())?;
+        let (items, hands) = (batch.item_world.len(), self.robot().hands());
+        let problems = batch.targets.len() / hands;
         ensure_input!(
-            targets.len() == problems * hands
+            batch.targets.len() == problems * hands
                 && (items == 0) == (problems == 0)
                 && items % problems.max(1) == 0,
             "{} IK targets for {items} items of {hands} hands",
-            targets.len()
+            batch.targets.len()
         );
         ensure_input!(
-            held.is_empty() || held.len() == q.len(),
+            batch.held.is_empty() || batch.held.len() == q.len(),
             "{} held flags for {} joint values",
-            held.len(),
+            batch.held.len(),
             q.len()
         );
-        self.backend.ik(worlds, item_world, targets, held, q, o)
+        debug_assert!(
+            batch.frozen.is_empty() || batch.frozen.len() == problems,
+            "IK freezes a call's problems by a flag for each, or passes none"
+        );
+        self.backend.ik(worlds, batch, q, o)
     }
 
     /// Optimizes `paths` in place, each in its world, keeping its constraints (`Region::inset`) if
@@ -799,23 +801,23 @@ pub(crate) trait Backend: Send + Sync {
     /// Runs every search to its end, or to `deadline`, each on one CPU thread (see `edges`).
     #[cfg(feature = "plan")]
     fn search(&self, worlds: &Worlds, searches: &mut [&mut dyn Search], deadline: Option<Instant>);
-    /// Runs IK in place on `q` (`[items, dof]`) toward `targets` (`[problems, hands]`, `None` for a
-    /// hand held still; each problem's consecutive items, as many to every problem, share its
-    /// targets, each pairing the hand's IK-frame pose with the tool offset position at which
-    /// position error is measured), the joints `held` marks (`[items, dof]`, or empty for none)
-    /// staying put; returns each item's largest position and rotation errors over its targeted
-    /// hands, then the `[world, self]` clearance of its final configuration (as `clearance` gives
-    /// it): `[position error, rotation error, world clearance, self clearance]`. Where the options
-    /// screen (`IkOptions::screens`), items are `IkOptions::seeds` to a problem, and past the
-    /// screening only `kept` of each problem's take steps (`IkOptions::standing`), collisions
-    /// counting in the choice where the steps push away from them (`IkOptions::pushes`).
+    /// Runs IK in place on `q` (`[items, dof]`) toward `batch.targets` (`[problems, hands]`,
+    /// `None` for a hand held still; each problem's consecutive items, as many to every problem,
+    /// share its targets, each pairing the hand's IK-frame pose with the tool offset position at
+    /// which position error is measured), the joints `batch.held` marks (`[items, dof]`, or empty
+    /// for none) staying put; problems `batch.frozen` marks (`[problems]`, or empty for none) take
+    /// no steps and are measured where they start, as with `iterations: 0`. Returns each item's
+    /// largest position and rotation errors over its targeted hands, then the `[world, self]`
+    /// clearance of its final configuration (as `clearance` gives it): `[position error, rotation
+    /// error, world clearance, self clearance]`. Where the options screen (`IkOptions::screens`),
+    /// items are `IkOptions::seeds` to a problem, and past the screening only `kept` of each
+    /// stepping problem's take steps (`IkOptions::standing`), collisions counting in the choice
+    /// where the steps push away from them (`IkOptions::pushes`).
     #[cfg(feature = "plan")]
     fn ik(
         &self,
         worlds: &Worlds,
-        item_world: &[u32],
-        targets: &[Option<IkTarget>],
-        held: &[bool],
+        batch: IkBatch<'_>,
         q: &mut [f32],
         o: &IkOptions,
     ) -> Result<Vec<[f32; 4]>>;

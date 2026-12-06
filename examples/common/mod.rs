@@ -110,6 +110,59 @@ pub fn two_pandas_with(ee_links: &[&str]) -> Result<Robot, batchplan::Error> {
     Robot::assemble(&parts, &options)
 }
 
+/// Two Pandas 70 cm apart on a torso that turns about the vertical, loaded from a description
+/// written here: both hands move on the torso's joint.
+pub fn pandas_on_a_torso() -> Robot {
+    let panda = std::fs::read_to_string(asset("franka/franka_panda.urdf")).expect("an asset");
+    let first = panda.find("<link").expect("the Panda's URDF has links");
+    let links = &panda[first..panda.rfind("</robot>").expect("and ends")];
+    let meshes = asset("franka/meshes");
+    let arm = |prefix: &str, y: f32| {
+        let arm = links
+            .replace("name=\"", &format!("name=\"{prefix}"))
+            .replace("link=\"", &format!("link=\"{prefix}"))
+            .replace("filename=\"meshes", &format!("filename=\"{meshes}"));
+        format!(
+            "{arm}<joint name=\"{prefix}mount\" type=\"fixed\"><parent link=\"torso\"/>\
+             <child link=\"{prefix}base_link\"/><origin xyz=\"0 {y} 0\"/></joint>"
+        )
+    };
+    let description = format!(
+        "<robot name=\"pandas_on_a_torso\"><link name=\"world\"/><link name=\"torso\"/>\
+         <joint name=\"torso_joint\" type=\"revolute\"><parent link=\"world\"/>\
+         <child link=\"torso\"/><axis xyz=\"0 0 1\"/>\
+         <limit effort=\"87\" lower=\"-1\" upper=\"1\" velocity=\"1\"/></joint>{}{}</robot>",
+        arm("left_", 0.35),
+        arm("right_", -0.35)
+    );
+    let file = format!("batchplan-pandas-on-a-torso-{}.urdf", std::process::id());
+    let path = std::env::temp_dir().join(file);
+    std::fs::write(&path, description).expect("the temporary directory takes a file");
+    let one = panda_options();
+    let spheres = one.collision_model.as_ref().expect("Panda spheres");
+    let locked = ["left_", "right_"].into_iter().flat_map(|prefix| {
+        let fingers = one.lock_joints.iter();
+        fingers.map(move |(joint, value)| (format!("{prefix}{joint}"), *value))
+    });
+    let ready = ["left_", "right_"].into_iter().flat_map(|prefix| {
+        let joints = one.default_q.iter();
+        joints.map(move |(joint, value)| (format!("{prefix}{joint}"), *value))
+    });
+    let options = RobotOptions {
+        ee_links: vec!["left_ee_link".into(), "right_ee_link".into()],
+        lock_joints: locked.collect(),
+        default_q: ready.collect(),
+        collision_model: Some(CollisionModel::assemble(&[
+            ("left_", spheres),
+            ("right_", spheres),
+        ])),
+        ..Default::default()
+    };
+    let robot = Robot::load(&path, &options).expect("two Pandas on a torso load");
+    std::fs::remove_file(&path).expect("the file written above");
+    robot
+}
+
 /// A table at z = 0 (the robot base height) with 2-6 random boxes in front of the robot.
 pub fn tabletop(rng: &mut Rng) -> World {
     let mut obstacles = vec![Obstacle::cuboid(

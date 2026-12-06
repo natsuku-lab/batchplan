@@ -11,9 +11,9 @@ use batchplan::datagen::{self, DemoOptions};
 use batchplan::rng::Rng;
 use batchplan::{
     AttachedObject, CollisionWeights, Device, Error, Goal, GripperCalibration, HandConstraint,
-    Held, IkOptions, IkProblem, JoinOptions, JointState, Obstacle, Place, PlanOptions, PlanProblem,
-    Pose, Pull, RestOptions, RestProblem, Robot, RobotOptions, RrtOptions, Screw, SdfGrid,
-    Sequence, ShortcutOptions, SphereOptions, StartMotion, Surface, SurfaceGraspOptions,
+    Held, IkOptions, IkProblem, IkResult, JoinOptions, JointState, Obstacle, Place, PlanOptions,
+    PlanProblem, Pose, Pull, RestOptions, RestProblem, Robot, RobotOptions, RrtOptions, Screw,
+    SdfGrid, Sequence, ShortcutOptions, SphereOptions, StartMotion, Surface, SurfaceGraspOptions,
     TaskOptions, ToolPathOptions, Touch, Trajectory, Turn, World,
 };
 use glam::{Quat, Vec3};
@@ -1535,7 +1535,14 @@ fn refines_the_nearest(o: IkOptions) {
 /// A problem's IK solves alike alone and in a batch, its joints, errors and success to the bit:
 /// each problem draws its random seeds alike, and a problem without a tool reads its errors alike
 /// beside problems with tools. On a Panda, and on a Panda with a second hand at its fourth link,
-/// whose hands IK stacks.
+/// whose hands IK stacks. Beside each of the Panda's, a target past the hand's reach bound
+/// (`Robot::hand_reach`) takes no steps and changes nothing of it: its seeds come back where they
+/// start, measured there as with no iterations, and to the bit as among problems of its own kind,
+/// whichever way a GPU takes the batch, and its reasons solve it, without the push as well, so it
+/// is out of reach nearer than any seed starts. The bound is of the hand's own frame, which a tool
+/// offset moves: a tool's pose past it, where the hand's is in reach, solves, and one in reach,
+/// where the hand's is past it, is solved by its reasons. Problems with tools in reach come back
+/// alike beside problems past reach, whose tools read their errors where they start.
 #[test]
 fn ik_does_not_depend_on_the_batch() {
     let stacked = RobotOptions {
@@ -1602,6 +1609,411 @@ fn ik_does_not_depend_on_the_batch() {
             assert_eq!(random(0), random(2), "{}", d.name());
         }
     }
+    let robot = common::panda().unwrap();
+    let n = robot.dof();
+    let mut rng = Rng::new(9);
+    // Forty problems of 64 seeds share a GPU's lanes as eighty do not: beside thirty-two past
+    // reach (64 problems = 4,096 seeds) those in reach keep the shared lanes and match `alone` to
+    // the bit; beside forty past reach (80 problems = 5,120 seeds) a GPU takes the single-lane
+    // pipeline of an 80-problem call, matching it to the bit, while the CPU matches `alone`.
+    let problems: Vec<IkProblem> = (0..40)
+        .map(|_| IkProblem::new(0, common::grasp_target(&scene[0], &mut rng)))
+        .collect();
+    let bound = robot
+        .hand_reach(0)
+        .expect("the Panda's arm is a revolute chain");
+    let beyond = problems.iter().map(|p| {
+        let near = p.targets[0].expect("a target");
+        let far = Pose::new(near.position + Vec3::X * 2.0, near.rotation);
+        assert!(bound.excludes(far, &o), "2 m past where the hand reaches");
+        IkProblem::new(0, far)
+    });
+    let beside: Vec<IkProblem> = (problems.iter().cloned())
+        .zip(beyond)
+        .flat_map(|(near, far)| [near, far])
+        .collect();
+    // A tool 1 m out along x from the hand at the first target, and one 1 m back.
+    let near = problems[0].targets[0].expect("a target");
+    let tool = |along: f32| Pose::new(near.rotation.inverse() * Vec3::X * along, Quat::IDENTITY);
+    let out = near.mul_pose(tool(1.0));
+    assert!(bound.excludes(out, &o) && !bound.excludes(near, &o));
+    let tools = [
+        IkProblem {
+            tool_offsets: vec![Some(tool(1.0))],
+            ..IkProblem::new(0, out)
+        },
+        IkProblem {
+            tool_offsets: vec![Some(tool(-1.0))],
+            ..IkProblem::new(0, near)
+        },
+    ];
+    let unmoved = IkOptions { iterations: 0, ..o };
+    let far: Vec<IkProblem> = beside.iter().skip(1).step_by(2).cloned().collect();
+    let full: Vec<IkProblem> = problems.iter().chain(&problems).cloned().collect();
+    for d in common::devices(&robot) {
+        let worlds = d.upload(&scene).unwrap();
+        let batch = batchplan::solve_ik(&d, &worlds, &problems, &o).unwrap();
+        let same_side = batchplan::solve_ik(&d, &worlds, &beside[..64], &o).unwrap();
+        let mixed = batchplan::solve_ik(&d, &worlds, &beside, &o).unwrap();
+        let full_batch = batchplan::solve_ik(&d, &worlds, &full, &o).unwrap();
+        // Problem `at` of `a` against problem `bt` of `b`: the same seeds, measured alike, on the
+        // CPU to the bit and on a GPU within 1e-4.
+        let cpu = d.name().starts_with("cpu");
+        let alike = |a: &IkResult, at: usize, b: &IkResult, bt: usize| {
+            let (ai, bi) = (
+                at * a.seeds..(at + 1) * a.seeds,
+                bt * b.seeds..(bt + 1) * b.seeds,
+            );
+            assert_eq!(
+                a.q[ai.start * n..ai.end * n],
+                b.q[bi.start * n..bi.end * n],
+                "{}: problem {at} against {bt}",
+                d.name()
+            );
+            let fields = [
+                (&a.position_error, &b.position_error),
+                (&a.rotation_error, &b.rotation_error),
+                (&a.world_clearance, &b.world_clearance),
+                (&a.self_clearance, &b.self_clearance),
+            ];
+            let close = |x: f32, y: f32| {
+                if cpu {
+                    x.to_bits() == y.to_bits()
+                } else {
+                    (x - y).abs() <= 1e-4 * x.abs().max(1.0)
+                }
+            };
+            for (fa, fb) in fields {
+                let pairs = fa[ai.clone()].iter().zip(&fb[bi.clone()]);
+                assert!(
+                    pairs.clone().all(|(&x, &y)| close(x, y)),
+                    "{}: problem {at} against {bt}: {:?}",
+                    d.name(),
+                    pairs.collect::<Vec<_>>()
+                );
+            }
+            assert_eq!(a.success[ai], b.success[bi], "{}", d.name());
+        };
+        for (i, p) in problems.iter().enumerate() {
+            let alone = batchplan::solve_ik(&d, &worlds, std::slice::from_ref(p), &o).unwrap();
+            alike(&alone, 0, &batch, i);
+            if i < 32 {
+                alike(&alone, 0, &same_side, 2 * i);
+            }
+            if cpu {
+                alike(&alone, 0, &mixed, 2 * i);
+            }
+            alike(&full_batch, i, &mixed, 2 * i);
+        }
+        // A problem past the bound comes back as it does solved with no iterations, beside
+        // problems in reach (both shared-lane and single-lane) as among its own kind; so too in a
+        // call small enough that its zero-step pass shares the lanes of the steps beside it.
+        let past = batchplan::solve_ik(&d, &worlds, &far, &unmoved).unwrap();
+        let only_past = batchplan::solve_ik(&d, &worlds, &far, &o).unwrap();
+        let few = batchplan::solve_ik(&d, &worlds, &beside[..4], &o).unwrap();
+        for j in 0..far.len() {
+            if j < 2 {
+                assert!(same_bits(&only_past, j, &few, 2 * j + 1), "{}", d.name());
+            }
+            if j < 32 {
+                alike(&past, j, &same_side, 2 * j + 1);
+                assert!(
+                    same_bits(&only_past, j, &same_side, 2 * j + 1),
+                    "{}",
+                    d.name()
+                );
+            }
+            alike(&past, j, &mixed, 2 * j + 1);
+            alike(&past, j, &only_past, j);
+            assert!(same_bits(&only_past, j, &mixed, 2 * j + 1), "{}", d.name());
+        }
+        // So too where a GPU's chunks of 65,536 configurations split the batch, 3,500 seeds to a
+        // problem splitting one in reach (18) and one past (37). Unscreened, the chunks split
+        // problems; without the push, a GPU steps each configuration in one lane, whatever steps
+        // beside it, so that the batches compare to the bit.
+        let wide = IkOptions {
+            seeds: 3500,
+            iterations: 10,
+            screening: 0,
+            collision_step: 0.0,
+            ..o
+        };
+        let wide_mixed = batchplan::solve_ik(&d, &worlds, &beside[..40], &wide).unwrap();
+        let wide_near = batchplan::solve_ik(&d, &worlds, &problems[..20], &wide).unwrap();
+        let unmoved_wide = IkOptions {
+            iterations: 0,
+            ..wide
+        };
+        let wide_past = batchplan::solve_ik(&d, &worlds, &far[..20], &unmoved_wide).unwrap();
+        for i in 0..20 {
+            alike(&wide_near, i, &wide_mixed, 2 * i);
+            alike(&wide_past, i, &wide_mixed, 2 * i + 1);
+        }
+        // Without the push, which `failures` solves again without, a target out of reach is
+        // solved there all the same; both large and small unpushed mixed batches match solving
+        // their reachable and frozen problems apart.
+        let unpushed = IkOptions {
+            collision_step: 0.0,
+            ..o
+        };
+        let solved = batchplan::solve_ik(&d, &worlds, &beside, &unpushed).unwrap();
+        let unpushed_near = batchplan::solve_ik(&d, &worlds, &problems, &unpushed).unwrap();
+        let unpushed_small = batchplan::solve_ik(&d, &worlds, &beside[..4], &unpushed).unwrap();
+        for i in 0..problems.len() {
+            alike(&unpushed_near, i, &solved, 2 * i);
+            if i < 2 {
+                alike(&unpushed_near, i, &unpushed_small, 2 * i);
+                alike(&past, i, &unpushed_small, 2 * i + 1);
+            }
+        }
+        // A small unscreened mixed batch (no `ik_select` pass, small shared-lane companion pass)
+        // also matches both its stepping and frozen problems.
+        let odd = IkOptions {
+            seeds: 7,
+            screening: 0,
+            ..o
+        };
+        let odd_mixed = batchplan::solve_ik(&d, &worlds, &beside[..4], &odd).unwrap();
+        let odd_near = batchplan::solve_ik(&d, &worlds, &problems[..2], &odd).unwrap();
+        let unmoved_odd = IkOptions {
+            iterations: 0,
+            ..odd
+        };
+        let odd_past = batchplan::solve_ik(&d, &worlds, &far[..2], &unmoved_odd).unwrap();
+        for i in 0..2 {
+            alike(&odd_near, i, &odd_mixed, 2 * i);
+            alike(&odd_past, i, &odd_mixed, 2 * i + 1);
+        }
+        let why = batchplan::ik::failures(&d, &worlds, &solved, &unpushed).unwrap();
+        for k in (1..beside.len()).step_by(2) {
+            let target = beside[k].targets[0].expect("a target");
+            let items = k * o.seeds..(k + 1) * o.seeds;
+            assert_eq!(
+                mixed.solution(items.start),
+                robot.default_q(),
+                "seed 0 unmoved"
+            );
+            let off = |item: usize| {
+                let at = robot.ee_pose(mixed.solution(item), 0);
+                at.position.distance(target.position)
+            };
+            for item in items.clone() {
+                let measured = (off(item) - mixed.position_error[item]).abs() < 1e-5;
+                assert!(measured && !mixed.success[item], "{}: {item}", d.name());
+            }
+            // The reasons solve it without the bound: the hand comes nearer than any seed starts.
+            let (unmoved, drawn) = (&solved.q[items.start * n..items.end * n], &mixed.q);
+            assert_eq!(
+                unmoved,
+                &drawn[items.start * n..items.end * n],
+                "{}: seeds that take no steps feel no push",
+                d.name()
+            );
+            let Some(batchplan::IkFailure::Unreachable { hands }) = &why[k] else {
+                panic!("{}: problem {k}: {:?}", d.name(), why[k]);
+            };
+            // Nearest as `failures` ranks them: position error plus weighted rotation error.
+            let error = |p: f32, r: f32| p + o.rotation_weight * r;
+            let starts = items.map(|i| error(mixed.position_error[i], mixed.rotation_error[i]));
+            let nearest = starts.fold(f32::INFINITY, f32::min);
+            let residual = error(hands[0].position_error, hands[0].rotation_error);
+            assert!(
+                !hands[0].converged && residual < nearest - 1e-4,
+                "{}: {hands:?}, the nearest seed {nearest} off",
+                d.name()
+            );
+        }
+        let ik = batchplan::solve_ik(&d, &worlds, &tools, &unpushed).unwrap();
+        assert!(
+            ik.best(0).is_some(),
+            "{}: the hand reaches its pose",
+            d.name()
+        );
+        let why = batchplan::ik::failures(&d, &worlds, &ik, &unpushed).unwrap();
+        let Some(batchplan::IkFailure::Unreachable { hands }) = &why[1] else {
+            panic!(
+                "{}: the hand's pose is out of reach: {:?}",
+                d.name(),
+                why[1]
+            );
+        };
+        // The tool frame where each seed starts, as the reasons measure it: none is where they
+        // leave the tool.
+        let tool_at = |item: usize| robot.ee_pose(ik.solution(item), 0).mul_pose(tool(-1.0));
+        let mut starts =
+            (o.seeds..2 * o.seeds).map(|i| tool_at(i).position.distance(near.position));
+        assert!(
+            !starts.any(|off| (off - hands[0].position_error).abs() < 1e-5),
+            "{}: {hands:?}",
+            d.name()
+        );
+    }
+    // With tools: problems in reach, each with a tool on the hand, beside problems past reach,
+    // every other one a tool's pose past it, come back to the bit as beside problems in reach in
+    // their place, at a GPU's shared lanes (eight problems) and at its single lane (eighty); those
+    // past reach as with no iterations, a tool's position error read at the tool. A tool's pose
+    // past the hand's bound, where the hand's own pose is in reach, is not past reach.
+    let grip = Pose::new(Vec3::new(0.0, 0.1, 0.3), Quat::from_rotation_x(0.4));
+    let gripping = |hand: Pose| IkProblem {
+        tool_offsets: vec![Some(grip)],
+        ..IkProblem::new(0, hand.mul_pose(grip))
+    };
+    let hand_at = |p: &IkProblem| p.targets[0].expect("a target");
+    let past_with_tools: Vec<IkProblem> = (far.iter().enumerate())
+        .map(|(i, p)| {
+            if i == 0 {
+                tools[0].clone()
+            } else if i % 2 == 1 {
+                let hand = hand_at(p);
+                assert!(
+                    bound.excludes_at(hand, grip.position, &o),
+                    "the tool's pose is past reach"
+                );
+                gripping(hand)
+            } else {
+                p.clone()
+            }
+        })
+        .collect();
+    let gripped: Vec<IkProblem> = problems.iter().map(|p| gripping(hand_at(p))).collect();
+    let with_tools: Vec<IkProblem> = (gripped.iter().zip(&past_with_tools))
+        .flat_map(|(near, far)| [near.clone(), far.clone()])
+        .collect();
+    let none_frozen: Vec<IkProblem> = (gripped.iter().enumerate())
+        .flat_map(|(i, near)| {
+            let beside = if i == 0 { &tools[0] } else { near };
+            [near.clone(), beside.clone()]
+        })
+        .collect();
+    for d in common::devices(&robot) {
+        let worlds = d.upload(&scene).unwrap();
+        for count in [8, with_tools.len()] {
+            let mixed = batchplan::solve_ik(&d, &worlds, &with_tools[..count], &o).unwrap();
+            let reference = batchplan::solve_ik(&d, &worlds, &none_frozen[..count], &o).unwrap();
+            let past = &past_with_tools[1..count / 2];
+            let only_past = batchplan::solve_ik(&d, &worlds, past, &o).unwrap();
+            let drawn = batchplan::solve_ik(&d, &worlds, &with_tools[..count], &unmoved).unwrap();
+            let name = format!("{}, {count} problems", d.name());
+            for p in (0..count).step_by(2).chain([1]) {
+                assert!(same_bits(&reference, p, &mixed, p), "{name}: problem {p}");
+            }
+            let moved = |p: usize| {
+                let items = p * o.seeds * n..(p + 1) * o.seeds * n;
+                mixed.q[items.clone()] != drawn.q[items]
+            };
+            assert!(moved(1), "{name}: the hand's pose is in reach");
+            for (j, problem) in past.iter().enumerate() {
+                let p = 2 * j + 3;
+                assert!(same_bits(&only_past, j, &mixed, p), "{name}: problem {p}");
+                assert!(!moved(p), "{name}: problem {p} takes no steps");
+                let target = problem.targets[0].expect("a target");
+                let tool = problem.tool_offsets.first().copied().flatten();
+                for item in p * o.seeds..(p + 1) * o.seeds {
+                    let at = robot.ee_pose(mixed.solution(item), 0);
+                    let at = at.mul_pose(tool.unwrap_or(Pose::IDENTITY));
+                    let off = at.position.distance(target.position);
+                    assert!(
+                        (off - mixed.position_error[item]).abs() < 1e-5,
+                        "{name}: problem {p}, seed {item} measured {}, {off} off",
+                        mixed.position_error[item]
+                    );
+                }
+            }
+        }
+    }
+    // So too for a robot whose frames are stored (two Pandas, past 64 link pairs), whose
+    // self-clearances a GPU rounds by its lane count: a problem past reach beside 65 in reach
+    // (8,320 seeds, one lane) comes back as among 65 of its own kind (4,160, one lane), and beside
+    // 2 (256 seeds, shared lanes) as among 2 (128, shared lanes).
+    let two = common::two_pandas().unwrap();
+    let bound = two
+        .hand_reach(0)
+        .expect("the left Panda's arm is a revolute chain");
+    let mut rng = Rng::new(11);
+    let pairs = (0..65).flat_map(|_| {
+        let joints = two.lower().iter().zip(two.upper());
+        let q: Vec<f32> = joints.map(|(&lo, &hi)| rng.range(lo, hi)).collect();
+        let near = two.ee_pose(&q, 0);
+        let far = Pose::new(near.position + Vec3::X * 2.0, near.rotation);
+        assert!(bound.excludes(far, &o), "2 m past where the hand reaches");
+        [near, far].map(|t| IkProblem {
+            targets: vec![Some(t), None],
+            ..IkProblem::new(0, t)
+        })
+    });
+    let beside: Vec<IkProblem> = pairs.collect();
+    let far: Vec<IkProblem> = beside.iter().skip(1).step_by(2).cloned().collect();
+    for d in common::devices(&two) {
+        let worlds = d.upload(&scene).unwrap();
+        let only_past = batchplan::solve_ik(&d, &worlds, &far, &o).unwrap();
+        let two_past = batchplan::solve_ik(&d, &worlds, &far[..2], &o).unwrap();
+        let few = batchplan::solve_ik(&d, &worlds, &beside[..4], &o).unwrap();
+        let many = batchplan::solve_ik(&d, &worlds, &beside, &o).unwrap();
+        for j in 0..far.len() {
+            if j < 2 {
+                assert!(same_bits(&two_past, j, &few, 2 * j + 1), "{}", d.name());
+            }
+            assert!(same_bits(&only_past, j, &many, 2 * j + 1), "{}", d.name());
+        }
+    }
+    // Problems in reach measure the seeds chosen to go on at the lanes the call's every problem
+    // gives, as with none past reach: at 16 seeds a problem, of which 4 go on, 1,024 problems in
+    // reach choose 4,096 seeds, few enough to share lanes, and with one more problem 4,100, which
+    // take one lane each.
+    let sixteen = IkOptions { seeds: 16, ..o };
+    let near: Vec<IkProblem> = (0..1024)
+        .map(|_| {
+            let joints = two.lower().iter().zip(two.upper());
+            let q: Vec<f32> = joints.map(|(&lo, &hi)| rng.range(lo, hi)).collect();
+            let target = two.ee_pose(&q, 0);
+            IkProblem {
+                targets: vec![Some(target), None],
+                ..IkProblem::new(0, target)
+            }
+        })
+        .collect();
+    let one_past: Vec<IkProblem> = near.iter().chain(&far[..1]).cloned().collect();
+    let none_past: Vec<IkProblem> = near.iter().chain(&near[..1]).cloned().collect();
+    for d in common::devices(&two) {
+        let worlds = d.upload(&scene).unwrap();
+        let mixed = batchplan::solve_ik(&d, &worlds, &one_past, &sixteen).unwrap();
+        let in_reach = batchplan::solve_ik(&d, &worlds, &none_past, &sixteen).unwrap();
+        for p in 0..near.len() {
+            assert!(
+                same_bits(&in_reach, p, &mixed, p),
+                "{}: problem {p}",
+                d.name()
+            );
+        }
+    }
+}
+
+/// Whether problem `at` of `a` and problem `bt` of `b` come back alike to the bit: joints, both
+/// errors, both clearances and success.
+fn same_bits(a: &IkResult, at: usize, b: &IkResult, bt: usize) -> bool {
+    let (ai, bi) = (
+        at * a.seeds..(at + 1) * a.seeds,
+        bt * b.seeds..(bt + 1) * b.seeds,
+    );
+    let n = a.dof;
+    let bits = |x: &[f32], y: &[f32]| {
+        x.iter()
+            .map(|v| v.to_bits())
+            .eq(y.iter().map(|v| v.to_bits()))
+    };
+    let fields = [
+        (&a.position_error, &b.position_error),
+        (&a.rotation_error, &b.rotation_error),
+        (&a.world_clearance, &b.world_clearance),
+        (&a.self_clearance, &b.self_clearance),
+    ];
+    bits(
+        &a.q[ai.start * n..ai.end * n],
+        &b.q[bi.start * n..bi.end * n],
+    ) && fields
+        .iter()
+        .all(|(x, y)| bits(&x[ai.clone()], &y[bi.clone()]))
+        && a.success[ai] == b.success[bi]
 }
 
 /// A problem's plan is the same wherever it is in its batch, optimization seeds included: each

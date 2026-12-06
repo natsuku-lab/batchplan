@@ -3050,23 +3050,66 @@ fn a_link_too_thin_for_a_sphere_inside_it_is_refused_by_name() {
     }
 }
 
+/// A hand's reach bound is a certificate: `solve_ik` leaves the targets it rules out untried, so it
+/// rules out no target IK accepts a configuration for. On every kind of chain the tests load (an
+/// arm, arms of parts, a second hand on an arm's fourth link, arms on a torso that turns, a frame
+/// the options add, MJCF's quaternions, five joints, a continuous joint), targets just inside both
+/// of IK's tolerances of a hand's pose at random configurations, moved away from the robot or
+/// any way and turned about any axis, are kept, and the pose 10 m away is ruled out. On a planar
+/// arm at full stretch, where the bound is exact, the tolerances count to the millimeter.
 #[test]
 fn an_outer_reach_bound_keeps_fk_poses_and_accounts_for_ik_tolerance() {
     let options = batchplan::IkOptions::default();
     let mut rng = Rng::new(407);
+    let link4 = RobotOptions {
+        ee_links: vec!["ee_link".into(), "panda_link4".into()],
+        ..common::panda_options()
+    };
+    let turned = Pose::new(
+        Vec3::new(0.01, 0.0, 0.05),
+        Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+    );
+    let mjcf = |path: &str, hand: &str| {
+        let options = RobotOptions {
+            ee_links: vec![hand.into()],
+            collision_model: Some(CollisionModel::default()),
+            ..Default::default()
+        };
+        Robot::load(common::asset(path), &options).unwrap()
+    };
     for robot in [
         common::panda().unwrap(),
         load(UR5E),
         common::two_pandas().unwrap(),
+        Robot::load(common::asset("franka/franka_panda.urdf"), &link4).unwrap(),
+        common::pandas_on_a_torso(),
+        panda_with(vec![Frame::new("turned", "ee_link", turned)], "turned").unwrap(),
+        mjcf("menagerie/franka_emika_panda/panda.xml", "hand"),
+        mjcf("menagerie/universal_robots_ur5e/ur5e.xml", "wrist_3_link"),
+        load(SO101),
+        Robot::from_urdf(common::TURNTABLE, &RobotOptions::default()).unwrap(),
     ] {
         for hand in 0..robot.hands() {
             let bound = robot.hand_reach(hand).expect("revolute chain");
-            for _ in 0..128 {
+            let unit = |rng: &mut Rng| Vec3::new(rng.normal(), rng.normal(), rng.normal());
+            let mut kept = vec![];
+            for _ in 0..256 {
                 let pose = robot.ee_pose(&random_q(&robot, &mut rng), hand);
-                assert!(!bound.excludes(pose, &options));
+                let axis = unit(&mut rng).normalize();
+                let turn = Quat::from_axis_angle(axis, 0.999 * options.rotation_tolerance);
+                let any_way = unit(&mut rng).normalize();
+                for way in [pose.position.normalize_or(Vec3::X), any_way] {
+                    let moved = pose.position + way * 0.999 * options.position_tolerance;
+                    kept.push(Pose::new(moved, turn * pose.rotation));
+                }
+                kept.push(pose);
                 let far = Pose::new(pose.position + Vec3::X * 10.0, pose.rotation);
                 assert!(bound.excludes(far, &options));
             }
+            let lost = kept
+                .iter()
+                .find(|&&target| bound.excludes(target, &options));
+            assert!(lost.is_none(), "hand {hand} loses {lost:?}");
         }
     }
 
@@ -3120,6 +3163,50 @@ fn an_outer_reach_bound_keeps_fk_poses_and_accounts_for_ik_tolerance() {
             ..tight
         }
     ));
+    // With a tool IK meets the tolerances there, so a hand turned about the tool within the
+    // rotation tolerance swings the wrist by the turn times its distance from the tool: a tool 2 m
+    // to the side of the stretched arm's hand, turned all but the tolerance about z, puts the
+    // hand's frame 2 cm past what the hand's own bound allows, and the straight arm reaches it.
+    // Moved 5 cm farther out, nothing does.
+    let turning = batchplan::IkOptions {
+        position_tolerance: 1e-6,
+        ..Default::default()
+    };
+    let side = Vec3::Y * 2.0;
+    let offset = Pose::new(side, Quat::IDENTITY);
+    let tool = Pose::new(
+        straight.mul_pose(offset).position,
+        Quat::from_rotation_z(0.999 * turning.rotation_tolerance),
+    );
+    let hand = tool.mul_pose(offset.inverse());
+    assert!(bound.excludes(hand, &turning), "past the hand's own bound");
+    assert!(!bound.excludes_at(hand, side, &turning));
+    let farther = Pose::new(hand.position + Vec3::X * 0.05, hand.rotation);
+    assert!(bound.excludes_at(farther, side, &turning));
+    // `solve_ik` screens a problem with a tool so: the turned tool's seeds take steps, and those
+    // of the pose farther out do not.
+    let problems = [tool, farther.mul_pose(offset)].map(|target| IkProblem {
+        tool_offsets: vec![Some(offset)],
+        ..IkProblem::new(0, target)
+    });
+    let unmoved = IkOptions {
+        iterations: 0,
+        ..turning
+    };
+    for d in common::devices(&robot) {
+        let worlds = d.upload(&[World::default()]).unwrap();
+        let ik = batchplan::solve_ik(&d, &worlds, &problems, &turning).unwrap();
+        let drawn = batchplan::solve_ik(&d, &worlds, &problems, &unmoved).unwrap();
+        let seeds =
+            |p: usize| p * turning.seeds * robot.dof()..(p + 1) * turning.seeds * robot.dof();
+        assert_ne!(ik.q[seeds(0)], drawn.q[seeds(0)], "{}: in reach", d.name());
+        assert_eq!(
+            ik.q[seeds(1)],
+            drawn.q[seeds(1)],
+            "{}: past reach",
+            d.name()
+        );
+    }
     let locked = RobotOptions {
         lock_joints: HashMap::from([("a".into(), 0.0)]),
         ..options.clone()
@@ -3156,6 +3243,70 @@ fn an_outer_reach_bound_keeps_fk_poses_and_accounts_for_ik_tolerance() {
             .hand_reach(0)
             .is_none()
     );
+
+    // IK measures its position error in f32, which can round a long error short by a few f32
+    // epsilons of it, as at a tolerance of 2^20 m (orientation alone, in effect). The hand turns
+    // in place about z, so every seed's error is where the device measures this target, and each
+    // target is turned a radian from where the seeds start (the first at the default): the bound
+    // keeps every target IK takes and rules out only targets it does not, on every device.
+    let spun = r#"<robot name="spun">
+      <link name="base"/><link name="one"/><link name="tcp"/>
+      <joint name="a" type="revolute"><parent link="base"/><child link="one"/><axis xyz="0 0 1"/>
+        <limit lower="-3" upper="3" effort="1" velocity="1"/></joint>
+      <joint name="b" type="revolute"><parent link="one"/><child link="tcp"/><origin xyz="0 0 1"/>
+        <axis xyz="0 0 1"/><limit lower="-3" upper="3" effort="1" velocity="1"/></joint>
+    </robot>"#;
+    let path = dir.join("spun.urdf");
+    std::fs::write(&path, spun).unwrap();
+    let robot = Robot::load(&path, &options).unwrap();
+    let wide = IkOptions {
+        position_tolerance: 1_048_576.0,
+        rotation_tolerance: 1e-3,
+        ..Default::default()
+    };
+    let hand = Vec3::Z;
+    // Its error comes to 1,048,575.94 in f32, but 1,048,576.015 exactly.
+    let short = Vec3::new(741_456.2, 735_000.7, 97_614.375);
+    let exact = (short.as_dvec3() - hand.as_dvec3()).length();
+    assert!(exact > f64::from(wide.position_tolerance) + 0.01);
+    assert!((short - hand).length() < wide.position_tolerance);
+    let mut targets = vec![short];
+    for _ in 0..128 {
+        let way = Vec3::new(rng.normal(), rng.normal(), rng.normal()).normalize();
+        let past = rng.range(-12.0, 12.0) * f32::EPSILON;
+        targets.push(hand + way * wide.position_tolerance * (1.0 + past));
+    }
+    let problems: Vec<IkProblem> = (targets.iter())
+        .map(|&at| IkProblem::new(0, Pose::new(at, Quat::from_rotation_z(1.0))))
+        .collect();
+    let bound = robot.hand_reach(0).expect("two revolute joints");
+    let ruled_out = |p: &IkProblem| bound.excludes(p.targets[0].expect("a target"), &wide);
+    assert!(problems.iter().any(ruled_out), "the bound screens some");
+    for d in common::devices(&robot) {
+        let worlds = d.upload(&[World::default()]).unwrap();
+        let ik = batchplan::solve_ik(&d, &worlds, &problems, &wide).unwrap();
+        for (p, target) in targets.iter().enumerate() {
+            let measured = ik.position_error[p * wide.seeds];
+            assert_eq!(
+                ik.best(p).is_some(),
+                measured < wide.position_tolerance,
+                "{}: {target} measured {measured} off",
+                d.name()
+            );
+        }
+    }
+    // A GPU measures the rotation error by `atan2`, which drivers approximate (RADV: to 1e-4
+    // rad), so it may take the hand's pose tilted that much past the tolerance. A tilt moves the
+    // first joint's axis, 1 m down the hand's, sideways by the angle in metres: the bound keeps a
+    // tilt just under 1e-4 rad past a tight tolerance, and rules out one of 1e-3.
+    let tight = IkOptions {
+        position_tolerance: 1e-6,
+        rotation_tolerance: 1e-6,
+        ..Default::default()
+    };
+    let tilted = |angle: f32| Pose::new(hand, Quat::from_rotation_x(angle));
+    assert!(!bound.excludes(tilted(1e-6 + 0.99e-4), &tight));
+    assert!(bound.excludes(tilted(1e-3), &tight));
 }
 
 /// The Panda with `frames` added and `ee_link` its hand's frame unless `hand` names another.

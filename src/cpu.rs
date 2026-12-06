@@ -8,6 +8,8 @@
 
 use std::any::Any;
 #[cfg(feature = "plan")]
+use std::borrow::Cow;
+#[cfg(feature = "plan")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(feature = "plan")]
@@ -28,7 +30,7 @@ use crate::device::{Backend, CollisionWeights, Contact, Evaluation, Worlds};
 use crate::edges::{self, EdgeScratch, Search};
 use crate::error::{Error, Result};
 #[cfg(feature = "plan")]
-use crate::ik::{IkOptions, IkTarget};
+use crate::ik::{IkBatch, IkOptions, IkTarget};
 #[cfg(feature = "plan")]
 use crate::lanes::{LANES, LaneScratch, Lanes};
 use crate::robot::{CLUSTER_SIZE, Fk, JointKind, Robot};
@@ -2860,33 +2862,37 @@ pub(crate) fn run_searches(
 
 impl CpuBackend {
     #[cfg(feature = "plan")]
-    /// `iterations` IK steps at most on each item of a call (its worlds, the items' worlds, the
-    /// problems' targets and the joints held), every item to the end: each item's largest
-    /// position and rotation errors over its targeted hands, the position error at the tool where
-    /// a target gives a tool offset.
+    /// `iterations` IK steps at most on each stepping item of `batch` (frozen problems take no
+    /// steps), every item to the end: each item's largest position and rotation errors over its
+    /// targeted hands, the position error at the tool where a target gives a tool offset.
     fn ik_steps(
         &self,
-        (worlds, item_world, targets, held): (&Worlds, &[u32], &[Option<IkTarget>], &[bool]),
+        worlds: &Worlds,
+        batch: IkBatch<'_>,
         q: &mut [f32],
         iterations: u32,
         o: &IkOptions,
     ) -> Result<Vec<[f32; 2]>> {
         let (n, hands) = (self.robot.dof(), self.robot.hands());
         // Items to a problem, whose targets they share.
-        let seeds = (item_world.len() * hands)
-            .checked_div(targets.len())
+        let seeds = (batch.item_world.len() * hands)
+            .checked_div(batch.targets.len())
             .unwrap_or(1);
         let prepared: &CpuWorlds = worlds.prepared();
         let hand_joints: Vec<Vec<usize>> = (0..hands).map(|h| self.robot.hand_joints(h)).collect();
         let errors: Vec<[f32; 2]> = self.pool.install(|| {
             q.par_chunks_mut(n)
                 .enumerate()
-                .zip(item_world.par_iter())
+                .zip(batch.item_world.par_iter())
                 .map_init(
                     || (Scratch::new(&self.robot), vec![None; hands]),
                     |(scratch, goals), ((item, qi), &s)| {
-                        let item_targets = &targets[item / seeds * hands..][..hands];
+                        let problem = item / seeds;
+                        let item_targets = &batch.targets[problem * hands..][..hands];
                         let world = &prepared[s as usize];
+                        // A frozen problem's seeds take no steps.
+                        let frozen = batch.frozen.get(problem).copied().unwrap_or(false);
+                        let steps = if frozen { 0 } else { iterations };
                         scratch.moving.fill(false);
                         for (h, (goal, target)) in goals.iter_mut().zip(item_targets).enumerate() {
                             *goal = target.map(|t| {
@@ -2899,13 +2905,14 @@ impl CpuBackend {
                                 }
                             }
                         }
-                        let item_held = held.get(item * n..(item + 1) * n).unwrap_or_default();
+                        let item_held =
+                            batch.held.get(item * n..(item + 1) * n).unwrap_or_default();
                         scratch.holding = item_held.contains(&true);
                         for (m, &h) in scratch.moving.iter_mut().zip(item_held) {
                             *m &= !h;
                         }
                         // A seed at rest stays there, so its remaining steps are skipped.
-                        for _ in 0..iterations {
+                        for _ in 0..steps {
                             if !ik_step(&self.robot, world, goals, qi, o, scratch) {
                                 break;
                             }
@@ -3057,34 +3064,41 @@ impl Backend for CpuBackend {
     fn ik(
         &self,
         worlds: &Worlds,
-        item_world: &[u32],
-        targets: &[Option<IkTarget>],
-        held: &[bool],
+        batch: IkBatch<'_>,
         q: &mut [f32],
         o: &IkOptions,
     ) -> Result<Vec<[f32; 4]>> {
-        let call = (worlds, item_world, targets, held);
         let rows = |errors: Vec<[f32; 2]>, clear: &[[f32; 2]]| -> Vec<[f32; 4]> {
             let items = errors.iter().zip(clear);
             items.map(|(e, c)| [e[0], e[1], c[0], c[1]]).collect()
         };
-        if !o.screens() {
-            let errors = self.ik_steps(call, q, o.iterations, o)?;
-            return Ok(rows(errors, &self.clearance(worlds, item_world, q)?));
+        let all_frozen = !batch.frozen.is_empty() && batch.frozen.iter().all(|&f| f);
+        if !o.screens() || all_frozen {
+            let errors = self.ik_steps(worlds, batch, q, o.iterations, o)?;
+            return Ok(rows(errors, &self.clearance(worlds, batch.item_world, q)?));
         }
         let n = self.robot.dof();
         // The choice counts collisions where the steps push away from them. Elsewhere whether a
         // seed collides after the screening says little about where it ends, so the seeds stand
         // by their errors alone, and the clearances are found once, at the end.
-        let errors = self.ik_steps(call, q, o.screening, o)?;
+        let errors = self.ik_steps(worlds, batch, q, o.screening, o)?;
         let mut solved = if o.pushes() {
-            rows(errors, &self.clearance(worlds, item_world, q)?)
+            rows(errors, &self.clearance(worlds, batch.item_world, q)?)
         } else {
-            rows(errors, &vec![[0.0; 2]; item_world.len()])
+            rows(errors, &vec![[0.0; 2]; batch.item_world.len()])
         };
-        // Each problem's `kept` seeds that stand first take the remaining steps as a batch of
-        // their own; one that ties another goes after it.
-        let choose = |(p, chosen): (usize, &mut [usize])| {
+        let problems = batch.item_world.len() / o.seeds;
+        let has_frozen = batch.frozen.contains(&true);
+        let active: Vec<usize> = if has_frozen {
+            (0..problems).filter(|&p| !batch.frozen[p]).collect()
+        } else {
+            Vec::new()
+        };
+        let count = if has_frozen { active.len() } else { problems };
+        // Each stepping problem's `kept` seeds that stand first take the remaining steps as a
+        // batch of their own; one that ties another goes after it.
+        let choose = |(idx, chosen): (usize, &mut [usize])| {
+            let p = if has_frozen { active[idx] } else { idx };
             let mut best: Vec<((u8, f32), usize)> = Vec::with_capacity(o.kept);
             let first = p * o.seeds;
             let seeds = solved[first..first + o.seeds].iter().enumerate();
@@ -3105,8 +3119,8 @@ impl Backend for CpuBackend {
                 *slot = item;
             }
         };
-        let mut chosen = vec![0; item_world.len() / o.seeds * o.kept];
-        if item_world.len() < SMALL_BATCH {
+        let mut chosen = vec![0; count * o.kept];
+        if count * o.seeds < SMALL_BATCH {
             for problem in chosen.chunks_mut(o.kept).enumerate() {
                 choose(problem);
             }
@@ -3115,25 +3129,37 @@ impl Backend for CpuBackend {
                 .install(|| chosen.par_chunks_mut(o.kept).enumerate().for_each(choose));
         }
         let mut refined: Vec<f32> = Vec::with_capacity(chosen.len() * n);
-        let mut refined_held = Vec::with_capacity(if held.is_empty() {
+        let mut refined_held = Vec::with_capacity(if batch.held.is_empty() {
             0
         } else {
             refined.capacity()
         });
         for &item in &chosen {
             refined.extend_from_slice(&q[item * n..(item + 1) * n]);
-            if !held.is_empty() {
-                refined_held.extend_from_slice(&held[item * n..(item + 1) * n]);
+            if !batch.held.is_empty() {
+                refined_held.extend_from_slice(&batch.held[item * n..(item + 1) * n]);
             }
         }
-        let refined_world: Vec<u32> = chosen.iter().map(|&item| item_world[item]).collect();
-        let call = (
-            worlds,
-            refined_world.as_slice(),
-            targets,
-            refined_held.as_slice(),
-        );
-        let errors = self.ik_steps(call, &mut refined, o.iterations - o.screening, o)?;
+        let refined_world: Vec<u32> = chosen.iter().map(|&item| batch.item_world[item]).collect();
+        let refined_targets: Cow<'_, [Option<IkTarget>]> = if has_frozen {
+            let hands = self.robot.hands();
+            Cow::Owned(
+                active
+                    .iter()
+                    .flat_map(|&p| &batch.targets[p * hands..(p + 1) * hands])
+                    .copied()
+                    .collect(),
+            )
+        } else {
+            Cow::Borrowed(batch.targets)
+        };
+        let refine = IkBatch {
+            item_world: &refined_world,
+            targets: &refined_targets,
+            held: &refined_held,
+            frozen: &[],
+        };
+        let errors = self.ik_steps(worlds, refine, &mut refined, o.iterations - o.screening, o)?;
         let again = if o.pushes() {
             rows(errors, &self.clearance(worlds, &refined_world, &refined)?)
         } else {
@@ -3144,7 +3170,7 @@ impl Backend for CpuBackend {
             solved[item] = row;
         }
         if !o.pushes() {
-            let clear = self.clearance(worlds, item_world, q)?;
+            let clear = self.clearance(worlds, batch.item_world, q)?;
             for (row, c) in solved.iter_mut().zip(clear) {
                 row[2..].copy_from_slice(&c);
             }
