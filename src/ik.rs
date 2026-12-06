@@ -500,10 +500,10 @@ fn failures_drawn(
         } else {
             Seeds::Uniform
         };
-        let unscreened = seeded(
-            device, worlds, &again, &unpushed, spread, /* screened */ false,
+        let unbounded = seeded(
+            device, worlds, &again, &unpushed, spread, /* bounded */ false,
         );
-        Some(unscreened?)
+        Some(unbounded?)
     };
     // Per failed problem, the reaching configuration whose contacts it reports, if any; else the
     // solve that found it out of reach, and its place there.
@@ -646,7 +646,7 @@ pub fn solve_ik(
         problems,
         o,
         Seeds::Uniform,
-        /* screened */ true,
+        /* bounded */ true,
     )
 }
 
@@ -1013,11 +1013,11 @@ pub(crate) fn solve_ik_near(
         problems,
         o,
         Seeds::AroundTheSeed,
-        /* screened */ true,
+        /* bounded */ true,
     )
 }
 
-/// [`solve_ik`], its seeds drawn as `seeds` says; with `screened`, problems beyond a hand's reach
+/// [`solve_ik`], its seeds drawn as `seeds` says; with `bounded`, problems beyond a hand's reach
 /// take no steps ([`solved`]).
 fn seeded(
     device: &Device,
@@ -1025,14 +1025,14 @@ fn seeded(
     problems: &[IkProblem],
     o: &IkOptions,
     seeds: Seeds,
-    screened: bool,
+    bounded: bool,
 ) -> Result<IkResult> {
     check(device.robot(), worlds, problems, o)?;
     let placed = hands_placed(device.robot(), problems)?;
     let solving = placed.solving.as_ref();
     // Of the targets IK solves for: a tool offset folded in, a hold's other hand placed. Holding
     // an object leaves the hands' chains, and so their bounds, as they are.
-    let beyond = if screened && o.iterations > 0 {
+    let beyond = if bounded && o.iterations > 0 {
         let beyond = beyond_reach(device.robot(), solving, o);
         if beyond.contains(&true) {
             beyond

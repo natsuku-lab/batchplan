@@ -389,7 +389,11 @@ impl IkFailure {
     }
 }
 
-/// Collision-free IK from many seeds per problem, all in one batch.
+/// Collision-free IK from many seeds per problem, all in one batch. A problem with a target past
+/// a hand's reach bound (an outer bound on the poses the hand can reach, allowing IK's
+/// tolerances) takes no steps: its seeds come back where they start, as with `iterations=0`, their
+/// errors and clearances measured there, and none succeeds; `ik_failures` solves it without the
+/// bound to say how near each hand comes. The other problems solve as they would without it.
 #[pyfunction]
 #[pyo3(signature = (device, worlds, problems, options = None))]
 pub(crate) fn solve_ik(
@@ -410,7 +414,9 @@ pub(crate) fn solve_ik(
 /// Why each problem of `result`, solved with `options`, has no solution: `None` where it has
 /// one. Problems no seed reached are solved once more without the push away from obstacles: a
 /// pose reached then collides, one still not reached is out of reach. That solve costs what theirs
-/// did, so it runs only when asked for, here.
+/// did, so it runs only when asked for, here. A problem past a hand's reach bound, whose seeds
+/// took no steps in `solve_ik`, is out of reach, and is solved there without the bound (and
+/// without the push, as the others), whatever `collision_step`, for how near each hand comes.
 #[pyfunction]
 #[pyo3(name = "ik_failures", signature = (device, worlds, result, options = None))]
 pub(crate) fn failures<'py>(

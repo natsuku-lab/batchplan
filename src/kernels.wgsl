@@ -20,7 +20,8 @@
 @group(0) @binding(7) var<storage, read> item_world: array<u32>;
 // IK targets: 4 vec4 per problem and hand (position with w = 1 when the hand has a target, rotation
 // columns with the tool offset's position in their w lanes, 0 without one); a problem's
-// P.per_target items share them.
+// P.per_target items share them. On a mixed chunk, a value per problem follows at
+// P.frozen_offset, four to a vec4 (`problem_meta`).
 @group(0) @binding(8) var<storage, read> targets: array<vec4<f32>>;
 // Touch sets (see Obstacle.r0.w), then distance grids, two half floats per word (Obstacle.grid).
 @group(0) @binding(9) var<storage, read> world_data: array<u32>;
@@ -753,8 +754,9 @@ fn evaluate_main(
     }
 }
 
-// The item a call's configuration `config` is: itself, or, of an IK problem's seeds, the one
-// chosen to go on (P.chosen: where ik_select wrote them, past the items' results in outbuf).
+// The item a call's configuration `config` is: itself, or the one P.chosen indexes in outbuf, past
+// the items' results: of an IK problem's seeds, one ik_select chose to go on, or on a mixed chunk
+// an item of the index table, stepping items first, then the frozen ones.
 fn item_of(config: u32) -> u32 {
     var item = config;
     if (P.chosen > 0u) {

@@ -4327,8 +4327,7 @@ impl GpuBackend {
         let mut open = (0usize, 0u32);
         // `steps` IK steps of the call's `configurations` as `params` has them (`chosen`: where
         // their indices are, or 0). No steps still write the errors. When `after` is given, the
-        // companion zero-step pass for frozen items runs in the final compute pass, keeping the
-        // bound pipeline on small unstored-frame chunks to avoid a pipeline switch.
+        // zero-step pass for a mixed chunk's frozen items runs in the final compute pass.
         let mut stage = |enc: &mut wgpu::CommandEncoder,
                          params: &mut GpuParams,
                          lanes: u32,
@@ -4361,6 +4360,13 @@ impl GpuBackend {
                         dispatch(&mut pass, configurations);
                     }
                     if let Some(still_bg) = after {
+                        // A robot whose frames are stored rounds its self-clearances by lane
+                        // count, so its frozen items take one lane, as a call of frozen problems
+                        // alone measures them; other robots' measure alike at any lane count, and
+                        // in a small call stay on the steps' pipeline. On an M4 Pro the pass cost
+                        // 16 / 14 us (best / median) with a switch to one lane, on the Panda's
+                        // mixed call of 10, and 7 / 3 us on the Panda without spheres, which takes
+                        // one lane throughout.
                         let still_lanes = if small && !uses_frames { lanes } else { 1 };
                         if still_lanes != lanes || readout.is_some() {
                             pass.set_pipeline(&checks.collision(still_lanes).ik);
