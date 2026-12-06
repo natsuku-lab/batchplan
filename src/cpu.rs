@@ -2890,37 +2890,31 @@ impl CpuBackend {
                         let problem = item / seeds;
                         let item_targets = &batch.targets[problem * hands..][..hands];
                         let world = &prepared[s as usize];
-                        let steps = if batch.frozen.get(problem).copied().unwrap_or(false) {
-                            0
-                        } else {
-                            iterations
-                        };
-                        if steps > 0 {
-                            scratch.moving.fill(false);
-                        }
+                        // A frozen problem's seeds take no steps.
+                        let frozen = batch.frozen.get(problem).copied().unwrap_or(false);
+                        let steps = if frozen { 0 } else { iterations };
+                        scratch.moving.fill(false);
                         for (h, (goal, target)) in goals.iter_mut().zip(item_targets).enumerate() {
                             *goal = target.map(|t| {
                                 let p = t.pose;
                                 (p.position, Mat3::from_quat(p.rotation))
                             });
-                            if steps > 0 && goal.is_some() {
+                            if goal.is_some() {
                                 for &j in &hand_joints[h] {
                                     scratch.moving[j] = true;
                                 }
                             }
                         }
-                        if steps > 0 {
-                            let range = item * n..(item + 1) * n;
-                            let item_held = batch.held.get(range).unwrap_or_default();
-                            scratch.holding = item_held.contains(&true);
-                            for (m, &h) in scratch.moving.iter_mut().zip(item_held) {
-                                *m &= !h;
-                            }
-                            // A seed at rest stays there, so its remaining steps are skipped.
-                            for _ in 0..steps {
-                                if !ik_step(&self.robot, world, goals, qi, o, scratch) {
-                                    break;
-                                }
+                        let item_held =
+                            batch.held.get(item * n..(item + 1) * n).unwrap_or_default();
+                        scratch.holding = item_held.contains(&true);
+                        for (m, &h) in scratch.moving.iter_mut().zip(item_held) {
+                            *m &= !h;
+                        }
+                        // A seed at rest stays there, so its remaining steps are skipped.
+                        for _ in 0..steps {
+                            if !ik_step(&self.robot, world, goals, qi, o, scratch) {
+                                break;
                             }
                         }
                         self.robot.fk_into(qi, &mut scratch.fk);
