@@ -77,8 +77,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   read that from `ik::failures`, which solves it once without the bound and the push, as it
   solved such a problem before, so the reasons are what they were. A place over every spot
   of a table, or a plan to a pose too far away, no longer runs the pushed solve for the poses out
-  of reach. The other problems of a call solve as they would without them, the same to the bit on
-  the CPU; a GPU rounds IK by how many configurations it runs, which leaving those out can change.
+  of reach. The other problems of a call solve as before, to the bit on the CPU and on a GPU,
+  whose lanes still count every configuration of the call.
 - **Breaking:** a pose out of reach says which hand misses and by how far.
   `PlanFailure::GoalUnreachable` and `IkFailure::Unreachable` carry `hands`, a `HandResidual` for
   each hand the IK targeted, in hand order: at the seed nearest the poses, but a hand that misses
