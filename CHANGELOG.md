@@ -82,12 +82,14 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 - The CPU device checks a batch of up to 1,024 clearances on its threads, rather than on the
   calling thread, once the batch's work reaches that of 256 of the Panda's configurations. A
   configuration's work counts the robot's links, its spheres and the pairs of its spheres it
-  checks against each other. Before, every batch of up to 1,024 stayed on the calling thread,
+  checks against each other, or, for a pair of links one of which is split into clusters (below),
+  the pairs of their clusters. Before, every batch of up to 1,024 stayed on the calling thread,
   whatever the robot. Now the Panda's batches of 256 to 1,024 configurations go to the threads, and
-  a robot whose configurations cost more sends fewer: one with 1,050 spheres sends any batch of
-  more than eight, as the 64 seeds IK draws for one problem. Batches of more than 1,024 go to the
-  threads as before, except on a device of one thread, which checks every batch on the calling
-  thread: its one thread would do the same work after the handoff. Results are the same to the bit.
+  a robot whose configurations cost more sends fewer: two Pandas send batches of 57 or more, and
+  two UR5e arms fitted to 512 spheres each any batch of more than eight, as the 64 seeds IK draws
+  for one problem. Batches of more than 1,024 go to the threads as before, except on a device of
+  one thread, which checks every batch on the calling thread: its one thread would do the same
+  work after the handoff. Results are the same to the bit.
 - Self-collision groups links with more than 64 collision spheres into 32-sphere spatial bounding
   clusters on both CPU (scalar and SIMD lanes) and GPU, and evaluates stored-frame GPU
   self-collision in the tighter link's local frame (entering stored frames whenever a robot has

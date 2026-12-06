@@ -62,9 +62,8 @@ const SMALL_BATCH: usize = 1024;
 /// of two of the Panda's configurations for which the pool took at most 0.8 of the calling
 /// thread's time on both a Ryzen AI Max+ 395 and an M3 Max: 0.68 and 0.44, where 128 took 0.85
 /// and 0.65 (medians of five runs over the worlds). For each robot the first power of two of
-/// configurations past this work took less on the pool, and nine configurations of two arms with
-/// 1,050 spheres, their first batch past it, took 0.69 of the calling thread's time on both (0.93
-/// among the 24 boxes more). A batch of one run of eight has nothing to share.
+/// configurations past this work took less on the pool; where the work runs over is in
+/// `Lanes::clearance_work`. A batch of one run of eight has nothing to share.
 #[cfg(feature = "plan")]
 const SMALL_WORK: usize = 256 * 1478;
 

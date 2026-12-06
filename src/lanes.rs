@@ -378,17 +378,27 @@ impl Lanes {
                 }
             })
             .collect();
-        let cluster_ranges = robot
+        let cluster_ranges: Vec<(usize, usize)> = robot
             .cluster_ranges
             .iter()
             .map(|&[first, count]| (first as usize, count as usize))
             .collect();
-        let sphere_pairs: usize = robot
+        let pair_work: usize = robot
             .self_link_pairs
             .iter()
-            .map(|lp| lp.count as usize)
+            .map(|lp| {
+                let (a, b) = (
+                    cluster_ranges[lp.a as usize].1,
+                    cluster_ranges[lp.b as usize].1,
+                );
+                if a > 1 || b > 1 {
+                    a * b
+                } else {
+                    lp.count as usize
+                }
+            })
             .sum();
-        let work = 36 * robot.links.len() + 4 * robot.spheres.len() + sphere_pairs;
+        let work = 36 * robot.links.len() + 4 * robot.spheres.len() + pair_work;
         Self {
             dof: robot.dof(),
             links,
@@ -421,14 +431,19 @@ impl Lanes {
 
     /// What `clearance` costs per configuration, in pairs of spheres checked: forward kinematics
     /// takes as long per link as 36 pairs, placing a sphere as 4, and the self check one for each
-    /// pair of spheres of the link pairs it checks. Fitted to the calling thread's time per
-    /// configuration of 13 robots (with `Robot::attach`'s spheres, and with none), random
-    /// configurations in an empty world and among a table's boxes, on an M3 Max and a Ryzen AI
-    /// Max+ 395: the count holds each robot's time against the Panda's within 2.4 times, where
-    /// the spheres alone are off by up to 12 (two arms' 1,050 spheres take 125 to 211 times the
-    /// Panda's 61, for their 349,335 pairs). A world's obstacles add work it leaves out: among 24
-    /// boxes more the Panda's time grows 2.6 to 3 times and two arms' or a bare robot's not at
-    /// all, so there it is off by up to 4.2.
+    /// pair of spheres of the link pairs it checks, or for a pair with a link split into clusters
+    /// one for each pair of their clusters, whose bounds keep most of their spheres' pairs
+    /// unchecked. Fitted to the calling thread's time per configuration of 13 robots (with
+    /// `Robot::attach`'s spheres, and with none), random configurations in an empty world and
+    /// among a table's boxes, on an M3 Max and a Ryzen AI Max+ 395: the count holds each robot's
+    /// time against the Panda's within 2.4 times, where the spheres alone are off by up to 12.
+    /// Where most of a robot's count is pairs of links of up to 64 spheres, which are not split,
+    /// it runs over: two Pandas fitted to 512 spheres each count 6 to 8 times their time against
+    /// the Panda's and two UR5e arms so fitted 2 to 3 times, so their batches of 9 to 16
+    /// configurations go to the pool, where nine take 0.81 to 1.03 of the calling thread's time
+    /// and sixteen 0.64 to 0.82. A world's obstacles add work it leaves out: among 24 boxes more
+    /// the Panda's time grows 2.6 to 3 times and two arms' or a bare robot's not at all, so there
+    /// it is off by up to 4.2.
     pub(crate) fn clearance_work(&self) -> usize {
         self.work
     }
@@ -2153,6 +2168,53 @@ mod tests {
         points.self_collision_buffer.clear();
         let buried = lanes_match_the_scalar_twin(&with(points), /* arm */ false);
         assert!(buried > 50, "points: {buried} in an obstacle");
+    }
+
+    /// The clearance cutoff's work counts a pair of links of which one is split into clusters by
+    /// their pairs of clusters, and every other pair by its pairs of spheres: the Panda's work is
+    /// the 1,478 its cutoff is set by, and holding a bar of many spheres adds the bar's link, its
+    /// spheres and, against each link it is checked with, its clusters times that link's.
+    #[test]
+    fn a_link_split_into_clusters_counts_its_pairs_of_clusters() {
+        let panda = panda();
+        assert_eq!(
+            Lanes::new(&panda).clearance_work(),
+            1478,
+            "the Panda's links, spheres and sphere pairs"
+        );
+        let held = panda
+            .attach(&AttachedObject {
+                name: "bar".into(),
+                link: "panda_hand".into(),
+                shapes: vec![Obstacle::cuboid(
+                    Vec3::new(0.0, 0.0, 0.18),
+                    Vec3::new(0.025, 0.025, 0.08),
+                )],
+                touch_links: vec![],
+                spheres: SphereOptions {
+                    tolerance: 0.0045,
+                    ..Default::default()
+                },
+                inertial: None,
+            })
+            .unwrap();
+        // Attached objects are links after every one of the robot's.
+        let bar = held.links.len() - 1;
+        let clusters = |link: usize| held.cluster_ranges[link][1] as usize;
+        assert!(
+            clusters(bar) > 1,
+            "the bar's spheres are split into clusters"
+        );
+        let pairs: usize = (held.self_link_pairs.iter())
+            .filter(|lp| lp.b as usize == bar)
+            .map(|lp| clusters(bar) * clusters(lp.a as usize))
+            .sum();
+        let spheres = held.sphere_ranges[bar][1] as usize;
+        assert_eq!(
+            Lanes::new(&held).clearance_work(),
+            1478 + 36 + 4 * spheres + pairs,
+            "the bar's link, its spheres and its pairs of clusters with the Panda's links"
+        );
     }
 
     #[test]
