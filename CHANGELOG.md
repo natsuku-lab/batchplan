@@ -59,6 +59,17 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Changed
 
+- **Breaking:** IK with a tool offset (`IkProblem::tool_offsets`, `PlanProblem::tool_offsets`,
+  `for_held`, `for_held_offset`) meets its tolerances at the tool, where `HandResidual` and
+  `follow` measure it, not at the hand's IK frame, which a turned hand can leave within them
+  while the tool misses by the offset times the rotation error: `IkResult::position_error`,
+  `success`, the screening and `plan`'s goal IK read the tool's position. A solution with the
+  hand within the tolerances and the tool past them is no longer one, and one with the tool
+  within them and the hand past them is. The steps still drive the hand's IK frame, so where an
+  arm cannot cancel a turn left at the tool (one of five joints, or with a joint at its limit), a
+  tool pose it can reach may still be reported missed. Calls without a tool offset are unchanged.
+  On a GPU, a call with one reads the tool's error in a kernel of its own, which the first such
+  call builds unless `Device::warmup` has.
 - **Breaking:** a pose out of reach says which hand misses and by how far.
   `PlanFailure::GoalUnreachable` and `IkFailure::Unreachable` carry `hands`, a `HandResidual` for
   each hand the IK targeted, in hand order: at the seed nearest the poses, but a hand that misses
@@ -117,6 +128,11 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   up to a whole problem oversized the binding. Such calls now run the screening steps in chunks,
   rank each problem's seeds on the host, and finish the `kept` seeds in a second pass; calls whose
   seeds fit a chunk run as before, to the bit.
+- IK holding an object in two hands (`Held::also`), where the caller gave a hand it places a tool
+  offset but no target: `IkResult::problems` gives that hand the placed target, at its IK frame
+  and without the offset, as the solve measures it, and `IkFailure::Unreachable` and
+  `PlanFailure::GoalUnreachable` list it. It was left without a target there and unlisted, so a
+  failure where it alone missed could list only hands that reached their poses.
 - A tool path stopped as `ToolPathStop::Unreachable` lists each tracked hand by its own solve: of
   hands that share no joint, those after the one that missed went unsolved and read a step short,
   not `converged`. Each is now solved for that step, so of the tracked hands, those not

@@ -516,3 +516,108 @@ fn an_unreachable_failure_leaves_a_hand_short() {
         );
     }
 }
+
+/// With a tool offset, IK meets its tolerances at the tool, which the hand's frame can miss by
+/// the offset times the rotation error: the result's errors, its successes and a failure's hands
+/// are all the tool's. Two arms pivot 8 to 9 mrad about x with a tool 50 cm out along z: about
+/// the tool's tip, which stays at its pose while the hand swings 4 mm off its own, the pose is
+/// reached; about the hand, which stays while the tip swings 4 mm off, it is not, nor planned to.
+/// On slides that cannot turn the hand, its tool 30 cm out along x: a pose that puts the hand's
+/// frame 1.5 mm past a slide's limit, turned back 5 mrad, is reached with the hand at the limit and
+/// the tool within 4 micrometres; one that puts it at that limit turned 9 mrad, the hand's frame
+/// within the tolerances and the tool 2.7 mm off, is not, nor planned to.
+#[test]
+fn ik_meets_its_tolerances_at_the_tool() {
+    let pivot = |joint_at: f32, hand_at: f32| {
+        let urdf = format!(
+            r#"<robot name="pivot">
+              <link name="base"/><link name="arm"/><link name="ee"/>
+              <joint name="tilt" type="revolute"><parent link="base"/><child link="arm"/>
+                <origin xyz="0 0 {joint_at}"/><axis xyz="1 0 0"/>
+                <limit lower="0.008" upper="0.009" velocity="1" effort="1"/></joint>
+              <joint name="hand" type="fixed"><parent link="arm"/><child link="ee"/>
+                <origin xyz="0 0 {hand_at}"/></joint>
+            </robot>"#
+        );
+        let options = RobotOptions {
+            ee_links: vec!["ee".into()],
+            ..RobotOptions::default()
+        };
+        Robot::from_urdf(&urdf, &options).unwrap()
+    };
+    let slides = Robot::from_urdf(
+        r#"<robot name="slides">
+          <link name="base"/><link name="x"/><link name="y"/><link name="ee"/>
+          <joint name="along_x" type="prismatic"><parent link="base"/><child link="x"/>
+            <axis xyz="1 0 0"/><limit lower="-0.5" upper="0.5" velocity="1" effort="1"/></joint>
+          <joint name="along_y" type="prismatic"><parent link="x"/><child link="y"/>
+            <axis xyz="0 1 0"/><limit lower="-0.5" upper="0.2" velocity="1" effort="1"/></joint>
+          <joint name="along_z" type="prismatic"><parent link="y"/><child link="ee"/>
+            <axis xyz="0 0 1"/><limit lower="-0.5" upper="0.5" velocity="1" effort="1"/></joint>
+        </robot>"#,
+        &RobotOptions::default(),
+    )
+    .unwrap();
+    let tip = Pose::new(Vec3::new(0.0, 0.0, 0.5), Quat::IDENTITY);
+    let tool = Pose::new(Vec3::new(0.3, 0.0, 0.0), Quat::IDENTITY);
+    // The slides' tool's poses, from where they put the hand's frame.
+    let past = Pose::new(Vec3::new(0.1, 0.2015, 0.0), Quat::from_rotation_z(-0.005)).mul_pose(tool);
+    let turned = Pose::new(Vec3::new(0.1, 0.2, 0.0), Quat::from_rotation_z(0.009)).mul_pose(tool);
+    let cases = [
+        ("about the tip", pivot(0.5, -0.5), tip, tip, true),
+        ("about the hand", pivot(0.0, 0.0), tip, tip, false),
+        ("past a limit", slides.clone(), tool, past, true),
+        ("turned at it", slides, tool, turned, false),
+    ];
+    let o = IkOptions::default();
+    for (case, robot, offset, target, reached) in &cases {
+        let start = robot.default_q().to_vec();
+        let problem = IkProblem {
+            seed: Some(start.clone()),
+            tool_offsets: vec![Some(*offset)],
+            ..IkProblem::new(0, *target)
+        };
+        for d in common::devices(robot) {
+            let name = d.name();
+            let worlds = d.upload(&[World::default()]).unwrap();
+            let problems = std::slice::from_ref(&problem);
+            let result = batchplan::solve_ik(&d, &worlds, problems, &o).unwrap();
+            for k in 0..o.seeds {
+                let at = robot.ee_pose(result.solution(k), 0).mul_pose(*offset);
+                let off = at.position.distance(target.position);
+                let turned = at.rotation.angle_between(target.rotation);
+                let position = result.position_error[k];
+                assert!(
+                    (position - off).abs() < 1e-5,
+                    "{name}, {case}: seed {k} reads {position} m off, its tool is {off} m off"
+                );
+                assert_eq!(
+                    result.success[k],
+                    off < o.position_tolerance && turned < o.rotation_tolerance,
+                    "{name}, {case}: seed {k}, its tool {off} m and {turned} rad off"
+                );
+            }
+            let failure = &batchplan::ik::failures(&d, &worlds, &result, &o).unwrap()[0];
+            let solved = result.best(0).is_some();
+            assert_eq!(solved, *reached, "{name}, {case}: {failure:?}");
+            if !reached {
+                assert!(
+                    matches!(failure, Some(IkFailure::Unreachable { hands })
+                        if !hands[0].converged && hands[0].position_error >= o.position_tolerance),
+                    "{name}, {case}: the tool short of its pose: {failure:?}"
+                );
+                let to = PlanProblem {
+                    tool_offsets: vec![Some(*offset)],
+                    ..PlanProblem::new(0, start.clone(), Goal::Poses(vec![Some(*target)]))
+                };
+                let planned = batchplan::plan(&d, &worlds, &[to], &PlanOptions::default());
+                let failure = &planned.unwrap().failures[0];
+                assert!(
+                    matches!(failure, Some(PlanFailure::GoalUnreachable { hands })
+                        if !hands[0].converged && hands[0].position_error >= o.position_tolerance),
+                    "{name}, {case}: planned to: {failure:?}"
+                );
+            }
+        }
+    }
+}

@@ -100,6 +100,11 @@ impl HandReach {
     /// True only when even the closest point of the wrist circle lies beyond the arm's
     /// maximum reach, allowing both of IK's pose tolerances. An unusable pose or tolerance
     /// supplies no bound.
+    ///
+    /// IK meets its tolerances at a tool offset (`IkProblem::tool_offsets`), where the IK frame
+    /// may stray up to `rotation_tolerance` times the offset's length farther: for a tool pose,
+    /// pass the IK frame's pose (`tool.mul_pose(offset.inverse())`) with `position_tolerance`
+    /// widened by that much.
     #[must_use]
     pub fn excludes(&self, target: Pose, options: &IkOptions) -> bool {
         // IK accepts slightly nonunit rotations and uses their unnormalized matrix. Only

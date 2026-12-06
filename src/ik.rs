@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 
-use glam::Mat3;
+use glam::{Mat3, Vec3};
 
 use crate::cpu;
 use crate::device::{self, CollisionWeights, Contact, Device, Worlds};
@@ -48,7 +48,11 @@ pub struct IkOptions {
     pub collision_step: f32,
     /// The collision cost that gradient comes from.
     pub collision: CollisionWeights,
-    /// Largest position error of a successful seed (meters).
+    /// Largest position error of a successful seed (meters), measured at the hand's IK frame or,
+    /// where [`IkProblem::tool_offsets`] gives one, at the tool frame. The steps drive the hand's
+    /// IK frame either way, so where an arm cannot cancel a turn left at the tool (one of five
+    /// joints, or with a joint at its limit), a tool pose it can reach may still be reported
+    /// missed.
     pub position_tolerance: f32,
     /// Largest rotation error of a successful seed (radians).
     pub rotation_tolerance: f32,
@@ -144,7 +148,11 @@ pub struct IkProblem {
     pub holding: Option<Held>,
     /// Optional per-hand tool frame offset in each hand's IK frame (empty, or one `Option<Pose>`
     /// per hand): each targeted hand's pose in `targets` targets that offset frame (such as a held
-    /// object's frame, a mug's spout or a brush's tip) instead of the hand's IK frame itself.
+    /// object's frame, a mug's spout or a brush's tip) instead of the hand's IK frame itself, and
+    /// [`IkOptions::position_tolerance`] and [`IkOptions::rotation_tolerance`] are met there. The
+    /// steps drive the hand's IK frame toward the target moved back by the offset, so where an arm
+    /// cannot cancel a turn left at the tool (one of five joints, or with a joint at its limit), a
+    /// tool pose it can reach may still be reported missed.
     pub tool_offsets: Vec<Option<Pose>>,
 }
 
@@ -594,6 +602,14 @@ pub(crate) fn apply_tool_offsets(targets: &mut [Option<Pose>], offsets: &[Option
     }
 }
 
+/// One hand's IK-frame target paired with the tool offset's position in the hand's IK frame
+/// (`Vec3::ZERO` when targeting the hand's IK frame), where position error is measured.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IkTarget {
+    pub(crate) pose: Pose,
+    pub(crate) tool_position: Vec3,
+}
+
 /// Prepared IK problems: the solving copy (with tool offsets applied and partners placed) and the
 /// reported copy kept in [`IkResult::problems`].
 struct PlacedProblems<'a> {
@@ -602,9 +618,10 @@ struct PlacedProblems<'a> {
 }
 
 /// `problems` prepared for solving: each problem's `tool_offsets` folded into its `targets` (and
-/// cleared on the solving copy), and a pose placed for every hand that holds a problem's object
-/// together with one given a pose ([`Held::also`]). Out of line, so that `solve_ik` is the code it
-/// is without either, which few calls have.
+/// retained only for hands that had a target, so error measurement sees the offset), and a pose
+/// placed for every hand that holds a problem's object together with one given a pose
+/// ([`Held::also`]). Out of line, so that `solve_ik` is the code it is without either, which few
+/// calls have.
 #[inline(never)]
 fn hands_placed<'a>(robot: &Robot, problems: &'a [IkProblem]) -> Result<PlacedProblems<'a>> {
     let needs_work = |p: &IkProblem| {
@@ -621,15 +638,26 @@ fn hands_placed<'a>(robot: &Robot, problems: &'a [IkProblem]) -> Result<PlacedPr
     let mut reported = problems.to_vec();
     for (i, (solve, report)) in solving.iter_mut().zip(reported.iter_mut()).enumerate() {
         apply_tool_offsets(&mut solve.targets, &solve.tool_offsets);
-        solve.tool_offsets.clear();
+        let pairs = solve.targets.iter().zip(&mut solve.tool_offsets);
+        for (target, offset) in pairs {
+            if target.is_none() {
+                *offset = None;
+            }
+        }
         if let Some(held) = &solve.holding {
             held.place_hands(robot, &mut solve.targets, &format!("IK problem {i}"))?;
-            // Copy placed partner targets onto the reported problem wherever the hand has no
-            // tool_offset of its own, keeping tool-frame targets and tool_offsets intact so
-            // re-solving in `failures` stays idempotent.
+            // The reported problem takes each placed target, at the hand's IK frame where the
+            // caller gave the hand no target, as the solve measures it; a tool-frame target given
+            // with an offset stays as given, so that solving the report again (`failures`) solves
+            // the same.
             for (h, (rt, st)) in report.targets.iter_mut().zip(&solve.targets).enumerate() {
-                let has_offset = report.tool_offsets.get(h).copied().flatten().is_some();
-                if !has_offset {
+                let offset = report.tool_offsets.get_mut(h);
+                if rt.is_none() {
+                    *rt = *st;
+                    if let Some(offset) = offset {
+                        *offset = None;
+                    }
+                } else if offset.is_none_or(|offset| offset.is_none()) {
                     *rt = *st;
                 }
             }
@@ -755,8 +783,21 @@ fn solved(
     let n = robot.dof();
     let hands = robot.hands();
     let items = problems.len() * o.seeds;
-    // Each problem's targets once: its seeds share them.
-    let targets: Vec<Option<Pose>> = problems.iter().flat_map(|p| p.targets.clone()).collect();
+    // Each problem's targets once: its seeds share them, each paired with its tool offset
+    // position (`Vec3::ZERO` when targeting the hand's IK frame).
+    let targets: Vec<Option<IkTarget>> = problems
+        .iter()
+        .flat_map(|p| {
+            p.targets.iter().enumerate().map(move |(h, &t)| {
+                let offset = p.tool_offsets.get(h).copied().flatten();
+                let tool_position = offset.map_or(Vec3::ZERO, |off| off.position);
+                t.map(|pose| IkTarget {
+                    pose,
+                    tool_position,
+                })
+            })
+        })
+        .collect();
     let item_world: Vec<u32> = problems
         .iter()
         .flat_map(|p| std::iter::repeat_n(p.world, o.seeds))

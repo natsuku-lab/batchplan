@@ -233,7 +233,11 @@ pub struct PlanProblem {
     pub holding: Option<Held>,
     /// Optional per-hand tool frame offset in each hand's IK frame (empty, or one `Option<Pose>`
     /// per hand): for [`Goal::Poses`], each targeted hand's pose targets that offset frame (such
-    /// as a held object's frame, a mug's spout or a brush's tip) instead of the hand's IK frame.
+    /// as a held object's frame, a mug's spout or a brush's tip) instead of the hand's IK frame,
+    /// and [`PlanOptions::goal_ik`]'s tolerances are met there. Its steps drive the hand's IK frame
+    /// toward the target moved back by the offset, so where an arm cannot cancel a turn left at the
+    /// tool (one of five joints, or with a joint at its limit), a tool pose it can reach may still
+    /// be reported unreachable.
     pub tool_offsets: Vec<Option<Pose>>,
 }
 

@@ -19,7 +19,8 @@
 @group(0) @binding(6) var<storage, read> world_ranges: array<vec2<u32>>;
 @group(0) @binding(7) var<storage, read> item_world: array<u32>;
 // IK targets: 4 vec4 per problem and hand (position with w = 1 when the hand has a target, rotation
-// columns); a problem's P.per_target items share them.
+// columns with the tool offset's position in their w lanes, 0 without one); a problem's
+// P.per_target items share them.
 @group(0) @binding(8) var<storage, read> targets: array<vec4<f32>>;
 // Touch sets (see Obstacle.r0.w), then distance grids, two half floats per word (Obstacle.grid).
 @group(0) @binding(9) var<storage, read> world_data: array<u32>;
@@ -52,7 +53,8 @@ const DOF4: u32 = (MAX_DOF + 3u) / 4u;
 // hand order (STACK x DOF4, row-major in vec4 chunks).
 var<private> stack_jac: array<vec4<f32>, STACK_JAC4>;
 
-// Where item `item`'s target for hand `h` starts in `targets` (four vec4s: position, rotation).
+// Where item `item`'s target for hand `h` starts in `targets` (four vec4s: position, rotation
+// columns with the tool offset's position in their w lanes).
 fn target_offset(item: u32, h: u32) -> u32 {
     return ((item + P.first_seed) / P.per_target * HANDS + h) * 4u;
 }
@@ -830,6 +832,57 @@ fn ik_main(
         outbuf[item * 2u] = errors.x;
         outbuf[item * 2u + 1u] = errors.y;
     }
+}
+
+// Companion single-lane (LANES = 1) readout dispatched in the same pass after `ik_main` when a
+// batch carries any non-zero tool offset: recomputes `outbuf[item * 2u]` (`position_error`) at the
+// tool frame for items with a non-zero offset and returns without touching `outbuf` for zero-offset
+// items, so they keep `ik_main`'s exact bits. Runs at LANES = 1 with no `collision()` call, so
+// `specialize_kernels` leaves it untouched.
+@compute @workgroup_size(WORKGROUP)
+fn ik_offset_readout(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let config = item_index(gid, nwg);
+    if (config >= P.n_items) {
+        return;
+    }
+    let item = item_of(config);
+    let target_base = target_offset(item, 0u);
+    var has_offset = false;
+    for (var h = 0u; h < HANDS; h++) {
+        let t = target_base + h * 4u;
+        if (targets[t].w > 0.5) {
+            let off = vec3<f32>(targets[t + 1u].w, targets[t + 2u].w, targets[t + 3u].w);
+            if (any(off != vec3<f32>(0.0))) {
+                has_offset = true;
+            }
+        }
+    }
+    if (!has_offset) {
+        return;
+    }
+    let n = MAX_DOF;
+    for (var j = 0u; j < n; j++) {
+        q[j] = qbuf[item * n + j];
+    }
+    fk(config);
+    var pos_err = 0.0;
+    for (var h = 0u; h < HANDS; h++) {
+        let t = target_base + h * 4u;
+        let gp = targets[t];
+        if (gp.w > 0.5) {
+            let gr = mat3x3<f32>(targets[t + 1u].xyz, targets[t + 2u].xyz, targets[t + 3u].xyz);
+            let off = vec3<f32>(targets[t + 1u].w, targets[t + 2u].w, targets[t + 3u].w);
+            var ep = gp.xyz - ee_pos(config, h);
+            if (any(off != vec3<f32>(0.0))) {
+                ep += gr * off - ee_rot(config, h) * off;
+            }
+            pos_err = max(pos_err, length(ep));
+        }
+    }
+    outbuf[item * 2u] = pos_err;
 }
 
 // Where seed `item` stands after the screening (the smaller goes on first), from its errors in

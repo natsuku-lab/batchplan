@@ -518,6 +518,11 @@ pub(crate) struct HandReach(batchplan::HandReach);
 #[pymethods]
 impl HandReach {
     /// Whether the requested pose lies beyond the arm even allowing IK's pose tolerances.
+    ///
+    /// IK meets its tolerances at a tool offset (`IkProblem.tool_offsets`), where the IK frame
+    /// may stray up to `rotation_tolerance` times the offset's length farther: for a tool pose,
+    /// pass the IK frame's pose (`tool.mul_pose(offset.inverse())`) with `position_tolerance`
+    /// widened by that much.
     #[pyo3(signature = (target, options = None))]
     fn excludes(&self, target: &Pose, options: Option<&crate::ik::IkOptions>) -> bool {
         let defaults = batchplan::IkOptions::default();

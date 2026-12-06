@@ -18,12 +18,12 @@ use crate::cpu::{self, CpuWorlds};
 use crate::device::{Backend, CollisionWeights, Evaluation, Worlds};
 use crate::edges::Search;
 use crate::error::{Error, Result};
-use crate::ik::IkOptions;
+use crate::ik::{IkOptions, IkTarget};
 use crate::lanes::Lanes;
 use crate::robot::{CLUSTER_SIZE, JointKind, Robot};
 use crate::sdf::{self, DepthImage, Layout, Occlusion, Occupancy, RobotMask, SdfGrid, Weighing};
 use crate::trajopt::{self, LINE_SEARCH, MAX_HISTORY, PlanOptions};
-use crate::types::{JointPaths, Pose};
+use crate::types::JointPaths;
 use crate::world::{self, Obstacle, World};
 
 const WORKGROUP: u32 = 64;
@@ -2114,6 +2114,10 @@ struct Kernels {
     /// The module and collision kernels for worlds with guarded touches (and grids), built when
     /// the device first uploads one (`GpuBackend::upload_worlds`).
     guarded: OnceLock<GuardedChecks>,
+    /// The `ik_offset_readout` pipeline for calls with a non-zero tool offset, built lazily from
+    /// `module` on first use or in `build_all` (`LANES = 1`, no collision checks, so one pipeline
+    /// covers plain, gridded and guarded worlds; `ik_main` is the same with or without tools).
+    ik_offset_readout: OnceLock<wgpu::ComputePipeline>,
 }
 
 /// Separate shader module and pipelines for worlds with guarded touches, so unguarded worlds keep
@@ -2325,6 +2329,32 @@ impl Kernels {
         self.guarded
             .get_or_init(|| GuardedChecks { module, checks });
         Ok(())
+    }
+
+    /// The `ik_offset_readout` pipeline (`LANES = 1`), built lazily from the main module on first
+    /// use.
+    fn ik_offset_readout(
+        &self,
+        device: &wgpu::Device,
+        info: &wgpu::AdapterInfo,
+    ) -> Result<&wgpu::ComputePipeline> {
+        if let Some(built) = self.ik_offset_readout.get() {
+            return Ok(built);
+        }
+        let single = Constants {
+            lanes: 1,
+            constrained: false,
+            grids: false,
+        };
+        let what = "the tool-offset IK readout kernel";
+        let mut built = self.build(
+            device,
+            info,
+            what,
+            std::iter::once(("ik_offset_readout", single)),
+        )?;
+        let pipe = next_pipeline(&mut built);
+        Ok(self.ik_offset_readout.get_or_init(|| pipe))
     }
 
     /// Builds the trajectory kernels that keep constraints for each kind of world whose kernels
@@ -2783,7 +2813,8 @@ fn module_source(robot_source: &str, (dof, hands, staged): (usize, usize, usize)
     .concat()
 }
 
-/// Compiles `robot_source` with `kernels.wgsl` and `grid.wgsl` into a validated shader module.
+/// Compiles `robot_source` with `kernels.wgsl` and `grid.wgsl` into a validated shader module
+/// ([`module_source`]).
 fn compile_module(
     device: &wgpu::Device,
     info: &wgpu::AdapterInfo,
@@ -2943,6 +2974,7 @@ fn build_kernels(
         guarded_source,
         shape,
         guarded: kept_guards,
+        ik_offset_readout: OnceLock::new(),
     })
 }
 
@@ -3581,7 +3613,7 @@ impl Backend for GpuBackend {
         &self,
         worlds_in: &Worlds,
         item_world: &[u32],
-        targets: &[Option<Pose>],
+        targets: &[Option<IkTarget>],
         held: &[bool],
         q: &mut [f32],
         o: &IkOptions,
@@ -3811,11 +3843,17 @@ impl Backend for GpuBackend {
 
     fn build_all(&self) -> Result<()> {
         // The constrained kernels, the pipelines for distance grids (which the first upload that
-        // holds one would build) and the kernels that build grids, side by side.
-        let jobs: [&(dyn Fn() -> Result<()> + Sync); 3] = [
+        // holds one would build), the kernels that build grids and the tool-offset IK readout,
+        // side by side.
+        let jobs: [&(dyn Fn() -> Result<()> + Sync); 4] = [
             &|| self.kernels.constrain(&self.device, &self.info),
             &|| self.build_for_grids(),
             &|| self.grid_kernels().map(|_| ()),
+            &|| {
+                self.kernels
+                    .ik_offset_readout(&self.device, &self.info)
+                    .map(|_| ())
+            },
         ];
         together(jobs.into_iter().map(|job| move || job()))
             .into_iter()
@@ -4049,7 +4087,7 @@ impl GpuBackend {
     fn ik_chunk(
         &self,
         worlds: &GpuWorlds,
-        (item_world, targets, held): (&[u32], &[Option<Pose>], &[bool]),
+        (item_world, targets, held): (&[u32], &[Option<IkTarget>], &[bool]),
         (seeds, first): (usize, usize),
         q: &mut [f32],
         o: &IkOptions,
@@ -4097,22 +4135,31 @@ impl GpuBackend {
             storage(&self.device, "item world", item_world)
         };
         // Per problem (`P.per_target` items, the first entered at its seed `P.first_seed`) and
-        // hand: the position with w = 1 when the hand has a target, then the rotation's columns.
+        // hand: the IK-frame position with w = 1 when the hand has a target, then the IK-frame
+        // rotation's columns with the tool offset position packed in their w lanes (0 when
+        // targeting the IK frame), read after each stage's last step by `ik_offset_readout`.
+        let mut has_offset = false;
         let target_data: Vec<[f32; 4]> = targets
             .iter()
             .flat_map(|t| match t {
                 Some(t) => {
-                    let r = Mat3::from_quat(t.rotation);
+                    has_offset |= t.tool_position != Vec3::ZERO;
+                    let r = Mat3::from_quat(t.pose.rotation);
                     [
-                        v4(t.position, 1.0),
-                        v4(r.x_axis, 0.0),
-                        v4(r.y_axis, 0.0),
-                        v4(r.z_axis, 0.0),
+                        v4(t.pose.position, 1.0),
+                        v4(r.x_axis, t.tool_position.x),
+                        v4(r.y_axis, t.tool_position.y),
+                        v4(r.z_axis, t.tool_position.z),
                     ]
                 }
                 None => [[0.0; 4]; 4],
             })
             .collect();
+        let readout = if has_offset {
+            Some(self.kernels.ik_offset_readout(&self.device, &self.info)?)
+        } else {
+            None
+        };
         let target_buf = if small {
             let bytes: &[u8] = bytemuck::cast_slice(&target_data);
             lend(storage_usage, bytes, bytes.len())
@@ -4216,6 +4263,10 @@ impl GpuBackend {
                 open = (open.0 + work, open.1 + params.iterations);
                 left -= params.iterations;
                 if left == 0 {
+                    if let Some(readout) = readout {
+                        pass.set_pipeline(readout);
+                        dispatch(&mut pass, configurations);
+                    }
                     break;
                 }
             }
@@ -4576,9 +4627,11 @@ mod tests {
         // A device that has seen no distance grid has built no pipelines for one.
         assert!(plain.constrained.get().is_none() && gpu.grids.get().is_none());
         assert!(gridded.get().is_none());
+        assert!(gpu.kernels.ik_offset_readout.get().is_none());
         gpu.build_all().expect("the kernels build");
         assert!(plain.constrained.get().is_some() && gpu.grids.get().is_some());
         assert!(gridded.get().is_some());
+        assert!(gpu.kernels.ik_offset_readout.get().is_some());
     }
 
     /// A pipeline that cannot be built is an error where it is asked for, on whatever thread, as
@@ -5350,6 +5403,42 @@ fn f() {
         assert!(
             max_all_dq < 1e-4,
             "tight vs full all-seed q diff {max_all_dq:.2e}"
+        );
+        assert_eq!(expected.success, got.success);
+
+        // With a tool, both passes read each seed's error at the tool, as one pass does.
+        let tip = crate::Pose::new(Vec3::new(0.0, 0.0, 0.1), Quat::from_rotation_x(0.5));
+        let tooled: Vec<crate::IkProblem> = (problems.iter())
+            .map(|p| crate::IkProblem {
+                targets: vec![p.targets[0].map(|t| t.mul_pose(tip))],
+                tool_offsets: vec![Some(tip)],
+                ..p.clone()
+            })
+            .collect();
+        let expected = crate::solve_ik(&full_dev, &w_full, &tooled, &o).expect("full, with a tool");
+        let got = crate::solve_ik(&tight_dev, &w_tight, &tooled, &o).expect("tight, with a tool");
+        let k = (0..got.q.len() / n).max_by(|&a, &b| {
+            let (ea, eb) = (got.position_error[a], got.position_error[b]);
+            ea.total_cmp(&eb)
+        });
+        let k = k.expect("the problems have seeds");
+        let hand = robot.ee_pose(&got.q[k * n..(k + 1) * n], 0);
+        let target = tooled[k / seeds].targets[0].expect("hand 0 has a target");
+        let at_tool = hand.mul_pose(tip).position.distance(target.position);
+        let at_frame = hand
+            .position
+            .distance(target.mul_pose(tip.inverse()).position);
+        assert!(
+            (got.position_error[k] - at_tool).abs() < 1e-4 && (at_frame - at_tool).abs() > 1e-2,
+            "seed {k}: reads {} m, its tool {at_tool} m off, its IK frame {at_frame} m",
+            got.position_error[k]
+        );
+        let apart = (expected.position_error.iter().zip(&got.position_error))
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            apart < 1e-3,
+            "with a tool, tight vs full position error diff {apart:.2e}"
         );
         assert_eq!(expected.success, got.success);
     }

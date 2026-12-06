@@ -28,7 +28,7 @@ use crate::device::{Backend, CollisionWeights, Contact, Evaluation, Worlds};
 use crate::edges::{self, EdgeScratch, Search};
 use crate::error::{Error, Result};
 #[cfg(feature = "plan")]
-use crate::ik::IkOptions;
+use crate::ik::{IkOptions, IkTarget};
 #[cfg(feature = "plan")]
 use crate::lanes::{LANES, LaneScratch, Lanes};
 use crate::robot::{CLUSTER_SIZE, Fk, JointKind, Robot};
@@ -2862,10 +2862,11 @@ impl CpuBackend {
     #[cfg(feature = "plan")]
     /// `iterations` IK steps at most on each item of a call (its worlds, the items' worlds, the
     /// problems' targets and the joints held), every item to the end: each item's largest
-    /// position and rotation errors over its targeted hands.
+    /// position and rotation errors over its targeted hands, the position error at the tool where
+    /// a target gives a tool offset.
     fn ik_steps(
         &self,
-        (worlds, item_world, targets, held): (&Worlds, &[u32], &[Option<Pose>], &[bool]),
+        (worlds, item_world, targets, held): (&Worlds, &[u32], &[Option<IkTarget>], &[bool]),
         q: &mut [f32],
         iterations: u32,
         o: &IkOptions,
@@ -2888,7 +2889,10 @@ impl CpuBackend {
                         let world = &prepared[s as usize];
                         scratch.moving.fill(false);
                         for (h, (goal, target)) in goals.iter_mut().zip(item_targets).enumerate() {
-                            *goal = target.map(|t| (t.position, Mat3::from_quat(t.rotation)));
+                            *goal = target.map(|t| {
+                                let p = t.pose;
+                                (p.position, Mat3::from_quat(p.rotation))
+                            });
                             if goal.is_some() {
                                 for &j in &hand_joints[h] {
                                     scratch.moving[j] = true;
@@ -2908,14 +2912,17 @@ impl CpuBackend {
                         }
                         self.robot.fk_into(qi, &mut scratch.fk);
                         let mut worst = [0.0f32; 2];
-                        for (h, goal) in goals.iter().enumerate() {
-                            if let Some(goal) = goal {
-                                let (_, pos_err, rot_err) = pose_error(
-                                    &scratch.fk,
-                                    self.robot.ee_links[h],
-                                    goal,
-                                    o.rotation_weight,
-                                );
+                        let both = goals.iter().zip(item_targets).enumerate();
+                        for (h, (goal, target)) in both {
+                            if let (Some(goal), Some(target)) = (goal, target) {
+                                let ee = self.robot.ee_links[h];
+                                let (_, mut pos_err, rot_err) =
+                                    pose_error(&scratch.fk, ee, goal, o.rotation_weight);
+                                if target.tool_position != Vec3::ZERO {
+                                    let off = target.tool_position;
+                                    let arm = goal.1 * off - scratch.fk.rot[ee] * off;
+                                    pos_err = (goal.0 - scratch.fk.pos[ee] + arm).length();
+                                }
                                 worst = [worst[0].max(pos_err), worst[1].max(rot_err)];
                             }
                         }
@@ -3051,7 +3058,7 @@ impl Backend for CpuBackend {
         &self,
         worlds: &Worlds,
         item_world: &[u32],
-        targets: &[Option<Pose>],
+        targets: &[Option<IkTarget>],
         held: &[bool],
         q: &mut [f32],
         o: &IkOptions,
