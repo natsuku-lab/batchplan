@@ -8,6 +8,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-06
+
 ### Added
 
 - `IkFailure::ReachedWithoutPush { hands, configuration }`: where no seed reached the targets but
@@ -68,7 +70,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 - A pick, place, handover, turn or pull whose IK misses a grasp or release goes on with the free
   configuration `ik::failures` finds without the push away from obstacles, where the candidate
-  stopped at the reach as out of reach: a task that succeeded before can plan an earlier candidate.
+  stopped at the reach as colliding, with no contacts: a task that succeeded before can plan an
+  earlier candidate.
 - **Breaking:** IK with a tool offset (`IkProblem::tool_offsets`, `PlanProblem::tool_offsets`,
   `for_held`, `for_held_offset`) meets its tolerances at the tool, where `HandResidual` and
   `follow` measure it, not at the hand's IK frame, which a turned hand can leave within them
@@ -153,9 +156,7 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   seeds fit a chunk run as before, to the bit.
 - IK holding an object in two hands (`Held::also`), where the caller gave a hand it places a tool
   offset but no target: `IkResult::problems` gives that hand the placed target, at its IK frame
-  and without the offset, as the solve measures it, and `IkFailure::Unreachable` and
-  `PlanFailure::GoalUnreachable` list it. It was left without a target there and unlisted, so a
-  failure where it alone missed could list only hands that reached their poses.
+  and without the offset, as the solve measures it. It was left without a target there.
 - A tool path stopped as `ToolPathStop::Unreachable` lists each tracked hand by its own solve: of
   hands that share no joint, those after the one that missed went unsolved and read a step short,
   not `converged`. Each is now solved for that step, so of the tracked hands, those not
@@ -178,10 +179,6 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   of metres or more, where IK's error in `f32` rounds short of the tolerance by more than the
   bound allowed, nor one a GPU solves turned up to 1e-4 rad past the rotation tolerance, where
   its driver's `atan2` reads the rotation error short.
-- On a GPU, `evaluate` and `solve_ik` report a configuration's self-clearance to the bit alike in
-  calls of any size for a robot of more than 64 checked link pairs, no link of more than 64
-  spheres and nothing held, as two Pandas, where calls of up to 4,096 configurations and larger
-  ones gave it up to 1.8e-7 m apart.
 
 ## [0.17.0] - 2026-12-02
 
@@ -1462,7 +1459,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 Earlier releases have no notes beyond their commits.
 
-[Unreleased]: https://github.com/natsuku-lab/batchplan/compare/v0.17.0...HEAD
+[Unreleased]: https://github.com/natsuku-lab/batchplan/compare/v0.18.0...HEAD
+[0.18.0]: https://github.com/natsuku-lab/batchplan/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/natsuku-lab/batchplan/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/natsuku-lab/batchplan/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/natsuku-lab/batchplan/compare/v0.14.0...v0.15.0
