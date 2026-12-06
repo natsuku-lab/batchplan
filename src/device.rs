@@ -28,7 +28,7 @@ use crate::error::{Result, ensure_input, input};
 use crate::gpu::GpuBackend;
 use crate::held::{self, Fits, Held};
 #[cfg(feature = "plan")]
-use crate::ik::{IkOptions, IkProblem, IkTarget};
+use crate::ik::{IkBatch, IkOptions, IkProblem};
 use crate::robot::Robot;
 use crate::sdf::{DepthImage, Layout, Occupancy, RobotMask, Weighing};
 #[cfg(feature = "plan")]
@@ -628,29 +628,32 @@ impl Device {
     pub(crate) fn ik(
         &self,
         worlds: &Worlds,
-        item_world: &[u32],
-        targets: &[Option<IkTarget>],
-        held: &[bool],
+        batch: IkBatch<'_>,
         q: &mut [f32],
         o: &IkOptions,
     ) -> Result<Vec<[f32; 4]>> {
-        self.check_batch(worlds, item_world, q.len(), self.robot().dof())?;
-        let (items, hands) = (item_world.len(), self.robot().hands());
-        let problems = targets.len() / hands;
+        self.check_batch(worlds, batch.item_world, q.len(), self.robot().dof())?;
+        let (items, hands) = (batch.item_world.len(), self.robot().hands());
+        let problems = batch.targets.len() / hands;
         ensure_input!(
-            targets.len() == problems * hands
+            batch.targets.len() == problems * hands
                 && (items == 0) == (problems == 0)
                 && items % problems.max(1) == 0,
             "{} IK targets for {items} items of {hands} hands",
-            targets.len()
+            batch.targets.len()
         );
         ensure_input!(
-            held.is_empty() || held.len() == q.len(),
+            batch.held.is_empty() || batch.held.len() == q.len(),
             "{} held flags for {} joint values",
-            held.len(),
+            batch.held.len(),
             q.len()
         );
-        self.backend.ik(worlds, item_world, targets, held, q, o)
+        ensure_input!(
+            batch.frozen.is_empty() || batch.frozen.len() == problems,
+            "{} frozen flags for {problems} IK problems",
+            batch.frozen.len()
+        );
+        self.backend.ik(worlds, batch, q, o)
     }
 
     /// Optimizes `paths` in place, each in its world, keeping its constraints (`Region::inset`) if
@@ -799,23 +802,23 @@ pub(crate) trait Backend: Send + Sync {
     /// Runs every search to its end, or to `deadline`, each on one CPU thread (see `edges`).
     #[cfg(feature = "plan")]
     fn search(&self, worlds: &Worlds, searches: &mut [&mut dyn Search], deadline: Option<Instant>);
-    /// Runs IK in place on `q` (`[items, dof]`) toward `targets` (`[problems, hands]`, `None` for a
-    /// hand held still; each problem's consecutive items, as many to every problem, share its
-    /// targets, each pairing the hand's IK-frame pose with the tool offset position at which
-    /// position error is measured), the joints `held` marks (`[items, dof]`, or empty for none)
-    /// staying put; returns each item's largest position and rotation errors over its targeted
-    /// hands, then the `[world, self]` clearance of its final configuration (as `clearance` gives
-    /// it): `[position error, rotation error, world clearance, self clearance]`. Where the options
-    /// screen (`IkOptions::screens`), items are `IkOptions::seeds` to a problem, and past the
-    /// screening only `kept` of each problem's take steps (`IkOptions::standing`), collisions
-    /// counting in the choice where the steps push away from them (`IkOptions::pushes`).
+    /// Runs IK in place on `q` (`[items, dof]`) toward `batch.targets` (`[problems, hands]`,
+    /// `None` for a hand held still; each problem's consecutive items, as many to every problem,
+    /// share its targets, each pairing the hand's IK-frame pose with the tool offset position at
+    /// which position error is measured), the joints `batch.held` marks (`[items, dof]`, or empty
+    /// for none) staying put; problems `batch.frozen` marks (`[problems]`, or empty for none) take
+    /// no steps and are measured where they start, as with `iterations: 0`. Returns each item's
+    /// largest position and rotation errors over its targeted hands, then the `[world, self]`
+    /// clearance of its final configuration (as `clearance` gives it): `[position error, rotation
+    /// error, world clearance, self clearance]`. Where the options screen (`IkOptions::screens`),
+    /// items are `IkOptions::seeds` to a problem, and past the screening only `kept` of each
+    /// stepping problem's take steps (`IkOptions::standing`), collisions counting in the choice
+    /// where the steps push away from them (`IkOptions::pushes`).
     #[cfg(feature = "plan")]
     fn ik(
         &self,
         worlds: &Worlds,
-        item_world: &[u32],
-        targets: &[Option<IkTarget>],
-        held: &[bool],
+        batch: IkBatch<'_>,
         q: &mut [f32],
         o: &IkOptions,
     ) -> Result<Vec<[f32; 4]>>;
@@ -843,4 +846,64 @@ pub(crate) trait Backend: Send + Sync {
         robot: Option<&RobotMask>,
         weighing: Weighing,
     ) -> Result<()>;
+}
+
+#[cfg(all(test, feature = "plan"))]
+mod tests {
+    use std::collections::HashMap;
+
+    use glam::Vec3;
+
+    use super::*;
+    use crate::error::Error;
+    use crate::ik::IkTarget;
+    use crate::robot::{CollisionModel, RobotOptions};
+
+    /// IK's frozen flags are one to a problem, or none: any other count is refused before a
+    /// backend reads them.
+    #[test]
+    fn ik_takes_a_frozen_flag_to_each_problem_or_none() {
+        let options = RobotOptions {
+            lock_joints: HashMap::from([
+                ("panda_finger_joint1".to_string(), 0.04),
+                ("panda_finger_joint2".to_string(), 0.04),
+            ]),
+            collision_model: Some(CollisionModel::default()),
+            ..Default::default()
+        };
+        let robot = Robot::load("assets/franka/franka_panda.urdf", &options).unwrap();
+        let device = Device::cpu(&robot).unwrap();
+        let worlds = device.upload(&[World::default()]).unwrap();
+        let o = IkOptions::default();
+        let item_world = vec![0; 2 * o.seeds];
+        let target = IkTarget {
+            pose: Pose::IDENTITY,
+            tool_position: Vec3::ZERO,
+        };
+        let targets = vec![Some(target); 2 * robot.hands()];
+        let counts = [
+            (&[][..], true),
+            (&[true, false][..], true),
+            (&[true][..], false),
+        ];
+        for (frozen, takes) in counts {
+            let batch = IkBatch {
+                item_world: &item_world,
+                targets: &targets,
+                held: &[],
+                frozen,
+            };
+            let mut q = robot.default_q().repeat(item_world.len());
+            let solved = device.ik(&worlds, batch, &mut q, &o);
+            assert_eq!(
+                solved.is_ok(),
+                takes,
+                "{frozen:?}: two problems take two flags or none"
+            );
+            assert!(
+                takes || matches!(solved, Err(Error::Input(_))),
+                "refused as input"
+            );
+        }
+    }
 }

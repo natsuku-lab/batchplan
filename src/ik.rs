@@ -840,6 +840,17 @@ fn beyond_reach(robot: &Robot, problems: &[IkProblem], o: &IkOptions) -> Vec<boo
     problems.iter().map(rules_out).collect()
 }
 
+/// One batched IK call's per-item and per-problem slices passed to [`Device::ik`]: each item's
+/// world, each problem's hand targets (`[problems, hands]`), the held joints (`[items, dof]`, or
+/// empty for none), and which problems take no steps (`[problems]`, or empty for none).
+#[derive(Clone, Copy)]
+pub(crate) struct IkBatch<'a> {
+    pub(crate) item_world: &'a [u32],
+    pub(crate) targets: &'a [Option<IkTarget>],
+    pub(crate) held: &'a [bool],
+    pub(crate) frozen: &'a [bool],
+}
+
 /// [`solve_ik`] for `problems`, checked, holding what `device` holds, seeded as `spread` says.
 /// Those `beyond` marks take no steps: their seeds are measured where they start, as with no
 /// iterations, and the others solve as they would without them.
@@ -850,35 +861,6 @@ fn solved(
     o: &IkOptions,
     spread: Seeds,
     beyond: &[bool],
-) -> Result<IkResult> {
-    if !beyond.contains(&true) {
-        return stepping(device, worlds, problems, o, spread);
-    }
-    // Without steps there is nothing to push: a GPU measures the seeds one lane each.
-    let unmoved = IkOptions {
-        iterations: 0,
-        collision_step: 0.0,
-        ..*o
-    };
-    let mut parts = vec![];
-    for (out, options) in [(false, o), (true, &unmoved)] {
-        let mine: Vec<usize> = (0..problems.len()).filter(|&p| beyond[p] == out).collect();
-        if !mine.is_empty() {
-            let these = held::subset(problems, &mine);
-            parts.push((mine, stepping(device, worlds, &these, options, spread)?));
-        }
-    }
-    let n = device.robot().dof();
-    Ok(IkResult::gather(problems, n, o.seeds, parts))
-}
-
-/// [`solved`] for problems that each take `o`'s steps.
-fn stepping(
-    device: &Device,
-    worlds: &Worlds,
-    problems: &[IkProblem],
-    o: &IkOptions,
-    spread: Seeds,
 ) -> Result<IkResult> {
     let robot = device.robot();
     let n = robot.dof();
@@ -982,7 +964,14 @@ fn stepping(
     } else {
         o
     };
-    let solved = device.ik(worlds, &item_world, &targets, &held, &mut q, stepped)?;
+    let frozen = if beyond.contains(&true) { beyond } else { &[] };
+    let batch = IkBatch {
+        item_world: &item_world,
+        targets: &targets,
+        held: &held,
+        frozen,
+    };
+    let solved = device.ik(worlds, batch, &mut q, stepped)?;
     let column = |c: usize| solved.iter().map(|seed| seed[c]).collect();
     let arrived =
         |seed: &[f32; 4]| o.within(seed[0], seed[1]) && device::collision_free([seed[2], seed[3]]);
@@ -1044,16 +1033,25 @@ fn seeded(
     let solving = placed.solving.as_ref();
     // Of the targets IK solves for: a tool offset folded in, a hold's other hand placed. Holding
     // an object leaves the hands' chains, and so their bounds, as they are.
-    let beyond = if screened {
-        beyond_reach(device.robot(), solving, o)
+    let beyond = if screened && o.iterations > 0 {
+        let beyond = beyond_reach(device.robot(), solving, o);
+        if beyond.contains(&true) {
+            beyond
+        } else {
+            vec![]
+        }
     } else {
-        vec![false; solving.len()]
+        vec![]
     };
     let holds: Vec<Option<&Held>> = solving.iter().map(|p| p.holding.as_ref()).collect();
     let parts = held::by_hold(device, &holds, |on, items| {
         let these = held::subset(solving, items);
-        let beyond: Vec<bool> = items.iter().map(|&i| beyond[i]).collect();
-        solved(on, worlds, &these, o, seeds, &beyond)
+        if beyond.is_empty() {
+            solved(on, worlds, &these, o, seeds, &[])
+        } else {
+            let frozen = held::subset(&beyond, items);
+            solved(on, worlds, &these, o, seeds, &frozen)
+        }
     })?;
     let mut result = IkResult::gather(solving, device.robot().dof(), o.seeds, parts);
     if let Cow::Owned(reported) = placed.reported {

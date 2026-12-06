@@ -898,21 +898,29 @@ fn standing(item: u32) -> vec2<f32> {
     return vec2<f32>(select(select(0.0, 1.0, !clear), 2.0, arrived), select(FAR, error, error < FAR));
 }
 
-// One IK seed per invocation, after the screening, with the items' [pos err, rot err] bound as
-// qbuf and their clearances as aux: counts the seeds of its problem (P.per_target consecutive
-// items) that stand before it, one that ties it going first if it is earlier, and, among the first
-// P.kept, writes its index at that place among its problem's, at P.chosen in both.
+// One stepping IK seed per invocation, after the screening, with the items' [pos err, rot err]
+// bound as qbuf and their clearances as aux: counts the seeds of its problem (P.per_target
+// consecutive items) that stand before it, one that ties it going first if it is earlier, and,
+// among the first P.kept, writes its index at that place among its problem's, at P.chosen in both.
+// On a mixed chunk (P.items_offset > 0), qbuf[P.items_offset + config] holds the stepping items'
+// indices, each problem's P.per_target consecutive.
 @compute @workgroup_size(WORKGROUP)
 fn ik_select(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    let item = item_index(gid, nwg);
-    if (item >= P.n_items) {
+    let config = item_index(gid, nwg);
+    if (config >= P.n_items) {
         return;
     }
-    let problem = item / P.per_target;
+    let problem = config / P.per_target;
+    var item = config;
+    var first = problem * P.per_target;
+    if (P.items_offset > 0u) {
+        item = u32(qbuf[P.items_offset + config]);
+        first = item - (config % P.per_target);
+    }
     let mine = standing(item);
     var place = 0u;
     for (var s = 0u; s < P.per_target; s++) {
-        let other = problem * P.per_target + s;
+        let other = first + s;
         let theirs = standing(other);
         let before = theirs.x < mine.x || (theirs.x == mine.x && (theirs.y < mine.y || (theirs.y == mine.y && other < item)));
         place += u32(before);
