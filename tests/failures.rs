@@ -585,15 +585,16 @@ fn ik_meets_its_tolerances_at_the_tool() {
             for k in 0..o.seeds {
                 let at = robot.ee_pose(result.solution(k), 0).mul_pose(*offset);
                 let off = at.position.distance(target.position);
-                let (position, rotation) = (result.position_error[k], result.rotation_error[k]);
+                let turned = at.rotation.angle_between(target.rotation);
+                let position = result.position_error[k];
                 assert!(
                     (position - off).abs() < 1e-5,
                     "{name}, {case}: seed {k} reads {position} m off, its tool is {off} m off"
                 );
                 assert_eq!(
                     result.success[k],
-                    position < o.position_tolerance && rotation < o.rotation_tolerance,
-                    "{name}, {case}: seed {k} at {position} m and {rotation} rad"
+                    off < o.position_tolerance && turned < o.rotation_tolerance,
+                    "{name}, {case}: seed {k}, its tool {off} m and {turned} rad off"
                 );
             }
             let failure = &batchplan::ik::failures(&d, &worlds, &result, &o).unwrap()[0];

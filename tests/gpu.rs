@@ -849,9 +849,9 @@ fn ik_errors_at_tools_match_cpu() {
             .collect();
         // The largest distance of a tool from its target at configuration `q` of problem `p`.
         let off = |q: &[f32], p: &IkProblem| {
-            let targets = p.targets.iter().flatten();
+            let targets = (p.targets.iter().enumerate()).filter_map(|(h, t)| Some((h, (*t)?)));
             let tool_at = |h: usize| robot.ee_pose(q, h).mul_pose(tools[h]).position;
-            (targets.enumerate()).fold(0.0f32, |m, (h, t)| m.max(tool_at(h).distance(t.position)))
+            targets.fold(0.0f32, |m, (h, t)| m.max(tool_at(h).distance(t.position)))
         };
         for o in [still, IkOptions::default()] {
             let a = batchplan::solve_ik(&cpu, &on_cpu, &problems, &o).unwrap();
