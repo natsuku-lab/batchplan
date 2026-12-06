@@ -5354,6 +5354,42 @@ fn f() {
             "tight vs full all-seed q diff {max_all_dq:.2e}"
         );
         assert_eq!(expected.success, got.success);
+
+        // With a tool, both passes read each seed's error at the tool, as one pass does.
+        let tip = crate::Pose::new(Vec3::new(0.0, 0.0, 0.1), Quat::from_rotation_x(0.5));
+        let tooled: Vec<crate::IkProblem> = (problems.iter())
+            .map(|p| crate::IkProblem {
+                targets: vec![p.targets[0].map(|t| t.mul_pose(tip))],
+                tool_offsets: vec![Some(tip)],
+                ..p.clone()
+            })
+            .collect();
+        let expected = crate::solve_ik(&full_dev, &w_full, &tooled, &o).expect("full, with a tool");
+        let got = crate::solve_ik(&tight_dev, &w_tight, &tooled, &o).expect("tight, with a tool");
+        let k = (0..got.q.len() / n).max_by(|&a, &b| {
+            let (ea, eb) = (got.position_error[a], got.position_error[b]);
+            ea.total_cmp(&eb)
+        });
+        let k = k.expect("the problems have seeds");
+        let hand = robot.ee_pose(&got.q[k * n..(k + 1) * n], 0);
+        let target = tooled[k / seeds].targets[0].expect("hand 0 has a target");
+        let at_tool = hand.mul_pose(tip).position.distance(target.position);
+        let at_frame = hand
+            .position
+            .distance(target.mul_pose(tip.inverse()).position);
+        assert!(
+            (got.position_error[k] - at_tool).abs() < 1e-4 && (at_frame - at_tool).abs() > 1e-2,
+            "seed {k}: reads {} m, its tool {at_tool} m off, its IK frame {at_frame} m",
+            got.position_error[k]
+        );
+        let apart = (expected.position_error.iter().zip(&got.position_error))
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            apart < 1e-3,
+            "with a tool, tight vs full position error diff {apart:.2e}"
+        );
+        assert_eq!(expected.success, got.success);
     }
 
     /// An adapter as wgpu describes it, with limits that suffice or WebGPU's defaults.
