@@ -592,8 +592,18 @@ On the M4 Pro, the same way, at a load of 16 to 23 from other work:
 
 `evaluate` and IK take 1.1 to 2.7 times as long at the derived budget, the most for the two UR5e arms' IK on a GPU. Plans move both ways: the two UR5e arms solve all 16 problems where 64 spheres solved 8, in a third of the time; the two Pandas solve 10 where 64 spheres solved 16, with three pairs checked that 64 spheres dropped for overlapping at rest, none of which `pair_meshes` finds meeting.
 
+At a much finer budget of 1,024 spheres, links exceed 64 spheres (up to 178 on two UR5e arms and 104 on two Pandas) and self-collision groups each such link into 32-sphere spatial clusters on CPU and GPU. Against `5424cc4` without spatial clustering, in three alternated rounds of `examples/sphere_budget.rs -- 1024` (best of five calls after one, best of three rounds; Ryzen AI Max+ 395 and Radeon 8060S at load 4.5 to 15.6; Apple M3 Max at load 8.4 to 10.3):
+
+| Machine | Robot, 1,024 spheres (max link) | Overhang, most / median | CPU `evaluate` before → after | CPU IK before → after | GPU `evaluate` before → after | GPU IK before → after |
+|---|---|---|---|---|---|---|
+| Ryzen AI Max+ 395 / Radeon 8060S | Two UR5e, 1,020 (178) | 15.4 / 10.0 mm | 678 → **147 ms** (4.6×) | 203 → **65.3 ms** (3.1×) | 176 → **20.7 ms** (8.5×) | 197 → **21.9 ms** (9.0×) |
+| Ryzen AI Max+ 395 / Radeon 8060S | Two Pandas, 1,019 (104) | 13.3 / 9.9 mm | 326 → **314 ms** | 58.6 → 62.2 ms | 123 → **33.8 ms** (3.6×) | 129 → **31.1 ms** (4.2×) |
+| M3 Max (14 threads / Metal) | Two UR5e, 1,020 (178) | 15.4 / 10.0 mm | 795 → **175 ms** (4.5×) | 320 → **95.0 ms** (3.4×) | 399 → **52.3 ms** (7.6×) | 388 → **36.7 ms** (10.6×) |
+| M3 Max (14 threads / Metal) | Two Pandas, 1,019 (104) | 13.3 / 9.9 mm | 428 → **377 ms** | 102 → **84.5 ms** | 241 → **74.9 ms** (3.2×) | 179 → **42.3 ms** (4.2×) |
+
 ```bash
 for round in 1 2 3; do for budget in 64 derived; do cargo run --release --example sphere_budget -- $budget; done; done
+cargo run --release --example sphere_budget -- 1024 two_ur5e      # and two_pandas: clustered self-collision
 cargo run --release --example sphere_budget -- derived --pairs   # and 64: the pairs that overlap at rest
 ```
 

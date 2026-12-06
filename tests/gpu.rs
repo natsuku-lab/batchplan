@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    AttachedObject, CollisionWeights, Device, Error, HandConstraint, IkOptions, IkProblem,
-    Obstacle, PlanOptions, PlanProblem, Robot, RobotOptions, SdfGrid, Solved, SphereOptions, Touch,
-    Trajectory, World,
+    AttachedObject, CollisionModel, CollisionWeights, Contact, Device, Error, HandConstraint,
+    IkOptions, IkProblem, Obstacle, Part, PlanOptions, PlanProblem, Pose, Robot, RobotOptions,
+    SdfGrid, Solved, SphereOptions, Touch, Trajectory, World,
 };
 use glam::{EulerRot, Quat, Vec2, Vec3};
 
@@ -1273,4 +1273,464 @@ fn costs_after_optimizing(
         robot.name()
     );
     (start, a, b)
+}
+
+struct PublicSelfRef {
+    cost: f32,
+    smin: f32,
+    closest: Option<[String; 2]>,
+    contacts: Vec<([String; 2], f32)>,
+}
+
+/// Independent public-API all-pairs self-collision reference built from `robot.link_pose` and
+/// `robot.collision_model()` without touching any spatial cluster bounds.
+fn public_all_pairs_self(
+    robot: &Robot,
+    q: &[f32],
+    w: &CollisionWeights,
+    within: f32,
+) -> PublicSelfRef {
+    let model = robot.collision_model();
+    let links: Vec<&str> = robot.link_names();
+    let placed: Vec<Vec<(Vec3, f32)>> = links
+        .iter()
+        .map(|&name| {
+            let Some(spheres) = model.spheres.get(name) else {
+                return vec![];
+            };
+            let buf = model
+                .self_collision_buffer
+                .get(name)
+                .copied()
+                .unwrap_or(0.0);
+            let pose = robot.link_pose(q, name).expect("link exists");
+            spheres
+                .iter()
+                .map(|s| {
+                    (
+                        pose.position + pose.rotation * Vec3::new(s[0], s[1], s[2]),
+                        s[3] + buf,
+                    )
+                })
+                .collect()
+        })
+        .collect();
+    let mut cost = 0.0f32;
+    let mut smin = 1e30f32;
+    let mut closest = None;
+    let mut contacts = Vec::new();
+    for a in 0..links.len() {
+        if placed[a].is_empty() {
+            continue;
+        }
+        for b in a + 1..links.len() {
+            if placed[b].is_empty() || model.ignores(links[a], links[b]) {
+                continue;
+            }
+            let mut pair_min = 1e30f32;
+            for &(ca, ra) in &placed[a] {
+                for &(cb, rb) in &placed[b] {
+                    let d = (ca - cb).length() - ra - rb;
+                    if d < smin {
+                        smin = d;
+                        closest = Some([links[a].to_string(), links[b].to_string()]);
+                    }
+                    pair_min = pair_min.min(d);
+                    let pen = w.self_margin - d;
+                    if pen > 0.0 {
+                        cost += w.self_collision * pen * pen;
+                    }
+                }
+            }
+            if pair_min < within {
+                contacts.push(([links[a].to_string(), links[b].to_string()], pair_min));
+            }
+        }
+    }
+    contacts.sort_by(|a, b| a.1.total_cmp(&b.1));
+    PublicSelfRef {
+        cost,
+        smin,
+        closest,
+        contacts,
+    }
+}
+
+/// Multi-cluster links (> 64 spheres/link, > 64 checked link pairs so the GPU enters
+/// `self_pair_collision`) match an independent all-pairs reference and CPU across cost, gradient,
+/// exact clearance (same winning link pair), named contacts, and IK, at both multi-lane and
+/// single-lane GPU batch sizes — covering overlapping cluster bounds, links in contact, a quartic
+/// mimic joint, and a dense held object attached to a clustered link.
+#[test]
+fn clustered_links_match_all_pairs_and_cpu() {
+    let Some(_) = setup() else {
+        return;
+    };
+    let ur5e_path = common::asset("ur5e/ur_description/urdf/ur5e.urdf");
+    let one = Robot::load(
+        &ur5e_path,
+        &RobotOptions {
+            spheres: SphereOptions {
+                budget: Some(512),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .expect("dense UR5e loads");
+    let two_model = CollisionModel::assemble(&[
+        ("left_", one.collision_model()),
+        ("right_", one.collision_model()),
+    ]);
+    let arm = |prefix: &str, y: f32| Part {
+        path: ur5e_path.clone().into(),
+        prefix: prefix.into(),
+        base: Pose::new(Vec3::new(0.0, y, 0.0), Quat::IDENTITY),
+    };
+    let two_ur5e = Robot::assemble(
+        &[arm("left_", 0.35), arm("right_", -0.35)],
+        &RobotOptions {
+            ee_links: vec!["left_tool0".into(), "right_tool0".into()],
+            collision_model: Some(two_model),
+            ..Default::default()
+        },
+    )
+    .expect("dense two-UR5e assembles");
+
+    // Pick a moving link with > 64 spheres to attach a dense (> 64 spheres) held object to.
+    let clustered_link = two_ur5e
+        .collision_model()
+        .spheres
+        .iter()
+        .find(|(name, s)| !name.contains("base") && s.len() > 64)
+        .expect("two_ur5e has moving links with > 64 spheres")
+        .0
+        .clone();
+    let with_held = two_ur5e
+        .attach(&AttachedObject {
+            name: "dense_bar".into(),
+            link: clustered_link,
+            shapes: vec![Obstacle::cuboid(
+                Vec3::new(0.0, 0.06, 0.18),
+                Vec3::new(0.025, 0.025, 0.08),
+            )],
+            touch_links: vec![],
+            spheres: SphereOptions {
+                tolerance: 0.0045,
+                ..Default::default()
+            },
+            inertial: None,
+        })
+        .expect("dense bar attaches");
+    assert!(
+        with_held
+            .collision_model()
+            .spheres
+            .get("dense_bar")
+            .expect("attached spheres")
+            .len()
+            > 64,
+        "attached object must exceed 64 spheres to span multiple clusters"
+    );
+
+    // Quartic mimic-joint gripper: 80 spheres (> 64 -> 3 clusters) on four moving mimic links and
+    // two spheres on the remaining links so every link pair stays checked (> 64 pairs -> GPU
+    // `frames_in_aux` + `self_pair_collision` + `HAS_NONLINEAR_MIMICS`).
+    let mimic_path = common::asset("menagerie/robotiq_2f85/2f85.xml");
+    let bare = Robot::load(
+        &mimic_path,
+        &RobotOptions {
+            collision_model: Some(CollisionModel::default()),
+            ..Default::default()
+        },
+    )
+    .expect("2f85 loads");
+    let mimic_spheres = bare
+        .link_names()
+        .into_iter()
+        .enumerate()
+        .map(|(li, name)| {
+            let count = if li % 3 == 1 { 80 } else { 2 };
+            let list: Vec<[f32; 4]> = (0..count)
+                .map(|k| {
+                    let t = k as f32 / (count - 1).max(1) as f32;
+                    [
+                        0.008 * (t - 0.5),
+                        0.014 * (t - 0.5),
+                        0.05 * (t - 0.5),
+                        0.002 + 0.002 * t,
+                    ]
+                })
+                .collect();
+            (name.to_string(), list)
+        })
+        .collect();
+    let mimic = Robot::load(
+        &mimic_path,
+        &RobotOptions {
+            collision_model: Some(CollisionModel {
+                spheres: mimic_spheres,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .expect("clustered 2f85 loads");
+
+    let base_gpu = common::gpu(&two_ur5e).expect("GPU device");
+    let base_cpu = Device::cpu(&two_ur5e).expect("CPU device");
+    let held_gpu = base_gpu.with_robot(&with_held).expect("GPU with held");
+    let held_cpu = base_cpu.with_robot(&with_held).expect("CPU with held");
+    let mimic_gpu = common::gpu(&mimic).expect("GPU mimic");
+    let mimic_cpu = Device::cpu(&mimic).expect("CPU mimic");
+
+    let w = CollisionWeights {
+        world: 0.0,
+        self_collision: 100.0,
+        margin: 0.0,
+        self_margin: 0.02,
+    };
+    let within = 0.05;
+    let empty = [World::default()];
+
+    let cases: [(&str, &Robot, &Device, &Device, usize); 3] = [
+        ("two_ur5e", &two_ur5e, &base_cpu, &base_gpu, 4160),
+        ("two_ur5e_held", &with_held, &held_cpu, &held_gpu, 256),
+        ("2f85_mimic", &mimic, &mimic_cpu, &mimic_gpu, 256),
+    ];
+    for (label, robot, cpu, gpu, large_n) in cases {
+        let dense_links = robot
+            .collision_model()
+            .spheres
+            .values()
+            .filter(|s| s.len() > 64)
+            .count();
+        assert!(
+            dense_links >= 2,
+            "{label}: expected >= 2 links with > 64 spheres, got {dense_links}"
+        );
+        let n = robot.dof();
+        let mut rng = Rng::new(53);
+        let q: Vec<f32> = (0..large_n)
+            .flat_map(|_| {
+                (0..n)
+                    .map(|j| {
+                        rng.range(
+                            robot.lower()[j].max(-std::f32::consts::PI),
+                            robot.upper()[j].min(std::f32::consts::PI),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let iw = vec![0u32; large_n];
+        let on_cpu = cpu.upload(&empty).unwrap();
+        let on_gpu = gpu.upload(&empty).unwrap();
+
+        // Check both multi-lane (256 items <= 4096) and single-lane (`large_n` > 4096 for two_ur5e).
+        let batch_sizes: Vec<usize> = if large_n > 256 {
+            vec![256, large_n]
+        } else {
+            vec![large_n]
+        };
+        for count in batch_sizes {
+            let ec = cpu
+                .evaluate(&on_cpu, &iw[..count], &q[..count * n], &w)
+                .unwrap();
+            let eg = gpu
+                .evaluate(&on_gpu, &iw[..count], &q[..count * n], &w)
+                .unwrap();
+            let (mut worst_s, mut worst_c, mut worst_g) = (0.0f32, 0.0f32, 0.0f32);
+            let mut colliding = 0usize;
+            for i in 0..count {
+                worst_s = worst_s.max((ec.self_clearance[i] - eg.self_clearance[i]).abs());
+                worst_c = worst_c.max((ec.cost[i] - eg.cost[i]).abs() / ec.cost[i].abs().max(1.0));
+                let (ga, gb) = (
+                    &ec.gradient[i * n..(i + 1) * n],
+                    &eg.gradient[i * n..(i + 1) * n],
+                );
+                let norm = ga.iter().map(|v| v * v).sum::<f32>().sqrt().max(1.0);
+                let diff = ga
+                    .iter()
+                    .zip(gb)
+                    .map(|(x, y)| (x - y).powi(2))
+                    .sum::<f32>()
+                    .sqrt();
+                worst_g = worst_g.max(diff / norm);
+                colliding += usize::from(ec.self_clearance[i] < 0.0);
+            }
+            assert!(
+                colliding >= count / 10,
+                "{label} ({count}): only {colliding} colliding configs"
+            );
+            assert!(
+                worst_s < 1e-4 && worst_c < 1e-3 && worst_g < 1e-3,
+                "{label} ({count}): CPU vs GPU diff: self {worst_s:.2e}, cost {worst_c:.2e}, grad {worst_g:.2e}"
+            );
+
+            // Independent all-pairs reference + named contacts on the first 64 configurations.
+            if count == 256 {
+                let check_n = 64;
+                // Wide self_margin keeps link bounding spheres from standing in for positive
+                // clearances, so every configuration reports its exact closest sphere-pair gap.
+                let exact_w = CollisionWeights {
+                    self_margin: 10.0,
+                    ..CollisionWeights::NONE
+                };
+                let exc = cpu
+                    .evaluate(&on_cpu, &iw[..check_n], &q[..check_n * n], &exact_w)
+                    .unwrap();
+                let exg = gpu
+                    .evaluate(&on_gpu, &iw[..check_n], &q[..check_n * n], &exact_w)
+                    .unwrap();
+                let cpu_contacts = cpu
+                    .contacts(&on_cpu, &iw[..check_n], &q[..check_n * n], within)
+                    .unwrap();
+                let gpu_contacts = gpu
+                    .contacts(&on_gpu, &iw[..check_n], &q[..check_n * n], within)
+                    .unwrap();
+                let mut ref_hits = 0usize;
+                for i in 0..check_n {
+                    let PublicSelfRef {
+                        cost: ref_cost,
+                        smin: ref_smin,
+                        closest: ref_closest,
+                        contacts: ref_contacts,
+                    } = public_all_pairs_self(robot, &q[i * n..(i + 1) * n], &w, within);
+                    ref_hits += usize::from(ref_smin < 0.0);
+                    assert!(
+                        (exc.self_clearance[i] - ref_smin).abs() < 1e-4
+                            && (exg.self_clearance[i] - ref_smin).abs() < 1e-4,
+                        "{label}[{i}]: exact self_clearance cpu={} gpu={} ref={ref_smin}",
+                        exc.self_clearance[i],
+                        exg.self_clearance[i]
+                    );
+                    if ref_smin <= w.self_margin {
+                        assert!(
+                            (ec.self_clearance[i] - ref_smin).abs() < 1e-4
+                                && (eg.self_clearance[i] - ref_smin).abs() < 1e-4,
+                            "{label}[{i}]: self_clearance cpu={} gpu={} ref={ref_smin}",
+                            ec.self_clearance[i],
+                            eg.self_clearance[i]
+                        );
+                    }
+                    let tol = 1e-3 * ref_cost.abs().max(1.0);
+                    assert!(
+                        (ec.cost[i] - ref_cost).abs() <= tol
+                            && (eg.cost[i] - ref_cost).abs() <= tol,
+                        "{label}[{i}]: cost cpu={} gpu={} ref={ref_cost}",
+                        ec.cost[i],
+                        eg.cost[i]
+                    );
+                    let ref_map: std::collections::BTreeMap<&[String; 2], f32> =
+                        ref_contacts.iter().map(|(l, d)| (l, *d)).collect();
+                    for (dev_name, list) in [("cpu", &cpu_contacts[i]), ("gpu", &gpu_contacts[i])] {
+                        assert_eq!(
+                            list.len(),
+                            ref_contacts.len(),
+                            "{label}[{i}] ({dev_name}): contact count mismatch"
+                        );
+                        let mut prev = f32::NEG_INFINITY;
+                        let mut seen = std::collections::BTreeSet::new();
+                        for got in list {
+                            match got {
+                                Contact::SelfCollision { links, distance } => {
+                                    assert!(
+                                        *distance >= prev - 1e-6,
+                                        "{label}[{i}] ({dev_name}): contacts out of order ({distance} < {prev})"
+                                    );
+                                    prev = *distance;
+                                    assert!(
+                                        seen.insert(links),
+                                        "{label}[{i}] ({dev_name}): duplicate contact {links:?}"
+                                    );
+                                    let exp_dist = ref_map.get(links).unwrap_or_else(|| {
+                                        panic!("{label}[{i}] ({dev_name}): unexpected contact {links:?}")
+                                    });
+                                    assert!(
+                                        (*distance - *exp_dist).abs() < 1e-4,
+                                        "{label}[{i}] ({dev_name}): {links:?} {distance} vs {exp_dist}"
+                                    );
+                                }
+                                Contact::World { .. } => panic!("empty world has world contact"),
+                                other => panic!("unexpected contact variant: {other:?}"),
+                            }
+                        }
+                        if ref_smin < within {
+                            let exp_pair = ref_closest.as_ref().expect("closest pair exists");
+                            let has_min = list.iter().any(|c| match c {
+                                Contact::SelfCollision { links, distance } => {
+                                    links == exp_pair && (*distance - ref_smin).abs() < 1e-4
+                                }
+                                Contact::World { .. } => false,
+                                _ => false,
+                            });
+                            assert!(
+                                has_min,
+                                "{label}[{i}] ({dev_name}): nearest pair {exp_pair:?} missing at {ref_smin}"
+                            );
+                        }
+                    }
+                }
+                assert!(
+                    ref_hits >= 5,
+                    "{label}: only {ref_hits} of {check_n} checked configs in contact"
+                );
+            }
+        }
+    }
+
+    // Exercise `ik_main` (`clearance=false`, `ik_only=true`) on the clustered two-arm robot.
+    let on_cpu = base_cpu.upload(&empty).unwrap();
+    let on_gpu = base_gpu.upload(&empty).unwrap();
+    let mut rng = Rng::new(71);
+    let n = two_ur5e.dof();
+    let pool_n = 512usize;
+    let pool_q: Vec<f32> = (0..pool_n)
+        .flat_map(|_| {
+            (0..n)
+                .map(|j| rng.range(two_ur5e.lower()[j].max(-3.0), two_ur5e.upper()[j].min(3.0)))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let pool_iw = vec![0u32; pool_n];
+    let pool_eval = base_cpu
+        .evaluate(&on_cpu, &pool_iw, &pool_q, &CollisionWeights::NONE)
+        .unwrap();
+    let problems: Vec<IkProblem> = pool_eval
+        .self_clearance
+        .iter()
+        .enumerate()
+        .filter(|&(_, c)| *c > 0.005)
+        .take(16)
+        .map(|(i, _)| {
+            let q = &pool_q[i * n..(i + 1) * n];
+            IkProblem {
+                targets: vec![Some(two_ur5e.ee_pose(q, 0)), None],
+                ..IkProblem::new(0, Pose::IDENTITY)
+            }
+        })
+        .collect();
+    assert_eq!(
+        problems.len(),
+        16,
+        "expected at least 16 self-collision-free configs among {pool_n} samples"
+    );
+    let ik_o = IkOptions::default();
+    let ik_c = batchplan::solve_ik(&base_cpu, &on_cpu, &problems, &ik_o).unwrap();
+    let ik_g = batchplan::solve_ik(&base_gpu, &on_gpu, &problems, &ik_o).unwrap();
+    let solved_c = ik_c.solved().count();
+    let solved_g = ik_g.solved().count();
+    assert!(
+        solved_c >= 12 && solved_g >= 12,
+        "clustered two_ur5e IK solved {solved_c} on CPU and {solved_g} on GPU of 16"
+    );
+    for sol in ik_g.solved() {
+        let ref_smin =
+            public_all_pairs_self(&two_ur5e, sol.solution, &CollisionWeights::NONE, 0.0).smin;
+        assert!(
+            ref_smin >= -1e-4,
+            "GPU IK solution collides on all-pairs reference: self_clearance = {ref_smin}"
+        );
+    }
 }

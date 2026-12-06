@@ -454,6 +454,60 @@ impl Default for RobotOptions {
     }
 }
 
+/// Maximum spheres per spatial bounding cluster on a link (four `SHARED_LANES` GPU passes per full
+/// cluster). Measured across 8, 16, 32 and 64 on both RADV (Radeon 8060S) and Metal (M3 Max):
+/// 32 beat 8, 16 and 64 on GPU IK by 5–15% while matching 16 on CPU within 1%.
+pub(crate) const CLUSTER_SIZE: usize = 32;
+/// Links with at most this many spheres stay a single un-reordered cluster, so small robots keep
+/// their exact sphere order and medium links avoid tiny trailing clusters (33–64 sphere links
+/// measured ~8% slower split into two clusters than kept as one on RADV).
+pub(crate) const CLUSTER_MIN: usize = 2 * CLUSTER_SIZE;
+
+/// Spatially partitions `spheres` in place into balanced `CLUSTER_SIZE`-aligned chunks by
+/// recursive median split along the longest centre span.
+fn sort_spatial(spheres: &mut [CollisionSphere]) {
+    let n = spheres.len();
+    if n <= CLUSTER_SIZE {
+        return;
+    }
+    let (lo, hi) = spheres.iter().fold(
+        (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+        |(lo, hi), s| (lo.min(s.center), hi.max(s.center)),
+    );
+    let span = hi - lo;
+    let axis = if span.y > span.x && span.y >= span.z {
+        1
+    } else if span.z > span.x && span.z > span.y {
+        2
+    } else {
+        0
+    };
+    let blocks = n.div_ceil(CLUSTER_SIZE);
+    let mid = (blocks / 2) * CLUSTER_SIZE;
+    spheres.select_nth_unstable_by(mid, |a, b| {
+        a.center[axis]
+            .total_cmp(&b.center[axis])
+            .then_with(|| a.center.x.total_cmp(&b.center.x))
+            .then_with(|| a.center.y.total_cmp(&b.center.y))
+            .then_with(|| a.center.z.total_cmp(&b.center.z))
+            .then_with(|| a.radius.total_cmp(&b.radius))
+    });
+    let (left, right) = spheres.split_at_mut(mid);
+    sort_spatial(left);
+    sort_spatial(right);
+}
+
+/// Sphere around all of `spheres` and their self-collision buffers where positive, in their
+/// link's frame (`[x, y, z, radius]`).
+fn bounding_sphere(spheres: &[CollisionSphere]) -> [f32; 4] {
+    let center = spheres.iter().map(|s| s.center).sum::<Vec3>() / spheres.len().max(1) as f32;
+    let radius = spheres
+        .iter()
+        .map(|s| (s.center - center).length() + s.radius + s.self_buffer.max(0.0))
+        .fold(0.0, f32::max);
+    [center.x, center.y, center.z, radius]
+}
+
 /// A robot's kinematic tree and collision-sphere model. Immutable once loaded.
 #[derive(Clone, Debug)]
 pub struct Robot {
@@ -482,6 +536,13 @@ pub struct Robot {
     pub(crate) link_bounds: Vec<[f32; 4]>,
     /// Per link: its collision spheres, `first..first + count` of `spheres`.
     pub(crate) sphere_ranges: Vec<[u32; 2]>,
+    /// Spatial sub-clusters of each link's spheres (at most [`CLUSTER_SIZE`] spheres per cluster,
+    /// link frame centre and radius), indexed by `cluster_ranges`.
+    pub(crate) link_clusters: Vec<[f32; 4]>,
+    /// Per link: its spatial clusters, `first..first + count` of `link_clusters`.
+    pub(crate) cluster_ranges: Vec<[u32; 2]>,
+    /// Whether any link spans more than one spatial cluster (`> CLUSTER_MIN` spheres).
+    pub(crate) has_clusters: bool,
     /// Links whose frames are the IK target frames, one per hand.
     pub(crate) ee_links: Vec<usize>,
     /// Per hand, the finger links `RobotOptions::finger_links` names, if it names any.
@@ -502,7 +563,7 @@ pub struct Robot {
     /// ([`spheres::IgnoreReason::Model`]).
     ignore_reasons: BTreeMap<[String; 2], spheres::IgnoreReason>,
     /// Names of attached objects, each a fixed link at the end of `links`.
-    attached: Vec<String>,
+    pub(crate) attached: Vec<String>,
     /// The links locked joints move.
     locked: Vec<LockedLink>,
     /// The descriptions it was loaded from.
@@ -1003,12 +1064,17 @@ impl Robot {
             );
         }
         let mut spheres = vec![];
+        let mut sphere_ranges = Vec::with_capacity(self.links.len());
+        let mut link_bounds = Vec::with_capacity(self.links.len());
+        let mut link_clusters = vec![];
+        let mut cluster_ranges = Vec::with_capacity(self.links.len());
         for (li, link) in self.links.iter().enumerate() {
             let buffer = model
                 .self_collision_buffer
                 .get(&link.name)
                 .copied()
                 .unwrap_or(0.0);
+            let first = spheres.len();
             for s in model.spheres.get(&link.name).into_iter().flatten() {
                 spheres.push(CollisionSphere {
                     link: li,
@@ -1017,6 +1083,24 @@ impl Robot {
                     self_buffer: buffer,
                 });
             }
+            let own = &mut spheres[first..];
+            let count = own.len();
+            if count > CLUSTER_MIN {
+                sort_spatial(own);
+            }
+            sphere_ranges.push([if count > 0 { first as u32 } else { 0 }, count as u32]);
+            let bound = bounding_sphere(own);
+            link_bounds.push(bound);
+            let first_cluster = link_clusters.len() as u32;
+            if count > CLUSTER_MIN {
+                for chunk in own.chunks(CLUSTER_SIZE) {
+                    link_clusters.push(bounding_sphere(chunk));
+                }
+            } else if count > 0 {
+                link_clusters.push(bound);
+            }
+            let n_clusters = link_clusters.len() as u32 - first_cluster;
+            cluster_ranges.push([first_cluster, n_clusters]);
         }
         let mut ignore = HashSet::new();
         for (a, others) in &model.self_collision_ignore {
@@ -1028,51 +1112,47 @@ impl Robot {
         }
         // Sphere pairs grouped by link pair, so a pair of links whose bounding spheres are apart
         // skips all of them.
-        let held = &spheres;
-        let on = |link: usize| (0..held.len()).filter(move |&s| held[s].link == link);
         let (mut self_pairs, mut self_link_pairs) = (vec![], vec![]);
-        for la in 0..self.links.len() {
-            for lb in la + 1..self.links.len() {
-                if ignore.contains(&(la, lb)) {
+        for (la, &[fa, ca]) in sphere_ranges.iter().enumerate() {
+            if ca == 0 {
+                continue;
+            }
+            for (lb, &[fb, cb]) in sphere_ranges.iter().enumerate().skip(la + 1) {
+                if cb == 0 || ignore.contains(&(la, lb)) {
                     continue;
                 }
                 let first = self_pairs.len();
-                for a in on(la) {
-                    self_pairs.extend(on(lb).map(|b| [a as u32, b as u32]));
+                for a in fa..fa + ca {
+                    self_pairs.extend((fb..fb + cb).map(|b| [a, b]));
                 }
-                if self_pairs.len() > first {
-                    let count = (self_pairs.len() - first) as u32;
-                    self_link_pairs.push(LinkPair {
-                        a: la as u32,
-                        b: lb as u32,
-                        first: first as u32,
-                        count,
-                    });
-                }
+                let count = (self_pairs.len() - first) as u32;
+                self_link_pairs.push(LinkPair {
+                    a: la as u32,
+                    b: lb as u32,
+                    first: first as u32,
+                    count,
+                });
             }
         }
-        self.link_bounds = (0..self.links.len())
-            .map(|link| {
-                let own: Vec<&CollisionSphere> = on(link).map(|s| &held[s]).collect();
-                let center = own.iter().map(|s| s.center).sum::<Vec3>() / own.len().max(1) as f32;
-                // Every sphere whole, for the world's checks, and with its self-collision buffer
-                // where that widens it, for the robot's own: a buffer that narrows a sphere must
-                // not narrow what the world's checks rule a link out by.
-                let radius = own
-                    .iter()
-                    .map(|s| (s.center - center).length() + s.radius + s.self_buffer.max(0.0))
-                    .fold(0.0, f32::max);
-                [center.x, center.y, center.z, radius]
-            })
-            .collect();
-        self.sphere_ranges = (0..self.links.len())
-            .map(|link| [on(link).next().unwrap_or(0) as u32, on(link).count() as u32])
-            .collect();
+        self.has_clusters = cluster_ranges.iter().any(|&[_, n]| n > 1);
+        self.link_bounds = link_bounds;
+        self.sphere_ranges = sphere_ranges;
+        self.link_clusters = link_clusters;
+        self.cluster_ranges = cluster_ranges;
         self.spheres = spheres;
         self.self_pairs = self_pairs;
         self.self_link_pairs = self_link_pairs;
         self.collision_model = model;
         Ok(())
+    }
+
+    /// Whether any non-attached link spans multiple spatial clusters (`> CLUSTER_MIN` spheres).
+    /// Checked independently of attached objects so attaching an object of any size never flips a
+    /// robot between unrolled and stored-frame GPU kernels.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn has_robot_clusters(&self) -> bool {
+        let own = self.links.len() - self.attached.len();
+        self.cluster_ranges[..own].iter().any(|&[_, n]| n > 1)
     }
 
     /// This robot holding `object`, fixed to one of its links ([`Robot::detach`] lets go). Errors
@@ -2752,6 +2832,9 @@ fn kinematics(desc: &RobotDescription, o: &RobotOptions) -> Result<Robot> {
         self_link_pairs: vec![],
         link_bounds: vec![],
         sphere_ranges: vec![],
+        link_clusters: vec![],
+        cluster_ranges: vec![],
+        has_clusters: false,
         ee_links,
         fingers,
         default_q,

@@ -11,8 +11,10 @@
 //! so both budgets solve the same problems. Every world is empty, so what is checked is the robot
 //! against itself. Compare the two budgets by running them in turn.
 //!
-//!   cargo run --release --example sphere_budget -- <64|derived> [robot] [--pairs]
+//!   cargo run --release --example sphere_budget -- <derived|N> [robot] [--pairs]
 //!
+//! Budgets: `derived` (SphereOptions::budget None) or any positive sphere count `N` (such as `64`,
+//! or `1024` to put multiple spatial clusters on each arm's links).
 //! Robots: two_ur5e, two_pandas, ur5e_2f85; without one, each in turn.
 
 #[path = "common/mod.rs"]
@@ -190,9 +192,17 @@ fn timings(
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let budget = match args.first().map(String::as_str) {
-        Some("64") => Some(64),
         Some("derived") => None,
-        _ => anyhow::bail!("the first argument is the budget: 64 or derived"),
+        Some(n) => {
+            let parsed: usize = n
+                .parse()
+                .map_err(|_| anyhow::anyhow!("the first argument is the budget: derived or a positive sphere count, got '{n}'"))?;
+            anyhow::ensure!(parsed > 0, "the sphere budget must be positive");
+            Some(parsed)
+        }
+        None => {
+            anyhow::bail!("the first argument is the budget: derived or a positive sphere count")
+        }
     };
     let pairs = args.iter().any(|a| a == "--pairs");
     let named: Vec<&str> = args[1..]
@@ -217,8 +227,9 @@ fn main() -> Result<()> {
         let mut overhangs: Vec<f32> = q.links.iter().map(|l| l.overhang).collect();
         overhangs.sort_by(f32::total_cmp);
         let spheres: usize = q.links.iter().map(|l| l.spheres).sum();
+        let max_link: usize = q.links.iter().map(|l| l.spheres).max().unwrap_or(0);
         let mut line = format!(
-            "budget {name} budget={} derived={} spheres={spheres} overhang_max_mm={:.1} \
+            "budget {name} budget={} derived={} spheres={spheres} max_link={max_link} overhang_max_mm={:.1} \
              overhang_median_mm={:.1} load_ms={load_ms:.0}",
             derived.spheres,
             derived.derived,

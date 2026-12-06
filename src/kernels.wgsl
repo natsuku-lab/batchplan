@@ -2,10 +2,10 @@
 // Mirrors src/cpu.rs function for function. gpu.rs prepends the constants (obstacle kinds,
 // MAX_HISTORY, LINE_STEPS and line_search) and the shared structs (Params, Link, Sphere, Obstacle),
 // generated from their Rust definitions so the two sides cannot drift apart, and the code written
-// for the robot (`robot_wgsl`): MAX_DOF, FRAMES_IN_AUX, HANDS, fk(cfg), fk_barrier(),
-// ee_pos(cfg, h), ee_rot(cfg, h), ee_jacobian(cfg, h), mark_moving(h), collision(cfg, ...), and
-// STACKED with the sizes of the system IK solves for hands that share joints (STACK, STACK_JAC4,
-// STACK_CHOL).
+// for the robot (`robot_wgsl`): MAX_DOF, FRAMES_IN_AUX, CLUSTER_SIZE, N_LINK_PAIRS, HAS_CLUSTERS,
+// HAS_NONLINEAR_MIMICS, HANDS, fk(cfg), fk_barrier(), ee_pos(cfg, h), ee_rot(cfg, h),
+// ee_jacobian(cfg, h), mark_moving(h), set_move_mask(), collision(cfg, ...), and STACKED with the
+// sizes of the system IK solves for hands that share joints (STACK, STACK_JAC4, STACK_CHOL).
 
 @group(0) @binding(0) var<uniform> P: Params;
 @group(0) @binding(1) var<storage, read> links: array<Link>;
@@ -470,6 +470,7 @@ fn load_goals(item: u32, target_base: u32) {
             }
         }
     }
+    set_move_mask();
 }
 
 // One damped-least-squares step toward the targeted hands' poses, then a collision push in the
@@ -489,7 +490,7 @@ fn ik_step(cfg: u32, valid: bool, target_base: u32, world: u32, lid: u32, lane: 
             grad[j] = 0.0;
         }
         if (!FRAMES_IN_AUX || valid) {
-            collision(cfg, world, P.w_world, P.w_self, P.margin, P.self_margin, true, lane);
+            collision(cfg, world, P.w_world, P.w_self, P.margin, P.self_margin, true, false, true, lane);
         }
         group_grad(lid);
     }
@@ -680,12 +681,14 @@ fn group_grad(lid: u32) {
     }
 }
 
-// Gives every lane of a configuration the configuration its first lane has in `q`.
+// Gives every lane of a configuration the configuration its first lane has in `q` (skipped where
+// only lane 0 runs FK and no non-linear mimic joint reads `q` in other lanes).
 fn lead(lid: u32) {
     let lanes = LANES;
-    if (lanes == 1u) {
+    if (lanes == 1u || (FRAMES_IN_AUX && !HAS_NONLINEAR_MIMICS)) {
         return;
     }
+    let first = (lid & ~(lanes - 1u)) * STAGED;
     for (var c = 0u; c < STAGES; c++) {
         let base = c * STAGED;
         workgroupBarrier();
@@ -695,7 +698,6 @@ fn lead(lid: u32) {
             }
         }
         workgroupBarrier();
-        let first = (lid & ~(lanes - 1u)) * STAGED;
         for (var j = 0u; j < STAGED; j++) {
             if (base + j < MAX_DOF) {
                 q[min(base + j, MAX_DOF - 1u)] = grads[first + j];
@@ -715,8 +717,12 @@ fn evaluate_main(
     let item = at.x;
     let valid = at.z == 1u;
     let n = MAX_DOF;
+    if (!FRAMES_IN_AUX || HAS_NONLINEAR_MIMICS || (valid && at.y == 0u)) {
+        for (var j = 0u; j < n; j++) {
+            q[j] = qbuf[item * n + j];
+        }
+    }
     for (var j = 0u; j < n; j++) {
-        q[j] = qbuf[item * n + j];
         grad[j] = 0.0;
     }
     if (!FRAMES_IN_AUX || (valid && at.y == 0u)) {
@@ -725,7 +731,7 @@ fn evaluate_main(
     fk_barrier();
     var part = vec3<f32>(0.0, FAR, FAR);
     if (!FRAMES_IN_AUX || valid) {
-        part = collision(at.x, item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, true, at.y);
+        part = collision(at.x, item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, true, true, false, at.y);
     }
     let c = group_collision(lid, part);
     group_grad(lid);
@@ -762,16 +768,16 @@ fn clearance_main(
     let item = item_of(at.x);
     let valid = at.z == 1u;
     let n = MAX_DOF;
-    for (var j = 0u; j < n; j++) {
-        q[j] = qbuf[item * n + j];
-    }
     if (!FRAMES_IN_AUX || (valid && at.y == 0u)) {
+        for (var j = 0u; j < n; j++) {
+            q[j] = qbuf[item * n + j];
+        }
         fk(at.x);
     }
     fk_barrier();
     var part = vec3<f32>(0.0, FAR, FAR);
     if (!FRAMES_IN_AUX || valid) {
-        part = collision(at.x, item_world[item], 0.0, 0.0, 0.0, 0.0, false, at.y);
+        part = collision(at.x, item_world[item], 0.0, 0.0, 0.0, 0.0, false, true, false, at.y);
     }
     let c = group_collision(lid, part);
     if (valid && at.y == 0u) {
@@ -793,8 +799,10 @@ fn ik_main(
     let item = item_of(at.x);
     let valid = at.z == 1u;
     let n = MAX_DOF;
-    for (var j = 0u; j < n; j++) {
-        q[j] = qbuf[item * n + j];
+    if (!FRAMES_IN_AUX || HAS_NONLINEAR_MIMICS || (valid && at.y == 0u)) {
+        for (var j = 0u; j < n; j++) {
+            q[j] = qbuf[item * n + j];
+        }
     }
     let world = item_world[item];
     let target_base = target_offset(item, 0u);
@@ -1105,18 +1113,16 @@ fn traj_costs(
         for (var c = 0u; c < line_steps; c++) {
             let alpha = line_search(c);
             var part = vec3<f32>(0.0);
-            if (going) {
+            if (going && at.y == 0u) {
                 for (var j = 0u; j < MAX_DOF; j++) {
                     q[j] = w.x * candidate(item, span, j, alpha) + w.y * candidate(item, span + 1u, j, alpha)
                         + w.z * candidate(item, span + 2u, j, alpha) + w.w * candidate(item, span + 3u, j, alpha);
                 }
-                if (at.y == 0u) {
-                    fk(at.x);
-                }
+                fk(at.x);
             }
             fk_barrier();
             if (going) {
-                part = collision(at.x, item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, false, at.y);
+                part = collision(at.x, item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, false, false, false, at.y);
                 if (CONSTRAINED && at.y == 0u) {
                     part.x += constraint_cost(at.x, item, false);
                 }
@@ -1144,7 +1150,7 @@ fn traj_costs(
                     + w.z * candidate(item, span + 2u, j, alpha) + w.w * candidate(item, span + 3u, j, alpha);
             }
             fk(at.x);
-            part = collision(at.x, item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, false, at.y);
+            part = collision(at.x, item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, false, false, false, at.y);
             if (CONSTRAINED && at.y == 0u) {
                 part.x += constraint_cost(at.x, item, false);
             }
@@ -1395,7 +1401,7 @@ fn lbfgs_direction(
 
 // Configuration `cfg`'s collision gradient, and its constraints' if CONSTRAINED, into `grad`.
 fn sample_gradient(cfg: u32, item: u32, lane: u32) {
-    collision(cfg, item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, true, lane);
+    collision(cfg, item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, true, false, false, lane);
     if (CONSTRAINED && lane == 0u) {
         _ = constraint_cost(cfg, item, true);
     }
@@ -1423,8 +1429,10 @@ fn traj_samples(
         grad[j] = 0.0;
     }
     if (going) {
-        for (var j = 0u; j < n; j++) {
-            q[j] = w.x * qbuf[base + j] + w.y * qbuf[base + n + j] + w.z * qbuf[base + 2u * n + j] + w.w * qbuf[base + 3u * n + j];
+        if (!FRAMES_IN_AUX || HAS_NONLINEAR_MIMICS || at.y == 0u) {
+            for (var j = 0u; j < n; j++) {
+                q[j] = w.x * qbuf[base + j] + w.y * qbuf[base + n + j] + w.z * qbuf[base + 2u * n + j] + w.w * qbuf[base + 3u * n + j];
+            }
         }
         if (!FRAMES_IN_AUX || at.y == 0u) {
             fk(at.x);

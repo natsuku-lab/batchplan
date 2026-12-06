@@ -88,6 +88,19 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   more than eight, as the 64 seeds IK draws for one problem. Batches of more than 1,024 go to the
   threads as before, except on a device of one thread, which checks every batch on the calling
   thread: its one thread would do the same work after the handoff. Results are the same to the bit.
+- Self-collision groups links with more than 64 collision spheres into 32-sphere spatial bounding
+  clusters on both CPU (scalar and SIMD lanes) and GPU, and evaluates stored-frame GPU
+  self-collision in the tighter link's local frame (entering stored frames whenever a robot has
+  more than 64 checked link pairs or a non-attached link with more than 64 spheres). On multi-hand
+  clustered robots, single-hand IK also skips immobile links and pairs via a 32-bit moving-joint
+  mask; held objects of any sphere or cluster count share the same compiled GPU shaders. On
+  `examples/sphere_budget.rs -- 1024`, two UR5e arms (1,020 spheres, up to 178 on a link) speed up
+  by 8.5×/7.6× on GPU `evaluate` and 9.0×/10.6× on GPU IK (Radeon 8060S / M3 Max Metal), and
+  4.6×/4.5× on CPU `evaluate` and 3.1×/3.4× on CPU IK; two Pandas (1,019 spheres, up to 104 on a
+  link) speed up by 3.6×/3.2× on GPU `evaluate` and 4.2×/4.2× on GPU IK. Results stay equivalent
+  within `f32` rounding, moving for robots with more than 64 spheres on a link on CPU (whose
+  spheres are spatially reordered and summed by cluster) and for robots with stored frames on GPU;
+  robots with at most 64 link pairs and at most 64 spheres per link are unchanged to the bit.
 
 ### Fixed
 

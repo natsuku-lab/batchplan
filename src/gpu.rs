@@ -20,7 +20,7 @@ use crate::edges::Search;
 use crate::error::{Error, Result};
 use crate::ik::IkOptions;
 use crate::lanes::Lanes;
-use crate::robot::{JointKind, Robot};
+use crate::robot::{CLUSTER_SIZE, JointKind, Robot};
 use crate::sdf::{self, DepthImage, Layout, Occlusion, Occupancy, RobotMask, SdfGrid, Weighing};
 use crate::trajopt::{self, LINE_SEARCH, MAX_HISTORY, PlanOptions};
 use crate::types::{JointPaths, Pose};
@@ -136,11 +136,11 @@ shader_struct! {
 }
 
 shader_struct! {
-    /// One kinematic link: joint origin rotation columns and translation, and joint axis. A moving
-    /// joint's value is its curve of `q[dof]`, `trans.w + axis.w x + curve.x x² + curve.y x³ +
-    /// curve.z x⁴` (`x` itself unless it mimics another joint).
-    /// `bound` is the sphere (center in the link frame, radius) around the link's collision spheres
-    /// and their self-collision buffers, which are spheres
+    /// One kinematic link: joint origin rotation columns (`c0.w` holds the link's self-collision
+    /// buffer) and translation, and joint axis. A moving joint's value is its curve of `q[dof]`,
+    /// `trans.w + axis.w x + curve.x x² + curve.y x³ + curve.z x⁴` (`x` itself unless it mimics
+    /// another joint). `bound` is the sphere (center in the link frame, radius) around the link's
+    /// collision spheres and their self-collision buffers, which are spheres
     /// `first_sphere..first_sphere + n_spheres`.
     /// `parent` packs the parent link index in its low 16 bits (`0xffff` at a root) and the
     /// link's compact frame slot in its high 16 bits; `joint_info` packs the joint kind in its low
@@ -153,7 +153,9 @@ shader_struct! {
 }
 
 shader_struct! {
-    /// Collision sphere: center xyz and radius in `c`.
+    /// Collision sphere: center xyz and radius in `c`, plus `self_buf` for self-collision.
+    /// Per-link spatial cluster bounding spheres follow the links' spheres in the same buffer
+    /// (`self_buf` zero, radius already including any positive self-collision buffer).
     GpuSphere => Sphere { c: Vec4, self_buf: f32, pad0: u32, pad1: u32, pad2: u32 }
 }
 
@@ -344,8 +346,20 @@ fn wg_frame_bytes(n_stored: usize) -> usize {
 /// UR5es 0.69 against 1.08) and mixed on an M4 Pro: IK with the push at 10 targets for two Pandas
 /// 5.00 against 4.46 ms, but their plans of 16 problems 112.7 against 128.3 and four UR5es'
 /// `evaluate` of 4,096 1.70 against 2.38.
+/// Whether `robot`'s GPU kernels store placed link frames in `aux` (or `wg_frames`) and loop over
+/// `self_link_pairs` instead of unrolling one block per pair: true when a robot has more than
+/// `UNROLLED_LINK_PAIRS` checked link pairs, or when any of its own (non-attached) links spans
+/// multiple spatial clusters (`> CLUSTER_MIN` spheres). Checking `has_robot_clusters()` lets
+/// high-sphere robots with `<= 64` link pairs (such as two UR5e arms a metre apart at budget
+/// 1,024, 60 pairs: GPU `evaluate` 176 → 20.7 ms on RADV and 399 → 52.3 ms on Metal, GPU IK
+/// 197 → 21.9 ms and 388 → 36.7 ms) take the clustered relative-frame path without changing a bare
+/// robot's kernel layout when an object of any size is attached.
+fn uses_frames(robot: &Robot) -> bool {
+    robot.self_link_pairs.len() > UNROLLED_LINK_PAIRS || robot.has_robot_clusters()
+}
+
 fn use_wg_frames(robot: &Robot, staged: usize, room: u32) -> bool {
-    if robot.self_link_pairs.len() <= UNROLLED_LINK_PAIRS {
+    if !uses_frames(robot) {
         return false;
     }
     let (_, n_stored) = stored_links(robot);
@@ -377,7 +391,7 @@ fn robot_wgsl_inner(robot: &Robot, wg_frames: bool, guarded: bool) -> String {
     let nl = links.len();
     let dof = robot.dof();
     let pairs = robot.self_link_pairs.len();
-    let frames_in_aux = pairs > UNROLLED_LINK_PAIRS;
+    let frames_in_aux = uses_frames(robot);
     let wg_frames = frames_in_aux && wg_frames;
     let (link_slots, n_stored) = stored_links(robot);
     let mut w =
@@ -400,6 +414,18 @@ fn robot_wgsl_inner(robot: &Robot, wg_frames: bool, guarded: bool) -> String {
                 .map(|(d, _)| (i, d))
         })
         .collect();
+    let has_nonlinear_mimics = !nonlinear_links.is_empty();
+    // Emit the clustered relative-frame helper when frames live in `aux` and either a link spans
+    // multiple clusters or an object is attached: keeping `!robot.attached.is_empty()` in the
+    // predicate ensures attaching a small vs multi-cluster object produces identical WGSL and never
+    // recompiles shaders, while single-cluster bare robots stay on `!HAS_CLUSTERS` so multi-lane
+    // kernels keep their flat-pair loop (measured +0.34–0.65 ms slower on Metal two-Pandas at 1
+    // and 10 targets when `self_pair_collision` was live in multi-lane `ik_main`).
+    let clustered = frames_in_aux && (robot.has_clusters || !robot.attached.is_empty());
+    let _ = writeln!(
+        w,
+        "const CLUSTER_SIZE: u32 = {CLUSTER_SIZE}u;\nconst N_LINK_PAIRS: u32 = {pairs}u;\nconst HAS_CLUSTERS: bool = {clustered};\nconst HAS_NONLINEAR_MIMICS: bool = {has_nonlinear_mimics};"
+    );
     let rate = |i: usize| {
         if !nonlinear(i) {
             format!("links[{i}u].axis.w")
@@ -1064,13 +1090,264 @@ fn link_world_collision(
         }
     }
 
+    if frames_in_aux && pairs > 0 {
+        w += r"
+struct SelfPair {
+    cost: f32,
+    smin: f32,
+    f: vec3<f32>,
+    m: vec3<f32>,
+    hit: bool,
+}
+
+// Self-collision between links `la_in` and `lb_in`, whose link bounding spheres cleared `gate`.
+// Tests the looser link's spatial clusters (when `HAS_CLUSTERS`) and spheres against the tighter
+// link's bounds (matching cpu.rs and lanes.rs) in the tighter link's local frame so inner spheres
+// need no transform and the accumulated wrench transforms back to world once. Returns force and
+// moment about the origin on `lb_in` (`la_in` takes `-f`, `-m`).
+fn self_pair_collision(
+    la_in: u32,
+    lb_in: u32,
+    ra_in: mat3x3<f32>,
+    pa_in: vec3<f32>,
+    rb_in: mat3x3<f32>,
+    pb_in: vec3<f32>,
+    gate: f32,
+    w_self: f32,
+    self_margin: f32,
+    smin_in: f32,
+    gradient: bool,
+    clearance: bool,
+    lane: u32,
+) -> SelfPair {
+    var res = SelfPair(0.0, smin_in, vec3<f32>(0.0), vec3<f32>(0.0), false);
+    let swap = links[la_in].bound.w < links[lb_in].bound.w;
+    var la = la_in;
+    var lb = lb_in;
+    var ra = ra_in;
+    var pa = pa_in;
+    var rb = rb_in;
+    var pb = pb_in;
+    if (swap) {
+        la = lb_in;
+        lb = la_in;
+        ra = rb_in;
+        pa = pb_in;
+        rb = ra_in;
+        pb = pa_in;
+    }
+    let rbt = transpose(rb);
+    let r_rel = rbt * ra;
+    let t_rel = rbt * (pa - pb);
+    let first_a = links[la].first_sphere;
+    let na = links[la].n_spheres;
+    let buf_a = links[la].c0.w;
+    let buf_b = links[lb].c0.w;
+    let bb_loc = links[lb].bound;
+    var f_loc = vec3<f32>(0.0);
+    var m_loc = vec3<f32>(0.0);
+    let slack_gate = gate + 1e-5;
+    let need_cost = gradient || w_self > 0.0;
+";
+        if clustered {
+            w += r"    let first_b = links[lb].first_sphere;
+    let nb = links[lb].n_spheres;
+    let ba_loc = links[la].bound;
+    let ca_info = pairs[2u * N_LINK_PAIRS + la];
+    let cb_info = pairs[2u * N_LINK_PAIRS + lb];
+    let nca = ca_info.y;
+    let ncb = cb_info.y;
+    let a_step = select(CLUSTER_SIZE, na, nca == 1u);
+    let b_step = select(CLUSTER_SIZE, nb, ncb == 1u);
+    for (var ca_i = 0u; ca_i < nca; ca_i++) {
+        var cl_a = ba_loc;
+        var ca_c = vec3<f32>(0.0);
+        if (nca > 1u || ncb > 1u) {
+            cl_a = spheres[ca_info.x + ca_i].c;
+            ca_c = r_rel * cl_a.xyz + t_rel;
+        }
+        if (nca > 1u) {
+            if (clearance) {
+                let cut = select(res.smin + 1e-5, max(slack_gate, res.smin + 1e-5), need_cost);
+                if (length(ca_c - bb_loc.xyz) - cl_a.w - bb_loc.w > cut) {
+                    continue;
+                }
+            } else {
+                let d_ab = ca_c - bb_loc.xyz;
+                let reach = slack_gate + cl_a.w + bb_loc.w;
+                if (dot(d_ab, d_ab) > reach * reach) {
+                    continue;
+                }
+            }
+        }
+        let a_start = first_a + ca_i * CLUSTER_SIZE;
+        let a_end = min(a_start + a_step, first_a + na);
+        for (var cb_i = 0u; cb_i < ncb; cb_i++) {
+            var cl_b = bb_loc;
+            if (ncb > 1u) {
+                cl_b = spheres[cb_info.x + cb_i].c;
+                if (clearance) {
+                    let cut = select(res.smin + 1e-5, max(slack_gate, res.smin + 1e-5), need_cost);
+                    if (length(ca_c - cl_b.xyz) - cl_a.w - cl_b.w > cut) {
+                        continue;
+                    }
+                } else {
+                    let d_cc = ca_c - cl_b.xyz;
+                    let reach = slack_gate + cl_a.w + cl_b.w;
+                    if (dot(d_cc, d_cc) > reach * reach) {
+                        continue;
+                    }
+                }
+            }
+            let b_start = first_b + cb_i * CLUSTER_SIZE;
+            let b_end = min(b_start + b_step, first_b + nb);
+            for (var ia = a_start; ia < a_end; ia++) {
+                let sa = spheres[ia].c;
+                let ra_s = sa.w + buf_a;
+                let p_a = r_rel * sa.xyz + t_rel;
+                if (clearance) {
+                    let cut = select(res.smin + 1e-5, max(slack_gate, res.smin + 1e-5), need_cost);
+                    if (length(p_a - cl_b.xyz) - cl_b.w - ra_s > cut) {
+                        continue;
+                    }
+                } else {
+                    let d_sb = p_a - cl_b.xyz;
+                    let reach = slack_gate + cl_b.w + ra_s;
+                    if (reach < 0.0 || dot(d_sb, d_sb) > reach * reach) {
+                        continue;
+                    }
+                }
+                for (var ib = b_start + lane; ib < b_end; ib += LANES) {
+                    let sb = spheres[ib].c;
+                    let rsum = ra_s + (sb.w + buf_b);
+                    let diff = p_a - sb.xyz;
+                    var dist = 0.0;
+                    if (clearance) {
+                        dist = length(diff);
+                    } else {
+                        let thresh = self_margin + rsum + 1e-5;
+                        let d2 = dot(diff, diff);
+                        if (thresh <= 0.0 || d2 >= thresh * thresh) {
+                            continue;
+                        }
+                        dist = sqrt(d2);
+                    }
+                    let d = dist - rsum;
+                    res.smin = min(res.smin, d);
+                    let pen = self_margin - d;
+                    if (pen > 0.0) {
+                        res.cost += w_self * pen * pen;
+                        if (gradient) {
+                            var u_loc = rbt[0];
+                            if (dist > 1e-9) {
+                                u_loc = diff / dist;
+                            }
+                            let g_loc = 2.0 * w_self * pen * u_loc;
+                            f_loc += g_loc;
+                            m_loc += cross(sb.xyz, g_loc);
+                            res.hit = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+";
+        } else {
+            w += r"    let first = links[lb].first_sphere;
+    for (var ia = first_a; ia < first_a + na; ia++) {
+        let sa = spheres[ia].c;
+        let ra_s = sa.w + buf_a;
+        let p_a = r_rel * sa.xyz + t_rel;
+        if (clearance) {
+            let cut = select(res.smin + 1e-5, max(slack_gate, res.smin + 1e-5), need_cost);
+            if (length(p_a - bb_loc.xyz) - bb_loc.w - ra_s > cut) {
+                continue;
+            }
+        } else {
+            let d_sb = p_a - bb_loc.xyz;
+            let reach = slack_gate + bb_loc.w + ra_s;
+            if (reach < 0.0 || dot(d_sb, d_sb) > reach * reach) {
+                continue;
+            }
+        }
+        for (var ib = first + lane; ib < first + links[lb].n_spheres; ib += LANES) {
+            let sb = spheres[ib].c;
+            let rsum = ra_s + (sb.w + buf_b);
+            let diff = p_a - sb.xyz;
+            var dist = 0.0;
+            if (clearance) {
+                dist = length(diff);
+            } else {
+                let thresh = self_margin + rsum + 1e-5;
+                let d2 = dot(diff, diff);
+                if (thresh <= 0.0 || d2 >= thresh * thresh) {
+                    continue;
+                }
+                dist = sqrt(d2);
+            }
+            let d = dist - rsum;
+            res.smin = min(res.smin, d);
+            let pen = self_margin - d;
+            if (pen > 0.0) {
+                res.cost += w_self * pen * pen;
+                if (gradient) {
+                    var u_loc = rbt[0];
+                    if (dist > 1e-9) {
+                        u_loc = diff / dist;
+                    }
+                    let g_loc = 2.0 * w_self * pen * u_loc;
+                    f_loc += g_loc;
+                    m_loc += cross(sb.xyz, g_loc);
+                    res.hit = true;
+                }
+            }
+        }
+    }
+";
+        }
+        w += r"    if (gradient && res.hit) {
+        let f_b = rb * f_loc;
+        let m_b = rb * m_loc + cross(pb, f_b);
+        if (swap) {
+            res.f = -f_b;
+            res.m = -m_b;
+        } else {
+            res.f = f_b;
+            res.m = m_b;
+        }
+    }
+    return res;
+}
+";
+    }
+
+    // Track a 32-bit moving-joint mask only on clustered multi-hand robots so single-hand IK skips
+    // immobile links and pairs: enabling it on single-cluster bare two-Pandas added ~0.20 ms
+    // (+4.5%) on Metal at 1 and 10 targets when both hands are targeted.
+    let use_move_mask = clustered && robot.hands() > 1;
+    if use_move_mask {
+        w += "\n// 32-bit hash of `moving` (`1u << (j & 31u)`), so collision() in IK can skip links and\n";
+        w += "// pairs whose moving joints are all unset (conservative above 32 DOF).\n";
+        w += "var<private> moving_mask: u32;\n";
+        w += "fn set_move_mask() {\n    moving_mask = 0u;\n";
+        for d in 0..dof {
+            let bit = 1u32 << (d & 31);
+            let _ = writeln!(w, "    if (moving[{d}u]) {{ moving_mask |= {bit}u; }}");
+        }
+        w += "}\n";
+    } else {
+        w += "\nfn set_move_mask() {}\n";
+    }
+
     w += r"
 // Collision cost of the configuration last passed to fk(); with `gradient`, adds d(cost)/dq into
-// `grad`. Returns (cost, world clearance, self clearance). Callers pass `gradient` as a constant,
-// so the compiler drops the gradient work from cost-only kernels. Lane `lane` of LANES takes every
-// LANES-th sphere of a link and every LANES-th sphere pair of a pair of links: all lanes run the
-// same code on different spheres. Each returns its part; group_collision and group_grad combine
-// the lanes.
+// `grad`. Returns (cost, world clearance, self clearance). Callers pass `gradient`, `clearance`
+// and `ik_only` as constants, so the compiler drops unused branches from each kernel. With
+// `ik_only`, links and self-collision pairs that no joint in `moving_mask` moves are skipped (their
+// gradient on every moving joint is identically zero). Lane `lane` of LANES takes every LANES-th
+// sphere of a link and every LANES-th inner sphere of a cluster pair: all lanes run the same code
+// on different spheres. Each returns its part; group_collision and group_grad combine the lanes.
 fn collision(
     cfg: u32,
     world: u32,
@@ -1079,6 +1356,8 @@ fn collision(
     margin: f32,
     self_margin: f32,
     gradient: bool,
+    clearance: bool,
+    ik_only: bool,
     lane: u32,
 ) -> vec3<f32> {
     var cost = 0.0;
@@ -1089,6 +1368,25 @@ fn collision(
         w += "    let tile = frame_tile(cfg);\n";
     } else {
         w += "    _ = cfg;\n";
+    }
+    let dof_mask = |link_ids: &[usize]| -> u32 {
+        link_ids
+            .iter()
+            .fold(0u32, |mask, &idx| match links[idx].joint.actuation() {
+                Some((d, _)) => mask | (1u32 << (d & 31)),
+                None => mask,
+            })
+    };
+    let chain_masks: Vec<u32> = links.iter().map(|l| dof_mask(&l.chain)).collect();
+    let all_moving_mask: u32 = robot
+        .ee_links
+        .iter()
+        .fold(0u32, |mask, &ee| mask | dof_mask(&links[ee].chain));
+    if use_move_mask {
+        let _ = writeln!(
+            w,
+            "    let partial_ik = ik_only && moving_mask != {all_moving_mask}u;"
+        );
     }
     // World collision walks each moving subtree leaves-first, so that one running wrench per
     // active branch (`wf_s`, `wm_s`) takes children into parents and projects each joint once.
@@ -1153,10 +1451,12 @@ fn collision(
         struct WorldWalk<'a> {
             robot: &'a Robot,
             has_spheres: &'a [bool],
+            chain_masks: &'a [u32],
             children: &'a [Vec<usize>],
             subtree_has_joint: &'a [bool],
             link_slots: &'a [Option<usize>],
             frames_in_aux: bool,
+            use_move_mask: bool,
             guarded: bool,
         }
         impl WorldWalk<'_> {
@@ -1179,9 +1479,11 @@ fn collision(
                 }
                 if self.has_spheres[node] {
                     if self.frames_in_aux {
-                        let _ = write!(
-                            w,
-                            r"        {{
+                        if self.use_move_mask {
+                            let cmask = self.chain_masks[node];
+                            let _ = write!(
+                                w,
+                                r"        if (!partial_ik || ({cmask}u & moving_mask) != 0u) {{
             let lw = link_world_collision(tile, {node}u, range, world_gate, w_world, margin, gradient, lane);
             cost += lw.cost;
             wmin = min(wmin, lw.wmin);
@@ -1192,7 +1494,23 @@ fn collision(
             }}
         }}
 "
-                        );
+                            );
+                        } else {
+                            let _ = write!(
+                                w,
+                                r"        {{
+            let lw = link_world_collision(tile, {node}u, range, world_gate, w_world, margin, gradient, lane);
+            cost += lw.cost;
+            wmin = min(wmin, lw.wmin);
+            if (gradient && lw.hit) {{
+                wf_{slot} += lw.f;
+                wm_{slot} += lw.m;
+                wh_{slot} = true;
+            }}
+        }}
+"
+                            );
+                        }
                     } else if self.guarded {
                         // The link's word and bit in a touch set.
                         let (word, bit) = (node / 32, 1u32 << (node % 32));
@@ -1352,10 +1670,12 @@ fn collision(
         let walk = WorldWalk {
             robot,
             has_spheres: &has_spheres,
+            chain_masks: &chain_masks,
             children: &children,
             subtree_has_joint: &subtree_has_joint,
             link_slots: &link_slots,
             frames_in_aux,
+            use_move_mask,
             guarded,
         };
         for (idx, &root) in roots.iter().enumerate() {
@@ -1366,25 +1686,27 @@ fn collision(
         }
         w += "    }\n";
     }
+    if !use_move_mask || (roots.is_empty() && pairs == 0) {
+        w += "    _ = ik_only;\n";
+    }
     if pairs > 0 {
         w += "    // Likewise for link pairs whose bounding spheres are farther apart than the self margin.\n";
         w += "    let gate = max(self_margin, 0.0);\n";
         if !frames_in_aux {
-            // One link pair: `ends` index its two links in the links buffer; `frame(e)` names end e's
-            // rotation and position. `need_a`/`need_b` say whether either side's moment about the
-            // origin is needed (common ancestor joints cancel because `(cb - ca) x g == 0` and
-            // `fa == -fb`), and `project` emits the gradient projection after the sphere loop.
-            type Names<'names> = &'names dyn Fn(usize) -> (String, String);
-            let pair = |l: &str,
-                        ends: [&str; 2],
-                        frame: Names,
-                        need_a: bool,
-                        need_b: bool,
-                        project: &str| {
-                let [a, b] = ends;
-                let ((ra, pa), (rb, pb)) = (frame(0), frame(1));
+            for (l, lp) in robot.self_link_pairs.iter().enumerate() {
+                let (a, b) = (lp.a as usize, lp.b as usize);
+                let common = links[a]
+                    .chain
+                    .iter()
+                    .zip(&links[b].chain)
+                    .take_while(|(x, y)| x == y)
+                    .count();
+                let only_a = &links[a].chain[common..];
+                let only_b = &links[b].chain[common..];
+                let (need_a, need_b) = (!only_a.is_empty(), !only_b.is_empty());
                 let mut decls = String::new();
                 let mut accum = String::new();
+                let mut project = String::new();
                 if need_a || need_b {
                     decls += "            var fb = vec3<f32>(0.0);\n";
                     if need_a {
@@ -1407,21 +1729,31 @@ fn collision(
                         accum += "                        mb += cross(cb, g);\n";
                     }
                     accum += "                        hit = true;\n";
+                    project += "            if (gradient && hit) {\n";
+                    for &i in only_a {
+                        project_joint(&mut project, "                ", i, "-fb", "ma");
+                    }
+                    for &i in only_b {
+                        project_joint(&mut project, "                ", i, "fb", "mb");
+                    }
+                    project += "            }\n";
                 }
-                format!(
-                    r"        let ba = links[{a}].bound;
-        let bb = links[{b}].bound;
-        let gap = length({ra} * ba.xyz + {pa} - {rb} * bb.xyz - {pb}) - ba.w - bb.w;
+                let _ = write!(
+                    w,
+                    r"    {{
+        let ba = links[{a}u].bound;
+        let bb = links[{b}u].bound;
+        let gap = length(rot_{a} * ba.xyz + pos_{a} - rot_{b} * bb.xyz - pos_{b}) - ba.w - bb.w;
         if (gap > gate) {{
             smin = min(smin, gap);
         }} else {{
-            let span = pairs[2u * {l} + 1u];
+            let span = pairs[2u * {l}u + 1u];
 {decls}            for (var k = span.x + lane; k < span.x + span.y; k += LANES) {{
                 let pr = pairs[k];
                 let sa = spheres[pr.x];
                 let sb = spheres[pr.y];
-                let ca = {ra} * sa.c.xyz + {pa};
-                let cb = {rb} * sb.c.xyz + {pb};
+                let ca = rot_{a} * sa.c.xyz + pos_{a};
+                let cb = rot_{b} * sb.c.xyz + pos_{b};
                 let diff = ca - cb;
                 let dist = length(diff);
                 let d = dist - (sa.c.w + sa.self_buf) - (sb.c.w + sb.self_buf);
@@ -1434,59 +1766,50 @@ fn collision(
                 }}
             }}
 {project}        }}
+    }}
 "
-                )
-            };
-            for (l, lp) in robot.self_link_pairs.iter().enumerate() {
-                let (a, b) = (lp.a as usize, lp.b as usize);
-                let link = [a, b];
-                let frame = |e: usize| (format!("rot_{}", link[e]), format!("pos_{}", link[e]));
-                let common = links[a]
-                    .chain
-                    .iter()
-                    .zip(&links[b].chain)
-                    .take_while(|(x, y)| x == y)
-                    .count();
-                let only_a = &links[a].chain[common..];
-                let only_b = &links[b].chain[common..];
-                let mut project = String::new();
-                if !only_a.is_empty() || !only_b.is_empty() {
-                    project += "            if (gradient && hit) {\n";
-                    for &i in only_a {
-                        project_joint(&mut project, "                ", i, "-fb", "ma");
-                    }
-                    for &i in only_b {
-                        project_joint(&mut project, "                ", i, "fb", "mb");
-                    }
-                    project += "            }\n";
-                }
-                let body = pair(
-                    &format!("{l}u"),
-                    [&format!("{a}u"), &format!("{b}u")],
-                    &frame,
-                    !only_a.is_empty(),
-                    !only_b.is_empty(),
-                    &project,
                 );
-                let _ = write!(w, "    {{\n{body}    }}\n");
             }
+            w += "    _ = clearance;\n";
         } else {
-            // Too many pairs to write out: world bounding centers are read from `aux` or
-            // `wg_frames`, and full frames only when a pair's bounds clear the gate.
+            // Too many pairs to write out (or a multi-cluster link): world bounding centers are
+            // read from `aux` or `wg_frames`, and full frames only when a pair's bounds clear the
+            // gate. Because `LANES` and `HAS_CLUSTERS` are compile-time constants, each pipeline
+            // compiles only one inner loop: single-cluster bare robots on multi-lane kernels stride
+            // their flat pair slice directly without bringing `self_pair_collision`'s registers
+            // into the kernel (avoiding +0.34–0.65 ms on Metal two-Pandas at 1 and 10 targets);
+            // single-lane kernels (22% faster on Metal two-Pandas at 100 targets: 14.4 → 11.2 ms)
+            // and clustered or object-holding robots call `self_pair_collision`.
+            let skip_immobile = if use_move_mask {
+                "        if (partial_ik && (pairs[2u * l + 1u].x & moving_mask) == 0u) {\n            continue;\n        }\n"
+            } else {
+                ""
+            };
             let _ = write!(
                 w,
-                r"    for (var l = 0u; l < {pairs}u; l++) {{
-        let ab = pairs[2u * l];
+                r"    for (var l = 0u; l < N_LINK_PAIRS; l++) {{
+{skip_immobile}        let ab = pairs[2u * l];
         let sa_slot = links[ab.x].parent >> 16u;
         let sb_slot = links[ab.y].parent >> 16u;
-        let gap = length(frame_bound(tile, sa_slot) - frame_bound(tile, sb_slot)) - links[ab.x].bound.w - links[ab.y].bound.w;
-        if (gap > gate) {{
-            smin = min(smin, gap);
+        let dv = frame_bound(tile, sa_slot) - frame_bound(tile, sb_slot);
+        let bsum = links[ab.x].bound.w + links[ab.y].bound.w;
+        if (clearance) {{
+            let gap = length(dv) - bsum;
+            if (gap > gate) {{
+                smin = min(smin, gap);
+                continue;
+            }}
         }} else {{
-            let ra = frame_rot(tile, sa_slot);
-            let pa = frame_pos(tile, sa_slot);
-            let rb = frame_rot(tile, sb_slot);
-            let pb = frame_pos(tile, sb_slot);
+            let reach = gate + bsum;
+            if (dot(dv, dv) > reach * reach) {{
+                continue;
+            }}
+        }}
+        let ra = frame_rot(tile, sa_slot);
+        let pa = frame_pos(tile, sa_slot);
+        let rb = frame_rot(tile, sb_slot);
+        let pb = frame_pos(tile, sb_slot);
+        if (LANES > 1u && !HAS_CLUSTERS) {{
             let span = pairs[2u * l + 1u];
             var fb = vec3<f32>(0.0);
             var ma = vec3<f32>(0.0);
@@ -1522,11 +1845,21 @@ fn collision(
                 add_link_wrench(tile, ab.x, -fb, ma);
                 add_link_wrench(tile, ab.y, fb, mb);
             }}
+        }} else {{
+            let sp = self_pair_collision(ab.x, ab.y, ra, pa, rb, pb, gate, w_self, self_margin, smin, gradient, clearance, lane);
+            cost += sp.cost;
+            smin = sp.smin;
+            if (gradient && sp.hit) {{
+                add_link_wrench(tile, ab.x, -sp.f, -sp.m);
+                add_link_wrench(tile, ab.y, sp.f, sp.m);
+            }}
         }}
     }}
 "
             );
         }
+    } else {
+        w += "    _ = clearance;\n";
     }
     w += "    return vec3<f32>(cost, wmin, smin);\n}\n";
     w
@@ -2096,10 +2429,10 @@ impl RobotBuffers {
         // Where frames are stored, a link's parent and its frame's slot share `GpuLink::parent`, 16
         // bits each: a field of its own would grow every robot's links from 128 bytes to 144.
         let links = robot.links.len();
-        if robot.self_link_pairs.len() > UNROLLED_LINK_PAIRS && links >= 0xffff {
+        if uses_frames(robot) && links >= 0xffff {
             return Err(Error::Gpu(format!(
-                "a robot of {links} links and more than {UNROLLED_LINK_PAIRS} self-collision link \
-                 pairs: the GPU kernels address at most 65,534 links of such a robot"
+                "a robot of {links} links with stored GPU frames: the GPU kernels address at most \
+                 65,534 links of such a robot"
             )));
         }
         let (slot, _) = stored_links(robot);
@@ -2117,8 +2450,13 @@ impl RobotBuffers {
                         dof, axis, curve, ..
                     } => (axis, curve.0, ((dof as u32) << 2) | 2),
                 };
+                let self_buf = if robot.sphere_ranges[i][1] > 0 {
+                    robot.spheres[robot.sphere_ranges[i][0] as usize].self_buffer
+                } else {
+                    0.0
+                };
                 GpuLink {
-                    c0: v4(l.origin.rot.x_axis, 0.0),
+                    c0: v4(l.origin.rot.x_axis, self_buf),
                     c1: v4(l.origin.rot.y_axis, 0.0),
                     c2: v4(l.origin.rot.z_axis, 0.0),
                     trans: v4(l.origin.trans, c[0]),
@@ -2133,23 +2471,75 @@ impl RobotBuffers {
                 }
             })
             .collect();
-        let gpu_spheres: Vec<GpuSphere> = robot
+        let frames_in_aux = uses_frames(robot);
+        // Emit the clustered relative-frame helper when frames live in `aux` and either a link spans
+        // multiple clusters or an object is attached: keeping `!robot.attached.is_empty()` in the
+        // predicate ensures attaching a small vs multi-cluster object produces identical WGSL and never
+        // recompiles shaders, while single-cluster bare robots stay on `!HAS_CLUSTERS` so multi-lane
+        // kernels keep their flat-pair loop (measured +0.34–0.65 ms slower on Metal two-Pandas at 1
+        // and 10 targets when `self_pair_collision` was live in multi-lane `ik_main`).
+        let clustered = frames_in_aux && (robot.has_clusters || !robot.attached.is_empty());
+        let cluster_offset = robot.spheres.len() as u32;
+        let mut gpu_spheres: Vec<GpuSphere> = robot
             .spheres
             .iter()
             .map(|s| GpuSphere {
                 c: v4(s.center, s.radius),
                 self_buf: s.self_buffer,
-                ..Default::default()
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
             })
             .collect();
-        // Each link pair as (a, b), then (first, count) of the sphere pairs that follow.
-        let skip = 2 * robot.self_link_pairs.len() as u32;
-        let gpu_pairs: Vec<[u32; 2]> = robot
-            .self_link_pairs
-            .iter()
-            .flat_map(|lp| [[lp.a, lp.b], [skip + lp.first, lp.count]])
-            .chain(robot.self_pairs.iter().copied())
-            .collect();
+        let dof_mask = |link_ids: &[usize]| -> u32 {
+            link_ids.iter().fold(0u32, |mask, &idx| {
+                match robot.links[idx].joint.actuation() {
+                    Some((d, _)) => mask | (1u32 << (d & 31)),
+                    None => mask,
+                }
+            })
+        };
+        let pair_mask = |lp: &crate::robot::LinkPair| -> u32 {
+            let (a, b) = (lp.a as usize, lp.b as usize);
+            let common = robot.links[a]
+                .chain
+                .iter()
+                .zip(&robot.links[b].chain)
+                .take_while(|(x, y)| x == y)
+                .count();
+            dof_mask(&robot.links[a].chain[common..]) | dof_mask(&robot.links[b].chain[common..])
+        };
+        let gpu_pairs: Vec<[u32; 2]> = if clustered {
+            gpu_spheres.extend(robot.link_clusters.iter().map(|&c| GpuSphere {
+                c,
+                self_buf: 0.0,
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
+            }));
+            // Each link pair as `[a, b]` then `[pair_mask, 0]`, followed by each link's
+            // `[first_cluster_in_spheres, n_clusters]`. No flat sphere-pair table is uploaded.
+            robot
+                .self_link_pairs
+                .iter()
+                .flat_map(|lp| [[lp.a, lp.b], [pair_mask(lp), 0]])
+                .chain(
+                    robot
+                        .cluster_ranges
+                        .iter()
+                        .map(|&[first, count]| [cluster_offset + first, count]),
+                )
+                .collect()
+        } else {
+            // Unrolled and single-cluster bare robots keep the small flat pair table.
+            let skip = 2 * robot.self_link_pairs.len() as u32;
+            robot
+                .self_link_pairs
+                .iter()
+                .flat_map(|lp| [[lp.a, lp.b], [skip + lp.first, lp.count]])
+                .chain(robot.self_pairs.iter().copied())
+                .collect()
+        };
         // Continuous joints are unbounded. Their limits go up as `world::FAR`, which no joint
         // reaches, not as infinities: a shader may assume its floats finite, and then `clamp`
         // between infinities need not leave a value as it is.
@@ -2289,11 +2679,13 @@ fn compile_module(
     // span and 1 to MAX_HISTORY steps of history (`PlanOptions::check`), which `lbfgs_direction`
     // keeps its count within; IK steps per pass up to `IK_MOST_STEPS`. A step of one ends at any
     // bound, so those to counts read at run time (a robot's link pairs past those written out, a
-    // path's constraints, `P.per_target`, `P.samples`) need no more than being `u32`. A loop that
-    // steps by a stride ends only where its bound stays a stride below where the counter wraps:
-    // those over spheres and pairs go to ranges of buffers this backend sized, and those over a
-    // path's samples and control points to products no larger than the path's optimizer state,
-    // which `Device::trajopt` keeps within half of `u32` (`trajopt::path_state`).
+    // link's spatial clusters, a path's constraints, `P.per_target`, `P.samples`) need no more
+    // than being `u32`. A loop that steps by a stride ends only where its bound stays a stride
+    // below where the counter wraps: those over spheres, flat pair ranges (`span.x + span.y`) and
+    // cluster slices (`b_end`, bounded by `first_b + nb`) go to ranges of buffers this backend
+    // sized, and those over a path's samples and control
+    // points to products no larger than the path's optimizer state, which `Device::trajopt` keeps
+    // within half of `u32` (`trajopt::path_state`).
     let module = unsafe { device.create_shader_module_trusted(descriptor, checks) };
     if let Some(e) = pollster::block_on(scope.pop()) {
         return Err(Error::Gpu(format!(
@@ -2773,7 +3165,7 @@ impl GpuBackend {
     }
 
     fn uses_frames(&self) -> bool {
-        self.robot.self_link_pairs.len() > UNROLLED_LINK_PAIRS
+        uses_frames(&self.robot)
     }
 
     fn frame_floats_per_cfg(&self) -> usize {
@@ -4189,37 +4581,79 @@ mod tests {
         assert!(!Arc::ptr_eq(&after, &before) && after.gridded.get().is_some());
     }
 
-    /// What a robot holds changes none of its kernels' code, however many spheres cover it: a
-    /// device warmed up holding one object builds nothing when it holds another.
+    /// What a robot holds changes none of its kernels' code, however many spheres or spatial
+    /// clusters cover it: a device warmed up holding one object builds nothing when it holds
+    /// another, including when the second spans multiple clusters (> CLUSTER_MIN spheres).
     #[test]
     fn a_held_object_of_any_size_shares_the_kernels() {
-        // One arm, its frames in registers, and one of two arms, theirs stored (`stored_links`).
-        for (robot, link) in [(ur5e(), "tool0"), (two_ur5es(), "left_tool0")] {
-            let holding = |shape: crate::Obstacle| {
+        // One bare arm (frames in registers), one clustered arm (`<= 64` pairs, `has_robot_clusters`),
+        // and two arms (`> 64` pairs, frames stored).
+        let ur5e_dense = Robot::load(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/ur5e/ur_description/urdf/ur5e.urdf"
+            ),
+            &crate::RobotOptions {
+                spheres: crate::SphereOptions {
+                    budget: Some(512),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("dense UR5e loads");
+        assert!(
+            ur5e_dense.self_link_pairs.len() <= UNROLLED_LINK_PAIRS
+                && ur5e_dense.has_robot_clusters()
+        );
+        for (robot, link) in [
+            (ur5e(), "tool0"),
+            (ur5e_dense, "tool0"),
+            (two_ur5es(), "left_tool0"),
+        ] {
+            let holding = |shape: crate::Obstacle, tolerance: f32| {
                 let held = robot
                     .attach(&crate::AttachedObject {
                         name: "box".into(),
                         link: link.into(),
                         shapes: vec![shape],
                         touch_links: vec![],
-                        spheres: crate::SphereOptions::default(),
+                        spheres: crate::SphereOptions {
+                            tolerance,
+                            ..crate::SphereOptions::default()
+                        },
                         inertial: None,
                     })
                     .expect("the box attaches");
                 let spheres = held.sphere_ranges.last().expect("the box's link")[1];
-                let sources = [false, true].map(|wg_frames| robot_wgsl_with(&held, wg_frames));
-                (spheres, sources)
+                let clusters = held.cluster_ranges.last().expect("the box's link")[1];
+                let sources = [
+                    robot_wgsl_inner(&held, false, false),
+                    robot_wgsl_inner(&held, true, false),
+                    robot_wgsl_inner(&held, false, true),
+                    robot_wgsl_inner(&held, true, true),
+                ];
+                (spheres, clusters, sources)
             };
             let ball = crate::Obstacle::sphere(Vec3::ZERO, 0.02);
             let cube = crate::Obstacle::cuboid(Vec3::ZERO, Vec3::splat(0.1));
-            let ((few, small), (many, large)) = (holding(ball), holding(cube));
+            let dense = crate::Obstacle::cuboid(Vec3::Z * 0.08, Vec3::new(0.03, 0.03, 0.08));
+            let (few, few_c, small) = holding(ball, 0.005);
+            let (mid, _, medium) = holding(cube, 0.005);
+            let (many, many_c, clustered) = holding(dense, 0.005);
             assert!(
-                few < many,
-                "{link}: the two objects are covered by as many spheres"
+                few < mid
+                    && few <= crate::robot::CLUSTER_MIN as u32
+                    && many > crate::robot::CLUSTER_MIN as u32,
+                "{link}: expected small ({few}) <= CLUSTER_MIN < dense ({many})"
             );
             assert!(
-                small == large,
-                "{link}: the larger box changes the kernels' code"
+                few_c == 1 && many_c > 1,
+                "{link}: expected small ({few_c} cluster) vs dense ({many_c} clusters)"
+            );
+            assert!(
+                small == medium && small == clustered,
+                "{link}: a larger or multi-cluster object changes the kernels' code"
             );
         }
     }
@@ -4353,7 +4787,7 @@ fn f() {
         type Names = [(&'static str, &'static [&'static str])];
         let joints: &[&str] = &["MAX_DOF", "P.n_dof"];
         let points: &Names = &[("tn", &["P.points"]), ("n", joints)];
-        let strided: [(&str, &Names); 7] = [
+        let strided: [(&str, &Names); 8] = [
             ("per_item", &[("per_item", &["path_samples()"])]),
             ("tn * n", points),
             ("(tn - 3u) * n", points),
@@ -4364,6 +4798,14 @@ fn f() {
                 &[("first", &["links[#].first_sphere"])],
             ),
             ("span.x + span.y", &[("span", &["pairs[#]"])]),
+            (
+                "b_end",
+                &[
+                    ("b_end", &["min(b_start + b_step, first_b + nb)"]),
+                    ("first_b", &["links[#].first_sphere"]),
+                    ("nb", &["links[#].n_spheres"]),
+                ],
+            ),
         ];
         let is_name = |c: char| c.is_alphanumeric() || c == '_';
         // Whether `line` assigns `name`, or takes a pointer to it.
