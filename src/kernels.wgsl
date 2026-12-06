@@ -485,129 +485,14 @@ fn load_goals(item: u32, target_base: u32) {
     }
 }
 
-// The lane-0 update of `ik_step`: damped least squares for the targeted hands, optional
-// null-space collision push, step clamping and the `IK_REST` guard. Contains no barriers, so
-// single-lane invocations can call it inside per-item control flow.
-fn ik_step_update(cfg: u32, target_base: u32, pushes: bool) {
-    let n = MAX_DOF;
-    var dq: array<f32, MAX_DOF>;
-    // One hand, the usual case, keeps its system in jac_p, jac_o and last_chol for the push: a
-    // loop over hands around this code costs 4-10% of IK throughput on an M4 Pro's GPU. HANDS
-    // is a constant, so only one branch is compiled.
-    var last = 0u;
-    var last_chol = Chol6();
-    var rows = 0u;
-    if (HANDS == 1u) {
-        let ep = goal_pos[0u].xyz - ee_pos(cfg, 0u);
-        let eo = rot_log(goal_rot[0u] * transpose(ee_rot(cfg, 0u))).xyz * P.rotation_weight;
-        last_chol = hand_system(cfg, 0u);
-        let y = chol6_solve(last_chol, ep, eo);
-        dq = jac_t(y[0], y[1]);
-    } else if (STACKED) {
-        rows = stack_system(cfg, target_base);
-        var e: array<f32, STACK>;
-        var r = 0u;
-        for (var h = 0u; h < HANDS; h++) {
-            let t = target_base + h * 4u;
-            let gp = targets[t];
-            if (gp.w > 0.5) {
-                let gr = mat3x3<f32>(targets[t + 1u].xyz, targets[t + 2u].xyz, targets[t + 3u].xyz);
-                let ep = gp.xyz - ee_pos(cfg, h);
-                let eo = rot_log(gr * transpose(ee_rot(cfg, h))).xyz * P.rotation_weight;
-                e[r] = ep.x;
-                e[r + 1u] = ep.y;
-                e[r + 2u] = ep.z;
-                e[r + 3u] = eo.x;
-                e[r + 4u] = eo.y;
-                e[r + 5u] = eo.z;
-                r += 6u;
-            }
-        }
-        dq = stack_solve(e, rows);
-    } else {
-        for (var h = 0u; h < HANDS; h++) {
-            if (goal_pos[h].w > 0.5) {
-                let ep = goal_pos[h].xyz - ee_pos(cfg, h);
-                let eo = rot_log(goal_rot[h] * transpose(ee_rot(cfg, h))).xyz * P.rotation_weight;
-                last_chol = hand_system(cfg, h);
-                let y = chol6_solve(last_chol, ep, eo);
-                dq = add_dof(dq, jac_t(y[0], y[1]));
-                last = h;
-            }
-        }
-    }
-    if (pushes) {
-        var push: array<f32, MAX_DOF>;
-        if (HANDS == 1u) {
-            push = null_part(last_chol);
-        } else if (STACKED) {
-            var g4: array<vec4<f32>, DOF4>;
-            for (var k = 0u; k < DOF4; k++) {
-                let i = k * 4u;
-                var v = vec4<f32>(0.0);
-                if (i < MAX_DOF) { v.x = grad[min(i, MAX_DOF - 1u)]; }
-                if (i + 1u < MAX_DOF) { v.y = grad[min(i + 1u, MAX_DOF - 1u)]; }
-                if (i + 2u < MAX_DOF) { v.z = grad[min(i + 2u, MAX_DOF - 1u)]; }
-                if (i + 3u < MAX_DOF) { v.w = grad[min(i + 3u, MAX_DOF - 1u)]; }
-                g4[k] = v;
-            }
-            var jg: array<f32, STACK>;
-            for (var r = 0u; r < rows; r++) {
-                var s = 0.0;
-                for (var k = 0u; k < DOF4; k++) {
-                    s += dot(stack_jac[r * DOF4 + k], g4[k]);
-                }
-                jg[r] = s;
-            }
-            push = stack_solve(jg, rows);
-        } else {
-            // The last hand's system is still in jac_p, jac_o and last_chol: its part first,
-            // then the others'.
-            push = null_part(last_chol);
-            for (var h = 0u; h < HANDS; h++) {
-                if (goal_pos[h].w > 0.5 && h != last) {
-                    push = add_dof(push, null_part(hand_system(cfg, h)));
-                }
-            }
-        }
-        for (var j = 0u; j < n; j++) {
-            if (moving[j]) {
-                dq[j] -= P.collision_step * (grad[j] - push[j]);
-            }
-        }
-    }
-    var largest = 0.0;
-    for (var j = 0u; j < n; j++) {
-        largest = max(largest, abs(dq[j]));
-    }
-    var scale = 1.0;
-    if (largest > P.max_step) {
-        scale = P.max_step / largest;
-    }
-    // A step that would move no joint by more than IK_REST is not taken: the configuration is at
-    // rest, where every later step finds it again.
-    var moved = 0.0;
-    for (var j = 0u; j < n; j++) {
-        let lim = limits[j];
-        let next = clamp(q[j] + dq[j] * scale, lim.x, lim.y);
-        moved = max(moved, abs(next - q[j]));
-        dq[j] = next;
-    }
-    if (moved > IK_REST) {
-        for (var j = 0u; j < n; j++) {
-            q[j] = dq[j];
-        }
-    }
-}
-
 // One damped-least-squares step toward the targeted hands' poses, then a collision push in the
 // null space of their stacked Jacobian J: `moving` joints take
 // -collision_step (grad - J^T (J J^T + damping^2 I)^-1 J grad). Hands on separate arms solve each
 // alone, the stacked system being block-diagonal; hands that share joints (STACKED) solve it
 // whole. Mirrors `ik_step` in cpu.rs.
-fn ik_step(cfg: u32, step: bool, target_base: u32, world: u32, lid: u32, lane: u32) {
+fn ik_step(cfg: u32, valid: bool, target_base: u32, world: u32, lid: u32, lane: u32) {
     let n = MAX_DOF;
-    if (step && (!FRAMES_IN_AUX || lane == 0u)) {
+    if (!FRAMES_IN_AUX || (valid && lane == 0u)) {
         fk(cfg);
     }
     fk_barrier();
@@ -616,15 +501,122 @@ fn ik_step(cfg: u32, step: bool, target_base: u32, world: u32, lid: u32, lane: u
         for (var j = 0u; j < n; j++) {
             grad[j] = 0.0;
         }
-        if (step) {
+        if (!FRAMES_IN_AUX || valid) {
             collision(cfg, world, P.w_world, P.w_self, P.margin, P.self_margin, true, lane);
         }
         group_grad(lid);
     }
     // The lanes of a configuration split its collision gradient; the step from it is one piece of
     // work, which the first lane does and the others take the configuration from.
-    if (step && lane == 0u) {
-        ik_step_update(cfg, target_base, pushes);
+    if (lane == 0u && (!FRAMES_IN_AUX || valid)) {
+        var dq: array<f32, MAX_DOF>;
+        // One hand, the usual case, keeps its system in jac_p, jac_o and last_chol for the push: a
+        // loop over hands around this code costs 4-10% of IK throughput on an M4 Pro's GPU. HANDS
+        // is a constant, so only one branch is compiled.
+        var last = 0u;
+        var last_chol = Chol6();
+        var rows = 0u;
+        if (HANDS == 1u) {
+            let ep = goal_pos[0u].xyz - ee_pos(cfg, 0u);
+            let eo = rot_log(goal_rot[0u] * transpose(ee_rot(cfg, 0u))).xyz * P.rotation_weight;
+            last_chol = hand_system(cfg, 0u);
+            let y = chol6_solve(last_chol, ep, eo);
+            dq = jac_t(y[0], y[1]);
+        } else if (STACKED) {
+            rows = stack_system(cfg, target_base);
+            var e: array<f32, STACK>;
+            var r = 0u;
+            for (var h = 0u; h < HANDS; h++) {
+                let t = target_base + h * 4u;
+                let gp = targets[t];
+                if (gp.w > 0.5) {
+                    let gr = mat3x3<f32>(targets[t + 1u].xyz, targets[t + 2u].xyz, targets[t + 3u].xyz);
+                    let ep = gp.xyz - ee_pos(cfg, h);
+                    let eo = rot_log(gr * transpose(ee_rot(cfg, h))).xyz * P.rotation_weight;
+                    e[r] = ep.x;
+                    e[r + 1u] = ep.y;
+                    e[r + 2u] = ep.z;
+                    e[r + 3u] = eo.x;
+                    e[r + 4u] = eo.y;
+                    e[r + 5u] = eo.z;
+                    r += 6u;
+                }
+            }
+            dq = stack_solve(e, rows);
+        } else {
+            for (var h = 0u; h < HANDS; h++) {
+                if (goal_pos[h].w > 0.5) {
+                    let ep = goal_pos[h].xyz - ee_pos(cfg, h);
+                    let eo = rot_log(goal_rot[h] * transpose(ee_rot(cfg, h))).xyz * P.rotation_weight;
+                    last_chol = hand_system(cfg, h);
+                    let y = chol6_solve(last_chol, ep, eo);
+                    dq = add_dof(dq, jac_t(y[0], y[1]));
+                    last = h;
+                }
+            }
+        }
+        if (pushes) {
+            var push: array<f32, MAX_DOF>;
+            if (HANDS == 1u) {
+                push = null_part(last_chol);
+            } else if (STACKED) {
+                var g4: array<vec4<f32>, DOF4>;
+                for (var k = 0u; k < DOF4; k++) {
+                    let i = k * 4u;
+                    var v = vec4<f32>(0.0);
+                    if (i < MAX_DOF) { v.x = grad[min(i, MAX_DOF - 1u)]; }
+                    if (i + 1u < MAX_DOF) { v.y = grad[min(i + 1u, MAX_DOF - 1u)]; }
+                    if (i + 2u < MAX_DOF) { v.z = grad[min(i + 2u, MAX_DOF - 1u)]; }
+                    if (i + 3u < MAX_DOF) { v.w = grad[min(i + 3u, MAX_DOF - 1u)]; }
+                    g4[k] = v;
+                }
+                var jg: array<f32, STACK>;
+                for (var r = 0u; r < rows; r++) {
+                    var s = 0.0;
+                    for (var k = 0u; k < DOF4; k++) {
+                        s += dot(stack_jac[r * DOF4 + k], g4[k]);
+                    }
+                    jg[r] = s;
+                }
+                push = stack_solve(jg, rows);
+            } else {
+                // The last hand's system is still in jac_p, jac_o and last_chol: its part first,
+                // then the others'.
+                push = null_part(last_chol);
+                for (var h = 0u; h < HANDS; h++) {
+                    if (goal_pos[h].w > 0.5 && h != last) {
+                        push = add_dof(push, null_part(hand_system(cfg, h)));
+                    }
+                }
+            }
+            for (var j = 0u; j < n; j++) {
+                if (moving[j]) {
+                    dq[j] -= P.collision_step * (grad[j] - push[j]);
+                }
+            }
+        }
+        var largest = 0.0;
+        for (var j = 0u; j < n; j++) {
+            largest = max(largest, abs(dq[j]));
+        }
+        var scale = 1.0;
+        if (largest > P.max_step) {
+            scale = P.max_step / largest;
+        }
+        // A step that would move no joint by more than IK_REST is not taken: the configuration is at
+        // rest, where every later step finds it again.
+        var moved = 0.0;
+        for (var j = 0u; j < n; j++) {
+            let lim = limits[j];
+            let next = clamp(q[j] + dq[j] * scale, lim.x, lim.y);
+            moved = max(moved, abs(next - q[j]));
+            dq[j] = next;
+        }
+        if (moved > IK_REST) {
+            for (var j = 0u; j < n; j++) {
+                q[j] = dq[j];
+            }
+        }
     }
     lead(lid);
 }
@@ -820,41 +812,8 @@ fn ik_main(
     let world = item_world[item];
     let target_base = target_offset(item, 0u);
     load_goals(item, target_base);
-    let frozen = P.frozen_offset > 0u && problem_meta((item + P.first_seed) / P.per_target) < 0.0;
-    let step = valid && !frozen;
-    if (LANES == 1u) {
-        if (step) {
-            let pushes = P.collision_step > 0.0;
-            for (var it = 0u; it < P.iterations; it++) {
-                fk(at.x);
-                if (pushes) {
-                    for (var j = 0u; j < n; j++) {
-                        grad[j] = 0.0;
-                    }
-                    collision(at.x, world, P.w_world, P.w_self, P.margin, P.self_margin, true, 0u);
-                }
-                ik_step_update(at.x, target_base, pushes);
-            }
-        }
-    } else {
-        var run_steps = P.iterations > 0u;
-        if (P.frozen_offset > 0u && run_steps) {
-            grads[lid] = select(0.0, 1.0, step);
-            workgroupBarrier();
-            if (lid == 0u) {
-                var any_step = 0.0;
-                for (var c = 0u; c < WORKGROUP / LANES; c++) {
-                    any_step = max(any_step, grads[c * LANES]);
-                }
-                grads[0] = any_step;
-            }
-            run_steps = workgroupUniformLoad(&grads[0]) > 0.5;
-        }
-        if (run_steps) {
-            for (var it = 0u; it < P.iterations; it++) {
-                ik_step(at.x, step, target_base, world, lid, at.y);
-            }
-        }
+    for (var it = 0u; it < P.iterations; it++) {
+        ik_step(at.x, valid, target_base, world, lid, at.y);
     }
     if (valid && at.y == 0u) {
         for (var j = 0u; j < n; j++) {
