@@ -46,7 +46,7 @@ non_exhaustive = 30
 long_files = 22
 
 # words of README.md and docs/ but api, architecture, benchmarks, verification
-guide_words = 14807
+guide_words = 14850
 
 # words of AGENTS.md
 agents_words = 836
@@ -60,7 +60,7 @@ agents_words = 836
 "docs/perception.md" = 2764
 "docs/placing.md" = 1015
 "docs/planning.md" = 960
-"docs/python.md" = 563
+"docs/python.md" = 606
 "docs/robots.md" = 3294
 "docs/tasks.md" = 588
 "docs/tool-paths.md" = 289

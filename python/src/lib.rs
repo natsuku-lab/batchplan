@@ -29,6 +29,7 @@ use pyo3::prelude::*;
 
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.setattr("_field_hints", wrap_pyfunction!(field::_field_hints, m)?)?;
     error::register(m)?;
     m.add_class::<world::Pose>()?;
     m.add_class::<world::Screw>()?;

@@ -11,7 +11,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::error::{InputError, OrRaise};
-use crate::field::{Field, tuple_field, value_class};
+use crate::field::{Deferred, Field, In, Out, tuple_field, value_class};
 
 value_class! {
     /// A position and a rotation: a frame relative to another. Rotations are unit quaternions,
@@ -30,18 +30,19 @@ value_class! {
         #[new]
         #[pyo3(signature = (position = None, rotation = None, *, scalar_first = false))]
         fn new(
-            position: Option<&Bound<'_, PyAny>>,
-            rotation: Option<&Bound<'_, PyAny>>,
+            position: Option<Deferred<'_, '_, In<Vec3>>>,
+            rotation: Option<crate::field::ArrayLike<'_, '_>>,
             scalar_first: bool,
         ) -> PyResult<Self> {
-            let position = position.map(Vec3::from_py).transpose()?.unwrap_or(Vec3::ZERO);
+            let position = position.map(Deferred::read).transpose()?;
+            let position = position.map(|v| v.0).unwrap_or(Vec3::ZERO);
             // One given scalar first is read, and named where it is refused, in that order.
             let given = match (rotation, scalar_first) {
                 (Some(r), true) => {
-                    let q = crate::field::floats_of(r, 4, "a quaternion (w, x, y, z)")?;
+                    let q = crate::field::floats_of(&r.0, 4, "a quaternion (w, x, y, z)")?;
                     Some(Quat::from_xyzw(q[1], q[2], q[3], q[0]))
                 }
-                (Some(r), false) => Some(Quat::from_py(r)?),
+                (Some(r), false) => Some(Quat::from_py(&r.0)?),
                 (None, _) => None,
             };
             Ok(Self(batchplan::Pose::new(position, given.unwrap_or(Quat::IDENTITY))))
@@ -49,9 +50,9 @@ value_class! {
 
         /// The rotation with its scalar first, `(w, x, y, z)`, as MuJoCo orders a quaternion.
         #[getter]
-        fn rotation_scalar_first<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        fn rotation_scalar_first(&self, py: Python<'_>) -> PyResult<Out<Quat>> {
             let q = self.0.rotation;
-            Quat::from_xyzw(q.w, q.x, q.y, q.z).to_py(py)
+            Quat::from_xyzw(q.w, q.x, q.y, q.z).out(py)
         }
 
         /// No translation, no rotation.
@@ -102,13 +103,15 @@ value_class! {
         #[new]
         #[pyo3(signature = (point, direction, pitch = 0.0))]
         fn new(
-            point: &Bound<'_, PyAny>,
-            direction: &Bound<'_, PyAny>,
+            point: Deferred<'_, '_, In<Vec3>>,
+            direction: Deferred<'_, '_, In<Vec3>>,
             pitch: f32,
         ) -> PyResult<Self> {
+            let point = point.read()?;
+            let direction = direction.read()?;
             Ok(Self(batchplan::Screw {
                 pitch,
-                ..batchplan::Screw::about(Vec3::from_py(point)?, Vec3::from_py(direction)?)
+                ..batchplan::Screw::about(point.0, direction.0)
             }))
         }
 
@@ -124,14 +127,14 @@ value_class! {
         /// `precision` (meters) from its true path. Raises `InputError` for a screw that is not
         /// finite or not unit, a pose that is not, an angle that is not finite or a precision not
         /// above 0.
-        fn path<'py>(
+        fn path(
             &self,
-            py: Python<'py>,
+            py: Python<'_>,
             pose: &Pose,
             angle: f32,
             precision: f32,
-        ) -> PyResult<Bound<'py, PyAny>> {
-            self.0.path(pose.0, angle, precision).or_raise()?.to_py(py)
+        ) -> PyResult<Out<Vec<batchplan::Pose>>> {
+            self.0.path(pose.0, angle, precision).or_raise()?.out(py)
         }
 
         fn __eq__(&self, other: &Self) -> bool {
@@ -182,11 +185,13 @@ impl Obstacle {
     #[staticmethod]
     #[pyo3(signature = (center, half_extents, *, name = None))]
     fn cuboid(
-        center: &Bound<'_, PyAny>,
-        half_extents: &Bound<'_, PyAny>,
+        center: Deferred<'_, '_, In<Vec3>>,
+        half_extents: Deferred<'_, '_, In<Vec3>>,
         name: Option<String>,
     ) -> PyResult<Self> {
-        let (center, half_extents) = (Vec3::from_py(center)?, Vec3::from_py(half_extents)?);
+        let center = center.read()?;
+        let half_extents = half_extents.read()?;
+        let (center, half_extents) = (center.0, half_extents.0);
         Ok(Self::named(
             batchplan::Obstacle::cuboid(center, half_extents),
             name,
@@ -196,10 +201,14 @@ impl Obstacle {
     /// A ball.
     #[staticmethod]
     #[pyo3(signature = (center, radius, *, name = None))]
-    fn sphere(center: &Bound<'_, PyAny>, radius: f32, name: Option<String>) -> PyResult<Self> {
-        let center = Vec3::from_py(center)?;
+    fn sphere(
+        center: Deferred<'_, '_, In<Vec3>>,
+        radius: f32,
+        name: Option<String>,
+    ) -> PyResult<Self> {
+        let center = center.read()?;
         Ok(Self::named(
-            batchplan::Obstacle::sphere(center, radius),
+            batchplan::Obstacle::sphere(center.0, radius),
             name,
         ))
     }
@@ -208,13 +217,13 @@ impl Obstacle {
     #[staticmethod]
     #[pyo3(signature = (center, radius, half_height, *, name = None))]
     fn cylinder(
-        center: &Bound<'_, PyAny>,
+        center: Deferred<'_, '_, In<Vec3>>,
         radius: f32,
         half_height: f32,
         name: Option<String>,
     ) -> PyResult<Self> {
-        let center = Vec3::from_py(center)?;
-        let cylinder = batchplan::Obstacle::cylinder(center, radius, half_height);
+        let center = center.read()?;
+        let cylinder = batchplan::Obstacle::cylinder(center.0, radius, half_height);
         Ok(Self::named(cylinder, name))
     }
 
@@ -222,13 +231,13 @@ impl Obstacle {
     #[staticmethod]
     #[pyo3(signature = (center, radius, half_length, *, name = None))]
     fn capsule(
-        center: &Bound<'_, PyAny>,
+        center: Deferred<'_, '_, In<Vec3>>,
         radius: f32,
         half_length: f32,
         name: Option<String>,
     ) -> PyResult<Self> {
-        let center = Vec3::from_py(center)?;
-        let capsule = batchplan::Obstacle::capsule(center, radius, half_length);
+        let center = center.read()?;
+        let capsule = batchplan::Obstacle::capsule(center.0, radius, half_length);
         Ok(Self::named(capsule, name))
     }
 
@@ -276,8 +285,8 @@ impl Obstacle {
 
     /// What may touch it in a world (`Touch`s), as fingers touch what they grasp.
     #[getter]
-    fn touch<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.0.touch.to_py(py)
+    fn touch(&self, py: Python<'_>) -> PyResult<Out<Vec<batchplan::Touch>>> {
+        self.0.touch.out(py)
     }
 
     /// A copy with `pose`, `name` or `touch` changed:
@@ -285,18 +294,11 @@ impl Obstacle {
     #[pyo3(signature = (**changes))]
     fn replace(&self, changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
         let mut obstacle = self.0.clone();
-        for (key, value) in changes.into_iter().flatten() {
-            match key.extract::<String>()?.as_str() {
-                "pose" => obstacle = obstacle.placed(batchplan::Pose::from_py(&value)?),
-                "name" => obstacle.name = Option::<String>::from_py(&value)?,
-                "touch" => obstacle.touch = Vec::<batchplan::Touch>::from_py(&value)?,
-                key => {
-                    return Err(pyo3::exceptions::PyTypeError::new_err(format!(
-                        "Obstacle has no field '{key}' to change: its pose, name or touch"
-                    )));
-                }
-            }
-        }
+        crate::field::change_fields! { Obstacle(changes, value) {
+            pose: In<batchplan::Pose> => obstacle = obstacle.placed(value.0),
+            name: In<Option<String>> => obstacle.name = value.0,
+            touch: In<Vec<batchplan::Touch>> => obstacle.touch = value.0,
+        } " to change: its pose, name or touch" }
         Ok(Self(obstacle))
     }
 
@@ -307,8 +309,8 @@ impl Obstacle {
     }
 
     /// The signed distance from point `p` to its surface, and the distance's gradient.
-    fn distance(&self, p: &Bound<'_, PyAny>) -> PyResult<Distance> {
-        Ok(Distance(self.0.distance(Vec3::from_py(p)?)))
+    fn distance(&self, p: In<Vec3>) -> PyResult<Distance> {
+        Ok(Distance(self.0.distance(p.0)))
     }
 
     #[expect(
@@ -330,6 +332,7 @@ impl Obstacle {
 }
 
 impl Field for batchplan::Obstacle {
+    crate::field::hints!(class Obstacle);
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         Ok(Bound::new(py, Obstacle(self.clone()))?.into_any())
     }
@@ -354,11 +357,13 @@ value_class! {
     methods {
         #[new]
         #[pyo3(signature = (links, clearance = None))]
-        fn new(links: &Bound<'_, PyAny>, clearance: Option<f32>) -> PyResult<Self> {
-            let links = Vec::<batchplan::RobotPart>::from_py(links)?;
+        fn new(
+            links: Deferred<'_, '_, In<Vec<batchplan::RobotPart>>>, clearance: Option<f32>,
+        ) -> PyResult<Self> {
+            let links = links.read()?;
             Ok(Self(batchplan::Touch {
                 clearance,
-                ..batchplan::Touch::new(links)
+                ..batchplan::Touch::new(links.0)
             }))
         }
 
@@ -454,8 +459,8 @@ impl World {
     /// A world of `obstacles` (`Obstacle`s), their ids `0, 1, ..` in order.
     #[new]
     #[pyo3(signature = (obstacles = None))]
-    fn new(obstacles: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
-        let obstacles = obstacles.map(Vec::from_py).transpose()?.unwrap_or_default();
+    fn new(obstacles: Option<In<Vec<batchplan::Obstacle>>>) -> PyResult<Self> {
+        let obstacles = obstacles.map(|v| v.0).unwrap_or_default();
         Ok(Self::built(batchplan::World::new(obstacles)))
     }
 
@@ -569,15 +574,15 @@ impl World {
     /// it, and for OpenUSD files: these builds leave out the library's `usd` feature.
     #[staticmethod]
     #[pyo3(signature = (path, options = None))]
-    fn bodies<'py>(
-        py: Python<'py>,
+    fn bodies(
+        py: Python<'_>,
         path: PathBuf,
         options: Option<&SdfOptions>,
-    ) -> PyResult<Bound<'py, PyAny>> {
+    ) -> PyResult<Out<Vec<batchplan::Body>>> {
         let options = options.map(|o| o.0).unwrap_or_default();
         py.detach(|| batchplan::World::bodies(path, &options))
             .or_raise()?
-            .to_py(py)
+            .out(py)
     }
 
     /// A `World` read from a live MuJoCo `(model, data)` pair, and the id it gave each geom:
@@ -604,7 +609,7 @@ impl World {
         model: &Bound<'_, PyAny>,
         data: &Bound<'_, PyAny>,
         robot: Option<&crate::robot::Robot>,
-        exclude: Option<&Bound<'_, PyAny>>,
+        exclude: Option<Deferred<'_, '_, In<Vec<String>>>>,
         sdf_options: Option<&SdfOptions>,
     ) -> PyResult<(Self, HashMap<usize, usize>)> {
         let (world, geoms) = sync_mujoco_world(model, data, robot, exclude, sdf_options)?;
@@ -623,6 +628,8 @@ impl World {
 }
 
 impl Field for batchplan::World {
+    crate::field::hints!(class World);
+
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         Ok(Bound::new(py, World::built(self.clone()))?.into_any())
     }
@@ -631,8 +638,8 @@ impl Field for batchplan::World {
     }
 }
 
-/// A rigid body of a scene file, by name (`World.bodies`): its collision shapes in its own frame,
-/// to place wherever it is now.
+/// A rigid body of a scene file, by name (`World.bodies`): its collision shapes in its own
+/// frame, to place wherever it is now.
 #[pyclass(module = "batchplan", frozen)]
 pub(crate) struct Body(batchplan::Body);
 
@@ -652,14 +659,14 @@ impl Body {
 
     /// Its collision shapes, each placed in the body's frame.
     #[getter]
-    fn shapes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.0.shapes.to_py(py)
+    fn shapes(&self, py: Python<'_>) -> PyResult<Out<Vec<batchplan::Obstacle>>> {
+        self.0.shapes.out(py)
     }
 
     /// Its shapes with the body's frame at `pose`: obstacles for a world. `at(body.pose)` places
     /// them where the file has them.
-    fn at<'py>(&self, py: Python<'py>, pose: &Pose) -> PyResult<Bound<'py, PyAny>> {
-        self.0.at(pose.0).to_py(py)
+    fn at(&self, py: Python<'_>, pose: &Pose) -> PyResult<Out<Vec<batchplan::Obstacle>>> {
+        self.0.at(pose.0).out(py)
     }
 
     fn __repr__(&self) -> String {
@@ -673,6 +680,7 @@ impl Body {
 }
 
 impl Field for batchplan::Body {
+    crate::field::hints!(class Body);
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         Ok(Bound::new(py, Body(self.clone()))?.into_any())
     }
@@ -692,6 +700,17 @@ tuple_field!(
 /// or `None` per hand, which is how they go out. `IkProblem.targets` and a `PlanProblem`'s goal
 /// of poses both take them so.
 impl Field for Vec<Option<batchplan::Pose>> {
+    crate::field::hints!(
+        crate::field::union_hint!(
+            batchplan::Pose::INPUT,
+            pyo3::type_hint_subscript!(
+                pyo3::type_hint_identifier!("collections.abc", "Iterable"),
+                Option::<batchplan::Pose>::INPUT
+            )
+        ),
+        crate::field::tuple_hint!(Option::<batchplan::Pose>::OUTPUT)
+    );
+
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let items: Vec<Bound<'py, PyAny>> =
             self.iter().map(|v| v.to_py(py)).collect::<PyResult<_>>()?;
@@ -904,7 +923,7 @@ fn sync_mujoco_world(
     model: &Bound<'_, PyAny>,
     data: &Bound<'_, PyAny>,
     robot: Option<&crate::robot::Robot>,
-    exclude: Option<&Bound<'_, PyAny>>,
+    exclude: Option<Deferred<'_, '_, In<Vec<String>>>>,
     sdf_options: Option<&SdfOptions>,
 ) -> PyResult<(batchplan::World, HashMap<usize, usize>)> {
     let ngeom: usize = model.getattr("ngeom")?.extract()?;
@@ -918,7 +937,7 @@ fn sync_mujoco_world(
 
     let mut excluded_names: HashSet<String> = HashSet::new();
     if let Some(ex) = exclude {
-        for name in Vec::<String>::from_py(ex)? {
+        for name in ex.read()?.0 {
             excluded_names.insert(name);
         }
     }
@@ -1059,7 +1078,7 @@ pub(crate) fn mujoco_body_shapes(
     data: &Bound<'_, PyAny>,
     body_name: &str,
     include_subtree: bool,
-    exclude: Option<&Bound<'_, PyAny>>,
+    exclude: Option<Deferred<'_, '_, In<Vec<String>>>>,
 ) -> PyResult<(batchplan::Pose, Vec<batchplan::Obstacle>)> {
     let ngeom: usize = model.getattr("ngeom")?.extract()?;
     let nbody: usize = model.getattr("nbody")?.extract()?;
@@ -1079,7 +1098,7 @@ pub(crate) fn mujoco_body_shapes(
 
     let mut excluded_names: HashSet<String> = HashSet::new();
     if let Some(ex) = exclude {
-        for name in Vec::<String>::from_py(ex)? {
+        for name in ex.read()?.0 {
             excluded_names.insert(name);
         }
     }

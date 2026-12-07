@@ -10,7 +10,7 @@ use pyo3::types::PyDict;
 
 use crate::device::{Device, Worlds};
 use crate::error::OrRaise;
-use crate::field::{self, Field, value_class};
+use crate::field::{self, Field, Out, value_class};
 use crate::robot::Robot;
 use crate::timing::{JointState, Trajectory};
 use crate::world::Pose;
@@ -90,6 +90,8 @@ pub(crate) enum Keeps {
 }
 
 impl Field for batchplan::Keeps {
+    crate::field::hints!(class Keeps);
+
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         match self {
             Self::Path => Keeps::Path,
@@ -114,29 +116,90 @@ pub(crate) enum FollowStatus {
     /// The rest of the motion collided; `trajectory` takes over at `at` (seconds, on the caller's
     /// clock), from the state the old one reaches then. Until then the follower keeps commanding
     /// the old one, and `Follower.trajectory` is still it. A later `Replanned` replaces this one.
-    Replanned { at: f64, trajectory: Py<PyAny> },
+    Replanned {
+        at: f64,
+        trajectory: Out<batchplan::Trajectory>,
+    },
     /// No way around in time, or none sought (`Keeps.Path`): stopping on its path, the stop
     /// clear. `contacts` is what the rest of the motion collided with where it was first found
-    /// to, as `Device.contacts` lists it: nearest first, its obstacles numbered as in the worlds
-    /// given to the tick the stop began at. The same at every tick of the stop while the stop is
-    /// clear. Where a GPU device's check finds a graze its CPU threads put a hair outside, the
-    /// nearest contact, less than 0.1 mm away.
-    Stopping { contacts: Py<PyAny> },
+    /// to, as `Device.contacts` lists it: nearest first, its obstacles numbered as in the
+    /// worlds given to the tick the stop began at. The same at every tick of the stop while the
+    /// stop is clear. Where a GPU device's check finds a graze its CPU threads put a hair
+    /// outside, the nearest contact, less than 0.1 mm away.
+    Stopping {
+        contacts: Out<Vec<batchplan::Contact>>,
+    },
     /// The motion it is on collides at `at` (seconds, on the caller's clock) and no stop within
-    /// the limits ends short of it: stop the robot some other way. `contacts` is what it collides
-    /// with then, its obstacles numbered as in the worlds given to this tick; at a graze, as for
-    /// `Stopping`.
-    Collides { at: f64, contacts: Py<PyAny> },
+    /// the limits ends short of it: stop the robot some other way. `contacts` is what it
+    /// collides with then, its obstacles numbered as in the worlds given to this tick; at a
+    /// graze, as for `Stopping`.
+    Collides {
+        at: f64,
+        contacts: Out<Vec<batchplan::Contact>>,
+    },
     /// At the goal, at rest.
     Arrived(),
-    /// At rest short of the goal after a stop: plan again from here, or give up. A follower that
-    /// cannot or does not plan from a measured state past its tolerance holds the robot there,
-    /// blocked.
+    /// At rest short of the goal after a stop: plan again from here, or give up. A follower
+    /// that cannot or does not plan from a measured state past its tolerance holds the robot
+    /// there, blocked.
     Blocked(),
     /// The measured state was farther from the trajectory than `FollowerOptions.tolerance`, by
     /// `off` at its farthest joint (radians or meters), as an arm held back or pushed: a new
     /// trajectory from the measured state takes over now.
     Reanchored { off: f64 },
+}
+
+impl FollowStatus {
+    pub(crate) fn new(py: Python<'_>, value: &batchplan::FollowStatus) -> PyResult<Self> {
+        use batchplan::FollowStatus as Native;
+        Ok(match value {
+            Native::Following => Self::Following(),
+            Native::Replanned { at, trajectory } => Self::Replanned {
+                at: <f64 as crate::field::Mirror>::from_native(py, at)?,
+                trajectory: <Out<batchplan::Trajectory> as crate::field::Mirror>::from_native(
+                    py, trajectory,
+                )?,
+            },
+            Native::Stopping { contacts } => Self::Stopping {
+                contacts: <Out<Vec<batchplan::Contact>> as crate::field::Mirror>::from_native(
+                    py, contacts,
+                )?,
+            },
+            Native::Collides { at, contacts } => Self::Collides {
+                at: <f64 as crate::field::Mirror>::from_native(py, at)?,
+                contacts: <Out<Vec<batchplan::Contact>> as crate::field::Mirror>::from_native(
+                    py, contacts,
+                )?,
+            },
+            Native::Arrived => Self::Arrived(),
+            Native::Blocked => Self::Blocked(),
+            Native::Reanchored { off } => Self::Reanchored {
+                off: <f64 as crate::field::Mirror>::from_native(py, off)?,
+            },
+        })
+    }
+    fn native(&self, py: Python<'_>) -> PyResult<batchplan::FollowStatus> {
+        use batchplan::FollowStatus as Native;
+        Ok(match self {
+            Self::Following() => Native::Following,
+            Self::Replanned { at, trajectory } => Native::Replanned {
+                at: crate::field::Mirror::native(at, py)?,
+                trajectory: crate::field::Mirror::native(trajectory, py)?,
+            },
+            Self::Stopping { contacts } => Native::Stopping {
+                contacts: crate::field::Mirror::native(contacts, py)?,
+            },
+            Self::Collides { at, contacts } => Native::Collides {
+                at: crate::field::Mirror::native(at, py)?,
+                contacts: crate::field::Mirror::native(contacts, py)?,
+            },
+            Self::Arrived() => Native::Arrived,
+            Self::Blocked() => Native::Blocked,
+            Self::Reanchored { off } => Native::Reanchored {
+                off: crate::field::Mirror::native(off, py)?,
+            },
+        })
+    }
 }
 
 #[pymethods]
@@ -145,74 +208,29 @@ impl FollowStatus {
     fn __str__(&self, py: Python<'_>) -> PyResult<String> {
         Ok(self.native(py)?.to_string())
     }
-
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         Ok(match self {
             Self::Following() => "FollowStatus.Following()".to_owned(),
             Self::Replanned { at, trajectory } => format!(
-                "FollowStatus.Replanned(at={at}, trajectory={})",
-                trajectory.bind(py).repr()?
+                "FollowStatus.Replanned(at={}, trajectory={})",
+                crate::field::Mirror::repr(at, py)?,
+                crate::field::Mirror::repr(trajectory, py)?
             ),
-            Self::Stopping { contacts } => {
-                format!(
-                    "FollowStatus.Stopping(contacts={})",
-                    contacts.bind(py).repr()?
-                )
-            }
+            Self::Stopping { contacts } => format!(
+                "FollowStatus.Stopping(contacts={})",
+                crate::field::Mirror::repr(contacts, py)?
+            ),
             Self::Collides { at, contacts } => format!(
-                "FollowStatus.Collides(at={at}, contacts={})",
-                contacts.bind(py).repr()?
+                "FollowStatus.Collides(at={}, contacts={})",
+                crate::field::Mirror::repr(at, py)?,
+                crate::field::Mirror::repr(contacts, py)?
             ),
             Self::Arrived() => "FollowStatus.Arrived()".to_owned(),
             Self::Blocked() => "FollowStatus.Blocked()".to_owned(),
-            Self::Reanchored { off } => format!("FollowStatus.Reanchored(off={off})"),
-        })
-    }
-}
-
-impl FollowStatus {
-    /// The status as batchplan has it.
-    fn native(&self, py: Python<'_>) -> PyResult<batchplan::FollowStatus> {
-        Ok(match self {
-            Self::Following() => batchplan::FollowStatus::Following,
-            Self::Replanned { at, trajectory } => batchplan::FollowStatus::Replanned {
-                at: field::narrow(*at),
-                trajectory: Field::from_py(trajectory.bind(py))?,
-            },
-            Self::Stopping { contacts } => batchplan::FollowStatus::Stopping {
-                contacts: Field::from_py(contacts.bind(py))?,
-            },
-            Self::Collides { at, contacts } => batchplan::FollowStatus::Collides {
-                at: field::narrow(*at),
-                contacts: Field::from_py(contacts.bind(py))?,
-            },
-            Self::Arrived() => batchplan::FollowStatus::Arrived,
-            Self::Blocked() => batchplan::FollowStatus::Blocked,
-            Self::Reanchored { off } => batchplan::FollowStatus::Reanchored {
-                off: field::narrow(*off),
-            },
-        })
-    }
-
-    fn new(py: Python<'_>, s: &batchplan::FollowStatus) -> PyResult<Self> {
-        Ok(match s {
-            batchplan::FollowStatus::Following => Self::Following(),
-            batchplan::FollowStatus::Replanned { at, trajectory } => Self::Replanned {
-                at: field::shortest(*at),
-                trajectory: trajectory.to_py(py)?.unbind(),
-            },
-            batchplan::FollowStatus::Stopping { contacts } => Self::Stopping {
-                contacts: contacts.to_py(py)?.unbind(),
-            },
-            batchplan::FollowStatus::Collides { at, contacts } => Self::Collides {
-                at: field::shortest(*at),
-                contacts: contacts.to_py(py)?.unbind(),
-            },
-            batchplan::FollowStatus::Arrived => Self::Arrived(),
-            batchplan::FollowStatus::Blocked => Self::Blocked(),
-            batchplan::FollowStatus::Reanchored { off } => Self::Reanchored {
-                off: field::shortest(*off),
-            },
+            Self::Reanchored { off } => format!(
+                "FollowStatus.Reanchored(off={})",
+                crate::field::Mirror::repr(off, py)?
+            ),
         })
     }
 }
@@ -221,9 +239,9 @@ impl FollowStatus {
 #[pyclass(module = "batchplan", frozen, get_all)]
 pub(crate) struct Tick {
     /// Position, velocity and acceleration to command (`JointState`).
-    state: Py<PyAny>,
+    state: Py<JointState>,
     /// What happened at this tick (`FollowStatus`).
-    status: Py<PyAny>,
+    status: Py<FollowStatus>,
 }
 
 #[pymethods]
@@ -232,7 +250,7 @@ impl Tick {
         Ok(format!(
             "Tick(state={}, status={})",
             self.state.bind(py).repr()?,
-            self.status.bind(py).repr()?
+            self.status.bind(py).as_any().repr()?
         ))
     }
 }
@@ -306,9 +324,9 @@ impl Follower {
                 .or_raise()
         })?;
         Ok(Tick {
-            state: tick.state.to_py(py)?.unbind(),
+            state: Py::new(py, JointState(tick.state))?,
             status: FollowStatus::new(py, &tick.status)?
-                .into_bound_py_any(py)?
+                .into_pyobject(py)?
                 .unbind(),
         })
     }
@@ -352,62 +370,63 @@ pub(crate) enum ServoStatus {
     Arrived(),
     /// Short of the target, with the joints free to move giving the hand less than a hundredth
     /// of the motion asked of it: a target out of reach, one a singularity keeps the hand from,
-    /// or one only joints at the ends of their ranges could bring it to. It is about this step's
-    /// command, not about being at rest: a robot still coasting down is stalled where it can no
-    /// longer approach the target.
+    /// or one only joints at the ends of their ranges could bring it to. It is about this
+    /// step's command, not about being at rest: a robot still coasting down is stalled where it
+    /// can no longer approach the target.
     Stalled(),
+}
+
+impl ServoStatus {
+    pub(crate) fn new(py: Python<'_>, value: &batchplan::ServoStatus) -> PyResult<Self> {
+        use batchplan::ServoStatus as Native;
+        Ok(match value {
+            Native::Normal => Self::Normal(),
+            Native::Slowing { clearance } => Self::Slowing {
+                clearance: <f64 as crate::field::Mirror>::from_native(py, clearance)?,
+            },
+            Native::Halted { clearance } => Self::Halted {
+                clearance: <f64 as crate::field::Mirror>::from_native(py, clearance)?,
+            },
+            Native::Arrived => Self::Arrived(),
+            Native::Stalled => Self::Stalled(),
+        })
+    }
+    fn native(&self, py: Python<'_>) -> PyResult<batchplan::ServoStatus> {
+        use batchplan::ServoStatus as Native;
+        Ok(match self {
+            Self::Normal() => Native::Normal,
+            Self::Slowing { clearance } => Native::Slowing {
+                clearance: crate::field::Mirror::native(clearance, py)?,
+            },
+            Self::Halted { clearance } => Native::Halted {
+                clearance: crate::field::Mirror::native(clearance, py)?,
+            },
+            Self::Arrived() => Native::Arrived,
+            Self::Stalled() => Native::Stalled,
+        })
+    }
 }
 
 #[pymethods]
 impl ServoStatus {
     /// What the step did, in words, as batchplan prints it.
-    fn __str__(&self) -> String {
-        let clearance = |c: f64| {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "the clearance came from an f32, which it gives back exactly"
-            )]
-            let c = c as f32;
-            c
-        };
-        match *self {
-            Self::Normal() => batchplan::ServoStatus::Normal,
-            Self::Slowing { clearance: c } => batchplan::ServoStatus::Slowing {
-                clearance: clearance(c),
-            },
-            Self::Halted { clearance: c } => batchplan::ServoStatus::Halted {
-                clearance: clearance(c),
-            },
-            Self::Arrived() => batchplan::ServoStatus::Arrived,
-            Self::Stalled() => batchplan::ServoStatus::Stalled,
-        }
-        .to_string()
+    fn __str__(&self, py: Python<'_>) -> PyResult<String> {
+        Ok(self.native(py)?.to_string())
     }
-
-    fn __repr__(&self) -> String {
-        match self {
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        Ok(match self {
             Self::Normal() => "ServoStatus.Normal()".to_owned(),
-            Self::Slowing { clearance } => format!("ServoStatus.Slowing(clearance={clearance})"),
-            Self::Halted { clearance } => format!("ServoStatus.Halted(clearance={clearance})"),
+            Self::Slowing { clearance } => format!(
+                "ServoStatus.Slowing(clearance={})",
+                crate::field::Mirror::repr(clearance, py)?
+            ),
+            Self::Halted { clearance } => format!(
+                "ServoStatus.Halted(clearance={})",
+                crate::field::Mirror::repr(clearance, py)?
+            ),
             Self::Arrived() => "ServoStatus.Arrived()".to_owned(),
             Self::Stalled() => "ServoStatus.Stalled()".to_owned(),
-        }
-    }
-}
-
-impl ServoStatus {
-    fn new(s: &batchplan::ServoStatus) -> Self {
-        match s {
-            batchplan::ServoStatus::Normal => Self::Normal(),
-            batchplan::ServoStatus::Slowing { clearance } => Self::Slowing {
-                clearance: field::shortest(*clearance),
-            },
-            batchplan::ServoStatus::Halted { clearance } => Self::Halted {
-                clearance: field::shortest(*clearance),
-            },
-            batchplan::ServoStatus::Arrived => Self::Arrived(),
-            batchplan::ServoStatus::Stalled => Self::Stalled(),
-        }
+        })
     }
 }
 
@@ -417,18 +436,18 @@ impl ServoStatus {
 pub(crate) struct ServoStep {
     /// Position, velocity and acceleration to command for the next `dt` (`JointState`): the
     /// state the next step starts from.
-    state: Py<PyAny>,
+    state: Py<JointState>,
     /// What the step did (`ServoStatus`).
-    status: Py<PyAny>,
+    status: Py<ServoStatus>,
     /// The hand's distance from the target's position before the step (meters).
     error: f64,
     /// What it slows or halts for, nearest first, as `Device.contacts` lists it: what the robot
     /// comes within 2 cm of at the configuration that comes nearest on the braking path that
-    /// decided it, from the state it would command at full speed; at a graze, within 0.1 mm more,
-    /// as a GPU device's clearances and its CPU threads' may differ. Pairs of the robot's own
-    /// links only where they halted it, at contact; otherwise only the world's obstacles. Empty
-    /// for a step that does neither.
-    contacts: Py<PyAny>,
+    /// decided it, from the state it would command at full speed; at a graze, within 0.1 mm
+    /// more, as a GPU device's clearances and its CPU threads' may differ. Pairs of the robot's
+    /// own links only where they halted it, at contact; otherwise only the world's obstacles.
+    /// Empty for a step that does neither.
+    contacts: Out<Vec<batchplan::Contact>>,
 }
 
 #[pymethods]
@@ -437,7 +456,7 @@ impl ServoStep {
         Ok(format!(
             "ServoStep(state={}, status={}, error={}, contacts={})",
             self.state.bind(py).repr()?,
-            self.status.bind(py).repr()?,
+            self.status.bind(py).as_any().repr()?,
             self.error,
             self.contacts.bind(py).repr()?
         ))
@@ -485,12 +504,12 @@ pub(crate) fn servo(
         })
         .or_raise()?;
     Ok(ServoStep {
-        state: step.state.to_py(py)?.unbind(),
-        status: ServoStatus::new(&step.status)
-            .into_bound_py_any(py)?
+        state: Py::new(py, JointState(step.state))?,
+        status: ServoStatus::new(py, &step.status)?
+            .into_pyobject(py)?
             .unbind(),
         error: field::shortest(step.error),
-        contacts: step.contacts.to_py(py)?.unbind(),
+        contacts: step.contacts.out(py)?,
     })
 }
 

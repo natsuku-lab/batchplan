@@ -1,19 +1,19 @@
 //! Joining motions without stopping, as MoveIt's Pilz planner blends a motion sequence.
 
-use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyTuple};
+use pyo3::types::PyDict;
 
 use crate::device::{Device, Worlds};
 use crate::error::{InputError, OrRaise};
-use crate::field::{self, Field};
+use crate::field::{self, ArrayInput, Deferred, Field, In, Items, Out, Tuple};
 
 /// Paths of control points, each `(points, dof)`, as one flat list each and their joints.
-fn paths(value: &Bound<'_, PyAny>) -> PyResult<(Vec<Vec<f32>>, usize)> {
-    let numpy = value.py().import("numpy")?;
+fn paths(py: Python<'_>, value: Items<ArrayInput<'_>>) -> PyResult<(Vec<Vec<f32>>, usize)> {
+    let numpy = py.import("numpy")?;
     let mut dof = None;
     let mut flat = vec![];
-    for (k, path) in field::items(value)?.iter().enumerate() {
+    for (k, item) in value.0.iter().enumerate() {
+        let path = &item.0;
         let shape: Vec<usize> = numpy.call_method1("shape", (path,))?.extract()?;
         let &[_, width] = shape.as_slice() else {
             return Err(InputError::new_err(format!(
@@ -55,31 +55,27 @@ impl Sequence {
     }
 
     /// `paths` as `(points, dof)` arrays.
-    fn shaped<'py>(py: Python<'py>, paths: &[Vec<f32>], dof: usize) -> PyResult<Bound<'py, PyAny>> {
+    fn shaped<'py>(
+        py: Python<'py>,
+        paths: &[Vec<f32>],
+        dof: usize,
+    ) -> PyResult<Tuple<Py<numpy::PyArrayDyn<f32>>>> {
         let paths = paths
             .iter()
-            .map(|cp| field::array(py, cp, &[cp.len() / dof.max(1), dof]));
-        Ok(PyTuple::new(py, paths.collect::<PyResult<Vec<_>>>()?)?.into_any())
+            .map(|cp| field::ndarray(py, cp, &[cp.len() / dof.max(1), dof]).map(Bound::unbind));
+        Tuple::new(py, paths.collect::<PyResult<Vec<_>>>()?)
     }
 
     /// This sequence with `changes` (field name to value) applied.
     fn changed(mut self, changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
-        for (key, value) in changes.into_iter().flatten() {
-            let key: String = key.extract()?;
-            let s = &mut self.inner;
-            match key.as_str() {
-                "world" => s.world = batchplan::WorldId(value.extract()?),
-                "paths" => (s.paths, self.dof) = paths(&value)?,
-                "blends" => s.blends = Vec::from_py(&value)?,
-                "constraints" => s.constraints = Vec::from_py(&value)?,
-                "holding" => s.holding = Vec::from_py(&value)?,
-                _ => {
-                    return Err(PyTypeError::new_err(format!(
-                        "Sequence has no field '{key}'"
-                    )));
-                }
-            }
-        }
+        let s = &mut self.inner;
+        crate::field::change_fields! { Sequence(changes, value) {
+            world: In<batchplan::WorldId> => s.world = value.0,
+            paths: Items<ArrayInput<'_>>; py => (s.paths, self.dof) = paths(py, value)?,
+            blends: In<Vec<f32>> => s.blends = value.0,
+            constraints: In<Vec<batchplan::HandConstraint>> => s.constraints = value.0,
+            holding: In<Vec<batchplan::Held>> => s.holding = value.0,
+        } "" }
         Ok(self)
     }
 }
@@ -92,17 +88,18 @@ impl Sequence {
     #[new]
     #[pyo3(signature = (world, paths, blends, **changes))]
     fn new(
+        py: Python<'_>,
         world: usize,
-        paths: &Bound<'_, PyAny>,
-        blends: &Bound<'_, PyAny>,
+        paths: Items<ArrayInput<'_>>,
+        blends: Deferred<'_, '_, In<Vec<f32>>>,
         changes: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
-        let (paths, dof) = self::paths(paths)?;
+        let (paths, dof) = self::paths(py, paths)?;
         let sequence = Self {
             inner: batchplan::Sequence {
                 world: batchplan::WorldId(world),
                 paths,
-                blends: Vec::from_py(blends)?,
+                blends: blends.read()?.0,
                 constraints: vec![],
                 holding: vec![],
             },
@@ -119,7 +116,7 @@ impl Sequence {
 
     /// The motions' paths in order: rest-to-rest B-spline control points `(points, dof)` each.
     #[getter]
-    fn paths<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    fn paths(&self, py: Python<'_>) -> PyResult<Tuple<Py<numpy::PyArrayDyn<f32>>>> {
         Self::shaped(py, &self.inner.paths, self.dof)
     }
 
@@ -127,22 +124,22 @@ impl Sequence {
     /// leaves the paths only while every hand is within this distance of where it is at the
     /// join. 0 stops there.
     #[getter]
-    fn blends<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.inner.blends.to_py(py)
+    fn blends(&self, py: Python<'_>) -> PyResult<Out<Vec<f32>>> {
+        self.inner.blends.out(py)
     }
 
     /// Where the hands must stay (`HandConstraint`): every blend keeps them, and a join whose
     /// blends all break them stops.
     #[getter]
-    fn constraints<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.inner.constraints.to_py(py)
+    fn constraints(&self, py: Python<'_>) -> PyResult<Out<Vec<batchplan::HandConstraint>>> {
+        self.inner.constraints.out(py)
     }
 
     /// Objects the hands hold through the sequence (`Held`s), as a pick leaves them: every blend
     /// is checked with each. Empty: nothing.
     #[getter]
-    fn holding<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.inner.holding.to_py(py)
+    fn holding(&self, py: Python<'_>) -> PyResult<Out<Vec<batchplan::Held>>> {
+        self.inner.holding.out(py)
     }
 
     /// A copy with the fields given changed.
@@ -162,14 +159,14 @@ impl Sequence {
 }
 
 /// One sequence's motions as joined (`join(..)[i]`): one rest-to-rest path (control points
-/// `(points, dof)`, for `Trajectory`) for each stretch the robot moves without stopping, in order,
-/// every join blended giving one path and every stop starting another (`paths`); and per join, the
-/// radius its blend turns within (meters), no more than its `Sequence.blends` radius, or `None`
-/// where the motion stops (`blends`).
+/// `(points, dof)`, for `Trajectory`) for each stretch the robot moves without stopping, in
+/// order, every join blended giving one path and every stop starting another (`paths`); and per
+/// join, the radius its blend turns within (meters), no more than its `Sequence.blends` radius,
+/// or `None` where the motion stops (`blends`).
 #[pyclass(module = "batchplan", frozen, get_all)]
 pub(crate) struct Joined {
-    paths: Py<PyAny>,
-    blends: Py<PyTuple>,
+    paths: Tuple<Py<numpy::PyArrayDyn<f32>>>,
+    blends: Tuple<Option<f64>>,
 }
 
 #[pymethods]
@@ -177,7 +174,7 @@ impl Joined {
     fn __repr__(&self, py: Python<'_>) -> String {
         format!(
             "Joined({} paths, {} joins)",
-            self.paths.bind(py).len().unwrap_or(0),
+            self.paths.bind(py).len(),
             self.blends.bind(py).len()
         )
     }
@@ -193,13 +190,9 @@ pub(crate) fn join(
     py: Python<'_>,
     device: &Device,
     worlds: &Worlds,
-    sequences: &Bound<'_, PyAny>,
+    sequences: crate::field::Items<Py<Sequence>>,
 ) -> PyResult<Vec<Joined>> {
-    let sequences = field::items(sequences)?.into_iter().map(|s| {
-        let s = s.cast::<Sequence>()?;
-        Ok(s.get().inner.clone())
-    });
-    let sequences: Vec<batchplan::Sequence> = sequences.collect::<PyResult<_>>()?;
+    let sequences: Vec<_> = sequences.0.iter().map(|s| s.get().inner.clone()).collect();
     let result = py
         .detach(|| batchplan::join(&device.device, &worlds.0, &sequences))
         .or_raise()?;
@@ -207,8 +200,8 @@ pub(crate) fn join(
     let joined = result.iter().map(|joined| {
         let blends = joined.blends.iter().map(|b| b.map(field::shortest));
         Ok(Joined {
-            paths: Sequence::shaped(py, &joined.paths, dof)?.unbind(),
-            blends: PyTuple::new(py, blends)?.unbind(),
+            paths: Sequence::shaped(py, &joined.paths, dof)?,
+            blends: Tuple::new(py, blends)?,
         })
     });
     joined.collect()

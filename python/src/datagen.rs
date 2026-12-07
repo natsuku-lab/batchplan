@@ -2,14 +2,13 @@
 //! states, timed within the robot's limits at randomized speeds. Bound as the submodule
 //! `batchplan.datagen`, as Rust calls its functions through `datagen::`.
 
-use pyo3::IntoPyObjectExt;
-use pyo3::exceptions::PyTypeError;
+use numpy::PyArrayDyn;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::device::{Device, Worlds};
 use crate::error::{InputError, OrRaise};
-use crate::field::{self, Field, tuple_field, value_class};
+use crate::field::{self, Deferred, Field, In, Out, Tuple, tuple_field, value_class};
 use crate::plan::PlanResult;
 use crate::world::Pose;
 
@@ -54,8 +53,8 @@ impl Recovery {
 
     /// From the perturbed state to the parent's goal (`PlanProblem`).
     #[getter]
-    fn problem<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.0.problem.to_py(py)
+    fn problem(&self, py: Python<'_>) -> PyResult<Out<batchplan::PlanProblem>> {
+        self.0.problem.out(py)
     }
 
     fn __repr__(&self) -> String {
@@ -68,47 +67,56 @@ impl Recovery {
 pub(crate) enum Origin {
     /// From a start state toward the goal.
     Nominal(),
-    /// From a perturbed state of demonstration `parent`, `phase` of the way along it: a replanned
-    /// recovery (`parent` an index into the same output), or that state alone (`reset_states`,
-    /// `parent` an index into the demonstrations it perturbs).
+    /// From a perturbed state of demonstration `parent`, `phase` of the way along it: a
+    /// replanned recovery (`parent` an index into the same output), or that state alone
+    /// (`reset_states`, `parent` an index into the demonstrations it perturbs).
     Recovery { parent: usize, phase: f64 },
+}
+
+impl Origin {
+    pub(crate) fn new(py: Python<'_>, value: &batchplan_data::datagen::Origin) -> PyResult<Self> {
+        use batchplan_data::datagen::Origin as Native;
+        Ok(match value {
+            Native::Nominal => Self::Nominal(),
+            Native::Recovery { parent, phase } => Self::Recovery {
+                parent: <usize as crate::field::Mirror>::from_native(py, parent)?,
+                phase: <f64 as crate::field::Mirror>::from_native(py, phase)?,
+            },
+        })
+    }
+    fn native(&self, py: Python<'_>) -> PyResult<batchplan_data::datagen::Origin> {
+        use batchplan_data::datagen::Origin as Native;
+        Ok(match self {
+            Self::Nominal() => Native::Nominal,
+            Self::Recovery { parent, phase } => Native::Recovery {
+                parent: crate::field::Mirror::native(parent, py)?,
+                phase: crate::field::Mirror::native(phase, py)?,
+            },
+        })
+    }
 }
 
 #[pymethods]
 impl Origin {
-    fn __repr__(&self) -> String {
-        match self {
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        Ok(match self {
             Self::Nominal() => "Origin.Nominal()".to_owned(),
-            Self::Recovery { parent, phase } => {
-                format!("Origin.Recovery(parent={parent}, phase={phase})")
-            }
-        }
+            Self::Recovery { parent, phase } => format!(
+                "Origin.Recovery(parent={}, phase={})",
+                crate::field::Mirror::repr(parent, py)?,
+                crate::field::Mirror::repr(phase, py)?
+            ),
+        })
     }
 }
 
 impl Field for batchplan_data::datagen::Origin {
+    crate::field::hints!(class Origin);
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        match *self {
-            batchplan_data::datagen::Origin::Nominal => Origin::Nominal(),
-            batchplan_data::datagen::Origin::Recovery { parent, phase } => Origin::Recovery {
-                parent,
-                phase: field::shortest(phase),
-            },
-        }
-        .into_bound_py_any(py)
+        Ok(Origin::new(py, self)?.into_pyobject(py)?.into_any())
     }
     fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
-        match value.cast::<Origin>()?.get() {
-            Origin::Nominal() => Ok(Self::Nominal),
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "batchplan computes in f32; the nearest f32 is the value meant"
-            )]
-            Origin::Recovery { parent, phase } => Ok(Self::Recovery {
-                parent: *parent,
-                phase: *phase as f32,
-            }),
-        }
+        value.cast::<Origin>()?.get().native(value.py())
     }
 }
 
@@ -123,10 +131,10 @@ value_class! {
     }
     methods {
         #[new]
-        fn new(obstacle: usize, poses: &Bound<'_, PyAny>) -> PyResult<Self> {
+        fn new(obstacle: usize, poses: In<Vec<batchplan::Pose>>) -> PyResult<Self> {
             Ok(Self(batchplan_data::datagen::Carried {
                 obstacle: batchplan::ObstacleId(obstacle),
-                poses: Vec::from_py(poses)?,
+                poses: poses.0,
             }))
         }
     }
@@ -156,23 +164,15 @@ impl Demonstration {
     /// This demonstration with `changes` (field name to value) applied.
     fn changed(mut self, changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
         let d = &mut self.0;
-        for (key, value) in changes.into_iter().flatten() {
-            let key: String = key.extract()?;
-            match key.as_str() {
-                "origin" => d.origin = Field::from_py(&value)?,
-                "world" => d.world = batchplan::WorldId(value.extract()?),
-                "task" => d.task = value.extract()?,
-                "goal" => d.goal = Field::from_py(&value)?,
-                "trajectory" => d.trajectory = Field::from_py(&value)?,
-                "gripper" => d.gripper = field::floats(&value)?,
-                "carried" => d.carried = Field::from_py(&value)?,
-                _ => {
-                    return Err(PyTypeError::new_err(format!(
-                        "Demonstration has no field '{key}'"
-                    )));
-                }
-            }
-        }
+        crate::field::change_fields! { Demonstration(changes, value) {
+            origin: In<batchplan_data::datagen::Origin> => d.origin = value.0,
+            world: In<batchplan::WorldId> => d.world = value.0,
+            task: String => d.task = value,
+            goal: In<batchplan::Pose> => d.goal = value.0,
+            trajectory: In<batchplan::JointTrajectory> => d.trajectory = value.0,
+            gripper: In<Vec<f32>> => d.gripper = value.0,
+            carried: In<Option<batchplan_data::datagen::Carried>> => d.carried = value.0,
+        } "" }
         // As many openings per sample as there are hands: at least one, the same at every one.
         let samples = d.trajectory.positions.len() / d.trajectory.dof.max(1);
         if samples == 0 || d.gripper.is_empty() || !d.gripper.len().is_multiple_of(samples) {
@@ -198,8 +198,8 @@ impl Demonstration {
         world: usize,
         task: String,
         goal: &Pose,
-        trajectory: &Bound<'_, PyAny>,
-        gripper: &Bound<'_, PyAny>,
+        trajectory: In<batchplan::JointTrajectory>,
+        gripper: In<Vec<f32>>,
         changes: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         let demonstration = batchplan_data::datagen::Demonstration {
@@ -207,8 +207,8 @@ impl Demonstration {
             world: batchplan::WorldId(world),
             task,
             goal: goal.0,
-            trajectory: Field::from_py(trajectory)?,
-            gripper: field::floats(gripper)?,
+            trajectory: trajectory.0,
+            gripper: gripper.0,
             carried: None,
         };
         Self(demonstration).changed(changes)
@@ -216,8 +216,8 @@ impl Demonstration {
 
     /// How the episode starts (`Origin`).
     #[getter]
-    fn origin<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.0.origin.to_py(py)
+    fn origin(&self, py: Python<'_>) -> PyResult<Out<batchplan_data::datagen::Origin>> {
+        self.0.origin.out(py)
     }
 
     /// The world the episode happens in.
@@ -241,23 +241,23 @@ impl Demonstration {
 
     /// The robot's joints, sampled every `trajectory.dt` seconds (`JointTrajectory`).
     #[getter]
-    fn trajectory<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.0.trajectory.to_py(py)
+    fn trajectory(&self, py: Python<'_>) -> PyResult<Out<batchplan::JointTrajectory>> {
+        self.0.trajectory.out(py)
     }
 
     /// Each hand's gripper opening at each sample, `(samples, hands)`: 1 open, 0 closed.
     #[getter]
-    fn gripper<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    fn gripper<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArrayDyn<f32>>> {
         let samples = self.0.trajectory.len();
         let hands = self.0.gripper.len() / samples.max(1);
-        field::array(py, &self.0.gripper, &[samples, hands])
+        field::ndarray(py, &self.0.gripper, &[samples, hands])
     }
 
     /// An obstacle of the world that moves during the episode, such as a carried object
     /// (`Carried`), or `None`.
     #[getter]
-    fn carried<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.0.carried.to_py(py)
+    fn carried(&self, py: Python<'_>) -> PyResult<Out<Option<batchplan_data::datagen::Carried>>> {
+        self.0.carried.out(py)
     }
 
     /// A copy with the fields given changed.
@@ -278,6 +278,7 @@ impl Demonstration {
 }
 
 impl Field for batchplan_data::datagen::Demonstration {
+    crate::field::hints!(class Demonstration);
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         Ok(Bound::new(py, Demonstration(self.clone()))?.into_any())
     }
@@ -445,21 +446,21 @@ value_class! {
 /// `DemoOptions()` if not given.
 #[pyfunction]
 #[pyo3(signature = (device, worlds, goals, options = None))]
-fn demonstrations<'py>(
-    py: Python<'py>,
+fn demonstrations(
+    py: Python<'_>,
     device: &Device,
     worlds: &Worlds,
-    goals: &Bound<'_, PyAny>,
+    goals: Deferred<'_, '_, In<Vec<batchplan::IkProblem>>>,
     options: Option<&DemoOptions>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let goals = Vec::<batchplan::IkProblem>::from_py(goals)?;
+) -> PyResult<Out<Vec<batchplan_data::datagen::Demonstration>>> {
+    let goals = goals.read()?;
     let options = options.map(|o| o.0).unwrap_or_default();
     let demos = py
         .detach(|| {
-            batchplan_data::datagen::demonstrations(&device.device, &worlds.0, &goals, &options)
+            batchplan_data::datagen::demonstrations(&device.device, &worlds.0, &goals.0, &options)
         })
         .or_raise()?;
-    demos.to_py(py)
+    demos.out(py)
 }
 
 /// Simulates policy mistakes: perturbs states along the best path of each of `problems` that
@@ -472,25 +473,25 @@ fn recovery_problems<'py>(
     py: Python<'py>,
     device: &Device,
     worlds: &Worlds,
-    problems: &Bound<'_, PyAny>,
+    problems: Deferred<'_, 'py, In<Vec<batchplan::PlanProblem>>>,
     result: &PlanResult,
     options: Option<&RecoveryOptions>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let problems = Vec::<batchplan::PlanProblem>::from_py(problems)?;
+) -> PyResult<Tuple<Recovery>> {
+    let problems = problems.read()?;
     let options = options.map(|o| o.0).unwrap_or_default();
     let recoveries = py
         .detach(|| {
             batchplan_data::datagen::recovery_problems(
                 &device.device,
                 &worlds.0,
-                &problems,
+                &problems.0,
                 &result.result,
                 &options,
             )
         })
         .or_raise()?;
     let recoveries = recoveries.into_iter().map(Recovery);
-    Ok(pyo3::types::PyTuple::new(py, recoveries)?.into_any())
+    Tuple::new(py, recoveries)
 }
 
 /// States to start episodes from, such as a reinforcement learner's reset bank: samples of `demos`
@@ -499,20 +500,22 @@ fn recovery_problems<'py>(
 /// `Origin.Recovery` with `parent` an index into `demos`. `RecoveryOptions()` if not given.
 #[pyfunction]
 #[pyo3(signature = (device, worlds, demos, options = None))]
-fn reset_states<'py>(
-    py: Python<'py>,
+fn reset_states(
+    py: Python<'_>,
     device: &Device,
-    worlds: &Bound<'_, PyAny>,
-    demos: &Bound<'_, PyAny>,
+    worlds: Deferred<'_, '_, In<Vec<batchplan::World>>>,
+    demos: Deferred<'_, '_, In<Vec<batchplan_data::datagen::Demonstration>>>,
     options: Option<&RecoveryOptions>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let worlds = Vec::<batchplan::World>::from_py(worlds)?;
-    let demos = Vec::<batchplan_data::datagen::Demonstration>::from_py(demos)?;
+) -> PyResult<Out<Vec<batchplan_data::datagen::Demonstration>>> {
+    let worlds = worlds.read()?;
+    let demos = demos.read()?;
     let options = options.map(|o| o.0).unwrap_or_default();
     let states = py
-        .detach(|| batchplan_data::datagen::reset_states(&device.device, &worlds, &demos, &options))
+        .detach(|| {
+            batchplan_data::datagen::reset_states(&device.device, &worlds.0, &demos.0, &options)
+        })
         .or_raise()?;
-    states.to_py(py)
+    states.out(py)
 }
 
 /// Pick-and-place demonstrations, one per task (`PickPlace`) that every step succeeds for, in
@@ -522,22 +525,22 @@ fn reset_states<'py>(
 /// `PickPlaceOptions()` if not given.
 #[pyfunction]
 #[pyo3(signature = (device, worlds, tasks, options = None))]
-fn pick_and_place<'py>(
-    py: Python<'py>,
+fn pick_and_place(
+    py: Python<'_>,
     device: &Device,
-    worlds: &Bound<'_, PyAny>,
-    tasks: &Bound<'_, PyAny>,
+    worlds: Deferred<'_, '_, In<Vec<batchplan::World>>>,
+    tasks: Deferred<'_, '_, In<Vec<batchplan_data::datagen::PickPlace>>>,
     options: Option<&PickPlaceOptions>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let worlds = Vec::<batchplan::World>::from_py(worlds)?;
-    let tasks = Vec::<batchplan_data::datagen::PickPlace>::from_py(tasks)?;
+) -> PyResult<Out<Vec<batchplan_data::datagen::Demonstration>>> {
+    let worlds = worlds.read()?;
+    let tasks = tasks.read()?;
     let options = options.map(|o| o.0.clone()).unwrap_or_default();
     let demos = py
         .detach(|| {
-            batchplan_data::datagen::pick_and_place(&device.device, &worlds, &tasks, &options)
+            batchplan_data::datagen::pick_and_place(&device.device, &worlds.0, &tasks.0, &options)
         })
         .or_raise()?;
-    demos.to_py(py)
+    demos.out(py)
 }
 
 /// Handover demonstrations between two hands, one per task (`Handover`) that every step succeeds
@@ -545,20 +548,20 @@ fn pick_and_place<'py>(
 /// taker takes it and sets it down. `PickPlaceOptions()` if not given.
 #[pyfunction]
 #[pyo3(signature = (device, worlds, tasks, options = None))]
-fn handover<'py>(
-    py: Python<'py>,
+fn handover(
+    py: Python<'_>,
     device: &Device,
-    worlds: &Bound<'_, PyAny>,
-    tasks: &Bound<'_, PyAny>,
+    worlds: Deferred<'_, '_, In<Vec<batchplan::World>>>,
+    tasks: Deferred<'_, '_, In<Vec<batchplan_data::datagen::Handover>>>,
     options: Option<&PickPlaceOptions>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let worlds = Vec::<batchplan::World>::from_py(worlds)?;
-    let tasks = Vec::<batchplan_data::datagen::Handover>::from_py(tasks)?;
+) -> PyResult<Out<Vec<batchplan_data::datagen::Demonstration>>> {
+    let worlds = worlds.read()?;
+    let tasks = tasks.read()?;
     let options = options.map(|o| o.0.clone()).unwrap_or_default();
     let demos = py
-        .detach(|| batchplan_data::datagen::handover(&device.device, &worlds, &tasks, &options))
+        .detach(|| batchplan_data::datagen::handover(&device.device, &worlds.0, &tasks.0, &options))
         .or_raise()?;
-    demos.to_py(py)
+    demos.out(py)
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

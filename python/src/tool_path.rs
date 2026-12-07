@@ -2,11 +2,11 @@
 
 use batchplan::glam::Vec3;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyTuple};
+use pyo3::types::PyDict;
 
 use crate::device::{Device, Worlds};
 use crate::error::OrRaise;
-use crate::field::{self, Field, tuple_field, value_class};
+use crate::field::{self, Deferred, Field, In, Out, Tuple, tuple_field, value_class};
 use crate::ik::HandResidual;
 
 value_class! {
@@ -31,13 +31,15 @@ value_class! {
         #[new]
         #[pyo3(signature = (position, rotation, *, world_position = false))]
         fn new(
-            position: &Bound<'_, PyAny>,
-            rotation: &Bound<'_, PyAny>,
+            position: Deferred<'_, '_, In<Vec3>>,
+            rotation: Deferred<'_, '_, In<Vec3>>,
             world_position: bool,
         ) -> PyResult<Self> {
+            let position = position.read()?;
+            let rotation = rotation.read()?;
             Ok(Self(batchplan::PoseTolerance {
-                position: Vec3::from_py(position)?,
-                rotation: Vec3::from_py(rotation)?,
+                position: position.0,
+                rotation: rotation.0,
                 world_position,
             }))
         }
@@ -87,10 +89,10 @@ value_class! {
         #[pyo3(signature = (hand, waypoints, **changes))]
         fn new(
             hand: usize,
-            waypoints: &Bound<'_, PyAny>,
+            waypoints: In<Vec<batchplan::Pose>>,
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
-            let path = batchplan::HandPath::new(batchplan::Hand(hand), Vec::from_py(waypoints)?);
+            let path = batchplan::HandPath::new(batchplan::Hand(hand), waypoints.0);
             Ok(Self(Self::changed(path, changes)?))
         }
 
@@ -160,16 +162,16 @@ value_class! {
         #[pyo3(signature = (world, start, waypoints, **changes))]
         fn new(
             world: usize,
-            start: &Bound<'_, PyAny>,
-            waypoints: &Bound<'_, PyAny>,
+            start: In<Vec<f32>>,
+            waypoints: In<Vec<batchplan::Pose>>,
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
             let path = batchplan::ToolPath {
                 world: batchplan::WorldId(world),
                 ..batchplan::ToolPath::new(
-                    Vec::from_py(start)?,
+                    start.0,
                     batchplan::Hand(0),
-                    Vec::from_py(waypoints)?,
+                    waypoints.0,
                 )
             };
             Ok(Self(Self::changed(path, changes)?))
@@ -182,53 +184,77 @@ tuple_field!(batchplan::ToolPath);
 /// Why a tool path's motion stops short, and the pose it stops before (`at`).
 #[pyclass(module = "batchplan", frozen)]
 pub(crate) enum ToolPathStop {
-    /// A task's stroke or straight move rounded to its start.
+    /// A task’s stroke or straight move rounded to its start.
     Stationary(),
     /// No configuration near the last one reaches this pose: it lies beyond the arm's reach or
-    /// its joint limits, at a singularity the arm cannot step through, or where the joints a path
-    /// holds (`ToolPath.hold`) leave too few to keep the hand on it.
+    /// its joint limits, at a singularity the arm cannot step through, or where the joints a
+    /// path holds (`ToolPath.hold`) leave too few to keep the hand on it.
     #[pyo3(constructor = (at, waypoint = None, hands = Python::attach(|py| {
-        PyTuple::empty(py).unbind()
-    })))]
+            Tuple::empty(py)
+        })))]
     Unreachable {
-        at: Py<PyAny>,
+        at: Out<batchplan::Pose>,
         waypoint: Option<usize>,
-        hands: Py<PyTuple>,
+        hands: Tuple<HandResidual>,
     },
     /// The hand's next step collides, or the start does, with `contacts`, nearest first. At the
     /// start (`fraction` 0), a link against what a hand holds (`RobotPart.Held`) may be of a
     /// hand that has let go of it and backs off, or of one that works on it: name that hand's
     /// links (`Robot.hand_links`) in the hold's `Held.touch_links`, and they may touch it.
-    #[pyo3(constructor = (at, contacts = Python::attach(|py| PyTuple::empty(py).unbind())))]
+    #[pyo3(constructor = (at, contacts = Python::attach(|py| Tuple::empty(py))))]
     Collision {
-        at: Py<PyAny>,
-        contacts: Py<PyTuple>,
+        at: Out<batchplan::Pose>,
+        contacts: Tuple<Out<batchplan::Contact>>,
     },
     /// Configurations reach the poses on either side of this one, but the joints would jump
     /// between them, as a wrist spins half a turn at a singularity.
-    Jump { at: Py<PyAny> },
+    Jump { at: Out<batchplan::Pose> },
 }
 
 impl ToolPathStop {
-    /// The stop as batchplan has it.
+    pub(crate) fn new(py: Python<'_>, value: &batchplan::ToolPathStop) -> PyResult<Self> {
+        use batchplan::ToolPathStop as Native;
+        Ok(match value {
+            Native::Stationary => Self::Stationary(),
+            Native::Unreachable {
+                at,
+                waypoint,
+                hands,
+            } => Self::Unreachable {
+                at: <Out<batchplan::Pose> as crate::field::Mirror>::from_native(py, at)?,
+                waypoint: <Option<usize> as crate::field::Mirror>::from_native(py, waypoint)?,
+                hands: <Tuple<HandResidual> as crate::field::Mirror>::from_native(py, hands)?,
+            },
+            Native::Collision { at, contacts } => Self::Collision {
+                at: <Out<batchplan::Pose> as crate::field::Mirror>::from_native(py, at)?,
+                contacts: <Tuple<Out<batchplan::Contact>> as crate::field::Mirror>::from_native(
+                    py, contacts,
+                )?,
+            },
+            Native::Jump { at } => Self::Jump {
+                at: <Out<batchplan::Pose> as crate::field::Mirror>::from_native(py, at)?,
+            },
+        })
+    }
     fn native(&self, py: Python<'_>) -> PyResult<batchplan::ToolPathStop> {
+        use batchplan::ToolPathStop as Native;
         Ok(match self {
+            Self::Stationary() => Native::Stationary,
             Self::Unreachable {
                 at,
                 waypoint,
                 hands,
-            } => batchplan::ToolPathStop::Unreachable {
-                at: Field::from_py(at.bind(py))?,
-                waypoint: *waypoint,
-                hands: HandResidual::native(hands.bind(py))?,
+            } => Native::Unreachable {
+                at: crate::field::Mirror::native(at, py)?,
+                waypoint: crate::field::Mirror::native(waypoint, py)?,
+                hands: crate::field::Mirror::native(hands, py)?,
             },
-            Self::Collision { at, contacts } => batchplan::ToolPathStop::Collision {
-                at: Field::from_py(at.bind(py))?,
-                contacts: Field::from_py(contacts.bind(py))?,
+            Self::Collision { at, contacts } => Native::Collision {
+                at: crate::field::Mirror::native(at, py)?,
+                contacts: crate::field::Mirror::native(contacts, py)?,
             },
-            Self::Stationary() => batchplan::ToolPathStop::Stationary,
-            Self::Jump { at } => batchplan::ToolPathStop::Jump {
-                at: Field::from_py(at.bind(py))?,
+            Self::Jump { at } => Native::Jump {
+                at: crate::field::Mirror::native(at, py)?,
             },
         })
     }
@@ -240,86 +266,71 @@ impl ToolPathStop {
     fn __str__(&self, py: Python<'_>) -> PyResult<String> {
         Ok(self.native(py)?.to_string())
     }
-
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         Ok(match self {
+            Self::Stationary() => "ToolPathStop.Stationary()".to_owned(),
             Self::Unreachable {
                 at,
                 waypoint,
                 hands,
-            } => {
-                format!(
-                    "ToolPathStop.Unreachable(at={}, waypoint={}, hands={})",
-                    at.bind(py).repr()?,
-                    waypoint.into_pyobject(py)?.repr()?,
-                    hands.bind(py).repr()?
-                )
-            }
+            } => format!(
+                "ToolPathStop.Unreachable(at={}, waypoint={}, hands={})",
+                crate::field::Mirror::repr(at, py)?,
+                crate::field::Mirror::repr(waypoint, py)?,
+                crate::field::Mirror::repr(hands, py)?
+            ),
             Self::Collision { at, contacts } => format!(
                 "ToolPathStop.Collision(at={}, contacts={})",
-                at.bind(py).repr()?,
-                contacts.bind(py).repr()?
+                crate::field::Mirror::repr(at, py)?,
+                crate::field::Mirror::repr(contacts, py)?
             ),
-            Self::Stationary() => "ToolPathStop.Stationary()".to_owned(),
-            Self::Jump { at } => format!("ToolPathStop.Jump(at={})", at.bind(py).repr()?),
+            Self::Jump { at } => format!(
+                "ToolPathStop.Jump(at={})",
+                crate::field::Mirror::repr(at, py)?
+            ),
         })
     }
 }
 
 impl Field for batchplan::ToolPathStop {
+    crate::field::hints!(class ToolPathStop);
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        use pyo3::IntoPyObjectExt;
-        let mirror = match self {
-            batchplan::ToolPathStop::Unreachable {
-                at,
-                waypoint,
-                hands,
-            } => ToolPathStop::Unreachable {
-                at: at.to_py(py)?.unbind(),
-                waypoint: *waypoint,
-                hands: HandResidual::tuple(py, hands)?,
-            },
-            batchplan::ToolPathStop::Collision { at, contacts } => ToolPathStop::Collision {
-                at: at.to_py(py)?.unbind(),
-                contacts: contacts.to_py(py)?.cast_into::<PyTuple>()?.unbind(),
-            },
-            batchplan::ToolPathStop::Stationary => ToolPathStop::Stationary(),
-            batchplan::ToolPathStop::Jump { at } => ToolPathStop::Jump {
-                at: at.to_py(py)?.unbind(),
-            },
-        };
-        mirror.into_bound_py_any(py)
+        Ok(ToolPathStop::new(py, self)?.into_pyobject(py)?.into_any())
     }
     fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
         value.cast::<ToolPathStop>()?.get().native(value.py())
     }
 }
 
-tuple_field!(Option<batchplan::ToolPathStop>, Vec<batchplan::Contact>);
-
-/// How far the hand followed one path (`follow(..)[i]`): the motion from the start to the
-/// last pose it reaches, as B-spline control points `(points, dof)` for `Trajectory`, or `None`
-/// where it reaches nothing past the start (`path`); how much of the path it covers, from 0 to 1,
-/// in steps, a path that does not move the hand covered (`fraction`); and why it stops short,
-/// where it does (`stopped`, a `ToolPathStop`).
-#[pyclass(module = "batchplan", frozen, get_all)]
-pub(crate) struct Followed {
-    path: Py<PyAny>,
-    fraction: f64,
-    stopped: Py<PyAny>,
+impl crate::field::Mirror for Tuple<Out<batchplan::Contact>> {
+    type Native = Vec<batchplan::Contact>;
+    fn from_native(py: Python<'_>, contacts: &Self::Native) -> PyResult<Self> {
+        let items = contacts
+            .iter()
+            .map(|contact| contact.out(py))
+            .collect::<PyResult<Vec<_>>>()?;
+        Self::new(py, items)
+    }
+    fn native(&self, py: Python<'_>) -> PyResult<Self::Native> {
+        Field::from_py(self.bind(py).as_any())
+    }
+    fn repr(&self, py: Python<'_>) -> PyResult<String> {
+        Ok(self.bind(py).repr()?.to_string())
+    }
 }
 
-impl Followed {
-    fn new(py: Python<'_>, followed: batchplan::Followed, dof: usize) -> PyResult<Self> {
-        Ok(Followed {
-            path: match &followed.path[..] {
-                [] => py.None(),
-                cp => field::array(py, cp, &[cp.len() / dof, dof])?.unbind(),
-            },
-            fraction: field::shortest(followed.fraction),
-            stopped: followed.stopped.to_py(py)?.unbind(),
-        })
-    }
+tuple_field!(Option<batchplan::ToolPathStop>, Vec<batchplan::Contact>);
+
+/// How far the hand followed one path (`follow(..)[i]`): the motion from the start to the last
+/// pose it reaches, as B-spline control points `(points, dof)` for `Trajectory`, or `None`
+/// where it reaches nothing past the start (`path`); how much of the path it covers, from 0 to
+/// 1, in steps, a path that does not move the hand covered (`fraction`); and why it stops
+/// short, where it does (`stopped`, a `ToolPathStop`).
+#[pyclass(module = "batchplan", frozen, get_all)]
+pub(crate) struct Followed {
+    path: Option<Py<numpy::PyArrayDyn<f32>>>,
+    fraction: f64,
+    stopped: Out<Option<batchplan::ToolPathStop>>,
 }
 
 #[pymethods]
@@ -333,6 +344,19 @@ impl Followed {
     }
 }
 
+impl Followed {
+    fn new(py: Python<'_>, followed: batchplan::Followed, dof: usize) -> PyResult<Self> {
+        Ok(Followed {
+            path: match &followed.path[..] {
+                [] => None,
+                cp => Some(field::ndarray(py, cp, &[cp.len() / dof, dof])?.unbind()),
+            },
+            fraction: field::shortest(followed.fraction),
+            stopped: followed.stopped.out(py)?,
+        })
+    }
+}
+
 /// Follows each path from its start as far as it goes, its steps checked for collision in its
 /// world: a list of one `Followed` per path, in order. Paths run in parallel on the device's
 /// threads. Paths that hold an object run as a batch for each object and grasp; `device` must not
@@ -343,13 +367,13 @@ pub(crate) fn follow(
     py: Python<'_>,
     device: &Device,
     worlds: &Worlds,
-    paths: &Bound<'_, PyAny>,
+    paths: Deferred<'_, '_, In<Vec<batchplan::ToolPath>>>,
     options: Option<&ToolPathOptions>,
 ) -> PyResult<Vec<Followed>> {
-    let paths = Vec::<batchplan::ToolPath>::from_py(paths)?;
+    let paths = paths.read()?;
     let options = options.map(|o| o.0.clone()).unwrap_or_default();
     let result = py
-        .detach(|| batchplan::follow(&device.device, &worlds.0, &paths, &options))
+        .detach(|| batchplan::follow(&device.device, &worlds.0, &paths.0, &options))
         .or_raise()?;
     let dof = device.device.robot().dof();
     let followed = result.into_iter().map(|f| Followed::new(py, f, dof));

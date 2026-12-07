@@ -14,22 +14,263 @@ use batchplan::glam::{Mat3, Quat, Vec3};
 use numpy::{AllowTypeChange, Element, PyArray1, PyArrayLike1, PyArrayMethods};
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::{PyIndexError, PyTypeError};
+use pyo3::inspect::PyStaticExpr;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyMapping, PyString, PyTuple};
 
 use crate::error::InputError;
 
+/// Either return value, passed through with its own Python representation.
+#[derive(IntoPyObject)]
+pub(crate) enum Either<A, B> {
+    Left(A),
+    Right(B),
+}
+
+/// A parameter converted using the same rules as a value class's fields.
+pub(crate) struct In<T>(pub(crate) T);
+
+impl<'a, 'py, T: Field> FromPyObject<'a, 'py> for In<T> {
+    type Error = PyErr;
+    const INPUT_TYPE: PyStaticExpr = T::INPUT;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        T::from_py(&obj).map(Self)
+    }
+}
+
+/// A typed argument converted after PyO3 checks the other parameters or the call checks their
+/// shapes. A borrowed reference also avoids retaining a caller’s object. In particular,
+/// a rejected call must not consume an iterator supplied for a later argument.
+pub(crate) struct Deferred<'a, 'py, T>(
+    Borrowed<'a, 'py, PyAny>,
+    std::marker::PhantomData<fn() -> T>,
+);
+
+impl<'py, T: pyo3::conversion::FromPyObjectOwned<'py>> Deferred<'_, 'py, T> {
+    pub(crate) fn read(self) -> PyResult<T> {
+        self.0.extract().map_err(Into::into)
+    }
+}
+
+impl<'a, 'py, T: pyo3::conversion::FromPyObjectOwned<'py>> FromPyObject<'a, 'py>
+    for Deferred<'a, 'py, T>
+{
+    type Error = std::convert::Infallible;
+    const INPUT_TYPE: PyStaticExpr = T::INPUT_TYPE;
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> Result<Self, Self::Error> {
+        Ok(Self(obj, std::marker::PhantomData))
+    }
+}
+
+/// Array-like input whose required shape depends on the robot or on another argument.
+/// The call checks the shape before flattening, so dimensions and ragged input remain visible.
+pub(crate) struct ArrayLike<'a, 'py>(pub(crate) Borrowed<'a, 'py, PyAny>);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for ArrayLike<'a, 'py> {
+    type Error = std::convert::Infallible;
+    const INPUT_TYPE: PyStaticExpr = ARRAY_LIKE;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> Result<Self, Self::Error> {
+        Ok(Self(obj))
+    }
+}
+
+/// One array-like supplied by an iterable. Its shape is checked against the other arguments.
+pub(crate) struct ArrayInput<'py>(pub(crate) Bound<'py, PyAny>);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for ArrayInput<'py> {
+    type Error = std::convert::Infallible;
+    const INPUT_TYPE: PyStaticExpr = ARRAY_LIKE;
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> Result<Self, Self::Error> {
+        Ok(Self(obj.to_owned()))
+    }
+}
+
+/// Items of a non-string iterable, each extracted by PyO3.
+pub(crate) struct Items<T, const STRINGS: bool = false>(pub(crate) Vec<T>);
+
+impl<'a, 'py, T: pyo3::conversion::FromPyObjectOwned<'py>, const STRINGS: bool>
+    FromPyObject<'a, 'py> for Items<T, STRINGS>
+{
+    type Error = PyErr;
+    const INPUT_TYPE: PyStaticExpr = pyo3::type_hint_subscript!(
+        pyo3::type_hint_identifier!("collections.abc", "Iterable"),
+        T::INPUT_TYPE
+    );
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        if STRINGS {
+            let each = obj
+                .try_iter()?
+                .map(|item| item?.extract().map_err(Into::into));
+            return each.collect::<PyResult<_>>().map(Self);
+        }
+        let items = items(&obj)?;
+        items
+            .iter()
+            .map(|item| item.extract().map_err(Into::into))
+            .collect::<PyResult<_>>()
+            .map(Self)
+    }
+}
+
+/// A converted field. Keeping the Python object preserves identity for stored result fields.
+pub(crate) struct Out<T, const AS_GIVEN: bool = false>(Py<PyAny>, std::marker::PhantomData<T>);
+
+impl<'py, T: Field, const AS_GIVEN: bool> IntoPyObject<'py> for Out<T, AS_GIVEN> {
+    type Target = PyAny;
+    type Output = Bound<'py, PyAny>;
+    type Error = PyErr;
+    const OUTPUT_TYPE: PyStaticExpr = Out::<T, AS_GIVEN>::HINT;
+
+    fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
+        Ok(self.0.into_bound(py))
+    }
+}
+
+macro_rules! tuple_hint {
+    ($item:expr) => {
+        pyo3::type_hint_subscript!(
+            pyo3::type_hint_identifier!("builtins", "tuple"),
+            $item,
+            $crate::field::ELLIPSIS
+        )
+    };
+}
+
+pub(crate) use tuple_hint;
+
+/// A Python tuple built from values of one type, without copying it when a property is read.
+pub(crate) struct Tuple<T, const PAIR: bool = false>(
+    Py<PyTuple>,
+    std::marker::PhantomData<fn() -> T>,
+);
+
+impl<T, const PAIR: bool> Tuple<T, PAIR> {
+    pub(crate) fn clone_ref(&self, py: Python<'_>) -> Self {
+        Self(self.0.clone_ref(py), std::marker::PhantomData)
+    }
+
+    pub(crate) fn empty(py: Python<'_>) -> Self {
+        Self(PyTuple::empty(py).unbind(), std::marker::PhantomData)
+    }
+
+    pub(crate) fn new<'py, I>(py: Python<'py>, items: I) -> PyResult<Self>
+    where
+        I: IntoIterator<Item = T>,
+        I::IntoIter: ExactSizeIterator,
+        T: IntoPyObject<'py>,
+    {
+        Ok(Self(
+            PyTuple::new(py, items)?.unbind(),
+            std::marker::PhantomData,
+        ))
+    }
+
+    pub(crate) fn bind<'py>(&self, py: Python<'py>) -> &Bound<'py, PyTuple> {
+        self.0.bind(py)
+    }
+}
+
+impl<'py, T: IntoPyObject<'py>, const PAIR: bool> IntoPyObject<'py> for Tuple<T, PAIR> {
+    type Target = PyTuple;
+    type Output = Bound<'py, PyTuple>;
+    type Error = std::convert::Infallible;
+    const OUTPUT_TYPE: PyStaticExpr = if PAIR {
+        pyo3::type_hint_subscript!(
+            pyo3::type_hint_identifier!("builtins", "tuple"),
+            T::OUTPUT_TYPE,
+            T::OUTPUT_TYPE
+        )
+    } else {
+        tuple_hint!(T::OUTPUT_TYPE)
+    };
+
+    fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
+        Ok(self.0.into_bound(py))
+    }
+}
+
+impl<'a, 'py, T: IntoPyObject<'py>, const PAIR: bool> IntoPyObject<'py> for &'a Tuple<T, PAIR> {
+    type Target = PyTuple;
+    type Output = Borrowed<'a, 'py, PyTuple>;
+    type Error = std::convert::Infallible;
+    const OUTPUT_TYPE: PyStaticExpr = Tuple::<T, PAIR>::OUTPUT_TYPE;
+
+    fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
+        Ok(self.0.bind_borrowed(py))
+    }
+}
+
+impl<'a, 'py, T: IntoPyObject<'py>, const PAIR: bool> FromPyObject<'a, 'py> for Tuple<T, PAIR> {
+    type Error = PyErr;
+    const INPUT_TYPE: PyStaticExpr = Tuple::<T, PAIR>::OUTPUT_TYPE;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        Ok(Self(obj.extract()?, std::marker::PhantomData))
+    }
+}
+
 /// A Rust value as Python sees it, both ways.
 pub(crate) trait Field: Sized {
+    const INPUT: PyStaticExpr;
+    const OUTPUT: PyStaticExpr;
+
+    fn out(&self, py: Python<'_>) -> PyResult<Out<Self>> {
+        Ok(Out::stored(self.to_py(py)?))
+    }
+
     /// The value as a Python object.
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>>;
     /// The value from a Python object.
     fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self>;
 }
 
+/// The two hints of a custom conversion, also used by the stub generator.
+macro_rules! hints {
+    ($input:expr, $output:expr) => {
+        const INPUT: pyo3::inspect::PyStaticExpr = $input;
+        const OUTPUT: pyo3::inspect::PyStaticExpr = $output;
+    };
+    (class $class:ty) => {
+        $crate::field::hints!(
+            <$class as pyo3::PyTypeInfo>::TYPE_HINT,
+            <$class as pyo3::PyTypeInfo>::TYPE_HINT
+        );
+    };
+}
+
+pub(crate) use hints;
+
+pub(crate) const ARRAY_LIKE: PyStaticExpr =
+    pyo3::type_hint_identifier!("numpy.typing", "ArrayLike");
+pub(crate) const FLOAT_ARRAY: PyStaticExpr = pyo3::type_hint_subscript!(
+    pyo3::type_hint_identifier!("numpy.typing", "NDArray"),
+    pyo3::type_hint_identifier!("numpy", "float32")
+);
+pub(crate) const BOOL_ARRAY: PyStaticExpr = pyo3::type_hint_subscript!(
+    pyo3::type_hint_identifier!("numpy.typing", "NDArray"),
+    pyo3::type_hint_identifier!("numpy", "bool_")
+);
+pub(crate) const ELLIPSIS: PyStaticExpr = PyStaticExpr::Constant {
+    value: pyo3::inspect::PyStaticConstant::Ellipsis,
+};
+
+macro_rules! union_hint {
+    ($($item:expr),+) => {{
+        use pyo3::type_hint_union;
+        type_hint_union!($($item),+)
+    }};
+}
+
+pub(crate) use union_hint;
+
 macro_rules! plain_field {
     ($($ty:ty),*) => {$(
         impl Field for $ty {
+            hints!(<$ty>::INPUT_TYPE, <$ty>::OUTPUT_TYPE);
+
             fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
                 self.clone().into_bound_py_any(py)
             }
@@ -46,6 +287,8 @@ plain_field!(bool, u32, u64, usize, String, PathBuf);
 macro_rules! index_field {
     ($($ty:ident),*) => {$(
         impl Field for batchplan::$ty {
+            hints!(usize::INPUT_TYPE, usize::OUTPUT_TYPE);
+
             fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
                 self.0.into_bound_py_any(py)
             }
@@ -87,6 +330,8 @@ pub(crate) fn narrow(x: f64) -> f32 {
 }
 
 impl Field for f32 {
+    hints!(f32::INPUT_TYPE, f32::OUTPUT_TYPE);
+
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         shortest(*self).into_bound_py_any(py)
     }
@@ -97,6 +342,8 @@ impl Field for f32 {
 
 /// Seconds.
 impl Field for Duration {
+    hints!(f32::INPUT_TYPE, f32::OUTPUT_TYPE);
+
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         self.as_secs_f64().into_bound_py_any(py)
     }
@@ -111,6 +358,17 @@ impl Field for Duration {
 }
 
 impl<T: Field> Field for Option<T> {
+    hints!(
+        crate::field::union_hint!(
+            T::INPUT,
+            <pyo3::types::PyNone as pyo3::PyTypeInfo>::TYPE_HINT
+        ),
+        crate::field::union_hint!(
+            T::OUTPUT,
+            <pyo3::types::PyNone as pyo3::PyTypeInfo>::TYPE_HINT
+        )
+    );
+
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         match self {
             Some(v) => v.to_py(py),
@@ -131,6 +389,13 @@ impl<T: Field> Field for Option<T> {
 macro_rules! map_field {
     ($($map:ident),*) => {$(
         impl<T: Field> Field for $map<String, T> {
+            hints!(pyo3::type_hint_subscript!(
+                pyo3::type_hint_identifier!("collections.abc", "Mapping"),
+                String::OUTPUT_TYPE, T::INPUT),
+                   pyo3::type_hint_subscript!(
+                pyo3::type_hint_identifier!("types", "MappingProxyType"),
+                String::OUTPUT_TYPE, T::OUTPUT));
+
             fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
                 let dict = PyDict::new(py);
                 for (key, value) in self {
@@ -154,6 +419,19 @@ map_field!(HashMap, BTreeMap);
 
 /// Two values from any two-item iterable but a string, out as a tuple.
 impl<A: Field, B: Field> Field for (A, B) {
+    hints!(
+        pyo3::type_hint_subscript!(
+            pyo3::type_hint_identifier!("builtins", "tuple"),
+            A::INPUT,
+            B::INPUT
+        ),
+        pyo3::type_hint_subscript!(
+            pyo3::type_hint_identifier!("builtins", "tuple"),
+            A::OUTPUT,
+            B::OUTPUT
+        )
+    );
+
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         Ok(PyTuple::new(py, [self.0.to_py(py)?, self.1.to_py(py)?])?.into_any())
     }
@@ -179,6 +457,11 @@ pub(crate) fn items<'py>(value: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, P
 macro_rules! tuple_field {
     ($($ty:ty),*) => {$(
         impl $crate::field::Field for Vec<$ty> {
+             $crate::field::hints!(pyo3::type_hint_subscript!(
+                pyo3::type_hint_identifier!("collections.abc", "Iterable"),
+                <$ty as $crate::field::Field>::INPUT),
+                $crate::field::tuple_hint!(<$ty as $crate::field::Field>::OUTPUT));
+
             fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
                 let items: Vec<Bound<'py, PyAny>> =
                     self.iter().map(|v| v.to_py(py)).collect::<PyResult<_>>()?;
@@ -195,6 +478,8 @@ macro_rules! tuple_field {
 pub(crate) use tuple_field;
 
 tuple_field!(
+    Option<batchplan::StartMotion>,
+    Option<batchplan::Held>,
     u32,
     usize,
     String,
@@ -212,14 +497,6 @@ pub(crate) fn ndarray<'py, T: Element + Copy>(
 ) -> PyResult<Bound<'py, numpy::PyArrayDyn<T>>> {
     let flat = PyArray1::from_slice(py, values);
     read_only(flat.reshape(shape)?)
-}
-
-pub(crate) fn array<'py, T: Element + Copy>(
-    py: Python<'py>,
-    values: &[T],
-    shape: &[usize],
-) -> PyResult<Bound<'py, PyAny>> {
-    ndarray(py, values, shape).map(Bound::into_any)
 }
 
 /// `array`, made read-only: copies of a value's data that can't be changed in the belief that
@@ -272,8 +549,10 @@ pub(crate) fn rows(value: &Bound<'_, PyAny>, width: usize, what: &str) -> PyResu
 
 /// A configuration or other vector: a 1-D array.
 impl Field for Vec<f32> {
+    hints!(ARRAY_LIKE, FLOAT_ARRAY);
+
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        array(py, self, &[self.len()])
+        ndarray(py, self, &[self.len()]).map(Bound::into_any)
     }
     fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
         floats(value)
@@ -282,8 +561,10 @@ impl Field for Vec<f32> {
 
 /// `(x, y, z)`.
 impl Field for Vec3 {
+    hints!(ARRAY_LIKE, FLOAT_ARRAY);
+
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        array(py, &self.to_array(), &[3])
+        ndarray(py, &self.to_array(), &[3]).map(Bound::into_any)
     }
     fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
         Ok(Vec3::from_slice(&floats_of(value, 3, "a point")?))
@@ -292,8 +573,10 @@ impl Field for Vec3 {
 
 /// A unit quaternion, scalar last: `(x, y, z, w)`, as ROS, SciPy and glam order it.
 impl Field for Quat {
+    hints!(ARRAY_LIKE, FLOAT_ARRAY);
+
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        array(py, &self.to_array(), &[4])
+        ndarray(py, &self.to_array(), &[4]).map(Bound::into_any)
     }
     fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
         let q = floats_of(value, 4, "a quaternion (x, y, z, w)")?;
@@ -303,8 +586,10 @@ impl Field for Quat {
 
 /// Spheres, `(n, 4)`: `x, y, z, radius`, from any array-like of that shape.
 impl Field for Vec<[f32; 4]> {
+    hints!(ARRAY_LIKE, FLOAT_ARRAY);
+
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        array(py, self.as_flattened(), &[self.len(), 4])
+        ndarray(py, self.as_flattened(), &[self.len(), 4]).map(Bound::into_any)
     }
     fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
         let shape: Vec<usize> = value
@@ -324,8 +609,10 @@ impl Field for Vec<[f32; 4]> {
 
 /// A 3x3 matrix, `(3, 3)` row by row.
 impl Field for Mat3 {
+    hints!(ARRAY_LIKE, FLOAT_ARRAY);
+
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        array(py, &self.transpose().to_cols_array(), &[3, 3])
+        ndarray(py, &self.transpose().to_cols_array(), &[3, 3]).map(Bound::into_any)
     }
     fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
         let rows = floats_of(value, 9, "a 3x3 matrix")?;
@@ -335,6 +622,8 @@ impl Field for Mat3 {
 
 /// `(lower, upper)`.
 impl Field for [f32; 2] {
+    hints!(<(f32, f32)>::INPUT_TYPE, <(f32, f32)>::OUTPUT_TYPE);
+
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         (self[0], self[1]).to_py(py)
     }
@@ -420,8 +709,8 @@ macro_rules! value_class {
                 $(#[$fmeta])*
                 #[getter]
                 $( #[pyo3(name = $py)] )?
-                fn $field<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-                    $crate::field::Field::to_py(&self.0.$field, py)
+                fn $field(&self, py: Python<'_>) -> PyResult<$crate::field::Out<$ty>> {
+                    $crate::field::Field::out(&self.0.$field, py)
                 }
             )*
 
@@ -446,12 +735,17 @@ macro_rules! value_class {
         }
 
         impl $crate::field::Field for $($inner)::+ {
+             $crate::field::hints!(crate::field::union_hint!(
+                <$name as pyo3::PyTypeInfo>::TYPE_HINT
+                    $(, <$($other)::+ as $crate::field::Field>::INPUT)?),
+                <$name as pyo3::PyTypeInfo>::TYPE_HINT);
+
             fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-                Ok(Bound::new(py, $name(self.clone()))?.into_any())
+                Ok(Bound::new(py, $name(self.to_owned()))?.into_any())
             }
             fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
                 let not = match value.cast::<$name>() {
-                    Ok(value) => return Ok(value.get().0.clone()),
+                    Ok(value) => return Ok(value.get().0.to_owned()),
                     Err(not) => not,
                 };
                 $(
@@ -467,6 +761,30 @@ macro_rules! value_class {
 
 pub(crate) use value_class;
 
+/// The keywords a custom constructor or replace accepts. Convert in dictionary order so the
+/// first rejected value and its error agree with applying the changes one at a time.
+macro_rules! change_fields {
+    ($class:ident($changes:ident, $value:ident) {
+        $($name:ident: $ty:ty $(; $py:ident)? => $set:expr),* $(,)?
+    } $suffix:literal) => {
+        for (key, raw) in $changes.into_iter().flatten() {
+            let key: String = key.extract()?;
+            match key.as_str() {
+                $(stringify!($name) => {
+                    $(let $py = raw.py();)?
+                    let $value: $ty = raw.extract()?;
+                    $set
+                },)*
+                _ => return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                    concat!(stringify!($class), " has no field '{}'", $suffix), key
+                ))),
+            }
+        }
+    };
+}
+
+pub(crate) use change_fields;
+
 /// A field's name in Python: its own, or the one `value_class!` gives it with `as`.
 macro_rules! py_name {
     ($field:ident) => {
@@ -478,3 +796,138 @@ macro_rules! py_name {
 }
 
 pub(crate) use py_name;
+
+/// Field conversions whose Python types differ from the ordinary scalar and container rules.
+/// Read the very same constants PyO3 embeds in its inspection metadata.
+#[pyfunction]
+pub(crate) fn _field_hints() -> BTreeMap<&'static str, (String, String)> {
+    macro_rules! hints_for {
+        ($($ty:ty),* $(,)?) => {
+            BTreeMap::from([$((stringify!($ty), (
+                <In<$ty>>::INPUT_TYPE.to_string(), <Out<$ty>>::OUTPUT_TYPE.to_string(),
+            ))),*])
+        };
+    }
+    use serde_json::{Map, Value};
+    let mut hints = hints_for!(
+        bool, u32, u64, usize, String, PathBuf, f32, Duration, Vec<f32>, Vec3, Quat,
+        Vec<[f32; 4]>, Mat3, [f32; 2], batchplan::Hand, batchplan::ObstacleId, batchplan::WorldId,
+        batchplan::Stroke, batchplan::PlanFailure, batchplan::Contact, batchplan::Goal,
+        batchplan::JointTrajectory, batchplan::Keeps,
+        batchplan::RobotPart, batchplan::WorldPart, batchplan::World, batchplan::ToolPathStop,
+        batchplan_data::datagen::Origin, Map<String, Value>, Vec<Option<batchplan::Pose>>,
+        Vec<Vec3>, Vec<bool>, [f32; 3],
+        batchplan::Rest, batchplan::Fall, batchplan::Blocking, batchplan::Grasp,
+        batchplan::Trajectory, batchplan::Obstacle, batchplan::Body,
+        batchplan_data::datagen::Demonstration,
+    );
+    for (name, input) in [
+        ("HandSpeeds", crate::timing::HandSpeeds::INPUT_TYPE),
+        ("Views", crate::sdf::Views::INPUT_TYPE),
+    ] {
+        hints.insert(name, (input.to_string(), String::new()));
+    }
+    hints.insert(
+        "Effect",
+        (String::new(), crate::task::Effect::OUTPUT_TYPE.to_string()),
+    );
+    hints
+}
+
+/// A variant field kept in Python's representation, with its corresponding Rust value.
+pub(crate) trait Mirror: Sized {
+    type Native;
+    fn from_native(py: Python<'_>, value: &Self::Native) -> PyResult<Self>;
+    fn native(&self, py: Python<'_>) -> PyResult<Self::Native>;
+    fn repr(&self, py: Python<'_>) -> PyResult<String>;
+}
+
+impl<T: Field, const AS_GIVEN: bool> Mirror for Out<T, AS_GIVEN> {
+    type Native = T;
+    fn from_native(py: Python<'_>, value: &T) -> PyResult<Self> {
+        Ok(Self::stored(value.to_py(py)?))
+    }
+    fn native(&self, py: Python<'_>) -> PyResult<T> {
+        T::from_py(self.0.bind(py))
+    }
+    fn repr(&self, py: Python<'_>) -> PyResult<String> {
+        Ok(self.0.bind(py).repr()?.to_string())
+    }
+}
+
+impl<T: Mirror> Mirror for Option<T> {
+    type Native = Option<T::Native>;
+    fn from_native(py: Python<'_>, value: &Self::Native) -> PyResult<Self> {
+        value.as_ref().map(|v| T::from_native(py, v)).transpose()
+    }
+    fn native(&self, py: Python<'_>) -> PyResult<Self::Native> {
+        self.as_ref().map(|v| v.native(py)).transpose()
+    }
+    fn repr(&self, py: Python<'_>) -> PyResult<String> {
+        self.as_ref()
+            .map_or_else(|| Ok("None".to_owned()), |v| v.repr(py))
+    }
+}
+
+impl Mirror for f64 {
+    type Native = f32;
+    fn from_native(_: Python<'_>, value: &f32) -> PyResult<Self> {
+        Ok(shortest(*value))
+    }
+    fn native(&self, _: Python<'_>) -> PyResult<f32> {
+        Ok(narrow(*self))
+    }
+    fn repr(&self, _: Python<'_>) -> PyResult<String> {
+        Ok(self.to_string())
+    }
+}
+
+macro_rules! scalar_mirror {
+    ($($ty:ty),*) => {$(
+        impl Mirror for $ty {
+            type Native = Self;
+            fn from_native(_: Python<'_>, value: &Self) -> PyResult<Self> {
+                Ok(value.to_owned())
+            }
+            fn native(&self, _: Python<'_>) -> PyResult<Self> { Ok(self.to_owned()) }
+            fn repr(&self, py: Python<'_>) -> PyResult<String> {
+                Ok(self.into_pyobject(py)?.repr()?.to_string())
+            }
+        }
+    )*}
+}
+
+scalar_mirror!(bool, usize, String);
+
+impl<T: Field, const AS_GIVEN: bool> Out<T, AS_GIVEN> {
+    // A variant can retain the supplied object, such as a list of support indices.
+    const HINT: PyStaticExpr = if AS_GIVEN { T::INPUT } else { T::OUTPUT };
+
+    pub(crate) fn stored(value: Bound<'_, PyAny>) -> Self {
+        Self(value.unbind(), std::marker::PhantomData)
+    }
+
+    pub(crate) fn bind<'py>(&self, py: Python<'py>) -> &Bound<'py, PyAny> {
+        self.0.bind(py)
+    }
+}
+
+impl<'a, 'py, T: Field, const AS_GIVEN: bool> IntoPyObject<'py> for &'a Out<T, AS_GIVEN> {
+    type Target = PyAny;
+    type Output = Borrowed<'a, 'py, PyAny>;
+    type Error = std::convert::Infallible;
+    const OUTPUT_TYPE: PyStaticExpr = Out::<T, AS_GIVEN>::HINT;
+    fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
+        Ok(self.0.bind_borrowed(py))
+    }
+}
+
+// Variant constructors keep the provided object. Converting a mirror back to Rust performs
+// the same checks as when a caller passes that field directly.
+impl<'a, 'py, T: Field, const AS_GIVEN: bool> FromPyObject<'a, 'py> for Out<T, AS_GIVEN> {
+    type Error = std::convert::Infallible;
+    const INPUT_TYPE: PyStaticExpr = Self::HINT;
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> Result<Self, Self::Error> {
+        Ok(Self(obj.to_owned().unbind(), std::marker::PhantomData))
+    }
+}

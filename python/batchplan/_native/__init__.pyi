@@ -27,7 +27,7 @@ class Articulate:
         transit_world: SupportsIndex | None = ...,
         transit: bool = ...,
         hand: SupportsIndex = ...,
-        approach: SupportsFloat = ...,
+        approach: SupportsFloat | SupportsIndex = ...,
         constraints: Iterable[HandConstraint] = ...,
         enough: SupportsIndex | None = ...,
         holding: Iterable[Held] = ...,
@@ -96,7 +96,7 @@ class Articulate:
         hand: SupportsIndex = ...,
         object: SupportsIndex = ...,
         grasps: Iterable[Hold | Pose] = ...,
-        approach: SupportsFloat = ...,
+        approach: SupportsFloat | SupportsIndex = ...,
         stroke: Stroke = ...,
         constraints: Iterable[HandConstraint] = ...,
         enough: SupportsIndex | None = ...,
@@ -172,8 +172,8 @@ class Blocking:
 
 @final
 class Body:
-    """A rigid body of a scene file, by name (`World.bodies`): its collision shapes in its own frame,
-    to place wherever it is now.
+    """A rigid body of a scene file, by name (`World.bodies`): its collision shapes in its own
+    frame, to place wherever it is now.
     """
     @property
     def name(self) -> str:
@@ -209,24 +209,25 @@ class Bounds:
 class CandidateStop:
     """Where one candidate stopped, a class per step, and what stopped it there: `Start(contacts)`,
     `Reach(why)`, `Turn(turned, why)`, `Pull(pulled, why)`, `Approach(why)`, `Depart(why)`,
-    `Constrained()`, `Transit(failure)` and `Timing()`. A `why` is a `ToolPathStop` (at the reach
-    never a jump; `Unreachable` there means IK missed even without the collision push), `turned`
-    how far the hand turned (radians, signed as the angle) and `pulled` how far it drew (meters)
-    from the configuration that got farthest, and a transit's `failure` a `PlanFailure`.
-    `Constrained()` is a move in that begins where the task's constraints break. A collision's
-    contacts number obstacles as the world of the step does, and name the object a place sets
-    down or a handover passes, and what rides on it or on what it is set on, as a `WorldPart`.
+    `Constrained()`, `Transit(failure)` and `Timing()`. A `why` is a `ToolPathStop` (at the
+    reach never a jump; `Unreachable` there means IK missed even without the collision push),
+    `turned` how far the hand turned (radians, signed as the angle) and `pulled` how far it drew
+    (meters) from the configuration that got farthest, and a transit's `failure` a
+    `PlanFailure`. `Constrained()` is a move in that begins where the task's constraints break.
+    A collision's contacts number obstacles as the world of the step does, and name the object a
+    place sets down or a handover passes, and what rides on it or on what it is set on, as a
+    `WorldPart`.
     """
+    @override
+    def __str__(self) -> str: ...
+    @override
+    def __repr__(self) -> str: ...
     @property
     def step(self) -> TaskStep:
         """The step it did not get past."""
     @property
     def contacts(self) -> tuple[Contact.World | Contact.SelfCollision, ...]:
         """What collides where it stopped, nearest first: empty where no collision stopped it."""
-    @override
-    def __str__(self) -> str: ...
-    @override
-    def __repr__(self) -> str: ...
     @final
     class Start(CandidateStop):
         __match_args__ = ("contacts",)
@@ -341,8 +342,8 @@ class CandidateStop:
 
 @final
 class Clearance:
-    """A configuration's clearances in meters, 1e30 where there is nothing to measure: the meshes' from
-    `MeshModel.clearance`, zero where they touch or overlap; the collision spheres' from
+    """A configuration's clearances in meters, 1e30 where there is nothing to measure: the meshes'
+    from `MeshModel.clearance`, zero where they touch or overlap; the collision spheres' from
     `Device.clearance`, negative where they overlap.
     """
     @property
@@ -364,9 +365,9 @@ class CollisionModel:
         *,
         source: str | None = ...,
         spheres: Mapping[str, ArrayLike] = ...,
-        self_collision_buffer: Mapping[str, SupportsFloat] = ...,
+        self_collision_buffer: Mapping[str, SupportsFloat | SupportsIndex] = ...,
         self_collision_ignore: Mapping[str, Iterable[str]] = ...,
-        locked_joints: Mapping[str, SupportsFloat] = ...,
+        locked_joints: Mapping[str, SupportsFloat | SupportsIndex] = ...,
     ) -> Self: ...
     @property
     def source(self) -> str | None:
@@ -422,9 +423,9 @@ class CollisionModel:
         *,
         source: str | None = ...,
         spheres: Mapping[str, ArrayLike] = ...,
-        self_collision_buffer: Mapping[str, SupportsFloat] = ...,
+        self_collision_buffer: Mapping[str, SupportsFloat | SupportsIndex] = ...,
         self_collision_ignore: Mapping[str, Iterable[str]] = ...,
-        locked_joints: Mapping[str, SupportsFloat] = ...,
+        locked_joints: Mapping[str, SupportsFloat | SupportsIndex] = ...,
     ) -> CollisionModel:
         """A copy with the fields given changed."""
 
@@ -436,10 +437,10 @@ class CollisionWeights:
     def __new__(
         cls,
         *,
-        world: SupportsFloat = ...,
-        self_collision: SupportsFloat = ...,
-        margin: SupportsFloat = ...,
-        self_margin: SupportsFloat = ...,
+        world: SupportsFloat | SupportsIndex = ...,
+        self_collision: SupportsFloat | SupportsIndex = ...,
+        margin: SupportsFloat | SupportsIndex = ...,
+        self_margin: SupportsFloat | SupportsIndex = ...,
     ) -> Self: ...
     @property
     def world(self) -> float:
@@ -458,10 +459,10 @@ class CollisionWeights:
     def replace(
         self,
         *,
-        world: SupportsFloat = ...,
-        self_collision: SupportsFloat = ...,
-        margin: SupportsFloat = ...,
-        self_margin: SupportsFloat = ...,
+        world: SupportsFloat | SupportsIndex = ...,
+        self_collision: SupportsFloat | SupportsIndex = ...,
+        margin: SupportsFloat | SupportsIndex = ...,
+        self_margin: SupportsFloat | SupportsIndex = ...,
     ) -> CollisionWeights:
         """A copy with the fields given changed."""
 
@@ -474,8 +475,8 @@ class Contact:
     def __repr__(self) -> str: ...
     @final
     class World(Contact):
-        """A part of the robot (a `RobotPart`) and what it comes near (a `WorldPart`), and the signed
-        distance from the part's spheres to it (meters), negative where they overlap.
+        """A part of the robot (a `RobotPart`) and what it comes near (a `WorldPart`), and the
+        signed distance from the part's spheres to it (meters), negative where they overlap.
         """
 
         __match_args__ = ("part", "against", "distance")
@@ -513,8 +514,8 @@ class DepthFilter:
         cls,
         *,
         noise: ArrayLike = ...,
-        steepest: SupportsFloat = ...,
-        deviations: SupportsFloat = ...,
+        steepest: SupportsFloat | SupportsIndex = ...,
+        deviations: SupportsFloat | SupportsIndex = ...,
     ) -> Self: ...
     @property
     def noise(self) -> tuple[float, float, float]:
@@ -540,8 +541,8 @@ class DepthFilter:
         self,
         *,
         noise: ArrayLike = ...,
-        steepest: SupportsFloat = ...,
-        deviations: SupportsFloat = ...,
+        steepest: SupportsFloat | SupportsIndex = ...,
+        deviations: SupportsFloat | SupportsIndex = ...,
     ) -> DepthFilter:
         """A copy with the fields given changed."""
 
@@ -705,7 +706,9 @@ class Distance:
         """
     @override
     def __repr__(self) -> str: ...
-    def replace(self, *, value: SupportsFloat = ..., gradient: ArrayLike = ...) -> Distance:
+    def replace(
+        self, *, value: SupportsFloat | SupportsIndex = ..., gradient: ArrayLike = ...
+    ) -> Distance:
         """A copy with the fields given changed."""
 
 class Error(Exception):
@@ -800,10 +803,10 @@ class FollowStatus:
     class Stopping(FollowStatus):
         """No way around in time, or none sought (`Keeps.Path`): stopping on its path, the stop
         clear. `contacts` is what the rest of the motion collided with where it was first found
-        to, as `Device.contacts` lists it: nearest first, its obstacles numbered as in the worlds
-        given to the tick the stop began at. The same at every tick of the stop while the stop is
-        clear. Where a GPU device's check finds a graze its CPU threads put a hair outside, the
-        nearest contact, less than 0.1 mm away.
+        to, as `Device.contacts` lists it: nearest first, its obstacles numbered as in the
+        worlds given to the tick the stop began at. The same at every tick of the stop while the
+        stop is clear. Where a GPU device's check finds a graze its CPU threads put a hair
+        outside, the nearest contact, less than 0.1 mm away.
         """
 
         __match_args__ = ("contacts",)
@@ -814,9 +817,9 @@ class FollowStatus:
     @final
     class Collides(FollowStatus):
         """The motion it is on collides at `at` (seconds, on the caller's clock) and no stop within
-        the limits ends short of it: stop the robot some other way. `contacts` is what it collides
-        with then, its obstacles numbered as in the worlds given to this tick; at a graze, as for
-        `Stopping`.
+        the limits ends short of it: stop the robot some other way. `contacts` is what it
+        collides with then, its obstacles numbered as in the worlds given to this tick; at a
+        graze, as for `Stopping`.
         """
 
         __match_args__ = ("at", "contacts")
@@ -837,9 +840,9 @@ class FollowStatus:
 
     @final
     class Blocked(FollowStatus):
-        """At rest short of the goal after a stop: plan again from here, or give up. A follower that
-        cannot or does not plan from a measured state past its tolerance holds the robot there,
-        blocked.
+        """At rest short of the goal after a stop: plan again from here, or give up. A follower
+        that cannot or does not plan from a measured state past its tolerance holds the robot
+        there, blocked.
         """
 
         __match_args__ = ()
@@ -861,11 +864,11 @@ class FollowStatus:
 
 @final
 class Followed:
-    """How far the hand followed one path (`follow(..)[i]`): the motion from the start to the
-    last pose it reaches, as B-spline control points `(points, dof)` for `Trajectory`, or `None`
-    where it reaches nothing past the start (`path`); how much of the path it covers, from 0 to 1,
-    in steps, a path that does not move the hand covered (`fraction`); and why it stops short,
-    where it does (`stopped`, a `ToolPathStop`).
+    """How far the hand followed one path (`follow(..)[i]`): the motion from the start to the last
+    pose it reaches, as B-spline control points `(points, dof)` for `Trajectory`, or `None`
+    where it reaches nothing past the start (`path`); how much of the path it covers, from 0 to
+    1, in steps, a path that does not move the hand covered (`fraction`); and why it stops
+    short, where it does (`stopped`, a `ToolPathStop`).
     """
     @property
     def path(self) -> NDArray[np.float32] | None: ...
@@ -927,12 +930,12 @@ class FollowerOptions:
     def __new__(
         cls,
         *,
-        budget: SupportsFloat = ...,
-        lead: SupportsFloat = ...,
-        check_every: SupportsFloat = ...,
+        budget: SupportsFloat | SupportsIndex = ...,
+        lead: SupportsFloat | SupportsIndex = ...,
+        check_every: SupportsFloat | SupportsIndex = ...,
         constraints: Iterable[HandConstraint] = ...,
         holding: Iterable[Held] = ...,
-        tolerance: SupportsFloat = ...,
+        tolerance: SupportsFloat | SupportsIndex = ...,
         keeps: Keeps = ...,
     ) -> Self: ...
     @property
@@ -993,12 +996,12 @@ class FollowerOptions:
     def replace(
         self,
         *,
-        budget: SupportsFloat = ...,
-        lead: SupportsFloat = ...,
-        check_every: SupportsFloat = ...,
+        budget: SupportsFloat | SupportsIndex = ...,
+        lead: SupportsFloat | SupportsIndex = ...,
+        check_every: SupportsFloat | SupportsIndex = ...,
         constraints: Iterable[HandConstraint] = ...,
         holding: Iterable[Held] = ...,
-        tolerance: SupportsFloat = ...,
+        tolerance: SupportsFloat | SupportsIndex = ...,
         keeps: Keeps = ...,
     ) -> FollowerOptions:
         """A copy with the fields given changed."""
@@ -1040,8 +1043,8 @@ class Grasp:
     """A grasp `grasps_on` found."""
     @property
     def pose(self) -> Pose:
-        """The hand's IK frame in the surface's frame: between the fingertips, its z axis out of the
-        hand and its y axis along the closing direction.
+        """The hand's IK frame in the surface's frame: between the fingertips, its z axis out of
+        the hand and its y axis along the closing direction.
         """
     @property
     def contacts(self) -> NDArray[np.float32]:
@@ -1061,14 +1064,14 @@ class Grasp:
         """
     @property
     def width(self) -> float:
-        """How far apart the two points it closes on are (meters): what the fingers close to, or for
-        a one-sided grasp the most they may.
+        """How far apart the two points it closes on are (meters): what the fingers close to, or
+        for a one-sided grasp the most they may.
         """
     @property
     def unseen_span(self) -> float:
         """How far it closes across what no camera saw (meters): its width where it is one-sided, 0
-        where both contacts were seen. As a `Hold.cost`, a pick's plans come those closing on two
-        seen patches first.
+        where both contacts were seen. As a `Hold.cost`, a pick's plans come those closing on
+        two seen patches first.
         """
     def closes_on(self, gripper: Gripper, at: ArrayLike, radius: SupportsFloat) -> bool:
         """Whether a ball at `at` (the surface's frame) of `radius` lies wholly in the gap this grasp
@@ -1146,7 +1149,7 @@ class Gripper:
         closes, between its closed value at the closed gap and its loaded value at the loaded gap,
         in proportion. An opening outside the two gaps is taken at the nearer.
         """
-    def opening_of(self, locked: Mapping[str, SupportsFloat]) -> float:
+    def opening_of(self, locked: Mapping[str, SupportsFloat | SupportsIndex]) -> float:
         """How far apart the pads stand (meters) with the finger joints at `locked`, as `locked_at`
         relates them. A joint `locked` does not name stands as loaded.
         """
@@ -1160,7 +1163,7 @@ class GripperCalibration:
         cls,
         loaded_gap: SupportsFloat,
         closed_gap: SupportsFloat,
-        closed: Mapping[str, SupportsFloat],
+        closed: Mapping[str, SupportsFloat | SupportsIndex],
         capacity: SupportsFloat | None = None,
         friction: SupportsFloat = 0.5,
     ) -> Self: ...
@@ -1191,11 +1194,11 @@ class GripperCalibration:
     def replace(
         self,
         *,
-        loaded_gap: SupportsFloat = ...,
-        closed_gap: SupportsFloat = ...,
-        capacity: SupportsFloat | None = ...,
-        closed: Mapping[str, SupportsFloat] = ...,
-        friction: SupportsFloat = ...,
+        loaded_gap: SupportsFloat | SupportsIndex = ...,
+        closed_gap: SupportsFloat | SupportsIndex = ...,
+        capacity: SupportsFloat | SupportsIndex | None = ...,
+        closed: Mapping[str, SupportsFloat | SupportsIndex] = ...,
+        friction: SupportsFloat | SupportsIndex = ...,
     ) -> GripperCalibration:
         """A copy with the fields given changed."""
 
@@ -1214,8 +1217,8 @@ class HandConstraint:
         *,
         relative_to: SupportsIndex | None = ...,
         position: ArrayLike = ...,
-        tilt: SupportsFloat = ...,
-        twist: SupportsFloat = ...,
+        tilt: SupportsFloat | SupportsIndex = ...,
+        twist: SupportsFloat | SupportsIndex = ...,
     ) -> Self: ...
     @property
     def hand(self) -> int:
@@ -1253,8 +1256,8 @@ class HandConstraint:
         relative_to: SupportsIndex | None = ...,
         pose: Pose = ...,
         position: ArrayLike = ...,
-        tilt: SupportsFloat = ...,
-        twist: SupportsFloat = ...,
+        tilt: SupportsFloat | SupportsIndex = ...,
+        twist: SupportsFloat | SupportsIndex = ...,
     ) -> HandConstraint:
         """A copy with the fields given changed."""
 
@@ -1336,14 +1339,14 @@ class HandReach:
 
 @final
 class HandResidual:
-    """A targeted hand and its errors at the configuration that came nearest. For a tracked hand
-    on a tool path, this is the last iterate of its solve, together with the tracked hands it
+    """A targeted hand and its errors at the configuration that came nearest. For a tracked hand on
+    a tool path, this is the last iterate of its solve, together with the tracked hands it
     shares joints with. A hand that holds the object with the path's hand stays where the step
     began unless every tracked hand reached its pose. For IK, the nearest seeds are chosen as
-    `IkFailure.Unreachable` describes. For a hand under a tool path's
-    `PoseTolerance`, both errors count the slack of its bands and the whole of its free axes, so a
-    hand within its bands can read far from its target: `converged` is the test, each constrained
-    axis within its band to the IK's tolerances.
+    `IkFailure.Unreachable` describes. For a hand under a tool path's `PoseTolerance`, both
+    errors count the slack of its bands and the whole of its free axes, so a hand within its
+    bands can read far from its target: `converged` is the test, each constrained axis within
+    its band to the IK's tolerances.
     """
     @property
     def hand(self) -> int:
@@ -1361,8 +1364,8 @@ class HandResidual:
         """Angular distance in radians over all axes."""
     @property
     def converged(self) -> bool:
-        """Whether the constrained axes meet the IK's tolerances: on a tool path, for a tracked hand,
-        whether it could have taken the step.
+        """Whether the constrained axes meet the IK's tolerances: on a tool path, for a tracked
+        hand, whether it could have taken the step.
         """
     @override
     def __repr__(self) -> str: ...
@@ -1407,8 +1410,8 @@ class HandSpeed:
         self,
         *,
         hand: SupportsIndex = ...,
-        linear: SupportsFloat | None = ...,
-        angular: SupportsFloat | None = ...,
+        linear: SupportsFloat | SupportsIndex | None = ...,
+        angular: SupportsFloat | SupportsIndex | None = ...,
         near: Near | None = ...,
         tool_offset: Pose | None = ...,
     ) -> HandSpeed:
@@ -1463,8 +1466,8 @@ class Handover:
         *,
         meetings: Iterable[Pose] = ...,
         grasps: Iterable[Pose] = ...,
-        approach: SupportsFloat = ...,
-        retreat: SupportsFloat = ...,
+        approach: SupportsFloat | SupportsIndex = ...,
+        retreat: SupportsFloat | SupportsIndex = ...,
         constraints: Iterable[HandConstraint] = ...,
         holding: Iterable[Held] = ...,
     ) -> Self: ...
@@ -1516,8 +1519,8 @@ class Handover:
         to: SupportsIndex = ...,
         meetings: Iterable[Pose] = ...,
         grasps: Iterable[Pose] = ...,
-        approach: SupportsFloat = ...,
-        retreat: SupportsFloat = ...,
+        approach: SupportsFloat | SupportsIndex = ...,
+        retreat: SupportsFloat | SupportsIndex = ...,
         constraints: Iterable[HandConstraint] = ...,
         holding: Iterable[Held] = ...,
     ) -> Handover:
@@ -1536,7 +1539,7 @@ class Held:
         *,
         also: Iterable[Grip] = ...,
         touch_links: Iterable[RobotPart | str] = ...,
-        locked: Mapping[str, SupportsFloat] = ...,
+        locked: Mapping[str, SupportsFloat | SupportsIndex] = ...,
         spheres: SphereOptions = ...,
         parts: Iterable[Obstacle] = ...,
         carries: Iterable[Obstacle] = ...,
@@ -1629,7 +1632,7 @@ class Held:
         grasp: Pose = ...,
         also: Iterable[Grip] = ...,
         touch_links: Iterable[RobotPart | str] = ...,
-        locked: Mapping[str, SupportsFloat] = ...,
+        locked: Mapping[str, SupportsFloat | SupportsIndex] = ...,
         spheres: SphereOptions = ...,
         parts: Iterable[Obstacle] = ...,
         carries: Iterable[Obstacle] = ...,
@@ -1653,7 +1656,7 @@ class Held:
         grasp: Pose = ...,
         also: Iterable[Grip] = ...,
         touch_links: Iterable[RobotPart | str] = ...,
-        locked: Mapping[str, SupportsFloat] = ...,
+        locked: Mapping[str, SupportsFloat | SupportsIndex] = ...,
         spheres: SphereOptions = ...,
         parts: Iterable[Obstacle] = ...,
         carries: Iterable[Obstacle] = ...,
@@ -1667,7 +1670,11 @@ class Hold:
     takes holds, a `Pose` is one with the fingers as loaded, at cost 0.
     """
     def __new__(
-        cls, pose: Pose, *, locked: Mapping[str, SupportsFloat] = ..., cost: SupportsFloat = ...
+        cls,
+        pose: Pose,
+        *,
+        locked: Mapping[str, SupportsFloat | SupportsIndex] = ...,
+        cost: SupportsFloat | SupportsIndex = ...,
     ) -> Self: ...
     @property
     def pose(self) -> Pose:
@@ -1697,8 +1704,8 @@ class Hold:
         self,
         *,
         pose: Pose = ...,
-        locked: Mapping[str, SupportsFloat] = ...,
-        cost: SupportsFloat = ...,
+        locked: Mapping[str, SupportsFloat | SupportsIndex] = ...,
+        cost: SupportsFloat | SupportsIndex = ...,
     ) -> Hold:
         """A copy with the fields given changed."""
 
@@ -1802,8 +1809,8 @@ class IgnoredPair:
     @property
     def meshes(self) -> PairMeshes.Apart | PairMeshes.Meet | PairMeshes.Undecided | None:
         """What its meshes can do within the joint limits, a `PairMeshes`, where
-        `qualify(pair_meshes=True)` asked, the pair is neither adjacent nor attached, and both links
-        have geometry; else `None`.
+        `qualify(pair_meshes=True)` asked, the pair is neither adjacent nor attached, and both
+        links have geometry; else `None`.
         """
     @override
     def __repr__(self) -> str: ...
@@ -1820,12 +1827,13 @@ class IkFailure:
         """No seed reaches the targets within the tolerances, even without the push away from
         obstacles. A target may be beyond the arm's reach or a joint limit, or need more seeds
         or iterations. The seeds of diagnosis's solve without the push give the errors. `hands`
-        gives each targeted hand, in hand order, at the seed nearest the targets (the least largest
-        position error over the hands plus half a meter per radian of largest rotation error), but
-        a hand not `converged` there, other than the one of those that misses most, at the seed
-        nearest its own target of those where it is `converged`, where any is. So at least one hand
-        is not `converged`, and those not `converged` miss, the one with the largest error of those
-        that miss at the seed nearest all the targets and any other at every seed.
+        gives each targeted hand, in hand order, at the seed nearest the targets (the least
+        largest position error over the hands plus half a meter per radian of largest rotation
+        error), but a hand not `converged` there, other than the one of those that misses most,
+        at the seed nearest its own target of those where it is `converged`, where any is. So at
+        least one hand is not `converged`, and those not `converged` miss, the one with the
+        largest error of those that miss at the seed nearest all the targets and any other at
+        every seed.
         """
 
         __match_args__ = ("hands",)
@@ -1848,10 +1856,11 @@ class IkFailure:
 
     @final
     class ReachedWithoutPush(IkFailure):
-        """No seed in the result reached the targets, but a seed reached them collision-free without
-        the push away from obstacles. `hands` gives the original hand errors as for `Unreachable`.
-        `configuration` gives the joint values in robot order of the reaching seed with the greatest
-        minimum world and self clearance. Use it as a joint goal or IK seed.
+        """No seed in the result reached the targets, but a seed reached them collision-free
+        without the push away from obstacles. `hands` gives the original hand errors as for
+        `Unreachable`. `configuration` gives the joint values in robot order of the reaching
+        seed with the greatest minimum world and self clearance. Use it as a joint goal or IK
+        seed.
         """
 
         __match_args__ = ("hands", "configuration")
@@ -1872,9 +1881,9 @@ class IkOptions:
         seeds: SupportsIndex = ...,
         iterations: SupportsIndex = ...,
         kept: SupportsIndex = ...,
-        max_step: SupportsFloat = ...,
-        position_tolerance: SupportsFloat = ...,
-        rotation_tolerance: SupportsFloat = ...,
+        max_step: SupportsFloat | SupportsIndex = ...,
+        position_tolerance: SupportsFloat | SupportsIndex = ...,
+        rotation_tolerance: SupportsFloat | SupportsIndex = ...,
         rng_seed: SupportsIndex = ...,
     ) -> Self: ...
     @property
@@ -1925,9 +1934,9 @@ class IkOptions:
         seeds: SupportsIndex = ...,
         iterations: SupportsIndex = ...,
         kept: SupportsIndex = ...,
-        max_step: SupportsFloat = ...,
-        position_tolerance: SupportsFloat = ...,
-        rotation_tolerance: SupportsFloat = ...,
+        max_step: SupportsFloat | SupportsIndex = ...,
+        position_tolerance: SupportsFloat | SupportsIndex = ...,
+        rotation_tolerance: SupportsFloat | SupportsIndex = ...,
         rng_seed: SupportsIndex = ...,
     ) -> IkOptions:
         """A copy with the fields given changed."""
@@ -2081,7 +2090,7 @@ class Inertial:
     def replace(
         self,
         *,
-        mass: SupportsFloat = ...,
+        mass: SupportsFloat | SupportsIndex = ...,
         centre_of_mass: ArrayLike = ...,
         inertia: ArrayLike = ...,
     ) -> Inertial:
@@ -2113,20 +2122,20 @@ class Intrinsics:
     def replace(
         self,
         *,
-        fx: SupportsFloat = ...,
-        fy: SupportsFloat = ...,
-        cx: SupportsFloat = ...,
-        cy: SupportsFloat = ...,
+        fx: SupportsFloat | SupportsIndex = ...,
+        fy: SupportsFloat | SupportsIndex = ...,
+        cx: SupportsFloat | SupportsIndex = ...,
+        cy: SupportsFloat | SupportsIndex = ...,
     ) -> Intrinsics:
         """A copy with the fields given changed."""
 
 @final
 class Joined:
     """One sequence's motions as joined (`join(..)[i]`): one rest-to-rest path (control points
-    `(points, dof)`, for `Trajectory`) for each stretch the robot moves without stopping, in order,
-    every join blended giving one path and every stop starting another (`paths`); and per join, the
-    radius its blend turns within (meters), no more than its `Sequence.blends` radius, or `None`
-    where the motion stops (`blends`).
+    `(points, dof)`, for `Trajectory`) for each stretch the robot moves without stopping, in
+    order, every join blended giving one path and every stop starting another (`paths`); and per
+    join, the radius its blend turns within (meters), no more than its `Sequence.blends` radius,
+    or `None` where the motion stops (`blends`).
     """
     @property
     def paths(self) -> tuple[NDArray[np.float32], ...]: ...
@@ -2143,11 +2152,11 @@ class JointLimits:
     def __new__(
         cls,
         *,
-        position: tuple[SupportsFloat, SupportsFloat] | None = ...,
-        velocity: SupportsFloat | None = ...,
-        acceleration: SupportsFloat | None = ...,
-        jerk: SupportsFloat | None = ...,
-        torque: SupportsFloat | None = ...,
+        position: tuple[SupportsFloat | SupportsIndex, SupportsFloat | SupportsIndex] | None = ...,
+        velocity: SupportsFloat | SupportsIndex | None = ...,
+        acceleration: SupportsFloat | SupportsIndex | None = ...,
+        jerk: SupportsFloat | SupportsIndex | None = ...,
+        torque: SupportsFloat | SupportsIndex | None = ...,
     ) -> Self: ...
     @property
     def position(self) -> tuple[float, float] | None:
@@ -2176,11 +2185,11 @@ class JointLimits:
     def replace(
         self,
         *,
-        position: tuple[SupportsFloat, SupportsFloat] | None = ...,
-        velocity: SupportsFloat | None = ...,
-        acceleration: SupportsFloat | None = ...,
-        jerk: SupportsFloat | None = ...,
-        torque: SupportsFloat | None = ...,
+        position: tuple[SupportsFloat | SupportsIndex, SupportsFloat | SupportsIndex] | None = ...,
+        velocity: SupportsFloat | SupportsIndex | None = ...,
+        acceleration: SupportsFloat | SupportsIndex | None = ...,
+        jerk: SupportsFloat | SupportsIndex | None = ...,
+        torque: SupportsFloat | SupportsIndex | None = ...,
     ) -> JointLimits:
         """A copy with the fields given changed."""
 
@@ -2292,18 +2301,18 @@ class LinkQualification:
         """How far its spheres reach beyond its geometry, at most (meters)."""
     @property
     def uncovered(self) -> float:
-        """The share of its surface outside every sphere, from 0 to 1, on fresh samples: up to about
-        0.02 for fitted spheres, more where a hand-tuned model leaves gaps.
+        """The share of its surface outside every sphere, from 0 to 1, on fresh samples: up to
+        about 0.02 for fitted spheres, more where a hand-tuned model leaves gaps.
         """
     @property
     def gap(self) -> float:
-        """How far the farthest of that surface lies outside the spheres (meters), 0 where none does:
-        how deep an obstacle can reach into the link unseen.
+        """How far the farthest of that surface lies outside the spheres (meters), 0 where none
+        does: how deep an obstacle can reach into the link unseen.
         """
     @property
     def thickness(self) -> float:
-        """How thick its geometry is where thickest (meters): the largest sphere inside it, across. A
-        link thinner than its overhang is mostly sphere.
+        """How thick its geometry is where thickest (meters): the largest sphere inside it, across.
+        A link thinner than its overhang is mostly sphere.
         """
     @override
     def __repr__(self) -> str: ...
@@ -2381,7 +2390,9 @@ class Near:
         """How far from it the caps reach, meters."""
     @override
     def __repr__(self) -> str: ...
-    def replace(self, *, point: ArrayLike = ..., radius: SupportsFloat = ...) -> Near:
+    def replace(
+        self, *, point: ArrayLike = ..., radius: SupportsFloat | SupportsIndex = ...
+    ) -> Near:
         """A copy with the fields given changed."""
 
 @final
@@ -2486,8 +2497,8 @@ class Occlusion:
 
     @final
     class OccupiedExceptRobotShadow(Occlusion):
-        """As `Occupied`, except the space only the robot hides, or a shape the mask was given, which
-        is free; in a map, space no image has hidden behind another surface either.
+        """As `Occupied`, except the space only the robot hides, or a shape the mask was given,
+        which is free; in a map, space no image has hidden behind another surface either.
         """
 
         __match_args__ = ()
@@ -2607,9 +2618,9 @@ class OccupancyMap:
 
 @final
 class OnShape:
-    """Which shape each point lies on (`sdf.on_shapes`), per point: `shape`, the shape's index among
-    those given, -1 where the point lies on none; and `distance`, how far from that shape's
-    surface the point lies (meters, negative inside it), `NaN` where it lies on none.
+    """Which shape each point lies on (`sdf.on_shapes`), per point: `shape`, the shape's index
+    among those given, -1 where the point lies on none; and `distance`, how far from that
+    shape's surface the point lies (meters, negative inside it), `NaN` where it lies on none.
     """
     @property
     def shape(self) -> NDArray[np.int64]:
@@ -2636,9 +2647,9 @@ class PairMeshes:
 
     @final
     class Meet(PairMeshes):
-        """They meet, `depth` deep at the deepest found (meters): evidence, not a bound. Depth is how
-        far any of one link's surface points, at most 3 mm apart and at most 6,000 a link, lies
-        inside the other. The robot's checks can miss their contacts up to this deep.
+        """They meet, `depth` deep at the deepest found (meters): evidence, not a bound. Depth is
+        how far any of one link's surface points, at most 3 mm apart and at most 6,000 a link,
+        lies inside the other. The robot's checks can miss their contacts up to this deep.
         """
 
         __match_args__ = ("depth",)
@@ -2695,7 +2706,7 @@ class Pick:
         body: PickBody | None = ...,
         parts: Iterable[SupportsIndex] = ...,
         also: HandGrasps | None = ...,
-        approach: SupportsFloat = ...,
+        approach: SupportsFloat | SupportsIndex = ...,
         lift: ArrayLike = ...,
         support: Iterable[SupportsIndex] = ...,
         constraints: Iterable[HandConstraint] = ...,
@@ -2807,7 +2818,7 @@ class Pick:
         parts: Iterable[SupportsIndex] = ...,
         grasps: Iterable[Hold | Pose] = ...,
         also: HandGrasps | None = ...,
-        approach: SupportsFloat = ...,
+        approach: SupportsFloat | SupportsIndex = ...,
         lift: ArrayLike = ...,
         support: Iterable[SupportsIndex] = ...,
         constraints: Iterable[HandConstraint] = ...,
@@ -2849,8 +2860,8 @@ class Place:
         transit: bool = ...,
         idle: ArrayLike | None = ...,
         lower: ArrayLike = ...,
-        retreat: SupportsFloat = ...,
-        open: Iterable[Mapping[str, SupportsFloat]] = ...,
+        retreat: SupportsFloat | SupportsIndex = ...,
+        open: Iterable[Mapping[str, SupportsFloat | SupportsIndex]] = ...,
         enough: SupportsIndex | None = ...,
         support: Iterable[SupportsIndex] = ...,
         onto: Held | None = ...,
@@ -2960,8 +2971,8 @@ class Place:
         held: Held = ...,
         releases: Iterable[Release | Pose] = ...,
         lower: ArrayLike = ...,
-        retreat: SupportsFloat = ...,
-        open: Iterable[Mapping[str, SupportsFloat]] = ...,
+        retreat: SupportsFloat | SupportsIndex = ...,
+        open: Iterable[Mapping[str, SupportsFloat | SupportsIndex]] = ...,
         enough: SupportsIndex | None = ...,
         support: Iterable[SupportsIndex] = ...,
         onto: Held | None = ...,
@@ -2985,7 +2996,8 @@ class Placed:
     @property
     def falling(self) -> tuple[Obstacle, ...]:
         """For a release with a drop, the released object's collision enclosures during departure:
-        the object's and then each of its parts' (`Held.parts`); empty for a release without one.
+        the object's and then each of its parts' (`Held.parts`); empty for a release without
+        one.
         """
     @property
     def opening(self) -> int | None:
@@ -3009,9 +3021,9 @@ class PlanFailure:
     def __repr__(self) -> str: ...
     @final
     class StartCollides(PlanFailure):
-        """The start collides, with `contacts`, nearest first: plan from a free state. A link against
-        what a hand holds (`RobotPart.Held`) may be of a hand that has let go of it and has
-        still to back off, or of one that works on it: name that hand's links
+        """The start collides, with `contacts`, nearest first: plan from a free state. A link
+        against what a hand holds (`RobotPart.Held`) may be of a hand that has let go of it and
+        has still to back off, or of one that works on it: name that hand's links
         (`Robot.hand_links`) in the hold's `Held.touch_links`, and they may touch it.
         """
 
@@ -3035,10 +3047,10 @@ class PlanFailure:
     @final
     class GoalUnreachable(PlanFailure):
         """No configuration IK finds reaches the goal's poses within its tolerances, keeping the
-        problem's held joints and constraints: they lie beyond the arm's reach or its joint limits,
-        or need more seeds or iterations than `IkOptions()` gives. `hands` gives each hand
-        the goal's IK targets as `IkFailure.Unreachable` does, from the last round or its retry
-        without the collision push. The hands not `converged` miss, the one with the
+        problem's held joints and constraints: they lie beyond the arm's reach or its joint
+        limits, or need more seeds or iterations than `IkOptions()` gives. `hands` gives each
+        hand the goal's IK targets as `IkFailure.Unreachable` does, from the last round or its
+        retry without the collision push. The hands not `converged` miss, the one with the
         largest error at the seed nearest all the poses and any other at every seed. Where every
         hand has converged, IK reached the poses, but none of its solutions keeps the problem's
         constraints.
@@ -3088,10 +3100,10 @@ class PlanOptions:
         *,
         seeds: SupportsIndex = ...,
         control_points: SupportsIndex = ...,
-        clearance: SupportsFloat = ...,
+        clearance: SupportsFloat | SupportsIndex = ...,
         max_samples: SupportsIndex = ...,
         rng_seed: SupportsIndex = ...,
-        time_budget: SupportsFloat | None = ...,
+        time_budget: SupportsFloat | SupportsIndex | None = ...,
     ) -> Self: ...
     @property
     def seeds(self) -> int:
@@ -3145,10 +3157,10 @@ class PlanOptions:
         *,
         seeds: SupportsIndex = ...,
         control_points: SupportsIndex = ...,
-        clearance: SupportsFloat = ...,
+        clearance: SupportsFloat | SupportsIndex = ...,
         max_samples: SupportsIndex = ...,
         rng_seed: SupportsIndex = ...,
-        time_budget: SupportsFloat | None = ...,
+        time_budget: SupportsFloat | SupportsIndex | None = ...,
     ) -> PlanOptions:
         """A copy with the fields given changed."""
 
@@ -3386,9 +3398,9 @@ class PoseTolerance:
 
 @final
 class Qualification:
-    """How well a robot's collision spheres fit its geometry, from `Robot.qualify`: a robot that loads
-    may still have spheres unfit to plan with, such as fingers inside spheres too large to grasp
-    small objects.
+    """How well a robot's collision spheres fit its geometry, from `Robot.qualify`: a robot that
+    loads may still have spheres unfit to plan with, such as fingers inside spheres too large to
+    grasp small objects.
     """
     @property
     def links(self) -> tuple[LinkQualification, ...]:
@@ -3404,9 +3416,9 @@ class Qualification:
         the robot at its default configuration: from where the hand is fixed to the arm (its
         palm's origin) to the middle of its fingers' spheres. A hand whose frame keeps the
         convention `RobotOptions.ee_links` states, z out of the hand, has z as its largest part,
-        positive (a hand with one moving jaw leans toward that jaw); one whose largest part is along
-        another axis approaches its grasps, and measures its tip, along another axis than its
-        fingers: give it a frame turned to fit (`RobotOptions.frames`). `None` for a hand
+        positive (a hand with one moving jaw leans toward that jaw); one whose largest part is
+        along another axis approaches its grasps, and measures its tip, along another axis than
+        its fingers: give it a frame turned to fit (`RobotOptions.frames`). `None` for a hand
         without finger spheres.
         """
     @property
@@ -3417,14 +3429,14 @@ class Qualification:
     @property
     def ignored(self) -> tuple[IgnoredPair, ...]:
         """Every pair of links the collision model never checks against each other, as
-        `CollisionModel.ignored_pairs` orders them, each an `IgnoredPair` that says why: a contact
-        between them goes unseen.
+        `CollisionModel.ignored_pairs` orders them, each an `IgnoredPair` that says why: a
+        contact between them goes unseen.
         """
     @property
     def budget(self) -> SphereBudget | None:
-        """The budget the spheres were fitted within as the robot loaded, a `SphereBudget` that says
-        whether it was given or derived from the robot (`SphereOptions.budget`); what it left each
-        link is its `tolerance`. `None` where the options gave the collision model.
+        """The budget the spheres were fitted within as the robot loaded, a `SphereBudget` that
+        says whether it was given or derived from the robot (`SphereOptions.budget`); what it
+        left each link is its `tolerance`. `None` where the options gave the collision model.
         """
     @override
     def __repr__(self) -> str: ...
@@ -3435,7 +3447,11 @@ class Release:
     releases, a `Pose` is one that sets the object down there, at cost 0.
     """
     def __new__(
-        cls, pose: Pose, *, drop: SupportsFloat = ..., cost: SupportsFloat = ...
+        cls,
+        pose: Pose,
+        *,
+        drop: SupportsFloat | SupportsIndex = ...,
+        cost: SupportsFloat | SupportsIndex = ...,
     ) -> Self: ...
     @property
     def pose(self) -> Pose:
@@ -3458,13 +3474,19 @@ class Release:
         there at cost 0.
         """
     def replace(
-        self, *, pose: Pose = ..., drop: SupportsFloat = ..., cost: SupportsFloat = ...
+        self,
+        *,
+        pose: Pose = ...,
+        drop: SupportsFloat | SupportsIndex = ...,
+        cost: SupportsFloat | SupportsIndex = ...,
     ) -> Release:
         """A copy with the fields given changed."""
 
 @final
 class Rest:
-    """A rest `rests_on` found. `Release.from_(rest)` sets the object down there, at the rest's cost."""
+    """A rest `rests_on` found. `Release.from_(rest)` sets the object down there, at the rest's
+    cost.
+    """
     @property
     def pose(self) -> Pose:
         """The object's frame where it rests, in the surface's frame."""
@@ -3505,9 +3527,9 @@ class RestFailure:
     @final
     class Unheld(RestFailure):
         """Set down at `pose`, it touches the support (`support`, as `Rest.support`) and that does
-        not hold it. `push` is the unit mean of the directions the support pushes it along there,
-        zero where it touches nothing; `blocked` what would be in its way there even if it were
-        held (`Blocking`), or `None`.
+        not hold it. `push` is the unit mean of the directions the support pushes it along
+        there, zero where it touches nothing; `blocked` what would be in its way there even if
+        it were held (`Blocking`), or `None`.
         """
 
         __match_args__ = ("pose", "support", "push", "blocked")
@@ -3529,8 +3551,8 @@ class RestFailure:
 
     @final
     class Tips(RestFailure):
-        """It is held at `pose`, but its weight can be tipped only by `tipping` (radians), less than
-        5°; `blocked` what would be in its way there even if it held.
+        """It is held at `pose`, but its weight can be tipped only by `tipping` (radians), less
+        than 5°; `blocked` what would be in its way there even if it held.
         """
 
         __match_args__ = ("pose", "support", "tipping", "blocked")
@@ -3566,7 +3588,9 @@ class RestOptions:
     """How `rests_on` and `falls_into` set objects down. The surfaces' frame has its z axis up,
     against gravity.
     """
-    def __new__(cls, *, turns: SupportsIndex = ..., spacing: SupportsFloat = ...) -> Self: ...
+    def __new__(
+        cls, *, turns: SupportsIndex = ..., spacing: SupportsFloat | SupportsIndex = ...
+    ) -> Self: ...
     @property
     def turns(self) -> int:
         """The turns about the vertical each spot is tried at, from a problem's `rotation` round a
@@ -3580,7 +3604,9 @@ class RestOptions:
     TOUCHING: ClassVar[float]
     @override
     def __repr__(self) -> str: ...
-    def replace(self, *, turns: SupportsIndex = ..., spacing: SupportsFloat = ...) -> RestOptions:
+    def replace(
+        self, *, turns: SupportsIndex = ..., spacing: SupportsFloat | SupportsIndex = ...
+    ) -> RestOptions:
         """A copy with the fields given changed."""
 
 @final
@@ -3792,7 +3818,7 @@ class Robot:
         """
     def detach(self, name: str) -> Robot:
         """The robot without the attached object named `name`."""
-    def relock(self, joints: Mapping[str, SupportsFloat]) -> Robot:
+    def relock(self, joints: Mapping[str, SupportsFloat | SupportsIndex]) -> Robot:
         """The robot with joints it locked at load held at new values, as a torso that moved: by
         name, each one it locked.
         """
@@ -3852,21 +3878,21 @@ class RobotOptions:
         ee_links: Iterable[str] = ...,
         frames: Iterable[Frame] = ...,
         finger_links: Mapping[str, Iterable[str]] = ...,
-        default_q: Mapping[str, SupportsFloat] = ...,
-        lock_joints: Mapping[str, SupportsFloat] = ...,
+        default_q: Mapping[str, SupportsFloat | SupportsIndex] = ...,
+        lock_joints: Mapping[str, SupportsFloat | SupportsIndex] = ...,
         joint_limits: Mapping[str, JointLimits] = ...,
-        limit_tolerance: SupportsFloat = ...,
+        limit_tolerance: SupportsFloat | SupportsIndex = ...,
         package_dirs: Iterable[StrPath] = ...,
         collision_model: CollisionModel | None = ...,
         spheres: SphereOptions = ...,
-        sphere_tolerances: Mapping[str, SupportsFloat] = ...,
+        sphere_tolerances: Mapping[str, SupportsFloat | SupportsIndex] = ...,
         srdf: str | None = ...,
-        max_velocity: SupportsFloat = ...,
-        max_acceleration: SupportsFloat = ...,
-        max_jerk: SupportsFloat = ...,
-        velocity_scale: SupportsFloat = ...,
-        acceleration_scale: SupportsFloat = ...,
-        jerk_scale: SupportsFloat = ...,
+        max_velocity: SupportsFloat | SupportsIndex = ...,
+        max_acceleration: SupportsFloat | SupportsIndex = ...,
+        max_jerk: SupportsFloat | SupportsIndex = ...,
+        velocity_scale: SupportsFloat | SupportsIndex = ...,
+        acceleration_scale: SupportsFloat | SupportsIndex = ...,
+        jerk_scale: SupportsFloat | SupportsIndex = ...,
         torque: TorqueOptions | None = ...,
     ) -> Self: ...
     @property
@@ -3989,21 +4015,21 @@ class RobotOptions:
         ee_links: Iterable[str] = ...,
         frames: Iterable[Frame] = ...,
         finger_links: Mapping[str, Iterable[str]] = ...,
-        default_q: Mapping[str, SupportsFloat] = ...,
-        lock_joints: Mapping[str, SupportsFloat] = ...,
+        default_q: Mapping[str, SupportsFloat | SupportsIndex] = ...,
+        lock_joints: Mapping[str, SupportsFloat | SupportsIndex] = ...,
         joint_limits: Mapping[str, JointLimits] = ...,
-        limit_tolerance: SupportsFloat = ...,
+        limit_tolerance: SupportsFloat | SupportsIndex = ...,
         package_dirs: Iterable[StrPath] = ...,
         collision_model: CollisionModel | None = ...,
         spheres: SphereOptions = ...,
-        sphere_tolerances: Mapping[str, SupportsFloat] = ...,
+        sphere_tolerances: Mapping[str, SupportsFloat | SupportsIndex] = ...,
         srdf: str | None = ...,
-        max_velocity: SupportsFloat = ...,
-        max_acceleration: SupportsFloat = ...,
-        max_jerk: SupportsFloat = ...,
-        velocity_scale: SupportsFloat = ...,
-        acceleration_scale: SupportsFloat = ...,
-        jerk_scale: SupportsFloat = ...,
+        max_velocity: SupportsFloat | SupportsIndex = ...,
+        max_acceleration: SupportsFloat | SupportsIndex = ...,
+        max_jerk: SupportsFloat | SupportsIndex = ...,
+        velocity_scale: SupportsFloat | SupportsIndex = ...,
+        acceleration_scale: SupportsFloat | SupportsIndex = ...,
+        jerk_scale: SupportsFloat | SupportsIndex = ...,
         torque: TorqueOptions | None = ...,
     ) -> RobotOptions:
         """A copy with the fields given changed."""
@@ -4082,7 +4108,11 @@ class Screw:
     @override
     def __repr__(self) -> str: ...
     def replace(
-        self, *, point: ArrayLike = ..., direction: ArrayLike = ..., pitch: SupportsFloat = ...
+        self,
+        *,
+        point: ArrayLike = ...,
+        direction: ArrayLike = ...,
+        pitch: SupportsFloat | SupportsIndex = ...,
     ) -> Screw:
         """A copy with the fields given changed."""
 
@@ -4159,7 +4189,12 @@ class SdfGrid:
 @final
 class SdfOptions:
     """How a distance grid is laid out, as `World.load` builds one for each mesh of a scene."""
-    def __new__(cls, *, voxel: SupportsFloat = ..., padding: SupportsFloat = ...) -> Self: ...
+    def __new__(
+        cls,
+        *,
+        voxel: SupportsFloat | SupportsIndex = ...,
+        padding: SupportsFloat | SupportsIndex = ...,
+    ) -> Self: ...
     @property
     def voxel(self) -> float:
         """Spacing of the grid points (meters)."""
@@ -4171,7 +4206,12 @@ class SdfOptions:
         """
     @override
     def __repr__(self) -> str: ...
-    def replace(self, *, voxel: SupportsFloat = ..., padding: SupportsFloat = ...) -> SdfOptions:
+    def replace(
+        self,
+        *,
+        voxel: SupportsFloat | SupportsIndex = ...,
+        padding: SupportsFloat | SupportsIndex = ...,
+    ) -> SdfOptions:
         """A copy with the fields given changed."""
 
 @final
@@ -4272,9 +4312,9 @@ class ServoStatus:
     class Stalled(ServoStatus):
         """Short of the target, with the joints free to move giving the hand less than a hundredth
         of the motion asked of it: a target out of reach, one a singularity keeps the hand from,
-        or one only joints at the ends of their ranges could bring it to. It is about this step's
-        command, not about being at rest: a robot still coasting down is stalled where it can no
-        longer approach the target.
+        or one only joints at the ends of their ranges could bring it to. It is about this
+        step's command, not about being at rest: a robot still coasting down is stalled where it
+        can no longer approach the target.
         """
 
         __match_args__ = ()
@@ -4310,10 +4350,10 @@ class ServoStep:
     def contacts(self) -> tuple[Contact.World | Contact.SelfCollision, ...]:
         """What it slows or halts for, nearest first, as `Device.contacts` lists it: what the robot
         comes within 2 cm of at the configuration that comes nearest on the braking path that
-        decided it, from the state it would command at full speed; at a graze, within 0.1 mm more,
-        as a GPU device's clearances and its CPU threads' may differ. Pairs of the robot's own
-        links only where they halted it, at contact; otherwise only the world's obstacles. Empty
-        for a step that does neither.
+        decided it, from the state it would command at full speed; at a graze, within 0.1 mm
+        more, as a GPU device's clearances and its CPU threads' may differ. Pairs of the robot's
+        own links only where they halted it, at contact; otherwise only the world's obstacles.
+        Empty for a step that does neither.
         """
     @override
     def __repr__(self) -> str: ...
@@ -4327,11 +4367,11 @@ class ShapeGraspOptions:
     def __new__(
         cls,
         *,
-        depth: SupportsFloat = ...,
+        depth: SupportsFloat | SupportsIndex = ...,
         turns: SupportsIndex = ...,
-        floor: SupportsFloat | None = ...,
-        along: SupportsFloat = ...,
-        tilt: SupportsFloat = ...,
+        floor: SupportsFloat | SupportsIndex | None = ...,
+        along: SupportsFloat | SupportsIndex = ...,
+        tilt: SupportsFloat | SupportsIndex = ...,
     ) -> Self: ...
     @property
     def depth(self) -> float:
@@ -4376,11 +4416,11 @@ class ShapeGraspOptions:
     def replace(
         self,
         *,
-        depth: SupportsFloat = ...,
+        depth: SupportsFloat | SupportsIndex = ...,
         turns: SupportsIndex = ...,
-        floor: SupportsFloat | None = ...,
-        along: SupportsFloat = ...,
-        tilt: SupportsFloat = ...,
+        floor: SupportsFloat | SupportsIndex | None = ...,
+        along: SupportsFloat | SupportsIndex = ...,
+        tilt: SupportsFloat | SupportsIndex = ...,
     ) -> ShapeGraspOptions:
         """A copy with the fields given changed."""
 
@@ -4392,8 +4432,8 @@ class SphereBudget:
         """Spheres for the whole robot, at most."""
     @property
     def derived(self) -> bool:
-        """Whether it was derived from the robot, where `SphereOptions.budget` is `None`, rather than
-        given.
+        """Whether it was derived from the robot, where `SphereOptions.budget` is `None`, rather
+        than given.
         """
     @override
     def __repr__(self) -> str: ...
@@ -4405,9 +4445,9 @@ class SphereOptions:
         cls,
         *,
         budget: SupportsIndex | None = ...,
-        tolerance: SupportsFloat = ...,
-        max_overhang: SupportsFloat | None = ...,
-        voxel_size: SupportsFloat = ...,
+        tolerance: SupportsFloat | SupportsIndex = ...,
+        max_overhang: SupportsFloat | SupportsIndex | None = ...,
+        voxel_size: SupportsFloat | SupportsIndex = ...,
         self_collision_samples: SupportsIndex = ...,
     ) -> Self: ...
     @property
@@ -4461,9 +4501,9 @@ class SphereOptions:
         self,
         *,
         budget: SupportsIndex | None = ...,
-        tolerance: SupportsFloat = ...,
-        max_overhang: SupportsFloat | None = ...,
-        voxel_size: SupportsFloat = ...,
+        tolerance: SupportsFloat | SupportsIndex = ...,
+        max_overhang: SupportsFloat | SupportsIndex | None = ...,
+        voxel_size: SupportsFloat | SupportsIndex = ...,
         self_collision_samples: SupportsIndex = ...,
     ) -> SphereOptions:
         """A copy with the fields given changed."""
@@ -4497,11 +4537,12 @@ class Stroke:
     def __repr__(self) -> str: ...
     @final
     class Turn(Stroke):
-        """Turning it about a line: `screw` (a `Screw`; `None`, the hand's own z axis through its IK
-        frame at the grasp, a turn in place) by `angle` radians, right-handed about its direction,
-        not 0. The object may touch `support` (obstacle indices: what it turns in or on) as it
-        turns; where it `stays`, the obstacle stays where it is, the fingers alone may touch it, and
-        nothing checks the part's sweep, as for a knob a camera could not tell from its panel.
+        """Turning it about a line: `screw` (a `Screw`; `None`, the hand's own z axis through its
+        IK frame at the grasp, a turn in place) by `angle` radians, right-handed about its
+        direction, not 0. The object may touch `support` (obstacle indices: what it turns in or
+        on) as it turns; where it `stays`, the obstacle stays where it is, the fingers alone may
+        touch it, and nothing checks the part's sweep, as for a knob a camera could not tell
+        from its panel.
         """
 
         __match_args__ = ("angle", "screw", "support", "stays")
@@ -4509,7 +4550,7 @@ class Stroke:
             cls,
             angle: SupportsFloat,
             screw: Screw | None = None,
-            support: Iterable[int] = ...,
+            support: Iterable[SupportsIndex] = ...,
             stays: bool = False,
         ) -> Self: ...
         @property
@@ -4517,14 +4558,14 @@ class Stroke:
         @property
         def screw(self) -> Screw | None: ...
         @property
-        def support(self) -> Iterable[int]: ...
+        def support(self) -> Iterable[SupportsIndex]: ...
         @property
         def stays(self) -> bool: ...
 
     @final
     class Pull(Stroke):
-        """Drawing it `distance` meters, signed and not 0, along the unit `direction` in the world's
-        frame, the hand keeping its turn; the obstacle stays where it is.
+        """Drawing it `distance` meters, signed and not 0, along the unit `direction` in the
+        world's frame, the hand keeping its turn; the obstacle stays where it is.
         """
 
         __match_args__ = ("direction", "distance")
@@ -4635,14 +4676,14 @@ class SurfaceGraspOptions:
         cls,
         *,
         turns: SupportsIndex = ...,
-        floor: SupportsFloat | None = ...,
-        overlap: SupportsFloat = ...,
-        approach: SupportsFloat = ...,
-        shell: SupportsFloat | None = ...,
+        floor: SupportsFloat | SupportsIndex | None = ...,
+        overlap: SupportsFloat | SupportsIndex = ...,
+        approach: SupportsFloat | SupportsIndex = ...,
+        shell: SupportsFloat | SupportsIndex | None = ...,
         narrow: bool = ...,
         near: ArrayLike | None = ...,
         close_on: ArrayLike | None = ...,
-        clearance: SupportsFloat = ...,
+        clearance: SupportsFloat | SupportsIndex = ...,
     ) -> Self: ...
     @property
     def turns(self) -> int:
@@ -4708,21 +4749,21 @@ class SurfaceGraspOptions:
         self,
         *,
         turns: SupportsIndex = ...,
-        floor: SupportsFloat | None = ...,
-        overlap: SupportsFloat = ...,
-        approach: SupportsFloat = ...,
-        shell: SupportsFloat | None = ...,
+        floor: SupportsFloat | SupportsIndex | None = ...,
+        overlap: SupportsFloat | SupportsIndex = ...,
+        approach: SupportsFloat | SupportsIndex = ...,
+        shell: SupportsFloat | SupportsIndex | None = ...,
         narrow: bool = ...,
         near: ArrayLike | None = ...,
         close_on: ArrayLike | None = ...,
-        clearance: SupportsFloat = ...,
+        clearance: SupportsFloat | SupportsIndex = ...,
     ) -> SurfaceGraspOptions:
         """A copy with the fields given changed."""
 
 @final
 class TaskFailure:
-    """Why none of a task's candidates got through: each one's step and reason, in the task's order.
-    `str()` of it is a sentence saying where they stopped.
+    """Why none of a task's candidates got through: each one's step and reason, in the task's
+    order. `str()` of it is a sentence saying where they stopped.
     """
     @property
     def candidates(
@@ -4758,9 +4799,9 @@ class TaskOptions:
         *,
         ik: IkOptions = ...,
         plan: PlanOptions = ...,
-        tool_speed: SupportsFloat | None = ...,
-        tool_speed_near: SupportsFloat | None = ...,
-        min_fraction: SupportsFloat = ...,
+        tool_speed: SupportsFloat | SupportsIndex | None = ...,
+        tool_speed_near: SupportsFloat | SupportsIndex | None = ...,
+        min_fraction: SupportsFloat | SupportsIndex = ...,
     ) -> Self: ...
     @property
     def ik(self) -> IkOptions:
@@ -4794,9 +4835,9 @@ class TaskOptions:
         *,
         ik: IkOptions = ...,
         plan: PlanOptions = ...,
-        tool_speed: SupportsFloat | None = ...,
-        tool_speed_near: SupportsFloat | None = ...,
-        min_fraction: SupportsFloat = ...,
+        tool_speed: SupportsFloat | SupportsIndex | None = ...,
+        tool_speed_near: SupportsFloat | SupportsIndex | None = ...,
+        min_fraction: SupportsFloat | SupportsIndex = ...,
     ) -> TaskOptions:
         """A copy with the fields given changed."""
 
@@ -4804,8 +4845,8 @@ class TaskOptions:
 class TaskPlan:
     """A task's motions by one candidate, and what they change (`effect`): run the transit and the
     approach, close (pick) or open (place) the gripper, then run the departure; after an
-    articulation, close the gripper, run the stroke and open it before the departure. The effect is
-    a pick's `Held`, a place's `Placed`, a turn's `Obstacle`, a pull's `None`, or a
+    articulation, close the gripper, run the stroke and open it before the departure. The effect
+    is a pick's `Held`, a place's `Placed`, a turn's `Obstacle`, a pull's `None`, or a
     handover's `Handed`.
     """
     @property
@@ -4845,8 +4886,8 @@ class TaskPlan:
     @property
     def effect(self) -> Held | Placed | Obstacle | None | Handed:
         """What the task changed: after a pick what the hand holds (a `Held`), after a place where
-        the object was set down (a `Placed`), after a turn the `Obstacle` it leaves, after a pull
-        `None`, after a handover what the taker holds and where (a `Handed`).
+        the object was set down (a `Placed`), after a turn the `Obstacle` it leaves, after a
+        pull `None`, after a handover what the taker holds and where (a `Handed`).
         """
     @property
     def duration(self) -> float:
@@ -4983,9 +5024,9 @@ class ToolPathOptions:
     def __new__(
         cls,
         *,
-        step: SupportsFloat = ...,
-        precision: SupportsFloat = ...,
-        rotation_precision: SupportsFloat = ...,
+        step: SupportsFloat | SupportsIndex = ...,
+        precision: SupportsFloat | SupportsIndex = ...,
+        rotation_precision: SupportsFloat | SupportsIndex = ...,
     ) -> Self: ...
     @property
     def step(self) -> float:
@@ -5009,9 +5050,9 @@ class ToolPathOptions:
     def replace(
         self,
         *,
-        step: SupportsFloat = ...,
-        precision: SupportsFloat = ...,
-        rotation_precision: SupportsFloat = ...,
+        step: SupportsFloat | SupportsIndex = ...,
+        precision: SupportsFloat | SupportsIndex = ...,
+        rotation_precision: SupportsFloat | SupportsIndex = ...,
     ) -> ToolPathOptions:
         """A copy with the fields given changed."""
 
@@ -5024,7 +5065,7 @@ class ToolPathStop:
     def __repr__(self) -> str: ...
     @final
     class Stationary(ToolPathStop):
-        """A task's stroke or straight move rounded to its start."""
+        """A task’s stroke or straight move rounded to its start."""
 
         __match_args__ = ()
         def __new__(cls) -> Self: ...
@@ -5034,8 +5075,8 @@ class ToolPathStop:
     @final
     class Unreachable(ToolPathStop):
         """No configuration near the last one reaches this pose: it lies beyond the arm's reach or
-        its joint limits, at a singularity the arm cannot step through, or where the joints a path
-        holds (`ToolPath.hold`) leave too few to keep the hand on it.
+        its joint limits, at a singularity the arm cannot step through, or where the joints a
+        path holds (`ToolPath.hold`) leave too few to keep the hand on it.
         """
 
         __match_args__ = ("at", "waypoint", "hands")
@@ -5130,7 +5171,10 @@ class Touch:
     @override
     def __repr__(self) -> str: ...
     def replace(
-        self, *, links: Iterable[RobotPart | str] = ..., clearance: SupportsFloat | None = ...
+        self,
+        *,
+        links: Iterable[RobotPart | str] = ...,
+        clearance: SupportsFloat | SupportsIndex | None = ...,
     ) -> Touch:
         """A copy with the fields given changed."""
 

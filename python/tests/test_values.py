@@ -191,6 +191,10 @@ def test_wrong_inputs_are_input_errors():
         bp.PlanOptions(time_budget=1e300)
     with pytest.raises(TypeError, match="not both"):
         bp.IkProblem(0, bp.Pose(), targets=[None])
+    links = iter(["wrist"])
+    with pytest.raises(TypeError):
+        bp.Touch(links, clearance=object())
+    assert list(links) == ["wrist"], "a rejected clearance leaves the caller's iterator untouched"
 
 
 def test_capsules_take_their_radius_and_half_length_in_order():

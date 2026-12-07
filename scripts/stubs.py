@@ -10,9 +10,9 @@ The built module says what there is: each class, function, method, property and 
 parameters, their defaults and its docs. python/src says each one's Rust type, and the Python type
 follows from how a value of it crosses: PyO3's conversions for what a function declares, `Field`'s
 for a value class's fields (`value_class!`), whose `**changes` become a keyword per field.
-scripts/stubs.toml gives the rest: what crosses as `PyAny`, and the types of the `Field`s written by
-hand. An item with no type, an `Any`, and an entry of the table that names nothing or an item
-python/src types each fail the run.
+The extension supplies the Field conversions' PyO3 inspection hints. scripts/stubs.toml describes
+the remaining dynamic signatures. An item with no type, an `Any`, and a table entry that names
+nothing or an item python/src types each fail the run.
 """
 
 import difflib
@@ -29,34 +29,11 @@ SRC = ROOT / "python" / "src"
 STUBS = ROOT / "python" / "batchplan" / "_native"
 TABLE = ROOT / "scripts" / "stubs.toml"
 HEADER = "# Written by scripts/stubs.py from the built module and python/src: do not edit.\n"
-ARRAY = "NDArray[np.float32]"
 
 # A number in, as PyO3 extracts one: anything with `__float__`, or with `__index__` for an
 # integer, as NumPy's scalars have.
 FLOAT = ("SupportsFloat", "float")
 INDEX = ("SupportsIndex", "int")
-
-# The Rust types python/src/field.rs converts, as (in, out): what a call takes, what a getter
-# gives. `Types.field` adds the containers of them.
-FIELDS = {
-    "bool": ("bool", "bool"),
-    "u32": INDEX,
-    "u64": INDEX,
-    "usize": INDEX,
-    "String": ("str", "str"),
-    "PathBuf": ("StrPath", "Path"),
-    "Hand": INDEX,
-    "WorldId": INDEX,
-    "ObstacleId": INDEX,
-    "f32": FLOAT,
-    "Duration": FLOAT,
-    "Vec<f32>": ("ArrayLike", ARRAY),
-    "Vec3": ("ArrayLike", ARRAY),
-    "Quat": ("ArrayLike", ARRAY),
-    "Vec<[f32;4]>": ("ArrayLike", ARRAY),
-    "Mat3": ("ArrayLike", ARRAY),
-    "[f32;2]": ("tuple[SupportsFloat, SupportsFloat]", "tuple[float, float]"),
-}
 
 # The Rust types PyO3 converts, as (in, out); its containers are in `Types.pyo3`.
 PRIMITIVES = {
@@ -158,7 +135,7 @@ def close(code, i):
             stack.append(">")
         elif c in "([{":
             stack.append(pairs[c])
-        elif c == stack[-1] and not (c == ">" and code[j - 1] == "-"):
+        elif c == stack[-1] and not (c == ">" and code[j - 1] in "-="):
             stack.pop()
             if not stack:
                 return j
@@ -172,7 +149,7 @@ def split(code, start, end):
         c = code[j]
         if c in "([{<":
             depth += 1
-        elif c in ")]}>" and not (c == ">" and code[j - 1] == "-"):
+        elif c in ")]}>" and not (c == ">" and code[j - 1] in "-="):
             depth -= 1
         elif c == "," and depth == 0:
             spans.append((a, j))
@@ -229,34 +206,11 @@ def generic(t):
 class Fn:
     """A Rust function PyO3 binds: its Python name and kind, its parameters' and return's types."""
 
-    def __init__(self, name, kind, params, ret, body=""):  # noqa: D107 (its class says)
+    def __init__(self, name, kind, params, ret):  # noqa: D107 (its class says)
         self.name = name
         self.kind = kind  # "new", "getter", "staticmethod", "classattr" or "method"
         self.params = params  # [(name, Rust type)], the receiver and `Python` left out
         self.ret = ret
-        self.body = body  # its code, comments and strings blank
-
-    def converted(self, name):
-        """The Rust type the body converts parameter `name` from by `Field`.
-
-        As `T::from_py(name)` or `name.map(T::from_py)` do, or "ArrayLike" where it reads it as
-        floats; None where it does neither, converts it two ways, or reads it otherwise too
-        (`cast`, `extract`).
-        """
-        if re.search(rf"\b{name}\s*\.\s*(cast|extract|is_instance_of|is_none)\b", self.body):
-            return None
-        found = {
-            rust_type(m[1].replace("::<", "<"))
-            for pattern in (
-                rf"([\w:]+(?:::<[^;{{}}()?]+?>)?)::from_py\(\s*&?{name}\s*\)",
-                rf"\b{name}\s*\.\s*map\(\s*([\w:]+(?:::<[^;{{}}()?]+?>)?)::from_py\s*\)",
-                rf"(?<![\w:])<\s*(\[[^\]]+\]|[^<>;{{}}()?]+?)\s*>::from_py\(\s*&?{name}\s*\)",
-            )
-            for m in re.finditer(pattern, self.body)
-        }
-        if re.search(rf"\bfield::(floats|floats_of|rows)\(\s*&?{name}\b", self.body):
-            found.add("ArrayLike")
-        return found.pop() if len(found) == 1 else None
 
     @classmethod
     def read(cls, code, text, start, attrs, rust_name):
@@ -264,7 +218,8 @@ class Fn:
         options = " ".join(a for a in attrs if a.startswith("pyo3"))
         renamed = re.search(r'\bname\s*=\s*"(\w+)"', options)
         kind = next(
-            (k for k in ("new", "getter", "staticmethod", "classattr") if k in attrs), "method"
+            (k for k in ("new", "getter", "staticmethod", "classattr") if k in attrs),
+            "method",
         )
         name = renamed[1] if renamed else rust_name
         if kind == "new":
@@ -288,7 +243,7 @@ class Fn:
         brace = code.index("{", end)
         tail = text[end + 1 : brace].strip()
         ret = rust_type(tail.removeprefix("->")) if tail else "()"
-        return cls(name, kind, params, ret, code[brace : close(code, brace)])
+        return cls(name, kind, params, ret)
 
 
 def functions_in(code, text, start, end):
@@ -313,6 +268,7 @@ class Class:
         self.inner = None  # the Rust value a tuple struct wraps
         self.value = False  # declared by `value_class!`: its fields cross by `Field`
         self.other = None  # what a `value_class!`'s `or` takes too
+        self.changes = {}  # typed keywords of a custom constructor or replace
         self.fields = {}  # Python name to Rust type
         self.variants = {}  # an enum's: variant name to its fields, as `fields`
         self.fns = {}  # Python name to `Fn`
@@ -353,7 +309,18 @@ def read_pyclass(code, text, file, m):
     c.options = set(re.findall(r"\b\w+\b", code[m.start() : m.end()]))
     j = rest.end()
     if rest[1] == "struct" and code[j] == "(":
-        c.inner = rust_type(text[j + 1 : close(code, j)])
+        end = close(code, j)
+        c.inner = rust_type(text[j + 1 : end])
+        read = re.compile(r";\s*read\(\w+,\s*\w+\)\s*\{").match(code, end + 1)
+        if read:
+            fields_end = close(code, read.end() - 1)
+            for a, b in split(code, read.end(), fields_end):
+                name, rtype = code[a:b].split("=", 1)[0].split(":", 1)
+                name = name.strip()
+                c.fns[name] = Fn(name, "getter", [], rust_type(rtype))
+            macro = code.rindex("data_class!", 0, m.start())
+            for fn in functions_in(code, text, fields_end + 1, close(code, code.index("{", macro))):
+                c.fns[fn.name] = fn
     elif rest[1] == "struct" and code[j] == "{":
         for a, b in split(code, j + 1, close(code, j)):
             name, rtype = code[a:b].replace("pub(crate)", "").split(":", 1)
@@ -372,6 +339,16 @@ def read_pyclass(code, text, file, m):
                     else:
                         fields[f"_{k}"] = rust_type(code[fa:fb])
             c.variants[v[1]] = fields
+        unknown = re.match(r"\s*mirrors [\w:]+;\s*unknown (\w+)\(", code[close(code, j) + 1 :])
+        if code[close(code, j) + 1 :].lstrip().startswith("mirrors "):
+            macro = code.rindex("mirror_enum!", 0, m.start())
+            end = close(code, code.index("{", macro))
+            methods = re.compile(r"\bmethods\s*\{").search(code, close(code, j), end)
+            if methods:
+                for fn in functions_in(code, text, methods.end(), close(code, methods.end() - 1)):
+                    c.fns[fn.name] = fn
+        if unknown:
+            c.variants[unknown[1]] = {"description": "String"}
     return c
 
 
@@ -388,6 +365,12 @@ def read_source():
         for m in re.finditer(r"#\[pyclass(\([^\]]*\))?\]", code):
             if file != "field":
                 classes.append(read_pyclass(code, text, file, m))
+        for m in re.finditer(r"change_fields!\s*\{\s*(\w+)\([^)]*\)\s*\{", code):
+            cls = next(c for c in classes if c.file == file and c.rust_name == m[1])
+            # Only the declarations, before each field's conversion.
+            fields = top(code, m.end(), close(code, m.end() - 1))
+            for field in re.finditer(r"(?:^|,)\s*(\w+)\s*:\s*([^;=]+?)(?:;\s*\w+)?\s*=>", fields):
+                cls.changes[field[1]] = rust_type(field[2])
         for m in re.finditer(r"#\[pymethods\]\s*impl\s+(\w+)\s*\{", code):
             c = next(c for c in classes if c.file == file and c.rust_name == m[1])
             for f in functions_in(code, text, m.end(), close(code, m.end() - 1)):
@@ -414,19 +397,11 @@ class Types:
         self.table = table.get("types", {})
         self.used = set()
         self.values = {c.inner: c for c in classes if c.value}
-        self.hand = {rust_type(k): v for k, v in table.get("fields", {}).items()}
+        self.hand = {rust_type(k): v for k, v in table["fields"].items()}
         self.missing = [
-            f"Field written by hand for `{t}`: no [fields] entry in scripts/stubs.toml"
+            f"Field for `{t}` must publish its inspection hints in _field_hints"
             for t in impls
             if t not in self.hand
-            and t not in self.values
-            and t not in FIELDS
-            and t.split("::")[-1] not in FIELDS
-            and not self.wrapper(t)
-        ] + [
-            f"scripts/stubs.toml's [fields] types `{t}`, which python/src types: drop the entry"
-            for t in self.hand
-            if t in self.values or self.wrapper(t)
         ]
 
     def wrapper(self, rust):
@@ -479,36 +454,49 @@ class Types:
             found = [c for c in found if c.file == at.file] or found
         return found[0] if len(found) == 1 else None
 
-    def field(self, rust, out, at):
+    def field(self, rust, out, at, variants=None):
         """What `Field` takes a `rust` from (`out` False) or gives one as."""
+        if variants is None:
+            variants = out
         if rust in self.hand:
-            return self.qualify(self.hand[rust]["out" if out else "in"], at, out)
+            return self.qualify(self.hand[rust]["out" if out else "in"], at, variants)
         if c := self.values.get(rust):
             name = self.name(c, at)
             return name if out or not c.other else f"{name} | {self.field(c.other, False, at)}"
-        if (found := FIELDS.get(rust, FIELDS.get(rust.split("::")[-1]))) is not None:
-            return found[out]
         outer, inner = generic(rust)
         if outer in ("Option", "Vec", "HashMap", "BTreeMap") and not inner:
             raise Unknown(rust)  # its arguments left to Rust to infer
         if outer == "Option":
-            return f"{self.field(inner[0], out, at)} | None"
+            return f"{self.field(inner[0], out, at, variants)} | None"
         if outer == "Vec":
-            item = self.field(inner[0], out, at)
+            item = self.field(inner[0], out, at, variants)
             return f"tuple[{item}, ...]" if out else f"Iterable[{item}]"
         if outer in ("HashMap", "BTreeMap") and inner[0] == "String":
-            value = self.field(inner[1], out, at)
+            value = self.field(inner[1], out, at, variants)
             return f"MappingProxyType[str, {value}]" if out else f"Mapping[str, {value}]"
         if outer == "" and inner:
-            return f"tuple[{', '.join(self.field(t, out, at) for t in inner)}]"
+            return f"tuple[{', '.join(self.field(t, out, at, variants) for t in inner)}]"
         if c := self.wrapper(rust):
-            return self.name(c, at, out)
+            return self.name(c, at, variants)
         raise Unknown(rust)
 
     def pyo3(self, rust, out, at):
         """What PyO3 takes a `rust` from (`out` False) or gives one as."""
         outer, inner = generic(rust)
-        if outer in ("PyResult", "PyRef", "PyRefMut", "Bound", "Py") and inner:
+        if outer == "Items":
+            return f"Iterable[{self.pyo3(inner[0], False, at)}]"
+        if outer == "Tuple":
+            item = self.pyo3(inner[0], out, at)
+            return f"tuple[{item}, {item if inner[1:] == ['true'] else '...'}]"
+        if outer == "Either":
+            return " | ".join(self.pyo3(t, out, at) for t in inner)
+        if outer in self.hand and not all(self.hand[outer].values()):
+            return self.field(outer, out, at)
+        if outer in ("ArrayLike", "ArrayInput"):
+            return "ArrayLike"
+        if outer in ("In", "Out"):
+            return self.field(inner[0], outer == "Out" and inner[1:] != ["true"], at, variants=out)
+        if outer in ("PyResult", "PyRef", "PyRefMut", "Bound", "Py", "Deferred") and inner:
             return self.pyo3(inner[0], out, at)
         if outer == "Option":
             return f"{self.pyo3(inner[0], out, at)} | None"
@@ -522,8 +510,9 @@ class Types:
         if m := re.fullmatch(r"\[(.+);\d+\]", rust):
             item = self.pyo3(m[1], out, at)
             return f"list[{item}]" if out else f"abc.Sequence[{item}]"
-        if re.fullmatch(r"(PyReadonlyArray|PyArray)(?:\d|Dyn)", outer):
-            return "NDArray[np.bool_]" if inner[0] == "bool" else ARRAY
+        if re.fullmatch(r"(?:PyReadonlyArray|PyArray)(?:\d|Dyn)", outer):
+            dtype = {"bool": "bool_", "i64": "int64", "f32": "float32"}[inner[0]]
+            return f"NDArray[np.{dtype}]"
         if re.fullmatch(r"PyArrayLike\d", outer):
             return "ArrayLike"
         if rust in PRIMITIVES:
@@ -599,30 +588,25 @@ class Writer:
         module = f"{self.name}." if self.name else ""
         return f"{module}{owner.py_name}.{name}" if owner else f"{module}{name}"
 
-    def parameter(self, key, fn, name, rtype, at):
-        """A parameter's type.
-
-        PyO3's for its Rust type, or where it crosses as `PyAny`, `Field`'s for what the body
-        converts it from, else the table's.
-        """
-
-        def convert():
-            try:
-                return self.types.pyo3(rtype or "(none)", False, at)
-            except Unknown:
-                if not (found := fn.converted(name)):
-                    raise
-            if found == "ArrayLike":
-                return found
-            optional = " | None" if generic(rtype)[0] == "Option" else ""
-            return self.types.field(found, False, at) + optional
+    def parameter(self, key, name, rtype, at):
+        """A parameter's declared Rust conversion, or its dynamic type from the table."""
 
         if at.variant:
             key = key.removesuffix(".__new__")  # one type for the field and its parameter
-        return self.typed(f"{key}.{name}", at, convert)
+        return self.typed(
+            f"{key}.{name}", at, lambda: self.types.pyo3(rtype or "(none)", False, at)
+        )
 
     def keywords(self, key, owner, named, at):
         """What `**changes` takes: a value class's fields, or the table's keywords."""
+        if owner and owner.changes:
+            if self.types.table.get(f"{key}.changes") is not None:
+                self.problems.append(f"{key}.changes: python/src types it: drop its table entry")
+            return [
+                f"{n}: {self.types.pyo3(t, False, at)}"
+                for n, t in owner.changes.items()
+                if n not in named
+            ]
         if owner and owner.value:
             fields = [(n, t) for n, t in owner.fields.items() if n not in named]
             return [
@@ -661,7 +645,7 @@ class Writer:
             rtype = rust.get(p.name)
             if rtype is None and p.kind == p.POSITIONAL_ONLY and k - receiver < len(positional):
                 rtype = positional[k - receiver]
-            text = f"{p.name}: {self.parameter(key, fn, p.name, rtype, at)}"
+            text = f"{p.name}: {self.parameter(key, p.name, rtype, at)}"
             if p.default is not p.empty:
                 text += f" = {literal(p.default)}"
             if p.kind == p.VAR_POSITIONAL:
@@ -729,7 +713,13 @@ class Writer:
         ranks = {n: k for k, n in reversed(list(enumerate(declared)))}
         for name in sorted(members, key=lambda n: (ranks.get(n, len(ranks)), n)):
             value = members[name]
-            if name in ("__doc__", "__module__", "__match_args__", "__dict__", "__weakref__"):
+            if name in (
+                "__doc__",
+                "__module__",
+                "__match_args__",
+                "__dict__",
+                "__weakref__",
+            ):
                 continue
             fn = rust.fns.get(name)
             if name == "__new__":
@@ -812,7 +802,7 @@ class Writer:
         """The stub's text."""
         out = []
         for name, value in sorted(vars(self.module).items()):
-            if name.startswith("__") and name != "__version__":
+            if name.startswith("_") and name != "__version__":
                 continue
             if isinstance(value, types.ModuleType):
                 out.append(f"from . import {name} as {name}\n")
@@ -881,7 +871,29 @@ def main():
     import batchplan._native as native
 
     classes, functions, impls = read_source()
-    types_ = Types(classes, impls, tomllib.loads(TABLE.read_text()))
+    table = tomllib.loads(TABLE.read_text())
+
+    def hint(text):
+        for prefix in (
+            "numpy.typing.",
+            "collections.abc.",
+            "builtins.",
+            "typing.",
+            "types.",
+            "batchplan.",
+        ):
+            text = text.replace(prefix, "")
+        return (
+            text.replace("numpy.", "np.")
+            .replace("pathlib.Path", "Path")
+            .replace("str | os.PathLike[str]", "StrPath")
+        )
+
+    table["fields"] = {
+        key: {"in": hint(in_), "out": hint(out)}
+        for key, (in_, out) in native._field_hints().items()
+    }
+    types_ = Types(classes, impls, table)
     modules = {"": native} | {
         n: m for n, m in sorted(vars(native).items()) if isinstance(m, types.ModuleType)
     }
@@ -892,9 +904,6 @@ def main():
         path = STUBS / f"{name or '__init__'}.pyi"
         written[path] = formatted(writer.write(), path)
     problems += [f"scripts/stubs.toml names nothing: {k}" for k in set(types_.table) - types_.used]
-    problems += [
-        f"scripts/stubs.toml's [fields] names nothing: {k}" for k in set(types_.hand) - set(impls)
-    ]
     if problems:
         sys.exit("\n".join(sorted(problems)))
     if "--check" in sys.argv:
@@ -902,7 +911,12 @@ def main():
         for path, text in written.items():
             old = path.read_text() if path.exists() else ""
             diff += difflib.unified_diff(
-                old.splitlines(), text.splitlines(), str(path), "written", lineterm="", n=1
+                old.splitlines(),
+                text.splitlines(),
+                str(path),
+                "written",
+                lineterm="",
+                n=1,
             )
         if diff:
             sys.exit("\n".join(diff[:80]) + "\nthe stubs are stale: run scripts/stubs.py")

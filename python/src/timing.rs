@@ -1,13 +1,13 @@
 //! Timing paths into trajectories.
 
 use batchplan::glam::Vec3;
-use numpy::{PyArray1, PyArrayMethods};
+use numpy::{PyArray1, PyArrayDyn, PyArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
 use crate::device::Device;
 use crate::error::{InputError, OrRaise};
-use crate::field::{self, Field, value_class};
+use crate::field::{self, ArrayLike, Deferred, Field, In, Out, value_class};
 use crate::plan::StartMotion;
 use crate::robot::Robot;
 use crate::world::Pose;
@@ -27,15 +27,15 @@ value_class! {
         #[new]
         #[pyo3(signature = (position, velocity = None, acceleration = None))]
         fn new(
-            position: &Bound<'_, PyAny>,
-            velocity: Option<&Bound<'_, PyAny>>,
-            acceleration: Option<&Bound<'_, PyAny>>,
+            position: In<Vec<f32>>,
+            velocity: Option<In<Vec<f32>>>,
+            acceleration: Option<In<Vec<f32>>>,
         ) -> PyResult<Self> {
-            let position = Vec::from_py(position)?;
+            let position = position.0;
             let zeros = || vec![0.0; position.len()];
             Ok(Self(batchplan::JointState {
-                velocity: velocity.map(Vec::from_py).transpose()?.unwrap_or_else(zeros),
-                acceleration: acceleration.map(Vec::from_py).transpose()?.unwrap_or_else(zeros),
+                velocity: velocity.map(|v| v.0).unwrap_or_else(zeros),
+                acceleration: acceleration.map(|v| v.0).unwrap_or_else(zeros),
                 position,
             }))
         }
@@ -57,9 +57,10 @@ value_class! {
     }
     methods {
         #[new]
-        fn new(point: &Bound<'_, PyAny>, radius: f32) -> PyResult<Self> {
+        fn new(point: Deferred<'_, '_, In<Vec3>>, radius: f32) -> PyResult<Self> {
+            let point = point.read()?;
             Ok(Self(batchplan::Near {
-                point: Vec3::from_py(point)?,
+                point: point.0,
                 radius,
             }))
         }
@@ -106,15 +107,28 @@ value_class! {
     }
 }
 
-/// Hand speeds given as one `HandSpeed` or several.
-fn hand_speeds(speeds: &Bound<'_, PyAny>) -> PyResult<Vec<batchplan::HandSpeed>> {
-    if let Ok(one) = speeds.cast::<HandSpeed>() {
-        return Ok(vec![one.get().0]);
+/// Hand speeds given as one speed or an iterable, just as each list in a batch is.
+pub(crate) struct HandSpeeds(Vec<batchplan::HandSpeed>);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for HandSpeeds {
+    type Error = PyErr;
+    const INPUT_TYPE: pyo3::inspect::PyStaticExpr = crate::field::union_hint!(
+        <HandSpeed as pyo3::PyTypeInfo>::TYPE_HINT,
+        pyo3::type_hint_subscript!(
+            pyo3::type_hint_identifier!("collections.abc", "Iterable"),
+            <HandSpeed as pyo3::PyTypeInfo>::TYPE_HINT
+        )
+    );
+
+    fn extract(value: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        if let Ok(one) = value.cast::<HandSpeed>() {
+            return Ok(Self(vec![one.get().0]));
+        }
+        let each = value
+            .try_iter()?
+            .map(|speed| Ok(speed?.cast::<HandSpeed>()?.get().0));
+        each.collect::<PyResult<_>>().map(Self)
     }
-    let each = speeds
-        .try_iter()?
-        .map(|speed| Ok(speed?.cast::<HandSpeed>()?.get().0));
-    each.collect()
 }
 
 /// One trajectory sampled every `dt` seconds: arrays are `(samples, dof)`.
@@ -128,11 +142,11 @@ pub(crate) struct JointTrajectory {
     /// last interval may be shorter than `dt`).
     duration: f64,
     /// `(samples, dof)`, radians (meters for prismatic joints).
-    positions: Py<PyAny>,
+    positions: Py<numpy::PyArray2<f32>>,
     /// `(samples, dof)`, per second.
-    velocities: Py<PyAny>,
+    velocities: Py<numpy::PyArray2<f32>>,
     /// `(samples, dof)`, per second squared.
-    accelerations: Py<PyAny>,
+    accelerations: Py<numpy::PyArray2<f32>>,
 }
 
 impl JointTrajectory {
@@ -147,9 +161,9 @@ impl JointTrajectory {
             velocities,
             accelerations,
         } = j;
-        let shaped = |v: Vec<f32>| -> PyResult<Py<PyAny>> {
+        let shaped = |v: Vec<f32>| -> PyResult<Py<numpy::PyArray2<f32>>> {
             let flat = PyArray1::from_vec(py, v);
-            Ok(field::read_only(flat.reshape([rows, dof])?.into_any())?.unbind())
+            Ok(field::read_only(flat.reshape([rows, dof])?)?.unbind())
         };
         Ok(Self {
             dof,
@@ -172,10 +186,13 @@ impl JointTrajectory {
         py: Python<'_>,
         dt: f32,
         duration: f32,
-        positions: &Bound<'_, PyAny>,
-        velocities: &Bound<'_, PyAny>,
-        accelerations: &Bound<'_, PyAny>,
+        positions: ArrayLike<'_, '_>,
+        velocities: ArrayLike<'_, '_>,
+        accelerations: ArrayLike<'_, '_>,
     ) -> PyResult<Self> {
+        let accelerations = &accelerations.0;
+        let velocities = &velocities.0;
+        let positions = &positions.0;
         let shape: Vec<usize> = py
             .import("numpy")?
             .call_method1("shape", (positions,))?
@@ -244,21 +261,21 @@ impl Trajectory {
     fn new(
         py: Python<'_>,
         robot: &Robot,
-        control_points: &Bound<'_, PyAny>,
+        control_points: Deferred<'_, '_, In<Vec<f32>>>,
         speed_scale: f32,
-        hand_speeds: Option<&Bound<'_, PyAny>>,
+        hand_speeds: Option<Deferred<'_, '_, HandSpeeds>>,
         start: Option<&StartMotion>,
-        holding: Option<&Bound<'_, PyAny>>,
+        holding: Option<Deferred<'_, '_, In<batchplan::Held>>>,
     ) -> PyResult<Self> {
-        let cp = field::floats(control_points)?;
+        let control_points = control_points.read()?;
+        let hand_speeds = hand_speeds.map(Deferred::read).transpose()?;
+        let holding = holding.map(Deferred::read).transpose()?;
+        let cp = control_points.0;
         let timing = batchplan::Timing {
             speed_scale,
-            hand_speeds: hand_speeds
-                .map(self::hand_speeds)
-                .transpose()?
-                .unwrap_or_default(),
+            hand_speeds: hand_speeds.map(|s| s.0).unwrap_or_default(),
             start: start.map(|motion| motion.0.clone()),
-            holding: holding.map(batchplan::Held::from_py).transpose()?,
+            holding: holding.map(|v| v.0),
         };
         py.detach(|| batchplan::Trajectory::time(&robot.0, &cp, &timing))
             .or_raise()
@@ -273,9 +290,9 @@ impl Trajectory {
 
     /// The path, `(points, dof)`: a uniform cubic B-spline over `s` from 0 to `points - 3` spans.
     #[getter]
-    fn control_points<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    fn control_points<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArrayDyn<f32>>> {
         let cp = &self.0.control_points;
-        field::array(py, cp, &[cp.len() / self.0.dof, self.0.dof])
+        field::ndarray(py, cp, &[cp.len() / self.0.dof, self.0.dof])
     }
 
     /// Seconds per span of the time map.
@@ -287,8 +304,8 @@ impl Trajectory {
     /// The time map's control points: a uniform cubic B-spline in `s`, from 0 at the start to the
     /// path's span count at the end (or from and to where a stop starts and ends).
     #[getter]
-    fn time_points<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.0.time_points.to_py(py)
+    fn time_points(&self, py: Python<'_>) -> PyResult<Out<Vec<f32>>> {
+        self.0.time_points.out(py)
     }
 
     /// Seconds from its start to where it comes to rest.
@@ -300,15 +317,15 @@ impl Trajectory {
     /// The configuration it starts at: its first control point, or where a stop begins along its
     /// path.
     #[getter]
-    fn start<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.0.start().to_py(py)
+    fn start(&self, py: Python<'_>) -> PyResult<Out<Vec<f32>>> {
+        self.0.start().out(py)
     }
 
     /// The configuration it comes to rest at: its last control point, or where a stop ends,
     /// short of its path's end. The start of the motion that follows.
     #[getter]
-    fn end<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.0.end().to_py(py)
+    fn end(&self, py: Python<'_>) -> PyResult<Out<Vec<f32>>> {
+        self.0.end().out(py)
     }
 
     /// The state at time `t` (clamped to the trajectory).
@@ -342,8 +359,8 @@ impl Trajectory {
 
     /// Each joint's largest torque along the trajectory as a share of its limit on that side:
     /// 1 at the limit, 0 for a joint without one. For a robot loaded with `RobotOptions.torque`.
-    fn torque_load<'py>(&self, py: Python<'py>, robot: &Robot) -> PyResult<Bound<'py, PyAny>> {
-        self.0.torque_load(&robot.0).or_raise()?.to_py(py)
+    fn torque_load(&self, py: Python<'_>, robot: &Robot) -> PyResult<Out<Vec<f32>>> {
+        self.0.torque_load(&robot.0).or_raise()?.out(py)
     }
 
     fn __repr__(&self) -> String {
@@ -355,8 +372,8 @@ impl Trajectory {
     }
 }
 
-/// A `Trajectory`, for the classes that hold one (a follower's statuses).
 impl Field for batchplan::Trajectory {
+    crate::field::hints!(class Trajectory);
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         Ok(Bound::new(py, Trajectory(self.clone()))?.into_any())
     }
@@ -367,6 +384,8 @@ impl Field for batchplan::Trajectory {
 
 /// A `JointTrajectory`, for the classes that hold one (a demonstration's joints).
 impl Field for batchplan::JointTrajectory {
+    crate::field::hints!(class JointTrajectory);
+
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         Ok(Bound::new(py, JointTrajectory::new(py, self.clone())?)?.into_any())
     }
@@ -381,9 +400,9 @@ impl Field for batchplan::JointTrajectory {
             dof: t.dof,
             dt: t.dt as f32,
             duration: t.duration as f32,
-            positions: field::floats(t.positions.bind(py))?,
-            velocities: field::floats(t.velocities.bind(py))?,
-            accelerations: field::floats(t.accelerations.bind(py))?,
+            positions: field::floats(t.positions.bind(py).as_any())?,
+            velocities: field::floats(t.velocities.bind(py).as_any())?,
+            accelerations: field::floats(t.accelerations.bind(py).as_any())?,
         })
     }
 }
@@ -403,48 +422,34 @@ impl Field for batchplan::JointTrajectory {
 pub(crate) fn time<'py>(
     py: Python<'py>,
     device: &Device,
-    paths: &Bound<'py, PyAny>,
+    paths: crate::field::Items<In<Vec<f32>>, true>,
     speed_scale: Option<&Bound<'py, PyAny>>,
-    hand_speeds: Option<&Bound<'py, PyAny>>,
-    start: Option<&Bound<'py, PyAny>>,
-    holding: Option<&Bound<'py, PyAny>>,
+    hand_speeds: Option<Deferred<'_, 'py, crate::field::Items<HandSpeeds, true>>>,
+    start: Option<Deferred<'_, 'py, In<Vec<Option<batchplan::StartMotion>>>>>,
+    holding: Option<Deferred<'_, 'py, In<Vec<Option<batchplan::Held>>>>>,
 ) -> PyResult<Bound<'py, PyTuple>> {
     use pyo3::IntoPyObjectExt;
-    let paths = paths.try_iter()?.map(|path| field::floats(&path?));
-    let paths: Vec<Vec<f32>> = paths.collect::<PyResult<_>>()?;
-    let slices: Vec<&[f32]> = paths.iter().map(Vec::as_slice).collect();
+    let slices: Vec<_> = paths.0.iter().map(|path| path.0.as_slice()).collect();
     // One scale for every path, or a list of one per path.
     let (scale, scales) = match speed_scale {
         None => (1.0, None),
         Some(given) if given.try_iter().is_ok() => (1.0, Some(field::floats(given)?)),
         Some(given) => (given.extract::<f32>()?, None),
     };
-    let speeds = match hand_speeds {
-        Some(lists) => lists
-            .try_iter()?
-            .map(|list| self::hand_speeds(&list?))
-            .collect::<PyResult<Vec<_>>>()?,
-        None => vec![],
-    };
-    let starts = match start {
-        Some(starts) => field::items(starts)?
-            .iter()
-            .map(Option::<batchplan::StartMotion>::from_py)
-            .collect::<PyResult<Vec<_>>>()?,
-        None => vec![],
-    };
-    let holds = match holding {
-        Some(holds) => field::items(holds)?
-            .iter()
-            .map(Option::<batchplan::Held>::from_py)
-            .collect::<PyResult<Vec<_>>>()?,
-        None => vec![],
-    };
+    let speeds = hand_speeds.map(Deferred::read).transpose()?.map(|s| s.0);
+    let starts = start
+        .map(Deferred::read)
+        .transpose()?
+        .map(|values| values.0);
+    let holds = holding
+        .map(Deferred::read)
+        .transpose()?
+        .map(|values| values.0);
     let lists = [
         ("speed scales", scales.as_ref().map(Vec::len)),
-        ("lists of hand speeds", hand_speeds.map(|_| speeds.len())),
-        ("starts", start.map(|_| starts.len())),
-        ("holds", holding.map(|_| holds.len())),
+        ("lists of hand speeds", speeds.as_ref().map(Vec::len)),
+        ("starts", starts.as_ref().map(Vec::len)),
+        ("holds", holds.as_ref().map(Vec::len)),
     ];
     for (what, len) in lists {
         if let Some(len) = len
@@ -461,11 +466,14 @@ pub(crate) fn time<'py>(
     } else {
         slices.len()
     };
+    let speeds = speeds.unwrap_or_default();
+    let starts = starts.unwrap_or_default();
+    let holds = holds.unwrap_or_default();
     let scales = scales.unwrap_or_default();
     let each: Vec<batchplan::Timing> = (0..count)
         .map(|i| batchplan::Timing {
             speed_scale: scales.get(i).copied().unwrap_or(scale),
-            hand_speeds: speeds.get(i).cloned().unwrap_or_default(),
+            hand_speeds: speeds.get(i).map(|s| s.0.clone()).unwrap_or_default(),
             start: starts.get(i).cloned().flatten(),
             holding: holds.get(i).cloned().flatten(),
         })

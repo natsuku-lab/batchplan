@@ -2,13 +2,12 @@
 //! that holds it in.
 
 use batchplan::glam::{Quat, Vec3};
-use pyo3::IntoPyObjectExt;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::device::Device;
 use crate::error::OrRaise;
-use crate::field::{self, Field, tuple_field, value_class};
+use crate::field::{self, Deferred, Field, In, Out, Tuple, tuple_field, value_class};
 use crate::world::{Obstacle, Pose};
 
 value_class! {
@@ -77,7 +76,8 @@ value_class! {
     }
 }
 
-/// A rest `rests_on` found. `Release.from_(rest)` sets the object down there, at the rest's cost.
+/// A rest `rests_on` found. `Release.from_(rest)` sets the object down there, at the rest's
+/// cost.
 #[pyclass(module = "batchplan", frozen)]
 pub(crate) struct Rest(pub(crate) batchplan::Rest);
 
@@ -92,8 +92,8 @@ impl Rest {
     /// What it touches, `(n, 3)`: the corners of the convex hull, seen from above, of the
     /// support's points that touch it, anticlockwise from above, each at its height.
     #[getter]
-    fn support<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.0.support.to_py(py)
+    fn support(&self, py: Python<'_>) -> PyResult<Out<Vec<Vec3>>> {
+        self.0.support.out(py)
     }
 
     /// How far its weight can be tipped, any way, before its contacts no longer hold it
@@ -119,6 +119,7 @@ impl Rest {
 }
 
 impl Field for batchplan::Rest {
+    crate::field::hints!(class Rest);
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         Ok(Bound::new(py, Rest(self.clone()))?.into_any())
     }
@@ -170,6 +171,7 @@ impl Fall {
 }
 
 impl Field for batchplan::Fall {
+    crate::field::hints!(class Fall);
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         Ok(Bound::new(py, Fall(self.clone()))?.into_any())
     }
@@ -193,8 +195,8 @@ pub(crate) struct Blocking(batchplan::Blocking);
 impl Blocking {
     /// The point, the first the check meets.
     #[getter]
-    fn point<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.0.point.to_py(py)
+    fn point(&self, py: Python<'_>) -> PyResult<Out<Vec3>> {
+        self.0.point.out(py)
     }
 
     /// Whether it is the support's own, an underside of it that faces down, and not a reading
@@ -213,6 +215,7 @@ impl Blocking {
 }
 
 impl Field for batchplan::Blocking {
+    crate::field::hints!(class Blocking);
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         Ok(Bound::new(py, Blocking(*self))?.into_any())
     }
@@ -227,91 +230,96 @@ pub(crate) enum RestFailure {
     /// Nothing of the support lies under the object anywhere it was set down.
     Unsupported(),
     /// Set down at `pose`, it touches the support (`support`, as `Rest.support`) and that does
-    /// not hold it. `push` is the unit mean of the directions the support pushes it along there,
-    /// zero where it touches nothing; `blocked` what would be in its way there even if it were
-    /// held (`Blocking`), or `None`.
+    /// not hold it. `push` is the unit mean of the directions the support pushes it along
+    /// there, zero where it touches nothing; `blocked` what would be in its way there even if
+    /// it were held (`Blocking`), or `None`.
     Unheld {
-        pose: Py<PyAny>,
-        support: Py<PyAny>,
-        push: Py<PyAny>,
-        blocked: Py<PyAny>,
+        pose: Out<batchplan::Pose>,
+        support: Out<Vec<Vec3>>,
+        push: Out<Vec3>,
+        blocked: Out<Option<batchplan::Blocking>>,
     },
-    /// It is held at `pose`, but its weight can be tipped only by `tipping` (radians), less than
-    /// 5°; `blocked` what would be in its way there even if it held.
+    /// It is held at `pose`, but its weight can be tipped only by `tipping` (radians), less
+    /// than 5°; `blocked` what would be in its way there even if it held.
     Tips {
-        pose: Py<PyAny>,
-        support: Py<PyAny>,
+        pose: Out<batchplan::Pose>,
+        support: Out<Vec<Vec3>>,
         tipping: f64,
-        blocked: Py<PyAny>,
+        blocked: Out<Option<batchplan::Blocking>>,
     },
     /// It rests (`rest`, a `Rest`), but for a point in its way (`by`, a `Blocking`).
-    Blocked { rest: Py<PyAny>, by: Py<PyAny> },
+    Blocked {
+        rest: Out<batchplan::Rest>,
+        by: Out<batchplan::Blocking>,
+    },
 }
 
 impl RestFailure {
-    fn new(py: Python<'_>, f: &batchplan::RestFailure) -> PyResult<Self> {
-        Ok(match f {
-            batchplan::RestFailure::Unsupported => Self::Unsupported(),
-            batchplan::RestFailure::Unheld {
+    pub(crate) fn new(py: Python<'_>, value: &batchplan::RestFailure) -> PyResult<Self> {
+        use batchplan::RestFailure as Native;
+        Ok(match value {
+            Native::Unsupported => Self::Unsupported(),
+            Native::Unheld {
                 pose,
                 support,
                 push,
                 blocked,
             } => Self::Unheld {
-                pose: pose.to_py(py)?.unbind(),
-                support: support.to_py(py)?.unbind(),
-                push: push.to_py(py)?.unbind(),
-                blocked: blocked.to_py(py)?.unbind(),
+                pose: <Out<batchplan::Pose> as crate::field::Mirror>::from_native(py, pose)?,
+                support: <Out<Vec<Vec3>> as crate::field::Mirror>::from_native(py, support)?,
+                push: <Out<Vec3> as crate::field::Mirror>::from_native(py, push)?,
+                blocked: <Out<Option<batchplan::Blocking>> as crate::field::Mirror>::from_native(
+                    py, blocked,
+                )?,
             },
-            batchplan::RestFailure::Tips {
+            Native::Tips {
                 pose,
                 support,
                 tipping,
                 blocked,
             } => Self::Tips {
-                pose: pose.to_py(py)?.unbind(),
-                support: support.to_py(py)?.unbind(),
-                tipping: field::shortest(*tipping),
-                blocked: blocked.to_py(py)?.unbind(),
+                pose: <Out<batchplan::Pose> as crate::field::Mirror>::from_native(py, pose)?,
+                support: <Out<Vec<Vec3>> as crate::field::Mirror>::from_native(py, support)?,
+                tipping: <f64 as crate::field::Mirror>::from_native(py, tipping)?,
+                blocked: <Out<Option<batchplan::Blocking>> as crate::field::Mirror>::from_native(
+                    py, blocked,
+                )?,
             },
-            batchplan::RestFailure::Blocked { rest, by } => Self::Blocked {
-                rest: rest.to_py(py)?.unbind(),
-                by: by.to_py(py)?.unbind(),
+            Native::Blocked { rest, by } => Self::Blocked {
+                rest: <Out<batchplan::Rest> as crate::field::Mirror>::from_native(py, rest)?,
+                by: <Out<batchplan::Blocking> as crate::field::Mirror>::from_native(py, by)?,
             },
         })
     }
-}
-
-impl RestFailure {
-    /// The failure as batchplan has it.
     fn native(&self, py: Python<'_>) -> PyResult<batchplan::RestFailure> {
+        use batchplan::RestFailure as Native;
         Ok(match self {
-            Self::Unsupported() => batchplan::RestFailure::Unsupported,
+            Self::Unsupported() => Native::Unsupported,
             Self::Unheld {
                 pose,
                 support,
                 push,
                 blocked,
-            } => batchplan::RestFailure::Unheld {
-                pose: Field::from_py(pose.bind(py))?,
-                support: Field::from_py(support.bind(py))?,
-                push: Field::from_py(push.bind(py))?,
-                blocked: Field::from_py(blocked.bind(py))?,
+            } => Native::Unheld {
+                pose: crate::field::Mirror::native(pose, py)?,
+                support: crate::field::Mirror::native(support, py)?,
+                push: crate::field::Mirror::native(push, py)?,
+                blocked: crate::field::Mirror::native(blocked, py)?,
             },
             Self::Tips {
                 pose,
                 support,
                 tipping,
                 blocked,
-            } => batchplan::RestFailure::Tips {
-                pose: Field::from_py(pose.bind(py))?,
-                support: Field::from_py(support.bind(py))?,
-                tipping: field::narrow(*tipping),
-                blocked: Field::from_py(blocked.bind(py))?,
+            } => Native::Tips {
+                pose: crate::field::Mirror::native(pose, py)?,
+                support: crate::field::Mirror::native(support, py)?,
+                tipping: crate::field::Mirror::native(tipping, py)?,
+                blocked: crate::field::Mirror::native(blocked, py)?,
             },
-            Self::Blocked { rest, by } => batchplan::RestFailure::Blocked {
-                rest: Field::from_py(rest.bind(py))?,
-                by: Field::from_py(by.bind(py))?,
+            Self::Blocked { rest, by } => Native::Blocked {
+                rest: crate::field::Mirror::native(rest, py)?,
+                by: crate::field::Mirror::native(by, py)?,
             },
         })
     }
@@ -323,7 +331,6 @@ impl RestFailure {
     fn __str__(&self, py: Python<'_>) -> PyResult<String> {
         Ok(self.native(py)?.to_string())
     }
-
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         Ok(match self {
             Self::Unsupported() => "RestFailure.Unsupported()".to_owned(),
@@ -359,20 +366,20 @@ impl RestFailure {
 /// `RestOptions()` if not given.
 #[pyfunction]
 #[pyo3(signature = (device, problems, surfaces, options = None))]
-pub(crate) fn rests_on<'py>(
-    py: Python<'py>,
+pub(crate) fn rests_on(
+    py: Python<'_>,
     device: &Device,
-    problems: &Bound<'_, PyAny>,
-    surfaces: &Bound<'_, PyAny>,
+    problems: Deferred<'_, '_, In<Vec<batchplan::RestProblem>>>,
+    surfaces: Deferred<'_, '_, In<Vec<batchplan::Surface>>>,
     options: Option<&RestOptions>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let problems = Vec::<batchplan::RestProblem>::from_py(problems)?;
-    let surfaces = Vec::<batchplan::Surface>::from_py(surfaces)?;
+) -> PyResult<Out<Vec<Vec<batchplan::Rest>>>> {
+    let problems = problems.read()?;
+    let surfaces = surfaces.read()?;
     let options = options.map(|o| o.0).unwrap_or_default();
     let rests = py
-        .detach(|| batchplan::rests_on(&device.device, &problems, &surfaces, &options))
+        .detach(|| batchplan::rests_on(&device.device, &problems.0, &surfaces.0, &options))
         .or_raise()?;
-    rests.to_py(py)
+    rests.out(py)
 }
 
 /// For each of `problems`, in their order, a tuple of `Fall`: poses to let go of its object at
@@ -381,20 +388,20 @@ pub(crate) fn rests_on<'py>(
 /// leave. Problems and options are read as `rests_on` reads them. `RestOptions()` if not given.
 #[pyfunction]
 #[pyo3(signature = (device, problems, surfaces, options = None))]
-pub(crate) fn falls_into<'py>(
-    py: Python<'py>,
+pub(crate) fn falls_into(
+    py: Python<'_>,
     device: &Device,
-    problems: &Bound<'_, PyAny>,
-    surfaces: &Bound<'_, PyAny>,
+    problems: Deferred<'_, '_, In<Vec<batchplan::RestProblem>>>,
+    surfaces: Deferred<'_, '_, In<Vec<batchplan::Surface>>>,
     options: Option<&RestOptions>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let problems = Vec::<batchplan::RestProblem>::from_py(problems)?;
-    let surfaces = Vec::<batchplan::Surface>::from_py(surfaces)?;
+) -> PyResult<Out<Vec<Vec<batchplan::Fall>>>> {
+    let problems = problems.read()?;
+    let surfaces = surfaces.read()?;
     let options = options.map(|o| o.0).unwrap_or_default();
     let falls = py
-        .detach(|| batchplan::falls_into(&device.device, &problems, &surfaces, &options))
+        .detach(|| batchplan::falls_into(&device.device, &problems.0, &surfaces.0, &options))
         .or_raise()?;
-    falls.to_py(py)
+    falls.out(py)
 }
 
 /// Why each of `problems` has no rest, given `rests`, what `rests_on` found for them with
@@ -406,24 +413,24 @@ pub(crate) fn falls_into<'py>(
 pub(crate) fn rest_failures<'py>(
     py: Python<'py>,
     device: &Device,
-    problems: &Bound<'_, PyAny>,
-    surfaces: &Bound<'_, PyAny>,
-    rests: &Bound<'_, PyAny>,
+    problems: Deferred<'_, 'py, In<Vec<batchplan::RestProblem>>>,
+    surfaces: Deferred<'_, 'py, In<Vec<batchplan::Surface>>>,
+    rests: Deferred<'_, 'py, In<Vec<Vec<batchplan::Rest>>>>,
     options: Option<&RestOptions>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let problems = Vec::<batchplan::RestProblem>::from_py(problems)?;
-    let surfaces = Vec::<batchplan::Surface>::from_py(surfaces)?;
-    let rests = Vec::<Vec<batchplan::Rest>>::from_py(rests)?;
+) -> PyResult<Tuple<Option<RestFailure>>> {
+    let problems = problems.read()?;
+    let surfaces = surfaces.read()?;
+    let rests = rests.read()?;
     let options = options.map(|o| o.0).unwrap_or_default();
     let failures = py
-        .detach(|| batchplan::rest_failures(&device.device, &problems, &surfaces, &rests, &options))
+        .detach(|| {
+            batchplan::rest_failures(&device.device, &problems.0, &surfaces.0, &rests.0, &options)
+        })
         .or_raise()?;
-    let failures = failures.iter().map(|f| match f {
-        Some(f) => RestFailure::new(py, f)?.into_bound_py_any(py),
-        None => Ok(py.None().into_bound(py)),
-    });
-    let failures: Vec<Bound<'py, PyAny>> = failures.collect::<PyResult<_>>()?;
-    Ok(pyo3::types::PyTuple::new(py, failures)?.into_any())
+    let failures = failures
+        .iter()
+        .map(|f| f.as_ref().map(|f| RestFailure::new(py, f)).transpose());
+    Tuple::new(py, failures.collect::<PyResult<Vec<_>>>()?)
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

@@ -4,12 +4,13 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use batchplan::glam::Vec3;
+use numpy::PyArrayDyn;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyTuple};
+use pyo3::sync::PyOnceLock;
+use pyo3::types::PyDict;
 
-use crate::cached::Cached;
 use crate::error::{InputError, OrRaise};
-use crate::field::{self, Field, tuple_field, value_class};
+use crate::field::{self, ArrayLike, Deferred, Field, In, Out, Tuple, tuple_field, value_class};
 use crate::timing::JointState;
 use crate::world::Pose;
 
@@ -124,10 +125,9 @@ value_class! {
         /// prefix its names take, as `(prefix, model)` pairs: two arms fitted once share one
         /// model. Links of different parts are always checked against each other.
         #[staticmethod]
-        fn assemble(parts: &Bound<'_, PyAny>) -> PyResult<Self> {
-            let parts = Vec::<(String, batchplan::CollisionModel)>::from_py(parts)?;
+        fn assemble(parts: In<Vec<(String, batchplan::CollisionModel)>>) -> PyResult<Self> {
             let named: Vec<(&str, &batchplan::CollisionModel)> =
-                parts.iter().map(|(p, m)| (p.as_str(), m)).collect();
+                parts.0.iter().map(|(p, m)| (p.as_str(), m)).collect();
             Ok(Self(batchplan::CollisionModel::assemble(&named)))
         }
 
@@ -155,9 +155,9 @@ value_class! {
 
         /// Every pair of links never checked against each other, once each, as `(a, b)` with
         /// the names in order, the pairs sorted.
-        fn ignored_pairs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        fn ignored_pairs<'py>(&self, py: Python<'py>) -> PyResult<Tuple<(String, String)>> {
             let pairs = self.0.ignored_pairs();
-            PyTuple::new(py, pairs.iter().map(|[a, b]| (a, b)))
+            Tuple::new(py, pairs.into_iter().map(|[a, b]| (a, b)))
         }
 
         fn __eq__(&self, other: &Self) -> bool {
@@ -241,8 +241,8 @@ pub(crate) struct HandSphere(batchplan::HandSphere);
 impl HandSphere {
     /// Its center in the hand's IK frame, `(x, y, z)` in meters.
     #[getter]
-    fn center<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.0.center.to_py(py)
+    fn center(&self, py: Python<'_>) -> PyResult<Out<Vec3>> {
+        self.0.center.out(py)
     }
 
     /// Its radius (meters).
@@ -397,15 +397,15 @@ value_class! {
         fn new(
             loaded_gap: f32,
             closed_gap: f32,
-            closed: &Bound<'_, PyAny>,
+            closed: Deferred<'_, '_, In<HashMap<String, f32>>>,
             capacity: Option<f32>,
             friction: f32,
         ) -> PyResult<Self> {
-            let closed = HashMap::<String, f32>::from_py(closed)?;
+            let closed = closed.read()?;
             Ok(Self(batchplan::GripperCalibration {
                 capacity,
                 friction,
-                ..batchplan::GripperCalibration::new(loaded_gap, closed_gap, closed)
+                ..batchplan::GripperCalibration::new(loaded_gap, closed_gap, closed.0)
             }))
         }
 
@@ -450,9 +450,9 @@ impl Gripper {
     /// place may let go at the same (`Place.open`), each as the finger joints' values
     /// (`locked_at`).
     #[getter]
-    fn openings<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+    fn openings<'py>(&self, py: Python<'py>) -> PyResult<Tuple<f64>> {
         let openings = self.0.openings().into_iter().map(field::shortest);
-        PyTuple::new(py, openings)
+        Tuple::new(py, openings)
     }
 
     /// The friction between a pad and what it presses on.
@@ -479,27 +479,23 @@ impl Gripper {
     /// The hand's collision spheres in its IK frame, as `Robot.hand_spheres` gave them when the
     /// gripper was built.
     #[getter]
-    fn spheres<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    fn spheres<'py>(&self, py: Python<'py>) -> PyResult<Tuple<HandSphere>> {
         let spheres = self.0.spheres().iter().copied();
-        let spheres: Vec<Bound<'py, HandSphere>> = spheres
-            .map(|sphere| Bound::new(py, HandSphere(sphere)))
-            .collect::<PyResult<_>>()?;
-        Ok(PyTuple::new(py, spheres)?.into_any())
+        Tuple::new(py, spheres.map(HandSphere))
     }
 
     /// The finger joints' values at which the pads stand `opening` apart (meters), as
     /// `Hold.locked`, `Place.open` and `Robot.relock` take them: each joint the calibration
     /// closes, between its closed value at the closed gap and its loaded value at the loaded gap,
     /// in proportion. An opening outside the two gaps is taken at the nearer.
-    fn locked_at<'py>(&self, py: Python<'py>, opening: f32) -> PyResult<Bound<'py, PyAny>> {
-        self.0.locked_at(opening).to_py(py)
+    fn locked_at(&self, py: Python<'_>, opening: f32) -> PyResult<Out<HashMap<String, f32>>> {
+        self.0.locked_at(opening).out(py)
     }
 
     /// How far apart the pads stand (meters) with the finger joints at `locked`, as `locked_at`
     /// relates them. A joint `locked` does not name stands as loaded.
-    fn opening_of(&self, locked: &Bound<'_, PyAny>) -> PyResult<f64> {
-        let locked = HashMap::<String, f32>::from_py(locked)?;
-        Ok(field::shortest(self.0.opening_of(&locked)))
+    fn opening_of(&self, locked: In<HashMap<String, f32>>) -> PyResult<f64> {
+        Ok(field::shortest(self.0.opening_of(&locked.0)))
     }
 
     fn __repr__(&self) -> String {
@@ -537,72 +533,82 @@ impl HandReach {
     fn excludes_at(
         &self,
         target: &Pose,
-        tool: &Bound<'_, PyAny>,
+        tool: Deferred<'_, '_, In<Vec3>>,
         options: Option<&crate::ik::IkOptions>,
     ) -> PyResult<bool> {
+        let tool = tool.read()?;
         let defaults = batchplan::IkOptions::default();
         let options = options.map_or(&defaults, |o| &o.0);
-        Ok(self.0.excludes_at(target.0, Vec3::from_py(tool)?, options))
+        Ok(self.0.excludes_at(target.0, tool.0, options))
     }
 }
 
-/// How well a robot's collision spheres fit its geometry, from `Robot.qualify`: a robot that loads
-/// may still have spheres unfit to plan with, such as fingers inside spheres too large to grasp
-/// small objects.
+/// How well a robot's collision spheres fit its geometry, from `Robot.qualify`: a robot that
+/// loads may still have spheres unfit to plan with, such as fingers inside spheres too large to
+/// grasp small objects.
 #[pyclass(module = "batchplan", frozen)]
-pub(crate) struct Qualification(batchplan::Qualification, Cached);
+pub(crate) struct Qualification(
+    batchplan::Qualification,
+    PyOnceLock<Tuple<LinkQualification>>,
+);
 
 #[pymethods]
 impl Qualification {
     /// Every link with both geometry and spheres, in the robot's order.
     #[getter]
-    fn links<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.1.get(py, || {
-            let links = self.0.links.iter().cloned().map(LinkQualification);
-            Ok(PyTuple::new(py, links)?.into_any())
-        })
+    fn links(&self, py: Python<'_>) -> PyResult<Tuple<LinkQualification>> {
+        {
+            let links = self.1.get_or_try_init(py, || {
+                Tuple::new(py, self.0.links.iter().cloned().map(LinkQualification))
+            })?;
+            Ok(links.clone_ref(py))
+        }
     }
 
     /// Per hand: how far its spheres reach past its IK frame along the frame's z axis (meters),
     /// as `Robot.tip` gives it.
     #[getter]
-    fn tips<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        PyTuple::new(py, self.0.tips.iter().copied().map(field::shortest))
+    fn tips(&self, py: Python<'_>) -> PyResult<Tuple<f64>> {
+        Tuple::new(py, self.0.tips.iter().copied().map(field::shortest))
     }
 
     /// Per hand: which way its fingers point in its IK frame, a unit `(x, y, z)`, measured from
     /// the robot at its default configuration: from where the hand is fixed to the arm (its
     /// palm's origin) to the middle of its fingers' spheres. A hand whose frame keeps the
     /// convention `RobotOptions.ee_links` states, z out of the hand, has z as its largest part,
-    /// positive (a hand with one moving jaw leans toward that jaw); one whose largest part is along
-    /// another axis approaches its grasps, and measures its tip, along another axis than its
-    /// fingers: give it a frame turned to fit (`RobotOptions.frames`). `None` for a hand
+    /// positive (a hand with one moving jaw leans toward that jaw); one whose largest part is
+    /// along another axis approaches its grasps, and measures its tip, along another axis than
+    /// its fingers: give it a frame turned to fit (`RobotOptions.frames`). `None` for a hand
     /// without finger spheres.
     #[getter]
-    fn finger_directions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let directions = self.0.finger_directions.iter().map(|d| d.to_py(py));
-        PyTuple::new(py, directions.collect::<PyResult<Vec<_>>>()?)
+    fn finger_directions(&self, py: Python<'_>) -> PyResult<Tuple<Out<Option<Vec3>>>> {
+        {
+            let directions = self.0.finger_directions.iter().map(|d| d.out(py));
+            Tuple::new(py, directions.collect::<PyResult<Vec<_>>>()?)
+        }
     }
 
     /// Links with geometry and no mass, and links whose mass the description defines by a rule
     /// its loader does not follow: what to look at before `RobotOptions.torque`.
     #[getter]
-    fn massless<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        PyTuple::new(py, &self.0.massless)
+    fn massless(&self, py: Python<'_>) -> PyResult<Out<Vec<String>>> {
+        self.0.massless.out(py)
     }
 
     /// Every pair of links the collision model never checks against each other, as
-    /// `CollisionModel.ignored_pairs` orders them, each an `IgnoredPair` that says why: a contact
-    /// between them goes unseen.
+    /// `CollisionModel.ignored_pairs` orders them, each an `IgnoredPair` that says why: a
+    /// contact between them goes unseen.
     #[getter]
-    fn ignored<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let pairs = self.0.ignored.iter().cloned().map(IgnoredPair);
-        PyTuple::new(py, pairs)
+    fn ignored(&self, py: Python<'_>) -> PyResult<Tuple<IgnoredPair>> {
+        {
+            let pairs = self.0.ignored.iter().cloned().map(IgnoredPair);
+            Tuple::new(py, pairs)
+        }
     }
 
-    /// The budget the spheres were fitted within as the robot loaded, a `SphereBudget` that says
-    /// whether it was given or derived from the robot (`SphereOptions.budget`); what it left each
-    /// link is its `tolerance`. `None` where the options gave the collision model.
+    /// The budget the spheres were fitted within as the robot loaded, a `SphereBudget` that
+    /// says whether it was given or derived from the robot (`SphereOptions.budget`); what it
+    /// left each link is its `tolerance`. `None` where the options gave the collision model.
     #[getter]
     fn budget(&self) -> Option<SphereBudget> {
         self.0.budget.map(SphereBudget)
@@ -634,8 +640,8 @@ impl SphereBudget {
         self.0.spheres
     }
 
-    /// Whether it was derived from the robot, where `SphereOptions.budget` is `None`, rather than
-    /// given.
+    /// Whether it was derived from the robot, where `SphereOptions.budget` is `None`, rather
+    /// than given.
     #[getter]
     fn derived(&self) -> bool {
         self.0.derived
@@ -659,22 +665,28 @@ impl IgnoredPair {
     /// The two links' names, sorted.
     #[getter]
     fn links(&self) -> (String, String) {
-        let [a, b] = self.0.links.clone();
-        (a, b)
+        {
+            let [a, b] = self.0.links.clone();
+            (a, b)
+        }
     }
 
     /// Why the pair is never checked, an `IgnoreReason`.
     #[getter]
-    fn reason(&self) -> IgnoreReason {
-        IgnoreReason::new(&self.0.reason)
+    fn reason(&self, py: Python<'_>) -> PyResult<IgnoreReason> {
+        IgnoreReason::new(py, &self.0.reason)
     }
 
     /// What its meshes can do within the joint limits, a `PairMeshes`, where
-    /// `qualify(pair_meshes=True)` asked, the pair is neither adjacent nor attached, and both links
-    /// have geometry; else `None`.
+    /// `qualify(pair_meshes=True)` asked, the pair is neither adjacent nor attached, and both
+    /// links have geometry; else `None`.
     #[getter]
-    fn meshes(&self) -> Option<PairMeshes> {
-        self.0.meshes.as_ref().map(PairMeshes::new)
+    fn meshes(&self, py: Python<'_>) -> PyResult<Option<PairMeshes>> {
+        self.0
+            .meshes
+            .as_ref()
+            .map(|m| PairMeshes::new(py, m))
+            .transpose()
     }
 
     fn __repr__(&self) -> String {
@@ -711,20 +723,22 @@ pub(crate) enum IgnoreReason {
 }
 
 impl IgnoreReason {
-    fn new(reason: &batchplan::IgnoreReason) -> Self {
-        use batchplan::IgnoreReason as R;
-        match reason {
-            R::Adjacent => Self::Adjacent(),
-            R::Srdf => Self::Srdf(),
-            R::Excluded => Self::Excluded(),
-            R::Model => Self::Model(),
-            R::Attached => Self::Attached(),
-            R::OverlapAtDefault => Self::OverlapAtDefault(),
-            R::NeverColliding { samples } => Self::NeverColliding { samples: *samples },
+    pub(crate) fn new(py: Python<'_>, value: &batchplan::IgnoreReason) -> PyResult<Self> {
+        use batchplan::IgnoreReason as Native;
+        Ok(match value {
+            Native::Adjacent => Self::Adjacent(),
+            Native::Srdf => Self::Srdf(),
+            Native::Excluded => Self::Excluded(),
+            Native::Model => Self::Model(),
+            Native::Attached => Self::Attached(),
+            Native::OverlapAtDefault => Self::OverlapAtDefault(),
+            Native::NeverColliding { samples } => Self::NeverColliding {
+                samples: <usize as crate::field::Mirror>::from_native(py, samples)?,
+            },
             other => Self::Other {
                 description: format!("{other:?}"),
             },
-        }
+        })
     }
 }
 
@@ -734,26 +748,26 @@ pub(crate) enum PairMeshes {
     /// They cannot meet at any joint values within the limits, nor one lie inside the other, by
     /// branch and bound on their distance.
     Apart(),
-    /// They meet, `depth` deep at the deepest found (meters): evidence, not a bound. Depth is how
-    /// far any of one link's surface points, at most 3 mm apart and at most 6,000 a link, lies
-    /// inside the other. The robot's checks can miss their contacts up to this deep.
+    /// They meet, `depth` deep at the deepest found (meters): evidence, not a bound. Depth is
+    /// how far any of one link's surface points, at most 3 mm apart and at most 6,000 a link,
+    /// lies inside the other. The robot's checks can miss their contacts up to this deep.
     Meet { depth: f64 },
     /// Neither proven apart nor found meeting; `distance` is the least found (meters).
     Undecided { distance: f64 },
 }
 
 impl PairMeshes {
-    fn new(meshes: &batchplan::PairMeshes) -> Self {
-        use batchplan::PairMeshes as M;
-        match meshes {
-            M::Apart => Self::Apart(),
-            M::Meet { depth } => Self::Meet {
-                depth: field::shortest(*depth),
+    pub(crate) fn new(py: Python<'_>, value: &batchplan::PairMeshes) -> PyResult<Self> {
+        use batchplan::PairMeshes as Native;
+        Ok(match value {
+            Native::Apart => Self::Apart(),
+            Native::Meet { depth } => Self::Meet {
+                depth: <f64 as crate::field::Mirror>::from_native(py, depth)?,
             },
-            M::Undecided { distance } => Self::Undecided {
-                distance: field::shortest(*distance),
+            Native::Undecided { distance } => Self::Undecided {
+                distance: <f64 as crate::field::Mirror>::from_native(py, distance)?,
             },
-        }
+        })
     }
 }
 
@@ -790,22 +804,22 @@ impl LinkQualification {
         field::shortest(self.0.overhang)
     }
 
-    /// The share of its surface outside every sphere, from 0 to 1, on fresh samples: up to about
-    /// 0.02 for fitted spheres, more where a hand-tuned model leaves gaps.
+    /// The share of its surface outside every sphere, from 0 to 1, on fresh samples: up to
+    /// about 0.02 for fitted spheres, more where a hand-tuned model leaves gaps.
     #[getter]
     fn uncovered(&self) -> f64 {
         field::shortest(self.0.uncovered)
     }
 
-    /// How far the farthest of that surface lies outside the spheres (meters), 0 where none does:
-    /// how deep an obstacle can reach into the link unseen.
+    /// How far the farthest of that surface lies outside the spheres (meters), 0 where none
+    /// does: how deep an obstacle can reach into the link unseen.
     #[getter]
     fn gap(&self) -> f64 {
         field::shortest(self.0.gap)
     }
 
-    /// How thick its geometry is where thickest (meters): the largest sphere inside it, across. A
-    /// link thinner than its overhang is mostly sphere.
+    /// How thick its geometry is where thickest (meters): the largest sphere inside it, across.
+    /// A link thinner than its overhang is mostly sphere.
     #[getter]
     fn thickness(&self) -> f64 {
         field::shortest(self.0.thickness)
@@ -855,12 +869,12 @@ impl Robot {
     #[pyo3(signature = (parts, options = None))]
     fn assemble(
         py: Python<'_>,
-        parts: &Bound<'_, PyAny>,
+        parts: Deferred<'_, '_, In<Vec<batchplan::Part>>>,
         options: Option<&RobotOptions>,
     ) -> PyResult<Self> {
-        let parts = Vec::<batchplan::Part>::from_py(parts)?;
+        let parts = parts.read()?;
         let options = options.map_or_else(batchplan::RobotOptions::default, |o| o.0.clone());
-        py.detach(|| batchplan::Robot::assemble(&parts, &options))
+        py.detach(|| batchplan::Robot::assemble(&parts.0, &options))
             .or_raise()
             .map(Self)
     }
@@ -868,8 +882,8 @@ impl Robot {
     /// The descriptions the robot was loaded from: one for `Robot.load`, its parts for
     /// `Robot.assemble`.
     #[getter]
-    fn parts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.0.parts().to_vec().to_py(py)
+    fn parts(&self, py: Python<'_>) -> PyResult<Out<Vec<batchplan::Part>>> {
+        self.0.parts().to_vec().out(py)
     }
 
     /// A robot from a URDF's text, as ROS publishes it on `/robot_description`.
@@ -896,59 +910,59 @@ impl Robot {
 
     /// The actuated joints' names, in the order configurations hold them.
     #[getter]
-    fn joint_names<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.0.joint_names().to_vec().to_py(py)
+    fn joint_names(&self, py: Python<'_>) -> PyResult<Out<Vec<String>>> {
+        self.0.joint_names().to_vec().out(py)
     }
 
     /// Every link of the robot, by name, in tree order.
     #[getter]
-    fn link_names<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    fn link_names(&self, py: Python<'_>) -> PyResult<Out<Vec<String>>> {
         let names: Vec<String> = self.0.link_names().into_iter().map(String::from).collect();
-        names.to_py(py)
+        names.out(py)
     }
 
     /// Each joint's lower position limit (radians, or meters for prismatic joints).
     #[getter]
-    fn lower<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.0.lower().to_vec().to_py(py)
+    fn lower(&self, py: Python<'_>) -> PyResult<Out<Vec<f32>>> {
+        self.0.lower().to_vec().out(py)
     }
 
     /// Each joint's upper position limit.
     #[getter]
-    fn upper<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.0.upper().to_vec().to_py(py)
+    fn upper(&self, py: Python<'_>) -> PyResult<Out<Vec<f32>>> {
+        self.0.upper().to_vec().out(py)
     }
 
     /// Which joints are continuous: they turn without limit and their values wrap every 2π. For
     /// them, `lower` and `upper` give the turn (−π to π) that seeds and samples come from, not
     /// limits.
     #[getter]
-    fn continuous<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        field::array(py, self.0.continuous(), &[self.0.dof()])
+    fn continuous<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArrayDyn<bool>>> {
+        field::ndarray(py, self.0.continuous(), &[self.0.dof()])
     }
 
     /// The configuration plans start from by default and IK's first seed starts at.
     #[getter]
-    fn default_q<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.0.default_q().to_vec().to_py(py)
+    fn default_q(&self, py: Python<'_>) -> PyResult<Out<Vec<f32>>> {
+        self.0.default_q().to_vec().out(py)
     }
 
     /// Each joint's velocity limit (per second), with `RobotOptions.velocity_scale` applied.
     #[getter]
-    fn max_velocity<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.0.max_velocity().to_vec().to_py(py)
+    fn max_velocity(&self, py: Python<'_>) -> PyResult<Out<Vec<f32>>> {
+        self.0.max_velocity().to_vec().out(py)
     }
 
     /// Each joint's acceleration limit, with `RobotOptions.acceleration_scale` applied.
     #[getter]
-    fn max_acceleration<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.0.max_acceleration().to_vec().to_py(py)
+    fn max_acceleration(&self, py: Python<'_>) -> PyResult<Out<Vec<f32>>> {
+        self.0.max_acceleration().to_vec().out(py)
     }
 
     /// Each joint's jerk limit, with `RobotOptions.jerk_scale` applied.
     #[getter]
-    fn max_jerk<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.0.max_jerk().to_vec().to_py(py)
+    fn max_jerk(&self, py: Python<'_>) -> PyResult<Out<Vec<f32>>> {
+        self.0.max_jerk().to_vec().out(py)
     }
 
     /// The collision spheres in use, generated or as given.
@@ -984,17 +998,16 @@ impl Robot {
     /// them, or a `q` without one finite value per joint.
     fn breach(
         &self,
-        constraints: &Bound<'_, PyAny>,
-        q: &Bound<'_, PyAny>,
+        constraints: In<Vec<batchplan::HandConstraint>>,
+        q: In<Vec<f32>>,
     ) -> PyResult<Option<String>> {
-        let constraints = Vec::<batchplan::HandConstraint>::from_py(constraints)?;
-        let q = Vec::<f32>::from_py(q)?;
-        self.0.breach(&constraints, &q).or_raise()
+        self.0.breach(&constraints.0, &q.0).or_raise()
     }
 
     /// World pose of hand `hand`'s IK target frame at configuration `q`.
     #[pyo3(signature = (q, hand = 0))]
-    fn ee_pose(&self, q: &Bound<'_, PyAny>, hand: usize) -> PyResult<Pose> {
+    fn ee_pose(&self, q: ArrayLike<'_, '_>, hand: usize) -> PyResult<Pose> {
+        let q = &q.0;
         let q = self.configuration(q)?;
         self.check_hand(hand)?;
         Ok(Pose(self.0.ee_pose(&q, batchplan::Hand(hand))))
@@ -1002,16 +1015,17 @@ impl Robot {
 
     /// World pose of the named link at configuration `q`, or `None` if the robot has no such
     /// link.
-    fn link_pose(&self, q: &Bound<'_, PyAny>, link: &str) -> PyResult<Option<Pose>> {
+    fn link_pose(&self, q: ArrayLike<'_, '_>, link: &str) -> PyResult<Option<Pose>> {
+        let q = &q.0;
         let q = self.configuration(q)?;
         Ok(self.0.link_pose(&q, link).map(Pose))
     }
 
     /// The joints that move hand `hand`, root first: the actuated joints of its chain (a mimic
     /// joint counts as its leader).
-    fn hand_joints<'py>(&self, py: Python<'py>, hand: usize) -> PyResult<Bound<'py, PyAny>> {
+    fn hand_joints(&self, py: Python<'_>, hand: usize) -> PyResult<Out<Vec<usize>>> {
         self.check_hand(hand)?;
-        self.0.hand_joints(batchplan::Hand(hand)).to_py(py)
+        self.0.hand_joints(batchplan::Hand(hand)).out(py)
     }
 
     /// Names of the links of hand `hand`, for `Touch`: the first link at or above its frame that
@@ -1019,29 +1033,29 @@ impl Robot {
     /// Links, not bodies: an MJCF body whose joint sits off its origin, or that has several
     /// joints, loads as a link named `body/joint` for each such joint, without geometry, then the
     /// body's own; those names are no MuJoCo body's.
-    fn hand_links<'py>(&self, py: Python<'py>, hand: usize) -> PyResult<Bound<'py, PyAny>> {
+    fn hand_links(&self, py: Python<'_>, hand: usize) -> PyResult<Tuple<String>> {
         self.check_hand(hand)?;
-        let links: Vec<String> = self
-            .0
-            .hand_links(batchplan::Hand(hand))
-            .into_iter()
-            .map(String::from)
-            .collect();
-        links.to_py(py)
+        Tuple::new(
+            py,
+            self.0
+                .hand_links(batchplan::Hand(hand))
+                .into_iter()
+                .map(str::to_owned),
+        )
     }
 
     /// Names of the links hand `hand` grips with: those `RobotOptions.finger_links` names for it,
     /// or else its links below the palm that have collision spheres. Empty for a hand with none,
     /// such as a suction cup or a bare flange.
-    fn finger_links<'py>(&self, py: Python<'py>, hand: usize) -> PyResult<Bound<'py, PyAny>> {
+    fn finger_links(&self, py: Python<'_>, hand: usize) -> PyResult<Tuple<String>> {
         self.check_hand(hand)?;
-        let links: Vec<String> = self
-            .0
-            .finger_links(batchplan::Hand(hand))
-            .into_iter()
-            .map(String::from)
-            .collect();
-        links.to_py(py)
+        Tuple::new(
+            py,
+            self.0
+                .finger_links(batchplan::Hand(hand))
+                .into_iter()
+                .map(str::to_owned),
+        )
     }
 
     /// The name of hand `hand`'s IK frame: the link `RobotOptions.ee_links` names for it, with its
@@ -1056,15 +1070,15 @@ impl Robot {
     /// first is the link the root-most of those joints moves: an arm's shoulder where the arm
     /// stands on a fixed base, but a torso the hands share, or a mobile base, where a joint moves
     /// those.
-    fn hand_chain<'py>(&self, py: Python<'py>, hand: usize) -> PyResult<Bound<'py, PyAny>> {
+    fn hand_chain(&self, py: Python<'_>, hand: usize) -> PyResult<Tuple<String>> {
         self.check_hand(hand)?;
-        let links: Vec<String> = self
-            .0
-            .hand_chain(batchplan::Hand(hand))
-            .into_iter()
-            .map(String::from)
-            .collect();
-        links.to_py(py)
+        Tuple::new(
+            py,
+            self.0
+                .hand_chain(batchplan::Hand(hand))
+                .into_iter()
+                .map(str::to_owned),
+        )
     }
 
     /// Joint `joint`'s position limits, `(lower, upper)`: `lower` and `upper`, but unbounded for a
@@ -1082,7 +1096,8 @@ impl Robot {
     }
 
     /// Whether every joint of `q` is within its `bounds`: any value of a continuous joint is.
-    fn within(&self, q: &Bound<'_, PyAny>) -> PyResult<bool> {
+    fn within(&self, q: ArrayLike<'_, '_>) -> PyResult<bool> {
+        let q = &q.0;
         Ok(self.0.within(&self.configuration(q)?))
     }
 
@@ -1112,22 +1127,20 @@ impl Robot {
     /// Hand `hand`'s collision spheres at the default configuration, in its IK frame: its palm's
     /// and its fingers', as the locked joints hold them, and those of any object it holds.
     /// Placed by a pose of the frame, they are the hand there, whatever the arm does.
-    fn hand_spheres<'py>(&self, py: Python<'py>, hand: usize) -> PyResult<Bound<'py, PyAny>> {
+    fn hand_spheres<'py>(&self, py: Python<'py>, hand: usize) -> PyResult<Tuple<HandSphere>> {
         self.check_hand(hand)?;
         let spheres = self.0.hand_spheres(batchplan::Hand(hand)).into_iter();
-        let spheres: Vec<Bound<'py, HandSphere>> = spheres
-            .map(|sphere| Bound::new(py, HandSphere(sphere)))
-            .collect::<PyResult<_>>()?;
-        Ok(pyo3::types::PyTuple::new(py, spheres)?.into_any())
+        Tuple::new(py, spheres.map(HandSphere))
     }
 
     /// Every collision sphere at configuration `q`, in the robot's frame, `(n, 4)` as
     /// `x, y, z, radius`, link by link: what the world is checked against. Within a link of more
     /// than 64 spheres they come in the order of its clusters, not `collision_model`'s: do not pair
     /// the two by index.
-    fn spheres<'py>(&self, py: Python<'py>, q: &Bound<'_, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    fn spheres(&self, py: Python<'_>, q: ArrayLike<'_, '_>) -> PyResult<Out<Vec<[f32; 4]>>> {
+        let q = &q.0;
         let q = self.configuration(q)?;
-        self.0.spheres(&q).to_py(py)
+        self.0.spheres(&q).out(py)
     }
 
     /// The robot holding `object`, fixed to one of its links: its spheres fitted to the object's
@@ -1147,7 +1160,7 @@ impl Robot {
     #[pyo3(signature = (pair_meshes = false))]
     fn qualify(&self, py: Python<'_>, pair_meshes: bool) -> PyResult<Qualification> {
         let qualified = py.detach(|| self.0.qualify(pair_meshes)).or_raise()?;
-        Ok(Qualification(qualified, Cached::default()))
+        Ok(Qualification(qualified, PyOnceLock::new()))
     }
 
     /// The robot without the attached object named `name`.
@@ -1157,9 +1170,8 @@ impl Robot {
 
     /// The robot with joints it locked at load held at new values, as a torso that moved: by
     /// name, each one it locked.
-    fn relock(&self, joints: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let joints = HashMap::<String, f32>::from_py(joints)?;
-        self.0.relock(&joints).or_raise().map(Self)
+    fn relock(&self, joints: In<HashMap<String, f32>>) -> PyResult<Self> {
+        self.0.relock(&joints.0).or_raise().map(Self)
     }
 
     fn __repr__(&self) -> String {
@@ -1178,8 +1190,8 @@ impl Robot {
 
     /// The torques that move the robot through `state` (a `JointState`) under the gravity of
     /// `RobotOptions.torque`: its inverse dynamics, with each joint's armature.
-    fn torque<'py>(&self, py: Python<'py>, state: &JointState) -> PyResult<Bound<'py, PyAny>> {
-        self.0.torque(&state.0).or_raise()?.to_py(py)
+    fn torque(&self, py: Python<'_>, state: &JointState) -> PyResult<Out<Vec<f32>>> {
+        self.0.torque(&state.0).or_raise()?.out(py)
     }
 }
 

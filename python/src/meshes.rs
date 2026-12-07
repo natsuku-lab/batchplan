@@ -1,14 +1,13 @@
 //! Checking configurations against the robot's own geometry rather than its collision spheres.
 
 use pyo3::prelude::*;
-use pyo3::types::PyTuple;
 
 use crate::error::OrRaise;
-use crate::field::{self, Field};
+use crate::field::{self, ArrayLike, In, Tuple};
 use crate::robot::Robot;
 
-/// A configuration's clearances in meters, 1e30 where there is nothing to measure: the meshes' from
-/// `MeshModel.clearance`, zero where they touch or overlap; the collision spheres' from
+/// A configuration's clearances in meters, 1e30 where there is nothing to measure: the meshes'
+/// from `MeshModel.clearance`, zero where they touch or overlap; the collision spheres' from
 /// `Device.clearance`, negative where they overlap.
 #[pyclass(module = "batchplan", frozen)]
 pub(crate) struct Clearance(pub(crate) batchplan::Clearance);
@@ -69,17 +68,16 @@ impl MeshModel {
     fn clearance<'py>(
         &self,
         py: Python<'py>,
-        worlds: &Bound<'_, PyAny>,
-        item_world: &Bound<'_, PyAny>,
-        q: &Bound<'_, PyAny>,
-    ) -> PyResult<Bound<'py, PyTuple>> {
-        let worlds = Vec::<batchplan::World>::from_py(worlds)?;
-        let item_world = Vec::<batchplan::WorldId>::from_py(item_world)?;
+        worlds: In<Vec<batchplan::World>>,
+        item_world: In<Vec<batchplan::WorldId>>,
+        q: ArrayLike<'_, '_>,
+    ) -> PyResult<Tuple<Clearance>> {
+        let q = &q.0;
         let q = field::rows(q, self.dof, "q")?;
         let clearances = py
-            .detach(|| self.model.clearance(&worlds, &item_world, &q))
+            .detach(|| self.model.clearance(&worlds.0, &item_world.0, &q))
             .or_raise()?;
-        PyTuple::new(py, clearances.into_iter().map(Clearance))
+        Tuple::new(py, clearances.into_iter().map(Clearance))
     }
 
     fn __repr__(&self) -> String {

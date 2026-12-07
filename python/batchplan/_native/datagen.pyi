@@ -34,9 +34,9 @@ class DemoOptions:
         ik: _native.IkOptions = ...,
         plan: _native.PlanOptions = ...,
         recovery: RecoveryOptions = ...,
-        start_noise: SupportsFloat = ...,
-        speed_scale: tuple[SupportsFloat, SupportsFloat] = ...,
-        dt: SupportsFloat = ...,
+        start_noise: SupportsFloat | SupportsIndex = ...,
+        speed_scale: tuple[SupportsFloat | SupportsIndex, SupportsFloat | SupportsIndex] = ...,
+        dt: SupportsFloat | SupportsIndex = ...,
         rng_seed: SupportsIndex = ...,
     ) -> Self: ...
     @property
@@ -72,9 +72,9 @@ class DemoOptions:
         ik: _native.IkOptions = ...,
         plan: _native.PlanOptions = ...,
         recovery: RecoveryOptions = ...,
-        start_noise: SupportsFloat = ...,
-        speed_scale: tuple[SupportsFloat, SupportsFloat] = ...,
-        dt: SupportsFloat = ...,
+        start_noise: SupportsFloat | SupportsIndex = ...,
+        speed_scale: tuple[SupportsFloat | SupportsIndex, SupportsFloat | SupportsIndex] = ...,
+        dt: SupportsFloat | SupportsIndex = ...,
         rng_seed: SupportsIndex = ...,
     ) -> DemoOptions:
         """A copy with the fields given changed."""
@@ -206,9 +206,9 @@ class Origin:
 
     @final
     class Recovery(Origin):
-        """From a perturbed state of demonstration `parent`, `phase` of the way along it: a replanned
-        recovery (`parent` an index into the same output), or that state alone (`reset_states`,
-        `parent` an index into the demonstrations it perturbs).
+        """From a perturbed state of demonstration `parent`, `phase` of the way along it: a
+        replanned recovery (`parent` an index into the same output), or that state alone
+        (`reset_states`, `parent` an index into the demonstrations it perturbs).
         """
 
         __match_args__ = ("parent", "phase")
@@ -265,12 +265,12 @@ class PickPlaceOptions:
         cls,
         *,
         task: _native.TaskOptions = ...,
-        approach: SupportsFloat = ...,
-        grasp_depth: SupportsFloat = ...,
-        max_width: SupportsFloat = ...,
-        gripper_time: SupportsFloat = ...,
-        speed_scale: tuple[SupportsFloat, SupportsFloat] = ...,
-        dt: SupportsFloat = ...,
+        approach: SupportsFloat | SupportsIndex = ...,
+        grasp_depth: SupportsFloat | SupportsIndex = ...,
+        max_width: SupportsFloat | SupportsIndex = ...,
+        gripper_time: SupportsFloat | SupportsIndex = ...,
+        speed_scale: tuple[SupportsFloat | SupportsIndex, SupportsFloat | SupportsIndex] = ...,
+        dt: SupportsFloat | SupportsIndex = ...,
         rng_seed: SupportsIndex = ...,
     ) -> Self: ...
     @property
@@ -308,12 +308,12 @@ class PickPlaceOptions:
         self,
         *,
         task: _native.TaskOptions = ...,
-        approach: SupportsFloat = ...,
-        grasp_depth: SupportsFloat = ...,
-        max_width: SupportsFloat = ...,
-        gripper_time: SupportsFloat = ...,
-        speed_scale: tuple[SupportsFloat, SupportsFloat] = ...,
-        dt: SupportsFloat = ...,
+        approach: SupportsFloat | SupportsIndex = ...,
+        grasp_depth: SupportsFloat | SupportsIndex = ...,
+        max_width: SupportsFloat | SupportsIndex = ...,
+        gripper_time: SupportsFloat | SupportsIndex = ...,
+        speed_scale: tuple[SupportsFloat | SupportsIndex, SupportsFloat | SupportsIndex] = ...,
+        dt: SupportsFloat | SupportsIndex = ...,
         rng_seed: SupportsIndex = ...,
     ) -> PickPlaceOptions:
         """A copy with the fields given changed."""
@@ -342,8 +342,8 @@ class RecoveryOptions:
         cls,
         *,
         per_trajectory: SupportsIndex = ...,
-        sigma: SupportsFloat = ...,
-        phase: tuple[SupportsFloat, SupportsFloat] = ...,
+        sigma: SupportsFloat | SupportsIndex = ...,
+        phase: tuple[SupportsFloat | SupportsIndex, SupportsFloat | SupportsIndex] = ...,
         rng_seed: SupportsIndex = ...,
     ) -> Self: ...
     @property
@@ -364,8 +364,8 @@ class RecoveryOptions:
         self,
         *,
         per_trajectory: SupportsIndex = ...,
-        sigma: SupportsFloat = ...,
-        phase: tuple[SupportsFloat, SupportsFloat] = ...,
+        sigma: SupportsFloat | SupportsIndex = ...,
+        phase: tuple[SupportsFloat | SupportsIndex, SupportsFloat | SupportsIndex] = ...,
         rng_seed: SupportsIndex = ...,
     ) -> RecoveryOptions:
         """A copy with the fields given changed."""

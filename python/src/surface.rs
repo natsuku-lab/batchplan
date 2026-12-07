@@ -7,7 +7,7 @@ use pyo3::types::PyDict;
 
 use crate::device::Device;
 use crate::error::OrRaise;
-use crate::field::{self, Field, tuple_field, value_class};
+use crate::field::{self, ArrayLike, Deferred, Field, In, Out, tuple_field, value_class};
 use crate::robot::Gripper;
 use crate::sdf::{DepthImage, RobotMask};
 use crate::world::{Pose, Screw};
@@ -36,13 +36,13 @@ value_class! {
         #[new]
         #[pyo3(signature = (points, normals, **changes))]
         fn new(
-            points: &Bound<'_, PyAny>,
-            normals: &Bound<'_, PyAny>,
+            points: In<Vec<Vec3>>,
+            normals: In<Vec<Vec3>>,
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
             let surface = batchplan::Surface {
-                points: Vec::from_py(points)?,
-                normals: Vec::from_py(normals)?,
+                points: points.0,
+                normals: normals.0,
                 ..Default::default()
             };
             Ok(Self(Self::changed(surface, changes)?))
@@ -58,10 +58,11 @@ value_class! {
             py: Python<'_>,
             device: &Device,
             image: &DepthImage,
-            object: &Bound<'_, PyAny>,
+            object: ArrayLike<'_, '_>,
             robot: Option<&RobotMask>,
             radius: f32,
         ) -> PyResult<Self> {
+            let object = &object.0;
             let numpy = py.import("numpy")?;
             let size: usize = numpy.call_method1("size", (object,))?.extract()?;
             let object = match size {
@@ -83,13 +84,13 @@ value_class! {
         #[staticmethod]
         fn from_points(
             py: Python<'_>,
-            points: &Bound<'_, PyAny>,
-            seen_from: &Bound<'_, PyAny>,
+            points: Deferred<'_, '_, In<Vec<Vec3>>>,
+            seen_from: Deferred<'_, '_, In<Vec3>>,
             radius: f32,
         ) -> PyResult<Self> {
-            let points = Vec::<Vec3>::from_py(points)?;
-            let seen_from = Vec3::from_py(seen_from)?;
-            py.detach(|| batchplan::Surface::from_points(&points, seen_from, radius))
+            let points = points.read()?;
+            let seen_from = seen_from.read()?;
+            py.detach(|| batchplan::Surface::from_points(&points.0, seen_from.0, radius))
                 .or_raise()
                 .map(Self)
         }
@@ -101,9 +102,8 @@ value_class! {
         /// distance grid's surface is where its distance is zero. Every point is the object's;
         /// where it was seen from is not known.
         #[staticmethod]
-        fn from_shapes(py: Python<'_>, shapes: &Bound<'_, PyAny>) -> PyResult<Self> {
-            let shapes = Vec::<batchplan::Obstacle>::from_py(shapes)?;
-            py.detach(|| batchplan::Surface::from_shapes(&shapes))
+        fn from_shapes(py: Python<'_>, shapes: In<Vec<batchplan::Obstacle>>) -> PyResult<Self> {
+            py.detach(|| batchplan::Surface::from_shapes(&shapes.0))
                 .or_raise()
                 .map(Self)
         }
@@ -140,8 +140,8 @@ pub(crate) struct Grasp(batchplan::Grasp);
 
 #[pymethods]
 impl Grasp {
-    /// The hand's IK frame in the surface's frame: between the fingertips, its z axis out of the
-    /// hand and its y axis along the closing direction.
+    /// The hand's IK frame in the surface's frame: between the fingertips, its z axis out of
+    /// the hand and its y axis along the closing direction.
     #[getter]
     fn pose(&self) -> Pose {
         Pose(self.0.pose)
@@ -150,8 +150,8 @@ impl Grasp {
     /// Where the fingers press, `(2, 3)`, in the surface's frame: the first on the side the
     /// frame's y axis points from.
     #[getter]
-    fn contacts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.0.contacts.to_vec().to_py(py)
+    fn contacts(&self, py: Python<'_>) -> PyResult<Out<Vec<Vec3>>> {
+        self.0.contacts.to_vec().out(py)
     }
 
     /// Whether one of the two contacts was not seen (`SurfaceGraspOptions.shell`): it is where
@@ -169,16 +169,16 @@ impl Grasp {
         field::shortest(self.0.opening)
     }
 
-    /// How far apart the two points it closes on are (meters): what the fingers close to, or for
-    /// a one-sided grasp the most they may.
+    /// How far apart the two points it closes on are (meters): what the fingers close to, or
+    /// for a one-sided grasp the most they may.
     #[getter]
     fn width(&self) -> f64 {
         field::shortest(self.0.width())
     }
 
     /// How far it closes across what no camera saw (meters): its width where it is one-sided, 0
-    /// where both contacts were seen. As a `Hold.cost`, a pick's plans come those closing on two
-    /// seen patches first.
+    /// where both contacts were seen. As a `Hold.cost`, a pick's plans come those closing on
+    /// two seen patches first.
     #[getter]
     fn unseen_span(&self) -> f64 {
         field::shortest(self.0.unseen_span())
@@ -187,8 +187,14 @@ impl Grasp {
     /// Whether a ball at `at` (the surface's frame) of `radius` lies wholly in the gap this grasp
     /// closes, clear of every sphere of the hand at its opening. Pass the gripper `grasps_on`
     /// found it with.
-    fn closes_on(&self, gripper: &Gripper, at: &Bound<'_, PyAny>, radius: f32) -> PyResult<bool> {
-        Ok(self.0.closes_on(&gripper.0, Vec3::from_py(at)?, radius))
+    fn closes_on(
+        &self,
+        gripper: &Gripper,
+        at: Deferred<'_, '_, In<Vec3>>,
+        radius: f32,
+    ) -> PyResult<bool> {
+        let at = at.read()?;
+        Ok(self.0.closes_on(&gripper.0, at.0, radius))
     }
 
     /// The moment about `screw`'s line that the grasp's two fingertips can give what they hold,
@@ -211,6 +217,7 @@ impl Grasp {
 }
 
 impl Field for batchplan::Grasp {
+    crate::field::hints!(class Grasp);
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         Ok(Bound::new(py, Grasp(*self))?.into_any())
     }
@@ -278,16 +285,17 @@ value_class! {
         /// given: Rust's `order_for_turn`, which orders them in place. `screw` is the measured
         /// screw in the grasps' frame, or `None` to turn each hand about its own z axis.
         #[pyo3(signature = (gripper, grasps, screw = None))]
-        fn order_for_turn<'py>(
+        fn order_for_turn(
             &self,
-            py: Python<'py>,
+            py: Python<'_>,
             gripper: &Gripper,
-            grasps: &Bound<'_, PyAny>,
+            grasps: Deferred<'_, '_, In<Vec<batchplan::Grasp>>>,
             screw: Option<&Screw>,
-        ) -> PyResult<Bound<'py, PyAny>> {
-            let mut grasps = Vec::<batchplan::Grasp>::from_py(grasps)?;
+        ) -> PyResult<Out<Vec<batchplan::Grasp>>> {
+            let grasps = grasps.read()?;
+            let mut grasps = grasps.0;
             self.0.order_for_turn(&gripper.0, &mut grasps, screw.map(|s| s.0));
-            grasps.to_py(py)
+            grasps.out(py)
         }
     }
 }
@@ -300,19 +308,19 @@ value_class! {
 /// surfaces run on the device's threads. `SurfaceGraspOptions()` if not given.
 #[pyfunction]
 #[pyo3(signature = (device, gripper, surfaces, options = None))]
-pub(crate) fn grasps_on<'py>(
-    py: Python<'py>,
+pub(crate) fn grasps_on(
+    py: Python<'_>,
     device: &Device,
     gripper: &Gripper,
-    surfaces: &Bound<'_, PyAny>,
+    surfaces: Deferred<'_, '_, In<Vec<batchplan::Surface>>>,
     options: Option<&SurfaceGraspOptions>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let surfaces = Vec::<batchplan::Surface>::from_py(surfaces)?;
+) -> PyResult<Out<Vec<Vec<batchplan::Grasp>>>> {
+    let surfaces = surfaces.read()?;
     let options = options.map(|o| o.0).unwrap_or_default();
     let grasps = py
-        .detach(|| batchplan::grasps_on(&device.device, &gripper.0, &surfaces, &options))
+        .detach(|| batchplan::grasps_on(&device.device, &gripper.0, &surfaces.0, &options))
         .or_raise()?;
-    grasps.to_py(py)
+    grasps.out(py)
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

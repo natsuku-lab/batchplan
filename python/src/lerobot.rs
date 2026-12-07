@@ -6,7 +6,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::error::OrRaise;
-use crate::field::{Field, value_class};
+use crate::field::{Deferred, In, value_class};
 use crate::robot::Robot;
 
 value_class! {
@@ -37,14 +37,14 @@ fn export(
     py: Python<'_>,
     root: PathBuf,
     robot: &Robot,
-    worlds: &Bound<'_, PyAny>,
-    demos: &Bound<'_, PyAny>,
+    worlds: Deferred<'_, '_, In<Vec<batchplan::World>>>,
+    demos: Deferred<'_, '_, In<Vec<batchplan_data::datagen::Demonstration>>>,
     options: Option<&ExportOptions>,
 ) -> PyResult<()> {
-    let worlds = Vec::<batchplan::World>::from_py(worlds)?;
-    let demos = Vec::<batchplan_data::datagen::Demonstration>::from_py(demos)?;
+    let worlds = worlds.read()?;
+    let demos = demos.read()?;
     let options = options.map(|o| o.0.clone()).unwrap_or_default();
-    py.detach(|| batchplan_data::lerobot::export(root, &robot.0, &worlds, &demos, &options))
+    py.detach(|| batchplan_data::lerobot::export(root, &robot.0, &worlds.0, &demos.0, &options))
         .or_raise()
 }
 
