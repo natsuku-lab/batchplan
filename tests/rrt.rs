@@ -39,24 +39,22 @@ fn far_reaches_plan_clear_and_alike_on_every_device() {
     for d in common::devices(&robot) {
         let worlds = d.upload(&scene).unwrap();
         let result = batchplan::plan(&d, &worlds, &problems, &PlanOptions::default()).unwrap();
-        eprintln!("{}: planned {}/24", d.name(), result.solved().count());
+        let planned = result.iter().filter(Result::is_ok).count();
+        eprintln!("{}: planned {planned}/24", d.name());
         // Many goals lie a turn away past the table, where only their equivalents can be reached.
-        assert!(
-            result.solved().count() >= 20,
-            "{}: planned only {} of 24",
-            d.name(),
-            result.solved().count()
-        );
+        assert!(planned >= 20, "{}: planned only {planned} of 24", d.name());
         // Every plan, timed and sampled 4x denser than validation, under the CPU model.
         let (mut q, mut item_world) = (vec![], vec![]);
-        for s in result.solved() {
-            let trajectory = Trajectory::try_new(&robot, s.solution, 1.0).unwrap();
+        let plans = (problems.iter().zip(result.iter()))
+            .filter_map(|(problem, answer)| Some((problem, answer.ok()?.path)));
+        for (problem, path) in plans {
+            let trajectory = Trajectory::try_new(&robot, path, 1.0).unwrap();
             trajectory.check(&robot).unwrap();
             let samples = trajectory
                 .sample(32.0 / trajectory.knot_interval)
                 .unwrap()
                 .positions;
-            item_world.extend(std::iter::repeat_n(s.problem.world, samples.len() / n));
+            item_world.extend(std::iter::repeat_n(problem.world, samples.len() / n));
             q.extend(samples);
         }
         let e = cpu
@@ -68,7 +66,11 @@ fn far_reaches_plan_clear_and_alike_on_every_device() {
             .chain(&e.self_clearance)
             .fold(f32::INFINITY, |m, &v| m.min(v));
         assert!(worst > -2e-3, "{}: a plan penetrates by {worst}", d.name());
-        solved.push(result.paths);
+        let paths: Vec<Vec<f32>> = (0..result.len())
+            .flat_map(|p| result.seeds(p))
+            .map(|seed| seed.path.to_vec())
+            .collect();
+        solved.push(paths);
     }
     // Searches run on the CPU's checks on either device, so the plans are the same.
     if let [cpu, gpu] = &solved[..] {
@@ -113,8 +115,9 @@ fn a_long_slide_ends_at_its_goal() {
         );
         let plans = plans.unwrap();
         let path = plans
-            .best(0)
-            .unwrap_or_else(|| panic!("{}: no plan", d.name()));
+            .get(0)
+            .unwrap_or_else(|why| panic!("{}: no plan: {why}", d.name()))
+            .path;
         let end = path[path.len() - 1];
         assert!(
             (end - 3.5).abs() < 1e-4,
@@ -168,11 +171,10 @@ fn a_search_without_a_limit_relaxes_its_clearance_as_one_with() {
         o.rrt.clearance = 1.0;
         o.rrt.max_iterations = max_iterations;
         let result = batchplan::plan(&device, &worlds, std::slice::from_ref(&problem), &o).unwrap();
-        assert_eq!(
-            result.solved().count(),
-            1,
+        assert!(
+            result.get(0).is_ok(),
             "{max_iterations} samples at most: {:?}",
-            result.failures[0]
+            result.get(0).err()
         );
     }
 }
@@ -204,8 +206,9 @@ fn continuous_joints_turn_the_short_way_unless_it_is_blocked() {
         )
         .unwrap();
         let path = open
-            .best(0)
-            .unwrap_or_else(|| panic!("{}: no plan", d.name()));
+            .get(0)
+            .unwrap_or_else(|why| panic!("{}: no plan: {why}", d.name()))
+            .path;
         let turned = travel(path, 2)[0];
         assert!(
             (turned - short).abs() < 0.05,
@@ -236,8 +239,9 @@ fn continuous_joints_turn_the_short_way_unless_it_is_blocked() {
         };
         let around = batchplan::plan(&d, &worlds, &[blocked], &PlanOptions::default()).unwrap();
         let path = around
-            .best(0)
-            .unwrap_or_else(|| panic!("{}: no plan around the wall", d.name()));
+            .get(0)
+            .unwrap_or_else(|why| panic!("{}: no plan around the wall: {why}", d.name()))
+            .path;
         let turned = travel(path, 2)[0];
         assert!(
             turned > 4.0,
@@ -266,8 +270,9 @@ fn ur5e_reaches_a_goal_a_turn_away_the_other_way_round() {
         let problem = PlanProblem::new(start.clone(), goal.clone());
         let result = batchplan::plan(&d, &worlds, &[problem], &PlanOptions::default()).unwrap();
         let path = result
-            .best(0)
-            .unwrap_or_else(|| panic!("{}: no plan", d.name()));
+            .get(0)
+            .unwrap_or_else(|why| panic!("{}: no plan: {why}", d.name()))
+            .path;
         let n = robot.dof();
         let end = &path[path.len() - n..];
         assert!(
@@ -338,14 +343,14 @@ fn plans_around_a_ball_on_the_straight_line_stay_near_it() {
         &PlanOptions::default(),
     )
     .unwrap();
-    let excess: Vec<f32> = result
-        .solved()
-        .map(|s| {
+    let excess: Vec<f32> = (problems.iter().zip(result.iter()))
+        .filter_map(|(problem, answer)| Some((problem, answer.ok()?)))
+        .map(|(problem, planned)| {
             let straight = length(
-                &[&s.problem.start[..], s.problem.goal.joints().unwrap()].concat(),
+                &[&problem.start[..], problem.goal.joints().unwrap()].concat(),
                 n,
             );
-            let dense = Trajectory::try_new(&robot, s.solution, 1.0)
+            let dense = Trajectory::try_new(&robot, planned.path, 1.0)
                 .unwrap()
                 .sample(100.0)
                 .unwrap()
@@ -444,7 +449,7 @@ fn a_path_no_spline_follows_is_searched_again() {
     );
     let worlds = cpu.upload(&[World::new(obstacles)]).unwrap();
     let result = batchplan::plan(&cpu, &worlds, &[problem], &PlanOptions::default()).unwrap();
-    assert!(result.best(0).is_some(), "no path");
+    assert!(result.get(0).is_ok(), "no path");
 }
 
 /// A spline's samples as the planner checks them (`spline::checked`): each span of the uniform
@@ -506,17 +511,15 @@ fn optimized_seeds_keep_their_links_apart() {
         let worlds = d.upload(&scene).unwrap();
         let result = batchplan::plan(&d, &worlds, &problems, &o).unwrap();
         let (mut seeds, mut nearest) = (0, f32::INFINITY);
-        let optimized =
-            (0..result.paths.len()).filter(|&i| i % result.seeds > 0 && result.valid[i]);
-        for item in optimized {
-            let samples = checked_samples(
-                &result.paths[item],
-                n,
-                o.validate_substeps,
-                o.shortcut.resolution,
-            );
+        // Seed 0 is the searched path; the optimized seeds follow it.
+        let optimized = problems.iter().enumerate().flat_map(|(p, problem)| {
+            (result.seeds(p).enumerate().skip(1))
+                .filter(|(_, seed)| seed.valid)
+                .map(move |(s, seed)| (p, s, problem.world, seed.path))
+        });
+        for (p, s, world, path) in optimized {
+            let samples = checked_samples(path, n, o.validate_substeps, o.shortcut.resolution);
             let m = samples.len() / n;
-            let world = result.problems[item / result.seeds].world;
             let e = d
                 .evaluate(&worlds, &vec![world; m], &samples, &exact)
                 .unwrap();
@@ -526,7 +529,7 @@ fn optimized_seeds_keep_their_links_apart() {
                 let past = e.self_clearance[i] - margin * (from_ends / ramp).min(1.0);
                 assert!(
                     past > -1e-6,
-                    "{}: seed {item} sample {i}: links {} m apart",
+                    "{}: problem {p} seed {s} sample {i}: links {} m apart",
                     d.name(),
                     e.self_clearance[i]
                 );

@@ -470,10 +470,10 @@ impl Follower {
                 ..self.o.plan
             };
             let planned = crate::plan(device, worlds, &[problem], &options)?;
-            if let Some(path) = planned.best(0)
+            if let Ok(planned) = planned.get(0)
                 && let Ok(next) = Trajectory::moving_by(
                     &self.robot,
-                    path,
+                    planned.path,
                     &motion,
                     /* thorough */ true,
                     self.carried.as_ref(),
@@ -570,7 +570,8 @@ impl Follower {
                 ..self.o.plan
             };
             let result = crate::plan(device, worlds, &[problem], &options)?;
-            result.best(0).and_then(|path| {
+            result.get(0).ok().and_then(|planned| {
+                let path = planned.path;
                 let carried = self.carried.as_ref();
                 let timed = if moving {
                     Trajectory::moving_by(

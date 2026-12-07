@@ -315,10 +315,9 @@ class Oracle:
         held, name = self.holds[holding] if holding is not None else (None, None)
         worlds = self.upload(self.world([name] if name else []))
         problem = bp.PlanProblem(0, self.q(), goals, holding=held)
-        plans = self.timed(bp.plan, self.device, worlds, [problem])
-        path = plans.best(0)
-        if path is None:
-            raise Refused(f"plan: {plans.failures[0]}")
+        path = self.timed(bp.plan, self.device, worlds, [problem])[0]
+        if isinstance(path, bp.PlanFailure):
+            raise Refused(f"plan: {path}")
         trajectory = bp.Trajectory(self.robot, path)
         self.execute(trajectory)
         return trajectory
@@ -330,12 +329,12 @@ class Oracle:
         held, name = holding if holding else (None, None)
         worlds = self.upload(self.world([name] if name else []))
         path = bp.ToolPath(0, self.q(), waypoints, hand=hand, holding=held)
-        result = self.timed(bp.follow, self.device, worlds, [path])
-        if result.stopped[0] is not None or result.paths[0] is None:
-            raise Refused(f"follow: {result.fraction[0]:.0%}, {result.stopped[0]}")
+        followed = self.timed(bp.follow, self.device, worlds, [path])[0]
+        if followed.stopped is not None or followed.path is None:
+            raise Refused(f"follow: {followed.fraction:.0%}, {followed.stopped}")
         speed = bp.HandSpeed(hand, 0.1)
         allowed = self.contact_pairs(hand, name) if name else frozenset()
-        self.execute(bp.Trajectory.with_hand_speed(self.robot, result.paths[0], speed), allowed)
+        self.execute(bp.Trajectory.with_hand_speed(self.robot, followed.path, speed), allowed)
 
     def grasps(
         self, hand: int, obstacle: bp.Obstacle, floor: float, options: bp.ShapeGraspOptions
@@ -402,7 +401,7 @@ class Oracle:
             enough=enough,
         )
         worlds = self.upload(world)
-        outcome = self.timed(bp.pick, self.device, worlds, [task]).outcomes[0]
+        outcome = self.timed(bp.pick, self.device, worlds, [task])[0]
         if isinstance(outcome, bp.TaskFailure):
             raise Refused(f"pick {name}: {outcome}; {explain(outcome)}")
         plan = outcome[0] if choose is None else choose(outcome)
@@ -440,7 +439,7 @@ class Oracle:
                 for goal in goals
                 for plan in plans
             ]
-            outcomes = self.timed(bp.place, self.device, worlds, places).outcomes
+            outcomes = self.timed(bp.place, self.device, worlds, places)
             for k, outcome in enumerate(outcomes):
                 if not isinstance(outcome, bp.TaskFailure):
                     chosen.append(goals[k // len(plans)])
@@ -486,7 +485,7 @@ class Oracle:
         task = bp.Place(
             0, self.q(), held, releases, support=support, onto=support_hold, lower=lower
         )
-        outcome = self.timed(bp.place, self.device, worlds, [task]).outcomes[0]
+        outcome = self.timed(bp.place, self.device, worlds, [task])[0]
         if isinstance(outcome, bp.TaskFailure):
             raise Refused(f"place {name}: {outcome}; {explain(outcome)}")
         plan = outcome[0]

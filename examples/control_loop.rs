@@ -41,15 +41,15 @@ fn planner(
             &[IkProblem::new(target)],
             &IkOptions::default(),
         )?;
-        let Some(goal) = ik.best(0) else { continue };
-        let problem = PlanProblem::new(start, goal);
+        let Some(solutions) = ik.get(0) else { continue };
+        let problem = PlanProblem::new(start, solutions.best());
         let options = PlanOptions {
             time_budget: Some(Duration::from_millis(500)),
             ..Default::default()
         };
         let result = batchplan::plan(&device, &worlds, &[problem], &options)?;
-        let Some(path) = result.best(0) else { continue };
-        let trajectory = Trajectory::try_new(&robot, path, 0.8)?;
+        let Ok(planned) = result.get(0) else { continue };
+        let trajectory = Trajectory::try_new(&robot, planned.path, 0.8)?;
         // The controller only ever receives trajectories that pass the safety check.
         trajectory.check(&robot)?;
         println!(

@@ -79,22 +79,58 @@ impl JoinOptions {
     }
 }
 
-/// What [`join`] did with each sequence.
+/// What [`join`] did with each sequence: one answer per sequence, in the order given
+/// ([`JoinResult::get`]).
 #[derive(Clone, Debug)]
-#[non_exhaustive]
 pub struct JoinResult {
-    /// The sequences, in order.
-    pub problems: Vec<Sequence>,
-    /// Per sequence: its motions as joined, one rest-to-rest path (B-spline control points, for
+    /// Per sequence: its stretches, as [`Joined::paths`].
+    pub(crate) paths: Vec<Vec<Vec<f32>>>,
+    /// Per sequence: its joins' radii, as [`Joined::blends`].
+    pub(crate) blends: Vec<Vec<Option<f32>>>,
+}
+
+/// One sequence's motions as joined ([`JoinResult::get`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Joined<'a> {
+    /// Its motions as joined, one rest-to-rest path (B-spline control points, for
     /// [`Trajectory::try_new`](crate::Trajectory::try_new)) for each stretch the robot moves
     /// without stopping, in order. Every join blended gives one path; every stop starts another.
-    pub paths: Vec<Vec<Vec<f32>>>,
-    /// Per sequence, per join: the radius its blend turns within (meters), the farthest any hand
-    /// is from its place at the join where the path leaves or rejoins the motions: no more than
-    /// its [`Sequence::blends`] radius, less where a narrower blend is sooner or a wider one
-    /// collides.
+    pub paths: &'a [Vec<f32>],
+    /// Per join: the radius its blend turns within (meters), the farthest any hand is from its
+    /// place at the join where the path leaves or rejoins the motions: no more than its
+    /// [`Sequence::blends`] radius, less where a narrower blend is sooner or a wider one collides.
     /// `None` where the motion stops.
-    pub blends: Vec<Vec<Option<f32>>>,
+    pub blends: &'a [Option<f32>],
+}
+
+impl JoinResult {
+    /// How many sequences it answers.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.paths.len()
+    }
+
+    /// Whether it answers none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+
+    /// Sequence `sequence`'s motions as joined: a join that no blend passes stops there, so every
+    /// sequence has its answer. Panics past the last sequence, as indexing does.
+    #[must_use]
+    pub fn get(&self, sequence: usize) -> Joined<'_> {
+        Joined {
+            paths: &self.paths[sequence],
+            blends: &self.blends[sequence],
+        }
+    }
+
+    /// Each sequence's motions as joined, in order.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = Joined<'_>> {
+        (0..self.len()).map(|sequence| self.get(sequence))
+    }
 }
 
 /// Splits of a path at most, each doubling its spans. Each makes the third differences timing reads
@@ -187,7 +223,6 @@ pub fn join(
             .collect::<Vec<_>>())
     })?;
     let mut result = JoinResult {
-        problems: sequences.to_vec(),
         paths: vec![vec![]; sequences.len()],
         blends: vec![vec![]; sequences.len()],
     };
@@ -680,7 +715,7 @@ mod tests {
         let device = Device::cpu(robot).unwrap();
         let worlds = device.upload(&[World::default()]).unwrap();
         let plans = crate::plan(&device, &worlds, &problems, &PlanOptions::default()).unwrap();
-        let paths: Vec<Vec<f32>> = plans.solved().map(|s| s.solution.to_vec()).collect();
+        let paths: Vec<Vec<f32>> = plans.iter().flatten().map(|p| p.path.to_vec()).collect();
         assert_eq!(paths.len(), 2);
         Sequence {
             world: WorldId(0),
@@ -752,7 +787,7 @@ mod tests {
             vec![1.2, -0.4, 0.3, -2.0, 0.3, 1.9, 0.5],
         );
         let plans = crate::plan(&device, &worlds, &[onward], &PlanOptions::default()).unwrap();
-        sequence.paths.push(plans.best(0).unwrap().to_vec());
+        sequence.paths.push(plans.get(0).unwrap().path.to_vec());
         sequence.blends.push(1.0);
         let joining = Joining::new(&robot, &sequence, &JoinOptions::default());
         // The knots bounding the spans each seam's blends change: from `enter - 1` to `leave + 1`,

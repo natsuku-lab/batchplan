@@ -109,15 +109,16 @@ fn main() -> Result<()> {
         .collect();
     let ik = batchplan::solve_ik(&device, &worlds, &goals, &IkOptions::default())?;
     let problems: Vec<PlanProblem> = ik
-        .solved()
-        .map(|s| PlanProblem::new(robot.default_q(), s.solution))
+        .iter()
+        .flatten()
+        .map(|solutions| PlanProblem::new(robot.default_q(), solutions.best()))
         .collect();
     let result = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default())?;
     println!(
         "IK reached {} of {} targets, planned {} in {:.0} ms",
         problems.len(),
         goals.len(),
-        result.solved().count(),
+        result.iter().flatten().count(),
         t.elapsed().as_secs_f64() * 1e3
     );
 
@@ -125,8 +126,9 @@ fn main() -> Result<()> {
     let cpu = Device::cpu(&robot)?;
     let truth = cpu.upload(std::slice::from_ref(&scene))?;
     let (mut samples, mut worst) = (vec![], f32::INFINITY);
-    for s in result.solved() {
-        let trajectory = Trajectory::try_new(&robot, s.solution, 1.0)?;
+    let solved = result.iter().flatten();
+    for planned in solved {
+        let trajectory = Trajectory::try_new(&robot, planned.path, 1.0)?;
         samples.extend(
             trajectory
                 .sample(32.0 / trajectory.knot_interval)?

@@ -16,7 +16,7 @@ use batchplan::glam::{Quat, Vec3};
 use batchplan::rng::Rng;
 use batchplan::{
     Device, GripperCalibration, Hand, Obstacle, ObstacleId, Pick, Place, Pose, ShapeGraspOptions,
-    TaskFailure, TaskOptions, TaskPlan, TaskResult, TaskStep, World, WorldId,
+    TaskFailure, TaskOptions, TaskResult, TaskStep, World, WorldId,
 };
 
 /// Calls of each size timed, and the best of so many runs kept.
@@ -61,9 +61,9 @@ fn scene(rng: &mut Rng) -> (World, Pose) {
 }
 
 /// How many tasks got through, and where the others' candidates stopped, by step.
-fn tally(outcomes: &[std::result::Result<Vec<TaskPlan>, TaskFailure>]) -> String {
-    let done = outcomes.iter().filter(|o| o.is_ok()).count();
-    let failures: Vec<&TaskFailure> = outcomes.iter().filter_map(|o| o.as_ref().err()).collect();
+fn tally(result: &TaskResult) -> String {
+    let done = result.iter().filter(|o| o.is_ok()).count();
+    let failures: Vec<&TaskFailure> = result.iter().filter_map(|o| o.err()).collect();
     let steps = [
         (TaskStep::Start, "start"),
         (TaskStep::Reach, "reach"),
@@ -80,7 +80,7 @@ fn tally(outcomes: &[std::result::Result<Vec<TaskPlan>, TaskFailure>]) -> String
         .collect();
     format!(
         "{done}/{} through; failed tasks by furthest step: {}",
-        outcomes.len(),
+        result.len(),
         furthest.join(", ")
     )
 }
@@ -140,17 +140,17 @@ fn main() -> Result<()> {
             println!(
                 "  pick {size:>3}: {ms:8.1} ms, {:6.2} ms a task; {}",
                 ms / size as f64,
-                tally(&result.outcomes)
+                tally(&result)
             );
         }
         let picked = batchplan::pick(&device, &uploaded, &picks, &o)?;
-        println!("  pick {count:>3}: {}", tally(&picked.outcomes));
-        if let Some(f) = picked.outcomes.iter().find_map(|o| o.as_ref().err()) {
+        println!("  pick {count:>3}: {}", tally(&picked));
+        if let Some(f) = picked.iter().find_map(|o| o.err()) {
             println!("    e.g. {f}");
         }
         // Set each picked box down at its spot, the world without it.
         let (mut after, mut places) = (vec![], vec![]);
-        for (w, (outcome, spot)) in picked.outcomes.iter().zip(&spots).enumerate() {
+        for (w, (outcome, spot)) in picked.iter().zip(&spots).enumerate() {
             let Ok(plans) = outcome else { continue };
             let mut world = worlds[w].clone();
             let object = world.remove(ObstacleId(1))?;
@@ -171,17 +171,17 @@ fn main() -> Result<()> {
         }
         let after = device.upload(&after)?;
         for size in BATCHES.into_iter().filter(|&s| s <= places.len()) {
-            let (ms, result): (f64, TaskResult<Place>) =
+            let (ms, result): (f64, TaskResult) =
                 timed(|| Ok(batchplan::place(&device, &after, &places[..size], &o)?))?;
             println!(
                 "  place {size:>2}: {ms:8.1} ms, {:6.2} ms a task; {}",
                 ms / size as f64,
-                tally(&result.outcomes)
+                tally(&result)
             );
         }
         let placed = batchplan::place(&device, &after, &places, &o)?;
-        println!("  place {:>2}: {}", places.len(), tally(&placed.outcomes));
-        if let Some(f) = placed.outcomes.iter().find_map(|o| o.as_ref().err()) {
+        println!("  place {:>2}: {}", places.len(), tally(&placed));
+        if let Some(f) = placed.iter().find_map(|o| o.err()) {
             println!("    e.g. {f}");
         }
     }

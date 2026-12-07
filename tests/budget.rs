@@ -40,11 +40,11 @@ fn a_budget_longer_than_the_clock_counts_is_no_deadline() {
         let worlds = d.upload(&[batchplan::World::default()]).unwrap();
         let planned = batchplan::plan(&d, &worlds, std::slice::from_ref(&reach), &patient).unwrap();
         assert_eq!(
-            planned.solved().count(),
+            planned.iter().filter(Result::is_ok).count(),
             1,
             "{}: {:?}",
             d.name(),
-            planned.failures[0]
+            planned.get(0).err()
         );
     }
 }
@@ -135,7 +135,8 @@ fn a_tiny_time_budget_returns_after_at_most_one_more_chunk() {
             "{}: the budget saved little ({spent:?} of {full:?})",
             d.name()
         );
-        assert_eq!(result.valid.len(), problems.len() * (1 + o.seeds));
+        assert_eq!(result.len(), problems.len());
+        assert!((0..result.len()).all(|p| result.seeds(p).len() == 1 + o.seeds));
     }
 }
 
@@ -166,9 +167,6 @@ fn a_busy_global_pool_does_not_hold_up_gpu_plans() {
         spent < busy / 2,
         "planning waited for the global pool: {spent:?}"
     );
-    assert!(
-        result.solved().count() * 2 > problems.len(),
-        "only {} solved",
-        result.solved().count()
-    );
+    let solved = result.iter().filter(Result::is_ok).count();
+    assert!(solved * 2 > problems.len(), "only {solved} solved");
 }

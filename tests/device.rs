@@ -10,9 +10,9 @@ use std::f32::consts::{FRAC_PI_2, PI};
 use batchplan::rng::Rng;
 use batchplan::{
     AttachedObject, CollisionWeights, Device, Error, Goal, GripperCalibration, Hand,
-    HandConstraint, Held, IkOptions, IkProblem, IkResult, JoinOptions, JointState, Obstacle,
-    ObstacleId, Place, PlanOptions, PlanProblem, Pose, Pull, RestOptions, RestProblem, Robot,
-    RobotOptions, RrtOptions, Screw, SdfGrid, Sequence, ServoOptions, ShortcutOptions,
+    HandConstraint, Held, IkOptions, IkProblem, IkResult, IkSeed, JoinOptions, JointState,
+    Obstacle, ObstacleId, Place, PlanOptions, PlanProblem, Pose, Pull, RestOptions, RestProblem,
+    Robot, RobotOptions, RrtOptions, Screw, SdfGrid, Sequence, ServoOptions, ShortcutOptions,
     SphereOptions, StartMotion, Surface, SurfaceGraspOptions, TaskOptions, ToolPathOptions, Touch,
     Trajectory, Turn, World, WorldId, WorldPart,
 };
@@ -428,7 +428,7 @@ fn malformed_batches_are_errors_on_every_device() {
         (finest.rrt.resolution, finest.shortcut.resolution) = (1e-4, 1e-4);
         let planned = batchplan::plan(&d, &worlds, &[reach], &finest).unwrap();
         assert!(
-            planned.best(0).is_some(),
+            planned.get(0).is_ok(),
             "{name}: no path at the finest spacing"
         );
         // Motions that do not meet are not joined into one that jumps.
@@ -948,7 +948,11 @@ fn obstacles_of_no_size_are_measured_and_kept_out_of_on_every_device() {
             .evaluate(&worlds, &item_world, &q, &CollisionWeights::NONE)
             .unwrap();
         let ik = batchplan::solve_ik(&d, &worlds, &seeded, &unmoved).unwrap();
-        assert_eq!(ik.q, q, "{name}: IK left its seeds where they start");
+        assert_eq!(
+            configurations(&ik),
+            q,
+            "{name}: IK left its seeds where they start"
+        );
         for (i, &c) in expected.iter().enumerate() {
             let shape = shapes[item_world[i].0].0;
             let measured = exact.world_clearance[i];
@@ -956,7 +960,9 @@ fn obstacles_of_no_size_are_measured_and_kept_out_of_on_every_device() {
                 (measured - c).abs() < 2e-5,
                 "{name}: {shape}: item {i} measured {measured} m from it, {c} m by its closed form"
             );
-            let (scalar, lanes) = (checked.world_clearance[i], ik.world_clearance[i]);
+            // One seed each: problem `i`'s is item `i`.
+            let lanes = ik.seeds(i).next().unwrap().world_clearance;
+            let scalar = checked.world_clearance[i];
             assert!(
                 (scalar - lanes).abs() < 2e-5 && (scalar < 0.0) == (c < 0.0),
                 "{name}: {shape}: item {i} {scalar} m checked, {lanes} m by IK, {c} m by its \
@@ -998,8 +1004,9 @@ fn obstacles_of_no_size_are_measured_and_kept_out_of_on_every_device() {
         let problem = PlanProblem::new(start.clone(), goal.clone());
         let result = batchplan::plan(&d, &worlds, &[problem], &PlanOptions::default()).unwrap();
         let path = result
-            .best(0)
-            .unwrap_or_else(|| panic!("{name}: {:?}", result.failures[0]));
+            .get(0)
+            .unwrap_or_else(|why| panic!("{name}: {why}"))
+            .path;
         let samples = Trajectory::try_new(&robot, path, 1.0)
             .unwrap()
             .sample(1000.0)
@@ -1236,7 +1243,9 @@ fn warming_up_builds_what_first_calls_would_and_changes_no_result() {
         let worlds = d.upload(&scene).unwrap();
         let plans = batchplan::plan(d, &worlds, problems, &o).unwrap();
         let ik = batchplan::solve_ik(d, &worlds, &goals, &IkOptions::default()).unwrap();
-        (plans.paths, plans.valid, ik.q)
+        let seeds = (0..plans.len()).flat_map(|p| plans.seeds(p));
+        let paths: Vec<_> = seeds.map(|seed| (seed.path.to_vec(), seed.valid)).collect();
+        (paths, configurations(&ik))
     };
     let mut fresh = common::devices(&robot);
     for (cold, warm) in fresh.drain(..).zip(common::devices(&robot)) {
@@ -1269,27 +1278,25 @@ fn ik_reports_the_clearances_evaluate_finds() {
             (IkOptions::default(), 48),
         ] {
             let ik = batchplan::solve_ik(&d, &worlds, &problems[..count], &o).unwrap();
-            let items = ik.q.len() / robot.dof();
+            let q = configurations(&ik);
+            let items = q.len() / robot.dof();
             let e = d
                 .evaluate(
                     &worlds,
                     &vec![WorldId(0); items],
-                    &ik.q,
+                    &q,
                     &CollisionWeights::NONE,
                 )
                 .unwrap();
+            let (world, own): (Vec<f32>, Vec<f32>) = every_seed(&ik)
+                .map(|seed| (seed.world_clearance, seed.self_clearance))
+                .unzip();
             let close = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-6);
             let call = format!("{}, {count} problems, step {}", d.name(), o.collision_step);
+            assert!(close(&world, &e.world_clearance), "{call}: world clearance");
+            assert!(close(&own, &e.self_clearance), "{call}: self clearance");
             assert!(
-                close(&ik.world_clearance, &e.world_clearance),
-                "{call}: world clearance"
-            );
-            assert!(
-                close(&ik.self_clearance, &e.self_clearance),
-                "{call}: self clearance"
-            );
-            assert!(
-                !close(&ik.world_clearance, &ik.self_clearance),
+                !close(&world, &own),
                 "world and self clearance should differ"
             );
         }
@@ -1382,7 +1389,6 @@ fn evaluation_does_not_depend_on_the_batch() {
 #[test]
 fn ik_steps_move_a_seed_or_leave_it_at_rest() {
     let robot = common::panda().unwrap();
-    let n = robot.dof();
     let scene = [common::tabletop(&mut Rng::new(4))];
     let mut rng = Rng::new(9);
     let problems: Vec<IkProblem> = (0..8)
@@ -1397,17 +1403,18 @@ fn ik_steps_move_a_seed_or_leave_it_at_rest() {
                 screening: 0,
                 ..IkOptions::default()
             };
-            batchplan::solve_ik(&d, &worlds, &problems, &o).unwrap().q
+            batchplan::solve_ik(&d, &worlds, &problems, &o).unwrap()
         };
         let (mut rested, mut moved) = (0, 0);
         for steps in [10, 30, 60] {
             let (before, one_more) = (after(steps), after(steps + 1));
-            for (seed, (a, b)) in before.chunks(n).zip(one_more.chunks(n)).enumerate() {
-                let step = a
-                    .iter()
-                    .zip(b)
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0, f32::max);
+            let seeds = every_seed(&before).zip(every_seed(&one_more));
+            for (seed, (a, b)) in seeds.enumerate() {
+                let step =
+                    a.q.iter()
+                        .zip(b.q)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0, f32::max);
                 assert!(
                     step == 0.0 || step > 1e-6,
                     "{}: step {} moves seed {seed} by {step} rad",
@@ -1424,25 +1431,29 @@ fn ik_steps_move_a_seed_or_leave_it_at_rest() {
         if d.name().starts_with("cpu") {
             let (ended, one_more) = (after(60), after(61));
             let mut again = 0;
-            for (seed, (a, b)) in ended.chunks(n).zip(one_more.chunks(n)).enumerate() {
-                if a != b {
-                    continue;
+            for (p, problem) in problems.iter().enumerate() {
+                let seeds = ended.seeds(p).zip(one_more.seeds(p));
+                for (seed, (a, b)) in seeds.enumerate() {
+                    if a.q != b.q {
+                        continue;
+                    }
+                    let from = IkProblem {
+                        seed: Some(a.q.to_vec()),
+                        ..problem.clone()
+                    };
+                    let one = IkOptions {
+                        seeds: 1,
+                        iterations: 1,
+                        ..IkOptions::default()
+                    };
+                    let stepped = batchplan::solve_ik(&d, &worlds, &[from], &one).unwrap();
+                    assert_eq!(
+                        stepped.seeds(0).next().unwrap().q,
+                        a.q,
+                        "a step moves seed {seed} of problem {p}, which the CPU stopped"
+                    );
+                    again += 1;
                 }
-                let from = IkProblem {
-                    seed: Some(a.to_vec()),
-                    ..problems[seed / IkOptions::default().seeds].clone()
-                };
-                let one = IkOptions {
-                    seeds: 1,
-                    iterations: 1,
-                    ..IkOptions::default()
-                };
-                let stepped = batchplan::solve_ik(&d, &worlds, &[from], &one).unwrap();
-                assert_eq!(
-                    stepped.q, a,
-                    "a step moves seed {seed}, which the CPU stopped"
-                );
-                again += 1;
             }
             assert!(again > 100, "only {again} seeds at rest after 60 steps");
         }
@@ -1491,11 +1502,16 @@ fn ik_without_the_push_reads_nothing_of_the_call_before() {
         };
         let pushed = solve(&used, &IkOptions::default());
         // Collisions the choice would count, were it to read them.
-        let colliding = (0..pushed.success.len())
-            .filter(|&i| pushed.world_clearance[i] < 0.0 || pushed.self_clearance[i] < 0.0);
+        let colliding = every_seed(&pushed)
+            .filter(|seed| seed.world_clearance < 0.0 || seed.self_clearance < 0.0);
         assert!(colliding.count() > problems.len(), "{}", used.name());
         let (after, alone) = (solve(&used, &unpushed), solve(&fresh, &unpushed));
-        assert_eq!(after.q, alone.q, "{}", used.name());
+        assert_eq!(
+            configurations(&after),
+            configurations(&alone),
+            "{}",
+            used.name()
+        );
     }
 }
 
@@ -1503,7 +1519,6 @@ fn ik_without_the_push_reads_nothing_of_the_call_before() {
 /// past the screening.
 fn refines_the_nearest(o: IkOptions) {
     let robot = common::panda().unwrap();
-    let n = robot.dof();
     let mut rng = Rng::new(4);
     let scene: Vec<World> = (0..48).map(|_| common::tabletop(&mut rng)).collect();
     let problems: Vec<IkProblem> = scene
@@ -1529,52 +1544,57 @@ fn refines_the_nearest(o: IkOptions) {
             solve(&o),
             solve(&every(o.iterations)),
         );
-        let clear =
-            |i: usize| screened.world_clearance[i] >= 0.0 && screened.self_clearance[i] >= 0.0;
-        let error =
-            |i: usize| screened.position_error[i] + o.rotation_weight * screened.rotation_error[i];
+        let clear = |s: IkSeed<'_>| s.world_clearance >= 0.0 && s.self_clearance >= 0.0;
+        let error = |s: IkSeed<'_>| s.position_error + o.rotation_weight * s.rotation_error;
         // How near a seed that had not arrived was after the screening, as the choice ranks them:
         // where IK pushes, any collision-free seed before any that is not.
-        let cost = |i: usize| {
-            if pushes && !clear(i) {
-                1e6 + error(i)
+        let cost = |s: IkSeed<'_>| {
+            if pushes && !clear(s) {
+                1e6 + error(s)
             } else {
-                error(i)
+                error(s)
             }
         };
         // Arrived, as the choice sees it: collisions count where IK pushes away from them.
-        let arrived = |i: usize| {
-            screened.position_error[i] < o.position_tolerance
-                && screened.rotation_error[i] < o.rotation_tolerance
-                && (clear(i) || !pushes)
+        let arrived = |s: IkSeed<'_>| {
+            s.position_error < o.position_tolerance
+                && s.rotation_error < o.rotation_tolerance
+                && (clear(s) || !pushes)
         };
         let (mut went_on, mut colliding) = (0, 0);
         for p in 0..problems.len() {
-            let seeds = p * o.seeds..(p + 1) * o.seeds;
-            let moved = |i: &usize| staged.q[i * n..(i + 1) * n] != screened.q[i * n..(i + 1) * n];
-            let refined: Vec<usize> = seeds.clone().filter(moved).collect();
+            // Each seed as the screening left it; those that went on moved since.
+            let seeds: Vec<_> = screened.seeds(p).collect();
+            let moved = staged
+                .seeds(p)
+                .zip(&seeds)
+                .map(|(after, at)| after.q != at.q);
+            let refined: Vec<usize> = moved
+                .enumerate()
+                .filter_map(|(s, moved)| moved.then_some(s))
+                .collect();
             assert!(
                 refined.len() <= o.kept,
                 "{}: problem {p} refined {refined:?}",
                 d.name()
             );
             assert!(
-                refined.iter().all(|&i| !screened.success[i]),
+                refined.iter().all(|&s| !seeds[s].success),
                 "{}: problem {p} sends on a seed that had arrived",
                 d.name()
             );
-            let farthest = refined.iter().map(|&i| cost(i)).fold(0.0, f32::max);
-            let left = seeds.filter(|i| !refined.contains(i) && !arrived(*i));
+            let farthest = refined.iter().map(|&s| cost(seeds[s])).fold(0.0, f32::max);
+            let left = (0..seeds.len()).filter(|s| !refined.contains(s) && !arrived(seeds[*s]));
             // A seed stuck short of its target does not move when sent on either: only seeds left
             // behind while nearer than one that went on would be a wrong choice.
-            let nearer = left.filter(|&i| cost(i) < farthest).count();
+            let nearer = left.filter(|&s| cost(seeds[s]) < farthest).count();
             assert!(
                 nearer + refined.len() <= o.kept,
                 "{}: problem {p} left {nearer} seeds nearer than one it refined",
                 d.name()
             );
             went_on += refined.len();
-            colliding += refined.iter().filter(|&&i| !clear(i)).count();
+            colliding += refined.iter().filter(|&&s| !clear(seeds[s])).count();
         }
         assert!(
             went_on > problems.len(),
@@ -1588,7 +1608,8 @@ fn refines_the_nearest(o: IkOptions) {
             d.name()
         );
         // The seeds left behind rarely cost a problem its solution.
-        let (staged, full) = (staged.solved().count(), full.solved().count());
+        let solved = |ik: &IkResult| ik.iter().filter(Option::is_some).count();
+        let (staged, full) = (solved(&staged), solved(&full));
         assert!(
             staged + 1 >= full && staged > problems.len() / 2,
             "{}: {staged} problems solved, {full} when every seed takes every step",
@@ -1650,15 +1671,27 @@ fn ik_does_not_depend_on_the_batch() {
             let batch = batchplan::solve_ik(&d, &worlds, &problems, &o).unwrap();
             for (i, p) in problems.iter().enumerate() {
                 let alone = batchplan::solve_ik(&d, &worlds, std::slice::from_ref(p), &o).unwrap();
-                let items = i * o.seeds..(i + 1) * o.seeds;
                 let name = format!("{}, {}: problem {i}", robot.name(), d.name());
-                let joints = &batch.q[items.start * n..items.end * n];
-                assert_eq!(alone.q, joints, "{name}'s joints");
-                let errors = &batch.position_error[items.clone()];
-                assert_eq!(alone.position_error, errors, "{name}'s position errors");
-                let errors = &batch.rotation_error[items.clone()];
-                assert_eq!(alone.rotation_error, errors, "{name}'s rotation errors");
-                assert_eq!(alone.success, batch.success[items], "{name}'s successes");
+                assert_eq!(
+                    each_seed(&alone, 0, |s| s.q),
+                    each_seed(&batch, i, |s| s.q),
+                    "{name}'s joints"
+                );
+                assert_eq!(
+                    each_seed(&alone, 0, |s| s.position_error),
+                    each_seed(&batch, i, |s| s.position_error),
+                    "{name}'s position errors"
+                );
+                assert_eq!(
+                    each_seed(&alone, 0, |s| s.rotation_error),
+                    each_seed(&batch, i, |s| s.rotation_error),
+                    "{name}'s rotation errors"
+                );
+                assert_eq!(
+                    each_seed(&alone, 0, |s| s.success),
+                    each_seed(&batch, i, |s| s.success),
+                    "{name}'s successes"
+                );
             }
             // Unmoved, each seed is where it starts: problems that differ start from random seeds
             // of their own, and a problem given twice from the same ones.
@@ -1669,13 +1702,12 @@ fn ik_does_not_depend_on_the_batch() {
                 problems[0].clone(),
             ];
             let starts = batchplan::solve_ik(&d, &worlds, &twice, &unmoved).unwrap();
-            let random = |problem: usize| starts.solution(problem * o.seeds + 1).to_vec();
+            let random = |problem: usize| starts.seeds(problem).nth(1).unwrap().q.to_vec();
             assert_ne!(random(0), random(1), "{}", d.name());
             assert_eq!(random(0), random(2), "{}", d.name());
         }
     }
     let robot = common::panda().unwrap();
-    let n = robot.dof();
     let mut rng = Rng::new(9);
     // Forty problems of 64 seeds share a GPU's lanes as eighty do not: beside thirty-two past
     // reach (64 problems = 4,096 seeds) those in reach keep the shared lanes and match `alone` to
@@ -1725,21 +1757,17 @@ fn ik_does_not_depend_on_the_batch() {
         // CPU to the bit and on a GPU within 1e-4.
         let cpu = d.name().starts_with("cpu");
         let alike = |a: &IkResult, at: usize, b: &IkResult, bt: usize| {
-            let (ai, bi) = (
-                at * a.seeds..(at + 1) * a.seeds,
-                bt * b.seeds..(bt + 1) * b.seeds,
-            );
             assert_eq!(
-                a.q[ai.start * n..ai.end * n],
-                b.q[bi.start * n..bi.end * n],
+                each_seed(a, at, |s| s.q),
+                each_seed(b, bt, |s| s.q),
                 "{}: problem {at} against {bt}",
                 d.name()
             );
-            let fields = [
-                (&a.position_error, &b.position_error),
-                (&a.rotation_error, &b.rotation_error),
-                (&a.world_clearance, &b.world_clearance),
-                (&a.self_clearance, &b.self_clearance),
+            let fields: [fn(IkSeed<'_>) -> f32; 4] = [
+                |s| s.position_error,
+                |s| s.rotation_error,
+                |s| s.world_clearance,
+                |s| s.self_clearance,
             ];
             let close = |x: f32, y: f32| {
                 if cpu {
@@ -1748,16 +1776,20 @@ fn ik_does_not_depend_on_the_batch() {
                     (x - y).abs() <= 1e-4 * x.abs().max(1.0)
                 }
             };
-            for (fa, fb) in fields {
-                let pairs = fa[ai.clone()].iter().zip(&fb[bi.clone()]);
+            for field in fields {
+                let pairs: Vec<_> = a.seeds(at).map(field).zip(b.seeds(bt).map(field)).collect();
                 assert!(
-                    pairs.clone().all(|(&x, &y)| close(x, y)),
-                    "{}: problem {at} against {bt}: {:?}",
-                    d.name(),
-                    pairs.collect::<Vec<_>>()
+                    pairs.iter().all(|&(x, y)| close(x, y)),
+                    "{}: problem {at} against {bt}: {pairs:?}",
+                    d.name()
                 );
             }
-            assert_eq!(a.success[ai], b.success[bi], "{}", d.name());
+            assert_eq!(
+                each_seed(a, at, |s| s.success),
+                each_seed(b, bt, |s| s.success),
+                "{}",
+                d.name()
+            );
         };
         for (i, p) in problems.iter().enumerate() {
             let alone = batchplan::solve_ik(&d, &worlds, std::slice::from_ref(p), &o).unwrap();
@@ -1849,28 +1881,30 @@ fn ik_does_not_depend_on_the_batch() {
             alike(&odd_near, i, &odd_mixed, 2 * i);
             alike(&odd_past, i, &odd_mixed, 2 * i + 1);
         }
-        let why = batchplan::ik::failures(&d, &worlds, &solved, &unpushed).unwrap();
+        let why = batchplan::ik::failures(&d, &worlds, &beside, &solved, &unpushed).unwrap();
         for k in (1..beside.len()).step_by(2) {
             let target = beside[k].targets[0].expect("a target");
-            let items = k * o.seeds..(k + 1) * o.seeds;
             assert_eq!(
-                mixed.solution(items.start),
+                mixed.seeds(k).next().unwrap().q,
                 robot.default_q(),
                 "seed 0 unmoved"
             );
-            let off = |item: usize| {
-                let at = robot.ee_pose(mixed.solution(item), Hand(0));
-                at.position.distance(target.position)
-            };
-            for item in items.clone() {
-                let measured = (off(item) - mixed.position_error[item]).abs() < 1e-5;
-                assert!(measured && !mixed.success[item], "{}: {item}", d.name());
+            for (s, seed) in mixed.seeds(k).enumerate() {
+                let off = robot
+                    .ee_pose(seed.q, Hand(0))
+                    .position
+                    .distance(target.position);
+                let measured = (off - seed.position_error).abs() < 1e-5;
+                assert!(
+                    measured && !seed.success,
+                    "{}: problem {k}, seed {s}",
+                    d.name()
+                );
             }
             // The reasons solve it without the bound: the hand comes nearer than any seed starts.
-            let (unmoved, drawn) = (&solved.q[items.start * n..items.end * n], &mixed.q);
             assert_eq!(
-                unmoved,
-                &drawn[items.start * n..items.end * n],
+                each_seed(&solved, k, |s| s.q),
+                each_seed(&mixed, k, |s| s.q),
                 "{}: seeds that take no steps feel no push",
                 d.name()
             );
@@ -1879,7 +1913,9 @@ fn ik_does_not_depend_on_the_batch() {
             };
             // Nearest as `failures` ranks them: position error plus weighted rotation error.
             let error = |p: f32, r: f32| p + o.rotation_weight * r;
-            let starts = items.map(|i| error(mixed.position_error[i], mixed.rotation_error[i]));
+            let starts = mixed
+                .seeds(k)
+                .map(|seed| error(seed.position_error, seed.rotation_error));
             let nearest = starts.fold(f32::INFINITY, f32::min);
             let residual = error(hands[0].position_error, hands[0].rotation_error);
             assert!(
@@ -1890,11 +1926,11 @@ fn ik_does_not_depend_on_the_batch() {
         }
         let ik = batchplan::solve_ik(&d, &worlds, &tools, &unpushed).unwrap();
         assert!(
-            ik.best(0).is_some(),
+            ik.get(0).is_some(),
             "{}: the hand reaches its pose",
             d.name()
         );
-        let why = batchplan::ik::failures(&d, &worlds, &ik, &unpushed).unwrap();
+        let why = batchplan::ik::failures(&d, &worlds, &tools, &ik, &unpushed).unwrap();
         let Some(batchplan::IkFailure::Unreachable { hands }) = &why[1] else {
             panic!(
                 "{}: the hand's pose is out of reach: {:?}",
@@ -1904,13 +1940,10 @@ fn ik_does_not_depend_on_the_batch() {
         };
         // The tool frame where each seed starts, as the reasons measure it: none is where they
         // leave the tool.
-        let tool_at = |item: usize| {
-            robot
-                .ee_pose(ik.solution(item), Hand(0))
-                .mul_pose(tool(-1.0))
-        };
-        let mut starts =
-            (o.seeds..2 * o.seeds).map(|i| tool_at(i).position.distance(near.position));
+        let tool_at = |q: &[f32]| robot.ee_pose(q, Hand(0)).mul_pose(tool(-1.0));
+        let mut starts = ik
+            .seeds(1)
+            .map(|seed| tool_at(seed.q).position.distance(near.position));
         assert!(
             !starts.any(|off| (off - hands[0].position_error).abs() < 1e-5),
             "{}: {hands:?}",
@@ -1966,10 +1999,7 @@ fn ik_does_not_depend_on_the_batch() {
             for p in (0..count).step_by(2).chain([1]) {
                 assert!(same_bits(&reference, p, &mixed, p), "{name}: problem {p}");
             }
-            let moved = |p: usize| {
-                let items = p * o.seeds * n..(p + 1) * o.seeds * n;
-                mixed.q[items.clone()] != drawn.q[items]
-            };
+            let moved = |p: usize| each_seed(&mixed, p, |s| s.q) != each_seed(&drawn, p, |s| s.q);
             assert!(moved(1), "{name}: the hand's pose is in reach");
             for (j, problem) in past.iter().enumerate() {
                 let p = 2 * j + 3;
@@ -1977,14 +2007,14 @@ fn ik_does_not_depend_on_the_batch() {
                 assert!(!moved(p), "{name}: problem {p} takes no steps");
                 let target = problem.targets[0].expect("a target");
                 let tool = problem.tool_offsets.first().copied().flatten();
-                for item in p * o.seeds..(p + 1) * o.seeds {
-                    let at = robot.ee_pose(mixed.solution(item), Hand(0));
+                for (s, seed) in mixed.seeds(p).enumerate() {
+                    let at = robot.ee_pose(seed.q, Hand(0));
                     let at = at.mul_pose(tool.unwrap_or(Pose::IDENTITY));
                     let off = at.position.distance(target.position);
                     assert!(
-                        (off - mixed.position_error[item]).abs() < 1e-5,
-                        "{name}: problem {p}, seed {item} measured {}, {off} off",
-                        mixed.position_error[item]
+                        (off - seed.position_error).abs() < 1e-5,
+                        "{name}: problem {p}, seed {s} measured {}, {off} off",
+                        seed.position_error
                     );
                 }
             }
@@ -2019,7 +2049,7 @@ fn ik_does_not_depend_on_the_batch() {
         let few = batchplan::solve_ik(&d, &worlds, &beside[..4], &o).unwrap();
         let many = batchplan::solve_ik(&d, &worlds, &beside, &o).unwrap();
         // With no weights, a self-clearance below zero is a pair of spheres'.
-        let spheres = unmoved_past.self_clearance.iter().filter(|&&s| s < 0.0);
+        let spheres = every_seed(&unmoved_past).filter(|seed| seed.self_clearance < 0.0);
         assert!(spheres.count() > 100, "{}", d.name());
         let differ = (0..64).filter(|&j| !same_bits(&only_past, j, &unmoved_past, j));
         assert_eq!(differ.count(), 0, "{}: problems of 64 differ", d.name());
@@ -2065,29 +2095,32 @@ fn ik_does_not_depend_on_the_batch() {
 /// Whether problem `at` of `a` and problem `bt` of `b` come back alike to the bit: joints, both
 /// errors, both clearances and success.
 fn same_bits(a: &IkResult, at: usize, b: &IkResult, bt: usize) -> bool {
-    let (ai, bi) = (
-        at * a.seeds..(at + 1) * a.seeds,
-        bt * b.seeds..(bt + 1) * b.seeds,
-    );
-    let n = a.dof;
-    let bits = |x: &[f32], y: &[f32]| {
-        x.iter()
-            .map(|v| v.to_bits())
-            .eq(y.iter().map(|v| v.to_bits()))
+    let bits = |seed: IkSeed<'_>| {
+        let measured = [
+            seed.position_error,
+            seed.rotation_error,
+            seed.world_clearance,
+            seed.self_clearance,
+        ];
+        let values = seed.q.iter().chain(&measured).map(|v| v.to_bits());
+        (values.collect::<Vec<_>>(), seed.success)
     };
-    let fields = [
-        (&a.position_error, &b.position_error),
-        (&a.rotation_error, &b.rotation_error),
-        (&a.world_clearance, &b.world_clearance),
-        (&a.self_clearance, &b.self_clearance),
-    ];
-    bits(
-        &a.q[ai.start * n..ai.end * n],
-        &b.q[bi.start * n..bi.end * n],
-    ) && fields
-        .iter()
-        .all(|(x, y)| bits(&x[ai.clone()], &y[bi.clone()]))
-        && a.success[ai] == b.success[bi]
+    a.seeds(at).map(bits).eq(b.seeds(bt).map(bits))
+}
+
+/// Every seed of every problem of `ik`, problem by problem.
+fn every_seed(ik: &IkResult) -> impl Iterator<Item = IkSeed<'_>> {
+    (0..ik.len()).flat_map(move |p| ik.seeds(p))
+}
+
+/// Every seed's configuration, problem by problem (`[problems, seeds, dof]`).
+fn configurations(ik: &IkResult) -> Vec<f32> {
+    every_seed(ik).flat_map(|seed| seed.q).copied().collect()
+}
+
+/// What `read` takes of each seed of problem `p` of `ik`, in order.
+fn each_seed<'a, T>(ik: &'a IkResult, p: usize, read: impl Fn(IkSeed<'a>) -> T) -> Vec<T> {
+    ik.seeds(p).map(read).collect()
 }
 
 /// A problem's plan is the same wherever it is in its batch, optimization seeds included: each
@@ -2108,30 +2141,25 @@ fn plans_do_not_depend_on_the_batch() {
         let b = batchplan::plan(&d, &worlds, &reversed, &o).unwrap();
         // Without a budget, the same every run.
         let again = batchplan::plan(&d, &worlds, &problems, &o).unwrap();
-        assert_eq!(
-            a.paths,
-            again.paths,
-            "{}: paths differ between runs",
-            d.name()
-        );
-        assert_eq!((&a.valid, &a.length), (&again.valid, &again.length));
-        let seeds = a.seeds;
+        for i in 0..problems.len() {
+            assert_eq!(
+                a.seeds(i).collect::<Vec<_>>(),
+                again.seeds(i).collect::<Vec<_>>(),
+                "{}: problem {i}'s paths differ between runs",
+                d.name()
+            );
+        }
         // The last seed bends through a random via point; problems searched straight have none.
         let bent = (0..problems.len())
-            .filter(|&i| !a.paths[i * seeds + seeds - 1].is_empty())
+            .filter(|&i| !a.seeds(i).last().unwrap().path.is_empty())
             .count();
         assert!(bent > 2, "{}: {bent} problems optimized", d.name());
         for i in 0..problems.len() {
             let j = problems.len() - 1 - i;
-            for s in 0..seeds {
-                let (x, y) = (i * seeds + s, j * seeds + s);
-                assert_eq!(
-                    a.paths[x],
-                    b.paths[y],
-                    "{}: problem {i}, seed {s}",
-                    d.name()
-                );
-                assert_eq!((a.valid[x], a.length[x]), (b.valid[y], b.length[y]));
+            let seeds = a.seeds(i).zip(b.seeds(j));
+            for (s, (x, y)) in seeds.enumerate() {
+                assert_eq!(x.path, y.path, "{}: problem {i}, seed {s}", d.name());
+                assert_eq!((x.valid, x.length), (y.valid, y.length));
             }
         }
     }
@@ -2163,8 +2191,9 @@ fn obstacle_free_worlds_work_on_every_device() {
         )
         .unwrap();
         let goal = ik
-            .best(0)
+            .get(0)
             .unwrap_or_else(|| panic!("{name}: reachable target unsolved"))
+            .best()
             .to_vec();
         let result = batchplan::plan(
             &d,
@@ -2174,14 +2203,14 @@ fn obstacle_free_worlds_work_on_every_device() {
         )
         .unwrap();
         assert!(
-            result.best(0).is_some(),
+            result.get(0).is_ok(),
             "{name}: no valid plan in an empty world"
         );
     }
 }
 
 #[test]
-fn results_keep_the_worlds_of_their_problems() {
+fn each_answer_is_planned_in_its_problems_world() {
     // Two targets in world 1 and one in world 0: problem index != world index.
     let robot = common::panda().unwrap();
     let mut rng = Rng::new(21);
@@ -2198,12 +2227,13 @@ fn results_keep_the_worlds_of_their_problems() {
     for d in common::devices(&robot) {
         let worlds = d.upload(&scene).unwrap();
         let ik = batchplan::solve_ik(&d, &worlds, &goals, &IkOptions::default()).unwrap();
-        assert_eq!(ik.problems.len(), goals.len());
-        let problems: Vec<PlanProblem> = ik
-            .solved()
-            .map(|s| PlanProblem {
-                world: s.problem.world,
-                ..PlanProblem::new(robot.default_q(), s.solution)
+        assert_eq!(ik.len(), goals.len());
+        let solved = goals.iter().zip(ik.iter());
+        let problems: Vec<PlanProblem> = solved
+            .filter_map(|(goal, solutions)| Some((goal, solutions?)))
+            .map(|(goal, solutions)| PlanProblem {
+                world: goal.world,
+                ..PlanProblem::new(robot.default_q(), solutions.best())
             })
             .collect();
         assert!(
@@ -2212,21 +2242,24 @@ fn results_keep_the_worlds_of_their_problems() {
             d.name()
         );
         let result = batchplan::plan(&d, &worlds, &problems, &PlanOptions::default()).unwrap();
+        let solved: Vec<_> = (result.iter().enumerate())
+            .filter_map(|(i, planned)| Some((i, planned.ok()?)))
+            .collect();
         assert!(
-            result.solved().any(|s| WorldId(s.index) != s.problem.world),
+            solved.iter().any(|&(i, _)| WorldId(i) != problems[i].world),
             "{}: no solved problem whose index differs from its world",
             d.name()
         );
-        for s in result.solved() {
-            assert_eq!(s.problem.world, problems[s.index].world);
+        for (i, planned) in solved {
+            let world = problems[i].world;
             // Every reported path is collision-free in its own world along its whole length.
             let n = robot.dof();
-            let trajectory = Trajectory::try_new(&robot, s.solution, 1.0).unwrap();
+            let trajectory = Trajectory::try_new(&robot, planned.path, 1.0).unwrap();
             let q = trajectory
                 .sample(32.0 / trajectory.knot_interval)
                 .unwrap()
                 .positions;
-            let item_world = vec![s.problem.world; q.len() / n];
+            let item_world = vec![world; q.len() / n];
             let e = cpu
                 .evaluate(&on_cpu, &item_world, &q, &CollisionWeights::NONE)
                 .unwrap();
@@ -2234,7 +2267,7 @@ fn results_keep_the_worlds_of_their_problems() {
                 (0..item_world.len()).all(|i| e.collision_free(i)),
                 "{}: path collides in world {}",
                 d.name(),
-                s.problem.world.0
+                world.0
             );
         }
     }
@@ -2282,16 +2315,17 @@ fn trajopt_smoothness_gradient_matches_its_cost() {
     };
     for d in common::devices(&robot) {
         let worlds = d.upload(&scene).unwrap();
-        let seed = batchplan::plan(&d, &worlds, &problems, &PlanOptions { iterations: 0, ..o })
-            .unwrap()
-            .paths;
-        let stepped = batchplan::plan(&d, &worlds, &problems, &PlanOptions { iterations: 1, ..o })
-            .unwrap()
-            .paths;
+        let seed =
+            batchplan::plan(&d, &worlds, &problems, &PlanOptions { iterations: 0, ..o }).unwrap();
+        let stepped =
+            batchplan::plan(&d, &worlds, &problems, &PlanOptions { iterations: 1, ..o }).unwrap();
         // Optimized seed 2's path, bent through a via point (seed 0 is the searched path, seed 1
         // the straight line), after the searched path. Only control points 3..points - 3 move.
         let points = o.control_points;
-        let (seed, stepped) = (&seed[3], &stepped[3]);
+        let (seed, stepped) = (
+            seed.seeds(0).nth(3).unwrap().path,
+            stepped.seeds(0).nth(3).unwrap().path,
+        );
         let path: Vec<f64> = seed.iter().map(|&v| f64::from(v)).collect();
         let free = 3 * n..(points - 3) * n;
         let fd: Vec<f64> = free
@@ -2407,14 +2441,15 @@ fn trajopt_collision_gradient_matches_its_cost() {
     let on_cpu = cpu.upload(&scene).unwrap();
     for d in common::devices(&robot) {
         let worlds = d.upload(&scene).unwrap();
-        let seed = batchplan::plan(&d, &worlds, &problems, &PlanOptions { iterations: 0, ..o })
-            .unwrap()
-            .paths;
-        let stepped = batchplan::plan(&d, &worlds, &problems, &PlanOptions { iterations: 1, ..o })
-            .unwrap()
-            .paths;
+        let seed =
+            batchplan::plan(&d, &worlds, &problems, &PlanOptions { iterations: 0, ..o }).unwrap();
+        let stepped =
+            batchplan::plan(&d, &worlds, &problems, &PlanOptions { iterations: 1, ..o }).unwrap();
         // Optimized seed 0, the straight line through the post, after the (unsolved) searched path.
-        let (seed, stepped) = (&seed[1], &stepped[1]);
+        let (seed, stepped) = (
+            seed.seeds(0).nth(1).unwrap().path,
+            stepped.seeds(0).nth(1).unwrap().path,
+        );
         let path: Vec<f64> = seed.iter().map(|&v| f64::from(v)).collect();
         let free: Vec<usize> = (3 * n..(points - 3) * n).collect();
         // Central differences at two step sizes: the cost is only piecewise smooth (obstacle
@@ -2518,8 +2553,10 @@ fn reaches_replan_mid_motion_at_full_speed() {
     .unwrap();
     let mut state = JointState::new(n);
     let (mut moving, mut states) = (vec![], vec![]);
-    for s in rest.solved() {
-        let trajectory = Trajectory::try_new(&robot, s.solution, 1.0).unwrap();
+    let solved = (rest.iter().zip(&problems))
+        .filter_map(|(planned, problem)| Some((planned.ok()?, problem)));
+    for (planned, problem) in solved {
+        let trajectory = Trajectory::try_new(&robot, planned.path, 1.0).unwrap();
         trajectory.at(0.4 * trajectory.duration(), &mut state);
         if state.velocity.iter().fold(0.0f32, |m, v| m.max(v.abs())) < 1.5 {
             continue;
@@ -2531,7 +2568,7 @@ fn reaches_replan_mid_motion_at_full_speed() {
         moving.push(PlanProblem {
             start: state.position.clone(),
             start_motion: Some(motion),
-            ..s.problem.clone()
+            ..problem.clone()
         });
         states.push(state.clone());
     }
@@ -2539,7 +2576,9 @@ fn reaches_replan_mid_motion_at_full_speed() {
     for d in common::devices(&robot) {
         let worlds = d.upload(&scene).unwrap();
         let result = batchplan::plan(&d, &worlds, &moving, &PlanOptions::default()).unwrap();
-        let solved: Vec<_> = result.solved().collect();
+        let solved: Vec<_> = (result.iter().enumerate())
+            .filter_map(|(i, planned)| Some((i, planned.ok()?)))
+            .collect();
         eprintln!(
             "{}: {} of {} replanned at full speed",
             d.name(),
@@ -2555,10 +2594,11 @@ fn reaches_replan_mid_motion_at_full_speed() {
             solved.len(),
             moving.len()
         );
-        for s in solved {
-            let motion = s.problem.start_motion.as_ref().unwrap();
-            let trajectory = Trajectory::moving(&robot, s.solution, motion).unwrap();
-            trajectory.check_from(&robot, &states[s.index]).unwrap();
+        for (i, planned) in solved {
+            let problem = &moving[i];
+            let motion = problem.start_motion.as_ref().unwrap();
+            let trajectory = Trajectory::moving(&robot, planned.path, motion).unwrap();
+            trajectory.check_from(&robot, &states[i]).unwrap();
             assert!(
                 matches!(trajectory.check(&robot), Err(Error::Unsafe(_))),
                 "{}: a moving start passes as rest",
@@ -2567,7 +2607,7 @@ fn reaches_replan_mid_motion_at_full_speed() {
             trajectory.at(trajectory.duration(), &mut state);
             assert_eq!(
                 state.position,
-                s.problem.goal.joints().unwrap(),
+                problem.goal.joints().unwrap(),
                 "{}",
                 d.name()
             );
@@ -2638,11 +2678,7 @@ fn a_robot_mounted_on_a_table_is_not_in_collision_with_it() {
         assert!(!e.collision_free(1), "{}: the pin should collide", d.name());
         let problem = PlanProblem::new(robot.default_q(), goal.clone());
         let result = batchplan::plan(&d, &worlds, &[problem], &PlanOptions::default()).unwrap();
-        assert!(
-            result.best(0).is_some(),
-            "{}: no plan on the table",
-            d.name()
-        );
+        assert!(result.get(0).is_ok(), "{}: no plan on the table", d.name());
     }
 }
 
@@ -2688,12 +2724,13 @@ fn ik_takes_a_continuous_joint_past_a_turn_on_every_device() {
         let worlds = d.upload(&[World::default()]).unwrap();
         let ik = batchplan::solve_ik(&d, &worlds, std::slice::from_ref(&problem), &one_seed);
         let ik = ik.unwrap();
-        let q = ik.solution(0);
+        let only = ik.seeds(0).next().unwrap();
+        let q = only.q;
         assert!(
-            ik.success[0] && (q[0] - there[0]).abs() < 0.02 && (q[1] - there[1]).abs() < 0.02,
+            only.success && (q[0] - there[0]).abs() < 0.02 && (q[1] - there[1]).abs() < 0.02,
             "{}: solved {q:?}, success {}",
             d.name(),
-            ik.success[0]
+            only.success
         );
     }
 }
@@ -2731,8 +2768,9 @@ fn seeded_ik_stays_on_the_branch_it_starts_from() {
         };
         let ik = batchplan::solve_ik(&d, &worlds, &[seeded], &one_seed).unwrap();
         let q = ik
-            .nearest(0, &here)
-            .unwrap_or_else(|| panic!("{}: no solution from the seed", d.name()));
+            .get(0)
+            .unwrap_or_else(|| panic!("{}: no solution from the seed", d.name()))
+            .nearest(&here);
         let moved: f32 = q
             .iter()
             .zip(&here)
@@ -2743,7 +2781,10 @@ fn seeded_ik_stays_on_the_branch_it_starts_from() {
         // Unseeded, the one seed starts from the default configuration and ends elsewhere.
         let ik = batchplan::solve_ik(&d, &worlds, &[IkProblem::new(target)], &one_seed).unwrap();
         let elsewhere = ik
-            .solution(0)
+            .seeds(0)
+            .next()
+            .unwrap()
+            .q
             .iter()
             .zip(&here)
             .map(|(a, b)| (a - b).powi(2))
@@ -2863,22 +2904,23 @@ fn unmoved_optimized_seeds_are_valid_where_their_searched_splines_are() {
             let result = batchplan::plan(&d, &worlds, problems, o).unwrap();
             let mut compared = 0;
             for p in 0..problems.len() {
-                let (spline, seed) = (2 * p, 2 * p + 1);
+                let (spline, seed) = (
+                    result.seeds(p).next().unwrap(),
+                    result.seeds(p).nth(1).unwrap(),
+                );
                 // Problems searched straight are not optimized.
-                if !result.valid[spline] || result.paths[seed].is_empty() {
+                if !spline.valid || seed.path.is_empty() {
                     continue;
                 }
                 compared += 1;
                 assert!(
-                    result.paths[seed] == result.paths[spline]
-                        && result.valid[seed]
-                        && result.length[seed] == result.length[spline],
+                    seed.path == spline.path && seed.valid && seed.length == spline.length,
                     "{}, {case}: problem {p}'s searched spline is valid at {} rad; its unmoved copy \
                      valid {} at {} rad",
                     d.name(),
-                    result.length[spline],
-                    result.valid[seed],
-                    result.length[seed]
+                    spline.length,
+                    seed.valid,
+                    seed.length
                 );
             }
             assert!(compared > 0, "{}, {case}: nothing optimized", d.name());
@@ -2937,7 +2979,6 @@ fn optimized_seeds_are_valid_where_they_keep_the_spline_margin() {
         iterations: 30,
         ..Default::default()
     };
-    let seeds = 1 + o.seeds;
     let (k, spacing) = (o.validate_substeps, o.shortcut.resolution);
     let near = CollisionWeights {
         margin: 0.01,
@@ -2947,36 +2988,38 @@ fn optimized_seeds_are_valid_where_they_keep_the_spline_margin() {
         let worlds = d.upload(std::slice::from_ref(&slab)).unwrap();
         let result = batchplan::plan(&d, &worlds, &under, &o).unwrap();
         let (mut kept, mut short) = (0, 0);
-        let optimized = (0..result.paths.len()).filter(|&i| i % seeds > 0);
-        for item in optimized.filter(|&i| !result.paths[i].is_empty()) {
-            let q = checked_samples(&result.paths[item], n, k, spacing);
-            let items = q.len() / n;
-            let e = d
-                .evaluate(&worlds, &vec![WorldId(0); items], &q, &near)
-                .unwrap();
-            let ends = [&q[..n], &q[q.len() - n..]];
-            let (mut excess, mut clear) = (f32::INFINITY, true);
-            for (i, s) in q.chunks(n).enumerate() {
-                let from_end = apart(s, ends[0]).min(apart(s, ends[1]));
-                let margin = MARGIN * (from_end / o.shortcut.clearance_ramp).min(1.0);
-                let (world, own) = (e.world_clearance[i], e.self_clearance[i]);
-                excess = excess.min((world - margin).min(own));
-                clear &= world >= 0.0 && own >= 0.0;
+        for p in 0..result.len() {
+            // Seed 0 is the searched path.
+            let optimized =
+                (result.seeds(p).enumerate().skip(1)).filter(|(_, seed)| !seed.path.is_empty());
+            for (index, seed) in optimized {
+                let q = checked_samples(seed.path, n, k, spacing);
+                let items = q.len() / n;
+                let e = d
+                    .evaluate(&worlds, &vec![WorldId(0); items], &q, &near)
+                    .unwrap();
+                let ends = [&q[..n], &q[q.len() - n..]];
+                let (mut excess, mut clear) = (f32::INFINITY, true);
+                for (i, s) in q.chunks(n).enumerate() {
+                    let from_end = apart(s, ends[0]).min(apart(s, ends[1]));
+                    let margin = MARGIN * (from_end / o.shortcut.clearance_ramp).min(1.0);
+                    let (world, own) = (e.world_clearance[i], e.self_clearance[i]);
+                    excess = excess.min((world - margin).min(own));
+                    clear &= world >= 0.0 && own >= 0.0;
+                }
+                // Rounding decides within a hundredth of a millimeter.
+                if excess.abs() < 1e-5 {
+                    continue;
+                }
+                assert_eq!(
+                    seed.valid,
+                    excess > 0.0,
+                    "{}: problem {p}'s seed {index} keeps {excess} m past the margin",
+                    d.name()
+                );
+                kept += usize::from(excess > 0.0);
+                short += usize::from(excess < 0.0 && clear);
             }
-            // Rounding decides within a hundredth of a millimeter.
-            if excess.abs() < 1e-5 {
-                continue;
-            }
-            assert_eq!(
-                result.valid[item],
-                excess > 0.0,
-                "{}: problem {}'s seed {} keeps {excess} m past the margin",
-                d.name(),
-                item / seeds,
-                item % seeds
-            );
-            kept += usize::from(excess > 0.0);
-            short += usize::from(excess < 0.0 && clear);
         }
         assert!(
             kept > 0 && short > 0,
@@ -2997,10 +3040,10 @@ fn plans_without_seeds_ignore_the_optimization_weights() {
     let worlds = cpu.upload(&scene).unwrap();
     let rest = batchplan::plan(&cpu, &worlds, &problems, &PlanOptions::default()).unwrap();
     let mut state = JointState::new(n);
-    let moving: Vec<PlanProblem> = rest
-        .solved()
-        .map(|s| {
-            let trajectory = Trajectory::try_new(&robot, s.solution, 1.0).unwrap();
+    let moving: Vec<PlanProblem> = (rest.iter().zip(&problems))
+        .filter_map(|(planned, problem)| Some((planned.ok()?, problem)))
+        .map(|(planned, problem)| {
+            let trajectory = Trajectory::try_new(&robot, planned.path, 1.0).unwrap();
             trajectory.at(0.4 * trajectory.duration(), &mut state);
             let motion = StartMotion {
                 velocity: state.velocity.clone(),
@@ -3009,7 +3052,7 @@ fn plans_without_seeds_ignore_the_optimization_weights() {
             PlanProblem {
                 start: state.position.clone(),
                 start_motion: Some(motion),
-                ..s.problem.clone()
+                ..problem.clone()
             }
         })
         .collect();
@@ -3024,8 +3067,11 @@ fn plans_without_seeds_ignore_the_optimization_weights() {
     };
     let a = batchplan::plan(&cpu, &worlds, &moving, &PlanOptions::default()).unwrap();
     let b = batchplan::plan(&cpu, &worlds, &moving, &weighed).unwrap();
-    assert_eq!(
-        a.paths, b.paths,
-        "the optimization's weights changed plans without seeds"
-    );
+    for p in 0..moving.len() {
+        assert_eq!(
+            a.seeds(p).map(|seed| seed.path).collect::<Vec<_>>(),
+            b.seeds(p).map(|seed| seed.path).collect::<Vec<_>>(),
+            "the optimization's weights changed plans without seeds"
+        );
+    }
 }

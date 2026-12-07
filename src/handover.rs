@@ -86,7 +86,7 @@ pub fn handover(
     worlds: &Worlds,
     tasks: &[Handover],
     o: &TaskOptions,
-) -> Result<TaskResult<Handover>> {
+) -> Result<TaskResult> {
     let robot = device.robot();
     let corrected = robot.correct_starts(
         tasks,
@@ -283,10 +283,7 @@ pub fn handover(
     let outcomes = task::choose(device, tasks.len(), &candidates, o, leaves, |_| {
         Ok([None; 3])
     })?;
-    Ok(TaskResult {
-        problems: tasks.to_vec(),
-        outcomes,
-    })
+    Ok(TaskResult { outcomes })
 }
 
 /// Grasps for the hand that takes `held`'s object from the hand that holds it, for

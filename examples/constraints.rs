@@ -27,8 +27,9 @@ use batchplan::{
 /// once timed.
 fn tilts(robot: &Robot, result: &PlanResult) -> Result<Vec<f32>> {
     let mut out = vec![];
-    for s in result.solved() {
-        let samples = Trajectory::try_new(robot, s.solution, 1.0)?.sample(1000.0)?;
+    let solved = result.iter().flatten();
+    for planned in solved {
+        let samples = Trajectory::try_new(robot, planned.path, 1.0)?.sample(1000.0)?;
         let most = samples
             .positions
             .chunks(samples.dof)
@@ -66,14 +67,10 @@ fn timed(
 
 /// The mean length of the shortest valid path of each solved problem.
 fn mean_length(result: &PlanResult) -> f32 {
-    let lengths: Vec<f32> = (0..result.problems.len())
-        .filter_map(|p| {
-            let seeds = p * result.seeds..(p + 1) * result.seeds;
-            seeds
-                .filter(|&k| result.valid[k])
-                .map(|k| result.length[k])
-                .min_by(f32::total_cmp)
-        })
+    let lengths: Vec<f32> = result
+        .iter()
+        .flatten()
+        .map(|planned| planned.length)
         .collect();
     lengths.iter().sum::<f32>() / lengths.len() as f32
 }
@@ -124,7 +121,7 @@ fn main() -> Result<()> {
             } else {
                 "upright"
             },
-            batch.solved().count(),
+            batch.iter().flatten().count(),
             problems.len(),
             tilts.iter().copied().fold(0.0, f32::max),
             median(tilts),
@@ -137,11 +134,9 @@ fn main() -> Result<()> {
             let took = began.elapsed().as_secs_f32() * 1e3;
             let improved = (0..problems.len())
                 .filter(|&p| {
-                    let base = p * optimized.seeds;
-                    (1..optimized.seeds).any(|k| {
-                        optimized.valid[base + k]
-                            && optimized.length[base + k] < optimized.length[base]
-                    })
+                    let mut seeds = optimized.seeds(p);
+                    let searched = seeds.next().expect("seed 0 is the searched path");
+                    seeds.any(|seed| seed.valid && seed.length < searched.length)
                 })
                 .count();
             println!(
@@ -172,7 +167,7 @@ fn main() -> Result<()> {
     let optimized = batchplan::plan(&device, &worlds, &problems, &PlanOptions { seeds: 4, ..o })?;
     println!(
         "two arms carrying a tray level: {} of {} solved, {alone:.2} ms each alone (median), {batched:.1} ms in one batch; {:.3} rad long on average, {:.3} optimized",
-        batch.solved().count(),
+        batch.iter().flatten().count(),
         problems.len(),
         mean_length(&batch),
         mean_length(&optimized),

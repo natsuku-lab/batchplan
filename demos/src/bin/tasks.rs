@@ -192,7 +192,7 @@ fn main() -> Result<()> {
     // Each picked box set down at its spot, in its world without it.
     let t = Instant::now();
     let (mut after, mut places, mut placing_of) = (vec![], vec![], vec![None; count]);
-    for (w, outcome) in picked.outcomes.iter().enumerate() {
+    for (w, outcome) in picked.iter().enumerate() {
         let Ok(plans) = outcome else { continue };
         let mut world = worlds[w].clone();
         let object = world.remove(ObstacleId(BOX))?;
@@ -220,10 +220,7 @@ fn main() -> Result<()> {
     let mut notes = vec![];
     for w in 0..count {
         let start = worlds[w].obstacles[BOX].pose();
-        let note = match (
-            &picked.outcomes[w],
-            placing_of[w].map(|p| &placed.outcomes[p]),
-        ) {
+        let note = match (picked.get(w), placing_of[w].map(|p| placed.get(p))) {
             (Err(why), _) => {
                 episodes.push(None);
                 format!("no pick: {why}")
@@ -232,21 +229,19 @@ fn main() -> Result<()> {
                 episodes.push(None);
                 format!("no place: {why}")
             }
-            (Ok(picks), Some(Ok(places))) => {
-                let e = episode(&robot, start, &picks[0], &places[0])?;
+            (Ok(up), Some(Ok(down))) => {
+                let e = episode(&robot, start, &up[0], &down[0])?;
                 episodes.push(Some(e));
                 format!(
                     "{:.1} s up by grasp {} ({} of {} got through), {:.1} s down at turn {} ({} of {})",
-                    picks[0].duration(),
-                    picks[0].candidate,
-                    picks.len(),
-                    picked.problems[w].grasps.len(),
-                    places[0].duration(),
-                    places[0].candidate,
-                    places.len(),
-                    placed.problems[placing_of[w].expect("placed")]
-                        .releases
-                        .len()
+                    up[0].duration(),
+                    up[0].candidate,
+                    up.len(),
+                    picks[w].grasps.len(),
+                    down[0].duration(),
+                    down[0].candidate,
+                    down.len(),
+                    places[placing_of[w].expect("placed")].releases.len()
                 )
             }
             (Ok(_), None) => unreachable!("every pick that got through was placed"),

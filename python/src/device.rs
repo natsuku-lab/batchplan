@@ -4,11 +4,11 @@ use pyo3::exceptions::{PyIndexError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
+use crate::cached::Cached;
 use crate::error::OrRaise;
 use crate::field::{self, Field, tuple_field, value_class};
 use crate::meshes::Clearance;
 use crate::robot::Robot;
-use crate::solved::Cached;
 use crate::world::World;
 
 value_class! {

@@ -124,11 +124,12 @@ def test_a_scenes_bodies_are_planned_around_where_they_are_placed(tmp_path, ur5e
     on_the_hand = crate.at(bp.Pose(robot.ee_pose(robot.default_q).position))
     for device in devices(robot):
         in_the_way = bp.plan(device, device.upload([bp.World(on_the_hand)]), problems)
-        failure = in_the_way.failures[0]
+        failure = in_the_way[0]
         assert isinstance(failure, bp.PlanFailure.StartCollides), device
         assert failure.contacts[0].against == bp.WorldPart.Obstacle(0)
         aside = device.upload([bp.World(crate.at(crate.pose))])
-        assert bp.plan(device, aside, problems).failures == (None,), device
+        planned = bp.plan(device, aside, problems)[0]
+        assert not isinstance(planned, bp.PlanFailure), (device, planned)
     with pytest.raises(bp.LoadError, match="--features usd"):
         bp.World.bodies(tmp_path / "scene.usda")
 

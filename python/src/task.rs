@@ -888,33 +888,26 @@ impl TaskFailure {
     }
 }
 
-/// What `pick`, `place`, `handover` or `turn` did with each task: per task, the motions of every
-/// candidate that got through, least cost first and the quickest among equals (a tuple of
-/// `TaskPlan`), or where each stopped (a `TaskFailure`).
-#[pyclass(module = "batchplan", frozen)]
+/// What `pick`, `place`, `handover`, `turn` or `pull` did with each task: one answer per task,
+/// `result[i]`, in the order given: the motions of every candidate that got through, least cost
+/// first and the quickest among equals (a tuple of `TaskPlan`), or where each stopped (a
+/// `TaskFailure`).
+#[pyclass(module = "batchplan", frozen, sequence)]
 pub(crate) struct TaskResult {
-    problems: Py<PyAny>,
     outcomes: Py<PyTuple>,
 }
 
 impl TaskResult {
-    fn new<T: Field>(py: Python<'_>, result: batchplan::TaskResult<T>) -> PyResult<Self>
-    where
-        Vec<T>: Field,
-    {
-        let batchplan::TaskResult {
-            problems, outcomes, ..
-        } = result;
-        let outcomes = outcomes.into_iter().map(|o| match o {
+    fn new(py: Python<'_>, result: &batchplan::TaskResult) -> PyResult<Self> {
+        let outcomes = result.iter().map(|o| match o {
             Ok(plans) => {
-                let plans: Vec<TaskPlan> = plans.into_iter().map(TaskPlan).collect();
+                let plans: Vec<TaskPlan> = plans.iter().cloned().map(TaskPlan).collect();
                 PyTuple::new(py, plans)?.into_bound_py_any(py)
             }
-            Err(failure) => TaskFailure(failure).into_bound_py_any(py),
+            Err(failure) => TaskFailure(failure.clone()).into_bound_py_any(py),
         });
         let outcomes: Vec<Bound<'_, PyAny>> = outcomes.collect::<PyResult<_>>()?;
         Ok(Self {
-            problems: problems.to_py(py)?.unbind(),
             outcomes: PyTuple::new(py, outcomes)?.unbind(),
         })
     }
@@ -922,17 +915,10 @@ impl TaskResult {
 
 #[pymethods]
 impl TaskResult {
-    /// The tasks, in order.
-    #[getter]
-    fn problems(&self, py: Python<'_>) -> Py<PyAny> {
-        self.problems.clone_ref(py)
-    }
-
-    /// Per task: a tuple of `TaskPlan`, least cost first and the quickest among equals, or a
-    /// `TaskFailure`.
-    #[getter]
-    fn outcomes(&self, py: Python<'_>) -> Py<PyTuple> {
-        self.outcomes.clone_ref(py)
+    /// Task `task`'s answer: a tuple of `TaskPlan`, least cost first and the quickest among
+    /// equals, or a `TaskFailure`.
+    fn __getitem__<'py>(&self, py: Python<'py>, task: isize) -> PyResult<Bound<'py, PyAny>> {
+        self.outcomes.bind(py).as_any().get_item(task)
     }
 
     fn __len__(&self, py: Python<'_>) -> usize {
@@ -971,7 +957,7 @@ pub(crate) fn pick(
     let result = py
         .detach(|| batchplan::pick(&device.device, &worlds.0, &picks, &options))
         .or_raise()?;
-    TaskResult::new(py, result)
+    TaskResult::new(py, &result)
 }
 
 /// Sets down each task's held object, trying each of its releases. IK solves where the hand lets
@@ -994,7 +980,7 @@ pub(crate) fn place(
     let result = py
         .detach(|| batchplan::place(&device.device, &worlds.0, &places, &options))
         .or_raise()?;
-    TaskResult::new(py, result)
+    TaskResult::new(py, &result)
 }
 
 /// Passes each task's held object to the hand that takes it, trying each meeting with each of the
@@ -1016,7 +1002,7 @@ pub(crate) fn handover(
     let result = py
         .detach(|| batchplan::handover(&device.device, &worlds.0, &handovers, &options))
         .or_raise()?;
-    TaskResult::new(py, result)
+    TaskResult::new(py, &result)
 }
 
 /// Turns each task's object by its angle about its screw, trying each of its grasps: IK at the
@@ -1041,7 +1027,7 @@ pub(crate) fn turn(
     let result = py
         .detach(|| batchplan::turn(&device.device, &worlds.0, &turns, &options))
         .or_raise()?;
-    TaskResult::new(py, result)
+    TaskResult::new(py, &result)
 }
 
 /// Plans each grip, straight draw and release in a fixed world. The draw keeps its orientation,
@@ -1060,7 +1046,7 @@ pub(crate) fn pull(
     let result = py
         .detach(|| batchplan::pull(&device.device, &worlds.0, &pulls, &options))
         .or_raise()?;
-    TaskResult::new(py, result)
+    TaskResult::new(py, &result)
 }
 
 /// Grasps for the hand that takes `held`'s object, for `Handover.grasps`, at the object's other

@@ -78,7 +78,12 @@ pub fn tabletop_for(robot: &Robot, cpu: &Device, rng: &mut Rng) -> World {
             .upload(std::slice::from_ref(&trial))
             .expect("boxes upload");
         if cpu
-            .evaluate(&uploaded, &[WorldId(0)], robot.default_q(), &CollisionWeights::NONE)
+            .evaluate(
+                &uploaded,
+                &[WorldId(0)],
+                robot.default_q(),
+                &CollisionWeights::NONE,
+            )
             .expect("one configuration in one world")
             .collision_free(0)
         {
@@ -151,10 +156,13 @@ pub fn reaches(robot: &Robot) -> (Vec<World>, Vec<PlanProblem>) {
     )
     .expect("IK takes tabletop targets");
     let problems = ik
-        .solved()
-        .map(|s| PlanProblem {
-            world: s.problem.world,
-            ..PlanProblem::new(robot.default_q(), s.solution)
+        .iter()
+        .zip(&goals)
+        .filter_map(|(solutions, goal)| {
+            Some(PlanProblem {
+                world: goal.world,
+                ..PlanProblem::new(robot.default_q(), solutions?.best())
+            })
         })
         .collect();
     (scene, problems)
@@ -231,8 +239,9 @@ pub fn upright_reaches(
         ..IkProblem::new(Pose::new(zone_corner(), upright(0.0)))
     };
     let start = batchplan::solve_ik(device, worlds, &[first], &fixture_ik())?
-        .nearest(0, ready)
+        .get(0)
         .expect("the start is in reach")
+        .nearest(ready)
         .to_vec();
     let goals = upright_goals(device, worlds, &start, count, rng)?;
     Ok((start, goals))
@@ -262,8 +271,10 @@ pub fn upright_goals(
         })
         .collect();
     let ik = batchplan::solve_ik(device, worlds, &targets, &fixture_ik())?;
-    Ok((0..count)
-        .filter_map(|i| ik.nearest(i, start).map(<[f32]>::to_vec))
+    Ok(ik
+        .iter()
+        .flatten()
+        .map(|solutions| solutions.nearest(start).to_vec())
         .collect())
 }
 
@@ -301,7 +312,9 @@ pub fn tray_grip(
         ..IkProblem::new(Pose::IDENTITY)
     };
     let solved = batchplan::solve_ik(device, worlds, &[problem], &fixture_ik())?;
-    Ok(solved.nearest(0, seed).map(<[f32]>::to_vec))
+    Ok(solved
+        .get(0)
+        .map(|solutions| solutions.nearest(seed).to_vec()))
 }
 
 /// Two arms carrying a tray (`tray_carries`).

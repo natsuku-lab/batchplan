@@ -10,7 +10,6 @@ use crate::device::{Device, Worlds};
 use crate::error::OrRaise;
 use crate::field::{self, Field, tuple_field, value_class};
 use crate::ik::HandResidual;
-use crate::solved::{Cached, Solved};
 use crate::world::Pose;
 
 value_class! {
@@ -371,17 +370,13 @@ impl PlanFailure {
     }
 }
 
-/// Per-seed results for `problems`, `(problems, seeds)`: seed 0 is the searched path; optimized
-/// seeds follow, invalid where a problem was not optimized.
-#[pyclass(module = "batchplan", frozen)]
+/// What `plan` found: one answer per problem, `result[i]`, in the order given: its shortest valid
+/// path as B-spline control points `(points, dof)`, or a `PlanFailure` saying why it has none.
+/// `seeds(i)` gives each seed's path: the searched one, then the optimized ones.
+#[pyclass(module = "batchplan", frozen, sequence)]
 pub(crate) struct PlanResult {
     pub(crate) result: batchplan::PlanResult,
     dof: usize,
-    problems: Cached,
-    paths: Cached,
-    valid: Cached,
-    length: Cached,
-    failures: Cached,
 }
 
 impl PlanResult {
@@ -390,112 +385,77 @@ impl PlanResult {
         field::array(py, cp, &[cp.len() / self.dof, self.dof])
     }
 
-    fn per_seed(&self) -> [usize; 2] {
-        [self.result.problems.len(), self.result.seeds]
+    /// Problem `problem`, counted from the end where negative, as a sequence counts.
+    fn problem(&self, problem: isize) -> PyResult<usize> {
+        let n = self.result.len();
+        let from_end = problem.checked_add_unsigned(n).filter(|_| problem < 0);
+        usize::try_from(from_end.unwrap_or(problem))
+            .ok()
+            .filter(|&p| p < n)
+            .ok_or_else(|| PyIndexError::new_err(format!("problem {problem} of {n}")))
     }
 }
 
 #[pymethods]
 impl PlanResult {
-    /// The problems, in order.
-    #[getter]
-    fn problems<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.problems.get(py, || self.result.problems.to_py(py))
+    fn __len__(&self) -> usize {
+        self.result.len()
     }
 
-    /// Seeds per problem: the searched path, then `PlanOptions.seeds` optimized ones.
-    #[getter]
-    fn seeds(&self) -> usize {
-        self.result.seeds
-    }
-
-    /// Every seed's path as B-spline control points `(points, dof)`, problem by problem, or
-    /// `None` where a seed has none.
-    #[getter]
-    fn paths<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.paths.get(py, || {
-            let paths = self.result.paths.iter().map(|cp| {
-                if cp.is_empty() {
-                    Ok(py.None().into_bound(py))
-                } else {
-                    self.points(py, cp)
-                }
-            });
-            let paths: Vec<Bound<'py, PyAny>> = paths.collect::<PyResult<_>>()?;
-            Ok(PyTuple::new(py, paths)?.into_any())
-        })
-    }
-
-    /// Per seed: whether its path passed validation, collision-free along it.
-    #[getter]
-    fn valid<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let shape = self.per_seed();
-        self.valid
-            .get(py, || field::array(py, &self.result.valid, &shape))
-    }
-
-    /// Per seed: joint-space path length.
-    #[getter]
-    fn length<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let shape = self.per_seed();
-        self.length
-            .get(py, || field::array(py, &self.result.length, &shape))
-    }
-
-    /// Per problem: why it has no valid seed, or `None` where it has one.
-    #[getter]
-    fn failures<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    /// Problem `problem`'s shortest valid path, `(points, dof)`, or why it has none.
+    fn __getitem__<'py>(&self, py: Python<'py>, problem: isize) -> PyResult<Bound<'py, PyAny>> {
         use pyo3::IntoPyObjectExt;
-        self.failures.get(py, || {
-            let failures = self.result.failures.iter().map(|f| match f {
-                Some(f) => PlanFailure::new(py, f)?.into_bound_py_any(py),
-                None => Ok(py.None().into_bound(py)),
-            });
-            let failures: Vec<Bound<'py, PyAny>> = failures.collect::<PyResult<_>>()?;
-            Ok(PyTuple::new(py, failures)?.into_any())
-        })
-    }
-
-    /// The shortest valid seed's control points `(points, dof)`, or `None` if none is valid.
-    fn best<'py>(&self, py: Python<'py>, problem: usize) -> PyResult<Option<Bound<'py, PyAny>>> {
-        let n = self.result.problems.len();
-        if problem >= n {
-            return Err(PyIndexError::new_err(format!("problem {problem} of {n}")));
+        match self.result.get(self.problem(problem)?) {
+            Ok(planned) => self.points(py, planned.path),
+            Err(why) => PlanFailure::new(py, why)?.into_bound_py_any(py),
         }
-        let best = self.result.best(problem);
-        best.map(|cp| self.points(py, cp)).transpose()
     }
 
-    /// Every problem with a valid seed, with its best path's control points `(points, dof)`;
-    /// `Trajectory` times one for execution.
-    fn solved<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let solved = self.result.solved().map(|s| {
-            Ok(Solved {
-                index: s.index,
-                problem: s.problem.to_py(py)?.unbind(),
-                solution: self.points(py, s.solution)?.unbind(),
+    /// Every seed of problem `problem`, in order (`Planned`s): the searched path, then
+    /// `PlanOptions.seeds` optimized ones.
+    fn seeds<'py>(&self, py: Python<'py>, problem: isize) -> PyResult<Bound<'py, PyTuple>> {
+        let seeds = self.result.seeds(self.problem(problem)?).map(|seed| {
+            Ok(Planned {
+                path: match seed.path {
+                    [] => py.None(),
+                    cp => self.points(py, cp)?.unbind(),
+                },
+                valid: seed.valid,
+                length: field::shortest(seed.length),
             })
         });
-        PyTuple::new(py, solved.collect::<PyResult<Vec<_>>>()?)
-    }
-
-    fn __len__(&self) -> usize {
-        self.result.problems.len()
+        PyTuple::new(py, seeds.collect::<PyResult<Vec<_>>>()?)
     }
 
     fn __repr__(&self) -> String {
-        let solved = self.result.solved().count();
+        let solved = self.result.iter().filter(Result::is_ok).count();
         format!(
-            "PlanResult({} problems, {solved} solved, {} seeds each)",
-            self.result.problems.len(),
-            self.result.seeds
+            "PlanResult({} problems, {solved} solved)",
+            self.result.len()
         )
+    }
+}
+
+/// One seed of a problem's plan (`PlanResult.seeds`): its path as B-spline control points
+/// `(points, dof)`, or `None` where it has none; whether it passed validation, collision-free
+/// along it (`valid`); and its joint-space `length`.
+#[pyclass(module = "batchplan", frozen, get_all)]
+pub(crate) struct Planned {
+    path: Py<PyAny>,
+    valid: bool,
+    length: f64,
+}
+
+#[pymethods]
+impl Planned {
+    fn __repr__(&self) -> String {
+        format!("Planned(valid={}, length={})", self.valid, self.length)
     }
 }
 
 /// Plans a collision-free path for each problem, all in one batch: a search, shortcuts and
 /// smoothing, then a B-spline fitted along it and checked; with `PlanOptions.seeds`, trajectory
-/// optimization too. `PlanResult.solved` yields each solved problem's best path.
+/// optimization too. `result[i]` is problem `i`'s shortest path, or why it has none.
 #[pyfunction]
 #[pyo3(signature = (device, worlds, problems, options = None))]
 pub(crate) fn plan(
@@ -513,11 +473,6 @@ pub(crate) fn plan(
     Ok(PlanResult {
         result,
         dof: device.device.robot().dof(),
-        problems: Cached::default(),
-        paths: Cached::default(),
-        valid: Cached::default(),
-        length: Cached::default(),
-        failures: Cached::default(),
     })
 }
 
@@ -529,6 +484,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PlanProblem>()?;
     m.add_class::<PlanFailure>()?;
     m.add_class::<PlanResult>()?;
+    m.add_class::<Planned>()?;
     m.add_function(wrap_pyfunction!(plan, m)?)?;
     Ok(())
 }

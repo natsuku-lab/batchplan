@@ -254,10 +254,11 @@ fn wheel(robot: &Robot) -> Result<Thing> {
 }
 
 /// Where the candidates of `outcomes` that did not get through stopped, counted by step.
-fn stops(outcomes: &[std::result::Result<Vec<TaskPlan>, TaskFailure>]) -> String {
+fn stops<'a>(
+    outcomes: impl Iterator<Item = std::result::Result<&'a [TaskPlan], &'a TaskFailure>>,
+) -> String {
     let stops: Vec<TaskStep> = outcomes
-        .iter()
-        .filter_map(|o| o.as_ref().err())
+        .filter_map(|o| o.err())
         .flat_map(|f| f.candidates.iter().map(|c| c.step))
         .collect();
     let steps = [
@@ -287,10 +288,10 @@ fn timed<T>(mut f: impl FnMut() -> Result<T>) -> Result<(f64, T)> {
     Ok((best, last.expect("at least one run")))
 }
 
-/// Each task of `result` with only the grips that did not get through, if any: a call with them
-/// says where each stopped.
-fn the_rest(result: &TaskResult<Turn>) -> Vec<Turn> {
-    let each = result.problems.iter().zip(&result.outcomes).map(|(t, o)| {
+/// Each of `tasks`, which `result` answers, with only the grips that did not get through, if any: a
+/// call with them says where each stopped.
+fn the_rest(tasks: &[Turn], result: &TaskResult) -> Vec<Turn> {
+    let each = tasks.iter().zip(result.iter()).map(|(t, o)| {
         let through: Vec<usize> = match o {
             Ok(plans) => plans.iter().map(|p| p.candidate).collect(),
             Err(_) => vec![],
@@ -380,12 +381,12 @@ fn from_nearest(
         let (mut paths, mut whose) = (vec![], vec![]);
         for (k, (&g, &pose)) in grips.iter().zip(&at).enumerate() {
             let waypoints = thing.screw.path(pose, thing.angle, along.precision)?;
-            let distance = |i: usize| -> f32 {
-                let q = solved.solution(i);
-                q.iter().zip(start).map(|(a, b)| (a - b).powi(2)).sum()
-            };
-            let mut found: Vec<usize> = (k * solved.seeds..(k + 1) * solved.seeds)
-                .filter(|&i| solved.success[i])
+            let distance =
+                |q: &[f32]| -> f32 { q.iter().zip(start).map(|(a, b)| (a - b).powi(2)).sum() };
+            let mut found: Vec<&[f32]> = solved
+                .seeds(k)
+                .filter(|seed| seed.success)
+                .map(|seed| seed.q)
                 .collect();
             found.sort_by(|&a, &b| distance(a).total_cmp(&distance(b)));
             if !found.is_empty() {
@@ -403,10 +404,10 @@ fn from_nearest(
                 spheres: Default::default(),
                 payload: None,
             };
-            for (rank, &i) in found.iter().enumerate() {
+            for (rank, &q) in found.iter().enumerate() {
                 paths.push(ToolPath {
                     world: WorldId(1),
-                    start: solved.solution(i).to_vec(),
+                    start: q.to_vec(),
                     hand: Hand(0),
                     waypoints: waypoints.clone(),
                     hold: vec![],
@@ -419,8 +420,8 @@ fn from_nearest(
             }
         }
         let followed = batchplan::follow(&on, &worlds, &paths, &along)?;
-        for (&(g, first), &f) in whose.iter().zip(&followed.fraction) {
-            if f == 1.0 {
+        for (&(g, first), each) in whose.iter().zip(followed.iter()) {
+            if each.fraction == 1.0 {
                 any[g] = true;
                 nearest[g] |= first;
             }
@@ -466,16 +467,16 @@ fn report(
     let (first_ms, _) = timed(|| Ok(batchplan::turn(device, &uploaded, &first, o)?))?;
     // The grips that did not get through, alone, say where each stopped: a task's plans leave
     // the others out.
-    let rest: Vec<Turn> = the_rest(&result);
+    let rest: Vec<Turn> = the_rest(&tasks, &result);
     let stopped = match rest[0].grasps.is_empty() {
-        true => vec![],
-        false => batchplan::turn(device, &uploaded, &rest, o)?.outcomes,
+        true => None,
+        false => Some(batchplan::turn(device, &uploaded, &rest, o)?),
     };
-    let through = result.outcomes[0].as_ref().map_or(0, Vec::len);
+    let through = result.get(0).map_or(0, <[TaskPlan]>::len);
     println!(
         "  {name}: {} grips, {through} through, the rest stopping at {}: {ms:.1} ms; {first_ms:.1} ms to the first plan",
         tasks[0].grasps.len(),
-        stops(&stopped)
+        stops(stopped.iter().flat_map(TaskResult::iter))
     );
     Ok(())
 }
@@ -530,13 +531,13 @@ fn fixtures(device: &Device) -> Result<()> {
     }];
     let worlds = device.upload(&[World::new(scene)])?;
     let o = TaskOptions::default();
-    let draw = batchplan::pull(device, &worlds, &pulls, &o)?
-        .outcomes
-        .remove(0)
+    let pulled = batchplan::pull(device, &worlds, &pulls, &o)?;
+    let draw = pulled
+        .get(0)
         .map_err(|failure| anyhow::anyhow!("{failure}"))?;
-    let swing = batchplan::turn(device, &worlds, &turns, &o)?
-        .outcomes
-        .remove(0)
+    let turned = batchplan::turn(device, &worlds, &turns, &o)?;
+    let swing = turned
+        .get(0)
         .map_err(|failure| anyhow::anyhow!("{failure}"))?;
     println!(
         "{} measured grasps; 8 cm drawer draw in {:.2} s, 45 degree door swing in {:.2} s",
@@ -613,11 +614,11 @@ fn main() -> Result<()> {
     let uploaded = device.upload(&worlds)?;
     let tasks = tasks_of(&robot, &knobs, Some(1));
     let (ms, result) = timed(|| Ok(batchplan::turn(&device, &uploaded, &tasks, &o)?))?;
-    let done = result.outcomes.iter().filter(|o| o.is_ok()).count();
+    let done = result.iter().filter(|o| o.is_ok()).count();
     let grips: usize = tasks.iter().map(|t| t.grasps.len()).sum();
     println!(
         "  64 knobs in 64 worlds, a quarter turn each: {grips} grips, {done} knobs turned, the rest's grips stopping at {}: {ms:.1} ms to the first plan of each",
-        stops(&result.outcomes)
+        stops(result.iter())
     );
     Ok(())
 }

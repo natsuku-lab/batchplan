@@ -46,7 +46,7 @@ fn main() -> Result<(), Error> {
         ..Turn::new(robot.default_q(), ObstacleId(2), grasps, 60f32.to_radians())
     };
     let worlds = device.upload(&[World::new(vec![table, post, arm])])?;
-    match batchplan::turn(&device, &worlds, &[turn], &TaskOptions::default())?.outcomes.remove(0) {
+    match batchplan::turn(&device, &worlds, &[turn], &TaskOptions::default())?.get(0) {
         // Run the transit and the approach, close the gripper, run the turn, open it and run the
         // departure; the lever then stands where `placed` has it.
         Ok(plans) => println!("{:.1} s, the lever at {:?}", plans[0].duration(), plans[0].placed),

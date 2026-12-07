@@ -43,7 +43,7 @@ use crate::robot::Robot;
 use crate::spheres::SphereOptions;
 use crate::surface::Surface;
 use crate::timing::{HandSpeed, Near, Trajectory};
-use crate::tool_path::{self, ToolPath, ToolPathOptions, ToolPathResult, ToolPathStop};
+use crate::tool_path::{self, Followed, ToolPath, ToolPathOptions, ToolPathResult, ToolPathStop};
 use crate::trajopt::{self, PlanFailure, PlanOptions, PlanProblem};
 use crate::types::{Hand, ObstacleId, Pose, Screw, WorldId};
 use crate::world::{Obstacle, Touch, World};
@@ -776,15 +776,40 @@ impl fmt::Display for TaskFailure {
 }
 
 /// What [`pick`], [`place`], [`handover`](crate::handover()), [`turn`] or [`pull`] did with each
-/// task.
+/// task: one answer per task, in the order given ([`TaskResult::get`]).
 #[derive(Clone, Debug)]
-#[non_exhaustive]
-pub struct TaskResult<T> {
-    /// The tasks, in order.
-    pub problems: Vec<T>,
+pub struct TaskResult {
     /// Per task: the motions of every candidate that got through, least cost first and the
     /// quickest among equals, or where each stopped.
-    pub outcomes: Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>,
+    pub(crate) outcomes: Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>,
+}
+
+impl TaskResult {
+    /// How many tasks it answers.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.outcomes.len()
+    }
+
+    /// Whether it answers none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.outcomes.is_empty()
+    }
+
+    /// Task `task`'s answer: the motions of every candidate that got through, least cost first
+    /// and the quickest among equals ([`TaskPlan::cost`]), never none; or where each candidate
+    /// stopped. Panics past the last task, as indexing does.
+    pub fn get(&self, task: usize) -> std::result::Result<&[TaskPlan], &TaskFailure> {
+        self.outcomes[task].as_deref()
+    }
+
+    /// Each task's answer, in order, as [`TaskResult::get`] gives it.
+    pub fn iter(
+        &self,
+    ) -> impl ExactSizeIterator<Item = std::result::Result<&[TaskPlan], &TaskFailure>> {
+        self.outcomes.iter().map(|outcome| outcome.as_deref())
+    }
 }
 
 /// Picks up each task's object, trying each of its grasps. IK solves at the grasp, where the
@@ -798,7 +823,7 @@ pub fn pick(
     worlds: &Worlds,
     tasks: &[Pick],
     o: &TaskOptions,
-) -> Result<TaskResult<Pick>> {
+) -> Result<TaskResult> {
     let tasks = checked_picks(device, worlds, tasks, o)?;
     if tasks.iter().any(|t| t.also.is_some()) {
         return by_pairs(device, worlds, &tasks, o);
@@ -833,8 +858,8 @@ fn by_grasps<T: Gripping>(
     worlds: &Worlds,
     tasks: &[T],
     o: &TaskOptions,
-    each: impl Fn(&Device, &Worlds, &[T], &TaskOptions) -> Result<TaskResult<T>> + Sync,
-) -> Result<TaskResult<T>> {
+    each: impl Fn(&Device, &Worlds, &[T], &TaskOptions) -> Result<TaskResult> + Sync,
+) -> Result<TaskResult> {
     device.check_worlds(worlds)?;
     let whole = |t: &T| t.plans_wanted().is_none() && t.holds().iter().all(|h| h.locked.is_empty());
     if tasks.iter().all(whole) {
@@ -864,7 +889,7 @@ fn by_grasps<T: Gripping>(
                 }
             }
         }
-        let results: Vec<TaskResult<T>> = device.in_turns(&mut groups, |_, group| {
+        let results: Vec<TaskResult> = device.in_turns(&mut groups, |_, group| {
             let mine: Vec<T> = group
                 .tasks
                 .iter()
@@ -885,10 +910,7 @@ fn by_grasps<T: Gripping>(
         }
         Ok(wave)
     })?;
-    Ok(TaskResult {
-        problems: tasks.to_vec(),
-        outcomes,
-    })
+    Ok(TaskResult { outcomes })
 }
 
 /// What some of a task's candidates came to: the plans of those that got through, and where the
@@ -1100,12 +1122,7 @@ fn check_costs(i: usize, what: &str, costs: impl Iterator<Item = f32>) -> Result
 }
 
 /// [`pick`] for checked tasks that keep the robot's locked joints as `device`'s robot has them.
-fn picked(
-    device: &Device,
-    worlds: &Worlds,
-    tasks: &[Pick],
-    o: &TaskOptions,
-) -> Result<TaskResult<Pick>> {
+fn picked(device: &Device, worlds: &Worlds, tasks: &[Pick], o: &TaskOptions) -> Result<TaskResult> {
     let robot = device.robot();
     let mut candidates = vec![];
     for (t, task) in tasks.iter().enumerate() {
@@ -1259,10 +1276,7 @@ fn picked(
         // What it picks weighs on the move away.
         |c| Ok([None, None, picked(c).carried(robot)?]),
     )?;
-    Ok(TaskResult {
-        problems: tasks.to_vec(),
-        outcomes,
-    })
+    Ok(TaskResult { outcomes })
 }
 
 /// Sets down each task's held object, trying each of its releases. IK solves where the hand lets
@@ -1285,7 +1299,7 @@ pub fn place(
     worlds: &Worlds,
     tasks: &[Place],
     o: &TaskOptions,
-) -> Result<TaskResult<Place>> {
+) -> Result<TaskResult> {
     device.check_worlds(worlds)?;
     let robot = device.robot();
     let corrected = robot.correct_starts(
@@ -1368,10 +1382,7 @@ pub fn place(
         false => tried(device, worlds, tasks, o, None)?,
         true => onto_held(device, worlds, tasks, o)?,
     };
-    Ok(TaskResult {
-        problems: tasks.to_vec(),
-        outcomes,
-    })
+    Ok(TaskResult { outcomes })
 }
 
 /// What a place's object is set on that other hands hold ([`Place::onto`]), on the device that
@@ -1463,7 +1474,7 @@ fn placed(
     tasks: &[Place],
     o: &TaskOptions,
     onto: Option<&Onto<'_>>,
-) -> Result<TaskResult<Place>> {
+) -> Result<TaskResult> {
     let robot = device.robot();
     // A device holding each task's object, built in parallel; tasks holding theirs alike share one.
     // Every step below runs each holder's candidates as a batch of their own, as many holders
@@ -1643,14 +1654,14 @@ fn placed(
             let on = relocked.as_ref().unwrap_or(device);
             solve(on, worlds, &reaching[lot.clone()], &given, &o.ik)
         };
-        let solved: Vec<IkResult> = match &mut lots[..] {
+        let solved: Vec<(Vec<IkProblem>, IkResult)> = match &mut lots[..] {
             [one] => vec![solve_lot(one)?],
             lots => device.in_turns(lots, |_, lot| solve_lot(lot))?,
         };
         let mut solutions: Vec<Vec<f32>> = vec![];
-        for ((lot, relocked), solved) in lots.iter().zip(&solved) {
+        for ((lot, relocked), (problems, solved)) in lots.iter().zip(&solved) {
             let on = relocked.as_ref().unwrap_or(device);
-            let failures = ik::failures(on, worlds, solved, &o.ik)?;
+            let failures = ik::failures(on, worlds, problems, solved, &o.ik)?;
             let lot = reaching[lot.clone()].iter_mut().zip(failures);
             solutions.extend(
                 lot.enumerate()
@@ -1922,10 +1933,7 @@ fn placed(
             }
         }
     }
-    Ok(TaskResult {
-        problems: tasks.to_vec(),
-        outcomes,
-    })
+    Ok(TaskResult { outcomes })
 }
 
 /// [`place`] where tasks set their objects on what other hands hold ([`Place::onto`]): the tasks
@@ -2661,8 +2669,8 @@ pub(crate) fn reach(
     if live.is_empty() {
         return Ok(());
     }
-    let solved = solve(device, worlds, live, worlds_of, o)?;
-    let failures = ik::failures(device, worlds, &solved, o)?;
+    let (problems, solved) = solve(device, worlds, live, worlds_of, o)?;
+    let failures = ik::failures(device, worlds, &problems, &solved, o)?;
     for (i, (c, failure)) in live.iter_mut().zip(failures).enumerate() {
         let grasped = match failure {
             Some(failure) => classify(c, failure),
@@ -2677,14 +2685,14 @@ pub(crate) fn reach(
 }
 
 /// IK at each candidate's grasp or release, in the world of `worlds` that `worlds_of` gives it,
-/// seeded from its rest.
+/// seeded from its rest: the problems and what they found.
 fn solve(
     device: &Device,
     worlds: &Worlds,
     live: &[&mut Candidate],
     worlds_of: &dyn Fn(usize, &Candidate) -> WorldId,
     o: &IkOptions,
-) -> Result<IkResult> {
+) -> Result<(Vec<IkProblem>, IkResult)> {
     let hands = device.robot().hands();
     let problems: Vec<IkProblem> = live
         .iter()
@@ -2705,7 +2713,8 @@ fn solve(
             tool_offsets: vec![],
         })
         .collect();
-    ik::solve_ik(device, worlds, &problems, o)
+    let solved = ik::solve_ik(device, worlds, &problems, o)?;
+    Ok((problems, solved))
 }
 
 /// Returns the free configuration [`ik::failures`] found without the push. Otherwise records
@@ -2742,7 +2751,7 @@ fn reach_solutions(
         let s = result.solution(item);
         s.iter().zip(q).map(|(a, b)| (a - b).powi(2)).sum::<f32>()
     };
-    let mut items: Vec<usize> = (problem * result.seeds..(problem + 1) * result.seeds)
+    let mut items: Vec<usize> = (result.items(problem))
         .filter(|&i| result.success[i])
         .collect();
     items.sort_by(|&a, &b| distance(a).total_cmp(&distance(b)));
@@ -2866,17 +2875,16 @@ pub(crate) fn straight(
             tolerance: None,
         })
         .collect();
-    let mut result = tool_path::follow(device, worlds, &paths, &o.tool_path)?;
-    for (i, c) in live.iter_mut().enumerate() {
-        let path = &result.paths[i];
-        if covers(&result, i, o) {
+    let result = tool_path::follow(device, worlds, &paths, &o.tool_path)?;
+    for (c, followed) in live.iter_mut().zip(result.followed) {
+        if covers(&followed, o) {
             match leg {
-                Leg::In => c.approach = path.chunks(n).rev().flatten().copied().collect(),
-                Leg::Away => c.depart.clone_from(path),
+                Leg::In => c.approach = followed.path.chunks(n).rev().flatten().copied().collect(),
+                Leg::Away => c.depart = followed.path,
             }
             c.passed += 1;
         } else {
-            c.stop = result.stopped[i].take();
+            c.stop = followed.stopped;
         }
     }
     Ok(())
@@ -2932,21 +2940,29 @@ pub(crate) fn transit(
         })
         .collect();
     let result = trajopt::plan(device, worlds, &problems, o)?;
-    for solved in result.solved() {
-        let c = &mut live[keeping[solved.index]];
-        c.transit = solved.solution.to_vec();
-        c.passed += 1;
-    }
     // Where the move in begins collides in the transit's world, as an object set into what another
     // hand holds and lowered too short a way begins inside it, which it may touch only from there
     // on: a collision there, with what collides, rather than a search that found no way.
-    for (k, failure) in result.failures.iter().enumerate() {
-        if let Some(PlanFailure::GoalCollides { contacts }) = failure {
-            let c = &mut live[keeping[k]];
-            c.stop = Some(ToolPathStop::Collision {
-                at: c.poses[0],
-                contacts: contacts.clone(),
-            });
+    for (k, answer) in result.iter().enumerate() {
+        let c = &mut live[keeping[k]];
+        match answer {
+            Ok(planned) => {
+                c.transit = planned.path.to_vec();
+                c.passed += 1;
+            }
+            Err(PlanFailure::GoalCollides { contacts }) => {
+                c.stop = Some(ToolPathStop::Collision {
+                    at: c.poses[0],
+                    contacts: contacts.clone(),
+                });
+            }
+            Err(
+                PlanFailure::StartCollides { .. }
+                | PlanFailure::GoalUnreachable { .. }
+                | PlanFailure::NoPath
+                | PlanFailure::NoSpline
+                | PlanFailure::OutOfTime,
+            ) => {}
         }
     }
     Ok(())
@@ -3458,7 +3474,7 @@ pub fn turn(
     worlds: &Worlds,
     tasks: &[Turn],
     o: &TaskOptions,
-) -> Result<TaskResult<Turn>> {
+) -> Result<TaskResult> {
     let corrected = device.robot().correct_starts(
         tasks,
         o.plan.start_limit_tolerance,
@@ -3480,7 +3496,7 @@ pub fn pull(
     worlds: &Worlds,
     tasks: &[Pull],
     o: &TaskOptions,
-) -> Result<TaskResult<Pull>> {
+) -> Result<TaskResult> {
     let corrected = device.robot().correct_starts(
         tasks,
         o.plan.start_limit_tolerance,
@@ -3616,7 +3632,7 @@ fn articulate<T: Articulated>(
     worlds: &Worlds,
     tasks: &[T],
     o: &TaskOptions,
-) -> Result<TaskResult<T>> {
+) -> Result<TaskResult> {
     check_options(o)?;
     let robot = device.robot();
     let mut checked = vec![];
@@ -3674,10 +3690,7 @@ fn articulate<T: Articulated>(
     by_grasps(device, worlds, tasks, o, |device, worlds, group, o| {
         let motions: Vec<_> = group.iter().map(Articulated::articulation).collect();
         let outcomes = articulated(device, worlds, &motions, o)?;
-        Ok(TaskResult {
-            problems: group.to_vec(),
-            outcomes,
-        })
+        Ok(TaskResult { outcomes })
     })
 }
 
@@ -3783,8 +3796,8 @@ fn articulated(
         .collect();
     let touching = device.upload(&touching)?;
     if !reaching.is_empty() {
-        let solved = solve(device, &touching, &reaching, &by_task, &o.ik)?;
-        let failures = ik::failures(device, &touching, &solved, &o.ik)?;
+        let (problems, solved) = solve(device, &touching, &reaching, &by_task, &o.ik)?;
+        let failures = ik::failures(device, &touching, &problems, &solved, &o.ik)?;
         for (k, (c, failure)) in reaching.iter_mut().zip(failures).enumerate() {
             let found = reach_solutions(c, &solved, k, failure);
             tries.extend(found.chunks(n).map(|q| c.tried_from(q)));
@@ -3799,12 +3812,13 @@ fn articulated(
     let mut made: Vec<Vec<f32>> = vec![vec![]; tries.len()];
     let mut progress: Vec<Option<f32>> = vec![None; tries.len()];
     let mut take = |i: usize, c: &mut Candidate, r: &mut ToolPathResult, k: usize| {
-        if r.fraction[k] == 1.0 && !r.paths[k].is_empty() {
-            made[i] = std::mem::take(&mut r.paths[k]);
+        let followed = &mut r.followed[k];
+        if followed.fraction == 1.0 && !followed.path.is_empty() {
+            made[i] = std::mem::take(&mut followed.path);
             c.passed += 1;
         } else {
-            c.stop = r.stopped[k].take();
-            progress[i] = Some(r.fraction[k] * tasks[c.task].motion.amount());
+            c.stop = followed.stopped.take();
+            progress[i] = Some(followed.fraction * tasks[c.task].motion.amount());
         }
     };
     // Where the obstacle stays, the fingers turn in it, every such try one batch.
@@ -4184,15 +4198,15 @@ impl Partner {
 }
 
 /// [`pick`] for checked tasks of which some are by two hands: each of those with its pairs'
-/// locked joints and costs folded into its grasps ([`paired`]), the result's problems the tasks
-/// as given. Out of line, as `ik::hands_placed` says.
+/// locked joints and costs folded into its grasps ([`paired`]). Out of line, as
+/// `ik::hands_placed` says.
 #[inline(never)]
 fn by_pairs(
     device: &Device,
     worlds: &Worlds,
     tasks: &[Pick],
     o: &TaskOptions,
-) -> Result<TaskResult<Pick>> {
+) -> Result<TaskResult> {
     let paired: Vec<Pick> = tasks
         .iter()
         .enumerate()
@@ -4200,7 +4214,6 @@ fn by_pairs(
         .collect::<Result<_>>()?;
     let result = by_grasps(device, worlds, &paired, o, picked)?;
     Ok(TaskResult {
-        problems: tasks.to_vec(),
         outcomes: result.outcomes,
     })
 }
@@ -4303,12 +4316,12 @@ fn check_two_hands(robot: &Robot, i: usize, t: &Place) -> Result<()> {
     Ok(())
 }
 
-/// Whether straight move `i` of `result` is one a candidate may make: all of it, or at least
+/// Whether a straight move, as `followed`, is one a candidate may make: all of it, or at least
 /// `o.min_fraction` where an obstacle stops it.
-fn covers(result: &ToolPathResult, i: usize, o: &TaskOptions) -> bool {
-    let fraction = result.fraction[i];
-    let blocked = matches!(result.stopped[i], Some(ToolPathStop::Collision { .. }));
-    (fraction == 1.0 || blocked && fraction >= o.min_fraction) && !result.paths[i].is_empty()
+fn covers(followed: &Followed, o: &TaskOptions) -> bool {
+    let fraction = followed.fraction;
+    let blocked = matches!(followed.stopped, Some(ToolPathStop::Collision { .. }));
+    (fraction == 1.0 || blocked && fraction >= o.min_fraction) && !followed.path.is_empty()
 }
 
 /// [`straight`] for candidates of which some move with a second hand ([`Partner`]). On the leg
@@ -4357,17 +4370,16 @@ fn by_two_hands(
                 ..ToolPath::new(c.grasped.clone(), c.hand, vec![goal(c)])
             })
             .collect();
-        let mut result = tool_path::followed(device, worlds, &paths, &o.tool_path)?;
-        for (i, (_, c)) in holding.into_iter().enumerate() {
-            if covers(&result, i, o) {
-                let path = std::mem::take(&mut result.paths[i]);
+        let result = tool_path::followed(device, worlds, &paths, &o.tool_path)?;
+        for ((_, c), followed) in holding.into_iter().zip(result.followed) {
+            if covers(&followed, o) {
                 match leg {
-                    Leg::In => c.approach = reversed(&path),
-                    Leg::Away => c.depart = path,
+                    Leg::In => c.approach = reversed(&followed.path),
+                    Leg::Away => c.depart = followed.path,
                 }
                 c.passed += 1;
             } else {
-                c.stop = result.stopped[i].take();
+                c.stop = followed.stopped;
             }
         }
     }
@@ -4404,15 +4416,15 @@ fn by_two_hands(
                 }
             })
             .collect();
-        let mut result = tool_path::follow(device, worlds, &paths, &o.tool_path)?;
+        let result = tool_path::follow(device, worlds, &paths, &o.tool_path)?;
         let mut next = vec![];
-        for (i, &k) in going.iter().enumerate() {
+        for (&k, followed) in going.iter().zip(result.followed) {
             let c = &mut *in_turn[k].1;
-            if !covers(&result, i, o) {
-                c.stop = result.stopped[i].take();
+            if !covers(&followed, o) {
+                c.stop = followed.stopped;
                 continue;
             }
-            let path = std::mem::take(&mut result.paths[i]);
+            let path = followed.path;
             if round == 0 {
                 earlier[k] = path;
                 next.push(k);

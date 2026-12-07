@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 use std::fmt;
+use std::ops::Range;
 
 use glam::{Mat3, Vec3};
 
@@ -16,7 +17,7 @@ use crate::error::{Result, ensure_input, input};
 use crate::held::{self, Held};
 use crate::rng::Rng;
 use crate::robot::{Fk, Robot};
-use crate::types::{Hand, Pose, Solved, WorldId};
+use crate::types::{Hand, Pose, WorldId};
 
 /// How [`solve_ik`] searches.
 #[derive(Clone, Copy, Debug)]
@@ -137,15 +138,14 @@ pub struct IkProblem {
     /// that hand moves where the seed has them, as an arm that waits.
     pub targets: Vec<Option<Pose>>,
     /// Where seed 0 starts instead of the robot's default configuration: the current state, for a
-    /// target close to it (see [`IkResult::nearest`]). Every seed starts held joints here.
+    /// target close to it (see [`IkSolutions::nearest`]). Every seed starts held joints here.
     pub seed: Option<Vec<f32>>,
     /// Joints that stay where the seed has them, in every seed, even where a targeted hand moves
     /// on them: a mobile base placed beside a table while its arms reach.
     pub hold: Vec<usize>,
     /// An object a hand holds, as a pick leaves it: checked as part of the robot, as attaching it
     /// ([`Held::attachment`]) would check it. `None` holds nothing. Where more hands than one hold
-    /// it ([`Held::also`]), a target for one of them places the others at their grasps, and the
-    /// result's problem has their targets.
+    /// it ([`Held::also`]), a target for one of them places the others at their grasps.
     pub holding: Option<Held>,
     /// Optional per-hand tool frame offset in each hand's IK frame (empty, or one `Option<Pose>`
     /// per hand): each targeted hand's pose in `targets` targets that offset frame (such as a held
@@ -199,47 +199,155 @@ impl IkProblem {
     }
 }
 
-/// Per-seed results for `problems`; items are problem-major (`item = problem * seeds + seed`).
+/// What [`solve_ik`] found: one answer per problem, in the order given ([`IkResult::get`]), and
+/// how each seed ended ([`IkResult::seeds`]). Its seeds are stored flat, problem by problem.
 #[derive(Clone, Debug)]
-#[non_exhaustive]
 pub struct IkResult {
-    /// The problems, in order.
-    pub problems: Vec<IkProblem>,
     /// Joints per configuration.
-    pub dof: usize,
+    pub(crate) dof: usize,
     /// Seeds per problem.
-    pub seeds: usize,
+    pub(crate) seeds: usize,
     /// Each seed's final configuration, `[problems, seeds, dof]`.
-    pub q: Vec<f32>,
+    pub(crate) q: Vec<f32>,
     /// Per item: meters from the target, the worst over the targeted hands.
-    pub position_error: Vec<f32>,
+    pub(crate) position_error: Vec<f32>,
     /// Per item: radians from the target, the worst over the targeted hands.
-    pub rotation_error: Vec<f32>,
-    /// Per item: meters from the nearest obstacle (see
-    /// [`Evaluation::world_clearance`](crate::Evaluation::world_clearance)).
-    pub world_clearance: Vec<f32>,
+    pub(crate) rotation_error: Vec<f32>,
+    /// Per item: meters from the nearest obstacle.
+    pub(crate) world_clearance: Vec<f32>,
     /// Per item: meters between the nearest checked pair of the robot's links.
-    pub self_clearance: Vec<f32>,
+    pub(crate) self_clearance: Vec<f32>,
     /// Per item: within both tolerances, and collision-free.
-    pub success: Vec<bool>,
+    pub(crate) success: Vec<bool>,
+}
+
+/// A problem's solutions ([`IkResult::get`]): the configurations of its seeds that reached its
+/// targets within the tolerances, collision-free.
+#[derive(Clone, Copy)]
+pub struct IkSolutions<'a> {
+    result: &'a IkResult,
+    problem: usize,
+    /// The item of the solution with the most obstacle clearance.
+    best: usize,
+}
+
+impl<'a> IkSolutions<'a> {
+    /// The solution with the most obstacle clearance.
+    #[must_use]
+    pub fn best(&self) -> &'a [f32] {
+        self.result.solution(self.best)
+    }
+
+    /// The solution nearest `q` (Euclidean in joint space), which keeps a small move on the same
+    /// IK branch: from the robot's current state, the one to go to.
+    #[must_use]
+    pub fn nearest(&self, q: &[f32]) -> &'a [f32] {
+        self.result
+            .nearest(self.problem, q)
+            .expect("a problem with solutions has one nearest any configuration")
+    }
+
+    /// Every solution, in the order of its seeds.
+    pub fn iter(&self) -> impl Iterator<Item = &'a [f32]> + use<'a> {
+        let result = self.result;
+        let found = result.items(self.problem).filter(|&i| result.success[i]);
+        found.map(|i| result.solution(i))
+    }
+}
+
+impl fmt::Debug for IkSolutions<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IkSolutions")
+            .field("problem", &self.problem)
+            .field("best", &self.best())
+            .finish_non_exhaustive()
+    }
+}
+
+/// How one seed of a problem ended ([`IkResult::seeds`]), whether or not it reached the targets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct IkSeed<'a> {
+    /// Its final configuration.
+    pub q: &'a [f32],
+    /// Meters from the target, the worst over the targeted hands.
+    pub position_error: f32,
+    /// Radians from the target, the worst over the targeted hands.
+    pub rotation_error: f32,
+    /// Meters from the nearest obstacle (see
+    /// [`Evaluation::world_clearance`](crate::Evaluation::world_clearance)).
+    pub world_clearance: f32,
+    /// Meters between the nearest checked pair of the robot's links.
+    pub self_clearance: f32,
+    /// Within both tolerances, and collision-free: a solution.
+    pub success: bool,
 }
 
 impl IkResult {
-    /// The results for groups of `problems` (`parts`, each with its problems' indices), as one.
-    fn gather(
-        problems: &[IkProblem],
-        dof: usize,
-        seeds: usize,
-        parts: Vec<(Vec<usize>, Self)>,
-    ) -> Self {
+    /// How many problems it answers.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.success.len() / self.seeds
+    }
+
+    /// Whether it answers none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.success.is_empty()
+    }
+
+    /// Problem `problem`'s solutions, the seeds that reached its targets collision-free: none
+    /// where no seed did ([`failures`] says why). One pass over its seeds, as indexing them takes.
+    /// Panics past the last problem, as indexing does.
+    #[must_use]
+    pub fn get(&self, problem: usize) -> Option<IkSolutions<'_>> {
+        let best = self.best(problem)?;
+        Some(IkSolutions {
+            result: self,
+            problem,
+            best,
+        })
+    }
+
+    /// Each problem's solutions, in order, as [`IkResult::get`] gives them.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = Option<IkSolutions<'_>>> {
+        (0..self.len()).map(|problem| self.get(problem))
+    }
+
+    /// How each seed of problem `problem` ended, in order: seed 0 from the problem's seed or the
+    /// robot's default configuration. Panics past the last problem.
+    pub fn seeds(&self, problem: usize) -> impl ExactSizeIterator<Item = IkSeed<'_>> {
+        let items = self.items(problem);
+        assert!(
+            items.end <= self.success.len(),
+            "problem {problem} of {}",
+            self.len()
+        );
+        items.map(|i| IkSeed {
+            q: self.solution(i),
+            position_error: self.position_error[i],
+            rotation_error: self.rotation_error[i],
+            world_clearance: self.world_clearance[i],
+            self_clearance: self.self_clearance[i],
+            success: self.success[i],
+        })
+    }
+
+    /// Problem `problem`'s items: its seeds, problem by problem.
+    pub(crate) fn items(&self, problem: usize) -> Range<usize> {
+        problem * self.seeds..(problem + 1) * self.seeds
+    }
+
+    /// The results for `problems` problems in groups (`parts`, each with its problems' indices),
+    /// as one.
+    fn gather(problems: usize, dof: usize, seeds: usize, parts: Vec<(Vec<usize>, Self)>) -> Self {
         let mut parts = parts;
-        if parts.len() == 1 && parts[0].0.len() == problems.len() {
+        if parts.len() == 1 && parts[0].0.len() == problems {
             let (_, whole) = parts.remove(0);
             return whole;
         }
-        let items = problems.len() * seeds;
+        let items = problems * seeds;
         let mut out = Self {
-            problems: problems.to_vec(),
             dof,
             seeds,
             q: vec![0.0; items * dof],
@@ -266,24 +374,20 @@ impl IkResult {
     }
 
     /// Item `item`'s configuration.
-    #[must_use]
-    pub fn solution(&self, item: usize) -> &[f32] {
+    pub(crate) fn solution(&self, item: usize) -> &[f32] {
         &self.q[item * self.dof..(item + 1) * self.dof]
     }
 
-    /// The successful seed with the most obstacle clearance.
-    #[must_use]
-    pub fn best(&self, problem: usize) -> Option<&[f32]> {
-        (problem * self.seeds..(problem + 1) * self.seeds)
+    /// The item of the successful seed of `problem` with the most obstacle clearance.
+    fn best(&self, problem: usize) -> Option<usize> {
+        self.items(problem)
             .filter(|&i| self.success[i])
             .max_by(|&a, &b| self.world_clearance[a].total_cmp(&self.world_clearance[b]))
-            .map(|i| self.solution(i))
     }
 
     /// The successful seed of `problem` nearest `q` (Euclidean in joint space), which keeps a small
     /// move on the same IK branch.
-    #[must_use]
-    pub fn nearest(&self, problem: usize, q: &[f32]) -> Option<&[f32]> {
+    pub(crate) fn nearest(&self, problem: usize, q: &[f32]) -> Option<&[f32]> {
         let distance = |i: usize| {
             self.solution(i)
                 .iter()
@@ -291,24 +395,10 @@ impl IkResult {
                 .map(|(a, b)| (a - b).powi(2))
                 .sum::<f32>()
         };
-        (problem * self.seeds..(problem + 1) * self.seeds)
+        self.items(problem)
             .filter(|&i| self.success[i])
             .min_by(|&a, &b| distance(a).total_cmp(&distance(b)))
             .map(|i| self.solution(i))
-    }
-
-    /// Every problem with a successful seed, with its best configuration.
-    pub fn solved(&self) -> impl Iterator<Item = Solved<'_, IkProblem>> {
-        self.problems
-            .iter()
-            .enumerate()
-            .filter_map(|(index, problem)| {
-                Some(Solved {
-                    index,
-                    problem,
-                    solution: self.best(index)?,
-                })
-            })
     }
 }
 
@@ -416,8 +506,8 @@ pub enum IkFailure {
         /// that missed, at the frame its target names. Where [`failures`] retries without the
         /// push, it uses that solve's seeds. Otherwise it uses the original result's seeds.
         /// It takes the seed nearest the targets, whose largest position error over these hands
-        /// plus `rotation_weight` times its largest rotation error is least ([`IkResult`]'s
-        /// errors per seed), the first on a tie. A hand not `converged` there, other than the
+        /// plus `rotation_weight` times its largest rotation error is least (its errors in
+        /// [`IkResult::seeds`]), the first on a tie. A hand not `converged` there, other than the
         /// one of those that misses most (the largest position error plus `rotation_weight` times
         /// rotation error, the first on a tie), is measured at the seed nearest its target of those
         /// where it is `converged`, where any is. So at least one hand is not `converged`, and
@@ -463,8 +553,8 @@ impl fmt::Display for IkFailure {
     }
 }
 
-/// Why each problem of `result`, solved by [`solve_ik`] with `o`, has no solution: `None` where it
-/// has one. The push away from obstacles can hold every seed off a pose that collides, so problems
+/// Why each of `problems`, solved by [`solve_ik`] with `o` into `result`, has no solution: `None`
+/// where it has one. The push away from obstacles can hold every seed off a pose that collides, so problems
 /// no seed reached are solved once more without it (`collision_step` 0). A retry that reaches
 /// only in collision supplies the contacts. [`IkFailure::ReachedWithoutPush`] gives a free
 /// solution and the original hand errors when the retry finds one. That solve costs what theirs
@@ -474,10 +564,21 @@ impl fmt::Display for IkFailure {
 pub fn failures(
     device: &Device,
     worlds: &Worlds,
+    problems: &[IkProblem],
     result: &IkResult,
     o: &IkOptions,
 ) -> Result<Vec<Option<IkFailure>>> {
-    let diagnosis = diagnose(device, worlds, result, o, Seeds::Uniform)?;
+    ensure_input!(
+        problems.len() == result.len(),
+        "{} IK problems for a result of {}",
+        problems.len(),
+        result.len()
+    );
+    check(device.robot(), worlds, problems, o)?;
+    // As the solve saw them: each hand that holds an object with one given a pose placed.
+    let placed = hands_placed(device.robot(), problems)?;
+    let problems = placed.reported.as_ref();
+    let diagnosis = diagnose(device, worlds, problems, result, o, Seeds::Uniform)?;
     let verdicts = diagnosis.verdicts.into_iter().enumerate();
     Ok(verdicts
         .map(|(p, verdict)| {
@@ -490,7 +591,7 @@ pub fn failures(
                         .as_ref()
                         .expect("`FreeRetry` is set only where `diagnose` ran the retry");
                     IkFailure::ReachedWithoutPush {
-                        hands: nearest_hands(device.robot(), result, p, o),
+                        hands: nearest_hands(device.robot(), &problems[p], result, p, o),
                         configuration: retry.solution(item).to_vec(),
                     }
                 }
@@ -515,12 +616,13 @@ pub(crate) struct Diagnosis {
     pub(crate) retry: Option<IkResult>,
 }
 
-/// Diagnoses a result drawn as `seeds` says and keeps any solutions found without the push. Where
-/// the result's solve pushed, that solve draws its seeds over the whole joint range; where it did
-/// not, as `seeds` says.
+/// Diagnoses the result of `problems`, as their solve placed them (`hands_placed`), drawn as `seeds`
+/// says, and keeps any solutions found without the push. Where the result's solve pushed, that
+/// solve draws its seeds over the whole joint range; where it did not, as `seeds` says.
 pub(crate) fn diagnose(
     device: &Device,
     worlds: &Worlds,
+    problems: &[IkProblem],
     result: &IkResult,
     o: &IkOptions,
     seeds: Seeds,
@@ -532,8 +634,9 @@ pub(crate) fn diagnose(
         result.seeds,
         o.seeds
     );
-    let problems = 0..result.problems.len();
-    let failed: Vec<usize> = problems.filter(|&p| result.best(p).is_none()).collect();
+    let failed: Vec<usize> = (0..result.len())
+        .filter(|&p| result.best(p).is_none())
+        .collect();
     let unreached: Vec<usize> = failed
         .iter()
         .copied()
@@ -547,7 +650,7 @@ pub(crate) fn diagnose(
     } else if unreached.is_empty() || o.iterations == 0 {
         vec![]
     } else {
-        let unreached_problems = held::subset(&result.problems, &unreached);
+        let unreached_problems = held::subset(problems, &unreached);
         check(device.robot(), worlds, &unreached_problems, o)?;
         let placed = hands_placed(device.robot(), &unreached_problems)?;
         let beyond = beyond_reach(device.robot(), &placed.solving, o);
@@ -562,7 +665,7 @@ pub(crate) fn diagnose(
     let retried = if again.is_empty() {
         None
     } else {
-        let again = held::subset(&result.problems, &again);
+        let again = held::subset(problems, &again);
         let spread = if o.collision_step == 0.0 {
             seeds
         } else {
@@ -571,15 +674,15 @@ pub(crate) fn diagnose(
         let unbounded = seeded(
             device, worlds, &again, &unpushed, spread, /* bounded */ false,
         );
-        Some(unbounded?)
+        Some(unbounded?.0)
     };
     // Per failed problem, the reaching configuration whose contacts it reports, if any; else the
     // solve that found it out of reach, and its place there.
     let mut colliding: Vec<(usize, WorldId, &[f32])> = vec![];
     let mut out_of_reach: Vec<(usize, &IkResult, usize)> = vec![];
-    let mut verdicts = vec![None; result.problems.len()];
+    let mut verdicts = vec![None; result.len()];
     for &p in &failed {
-        let world = result.problems[p].world;
+        let world = problems[p].world;
         if let Some(item) = reaching(result, p, o) {
             colliding.push((p, world, result.solution(item)));
         } else if let Some((solved, k)) = (retried.as_ref()).zip(again.iter().position(|&u| u == p))
@@ -596,7 +699,7 @@ pub(crate) fn diagnose(
     // What each collides with, holding what its problem holds.
     let holds: Vec<Option<&Held>> = colliding
         .iter()
-        .map(|&(p, _, _)| result.problems[p].holding.as_ref())
+        .map(|&(p, _, _)| problems[p].holding.as_ref())
         .collect();
     let item_world: Vec<WorldId> = colliding.iter().map(|&(_, world, _)| world).collect();
     let q: Vec<f32> = colliding.iter().flat_map(|&(_, _, q)| q).copied().collect();
@@ -605,7 +708,7 @@ pub(crate) fn diagnose(
         verdicts[p] = Some(Verdict::Collides(contacts));
     }
     for (p, solved, k) in out_of_reach {
-        let hands = nearest_hands(device.robot(), solved, k, o);
+        let hands = nearest_hands(device.robot(), &problems[p], solved, k, o);
         verdicts[p] = Some(Verdict::Unreachable(hands));
     }
     Ok(Diagnosis {
@@ -621,6 +724,7 @@ pub(crate) fn diagnose(
 /// measures hands at seeds that reached them where no solution kept the constraints.
 pub(crate) fn nearest_hands(
     robot: &Robot,
+    p: &IkProblem,
     result: &IkResult,
     problem: usize,
     o: &IkOptions,
@@ -634,7 +738,7 @@ pub(crate) fn nearest_hands(
     // past one tolerance before one within both.
     let rank = |within: bool, position: f32, rotation: f32| (!within, error(position, rotation));
     let nearer = |a: (bool, f32), b: (bool, f32)| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1));
-    let seeds = problem * result.seeds..(problem + 1) * result.seeds;
+    let seeds = result.items(problem);
     let seed_rank = |k: usize| {
         let (position, rotation) = (result.position_error[k], result.rotation_error[k]);
         rank(o.within(position, rotation), position, rotation)
@@ -642,7 +746,6 @@ pub(crate) fn nearest_hands(
     let nearest = (seeds.clone())
         .min_by(|&a, &b| nearer(seed_rank(a), seed_rank(b)))
         .expect("options that pass `check` give every problem a seed");
-    let p = &result.problems[problem];
     let targeted = p.targets.iter().enumerate();
     let targeted: Vec<(usize, Pose, Option<Pose>)> = targeted
         .filter_map(|(hand, target)| {
@@ -687,13 +790,13 @@ pub(crate) fn nearest_hands(
 /// collision-free or not.
 fn reaching(result: &IkResult, problem: usize, o: &IkOptions) -> Option<usize> {
     let clearance = |k: usize| result.world_clearance[k].min(result.self_clearance[k]);
-    (problem * result.seeds..(problem + 1) * result.seeds)
+    (result.items(problem))
         .filter(|&k| o.within(result.position_error[k], result.rotation_error[k]))
         .max_by(|&a, &b| clearance(a).total_cmp(&clearance(b)))
 }
 
 /// Collision-free IK for each problem from [`IkOptions::seeds`] seeds at once, in one
-/// [`IkResult`]: every seed's configuration, its errors and its clearances.
+/// [`IkResult`]: each problem's solutions, and every seed's configuration, errors and clearances.
 ///
 /// Seed 0 starts from the problem's seed or else the robot's default configuration, the rest with
 /// the joints the targeted hands move drawn uniformly within joint limits. Problems that hold an
@@ -713,14 +816,15 @@ pub fn solve_ik(
     problems: &[IkProblem],
     o: &IkOptions,
 ) -> Result<IkResult> {
-    seeded(
+    let (result, _) = seeded(
         device,
         worlds,
         problems,
         o,
         Seeds::Uniform,
         /* bounded */ true,
-    )
+    )?;
+    Ok(result)
 }
 
 /// Converts tool-frame targets in `targets` to hand IK-frame targets using `tool_offsets`.
@@ -741,7 +845,7 @@ pub(crate) struct IkTarget {
 }
 
 /// Prepared IK problems: the solving copy (with tool offsets applied and partners placed) and the
-/// reported copy kept in [`IkResult::problems`].
+/// reported copy that diagnosis reads ([`diagnose`]).
 struct PlacedProblems<'a> {
     solving: Cow<'a, [IkProblem]>,
     reported: Cow<'a, [IkProblem]>,
@@ -1056,7 +1160,6 @@ fn solved(
     let arrived =
         |seed: &[f32; 4]| o.within(seed[0], seed[1]) && device::collision_free([seed[2], seed[3]]);
     Ok(IkResult {
-        problems: problems.to_vec(),
         dof: n,
         seeds: o.seeds,
         q,
@@ -1081,13 +1184,14 @@ pub(crate) enum Seeds {
 /// path ends at the solution nearest the start, and where the seed from the start falls short of
 /// the targets, seeds drawn near it still come to solutions near it, an arm whose hand is at its
 /// target already mostly where it was, which seeds drawn over the whole range leave far. The
-/// problems' seeds must be within the joint limits.
-pub(crate) fn solve_ik_near(
+/// problems' seeds must be within the joint limits. With the result, the problems as the solve
+/// placed them, for [`diagnose`].
+pub(crate) fn solve_ik_near<'a>(
     device: &Device,
     worlds: &Worlds,
-    problems: &[IkProblem],
+    problems: &'a [IkProblem],
     o: &IkOptions,
-) -> Result<IkResult> {
+) -> Result<(IkResult, Cow<'a, [IkProblem]>)> {
     seeded(
         device,
         worlds,
@@ -1099,15 +1203,16 @@ pub(crate) fn solve_ik_near(
 }
 
 /// [`solve_ik`], its seeds drawn as `seeds` says; with `bounded`, problems beyond a hand's reach
-/// take no steps ([`solved`]).
-fn seeded(
+/// take no steps ([`solved`]). With the result, the problems as the solve placed them
+/// (`hands_placed`), which [`diagnose`] reads.
+fn seeded<'a>(
     device: &Device,
     worlds: &Worlds,
-    problems: &[IkProblem],
+    problems: &'a [IkProblem],
     o: &IkOptions,
     seeds: Seeds,
     bounded: bool,
-) -> Result<IkResult> {
+) -> Result<(IkResult, Cow<'a, [IkProblem]>)> {
     check(device.robot(), worlds, problems, o)?;
     let placed = hands_placed(device.robot(), problems)?;
     let solving = placed.solving.as_ref();
@@ -1133,9 +1238,6 @@ fn seeded(
             solved(on, worlds, &these, o, seeds, &frozen)
         }
     })?;
-    let mut result = IkResult::gather(solving, device.robot().dof(), o.seeds, parts);
-    if let Cow::Owned(reported) = placed.reported {
-        result.problems = reported;
-    }
-    Ok(result)
+    let result = IkResult::gather(solving.len(), device.robot().dof(), o.seeds, parts);
+    Ok((result, placed.reported))
 }

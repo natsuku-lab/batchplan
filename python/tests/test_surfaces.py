@@ -81,7 +81,7 @@ def test_a_pick_holds_the_object_where_a_grasp_of_its_surface_put_it(tasks_robot
         ]
         worlds = device.upload([bp.World([table, box])])
         task = bp.Pick(0, tasks_robot.default_q, 1, holds, support=[0], enough=1)
-        outcome = bp.pick(device, worlds, [task]).outcomes[0]
+        outcome = bp.pick(device, worlds, [task])[0]
         assert isinstance(outcome, tuple), f"{outcome} on {device}"
         plan = outcome[0]
         grasp = grasps[plan.candidate]

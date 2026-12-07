@@ -241,7 +241,7 @@ mod sealed {
             worlds: &Worlds,
             tasks: &[Self],
             o: &TaskOptions,
-        ) -> Result<TaskResult<Self>>;
+        ) -> Result<TaskResult>;
         fn matches(&self, c: &GripCandidate<'_>) -> bool;
         fn holds(&self) -> &[Hold];
         fn lift(&self, _split: &Gripped) -> Result<Option<Planned>> {
@@ -251,7 +251,7 @@ mod sealed {
 
     impl Task for Pick {
         const PICK: bool = true;
-        fn run(d: &Device, w: &Worlds, t: &[Self], o: &TaskOptions) -> Result<TaskResult<Self>> {
+        fn run(d: &Device, w: &Worlds, t: &[Self], o: &TaskOptions) -> Result<TaskResult> {
             batchplan::pick(d, w, t, o)
         }
         fn holds(&self) -> &[Hold] {
@@ -284,7 +284,7 @@ mod sealed {
         }
     }
     impl Task for Pull {
-        fn run(d: &Device, w: &Worlds, t: &[Self], o: &TaskOptions) -> Result<TaskResult<Self>> {
+        fn run(d: &Device, w: &Worlds, t: &[Self], o: &TaskOptions) -> Result<TaskResult> {
             batchplan::pull(d, w, t, o)
         }
         fn holds(&self) -> &[Hold] {
@@ -300,7 +300,7 @@ mod sealed {
         }
     }
     impl Task for Turn {
-        fn run(d: &Device, w: &Worlds, t: &[Self], o: &TaskOptions) -> Result<TaskResult<Self>> {
+        fn run(d: &Device, w: &Worlds, t: &[Self], o: &TaskOptions) -> Result<TaskResult> {
             batchplan::turn(d, w, t, o)
         }
         fn holds(&self) -> &[Hold] {
@@ -440,13 +440,15 @@ impl GripWorlds<'_> {
             result.batches += 1;
             let solved = T::run(self.device, &uploaded, &tasks, options)?;
             for (((index, grasp, grip), task), outcome) in
-                batch.into_iter().zip(tasks).zip(solved.outcomes)
+                batch.into_iter().zip(tasks).zip(solved.iter())
             {
                 match outcome {
-                    Ok(mut plans) => {
+                    Ok(plans) => {
                         if result.plans.len() < enough {
-                            let mut plan =
-                                plans.pop().expect("a successful single grasp has one plan");
+                            let mut plan = plans
+                                .last()
+                                .expect("a successful single grasp has one plan")
+                                .clone();
                             plan.candidate = index;
                             let mut contact = grip.scene.clone();
                             contact.world.touch.push(Touch::new(
@@ -464,11 +466,12 @@ impl GripWorlds<'_> {
                             });
                         }
                     }
-                    Err(mut failure) => {
+                    Err(failure) => {
                         let stop = failure
                             .candidates
-                            .pop()
-                            .expect("a failed single grasp has one stop");
+                            .last()
+                            .expect("a failed single grasp has one stop")
+                            .clone();
                         result.failures.push(GripFailure {
                             candidate: index,
                             reason: GripStop::Motion {

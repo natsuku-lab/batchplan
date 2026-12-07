@@ -41,22 +41,20 @@ fn main() -> Result<(), Error> {
     // IK from the start finds where the path ends: the nearest collision-free solution.
     let problem = PlanProblem::new(start, target);
     let plans = batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default())?;
-    match (plans.best(0), &plans.failures[0]) {
-        (Some(path), _) => {
-            let trajectory = Trajectory::try_new(&robot, path, 1.0)?;
+    // One answer per problem: its path, or why it has none.
+    match plans.get(0) {
+        Ok(planned) => {
+            let trajectory = Trajectory::try_new(&robot, planned.path, 1.0)?;
             trajectory.check(&robot)?;
             let samples = trajectory.sample(100.0)?; // positions, velocities, accelerations
             println!("{} samples over {:.2} s", samples.len(), trajectory.duration());
         }
-        (None, Some(PlanFailure::StartCollides { contacts })) => {
-            println!("the start collides: {contacts:?}");
-        }
-        (None, Some(PlanFailure::GoalUnreachable { hands })) => {
-            for hand in hands.iter().filter(|hand| !hand.converged) {
-                println!("hand {} stops {:.3} m short", hand.hand, hand.position_error);
+        Err(PlanFailure::StartCollides { contacts }) => {
+            for contact in contacts {
+                println!("{contact}"); // a part of the robot, what it meets and how deep
             }
         }
-        (None, why) => println!("no plan: {why:?}"),
+        Err(why) => println!("no plan: {why}"),
     }
     Ok(())
 }
@@ -151,7 +149,7 @@ A robot that loads may still have spheres unfit to plan with. Before planning wi
 
 - `ik.best(i)`, `plans.best(i)` and `solved()` return only valid answers; `IkResult::success` and `PlanResult::valid` are per seed, problem-major (`problem * seeds + seed`).
 - A plan is B-spline control points, not a trajectory: time a call's paths together with `time`, or one with `Trajectory::try_new` (`Trajectory::moving` from a moving start), sample it with `at` or `sample`, and `check` it before it runs on hardware. Never send control points to a controller.
-- With `start_limit_tolerance`, use the corrected start retained in the result's problem; goals and start motion remain as given ([measured starts](docs/planning.md#measured-starts-at-joint-limits)).
+- With `start_limit_tolerance`, plans and straight moves start from the corrected start; goals and start motion remain as given ([measured starts](docs/planning.md#measured-starts-at-joint-limits)).
 - Plans do not depend on the batch or the device; with a `time_budget`, they depend on the machine's speed. IK starts every problem from the same seeds in any batch, but a GPU rounds differently from the CPU, and differently on either side of where it switches how many invocations share a configuration (4,096 configurations, more for robots with many spheres), so solutions there can differ slightly, and so can plans to poses, which end where IK solves them.
 
 ### Diagnose a failed request, in order

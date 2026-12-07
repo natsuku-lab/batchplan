@@ -204,7 +204,7 @@ def handover(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     held, name = o.holds[0]
     task = bp.Handover(o.robot, 0, o.q(), held, 1)
     worlds = o.upload(o.world([name]))
-    outcome = o.timed(bp.handover, o.device, worlds, [task]).outcomes[0]
+    outcome = o.timed(bp.handover, o.device, worlds, [task])[0]
     if isinstance(outcome, bp.TaskFailure):
         raise Refused(f"handover: {outcome}; {explain(outcome)}")
     plan = outcome[0]
@@ -303,7 +303,7 @@ def carry_long(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
         lift=(0.0, 0.0, 0.1),
     )
     worlds = o.upload(world)
-    outcome = o.timed(bp.pick, o.device, worlds, [task]).outcomes[0]
+    outcome = o.timed(bp.pick, o.device, worlds, [task])[0]
     if isinstance(outcome, bp.TaskFailure):
         raise Refused(f"pick by two hands: {outcome}; {explain(outcome)}")
     plan = outcome[0]
@@ -323,7 +323,7 @@ def carry_long(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     table = o.world(["long_box"]).named(o.support)
     worlds = o.upload(o.world(["long_box"]))
     place = bp.Place(0, o.q(), held, bp.place_poses(held.object, goal, 0), support=table)
-    outcome = o.timed(bp.place, o.device, worlds, [place]).outcomes[0]
+    outcome = o.timed(bp.place, o.device, worlds, [place])[0]
     if isinstance(outcome, bp.TaskFailure):
         raise Refused(f"place by two hands: {outcome}; {explain(outcome)}")
     plan = outcome[0]
@@ -470,9 +470,10 @@ def follower_intruder(o: Oracle, rng: np.random.Generator, result: Result) -> bo
     worlds = o.upload(o.world())
     problem = bp.PlanProblem(0, o.q(), [goal, None])
     plans = o.timed(bp.plan, o.device, worlds, [problem])
-    if plans.best(0) is None:
-        raise Refused(f"plan: {plans.failures[0]}")
-    trajectory = bp.Trajectory(o.robot, plans.best(0), 0.4)
+    path = plans[0]
+    if isinstance(path, bp.PlanFailure):
+        raise Refused(f"plan: {path}")
+    trajectory = bp.Trajectory(o.robot, path, 0.4)
     replan = bp.FollowerOptions(keeps=bp.Keeps.Goal)
     follower = bp.Follower(o.robot, 0, trajectory, 0.0, replan)
     duration = trajectory.duration

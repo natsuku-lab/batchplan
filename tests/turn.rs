@@ -58,10 +58,11 @@ fn turn_in(
     o: &TaskOptions,
 ) -> Result<Vec<TaskPlan>, TaskFailure> {
     let worlds = device.upload(&[world]).unwrap();
-    batchplan::turn(device, &worlds, &[task], o)
-        .unwrap()
-        .outcomes
-        .remove(0)
+    let result = batchplan::turn(device, &worlds, &[task], o).unwrap();
+    result
+        .get(0)
+        .map(<[TaskPlan]>::to_vec)
+        .map_err(TaskFailure::clone)
 }
 
 fn first(t: &Trajectory) -> Vec<f32> {
@@ -332,9 +333,10 @@ fn solutions(
     let o = TaskOptions::default();
     let solved = batchplan::solve_ik(device, worlds, &[problem], &o.ik).unwrap();
     let distance = |q: &[f32]| -> f32 { q.iter().zip(start).map(|(a, b)| (a - b).powi(2)).sum() };
-    let mut found: Vec<Vec<f32>> = (0..solved.seeds)
-        .filter(|&i| solved.success[i])
-        .map(|i| solved.solution(i).to_vec())
+    let mut found: Vec<Vec<f32>> = solved
+        .seeds(0)
+        .filter(|seed| seed.success)
+        .map(|seed| seed.q.to_vec())
         .collect();
     found.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
     found
@@ -409,25 +411,22 @@ fn a_long_turn_the_nearest_configuration_cannot_make_is_made_by_another() {
             .collect();
         let followed = batchplan::follow(&device, &worlds, &paths, &along).unwrap();
         // The nearest stops short, at a joint at its limit.
+        let nearest = followed.get(0);
         assert!(
-            matches!(followed.stopped[0], Some(ToolPathStop::Unreachable { .. })),
+            matches!(nearest.stopped, Some(ToolPathStop::Unreachable { .. })),
             "{name}: {:?}",
-            followed.stopped[0]
+            nearest.stopped
         );
-        assert!(
-            followed.fraction[0] > 0.1,
-            "{name}: {}",
-            followed.fraction[0]
-        );
+        assert!(nearest.fraction > 0.1, "{name}: {}", nearest.fraction);
         let n = robot.dof();
-        let reached = &followed.paths[0][followed.paths[0].len() - n..];
+        let reached = &nearest.path[nearest.path.len() - n..];
         let at_limit = (0..n).any(|j| {
             let (lo, hi) = (robot.lower()[j], robot.upper()[j]);
             reached[j] - lo < 0.05 || hi - reached[j] < 0.05
         });
         assert!(at_limit, "{name}: stops at {reached:?}");
         // The turn is made from the first configuration, nearest first, that makes it whole.
-        let whole = followed.fraction.iter().position(|&f| f == 1.0);
+        let whole = followed.iter().position(|f| f.fraction == 1.0);
         let whole = whole.unwrap_or_else(|| panic!("{name}: no configuration turns it"));
         let plans = turn_in(&device, world.clone(), task.clone(), &o).unwrap();
         let turn = plans[0].turn.as_ref().unwrap();
@@ -524,12 +523,9 @@ fn a_batch_of_worlds_gives_each_the_result_it_gives_alone() {
     }
     let uploaded = device.upload(&worlds).unwrap();
     let all = batchplan::turn(&device, &uploaded, &tasks, &o).unwrap();
-    let through = all.outcomes.iter().filter(|o| o.is_ok()).count();
+    let through = all.iter().filter(Result::is_ok).count();
     let turning = |f: &TaskFailure| f.at(TaskStep::Turn) > 0;
-    let stopped = all
-        .outcomes
-        .iter()
-        .filter(|o| o.as_ref().is_err_and(turning));
+    let stopped = all.iter().filter(|o| o.is_err_and(turning));
     let stopped = stopped.count();
     // 15 through and 49 stopped since a held bar takes its medial cover, which reaches the
     // tolerance past it nearly everywhere (17 and 47 with the cells it took before).
@@ -537,7 +533,7 @@ fn a_batch_of_worlds_gives_each_the_result_it_gives_alone() {
         through > 8 && stopped > 8,
         "{through} through, {stopped} stopped turning"
     );
-    for (w, outcome) in all.outcomes.iter().enumerate() {
+    for (w, outcome) in all.iter().enumerate() {
         let task = Turn {
             world: WorldId(0),
             ..tasks[w].clone()
@@ -781,10 +777,9 @@ fn drawer_draws_are_signed_world_translations_and_stops_report_meters() {
         let name = device.name();
         let worlds = device.upload(&[clear.clone(), blocked.clone()]).unwrap();
         let result = batchplan::pull(&device, &worlds, &tasks, &o).unwrap();
-        for (t, outcome) in result.problems.iter().zip(&result.outcomes[..2]) {
-            let plans = outcome
-                .as_ref()
-                .unwrap_or_else(|why| panic!("{name}: {why}"));
+        let unblocked = tasks.iter().zip(result.iter()).take(2);
+        for (t, outcome) in unblocked {
+            let plans = outcome.unwrap_or_else(|why| panic!("{name}: {why}"));
             let plan = &plans[0];
             let draw = plan.pull.as_ref().expect("a pull plan has a draw");
             assert_eq!(plan.motions().count(), 4, "{name}: includes draw");
@@ -816,9 +811,7 @@ fn drawer_draws_are_signed_world_translations_and_stops_report_meters() {
                 "{name}"
             );
         }
-        let failure = result.outcomes[2]
-            .as_ref()
-            .expect_err("the wall stops the hand");
+        let failure = result.get(2).expect_err("the wall stops the hand");
         assert_eq!(failure.step(), TaskStep::Pull, "{name}: {failure}");
         let stop = &failure.candidates[0];
         let drawn = stop.pulled.expect("a stopped draw reports a distance");
@@ -836,7 +829,7 @@ fn drawer_draws_are_signed_world_translations_and_stops_report_meters() {
             stop.why
         );
         let alone = batchplan::pull(&device, &worlds, &tasks[2..], &o).unwrap();
-        assert_eq!(alone.outcomes[0].as_ref().unwrap_err(), failure, "{name}");
+        assert_eq!(alone.get(0).unwrap_err(), failure, "{name}");
     }
 }
 
@@ -870,14 +863,11 @@ fn a_placed_grid_is_a_contact_target_for_a_fixed_fixture() {
     let device = Device::cpu(&robot).unwrap();
     let worlds = device.upload(&[world]).unwrap();
     let pulled = batchplan::pull(&device, &worlds, &[pull], &o).unwrap();
-    let drawn = pulled.outcomes[0].as_ref().unwrap()[0]
-        .pull
-        .as_ref()
-        .unwrap();
+    let drawn = pulled.get(0).unwrap()[0].pull.as_ref().unwrap();
     let end = robot.ee_pose(&last(drawn), Hand(0));
     assert!(end.position.distance(at.position + axis * 0.05) < o.tool_path.precision);
     let turned = batchplan::turn(&device, &worlds, &[turn], &o).unwrap();
-    let plan = &turned.outcomes[0].as_ref().unwrap()[0];
+    let plan = &turned.get(0).unwrap()[0];
     assert_eq!(plan.placed.as_ref().unwrap().pose(), supplied);
     let end = robot.ee_pose(&last(plan.turn.as_ref().unwrap()), Hand(0));
     assert!(end.position.distance(at.position) < o.tool_path.precision);
@@ -924,10 +914,8 @@ fn a_hand_without_finger_links_cannot_touch_the_contact_grid() {
     };
     let pulls = batchplan::pull(&device, &worlds, &[pull], &o).unwrap();
     let turns = batchplan::turn(&device, &worlds, &[turn], &o).unwrap();
-    for outcome in [pulls.outcomes, turns.outcomes] {
-        let failure = outcome[0]
-            .as_ref()
-            .expect_err("no finger has permission to touch the target");
+    for outcome in [pulls.get(0), turns.get(0)] {
+        let failure = outcome.expect_err("no finger has permission to touch the target");
         assert_eq!(failure.step(), TaskStep::Reach);
         assert!(
             common::collided(failure.candidates[0].why.as_ref())

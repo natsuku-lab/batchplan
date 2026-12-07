@@ -103,8 +103,10 @@ fn main() -> Result<()> {
         .map(|_| IkProblem::new(batchplan_demos::grasp_target(&truth, &mut rng)))
         .collect();
     let ik = batchplan::solve_ik(&device, &worlds, &targets, &IkOptions::default())?;
-    let goals: Vec<Vec<f32>> = (0..targets.len())
-        .filter_map(|k| ik.best(k).map(<[f32]>::to_vec))
+    let goals: Vec<Vec<f32>> = ik
+        .iter()
+        .flatten()
+        .map(|solutions| solutions.best().to_vec())
         .take(REACHES)
         .collect();
     let problems: Vec<PlanProblem> = goals
@@ -127,9 +129,9 @@ fn main() -> Result<()> {
     let mut samples: Vec<f32> = vec![];
     let mut reached = 0;
     for k in 0..problems.len() {
-        let Some(path) = planned.best(k) else { break };
+        let Ok(found) = planned.get(k) else { break };
         samples.extend(
-            Trajectory::try_new(&robot, path, SPEED)?
+            Trajectory::try_new(&robot, found.path, SPEED)?
                 .sample(HZ)?
                 .positions,
         );

@@ -31,10 +31,15 @@ fn main() -> Result<(), Error> {
         .collect();
     let result = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default())?;
 
-    // `solved()` yields each problem that has a path, with its world, so they cannot be mixed up.
-    for s in result.solved() {
-        let trajectory = Trajectory::try_new(&robot, s.solution, 1.0)?;
-        println!("problem {}: {:.2} s", s.index, trajectory.duration());
+    // One answer per problem, in its place in the batch: its path, or why it has none.
+    for (i, planned) in result.iter().enumerate() {
+        match planned {
+            Ok(planned) => {
+                let trajectory = Trajectory::try_new(&robot, planned.path, 1.0)?;
+                println!("problem {i}: {:.2} s", trajectory.duration());
+            }
+            Err(why) => println!("problem {i}: {why}"),
+        }
     }
     Ok(())
 }
@@ -96,7 +101,7 @@ Continuous joints are unbounded, and joints whose range spans more than a turn (
 
 Starts outside the joint limits are input errors by default. A measured state just past a stop can opt into correction with `PlanOptions { start_limit_tolerance: 0.001, ..Default::default() }`: each bounded joint at most that far outside its limits is clamped to the nearest limit, in radians or meters for prismatic joints. A larger violation is an `Error::Input` naming the joint and value. The tolerance must be finite and nonnegative; zero keeps strict validation. Continuous joints keep their values, including whole turns, and a nonfinite start is always refused.
 
-Correction happens before IK, collision and constraint checks. Goals, held-joint rules and start velocities and accelerations remain unchanged: a joint goal still needs to be within its limits and to agree with the corrected start on held joints, and a moving start still needs a feasible path. The caller's inputs stay intact; `PlanResult::problems` holds the starts actually planned. `ToolPathOptions::start_limit_tolerance` does the same for `follow`, whose hand path starts at the corrected configuration. `pick`, `place` and `handover` use `TaskOptions::plan.start_limit_tolerance` for their initial states, even when a task omits its transit, and retain the corrected starts in their results. Python uses the same options, for example `bp.PlanOptions(start_limit_tolerance=0.001)`.
+Correction happens before IK, collision and constraint checks. Goals, held-joint rules and start velocities and accelerations remain unchanged: a joint goal still needs to be within its limits and to agree with the corrected start on held joints, and a moving start still needs a feasible path. The caller's inputs stay intact; the path starts from the corrected start. `ToolPathOptions::start_limit_tolerance` does the same for `follow`, whose hand path starts at the corrected configuration. `pick`, `place` and `handover` use `TaskOptions::plan.start_limit_tolerance` for their initial states, even when a task omits its transit. Python uses the same options, for example `bp.PlanOptions(start_limit_tolerance=0.001)`.
 
 ### Time budgets and determinism
 
@@ -139,7 +144,7 @@ fn main() -> Result<(), Error> {
     let down = Quat::from_rotation_x(PI);
     let here = IkProblem::new(Pose::new(Vec3::new(0.4, -0.2, 0.3), down));
     let ik = batchplan::solve_ik(&device, &worlds, &[here], &o)?;
-    let Some(start) = ik.best(0).map(<[f32]>::to_vec) else {
+    let Some(start) = ik.get(0).map(|solutions| solutions.best().to_vec()) else {
         return Ok(());
     };
     let there = IkProblem {
@@ -147,7 +152,7 @@ fn main() -> Result<(), Error> {
         ..IkProblem::new(Pose::new(Vec3::new(0.4, 0.2, 0.3), down))
     };
     let ik = batchplan::solve_ik(&device, &worlds, &[there], &o)?;
-    let Some(goal) = ik.nearest(0, &start).map(<[f32]>::to_vec) else {
+    let Some(goal) = ik.get(0).map(|solutions| solutions.nearest(&start).to_vec()) else {
         return Ok(());
     };
     // Within 5° of straight down all the way, turning freely about the vertical.
@@ -160,7 +165,7 @@ fn main() -> Result<(), Error> {
         ..PlanProblem::new(start, goal)
     };
     let result = batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default())?;
-    println!("carried level: {}", result.best(0).is_some());
+    println!("carried level: {}", result.get(0).is_ok());
     Ok(())
 }
 ```
@@ -206,10 +211,11 @@ fn main() -> Result<(), Error> {
         tolerance: None,
     };
     let result = batchplan::follow(&device, &worlds, &[path], &ToolPathOptions::default())?;
-    if let Some(why) = &result.stopped[0] {
-        println!("{:.0}% of the way: {why:?}", 100.0 * result.fraction[0]);
+    let followed = result.get(0);
+    if let Some(why) = &followed.stopped {
+        println!("{:.0}% of the way: {why}", 100.0 * followed.fraction);
     }
-    if !result.paths[0].is_empty() {
+    if !followed.path.is_empty() {
         // At 5 cm/s, turning as fast as the joints allow.
         let speed = HandSpeed {
             hand: Hand(0),
@@ -218,7 +224,7 @@ fn main() -> Result<(), Error> {
             near: None,
             tool_offset: None,
         };
-        let descent = Trajectory::with_hand_speed(&robot, &result.paths[0], &[speed])?;
+        let descent = Trajectory::with_hand_speed(&robot, &followed.path, &[speed])?;
         println!("lowered in {:.2} s", descent.duration());
     }
     Ok(())
@@ -277,7 +283,7 @@ fn main() -> Result<(), Error> {
         ..Pick::new(robot.default_q(), ObstacleId(1), grasps)
     };
     let worlds = device.upload(std::slice::from_ref(&world))?;
-    let picked = match batchplan::pick(&device, &worlds, &[pick], &o)?.outcomes.remove(0) {
+    let picked = match batchplan::pick(&device, &worlds, &[pick], &o)?.get(0) {
         Ok(plans) => plans[0].clone(),
         Err(why) => {
             println!("no pick: {why}");
@@ -294,7 +300,7 @@ fn main() -> Result<(), Error> {
         support: vec![ObstacleId(0)],
         ..Place::new(picked.end(), held, batchplan::place_poses(&block, to, 8))
     };
-    match batchplan::place(&device, &worlds, &[place], &o)?.outcomes.remove(0) {
+    match batchplan::place(&device, &worlds, &[place], &o)?.get(0) {
         Ok(plans) => println!("{:.1} s up, {:.1} s down", picked.duration(), plans[0].duration()),
         Err(why) => println!("no place: {why}"),
     }
@@ -349,7 +355,7 @@ let moves = batchplan::pick(device, worlds, &picks, &TaskOptions::default())?;
 // The way to each task's quickest moves, in one more.
 let mut quickest = vec![];
 let mut ways = vec![];
-for (task, outcome) in picks.iter().zip(&moves.outcomes) {
+for (task, outcome) in picks.iter().zip(moves.iter()) {
     if let Ok(plans) = outcome {
         let world = task.transit_world.unwrap_or(task.world);
         ways.push(PlanProblem {
@@ -361,14 +367,15 @@ for (task, outcome) in picks.iter().zip(&moves.outcomes) {
 }
 let planned = batchplan::plan(device, worlds, &ways, &PlanOptions::default())?;
 // Each way found runs on into its move in without stopping, where that is sooner.
-let sequences: Vec<Sequence> = planned
-    .solved()
-    .map(|way| Sequence {
-        world: way.problem.world,
-        paths: vec![way.solution.to_vec(), quickest[way.index].approach.control_points.clone()],
-        blends: vec![0.05],
-        constraints: vec![],
-        holding: None,
+let sequences: Vec<Sequence> = (ways.iter().zip(planned.iter()).zip(quickest))
+    .filter_map(|((way, planned), quickest)| {
+        Some(Sequence {
+            world: way.world,
+            paths: vec![planned.ok()?.path.to_vec(), quickest.approach.control_points.clone()],
+            blends: vec![0.05],
+            constraints: vec![],
+            holding: None,
+        })
     })
     .collect();
 let joined = batchplan::join(device, worlds, &sequences, &JoinOptions::default())?;
@@ -412,7 +419,8 @@ fn together(
         ..Pick::new(start, ObstacleId(1), firsts)
     };
     let o = TaskOptions::default();
-    let Ok(picked) = batchplan::pick(device, worlds, &[pick], &o)?.outcomes.remove(0) else {
+    let picks = batchplan::pick(device, worlds, &[pick], &o)?;
+    let Ok(picked) = picks.get(0) else {
         return Ok(());
     };
     let held = picked[0].held.clone().expect("a pick holds what it picked up");
@@ -422,7 +430,7 @@ fn together(
         ..Place::new(picked[0].end(), held, [to])
     };
     let placed = batchplan::place(device, worlds, &[place], &o)?;
-    println!("{} plans set it down", placed.outcomes[0].as_ref().map_or(0, Vec::len));
+    println!("{} plans set it down", placed.get(0).map_or(0, <[_]>::len));
     Ok(())
 }
 ```
@@ -459,8 +467,8 @@ fn onto_held(
         onto: Some(socket),
         ..Place::new(start, peg, [at])
     };
-    let mut placed = batchplan::place(device, worlds, &[place], &TaskOptions::default())?;
-    let plans = placed.outcomes.remove(0).unwrap_or_default();
+    let placed = batchplan::place(device, worlds, &[place], &TaskOptions::default())?;
+    let plans = placed.get(0).map(<[TaskPlan]>::to_vec).unwrap_or_default();
     let carrying = plans.first().and_then(|plan| plan.held.clone());
     Ok((plans, carrying))
 }
@@ -532,10 +540,10 @@ fn back_off(
         tolerance: None,
     };
     let followed = batchplan::follow(device, worlds, &[retreat], &ToolPathOptions::default())?;
-    if followed.stopped[0].is_some() {
+    if followed.get(0).stopped.is_some() {
         return Ok((followed, None));
     }
-    let path = &followed.paths[0];
+    let path = &followed.get(0).path;
     let end = path[path.len() - robot.dof()..].to_vec();
     let going_home = PlanProblem {
         hold: still,
@@ -575,7 +583,7 @@ let arriving = HandSpeed {
     near: Some(Near { point: grasp, radius: 0.06 }),
     tool_offset: None,
 };
-for path in &joined.paths[0] {
+for path in joined.get(0).paths {
     let trajectory = Trajectory::with_hand_speed(robot, path, &[arriving])?;
     println!("{:.2} s", trajectory.duration());
 }
@@ -661,8 +669,8 @@ fn main() -> Result<(), Error> {
         ..PlanProblem::new(now.position.clone(), goal)
     };
     let result = batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default())?;
-    if let Some(path) = result.best(0) {
-        let trajectory = Trajectory::moving(&robot, path, &motion)?;
+    if let Ok(planned) = result.get(0) {
+        let trajectory = Trajectory::moving(&robot, planned.path, &motion)?;
         trajectory.check_from(&robot, &now)?;
         println!("{:.2} s from the moving start", trajectory.duration());
     }
@@ -708,10 +716,10 @@ fn main() -> Result<(), Error> {
     let goal = vec![0.5, -1.2, 1.0, -1.4, -1.5, 0.3];
     let problem = PlanProblem::new(robot.default_q(), goal);
     let result = batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default())?;
-    let Some(path) = result.best(0) else {
+    let Ok(planned) = result.get(0) else {
         return Ok(());
     };
-    let trajectory = Trajectory::try_new(&robot, path, 1.0)?;
+    let trajectory = Trajectory::try_new(&robot, planned.path, 1.0)?;
     // A trajectory from `plan`: the follower keeps only its goal, and may replan its path.
     let replan = FollowerOptions {
         keeps: Keeps::Goal,

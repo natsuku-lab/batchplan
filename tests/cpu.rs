@@ -252,12 +252,10 @@ fn ik_reaches_targets_from_collision_free_configurations() {
         ..Default::default()
     };
     let result = batchplan::solve_ik(&cpu, &empty, &problems, &o).unwrap();
-    let solved = (0..problems.len())
-        .filter(|&p| result.best(p).is_some())
-        .count();
+    let solved = result.iter().filter(Option::is_some).count();
     assert!(solved >= 60, "solved {solved}/64");
     for (p, problem) in problems.iter().enumerate() {
-        if let Some(q) = result.best(p) {
+        if let Some(q) = result.get(p).map(|s| s.best()) {
             assert!(
                 (robot.ee_pose(q, Hand(0)).position - problem.targets[0].unwrap().position)
                     .length()

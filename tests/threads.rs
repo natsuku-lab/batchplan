@@ -51,15 +51,22 @@ fn a_one_thread_device_works_on_its_one_thread() {
         .collect();
     let ik = batchplan::solve_ik(&device, &worlds, &goals, &IkOptions::default()).unwrap();
     let problems: Vec<PlanProblem> = ik
-        .solved()
-        .map(|s| PlanProblem {
-            world: s.problem.world,
-            ..PlanProblem::new(robot.default_q(), s.solution)
+        .iter()
+        .zip(&goals)
+        .filter_map(|(solutions, goal)| {
+            Some(PlanProblem {
+                world: goal.world,
+                ..PlanProblem::new(robot.default_q(), solutions?.best())
+            })
         })
         .collect();
     assert!(problems.len() >= 2, "{} reaches solved", problems.len());
     let planned = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default()).unwrap();
-    let planned: Vec<&[f32]> = planned.solved().map(|s| s.solution).collect();
+    let planned: Vec<&[f32]> = planned
+        .iter()
+        .filter_map(Result::ok)
+        .map(|planned| planned.path)
+        .collect();
     assert!(planned.len() >= 2, "{} paths planned", planned.len());
     let timed = batchplan::time(&device, &planned, 1.0, &[]).unwrap();
     assert!(timed.iter().all(Result::is_ok));

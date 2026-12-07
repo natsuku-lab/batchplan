@@ -38,10 +38,13 @@ down = (1.0, 0.0, 0.0, 0.0)  # half a turn about x, scalar last
 targets = [(0.4, 0.2, 0.3), (0.3, -0.3, 0.4)]
 problems = [bp.PlanProblem(0, robot.default_q, bp.Pose(p, down)) for p in targets]
 plans = bp.plan(device, worlds, problems)  # IK from the start finds where each path ends
-for s in plans.solved():
-    trajectory = bp.Trajectory(robot, s.solution)
+for i, path in enumerate(plans):  # one answer per problem: its path, or why it has none
+    if isinstance(path, bp.PlanFailure):
+        print(f"motion {i}: {path}")
+        continue
+    trajectory = bp.Trajectory(robot, path)
     samples = trajectory.sample(100.0)  # positions, velocities, accelerations: (samples, dof)
-    print(f"motion {s.index}: {trajectory.duration:.2f} s, {len(samples)} samples")
+    print(f"motion {i}: {trajectory.duration:.2f} s, {len(samples)} samples")
 ```
 
 ## How it maps to Rust
@@ -81,7 +84,7 @@ worlds = device.upload([bp.World([table, box])])
 
 hand = robot.gripper(0, bp.GripperCalibration(0.08, 0.0, {}))  # pads 8 cm apart; closed, touching
 grasps = bp.grasps(box, hand, bp.ShapeGraspOptions(floor=0.005))
-outcome = bp.pick(device, worlds, [bp.Pick(0, robot.default_q, 1, grasps, support=[0])]).outcomes[0]
+outcome = bp.pick(device, worlds, [bp.Pick(0, robot.default_q, 1, grasps, support=[0])])[0]
 if isinstance(outcome, bp.TaskFailure):
     print(outcome)  # where each grasp stopped, and why
 else:
@@ -177,7 +180,7 @@ robot = bp.Robot.load("assets/ur5e/ur_description/urdf/ur5e.urdf")
 device = bp.Device.cpu(robot)
 free = device.upload([bp.World()])
 goal = [0.5, -1.2, 1.0, -1.4, -1.5, 0.3]
-path = bp.plan(device, free, [bp.PlanProblem(0, robot.default_q, goal)]).best(0)
+path = bp.plan(device, free, [bp.PlanProblem(0, robot.default_q, goal)])[0]
 trajectory = bp.Trajectory(robot, path)
 replan = bp.FollowerOptions(keeps=bp.Keeps.Goal)  # a trajectory from `plan`
 follower = bp.Follower(robot, 0, trajectory, 0.0, replan)
@@ -285,7 +288,7 @@ found = bp.grasps_on(device, hand, [surface], bp.SurfaceGraspOptions(floor=0.005
 holds = [bp.Hold.at_opening(box.pose.inverse().mul_pose(g.pose), g.opening, hand) for g in found]
 worlds = device.upload([bp.World([table, box])])
 pick = bp.Pick(0, robot.default_q, 1, holds, support=[0], enough=1)
-outcome = bp.pick(device, worlds, [pick]).outcomes[0]
+outcome = bp.pick(device, worlds, [pick])[0]
 print(f"{len(found)} grasps; the first plan grasps by {outcome[0].candidate}")
 ```
 
@@ -322,10 +325,10 @@ device = bp.Device.cpu(robot)
 worlds = device.upload([bp.World()])
 a, b, c = robot.default_q, [0.5, -1.2, 1.0, -1.4, -1.5, 0.3], [1.2, -1.0, 0.8, -1.4, -1.5, 0.3]
 planned = bp.plan(device, worlds, [bp.PlanProblem(0, a, b), bp.PlanProblem(0, b, c)])
-sequence = bp.Sequence(0, [planned.best(0), planned.best(1)], [0.05])  # 5 cm about the join
-joined = bp.join(device, worlds, [sequence])
-for path in joined.paths[0]:  # one where the join blended
-    print(f"{bp.Trajectory(robot, path).duration:.2f} s, blended within {joined.blends[0]}")
+sequence = bp.Sequence(0, [planned[0], planned[1]], [0.05])  # 5 cm about the join
+joined = bp.join(device, worlds, [sequence])[0]
+for path in joined.paths:  # one where the join blended
+    print(f"{bp.Trajectory(robot, path).duration:.2f} s, blended within {joined.blends}")
 ```
 
 ## Training data

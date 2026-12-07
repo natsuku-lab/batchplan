@@ -169,7 +169,8 @@ fn timings(
     let mut solved = 0;
     let ik = best(|| {
         solved = batchplan::solve_ik(device, &worlds, &targets, &IkOptions::default())?
-            .solved()
+            .iter()
+            .flatten()
             .count();
         Ok(())
     })?;
@@ -180,7 +181,8 @@ fn timings(
     let mut planned = 0;
     let plan = best(|| {
         planned = batchplan::plan(device, &worlds, &plans, &PlanOptions::default())?
-            .solved()
+            .iter()
+            .flatten()
             .count();
         Ok(())
     })?;

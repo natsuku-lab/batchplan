@@ -120,8 +120,8 @@ fn onto_the_plank(
         onto: Some(plank.clone()),
         ..Place::new(start, cube.clone(), &rests[0])
     };
-    let mut placed = batchplan::place(device, worlds, &[place], &TaskOptions::default())?;
-    Ok(placed.outcomes.remove(0).unwrap_or_default())
+    let placed = batchplan::place(device, worlds, &[place], &TaskOptions::default())?;
+    Ok(placed.get(0).map(<[TaskPlan]>::to_vec).unwrap_or_default())
 }
 ```
 

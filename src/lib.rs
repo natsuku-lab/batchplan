@@ -6,7 +6,8 @@
 //! - **Separate algorithms over shared types.** `ik`, `trajopt`, `tool_path`, `task` and
 //!   [`timing`] are independent modules (the planning and grasping modules behind the default
 //!   `plan` feature) that take a `Device` and exchange the [`types`]; there are no planner
-//!   plugins or runtime configuration. Results keep the problems they answer (`solved()`).
+//!   plugins or runtime configuration. Every result gives one answer per problem, by its place in
+//!   the batch (`get(problem)`).
 //! - **Standalone.** No middleware. Robots load from URDF, MJCF or OpenUSD; collision spheres are
 //!   fitted to their geometry or loaded from a committed collision-model file. Onboard controllers
 //!   can disable default features (`default-features = false`) for kinematics, inverse dynamics
@@ -23,7 +24,7 @@
 //! let goal = vec![0.5, -1.2, 1.0, -1.4, -1.5, 0.3];
 //! let problems = vec![PlanProblem::new(robot.default_q(), goal)];
 //! let result = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default())?;
-//! println!("solved: {}", result.best(0).is_some());
+//! println!("solved: {}", result.get(0).is_ok());
 //! # Ok(())
 //! # }
 //! # #[cfg(not(feature = "plan"))]
@@ -120,9 +121,11 @@ pub use gripper::{Gripper, GripperCalibration};
 pub use handover::{Handover, MeetingOptions, handover, handover_grasps, handover_poses};
 pub use held::{Grip, Held};
 #[cfg(feature = "plan")]
-pub use ik::{HandResidual, IkFailure, IkOptions, IkProblem, IkResult, solve_ik};
+pub use ik::{
+    HandResidual, IkFailure, IkOptions, IkProblem, IkResult, IkSeed, IkSolutions, solve_ik,
+};
 #[cfg(feature = "plan")]
-pub use join::{JoinOptions, JoinResult, Sequence, join};
+pub use join::{JoinOptions, JoinResult, Joined, Sequence, join};
 #[cfg(feature = "plan")]
 pub use live::{
     FollowStatus, Follower, FollowerOptions, Keeps, ServoOptions, ServoStatus, ServoStep, Tick,
@@ -162,11 +165,12 @@ pub use task::{
 pub use timing::{HandSpeed, JointState, Near, PathTiming, Trajectory, time};
 #[cfg(feature = "plan")]
 pub use tool_path::{
-    HandPath, PoseTolerance, ToolPath, ToolPathOptions, ToolPathResult, ToolPathStop, follow,
+    Followed, HandPath, PoseTolerance, ToolPath, ToolPathOptions, ToolPathResult, ToolPathStop,
+    follow,
 };
 #[cfg(feature = "plan")]
-pub use trajopt::{Goal, PlanFailure, PlanOptions, PlanProblem, PlanResult, plan};
-pub use types::{Hand, JointTrajectory, ObstacleId, Pose, Screw, Solved, StartMotion, WorldId};
+pub use trajopt::{Goal, PlanFailure, PlanOptions, PlanProblem, PlanResult, Planned, plan};
+pub use types::{Hand, JointTrajectory, ObstacleId, Pose, Screw, StartMotion, WorldId};
 pub use world::{Body, Bounds, Distance, Obstacle, Touch, World};
 
 /// Compiles the code in the README and the guides under `docs/`.

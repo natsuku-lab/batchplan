@@ -1,7 +1,7 @@
 //! Moving a hand along a path of poses.
 
 use batchplan::glam::Vec3;
-use pyo3::exceptions::PyTypeError;
+use pyo3::exceptions::{PyIndexError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
@@ -9,7 +9,6 @@ use crate::device::{Device, Worlds};
 use crate::error::OrRaise;
 use crate::field::{self, Field, tuple_field, value_class};
 use crate::ik::HandResidual;
-use crate::solved::Cached;
 
 value_class! {
     /// Per-axis pose tolerances for `ToolPath` and `HandPath`.
@@ -303,65 +302,68 @@ impl Field for batchplan::ToolPathStop {
 
 tuple_field!(Option<batchplan::ToolPathStop>, Vec<batchplan::Contact>);
 
-/// What `follow` did with each path.
-#[pyclass(module = "batchplan", frozen)]
+/// What `follow` did with each path: one answer per path, `result[i]`, in the order given, a
+/// `Followed`.
+#[pyclass(module = "batchplan", frozen, sequence)]
 pub(crate) struct ToolPathResult {
     result: batchplan::ToolPathResult,
     dof: usize,
-    problems: Cached,
-    fraction: Cached,
-    stopped: Cached,
-    paths: Cached,
 }
 
 #[pymethods]
 impl ToolPathResult {
-    /// The paths, in order.
-    #[getter]
-    fn problems<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.problems.get(py, || self.result.problems.to_py(py))
+    fn __len__(&self) -> usize {
+        self.result.len()
     }
 
-    /// Per path: how much of it the motion covers, from 0 to 1, in steps. A path that does not
-    /// move the hand is covered.
-    #[getter]
-    fn fraction<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.fraction.get(py, || self.result.fraction.to_py(py))
-    }
-
-    /// Per path: why the motion stops short, where it does.
-    #[getter]
-    fn stopped<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.stopped.get(py, || self.result.stopped.to_py(py))
-    }
-
-    /// Per path: the motion from the start to the last pose it reaches, as B-spline control
-    /// points `(points, dof)` for `Trajectory`, or `None` where it reaches nothing past the start.
-    #[getter]
-    fn paths<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.paths.get(py, || {
-            let paths = self.result.paths.iter().map(|cp| {
-                if cp.is_empty() {
-                    Ok(py.None().into_bound(py))
-                } else {
-                    field::array(py, cp, &[cp.len() / self.dof, self.dof])
-                }
-            });
-            let paths: Vec<Bound<'py, PyAny>> = paths.collect::<PyResult<_>>()?;
-            Ok(PyTuple::new(py, paths)?.into_any())
+    /// How far the hand followed path `path`.
+    fn __getitem__(&self, py: Python<'_>, path: isize) -> PyResult<Followed> {
+        let n = self.result.len();
+        let from_end = path.checked_add_unsigned(n).filter(|_| path < 0);
+        let index = usize::try_from(from_end.unwrap_or(path))
+            .ok()
+            .filter(|&i| i < n);
+        let index = index.ok_or_else(|| PyIndexError::new_err(format!("path {path} of {n}")))?;
+        let followed = self.result.get(index);
+        Ok(Followed {
+            path: match &followed.path[..] {
+                [] => py.None(),
+                cp => field::array(py, cp, &[cp.len() / self.dof, self.dof])?.unbind(),
+            },
+            fraction: field::shortest(followed.fraction),
+            stopped: followed.stopped.to_py(py)?.unbind(),
         })
     }
 
-    fn __len__(&self) -> usize {
-        self.result.problems.len()
-    }
-
     fn __repr__(&self) -> String {
-        let covered = self.result.stopped.iter().filter(|s| s.is_none()).count();
+        let covered = self.result.iter().filter(|f| f.stopped.is_none()).count();
         format!(
             "ToolPathResult({} paths, {covered} covered)",
-            self.result.problems.len()
+            self.result.len()
         )
+    }
+}
+
+/// How far the hand followed one path (`ToolPathResult[i]`): the motion from the start to the
+/// last pose it reaches, as B-spline control points `(points, dof)` for `Trajectory`, or `None`
+/// where it reaches nothing past the start (`path`); how much of the path it covers, from 0 to 1,
+/// in steps, a path that does not move the hand covered (`fraction`); and why it stops short,
+/// where it does (`stopped`, a `ToolPathStop`).
+#[pyclass(module = "batchplan", frozen, get_all)]
+pub(crate) struct Followed {
+    path: Py<PyAny>,
+    fraction: f64,
+    stopped: Py<PyAny>,
+}
+
+#[pymethods]
+impl Followed {
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        Ok(format!(
+            "Followed(fraction={}, stopped={})",
+            self.fraction,
+            self.stopped.bind(py).repr()?
+        ))
     }
 }
 
@@ -385,10 +387,6 @@ pub(crate) fn follow(
     Ok(ToolPathResult {
         result,
         dof: device.device.robot().dof(),
-        problems: Cached::default(),
-        fraction: Cached::default(),
-        stopped: Cached::default(),
-        paths: Cached::default(),
     })
 }
 
@@ -399,6 +397,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ToolPath>()?;
     m.add_class::<ToolPathStop>()?;
     m.add_class::<ToolPathResult>()?;
+    m.add_class::<Followed>()?;
     m.add_function(wrap_pyfunction!(follow, m)?)?;
     Ok(())
 }

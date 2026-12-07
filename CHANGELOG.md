@@ -20,6 +20,19 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   `Contact::SelfCollision { parts, distance }`. `Held::touch_links` and `Touch::links` take
   `RobotPart`s (a link's name converts), and `Held::link_name` is gone. `ToolPathStop::Collision`
   carries its `contacts`, which `ToolPathResult::contacts` and `CandidateStop::contacts` held.
+- **Breaking:** every batched call's result is read the same way, one answer per problem by its
+  place in the batch: `len()`, `get(problem)`, `iter()`. `PlanResult::get` is the shortest valid
+  path (`Planned { path, valid, length }`) or the `PlanFailure`; `IkResult::get` the problem's
+  `IkSolutions` (`best()`, `nearest(&q)`, `iter()`) or `None`, why being `ik::failures`, which now
+  takes the problems before the result; `ToolPathResult::get` a `Followed { path, fraction,
+  stopped }`; `JoinResult::get` a `Joined { paths, blends }`; `TaskResult::get` the task's plans or
+  its `TaskFailure`. `seeds(problem)` lists each seed of a plan or of IK (`Planned`, `IkSeed`).
+  Results keep no problems, their fields are private, and `TaskResult` takes no type parameter;
+  `Solved`, `solved()`, `best(problem)`, `nearest(problem, q)`, `IkResult::solution` and the
+  per-seed arrays are gone. `batchplan_data::datagen::recovery_problems` takes the problems before
+  the result. In Python, `result[i]` is the answer: a plan's path or its `PlanFailure`, IK's
+  `IkSolutions` or `None`, a `Followed`, a `Joined`, a task's plans or its `TaskFailure`;
+  `bp.ik_failures` and `bp.datagen.recovery_problems` take the problems before the result.
 - The GPU backend uses `wgpu` 31; a lost device returns `Error::Gpu` at submission instead of
   continuing to encode or wait on work that was never submitted.
 - The `/create-oracle` skill reads the reset scene, writes a movement plan and probes it before

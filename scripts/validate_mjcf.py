@@ -800,18 +800,18 @@ def ik(pair, rng):
         targets.append(tuple(bp.Pose(*pair.frame(name), scalar_first=True) for name in pair.ee))
     problems = [bp.IkProblem(0, poses) for poses in targets]
     result = bp.solve_ik(pair.device, pair.empty, problems)
-    solved = result.solved()
+    solved = [(index, solutions) for index, solutions in enumerate(result) if solutions]
     worst_p = worst_r = 0.0
-    for s in solved:
-        pair.set(s.solution)
-        for hand, (name, target) in enumerate(zip(pair.ee, targets[s.index], strict=True)):
+    for index, solutions in solved:
+        pair.set(solutions.best)
+        for hand, (name, target) in enumerate(zip(pair.ee, targets[index], strict=True)):
             position, quat = pair.frame(name)
             dp = float(np.linalg.norm(position - np.asarray(target.position)))
             dr = quat_angle(quat, target.rotation_scalar_first)
             worst_p, worst_r = max(worst_p, dp), max(worst_r, dr)
             if dp > options.position_tolerance + SLACK or dr > options.rotation_tolerance + SLACK:
                 report.failures.append(
-                    f"target {s.index}, hand {hand} ({name}): solved, and {dp * 1e3:.3f} mm and "
+                    f"target {index}, hand {hand} ({name}): solved, and {dp * 1e3:.3f} mm and "
                     f"{dr:.2e} rad off in MuJoCo (tolerances {options.position_tolerance} m, "
                     f"{options.rotation_tolerance} rad)"
                 )
@@ -899,23 +899,24 @@ def plans(pair, rng):
         report.failures.append("no two collision-free configurations among the samples")
         return report
     result = bp.plan(pair.device, worlds, [bp.PlanProblem(0, a, b) for a, b in chosen])
+    planned = [(i, p) for i, p in enumerate(result) if not isinstance(p, bp.PlanFailure)]
     checked, worst = 0, (0.0, None, None, None)
-    for s in result.solved():
-        positions = bp.Trajectory(robot, s.solution).sample(SAMPLE_HZ).positions
+    for index, path in planned:
+        positions = bp.Trajectory(robot, path).sample(SAMPLE_HZ).positions
         for k, q in enumerate(positions):
             depth, body = deepest(q)
             checked += 1
             if depth > worst[0]:
-                worst = (depth, body, s.index, k / SAMPLE_HZ)
+                worst = (depth, body, index, k / SAMPLE_HZ)
             if depth > PLAN_DEPTH:
                 report.failures.append(
-                    f"plan {s.index} at {k / SAMPLE_HZ:.3f} s: {body} {depth * 1e3:.2f} mm into a box"
+                    f"plan {index} at {k / SAMPLE_HZ:.3f} s: {body} {depth * 1e3:.2f} mm into a box"
                 )
     if len(report.failures) > SHOWN:
         report.failures[SHOWN:] = [f"... {len(report.failures) - SHOWN} more samples"]
-    solved = len(result.solved())
+    solved = len(planned)
     if not solved:
-        report.failures.append(f"none of {len(chosen)} plans solved: {result.failures}")
+        report.failures.append(f"none of {len(chosen)} plans solved: {list(result)}")
     report.counts.update(
         plans=len(chosen), solved=solved, blocked=blocked, samples=checked, depth=worst[0]
     )

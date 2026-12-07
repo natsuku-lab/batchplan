@@ -230,8 +230,7 @@ pub struct ToolPathOptions {
     /// Largest start-position violation to clamp to a joint's limit, in radians (meters for
     /// prismatic joints): 0, strict. Must be finite and nonnegative. Larger violations are input
     /// errors; continuous joints are unchanged. The hand's path and collision checks start from
-    /// the corrected configuration, which the result's problem retains. It forgives joint limits,
-    /// not contacts: a start against what a hand holds stops as [`ToolPathStop::Collision`],
+    /// the corrected configuration. It forgives joint limits, not contacts: a start against what a hand holds stops as [`ToolPathStop::Collision`],
     /// which says what to do.
     pub start_limit_tolerance: f32,
     /// Largest step of the hand between configurations (meters): 5 mm, at least 10 µm.
@@ -269,47 +268,75 @@ impl Default for ToolPathOptions {
 /// an arm's repeatability. A step near zero would split a path into unbounded poses.
 const MIN_STEP: f32 = 1e-5;
 
-/// What [`follow`] did with each path.
+/// What [`follow`] did with each path: one answer per path, in the order given
+/// ([`ToolPathResult::get`]).
 #[derive(Clone, Debug)]
-#[non_exhaustive]
 pub struct ToolPathResult {
-    /// The paths, in order.
-    pub problems: Vec<ToolPath>,
-    /// Per path: how much of it the motion covers, from 0 to 1, in steps: each stretch between
-    /// poses counts its length over `step` or its turn over `rotation_step`, whichever is more. A
-    /// path that does not move the hand is covered, unless its start collides.
-    pub fraction: Vec<f32>,
-    /// Per path: why the motion stops short, where it does.
-    pub stopped: Vec<Option<ToolPathStop>>,
-    /// Per path: the motion from the start to the last pose it reaches, as B-spline control
-    /// points (`[points, dof]`, three equal at each end) for
+    /// Each path's answer, in order.
+    pub(crate) followed: Vec<Followed>,
+}
+
+/// How far the hand followed one path ([`ToolPathResult::get`]).
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Followed {
+    /// The motion from the start to the last pose it reaches, as B-spline control points
+    /// (`[points, dof]`, three equal at each end) for
     /// [`Trajectory::try_new`](crate::Trajectory::try_new). It stops only where it must to keep
     /// the precision, as at a sharp turn. Empty where it reaches nothing past the start.
-    pub paths: Vec<Vec<f32>>,
+    pub path: Vec<f32>,
+    /// How much of the path the motion covers, from 0 to 1, in steps: each stretch between poses
+    /// counts its length over `step` or its turn over `rotation_step`, whichever is more. A path
+    /// that does not move the hand is covered, unless its start collides.
+    pub fraction: f32,
+    /// Why the motion stops short, where it does.
+    pub stopped: Option<ToolPathStop>,
 }
 
 impl ToolPathResult {
-    /// The results for groups of `paths` (`parts`, each with its paths' indices), as one.
-    fn gather(paths: &[ToolPath], parts: Vec<(Vec<usize>, Self)>) -> Self {
+    /// How many paths it answers.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.followed.len()
+    }
+
+    /// Whether it answers none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.followed.is_empty()
+    }
+
+    /// Path `path`'s answer: how far the hand followed it. Panics past the last path, as indexing
+    /// does.
+    #[must_use]
+    pub fn get(&self, path: usize) -> &Followed {
+        &self.followed[path]
+    }
+
+    /// Each path's answer, in order.
+    pub fn iter(&self) -> std::slice::Iter<'_, Followed> {
+        self.followed.iter()
+    }
+
+    /// The results for `paths` paths in groups (`parts`, each with its paths' indices), as one.
+    fn gather(paths: usize, parts: Vec<(Vec<usize>, Self)>) -> Self {
         let mut parts = parts;
-        if parts.len() == 1 && parts[0].0.len() == paths.len() {
+        if parts.len() == 1 && parts[0].0.len() == paths {
             let (_, whole) = parts.remove(0);
             return whole;
         }
-        let mut out = Self {
-            problems: paths.to_vec(),
-            fraction: vec![0.0; paths.len()],
-            stopped: vec![None; paths.len()],
-            paths: vec![vec![]; paths.len()],
-        };
-        for (mine, mut part) in parts {
-            for (k, &i) in mine.iter().enumerate() {
-                out.fraction[i] = part.fraction[k];
-                out.stopped[i] = part.stopped[k].take();
-                out.paths[i] = std::mem::take(&mut part.paths[k]);
+        let mut followed: Vec<Option<Followed>> = vec![None; paths];
+        for (mine, part) in parts {
+            for (i, answer) in mine.into_iter().zip(part.followed) {
+                followed[i] = Some(answer);
             }
         }
-        out
+        let each = followed
+            .into_iter()
+            .map(|f| f.expect("every path is in one group"));
+        Self {
+            followed: each.collect(),
+        }
     }
 }
 
@@ -417,7 +444,7 @@ pub fn follow(
     let parts = held::by_hold(device, &holds, |on, items| {
         followed(on, worlds, &held::subset(paths, items), o)
     })?;
-    Ok(ToolPathResult::gather(paths, parts))
+    Ok(ToolPathResult::gather(paths.len(), parts))
 }
 
 impl ToolPathOptions {
@@ -590,7 +617,7 @@ pub(crate) fn followed(
             with_others,
         )?;
         let parts = vec![(alone, lone), (holding, held)];
-        return Ok(ToolPathResult::gather(paths, parts));
+        return Ok(ToolPathResult::gather(paths.len(), parts));
     }
     if paths.iter().all(is_general) {
         return searched_general(device, worlds, paths, o);
@@ -600,7 +627,7 @@ pub(crate) fn followed(
     let plain_res = followed(device, worlds, &held::subset(paths, &plain), o)?;
     let general_res = searched_general(device, worlds, &held::subset(paths, &general), o)?;
     Ok(ToolPathResult::gather(
-        paths,
+        paths.len(),
         vec![(plain, plain_res), (general, general_res)],
     ))
 }
@@ -623,10 +650,7 @@ fn searched<'a, O: Others>(
         searches.iter_mut().map(|s| s as &mut dyn Search).collect();
     device.search(worlds, &mut running, None)?;
     let mut result = ToolPathResult {
-        problems: paths.to_vec(),
-        fraction: Vec::with_capacity(paths.len()),
-        stopped: Vec::with_capacity(paths.len()),
-        paths: Vec::with_capacity(paths.len()),
+        followed: Vec::with_capacity(paths.len()),
     };
     // Each collided path's group of samples, checked whole: its first contacts are the collision's.
     let (mut collided, mut item_world, mut q) = (vec![], vec![], vec![]);
@@ -638,16 +662,18 @@ fn searched<'a, O: Others>(
             item_world.extend(std::iter::repeat_n(paths[i].world, samples));
             q.extend_from_slice(&done.collided);
         }
-        result.fraction.push(done.covered);
-        result.stopped.push(done.stop);
-        result.paths.push(done.control);
+        result.followed.push(Followed {
+            path: done.control,
+            fraction: done.covered,
+            stopped: done.stop,
+        });
     }
     let mut contacts = device.contacts(worlds, &item_world, &q, 0.0)?;
     for (i, group) in collided {
         if let Some(first) = contacts[group].iter_mut().find(|c| !c.is_empty())
             && let Some(ToolPathStop::Collision {
                 contacts: named, ..
-            }) = &mut result.stopped[i]
+            }) = &mut result.followed[i].stopped
         {
             *named = std::mem::take(first);
         }
@@ -1647,10 +1673,7 @@ fn searched_general(
         searches.iter_mut().map(|s| s as &mut dyn Search).collect();
     device.search(worlds, &mut running, None)?;
     let mut result = ToolPathResult {
-        problems: paths.to_vec(),
-        fraction: Vec::with_capacity(paths.len()),
-        stopped: Vec::with_capacity(paths.len()),
-        paths: Vec::with_capacity(paths.len()),
+        followed: Vec::with_capacity(paths.len()),
     };
     let (mut collided, mut item_world, mut q) = (vec![], vec![], vec![]);
     for (i, search) in searches.into_iter().enumerate() {
@@ -1661,16 +1684,18 @@ fn searched_general(
             item_world.extend(std::iter::repeat_n(paths[i].world, samples));
             q.extend_from_slice(&done.collided);
         }
-        result.fraction.push(done.covered);
-        result.stopped.push(done.stop);
-        result.paths.push(done.control);
+        result.followed.push(Followed {
+            path: done.control,
+            fraction: done.covered,
+            stopped: done.stop,
+        });
     }
     let mut contacts = device.contacts(worlds, &item_world, &q, 0.0)?;
     for (i, group) in collided {
         if let Some(first) = contacts[group].iter_mut().find(|c| !c.is_empty())
             && let Some(ToolPathStop::Collision {
                 contacts: named, ..
-            }) = &mut result.stopped[i]
+            }) = &mut result.followed[i].stopped
         {
             *named = std::mem::take(first);
         }
