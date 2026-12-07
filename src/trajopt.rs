@@ -2018,7 +2018,7 @@ fn fit_spline(
             return 0.0;
         }
         let room = 0.5 * (along[w] - along[w - 1]).min(along[w + 1] - along[w]);
-        spacing.min(room) * 0.25f32.powi(pinned[w] as i32 - 1)
+        spacing.min(room) * 0.25f32.powi(i32::from(pinned[w]) - 1)
     };
     let pins: Vec<(usize, f32)> = (0..waypoints)
         .filter(|&w| w == 0 || w == last || pinned[w] > 0)

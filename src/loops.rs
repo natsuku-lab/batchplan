@@ -133,8 +133,8 @@ fn find_loop(
         .map(|d| {
             (
                 d,
-                desc_joint(d).stiffness as f64,
-                desc_joint(d).spring_ref as f64,
+                f64::from(desc_joint(d).stiffness),
+                f64::from(desc_joint(d).spring_ref),
             )
         })
         .collect();
@@ -183,19 +183,19 @@ fn gap(tree: &Robot, l: &Loop, q: &[f32]) -> (DVec3, Vec<DVec3>) {
 /// into `q`. Projected Levenberg-Marquardt on closure, springs and staying put.
 fn settle(tree: &Robot, l: &Loop, q: &mut [f32]) -> f64 {
     let m = l.passive.len();
-    let previous: Vec<f64> = l.passive.iter().map(|&(d, ..)| q[d] as f64).collect();
+    let previous: Vec<f64> = l.passive.iter().map(|&(d, ..)| f64::from(q[d])).collect();
     let cost = |q: &[f32]| {
         let (g, _) = gap(tree, l, q);
         let springs: f64 = l
             .passive
             .iter()
-            .map(|&(d, k, rest)| k * (q[d] as f64 - rest).powi(2))
+            .map(|&(d, k, rest)| k * (f64::from(q[d]) - rest).powi(2))
             .sum();
         let stay: f64 = l
             .passive
             .iter()
             .zip(&previous)
-            .map(|(&(d, ..), p)| STAY * (q[d] as f64 - p).powi(2))
+            .map(|(&(d, ..), p)| STAY * (f64::from(q[d]) - p).powi(2))
             .sum();
         CLOSURE_WEIGHT * g.length_squared() + springs + stay
     };
@@ -214,8 +214,8 @@ fn settle(tree: &Robot, l: &Loop, q: &mut [f32]) -> f64 {
             let (d, k, rest) = l.passive[i];
             a[i * m + i] += k + STAY;
             b[i] = -(CLOSURE_WEIGHT * dg[i].dot(g)
-                + k * (q[d] as f64 - rest)
-                + STAY * (q[d] as f64 - previous[i]));
+                + k * (f64::from(q[d]) - rest)
+                + STAY * (f64::from(q[d]) - previous[i]));
         }
         let mut accepted = false;
         while damping < 1e12 {
@@ -230,7 +230,7 @@ fn settle(tree: &Robot, l: &Loop, q: &mut [f32]) -> f64 {
             let mut trial = q.to_vec();
             for (i, &(d, ..)) in l.passive.iter().enumerate() {
                 let (lo, hi) = tree.bounds(d);
-                trial[d] = (q[d] as f64 + step[i]).clamp(lo as f64, hi as f64) as f32;
+                trial[d] = (f64::from(q[d]) + step[i]).clamp(f64::from(lo), f64::from(hi)) as f32;
             }
             let next = cost(&trial);
             if next < current {
@@ -249,7 +249,10 @@ fn settle(tree: &Robot, l: &Loop, q: &mut [f32]) -> f64 {
 
 /// Each passive joint's curve over the driver's range.
 fn solve(tree: &Robot, l: &Loop) -> Result<Vec<Curve>> {
-    let (lo, hi) = (tree.lower()[l.driver] as f64, tree.upper()[l.driver] as f64);
+    let (lo, hi) = (
+        f64::from(tree.lower()[l.driver]),
+        f64::from(tree.upper()[l.driver]),
+    );
     let at = |k: usize| lo + (hi - lo) * k as f64 / SAMPLES as f64;
     // Sweep out from the sample nearest zero, where the description assembles the loop.
     let start = (0..=SAMPLES)
@@ -270,7 +273,7 @@ fn solve(tree: &Robot, l: &Loop) -> Result<Vec<Curve>> {
                 at(k)
             );
             for (v, &(d, ..)) in values.iter_mut().zip(&l.passive) {
-                v[k] = q[d] as f64;
+                v[k] = f64::from(q[d]);
             }
         }
     }

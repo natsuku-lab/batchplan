@@ -60,10 +60,10 @@ fn value(prim: &Prim, name: &str) -> Result<Option<Value>> {
 
 fn scalar(prim: &Prim, name: &str) -> Result<Option<f64>> {
     Ok(match value(prim, name)? {
-        Some(Value::Float(v)) => Some(v as f64),
+        Some(Value::Float(v)) => Some(f64::from(v)),
         Some(Value::Double(v)) => Some(v),
-        Some(Value::Half(v)) => Some(f32::from(v) as f64),
-        Some(Value::Int(v)) => Some(v as f64),
+        Some(Value::Half(v)) => Some(f64::from(f32::from(v))),
+        Some(Value::Int(v)) => Some(f64::from(v)),
         None => None,
         Some(other) => bail!("{}.{name}: expected a number, got {other:?}", prim.path()),
     })
@@ -71,7 +71,7 @@ fn scalar(prim: &Prim, name: &str) -> Result<Option<f64>> {
 
 fn vec3(prim: &Prim, name: &str) -> Result<Option<DVec3>> {
     Ok(match value(prim, name)? {
-        Some(Value::Vec3f(v)) => Some(DVec3::new(v.x as f64, v.y as f64, v.z as f64)),
+        Some(Value::Vec3f(v)) => Some(DVec3::new(f64::from(v.x), f64::from(v.y), f64::from(v.z))),
         Some(Value::Vec3d(v)) => Some(DVec3::new(v.x, v.y, v.z)),
         None => None,
         Some(other) => bail!("{}.{name}: expected a 3-vector, got {other:?}", prim.path()),
@@ -81,7 +81,10 @@ fn vec3(prim: &Prim, name: &str) -> Result<Option<DVec3>> {
 fn quat(prim: &Prim, name: &str) -> Result<Option<DQuat>> {
     Ok(match value(prim, name)? {
         Some(Value::Quatf(q)) => Some(DQuat::from_xyzw(
-            q.x as f64, q.y as f64, q.z as f64, q.w as f64,
+            f64::from(q.x),
+            f64::from(q.y),
+            f64::from(q.z),
+            f64::from(q.w),
         )),
         Some(Value::Quatd(q)) => Some(DQuat::from_xyzw(q.x, q.y, q.z, q.w)),
         None => None,
@@ -275,7 +278,7 @@ impl Loader {
                 let points = match value(prim, "points")? {
                     Some(Value::Vec3fVec(p)) => p
                         .iter()
-                        .map(|v| DVec3::new(v.x as f64, v.y as f64, v.z as f64))
+                        .map(|v| DVec3::new(f64::from(v.x), f64::from(v.y), f64::from(v.z)))
                         .collect::<Vec<_>>(),
                     Some(Value::Vec3dVec(p)) => {
                         p.iter().map(|v| DVec3::new(v.x, v.y, v.z)).collect()
@@ -340,12 +343,12 @@ pub(crate) fn load(path: &Path, variants: &[(String, String)]) -> Result<Model> 
         .with_context(|| format!("opening {file}"))?;
     let meters = match stage.stage_metadata("metersPerUnit")? {
         Some(Value::Double(m)) => m,
-        Some(Value::Float(m)) => m as f64,
+        Some(Value::Float(m)) => f64::from(m),
         _ => 0.01,
     };
     let kilograms = match stage.stage_metadata("kilogramsPerUnit")? {
         Some(Value::Double(m)) => m,
-        Some(Value::Float(m)) => m as f64,
+        Some(Value::Float(m)) => f64::from(m),
         _ => 1.0,
     };
     let up = match stage.stage_metadata("upAxis")? {
@@ -626,7 +629,12 @@ pub(crate) fn load(path: &Path, variants: &[(String, String)]) -> Result<Model> 
         // torque, so two lengths.
         let (drive, lengths) = match j.kind {
             JointType::Prismatic => ("drive:linear:physics:maxForce", 1),
-            _ => ("drive:angular:physics:maxForce", 2),
+            JointType::Fixed
+            | JointType::Revolute
+            | JointType::Continuous
+            | JointType::Planar
+            | JointType::Ball
+            | JointType::Floating => ("drive:angular:physics:maxForce", 2),
         };
         if let Some(f) = scalar(&prim, drive)?.filter(|f| f.is_finite() && *f > 0.0 && *f < 1e30) {
             let f = (f * kilograms * l.meters.powi(lengths)) as f32;

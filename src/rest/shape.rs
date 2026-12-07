@@ -225,7 +225,7 @@ impl Turned {
         };
         let half = match shape {
             Shape::Cuboid(half) => half,
-            _ => Vec3::ZERO,
+            Shape::Sphere(_) | Shape::Cylinder(..) | Shape::Capsule(..) => Vec3::ZERO,
         };
         Self {
             shape,
@@ -334,7 +334,7 @@ impl Turned {
         match self.shape {
             Shape::Cylinder(r, h) => Some((r, h)),
             Shape::Capsule(r, h) if at.z.abs() < h => Some((r, h)),
-            _ => None,
+            Shape::Cuboid(_) | Shape::Sphere(_) | Shape::Capsule(..) => None,
         }
     }
 

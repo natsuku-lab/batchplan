@@ -8,10 +8,6 @@ use std::collections::HashMap;
 use crate::robot::HandSphere;
 
 /// The nearest two patches may be (meters): closer, they are one surface's noise, not two sides.
-#[cfg_attr(
-    not(feature = "plan"),
-    allow(dead_code, reason = "used by surface grasping under `plan`")
-)]
 pub(crate) const THINNEST: f32 = 0.0025;
 
 /// How many openings a gripper whose fingers may come in narrower is stepped through: few enough
@@ -19,10 +15,6 @@ pub(crate) const THINNEST: f32 = 0.0025;
 pub(crate) const OPENINGS: i32 = 16;
 
 /// The narrowest opening index for a gripper of `capacity` closing on `width` with step `step`.
-#[cfg_attr(
-    not(feature = "plan"),
-    allow(dead_code, reason = "used by surface grasping under `plan`")
-)]
 pub(crate) fn last_opening(capacity: f32, width: f32, step: f32) -> i32 {
     (((capacity - width) / 2.0 / step + 1e-3) as i32).clamp(0, OPENINGS - 1)
 }

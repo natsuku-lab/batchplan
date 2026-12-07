@@ -3490,7 +3490,7 @@ impl GpuBackend {
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size)
             / 4)
-        .min(u32::MAX as u64) as usize
+        .min(u64::from(u32::MAX)) as usize
     }
 
     fn eval_chunk(&self) -> usize {
@@ -4432,7 +4432,8 @@ impl GpuBackend {
         let active_off = if mixed { floats as u32 } else { 0 };
         if mixed {
             let bytes: &[u8] = bytemuck::cast_slice(&indices);
-            self.queue.write_buffer(&out, active_off as u64 * 4, bytes);
+            self.queue
+                .write_buffer(&out, u64::from(active_off) * 4, bytes);
             params.chosen = active_off;
         }
         let uniform_usage = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;

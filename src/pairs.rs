@@ -716,7 +716,7 @@ fn motion(
         let travel = (hi - at).max(at - lo).max(0.0);
         let term = match l.joint {
             JointKind::Prismatic { .. } => travel,
-            _ => {
+            JointKind::Fixed | JointKind::Revolute { .. } => {
                 let (axis, from) = (fk.axis[k], middle - fk.pos[k]);
                 let off_axis = f64::from((from - axis * axis.dot(from)).length());
                 (off_axis + radius + total) * travel

@@ -225,7 +225,12 @@ fn mjcf_follows_mujoco_conventions() {
         let q: Vec<f32> = (0..4)
             .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
             .collect();
-        let [q1, q2, q3, q4] = [q[0] as f64, q[1] as f64, q[2] as f64, q[3] as f64];
+        let [q1, q2, q3, q4] = [
+            f64::from(q[0]),
+            f64::from(q[1]),
+            f64::from(q[2]),
+            f64::from(q[3]),
+        ];
         // Euler angles default to the intrinsic x-y-z sequence.
         let base_rot = DMat3::from_rotation_x(deg(10.0))
             * DMat3::from_rotation_y(deg(20.0))
@@ -409,7 +414,7 @@ fn nonlinear_joint_equalities_follow_their_polynomial_on_every_device() {
     assert_eq!(robot.joint_names(), ["crank"]);
     let curve = |x: f64| 0.1 + x * (0.5 + x * (0.3 + x * (-0.2 + x * 0.1)));
     for k in 0..=20 {
-        let x = -1.0 + k as f64 / 10.0;
+        let x = -1.0 + f64::from(k) / 10.0;
         let rocker = affine(robot.link_pose(&[x as f32], "rocker").unwrap());
         // Both hinges turn about y, so the rocker's angle is the crank's plus its curve.
         let expected = DMat3::from_rotation_y(x + curve(x));
@@ -633,6 +638,10 @@ fn bodies_excluded_from_contact_do_not_collide() {
         let device = Device::cpu(robot).unwrap();
         let worlds = device.upload(&[World::default()]).unwrap();
         let contacts = device.contacts(&worlds, &[0], &folded, 0.0).unwrap();
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "`Contact` is non-exhaustive: a match on it outside its crate needs a wildcard"
+        )]
         let pairs = contacts[0].iter().filter_map(|c| match c {
             batchplan::Contact::SelfCollision { links, .. } => {
                 let mut pair = links.clone();

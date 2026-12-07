@@ -788,7 +788,7 @@ impl Planes {
                 inverse[2] * sw + inverse[4] * mxw + inverse[5] * myw,
             ];
             let off = sww - (fit[0] * sw + fit[1] * mxw + fit[2] * myw);
-            let lean = LATERAL as f64 * fit[1].hypot(fit[2]);
+            let lean = f64::from(LATERAL) * fit[1].hypot(fit[2]);
             let noise = f64::from(noise[i]);
             let variance = noise * noise + lean * lean;
             let free = n - 3.0;

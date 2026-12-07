@@ -31,6 +31,13 @@ or_fun_call = "warn"
 implicit_clone = "warn"
 assigning_clones = "warn"
 allow_attributes_without_reason = "warn"
+# As in the library: a match names every variant it handles, lints are silenced with `expect`, and
+# a cast that cannot lose is `From`.
+wildcard_enum_match_arm = "warn"
+match_wildcard_for_single_variants = "warn"
+match_same_arms = "warn"
+allow_attributes = "warn"
+cast_lossless = "warn"
 # The root clippy.toml bans reading the environment in the library; demos may.
 disallowed_methods = "allow"
 

@@ -59,7 +59,7 @@ fn usd_follows_physics_conventions() {
             let q: Vec<f32> = (0..2)
                 .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
                 .collect();
-            let (s, e) = (q[0] as f64, q[1] as f64 * 100.0);
+            let (s, e) = (f64::from(q[0]), f64::from(q[1]) * 100.0);
             let base = t(0.0, 10.0, 0.0);
             // localPos1 = (-10, 0, 0): the body sits 10 cm from the joint along its x axis.
             let upper = base * t(0.0, 5.0, 0.0) * ry(s) * t(10.0, 0.0, 0.0);

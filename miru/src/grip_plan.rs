@@ -146,6 +146,10 @@ impl GripPlan {
     /// The world checked for this motion, with its original obstacle attribution and touches.
     /// For a pick's departure, use the returned hold and the closed finger values as well.
     #[must_use]
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`TaskStep` is non-exhaustive: a match on it outside its crate needs a wildcard"
+    )]
     pub fn world(&self, stage: TaskStep) -> &Planned {
         match stage {
             TaskStep::Start | TaskStep::Transit => &self.grip.scene,

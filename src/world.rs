@@ -20,7 +20,7 @@ use crate::types::Pose;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
-#[allow(
+#[expect(
     missing_docs,
     reason = "the enum's doc gives every field's units and frame"
 )]
@@ -350,7 +350,10 @@ pub(crate) fn worlds_json(worlds: &[World]) -> serde_json::Result<serde_json::Va
                             "rotation": rotation,
                         }))
                     }
-                    o => serde_json::to_value(o),
+                    o @ (Obstacle::Cuboid { .. }
+                    | Obstacle::Sphere { .. }
+                    | Obstacle::Cylinder { .. }
+                    | Obstacle::Capsule { .. }) => serde_json::to_value(o),
                 })
                 .collect::<serde_json::Result<Vec<_>>>()?;
             let mut world = serde_json::json!({ "obstacles": obstacles });
@@ -606,8 +609,8 @@ impl Obstacle {
                 rotation,
                 radius,
                 half_height: half,
-            } => pose(center, rotation) && size(radius) && size(half),
-            Obstacle::Capsule {
+            }
+            | Obstacle::Capsule {
                 center,
                 rotation,
                 radius,
@@ -745,7 +748,10 @@ impl Obstacle {
                 let half = r.z_axis.abs() * half_height + across * radius;
                 (center - half, center + half)
             }
-            _ => self.corners(),
+            Obstacle::Cuboid { .. }
+            | Obstacle::Sphere { .. }
+            | Obstacle::Capsule { .. }
+            | Obstacle::Sdf { .. } => self.corners(),
         };
         Bounds {
             lower_corner,

@@ -3,7 +3,7 @@
 //! Linux and macOS.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-#[allow(dead_code, reason = "each test file uses part of it")]
+#[expect(dead_code, reason = "each test file uses part of it")]
 mod common;
 
 use std::collections::HashMap;

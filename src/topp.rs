@@ -324,7 +324,7 @@ fn timed_map<T: TorqueLimits>(
                 .iter()
                 .map(|&k| {
                     (0..4)
-                        .map(|w| BASIS_D3[w] as f64 * cp[(k + w) * n + j] as f64)
+                        .map(|w| f64::from(BASIS_D3[w]) * f64::from(cp[(k + w) * n + j]))
                         .sum::<f64>()
                         .abs()
                 })
@@ -622,9 +622,9 @@ fn timed_map<T: TorqueLimits>(
         let reach = (STAGES_PER_SPAN * spans).div_ceil(2 * m) as isize;
         let mut factor = vec![1.0f64; stages + 1];
         for (s, f) in overshoots {
-            let center = (s as f64 / step).round() as isize;
+            let center = (f64::from(s) / step).round() as isize;
             for i in (center - reach).max(0)..=(center + reach).min(stages as isize) {
-                factor[i as usize] = factor[i as usize].min(f as f64);
+                factor[i as usize] = factor[i as usize].min(f64::from(f));
             }
         }
         // A given start's speed stays, and the speeds after it come down only as it can slow to

@@ -38,6 +38,11 @@ fi
 if paths=$(git grep -naE '/(Users|home)/[A-Za-z]'); then
   echo "home directories named:"; echo "$paths"; exit 1
 fi
+# A lint is silenced with `expect`. clippy's `allow_attributes` sees outer attributes only, so an
+# inner `allow` and one inside `cfg_attr` are found here; none is exempt.
+if allowed=$(git grep -nE '#!\[allow\(|cfg_attr\(.*allow\(|^[[:space:]]*allow\(' -- '*.rs'); then
+  echo "allow, where expect is the rule:"; echo "$allowed"; exit 1
+fi
 # rustfmt leaves the bodies of the bindings' `value_class!` alone, so their lines are checked here.
 if long=$(grep -n '.\{101,\}' python/src/*.rs); then
   echo "python/src: lines over 100 columns:"; echo "$long"; exit 1

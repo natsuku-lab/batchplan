@@ -2677,7 +2677,7 @@ fn rejoin(
         // The views as they would show the thing were the pieces its own.
         let own = |label: &Label| match label {
             Label::Object(object) if pieces.contains(object) => Label::Object(whole),
-            other => *other,
+            other @ (Label::Nothing | Label::Robot | Label::Known(_) | Label::Object(_)) => *other,
         };
         let as_one: Vec<Vec<Label>> = (labels.iter())
             .map(|view| view.iter().map(own).collect())

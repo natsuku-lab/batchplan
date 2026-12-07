@@ -391,7 +391,10 @@ fn reference_poses(path: &Path, values: &HashMap<String, f64>) -> HashMap<String
                     (rot * DMat3::from_axis_angle(axis, value(j)), pos)
                 }
                 urdf_rs::JointType::Prismatic => (rot, pos + rot * axis * value(j)),
-                _ => (rot, pos),
+                urdf_rs::JointType::Fixed
+                | urdf_rs::JointType::Floating
+                | urdf_rs::JointType::Planar
+                | urdf_rs::JointType::Spherical => (rot, pos),
             };
             poses.insert(j.child.link.clone(), pose);
         }
@@ -410,7 +413,7 @@ fn mimic_joints_follow_their_leader() {
         let q = random_q(&robot, &mut rng);
         let expected = reference_poses(
             Path::new(&common::asset(GRIPPER)),
-            &HashMap::from([(robot.joint_names()[0].clone(), q[0] as f64)]),
+            &HashMap::from([(robot.joint_names()[0].clone(), f64::from(q[0]))]),
         );
         for link in &urdf.links {
             let pose = robot.link_pose(&q, &link.name).unwrap();

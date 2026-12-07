@@ -525,7 +525,7 @@ pub struct Robot {
     /// Joints that turn, whose values a whole turn apart are one pose; the others slide.
     #[cfg_attr(
         not(feature = "plan"),
-        allow(dead_code, reason = "read by trajectory optimization under `plan`")
+        expect(dead_code, reason = "read by trajectory optimization under `plan`")
     )]
     pub(crate) turns: Vec<bool>,
     pub(crate) max_velocity: Vec<f32>,
@@ -1217,7 +1217,11 @@ impl Robot {
         }
         let fitted = spheres().map_err(|e| match e {
             Error::Input(message) => input!("'{}': {message}", object.name),
-            other => other,
+            other @ (Error::Load { .. }
+            | Error::Gpu(_)
+            | Error::Threads(_)
+            | Error::Unsafe(_)
+            | Error::Write(_)) => other,
         })?;
         if let Some(limit) = object.spheres.max_overhang {
             ensure_input!(
@@ -2371,7 +2375,10 @@ fn expand_compound_joints(desc: &RobotDescription) -> Result<RobotDescription> {
             .into_iter()
             .chain(ball(PI))
             .collect(),
-            _ => {
+            JointType::Fixed
+            | JointType::Revolute
+            | JointType::Continuous
+            | JointType::Prismatic => {
                 out.joints.push(j.clone());
                 continue;
             }
@@ -2674,7 +2681,12 @@ fn kinematics(desc: &RobotDescription, o: &RobotOptions) -> Result<Robot> {
                     value,
                     limits: given(joint).position.unwrap_or(match joint.kind {
                         JointType::Continuous => [f32::NEG_INFINITY, f32::INFINITY],
-                        _ => [joint.lower, joint.upper],
+                        JointType::Fixed
+                        | JointType::Revolute
+                        | JointType::Prismatic
+                        | JointType::Planar
+                        | JointType::Ball
+                        | JointType::Floating => [joint.lower, joint.upper],
                     }),
                     curve,
                 };

@@ -251,6 +251,10 @@ impl Obstacle {
         Ok(Distance(self.0.distance(Vec3::from_py(p)?)))
     }
 
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+    )]
     fn __repr__(&self) -> String {
         match &self.0 {
             // A grid's values run to millions: its frame says which it is.

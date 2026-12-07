@@ -6,7 +6,7 @@
 //! depth is given as it reads it, unfiltered: `observe` filters it. Where a stereo camera breaks a
 //! claim that holds on exact depth, the claim's camera is listed in [`GAPS`] with what it shows.
 
-#[allow(dead_code, reason = "each test file uses part of it")]
+#[expect(dead_code, reason = "each test file uses part of it")]
 mod common;
 
 use std::collections::HashMap;
@@ -835,6 +835,10 @@ fn the_arms_shadow_in_the_map_does_not_reach_the_arm() {
             .contacts(&worlds, &[0], &IN_BOWL, 0.0)
             .expect("the arm's contacts");
         if !contacts[0].is_empty() {
+            #[expect(
+                clippy::wildcard_enum_match_arm,
+                reason = "`Contact` is non-exhaustive: a match on it outside its crate needs a wildcard"
+            )]
             let named: Vec<String> = (contacts[0].iter())
                 .map(|contact| {
                     format!(
@@ -959,6 +963,10 @@ fn acts_scene(
 fn grasped(memory: &Memory, id: u32) -> Held {
     let object = memory.objects().iter().find(|object| object.id == id);
     let object = object.expect("the memory holds the object");
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+    )]
     let at_origin = match cover(&object.shape) {
         Obstacle::Cylinder {
             radius,
@@ -1395,6 +1403,10 @@ fn memories_after_different_holds_share_the_map() {
         ),
         ..held.clone()
     };
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+    )]
     let grid = |obstacle: &Obstacle| match obstacle {
         Obstacle::Sdf { grid, .. } => grid.clone(),
         other => panic!("a part of the map that is no grid: {other:?}"),
@@ -1685,6 +1697,10 @@ fn a_thing_let_go_that_is_not_solid_is_never_seen_where_it_lies() {
 }
 
 /// The height of the top of `room`, a box or an upright cylinder.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+)]
 fn top_of(room: &Obstacle) -> f32 {
     match *room {
         Obstacle::Cylinder {
@@ -7144,6 +7160,10 @@ fn a_rider_slipped_is_there_until_it_slipped_off_its_place() {
                     "{camera} {seed:?}: slipped {slip} m, {on:.1} windows on its place, {past:.1} \
                      past: {read:?}"
                 );
+                #[expect(
+                    clippy::wildcard_enum_match_arm,
+                    reason = "`Riding` is non-exhaustive: a match on it outside its crate needs a wildcard"
+                )]
                 let exercised = match then {
                     Riding::There => on > 1.0,
                     _ => on < 1.0 && past > 1.0,

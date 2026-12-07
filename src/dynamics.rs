@@ -254,7 +254,10 @@ impl Model {
         let unknown: Vec<String> = (robot.links.iter().zip(&model.links).zip(&carried))
             .filter_map(|((link, mass), carried)| match mass {
                 LinkMass::Unknown(why) if *carried => Some(format!("'{}' ({why})", link.name)),
-                _ => None,
+                LinkMass::Given(_)
+                | LinkMass::Massless
+                | LinkMass::Unknown(_)
+                | LinkMass::Solids { .. } => None,
             })
             .collect();
         if !unknown.is_empty() {
@@ -268,7 +271,7 @@ impl Model {
             .filter(|(_, carried)| **carried)
             .map(|(mass, _)| match mass {
                 LinkMass::Given(inertial) => inertial.mass,
-                _ => 0.0,
+                LinkMass::Massless | LinkMass::Unknown(_) | LinkMass::Solids { .. } => 0.0,
             })
             .sum();
         if mass <= 0.0 {

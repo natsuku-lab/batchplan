@@ -162,7 +162,7 @@ pub struct Device {
     /// This device alone, among those that share its hardware.
     #[cfg_attr(
         not(feature = "plan"),
-        allow(dead_code, reason = "read by held caches under `plan`")
+        expect(dead_code, reason = "read by held caches under `plan`")
     )]
     instance: u64,
     backend: Box<dyn Backend>,

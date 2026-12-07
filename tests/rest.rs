@@ -1734,6 +1734,10 @@ fn unbalanced(columns: &[[f64; 6]], b: [f64; 6]) -> f64 {
 fn holds(object: &Obstacle, r: &Rest, s: &Surface, o: &RestOptions) -> bool {
     // The face nearest a point in the object's frame: the way out of it, and whether the point
     // lies inside its edges.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+    )]
     let face = |local: Vec3| match *object {
         Obstacle::Cuboid {
             half_extents: half, ..
@@ -3297,6 +3301,10 @@ fn why_none_is_the_same_alone_in_a_batch_and_on_any_device_and_says_nothing_wher
 }
 
 /// Half the height of an upright box.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+)]
 fn object_half_height(object: &Obstacle) -> f32 {
     match *object {
         Obstacle::Cuboid { half_extents, .. } => half_extents.z,

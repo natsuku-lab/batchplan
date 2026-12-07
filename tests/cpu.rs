@@ -35,7 +35,7 @@ fn franka_dh_flange(q: &[f32]) -> (DMat3, DVec3) {
     for (i, &(a, d, alpha)) in table.iter().enumerate() {
         // T_i = RotX(alpha) * TransX(a) * RotZ(q) * TransZ(d)
         p += r * DVec3::new(a, 0.0, 0.0);
-        r *= DMat3::from_rotation_x(alpha) * DMat3::from_rotation_z(q[i] as f64);
+        r *= DMat3::from_rotation_x(alpha) * DMat3::from_rotation_z(f64::from(q[i]));
         p += r * DVec3::new(0.0, 0.0, d);
     }
     p += r * DVec3::new(0.0, 0.0, 0.107);

@@ -95,12 +95,12 @@ fn main() -> Result<()> {
             for (j, name) in robot.joint_names().iter().enumerate() {
                 rec.log(
                     format!("joints/{name}"),
-                    &rerun::Scalars::single(q[j] as f64),
+                    &rerun::Scalars::single(f64::from(q[j])),
                 )?;
             }
             rec.log(
                 "joints/gripper",
-                &rerun::Scalars::single(featured.gripper[f] as f64),
+                &rerun::Scalars::single(f64::from(featured.gripper[f])),
             )?;
         }
     }

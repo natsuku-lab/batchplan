@@ -326,8 +326,7 @@ impl Follower {
                 "a measured state needs {n} finite positions and velocities"
             );
         }
-        if self.next.as_ref().is_some_and(|(_, at)| now >= *at) {
-            let (trajectory, at) = self.next.take().expect("a replan to take over");
+        if let Some((trajectory, at)) = self.next.take_if(|(_, at)| now >= *at) {
             self.trajectory = trajectory;
             self.began = at;
         }
@@ -907,7 +906,7 @@ pub fn servo(
                 o,
             )?
         }
-        _ => Vec::new(),
+        ServoStatus::Normal | ServoStatus::Arrived | ServoStatus::Stalled => Vec::new(),
     };
     Ok(ServoStep {
         state: out,

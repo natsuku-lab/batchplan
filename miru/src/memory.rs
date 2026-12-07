@@ -100,7 +100,7 @@ impl Default for MemoryOptions {
     reason = "a pick's hold is kept unboxed for the callers that name it: acts are made a few at a \
               time, so their size costs nothing"
 )]
-#[allow(
+#[expect(
     missing_docs,
     reason = "each act's doc says what its fields are: an object's id, a hand's hold, a pose and a \
               distance in the robot's frame (meters)"
@@ -864,6 +864,10 @@ impl Memory {
     fn made_of(k: usize, id: u32, held: &Obstacle) -> Result<Object> {
         let pose = held.pose();
         let (center, rotation) = (pose.position, pose.rotation);
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+        )]
         let shape = match *held {
             Obstacle::Cuboid { half_extents, .. } => Shape::Cuboid {
                 center,

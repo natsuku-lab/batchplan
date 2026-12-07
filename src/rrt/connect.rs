@@ -1116,7 +1116,14 @@ impl Search for Connect<'_> {
                 Stage::Start | Stage::Goal(_) => {
                     let q = match self.stage {
                         Stage::Goal(i) => &self.goals[i],
-                        _ => &self.start,
+                        Stage::Start
+                        | Stage::Straight
+                        | Stage::Locate(_)
+                        | Stage::Bend(_)
+                        | Stage::Sample
+                        | Stage::Extend { .. }
+                        | Stage::Connect { .. }
+                        | Stage::Done => &self.start,
                     };
                     let mut edges = edges::reuse(buffer);
                     edges.extend_from_slice(q);

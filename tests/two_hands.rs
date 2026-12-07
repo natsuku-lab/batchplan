@@ -791,6 +791,10 @@ fn a_hand_that_let_go_backs_off_what_the_other_holds() {
         };
         let plans = [away(&alone), away(&touching)];
         let planned = batchplan::plan(&device, &worlds, &plans, &PlanOptions::default()).unwrap();
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "`Contact` is non-exhaustive: a match on it outside its crate needs a wildcard"
+        )]
         let against_the_bar = |c: &Contact| match c {
             Contact::SelfCollision { links, .. } => links.iter().any(|l| l == "held by hand 0"),
             _ => false,
@@ -1946,6 +1950,10 @@ fn a_device_holds_one_hands_object_and_a_problem_the_others() {
         };
         let plans = [away(&cube), away(&touching)];
         let planned = batchplan::plan(&holder, &worlds, &plans, &PlanOptions::default()).unwrap();
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "`Contact` is non-exhaustive: a match on it outside its crate needs a wildcard"
+        )]
         let held_together = |c: &Contact| match c {
             Contact::SelfCollision { links, .. } => {
                 links.contains(&bar.link_name()) && links.contains(&cube.link_name())

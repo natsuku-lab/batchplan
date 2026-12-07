@@ -42,6 +42,8 @@ jobs:
       - run: "! git grep -niw miru -- src tests examples"
       # The repository is public: no committed file holds a home directory's path.
       - run: "! git grep -naE '/(Users|home)/[A-Za-z]'"
+      # A lint is silenced with `expect`: the inner `allow`s and those in `cfg_attr` clippy cannot see.
+      - run: "! git grep -nE '#!\\[allow\\(|cfg_attr\\(.*allow\\(|^[[:space:]]*allow\\(' -- '*.rs'"
 
   # The Rerun demos, a crate of their own.
   demos:

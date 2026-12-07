@@ -129,14 +129,14 @@ fn main() -> Result<()> {
                 let (arm, joint) = name.split_once('_').context("a prefixed joint")?;
                 rec.log(
                     format!("{arm}/{joint}"),
-                    &rerun::Scalars::single(q[j] as f64),
+                    &rerun::Scalars::single(f64::from(q[j])),
                 )?;
             }
             for (h, prefix) in PREFIXES.iter().enumerate() {
                 let arm = prefix.trim_end_matches('_');
                 rec.log(
                     format!("{arm}/gripper"),
-                    &rerun::Scalars::single(featured.gripper[2 * f + h] as f64),
+                    &rerun::Scalars::single(f64::from(featured.gripper[2 * f + h])),
                 )?;
             }
         }

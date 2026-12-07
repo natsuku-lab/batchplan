@@ -2742,7 +2742,7 @@ fn a_reading_between_two_surfaces_is_left_out() {
     // deviations of the difference of two readings is 2.83 cm and the slope's part 0.19 cm: a
     // step of 2.9 cm is one surface and one of 3.15 cm is not.
     let steps = |step: f32| -> Vec<f32> {
-        let level = |u: usize| 2.0 + step * (u.cmp(&32) as i8 as f32);
+        let level = |u: usize| 2.0 + step * f32::from(u.cmp(&32) as i8);
         (0..width * height).map(|i| level(i % width)).collect()
     };
     let noisy = DepthFilter {
@@ -5285,6 +5285,10 @@ fn an_obstacle_lies_within_its_bounds() {
     for shape in shapes {
         let shape = shape.placed(pose);
         // A grid is named, not printed: its values run to thousands.
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+        )]
         let name = match &shape {
             Obstacle::Sdf { .. } => "a grid".to_string(),
             other => format!("{other:?}"),

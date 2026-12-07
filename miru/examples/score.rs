@@ -880,6 +880,10 @@ fn share(camera: &Camera, labels: &[Label], names: &[String], shares: &mut Share
     let mut counts = vec![[0; 3]; names.len() + 1];
     for (i, label) in labels.iter().enumerate() {
         if camera.depth[i] > 0.0 && !camera.robot[i] {
+            #[expect(
+                clippy::wildcard_enum_match_arm,
+                reason = "`Label` is non-exhaustive: a match on it outside its crate needs a wildcard"
+            )]
             let made = match label {
                 Label::Object(_) => 0,
                 Label::Known(_) => 1,
@@ -1089,7 +1093,9 @@ fn report(scored: &[Option<Scored>], names: &[String], tally: &mut Tally) {
         let said = match scored.verdict {
             Verdict::Merged(with) => format!("merged with {}", names[with]),
             Verdict::Pieces(pieces) => format!("{pieces} pieces"),
-            ref plain => VERDICTS[plain.column()].to_owned(),
+            ref plain @ (Verdict::Matched | Verdict::Masked | Verdict::Missed) => {
+                VERDICTS[plain.column()].to_owned()
+            }
         };
         let most = match &scored.most {
             Some(Most { object, held, pure }) => {
@@ -1262,6 +1268,10 @@ fn table(heading: &str, tally: &Tally) {
 /// Writes `labels` as a PNG: each object in a colour of its own, known shapes dark gray, the
 /// robot light gray, nothing black.
 fn picture(file: &Path, width: usize, labels: &[Label]) -> Result<(), Error> {
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`Label` is non-exhaustive: a match on it outside its crate needs a wildcard"
+    )]
     let color = |label: &Label| match *label {
         Label::Object(object) => {
             // Hues a golden ratio's turn apart, so neighbors in number differ in colour.
@@ -1330,6 +1340,10 @@ fn readings(camera: &Camera) -> impl Iterator<Item = Reading> + '_ {
 /// A box open at the top's room, taken as far as its box, as every use of the shape takes it: its
 /// lower corner, and its upper corner along x and y, in the box's own frame. None for any other
 /// shape.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "`Shape` is non-exhaustive: a match on it outside its crate needs a wildcard"
+)]
 fn room(shape: &Shape) -> Option<(Vec3, Vec2)> {
     match *shape {
         Shape::OpenBox {
