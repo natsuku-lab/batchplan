@@ -470,8 +470,8 @@ mod tests {
     use crate::device::{self, Device};
     use crate::rng::Rng;
     use crate::robot::{CollisionModel, Robot, RobotOptions};
-    use crate::types::WorldId;
-    use crate::world::{Obstacle, World};
+    use crate::types::{Pose, WorldId};
+    use crate::world::{Obstacle, Shape, World};
 
     fn panda() -> Robot {
         let fingers = [
@@ -528,12 +528,13 @@ mod tests {
         let world = World::new(vec![
             Obstacle::cuboid(Vec3::new(0.5, 0.0, 0.4), Vec3::new(0.05, 0.3, 0.2)),
             Obstacle::sphere(Vec3::new(0.0, 0.5, 0.5), 0.15),
-            Obstacle::Capsule {
-                center: Vec3::new(-0.3, -0.3, 0.6),
-                rotation: Quat::from_rotation_x(1.0),
-                radius: 0.06,
-                half_length: 0.2,
-            },
+            Obstacle::new(
+                Shape::Capsule {
+                    radius: 0.06,
+                    half_length: 0.2,
+                },
+                Pose::new(Vec3::new(-0.3, -0.3, 0.6), Quat::from_rotation_x(1.0)),
+            ),
         ]);
         let spacing = 0.03;
         let mut rng = Rng::new(9);

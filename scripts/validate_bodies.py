@@ -193,12 +193,12 @@ def validate(path, rng):
         root = model.body_rootid[model.geom_bodyid[g]]
         if collides(model, g) and (root == 0 or root in returned or root not in jointed):
             off_robot += 1
-    if len(fixed.obstacles) + shapes != off_robot:
+    if len(fixed) + shapes != off_robot:
         check.failures.append(
-            f"count: {len(fixed.obstacles)} fixed + {shapes} body shapes, MuJoCo {off_robot} colliding geoms off the robot"
+            f"count: {len(fixed)} fixed + {shapes} body shapes, MuJoCo {off_robot} colliding geoms off the robot"
         )
     print(
-        f"{path}: {len(bodies)} bodies with {shapes} shapes, {len(fixed.obstacles)} fixed obstacles, "
+        f"{path}: {len(bodies)} bodies with {shapes} shapes, {len(fixed)} fixed obstacles, "
         f"{off_robot} colliding geoms off the robot in MuJoCo: "
         + ("all match" if not check.failures else f"{len(check.failures)} mismatches")
     )

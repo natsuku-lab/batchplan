@@ -9,8 +9,8 @@ use anyhow::Result;
 use batchplan::glam::{Quat, Vec3};
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionModel, Hand, Obstacle, ObstacleId, Part, Pose, Robot, RobotOptions, SphereOptions,
-    World, WorldId,
+    CollisionModel, Hand, Obstacle, ObstacleId, Part, Pose, Robot, RobotOptions, Shape,
+    SphereOptions, World, WorldId,
 };
 use batchplan_data::datagen::{Handover, PickPlaceOptions};
 
@@ -118,10 +118,11 @@ pub fn scene(world: WorldId, rng: &mut Rng) -> (World, Handover, Divider) {
     };
     let across =
         |rng: &mut Rng, spread: f32| Quat::from_rotation_z(FRAC_PI_2 + rng.range(-spread, spread));
-    let upright = |center: Vec3, half_extents: Vec3, yaw: f32| Obstacle::Cuboid {
-        center,
-        half_extents,
-        rotation: Quat::from_rotation_z(yaw),
+    let upright = |center: Vec3, half_extents: Vec3, yaw: f32| {
+        Obstacle::new(
+            Shape::Cuboid { half_extents },
+            Pose::new(center, Quat::from_rotation_z(yaw)),
+        )
     };
     let divider = [
         Divider::None,
@@ -140,15 +141,17 @@ pub fn scene(world: WorldId, rng: &mut Rng) -> (World, Handover, Divider) {
     };
     let table = Obstacle::cuboid(Vec3::new(0.25, 0.0, -0.02), Vec3::new(0.45, 0.6, 0.02));
     let half = BLOCKS[(rng.uniform() * BLOCKS.len() as f32) as usize % BLOCKS.len()];
-    let block = Obstacle::Cuboid {
-        center: Vec3::new(
-            rng.range(ends.0, ends.1),
-            side * rng.range(0.18, 0.28),
-            half.z,
+    let block = Obstacle::new(
+        Shape::Cuboid { half_extents: half },
+        Pose::new(
+            Vec3::new(
+                rng.range(ends.0, ends.1),
+                side * rng.range(0.18, 0.28),
+                half.z,
+            ),
+            across(rng, 0.3),
         ),
-        half_extents: half,
-        rotation: across(rng, 0.3),
-    };
+    );
     let wall_top = rng.range(0.06, 0.08);
     // Higher than the block can be lifted, lower than the arms reaching over it to meet.
     let height = rng.range(0.16, 0.18);

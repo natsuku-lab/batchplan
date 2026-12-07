@@ -277,11 +277,7 @@ pub fn known_as_grid(thing: &Thing, lower: Vec3, upper: Vec3, voxel: f32) -> Obs
         }
     }
     let grid = SdfGrid::try_new(dims.to_array(), voxel, lower, &distances).expect("a sound grid");
-    Obstacle::Sdf {
-        grid: grid.into(),
-        center: Vec3::ZERO,
-        rotation: Quat::IDENTITY,
-    }
+    Obstacle::from_grid(grid)
 }
 
 /// A box with its sides along the axes.

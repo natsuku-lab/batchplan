@@ -22,7 +22,8 @@ use std::time::Instant;
 
 use anyhow::Result;
 use batchplan::{
-    DepthImage, Device, Fall, Intrinsics, Obstacle, Pose, Rest, RestOptions, RestProblem, Surface,
+    DepthImage, Device, Fall, Intrinsics, Obstacle, Pose, Rest, RestOptions, RestProblem, Shape,
+    Surface,
 };
 use glam::{Mat3, Quat, Vec2, Vec3};
 use rayon::prelude::*;
@@ -199,22 +200,20 @@ fn write(
     std::fs::write(dir.join(format!("{name}.{kind}.f32")), rows)?;
     #[expect(
         clippy::wildcard_enum_match_arm,
-        reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+        reason = "`Shape` is non-exhaustive: a match on it outside its crate needs a wildcard"
     )]
-    let shape = match *object {
-        Obstacle::Cuboid { half_extents, .. } => {
+    let shape = match object.shape {
+        Shape::Cuboid { half_extents } => {
             format!(r#"{{"box": {:?}}}"#, half_extents.to_array())
         }
-        Obstacle::Cylinder {
+        Shape::Cylinder {
             radius,
             half_height,
-            ..
         } => format!(r#"{{"cylinder": [{radius}, {half_height}]}}"#),
-        Obstacle::Sphere { radius, .. } => format!(r#"{{"sphere": [{radius}]}}"#),
-        Obstacle::Capsule {
+        Shape::Sphere { radius } => format!(r#"{{"sphere": [{radius}]}}"#),
+        Shape::Capsule {
             radius,
             half_length,
-            ..
         } => format!(r#"{{"capsule": [{radius}, {half_length}]}}"#),
         _ => anyhow::bail!("a distance grid has no rests"),
     };

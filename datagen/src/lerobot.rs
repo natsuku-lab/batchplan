@@ -32,7 +32,7 @@ use arrow_array::{
     ArrayRef, FixedSizeListArray, Float32Array, Int64Array, RecordBatch, StringArray,
 };
 use arrow_schema::{DataType, Field, Schema};
-use batchplan::{Error, Hand, Obstacle, Pose, Robot, World};
+use batchplan::{Error, Hand, Obstacle, Pose, Robot, Shape, World};
 use glam::{Quat, Vec3};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
@@ -111,23 +111,24 @@ pub fn export(
     // before anything is written.
     for d in demos {
         let world = &worlds[d.world.0];
-        if let Some((k, o)) =
-            (world.obstacles.iter().enumerate()).find(|(_, o)| described(o).is_none())
-        {
-            let kind = format!("{o:?}");
+        if let Some((k, o)) = world.iter().find(|(_, o)| described(o).is_none()) {
+            let kind = format!("{:?}", o.shape);
             let kind = kind
                 .split(|c: char| !c.is_alphanumeric())
                 .next()
                 .unwrap_or_default();
             return Err(input!(
-                "world {}: obstacle {k} is a {kind}, a kind the LeRobot export does not describe",
-                d.world.0
+                "world {}: obstacle {} is a {kind}, a kind the LeRobot export does not describe",
+                d.world.0,
+                k.0
             ));
         }
     }
+    // Obstacles by id: one past the last id of any episode's world.
     let max_obstacles = demos
         .iter()
-        .map(|d| worlds[d.world.0].obstacles.len())
+        .filter_map(|d| worlds[d.world.0].iter().last())
+        .map(|(id, _)| id.0 + 1)
         .max()
         .unwrap_or(0);
     // Tasks in order of first appearance.
@@ -594,8 +595,8 @@ fn episode_columns(
     ]
 }
 
-/// The goal, then every obstacle of `world`, `carried` (an obstacle's index and pose) where it
-/// is now.
+/// The goal, then every obstacle of `world` by its id, `carried` (an obstacle's id and pose)
+/// where it is now: zeros, not present, for an id the world has taken out.
 fn environment_state(
     world: &World,
     goal: Pose,
@@ -605,9 +606,10 @@ fn environment_state(
     let canonical = |q: Quat| if q.w < 0.0 { -q } else { q };
     let (p, q) = (goal.position, canonical(goal.rotation));
     let mut env = vec![p.x, p.y, p.z, q.x, q.y, q.z, q.w];
-    for (k, o) in world.obstacles.iter().enumerate() {
+    for (id, o) in world.iter() {
+        env.resize(GOAL_WIDTH + OBSTACLE_WIDTH * id.0, 0.0);
         let o = match carried {
-            Some((c, pose)) if c == k => o.placed(pose),
+            Some((c, pose)) if c == id.0 => o.placed(pose),
             _ => o.clone(),
         };
         let (kind, center, size, rot) =
@@ -627,30 +629,19 @@ fn environment_state(
 /// export.
 fn described(o: &Obstacle) -> Option<(f32, Vec3, Vec3, Quat)> {
     let round = |radius: f32, half: f32| Vec3::new(radius, radius, half);
-    Some(match *o {
-        Obstacle::Cuboid {
-            center,
-            half_extents,
-            rotation,
-        } => (0.0, center, half_extents, rotation),
-        Obstacle::Sphere { center, radius } => (1.0, center, Vec3::splat(radius), Quat::IDENTITY),
-        Obstacle::Cylinder {
-            center,
-            rotation,
+    let (center, rotation) = (o.pose.position, o.pose.rotation);
+    Some(match o.shape {
+        Shape::Cuboid { half_extents } => (0.0, center, half_extents, rotation),
+        Shape::Sphere { radius } => (1.0, center, Vec3::splat(radius), Quat::IDENTITY),
+        Shape::Cylinder {
             radius,
             half_height,
         } => (2.0, center, round(radius, half_height), rotation),
-        Obstacle::Capsule {
-            center,
-            rotation,
+        Shape::Capsule {
             radius,
             half_length,
         } => (3.0, center, round(radius, half_length), rotation),
-        Obstacle::Sdf {
-            ref grid,
-            center,
-            rotation,
-        } => {
+        Shape::Sdf { ref grid } => {
             let (lo, hi) = (grid.lower_corner(), grid.upper_corner());
             (
                 4.0,

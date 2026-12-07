@@ -548,8 +548,9 @@ def test_a_table_up_to_the_shoulder_is_always_touched(ur5e_robot):
     # The shoulder turns about the base's axis at one height, so a table up to it touches it in
     # every configuration.
     floor = bp.Obstacle.cuboid((0.0, 0.0, 0.05), (1.0, 1.0, 0.07))
-    touches = bp.World([floor]).always_touching(ur5e_robot)
-    assert touches and all(t.obstacle == 0 for t in touches), touches
+    world = bp.World([floor])
+    world.add_always_touching(ur5e_robot)
+    assert world[0].touch, "the shoulder's links touch the table"
 
 
 def two_ur5e():
@@ -722,8 +723,8 @@ def test_transformed_guarded_clearance_for_held_and_pose_tolerance(tasks_robot):
         (0.12, 0.18, 0.02),
     )
     links = tasks_robot.hand_links(0)
-    w_slide = bp.World([table], touch=[bp.Touch.guarded(0, links, -0.012)])
-    assert w_slide.touch[0].clearance == pytest.approx(-0.012)
+    w_slide = bp.World([table.replace(touch=[bp.Touch(links, clearance=-0.012)])])
+    assert w_slide[0].touch[0].clearance == pytest.approx(-0.012)
     device = bp.Device.cpu(tasks_robot)
     worlds = device.upload([w_slide])
     across = bp.Pose(hand.position + np.array([0.0, 0.06, 0.0]), hand.rotation)

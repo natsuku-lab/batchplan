@@ -13,8 +13,8 @@ use std::sync::{Arc, OnceLock};
 use batchplan::rng::Rng;
 use batchplan::{
     CollisionWeights, DepthFilter, DepthImage, Device, Distance, Error, Hand, Held, Intrinsics,
-    Obstacle, Occlusion, OccupancyMap, Pose, Robot, RobotMask, SdfGrid, SdfOptions, SphereOptions,
-    Weighing, World, WorldId, sdf,
+    Obstacle, ObstacleId, Occlusion, OccupancyMap, Pose, Robot, RobotMask, SdfGrid, SdfOptions,
+    Shape, SphereOptions, Weighing, World, WorldId, sdf,
 };
 use glam::{BVec3, EulerRot, Mat3, Quat, Vec2, Vec3};
 
@@ -101,11 +101,10 @@ fn grid_gradients_match_finite_differences() {
     let grid = Arc::new(SdfGrid::from_mesh(&mesh.0, &mesh.1, &o).unwrap());
     let rotation = Quat::from_euler(EulerRot::XYZ, 0.3, -0.5, 0.9);
     let center = Vec3::new(0.4, -0.2, 0.3);
-    let obstacle = Obstacle::Sdf {
-        grid: grid.clone(),
-        center,
-        rotation,
-    };
+    let obstacle = Obstacle::new(
+        Shape::Sdf { grid: grid.clone() },
+        Pose::new(center, rotation),
+    );
     let (glo, ghi) = (grid.lower_corner(), grid.upper_corner());
     let mut rng = Rng::new(3);
     let h = 2e-4;
@@ -162,11 +161,10 @@ fn grid_collision_gradients_match_finite_differences() {
         Vec3::new(0.06, 0.06, 0.4),
     );
     let grid = Arc::new(SdfGrid::from_mesh(&mesh.0, &mesh.1, &SdfOptions::default()).unwrap());
-    let post = Obstacle::Sdf {
-        grid,
-        center: Vec3::new(0.45, 0.0, 0.0),
-        rotation: Quat::from_rotation_z(0.4),
-    };
+    let post = Obstacle::new(
+        Shape::Sdf { grid },
+        Pose::new(Vec3::new(0.45, 0.0, 0.0), Quat::from_rotation_z(0.4)),
+    );
     let worlds = cpu.upload(&[World::new(vec![post])]).unwrap();
     let w = CollisionWeights {
         world: 1000.0,
@@ -259,11 +257,12 @@ fn a_grid_reaches_past_its_box_as_far_as_its_faces_say() {
     ];
     for (distances, origin, center, rotation) in placements {
         let grid = SdfGrid::try_new([10, 10, 10], voxel, origin, distances).unwrap();
-        let obstacle = Obstacle::Sdf {
-            grid: Arc::new(grid),
-            center,
-            rotation,
-        };
+        let obstacle = Obstacle::new(
+            Shape::Sdf {
+                grid: Arc::new(grid),
+            },
+            Pose::new(center, rotation),
+        );
         // Each configuration's clearance and cost sphere by sphere, and whether a sphere's
         // centre is in the box.
         let frame = Mat3::from_quat(rotation).transpose();
@@ -637,19 +636,22 @@ fn mesh_grids_count_a_ray_through_an_edge_once() {
 
     // A box turned about every axis, so that each row crosses slanted faces: where along the row
     // decides every point's side.
-    let turned = Obstacle::Cuboid {
-        center: Vec3::new(0.013, -0.021, 0.007),
-        half_extents: Vec3::new(0.12, 0.07, 0.05),
-        rotation: Quat::from_euler(EulerRot::XYZ, 0.4, -0.7, 1.1),
-    };
-    let Obstacle::Cuboid {
-        center,
-        half_extents,
-        rotation,
-    } = turned
-    else {
+    let turned = Obstacle::new(
+        Shape::Cuboid {
+            half_extents: Vec3::new(0.12, 0.07, 0.05),
+        },
+        Pose::new(
+            Vec3::new(0.013, -0.021, 0.007),
+            Quat::from_euler(EulerRot::XYZ, 0.4, -0.7, 1.1),
+        ),
+    );
+    let Shape::Cuboid { half_extents } = turned.shape else {
         unreachable!("a cuboid");
     };
+    let Pose {
+        position: center,
+        rotation,
+    } = turned.pose;
     let mut slanted = (vec![], vec![]);
     add_box(&mut slanted, -half_extents, half_extents);
     for v in &mut slanted.0 {
@@ -1290,9 +1292,14 @@ fn mjcf_scene_meshes_load_as_grids_of_their_convex_hulls() {
         padding: 0.1,
     };
     let world = World::load(dir.join("scene.xml"), &o).unwrap();
-    assert!(matches!(world.obstacles[..], [Obstacle::Sdf { .. }]));
+    let shapes: Vec<&Shape> = world.iter().map(|(_, o)| &o.shape).collect();
+    assert!(matches!(shapes[..], [Shape::Sdf { .. }]), "{shapes:?}");
     // Rotated a quarter turn about z: local (x, y) lies at world (0.5 - y, x).
-    let at = |x: f32, y: f32, z: f32| world.obstacles[0].distance(Vec3::new(0.5 - y, x, z)).value;
+    let at = |x: f32, y: f32, z: f32| {
+        world[ObstacleId(0)]
+            .distance(Vec3::new(0.5 - y, x, z))
+            .value
+    };
     assert!(at(0.05, 0.05, 0.05) < -0.04, "inside the L");
     assert!(
         at(0.14, 0.14, 0.05) < 0.0,
@@ -1342,14 +1349,14 @@ fn usd_scene_meshes_load_as_grids_honoring_the_approximation() {
         },
     )
     .unwrap();
-    assert_eq!(world.obstacles.len(), 2);
+    assert_eq!(world.iter().count(), 2);
     let notch = |o: &Obstacle, x: f32| o.distance(Vec3::new(x + 0.15, 0.15, 0.05)).value;
     assert!(
-        notch(&world.obstacles[0], 0.0) > 0.0,
+        notch(&world[ObstacleId(0)], 0.0) > 0.0,
         "the exact mesh leaves the notch free"
     );
     assert!(
-        notch(&world.obstacles[1], 1.0) < 0.0,
+        notch(&world[ObstacleId(1)], 1.0) < 0.0,
         "the convex hull fills it"
     );
 }
@@ -1568,38 +1575,43 @@ fn a_caller_marks_space_free_or_no_longer_known() {
     };
     let plate = SdfGrid::from_points(cpu(), &cloud, &o).unwrap();
     let shapes = [
-        Obstacle::Cuboid {
-            center: Vec3::new(-0.05, 0.0, 0.15),
-            half_extents: Vec3::new(0.02, 0.06, 0.03),
-            rotation: turn,
-        },
+        Obstacle::new(
+            Shape::Cuboid {
+                half_extents: Vec3::new(0.02, 0.06, 0.03),
+            },
+            Pose::new(Vec3::new(-0.05, 0.0, 0.15), turn),
+        ),
         Obstacle::sphere(Vec3::new(0.1, 0.05, 0.1), 0.04),
-        Obstacle::Cylinder {
-            center: Vec3::new(0.0, 0.0, 0.2),
-            rotation: turn,
-            radius: 0.05,
-            half_height: 0.02,
-        },
+        Obstacle::new(
+            Shape::Cylinder {
+                radius: 0.05,
+                half_height: 0.02,
+            },
+            Pose::new(Vec3::new(0.0, 0.0, 0.2), turn),
+        ),
         // Half of it past the map's edge.
-        Obstacle::Capsule {
-            center: Vec3::new(0.2, 0.0, 0.15),
-            rotation: turn,
-            radius: 0.02,
-            half_length: 0.07,
-        },
-        Obstacle::Sdf {
-            grid: Arc::new(plate),
-            center: Vec3::new(-0.1, -0.05, 0.1),
-            rotation: turn,
-        },
+        Obstacle::new(
+            Shape::Capsule {
+                radius: 0.02,
+                half_length: 0.07,
+            },
+            Pose::new(Vec3::new(0.2, 0.0, 0.15), turn),
+        ),
+        Obstacle::new(
+            Shape::Sdf {
+                grid: Arc::new(plate),
+            },
+            Pose::new(Vec3::new(-0.1, -0.05, 0.1), turn),
+        ),
         // A grid solid on its faces, which reads solid past its box as deep as they are.
-        Obstacle::Sdf {
-            grid: Arc::new(
-                SdfGrid::try_new([6; 3], 0.02, Vec3::splat(-0.05), &[-0.03; 216]).unwrap(),
-            ),
-            center: Vec3::new(0.05, 0.0, 0.15),
-            rotation: turn,
-        },
+        Obstacle::new(
+            Shape::Sdf {
+                grid: Arc::new(
+                    SdfGrid::try_new([6; 3], 0.02, Vec3::splat(-0.05), &[-0.03; 216]).unwrap(),
+                ),
+            },
+            Pose::new(Vec3::new(0.05, 0.0, 0.15), turn),
+        ),
     ];
     let margin = 0.015;
     for shape in &shapes {
@@ -1653,12 +1665,7 @@ fn a_caller_marks_space_free_or_no_longer_known() {
     }
     // So is a region whose part would pass a grid's limits, however little of it the map covers:
     // more than 2^26 points, or a diagonal of 4,096 voxels.
-    let long = Obstacle::Capsule {
-        center: Vec3::ZERO,
-        rotation: Quat::IDENTITY,
-        radius: 0.01,
-        half_length: 21.0,
-    };
+    let long = Obstacle::capsule(Vec3::ZERO, 0.01, 21.0);
     for region in [Obstacle::cuboid(Vec3::ZERO, Vec3::splat(2.1)), long] {
         assert!(
             matches!(map.part(&region, 0.0), Err(Error::Input(_))),
@@ -2814,35 +2821,38 @@ fn a_mask_flags_the_readings_within_the_margin_of_a_shape() {
     let bar_grid = Arc::new(SdfGrid::try_new(dims, voxel, origin, &distances).unwrap());
     let solid =
         Arc::new(SdfGrid::try_new([6; 3], 0.02, Vec3::splat(-0.05), &[-0.03; 216]).unwrap());
-    let grid_at = |grid: &Arc<SdfGrid>, center: Vec3, rotation: Quat| Obstacle::Sdf {
-        grid: Arc::clone(grid),
-        center,
-        rotation,
+    let grid_at = |grid: &Arc<SdfGrid>, center: Vec3, rotation: Quat| {
+        Obstacle::new(
+            Shape::Sdf {
+                grid: Arc::clone(grid),
+            },
+            Pose::new(center, rotation),
+        )
     };
     let more = [
         grid_at(&bar_grid, Vec3::new(2.2, 0.0, 0.08), turn),
         grid_at(&solid, Vec3::new(2.75, -0.1, 0.05), turn),
-        Obstacle::Cuboid {
-            center: Vec3::new(2.6, -0.25, 0.08),
-            half_extents: Vec3::new(0.06, 0.02, 0.04),
-            rotation: turn,
-        },
-        Obstacle::Sphere {
-            center: Vec3::new(2.3, -0.2, 0.05),
-            radius: 0.05,
-        },
-        Obstacle::Cylinder {
-            center: Vec3::new(2.7, 0.25, 0.06),
-            rotation: turn,
-            radius: 0.03,
-            half_height: 0.05,
-        },
-        Obstacle::Capsule {
-            center: Vec3::new(2.45, 0.3, 0.05),
-            rotation: turn,
-            radius: 0.02,
-            half_length: 0.04,
-        },
+        Obstacle::new(
+            Shape::Cuboid {
+                half_extents: Vec3::new(0.06, 0.02, 0.04),
+            },
+            Pose::new(Vec3::new(2.6, -0.25, 0.08), turn),
+        ),
+        Obstacle::sphere(Vec3::new(2.3, -0.2, 0.05), 0.05),
+        Obstacle::new(
+            Shape::Cylinder {
+                radius: 0.03,
+                half_height: 0.05,
+            },
+            Pose::new(Vec3::new(2.7, 0.25, 0.06), turn),
+        ),
+        Obstacle::new(
+            Shape::Capsule {
+                radius: 0.02,
+                half_length: 0.04,
+            },
+            Pose::new(Vec3::new(2.45, 0.3, 0.05), turn),
+        ),
     ];
     // A floor under it all, out past the camera's own place.
     let floor = Obstacle::cuboid(Vec3::new(2.5, 0.0, -0.3), Vec3::new(3.0, 3.0, 0.1));
@@ -3004,11 +3014,12 @@ fn a_mask_flags_the_readings_within_the_margin_of_a_shape() {
             .all(|&(near, far)| near < 0.0 && far > 0.0)
     );
     assert!(depths[2].1 < 0.0, "the third wall is behind the camera");
-    let turned = Obstacle::Cuboid {
-        center: Vec3::new(1.9, -0.5, 0.3),
-        half_extents: Vec3::new(0.6, 0.01, 0.5),
-        rotation: Quat::from_rotation_z(PI / 4.0),
-    };
+    let turned = Obstacle::new(
+        Shape::Cuboid {
+            half_extents: Vec3::new(0.6, 0.01, 0.5),
+        },
+        Pose::new(Vec3::new(1.9, -0.5, 0.3), Quat::from_rotation_z(PI / 4.0)),
+    );
     let cell = [floor, beside, behind, turned];
     let scene: Vec<&Obstacle> = shapes.iter().chain(&cell).collect();
     let depth = look_at_shapes(&scene, camera, k);
@@ -3287,14 +3298,13 @@ fn pixels_apart(i: usize, j: usize, width: usize) -> usize {
 
 /// The point of the box `shape` nearest `p`, found in the box's frame: `p` itself inside it.
 fn box_nearest(shape: &Obstacle, p: Vec3) -> Vec3 {
-    let Obstacle::Cuboid {
-        center,
-        half_extents,
-        rotation,
-    } = *shape
-    else {
+    let Shape::Cuboid { half_extents } = shape.shape else {
         unreachable!("the band's tests hold boxes")
     };
+    let Pose {
+        position: center,
+        rotation,
+    } = shape.pose;
     let local = rotation.inverse() * (p - center);
     rotation * local.clamp(-half_extents, half_extents) + center
 }
@@ -3302,14 +3312,13 @@ fn box_nearest(shape: &Obstacle, p: Vec3) -> Vec3 {
 /// Whether the ray from `p` along `dir`, from `p` on, meets the box `shape`: its slabs crossed in
 /// the box's frame.
 fn box_ahead(shape: &Obstacle, p: Vec3, dir: Vec3) -> bool {
-    let Obstacle::Cuboid {
-        center,
-        half_extents,
-        rotation,
-    } = *shape
-    else {
+    let Shape::Cuboid { half_extents } = shape.shape else {
         unreachable!("the band's tests hold boxes")
     };
+    let Pose {
+        position: center,
+        rotation,
+    } = shape.pose;
     let (from, along) = (rotation.inverse() * (p - center), rotation.inverse() * dir);
     let (mut first, mut last) = (0.0f32, f32::INFINITY);
     for axis in 0..3 {
@@ -3372,11 +3381,15 @@ fn a_band_flags_exactly_the_readings_behind_a_thing_of_a_flag() {
         .placed(robot.ee_pose(&q, Hand(0)).mul_pose(held.grasp.inverse()));
     let shapes = [
         Obstacle::cuboid(hand + Vec3::new(0.0, 0.0, -0.32), Vec3::new(0.4, 0.4, 0.02)),
-        Obstacle::Cuboid {
-            center: hand + Vec3::new(0.1, -0.12, -0.25),
-            half_extents: Vec3::new(0.04, 0.03, 0.05),
-            rotation: Quat::from_rotation_z(0.5),
-        },
+        Obstacle::new(
+            Shape::Cuboid {
+                half_extents: Vec3::new(0.04, 0.03, 0.05),
+            },
+            Pose::new(
+                hand + Vec3::new(0.1, -0.12, -0.25),
+                Quat::from_rotation_z(0.5),
+            ),
+        ),
     ];
     let (width, height) = (48, 36);
     let k = Intrinsics {
@@ -4514,7 +4527,7 @@ fn a_mask_leaves_out_what_a_hand_holds() {
         carries: vec![ball.clone()],
         ..held.clone()
     };
-    let on_it = shape_depth(&image, &ball.placed(pose.mul_pose(ball.pose())));
+    let on_it = shape_depth(&image, &ball.placed(pose.mul_pose(ball.pose)));
     let riding: Vec<f32> = (depth.iter().zip(&on_it)).map(|(d, b)| d.min(*b)).collect();
     let image = DepthImage {
         depth: &riding,
@@ -4696,11 +4709,12 @@ fn every_device_builds_the_same_grids_from_occupancy() {
 /// more, and a wall far from all of them.
 fn shapes_to_lie_on() -> Vec<Obstacle> {
     let turn = Quat::from_euler(EulerRot::XYZ, 0.3, -0.4, 0.9);
-    let turned = Obstacle::Cuboid {
-        center: Vec3::new(0.3, -0.2, 0.05),
-        half_extents: Vec3::new(0.05, 0.08, 0.03),
-        rotation: turn,
-    };
+    let turned = Obstacle::new(
+        Shape::Cuboid {
+            half_extents: Vec3::new(0.05, 0.08, 0.03),
+        },
+        Pose::new(Vec3::new(0.3, -0.2, 0.05), turn),
+    );
     let (dims, voxel, origin) = ([14u32, 9, 8], 0.02, Vec3::new(-0.13, -0.08, -0.07));
     let bar = Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.08, 0.03, 0.02));
     let mut distances = vec![];
@@ -4717,17 +4731,19 @@ fn shapes_to_lie_on() -> Vec<Obstacle> {
         turned.clone(),
         Obstacle::cylinder(Vec3::new(0.6, 0.2, 0.06), 0.04, 0.06),
         Obstacle::sphere(Vec3::new(0.8, -0.3, 0.05), 0.05),
-        Obstacle::Capsule {
-            center: Vec3::new(0.2, 0.3, 0.1),
-            rotation: turn,
-            radius: 0.02,
-            half_length: 0.07,
-        },
-        Obstacle::Sdf {
-            grid: Arc::new(SdfGrid::try_new(dims, voxel, origin, &distances).unwrap()),
-            center: Vec3::new(0.7, 0.0, 0.04),
-            rotation: turn,
-        },
+        Obstacle::new(
+            Shape::Capsule {
+                radius: 0.02,
+                half_length: 0.07,
+            },
+            Pose::new(Vec3::new(0.2, 0.3, 0.1), turn),
+        ),
+        Obstacle::new(
+            Shape::Sdf {
+                grid: Arc::new(SdfGrid::try_new(dims, voxel, origin, &distances).unwrap()),
+            },
+            Pose::new(Vec3::new(0.7, 0.0, 0.04), turn),
+        ),
         turned,
         Obstacle::cuboid(Vec3::new(3.0, 0.0, 1.0), Vec3::new(0.01, 2.0, 1.0)),
     ]
@@ -5168,11 +5184,11 @@ fn an_obstacle_lies_within_its_bounds() {
         // A grid is named, not printed: its values run to thousands.
         #[expect(
             clippy::wildcard_enum_match_arm,
-            reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+            reason = "`Shape` is non-exhaustive: a match on it outside its crate needs a wildcard"
         )]
-        let name = match &shape {
-            Obstacle::Sdf { .. } => "a grid".to_string(),
-            other => format!("{other:?}"),
+        let name = match &shape.shape {
+            Shape::Sdf { .. } => "a grid".to_string(),
+            other => format!("{other:?} at {:?}", shape.pose),
         };
         let bounds = shape.bounds();
         let (lower, upper) = (bounds.lower_corner, bounds.upper_corner);
@@ -5197,7 +5213,7 @@ fn an_obstacle_lies_within_its_bounds() {
             }
         }
         assert!(least.is_finite(), "{name} holds no point of the lattice");
-        if !matches!(shape, Obstacle::Sdf { .. }) {
+        if !matches!(shape.shape, Shape::Sdf { .. }) {
             let slack = (least - lower).max(upper - most).max_element();
             assert!(slack <= 2.0 * step, "{name}: {bounds:?} is {slack} m loose");
         }

@@ -39,7 +39,7 @@ use crate::trajopt::{self, PlanOptions};
 use crate::types::{Hand, ObstacleId, WorldId};
 #[cfg(feature = "plan")]
 use crate::types::{JointPaths, Pose};
-use crate::world::World;
+use crate::world::{self, World};
 
 /// The collision cost IK and trajectory optimization lower: each clearance's shortfall below its
 /// margin, weighted. The default, [`CollisionWeights::NONE`], weighs nothing.
@@ -452,30 +452,23 @@ impl Device {
     /// differ by name from this one's where both have links: attaching an object, detaching the
     /// last one attached, or holding another of the same name keeps the worlds valid; an object of
     /// another name at the same link does not. Errors if an obstacle has non-finite or negative
-    /// sizes or a rotation that is not a unit quaternion, or if a
-    /// touch names an obstacle the world lacks or a link the robot lacks. What a hand comes to
-    /// hold ([`Touch::held`](crate::Touch::held)) is a link the robot gains with it: the worlds
-    /// of one upload name one hand's, and serve problems holding in that hand or holding nothing.
+    /// sizes or a rotation that is not a unit quaternion, or if a touch names a link the robot
+    /// lacks. What a hand comes to hold ([`Touch::held`](crate::Touch::held)) is a link the robot
+    /// gains with it: the worlds of one upload name one hand's, and serve problems holding in that
+    /// hand or holding nothing.
     pub fn upload(&self, worlds: &[World]) -> Result<Worlds> {
         for (i, w) in worlds.iter().enumerate() {
             w.check().map_err(|e| input!("world {i}: {e}"))?;
         }
-        let touching = worlds.iter().any(|w| !w.touch.is_empty());
-        // The hand whose held object the worlds let touch something, where the robot holds none.
-        let mut held = None;
-        for (i, w) in worlds.iter().enumerate() {
-            let hand = w.held_touch(self.robot());
-            let Some(hand) = hand.map_err(|e| input!("world {i}: {e}"))? else {
-                continue;
-            };
-            ensure_input!(
-                held.is_none_or(|other| other == hand),
-                "world {i} lets what hand {} holds touch obstacles and an earlier world what \
-                 hand {} holds: one hand's per upload",
-                hand.0,
-                held.unwrap_or(hand).0
-            );
-            held = Some(hand);
+        let touching = worlds.iter().any(World::touches);
+        // The hands whose held objects the worlds let touch something, where the robot holds none.
+        let held = world::held_touches(worlds, self.robot());
+        if let [first, second, ..] = held[..] {
+            return Err(input!(
+                "the worlds let what hands {} and {} hold touch obstacles: one hand's per upload",
+                first.0,
+                second.0
+            ));
         }
         let own = self.robot().links.iter().map(|l| l.name.clone());
         Ok(Worlds {
@@ -483,7 +476,7 @@ impl Device {
             worlds: worlds.to_vec(),
             prepared: self.backend.upload(worlds)?,
             links: if touching {
-                own.chain(held.map(held::held_link)).collect()
+                own.chain(held.into_iter().map(held::held_link)).collect()
             } else {
                 vec![]
             },

@@ -10,9 +10,9 @@ use std::sync::Arc;
 use batchplan::rng::Rng;
 use batchplan::{
     AttachedObject, CollisionModel, CollisionWeights, Contact, Device, Error, Hand, HandConstraint,
-    IkOptions, IkProblem, IkResult, IkSeed, Obstacle, ObstacleId, Part, PlanOptions, PlanProblem,
-    PlanResult, Pose, Robot, RobotOptions, RobotPart, SdfGrid, SphereOptions, Touch, Trajectory,
-    World, WorldId,
+    IkOptions, IkProblem, IkResult, IkSeed, Obstacle, Part, PlanOptions, PlanProblem, PlanResult,
+    Pose, Robot, RobotOptions, RobotPart, SdfGrid, Shape, SphereOptions, Touch, Trajectory, World,
+    WorldId,
 };
 use glam::{EulerRot, Quat, Vec2, Vec3};
 
@@ -156,38 +156,38 @@ fn evaluate_matches_cpu_for_every_obstacle_kind() {
     let torus = sampled([41, 41, 21], Vec3::new(-0.2, -0.2, -0.1), &|p| {
         Vec2::new(p.truncate().length() - 0.15, p.z).length() - 0.05
     });
-    let block = Obstacle::Cuboid {
-        center: Vec3::ZERO,
-        half_extents: Vec3::new(0.1, 0.05, 0.04),
-        rotation: Quat::IDENTITY,
-    };
+    let block = Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.1, 0.05, 0.04));
     let boxed = sampled([30, 20, 16], Vec3::new(-0.15, -0.1, -0.08), &|p| {
         block.distance(p).value
     });
-    let grid = |grid: &Arc<SdfGrid>, center: Vec3| Obstacle::Sdf {
-        grid: grid.clone(),
-        center,
-        rotation,
+    let grid = |grid: &Arc<SdfGrid>, center: Vec3| {
+        Obstacle::new(
+            Shape::Sdf { grid: grid.clone() },
+            Pose::new(center, rotation),
+        )
     };
     let worlds: Vec<World> = [
-        vec![Obstacle::Cuboid {
-            center,
-            half_extents: Vec3::new(0.1, 0.2, 0.08),
-            rotation,
-        }],
+        vec![Obstacle::new(
+            Shape::Cuboid {
+                half_extents: Vec3::new(0.1, 0.2, 0.08),
+            },
+            Pose::new(center, rotation),
+        )],
         vec![Obstacle::sphere(center, 0.15)],
-        vec![Obstacle::Cylinder {
-            center,
-            rotation,
-            radius: 0.1,
-            half_height: 0.2,
-        }],
-        vec![Obstacle::Capsule {
-            center,
-            rotation,
-            radius: 0.08,
-            half_length: 0.15,
-        }],
+        vec![Obstacle::new(
+            Shape::Cylinder {
+                radius: 0.1,
+                half_height: 0.2,
+            },
+            Pose::new(center, rotation),
+        )],
+        vec![Obstacle::new(
+            Shape::Capsule {
+                radius: 0.08,
+                half_length: 0.15,
+            },
+            Pose::new(center, rotation),
+        )],
         vec![grid(&torus, center)],
         vec![
             grid(&boxed, center),
@@ -298,15 +298,16 @@ fn touches_past_the_first_word_match_cpu() {
     let grid = Obstacle::from_grid(SdfGrid::try_new(dims, 0.01, origin, &values).unwrap());
     let mut links: Vec<String> = (40..60).map(|k| format!("ball {k}")).collect();
     links.push("panda_leftfinger".into());
+    let with_touch = |obstacle: &Obstacle, touch: Touch| Obstacle {
+        touch: vec![touch],
+        ..obstacle.clone()
+    };
     let worlds = [
         World::new(vec![block.clone(), grid.clone()]),
-        World {
-            touch: vec![
-                Touch::new(ObstacleId(0), links),
-                Touch::new(ObstacleId(1), ["ball 3", "ball 58", "panda_link7"]),
-            ],
-            ..World::new(vec![block.clone(), grid.clone()])
-        },
+        World::new(vec![
+            with_touch(&block, Touch::new(links)),
+            with_touch(&grid, Touch::new(["ball 3", "ball 58", "panda_link7"])),
+        ]),
     ];
     let n = held.dof();
     let mut rng = Rng::new(23);
@@ -367,10 +368,11 @@ fn touches_past_the_first_word_match_cpu() {
     // block out of reach.
     let far = Obstacle::cuboid(Vec3::new(-3.0, 0.0, 0.0), Vec3::splat(0.1));
     let clearances = |touch: Vec<Touch>| {
-        let world = World {
+        let grid = Obstacle {
             touch,
-            ..World::new(vec![far.clone(), grid.clone()])
+            ..grid.clone()
         };
+        let world = World::new(vec![far.clone(), grid]);
         let uploaded = cpu.upload(std::slice::from_ref(&world)).unwrap();
         cpu.evaluate(&uploaded, &vec![WorldId(0); items], &q, &w)
             .unwrap()
@@ -378,10 +380,7 @@ fn touches_past_the_first_word_match_cpu() {
     };
     let (alone, touched) = (
         clearances(vec![]),
-        clearances(vec![Touch::new(
-            ObstacleId(1),
-            ["ball 3", "ball 58", "panda_link7"],
-        )]),
+        clearances(vec![Touch::new(["ball 3", "ball 58", "panda_link7"])]),
     );
     let freed = (0..items).filter(|&i| touched[i] > alone[i]).count();
     assert!(
@@ -390,13 +389,10 @@ fn touches_past_the_first_word_match_cpu() {
     );
     // Worlds uploaded for the robot without the balls stay valid holding them, and the balls,
     // past the links their sets were built for, touch nothing.
-    let hand = World {
-        touch: vec![Touch::new(
-            ObstacleId(0),
-            ["panda_leftfinger", "panda_hand"],
-        )],
-        ..World::new(vec![block, grid])
-    };
+    let hand = World::new(vec![
+        with_touch(&block, Touch::new(["panda_leftfinger", "panda_hand"])),
+        grid,
+    ]);
     let world = std::slice::from_ref(&hand);
     let each = vec![WorldId(0); items];
     let for_held = cpu
@@ -465,11 +461,15 @@ fn a_derived_device_checks_grids_with_its_own_robots_kernels() {
         &distances,
     )
     .unwrap();
-    let world = World::new(vec![Obstacle::Sdf {
-        grid: Arc::new(grid),
-        center: hand.position + hand.rotation * Vec3::Z * 0.3,
-        rotation: Quat::IDENTITY,
-    }]);
+    let world = World::new(vec![Obstacle::new(
+        Shape::Sdf {
+            grid: Arc::new(grid),
+        },
+        Pose::new(
+            hand.position + hand.rotation * Vec3::Z * 0.3,
+            Quat::IDENTITY,
+        ),
+    )]);
     let (on_gpu, on_cpu) = (
         gpu.upload(std::slice::from_ref(&world)).unwrap(),
         cpu.upload(std::slice::from_ref(&world)).unwrap(),
@@ -1067,9 +1067,7 @@ fn block_straight_lines(
             .collect();
         for hand in 0..robot.hands() {
             let center = robot.ee_pose(&middle, Hand(hand)).position;
-            scene[p.world.0]
-                .obstacles
-                .push(Obstacle::sphere(center, 0.1));
+            scene[p.world.0].add(Obstacle::sphere(center, 0.1));
         }
     }
     let cpu = Device::cpu(robot).unwrap();

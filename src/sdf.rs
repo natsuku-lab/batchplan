@@ -38,7 +38,7 @@ use crate::held::Held;
 use crate::robot::Robot;
 use crate::types::Pose;
 use crate::winding::Crossings;
-use crate::world::{self, Distance, Obstacle};
+use crate::world::{self, Distance, Obstacle, Shape};
 
 /// Grids with more points are refused; 2^26 half floats take 128 MiB.
 const MAX_POINTS: u64 = 1 << 26;
@@ -604,7 +604,7 @@ impl RobotMask {
             .collect();
         let boxes = shape_boxes(shapes);
         let frames: Vec<Mat3> = (shapes.iter())
-            .map(|shape| world::frame(shape.pose().rotation))
+            .map(|shape| world::frame(shape.pose.rotation))
             .collect();
         // Whether `p`, a reading that reaches `reach`, is shape `k`'s: in its box grown by the
         // reach, and no farther from it.
@@ -726,23 +726,21 @@ impl RobotMask {
     /// an object every point within the padding of it.
     fn balls(&self) -> impl Iterator<Item = Vec4> + '_ {
         let held = self.held.iter().map(|object| {
-            let reach = match *object {
-                Obstacle::Cuboid { half_extents, .. } => half_extents.length(),
-                Obstacle::Sphere { radius, .. } => radius,
-                Obstacle::Cylinder {
+            let reach = match object.shape {
+                Shape::Cuboid { half_extents } => half_extents.length(),
+                Shape::Sphere { radius } => radius,
+                Shape::Cylinder {
                     radius,
                     half_height,
-                    ..
                 } => radius.hypot(half_height),
-                Obstacle::Capsule {
+                Shape::Capsule {
                     radius,
                     half_length,
-                    ..
                 } => radius + half_length,
                 // No grid is held (`Held::check_on`).
-                Obstacle::Sdf { .. } => 0.0,
+                Shape::Sdf { .. } => 0.0,
             };
-            object.pose().position.extend(reach + self.padding)
+            object.pose.position.extend(reach + self.padding)
         });
         self.spheres.iter().copied().chain(held)
     }
@@ -834,12 +832,12 @@ impl RobotMask {
                     bits.resize((nx * ny).div_ceil(32), 0);
                     // Every shape but a grid is convex, and so is it grown: what reaches into it
                     // along a row is one run of voxels, found by a few tests.
-                    let convex = match shape {
-                        Obstacle::Cuboid { .. }
-                        | Obstacle::Sphere { .. }
-                        | Obstacle::Cylinder { .. }
-                        | Obstacle::Capsule { .. } => true,
-                        Obstacle::Sdf { .. } => false,
+                    let convex = match shape.shape {
+                        Shape::Cuboid { .. }
+                        | Shape::Sphere { .. }
+                        | Shape::Cylinder { .. }
+                        | Shape::Capsule { .. } => true,
+                        Shape::Sdf { .. } => false,
                     };
                     let nearest = ((middle.x - origin.x) / voxel).round() as usize;
                     for y in rows {
@@ -1101,28 +1099,19 @@ fn clipped(polygon: &[Vec3], plane: Vec4) -> Vec<Vec3> {
 /// turned into a matrix (`frame`, [`world::frame`]) once rather than at every point.
 #[inline(always)]
 fn turned_distance(shape: &Obstacle, frame: Mat3, p: Vec3) -> f32 {
-    match *shape {
-        Obstacle::Cuboid {
-            center,
-            half_extents,
-            ..
-        } => world::box_distance(frame, center, half_extents, p).0,
-        Obstacle::Sphere { center, radius } => world::sphere_distance(center, radius, p).0,
-        Obstacle::Cylinder {
-            center,
+    let center = shape.pose.position;
+    match shape.shape {
+        Shape::Cuboid { half_extents } => world::box_distance(frame, center, half_extents, p).0,
+        Shape::Sphere { radius } => world::sphere_distance(center, radius, p).0,
+        Shape::Cylinder {
             radius,
             half_height,
-            ..
         } => world::cylinder_distance(frame, center, radius, half_height, p).0,
-        Obstacle::Capsule {
-            center,
+        Shape::Capsule {
             radius,
             half_length,
-            ..
         } => world::capsule_distance(frame, center, radius, half_length, p).0,
-        Obstacle::Sdf {
-            ref grid, center, ..
-        } => world::sdf_distance(frame, center, grid, p).0,
+        Shape::Sdf { ref grid } => world::sdf_distance(frame, center, grid, p).0,
     }
 }
 
@@ -2765,7 +2754,7 @@ pub fn on_shapes(
     }
     let boxes = shape_boxes(shapes);
     let frames: Vec<Mat3> = (shapes.iter())
-        .map(|shape| world::frame(shape.pose().rotation))
+        .map(|shape| world::frame(shape.pose.rotation))
         .collect();
     // Whether something between `lo` and `hi` that reaches `reach` may lie on shape `k`: it
     // comes within the reach of the shape's box.
@@ -3071,7 +3060,7 @@ impl OccupancyMap {
     /// intersects. The rest of the map, out to the given padding, is free.
     pub fn from_shape(shape: &Obstacle, o: &SdfOptions) -> Result<Self> {
         ensure_input!(
-            !matches!(shape, Obstacle::Sdf { .. }),
+            !matches!(shape.shape, Shape::Sdf { .. }),
             "rasterizing a solid requires an analytic primitive, got a distance grid"
         );
         shape.check().map_err(|e| input!("the shape {e}"))?;
@@ -3491,24 +3480,27 @@ mod tests {
         // inside the grid: a ball too small for one would leave such points unmarked.
         let rotation = Quat::from_rotation_y(0.7) * Quat::from_rotation_z(0.4);
         let held = vec![
-            Obstacle::Cuboid {
-                center: Vec3::new(-0.1, 0.15, 0.4),
-                half_extents: Vec3::new(0.02, 0.06, 0.03),
-                rotation,
-            },
+            Obstacle::new(
+                Shape::Cuboid {
+                    half_extents: Vec3::new(0.02, 0.06, 0.03),
+                },
+                Pose::new(Vec3::new(-0.1, 0.15, 0.4), rotation),
+            ),
             Obstacle::sphere(Vec3::new(0.2, 0.15, 0.4), 0.03),
-            Obstacle::Cylinder {
-                center: Vec3::new(-0.1, 0.35, 0.5),
-                rotation,
-                radius: 0.04,
-                half_height: 0.05,
-            },
-            Obstacle::Capsule {
-                center: Vec3::new(0.2, 0.35, 0.5),
-                rotation,
-                radius: 0.025,
-                half_length: 0.06,
-            },
+            Obstacle::new(
+                Shape::Cylinder {
+                    radius: 0.04,
+                    half_height: 0.05,
+                },
+                Pose::new(Vec3::new(-0.1, 0.35, 0.5), rotation),
+            ),
+            Obstacle::new(
+                Shape::Capsule {
+                    radius: 0.025,
+                    half_length: 0.06,
+                },
+                Pose::new(Vec3::new(0.2, 0.35, 0.5), rotation),
+            ),
         ];
         let mask = RobotMask {
             on_robot: vec![],
@@ -3609,39 +3601,47 @@ mod tests {
                         _ => turn(&mut rng),
                     };
                     let mut shape = match (case + k) % 6 {
-                        0 | 4 => Obstacle::Cuboid {
-                            center: Vec3::ZERO,
-                            half_extents: 0.5 * Vec3::new(a, b, c),
-                            rotation,
-                        },
+                        0 | 4 => Obstacle::new(
+                            Shape::Cuboid {
+                                half_extents: 0.5 * Vec3::new(a, b, c),
+                            },
+                            Pose::new(Vec3::ZERO, rotation),
+                        ),
                         // A slab a voxel or two thick, turned 45 degrees about z.
-                        5 => Obstacle::Cuboid {
-                            center: Vec3::ZERO,
-                            half_extents: Vec3::new(rng.range(0.3, 1.0) * voxel, b, c),
-                            rotation: Quat::from_rotation_z(std::f32::consts::FRAC_PI_4)
-                                * Quat::from_rotation_x(rng.range(-0.3, 0.3)),
-                        },
+                        5 => Obstacle::new(
+                            Shape::Cuboid {
+                                half_extents: Vec3::new(rng.range(0.3, 1.0) * voxel, b, c),
+                            },
+                            Pose::new(
+                                Vec3::ZERO,
+                                Quat::from_rotation_z(std::f32::consts::FRAC_PI_4)
+                                    * Quat::from_rotation_x(rng.range(-0.3, 0.3)),
+                            ),
+                        ),
                         1 => Obstacle::sphere(Vec3::ZERO, 0.5 * a),
-                        2 => Obstacle::Cylinder {
-                            center: Vec3::ZERO,
-                            rotation,
-                            radius: 0.5 * a,
-                            half_height: 0.5 * b,
-                        },
-                        _ => Obstacle::Capsule {
-                            center: Vec3::ZERO,
-                            rotation,
-                            radius: 0.5 * a,
-                            half_length: 0.5 * b,
-                        },
+                        2 => Obstacle::new(
+                            Shape::Cylinder {
+                                radius: 0.5 * a,
+                                half_height: 0.5 * b,
+                            },
+                            Pose::new(Vec3::ZERO, rotation),
+                        ),
+                        _ => Obstacle::new(
+                            Shape::Capsule {
+                                radius: 0.5 * a,
+                                half_length: 0.5 * b,
+                            },
+                            Pose::new(Vec3::ZERO, rotation),
+                        ),
                     };
                     // Every so often a distance grid instead.
                     if (case + k) % 9 == 0 {
-                        shape = Obstacle::Sdf {
-                            grid: Arc::clone(&grid_shape),
-                            center: Vec3::ZERO,
-                            rotation: turn(&mut rng),
-                        };
+                        shape = Obstacle::new(
+                            Shape::Sdf {
+                                grid: Arc::clone(&grid_shape),
+                            },
+                            Pose::new(Vec3::ZERO, turn(&mut rng)),
+                        );
                     }
                     // Its middle anywhere in the map's box grown by the shape's own; one in
                     // eight well past it.
@@ -3652,7 +3652,7 @@ mod tests {
                     if (case + k) % 8 == 3 {
                         center.y = top.y + half.y + rng.range(2.0, 10.0) * voxel;
                     }
-                    let pose = shape.pose();
+                    let pose = shape.pose;
                     let middle = 0.5 * (lo + hi);
                     shape.placed(Pose::new(center + pose.position - middle, pose.rotation))
                 })
@@ -3676,7 +3676,7 @@ mod tests {
                 .collect();
             for n in 0..grid.points() {
                 let near = |d: &[f32], s: &Obstacle| {
-                    !matches!(s, Obstacle::Sdf { .. }) && (d[n] - reach).abs() <= 1e-5
+                    !matches!(s.shape, Shape::Sdf { .. }) && (d[n] - reach).abs() <= 1e-5
                 };
                 if (distances.iter().zip(&shapes)).any(|(d, s)| near(d, s)) {
                     close += 1;
@@ -3690,12 +3690,12 @@ mod tests {
             for (shape, d) in shapes.iter().zip(&distances) {
                 let (lo, hi) = shape.corners();
                 let box_volume = (hi - lo).element_product();
-                let volume = match *shape {
-                    Obstacle::Cuboid { half_extents, .. } => 8.0 * half_extents.element_product(),
-                    Obstacle::Sphere { .. }
-                    | Obstacle::Cylinder { .. }
-                    | Obstacle::Capsule { .. }
-                    | Obstacle::Sdf { .. } => box_volume,
+                let volume = match shape.shape {
+                    Shape::Cuboid { half_extents } => 8.0 * half_extents.element_product(),
+                    Shape::Sphere { .. }
+                    | Shape::Cylinder { .. }
+                    | Shape::Capsule { .. }
+                    | Shape::Sdf { .. } => box_volume,
                 };
                 thin += usize::from(volume < 0.1 * box_volume);
                 let overlap = (hi.min(top) - lo.max(origin))
@@ -3703,7 +3703,7 @@ mod tests {
                     .element_product();
                 out += usize::from(overlap == 0.0);
                 mostly_out += usize::from(overlap > 0.0 && overlap < 0.5 * box_volume);
-                if matches!(shape, Obstacle::Sdf { .. }) {
+                if matches!(shape.shape, Shape::Sdf { .. }) {
                     grids += 1;
                     continue;
                 }
@@ -3795,11 +3795,13 @@ mod tests {
             let at = Vec3::new(rng.range(-4.0, 4.0), rng.range(-3.0, 3.0), depth);
             let long = if across { 4.0 } else { 2.0 };
             let half = Vec3::new(rng.range(0.005, long), rng.range(0.005, 0.3), rng.uniform());
-            let shape = Obstacle::Cuboid {
-                center: image.camera.position + image.camera.rotation * at,
-                half_extents: half,
-                rotation: Quat::from_rotation_z(rng.range(-3.0, 3.0)),
-            };
+            let shape = Obstacle::new(
+                Shape::Cuboid { half_extents: half },
+                Pose::new(
+                    image.camera.position + image.camera.rotation * at,
+                    Quat::from_rotation_z(rng.range(-3.0, 3.0)),
+                ),
+            );
             let Pixels {
                 rows,
                 columns,
@@ -3920,12 +3922,16 @@ mod tests {
         let (mut short, mut flagged) = (0, 0);
         for step in 1..=30 {
             let tilt = 1e-5 * step as f32;
-            let cylinder = Obstacle::Cylinder {
-                center,
-                rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2 - tilt),
-                radius,
-                half_height,
-            };
+            let cylinder = Obstacle::new(
+                Shape::Cylinder {
+                    radius,
+                    half_height,
+                },
+                Pose::new(
+                    center,
+                    Quat::from_rotation_y(std::f32::consts::FRAC_PI_2 - tilt),
+                ),
+            );
             // The rim's point farthest along x, and a reading 3.97 mm past it, alone in its
             // image.
             let axis = Vec3::new(tilt.cos(), 0.0, tilt.sin());

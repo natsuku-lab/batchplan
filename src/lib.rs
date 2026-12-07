@@ -170,7 +170,7 @@ pub use tool_path::{
 #[cfg(feature = "plan")]
 pub use trajopt::{Goal, PlanFailure, PlanOptions, PlanProblem, PlanResult, Planned, plan};
 pub use types::{Hand, JointTrajectory, ObstacleId, Pose, Screw, StartMotion, WorldId};
-pub use world::{Body, Bounds, Distance, Obstacle, Touch, World};
+pub use world::{Body, Bounds, Distance, Obstacle, Shape, Touch, World};
 
 /// Compiles the code in the README and the guides under `docs/`.
 #[cfg(all(doctest, feature = "plan"))]

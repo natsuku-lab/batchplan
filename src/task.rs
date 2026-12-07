@@ -46,7 +46,7 @@ use crate::timing::{HandSpeed, Near, Trajectory};
 use crate::tool_path::{self, Followed, ToolPath, ToolPathOptions, ToolPathStop};
 use crate::trajopt::{self, PlanFailure, PlanOptions, PlanProblem};
 use crate::types::{Hand, ObstacleId, Pose, Screw, WorldId};
-use crate::world::{Obstacle, Touch, World};
+use crate::world::{Obstacle, Shape, Touch, World};
 
 /// One way a hand may hold what it grips, as a pick, a turn or a pull tries it.
 #[derive(Clone, Debug, PartialEq)]
@@ -140,7 +140,7 @@ pub struct Pick {
     /// every other step's unless that names its own.
     pub world: WorldId,
     /// The world the start is checked and the transit planned in, where it is another: as many
-    /// obstacles as `world` has, in its order, shaped or touched ([`World::touch`]) otherwise.
+    /// obstacles as `world` has, by the same ids, shaped or touched ([`Obstacle::touch`]) otherwise.
     pub transit_world: Option<WorldId>,
     /// The world the object is lifted in, where it is another, likewise.
     pub depart_world: Option<WorldId>,
@@ -210,17 +210,16 @@ pub struct Pick {
 
 impl Pick {
     /// The world for executing the lift with the returned hold attached. Pass the original
-    /// departure world of this pick. Obstacles keep their order after the moving parts leave,
-    /// and the held link may touch the listed supports. Invalid obstacle indices give
-    /// an input error.
+    /// departure world of this pick. The moving parts leave it, every other obstacle keeping its
+    /// id, and the held link may touch the listed supports. Obstacles the world lacks give an
+    /// input error.
     pub fn lift_world(&self, departure: &World) -> Result<World> {
         self.check_parts(departure, format_args!("pick"))?;
         for &support in &self.support {
             ensure_input!(
-                support.0 < departure.obstacles.len() && support != self.object,
-                "pick support {} must be another of the world's {} obstacles",
-                support.0,
-                departure.obstacles.len()
+                departure.get(support).is_some() && support != self.object,
+                "pick support {} must be another of the world's obstacles",
+                support.0
             );
         }
         self.lift_in(departure, &self.leaving(), self.hand)
@@ -228,31 +227,29 @@ impl Pick {
 
     fn lift_in(&self, departure: &World, parts: &[ObstacleId], hand: Hand) -> Result<World> {
         let mut world = departure.clone();
-        for &part in parts.iter().rev() {
+        for &part in parts {
             world.remove(part)?;
         }
         if self.hand == hand {
-            let shifted = |s: ObstacleId| ObstacleId(s.0 - parts.partition_point(|&part| part < s));
-            world
-                .touch
-                .extend(self.support.iter().map(|&s| Touch::held(shifted(s), hand)));
+            for &support in &self.support {
+                world[support].touch.push(Touch::held(hand));
+            }
         }
         Ok(world)
     }
 
     fn check_parts(&self, world: &World, what: fmt::Arguments<'_>) -> Result<()> {
         ensure_input!(
-            self.object.0 < world.obstacles.len(),
-            "{what}: obstacle {} of {}",
-            self.object.0,
-            world.obstacles.len()
+            world.get(self.object).is_some(),
+            "{what}: obstacle {} is not in the world",
+            self.object.0
         );
         let others = self
             .body
             .as_ref()
             .map_or(&[][..], |body| &body.other_parts[..]);
         for (k, &part) in self.parts.iter().enumerate() {
-            let obstacle = world.obstacles.get(part.0);
+            let obstacle = world.get(part);
             ensure_input!(
                 part != self.object
                     && !self.parts[..k].contains(&part)
@@ -267,22 +264,20 @@ impl Pick {
                 numbers(others)
             );
             ensure_input!(
-                obstacle.is_some_and(|o| !matches!(o, Obstacle::Sdf { .. })),
-                "{what}: part {} must be one of the world's {} obstacles and no distance grid",
-                part.0,
-                world.obstacles.len()
+                obstacle.is_some_and(|o| !matches!(o.shape, Shape::Sdf { .. })),
+                "{what}: part {} must be one of the world's obstacles and no distance grid",
+                part.0
             );
         }
         if let Some(body) = &self.body {
             for (k, &part) in body.other_parts.iter().enumerate() {
                 ensure_input!(
-                    part.0 < world.obstacles.len()
+                    world.get(part).is_some()
                         && part != self.object
                         && !body.other_parts[..k].contains(&part)
                         && !self.support.contains(&part),
-                    "{what}: body part {} must be a distinct obstacle among {}, separate from the contact part {} and supports {:?}",
+                    "{what}: body part {} must be a distinct obstacle of the world, separate from the contact part {} and supports {:?}",
                     part.0,
-                    world.obstacles.len(),
                     self.object.0,
                     numbers(&self.support)
                 );
@@ -291,7 +286,7 @@ impl Pick {
         Ok(())
     }
 
-    /// The obstacles removed on lift, in increasing order. An ordinary pick borrows its one.
+    /// The obstacles removed on lift. An ordinary pick borrows its one.
     fn leaving(&self) -> Cow<'_, [ObstacleId]> {
         let others = self
             .body
@@ -302,7 +297,6 @@ impl Pick {
         }
         let mut parts = [others, &self.parts].concat();
         parts.push(self.object);
-        parts.sort_unstable();
         Cow::Owned(parts)
     }
 
@@ -345,7 +339,7 @@ pub struct Place {
     /// its obstacles.
     pub world: WorldId,
     /// The world the start is checked and the transit planned in, where it is another: as many
-    /// obstacles as `world` has, in its order, shaped or touched ([`World::touch`]) otherwise.
+    /// obstacles as `world` has, by the same ids, shaped or touched ([`Obstacle::touch`]) otherwise.
     pub transit_world: Option<WorldId>,
     /// The world the hand backs off in, where it is another, likewise.
     pub depart_world: Option<WorldId>,
@@ -1014,7 +1008,7 @@ fn check_picks(robot: &Robot, worlds: &Worlds, tasks: &[Pick], o: &TaskOptions) 
         t.check_parts(world, format_args!("task {i}"))?;
         if let Some(body) = &t.body {
             ensure_input!(
-                !matches!(body.shape, Obstacle::Sdf { .. }),
+                !matches!(body.shape.shape, Shape::Sdf { .. }),
                 "task {i}: a distance grid cannot be carried as the pick body"
             );
             body.shape
@@ -1051,11 +1045,10 @@ fn numbers(obstacles: &[ObstacleId]) -> Vec<usize> {
 /// a distance grid.
 fn check_object(world: &World, i: usize, object: usize, done: &str) -> Result<()> {
     let obstacle = world
-        .obstacles
-        .get(object)
-        .ok_or_else(|| input!("task {i}: obstacle {object} of {}", world.obstacles.len()))?;
+        .get(ObstacleId(object))
+        .ok_or_else(|| input!("task {i}: obstacle {object} is not in the world"))?;
     ensure_input!(
-        !matches!(obstacle, Obstacle::Sdf { .. }),
+        !matches!(obstacle.shape, Shape::Sdf { .. }),
         "task {i}: obstacle {object} is a distance grid, which cannot be {done}"
     );
     Ok(())
@@ -1106,7 +1099,7 @@ fn picked(
     let robot = device.robot();
     let mut candidates = vec![];
     for (t, task) in tasks.iter().enumerate() {
-        let object = worlds[task.world.0].obstacles[task.object.0].pose().rigid();
+        let object = worlds[task.world.0][task.object].pose.rigid();
         for (index, hold) in task.grasps.iter().enumerate() {
             let at = object.mul_pose(hold.pose.rigid());
             let poses = [
@@ -1151,8 +1144,9 @@ fn picked(
                     touching.extend(links(also.hand));
                 }
                 let parts = std::iter::once(t.object).chain(t.parts.iter().copied());
-                w.touch
-                    .extend(parts.map(|k| Touch::new(k, touching.clone())));
+                for part in parts {
+                    w[part].touch.push(Touch::new(touching.clone()));
+                }
                 w
             })
             .collect();
@@ -1218,20 +1212,6 @@ fn picked(
                 Leg::Away,
                 o,
             )?;
-            // Contacts name obstacles as the task's world does, which still holds the object.
-            for c in group.iter_mut() {
-                for against in met_against(&mut c.stop) {
-                    let WorldPart::Obstacle(obstacle) = against else {
-                        continue;
-                    };
-                    for &part in removed[c.task].iter() {
-                        if *obstacle < part {
-                            break;
-                        }
-                        obstacle.0 += 1;
-                    }
-                }
-            }
             Ok(())
         })?;
     }
@@ -1388,9 +1368,7 @@ impl Onto<'_> {
     fn carrying(&self, robot: &Robot, q: &[f32], shapes: &[Obstacle]) -> Held {
         let on = self.support_at(robot, q).inverse();
         let mut held = self.held.clone();
-        let placed = shapes
-            .iter()
-            .map(|s| s.placed(on.mul_pose(s.pose().rigid())));
+        let placed = shapes.iter().map(|s| s.placed(on.mul_pose(s.pose.rigid())));
         held.carries.extend(placed);
         held
     }
@@ -1538,13 +1516,16 @@ fn placed(
             .map(|t| {
                 let mut w = worlds[t.world.0].clone();
                 if t.held.hand == hand {
-                    w.touch
-                        .extend(t.support.iter().map(|&s| Touch::held(s, hand)));
+                    for &support in &t.support {
+                        w[support].touch.push(Touch::held(hand));
+                    }
                 }
                 let riding = onto
                     .into_iter()
                     .flat_map(|onto| onto.riders_at(robot, &t.start));
-                w.obstacles.extend(riding);
+                for rider in riding {
+                    w.add(rider);
+                }
                 w
             })
             .collect()
@@ -1570,8 +1551,7 @@ fn placed(
         lands.position.z -= release.drop;
         let world = &worlds[t.world.0];
         let support = t.support.iter().map(|&s| {
-            let depth =
-                |p: &Vec3| world.obstacles[s.0].distance(lands.position + lands.rotation * *p);
+            let depth = |p: &Vec3| world[s].distance(lands.position + lands.rotation * *p);
             let deepest = parts.points.iter().map(|p| depth(p).value);
             (s, deepest.fold(f32::INFINITY, f32::min))
         });
@@ -1735,10 +1715,6 @@ fn placed(
                 let t = &tasks[c.task];
                 let mut w = worlds[Steps::of_place(t).depart_world.0].clone();
                 let release = t.releases[c.index];
-                let first = w.obstacles.len();
-                let released = t.held.shapes_at(release.pose);
-                w.obstacles
-                    .extend(released.map(|shape| shape.falling(release.drop)));
                 let mut letting_go: Vec<RobotPart> =
                     (fingers(robot, t.held.hand).into_iter().map(RobotPart::from)).collect();
                 for grip in &t.held.also {
@@ -1746,18 +1722,24 @@ fn placed(
                 }
                 // Where it lies it rests on what it was set on.
                 letting_go.extend(onto.map(|onto| RobotPart::Held(onto.held.hand)));
-                let shapes = first..w.obstacles.len();
-                w.touch
-                    .extend(shapes.map(|k| Touch::new(ObstacleId(k), letting_go.clone())));
+                for shape in t.held.shapes_at(release.pose) {
+                    let fallen = shape.falling(release.drop);
+                    w.add(Obstacle {
+                        touch: vec![Touch::new(letting_go.clone())],
+                        ..fallen
+                    });
+                }
                 // What rides on it is set down with it, touched by no hand.
-                let riders = t.held.carried_at(release.pose);
-                w.obstacles
-                    .extend(riders.map(|rider| rider.falling(release.drop)));
+                for rider in t.held.carried_at(release.pose) {
+                    w.add(rider.falling(release.drop));
+                }
                 // And what rides on what it was set on, after them.
                 let riding = onto
                     .into_iter()
                     .flat_map(|onto| onto.riders_at(robot, &t.start));
-                w.obstacles.extend(riding);
+                for rider in riding {
+                    w.add(rider);
+                }
                 w
             })
             .collect();
@@ -1840,7 +1822,7 @@ fn placed(
     }
     // What the stops met past the obstacles of the tasks' worlds, named.
     let arriving = |c: &Candidate| Extras {
-        obstacles: worlds[tasks[c.task].world.0].obstacles.len(),
+        obstacles: worlds[tasks[c.task].world.0].next_id().0,
         shapes: 0,
         riders: 0,
     };
@@ -1852,7 +1834,7 @@ fn placed(
     let leaving = |c: &Candidate| {
         let t = &tasks[c.task];
         Extras {
-            obstacles: worlds[Steps::of_place(t).depart_world.0].obstacles.len(),
+            obstacles: worlds[Steps::of_place(t).depart_world.0].next_id().0,
             shapes: 1 + t.held.parts.len(),
             riders: t.held.carries.len(),
         }
@@ -2023,18 +2005,16 @@ fn check_onto(robot: &Robot, worlds: &Worlds, i: usize, t: &Place, onto: &Held) 
 /// ball, cylinder or capsule `turns` (at least 1); a distance grid `pose` alone.
 #[must_use]
 pub fn place_poses(object: &Obstacle, pose: Pose, turns: usize) -> Vec<Pose> {
-    let count = match *object {
-        Obstacle::Cuboid { half_extents, .. } => {
+    let count = match object.shape {
+        Shape::Cuboid { half_extents } => {
             if (half_extents.x - half_extents.y).abs() < 1e-6 {
                 4
             } else {
                 2
             }
         }
-        Obstacle::Sphere { .. } | Obstacle::Cylinder { .. } | Obstacle::Capsule { .. } => {
-            turns.max(1)
-        }
-        Obstacle::Sdf { .. } => 1,
+        Shape::Sphere { .. } | Shape::Cylinder { .. } | Shape::Capsule { .. } => turns.max(1),
+        Shape::Sdf { .. } => 1,
     };
     (0..count)
         .map(|k| {
@@ -2154,14 +2134,14 @@ pub fn grasps(object: &Obstacle, gripper: &Gripper, o: &ShapeGraspOptions) -> Re
         o.tilt
     );
     ensure_input!(
-        !matches!(object, Obstacle::Sdf { .. }),
+        !matches!(object.shape, Shape::Sdf { .. }),
         "a distance grid has no grasps"
     );
     object
         .check()
         .map_err(|e| input!("the object to grasp: {e}, got {object:?}"))?;
     let fits = |width: f32| width <= capacity;
-    let placed = object.pose();
+    let placed = object.pose;
     // How far the hand reaches back from its frame, against its z axis, as its spheres do: a
     // grasp tilted up by `a` (its z axis's height) lowers that end of the hand by about this
     // times `a`. A hand without spheres is taken as reaching back without end, so that every
@@ -2263,32 +2243,30 @@ pub fn grasps(object: &Obstacle, gripper: &Gripper, o: &ShapeGraspOptions) -> Re
         let angle = TAU * turn as f32 / o.turns as f32;
         Vec3::new(angle.cos(), angle.sin(), 0.0)
     };
-    let narrowest = match *object {
-        Obstacle::Cuboid { half_extents, .. } => {
+    let narrowest = match object.shape {
+        Shape::Cuboid { half_extents } => {
             sides(half_extents, &fits, &shifts, &mut grasp, &mut out);
             2.0 * half_extents.min_element()
         }
-        Obstacle::Sphere { radius, .. } => {
+        Shape::Sphere { radius } => {
             let middle = |_: Vec3, _: f32| vec![Vec3::ZERO];
             sides(Vec3::splat(radius), &fits, &middle, &mut grasp, &mut out);
             2.0 * radius
         }
-        Obstacle::Cylinder {
+        Shape::Cylinder {
             radius,
             half_height: length,
-            ..
         }
-        | Obstacle::Capsule {
+        | Shape::Capsule {
             radius,
             half_length: length,
-            ..
         } => {
-            let end = match object {
-                Obstacle::Capsule { .. } => length + radius,
-                Obstacle::Cuboid { .. }
-                | Obstacle::Sphere { .. }
-                | Obstacle::Cylinder { .. }
-                | Obstacle::Sdf { .. } => length,
+            let end = match object.shape {
+                Shape::Capsule { .. } => length + radius,
+                Shape::Cuboid { .. }
+                | Shape::Sphere { .. }
+                | Shape::Cylinder { .. }
+                | Shape::Sdf { .. } => length,
             };
             for turn in 0..o.turns {
                 let outward = around(turn);
@@ -2313,7 +2291,7 @@ pub fn grasps(object: &Obstacle, gripper: &Gripper, o: &ShapeGraspOptions) -> Re
             }
             2.0 * radius.min(end)
         }
-        Obstacle::Sdf { .. } => unreachable!("distance grids are refused above"),
+        Shape::Sdf { .. } => unreachable!("distance grids are refused above"),
     };
     if out.is_empty() {
         return Err(if fitting == 0 {
@@ -2526,7 +2504,8 @@ fn met_against(stop: &mut Option<ToolPathStop>) -> impl Iterator<Item = &mut Wor
 /// rides on it, then what rides on the hold a place sets it onto.
 #[derive(Clone, Copy)]
 pub(crate) struct Extras {
-    /// The obstacles of the task's world.
+    /// The ids the task's world has given ([`World::next_id`]), removed or not: what follows
+    /// takes the next.
     pub(crate) obstacles: usize,
     /// The object's shapes: none where the step's world has no object.
     pub(crate) shapes: usize,
@@ -3079,23 +3058,24 @@ pub(crate) fn fingers(robot: &Robot, hand: Hand) -> Vec<&str> {
 /// What `task`'s grasp `index` leaves the hand holding, with the second hand of a pick by two at
 /// its grasp of the pair.
 fn held(task: &Pick, worlds: &Worlds, index: usize, spheres: SphereOptions) -> Held {
-    let obstacles = &worlds[task.world.0].obstacles;
-    let part = &obstacles[task.object.0];
+    let world = &worlds[task.world.0];
+    let part = &world[task.object];
     // A grasp of the part as one of what is carried.
     let carried = |grasp: Pose| match &task.body {
         Some(body) => body
             .shape
-            .pose()
+            .pose
             .rigid()
             .inverse()
-            .mul_pose(part.pose().rigid().mul_pose(grasp.rigid())),
+            .mul_pose(part.pose.rigid().mul_pose(grasp.rigid())),
         None => grasp,
     };
     let shape = task.body.as_ref().map_or(part, |body| &body.shape);
-    // Each of the object's other shapes where it stands in the frame of what is held.
-    let frame = shape.pose().rigid().inverse();
-    let parts = task.parts.iter().map(|&k| &obstacles[k.0]);
-    let parts = parts.map(|p| p.placed(frame.mul_pose(p.pose().rigid())));
+    // Each of the object's other shapes where it stands in the frame of what is held, bare, as
+    // an object a hand holds is.
+    let frame = shape.pose.rigid().inverse();
+    let parts = task.parts.iter().map(|&k| &world[k]);
+    let parts = parts.map(|p| p.placed(frame.mul_pose(p.pose.rigid())).bare());
     let also = task.also.iter().map(|also| Grip {
         hand: also.hand,
         grasp: carried(also.grasps[index].pose),
@@ -3107,7 +3087,7 @@ fn held(task: &Pick, worlds: &Worlds, index: usize, spheres: SphereOptions) -> H
         also: also.collect(),
         locked: task.grasps[index].locked.clone(),
         hand: task.hand,
-        object: shape.placed(Pose::IDENTITY),
+        object: shape.placed(Pose::IDENTITY).bare(),
         grasp: carried(task.grasps[index].pose),
         spheres,
         payload: task.payload,
@@ -3221,12 +3201,11 @@ pub(crate) fn check_task<'a>(
         let o = worlds
             .get(other)
             .ok_or_else(|| input!("task {i}: {step} world {other} of {}", worlds.len()))?;
+        let ids = |w: &World| w.iter().map(|(id, _)| id).collect::<Vec<_>>();
         ensure_input!(
-            o.obstacles.len() == w.obstacles.len(),
-            "task {i}: {step} world {other} has {} obstacles and world {world} {}; a step's \
-             world holds the same obstacles, in the same order",
-            o.obstacles.len(),
-            w.obstacles.len()
+            ids(o) == ids(w),
+            "task {i}: {step} world {other} has other obstacles than world {world}; a step's \
+             world holds the same obstacles, by the same ids"
         );
     }
     ensure_input!(
@@ -3272,12 +3251,11 @@ fn check_support(
 ) -> Result<()> {
     if let Some(&s) = support
         .iter()
-        .find(|&&s| s.0 >= world.obstacles.len() || Some(s) == object)
+        .find(|&&s| world.get(s).is_none() || Some(s) == object)
     {
         return Err(input!(
-            "task {i}: support {} must be another of the world's {} obstacles",
-            s.0,
-            world.obstacles.len()
+            "task {i}: support {} must be another of the world's obstacles",
+            s.0
         ));
     }
     Ok(())
@@ -3352,7 +3330,7 @@ pub struct Turn {
     /// in, and the transit's unless `transit_world` names another.
     pub world: WorldId,
     /// The world the start is checked and the transit planned in, where it is another: as many
-    /// obstacles as `world` has, in its order, shaped or touched ([`World::touch`]) otherwise.
+    /// obstacles as `world` has, by the same ids, shaped or touched ([`Obstacle::touch`]) otherwise.
     pub transit_world: Option<WorldId>,
     /// Where the robot starts, at rest.
     pub start: Vec<f32>,
@@ -3538,12 +3516,12 @@ impl Motion {
 
     /// A pull uses the measured finger links alone. A turn keeps its grasp convention for a
     /// robot whose hand has no finger links when it grips a primitive.
-    fn contact(self, robot: &Robot, hand: Hand, object: ObstacleId, shape: &Obstacle) -> Touch {
-        let links = match (self, shape) {
-            (Self::Pull { .. }, _) | (_, Obstacle::Sdf { .. }) => robot.finger_links(hand),
+    fn contact(self, robot: &Robot, hand: Hand, shape: &Obstacle) -> Touch {
+        let links = match (self, &shape.shape) {
+            (Self::Pull { .. }, _) | (_, Shape::Sdf { .. }) => robot.finger_links(hand),
             (Self::Turn { .. }, _) => fingers(robot, hand),
         };
-        Touch::new(object, links)
+        Touch::new(links)
     }
 
     /// At this grasp's IK pose, resolve a turn about the tool's own axis.
@@ -3627,10 +3605,9 @@ fn articulate<T: Articulated>(
         let world = check_task(robot, worlds, i, &t.steps, t.start, t.hand)?;
         if t.stays {
             ensure_input!(
-                t.object.0 < world.obstacles.len(),
-                "task {i}: obstacle {} of {}",
-                t.object.0,
-                world.obstacles.len()
+                world.get(t.object).is_some(),
+                "task {i}: obstacle {} is not in the world",
+                t.object.0
             );
         } else {
             check_object(world, i, t.object.0, "turned")?;
@@ -3651,7 +3628,7 @@ fn articulate<T: Articulated>(
         }
         check_support(i, world, t.support, Some(t.object))?;
         check_tries(robot, i, task, &mut checked)?;
-        let object = world.obstacles[t.object.0].pose().rigid();
+        let object = world[t.object].pose.rigid();
         for (g, hold) in t.grasps.iter().enumerate() {
             let at = object.mul_pose(hold.pose.rigid());
             match t.motion {
@@ -3714,16 +3691,16 @@ fn articulated(
     let mut first = vec![];
     for (t, task) in tasks.iter().enumerate() {
         first.push(candidates.len());
-        let object = &worlds[task.steps.world.0].obstacles[task.object.0];
+        let object = &worlds[task.steps.world.0][task.object];
         for (index, hold) in task.grasps.iter().enumerate() {
-            let at = object.pose().rigid().mul_pose(hold.pose.rigid());
+            let at = object.pose.rigid().mul_pose(hold.pose.rigid());
             let (end, path, left) = match task.motion {
                 Motion::Turn { screw, angle } => {
                     let screw = Motion::screw(screw, at);
                     let left = if task.stays {
                         object.clone()
                     } else {
-                        object.placed(screw.carry(object.pose().rigid(), angle))
+                        object.placed(screw.carry(object.pose.rigid(), angle))
                     };
                     (
                         screw.carry(at, angle),
@@ -3772,10 +3749,8 @@ fn articulated(
         .iter()
         .map(|t| {
             let mut w = worlds[t.steps.world.0].clone();
-            w.touch.push(
-                t.motion
-                    .contact(robot, t.hand, t.object, &w.obstacles[t.object.0]),
-            );
+            let contact = t.motion.contact(robot, t.hand, &w[t.object]);
+            w[t.object].touch.push(contact);
             w
         })
         .collect();
@@ -3832,7 +3807,9 @@ fn articulated(
                     also: vec![],
                     locked: t.grasps[c.index].locked.clone(),
                     hand: t.hand,
-                    object: worlds[t.steps.world.0].obstacles[t.object.0].placed(Pose::IDENTITY),
+                    object: worlds[t.steps.world.0][t.object]
+                        .placed(Pose::IDENTITY)
+                        .bare(),
                     grasp: t.grasps[c.index].pose,
                     spheres: o.held_spheres,
                     payload: None,
@@ -3852,10 +3829,9 @@ fn articulated(
                     let mut w = worlds[t.steps.world.0].clone();
                     w.remove(t.object)?;
                     if t.hand == hand {
-                        let shifted =
-                            |s: ObstacleId| if s > t.object { ObstacleId(s.0 - 1) } else { s };
-                        let touches = t.support.iter().map(|&s| Touch::held(shifted(s), hand));
-                        w.touch.extend(touches);
+                        for &support in t.support {
+                            w[support].touch.push(Touch::held(hand));
+                        }
                     }
                     Ok(w)
                 })
@@ -3880,15 +3856,6 @@ fn articulated(
         for ((_, group), followed) in grips.iter().zip(each) {
             for (&i, followed) in group.iter().zip(followed) {
                 take(i, &mut tries[i], followed);
-                // Contacts name obstacles as the task's world does, which still holds the object.
-                let object = tasks[tries[i].task].object;
-                for against in met_against(&mut tries[i].stop) {
-                    if let WorldPart::Obstacle(obstacle) = against
-                        && *obstacle >= object
-                    {
-                        obstacle.0 += 1;
-                    }
-                }
             }
         }
     }
@@ -3914,11 +3881,10 @@ fn articulated(
                 let c = &candidates[g];
                 let t = &tasks[c.task];
                 let mut w = worlds[t.steps.world.0].clone();
-                w.obstacles[t.object.0] = placed[g].clone();
-                w.touch.push(
-                    t.motion
-                        .contact(robot, t.hand, t.object, &w.obstacles[t.object.0]),
-                );
+                // Where the turn leaves it, with the touches it had.
+                w[t.object] = placed[g].clone();
+                let contact = t.motion.contact(robot, t.hand, &placed[g]);
+                w[t.object].touch.push(contact);
                 w
             })
             .collect();

@@ -18,7 +18,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use batchplan::glam::{Quat, Vec3};
 use batchplan::rng::Rng;
-use batchplan::{Hand, Obstacle, ObstacleId, Pose, Robot, World, WorldId};
+use batchplan::{Hand, Obstacle, ObstacleId, Pose, Robot, Shape, World, WorldId};
 use batchplan_data::datagen::{self, Demonstration, PickPlace, PickPlaceOptions};
 use batchplan_demos::{Args, OPEN, RobotMeshes};
 
@@ -138,10 +138,11 @@ fn pick_place_scene(world: WorldId, rng: &mut Rng) -> (World, PickPlace) {
         Vec3::new(rng.range(0.35, 0.6), side * rng.range(0.2, 0.38), half.z)
     };
     let (pick, place) = (spot(rng, side), spot(rng, -side));
-    let upright = |center: Vec3, half_extents: Vec3, yaw: f32| Obstacle::Cuboid {
-        center,
-        half_extents,
-        rotation: Quat::from_rotation_z(yaw),
+    let upright = |center: Vec3, half_extents: Vec3, yaw: f32| {
+        Obstacle::new(
+            Shape::Cuboid { half_extents },
+            Pose::new(center, Quat::from_rotation_z(yaw)),
+        )
     };
     // Between the spots: where the straight carry crosses y = 0.
     let x = pick.x + (place.x - pick.x) * pick.y / (pick.y - place.y);
@@ -224,11 +225,10 @@ fn pick_place_scene(world: WorldId, rng: &mut Rng) -> (World, PickPlace) {
     let mut obstacles = vec![table];
     obstacles.append(&mut between);
     obstacles.append(&mut clutter);
-    obstacles.push(Obstacle::Cuboid {
-        center: pick,
-        half_extents: half,
-        rotation: Quat::from_rotation_z(rng.range(-1.2, 1.2)),
-    });
+    obstacles.push(Obstacle::new(
+        Shape::Cuboid { half_extents: half },
+        Pose::new(pick, Quat::from_rotation_z(rng.range(-1.2, 1.2))),
+    ));
     let place = Pose::new(place, Quat::from_rotation_z(rng.range(-1.2, 1.2)));
     let object = obstacles.len() - 1;
     (
@@ -245,18 +245,17 @@ fn pick_place_scene(world: WorldId, rng: &mut Rng) -> (World, PickPlace) {
 /// Whether the straight carry, 10 cm above the table from the box to where it goes, passes through
 /// an obstacle of `world` other than the box: whether the task needs planning around something.
 fn straight_carry_blocked(world: &World, task: &PickPlace) -> bool {
-    let Obstacle::Cuboid { center, .. } = world.obstacles[task.object.0] else {
+    let object = &world[task.object];
+    let Shape::Cuboid { .. } = object.shape else {
         return false;
     };
     let lift = Vec3::new(0.0, 0.0, 0.1);
-    let (from, to) = (center + lift, task.place.position + lift);
+    let (from, to) = (object.pose.position + lift, task.place.position + lift);
     (0..=50).any(|k| {
         let p = from.lerp(to, k as f32 / 50.0);
         world
-            .obstacles
             .iter()
-            .enumerate()
-            .any(|(i, o)| i != task.object.0 && i != 0 && o.distance(p).value < 0.0)
+            .any(|(id, o)| id != task.object && id.0 != 0 && o.distance(p).value < 0.0)
     })
 }
 
@@ -295,10 +294,9 @@ impl<'a> PickScenes<'a> {
                 &rerun::Transform3D::from_translation(offsets[i].to_array()),
             )?;
             let fixed: Vec<(usize, &Obstacle)> = world
-                .obstacles
                 .iter()
-                .enumerate()
-                .filter(|(k, _)| *k != task.object.0)
+                .filter(|&(id, _)| id != task.object)
+                .map(|(id, o)| (id.0, o))
                 .collect();
             rec.log_static(
                 format!("{scene}/obstacles"),
@@ -310,12 +308,8 @@ impl<'a> PickScenes<'a> {
                     }
                 }),
             )?;
-            let Obstacle::Cuboid {
-                center,
-                half_extents,
-                rotation,
-            } = world.obstacles[task.object.0]
-            else {
+            let object = &world[task.object];
+            let Shape::Cuboid { half_extents } = object.shape else {
                 bail!("the object to move is not a box");
             };
             rec.log_static(
@@ -329,10 +323,7 @@ impl<'a> PickScenes<'a> {
             if !episode.is_some_and(|d| d.carried.is_some()) {
                 rec.log_static(
                     format!("{scene}/object"),
-                    &batchplan_demos::transform(&Pose {
-                        position: center,
-                        rotation,
-                    }),
+                    &batchplan_demos::transform(&object.pose),
                 )?;
             }
             let color = if episode.is_some() {
@@ -407,9 +398,7 @@ impl<'a> PickScenes<'a> {
                     }
                     // The fingers close until they meet the box, across its narrower side.
                     let world = &self.worlds[self.tasks[i].world.0];
-                    let Obstacle::Cuboid { half_extents, .. } =
-                        world.obstacles[self.tasks[i].object.0]
-                    else {
+                    let Shape::Cuboid { half_extents } = world[self.tasks[i].object].shape else {
                         unreachable!()
                     };
                     (

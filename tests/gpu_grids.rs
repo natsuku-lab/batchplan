@@ -10,7 +10,7 @@ mod common;
 use batchplan::rng::Rng;
 use batchplan::{
     CollisionWeights, Contact, Device, Hand, IkOptions, IkProblem, IkResult, IkSeed, Obstacle,
-    ObstacleId, PlanOptions, PlanProblem, PlanResult, Pose, Robot, SdfGrid, World, WorldId,
+    ObstacleId, PlanOptions, PlanProblem, PlanResult, Pose, Robot, SdfGrid, Shape, World, WorldId,
     WorldPart,
 };
 use glam::{Quat, UVec3, Vec3};
@@ -55,22 +55,19 @@ fn worlds(n: usize, seed: u64) -> Vec<World> {
     let mut rng = Rng::new(seed);
     #[expect(
         clippy::wildcard_enum_match_arm,
-        reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+        reason = "`Shape` is non-exhaustive: a match on it outside its crate needs a wildcard"
     )]
-    let gridded = |o: Obstacle| match o {
-        Obstacle::Cuboid {
-            center,
-            half_extents,
-            rotation,
-        } => grid_of(
+    let gridded = |o: Obstacle| match o.shape {
+        Shape::Cuboid { half_extents } => grid_of(
             &Obstacle::cuboid(Vec3::ZERO, half_extents),
             half_extents,
-            Pose::new(center, rotation),
+            o.pose,
         ),
-        other => other,
+        _ => o,
     };
     let tabletop = |rng: &mut Rng| {
-        let mut obstacles = common::tabletop(rng).obstacles.into_iter();
+        let scene = common::tabletop(rng);
+        let mut obstacles = scene.iter().map(|(_, o)| o.clone());
         let table = obstacles.next().expect("a table first");
         World::new(
             std::iter::once(table)
@@ -180,9 +177,7 @@ fn block_straight_lines(
             center,
             Quat::from_rotation_z(0.7) * Quat::from_rotation_x(0.4),
         );
-        scene[p.world.0]
-            .obstacles
-            .push(grid_of(&ball, Vec3::splat(0.1), turned));
+        scene[p.world.0].add(grid_of(&ball, Vec3::splat(0.1), turned));
     }
     let cpu = Device::cpu(robot).unwrap();
     let worlds = cpu.upload(scene).unwrap();

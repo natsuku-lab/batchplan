@@ -65,7 +65,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 - **Breaking:** hands, uploaded worlds and obstacles are `Hand`, `WorldId` and `ObstacleId` (a
   newtype over the index, `.0`) wherever they are public, in place of `usize` and `u32`: write
   `Hand(0)`, `WorldId(1)`, `ObstacleId(3)` (or what `World::named` returns) in fields, `item_world`
-  slices and calls such as `robot.ee_pose(q, Hand(0))` and `Touch::held(ObstacleId(0), Hand(0))`.
+  slices and calls such as `robot.ee_pose(q, Hand(0))` and
+  `Pick::new(start, ObstacleId(1), grasps)`.
   The constructors of problems and tasks no longer take a world: they are in `WorldId(0)`, the
   default, and another is set as a field, so `PlanProblem::new(0, start, goal)` is
   `PlanProblem::new(start, goal)` and world 1 is `PlanProblem { world: WorldId(1),
@@ -74,6 +75,26 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   `Handover`. In the training-data crate, `Demonstration`, `Carried`, `PickPlace` and `Handover`
   take them too, and in miru `Memory::held` and `riders` take a `Hand`, `Step::reach` pairs a
   `Hand` with each pose and `Gripped::part` is an `ObstacleId`. Python keeps plain `int`s.
+- **Breaking:** an obstacle carries its own name, pose and touches, and a world numbers its
+  obstacles by ids that stay put. `Obstacle` is a struct, `{ shape: Shape, pose, name, touch }`, its
+  shape the new enum `Shape` (`Cuboid { half_extents }`, `Sphere { radius }`, `Cylinder`, `Capsule`,
+  `Sdf { grid }`) and `pose()` the field `pose`; `Obstacle::new(shape, pose)` and `.named("table")`
+  are new. `World`'s `obstacles`, `touch` and `names` are private: `world.add(o)` gives an
+  `ObstacleId`, `world[id]` and `get`, `iter`, `named` read them, `world.remove(id)` leaves every
+  other id as it was (no index shifts), `add_body` gives its ids, and
+  `world.add_always_touching(&robot)` replaces `always_touching` and the merge. A sphere keeps no
+  rotation. `Touch` names no obstacle (it is on one: `world[id].touch.push(..)`) and has two
+  constructors, `Touch::new(parts)` and `Touch::held(hand)`, the touch
+  `Touch::new([RobotPart::Held(hand)])`; `Touch::guarded(o, links, c)` is `Touch { clearance:
+  Some(c), ..Touch::new(links) }`, and `held_guarded` the same on `Touch::held`. A world's
+  serialized form, as the training-data crate's `worlds.json` holds it, carries each obstacle's
+  `pose`, `name` and `touch`. In Python, `World` is built in place (`add` returns the id,
+  `world[id]`, `world[id] = ...`, `remove`, `items`, `add_body`, `add_always_touching`, `copy.copy`;
+  `with_body`, `without` and `replace` go), obstacles take `name=` and `replace(pose=, name=,
+  touch=)`, `Touch(parts, clearance=None)` and `Touch.held(hand, clearance=None)` replace the four
+  constructors, and `World.sync_from_mujoco` returns the world and a dict from MuJoCo geom id to the
+  obstacle id it got, its `touch=` argument gone. In miru, `GripCandidate::touches` pairs each
+  `Touch` with its `ObstacleId`.
 
 ### Removed
 

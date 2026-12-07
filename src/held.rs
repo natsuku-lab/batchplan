@@ -24,7 +24,7 @@ use crate::error::{Result, ensure_input, input};
 use crate::robot::{self, AttachedObject, Fk, Robot};
 use crate::spheres::SphereOptions;
 use crate::types::{Hand, Pose};
-use crate::world::Obstacle;
+use crate::world::{Obstacle, Shape};
 
 /// An object a hand holds, or several hands together.
 #[derive(Clone, Debug, PartialEq)]
@@ -190,16 +190,19 @@ impl Held {
         }))
     }
 
-    /// What it carries ([`Held::carries`]), in order, with the object's frame at `pose`.
+    /// What it carries ([`Held::carries`]), in order, with the object's frame at `pose`, bare
+    /// ([`Obstacle::bare`]).
     pub(crate) fn carried_at(&self, pose: Pose) -> impl Iterator<Item = Obstacle> + '_ {
-        let place = move |rider: &Obstacle| rider.transformed(pose);
-        self.carries.iter().map(place)
+        self.carries
+            .iter()
+            .map(move |rider| rider.transformed(pose).bare())
     }
 
-    /// The object and its parts ([`Held::parts`]), in order, with its frame at `pose`.
+    /// The object and its parts ([`Held::parts`]), in order, with its frame at `pose`, bare
+    /// ([`Obstacle::bare`]).
     pub(crate) fn shapes_at(&self, pose: Pose) -> impl Iterator<Item = Obstacle> + '_ {
-        let place = move |shape: &Obstacle| shape.transformed(pose);
-        std::iter::once(&self.object).chain(&self.parts).map(place)
+        let shapes = std::iter::once(&self.object).chain(&self.parts);
+        shapes.map(move |shape| shape.transformed(pose).bare())
     }
 
     /// Every hand that holds it with its grasp, `hand` first.
@@ -416,7 +419,7 @@ impl Held {
             .check()
             .map_err(|e| input!("{what}: the held object's spheres: {e}"))?;
         ensure_input!(
-            !matches!(self.object, Obstacle::Sdf { .. }),
+            !matches!(self.object.shape, Shape::Sdf { .. }),
             "{what}: the held object is a distance grid, which cannot be held"
         );
         // In the object's frame, preserving any local offset.
@@ -425,7 +428,7 @@ impl Held {
             .map_err(|e| input!("{what}: the held object: {e}, got {:?}", self.object))?;
         for (k, part) in self.parts.iter().enumerate() {
             ensure_input!(
-                !matches!(part, Obstacle::Sdf { .. }),
+                !matches!(part.shape, Shape::Sdf { .. }),
                 "{what}: the held object's part {k} is a distance grid, which cannot be held"
             );
             part.check()
@@ -433,7 +436,7 @@ impl Held {
         }
         for (k, rider) in self.carries.iter().enumerate() {
             ensure_input!(
-                !matches!(rider, Obstacle::Sdf { .. }),
+                !matches!(rider.shape, Shape::Sdf { .. }),
                 "{what}: what the held object carries, shape {k}, is a distance grid, which cannot \
                  be held"
             );
@@ -464,11 +467,10 @@ impl Held {
         riders: &[&[[f32; 4]]],
     ) -> Result<Robot> {
         let in_hand = self.grasp.rigid().inverse();
-        let mut placed =
-            robot::placed_spheres(spheres, in_hand.mul_pose(self.object.pose().rigid()));
+        let mut placed = robot::placed_spheres(spheres, in_hand.mul_pose(self.object.pose.rigid()));
         let others = self.parts.iter().chain(&self.carries);
         for (rider, spheres) in others.zip(riders) {
-            let at = in_hand.mul_pose(rider.pose().rigid());
+            let at = in_hand.mul_pose(rider.pose.rigid());
             placed.extend(robot::placed_spheres(spheres, at));
         }
         if self.locked.is_empty() {
@@ -633,8 +635,8 @@ const KEPT: usize = 64;
 #[derive(Default)]
 pub(crate) struct Fits(Mutex<VecDeque<Fit>>);
 
-/// An object, the options it was fitted by and its spheres, once fitted.
-type Fit = (Obstacle, SphereOptions, Slot);
+/// An object's shape, the options it was fitted by and its spheres, once fitted.
+type Fit = (Shape, SphereOptions, Slot);
 
 /// Where one object's spheres are kept, held while they are fitted.
 type Slot = Arc<Mutex<Option<Arc<[[f32; 4]]>>>>;
@@ -642,7 +644,7 @@ type Slot = Arc<Mutex<Option<Arc<[[f32; 4]]>>>>;
 impl Fits {
     /// The slot kept for `object` fitted by `options`, now the most recently used: a new, empty
     /// one where there is none.
-    fn slot(&self, object: &Obstacle, options: &SphereOptions) -> Slot {
+    fn slot(&self, object: &Shape, options: &SphereOptions) -> Slot {
         // A panic elsewhere cannot leave the list half changed: each change is one call on it.
         let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let fit = match kept
@@ -664,7 +666,7 @@ impl Fits {
 
     /// The spheres kept for `object` fitted by `options`, now the most recently used.
     #[cfg(test)]
-    fn get(&self, object: &Obstacle, options: &SphereOptions) -> Option<Arc<[[f32; 4]]>> {
+    fn get(&self, object: &Shape, options: &SphereOptions) -> Option<Arc<[[f32; 4]]>> {
         let kept = self.0.lock().expect("no test panics holding the list");
         let known = kept.iter().any(|(o, f, _)| o == object && f == options);
         drop(kept);
@@ -674,7 +676,7 @@ impl Fits {
 
     /// Keeps `spheres` for `object` fitted by `options`.
     #[cfg(test)]
-    fn keep(&self, object: Obstacle, options: SphereOptions, spheres: Arc<[[f32; 4]]>) {
+    fn keep(&self, object: Shape, options: SphereOptions, spheres: Arc<[[f32; 4]]>) {
         let slot = self.slot(&object, &options);
         *slot.lock().expect("no fit panicked") = Some(spheres);
     }
@@ -682,7 +684,7 @@ impl Fits {
     /// `object`'s spheres in its own frame, fitted by `options`: as kept, or fitted and kept.
     pub(crate) fn spheres(
         &self,
-        object: &Obstacle,
+        object: &Shape,
         options: &SphereOptions,
     ) -> Result<Arc<[[f32; 4]]>> {
         let slot = self.slot(object, options);
@@ -691,8 +693,9 @@ impl Fits {
         if let Some(spheres) = &*kept {
             return Ok(spheres.clone());
         }
+        let own = Obstacle::new(object.clone(), Pose::IDENTITY);
         let fitted: Arc<[[f32; 4]]> =
-            robot::object_spheres(std::slice::from_ref(object), options)?.into();
+            robot::object_spheres(std::slice::from_ref(&own), options)?.into();
         *kept = Some(fitted.clone());
         Ok(fitted)
     }
@@ -713,15 +716,15 @@ pub(crate) struct Fitted {
 
 /// Where `object`, fitted by `options`, is among `objects`: added where it is not.
 fn fitted_as(
-    objects: &mut Vec<(Obstacle, SphereOptions)>,
-    object: Obstacle,
+    objects: &mut Vec<(Shape, SphereOptions)>,
+    object: &Shape,
     options: SphereOptions,
 ) -> usize {
-    let fitted_so = |(o, f): &(Obstacle, SphereOptions)| *o == object && *f == options;
+    let fitted_so = |(o, f): &(Shape, SphereOptions)| o == object && *f == options;
     match objects.iter().position(fitted_so) {
         Some(k) => k,
         None => {
-            objects.push((object, options));
+            objects.push((object.clone(), options));
             objects.len() - 1
         }
     }
@@ -731,22 +734,17 @@ impl Fitted {
     /// Each object among `helds`, each of its parts and each shape one carries, as the device keeps
     /// it ([`Fits`]), or fitted once, in parallel.
     pub(crate) fn new(device: &Device, robot: &Robot, helds: &[&Held]) -> Result<Self> {
-        // Each object at its own origin, as `Held::attachment` places it, with the options it fits
-        // by: one object held with two sets of options is fitted twice.
-        let mut objects: Vec<(Obstacle, SphereOptions)> = vec![];
+        // Each object's shape in its own frame, as `Held::attachment` places it, with the options
+        // it fits by: one object held with two sets of options is fitted twice.
+        let mut objects: Vec<(Shape, SphereOptions)> = vec![];
         let mut object_of = Vec::with_capacity(helds.len());
         let mut riders_of = vec![];
         for (k, held) in helds.iter().enumerate() {
             let options = held.attachment(robot)?.spheres;
-            object_of.push(fitted_as(
-                &mut objects,
-                held.object.placed(Pose::IDENTITY),
-                options,
-            ));
+            object_of.push(fitted_as(&mut objects, &held.object.shape, options));
             if !(held.parts.is_empty() && held.carries.is_empty()) {
                 let others = held.parts.iter().chain(&held.carries);
-                let own = others.map(|rider| rider.placed(Pose::IDENTITY));
-                let riders = own.map(|rider| fitted_as(&mut objects, rider, options));
+                let riders = others.map(|rider| fitted_as(&mut objects, &rider.shape, options));
                 riders_of.push((k, riders.collect()));
             }
         }
@@ -869,11 +867,10 @@ mod tests {
         }
         assert_eq!(robot.links.len(), 64);
         let slab = Obstacle::cuboid(Vec3::new(0.5, 0.0, 0.2), Vec3::splat(0.1));
-        let world = crate::World {
-            touch: vec![crate::Touch::held(ObstacleId(0), Hand(0))],
-            ..crate::World::new(vec![slab.clone(), slab])
-        };
-        let sets = world.touch_sets(&robot).expect("the touch resolves");
+        let mut world = crate::World::new(vec![slab.clone(), slab]);
+        world[ObstacleId(0)].touch.push(crate::Touch::held(Hand(0)));
+        let held = crate::world::held_touches(std::slice::from_ref(&world), &robot);
+        let sets = world.touch_sets(&robot, &held).expect("the touch resolves");
         assert!(
             sets.contains(0, 64),
             "what the hand holds may touch the first slab"
@@ -909,19 +906,21 @@ mod tests {
         assert!(Arc::ptr_eq(&first.spheres[0], &again.spheres[0]));
         // Used again just before it would go, it stays; left unused, it goes.
         let options = can.attachment(&robot).unwrap().spheres;
-        let ball = |k: usize| Obstacle::sphere(Vec3::ZERO, 0.01 + 1e-3 * k as f32);
+        let ball = |k: usize| Shape::Sphere {
+            radius: 0.01 + 1e-3 * k as f32,
+        };
         let fits = device.fits();
         for k in 0..KEPT - 1 {
             fits.keep(ball(k), options, Arc::from(vec![]));
         }
-        assert!(fits.get(&can.object, &options).is_some());
+        assert!(fits.get(&can.object.shape, &options).is_some());
         fits.keep(ball(KEPT), options, Arc::from(vec![]));
-        assert!(fits.get(&can.object, &options).is_some());
+        assert!(fits.get(&can.object.shape, &options).is_some());
         assert!(fits.get(&ball(0), &options).is_none());
         for k in 0..KEPT {
             fits.keep(ball(KEPT + 1 + k), options, Arc::from(vec![]));
         }
-        assert!(fits.get(&can.object, &options).is_none());
+        assert!(fits.get(&can.object.shape, &options).is_none());
     }
 
     /// Pick and place hold each object as attaching [`Held::attachment`] holds it, collision model
@@ -932,18 +931,8 @@ mod tests {
         let robot = panda();
         let device = Device::cpu(&robot).unwrap();
         let objects = [
-            Obstacle::Cylinder {
-                center: Vec3::ZERO,
-                rotation: Quat::IDENTITY,
-                radius: 0.03,
-                half_height: 0.06,
-            },
-            Obstacle::Capsule {
-                center: Vec3::ZERO,
-                rotation: Quat::IDENTITY,
-                radius: 0.025,
-                half_length: 0.04,
-            },
+            Obstacle::cylinder(Vec3::ZERO, 0.03, 0.06),
+            Obstacle::capsule(Vec3::ZERO, 0.025, 0.04),
         ];
         let grasps = [
             Pose::new(
@@ -1028,7 +1017,10 @@ mod tests {
     #[test]
     fn an_object_fitted_at_once_alike_is_fitted_once() {
         let fits = Fits::default();
-        let bowl = Obstacle::cylinder(glam::Vec3::ZERO, 0.056, 0.025);
+        let bowl = Shape::Cylinder {
+            radius: 0.056,
+            half_height: 0.025,
+        };
         let options = SphereOptions::default();
         let fitted: Vec<Arc<[[f32; 4]]>> = std::thread::scope(|scope| {
             let fitting: Vec<_> = (0..4)

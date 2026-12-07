@@ -13,7 +13,7 @@ use batchplan::glam::{Mat3, Quat, Vec2, Vec3};
 use batchplan::rng::Rng;
 use batchplan::{
     DepthImage, Device, Error, Fall, Hand, Held, Intrinsics, Obstacle, ObstacleId, Place, Pose,
-    Rest, RestFailure, RestOptions, RestProblem, Surface, TaskOptions, World, falls_into,
+    Rest, RestFailure, RestOptions, RestProblem, Shape, Surface, TaskOptions, World, falls_into,
     rest_failures, rests_on,
 };
 
@@ -1737,12 +1737,10 @@ fn holds(object: &Obstacle, r: &Rest, s: &Surface, o: &RestOptions) -> bool {
     // lies inside its edges.
     #[expect(
         clippy::wildcard_enum_match_arm,
-        reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+        reason = "`Shape` is non-exhaustive: a match on it outside its crate needs a wildcard"
     )]
-    let face = |local: Vec3| match *object {
-        Obstacle::Cuboid {
-            half_extents: half, ..
-        } => {
+    let face = |local: Vec3| match object.shape {
+        Shape::Cuboid { half_extents: half } => {
             let past = (local.abs() - half).to_array();
             let axis = (0..3)
                 .max_by(|&a, &b| past[a].total_cmp(&past[b]))
@@ -1750,10 +1748,9 @@ fn holds(object: &Obstacle, r: &Rest, s: &Surface, o: &RestOptions) -> bool {
             let inside = (0..3).all(|i| i == axis || local[i].abs() <= half[i] - 0.0005);
             (Vec3::AXES[axis] * local[axis].signum(), inside)
         }
-        Obstacle::Cylinder {
+        Shape::Cylinder {
             radius,
             half_height,
-            ..
         } => {
             let across = local.truncate().length();
             if local.z.abs() - half_height >= across - radius {
@@ -1838,11 +1835,12 @@ fn a_board_a_camera_measured_holds_only_short_of_the_friction() {
     };
     let read = |degrees: f32, noise: f32| {
         let rotation = Quat::from_rotation_x(-degrees.to_radians());
-        let board = Obstacle::Cuboid {
-            center: Vec3::new(0.0, 0.0, -0.01),
-            half_extents: Vec3::new(0.12, 0.12, 0.01),
-            rotation,
-        };
+        let board = Obstacle::new(
+            Shape::Cuboid {
+                half_extents: Vec3::new(0.12, 0.12, 0.01),
+            },
+            Pose::new(Vec3::new(0.0, 0.0, -0.01), rotation),
+        );
         let eye = Vec3::new(0.0, 0.25, 0.45);
         let s = measured(std::slice::from_ref(&board), &[0], eye, Vec3::ZERO, noise);
         // The normals are off the board's by degrees, half of them by more than one.
@@ -3304,11 +3302,11 @@ fn why_none_is_the_same_alone_in_a_batch_and_on_any_device_and_says_nothing_wher
 /// Half the height of an upright box.
 #[expect(
     clippy::wildcard_enum_match_arm,
-    reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+    reason = "`Shape` is non-exhaustive: a match on it outside its crate needs a wildcard"
 )]
 fn object_half_height(object: &Obstacle) -> f32 {
-    match *object {
-        Obstacle::Cuboid { half_extents, .. } => half_extents.z,
+    match object.shape {
+        Shape::Cuboid { half_extents } => half_extents.z,
         _ => panic!("a box, got {object:?}"),
     }
 }

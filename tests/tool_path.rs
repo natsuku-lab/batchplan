@@ -528,10 +528,10 @@ fn the_hand_moves_into_a_grasp_only_where_it_may_touch() {
     // The approach: 8 cm along the tool's own z, ending around a bar through the open fingers.
     let grasp = start.mul_pose(Pose::new(Vec3::new(0.0, 0.0, 0.08), Quat::IDENTITY));
     let bar = Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.01, 0.06, 0.01)).placed(grasp);
-    let touching = World {
-        touch: vec![Touch::new(ObstacleId(0), robot.hand_links(Hand(0)))],
-        ..World::new(vec![bar.clone()])
-    };
+    let touching = World::new(vec![Obstacle {
+        touch: vec![Touch::new(robot.hand_links(Hand(0)))],
+        ..bar.clone()
+    }]);
     for device in common::devices(&robot) {
         let name = device.name();
         let blocked = follow(

@@ -139,7 +139,7 @@ fn knob(device: &Device, at: Vec2, yaw: f32) -> Result<Thing> {
         Quat::from_rotation_z(yaw),
     ));
     let scene = [table(), console, dial, bar.clone()];
-    let middle = bar.pose().position;
+    let middle = bar.pose.position;
     let across = Quat::from_rotation_z(yaw) * Vec3::Y;
     let cameras =
         [1.0, -1.0].map(|side| look_at(middle + across * side * 0.3 + Vec3::Z * 0.3, middle));
@@ -157,7 +157,7 @@ fn knob(device: &Device, at: Vec2, yaw: f32) -> Result<Thing> {
     let mut found =
         batchplan::grasps_on(device, &gripper, std::slice::from_ref(&seen), &o)?.remove(0);
     o.order_for_turn(&gripper, &mut found, Some(screw));
-    let to_bar = bar.pose().inverse();
+    let to_bar = bar.pose.inverse();
     let fingers = |opening: f32| {
         let each = ["panda_finger_joint1", "panda_finger_joint2"];
         each.map(|j| (j.to_string(), opening / 2.0)).into()
@@ -323,25 +323,16 @@ fn from_nearest(
 ) -> Result<([usize; 2], [usize; 4])> {
     let start = robot.default_q();
     let mut touching = thing.world.clone();
-    touching
+    touching[thing.object]
         .touch
-        .push(Touch::new(thing.object, robot.finger_links(Hand(0))));
+        .push(Touch::new(robot.finger_links(Hand(0))));
     let mut without = thing.world.clone();
     let object = without.remove(thing.object)?;
-    let shifted = |s: ObstacleId| {
-        if s > thing.object {
-            ObstacleId(s.0 - 1)
-        } else {
-            s
-        }
-    };
-    let touches = thing
-        .support
-        .iter()
-        .map(|&s| Touch::held(shifted(s), Hand(0)));
-    without.touch.extend(touches);
+    for &support in &thing.support {
+        without[support].touch.push(Touch::held(Hand(0)));
+    }
     let worlds = device.upload(&[touching, without])?;
-    let placed = thing.world.obstacles[thing.object.0].pose();
+    let placed = thing.world[thing.object].pose;
     let along = ToolPathOptions {
         precision: o.tool_path.precision / 2.0,
         ..o.tool_path.clone()
@@ -506,7 +497,7 @@ fn fixtures(device: &Device) -> Result<()> {
     let found = batchplan::grasps_on(device, &gripper, &[surface], &options)?.remove(0);
     let grasped: Vec<Pose> = found
         .iter()
-        .map(|g| bar.pose().inverse().mul_pose(g.pose))
+        .map(|g| bar.pose.inverse().mul_pose(g.pose))
         .collect();
     let pulls = [batchplan::Pull {
         enough: Some(1),

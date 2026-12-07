@@ -21,7 +21,7 @@ use glam::{Mat3, Vec3};
 use crate::description::{Curve, LinkMass, RobotDescription};
 use crate::error::{self, ensure_input, input};
 use crate::robot::{Fk, Robot, RobotOptions, Transform};
-use crate::world::Obstacle;
+use crate::world::{Obstacle, Shape};
 
 /// How [`Robot::load`] keeps joint torques within their limits ([`RobotOptions::torque`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -68,29 +68,25 @@ impl Inertial {
             mass.is_finite() && mass >= 0.0,
             "a mass must be finite and at least 0 kg, got {mass}"
         );
-        let diagonal = match *shape {
-            Obstacle::Cuboid {
-                half_extents: h, ..
-            } => {
+        let diagonal = match shape.shape {
+            Shape::Cuboid { half_extents: h } => {
                 Vec3::new(
                     h.y * h.y + h.z * h.z,
                     h.x * h.x + h.z * h.z,
                     h.x * h.x + h.y * h.y,
                 ) * (mass / 3.0)
             }
-            Obstacle::Sphere { radius, .. } => Vec3::splat(0.4 * mass * radius * radius),
-            Obstacle::Cylinder {
+            Shape::Sphere { radius } => Vec3::splat(0.4 * mass * radius * radius),
+            Shape::Cylinder {
                 radius,
                 half_height: h,
-                ..
             } => {
                 let across = mass * (3.0 * radius * radius + 4.0 * h * h) / 12.0;
                 Vec3::new(across, across, 0.5 * mass * radius * radius)
             }
-            Obstacle::Capsule {
+            Shape::Capsule {
                 radius: r,
                 half_length: h,
-                ..
             } => {
                 // The cylinder and the two hemispheres share the mass by volume; each hemisphere's
                 // centre of mass lies 3r/8 past its flat face.
@@ -103,18 +99,17 @@ impl Inertial {
                     + ms * (0.4 * r * r + h * h + 0.75 * h * r);
                 Vec3::new(across, across, mc * 0.5 * r * r + ms * 0.4 * r * r)
             }
-            Obstacle::Sdf { .. } => {
+            Shape::Sdf { .. } => {
                 return Err(input!(
                     "a distance grid has no solid to spread a mass through"
                 ));
             }
         };
-        let pose = shape.pose();
         // Worlds take a rotation within rounding of unit length, and normalise it.
-        let turn = Mat3::from_quat(pose.rotation.normalize());
+        let turn = Mat3::from_quat(shape.shape_rotation().normalize());
         Ok(Inertial {
             mass,
-            centre_of_mass: pose.position,
+            centre_of_mass: shape.pose.position,
             inertia: turn * Mat3::from_diagonal(diagonal) * turn.transpose(),
         })
     }

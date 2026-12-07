@@ -306,8 +306,7 @@ impl Device {
 
     /// Prepares `worlds` for this device: every batched call takes the result. Errors if an
     /// obstacle has non-finite or negative sizes or a rotation that is not a unit quaternion,
-    /// or if a touch names an obstacle the world lacks or a link the
-    /// robot lacks.
+    /// or if a touch names a link the robot lacks.
     fn upload(&self, py: Python<'_>, worlds: &Bound<'_, PyAny>) -> PyResult<Worlds> {
         let worlds = Vec::<batchplan::World>::from_py(worlds)?;
         let uploaded = py.detach(|| self.device.upload(&worlds)).or_raise()?;
@@ -325,7 +324,7 @@ impl Device {
     /// `(items, dof)`, in world `item_world[row]`, a tuple of `Contact`s, each a link and an
     /// obstacle or two links checked against each other. `within=0` lists what collides, to say
     /// why a start or a goal is in collision. The checks' rules hold: links may touch what the
-    /// world's `touch` lets them, links no joint moves are not checked against the world, and
+    /// obstacles' `touch` lets them, links no joint moves are not checked against the world, and
     /// pairs the collision model ignores are left out. Both devices list the same, measured on
     /// the device's CPU threads. Raises `InputError` for a `q` not shaped `(len(item_world),
     /// dof)` or not finite, a world index past `worlds`, worlds uploaded to another device, or a

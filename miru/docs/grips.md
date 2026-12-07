@@ -21,13 +21,13 @@ close on a point picked in a depth image:
 
 ```rust,no_run
 use batchplan::glam::Vec3;
-use batchplan::{Device, Grasp, Gripper, TaskOptions, Touch};
+use batchplan::{Device, Grasp, Gripper, ObstacleId, TaskOptions, Touch};
 use miru::{GripOutcome, GripSearch, GripTarget, Observed, Step};
 
 fn draw(
     seen: &Observed, device: &Device, gripper: &Gripper, id: u32,
     q: &[f32], grasps: &[Grasp], point: Vec3, outward: Vec3, distance: f32,
-    mounted: &[Touch], should_stop: impl FnMut() -> bool,
+    mounted: &[(ObstacleId, Touch)], should_stop: impl FnMut() -> bool,
 ) -> Result<GripOutcome, batchplan::Error> {
     let step = Step { at: &[q], ..Step::default() };
     let prepared = seen.grip_worlds(device, &step, gripper, id)?;
@@ -42,7 +42,7 @@ fn draw(
 - `prepared.with_reach_bound()` rejects poses past the arm's reach before their worlds are built
   (`GripStop::OutsideReach`).
 - Each `GripPlan` keeps its grasp, opening, locked finger joints and worlds. Execute against
-  `GripPlan::world(stage)` by its obstacle indices: one support may fill several obstacles.
+  `GripPlan::world(stage)` by its obstacle ids: one support may fill several obstacles.
 - A pick of a thing another object stands on is refused before any world is built
   (`GripPlans::blocked`).
 - After a pick, `observed.picked(&plan.grip, &held)?` is the memory with the object in the hand.
@@ -64,7 +64,7 @@ screw to turn about.
 Plan against `seen.memory.world(&device, &step)?`, with `Turn::object` the obstacle `i` that stands
 for the control (`planned.of[i] == Of::Object(id)`). A grip's pose is in the look's frame, and
 `Turn::grasps` takes it in that obstacle's. With
-`to_object = planned.world.obstacles[i].pose().inverse()`, each grip is
+`to_object = planned.world[ObstacleId(i)].pose.inverse()`, each grip is
 `Hold::new(to_object.mul_pose(grip.pose), grip.opening, &gripper)`.
 
 Each grip carries what a hand closing there meets in the readings (`TurnGrip::evidence`).

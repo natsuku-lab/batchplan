@@ -14,7 +14,7 @@ use batchplan::glam::{Mat3, Quat, Vec2, Vec3};
 use batchplan::rng::Rng;
 use batchplan::{
     DepthImage, Device, Error, Grasp, Gripper, GripperCalibration, Hand, HandSphere, Intrinsics,
-    Obstacle, Pose, RestOptions, RestProblem, Robot, Screw, SdfGrid, SdfOptions, Surface,
+    Obstacle, Pose, RestOptions, RestProblem, Robot, Screw, SdfGrid, SdfOptions, Shape, Surface,
     SurfaceGraspOptions, falls_into, grasps_on,
 };
 
@@ -2239,10 +2239,7 @@ fn readings_of_the_robot_are_not_surfaces() {
     assert!(spheres.len() > 10);
     let mut scene: Vec<Obstacle> = spheres
         .iter()
-        .map(|s| Obstacle::Sphere {
-            center: Vec3::new(s[0], s[1], s[2]),
-            radius: s[3],
-        })
+        .map(|s| Obstacle::sphere(Vec3::new(s[0], s[1], s[2]), s[3]))
         .collect();
     scene.push(Obstacle::cuboid(
         hand - Vec3::Z * 0.3,
@@ -2916,7 +2913,7 @@ fn known_shapes_become_their_surface_as_finely_as_asked() {
     let mut rng = Rng::new(5);
     for spacing in [SPACING, 0.007] {
         for shape in &shapes {
-            let grid = matches!(shape, Obstacle::Sdf { .. });
+            let grid = matches!(shape.shape, Shape::Sdf { .. });
             let s = Surface::from_shapes(std::slice::from_ref(shape), spacing).unwrap();
             // On the surface, each normal out of it.
             let step = 1e-3;

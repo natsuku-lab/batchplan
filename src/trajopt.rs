@@ -1967,8 +1967,8 @@ fn validate(
                 ..rule.clone()
             };
             let guarded = worlds[item_world[i].0]
-                .touch
                 .iter()
+                .flat_map(|(_, o)| &o.touch)
                 .any(|t| t.clearance.is_some());
             let mut raw_min = f32::INFINITY;
             let min = (from[i]..from[i + 1])
@@ -2504,11 +2504,10 @@ mod tests {
             ),
             Vec3::new(0.25, 0.25, half_z),
         )]);
-        guarded.touch.push(Touch::guarded(
-            ObstacleId(0),
-            robot.hand_links(Hand(0)),
-            -0.007,
-        ));
+        guarded[ObstacleId(0)].touch.push(Touch {
+            clearance: Some(-0.007),
+            ..Touch::new(robot.hand_links(Hand(0)))
+        });
         // World 1: unguarded pad 1 mm below tip_z (+1 mm clearance, < 2 mm SPLINE_MARGIN).
         let unguarded = World::new(vec![Obstacle::cuboid(
             Vec3::new(

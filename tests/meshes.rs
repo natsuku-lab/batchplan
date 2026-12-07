@@ -10,8 +10,8 @@ use std::sync::{Arc, OnceLock};
 
 use batchplan::rng::Rng;
 use batchplan::{
-    AttachedObject, Clearance, CollisionWeights, Device, MeshModel, Obstacle, Robot, RobotOptions,
-    SdfGrid, SdfOptions, SphereOptions, World, WorldId,
+    AttachedObject, Clearance, CollisionWeights, Device, MeshModel, Obstacle, ObstacleId, Pose,
+    Robot, RobotOptions, SdfGrid, SdfOptions, Shape, SphereOptions, World, WorldId,
 };
 use glam::{Quat, Vec3};
 
@@ -83,23 +83,26 @@ fn clearances_to_every_obstacle_kind_are_exact() {
     let upright = Quat::IDENTITY;
     let worlds = [
         world(Obstacle::sphere(at, 0.05)),
-        world(Obstacle::Cuboid {
-            center: at,
-            half_extents: Vec3::splat(0.05),
-            rotation: upright,
-        }),
-        world(Obstacle::Cylinder {
-            center: at,
-            rotation: upright,
-            radius: 0.05,
-            half_height: 0.3,
-        }),
-        world(Obstacle::Capsule {
-            center: at,
-            rotation: upright,
-            radius: 0.05,
-            half_length: 0.3,
-        }),
+        world(Obstacle::new(
+            Shape::Cuboid {
+                half_extents: Vec3::splat(0.05),
+            },
+            Pose::new(at, upright),
+        )),
+        world(Obstacle::new(
+            Shape::Cylinder {
+                radius: 0.05,
+                half_height: 0.3,
+            },
+            Pose::new(at, upright),
+        )),
+        world(Obstacle::new(
+            Shape::Capsule {
+                radius: 0.05,
+                half_length: 0.3,
+            },
+            Pose::new(at, upright),
+        )),
     ];
     let straight = [0.0; 3];
     for (w, obstacle) in worlds.iter().enumerate() {
@@ -108,7 +111,7 @@ fn clearances_to_every_obstacle_kind_are_exact() {
         assert!(
             (world - 0.2).abs() < 1e-4,
             "{:?}: {world}",
-            obstacle.obstacles[0]
+            obstacle[ObstacleId(0)]
         );
     }
     // Turned a quarter turn, `a` runs along +y and passes the sphere 0.1 m away.
@@ -121,11 +124,12 @@ fn clearances_to_every_obstacle_kind_are_exact() {
     );
     // A box across `a`'s surface leaves nothing. One entirely inside `a` is 3 cm from its
     // surface: meshes are surfaces, as in FCL.
-    let across = world(Obstacle::Cuboid {
-        center: Vec3::new(0.2, 0.0, 0.5),
-        half_extents: Vec3::splat(0.08),
-        rotation: upright,
-    });
+    let across = world(Obstacle::new(
+        Shape::Cuboid {
+            half_extents: Vec3::splat(0.08),
+        },
+        Pose::new(Vec3::new(0.2, 0.0, 0.5), upright),
+    ));
     assert_eq!(
         meshes
             .clearance(&[across], &[WorldId(0)], &straight)
@@ -133,11 +137,12 @@ fn clearances_to_every_obstacle_kind_are_exact() {
             .world,
         0.0
     );
-    let inside = world(Obstacle::Cuboid {
-        center: Vec3::new(0.2, 0.0, 0.5),
-        half_extents: Vec3::splat(0.02),
-        rotation: upright,
-    });
+    let inside = world(Obstacle::new(
+        Shape::Cuboid {
+            half_extents: Vec3::splat(0.02),
+        },
+        Pose::new(Vec3::new(0.2, 0.0, 0.5), upright),
+    ));
     assert!(
         (meshes
             .clearance(&[inside], &[WorldId(0)], &straight)
@@ -183,11 +188,10 @@ fn grids_are_checked_at_points_covering_the_surface() {
     let meshes = MeshModel::try_new(&robot).unwrap();
     let (vertices, triangles) = cube(0.05);
     let grid = Arc::new(SdfGrid::from_mesh(&vertices, &triangles, &SdfOptions::default()).unwrap());
-    let worlds = [world(Obstacle::Sdf {
-        grid,
-        center: Vec3::new(0.2, 0.3, 0.5),
-        rotation: Quat::from_rotation_z(0.3),
-    })];
+    let worlds = [world(Obstacle::new(
+        Shape::Sdf { grid },
+        Pose::new(Vec3::new(0.2, 0.3, 0.5), Quat::from_rotation_z(0.3)),
+    ))];
     // The cube turned by 0.3 rad is at most 0.2 m from `a`, a little less at its corners. The grid
     // reads up to a voxel diagonal less, and the surface points 5 mm less again.
     let corner = 0.05 * (0.3f32.cos() + 0.3f32.sin()) - 0.05;
@@ -409,16 +413,16 @@ fn obstacles_turned_by_a_rotation_not_quite_unit_are_not_stretched() {
             .into_iter()
             .flat_map(|rotation| {
                 [
-                    world(Obstacle::Cuboid {
-                        center: Vec3::new(0.75, 0.2, 0.5),
-                        half_extents: Vec3::new(0.6, 0.02, 0.02),
-                        rotation,
-                    }),
-                    world(Obstacle::Sdf {
-                        grid: grid.clone(),
-                        center: Vec3::new(-0.75, 0.2, 0.5),
-                        rotation,
-                    }),
+                    world(Obstacle::new(
+                        Shape::Cuboid {
+                            half_extents: Vec3::new(0.6, 0.02, 0.02),
+                        },
+                        Pose::new(Vec3::new(0.75, 0.2, 0.5), rotation),
+                    )),
+                    world(Obstacle::new(
+                        Shape::Sdf { grid: grid.clone() },
+                        Pose::new(Vec3::new(-0.75, 0.2, 0.5), rotation),
+                    )),
                 ]
             })
             .collect();

@@ -9,8 +9,8 @@ use std::ops::Range;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionWeights, Device, Error, Hand, Obstacle, ObstacleId, Pick, Place, Pose, TaskOptions,
-    TaskStep, Touch, World, WorldId,
+    CollisionWeights, Device, Error, Hand, Obstacle, ObstacleId, Pick, Place, Pose, Shape,
+    TaskOptions, TaskStep, Touch, World, WorldId,
 };
 use batchplan_data::datagen::{
     self, Handover, Origin, PickPlace, PickPlaceOptions, RecoveryOptions,
@@ -24,17 +24,23 @@ fn scenes(count: usize) -> (Vec<World>, Vec<PickPlace>) {
     let (mut worlds, mut tasks) = (vec![], vec![]);
     for w in 0..count {
         let table = Obstacle::cuboid(Vec3::new(0.4, 0.0, -0.02), Vec3::new(0.7, 0.8, 0.02));
-        let clutter = Obstacle::Cuboid {
-            center: Vec3::new(rng.range(0.55, 0.65), rng.range(-0.05, 0.05), 0.15),
-            half_extents: Vec3::new(0.04, 0.04, 0.15),
-            rotation: Quat::from_rotation_z(rng.range(0.0, 3.0)),
-        };
+        let clutter = Obstacle::new(
+            Shape::Cuboid {
+                half_extents: Vec3::new(0.04, 0.04, 0.15),
+            },
+            Pose::new(
+                Vec3::new(rng.range(0.55, 0.65), rng.range(-0.05, 0.05), 0.15),
+                Quat::from_rotation_z(rng.range(0.0, 3.0)),
+            ),
+        );
         let half = Vec3::new(0.02, 0.03, 0.03);
-        let object = Obstacle::Cuboid {
-            center: Vec3::new(rng.range(0.35, 0.5), rng.range(0.15, 0.3), half.z),
-            half_extents: half,
-            rotation: Quat::from_rotation_z(rng.range(-1.0, 1.0)),
-        };
+        let object = Obstacle::new(
+            Shape::Cuboid { half_extents: half },
+            Pose::new(
+                Vec3::new(rng.range(0.35, 0.5), rng.range(0.15, 0.3), half.z),
+                Quat::from_rotation_z(rng.range(-1.0, 1.0)),
+            ),
+        );
         let place = Pose::new(
             Vec3::new(rng.range(0.35, 0.5), rng.range(-0.3, -0.15), half.z),
             Quat::from_rotation_z(rng.range(-1.0, 1.0)),
@@ -60,9 +66,12 @@ fn worlds_that_let_the_hand_touch_the_box_are_picked_from_alike() {
     let touching: Vec<World> = worlds
         .iter()
         .zip(&tasks)
-        .map(|(w, t)| World {
-            touch: vec![Touch::new(t.object, robot.hand_links(Hand(0)))],
-            ..w.clone()
+        .map(|(w, t)| {
+            let mut w = w.clone();
+            w[t.object]
+                .touch
+                .push(Touch::new(robot.hand_links(Hand(0))));
+            w
         })
         .collect();
     let o = PickPlaceOptions::default();
@@ -118,7 +127,7 @@ fn boxes_are_picked_up_carried_and_set_down_where_asked() {
             // The object starts where it is and ends where it was asked to go.
             let carried = demo.carried.as_ref().unwrap();
             assert_eq!(carried.obstacle, task.object);
-            assert_eq!(carried.poses[0], world.obstacles[task.object.0].pose());
+            assert_eq!(carried.poses[0], world[task.object].pose);
             let end = carried.poses[frames - 1];
             assert!(
                 (end.position - task.place.position).length() < 3e-3,
@@ -151,7 +160,7 @@ fn boxes_are_picked_up_carried_and_set_down_where_asked() {
             // The arm never touches the table or the clutter, and the box, once lifted 2 cm,
             // touches nothing either.
             let mut without = world.clone();
-            without.obstacles.remove(task.object.0);
+            without.remove(task.object).unwrap();
             let uploaded = cpu.upload(std::slice::from_ref(&without)).unwrap();
             let clear = cpu
                 .evaluate(
@@ -166,7 +175,6 @@ fn boxes_are_picked_up_carried_and_set_down_where_asked() {
                 "{}: the arm collides",
                 d.name()
             );
-            let mut lifted = without.clone();
             let start_z = carried.poses[0].position.z;
             let up: Vec<usize> = held
                 .iter()
@@ -175,25 +183,16 @@ fn boxes_are_picked_up_carried_and_set_down_where_asked() {
                 .collect();
             assert!(!up.is_empty(), "{}: the box should be lifted", d.name());
             for &f in &up {
-                lifted.obstacles = without.obstacles.clone();
-                lifted
-                    .obstacles
-                    .push(world.obstacles[task.object.0].placed(carried.poses[f]));
-                let box_now = lifted.obstacles.last().unwrap();
+                let box_now = world[task.object].placed(carried.poses[f]);
+                let (center, rotation) = (box_now.pose.position, box_now.pose.rotation);
                 let nearest = without
-                    .obstacles
                     .iter()
-                    .map(|o| {
+                    .map(|(_, o)| {
                         // The box's corners against each obstacle: a cheap check that it clears
                         // them.
                         (0..8)
                             .map(|c| {
-                                let Obstacle::Cuboid {
-                                    center,
-                                    half_extents: h,
-                                    rotation,
-                                } = *box_now
-                                else {
+                                let Shape::Cuboid { half_extents: h } = box_now.shape else {
                                     unreachable!()
                                 };
                                 let corner = Vec3::new(
@@ -213,10 +212,7 @@ fn boxes_are_picked_up_carried_and_set_down_where_asked() {
                 );
             }
             // The grasp point is inside the box, 2 cm below its top.
-            let Obstacle::Cuboid {
-                half_extents: half, ..
-            } = world.obstacles[task.object.0]
-            else {
+            let Shape::Cuboid { half_extents: half } = world[task.object].shape else {
                 unreachable!()
             };
             let tool = first.inverse().position;
@@ -229,7 +225,7 @@ fn boxes_are_picked_up_carried_and_set_down_where_asked() {
             );
             // The fingers close across the box's narrower side, its x axis.
             let closing = robot.ee_pose(q(held[0]), Hand(0)).rotation * Vec3::Y;
-            let narrow = world.obstacles[task.object.0].pose().rotation * Vec3::X;
+            let narrow = world[task.object].pose.rotation * Vec3::X;
             assert!(
                 closing.dot(narrow).abs() > 0.999,
                 "{}: closing along {closing}",
@@ -369,11 +365,10 @@ fn boxes_that_cannot_be_set_down_as_asked_are_set_down_turned() {
     let mut worlds = vec![];
     let mut tasks = vec![];
     for (w, &(lying, placed)) in yaws.iter().enumerate() {
-        let object = Obstacle::Cuboid {
-            center: Vec3::new(0.45, 0.2, half.z),
-            half_extents: half,
-            rotation: Quat::from_rotation_z(lying),
-        };
+        let object = Obstacle::new(
+            Shape::Cuboid { half_extents: half },
+            Pose::new(Vec3::new(0.45, 0.2, half.z), Quat::from_rotation_z(lying)),
+        );
         worlds.push(World::new(vec![table.clone(), object]));
         tasks.push(PickPlace {
             world: WorldId(w),
@@ -464,10 +459,11 @@ fn walled(count: usize) -> (Vec<World>, Vec<PickPlace>) {
         );
         // Where the straight carry crosses y = 0.
         let x = pick.x + (place.x - pick.x) * pick.y / (pick.y - place.y);
-        let upright = |center: Vec3, half_extents: Vec3, yaw: f32| Obstacle::Cuboid {
-            center,
-            half_extents,
-            rotation: Quat::from_rotation_z(yaw),
+        let upright = |center: Vec3, half_extents: Vec3, yaw: f32| {
+            Obstacle::new(
+                Shape::Cuboid { half_extents },
+                Pose::new(center, Quat::from_rotation_z(yaw)),
+            )
         };
         let mut obstacles = vec![table];
         match w % 4 {
@@ -558,7 +554,7 @@ fn carries_keep_moving_around_obstacles() {
         .iter()
         .map(|t| {
             let mut scene = worlds[t.world.0].clone();
-            scene.obstacles.remove(t.object.0);
+            scene.remove(t.object).unwrap();
             scene
         })
         .collect();
@@ -604,11 +600,13 @@ fn handovers(count: usize) -> (Vec<World>, Vec<Handover>) {
             rng.range(0.02, 0.03),
         );
         let yaw = |rng: &mut Rng| Quat::from_rotation_z(FRAC_PI_2 + rng.range(-0.5, 0.5));
-        let object = Obstacle::Cuboid {
-            center: Vec3::new(rng.range(0.4, 0.55), rng.range(0.25, 0.4), half.z),
-            half_extents: half,
-            rotation: yaw(&mut rng),
-        };
+        let object = Obstacle::new(
+            Shape::Cuboid { half_extents: half },
+            Pose::new(
+                Vec3::new(rng.range(0.4, 0.55), rng.range(0.25, 0.4), half.z),
+                yaw(&mut rng),
+            ),
+        );
         let meet = Pose::new(
             Vec3::new(0.5, rng.range(-0.05, 0.05), rng.range(0.25, 0.35)),
             yaw(&mut rng),
@@ -727,7 +725,7 @@ fn blocks_are_handed_from_one_hand_to_the_other() {
             );
             // Neither arm touches the scene (the block left out) or the other.
             let mut scene = worlds[demo.world.0].clone();
-            scene.obstacles.remove(task.object.0);
+            scene.remove(task.object).unwrap();
             let cpu = Device::cpu(&robot).unwrap();
             let uploaded = cpu.upload(std::slice::from_ref(&scene)).unwrap();
             let clear = cpu
@@ -747,17 +745,13 @@ fn blocks_are_handed_from_one_hand_to_the_other() {
     }
 }
 
-/// The smallest distance from a corner of the cuboid `block` to any of `obstacles`: a cheap check
-/// that it clears them.
-fn corner_clearance(block: &Obstacle, obstacles: &[Obstacle]) -> f32 {
-    let Obstacle::Cuboid {
-        center,
-        half_extents: h,
-        rotation,
-    } = *block
-    else {
+/// The smallest distance from a corner of the cuboid `block` to any obstacle of `scene`: a cheap
+/// check that it clears them.
+fn corner_clearance(block: &Obstacle, scene: &World) -> f32 {
+    let Shape::Cuboid { half_extents: h } = block.shape else {
         unreachable!()
     };
+    let (center, rotation) = (block.pose.position, block.pose.rotation);
     (0..8)
         .map(|c| {
             center
@@ -768,7 +762,7 @@ fn corner_clearance(block: &Obstacle, obstacles: &[Obstacle]) -> f32 {
                         [-h.z, h.z][c >> 2 & 1],
                     )
         })
-        .flat_map(|corner| obstacles.iter().map(move |o| o.distance(corner).value))
+        .flat_map(|corner| scene.iter().map(move |(_, o)| o.distance(corner).value))
         .fold(f32::INFINITY, f32::min)
 }
 
@@ -800,7 +794,7 @@ fn reset_states_carry_the_block_in_the_hand_holding_it() {
             let poses = &demo.carried.as_ref().unwrap().poses;
             let task = &tasks[demo.world.0];
             let mut scene = worlds[demo.world.0].clone();
-            let object = scene.obstacles.remove(task.object.0).placed(block);
+            let object = scene.remove(task.object).unwrap().placed(block);
             match (s.gripper[0] == 0.0, s.gripper[1] == 0.0) {
                 (true, true) => panic!("{}: both hands hold the block", d.name()),
                 (false, false) => {
@@ -810,7 +804,7 @@ fn reset_states_carry_the_block_in_the_hand_holding_it() {
                         "{}: the block moved",
                         d.name()
                     );
-                    scene.obstacles.push(object);
+                    scene.add(object);
                 }
                 (left, _) => {
                     let h = usize::from(!left);
@@ -833,7 +827,7 @@ fn reset_states_carry_the_block_in_the_hand_holding_it() {
                     );
                     let nominal = poses[(phase * (t.len() - 1) as f32).round() as usize];
                     moved += usize::from((block.position - nominal.position).length() > 1e-3);
-                    let clear = corner_clearance(&object, &scene.obstacles);
+                    let clear = corner_clearance(&object, &scene);
                     assert!(
                         clear > 0.0,
                         "{}: the block in hand {h} touches the scene ({clear})",

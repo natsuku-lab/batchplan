@@ -12,7 +12,7 @@ use batchplan::live::{Follower, FollowerOptions, Keeps};
 use batchplan::{
     Contact, Device, Error, Goal, Grip, GripperCalibration, Hand, HandGrasps, Handover, Held, Hold,
     IkFailure, IkProblem, JoinOptions, Obstacle, ObstacleId, Pick, Place, PlanFailure, PlanOptions,
-    PlanProblem, Pose, Release, Robot, RobotPart, Sequence, ShapeGraspOptions, TaskFailure,
+    PlanProblem, Pose, Release, Robot, RobotPart, Sequence, Shape, ShapeGraspOptions, TaskFailure,
     TaskOptions, TaskPlan, TaskStep, ToolPath, ToolPathOptions, ToolPathStop, Trajectory, World,
     WorldId, WorldPart, Worlds,
 };
@@ -916,7 +916,7 @@ const ON_BLOCK: Vec3 = Vec3::new(0.5, 0.0, 0.265);
 fn bar_on_the_block() -> World {
     let mut world = common::tray_scene();
     let lying = bar().object.placed(common::tray(ON_BLOCK, 0.0));
-    world.obstacles.push(lying);
+    world.add(lying);
     world
 }
 
@@ -933,7 +933,7 @@ fn from_above(hand: usize) -> Vec<Hold> {
         floor: Some(0.255),
         ..ShapeGraspOptions::default()
     };
-    let all = batchplan::grasps(&bar_on_the_block().obstacles[1], &gripper, &options).unwrap();
+    let all = batchplan::grasps(&bar_on_the_block()[ObstacleId(1)], &gripper, &options).unwrap();
     let side = if hand == 0 { 1.0 } else { -1.0 };
     let mine = all
         .into_iter()
@@ -1279,7 +1279,7 @@ fn two_hands_set_the_bar_down_and_back_off_in_turn() {
             let set_down = held.object.placed(release);
             assert_eq!(plan.placed.as_ref(), Some(&set_down), "{name}");
             let mut there = common::tray_scene();
-            there.obstacles.push(set_down);
+            there.add(set_down);
             let there = device.upload(&[there]).unwrap();
             let away = [PlanProblem::new(plan.end().to_vec(), robot.default_q())];
             let away = batchplan::plan(&device, &there, &away, &PlanOptions::default()).unwrap();
@@ -1392,10 +1392,10 @@ fn on_its_handle(hand: usize) -> Hold {
 
 /// Whether `obstacle` reaches into the box `shape`, at points 5 mm apart through it.
 fn reaches_into(obstacle: &Obstacle, shape: &Obstacle) -> bool {
-    let Obstacle::Cuboid { half_extents, .. } = *shape else {
+    let Shape::Cuboid { half_extents } = shape.shape else {
         panic!("a box, not {shape:?}");
     };
-    let at = shape.pose();
+    let at = shape.pose;
     let cells = (2.0 * half_extents / 0.005).ceil();
     let grid = (0..=cells.x as u32).flat_map(|i| {
         (0..=cells.y as u32).flat_map(move |j| {
@@ -1422,10 +1422,15 @@ fn two_hands_pick_carry_and_place_a_pot_by_its_handles() {
     let n = robot.dof();
     let o = TaskOptions::default();
     let scene = pot_on_the_table();
-    let (body, handles) = (&scene.obstacles[2], &scene.obstacles[3..]);
-    let around = World::new(scene.obstacles[..2].to_vec());
+    let (body, handles) = (
+        &scene[ObstacleId(2)],
+        [&scene[ObstacleId(3)], &scene[ObstacleId(4)]],
+    );
+    // The table and the post.
+    let fixed = vec![scene[ObstacleId(0)].clone(), scene[ObstacleId(1)].clone()];
+    let around = World::new(fixed.clone());
     let on_the_body: Vec<Pose> = (handles.iter())
-        .map(|handle| body.pose().inverse().mul_pose(handle.pose()))
+        .map(|handle| body.pose.inverse().mul_pose(handle.pose))
         .collect();
     let pick = Pick {
         parts: vec![ObstacleId(3), ObstacleId(4)],
@@ -1460,7 +1465,7 @@ fn two_hands_pick_carry_and_place_a_pot_by_its_handles() {
                 handle.placed(Pose::IDENTITY),
                 "{name}: a handle's shape"
             );
-            let got = part.pose().position;
+            let got = part.pose.position;
             assert!(
                 got.distance(at.position) < 1e-6,
                 "{name}: a handle at {got} on the body, not {}",
@@ -1474,10 +1479,8 @@ fn two_hands_pick_carry_and_place_a_pot_by_its_handles() {
         assert_eq!(held.also, [second], "{name}: the right hand's grip");
         // The body and its handles where the hands holding them have them at `q`.
         let pot_at = |q: &[f32]| {
-            let moved = held.object_pose(&robot, q).mul_pose(body.pose().inverse());
-            scene.obstacles[2..]
-                .iter()
-                .map(move |shape| shape.transformed(moved))
+            let moved = held.object_pose(&robot, q).mul_pose(body.pose.inverse());
+            (scene.iter().skip(2)).map(move |(_, shape)| shape.transformed(moved))
         };
 
         // Along the lift the fingers alone touch the pot, on the robot with them closed on it.
@@ -1488,16 +1491,19 @@ fn two_hands_pick_carry_and_place_a_pot_by_its_handles() {
         let lifting: Vec<World> = (lift.positions.chunks(n))
             .map(|q| {
                 let mut world = around.clone();
-                world.obstacles.extend(pot_at(q));
-                let pot = 2..world.obstacles.len();
-                world.touch = pot
-                    .map(|k| batchplan::Touch::new(ObstacleId(k), fingers.iter().copied()))
-                    .collect();
+                for shape in pot_at(q) {
+                    world.add(Obstacle {
+                        touch: vec![batchplan::Touch::new(fingers.iter().copied())],
+                        ..shape
+                    });
+                }
                 world
             })
             .collect();
         let mut grasped = lifting[0].clone();
-        grasped.touch.clear();
+        for k in 2..5 {
+            grasped[ObstacleId(k)].touch.clear();
+        }
         let grasped = gripping.upload(&[grasped]).unwrap();
         let met = gripping.contacts(&grasped, &[WorldId(0)], &lift.positions[..n], 0.0);
         let met = met.unwrap().remove(0);
@@ -1553,7 +1559,7 @@ fn two_hands_pick_carry_and_place_a_pot_by_its_handles() {
             away * 1e3
         );
         assert!(
-            !handles_meet(&carried, &around.obstacles),
+            !handles_meet(&carried, &fixed),
             "{name}: a handle meets the table or the post"
         );
         // A spline whose control points repeat each end three times, with the point midway
@@ -1562,7 +1568,7 @@ fn two_hands_pick_carry_and_place_a_pot_by_its_handles() {
         let midway: Vec<f32> = first.iter().zip(last).map(|(a, b)| 0.5 * (a + b)).collect();
         let straight = [first, first, first, &midway, last, last, last].concat();
         assert!(
-            handles_meet(&straight, &around.obstacles[1..2]),
+            handles_meet(&straight, &fixed[1..2]),
             "{name}: the straight path between the carry's ends keeps the handles clear of the post"
         );
 
@@ -1594,7 +1600,7 @@ fn two_hands_pick_carry_and_place_a_pot_by_its_handles() {
                     handle.placed(Pose::IDENTITY),
                     "{name}: a handle's shape"
                 );
-                let (got, wanted) = (set.pose(), release.mul_pose(*at));
+                let (got, wanted) = (set.pose, release.mul_pose(*at));
                 assert!(
                     got.position.distance(wanted.position) < 1e-5
                         && got.rotation.dot(wanted.rotation).abs() > 1.0 - 1e-6,
@@ -1603,9 +1609,9 @@ fn two_hands_pick_carry_and_place_a_pot_by_its_handles() {
             }
             // Both hands back off, the fingers open, clear of the pot where it stands.
             let mut there = around.clone();
-            there
-                .obstacles
-                .extend(plan.placed.iter().chain(&plan.carried).cloned());
+            for set in plan.placed.iter().chain(&plan.carried) {
+                there.add(set.clone());
+            }
             let there = device.upload(&[there]).unwrap();
             let away = plan.depart.sample(1000.0).unwrap();
             let samples = away.positions.len() / n;
@@ -1820,8 +1826,8 @@ fn a_hand_sets_its_object_on_what_the_other_holds() {
             assert_eq!(plan.placed.as_ref(), Some(&set_down), "{name}");
             // The cube lies in the world against the bar the left hand still holds.
             let mut there = common::tray_scene();
-            there.obstacles.push(set_down);
-            there.touch = vec![batchplan::Touch::held(ObstacleId(1), Hand(0))];
+            let cube = there.add(set_down);
+            there[cube].touch.push(batchplan::Touch::held(Hand(0)));
             let there = holder.upload(&[there]).unwrap();
             let home: Vec<f32> = (0..n)
                 .map(|j| match left.contains(&j) {
@@ -1891,7 +1897,7 @@ fn a_device_holds_one_hands_object_and_a_problem_the_others() {
     let holding_the_bar = robot.attach(&bar.attachment(&robot).unwrap()).unwrap();
     let mut posted = common::tray_scene();
     let post = Obstacle::cuboid(BAR_AT + Vec3::new(0.0, -0.13, -0.075), Vec3::splat(0.02));
-    posted.obstacles.push(post);
+    posted.add(post);
     for device in common::devices(&robot) {
         let name = device.name();
         let worlds = device.upload(&[posted.clone()]).unwrap();
@@ -2198,7 +2204,9 @@ fn what_an_object_is_set_on_is_another_hands() {
         "task 0: an object 2 hands hold cannot be set on what another holds (`onto`)",
     );
     let mut touched = common::tray_scene();
-    touched.touch = vec![batchplan::Touch::held(ObstacleId(0), Hand(1))];
+    touched[ObstacleId(0)]
+        .touch
+        .push(batchplan::Touch::held(Hand(1)));
     let touched = device.upload(&[touched]).unwrap();
     let named = onto(bar_in_the_left(), cube_in_the_right(), start);
     input(
@@ -2350,7 +2358,7 @@ fn what_an_object_is_set_on_stays_where_it_is() {
         let name = device.name();
         let mut scene = common::tray_scene();
         let post = Obstacle::cuboid(Vec3::new(0.35, -0.22, 0.46), Vec3::new(0.05, 0.01, 0.16));
-        scene.obstacles.push(post);
+        scene.add(post);
         let worlds = device.upload(&[scene]).unwrap();
         let beyond = common::tray(Vec3::new(0.35, -0.36, 0.5), 0.0);
         let start = each_holding(&device, &worlds, beyond);
@@ -2407,7 +2415,7 @@ fn left_holding(device: &Device, worlds: &Worlds, held: &Held, pose: Pose) -> Ve
 /// at 1 kHz: on the shapes, at points 1 cm apart through the box, not on any spheres.
 fn rider_meets(robot: &Robot, held: &Held, post: &Obstacle, t: &Trajectory) -> bool {
     let rider = &held.carries[0];
-    let Obstacle::Cuboid { half_extents, .. } = *rider else {
+    let Shape::Cuboid { half_extents } = rider.shape else {
         panic!("a box rides, not {rider:?}");
     };
     let steps = (2.0 * half_extents.max_element() / 0.01).ceil() as usize;
@@ -2421,7 +2429,7 @@ fn rider_meets(robot: &Robot, held: &Held, post: &Obstacle, t: &Trajectory) -> b
     let mut states = timed.positions.chunks(timed.dof);
     states.any(|q| {
         let object = robot.ee_pose(q, held.hand).mul_pose(held.grasp.inverse());
-        let at = object.mul_pose(rider.pose());
+        let at = object.mul_pose(rider.pose);
         let inside = |p: &Vec3| post.distance(at.position + at.rotation * *p).value < 0.0;
         points.iter().any(inside)
     })
@@ -2458,7 +2466,7 @@ fn what_is_set_on_a_held_thing_rides_on_it() {
         // The cube in the bar's frame, where the plan sets it down.
         let bar_at = robot.ee_pose(&start, Hand(0)).mul_pose(bar.grasp.inverse());
         let placed = plan.placed.as_ref().expect("a place sets its object down");
-        let wanted = bar_at.inverse().mul_pose(placed.pose());
+        let wanted = bar_at.inverse().mul_pose(placed.pose);
         let on_its_end = Vec3::new(0.0, -0.10, 0.035);
         assert!(
             wanted.position.distance(on_its_end) < 2e-3,
@@ -2475,7 +2483,7 @@ fn what_is_set_on_a_held_thing_rides_on_it() {
             panic!("{name}: the bar carries {:?}", carrying.carries);
         };
         assert_eq!(rider.placed(Pose::IDENTITY), cube.object, "{name}");
-        let got = rider.pose();
+        let got = rider.pose;
         assert!(
             got.position.distance(wanted.position) < 1e-5
                 && got.rotation.dot(wanted.rotation).abs() > 1.0 - 1e-6,
@@ -2485,7 +2493,7 @@ fn what_is_set_on_a_held_thing_rides_on_it() {
         // A plate 15 mm over the bar, across the cube's way as the bar goes 10 cm forward.
         let mut scene = common::tray_scene();
         let plate = Obstacle::cuboid(Vec3::new(0.40, -0.10, 0.49), Vec3::new(0.005, 0.03, 0.01));
-        scene.obstacles.push(plate.clone());
+        scene.add(plate.clone());
         let worlds = device.upload(&[scene]).unwrap();
         let from = plan.end().to_vec();
         let forward = common::tray(BAR_AT + Vec3::X * 0.1, 0.0).mul_pose(bar.grasp);
@@ -2575,18 +2583,18 @@ fn what_rides_on_a_thing_set_down_is_set_down_with_it() {
             };
             let wanted = ON_BLOCK + Vec3::new(0.0, -0.10, 0.035);
             assert!(
-                stands.pose().position.distance(wanted) < 1e-5,
+                stands.pose.position.distance(wanted) < 1e-5,
                 "{name}: the cube stands at {}, not {wanted}",
-                stands.pose().position
+                stands.pose.position
             );
             assert_eq!(stands.placed(Pose::IDENTITY), cube, "{name}");
             // The move away, the fingers touching the bar and nothing touching the cube.
             let mut there = common::tray_scene();
-            there.obstacles.extend([bar, stands.clone()]);
-            there.touch = vec![batchplan::Touch::new(
-                ObstacleId(1),
-                fingers.iter().copied(),
-            )];
+            there.add(Obstacle {
+                touch: vec![batchplan::Touch::new(fingers.iter().copied())],
+                ..bar
+            });
+            there.add(stands.clone());
             let there = device.upload(&[there]).unwrap();
             let timed = plan.depart.sample(1000.0).unwrap();
             let samples = timed.positions.len() / timed.dof;
@@ -2674,7 +2682,7 @@ fn what_rides_on_a_support_is_not_passed_through() {
         let above = common::tray(Vec3::new(0.35, -0.3, 0.6), 0.0);
         let start = each_holding(&device, &worlds, above);
         let bar_at = bar_where(&robot, &start);
-        let block_at = bar_at.mul_pose(block.pose()).position;
+        let block_at = bar_at.mul_pose(block.pose).position;
         let covering = rod(0.08).object.placed(through).distance(block_at).value;
         assert!(
             covering < 0.0,
@@ -2710,7 +2718,7 @@ fn what_rides_on_a_support_is_not_passed_through() {
             };
             assert_eq!(first, &block, "{name}: the block first, as it was");
             let wanted = bar_at.inverse().mul_pose(beside);
-            let turn = second.pose().rotation;
+            let turn = second.pose.rotation;
             assert!(
                 turn.dot(wanted.rotation).abs() > 1.0 - 1e-6
                     && turn.angle_between(Quat::IDENTITY) > 0.5,
@@ -2754,7 +2762,7 @@ fn a_rider_turned_in_its_carriers_frame_rides_turned() {
         let probes: Vec<World> = (balls.iter())
             .map(|&at| {
                 let mut world = common::tray_scene();
-                world.obstacles.push(Obstacle::sphere(
+                world.add(Obstacle::sphere(
                     bar_at.mul_pose(Pose::new(at, Quat::IDENTITY)).position,
                     0.008,
                 ));
@@ -2802,7 +2810,7 @@ fn a_rider_turned_in_its_carriers_frame_rides_turned() {
             let [stands] = &plan.carried[..] else {
                 panic!("{name}: carried {:?}", plan.carried);
             };
-            let at = stands.pose();
+            let at = stands.pose;
             assert!(
                 at.position.distance(wanted.position) < 1e-5
                     && at.rotation.dot(wanted.rotation).abs() > 1.0 - 1e-6,

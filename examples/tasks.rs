@@ -121,7 +121,7 @@ fn main() -> Result<()> {
             .enumerate()
             .map(|(w, world)| {
                 let grasps = batchplan::grasps(
-                    &world.obstacles[1].placed(Pose::IDENTITY),
+                    &world[ObstacleId(1)].placed(Pose::IDENTITY),
                     &hand,
                     &ShapeGraspOptions::default(),
                 )?;

@@ -194,8 +194,8 @@ def test_one_batch_of_tool_paths_chooses_a_staged_motions_orientation():
     through the rest, all followed in one batch; for arms already at the work, each path starts at
     the measured configuration instead and runs every stage. Either way, with nothing asked of
     the clearance the first is covered; guarded 1 cm off a post it passes 5 mm from
-    (`Touch.guarded`), the second is chosen. Its path starts at its IK solution, which a plan from
-    the measured configuration reaches, and ends at the last stage.
+    (`Touch(links, clearance=0.01)`), the second is chosen. Its path starts at its IK solution,
+    which a plan from the measured configuration reaches, and ends at the last stage.
     """
     robot = two_pandas()
     ready = [0.0, -0.785, 0.0, -2.356, 0.0, 1.571, 0.785]
@@ -223,8 +223,8 @@ def test_one_batch_of_tool_paths_chooses_a_staged_motions_orientation():
     post = bp.Obstacle.cuboid((0.5, 0.417, 0.15), (0.01, 0.01, 0.15))
     links = [*robot.hand_links(0), *robot.hand_links(1)]
     device = bp.Device.cpu(robot)
-    for touch, first in (([], 0), ([bp.Touch.guarded(0, links, 0.01)], 1)):
-        worlds = device.upload([bp.World([post], touch=touch)])
+    for touch, first in (([], 0), ([bp.Touch(links, clearance=0.01)], 1)):
+        worlds = device.upload([bp.World([post.replace(touch=touch)])])
         at_the_work, _ = first_covered([path(q, turn, 0) for turn in candidates])
         firsts = [
             bp.IkProblem(0, targets=[stages(h, turn)[0] for h in (0, 1)], seed=q)

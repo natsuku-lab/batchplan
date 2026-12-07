@@ -251,8 +251,8 @@ use std::collections::HashMap;
 
 use batchplan::glam::{Quat, Vec3};
 use batchplan::{
-    CollisionModel, Device, Error, GripperCalibration, Hand, Obstacle, ObstacleId, Pick, Place,
-    Pose, Robot, RobotOptions, ShapeGraspOptions, TaskOptions, World,
+    CollisionModel, Device, Error, GripperCalibration, Hand, Obstacle, Pick, Place, Pose, Robot,
+    RobotOptions, ShapeGraspOptions, TaskOptions, World,
 };
 
 fn main() -> Result<(), Error> {
@@ -269,18 +269,20 @@ fn main() -> Result<(), Error> {
     };
     let robot = Robot::load("assets/franka/franka_panda.urdf", &options)?;
     let device = Device::cpu(&robot)?;
+    let mut world = World::default();
     let table = Obstacle::cuboid(Vec3::new(0.4, 0.0, -0.02), Vec3::new(0.7, 0.8, 0.02));
+    let table = world.add(table.named("table"));
     let block = Obstacle::cuboid(Vec3::new(0.45, 0.2, 0.03), Vec3::new(0.02, 0.03, 0.03));
-    let mut world = World::new(vec![table, block]);
+    let block = world.add(block.named("block"));
     let o = TaskOptions::default();
-    // By any grasp that fits the fingers, lifting the block off the table (obstacle 0). The pads
-    // stand 8 cm apart as loaded, and touch closed.
+    // By any grasp that fits the fingers, lifting the block off the table. The pads stand 8 cm
+    // apart as loaded, and touch closed.
     let hand = robot.gripper(Hand(0), &GripperCalibration::new(0.08, 0.0, HashMap::new()))?;
-    let block = world.obstacles[1].placed(Pose::IDENTITY);
-    let grasps = batchplan::grasps(&block, &hand, &ShapeGraspOptions::default())?;
+    let shape = world[block].placed(Pose::IDENTITY);
+    let grasps = batchplan::grasps(&shape, &hand, &ShapeGraspOptions::default())?;
     let pick = Pick {
-        support: vec![ObstacleId(0)],
-        ..Pick::new(robot.default_q(), ObstacleId(1), grasps)
+        support: vec![table],
+        ..Pick::new(robot.default_q(), block, grasps)
     };
     let worlds = device.upload(std::slice::from_ref(&world))?;
     let picked = match batchplan::pick(&device, &worlds, &[pick], &o)?.remove(0) {
@@ -291,14 +293,15 @@ fn main() -> Result<(), Error> {
         }
     };
     // Run the transit and the approach, close the gripper, run the departure. Then set the block
-    // down 40 cm to the right, at any of its turns there, on the table it has left.
-    let block = world.remove(ObstacleId(1))?;
+    // down 40 cm to the right, at any of its turns there, on the table it has left (which keeps
+    // its id).
+    world.remove(block)?;
     let worlds = device.upload(&[world])?;
     let to = Pose::new(Vec3::new(0.45, -0.2, 0.03), Quat::from_rotation_z(0.5));
     let held = picked.held.clone().expect("a pick holds what it picked up");
     let place = Place {
-        support: vec![ObstacleId(0)],
-        ..Place::new(picked.end(), held, batchplan::place_poses(&block, to, 8))
+        support: vec![table],
+        ..Place::new(picked.end(), held, batchplan::place_poses(&shape, to, 8))
     };
     match &batchplan::place(&device, &worlds, &[place], &o)?[0] {
         Ok(plans) => println!("{:.1} s up, {:.1} s down", picked.duration(), plans[0].duration()),
@@ -317,11 +320,11 @@ fn main() -> Result<(), Error> {
 
   Every candidate that passes every step comes back, least cost first and the quickest among equals (`TaskPlan::candidate` says which, `TaskPlan::cost` what it costs; [costs and how many will do](#costs-and-how-many-will-do)). The straight moves keep the hand under `TaskOptions::tool_speed` (10 cm/s), all along or, with `tool_speed_near`, only within that distance of the grasp or release, the rest of each move as fast as the joints allow; and they must make `min_fraction` of their length (all of it): less lets an obstacle shorten a move in or away rather than rule the candidate out, while a move stopped short by anything else (out of reach, a jump) still rules it out.
 - **What may touch.** At the grasp and moving in, the fingers (`Robot::finger_links`, or the whole hand where it has no links with collision spheres below its palm) may touch the object; the palm may not, so a grasp set too deep fails. The held object may touch what it rests on as it leaves (`Pick::support`) and what it is set on as it arrives (`Place::support`, or `Place::onto` for [what another hand holds](#onto-what-another-hand-holds)). Backing off, the fingers may touch the object where it now stands. Everything else collides.
-- **What the hand holds.** A pick's plan holds a `Held` (`TaskPlan::held`): the object in its own frame and the grasp. `place` takes it and attaches the object itself, to the device without it, and so do `plan`, `solve_ik` and `follow` for a problem's `holding` ([holding objects](robots.md#holding-objects)); `device.holding(&[held])` gives a device that holds it ([an object in each hand](robots.md#holding-objects)). A place's plan gives the object where it is expected to stand (`TaskPlan::placed`), to add to the world, with what rode on it (`TaskPlan::carried`), and `TaskPlan::end` is where the next task starts. `World::remove` takes the object out of its world for the place, renumbering the touches.
+- **What the hand holds.** A pick's plan holds a `Held` (`TaskPlan::held`): the object in its own frame and the grasp. `place` takes it and attaches the object itself, to the device without it, and so do `plan`, `solve_ik` and `follow` for a problem's `holding` ([holding objects](robots.md#holding-objects)); `device.holding(&[held])` gives a device that holds it ([an object in each hand](robots.md#holding-objects)). A place's plan gives the object where it is expected to stand (`TaskPlan::placed`), to add to the world, with what rode on it (`TaskPlan::carried`), and `TaskPlan::end` is where the next task starts. `World::remove` takes the object out of its world for the place, every other obstacle keeping its id.
 - **Proposals.** `grasps(&obstacle, &gripper, &ShapeGraspOptions)` proposes grasps for a box, ball, cylinder or capsule, in its frame: the hand facing each side, closing across what the gripper grasps (`Gripper::capacity`), `depth` (2 cm) in from the surface. They suit a parallel gripper whose IK frame lies between its fingertips, its z axis pointing out of the hand and its y axis along the closing direction, as the Panda's `ee_link`. Where no grasp fits, `grasps` says why: the object is wider than the gripper grasps every way, or a floor rules out every grasp. `place_poses(&obstacle, pose, turns)` gives an object's symmetric turns at one spot: 2 for a box (4 with a square footprint), `turns` for a round object.
 - **Near a support.** A small object on a table puts the fingertips in the table at the full depth. Give `ShapeGraspOptions::floor` the height they keep above, such as the table's top and a few millimeters, and pass the obstacle as it stands in the world; the fingers reach the gripper's `tip` past the frame (`Gripper::tip`, `robot.tip(hand)` when the gripper was built), or what `tip: Some(..)` says: grasps from above then hold the object as deep as keeps the fingertips over the floor, the frame above it where the object is flatter than the fingertips' reach and the floor's clearance, and grasps that come from below are left out. The floor holds the open fingers too, the gripper's loaded gap apart (`Gripper::opening`): tilted about a bar lying over a support, as a drawer's handle, one finger swings down, so the grasp holds the bar as far out as keeps it over the floor, and a grasp from the side that closes upright on an object standing on the table, its lower finger below the table's top, is left out. Leave room in the floor for the fingers' thickness. Every grasp from above keeps at least `overlap` of the fingers in the object (1 cm, as MoveIt Grasps' minimum depth for the Panda), so one whose top is less than that over the floor has no grasp from above, and with a `tip` under 1 cm grasps the floor alone would allow can be left out too.
 - **Turned.** `ShapeGraspOptions::tilt` turns each grasp about its closing line, once each way, its frame and closing line kept: an upright mug's side grasps come pitched down and pitched up. Give it where the hand reaches a low object only pitched, as arms whose shoulders stand high over the table, or where the hand that takes an object in a handover must set it down upright again; for several angles, call `grasps` once per angle. Over a floor a turned grasp keeps its depth, left out where the fingers or the hand would go under the floor rather than drawn back. Drake's manipulation course samples antipodal grasps the same way, rolling the hand about the closing axis either side of straight down, and `grasps_on` turns its pairs about their line ([what comes back](grasps.md#what-comes-back)).
-- **Why it failed.** When no candidate gets through, the task's `TaskFailure` holds each candidate's step and reason (`CandidateStop`: a pose out of reach, a collision or a jump, or no path), and says it in a sentence: "none of 24 candidates got through: 20 at the grasp or release (1 out of reach, 19 colliding), 4 moving away (4 colliding)". If IK still misses without the collision push, `Unreachable { hands, .. }` lists the targeted hands in hand order, each entry naming its hand (a handover's giver and taker among them), how near it came and whether it converged. A candidate stopped by a collision carries what collides (`ToolPathStop::Collision { contacts, .. }` as its `why`): at the start, at the IK solution with the most clearance, holding the object where a place lets go, or at the straight move's next step. Obstacles are numbered as in the task's world, the picked object included; the object a place sets down or a handover passes, where it stands, is `WorldPart::Object` (its parts by `part`), and what rides on it `WorldPart::Rider`.
+- **Why it failed.** When no candidate gets through, the task's `TaskFailure` holds each candidate's step and reason (`CandidateStop`: a pose out of reach, a collision or a jump, or no path), and says it in a sentence: "none of 24 candidates got through: 20 at the grasp or release (1 out of reach, 19 colliding), 4 moving away (4 colliding)". If IK still misses without the collision push, `Unreachable { hands, .. }` lists the targeted hands in hand order, each entry naming its hand (a handover's giver and taker among them), how near it came and whether it converged. A candidate stopped by a collision carries what collides (`ToolPathStop::Collision { contacts, .. }` as its `why`): at the start, at the IK solution with the most clearance, holding the object where a place lets go, or at the straight move's next step. Obstacles are named by their ids in the task's world, the picked object included; the object a place sets down or a handover passes, where it stands, is `WorldPart::Object` (its parts by `part`), and what rides on it `WorldPart::Rider`.
 - **Speed.** Grasp IK is most of a pick's time, so it grows with the grasps a pick tries (`enough` stops it sooner), and a GPU gains from batching many tasks ([Benchmarks](benchmarks.md#picking-and-placing)).
 
 Three pages go further:
@@ -442,7 +445,7 @@ A place sets its object on or into what another hand holds with `Place::onto`, t
 - **What stays still:** every joint that moves a hand that holds the support stays where the start has it through the whole place, whatever `idle` says of it. On a robot whose arms hang from one torso, the torso does not move, and the place is made with the joints the placing hand has to itself.
 - **Releases** are poses in the world's frame, as in any place: `support_pose = robot.ee_pose(&start, onto.hand).mul_pose(onto.grasp.inverse())` is where the support is.
 - **Releases from what cameras saw** are rests or falls (`rests_on`, `falls_into`) on the support's surface where the other hand has it at the start: what was seen of it, moved there with `Surface::moved`. The optional crate `batchplan-miru` gives that surface from a look, of the support seen standing and carried by the hold, or seen in the hand ([its grips page](../miru/docs/grips.md#onto-what-a-hand-holds)).
-- **Following the plan.** The transit and the move in run with the robot holding both, the object allowed to touch the support only on the move in (a device that holds the support, the object's hold naming the support, `RobotPart::Held(onto.hand)`, in its `touch_links` for that move alone). The move away runs as it was planned: the robot holds the support as it was before the place, without the new object, and the world has the object where it lies (`TaskPlan::placed`, or `TaskPlan::falling` where the release has a drop), which the releasing fingers and the support may touch, `Touch::held(obstacle, onto.hand)` for the support. Take up the new hold (below) only once the hand has backed off: a robot that already holds the support carrying the object meets the object's own sweep in the world.
+- **Following the plan.** The transit and the move in run with the robot holding both, the object allowed to touch the support only on the move in (a device that holds the support, the object's hold naming the support, `RobotPart::Held(onto.hand)`, in its `touch_links` for that move alone). The move away runs as it was planned: the robot holds the support as it was before the place, without the new object, and the world has the object where it lies (`TaskPlan::placed`, or `TaskPlan::falling` where the release has a drop), which the releasing fingers and the support may touch, `Touch::held(onto.hand)` on the support. Take up the new hold (below) only once the hand has backed off: a robot that already holds the support carrying the object meets the object's own sweep in the world.
 - **Afterwards** the object rides on what the other hand holds. `TaskPlan::held` is that hand's hold as it is now: `onto` with the object, and its parts (`Held::parts`), appended to its `carries` ([what rides on it](robots.md#holding-objects)), placed in the support's frame where the plan sets it down (where the hand lets go, less the release's drop). Hold that from then on, and leave the object out of the world (where the hold you keep has changed since the place was planned, as its `locked` fingers read once the hand closed, keep yours and take the plan's `carries`: `Held { carries: plan_held.carries.clone(), ..yours }`): every plan, IK, straight move, join and follower that holds it carries the object along and checks it, and a place of it sets the object down with it (below). `TaskPlan::placed` is still the object where it lies in the world's frame.
 - **Onto a hold that carries already.** Set another object on it the same way, with the returned hold as `onto`; the plan's hold carries both. The object may touch the support and its parts (`Held::parts`) but not what rides on it: where the hand lets go, on the move in and on the move away, each rider stands where the start has it, an obstacle nothing may touch, each named `WorldPart::OntoRider` in a stop's contacts. An object set through one is refused there.
 - **Setting down what carries.** A place of a hold that carries (`Held::carries`) sets everything on it down with it: the move away's world has each where it then stands, which no hand may touch, and `TaskPlan::carried` says where, in the world's frame and in `carries`' order, to add to the world with `TaskPlan::placed`. A candidate stopped against one of them names it `WorldPart::Rider` ([why it failed](#picking-up-and-setting-down)).

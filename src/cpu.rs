@@ -42,9 +42,9 @@ use crate::spline;
 #[cfg(feature = "plan")]
 use crate::trajopt::{LINE_SEARCH, MAX_HISTORY, PlanOptions};
 #[cfg(feature = "plan")]
-use crate::types::{Hand, JointPaths, Pose};
-use crate::types::{ObstacleId, WorldId};
-use crate::world::{self, FAR, LinkSets, Obstacle, World};
+use crate::types::{Hand, JointPaths};
+use crate::types::{ObstacleId, Pose, WorldId};
+use crate::world::{self, FAR, LinkSets, Shape, World};
 
 /// Up to eight clearances out, their configurations and their worlds.
 #[cfg(feature = "plan")]
@@ -295,6 +295,7 @@ pub(crate) type CpuWorlds = Vec<CpuWorld>;
 
 /// `worlds` for checks of `robot`, whose links their touches name.
 pub(crate) fn prepare(robot: &Robot, worlds: &[World]) -> Result<CpuWorlds> {
+    let held = world::held_touches(worlds, robot);
     worlds
         .iter()
         .enumerate()
@@ -302,13 +303,14 @@ pub(crate) fn prepare(robot: &Robot, worlds: &[World]) -> Result<CpuWorlds> {
             let (mut primitives, mut grids) = (vec![], vec![]);
             let (mut primitive_obstacles, mut grid_obstacles) = (vec![], vec![]);
             let mut runs: Vec<Run> = vec![];
-            for (k, o) in s.obstacles.iter().enumerate() {
-                let prepared = match *o {
-                    Obstacle::Cuboid {
-                        center,
-                        half_extents,
-                        rotation,
-                    } => {
+            for (id, o) in s.iter() {
+                let k = id.0;
+                let Pose {
+                    position: center,
+                    rotation,
+                } = o.pose;
+                let prepared = match o.shape {
+                    Shape::Cuboid { half_extents } => {
                         let rot = world::frame(rotation);
                         let upright =
                             rot.z_axis == Vec3::Z && rot.x_axis.z == 0.0 && rot.y_axis.z == 0.0;
@@ -319,12 +321,8 @@ pub(crate) fn prepare(robot: &Robot, worlds: &[World]) -> Result<CpuWorlds> {
                             upright,
                         })
                     }
-                    Obstacle::Sphere { center, radius } => {
-                        Some(Prepared::Sphere { center, radius })
-                    }
-                    Obstacle::Cylinder {
-                        center,
-                        rotation,
+                    Shape::Sphere { radius } => Some(Prepared::Sphere { center, radius }),
+                    Shape::Cylinder {
                         radius,
                         half_height,
                     } => Some(Prepared::Cylinder {
@@ -333,9 +331,7 @@ pub(crate) fn prepare(robot: &Robot, worlds: &[World]) -> Result<CpuWorlds> {
                         radius,
                         half_height,
                     }),
-                    Obstacle::Capsule {
-                        center,
-                        rotation,
+                    Shape::Capsule {
                         radius,
                         half_length,
                     } => Some(Prepared::Capsule {
@@ -344,11 +340,7 @@ pub(crate) fn prepare(robot: &Robot, worlds: &[World]) -> Result<CpuWorlds> {
                         radius,
                         half_length,
                     }),
-                    Obstacle::Sdf {
-                        ref grid,
-                        center,
-                        rotation,
-                    } => {
+                    Shape::Sdf { ref grid } => {
                         let rot = world::frame(rotation);
                         grids.push(PlacedGrid {
                             rot,
@@ -370,8 +362,13 @@ pub(crate) fn prepare(robot: &Robot, worlds: &[World]) -> Result<CpuWorlds> {
                 } else {
                     primitives.len()
                 };
+                // A run holds consecutive ids: one removed from the world ends it.
                 match runs.last_mut() {
-                    Some(run) if run.grids == is_grid => run.end = at,
+                    Some(run)
+                        if run.grids == is_grid && run.obstacle + run.end - run.first == k =>
+                    {
+                        run.end = at;
+                    }
                     _ => runs.push(Run {
                         grids: is_grid,
                         first: at - 1,
@@ -382,7 +379,7 @@ pub(crate) fn prepare(robot: &Robot, worlds: &[World]) -> Result<CpuWorlds> {
             }
             let bounds = primitives.iter().map(Prepared::bounding_sphere).collect();
             let touch = s
-                .touch_sets(robot)
+                .touch_sets(robot, &held)
                 .map_err(|e| Error::Input(format!("world {i}: {e}")))?;
             Ok(CpuWorld {
                 primitives,
@@ -3972,11 +3969,10 @@ mod tests {
             ..options
         };
         let robot = Robot::load(format!("{dir}/franka_panda.urdf"), &options).unwrap();
-        let world = World::new(vec![Obstacle::Cuboid {
-            center: Vec3::new(0.45, 0.0, 0.45),
-            half_extents: Vec3::new(0.05, 0.05, 0.3),
-            rotation: Quat::IDENTITY,
-        }]);
+        let world = World::new(vec![Obstacle::cuboid(
+            Vec3::new(0.45, 0.0, 0.45),
+            Vec3::new(0.05, 0.05, 0.3),
+        )]);
         let prepared = prepare(&robot, &[world]).expect("the box is well formed");
         let n = robot.dof();
         // A repair's ten rounds.

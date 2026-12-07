@@ -22,7 +22,7 @@ use batchplan::glam::{Quat, Vec3};
 use batchplan::rng::Rng;
 use batchplan::{
     CollisionModel, CollisionWeights, Device, Hand, IkOptions, IkProblem, Obstacle, PlanOptions,
-    PlanProblem, Robot, RobotOptions, SdfGrid, SphereOptions, World, WorldId,
+    PlanProblem, Pose, Robot, RobotOptions, SdfGrid, Shape, SphereOptions, World, WorldId,
 };
 
 /// The median and the best of `calls` runs of `call`, in milliseconds.
@@ -266,11 +266,10 @@ fn main() -> Result<()> {
     let with_the_ball_at = |center: Vec3| -> Vec<World> {
         let worlds = tabletops.iter().map(|tabletop| {
             let mut world = tabletop.clone();
-            world.obstacles.push(Obstacle::Sdf {
-                grid: grid.clone(),
-                center,
-                rotation: Quat::IDENTITY,
-            });
+            world.add(Obstacle::new(
+                Shape::Sdf { grid: grid.clone() },
+                Pose::new(center, Quat::IDENTITY),
+            ));
             world
         });
         worlds.collect()

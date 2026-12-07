@@ -6,8 +6,8 @@ mod common;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionWeights, Contact, Device, Hand, Obstacle, PlanOptions, PlanProblem, Robot,
-    RobotOptions, RobotPart, Trajectory, World, WorldId,
+    CollisionWeights, Contact, Device, Hand, Obstacle, PlanOptions, PlanProblem, Pose, Robot,
+    RobotOptions, RobotPart, Shape, Trajectory, World, WorldId,
 };
 use glam::{Quat, Vec3};
 
@@ -137,11 +137,7 @@ fn a_long_slide_ends_at_its_goal() {
 fn a_search_without_a_limit_relaxes_its_clearance_as_one_with() {
     let robot = common::panda().unwrap();
     let device = Device::cpu(&robot).unwrap();
-    let wall = Obstacle::Cuboid {
-        center: Vec3::new(0.45, 0.0, 0.45),
-        half_extents: Vec3::new(0.05, 0.3, 0.3),
-        rotation: Quat::IDENTITY,
-    };
+    let wall = Obstacle::cuboid(Vec3::new(0.45, 0.0, 0.45), Vec3::new(0.05, 0.3, 0.3));
     let worlds = device.upload(&[World::new(vec![wall])]).unwrap();
     let start = vec![-1.2, 0.3, 0.0, -1.8, 0.0, 2.0, 0.8];
     let mut goal = start.clone();
@@ -191,11 +187,10 @@ fn continuous_joints_turn_the_short_way_unless_it_is_blocked() {
     let short = std::f32::consts::TAU - 5.2;
     // A fin along -x, beyond the turntable but within the arm's reach: across the short way only
     // (the arm points along -x at pi).
-    let wall = World::new(vec![Obstacle::Cuboid {
-        center: Vec3::new(-0.55, 0.0, 0.15),
-        half_extents: Vec3::new(0.1, 0.01, 0.25),
-        rotation: Quat::IDENTITY,
-    }]);
+    let wall = World::new(vec![Obstacle::cuboid(
+        Vec3::new(-0.55, 0.0, 0.15),
+        Vec3::new(0.1, 0.01, 0.25),
+    )]);
     for d in common::devices(&robot) {
         let worlds = d.upload(&[World::default(), wall.clone()]).unwrap();
         let open = batchplan::plan(
@@ -260,11 +255,10 @@ fn ur5e_reaches_a_goal_a_turn_away_the_other_way_round() {
     start[0] = 0.0;
     let mut goal = start.clone();
     goal[0] = 4.0;
-    let wall = World::new(vec![Obstacle::Cuboid {
-        center: Vec3::new(0.0, 0.6, 0.3),
-        half_extents: Vec3::new(0.05, 0.3, 0.6),
-        rotation: Quat::IDENTITY,
-    }]);
+    let wall = World::new(vec![Obstacle::cuboid(
+        Vec3::new(0.0, 0.6, 0.3),
+        Vec3::new(0.05, 0.3, 0.6),
+    )]);
     for d in common::devices(&robot) {
         let worlds = d.upload(std::slice::from_ref(&wall)).unwrap();
         let problem = PlanProblem::new(start.clone(), goal.clone());
@@ -404,18 +398,20 @@ fn a_path_no_spline_follows_is_searched_again() {
             0.0,
             shelf[6],
         ]);
-        obstacles.push(Obstacle::Cuboid {
-            center,
-            half_extents: Vec3::from(dims) * 0.5,
-            rotation,
-        });
+        obstacles.push(Obstacle::new(
+            Shape::Cuboid {
+                half_extents: Vec3::from(dims) * 0.5,
+            },
+            Pose::new(center, rotation),
+        ));
     }
     let (center, rotation) = pose([-0.05, 0.0, -0.4, 1.0, 0.0, 0.0, 0.0]);
-    obstacles.push(Obstacle::Cuboid {
-        center,
-        half_extents: Vec3::new(0.15, 0.125, 0.4),
-        rotation,
-    });
+    obstacles.push(Obstacle::new(
+        Shape::Cuboid {
+            half_extents: Vec3::new(0.15, 0.125, 0.4),
+        },
+        Pose::new(center, rotation),
+    ));
     for at in [
         [0.71416974, 0.9076316, 0.68],
         [0.4019689, 0.8250349, 0.68],
@@ -428,12 +424,13 @@ fn a_path_no_spline_follows_is_searched_again() {
         [0.08531671, 0.7443689, 0.38],
     ] {
         let (center, rotation) = pose([at[0], at[1], at[2], shelf[3], 0.0, 0.0, shelf[6]]);
-        obstacles.push(Obstacle::Cylinder {
-            center,
-            rotation,
-            radius: 0.01,
-            half_height: 0.07,
-        });
+        obstacles.push(Obstacle::new(
+            Shape::Cylinder {
+                radius: 0.01,
+                half_height: 0.07,
+            },
+            Pose::new(center, rotation),
+        ));
     }
     let problem = PlanProblem::new(
         vec![0.0, -0.785, 0.0, -2.356, 0.0, 1.571, 0.785],

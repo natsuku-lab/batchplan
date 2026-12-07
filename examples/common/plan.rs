@@ -23,7 +23,7 @@ pub fn grasp_target(world: &World, rng: &mut Rng) -> Pose {
             rng.range(-0.45, 0.45),
             rng.range(0.05, 0.4),
         );
-        if world.obstacles.iter().all(|o| o.distance(p).value > 0.06) {
+        if world.iter().all(|(_, o)| o.distance(p).value > 0.06) {
             let rotation = Quat::from_rotation_z(rng.range(-PI, PI)) * Quat::from_rotation_x(PI);
             return Pose {
                 position: p,
@@ -60,20 +60,20 @@ pub fn tabletop_for(robot: &Robot, cpu: &Device, rng: &mut Rng) -> World {
         Vec3::new(2.0 * reach, 2.0 * reach, reach * 0.05),
     );
     let mut world = World::new(vec![table]);
-    while world.obstacles.len() < 4 {
+    while world.iter().count() < 4 {
         let (angle, radius) = (rng.range(-3.1, 3.1), rng.range(0.4, 0.8) * reach);
         let half = Vec3::new(0.06, 0.06, 0.3) * reach;
-        let candidate = Obstacle::Cuboid {
-            center: Vec3::new(
-                radius * angle.cos(),
-                radius * angle.sin(),
-                floor - 0.01 + half.z,
-            ),
-            half_extents: half,
-            rotation: Quat::from_rotation_z(rng.range(0.0, 3.1)),
-        };
+        let center = Vec3::new(
+            radius * angle.cos(),
+            radius * angle.sin(),
+            floor - 0.01 + half.z,
+        );
+        let candidate = Obstacle::new(
+            Shape::Cuboid { half_extents: half },
+            Pose::new(center, Quat::from_rotation_z(rng.range(0.0, 3.1))),
+        );
         let mut trial = world.clone();
-        trial.obstacles.push(candidate);
+        trial.add(candidate);
         let uploaded = cpu
             .upload(std::slice::from_ref(&trial))
             .expect("boxes upload");
@@ -181,9 +181,7 @@ pub fn blocked_reaches(robot: &Robot) -> (Vec<World>, Vec<PlanProblem>) {
             .map(|(a, b)| 0.5 * (a + b))
             .collect();
         let center = robot.ee_pose(&middle, Hand(0)).position;
-        scene[p.world.0]
-            .obstacles
-            .push(Obstacle::sphere(center, 0.1));
+        scene[p.world.0].add(Obstacle::sphere(center, 0.1));
     }
     let cpu = Device::cpu(robot).expect("the CPU device starts");
     let worlds = cpu.upload(&scene).expect("boxes and balls upload");

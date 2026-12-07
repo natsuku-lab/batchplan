@@ -222,22 +222,22 @@ fn cover(shape: &Shape) -> Obstacle {
             half_extents,
             rotation,
             ..
-        } => Obstacle::Cuboid {
-            center,
-            half_extents,
-            rotation,
-        },
+        } => Obstacle::new(
+            batchplan::Shape::Cuboid { half_extents },
+            Pose::new(center, rotation),
+        ),
         Shape::Cylinder {
             center,
             rotation,
             radius,
             half_height,
-        } => Obstacle::Cylinder {
-            center,
-            rotation,
-            radius,
-            half_height,
-        },
+        } => Obstacle::new(
+            batchplan::Shape::Cylinder {
+                radius,
+                half_height,
+            },
+            Pose::new(center, rotation),
+        ),
         _ => panic!("a shape these tests do not know: {shape:?}"),
     }
 }
@@ -259,10 +259,11 @@ fn laid_out(memory: &Memory, planned: &Planned) -> Vec<String> {
         );
     }
     let laid: Vec<(Of, Obstacle)> = (planned.of.iter().copied())
-        .zip(planned.world.obstacles.iter().cloned())
+        .zip(planned.world.iter().map(|(_, o)| o.clone()))
         .collect();
     let shapes = laid.len() - usize::from(planned.of.last() == Some(&Of::Unexplained));
-    match laid[..shapes] == expected[..] && planned.world.touch.is_empty() {
+    let untouched = planned.world.iter().all(|(_, o)| o.touch.is_empty());
+    match laid[..shapes] == expected[..] && untouched {
         true => vec![],
         false => vec![format!("laid out as {:?}", planned.of)],
     }
@@ -709,7 +710,7 @@ fn a_world_is_the_known_shapes_then_each_object() {
                 wrong.push(format!("{name}: the arm touches {:?}", contacts[0]));
             }
             let same = first.get_or_insert_with(|| planned.clone());
-            if planned.world.obstacles != same.world.obstacles || planned.of != same.of {
+            if !planned.world.iter().eq(same.world.iter()) || planned.of != same.of {
                 wrong.push(format!("{name}: another world than on the first device"));
             }
         }
@@ -749,7 +750,7 @@ fn a_thing_that_is_not_solid_is_its_room_unless_a_step_goes_into_it() {
                 .iter()
                 .position(|of| matches!(of, Of::Object(o) | Of::Region(o) if *o == id));
             let at = at.expect("every object is in the world");
-            (planned.of[at], planned.world.obstacles[at].clone())
+            (planned.of[at], planned.world[ObstacleId(at)].clone())
         };
         let mut wrong = vec![];
         if object.solid {
@@ -892,7 +893,7 @@ fn what_no_room_explains_is_the_unexplained_grid_and_nothing_else() {
             .world(&device, &Step::default())
             .expect("a world");
         let grid = (planned.of.last() == Some(&Of::Unexplained))
-            .then(|| planned.world.obstacles.last())
+            .then(|| planned.world.iter().last().map(|(_, o)| o))
             .flatten();
         let solid_at = |p: Vec3| grid.is_some_and(|grid| grid.distance(p).value < 0.0);
         let mut wrong = vec![];
@@ -964,15 +965,14 @@ fn grasped(memory: &Memory, id: u32) -> Held {
     let object = object.expect("the memory holds the object");
     #[expect(
         clippy::wildcard_enum_match_arm,
-        reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+        reason = "`Shape` is non-exhaustive: a match on it outside its crate needs a wildcard"
     )]
-    let at_origin = match cover(&object.shape) {
-        Obstacle::Cylinder {
+    let at_origin = match cover(&object.shape).shape {
+        batchplan::Shape::Cylinder {
             radius,
             half_height,
-            ..
         } => Obstacle::cylinder(Vec3::ZERO, radius, half_height),
-        Obstacle::Cuboid { half_extents, .. } => Obstacle::cuboid(Vec3::ZERO, half_extents),
+        batchplan::Shape::Cuboid { half_extents } => Obstacle::cuboid(Vec3::ZERO, half_extents),
         shape => panic!("a shape these tests do not hold: {shape:?}"),
     };
     Held {
@@ -1072,7 +1072,7 @@ fn a_picked_thing_in_the_hand_is_no_object() {
         let object = &scene.objects[index];
         let id = object.id;
         let mut held = grasped(&seen.memory, id);
-        held.grasp = cover(&object.shape).pose().inverse().mul_pose(hand_at_pick);
+        held.grasp = cover(&object.shape).pose.inverse().mul_pose(hand_at_pick);
         let picked = (seen.memory)
             .after(&[Act::Picked {
                 id,
@@ -1140,7 +1140,7 @@ fn a_picked_thing_that_is_not_solid_leaves_the_map() {
         let held_at_wall = |memory: &Memory| {
             let planned = memory.world(&device, &Step::default()).expect("a world");
             let grid = (planned.of.last() == Some(&Of::Unexplained))
-                .then(|| planned.world.obstacles.last())
+                .then(|| planned.world.iter().last().map(|(_, o)| o))
                 .flatten();
             grid.is_some_and(|grid| grid.distance(wall).value < 0.0)
         };
@@ -1190,7 +1190,7 @@ fn a_thing_let_go_is_seen_there_or_unseen_or_gone() {
             .find(|o| o.id == id)
             .expect("the box")
             .shape;
-        let frame = cover(&shape).pose();
+        let frame = cover(&shape).pose;
         let held = grasped(&seen.memory, id);
         let picked = (seen.memory)
             .after(&[Act::Picked {
@@ -1347,7 +1347,7 @@ fn a_pushed_thing_keeps_its_id() {
         let planned = pushed.world(&device, &step).expect("a world");
         let at = planned.of.iter().position(|of| *of == Of::Region(bowl));
         let middle = BOWL + bowl_by + Vec3::new(0.0, 0.0, 0.03);
-        if !at.is_some_and(|at| planned.world.obstacles[at].distance(middle).value < 0.0) {
+        if !at.is_some_and(|at| planned.world[ObstacleId(at)].distance(middle).value < 0.0) {
             wrong.push("pushed, the bowl's part of the map is free where it stands".to_string());
         }
         let pushed = (seen.memory)
@@ -1405,10 +1405,10 @@ fn memories_after_different_holds_share_the_map() {
     };
     #[expect(
         clippy::wildcard_enum_match_arm,
-        reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+        reason = "`Shape` is non-exhaustive: a match on it outside its crate needs a wildcard"
     )]
-    let grid = |obstacle: &Obstacle| match obstacle {
-        Obstacle::Sdf { grid, .. } => grid.clone(),
+    let grid = |obstacle: &Obstacle| match &obstacle.shape {
+        batchplan::Shape::Sdf { grid } => grid.clone(),
         other => panic!("a part of the map that is no grid: {other:?}"),
     };
     let grids: Vec<[std::sync::Arc<batchplan::SdfGrid>; 2]> = [held, turned]
@@ -1427,13 +1427,18 @@ fn memories_after_different_holds_share_the_map() {
             };
             let planned = memory.world(&device, &step).expect("a world");
             let at = planned.of.iter().position(|of| *of == Of::Region(ids[1]));
-            let region = &planned.world.obstacles[at.expect("the bowl is a region")];
+            let region = &planned.world[ObstacleId(at.expect("the bowl is a region"))];
             assert_eq!(
                 planned.of.last(),
                 Some(&Of::Unexplained),
                 "the map holds the crumb"
             );
-            let unexplained = planned.world.obstacles.last().expect("the crumb's grid");
+            let unexplained = planned
+                .world
+                .iter()
+                .last()
+                .map(|(_, o)| o)
+                .expect("the crumb's grid");
             [grid(region), grid(unexplained)]
         })
         .collect();
@@ -1487,7 +1492,7 @@ fn a_plate_let_go_on_a_box_is_seen_there() {
             .find(|o| o.id == id)
             .expect("the plate")
             .shape;
-        let frame = cover(&shape).pose();
+        let frame = cover(&shape).pose;
         let at = Pose::new(frame.position + (on_box - on_table), frame.rotation);
         let held = grasped(&seen.memory, id);
         let let_go = (seen.memory).after(&[
@@ -1657,7 +1662,7 @@ fn a_thing_let_go_that_is_not_solid_is_never_seen_where_it_lies() {
             .find(|o| o.id == bowl)
             .expect("the bowl");
         assert!(!object.solid, "{camera}: the bowl is not solid");
-        let frame = cover(&object.shape).pose();
+        let frame = cover(&object.shape).pose;
         let held = grasped(&seen.memory, bowl);
         let at = Pose::new(frame.position + (to - from), frame.rotation);
         let let_go = (seen.memory)
@@ -1683,7 +1688,7 @@ fn a_thing_let_go_that_is_not_solid_is_never_seen_where_it_lies() {
             .of
             .iter()
             .position(|of| matches!(of, Of::Object(o) | Of::Region(o) if *o == bowl));
-        let reads = at.map(|at| planned.world.obstacles[at].distance(wall).value);
+        let reads = at.map(|at| planned.world[ObstacleId(at)].distance(wall).value);
         let wrong = match reads {
             Some(distance) if distance < 0.0 => vec![],
             _ => vec![format!("let go, its wall reads {reads:?}")],
@@ -1699,20 +1704,13 @@ fn a_thing_let_go_that_is_not_solid_is_never_seen_where_it_lies() {
 /// The height of the top of `room`, a box or an upright cylinder.
 #[expect(
     clippy::wildcard_enum_match_arm,
-    reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+    reason = "`Shape` is non-exhaustive: a match on it outside its crate needs a wildcard"
 )]
 fn top_of(room: &Obstacle) -> f32 {
-    match *room {
-        Obstacle::Cylinder {
-            center,
-            half_height,
-            ..
-        } => center.z + half_height,
-        Obstacle::Cuboid {
-            center,
-            half_extents,
-            ..
-        } => center.z + half_extents.z,
+    let center = room.pose.position;
+    match room.shape {
+        batchplan::Shape::Cylinder { half_height, .. } => center.z + half_height,
+        batchplan::Shape::Cuboid { half_extents } => center.z + half_extents.z,
         _ => panic!("a room these tests do not know: {room:?}"),
     }
 }
@@ -1874,10 +1872,11 @@ fn a_hold_keeps_its_fingers_where_it_closed_them() {
             .find(|o| o.id == bowl)
             .expect("the bowl");
         let room = cover(&object.shape);
-        let Obstacle::Cylinder { center, radius, .. } = room else {
+        let batchplan::Shape::Cylinder { radius, .. } = room.shape else {
             found.push((*camera, Err(format!("the bowl's room is {room:?}"))));
             continue;
         };
+        let center = room.pose.position;
         let at = center.with_z(top_of(&room) - 0.015) - toward * (radius + 0.04);
         let pose = Pose::new(at, down);
         let held = Held {
@@ -2105,9 +2104,7 @@ fn a_pick_takes_what_stands_on_the_thing_and_a_push_moves_it() {
             .expect("a push");
         let moved = pushed.objects().iter().find(|o| o.id == id(near_can));
         let was = objects[near_can].shape;
-        if !moved
-            .is_some_and(|o| cover(&o.shape).pose().position == cover(&was).pose().position + by)
-        {
+        if !moved.is_some_and(|o| cover(&o.shape).pose.position == cover(&was).pose.position + by) {
             wrong.push("pushed, the near box leaves its can where it stood".to_string());
         }
         let mut things = vec![table()];
@@ -2166,7 +2163,10 @@ fn what_stood_on_a_picked_thing_is_in_a_memory() {
             }])
             .expect("a pick");
         let planned = picked.world(&device, &Step::default()).expect("a world");
-        let nearest = (planned.world.obstacles.iter())
+        let nearest = planned
+            .world
+            .iter()
+            .map(|(_, o)| o)
             .map(|obstacle| obstacle.distance(can_middle).value)
             .fold(f32::INFINITY, f32::min);
         let wrong = match nearest < 0.0 {
@@ -2215,7 +2215,7 @@ fn a_thing_let_go_against_another_keeps_both_ids() {
             .find(|o| o.id == a_id)
             .expect("A")
             .shape;
-        let frame = cover(&shape).pose();
+        let frame = cover(&shape).pose;
         let held = grasped(&seen.memory, a_id);
         let at = Pose::new(frame.position + (to - a), frame.rotation);
         let let_go = (seen.memory)
@@ -2340,7 +2340,7 @@ fn latest_lets_a_look_decide_what_it_sees() {
                 .world(&device, &Step::default())
                 .expect("a world");
             let grid = (planned.of.last() == Some(&Of::Unexplained))
-                .then(|| planned.world.obstacles.last())
+                .then(|| planned.world.iter().last().map(|(_, o)| o))
                 .flatten();
             let held = grid.is_some_and(|grid| grid.distance(wall).value < 0.0);
             if held != holds {
@@ -2389,7 +2389,7 @@ fn the_band_takes_what_a_camera_reads_beside_the_arm() {
                 .world(&device, &Step::default())
                 .expect("a world");
             let grid = (planned.of.last() == Some(&Of::Unexplained))
-                .then(|| planned.world.obstacles.last())
+                .then(|| planned.world.iter().last().map(|(_, o)| o))
                 .flatten();
             let [mut mixed, mut held] = [0, 0];
             for (view, (truth, frame)) in rendered.iter().zip(&frames).enumerate() {
@@ -2469,7 +2469,7 @@ fn what_becomes_a_shape_leaves_the_map() {
         let held_at = |memory: &Memory, at: Vec3| {
             let planned = memory.world(&device, &Step::default()).expect("a world");
             let grid = (planned.of.last() == Some(&Of::Unexplained))
-                .then(|| planned.world.obstacles.last())
+                .then(|| planned.world.iter().last().map(|(_, o)| o))
                 .flatten();
             grid.is_some_and(|grid| grid.distance(at).value < 0.0)
         };
@@ -2544,7 +2544,7 @@ fn a_thing_let_go_stands_on_what_it_was_set_down_on() {
         .find(|o| o.id == a)
         .expect("the box")
         .shape;
-    let frame = cover(&shape).pose();
+    let frame = cover(&shape).pose;
     let on_table = Pose::new(frame.position + Vec3::new(0.0, -0.1, 0.0), frame.rotation);
     let on_box = Pose::new(
         under + Vec3::new(0.0, 0.0, under_half.z + BOX_HALF.z),
@@ -2580,7 +2580,7 @@ fn a_thing_let_go_stands_on_what_it_was_set_down_on() {
     let by = Vec3::new(0.0, 0.1, 0.0);
     let pushed = stacked.after(&[Act::Pushed { id: b, by }]).expect("a push");
     let carried = pushed.objects().iter().find(|o| o.id == a);
-    let carried = carried.map(|object| cover(&object.shape).pose().position);
+    let carried = carried.map(|object| cover(&object.shape).pose.position);
     assert_eq!(
         carried,
         Some(on_box.position + by),
@@ -2662,10 +2662,10 @@ fn a_grasp_of_the_rim_separates_its_own_readings() {
             .expect("material between the fingers");
         assert_eq!(split.scene.of[split.part.0], Of::Gripped(id), "{camera}");
         assert!(
-            split.scene.world.touch.is_empty(),
+            split.scene.world.iter().all(|(_, o)| o.touch.is_empty()),
             "the projection adds no touch"
         );
-        let part = &split.scene.world.obstacles[split.part.0];
+        let part = &split.scene.world[ObstacleId(split.part.0)];
         assert!(
             g.contacts
                 .iter()
@@ -2681,10 +2681,8 @@ fn a_grasp_of_the_rim_separates_its_own_readings() {
         let wall = split
             .scene
             .world
-            .obstacles
             .iter()
-            .enumerate()
-            .any(|(k, o)| k != split.part.0 && o.distance(opposite).value <= 0.0);
+            .any(|(k, o)| k != split.part && o.distance(opposite).value <= 0.0);
         assert!(
             wall,
             "{camera}: the opposite rim must still collide, at {opposite:?}"
@@ -2719,9 +2717,9 @@ fn a_grasp_of_the_rim_separates_its_own_readings() {
                 object: body.shape.placed(Pose::IDENTITY),
                 grasp: body
                     .shape
-                    .pose()
+                    .pose
                     .inverse()
-                    .mul_pose(part.pose().mul_pose(split.grasp)),
+                    .mul_pose(part.pose.mul_pose(split.grasp)),
                 locked: HashMap::new(),
                 spheres: Default::default(),
                 payload: None,
@@ -2749,20 +2747,11 @@ fn a_grasp_of_the_rim_separates_its_own_readings() {
                         let retained = split.scene.of.iter().enumerate().any(|(k, of)| {
                             *of == Of::Region(id)
                                 && !body.other_parts.contains(&ObstacleId(k))
-                                && split.scene.world.obstacles[k].distance(p).value <= 0.0
+                                && split.scene.world[ObstacleId(k)].distance(p).value <= 0.0
                         });
-                        if retained
-                            && prior
-                                .world
-                                .obstacles
-                                .iter()
-                                .all(|o| o.distance(p).value > 0.0)
-                        {
+                        if retained && prior.world.iter().all(|(_, o)| o.distance(p).value > 0.0) {
                             assert!(
-                                next.world
-                                    .obstacles
-                                    .iter()
-                                    .any(|o| o.distance(p).value <= 0.0),
+                                next.world.iter().any(|(_, o)| o.distance(p).value <= 0.0),
                                 "{camera}: the bowl would have cleared residual material at {p:?}"
                             );
                             preserved += 1;
@@ -2827,7 +2816,7 @@ fn the_split_world_reaches_a_grip_and_lifts_only_attributable_material() {
         let candidates = [air, *g, *g];
         let configure = |c: &mut miru::GripCandidate<'_>| {
             c.touches
-                .push(batchplan::Touch::new(ObstacleId(0), ["panda_link0"]));
+                .push((ObstacleId(0), batchplan::Touch::new(["panda_link0"])));
             batchplan::Pick {
                 support: c
                     .of
@@ -2942,17 +2931,16 @@ fn the_split_world_reaches_a_grip_and_lifts_only_attributable_material() {
         let contact = winner.world(batchplan::TaskStep::Approach);
         let depart = winner.world(batchplan::TaskStep::Depart);
         assert_eq!(
-            transit.world.touch,
-            [batchplan::Touch::new(ObstacleId(0), ["panda_link0"])]
+            transit.world[ObstacleId(0)].touch,
+            [batchplan::Touch::new(["panda_link0"])]
         );
-        assert_eq!(
-            contact.world.touch[1],
-            batchplan::Touch::new(winner.grip.part, robot.finger_links(Hand(0)))
+        assert!(
+            contact.world[winner.grip.part]
+                .touch
+                .contains(&batchplan::Touch::new(robot.finger_links(Hand(0))))
         );
-        assert!(depart.of.iter().all(|of| *of == Of::Known(0)));
-        assert!(depart.of.iter().enumerate().all(|(i, _)| {
-            let touch = batchplan::Touch::held(ObstacleId(i), Hand(0));
-            depart.world.touch.contains(&touch)
+        assert!(depart.world.iter().all(|(id, o)| {
+            depart.of[id.0] == Of::Known(0) && o.touch.contains(&batchplan::Touch::held(Hand(0)))
         }));
         let split = winner.grip;
         let plan = &winner.plan;
@@ -3068,9 +3056,16 @@ fn the_split_world_reaches_a_grip_and_lifts_only_attributable_material() {
             .first()
             .expect("the fixed part allows a small angle");
         assert!(turned.plan.turn.is_some() && turned.plan.pull.is_none());
+        let touches = |step| {
+            let world = &turned.world(step).world;
+            world
+                .iter()
+                .map(|(_, o)| o.touch.clone())
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
-            turned.world(batchplan::TaskStep::Turn).world.touch,
-            turned.world(batchplan::TaskStep::Depart).world.touch
+            touches(batchplan::TaskStep::Turn),
+            touches(batchplan::TaskStep::Depart)
         );
         let point = surface
             .points
@@ -3192,10 +3187,9 @@ fn the_split_world_reaches_a_grip_and_lifts_only_attributable_material() {
             "an act invalidates the old picture"
         );
         let mut fixed = split.scene.world.clone();
-        fixed.touch.push(batchplan::Touch::new(
-            split.part,
-            robot.finger_links(Hand(0)),
-        ));
+        fixed[split.part]
+            .touch
+            .push(batchplan::Touch::new(robot.finger_links(Hand(0))));
         let fixed = device.upload(&[fixed]).unwrap();
         let movement = batchplan::ToolPath {
             world: WorldId(0),
@@ -3279,17 +3273,18 @@ fn gripping_the_knob_leaves_the_panel_and_dial_in_collision() {
             MIDDLE + Vec3::new(0.035, 0.0, 0.07),
         ] {
             assert!(
-                split.scene.world.obstacles[split.part.0].distance(p).value > 0.0,
+                split.scene.world[ObstacleId(split.part.0)]
+                    .distance(p)
+                    .value
+                    > 0.0,
                 "{camera}: the bar's contact patch includes the panel or dial at {p:?}"
             );
             assert!(
                 split
                     .scene
                     .world
-                    .obstacles
                     .iter()
-                    .enumerate()
-                    .any(|(i, o)| i != split.part.0 && o.distance(p).value <= 0.0),
+                    .any(|(i, o)| i != split.part && o.distance(p).value <= 0.0),
                 "{camera}: no obstacle covers the panel or dial at {p:?}"
             );
         }
@@ -3650,10 +3645,8 @@ fn a_foreign_projective_hit_on_the_opposite_rim_stays_in_the_lift_world() {
     let retained = split
         .scene
         .world
-        .obstacles
         .iter()
-        .enumerate()
-        .filter(|(k, _)| *k != split.part.0 && !body.other_parts.contains(&ObstacleId(*k)))
+        .filter(|&(k, _)| k != split.part && !body.other_parts.contains(&k))
         .map(|(_, obstacle)| obstacle.distance(cell).value)
         .fold(f32::INFINITY, f32::min);
     assert!(
@@ -3779,7 +3772,7 @@ fn a_grip_resolves_its_support_without_copying_the_block_or_losing_a_foreign_hit
             world
                 .of
                 .iter()
-                .zip(&world.world.obstacles)
+                .zip(world.world.iter().map(|(_, o)| o))
                 .filter(|(of, _)| matches!(**of, Of::Object(id) | Of::Region(id) if id == bowl.id))
                 .map(|(_, obstacle)| obstacle.distance(at).value)
                 .fold(f32::INFINITY, f32::min)
@@ -3803,7 +3796,7 @@ fn a_grip_resolves_its_support_without_copying_the_block_or_losing_a_foreign_hit
             distance(&split.scene, on_block) > 0.0,
             "the block must stay out of the stationary support"
         );
-        assert!(split.scene.world.touch.is_empty());
+        assert!(split.scene.world.iter().all(|(_, o)| o.touch.is_empty()));
         assert_eq!(
             distance(&split.scene, witness) <= 0.0,
             sees_bead,
@@ -4014,7 +4007,7 @@ fn composed(
     };
     let object = (kept.scene().objects.iter()).find(|o| o.id == id);
     let shape = cover(&object.expect("the object").shape);
-    let placed = shape.pose();
+    let placed = shape.pose;
     let depth = shape_options.depth;
     let bar = kept.bar_on_disk(device, id, Vec3::Z, &gripper, depth, surface_options);
     let bar = bar.unwrap();
@@ -4482,14 +4475,10 @@ fn grips_from_above_open_as_loaded_and_close_across_no_more_than_the_capacity() 
             let id = id_of(scene, &rendered, 1).expect("the box is visible");
             let object = scene.objects.iter().find(|object| object.id == id);
             let shape = cover(&object.expect("the box").shape);
-            let Obstacle::Cuboid {
-                half_extents,
-                rotation,
-                ..
-            } = shape
-            else {
+            let batchplan::Shape::Cuboid { half_extents } = shape.shape else {
                 panic!("{camera}: fitted as a box: {shape:?}");
             };
+            let rotation = shape.pose.rotation;
             let narrow = 2.0 * half_extents.x.min(half_extents.y);
             between += usize::from(gripper.capacity() < narrow && narrow <= gripper.opening());
             let turn = seen.kept.turn_grips(
@@ -4548,11 +4537,7 @@ fn no_grip_from_above_is_off_the_axis_by_a_slant() {
     ];
     let rendered = [0.35, -0.35]
         .map(|x| Frame::of(&things, looking(middle + Vec3::new(x, -0.3, 0.25), middle)));
-    let panel = Obstacle::Cuboid {
-        center: panel_middle,
-        half_extents: panel_half,
-        rotation: slant,
-    };
+    let panel = Obstacle::cuboid(panel_middle, panel_half).placed(Pose::new(panel_middle, slant));
     let fixed = Memory::try_new(
         &device,
         vec![known(&table()), panel],
@@ -4574,7 +4559,7 @@ fn no_grip_from_above_is_off_the_axis_by_a_slant() {
         let id = id_of(scene, &rendered, 2).expect("the control is visible");
         let object = scene.objects.iter().find(|object| object.id == id);
         let shape = cover(&object.expect("the control").shape);
-        let placed = shape.pose();
+        let placed = shape.pose;
         let from_shape = batchplan::grasps(&shape, &gripper, &shape_options).unwrap_or_default();
         straight_down += (from_shape.iter())
             .filter(|grasp| (placed.mul_pose(**grasp).rotation * Vec3::Z).z < -0.999)
@@ -4712,7 +4697,11 @@ fn what_lies_outside_a_memorys_corners_is_not_seen() {
             ..MemoryOptions::default()
         });
         let planned = bounded.world(&device, &Step::default()).expect("a world");
-        let solid = (planned.world.obstacles.iter()).any(|o| o.distance(far).value < 0.0);
+        let solid = planned
+            .world
+            .iter()
+            .map(|(_, o)| o)
+            .any(|o| o.distance(far).value < 0.0);
         let mut wrong = vec![];
         if at(&whole, near).len() != 1 || at(&whole, far).len() != 1 {
             wrong.push(format!(
@@ -5117,11 +5106,11 @@ fn room_of(memory: &Memory, id: u32) -> Obstacle {
 /// origin, the parts the body's room and the second handle's in that frame, hand 0 on the first
 /// handle and hand 1 on the second ([`at_the_handles`]).
 fn pot_held(memory: &Memory, [body, first, second]: [u32; 3]) -> Held {
-    let stood = room_of(memory, first).pose();
+    let stood = room_of(memory, first).pose;
     let in_frame = |pose: Pose| stood.inverse().mul_pose(pose);
     let part = |id: u32| {
         let room = room_of(memory, id);
-        room.placed(in_frame(room.pose()))
+        room.placed(in_frame(room.pose))
     };
     let [hand, other] = at_the_handles();
     Held {
@@ -5311,7 +5300,7 @@ fn a_thing_of_several_shapes_in_two_hands_is_no_object() {
             let planned = (after.memory)
                 .world(&device, &Step::default())
                 .expect("a world");
-            let grids = planned.of.iter().zip(&planned.world.obstacles);
+            let grids = planned.of.iter().zip(planned.world.iter().map(|(_, o)| o));
             let mut grids = grids.filter(|(of, _)| **of != Of::Known(0));
             if grids.any(|(_, grid)| of_the_pot.iter().any(|p| grid.distance(*p).value < 0.0)) {
                 wrong.push(format!(
@@ -5452,7 +5441,7 @@ fn a_thing_of_several_shapes_let_go_stands_where_its_frame_puts_each_part() {
         let stood = ids.map(|id| room_of(&seen.memory, id));
         let let_go = Act::LetGo {
             id: first,
-            at: by.mul_pose(stood[1].pose()),
+            at: by.mul_pose(stood[1].pose),
             on: Some(Under::Known(0)),
         };
         let down = picked.after(&[let_go]).expect("a let-go of the pot");
@@ -5461,8 +5450,8 @@ fn a_thing_of_several_shapes_let_go_stands_where_its_frame_puts_each_part() {
             "{camera}: let go, a hand holds"
         );
         for ((id, stood), (_, name)) in ids.iter().zip(&stood).zip(POT_THINGS) {
-            let (stands, wanted) = (room_of(&down, *id), by.mul_pose(stood.pose()));
-            let at = stands.pose();
+            let (stands, wanted) = (room_of(&down, *id), by.mul_pose(stood.pose));
+            let at = stands.pose;
             assert!(
                 at.position.distance(wanted.position) < 1e-5
                     && at.rotation.dot(wanted.rotation).abs() > 1.0 - 1e-6,
@@ -5507,7 +5496,7 @@ fn a_thing_of_several_shapes_let_go_stands_where_its_frame_puts_each_part() {
         }
         let let_go = Act::LetGo {
             id: first,
-            at: quarter.mul_pose(stood[1].pose()),
+            at: quarter.mul_pose(stood[1].pose),
             on: Some(Under::Known(0)),
         };
         let turned = picked.after(&[let_go]).expect("a let-go of the pot");
@@ -5897,7 +5886,7 @@ fn a_thing_set_on_what_a_hand_holds_rides_on_it() {
             .memory
             .world(&device, &Step::default())
             .expect("a world");
-        let laid = planned.of.iter().zip(&planned.world.obstacles);
+        let laid = planned.of.iter().zip(planned.world.iter().map(|(_, o)| o));
         for (of, obstacle) in laid.filter(|(of, _)| **of != Of::Known(0)) {
             for (&cube, &at) in cubes.iter().zip(&cubes_at) {
                 if within(at).any(|p| obstacle.distance(p).value < 0.0) {
@@ -5977,7 +5966,7 @@ fn what_rides_is_set_down_with_what_carries_it() {
     assert!(down.held(Hand(0)).is_none() && down.riders(Hand(0)).is_empty());
     let ids: Vec<u32> = down.objects().iter().map(|object| object.id).collect();
     assert_eq!(ids, [0, 1], "the plank, then the cube under its id");
-    let stands = cover(&down.objects()[1].shape).pose();
+    let stands = cover(&down.objects()[1].shape).pose;
     let wanted = at.mul_pose(Pose::new(RIDES_AT, Quat::IDENTITY));
     assert!(
         (wanted.position.z - 0.05).abs() < 1e-6,
@@ -6100,7 +6089,7 @@ fn a_hold_a_restart_brings_back_carries_its_riders() {
     assert_eq!(ids, [4, 5, 6]);
     for (object, rode) in down.objects()[1..].iter().zip([first, second]) {
         let wanted = at.mul_pose(Pose::new(rode, Quat::IDENTITY)).position;
-        let stands = cover(&object.shape).pose().position;
+        let stands = cover(&object.shape).pose.position;
         assert!(stands.distance(wanted) < 1e-6, "{stands} for {wanted}");
         assert_eq!(object.on, Some(Support::Object(0)), "on the plank");
     }
@@ -6144,11 +6133,7 @@ fn placed_block(at: Pose, half: Vec3) -> Thing {
 
 /// A box of half sizes `half` at `at`, as an obstacle.
 fn placed_box(at: Pose, half: Vec3) -> Obstacle {
-    Obstacle::Cuboid {
-        center: at.position,
-        half_extents: half,
-        rotation: at.rotation,
-    }
+    Obstacle::cuboid(Vec3::ZERO, half).placed(at)
 }
 
 /// What a camera of a look was: where it stood and the noise it stated.
@@ -6344,7 +6329,7 @@ fn a_surface_seen_standing_is_carried_where_a_hold_has_it() {
                 let by = robot
                     .ee_pose(&CARRY, Hand(0))
                     .mul_pose(held.grasp.inverse())
-                    .mul_pose(cover(&object.shape).pose().inverse());
+                    .mul_pose(cover(&object.shape).pose.inverse());
                 let carried = by.mul_pose(stood);
                 // How far the move tips the plank's top, which its normals, most of them, would
                 // be off by had they stayed.
@@ -6664,7 +6649,7 @@ fn what_falls_into_a_held_tray_lands_inside_it() {
                 let surface = surface.expect("a hold of a box").expect("its readings");
                 // The true tray, its foot's middle, where the hold has it.
                 let tray = level
-                    .mul_pose(room.pose().inverse())
+                    .mul_pose(room.pose.inverse())
                     .mul_pose(Pose::new(Vec3::new(0.5, 0.0, 0.0), Quat::IDENTITY));
                 let small = Obstacle::cuboid(Vec3::ZERO, Vec3::splat(0.015));
                 let problem = RestProblem {

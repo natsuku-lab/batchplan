@@ -8,7 +8,7 @@ use std::f32::consts::{FRAC_PI_2, PI};
 use batchplan::rng::Rng;
 use batchplan::{
     CollisionWeights, Contact, Device, Hand, HandConstraint, IkOptions, IkProblem, Obstacle,
-    ObstacleId, PlanProblem, Pose, Robot, ToolPathStop, World, WorldId,
+    ObstacleId, PlanProblem, Pose, Robot, Shape, ToolPathStop, World, WorldId,
 };
 use batchplan_data::datagen::PickPlace;
 use glam::{Quat, Vec3};
@@ -32,11 +32,15 @@ pub fn pick_place_scene(world: WorldId, rng: &mut Rng) -> (World, PickPlace) {
     let table = Obstacle::cuboid(Vec3::new(0.4, 0.0, -0.02), Vec3::new(0.7, 0.8, 0.02));
     let mut obstacles = vec![table];
     for side in [-1.0, 1.0] {
-        obstacles.push(Obstacle::Cuboid {
-            center: Vec3::new(rng.range(0.6, 0.7), side * rng.range(0.3, 0.45), 0.15),
-            half_extents: Vec3::new(0.04, 0.04, 0.15),
-            rotation: Quat::from_rotation_z(rng.range(0.0, 3.0)),
-        });
+        obstacles.push(Obstacle::new(
+            Shape::Cuboid {
+                half_extents: Vec3::new(0.04, 0.04, 0.15),
+            },
+            Pose::new(
+                Vec3::new(rng.range(0.6, 0.7), side * rng.range(0.3, 0.45), 0.15),
+                Quat::from_rotation_z(rng.range(0.0, 3.0)),
+            ),
+        ));
     }
     let half = Vec3::new(
         rng.range(0.015, 0.03),
@@ -47,11 +51,10 @@ pub fn pick_place_scene(world: WorldId, rng: &mut Rng) -> (World, PickPlace) {
         Vec3::new(rng.range(0.35, 0.55), side * rng.range(0.1, 0.3), half.z)
     };
     let side = if rng.uniform() < 0.5 { -1.0 } else { 1.0 };
-    obstacles.push(Obstacle::Cuboid {
-        center: spot(rng, side),
-        half_extents: half,
-        rotation: Quat::from_rotation_z(rng.range(-1.2, 1.2)),
-    });
+    obstacles.push(Obstacle::new(
+        Shape::Cuboid { half_extents: half },
+        Pose::new(spot(rng, side), Quat::from_rotation_z(rng.range(-1.2, 1.2))),
+    ));
     let place = Pose::new(
         spot(rng, -side),
         Quat::from_rotation_z(rng.range(-1.2, 1.2)),

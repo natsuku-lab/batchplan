@@ -21,11 +21,11 @@ def scene(*more: bp.Obstacle) -> bp.World:
 
 def box_grasps(robot: bp.Robot) -> list[bp.Pose]:
     options = bp.ShapeGraspOptions(tip=robot.tip(0), floor=0.005)
-    return bp.grasps(scene().obstacles[BOX], gripper_of(robot), options)
+    return bp.grasps(scene()[BOX], gripper_of(robot), options)
 
 
 def test_grasps_and_place_poses_follow_their_options(tasks_robot):
-    box, gripper = scene().obstacles[BOX], gripper_of(tasks_robot)
+    box, gripper = scene()[BOX], gripper_of(tasks_robot)
     floored = bp.grasps(box, gripper, bp.ShapeGraspOptions(tip=0.0, floor=0.005))
     assert 0 < len(floored) < len(bp.grasps(box, gripper)), "a floor leaves out grasps from below"
     can = bp.Obstacle.cylinder((0.0, 0.0, 0.05), 0.03, 0.05)
@@ -54,7 +54,7 @@ def test_a_picked_box_is_carried_and_set_down(tasks_robot):
         np.testing.assert_array_equal(plan.transit.start, tasks_robot.default_q)
         np.testing.assert_array_equal(plan.approach.start, plan.transit.end)
         grasp = task.grasps[plan.candidate].pose
-        at = scene().obstacles[BOX].pose.mul_pose(grasp)
+        at = scene()[BOX].pose.mul_pose(grasp)
         grasped = tasks_robot.ee_pose(plan.approach.end)
         np.testing.assert_allclose(grasped.position, at.position, atol=2e-3)
         lifted = tasks_robot.ee_pose(plan.depart.end)
@@ -86,7 +86,7 @@ def test_a_picked_box_is_carried_and_set_down(tasks_robot):
         )
 
         # Set it down 20 cm along y, in the world without it.
-        without = device.upload([bp.World(scene().obstacles[:BOX])])
+        without = device.upload([bp.World([scene()[TABLE]])])
         spot = bp.Pose((0.45, 0.0, HALF[2]))
         poses = bp.place_poses(plan.held.object, spot, 4)
         assert len(poses) == 2, "a box with unequal x and y sides sets down two ways"
@@ -126,7 +126,7 @@ def test_a_picked_box_is_carried_and_set_down(tasks_robot):
 def test_a_task_no_grasp_gets_through_says_where_each_stopped(tasks_robot):
     device = bp.Device.cpu(tasks_robot)
     far = bp.Obstacle.cuboid((2.0, 0.0, HALF[2]), HALF)
-    worlds = device.upload([bp.World([scene().obstacles[TABLE], far])])
+    worlds = device.upload([bp.World([scene()[TABLE], far])])
     options = bp.ShapeGraspOptions(tip=tasks_robot.tip(0), floor=0.005)
     grasps = bp.grasps(far, gripper_of(tasks_robot), options)
     failure = bp.pick(device, worlds, [bp.Pick(0, tasks_robot.default_q, 1, grasps)])[0]
@@ -385,7 +385,7 @@ def test_a_knob_is_turned_in_place_and_a_screw_carries_a_pose(tasks_robot):
     # its top: the hand's z axis down, its y axis across the bar.
     half = (0.045, 0.0125, 0.015)
     knob = bp.Obstacle.cuboid((0.5, 0.05, half[2]), half)
-    table = scene().obstacles[TABLE]
+    table = scene()[TABLE]
     grasp = bp.Pose((0.0, 0.0, half[2] - 0.01), (0.0, 1.0, 0.0, 0.0))
     at = knob.pose.mul_pose(grasp)
     for device in devices(tasks_robot):
@@ -441,7 +441,7 @@ def test_a_drawer_is_drawn_along_the_signed_world_direction(tasks_robot):
     grasp = bp.Pose((0.0, 0.0, 0.005), (0.0, 1.0, 0.0, 0.0))
     task = bp.Pull(0, tasks_robot.default_q, 1, [grasp], (1.0, 0.0, 0.0), -0.08, enough=1)
     device = bp.Device.cpu(tasks_robot)
-    worlds = device.upload([bp.World([scene().obstacles[TABLE], handle])])
+    worlds = device.upload([bp.World([scene()[TABLE], handle])])
     result = bp.pull(device, worlds, [task])
     plan = result[0][0]
     assert plan.pull is not None and plan.turn is None
@@ -460,13 +460,13 @@ def test_a_drawer_is_drawn_along_the_signed_world_direction(tasks_robot):
             bp.pull(device, worlds, [task.replace(**changes)])
 
 
-def test_split_pick_remaps_the_held_support_in_the_departure_world():
-    box = scene().obstacles[BOX]
-    table = scene().obstacles[TABLE]
+def test_split_pick_lets_the_held_object_touch_its_support_in_the_departure_world():
+    box = scene()[BOX]
+    table = scene()[TABLE]
     part = bp.Obstacle.sphere((0.45, 0.2, 0.05), 0.01)
     body = bp.PickBody(box, [0])
     pick = bp.Pick(0, [], 2, [], body=body, support=[1])
     departure = pick.lift_world(bp.World([box, table, part]))
     assert pick.body.shape.pose == box.pose and pick.body.other_parts == (0,)
-    assert len(departure.obstacles) == 1 and departure.obstacles[0].pose == table.pose
-    assert departure.touch == (bp.Touch.held(0, 0),)
+    assert list(departure) == [1] and departure[1].pose == table.pose, "the table keeps its id"
+    assert departure[1].touch == (bp.Touch.held(0),)

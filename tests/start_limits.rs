@@ -268,10 +268,7 @@ fn corrected_starts_still_undergo_collision_and_constraint_checks() {
     let mut measured = corrected.clone();
     measured[joint(&robot, "hinge")] = 1.0f32.next_up();
     let pose = robot.ee_pose(&corrected, Hand(0));
-    let obstacle = Obstacle::Sphere {
-        center: pose.position,
-        radius: 0.1,
-    };
+    let obstacle = Obstacle::sphere(pose.position, 0.1);
     for device in common::devices(&robot) {
         let worlds = device
             .upload(&[World::new(vec![obstacle.clone()]), World::default()])
@@ -306,10 +303,7 @@ fn corrected_starts_still_undergo_collision_and_constraint_checks() {
         input(batchplan::plan(&device, &worlds, &[problem], &options()));
     }
     // So does every task.
-    let object = Obstacle::Sphere {
-        center: Vec3::ZERO,
-        radius: 0.01,
-    };
+    let object = Obstacle::sphere(Vec3::ZERO, 0.01);
     let held = Held {
         parts: vec![],
         carries: vec![],
@@ -343,10 +337,7 @@ fn corrected_starts_still_undergo_collision_and_constraint_checks() {
         ..TaskOptions::default()
     };
     for device in common::devices(&robot) {
-        let barrier = Obstacle::Sphere {
-            center: pose.position,
-            radius: 0.1,
-        };
+        let barrier = Obstacle::sphere(pose.position, 0.1);
         let worlds = device
             .upload(&[
                 World::new(vec![

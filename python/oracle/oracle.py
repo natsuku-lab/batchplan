@@ -6,6 +6,7 @@ simulated robot, measuring what happened there. Glue the library could have spar
 marked `LIBRARY:` where it is written.
 """
 
+import copy
 import math
 import time
 from collections.abc import Iterable
@@ -91,8 +92,8 @@ class Oracle:
         self.data = mujoco.MjData(self.model)
         self.dt = self.model.opt.timestep
         self.fixed = bp.World.load(scene)
+        self.fixed.add_always_touching(self.robot)
         self.bodies = {body.name: body for body in bp.World.bodies(scene)}
-        self.mounted = tuple(self.fixed.always_touching(self.robot))
         names = self.robot.joint_names
         joints = [self.model.joint(name) for name in names]
         self.qpos = np.array([j.qposadr[0] for j in joints])
@@ -279,19 +280,19 @@ class Oracle:
         hand's links.
         """
         without = set(without)
-        world = self.fixed
+        world = copy.copy(self.fixed)
         for name, body in self.bodies.items():
             if name not in without:
-                world = world.with_body(body, self.pose(name))
-        touch = list(self.mounted)
+                world.add_body(body, self.pose(name))
         for hand, (_, name) in self.holds.items():
-            links = self.robot.hand_links(hand)
-            touch.extend(bp.Touch(k, links) for k in world.named(name))
-        return world.replace(touch=touch)
+            touch = bp.Touch(self.robot.hand_links(hand))
+            for k in world.named(name):
+                world[k] = world[k].replace(touch=[*world[k].touch, touch])
+        return world
 
     def top(self, world: bp.World, support: list[int]) -> float:
         """The height of the highest top among `support`, which stand unrotated."""
-        return max(float(world.obstacles[k].bounds().upper_corner[2]) for k in support)
+        return max(float(world[k].bounds().upper_corner[2]) for k in support)
 
     def timed(self, call, *args):
         """A call of the library, its time added to the planning time."""
@@ -362,11 +363,11 @@ class Oracle:
         """
         world = self.world()
         index, *parts = world.named(name)
-        obstacle = world.obstacles[index]
+        obstacle = world[index]
         support = support if support is not None else world.named(self.support)
         floor = self.top(world, support)
         if parts:
-            shapes = [world.obstacles[k] for k in (index, *parts)]
+            shapes = [world[k] for k in (index, *parts)]
             surface = bp.Surface.from_shapes(shapes, bp.RestOptions().touching)
             options = bp.SurfaceGraspOptions(floor=floor + 0.005, shell=None)
             gripper = self.grippers[hand]
@@ -421,7 +422,7 @@ class Oracle:
         """
         world = self.world([name])
         whole = self.world()
-        object = whole.obstacles[whole.named(name)[0]]
+        object = whole[whole.named(name)[0]]
         table = world.named(self.support)
         chosen: list = []
 

@@ -8,7 +8,8 @@ use std::f64::consts::FRAC_PI_2;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionWeights, Device, Distance, Hand, IkOptions, IkProblem, Obstacle, Robot, World, WorldId,
+    CollisionWeights, Device, Distance, Hand, IkOptions, IkProblem, Obstacle, Pose, Robot, Shape,
+    World, WorldId,
 };
 use glam::{DMat3, DVec3, EulerRot, Quat, Vec3};
 
@@ -70,24 +71,27 @@ fn every_obstacle_kind() -> Vec<Obstacle> {
     let rotation = Quat::from_euler(EulerRot::XYZ, 0.4, -0.7, 1.1);
     let center = Vec3::new(0.1, -0.2, 0.3);
     vec![
-        Obstacle::Cuboid {
-            center,
-            half_extents: Vec3::new(0.1, 0.2, 0.05),
-            rotation,
-        },
+        Obstacle::new(
+            Shape::Cuboid {
+                half_extents: Vec3::new(0.1, 0.2, 0.05),
+            },
+            Pose::new(center, rotation),
+        ),
         Obstacle::sphere(center, 0.15),
-        Obstacle::Cylinder {
-            center,
-            rotation,
-            radius: 0.12,
-            half_height: 0.2,
-        },
-        Obstacle::Capsule {
-            center,
-            rotation,
-            radius: 0.08,
-            half_length: 0.15,
-        },
+        Obstacle::new(
+            Shape::Cylinder {
+                radius: 0.12,
+                half_height: 0.2,
+            },
+            Pose::new(center, rotation),
+        ),
+        Obstacle::new(
+            Shape::Capsule {
+                radius: 0.08,
+                half_length: 0.15,
+            },
+            Pose::new(center, rotation),
+        ),
     ]
 }
 
@@ -165,12 +169,13 @@ fn round_obstacle_distances_match_closed_forms() {
     }
     // Rotating the obstacle and the query point together leaves the distance unchanged.
     let r = Quat::from_rotation_y(0.9);
-    let rotated = Obstacle::Cylinder {
-        center,
-        rotation: r,
-        radius: 0.5,
-        half_height: 1.0,
-    };
+    let rotated = Obstacle::new(
+        Shape::Cylinder {
+            radius: 0.5,
+            half_height: 1.0,
+        },
+        Pose::new(center, r),
+    );
     assert!(
         (rotated
             .distance(center + r * Vec3::new(0.8, 0.0, 1.4))

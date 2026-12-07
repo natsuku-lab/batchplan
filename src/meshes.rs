@@ -20,8 +20,8 @@ use crate::description::{Geometry, TriMesh};
 use crate::error::{Error, Result, ensure_input, input};
 use crate::robot::Robot;
 use crate::sdf::{self, SdfGrid};
-use crate::types::WorldId;
-use crate::world::{self, FAR, LinkSets, Obstacle, World};
+use crate::types::{ObstacleId, WorldId};
+use crate::world::{self, FAR, LinkSets, Obstacle, Shape, World};
 
 /// Points cover each link's surface for checks against distance grids: every surface point lies
 /// within this distance of one.
@@ -167,23 +167,23 @@ impl MeshModel {
         for (i, w) in worlds.iter().enumerate() {
             w.check().map_err(|e| input!("world {i}: {e}"))?;
         }
+        let held = world::held_touches(worlds, &self.robot);
         let touch: Vec<LinkSets> = worlds
             .iter()
             .enumerate()
             .map(|(i, w)| {
-                w.touch_sets(&self.robot)
+                w.touch_sets(&self.robot, &held)
                     .map_err(|e| input!("world {i}: {e}"))
             })
             .collect::<Result<_>>()?;
-        let placed: Vec<Vec<Placed>> = worlds
+        let placed: Vec<Vec<(usize, Placed)>> = worlds
             .iter()
-            .map(|w| w.obstacles.iter().map(place).collect())
+            .map(|w| w.iter().map(|(id, o)| (id.0, place(o))).collect())
             .collect();
         Ok(q.par_chunks(n)
             .zip(item_world)
             .map(|(q, &WorldId(w))| {
-                let [world, self_collision] =
-                    self.clearances(&placed[w], &worlds[w].obstacles, &touch[w], q);
+                let [world, self_collision] = self.clearances(&placed[w], &worlds[w], &touch[w], q);
                 Clearance {
                     world,
                     self_collision,
@@ -196,8 +196,8 @@ impl MeshModel {
     /// once it reaches the nearest distance found; then each pair's hulls, then its meshes.
     fn clearances(
         &self,
-        obstacles: &[Placed],
-        shapes: &[Obstacle],
+        obstacles: &[(usize, Placed)],
+        shapes: &World,
         touch: &LinkSets,
         q: &[f32],
     ) -> [f32; 2] {
@@ -237,18 +237,19 @@ impl MeshModel {
                 let untouched = obstacles
                     .iter()
                     .enumerate()
-                    .filter(move |&(o, _)| !touch.contains(o, i));
-                untouched.map(move |(o, obstacle)| {
+                    .filter(move |&(_, &(id, _))| !touch.contains(id, i));
+                untouched.map(move |(o, (id, obstacle))| {
                     let (Placed::Solid(_, _, around) | Placed::Grid(.., around)) = obstacle;
-                    let shift = touch.guard(o, i).unwrap_or(0.0);
+                    let shift = touch.guard(*id, i).unwrap_or(0.0);
                     (gap(bound(i, link), *around) - shift, k, o)
                 })
             })
             .collect();
         let world = nearest(world_pairs, &|k, o, best| {
             let (i, link) = links[k];
-            let shift = touch.guard(o, i).unwrap_or(0.0);
-            match &obstacles[o] {
+            let (id, placed) = &obstacles[o];
+            let shift = touch.guard(*id, i).unwrap_or(0.0);
+            match placed {
                 Placed::Solid(at, shape, _) => {
                     let hull = apart(&pose(i), &link.hull, at, shape);
                     if (shift >= 0.0 && (hull - shift).max(0.0) >= best)
@@ -258,10 +259,11 @@ impl MeshModel {
                     }
                     let d = apart(&pose(i), &link.mesh, at, shape);
                     if d == 0.0 && shift < 0.0 {
+                        let obstacle = &shapes[ObstacleId(*id)];
                         let nearest = link
                             .surface
                             .iter()
-                            .map(|&p| shapes[o].distance(fk.rot[i] * p + fk.pos[i]).value)
+                            .map(|&p| obstacle.distance(fk.rot[i] * p + fk.pos[i]).value)
                             .fold(f32::INFINITY, f32::min);
                         (nearest - SURFACE_SPACING - shift).max(0.0)
                     } else {
@@ -313,56 +315,39 @@ impl MeshModel {
 }
 
 fn place(obstacle: &Obstacle) -> Placed {
-    let solid = |centre: Vec3, rotation: Quat, shape: SharedShape, radius: f32| {
+    let solid = |rotation: Quat, shape: SharedShape, radius: f32| {
+        let centre = obstacle.pose.position;
         Placed::Solid(
             Pose::from_parts(centre, world::unit(rotation)),
             shape,
             (centre, radius),
         )
     };
-    match *obstacle {
-        Obstacle::Cuboid {
-            center,
-            half_extents: h,
-            rotation,
-        } => solid(
-            center,
-            rotation,
-            SharedShape::cuboid(h.x, h.y, h.z),
-            h.length(),
-        ),
-        Obstacle::Sphere { center, radius } => {
-            solid(center, Quat::IDENTITY, SharedShape::ball(radius), radius)
+    let rotation = obstacle.pose.rotation;
+    match obstacle.shape {
+        Shape::Cuboid { half_extents: h } => {
+            solid(rotation, SharedShape::cuboid(h.x, h.y, h.z), h.length())
         }
+        Shape::Sphere { radius } => solid(Quat::IDENTITY, SharedShape::ball(radius), radius),
         // parry's cylinders run along their y axis, ours along z.
-        Obstacle::Cylinder {
-            center,
-            rotation,
+        Shape::Cylinder {
             radius,
             half_height,
         } => solid(
-            center,
             rotation * Quat::from_rotation_x(FRAC_PI_2),
             SharedShape::cylinder(half_height, radius),
             radius.hypot(half_height),
         ),
-        Obstacle::Capsule {
-            center,
-            rotation,
+        Shape::Capsule {
             radius,
             half_length,
         } => solid(
-            center,
             rotation,
             SharedShape::capsule_z(half_length, radius),
             radius + half_length,
         ),
-        Obstacle::Sdf {
-            ref grid,
-            center,
-            rotation,
-        } => {
-            let rotation = world::unit(rotation);
+        Shape::Sdf { ref grid } => {
+            let (center, rotation) = (obstacle.pose.position, world::unit(rotation));
             let (lo, hi) = (grid.lower_corner(), grid.upper_corner());
             let around = (
                 center + rotation * ((lo + hi) / 2.0),

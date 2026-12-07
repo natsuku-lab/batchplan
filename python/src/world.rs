@@ -1,6 +1,6 @@
 //! Poses, obstacles and worlds.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -162,82 +162,142 @@ value_class! {
 }
 
 /// Something in a world: a box, ball, cylinder or capsule, made axis-aligned at a center, or a
-/// distance grid, which `World.load` makes of a scene's mesh. `placed` sets its frame (center and
-/// rotation) to a pose.
+/// distance grid, which `World.load` makes of a scene's mesh, with what it is called (`name`) and
+/// what may touch it (`touch`). `placed` sets its frame (center and rotation) to a pose; `replace`
+/// changes its `pose`, `name` or `touch`.
 #[pyclass(module = "batchplan", frozen)]
 #[derive(Clone)]
 pub(crate) struct Obstacle(pub(crate) batchplan::Obstacle);
+
+impl Obstacle {
+    /// `obstacle` called `name`, where one is given.
+    fn named(obstacle: batchplan::Obstacle, name: Option<String>) -> Self {
+        Self(batchplan::Obstacle { name, ..obstacle })
+    }
+}
 
 #[pymethods]
 impl Obstacle {
     /// A box at `center` reaching `half_extents` along each axis (meters).
     #[staticmethod]
-    fn cuboid(center: &Bound<'_, PyAny>, half_extents: &Bound<'_, PyAny>) -> PyResult<Self> {
-        Ok(Self(batchplan::Obstacle::cuboid(
-            Vec3::from_py(center)?,
-            Vec3::from_py(half_extents)?,
-        )))
+    #[pyo3(signature = (center, half_extents, *, name = None))]
+    fn cuboid(
+        center: &Bound<'_, PyAny>,
+        half_extents: &Bound<'_, PyAny>,
+        name: Option<String>,
+    ) -> PyResult<Self> {
+        let (center, half_extents) = (Vec3::from_py(center)?, Vec3::from_py(half_extents)?);
+        Ok(Self::named(
+            batchplan::Obstacle::cuboid(center, half_extents),
+            name,
+        ))
     }
 
     /// A ball.
     #[staticmethod]
-    fn sphere(center: &Bound<'_, PyAny>, radius: f32) -> PyResult<Self> {
-        Ok(Self(batchplan::Obstacle::sphere(
-            Vec3::from_py(center)?,
-            radius,
-        )))
+    #[pyo3(signature = (center, radius, *, name = None))]
+    fn sphere(center: &Bound<'_, PyAny>, radius: f32, name: Option<String>) -> PyResult<Self> {
+        let center = Vec3::from_py(center)?;
+        Ok(Self::named(
+            batchplan::Obstacle::sphere(center, radius),
+            name,
+        ))
     }
 
     /// A solid cylinder along z, `half_height` above and below its center.
     #[staticmethod]
-    fn cylinder(center: &Bound<'_, PyAny>, radius: f32, half_height: f32) -> PyResult<Self> {
-        Ok(Self(batchplan::Obstacle::cylinder(
-            Vec3::from_py(center)?,
-            radius,
-            half_height,
-        )))
+    #[pyo3(signature = (center, radius, half_height, *, name = None))]
+    fn cylinder(
+        center: &Bound<'_, PyAny>,
+        radius: f32,
+        half_height: f32,
+        name: Option<String>,
+    ) -> PyResult<Self> {
+        let center = Vec3::from_py(center)?;
+        let cylinder = batchplan::Obstacle::cylinder(center, radius, half_height);
+        Ok(Self::named(cylinder, name))
     }
 
     /// A capsule around the z segment from `-half_length` to `half_length` about its center.
     #[staticmethod]
-    fn capsule(center: &Bound<'_, PyAny>, radius: f32, half_length: f32) -> PyResult<Self> {
-        Ok(Self(batchplan::Obstacle::capsule(
-            Vec3::from_py(center)?,
-            radius,
-            half_length,
-        )))
+    #[pyo3(signature = (center, radius, half_length, *, name = None))]
+    fn capsule(
+        center: &Bound<'_, PyAny>,
+        radius: f32,
+        half_length: f32,
+        name: Option<String>,
+    ) -> PyResult<Self> {
+        let center = Vec3::from_py(center)?;
+        let capsule = batchplan::Obstacle::capsule(center, radius, half_length);
+        Ok(Self::named(capsule, name))
     }
 
     /// A distance grid (`SdfGrid`) in world coordinates, its frame the world's, where grids built
     /// from points, depth images and maps belong; `placed` moves it. Obstacles of one grid share
     /// its values.
     #[staticmethod]
-    fn from_grid(grid: &crate::sdf::SdfGrid) -> Self {
-        Self(batchplan::Obstacle::Sdf {
+    #[pyo3(signature = (grid, *, name = None))]
+    fn from_grid(grid: &crate::sdf::SdfGrid, name: Option<String>) -> Self {
+        let shape = batchplan::Shape::Sdf {
             grid: grid.0.clone(),
-            center: Vec3::ZERO,
-            rotation: Quat::IDENTITY,
-        })
+        };
+        Self::named(
+            batchplan::Obstacle::new(shape, batchplan::Pose::IDENTITY),
+            name,
+        )
     }
 
     /// The obstacle moved so that its frame (center and rotation) is `pose`: the center it was
-    /// made at is replaced. Spheres keep no rotation. To compose `pose` on top of the obstacle's
-    /// current frame (such as placing a local geom by its body's pose), use `transformed`.
+    /// made at is replaced. To compose `pose` on top of the obstacle's current frame (such as
+    /// placing a local geom by its body's pose), use `transformed`.
     fn placed(&self, pose: &Pose) -> Self {
         Self(self.0.placed(pose.0))
     }
 
     /// The obstacle moved by `pose`, composing on top of its current frame
     /// (`self.placed(pose.mul_pose(self.pose))`): keeps any local offset and rotation, unlike
-    /// `placed`, which replaces them. Spheres keep no rotation.
+    /// `placed`, which replaces them.
     fn transformed(&self, pose: &Pose) -> Self {
         Self(self.0.transformed(pose.0))
     }
 
-    /// The obstacle's frame: its center and rotation.
+    /// The obstacle's frame: its center and rotation. A sphere is placed with no rotation.
     #[getter]
     fn pose(&self) -> Pose {
-        Pose(self.0.pose())
+        Pose(self.0.pose)
+    }
+
+    /// What it is called, or `None`: several may share a name, as the parts of one body do.
+    /// `World.named` finds them.
+    #[getter]
+    fn name(&self) -> Option<&str> {
+        self.0.name.as_deref()
+    }
+
+    /// What may touch it in a world (`Touch`s), as fingers touch what they grasp.
+    #[getter]
+    fn touch<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.0.touch.to_py(py)
+    }
+
+    /// A copy with `pose`, `name` or `touch` changed:
+    /// `world[k] = world[k].replace(touch=[*world[k].touch, bp.Touch.held(0)])`.
+    #[pyo3(signature = (**changes))]
+    fn replace(&self, changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        let mut obstacle = self.0.clone();
+        for (key, value) in changes.into_iter().flatten() {
+            match key.extract::<String>()?.as_str() {
+                "pose" => obstacle = obstacle.placed(batchplan::Pose::from_py(&value)?),
+                "name" => obstacle.name = Option::<String>::from_py(&value)?,
+                "touch" => obstacle.touch = Vec::<batchplan::Touch>::from_py(&value)?,
+                key => {
+                    return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                        "Obstacle has no field '{key}' to change: its pose, name or touch"
+                    )));
+                }
+            }
+        }
+        Ok(Self(obstacle))
     }
 
     /// The smallest box that holds it along the axes of the frame its pose is in, not its own:
@@ -253,16 +313,19 @@ impl Obstacle {
 
     #[expect(
         clippy::wildcard_enum_match_arm,
-        reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+        reason = "`Shape` is non-exhaustive: a match on it outside its crate needs a wildcard"
     )]
     fn __repr__(&self) -> String {
-        match &self.0 {
+        let o = &self.0;
+        let shape = match &o.shape {
             // A grid's values run to millions: its frame says which it is.
-            batchplan::Obstacle::Sdf {
-                center, rotation, ..
-            } => format!("Sdf {{ grid: .., center: {center:?}, rotation: {rotation:?} }}"),
+            batchplan::Shape::Sdf { .. } => "Sdf { grid: .. }".to_string(),
             other => format!("{other:?}"),
-        }
+        };
+        format!(
+            "Obstacle {{ shape: {shape}, pose: {:?}, name: {:?}, touch: {:?} }}",
+            o.pose, o.name, o.touch
+        )
     }
 }
 
@@ -276,13 +339,12 @@ impl Field for batchplan::Obstacle {
 }
 
 value_class! {
-    /// Links that may touch one obstacle of a `World`, or keep a per-pair clearance bound against
-    /// it. With `clearance=None` (default), contact between them is ignored altogether; with a
-    /// finite `clearance` (meters), negative or zero values allow guarded surface sliding while
-    /// still blocking deeper penetration, and positive values require extra standoff.
+    /// Parts of the robot that may touch an obstacle (`Obstacle.touch`), or keep a per-pair
+    /// clearance bound against it. With `clearance=None` (default), contact between them is
+    /// ignored altogether; with a finite `clearance` (meters), negative or zero values allow
+    /// guarded surface sliding while still blocking deeper penetration, and positive values
+    /// require extra standoff.
     Touch(batchplan::Touch) {
-        /// The obstacle's index in `World.obstacles`.
-        obstacle: batchplan::ObstacleId,
         /// Parts of the robot (`RobotPart`): its links, such as a hand's (`Robot.hand_links`),
         /// by name, or what a hand holds.
         links: Vec<batchplan::RobotPart>,
@@ -291,47 +353,25 @@ value_class! {
     }
     methods {
         #[new]
-        #[pyo3(signature = (obstacle, links, clearance = None))]
-        fn new(
-            obstacle: usize,
-            links: &Bound<'_, PyAny>,
-            clearance: Option<f32>,
-        ) -> PyResult<Self> {
+        #[pyo3(signature = (links, clearance = None))]
+        fn new(links: &Bound<'_, PyAny>, clearance: Option<f32>) -> PyResult<Self> {
             let links = Vec::<batchplan::RobotPart>::from_py(links)?;
-            let touch = match clearance {
-                None => batchplan::Touch::new(batchplan::ObstacleId(obstacle), links),
-                Some(c) => batchplan::Touch::guarded(batchplan::ObstacleId(obstacle), links, c),
-            };
-            Ok(Self(touch))
-        }
-
-        /// Sets a per-pair minimum signed distance `clearance` (meters) between `links` and
-        /// obstacle `obstacle`: negative or zero for guarded surface sliding, positive for extra
-        /// standoff.
-        #[staticmethod]
-        fn guarded(obstacle: usize, links: &Bound<'_, PyAny>, clearance: f32) -> PyResult<Self> {
-            Ok(Self(batchplan::Touch::guarded(
-                batchplan::ObstacleId(obstacle),
-                Vec::<batchplan::RobotPart>::from_py(links)?,
+            Ok(Self(batchplan::Touch {
                 clearance,
-            )))
+                ..batchplan::Touch::new(links)
+            }))
         }
 
-        /// Lets what hand `hand` holds touch obstacle `obstacle`, as an object rests on what it
-        /// is set down on: the object of a problem's `holding`. The device that holds nothing
-        /// takes it, for one hand in an upload.
+        /// Lets what hand `hand` holds touch the obstacle, as an object rests on what it is set
+        /// down on: the object of a problem's `holding`; with `clearance`, as `Touch` guards a
+        /// link.
         #[staticmethod]
-        fn held(obstacle: usize, hand: usize) -> Self {
-            let (obstacle, hand) = (batchplan::ObstacleId(obstacle), batchplan::Hand(hand));
-            Self(batchplan::Touch::held(obstacle, hand))
-        }
-
-        /// Sets a per-pair minimum signed distance `clearance` (meters) between what hand `hand`
-        /// holds and obstacle `obstacle`, as `Touch.guarded` does for a robot link.
-        #[staticmethod]
-        fn held_guarded(obstacle: usize, hand: usize, clearance: f32) -> Self {
-            let (obstacle, hand) = (batchplan::ObstacleId(obstacle), batchplan::Hand(hand));
-            Self(batchplan::Touch::held_guarded(obstacle, hand, clearance))
+        #[pyo3(signature = (hand, clearance = None))]
+        fn held(hand: usize, clearance: Option<f32>) -> Self {
+            Self(batchplan::Touch {
+                clearance,
+                ..batchplan::Touch::held(batchplan::Hand(hand))
+            })
         }
 
         fn __eq__(&self, other: &Self) -> bool {
@@ -359,141 +399,189 @@ value_class! {
     }
 }
 
-value_class! {
-    /// One scene to plan in. Problems name their world by its index in the list uploaded with
-    /// `Device.upload`.
-    World(batchplan::World) {
-        /// Everything in the scene; uploading checks each is well formed.
-        obstacles: Vec<batchplan::Obstacle>,
-        /// Links allowed to touch particular obstacles.
-        touch: Vec<batchplan::Touch>,
-        /// What each obstacle is called: `names[k]` names `obstacles[k]`, and obstacles past the
-        /// end, or named `""`, have none. Several may share a name, as the parts of one body do.
-        /// `World.load` names each by the file's body (or the world's own geom), `with_body` by
-        /// the body, and `named` finds them. Uploading refuses more names than obstacles.
-        names: Vec<String>,
+/// One scene to plan in, built in place: `add` gives each obstacle an id, which no other
+/// obstacle's removal changes, and `world[id]` is that obstacle. Problems name their world by its
+/// index in the list uploaded with `Device.upload`.
+#[pyclass(module = "batchplan")]
+#[derive(Clone)]
+pub(crate) struct World(pub(crate) batchplan::World);
+
+impl World {
+    /// `id`'s obstacle, or a `KeyError` where the world does not have it.
+    fn obstacle(&self, id: usize) -> PyResult<&batchplan::Obstacle> {
+        let obstacle = self.0.get(batchplan::ObstacleId(id));
+        obstacle.ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(id))
     }
-    methods {
-        #[new]
-        #[pyo3(signature = (obstacles = None, **changes))]
-        fn new(
-            obstacles: Option<&Bound<'_, PyAny>>,
-            changes: Option<&Bound<'_, PyDict>>,
-        ) -> PyResult<Self> {
-            let obstacles = obstacles.map(Vec::from_py).transpose()?.unwrap_or_default();
-            Ok(Self(Self::changed(batchplan::World::new(obstacles), changes)?))
-        }
+}
 
-        /// What an MJCF scene (`.xml`, `.mjcf`) fixes in place: the geoms of the world body and of
-        /// bodies without joints, but for named mocap bodies, which move (`World.bodies` reads
-        /// them), in the scene's frame. With `World.bodies`, every colliding shape of the file
-        /// but the robot's, each once. A robot in the same
-        /// file is left out, so a scene that includes its robot loads as what the robot plans
-        /// around. Planes become slabs below their surface, ellipsoids their bounding boxes, and
-        /// meshes distance grids of their convex hulls, as MuJoCo collides them, laid out by
-        /// `options` (`SdfOptions()` if not given). Each obstacle is named (`names`) for the body
-        /// it belongs to, or a geom of the world body by its own name, so a table is
-        /// `world.named("table")`. The world has no touches. Raises `LoadError`
-        /// naming the file where it cannot be read or understood, OpenUSD files among them:
-        /// these builds leave out the library's `usd` feature.
-        #[staticmethod]
-        #[pyo3(signature = (path, options = None))]
-        fn load(py: Python<'_>, path: PathBuf, options: Option<&SdfOptions>) -> PyResult<Self> {
-            let options = options.map(|o| o.0).unwrap_or_default();
-            py.detach(|| batchplan::World::load(path, &options))
-                .or_raise()
-                .map(Self)
-        }
+#[pymethods]
+impl World {
+    /// A world of `obstacles` (`Obstacle`s), their ids `0, 1, ..` in order.
+    #[new]
+    #[pyo3(signature = (obstacles = None))]
+    fn new(obstacles: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        let obstacles = obstacles.map(Vec::from_py).transpose()?.unwrap_or_default();
+        Ok(Self(batchplan::World::new(obstacles)))
+    }
 
-        /// What an MJCF scene (`.xml`, `.mjcf`) moves as one piece, by name, each body with its
-        /// collision shapes in its own frame, for a caller that knows where each is now, as a
-        /// simulator does: `body.at(pose)` gives a world its obstacles, with MuJoCo's pose
-        /// `Pose(data.xpos[i], data.xquat[i], scalar_first=True)`. `World.load` reads what the
-        /// file fixes in place; together they hold every colliding shape but the robot's, each
-        /// once. A body is a named body directly in the world body whose subtree has no joint but
-        /// a free joint of its own, or none on a mocap body. Its shapes are the colliding geoms of
-        /// its whole subtree, as `World.load` reads them, meshes as distance grids laid out by
-        /// `options` (`SdfOptions()` if not given). Bodies with any other joint (a door, a robot)
-        /// are not bodies, and jointless bodies that are not mocap bodies are `World.load`'s, as
-        /// is an unnamed mocap body; an unnamed free body fails the load, as it fails
-        /// `World.load`. A body without colliding geoms has no shapes. In file order. Raises
-        /// `LoadError` naming the file where it cannot be read or understood, for a free body
-        /// MuJoCo aligns with its inertial frame (`alignfree`, `<freejoint align>`), naming it,
-        /// and for OpenUSD files: these builds leave out the library's `usd` feature.
-        #[staticmethod]
-        #[pyo3(signature = (path, options = None))]
-        fn bodies<'py>(
-            py: Python<'py>,
-            path: PathBuf,
-            options: Option<&SdfOptions>,
-        ) -> PyResult<Bound<'py, PyAny>> {
-            let options = options.map(|o| o.0).unwrap_or_default();
-            py.detach(|| batchplan::World::bodies(path, &options))
-                .or_raise()?
-                .to_py(py)
-        }
+    /// Adds `obstacle` and gives its id:
+    /// `table = world.add(bp.Obstacle.cuboid(..., name="table"))`.
+    fn add(&mut self, obstacle: &Obstacle) -> usize {
+        self.0.add(obstacle.0.clone()).0
+    }
 
-        /// The indices of the obstacles named `name`, in order: empty where none is, and for `""`.
-        fn named(&self, name: &str) -> Vec<usize> {
-            self.0.named(name).into_iter().map(|obstacle| obstacle.0).collect()
-        }
+    /// Takes obstacle `id` out, as a hand picking it up does, and returns it: every other
+    /// obstacle keeps its id. Raises `InputError` for an id the world does not have.
+    fn remove(&mut self, id: usize) -> PyResult<Obstacle> {
+        self.0
+            .remove(batchplan::ObstacleId(id))
+            .or_raise()
+            .map(Obstacle)
+    }
 
-        /// A copy with `body`'s shapes added where its frame is at `pose`, named for the body
-        /// (Rust's `World::add_body`): a simulator's body where it is now.
-        fn with_body(&self, body: &Body, pose: &Pose) -> Self {
-            let mut world = self.0.clone();
-            world.add_body(&body.0, pose.0);
-            Self(world)
-        }
+    /// Obstacle `id`; a `KeyError` where the world does not have it.
+    fn __getitem__(&self, id: usize) -> PyResult<Obstacle> {
+        self.obstacle(id).cloned().map(Obstacle)
+    }
 
-        /// A copy without obstacle `obstacle`, as a hand picking it up takes it (Rust's
-        /// `World::remove`): its touches and name go with it, and those of the obstacles after
-        /// it follow them down.
-        fn without(&self, obstacle: usize) -> PyResult<Self> {
-            let mut world = self.0.clone();
-            world.remove(batchplan::ObstacleId(obstacle)).or_raise()?;
-            Ok(Self(world))
-        }
+    /// Puts `obstacle` in obstacle `id`'s place, as `world[k] = world[k].replace(touch=...)`
+    /// changes what may touch it; a `KeyError` where the world does not have `id`.
+    fn __setitem__(&mut self, id: usize, obstacle: &Obstacle) -> PyResult<()> {
+        self.obstacle(id)?;
+        self.0[batchplan::ObstacleId(id)] = obstacle.0.clone();
+        Ok(())
+    }
 
-        /// The links that touch an obstacle in every configuration, as a link turning just
-        /// above the base touches its table.
-        fn always_touching<'py>(
-            &self,
-            py: Python<'py>,
-            robot: &crate::robot::Robot,
-        ) -> PyResult<Bound<'py, PyAny>> {
-            self.0.always_touching(&robot.0).to_py(py)
-        }
+    /// How many obstacles it has.
+    fn __len__(&self) -> usize {
+        self.0.iter().count()
+    }
 
-        /// Builds a `World` directly from a live MuJoCo `(model, data)` pair: reads every
-        /// colliding geom (`contype != 0 or conaffinity != 0`) at its current `data.geom_xpos`
-        /// and `data.geom_xmat`, covering static fixtures, concave multi-geom assemblies,
-        /// cylinders, capsules, meshes (as cached convex-hull distance grids), free bodies,
-        /// mocap bodies and articulated fixtures (flaps, doors, drawers).
-        ///
-        /// Pass `robot` to omit the robot's bodies automatically, `exclude` for body or geom
-        /// names to omit (such as a currently held object), `sdf_options` for mesh grids, and
-        /// `touch` for allowed or guarded contacts.
-        #[staticmethod]
-        #[pyo3(signature = (
-            model,
-            data,
-            *,
-            robot = None,
-            exclude = None,
-            sdf_options = None,
-            touch = None
-        ))]
-        fn sync_from_mujoco(
-            model: &Bound<'_, PyAny>,
-            data: &Bound<'_, PyAny>,
-            robot: Option<&crate::robot::Robot>,
-            exclude: Option<&Bound<'_, PyAny>>,
-            sdf_options: Option<&SdfOptions>,
-            touch: Option<&Bound<'_, PyAny>>,
-        ) -> PyResult<Self> {
-            sync_mujoco_world(model, data, robot, exclude, sdf_options, touch).map(Self)
-        }
+    /// The obstacles' ids, in order.
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let ids: Vec<usize> = self.0.iter().map(|(id, _)| id.0).collect();
+        ids.into_pyobject(py)?.try_iter().map(Bound::into_any)
+    }
+
+    /// Each obstacle with its id, `(id, obstacle)`, in the order of their ids.
+    fn items(&self) -> Vec<(usize, Obstacle)> {
+        let items = self.0.iter().map(|(id, o)| (id.0, Obstacle(o.clone())));
+        items.collect()
+    }
+
+    /// The ids of the obstacles named `name`, in order: empty where none is.
+    fn named(&self, name: &str) -> Vec<usize> {
+        self.0.named(name).into_iter().map(|id| id.0).collect()
+    }
+
+    /// Adds `body`'s shapes where its frame is at `pose`, named for the body, and gives their
+    /// ids: a simulator's body where it is now.
+    fn add_body(&mut self, body: &Body, pose: &Pose) -> Vec<usize> {
+        let ids = self.0.add_body(&body.0, pose.0).into_iter();
+        ids.map(|id| id.0).collect()
+    }
+
+    /// Lets the links that touch an obstacle in every configuration touch it, as a link turning
+    /// just above the base touches its table: one `Touch` added to each such obstacle.
+    fn add_always_touching(&mut self, robot: &crate::robot::Robot) {
+        self.0.add_always_touching(&robot.0);
+    }
+
+    /// What an MJCF scene (`.xml`, `.mjcf`) fixes in place: the geoms of the world body and of
+    /// bodies without joints, but for named mocap bodies, which move (`World.bodies` reads
+    /// them), in the scene's frame. With `World.bodies`, every colliding shape of the file
+    /// but the robot's, each once. A robot in the same
+    /// file is left out, so a scene that includes its robot loads as what the robot plans
+    /// around. Planes become slabs below their surface, ellipsoids their bounding boxes, and
+    /// meshes distance grids of their convex hulls, as MuJoCo collides them, laid out by
+    /// `options` (`SdfOptions()` if not given). Each obstacle is named (`Obstacle.name`) for the
+    /// body it belongs to, or a geom of the world body by its own name, so a table is
+    /// `world.named("table")`. Nothing touches any. Raises `LoadError`
+    /// naming the file where it cannot be read or understood, OpenUSD files among them:
+    /// these builds leave out the library's `usd` feature.
+    #[staticmethod]
+    #[pyo3(signature = (path, options = None))]
+    fn load(py: Python<'_>, path: PathBuf, options: Option<&SdfOptions>) -> PyResult<Self> {
+        let options = options.map(|o| o.0).unwrap_or_default();
+        py.detach(|| batchplan::World::load(path, &options))
+            .or_raise()
+            .map(Self)
+    }
+
+    /// What an MJCF scene (`.xml`, `.mjcf`) moves as one piece, by name, each body with its
+    /// collision shapes in its own frame, for a caller that knows where each is now, as a
+    /// simulator does: `world.add_body(body, pose)` adds its shapes, with MuJoCo's pose
+    /// `Pose(data.xpos[i], data.xquat[i], scalar_first=True)`. `World.load` reads what the
+    /// file fixes in place; together they hold every colliding shape but the robot's, each
+    /// once. A body is a named body directly in the world body whose subtree has no joint but
+    /// a free joint of its own, or none on a mocap body. Its shapes are the colliding geoms of
+    /// its whole subtree, as `World.load` reads them, meshes as distance grids laid out by
+    /// `options` (`SdfOptions()` if not given), each named for the body. Bodies with any other
+    /// joint (a door, a robot) are not bodies, and jointless bodies that are not mocap bodies
+    /// are `World.load`'s, as is an unnamed mocap body; an unnamed free body fails the load, as
+    /// it fails `World.load`. A body without colliding geoms has no shapes. In file order.
+    /// Raises `LoadError` naming the file where it cannot be read or understood, for a free
+    /// body MuJoCo aligns with its inertial frame (`alignfree`, `<freejoint align>`), naming
+    /// it, and for OpenUSD files: these builds leave out the library's `usd` feature.
+    #[staticmethod]
+    #[pyo3(signature = (path, options = None))]
+    fn bodies<'py>(
+        py: Python<'py>,
+        path: PathBuf,
+        options: Option<&SdfOptions>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let options = options.map(|o| o.0).unwrap_or_default();
+        py.detach(|| batchplan::World::bodies(path, &options))
+            .or_raise()?
+            .to_py(py)
+    }
+
+    /// A `World` read from a live MuJoCo `(model, data)` pair, and the id it gave each geom:
+    /// `world, geoms = World.sync_from_mujoco(...)`, `geoms` a dict from MuJoCo geom id to
+    /// obstacle id. Reads every colliding geom (`contype != 0 or conaffinity != 0`) at its
+    /// current `data.geom_xpos` and `data.geom_xmat`, covering static fixtures, concave
+    /// multi-geom assemblies, cylinders, capsules, meshes (as cached convex-hull distance
+    /// grids), free bodies, mocap bodies and articulated fixtures (flaps, doors, drawers). Each
+    /// obstacle is named for its body, or a geom of the world body by its own name.
+    ///
+    /// Pass `robot` to omit the robot's bodies automatically, `exclude` for body or geom
+    /// names to omit (such as a currently held object), and `sdf_options` for mesh grids.
+    #[staticmethod]
+    #[pyo3(signature = (
+        model,
+        data,
+        *,
+        robot = None,
+        exclude = None,
+        sdf_options = None
+    ))]
+    fn sync_from_mujoco(
+        model: &Bound<'_, PyAny>,
+        data: &Bound<'_, PyAny>,
+        robot: Option<&crate::robot::Robot>,
+        exclude: Option<&Bound<'_, PyAny>>,
+        sdf_options: Option<&SdfOptions>,
+    ) -> PyResult<(Self, HashMap<usize, usize>)> {
+        let (world, geoms) = sync_mujoco_world(model, data, robot, exclude, sdf_options)?;
+        Ok((Self(world), geoms))
+    }
+
+    /// A copy with the same ids, for `copy.copy(world)`: what is changed in it leaves this one.
+    fn __copy__(&self) -> Self {
+        self.clone()
+    }
+
+    fn __repr__(&self) -> String {
+        format!("World({} obstacles)", self.0.iter().count())
+    }
+}
+
+impl Field for batchplan::World {
+    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        Ok(Bound::new(py, World(self.clone()))?.into_any())
+    }
+    fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Ok(value.cast::<World>()?.borrow().0.clone())
     }
 }
 
@@ -764,14 +852,15 @@ fn mat3_from_row_major_f64(m: &[f64]) -> (Mat3, Quat) {
     (rot_mat, Quat::from_mat3(&rot_mat).normalize())
 }
 
+/// The world of `model`'s colliding geoms where `data` has them, and the obstacle id each geom
+/// it added got, by geom id.
 fn sync_mujoco_world(
     model: &Bound<'_, PyAny>,
     data: &Bound<'_, PyAny>,
     robot: Option<&crate::robot::Robot>,
     exclude: Option<&Bound<'_, PyAny>>,
     sdf_options: Option<&SdfOptions>,
-    touch: Option<&Bound<'_, PyAny>>,
-) -> PyResult<batchplan::World> {
+) -> PyResult<(batchplan::World, HashMap<usize, usize>)> {
     let ngeom: usize = model.getattr("ngeom")?.extract()?;
     let nbody: usize = model.getattr("nbody")?.extract()?;
     let names_bytes: Vec<u8> = model.getattr("names")?.extract()?;
@@ -832,8 +921,8 @@ fn sync_mujoco_world(
     let mut mesh_vertadr: Option<Vec<i32>> = None;
     let mut mesh_vertnum: Option<Vec<i32>> = None;
 
-    let mut obstacles = Vec::new();
-    let mut names = Vec::new();
+    let mut world = batchplan::World::default();
+    let mut geoms = HashMap::new();
     for g in 0..ngeom {
         if geom_contype[g] == 0 && geom_conaffinity[g] == 0 {
             continue;
@@ -851,32 +940,33 @@ fn sync_mujoco_world(
         let (rot_mat, rot) = mat3_from_row_major_f64(&geom_xmat[g * 9..(g + 1) * 9]);
         let sz = &geom_size[g * 3..(g + 1) * 3];
         let obstacle = match geom_type[g] {
-            MJ_GEOM_PLANE => batchplan::Obstacle::Cuboid {
-                center: pos - rot_mat * Vec3::Z * PLANE_SLAB,
-                half_extents: Vec3::new(PLANE_EXTENT, PLANE_EXTENT, PLANE_SLAB),
-                rotation: rot,
-            },
-            MJ_GEOM_SPHERE => batchplan::Obstacle::Sphere {
-                center: pos,
-                radius: sz[0] as f32,
-            },
-            MJ_GEOM_CAPSULE => batchplan::Obstacle::Capsule {
-                center: pos,
-                rotation: rot,
-                radius: sz[0] as f32,
-                half_length: sz[1] as f32,
-            },
-            MJ_GEOM_ELLIPSOID | MJ_GEOM_BOX => batchplan::Obstacle::Cuboid {
-                center: pos,
-                half_extents: Vec3::new(sz[0] as f32, sz[1] as f32, sz[2] as f32),
-                rotation: rot,
-            },
-            MJ_GEOM_CYLINDER => batchplan::Obstacle::Cylinder {
-                center: pos,
-                rotation: rot,
-                radius: sz[0] as f32,
-                half_height: sz[1] as f32,
-            },
+            MJ_GEOM_PLANE => batchplan::Obstacle::new(
+                batchplan::Shape::Cuboid {
+                    half_extents: Vec3::new(PLANE_EXTENT, PLANE_EXTENT, PLANE_SLAB),
+                },
+                batchplan::Pose::new(pos - rot_mat * Vec3::Z * PLANE_SLAB, rot),
+            ),
+            MJ_GEOM_SPHERE => batchplan::Obstacle::sphere(pos, sz[0] as f32),
+            MJ_GEOM_CAPSULE => batchplan::Obstacle::new(
+                batchplan::Shape::Capsule {
+                    radius: sz[0] as f32,
+                    half_length: sz[1] as f32,
+                },
+                batchplan::Pose::new(pos, rot),
+            ),
+            MJ_GEOM_ELLIPSOID | MJ_GEOM_BOX => batchplan::Obstacle::new(
+                batchplan::Shape::Cuboid {
+                    half_extents: Vec3::new(sz[0] as f32, sz[1] as f32, sz[2] as f32),
+                },
+                batchplan::Pose::new(pos, rot),
+            ),
+            MJ_GEOM_CYLINDER => batchplan::Obstacle::new(
+                batchplan::Shape::Cylinder {
+                    radius: sz[0] as f32,
+                    half_height: sz[1] as f32,
+                },
+                batchplan::Pose::new(pos, rot),
+            ),
             MJ_GEOM_MESH => {
                 if mesh_vert.is_none() {
                     mesh_vert = Some(MeshVerts::load(model)?);
@@ -888,11 +978,10 @@ fn sync_mujoco_world(
                 let num = mesh_vertnum.as_ref().expect("loaded")[mid] as usize;
                 let raw = mesh_vert.as_ref().expect("loaded").slice(adr, num);
                 let grid = cached_hull_grid_f32(raw, sdf_opts)?;
-                batchplan::Obstacle::Sdf {
-                    grid,
-                    center: pos,
-                    rotation: rot,
-                }
+                batchplan::Obstacle::new(
+                    batchplan::Shape::Sdf { grid },
+                    batchplan::Pose::new(pos, rot),
+                )
             }
             other => {
                 return Err(crate::error::InputError::new_err(format!(
@@ -906,18 +995,13 @@ fn sync_mujoco_world(
         } else {
             gname
         };
-        obstacles.push(obstacle);
-        names.push(label.to_string());
+        let obstacle = match label {
+            "" => obstacle,
+            label => obstacle.named(label),
+        };
+        geoms.insert(g, world.add(obstacle).0);
     }
-    let touches = touch
-        .map(Vec::<batchplan::Touch>::from_py)
-        .transpose()?
-        .unwrap_or_default();
-    Ok(batchplan::World {
-        obstacles,
-        touch: touches,
-        names,
-    })
+    Ok((world, geoms))
 }
 
 /// Reads a MuJoCo body's live world pose and all colliding geoms of that body (and its subtree
@@ -1003,27 +1087,27 @@ pub(crate) fn mujoco_body_shapes(
         let in_body = inv_body.mul_pose(gpose);
         let sz = &geom_size[g * 3..(g + 1) * 3];
         let shape = match geom_type[g] {
-            MJ_GEOM_SPHERE => batchplan::Obstacle::Sphere {
-                center: in_body.position,
-                radius: sz[0] as f32,
-            },
-            MJ_GEOM_CAPSULE => batchplan::Obstacle::Capsule {
-                center: in_body.position,
-                rotation: in_body.rotation,
-                radius: sz[0] as f32,
-                half_length: sz[1] as f32,
-            },
-            MJ_GEOM_ELLIPSOID | MJ_GEOM_BOX => batchplan::Obstacle::Cuboid {
-                center: in_body.position,
-                half_extents: Vec3::new(sz[0] as f32, sz[1] as f32, sz[2] as f32),
-                rotation: in_body.rotation,
-            },
-            MJ_GEOM_CYLINDER => batchplan::Obstacle::Cylinder {
-                center: in_body.position,
-                rotation: in_body.rotation,
-                radius: sz[0] as f32,
-                half_height: sz[1] as f32,
-            },
+            MJ_GEOM_SPHERE => batchplan::Obstacle::sphere(in_body.position, sz[0] as f32),
+            MJ_GEOM_CAPSULE => batchplan::Obstacle::new(
+                batchplan::Shape::Capsule {
+                    radius: sz[0] as f32,
+                    half_length: sz[1] as f32,
+                },
+                batchplan::Pose::new(in_body.position, in_body.rotation),
+            ),
+            MJ_GEOM_ELLIPSOID | MJ_GEOM_BOX => batchplan::Obstacle::new(
+                batchplan::Shape::Cuboid {
+                    half_extents: Vec3::new(sz[0] as f32, sz[1] as f32, sz[2] as f32),
+                },
+                batchplan::Pose::new(in_body.position, in_body.rotation),
+            ),
+            MJ_GEOM_CYLINDER => batchplan::Obstacle::new(
+                batchplan::Shape::Cylinder {
+                    radius: sz[0] as f32,
+                    half_height: sz[1] as f32,
+                },
+                batchplan::Pose::new(in_body.position, in_body.rotation),
+            ),
             MJ_GEOM_MESH => {
                 if mesh_vert.is_none() {
                     mesh_vert = Some(MeshVerts::load(model)?);

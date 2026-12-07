@@ -6,7 +6,7 @@ use std::io::BufWriter;
 use std::path::Path;
 use std::sync::Arc;
 
-use batchplan::{Obstacle, Robot, SdfGrid, World};
+use batchplan::{Robot, SdfGrid, Shape, World};
 use bytemuck::Pod;
 use serde_json::{Map, Value, json};
 
@@ -163,25 +163,22 @@ pub fn export(
 }
 
 /// Worlds as JSON with each distance grid written once: `{"grids": [...], "worlds": [...]}`,
-/// where an `sdf` obstacle names its grid by index.
+/// each world's obstacles as batchplan serializes them, by id (`null` for one taken out), where
+/// an `sdf` obstacle names its grid by index.
 #[expect(
     clippy::wildcard_enum_match_arm,
-    reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+    reason = "`Shape` is non-exhaustive: a match on it outside its crate needs a wildcard"
 )]
 pub(crate) fn worlds_json(worlds: &[World]) -> serde_json::Result<Value> {
     let mut grids: Vec<&Arc<SdfGrid>> = vec![];
     let worlds = worlds
         .iter()
         .map(|w| {
-            let obstacles = w
-                .obstacles
-                .iter()
-                .map(|o| match o {
-                    Obstacle::Sdf {
-                        grid,
-                        center,
-                        rotation,
-                    } => {
+            let mut obstacles = vec![];
+            for (id, o) in w.iter() {
+                obstacles.resize(id.0, Value::Null);
+                obstacles.push(match &o.shape {
+                    Shape::Sdf { grid } => {
                         let index = grids
                             .iter()
                             .position(|g| Arc::ptr_eq(g, grid))
@@ -189,21 +186,19 @@ pub(crate) fn worlds_json(worlds: &[World]) -> serde_json::Result<Value> {
                                 grids.push(grid);
                                 grids.len() - 1
                             });
-                        Ok(json!({
-                            "type": "sdf",
-                            "grid": index,
-                            "center": center,
-                            "rotation": rotation,
-                        }))
+                        let mut sdf = json!({ "type": "sdf", "grid": index, "pose": o.pose });
+                        if let Some(name) = &o.name {
+                            sdf["name"] = json!(name);
+                        }
+                        if !o.touch.is_empty() {
+                            sdf["touch"] = serde_json::to_value(&o.touch)?;
+                        }
+                        sdf
                     }
-                    o => serde_json::to_value(o),
-                })
-                .collect::<serde_json::Result<Vec<_>>>()?;
-            let mut world = json!({ "obstacles": obstacles });
-            if !w.touch.is_empty() {
-                world["touch"] = serde_json::to_value(&w.touch)?;
+                    _ => serde_json::to_value(o)?,
+                });
             }
-            Ok(world)
+            Ok(json!({ "obstacles": obstacles }))
         })
         .collect::<serde_json::Result<Vec<_>>>()?;
     let grids: Vec<&SdfGrid> = grids.into_iter().map(Arc::as_ref).collect();

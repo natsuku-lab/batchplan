@@ -18,8 +18,8 @@ use crate::robot::Robot;
 use crate::task::{
     self, Candidate, Extras, Giver, Leg, Steps, TaskFailure, TaskOptions, TaskPlan, TaskStep,
 };
-use crate::types::{Hand, ObstacleId, Pose, WorldId};
-use crate::world::Touch;
+use crate::types::{Hand, Pose, WorldId};
+use crate::world::{Obstacle, Touch};
 
 /// One hand passing the object it holds to another hand of the same robot: both hands meet with
 /// it, the taker moves in to its grasp, and once the taker's gripper closes and the giver's
@@ -194,13 +194,16 @@ pub fn handover(
             touching.extend(task::fingers(robot, t.to));
             for &meeting in &t.meetings {
                 let mut w = worlds[t.world.0].clone();
-                let first = w.obstacles.len();
-                w.obstacles.extend(t.held.shapes_at(meeting));
-                let shapes = first..w.obstacles.len();
-                w.touch
-                    .extend(shapes.map(|k| Touch::new(ObstacleId(k), touching.iter().copied())));
+                for shape in t.held.shapes_at(meeting) {
+                    w.add(Obstacle {
+                        touch: vec![Touch::new(touching.iter().copied())],
+                        ..shape
+                    });
+                }
                 // What rides on it stands with it, touched by no hand.
-                w.obstacles.extend(t.held.carried_at(meeting));
+                for rider in t.held.carried_at(meeting) {
+                    w.add(rider);
+                }
                 meetings.push(w);
             }
         }
@@ -245,7 +248,7 @@ pub fn handover(
         let meeting = |c: &Candidate| {
             let t = &tasks[c.task];
             Extras {
-                obstacles: worlds[t.world.0].obstacles.len(),
+                obstacles: worlds[t.world.0].next_id().0,
                 shapes: 1 + t.held.parts.len(),
                 riders: t.held.carries.len(),
             }

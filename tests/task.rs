@@ -14,9 +14,9 @@ use batchplan::{
     CandidateStop, CollisionModel, CollisionWeights, Contact, Device, Error, Gripper,
     GripperCalibration, Hand, HandConstraint, Held, Hold, IkFailure, IkOptions, IkProblem,
     Inertial, Obstacle, ObstacleId, Pick, Place, Pose, Pull, Release, Robot, RobotOptions,
-    RobotPart, SdfGrid, ShapeGraspOptions, Surface, SurfaceGraspOptions, TaskFailure, TaskOptions,
-    TaskPlan, TaskStep, ToolPathStop, TorqueOptions, Touch, Trajectory, World, WorldId, WorldPart,
-    Worlds,
+    RobotPart, SdfGrid, Shape, ShapeGraspOptions, Surface, SurfaceGraspOptions, TaskFailure,
+    TaskOptions, TaskPlan, TaskStep, ToolPathStop, TorqueOptions, Touch, Trajectory, World,
+    WorldId, WorldPart, Worlds,
 };
 use glam::{Mat3, Quat, Vec3};
 
@@ -235,9 +235,9 @@ fn a_pick_uses_the_free_grasp_found_without_the_push() {
         Obstacle::sphere(at.position + 0.025 * Vec3::Z, 0.01),
     ]);
     let mut touching = world.clone();
-    touching
+    touching[ObstacleId(0)]
         .touch
-        .push(Touch::new(ObstacleId(0), robot.hand_links(Hand(0))));
+        .push(Touch::new(robot.hand_links(Hand(0))));
     let o = TaskOptions {
         ik: IkOptions {
             seeds: 1,
@@ -312,8 +312,9 @@ fn a_pick_uses_the_free_grasp_found_without_the_push() {
         let place = Place::new(task.start.clone(), wider, vec![at]);
         let placed = batchplan::place(&device, &lifted, &[place], &o).unwrap();
         let stop = placed[0].as_ref().unwrap_err();
+        // The ball keeps its id in the world the object left.
         assert!(
-            all_stop(stop, TaskStep::Reach, Some(ObstacleId(0))),
+            all_stop(stop, TaskStep::Reach, Some(ObstacleId(1))),
             "{stop:?}"
         );
         let hits_ball = |c: &Contact| matches!(c, Contact::World { part, .. } if *part == RobotPart::Held(held.hand));
@@ -483,7 +484,7 @@ fn a_task_none_of_whose_grasps_gets_through_says_where_and_why_each_stopped() {
     assert_eq!((f.candidates.len(), f.at(TaskStep::Reach)), (3, 3), "{f}");
     // A box beyond the arm's reach.
     let mut far = scene(vec![]);
-    far.obstacles[BOX.0] = Obstacle::cuboid(Vec3::new(1.4, 0.2, HALF.z), HALF);
+    far[BOX] = Obstacle::cuboid(Vec3::new(1.4, 0.2, HALF.z), HALF);
     let f = pick_in(&device, far, tops(), &o).unwrap_err();
     let out = |s: &ToolPathStop| matches!(s, ToolPathStop::Unreachable { .. });
     assert!(stops(&f, TaskStep::Reach, out), "{f}");
@@ -603,17 +604,12 @@ fn a_held_object_sits_in_the_hand_as_its_grasp_holds_it() {
         let attached = held.attachment(&robot).unwrap();
         assert_eq!(attached.link, "ee_link");
         assert_eq!(attached.touch_links, robot.hand_links(Hand(0)));
-        let Obstacle::Cuboid {
-            center,
-            half_extents,
-            rotation,
-        } = attached.shapes[0]
-        else {
+        let Shape::Cuboid { half_extents } = attached.shapes[0].shape else {
             panic!("a box stays a box: {:?}", attached.shapes[0]);
         };
         assert_eq!(half_extents, HALF);
         // With the hand where the grasp holds the object, the shape is where the object is.
-        let at = object.mul_pose(grasp).mul_pose(Pose::new(center, rotation));
+        let at = object.mul_pose(grasp).mul_pose(attached.shapes[0].pose);
         assert!(at.position.distance(object.position) < 1e-5, "{at:?}");
         assert!(at.rotation.angle_between(object.rotation) < 1e-4, "{at:?}");
     }
@@ -627,14 +623,14 @@ fn the_fingers_may_touch_what_they_grasp_and_the_palm_may_not() {
     // A box as wide as the fingers open, which they touch closing across it.
     let wide = Vec3::new(HALF.x, 0.04, HALF.z);
     let mut world = scene(vec![]);
-    world.obstacles[BOX.0] = Obstacle::cuboid(Vec3::new(0.45, 0.2, wide.z), wide);
+    world[BOX] = Obstacle::cuboid(Vec3::new(0.45, 0.2, wide.z), wide);
     let plans = pick_in(&device, world, pick_from(&robot, vec![top_across()]), &o).unwrap();
     plans[0].approach.check(&robot).unwrap();
     // A tall box held 2 cm into its top, and 5.5 cm in, deeper than the fingers reach below the
     // palm.
     let tall = Vec3::new(HALF.x, HALF.y, 0.08);
     let mut world = scene(vec![]);
-    world.obstacles[BOX.0] = Obstacle::cuboid(Vec3::new(0.45, 0.2, tall.z), tall);
+    world[BOX] = Obstacle::cuboid(Vec3::new(0.45, 0.2, tall.z), tall);
     let at_depth = |depth: f32| Pose::new(Vec3::Z * (tall.z - depth), top_across().rotation);
     let task = |depth| pick_from(&robot, vec![at_depth(depth)]);
     pick_in(&device, world.clone(), task(0.02), &o).unwrap();
@@ -679,11 +675,10 @@ fn a_picked_box_is_set_down_where_there_is_room() {
         assert_eq!(plan.candidate, 1, "{name}");
         assert_eq!(
             plan.placed,
-            Some(Obstacle::Cuboid {
-                center: second.position,
-                half_extents: HALF,
-                rotation: second.rotation,
-            })
+            Some(Obstacle::new(
+                Shape::Cuboid { half_extents: HALF },
+                Pose::new(second.position, second.rotation)
+            ))
         );
         assert!(plan.held.is_none());
         let n = robot.dof();
@@ -1054,7 +1049,7 @@ fn a_support_listed_after_the_object_is_renumbered_with_it() {
 fn a_place_names_the_object_it_sets_down_after_its_worlds_obstacles() {
     let robot = common::panda().unwrap();
     let device = Device::cpu(&robot).unwrap();
-    let world = World::new(vec![scene(vec![]).obstacles[TABLE.0].clone()]);
+    let world = World::new(vec![scene(vec![])[TABLE].clone()]);
     let tall = Vec3::new(HALF.x, HALF.y, 0.06);
     let held = Held {
         parts: vec![],
@@ -1098,7 +1093,7 @@ fn a_place_names_the_object_it_sets_down_after_its_worlds_obstacles() {
     let o = TaskOptions::default();
     let wide = Vec3::new(HALF.x, 0.04, HALF.z);
     let mut world = scene(vec![]);
-    world.obstacles[BOX.0] = Obstacle::cuboid(Vec3::new(0.45, 0.2, wide.z), wide);
+    world[BOX] = Obstacle::cuboid(Vec3::new(0.45, 0.2, wide.z), wide);
     let picked = pick_in(
         &device,
         world.clone(),
@@ -1154,7 +1149,7 @@ fn placing_above_a_rest_returns_its_landing_and_the_checked_fall() {
         let plan = run(&task).unwrap().remove(0).unwrap().remove(0);
         assert_eq!(plan.candidate, 40);
         let landed = plan.placed.as_ref().unwrap();
-        assert!(landed.pose().position.distance(rest.position) < 1e-6);
+        assert!(landed.pose.position.distance(rest.position) < 1e-6);
         let [swept] = &plan.falling[..] else {
             panic!("one object falls: {:?}", plan.falling);
         };
@@ -1167,7 +1162,7 @@ fn placing_above_a_rest_returns_its_landing_and_the_checked_fall() {
         };
         let exact = run(&on).unwrap().remove(0).unwrap().remove(0);
         assert!(exact.falling.is_empty());
-        assert_eq!(exact.placed.unwrap().pose(), release);
+        assert_eq!(exact.placed.unwrap().pose, release);
         assert_eq!(exact.approach.control_points, plan.approach.control_points);
         for invalid in [f32::NAN, -drop] {
             assert!(matches!(
@@ -1202,7 +1197,7 @@ fn a_held_object_collides_where_its_grasp_holds_it() {
     };
     let slab = Obstacle::cuboid(Vec3::new(0.45, 0.2, 0.35), Vec3::new(0.05, 0.05, 0.01));
     let cube = scene(vec![]);
-    let table = cube.obstacles[TABLE.0].clone();
+    let table = cube[TABLE].clone();
     let lift = |more: Vec<Obstacle>| {
         let mut obstacles = vec![table.clone(), bar.clone()];
         obstacles.extend(more);
@@ -1284,11 +1279,11 @@ fn ik_takes_the_solution_nearest_the_start() {
         (first != nearest).then(|| nearest.to_vec())
     };
     let last = |t: &Trajectory| t.control_points[t.control_points.len() - n..].to_vec();
-    let at = world.obstacles[BOX.0].pose().mul_pose(top());
+    let at = world[BOX].pose.mul_pose(top());
     let mut touching = world.clone();
-    touching
+    touching[BOX]
         .touch
-        .push(Touch::new(BOX, robot.finger_links(Hand(0))));
+        .push(Touch::new(robot.finger_links(Hand(0))));
     let (picked, nearest) = (0..100)
         .find_map(|_| {
             let start = around(robot.default_q());
@@ -1399,7 +1394,7 @@ fn reach(o: &ShapeGraspOptions) -> f32 {
 /// The lowest of a grasp's frame and its open fingertips, [`reach`] past the frame and the hand's
 /// loaded gap apart, with `object` placed as it stands.
 fn lowest(object: &Obstacle, grasp: &Pose, o: &ShapeGraspOptions) -> f32 {
-    let at = object.pose().mul_pose(*grasp);
+    let at = object.pose.mul_pose(*grasp);
     let (out, closing) = (at.rotation * Vec3::Z, at.rotation * Vec3::Y);
     let open = hand().opening();
     let fingers =
@@ -1417,7 +1412,7 @@ fn grasps_keep_the_hand_above_the_floor_or_say_why_there_are_none() {
         ..ShapeGraspOptions::default()
     };
     let grasps = batchplan::grasps(&cube, hand(), &o).unwrap();
-    let at = cube.pose();
+    let at = cube.pose;
     let height = |g: &Pose, reach: f32| {
         at.mul_pose(*g).position.z + (at.rotation * g.rotation * Vec3::Z).z * reach
     };
@@ -1513,7 +1508,7 @@ fn turned_grasps_are_square_ones_turned_about_their_closing_line_over_the_floor(
                         && (g.rotation * Vec3::Y).distance(y) < 1e-5
                         && (g.rotation * Vec3::Z).distance(out) < 1e-5
                 };
-                let up = (object.pose().rotation * out).z;
+                let up = (object.pose.rotation * out).z;
                 if let Some(g) = kept.next_if(twin) {
                     twins += 1;
                     let low = lowest(&object, g, &o);
@@ -1526,7 +1521,7 @@ fn turned_grasps_are_square_ones_turned_about_their_closing_line_over_the_floor(
                         s.position,
                         Quat::from_mat3(&Mat3::from_cols(y.cross(out), y, out)),
                     );
-                    let at = object.pose().mul_pose(g);
+                    let at = object.pose.mul_pose(g);
                     let palm = spheres.iter().filter(|sphere| !sphere.finger);
                     let palm_under = palm
                         .map(|sphere| (at.position + at.rotation * sphere.center).z - sphere.radius)
@@ -1603,7 +1598,7 @@ fn over_a_floor_the_open_fingers_stand_the_loaded_gap_apart() {
     let found = batchplan::grasps(&tilted, &gripper, &o).unwrap();
     // The lowest of a grasp's frame and its open fingertips, the fingers `apart`.
     let lowest = |g: &Pose, apart: f32| {
-        let at = tilted.pose().mul_pose(*g);
+        let at = tilted.pose.mul_pose(*g);
         let (out, closing) = (at.rotation * Vec3::Z, at.rotation * Vec3::Y);
         let tips = [1.0, -1.0].map(|side| at.position + out * tip + closing * side * apart / 2.0);
         tips.iter().map(|p| p.z).fold(at.position.z, f32::min)
@@ -1614,7 +1609,7 @@ fn over_a_floor_the_open_fingers_stand_the_loaded_gap_apart() {
         "{found:?}"
     );
     let at_the_floor = found.iter().filter(|g| {
-        let down = (tilted.pose().rotation * g.rotation * Vec3::Z).z;
+        let down = (tilted.pose.rotation * g.rotation * Vec3::Z).z;
         down < -0.5
             && (lowest(g, open) - floor).abs() < 1e-5
             && lowest(g, gripper.capacity()) > floor + 1e-3
@@ -1661,7 +1656,7 @@ fn every_grasp_from_above_over_a_floor_keeps_the_overlap_in_the_object() {
         assert!(
             grasps
                 .iter()
-                .all(|g| (flat.pose().mul_pose(*g).position.z - (0.008 - depth)).abs() < 1e-5),
+                .all(|g| (flat.pose.mul_pose(*g).position.z - (0.008 - depth)).abs() < 1e-5),
             "floor {floor}: {grasps:?}"
         );
     }
@@ -1696,7 +1691,7 @@ fn every_grasp_from_above_over_a_floor_keeps_the_overlap_in_the_object() {
         ..ShapeGraspOptions::default()
     };
     let grasps = batchplan::grasps(&tilted, hand(), &o).unwrap_or_default();
-    let at = tilted.pose();
+    let at = tilted.pose;
     let far = grasps
         .iter()
         .map(|g| at.mul_pose(*g).position.distance(at.position))
@@ -1716,7 +1711,7 @@ fn every_grasp_from_above_over_a_floor_keeps_the_overlap_in_the_object() {
         let object = can(tilt);
         let grasps = batchplan::grasps(&object, hand(), &o).unwrap();
         let level = grasps.iter().filter(|g| {
-            let z = object.pose().rotation * g.rotation * Vec3::Z;
+            let z = object.pose.rotation * g.rotation * Vec3::Z;
             z.z.abs() < 0.5
         });
         level.count()
@@ -1737,7 +1732,7 @@ fn every_grasp_from_above_over_a_floor_keeps_the_overlap_in_the_object() {
         .map(|s| s.radius - s.center.z)
         .fold(0.0, f32::max);
     let palm_under = |object: &Obstacle, g: &Pose| {
-        let at = object.pose().mul_pose(*g);
+        let at = object.pose.mul_pose(*g);
         let palm = spheres.iter().filter(|s| !s.finger);
         palm.map(|s| (at.position + at.rotation * s.center).z - s.radius)
             .any(|bottom| bottom < floor)
@@ -1748,7 +1743,7 @@ fn every_grasp_from_above_over_a_floor_keeps_the_overlap_in_the_object() {
         let every = ShapeGraspOptions { floor: None, ..o };
         let all = batchplan::grasps(&object, hand(), &every).unwrap();
         let kept = batchplan::grasps(&object, hand(), &o).unwrap();
-        let up = |g: &Pose| (object.pose().rotation * g.rotation * Vec3::Z).z;
+        let up = |g: &Pose| (object.pose.rotation * g.rotation * Vec3::Z).z;
         let same = |a: &Pose, b: &Pose| {
             a.position.distance(b.position) < 1e-5 && a.rotation.angle_between(b.rotation) < 1e-5
         };
@@ -1783,7 +1778,7 @@ fn every_grasp_from_above_over_a_floor_keeps_the_overlap_in_the_object() {
     let top = 0.0185;
     assert!(top - reach(&o) < 0.005 && top - 0.005 > o.overlap);
     let grasps = batchplan::grasps(&object, hand(), &o).unwrap();
-    let at = object.pose();
+    let at = object.pose;
     let height = |g: &Pose, reach: f32| {
         at.mul_pose(*g).position.z + (at.rotation * g.rotation * Vec3::Z).z * reach
     };
@@ -1841,7 +1836,7 @@ fn a_flat_package_on_a_table_is_picked_from_above_by_its_top() {
             )
         })
     };
-    let world = World::new(vec![scene(vec![]).obstacles[TABLE.0].clone(), object]);
+    let world = World::new(vec![scene(vec![])[TABLE].clone(), object]);
     for device in common::devices(&robot) {
         let name = device.name();
         let worlds = device.upload(std::slice::from_ref(&world)).unwrap();
@@ -1876,7 +1871,7 @@ fn a_flat_package_on_a_table_is_picked_from_above_by_its_top() {
         "the fingertips reach {tip} m past the frame"
     );
     let cube = Obstacle::cuboid(Vec3::new(0.45, 0.1, half), Vec3::splat(half));
-    let world = World::new(vec![scene(vec![]).obstacles[TABLE.0].clone(), cube.clone()]);
+    let world = World::new(vec![scene(vec![])[TABLE].clone(), cube.clone()]);
     let worlds = device.upload(&[world]).unwrap();
     let pick = |grasps: Vec<Pose>| {
         let task = Pick {
@@ -1918,7 +1913,7 @@ fn a_bar_over_a_plate_is_gripped_tilted_with_the_open_fingers_kept_off_the_plate
     };
     let grasps = batchplan::grasps(&bar, hand(), &o).unwrap();
     assert!(grasps.iter().all(|g| lowest(&bar, g, &o) >= floor - 1e-5));
-    let down = |g: &Pose| (bar.pose().rotation * g.rotation * Vec3::Z).z;
+    let down = |g: &Pose| (bar.pose.rotation * g.rotation * Vec3::Z).z;
     let tilted: Vec<Pose> = grasps
         .iter()
         .copied()
@@ -1931,7 +1926,7 @@ fn a_bar_over_a_plate_is_gripped_tilted_with_the_open_fingers_kept_off_the_plate
             .iter()
             .all(|g| (lowest(&bar, g, &o) - floor).abs() < 1e-5)
     );
-    let world = World::new(vec![scene(vec![]).obstacles[TABLE.0].clone(), bar]);
+    let world = World::new(vec![scene(vec![])[TABLE].clone(), bar]);
     for device in common::devices(&robot) {
         let worlds = device.upload(std::slice::from_ref(&world)).unwrap();
         let task = Pick {
@@ -1968,7 +1963,7 @@ fn place_poses_turn_an_object_onto_itself() {
             assert!(axis.distance(at.rotation * Vec3::Z) < 1e-5, "{object:?}");
         }
         // The shape lands on itself: a corner of its box goes to a corner.
-        if let Obstacle::Cuboid { half_extents, .. } = object {
+        if let Shape::Cuboid { half_extents } = object.shape {
             for p in &poses {
                 let corner = p.rotation * half_extents;
                 let local = at.rotation.inverse() * corner;
@@ -1999,19 +1994,16 @@ fn all_stop(f: &TaskFailure, step: TaskStep, with: Option<ObstacleId>) -> bool {
 /// they may touch the ball alone.
 fn stepped(robot: &Robot, mut base: World, start: &[f32], post: ObstacleId) -> [World; 3] {
     let hand = robot.ee_pose(start, Hand(0));
-    base.obstacles.push(Obstacle::sphere(
+    let ball = base.add(Obstacle::sphere(
         hand.position + hand.rotation * Vec3::Y * 0.05,
         0.015,
     ));
-    let ball = ObstacleId(base.obstacles.len() - 1);
     let links = robot.hand_links(Hand(0));
     let mut loose = base.clone();
-    loose.touch = vec![
-        Touch::new(post, links.clone()),
-        Touch::new(ball, links.clone()),
-    ];
+    loose[post].touch = vec![Touch::new(links.clone())];
+    loose[ball].touch = vec![Touch::new(links.clone())];
     let mut past_the_ball = base.clone();
-    past_the_ball.touch = vec![Touch::new(ball, links)];
+    past_the_ball[ball].touch = vec![Touch::new(links)];
     [base, loose, past_the_ball]
 }
 
@@ -2096,7 +2088,8 @@ fn each_step_runs_in_the_world_its_task_names() {
         // Set down again where it stood, from the same start: the same finger on the same post
         // and in the same ball, which the box in the hand keeps clear of.
         let lifted = picked.swap_remove(0).unwrap().swap_remove(0);
-        let (the_post, ball) = (ObstacleId(1), ObstacleId(2));
+        // The post keeps its id without the box, and the ball takes the next.
+        let (the_post, ball) = (ObstacleId(2), ObstacleId(3));
         let mut after = scene(vec![post()]);
         after.remove(BOX).unwrap();
         let worlds = stepped(&robot, after, robot.default_q(), the_post);
@@ -2845,16 +2838,15 @@ fn a_place_lets_go_as_wide_as_it_has_room_to() {
     let before = scene(vec![post(1.0), post(-1.0)]);
     let mut after = before.clone();
     let object = after.remove(BOX).unwrap().placed(Pose::IDENTITY);
-    // Without the box, as the places see it: the table, then the posts.
-    let posts = [ObstacleId(1), ObstacleId(2)];
+    // Without the box, as the places see it: the table and the posts, which keep their ids.
+    let posts = [ObstacleId(2), ObstacleId(3)];
     // Something in the hand's way where it lets go: in place of a post, for a move away in a
     // world of its own, and beside both, for a release that cannot be reached.
     let block = Obstacle::cuboid(spot + Vec3::Z * 0.16, Vec3::splat(0.03));
     let mut backing = after.clone();
-    backing.obstacles[posts[1].0] = block.clone();
+    backing[posts[1]] = block.clone();
     let mut taken = after.clone();
-    taken.obstacles.push(block);
-    let the_block = ObstacleId(taken.obstacles.len() - 1);
+    let the_block = taken.add(block);
     let o = TaskOptions::default();
     let open = vec![fingers(0.04), fingers(0.03), fingers(0.02), fingers(0.01)];
     for device in common::devices(&robot) {
@@ -3022,17 +3014,17 @@ fn a_place_lets_go_as_wide_as_it_has_room_to() {
 fn gripping_one_part_lifts_the_whole_body_and_keeps_its_neighbors() {
     let robot = common::panda().unwrap();
     let device = Device::cpu(&robot).unwrap();
-    let body = scene(vec![]).obstacles[BOX.0].clone();
-    let center = body.pose().position;
+    let body = scene(vec![])[BOX].clone();
+    let center = body.pose.position;
     let patch =
         Obstacle::cuboid(center + 0.015 * Vec3::Z, Vec3::new(HALF.x, HALF.y, 0.015)).placed(
             Pose::new(center + Vec3::Z * 0.015, Quat::from_rotation_z(PI)),
         );
     let rest = Obstacle::cuboid(center - 0.015 * Vec3::Z, Vec3::new(HALF.x, HALF.y, 0.015));
-    let table = scene(vec![]).obstacles[TABLE.0].clone();
-    let grasp = body.pose().mul_pose(top());
-    let local = patch.pose().inverse().mul_pose(grasp);
-    let mut patch_pose = patch.pose();
+    let table = scene(vec![])[TABLE].clone();
+    let grasp = body.pose.mul_pose(top());
+    let local = patch.pose.inverse().mul_pose(grasp);
+    let mut patch_pose = patch.pose;
     patch_pose.rotation *= 1.0008;
     let patch = patch.placed(patch_pose);
     let local = Pose::new(local.position, local.rotation * 1.0008);
@@ -3051,8 +3043,16 @@ fn gripping_one_part_lifts_the_whole_body_and_keeps_its_neighbors() {
     };
     let mut world = World::new(vec![rest, patch, table.clone()]);
     let after = task.lift_world(&world).unwrap();
-    assert_eq!(after.obstacles, [table]);
-    assert_eq!(after.touch, [Touch::held(ObstacleId(0), Hand(0))]);
+    let resting = Obstacle {
+        touch: vec![Touch::held(Hand(0))],
+        ..table
+    };
+    let kept: Vec<(ObstacleId, &Obstacle)> = after.iter().collect();
+    assert_eq!(
+        kept,
+        [(ObstacleId(2), &resting)],
+        "the table alone stays, by its id, what the hand holds free to rest on it"
+    );
     // Overlapping indices erase collidable material or leave a support pointing at another
     // obstacle. Check the step world on its own and before planning.
     let uploaded = device.upload(std::slice::from_ref(&world)).unwrap();
@@ -3080,7 +3080,7 @@ fn gripping_one_part_lifts_the_whole_body_and_keeps_its_neighbors() {
     assert!(held.grasp.rotation.dot(top().rotation).abs() > 0.99999);
 
     // A lid over the contact part stops the lifted body; it is still obstacle 3 in diagnostics.
-    world.obstacles.push(Obstacle::cuboid(
+    world.add(Obstacle::cuboid(
         Vec3::new(0.45, 0.2, 0.068),
         Vec3::new(0.01, 0.015, 0.004),
     ));
@@ -3111,18 +3111,15 @@ fn an_object_of_two_shapes_is_gripped_across_them_and_set_down_whole() {
     let robot = common::panda().unwrap();
     let device = Device::cpu(&robot).unwrap();
     let o = TaskOptions::default();
-    let whole = scene(vec![]).obstacles[BOX.0].clone();
-    let center = whole.pose().position;
+    let whole = scene(vec![])[BOX].clone();
+    let center = whole.pose.position;
     let half = Vec3::new(HALF.x / 2.0, HALF.y, HALF.z);
     let left = Obstacle::cuboid(center - Vec3::X * half.x, half);
     let right = Obstacle::cuboid(center + Vec3::X * half.x, half);
     let mut world = scene(vec![left.clone()]);
-    world.obstacles[BOX.0] = right.clone();
+    world[BOX] = right.clone();
     // `top` closes along x, a finger in each half.
-    let grasp = right
-        .pose()
-        .inverse()
-        .mul_pose(whole.pose().mul_pose(top()));
+    let grasp = right.pose.inverse().mul_pose(whole.pose.mul_pose(top()));
     let fingers = |at: f32| -> HashMap<String, f32> {
         [("panda_finger_joint1", at), ("panda_finger_joint2", at)]
             .map(|(joint, at)| (joint.to_string(), at))
@@ -3133,15 +3130,16 @@ fn an_object_of_two_shapes_is_gripped_across_them_and_set_down_whole() {
         grasps: locked_at(&[Hold::from(grasp)], [fingers(0.01)]),
         ..pick_from(&robot, vec![])
     };
-    let table = world.obstacles[TABLE.0].clone();
+    let table = world[TABLE].clone();
     let after = task.lift_world(&world).unwrap();
-    assert_eq!(after.obstacles, [table]);
+    let kept: Vec<(ObstacleId, &Shape)> = after.iter().map(|(id, o)| (id, &o.shape)).collect();
+    assert_eq!(kept, [(TABLE, &table.shape)], "the table alone stays");
     // Where the right half is set down first, a block only the left half meets, beside the
     // fingers.
-    let first = right.pose().position - Vec3::Y * 0.4;
+    let first = right.pose.position - Vec3::Y * 0.4;
     let block = Obstacle::cuboid(first + Vec3::new(-0.024, 0.024, 0.0), Vec3::splat(0.006));
     let mut blocked = after.clone();
-    blocked.obstacles.push(block);
+    blocked.add(block);
     let worlds = device.upload(&[world, after, blocked]).unwrap();
     let picked = batchplan::pick(&device, &worlds, &[task], &o).unwrap();
     let picked = picked[0].as_ref().unwrap();
@@ -3150,7 +3148,7 @@ fn an_object_of_two_shapes_is_gripped_across_them_and_set_down_whole() {
     let [part] = &held.parts[..] else {
         panic!("the hold has the left half alone: {:?}", held.parts);
     };
-    let at = part.pose().position;
+    let at = part.pose.position;
     assert!(
         at.distance(-Vec3::X * HALF.x) < 1e-6,
         "the left half at {at} in the right's frame"
@@ -3185,7 +3183,7 @@ fn an_object_of_two_shapes_is_gripped_across_them_and_set_down_whole() {
     let [set_down] = &placed[0].carried[..] else {
         panic!("the left half is set down alone: {:?}", placed[0].carried);
     };
-    let at = set_down.pose().position;
+    let at = set_down.pose.position;
     assert!(
         at.distance(second - Vec3::X * HALF.x) < 1e-5,
         "the left half set down at {at}"
@@ -3194,7 +3192,7 @@ fn an_object_of_two_shapes_is_gripped_across_them_and_set_down_whole() {
     // The left half hanging 1 cm under the right: rested on the right, it is in the table.
     let hanging = Held {
         parts: vec![part.placed(Pose::new(
-            part.pose().position - Vec3::Z * 0.01,
+            part.pose.position - Vec3::Z * 0.01,
             Quat::IDENTITY,
         ))],
         ..held
@@ -3225,15 +3223,14 @@ fn a_pick_can_fit_its_carried_cylinder_beside_a_wall() {
     let center = Vec3::new(0.45, 0.2, 0.023);
     let radius = 0.056;
     let mut w = scene(vec![]);
-    w.obstacles[BOX.0] = Obstacle::cylinder(center, radius, 0.023);
+    w[BOX] = Obstacle::cylinder(center, radius, 0.023);
     let wall = |gap| {
         Obstacle::cuboid(
             center + Vec3::X * (radius + gap + 0.005),
             Vec3::new(0.005, 0.09, 0.055),
         )
     };
-    let side = w.obstacles.len();
-    w.obstacles.push(wall(0.0035));
+    let side = w.add(wall(0.0035));
     let grasp = Pose::new(Vec3::new(-0.03, 0.0, 0.022), top_across().rotation);
     let task = pick_from(&robot, vec![grasp]);
     let ordinary = TaskOptions::default();
@@ -3253,11 +3250,11 @@ fn a_pick_can_fit_its_carried_cylinder_beside_a_wall() {
         plans[0].held.as_ref().unwrap().spheres,
         precise.held_spheres
     );
-    w.obstacles[side] = wall(-0.0035);
+    w[side] = wall(-0.0035);
     let failure = pick_in(&device, w, task, &precise).unwrap_err();
     assert_eq!(failure.candidates[0].step, TaskStep::Depart);
     assert!(common::collided(failure.candidates[0].why.as_ref()).iter().any(|contact|
-        matches!(contact, Contact::World { part: RobotPart::Held(Hand(0)), against, .. } if *against == WorldPart::Obstacle(ObstacleId(side)))
+        matches!(contact, Contact::World { part: RobotPart::Held(Hand(0)), against, .. } if *against == WorldPart::Obstacle(side))
     ));
 }
 

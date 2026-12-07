@@ -1,44 +1,43 @@
 # Worlds and perception
 
-A `World` is a list of obstacles, and the links allowed to touch some of them. Worlds are uploaded to a [`Device`](devices.md) once (`device.upload(&worlds)`) and stay there. Every IK and planning call takes the uploaded `Worlds`, and each problem names its world by its place among them, a `WorldId`: the first, `WorldId(0)`, unless it sets another.
+A `World` holds obstacles, each by the `ObstacleId` that `world.add(obstacle)` gave it, which no other obstacle's removal changes (`world[id]`); an obstacle carries its name and the links allowed to touch it. Worlds are uploaded to a [`Device`](devices.md) once (`device.upload(&worlds)`) and stay there. Every IK and planning call takes the uploaded `Worlds`, and each problem names its world by its place among them, a `WorldId`: the first, `WorldId(0)`, unless it sets another.
 
 ## Obstacles
 
-| `Obstacle` | Shape |
-|---|---|
-| `Cuboid { center, half_extents, rotation }` | an oriented box |
-| `Sphere { center, radius }` | a sphere |
-| `Cylinder { center, rotation, radius, half_height }` | a solid cylinder along its local z axis |
-| `Capsule { center, rotation, radius, half_length }` | a capsule around its local z segment |
-| `Sdf { grid, center, rotation }` | a signed distance grid, for any other shape |
+An `Obstacle` is a `Shape` placed by a `pose` (its centre and rotation), with a `name` and its `touch`es.
 
-`Obstacle::cuboid(center, half_extents)`, `sphere`, `cylinder` and `capsule` build the primitives axis-aligned. `.placed(pose)` replaces an obstacle's frame (centre and rotation) with `pose`, whereas `.transformed(pose)` composes `pose` on top of its existing frame (`self.placed(pose.mul_pose(self.pose()))`), keeping any local offset and rotation when moving a body's shapes. `Obstacle::from(grid)` puts a grid in world coordinates, where grids built from points and depth images belong. Primitives are exact.
+| `Shape` | In its own frame |
+|---|---|
+| `Cuboid { half_extents }` | a box |
+| `Sphere { radius }` | a sphere (placed with no rotation: it has no axes to turn) |
+| `Cylinder { radius, half_height }` | a solid cylinder along its z axis |
+| `Capsule { radius, half_length }` | a capsule around its z segment |
+| `Sdf { grid }` | a signed distance grid, for any other shape |
+
+`Obstacle::cuboid(center, half_extents)`, `sphere`, `cylinder` and `capsule` build the primitives axis-aligned, `Obstacle::new(shape, pose)` any, and `.named("table")` names one. `.placed(pose)` replaces an obstacle's frame with `pose`, whereas `.transformed(pose)` composes `pose` on top of its existing frame (`self.placed(pose.mul_pose(self.pose))`), keeping any local offset and rotation when moving a body's shapes. `Obstacle::from(grid)` puts a grid in world coordinates, where grids built from points and depth images belong. Primitives are exact.
 
 ## Changing a scene
 
-Uploaded `Worlds` never change: a scene that changes is uploaded again. To move one obstacle, change it in your `World` (`world.obstacles[k] = moved`) and upload the worlds; to take one out, `World::remove`, which keeps every touch on its obstacle. Every call after that takes the new `Worlds`, and the old ones stay valid for calls already holding them. An upload prepares each obstacle for the CPU's checks and, on a GPU, writes one buffer: 512 tabletop worlds took 0.1–0.2 ms on the M4 Pro ([Benchmarks](benchmarks.md#gpu-and-cpu-throughput)). A distance grid adds its values, uploaded once however many worlds share its `Arc`. So uploading per motion or per camera frame is cheap; what costs is building a grid from a depth image, not uploading it. Worlds work on every device made from the one they were uploaded to with `Device::with_robot`, as long as their touches name links both robots have.
+Uploaded `Worlds` never change: a scene that changes is uploaded again. To move one obstacle, change it in your `World` (`world[id].pose = moved`) and upload the worlds; to take one out, `world.remove(id)`, which takes its touches with it and leaves every other id as it was. Every call after that takes the new `Worlds`, and the old ones stay valid for calls already holding them. An upload prepares each obstacle for the CPU's checks and, on a GPU, writes one buffer: 512 tabletop worlds took 0.1–0.2 ms on the M4 Pro ([Benchmarks](benchmarks.md#gpu-and-cpu-throughput)). A distance grid adds its values, uploaded once however many worlds share its `Arc`. So uploading per motion or per camera frame is cheap; what costs is building a grid from a depth image, not uploading it. Worlds work on every device made from the one they were uploaded to with `Device::with_robot`, as long as their touches name links both robots have.
 
 ## Allowed contacts
 
-A grasp touches what it grasps. `World::touch` lists links that may touch particular obstacles, as MoveIt's allowed collision matrix does for a scene: contact between them is not a collision, while every other link still keeps clear of the obstacle, and the touching links of every other obstacle. IK, planning, trajectory optimization, `Device::evaluate` and `MeshModel` all skip those pairs. `robot.hand_links(hand)` names a hand's links: the first link at or above its frame with collision spheres, and everything below it, its fingers included.
+A grasp touches what it grasps. An obstacle's `touch` lists links that may touch it, as MoveIt's allowed collision matrix does for a scene: contact between them is not a collision, while every other link still keeps clear of the obstacle, and the touching links of every other obstacle. IK, planning, trajectory optimization, `Device::evaluate` and `MeshModel` all skip those pairs. `robot.hand_links(hand)` names a hand's links: the first link at or above its frame with collision spheres, and everything below it, its fingers included.
 
 ```rust,no_run
 use batchplan::glam::Vec3;
 use batchplan::{
-    Device, Error, Hand, Obstacle, ObstacleId, PlanOptions, PlanProblem, Robot, RobotOptions, Touch,
-    World,
+    Device, Error, Hand, Obstacle, PlanOptions, PlanProblem, Robot, RobotOptions, Touch, World,
 };
 
 fn main() -> Result<(), Error> {
     let robot = Robot::load("assets/franka/franka_panda.urdf", &RobotOptions::default())?;
     let device = Device::cpu(&robot)?;
-    let can = Obstacle::cylinder(Vec3::new(0.5, 0.0, 0.1), 0.03, 0.06);
-    let table = Obstacle::cuboid(Vec3::new(0.5, 0.0, -0.02), Vec3::new(0.4, 0.4, 0.02));
+    let mut grasp = World::default();
+    let can = grasp.add(Obstacle::cylinder(Vec3::new(0.5, 0.0, 0.1), 0.03, 0.06));
+    grasp.add(Obstacle::cuboid(Vec3::new(0.5, 0.0, -0.02), Vec3::new(0.4, 0.4, 0.02)));
     // The hand may touch the can it closes on, not the table; the arm may touch neither.
-    let grasp = World {
-        touch: vec![Touch::new(ObstacleId(0), robot.hand_links(Hand(0)))],
-        ..World::new(vec![can, table])
-    };
+    grasp[can].touch.push(Touch::new(robot.hand_links(Hand(0))));
     let worlds = device.upload(&[grasp])?;
     let (start, goal) = (robot.default_q().to_vec(), robot.default_q().to_vec());
     let problem = PlanProblem::new(start, goal); // goal: the grasp, solved by IK in this world
@@ -47,9 +46,9 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-Link names are resolved when the worlds are uploaded, against the device's robot; an unknown name, or an obstacle index past the end, is an input error. A held object is a link of the robot holding it ([holding objects](robots.md#holding-objects)): a world where it may rest on a table names it with `Touch::held(obstacle, hand)` on the device that holds nothing, or by its link on the device for a robot that holds it. Links that touch the table a robot stands on in every configuration need a touch too: `world.always_touching(&robot)` finds them ([mounted robots](robots.md#collision-spheres)).
+Link names are resolved when the worlds are uploaded, against the device's robot; an unknown name is an input error. A held object is a link of the robot holding it ([holding objects](robots.md#holding-objects)): a table it may rest on names it with `Touch::held(hand)` on the device that holds nothing, or by its link on the device for a robot that holds it. Links that touch the table a robot stands on in every configuration need a touch too: `world.add_always_touching(&robot)` adds them ([mounted robots](robots.md#collision-spheres)).
 
-**Guarded surface sliding and per-pair clearance bounds (`Touch::guarded`, `Touch::held_guarded`).** A plain `Touch::new` ignores contact between the link and obstacle altogether (`clearance: None`), which can let a hand plunge through a tabletop or fixture. `Touch::guarded(obstacle, links, clearance)` (and `Touch::held_guarded(obstacle, hand, clearance)`) sets a per-pair minimum signed distance instead:
+**Guarded surface sliding and per-pair clearance bounds.** A plain `Touch::new` ignores contact between the link and obstacle altogether (`clearance: None`), which can let a hand plunge through a tabletop or fixture. A touch with a `clearance`, `Touch { clearance: Some(-0.004), ..Touch::new(links) }` (or `..Touch::held(hand)` for what a hand holds), sets a per-pair minimum signed distance instead:
 - `clearance <= 0.0` (e.g. `0.0` or `-0.004` m for 4 mm sphere overhang) bypasses the planner's global standoff clearance and soft repulsion so the hand or held object can slide smoothly along a tabletop, rack divider or enclosure mouth, while still colliding, repelling and reporting contacts if spheres penetrate deeper than `clearance`.
 - `clearance > 0.0` (e.g. `0.02` m) requires at least `clearance` meters of separation everywhere (IK, planning, `follow`, `evaluate`, `clearance`, `contacts`).
 
@@ -59,7 +58,7 @@ Link names are resolved when the worlds are uploaded, against the device's robot
 
 ### Bodies that move
 
-`World::load` reads what a scene file fixes in place. What moves, `World::bodies(path, &SdfOptions)` reads: the bodies a simulator moves, by name, each with its collision shapes in its own frame. `body.at(pose)` places them with the body's frame at `pose`, as the simulator has it now: MuJoCo's `data.xpos` and `data.xquat` for the body, whose quaternion puts its scalar first (reorder it for glam; in Python, pass `scalar_first=True` to `Pose`). Together the two hold every colliding shape of the file but the robot's, each once. Both keep the file's names: `World::load` names each obstacle (`World::names`) for the body it belongs to, or a geom of the world body by its own name, and `world.add_body(&body, pose)` adds a body's shapes named for it, so `world.named("table")` gives a task's `support` and a `Touch` its obstacles.
+`World::load` reads what a scene file fixes in place. What moves, `World::bodies(path, &SdfOptions)` reads: the bodies a simulator moves, by name, each with its collision shapes in its own frame. `body.at(pose)` places them with the body's frame at `pose`, as the simulator has it now: MuJoCo's `data.xpos` and `data.xquat` for the body, whose quaternion puts its scalar first (reorder it for glam; in Python, pass `scalar_first=True` to `Pose`). Together the two hold every colliding shape of the file but the robot's, each once. Both keep the file's names: `World::load` names each obstacle (`Obstacle::name`) for the body it belongs to, or a geom of the world body by its own name, and a body's shapes are named for it, which `world.add_body(&body, pose)` adds and gives the ids of, so `world.named("table")` gives a task's `support` and the obstacles a `Touch` goes on.
 
 - In MJCF, a body is a named body directly in the world body whose subtree has no joint but a free joint of its own (`<freejoint>`, or `type="free"`, from its class or its body's `childclass` too), or none on a mocap body (`mocap="true"`). `body.pose` is its frame where the file places it.
 - Its shapes are the colliding geoms of its whole subtree, nested bodies included, read as `World::load` reads them: primitives exact, meshes as distance grids of their convex hulls laid out by the options.
@@ -67,7 +66,7 @@ Link names are resolved when the worlds are uploaded, against the device's robot
 - MuJoCo moves the frame of a free body without children to its inertial frame where `<compiler alignfree="true"/>` or `<freejoint align="true"/>` says so, and its shapes, placed by the frame it reports, would be misplaced: `World::bodies` refuses such a body by name. Set the attribute false, for all bodies or on that body's `<freejoint>`.
 - In OpenUSD (feature `usd`), a body is a rigid body (`PhysicsRigidBodyAPI`) that no joint names as `physics:body0` or `physics:body1`, free or kinematic, with the colliders it owns; `World::load` reads the colliders outside rigid bodies, so the split holds there too. `Robot::load` keeps such a body as a link fixed where it is authored.
 
-`scripts/validate_bodies.py` checks all of this against MuJoCo itself, on its own scenes or yours. In Python, `World.sync_from_mujoco(model, data, robot=robot, exclude=...)` also reads every live colliding MuJoCo geom directly from `(model, data)` at its current `geom_xpos` and `geom_xmat` (including concave multi-geom fixtures, rotated cylinders, articulated flaps/doors/drawers, and cached convex-hull distance grids for meshes).
+`scripts/validate_bodies.py` checks all of this against MuJoCo itself, on its own scenes or yours. In Python, `World.sync_from_mujoco(model, data, robot=robot, exclude=...)` also reads every live colliding MuJoCo geom directly from `(model, data)` at its current `geom_xpos` and `geom_xmat` (including concave multi-geom fixtures, rotated cylinders, articulated flaps/doors/drawers, and cached convex-hull distance grids for meshes), and gives with the world the obstacle id of each geom it added, by MuJoCo geom id.
 
 ```rust,no_run
 use batchplan::glam::{Quat, Vec3};

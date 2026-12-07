@@ -44,9 +44,8 @@ fn render(scene: &World, camera: Pose, k: Intrinsics) -> Vec<f32> {
             while t < 4.0 {
                 let p = camera.position + dir * t;
                 let d = scene
-                    .obstacles
                     .iter()
-                    .map(|o| o.distance(p).value)
+                    .map(|(_, o)| o.distance(p).value)
                     .fold(f32::INFINITY, f32::min);
                 if d < 1e-4 {
                     return t * ray.normalize().z;

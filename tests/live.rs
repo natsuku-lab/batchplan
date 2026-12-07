@@ -19,8 +19,8 @@ use batchplan::{
     AttachedObject, CollisionModel, CollisionWeights, Contact, Device, Error, FollowStatus,
     Follower, FollowerOptions, Hand, HandConstraint, HandSpeed, Held, JointState, Keeps, Obstacle,
     ObstacleId, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, RobotPart, RrtOptions,
-    SdfGrid, ServoOptions, ServoStatus, SphereOptions, ToolPath, ToolPathOptions, Trajectory,
-    World, WorldId, WorldPart, Worlds,
+    SdfGrid, ServoOptions, ServoStatus, Shape, SphereOptions, ToolPath, ToolPathOptions,
+    Trajectory, World, WorldId, WorldPart, Worlds,
 };
 
 const DT: f32 = 0.02;
@@ -1352,7 +1352,7 @@ fn a_pending_replan_that_collides_is_planned_again() {
     // replan from past the box, where the old trajectory is clear again.
     let first = sweep(&robot, &device);
     let thin = box_at(&robot, &first, 0.6 * duration);
-    let thin = Obstacle::cuboid(thin.pose().position, Vec3::splat(0.01));
+    let thin = Obstacle::cuboid(thin.pose.position, Vec3::splat(0.01));
     let boxed = device.upload(&[World::new(vec![thin])]).unwrap();
     let meeting: Vec<f32> = (0..=400)
         .map(|k| duration * k as f32 / 400.0)
@@ -1991,11 +1991,10 @@ fn a_hold_the_robot_cannot_take_is_an_input_error() {
         "a hand it lacks"
     );
     let grid = SdfGrid::try_new([2, 2, 2], 0.1, Vec3::ZERO, &[1.0; 8]).unwrap();
-    let grid = Obstacle::Sdf {
-        grid: grid.into(),
-        center: Vec3::ZERO,
-        rotation: Quat::IDENTITY,
-    };
+    let grid = Obstacle::new(
+        Shape::Sdf { grid: grid.into() },
+        Pose::new(Vec3::ZERO, Quat::IDENTITY),
+    );
     assert!(
         refused(
             &robot,
@@ -2364,9 +2363,7 @@ fn replans_keep_the_constraints_the_trajectory_was_planned_with() {
         let path = planned.path;
         let first = Trajectory::try_new(&robot, path, 0.5).unwrap();
         let mut blocked = scene.clone();
-        blocked
-            .obstacles
-            .push(box_at(&robot, &first, 0.6 * first.duration()));
+        blocked.add(box_at(&robot, &first, 0.6 * first.duration()));
         let blocked = device.upload(&[blocked]).unwrap();
         let (statuses, _, replan, collided) = follow(&first, &blocked, &[]);
         if collided.is_none() && replanned(&statuses) && replan > 2.0 * bound {

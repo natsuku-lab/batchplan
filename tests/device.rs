@@ -12,9 +12,9 @@ use batchplan::{
     AttachedObject, CollisionWeights, Device, Error, Goal, GripperCalibration, Hand,
     HandConstraint, Held, IkOptions, IkProblem, IkResult, IkSeed, JoinOptions, JointState,
     Obstacle, ObstacleId, Place, PlanOptions, PlanProblem, Pose, Pull, RestOptions, RestProblem,
-    Robot, RobotOptions, RrtOptions, Screw, SdfGrid, Sequence, ServoOptions, ShortcutOptions,
-    SphereOptions, StartMotion, Surface, SurfaceGraspOptions, TaskOptions, ToolPathOptions, Touch,
-    Trajectory, Turn, World, WorldId, WorldPart,
+    Robot, RobotOptions, RrtOptions, Screw, SdfGrid, Sequence, ServoOptions, Shape,
+    ShortcutOptions, SphereOptions, StartMotion, Surface, SurfaceGraspOptions, TaskOptions,
+    ToolPathOptions, Touch, Trajectory, Turn, World, WorldId, WorldPart,
 };
 use glam::{Quat, Vec3};
 
@@ -49,7 +49,7 @@ fn an_obstacle_turned_by_a_rotation_not_quite_unit_is_not_stretched() {
         let off = Quat::from_xyzw(turn.x * norm, turn.y * norm, turn.z * norm, turn.w * norm);
         let (unit, scaled) = (turned(turn), turned(off));
         let mut rng = Rng::new(9);
-        for (a, b) in unit.obstacles.iter().zip(&scaled.obstacles) {
+        for ((_, a), (_, b)) in unit.iter().zip(scaled.iter()) {
             for _ in 0..200 {
                 let p = at
                     + Vec3::new(
@@ -176,12 +176,13 @@ fn malformed_batches_are_errors_on_every_device() {
         inertial: None,
     };
     let at = Vec3::new(0.0, 0.0, 0.1);
-    let off_unit = Obstacle::Cylinder {
-        center: at,
-        rotation: Quat::from_xyzw(0.0, 0.0, 0.0, 0.95),
-        radius: 0.03,
-        half_height: 0.05,
-    };
+    let off_unit = Obstacle::new(
+        Shape::Cylinder {
+            radius: 0.03,
+            half_height: 0.05,
+        },
+        Pose::new(at, Quat::from_xyzw(0.0, 0.0, 0.0, 0.95)),
+    );
     for (what, object) in [
         (
             "a size that is no number",
@@ -345,10 +346,13 @@ fn malformed_batches_are_errors_on_every_device() {
             &IkOptions::default(),
         );
         assert!(input(ik.map(|_| ())), "{name}: a non-unit target rotation");
-        let rotated = |rotation| Obstacle::Cuboid {
-            center: Vec3::ZERO,
-            half_extents: Vec3::ONE,
-            rotation,
+        let rotated = |rotation| {
+            Obstacle::new(
+                Shape::Cuboid {
+                    half_extents: Vec3::ONE,
+                },
+                Pose::new(Vec3::ZERO, rotation),
+            )
         };
         for bad in [
             Obstacle::sphere(Vec3::new(f32::NAN, 0.0, 0.0), 0.1),
@@ -565,10 +569,8 @@ fn malformed_batches_are_errors_on_every_device() {
     };
     let two = Robot::load(common::asset("franka/franka_panda.urdf"), &two_hands).unwrap();
     let both = Device::cpu(&two).unwrap();
-    let resting = World {
-        touch: vec![Touch::held(ObstacleId(0), Hand(0))],
-        ..scene[0].clone()
-    };
+    let mut resting = scene[0].clone();
+    resting[ObstacleId(0)].touch.push(Touch::held(Hand(0)));
     let touching = both.upload(&[resting]).unwrap();
     let at = two.default_q().to_vec();
     let other_hand = PlanProblem {
@@ -828,22 +830,25 @@ fn obstacles_of_no_size_are_measured_and_kept_out_of_on_every_device() {
     let n = robot.dof();
     let turn = Quat::from_rotation_z(0.5) * Quat::from_rotation_x(0.3);
     let at = Vec3::new(0.45, 0.1, 0.45);
-    let boxed = |half: Vec3| Obstacle::Cuboid {
-        center: at,
-        half_extents: half,
-        rotation: turn,
+    let boxed =
+        |half: Vec3| Obstacle::new(Shape::Cuboid { half_extents: half }, Pose::new(at, turn));
+    let cylinder = |radius, half_height| {
+        Obstacle::new(
+            Shape::Cylinder {
+                radius,
+                half_height,
+            },
+            Pose::new(at, turn),
+        )
     };
-    let cylinder = |radius, half_height| Obstacle::Cylinder {
-        center: at,
-        rotation: turn,
-        radius,
-        half_height,
-    };
-    let capsule = |radius, half_length| Obstacle::Capsule {
-        center: at,
-        rotation: turn,
-        radius,
-        half_length,
+    let capsule = |radius, half_length| {
+        Obstacle::new(
+            Shape::Capsule {
+                radius,
+                half_length,
+            },
+            Pose::new(at, turn),
+        )
     };
     // Each shape, and the distance from a point in its own frame to it.
     type Measure = fn(Vec3) -> f32;
@@ -976,11 +981,12 @@ fn obstacles_of_no_size_are_measured_and_kept_out_of_on_every_device() {
     let mut goal = start.clone();
     goal[0] += 1.2;
     let across = Quat::from_rotation_z(0.6);
-    let wall = Obstacle::Cuboid {
-        center: across * Vec3::new(0.32, 0.0, 0.45),
-        half_extents: Vec3::new(0.14, 0.0, 0.12),
-        rotation: across,
-    };
+    let wall = Obstacle::new(
+        Shape::Cuboid {
+            half_extents: Vec3::new(0.14, 0.0, 0.12),
+        },
+        Pose::new(across * Vec3::new(0.32, 0.0, 0.45), across),
+    );
     let walled = [World::new(vec![wall])];
     let cpu = Device::cpu(&robot).unwrap();
     let on_cpu = cpu.upload(&walled).unwrap();
@@ -1120,9 +1126,9 @@ fn contacts_name_what_each_clearance_measures() {
     // The table may touch every link: it names no contact.
     let mut touching = scene.clone();
     let links: Vec<String> = robot.collision_model().spheres.keys().cloned().collect();
-    touching
+    touching[ObstacleId(0)]
         .touch
-        .push(batchplan::Touch::new(ObstacleId(0), links));
+        .push(batchplan::Touch::new(links));
     // A table the base stands in, which no joint moves it out of: not a contact either.
     let mounted = World::new(vec![Obstacle::cuboid(
         Vec3::new(0.0, 0.0, -0.47),
@@ -2392,12 +2398,7 @@ fn trajopt_collision_gradient_matches_its_cost() {
         .map(|(a, b)| 0.5 * (a + b))
         .collect();
     let center = robot.ee_pose(&middle, Hand(0)).position;
-    let post = Obstacle::Cylinder {
-        center,
-        rotation: Quat::IDENTITY,
-        radius: 0.05,
-        half_height: 0.3,
-    };
+    let post = Obstacle::cylinder(center, 0.05, 0.3);
     let scene = vec![World::new(vec![post])];
     let problems = vec![PlanProblem::new(start, goal)];
     // No search beyond the straight line, which the post blocks, so optimized seed 0 is that line.
@@ -2635,22 +2636,14 @@ fn a_robot_mounted_on_a_table_is_not_in_collision_with_it() {
         lowest < 0.0,
         "the base's spheres should reach below the table: {lowest}"
     );
-    let table = Obstacle::Cuboid {
-        center: Vec3::new(0.4, 0.0, -0.02),
-        half_extents: Vec3::new(0.7, 0.8, 0.02),
-        rotation: Quat::IDENTITY,
-    };
+    let table = Obstacle::cuboid(Vec3::new(0.4, 0.0, -0.02), Vec3::new(0.7, 0.8, 0.02));
     let mounted = World::new(vec![table.clone()]);
     // A pin through the elbow still collides.
     let elbow = robot
         .link_pose(robot.default_q(), "panda_link4")
         .unwrap()
         .position;
-    let pin = Obstacle::Cuboid {
-        center: elbow,
-        half_extents: Vec3::new(0.3, 0.005, 0.005),
-        rotation: Quat::IDENTITY,
-    };
+    let pin = Obstacle::cuboid(elbow, Vec3::new(0.3, 0.005, 0.005));
     let pinned = World::new(vec![table, pin]);
     let goal = vec![0.5, -0.8, 0.0, -2.2, 0.0, 1.6, 0.8];
     for d in common::devices(&robot) {

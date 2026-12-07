@@ -16,8 +16,8 @@ use anyhow::{Result, ensure};
 use batchplan::glam::Vec3;
 use batchplan::rng::Rng;
 use batchplan::{
-    Device, Hand, HandSpeed, Obstacle, ObstacleId, Pose, Robot, RobotOptions, ToolPath,
-    ToolPathOptions, Touch, Trajectory, World, WorldId,
+    Device, Hand, HandSpeed, Obstacle, Pose, Robot, RobotOptions, ToolPath, ToolPathOptions, Touch,
+    Trajectory, World, WorldId,
 };
 use batchplan_demos::ASSETS;
 
@@ -87,15 +87,11 @@ fn main() -> Result<()> {
         "the pen points down over the table at home, not {ready:?}"
     );
 
-    let table = Obstacle::cuboid(Vec3::new(0.4, 0.0, -0.02), Vec3::new(0.7, 0.8, 0.02));
-    let world = World {
-        touch: if touch {
-            vec![Touch::new(ObstacleId(0), robot.hand_links(Hand(0)))]
-        } else {
-            vec![]
-        },
-        ..World::new(vec![table])
-    };
+    let mut table = Obstacle::cuboid(Vec3::new(0.4, 0.0, -0.02), Vec3::new(0.7, 0.8, 0.02));
+    if touch {
+        table.touch.push(Touch::new(robot.hand_links(Hand(0))));
+    }
+    let world = World::new(vec![table]);
     let device = Device::cpu(&robot)?;
     let worlds = device.upload(&vec![world; arms])?;
     let mut rng = Rng::new(11);

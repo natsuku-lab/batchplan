@@ -83,14 +83,14 @@ def test_a_scene_loads_as_a_world_without_its_robot(tmp_path):
     path = tmp_path / "scene.xml"
     path.write_text(SCENE)
     world = bp.World.load(path)
-    assert world.touch == ()
-    floor, *boxes = world.obstacles
+    assert all(o.touch == () for _, o in world.items())
+    floor, *boxes = (o for _, o in world.items())
     assert len(boxes) == 3, "the table top and its two boxes; not the arm"
     assert abs(floor.distance((0.3, 0.2, 0.0)).value) < 1e-6, "the floor's surface is z = 0"
     centers = sorted(tuple(np.round(b.pose.position, 4)) for b in boxes)
     assert centers == [(0.4, -0.1, 0.45), (0.5, 0.0, 0.38), (0.6, 0.1, 0.45)]
     on_the_arm = (0.15, 0.0, 0.1)
-    assert all(o.distance(on_the_arm).value > 0 for o in world.obstacles), "the arm is no obstacle"
+    assert all(o.distance(on_the_arm).value > 0 for _, o in world.items()), "the arm is no obstacle"
     robot = bp.Robot.load(path)
     assert robot.joint_names == ("j",)
     assert list(robot.collision_model.spheres) == ["arm"], "the arm is the robot"
@@ -167,7 +167,7 @@ def test_a_scenes_meshes_become_grids_laid_out_as_asked(tmp_path):
       <worldbody><geom type="mesh" mesh="cube" pos="0.5 0 0.5"/></worldbody>
     </mujoco>""")
     assert (bp.SdfOptions().voxel, bp.SdfOptions().padding) == (0.01, 0.15)
-    (cube,) = bp.World.load(path, bp.SdfOptions(voxel=0.02)).obstacles
+    ((_, cube),) = bp.World.load(path, bp.SdfOptions(voxel=0.02)).items()
     assert cube.distance((0.5, 0.0, 0.5)).value < -0.03, "inside the cube"
     assert cube.distance((0.5, 0.0, 0.7)).value > 0.1, "above it"
     assert len(repr(cube)) < 200, "a grid is named by its frame, not by its values"

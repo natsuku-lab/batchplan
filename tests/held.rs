@@ -331,10 +331,8 @@ fn a_world_lets_what_a_hand_comes_to_hold_touch_an_obstacle() {
     let s = Scene::new();
     let o = IkOptions::default();
     let held = cube(0.0);
-    let resting = World {
-        touch: vec![Touch::held(SLAB, Hand(0))],
-        ..s.world.clone()
-    };
+    let mut resting = s.world.clone();
+    resting[SLAB].touch.push(Touch::held(Hand(0)));
     for device in common::devices(&s.robot) {
         let name = device.name();
         // World 0 as it was, world 1 with the cube free to rest on the slab.
@@ -361,10 +359,8 @@ fn a_world_lets_what_a_hand_comes_to_hold_touch_an_obstacle() {
 
         // As the device holding the cube solves it, in the world uploaded to that one.
         let holder = s.holder(&device, Some(&held));
-        let named = World {
-            touch: vec![Touch::new(SLAB, [HELD])],
-            ..s.world.clone()
-        };
+        let mut named = s.world.clone();
+        named[SLAB].touch.push(Touch::new([HELD]));
         let on_holder = holder.upload(&[s.world.clone(), named]).unwrap();
         // What a hand holds has one name, `RobotPart::Held`: the link the holder's robot has for
         // it, named as a link, is refused, in an upload's touch or in a hold's touch links, even
@@ -374,10 +370,8 @@ fn a_world_lets_what_a_hand_comes_to_hold_touch_an_obstacle() {
         let link = added
             .find(|l| !bare.contains(l))
             .expect("holding adds a link");
-        let spelled = World {
-            touch: vec![Touch::new(SLAB, [link])],
-            ..s.world.clone()
-        };
+        let mut spelled = s.world.clone();
+        spelled[SLAB].touch.push(Touch::new([link]));
         let refused = |e: Error| matches!(&e, Error::Input(m) if m.contains("RobotPart::Held"));
         let e = holder.upload(&[spelled]).map(|_| ()).unwrap_err();
         assert!(refused(e), "{name}: an upload's touch");
@@ -568,12 +562,7 @@ fn a_held_plate_passes_a_neighbor_a_few_millimeters_away_with_finer_spheres() {
     let (radius, half_height, top) = (0.0695, 0.009, 0.2);
     let at = Vec3::new(0.45, 0.0, top + half_height);
     let table = Obstacle::cuboid(Vec3::new(0.5, 0.0, top - 0.02), Vec3::new(0.4, 0.4, 0.02));
-    let cylinder = Obstacle::Cylinder {
-        center: Vec3::ZERO,
-        rotation: Quat::IDENTITY,
-        radius,
-        half_height,
-    };
+    let cylinder = Obstacle::cylinder(Vec3::ZERO, radius, half_height);
     let coarse = SphereOptions {
         tolerance: 0.012,
         ..Default::default()
@@ -599,10 +588,11 @@ fn a_held_plate_passes_a_neighbor_a_few_millimeters_away_with_finer_spheres() {
     assert!(past_side(&farthest) > 0.006, "{farthest:?}");
     let toward = Vec3::new(farthest[0], farthest[1], 0.0).normalize();
     let beside = Obstacle::sphere(at + toward * (radius + 0.006 + 0.03), 0.03);
-    let world = World {
-        touch: vec![Touch::held(ObstacleId(0), Hand(0))],
-        ..World::new(vec![table, beside])
+    let table = Obstacle {
+        touch: vec![Touch::held(Hand(0))],
+        ..table
     };
+    let world = World::new(vec![table, beside]);
     let hand = Pose::new(at + Vec3::Z * 0.06, down);
     let plate = |spheres: SphereOptions| Held {
         parts: vec![],
@@ -688,10 +678,8 @@ fn a_held_plate_passes_a_neighbor_a_few_millimeters_away_with_finer_spheres() {
 fn contacts_are_listed_for_what_each_configuration_holds() {
     let s = Scene::new();
     let (cube, bar) = (cube(0.0), bar());
-    let resting = World {
-        touch: vec![Touch::held(SLAB, Hand(0))],
-        ..s.world.clone()
-    };
+    let mut resting = s.world.clone();
+    resting[SLAB].touch.push(Touch::held(Hand(0)));
     for device in common::devices(&s.robot) {
         let name = device.name();
         let worlds = device.upload(&[s.world.clone(), resting.clone()]).unwrap();
@@ -835,12 +823,12 @@ fn held_object_preserves_local_offset_in_attachment_and_collision() {
     ));
     assert!(
         att.shapes[0]
-            .pose()
+            .pose
             .position
             .distance(expected_center.position)
             < 1e-4,
         "attachment wiped local offset: got {:?}, expected {:?}",
-        att.shapes[0].pose().position,
+        att.shapes[0].pose.position,
         expected_center.position
     );
     // 2. Table 2 cm below the mug's base (`body_pose.position.z - 0.02`): must NOT collide.

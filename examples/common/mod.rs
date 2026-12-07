@@ -7,7 +7,7 @@ use std::f32::consts::FRAC_PI_2;
 use std::f32::consts::PI;
 
 use batchplan::rng::Rng;
-use batchplan::{CollisionModel, Device, Obstacle, Part, Pose, Robot, RobotOptions, World};
+use batchplan::{CollisionModel, Device, Obstacle, Part, Pose, Robot, RobotOptions, Shape, World};
 #[cfg(feature = "plan")]
 use batchplan::{
     CollisionWeights, Contact, Hand, HandConstraint, IkOptions, IkProblem, PlanProblem,
@@ -190,11 +190,11 @@ pub fn tabletop(rng: &mut Rng) -> World {
             rng.range(0.02, 0.08),
             rng.range(0.03, 0.2),
         );
-        obstacles.push(Obstacle::Cuboid {
-            center: Vec3::new(rng.range(0.3, 0.75), rng.range(-0.5, 0.5), half.z),
-            half_extents: half,
-            rotation: Quat::from_rotation_z(rng.range(0.0, PI)),
-        });
+        let center = Vec3::new(rng.range(0.3, 0.75), rng.range(-0.5, 0.5), half.z);
+        obstacles.push(Obstacle::new(
+            Shape::Cuboid { half_extents: half },
+            Pose::new(center, Quat::from_rotation_z(rng.range(0.0, PI))),
+        ));
     }
     World::new(obstacles)
 }

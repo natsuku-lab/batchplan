@@ -104,34 +104,38 @@ Guide: [perception.md](perception.md).
 
 | | |
 |---|---|
-| `Obstacle` | A solid shape a robot must not touch, in world coordinates (meters). Variants: `Cuboid`, `Sphere`, `Cylinder`, `Capsule`, `Sdf`. |
+| `Shape` | A solid's shape in its own frame (meters), centred on the frame's origin along its axes: what an `Obstacle` places. Variants: `Cuboid`, `Sphere`, `Cylinder`, `Capsule`, `Sdf`. |
+| `Obstacle` | A solid a robot must not touch: a shape placed by a pose, what it is called and what may touch it. Fields: `shape`, `pose`, `name`, `touch`. |
+| `Obstacle::new(shape, pose)` | `shape` with its frame at `pose`, unnamed, touched by nothing; a sphere's keeps no rotation. |
 | `Obstacle::from_grid(grid)` | The grid in world coordinates, as `Obstacle::from` makes it. |
 | `Obstacle::cuboid(center, half_extents)` | An axis-aligned box; `Obstacle::placed` moves and turns it. |
 | `Obstacle::sphere(center, radius)` | A ball. |
 | `Obstacle::cylinder(center, radius, half_height)` | A cylinder along the z axis; `Obstacle::placed` moves and turns it. |
 | `Obstacle::capsule(center, radius, half_length)` | A capsule along the z axis; `Obstacle::placed` moves and turns it. |
-| `Obstacle::placed(pose)` | The obstacle moved so that its frame (centre and rotation) is `pose`, replacing any centre and rotation it already has. |
-| `Obstacle::transformed(pose)` | The obstacle moved by `pose`, composing on top of its current frame (`self.placed(pose.mul_pose(self.pose()))`): for a shape given in a body's frame, `shape.transformed(body_pose)` places it in the world while keeping its local offset and rotation. |
+| `Obstacle::named(name)` | The obstacle called `name` (`Obstacle::name`): `Obstacle::cuboid(center, half_extents).named("table")`. |
+| `Obstacle::placed(pose)` | The obstacle moved so that its frame (centre and rotation) is `pose`, replacing the frame it has; a sphere's keeps no rotation. |
+| `Obstacle::transformed(pose)` | The obstacle moved by `pose`, composing on top of its current frame (`self.placed(pose.mul_pose(self.pose))`): for a shape given in a body's frame, `shape.transformed(body_pose)` places it in the world while keeping its local offset and rotation. |
 | `Obstacle::bounds()` | The smallest box that holds the obstacle along the axes of the frame its pose is in, not its own: for an obstacle of a world, a box along the world's axes. |
-| `Obstacle::pose()` | The obstacle's frame: its centre and rotation. |
 | `Obstacle::distance(p)` | Signed distance from `p` to the obstacle surface, and its gradient. |
-| `World` | One scene to plan in. Fields: `obstacles`, `touch`, `names`. |
-| `World::new(obstacles)` | A world of `obstacles`, none of which any link may touch. |
-| `World::named(name)` | The obstacles named `name`, in order: empty where none is, and for `""`, which names nothing. |
-| `World::add_body(body, pose)` | Adds `body`'s shapes with its frame at `pose` (`Body::at`), named for the body: as a simulator's body where it is now. |
-| `World::remove(obstacle)` | Takes obstacle `obstacle` out of the world, as a hand picking it up does, and returns it. |
-| `World::always_touching(robot)` | Touches for the links of `robot` that touch an obstacle in every configuration, as the links just above a robot's base rest on the table it stands on: from rest there, every plan's start would collide. |
+| `World` | One scene to plan in. |
+| `World::new(obstacles)` | A world of `obstacles`, their ids `0..` in order. |
+| `World::add(obstacle)` | Adds `obstacle` and gives its id: one no obstacle of this world had. |
+| `World::remove(id)` | Takes obstacle `id` out of the world, as a hand picking it up does, and returns it, with its name and touches. |
+| `World::get(id)` | Obstacle `id`, where the world has it. |
+| `World::get_mut(id)` | Obstacle `id`, to change, where the world has it. |
+| `World::iter()` | Every obstacle with its id, in the order of their ids. |
+| `World::named(name)` | The obstacles named `name`, in order: empty where none is. |
+| `World::add_body(body, pose)` | Adds `body`'s shapes with its frame at `pose` (`Body::at`), named for the body, as a simulator's body where it is now, and gives their ids. |
+| `World::add_always_touching(robot)` | Lets the links of `robot` that touch an obstacle in every configuration touch it, as the links just above a robot's base rest on the table it stands on: from rest there, every plan's start would collide. |
 | `World::load(path, grids)` | The static collision geometry of a scene file: what the file fixes in place. |
 | `World::bodies(path, grids)` | What a scene file moves as one piece, by name, each body with its collision shapes in its own frame, for a caller that knows where each is now, as a simulator does: `body.at(pose)` gives a world its obstacles. Guide: [bodies that move](perception.md#bodies-that-move). |
-| `Touch` | Links that may touch one obstacle of a `World`, or keep a per-pair clearance bound against it. Fields: `obstacle`, `links`, `clearance`. Guide: [allowed contacts](perception.md#allowed-contacts). |
-| `Touch::new(obstacle, links)` | Lets `links` touch obstacle `obstacle` freely: `Touch::new(ObstacleId(0), robot.hand_links(Hand(0)))`. |
-| `Touch::guarded(obstacle, links, clearance)` | Sets a per-pair minimum signed distance `clearance` (meters) between `links` and obstacle `obstacle`: negative or zero for guarded surface sliding (e.g. `-0.004` lets spheres graze 4 mm into a tabletop or rack divider without plunging through it), positive for extra standoff. |
-| `Touch::held(obstacle, hand)` | Lets what hand `hand` holds touch obstacle `obstacle`, as an object rests on what it is set down on: the object of a problem's `holding` (`Held`). Guide: [holding objects](robots.md#holding-objects). |
-| `Touch::held_guarded(obstacle, hand, clearance)` | Sets a per-pair minimum signed distance `clearance` (meters) between what hand `hand` holds and obstacle `obstacle`, as `Touch::guarded` does for a robot link. |
+| `Touch` | Parts of the robot that may touch an obstacle (`Obstacle::touch`), or keep a per-pair clearance bound against it. Fields: `links`, `clearance`. Guide: [allowed contacts](perception.md#allowed-contacts). |
+| `Touch::new(links)` | Lets `links` touch the obstacle freely: `world[table].touch.push(Touch::new(robot.hand_links(Hand(0))))`. |
+| `Touch::held(hand)` | Lets what hand `hand` holds touch the obstacle freely, as an object rests on what it is set down on: the object of a problem's `holding` (`Held`). Guide: [holding objects](robots.md#holding-objects). |
 | `Distance` | A signed distance to a surface, and its gradient. Fields: `value`, `gradient`. |
 | `Bounds` | The corners of a box along the frame's axes (`Obstacle::bounds`). Fields: `lower_corner`, `upper_corner`. |
 | `Body` | A rigid body of a scene file, by name (`World::bodies`): its collision shapes in its own frame, to place wherever it is now. Fields: `name`, `pose`, `shapes`. |
-| `Body::at(pose)` | Its shapes with the body's frame at `pose`: obstacles for a world. |
+| `Body::at(pose)` | Its shapes with the body's frame at `pose`, named for the body: obstacles for a world. |
 | `SdfOptions` | How builders lay out a grid. Fields: `voxel`, `padding`. |
 | `Intrinsics` | Pinhole intrinsics of a depth camera, in pixels. Fields: `fx`, `fy`, `cx`, `cy`. |
 | `DepthFilter` | What a depth camera's readings are held to before they are used (`DepthImage::filtered`): how far apart two neighbouring readings of one surface can lie. Fields: `noise`, `steepest`, `deviations`. |
@@ -440,7 +444,7 @@ Guide: [robots.md](robots.md) for poses and frames.
 |---|---|
 | `Hand` | One of the robot's hands, by its place in `RobotOptions::ee_links`. |
 | `WorldId` | One of the worlds a device uploaded together, by its place in the slice given to `upload`. |
-| `ObstacleId` | One of a world's obstacles, by its place in `World::obstacles`. |
+| `ObstacleId` | One of a world's obstacles: what `World::add` gave it, which no other obstacle's removal changes. |
 | `Pose` | A rigid placement: a position, then a rotation about it. Fields: `position`, `rotation`. |
 | `Pose::IDENTITY` | No translation, no rotation. |
 | `Pose::new(position, rotation)` | At `position`, turned by `rotation`. |

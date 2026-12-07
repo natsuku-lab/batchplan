@@ -18,7 +18,7 @@ use batchplan::glam::{Mat3, Quat, Vec3};
 use batchplan::rng::Rng;
 use batchplan::{
     CollisionWeights, DepthImage, Device, Hand, IkOptions, IkProblem, Intrinsics, Obstacle,
-    Occlusion, OccupancyMap, PlanOptions, PlanProblem, Pose, Trajectory, World, WorldId,
+    Occlusion, OccupancyMap, PlanOptions, PlanProblem, Pose, Shape, Trajectory, World, WorldId,
 };
 use batchplan_demos::{Args, OPEN};
 use rayon::prelude::*;
@@ -38,12 +38,8 @@ fn main() -> Result<()> {
     let device = args.device(&robot, /* default_gpu */ true)?;
     let mut rng = Rng::new(args.count.unwrap_or(4) as u64);
     let mut truth = batchplan_demos::tabletop(&mut rng);
-    truth
-        .obstacles
-        .push(Obstacle::sphere(Vec3::new(0.55, 0.25, 0.08), 0.08));
-    truth
-        .obstacles
-        .push(Obstacle::cylinder(Vec3::new(0.45, -0.3, 0.12), 0.05, 0.12));
+    truth.add(Obstacle::sphere(Vec3::new(0.55, 0.25, 0.08), 0.08));
+    truth.add(Obstacle::cylinder(Vec3::new(0.45, -0.3, 0.12), 0.05, 0.12));
 
     // What the cameras see, the robot in view at its start.
     let intrinsics = Intrinsics {
@@ -62,10 +58,12 @@ fn main() -> Result<()> {
     let mut seen = truth.clone();
     for (link, spheres) in &robot.collision_model().spheres {
         let pose = robot.link_pose(&q0, link).context("a robot link")?;
-        seen.obstacles
-            .extend(spheres.iter().map(|&[x, y, z, radius]| {
-                Obstacle::sphere(pose.position + pose.rotation * Vec3::new(x, y, z), radius)
-            }));
+        for &[x, y, z, radius] in spheres {
+            seen.add(Obstacle::sphere(
+                pose.position + pose.rotation * Vec3::new(x, y, z),
+                radius,
+            ));
+        }
     }
     let views: Vec<Vec<f32>> = cameras
         .iter()
@@ -90,11 +88,10 @@ fn main() -> Result<()> {
     // arm, and that shadow, solid, would wall in the space every reach passes through.
     let grid = Arc::new(map.grid(&device, Occlusion::OccupiedExceptRobotShadow)?);
     let built = t.elapsed().as_secs_f64() * 1e3;
-    let observed = World::new(vec![Obstacle::Sdf {
-        grid: grid.clone(),
-        center: Vec3::ZERO,
-        rotation: Quat::IDENTITY,
-    }]);
+    let observed = World::new(vec![Obstacle::new(
+        Shape::Sdf { grid: grid.clone() },
+        Pose::new(Vec3::ZERO, Quat::IDENTITY),
+    )]);
 
     // A run of reaches to targets clear of the true scene, planned against the grid alone.
     let t = Instant::now();
@@ -176,28 +173,27 @@ fn main() -> Result<()> {
 
     let rec = args.recording("batchplan_perception")?;
     rec.log_static("summary", &rerun::TextDocument::from_markdown(summary))?;
-    let truth_boxes: Vec<(usize, &Obstacle)> = truth.obstacles.iter().enumerate().collect();
+    let truth_boxes: Vec<(usize, &Obstacle)> = truth.iter().map(|(id, o)| (id.0, o)).collect();
     rec.log_static(
         "world/truth",
         &batchplan_demos::boxes(&truth_boxes, |_| batchplan_demos::slate())
             .with_fill_mode(rerun::FillMode::MajorWireframe),
     )?;
-    for (k, o) in truth.obstacles.iter().enumerate() {
+    for (id, o) in truth.iter() {
+        let (k, center, rotation) = (id.0, o.pose.position, o.pose.rotation);
         #[expect(
             clippy::wildcard_enum_match_arm,
-            reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+            reason = "`Shape` is non-exhaustive: a match on it outside its crate needs a wildcard"
         )]
-        match *o {
-            Obstacle::Sphere { center, radius } => {
+        match o.shape {
+            Shape::Sphere { radius } => {
                 rec.log_static(
                     format!("world/truth/sphere_{k}"),
                     &rerun::Ellipsoids3D::from_centers_and_radii([center.to_array()], [radius])
                         .with_colors([batchplan_demos::slate()]),
                 )?;
             }
-            Obstacle::Cylinder {
-                center,
-                rotation,
+            Shape::Cylinder {
                 radius,
                 half_height,
             } => {
@@ -316,9 +312,8 @@ fn depth_image(scene: &World, camera: Pose, k: Intrinsics) -> Vec<f32> {
             while t < 4.0 {
                 let p = camera.position + dir * t;
                 let d = scene
-                    .obstacles
                     .iter()
-                    .map(|o| o.distance(p).value)
+                    .map(|(_, o)| o.distance(p).value)
                     .fold(f32::INFINITY, f32::min);
                 if d < 1e-4 {
                     return t * ray.z;
