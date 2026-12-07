@@ -1,0 +1,8 @@
+id: grip-identity-in-task-adapter
+language: rust
+severity: error
+message: Check the configured task's source grip through GripCandidate::same_grip.
+files:
+  - miru/src/grip_plan.rs
+rule:
+  pattern: $TASK.object == $C.split.part
