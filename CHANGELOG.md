@@ -10,8 +10,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Changed
 
-- The GPU backend uses `wgpu` 31: a queue submission the driver never received returns `Error::Gpu`
-  instead of waiting on unsubmitted work, and shader build errors carry the compiler's messages.
+- The GPU backend uses `wgpu` 31; a lost device returns `Error::Gpu` at submission instead of
+  continuing to encode or wait on work that was never submitted.
 
 ## [0.18.0] - 2026-12-06
 

@@ -3534,12 +3534,12 @@ impl GpuBackend {
         })
     }
 
-    /// Submits `command` to the GPU, returning an error if the submission never reached the driver
+    /// Submits `command` to the GPU, returning an error if the device was lost before submission
     /// so callers never wait on or read back work that did not run.
     fn submit(&self, command: wgpu::CommandBuffer) -> Result<()> {
         self.queue.submit([command]).map(|_| ()).ok_or_else(|| {
             Error::Gpu(format!(
-                "{} ({:?}) did not submit work to the GPU",
+                "{} ({:?}) lost the device; the work was not submitted",
                 self.info.name, self.info.backend
             ))
         })
@@ -4901,21 +4901,19 @@ fn scoped<T>(
     }
 }
 
-/// Builds a shader module with `build`, turning any wgpu error into `Error::Gpu` with the module's
-/// compilation messages included (wgpu leaves source diagnostics out of `create_shader_module`'s
-/// validation error).
+/// Builds a shader module with `build`, turning validation and internal wgpu errors into
+/// `Error::Gpu` with the module's compilation messages included (wgpu leaves source diagnostics
+/// out of `create_shader_module`'s validation error).
 fn scoped_module(
     device: &wgpu::Device,
     info: &wgpu::AdapterInfo,
     what: &str,
     build: impl FnOnce() -> wgpu::ShaderModule,
 ) -> Result<wgpu::ShaderModule> {
-    let refused = device.push_error_scope(wgpu::ErrorFilter::Internal);
-    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let module = build();
-    let invalid = pollster::block_on(scope.pop());
-    let refused = pollster::block_on(refused.pop());
-    let Some(error) = invalid.or(refused) else {
+    let mut module = None;
+    let error = scoped(device, || module = Some(build())).err();
+    let module = module.expect("scoped runs `build` once");
+    let Some(error) = error else {
         return Ok(module);
     };
     let details = pollster::block_on(module.get_compilation_info());
