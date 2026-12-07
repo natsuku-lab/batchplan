@@ -22,6 +22,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 - **Breaking:** a `HandConstraint` requires a finite pose with a unit rotation, as IK targets do.
 - **Breaking:** `PairMeshes` and `datagen::Origin` are exhaustive. The Python classes
   `PairMeshes.Other` and `datagen.Origin.Other` are removed.
+- **Breaking:** Python's `PlanResult.seeds(i)` returns `PlanSeed` objects, whose `path` can be
+  `None`. A successful answer, `Planned`, always has an array of control points.
 
 - **Breaking:** failures, statuses and contacts are exhaustive and print as words: `IkFailure`,
   `PlanFailure`, `ToolPathStop`, `RestFailure`, `FollowStatus`, `ServoStatus`, `TaskStep`,

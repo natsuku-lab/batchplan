@@ -3259,22 +3259,32 @@ class PlanResult:
         | PlanFailure.NoSpline
         | PlanFailure.OutOfTime
     ): ...
-    def seeds(self, problem: SupportsIndex) -> tuple[Planned, ...]:
-        """Every seed of problem `problem`, in order (`Planned`s): the searched path, then
+    def seeds(self, problem: SupportsIndex) -> tuple[PlanSeed, ...]:
+        """Every seed of problem `problem`, in order (`PlanSeed`s): the searched path, then
         `PlanOptions.seeds` optimized ones.
         """
     @override
     def __repr__(self) -> str: ...
 
 @final
-class Planned:
-    """A planned path: a problem's answer (`PlanResult[i]`), or one of its seeds
-    (`PlanResult.seeds`): its path as B-spline control points `(points, dof)` for `Trajectory`, or
-    `None` for a seed that has none; whether it passed validation, collision-free along it
-    (`valid`, always for an answer); and its joint-space `length`.
+class PlanSeed:
+    """A search or optimization seed. Its path contains control points where the seed found a
+    path, including one that failed validation. Its length is in joint space.
     """
     @property
     def path(self) -> NDArray[np.float32] | None: ...
+    @property
+    def valid(self) -> bool: ...
+    @property
+    def length(self) -> float: ...
+    @override
+    def __repr__(self) -> str: ...
+
+@final
+class Planned:
+    """A problem's shortest valid path as B-spline control points `(points, dof)`."""
+    @property
+    def path(self) -> NDArray[np.float32]: ...
     @property
     def valid(self) -> bool: ...
     @property
@@ -5673,6 +5683,7 @@ __all__ = [
     "PlanFailure",
     "PlanResult",
     "Planned",
+    "PlanSeed",
     "plan",
     "JointState",
     "Near",

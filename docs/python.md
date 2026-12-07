@@ -40,7 +40,7 @@ assert world[table].name == "table"
 ## Reading answers
 
 Use `result[i]` or iterate in input order. For `plan`, an answer is a `Planned` or a
-`PlanFailure`. For `solve_ik`, it is an `IkSolutions` or `None`. Both support `result.seeds(i)`.
+`PlanFailure`. For `solve_ik`, it is an `IkSolutions` or `None`. Both support `result.seeds(i)`. A successful `Planned.path` is an array. A `PlanSeed.path` can be `None`.
 Use `bp.ik_failures(device, worlds, problems, result)` only when a missed target needs explaining.
 
 Each task returns a tuple of successful plans or a `TaskFailure` for each problem. Read

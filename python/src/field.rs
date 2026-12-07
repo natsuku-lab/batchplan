@@ -205,21 +205,29 @@ tuple_field!(
 );
 
 /// A read-only array of `values` (`float32`, `bool`), shaped `shape`.
+pub(crate) fn ndarray<'py, T: Element + Copy>(
+    py: Python<'py>,
+    values: &[T],
+    shape: &[usize],
+) -> PyResult<Bound<'py, numpy::PyArrayDyn<T>>> {
+    let flat = PyArray1::from_slice(py, values);
+    read_only(flat.reshape(shape)?)
+}
+
 pub(crate) fn array<'py, T: Element + Copy>(
     py: Python<'py>,
     values: &[T],
     shape: &[usize],
 ) -> PyResult<Bound<'py, PyAny>> {
-    let flat = PyArray1::from_slice(py, values);
-    read_only(flat.reshape(shape)?.into_any())
+    ndarray(py, values, shape).map(Bound::into_any)
 }
 
 /// `array`, made read-only: copies of a value's data that can't be changed in the belief that
 /// the value changes.
-pub(crate) fn read_only(array: Bound<'_, PyAny>) -> PyResult<Bound<'_, PyAny>> {
+pub(crate) fn read_only<T>(array: Bound<'_, T>) -> PyResult<Bound<'_, T>> {
     let flags = PyDict::new(array.py());
     flags.set_item("write", false)?;
-    array.call_method("setflags", (), Some(&flags))?;
+    array.as_any().call_method("setflags", (), Some(&flags))?;
     Ok(array)
 }
 

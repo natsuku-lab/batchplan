@@ -31,7 +31,10 @@ def test_a_typed_program_plans_times_and_picks() -> None:
     worlds = device.upload([world])
 
     down = bp.Pose((0.4, -0.2, 0.3), (1.0, 0.0, 0.0, 0.0))
-    answer = bp.plan(device, worlds, [bp.PlanProblem(0, robot.default_q, down)])[0]
+    plans = bp.plan(device, worlds, [bp.PlanProblem(0, robot.default_q, down)])
+    answer = plans[0]
+    seed = assert_type(plans.seeds(0)[0], bp.PlanSeed)
+    assert_type(seed.path, NDArray[np.float32] | None)
     # Case by case, each on its line: basedpyright says where a case can never match, but not
     # within a pattern wrapped in parentheses.
     match answer:
@@ -47,7 +50,7 @@ def test_a_typed_program_plans_times_and_picks() -> None:
             raise AssertionError(f"no plan: {answer}")
         case _:
             assert_never(answer)
-    assert planned.path is not None, "an answer has a path"
+    assert_type(planned.path, NDArray[np.float32])
     trajectory = bp.Trajectory(robot, planned.path)
     assert_type(trajectory.duration, float)
     # NumPy's scalars go in where a number does.

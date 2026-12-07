@@ -500,7 +500,6 @@ def follower_intruder(o: Oracle, rng: np.random.Generator, result: Result) -> bo
     path = plans[0]
     if isinstance(path, bp.PlanFailure):
         raise Refused(f"plan: {path}")
-    assert path.path is not None, "an answer has a path"
     trajectory = bp.Trajectory(o.robot, path.path, 0.4)
     replan = bp.FollowerOptions(keeps=bp.Keeps.Goal)
     follower = bp.Follower(o.robot, 0, trajectory, 0.0, replan)

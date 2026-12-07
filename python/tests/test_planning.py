@@ -122,6 +122,7 @@ def test_results_answer_each_problem_in_its_place(ur5e_robot):
     assert len(bp.plan(device, worlds, problems, bp.PlanOptions(seeds=2)).seeds(0)) == 3
     for i in range(len(problems)):
         (searched,) = plans.seeds(i)
+        assert isinstance(searched, bp.PlanSeed) and isinstance(plans[i], bp.Planned)
         np.testing.assert_array_equal(searched.path, plans[i].path)
         assert searched.valid and np.isfinite(searched.length) and searched.length > 0
 
@@ -145,7 +146,10 @@ def test_a_start_in_collision_names_what_it_touches(ur5e_robot):
     worlds = device.upload([bp.World([TABLE, block])])
     goal = ur5e_robot.default_q.copy()
     goal[0] += 1.0
-    failure = bp.plan(device, worlds, [bp.PlanProblem(0, ur5e_robot.default_q, goal)])[0]
+    plans = bp.plan(device, worlds, [bp.PlanProblem(0, ur5e_robot.default_q, goal)])
+    (seed,) = plans.seeds(0)
+    assert isinstance(seed, bp.PlanSeed) and seed.path is None, "a blocked start has no path"
+    failure = plans[0]
     match failure:
         case bp.PlanFailure.StartCollides(
             contacts=[bp.Contact.World(part=bp.RobotPart.Link(name=link)) as contact, *_]

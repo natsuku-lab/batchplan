@@ -522,7 +522,7 @@ class Types:
         if m := re.fullmatch(r"\[(.+);\d+\]", rust):
             item = self.pyo3(m[1], out, at)
             return f"list[{item}]" if out else f"abc.Sequence[{item}]"
-        if re.fullmatch(r"(PyReadonlyArray|PyArray)\d", outer):
+        if re.fullmatch(r"(PyReadonlyArray|PyArray)(?:\d|Dyn)", outer):
             return "NDArray[np.bool_]" if inner[0] == "bool" else ARRAY
         if re.fullmatch(r"PyArrayLike\d", outer):
             return "ArrayLike"
