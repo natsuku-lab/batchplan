@@ -3244,26 +3244,15 @@ impl Robot {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn panda() -> Robot {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/franka");
-        let options = RobotOptions {
-            ee_links: vec!["ee_link".into()],
-            lock_joints: HashMap::from([
-                ("panda_finger_joint1".into(), 0.04),
-                ("panda_finger_joint2".into(), 0.04),
-            ]),
-            collision_model: Some(
-                CollisionModel::load(format!("{dir}/panda_collision.json")).unwrap(),
-            ),
-            ..Default::default()
-        };
-        Robot::load(format!("{dir}/franka_panda.urdf"), &options).unwrap()
-    }
+    use crate::fixtures;
 
     #[test]
     fn self_collision_pairs_skip_same_and_ignored_links() {
-        let robot = panda();
+        let options = RobotOptions {
+            ee_links: vec!["ee_link".into()],
+            ..fixtures::panda_options()
+        };
+        let robot = Robot::load(fixtures::PANDA, &options).unwrap();
         assert_eq!(robot.spheres.len(), 61);
         let link = |name: &str| robot.links.iter().position(|l| l.name == name).unwrap();
         let pairs_between = |a: usize, b: usize| {

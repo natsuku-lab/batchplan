@@ -634,7 +634,6 @@ fn query(base: &Base, edges: Vec<f32>) -> EdgeQuery {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::{Barrier, Mutex};
     use std::time::{Duration, Instant};
 
@@ -644,26 +643,11 @@ mod tests {
     use super::*;
     use crate::cpu::{self, CpuWorld};
     use crate::edges::EdgeScratch;
+    use crate::fixtures;
     use crate::lanes::Lanes;
-    use crate::robot::{CollisionModel, RobotOptions};
     use crate::rrt::{Connect, RrtOptions, RrtProblem, Sampling};
     use crate::types::Pose;
     use crate::world::{Obstacle, Shape, World};
-
-    fn panda() -> Robot {
-        let fingers = [
-            ("panda_finger_joint1".to_string(), 0.04),
-            ("panda_finger_joint2".to_string(), 0.04),
-        ];
-        let options = RobotOptions {
-            lock_joints: HashMap::from(fingers),
-            collision_model: Some(
-                CollisionModel::load("assets/franka/panda_collision.json").unwrap(),
-            ),
-            ..Default::default()
-        };
-        Robot::load("assets/franka/franka_panda.urdf", &options).unwrap()
-    }
 
     /// MotionBenchMaker's `dresser_neutral_goal` problem 53, as robometrics packages it (rounded):
     /// the goal deep in a drawer, which RRT-Connect does not reach, both trees growing until the
@@ -1054,7 +1038,7 @@ mod tests {
         let _alone = ALONE
             .lock()
             .expect("another test that keeps threads busy panicked");
-        let robot = panda();
+        let robot = fixtures::panda();
         let (world, problem) = dresser();
         let (alone, samples, _) = search(&robot, &world, &problem, 0, 0);
         let (helped, _, answered) = search(&robot, &world, &problem, 3, samples / 100 + 1);
@@ -1073,7 +1057,7 @@ mod tests {
         let _alone = ALONE
             .lock()
             .expect("another test that keeps threads busy panicked");
-        let robot = panda();
+        let robot = fixtures::panda();
         let (world, problem) = dresser();
         let (lanes, worlds) = (
             Lanes::new(&robot),
@@ -1133,7 +1117,7 @@ mod tests {
         let _alone = ALONE
             .lock()
             .expect("another test that keeps threads busy panicked");
-        let robot = panda();
+        let robot = fixtures::panda();
         let (world, problem) = dresser();
         let (lanes, worlds) = (
             Lanes::new(&robot),

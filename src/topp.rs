@@ -1298,31 +1298,17 @@ impl Torques {
 
 #[cfg(all(test, feature = "plan"))]
 mod tests {
-    use std::collections::HashMap;
-
     use crate::device::Device;
-    use crate::robot::{CollisionModel, Robot, RobotOptions};
-    use crate::spline;
     use crate::timing::Trajectory;
     use crate::trajopt::{PlanOptions, PlanProblem};
     use crate::world::World;
+    use crate::{fixtures, spline};
 
     /// A path split into more spans is the same curve, so it takes about as long: the time map is
     /// sized by the limits as well as by the path's spans.
     #[test]
     fn a_split_path_takes_as_long() {
-        let fingers = [
-            ("panda_finger_joint1".to_string(), 0.04),
-            ("panda_finger_joint2".to_string(), 0.04),
-        ];
-        let options = RobotOptions {
-            lock_joints: HashMap::from(fingers),
-            collision_model: Some(
-                CollisionModel::load("assets/franka/panda_collision.json").unwrap(),
-            ),
-            ..Default::default()
-        };
-        let robot = Robot::load("assets/franka/franka_panda.urdf", &options).unwrap();
+        let robot = fixtures::panda();
         let n = robot.dof();
         let device = Device::cpu(&robot).unwrap();
         let worlds = device.upload(&[World::default()]).unwrap();

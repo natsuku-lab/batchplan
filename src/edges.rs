@@ -462,31 +462,15 @@ fn keeps_apart<S: Simd>(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use glam::{Quat, Vec3};
 
     use super::*;
     use crate::device::{self, Device};
+    use crate::fixtures;
     use crate::rng::Rng;
-    use crate::robot::{CollisionModel, Robot, RobotOptions};
+    use crate::robot::Robot;
     use crate::types::{Pose, WorldId};
     use crate::world::{Obstacle, Shape, World};
-
-    fn panda() -> Robot {
-        let fingers = [
-            ("panda_finger_joint1".to_string(), 0.04),
-            ("panda_finger_joint2".to_string(), 0.04),
-        ];
-        let options = RobotOptions {
-            lock_joints: HashMap::from(fingers),
-            collision_model: Some(
-                CollisionModel::load("assets/franka/panda_collision.json").unwrap(),
-            ),
-            ..Default::default()
-        };
-        Robot::load("assets/franka/franka_panda.urdf", &options).unwrap()
-    }
 
     fn devices(robot: &Robot) -> Vec<Device> {
         let mut out = vec![Device::cpu(robot).unwrap()];
@@ -523,7 +507,7 @@ mod tests {
     /// Answers on every device match a check of every state, and each other.
     #[test]
     fn every_device_answers_edge_queries_alike() {
-        let robot = panda();
+        let robot = fixtures::panda();
         let n = robot.dof();
         let world = World::new(vec![
             Obstacle::cuboid(Vec3::new(0.5, 0.0, 0.4), Vec3::new(0.05, 0.3, 0.2)),
@@ -619,7 +603,7 @@ mod tests {
     /// clearance has ramped down near the path's ends; without a clearance it is free.
     #[test]
     fn edges_keep_their_clearance_away_from_the_ends() {
-        let robot = panda();
+        let robot = fixtures::panda();
         let q = robot.default_q().to_vec();
         let hand = robot.link_pose(&q, "panda_hand").unwrap().position;
         // A ball 8 mm from the hand's spheres, measured on the device.

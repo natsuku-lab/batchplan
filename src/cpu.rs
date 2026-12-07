@@ -3957,18 +3957,7 @@ mod tests {
     #[cfg(feature = "plan")]
     #[test]
     fn split_optimization_rounds_take_the_same_steps() {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/franka");
-        let spheres = CollisionModel::load(format!("{dir}/panda_collision.json")).unwrap();
-        let options = RobotOptions {
-            collision_model: Some(spheres),
-            ..Default::default()
-        };
-        let fingers = ["panda_finger_joint1", "panda_finger_joint2"].map(|j| (j.to_string(), 0.04));
-        let options = RobotOptions {
-            lock_joints: fingers.into_iter().collect(),
-            ..options
-        };
-        let robot = Robot::load(format!("{dir}/franka_panda.urdf"), &options).unwrap();
+        let robot = crate::fixtures::panda();
         let world = World::new(vec![Obstacle::cuboid(
             Vec3::new(0.45, 0.0, 0.45),
             Vec3::new(0.05, 0.05, 0.3),
