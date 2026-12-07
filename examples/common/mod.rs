@@ -109,6 +109,15 @@ pub fn look_at(eye: Vec3, target: Vec3) -> Pose {
     Pose::new(eye, Quat::from_mat3(&Mat3::from_cols(right, down, forward)))
 }
 
+/// Summed absolute joint travel over successive configurations in a row-major replay.
+pub fn joint_travel(positions: &[f32], dof: usize) -> f64 {
+    positions
+        .iter()
+        .zip(positions.iter().skip(dof))
+        .map(|(&a, &b)| (f64::from(b) - f64::from(a)).abs())
+        .sum()
+}
+
 /// The distance from `p` to the segment from `a` to `b`.
 pub fn off_segment(p: Vec3, a: Vec3, b: Vec3) -> f32 {
     let t = ((p - a).dot(b - a) / (b - a).length_squared()).clamp(0.0, 1.0);

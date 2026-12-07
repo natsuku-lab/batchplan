@@ -93,13 +93,7 @@ fn judge(cpu: &Device, worlds: &Worlds, path: &[f32]) -> Result<Option<f64>> {
         return Ok(None);
     }
     // The two arms have disjoint joints. Summing their L1 travel is the L1 sum over all columns.
-    let distance = trace
-        .positions
-        .iter()
-        .zip(trace.positions.iter().skip(robot.dof()))
-        .map(|(&a, &b)| (f64::from(b) - f64::from(a)).abs())
-        .sum();
-    Ok(Some(distance))
+    Ok(Some(common::joint_travel(&trace.positions, robot.dof())))
 }
 
 fn median(sorted: &[f64]) -> f64 {
