@@ -1511,8 +1511,8 @@ mod tests {
                 );
             }
             // Of the same seeds, the one nearest the right's pose by the weighted sum alone is past
-            // the rotation tolerance in some plans: what a rotation tolerance past the turn's range,
-            // where the slide alone decides, reports there.
+            // the rotation tolerance in some plans: what a rotation tolerance past the turn's
+            // range, where the slide alone decides, reports there.
             let loose = PlanSettings {
                 goal_ik: IkSettings {
                     rotation_tolerance: 1.0,

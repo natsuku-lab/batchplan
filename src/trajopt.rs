@@ -276,12 +276,12 @@ pub struct PlanProblem {
     /// `goal` must have them there, and a pose goal for one of them places the others.
     pub holding: Vec<Held>,
     /// Optional per-hand tool frame offset in each hand's IK frame (empty, or one `Option<Pose>`
-    /// per hand): for [`Goal::Poses`], each targeted hand's pose targets that offset frame (such
-    /// as a held object's frame, a mug's spout or a brush's tip) instead of the hand's IK frame,
-    /// and IK's default tolerances ([`IkOptions`](crate::IkOptions)) are met there. Its steps drive the hand's IK frame
-    /// toward the target moved back by the offset, so where an arm cannot cancel a turn left at the
-    /// tool (one of five joints, or with a joint at its limit), a tool pose it can reach may still
-    /// be reported unreachable.
+    /// per hand): for [`Goal::Poses`], each targeted hand's pose targets that offset frame (such as
+    /// a held object's frame, a mug's spout or a brush's tip) instead of the hand's IK frame, and
+    /// IK's default tolerances ([`IkOptions`](crate::IkOptions)) are met there. Its steps drive the
+    /// hand's IK frame toward the target moved back by the offset, so where an arm cannot cancel a
+    /// turn left at the tool (one of five joints, or with a joint at its limit), a tool pose it can
+    /// reach may still be reported unreachable.
     pub tool_offsets: Vec<Option<Pose>>,
 }
 
@@ -372,9 +372,9 @@ pub enum Goal {
     /// Each hand's pose (see `RobotOptions::ee_links`), or `None` for a hand without one: the
     /// joints only that hand moves stay where `start` has them. `plan` solves IK for them from
     /// `start`, its other seeds drawn around it at spreads growing to the joints' whole ranges
-    /// ([`IkOptions::default`](crate::IkOptions::default)'s seeds, iterations and tolerances, with more seeds where those find
-    /// nothing collision-free), and the path ends at the collision-free solution nearest `start`,
-    /// up to whole turns, that keeps the problem's constraints.
+    /// ([`IkOptions::default`](crate::IkOptions::default)'s seeds, iterations and tolerances, with
+    /// more seeds where those find nothing collision-free), and the path ends at the collision-free
+    /// solution nearest `start`, up to whole turns, that keeps the problem's constraints.
     Poses(Vec<Option<Pose>>),
 }
 
@@ -447,7 +447,8 @@ pub enum PlanFailure {
     },
     /// No configuration IK finds reaches the goal's poses within its tolerances, keeping the
     /// problem's held joints and constraints: they lie beyond the arm's reach or its joint limits,
-    /// or need more seeds or iterations than [`IkOptions::default`](crate::IkOptions::default) gives.
+    /// or need more seeds or iterations than [`IkOptions::default`](crate::IkOptions::default)
+    /// gives.
     GoalUnreachable {
         /// Each targeted hand as [`ik::IkFailure::Unreachable`] measures it, from the last goal IK
         /// round or its retry. With the collision push on, the retry draws seeds after the start
@@ -524,7 +525,7 @@ pub struct PlanResult {
 #[non_exhaustive]
 pub struct Planned<'a> {
     /// The path as B-spline control points (`[points, dof]`, three equal at each end), as
-    /// [`Trajectory::try_new`] times one: as many as [`PlanOptions::control_points`], or more
+    /// [`Trajectory::time`] times one: as many as [`PlanOptions::control_points`], or more
     /// where the searched path needed them. Empty for a seed that has none.
     pub path: &'a [f32],
     /// Whether it passed validation, collision-free along it: always, for a problem's answer.
@@ -645,8 +646,9 @@ pub(crate) fn plan_with(
     let robot = device.robot();
     let mut corrected =
         robot.correct_starts(problems, "problem", |p| &p.start, |p| &mut p.start)?;
-    // When `RobotOptions::limit_tolerance` clamped a held joint in `start`, a joint goal copied from the
-    // raw `start` carries that same out-of-limit value on the held joint: clamp it to match.
+    // When `RobotOptions::limit_tolerance` clamped a held joint in `start`, a joint goal copied
+    // from the raw `start` carries that same out-of-limit value on the held joint: clamp it to
+    // match.
     if let Cow::Owned(ref mut probs) = corrected {
         let n = robot.dof();
         for (raw, p) in problems.iter().zip(probs.iter_mut()) {
@@ -3035,9 +3037,9 @@ mod tests {
     fn a_pose_goal_ends_at_the_nearest_turn_of_its_solutions() {
         // The UR5e's joints span two turns, and the path ends at a solution's nearest turn: the
         // solution nearest the start counts there, not where IK left it. With two seeds, goal IK's
-        // second spans the joints' whole ranges, drawn as `solve_ik` draws it, so `solve_ik` shows the
-        // two solutions `plan` chooses between: the start's is nearer as IK leaves them, the other's
-        // nearer turned.
+        // second spans the joints' whole ranges, drawn as `solve_ik` draws it, so `solve_ik` shows
+        // the two solutions `plan` chooses between: the start's is nearer as IK leaves them, the
+        // other's nearer turned.
         let robot = Robot::load(
             concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -3142,8 +3144,9 @@ mod tests {
                 plan_with(&d, &worlds, &problems, &PlanSettings { iterations: 0, ..o }).unwrap();
             let stepped =
                 plan_with(&d, &worlds, &problems, &PlanSettings { iterations: 1, ..o }).unwrap();
-            // Optimized seed 2's path, bent through a via point (seed 0 is the searched path, seed 1
-            // the straight line), after the searched path. Only control points 3..points - 3 move.
+            // Optimized seed 2's path, bent through a via point (seed 0 is the searched path, seed
+            // 1 the straight line), after the searched path. Only control points 3..points - 3
+            // move.
             let points = o.control_points;
             let (seed, stepped) = (
                 seed.seeds(0).nth(3).unwrap().path,
@@ -3218,7 +3221,8 @@ mod tests {
         let post = Obstacle::cylinder(center, 0.05, 0.3);
         let scene = vec![World::new(vec![post])];
         let problems = vec![PlanProblem::new(start, goal)];
-        // No search beyond the straight line, which the post blocks, so optimized seed 0 is that line.
+        // No search beyond the straight line, which the post blocks, so optimized seed 0 is that
+        // line.
         let o = PlanOptions {
             seeds: 8,
             max_samples: 0,
@@ -3260,7 +3264,8 @@ mod tests {
                 plan_with(&d, &worlds, &problems, &PlanSettings { iterations: 0, ..o }).unwrap();
             let stepped =
                 plan_with(&d, &worlds, &problems, &PlanSettings { iterations: 1, ..o }).unwrap();
-            // Optimized seed 0, the straight line through the post, after the (unsolved) searched path.
+            // Optimized seed 0, the straight line through the post, after the (unsolved) searched
+            // path.
             let (seed, stepped) = (
                 seed.seeds(0).nth(1).unwrap().path,
                 stepped.seeds(0).nth(1).unwrap().path,
@@ -3353,8 +3358,8 @@ mod tests {
         }
     }
 
-    /// Reaches under a slab from the Panda's default configuration, as MotionBenchMaker's picks under a
-    /// table: the slab's world and the problems.
+    /// Reaches under a slab from the Panda's default configuration, as MotionBenchMaker's picks
+    /// under a table: the slab's world and the problems.
     fn reaches_under_a_slab(robot: &Robot) -> (World, Vec<PlanProblem>) {
         let slab = Obstacle::cuboid(Vec3::new(0.6, 0.0, 0.35), Vec3::new(0.25, 0.5, 0.02));
         let floor = Obstacle::cuboid(Vec3::new(0.5, 0.0, -0.02), Vec3::new(0.7, 0.8, 0.02));
@@ -3374,10 +3379,10 @@ mod tests {
         (World::new(vec![slab, floor]), under)
     }
 
-    /// An optimized seed no step moves is valid where the searched spline it copies is, and as long:
-    /// optimized seeds are validated at the samples searched splines are checked at, keeping the margin
-    /// they keep (2 mm, or none with `shortcut.clearance` 0), ramped from the curve's ends (where a
-    /// moving start is, not its first control point).
+    /// An optimized seed no step moves is valid where the searched spline it copies is, and as
+    /// long: optimized seeds are validated at the samples searched splines are checked at, keeping
+    /// the margin they keep (2 mm, or none with `shortcut.clearance` 0), ramped from the curve's
+    /// ends (where a moving start is, not its first control point).
     #[test]
     fn unmoved_optimized_seeds_are_valid_where_their_searched_splines_are() {
         let robot = common::panda().unwrap();
@@ -3482,9 +3487,9 @@ mod tests {
         }
     }
 
-    /// The spline through control points `cp` (`[points, n]`) sampled as searched splines are checked:
-    /// every span at `per_span` evenly spaced points, or at more where it moves farther, so that
-    /// neighbouring samples lie at most `spacing` apart; then its end.
+    /// The spline through control points `cp` (`[points, n]`) sampled as searched splines are
+    /// checked: every span at `per_span` evenly spaced points, or at more where it moves farther,
+    /// so that neighbouring samples lie at most `spacing` apart; then its end.
     fn checked_samples(cp: &[f32], n: usize, per_span: usize, spacing: f32) -> Vec<f32> {
         let point = |i: usize| &cp[i * n..(i + 1) * n];
         let mut out = vec![];
@@ -3508,10 +3513,10 @@ mod tests {
         out
     }
 
-    /// Optimized seeds are valid exactly where they keep the spline margin from the world (2 mm, ramped
-    /// from the curve's ends) and are clear of themselves, at the samples searched splines are checked
-    /// at. Optimization pulls seeds to reaches under a slab taut along its edge, and the margin alone
-    /// rejects some.
+    /// Optimized seeds are valid exactly where they keep the spline margin from the world (2 mm,
+    /// ramped from the curve's ends) and are clear of themselves, at the samples searched splines
+    /// are checked at. Optimization pulls seeds to reaches under a slab taut along its edge, and
+    /// the margin alone rejects some.
     #[test]
     fn optimized_seeds_are_valid_where_they_keep_the_spline_margin() {
         const MARGIN: f32 = 0.002;

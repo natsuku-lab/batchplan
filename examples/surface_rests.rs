@@ -409,7 +409,7 @@ fn main() -> Result<()> {
 
     // A bottle 16 cm long laid across a rack sloping 30 degrees, a lip 1 cm high at its foot:
     // turned to lie flat on the slope, which is steeper than the friction holds, it rests only
-    // against the lip, where spots 2 mm apart come within `touching` of it. Turned about the
+    // against the lip, where spots 2 mm apart come within 2 mm of it. Turned about the
     // vertical it would not lie flat: the one turn is tried.
     let tilt = 30f32.to_radians();
     let (normal, down) = (

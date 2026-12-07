@@ -63,7 +63,7 @@ Guide: [robots.md](robots.md).
 | `Robot::hand_links(hand)` | Names of the links of hand `hand`, for `Touch`: the first link at or above its frame that has collision spheres (the Panda's `panda_hand`, above its tool frame) and every link below that one, its fingers and any object it holds, with the fingers `RobotOptions::finger_links` names. |
 | `Robot::finger_links(hand)` | Names of the links hand `hand` grips with: those `RobotOptions::finger_links` names for it, or else the links below the first of `Robot::hand_links` that have collision spheres, its fingers (and any object it holds) without its palm. |
 | `Robot::link_pose(q, link)` | World pose of the named link at configuration `q`. |
-| `Robot::tip(hand)` | How far hand `hand`'s spheres reach past its IK frame along the frame's z axis at the default configuration (meters): how much deeper than a grasp the fingertips go, for `ShapeGraspOptions::tip`. |
+| `Robot::tip(hand)` | How far hand `hand`'s spheres reach past its IK frame along the frame's z axis at the default configuration (meters): how much deeper than a grasp the fingertips go, as a shape's grasps take it (`grasps`). |
 | `Robot::qualify(pair_meshes)` | How well the collision spheres fit the robot's geometry, link by link, how far each hand's reach past its frame, which way its fingers point in it, and the pairs of links never checked and why: what to check before planning with a new robot or a hand-tuned collision model (`Qualification`). Guide: [qualifying a robot](robots.md#qualifying-a-robot). |
 | `Robot::gripper(hand, calibration)` | Hand `hand` as a parallel-jaw gripper (`Gripper`) with the widths, finger joints and friction a caller measured of it, for every call that grasps with it. Guide: [the gripper](grasps.md#the-gripper). |
 | `Robot::hand_spheres(hand)` | Hand `hand`'s collision spheres at the default configuration, in its IK frame: its palm's and its fingers', as the locked joints hold them, and those of any object it holds (`Robot::hand_links`). |
@@ -214,7 +214,8 @@ Guide: [planning.md](planning.md#inverse-kinematics).
 
 | | |
 |---|---|
-| `IkOptions` | How `solve_ik` searches. Fields: `seeds`, `iterations`, `kept`, `damping`, `max_step`, `collision_step`, `collision`, `position_tolerance`, `rotation_tolerance`, `rng_seed`. |
+| `IkOptions` | How `solve_ik` searches. Fields: `seeds`, `iterations`, `kept`, `max_step`, `position_tolerance`, `rotation_tolerance`, `rng_seed`. |
+| `IkOptions::COLLISION_MARGIN` | How far from the world IK's push away from collisions reaches (meters): 1 cm. |
 | `IkOptions::check()` | An `Error::Input` naming the first option `solve_ik` cannot run with, as the call itself returns it: for a host to refuse options when they are set. |
 | `IkProblem` | Target poses for a robot's hands, in one world. Fields: `world`, `targets`, `seed`, `hold`, `holding`, `tool_offsets`. |
 | `IkProblem::new(target)` | A one-handed robot's hand at `target` in the first world, seeded from its default configuration, holding nothing. |
@@ -237,7 +238,7 @@ Guide: [planning.md](planning.md#planning-a-path).
 
 | | |
 |---|---|
-| `PlanOptions` | How `plan` searches, shortens, fits and optimizes paths. Fields: `seeds`, `control_points`, `iterations`, `collision`, `clearance`, `max_samples`, `rng_seed`, `time_budget`. |
+| `PlanOptions` | How `plan` searches, shortens, fits and optimizes paths. Fields: `seeds`, `control_points`, `clearance`, `max_samples`, `rng_seed`, `time_budget`. |
 | `PlanOptions::check()` | An `Error::Input` naming the first option `plan` cannot run with, as the call itself returns it: for a host to refuse options when they are set. |
 | `PlanProblem` | A path from a start to a goal, in one world. Fields: `world`, `start`, `goal`, `start_motion`, `hold`, `constraints`, `holding`, `tool_offsets`. |
 | `PlanProblem::new(start, goal)` | From `start` at rest to `goal` in the first world, every joint free to move, holding nothing: a configuration (`Vec<f32>`, `&[f32]`) or one hand's pose (`Pose`). Guide: [holding objects](robots.md#holding-objects). |
@@ -268,10 +269,8 @@ Guide: [planning.md](planning.md#planning-a-path).
 | `ToolPathStop` | Why a tool path's motion stops short. Variants: `Unreachable`, `Collision`, `Jump`. |
 | `follow(device, worlds, paths, o)` | Follows each path from its start as far as it goes, its steps checked for collision in its world: one `Followed` per path, in order. Guide: [moving the hand along a path](planning.md#moving-the-hand-along-a-path). |
 | `Sequence` | Motions to run one after another in one world, each path starting where the one before ends. Fields: `world`, `paths`, `blends`, `constraints`, `holding`. |
-| `JoinOptions` | How `join` checks its blends. Fields: `resolution`. |
-| `JoinOptions::check()` | An `Error::Input` naming the first option `join` cannot run with, as the call itself returns it: for a host to refuse options when they are set. |
 | `Joined` | One sequence's motions as joined: `join`'s answer for it. Fields: `paths`, `blends`. |
-| `join(device, worlds, sequences, o)` | Joins each sequence's motions into one path that passes each join without stopping, within the blend radius of it, where that is sooner and collision-free in the sequence's world: one `Joined` per sequence, in order. Guide: [joining motions](planning.md#joining-motions). |
+| `join(device, worlds, sequences)` | Joins each sequence's motions into one path that passes each join without stopping, within the blend radius of it, where that is sooner and collision-free in the sequence's world: one `Joined` per sequence, in order. Guide: [joining motions](planning.md#joining-motions). |
 
 ## Tasks
 
@@ -288,7 +287,7 @@ Guide: [planning.md](planning.md#picking-up-and-setting-down).
 | `Pick::new(start, object, grasps)` | Hand 0 picks up `object` of the first world from `start` by any of `grasps` (holds, or poses held with the fingers as loaded), moving in 10 cm along the hand's z axis and lifting the object 10 cm, off nothing it rests on. |
 | `Place` | A hand setting down the object it holds. Fields: `world`, `transit_world`, `depart_world`, `start`, `transit`, `idle`, `held`, `releases`, `lower`, `retreat`, `open`, `enough`, `support`, `onto`, `constraints`, `holding`. Guide: [onto what another hand holds](planning.md#onto-what-another-hand-holds). |
 | `Place::new(start, held, releases)` | Sets `held` down from `start` at any of `releases` (or poses, set down there) in the first world, lowering it the last 10 cm and backing off 10 cm along the hand's z axis, onto nothing. |
-| `TaskOptions` | How `pick`, `place`, `handover` and `turn` solve, follow, plan and time their steps. Fields: `held_spheres`, `ik`, `plan`, `tool_speed`, `tool_speed_near`, `min_fraction`. |
+| `TaskOptions` | How `pick`, `place`, `handover` and `turn` solve, follow, plan and time their steps. Fields: `ik`, `plan`, `tool_speed`, `tool_speed_near`, `min_fraction`. |
 | `TaskOptions::check()` | Validates the common task options and the options of each underlying solver. |
 | `TaskStep` | A task's steps, in the order they are checked. Variants: `Start`, `Reach`, `Turn`, `Pull`, `Approach`, `Depart`, `Transit`, `Timing`. |
 | `TaskPlan` | A task's motions by one candidate. Fields: `candidate`, `cost`, `transit`, `approach`, `turn`, `pull`, `depart`, `held`, `placed`, `carried`, `falling`, `opening`, `meeting`. |
@@ -340,7 +339,7 @@ Guide: [grasps.md](grasps.md).
 | `Gripper::friction()` | The friction between a pad and what it presses on. |
 | `Gripper::sliding()` | Whether the hand's joints, jaws and spheres move as opposed jaws sliding along its y axis between the closed and loaded gaps, as `SurfaceGraspOptions::narrow` takes them to (`Robot::gripper` says what is checked). |
 | `Gripper::spheres()` | The hand's collision spheres in its IK frame, as `Robot::hand_spheres` gave them when the gripper was built: what its grasps are checked with. |
-| `Gripper::tip()` | How far the hand's spheres reach past its IK frame along the frame's z axis (meters), as `Robot::tip` measured it when the gripper was built: how far a shape's grasps take the fingertips past the frame where their options name no `tip` (`ShapeGraspOptions::tip`). |
+| `Gripper::tip()` | How far the hand's spheres reach past its IK frame along the frame's z axis (meters), as `Robot::tip` measured it when the gripper was built: how far a shape's grasps (`grasps`) take the fingertips past the frame. |
 | `Gripper::locked_at(opening)` | The finger joints' values at which the pads stand `opening` apart (meters), as `Hold::locked`, `Place::open` and `Robot::relock` take them: each joint the calibration closes, between its closed value at the closed gap and its loaded value at the loaded gap, in proportion, whether or not the jaws slide. |
 | `Gripper::opening_of(locked)` | How far apart the pads stand (meters) with the finger joints at `locked`, as `locked_at` relates them: where each joint the calibration closes stands between its closed and loaded values, the mean of those, between the closed and the loaded gap. |
 | `Surface` | Points on the surfaces seen and the normals out of them, in one frame: what `grasps_on` finds grasps on. Fields: `points`, `normals`, `object`, `seen_from`. |
@@ -353,11 +352,12 @@ Guide: [grasps.md](grasps.md).
 | `Grasp::width()` | How far apart the two points it closes on are (meters): what the fingers close to, or for a `one_sided` grasp the most they may, the wall being no thicker. |
 | `Grasp::unseen_span()` | How far it closes across what no camera saw (meters): its `width` where it is `one_sided`, 0 where both contacts were seen. Guide: [using them in a pick](grasps.md#using-them-in-a-pick). |
 | `Grasp::closes_on(gripper, at, radius)` | Whether a ball in the surface's frame lies wholly in the gap this grasp closes, along its y axis. Guide: [closing on a point](grasps.md#closing-on-a-point). |
-| `Grasp::moment(screw, gripper, o)` | The moment about `screw`'s line that the grasp's two fingertips can give what they hold, for each newton each presses with (meters): what turning it about the line asks of the grip, to order grips for a `turn` by, the most first. |
-| `SurfaceGraspOptions` | How `grasps_on` proposes grasps of what cameras see for a parallel gripper whose IK frame lies between its fingertips, its z axis pointing out of the hand and its y axis along the fingers' closing direction. Fields: `turns`, `floor`, `overlap`, `contact`, `approach`, `shell`, `narrow`, `near`, `close_on`, `clearance`, `first_touch`. Guide: [walls seen from one side](grasps.md#walls-seen-from-one-side), [fingers that come in narrower](grasps.md#fingers-that-come-in-narrower), [room a planner needs](grasps.md#room-a-planner-needs), [closing on a point](grasps.md#closing-on-a-point), [what comes back](grasps.md#what-comes-back). |
-| `SurfaceGraspOptions::order_for_turn(gripper, grasps, screw)` | Orders measured grasps by the moment their finger contacts can exert about this turn's axis, greatest first, with `gripper`'s friction and these options' `contact` (`Grasp::moment`). Guide: [turning a thing about an axis](turning.md#turning-a-thing-about-an-axis). |
+| `Grasp::moment(screw, gripper)` | The moment about `screw`'s line that the grasp's two fingertips can give what they hold, for each newton each presses with (meters): what turning it about the line asks of the grip, to order grips for a `turn` by, the most first. |
+| `SurfaceGraspOptions` | How `grasps_on` proposes grasps of what cameras see for a parallel gripper whose IK frame lies between its fingertips, its z axis pointing out of the hand and its y axis along the fingers' closing direction. Fields: `turns`, `floor`, `overlap`, `approach`, `shell`, `narrow`, `near`, `close_on`, `clearance`. Guide: [walls seen from one side](grasps.md#walls-seen-from-one-side), [fingers that come in narrower](grasps.md#fingers-that-come-in-narrower), [room a planner needs](grasps.md#room-a-planner-needs), [closing on a point](grasps.md#closing-on-a-point), [what comes back](grasps.md#what-comes-back). |
+| `SurfaceGraspOptions::CONTACT` | The radius of the patch a fingertip presses on, for grasps of a surface (meters): 5 mm. |
+| `SurfaceGraspOptions::order_for_turn(gripper, grasps, screw)` | Orders measured grasps by the moment their finger contacts can exert about this turn's axis, greatest first, with `gripper`'s friction (`Grasp::moment`). Guide: [turning a thing about an axis](turning.md#turning-a-thing-about-an-axis). |
 | `grasps_on(device, gripper, surfaces, o)` | Grasps on each of `surfaces` for `gripper`, one of the hands of `device`'s robot, its fingers as the gripper's spheres hold them: each pair of patches the hand can close on, no farther apart than the gripper's capacity, is grasped from `turns` directions around its closing line, each both ways round, wherever the hand and its straight way in (`approach`) are clear of every point and over the `floor`, drawn back by up to what leaves `overlap` of the fingers on the patches. Guide: [grasps of what cameras see](grasps.md#grasps-of-what-cameras-see). |
-| `ShapeGraspOptions` | How `grasps` proposes grasps of a box, ball, cylinder or capsule for a parallel gripper whose IK frame lies between its fingertips, its z axis pointing out of the hand and its y axis along the fingers' closing direction (as the examples' Panda `ee_link`). Fields: `depth`, `turns`, `tip`, `floor`, `overlap`, `along`, `tilt`. |
+| `ShapeGraspOptions` | How `grasps` proposes grasps of a box, ball, cylinder or capsule for a parallel gripper whose IK frame lies between its fingertips, its z axis pointing out of the hand and its y axis along the fingers' closing direction (as the examples' Panda `ee_link`). Fields: `depth`, `turns`, `floor`, `along`, `tilt`. |
 | `grasps(object, gripper, o)` | Grasps of a box, ball, cylinder or capsule in its frame, for `Pick::grasps`, by `gripper`: the hand facing each side and closing across what the gripper grasps (its `capacity`). Guide: [picking up and setting down](planning.md#picking-up-and-setting-down). |
 
 ## Placing
@@ -370,7 +370,7 @@ Guide: [placing.md](placing.md).
 | `falls_into(device, problems, surfaces, o)` | For each of `problems`, in their order, poses to let go of its object at from which it falls into a hollow of its surface's support and is held in: over a basket, a bin, an open drawer. Guide: [letting go into a container](placing.md#letting-go-into-a-container). |
 | `RestProblem` | One object `rests_on` sets down, on one of the call's surfaces. Fields: `object`, `surface`, `rotation`, `near`. |
 | `RestProblem::new(object, surface)` | `object` set down upright, as it stands in its own frame, on surface `surface`. Guide: [rests on what cameras see](placing.md#rests-on-what-cameras-see). |
-| `RestOptions` | How `rests_on` sets objects down. Fields: `turns`, `spacing`, `tipping`, `look_closer`, `seen_from_above_holds`. |
+| `RestOptions` | How `rests_on` sets objects down. Fields: `turns`, `spacing`. |
 | `RestOptions::TOUCHING` | The width of the cells `rests_on` and `falls_into` read a support in, each with its highest point, and how near under the object a support point counts as touching it (meters): 2 mm. |
 | `Rest` | A rest `rests_on` found. Fields: `pose`, `support`, `tipping`, `cost`. |
 | `rests_on(device, problems, surfaces, o)` | Rests of each of `problems`, in their order: poses of the problem's object where it rests on its surface's `object` points, the support it may touch (empty: every point is), clear of every other point by 1 cm and under none: what is under a point that is not the support's is taken as solid too, so nothing rests under a shelf that is not flagged, however high it is. Guide: [rests on what cameras see](placing.md#rests-on-what-cameras-see). |
