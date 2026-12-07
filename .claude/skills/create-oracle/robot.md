@@ -9,6 +9,6 @@ Use the project’s existing state and control interfaces. For a new MuJoCo mode
 | Collision or clearance | Compare real contacts with fitted spheres at home and near the task’s narrowest clearance. Check fingertip overhang and excluded link pairs. Repair missing meshes or quantify the error of any substitute geometry. [Collision sphere guide](../../../docs/robots.md#collision-spheres) |
 | Commanded and observed motion | Execute a short trajectory under the actual controller. Compare desired and measured joints over time, including the final hold. If it lags or sags, check actuator mapping, velocity commands and gravity compensation against the controller being modeled. |
 
-Refresh moving and articulated obstacles from the simulator before planning. In MuJoCo, `World.sync_from_mujoco` reads their current collision geometry. Represent a carried body once, using the measured grasp for its attachment. Before manipulating anything, verify a reach in the mirrored scene and inspect contacts during execution.
+Refresh moving and articulated obstacles from the simulator before planning. In MuJoCo, `World.sync_from_mujoco` reads their current collision geometry. Give a carried body [one owner](tasks.md#one-owner-per-collider), attached by its measured grasp. Before manipulating anything, verify a reach in the mirrored scene and inspect contacts during execution.
 
 If you need a runner, the [worked example](../../../docs/oracle.md) shows how its description, position servos, gripper and scene fit together. Its Python helpers live in the source checkout.
