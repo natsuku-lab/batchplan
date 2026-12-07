@@ -348,7 +348,7 @@ impl Held {
         );
         ensure_input!(
             !holds(robot, self.hand),
-            "{what}: hand {} holds an object, and the robot already holds one there, as the tasks' \
+            "{what}: hand {} holds an object, and the robot already holds one there, as a task's \
              `holding` or a robot it is attached to does: work with another hand, or with the \
              device that holds nothing there",
             self.hand.0
@@ -374,7 +374,7 @@ impl Held {
             ensure_input!(
                 !holds(robot, grip.hand),
                 "{what}: hand {} holds the object too, and the robot already holds one there, as \
-                 the tasks' `holding` or a robot it is attached to does: work with another hand, or \
+                 a task's `holding` or a robot it is attached to does: work with another hand, or \
                  with the device that holds nothing there",
                 grip.hand.0
             );
@@ -1073,47 +1073,55 @@ impl Fitted {
     }
 }
 
-/// Runs `run` on a device holding what every task of a call holds (`holding`, per task): `device`
-/// where they hold nothing. An `Error::Input` where a task holds other than the first, where an
-/// object is held by two hands, whose grasps a task keeps no hand at, or where the robot cannot
-/// hold them.
-pub(crate) fn on_holder<'a, R>(
+/// Runs `run` on each group of a call's tasks that hold alike (`holding`, per task), as
+/// [`by_hold`] runs them, with the tasks' indices in the call to name them by, and gives each task
+/// its answer, in order. An `Error::Input` naming the task where an object it holds is held by two
+/// hands, whose grasps a task keeps no hand at, or where the robot cannot hold them.
+pub(crate) fn by_task_hold<R: Send>(
     device: &Device,
     worlds: &Worlds,
-    holding: impl IntoIterator<Item = &'a [Held]>,
-    run: impl FnOnce(&Device) -> Result<R>,
-) -> Result<R> {
-    let mut holding = holding.into_iter();
-    let first = holding.next().unwrap_or_default();
-    if let Some(k) = holding.position(|other| other != first) {
-        return Err(input!(
-            "task {}: holds other than task 0, and the tasks of a call hold alike",
-            k + 1
-        ));
+    holding: &[&[Held]],
+    run: impl Fn(&Device, &[usize]) -> Result<Vec<R>> + Sync,
+) -> Result<Vec<R>> {
+    for (i, &held) in holding.iter().enumerate() {
+        if held.is_empty() {
+            continue;
+        }
+        let what = format!("task {i}'s holding");
+        check_holding_on(device.robot(), held, &what)?;
+        // A task attaches its own object after these: worlds that number it before one of them,
+        // as they number hands in order, cannot serve the task.
+        if let Err(why) = check_order(device.robot(), worlds, held, &what) {
+            return Err(input!(
+                "{why}; a task's own object is attached after them: let it touch what it rests \
+                 on by the task's `support`"
+            ));
+        }
+        if let Some(held) = held.iter().find(|held| !held.also.is_empty()) {
+            return Err(input!(
+                "{what}: hands {} and {} hold an object together, and a task keeps no hand but its \
+                 own at a grasp",
+                held.hand.0,
+                held.also[0].hand.0
+            ));
+        }
     }
-    if first.is_empty() {
-        return run(device);
+    let mut parts = by_hold(device, worlds, holding, run)?;
+    if let [(tasks, _)] = &parts[..]
+        && tasks.len() == holding.len()
+    {
+        return Ok(parts.remove(0).1);
     }
-    let what = "the tasks' holding";
-    check_holding_on(device.robot(), first, what)?;
-    // A task attaches its own object after these: worlds that number it before one of them, as
-    // they number hands in order, cannot serve the tasks.
-    if let Err(why) = check_order(device.robot(), worlds, first, what) {
-        return Err(input!(
-            "{why}; a task's own object is attached after them: let it touch what it rests on \
-             by the task's `support`"
-        ));
+    let mut answers: Vec<Option<R>> = holding.iter().map(|_| None).collect();
+    for (tasks, part) in parts {
+        for (i, answer) in tasks.into_iter().zip(part) {
+            answers[i] = Some(answer);
+        }
     }
-    if let Some(held) = first.iter().find(|held| !held.also.is_empty()) {
-        return Err(input!(
-            "the tasks' holding: hands {} and {} hold an object together, and a task keeps no \
-             hand but its own at a grasp",
-            held.hand.0,
-            held.also[0].hand.0
-        ));
-    }
-    let holder = sets_holders(device, worlds, &[first])?;
-    run(&holder[0])
+    let answers = answers.into_iter();
+    Ok(answers
+        .map(|a| a.expect("`by_hold` puts every task in a group"))
+        .collect())
 }
 
 /// What `robot` carries holding `holding`, for timing: the payload of the one object that has a

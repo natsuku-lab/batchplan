@@ -1901,7 +1901,7 @@ fn a_hand_sets_its_object_on_what_the_other_holds() {
 /// plan keeps both clear of it, sampled at 1 kHz, on the robot with both attached. Held objects are
 /// checked against each other: the cube against the bar is a start in collision until either
 /// names the other's link in its `touch_links`, whichever the problem lists first. A hand in two
-/// holds is an input error naming it, as are a handover to the hand the tasks' `holding` holds
+/// holds is an input error naming it, as are a handover to the hand the task's `holding` holds
 /// with and a pick that takes hold with it too. The device kept for the holds changes nothing: the
 /// same contacts cold, and the same path kept, among other sets and once pushed out of what the
 /// device keeps.
@@ -2085,7 +2085,7 @@ fn a_problem_holds_an_object_in_each_hand() {
         let o = TaskOptions::default();
         input(
             batchplan::handover(&device, &worlds, &[to_the_bar], &o),
-            "task 0: hand 0 holds an object already, one of the tasks' `holding`",
+            "task 0: hand 0 holds an object already, one of the task's `holding`",
         );
         let with_the_left_too = Pick {
             hand: Hand(1),
@@ -2118,7 +2118,8 @@ fn a_problem_holds_an_object_in_each_hand() {
 /// (the pick's `holding`), reaching across the way the left takes with nothing held, 2 cm or more
 /// from where it moves in: the pick plans past it, every motion clear of it, sampled at 1 kHz: the
 /// way there and the lift where the pick plans them, the move in beside the block alone, where the
-/// fingers close on the bar. A place holding the other bar too sets it back, the way clear.
+/// fingers close on the bar. One call of that pick and one holding nothing gives each what it
+/// gives alone. A place holding the other bar too sets it back, the way clear.
 #[test]
 fn a_hand_picks_up_past_what_the_other_holds() {
     let robot = common::two_pandas().unwrap();
@@ -2218,7 +2219,25 @@ fn a_hand_picks_up_past_what_the_other_holds() {
             holding: vec![other.clone()],
             ..pick.clone()
         };
-        let picked = batchplan::pick(&device, &worlds, &[past], &o).unwrap();
+        let picked = batchplan::pick(&device, &worlds, std::slice::from_ref(&past), &o).unwrap();
+        // In one call, each comes to what it comes to alone, to the bit, and is named by its
+        // place in the call.
+        let together = [past.clone(), pick.clone()];
+        let together = batchplan::pick(&device, &worlds, &together, &o).unwrap();
+        let free_alone = batchplan::pick(&device, &worlds, std::slice::from_ref(&pick), &o);
+        assert_eq!(
+            format!("{together:?}"),
+            format!("{:?}", [&picked[0], &free_alone.unwrap()[0]]),
+            "{name}: picks that hold apart in one call"
+        );
+        let unsupported = Pick {
+            support: vec![ObstacleId(9)],
+            ..past.clone()
+        };
+        input(
+            batchplan::pick(&device, &worlds, &[pick.clone(), unsupported], &o),
+            "task 1: support 9",
+        );
         let plans = picked[0].as_ref();
         let plans = plans.unwrap_or_else(|failure| panic!("{name}: {failure}"));
         for plan in plans {

@@ -50,8 +50,9 @@ pub struct Handover {
     /// stops at the transit.
     pub constraints: Vec<HandConstraint>,
     /// What other hands hold through the handover, beside `held` ([`Held`]s, as a problem's
-    /// `holding`), each checked as part of the robot at every step: empty, nothing. Every task of
-    /// a call holds alike, and gives and takes with hands that hold none of them.
+    /// `holding`), each checked as part of the robot at every step: empty, nothing. A call runs the
+    /// tasks that hold alike as a batch of their own, as it runs problems, and a task gives and
+    /// takes with hands that hold none.
     pub holding: Vec<Held>,
 }
 
@@ -94,30 +95,37 @@ pub fn handover(
     tasks: &[Handover],
     o: &TaskOptions,
 ) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
-    let holding = tasks.iter().map(|t| &t.holding[..]);
-    held::on_holder(device, worlds, holding, |device| {
-        hand_over(device, worlds, tasks, o)
-    })
-}
-
-/// [`handover`] on a device holding what the tasks hold beside their objects.
-fn hand_over(
-    device: &Device,
-    worlds: &Worlds,
-    tasks: &[Handover],
-    o: &TaskOptions,
-) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
-    let robot = device.robot();
-    let corrected = robot.correct_starts(
+    let corrected = device.robot().correct_starts(
         tasks,
         o.plan.start_limit_tolerance,
         "task",
         |t| &t.start,
         |t| &mut t.start,
     )?;
-    let tasks = corrected.as_ref();
+    let holding: Vec<&[Held]> = corrected.iter().map(|t| &t.holding[..]).collect();
+    held::by_task_hold(device, worlds, &holding, |device, numbers| {
+        hand_over(
+            device,
+            worlds,
+            &held::subset(&corrected, numbers),
+            numbers,
+            o,
+        )
+    })
+}
+
+/// [`handover`] on a device holding what the tasks hold beside their objects, each task named by
+/// its number in the call (`numbers`).
+fn hand_over(
+    device: &Device,
+    worlds: &Worlds,
+    tasks: &[Handover],
+    numbers: &[usize],
+    o: &TaskOptions,
+) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
+    let robot = device.robot();
     task::check_options(o)?;
-    for (i, t) in tasks.iter().enumerate() {
+    for (&i, t) in numbers.iter().zip(tasks) {
         task::check_task(robot, worlds, i, &steps(t), &t.start, t.to)?;
         held::check_holding(robot, worlds, std::slice::from_ref(&t.held), || {
             format!("task {i}")

@@ -270,13 +270,14 @@ value_class! {
         /// `Held.payload`. `None`: it weighs nothing.
         payload: Option<batchplan::Inertial>,
         /// What other hands hold through the task (`Held`s, as a problem's `holding`), each
-        /// checked as part of the robot: empty, nothing. Every task of a call holds alike.
+        /// checked as part of the robot: empty, nothing. Tasks of a call that hold alike run as a
+        /// batch of their own.
         holding: Vec<batchplan::Held>,
     }
     methods {
         /// The world for executing the lift with the returned hold attached.
         fn lift_world(&self, departure: &World) -> PyResult<World> {
-            self.0.lift_world(&departure.0).map(World).or_raise()
+            self.0.lift_world(&departure.world).map(World::built).or_raise()
         }
 
         /// Hand 0 picks up `object` of world `world` from `start` by any of `grasps`, moving in
@@ -365,7 +366,8 @@ value_class! {
         /// without its transit has no use for them.
         constraints: Vec<batchplan::HandConstraint>,
         /// What other hands hold through the task (`Held`s, as a problem's `holding`), each
-        /// checked as part of the robot: empty, nothing. Every task of a call holds alike.
+        /// checked as part of the robot: empty, nothing. Tasks of a call that hold alike run as a
+        /// batch of their own.
         holding: Vec<batchplan::Held>,
     }
     methods {
@@ -438,7 +440,8 @@ value_class! {
         /// Where the hands must stay on the way to the meeting (`HandConstraint`).
         constraints: Vec<batchplan::HandConstraint>,
         /// What other hands hold through the task (`Held`s, as a problem's `holding`), each
-        /// checked as part of the robot: empty, nothing. Every task of a call holds alike.
+        /// checked as part of the robot: empty, nothing. Tasks of a call that hold alike run as a
+        /// batch of their own.
         holding: Vec<batchplan::Held>,
     }
     methods {
@@ -517,7 +520,8 @@ value_class! {
         /// How many plans will do, as `Pick.enough`: `None`, every grasp is tried.
         enough: Option<usize>,
         /// What other hands hold through the task (`Held`s, as a problem's `holding`), each
-        /// checked as part of the robot: empty, nothing. Every task of a call holds alike.
+        /// checked as part of the robot: empty, nothing. Tasks of a call that hold alike run as a
+        /// batch of their own.
         holding: Vec<batchplan::Held>,
     }
     methods {
@@ -582,7 +586,8 @@ value_class! {
         /// How many plans will do, as `Pick.enough`: `None`, every grasp is tried.
         enough: Option<usize>,
         /// What other hands hold through the task (`Held`s, as a problem's `holding`), each
-        /// checked as part of the robot: empty, nothing. Every task of a call holds alike.
+        /// checked as part of the robot: empty, nothing. Tasks of a call that hold alike run as a
+        /// batch of their own.
         holding: Vec<batchplan::Held>,
     }
     methods {

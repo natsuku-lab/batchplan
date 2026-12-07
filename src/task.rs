@@ -207,8 +207,8 @@ pub struct Pick {
     /// weighs nothing, and the arm keeps its own limits only.
     pub payload: Option<Inertial>,
     /// What other hands hold through the task ([`Held`]s, as a problem's `holding`), each checked
-    /// as part of the robot at every step: empty, nothing. Every task of a call holds alike, and
-    /// works with a hand that holds none of them.
+    /// as part of the robot at every step: empty, nothing. A call runs the tasks that hold alike
+    /// as a batch of their own, as it runs problems, and a task works with a hand that holds none.
     pub holding: Vec<Held>,
 }
 
@@ -413,8 +413,9 @@ pub struct Place {
     /// stops at the transit. A task without its transit has no use for them.
     pub constraints: Vec<HandConstraint>,
     /// What other hands hold through the task, beside `held` and `onto` ([`Held`]s, as a
-    /// problem's `holding`), each checked as part of the robot at every step: empty, nothing.
-    /// Every task of a call holds alike, and works with a hand that holds none of them.
+    /// problem's `holding`), each checked as part of the robot at every step: empty, nothing. A
+    /// call runs the tasks that hold alike as a batch of their own, as it runs problems, and a
+    /// task works with a hand that holds none.
     pub holding: Vec<Held>,
 }
 
@@ -803,33 +804,22 @@ pub fn pick(
     tasks: &[Pick],
     o: &TaskOptions,
 ) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
-    let holding = tasks.iter().map(|t| &t.holding[..]);
-    held::on_holder(device, worlds, holding, |device| {
-        let tasks = checked_picks(device, worlds, tasks, o)?;
-        if tasks.iter().any(|t| t.also.is_some()) {
-            return by_pairs(device, worlds, &tasks, o);
-        }
-        by_grasps(device, worlds, &tasks, o, picked)
-    })
-}
-
-/// Corrects measured starts and checks the full pick, including every candidate and finger lock.
-fn checked_picks<'a>(
-    device: &Device,
-    worlds: &Worlds,
-    tasks: &'a [Pick],
-    o: &TaskOptions,
-) -> Result<Cow<'a, [Pick]>> {
-    let robot = device.robot();
-    let corrected = robot.correct_starts(
+    let corrected = device.robot().correct_starts(
         tasks,
         o.plan.start_limit_tolerance,
         "task",
         |t| &t.start,
         |t| &mut t.start,
     )?;
-    check_picks(robot, worlds, &corrected, o)?;
-    Ok(corrected)
+    let holding: Vec<&[Held]> = corrected.iter().map(|t| &t.holding[..]).collect();
+    held::by_task_hold(device, worlds, &holding, |device, numbers| {
+        let tasks = held::subset(&corrected, numbers);
+        check_picks(device.robot(), worlds, &tasks, numbers, o)?;
+        if tasks.iter().any(|t| t.also.is_some()) {
+            return by_pairs(device, worlds, &tasks, numbers, o);
+        }
+        by_grasps(device, worlds, &tasks, o, picked)
+    })
 }
 
 /// Each task's plans by its grasps, as [`Pick::enough`] and [`Hold::locked`] say how a pick's are
@@ -1011,12 +1001,19 @@ struct Group<'a> {
     tasks: Vec<(usize, Vec<usize>)>,
 }
 
-/// That `tasks` and `o` can be picked by `robot` in `worlds`, each task named by its index.
-fn check_picks(robot: &Robot, worlds: &Worlds, tasks: &[Pick], o: &TaskOptions) -> Result<()> {
+/// That `tasks` and `o` can be picked by `robot` in `worlds`, each task named by its number in the
+/// call (`numbers`).
+fn check_picks(
+    robot: &Robot,
+    worlds: &Worlds,
+    tasks: &[Pick],
+    numbers: &[usize],
+    o: &TaskOptions,
+) -> Result<()> {
     check_options(o)?;
     // The locked joints' values found good, each once however many grasps keep them.
     let mut checked: Vec<&HashMap<String, f32>> = vec![];
-    for (i, t) in tasks.iter().enumerate() {
+    for (&i, t) in numbers.iter().zip(tasks) {
         let world = check_task(robot, worlds, i, &Steps::of_pick(t), &t.start, t.hand)?;
         t.check_parts(world, format_args!("task {i}"))?;
         if let Some(body) = &t.body {
@@ -1273,33 +1270,40 @@ pub fn place(
     tasks: &[Place],
     o: &TaskOptions,
 ) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
-    let holding = tasks.iter().map(|t| &t.holding[..]);
-    held::on_holder(device, worlds, holding, |device| {
-        set_down(device, worlds, tasks, o)
-    })
-}
-
-/// [`place`] on a device holding what the tasks hold beside their objects.
-fn set_down(
-    device: &Device,
-    worlds: &Worlds,
-    tasks: &[Place],
-    o: &TaskOptions,
-) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
-    device.check_worlds(worlds)?;
-    let robot = device.robot();
-    let corrected = robot.correct_starts(
+    let corrected = device.robot().correct_starts(
         tasks,
         o.plan.start_limit_tolerance,
         "task",
         |t| &t.start,
         |t| &mut t.start,
     )?;
-    let tasks = corrected.as_ref();
+    let holding: Vec<&[Held]> = corrected.iter().map(|t| &t.holding[..]).collect();
+    held::by_task_hold(device, worlds, &holding, |device, numbers| {
+        set_down(
+            device,
+            worlds,
+            &held::subset(&corrected, numbers),
+            numbers,
+            o,
+        )
+    })
+}
+
+/// [`place`] on a device holding what the tasks hold beside their objects, each task named by its
+/// number in the call (`numbers`).
+fn set_down(
+    device: &Device,
+    worlds: &Worlds,
+    tasks: &[Place],
+    numbers: &[usize],
+    o: &TaskOptions,
+) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
+    device.check_worlds(worlds)?;
+    let robot = device.robot();
     check_options(o)?;
     // The openings checked so far: tasks that offer the same ones check them once.
     let mut opened: Vec<&HashMap<String, f32>> = vec![];
-    for (i, t) in tasks.iter().enumerate() {
+    for (&i, t) in numbers.iter().zip(tasks) {
         let world = check_task(robot, worlds, i, &Steps::of_place(t), &t.start, t.held.hand)?;
         if let Some(idle) = &t.idle {
             ensure_input!(
@@ -3259,7 +3263,7 @@ pub(crate) fn check_task<'a>(
     );
     ensure_input!(
         !held::holds(robot, hand),
-        "task {i}: hand {} holds an object already, one of the tasks' `holding`: work with \
+        "task {i}: hand {} holds an object already, one of the task's `holding`: work with \
          another hand",
         hand.0
     );
@@ -3322,8 +3326,8 @@ pub struct Pull {
     /// How many plans will do, as [`Pick::enough`].
     pub enough: Option<usize>,
     /// What other hands hold through the task ([`Held`]s, as a problem's `holding`), each checked
-    /// as part of the robot at every step: empty, nothing. Every task of a call holds alike, and
-    /// works with a hand that holds none of them.
+    /// as part of the robot at every step: empty, nothing. A call runs the tasks that hold alike
+    /// as a batch of their own, as it runs problems, and a task works with a hand that holds none.
     pub holding: Vec<Held>,
 }
 
@@ -3411,8 +3415,8 @@ pub struct Turn {
     /// have got through.
     pub enough: Option<usize>,
     /// What other hands hold through the task ([`Held`]s, as a problem's `holding`), each checked
-    /// as part of the robot at every step: empty, nothing. Every task of a call holds alike, and
-    /// works with a hand that holds none of them.
+    /// as part of the robot at every step: empty, nothing. A call runs the tasks that hold alike
+    /// as a batch of their own, as it runs problems, and a task works with a hand that holds none.
     pub holding: Vec<Held>,
 }
 
@@ -3478,16 +3482,22 @@ pub fn turn(
     tasks: &[Turn],
     o: &TaskOptions,
 ) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
-    let holding = tasks.iter().map(|t| &t.holding[..]);
-    held::on_holder(device, worlds, holding, |device| {
-        let corrected = device.robot().correct_starts(
-            tasks,
-            o.plan.start_limit_tolerance,
-            "task",
-            |t| &t.start,
-            |t| &mut t.start,
-        )?;
-        articulate(device, worlds, corrected.as_ref(), o)
+    let corrected = device.robot().correct_starts(
+        tasks,
+        o.plan.start_limit_tolerance,
+        "task",
+        |t| &t.start,
+        |t| &mut t.start,
+    )?;
+    let holding: Vec<&[Held]> = corrected.iter().map(|t| &t.holding[..]).collect();
+    held::by_task_hold(device, worlds, &holding, |device, numbers| {
+        articulate(
+            device,
+            worlds,
+            &held::subset(&corrected, numbers),
+            numbers,
+            o,
+        )
     })
 }
 
@@ -3503,16 +3513,22 @@ pub fn pull(
     tasks: &[Pull],
     o: &TaskOptions,
 ) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
-    let holding = tasks.iter().map(|t| &t.holding[..]);
-    held::on_holder(device, worlds, holding, |device| {
-        let corrected = device.robot().correct_starts(
-            tasks,
-            o.plan.start_limit_tolerance,
-            "task",
-            |t| &t.start,
-            |t| &mut t.start,
-        )?;
-        articulate(device, worlds, corrected.as_ref(), o)
+    let corrected = device.robot().correct_starts(
+        tasks,
+        o.plan.start_limit_tolerance,
+        "task",
+        |t| &t.start,
+        |t| &mut t.start,
+    )?;
+    let holding: Vec<&[Held]> = corrected.iter().map(|t| &t.holding[..]).collect();
+    held::by_task_hold(device, worlds, &holding, |device, numbers| {
+        articulate(
+            device,
+            worlds,
+            &held::subset(&corrected, numbers),
+            numbers,
+            o,
+        )
     })
 }
 
@@ -3636,16 +3652,19 @@ impl Articulated for Pull {
     }
 }
 
+/// [`turn`] or [`pull`] on a device holding what the tasks hold beside their objects, each task
+/// named by its number in the call (`numbers`).
 fn articulate<T: Articulated>(
     device: &Device,
     worlds: &Worlds,
     tasks: &[T],
+    numbers: &[usize],
     o: &TaskOptions,
 ) -> Result<Vec<Outcome>> {
     check_options(o)?;
     let robot = device.robot();
     let mut checked = vec![];
-    for (i, task) in tasks.iter().enumerate() {
+    for (&i, task) in numbers.iter().zip(tasks) {
         let t = task.articulation();
         let world = check_task(robot, worlds, i, &t.steps, t.start, t.hand)?;
         if t.stays {
@@ -4193,19 +4212,20 @@ impl Partner {
 }
 
 /// [`pick`] for checked tasks of which some are by two hands: each of those with its pairs'
-/// locked joints and costs folded into its grasps ([`paired`]). Out of line, as
-/// `ik::hands_placed` says.
+/// locked joints and costs folded into its grasps ([`paired`]), named by its number in the call
+/// (`numbers`). Out of line, as `ik::hands_placed` says.
 #[inline(never)]
 fn by_pairs(
     device: &Device,
     worlds: &Worlds,
     tasks: &[Pick],
+    numbers: &[usize],
     o: &TaskOptions,
 ) -> Result<Vec<Outcome>> {
-    let paired: Vec<Pick> = tasks
+    let paired: Vec<Pick> = numbers
         .iter()
-        .enumerate()
-        .map(|(i, t)| paired(i, t))
+        .zip(tasks)
+        .map(|(&i, t)| paired(i, t))
         .collect::<Result<_>>()?;
     by_grasps(device, worlds, &paired, o, picked)
 }
@@ -4269,7 +4289,7 @@ fn check_second<'a>(
     );
     ensure_input!(
         !held::holds(robot, also.hand),
-        "task {i}: hand {} takes hold too, and holds an object already, one of the tasks' \
+        "task {i}: hand {} takes hold too, and holds an object already, one of the task's \
          `holding`: take hold with another hand",
         also.hand.0
     );
