@@ -40,6 +40,10 @@ uv run --project python --only-group dev ast-grep scan --rule scripts/bool_argum
 uv run --project python --only-group dev ast-grep scan --rule scripts/index_fields.yml
 # Failures, statuses and contacts are exhaustive: callers match them whole.
 uv run --project python --only-group dev ast-grep scan --rule scripts/exhaustive.yml
+# Code merged into one home is not written again elsewhere: a rule file per part of the tree.
+for rule in scripts/shapes/*.yml; do
+  uv run --project python --only-group dev ast-grep scan --rule "$rule"
+done
 # What a hand holds is `RobotPart::Held`, never a link's name: the name is spelled once, in its
 # constant in src/held.rs (the changelog keeps the releases that named it).
 if [ "$(git grep -c '"held [b]y hand' -- ':!CHANGELOG.md')" != "src/held.rs:1" ]; then

@@ -1,0 +1,42 @@
+# The library's code merged into one home is not written again elsewhere, as ast-grep rules.
+# scripts/check.sh and CI run every file in scripts/shapes/ from the repository's root with the
+# ast-grep python/'s dev group pins:
+#
+#   uv run --project python --only-group dev ast-grep scan --rule scripts/shapes/library.yml
+id: panda-fixture
+language: rust
+severity: error
+message: >-
+  The crate's unit tests take the Panda from `src/fixtures.rs`: `fixtures::panda()`, or
+  `fixtures::PANDA` loaded with `RobotOptions { .., ..fixtures::panda_options() }`.
+note: >-
+  Checked: the name of a Panda finger joint as a string of its own, which locks the fingers. Not
+  yet in the test modules of `held.rs`, `join.rs` and `trajopt.rs`, which build their own.
+files:
+  - src/**
+ignores:
+  - src/fixtures.rs
+  - src/held.rs
+  - src/join.rs
+  - src/trajopt.rs
+rule:
+  kind: string_literal
+  regex: '^"panda_finger_joint[12]"$'
+---
+id: load-error
+language: rust
+severity: error
+message: >-
+  A file that cannot be read or understood is `Error::load(path, e)`, which says why through each
+  cause.
+note: >-
+  Checked: an `Error::Load { .. }` built outside `src/error.rs`.
+files:
+  - src/**
+ignores:
+  - src/error.rs
+rule:
+  kind: struct_expression
+  has:
+    field: name
+    regex: '(^|::)Error::Load$'
