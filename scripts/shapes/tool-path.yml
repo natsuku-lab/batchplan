@@ -4,7 +4,20 @@ severity: error
 message: Build a configuration query with EdgeQuery::states(world, samples).
 files:
   - src/**
-ignores:
-  - src/edges.rs
 rule:
-  pattern: 'EdgeQuery { $$$BEFORE, wanted: None, spacing: 0.0, $$$AFTER }'
+  kind: struct_expression
+  all:
+    - has:
+        field: name
+        regex: '(^|::)EdgeQuery$'
+    - has:
+        field: body
+        all:
+          - has:
+              pattern:
+                context: 'EdgeQuery { wanted: None }'
+                selector: field_initializer
+          - has:
+              pattern:
+                context: 'EdgeQuery { spacing: 0.0 }'
+                selector: field_initializer

@@ -870,13 +870,9 @@ impl<'a, O: Others> Follow<'a, O> {
                         .error(self.robot, self.hand, &halfway.target(), &self.between);
                 let on_path = position <= self.o.precision
                     && rotation <= self.o.rotation_precision
-                    && self.others.kept(
-                        self.robot,
-                        &mut self.reach,
-                        self.hand,
-                        &self.between,
-                        self.o,
-                    );
+                    && self
+                        .others
+                        .kept(self.robot, self.reach.last_fk(), self.hand, self.o);
                 if on_path {
                     self.pending.pop();
                     self.q.extend_from_slice(&self.next);
@@ -1044,13 +1040,9 @@ impl<'a, O: Others> Follow<'a, O> {
                 };
                 if position <= self.o.precision
                     && rotation <= self.o.rotation_precision
-                    && self.others.kept(
-                        self.robot,
-                        &mut self.reach,
-                        self.hand,
-                        &self.between,
-                        self.o,
-                    )
+                    && self
+                        .others
+                        .kept(self.robot, self.reach.last_fk(), self.hand, self.o)
                 {
                     continue;
                 }
@@ -1382,15 +1374,8 @@ trait Others: Send {
         within: bool,
     ) -> bool;
 
-    /// Whether each other hand keeps its grasp at `q`, within the path's precisions.
-    fn kept(
-        &self,
-        robot: &Robot,
-        reach: &mut Reach,
-        hand: usize,
-        q: &[f32],
-        o: &ToolPathOptions,
-    ) -> bool;
+    /// Whether the other hands keep their grasps in the FK already used to check the path.
+    fn kept(&self, robot: &Robot, fk: &Fk, hand: usize, o: &ToolPathOptions) -> bool;
 }
 
 // Its methods pinned in line, as `Point::deviation` says.
@@ -1409,7 +1394,7 @@ impl Others for () {
     }
 
     #[inline(always)]
-    fn kept(&self, _: &Robot, _: &mut Reach, _: usize, _: &[f32], _: &ToolPathOptions) -> bool {
+    fn kept(&self, _: &Robot, _: &Fk, _: usize, _: &ToolPathOptions) -> bool {
         true
     }
 }
@@ -1454,16 +1439,12 @@ impl Partners {
         }
         Self(partners)
     }
+}
 
-    /// Where `partner` keeps its grasp with hand `hand` where `q` has it.
-    fn target(
-        robot: &Robot,
-        reach: &mut Reach,
-        hand: usize,
-        partner: &Partner,
-        q: &[f32],
-    ) -> (Vec3, Mat3) {
-        let there = reach.pose(robot, hand, q).mul_pose(partner.place);
+impl Partner {
+    /// Where this hand keeps its grasp when the primary hand is at `primary`.
+    fn target(&self, primary: Pose) -> (Vec3, Mat3) {
+        let there = primary.mul_pose(self.place);
         (there.position, Mat3::from_quat(there.rotation))
     }
 }
@@ -1508,7 +1489,7 @@ impl Others for Partners {
         within: bool,
     ) -> bool {
         self.0.iter().all(|partner| {
-            let target = Self::target(robot, reach, hand, partner, q);
+            let target = partner.target(robot.pose_of(reach.last_fk(), robot.ee_links[hand]));
             reach.reach(
                 robot,
                 partner.hand,
@@ -1521,17 +1502,12 @@ impl Others for Partners {
         })
     }
 
-    fn kept(
-        &self,
-        robot: &Robot,
-        reach: &mut Reach,
-        hand: usize,
-        q: &[f32],
-        o: &ToolPathOptions,
-    ) -> bool {
+    fn kept(&self, robot: &Robot, fk: &Fk, hand: usize, o: &ToolPathOptions) -> bool {
+        let primary = robot.pose_of(fk, robot.ee_links[hand]);
         self.0.iter().all(|partner| {
-            let target = Self::target(robot, reach, hand, partner, q);
-            let [position, rotation] = reach.error(robot, partner.hand, &target, q);
+            let target = partner.target(primary);
+            let (_, position, rotation) =
+                cpu::pose_error(fk, robot.ee_links[partner.hand], &target, 1.0);
             position <= o.precision && rotation <= o.rotation_precision
         })
     }
@@ -2366,13 +2342,7 @@ impl<'a> FollowGeneral<'a> {
                     })
                 });
                 let on_partners = self.partners.as_ref().is_none_or(|partners| {
-                    partners.kept(
-                        self.robot,
-                        &mut self.reach,
-                        self.hand,
-                        &self.between,
-                        self.o,
-                    )
+                    partners.kept(self.robot, self.reach.last_fk(), self.hand, self.o)
                 });
                 if on_tracks && on_partners {
                     self.pending.pop();
@@ -2661,13 +2631,7 @@ impl<'a> FollowGeneral<'a> {
                     })
                 });
                 let on_partners = self.partners.as_ref().is_none_or(|partners| {
-                    partners.kept(
-                        self.robot,
-                        &mut self.reach,
-                        self.hand,
-                        &self.between,
-                        self.o,
-                    )
+                    partners.kept(self.robot, self.reach.last_fk(), self.hand, self.o)
                 });
                 if on_tracks && on_partners {
                     continue;

@@ -5,4 +5,11 @@ message: Check the configured task's source grip through GripCandidate::same_gri
 files:
   - miru/src/grip_plan.rs
 rule:
-  pattern: $TASK.object == $C.split.part
+  pattern: 'fn matches($$$ARGS) -> bool { $$$BODY }'
+  inside:
+    pattern: 'impl Task for $TYPE { $$$ITEMS }'
+    stopBy: end
+  not:
+    has:
+      pattern: '$C.same_grip($$$ARGS2)'
+      stopBy: end

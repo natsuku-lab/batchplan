@@ -1851,8 +1851,8 @@ impl Reach {
         robot.pose_of(&self.fk, robot.ee_links[hand])
     }
 
-    /// Immediately after `reach` or `reach_rows`, the FK of the configuration it returned,
-    /// including the final iterate of an unsuccessful solve.
+    /// The FK from the last pose query or solve, including the final iterate of an unsuccessful
+    /// solve.
     pub(crate) fn last_fk(&self) -> &Fk {
         &self.fk
     }
