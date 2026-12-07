@@ -9,7 +9,10 @@ use pyo3::types::{PyDict, PyTuple};
 
 use crate::device::{Device, Worlds};
 use crate::error::OrRaise;
-use crate::field::{self, Field, tuple_field, value_class};
+use crate::field::{
+    self, Deferred, Either, Field, In, Out, Tuple, data_class, mirror_enum, tuple_field,
+    value_class,
+};
 use crate::held::Held;
 use crate::robot::{Gripper, Robot};
 use crate::timing::Trajectory;
@@ -194,9 +197,8 @@ value_class! {
     }
     methods {
         #[new]
-        fn new(hand: usize, grasps: &Bound<'_, PyAny>) -> PyResult<Self> {
-            let grasps = Vec::<batchplan::Hold>::from_py(grasps)?;
-            Ok(Self(batchplan::HandGrasps { hand: batchplan::Hand(hand), grasps }))
+        fn new(hand: usize, grasps: In<Vec<batchplan::Hold>>) -> PyResult<Self> {
+            Ok(Self(batchplan::HandGrasps { hand: batchplan::Hand(hand), grasps: grasps.0 }))
         }
     }
 }
@@ -275,17 +277,19 @@ value_class! {
         #[pyo3(signature = (world, start, object, grasps, **changes))]
         fn new(
             world: usize,
-            start: &Bound<'_, PyAny>,
+            start: Deferred<'_, '_, In<Vec<f32>>>,
             object: usize,
-            grasps: &Bound<'_, PyAny>,
+            grasps: Deferred<'_, '_, In<Vec<batchplan::Hold>>>,
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
+            let start = start.read()?;
+            let grasps = grasps.read()?;
             let pick = batchplan::Pick {
                 world: batchplan::WorldId(world),
                 ..batchplan::Pick::new(
-                    Vec::<f32>::from_py(start)?,
+                    start.0,
                     batchplan::ObstacleId(object),
-                    Vec::<batchplan::Hold>::from_py(grasps)?,
+                    grasps.0,
                 )
             };
             Ok(Self(Self::changed(pick, changes)?))
@@ -366,17 +370,19 @@ value_class! {
         #[pyo3(signature = (world, start, held, releases, **changes))]
         fn new(
             world: usize,
-            start: &Bound<'_, PyAny>,
+            start: Deferred<'_, '_, In<Vec<f32>>>,
             held: &Held,
-            releases: &Bound<'_, PyAny>,
+            releases: Deferred<'_, '_, In<Vec<batchplan::Release>>>,
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
+            let start = start.read()?;
+            let releases = releases.read()?;
             let place = batchplan::Place {
                 world: batchplan::WorldId(world),
                 ..batchplan::Place::new(
-                    Vec::<f32>::from_py(start)?,
+                    start.0,
                     held.0.clone(),
-                    Vec::<batchplan::Release>::from_py(releases)?,
+                    releases.0,
                 )
             };
             Ok(Self(Self::changed(place, changes)?))
@@ -442,16 +448,17 @@ value_class! {
         fn new(
             robot: &Robot,
             world: usize,
-            start: &Bound<'_, PyAny>,
+            start: Deferred<'_, '_, In<Vec<f32>>>,
             held: &Held,
             to: usize,
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
+            let start = start.read()?;
             let handover = batchplan::Handover {
                 world: batchplan::WorldId(world),
                 ..batchplan::Handover::new(
                     &robot.0,
-                    Vec::<f32>::from_py(start)?,
+                    start.0,
                     held.0.clone(),
                     batchplan::Hand(to),
                 )
@@ -507,19 +514,19 @@ value_class! {
         #[pyo3(signature = (world, start, object, grasps, stroke, **changes))]
         fn new(
             world: usize,
-            start: &Bound<'_, PyAny>,
+            start: Deferred<'_, '_, In<Vec<f32>>>,
             object: usize,
-            grasps: &Bound<'_, PyAny>,
-            stroke: &Bound<'_, PyAny>,
+            grasps: Deferred<'_, '_, In<Vec<batchplan::Hold>>>,
+            stroke: Deferred<'_, '_, In<batchplan::Stroke>>,
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
             let task = batchplan::Articulate {
                 world: batchplan::WorldId(world),
                 ..batchplan::Articulate::new(
-                    Vec::<f32>::from_py(start)?,
+                    start.read()?.0,
                     batchplan::ObstacleId(object),
-                    Vec::<batchplan::Hold>::from_py(grasps)?,
-                    batchplan::Stroke::from_py(stroke)?,
+                    grasps.read()?.0,
+                    stroke.read()?.0,
                 )
             };
             Ok(Self(Self::changed(task, changes)?))
@@ -527,107 +534,38 @@ value_class! {
     }
 }
 
-/// How an `Articulate`'s hand moves the object it holds: `Stroke.Turn` about a line, or
-/// `Stroke.Pull` along one.
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) enum Stroke {
-    /// Turning it about a line: `screw` (a `Screw`; `None`, the hand's own z axis through its IK
-    /// frame at the grasp, a turn in place) by `angle` radians, right-handed about its direction,
-    /// not 0. The object may touch `support` (obstacle indices: what it turns in or on) as it
-    /// turns; where it `stays`, the obstacle stays where it is, the fingers alone may touch it, and
-    /// nothing checks the part's sweep, as for a knob a camera could not tell from its panel.
-    #[pyo3(constructor = (angle, screw = None, support = Python::attach(|py| {
-        PyTuple::empty(py).into_any().unbind()
-    }), stays = false))]
-    Turn {
-        angle: f64,
-        screw: Option<Py<PyAny>>,
-        support: Py<PyAny>,
-        stays: bool,
-    },
-    /// Drawing it `distance` meters, signed and not 0, along the unit `direction` in the world's
-    /// frame, the hand keeping its turn; the obstacle stays where it is.
-    Pull { direction: Py<PyAny>, distance: f64 },
-}
-
-impl Stroke {
-    /// The stroke as batchplan has it.
-    fn native(&self, py: Python<'_>) -> PyResult<batchplan::Stroke> {
-        Ok(match self {
-            Self::Turn {
-                angle,
-                screw,
-                support,
-                stays,
-            } => batchplan::Stroke::Turn {
-                screw: screw
-                    .as_ref()
-                    .map(|s| Field::from_py(s.bind(py)))
-                    .transpose()?,
-                angle: field::narrow(*angle),
-                support: Field::from_py(support.bind(py))?,
-                stays: *stays,
-            },
-            Self::Pull {
-                direction,
-                distance,
-            } => batchplan::Stroke::Pull {
-                direction: Field::from_py(direction.bind(py))?,
-                distance: field::narrow(*distance),
-            },
-        })
+mirror_enum! {
+    /// How an `Articulate`'s hand moves the object it holds: `Stroke.Turn` about a line, or
+    /// `Stroke.Pull` along one.
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) enum Stroke {
+        /// Turning it about a line: `screw` (a `Screw`; `None`, the hand's own z axis through its
+        /// IK frame at the grasp, a turn in place) by `angle` radians, right-handed about its
+        /// direction, not 0. The object may touch `support` (obstacle indices: what it turns in or
+        /// on) as it turns; where it `stays`, the obstacle stays where it is, the fingers alone may
+        /// touch it, and nothing checks the part's sweep, as for a knob a camera could not tell
+        /// from its panel.
+        #[pyo3(constructor = (angle, screw = None, support = Python::attach(|py| {
+            Out::stored(PyTuple::empty(py).into_any())
+        }), stays = false))]
+        Turn {
+            angle: f64,
+            screw: Option<Out<batchplan::Screw>>,
+            support: Out<Vec<batchplan::ObstacleId>>,
+            stays: bool,
+        },
+        /// Drawing it `distance` meters, signed and not 0, along the unit `direction` in the
+        /// world's frame, the hand keeping its turn; the obstacle stays where it is.
+        Pull { direction: Out<Vec3>, distance: f64 },
     }
-}
-
-#[pymethods]
-impl Stroke {
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(match self {
-            Self::Turn {
-                angle,
-                screw,
-                support,
-                stays,
-            } => format!(
-                "Stroke.Turn(angle={angle}, screw={}, support={}, stays={})",
-                screw.into_pyobject(py)?.repr()?,
-                support.bind(py).repr()?,
-                if *stays { "True" } else { "False" }
-            ),
-            Self::Pull {
-                direction,
-                distance,
-            } => format!(
-                "Stroke.Pull(direction={}, distance={distance})",
-                direction.bind(py).repr()?
-            ),
-        })
-    }
+    mirrors batchplan::Stroke;
+    from(py); to(py); representation(py);
 }
 
 impl Field for batchplan::Stroke {
+    crate::field::hints!(class Stroke);
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let mirror = match self {
-            batchplan::Stroke::Turn {
-                screw,
-                angle,
-                support,
-                stays,
-            } => Stroke::Turn {
-                angle: field::shortest(*angle),
-                screw: screw.map(|s| s.to_py(py).map(Bound::unbind)).transpose()?,
-                support: support.to_py(py)?.unbind(),
-                stays: *stays,
-            },
-            batchplan::Stroke::Pull {
-                direction,
-                distance,
-            } => Stroke::Pull {
-                direction: direction.to_py(py)?.unbind(),
-                distance: field::shortest(*distance),
-            },
-        };
-        mirror.into_bound_py_any(py)
+        Ok(Stroke::new(py, self)?.into_pyobject(py)?.into_any())
     }
     fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
         value.cast::<Stroke>()?.get().native(value.py())
@@ -736,143 +674,96 @@ macro_rules! each_plan {
     };
 }
 
-/// A task's motions by one candidate, and what they change (`effect`): run the transit and the
-/// approach, close (pick) or open (place) the gripper, then run the departure; after an
-/// articulation, close the gripper, run the stroke and open it before the departure. The effect is
-/// a pick's `Held`, a place's `Placed`, a turn's `Obstacle`, a pull's `None`, or a
-/// handover's `Handed`.
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) struct TaskPlan(Plan);
+/// The effect's Python object, shared by all four kinds of task plan.
+#[derive(IntoPyObject)]
+pub(crate) enum Effect {
+    Held(Held),
+    Placed(Placed),
+    Moved(Option<Obstacle>),
+    Handed(Handed),
+}
 
-#[pymethods]
-impl TaskPlan {
-    /// The candidate: its index among the task's grasps or releases.
-    #[getter]
-    fn candidate(&self) -> usize {
-        each_plan!(self, plan => plan.candidate)
+data_class! {
+    /// A task's motions by one candidate, and what they change (`effect`): run the transit and the
+    /// approach, close (pick) or open (place) the gripper, then run the departure; after an
+    /// articulation, close the gripper, run the stroke and open it before the departure. The effect
+    /// is a pick's `Held`, a place's `Placed`, a turn's `Obstacle`, a pull's `None`, or a
+    /// handover's `Handed`.
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) struct TaskPlan(Plan);
+    read(this, py) {
+        /// The candidate: its index among the task's grasps or releases.
+        candidate: usize = each_plan!(this, plan => plan.candidate),
+        /// Its hold's or release's cost (`Hold.cost`, `Release.cost`); 0 for a handover's.
+        cost: f64 = field::shortest(each_plan!(this, plan => plan.cost)),
+        /// The planned path from the start to where the move in begins; `None` for a task that
+        /// leaves its transit out.
+        transit: Option<Trajectory> =
+            each_plan!(this, plan => plan.transit.clone().map(Trajectory)),
+        /// Its motions in the order they run: the transit if it has one, the move in, the stroke if
+        /// it has one, the move away.
+        motions: PyResult<Tuple<Trajectory>> = {
+            let motions: Vec<Trajectory> =
+                each_plan!(this, plan => plan.motions().cloned().map(Trajectory).collect());
+            Tuple::new(py, motions)
+        },
+        /// Where the move in begins, its first control point: where the transit ends, or a way
+        /// planned apart must.
+        begin: PyResult<Out<Vec<f32>>> = each_plan!(this, plan => plan.begin().to_vec()).out(py),
+        /// The straight move in. The gripper closes (pick) or opens (place) at its end; in a
+        /// handover the taker's closes, then the giver's opens.
+        approach: Trajectory = Trajectory(each_plan!(this, plan => plan.approach.clone())),
+        /// An articulation's stroke, the fingers closed on the object, from where the move in ends
+        /// to where the move away starts; `None` for a pick's, a place's and a handover's.
+        stroke: Option<Trajectory> = each_plan!(this, plan => plan.stroke.clone().map(Trajectory)),
+        /// The straight move away: holding the object after a pick; the giver's after a handover.
+        depart: Trajectory = Trajectory(each_plan!(this, plan => plan.depart.clone())),
+        /// What the task changed: after a pick what the hand holds (a `Held`), after a place where
+        /// the object was set down (a `Placed`), after a turn the `Obstacle` it leaves, after a
+        /// pull `None`, after a handover what the taker holds and where (a `Handed`).
+        effect: Effect = {
+            match &this.0 {
+                Plan::Pick(plan) => Effect::Held(Held(plan.effect.clone())),
+                Plan::Place(plan) => Effect::Placed(Placed(plan.effect.clone())),
+                Plan::Moved(plan) => Effect::Moved(plan.effect.clone().map(Obstacle)),
+                Plan::Handover(plan) => Effect::Handed(Handed(plan.effect.clone())),
+            }
+        },
+        /// Seconds its motions take, one after another.
+        duration: f64 = field::shortest(each_plan!(this, plan => plan.duration())),
+        /// Where the departure comes to rest, its last control point: the start of the next task.
+        end: PyResult<Out<Vec<f32>>> = each_plan!(this, plan => plan.end().to_vec()).out(py),
     }
-
-    /// Its hold's or release's cost (`Hold.cost`, `Release.cost`); 0 for a handover's.
-    #[getter]
-    fn cost(&self) -> f64 {
-        field::shortest(each_plan!(self, plan => plan.cost))
-    }
-
-    /// The planned path from the start to where the move in begins; `None` for a task that
-    /// leaves its transit out.
-    #[getter]
-    fn transit(&self) -> Option<Trajectory> {
-        each_plan!(self, plan => plan.transit.clone().map(Trajectory))
-    }
-
-    /// Its motions in the order they run: the transit if it has one, the move in, the stroke if
-    /// it has one, the move away.
-    #[getter]
-    fn motions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let motions: Vec<Trajectory> =
-            each_plan!(self, plan => plan.motions().cloned().map(Trajectory).collect());
-        PyTuple::new(py, motions)
-    }
-
-    /// Where the move in begins, its first control point: where the transit ends, or a way
-    /// planned apart must.
-    #[getter]
-    fn begin<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        each_plan!(self, plan => plan.begin().to_vec()).to_py(py)
-    }
-
-    /// The straight move in. The gripper closes (pick) or opens (place) at its end; in a
-    /// handover the taker's closes, then the giver's opens.
-    #[getter]
-    fn approach(&self) -> Trajectory {
-        Trajectory(each_plan!(self, plan => plan.approach.clone()))
-    }
-
-    /// An articulation's stroke, the fingers closed on the object, from where the move in ends
-    /// to where the move away starts; `None` for a pick's, a place's and a handover's.
-    #[getter]
-    fn stroke(&self) -> Option<Trajectory> {
-        each_plan!(self, plan => plan.stroke.clone().map(Trajectory))
-    }
-
-    /// The straight move away: holding the object after a pick; the giver's after a handover.
-    #[getter]
-    fn depart(&self) -> Trajectory {
-        Trajectory(each_plan!(self, plan => plan.depart.clone()))
-    }
-
-    /// What the task changed: after a pick what the hand holds (a `Held`), after a place where
-    /// the object was set down (a `Placed`), after a turn the `Obstacle` it leaves, after a pull
-    /// `None`, after a handover what the taker holds and where (a `Handed`).
-    #[getter]
-    fn effect(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        match &self.0 {
-            Plan::Pick(plan) => Held(plan.effect.clone()).into_py_any(py),
-            Plan::Place(plan) => Placed(plan.effect.clone()).into_py_any(py),
-            Plan::Moved(plan) => plan.effect.clone().map(Obstacle).into_py_any(py),
-            Plan::Handover(plan) => Handed(plan.effect.clone()).into_py_any(py),
-        }
-    }
-
-    /// Seconds its motions take, one after another.
-    #[getter]
-    fn duration(&self) -> f64 {
-        field::shortest(each_plan!(self, plan => plan.duration()))
-    }
-
-    /// Where the departure comes to rest, its last control point: the start of the next task.
-    #[getter]
-    fn end<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        each_plan!(self, plan => plan.end().to_vec()).to_py(py)
-    }
-
     fn __repr__(&self) -> String {
         let (candidate, duration) = each_plan!(self, plan => (plan.candidate, plan.duration()));
         format!("TaskPlan(candidate={candidate}, duration={duration} s)")
     }
 }
 
-/// Where a place left the object it set down: its plan's `effect`.
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) struct Placed(batchplan::Placed);
-
-#[pymethods]
-impl Placed {
-    /// The object where it was set down, to add to the world.
-    #[getter]
-    fn object(&self) -> Obstacle {
-        Obstacle(self.0.object.clone())
+data_class! {
+    /// Where a place left the object it set down: its plan's `effect`.
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) struct Placed(batchplan::Placed);
+    read(this, py) {
+        /// The object where it was set down, to add to the world.
+        object: Obstacle = Obstacle(this.0.object.clone()),
+        /// For an object of several shapes (`Held.parts`) or one that carries others
+        /// (`Held.carries`), each of its parts and then each of those where it then stands, in the
+        /// world's frame and in their order; empty for the rest.
+        carried: PyResult<Tuple<Obstacle>> =
+            Tuple::new(py, this.0.carried.iter().cloned().map(Obstacle)),
+        /// For a release with a drop, the released object's collision enclosures during departure:
+        /// the object's and then each of its parts' (`Held.parts`); empty for a release without
+        /// one.
+        falling: PyResult<Tuple<Obstacle>> =
+            Tuple::new(py, this.0.falling.iter().cloned().map(Obstacle)),
+        /// For a place that says how far its hand may open (`Place.open`), which of those the hand
+        /// lets go at and moves away with, by index; `None` for one that names none.
+        opening: Option<usize>,
+        /// For a place onto what another hand holds (`Place.onto`), that hold carrying the object;
+        /// `None` for a place onto nothing a hand holds.
+        onto: Option<Held> = this.0.onto.clone().map(Held),
     }
-
-    /// For an object of several shapes (`Held.parts`) or one that carries others
-    /// (`Held.carries`), each of its parts and then each of those where it then stands, in the
-    /// world's frame and in their order; empty for the rest.
-    #[getter]
-    fn carried<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        PyTuple::new(py, self.0.carried.iter().cloned().map(Obstacle))
-    }
-
-    /// For a release with a drop, the released object's collision enclosures during departure:
-    /// the object's and then each of its parts' (`Held.parts`); empty for a release without one.
-    #[getter]
-    fn falling<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        PyTuple::new(py, self.0.falling.iter().cloned().map(Obstacle))
-    }
-
-    /// For a place that says how far its hand may open (`Place.open`), which of those the hand
-    /// lets go at and moves away with, by index; `None` for one that names none.
-    #[getter]
-    fn opening(&self) -> Option<usize> {
-        self.0.opening
-    }
-
-    /// For a place onto what another hand holds (`Place.onto`), that hold carrying the object;
-    /// `None` for a place onto nothing a hand holds.
-    #[getter]
-    fn onto(&self) -> Option<Held> {
-        self.0.onto.clone().map(Held)
-    }
-
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         Ok(format!(
             "Placed(object={}, opening={:?})",
@@ -884,24 +775,16 @@ impl Placed {
     }
 }
 
-/// What a handover leaves: its plan's `effect`.
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) struct Handed(batchplan::Handed);
-
-#[pymethods]
-impl Handed {
-    /// What the taker holds, and how.
-    #[getter]
-    fn held(&self) -> Held {
-        Held(self.0.held.clone())
+data_class! {
+    /// What a handover leaves: its plan's `effect`.
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) struct Handed(batchplan::Handed);
+    read(this, _py) {
+        /// What the taker holds, and how.
+        held: Held = Held(this.0.held.clone()),
+        /// The object's pose where it changed hands, in the robot's frame.
+        meeting: Pose = Pose(this.0.meeting),
     }
-
-    /// The object's pose where it changed hands, in the robot's frame.
-    #[getter]
-    fn meeting(&self) -> Pose {
-        Pose(self.0.meeting)
-    }
-
     fn __repr__(&self) -> String {
         format!(
             "Handed(hand={}, meeting={:?})",
@@ -910,184 +793,96 @@ impl Handed {
     }
 }
 
-/// Where one candidate stopped, a class per step, and what stopped it there: `Start(contacts)`,
-/// `Reach(why)`, `Turn(turned, why)`, `Pull(pulled, why)`, `Approach(why)`, `Depart(why)`,
-/// `Constrained()`, `Transit(failure)` and `Timing()`. A `why` is a `ToolPathStop` (at the reach
-/// never a jump; `Unreachable` there means IK missed even without the collision push), `turned`
-/// how far the hand turned (radians, signed as the angle) and `pulled` how far it drew (meters)
-/// from the configuration that got farthest, and a transit's `failure` a `PlanFailure`.
-/// `Constrained()` is a move in that begins where the task's constraints break. A collision's
-/// contacts number obstacles as the world of the step does, and name the object a place sets
-/// down or a handover passes, and what rides on it or on what it is set on, as a `WorldPart`.
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) enum CandidateStop {
-    Start { contacts: Py<PyAny> },
-    Reach { why: Py<PyAny> },
-    Turn { turned: f64, why: Py<PyAny> },
-    Pull { pulled: f64, why: Py<PyAny> },
-    Approach { why: Py<PyAny> },
-    Depart { why: Py<PyAny> },
-    Constrained(),
-    Transit { failure: Py<PyAny> },
-    Timing(),
-}
-
-impl CandidateStop {
-    fn new(py: Python<'_>, stop: &batchplan::CandidateStop) -> PyResult<Self> {
-        let why = |why: &batchplan::ToolPathStop| why.to_py(py).map(Bound::unbind);
-        Ok(match stop {
-            batchplan::CandidateStop::Start { contacts } => Self::Start {
-                contacts: contacts.to_py(py)?.unbind(),
-            },
-            batchplan::CandidateStop::Reach(stop) => Self::Reach { why: why(stop)? },
-            batchplan::CandidateStop::Turn { turned, why: stop } => Self::Turn {
-                turned: field::shortest(*turned),
-                why: why(stop)?,
-            },
-            batchplan::CandidateStop::Pull { pulled, why: stop } => Self::Pull {
-                pulled: field::shortest(*pulled),
-                why: why(stop)?,
-            },
-            batchplan::CandidateStop::Approach(stop) => Self::Approach { why: why(stop)? },
-            batchplan::CandidateStop::Depart(stop) => Self::Depart { why: why(stop)? },
-            batchplan::CandidateStop::Constrained => Self::Constrained(),
-            batchplan::CandidateStop::Transit(failure) => Self::Transit {
-                failure: crate::plan::PlanFailure::new(py, failure)?.into_py_any(py)?,
-            },
-            batchplan::CandidateStop::Timing => Self::Timing(),
-        })
+mirror_enum! {
+    /// Where one candidate stopped, a class per step, and what stopped it there: `Start(contacts)`,
+    /// `Reach(why)`, `Turn(turned, why)`, `Pull(pulled, why)`, `Approach(why)`, `Depart(why)`,
+    /// `Constrained()`, `Transit(failure)` and `Timing()`. A `why` is a `ToolPathStop` (at the
+    /// reach never a jump; `Unreachable` there means IK missed even without the collision push),
+    /// `turned` how far the hand turned (radians, signed as the angle) and `pulled` how far it drew
+    /// (meters) from the configuration that got farthest, and a transit's `failure` a
+    /// `PlanFailure`. `Constrained()` is a move in that begins where the task's constraints break.
+    /// A collision's contacts number obstacles as the world of the step does, and name the object a
+    /// place sets down or a handover passes, and what rides on it or on what it is set on, as a
+    /// `WorldPart`.
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) enum CandidateStop {
+        Start { contacts: Out<Vec<batchplan::Contact>> },
+        Reach { why: Out<batchplan::ToolPathStop> } => (why),
+        Turn { turned: f64, why: Out<batchplan::ToolPathStop> },
+        Pull { pulled: f64, why: Out<batchplan::ToolPathStop> },
+        Approach { why: Out<batchplan::ToolPathStop> } => (why),
+        Depart { why: Out<batchplan::ToolPathStop> } => (why),
+        Constrained(),
+        Transit { failure: Out<batchplan::PlanFailure> } => (failure),
+        Timing(),
     }
-
-    /// The stop as batchplan has it.
-    fn native(&self, py: Python<'_>) -> PyResult<batchplan::CandidateStop> {
-        let why = |why: &Py<PyAny>| batchplan::ToolPathStop::from_py(why.bind(py));
-        Ok(match self {
-            Self::Start { contacts } => batchplan::CandidateStop::Start {
-                contacts: Field::from_py(contacts.bind(py))?,
-            },
-            Self::Reach { why: stop } => batchplan::CandidateStop::Reach(why(stop)?),
-            Self::Turn { turned, why: stop } => batchplan::CandidateStop::Turn {
-                turned: field::narrow(*turned),
-                why: why(stop)?,
-            },
-            Self::Pull { pulled, why: stop } => batchplan::CandidateStop::Pull {
-                pulled: field::narrow(*pulled),
-                why: why(stop)?,
-            },
-            Self::Approach { why: stop } => batchplan::CandidateStop::Approach(why(stop)?),
-            Self::Depart { why: stop } => batchplan::CandidateStop::Depart(why(stop)?),
-            Self::Constrained() => batchplan::CandidateStop::Constrained,
-            Self::Transit { failure } => batchplan::CandidateStop::Transit(
-                failure
-                    .bind(py)
-                    .cast::<crate::plan::PlanFailure>()?
-                    .get()
-                    .native(py)?,
-            ),
-            Self::Timing() => batchplan::CandidateStop::Timing,
-        })
-    }
-}
-
-#[pymethods]
-impl CandidateStop {
-    /// The step it did not get past.
-    #[getter]
-    fn step(&self) -> TaskStep {
-        match self {
-            Self::Start { .. } => TaskStep::Start,
-            Self::Reach { .. } => TaskStep::Reach,
-            Self::Turn { .. } => TaskStep::Turn,
-            Self::Pull { .. } => TaskStep::Pull,
-            Self::Approach { .. } => TaskStep::Approach,
-            Self::Depart { .. } => TaskStep::Depart,
-            Self::Constrained() | Self::Transit { .. } => TaskStep::Transit,
-            Self::Timing() => TaskStep::Timing,
-        }
-    }
-
-    /// What collides where it stopped, nearest first: empty where no collision stopped it.
-    #[getter]
-    fn contacts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        use crate::plan::PlanFailure;
-        use crate::tool_path::ToolPathStop;
-        match self {
-            Self::Start { contacts } => return Ok(contacts.bind(py).clone()),
-            Self::Reach { why }
-            | Self::Turn { why, .. }
-            | Self::Pull { why, .. }
-            | Self::Approach { why }
-            | Self::Depart { why } => {
-                if let ToolPathStop::Collision { contacts, .. } =
-                    why.bind(py).cast::<ToolPathStop>()?.get()
-                {
-                    return Ok(contacts.bind(py).clone().into_any());
-                }
-            }
-            Self::Transit { failure } => {
-                if let PlanFailure::StartCollides { contacts }
-                | PlanFailure::GoalCollides { contacts } =
-                    failure.bind(py).cast::<PlanFailure>()?.get()
-                {
-                    return Ok(contacts.bind(py).clone());
-                }
-            }
-            Self::Constrained() | Self::Timing() => {}
-        }
-        Ok(PyTuple::empty(py).into_any())
-    }
-
+    mirrors batchplan::CandidateStop;
+    from(py); to(py);
     /// Where it stopped and why, in words, as batchplan prints it.
-    fn __str__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(self.native(py)?.to_string())
-    }
+    display(py); representation(py);
+    methods {
+        /// The step it did not get past.
+        #[getter]
+        fn step(&self) -> TaskStep {
+            match self {
+                Self::Start { .. } => TaskStep::Start,
+                Self::Reach { .. } => TaskStep::Reach,
+                Self::Turn { .. } => TaskStep::Turn,
+                Self::Pull { .. } => TaskStep::Pull,
+                Self::Approach { .. } => TaskStep::Approach,
+                Self::Depart { .. } => TaskStep::Depart,
+                Self::Constrained() | Self::Transit { .. } => TaskStep::Transit,
+                Self::Timing() => TaskStep::Timing,
+            }
+        }
 
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        let why = |why: &Py<PyAny>| -> PyResult<String> { Ok(why.bind(py).repr()?.to_string()) };
-        Ok(match self {
-            Self::Start { contacts } => format!("CandidateStop.Start(contacts={})", why(contacts)?),
-            Self::Reach { why: stop } => format!("CandidateStop.Reach(why={})", why(stop)?),
-            Self::Turn { turned, why: stop } => {
-                format!("CandidateStop.Turn(turned={turned}, why={})", why(stop)?)
+        /// What collides where it stopped, nearest first: empty where no collision stopped it.
+        #[getter]
+        fn contacts<'py>(&self, py: Python<'py>) -> PyResult<Out<Vec<batchplan::Contact>>> {
+            use crate::plan::PlanFailure;
+            use crate::tool_path::ToolPathStop;
+            match self {
+                Self::Start { contacts } => return Ok(contacts.clone_ref(py)),
+                Self::Reach { why }
+                | Self::Turn { why, .. }
+                | Self::Pull { why, .. }
+                | Self::Approach { why }
+                | Self::Depart { why } => {
+                    if let ToolPathStop::Collision { contacts, .. } =
+                        why.bind(py).cast::<ToolPathStop>()?.get()
+                    {
+                        return Ok(Out::stored(contacts.bind(py).clone().into_any()));
+                    }
+                }
+                Self::Transit { failure } => {
+                    if let PlanFailure::StartCollides { contacts }
+                    | PlanFailure::GoalCollides { contacts } =
+                        failure.bind(py).cast::<PlanFailure>()?.get()
+                    {
+                        return Ok(contacts.clone_ref(py));
+                    }
+                }
+                Self::Constrained() | Self::Timing() => {}
             }
-            Self::Pull { pulled, why: stop } => {
-                format!("CandidateStop.Pull(pulled={pulled}, why={})", why(stop)?)
-            }
-            Self::Approach { why: stop } => format!("CandidateStop.Approach(why={})", why(stop)?),
-            Self::Depart { why: stop } => format!("CandidateStop.Depart(why={})", why(stop)?),
-            Self::Constrained() => "CandidateStop.Constrained()".to_owned(),
-            Self::Transit { failure } => {
-                format!("CandidateStop.Transit(failure={})", why(failure)?)
-            }
-            Self::Timing() => "CandidateStop.Timing()".to_owned(),
-        })
+            Vec::<batchplan::Contact>::new().out(py)
+        }
     }
 }
 
-/// Why none of a task's candidates got through: each one's step and reason, in the task's order.
-/// `str()` of it is a sentence saying where they stopped.
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) struct TaskFailure(batchplan::TaskFailure);
-
-#[pymethods]
-impl TaskFailure {
-    /// Per candidate: where it stopped.
-    #[getter]
-    fn candidates<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let stops = self
-            .0
-            .candidates
-            .iter()
-            .map(|stop| CandidateStop::new(py, stop));
-        PyTuple::new(py, stops.collect::<PyResult<Vec<_>>>()?)
+data_class! {
+    /// Why none of a task's candidates got through: each one's step and reason, in the task's
+    /// order. `str()` of it is a sentence saying where they stopped.
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) struct TaskFailure(batchplan::TaskFailure);
+    read(this, py) {
+        /// Per candidate: where it stopped.
+        candidates: PyResult<Tuple<CandidateStop>> = {
+            let stops = this.0.candidates.iter().map(|stop| CandidateStop::new(py, stop));
+            Tuple::new(py, stops.collect::<PyResult<Vec<_>>>()?)
+        },
+        /// The furthest step a candidate got to.
+        step: TaskStep = TaskStep::new(this.0.step()),
     }
-
-    /// The furthest step a candidate got to.
-    #[getter]
-    fn step(&self) -> TaskStep {
-        TaskStep::new(self.0.step())
-    }
-
     /// How many candidates stopped at `step`.
     fn at(&self, step: &TaskStep) -> usize {
         self.0.at(step.rust())
@@ -1109,13 +904,13 @@ fn outcomes<E>(
     py: Python<'_>,
     result: Vec<Result<Vec<batchplan::TaskPlan<E>>, batchplan::TaskFailure>>,
     plan: fn(batchplan::TaskPlan<E>) -> Plan,
-) -> PyResult<Vec<Py<PyAny>>> {
+) -> PyResult<Vec<Either<Tuple<TaskPlan>, TaskFailure>>> {
     let outcomes = result.into_iter().map(|outcome| match outcome {
         Ok(plans) => {
             let plans = plans.into_iter().map(|p| TaskPlan(plan(p)));
-            PyTuple::new(py, plans)?.into_py_any(py)
+            Ok(Either::Left(Tuple::new(py, plans)?))
         }
-        Err(failure) => TaskFailure(failure).into_py_any(py),
+        Err(failure) => Ok(Either::Right(TaskFailure(failure))),
     });
     outcomes.collect()
 }
@@ -1130,10 +925,10 @@ pub(crate) fn pick(
     py: Python<'_>,
     device: &Device,
     worlds: &Worlds,
-    picks: &Bound<'_, PyAny>,
+    picks: Deferred<'_, '_, In<Vec<batchplan::Pick>>>,
     options: Option<&TaskOptions>,
-) -> PyResult<Vec<Py<PyAny>>> {
-    let picks = Vec::<batchplan::Pick>::from_py(picks)?;
+) -> PyResult<Vec<Either<Tuple<TaskPlan>, TaskFailure>>> {
+    let picks = picks.read()?.0;
     let options = options.map(|o| o.0.clone()).unwrap_or_default();
     let result = py
         .detach(|| batchplan::pick(&device.device, &worlds.0, &picks, &options))
@@ -1154,10 +949,10 @@ pub(crate) fn place(
     py: Python<'_>,
     device: &Device,
     worlds: &Worlds,
-    places: &Bound<'_, PyAny>,
+    places: Deferred<'_, '_, In<Vec<batchplan::Place>>>,
     options: Option<&TaskOptions>,
-) -> PyResult<Vec<Py<PyAny>>> {
-    let places = Vec::<batchplan::Place>::from_py(places)?;
+) -> PyResult<Vec<Either<Tuple<TaskPlan>, TaskFailure>>> {
+    let places = places.read()?.0;
     let options = options.map(|o| o.0.clone()).unwrap_or_default();
     let result = py
         .detach(|| batchplan::place(&device.device, &worlds.0, &places, &options))
@@ -1176,10 +971,10 @@ pub(crate) fn handover(
     py: Python<'_>,
     device: &Device,
     worlds: &Worlds,
-    handovers: &Bound<'_, PyAny>,
+    handovers: Deferred<'_, '_, In<Vec<batchplan::Handover>>>,
     options: Option<&TaskOptions>,
-) -> PyResult<Vec<Py<PyAny>>> {
-    let handovers = Vec::<batchplan::Handover>::from_py(handovers)?;
+) -> PyResult<Vec<Either<Tuple<TaskPlan>, TaskFailure>>> {
+    let handovers = handovers.read()?.0;
     let options = options.map(|o| o.0.clone()).unwrap_or_default();
     let result = py
         .detach(|| batchplan::handover(&device.device, &worlds.0, &handovers, &options))
@@ -1202,10 +997,10 @@ pub(crate) fn articulate(
     py: Python<'_>,
     device: &Device,
     worlds: &Worlds,
-    tasks: &Bound<'_, PyAny>,
+    tasks: Deferred<'_, '_, In<Vec<batchplan::Articulate>>>,
     options: Option<&TaskOptions>,
-) -> PyResult<Vec<Py<PyAny>>> {
-    let tasks = Vec::<batchplan::Articulate>::from_py(tasks)?;
+) -> PyResult<Vec<Either<Tuple<TaskPlan>, TaskFailure>>> {
+    let tasks = tasks.read()?.0;
     let options = options.map(|o| o.0.clone()).unwrap_or_default();
     let result = py
         .detach(|| batchplan::articulate(&device.device, &worlds.0, &tasks, &options))
@@ -1218,8 +1013,8 @@ pub(crate) fn articulate(
 /// toward the end it holds (from the same side), and about the axis across both (from the other
 /// side).
 #[pyfunction]
-pub(crate) fn handover_grasps<'py>(py: Python<'py>, held: &Held) -> PyResult<Bound<'py, PyTuple>> {
-    PyTuple::new(
+pub(crate) fn handover_grasps<'py>(py: Python<'py>, held: &Held) -> PyResult<Tuple<Pose>> {
+    Tuple::new(
         py,
         batchplan::handover_grasps(&held.0).into_iter().map(Pose),
     )
@@ -1234,15 +1029,16 @@ pub(crate) fn handover_grasps<'py>(py: Python<'py>, held: &Held) -> PyResult<Bou
 pub(crate) fn handover_poses<'py>(
     py: Python<'py>,
     robot: &Robot,
-    start: &Bound<'_, PyAny>,
+    start: Deferred<'_, 'py, In<Vec<f32>>>,
     held: &Held,
     to: usize,
     options: Option<&MeetingOptions>,
-) -> PyResult<Bound<'py, PyTuple>> {
-    let start = Vec::<f32>::from_py(start)?;
+) -> PyResult<Tuple<Pose>> {
+    let start = start.read()?;
     let options = options.map(|o| o.0.clone()).unwrap_or_default();
-    let poses = batchplan::handover_poses(&robot.0, &start, &held.0, batchplan::Hand(to), &options);
-    PyTuple::new(py, poses.into_iter().map(Pose))
+    let poses =
+        batchplan::handover_poses(&robot.0, &start.0, &held.0, batchplan::Hand(to), &options);
+    Tuple::new(py, poses.into_iter().map(Pose))
 }
 
 /// Grasps of a box, ball, cylinder or capsule in its frame, for `Pick.grasps`, by `gripper`: the
@@ -1256,10 +1052,10 @@ pub(crate) fn grasps<'py>(
     object: &Obstacle,
     gripper: &Gripper,
     options: Option<&ShapeGraspOptions>,
-) -> PyResult<Bound<'py, PyTuple>> {
+) -> PyResult<Tuple<Pose>> {
     let options = options.map(|o| o.0).unwrap_or_default();
     let found = batchplan::grasps(&object.0, &gripper.0, &options).or_raise()?;
-    PyTuple::new(py, found.into_iter().map(Pose))
+    Tuple::new(py, found.into_iter().map(Pose))
 }
 
 /// Poses that set `object` down at `pose` alike, for `Place.releases`: `pose` turned about the
@@ -1271,9 +1067,9 @@ pub(crate) fn place_poses<'py>(
     object: &Obstacle,
     pose: &Pose,
     turns: usize,
-) -> PyResult<Bound<'py, PyTuple>> {
+) -> PyResult<Tuple<Pose>> {
     let poses = batchplan::place_poses(&object.0, pose.0, turns);
-    PyTuple::new(py, poses.into_iter().map(Pose))
+    Tuple::new(py, poses.into_iter().map(Pose))
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

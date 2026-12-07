@@ -1,0 +1,15 @@
+# The Python types scripts/stubs.py cannot read from python/src. A class is named as the main
+# module names it: `datagen.Origin`, `Pose`.
+
+# What crosses as `PyAny`: `Class.method.parameter`, `Class.method.return`, `Class.property`,
+# `function.parameter`, `function.return`; a submodule's with its name first.
+[types]
+# MuJoCo's `MjModel` and `MjData`: the package does not depend on MuJoCo, whose module has no stubs.
+"Held.from_mujoco_body.data" = "BodyData"
+"Held.from_mujoco_body.model" = "BodyModel"
+"OccupancyMap.take_readings.inside" = "Callable[[NDArray[np.float32], float], object] | None"
+"OccupancyMap.take_surfaces.inside" = "Callable[[NDArray[np.float32], float], object] | None"
+"Release.from_.source" = "Rest | Fall | Pose"
+"World.sync_from_mujoco.data" = "GeomData"
+"World.sync_from_mujoco.model" = "WorldModel"
+"time.speed_scale" = "SupportsFloat | SupportsIndex | ArrayLike | None"

@@ -2,9 +2,8 @@
 # Every check CI's lint, demos and python jobs run, on the library, `miru`, `datagen`, the demos
 # crate and the Python bindings: rustfmt with the style guide's options (stable, then the ones only
 # nightly has), clippy with each feature set, the docs and ruff on the Python, all with warnings
-# denied, then the comments on bare `bool` arguments, the public surface's typed indices, the
-# exhaustive reports, the rules in scripts/shapes/ and the library's budgets. Run it before every
-# push.
+# denied, the Python package's stubs and types, the bare `bool` arguments, typed indices, exhaustive
+# reports, rules in scripts/shapes/ and library budgets. Run it before every push.
 #
 #   scripts/check.sh
 set -euo pipefail
@@ -63,6 +62,10 @@ cargo doc --no-deps -p batchplan-data --features lerobot
 (cd demos && CARGO_TARGET_DIR="$CARGO_TARGET_DIR/demos" cargo clippy --release --all-targets)
 (cd python && CARGO_TARGET_DIR="$CARGO_TARGET_DIR/python" cargo clippy --all-targets)
 (cd python && uv run --only-group dev ruff check . && uv run --only-group dev ruff format --check .)
+# The Python package's stubs are what scripts/stubs.py writes from the built module, and stubtest
+# holds them to it; basedpyright checks the package, the oracle and tests/test_typing.py, whose
+# wrong lines must fail. Both need the extension, which uv builds where the bindings changed.
+(cd python && uv run python ../scripts/stubs.py --check && uv run basedpyright)
 # CLAUDE.md's rule that a bare `true` or `false` argument carries a comment, which no lint checks.
 uv run --project python --only-group dev ast-grep scan --rule scripts/bool_arguments.yml
 # Hands, worlds and obstacles in the public surface are their newtypes, not bare integers.

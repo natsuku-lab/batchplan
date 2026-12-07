@@ -11,6 +11,7 @@ configurations, that batchplan's spheres find clear. `--write` saves the spheres
 """
 
 import argparse
+from pathlib import Path
 
 import mujoco
 import numpy as np
@@ -23,12 +24,13 @@ SAMPLES = 2000
 
 
 def directions(robot: bp.Robot) -> str:
-    """Each hand's finger direction, rounded."""
+    """Each hand's finger direction, rounded, or `none` for a hand with no fingers to measure."""
     found = robot.qualify().finger_directions
-    return ", ".join(f"({', '.join(f'{c:+.2f}' for c in d)})" for d in found)
+    each = ("none" if d is None else f"({', '.join(f'{c:+.2f}' for c in d)})" for d in found)
+    return ", ".join(each)
 
 
-def scene_world(robot: bp.Robot, scene) -> bp.World:
+def scene_world(robot: bp.Robot, scene: Path) -> bp.World:
     """A scene as its file has it, with the links that always touch something."""
     world = bp.World.load(scene)
     for body in bp.World.bodies(scene):
@@ -38,15 +40,19 @@ def scene_world(robot: bp.Robot, scene) -> bp.World:
 
 
 def mujoco_pairs(
-    model, data, q: np.ndarray, qpos: np.ndarray, fingers: dict[str, float]
-) -> set[frozenset]:
+    model: mujoco.MjModel,
+    data: mujoco.MjData,
+    q: np.ndarray,
+    qpos: np.ndarray,
+    fingers: dict[str, float],
+) -> set[frozenset[str]]:
     """The pairs of the robot's bodies MuJoCo finds touching at `q`, the fingers open."""
     data.qpos[:] = model.qpos0
     data.qpos[qpos] = q
     for name, value in fingers.items():
         data.qpos[model.joint(name).qposadr[0]] = value
     mujoco.mj_forward(model, data)
-    pairs = set()
+    pairs: set[frozenset[str]] = set()
     for k in range(data.ncon):
         contact = data.contact[k]
         if contact.dist < 0.0:
@@ -55,9 +61,8 @@ def mujoco_pairs(
     return pairs
 
 
-def qualify(description: Description, scenes: list, write: bool) -> None:
+def qualify(description: Description, scenes: list[Path], write: bool) -> None:  # noqa: FBT001
     """Prints a robot's qualification against MuJoCo, and writes its spheres if `write`."""
-    fingers = {name: v for hand in description.hands for name, v in hand.joints.items()}
     options = description.options(fitted=False)
     sited = bp.Robot.load(
         description.robot,
@@ -87,7 +92,19 @@ def qualify(description: Description, scenes: list, write: bool) -> None:
         worlds = device.upload([world])
         free, *_ = device.contacts(worlds, [0], [robot.default_q], 0.0)
         print(f"{scene.name} at the default configuration: {free or 'touches nothing'}")
+    against_mujoco(description, robot, device)
+    if write and description.collision_model is not None:
+        model.save(description.collision_model)
+        print(f"wrote {description.collision_model.name}")
 
+
+def against_mujoco(description: Description, robot: bp.Robot, device: bp.Device) -> None:
+    """Prints the hands' frames and the links' contacts against MuJoCo's.
+
+    How far the hands' frames are from MuJoCo's sites, and the pairs of links MuJoCo finds in
+    contact, over random configurations, that batchplan's spheres find clear.
+    """
+    fingers = {name: v for hand in description.hands for name, v in hand.joints.items()}
     mj = mujoco.MjModel.from_xml_path(str(description.robot))
     data = mujoco.MjData(mj)
     qpos = np.array([mj.joint(n).qposadr[0] for n in robot.joint_names])
@@ -110,14 +127,13 @@ def qualify(description: Description, scenes: list, write: bool) -> None:
 
     worlds = device.upload([bp.World()])
     ours = device.contacts(worlds, [0] * SAMPLES, samples, 0.0)
-    missed: dict[frozenset, int] = {}
-    seen: dict[frozenset, int] = {}
-    ignored = {
-        frozenset((a, b)) for a, others in model.self_collision_ignore.items() for b in others
-    }
+    missed: dict[frozenset[str], int] = {}
+    seen: dict[frozenset[str], int] = {}
+    ignores = robot.collision_model.self_collision_ignore
+    ignored = {frozenset((a, b)) for a, others in ignores.items() for b in others}
     for q, contacts in zip(samples, ours, strict=True):
         pairs = [c.parts for c in contacts if isinstance(c, bp.Contact.SelfCollision)]
-        found = {frozenset(part.name for part in parts) for parts in pairs}
+        found = {frozenset(str(part) for part in parts) for parts in pairs}
         for pair in mujoco_pairs(mj, data, q, qpos, fingers):
             seen[pair] = seen.get(pair, 0) + 1
             if pair not in found:
@@ -129,17 +145,14 @@ def qualify(description: Description, scenes: list, write: bool) -> None:
         print(f"  missed {names}: {count} of {seen[pair]} ({why})")
     if not missed:
         print("  batchplan finds every one")
-    if write and description.collision_model is not None:
-        model.save(description.collision_model)
-        print(f"wrote {description.collision_model.name}")
 
 
 def main() -> None:
     """Qualifies the oracle's robot, and writes its spheres with `--write`."""
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--write", action="store_true", help="save the fitted spheres")
     args = parser.parse_args()
-    qualify(duo.DUO, [duo.TABLETOP, duo.ASSEMBLY], args.write)
+    qualify(duo.DUO, [duo.TABLETOP, duo.ASSEMBLY], write=args.write)
 
 
 if __name__ == "__main__":

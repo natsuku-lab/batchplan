@@ -1,12 +1,13 @@
 //! Devices, the worlds uploaded to them, and the contacts and clearances they measure.
 
+use numpy::PyArrayDyn;
 use pyo3::exceptions::PyIndexError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyTuple};
+use pyo3::types::PyDict;
 
 use crate::cached::Cached;
 use crate::error::OrRaise;
-use crate::field::{self, Field, tuple_field, value_class};
+use crate::field::{self, ArrayLike, Deferred, Field, In, Out, Tuple, tuple_field, value_class};
 use crate::meshes::Clearance;
 use crate::robot::Robot;
 use crate::world::World;
@@ -33,200 +34,137 @@ value_class! {
     }
 }
 
-/// A part of the robot: one of its links, by name, or what a hand holds. Where a part may touch
-/// something (`Touch.links`, `Held.touch_links`), a link's name is one too.
-#[pyclass(module = "batchplan", frozen, eq, hash)]
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) enum RobotPart {
-    /// A link of the robot, by its name.
-    Link { name: String },
-    /// What hand `hand` holds.
-    Held { hand: usize },
-}
-
-#[pymethods]
-impl RobotPart {
-    /// The part in words, as batchplan prints it: a link's name, or what a hand holds.
-    fn __str__(&self) -> String {
-        self.native().to_string()
+crate::field::mirror_enum! {
+    /// A part of the robot: one of its links, by name, or what a hand holds. Where a part may touch
+    /// something (`Touch.links`, `Held.touch_links`), a link's name is one too.
+    #[pyclass(module = "batchplan", frozen, eq, hash)]
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    pub(crate) enum RobotPart {
+        /// A link of the robot, by its name.
+        Link { name: String } => (name),
+        /// What hand `hand` holds.
+        Held { hand: usize } => (batchplan::Hand(hand)),
     }
-
-    fn __repr__(&self) -> String {
-        match self {
+    mirrors batchplan::RobotPart;
+    from(py); to(py);
+    /// The part in words, as batchplan prints it: a link's name, or what a hand holds.
+    display(py);
+    repr(this, _py) {
+        Ok(match this {
             Self::Link { name } => format!("RobotPart.Link({name:?})"),
             Self::Held { hand } => format!("RobotPart.Held({hand})"),
-        }
-    }
-}
-
-impl RobotPart {
-    /// The part as batchplan has it.
-    fn native(&self) -> batchplan::RobotPart {
-        match self {
-            Self::Link { name } => batchplan::RobotPart::Link(name.clone()),
-            Self::Held { hand } => batchplan::RobotPart::Held(batchplan::Hand(*hand)),
-        }
+        })
     }
 }
 
 impl Field for batchplan::RobotPart {
+    crate::field::hints!(
+        crate::field::union_hint!(
+            <RobotPart as pyo3::PyTypeInfo>::TYPE_HINT,
+            String::INPUT_TYPE
+        ),
+        <RobotPart as pyo3::PyTypeInfo>::TYPE_HINT
+    );
+
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        use pyo3::IntoPyObjectExt;
-        match self {
-            batchplan::RobotPart::Link(name) => RobotPart::Link { name: name.clone() },
-            batchplan::RobotPart::Held(hand) => RobotPart::Held { hand: hand.0 },
-        }
-        .into_bound_py_any(py)
+        Ok(RobotPart::new(py, self)?.into_pyobject(py)?.into_any())
     }
     fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
         if let Ok(name) = value.extract::<String>() {
             return Ok(batchplan::RobotPart::Link(name));
         }
-        Ok(value.cast::<RobotPart>()?.get().native())
+        value.cast::<RobotPart>()?.get().native(value.py())
     }
 }
 
 tuple_field!(batchplan::RobotPart);
 
-/// What a part of the robot comes near: an obstacle of the world by its index, or in a task's
-/// stop, the object it sets down or hands over (`part` none, or one of its `Held.parts`), what
-/// rides on it (`Held.carries`), or what rides on the hold a place sets it onto.
-#[pyclass(module = "batchplan", frozen, eq, hash)]
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) enum WorldPart {
-    /// Obstacle `index` of the world.
-    Obstacle { index: usize },
-    /// The object a task sets down or hands over: its `Held.object` (`part` none) or one of its
-    /// `Held.parts`.
-    Object { part: Option<usize> },
-    /// What rides on that object: its `Held.carries[index]`.
-    Rider { index: usize },
-    /// What rides on the hold a place sets its object onto: that hold's `Held.carries[index]`.
-    OntoRider { index: usize },
-}
-
-#[pymethods]
-impl WorldPart {
-    /// What it is in words, as batchplan prints it.
-    fn __str__(&self) -> String {
-        self.native().to_string()
+crate::field::mirror_enum! {
+    /// What a part of the robot comes near: an obstacle of the world by its index, or in a task's
+    /// stop, the object it sets down or hands over (`part` none, or one of its `Held.parts`), what
+    /// rides on it (`Held.carries`), or what rides on the hold a place sets it onto.
+    #[pyclass(module = "batchplan", frozen, eq, hash)]
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    pub(crate) enum WorldPart {
+        /// Obstacle `index` of the world.
+        Obstacle { index: usize } => (batchplan::ObstacleId(index)),
+        /// The object a task sets down or hands over: its `Held.object` (`part` none) or one of its
+        /// `Held.parts`.
+        Object { part: Option<usize> },
+        /// What rides on that object: its `Held.carries[index]`.
+        Rider { index: usize } => (index),
+        /// What rides on the hold a place sets its object onto: that hold's `Held.carries[index]`.
+        OntoRider { index: usize } => (index),
     }
-
-    fn __repr__(&self) -> String {
-        match self {
+    mirrors batchplan::WorldPart;
+    from(py); to(py);
+    /// What it is in words, as batchplan prints it.
+    display(py);
+    repr(this, _py) {
+        Ok(match this {
             Self::Obstacle { index } => format!("WorldPart.Obstacle({index})"),
             Self::Object { part: None } => "WorldPart.Object(None)".to_owned(),
             Self::Object { part: Some(k) } => format!("WorldPart.Object({k})"),
             Self::Rider { index } => format!("WorldPart.Rider({index})"),
             Self::OntoRider { index } => format!("WorldPart.OntoRider({index})"),
-        }
+        })
     }
 }
 
-impl WorldPart {
-    fn new(thing: batchplan::WorldPart) -> Self {
-        match thing {
-            batchplan::WorldPart::Obstacle(obstacle) => Self::Obstacle { index: obstacle.0 },
-            batchplan::WorldPart::Object { part } => Self::Object { part },
-            batchplan::WorldPart::Rider(index) => Self::Rider { index },
-            batchplan::WorldPart::OntoRider(index) => Self::OntoRider { index },
-        }
+impl Field for batchplan::WorldPart {
+    crate::field::hints!(class WorldPart);
+    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        Ok(WorldPart::new(py, self)?.into_pyobject(py)?.into_any())
     }
-
-    /// The part as batchplan has it.
-    fn native(&self) -> batchplan::WorldPart {
-        match *self {
-            Self::Obstacle { index } => {
-                batchplan::WorldPart::Obstacle(batchplan::ObstacleId(index))
-            }
-            Self::Object { part } => batchplan::WorldPart::Object { part },
-            Self::Rider { index } => batchplan::WorldPart::Rider(index),
-            Self::OntoRider { index } => batchplan::WorldPart::OntoRider(index),
-        }
+    fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        value.cast::<WorldPart>()?.get().native(value.py())
     }
 }
 
-/// A part of the robot near something of the world, or two of its parts near each other.
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) enum Contact {
-    /// A part of the robot (a `RobotPart`) and what it comes near (a `WorldPart`), and the signed
-    /// distance from the part's spheres to it (meters), negative where they overlap.
-    World {
-        part: Py<PyAny>,
-        against: Py<PyAny>,
-        distance: f64,
-    },
-    /// Two parts of the robot that are checked against each other, and the signed distance
-    /// between their spheres (meters), self-collision buffers included.
-    SelfCollision { parts: Py<PyTuple>, distance: f64 },
+impl crate::field::Mirror for (Out<batchplan::RobotPart>, Out<batchplan::RobotPart>) {
+    type Native = [batchplan::RobotPart; 2];
+    fn from_native(py: Python<'_>, parts: &Self::Native) -> PyResult<Self> {
+        Ok((parts[0].out(py)?, parts[1].out(py)?))
+    }
+    fn native(&self, py: Python<'_>) -> PyResult<Self::Native> {
+        Ok([self.0.native(py)?, self.1.native(py)?])
+    }
+    fn repr(&self, py: Python<'_>) -> PyResult<String> {
+        Ok(self.into_pyobject(py)?.repr()?.to_string())
+    }
+}
+
+crate::field::mirror_enum! {
+    /// A part of the robot near something of the world, or two of its parts near each other.
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) enum Contact {
+        /// A part of the robot (a `RobotPart`) and what it comes near (a `WorldPart`), and the
+        /// signed distance from the part's spheres to it (meters), negative where they overlap.
+        World {
+            part: Out<batchplan::RobotPart>,
+            against: Out<batchplan::WorldPart>,
+            distance: f64,
+        },
+        /// Two parts of the robot that are checked against each other, and the signed distance
+        /// between their spheres (meters), self-collision buffers included.
+        SelfCollision {
+            parts: (Out<batchplan::RobotPart>, Out<batchplan::RobotPart>),
+            distance: f64,
+        },
+    }
+    mirrors batchplan::Contact;
+    from(py); to(py);
+    /// The contact in words, as batchplan prints it.
+    display(py); representation(py);
 }
 
 impl Field for batchplan::Contact {
+    crate::field::hints!(class Contact);
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        use pyo3::IntoPyObjectExt;
-        let mirror = match self {
-            batchplan::Contact::World {
-                part,
-                against,
-                distance,
-            } => Contact::World {
-                part: part.to_py(py)?.unbind(),
-                against: WorldPart::new(*against).into_py_any(py)?,
-                distance: field::shortest(*distance),
-            },
-            batchplan::Contact::SelfCollision { parts, distance } => Contact::SelfCollision {
-                parts: PyTuple::new(py, [parts[0].to_py(py)?, parts[1].to_py(py)?])?.unbind(),
-                distance: field::shortest(*distance),
-            },
-        };
-        mirror.into_bound_py_any(py)
+        Ok(Contact::new(py, self)?.into_pyobject(py)?.into_any())
     }
     fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let py = value.py();
-        Ok(match value.cast::<Contact>()?.get() {
-            Contact::World {
-                part,
-                against,
-                distance,
-            } => batchplan::Contact::World {
-                part: Field::from_py(part.bind(py))?,
-                against: against.bind(py).cast::<WorldPart>()?.get().native(),
-                distance: field::narrow(*distance),
-            },
-            Contact::SelfCollision { parts, distance } => {
-                let (a, b): (Bound<'_, PyAny>, Bound<'_, PyAny>) = parts.bind(py).extract()?;
-                batchplan::Contact::SelfCollision {
-                    parts: [Field::from_py(&a)?, Field::from_py(&b)?],
-                    distance: field::narrow(*distance),
-                }
-            }
-        })
-    }
-}
-
-#[pymethods]
-impl Contact {
-    /// The contact in words, as batchplan prints it.
-    fn __str__(slf: &Bound<'_, Self>) -> PyResult<String> {
-        Ok(batchplan::Contact::from_py(slf.as_any())?.to_string())
-    }
-
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(match self {
-            Self::World {
-                part,
-                against,
-                distance,
-            } => format!(
-                "Contact.World(part={}, against={}, distance={distance})",
-                part.bind(py).repr()?,
-                against.bind(py).repr()?
-            ),
-            Self::SelfCollision { parts, distance } => format!(
-                "Contact.SelfCollision(parts={}, distance={distance})",
-                parts.bind(py).repr()?
-            ),
-        })
+        value.cast::<Contact>()?.get().native(value.py())
     }
 }
 
@@ -290,9 +228,8 @@ impl Device {
     /// Prepares `worlds` for this device: every batched call takes the result. Errors if an
     /// obstacle has non-finite or negative sizes or a rotation that is not a unit quaternion,
     /// or if a touch names a link the robot lacks.
-    fn upload(&self, py: Python<'_>, worlds: &Bound<'_, PyAny>) -> PyResult<Worlds> {
-        let worlds = Vec::<batchplan::World>::from_py(worlds)?;
-        let uploaded = py.detach(|| self.device.upload(&worlds)).or_raise()?;
+    fn upload(&self, py: Python<'_>, worlds: In<Vec<batchplan::World>>) -> PyResult<Worlds> {
+        let uploaded = py.detach(|| self.device.upload(&worlds.0)).or_raise()?;
         Ok(Worlds(uploaded))
     }
 
@@ -317,23 +254,31 @@ impl Device {
     /// past `worlds`, worlds uploaded to another device, a `within` that is not finite, or holds
     /// not one per row or that the robot cannot take, naming the row.
     #[pyo3(signature = (worlds, item_world, q, within, holding = None))]
-    fn contacts<'py>(
+    fn contacts(
         &self,
-        py: Python<'py>,
+        py: Python<'_>,
         worlds: &Worlds,
-        item_world: &Bound<'_, PyAny>,
-        q: &Bound<'_, PyAny>,
+        item_world: Deferred<'_, '_, In<Vec<batchplan::WorldId>>>,
+        q: ArrayLike<'_, '_>,
         within: f32,
-        holding: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let item_world = Vec::<batchplan::WorldId>::from_py(item_world)?;
+        holding: Option<Deferred<'_, '_, In<Vec<Vec<batchplan::Held>>>>>,
+    ) -> PyResult<Out<Vec<Vec<batchplan::Contact>>>> {
+        let item_world = item_world.read()?;
+        let q = &q.0;
         let q = field::rows(q, self.device.robot().dof(), "q")?;
-        let holds = holds(holding)?;
+        let holds = holding
+            .map(Deferred::read)
+            .transpose()?
+            .map(|v| v.0)
+            .unwrap_or_default();
         let holding: Vec<&[batchplan::Held]> = holds.iter().map(Vec::as_slice).collect();
         let contacts = py
-            .detach(|| (self.device).contacts(&worlds.0, &item_world, &q, within, &holding))
+            .detach(|| {
+                self.device
+                    .contacts(&worlds.0, &item_world.0, &q, within, &holding)
+            })
             .or_raise()?;
-        contacts.to_py(py)
+        contacts.out(py)
     }
 
     /// The collision cost `weights` define, its gradient and the clearances of each row of `q`,
@@ -348,16 +293,17 @@ impl Device {
         &self,
         py: Python<'_>,
         worlds: &Worlds,
-        item_world: &Bound<'_, PyAny>,
-        q: &Bound<'_, PyAny>,
+        item_world: Deferred<'_, '_, In<Vec<batchplan::WorldId>>>,
+        q: ArrayLike<'_, '_>,
         weights: Option<&CollisionWeights>,
     ) -> PyResult<Evaluation> {
-        let item_world = Vec::<batchplan::WorldId>::from_py(item_world)?;
+        let item_world = item_world.read()?;
+        let q = &q.0;
         let dof = self.device.robot().dof();
         let q = field::rows(q, dof, "q")?;
         let weights = weights.map(|w| w.0).unwrap_or_default();
         let result = py
-            .detach(|| self.device.evaluate(&worlds.0, &item_world, &q, &weights))
+            .detach(|| self.device.evaluate(&worlds.0, &item_world.0, &q, &weights))
             .or_raise()?;
         Ok(Evaluation {
             result,
@@ -380,18 +326,25 @@ impl Device {
         &self,
         py: Python<'py>,
         worlds: &Worlds,
-        item_world: &Bound<'_, PyAny>,
-        q: &Bound<'_, PyAny>,
-        holding: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Bound<'py, PyTuple>> {
-        let item_world = Vec::<batchplan::WorldId>::from_py(item_world)?;
+        item_world: In<Vec<batchplan::WorldId>>,
+        q: ArrayLike<'_, '_>,
+        holding: Option<Deferred<'_, '_, In<Vec<Vec<batchplan::Held>>>>>,
+    ) -> PyResult<Tuple<Clearance>> {
+        let q = &q.0;
         let q = field::rows(q, self.device.robot().dof(), "q")?;
-        let holds = holds(holding)?;
+        let holds = holding
+            .map(Deferred::read)
+            .transpose()?
+            .map(|v| v.0)
+            .unwrap_or_default();
         let holding: Vec<&[batchplan::Held]> = holds.iter().map(Vec::as_slice).collect();
         let clearances = py
-            .detach(|| (self.device).clearance(&worlds.0, &item_world, &q, &holding))
+            .detach(|| {
+                self.device
+                    .clearance(&worlds.0, &item_world.0, &q, &holding)
+            })
             .or_raise()?;
-        PyTuple::new(py, clearances.into_iter().map(Clearance))
+        Tuple::new(py, clearances.into_iter().map(Clearance))
     }
 
     /// What runs the batches: the GPU adapter and its API, or the CPU's thread count.
@@ -440,10 +393,10 @@ impl Worlds {
 pub(crate) struct Evaluation {
     result: batchplan::Evaluation,
     dof: usize,
-    world_clearance: Cached,
-    self_clearance: Cached,
-    cost: Cached,
-    gradient: Cached,
+    world_clearance: Cached<PyArrayDyn<f32>>,
+    self_clearance: Cached<PyArrayDyn<f32>>,
+    cost: Cached<PyArrayDyn<f32>>,
+    gradient: Cached<PyArrayDyn<f32>>,
 }
 
 #[pymethods]
@@ -451,31 +404,43 @@ impl Evaluation {
     /// Per item: the signed distance from the robot's spheres to the nearest obstacle (meters),
     /// negative where they overlap.
     #[getter]
-    fn world_clearance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.world_clearance
-            .get(py, || self.result.world_clearance.to_py(py))
+    fn world_clearance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArrayDyn<f32>>> {
+        self.world_clearance.get(py, || {
+            field::ndarray(
+                py,
+                &self.result.world_clearance,
+                &[self.result.world_clearance.len()],
+            )
+        })
     }
 
     /// Per item: the signed distance between the closest pair of the robot's spheres checked
     /// against each other (meters), self-collision buffers included.
     #[getter]
-    fn self_clearance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.self_clearance
-            .get(py, || self.result.self_clearance.to_py(py))
+    fn self_clearance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArrayDyn<f32>>> {
+        self.self_clearance.get(py, || {
+            field::ndarray(
+                py,
+                &self.result.self_clearance,
+                &[self.result.self_clearance.len()],
+            )
+        })
     }
 
     /// Per item: the collision cost the weights define.
     #[getter]
-    fn cost<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.cost.get(py, || self.result.cost.to_py(py))
+    fn cost<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArrayDyn<f32>>> {
+        self.cost.get(py, || {
+            field::ndarray(py, &self.result.cost, &[self.result.cost.len()])
+        })
     }
 
     /// The cost's gradient with respect to each joint, `(items, dof)`.
     #[getter]
-    fn gradient<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    fn gradient<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArrayDyn<f32>>> {
         let shape = [self.result.cost.len(), self.dof];
         self.gradient
-            .get(py, || field::array(py, &self.result.gradient, &shape))
+            .get(py, || field::ndarray(py, &self.result.gradient, &shape))
     }
 
     /// Whether item `item` clears the world and itself.
@@ -500,11 +465,4 @@ impl Evaluation {
     }
 }
 
-/// What each row of a batch holds (`holding`, a sequence of `Held`s per row), or nothing.
-fn holds(holding: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Vec<batchplan::Held>>> {
-    let Some(holding) = holding else {
-        return Ok(vec![]);
-    };
-    let rows = field::items(holding)?;
-    rows.iter().map(Vec::<batchplan::Held>::from_py).collect()
-}
+tuple_field!(Vec<batchplan::Held>);

@@ -3,6 +3,7 @@
 import json
 
 import numpy as np
+import pytest
 
 import batchplan as bp
 from conftest import devices
@@ -89,3 +90,12 @@ def exported(device, goals, options, root):
     first = np.load(root / "positions.npy")[:, 0]
     np.testing.assert_allclose(first, [d.trajectory.positions[0] for d in demos])
     assert json.loads((root / "meta.json").read_text())["seed"] == 7
+
+
+def test_sequence_finishes_iterating_before_checking_path_shapes():
+    def paths():
+        yield [0]
+        raise RuntimeError("no second path")
+
+    with pytest.raises(RuntimeError, match="no second path"):
+        bp.Sequence(0, paths(), [])

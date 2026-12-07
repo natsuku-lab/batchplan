@@ -955,7 +955,6 @@ pub enum IgnoreReason {
 
 /// What an ignored pair's meshes can do within the joint limits ([`IgnoredPair::meshes`]).
 #[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
 pub enum PairMeshes {
     /// They cannot meet at any joint values within the limits, nor one lie inside the other:
     /// branch and bound on their distance over the joints that move one against the other, each

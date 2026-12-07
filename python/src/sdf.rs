@@ -4,14 +4,14 @@ use std::cell::RefCell;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use batchplan::glam::Vec3;
-use numpy::{AllowTypeChange, PyArrayLike1};
-use pyo3::exceptions::{PyRuntimeError, PyTypeError};
+use numpy::PyArrayDyn;
+use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
 use crate::device::Device;
 use crate::error::{InputError, OrRaise};
-use crate::field::{self, Field, tuple_field, value_class};
+use crate::field::{self, ArrayLike, Deferred, Field, In, Items, Out, tuple_field, value_class};
 use crate::robot::Robot;
 use crate::world::{Distance, Obstacle, Pose, SdfOptions};
 
@@ -19,9 +19,11 @@ tuple_field!(batchplan::Held);
 
 /// Points, `(n, 3)`, from any array-like of that shape.
 impl Field for Vec<Vec3> {
+    crate::field::hints!(crate::field::ARRAY_LIKE, crate::field::FLOAT_ARRAY);
+
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let flat: Vec<f32> = self.iter().flat_map(|p| p.to_array()).collect();
-        field::array(py, &flat, &[self.len(), 3])
+        field::ndarray(py, &flat, &[self.len(), 3]).map(Bound::into_any)
     }
     fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
         let flat = field::rows(value, 3, "points")?;
@@ -32,19 +34,20 @@ impl Field for Vec<Vec3> {
 
 /// Flags, a `bool` array, from any array-like.
 impl Field for Vec<bool> {
+    crate::field::hints!(crate::field::ARRAY_LIKE, crate::field::BOOL_ARRAY);
+
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        field::array(py, self, &[self.len()])
+        field::ndarray(py, self, &[self.len()]).map(Bound::into_any)
     }
     fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let numpy = value.py().import("numpy")?;
-        let flat = numpy.call_method1("ravel", (value,))?;
-        let flags: PyArrayLike1<'_, bool, AllowTypeChange> = flat.extract()?;
-        Ok(flags.as_array().iter().copied().collect())
+        field::flat(value)
     }
 }
 
 /// Three coefficients, as `(c0, c1, c2)`.
 impl Field for [f32; 3] {
+    crate::field::hints!(crate::field::ARRAY_LIKE, <(f32, f32, f32)>::OUTPUT_TYPE);
+
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let items = self.map(field::shortest);
         Ok(PyTuple::new(py, items)?.into_any())
@@ -53,14 +56,6 @@ impl Field for [f32; 3] {
         let c = field::floats_of(value, 3, "three coefficients")?;
         Ok([c[0], c[1], c[2]])
     }
-}
-
-/// Indices from any array-like of integers, flattened in C order.
-fn indices(value: &Bound<'_, PyAny>) -> PyResult<Vec<u32>> {
-    let numpy = value.py().import("numpy")?;
-    let flat = numpy.call_method1("ravel", (value,))?;
-    let array: PyArrayLike1<'_, u32, AllowTypeChange> = flat.extract()?;
-    Ok(array.as_array().iter().copied().collect())
 }
 
 /// A depth image's shape, `(height, width)`: an `InputError` naming `what` for any other.
@@ -146,50 +141,27 @@ value_class! {
     }
 }
 
-/// What `SdfGrid.from_depth` assumes about space hidden behind observed surfaces, and
-/// `OccupancyMap.grid` about space no image has observed.
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) enum Occlusion {
-    /// Only observed surfaces are obstacles.
-    Free(),
-    /// Everything behind an observed surface, as seen from the camera, is solid, the robot's
-    /// shadow included.
-    Occupied(),
-    /// As `Occupied`, except the space only the robot hides, or a shape the mask was given, which
-    /// is free; in a map, space no image has hidden behind another surface either.
-    OccupiedExceptRobotShadow(),
-    /// Within `distance` (meters) behind an observed surface, in depth as seen from the camera,
-    /// is solid; past it, the shadow of the robot and of the mask's shapes and pixels without a
-    /// reading are free. In a map, space no image has observed is solid within `distance` of an
-    /// occupied voxel, in any direction, and the robot's shadow is free.
-    Band { distance: f64 },
-}
-
-impl Occlusion {
-    fn rust(&self) -> batchplan::Occlusion {
-        match *self {
-            Self::Free() => batchplan::Occlusion::Free,
-            Self::Occupied() => batchplan::Occlusion::Occupied,
-            Self::OccupiedExceptRobotShadow() => batchplan::Occlusion::OccupiedExceptRobotShadow,
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "batchplan computes in f32; the nearest f32 is the value meant"
-            )]
-            Self::Band { distance } => batchplan::Occlusion::Band(distance as f32),
-        }
+crate::field::mirror_enum! {
+    /// What `SdfGrid.from_depth` assumes about space hidden behind observed surfaces, and
+    /// `OccupancyMap.grid` about space no image has observed.
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) enum Occlusion {
+        /// Only observed surfaces are obstacles.
+        Free(),
+        /// Everything behind an observed surface, as seen from the camera, is solid, the robot's
+        /// shadow included.
+        Occupied(),
+        /// As `Occupied`, except the space only the robot hides, or a shape the mask was given,
+        /// which is free; in a map, space no image has hidden behind another surface either.
+        OccupiedExceptRobotShadow(),
+        /// Within `distance` (meters) behind an observed surface, in depth as seen from the camera,
+        /// is solid; past it, the shadow of the robot and of the mask's shapes and pixels without a
+        /// reading are free. In a map, space no image has observed is solid within `distance` of an
+        /// occupied voxel, in any direction, and the robot's shadow is free.
+        Band { distance: f64 } => (distance),
     }
-}
-
-#[pymethods]
-impl Occlusion {
-    fn __repr__(&self) -> String {
-        match self {
-            Self::Free() => "Occlusion.Free()".to_owned(),
-            Self::Occupied() => "Occlusion.Occupied()".to_owned(),
-            Self::OccupiedExceptRobotShadow() => "Occlusion.OccupiedExceptRobotShadow()".to_owned(),
-            Self::Band { distance } => format!("Occlusion.Band(distance={distance})"),
-        }
-    }
+    mirrors batchplan::Occlusion;
+    to(py); representation(py);
 }
 
 /// How much one image counts in a map (`OccupancyMap.with_weighing`).
@@ -240,8 +212,8 @@ impl DepthImage {
         &self,
         py: Python<'py>,
         values: &[T],
-    ) -> PyResult<Bound<'py, PyAny>> {
-        field::array(py, values, &[self.height(), self.width])
+    ) -> PyResult<Bound<'py, PyArrayDyn<T>>> {
+        field::ndarray(py, values, &[self.height(), self.width])
     }
 
     /// Names every field, so a new one fails to build until it is covered.
@@ -261,10 +233,11 @@ impl DepthImage {
     /// The image of `depth`, `(height, width)` meters, seen by a camera of `intrinsics` at
     /// `camera`.
     #[new]
-    fn new(depth: &Bound<'_, PyAny>, intrinsics: &Intrinsics, camera: &Pose) -> PyResult<Self> {
+    fn new(depth: ArrayLike<'_, '_>, intrinsics: &Intrinsics, camera: &Pose) -> PyResult<Self> {
+        let depth = &depth.0;
         let [_, width] = image_shape(depth, "a depth image")?;
         Ok(Self {
-            depth: field::floats(depth)?,
+            depth: field::flat::<f32>(depth)?,
             width,
             intrinsics: intrinsics.0,
             camera: camera.0,
@@ -273,7 +246,7 @@ impl DepthImage {
 
     /// Meters along the camera's z axis, `(height, width)`.
     #[getter]
-    fn depth<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    fn depth<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArrayDyn<f32>>> {
         self.shaped(py, &self.depth)
     }
 
@@ -305,22 +278,14 @@ impl DepthImage {
             intrinsics: self.intrinsics,
             camera: self.camera,
         };
-        for (key, value) in changes.into_iter().flatten() {
-            let key: String = key.extract()?;
-            match key.as_str() {
-                "depth" => {
-                    image.width = image_shape(&value, "a depth image")?[1];
-                    image.depth = field::floats(&value)?;
-                }
-                "intrinsics" => image.intrinsics = batchplan::Intrinsics::from_py(&value)?,
-                "camera" => image.camera = batchplan::Pose::from_py(&value)?,
-                _ => {
-                    return Err(PyTypeError::new_err(format!(
-                        "DepthImage has no field '{key}'"
-                    )));
-                }
-            }
-        }
+        crate::field::change_fields! { DepthImage(changes, value) {
+            depth: crate::field::ArrayInput<'_> => {
+                image.width = image_shape(&value.0, "a depth image")?[1];
+                image.depth = field::flat::<f32>(&value.0)?;
+            },
+            intrinsics: In<batchplan::Intrinsics> => image.intrinsics = value.0,
+            camera: In<batchplan::Pose> => image.camera = value.0,
+        } "" }
         Ok(image)
     }
 
@@ -334,7 +299,7 @@ impl DepthImage {
         &self,
         py: Python<'py>,
         filter: Option<&DepthFilter>,
-    ) -> PyResult<Bound<'py, PyAny>> {
+    ) -> PyResult<Bound<'py, PyArrayDyn<f32>>> {
         let filter = filter.map(|f| f.0).unwrap_or_default();
         let depths = py.detach(|| self.image().filtered(&filter)).or_raise()?;
         self.shaped(py, &depths)
@@ -348,13 +313,14 @@ impl DepthImage {
         &self,
         py: Python<'py>,
         robot: Option<&RobotMask>,
-    ) -> PyResult<Bound<'py, PyAny>> {
+    ) -> PyResult<Bound<'py, PyArrayDyn<f32>>> {
         let mask = robot.map(|r| &r.mask);
         let points = py.detach(|| self.image().points(mask)).or_raise()?;
-        let flat: Vec<f32> = (points.iter())
+        let flat: Vec<f32> = points
+            .iter()
             .flat_map(|p| p.unwrap_or(Vec3::NAN).to_array())
             .collect();
-        field::array(py, &flat, &[self.height(), self.width, 3])
+        field::ndarray(py, &flat, &[self.height(), self.width, 3])
     }
 
     /// Which of this image's readings are of `robot` at configuration `q`, or of what it holds
@@ -369,15 +335,16 @@ impl DepthImage {
         &self,
         py: Python<'_>,
         robot: &Robot,
-        q: &Bound<'_, PyAny>,
+        q: Deferred<'_, '_, In<Vec<f32>>>,
         padding: f32,
-        holding: Option<&Bound<'_, PyAny>>,
+        holding: Option<Deferred<'_, '_, In<Vec<batchplan::Held>>>>,
     ) -> PyResult<RobotMask> {
-        let q = Vec::<f32>::from_py(q)?;
-        let holding = holding.map(Vec::<batchplan::Held>::from_py).transpose()?;
+        let q = q.read()?;
+        let holding = holding.map(Deferred::read).transpose()?;
+        let holding = holding.map(|v| v.0);
         let holding = holding.unwrap_or_default();
         let mask = py
-            .detach(|| self.image().robot_mask(&robot.0, &q, padding, &holding))
+            .detach(|| self.image().robot_mask(&robot.0, &q.0, padding, &holding))
             .or_raise()?;
         Ok(RobotMask {
             mask,
@@ -417,25 +384,21 @@ impl RobotMask {
     /// readings of an object it is about to grasp: a flagged reading is left out of a grid or a
     /// map as the robot's is.
     #[getter]
-    fn on_robot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    fn on_robot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArrayDyn<bool>>> {
         let flags = &self.mask.on_robot;
-        field::array(py, flags, &[flags.len() / self.width.max(1), self.width])
+        field::ndarray(py, flags, &[flags.len() / self.width.max(1), self.width])
     }
 
     /// A copy with `on_robot` changed: flags of the same image, `(height, width)`.
     #[pyo3(signature = (**changes))]
     fn replace(&self, changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
         let mut mask = self.mask.clone();
-        for (key, value) in changes.into_iter().flatten() {
-            let key: String = key.extract()?;
-            if key != "on_robot" {
-                return Err(PyTypeError::new_err(format!(
-                    "RobotMask has no field '{key}' a caller sets"
-                )));
-            }
-            let shape = [self.mask.on_robot.len() / self.width.max(1), self.width];
-            mask.on_robot = image_flags(&value, shape, "on_robot")?;
-        }
+        crate::field::change_fields! { RobotMask(changes, value) {
+            on_robot: crate::field::ArrayInput<'_> => {
+                let shape = [self.mask.on_robot.len() / self.width.max(1), self.width];
+                mask.on_robot = image_flags(&value.0, shape, "on_robot")?;
+            },
+        } " a caller sets" }
         Ok(Self {
             mask,
             width: self.width,
@@ -452,15 +415,13 @@ impl RobotMask {
         py: Python<'_>,
         device: &Device,
         image: &DepthImage,
-        shapes: &Bound<'_, PyAny>,
-        margin: &Bound<'_, PyAny>,
+        shapes: In<Vec<batchplan::Obstacle>>,
+        margin: In<[f32; 3]>,
     ) -> PyResult<Self> {
-        let shapes = Vec::<batchplan::Obstacle>::from_py(shapes)?;
-        let margin = <[f32; 3]>::from_py(margin)?;
         let mask = self.mask.clone();
         let image = image.image();
         let mask = py
-            .detach(|| mask.with_shapes(&device.device, &image, &shapes, margin))
+            .detach(|| mask.with_shapes(&device.device, &image, &shapes.0, margin.0))
             .or_raise()?;
         Ok(Self {
             mask,
@@ -478,14 +439,14 @@ impl RobotMask {
         py: Python<'_>,
         device: &Device,
         image: &DepthImage,
-        margin: &Bound<'_, PyAny>,
+        margin: Deferred<'_, '_, In<[f32; 3]>>,
         pixels: usize,
     ) -> PyResult<Self> {
-        let margin = <[f32; 3]>::from_py(margin)?;
+        let margin = margin.read()?;
         let mask = self.mask.clone();
         let image = image.image();
         let mask = py
-            .detach(|| mask.with_band(&device.device, &image, margin, pixels))
+            .detach(|| mask.with_band(&device.device, &image, margin.0, pixels))
             .or_raise()?;
         Ok(Self {
             mask,
@@ -522,9 +483,10 @@ impl SdfGrid {
         py: Python<'_>,
         dims: [u32; 3],
         voxel: f32,
-        origin: &Bound<'_, PyAny>,
-        distances: &Bound<'_, PyAny>,
+        origin: Deferred<'_, '_, In<Vec3>>,
+        distances: ArrayLike<'_, '_>,
     ) -> PyResult<Self> {
+        let distances = &distances.0;
         let shape: Vec<usize> = py
             .import("numpy")?
             .call_method1("shape", (distances,))?
@@ -536,8 +498,8 @@ impl SdfGrid {
                  flat one, got {shape:?}"
             )));
         }
-        let distances = field::floats(distances)?;
-        batchplan::SdfGrid::try_new(dims, voxel, Vec3::from_py(origin)?, &distances)
+        let distances = field::flat::<f32>(distances)?;
+        batchplan::SdfGrid::try_new(dims, voxel, origin.read()?.0, &distances)
             .or_raise()
             .map(|grid| Self(Arc::new(grid)))
     }
@@ -549,12 +511,13 @@ impl SdfGrid {
     #[pyo3(signature = (vertices, triangles, options = None))]
     fn from_mesh(
         py: Python<'_>,
-        vertices: &Bound<'_, PyAny>,
-        triangles: &Bound<'_, PyAny>,
+        vertices: Deferred<'_, '_, In<Vec<Vec3>>>,
+        triangles: ArrayLike<'_, '_>,
         options: Option<&SdfOptions>,
     ) -> PyResult<Self> {
-        let vertices = Vec::<Vec3>::from_py(vertices)?;
-        let flat = indices(triangles)?;
+        let vertices = vertices.read()?;
+        let triangles = &triangles.0;
+        let flat = field::flat::<u32>(triangles)?;
         let shape: Vec<usize> = py
             .import("numpy")?
             .call_method1("shape", (triangles,))?
@@ -566,7 +529,7 @@ impl SdfGrid {
         }
         let triangles: Vec<[u32; 3]> = flat.as_chunks::<3>().0.to_vec();
         let options = options.map(|o| o.0).unwrap_or_default();
-        py.detach(|| batchplan::SdfGrid::from_mesh(&vertices, &triangles, &options))
+        py.detach(|| batchplan::SdfGrid::from_mesh(&vertices.0, &triangles, &options))
             .or_raise()
             .map(|grid| Self(Arc::new(grid)))
     }
@@ -577,12 +540,12 @@ impl SdfGrid {
     #[pyo3(signature = (vertices, options = None))]
     fn from_convex_hull(
         py: Python<'_>,
-        vertices: &Bound<'_, PyAny>,
+        vertices: Deferred<'_, '_, In<Vec<Vec3>>>,
         options: Option<&SdfOptions>,
     ) -> PyResult<Self> {
-        let vertices = Vec::<Vec3>::from_py(vertices)?;
+        let vertices = vertices.read()?;
         let options = options.map(|o| o.0).unwrap_or_default();
-        py.detach(|| batchplan::SdfGrid::from_convex_hull(&vertices, &options))
+        py.detach(|| batchplan::SdfGrid::from_convex_hull(&vertices.0, &options))
             .or_raise()
             .map(|grid| Self(Arc::new(grid)))
     }
@@ -594,12 +557,12 @@ impl SdfGrid {
     fn from_points(
         py: Python<'_>,
         device: &Device,
-        points: &Bound<'_, PyAny>,
+        points: Deferred<'_, '_, In<Vec<Vec3>>>,
         options: Option<&SdfOptions>,
     ) -> PyResult<Self> {
-        let points = Vec::<Vec3>::from_py(points)?;
+        let points = points.read()?;
         let options = options.map(|o| o.0).unwrap_or_default();
-        py.detach(|| batchplan::SdfGrid::from_points(&device.device, &points, &options))
+        py.detach(|| batchplan::SdfGrid::from_points(&device.device, &points.0, &options))
             .or_raise()
             .map(|grid| Self(Arc::new(grid)))
     }
@@ -620,7 +583,7 @@ impl SdfGrid {
         options: Option<&SdfOptions>,
     ) -> PyResult<Self> {
         let options = options.map(|o| o.0).unwrap_or_default();
-        let (image, mask, behind) = (image.image(), robot.map(|r| &r.mask), behind.rust());
+        let (image, mask, behind) = (image.image(), robot.map(|r| &r.mask), behind.native(py)?);
         py.detach(|| batchplan::SdfGrid::from_depth(&device.device, &image, mask, behind, &options))
             .or_raise()
             .map(|grid| Self(Arc::new(grid)))
@@ -641,19 +604,19 @@ impl SdfGrid {
 
     /// The grid's first point, its box's lower corner, in its frame.
     #[getter]
-    fn lower_corner<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.0.lower_corner().to_py(py)
+    fn lower_corner(&self, py: Python<'_>) -> PyResult<Out<Vec3>> {
+        self.0.lower_corner().out(py)
     }
 
     /// The grid's last point, its box's upper corner, in its frame.
     #[getter]
-    fn upper_corner<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.0.upper_corner().to_py(py)
+    fn upper_corner(&self, py: Python<'_>) -> PyResult<Out<Vec3>> {
+        self.0.upper_corner().out(py)
     }
 
     /// The signed distance at point `p` (in the grid's frame), and its gradient.
-    fn distance(&self, p: &Bound<'_, PyAny>) -> PyResult<Distance> {
-        Ok(Distance(self.0.distance(Vec3::from_py(p)?)))
+    fn distance(&self, p: In<Vec3>) -> PyResult<Distance> {
+        Ok(Distance(self.0.distance(p.0)))
     }
 
     fn __eq__(&self, other: &Self) -> bool {
@@ -670,41 +633,25 @@ impl SdfGrid {
     }
 }
 
-/// How many of a map's voxels are occupied, free and never observed (`OccupancyMap.counts`).
-#[pyclass(module = "batchplan", frozen, get_all)]
-pub(crate) struct MapCounts {
-    /// Voxels more likely occupied than not.
-    occupied: usize,
-    /// Voxels observed and not more likely occupied than not.
-    free: usize,
-    /// Voxels no image has observed: outside every image, along pixels without a reading, or
-    /// hidden behind a surface or the robot.
-    unobserved: usize,
-}
-
-#[pymethods]
-impl MapCounts {
-    fn __repr__(&self) -> String {
-        format!(
-            "MapCounts(occupied={}, free={}, unobserved={})",
-            self.occupied, self.free, self.unobserved
-        )
+crate::field::data_class! {
+    /// How many of a map's voxels are occupied, free and never observed (`OccupancyMap.counts`).
+    #[pyclass(module = "batchplan", frozen, get_all)]
+    pub(crate) struct MapCounts {
+        /// Voxels more likely occupied than not.
+        occupied: usize,
+        /// Voxels observed and not more likely occupied than not.
+        free: usize,
+        /// Voxels no image has observed: outside every image, along pixels without a reading, or
+        /// hidden behind a surface or the robot.
+        unobserved: usize,
     }
+    repr(occupied, free, unobserved);
 }
 
 /// Views of a scene, an image and its mask or `None` each, held for a call.
-struct Views<'py>(Vec<(Bound<'py, DepthImage>, Option<Bound<'py, RobotMask>>)>);
+pub(crate) type Views<'py> = Items<(Bound<'py, DepthImage>, Option<Bound<'py, RobotMask>>)>;
 
 impl<'py> Views<'py> {
-    fn from_py(views: &Bound<'py, PyAny>) -> PyResult<Self> {
-        let views = field::items(views)?.into_iter().map(|view| {
-            let (image, mask): (Bound<'py, DepthImage>, Option<Bound<'py, RobotMask>>) =
-                view.extract()?;
-            Ok((image, mask))
-        });
-        Ok(Self(views.collect::<PyResult<_>>()?))
-    }
-
     /// The images, as the library takes them.
     fn images(&self) -> Vec<batchplan::DepthImage<'_>> {
         self.0
@@ -775,6 +722,18 @@ fn poisoned() -> PyErr {
 }
 
 impl OccupancyMap {
+    fn change(
+        &self,
+        py: Python<'_>,
+        edit: impl FnOnce(&mut batchplan::OccupancyMap) -> batchplan::error::Result<()> + Send,
+    ) -> PyResult<()> {
+        py.detach(|| {
+            let mut kept = self.lock()?;
+            kept.changes += 1;
+            edit(&mut kept.map).or_raise()
+        })
+    }
+
     fn of(map: batchplan::OccupancyMap) -> Self {
         Self(Mutex::new(Kept { map, changes: 0 }))
     }
@@ -827,9 +786,14 @@ impl OccupancyMap {
     /// An unobserved map with `voxel` spacing whose points cover `lo` to `hi` (meters), weighing
     /// images as evidence (`Weighing.Evidence`).
     #[new]
-    fn new(lo: &Bound<'_, PyAny>, hi: &Bound<'_, PyAny>, voxel: f32) -> PyResult<Self> {
-        let map = batchplan::OccupancyMap::try_new(Vec3::from_py(lo)?, Vec3::from_py(hi)?, voxel)
-            .or_raise()?;
+    fn new(
+        lo: Deferred<'_, '_, In<Vec3>>,
+        hi: Deferred<'_, '_, In<Vec3>>,
+        voxel: f32,
+    ) -> PyResult<Self> {
+        let lo = lo.read()?;
+        let hi = hi.read()?;
+        let map = batchplan::OccupancyMap::try_new(lo.0, hi.0, voxel).or_raise()?;
         Ok(Self::of(map))
     }
 
@@ -877,12 +841,11 @@ impl OccupancyMap {
 
     /// The probability that the voxel holding `p` is occupied; `None` if it was never observed
     /// or lies outside the map, or outside the region of a part of one.
-    fn occupancy(&self, py: Python<'_>, p: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
-        let p = Vec3::from_py(p)?;
+    fn occupancy(&self, py: Python<'_>, p: In<Vec3>) -> PyResult<Option<f64>> {
         Ok(self
             .lock_attached(py)?
             .map
-            .occupancy(p)
+            .occupancy(p.0)
             .map(field::shortest))
     }
 
@@ -898,9 +861,9 @@ impl OccupancyMap {
 
     /// The middles of the voxels more likely occupied than not, `(n, 3)`, in the map's frame, x
     /// fastest.
-    fn occupied<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    fn occupied(&self, py: Python<'_>) -> PyResult<Out<Vec<Vec3>>> {
         let points = py.detach(|| Ok::<_, PyErr>(self.lock()?.map.occupied()))?;
-        points.to_py(py)
+        points.out(py)
     }
 
     /// The part of the map inside `region`, a shape in the map's frame: a map of its own that
@@ -915,39 +878,27 @@ impl OccupancyMap {
     /// Marks the voxels within `margin` of `shape` free, as where an object stood before the
     /// robot carried it away.
     fn free(&self, py: Python<'_>, shape: &Obstacle, margin: f32) -> PyResult<()> {
-        py.detach(|| {
-            let mut kept = self.lock()?;
-            kept.changes += 1;
-            kept.map.free(&shape.0, margin).or_raise()
-        })
+        self.change(py, |map| map.free(&shape.0, margin))
     }
 
     /// Marks the voxels within `margin` of `shape` never observed: what was seen there no longer
     /// holds, as where a drawer stood before it was pulled and where it stands now.
     fn clear(&self, py: Python<'_>, shape: &Obstacle, margin: f32) -> PyResult<()> {
-        py.detach(|| {
-            let mut kept = self.lock()?;
-            kept.changes += 1;
-            kept.map.clear(&shape.0, margin).or_raise()
-        })
+        self.change(py, |map| map.clear(&shape.0, margin))
     }
 
     /// Marks the voxels within `margin` of `shape` occupied, with one hit's weight or the
     /// voxel's own where that is more: a shape the world held as an obstacle of its own goes back
     /// into the map.
     fn occupy(&self, py: Python<'_>, shape: &Obstacle, margin: f32) -> PyResult<()> {
-        py.detach(|| {
-            let mut kept = self.lock()?;
-            kept.changes += 1;
-            kept.map.occupy(&shape.0, margin).or_raise()
-        })
+        self.change(py, |map| map.occupy(&shape.0, margin))
     }
 
     /// The distance grid of the map, built on `device`: voxels more likely occupied than not are
     /// solid, and voxels never observed are solid or free as `unknown` (an `Occlusion`) says.
     /// Raises `InputError` if nothing is solid.
     fn grid(&self, py: Python<'_>, device: &Device, unknown: &Occlusion) -> PyResult<SdfGrid> {
-        let unknown = unknown.rust();
+        let unknown = unknown.native(py)?;
         py.detach(|| self.lock()?.map.grid(&device.device, unknown).or_raise())
             .map(|grid| SdfGrid(Arc::new(grid)))
     }
@@ -959,10 +910,10 @@ impl OccupancyMap {
         &self,
         py: Python<'_>,
         device: &Device,
-        views: &Bound<'_, PyAny>,
+        views: Deferred<'_, '_, Views<'_>>,
         divisions: u32,
     ) -> PyResult<Self> {
-        let views = Views::from_py(views)?;
+        let views = views.read()?;
         let images = views.images();
         let views = views.with_masks(&images);
         py.detach(|| {
@@ -982,12 +933,14 @@ impl OccupancyMap {
     fn take_readings<'py>(
         &self,
         py: Python<'py>,
-        take: &Bound<'_, PyAny>,
-        keep: &Bound<'_, PyAny>,
+        take: Deferred<'_, 'py, In<Vec<Vec3>>>,
+        keep: Deferred<'_, 'py, In<Vec<Vec3>>>,
         padding: f32,
         inside: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Option<Self>> {
-        let (take, keep) = (Vec::<Vec3>::from_py(take)?, Vec::<Vec3>::from_py(keep)?);
+        let take = take.read()?;
+        let keep = keep.read()?;
+        let (take, keep) = (take.0, keep.0);
         let error = RefCell::new(None);
         self.take_on_copy(py, |map| {
             let taken = map.take_readings(&take, &keep, padding, inside_of(py, inside, &error));
@@ -1010,15 +963,16 @@ impl OccupancyMap {
         &self,
         py: Python<'py>,
         device: &Device,
-        views: &Bound<'_, PyAny>,
-        selected: &Bound<'_, PyAny>,
+        views: Deferred<'_, 'py, Views<'_>>,
+        selected: Deferred<'_, 'py, crate::field::Arrays<'py>>,
         padding: f32,
         inside: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Option<Self>> {
-        let views = Views::from_py(views)?;
+        let views = views.read()?;
+        let selected = selected.read()?;
         let images = views.images();
         let views = views.with_masks(&images);
-        let selected = field::items(selected)?;
+        let selected = selected.0;
         if selected.len() != views.len() {
             return Err(InputError::new_err(format!(
                 "{} selections for {} views: one a view",
@@ -1056,21 +1010,19 @@ impl OccupancyMap {
     }
 }
 
-/// Which shape each point lies on (`sdf.on_shapes`), per point: `shape`, the shape's index among
-/// those given, -1 where the point lies on none; and `distance`, how far from that shape's
-/// surface the point lies (meters, negative inside it), `NaN` where it lies on none.
-#[pyclass(module = "batchplan", frozen, get_all)]
-pub(crate) struct OnShape {
-    /// Per point, the shape it lies on, or -1 (`int64`).
-    shape: Py<PyAny>,
-    /// Per point, its distance from that shape's surface, or `NaN` (`float32`).
-    distance: Py<PyAny>,
-}
-
-#[pymethods]
-impl OnShape {
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(format!("OnShape({} points)", self.shape.bind(py).len()?))
+crate::field::data_class! {
+    /// Which shape each point lies on (`sdf.on_shapes`), per point: `shape`, the shape's index
+    /// among those given, -1 where the point lies on none; and `distance`, how far from that
+    /// shape's surface the point lies (meters, negative inside it), `NaN` where it lies on none.
+    #[pyclass(module = "batchplan", frozen, get_all)]
+    pub(crate) struct OnShape {
+        /// Per point, the shape it lies on, or -1 (`int64`).
+        shape: Py<PyArrayDyn<i64>>,
+        /// Per point, its distance from that shape's surface, or `NaN` (`float32`).
+        distance: Py<PyArrayDyn<f32>>,
+    }
+    repr(this, py) -> PyResult<String> {
+        Ok(format!("OnShape({} points)", this.shape.bind(py).len()?))
     }
 }
 
@@ -1083,17 +1035,15 @@ impl OnShape {
 pub(crate) fn on_shapes(
     py: Python<'_>,
     device: &Device,
-    shapes: &Bound<'_, PyAny>,
-    points: &Bound<'_, PyAny>,
-    reach: &Bound<'_, PyAny>,
+    shapes: In<Vec<batchplan::Obstacle>>,
+    points: In<Vec<Vec3>>,
+    reach: In<Vec<f32>>,
 ) -> PyResult<OnShape> {
-    let shapes = Vec::<batchplan::Obstacle>::from_py(shapes)?;
-    let points = Vec::<Vec3>::from_py(points)?;
-    let reach = field::floats(reach)?;
     let on = py
-        .detach(|| batchplan::sdf::on_shapes(&device.device, &shapes, &points, &reach))
+        .detach(|| batchplan::sdf::on_shapes(&device.device, &shapes.0, &points.0, &reach.0))
         .or_raise()?;
-    let shape: Vec<i64> = (on.iter())
+    let shape: Vec<i64> = on
+        .iter()
         .map(|o| o.map_or(-1, |o| i64::try_from(o.shape).unwrap_or(i64::MAX)))
         .collect();
     let distance: Vec<f32> = on
@@ -1101,8 +1051,8 @@ pub(crate) fn on_shapes(
         .map(|o| o.map_or(f32::NAN, |o| o.distance))
         .collect();
     Ok(OnShape {
-        shape: field::array(py, &shape, &[shape.len()])?.unbind(),
-        distance: field::array(py, &distance, &[distance.len()])?.unbind(),
+        shape: field::ndarray(py, &shape, &[shape.len()])?.unbind(),
+        distance: field::ndarray(py, &distance, &[distance.len()])?.unbind(),
     })
 }
 

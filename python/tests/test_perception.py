@@ -74,7 +74,7 @@ def collides(device: bp.Device, robot: bp.Robot, path, box) -> bool:
     return any(device.contacts(worlds, [0] * len(q), q, 0.0))
 
 
-def plan_around(device: bp.Device, robot: bp.Robot, grid: bp.SdfGrid, box, start, goal):
+def plan_around(device: bp.Device, robot: bp.Robot, grid: bp.SdfGrid, box, *, start, goal):
     """The plan of the sweep in a world of `grid` alone, clear of the true box."""
     worlds = device.upload([bp.World([bp.Obstacle.from_grid(grid)])])
     path = bp.plan(device, worlds, [bp.PlanProblem(0, start, goal)])[0]
@@ -103,7 +103,7 @@ def test_a_plan_goes_around_what_one_depth_image_shows(tasks_robot):
             assert read <= true + 1e-4, f"{p}: the grid reads {read} m, the box is {true} m"
             if p[2] > top + 4 * grid.voxel:
                 assert read >= true - 4 * grid.voxel, f"{p}: {read} m, {true} m"
-        plan_around(device, tasks_robot, grid, box, start, goal)
+        plan_around(device, tasks_robot, grid, box, start=start, goal=goal)
 
 
 def test_a_map_fused_from_two_views_is_an_obstacle_too(tasks_robot):
@@ -126,7 +126,7 @@ def test_a_map_fused_from_two_views_is_an_obstacle_too(tasks_robot):
         # Space neither camera saw, the box's inside, is solid.
         grid = fused.grid(device, bp.Occlusion.Occupied())
         assert grid.distance(center).value < 0, "the box's middle is inside"
-        plan_around(device, tasks_robot, grid, box, start, goal)
+        plan_around(device, tasks_robot, grid, box, start=start, goal=goal)
 
         # An `inside` that raises partway leaves the map as it was.
         before, calls = fused.counts(), []

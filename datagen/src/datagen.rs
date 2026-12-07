@@ -318,7 +318,6 @@ fn same_hold(a: &Hold, b: &Hold) -> bool {
 
 /// Where a demonstration starts.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[non_exhaustive]
 pub enum Origin {
     /// From a start state toward the goal.
     Nominal,

@@ -9,11 +9,24 @@ use pyo3::types::PyDict;
 use serde_json::{Map, Value};
 
 use crate::error::OrRaise;
-use crate::field::{Field, value_class};
+use crate::field::{Deferred, Field, In, value_class};
 use crate::robot::Robot;
 
 /// A JSON object: a read-only view of a dict out, any mapping `json.dumps` writes in.
 impl Field for Map<String, Value> {
+    crate::field::hints!(
+        pyo3::type_hint_subscript!(
+            pyo3::type_hint_identifier!("collections.abc", "Mapping"),
+            String::OUTPUT_TYPE,
+            pyo3::type_hint_identifier!("batchplan._types", "JsonValue")
+        ),
+        pyo3::type_hint_subscript!(
+            pyo3::type_hint_identifier!("types", "MappingProxyType"),
+            String::OUTPUT_TYPE,
+            pyo3::type_hint_identifier!("batchplan._types", "JsonValue")
+        )
+    );
+
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let text = serde_json::to_string(self).map_err(|e| PyTypeError::new_err(e.to_string()))?;
         let dict = py.import("json")?.call_method1("loads", (text,))?;
@@ -69,14 +82,14 @@ fn export(
     py: Python<'_>,
     root: PathBuf,
     robot: &Robot,
-    worlds: &Bound<'_, PyAny>,
-    demos: &Bound<'_, PyAny>,
+    worlds: Deferred<'_, '_, In<Vec<batchplan::World>>>,
+    demos: Deferred<'_, '_, In<Vec<batchplan_data::datagen::Demonstration>>>,
     options: Option<&ExportOptions>,
 ) -> PyResult<()> {
-    let worlds = Vec::<batchplan::World>::from_py(worlds)?;
-    let demos = Vec::<batchplan_data::datagen::Demonstration>::from_py(demos)?;
+    let worlds = worlds.read()?;
+    let demos = demos.read()?;
     let options = options.map(|o| o.0.clone()).unwrap_or_default();
-    py.detach(|| batchplan_data::npy::export(root, &robot.0, &worlds, &demos, &options))
+    py.detach(|| batchplan_data::npy::export(root, &robot.0, &worlds.0, &demos.0, &options))
         .or_raise()
 }
 

@@ -7,7 +7,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::error::OrRaise;
-use crate::field::{Field, tuple_field, value_class};
+use crate::field::{ArrayLike, Deferred, In, tuple_field, value_class};
 use crate::robot::Robot;
 use crate::world::{Obstacle, Pose};
 
@@ -108,7 +108,8 @@ value_class! {
         }
 
         /// Where the held object's frame stands in the world when `robot` is at `q`.
-        fn object_pose(&self, robot: &Robot, q: &Bound<'_, PyAny>) -> PyResult<Pose> {
+        fn object_pose(&self, robot: &Robot, q: ArrayLike<'_, '_>) -> PyResult<Pose> {
+            let q = &q.0;
             let q = crate::field::floats_of(q, robot.0.dof(), "a configuration")?;
             if self.0.hand.0 >= robot.0.hands() {
                 return Err(crate::error::InputError::new_err(format!(
@@ -160,11 +161,12 @@ value_class! {
             body_name: &str,
             robot: &Robot,
             hand: usize,
-            q: &Bound<'_, PyAny>,
+            q: ArrayLike<'_, '_>,
             include_subtree: bool,
-            exclude: Option<&Bound<'_, PyAny>>,
+            exclude: Option<Deferred<'_, '_, In<Vec<String>>>>,
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
+            let q = &q.0;
             let q = crate::field::floats_of(q, robot.0.dof(), "a configuration")?;
             if hand >= robot.0.hands() {
                 return Err(crate::error::InputError::new_err(format!(
@@ -230,13 +232,13 @@ value_class! {
         fn new(
             name: String,
             link: String,
-            shapes: &Bound<'_, PyAny>,
+            shapes: In<Vec<batchplan::Obstacle>>,
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
             let object = batchplan::AttachedObject {
                 name,
                 link,
-                shapes: Vec::from_py(shapes)?,
+                shapes: shapes.0,
                 touch_links: Vec::new(),
                 spheres: batchplan::SphereOptions::default(),
                 inertial: None,

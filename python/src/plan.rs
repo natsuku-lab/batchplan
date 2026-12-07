@@ -3,11 +3,13 @@
 use std::time::Duration;
 
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyTuple};
+use pyo3::types::{PyDict, PyList};
 
 use crate::device::{Device, Worlds};
 use crate::error::OrRaise;
-use crate::field::{self, Field, tuple_field, value_class};
+use crate::field::{
+    self, Deferred, Either, Field, In, Out, Tuple, mirror_enum, tuple_field, value_class,
+};
 use crate::ik::HandResidual;
 use crate::world::Pose;
 
@@ -69,10 +71,10 @@ value_class! {
     }
     methods {
         #[new]
-        fn new(velocity: &Bound<'_, PyAny>, acceleration: &Bound<'_, PyAny>) -> PyResult<Self> {
+        fn new(velocity: In<Vec<f32>>, acceleration: In<Vec<f32>>) -> PyResult<Self> {
             Ok(Self(batchplan::StartMotion {
-                velocity: Vec::from_py(velocity)?,
-                acceleration: Vec::from_py(acceleration)?,
+                velocity: velocity.0,
+                acceleration: acceleration.0,
             }))
         }
 
@@ -131,15 +133,15 @@ value_class! {
         #[pyo3(signature = (world, start, goal, **changes))]
         fn new(
             world: usize,
-            start: &Bound<'_, PyAny>,
-            goal: &Bound<'_, PyAny>,
+            start: In<Vec<f32>>,
+            goal: In<batchplan::Goal>,
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
             let problem = batchplan::PlanProblem {
                 world: batchplan::WorldId(world),
                 ..batchplan::PlanProblem::new(
-                    Vec::<f32>::from_py(start)?,
-                    batchplan::Goal::from_py(goal)?,
+                    start.0,
+                    goal.0,
                 )
             };
             Ok(Self(Self::changed(problem, changes)?))
@@ -162,6 +164,17 @@ tuple_field!(batchplan::PlanProblem);
 /// A configuration from any array-like, or poses: a `Pose`, or a sequence holding a `Pose` or
 /// `None` per hand, which is how poses go out.
 impl Field for batchplan::Goal {
+    crate::field::hints!(
+        crate::field::union_hint!(
+            crate::field::ARRAY_LIKE,
+            Vec::<Option<batchplan::Pose>>::INPUT
+        ),
+        crate::field::union_hint!(
+            crate::field::FLOAT_ARRAY,
+            Vec::<Option<batchplan::Pose>>::OUTPUT
+        )
+    );
+
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         match self {
             batchplan::Goal::Joints(q) => q.to_py(py),
@@ -176,7 +189,7 @@ impl Field for batchplan::Goal {
         }
         // A scalar, a configuration of one joint, has no items.
         let Ok(items) = field::items(value) else {
-            return Ok(batchplan::Goal::Joints(field::floats(value)?));
+            return Ok(batchplan::Goal::Joints(field::flat::<f32>(value)?));
         };
         // From the items, since an iterator has given them up.
         let items = PyList::new(value.py(), items)?;
@@ -186,109 +199,54 @@ impl Field for batchplan::Goal {
         {
             return Ok(batchplan::Goal::Poses(Poses::from_py(items.as_any())?));
         }
-        Ok(batchplan::Goal::Joints(field::floats(items.as_any())?))
+        Ok(batchplan::Goal::Joints(field::flat::<f32>(items.as_any())?))
     }
 }
 
-/// Why a problem of a `PlanResult` has no valid path, the first thing that stopped it.
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) enum PlanFailure {
-    /// The start collides, with `contacts`, nearest first: plan from a free state. A link against
-    /// what a hand holds (`RobotPart.Held`) may be of a hand that has let go of it and has
-    /// still to back off, or of one that works on it: name that hand's links
-    /// (`Robot.hand_links`) in the hold's `Held.touch_links`, and they may touch it.
-    StartCollides { contacts: Py<PyAny> },
-    /// The goal collides, and so does every equivalent of it a whole turn away; for a pose
-    /// goal, IK reaches the poses only in collision, at the solution with the most clearance.
-    /// `contacts` says with what, nearest first.
-    GoalCollides { contacts: Py<PyAny> },
-    /// No configuration IK finds reaches the goal's poses within its tolerances, keeping the
-    /// problem's held joints and constraints: they lie beyond the arm's reach or its joint limits,
-    /// or need more seeds or iterations than `IkOptions()` gives. `hands` gives each hand
-    /// the goal's IK targets as `IkFailure.Unreachable` does, from the last round or its retry
-    /// without the collision push. The hands not `converged` miss, the one with the
-    /// largest error at the seed nearest all the poses and any other at every seed. Where every
-    /// hand has converged, IK reached the poses, but none of its solutions keeps the problem's
-    /// constraints.
-    GoalUnreachable { hands: Py<PyTuple> },
-    /// The search drew every sample it may (`PlanOptions.max_samples`) without joining the
-    /// start to the goal: the way is blocked, or too narrow for the samples given.
-    NoPath(),
-    /// A path was found, but no spline along it (fitted, repaired, or with more control points)
-    /// checked collision-free, or followed the start's motion.
-    NoSpline(),
-    /// The time budget ran out first.
-    OutOfTime(),
-}
-
-#[pymethods]
-impl PlanFailure {
+mirror_enum! {
+    /// Why a problem of a `PlanResult` has no valid path, the first thing that stopped it.
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) enum PlanFailure {
+        /// The start collides, with `contacts`, nearest first: plan from a free state. A link
+        /// against what a hand holds (`RobotPart.Held`) may be of a hand that has let go of it and
+        /// has still to back off, or of one that works on it: name that hand's links
+        /// (`Robot.hand_links`) in the hold's `Held.touch_links`, and they may touch it.
+        StartCollides { contacts: Out<Vec<batchplan::Contact>> },
+        /// The goal collides, and so does every equivalent of it a whole turn away; for a pose
+        /// goal, IK reaches the poses only in collision, at the solution with the most clearance.
+        /// `contacts` says with what, nearest first.
+        GoalCollides { contacts: Out<Vec<batchplan::Contact>> },
+        /// No configuration IK finds reaches the goal's poses within its tolerances, keeping the
+        /// problem's held joints and constraints: they lie beyond the arm's reach or its joint
+        /// limits, or need more seeds or iterations than `IkOptions()` gives. `hands` gives each
+        /// hand the goal's IK targets as `IkFailure.Unreachable` does, from the last round or its
+        /// retry without the collision push. The hands not `converged` miss, the one with the
+        /// largest error at the seed nearest all the poses and any other at every seed. Where every
+        /// hand has converged, IK reached the poses, but none of its solutions keeps the problem's
+        /// constraints.
+        GoalUnreachable { hands: Tuple<HandResidual> },
+        /// The search drew every sample it may (`PlanOptions.max_samples`) without joining the
+        /// start to the goal: the way is blocked, or too narrow for the samples given.
+        NoPath(),
+        /// A path was found, but no spline along it (fitted, repaired, or with more control points)
+        /// checked collision-free, or followed the start's motion.
+        NoSpline(),
+        /// The time budget ran out first.
+        OutOfTime(),
+    }
+    mirrors batchplan::PlanFailure;
+    from(py); to(py);
     /// The failure in words, as batchplan prints it.
-    fn __str__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(self.native(py)?.to_string())
-    }
-
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(match self {
-            Self::StartCollides { contacts } => {
-                format!(
-                    "PlanFailure.StartCollides(contacts={})",
-                    contacts.bind(py).repr()?
-                )
-            }
-            Self::GoalCollides { contacts } => {
-                format!(
-                    "PlanFailure.GoalCollides(contacts={})",
-                    contacts.bind(py).repr()?
-                )
-            }
-            Self::GoalUnreachable { hands } => {
-                format!(
-                    "PlanFailure.GoalUnreachable(hands={})",
-                    hands.bind(py).repr()?
-                )
-            }
-            Self::NoPath() => "PlanFailure.NoPath()".to_owned(),
-            Self::NoSpline() => "PlanFailure.NoSpline()".to_owned(),
-            Self::OutOfTime() => "PlanFailure.OutOfTime()".to_owned(),
-        })
-    }
+    display(py); representation(py);
 }
 
-impl PlanFailure {
-    /// The failure as batchplan has it.
-    pub(crate) fn native(&self, py: Python<'_>) -> PyResult<batchplan::PlanFailure> {
-        Ok(match self {
-            Self::StartCollides { contacts } => batchplan::PlanFailure::StartCollides {
-                contacts: Field::from_py(contacts.bind(py))?,
-            },
-            Self::GoalCollides { contacts } => batchplan::PlanFailure::GoalCollides {
-                contacts: Field::from_py(contacts.bind(py))?,
-            },
-            Self::GoalUnreachable { hands } => batchplan::PlanFailure::GoalUnreachable {
-                hands: HandResidual::native(hands.bind(py))?,
-            },
-            Self::NoPath() => batchplan::PlanFailure::NoPath,
-            Self::NoSpline() => batchplan::PlanFailure::NoSpline,
-            Self::OutOfTime() => batchplan::PlanFailure::OutOfTime,
-        })
+impl Field for batchplan::PlanFailure {
+    crate::field::hints!(class PlanFailure);
+    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        Ok(PlanFailure::new(py, self)?.into_pyobject(py)?.into_any())
     }
-
-    pub(crate) fn new(py: Python<'_>, f: &batchplan::PlanFailure) -> PyResult<Self> {
-        Ok(match f {
-            batchplan::PlanFailure::StartCollides { contacts } => Self::StartCollides {
-                contacts: contacts.to_py(py)?.unbind(),
-            },
-            batchplan::PlanFailure::GoalCollides { contacts } => Self::GoalCollides {
-                contacts: contacts.to_py(py)?.unbind(),
-            },
-            batchplan::PlanFailure::GoalUnreachable { hands } => Self::GoalUnreachable {
-                hands: HandResidual::tuple(py, hands)?,
-            },
-            batchplan::PlanFailure::NoPath => Self::NoPath(),
-            batchplan::PlanFailure::NoSpline => Self::NoSpline(),
-            batchplan::PlanFailure::OutOfTime => Self::OutOfTime(),
-        })
+    fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        value.cast::<PlanFailure>()?.get().native(value.py())
     }
 }
 
@@ -302,16 +260,8 @@ pub(crate) struct PlanResult {
 }
 
 impl PlanResult {
-    /// A planned path, its control points as `(points, dof)`, or `None` where it has none.
-    fn planned(&self, py: Python<'_>, planned: batchplan::Planned<'_>) -> PyResult<Planned> {
-        Ok(Planned {
-            path: match planned.path {
-                [] => py.None(),
-                cp => field::array(py, cp, &[cp.len() / self.dof, self.dof])?.unbind(),
-            },
-            valid: planned.valid,
-            length: field::shortest(planned.length),
-        })
+    fn path(&self, py: Python<'_>, points: &[f32]) -> PyResult<Py<numpy::PyArrayDyn<f32>>> {
+        Ok(field::ndarray(py, points, &[points.len() / self.dof, self.dof])?.unbind())
     }
 
     /// Problem `problem`, counted from the end where negative, as a sequence counts.
@@ -327,20 +277,35 @@ impl PlanResult {
     }
 
     /// Problem `problem`'s shortest valid path (a `Planned`), or why it has none.
-    fn __getitem__<'py>(&self, py: Python<'py>, problem: isize) -> PyResult<Bound<'py, PyAny>> {
-        use pyo3::IntoPyObjectExt;
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        problem: isize,
+    ) -> PyResult<Either<Planned, PlanFailure>> {
         match self.result.at(self.problem(problem)?) {
-            Ok(planned) => self.planned(py, planned)?.into_bound_py_any(py),
-            Err(why) => PlanFailure::new(py, why)?.into_bound_py_any(py),
+            Ok(planned) => Ok(Either::Left(Planned {
+                path: self.path(py, planned.path)?,
+                valid: planned.valid,
+                length: field::shortest(planned.length),
+            })),
+            Err(why) => Ok(Either::Right(PlanFailure::new(py, why)?)),
         }
     }
 
-    /// Every seed of problem `problem`, in order (`Planned`s): the searched path, then
+    /// Every seed of problem `problem`, in order (`PlanSeed`s): the searched path, then
     /// `PlanOptions.seeds` optimized ones.
-    fn seeds<'py>(&self, py: Python<'py>, problem: isize) -> PyResult<Bound<'py, PyTuple>> {
+    fn seeds<'py>(&self, py: Python<'py>, problem: isize) -> PyResult<Tuple<PlanSeed>> {
         let seeds = self.result.seeds(self.problem(problem)?);
-        let seeds = seeds.map(|seed| self.planned(py, seed));
-        PyTuple::new(py, seeds.collect::<PyResult<Vec<_>>>()?)
+        let seeds = seeds.map(|seed| {
+            Ok(PlanSeed {
+                path: (!seed.path.is_empty())
+                    .then(|| self.path(py, seed.path))
+                    .transpose()?,
+                valid: seed.valid,
+                length: field::shortest(seed.length),
+            })
+        });
+        Tuple::new(py, seeds.collect::<PyResult<Vec<_>>>()?)
     }
 
     fn __repr__(&self) -> String {
@@ -352,22 +317,27 @@ impl PlanResult {
     }
 }
 
-/// A planned path: a problem's answer (`PlanResult[i]`), or one of its seeds
-/// (`PlanResult.seeds`): its path as B-spline control points `(points, dof)` for `Trajectory`, or
-/// `None` for a seed that has none; whether it passed validation, collision-free along it
-/// (`valid`, always for an answer); and its joint-space `length`.
-#[pyclass(module = "batchplan", frozen, get_all)]
-pub(crate) struct Planned {
-    path: Py<PyAny>,
-    valid: bool,
-    length: f64,
+crate::field::data_class! {
+    /// A problem's shortest valid path as B-spline control points `(points, dof)`.
+    #[pyclass(module = "batchplan", frozen, get_all)]
+    pub(crate) struct Planned {
+        path: Py<numpy::PyArrayDyn<f32>>,
+        valid: bool,
+        length: f64,
+    }
+    repr(valid, length);
 }
 
-#[pymethods]
-impl Planned {
-    fn __repr__(&self) -> String {
-        format!("Planned(valid={}, length={})", self.valid, self.length)
+crate::field::data_class! {
+    /// A search or optimization seed. Its path contains control points where the seed found a
+    /// path, including one that failed validation. Its length is in joint space.
+    #[pyclass(module = "batchplan", frozen, get_all)]
+    pub(crate) struct PlanSeed {
+        path: Option<Py<numpy::PyArrayDyn<f32>>>,
+        valid: bool,
+        length: f64,
     }
+    repr(valid, length);
 }
 
 /// Plans a collision-free path for each problem, all in one batch: a search, shortcuts and
@@ -380,13 +350,13 @@ pub(crate) fn plan(
     py: Python<'_>,
     device: &Device,
     worlds: &Worlds,
-    problems: &Bound<'_, PyAny>,
+    problems: Deferred<'_, '_, In<Vec<batchplan::PlanProblem>>>,
     options: Option<&PlanOptions>,
 ) -> PyResult<PlanResult> {
-    let problems = Vec::<batchplan::PlanProblem>::from_py(problems)?;
+    let problems = problems.read()?;
     let options = options.map(|o| o.0).unwrap_or_default();
     let result = py
-        .detach(|| batchplan::plan(&device.device, &worlds.0, &problems, &options))
+        .detach(|| batchplan::plan(&device.device, &worlds.0, &problems.0, &options))
         .or_raise()?;
     Ok(PlanResult {
         result,
@@ -401,6 +371,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PlanFailure>()?;
     m.add_class::<PlanResult>()?;
     m.add_class::<Planned>()?;
+    m.add_class::<PlanSeed>()?;
     m.add_function(wrap_pyfunction!(plan, m)?)?;
     Ok(())
 }

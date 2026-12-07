@@ -2,7 +2,8 @@
 
 Install the distribution `batches` and import `batchplan`. For this checkout, run
 `pip install ./python` from the repository root. The [Python quick start](../README.md#quick-start)
-plans a motion with the bundled robot. The [task guides](README.md) cover the algorithms.
+plans a motion with the bundled robot. The package ships type stubs and `py.typed`.
+The [task guides](README.md) cover the algorithms.
 
 ## Calling the Rust API from Python
 
@@ -41,6 +42,7 @@ assert world[table].name == "table"
 
 Use `result[i]` or iterate in input order. For `plan`, an answer is a `Planned` or a
 `PlanFailure`. For `solve_ik`, it is an `IkSolutions` or `None`. Both support `result.seeds(i)`.
+A successful `Planned.path` is an array. A `PlanSeed.path` can be `None`.
 Use `bp.ik_failures(device, worlds, problems, result)` only when a missed target needs explaining.
 
 Each task returns a tuple of successful plans or a `TaskFailure` for each problem. Read
@@ -83,3 +85,9 @@ Build a hold from a live body with `bp.Held.from_mujoco_body(model, data, name, 
 Descendants are included unless `include_subtree=False`. A mesh geom is approximated by its box.
 When syncing the held scene, exclude the held body's name for a subtree or its geom names for
 one link. The call returns the world and a mapping from MuJoCo geom IDs to obstacle IDs.
+
+## Working on the bindings
+
+Regenerate stubs after binding changes with `cd python && uv run python ../scripts/stubs.py`.
+The generator reads the built module, Rust signatures and PyO3’s inspection types for `In<T>`
+and `Out<T>`. Only dynamic signatures need entries in `scripts/stubs.toml`.

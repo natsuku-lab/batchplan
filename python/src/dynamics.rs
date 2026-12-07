@@ -5,7 +5,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::error::OrRaise;
-use crate::field::{Field, value_class};
+use crate::field::{In, value_class};
 use crate::world::Obstacle;
 
 value_class! {
@@ -46,14 +46,14 @@ value_class! {
         #[pyo3(signature = (mass, centre_of_mass = None, inertia = None))]
         fn new(
             mass: f32,
-            centre_of_mass: Option<&Bound<'_, PyAny>>,
-            inertia: Option<&Bound<'_, PyAny>>,
+            centre_of_mass: Option<In<Vec3>>,
+            inertia: Option<In<Mat3>>,
         ) -> PyResult<Self> {
-            let centre = centre_of_mass.map(Vec3::from_py).transpose()?;
+            let centre = centre_of_mass.map(|v| v.0);
             Ok(Self(batchplan::Inertial {
                 mass,
                 centre_of_mass: centre.unwrap_or(Vec3::ZERO),
-                inertia: inertia.map(Mat3::from_py).transpose()?.unwrap_or(Mat3::ZERO),
+                inertia: inertia.map(|v| v.0).unwrap_or(Mat3::ZERO),
             }))
         }
 

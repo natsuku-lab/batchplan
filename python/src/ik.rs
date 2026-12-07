@@ -1,12 +1,15 @@
 //! Inverse kinematics.
 
+use numpy::PyArrayDyn;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
 use crate::device::{CollisionWeights, Device, Worlds};
 use crate::error::OrRaise;
-use crate::field::{self, Field, tuple_field, value_class};
+use crate::field::{
+    self, ArrayLike, Deferred, In, Out, Tuple, data_class, mirror_enum, tuple_field, value_class,
+};
 
 value_class! {
     /// How `solve_ik` searches.
@@ -93,7 +96,7 @@ value_class! {
         #[pyo3(signature = (world, target = None, **changes))]
         fn new(
             world: usize,
-            target: Option<&Bound<'_, PyAny>>,
+            target: Option<Deferred<'_, '_, In<Vec<Option<batchplan::Pose>>>>>,
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
             let targets_too = changes.is_some_and(|c| c.contains("targets").unwrap_or(false));
@@ -108,7 +111,7 @@ value_class! {
                 ..batchplan::IkProblem::new(batchplan::Pose::IDENTITY)
             };
             problem.targets = match target {
-                Some(t) => Vec::from_py(t)?,
+                Some(t) => t.read()?.0,
                 None => vec![],
             };
             Ok(Self(Self::changed(problem, changes)?))
@@ -151,10 +154,10 @@ impl IkResult {
 
     /// How each seed of problem `problem` ended, in order (`IkSeed`s): seed 0 from the
     /// problem's seed or the robot's default configuration.
-    fn seeds<'py>(&self, py: Python<'py>, problem: isize) -> PyResult<Bound<'py, PyTuple>> {
+    fn seeds<'py>(&self, py: Python<'py>, problem: isize) -> PyResult<Tuple<IkSeed>> {
         let seeds = self.result.seeds(self.problem(problem)?).map(|seed| {
             Ok(IkSeed {
-                q: field::array(py, seed.q, &[seed.q.len()])?.unbind(),
+                q: field::ndarray(py, seed.q, &[seed.q.len()])?.unbind(),
                 position_error: field::shortest(seed.position_error),
                 rotation_error: field::shortest(seed.rotation_error),
                 world_clearance: field::shortest(seed.world_clearance),
@@ -162,7 +165,7 @@ impl IkResult {
                 success: seed.success,
             })
         });
-        PyTuple::new(py, seeds.collect::<PyResult<Vec<_>>>()?)
+        Tuple::new(py, seeds.collect::<PyResult<Vec<_>>>()?)
     }
 
     fn __repr__(&self) -> String {
@@ -197,18 +200,23 @@ impl IkSolutions {
 impl IkSolutions {
     /// The solution with the most obstacle clearance.
     #[getter]
-    fn best<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    fn best<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArrayDyn<f32>>> {
         let q = self.of().best();
-        field::array(py, q, &[q.len()])
+        field::ndarray(py, q, &[q.len()])
     }
 
     /// The solution nearest `q` (Euclidean in joint space), which keeps a small move on the same
     /// IK branch: from the robot's current state, the one to go to.
-    fn nearest<'py>(&self, py: Python<'py>, q: &Bound<'_, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    fn nearest<'py>(
+        &self,
+        py: Python<'py>,
+        q: ArrayLike<'_, '_>,
+    ) -> PyResult<Bound<'py, PyArrayDyn<f32>>> {
+        let q = &q.0;
         let solutions = self.of();
         let q = field::floats_of(q, solutions.best().len(), "a configuration")?;
         let nearest = solutions.nearest(&q);
-        field::array(py, nearest, &[nearest.len()])
+        field::ndarray(py, nearest, &[nearest.len()])
     }
 
     fn __repr__(&self) -> String {
@@ -221,75 +229,48 @@ impl IkSolutions {
     }
 }
 
-/// How one seed of a problem ended (`IkResult.seeds`): its configuration `q`, its errors from
-/// the targets (meters and radians, the worst over the targeted hands), its clearances from the
-/// world and between the robot's own links (meters), and whether it is a solution (`success`:
-/// within both tolerances, collision-free).
-#[pyclass(module = "batchplan", frozen, get_all)]
-pub(crate) struct IkSeed {
-    q: Py<PyAny>,
-    position_error: f64,
-    rotation_error: f64,
-    world_clearance: f64,
-    self_clearance: f64,
-    success: bool,
+crate::field::data_class! {
+    /// How one seed of a problem ended (`IkResult.seeds`): its configuration `q`, its errors from
+    /// the targets (meters and radians, the worst over the targeted hands), its clearances from the
+    /// world and between the robot's own links (meters), and whether it is a solution (`success`:
+    /// within both tolerances, collision-free).
+    #[pyclass(module = "batchplan", frozen, get_all)]
+    pub(crate) struct IkSeed {
+        q: Py<PyArrayDyn<f32>>,
+        position_error: f64,
+        rotation_error: f64,
+        world_clearance: f64,
+        self_clearance: f64,
+        success: bool,
+    }
+    repr(position_error, rotation_error, world_clearance, success);
 }
 
-#[pymethods]
-impl IkSeed {
-    fn __repr__(&self) -> String {
-        format!(
-            "IkSeed(position_error={}, rotation_error={}, world_clearance={}, success={})",
-            self.position_error, self.rotation_error, self.world_clearance, self.success
-        )
+data_class! {
+    /// A targeted hand and its errors at the configuration that came nearest. For a tracked hand on
+    /// a tool path, this is the last iterate of its solve, together with the tracked hands it
+    /// shares joints with. A hand that holds the object with the path's hand stays where the step
+    /// began unless every tracked hand reached its pose. For IK, the nearest seeds are chosen as
+    /// `IkFailure.Unreachable` describes. For a hand under a tool path's `PoseTolerance`, both
+    /// errors count the slack of its bands and the whole of its free axes, so a hand within its
+    /// bands can read far from its target: `converged` is the test, each constrained axis within
+    /// its band to the IK's tolerances.
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) struct HandResidual(batchplan::HandResidual);
+    read(this, _py) {
+        /// Index in the robot's end effectors.
+        hand: usize = this.0.hand.0,
+        /// The target of the frame measured: the hand's IK frame, or its tool offset where one is
+        /// given. On a tool path, interpolated between its waypoints.
+        target: crate::world::Pose = crate::world::Pose(this.0.target),
+        /// Euclidean position error in meters over all axes.
+        position_error: f32,
+        /// Angular distance in radians over all axes.
+        rotation_error: f32,
+        /// Whether the constrained axes meet the IK's tolerances: on a tool path, for a tracked
+        /// hand, whether it could have taken the step.
+        converged: bool,
     }
-}
-
-/// A targeted hand and its errors at the configuration that came nearest. For a tracked hand
-/// on a tool path, this is the last iterate of its solve, together with the tracked hands it
-/// shares joints with. A hand that holds the object with the path's hand stays where the step
-/// began unless every tracked hand reached its pose. For IK, the nearest seeds are chosen as
-/// `IkFailure.Unreachable` describes. For a hand under a tool path's
-/// `PoseTolerance`, both errors count the slack of its bands and the whole of its free axes, so a
-/// hand within its bands can read far from its target: `converged` is the test, each constrained
-/// axis within its band to the IK's tolerances.
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) struct HandResidual(batchplan::HandResidual);
-
-#[pymethods]
-impl HandResidual {
-    /// Index in the robot's end effectors.
-    #[getter]
-    fn hand(&self) -> usize {
-        self.0.hand.0
-    }
-
-    /// The target of the frame measured: the hand's IK frame, or its tool offset where one is
-    /// given. On a tool path, interpolated between its waypoints.
-    #[getter]
-    fn target(&self) -> crate::world::Pose {
-        crate::world::Pose(self.0.target)
-    }
-
-    /// Euclidean position error in meters over all axes.
-    #[getter]
-    fn position_error(&self) -> f32 {
-        self.0.position_error
-    }
-
-    /// Angular distance in radians over all axes.
-    #[getter]
-    fn rotation_error(&self) -> f32 {
-        self.0.rotation_error
-    }
-
-    /// Whether the constrained axes meet the IK's tolerances: on a tool path, for a tracked hand,
-    /// whether it could have taken the step.
-    #[getter]
-    fn converged(&self) -> bool {
-        self.0.converged
-    }
-
     fn __repr__(&self) -> String {
         let h = &self.0;
         format!(
@@ -300,14 +281,6 @@ impl HandResidual {
 }
 
 impl HandResidual {
-    /// `hands` as a tuple.
-    pub(crate) fn tuple(
-        py: Python<'_>,
-        hands: &[batchplan::HandResidual],
-    ) -> PyResult<Py<PyTuple>> {
-        Ok(PyTuple::new(py, hands.iter().cloned().map(Self))?.unbind())
-    }
-
     /// The hands of `tuple` as batchplan has them.
     pub(crate) fn native(tuple: &Bound<'_, PyTuple>) -> PyResult<Vec<batchplan::HandResidual>> {
         let hands = tuple.iter().map(|h| Ok(h.cast::<Self>()?.get().0.clone()));
@@ -315,80 +288,54 @@ impl HandResidual {
     }
 }
 
-/// Why a problem of an `IkResult` has no solution.
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) enum IkFailure {
-    /// No seed reaches the targets within the tolerances, even without the push away from
-    /// obstacles. A target may be beyond the arm's reach or a joint limit, or need more seeds
-    /// or iterations. The seeds of diagnosis's solve without the push give the errors. `hands`
-    /// gives each targeted hand, in hand order, at the seed nearest the targets (the least largest
-    /// position error over the hands plus half a meter per radian of largest rotation error), but
-    /// a hand not `converged` there, other than the one of those that misses most, at the seed
-    /// nearest its own target of those where it is `converged`, where any is. So at least one hand
-    /// is not `converged`, and those not `converged` miss, the one with the largest error of those
-    /// that miss at the seed nearest all the targets and any other at every seed.
-    Unreachable { hands: Py<PyTuple> },
-    /// Seeds reach the targets, but only in collision: what the one with the most clearance
-    /// collides with, nearest first. A link against what a hand holds (`RobotPart.Held`) may
-    /// be of a hand that works on it: name that hand's links (`Robot.hand_links`) in the hold's
-    /// `Held.touch_links`, and they may touch it.
-    Collides { contacts: Py<PyAny> },
-    /// No seed in the result reached the targets, but a seed reached them collision-free without
-    /// the push away from obstacles. `hands` gives the original hand errors as for `Unreachable`.
-    /// `configuration` gives the joint values in robot order of the reaching seed with the greatest
-    /// minimum world and self clearance. Use it as a joint goal or IK seed.
-    ReachedWithoutPush {
-        hands: Py<PyTuple>,
-        configuration: Py<PyAny>,
-    },
-}
+impl crate::field::Mirror for Tuple<HandResidual> {
+    type Native = Vec<batchplan::HandResidual>;
 
-impl IkFailure {
-    /// The failure as batchplan has it.
-    fn native(&self, py: Python<'_>) -> PyResult<batchplan::IkFailure> {
-        Ok(match self {
-            Self::Unreachable { hands } => batchplan::IkFailure::Unreachable {
-                hands: HandResidual::native(hands.bind(py))?,
-            },
-            Self::Collides { contacts } => batchplan::IkFailure::Collides {
-                contacts: Field::from_py(contacts.bind(py))?,
-            },
-            Self::ReachedWithoutPush {
-                hands,
-                configuration,
-            } => batchplan::IkFailure::ReachedWithoutPush {
-                hands: HandResidual::native(hands.bind(py))?,
-                configuration: field::floats(configuration.bind(py))?,
-            },
-        })
+    fn from_native(py: Python<'_>, value: &Self::Native) -> PyResult<Self> {
+        Tuple::new(py, value.iter().cloned().map(HandResidual))
+    }
+    fn native(&self, py: Python<'_>) -> PyResult<Self::Native> {
+        HandResidual::native(self.bind(py))
+    }
+    fn repr(&self, py: Python<'_>) -> PyResult<String> {
+        Ok(self.bind(py).repr()?.to_string())
     }
 }
 
-#[pymethods]
-impl IkFailure {
+mirror_enum! {
+    /// Why a problem of an `IkResult` has no solution.
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) enum IkFailure {
+        /// No seed reaches the targets within the tolerances, even without the push away from
+        /// obstacles. A target may be beyond the arm's reach or a joint limit, or need more seeds
+        /// or iterations. The seeds of diagnosis's solve without the push give the errors. `hands`
+        /// gives each targeted hand, in hand order, at the seed nearest the targets (the least
+        /// largest position error over the hands plus half a meter per radian of largest rotation
+        /// error), but a hand not `converged` there, other than the one of those that misses most,
+        /// at the seed nearest its own target of those where it is `converged`, where any is. So at
+        /// least one hand is not `converged`, and those not `converged` miss, the one with the
+        /// largest error of those that miss at the seed nearest all the targets and any other at
+        /// every seed.
+        Unreachable { hands: Tuple<HandResidual> },
+        /// Seeds reach the targets, but only in collision: what the one with the most clearance
+        /// collides with, nearest first. A link against what a hand holds (`RobotPart.Held`) may
+        /// be of a hand that works on it: name that hand's links (`Robot.hand_links`) in the hold's
+        /// `Held.touch_links`, and they may touch it.
+        Collides { contacts: Out<Vec<batchplan::Contact>> },
+        /// No seed in the result reached the targets, but a seed reached them collision-free
+        /// without the push away from obstacles. `hands` gives the original hand errors as for
+        /// `Unreachable`. `configuration` gives the joint values in robot order of the reaching
+        /// seed with the greatest minimum world and self clearance. Use it as a joint goal or IK
+        /// seed.
+        ReachedWithoutPush {
+            hands: Tuple<HandResidual>,
+            configuration: Out<Vec<f32>>,
+        },
+    }
+    mirrors batchplan::IkFailure;
+    from(py); to(py);
     /// The failure in words, as batchplan prints it.
-    fn __str__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(self.native(py)?.to_string())
-    }
-
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(match self {
-            Self::Unreachable { hands } => {
-                format!("IkFailure.Unreachable(hands={})", hands.bind(py).repr()?)
-            }
-            Self::Collides { contacts } => {
-                format!("IkFailure.Collides(contacts={})", contacts.bind(py).repr()?)
-            }
-            Self::ReachedWithoutPush {
-                hands,
-                configuration,
-            } => format!(
-                "IkFailure.ReachedWithoutPush(hands={}, configuration={})",
-                hands.bind(py).repr()?,
-                configuration.bind(py).repr()?
-            ),
-        })
-    }
+    display(py); representation(py);
 }
 
 /// Collision-free IK from many seeds per problem, all in one batch. A problem with a target past
@@ -402,13 +349,13 @@ pub(crate) fn solve_ik(
     py: Python<'_>,
     device: &Device,
     worlds: &Worlds,
-    problems: &Bound<'_, PyAny>,
+    problems: Deferred<'_, '_, In<Vec<batchplan::IkProblem>>>,
     options: Option<&IkOptions>,
 ) -> PyResult<IkResult> {
-    let problems = Vec::<batchplan::IkProblem>::from_py(problems)?;
+    let problems = problems.read()?;
     let options = options.map(|o| o.0).unwrap_or_default();
     let result = py
-        .detach(|| batchplan::solve_ik(&device.device, &worlds.0, &problems, &options))
+        .detach(|| batchplan::solve_ik(&device.device, &worlds.0, &problems.0, &options))
         .or_raise()?;
     Ok(IkResult { result })
 }
@@ -426,38 +373,20 @@ pub(crate) fn failures<'py>(
     py: Python<'py>,
     device: &Device,
     worlds: &Worlds,
-    problems: &Bound<'_, PyAny>,
+    problems: Deferred<'_, 'py, In<Vec<batchplan::IkProblem>>>,
     result: &IkResult,
     options: Option<&IkOptions>,
-) -> PyResult<Bound<'py, PyTuple>> {
-    let problems = Vec::<batchplan::IkProblem>::from_py(problems)?;
+) -> PyResult<Tuple<Option<IkFailure>>> {
+    let problems = problems.read()?;
     let options = options.map(|o| o.0).unwrap_or_default();
     let (device, worlds, result) = (&device.device, &worlds.0, &result.result);
     let failures = py
-        .detach(|| batchplan::ik::failures(device, worlds, &problems, result, &options))
+        .detach(|| batchplan::ik::failures(device, worlds, &problems.0, result, &options))
         .or_raise()?;
-    let mirrored = failures.into_iter().map(|f| {
-        f.map(|f| {
-            Ok(match f {
-                batchplan::IkFailure::Unreachable { hands } => IkFailure::Unreachable {
-                    hands: HandResidual::tuple(py, &hands)?,
-                },
-                batchplan::IkFailure::Collides { contacts } => IkFailure::Collides {
-                    contacts: contacts.to_py(py)?.unbind(),
-                },
-                batchplan::IkFailure::ReachedWithoutPush {
-                    hands,
-                    configuration,
-                } => IkFailure::ReachedWithoutPush {
-                    hands: HandResidual::tuple(py, &hands)?,
-                    configuration: field::array(py, &configuration, &[configuration.len()])?
-                        .unbind(),
-                },
-            })
-        })
-        .transpose()
-    });
-    PyTuple::new(py, mirrored.collect::<PyResult<Vec<_>>>()?)
+    let mirrored = failures
+        .iter()
+        .map(|f| f.as_ref().map(|f| IkFailure::new(py, f)).transpose());
+    Tuple::new(py, mirrored.collect::<PyResult<Vec<_>>>()?)
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

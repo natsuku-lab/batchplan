@@ -1,32 +1,23 @@
 //! Checking configurations against the robot's own geometry rather than its collision spheres.
 
 use pyo3::prelude::*;
-use pyo3::types::PyTuple;
 
 use crate::error::OrRaise;
-use crate::field::{self, Field};
+use crate::field::{self, ArrayLike, In, Tuple, data_class};
 use crate::robot::Robot;
 
-/// A configuration's clearances in meters, 1e30 where there is nothing to measure: the meshes' from
-/// `MeshModel.clearance`, zero where they touch or overlap; the collision spheres' from
-/// `Device.clearance`, negative where they overlap.
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) struct Clearance(pub(crate) batchplan::Clearance);
-
-#[pymethods]
-impl Clearance {
-    /// From the links to the world's obstacles.
-    #[getter]
-    fn world(&self) -> f64 {
-        field::shortest(self.0.world)
+data_class! {
+    /// A configuration's clearances in meters, 1e30 where there is nothing to measure: the meshes'
+    /// from `MeshModel.clearance`, zero where they touch or overlap; the collision spheres' from
+    /// `Device.clearance`, negative where they overlap.
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) struct Clearance(pub(crate) batchplan::Clearance);
+    read(this, _py) {
+        /// From the links to the world's obstacles.
+        world: f64 = field::shortest(this.0.world),
+        /// Between the link pairs checked for self-collision.
+        self_collision: f64 = field::shortest(this.0.self_collision),
     }
-
-    /// Between the link pairs checked for self-collision.
-    #[getter]
-    fn self_collision(&self) -> f64 {
-        field::shortest(self.0.self_collision)
-    }
-
     fn __repr__(&self) -> String {
         format!(
             "Clearance(world={}, self_collision={})",
@@ -69,17 +60,16 @@ impl MeshModel {
     fn clearance<'py>(
         &self,
         py: Python<'py>,
-        worlds: &Bound<'_, PyAny>,
-        item_world: &Bound<'_, PyAny>,
-        q: &Bound<'_, PyAny>,
-    ) -> PyResult<Bound<'py, PyTuple>> {
-        let worlds = Vec::<batchplan::World>::from_py(worlds)?;
-        let item_world = Vec::<batchplan::WorldId>::from_py(item_world)?;
+        worlds: In<Vec<batchplan::World>>,
+        item_world: In<Vec<batchplan::WorldId>>,
+        q: ArrayLike<'_, '_>,
+    ) -> PyResult<Tuple<Clearance>> {
+        let q = &q.0;
         let q = field::rows(q, self.dof, "q")?;
         let clearances = py
-            .detach(|| self.model.clearance(&worlds, &item_world, &q))
+            .detach(|| self.model.clearance(&worlds.0, &item_world.0, &q))
             .or_raise()?;
-        PyTuple::new(py, clearances.into_iter().map(Clearance))
+        Tuple::new(py, clearances.into_iter().map(Clearance))
     }
 
     fn __repr__(&self) -> String {

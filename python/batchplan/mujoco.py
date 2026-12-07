@@ -61,7 +61,7 @@ def observe_grasp(
     contacts = data.contact
     pairs = contacts.geom
     active = contacts.efc_address >= 0
-    touching = set()
+    touching: set[str] = set()
     for pad_col, other_col in ((0, 1), (1, 0)):
         hits = active & np.isin(pairs[:, pad_col], list(names)) & (pairs[:, other_col] >= 0)
         for pair in pairs[hits]:

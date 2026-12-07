@@ -14,6 +14,7 @@ note: >-
   structs named below.
 files:
   - src/**
+  - datagen/src/**
 rule:
   kind: attribute_item
   regex: 'non_exhaustive'
@@ -26,7 +27,7 @@ rule:
       - kind: enum_item
         has:
           field: name
-          regex: '^(IkFailure|PlanFailure|ToolPathStop|RestFailure|FollowStatus|ServoStatus|TaskStep|CandidateStop|Contact|RobotPart|WorldPart)$'
+          regex: '^(IkFailure|PlanFailure|ToolPathStop|RestFailure|FollowStatus|ServoStatus|TaskStep|CandidateStop|Contact|RobotPart|WorldPart|PairMeshes|Origin)$'
       - kind: struct_item
         has:
           field: name

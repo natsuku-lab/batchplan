@@ -105,6 +105,10 @@ jobs:
       - run: uv run pytest
         env:
           BATCHPLAN_REQUIRE_GPU: 1
+      # The stubs are what scripts/stubs.py writes from the built module, held to it by stubtest;
+      # basedpyright checks the package, the oracle and tests/test_typing.py.
+      - run: uv run python ../scripts/stubs.py --check
+      - run: uv run basedpyright
 
   # The WGSL kernels run on Mesa's llvmpipe, a Vulkan driver on the CPU, so the GPU tests run too.
   test:

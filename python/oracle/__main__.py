@@ -12,11 +12,12 @@ import argparse
 import json
 import sys
 from dataclasses import asdict
+from pathlib import Path
 
 from oracle import duo
 from oracle.description import Description
 from oracle.oracle import Oracle
-from oracle.tasks import TASKS, Result, run
+from oracle.tasks import TASKS, Result, Task, run
 
 # Tasks that fail for a reason in the library: the finding's name, as the report names it.
 EXPECTED: dict[str, str] = {}
@@ -67,7 +68,10 @@ def summary(results: list[Result]) -> str:
 
 
 def main(
-    tasks: dict, description: Description, expected: dict[str, str], alias: dict | None = None
+    tasks: dict[str, tuple[str, Path, Task]],
+    description: Description,
+    expected: dict[str, str],
+    alias: dict[str, tuple[str, int]] | None = None,
 ) -> int:
     """Runs the tasks asked for; non-zero when any run fails.
 
@@ -86,7 +90,7 @@ def main(
     args = parser.parse_args()
 
     asked = args.task or list(tasks)
-    plan = []
+    plan: list[tuple[str, int]] = []
     for given in asked:
         key = names.get(given, given)
         if key in alias:
@@ -102,7 +106,7 @@ def main(
     robot = description.load()
     results: list[Result] = []
     for device in devices:
-        oracles: dict = {}
+        oracles: dict[Path, Oracle] = {}
         for key, seeds in plan:
             scene = tasks[key][1]
             if scene not in oracles:
@@ -116,7 +120,7 @@ def main(
     print()
     print(summary(results))
     if args.json:
-        with open(args.json, "w") as out:
+        with Path(args.json).open("w") as out:
             json.dump([asdict(r) for r in results], out, indent=2)
     return 0 if all(r.success for r in results) else 1
 
