@@ -608,7 +608,7 @@ pub fn plan(
 /// that keep each at its grasp among its constraints, once the hold and its ends are checked: a
 /// start or a configuration goal with a hand off its grasp, or a pose goal that puts one off it,
 /// is an `Error::Input` of this problem's. Out of line, so that `plan` is the code it is without
-/// hands that hold together, which few calls have.
+/// hands that hold together, which few calls have, as `ik::hands_placed` says.
 #[inline(never)]
 fn hands_pinned<'a>(robot: &Robot, problems: &'a [PlanProblem]) -> Result<Cow<'a, [PlanProblem]>> {
     let together = |p: &PlanProblem| p.holding.as_ref().is_some_and(|held| !held.also.is_empty());

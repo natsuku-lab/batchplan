@@ -42,6 +42,22 @@ fn off_segment(p: Vec3, a: Vec3, b: Vec3) -> f32 {
     p.distance(a + (b - a) * t)
 }
 
+/// The angle from `r` to the turn from `a` to `b`: to the nearest of a thousand and one rotations
+/// spread evenly along it, so at most a two-thousandth of the turn more than the angle to the turn.
+fn off_turn(r: Quat, a: Quat, b: Quat) -> f32 {
+    let along = (0..=1000).map(|k| r.angle_between(a.slerp(b, k as f32 / 1000.0)));
+    along.fold(f32::INFINITY, f32::min)
+}
+
+/// What a contact is between, without how far.
+fn named(c: &Contact) -> String {
+    let mut c = c.clone();
+    if let Contact::World { distance, .. } | Contact::SelfCollision { distance, .. } = &mut c {
+        *distance = 0.0;
+    }
+    format!("{c:?}")
+}
+
 #[test]
 fn a_straight_line_is_followed_within_its_precision() {
     let robot = common::panda().unwrap();
@@ -560,6 +576,112 @@ fn every_device_follows_paths_alike() {
         assert_eq!(other.paths, results[0].paths);
     }
     assert!(results[0].fraction.iter().all(|&f| f == 1.0));
+}
+
+/// A plain path, of one hand with no tool offset or tolerance, is followed by a search of its own;
+/// the search for the rest (`ToolPath::also`, `tool_offset`, `tolerance`), which a tool offset of
+/// identity sends a plain path to, holds each pose by bands per axis where the plain one holds it
+/// by a distance and an angle. The two follow a plain path alike: moves and pours covered whole,
+/// the hand within the path's precision of its line and of its turn, a covered path ending turned
+/// as far as it asks (each with a milliradian more, as the other tests allow the sampled spline
+/// between the points a follower checks), and a path stopped where the other stops it, meeting
+/// what the other meets.
+#[test]
+fn the_general_follower_follows_a_plain_path_as_the_plain_one_does() {
+    let robot = common::panda().unwrap();
+    let q = robot.default_q();
+    let start = robot.ee_pose(q, Hand(0));
+    let mut rng = Rng::new(5);
+    let mut direction = || Vec3::new(rng.normal(), rng.normal(), rng.normal()).normalize();
+    let mut ends: Vec<Pose> = (0..16)
+        .map(|_| Pose::new(start.position + direction() * 0.1, start.rotation))
+        .collect();
+    let pours = (0..16).map(|_| {
+        let turn = Quat::from_axis_angle(direction(), 0.5);
+        Pose::new(start.position + direction() * 0.003, turn * start.rotation)
+    });
+    ends.extend(pours);
+    ends.push(Pose::new(start.position - 0.2 * Vec3::Z, start.rotation));
+    let mut plain: Vec<ToolPath> = ends.iter().map(|&end| path(&robot, vec![end])).collect();
+    // The last runs into a slab across the hand's way down, in a world of its own.
+    plain.last_mut().unwrap().world = WorldId(1);
+    let general: Vec<ToolPath> = plain
+        .iter()
+        .map(|p| ToolPath {
+            tool_offset: Some(Pose::IDENTITY),
+            ..p.clone()
+        })
+        .collect();
+    let slab = Obstacle::cuboid(start.position - 0.12 * Vec3::Z, Vec3::new(0.15, 0.15, 0.01));
+    let scenes = [World::default(), World::new(vec![slab])];
+    let o = ToolPathOptions::default();
+    for device in common::devices(&robot) {
+        let name = device.name();
+        let worlds = device.upload(&scenes).unwrap();
+        let by_plain = batchplan::follow(&device, &worlds, &plain, &o).unwrap();
+        let by_general = batchplan::follow(&device, &worlds, &general, &o).unwrap();
+        for result in [&by_plain, &by_general] {
+            let slabbed = ends.len() - 1;
+            assert!(
+                result.fraction[..slabbed].iter().all(|&f| f == 1.0),
+                "{name}: {:?}",
+                result.stopped
+            );
+            assert!(
+                matches!(
+                    result.stopped[slabbed],
+                    Some(ToolPathStop::Collision { .. })
+                ),
+                "{name}: the slab stops the way down: {:?}",
+                result.stopped[slabbed]
+            );
+            let followed = ends.iter().zip(&result.paths).zip(&result.fraction);
+            for ((end, control_points), &fraction) in followed {
+                let poses = hand_poses(&robot, control_points);
+                for pose in &poses {
+                    let off = off_segment(pose.position, start.position, end.position);
+                    assert!(off <= o.precision + 1e-4, "{name}: {off} m off the line");
+                    let off = off_turn(pose.rotation, start.rotation, end.rotation);
+                    assert!(
+                        off <= o.rotation_precision + 1e-3,
+                        "{name}: {off} rad off the turn"
+                    );
+                }
+                let short = poses.last().unwrap().rotation.angle_between(end.rotation);
+                assert!(
+                    fraction < 1.0 || short <= o.rotation_precision + 1e-3,
+                    "{name}: a covered path ends {short} rad short of its turn"
+                );
+            }
+        }
+        // Both cover the path's poses a step at a time, so each stops at the same one, exactly.
+        // Each reaches it by its own IK, whose configurations differ in their last bits (their
+        // control points do), so what the slab's stop meets is compared by name, sorted so that a
+        // near tie cannot swap two, and its distance to a tenth of a millimeter.
+        assert_eq!(by_plain.fraction, by_general.fraction, "{name}");
+        let met = |result: &ToolPathResult| {
+            let mut met: Vec<(String, f32)> = result.contacts[ends.len() - 1]
+                .iter()
+                .map(|c| (named(c), c.distance()))
+                .collect();
+            met.sort_by(|a, b| a.0.cmp(&b.0));
+            met
+        };
+        let (by_plain, by_general) = (met(&by_plain), met(&by_general));
+        assert!(
+            !by_plain.is_empty(),
+            "{name}: the slab's stop meets nothing"
+        );
+        assert_eq!(by_plain.len(), by_general.len(), "{name}");
+        let pairs = by_plain.iter().zip(&by_general);
+        for ((plain, at), (general, by)) in pairs {
+            assert_eq!(plain, general, "{name}");
+            assert!(
+                (at - by).abs() <= 1e-4,
+                "{name}: {plain} at {at} m and {by} m"
+            );
+        }
+    }
 }
 
 #[test]

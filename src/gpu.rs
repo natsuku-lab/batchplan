@@ -2254,6 +2254,7 @@ struct Kernels {
 
 /// Separate shader module and pipelines for worlds with guarded touches, so unguarded worlds keep
 /// their shader byte-for-byte free of guard code.
+// Unmeasured; `a_guard_no_check_reads_leaves_every_result_as_it_was` holds it to the unguarded one.
 struct GuardedChecks {
     module: wgpu::ShaderModule,
     checks: Checks,

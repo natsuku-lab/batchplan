@@ -460,7 +460,8 @@ impl LinkSets {
     }
 
     /// Whether `link` may touch obstacle `obstacle` freely (binary touch). Links beyond those the
-    /// sets were built for, such as an object attached since, touch nothing.
+    /// sets were built for, such as an object attached since, touch nothing. In line, as
+    /// [`sphere_distance`] says.
     #[inline(always)]
     pub(crate) fn contains(&self, obstacle: usize, link: usize) -> bool {
         let word = link / 64;
@@ -823,6 +824,14 @@ impl Obstacle {
     }
 }
 
+// In line, as the checks' other lookups are (the distances below, `contains` here and
+// `sdf::grid_value`), measured together. With all of them left to the compiler, one thread's
+// `Device::clearance` among tabletops and a distance grid, which reaches `contains` and
+// `grid_value`, took 0.5% to 1.9% longer on a Ryzen AI Max+ 395 at one codegen unit and at
+// sixteen, and up to 4% on an M3 Max, its builds unrecorded; `Device::contacts` there, which
+// reaches the distances below but `sdf_distance` too, took 1.8 times as long on the Ryzen and 1.3
+// times on the M3 Max at sixteen units, and on the Ryzen 5% less at one. `sdf::grid_distance`,
+// which IK and `evaluate` reach through `sdf_distance`, and `cpu::rot_log` carry their own.
 #[inline(always)]
 pub(crate) fn sphere_distance(center: Vec3, radius: f32, p: Vec3) -> (f32, Vec3) {
     let v = p - center;
@@ -830,7 +839,8 @@ pub(crate) fn sphere_distance(center: Vec3, radius: f32, p: Vec3) -> (f32, Vec3)
     (len - radius, if len > 1e-9 { v / len } else { Vec3::Z })
 }
 
-/// Must stay in sync with `obstacle_distance` in kernels.wgsl.
+/// Must stay in sync with `obstacle_distance` in kernels.wgsl. In line, as [`sphere_distance`]
+/// says.
 #[inline(always)]
 pub(crate) fn box_distance(r: Mat3, center: Vec3, half: Vec3, p: Vec3) -> (f32, Vec3) {
     let lp = r.transpose() * (p - center);
@@ -850,7 +860,8 @@ pub(crate) fn box_distance(r: Mat3, center: Vec3, half: Vec3, p: Vec3) -> (f32, 
     (d, r * gl)
 }
 
-/// Must stay in sync with `obstacle_distance` in kernels.wgsl.
+/// Must stay in sync with `obstacle_distance` in kernels.wgsl. In line, as [`sphere_distance`]
+/// says.
 #[inline(always)]
 pub(crate) fn cylinder_distance(
     r: Mat3,
@@ -900,14 +911,16 @@ pub(crate) fn frame(rotation: Quat) -> Mat3 {
     Mat3::from_quat(unit(rotation))
 }
 
-/// Must stay in sync with `obstacle_distance` in kernels.wgsl.
+/// Must stay in sync with `obstacle_distance` in kernels.wgsl. In line with
+/// [`sdf::grid_distance`], which it wraps; unmeasured on its own.
 #[inline(always)]
 pub(crate) fn sdf_distance(r: Mat3, center: Vec3, grid: &SdfGrid, p: Vec3) -> (f32, Vec3) {
     let (d, g) = sdf::grid_distance(grid, r.transpose() * (p - center));
     (d, r * g)
 }
 
-/// Must stay in sync with `obstacle_distance` in kernels.wgsl.
+/// Must stay in sync with `obstacle_distance` in kernels.wgsl. In line, as [`sphere_distance`]
+/// says.
 #[inline(always)]
 pub(crate) fn capsule_distance(
     r: Mat3,

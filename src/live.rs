@@ -920,6 +920,9 @@ pub fn servo(
 /// velocities that best move the hand at `twist` within what each joint may be asked
 /// ([`in_place_of`]), none at the target; and the [`share`] of `twist` they give the hand (`None`
 /// at the target). Out of line, so the solve's buffers take no room in [`servo`]'s frame.
+// With it, `slowed_for` and `joint_step` left to the compiler, the `servo_step` example's steps
+// without spheres took 1% to 2% longer on an M3 Max and its slowing steps 1% on a Ryzen AI Max+
+// 395, at one codegen unit; at sixteen, none.
 #[inline(never)]
 fn full_speed(
     robot: &Robot,
@@ -1032,7 +1035,7 @@ fn share(jacobian: &[f32], qdot: &[f32], twist: &[f32; 6]) -> Option<f32> {
 /// What a step slows or halts for: what the robot comes within `slow_within` of at the
 /// configuration of `path`, the braking path from the state it would command at full speed, that
 /// comes nearest: by its clearances `world`, or where the robot's own links halt it, the lesser of
-/// those and `own`. Out of line, since most steps do neither.
+/// those and `own`. Out of line, since most steps do neither, as [`full_speed`] says.
 #[inline(never)]
 fn slowed_for(
     device: &Device,
@@ -1165,7 +1168,8 @@ fn alone(change: f32, amax: f32, jmax: f32, dt: f32) -> f32 {
 }
 
 /// One joint's position, velocity and acceleration a period `dt` on from `from`, tracking the
-/// velocity `wanted` within the acceleration and jerk limits `amax` and `jmax`.
+/// velocity `wanted` within the acceleration and jerk limits `amax` and `jmax`. In line, as
+/// [`full_speed`] says.
 #[inline(always)]
 fn joint_step(
     from: (f32, f32, f32),

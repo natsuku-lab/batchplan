@@ -5,6 +5,15 @@
 //! here. `cpu::collision` stays the line-by-line twin of the GPU kernels, and tests hold the two
 //! together.
 
+// What runs inside a dispatched SIMD level is `#[inline(always)]`: each function here generic over
+// the level that does not enter it again (`vectorize`), each closure `vectorize` takes, and those
+// of `edges.rs` and `rrt/connect.rs` that the searches run at it. Left to the compiler,
+// `Device::clearance` of 16,384 configurations among tabletops took 10 to 12 times as long on one
+// thread of a Ryzen AI Max+ 395, its helpers compiled without the level dispatched to, and 6% to
+// 15% longer on an M3 Max, at one codegen unit and at sixteen. The functions that enter the level
+// again (the `*_clustered`, `*_guarded` and `grids_*` passes, `edges::keeps_apart`) are not, each
+// for the reason its comment gives.
+
 use fearless_simd::prelude::*;
 use fearless_simd::{Level, Simd, f32x8};
 use glam::{Mat3, Vec3};
@@ -748,6 +757,12 @@ impl Lanes {
 
     /// `keeps`, where with `APART` pairs of links must also keep `apart[lane]` between their
     /// spheres, self-collision buffers included.
+    // Without `APART` for the checks that keep links no farther apart than touching, a copy kept
+    // for speed: with it in every check, apart zero, a tool path's move of 10 cm took 0.2% to 1.3%
+    // longer on one thread of a Ryzen AI Max+ 395 and of an M3 Max, at one codegen unit and at
+    // sixteen. One body compiled twice: `lanes_match_the_scalar_twin_on_every_robot` and
+    // `cpu::tests::clustered_self_collision_matches_all_pairs_reference` hold `keeps` with `apart`
+    // zero and above it, each form, to the scalar reference.
     #[inline(always)]
     #[expect(
         clippy::too_many_arguments,
@@ -867,8 +882,8 @@ impl Lanes {
 
     /// `clearance`'s self-collision pass for robots where at least one link spans multiple spatial
     /// clusters (`> CLUSTER_MIN` spheres), chosen once on `self.has_clusters`: a robot without
-    /// clusters places no cluster bounds and runs its own loop, where checking per link pair took
-    /// 3–4% (median) of two Pandas' CPU IK at 100 and 1,000 targets.
+    /// clusters places no cluster bounds and runs its own loop, a twin kept for speed, as
+    /// `cpu::self_collision_clustered` says.
     fn self_clearance_clustered<S: Simd>(&self, simd: S, s: &mut LaneScratch) -> F<S> {
         simd.vectorize(
             #[inline(always)]
@@ -983,6 +998,8 @@ impl Lanes {
     /// spatial clusters (`> CLUSTER_MIN` spheres). Factored out and gated once on
     /// `self.has_clusters` so single-cluster robots keep their tight inner loop without cluster
     /// branches or registers.
+    // That loop is a twin kept for speed, as `self_clearance_clustered`'s is, but unmeasured here:
+    // `cpu::self_collision_clustered`'s figure is of IK, which runs no keep check.
     fn self_keeps_clustered<S: Simd, const APART: bool>(
         &self,
         simd: S,
@@ -1135,11 +1152,9 @@ impl Lanes {
         )
     }
 
-    /// `clearance`'s least world clearance from the world's distance grids. Out of line, entered
-    /// at the caller's SIMD level again (`vectorize`), so that the loop over primitives every world
-    /// runs carries nothing of a grid's.
     /// `clearance` over primitives when the world carries guarded touches, out of line from
-    /// unguarded worlds (mirroring `grids_clearance`).
+    /// unguarded worlds (mirroring `grids_clearance`): a twin kept for speed, as
+    /// `cpu::primitive_run_guarded` says.
     #[inline(never)]
     fn primitives_clearance_guarded<S: Simd>(
         &self,
@@ -1178,7 +1193,8 @@ impl Lanes {
     }
 
     /// `keeps_with` over primitives when the world carries guarded touches, out of line from
-    /// unguarded worlds (mirroring `grids_keep`).
+    /// unguarded worlds (mirroring `grids_keep`): a twin kept for speed, as
+    /// `cpu::primitive_run_guarded` says.
     #[inline(never)]
     fn primitives_keep_guarded<S: Simd>(
         &self,
@@ -1243,6 +1259,9 @@ impl Lanes {
         )
     }
 
+    /// `clearance`'s least world clearance from the world's distance grids. Out of line, entered
+    /// at the caller's SIMD level again (`vectorize`), so that the loop over primitives every world
+    /// runs carries nothing of a grid's.
     // Inlined, clearances without grids took 0.9% to 1.3% more instructions on an M3 Max at one
     // and sixteen codegen units; on the Ryzen the same within 0.6%.
     #[inline(never)]
@@ -1281,6 +1300,8 @@ impl Lanes {
         )
     }
 
+    /// `grids_clearance` when the world carries guarded touches: a twin kept for speed, as
+    /// `cpu::primitive_run_guarded` says.
     #[inline(never)]
     fn grids_clearance_guarded<S: Simd>(
         &self,
@@ -1364,6 +1385,8 @@ impl Lanes {
         )
     }
 
+    /// `grids_keep` when the world carries guarded touches: a twin kept for speed, as
+    /// `cpu::primitive_run_guarded` says.
     #[inline(never)]
     fn grids_keep_guarded<S: Simd>(
         &self,

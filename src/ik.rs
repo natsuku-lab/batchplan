@@ -713,6 +713,9 @@ struct PlacedProblems<'a> {
 /// placed for every hand that holds a problem's object together with one given a pose
 /// ([`Held::also`]). Out of line, so that `solve_ik` is the code it is without either, which few
 /// calls have.
+// Inlined, with `trajopt::hands_pinned` and the paths of two hands' tasks in `task.rs` that are
+// out of line as this is, the `tasks` example's places on the CPU took 2% to 7% longer on an M3
+// Max at one codegen unit; unmeasured at sixteen and on x86.
 #[inline(never)]
 fn hands_placed<'a>(robot: &Robot, problems: &'a [IkProblem]) -> Result<PlacedProblems<'a>> {
     let needs_work = |p: &IkProblem| {

@@ -16,6 +16,11 @@
 //! solved again going slower there; the map is then stretched in time just enough that velocity,
 //! acceleration and jerk, sampled densely, keep their limits.
 
+// The inlining attributes here that give no number of their own (`slow_around`, `held`, both
+// `derivatives` and `Unlimited`'s) were measured together: left to the compiler, the `timing`
+// example's paths took 2% to 6% longer each on an M3 Max, at one codegen unit and at sixteen;
+// unmeasured on x86.
+
 use glam::Vec3;
 
 use crate::dynamics::{Carried, Dynamics};

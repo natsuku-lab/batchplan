@@ -534,6 +534,11 @@ fn check(robot: &Robot, worlds: &Worlds, paths: &[ToolPath], o: &ToolPathOptions
 /// [`follow`] for `paths`, checked, holding what `device` holds. Plain single-hand paths run the
 /// specialized fast path (`Follow<()>` or `Follow<Partners>`); paths with additional independent
 /// hands (`also`), a custom `tool_offset` or partial-DoF `tolerance` run [`FollowGeneral`].
+// The plain search is a twin of the general one, kept for speed: sent through `FollowGeneral`,
+// plain paths covered what they cover here and the `tool_paths` example's moves and pours took 18%
+// to 29% longer, `turns`' 7% to 18% and `tasks`' picks and places from none to 13%, on a Ryzen AI
+// Max+ 395 and an M3 Max, at one codegen unit and at sixteen.
+// `the_general_follower_follows_a_plain_path_as_the_plain_one_does` holds the two together.
 pub(crate) fn followed(
     device: &Device,
     worlds: &Worlds,
@@ -688,6 +693,9 @@ impl Point {
     /// and rotation each by its precision, so a step that mostly turns is placed by its turn.
     /// Pinned into each kind of search (`Others`), as [`points`] is: shared by two, x86 builds
     /// left them out of line of the search of one hand, which had them inline as their one caller.
+    // Left to the compiler, with `points` and `()`'s `Others` too, 64 moves of 10 cm took 2% to 3%
+    // longer on one thread of a Ryzen AI Max+ 395 at one codegen unit and paths of a bar two hands
+    // hold 2%; at sixteen, and on an M3 Max, none.
     #[inline(always)]
     fn deviation(&self, to: &Point, pose: &Pose, o: &ToolPathOptions) -> [f32; 2] {
         let span = to.position - self.position;
@@ -1292,7 +1300,7 @@ fn source_waypoint(count: usize, point: usize, steps: impl Fn(usize) -> f32) -> 
 }
 
 /// The path's poses a step apart, from `start` through each waypoint. A path that does not move the
-/// hand is its start alone.
+/// hand is its start alone. Pinned, as [`Point::deviation`] says.
 #[inline(always)]
 fn points(start: Pose, waypoints: &[Pose], o: &ToolPathOptions) -> Vec<Point> {
     let poses: Vec<Pose> = std::iter::once(start)
@@ -1424,6 +1432,9 @@ impl<O: Others> Search for Follow<'_, O> {
 /// nothing for a path whose hand holds alone or holds nothing (`()`), and [`Partners`] for the
 /// rest. Each kind is compiled into a search of its own, so a path of one hand is followed by the
 /// code that follows it without this.
+// With every plain path followed as one whose hand others hold (`Partners`, none of them), 64
+// moves of 10 cm and 64 pours took 1% to 3% longer on one thread and 5% to 13% on every thread of a
+// Ryzen AI Max+ 395 and of an M3 Max, at one codegen unit and at sixteen.
 trait Others: Send {
     fn partners(&self) -> &[Partner] {
         &[]
@@ -1453,6 +1464,7 @@ trait Others: Send {
     ) -> bool;
 }
 
+// Its methods pinned in line, as `Point::deviation` says.
 impl Others for () {
     #[inline(always)]
     fn reach(
