@@ -244,7 +244,7 @@ pub enum GripOutcome<E> {
 }
 
 /// An ordinary [`Pick`] or [`Articulate`] for a measured grasp. Its plans' effect
-/// ([`TaskPlan::effect`]) is a pick's [`Held`], an articulation's [`Obstacle`].
+/// ([`TaskPlan::effect`]) is a pick's [`Held`], a turn's `Some` of the [`Obstacle`] and a pull's `None`.
 pub trait GripTask: sealed::Task {}
 impl GripTask for Pick {}
 impl GripTask for Articulate {}
@@ -303,8 +303,13 @@ mod sealed {
         }
     }
     impl Task for Articulate {
-        type Effect = Obstacle;
-        fn run(d: &Device, w: &Worlds, t: &[Self], o: &TaskOptions) -> Result<Outcomes<Obstacle>> {
+        type Effect = Option<Obstacle>;
+        fn run(
+            d: &Device,
+            w: &Worlds,
+            t: &[Self],
+            o: &TaskOptions,
+        ) -> Result<Outcomes<Self::Effect>> {
             batchplan::articulate(d, w, t, o)
         }
         fn holds(&self) -> &[Hold] {

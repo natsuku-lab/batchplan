@@ -28,7 +28,7 @@ fn draw(
     seen: &Observed, device: &Device, gripper: &Gripper, id: u32,
     q: &[f32], grasps: &[Grasp], point: Vec3, outward: Vec3, distance: f32,
     mounted: &[(ObstacleId, Touch)], should_stop: impl FnMut() -> bool,
-) -> Result<GripOutcome<batchplan::Obstacle>, batchplan::Error> {
+) -> Result<GripOutcome<Option<batchplan::Obstacle>>, batchplan::Error> {
     let step = Step { at: &[q], ..Step::default() };
     let prepared = seen.grip_worlds(device, &step, gripper, id)?;
     let search = GripSearch { target: Some(GripTarget::Point(point)), ..GripSearch::default() };
@@ -169,7 +169,7 @@ one thing, by a handle in each hand:
   the whole thing out.
 - **Setting it down.** After a place of that hold, `Act::LetGo { id, at, on }` with `at` the
   pose of the plan's `Placed::object`: each of the three is among the objects again under its
-  id, where the plan's `object` and `carried` have them.
+  id, where the plan's `effect.object` and `effect.carried` have them.
 - **One hand lets go.** Let the thing go where it is and pick it as it is held then, in one
   `after`: `Act::LetGo { id, at: held.object_pose(&robot, &q), on: None }`, then `Act::Picked`
   with the same `parts` and the hold without that hand. Where that hand is `held.hand`, the one

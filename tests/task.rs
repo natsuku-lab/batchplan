@@ -11,12 +11,12 @@ use std::sync::LazyLock;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    Articulate, CandidateStop, CollisionModel, CollisionWeights, Contact, Device, Error, Frame, Gripper,
-    GripperCalibration, Hand, HandConstraint, Held, Hold, IkFailure, IkOptions, IkProblem,
+    Articulate, CandidateStop, CollisionModel, CollisionWeights, Contact, Device, Error, Frame,
+    Gripper, GripperCalibration, Hand, HandConstraint, Held, Hold, IkFailure, IkOptions, IkProblem,
     Inertial, Obstacle, ObstacleId, Pick, Place, Placed, Pose, Release, Robot, RobotOptions,
-    RobotPart, SdfGrid, Shape, ShapeGraspOptions, Stroke, Surface, SurfaceGraspOptions, TaskFailure,
-    TaskOptions, TaskPlan, TaskStep, ToolPathOptions, ToolPathStop, TorqueOptions, Touch,
-    Trajectory, World, WorldId, WorldPart, Worlds,
+    RobotPart, SdfGrid, Shape, ShapeGraspOptions, Stroke, Surface, SurfaceGraspOptions,
+    TaskFailure, TaskOptions, TaskPlan, TaskStep, ToolPathOptions, ToolPathStop, TorqueOptions,
+    Touch, Trajectory, World, WorldId, WorldPart, Worlds,
 };
 use glam::{Mat3, Quat, Vec3};
 
@@ -3238,20 +3238,35 @@ fn a_pick_checks_its_carried_cylinder_against_a_wall_beside_it() {
     // A centimeter off, the cylinder clears the wall, its spheres reaching up to 5 mm past it.
     let plans =
         pick_in(&device, w.clone(), task.clone(), &o).expect("the cylinder clears the wall");
-    assert_eq!(
-        plans[0].effect.spheres,
-        batchplan::SphereOptions::default()
-    );
-    // 3.5 mm off, they are in the wall as it is lifted.
-    w[side] = wall(0.0035);
-    let near = pick_in(&device, w.clone(), task.clone(), &o).unwrap_err();
-    assert_eq!(near.candidates[0].step(), TaskStep::Depart);
-    w[side] = wall(-0.0035);
-    let failure = pick_in(&device, w, task, &o).unwrap_err();
-    assert_eq!(failure.candidates[0].step(), TaskStep::Depart);
-    assert!(failure.candidates[0].contacts().iter().any(|contact|
-        matches!(contact, Contact::World { part: RobotPart::Held(Hand(0)), against, .. } if *against == WorldPart::Obstacle(side))
-    ));
+    assert_eq!(plans[0].effect.spheres, batchplan::SphereOptions::default());
+    // A caller can tighten the returned hold's cover for the same lift in a narrower gap.
+    let mut precise = plans[0].effect.clone();
+    precise.spheres.tolerance = 0.001;
+    precise.spheres.budget = Some(256);
+    let lift = plans[0].depart.sample(60.0).unwrap();
+    let worlds = vec![WorldId(0); lift.positions.len() / robot.dof()];
+    let holdings = vec![std::slice::from_ref(&precise); worlds.len()];
+    for gap in [0.0035, -0.0035] {
+        w[side] = wall(gap);
+        let failure = pick_in(&device, w.clone(), task.clone(), &o).unwrap_err();
+        assert_eq!(failure.candidates[0].step(), TaskStep::Depart);
+        let hits_wall = |contact: &Contact| {
+            matches!(contact,
+            Contact::World { part: RobotPart::Held(Hand(0)), against, .. } if *against == WorldPart::Obstacle(side))
+        };
+        assert!(failure.candidates[0].contacts().iter().any(hits_wall));
+        let mut lifted = w.clone();
+        lifted.remove(BOX).unwrap();
+        let lifted = device.upload(&[lifted]).unwrap();
+        let contacts = device
+            .contacts(&lifted, &worlds, &lift.positions, 0.0, &holdings)
+            .unwrap();
+        assert_eq!(
+            contacts.iter().flatten().any(hits_wall),
+            gap < 0.0,
+            "the tighter cover clears a 3.5 mm gap and detects a 3.5 mm overlap"
+        );
+    }
 }
 
 #[test]

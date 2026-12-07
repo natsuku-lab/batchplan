@@ -246,7 +246,9 @@ fn wheel(robot: &Robot) -> Result<Thing> {
 
 /// Where the candidates of `outcomes` that did not get through stopped, counted by step.
 fn stops<'a>(
-    outcomes: impl Iterator<Item = &'a std::result::Result<Vec<TaskPlan<Obstacle>>, TaskFailure>>,
+    outcomes: impl Iterator<
+        Item = &'a std::result::Result<Vec<TaskPlan<Option<Obstacle>>>, TaskFailure>,
+    >,
 ) -> String {
     let stops: Vec<TaskStep> = outcomes
         .filter_map(|o| o.as_ref().err())
@@ -271,7 +273,7 @@ fn stops<'a>(
 /// call with them says where each stopped.
 fn the_rest(
     tasks: &[Articulate],
-    result: &[std::result::Result<Vec<TaskPlan<Obstacle>>, TaskFailure>],
+    result: &[std::result::Result<Vec<TaskPlan<Option<Obstacle>>>, TaskFailure>],
 ) -> Vec<Articulate> {
     let each = tasks.iter().zip(result.iter()).map(|(t, o)| {
         let through: Vec<usize> = match o {
@@ -441,7 +443,8 @@ fn report(
     let world = thing.world.clone();
     let uploaded: Worlds = device.upload(std::slice::from_ref(&world))?;
     let tasks = tasks_of(robot, std::slice::from_ref(thing), None);
-    let (ms, result) = common::quickest(RUNS, || batchplan::articulate(device, &uploaded, &tasks, o));
+    let (ms, result) =
+        common::quickest(RUNS, || batchplan::articulate(device, &uploaded, &tasks, o));
     let result = result?;
     let first = tasks_of(robot, std::slice::from_ref(thing), Some(1));
     let (first_ms, first_plans) =
@@ -454,7 +457,9 @@ fn report(
         true => None,
         false => Some(batchplan::articulate(device, &uploaded, &rest, o)?),
     };
-    let through = result[0].as_deref().map_or(0, <[TaskPlan<Obstacle>]>::len);
+    let through = result[0]
+        .as_deref()
+        .map_or(0, <[TaskPlan<Option<Obstacle>>]>::len);
     println!(
         "  {name}: {} grips, {through} through, the rest stopping at {}: {ms:.1} ms; {first_ms:.1} ms to the first plan",
         tasks[0].grasps.len(),
@@ -592,7 +597,9 @@ fn main() -> Result<()> {
     let worlds: Vec<World> = knobs.iter().map(|k| k.world.clone()).collect();
     let uploaded = device.upload(&worlds)?;
     let tasks = tasks_of(&robot, &knobs, Some(1));
-    let (ms, result) = common::quickest(RUNS, || batchplan::articulate(&device, &uploaded, &tasks, &o));
+    let (ms, result) = common::quickest(RUNS, || {
+        batchplan::articulate(&device, &uploaded, &tasks, &o)
+    });
     let result = result?;
     let done = result.iter().filter(|o| o.is_ok()).count();
     let grips: usize = tasks.iter().map(|t| t.grasps.len()).sum();

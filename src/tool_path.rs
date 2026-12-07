@@ -266,9 +266,12 @@ fn gather(paths: usize, parts: Vec<(Vec<usize>, Vec<Followed>)>) -> Vec<Followed
     each.collect()
 }
 
-/// Why a tool path's motion stops short.
+/// Why a tool path stops or a task cannot use its motion.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToolPathStop {
+    /// A task requires a stroke or straight move, but its path rounds to its start and has no
+    /// control points. A standalone [`follow`] covers such a clear path in full.
+    Stationary,
     /// No configuration near the last one reaches this pose: it lies beyond the arm's reach or at
     /// joint limits the other joints cannot make up for, at a singularity the arm cannot step
     /// through, or where the joints a path holds ([`ToolPath::hold`]) leave too few to keep the
@@ -318,6 +321,7 @@ pub enum ToolPathStop {
 impl fmt::Display for ToolPathStop {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ToolPathStop::Stationary => f.write_str("the requested move rounds to its start"),
             ToolPathStop::Unreachable { hands, .. } => {
                 write!(f, "the next pose is out of reach: {}", Missing(hands))
             }

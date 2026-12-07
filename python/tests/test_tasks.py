@@ -437,6 +437,7 @@ def test_a_knob_is_turned_in_place_and_a_screw_carries_a_pose(tasks_robot):
             case bp.CandidateStop.Turn(turned=turned, why=bp.ToolPathStop.Collision()) as stop:
                 assert 0.1 < turned < math.pi / 4, turned
                 assert stop.step == bp.TaskStep.Turn and stop.contacts, stop
+                assert stop.contacts is stop.why.contacts
                 assert str(stop).startswith("at the turn: collides"), str(stop)
             case stop:
                 raise AssertionError(f"the post stops the turn: {stop!r}")
@@ -463,7 +464,7 @@ def test_a_drawer_is_drawn_along_the_signed_world_direction(tasks_robot):
     worlds = device.upload([bp.World([scene()[TABLE], handle])])
     result = bp.articulate(device, worlds, [task])
     plan = result[0][0]
-    assert len(plan.motions) == 4 and plan.effect.pose == handle.pose, "the handle where it stood"
+    assert len(plan.motions) == 4 and plan.effect is None, "measure the new pose after a pull"
     np.testing.assert_allclose(
         tasks_robot.ee_pose(plan.stroke.end).position, (0.42, 0.05, 0.02), atol=1e-3
     )

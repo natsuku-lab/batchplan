@@ -550,8 +550,8 @@ const STEPS: [TaskStep; 6] = [
 ];
 
 /// A task's motions by one candidate, and what they change (`effect`): a pick's is what the hand
-/// then holds ([`Held`]), a place's where the object was set down ([`Placed`]), a turn's or a
-/// pull's the object where the move away leaves it ([`Obstacle`]), a handover's what the taker
+/// then holds ([`Held`]), a place's where the object was set down ([`Placed`]), a turn's
+/// `Some` of the obstacle after the turn, a pull's `None`, a handover's what the taker
 /// holds and where ([`Handed`](crate::Handed)).
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -729,7 +729,9 @@ impl CandidateStop {
             | Self::Approach(why)
             | Self::Depart(why) => match why {
                 ToolPathStop::Collision { contacts, .. } => contacts,
-                ToolPathStop::Unreachable { .. } | ToolPathStop::Jump { .. } => &[],
+                ToolPathStop::Unreachable { .. }
+                | ToolPathStop::Jump { .. }
+                | ToolPathStop::Stationary => &[],
             },
             Self::Transit(
                 PlanFailure::GoalUnreachable { .. }
@@ -767,6 +769,7 @@ impl CandidateStop {
             ToolPathStop::Unreachable { .. } => "out of reach",
             ToolPathStop::Collision { .. } => "colliding",
             ToolPathStop::Jump { .. } => "jumping",
+            ToolPathStop::Stationary => "stationary",
         })
     }
 }
@@ -862,7 +865,7 @@ impl fmt::Display for TaskFailure {
             write!(f, "{} {} {doing}", if first { "" } else { "," }, here.len())?;
             first = false;
             let count = |kind: &str| here.iter().filter(|c| c.kind() == Some(kind)).count();
-            let reasons: Vec<String> = ["out of reach", "colliding", "jumping"]
+            let reasons: Vec<String> = ["out of reach", "colliding", "jumping", "stationary"]
                 .into_iter()
                 .map(|what| (count(what), what))
                 .filter(|&(k, _)| k > 0)
@@ -1889,7 +1892,12 @@ fn placed(
                         Contact::SelfCollision { parts, .. } => parts.iter().any(theirs),
                     })
                 }
-                Some(ToolPathStop::Unreachable { .. } | ToolPathStop::Jump { .. }) | None => false,
+                Some(
+                    ToolPathStop::Unreachable { .. }
+                    | ToolPathStop::Jump { .. }
+                    | ToolPathStop::Stationary,
+                )
+                | None => false,
             }
         };
         let departing = leaving.first().map_or(0, |c| c.passed);
@@ -2609,7 +2617,10 @@ fn met(stop: &mut Option<ToolPathStop>, found: Vec<Contact>) {
 fn met_against(stop: &mut Option<ToolPathStop>) -> impl Iterator<Item = &mut WorldPart> {
     let contacts = match stop {
         Some(ToolPathStop::Collision { contacts, .. }) => &mut contacts[..],
-        Some(ToolPathStop::Unreachable { .. } | ToolPathStop::Jump { .. }) | None => &mut [],
+        Some(
+            ToolPathStop::Unreachable { .. } | ToolPathStop::Jump { .. } | ToolPathStop::Stationary,
+        )
+        | None => &mut [],
     };
     contacts.iter_mut().filter_map(|contact| match contact {
         Contact::World { against, .. } => Some(against),
@@ -2959,14 +2970,15 @@ pub(crate) fn straight(
         .collect();
     let result = tool_path::follow(device, worlds, &paths, &ToolPathOptions::default())?;
     for (c, followed) in live.iter_mut().zip(result) {
-        if covers(&followed, o) {
-            match leg {
-                Leg::In => c.approach = followed.path.chunks(n).rev().flatten().copied().collect(),
-                Leg::Away => c.depart = followed.path,
+        match task_motion(followed, o.min_fraction) {
+            Ok(path) => {
+                match leg {
+                    Leg::In => c.approach = path.chunks(n).rev().flatten().copied().collect(),
+                    Leg::Away => c.depart = path,
+                }
+                c.passed += 1;
             }
-            c.passed += 1;
-        } else {
-            c.stop = followed.stopped;
+            Err(why) => c.stop = Some(why),
         }
     }
     Ok(())
@@ -3147,13 +3159,10 @@ fn stopped(c: &Candidate, stroked: Option<Stroked<'_>>) -> CandidateStop {
         }
         Some(&step) => step,
     };
-    // IK at the grasp or release says why it found nothing, and a tool path why its motion stops
-    // short: `follow` gives a stop wherever its motion covers less than its path, and covers no
-    // path it need not move along, where every move of a task moves its hand.
     let why = c
         .stop
         .clone()
-        .expect("a candidate stopped before its transit says why");
+        .expect("start, reach and each rejected task motion record a stop");
     match (step, why) {
         (TaskStep::Start, ToolPathStop::Collision { contacts, .. }) => {
             CandidateStop::Start { contacts }
@@ -3168,7 +3177,8 @@ fn stopped(c: &Candidate, stroked: Option<Stroked<'_>>) -> CandidateStop {
             TaskStep::Start | TaskStep::Pull | TaskStep::Transit | TaskStep::Timing,
             ToolPathStop::Unreachable { .. }
             | ToolPathStop::Collision { .. }
-            | ToolPathStop::Jump { .. },
+            | ToolPathStop::Jump { .. }
+            | ToolPathStop::Stationary,
         ) => unreachable!("a start stops by a collision, and the steps listed are those above"),
     }
 }
@@ -3542,17 +3552,18 @@ impl Articulate {
 /// A pull's object, or a turn's that `stays`, stays where it is instead, the fingers alone free to
 /// touch it, and nothing checks the part's sweep. Through the reach and the move in the fingers may
 /// touch the object, and nothing else of the robot may; the move away goes back along the hand's z
-/// axis from where the stroke ends, the fingers free to touch the object where the stroke leaves
-/// it, the plan's effect ([`TaskPlan::effect`]): turned, or where it stood where it stays. The
+/// axis from where the stroke ends, the fingers free to touch the object where it stands. The
 /// stroke is timed with the hand under [`TaskOptions::tool_speed`] all along. Run the transit and
 /// the approach, close the gripper, run the stroke ([`TaskPlan::stroke`]), open the gripper, then
-/// run the departure, and put the effect in the world in the object's place.
+/// run the departure. A turn's [`TaskPlan::effect`] is `Some` of the obstacle to put back in its
+/// world, turned or at its original pose for a turn that stays. A pull's effect is `None`. Measure
+/// the pulled part's new pose before updating the world.
 pub fn articulate(
     device: &Device,
     worlds: &Worlds,
     tasks: &[Articulate],
     o: &TaskOptions,
-) -> Result<Vec<std::result::Result<Vec<TaskPlan<Obstacle>>, TaskFailure>>> {
+) -> Result<Vec<Outcome<Option<Obstacle>>>> {
     let corrected = device
         .robot()
         .correct_starts(tasks, "task", |t| &t.start, |t| &mut t.start)?;
@@ -3642,7 +3653,7 @@ fn articulating(
     tasks: &[Articulate],
     numbers: &[usize],
     o: &TaskOptions,
-) -> Result<Vec<Outcome<Obstacle>>> {
+) -> Result<Vec<Outcome<Option<Obstacle>>>> {
     check_options(o)?;
     let robot = device.robot();
     let mut checked = vec![];
@@ -3687,11 +3698,18 @@ fn articulating(
                     direction,
                     distance,
                 } => {
-                    let end = at.position + direction.normalize() * distance;
+                    let direction = direction.normalize();
+                    let end = at.position + direction * distance;
                     ensure_input!(
                         at.is_unit() && end.distance(at.position).is_finite(),
                         "task {i}, grasp {g}: drawing from {at:?} by {distance} m along {direction} ends at {end}"
                     );
+                    if end == at.position {
+                        let least = smallest_pull(at.position, direction, distance);
+                        return Err(input!(
+                            "task {i}, grasp {g}: a pull of {distance} m rounds to its start; the smallest distance that moves in this direction is {least} m"
+                        ));
+                    }
                 }
             }
         }
@@ -3700,6 +3718,21 @@ fn articulating(
         let motions: Vec<_> = group.iter().map(Articulate::articulation).collect();
         articulated(device, worlds, &motions, o)
     })
+}
+
+/// Positive float bits increase with magnitude. Search only after a pull rounded to its start,
+/// using the stroke's own multiply and add so ties round the same way.
+fn smallest_pull(start: Vec3, direction: Vec3, distance: f32) -> f32 {
+    let (mut still, mut moved) = (distance.abs().to_bits(), f32::MAX.to_bits());
+    while moved - still > 1 {
+        let mid = still.midpoint(moved);
+        if start + direction * f32::from_bits(mid).copysign(distance) == start {
+            still = mid;
+        } else {
+            moved = mid;
+        }
+    }
+    f32::from_bits(moved).copysign(distance)
 }
 
 /// How a turn is followed: at half the tool path's precision, the other half being for how far
@@ -3718,7 +3751,7 @@ fn articulated(
     worlds: &Worlds,
     tasks: &[Articulation<'_>],
     o: &TaskOptions,
-) -> Result<Vec<Outcome<Obstacle>>> {
+) -> Result<Vec<Outcome<Option<Obstacle>>>> {
     let robot = device.robot();
     let n = robot.dof();
     let turning = turning_options();
@@ -3726,7 +3759,7 @@ fn articulated(
     // object as the stroke leaves it.
     let mut candidates = vec![];
     let mut ways: Vec<Vec<Pose>> = vec![];
-    let mut placed: Vec<Obstacle> = vec![];
+    let mut placed = vec![];
     let mut first = vec![];
     for (t, task) in tasks.iter().enumerate() {
         first.push(candidates.len());
@@ -3744,7 +3777,7 @@ fn articulated(
                     (
                         screw.carry(at, angle),
                         screw.path(at, angle, turning.precision)?,
-                        left,
+                        Some(left),
                     )
                 }
                 Stroke::Pull {
@@ -3753,7 +3786,7 @@ fn articulated(
                 } => {
                     let end =
                         Pose::new(at.position + direction.normalize() * distance, at.rotation);
-                    (end, vec![end], object.clone())
+                    (end, vec![end], None)
                 }
             };
             let poses = [behind(at, task.approach), at, behind(end, task.approach)];
@@ -3811,12 +3844,20 @@ fn articulated(
     let mut made: Vec<Vec<f32>> = vec![vec![]; tries.len()];
     let mut progress: Vec<Option<f32>> = vec![None; tries.len()];
     let mut take = |i: usize, c: &mut Candidate, followed: Followed| {
-        if followed.fraction == 1.0 && !followed.path.is_empty() {
-            made[i] = followed.path;
-            c.passed += 1;
-        } else {
-            c.stop = followed.stopped;
-            progress[i] = Some(followed.fraction * tasks[c.task].stroke.amount());
+        let fraction = followed.fraction;
+        match task_motion(followed, 1.0) {
+            Ok(path) => {
+                made[i] = path;
+                c.passed += 1;
+            }
+            Err(why) => {
+                progress[i] = Some(if matches!(why, ToolPathStop::Stationary) {
+                    0.0
+                } else {
+                    fraction * tasks[c.task].stroke.amount()
+                });
+                c.stop = Some(why);
+            }
         }
     };
     // Where the obstacle stays, the fingers turn or draw in it: the tries of the turns one batch,
@@ -3928,8 +3969,10 @@ fn articulated(
                 let t = &tasks[c.task];
                 let mut w = worlds[t.steps.world.0].clone();
                 // Where the turn leaves it, with the touches it had.
-                w[t.object] = placed[g].clone();
-                let contact = t.stroke.contact(robot, t.hand, &placed[g]);
+                if let Some(object) = &placed[g] {
+                    w[t.object] = object.clone();
+                }
+                let contact = t.stroke.contact(robot, t.hand, &w[t.object]);
                 w[t.object].touch.push(contact);
                 w
             })
@@ -3990,13 +4033,13 @@ fn articulated(
     )?;
     // Each plan's stroke, timed with the hand under the tool speed all along it, which the hand
     // holds the object through, the plans then in their order again ([`by_cost`]).
-    let mut plans: Vec<(usize, &mut TaskPlan<Obstacle>)> = vec![];
+    let mut plans: Vec<(usize, &mut TaskPlan<Option<Obstacle>>)> = vec![];
     for (t, outcome) in outcomes.iter_mut().enumerate() {
         if let Ok(found) = outcome {
             plans.extend(found.iter_mut().map(|plan| (t, plan)));
         }
     }
-    let timed = |(t, plan): &mut (usize, &mut TaskPlan<Obstacle>)| -> Result<()> {
+    let timed = |(t, plan): &mut (usize, &mut TaskPlan<Option<Obstacle>>)| -> Result<()> {
         let tried = chosen[first[*t] + plan.candidate].expect("a plan's grasp has its try");
         let cap = HandSpeed {
             hand: tasks[*t].hand,
@@ -4288,12 +4331,20 @@ fn check_two_hands(robot: &Robot, i: usize, t: &Place) -> Result<()> {
     Ok(())
 }
 
-/// Whether a straight move, as `followed`, is one a candidate may make: all of it, or at least
-/// `o.min_fraction` where an obstacle stops it.
-fn covers(followed: &Followed, o: &TaskOptions) -> bool {
-    let fraction = followed.fraction;
+/// A task needs a motion for each leg. A clear path that rounds to its start is complete for
+/// `follow` but has no controls to execute.
+fn task_motion(
+    followed: Followed,
+    min_fraction: f32,
+) -> std::result::Result<Vec<f32>, ToolPathStop> {
     let blocked = matches!(followed.stopped, Some(ToolPathStop::Collision { .. }));
-    (fraction == 1.0 || blocked && fraction >= o.min_fraction) && !followed.path.is_empty()
+    if !followed.path.is_empty()
+        && (followed.fraction == 1.0 || blocked && followed.fraction >= min_fraction)
+    {
+        Ok(followed.path)
+    } else {
+        Err(followed.stopped.unwrap_or(ToolPathStop::Stationary))
+    }
 }
 
 /// [`straight`] for candidates of which some move with a second hand ([`Partner`]). On the leg
@@ -4348,14 +4399,15 @@ fn by_two_hands(
             .collect();
         let result = tool_path::followed(device, worlds, &paths, &ToolPathOptions::default())?;
         for ((_, c), followed) in holding.into_iter().zip(result) {
-            if covers(&followed, o) {
-                match leg {
-                    Leg::In => c.approach = reversed(&followed.path),
-                    Leg::Away => c.depart = followed.path,
+            match task_motion(followed, o.min_fraction) {
+                Ok(path) => {
+                    match leg {
+                        Leg::In => c.approach = reversed(&path),
+                        Leg::Away => c.depart = path,
+                    }
+                    c.passed += 1;
                 }
-                c.passed += 1;
-            } else {
-                c.stop = followed.stopped;
+                Err(why) => c.stop = Some(why),
             }
         }
     }
@@ -4396,11 +4448,13 @@ fn by_two_hands(
         let mut next = vec![];
         for (&k, followed) in going.iter().zip(result) {
             let c = &mut *in_turn[k].1;
-            if !covers(&followed, o) {
-                c.stop = followed.stopped;
-                continue;
-            }
-            let path = followed.path;
+            let path = match task_motion(followed, o.min_fraction) {
+                Ok(path) => path,
+                Err(why) => {
+                    c.stop = Some(why);
+                    continue;
+                }
+            };
             if round == 0 {
                 earlier[k] = path;
                 next.push(k);

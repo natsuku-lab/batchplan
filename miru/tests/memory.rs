@@ -3020,7 +3020,10 @@ fn the_split_world_reaches_a_grip_and_lifts_only_attributable_material() {
             "an exact per-joint command survives independently of the nominal opening"
         );
         let draw = &draw.plans.first().expect("a full draw along z").plan;
-        assert!(draw.stroke.is_some());
+        assert!(
+            draw.stroke.is_some() && draw.effect.is_none(),
+            "the handle was pulled"
+        );
         let miru::GripOutcome::Complete(turn) = source
             .plan(
                 &[*g],
@@ -3048,7 +3051,10 @@ fn the_split_world_reaches_a_grip_and_lifts_only_attributable_material() {
             .plans
             .first()
             .expect("the fixed part allows a small angle");
-        assert!(turned.plan.stroke.is_some());
+        assert!(
+            turned.plan.stroke.is_some() && turned.plan.effect.is_some(),
+            "the fixed part was turned"
+        );
         let touches = |step| {
             let world = &turned.world(step).world;
             world

@@ -266,7 +266,7 @@ Guide: [planning.md](planning.md#planning-a-path).
 | `ToolPathOptions` | How `follow` tracks a path. Fields: `step`, `precision`, `rotation_precision`. |
 | `ToolPathOptions::check()` | An `Error::Input` naming the first option `follow` cannot run with, as the call itself returns it: for a host to refuse options when they are set. |
 | `Followed` | How far the hand followed one path: `follow`'s answer for it. Fields: `path`, `fraction`, `stopped`. |
-| `ToolPathStop` | Why a tool path's motion stops short. Variants: `Unreachable`, `Collision`, `Jump`. |
+| `ToolPathStop` | Why a tool path stops or a task cannot use its motion. Variants: `Stationary`, `Unreachable`, `Collision`, `Jump`. |
 | `follow(device, worlds, paths, o)` | Follows each path from its start as far as it goes, its steps checked for collision in its world: one `Followed` per path, in order. Guide: [moving the hand along a path](planning.md#moving-the-hand-along-a-path). |
 | `Sequence` | Motions to run one after another in one world, each path starting where the one before ends. Fields: `world`, `paths`, `blends`, `constraints`, `holding`. |
 | `Joined` | One sequence's motions as joined: `join`'s answer for it. Fields: `paths`, `blends`. |
@@ -290,7 +290,7 @@ Guide: [planning.md](planning.md#picking-up-and-setting-down).
 | `TaskOptions` | How `pick`, `place`, `handover` and `articulate` solve, follow, plan and time their steps. Fields: `ik`, `plan`, `tool_speed`, `tool_speed_near`, `min_fraction`. |
 | `TaskOptions::check()` | Validates the common task options and the options of each underlying solver. |
 | `TaskStep` | A task's steps, in the order they are checked. Variants: `Start`, `Reach`, `Turn`, `Pull`, `Approach`, `Depart`, `Transit`, `Timing`. |
-| `TaskPlan` | A task's motions by one candidate, and what they change (`effect`): a pick's is what the hand then holds (`Held`), a place's where the object was set down (`Placed`), a turn's or a pull's the object where the move away leaves it (`Obstacle`), a handover's what the taker holds and where (`Handed`). Fields: `candidate`, `cost`, `transit`, `approach`, `stroke`, `depart`, `effect`. |
+| `TaskPlan` | A task's motions by one candidate, and what they change (`effect`): a pick's is what the hand then holds (`Held`), a place's where the object was set down (`Placed`), a turn's `Some` of the obstacle after the turn, a pull's `None`, a handover's what the taker holds and where (`Handed`). Fields: `candidate`, `cost`, `transit`, `approach`, `stroke`, `depart`, `effect`. |
 | `TaskPlan::motions()` | Its motions in the order they run: the transit if it has one, the move in, the stroke if it has one, then the move away. |
 | `TaskPlan::duration()` | Seconds its motions take, one after another. |
 | `TaskPlan::begin()` | Where the move in begins, its first control point: where the transit ends, or a way planned apart must. |

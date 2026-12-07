@@ -65,7 +65,7 @@ fn turn_in(
     world: World,
     task: Articulate,
     o: &TaskOptions,
-) -> Result<Vec<TaskPlan<Obstacle>>, TaskFailure> {
+) -> Result<Vec<TaskPlan<Option<Obstacle>>>, TaskFailure> {
     let worlds = device.upload(&[world]).unwrap();
     batchplan::articulate(device, &worlds, &[task], o)
         .unwrap()
@@ -89,7 +89,12 @@ fn hand_poses(robot: &Robot, t: &Trajectory) -> Vec<Pose> {
 
 /// The plan's motions keep the limits and join, from the transit to the move away, and its turn
 /// starts at the grasp `at`.
-fn check_joined(robot: &Robot, plan: &TaskPlan<Obstacle>, at: Pose, name: &str) -> Trajectory {
+fn check_joined(
+    robot: &Robot,
+    plan: &TaskPlan<Option<Obstacle>>,
+    at: Pose,
+    name: &str,
+) -> Trajectory {
     for t in plan.motions() {
         t.check(robot, None).unwrap();
     }
@@ -144,7 +149,7 @@ fn a_knob_turned_in_place_ends_with_the_hand_and_the_knob_turned_about_the_hands
             assert!(end.rotation.angle_between(turned) < 1e-2, "{name}");
             // The knob turns with it, about the hand's axis, which points down through the grasp:
             // a quarter turn back about up, through its middle or 2 cm off it.
-            let placed = plan.effect.clone();
+            let placed = plan.effect.as_ref().expect("a turn places its object");
             let back = Quat::from_rotation_z(-FRAC_PI_2);
             let expected = back * bar.pose.rotation;
             assert!(
@@ -169,7 +174,7 @@ fn a_knob_turned_in_place_ends_with_the_hand_and_the_knob_turned_about_the_hands
             let alone = turn_in(&device, world.clone(), alone, &o)
                 .unwrap()
                 .remove(0);
-            let motions = |p: &TaskPlan<Obstacle>| p.motions().cloned().collect::<Vec<_>>();
+            let motions = |p: &TaskPlan<Option<Obstacle>>| p.motions().cloned().collect::<Vec<_>>();
             assert_eq!(motions(&alone), motions(plan), "{name}");
         }
     }
@@ -238,7 +243,7 @@ fn a_lever_turned_about_its_hinge_follows_the_arc() {
         let ended = poses[poses.len() - 1];
         assert!(ended.position.distance(end.position) < 1e-3, "{name}");
         assert!(ended.rotation.angle_between(end.rotation) < 1e-2, "{name}");
-        let placed = plans[0].effect.clone();
+        let placed = plans[0].effect.as_ref().expect("a turn places its object");
         assert!(
             placed
                 .pose
@@ -305,7 +310,7 @@ fn a_cap_with_a_pitch_rises_as_it_turns() {
         let end = screw.carry(at, PI);
         assert!((end.position.z - at.position.z - 0.0025).abs() < 1e-6);
         assert!(ended.position.distance(end.position) < 2e-4, "{name}");
-        let placed = plans[0].effect.clone();
+        let placed = plans[0].effect.as_ref().expect("a turn places its object");
         let risen = placed.pose.position.z - cap.pose.position.z;
         assert!((risen - 0.0025).abs() < 1e-6, "{name}: {risen}");
     }
@@ -538,7 +543,7 @@ fn a_batch_of_worlds_gives_each_the_result_it_gives_alone() {
         let alone = turn_in(&device, worlds[w].clone(), task, &o);
         match (outcome, &alone) {
             (Ok(plans), Ok(lone)) => {
-                let motions = |p: &[TaskPlan<Obstacle>]| {
+                let motions = |p: &[TaskPlan<Option<Obstacle>>]| {
                     let each = p
                         .iter()
                         .map(|p| (p.candidate, p.motions().cloned().collect()));
@@ -685,7 +690,7 @@ fn an_obstacle_that_stays_is_turned_in_by_the_fingers_and_its_sweep_is_not_check
         let plans = turn_in(&device, world.clone(), staying, &o).unwrap();
         assert_eq!(
             plans[0].effect,
-            tall.clone(),
+            Some(tall.clone()),
             "{name}: it stands where it stood"
         );
     }
@@ -778,9 +783,9 @@ fn drawer_draws_are_signed_world_translations_and_stops_report_meters() {
             let plan = &plans[0];
             let draw = plan.stroke.as_ref().expect("a pull plan has a draw");
             assert_eq!(plan.motions().count(), 4, "{name}: includes draw");
-            assert_eq!(
-                plan.effect, clear[KNOB],
-                "{name}: the handle where it stood"
+            assert!(
+                plan.effect.is_none(),
+                "{name}: a pull needs a measured pose"
             );
             assert_eq!(last(&plan.approach), first(draw), "{name}");
             assert_eq!(last(draw), first(&plan.depart), "{name}");
@@ -835,10 +840,27 @@ fn drawer_draws_are_signed_world_translations_and_stops_report_meters() {
     }
 }
 
+/// GPU IK rounds by batch size (the joint tolerance used by the pose-goal tests).
+fn assert_same_motion(a: &Trajectory, b: &Trajectory, name: &str) {
+    assert_eq!(a.dof, b.dof, "{name}: joints per control");
+    let same = |xs: &[f32], ys: &[f32]| {
+        assert_eq!(xs.len(), ys.len(), "{name}: motion shape");
+        for (&x, &y) in xs.iter().zip(ys) {
+            if name.starts_with("cpu") {
+                assert_eq!(x.to_bits(), y.to_bits(), "{name}: {x} and {y}");
+            } else {
+                assert!((x - y).abs() < 1e-4, "{name}: {x} and {y}");
+            }
+        }
+    };
+    same(&a.control_points, &b.control_points);
+    same(&a.time_points, &b.time_points);
+    same(&[a.knot_interval], &[b.knot_interval]);
+}
+
 /// Turns and pulls share a call, each followed at its own precision (a turn at half the tool
 /// path's) and each planned as it is alone, whichever comes first: a bar on the table swung 30
-/// degrees about a hinge 10 cm off, where it stays, as a door's handle, and drawn 5 cm. On the
-/// CPU, whose IK does not round by its batch.
+/// degrees about a hinge 10 cm off, where it stays, as a door's handle, and drawn 5 cm.
 #[test]
 fn turns_and_pulls_in_one_call_plan_as_each_does_alone() {
     let robot = common::panda().unwrap();
@@ -851,22 +873,55 @@ fn turns_and_pulls_in_one_call_plan_as_each_does_alone() {
         direction: Vec3::X,
         distance: 0.05,
     };
-    let tasks = [swing, draw]
-        .map(|stroke| Articulate::new(robot.default_q(), KNOB, vec![from_above(1.0)], stroke));
-    let motions = |outcome: &Result<Vec<TaskPlan<Obstacle>>, TaskFailure>| -> Vec<Trajectory> {
-        let plans = outcome.as_ref().expect("the bar turns and draws");
-        plans.iter().flat_map(|p| p.motions().cloned()).collect()
-    };
-    let device = Device::cpu(&robot).unwrap();
-    let worlds = device.upload(std::slice::from_ref(&world)).unwrap();
-    let call = |tasks: &[Articulate]| batchplan::articulate(&device, &worlds, tasks, &o);
-    let alone: Vec<Vec<Trajectory>> = (tasks.iter())
-        .map(|t| motions(&call(std::slice::from_ref(t)).unwrap()[0]))
-        .collect();
-    for order in [[0, 1], [1, 0]] {
-        let together = call(&order.map(|k| tasks[k].clone())).unwrap();
-        for (k, outcome) in order.into_iter().zip(&together) {
-            assert_eq!(motions(outcome), alone[k], "task {k} of {order:?}");
+    let tasks = [(swing, 1.25), (draw, 2.5)].map(|(stroke, cost)| {
+        let hold = batchplan::Hold {
+            cost,
+            ..from_above(1.0).into()
+        };
+        Articulate::new(robot.default_q(), KNOB, [hold], stroke)
+    });
+    for device in common::devices(&robot) {
+        let name = device.name();
+        let worlds = device.upload(std::slice::from_ref(&world)).unwrap();
+        let call =
+            |tasks: &[Articulate]| batchplan::articulate(&device, &worlds, tasks, &o).unwrap();
+        let alone = tasks.each_ref().map(|task| {
+            let mut answers = call(std::slice::from_ref(task));
+            assert_eq!(answers.len(), 1, "{name}: one task, one answer");
+            let plans = answers.remove(0).expect("the bar turns and draws");
+            assert_eq!(plans.len(), 1, "{name}: the one grasp succeeds");
+            plans
+        });
+        for order in [[0, 1], [1, 0]] {
+            let together = call(&order.map(|k| tasks[k].clone()));
+            assert_eq!(together.len(), order.len(), "{name}: one answer per task");
+            for (k, outcome) in order.into_iter().zip(together) {
+                let plans = outcome.expect("both strokes succeed in a mixed batch");
+                assert_eq!(plans.len(), alone[k].len(), "{name}: task {k}'s candidates");
+                for (a, b) in plans.iter().zip(&alone[k]) {
+                    assert_eq!(a.candidate, b.candidate, "{name}: task {k}'s grasp");
+                    assert_eq!(
+                        a.cost.to_bits(),
+                        b.cost.to_bits(),
+                        "{name}: task {k}'s cost"
+                    );
+                    assert_eq!(a.effect, b.effect, "{name}: task {k}'s effect");
+                    if let (Some(a), Some(b)) = (&a.effect, &b.effect) {
+                        let bits = |o: &Obstacle| {
+                            (
+                                o.pose.position.to_array().map(f32::to_bits),
+                                o.pose.rotation.to_array().map(f32::to_bits),
+                            )
+                        };
+                        assert_eq!(bits(a), bits(b), "{name}: the fixed bar's pose");
+                    }
+                    assert_eq!(a.transit.is_some(), b.transit.is_some(), "{name}: transit");
+                    assert_eq!(a.stroke.is_some(), b.stroke.is_some(), "{name}: stroke");
+                    for (a, b) in a.motions().zip(b.motions()) {
+                        assert_same_motion(a, b, &name);
+                    }
+                }
+            }
         }
     }
 }
@@ -902,10 +957,15 @@ fn a_placed_grid_is_a_contact_target_for_a_fixed_fixture() {
     };
     let pulled = alone(&pull);
     let end = robot.ee_pose(&last(pulled[0].stroke.as_ref().unwrap()), Hand(0));
-    assert!(end.position.distance(at.position + axis * 0.05) < ToolPathOptions::default().precision);
+    assert!(
+        end.position.distance(at.position + axis * 0.05) < ToolPathOptions::default().precision
+    );
     let turned = alone(&turn);
     let plan = &turned[0];
-    assert_eq!(plan.effect.pose, supplied);
+    assert_eq!(
+        plan.effect.as_ref().expect("a turn places its object").pose,
+        supplied
+    );
     let end = robot.ee_pose(&last(plan.stroke.as_ref().unwrap()), Hand(0));
     assert!(end.position.distance(at.position) < ToolPathOptions::default().precision);
     assert!(
@@ -949,6 +1009,7 @@ fn a_hand_without_finger_links_cannot_touch_the_contact_grid() {
         ..Articulate::new(robot.default_q(), ObstacleId(0), vec![grasp], stroke)
     });
     let outcomes = batchplan::articulate(&device, &worlds, &tasks, &o).unwrap();
+    assert_eq!(outcomes.len(), tasks.len(), "one contact check per task");
     for outcome in &outcomes {
         let failure = outcome
             .as_ref()
@@ -962,4 +1023,64 @@ fn a_hand_without_finger_links_cannot_touch_the_contact_grid() {
             }
         )));
     }
+}
+
+#[test]
+fn a_pull_below_one_ulp_of_the_grasp_is_refused() {
+    let robot = Robot::from_urdf(
+        r#"<robot name="slide"><link name="base"/><link name="hand"/>
+        <joint name="slide" type="prismatic"><parent link="base"/><child link="hand"/>
+        <origin xyz="1 0 0"/><axis xyz="1 0 0"/>
+        <limit lower="-0.5" upper="0.5" velocity="1" effort="1"/></joint></robot>"#,
+        &batchplan::RobotOptions::default(),
+    )
+    .unwrap();
+    let device = Device::cpu(&robot).unwrap();
+    let at = robot.ee_pose(&[0.0], Hand(0));
+    let distance = f32::EPSILON / 4.0;
+    assert_eq!(
+        at.position.x + distance,
+        at.position.x,
+        "the endpoint rounds to the grasp"
+    );
+    let worlds = device
+        .upload(&[World::new(vec![Obstacle::sphere(Vec3::ZERO, 0.01)])])
+        .unwrap();
+    let draw = Stroke::Pull {
+        direction: Vec3::X,
+        distance,
+    };
+    let task = Articulate {
+        transit: false,
+        ..Articulate::new(vec![0.0], ObstacleId(0), [at], draw)
+    };
+    let mut options = TaskOptions::default();
+    options.ik.seeds = 1;
+    let call = |task: &Articulate| {
+        batchplan::articulate(&device, &worlds, std::slice::from_ref(task), &options)
+    };
+    let Err(batchplan::Error::Input(message)) = call(&task) else {
+        panic!("the requested endpoint rounds to the grasp");
+    };
+    let least = (f32::EPSILON / 2.0).next_up();
+    assert!(
+        message.contains("task 0") && message.contains(&format!("{least} m")),
+        "{message}"
+    );
+
+    // The pull can move, but the move in rounds to the solved grasp when followed.
+    let approach = Articulate {
+        approach: f32::MIN_POSITIVE,
+        stroke: Stroke::Pull {
+            direction: Vec3::X,
+            distance: 0.05,
+        },
+        ..task
+    };
+    let failure = call(&approach).unwrap().remove(0).unwrap_err();
+    assert_eq!(
+        failure.candidates,
+        [CandidateStop::Approach(ToolPathStop::Stationary)],
+        "a clear stationary leg has no controls to execute"
+    );
 }

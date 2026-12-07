@@ -720,7 +720,7 @@ impl TaskStep {
 enum Plan {
     Pick(batchplan::TaskPlan<batchplan::Held>),
     Place(batchplan::TaskPlan<batchplan::Placed>),
-    Moved(batchplan::TaskPlan<batchplan::Obstacle>),
+    Moved(batchplan::TaskPlan<Option<batchplan::Obstacle>>),
     Handover(batchplan::TaskPlan<batchplan::Handed>),
 }
 
@@ -739,7 +739,8 @@ macro_rules! each_plan {
 /// A task's motions by one candidate, and what they change (`effect`): run the transit and the
 /// approach, close (pick) or open (place) the gripper, then run the departure; after an
 /// articulation, close the gripper, run the stroke and open it before the departure. The effect is
-/// a pick's `Held`, a place's `Placed`, an articulation's `Obstacle`, a handover's `Handed`.
+/// a pick's `Held`, a place's `Placed`, a turn's `Obstacle`, a pull's `None`, or a
+/// handover's `Handed`.
 #[pyclass(module = "batchplan", frozen)]
 pub(crate) struct TaskPlan(Plan);
 
@@ -801,14 +802,14 @@ impl TaskPlan {
     }
 
     /// What the task changed: after a pick what the hand holds (a `Held`), after a place where
-    /// the object was set down (a `Placed`), after an articulation the object where the move away
-    /// leaves it (an `Obstacle`), after a handover what the taker holds and where (a `Handed`).
+    /// the object was set down (a `Placed`), after a turn the `Obstacle` it leaves, after a pull
+    /// `None`, after a handover what the taker holds and where (a `Handed`).
     #[getter]
     fn effect(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         match &self.0 {
             Plan::Pick(plan) => Held(plan.effect.clone()).into_py_any(py),
             Plan::Place(plan) => Placed(plan.effect.clone()).into_py_any(py),
-            Plan::Moved(plan) => Obstacle(plan.effect.clone()).into_py_any(py),
+            Plan::Moved(plan) => plan.effect.clone().map(Obstacle).into_py_any(py),
             Plan::Handover(plan) => Handed(plan.effect.clone()).into_py_any(py),
         }
     }
@@ -992,14 +993,48 @@ impl CandidateStop {
 impl CandidateStop {
     /// The step it did not get past.
     #[getter]
-    fn step(&self, py: Python<'_>) -> PyResult<TaskStep> {
-        Ok(TaskStep::new(self.native(py)?.step()))
+    fn step(&self) -> TaskStep {
+        match self {
+            Self::Start { .. } => TaskStep::Start,
+            Self::Reach { .. } => TaskStep::Reach,
+            Self::Turn { .. } => TaskStep::Turn,
+            Self::Pull { .. } => TaskStep::Pull,
+            Self::Approach { .. } => TaskStep::Approach,
+            Self::Depart { .. } => TaskStep::Depart,
+            Self::Constrained() | Self::Transit { .. } => TaskStep::Transit,
+            Self::Timing() => TaskStep::Timing,
+        }
     }
 
     /// What collides where it stopped, nearest first: empty where no collision stopped it.
     #[getter]
     fn contacts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.native(py)?.contacts().to_vec().to_py(py)
+        use crate::plan::PlanFailure;
+        use crate::tool_path::ToolPathStop;
+        match self {
+            Self::Start { contacts } => return Ok(contacts.bind(py).clone()),
+            Self::Reach { why }
+            | Self::Turn { why, .. }
+            | Self::Pull { why, .. }
+            | Self::Approach { why }
+            | Self::Depart { why } => {
+                if let ToolPathStop::Collision { contacts, .. } =
+                    why.bind(py).cast::<ToolPathStop>()?.get()
+                {
+                    return Ok(contacts.bind(py).clone().into_any());
+                }
+            }
+            Self::Transit { failure } => {
+                if let PlanFailure::StartCollides { contacts }
+                | PlanFailure::GoalCollides { contacts } =
+                    failure.bind(py).cast::<PlanFailure>()?.get()
+                {
+                    return Ok(contacts.bind(py).clone());
+                }
+            }
+            Self::Constrained() | Self::Timing() => {}
+        }
+        Ok(PyTuple::empty(py).into_any())
     }
 
     /// Where it stopped and why, in words, as batchplan prints it.
@@ -1159,7 +1194,8 @@ pub(crate) fn handover(
 /// The hand holds a turned object through the turn, which checks what it sweeps against everything
 /// else but its `support`, unless it `stays`; a pull's object stays. Run the transit and the
 /// approach, close the gripper, run the stroke (`TaskPlan.stroke`), open the gripper, then run the
-/// departure, and put the plan's `effect` in the world in the object's place.
+/// departure. Put a turn's effect in the world. A pull returns `None`. Measure the pulled
+/// part's new pose before updating its world.
 #[pyfunction]
 #[pyo3(signature = (device, worlds, tasks, options = None))]
 pub(crate) fn articulate(

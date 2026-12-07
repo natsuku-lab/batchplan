@@ -4,25 +4,25 @@
 # `scripts/budgets.py --write` sets each to its count.
 
 # rows of docs/api.md
-api_rows = 361
+api_rows = 363
 
 # `pub` fields of structs
-public_fields = 397
+public_fields = 377
 
 # fields docs/api.md lists of the `*Options` structs and `GripperCalibration`
 options_fields = 78
 
 # lines of code: not blank once comments and strings' contents are left out
-code_lines = 43544
+code_lines = 43593
 
 # `if`s, match arms, `while` and `for` loops
-branches = 4427
+branches = 4466
 
 # functions over 70 lines (clippy::too_many_lines)
 too_many_lines = 110
 
 # blocks nested deeper than 4 (clippy::excessive_nesting)
-excessive_nesting = 537
+excessive_nesting = 538
 
 # functions of more than 5 arguments (clippy::too_many_arguments)
 too_many_arguments = 124

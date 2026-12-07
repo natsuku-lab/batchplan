@@ -295,6 +295,7 @@ mod tests {
                 contacts: vec![],
             },
             ToolPathStop::Jump { at },
+            ToolPathStop::Stationary,
         ];
         let mut words: Vec<String> = contacts.iter().map(Contact::to_string).collect();
         words.extend(stops.iter().map(ToolPathStop::to_string));
@@ -400,7 +401,7 @@ mod tests {
             TaskStep::Timing,
         ];
         words.extend(steps.iter().map(TaskStep::to_string));
-        let [unreachable, collision, _, jump] = stops.clone();
+        let [unreachable, collision, _, jump, _] = stops.clone();
         let mut candidates: Vec<CandidateStop> =
             (stops.into_iter()).map(CandidateStop::Approach).collect();
         candidates.extend([

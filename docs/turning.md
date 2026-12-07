@@ -1,6 +1,6 @@
 # Turning and pulling
 
-One task moves what the hand grips without lifting it, on a joint: `articulate`, whose `Stroke` turns it about a line (`Stroke::Turn`) or draws it along one (`Stroke::Pull`). It builds on `pick`'s steps ([picking up and setting down](planning.md#picking-up-and-setting-down)) and take grips from `grasps`, or from `grasps_on` for what cameras see ([grasps](grasps.md)).
+One task moves what the hand grips without lifting it, on a joint: `articulate`, whose `Stroke` turns it about a line (`Stroke::Turn`) or draws it along one (`Stroke::Pull`). It builds on `pick`'s steps ([picking up and setting down](planning.md#picking-up-and-setting-down)) and takes grips from `grasps`, or from `grasps_on` for what cameras see ([grasps](grasps.md)).
 
 ## Turning a thing about an axis
 
@@ -51,7 +51,10 @@ fn main() -> Result<(), Error> {
     match &batchplan::articulate(&device, &worlds, &[turn], &TaskOptions::default())?[0] {
         // Run the transit and the approach, close the gripper, run the turn, open it and run the
         // departure; the lever then stands where the plan's effect has it.
-        Ok(plans) => println!("{:.1} s, the lever at {:?}", plans[0].duration(), plans[0].effect),
+        Ok(plans) => {
+            let lever = plans[0].effect.as_ref().expect("a turn places its object");
+            println!("{:.1} s, the lever at {:?}", plans[0].duration(), lever.pose);
+        }
         Err(why) => println!("no turn: {why}"),
     }
     Ok(())
@@ -67,7 +70,7 @@ fn main() -> Result<(), Error> {
   5. The straight move away, `approach` back along the hand's z axis from where the turn ends, the object where the turn leaves it.
   6. The planned path from the start to where the move in begins, for the configuration nearest the start that got through steps 3 to 5.
 
-  Run the transit and the approach, close the gripper, run the turn (`TaskPlan::stroke`), open the gripper and run the departure, then put the plan's `effect` (the object carried through the angle) in the world in its place. `TaskOptions::min_fraction` applies to the moves in and away; the turn is made whole or not at all. The hand keeps under `TaskOptions::tool_speed` all along the turn, which it holds the object through. `enough`, `transit_world`, `transit` and `constraints` are a pick's, and the fingers are each hold's (`Hold::locked`).
+  Run the transit and the approach, close the gripper, run the turn (`TaskPlan::stroke`), open the gripper and run the departure, then put the obstacle in the plan's `Some` effect back in its world. `TaskOptions::min_fraction` applies to the moves in and away; the turn is made whole or not at all. The hand keeps under `TaskOptions::tool_speed` all along the turn, which it holds the object through. `enough`, `transit_world`, `transit` and `constraints` are a pick's, and the fingers are each hold's (`Hold::locked`).
 - **Which configuration.** A grasp is one pose of the hand and many configurations of the arm, and the one nearest the start, which a pick normally takes, often runs into a joint limit partway through a long turn where another at the same grasp, the wrist over the other way, has the room. Every configuration the original solve finds at each grasp is followed through the turn, all of a call's in one batch of tool paths, and of those that make it the nearest the start is the plan's. A grasp reached collision-free only without the push gives a turn or pull one configuration to try. [Benchmarks](benchmarks.md#turning-things-about-a-line) counts the grips it saves on the example's knob.
 - **What may touch.** Through the reach and the move in the fingers (`Robot::finger_links`, or the hand's links where it has none) may touch the object, and nothing else of the robot may. Through the turn the hand holds it, as a pick's lift holds what it picked up: the object is part of the robot, in the task's world without it, so what it sweeps is checked against everything else of the world and against the arm, and it may touch only what the turn's `support` names, what it turns in or on (a lever's mount, a cap's bottle, the panel a knob sits in). Name everything the object touches as it stands: a cap sits on its bottle all the way round, and a turn that does not name the bottle stops before it starts. Where the world holds the part that turns and what it turns in as one obstacle, as a knob a camera could not tell from its panel, set the turn's `stays`: then the obstacle stays where it is, the fingers alone may touch it, and nothing checks the part's sweep. The move away sees the object where the turn leaves it, or where it stood where it stays (the plan's `effect`), the fingers free to touch it; everything else of the world is an obstacle throughout.
 - **Why it failed.** `TaskStep::Turn` comes after the reach and before the straight moves, and a candidate stopped there (`CandidateStop::Turn { turned, why }`) says how far the hand turned before it stopped (`turned`, radians, signed as the angle) from the configuration that turned it farthest, and why: out of reach or at a joint limit (`Unreachable`), colliding (`Collision`, with what collides) or jumping. "none of 2 candidates got through: 2 turning (2 colliding)".
@@ -81,6 +84,6 @@ Use `Articulate::new(start, object, grasps, Stroke::Pull { direction, distance }
 
 Give `batchplan::articulate` the device, uploaded worlds, a slice of tasks and the task options. Each pull tries every IK solution at each grasp through the draw, then plans the approach, release and transit as a turn does. The hand's fingers may touch the indexed obstacle through the approach, draw and departure. A distance grid can be the contact obstacle for a pull or for a turn whose obstacle stays. A task that names a grid takes its grasps in that grid obstacle's frame, including its placement. Give the approach and transit worlds matching obstacle indices.
 
-Run the transit and approach, close the gripper, run the draw (`TaskPlan::stroke`), open the gripper and run the departure. The fixture stays at its measured pose throughout planning, and the plan's `effect` is the handle where it stood. The arm is checked along its path. The moving drawer's swept volume is outside this model. A candidate stopped during the draw reports the signed meters planned, with its reason and contacts: `CandidateStop::Pull { pulled, why }`, at `TaskStep::Pull`. At an execution force stop the controller measures how far the handle actually travelled before updating the world.
+Run the transit and approach, close the gripper, run the draw (`TaskPlan::stroke`), open the gripper and run the departure. The fixture stays at its measured pose throughout planning, and the plan's `effect` is `None`. Measure the pulled part's new pose before updating the world. The arm is checked along its path. The moving drawer's swept volume is outside this model. A candidate stopped during the draw reports the signed meters planned, with its reason and contacts: `CandidateStop::Pull { pulled, why }`, at `TaskStep::Pull`. At an execution force stop the controller measures how far the handle actually travelled before updating the world.
 
 Run `cargo run --release --example turns -- --fixtures` for a drawer and a hinged door grasped from two rendered depth images.

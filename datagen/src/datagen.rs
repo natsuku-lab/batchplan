@@ -6,8 +6,8 @@ use std::f32::consts::PI;
 use batchplan::rng::Rng;
 use batchplan::{
     Clearance, Device, Hand, HandSpeed, Held, IkOptions, IkProblem, JointTrajectory, Near,
-    Obstacle, ObstacleId, Pick, Place, Placed, PlanOptions, PlanProblem, PlanResult, Pose, Release, Robot,
-    Shape, TaskFailure, TaskOptions, TaskPlan, Timing, ToolPath, ToolPathOptions, Touch,
+    Obstacle, ObstacleId, Pick, Place, Placed, PlanOptions, PlanProblem, PlanResult, Pose, Release,
+    Robot, Shape, TaskFailure, TaskOptions, TaskPlan, Timing, ToolPath, ToolPathOptions, Touch,
     Trajectory, World, WorldId, Worlds, ik, task, tool_path, trajopt,
 };
 use glam::{Mat3, Quat, Vec3};
