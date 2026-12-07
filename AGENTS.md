@@ -75,6 +75,9 @@ no timestamps and generally lie off the path.
 
 ## Footguns
 
+- Supplied IK seeds and live measurements follow the same joint limits as starts. A sensor reading
+  beyond tolerance returns an input error. [Joint limits](docs/planning.md#measured-starts-at-joint-limits)
+
 - A per-problem hold goes on the device **without** that hold attached. A world that allows held
   objects to touch obstacles binds those touches in hand order. [Holding objects](docs/robots.md#holding-objects)
 - For grasps in clutter, keep the readings beside the object. A cloud fused from several views

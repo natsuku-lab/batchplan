@@ -28,7 +28,7 @@ long way if the shortest turn is blocked. Use the actual path endpoint when chai
 
 ### Measured starts at joint limits
 
-A joint just beyond a stop is clamped before planning, following a tool path or starting a task.
+Starts, supplied IK seeds and live measurements just beyond a joint stop are clamped.
 `RobotOptions::limit_tolerance` defaults to 1 mrad (1 mm for prismatic joints). A larger
 violation is an input error. If a joint goal copies the measured start on a held joint, it
 receives the same correction. A moving start keeps its measured velocity and acceleration.

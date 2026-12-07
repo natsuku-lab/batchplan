@@ -369,7 +369,7 @@ def test_bad_live_inputs_are_input_errors(tasks_robot):
     ticked = follower()
     with pytest.raises(bp.InputError, match="a tick at a finite time"):
         ticked.tick(device, worlds, math.nan)
-    with pytest.raises(bp.InputError, match="a measured state needs 7"):
+    with pytest.raises(bp.InputError, match="measured position of 2 joints, not 7"):
         ticked.tick(device, worlds, 0.0, bp.JointState([0.0, 0.0]))
     state = bp.JointState(tasks_robot.default_q)
     hand = tasks_robot.ee_pose(state.position)

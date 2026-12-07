@@ -7,9 +7,10 @@ mod common;
 use std::collections::HashMap;
 
 use batchplan::{
-    Error, Hand, HandConstraint, Handover, Held, Obstacle, ObstacleId, Pick, Place, PlanFailure,
-    PlanOptions, PlanProblem, Pose, Robot, RobotOptions, StartMotion, TaskOptions, TaskStep,
-    ToolPath, ToolPathOptions, ToolPathStop, World, WorldId,
+    Device, Error, Follower, Hand, HandConstraint, Handover, Held, IkOptions, IkProblem,
+    JointState, Obstacle, ObstacleId, Pick, Place, PlanFailure, PlanOptions, PlanProblem, Pose,
+    Robot, RobotOptions, StartMotion, TaskOptions, TaskStep, ToolPath, ToolPathOptions,
+    ToolPathStop, Trajectory, World, WorldId,
 };
 use glam::{Quat, Vec3};
 
@@ -425,4 +426,105 @@ fn corrected_starts_still_undergo_collision_and_constraint_checks() {
             );
         }
     }
+}
+
+#[test]
+fn supplied_ik_seeds_obey_the_start_tolerance() {
+    let robot = robot();
+    let device = Device::cpu(&robot).unwrap();
+    let worlds = device.upload(&[World::default()]).unwrap();
+    let q = start(&robot);
+    let hinge = joint(&robot, "hinge");
+    let options = IkOptions {
+        seeds: 1,
+        iterations: 0,
+        ..Default::default()
+    };
+    let solve = |value| {
+        let mut seed = q.clone();
+        seed[hinge] = value;
+        let problem = IkProblem {
+            targets: vec![Some(robot.ee_pose(&q, Hand(0))), None],
+            seed: Some(seed),
+            hold: vec![hinge],
+            ..IkProblem::new(Pose::IDENTITY)
+        };
+        batchplan::solve_ik(&device, &worlds, &[problem], &options)
+    };
+    let error = solve(1.5).expect_err("a seed far outside the limits must be refused");
+    assert!(
+        matches!(error, Error::Input(ref s) if s.contains("(hinge) at 1.5") && s.contains("[-1, 1]")),
+        "{error}"
+    );
+    assert_eq!(solve(1.0005).unwrap().seeds(0).next().unwrap().q, &q);
+}
+
+#[test]
+fn live_measurements_obey_the_start_tolerance() {
+    let robot = robot();
+    let device = Device::cpu(&robot).unwrap();
+    let worlds = device.upload(&[World::default()]).unwrap();
+    let hinge = joint(&robot, "hinge");
+    let state = |value| {
+        let mut position = start(&robot);
+        position[hinge] = value;
+        JointState {
+            position,
+            ..JointState::new(robot.dof())
+        }
+    };
+    let hand = Hand(0);
+    let pose = robot.ee_pose(&state(1.0).position, hand);
+    let servo = |value| {
+        batchplan::servo(
+            &device,
+            &worlds,
+            WorldId(0),
+            &state(value),
+            hand,
+            pose,
+            0.01,
+        )
+    };
+    let points = robot.default_q().repeat(7);
+    let trajectory = Trajectory::time(&robot, &points, &Default::default()).unwrap();
+    let tick = |value| {
+        let mut follower = Follower::try_new(
+            &robot,
+            WorldId(0),
+            trajectory.clone(),
+            0.0,
+            Default::default(),
+        )
+        .unwrap();
+        follower.tick(&device, &worlds, 0.0, Some(&state(value)))
+    };
+    for (call, error) in [("servo", servo(1.5).err()), ("tick", tick(1.5).err())] {
+        assert!(
+            matches!(&error, Some(Error::Input(s)) if s.contains("(hinge) at 1.5") && s.contains("[-1, 1]")),
+            "{call}: {error:?}"
+        );
+    }
+    let (near, at) = (servo(1.0005).unwrap(), servo(1.0).unwrap());
+    assert_eq!(
+        near.error, at.error,
+        "servo measures the error from the corrected pose"
+    );
+    assert_eq!(near.state, at.state);
+    assert_eq!(tick(1.0005).unwrap().state.position, state(1.0).position);
+}
+
+#[test]
+fn constraints_require_a_unit_rotation() {
+    let robot = robot();
+    let device = Device::cpu(&robot).unwrap();
+    let worlds = device.upload(&[World::default()]).unwrap();
+    let mut p = PlanProblem::new(start(&robot), start(&robot));
+    let pose = Pose::new(Vec3::ZERO, Quat::IDENTITY * 0.75);
+    p.constraints.push(HandConstraint::new(Hand(0), pose));
+    let result = batchplan::plan(&device, &worlds, &[p], &Default::default());
+    assert!(
+        matches!(result, Err(Error::Input(ref s)) if s.contains("unit rotation")),
+        "{result:?}"
+    );
 }

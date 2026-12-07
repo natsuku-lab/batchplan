@@ -366,12 +366,10 @@ pub struct RobotOptions {
     /// `<joint>_x`, `_y`, `_z` (translations, which need position limits from here) and
     /// `_theta` or `_rx`, `_ry`, `_rz` (rotations).
     pub joint_limits: HashMap<String, JointLimits>,
-    /// How far past a joint's limit a start may read and still be planned from (radians, or
-    /// meters for a prismatic joint): 1 mrad, as a joint held at its stop reads a hair past it.
-    /// [`plan`](crate::plan), [`follow`](crate::follow) and the tasks clamp such a start onto the
-    /// limit. The path starts at the corrected configuration. A start farther out is an input error
-    /// naming the joint, its value and its limits. 0 is strict. Continuous
-    /// joints have no limit to read past. It forgives joint limits, not contacts.
+    /// How far a start, an IK seed or a measured joint position may read past a limit (radians,
+    /// or meters for a prismatic joint). The default is 0.001. Solvers, servo and follower ticks
+    /// clamp such readings onto the limit. A reading farther out is an input error naming the
+    /// joint, its value and its limits. Zero is strict. Continuous joints keep their whole turns.
     pub limit_tolerance: f32,
     /// Directories searched for `package://` packages: each is a package or holds packages.
     /// Directories above the description file are searched after these.
@@ -1548,41 +1546,49 @@ impl Robot {
         items: &'a [T],
         what: &str,
         start: impl Fn(&T) -> &[f32],
-        start_mut: impl Fn(&mut T) -> &mut [f32],
+        start_mut: impl Fn(&mut T) -> &mut Vec<f32>,
     ) -> error::Result<Cow<'a, [T]>> {
-        let tolerance = self.limit_tolerance;
-        let mut changed = false;
+        let mut corrected = Cow::Borrowed(items);
         for (i, item) in items.iter().enumerate() {
-            let q = start(item);
+            if let Some(q) =
+                self.correct_position(start(item), format_args!("{what} {i}: a start"))?
+            {
+                *start_mut(&mut corrected.to_mut()[i]) = q;
+            }
+        }
+        Ok(corrected)
+    }
+
+    /// The corrected joint positions, or none when the caller's positions are already in range.
+    #[cfg(feature = "plan")]
+    pub(crate) fn correct_position(
+        &self,
+        q: &[f32],
+        what: impl std::fmt::Display,
+    ) -> error::Result<Option<Vec<f32>>> {
+        ensure_input!(
+            q.len() == self.dof(),
+            "{what} of {} joints, not {}",
+            q.len(),
+            self.dof()
+        );
+        let tolerance = self.limit_tolerance;
+        let mut corrected = None;
+        for (j, &value) in q.iter().enumerate() {
+            let [lower, upper] = self.bounds(j);
+            if (lower..=upper).contains(&value) && value.is_finite() {
+                continue;
+            }
+            let excess = (lower - value).max(value - upper);
             ensure_input!(
-                q.len() == self.dof(),
-                "{what} {i}: a start of {} joints, not {}",
-                q.len(),
-                self.dof()
+                value.is_finite() && excess <= tolerance,
+                "{what} joint {j} ({}) at {value} leaves the joint limits \
+                 [{lower}, {upper}] by more than {tolerance}",
+                self.dof_names[j]
             );
-            for (j, &value) in q.iter().enumerate() {
-                let [lower, upper] = self.bounds(j);
-                let excess = (lower - value).max(value - upper).max(0.0);
-                ensure_input!(
-                    value.is_finite() && excess <= tolerance,
-                    "{what} {i}: start joint {j} ({}) at {value} leaves the joint limits \
-                     [{lower}, {upper}] by more than {tolerance}",
-                    self.dof_names[j]
-                );
-                changed |= excess > 0.0;
-            }
+            corrected.get_or_insert_with(|| q.to_vec())[j] = value.clamp(lower, upper);
         }
-        if !changed {
-            return Ok(Cow::Borrowed(items));
-        }
-        let mut corrected = items.to_vec();
-        for item in &mut corrected {
-            for (j, value) in start_mut(item).iter_mut().enumerate() {
-                let [lower, upper] = self.bounds(j);
-                *value = value.clamp(lower, upper);
-            }
-        }
-        Ok(Cow::Owned(corrected))
+        Ok(corrected)
     }
 
     /// Whether every joint of `q` is within its [`Robot::bounds`]: any value of a continuous joint

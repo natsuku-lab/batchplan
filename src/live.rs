@@ -316,6 +316,7 @@ impl Follower {
     }
 
     /// The state to command at `now`, given the state the robot was `measured` in, if known.
+    /// Measured positions follow the start joint limits (`RobotOptions::limit_tolerance`).
     /// First, when the measured state is farther from the trajectory than the tolerance, a new
     /// trajectory from it ([`FollowStatus::Reanchored`]), or a hold there where it does not
     /// replan; then, when the rest of the motion collides in `worlds`, a replan from the state the
@@ -333,11 +334,13 @@ impl Follower {
     ) -> Result<Tick> {
         ensure_input!(now.is_finite(), "a tick at a finite time, got {now}");
         let n = self.robot.dof();
-        if let Some(m) = measured {
-            let finite = |v: &[f32]| v.len() == n && v.iter().all(|x| x.is_finite());
+        let measured = measured
+            .map(|m| measured_state(&self.robot, m))
+            .transpose()?;
+        if let Some(m) = &measured {
             ensure_input!(
-                finite(&m.position) && finite(&m.velocity),
-                "a measured state needs {n} finite positions and velocities"
+                m.velocity.len() == n && m.velocity.iter().all(|x| x.is_finite()),
+                "a measured state needs {n} finite velocities"
             );
         }
         if let Some((trajectory, at)) = self.next.take_if(|(_, at)| now >= *at) {
@@ -348,7 +351,7 @@ impl Follower {
         let t = (now - self.began).max(0.0);
         let mut state = JointState::new(n);
         self.trajectory.at(t.min(duration), &mut state);
-        if let Some(m) = measured {
+        if let Some(m) = measured.as_deref() {
             let off = (0..n)
                 .map(|j| {
                     let d = m.position[j] - state.position[j];
@@ -523,12 +526,7 @@ impl Follower {
         off: f32,
     ) -> Result<Tick> {
         let n = self.robot.dof();
-        let position: Vec<f32> = (0..n)
-            .map(|j| {
-                let [lo, hi] = self.robot.bounds(j);
-                m.position[j].clamp(lo, hi)
-            })
-            .collect();
+        let position = m.position.clone();
         let velocity: Vec<f32> = (0..n)
             .map(|j| {
                 let most = self.robot.max_velocity()[j];
@@ -806,7 +804,8 @@ const STUCK: f32 = 1e-2;
 /// would bring the robot within 2 cm of an obstacle and braked to rest where it would bring it
 /// within 2 mm, and each joint brakes in time to rest within its range. A step that slows or halts
 /// lists what for ([`ServoStep::contacts`]); one whose free joints give the hand under a hundredth
-/// of the motion asked is [`ServoStatus::Stalled`].
+/// of the motion asked is [`ServoStatus::Stalled`]. Measured positions follow the start joint
+/// limits (`RobotOptions::limit_tolerance`).
 pub fn servo(
     device: &Device,
     worlds: &Worlds,
@@ -820,6 +819,18 @@ pub fn servo(
     servo_with(device, worlds, world, state, target, &o)
 }
 
+/// Correct the measurement before comparing it with a trajectory or computing a command from it.
+fn measured_state<'a>(robot: &Robot, state: &'a JointState) -> Result<Cow<'a, JointState>> {
+    let Some(position) = robot.correct_position(&state.position, "measured position")? else {
+        return Ok(Cow::Borrowed(state));
+    };
+    Ok(Cow::Owned(JointState {
+        position,
+        velocity: state.velocity.clone(),
+        acceleration: state.acceleration.clone(),
+    }))
+}
+
 /// [`servo`] with settings `o`.
 fn servo_with(
     device: &Device,
@@ -831,8 +842,10 @@ fn servo_with(
 ) -> Result<ServoStep> {
     let robot = device.robot();
     let n = robot.dof();
+    let corrected = measured_state(robot, state)?;
+    let state = corrected.as_ref();
     ensure_input!(
-        state.position.len() == n && state.velocity.len() == n && state.acceleration.len() == n,
+        state.velocity.len() == n && state.acceleration.len() == n,
         "a state of {n} joints, got {} positions, {} velocities and {} accelerations",
         state.position.len(),
         state.velocity.len(),
@@ -840,7 +853,7 @@ fn servo_with(
     );
     let finite = |v: &[f32]| v.iter().all(|x| x.is_finite());
     ensure_input!(
-        finite(&state.position) && finite(&state.velocity) && finite(&state.acceleration),
+        finite(&state.velocity) && finite(&state.acceleration),
         "a finite state, got {state:?}"
     );
     ensure_input!(
