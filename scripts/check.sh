@@ -2,8 +2,9 @@
 # Every check CI's lint, demos and python jobs run, on the library, `miru`, `datagen`, the demos
 # crate and the Python bindings: rustfmt with the style guide's options (stable, then the ones only
 # nightly has), clippy with each feature set, the docs and ruff on the Python, all with warnings
-# denied, then the comments on bare `bool` arguments, the public surface's typed indices and the
-# library's budgets. Run it before every push.
+# denied, then the comments on bare `bool` arguments, the public surface's typed indices, the
+# exhaustive reports, the rules in scripts/shapes/ and the library's budgets. Run it before every
+# push.
 #
 #   scripts/check.sh
 set -euo pipefail
@@ -41,8 +42,12 @@ uv run --project python --only-group dev ast-grep scan --rule scripts/index_fiel
 # Failures, statuses and contacts are exhaustive: callers match them whole.
 uv run --project python --only-group dev ast-grep scan --rule scripts/exhaustive.yml
 # Code merged into one home is not written again elsewhere: a rule file per part of the tree.
-for rule in scripts/shapes/*.yml; do
-  uv run --project python --only-group dev ast-grep scan --rule "$rule"
+shapes=(scripts/shapes/*.yml)
+if [ ! -e "${shapes[0]}" ]; then
+  echo "scripts/shapes/ holds no .yml rule file"; exit 1
+fi
+for r in "${shapes[@]}"; do
+  uv run --project python --only-group dev ast-grep scan --rule "$r"
 done
 # What a hand holds is `RobotPart::Held`, never a link's name: the name is spelled once, in its
 # constant in src/held.rs (the changelog keeps the releases that named it).

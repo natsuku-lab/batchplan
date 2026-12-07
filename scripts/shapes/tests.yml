@@ -13,6 +13,8 @@ message: >-
 files:
   - tests/**
   - examples/**
+  - datagen/tests/**
+  - datagen/examples/**
 ignores:
   - examples/common/**
 rule:
@@ -30,6 +32,8 @@ message: >-
 files:
   - tests/**
   - examples/**
+  - datagen/tests/**
+  - datagen/examples/**
 ignores:
   - examples/common/**
 rule:
