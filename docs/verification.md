@@ -7,7 +7,7 @@ Which tests hold which promise, so a change knows what it must keep passing. How
 ```bash
 BATCHPLAN_REQUIRE_GPU=1 cargo test --release                       # fail instead of skipping GPU tests without a GPU
 BATCHPLAN_REQUIRE_GPU=1 cargo test --release --features usd        # and the OpenUSD tests
-BATCHPLAN_REQUIRE_GPU=1 cargo test --release -p batchplan-data --features lerobot   # training data, the README's and its guide's code
+BATCHPLAN_REQUIRE_GPU=1 cargo test --release -p batchplan-data --features lerobot   # training data and its guide’s code
 cargo test --release -p batchplan-data --no-default-features --features lerobot     # training data, CPU-only
 cargo test --release --no-default-features --features plan          # the CPU-only planner build
 cargo test --release --no-default-features                         # the onboard control build

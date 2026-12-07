@@ -38,7 +38,6 @@ Use it standalone, through its [ROS 2 integration](https://github.com/natsuku-la
 ```bash
 cargo add batchplan
 cargo add batchplan --features usd              # robots and scenes from OpenUSD
-cargo add batchplan-data --features lerobot     # training data, exported to LeRobot
 cargo add batchplan-miru --rename miru          # objects in depth images
 pip install batches                             # Python: `import batchplan`
 ```
@@ -47,6 +46,7 @@ pip install batches                             # Python: `import batchplan`
 
 | Cargo feature | Default | Adds |
 |---|---|---|
+| `plan` | on | Motion planning, tool paths and tasks. |
 | `gpu` | on | GPU devices through wgpu. Without it, batchplan is CPU-only and has no GPU dependencies. |
 | `usd` | off | Robots and scenes from OpenUSD. |
 
@@ -54,164 +54,57 @@ batchplan builds on stable Rust 1.90 or later (1.96 with `usd`) with no build fl
 
 <img width="1135" height="654" alt="A UR5e at each of many tables drawing a triangle, square, hexagon or star with a pen, every arm planned in one call" src="https://raw.githubusercontent.com/natsuku-lab/batchplan/main/demos/gifs/tool_paths.gif" />
 
-<p align="center"><em>Twenty UR5e arms drawing with a pen, in <a href="docs/tool-paths.md#moving-the-hand-along-a-path">straight lines</a> planned in one call, the pen <a href="docs/perception.md#allowed-contacts">allowed to touch</a> the table and kept under 15 cm/s (<a href="demos/README.md#moving-the-hand-in-straight-lines">demo</a>).</em></p>
+<p align="center"><em>Twenty UR5e arms drawing with a pen, in straight lines planned in one call, the pen <a href="docs/perception.md#allowed-contacts">allowed to touch</a> the table and kept under 15 cm/s (<a href="demos/README.md#moving-the-hand-in-straight-lines">demo</a>).</em></p>
 
 ## Quick start
 
-Each snippet below is a whole program. Its paths point at test robots in this repository's `assets/`, so to run one as it is, clone the repository, save the snippet as `examples/first.rs` and run `cargo run --release --example first`. In your own project, point it at your robot's file.
+Both programs plan a joint move for the bundled UR5e in an empty scene. From the repository
+root, save the Rust program as `examples/first.rs` and run `cargo run --release --example first`.
+For Python, install this checkout with `pip install ./python` and run the program from the same root.
 
-### Plan a batch of motions
+### Rust
 
-```rust,no_run
-use batchplan::glam::{Quat, Vec3};
-use batchplan::{
-    Device, Error, Obstacle, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, Timing,
-    Trajectory, World,
-};
+```rust
+use batchplan::{Device, Error, PlanProblem, Robot, World};
 
 fn main() -> Result<(), Error> {
-    // Any URDF, MJCF or USD robot. Collision spheres are fitted when it loads.
-    let robot = Robot::load(
-        "assets/ur5e/ur_description/urdf/ur5e.urdf",
-        &RobotOptions::default(),
-    )?;
-    // The CPU is fastest for a few problems; Device::gpu(&robot) pays off from a few hundred.
-    let device = Device::cpu(&robot)?;
-
-    // Scenes are uploaded once. Problems are in the first scene unless they set `world`.
-    let table = Obstacle::cuboid(Vec3::new(0.0, 0.0, -0.02), Vec3::new(1.0, 1.0, 0.02));
-    let worlds = device.upload(&[World::new(vec![table])])?;
-
-    // A collision-free motion to each of a batch of gripper poses, in one call: IK from the start
-    // finds where each ends, the nearest collision-free solution.
-    let down = Quat::from_rotation_x(std::f32::consts::PI);
-    let problems: Vec<PlanProblem> = [Vec3::new(0.4, 0.2, 0.3), Vec3::new(0.3, -0.3, 0.4)]
-        .into_iter()
-        .map(|position| PlanProblem::new(robot.default_q(), Pose::new(position, down)))
-        .collect();
-    let plans = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default())?;
-
-    // One answer per problem, in its place: its path, timed within the robot's velocity,
-    // acceleration and jerk limits, or why it has none.
-    for (i, planned) in plans.iter().enumerate() {
-        match planned {
-            Ok(planned) => {
-                let trajectory = Trajectory::time(&robot, planned.path, &Timing::default())?;
-                let samples = trajectory.sample(100.0)?; // 100 Hz, for a controller
-                println!("motion {i}: {:.2} s, {} samples", trajectory.duration(), samples.len());
-            }
-            Err(why) => println!("motion {i}: {why}"),
-        }
-    }
-    Ok(())
-}
-```
-
-### Pick up a box
-
-```rust,no_run
-use std::collections::HashMap;
-
-use batchplan::glam::{Quat, Vec3};
-use batchplan::{
-    CollisionModel, Device, Error, GripperCalibration, Hand, Obstacle, ObstacleId, Pick, Pose,
-    Robot, RobotOptions, ShapeGraspOptions, TaskOptions, World, WorldId,
-};
-
-fn main() -> Result<(), Error> {
-    // A Panda with its fingers held open. IK targets `ee_link`, between the fingertips.
-    let options = RobotOptions {
-        ee_links: vec!["ee_link".into()],
-        lock_joints: [("panda_finger_joint1", 0.04), ("panda_finger_joint2", 0.04)]
-            .map(|(joint, open)| (joint.to_string(), open))
-            .into(),
-        collision_model: Some(CollisionModel::load("assets/franka/panda_collision.json")?),
-        ..Default::default()
-    };
-    let robot = Robot::load("assets/franka/franka_panda.urdf", &options)?;
-    let device = Device::cpu(&robot)?;
-
-    // A box on a table, in three scenes: on the left, ahead, on the right.
-    let table = Obstacle::cuboid(Vec3::new(0.4, 0.0, -0.02), Vec3::new(0.7, 0.8, 0.02));
-    let block = Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.02, 0.03, 0.03));
-    let worlds: Vec<World> = [0.25, 0.0, -0.25]
-        .map(|y| block.placed(Pose::new(Vec3::new(0.45, y, 0.03), Quat::IDENTITY)))
-        .map(|placed| World::new(vec![table.clone(), placed]))
-        .into();
-    let worlds = device.upload(&worlds)?;
-
-    // Pick it up in every scene at once, by any grasp that fits the fingers, off the table. The
-    // pads stand 8 cm apart as loaded, and touch closed.
-    let hand = robot.gripper(Hand(0), &GripperCalibration::new(0.08, 0.0, HashMap::new()))?;
-    let grasps = batchplan::grasps(&block, &hand, &ShapeGraspOptions::default())?;
-    let picks: Vec<Pick> = (0..3)
-        .map(|world| Pick {
-            world: WorldId(world),
-            support: vec![ObstacleId(0)],
-            ..Pick::new(robot.default_q(), ObstacleId(1), grasps.clone())
-        })
-        .collect();
-    let picked = batchplan::pick(&device, &worlds, &picks, &TaskOptions::default())?;
-    for (world, outcome) in picked.iter().enumerate() {
-        match outcome {
-            // Every grasp that works, quickest first: move in, close the gripper, lift.
-            Ok(plans) => println!("scene {world}: picked up in {:.1} s", plans[0].duration()),
-            Err(why) => println!("scene {world}: {why}"),
-        }
-    }
-    Ok(())
-}
-```
-
-`batchplan::place` sets it down again, from where the pick ends ([Picking up and setting down](docs/tasks.md#picking-up-and-setting-down)).
-
-### Make a training dataset
-
-With the training-data crate and its LeRobot export (`cargo add batchplan-data --features lerobot`):
-
-```rust,no_run
-use batchplan::glam::{Quat, Vec3};
-use batchplan::{Device, Error, IkProblem, Pose, Robot, RobotOptions, World};
-use batchplan_data::datagen::{self, DemoOptions};
-use batchplan_data::lerobot::{self, ExportOptions};
-
-fn main() -> Result<(), Error> {
-    let robot = Robot::load(
-        "assets/ur5e/ur_description/urdf/ur5e.urdf",
-        &RobotOptions::default(),
-    )?;
+    let robot = Robot::load("assets/ur5e/ur_description/urdf/ur5e.urdf", &Default::default())?;
     let device = Device::cpu(&robot)?;
     let worlds = device.upload(&[World::default()])?;
-
-    // Reaches to 64 goals, plus recoveries from states perturbed along them.
-    let down = Quat::from_rotation_x(std::f32::consts::PI);
-    let goals: Vec<IkProblem> = (0..64)
-        .map(|i| {
-            Vec3::new(
-                0.3 + 0.03 * (i % 8) as f32,
-                -0.25 + 0.06 * (i / 8) as f32,
-                0.3,
-            )
-        })
-        .map(|position| IkProblem::new(Pose::new(position, down)))
-        .collect();
-    let demos = datagen::demonstrations(&device, &worlds, &goals, &DemoOptions::default())?;
-    println!("{} demonstrations", demos.len());
-
-    // A LeRobot v3.0 dataset, ready for `lerobot-train`.
-    lerobot::export(
-        "data/reaches",
-        &robot,
-        &worlds,
-        &demos,
-        &ExportOptions::default(),
-    )
+    let goal = vec![0.5, -1.2, 1.0, -1.4, -1.5, 0.3];
+    let problem = PlanProblem::new(robot.default_q(), goal);
+    let plans = batchplan::plan(&device, &worlds, &[problem], &Default::default())?;
+    let path = plans.at(0).expect("the UR5e can reach this goal in an empty scene");
+    println!("{} control points", path.path.len() / robot.dof());
+    Ok(())
 }
+```
+
+### Python
+
+```python
+import batchplan as bp
+
+robot = bp.Robot.load("assets/ur5e/ur_description/urdf/ur5e.urdf")
+device = bp.Device.cpu(robot)
+worlds = device.upload([bp.World()])
+goal = [0.5, -1.2, 1.0, -1.4, -1.5, 0.3]
+problem = bp.PlanProblem(0, robot.default_q, goal)
+plan = bp.plan(device, worlds, [problem])[0]
+assert isinstance(plan, bp.Planned), str(plan)
+print(f"{len(plan.path)} control points")
 ```
 
 ## Where to find things
 
-[The docs](docs/README.md) have one page per job: [robots and devices](docs/robots.md), [worlds and depth cameras](docs/perception.md), [planning](docs/planning.md) (IK, paths, timing, straight lines, tasks, live motion), [grasps](docs/grasps.md), [placing](docs/placing.md), [turning](docs/turning.md), [training data](docs/training-data.md) and [Python](docs/python.md). [AGENTS.md](AGENTS.md) is for coding agents that use the library, [the API](docs/api.md) lists every type and function, and [the benchmarks](docs/benchmarks.md) hold every number with the command that reproduces it. The [examples](#examples) and [demos](demos/) run them on many scenes.
+- [Plan to poses, diagnose a failed search or time control points for a controller](docs/planning.md)
+- [Trace a tool path or blend consecutive motions](docs/tool-paths.md)
+- [Pick, place or hand an object to another arm](docs/tasks.md)
+- [Follow a trajectory as the scene changes or servo toward a moving target](docs/live.md)
+
+For loading robots, building scenes and other tasks, use the [guide index](docs/README.md).
+Look up a type or method in the [API](docs/api.md), or start an integration with the
+[agent instructions](AGENTS.md).
 
 ## How it compares
 
@@ -304,7 +197,7 @@ A GPU call costs 1.3 ms on the Radeon (2.1 ms on the M4 Pro), so one problem at 
 ## Limitations
 
 - **Spheres.** Planning sees the robot as spheres. `MeshModel` checks finished plans against the meshes on the CPU, and `Robot::qualify` measures how far the spheres reach past each link.
-- **Payloads.** A held object collides as part of the robot but has no mass, unless a robot that keeps torque limits is given one ([torque limits](docs/planning.md#torque-limits)).
+- **Payloads.** A held object collides as part of the robot but has no mass, unless a robot that keeps torque limits is given one ([payloads](docs/robots.md#holding-objects)).
 - **Joints.** Each closed loop needs exactly one actuated joint. Ball and floating joints become Euler angles, which lose a direction of motion where the middle angle reaches ±90°.
 - **Timing.** Jerk is held to its limit by smoothing the time-optimal profile, which costs time where a path turns sharply at speed: a wide blend through a sharp turn gains little over stopping ([joining motions](docs/benchmarks.md#joining-motions)). `Trajectory::check` samples at a fixed density, so it can miss a short jerk overshoot between samples.
 - **Small batches on a GPU.** A GPU call costs milliseconds however small the batch ([Batches and the GPU](#batches-and-the-gpu)).

@@ -12,7 +12,7 @@ cargo test --release --test gpu ik_steps_of_hands_sharing_joints_match_cpu   # o
 scripts/check.sh                                                 # every lint CI runs, on every crate, warnings denied
 (cd python && BATCHPLAN_REQUIRE_GPU=1 uv run pytest)             # the Python bindings, built and tested through `import batchplan`
 cargo test --release -p batchplan-miru                           # miru
-BATCHPLAN_REQUIRE_GPU=1 cargo test --release -p batchplan-data [--features lerobot]   # training data, its exports, and the code of the README and the training-data guide
+BATCHPLAN_REQUIRE_GPU=1 cargo test --release -p batchplan-data [--features lerobot]   # training data, its exports, and the code of the training-data guide
 ```
 
 `CONTRIBUTING.md` lists the other builds CI runs and how a release is cut; each example's and script's header says what it runs and takes (the cross-checks against MuJoCo, LeRobot and OpenUSD are `scripts/validate_*.py`); the benchmark commands are in `docs/benchmarks.md#reproducing`.
@@ -60,11 +60,11 @@ How the pieces work is in [`docs/architecture.md`](docs/architecture.md) and eac
 
 ## Docs
 
-- `README.md` is for people who use the library: the pitch, install, three quick-start snippets, the comparison, links and limitations. Everything else lives in `docs/`, one page per topic (`docs/README.md` indexes them). A page owns its topic; others link to it rather than repeat it.
+- `README.md` is for people who use the library: the pitch, install, Rust and Python first plans, the comparison, links and limitations. Everything else lives in `docs/`, one page per topic (`docs/README.md` indexes them). A page owns its topic; others link to it rather than repeat it.
 - `AGENTS.md` is for coding agents that use the library: conventions, lifecycle, a task-to-call table, qualifying a robot, the output contract, a diagnosis checklist and footguns, each linking to the page that owns it. A change to what an agent must know (a convention, a failure reason, a call's cost) updates it too.
 - `.claude/skills/create-oracle/` takes an agent from an MJCF robot and a list of tasks to a running oracle (`python/oracle/` is its worked example); `.agents/skills/create-oracle` links the folder for Codex. Write it from a finished oracle: a change to the oracle's code or what it found updates it.
 - `AGENTS.override.md` links here so Codex reads this file rather than `AGENTS.md`. Codex follows a linked skill folder but not a linked `SKILL.md`, so the reviewers' files live in `.agents/skills/` and `.claude/agents/` links to them.
-- The guides' Rust blocks only compile as doctests (a test in `lib.rs` holds every page to it): run a changed one once by hand.
+- The README's Rust quick start runs as a doctest. Other Rust blocks compile as doctests (a test in `lib.rs` checks every guide). Run a changed example once by hand.
 - Numbers in the docs come from runs you can name: `docs/benchmarks.md` says how each was measured and how to reproduce it. When a change moves a number, rerun it and update every page that quotes it.
 - A change a user would notice adds a line to `## [Unreleased]` in `CHANGELOG.md`, with **Breaking:** on what breaks code written against the last release. Merging is not releasing: releases batch what `main` collects (`CONTRIBUTING.md#releases`).
 - This file holds lasting rules, not a log of changes: how the code works belongs in `docs/architecture.md` and the modules' doc comments. No page quotes test counts or lists the test files, which every new test would change.
