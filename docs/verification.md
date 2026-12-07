@@ -2,7 +2,7 @@
 
 What the test suite pins down, so you know what to rely on.
 
-`BATCHPLAN_REQUIRE_GPU=1 cargo test --release` runs every test, including the code in these guides, which compiles as doctests. `--features lerobot` adds the export tests and the README's and training-data guide's code, `--features usd` the OpenUSD tests, `--no-default-features --features plan` the CPU-only planner build's, and `--no-default-features` the onboard control build's. All configurations pass on a Ryzen AI Max+ 395 with a Radeon 8060S (Vulkan) and on an M4 Pro (Metal); CI runs them on Linux with the kernels on Mesa's llvmpipe. Earlier versions also passed on an NVIDIA T4 (Vulkan).
+`BATCHPLAN_REQUIRE_GPU=1 cargo test --release` runs every test of the library, including the code in these guides, which compiles as doctests; it no longer runs the training data's tests (reaches, pick-and-place, handovers, reset states and both exports) or the README's and training-data guide's code, which are the crate `batchplan-data`'s: `-p batchplan-data --features lerobot` runs them, and `-p batchplan-data --no-default-features --features lerobot` on the CPU-only planner build. `--features usd` adds the OpenUSD tests, `--no-default-features --features plan` the CPU-only planner build's, and `--no-default-features` the onboard control build's. All configurations pass on a Ryzen AI Max+ 395 with a Radeon 8060S (Vulkan) and on an M4 Pro (Metal); CI runs them on Linux with the kernels on Mesa's llvmpipe. Earlier versions also passed on an NVIDIA T4 (Vulkan).
 
 A bound a bullet states is what its test asserts, on every device. A figure in parentheses after one is what one run measured, on 2026-12-04 at 101b47e: the GPU against the CPU on the Radeon 8060S under RADV (Mesa 26.0.8), the cross-checks against MuJoCo and OpenUSD on its host's CPU. The tests print theirs with `--nocapture`, the scripts theirs as they run.
 
@@ -176,7 +176,9 @@ A bound a bullet states is what its test asserts, on every device. A figure in p
 
 ```bash
 BATCHPLAN_REQUIRE_GPU=1 cargo test --release                       # fail instead of skipping GPU tests without a GPU
-BATCHPLAN_REQUIRE_GPU=1 cargo test --release --features lerobot,usd
+BATCHPLAN_REQUIRE_GPU=1 cargo test --release --features usd
+BATCHPLAN_REQUIRE_GPU=1 cargo test --release -p batchplan-data --features lerobot   # training data
+cargo test --release -p batchplan-data --no-default-features --features lerobot     # training data, CPU-only
 cargo test --release --no-default-features --features plan          # the CPU-only planner build
 cargo test --release --no-default-features                         # the onboard control build
 ```

@@ -34,7 +34,7 @@ impl Field for Map<String, Value> {
 
 value_class! {
     /// How `npy.export` writes the arrays.
-    ExportOptions(batchplan::npy::ExportOptions) in "batchplan.npy" {
+    ExportOptions(batchplan_data::npy::ExportOptions) in "batchplan.npy" {
         /// Extra entries merged into `meta.json`, e.g. generation parameters: any mapping JSON
         /// can hold.
         metadata: Map<String, Value>,
@@ -74,9 +74,9 @@ fn export(
     options: Option<&ExportOptions>,
 ) -> PyResult<()> {
     let worlds = Vec::<batchplan::World>::from_py(worlds)?;
-    let demos = Vec::<batchplan::datagen::Demonstration>::from_py(demos)?;
+    let demos = Vec::<batchplan_data::datagen::Demonstration>::from_py(demos)?;
     let options = options.map(|o| o.0.clone()).unwrap_or_default();
-    py.detach(|| batchplan::npy::export(root, &robot.0, &worlds, &demos, &options))
+    py.detach(|| batchplan_data::npy::export(root, &robot.0, &worlds, &demos, &options))
         .or_raise()
 }
 

@@ -470,11 +470,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "batchplan-data"
+version = "0.18.0"
+dependencies = [
+ "batchplan",
+ "bytemuck",
+ "glam",
+ "rayon",
+ "serde_json",
+]
+
+[[package]]
 name = "batchplan-demos"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "batchplan",
+ "batchplan-data",
  "rayon",
  "rerun",
  "serde_json",

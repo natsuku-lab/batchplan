@@ -49,14 +49,15 @@ impl fmt::Debug for MeshModel {
     }
 }
 
-/// A configuration's clearances in meters: zero where meshes touch or overlap, `1e30` where
-/// there is nothing to measure.
+/// A configuration's clearances in meters, `1e30` where there is nothing to measure: the meshes'
+/// from [`MeshModel::clearance`], zero where they touch or overlap; the collision spheres' from
+/// [`Device::clearance`](crate::Device::clearance), negative where they overlap.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Clearance {
-    /// From the links' meshes to the world's obstacles.
+    /// From the links to the world's obstacles.
     pub world: f32,
-    /// Between the meshes of the link pairs checked for self-collision.
+    /// Between the link pairs checked for self-collision.
     pub self_collision: f32,
 }
 

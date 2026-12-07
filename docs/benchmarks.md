@@ -496,7 +496,7 @@ The share of steps with a servo at its PWM limit is in brackets; at 7.4 V none w
 
 ## Bimanual handovers
 
-`examples/handover/` generates [training episodes](training-data.md#handovers) on two reBot
+`datagen/examples/handover/` generates [training episodes](training-data.md#handovers) on two reBot
 B601-DM arms 44 cm apart. One arm picks up a 24–28 cm block, passes it to the other, and the
 other places it. Half go in each direction. Three quarters of the tables have a wall, a screen
 with an opening, or posts; both arms and the held block must clear the divider. Each stage is
@@ -505,15 +505,18 @@ batched across tasks.
 | 512 tasks | M4 Pro GPU | M4 Pro CPU, 14 threads | Radeon 8060S | Ryzen CPU (32 threads) |
 |---|---|---|---|---|
 | Handovers | 510 of 512 | 510 of 512 | 510 of 512 | 510 of 512 |
-| Time | 0.47 s | 0.47 s | 0.35 s | 0.39 s |
-| Episodes/s | 1,089 | 1,087 | 1,457 | 1,309 |
+| Time | 0.47 s | 0.47 s | 0.28 s | 0.36 s |
+| Episodes/s | 1,089 | 1,087 | 1,813 | 1,408 |
 
-Each figure is the best of six runs per device of the one-unit build in two sessions on
-2026-11-29, at 01d4f77 and at 64d3208, whose default sphere budget for two arms these arms (fitted
-once and kept in `spheres.json`) do not take: on the Ryzen and its Radeon at a load of 4.7 to 7.0
-(with glibc's heap trimming off, as many more runs were within 3%), on the M4 Pro at 5.5 to 6.4. The 510 episodes contain about 110 minutes of
-motion at 30 fps, with a 12.6 s median episode (12.7 s on the Ryzen). The two failures occur at
-grasp IK.
+Each figure is the best of six runs per device of the one-unit build: on the M4 Pro in two
+sessions on 2026-11-29, at 01d4f77 and at 64d3208, whose default sphere budget for two arms these
+arms (fitted once and kept in `spheres.json`) do not take, at a load of 5.5 to 6.4; on the Ryzen
+and its Radeon in one session on 2026-12-06, the generator in `batchplan-data`
+(`cargo run --release -p batchplan-data --example handover -- 512`, with `--cpu` for the CPU),
+at a load of 3.2 to 9.1, where the generator as it was in the library, alternated with it in the
+same session, took 0.32 s and 0.38 s at best.
+The 510 episodes contain about 110 minutes of motion at 30 fps, with a 12.6 s median episode
+(12.7 s on the Ryzen). The two failures occur at grasp IK.
 
 This fixture uses up to 30,000 search samples rather than the default 10,000 for its difficult
 two-arm carries, four block sizes to share held-object models, and four seeds kept for place IK.
@@ -609,7 +612,7 @@ cargo run --release --example sphere_budget -- derived --pairs   # and 64: the p
 
 ## Reproducing
 
-This workspace builds batchplan as one codegen unit (`Cargo.toml`); measurements before [#55](https://github.com/natsuku-lab/batchplan/pull/55) used sixteen unless stated otherwise. A crate that depends on batchplan builds it with its own profile; to build it as here, add `[profile.release.package.batchplan]` with `codegen-units = 1` to that crate's `Cargo.toml`.
+This workspace builds batchplan as one codegen unit (`Cargo.toml`), and batchplan-data too; measurements before [#55](https://github.com/natsuku-lab/batchplan/pull/55) used sixteen unless stated otherwise. A crate that depends on batchplan builds it with its own profile; to build it as here, add `[profile.release.package.batchplan]` with `codegen-units = 1` to that crate's `Cargo.toml`, and `[profile.release.package.batchplan-data]` alike for the generators.
 
 ```bash
 # GPU against CPU
@@ -639,8 +642,8 @@ cargo run --release --example so101_tracking -- data/so101_tracking      # --seq
 
 # Two reBot arms handing blocks over (downloads the arm at a pinned commit, with checksums), and their camera videos
 scripts/fetch_rebot.sh
-cargo run --release --example handover -- 512  # add --cpu for the CPU device
-cargo run --release --features lerobot --example handover -- 16 --lerobot data/handover
+cargo run --release -p batchplan-data --example handover -- 512  # add --cpu for the CPU device
+cargo run --release -p batchplan-data --features lerobot --example handover -- 16 --lerobot data/handover
 .venv/bin/python scripts/replay_mujoco.py data/handover data/handover_video
 
 # The 2,600 problems on every device (downloads robometrics' YAML and VAMP's Panda spheres at pinned commits, with checksums)

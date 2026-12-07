@@ -10,12 +10,11 @@ use std::f32::consts::PI;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-use batchplan::datagen::{Demonstration, Origin};
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionWeights, DepthFilter, DepthImage, Device, Distance, Error, Held, Intrinsics,
-    JointTrajectory, Obstacle, Occlusion, OccupancyMap, Pose, Robot, RobotMask, SdfGrid,
-    SdfOptions, SphereOptions, Weighing, World, sdf,
+    CollisionWeights, DepthFilter, DepthImage, Device, Distance, Error, Held, Intrinsics, Obstacle,
+    Occlusion, OccupancyMap, Pose, Robot, RobotMask, SdfGrid, SdfOptions, SphereOptions, Weighing,
+    World, sdf,
 };
 use glam::{BVec3, EulerRot, Mat3, Quat, Vec2, Vec3};
 
@@ -1353,127 +1352,6 @@ fn usd_scene_meshes_load_as_grids_honoring_the_approximation() {
         notch(&world.obstacles[1], 1.0) < 0.0,
         "the convex hull fills it"
     );
-}
-
-/// A two-frame demonstration in `world` that stays at the default pose.
-fn still_demo(robot: &Robot, world: u32) -> Demonstration {
-    let q = robot.default_q();
-    let trajectory = JointTrajectory {
-        dof: q.len(),
-        dt: 0.1,
-        duration: 0.1,
-        positions: [q, q].concat(),
-        velocities: vec![0.0; 2 * q.len()],
-        accelerations: vec![0.0; 2 * q.len()],
-    };
-    Demonstration {
-        origin: Origin::Nominal,
-        world,
-        task: batchplan::datagen::REACH_TASK.into(),
-        goal: robot.ee_pose(q, 0),
-        trajectory,
-        gripper: vec![1.0; 2],
-        carried: None,
-    }
-}
-
-#[test]
-fn exports_write_each_grid_once() {
-    let robot = common::panda().unwrap();
-    let mut mesh = (vec![], vec![]);
-    add_box(&mut mesh, Vec3::ZERO, Vec3::splat(0.1));
-    let grid = Arc::new(SdfGrid::from_mesh(&mesh.0, &mesh.1, &SdfOptions::default()).unwrap());
-    let shared = |x: f32| Obstacle::Sdf {
-        grid: grid.clone(),
-        center: Vec3::new(x, 0.5, 0.0),
-        rotation: Quat::IDENTITY,
-    };
-    let worlds = vec![
-        World::new(vec![shared(0.3)]),
-        World::new(vec![shared(0.5), shared(0.6)]),
-    ];
-    let root = scratch("export");
-    batchplan::npy::export(
-        &root,
-        &robot,
-        &worlds,
-        &[still_demo(&robot, 1)],
-        &Default::default(),
-    )
-    .unwrap();
-    let json: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(root.join("worlds.json")).unwrap()).unwrap();
-    assert_eq!(json["grids"].as_array().unwrap().len(), 1);
-    let grid_of = |w: usize, o: usize| json["worlds"][w]["obstacles"][o]["grid"].as_u64();
-    assert_eq!([grid_of(0, 0), grid_of(1, 0), grid_of(1, 1)], [Some(0); 3]);
-    let back: SdfGrid = serde_json::from_value(json["grids"][0].clone()).unwrap();
-    assert_eq!(back, *grid);
-}
-
-#[cfg(feature = "lerobot")]
-#[test]
-fn lerobot_exports_describe_grids_by_their_boxes() {
-    use std::fs::File;
-
-    use arrow_array::{Array, FixedSizeListArray, Float32Array};
-    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-
-    let robot = common::panda().unwrap();
-    let mut mesh = (vec![], vec![]);
-    add_box(&mut mesh, Vec3::ZERO, Vec3::new(0.2, 0.1, 0.1));
-    let grid = Arc::new(SdfGrid::from_mesh(&mesh.0, &mesh.1, &SdfOptions::default()).unwrap());
-    let (center, rotation) = (Vec3::new(0.5, 0.2, 0.0), Quat::from_rotation_z(0.5));
-    let worlds = vec![World::new(vec![Obstacle::Sdf {
-        grid: grid.clone(),
-        center,
-        rotation,
-    }])];
-    let root = scratch("lerobot");
-    batchplan::lerobot::export(
-        &root,
-        &robot,
-        &worlds,
-        &[still_demo(&robot, 0)],
-        &Default::default(),
-    )
-    .unwrap();
-    let file = File::open(root.join("data/chunk-000/file-000.parquet")).unwrap();
-    let batch = ParquetRecordBatchReaderBuilder::try_new(file)
-        .unwrap()
-        .build()
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap();
-    let column = batch
-        .column_by_name("observation.environment_state")
-        .unwrap();
-    let rows = column
-        .as_any()
-        .downcast_ref::<FixedSizeListArray>()
-        .unwrap();
-    let first = rows.value(0);
-    let values = first
-        .as_any()
-        .downcast_ref::<Float32Array>()
-        .unwrap()
-        .values();
-    let (lo, hi) = (grid.lower_corner(), grid.upper_corner());
-    let (mid, half) = (center + rotation * (0.5 * (lo + hi)), 0.5 * (hi - lo));
-    let expected = [
-        1.0, 4.0, mid.x, mid.y, mid.z, half.x, half.y, half.z, rotation.x, rotation.y, rotation.z,
-        rotation.w,
-    ];
-    for (got, want) in values[7..19].iter().zip(expected) {
-        assert!(
-            (got - want).abs() < 1e-6,
-            "{:?} vs {expected:?}",
-            &values[7..19]
-        );
-    }
-    let meta: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(root.join("meta/batchplan.json")).unwrap()).unwrap();
-    assert_eq!(meta["worlds"]["grids"].as_array().unwrap().len(), 1);
 }
 
 #[test]

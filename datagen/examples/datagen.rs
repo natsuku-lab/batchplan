@@ -2,10 +2,11 @@
 //! worlds plus recoveries from perturbed mid-path states, timed within the robot's limits at
 //! randomized speed; or, with `--pick-place`, boxes picked up and set down across a table.
 //!
-//! cargo run --release --example datagen -- [--pick-place] <out_dir> [episodes=256] [fps=20]
+//! cargo run --release -p batchplan-data --example datagen -- [--pick-place] <out_dir>
+//!     [episodes=256] [fps=20]
 //!     writes plain NumPy `.npy` arrays
-//! cargo run --release --features lerobot --example datagen -- --lerobot [--file-mb N] <out_dir>
-//!     [episodes] [fps]
+//! cargo run --release -p batchplan-data --features lerobot --example datagen -- --lerobot
+//!     [--file-mb N] <out_dir> [episodes] [fps]
 //!     writes a LeRobot v3.0 dataset, starting new files past N MB (default 100)
 
 #[path = "common/mod.rs"]
@@ -15,9 +16,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::Result;
-use batchplan::datagen::{self, DemoOptions, Demonstration, Origin, PickPlaceOptions};
 use batchplan::rng::Rng;
 use batchplan::{Device, IkProblem, Robot, World};
+use batchplan_data::datagen::{self, DemoOptions, Demonstration, Origin, PickPlaceOptions};
+use batchplan_data::npy;
 
 fn main() -> Result<()> {
     use anyhow::Context;
@@ -98,12 +100,12 @@ fn main() -> Result<()> {
             "device": device.name(),
         });
         let metadata = metadata.as_object().expect("an object").clone();
-        batchplan::npy::export(
+        npy::export(
             &out,
             &robot,
             &worlds,
             &demos,
-            &batchplan::npy::ExportOptions { metadata },
+            &npy::ExportOptions { metadata },
         )?;
     }
     println!("wrote {} episodes to {}", demos.len(), out.display());
@@ -118,11 +120,11 @@ fn export_lerobot(
     demos: &[Demonstration],
     file_mb: usize,
 ) -> Result<()> {
-    let options = batchplan::lerobot::ExportOptions {
+    let options = batchplan_data::lerobot::ExportOptions {
         data_files_size_in_mb: file_mb,
         ..Default::default()
     };
-    Ok(batchplan::lerobot::export(
+    Ok(batchplan_data::lerobot::export(
         out, robot, worlds, demos, &options,
     )?)
 }

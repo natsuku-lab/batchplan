@@ -226,6 +226,9 @@ def test_evaluate_measures_clearances_and_the_cost(tasks_robot):
         assert math.isclose(into[0].distance, e.world_clearance[1], abs_tol=1e-5), into
         unweighted = device.evaluate(worlds, [1], [q])
         assert unweighted.cost[0] == 0 and not np.any(unweighted.gradient), "the default weighs 0"
+        # The clearances alone: the ball overlaps the hand, the table leaves it clear.
+        clear, into_ball = device.clearance(worlds, [0, 1], [q, q])
+        assert clear.world > 0 and clear.self_collision > 0 and into_ball.world < 0, clear
         with pytest.raises(IndexError):
             e.collision_free(3)
 

@@ -7,20 +7,21 @@ use crate::error::OrRaise;
 use crate::field::{self, Field};
 use crate::robot::Robot;
 
-/// A configuration's clearances in meters: zero where meshes touch or overlap, 1e30 where there is
-/// nothing to measure.
+/// A configuration's clearances in meters, 1e30 where there is nothing to measure: the meshes' from
+/// `MeshModel.clearance`, zero where they touch or overlap; the collision spheres' from
+/// `Device.clearance`, negative where they overlap.
 #[pyclass(module = "batchplan", frozen)]
-pub(crate) struct Clearance(batchplan::Clearance);
+pub(crate) struct Clearance(pub(crate) batchplan::Clearance);
 
 #[pymethods]
 impl Clearance {
-    /// From the links' meshes to the world's obstacles.
+    /// From the links to the world's obstacles.
     #[getter]
     fn world(&self) -> f64 {
         field::shortest(self.0.world)
     }
 
-    /// Between the meshes of the link pairs checked for self-collision.
+    /// Between the link pairs checked for self-collision.
     #[getter]
     fn self_collision(&self) -> f64 {
         field::shortest(self.0.self_collision)

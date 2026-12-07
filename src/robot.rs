@@ -1430,13 +1430,16 @@ impl Robot {
         &self.continuous
     }
 
-    /// Joint `j`'s position limits; unbounded for continuous joints.
+    /// Joint `j`'s position limits, `[lower, upper]`: [`Robot::lower`] and [`Robot::upper`], but
+    /// unbounded for a continuous joint, which turns without limit. What a configuration is checked
+    /// and clamped against.
+    #[must_use]
     #[inline]
-    pub(crate) fn bounds(&self, j: usize) -> (f32, f32) {
+    pub fn bounds(&self, j: usize) -> [f32; 2] {
         if self.continuous[j] {
-            (f32::NEG_INFINITY, f32::INFINITY)
+            [f32::NEG_INFINITY, f32::INFINITY]
         } else {
-            (self.lower[j], self.upper[j])
+            [self.lower[j], self.upper[j]]
         }
     }
 
@@ -1558,7 +1561,7 @@ impl Robot {
                 self.dof()
             );
             for (j, &value) in q.iter().enumerate() {
-                let (lower, upper) = self.bounds(j);
+                let [lower, upper] = self.bounds(j);
                 let excess = (lower - value).max(value - upper).max(0.0);
                 ensure_input!(
                     value.is_finite() && excess <= tolerance,
@@ -1575,18 +1578,19 @@ impl Robot {
         let mut corrected = items.to_vec();
         for item in &mut corrected {
             for (j, value) in start_mut(item).iter_mut().enumerate() {
-                let (lower, upper) = self.bounds(j);
+                let [lower, upper] = self.bounds(j);
                 *value = value.clamp(lower, upper);
             }
         }
         Ok(Cow::Owned(corrected))
     }
 
-    /// Whether `q` is within every joint's limits.
-    #[cfg(feature = "plan")]
-    pub(crate) fn within(&self, q: &[f32]) -> bool {
+    /// Whether every joint of `q` is within its [`Robot::bounds`]: any value of a continuous joint
+    /// is.
+    #[must_use]
+    pub fn within(&self, q: &[f32]) -> bool {
         q.iter().enumerate().all(|(j, &v)| {
-            let (lo, hi) = self.bounds(j);
+            let [lo, hi] = self.bounds(j);
             v >= lo && v <= hi
         })
     }
@@ -1657,14 +1661,24 @@ impl Robot {
         crate::HandReach::of(path.into_iter().rev())
     }
 
-    /// The prefix of the part hand `hand`'s frame belongs to (`left_`), on a robot made of parts.
-    #[cfg(feature = "plan")]
-    pub(crate) fn hand_prefix(&self, hand: usize) -> Option<&str> {
-        let link = &self.links[self.ee_links[hand]].name;
-        self.parts
-            .iter()
-            .map(|p| p.prefix.as_str())
-            .find(|prefix| !prefix.is_empty() && link.starts_with(prefix))
+    /// The name of hand `hand`'s IK frame: the link [`RobotOptions::ee_links`] names for it, with
+    /// its part's prefix on a robot made of parts, as [`Robot::link_pose`] takes it.
+    #[must_use]
+    pub fn ee_link(&self, hand: usize) -> &str {
+        &self.links[self.ee_links[hand]].name
+    }
+
+    /// Names of the links on the way to hand `hand`'s IK frame that a joint of their own moves,
+    /// root first, as [`Robot::link_pose`] takes them; [`Robot::hand_joints`] lists the joints that
+    /// move them. The first is the link the root-most of those joints moves: an arm's shoulder
+    /// where the arm stands on a fixed base, but a torso the hands share, or a mobile base, where
+    /// a joint moves those.
+    #[must_use]
+    pub fn hand_chain(&self, hand: usize) -> Vec<&str> {
+        let chain = self.chain(self.ee_links[hand]);
+        chain
+            .map(|(link, _)| self.links[link].name.as_str())
+            .collect()
     }
 
     /// The joints that move hand `hand`, root first: the actuated joints of its chain (a mimic

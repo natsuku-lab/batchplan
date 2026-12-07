@@ -24,13 +24,13 @@
 
 **batchplan is a Rust library for batched, collision-aware robot motion planning.** Solve IK, find paths, and generate trajectories within robot limits across many scenes in one call. Planning runs on the CPU, with optional [wgpu](https://wgpu.rs) acceleration for IK and trajectory optimization.
 
-Use it standalone, through its [ROS 2 integration](https://github.com/natsuku-lab/batchplan-ros), or to generate [LeRobot training datasets](docs/training-data.md). Perception that turns depth into objects is a separate, optional crate: [batchplan-miru](miru/README.md).
+Use it standalone, through its [ROS 2 integration](https://github.com/natsuku-lab/batchplan-ros), or to generate [LeRobot training datasets](docs/training-data.md) with the optional crate `batchplan-data`. Perception that turns depth into objects is a separate, optional crate: [batchplan-miru](miru/README.md).
 
 - **Plan:** batched IK, RRT-Connect on SIMD collision checks, and B-spline paths, optionally optimized with L-BFGS, timed optimally within velocity, acceleration, jerk and hand speed limits. Paths can keep a cup upright or a tray level between two hands, follow straight lines, pick and place, turn a knob, a cap or a lever, join without stopping, and start while the robot moves.
 - **Live motion:** follow a trajectory as the world changes, replan or stop in time, and servo the hand toward a moving target.
 - **Robots:** URDF, MJCF or OpenUSD, including mimic, ball and floating joints and closed loops, or several robots assembled into one. Collision spheres are fitted automatically. IK solves every hand at once, and one arm can hold still while another moves.
 - **Worlds:** boxes, spheres, cylinders, capsules and distance grids from meshes, point clouds or fused depth images, with the links allowed to touch them.
-- **Data:** reaches with recoveries, pick-and-place episodes and two-arm handovers, with grippers and task strings, plus perturbed start states for reinforcement learning. Export as LeRobot v3.0 datasets or NumPy arrays, and replay in MuJoCo with camera videos (`scripts/replay_mujoco.py`).
+- **Data** (`batchplan-data`)**:** reaches with recoveries, pick-and-place episodes and two-arm handovers, with grippers and task strings, plus perturbed start states for reinforcement learning. Export as LeRobot v3.0 datasets or NumPy arrays, and replay in MuJoCo with camera videos (`scripts/replay_mujoco.py`).
 - **Embeddable:** CPU-only builds, threads you own, time budgets, allocation-free sampling and typed errors, for use inside a robot's control process. On a Raspberry Pi 5's four cores one collision-aware IK takes 0.4 ms and the tabletop benchmark plans 1,772 problems a second ([measured](docs/benchmarks.md#on-a-raspberry-pi-5)).
 
 ## Install
@@ -41,15 +41,19 @@ Add the planner to a Rust project with Cargo.
 cargo add batchplan
 ```
 
-For LeRobot dataset export, OpenUSD loading and miru depth perception, use these two commands.
+For OpenUSD loading, training data with LeRobot dataset export, and miru depth perception, use
+these three commands.
 
 ```bash
-cargo add batchplan --features lerobot,usd
+cargo add batchplan --features usd
+cargo add batchplan-data --features lerobot
 cargo add batchplan-miru --rename miru
 ```
 
-The two features belong to `batchplan`. The optional perception crate is published as
-`batchplan-miru` and imported as `miru`. [Perception quick start](miru/README.md#adding-it)
+The `usd` feature belongs to `batchplan`, and `lerobot` to the optional training-data crate
+`batchplan-data` ([Training data](docs/training-data.md)). The optional perception crate is
+published as `batchplan-miru` and imported as `miru`.
+[Perception quick start](miru/README.md#adding-it)
 
 Install the Python bindings with pip.
 
@@ -65,7 +69,6 @@ or newer. Source installations require a Rust toolchain.
 | Cargo feature | Default | Adds |
 |---|---|---|
 | `gpu` | on | GPU devices through wgpu. Without it, batchplan is CPU-only and has no GPU dependencies. |
-| `lerobot` | off | LeRobot v3.0 export (Arrow, Parquet). |
 | `usd` | off | Robots and scenes from OpenUSD. |
 
 batchplan builds on stable Rust 1.90 or later (1.96 with `usd`), with no build flags to set: its collision checks use the widest SIMD instructions the CPU has, chosen when the program runs (SSE2 up to AVX-512 on x86-64, NEON on ARM).
@@ -183,13 +186,13 @@ fn main() -> Result<(), Error> {
 
 ### Make a training dataset
 
-With `--features lerobot`:
+With the training-data crate and its LeRobot export (`cargo add batchplan-data --features lerobot`):
 
 ```rust,no_run
-use batchplan::datagen::DemoOptions;
 use batchplan::glam::{Quat, Vec3};
-use batchplan::lerobot::ExportOptions;
-use batchplan::{Device, Error, IkProblem, Pose, Robot, RobotOptions, World, datagen, lerobot};
+use batchplan::{Device, Error, IkProblem, Pose, Robot, RobotOptions, World};
+use batchplan_data::datagen::{self, DemoOptions};
+use batchplan_data::lerobot::{self, ExportOptions};
 
 fn main() -> Result<(), Error> {
     let robot = Robot::load(
@@ -314,10 +317,10 @@ A GPU call costs 1.3 ms on the Radeon (2.1 ms on the M4 Pro), so one problem at 
 
 | Command | What it does |
 |---|---|
-| `scripts/fetch_rebot.sh && cargo run --release --example handover` | Two reBot B601 arms hand blocks to each other in 512 scenes, three in four divided down the middle: the bimanual benchmark. `--features lerobot` and `-- 16 --lerobot data/handover` write a LeRobot dataset, and `scripts/replay_mujoco.py data/handover data/handover_video` adds three camera videos. |
+| `scripts/fetch_rebot.sh && cargo run --release -p batchplan-data --example handover` | Two reBot B601 arms hand blocks to each other in 512 scenes, three in four divided down the middle: the bimanual benchmark. `--features lerobot` and `-- 16 --lerobot data/handover` write a LeRobot dataset, and `scripts/replay_mujoco.py data/handover data/handover_video` adds three camera videos. |
 | `cargo run --release --example bench -- 512` | IK and planning for 512 cluttered tabletop scenes, GPU against CPU. |
-| `cargo run --release --example datagen -- data/demo 512 20` | Reaches and recoveries in 512 scenes, as `.npy` arrays at 20 fps. |
-| `cargo run --release --features lerobot --example datagen -- --pick-place --lerobot data/pick 512 20` | Pick-and-place episodes as a LeRobot dataset. |
+| `cargo run --release -p batchplan-data --example datagen -- data/demo 512 20` | Reaches and recoveries in 512 scenes, as `.npy` arrays at 20 fps. |
+| `cargo run --release -p batchplan-data --features lerobot --example datagen -- --pick-place --lerobot data/pick 512 20` | Pick-and-place episodes as a LeRobot dataset. |
 | `cargo run --release --example tasks` | Picks and places on 64 random tabletops: how many get through, where the rest stop, and how long a call takes. |
 | `cargo run --release --example tool_paths` | Straight moves and pours of the Panda's hand, one at a time and 64 at once. |
 | `cargo run --release --example depth` | Builds a distance grid from a rendered depth image and plans around it. |
@@ -351,4 +354,4 @@ The test robots under `assets/` keep their own licences, listed with their sourc
 - The Robotiq 2F-85 is from PickNik's ros2_robotiq_gripper (BSD-3-Clause).
 - The SO-101 is from TheRobotStudio's SO-ARM100 (Apache-2.0).
 
-The reBot B601 arms that `examples/handover/` uses are not in the repository: `scripts/fetch_rebot.sh` downloads them from Seeed Studio's [reBot-DevArm](https://github.com/Seeed-Projects/reBot-DevArm) at a pinned commit (CERN-OHL-W-2.0).
+The reBot B601 arms that `datagen/examples/handover/` uses are not in the repository: `scripts/fetch_rebot.sh` downloads them from Seeed Studio's [reBot-DevArm](https://github.com/Seeed-Projects/reBot-DevArm) at a pinned commit (CERN-OHL-W-2.0).

@@ -12,8 +12,10 @@ name = "_native"
 crate-type = ["cdylib"]
 
 [dependencies]
-# The LeRobot export adds Arrow and Parquet, compiled into the extension: nothing more to import.
-batchplan = { path = "..", features = ["lerobot"] }
+batchplan = { path = ".." }
+# Training data, `batchplan.datagen`, `batchplan.npy` and `batchplan.lerobot`; the LeRobot export
+# adds Arrow and Parquet, compiled into the extension: nothing more to import.
+batchplan-data = { path = "../datagen", features = ["lerobot"] }
 numpy = "0.30"
 pyo3 = { version = "0.30", features = ["abi3-py310", "extension-module"] }
 serde_json = "1"

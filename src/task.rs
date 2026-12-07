@@ -1281,7 +1281,7 @@ pub fn place(
                 idle.len()
             );
             let within = |j: usize| {
-                let (lo, hi) = robot.bounds(j);
+                let [lo, hi] = robot.bounds(j);
                 idle[j].is_finite() && idle[j] >= lo && idle[j] <= hi
             };
             // The joints the idle configuration counts for: those no hand that holds the object

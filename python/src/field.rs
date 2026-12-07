@@ -303,7 +303,8 @@ impl Field for [f32; 2] {
 /// turns it into the value (`From`). Every field of the Rust struct is named, as a getter or under
 /// `hidden`, so a field added to it fails to build here until the class covers it. A field whose
 /// name Python reserves takes another with `as`: `from as "from_": f32`. A class of a submodule
-/// names it with `in`: `ExportOptions(batchplan::npy::ExportOptions) in "batchplan.npy" { .. }`.
+/// names it with `in`:
+/// `ExportOptions(batchplan_data::npy::ExportOptions) in "batchplan.npy" { .. }`.
 macro_rules! value_class {
     (
         $(#[$meta:meta])*

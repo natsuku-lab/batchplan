@@ -7,7 +7,6 @@ mod common;
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, PI};
 
-use batchplan::datagen::{self, DemoOptions};
 use batchplan::rng::Rng;
 use batchplan::{
     AttachedObject, CollisionWeights, Device, Error, Goal, GripperCalibration, HandConstraint,
@@ -477,21 +476,6 @@ fn malformed_batches_are_errors_on_every_device() {
         let far = pull(f32::MAX);
         let pulled = batchplan::pull(&d, &knobs, &[far], &tasks);
         assert!(input(pulled.map(|_| ())), "{name}: a pull of f32::MAX m");
-        // Demonstrations without end: a speed of nothing, and frames no time apart.
-        let goals = [IkProblem::new(0, target)];
-        for o in [
-            DemoOptions {
-                speed_scale: (0.0, 1.0),
-                ..DemoOptions::default()
-            },
-            DemoOptions {
-                dt: 0.0,
-                ..DemoOptions::default()
-            },
-        ] {
-            let demos = datagen::demonstrations(&d, &worlds, &goals, &o).map(|_| ());
-            assert!(input(demos), "{name}: {o:?}");
-        }
     }
     // A breach of a hand's constraint is read within IK's precision: a hand pinned level turned
     // 5 mrad keeps it, 50 mrad does not.
@@ -2583,6 +2567,11 @@ fn ik_takes_a_continuous_joint_past_a_turn_on_every_device() {
     };
     let robot = Robot::from_urdf(common::TURNTABLE, &options).unwrap();
     assert_eq!(robot.continuous(), [true, false]);
+    // What configurations are checked and clamped against: the turn's limits are none, the
+    // shoulder's its own.
+    let (shoulder, unbounded) = ([-1.0, 1.0], [f32::NEG_INFINITY, f32::INFINITY]);
+    assert_eq!([robot.bounds(0), robot.bounds(1)], [unbounded, shoulder]);
+    assert!(robot.within(&[40.0, 1.0]) && !robot.within(&[0.0, 1.1]));
     // Nor at rest: a default past a turn is the robot's as given.
     let past_a_turn = RobotOptions {
         default_q: [("turn".to_string(), 5.0)].into(),

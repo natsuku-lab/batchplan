@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Every check CI's lint, demos and python jobs run, on the library, `miru`, the demos crate and the
-# Python bindings: rustfmt with the style guide's options (stable, then the ones only nightly has),
-# clippy with each feature set, the docs and ruff on the Python, all with warnings denied, then the
-# comments on bare `bool` arguments and the library's budgets. Run it before every push.
+# Every check CI's lint, demos and python jobs run, on the library, `miru`, `datagen`, the demos
+# crate and the Python bindings: rustfmt with the style guide's options (stable, then the ones only
+# nightly has), clippy with each feature set, the docs and ruff on the Python, all with warnings
+# denied, then the comments on bare `bool` arguments and the library's budgets. Run it before every
+# push.
 #
 #   scripts/check.sh
 set -euo pipefail
@@ -16,16 +17,20 @@ for crate in . demos python; do
   (cd "$crate" && cargo fmt --check && cargo +nightly fmt --check -- "${nightly[@]}")
 done
 cargo clippy --all-targets
-cargo clippy --all-targets --features lerobot,usd
+cargo clippy --all-targets --features usd
 cargo clippy --all-targets --no-default-features --features plan
 cargo clippy --all-targets --no-default-features
-cargo doc --no-deps --features lerobot,usd
+cargo doc --no-deps --features usd
 cargo doc --no-deps --no-default-features
 # docs/api.md is written from the rustdoc, with the nightly scripts/api.py pins.
 scripts/api.py --check
 cargo clippy -p batchplan-miru --all-targets
 cargo clippy -p batchplan-miru --all-targets --features gpu
 cargo doc --no-deps -p batchplan-miru
+cargo clippy -p batchplan-data --all-targets
+cargo clippy -p batchplan-data --all-targets --features lerobot
+cargo clippy -p batchplan-data --all-targets --no-default-features
+cargo doc --no-deps -p batchplan-data --features lerobot
 (cd demos && CARGO_TARGET_DIR="$CARGO_TARGET_DIR/demos" cargo clippy --release --all-targets)
 (cd python && CARGO_TARGET_DIR="$CARGO_TARGET_DIR/python" cargo clippy --all-targets)
 (cd python && uv run --only-group dev ruff check . && uv run --only-group dev ruff format --check .)
@@ -33,10 +38,11 @@ cargo doc --no-deps -p batchplan-miru
 uv run --project python --only-group dev ast-grep scan --rule scripts/bool_arguments.yml
 # The library's size and complexity, held to the budgets in scripts/budgets.toml.
 scripts/budgets.py
-# The library never depends on `miru`: no dependency of any kind, and nothing of it names it.
-cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; deps = [d["name"] for p in json.load(sys.stdin)["packages"] if p["name"] == "batchplan" for d in p["dependencies"]]; sys.exit("batchplan depends on batchplan-miru" if "batchplan-miru" in deps else 0)'
-if named=$(git grep -niw miru -- src tests examples); then
-  echo "src, tests, examples: miru named:"; echo "$named"; exit 1
+# The library never depends on `miru` or `datagen`: no dependency of any kind, and nothing of it
+# names them, by package, library or directory.
+cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; deps = [d["name"] for p in json.load(sys.stdin)["packages"] if p["name"] == "batchplan" for d in p["dependencies"]]; found = [c for c in ("batchplan-miru", "batchplan-data") if c in deps]; sys.exit(f"batchplan depends on {found}" if found else 0)'
+if named=$(git grep -niwE 'miru|batchplan[-_]data|datagen' -- src tests examples); then
+  echo "src, tests, examples: miru or batchplan-data named:"; echo "$named"; exit 1
 fi
 # The repository is public: no committed file holds a home directory's path.
 if paths=$(git grep -naE '/(Users|home)/[A-Za-z]'); then

@@ -45,6 +45,8 @@ Guide: [robots.md](robots.md).
 | `Robot::lower()` | Each joint's lower position limit (radians, or meters for prismatic joints). |
 | `Robot::upper()` | Each joint's upper position limit. |
 | `Robot::continuous()` | Which joints are continuous: they turn without limit and their values wrap every 2π. |
+| `Robot::bounds(j)` | Joint `j`'s position limits, `[lower, upper]`: `Robot::lower` and `Robot::upper`, but unbounded for a continuous joint, which turns without limit. |
+| `Robot::within(q)` | Whether every joint of `q` is within its `Robot::bounds`: any value of a continuous joint is. |
 | `Robot::max_velocity()` | Each joint's velocity limit (per second), with `RobotOptions::velocity_scale` applied. |
 | `Robot::max_acceleration()` | Each joint's acceleration limit, with `RobotOptions::acceleration_scale` applied. |
 | `Robot::max_jerk()` | Each joint's jerk limit, with `RobotOptions::jerk_scale` applied. |
@@ -53,6 +55,8 @@ Guide: [robots.md](robots.md).
 | `Robot::hands()` | The number of hands: IK target frames (`RobotOptions::ee_links`). |
 | `Robot::ee_pose(q, hand)` | World pose of hand `hand`'s IK target frame at configuration `q`. |
 | `Robot::hand_reach(hand)` | An outer bound for hand `hand`'s IK targets. |
+| `Robot::ee_link(hand)` | The name of hand `hand`'s IK frame: the link `RobotOptions::ee_links` names for it, with its part's prefix on a robot made of parts, as `Robot::link_pose` takes it. |
+| `Robot::hand_chain(hand)` | Names of the links on the way to hand `hand`'s IK frame that a joint of their own moves, root first, as `Robot::link_pose` takes them; `Robot::hand_joints` lists the joints that move them. |
 | `Robot::hand_joints(hand)` | The joints that move hand `hand`, root first: the actuated joints of its chain (a mimic joint counts as its leader). |
 | `Robot::hand_links(hand)` | Names of the links of hand `hand`, for `Touch`: the first link at or above its frame that has collision spheres (the Panda's `panda_hand`, above its tool frame) and every link below that one, its fingers and any object it holds, with the fingers `RobotOptions::finger_links` names. |
 | `Robot::finger_links(hand)` | Names of the links hand `hand` grips with: those `RobotOptions::finger_links` names for it, or else the links below the first of `Robot::hand_links` that have collision spheres, its fingers (and any object it holds) without its palm. |
@@ -83,7 +87,7 @@ Guide: [robots.md](robots.md).
 | `MeshModel` | A robot's links as triangle meshes, for clearances measured against its geometry. |
 | `MeshModel::try_new(robot)` | Loads the meshes of `robot`'s links: their collision geometry. Guide: [checking against meshes](robots.md#checking-against-meshes). |
 | `MeshModel::clearance(worlds, item_world, q)` | The clearances of each configuration (`[items, dof]`), from the obstacles of `worlds[item_world[i]]` its links may not touch, and between its links. |
-| `Clearance` | A configuration's clearances in meters: zero where meshes touch or overlap, `1e30` where there is nothing to measure. Fields: `world`, `self_collision`. |
+| `Clearance` | A configuration's clearances in meters, `1e30` where there is nothing to measure: the meshes' from `MeshModel::clearance`, zero where they touch or overlap; the collision spheres' from `Device::clearance`, negative where they overlap. Fields: `world`, `self_collision`. |
 | `HandReach` | A necessary condition for a hand to reach a pose. |
 | `HandReach::excludes(target, options)` | True only when even the closest point of the wrist circle lies beyond the arm's maximum reach, allowing both of IK's pose tolerances. Guide: [kinematics](robots.md#kinematics). |
 | `HandReach::excludes_at(target, tool, options)` | `HandReach::excludes` where IK meets its tolerances at `tool`, a point in the hand's IK frame, as it does at a tool offset's position (`IkProblem::tool_offsets`): `target` is the IK frame's pose, for a tool's pose `tool_pose.mul_pose(offset.inverse())`. Guide: [kinematics](robots.md#kinematics). |
@@ -196,6 +200,7 @@ Guide: [devices.md](devices.md).
 | `Device::contacts(worlds, item_world, q, within)` | What each configuration in `q` (`[items, dof]`) comes within `within` meters of in `worlds[item_world[item]]`, nearest first: every link and obstacle, and every pair of links checked against each other, whose spheres come that close. |
 | `Device::contacts_holding(worlds, item_world, q, within, holding)` | `Device::contacts` for configurations that hold objects: `holding[item]` is what item `item` holds, or `None`. |
 | `Device::install(op)` | Runs `op` on this device's threads, so that the parallel loops in it (rayon's) run there too and not on the global pool: how work done beside the device's own, as a crate built on this one does, keeps to the threads the device was given. |
+| `Device::clearance(worlds, item_world, q)` | The world and self clearance of each configuration in `q` (`[items, dof]`) against `worlds[item_world[item]]`, on the robot's spheres: what a check of which configurations are free needs, without the cost and gradient `Device::evaluate` computes, on each device's fastest way to it (the CPU's SIMD lanes, a GPU kernel that writes two values an item). |
 | `Worlds` | Worlds prepared for one `Device` by `Device::upload`. |
 
 ## Inverse kinematics
@@ -419,33 +424,6 @@ Guide: [planning.md](planning.md#live-motion).
 | `ServoStatus` | What a servo step did. Variants: `Normal`, `Slowing`, `Halted`, `Arrived`, `Stalled`. |
 | `ServoStep` | One servo step: the state to command next, what the step did, and how far the hand is from the target (meters). Fields: `state`, `status`, `error`, `contacts`. |
 | `servo(device, worlds, world, state, target, o)` | One servo step from `state` toward the hand at `target`, in world `world` of `worlds`: the joint state that best follows the hand velocity the pose's error asks for, within the joints' velocity, acceleration and jerk limits. |
-
-## Training data
-
-Guide: [training-data.md](training-data.md).
-
-| | |
-|---|---|
-| `datagen::RecoveryOptions` | How `recovery_problems` perturbs planned paths. Fields: `per_trajectory`, `sigma`, `phase`, `rng_seed`. |
-| `datagen::Recovery` | A planning problem that starts from a perturbed state of a planned path. Fields: `parent`, `phase`, `problem`. |
-| `datagen::recovery_problems(device, worlds, result, o)` | Simulates policy mistakes: perturbs states along the best path of each solved problem and keeps the collision-free ones as problems toward the same goal. |
-| `datagen::reset_states(device, worlds, demos, o)` | States to start episodes from, such as a reinforcement learner's reset bank: samples of `demos` with the joint noise of `o`, at rest, kept where they are collision-free. |
-| `datagen::Origin` | Where a demonstration starts. Variants: `Nominal`, `Recovery`. |
-| `datagen::Origin::parent()` | The demonstration a recovery branches from; `None` for nominal demonstrations. |
-| `datagen::REACH_TASK` | The task of every reach demonstration. |
-| `datagen::Demonstration` | One time-parameterized episode in `worlds[world]`. Fields: `origin`, `world`, `task`, `goal`, `trajectory`, `gripper`, `carried`. |
-| `datagen::Carried` | An obstacle that moves during an episode: its index among the world's obstacles and its pose (the obstacle's own frame: centre and rotation) at each sample. Fields: `obstacle`, `poses`. |
-| `datagen::DemoOptions` | How `demonstrations` solves, plans, perturbs and times its episodes. Fields: `ik`, `plan`, `recovery`, `start_noise`, `speed_scale`, `dt`, `rng_seed`. |
-| `datagen::demonstrations(device, worlds, goals, o)` | Reach-to-pose demonstrations for each goal, followed by recoveries from perturbed states of those demonstrations. |
-| `datagen::PickPlace` | One pick-and-place task: pick up the cuboid `object` of `worlds[world]` from above and set it down with its centre and rotation at `place`, or turned onto itself where it cannot be set down so (half a turn, or a quarter for a square footprint: the box looks the same). Fields: `world`, `object`, `place`, `support`. |
-| `datagen::PickPlaceOptions` | How `pick_and_place` and `handover` grasp, move and time their episodes. Fields: `task`, `approach`, `grasp_depth`, `max_width`, `gripper_time`, `speed_scale`, `dt`, `rng_seed`. |
-| `datagen::pick_and_place(device, worlds, tasks, o)` | Pick-and-place demonstrations, one per task that every step succeeds for; the others are skipped. |
-| `datagen::Handover` | One handover: hand `from` picks up the cuboid `object` of `worlds[world]` and brings it to `meet`, where hand `to` takes it; then hand `to` sets it down at `place`. Fields: `world`, `object`, `from`, `to`, `meet`, `place`, `support`. |
-| `datagen::handover(device, worlds, tasks, o)` | Handover demonstrations between two hands, one per task that every step succeeds for; the others are skipped. |
-| `npy::ExportOptions` | How `export` writes the arrays. Fields: `metadata`. |
-| `npy::export(root, robot, worlds, demos, o)` | Writes `demos` under `root`, which must not already hold a dataset. |
-| `lerobot::ExportOptions` | How `export` writes a dataset. Fields: `robot_type`, `data_files_size_in_mb`. Feature `lerobot`. |
-| `lerobot::export(root, robot, worlds, demos, o)` | Writes `demos` of `robot` in `worlds` as a LeRobot v3.0 dataset under `root`, which must not already hold one. Feature `lerobot`. |
 
 ## Shared types
 

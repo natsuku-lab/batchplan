@@ -132,7 +132,7 @@ fn main() -> Result<(), Error> {
 | Which shape of a world each of a camera's readings lies on | `sdf::on_shapes` | [perception](docs/perception.md#shapes-the-caller-holds) |
 | A perception library's labels and shapes, and what it needs back | `RobotMask::with_shapes`, `RobotMask::with_band`, `Surface::from_depth` with the labels as flags | [perception](docs/perception.md#with-a-perception-library) |
 | One object as the cameras saw into it, space known empty or stale, and where a map is occupied | `OccupancyMap::part`, `free`, `clear`, `counts`, `occupied`, `take_surfaces` | [perception](docs/perception.md#what-a-caller-knows-and-one-objects-part) |
-| Training data | `datagen`, `npy::export`, `lerobot::export` | [training data](docs/training-data.md) |
+| Training data | `datagen`, `npy::export`, `lerobot::export`, in the optional crate `batchplan-data` | [training data](docs/training-data.md) |
 
 IK finds configurations; a plan finds the path to one, or to a pose, solving IK from the start itself. Solve IK first only to choose among its solutions. Every call takes many problems, each naming its world: batch them rather than calling once per problem, since each GPU call has a fixed cost. A pose past the hand's reach bound (`robot.hand_reach(hand)`: `excludes`, or `excludes_at` for a pose given with a tool offset) costs `solve_ik` no steps, so poses out of reach among those asked for (every spot of a table, say) cost it little; `ik::failures`, and a task's reasons for its candidates, still solve them once to say how near each hand comes ([inverse kinematics](docs/planning.md#inverse-kinematics)). [API](docs/api.md) lists every call.
 

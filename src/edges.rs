@@ -586,7 +586,9 @@ mod tests {
                         let clear = device
                             .clearance(&worlds, &vec![query.world; total], &q)
                             .unwrap();
-                        clear.into_iter().all(device::collision_free)
+                        clear
+                            .into_iter()
+                            .all(|c| device::collision_free([c.world, c.self_collision]))
                     })
                     .collect();
                 valid_edges += valid.iter().filter(|&&v| v).count();
@@ -624,7 +626,7 @@ mod tests {
         };
         let cpu = Device::cpu(&robot).unwrap();
         let probe = cpu.upload(&[ball(0.0)]).unwrap();
-        let touching = cpu.clearance(&probe, &[0], &q).unwrap()[0][0];
+        let touching = cpu.clearance(&probe, &[0], &q).unwrap()[0].world;
         let world = ball(0.008 - touching);
         let near: Vec<f32> = q.iter().map(|v| v + 1e-3).collect();
         let far: Vec<f32> = q.iter().map(|v| v + 2.0).collect();
@@ -651,7 +653,7 @@ mod tests {
         ];
         for device in devices(&robot) {
             let worlds = device.upload(std::slice::from_ref(&world)).unwrap();
-            let clear = device.clearance(&worlds, &[0], &q).unwrap()[0][0];
+            let clear = device.clearance(&worlds, &[0], &q).unwrap()[0].world;
             assert!(
                 clear > 0.005 && clear < 0.01,
                 "{}: the edge should pass 5-10 mm from the ball, not {clear}",

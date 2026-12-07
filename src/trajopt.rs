@@ -2127,7 +2127,7 @@ fn through_knots(out: &mut [f32], n: usize, free: std::ops::Range<usize>, robot:
             };
             out[(a + i) * n + j] = rhs[i] - upper[i] * next;
         }
-        let (lo, hi) = robot.bounds(j);
+        let [lo, hi] = robot.bounds(j);
         for k in a..b {
             out[k * n + j] = out[k * n + j].clamp(lo, hi);
         }

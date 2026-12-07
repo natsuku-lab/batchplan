@@ -21,6 +21,19 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   measured past `tolerance` where it is (`Keeps::Path`, as `replan: false` did). `Keeps::Goal`, as
   `replan: true` was, plans a new free-space motion to where the trajectory ends, which suits only
   a trajectory from `plan`. In Python, `FollowerOptions(keeps=Keeps.Goal)`.
+- **Breaking:** training data is a crate of its own, `batchplan-data` (library `batchplan_data`,
+  released with batchplan under one tag), built on the library's public calls:
+  `batchplan::datagen`, `batchplan::npy` and `batchplan::lerobot` are now
+  `batchplan_data::datagen`, `batchplan_data::npy` and `batchplan_data::lerobot`, and the
+  `lerobot` feature, with Arrow and Parquet, is `batchplan-data`'s, so batchplan builds without
+  them. `reset_states` holds an object as every call holds one (`Device::holding`): only the
+  hand's own links may touch it, where its arm's last link and the links fixed to it could. New:
+  `Robot::ee_link(hand)`, a hand's IK frame by name; `Robot::hand_chain(hand)`, the links its
+  joints move; `Robot::bounds(joint)` and `Robot::within(q)`, the limits configurations are held
+  to, unbounded for a continuous joint; and `Device::clearance`, each configuration's world and
+  self clearance (a `Clearance`) without the cost and gradient `Device::evaluate` computes.
+  Python keeps its names (`batchplan.datagen`, `batchplan.npy`, `batchplan.lerobot`), the package
+  binding the new crate, and binds the five.
 
 ### Removed
 

@@ -5,11 +5,14 @@
 mod common;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use batchplan::datagen::{self, Carried, DemoOptions, Demonstration};
 use batchplan::rng::Rng;
-use batchplan::{Device, Error, IkProblem, Pose, Robot, World};
-use glam::Vec3;
+use batchplan::{
+    Device, Error, IkProblem, JointTrajectory, Obstacle, Pose, Robot, SdfGrid, SdfOptions, World,
+};
+use batchplan_data::datagen::{self, Carried, DemoOptions, Demonstration, Origin};
+use glam::{BVec3, Quat, Vec3};
 
 fn demos(dt: f32) -> (Robot, Vec<World>, Vec<Demonstration>) {
     let robot = common::panda().unwrap();
@@ -103,7 +106,7 @@ fn npy_export_round_trips_the_demonstrations() {
             .collect(),
     });
     let root = scratch("npy");
-    batchplan::npy::export(&root, &robot, &worlds, &demos, &Default::default()).unwrap();
+    batchplan_data::npy::export(&root, &robot, &worlds, &demos, &Default::default()).unwrap();
 
     let n = robot.dof();
     let horizon = demos.iter().map(|d| d.trajectory.len()).max().unwrap();
@@ -124,7 +127,7 @@ fn npy_export_round_trips_the_demonstrations() {
         serde_json::from_slice(&std::fs::read(root.join("meta.json")).unwrap()).unwrap();
     assert_eq!(
         meta["tasks"],
-        serde_json::json!(["Lift the box.", batchplan::datagen::REACH_TASK])
+        serde_json::json!(["Lift the box.", batchplan_data::datagen::REACH_TASK])
     );
     for (i, d) in demos.iter().enumerate() {
         let t = &d.trajectory;
@@ -159,14 +162,16 @@ fn npy_export_round_trips_the_demonstrations() {
         assert_eq!(z, expected, "episode {i}'s last carried pose");
     }
     // Exporting over an existing dataset is refused.
-    assert!(batchplan::npy::export(&root, &robot, &worlds, &demos, &Default::default()).is_err());
+    assert!(
+        batchplan_data::npy::export(&root, &robot, &worlds, &demos, &Default::default()).is_err()
+    );
     // Demonstrations must belong to the worlds given and match the robot.
     let elsewhere = scratch("npy-elsewhere");
     let lost = vec![Demonstration {
         world: worlds.len() as u32,
         ..demos[0].clone()
     }];
-    let err = batchplan::npy::export(&elsewhere, &robot, &worlds, &lost, &Default::default())
+    let err = batchplan_data::npy::export(&elsewhere, &robot, &worlds, &lost, &Default::default())
         .unwrap_err();
     assert!(matches!(err, Error::Input(_)), "{err:?}");
     std::fs::remove_dir_all(&root).unwrap();
@@ -178,9 +183,7 @@ mod lerobot {
     use std::fs::File;
 
     use arrow_array::{Array, FixedSizeListArray, Float32Array, Int64Array, RecordBatch};
-    use batchplan::JointTrajectory;
-    use batchplan::datagen::{Carried, Origin};
-    use batchplan::lerobot::{self, ExportOptions};
+    use batchplan_data::lerobot::{self, ExportOptions};
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use parquet::file::reader::{FileReader, SerializedFileReader};
 
@@ -598,10 +601,141 @@ mod lerobot {
 
         // The arrays keep the robot's joint order and every hand's gripper.
         let root = scratch("two-hands-npy");
-        batchplan::npy::export(&root, &robot, &worlds, &[demo], &Default::default()).unwrap();
+        batchplan_data::npy::export(&root, &robot, &worlds, &[demo], &Default::default()).unwrap();
         let (shape, gripper) = read_npy(&root.join("gripper.npy"));
         assert_eq!(shape, [1, frames, 2]);
         assert_eq!(as_f32(&gripper)[..2], [0.25, 0.75]);
         std::fs::remove_dir_all(&root).unwrap();
     }
+}
+
+/// A distance grid of the box from the origin to `size`.
+fn box_grid(size: Vec3) -> Arc<SdfGrid> {
+    let corners: Vec<Vec3> = (0..8)
+        .map(|i| {
+            Vec3::select(
+                BVec3::new(i & 1 != 0, i & 2 != 0, i & 4 != 0),
+                size,
+                Vec3::ZERO,
+            )
+        })
+        .collect();
+    Arc::new(SdfGrid::from_convex_hull(&corners, &SdfOptions::default()).unwrap())
+}
+
+/// A two-frame demonstration in `world` that stays at the default pose.
+fn still_demo(robot: &Robot, world: u32) -> Demonstration {
+    let q = robot.default_q();
+    let trajectory = JointTrajectory {
+        dof: q.len(),
+        dt: 0.1,
+        duration: 0.1,
+        positions: [q, q].concat(),
+        velocities: vec![0.0; 2 * q.len()],
+        accelerations: vec![0.0; 2 * q.len()],
+    };
+    Demonstration {
+        origin: Origin::Nominal,
+        world,
+        task: datagen::REACH_TASK.into(),
+        goal: robot.ee_pose(q, 0),
+        trajectory,
+        gripper: vec![1.0; 2],
+        carried: None,
+    }
+}
+
+#[test]
+fn exports_write_each_grid_once() {
+    let robot = common::panda().unwrap();
+    let grid = box_grid(Vec3::splat(0.1));
+    let shared = |x: f32| Obstacle::Sdf {
+        grid: grid.clone(),
+        center: Vec3::new(x, 0.5, 0.0),
+        rotation: Quat::IDENTITY,
+    };
+    let worlds = vec![
+        World::new(vec![shared(0.3)]),
+        World::new(vec![shared(0.5), shared(0.6)]),
+    ];
+    let root = scratch("grids-npy");
+    batchplan_data::npy::export(
+        &root,
+        &robot,
+        &worlds,
+        &[still_demo(&robot, 1)],
+        &Default::default(),
+    )
+    .unwrap();
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("worlds.json")).unwrap()).unwrap();
+    assert_eq!(json["grids"].as_array().unwrap().len(), 1);
+    let grid_of = |w: usize, o: usize| json["worlds"][w]["obstacles"][o]["grid"].as_u64();
+    assert_eq!([grid_of(0, 0), grid_of(1, 0), grid_of(1, 1)], [Some(0); 3]);
+    let back: SdfGrid = serde_json::from_value(json["grids"][0].clone()).unwrap();
+    assert_eq!(back, *grid);
+}
+
+#[cfg(feature = "lerobot")]
+#[test]
+fn lerobot_exports_describe_grids_by_their_boxes() {
+    use std::fs::File;
+
+    use arrow_array::{Array, FixedSizeListArray, Float32Array};
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    let robot = common::panda().unwrap();
+    let grid = box_grid(Vec3::new(0.2, 0.1, 0.1));
+    let (center, rotation) = (Vec3::new(0.5, 0.2, 0.0), Quat::from_rotation_z(0.5));
+    let worlds = vec![World::new(vec![Obstacle::Sdf {
+        grid: grid.clone(),
+        center,
+        rotation,
+    }])];
+    let root = scratch("grids-lerobot");
+    batchplan_data::lerobot::export(
+        &root,
+        &robot,
+        &worlds,
+        &[still_demo(&robot, 0)],
+        &Default::default(),
+    )
+    .unwrap();
+    let file = File::open(root.join("data/chunk-000/file-000.parquet")).unwrap();
+    let batch = ParquetRecordBatchReaderBuilder::try_new(file)
+        .unwrap()
+        .build()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let column = batch
+        .column_by_name("observation.environment_state")
+        .unwrap();
+    let rows = column
+        .as_any()
+        .downcast_ref::<FixedSizeListArray>()
+        .unwrap();
+    let first = rows.value(0);
+    let values = first
+        .as_any()
+        .downcast_ref::<Float32Array>()
+        .unwrap()
+        .values();
+    let (lo, hi) = (grid.lower_corner(), grid.upper_corner());
+    let (mid, half) = (center + rotation * (0.5 * (lo + hi)), 0.5 * (hi - lo));
+    let expected = [
+        1.0, 4.0, mid.x, mid.y, mid.z, half.x, half.y, half.z, rotation.x, rotation.y, rotation.z,
+        rotation.w,
+    ];
+    for (got, want) in values[7..19].iter().zip(expected) {
+        assert!(
+            (got - want).abs() < 1e-6,
+            "{:?} vs {expected:?}",
+            &values[7..19]
+        );
+    }
+    let meta: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("meta/batchplan.json")).unwrap()).unwrap();
+    assert_eq!(meta["worlds"]["grids"].as_array().unwrap().len(), 1);
 }

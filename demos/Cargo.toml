@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 anyhow = "1"
 batchplan = { path = ".." }
+batchplan-data = { path = "../datagen" }
 rayon = "1"
 serde_json = "1"
 rerun = { version = "=0.38.1", default-features = false, features = ["sdk"] }

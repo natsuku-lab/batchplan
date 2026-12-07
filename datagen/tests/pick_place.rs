@@ -7,11 +7,13 @@ mod common;
 use std::f32::consts::PI;
 use std::ops::Range;
 
-use batchplan::datagen::{self, Handover, Origin, PickPlace, PickPlaceOptions, RecoveryOptions};
 use batchplan::rng::Rng;
 use batchplan::{
     CollisionWeights, Device, Error, Obstacle, Pick, Place, Pose, TaskOptions, TaskStep, Touch,
     World,
+};
+use batchplan_data::datagen::{
+    self, Handover, Origin, PickPlace, PickPlaceOptions, RecoveryOptions,
 };
 use glam::{Mat3, Quat, Vec3};
 

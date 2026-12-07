@@ -103,7 +103,7 @@ def parts(index, item):
 def rustdoc():
     """The library's rustdoc as JSON, every feature on but the GPU's absence."""
     command = ["cargo", f"+{NIGHTLY}", "rustdoc", "--quiet", "-p", "batchplan", "--lib"]
-    command += ["--features", "lerobot,usd", "--", "-Z", "unstable-options", "--output-format", "json"]
+    command += ["--features", "usd", "--", "-Z", "unstable-options", "--output-format", "json"]
     subprocess.run(command, cwd=ROOT, check=True)
     target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
     doc = json.loads((target / "doc/batchplan.json").read_text())

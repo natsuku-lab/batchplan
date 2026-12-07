@@ -1,6 +1,14 @@
 # Training data
 
-batchplan turns plans into datasets for robot learning: reaches with recoveries from mistakes, pick-and-place episodes, and handovers between two arms, with grippers, carried objects and task strings. They export as NumPy arrays or as LeRobot v3.0 datasets that `lerobot` loads and trains on directly.
+The crate `batchplan-data` turns batchplan's plans into datasets for robot learning: reaches with recoveries from mistakes, pick-and-place episodes, and handovers between two arms, with grippers, carried objects and task strings. They export as NumPy arrays or as LeRobot v3.0 datasets that `lerobot` loads and trains on directly.
+
+It is built on batchplan's public calls and released with it, under the same version; batchplan does not depend on it. Its library is `batchplan_data`, with the modules `datagen` (the generators), `npy` and `lerobot` (the exports). The LeRobot export, which brings Arrow and Parquet, is its feature `lerobot`:
+
+```toml
+[dependencies]
+batchplan = "0.19"
+batchplan-data = { version = "0.19", features = ["lerobot"] }
+```
 
 Every episode plans as [`plan`](planning.md) does, straightening each joint (`ShortcutOptions::straighten`) so it does not swing one way and back, as a wrist can on a searched path. On 512 pick-and-place tasks with obstacles across the carry, that cuts the carries' joint travel by 13% at the median and 18% at the 90th percentile.
 
@@ -27,14 +35,12 @@ A task the grasp cannot pick up is tried again with the hand turned half way rou
 
 IK at the grasp and where the hand lets go takes the solution nearest the preceding configuration to keep short moves on the same IK branch. If those seeds miss, `ik::failures` can supply the free solution with the most clearance from a solve across the whole joint range without the collision push, possibly on another branch. The straight moves go as fast as the joints allow, as the planned paths do (`PickPlaceOptions::task` leaves the hand's speed uncapped), and every motion is slowed by its own random speed scale. Where an obstacle blocks part of a move in or away, the move may be shortened to 30% of its length (`TaskOptions::min_fraction`): a move in then starts nearer, the planned path going round the obstacle to it, and a move away ends sooner, the next planned path starting there. A move stopped by anything else, such as a joint limit, still rules the grasp or pose out. The robot's IK frame must be the grasp point, its z axis pointing out of the gripper and its y axis along the fingers' closing direction (as the Panda's `ee_link`). Each episode records the gripper's opening, where the box is at every sample, and a task such as "Pick up the box and put it 20 cm to the left."
 
-`examples/datagen.rs --pick-place` completes 492 of 512 random tabletop tasks, with boxes of 512 different sizes, in 0.19 s on the Radeon 8060S, as many as and no slower than before it moved onto `pick` and `place` (0.25–0.26 s). IK runs in two batches however many sizes there are, plus small ones for tasks tried again; every step that holds a box runs per box size, the sizes in parallel. The tasks tried again matter: by one grasp and pose alone, 469 get through.
+`datagen/examples/datagen.rs --pick-place` completes 492 of 512 random tabletop tasks, with boxes of 512 different sizes, in 0.19 s on the Radeon 8060S, as many as and no slower than before it moved onto `pick` and `place` (0.25–0.26 s). IK runs in two batches however many sizes there are, plus small ones for tasks tried again; every step that holds a box runs per box size, the sizes in parallel. The tasks tried again matter: by one grasp and pose alone, 469 get through.
 
 ```rust,no_run
-use batchplan::datagen::{PickPlace, PickPlaceOptions};
 use batchplan::glam::{Quat, Vec3};
-use batchplan::{
-    CollisionModel, Device, Error, Obstacle, Pose, Robot, RobotOptions, World, datagen,
-};
+use batchplan::{CollisionModel, Device, Error, Obstacle, Pose, Robot, RobotOptions, World};
+use batchplan_data::datagen::{self, PickPlace, PickPlaceOptions};
 
 fn main() -> Result<(), Error> {
     // IK targets the grasp point between the fingers. The fingers stay locked: episodes record the gripper apart.
@@ -80,14 +86,14 @@ On a robot with several hands, `pick_and_place` uses the first and holds the joi
 3. **The taker takes it**: it moves straight down onto its end and closes while the giver waits, then the giver opens and backs straight off while the taker waits. The box stands where the giver held it; the giver's hand and the taker's fingers may touch it.
 4. **The taker sets it down** (`place`): it carries the box to above the place pose while the giver returns to the default configuration, both at once (`Place::idle`), then lowers it, opens and backs off while the giver waits.
 
-`examples/handover/` runs this on two [reBot B601](https://github.com/Seeed-Projects/reBot-DevArm) arms facing a table, half the tasks passing left to right and half right to left. Three tables in four are divided down the middle, by a low wall, a screen with an opening or a row of posts, which the arms plan over or around. [Benchmarks](benchmarks.md#bimanual-handovers) gives its speed.
+`datagen/examples/handover/` runs this on two [reBot B601](https://github.com/Seeed-Projects/reBot-DevArm) arms facing a table, half the tasks passing left to right and half right to left. Three tables in four are divided down the middle, by a low wall, a screen with an opening or a row of posts, which the arms plan over or around. [Benchmarks](benchmarks.md#bimanual-handovers) gives its speed.
 
 The steps cover DexMimicGen's subtask kinds: sequential (one arm waits for the other), parallel (both move, each on its own errand) and coordinated (both must arrive together). IK solves both hands at once at the meeting pose. The box is checked against the scene and the other arm the whole way: lifted, carried, handed over and set down. The episode records both grippers, where the box is at every sample, and a task such as "Pass the box from the left hand to the right hand and put it down."
 
 ```rust,no_run
-use batchplan::datagen::{Handover, PickPlaceOptions};
 use batchplan::glam::{Quat, Vec3};
-use batchplan::{Device, Error, Pose, World, datagen};
+use batchplan::{Device, Error, Pose, World};
+use batchplan_data::datagen::{self, Handover, PickPlaceOptions};
 
 /// Hands a 22 cm block (obstacle 1 of world 0), lying on the table (obstacle 0) in front of the
 /// left arm, to the right arm.
@@ -114,9 +120,9 @@ Reinforcement learning that starts episodes from many states along a task, as [O
 
 1. **Samples**: `per_trajectory` per demonstration, at random fractions of the way along it (within `phase`), with joint noise (`sigma`), at rest.
 2. **The carried object** moves with the hand whose gripper is closed on it, in the grip that hand had when it last held the object alone. Samples where both hands hold it are skipped, since noise would pull the hands apart.
-3. **A check** on the device keeps the collision-free states. An object no hand holds is an obstacle where it is; a held one is attached to its hand. The check is conservative: fingers about to close around an object collide with it, and a held object must clear the table, so states right at a grasp, a handover or a set-down are rare.
+3. **A check** on the device keeps the collision-free states. An object no hand holds is an obstacle where it is; a held one is held by its hand as every call holds one (`Device::holding`). The check is conservative: fingers about to close around an object collide with it, and a held object must clear the table, so states right at a grasp, a handover or a set-down are rare.
 
-Each state is a one-sample `Demonstration` whose origin is a recovery from its sample, with `parent` indexing `demos`, so `npy::export` writes states as it writes episodes (`positions.npy` is `[states, 1, dof]`). The episodes' own samples are valid states too; `cargo run --release --example handover -- 512 --resets <dir>` writes both, to `episodes/` and `resets/`. From 510 handovers, 8 states each at the default 0.15 rad of noise, 2,021 of 4,080 are collision-free on the Ryzen's CPU device: 598 with the block in the left hand, 608 in the right and 815 on the table (2,009 on the Radeon: its IK rounds differently, so some episodes and clearances differ). The check takes 0.05 s on the Ryzen's CPU device and 0.09 s on the Radeon.
+Each state is a one-sample `Demonstration` whose origin is a recovery from its sample, with `parent` indexing `demos`, so `npy::export` writes states as it writes episodes (`positions.npy` is `[states, 1, dof]`). The episodes' own samples are valid states too; `cargo run --release -p batchplan-data --example handover -- 512 --resets <dir>` writes both, to `episodes/` and `resets/`. From 510 handovers, 8 states each at the default 0.15 rad of noise (`cargo run --release -p batchplan-data --example handover -- 512 --resets <dir>`, with `--cpu` for the CPU device, on 2026-12-06), 2,058 of 4,080 are collision-free on the Ryzen's CPU device: 610 with the block in the left hand, 619 in the right and 829 on the table (2,053 on the Radeon: its IK rounds differently, so some episodes and clearances differ). The check takes 0.01 s on the Ryzen's CPU device and 0.02 s on the Radeon.
 
 ## Demonstrations
 
@@ -136,7 +142,7 @@ batchplan renders no images: policies that learn from cameras need realistic one
 - each obstacle where `observation.environment_state` has it, the carried one moving with the hand;
 - the fingers following each gripper's opening, closing until they touch the carried object.
 
-What batchplan cannot know comes from `meta/replay.json`, which the exporting program writes: which finger joints each gripper drives, and where the cameras are, in the world or on a hand's frame. `examples/handover/` writes one for two reBot arms with an overhead camera and one on each wrist, as ALOHA has:
+What batchplan cannot know comes from `meta/replay.json`, which the exporting program writes: which finger joints each gripper drives, and where the cameras are, in the world or on a hand's frame. `datagen/examples/handover/` writes one for two reBot arms with an overhead camera and one on each wrist, as ALOHA has:
 
 ```json
 {
@@ -167,7 +173,7 @@ Visual meshes are simplified to 2,000 triangles each as they load. The reBot's C
 | `carried.npy`, `carried_pose.npy` | the obstacle each episode moves (−1 if none), and its pose at each step |
 | `task.npy`, `meta.json` | each episode's task index, and `dt`, joint names, limits, counts and the task strings |
 
-### LeRobot v3.0: `lerobot::export` (feature `lerobot`)
+### LeRobot v3.0: `lerobot::export` (feature `lerobot` of `batchplan-data`)
 
 `lerobot::export(root, &robot, &worlds, &demos, &ExportOptions)` writes a dataset that `LeRobotDataset(repo_id, root=path)` loads directly: frames, episode metadata and tasks as parquet, plus `info.json` and normalization `stats.json`. Frames and episode metadata are written as they are converted, starting a new file past `data_files_size_in_mb` (100 MB, LeRobot's default), so datasets can exceed memory. Statistics combine per-episode statistics as LeRobot does. Each demonstration is one episode:
 
@@ -180,10 +186,10 @@ Visual meshes are simplified to 2,000 triangles each as they load. The reBot's C
 | `is_recovery`, `parent_episode_index`, `world_index` | extensions that LeRobot's policies ignore |
 
 ```rust,no_run
-use batchplan::datagen::DemoOptions;
 use batchplan::glam::{Quat, Vec3};
-use batchplan::lerobot::ExportOptions;
-use batchplan::{Device, Error, IkProblem, Pose, Robot, RobotOptions, World, datagen, lerobot};
+use batchplan::{Device, Error, IkProblem, Pose, Robot, RobotOptions, World};
+use batchplan_data::datagen::{self, DemoOptions};
+use batchplan_data::lerobot::{self, ExportOptions};
 
 fn main() -> Result<(), Error> {
     let robot = Robot::load(
@@ -216,12 +222,12 @@ uv venv .venv --python 3.12 && uv pip install --python .venv/bin/python "lerobot
 
 It passes on reach exports (5,704 episodes from 2,048 worlds, split over 6 episode-metadata files at a 1 MB limit), pick-and-place exports (492 episodes, 18 tasks), and 16 two-arm handovers before and after `replay_mujoco.py` adds their videos. LeRobot's ACT policy trains on each. A 50-step CPU run (batch 16, the loss logged every 10 steps) cut the loss from 4.5 at step 10 to 0.52 at step 50 on reaches, and from 4.2 to 0.49 on pick-and-place; a 40-step run on the rendered handovers, from the three cameras and both arms' states, from 4.0 to 0.61.
 
-## `examples/datagen.rs`
+## `datagen/examples/datagen.rs`
 
 ```bash
-cargo run --release --example datagen -- data/demo 512 20                     # reaches as .npy, 512 worlds at 20 fps
-cargo run --release --features lerobot --example datagen -- --lerobot data/lerobot 512 20
-cargo run --release --features lerobot --example datagen -- --pick-place --lerobot data/pick 512 20
+cargo run --release -p batchplan-data --example datagen -- data/demo 512 20      # reaches as .npy, 512 worlds at 20 fps
+cargo run --release -p batchplan-data --features lerobot --example datagen -- --lerobot data/lerobot 512 20
+cargo run --release -p batchplan-data --features lerobot --example datagen -- --pick-place --lerobot data/pick 512 20
 ```
 
 `--file-mb N` starts new files past N MB instead of 100.

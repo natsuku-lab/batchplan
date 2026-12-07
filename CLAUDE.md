@@ -2,16 +2,17 @@
 
 ## What this is
 
-batchplan is a Rust library for batched, collision-aware robot motion generation (IK, planning, pick and place, live motion) on any GPU wgpu supports, with a CPU implementation that produces the same numbers, and training-data export. `python/` binds it as the `batchplan` package; `miru/` is the workspace's perception crate, with its own rules in `miru/AGENTS.md`.
+batchplan is a Rust library for batched, collision-aware robot motion generation (IK, planning, pick and place, live motion) on any GPU wgpu supports, with a CPU implementation that produces the same numbers. `python/` binds it as the `batchplan` package; `miru/` is the workspace's perception crate, with its own rules in `miru/AGENTS.md`, and `datagen/` its training-data crate, `batchplan-data`: demonstrations from plans, exported as NumPy arrays or LeRobot datasets.
 
 ## Commands
 
 ```bash
-BATCHPLAN_REQUIRE_GPU=1 cargo test --release [--features lerobot,usd]   # without the env var, GPU tests skip silently when no adapter exists
+BATCHPLAN_REQUIRE_GPU=1 cargo test --release [--features usd]   # without the env var, GPU tests skip silently when no adapter exists
 cargo test --release --test gpu trajopt_directions_match_cpu_element_wise   # one test of one file in tests/
 scripts/check.sh                                                 # every lint CI runs, on every crate, warnings denied
 (cd python && BATCHPLAN_REQUIRE_GPU=1 uv run pytest)             # the Python bindings, built and tested through `import batchplan`
 cargo test --release -p batchplan-miru                           # miru
+BATCHPLAN_REQUIRE_GPU=1 cargo test --release -p batchplan-data [--features lerobot]   # training data, its exports, and the code of the README and the training-data guide
 ```
 
 `CONTRIBUTING.md` lists the other builds CI runs and how a release is cut; each example's and script's header says what it runs and takes (the cross-checks against MuJoCo, LeRobot and OpenUSD are `scripts/validate_*.py`); the benchmark commands are in `docs/benchmarks.md#reproducing`.
@@ -24,7 +25,7 @@ These decisions are settled. Keep to them unless the user decides otherwise.
 - **Worlds live on the device.** `Device::upload` prepares worlds once and every algorithm takes `&Worlds`. `Device::with_robot` shares the device, so worlds stay valid when the robot changes (`Robot::attach`, a problem's `holding`).
 - **One public handle, two hidden implementations.** `Device` (`device.rs`) is the only way to run batched work. `CpuBackend` and `GpuBackend` sit behind the crate-private `Backend` trait. Never make `Backend` public, and never add a way to call a backend that bypasses `Device`.
 - **`Device` validates every batch** (array shapes, world indices, the device the worlds were uploaded to) before either backend sees it, so malformed input is an `Err` on both devices. New `Device` entry points must go through `check_batch`.
-- **Algorithms are separate modules over shared types.** `ik`, `trajopt`, `timing`, `datagen`, `npy` and `lerobot` are plain functions taking `&Device`, `&Worlds` and the `types` (`Pose`, `JointTrajectory`, `Solved`). There are no planner plugins and no runtime configuration.
+- **Algorithms are separate modules over shared types.** `ik`, `trajopt` and `timing` are plain functions taking `&Device`, `&Worlds` and the `types` (`Pose`, `JointTrajectory`, `Solved`). There are no planner plugins and no runtime configuration.
   - Algorithm modules own seeding (the shared `rng::Rng`), validation and selection, so both devices see bit-identical inputs.
 - **Results carry their problems.** Use `IkResult::solved()` / `PlanResult::solved()`, which yield each problem with its best solution. Take the world from the problem, never from its position in the list.
 - **Small interfaces.** `Robot` exposes accessors and pose queries only; its internals are `pub(crate)`. Prefer deepening an existing module to adding a new public one.
@@ -35,7 +36,7 @@ These decisions are settled. Keep to them unless the user decides otherwise.
   - Every parallel loop in `cpu.rs` and `gpu.rs` runs inside `self.pool.install` or on `cpu::run_searches`' broadcast, never on the global pool.
   - A loop over items that each run calls of a device (IK, a search, a tool path, a plan), as the candidates of each held object and each set of finger values do, runs through `Device::in_turns`, never a bare `par_iter`: such a call waits for work it hands the device's threads, and a thread that waits takes up another item on top of its own, so a few hundred at once overflow its stack. `in_turns` keeps as many in hand as the device has threads.
   - `Robot::attach` covers boxes, spheres, capsules and thin or slender cylinders directly (`spheres::cover_primitives`, microseconds) and fits other shapes on the caller's pool, or on the calling thread with plain loops (`spheres::fit(.., parallel: false)`), not on a local pool: one built with `use_current_thread()` leaves the thread registered with rayon for good, and every parallel loop it starts afterwards runs on that one thread.
-- **Standalone, with optional bridges.** The core has no middleware; heavy or pre-1.0 dependencies (OpenUSD, Arrow/Parquet) sit behind features. The Python bindings are an adapter over the public API. `miru` is built on the library's public interface (CI fails on any dependency of the library on it, or where `src`, `tests` or `examples` name it); what it needs of the library that the library does not offer becomes a public primitive of the library's first (`Device::install`, `sdf::on_shapes`).
+- **Standalone, with optional bridges.** The core has no middleware; heavy or pre-1.0 dependencies (OpenUSD) sit behind features, and Arrow and Parquet in `datagen`, behind its feature `lerobot`. The Python bindings are an adapter over the public API. `miru` and `datagen` are built on the library's public interface (CI fails on any dependency of the library on either, or where `src`, `tests` or `examples` name them); what they need of the library that the library does not offer becomes a public primitive of the library's first (`Device::install`, `sdf::on_shapes`, `Robot::hand_chain`).
 
 ## Invariants when editing
 

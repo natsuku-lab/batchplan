@@ -38,7 +38,8 @@ fn arm(name: &str) -> Result<(Robot, f32)> {
             let options = RobotOptions {
                 ee_links: vec!["tcp".into()],
                 lock_joints: HashMap::from([("finger_left".to_string(), 0.035)]),
-                // As examples/handover: the description's 50-200 rad/s are motor limits.
+                // As the training-data handovers have it: the description's 50-200 rad/s are
+                // motor limits.
                 velocity_scale: 0.06,
                 collision_model: CollisionModel::load("data/rebot/spheres.json").ok(),
                 ..Default::default()

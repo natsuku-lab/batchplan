@@ -74,11 +74,6 @@ guide = "[planning.md](planning.md#live-motion)"
 modules = ["live"]
 
 [[section]]
-title = "Training data"
-guide = "[training-data.md](training-data.md)"
-modules = ["datagen", "npy", "lerobot"]
-
-[[section]]
 title = "Shared types"
 guide = "[robots.md](robots.md) for poses and frames"
 modules = ["types", "error", "rng"]

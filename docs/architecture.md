@@ -54,24 +54,19 @@ src/
 ├── dynamics.rs      # masses and torque limits: inverse dynamics (RNEA) for torque-limited timing
 ├── live.rs          # Follower and servo: running a motion while the world changes
 │
-│   training data
-├── datagen.rs       # reaches with recoveries, pick-and-place, handovers, reset states
-├── npy.rs           # export as NumPy arrays
-├── lerobot.rs       # export as LeRobot v3.0 datasets
-│
 │   shared
 ├── types.rs         # Pose, JointTrajectory, StartMotion, Solved
 ├── error.rs         # Error: the kinds a host matches on
 └── rng.rs           # the generator every algorithm seeds from
 ```
 
-Modules are grouped by what they do, in the order a call meets them. `demos/` is a crate of its own (Rerun), so the library never depends on a viewer, and so is `python/`, the Python bindings (PyO3), so it never depends on Python.
+Modules are grouped by what they do, in the order a call meets them. `demos/` is a crate of its own (Rerun), so the library never depends on a viewer, and so is `python/`, the Python bindings (PyO3), so it never depends on Python. Two crates of the workspace are built on the library's public calls, which never depend on them: `miru/`, perception, and `datagen/`, training data (`datagen.rs`: reaches with recoveries, pick-and-place, handovers, reset states; `npy.rs` and `lerobot.rs`: their export as NumPy arrays and LeRobot v3.0 datasets).
 
 ## How it fits together
 
 - **`Device` is the only way to run a batch.** It holds the robot and a CPU or GPU backend behind the crate-private `Backend` trait, and checks every batch (array shapes, world indices, worlds uploaded to it) before either backend sees it. Worlds go onto it once (`Device::upload`) and every algorithm takes them as `&Worlds`.
 - **Both backends compute the same numbers.** The GPU kernels and `cpu.rs` implement the same math function by function, held together by parity tests. Searches run on CPU threads on either device, so results depend on neither the batch nor the device.
-- **Algorithms are plain functions.** `solve_ik`, `plan`, `follow`, `join`, `pick`, `place`, `handover` and `datagen` take a device, its worlds and problems, and exchange the shared types. Each owns its seeding, validation and choice of answer. There are no planner plugins and no runtime configuration.
+- **Algorithms are plain functions.** `solve_ik`, `plan`, `follow`, `join`, `pick`, `place` and `handover` take a device, its worlds and problems, and exchange the shared types. Each owns its seeding, validation and choice of answer. There are no planner plugins and no runtime configuration.
 - **Batch-first.** Every call covers many problems, and each problem names its world by index, so one call spans many scenes. Results carry their problems (`solved()`).
 - **Seeds come from the problem.** Each problem's generator mixes the options' seed with the problem's own numbers, so a problem draws alike in any batch and on either device.
 
@@ -160,7 +155,7 @@ A `Trajectory` is the path plus a time map `s = σ(t)`, itself a uniform cubic B
 - **Grids on the device.** On a GPU the host computes a depth image's bounds and, with a mask, the grid points the robot fills, found sphere by sphere over the points near each, the same for both devices; everything after runs in compute kernels, and on the CPU device on its threads.
 - **Shapes in a mask.** `with_shapes` measures each pixel's point against the shapes on the device's threads, a shape only in the pixels its box, grown by the margin, projects to once cut to the camera's view, and only where the point lies in that box. A fuse with the mask finds the space a shape fills a row of voxels at a time: every shape but a distance grid is convex, so a row of its box holds one run of voxels that reach into it, found by a few distance tests, and a shape costs a frame by the rows its box spans in the map. `sdf::on_shapes` turns each shape's rotation into its matrix once and takes the points a run at a time on the device's threads, a shape measured only against the runs that come within reach of its box.
 - **The band** (`with_band`) runs on the device's threads. A pass along the columns and one along each row find, for each reading, the least depth of a flagged reading within the band less the padding or the margin, which is as much nearer as that reading's thing may lie; a reading no thing can lie nearer than by the margin is kept there. Only the readings that pass are measured against the flagged readings of the band and their things, the spheres first, and a shape only where the reading lies in its box.
-- **Training data** (`datagen.rs`) runs the planners in batches: reaches with recoveries from perturbed states, pick-and-place as a `pick` then a `place`, handovers that move both arms at once, and reset states. `npy` and `lerobot` export them.
+- **Training data** (`datagen/src/datagen.rs`, the crate `batchplan-data`) runs the planners in batches through their public calls: reaches with recoveries from perturbed states, pick-and-place as a `pick` then a `place`, handovers that move both arms at once, and reset states. `npy` and `lerobot` export them.
 
 ## The robot model
 

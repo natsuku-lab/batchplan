@@ -9,9 +9,10 @@
 //! learning (`datagen::reset_states`).
 //!
 //! scripts/fetch_rebot.sh
-//! cargo run --release --example handover -- [tasks=512] [--cpu]
-//! cargo run --release --features lerobot --example handover -- [tasks] --lerobot <out_dir>
-//! cargo run --release --example handover -- [tasks] --resets <out_dir>
+//! cargo run --release -p batchplan-data --example handover -- [tasks=512] [--cpu]
+//! cargo run --release -p batchplan-data --features lerobot --example handover -- [tasks]
+//!     --lerobot <out_dir>
+//! cargo run --release -p batchplan-data --example handover -- [tasks] --resets <out_dir>
 
 mod rebot;
 
@@ -19,9 +20,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::Result;
-use batchplan::datagen::{self, Demonstration, RecoveryOptions};
 use batchplan::rng::Rng;
-use batchplan::{Device, Robot, World, npy};
+use batchplan::{Device, Robot, World};
+use batchplan_data::datagen::{self, Demonstration, RecoveryOptions};
+use batchplan_data::npy;
 
 /// Where `scripts/fetch_rebot.sh` puts the arm.
 const REBOT: &str = "data/rebot";
@@ -162,11 +164,11 @@ fn main() -> Result<()> {
 #[cfg(feature = "lerobot")]
 fn export(out: &Path, robot: &Robot, worlds: &[World], demos: &[Demonstration]) -> Result<()> {
     use serde_json::json;
-    let options = batchplan::lerobot::ExportOptions {
+    let options = batchplan_data::lerobot::ExportOptions {
         robot_type: Some("rebot_b601_dm_bimanual".into()),
         ..Default::default()
     };
-    batchplan::lerobot::export(out, robot, worlds, demos, &options)?;
+    batchplan_data::lerobot::export(out, robot, worlds, demos, &options)?;
     // The right finger mirrors the left one.
     let fingers = |prefix: &str| {
         json!([

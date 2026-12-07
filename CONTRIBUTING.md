@@ -6,12 +6,15 @@ Thanks for helping. Issues and pull requests are welcome at
 ## Building and testing
 
 ```bash
-cargo build --release --all-targets --features lerobot,usd
-BATCHPLAN_REQUIRE_GPU=1 cargo test --release --features lerobot,usd   # fails rather than skips the GPU tests without an adapter
+cargo build --release --all-targets --features usd
+BATCHPLAN_REQUIRE_GPU=1 cargo test --release --features usd           # fails rather than skips the GPU tests without an adapter
 cargo test --release --no-default-features --features plan            # the CPU-only planner build
 cargo test --release --no-default-features                            # the onboard control build (no planners or GPU)
-cargo clippy --release --all-targets --features lerobot,usd           # zero warnings; CI denies them
-cargo doc --no-deps --features lerobot,usd                            # zero warnings
+BATCHPLAN_REQUIRE_GPU=1 cargo test --release -p batchplan-data --features lerobot   # training data and its exports
+cargo test --release -p batchplan-data --no-default-features --features lerobot     # the training data on the CPU-only planner build
+cargo test --release -p batchplan-miru                                # the perception crate
+cargo clippy --release --all-targets --features usd                   # zero warnings; CI denies them
+cargo doc --no-deps --features usd                                    # zero warnings
 (cd demos && cargo clippy --release --all-targets)                    # the Rerun demos, a crate of their own
 (cd python && BATCHPLAN_REQUIRE_GPU=1 uv run pytest)                  # the Python bindings, built and tested through the package
 scripts/check.sh                                                      # every lint CI runs, on every crate: run it before pushing
@@ -88,12 +91,15 @@ batch of changes rather than for each one.
   that `main` has moved past with breaking changes goes on a branch from that release's last tag
   (`0.9.x` from `v0.9.0`). Changes reach the branch by pull request, so CI runs on them, and their
   changelog lines go to `main` too.
-- **Two crates, one tag.** batchplan and the perception crate in `miru/` carry one version and
-  ship together under one tag. The perception crate's package is `batchplan-miru`, as `miru` was
-  taken on crates.io, and its library is still `miru`: code writes `use miru::..`. A dependent
-  names it `miru = { package = "batchplan-miru", version = "0.18" }`.
+- **Three crates, one tag.** batchplan, the perception crate in `miru/` and the training-data
+  crate in `datagen/` carry one version and ship together under one tag. The perception crate's
+  package is `batchplan-miru`, as `miru` was taken on crates.io, and its library is still `miru`:
+  code writes `use miru::..`. A dependent names it
+  `miru = { package = "batchplan-miru", version = "0.18" }`. The training-data crate's package
+  is `batchplan-data` and its library `batchplan_data`; it has no release on crates.io yet, and
+  its first is batchplan's next.
 - **Cutting one.**
-  1. Set `version` under `[workspace.package]` in `Cargo.toml`, which both crates take, the
+  1. Set `version` under `[workspace.package]` in `Cargo.toml`, which every crate takes, the
      `batchplan` requirement under `[workspace.dependencies]` to the same, and `version` in
      `python/Cargo.toml` (the Python package's). The next build of each crate updates
      `Cargo.lock`, `demos/Cargo.lock` and `python/Cargo.lock`, and `scripts/check.sh` builds all
@@ -107,10 +113,10 @@ batch of changes rather than for each one.
      commit, checks that the tag names the crates' version and that `cargo semver-checks` passes. It
      builds and tests Python wheels for Linux (x86-64 and ARM64), macOS (Intel and Apple Silicon)
      and Windows (x86-64), and builds and tests the source distribution. Once these pass, macOS
-     aside, it publishes batchplan to crates.io, then `batchplan-miru` once batchplan's version is
-     on the index, and the Python package to PyPI as `batches`. The macOS wheels join the PyPI
-     release when they pass: GitHub often cancels a macOS job it found no runner for, and then
-     rerunning the failed jobs adds them.
+     aside, it publishes batchplan to crates.io, then `batchplan-miru` and `batchplan-data` once
+     batchplan's version is on the index, and the Python package to PyPI as `batches`. The macOS
+     wheels join the PyPI release when they pass: GitHub often cancels a macOS job it found no
+     runner for, and then rerunning the failed jobs adds them.
      Rust's `0.10.0-beta.1` becomes Python's `0.10.0b1`; the import remains `batchplan`.
      Both registries use trusted publishing through `.github/workflows/release.yml` in the
      `release` environment, restricted to `v*` tags. No upload token is stored in GitHub.

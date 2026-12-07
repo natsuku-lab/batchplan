@@ -108,6 +108,24 @@ fn evaluate_matches_cpu() {
         "only {colliding} of {items} configurations carry collision cost"
     );
     assert!(worst[0] < 1e-4 && worst[1] < 1e-4 && worst[2] < 1e-3 && worst[3] < 1e-3);
+    // `Device::clearance`, each device's own way to the clearances alone, measures what `evaluate`
+    // does: the same where spheres overlap, and free where it finds them free, but within 1e-4 m
+    // of touching.
+    for (device, uploaded, e) in [(&cpu, &on_cpu, &a), (&gpu, &on_gpu, &b)] {
+        let clear = device.clearance(uploaded, &item_world, &q).unwrap();
+        for (i, c) in clear.iter().enumerate() {
+            for (got, want) in [
+                (c.world, e.world_clearance[i]),
+                (c.self_collision, e.self_clearance[i]),
+            ] {
+                assert!(
+                    (got - want).abs() < 1e-4 || (got > 0.0 && want > 0.0),
+                    "{}: item {i}: clearance {got} where evaluate measures {want}",
+                    device.name()
+                );
+            }
+        }
+    }
 }
 
 #[test]

@@ -57,7 +57,7 @@ See [Benchmarks](benchmarks.md).
 batchplan can run inside a robot's own controller process, next to a fixed-rate control loop.
 
 - **Onboard and CPU-only builds.** `default-features = false` drops both the `gpu` and `plan`
-  features (no wgpu, no planners/IK/grasping/datagen, no `fearless_simd`), leaving
+  features (no wgpu, no planners/IK/grasping, no `fearless_simd`), leaving
   kinematics, inverse dynamics (`Robot::torque`, `Robot::torque_into`), trajectory evaluation and
   braking (`Trajectory::at`, `Trajectory::stop`), and CPU collision checking (`Device::evaluate`,
   `Device::contacts`). Add `features = ["plan"]` for a CPU-only planner build without wgpu. CI

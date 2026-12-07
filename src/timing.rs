@@ -830,7 +830,7 @@ impl Trajectory {
             }
         }
         for j in 0..n {
-            let (lo, hi) = robot.bounds(j);
+            let [lo, hi] = robot.bounds(j);
             // The curve's own range, not its control points': a moving start's first control point
             // lies behind the start, where the curve never goes.
             if let Some((span, (low, high))) = (0..points - 3)

@@ -2727,7 +2727,7 @@ impl RobotBuffers {
         // between infinities need not leave a value as it is.
         let gpu_limits: Vec<[f32; 2]> = (0..robot.dof())
             .map(|j| {
-                let (lower, upper) = robot.bounds(j);
+                let [lower, upper] = robot.bounds(j);
                 [lower.max(-world::FAR), upper.min(world::FAR)]
             })
             .collect();
