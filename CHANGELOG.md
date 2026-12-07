@@ -12,6 +12,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 - The Python package is typed: it ships `py.typed` and stubs, so a type checker and an editor
   see every class, method, parameter and return.
+- The `many_arms` example measures collision checks, Reach queries and weld schedules on two,
+  four and eight Panda arms and reports where planning stops.
 
 ### Changed
 
