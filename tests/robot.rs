@@ -2038,7 +2038,7 @@ fn a_hands_tip_is_how_far_its_spheres_reach_past_its_frame() {
 /// Fitted spheres keep every link within its tolerance when the budget allows it, and otherwise
 /// reach less far as the budget grows: the SO-101's jaws, held to 1 mm, are thin enough that a
 /// cover chosen on too few samples or candidates misses parts of them, which spheres then grow to
-/// reach, and a stand's wide faces take many refinements of a cover to hold.
+/// reach.
 #[test]
 fn fitted_spheres_keep_each_links_tolerance_and_reach_less_as_the_budget_grows() {
     let jaws = ["gripper_link", "moving_jaw_so101_v1_link"];
@@ -2109,31 +2109,6 @@ fn fitted_spheres_keep_each_links_tolerance_and_reach_less_as_the_budget_grows()
         "the finned box reaches {:.2} mm past its geometry",
         body.overhang * 1e3
     );
-    // The stand, its box covered within 2 cm.
-    let dir = common::scratch("stand");
-    std::fs::write(dir.join("stand.urdf"), STAND).unwrap();
-    let options = RobotOptions {
-        spheres: SphereOptions {
-            budget: Some(1024),
-            tolerance: 0.02,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let stand = Robot::load(dir.join("stand.urdf"), &options).unwrap();
-    let spheres: usize = stand.collision_model().spheres.values().map(Vec::len).sum();
-    assert!(
-        spheres < 1024,
-        "the budget was the limit: {spheres} spheres"
-    );
-    for l in stand.qualify(/* pair_meshes */ false).unwrap().links {
-        assert!(
-            l.overhang <= 0.02 + 1e-5,
-            "the stand's {} reaches {:.1} mm past its geometry",
-            l.link,
-            l.overhang * 1e3
-        );
-    }
     // Budgets that do not: the jaws keep 2 mm, and the links not named reach less far with
     // every doubling, 12.7, 5.5 and 5.0 mm.
     let mut before = f32::INFINITY;

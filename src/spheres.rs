@@ -350,6 +350,13 @@ impl<'a> Depths<'a> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Rounds of [`LinkFit::refined_cover`] on this thread that gave candidates to samples none
+    /// reached or joined dense samples the cover missed: for a test to see a fit refine.
+    static REFINEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// One link's surface samples and candidate spheres (center, largest radius inside the geometry).
 #[derive(Clone)]
 struct LinkFit {
@@ -671,6 +678,8 @@ impl LinkFit {
                 }
             }
             if !added.is_empty() {
+                #[cfg(test)]
+                REFINEMENTS.with(|r| r.set(r.get() + 1));
                 self.candidates.extend(added);
                 continue;
             }
@@ -689,6 +698,8 @@ impl LinkFit {
             if missed.is_empty() {
                 return picks;
             }
+            #[cfg(test)]
+            REFINEMENTS.with(|r| r.set(r.get() + 1));
             for i in missed {
                 let (p, n) = self.dense[i];
                 self.samples.push(p);
@@ -3469,6 +3480,54 @@ mod tests {
                     "overhang {overhang}"
                 );
             }
+        }
+    }
+
+    /// The stand's two boxes, fitted at 2 cm within 1,024 spheres at the seed every fit draws, on
+    /// this thread alone: their covers take many rounds of refinement (26), candidates for samples
+    /// none reached and dense samples the covers missed, and every link still keeps its tolerance,
+    /// with spheres to spare.
+    #[test]
+    fn covers_refined_round_after_round_keep_their_tolerance() {
+        let feet = Geometry::Box {
+            half: Vec3::new(0.385, 0.35, 0.155),
+        };
+        let mut stand = Geometry::Box {
+            half: Vec3::new(0.11, 0.2, 0.265),
+        }
+        .mesh()
+        .expect("a box meshes");
+        for v in &mut stand.vertices {
+            v.z += 0.5;
+        }
+        let links = [
+            vec![],
+            vec![feet.mesh().expect("a box meshes")],
+            vec![stand],
+        ];
+        let o = SphereOptions {
+            tolerance: 0.02,
+            ..SphereOptions::default()
+        };
+        let before = REFINEMENTS.with(std::cell::Cell::get);
+        let fitted = fit(
+            &links, &[None; 3], 1024, &o, /* parallel */ false, None,
+        )
+        .expect("1,024 spheres hold the stand");
+        let rounds = REFINEMENTS.with(std::cell::Cell::get) - before;
+        assert!(rounds >= 20, "{rounds} rounds of refinement");
+        let spheres: usize = fitted.spheres.iter().map(Vec::len).sum();
+        assert!(
+            spheres < 1024,
+            "the budget was the limit: {spheres} spheres"
+        );
+        for (meshes, spheres) in links.iter().zip(&fitted.spheres).skip(1) {
+            let link = measure("box", meshes, spheres, &o).expect("a box has a surface");
+            assert!(
+                link.overhang <= o.tolerance + 1e-5,
+                "a box reaches {:.1} mm past its geometry",
+                link.overhang * 1e3
+            );
         }
     }
 
