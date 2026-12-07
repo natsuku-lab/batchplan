@@ -210,16 +210,7 @@ pub fn rests_on(
     surfaces: &[Surface],
     o: &RestOptions,
 ) -> Result<Vec<Vec<Rest>>> {
-    let read = Read::checked(problems, surfaces, o)?;
-    let each = || {
-        let seen = read.seen(surfaces, o);
-        let each = problems.par_iter().map(|p| match &seen[p.surface] {
-            Some(seen) => on(p, seen, o),
-            None => vec![],
-        });
-        each.collect()
-    };
-    Ok(device.install(each))
+    Read::each(device, problems, surfaces, o, on)
 }
 
 /// What a call reads of its surfaces, once its problems, surfaces and options are checked.
@@ -232,6 +223,27 @@ pub(super) struct Read {
 }
 
 impl Read {
+    /// `per` of each problem on the surface it names, once the call is checked: the problems in
+    /// parallel on the device's threads, each surface read once; none where it has no support.
+    pub(super) fn each<T: Send>(
+        device: &Device,
+        problems: &[RestProblem],
+        surfaces: &[Surface],
+        o: &RestOptions,
+        per: impl Fn(&RestProblem, &Seen, &RestOptions) -> Vec<T> + Sync,
+    ) -> Result<Vec<Vec<T>>> {
+        let read = Read::checked(problems, surfaces, o)?;
+        let each = || {
+            let seen = read.seen(surfaces, o);
+            let each = problems.par_iter().map(|p| match &seen[p.surface] {
+                Some(seen) => per(p, seen, o),
+                None => vec![],
+            });
+            each.collect()
+        };
+        Ok(device.install(each))
+    }
+
     /// `problems`, `surfaces` and `o` checked: an `Error::Input` that names what is wrong.
     pub(super) fn checked(
         problems: &[RestProblem],

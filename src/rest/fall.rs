@@ -122,16 +122,7 @@ pub fn falls_into(
     surfaces: &[Surface],
     o: &RestOptions,
 ) -> Result<Vec<Vec<Fall>>> {
-    let read = Read::checked(problems, surfaces, o)?;
-    let each = || {
-        let seen = read.seen(surfaces, o);
-        let each = problems.par_iter().map(|p| match &seen[p.surface] {
-            Some(seen) => into(p, seen, o),
-            None => vec![],
-        });
-        each.collect()
-    };
-    Ok(device.install(each))
+    Read::each(device, problems, surfaces, o, into)
 }
 
 /// `p`'s falls into the surface it names, as `seen`.

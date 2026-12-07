@@ -16,7 +16,7 @@ options_fields = 133
 code_lines = 43587
 
 # `if`s, match arms, `while` and `for` loops
-branches = 4430
+branches = 4428
 
 # functions over 70 lines (clippy::too_many_lines)
 too_many_lines = 110
