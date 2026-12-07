@@ -2900,18 +2900,11 @@ fn the_split_world_reaches_a_grip_and_lifts_only_attributable_material() {
                 panic!("the mixed boundary stops the departure");
             };
             assert_eq!(
-                stop.step,
+                stop.step(),
                 batchplan::TaskStep::Depart,
                 "the grasp and approach were clear"
             );
-            let collided: &[batchplan::Contact] = match &stop.why {
-                Some(batchplan::ToolPathStop::Collision { contacts, .. }) => contacts,
-                Some(
-                    batchplan::ToolPathStop::Unreachable { .. }
-                    | batchplan::ToolPathStop::Jump { .. },
-                )
-                | None => &[],
-            };
+            let collided = stop.contacts();
             assert!(
                 collided.iter().any(|contact| matches!(contact,
                 batchplan::Contact::World { against: batchplan::WorldPart::Obstacle(obstacle), .. } if of[obstacle.0] == Of::Region(id))),
@@ -3008,7 +3001,7 @@ fn the_split_world_reaches_a_grip_and_lifts_only_attributable_material() {
                 &opts,
                 || false,
                 |c| {
-                    let mut task = batchplan::Pull {
+                    let mut task = batchplan::Articulate {
                         transit: false,
                         ..c.pull(q, Vec3::Z, 0.01)
                     };
@@ -3034,7 +3027,7 @@ fn the_split_world_reaches_a_grip_and_lifts_only_attributable_material() {
                 &fixed,
                 &opts,
                 || false,
-                |c| batchplan::Turn {
+                |c| batchplan::Articulate {
                     transit: false,
                     ..c.turn(
                         q,

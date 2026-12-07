@@ -57,13 +57,13 @@ fn draw(
 
 `kept.turn_grips(&device, id, &gripper, up, &shape_options, &surface_options)?` proposes grips to
 turn a control, `up` being its outward normal. It gives groups to plan in order with batchplan's
-`turn`, each with its `enough`: a raised bar over a round face where the readings show one,
+`articulate`, a `Stroke::Turn` each, with its `enough`: a raised bar over a round face where the readings show one,
 then grips from above the fitted shape, then grasps of the measured surface. It also gives the
 screw to turn about.
 
-Plan against `seen.memory.world(&device, &step)?`, with `Turn::object` the obstacle `i` that stands
-for the control (`planned.of[i] == Of::Object(id)`). A grip's pose is in the look's frame, and
-`Turn::grasps` takes it in that obstacle's. With
+Plan against `seen.memory.world(&device, &step)?`, with `Articulate::object` the obstacle `i` that
+stands for the control (`planned.of[i] == Of::Object(id)`). A grip's pose is in the look's frame,
+and `Articulate::grasps` takes it in that obstacle's. With
 `to_object = planned.world[ObstacleId(i)].pose.inverse()`, each grip is
 `Hold::new(to_object.mul_pose(grip.pose), grip.opening, &gripper)`.
 

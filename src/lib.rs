@@ -165,9 +165,9 @@ pub use spheres::{
 pub use surface::{Grasp, Surface, SurfaceGraspOptions, grasps_on};
 #[cfg(feature = "plan")]
 pub use task::{
-    CandidateStop, HandGrasps, Hold, Pick, PickBody, Place, Placed, Pull, Release,
-    ShapeGraspOptions, TaskFailure, TaskOptions, TaskPlan, TaskStep, Turn, grasps, pick, place,
-    place_poses, pull, turn,
+    Articulate, CandidateStop, HandGrasps, Hold, Pick, PickBody, Place, Placed, Release,
+    ShapeGraspOptions, Stroke, TaskFailure, TaskOptions, TaskPlan, TaskStep, articulate, grasps,
+    pick, place, place_poses,
 };
 pub use timing::{HandSpeed, JointState, Near, Timing, Trajectory, time};
 #[cfg(feature = "plan")]
@@ -279,13 +279,6 @@ mod tests {
             control_points: vec![0.0; 7],
             knot_interval: 1.0,
             time_points: vec![0.0; 7],
-        };
-        let stop = |step, why, plan| CandidateStop {
-            step,
-            why,
-            plan,
-            turned: None,
-            pulled: None,
         };
         let stops = [
             ToolPathStop::Unreachable {
@@ -407,14 +400,28 @@ mod tests {
             TaskStep::Timing,
         ];
         words.extend(steps.iter().map(TaskStep::to_string));
-        let candidates: Vec<CandidateStop> = (stops.into_iter())
-            .map(|why| stop(TaskStep::Approach, Some(why), None))
-            .collect();
+        let [unreachable, collision, _, jump] = stops.clone();
+        let mut candidates: Vec<CandidateStop> =
+            (stops.into_iter()).map(CandidateStop::Approach).collect();
+        candidates.extend([
+            CandidateStop::Start {
+                contacts: contacts.clone(),
+            },
+            CandidateStop::Reach(unreachable),
+            CandidateStop::Turn {
+                turned: 0.4,
+                why: collision,
+            },
+            CandidateStop::Pull {
+                pulled: -0.02,
+                why: jump.clone(),
+            },
+            CandidateStop::Depart(jump),
+            CandidateStop::Constrained,
+            CandidateStop::Transit(PlanFailure::NoSpline),
+            CandidateStop::Timing,
+        ]);
         words.extend(candidates.iter().map(CandidateStop::to_string));
-        let unplanned = stop(TaskStep::Transit, None, Some(PlanFailure::NoSpline));
-        words.push(unplanned.to_string());
-        words.push(stop(TaskStep::Pull, None, None).to_string());
-        words.push(stop(TaskStep::Timing, None, None).to_string());
         words.push(TaskFailure { candidates }.to_string());
         for (k, word) in words.iter().enumerate() {
             assert!(

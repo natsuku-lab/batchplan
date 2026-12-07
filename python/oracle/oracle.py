@@ -47,9 +47,7 @@ def explain(failure: bp.TaskFailure) -> str:
     """The failure as the library says it, and the contacts that stopped its candidates most."""
     pairs: dict[str, int] = {}
     for stop in failure.candidates:
-        if not isinstance(stop.why, bp.ToolPathStop.Collision):
-            continue
-        for contact in stop.why.contacts[:2]:
+        for contact in stop.contacts[:2]:
             match contact:
                 case bp.Contact.World(part=part, against=against):
                     pair = f"{part} against {against}"

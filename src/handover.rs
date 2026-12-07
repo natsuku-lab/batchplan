@@ -325,9 +325,15 @@ fn hand_over(
         (Handed { held, meeting }, 0.0)
     };
     // A held object with a mass is refused above, where the robot keeps torque limits.
-    task::choose(device, tasks.len(), &candidates, o, leaves, |_| {
-        Ok([None; 3])
-    })
+    task::choose(
+        device,
+        tasks.len(),
+        &candidates,
+        o,
+        leaves,
+        |_| Ok([None; 3]),
+        None,
+    )
 }
 
 /// Grasps for the hand that takes `held`'s object from the hand that holds it, for

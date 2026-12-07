@@ -11,10 +11,10 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
 use std::sync::LazyLock;
 
 use batchplan::{
-    CollisionModel, CollisionWeights, Contact, Device, Frame, Gripper, GripperCalibration, Hand,
-    Handed, Handover, Held, MeetingOptions, Obstacle, ObstacleId, Pick, Pose, Robot, RobotOptions,
-    RobotPart, Shape, ShapeGraspOptions, SphereOptions, TaskOptions, TaskPlan, TaskStep,
-    ToolPathStop, Trajectory, World, WorldId, WorldPart, Worlds,
+    CandidateStop, CollisionModel, CollisionWeights, Contact, Device, Frame, Gripper,
+    GripperCalibration, Hand, Handed, Handover, Held, MeetingOptions, Obstacle, ObstacleId, Pick,
+    Pose, Robot, RobotOptions, RobotPart, Shape, ShapeGraspOptions, SphereOptions, TaskOptions,
+    TaskPlan, TaskStep, ToolPathStop, Trajectory, World, WorldId, WorldPart, Worlds,
 };
 use glam::{Quat, Vec2, Vec3};
 
@@ -223,11 +223,11 @@ fn hands_that_cannot_meet_say_where_and_why() {
             Contact::SelfCollision { parts: [a, b], .. } => left(a) != left(b),
             Contact::World { .. } => false,
         };
-        let between = (failure.candidates.iter()).flat_map(|c| common::collided(c.why.as_ref()));
+        let between = (failure.candidates.iter()).flat_map(CandidateStop::contacts);
         assert!(between.filter(|c| both(c)).count() > 0, "{name}: {failure}");
         let past = &failure.candidates[(task.meetings.len() - 1) * task.grasps.len()..];
         for stop in past {
-            let Some(ToolPathStop::Unreachable { hands, .. }) = &stop.why else {
+            let CandidateStop::Reach(ToolPathStop::Unreachable { hands, .. }) = stop else {
                 panic!("{name}: the meeting is out of the giver's reach: {stop:?}");
             };
             let [giver, taker] = &hands[..] else {
@@ -557,8 +557,8 @@ fn what_rides_on_a_held_thing_stands_on_it_at_the_meeting() {
     let failure = result[0].as_ref();
     let failure = failure.expect_err("a finger closes where the ball rides");
     let against = (failure.candidates.iter()).any(|c| {
-        c.step == TaskStep::Reach
-            && (common::collided(c.why.as_ref()).iter()).any(|contact| {
+        c.step() == TaskStep::Reach
+            && (c.contacts().iter()).any(|contact| {
                 matches!(
                     contact,
                     Contact::World {

@@ -1,5 +1,5 @@
 //! Whole tasks in one call: a hand picking up an object ([`pick`]), setting down the one it holds
-//! ([`place`]), turning one about a line ([`turn`]) or drawing one along a line ([`pull`]). Each is
+//! ([`place`]), and turning one about a line or drawing one along a line ([`articulate`]). Each is
 //! three motions from rest to rest: a planned path from the start to where the hand begins to move
 //! in, a straight move in (to the grasp, or down to where the object goes), and a straight move
 //! away (lifting the object, or backing off from it). The gripper closes or opens between the
@@ -32,7 +32,7 @@ use glam::{Mat3, Quat, Vec3};
 use rayon::prelude::*;
 
 use crate::constraint::{self, HandConstraint};
-use crate::device::{Contact, Device, RobotPart, WorldPart, Worlds};
+use crate::device::{Contact, Device, Nearest, RobotPart, WorldPart, Worlds};
 use crate::dynamics::{Carried, Inertial};
 use crate::edges::{self, Deferred, EdgeQuery, Search, Wanted};
 use crate::error::{Error, Result, ensure_input, input};
@@ -451,8 +451,8 @@ impl Place {
     }
 }
 
-/// How [`pick`], [`place`], [`handover`](crate::handover()) and [`turn`] solve, follow, plan
-/// and time their steps.
+/// How [`pick`], [`place`], [`handover`](crate::handover()) and [`articulate`] solve, follow,
+/// plan and time their steps.
 #[derive(Clone, Debug)]
 pub struct TaskOptions {
     /// IK at each grasp or release.
@@ -504,11 +504,12 @@ pub enum TaskStep {
     /// IK at the grasp or release, using a free configuration found without the collision push
     /// if the original seeds missed.
     Reach,
-    /// The turn of a [`turn`], the hand following the grasp about the screw from a configuration
-    /// at the grasp: checked before the straight moves, which then run from the configurations
-    /// that make it. A pick, a place or a handover skips it.
+    /// The turn of an articulation ([`Stroke::Turn`]), the hand following the grasp about the
+    /// screw from a configuration at the grasp: checked before the straight moves, which then run
+    /// from the configurations that make it. A pick, a place or a handover skips it.
     Turn,
-    /// The straight draw of a [`pull`], checked from each configuration at the grasp.
+    /// The straight draw of an articulation ([`Stroke::Pull`]), checked from each configuration at
+    /// the grasp, as a turn is.
     Pull,
     /// The straight move in, to there.
     Approach,
@@ -568,10 +569,10 @@ pub struct TaskPlan<E> {
     /// a handover the taker's closes, then the giver's opens. Two hands that pick up an object
     /// together move in one after the other, and both grippers close at its end.
     pub approach: Trajectory,
-    /// A turn's or a pull's stroke, from where the move in ends to where the move away starts:
-    /// the hand turning the object ([`turn`]) or drawing it along its line ([`pull`]), the fingers
-    /// closed on it. Open the gripper after it. Every turn's and pull's plan has one; a pick's, a
-    /// place's and a handover's none.
+    /// An articulation's stroke ([`Stroke`]), from where the move in ends to where the move away
+    /// starts: the hand turning the object or drawing it along its line, the fingers closed on
+    /// it. Open the gripper after it. Every [`articulate`] plan has one; a pick's, a place's and a
+    /// handover's none.
     pub stroke: Option<Trajectory>,
     /// The straight move away: holding the object after a pick; the giver's after a handover.
     pub depart: Trajectory,
@@ -637,59 +638,163 @@ impl<E> TaskPlan<E> {
     }
 }
 
-/// Where one candidate stopped, and why.
+/// Where one candidate stopped, by the step it did not get past ([`CandidateStop::step`]), and what
+/// stopped it there.
+///
+/// A collision says what collides ([`Device::contacts`]), nearest first: at the start, at the IK
+/// solution with the most clearance that reaches the grasp or release, holding the object at the
+/// solution nearest the rest where every one collides holding it (a place), or at the straight
+/// move's or the stroke's next step. Obstacles are numbered as in the world of the task's step (its
+/// world, or on the move away its `depart_world`). The object a place sets down or a handover
+/// passes, where it stands, is [`WorldPart::Object`], what rides on it ([`Held::carries`])
+/// [`WorldPart::Rider`], and in a place onto what another hand holds ([`Place::onto`]) what rides
+/// on that hold, which nothing may touch, [`WorldPart::OntoRider`].
 #[derive(Clone, Debug, PartialEq)]
-pub struct CandidateStop {
-    /// The step it did not get past.
-    pub step: TaskStep,
-    /// What stopped it there: a pose out of reach, a collision or a jump at the start, at IK and
-    /// at the straight moves; at the transit, a collision where the move in begins, which the
-    /// transit's world does not let it touch (as an object lowered into what another hand holds
-    /// from too near), or nothing where no plan was found (`plan` says why). At
-    /// [`TaskStep::Reach`], `Unreachable` means IK missed even without the collision push. Nothing
-    /// at [`TaskStep::Timing`].
+pub enum CandidateStop {
+    /// The start collides, with these.
+    Start {
+        /// What collides, nearest first.
+        contacts: Vec<Contact>,
+    },
+    /// No configuration at the grasp or release: out of reach ([`ToolPathStop::Unreachable`],
+    /// IK missed even without the collision push), or every one collides
+    /// ([`ToolPathStop::Collision`]). A part of a placed object sunk into a support where it lands
+    /// stops its release here, each support it is in named with what the hand holds
+    /// ([`RobotPart::Held`]) and how deep the part goes (a negative distance). Never a jump.
+    Reach(ToolPathStop),
+    /// The turn of an articulation ([`Stroke::Turn`]) stopped short from every configuration at
+    /// the grasp.
+    Turn {
+        /// How far the hand turned before it stopped (radians, signed as the task's angle), from
+        /// the configuration at the grasp that turned it farthest.
+        turned: f32,
+        /// Why that one stopped.
+        why: ToolPathStop,
+    },
+    /// The draw of an articulation ([`Stroke::Pull`]) stopped short from every configuration at
+    /// the grasp.
+    Pull {
+        /// How far the hand drew it before it stopped (meters, signed as the task's distance),
+        /// from the configuration at the grasp that drew it farthest.
+        pulled: f32,
+        /// Why that one stopped.
+        why: ToolPathStop,
+    },
+    /// The straight move in stopped short.
+    Approach(ToolPathStop),
+    /// The straight move away stopped short.
+    Depart(ToolPathStop),
+    /// The move in begins where the task's constraints break, so no transit is planned to it.
+    Constrained,
+    /// No transit was planned: why. [`PlanFailure::GoalCollides`] where the move in begins
+    /// collides in the transit's world, which does not let the object touch what it may touch
+    /// from there on, as an object lowered into what another hand holds from too near.
+    Transit(PlanFailure),
+    /// No timing keeps its motions within the joints' limits, as where gravity alone needs more
+    /// torque than a joint has carrying the object ([`RobotOptions::torque`]).
     ///
-    /// A collision says what collides ([`Device::contacts`]), nearest first: at the start, at the
-    /// IK solution with the most clearance that reaches the grasp or release, holding the object
-    /// at the solution nearest the rest where every one collides holding it (a place), or at the
-    /// straight move's next step. Obstacles are numbered as in the world of the task's step (its
-    /// world, or on the move away its `depart_world`). The object a place sets down or a handover
-    /// passes, where it stands, is [`WorldPart::Object`], what rides on it ([`Held::carries`])
-    /// [`WorldPart::Rider`], and in a place onto what another hand holds ([`Place::onto`]) what
-    /// rides on that hold, which nothing may touch, [`WorldPart::OntoRider`]. A part of the object
-    /// sunk into a support where it lands stops its release at [`TaskStep::Reach`], each support
-    /// it is in named with what the hand holds ([`RobotPart::Held`]) and how deep the part goes (a
-    /// negative distance).
-    pub why: Option<ToolPathStop>,
-    /// At [`TaskStep::Transit`], where `why` is none: why the transit has no plan.
-    pub plan: Option<PlanFailure>,
-    /// At [`TaskStep::Turn`]: how far the hand turned before it stopped (radians, signed as the
-    /// task's angle), from the configuration at the grasp that turned it farthest, whose stop
-    /// `why` is. None at every other step.
-    pub turned: Option<f32>,
-    /// At [`TaskStep::Pull`], the greatest distance planned along the draw before it stopped
-    /// (meters, signed as the task's distance). Its reason comes from that try.
-    pub pulled: Option<f32>,
+    /// [`RobotOptions::torque`]: crate::RobotOptions::torque
+    Timing,
+}
+
+impl CandidateStop {
+    /// The step it did not get past.
+    #[must_use]
+    pub fn step(&self) -> TaskStep {
+        match self {
+            Self::Start { .. } => TaskStep::Start,
+            Self::Reach(_) => TaskStep::Reach,
+            Self::Turn { .. } => TaskStep::Turn,
+            Self::Pull { .. } => TaskStep::Pull,
+            Self::Approach(_) => TaskStep::Approach,
+            Self::Depart(_) => TaskStep::Depart,
+            Self::Constrained | Self::Transit(_) => TaskStep::Transit,
+            Self::Timing => TaskStep::Timing,
+        }
+    }
+
+    /// What collides where it stopped, nearest first: at the start, at the grasp or release, on a
+    /// straight move or the stroke, or where the transit starts or ends. Empty where no collision
+    /// stopped it.
+    #[must_use]
+    pub fn contacts(&self) -> &[Contact] {
+        match self {
+            Self::Start { contacts }
+            | Self::Transit(
+                PlanFailure::StartCollides { contacts } | PlanFailure::GoalCollides { contacts },
+            ) => contacts,
+            Self::Reach(why)
+            | Self::Turn { why, .. }
+            | Self::Pull { why, .. }
+            | Self::Approach(why)
+            | Self::Depart(why) => match why {
+                ToolPathStop::Collision { contacts, .. } => contacts,
+                ToolPathStop::Unreachable { .. } | ToolPathStop::Jump { .. } => &[],
+            },
+            Self::Transit(
+                PlanFailure::GoalUnreachable { .. }
+                | PlanFailure::NoPath
+                | PlanFailure::NoSpline
+                | PlanFailure::OutOfTime,
+            )
+            | Self::Constrained
+            | Self::Timing => &[],
+        }
+    }
+
+    /// How a sentence counts it: out of reach, colliding or jumping, or none of those.
+    fn kind(&self) -> Option<&'static str> {
+        let why = match self {
+            Self::Start { .. } | Self::Transit(PlanFailure::GoalCollides { .. }) => {
+                return Some("colliding");
+            }
+            Self::Reach(why)
+            | Self::Turn { why, .. }
+            | Self::Pull { why, .. }
+            | Self::Approach(why)
+            | Self::Depart(why) => why,
+            Self::Transit(
+                PlanFailure::StartCollides { .. }
+                | PlanFailure::GoalUnreachable { .. }
+                | PlanFailure::NoPath
+                | PlanFailure::NoSpline
+                | PlanFailure::OutOfTime,
+            )
+            | Self::Constrained
+            | Self::Timing => return None,
+        };
+        Some(match why {
+            ToolPathStop::Unreachable { .. } => "out of reach",
+            ToolPathStop::Collision { .. } => "colliding",
+            ToolPathStop::Jump { .. } => "jumping",
+        })
+    }
 }
 
 impl fmt::Display for CandidateStop {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match (&self.why, &self.plan, self.step) {
-            (Some(why), _, step) => write!(f, "at {step}: {why}")?,
-            (None, Some(plan), step) => write!(f, "at {step}: {plan}")?,
-            (None, None, TaskStep::Timing) => write!(
+        let step = self.step();
+        match self {
+            Self::Start { contacts } => write!(f, "at {step}: collides{}", Nearest(contacts)),
+            Self::Reach(why) | Self::Approach(why) | Self::Depart(why) => {
+                write!(f, "at {step}: {why}")
+            }
+            Self::Turn { turned, why } => {
+                write!(f, "at {step}: {why}, after turning {turned:.3} rad")
+            }
+            Self::Pull { pulled, why } => {
+                write!(f, "at {step}: {why}, after drawing {:.1} mm", 1e3 * pulled)
+            }
+            Self::Constrained => write!(
+                f,
+                "at {step}: the move in begins where the task's constraints break"
+            ),
+            Self::Transit(failure) => write!(f, "at {step}: {failure}"),
+            Self::Timing => write!(
                 f,
                 "no timing keeps its motions within the joints' torque limits"
-            )?,
-            (None, None, step) => write!(f, "at {step}: no plan found")?,
+            ),
         }
-        if let Some(turned) = self.turned {
-            write!(f, ", after turning {turned:.3} rad")?;
-        }
-        if let Some(pulled) = self.pulled {
-            write!(f, ", after drawing {:.1} mm", 1e3 * pulled)?;
-        }
-        Ok(())
     }
 }
 
@@ -706,7 +811,7 @@ impl TaskFailure {
     pub fn step(&self) -> TaskStep {
         self.candidates
             .iter()
-            .map(|c| c.step)
+            .map(CandidateStop::step)
             .max()
             .unwrap_or(TaskStep::Start)
     }
@@ -714,7 +819,7 @@ impl TaskFailure {
     /// How many candidates stopped at `step`.
     #[must_use]
     pub fn at(&self, step: TaskStep) -> usize {
-        self.candidates.iter().filter(|c| c.step == step).count()
+        self.candidates.iter().filter(|c| c.step() == step).count()
     }
 }
 
@@ -736,8 +841,11 @@ impl fmt::Display for TaskFailure {
             TaskStep::Transit,
             TaskStep::Timing,
         ] {
-            let here: Vec<&CandidateStop> =
-                self.candidates.iter().filter(|c| c.step == step).collect();
+            let here: Vec<&CandidateStop> = self
+                .candidates
+                .iter()
+                .filter(|c| c.step() == step)
+                .collect();
             if here.is_empty() {
                 continue;
             }
@@ -753,26 +861,13 @@ impl fmt::Display for TaskFailure {
             };
             write!(f, "{} {} {doing}", if first { "" } else { "," }, here.len())?;
             first = false;
-            let count = |kind: fn(&ToolPathStop) -> bool| {
-                here.iter()
-                    .filter(|c| c.why.as_ref().is_some_and(kind))
-                    .count()
-            };
-            let reasons: Vec<String> = [
-                (
-                    count(|s| matches!(s, ToolPathStop::Unreachable { .. })),
-                    "out of reach",
-                ),
-                (
-                    count(|s| matches!(s, ToolPathStop::Collision { .. })),
-                    "colliding",
-                ),
-                (count(|s| matches!(s, ToolPathStop::Jump { .. })), "jumping"),
-            ]
-            .into_iter()
-            .filter(|&(k, _)| k > 0)
-            .map(|(k, what)| format!("{k} {what}"))
-            .collect();
+            let count = |kind: &str| here.iter().filter(|c| c.kind() == Some(kind)).count();
+            let reasons: Vec<String> = ["out of reach", "colliding", "jumping"]
+                .into_iter()
+                .map(|what| (count(what), what))
+                .filter(|&(k, _)| k > 0)
+                .map(|(k, what)| format!("{k} {what}"))
+                .collect();
             if !reasons.is_empty() {
                 write!(f, " ({})", reasons.join(", "))?;
             }
@@ -1238,6 +1333,7 @@ fn picked(
         |c| (picked(c), tasks[c.task].grasps[c.index].cost),
         // What it picks weighs on the move away.
         |c| Ok([None, None, picked(c).carried(robot)?]),
+        None,
     )?;
     Ok(outcomes)
 }
@@ -1924,7 +2020,7 @@ fn placed(
         };
         Ok([carried, carried, after])
     };
-    choose(device, tasks.len(), &candidates, o, leaves, carrying)
+    choose(device, tasks.len(), &candidates, o, leaves, carrying, None)
 }
 
 /// [`place`] where tasks set their objects on what other hands hold ([`Place::onto`]): the tasks
@@ -2395,8 +2491,7 @@ pub(crate) struct Candidate {
     passed: usize,
     /// What stopped it, if something did.
     stop: Option<ToolPathStop>,
-    /// Why its transit has no plan, where it has none and nothing collides where the move in
-    /// begins.
+    /// Why its transit has no plan, where it has none.
     unplanned: Option<PlanFailure>,
     /// The configuration at the grasp or release, where both straight moves start.
     grasped: Vec<f32>,
@@ -2927,9 +3022,6 @@ pub(crate) fn transit(
         })
         .collect();
     let result = trajopt::plan(device, worlds, &problems, o)?;
-    // Where the move in begins collides in the transit's world, as an object set into what another
-    // hand holds and lowered too short a way begins inside it, which it may touch only from there
-    // on: a collision there, with what collides, rather than a search that found no way.
     for (k, answer) in result.iter().enumerate() {
         let c = &mut live[keeping[k]];
         match answer {
@@ -2937,28 +3029,20 @@ pub(crate) fn transit(
                 c.transit = planned.path.to_vec();
                 c.passed += 1;
             }
-            Err(PlanFailure::GoalCollides { contacts }) => {
-                c.stop = Some(ToolPathStop::Collision {
-                    at: c.poses[0],
-                    contacts: contacts.clone(),
-                });
-            }
-            Err(
-                unplanned @ (PlanFailure::StartCollides { .. }
-                | PlanFailure::GoalUnreachable { .. }
-                | PlanFailure::NoPath
-                | PlanFailure::NoSpline
-                | PlanFailure::OutOfTime),
-            ) => c.unplanned = Some(unplanned.clone()),
+            Err(unplanned) => c.unplanned = Some(unplanned.clone()),
         }
     }
     Ok(())
 }
 
+/// An articulation's stop at its stroke, for a candidate that stopped there and why: how far the
+/// try that got farthest went ([`articulated`]).
+pub(crate) type Stroked<'a> = &'a dyn Fn(&Candidate, ToolPathStop) -> CandidateStop;
+
 /// Each task's candidates that passed every step, timed, least cost first and the quickest among
 /// equals ([`by_cost`]), with what each changes and costs (`leaves`); or where each candidate
-/// stopped. `carrying` gives what the transit, the move in and the move away carry as mass
-/// ([`Held::carried`]).
+/// stopped, `stroked` saying how far an articulation's stroke went. `carrying` gives what the
+/// transit, the move in and the move away carry as mass ([`Held::carried`]).
 pub(crate) fn choose<E: Clone + Send>(
     device: &Device,
     tasks: usize,
@@ -2966,6 +3050,7 @@ pub(crate) fn choose<E: Clone + Send>(
     o: &TaskOptions,
     leaves: impl Fn(&Candidate) -> (E, f32) + Sync,
     carrying: impl Fn(&Candidate) -> Result<[Option<Carried>; 3]> + Sync,
+    stroked: Option<Stroked<'_>>,
 ) -> Result<Vec<Outcome<E>>> {
     let robot = device.robot();
     let complete: Vec<&Candidate> = candidates
@@ -3040,21 +3125,52 @@ pub(crate) fn choose<E: Clone + Send>(
             if plans.is_empty() {
                 let mine = candidates.iter().filter(|c| c.task == t);
                 return Err(TaskFailure {
-                    candidates: mine
-                        .map(|c| CandidateStop {
-                            step: STEPS.get(c.passed).copied().unwrap_or(TaskStep::Timing),
-                            why: c.stop.clone(),
-                            plan: c.unplanned.clone(),
-                            turned: None,
-                            pulled: None,
-                        })
-                        .collect(),
+                    candidates: mine.map(|c| stopped(c, stroked)).collect(),
                 });
             }
             plans.sort_by(by_cost);
             Ok(plans)
         })
         .collect())
+}
+
+/// Where candidate `c`, which did not get through, stopped and why, `stroked` saying how far an
+/// articulation's stroke went.
+fn stopped(c: &Candidate, stroked: Option<Stroked<'_>>) -> CandidateStop {
+    let step = match STEPS.get(c.passed) {
+        None => return CandidateStop::Timing,
+        Some(TaskStep::Transit) => {
+            return match &c.unplanned {
+                Some(failure) => CandidateStop::Transit(failure.clone()),
+                None => CandidateStop::Constrained,
+            };
+        }
+        Some(&step) => step,
+    };
+    // IK at the grasp or release says why it found nothing, and a tool path why its motion stops
+    // short: `follow` gives a stop wherever its motion covers less than its path, and covers no
+    // path it need not move along, where every move of a task moves its hand.
+    let why = c
+        .stop
+        .clone()
+        .expect("a candidate stopped before its transit says why");
+    match (step, why) {
+        (TaskStep::Start, ToolPathStop::Collision { contacts, .. }) => {
+            CandidateStop::Start { contacts }
+        }
+        (TaskStep::Reach, why) => CandidateStop::Reach(why),
+        (TaskStep::Turn, why) => {
+            stroked.expect("only an articulation stops at its stroke: the rest pass it")(c, why)
+        }
+        (TaskStep::Approach, why) => CandidateStop::Approach(why),
+        (TaskStep::Depart, why) => CandidateStop::Depart(why),
+        (
+            TaskStep::Start | TaskStep::Pull | TaskStep::Transit | TaskStep::Timing,
+            ToolPathStop::Unreachable { .. }
+            | ToolPathStop::Collision { .. }
+            | ToolPathStop::Jump { .. },
+        ) => unreachable!("a start stops by a collision, and the steps listed are those above"),
+    }
 }
 
 /// A candidate's world in a batch of one world per task.
@@ -3189,16 +3305,6 @@ impl<'a> Steps<'a> {
             constraints: &t.constraints,
         }
     }
-
-    fn of_turn(t: &'a Turn) -> Self {
-        Self {
-            world: t.world,
-            transit_world: t.transit_world.unwrap_or(t.world),
-            depart_world: t.world,
-            transit: t.transit,
-            constraints: &t.constraints,
-        }
-    }
 }
 
 /// Task `i`'s world, after checking its steps' worlds, its start and its hand.
@@ -3282,78 +3388,13 @@ fn check_support(
     Ok(())
 }
 
-/// A hand drawing a handle along a line. The contact obstacle stays in the planning world. A
-/// pull checks the arm's motion around the fixture, including the move away after release. The
-/// drawer's own sweep and stops from measured force are outside the kinematic plan.
+/// A hand moving one obstacle of its world on a joint by a grasp of it ([`articulate`]): turning
+/// it about a line, as a knob, a cap, a lever or a valve's wheel turns, or drawing it along one, as
+/// a drawer's handle draws ([`Stroke`]).
 #[derive(Clone, Debug)]
-pub struct Pull {
-    /// World in which the hand grips, draws and lets go: the first by default.
-    pub world: WorldId,
-    /// Optional world for the start and transit, with the same obstacles in the same order.
-    pub transit_world: Option<WorldId>,
-    /// Where the robot starts, at rest.
-    pub start: Vec<f32>,
-    /// Whether to check the start and plan the transit to the approach.
-    pub transit: bool,
-    /// The hand that pulls.
-    pub hand: Hand,
-    /// Contact obstacle. Only fingers may touch it during the approach, draw and departure. It
-    /// can be a distance grid, as the fixture stays in place.
-    pub object: ObstacleId,
-    /// Ways of holding the contact obstacle, each a pose of the hand's IK frame in its frame
-    /// ([`Obstacle::pose`]), as [`Pick::grasps`].
-    pub grasps: Vec<Hold>,
-    /// Distance back along the hand's z axis before the grasp and after release (meters).
-    pub approach: f32,
-    /// The line's unit direction in the world's frame, independent of the chosen grasp.
-    pub direction: Vec3,
-    /// Signed nonzero distance along the line (meters).
-    pub distance: f32,
-    /// Constraints to keep along the transit, as a pick's.
-    pub constraints: Vec<HandConstraint>,
-    /// How many plans will do, as [`Pick::enough`].
-    pub enough: Option<usize>,
-    /// What other hands hold through the task ([`Held`]s, as a problem's `holding`), each checked
-    /// as part of the robot at every step: empty, nothing. A call runs the tasks that hold alike
-    /// as a batch of their own, as it runs problems, and a task works with a hand that holds none.
-    pub holding: Vec<Held>,
-}
-
-impl Pull {
-    /// Hand 0 grips `object` by any of `grasps`, draws it along the world direction by
-    /// `distance` meters, then lets go. The approach and departure each back off 10 cm.
-    #[must_use]
-    pub fn new(
-        start: impl Into<Vec<f32>>,
-        object: ObstacleId,
-        grasps: impl IntoIterator<Item: Into<Hold>>,
-        direction: Vec3,
-        distance: f32,
-    ) -> Self {
-        Self {
-            world: WorldId::default(),
-            transit_world: None,
-            start: start.into(),
-            transit: true,
-            hand: Hand::default(),
-            object,
-            grasps: grasps.into_iter().map(Into::into).collect(),
-            approach: 0.1,
-            direction,
-            distance,
-            constraints: vec![],
-            enough: None,
-            holding: vec![],
-        }
-    }
-}
-
-/// A hand turning one obstacle of its world about a line, as a knob, a cap, a lever or a valve's
-/// wheel turns.
-#[derive(Clone, Debug)]
-pub struct Turn {
-    /// The world in the batch, the first by default: the one the hand grips, turns and lets go
-    /// in, and the transit's unless `transit_world` names another.
+pub struct Articulate {
+    /// The world in the batch, the first by default: the one the hand grips, moves the object and
+    /// lets go in, and the transit's unless `transit_world` names another.
     pub world: WorldId,
     /// The world the start is checked and the transit planned in, where it is another: as many
     /// obstacles as `world` has, by the same ids, shaped or touched ([`Obstacle::touch`]) otherwise.
@@ -3361,14 +3402,14 @@ pub struct Turn {
     /// Where the robot starts, at rest.
     pub start: Vec<f32>,
     /// Whether the path from the start to where the move in begins is planned: true. Without it
-    /// the plans hold the moves in and away and the turn alone ([`TaskPlan::begin`] is where a way
-    /// to them ends), and the start, which is not checked for collision, only says which
+    /// the plans hold the moves in and away and the stroke alone ([`TaskPlan::begin`] is where a
+    /// way to them ends), and the start, which is not checked for collision, only says which
     /// configuration at a grasp is nearest and where the joints other hands move wait.
     pub transit: bool,
-    /// The hand that turns it.
+    /// The hand that moves it.
     pub hand: Hand,
-    /// The object: an obstacle of the world. A distance grid may only be gripped where it
-    /// `stays`.
+    /// The object: an obstacle of the world. A distance grid may only be gripped where it stays
+    /// where it is (a pull, or a turn that `stays`).
     pub object: ObstacleId,
     /// Ways of holding the object, each a pose of the hand's IK frame in the object's frame (its
     /// center and rotation), as [`Pick::grasps`]; any one will do.
@@ -3376,25 +3417,8 @@ pub struct Turn {
     /// How far back along its own z axis the hand begins to move in to a grasp, and moves away to
     /// once it lets go (meters).
     pub approach: f32,
-    /// The line the object turns about and how far it moves along it as it turns, in the world's
-    /// frame: a knob's or a wheel's axis, a lever's hinge, a cap's axis and its thread's pitch.
-    /// None is the hand's own z axis through its IK frame at the grasp, without a pitch: a turn in
-    /// place, as a knob gripped on its axis turns.
-    pub screw: Option<Screw>,
-    /// How far it turns (radians), right-handed about the screw's direction, or about the hand's
-    /// z axis where there is no screw: not 0.
-    pub angle: f32,
-    /// Obstacles the object may touch as it turns: what it turns in or on, as a
-    /// lever's mount, a cap's bottle or the panel a knob sits in, as [`Pick::support`] is what a
-    /// picked object may touch as it leaves. Not read where the object `stays`.
-    pub support: Vec<ObstacleId>,
-    /// Whether the obstacle stays where it is while the hand turns: false, the whole obstacle
-    /// turns, held by the hand through the turn and checked where it sweeps against everything
-    /// else of the world but `support`. True where the world holds the part that turns and what
-    /// it turns in as one obstacle, as a knob a camera could not tell from its panel: then the
-    /// obstacle stays where it is, the fingers alone may touch it, and nothing checks the part's
-    /// sweep.
-    pub stays: bool,
+    /// How the hand moves the object once it holds it.
+    pub stroke: Stroke,
     /// Where the hands must stay along the transit ([`HandConstraint`]), as a pick's. The start
     /// must keep them; a grasp whose move in begins where they break stops at the transit.
     pub constraints: Vec<HandConstraint>,
@@ -3408,16 +3432,53 @@ pub struct Turn {
     pub holding: Vec<Held>,
 }
 
-impl Turn {
-    /// Hand 0 turns `object` of the first world by `angle` radians about its own z axis, from
-    /// `start` by any of `grasps`, moving in to the grasp and away from it 10 cm along that axis,
-    /// the object turning and touching nothing as it turns.
+/// How an [`Articulate`]'s hand moves the object it holds, its plan's stroke
+/// ([`TaskPlan::stroke`]).
+#[derive(Clone, Debug)]
+pub enum Stroke {
+    /// Turning it about a line, the hand carried about it ([`Screw::path`]).
+    Turn {
+        /// The line the object turns about and how far it moves along it as it turns, in the
+        /// world's frame: a knob's or a wheel's axis, a lever's hinge, a cap's axis and its
+        /// thread's pitch. None is the hand's own z axis through its IK frame at the grasp,
+        /// without a pitch: a turn in place, as a knob gripped on its axis turns.
+        screw: Option<Screw>,
+        /// How far it turns (radians), right-handed about the screw's direction, or about the
+        /// hand's z axis where there is no screw: not 0.
+        angle: f32,
+        /// Obstacles the object may touch as it turns: what it turns in or on, as a lever's mount,
+        /// a cap's bottle or the panel a knob sits in, as [`Pick::support`] is what a picked object
+        /// may touch as it leaves. Not read where the object `stays`.
+        support: Vec<ObstacleId>,
+        /// Whether the obstacle stays where it is while the hand turns: false, the whole obstacle
+        /// turns, held by the hand through the turn and checked where it sweeps against everything
+        /// else of the world but `support`. True where the world holds the part that turns and
+        /// what it turns in as one obstacle, as a knob a camera could not tell from its panel:
+        /// then the obstacle stays where it is, the fingers alone may touch it, and nothing checks
+        /// the part's sweep.
+        stays: bool,
+    },
+    /// Drawing it along a straight line, the hand keeping its turn. The obstacle stays where it
+    /// is, as the fixture a handle is on: the fingers alone may touch it, and the drawer's own
+    /// sweep is outside the plan.
+    Pull {
+        /// The line's unit direction in the world's frame, whatever the grasp.
+        direction: Vec3,
+        /// How far along it (meters), signed: not 0.
+        distance: f32,
+    },
+}
+
+impl Articulate {
+    /// Hand 0 moves `object` of the first world by `stroke` from `start` by any of `grasps` (holds,
+    /// or poses held with the fingers as loaded), moving in to the grasp and away from it 10 cm
+    /// along the hand's z axis.
     #[must_use]
     pub fn new(
         start: impl Into<Vec<f32>>,
         object: ObstacleId,
         grasps: impl IntoIterator<Item: Into<Hold>>,
-        angle: f32,
+        stroke: Stroke,
     ) -> Self {
         Self {
             world: WorldId::default(),
@@ -3428,46 +3489,68 @@ impl Turn {
             object,
             grasps: grasps.into_iter().map(Into::into).collect(),
             approach: 0.1,
-            screw: None,
-            angle,
-            support: vec![],
-            stays: false,
+            stroke,
             constraints: vec![],
             enough: None,
             holding: vec![],
         }
     }
+
+    /// The task as [`articulated`] runs it.
+    fn articulation(&self) -> Articulation<'_> {
+        let (support, stays) = match &self.stroke {
+            Stroke::Turn { support, stays, .. } => (&support[..], *stays),
+            Stroke::Pull { .. } => (&[][..], true),
+        };
+        Articulation {
+            steps: Steps {
+                world: self.world,
+                transit_world: self.transit_world.unwrap_or(self.world),
+                depart_world: self.world,
+                transit: self.transit,
+                constraints: &self.constraints,
+            },
+            start: &self.start,
+            hand: self.hand,
+            object: self.object,
+            grasps: &self.grasps,
+            support,
+            approach: self.approach,
+            stays,
+            stroke: &self.stroke,
+        }
+    }
 }
 
-/// Turns each task's object by its angle about its screw, trying each of its grasps. IK solves at
-/// the grasp, where the fingers ([`Robot::finger_links`], or the hand's links if it has none
-/// and the target is a primitive) may touch the object, and the turn is followed from every
-/// configuration it finds there, nearest the start first. The hand's IK frame is carried about the
-/// screw ([`Screw::path`]) and kept within the tool path's precision of its true arc: half of it
-/// for how far the straight moves between the screw's waypoints sag from the arc, half for how far
-/// the hand strays from them. A grasp gets through where some configuration at it makes the whole
-/// turn within the joints' ranges and clear of the world, then the moves in and away: the nearest
-/// such is its plan's. So a grasp is not lost where the configuration nearest the start runs into a
-/// joint limit halfway and another at the same grasp makes the turn; where none does, its stop says
-/// how far the one that turned farthest got ([`CandidateStop::turned`]).
-/// [`TaskOptions::min_fraction`] holds for the moves in and away; the turn is made whole or not at
-/// all.
+/// Moves each task's object by its stroke ([`Stroke`]), trying each of its grasps. IK solves at
+/// the grasp, where the fingers ([`Robot::finger_links`], or for a turn of a primitive the hand's
+/// links where it has none) may touch the object, and the stroke is followed from every
+/// configuration it finds there, nearest the start first: a turn's hand carried about its screw
+/// ([`Screw::path`]) and kept within the tool path's precision of its true arc (half of it for how
+/// far the straight moves between the screw's waypoints sag from the arc, half for how far the
+/// hand strays from them), a pull's drawn straight to its distance. A grasp gets through where
+/// some configuration at it makes the whole stroke within the joints' ranges and clear of the
+/// world, then the moves in and away: the nearest such is its plan's. So a grasp is not lost where
+/// the configuration nearest the start runs into a joint limit halfway and another at the same
+/// grasp makes it; where none does, its stop says how far the one that got farthest went
+/// ([`CandidateStop::Turn`], [`CandidateStop::Pull`]). [`TaskOptions::min_fraction`] holds for the
+/// moves in and away; the stroke is made whole or not at all.
 ///
-/// The hand holds the object through the turn, as a pick's lift holds what it picked up: the
-/// object is part of the robot there, and its world is the task's without it, so what the
-/// object sweeps is checked against everything else of the world but its `support`, and against
-/// the arm. A task whose obstacle `stays` turns with the obstacle where it is instead, the
-/// fingers alone free to touch it, and nothing checks the part's sweep. Through the reach and
-/// the move in the fingers may touch the object, and nothing else of the robot may; the move
-/// away goes back along the hand's z axis from where the turn ends, the fingers free to touch
-/// the object where the turn leaves it, the plan's effect ([`TaskPlan::effect`]). The turn is
-/// timed with the hand under [`TaskOptions::tool_speed`] all along. Run the transit and the
-/// approach, close the gripper, run the turn ([`TaskPlan::stroke`]), open the gripper, then run
-/// the departure, and put the effect in the world in the object's place.
-pub fn turn(
+/// The hand holds a turned object through the turn, as a pick's lift holds what it picked up: the
+/// object is part of the robot there, and its world is the task's without it, so what the object
+/// sweeps is checked against everything else of the world but its `support`, and against the arm.
+/// A pull's object, or a turn's that `stays`, stays where it is instead, the fingers alone free to
+/// touch it, and nothing checks the part's sweep. Through the reach and the move in the fingers may
+/// touch the object, and nothing else of the robot may; the move away goes back along the hand's z
+/// axis from where the stroke ends, the fingers free to touch the object where the stroke leaves
+/// it, the plan's effect ([`TaskPlan::effect`]): turned, or where it stood where it stays. The
+/// stroke is timed with the hand under [`TaskOptions::tool_speed`] all along. Run the transit and
+/// the approach, close the gripper, run the stroke ([`TaskPlan::stroke`]), open the gripper, then
+/// run the departure, and put the effect in the world in the object's place.
+pub fn articulate(
     device: &Device,
     worlds: &Worlds,
-    tasks: &[Turn],
+    tasks: &[Articulate],
     o: &TaskOptions,
 ) -> Result<Vec<std::result::Result<Vec<TaskPlan<Obstacle>>, TaskFailure>>> {
     let corrected = device
@@ -3475,7 +3558,7 @@ pub fn turn(
         .correct_starts(tasks, "task", |t| &t.start, |t| &mut t.start)?;
     let holding: Vec<&[Held]> = corrected.iter().map(|t| &t.holding[..]).collect();
     held::by_task_hold(device, worlds, &holding, |device, numbers| {
-        articulate(
+        articulating(
             device,
             worlds,
             &held::subset(&corrected, numbers),
@@ -3485,52 +3568,18 @@ pub fn turn(
     })
 }
 
-/// Plans each pull from the start through the approach, draw and departure. As in [`turn`], the
-/// planner tries every grasp configuration before choosing one. The draw follows a single
-/// straight segment with constant hand orientation, to the task's signed distance along the
-/// world direction. The whole draw must succeed. A stop during it reports signed meters in
-/// [`CandidateStop::pulled`]. The task's contact obstacle stays in the world for each stage.
-/// Close the gripper after the approach and open it after the draw ([`TaskPlan::stroke`]). The
-/// plan's effect is the obstacle where it stood ([`TaskPlan::effect`]).
-pub fn pull(
-    device: &Device,
-    worlds: &Worlds,
-    tasks: &[Pull],
-    o: &TaskOptions,
-) -> Result<Vec<std::result::Result<Vec<TaskPlan<Obstacle>>, TaskFailure>>> {
-    let corrected = device
-        .robot()
-        .correct_starts(tasks, "task", |t| &t.start, |t| &mut t.start)?;
-    let holding: Vec<&[Held]> = corrected.iter().map(|t| &t.holding[..]).collect();
-    held::by_task_hold(device, worlds, &holding, |device, numbers| {
-        articulate(
-            device,
-            worlds,
-            &held::subset(&corrected, numbers),
-            numbers,
-            o,
-        )
-    })
-}
-
-/// One constrained motion of a gripped part, in the world frame.
-#[derive(Clone, Copy)]
-enum Motion {
-    Turn { screw: Option<Screw>, angle: f32 },
-    Pull { direction: Vec3, distance: f32 },
-}
-
-impl Motion {
-    fn amount(self) -> f32 {
-        match self {
+impl Stroke {
+    /// How far it goes: a turn's angle, a pull's distance.
+    fn amount(&self) -> f32 {
+        match *self {
             Self::Turn { angle, .. } => angle,
             Self::Pull { distance, .. } => distance,
         }
     }
 
-    fn check(self, i: usize) -> Result<()> {
-        match self {
-            Self::Turn { screw, angle } => {
+    fn check(&self, i: usize) -> Result<()> {
+        match *self {
+            Self::Turn { screw, angle, .. } => {
                 if let Some(screw) = screw {
                     screw.check().map_err(|e| input!("task {i}: {e}"))?;
                 }
@@ -3558,21 +3607,21 @@ impl Motion {
 
     /// A pull uses the measured finger links alone. A turn keeps its grasp convention for a
     /// robot whose hand has no finger links when it grips a primitive.
-    fn contact(self, robot: &Robot, hand: Hand, shape: &Obstacle) -> Touch {
+    fn contact(&self, robot: &Robot, hand: Hand, shape: &Obstacle) -> Touch {
         let links = match (self, &shape.shape) {
             (Self::Pull { .. }, _) | (_, Shape::Sdf { .. }) => robot.finger_links(hand),
             (Self::Turn { .. }, _) => fingers(robot, hand),
         };
         Touch::new(links)
     }
-
-    /// At this grasp's IK pose, resolve a turn about the tool's own axis.
-    fn screw(screw: Option<Screw>, at: Pose) -> Screw {
-        screw.unwrap_or_else(|| Screw::about(at.position, (at.rotation * Vec3::Z).normalize()))
-    }
 }
 
-/// Inputs shared by turning and pulling once a group of grasps has its fingers relocked.
+/// At this grasp's IK pose, resolve a turn about the tool's own axis.
+fn screw_at(screw: Option<Screw>, at: Pose) -> Screw {
+    screw.unwrap_or_else(|| Screw::about(at.position, (at.rotation * Vec3::Z).normalize()))
+}
+
+/// What [`articulated`] reads of a task, once a group of grasps has its fingers relocked.
 struct Articulation<'a> {
     steps: Steps<'a>,
     start: &'a [f32],
@@ -3582,63 +3631,15 @@ struct Articulation<'a> {
     support: &'a [ObstacleId],
     approach: f32,
     stays: bool,
-    motion: Motion,
+    stroke: &'a Stroke,
 }
 
-trait Articulated: Gripping {
-    fn articulation(&self) -> Articulation<'_>;
-}
-
-impl Articulated for Turn {
-    fn articulation(&self) -> Articulation<'_> {
-        Articulation {
-            steps: Steps::of_turn(self),
-            start: &self.start,
-            hand: self.hand,
-            object: self.object,
-            grasps: &self.grasps,
-            support: &self.support,
-            approach: self.approach,
-            stays: self.stays,
-            motion: Motion::Turn {
-                screw: self.screw,
-                angle: self.angle,
-            },
-        }
-    }
-}
-
-impl Articulated for Pull {
-    fn articulation(&self) -> Articulation<'_> {
-        Articulation {
-            steps: Steps {
-                world: self.world,
-                transit_world: self.transit_world.unwrap_or(self.world),
-                depart_world: self.world,
-                transit: self.transit,
-                constraints: &self.constraints,
-            },
-            start: &self.start,
-            hand: self.hand,
-            object: self.object,
-            grasps: &self.grasps,
-            support: &[],
-            approach: self.approach,
-            stays: true,
-            motion: Motion::Pull {
-                direction: self.direction,
-                distance: self.distance,
-            },
-        }
-    }
-}
-
-/// [`turn`] or [`pull`] on a device holding what the tasks hold beside their objects, each task
-/// named by its number in the call (`numbers`).
-fn articulate<T: Articulated>(
+/// [`articulate`] on a device holding what the tasks hold beside their objects, each task named by
+/// its number in the call (`numbers`).
+fn articulating(
     device: &Device,
     worlds: &Worlds,
-    tasks: &[T],
+    tasks: &[Articulate],
     numbers: &[usize],
     o: &TaskOptions,
 ) -> Result<Vec<Outcome<Obstacle>>> {
@@ -3663,8 +3664,8 @@ fn articulate<T: Articulated>(
             "task {i} needs a positive approach, got {} m",
             t.approach
         );
-        t.motion.check(i)?;
-        if let Motion::Pull { distance, .. } = t.motion {
+        t.stroke.check(i)?;
+        if let Stroke::Pull { distance, .. } = *t.stroke {
             let step = ToolPathOptions::default().step;
             let steps = (distance.abs() / step).ceil() as usize;
             Vec::<(Pose, f32)>::new()
@@ -3676,13 +3677,13 @@ fn articulate<T: Articulated>(
         let object = world[t.object].pose.rigid();
         for (g, hold) in t.grasps.iter().enumerate() {
             let at = object.mul_pose(hold.pose.rigid());
-            match t.motion {
-                Motion::Turn { screw, angle } => {
-                    Motion::screw(screw, at)
+            match *t.stroke {
+                Stroke::Turn { screw, angle, .. } => {
+                    screw_at(screw, at)
                         .count(at, angle, ToolPathOptions::default().precision / 2.0)
                         .map_err(|e| input!("task {i}, grasp {g}: {e}"))?;
                 }
-                Motion::Pull {
+                Stroke::Pull {
                     direction,
                     distance,
                 } => {
@@ -3696,7 +3697,7 @@ fn articulate<T: Articulated>(
         }
     }
     by_grasps(device, worlds, tasks, o, |device, worlds, group, o| {
-        let motions: Vec<_> = group.iter().map(Articulated::articulation).collect();
+        let motions: Vec<_> = group.iter().map(Articulate::articulation).collect();
         articulated(device, worlds, &motions, o)
     })
 }
@@ -3711,7 +3712,7 @@ fn turning_options() -> ToolPathOptions {
     }
 }
 
-/// Checked turn or pull tasks whose grasps keep the device robot's locked joints.
+/// Checked articulations whose grasps keep the device robot's locked joints.
 fn articulated(
     device: &Device,
     worlds: &Worlds,
@@ -3720,16 +3721,9 @@ fn articulated(
 ) -> Result<Vec<Outcome<Obstacle>>> {
     let robot = device.robot();
     let n = robot.dof();
-    let pull = tasks
-        .first()
-        .is_some_and(|t| matches!(t.motion, Motion::Pull { .. }));
-    let along = if pull {
-        ToolPathOptions::default()
-    } else {
-        turning_options()
-    };
-    // Per grasp of each task, in order: a candidate, the waypoints its turn follows and the
-    // object as the turn leaves it.
+    let turning = turning_options();
+    // Per grasp of each task, in order: a candidate, the waypoints its stroke follows and the
+    // object as the stroke leaves it.
     let mut candidates = vec![];
     let mut ways: Vec<Vec<Pose>> = vec![];
     let mut placed: Vec<Obstacle> = vec![];
@@ -3739,9 +3733,9 @@ fn articulated(
         let object = &worlds[task.steps.world.0][task.object];
         for (index, hold) in task.grasps.iter().enumerate() {
             let at = object.pose.rigid().mul_pose(hold.pose.rigid());
-            let (end, path, left) = match task.motion {
-                Motion::Turn { screw, angle } => {
-                    let screw = Motion::screw(screw, at);
+            let (end, path, left) = match *task.stroke {
+                Stroke::Turn { screw, angle, .. } => {
+                    let screw = screw_at(screw, at);
                     let left = if task.stays {
                         object.clone()
                     } else {
@@ -3749,11 +3743,11 @@ fn articulated(
                     };
                     (
                         screw.carry(at, angle),
-                        screw.path(at, angle, along.precision)?,
+                        screw.path(at, angle, turning.precision)?,
                         left,
                     )
                 }
-                Motion::Pull {
+                Stroke::Pull {
                     direction,
                     distance,
                 } => {
@@ -3794,7 +3788,7 @@ fn articulated(
         .iter()
         .map(|t| {
             let mut w = worlds[t.steps.world.0].clone();
-            let contact = t.motion.contact(robot, t.hand, &w[t.object]);
+            let contact = t.stroke.contact(robot, t.hand, &w[t.object]);
             w[t.object].touch.push(contact);
             w
         })
@@ -3809,7 +3803,7 @@ fn articulated(
         }
     }
 
-    // Every try's turn: where it is whole, its motion (`made`); where not, how far it got.
+    // Every try's stroke: where it is whole, its motion (`made`); where not, how far it got.
     let path_of = |c: &Candidate| ToolPath {
         world: WorldId(c.task),
         ..ToolPath::new(c.grasped.clone(), c.hand, ways[id(c)].clone())
@@ -3822,16 +3816,22 @@ fn articulated(
             c.passed += 1;
         } else {
             c.stop = followed.stopped;
-            progress[i] = Some(followed.fraction * tasks[c.task].motion.amount());
+            progress[i] = Some(followed.fraction * tasks[c.task].stroke.amount());
         }
     };
-    // Where the obstacle stays, the fingers turn in it, every such try one batch.
+    // Where the obstacle stays, the fingers turn or draw in it: the tries of the turns one batch,
+    // those of the pulls another, each followed at its stroke's precision.
     let (staying, holding): (Vec<usize>, Vec<usize>) =
         (0..tries.len()).partition(|&i| tasks[tries[i].task].stays);
-    if !staying.is_empty() {
-        let paths: Vec<ToolPath> = staying.iter().map(|&i| path_of(&tries[i])).collect();
-        let followed = tool_path::follow(device, &touching, &paths, &along)?;
-        for (&i, followed) in staying.iter().zip(followed) {
+    let (pulling, staying): (Vec<usize>, Vec<usize>) = (staying.into_iter())
+        .partition(|&i| matches!(tasks[tries[i].task].stroke, Stroke::Pull { .. }));
+    for (group, along) in [(staying, &turning), (pulling, &ToolPathOptions::default())] {
+        if group.is_empty() {
+            continue;
+        }
+        let paths: Vec<ToolPath> = group.iter().map(|&i| path_of(&tries[i])).collect();
+        let followed = tool_path::follow(device, &touching, &paths, along)?;
+        for (&i, followed) in group.iter().zip(followed) {
             take(i, &mut tries[i], followed);
         }
     }
@@ -3897,7 +3897,7 @@ fn articulated(
             // Built where it is used, so that building one overlaps the other grasps' turns.
             let holder = fitted.holder(device, robot, k, held)?;
             let paths: Vec<ToolPath> = group.iter().map(|&i| path_of(&tries[i])).collect();
-            tool_path::follow(&holder, uploaded, &paths, &along)
+            tool_path::follow(&holder, uploaded, &paths, &turning)
         })?;
         for ((_, group), followed) in grips.iter().zip(each) {
             for (&i, followed) in group.iter().zip(followed) {
@@ -3929,7 +3929,7 @@ fn articulated(
                 let mut w = worlds[t.steps.world.0].clone();
                 // Where the turn leaves it, with the touches it had.
                 w[t.object] = placed[g].clone();
-                let contact = t.motion.contact(robot, t.hand, &placed[g]);
+                let contact = t.stroke.contact(robot, t.hand, &placed[g]);
                 w[t.object].touch.push(contact);
                 w
             })
@@ -3969,6 +3969,15 @@ fn articulated(
         &o.plan,
     )?;
 
+    // A stop at the stroke says how far the try that got farthest went.
+    let stroked = |c: &Candidate, why: ToolPathStop| {
+        let tried = chosen[id(c)].expect("a candidate at its stroke has tried it");
+        let made = progress[tried].expect("a try that stops at its stroke says how far it got");
+        match tasks[c.task].stroke {
+            Stroke::Turn { .. } => CandidateStop::Turn { turned: made, why },
+            Stroke::Pull { .. } => CandidateStop::Pull { pulled: made, why },
+        }
+    };
     let mut outcomes = choose(
         device,
         tasks.len(),
@@ -3977,28 +3986,14 @@ fn articulated(
         |c| (placed[id(c)].clone(), tasks[c.task].grasps[c.index].cost),
         // What the hand turns or pulls stays where it is fixed.
         |_| Ok([None; 3]),
+        Some(&stroked),
     )?;
-    // Each plan's turn, timed with the hand under the tool speed all along it, which the hand
-    // holds the object through, the plans then in their order again ([`by_cost`]); and how far
-    // each stop at the turn got.
+    // Each plan's stroke, timed with the hand under the tool speed all along it, which the hand
+    // holds the object through, the plans then in their order again ([`by_cost`]).
     let mut plans: Vec<(usize, &mut TaskPlan<Obstacle>)> = vec![];
     for (t, outcome) in outcomes.iter_mut().enumerate() {
-        match outcome {
-            Ok(found) => plans.extend(found.iter_mut().map(|plan| (t, plan))),
-            Err(failure) => {
-                for (k, stop) in failure.candidates.iter_mut().enumerate() {
-                    let tried = chosen[first[t] + k];
-                    if stop.step == TaskStep::Turn {
-                        let progress = tried.and_then(|i| progress[i]);
-                        if pull {
-                            stop.step = TaskStep::Pull;
-                            stop.pulled = progress;
-                        } else {
-                            stop.turned = progress;
-                        }
-                    }
-                }
-            }
+        if let Ok(found) = outcome {
+            plans.extend(found.iter_mut().map(|plan| (t, plan)));
         }
     }
     let timed = |(t, plan): &mut (usize, &mut TaskPlan<Obstacle>)| -> Result<()> {
@@ -4030,7 +4025,7 @@ fn articulated(
 }
 
 /// A task that grips its object by any of its grasps, each keeping the robot's locked joints at
-/// values of its own, tried as [`Pick::enough`] says: a pick, a turn or a pull.
+/// values of its own, tried as [`Pick::enough`] says: a pick or an articulation.
 trait Gripping: Clone + Send + Sync {
     fn holds(&self) -> &[Hold];
     fn plans_wanted(&self) -> Option<usize>;
@@ -4061,7 +4056,7 @@ impl Gripping for Pick {
     }
 }
 
-impl Gripping for Turn {
+impl Gripping for Articulate {
     fn holds(&self) -> &[Hold] {
         &self.grasps
     }
@@ -4071,24 +4066,7 @@ impl Gripping for Turn {
     }
 
     fn by(&self, grasps: &[usize]) -> Self {
-        Turn {
-            grasps: grasps.iter().map(|&g| self.grasps[g].clone()).collect(),
-            ..self.clone()
-        }
-    }
-}
-
-impl Gripping for Pull {
-    fn holds(&self) -> &[Hold] {
-        &self.grasps
-    }
-
-    fn plans_wanted(&self) -> Option<usize> {
-        self.enough
-    }
-
-    fn by(&self, grasps: &[usize]) -> Self {
-        Pull {
+        Articulate {
             grasps: grasps.iter().map(|&g| self.grasps[g].clone()).collect(),
             ..self.clone()
         }

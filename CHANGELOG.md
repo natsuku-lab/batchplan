@@ -174,6 +174,20 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   `meeting`). Code that handles plans of several tasks takes `TaskPlan<E>`. In Python one
   `TaskPlan` class, its `effect` a `Held`, `Placed`, `Obstacle` or `Handed`; in miru `GripPlan`,
   `GripPlans` and `GripOutcome` take the effect's type.
+- **Breaking:** `turn` and `pull` are one call, `articulate`, over one problem, `Articulate`, whose
+  `stroke` is a `Stroke::Turn { screw, angle, support, stays }` or a `Stroke::Pull { direction,
+  distance }`: write `Articulate::new(start, object, grasps, Stroke::Turn { .. })` for
+  `Turn { screw, support, stays, ..Turn::new(start, object, grasps, angle) }` and
+  `Articulate::new(start, object, grasps, Stroke::Pull { direction, distance })` for `Pull::new`,
+  the other fields as they were; one call may hold both. A candidate's stop is an enum by step:
+  `CandidateStop::Start { contacts }`, `Reach(why)`, `Turn { turned, why }`, `Pull { pulled, why }`,
+  `Approach(why)`, `Depart(why)`, `Constrained` (the move in begins off the task's constraints),
+  `Transit(failure)` (a goal colliding at the transit is `PlanFailure::GoalCollides`) and `Timing`;
+  `stop.step()` for `stop.step`, `stop.contacts()` for a collision's contacts at any step, a `match`
+  for `why`, `plan`, `turned` and `pulled`. In Python `bp.articulate`, `bp.Articulate(world, start,
+  object, grasps, stroke)`, `bp.Stroke.Turn(angle, screw=None, support=(), stays=False)` and
+  `bp.Stroke.Pull(direction, distance)`, and a `CandidateStop` class per step. In miru,
+  `GripCandidate::turn` and `pull` give an `Articulate`.
 
 ### Removed
 

@@ -22,7 +22,7 @@ branches = 4427
 too_many_lines = 110
 
 # blocks nested deeper than 4 (clippy::excessive_nesting)
-excessive_nesting = 538
+excessive_nesting = 537
 
 # functions of more than 5 arguments (clippy::too_many_arguments)
 too_many_arguments = 124

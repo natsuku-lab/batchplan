@@ -7,6 +7,7 @@ whose defaults are a good start.
 """
 
 from batchplan._native import (
+    Articulate,
     AttachedObject,
     Blocking,
     Body,
@@ -83,7 +84,6 @@ from batchplan._native import (
     PlanResult,
     Pose,
     PoseTolerance,
-    Pull,
     Qualification,
     Release,
     Rest,
@@ -104,6 +104,7 @@ from batchplan._native import (
     SphereBudget,
     SphereOptions,
     StartMotion,
+    Stroke,
     Surface,
     SurfaceGraspOptions,
     TaskFailure,
@@ -118,7 +119,6 @@ from batchplan._native import (
     TorqueOptions,
     Touch,
     Trajectory,
-    Turn,
     UnsafeError,
     Weighing,
     World,
@@ -126,6 +126,7 @@ from batchplan._native import (
     Worlds,
     WriteError,
     __version__,
+    articulate,
     datagen,
     falls_into,
     follow,
@@ -142,13 +143,11 @@ from batchplan._native import (
     place,
     place_poses,
     plan,
-    pull,
     rest_failures,
     rests_on,
     sdf,
     servo,
     solve_ik,
-    turn,
 )
 from batchplan._native import (
     # Kept out of `__all__`: `from batchplan import *` would replace Python's `time` module.
@@ -156,6 +155,7 @@ from batchplan._native import (
 )
 
 __all__ = [
+    "Articulate",
     "AttachedObject",
     "Blocking",
     "Body",
@@ -232,7 +232,6 @@ __all__ = [
     "Planned",
     "Pose",
     "PoseTolerance",
-    "Pull",
     "Qualification",
     "Release",
     "Rest",
@@ -253,6 +252,7 @@ __all__ = [
     "SphereBudget",
     "SphereOptions",
     "StartMotion",
+    "Stroke",
     "Surface",
     "SurfaceGraspOptions",
     "TaskFailure",
@@ -267,7 +267,6 @@ __all__ = [
     "TorqueOptions",
     "Touch",
     "Trajectory",
-    "Turn",
     "UnsafeError",
     "Weighing",
     "World",
@@ -275,6 +274,7 @@ __all__ = [
     "Worlds",
     "WriteError",
     "__version__",
+    "articulate",
     "datagen",
     "falls_into",
     "follow",
@@ -291,11 +291,9 @@ __all__ = [
     "place",
     "place_poses",
     "plan",
-    "pull",
     "rest_failures",
     "rests_on",
     "sdf",
     "servo",
     "solve_ik",
-    "turn",
 ]

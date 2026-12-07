@@ -10,7 +10,7 @@ use std::f32::consts::FRAC_PI_2;
 
 use batchplan::live::{Follower, FollowerOptions, Keeps};
 use batchplan::{
-    Contact, Device, Error, Goal, Grip, GripperCalibration, Hand, HandGrasps, Handover, Held, Hold,
+    CandidateStop, Contact, Device, Error, Goal, Grip, GripperCalibration, Hand, HandGrasps, Handover, Held, Hold,
     IkFailure, IkProblem, Obstacle, ObstacleId, Pick, Place, PlanFailure, PlanOptions, PlanProblem,
     Pose, Release, Robot, RobotPart, Sequence, Shape, ShapeGraspOptions, TaskFailure, TaskOptions,
     TaskPlan, TaskStep, Timing, ToolPath, ToolPathOptions, ToolPathStop, Trajectory, World,
@@ -1802,8 +1802,8 @@ fn a_hand_sets_its_object_on_what_the_other_holds() {
         assert_eq!(failure.at(TaskStep::Reach), 1, "{name}: {failure}");
         assert!(
             matches!(
-                failure.candidates[0].why,
-                Some(ToolPathStop::Collision { .. })
+                failure.candidates[0],
+                CandidateStop::Reach(ToolPathStop::Collision { .. })
             ),
             "{name}: {failure}"
         );
@@ -2746,16 +2746,15 @@ fn what_rides_on_a_thing_set_down_is_set_down_with_it() {
         let failure = result[1].as_ref();
         let failure = failure.expect_err("the palm meets what rides where it stands");
         assert_eq!(failure.at(TaskStep::Depart), 1, "{name}: {failure}");
-        let against =
-            (common::collided(failure.candidates[0].why.as_ref()).iter()).any(|contact| {
-                matches!(
-                    contact,
-                    Contact::World {
-                        against: WorldPart::Rider(1),
-                        ..
-                    }
-                )
-            });
+        let against = (failure.candidates[0].contacts().iter()).any(|contact| {
+            matches!(
+                contact,
+                Contact::World {
+                    against: WorldPart::Rider(1),
+                    ..
+                }
+            )
+        });
         assert!(against, "{name}: {failure}");
     }
 }
@@ -2836,16 +2835,15 @@ fn what_rides_on_a_support_is_not_passed_through() {
         let failure = result[0].as_ref();
         let failure = failure.expect_err("the rod passes through the block");
         assert_eq!(failure.at(TaskStep::Reach), 1, "{name}: {failure}");
-        let against =
-            (common::collided(failure.candidates[0].why.as_ref()).iter()).any(|contact| {
-                matches!(
-                    contact,
-                    Contact::World {
-                        against: WorldPart::OntoRider(0),
-                        ..
-                    }
-                )
-            });
+        let against = (failure.candidates[0].contacts().iter()).any(|contact| {
+            matches!(
+                contact,
+                Contact::World {
+                    against: WorldPart::OntoRider(0),
+                    ..
+                }
+            )
+        });
         assert!(against, "{name}: {failure}");
 
         let plans = result[1].as_ref();

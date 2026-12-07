@@ -257,7 +257,7 @@ impl PlanFailure {
 
 impl PlanFailure {
     /// The failure as batchplan has it.
-    fn native(&self, py: Python<'_>) -> PyResult<batchplan::PlanFailure> {
+    pub(crate) fn native(&self, py: Python<'_>) -> PyResult<batchplan::PlanFailure> {
         Ok(match self {
             Self::StartCollides { contacts } => batchplan::PlanFailure::StartCollides {
                 contacts: Field::from_py(contacts.bind(py))?,

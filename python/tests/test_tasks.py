@@ -139,7 +139,10 @@ def test_a_task_no_grasp_gets_through_says_where_each_stopped(tasks_robot):
     assert isinstance(failure, bp.TaskFailure)
     assert failure.step == bp.TaskStep.Reach
     assert failure.at(bp.TaskStep.Reach) == len(grasps)
-    assert all(isinstance(c.why, bp.ToolPathStop.Unreachable) for c in failure.candidates)
+    assert all(
+        isinstance(c, bp.CandidateStop.Reach) and isinstance(c.why, bp.ToolPathStop.Unreachable)
+        for c in failure.candidates
+    )
     assert all(c.step == bp.TaskStep.Reach for c in failure.candidates)
     assert "reach" in str(failure).lower(), str(failure)
 
@@ -232,10 +235,10 @@ def test_grasps_into_the_table_name_what_they_collide_with(tasks_robot):
     task = bp.Pick(0, tasks_robot.default_q, BOX, box_grasps(tasks_robot))
     failure = bp.pick(device, worlds, [task])[0]
     assert isinstance(failure, bp.TaskFailure)
-    colliding = [c.why for c in failure.candidates if isinstance(c.why, bp.ToolPathStop.Collision)]
+    colliding = [c.contacts for c in failure.candidates if c.contacts]
     assert colliding, failure.candidates
     things = (bp.WorldPart.Obstacle(TABLE), bp.WorldPart.Obstacle(BOX))
-    assert all(why.contacts[0].against in things for why in colliding)
+    assert all(contacts[0].against in things for contacts in colliding)
 
 
 def test_a_transit_that_breaks_its_constraints_stops_there(tasks_robot):
@@ -257,7 +260,8 @@ def test_a_transit_that_breaks_its_constraints_stops_there(tasks_robot):
     assert isinstance(failure, bp.TaskFailure)
     assert failure.step == bp.TaskStep.Transit, failure
     assert isinstance(failure.candidates, tuple)
-    assert bp.TaskStep.Transit in {c.step for c in failure.candidates}, failure.candidates
+    constrained = [c for c in failure.candidates if isinstance(c, bp.CandidateStop.Constrained)]
+    assert constrained and constrained[0].step == bp.TaskStep.Transit, failure.candidates
 
 
 def test_a_handover_is_bound_with_its_defaults(tasks_robot):
@@ -397,10 +401,13 @@ def test_a_knob_is_turned_in_place_and_a_screw_carries_a_pose(tasks_robot):
     at = knob.pose.mul_pose(grasp)
     for device in devices(tasks_robot):
         worlds = device.upload([bp.World([table, knob])])
-        task = bp.Turn(0, tasks_robot.default_q, 1, [grasp], math.pi / 2, support=[TABLE])
-        assert task.screw is None and task.approach == pytest.approx(0.1)
-        assert task.support == (TABLE,) and not task.stays
-        outcome = bp.turn(device, worlds, [task])[0]
+        turn = bp.Stroke.Turn(math.pi / 2, support=[TABLE])
+        task = bp.Articulate(0, tasks_robot.default_q, 1, [grasp], turn)
+        assert turn.screw is None and task.approach == pytest.approx(0.1)
+        match task.stroke:
+            case bp.Stroke.Turn(support=support, stays=stays):
+                assert tuple(support) == (TABLE,) and not stays
+        outcome = bp.articulate(device, worlds, [task])[0]
         assert isinstance(outcome, tuple) and outcome, f"{outcome} on {device}"
         plan = outcome[0]
         assert [m.duration for m in plan.motions] == [
@@ -423,14 +430,18 @@ def test_a_knob_is_turned_in_place_and_a_screw_carries_a_pose(tasks_robot):
             (0.008, 0.008, half[2]),
         )
         blocked = device.upload([bp.World([table, knob, post])])
-        failure = bp.turn(device, blocked, [task])[0]
+        failure = bp.articulate(device, blocked, [task])[0]
         assert isinstance(failure, bp.TaskFailure)
         assert failure.step == bp.TaskStep.Turn and failure.at(bp.TaskStep.Turn) == 1
-        stop = failure.candidates[0]
-        assert isinstance(stop.why, bp.ToolPathStop.Collision)
-        assert 0.1 < stop.turned < math.pi / 4, stop.turned
+        match failure.candidates[0]:
+            case bp.CandidateStop.Turn(turned=turned, why=bp.ToolPathStop.Collision()) as stop:
+                assert 0.1 < turned < math.pi / 4, turned
+                assert stop.step == bp.TaskStep.Turn and stop.contacts, stop
+                assert str(stop).startswith("at the turn: collides"), str(stop)
+            case stop:
+                raise AssertionError(f"the post stops the turn: {stop!r}")
         with pytest.raises(bp.InputError, match="other than 0"):
-            bp.turn(device, worlds, [task.replace(angle=0.0)])
+            bp.articulate(device, worlds, [task.replace(stroke=bp.Stroke.Turn(0.0))])
     # A screw's waypoints along its helix, up to the pose carried all the way.
     screw = bp.Screw((0.5, 0.0, 0.2), (0.0, 0.0, 1.0), pitch=0.001)
     frame = bp.Pose((0.6, 0.0, 0.2))
@@ -446,10 +457,11 @@ def test_a_knob_is_turned_in_place_and_a_screw_carries_a_pose(tasks_robot):
 def test_a_drawer_is_drawn_along_the_signed_world_direction(tasks_robot):
     handle = bp.Obstacle.cuboid((0.50, 0.05, 0.015), (0.045, 0.0125, 0.015))
     grasp = bp.Pose((0.0, 0.0, 0.005), (0.0, 1.0, 0.0, 0.0))
-    task = bp.Pull(0, tasks_robot.default_q, 1, [grasp], (1.0, 0.0, 0.0), -0.08, enough=1)
+    draw = bp.Stroke.Pull((1.0, 0.0, 0.0), -0.08)
+    task = bp.Articulate(0, tasks_robot.default_q, 1, [grasp], draw, enough=1)
     device = bp.Device.cpu(tasks_robot)
     worlds = device.upload([bp.World([scene()[TABLE], handle])])
-    result = bp.pull(device, worlds, [task])
+    result = bp.articulate(device, worlds, [task])
     plan = result[0][0]
     assert len(plan.motions) == 4 and plan.effect.pose == handle.pose, "the handle where it stood"
     np.testing.assert_allclose(
@@ -458,12 +470,12 @@ def test_a_drawer_is_drawn_along_the_signed_world_direction(tasks_robot):
     assert bp.TaskStep.Reach < bp.TaskStep.Pull < bp.TaskStep.Approach
     steps = ["Start", "Reach", "Turn", "Pull", "Approach", "Depart", "Transit"]
     assert [int(getattr(bp.TaskStep, s)) for s in steps] == list(range(7)), "Rust's numbers"
-    for changes, message in [
-        ({"distance": 0.0}, "distance"),
-        ({"direction": (0, 2, 0)}, "direction"),
+    for stroke, message in [
+        (bp.Stroke.Pull((1.0, 0.0, 0.0), 0.0), "distance"),
+        (bp.Stroke.Pull((0, 2, 0), -0.08), "direction"),
     ]:
         with pytest.raises(bp.InputError, match=message):
-            bp.pull(device, worlds, [task.replace(**changes)])
+            bp.articulate(device, worlds, [task.replace(stroke=stroke)])
 
 
 def test_split_pick_lets_the_held_object_touch_its_support_in_the_departure_world():

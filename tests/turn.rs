@@ -1,18 +1,18 @@
-//! Turning a thing about a line in one call (`turn`): a knob in place, a lever about its hinge, a
-//! cap along its thread; a turn the configuration nearest the start cannot make is made by
-//! another; one that meets an obstacle says how far it got; a batch gives each task what it gives
-//! alone.
+//! Moving a thing on a joint in one call (`articulate`): a knob turned in place, a lever about its
+//! hinge, a cap along its thread, a drawer drawn; a turn the configuration nearest the start
+//! cannot make is made by another; one that meets an obstacle says how far it got; a batch gives
+//! each task what it gives alone, turns and pulls together.
 
 #[path = "../examples/common/mod.rs"]
 mod common;
 
-use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_3, PI, TAU};
+use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_3, FRAC_PI_6, PI, TAU};
 
 use batchplan::rng::Rng;
 use batchplan::{
-    Contact, Device, Hand, Held, IkProblem, Obstacle, ObstacleId, Pose, Robot, RobotPart, Screw,
-    SdfGrid, TaskFailure, TaskOptions, TaskPlan, TaskStep, ToolPath, ToolPathOptions, ToolPathStop,
-    Touch, Trajectory, Turn, World, WorldId, WorldPart,
+    Articulate, CandidateStop, Contact, Device, Hand, Held, IkProblem, Obstacle, ObstacleId, Pose,
+    Robot, RobotPart, Screw, SdfGrid, Stroke, TaskFailure, TaskOptions, TaskPlan, TaskStep,
+    ToolPath, ToolPathOptions, ToolPathStop, Touch, Trajectory, World, WorldId, WorldPart,
 };
 use glam::{Mat3, Quat, Vec2, Vec3};
 
@@ -43,22 +43,31 @@ fn from_above(closing: f32) -> Pose {
     grasp(-Vec3::Z, Vec3::Y * closing, BAR, 0.01, Vec3::ZERO)
 }
 
-/// Hand 0 turns the knob, which stands on the table, by any of `grasps`, `angle` in place.
-fn on_table(robot: &Robot, grasps: Vec<Pose>, angle: f32) -> Turn {
-    Turn {
-        support: vec![TABLE],
-        ..Turn::new(robot.default_q(), KNOB, grasps, angle)
+/// A turn by `angle` about `screw`, the object touching `support` as it turns, or staying where it
+/// is.
+fn turning(screw: Option<Screw>, angle: f32, support: Vec<ObstacleId>, stays: bool) -> Stroke {
+    Stroke::Turn {
+        screw,
+        angle,
+        support,
+        stays,
     }
+}
+
+/// Hand 0 turns the knob, which stands on the table, by any of `grasps`, `angle` in place.
+fn on_table(robot: &Robot, grasps: Vec<Pose>, angle: f32) -> Articulate {
+    let turn = turning(None, angle, vec![TABLE], /* stays */ false);
+    Articulate::new(robot.default_q(), KNOB, grasps, turn)
 }
 
 fn turn_in(
     device: &Device,
     world: World,
-    task: Turn,
+    task: Articulate,
     o: &TaskOptions,
 ) -> Result<Vec<TaskPlan<Obstacle>>, TaskFailure> {
     let worlds = device.upload(&[world]).unwrap();
-    batchplan::turn(device, &worlds, &[task], o)
+    batchplan::articulate(device, &worlds, &[task], o)
         .unwrap()
         .remove(0)
 }
@@ -201,11 +210,8 @@ fn a_lever_turned_about_its_hinge_follows_the_arc() {
         let at = arm.pose.mul_pose(grasps[0]);
         let radius = (at.position - hinge).truncate().length();
         assert!((radius - 0.1).abs() < 1e-6, "{radius}");
-        let task = Turn {
-            screw: Some(screw),
-            support: vec![ObstacleId(1)],
-            ..Turn::new(robot.default_q(), ObstacleId(2), grasps, FRAC_PI_3)
-        };
+        let lever = turning(Some(screw), FRAC_PI_3, vec![ObstacleId(1)], false);
+        let task = Articulate::new(robot.default_q(), ObstacleId(2), grasps, lever);
         let plans = turn_in(&device, world.clone(), task, &o).unwrap();
         let turn = check_joined(&robot, &plans[0], at, &name);
         let poses = hand_poses(&robot, &turn);
@@ -269,11 +275,8 @@ fn a_cap_with_a_pitch_rises_as_it_turns() {
     let grasps: Vec<Pose> = turns.collect();
     for device in common::devices(&robot) {
         let name = device.name();
-        let task = Turn {
-            screw: Some(screw),
-            support: vec![ObstacleId(1)],
-            ..Turn::new(robot.default_q(), ObstacleId(2), grasps.clone(), PI)
-        };
+        let unscrew = turning(Some(screw), PI, vec![ObstacleId(1)], false);
+        let task = Articulate::new(robot.default_q(), ObstacleId(2), grasps.clone(), unscrew);
         let plans = turn_in(&device, world.clone(), task, &o).unwrap();
         let at = cap.pose.mul_pose(grasps[plans[0].candidate]);
         let turn = check_joined(&robot, &plans[0], at, &name);
@@ -465,13 +468,15 @@ fn a_turn_into_an_obstacle_stops_at_the_turn_and_says_how_far_it_got() {
         assert_eq!(failure.step(), TaskStep::Turn, "{name}: {failure}");
         assert_eq!(failure.at(TaskStep::Turn), 2, "{name}: {failure}");
         for stop in &failure.candidates {
-            assert_eq!(stop.step, TaskStep::Turn, "{name}");
-            assert!(
-                matches!(stop.why, Some(ToolPathStop::Collision { .. })),
-                "{name}"
-            );
+            let CandidateStop::Turn {
+                turned,
+                why: why @ ToolPathStop::Collision { .. },
+            } = stop
+            else {
+                panic!("{name}: {stop:?}");
+            };
             // It got some of the way, short of the post's side, which is a little under halfway.
-            let turned = stop.turned.expect("a stop at the turn says how far it got");
+            let turned = *turned;
             assert!(
                 turned > 0.1 && turned < FRAC_PI_2 / 2.0,
                 "{name}: {turned} rad"
@@ -479,10 +484,10 @@ fn a_turn_into_an_obstacle_stops_at_the_turn_and_says_how_far_it_got() {
             let mut fingers: Vec<RobotPart> =
                 (robot.finger_links(Hand(0)).into_iter().map(RobotPart::from)).collect();
             fingers.push(RobotPart::Held(Hand(0)));
-            let post_hit = common::collided(stop.why.as_ref()).iter().any(|c| {
+            let post_hit = stop.contacts().iter().any(|c| {
                 matches!(c, Contact::World { against: WorldPart::Obstacle(ObstacleId(2)), part, .. } if fingers.contains(part))
             });
-            assert!(post_hit, "{name}: {:?}", stop.why);
+            assert!(post_hit, "{name}: {why:?}");
         }
     }
 }
@@ -508,13 +513,13 @@ fn a_batch_of_worlds_gives_each_the_result_it_gives_alone() {
         } else {
             -FRAC_PI_2
         };
-        tasks.push(Turn {
+        tasks.push(Articulate {
             world: WorldId(w),
             ..on_table(&robot, grasps, angle)
         });
     }
     let uploaded = device.upload(&worlds).unwrap();
-    let all = batchplan::turn(&device, &uploaded, &tasks, &o).unwrap();
+    let all = batchplan::articulate(&device, &uploaded, &tasks, &o).unwrap();
     let through = all.iter().filter(|o| o.is_ok()).count();
     let turning = |f: &TaskFailure| f.at(TaskStep::Turn) > 0;
     let stopped = all.iter().filter(|o| o.as_ref().is_err_and(turning));
@@ -526,7 +531,7 @@ fn a_batch_of_worlds_gives_each_the_result_it_gives_alone() {
         "{through} through, {stopped} stopped turning"
     );
     for (w, outcome) in all.iter().enumerate() {
-        let task = Turn {
+        let task = Articulate {
             world: WorldId(0),
             ..tasks[w].clone()
         };
@@ -560,27 +565,25 @@ fn what_a_turned_lever_sweeps_is_checked_against_all_but_its_support() {
     let at = Vec3::new(hinge.x + out.x, hinge.y + out.y, 0.08);
     let post = Obstacle::cuboid(at, Vec3::new(0.004, 0.004, 0.08));
     let world = World::new(vec![table(), mount, arm, post]);
-    let task = Turn {
-        screw: Some(screw),
-        support: vec![ObstacleId(1)],
-        ..Turn::new(
-            robot.default_q(),
-            ObstacleId(2),
-            vec![lever_grasp()],
-            FRAC_PI_3,
-        )
+    let swung = |support| turning(Some(screw), FRAC_PI_3, support, false);
+    let lever = |support| {
+        let grasps = vec![lever_grasp()];
+        Articulate::new(robot.default_q(), ObstacleId(2), grasps, swung(support))
     };
+    let task = lever(vec![ObstacleId(1)]);
     for device in common::devices(&robot) {
         let name = device.name();
         let failure = turn_in(&device, world.clone(), task.clone(), &o).unwrap_err();
         assert_eq!(failure.step(), TaskStep::Turn, "{name}: {failure}");
         let stop = &failure.candidates[0];
-        let turned = stop.turned.expect("a stop at the turn says how far it got");
+        let CandidateStop::Turn { turned, .. } = *stop else {
+            panic!("{name}: {stop:?}");
+        };
         assert!(
             turned > 0.1 && turned < FRAC_PI_3 / 2.0,
             "{name}: {turned} rad"
         );
-        let met = common::collided(stop.why.as_ref()).iter().any(|c| {
+        let met = stop.contacts().iter().any(|c| {
             matches!(
                 c,
                 Contact::World {
@@ -590,12 +593,9 @@ fn what_a_turned_lever_sweeps_is_checked_against_all_but_its_support() {
                 }
             )
         });
-        assert!(met, "{name}: {:?}", stop.why);
+        assert!(met, "{name}: {stop:?}");
         // Named as what the lever may touch, the post lets it by.
-        let past = Turn {
-            support: vec![ObstacleId(1), ObstacleId(3)],
-            ..task.clone()
-        };
+        let past = lever(vec![ObstacleId(1), ObstacleId(3)]);
         assert!(turn_in(&device, world.clone(), past, &o).is_ok(), "{name}");
     }
     // The cap sits on the bottle all the way round as it turns: what it turns on must be named.
@@ -607,10 +607,13 @@ fn what_a_turned_lever_sweeps_is_checked_against_all_but_its_support() {
         let turn = Quat::from_rotation_z(k as f32 * TAU / 8.0);
         Pose::new(across.position, turn * across.rotation)
     });
-    let task = Turn {
-        screw: Some(Screw::about(Vec3::new(0.45, 0.2, 0.15), Vec3::Z)),
-        ..Turn::new(robot.default_q(), ObstacleId(2), turns, FRAC_PI_2)
+    let screw = Screw::about(Vec3::new(0.45, 0.2, 0.15), Vec3::Z);
+    let turns: Vec<Pose> = turns.collect();
+    let cap = |support| {
+        let unscrew = turning(Some(screw), FRAC_PI_2, support, false);
+        Articulate::new(robot.default_q(), ObstacleId(2), turns.clone(), unscrew)
     };
+    let task = cap(vec![]);
     for device in common::devices(&robot) {
         let name = device.name();
         let failure = turn_in(&device, world.clone(), task.clone(), &o).unwrap_err();
@@ -618,9 +621,9 @@ fn what_a_turned_lever_sweeps_is_checked_against_all_but_its_support() {
         for stop in failure
             .candidates
             .iter()
-            .filter(|c| c.step == TaskStep::Turn)
+            .filter(|c| c.step() == TaskStep::Turn)
         {
-            let on_bottle = common::collided(stop.why.as_ref()).iter().any(|c| {
+            let on_bottle = stop.contacts().iter().any(|c| {
                 matches!(
                     c,
                     Contact::World {
@@ -630,12 +633,9 @@ fn what_a_turned_lever_sweeps_is_checked_against_all_but_its_support() {
                     }
                 )
             });
-            assert!(on_bottle, "{name}: {:?}", stop.why);
+            assert!(on_bottle, "{name}: {stop:?}");
         }
-        let on = Turn {
-            support: vec![ObstacleId(1)],
-            ..task.clone()
-        };
+        let on = cap(vec![ObstacleId(1)]);
         assert!(turn_in(&device, world.clone(), on, &o).is_ok(), "{name}");
     }
 }
@@ -660,36 +660,28 @@ fn an_obstacle_that_stays_is_turned_in_by_the_fingers_and_its_sweep_is_not_check
         Vec3::new(0.005, 0.005, 0.025),
     );
     let world = World::new(vec![table(), tall.clone(), post]);
-    let task = Turn {
-        support: vec![TABLE],
-        ..Turn::new(
-            robot.default_q(),
-            ObstacleId(1),
-            vec![grasp(-Vec3::Z, Vec3::Y, half, 0.01, Vec3::ZERO)],
-            FRAC_PI_2,
-        )
+    let top = vec![grasp(-Vec3::Z, Vec3::Y, half, 0.01, Vec3::ZERO)];
+    let bar = |stays| {
+        let turn = turning(None, FRAC_PI_2, vec![TABLE], stays);
+        Articulate::new(robot.default_q(), ObstacleId(1), top.clone(), turn)
     };
+    let task = bar(false);
     for device in common::devices(&robot) {
         let name = device.name();
         let failure = turn_in(&device, world.clone(), task.clone(), &o).unwrap_err();
         assert_eq!(failure.step(), TaskStep::Turn, "{name}: {failure}");
-        let met = common::collided(failure.candidates[0].why.as_ref())
-            .iter()
-            .any(|c| {
-                matches!(
-                    c,
-                    Contact::World {
-                        part: RobotPart::Held(Hand(0)),
-                        against: WorldPart::Obstacle(ObstacleId(2)),
-                        ..
-                    }
-                )
-            });
-        assert!(met, "{name}: {:?}", failure.candidates[0].why);
-        let staying = Turn {
-            stays: true,
-            ..task.clone()
-        };
+        let met = failure.candidates[0].contacts().iter().any(|c| {
+            matches!(
+                c,
+                Contact::World {
+                    part: RobotPart::Held(Hand(0)),
+                    against: WorldPart::Obstacle(ObstacleId(2)),
+                    ..
+                }
+            )
+        });
+        assert!(met, "{name}: {:?}", failure.candidates[0]);
+        let staying = bar(true);
         let plans = turn_in(&device, world.clone(), staying, &o).unwrap();
         assert_eq!(
             plans[0].effect,
@@ -717,11 +709,13 @@ fn the_move_away_leaves_the_object_where_the_turn_left_it() {
         Vec3::new(-0.105, 0.0, 0.0),
         Quat::from_xyzw(0.0, FRAC_1_SQRT_2, 0.0, FRAC_1_SQRT_2),
     );
-    let task = Turn {
-        screw: Some(Screw::about(hinge, Vec3::Z)),
-        support: vec![TABLE],
-        ..Turn::new(robot.default_q(), ObstacleId(1), vec![edge], -FRAC_PI_3)
-    };
+    let swing = turning(
+        Some(Screw::about(hinge, Vec3::Z)),
+        -FRAC_PI_3,
+        vec![TABLE],
+        false,
+    );
+    let task = Articulate::new(robot.default_q(), ObstacleId(1), vec![edge], swing);
     let mut stood = world.clone();
     stood[ObstacleId(1)]
         .touch
@@ -760,17 +754,24 @@ fn drawer_draws_are_signed_world_translations_and_stops_report_meters() {
     let mut blocked = clear.clone();
     let wall = Obstacle::cuboid(Vec3::new(0.62, 0.05, 0.08), Vec3::new(0.008, 0.10, 0.08));
     blocked.add(wall);
-    let tasks = [0.08, -0.08, -0.18].map(|distance| batchplan::Pull {
-        world: WorldId(usize::from(distance < -0.1)),
-        ..batchplan::Pull::new(robot.default_q(), KNOB, vec![grasp], direction, distance)
+    let distances = [0.08, -0.08, -0.18];
+    let tasks = distances.map(|distance| {
+        let draw = Stroke::Pull {
+            direction,
+            distance,
+        };
+        Articulate {
+            world: WorldId(usize::from(distance < -0.1)),
+            ..Articulate::new(robot.default_q(), KNOB, vec![grasp], draw)
+        }
     });
     let o = TaskOptions::default();
     for device in common::devices(&robot) {
         let name = device.name();
         let worlds = device.upload(&[clear.clone(), blocked.clone()]).unwrap();
-        let result = batchplan::pull(&device, &worlds, &tasks, &o).unwrap();
-        let unblocked = tasks.iter().zip(result.iter()).take(2);
-        for (t, outcome) in unblocked {
+        let result = batchplan::articulate(&device, &worlds, &tasks, &o).unwrap();
+        let unblocked = (tasks.iter().zip(distances)).zip(result.iter()).take(2);
+        for ((t, distance), outcome) in unblocked {
             let plans = outcome
                 .as_ref()
                 .unwrap_or_else(|why| panic!("{name}: {why}"));
@@ -787,7 +788,7 @@ fn drawer_draws_are_signed_world_translations_and_stops_report_meters() {
                 motion.check(&robot, None).unwrap();
             }
             let poses = hand_poses(&robot, draw);
-            let end = at.position + direction * t.distance;
+            let end = at.position + direction * distance;
             assert!(
                 poses.last().unwrap().position.distance(end) < ToolPathOptions::default().precision,
                 "{name}"
@@ -815,22 +816,58 @@ fn drawer_draws_are_signed_world_translations_and_stops_report_meters() {
         let failure = result[2].as_ref().expect_err("the wall stops the hand");
         assert_eq!(failure.step(), TaskStep::Pull, "{name}: {failure}");
         let stop = &failure.candidates[0];
-        let drawn = stop.pulled.expect("a stopped draw reports a distance");
+        let CandidateStop::Pull { pulled: drawn, .. } = *stop else {
+            panic!("{name}: a stopped draw reports a distance, {stop:?}");
+        };
         assert!((-0.18..-0.01).contains(&drawn), "{name}: {drawn}");
-        assert!(stop.turned.is_none(), "{name}: metres belong to a pull");
         assert!(
-            common::collided(stop.why.as_ref()).iter().any(|c| matches!(
+            stop.contacts().iter().any(|c| matches!(
                 c,
                 Contact::World {
                     against: WorldPart::Obstacle(ObstacleId(2)),
                     ..
                 }
             )),
-            "{name}: {:?}",
-            stop.why
+            "{name}: {stop:?}"
         );
-        let alone = batchplan::pull(&device, &worlds, &tasks[2..], &o).unwrap();
+        let alone = batchplan::articulate(&device, &worlds, &tasks[2..], &o).unwrap();
         assert_eq!(alone[0].as_ref().unwrap_err(), failure, "{name}");
+    }
+}
+
+/// Turns and pulls share a call, each followed at its own precision (a turn at half the tool
+/// path's) and each planned as it is alone, whichever comes first: a bar on the table swung 30
+/// degrees about a hinge 10 cm off, where it stays, as a door's handle, and drawn 5 cm. On the
+/// CPU, whose IK does not round by its batch.
+#[test]
+fn turns_and_pulls_in_one_call_plan_as_each_does_alone() {
+    let robot = common::panda().unwrap();
+    let o = TaskOptions::default();
+    let bar = knob(Vec2::new(0.5, 0.05), 0.0);
+    let hinge = bar.pose.position + Vec3::new(0.0, -0.1, 0.0);
+    let world = World::new(vec![table(), bar]);
+    let swing = turning(Some(Screw::about(hinge, Vec3::Z)), FRAC_PI_6, vec![], true);
+    let draw = Stroke::Pull {
+        direction: Vec3::X,
+        distance: 0.05,
+    };
+    let tasks = [swing, draw]
+        .map(|stroke| Articulate::new(robot.default_q(), KNOB, vec![from_above(1.0)], stroke));
+    let motions = |outcome: &Result<Vec<TaskPlan<Obstacle>>, TaskFailure>| -> Vec<Trajectory> {
+        let plans = outcome.as_ref().expect("the bar turns and draws");
+        plans.iter().flat_map(|p| p.motions().cloned()).collect()
+    };
+    let device = Device::cpu(&robot).unwrap();
+    let worlds = device.upload(std::slice::from_ref(&world)).unwrap();
+    let call = |tasks: &[Articulate]| batchplan::articulate(&device, &worlds, tasks, &o);
+    let alone: Vec<Vec<Trajectory>> = (tasks.iter())
+        .map(|t| motions(&call(std::slice::from_ref(t)).unwrap()[0]))
+        .collect();
+    for order in [[0, 1], [1, 0]] {
+        let together = call(&order.map(|k| tasks[k].clone())).unwrap();
+        for (k, outcome) in order.into_iter().zip(&together) {
+            assert_eq!(motions(outcome), alone[k], "task {k} of {order:?}");
+        }
     }
 }
 
@@ -849,28 +886,25 @@ fn a_placed_grid_is_a_contact_target_for_a_fixed_fixture() {
     let world = World::new(vec![table(), grid]);
     let axis = Vec3::NEG_Y;
     let o = TaskOptions::default();
-    let pull = batchplan::Pull::new(
-        robot.default_q(),
-        ObstacleId(1),
-        vec![supplied_grasp],
-        axis,
-        0.05,
-    );
-    let turn = Turn {
-        stays: true,
-        ..Turn::new(robot.default_q(), ObstacleId(1), vec![supplied_grasp], 0.3)
+    let draw = Stroke::Pull {
+        direction: axis,
+        distance: 0.05,
     };
+    let pull = Articulate::new(robot.default_q(), ObstacleId(1), vec![supplied_grasp], draw);
+    let turn = turning(None, 0.3, vec![], /* stays */ true);
+    let turn = Articulate::new(robot.default_q(), ObstacleId(1), vec![supplied_grasp], turn);
     let at = pose.mul_pose(grasp);
     let device = Device::cpu(&robot).unwrap();
     let worlds = device.upload(&[world]).unwrap();
-    let pulled = batchplan::pull(&device, &worlds, &[pull], &o).unwrap();
-    let drawn = pulled[0].as_ref().unwrap()[0].stroke.as_ref().unwrap();
-    let end = robot.ee_pose(&last(drawn), Hand(0));
-    assert!(
-        end.position.distance(at.position + axis * 0.05) < ToolPathOptions::default().precision
-    );
-    let turned = batchplan::turn(&device, &worlds, &[turn], &o).unwrap();
-    let plan = &turned[0].as_ref().unwrap()[0];
+    let alone = |task: &Articulate| {
+        let plans = batchplan::articulate(&device, &worlds, std::slice::from_ref(task), &o);
+        plans.unwrap().remove(0).unwrap()
+    };
+    let pulled = alone(&pull);
+    let end = robot.ee_pose(&last(pulled[0].stroke.as_ref().unwrap()), Hand(0));
+    assert!(end.position.distance(at.position + axis * 0.05) < ToolPathOptions::default().precision);
+    let turned = alone(&turn);
+    let plan = &turned[0];
     assert_eq!(plan.effect.pose, supplied);
     let end = robot.ee_pose(&last(plan.stroke.as_ref().unwrap()), Hand(0));
     assert!(end.position.distance(at.position) < ToolPathOptions::default().precision);
@@ -906,30 +940,26 @@ fn a_hand_without_finger_links_cannot_touch_the_contact_grid() {
     let device = Device::cpu(&robot).unwrap();
     let worlds = device.upload(&[World::new(vec![target])]).unwrap();
     let o = TaskOptions::default();
-    let pull = batchplan::Pull {
-        transit: false,
-        ..batchplan::Pull::new(robot.default_q(), ObstacleId(0), vec![grasp], Vec3::X, 0.03)
+    let draw = Stroke::Pull {
+        direction: Vec3::X,
+        distance: 0.03,
     };
-    let turn = Turn {
+    let tasks = [draw, turning(None, 0.2, vec![], /* stays */ true)].map(|stroke| Articulate {
         transit: false,
-        stays: true,
-        ..Turn::new(robot.default_q(), ObstacleId(0), vec![grasp], 0.2)
-    };
-    let pulls = batchplan::pull(&device, &worlds, &[pull], &o).unwrap();
-    let turns = batchplan::turn(&device, &worlds, &[turn], &o).unwrap();
-    for outcome in [pulls[0].as_ref(), turns[0].as_ref()] {
-        let failure = outcome.expect_err("no finger has permission to touch the target");
+        ..Articulate::new(robot.default_q(), ObstacleId(0), vec![grasp], stroke)
+    });
+    let outcomes = batchplan::articulate(&device, &worlds, &tasks, &o).unwrap();
+    for outcome in &outcomes {
+        let failure = outcome
+            .as_ref()
+            .expect_err("no finger has permission to touch the target");
         assert_eq!(failure.step(), TaskStep::Reach);
-        assert!(
-            common::collided(failure.candidates[0].why.as_ref())
-                .iter()
-                .any(|c| matches!(
-                    c,
-                    Contact::World {
-                        against: WorldPart::Obstacle(ObstacleId(0)),
-                        ..
-                    }
-                ))
-        );
+        assert!(failure.candidates[0].contacts().iter().any(|c| matches!(
+            c,
+            Contact::World {
+                against: WorldPart::Obstacle(ObstacleId(0)),
+                ..
+            }
+        )));
     }
 }

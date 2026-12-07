@@ -2,8 +2,8 @@
 use std::collections::HashMap;
 
 use batchplan::{
-    CandidateStop, Device, Grasp, Gripper, Held, Hold, Obstacle, ObstacleId, Pick, Pose, Pull,
-    Screw, TaskFailure, TaskOptions, TaskPlan, TaskStep, Touch, Turn, WorldId, Worlds,
+    Articulate, CandidateStop, Device, Grasp, Gripper, Held, Hold, Obstacle, ObstacleId, Pick,
+    Pose, Screw, Stroke, TaskFailure, TaskOptions, TaskPlan, TaskStep, Touch, WorldId, Worlds,
 };
 use glam::Vec3;
 
@@ -100,23 +100,32 @@ impl GripCandidate<'_> {
     /// A turn about the supplied screw with the measured part fixed in the world. Choose
     /// `None` explicitly for rotation about the hand's z axis through the grasp.
     #[must_use]
-    pub fn turn(&self, start: &[f32], screw: Option<Screw>, angle: f32) -> Turn {
-        Turn {
-            hand: self.gripper.hand(),
-            stays: true,
+    pub fn turn(&self, start: &[f32], screw: Option<Screw>, angle: f32) -> Articulate {
+        let turn = Stroke::Turn {
             screw,
-            world: self.world,
-            ..Turn::new(start, self.split.part, [self.hold()], angle)
-        }
+            angle,
+            support: vec![],
+            stays: true,
+        };
+        self.articulate(start, turn)
     }
 
     /// A straight draw with the measured part fixed in the world.
     #[must_use]
-    pub fn pull(&self, start: &[f32], direction: Vec3, distance: f32) -> Pull {
-        Pull {
+    pub fn pull(&self, start: &[f32], direction: Vec3, distance: f32) -> Articulate {
+        let draw = Stroke::Pull {
+            direction,
+            distance,
+        };
+        self.articulate(start, draw)
+    }
+
+    /// The part moved by `stroke` by this candidate's hand, grasp and world.
+    fn articulate(&self, start: &[f32], stroke: Stroke) -> Articulate {
+        Articulate {
             hand: self.gripper.hand(),
             world: self.world,
-            ..Pull::new(start, self.split.part, [self.hold()], direction, distance)
+            ..Articulate::new(start, self.split.part, [self.hold()], stroke)
         }
     }
 }
@@ -234,17 +243,16 @@ pub enum GripOutcome<E> {
     Interrupted(GripPlans<E>),
 }
 
-/// An ordinary [`Pick`], [`Turn`] or [`Pull`] for a measured grasp. Its plans' effect
-/// ([`TaskPlan::effect`]) is a pick's [`Held`], a turn's or a pull's [`Obstacle`].
+/// An ordinary [`Pick`] or [`Articulate`] for a measured grasp. Its plans' effect
+/// ([`TaskPlan::effect`]) is a pick's [`Held`], an articulation's [`Obstacle`].
 pub trait GripTask: sealed::Task {}
 impl GripTask for Pick {}
-impl GripTask for Turn {}
-impl GripTask for Pull {}
+impl GripTask for Articulate {}
 
 mod sealed {
     use super::{
-        Device, GripCandidate, Gripped, Held, Hold, Obstacle, Pick, Planned, Pull, Result,
-        TaskFailure, TaskOptions, TaskPlan, Turn, Worlds,
+        Articulate, Device, GripCandidate, Gripped, Held, Hold, Obstacle, Pick, Planned, Result,
+        Stroke, TaskFailure, TaskOptions, TaskPlan, Worlds,
     };
 
     /// Each task's answer, in order, as `batchplan::pick` gives them.
@@ -294,39 +302,26 @@ mod sealed {
             }))
         }
     }
-    impl Task for Pull {
+    impl Task for Articulate {
         type Effect = Obstacle;
         fn run(d: &Device, w: &Worlds, t: &[Self], o: &TaskOptions) -> Result<Outcomes<Obstacle>> {
-            batchplan::pull(d, w, t, o)
+            batchplan::articulate(d, w, t, o)
         }
         fn holds(&self) -> &[Hold] {
             &self.grasps
         }
         fn matches(&self, c: &GripCandidate<'_>) -> bool {
+            let fixed = match self.stroke {
+                Stroke::Turn { stays, .. } => stays,
+                Stroke::Pull { .. } => true,
+            };
             self.world == c.world
                 && self.hand == c.gripper.hand()
                 && self.object == c.split.part
                 && self.grasps.len() == 1
                 && self.grasps[0].pose == c.split.grasp
                 && self.transit_world.is_none()
-        }
-    }
-    impl Task for Turn {
-        type Effect = Obstacle;
-        fn run(d: &Device, w: &Worlds, t: &[Self], o: &TaskOptions) -> Result<Outcomes<Obstacle>> {
-            batchplan::turn(d, w, t, o)
-        }
-        fn holds(&self) -> &[Hold] {
-            &self.grasps
-        }
-        fn matches(&self, c: &GripCandidate<'_>) -> bool {
-            self.world == c.world
-                && self.hand == c.gripper.hand()
-                && self.object == c.split.part
-                && self.grasps.len() == 1
-                && self.grasps[0].pose == c.split.grasp
-                && self.transit_world.is_none()
-                && self.stays
+                && fixed
         }
     }
 }

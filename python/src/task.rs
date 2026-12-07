@@ -60,7 +60,7 @@ value_class! {
 }
 
 value_class! {
-    /// How `pick`, `place`, `handover` and `turn` solve, follow, plan and time their steps.
+    /// How `pick`, `place`, `handover` and `articulate` solve, follow, plan and time their steps.
     TaskOptions(batchplan::TaskOptions) {
         /// IK at each grasp or release.
         ik: batchplan::IkOptions,
@@ -462,11 +462,12 @@ value_class! {
 }
 
 value_class! {
-    /// A hand turning one obstacle of its world about a line, as a knob, a cap, a lever or a
-    /// valve's wheel turns.
-    Turn(batchplan::Turn) {
-        /// The world's index in the batch: the one the hand grips, turns and lets go in, and the
-        /// transit's unless `transit_world` names another.
+    /// A hand moving one obstacle of its world on a joint by a grasp of it: turning it about a
+    /// line, as a knob, a cap, a lever or a valve's wheel turns, or drawing it along one, as a
+    /// drawer's handle draws (`Stroke`).
+    Articulate(batchplan::Articulate) {
+        /// The world's index in the batch: the one the hand grips, moves the object and lets go
+        /// in, and the transit's unless `transit_world` names another.
         world: batchplan::WorldId,
         /// The world the start is checked and the transit planned in, where it is another: as
         /// many obstacles as `world` has, in its order, shaped or touched otherwise.
@@ -474,12 +475,13 @@ value_class! {
         /// Where the robot starts, at rest.
         start: Vec<f32>,
         /// Whether the path from the start to where the move in begins is planned: `True`.
-        /// Without it the plans hold the moves in and away and the turn alone (`TaskPlan.begin`
+        /// Without it the plans hold the moves in and away and the stroke alone (`TaskPlan.begin`
         /// is where a way to them ends).
         transit: bool,
-        /// The hand that turns it.
+        /// The hand that moves it.
         hand: batchplan::Hand,
-        /// The contact obstacle by index. A distance grid can be gripped where it stays.
+        /// The object by index. A distance grid can be gripped where it stays where it is (a
+        /// pull, or a turn that `stays`).
         object: batchplan::ObstacleId,
         /// Ways of holding the object (`Hold`s, or poses held with the fingers as loaded), each
         /// in the object's frame, as `Pick.grasps`; any one will do.
@@ -487,23 +489,8 @@ value_class! {
         /// How far back along its own z axis the hand begins to move in to a grasp, and moves
         /// away to once it lets go (meters).
         approach: f32,
-        /// The line the object turns about and how far it moves along it as it turns, in the
-        /// world's frame (`Screw`). `None` is the hand's own z axis through its IK frame at the
-        /// grasp, without a pitch: a turn in place.
-        screw: Option<batchplan::Screw>,
-        /// How far it turns (radians), right-handed about the screw's direction, or about the
-        /// hand's z axis where there is no screw: not 0.
-        angle: f32,
-        /// Obstacles the object may touch as it turns, by index: what it turns in or on, as a
-        /// lever's mount, a cap's bottle or the panel a knob sits in, as `Pick.support`. Not read
-        /// where the object `stays`.
-        support: Vec<batchplan::ObstacleId>,
-        /// Whether the obstacle stays where it is while the hand turns: `False`, the whole
-        /// obstacle turns, held by the hand and checked where it sweeps against everything else
-        /// but `support`. `True` where the world holds the part that turns and what it turns in
-        /// as one obstacle: then the obstacle stays where it is, the fingers alone may touch it,
-        /// and nothing checks the part's sweep.
-        stays: bool,
+        /// How the hand moves the object once it holds it: a `Stroke.Turn` or a `Stroke.Pull`.
+        stroke: batchplan::Stroke,
         /// Where the hands must stay along the transit, as a pick's.
         constraints: Vec<batchplan::HandConstraint>,
         /// How many plans will do, as `Pick.enough`: `None`, every grasp is tried.
@@ -514,96 +501,136 @@ value_class! {
         holding: Vec<batchplan::Held>,
     }
     methods {
-        /// Hand 0 turns `object` of world `world` by `angle` radians about its own z axis, from
-        /// `start` by any of `grasps`, moving in to the grasp and away from it 10 cm along that
-        /// axis, the object turning and touching nothing as it turns.
+        /// Hand 0 moves `object` of world `world` by `stroke` from `start` by any of `grasps`,
+        /// moving in to the grasp and away from it 10 cm along the hand's z axis.
         #[new]
-        #[pyo3(signature = (world, start, object, grasps, angle, **changes))]
+        #[pyo3(signature = (world, start, object, grasps, stroke, **changes))]
         fn new(
             world: usize,
             start: &Bound<'_, PyAny>,
             object: usize,
             grasps: &Bound<'_, PyAny>,
-            angle: f32,
+            stroke: &Bound<'_, PyAny>,
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
-            let turn = batchplan::Turn {
+            let task = batchplan::Articulate {
                 world: batchplan::WorldId(world),
-                ..batchplan::Turn::new(
+                ..batchplan::Articulate::new(
                     Vec::<f32>::from_py(start)?,
                     batchplan::ObstacleId(object),
                     Vec::<batchplan::Hold>::from_py(grasps)?,
-                    angle,
+                    batchplan::Stroke::from_py(stroke)?,
                 )
             };
-            Ok(Self(Self::changed(turn, changes)?))
+            Ok(Self(Self::changed(task, changes)?))
         }
     }
 }
 
-value_class! {
-    /// A hand drawing a handle along a line while the fixture stays in the planning world.
-    Pull(batchplan::Pull) {
-        /// The world's index in the batch: the one the hand grips, draws and lets go in, and the
-        /// transit's unless `transit_world` names another.
-        world: batchplan::WorldId,
-        /// The world the start is checked and the transit planned in, where it is another: as
-        /// many obstacles as `world` has, in its order, shaped or touched otherwise.
-        transit_world: Option<batchplan::WorldId>,
-        /// Where the robot starts, at rest.
-        start: Vec<f32>,
-        /// Whether the path from the start to where the move in begins is planned: `True`.
-        /// Without it the plans hold the moves in and away and the draw alone (`TaskPlan.begin`
-        /// is where a way to them ends).
-        transit: bool,
-        /// The hand that draws it.
-        hand: batchplan::Hand,
-        /// The contact obstacle's index in the world. A stationary distance grid may be contacted.
-        object: batchplan::ObstacleId,
-        /// Ways of holding the object (`Hold`s, or poses held with the fingers as loaded), each
-        /// in the object's frame, as `Pick.grasps`; any one will do.
-        grasps: Vec<batchplan::Hold>,
-        /// How far back along its own z axis the hand begins to move in to a grasp, and moves
-        /// away to once it lets go (meters).
-        approach: f32,
-        /// The line's unit direction in the world frame.
-        direction: Vec3,
-        /// Signed nonzero distance along the line in meters.
-        distance: f32,
-        /// Where the hands must stay along the transit, as a pick's.
-        constraints: Vec<batchplan::HandConstraint>,
-        /// How many plans will do, as `Pick.enough`: `None`, every grasp is tried.
-        enough: Option<usize>,
-        /// What other hands hold through the task (`Held`s, as a problem's `holding`), each
-        /// checked as part of the robot: empty, nothing. Tasks of a call that hold alike run as a
-        /// batch of their own.
-        holding: Vec<batchplan::Held>,
+/// How an `Articulate`'s hand moves the object it holds: `Stroke.Turn` about a line, or
+/// `Stroke.Pull` along one.
+#[pyclass(module = "batchplan", frozen)]
+pub(crate) enum Stroke {
+    /// Turning it about a line: `screw` (a `Screw`; `None`, the hand's own z axis through its IK
+    /// frame at the grasp, a turn in place) by `angle` radians, right-handed about its direction,
+    /// not 0. The object may touch `support` (obstacle indices: what it turns in or on) as it
+    /// turns; where it `stays`, the obstacle stays where it is, the fingers alone may touch it, and
+    /// nothing checks the part's sweep, as for a knob a camera could not tell from its panel.
+    #[pyo3(constructor = (angle, screw = None, support = Python::attach(|py| {
+        PyTuple::empty(py).into_any().unbind()
+    }), stays = false))]
+    Turn {
+        angle: f64,
+        screw: Option<Py<PyAny>>,
+        support: Py<PyAny>,
+        stays: bool,
+    },
+    /// Drawing it `distance` meters, signed and not 0, along the unit `direction` in the world's
+    /// frame, the hand keeping its turn; the obstacle stays where it is.
+    Pull { direction: Py<PyAny>, distance: f64 },
+}
+
+impl Stroke {
+    /// The stroke as batchplan has it.
+    fn native(&self, py: Python<'_>) -> PyResult<batchplan::Stroke> {
+        Ok(match self {
+            Self::Turn {
+                angle,
+                screw,
+                support,
+                stays,
+            } => batchplan::Stroke::Turn {
+                screw: screw
+                    .as_ref()
+                    .map(|s| Field::from_py(s.bind(py)))
+                    .transpose()?,
+                angle: field::narrow(*angle),
+                support: Field::from_py(support.bind(py))?,
+                stays: *stays,
+            },
+            Self::Pull {
+                direction,
+                distance,
+            } => batchplan::Stroke::Pull {
+                direction: Field::from_py(direction.bind(py))?,
+                distance: field::narrow(*distance),
+            },
+        })
     }
-    methods {
-        /// Pull the contact obstacle with hand 0 using one of its local grasp poses.
-        #[new]
-        #[pyo3(signature = (world, start, object, grasps, direction, distance, **changes))]
-        fn new(
-            world: usize,
-            start: &Bound<'_, PyAny>,
-            object: usize,
-            grasps: &Bound<'_, PyAny>,
-            direction: &Bound<'_, PyAny>,
-            distance: f32,
-            changes: Option<&Bound<'_, PyDict>>,
-        ) -> PyResult<Self> {
-            let pull = batchplan::Pull {
-                world: batchplan::WorldId(world),
-                ..batchplan::Pull::new(
-                    Vec::<f32>::from_py(start)?,
-                    batchplan::ObstacleId(object),
-                    Vec::<batchplan::Hold>::from_py(grasps)?,
-                    Vec3::from_py(direction)?,
-                    distance,
-                )
-            };
-            Ok(Self(Self::changed(pull, changes)?))
-        }
+}
+
+#[pymethods]
+impl Stroke {
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        Ok(match self {
+            Self::Turn {
+                angle,
+                screw,
+                support,
+                stays,
+            } => format!(
+                "Stroke.Turn(angle={angle}, screw={}, support={}, stays={})",
+                screw.into_pyobject(py)?.repr()?,
+                support.bind(py).repr()?,
+                if *stays { "True" } else { "False" }
+            ),
+            Self::Pull {
+                direction,
+                distance,
+            } => format!(
+                "Stroke.Pull(direction={}, distance={distance})",
+                direction.bind(py).repr()?
+            ),
+        })
+    }
+}
+
+impl Field for batchplan::Stroke {
+    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let mirror = match self {
+            batchplan::Stroke::Turn {
+                screw,
+                angle,
+                support,
+                stays,
+            } => Stroke::Turn {
+                angle: field::shortest(*angle),
+                screw: screw.map(|s| s.to_py(py).map(Bound::unbind)).transpose()?,
+                support: support.to_py(py)?.unbind(),
+                stays: *stays,
+            },
+            batchplan::Stroke::Pull {
+                direction,
+                distance,
+            } => Stroke::Pull {
+                direction: direction.to_py(py)?.unbind(),
+                distance: field::shortest(*distance),
+            },
+        };
+        mirror.into_bound_py_any(py)
+    }
+    fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        value.cast::<Stroke>()?.get().native(value.py())
     }
 }
 
@@ -611,8 +638,7 @@ tuple_field!(
     batchplan::Pick,
     batchplan::Place,
     batchplan::Handover,
-    batchplan::Turn,
-    batchplan::Pull
+    batchplan::Articulate
 );
 
 /// A task's steps, in the order they are checked.
@@ -624,9 +650,10 @@ pub(crate) enum TaskStep {
     /// IK at the grasp or release, using a free configuration found without the collision push
     /// if the original seeds missed.
     Reach,
-    /// A turn's turn, from a configuration at the grasp: checked before the straight moves.
+    /// An articulation's turn (`Stroke.Turn`), from a configuration at the grasp: checked before
+    /// the straight moves.
     Turn,
-    /// A pull's straight draw from the grasp.
+    /// An articulation's straight draw (`Stroke.Pull`) from the grasp.
     Pull,
     /// The straight move in, to there.
     Approach,
@@ -710,9 +737,9 @@ macro_rules! each_plan {
 }
 
 /// A task's motions by one candidate, and what they change (`effect`): run the transit and the
-/// approach, close (pick) or open (place) the gripper, then run the departure; after a turn or a
-/// pull, close the gripper, run the stroke and open it before the departure. The effect is a
-/// pick's `Held`, a place's `Placed`, a turn's or a pull's `Obstacle`, a handover's `Handed`.
+/// approach, close (pick) or open (place) the gripper, then run the departure; after an
+/// articulation, close the gripper, run the stroke and open it before the departure. The effect is
+/// a pick's `Held`, a place's `Placed`, an articulation's `Obstacle`, a handover's `Handed`.
 #[pyclass(module = "batchplan", frozen)]
 pub(crate) struct TaskPlan(Plan);
 
@@ -760,7 +787,7 @@ impl TaskPlan {
         Trajectory(each_plan!(self, plan => plan.approach.clone()))
     }
 
-    /// A turn's or a pull's stroke, the fingers closed on the object, from where the move in ends
+    /// An articulation's stroke, the fingers closed on the object, from where the move in ends
     /// to where the move away starts; `None` for a pick's, a place's and a handover's.
     #[getter]
     fn stroke(&self) -> Option<Trajectory> {
@@ -774,7 +801,7 @@ impl TaskPlan {
     }
 
     /// What the task changed: after a pick what the hand holds (a `Held`), after a place where
-    /// the object was set down (a `Placed`), after a turn or a pull the object where the move away
+    /// the object was set down (a `Placed`), after an articulation the object where the move away
     /// leaves it (an `Obstacle`), after a handover what the taker holds and where (a `Handed`).
     #[getter]
     fn effect(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -882,64 +909,123 @@ impl Handed {
     }
 }
 
-/// Where one candidate stopped, and why.
+/// Where one candidate stopped, a class per step, and what stopped it there: `Start(contacts)`,
+/// `Reach(why)`, `Turn(turned, why)`, `Pull(pulled, why)`, `Approach(why)`, `Depart(why)`,
+/// `Constrained()`, `Transit(failure)` and `Timing()`. A `why` is a `ToolPathStop` (at the reach
+/// never a jump; `Unreachable` there means IK missed even without the collision push), `turned`
+/// how far the hand turned (radians, signed as the angle) and `pulled` how far it drew (meters)
+/// from the configuration that got farthest, and a transit's `failure` a `PlanFailure`.
+/// `Constrained()` is a move in that begins where the task's constraints break. A collision's
+/// contacts number obstacles as the world of the step does, and name the object a place sets
+/// down or a handover passes, and what rides on it or on what it is set on, as a `WorldPart`.
 #[pyclass(module = "batchplan", frozen)]
-pub(crate) struct CandidateStop(batchplan::CandidateStop);
+pub(crate) enum CandidateStop {
+    Start { contacts: Py<PyAny> },
+    Reach { why: Py<PyAny> },
+    Turn { turned: f64, why: Py<PyAny> },
+    Pull { pulled: f64, why: Py<PyAny> },
+    Approach { why: Py<PyAny> },
+    Depart { why: Py<PyAny> },
+    Constrained(),
+    Transit { failure: Py<PyAny> },
+    Timing(),
+}
+
+impl CandidateStop {
+    fn new(py: Python<'_>, stop: &batchplan::CandidateStop) -> PyResult<Self> {
+        let why = |why: &batchplan::ToolPathStop| why.to_py(py).map(Bound::unbind);
+        Ok(match stop {
+            batchplan::CandidateStop::Start { contacts } => Self::Start {
+                contacts: contacts.to_py(py)?.unbind(),
+            },
+            batchplan::CandidateStop::Reach(stop) => Self::Reach { why: why(stop)? },
+            batchplan::CandidateStop::Turn { turned, why: stop } => Self::Turn {
+                turned: field::shortest(*turned),
+                why: why(stop)?,
+            },
+            batchplan::CandidateStop::Pull { pulled, why: stop } => Self::Pull {
+                pulled: field::shortest(*pulled),
+                why: why(stop)?,
+            },
+            batchplan::CandidateStop::Approach(stop) => Self::Approach { why: why(stop)? },
+            batchplan::CandidateStop::Depart(stop) => Self::Depart { why: why(stop)? },
+            batchplan::CandidateStop::Constrained => Self::Constrained(),
+            batchplan::CandidateStop::Transit(failure) => Self::Transit {
+                failure: crate::plan::PlanFailure::new(py, failure)?.into_py_any(py)?,
+            },
+            batchplan::CandidateStop::Timing => Self::Timing(),
+        })
+    }
+
+    /// The stop as batchplan has it.
+    fn native(&self, py: Python<'_>) -> PyResult<batchplan::CandidateStop> {
+        let why = |why: &Py<PyAny>| batchplan::ToolPathStop::from_py(why.bind(py));
+        Ok(match self {
+            Self::Start { contacts } => batchplan::CandidateStop::Start {
+                contacts: Field::from_py(contacts.bind(py))?,
+            },
+            Self::Reach { why: stop } => batchplan::CandidateStop::Reach(why(stop)?),
+            Self::Turn { turned, why: stop } => batchplan::CandidateStop::Turn {
+                turned: field::narrow(*turned),
+                why: why(stop)?,
+            },
+            Self::Pull { pulled, why: stop } => batchplan::CandidateStop::Pull {
+                pulled: field::narrow(*pulled),
+                why: why(stop)?,
+            },
+            Self::Approach { why: stop } => batchplan::CandidateStop::Approach(why(stop)?),
+            Self::Depart { why: stop } => batchplan::CandidateStop::Depart(why(stop)?),
+            Self::Constrained() => batchplan::CandidateStop::Constrained,
+            Self::Transit { failure } => batchplan::CandidateStop::Transit(
+                failure
+                    .bind(py)
+                    .cast::<crate::plan::PlanFailure>()?
+                    .get()
+                    .native(py)?,
+            ),
+            Self::Timing() => batchplan::CandidateStop::Timing,
+        })
+    }
+}
 
 #[pymethods]
 impl CandidateStop {
     /// The step it did not get past.
     #[getter]
-    fn step(&self) -> TaskStep {
-        TaskStep::new(self.0.step)
+    fn step(&self, py: Python<'_>) -> PyResult<TaskStep> {
+        Ok(TaskStep::new(self.native(py)?.step()))
     }
 
-    /// What stopped it there: a pose out of reach, a collision or a jump at the start, at IK and
-    /// at the straight moves; at the transit, a collision where the move in begins, which the
-    /// transit's world does not let it touch, or `None` where no plan was found (`plan` says why).
-    /// At `Reach`, `Unreachable` means IK missed even without the collision push. `None` at
-    /// `Timing`. A collision's `contacts` number obstacles as the world of the step does (the
-    /// task's, or on a place's move away its `depart_world`), and name the object a place sets
-    /// down or a handover passes, and what rides on it or on what it is set on, as a `WorldPart`.
+    /// What collides where it stopped, nearest first: empty where no collision stopped it.
     #[getter]
-    fn why<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.0.why.to_py(py)
-    }
-
-    /// At `TaskStep.Transit`, where `why` is `None`: why the transit has no plan (a
-    /// `PlanFailure`).
-    #[getter]
-    fn plan<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        match &self.0.plan {
-            Some(failure) => crate::plan::PlanFailure::new(py, failure)?.into_bound_py_any(py),
-            None => Ok(py.None().into_bound(py)),
-        }
-    }
-
-    /// At `TaskStep.Turn`: how far the hand turned before it stopped (radians, signed as the
-    /// task's angle), from the configuration that turned it farthest. `None` at every other step.
-    #[getter]
-    fn turned(&self) -> Option<f64> {
-        self.0.turned.map(field::shortest)
-    }
-
-    /// At `TaskStep.Pull`, the planned part of the draw in signed meters.
-    #[getter]
-    fn pulled(&self) -> Option<f64> {
-        self.0.pulled.map(field::shortest)
+    fn contacts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.native(py)?.contacts().to_vec().to_py(py)
     }
 
     /// Where it stopped and why, in words, as batchplan prints it.
-    fn __str__(&self) -> String {
-        self.0.to_string()
+    fn __str__(&self, py: Python<'_>) -> PyResult<String> {
+        Ok(self.native(py)?.to_string())
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(format!(
-            "CandidateStop(step={:?}, why={})",
-            self.0.step,
-            self.0.why.to_py(py)?.repr()?
-        ))
+        let why = |why: &Py<PyAny>| -> PyResult<String> { Ok(why.bind(py).repr()?.to_string()) };
+        Ok(match self {
+            Self::Start { contacts } => format!("CandidateStop.Start(contacts={})", why(contacts)?),
+            Self::Reach { why: stop } => format!("CandidateStop.Reach(why={})", why(stop)?),
+            Self::Turn { turned, why: stop } => {
+                format!("CandidateStop.Turn(turned={turned}, why={})", why(stop)?)
+            }
+            Self::Pull { pulled, why: stop } => {
+                format!("CandidateStop.Pull(pulled={pulled}, why={})", why(stop)?)
+            }
+            Self::Approach { why: stop } => format!("CandidateStop.Approach(why={})", why(stop)?),
+            Self::Depart { why: stop } => format!("CandidateStop.Depart(why={})", why(stop)?),
+            Self::Constrained() => "CandidateStop.Constrained()".to_owned(),
+            Self::Transit { failure } => {
+                format!("CandidateStop.Transit(failure={})", why(failure)?)
+            }
+            Self::Timing() => "CandidateStop.Timing()".to_owned(),
+        })
     }
 }
 
@@ -953,8 +1039,12 @@ impl TaskFailure {
     /// Per candidate: where it stopped.
     #[getter]
     fn candidates<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let stops = self.0.candidates.iter().cloned().map(CandidateStop);
-        PyTuple::new(py, stops)
+        let stops = self
+            .0
+            .candidates
+            .iter()
+            .map(|stop| CandidateStop::new(py, stop));
+        PyTuple::new(py, stops.collect::<PyResult<Vec<_>>>()?)
     }
 
     /// The furthest step a candidate got to.
@@ -1062,46 +1152,27 @@ pub(crate) fn handover(
     outcomes(py, result, Plan::Handover)
 }
 
-/// Turns each task's object by its angle about its screw, trying each of its grasps: IK at the
-/// grasp, where the fingers may touch the object, then the turn followed from every configuration
-/// IK finds there, nearest the start first, within the tool path's precision of its true arc; a
-/// grasp gets through where some configuration makes the whole turn and the moves in and away.
-/// The hand holds the object through the turn, which checks what it sweeps against everything
-/// else but its `support`, unless it `stays`. Run the transit and the approach, close the
-/// gripper, run the turn (`TaskPlan.stroke`), open the gripper, then run the departure, and put
-/// the plan's `effect` in the world in the object's place.
+/// Moves each task's object by its stroke (`Stroke`), trying each of its grasps: IK at the grasp,
+/// where the fingers may touch the object, then the stroke followed from every configuration IK
+/// finds there, nearest the start first, a turn within the tool path's precision of its true arc;
+/// a grasp gets through where some configuration makes the whole stroke and the moves in and away.
+/// The hand holds a turned object through the turn, which checks what it sweeps against everything
+/// else but its `support`, unless it `stays`; a pull's object stays. Run the transit and the
+/// approach, close the gripper, run the stroke (`TaskPlan.stroke`), open the gripper, then run the
+/// departure, and put the plan's `effect` in the world in the object's place.
 #[pyfunction]
-#[pyo3(signature = (device, worlds, turns, options = None))]
-pub(crate) fn turn(
+#[pyo3(signature = (device, worlds, tasks, options = None))]
+pub(crate) fn articulate(
     py: Python<'_>,
     device: &Device,
     worlds: &Worlds,
-    turns: &Bound<'_, PyAny>,
+    tasks: &Bound<'_, PyAny>,
     options: Option<&TaskOptions>,
 ) -> PyResult<Vec<Py<PyAny>>> {
-    let turns = Vec::<batchplan::Turn>::from_py(turns)?;
+    let tasks = Vec::<batchplan::Articulate>::from_py(tasks)?;
     let options = options.map(|o| o.0.clone()).unwrap_or_default();
     let result = py
-        .detach(|| batchplan::turn(&device.device, &worlds.0, &turns, &options))
-        .or_raise()?;
-    outcomes(py, result, Plan::Moved)
-}
-
-/// Plans each grip, straight draw and release in a fixed world. The draw keeps its orientation,
-/// and a stop along it reports its signed distance in meters.
-#[pyfunction]
-#[pyo3(signature = (device, worlds, pulls, options = None))]
-pub(crate) fn pull(
-    py: Python<'_>,
-    device: &Device,
-    worlds: &Worlds,
-    pulls: &Bound<'_, PyAny>,
-    options: Option<&TaskOptions>,
-) -> PyResult<Vec<Py<PyAny>>> {
-    let pulls = Vec::<batchplan::Pull>::from_py(pulls)?;
-    let options = options.map(|o| o.0.clone()).unwrap_or_default();
-    let result = py
-        .detach(|| batchplan::pull(&device.device, &worlds.0, &pulls, &options))
+        .detach(|| batchplan::articulate(&device.device, &worlds.0, &tasks, &options))
         .or_raise()?;
     outcomes(py, result, Plan::Moved)
 }
@@ -1180,8 +1251,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Place>()?;
     m.add_class::<MeetingOptions>()?;
     m.add_class::<Handover>()?;
-    m.add_class::<Turn>()?;
-    m.add_class::<Pull>()?;
+    m.add_class::<Articulate>()?;
+    m.add_class::<Stroke>()?;
     m.add_class::<TaskStep>()?;
     m.add_class::<TaskPlan>()?;
     m.add_class::<Placed>()?;
@@ -1191,8 +1262,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(pick, m)?)?;
     m.add_function(wrap_pyfunction!(place, m)?)?;
     m.add_function(wrap_pyfunction!(handover, m)?)?;
-    m.add_function(wrap_pyfunction!(turn, m)?)?;
-    m.add_function(wrap_pyfunction!(pull, m)?)?;
+    m.add_function(wrap_pyfunction!(articulate, m)?)?;
     m.add_function(wrap_pyfunction!(handover_grasps, m)?)?;
     m.add_function(wrap_pyfunction!(handover_poses, m)?)?;
     m.add_function(wrap_pyfunction!(grasps, m)?)?;

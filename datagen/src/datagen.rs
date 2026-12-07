@@ -1641,7 +1641,7 @@ mod tests {
 
     use batchplan::{
         CollisionModel, Contact, Device, Hand, Obstacle, ObstacleId, Pick, Pose, Robot,
-        RobotOptions, RobotPart, TaskFailure, ToolPathStop, World, WorldPart,
+        RobotOptions, RobotPart, TaskFailure, World, WorldPart,
     };
     use glam::Vec3;
 
@@ -1702,12 +1702,7 @@ mod tests {
             let result = result.expect("a pick runs");
             // What a stopped pick found colliding with the box; nothing where it got through.
             let contacts: &[Contact] = match &result[0] {
-                Err(TaskFailure { candidates }) => match &candidates[0].why {
-                    Some(ToolPathStop::Collision { contacts, .. }) => contacts,
-                    Some(ToolPathStop::Unreachable { .. } | ToolPathStop::Jump { .. }) | None => {
-                        &[]
-                    }
-                },
+                Err(TaskFailure { candidates }) => candidates[0].contacts(),
                 Ok(_) => &[],
             };
             let hand: BTreeSet<&str> = robot.hand_links(Hand(0)).into_iter().collect();

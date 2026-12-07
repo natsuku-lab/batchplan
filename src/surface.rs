@@ -1999,7 +1999,7 @@ fn spacing(rays: &[Vec2], low: Vec2, span: Vec2) -> Option<f32> {
 impl Grasp {
     /// The moment about `screw`'s line that the grasp's two fingertips can give what they hold,
     /// for each newton each presses with (meters): what turning it about the line asks of the
-    /// grip, to order grips for a [`turn`](crate::turn()) by, the most first. It reads the
+    /// grip, to order grips for a turn ([`articulate`](crate::articulate())) by, the most first. It reads the
     /// gripper's [`friction`](Gripper::friction) and a fingertip's patch,
     /// [`SurfaceGraspOptions::CONTACT`]; the screw's direction must be unit, as [`Screw::path`]
     /// checks, or the moment is no number.
