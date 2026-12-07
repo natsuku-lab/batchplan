@@ -106,6 +106,18 @@ impl Keep {
 }
 
 impl EdgeQuery {
+    /// Configurations checked as supplied, in order, up to the first colliding group.
+    pub(crate) fn states(world: usize, samples: Vec<f32>) -> Self {
+        Self {
+            world,
+            edges: samples,
+            wanted: None,
+            spacing: 0.0,
+            keep: None,
+            region: None,
+        }
+    }
+
     pub(crate) fn count(&self, n: usize) -> usize {
         self.edges.len() / (2 * n)
     }

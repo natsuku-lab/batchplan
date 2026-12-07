@@ -1,0 +1,10 @@
+id: state-query-written-out
+language: rust
+severity: error
+message: Build a configuration query with EdgeQuery::states(world, samples).
+files:
+  - src/**
+ignores:
+  - src/edges.rs
+rule:
+  pattern: 'EdgeQuery { $$$BEFORE, wanted: None, spacing: 0.0, $$$AFTER }'
