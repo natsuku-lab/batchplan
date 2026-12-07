@@ -1,193 +1,83 @@
-# Agent instructions
+# Using batchplan
 
-For coding agents that use batchplan in a program; to change batchplan itself, read [`CLAUDE.md`](CLAUDE.md). This page gathers what an agent needs first and links to the [guide](docs/README.md) that owns each topic. Python makes the same calls by the same names ([Python](docs/python.md)).
+For changes to the library itself, read [CLAUDE.md](CLAUDE.md). To make a first plan in Rust or
+Python, run the [quick start](README.md#quick-start).
 
-## Use batchplan: make once, warm up, reuse
+## Conventions
 
-Build the robot and its device once, warm the device, upload each scene once, and reuse all three for every request. Results are per problem: read each one's answer or its reason, never assume a batch succeeded together.
+- Give positions in meters, revolute joint values in radians, prismatic joint values in meters
+  and times in seconds. Poses use unit quaternions in x, y, z, w order. Reorder MuJoCo's w-first
+  quaternion before passing it to Rust.
+- Transform targets, obstacles and camera poses into the robot root frame. An assembled robot's
+  root is `world`. A grasp is the hand pose **in the object's frame**.
+- Map controller joint names to `robot.joint_names()` after locking. The joints of arms sharing
+  a root can interleave. Hands follow the order of `RobotOptions::ee_links`.
+- Grasp proposals assume z along the fingers and y in their closing direction. Add a hand frame
+  if the description's tool site uses different axes. [Hands and frames](docs/robots.md#several-arms-several-hands)
 
-```rust,no_run
-use batchplan::glam::{Quat, Vec3};
-use batchplan::{
-    Device, Error, Obstacle, PlanFailure, PlanOptions, PlanProblem, Pose, Robot, RobotOptions,
-    Timing, Trajectory, World,
-};
+## Lifecycle
 
-fn main() -> Result<(), Error> {
-    // Once per robot: load it, check its spheres, make its device and warm it up.
-    let options = RobotOptions {
-        ee_links: vec!["tool0".into()],
-        ..Default::default()
-    };
-    let robot = Robot::load("assets/ur5e/ur_description/urdf/ur5e.urdf", &options)?;
-    for link in robot.qualify(/* pair_meshes */ false)?.links {
-        println!("{}: spheres reach {:.1} mm past it", link.link, link.overhang * 1e3);
-    }
-    let device = Device::gpu(&robot).or_else(|_| Device::cpu(&robot))?;
-    device.warmup()?;
+Load the robot, create and warm its device, and upload worlds outside the request loop. Submit
+independent problems in a batch. Each problem's world index selects a scene from that upload.
+Re-upload when the scene changes. Preserve obstacle IDs when building worlds for different
+steps of a task. [Changing a scene](docs/perception.md#changing-a-scene)
 
-    // Once per scene, and again whenever it changes: obstacles in the robot's frame, with the
-    // links that always touch the table it stands on allowed to.
-    let mut world = World::default();
-    let table = Obstacle::cuboid(Vec3::new(0.3, 0.0, -0.02), Vec3::new(0.6, 0.6, 0.02));
-    world.add(table.named("table"));
-    world.add_always_touching(&robot);
-    let worlds = device.upload(&[world])?;
+Fit with movable fingers free before loading them locked. A fit made at one opening can omit
+pairs that collide at another. Use `relock` and `with_robot` to change their opening while
+keeping the uploaded worlds. Warm the holds you will use on a GPU before starting a timed loop.
+[Devices and warm-up](docs/robots.md#make-once-warm-up-reuse)
 
-    // Per request: a pose in the robot's frame (quaternions x, y, z, w), from the measured state
-    // in `robot.joint_names()` order.
-    let target = Pose::new(Vec3::new(0.4, 0.2, 0.3), Quat::from_xyzw(1.0, 0.0, 0.0, 0.0));
-    let start = robot.default_q();
-    // IK from the start finds where the path ends: the nearest collision-free solution.
-    let problem = PlanProblem::new(start, target);
-    let plans = batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default())?;
-    // One answer per problem: its path, or why it has none.
-    match plans.at(0) {
-        Ok(planned) => {
-            let trajectory = Trajectory::time(&robot, planned.path, &Timing::default())?;
-            trajectory.check(&robot, None)?;
-            let samples = trajectory.sample(100.0)?; // positions, velocities, accelerations
-            println!("{} samples over {:.2} s", samples.len(), trajectory.duration());
-        }
-        Err(PlanFailure::StartCollides { contacts }) => {
-            for contact in contacts {
-                println!("{contact}"); // a part of the robot, what it meets and how deep
-            }
-        }
-        Err(why) => println!("no plan: {why}"),
-    }
-    Ok(())
-}
-```
+## Choose the call
 
-### Conventions
+| When | Read |
+|---|---|
+| Choose an IK solution, find a route around obstacles, constrain a carry, or time a path for execution | [Planning](docs/planning.md) |
+| Trace tool waypoints, allow tool-axis rotation, or blend paths without stopping | [Tool paths](docs/tool-paths.md) |
+| Pick, place, pass an object between hands, or chain a task's motions and effect | [Manipulation tasks](docs/tasks.md) |
+| Run a timed motion in a changing scene, handle tracking error, or servo to a moving target | [Live follower and servo](docs/live.md) |
+| Build collision worlds from geometry, depth or a fused map | [Perception](docs/perception.md) |
+| Generate finger openings and grasps from measured surfaces | [Grasps](docs/grasps.md) |
+| Find where something rests on a support or falls inside a container | [Placing](docs/placing.md) |
+| Turn a knob or draw a drawer along its joint | [Articulation](docs/turning.md) |
+| Identify and track objects across depth views | [Perception crate](miru/README.md) |
+| Generate demonstrations and export them for training | [Training data](docs/training-data.md) |
+| Translate Rust examples to Python or read a live MuJoCo scene | [Python bindings](docs/python.md) |
 
-- **Units.** Meters, radians (meters for prismatic joints), seconds, `f32`.
-- **Poses** are `Pose { position, rotation }` in [glam](https://docs.rs/glam) types (`batchplan::glam`). Quaternions are x, y, z, w (`Quat::from_xyzw`), as in ROS; MuJoCo and Eigen put w first. Rotations must be unit quaternions.
-- **Frames.** Targets, obstacles and camera poses are in the robot's frame: its root link, or `world` for a robot made with `Robot::assemble`. Transform camera and map data into it first.
-- **Joint order** is `robot.joint_names()`: the actuated joints after locking, breadth first, so two arms' joints interleave. Map a controller's names to it; options take joints by name. Planar, ball and floating joints become one-axis joints `<joint>_x`, `_theta` and so on ([robots](docs/robots.md#kinematics)).
-- **Hands** are the frames of `RobotOptions::ee_links`, in that order: links, an MJCF's named `<site>`s, or `RobotOptions::frames`. For a gripper, a frame between the fingertips, z out of the hand and y along the closing direction, as `grasps`, `pick`, `place`, `handover` and `Robot::tip` assume; where the description has none, add a `Frame` rather than edit the file ([hands](docs/robots.md#several-arms-several-hands)).
-- **Indices** are newtypes: a `Hand` (its place in `ee_links`), a `WorldId` (its place in the slice given to `upload`), an `ObstacleId` (what `World::add` gave it, which no other obstacle's removal changes: `world[id]`); `.0` is the number. A problem is in `WorldId(0)` and a task's hand `Hand(0)` unless set: `PlanProblem { world: WorldId(1), ..PlanProblem::new(start, goal) }`. Python takes plain `int`s.
+## Qualify the robot
 
-### Lifecycle
+Before relying on a new model, inspect sphere gaps, overhang at the fingertips, and ignored pairs
+whose meshes meet. Save the model you actually checked. Test contacts at the default and named
+configurations in the mounted scene. If a fixed jaw is part of the palm's link, name it among
+the finger links or valid grasps can fail. For MJCF, also check poses and contacts against
+MuJoCo. [Qualification procedure](docs/robots.md#qualifying-a-robot)
 
-- **Robot.** `Robot::load` fits collision spheres unless given a model: a fraction of a second for an arm at the default budget (derived from the robot: six spheres for each link a joint moves with geometry, at least 64 for each hand; 64 for one hand of at most ten such links), seconds for thousands of spheres; save `robot.collision_model()` and pass it back as `RobotOptions::collision_model` to load the same spheres every time.
-- **Device.** One per robot (`Device::gpu`, falling back to `Device::cpu`), made once: never inside a control loop or per request. `device.warmup()` before timing anything ([devices](docs/robots.md#make-once-warm-up-reuse)).
-- **Worlds.** `device.upload(&worlds)` once per scene. Uploads are cheap (0.1–0.2 ms for 512 tabletop worlds, [benchmarks](docs/benchmarks.md#gpu-and-cpu-throughput)), so a scene that changes is uploaded again; on a GPU device the first upload that holds a distance grid also compiles the pipelines for grids, unless `warmup` has; there is no partial update ([changing a scene](docs/perception.md#changing-a-scene)).
-- **Locked joints that move**, as a torso or head the robot plans without: `robot.relock(&values)` then `device.with_robot(&relocked)`, which compiles nothing and keeps the uploaded worlds. Fit the collision model with those joints free and load with it: a model records the joints it was fitted with locked, whose pairs that meet only at other values would go unchecked, and `relock` refuses to move them ([robots](docs/robots.md#kinematics)).
-- **Held objects.** Pass a pick's `Held` on as `holding: vec![held]` on the next problems, tasks of other hands or `FollowerOptions` (a place takes its own object as `held`), or per item to `device.contacts`, on the device without the objects; an object in each hand is an entry each. On a GPU the first call holding in a hand, or by a set of hands (`Held::also`), or with touch links, builds its kernels: warm each ([holding objects](docs/robots.md#holding-objects)); a place onto what another hand holds runs on three such robots ([devices](docs/robots.md#make-once-warm-up-reuse)). Holding is collision only unless the robot keeps torque limits and the hold gives its mass ([torque limits](docs/planning.md#torque-limits)).
-- **Live loops** call `Follower::tick` or `servo` each period and nothing that builds: pass the measured state to `tick` so a robot held back or pushed is held where it is (`Blocked`), or with `Keeps::Goal` followed from there. A controller in another process takes each replan from `FollowStatus::Replanned { at, trajectory }`, with `FollowerOptions::lead` for the time sending it takes. `Stopping { contacts }` and `Collides { at, contacts }` name what is in the way, links and obstacles as `PlanFailure::StartCollides` names them. `servo` takes the loop's period `dt` and returns the state to command for that long: pass the real period, since a loop that runs more often than it says moves the hand faster than its caps. A `servo` step that slows or halts names what for in `ServoStep::contacts`. A step that is `Stalled` gives the hand less than a hundredth of the motion asked: a target out of reach, at a singularity or behind a joint at its range end ([live motion](docs/live.md#live-motion)). `servo` keeps each joint within its limits in the solve (a joint at a velocity limit or the end of its range is held and the others make up the hand's motion), slows the joints as one where the twist asked of them would pass its caps (0.1 m/s and 0.5 rad/s; the hand keeps within 2% of them), and damps the hand's weakest direction near a singular pose by what the joints need to follow it.
+## Read results
 
-### Choose the call
+Keep the input problems with their results so failures can be mapped back to the correct scene.
+Read each problem's answer, including failures inside a successful batch call. Print the failure
+before tuning. Send sampled joint states to a controller. A plan's spline control points have
+no timestamps and generally lie off the path.
 
-| Task | Call | Guide |
-|---|---|---|
-| Forward kinematics | `robot.ee_pose(q, hand)`, `robot.link_pose(q, link)`, `robot.spheres(q)` | [robots](docs/robots.md) |
-| Configurations for hand poses | `solve_ik`; `ik::failures` for why one has none | [IK](docs/planning.md#inverse-kinematics) |
-| A collision-free path to a configuration or a hand pose | `plan`, then `time` (one path: `Trajectory::time`) | [planning](docs/planning.md#planning-a-path) |
-| The hand along straight lines | `follow` | [tool paths](docs/tool-paths.md#moving-the-hand-along-a-path) |
-| Multiple hands along independent synchronized straight lines | `ToolPath::also` (`HandPath`), checked for inter-arm self-collision | [tool paths](docs/tool-paths.md#moving-the-hand-along-a-path) |
-| A Cartesian pour, sweep or descent with slack or free spin about an axis | `ToolPath::tolerance` (`PoseTolerance::axis_aligned`, `position_only`, or per-axis) | [tool paths](docs/tool-paths.md#moving-the-hand-along-a-path) |
-| Checking a MuJoCo grasp after closing and lifting | `batchplan.mujoco.observe_grasp` at both poses, then `drift_from` and the named pad contacts | [measuring a grasp](docs/python.md#measuring-a-grasp-in-mujoco) |
-| Targeting a held object's frame or a custom TCP offset (spout, brush tip, plate centre) | `tool_offsets` on `PlanProblem` and `IkProblem`, `tool_offset` on `ToolPath`, from `Held::object_offset` / `offset_in_hand`; `Held::hand_pose` for the hand's pose that puts the object at one | [tool paths](docs/tool-paths.md#moving-the-hand-along-a-path) |
-| Sliding a hand or held object along a surface without blinding collision checking | `world[surface].touch.push(Touch { clearance: Some(c), ..Touch::new(links) })`, or `..Touch::held(hand)` | [allowed contacts](docs/perception.md#allowed-contacts) |
-| A vertical approach for each targeted hand | `PlanProblem::with_vertical_approach` | [approach recovery](docs/oracle.md#replanning-a-vertical-approach) |
-| One orientation for a staged motion, from candidates in preference order | `solve_ik` at the first stage, then `follow` from each solution through the rest, each batched over the candidates (from the measured configuration through every stage, for an arm already at the work) | [create-oracle](.claude/skills/create-oracle/tasks.md#choose-one-orientation-for-a-staged-motion) |
-| A hand kept upright, in a box or relative to another hand | `HandConstraint` on the problem | [constraints](docs/planning.md#constraints-along-the-path) |
-| A hand backing off, or working on, what another hand holds | `Held::touch_links` on the hold, as `robot.hand_links(hand).into_iter().map(RobotPart::from).collect()` | [holding objects](docs/robots.md#holding-objects) |
-| Setting what one hand holds on or into what another holds | `Place::onto`, the other hand's `Held`, on the device without either; the plan's `Placed::onto` is that hold carrying the object (`Held::carries`): hold it from then on, and `place` of it sets both down (`Placed::carried`) | [onto what another hand holds](docs/tasks.md#onto-what-another-hand-holds) |
-| Where to set a thing on or into what another hand holds, from what cameras saw of it | `rests_on` or `falls_into` on the support's surface where that hand has it at the start (`Surface::moved`); from a look, `miru::Kept::surface_held` in the optional crate `batchplan-miru`, then `Place::onto` with each as a release | [miru: onto what a hand holds](miru/docs/grips.md#onto-what-a-hand-holds) |
-| A support or container known as shapes (a simulator's, a scene file's) for `rests_on` or `falls_into` | `Surface::from_shapes(&shapes)` | [placing](docs/placing.md#rests-on-what-cameras-see) |
-| An object in each of two hands at once (a pen in one, its cap in the other) | `holding: vec![pen, cap]` on the problems; for the two to meet, either names the other, `RobotPart::Held(hand)`, in its `touch_links` | [holding objects](docs/robots.md#holding-objects) |
-| Two hands carrying one object | `Held::also` (a `Grip` per other hand), then `plan` with `holding` and one hand's goal pose, or `follow` with `holding` for a straight move | [holding objects](docs/robots.md#holding-objects) |
-| Two hands picking up and setting down one object | `Pick::also` (a `HandGrasps`, one grasp per grasp of the pick's), then `place` with the plan's hold (`effect`) | [two hands](docs/tasks.md#two-hands) |
-| Picking up and setting down | `robot.gripper` once per hand, then `grasps`, `pick`, `place`; a plan's `effect` is what its task changed (a pick's `Held`, a place's `Placed`) | [tasks](docs/tasks.md#picking-up-and-setting-down) |
-| Preferring some candidates, and stopping at enough plans | `Hold::cost`, `Release::cost`, `Pick::enough`, `Place::enough`; among tasks, the least `TaskPlan::cost` | [costs](docs/tasks.md#costs-and-how-many-will-do) |
-| Picking up a body by one part | `Pick::object` (the part gripped), `Pick::body`, then `Pick::lift_world` for the lift | [bodies](docs/tasks.md#worlds-bodies-and-other-arms) |
-| Picking up an object of several shapes (a cap of a disk and walls, a mug and its handle) | `Pick::object` one of `world.named(name)`, `Pick::parts` the rest; grasps across them from `grasps_on` of `Surface::from_shapes`; the hold carries them all | [bodies](docs/tasks.md#worlds-bodies-and-other-arms) |
-| Fingers held at an opening other than as loaded | `Hold::new(pose, opening, &gripper)` per grasp, `Held::locked`, `Place::open`: many openings in one call | [finger openings](docs/grasps.md#finger-openings) |
-| How low a pitched or side-on hand reaches, for fingertips at a height | `robot.hand_spheres(hand)` on `robot.relock(gripper.locked_at(opening))`, or the robot as loaded where its collision model locks the fingers | [hands](docs/robots.md#several-arms-several-hands) |
-| Grasps of a measured object of any shape (a rim, a handle) | `Surface::from_depth` per camera, `join`, then `grasps_on`; in a pick, `Hold::new(pose, grasp.opening, &gripper)` | [grasps](docs/grasps.md#grasps-of-what-cameras-see) |
-| Grasps whose fingers close on one reading | `SurfaceGraspOptions::close_on`, then `Grasp::closes_on` | [closing on a point](docs/grasps.md#closing-on-a-point) |
-| Finger contact with a measured part (a rim, a handle) | `miru::Observed::grip_worlds`, then `GripWorlds::plan`, in the optional crate `batchplan-miru` | [miru: grips](miru/docs/grips.md#a-grip-on-part-of-an-object) |
-| Where a held object rests on a measured support (a plate, a rack) | `rests_on`, then `place` with every rest as a release (`Release::from(&rest)`); `rest_failures` for why one has none | [rests](docs/placing.md#rests-on-what-cameras-see) |
-| Letting go just above a measured rest | `Release::drop`; the follower's move away checked against `Placed::falling` | [releases](docs/placing.md#releases) |
-| Where to let a held object fall into a measured container (a basket, a drawer) | `falls_into`, then `place` with every fall as a release (`Release::from(&fall)`); over every reading about the container, none flagged, where a segmentation gives it in pieces | [containers](docs/placing.md#letting-go-into-a-container) |
-| Setting a held object down nearest a spot, from whichever of several picks gets it there | one `place` call, a `Place` per pick with releases costing their distance and `enough: Some(1)`; the least `TaskPlan::cost` | [placing](docs/placing.md#the-place-nearest-a-spot) |
-| Turning a knob, a cap, a lever or a wheel | `articulate` with a `Stroke::Turn` about a `Screw`, with what it turns on as `support`; measured grips from `grasps_on`, ordered by `SurfaceGraspOptions::order_for_turn` (with `shell: None`) | [turning](docs/turning.md#turning-a-thing-about-an-axis) |
-| Grips to turn a control the cameras measured | `miru::Kept::turn_grips`, its groups planned in order with `articulate`, in the optional crate `batchplan-miru` | [miru: grips](miru/docs/grips.md#turning-a-control) |
-| Drawing a drawer by its handle | `articulate` with a `Stroke::Pull`: the handle's obstacle, grasps in its frame, a world direction and signed meters | [drawing a handle](docs/turning.md#drawing-a-handle-along-a-line) |
-| Passing an object from one hand to another | `pick` with `ShapeGraspOptions::along` (toward an end), then `handover` | [tasks](docs/tasks.md#handing-over) |
-| Passing on what was picked from above, or between arms that do not reach under it | `handover_poses` with `MeetingOptions::tilts` (a quarter turn has the hands side on) as `Handover::meetings` | [tasks](docs/tasks.md#handing-over) |
-| A program of picks and places planned together | `pick` and `place` with `transit: false`, then one `plan` and `join` | [tasks](docs/tasks.md#a-program-of-tasks) |
-| Motions run without stopping between them | `join` | [joins](docs/tool-paths.md#joining-motions) |
-| A motion timed for what the arm carries, within its joints' torques | `RobotOptions::torque` at load (the description's masses and torque limits; `qualify(false)?.massless` first), `Held::payload` or `Pick::payload` (`Inertial::solid`), then the usual calls; `robot.torque`, `trajectory.torque_load` | [torque limits](docs/planning.md#torque-limits) |
-| A motion that comes fast and arrives slowly | `Trajectory::time` with a cap near the grasp (`Timing::hand_speeds`, `HandSpeed::near`); many paths: `time`; in `pick`/`place`: `TaskOptions::tool_speed_near` | [timing](docs/planning.md#executable-trajectories) |
-| A held tool's tip (a pen, a peg, a brush) under a speed cap, or slowed near a point | `HandSpeed::tool_offset`, the tip as `Held::offset_in_hand` gives it: a cap without it measures the hand's IK frame, which a turning hand's tip outruns | [timing](docs/planning.md#executable-trajectories) |
-| Running a motion while the world changes | `Follower`, `servo` | [live motion](docs/live.md#live-motion) |
-| A simulator's moving bodies as obstacles, their true shapes where it has them now | `World::load` and `World::bodies` once per scene file, then `world.add_body(&body, pose)` (`Obstacle::transformed` composes local offsets; `placed` replaces them); in Python, `World.sync_from_mujoco(model, data, robot=robot, exclude=...)` reads live MuJoCo geoms directly and gives the obstacle id of each geom it added | [perception](docs/perception.md#bodies-that-move) |
-| Obstacles from depth images or point clouds | `SdfGrid`, `OccupancyMap`, `DepthImage::filtered`, `DepthImage::robot_mask` | [perception](docs/perception.md) |
-| Objects in depth images: which pixels are one thing, its shape, what it stands on, the same id from look to look | `miru::look`, in the optional crate `batchplan-miru` | [miru](miru/README.md) |
-| Which shape of a world each of a camera's readings lies on | `sdf::on_shapes` | [perception](docs/perception.md#shapes-the-caller-holds) |
-| A perception library's labels and shapes, and what it needs back | `RobotMask::with_shapes`, `RobotMask::with_band`, `Surface::from_depth` with the labels as flags | [perception](docs/perception.md#with-a-perception-library) |
-| One object as the cameras saw into it, space known empty or stale, and where a map is occupied | `OccupancyMap::part`, `free`, `clear`, `counts`, `occupied`, `take_surfaces` | [perception](docs/perception.md#what-a-caller-knows-and-one-objects-part) |
-| Training data | `datagen`, `npy::export`, `lerobot::export`, in the optional crate `batchplan-data` | [training data](docs/training-data.md) |
+## Diagnose a failed request, in order
 
-IK finds configurations; a plan finds the path to one, or to a pose, solving IK from the start itself. Solve IK first only to choose among its solutions. Every call takes many problems, each naming its world: batch them rather than calling once per problem, since each GPU call has a fixed cost. A pose past the hand's reach bound (`robot.hand_reach(hand)`: `excludes`, or `excludes_at` for a pose given with a tool offset) costs `solve_ik` no steps, so poses out of reach among those asked for (every spot of a table, say) cost it little; `ik::failures`, and a task's reasons for its candidates, still solve them once to say how near each hand comes ([inverse kinematics](docs/planning.md#inverse-kinematics)). [API](docs/api.md) lists every call.
+1. On an input error, check units, frames, joint order and indices in the **same upload**.
+2. For a contact, resolve the obstacle in the world of the step that reported it. After a pick,
+   check whether its object is still in the world as well as in the hand. After a handover, check
+   which links may still touch as the giver withdraws. [Holds and touches](docs/robots.md#holding-objects)
+3. For a missed pose, inspect each hand's residual and the constraints before increasing search
+   effort. Asking why IK missed can cost another solve. For a partial tool path, inspect the
+   failed waypoint before accepting the prefix.
+4. For a task, inspect the candidate's failed step before changing its grasps. A valid grasp can
+   still fail on the way in, on departure, or in transit. For a measured support with no release,
+   inspect the [rest failure](docs/placing.md#why-no-rest) first.
 
-### Qualify the robot
+## Footguns
 
-Before planning with a new robot or a hand-tuned collision model, in order ([qualifying a robot](docs/robots.md#qualifying-a-robot) says what to read and what to change):
-
-1. `robot.qualify(true)`: each link's `overhang` and `gap`, each hand's `tips` and `finger_directions` (mostly +z, or add a turned frame), and every ignored pair whose meshes `Meet`. Fingers whose overhang is a large part of the smallest object need their links in `RobotOptions::sphere_tolerances`; pairs that meet need more spheres or the pair removed from the model. Save the model that passes.
-2. `world.add_always_touching(&robot)` with the table the robot stands on: links that touch it in every configuration need a touch, or every plan's start collides.
-3. Fingers that are part of the palm's link, as the SO-101's fixed jaw: name them in `RobotOptions::finger_links`, or grasps where they meet the object fail.
-4. `device.contacts(&worlds, &item_world, &q, 0.0, &[])` at the default configuration, the SRDF's named states and a few others: each touches nothing.
-5. For an MJCF robot, `scripts/validate_mjcf.py` against MuJoCo itself, `<contact><exclude>` pairs included.
-
-### Read results
-
-- A call answers each problem at its place in the batch. `follow`, `join` and the tasks return a `Vec` of answers: `Followed { path, fraction, stopped }`, `Joined`, or a task's plans or `TaskFailure`. `plans.at(i)` is the shortest valid path (`Planned`) or its `PlanFailure`; `ik.at(i)` the problem's `IkSolutions` or `None` (`ik::failures` says why); `iter()` goes through them, `seeds(i)` gives every seed, and `at` panics past the last problem. Every failure prints as a sentence: print it before reading its fields.
-- A plan is B-spline control points, not a trajectory: time a call's paths together with `time`, or one with `Trajectory::time` with the matching `Timing::start` for a moving start, sample it with `at` or `sample`, and `check` it before it runs on hardware. Never send control points to a controller.
-- A bounded start just outside its range can be corrected before collision checks. See [measured starts](docs/planning.md#measured-starts-at-joint-limits).
-- Plans do not depend on the batch; with a `time_budget`, they depend on the machine's speed. A GPU's IK rounds unlike the CPU's (and differently past 4,096 configurations a call), so IK solutions, and plans to poses, which end where IK solves them, can differ slightly between devices.
-
-### Diagnose a failed request, in order
-
-Check these before raising budgets:
-
-1. **The input.** An `Error::Input` names what was refused and the value given: shapes, joint order, unit quaternions, joint limits (a start within 1 mrad past one is [clamped onto it](docs/planning.md#measured-starts-at-joint-limits)), frames. Check options where they are set: `check()` on `IkOptions`, `PlanOptions`, `ToolPathOptions` and `TaskOptions` returns the error their call would. It refuses what a call cannot run with, not what is slow.
-2. **The start.** `PlanFailure::StartCollides { contacts }` names each part of the robot and obstacle, or pair of parts (`Contact`: a `RobotPart`, a link or what a hand holds, against a `WorldPart`). A link touching the table in every configuration needs a touch (`add_always_touching`); a start inside a held object's spheres needs the object attached. A hand's link against what another hand holds (`RobotPart::Held(Hand(1))`), as the giver's hand links after a handover, needs that hand's links in the hold's `Held::touch_links` (`robot.hand_links(giver)`); `follow` stops there as `ToolPathStop::Collision` at `fraction` 0 ([handing over](docs/tasks.md#handing-over)).
-3. **The goal.** `GoalCollides` names the contacts. For a pose goal, `GoalUnreachable { hands }` gives each targeted hand's position and rotation errors. Of the hands that missed, the one with the largest error is measured at the seed nearest all targets. The others missed at every seed. If all hands converged, every free solution broke the constraints. A target may be beyond the arm's reach or a joint limit. If `robot.hand_reach(hand)` gives a bound, check `excludes(target, &goal_ik)`: no iterations reach a pose it excludes. For a tool offset, use `excludes_at` with the tool pose composed with the inverse offset and the offset's position. For a near miss, try more `goal_ik` iterations or more seeds `kept` after screening (`screening: 0` gives every seed every iteration). If `ik::failures` returns `ReachedWithoutPush { hands, configuration }`, the hands measure the original miss and you can use the free configuration directly or lower `collision_step` or the collision margin.
-4. **The search.** `NoPath`: more `max_samples`, or the way is blocked. `NoSpline`: more `control_points`, or a slower start motion. `OutOfTime`: a longer `time_budget`.
-5. **Tasks.** A `TaskFailure` prints where and why every candidate stopped; each `CandidateStop` is its step and what stopped it there (a `ToolPathStop` at the reach, the straight moves and the stroke, the plan's own failure at the transit), `contacts()` what collided, and prints as a sentence too. Obstacles are named by their ids in the world of the step (`world[id].name` names one): the task's world, or on a place's move away its `depart_world`; the object a place sets down or a handover passes is `WorldPart::Object`, what rides on it `WorldPart::Rider`, and what rides on the hold a place sets onto `WorldPart::OntoRider`. At `TaskStep::Reach`, `Unreachable { hands, .. }` means IK missed even without the collision push. Check the reach and joint limits of each hand outside tolerance. `HandResidual::hand` identifies it in a shared grasp or handover. A stroke or straight leg with no motion from the solved start stops with `ToolPathStop::Stationary`. A turn stopped at its stroke (`CandidateStop::Turn`) says how far it `turned`; `Unreachable` there means every configuration IK found ran out of joint range, so give grips turned the other way about the axis ([turning](docs/turning.md#turning-a-thing-about-an-axis)). A handover whose candidates are all `Unreachable` at `TaskStep::Reach` after a pick from above has the giver's hand straight down at every meeting and the taker's under it: give meetings that tilt the object (`MeetingOptions::tilts`, [handing over](docs/tasks.md#handing-over)). A pick of a low object whose side grasps are all `Unreachable` at `TaskStep::Reach`, by arms whose shoulders stand high over it, may reach them pitched: give grasps turned about their closing line (`ShapeGraspOptions::tilt`, [tasks](docs/tasks.md#picking-up-and-setting-down)). With torque limits on, `TaskStep::Timing` means gravity alone needs more torque than a joint has along that candidate's motions: the `payload` is too heavy, or held too far out, for that grip. `grasps` says why it found none. Grasps near a support need `ShapeGraspOptions::floor`, which keeps the open fingers over it too; from above, they keep at least 1 cm of the fingers in the object, so an object whose top is less than that over the floor has none.
-6. **Rests.** For a problem `rests_on` found no rest for, `rest_failures`, given the same options, says how near the search came; [why no rest](docs/placing.md#why-no-rest) says what to try for each.
-7. **Tool paths.** `Followed::stopped` says why a path stops short and `fraction` how far it got. `Collision` at `fraction` 0 is a start that collides, with its `contacts`. `Unreachable` names the waypoint and each hand's errors (under a `PoseTolerance`, `converged` is the test): the joints left cannot keep the hand on the path, past the arm's reach, at a limit on an arm with no joint to spare, at a singularity, or with too few joints left by `hold`. A stop without a `waypoint` is a task's IK at the grasp or release (item 5). For a vertical approach, try the other wrist configuration ([replanning the approach](docs/oracle.md#replanning-a-vertical-approach)); more in [tool paths](docs/tool-paths.md#moving-the-hand-along-a-path).
-
-### Footguns
-
-- For a contact move, keep `ToolPathOptions.precision` and `rotation_precision` tight enough for the working tip. Give the individual hand its allowed roll, yaw or lateral play with `PoseTolerance`. [Choosing contact tolerances](docs/tool-paths.md#moving-the-hand-along-a-path)
-- glam's quaternion order is x, y, z, w; a w-first source passed straight through turns the hand ([conventions](#conventions)).
-- `PlanOptions::seeds` is 0: no trajectory optimization unless asked for ([trajectory optimization](docs/planning.md#trajectory-optimization-optional)).
-- An obstacle's touches name links; what a problem's `holding` may touch is named with `Touch::held(hand)`. An upload numbers the held objects its touches name after the robot's links, in hand order, so a problem that holds one of them holds those named before it too, and one that holds an object they do not name holds every one they name; a task attaches its own object after its `holding`, so its object's touches go in its `support` ([holding objects](docs/robots.md#holding-objects)).
-- `RobotOptions::limit_tolerance` clamps a start a little past its joint limits and forgives no contact: a start against what a hand holds needs the touching hand's links in `Held::touch_links` ([handing over](docs/tasks.md#handing-over)).
-- `holding` takes the device without the object: one already holding a `Held` in that hand is an `Error::Input` ([holding objects](docs/robots.md#holding-objects)).
-- A held object's spheres reach past it by up to their tolerance (5 mm by default), and anything nearer reads as a contact: for a narrower gap, give a smaller tolerance in `Held::spheres` (a pick covers what it carries at the default), and leave room for where IK puts the hand (1 mm and 0.01 rad by default) ([holding objects](docs/robots.md#holding-objects)).
-- A candidate's cost orders the plans that come back, not the order candidates are tried in: pass every candidate, those worth having first, with `enough` for how many plans will do ([costs](docs/tasks.md#costs-and-how-many-will-do)).
-- `grasps` returns poses in the object's frame; with a `floor`, pass the obstacle as it stands in the world ([tasks](docs/tasks.md#picking-up-and-setting-down)).
-- Open the gripper to a plan's opening before its transit, and follow its transit and move in on the robot relocked at `plan.effect.locked`, and a place's move away at the opening it let go at: the device for the robot as loaded sees the open fingers ([finger openings](docs/grasps.md#finger-openings)).
-- `grasps_on` closes on walls seen from one side too (`one_sided`, after the rest); a cloud fused from several views needs `shell: None` ([walls seen from one side](docs/grasps.md#walls-seen-from-one-side)).
-- `grasps_on` checks the hand against the points with nothing to spare, and distance grids err toward collision: for worlds of grids, give `SurfaceGraspOptions::clearance` (2.5 mm suits grids a few millimeters fine) ([room a planner needs](docs/grasps.md#room-a-planner-needs)).
-- A real depth camera reads points in mid-air along every edge: filter its depths (`image.filtered`, with the camera's noise) before anything reads them ([readings between two surfaces](docs/perception.md#readings-between-two-surfaces)).
-- `robot_mask` leaves out what a hand holds only where `holding` names it ([masking the robot](docs/perception.md#masking-the-robot)); beside an outline, `with_band`'s `pixels` is a fact of the camera, not a knob ([shapes the caller holds](docs/perception.md#shapes-the-caller-holds)).
-- A fused map keeps what it saw until a camera sees through it: tell it what the robot moved (`free`, `clear`), and take `part` of what must be seen into ([what a caller knows](docs/perception.md#what-a-caller-knows-and-one-objects-part)); a caller that acts on each look wants `Weighing::Latest` ([fused maps](docs/perception.md#fused-maps)).
-- `rests_on` sets the object straight down at the `rotation` given, nothing tipped or slid: flag every point it may lie on, give its true shape, and pass every rest to `place` ([rests](docs/placing.md#rests-on-what-cameras-see)).
-- "Into" a container is `falls_into`, "on" is `rests_on`: call the one the task asks for ([letting go into a container](docs/placing.md#letting-go-into-a-container)).
-- A task's world holds for all its steps unless `transit_world` or `depart_world` name others: what the hand may touch at the grasp, it may touch all the way from the start ([worlds](docs/tasks.md#worlds-bodies-and-other-arms)).
-- `TaskPlan::transit` is `None` for a task with `transit: false`, whose start is a seed and is not checked ([a program of tasks](docs/tasks.md#a-program-of-tasks)).
-- A turn checks what its object sweeps: name what it turns in or on in its `support` (a cap's bottle, a lever's mount), or set its `stays` where the world holds the part and its housing as one obstacle ([turning](docs/turning.md#turning-a-thing-about-an-axis)).
-- With `RobotOptions::torque` on, a hold without `payload` weighs nothing: the arm keeps its own torque limits only. Torque limits cost time in every timing; a path along which gravity alone needs more than a joint has is `Error::Unsafe` when timed, not when planned ([torque limits](docs/planning.md#torque-limits)).
-- `Robot::lower` and `upper` are ranges; continuous joints turn without limit and wrap ([kinematics](docs/robots.md#kinematics)).
-- `Follower::tick` with `None` trusts the trajectory; on hardware, pass the measured state ([live motion](docs/live.md#live-motion)).
-- `FollowStatus::Stopping { contacts }` numbers obstacles as in the worlds of the tick the stop began at, on every tick of the stop: map them through those worlds, not the current ones ([live motion](docs/live.md#live-motion)).
-- A `Follower` keeps its trajectory's path by default; give it `keeps: Keeps::Goal` only for a trajectory from `plan`, never a tool path or a joined motion, which a replan leaves ([live motion](docs/live.md#live-motion)).
+- A per-problem hold goes on the device **without** that hold attached. A world that allows held
+  objects to touch obstacles binds those touches in hand order. [Holding objects](docs/robots.md#holding-objects)
+- For grasps in clutter, keep the readings beside the object. A cloud fused from several views
+  has lost the viewpoint evidence needed to infer a hidden wall. [One-sided walls](docs/grasps.md#walls-seen-from-one-side)
+- A fused map retains an object until a camera sees through its old position. Clear what you
+  know moved and mask what the hand now holds. [Map updates](docs/perception.md#what-a-caller-knows-and-one-objects-part)
+- A continuous joint's stored lower and upper values describe a range for sampling. Use
+  `bounds` or `within` to check a measured configuration. [Joint conventions](docs/robots.md#kinematics)

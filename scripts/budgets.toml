@@ -49,7 +49,7 @@ long_files = 22
 guide_words = 14745
 
 # words of AGENTS.md
-agents_words = 4293
+agents_words = 795
 
 [page_words]
 "README.md" = 1861
