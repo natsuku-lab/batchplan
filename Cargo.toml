@@ -199,6 +199,11 @@ name = "tool_paths"
 required-features = ["plan"]
 
 [[example]]
+name = "two_arms"
+test = true
+required-features = ["plan"]
+
+[[example]]
 name = "turns"
 required-features = ["plan"]
 
