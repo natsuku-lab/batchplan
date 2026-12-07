@@ -33,9 +33,11 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 ### Fixed
 
 - Fitted spheres of a link whose mesh folds over itself or has a shell facing inward could be
-  centered outside it and reach far past it, while `source` reported the tolerance kept (a PAL
-  TIAGo Pro torso: 247 mm past its mesh against 5 mm, reported as 10.2 mm). Such spheres are now
-  centered inside, and keep within twice the link's tolerance as for any closed mesh.
+  centered outside it and reach many times its tolerance past it, while the collision model's
+  `source` reported the tolerance kept. They are now centered inside and keep within twice the
+  link's tolerance as on any closed mesh.
+- A link whose mesh has a shell facing inward was refused under `SphereOptions::max_overhang`; it
+  now loads, and its spheres are held within the limit as on any closed mesh.
 
 ## [0.18.0] - 2026-12-06
 

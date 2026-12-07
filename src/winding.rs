@@ -167,8 +167,8 @@ impl Crossings {
 
 /// A triangle surface on the lattice of its own vertices, for the winding number around one point
 /// at a time: what [`Crossings`] counts for a row through the point, without the rest of a grid.
-pub(crate) struct Surface<'a> {
-    triangles: &'a [[u32; 3]],
+pub(crate) struct Surface {
+    triangles: Vec<[u32; 3]>,
     /// Each vertex snapped along y and z, and its x.
     corners: Vec<([i64; 2], f64)>,
     /// The vertices' least y and z, where the lattice starts.
@@ -189,9 +189,9 @@ pub(crate) struct Surface<'a> {
     wide: Vec<u32>,
 }
 
-impl<'a> Surface<'a> {
+impl Surface {
     /// The surface of `triangles`, which must index `vertices`.
-    pub(crate) fn new(vertices: &[Vec3], triangles: &'a [[u32; 3]]) -> Self {
+    pub(crate) fn new(vertices: &[Vec3], triangles: &[[u32; 3]]) -> Self {
         let span = |axis: usize| {
             let along = vertices.iter().map(|v| v[axis]);
             along.fold((f32::INFINITY, f32::NEG_INFINITY), |(least, most), v| {
@@ -266,7 +266,7 @@ impl<'a> Surface<'a> {
             }
         }
         Self {
-            triangles,
+            triangles: triangles.to_vec(),
             corners,
             from,
             scale,

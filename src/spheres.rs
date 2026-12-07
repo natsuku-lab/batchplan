@@ -13,7 +13,7 @@
 //! it has left holds spheres tighter: the least growth past them it affords, down to none, every
 //! link within its own.
 //! Parts thinner than `MIN_TANGENT_DEPTH`, and vertices whose averaged normal leads out of the
-//! geometry, get no candidates of their own and may reach a little past those bounds.
+//! geometry both ways, get no candidates of their own and may reach a little past those bounds.
 //!
 //! Inside a closed mesh is where its surface winds around the point (`winding`): shells that
 //! overlap are their union, a shell is solid whichever way it faces, and one facing inward inside
@@ -81,9 +81,9 @@ pub struct SphereOptions {
     /// `tolerance`, as the budget scales it, is the larger:
     /// [`Robot::qualify`](crate::Robot::qualify) reports how deep as each link's
     /// [`gap`](LinkQualification::gap). The geometry must be closed, every edge shared by as many
-    /// triangles one way as the other, with no shell facing inward, and a collision model given
-    /// with the options is held to it as a fitted one is. `None`: spheres cover the surface and
-    /// reach as far past it as the budget makes them.
+    /// triangles one way as the other, and a collision model given with the options is held to it
+    /// as a fitted one is. `None`: spheres cover the surface and reach as far past it as the
+    /// budget makes them.
     pub max_overhang: Option<f32>,
     /// Largest spacing of the interior grid that proposes sphere centers (meters). Small links
     /// use a finer grid.
@@ -273,6 +273,80 @@ impl SphereCover {
     }
 }
 
+/// How deep points lie inside a link's solids, one at a time.
+pub(crate) struct Depths<'a> {
+    solids: &'a [Solid],
+    /// The corners of the box around the solids.
+    bounds: (Vec3, Vec3),
+}
+
+impl<'a> Depths<'a> {
+    pub(crate) fn new(solids: &'a [Solid]) -> Self {
+        let around = |(lo, hi): (Vec3, Vec3), s: &Solid| {
+            let bounds = s.mesh.local_aabb();
+            (lo.min(bounds.mins), hi.max(bounds.maxs))
+        };
+        Self {
+            solids,
+            bounds: solids
+                .iter()
+                .fold((Vec3::INFINITY, Vec3::NEG_INFINITY), around),
+        }
+    }
+
+    /// How deep `p` lies inside the solids (meters): the radius of the largest sphere centered
+    /// there that crosses no face of a solid it is inside, or where it is outside them all, its
+    /// distance to the nearest, negative. Inside a closed solid is where its surface winds around
+    /// the point, and inside one with open edges the inner side of its nearest face.
+    pub(crate) fn at(&self, p: Vec3) -> f32 {
+        use parry3d::query::PointQuery;
+
+        let (mut deepest, mut nearest) = (None::<f32>, f32::INFINITY);
+        for s in self.solids {
+            let proj = s.mesh.project_local_point(p, /* solid */ false);
+            let to_surface = (p - proj.point).length();
+            let wound = |surface: &Surface| surface.number(p) != 0;
+            if s.surface.as_ref().map_or(proj.is_inside, wound) {
+                deepest = Some(deepest.map_or(to_surface, |d| d.max(to_surface)));
+            }
+            nearest = nearest.min(to_surface);
+        }
+        // A point is no nearer the solids than their box: far enough away, the distances to
+        // their faces lose every digit.
+        let (lo, hi) = self.bounds;
+        let to_box = (lo - p).max(p - hi).max(Vec3::ZERO).length();
+        deepest.unwrap_or_else(|| -nearest.max(to_box))
+    }
+
+    /// How deep `p` lies inside the solids, as [`Depths::at`] tells it, where `enough` holds of
+    /// that depth; `None` elsewhere, as where `p` lies outside every solid. Within rounding
+    /// ([`ROUNDING`]) of a surface, where what winds around `p` is lost, the side of the nearest
+    /// face tells inside. `enough` must hold of every depth past one it holds of: a solid whose
+    /// surface is too near, or no farther than the deepest found so far, is then not asked what
+    /// winds around `p`, which is most of what a point costs.
+    fn deep_enough(&self, p: Vec3, enough: impl Fn(f32) -> bool) -> Option<f32> {
+        use parry3d::query::PointQuery;
+
+        let on = ROUNDING * p.abs().max_element();
+        let mut deepest = None;
+        for s in self.solids {
+            let proj = s.mesh.project_local_point(p, /* solid */ false);
+            let to_surface = (p - proj.point).length();
+            if deepest.is_some_and(|d| to_surface <= d) || !enough(to_surface) {
+                continue;
+            }
+            let inside = match &s.surface {
+                Some(surface) if to_surface > on => surface.number(p) != 0,
+                Some(_) | None => proj.is_inside,
+            };
+            if inside {
+                deepest = Some(to_surface);
+            }
+        }
+        deepest
+    }
+}
+
 /// One link's surface samples and candidate spheres (center, largest radius inside the geometry).
 #[derive(Clone)]
 struct LinkFit {
@@ -355,7 +429,8 @@ impl LinkFit {
         let (xs, ys, zs) = (along(0), along(1), along(2));
         // Where the rows of cells cross each closed solid, for what winds around each cell.
         let crossed = |s: &Solid| {
-            s.closed
+            s.surface
+                .is_some()
                 .then(|| Crossings::new(s.mesh.vertices(), s.mesh.indices(), &ys, &zs, parallel))
         };
         let crossings: Vec<Option<Crossings>> = solids.iter().map(crossed).collect();
@@ -379,7 +454,7 @@ impl LinkFit {
                         return None;
                     }
                     let proj = s.mesh.project_local_point(p, /* solid */ false);
-                    (s.closed || proj.is_inside).then(|| (p - proj.point).length())
+                    (s.surface.is_some() || proj.is_inside).then(|| (p - proj.point).length())
                 };
                 let radii = solids.iter().zip(&mut wound).filter_map(radius);
                 radii.reduce(f32::max).map(|r| (p, r))
@@ -415,9 +490,7 @@ impl LinkFit {
         if medial {
             // No ball inside the geometry is wider than its bounds' narrowest side.
             let widest = 0.5 * extent.min_element();
-            let solids = Arc::clone(&fit.solids);
-            let depths = Depths::new(&solids);
-            let ball = |(&p, &n): (&Vec3, &Vec3)| fit.medial(&depths, p, n, widest);
+            let ball = |(&p, &n): (&Vec3, &Vec3)| fit.medial(p, n, widest);
             let balls: Vec<(Vec3, f32)> = if parallel {
                 let samples = fit.samples.par_iter().zip(&fit.normals);
                 samples.filter_map(ball).collect()
@@ -576,9 +649,6 @@ impl LinkFit {
     fn refined_cover(&mut self, overhang: f32, growth: f32) -> Vec<usize> {
         let any_reaches =
             |spheres: &[(Vec3, f32)], p: Vec3| spheres.iter().any(|&s| reaches(p, s, overhang));
-        // Built only where a sample needs a candidate of its own.
-        let solids = Arc::clone(&self.solids);
-        let mut depths = None;
         loop {
             let (picks, left) = self.greedy(overhang, usize::MAX);
             // One candidate reaches many neighbouring samples: those an added one reaches get
@@ -592,8 +662,7 @@ impl LinkFit {
                 // Where no sphere inside reaches it, as at a vertex whose averaged normal leads out
                 // of a part thinner than `MIN_TANGENT_DEPTH`, a cover that must hold its samples
                 // centers one on it, so growing another to it never reaches past the overhang.
-                let depths = depths.get_or_insert_with(|| Depths::new(&solids));
-                let own = self.tangent(depths, p, n, overhang);
+                let own = self.tangent(p, n, overhang);
                 if let Some(candidate) = own.or_else(|| self.medial.then_some((p, 0.0))) {
                     added.push(candidate);
                 }
@@ -626,31 +695,42 @@ impl LinkFit {
         }
     }
 
-    /// The largest sphere inside the geometry, as `depths` tells it, that reaches surface point `p`
-    /// within `overhang` beyond its radius, as `greedy` tests it, centered along its normal `n`:
-    /// the deepest center that does, halving the depth from the larger of the link's largest
+    /// The largest sphere inside the geometry, as [`Depths`] tells it, that reaches surface point
+    /// `p` within `overhang` beyond its radius, as `greedy` tests it, centered along its normal
+    /// `n`: the deepest center that does, halving the depth from the larger of the link's largest
     /// inscribed radius and the overhang, down to `MIN_TANGENT_DEPTH`, against the normal and then
     /// along it, for a face turned inward. `None` where `n` is zero or no such center lies inside,
-    /// as where a vertex's averaged normal leads out of the geometry.
-    fn tangent(&self, depths: &Depths, p: Vec3, n: Vec3, overhang: f32) -> Option<(Vec3, f32)> {
+    /// as on a part thinner than `MIN_TANGENT_DEPTH`, or where a vertex's averaged normal leads out
+    /// of the geometry both ways.
+    fn tangent(&self, p: Vec3, n: Vec3, overhang: f32) -> Option<(Vec3, f32)> {
         if n == Vec3::ZERO {
             return None;
         }
-        let along = |inward: Vec3| {
-            let mut depth = self.largest.max(overhang).max(MIN_TANGENT_DEPTH);
-            loop {
-                let center = p + inward * depth;
-                let reaching = |radius: f32| reaches(p, (center, radius), overhang);
-                if let Some(radius) = depths.deep_enough(center, reaching) {
-                    return Some((center, radius));
-                }
-                if depth <= MIN_TANGENT_DEPTH {
-                    return None;
-                }
-                depth = (0.5 * depth).max(MIN_TANGENT_DEPTH);
-            }
-        };
+        let depths = Depths::new(&self.solids);
+        let along = |inward: Vec3| self.tangent_along(&depths, p, inward, overhang);
         along(-n).or_else(|| along(n))
+    }
+
+    /// [`LinkFit::tangent`] on one side of the face at `p`: the deepest center along `inward`.
+    fn tangent_along(
+        &self,
+        depths: &Depths,
+        p: Vec3,
+        inward: Vec3,
+        overhang: f32,
+    ) -> Option<(Vec3, f32)> {
+        let mut depth = self.largest.max(overhang).max(MIN_TANGENT_DEPTH);
+        loop {
+            let center = p + inward * depth;
+            let reaching = |radius: f32| reaches(p, (center, radius), overhang);
+            if let Some(radius) = depths.deep_enough(center, reaching) {
+                return Some((center, radius));
+            }
+            if depth <= MIN_TANGENT_DEPTH {
+                return None;
+            }
+            depth = (0.5 * depth).max(MIN_TANGENT_DEPTH);
+        }
     }
 
     /// The medial ball at surface point `p`: the largest inside the geometry that touches `p`,
@@ -658,12 +738,13 @@ impl LinkFit {
     /// interval of its radius down to `MIN_TANGENT_DEPTH` (the shrinking ball of Ma, Bae and Choi).
     /// Its center lies on the medial axis, where a sphere reaches the most surface for its
     /// overhang: the middle of a slab, which covers both its faces, or the bisector of an edge.
-    /// Returned as its center and the depth of that center, inside as `depths` tells it. `None`
+    /// Returned as its center and the depth of that center, inside as [`Depths`] tells it. `None`
     /// where `n` is zero.
-    fn medial(&self, depths: &Depths, p: Vec3, n: Vec3, widest: f32) -> Option<(Vec3, f32)> {
+    fn medial(&self, p: Vec3, n: Vec3, widest: f32) -> Option<(Vec3, f32)> {
         if n == Vec3::ZERO {
             return None;
         }
+        let depths = Depths::new(&self.solids);
         // Whether the ball of radius `r` along the normal touches the surface at `p` alone.
         let inside = |r: f32| {
             let pad = ROUNDING * (p.abs().max_element() + r);
@@ -915,10 +996,11 @@ pub struct LinkQualification {
     /// the fit keeps; else [`SphereOptions::tolerance`] scaled up by what the budget left the links
     /// not named, the same for all of them. Closed geometry's spheres reach at most twice it, but
     /// for parts thinner than a tenth of a millimeter and vertices whose averaged normal leads out
-    /// of the geometry, and as far as the fit's dense samples show it (one per 3 x 3 mm of
-    /// surface): a tolerance far below that spacing can be passed by a little between samples. `None` for spheres not fitted as the robot loaded: a
-    /// collision model's ([`RobotOptions::collision_model`](crate::RobotOptions::collision_model))
-    /// and an attached object's.
+    /// of the geometry both ways, and as far as the fit's dense samples show it (one per 3 x 3 mm
+    /// of surface): a tolerance far below that spacing can be passed by a little between samples.
+    /// `None` for spheres not fitted as the robot loaded: a collision model's
+    /// ([`RobotOptions::collision_model`](crate::RobotOptions::collision_model)) and an attached
+    /// object's.
     pub tolerance: Option<f32>,
     /// How far its spheres reach beyond its geometry, at most (meters): a sphere's radius less
     /// how deep its center lies inside.
@@ -1626,18 +1708,18 @@ pub(crate) fn sorted(a: &str, b: &str) -> [String; 2] {
     pair
 }
 
-// What a fit runs once for a link, or not at all without a limit, is kept here, after the
-// functions it spends its time in: set among them, it took fits 1 to 8% longer in a one-unit
-// build on x86.
+// What a fit runs once for a link is kept here, after the functions it spends its time in: set
+// among them, it took fits 1 to 8% longer in a one-unit build on x86.
 
 /// One mesh of a link's geometry.
 pub(crate) struct Solid {
     /// For distances to its surface, and the side of its nearest face.
     mesh: ParryMesh,
-    /// Whether its surface is closed: every edge borders as many triangles that run along it one
-    /// way as the other. What it winds around is then its inside (`winding`), shells that overlap
-    /// their union. A mesh with open edges has none, and the side of its nearest face stands in.
-    closed: bool,
+    /// What winds around a point, where the surface is closed: every edge borders as many triangles
+    /// that run along it one way as the other. Its inside is then what it winds around
+    /// (`winding`), shells that overlap their union. `None` for a mesh with open edges, which has
+    /// none: the side of its nearest face stands in.
+    surface: Option<Surface>,
 }
 
 /// `meshes` as points are tested against them, without those parry cannot build.
@@ -1661,10 +1743,8 @@ pub(crate) fn solids(meshes: &[TriMesh]) -> Arc<[Solid]> {
         }
         forward.sort_unstable();
         backward.sort_unstable();
-        Some(Solid {
-            closed: forward == backward,
-            mesh,
-        })
+        let surface = (forward == backward).then(|| Surface::new(mesh.vertices(), mesh.indices()));
+        Some(Solid { mesh, surface })
     };
     meshes.iter().filter_map(solid).collect()
 }
@@ -1682,86 +1762,11 @@ fn overhang(solids: &[Solid], spheres: &[[f32; 4]]) -> f32 {
         .fold(0.0, f32::max)
 }
 
-/// How deep points lie inside a link's solids, one at a time.
-pub(crate) struct Depths<'a> {
-    solids: &'a [Solid],
-    /// Per solid that is closed, its surface, for what winds around a point.
-    surfaces: Vec<Option<Surface<'a>>>,
-    /// The corners of the box around the solids.
-    bounds: (Vec3, Vec3),
-}
-
-impl<'a> Depths<'a> {
-    pub(crate) fn new(solids: &'a [Solid]) -> Self {
-        let surface = |s: &'a Solid| {
-            s.closed
-                .then(|| Surface::new(s.mesh.vertices(), s.mesh.indices()))
-        };
-        let around = |(lo, hi): (Vec3, Vec3), s: &Solid| {
-            let bounds = s.mesh.local_aabb();
-            (lo.min(bounds.mins), hi.max(bounds.maxs))
-        };
-        Self {
-            solids,
-            surfaces: solids.iter().map(surface).collect(),
-            bounds: solids
-                .iter()
-                .fold((Vec3::INFINITY, Vec3::NEG_INFINITY), around),
-        }
-    }
-
-    /// How deep `p` lies inside the solids (meters): the radius of the largest sphere centered
-    /// there that crosses no face of a solid it is inside, or where it is outside them all, its
-    /// distance to the nearest, negative. Inside a closed solid is where its surface winds around
-    /// the point, and inside one with open edges the inner side of its nearest face.
-    pub(crate) fn at(&self, p: Vec3) -> f32 {
-        use parry3d::query::PointQuery;
-
-        let (mut deepest, mut nearest) = (None::<f32>, f32::INFINITY);
-        for (s, surface) in self.solids.iter().zip(&self.surfaces) {
-            let proj = s.mesh.project_local_point(p, /* solid */ false);
-            let to_surface = (p - proj.point).length();
-            let wound = |surface: &Surface| surface.number(p) != 0;
-            if surface.as_ref().map_or(proj.is_inside, wound) {
-                deepest = Some(deepest.map_or(to_surface, |d| d.max(to_surface)));
-            }
-            nearest = nearest.min(to_surface);
-        }
-        // A point is no nearer the solids than their box: far enough away, the distances to
-        // their faces lose every digit.
-        let (lo, hi) = self.bounds;
-        let to_box = (lo - p).max(p - hi).max(Vec3::ZERO).length();
-        deepest.unwrap_or_else(|| -nearest.max(to_box))
-    }
-
-    /// How deep `p` lies inside the solids, as [`Depths::at`] tells it, where `enough` holds of
-    /// that depth, a point on a surface to rounding ([`ROUNDING`]) inside from either side;
-    /// `None` elsewhere, outside them all among them. `enough` must hold of every depth past one it
-    /// holds of: a solid whose surface is too near is then not asked what winds around `p`, which
-    /// is most of what a point costs.
-    fn deep_enough(&self, p: Vec3, enough: impl Fn(f32) -> bool) -> Option<f32> {
-        use parry3d::query::PointQuery;
-
-        let on = ROUNDING * p.abs().max_element();
-        let solids = self.solids.iter().zip(&self.surfaces);
-        let depths = solids.filter_map(|(s, surface)| {
-            let proj = s.mesh.project_local_point(p, /* solid */ false);
-            let to_surface = (p - proj.point).length();
-            let wound = |surface: &Surface| surface.number(p) != 0;
-            let inside = || to_surface <= on || surface.as_ref().map_or(proj.is_inside, wound);
-            (enough(to_surface) && inside()).then_some(to_surface)
-        });
-        depths.reduce(f32::max)
-    }
-}
-
 /// Why spheres cannot be held within a distance of `meshes` ([`SphereOptions::max_overhang`]), if
-/// they cannot. A mesh that is not closed has no inside for a sphere's depth to be measured in:
-/// closed, as [`Solid::closed`], is every edge bordering as many triangles that run along it one
-/// way as the other, once vertices at one place are merged and triangles that name a vertex
-/// twice are dropped. And a shell that faces inward, a cavity's among them, is refused: a sample
-/// on it has its own candidate by the side of its face ([`LinkFit::tangent`]), the wrong one, so
-/// where it is thinner than the grid it would be left without spheres.
+/// they cannot: a mesh that is not closed has no inside for a sphere's depth to be measured in.
+/// Closed, as [`Solid::surface`] has it, is every edge bordering as many triangles that run along
+/// it one way as the other, once vertices at one place are merged and triangles that name a
+/// vertex twice are dropped.
 pub(crate) fn closed(meshes: &[TriMesh]) -> Result<(), String> {
     let flags = TriMeshFlags::MERGE_DUPLICATE_VERTICES | TriMeshFlags::DELETE_DEGENERATE_TRIANGLES;
     for (k, mesh) in meshes.iter().enumerate() {
@@ -1773,44 +1778,20 @@ pub(crate) fn closed(meshes: &[TriMesh]) -> Result<(), String> {
             return Err(format!("{of} has no surface"));
         }
         // Per edge, the triangles that run along it from its lower vertex less those that run
-        // back, and one of its triangles, to join shells by.
-        let mut edges: BTreeMap<(u32, u32), (i32, usize)> = BTreeMap::new();
-        // Each triangle's shell, as the lowest triangle joined to it across edges so far.
-        let mut shell: Vec<usize> = (0..faces.len()).collect();
-        let first = |shell: &[usize], mut t: usize| {
-            while shell[t] != t {
-                t = shell[t];
-            }
-            t
-        };
-        for (t, &[a, b, c]) in faces.iter().enumerate() {
+        // back.
+        let mut edges: BTreeMap<(u32, u32), i32> = BTreeMap::new();
+        for &[a, b, c] in faces {
             for (from, to) in [(a, b), (b, c), (c, a)] {
-                let edge = edges.entry((from.min(to), from.max(to))).or_insert((0, t));
-                edge.0 += if from < to { 1 } else { -1 };
-                let (ours, theirs) = (first(&shell, t), first(&shell, edge.1));
-                shell[ours.max(theirs)] = ours.min(theirs);
+                let edge = edges.entry((from.min(to), from.max(to))).or_default();
+                *edge += if from < to { 1 } else { -1 };
             }
         }
-        let open = edges.values().filter(|edge| edge.0 != 0).count();
+        let open = edges.values().filter(|&&edge| edge != 0).count();
         if open > 0 {
             return Err(format!(
                 "{of} is not closed: {open} of its {} edges border more triangles that run \
                  along them one way than the other",
                 edges.len()
-            ));
-        }
-        // Six times each shell's volume, negative where it faces inward.
-        let mut volumes: BTreeMap<usize, f64> = BTreeMap::new();
-        for (t, face) in faces.iter().enumerate() {
-            let [a, b, c] = face.map(|i| solid.vertices()[i as usize].as_dvec3());
-            *volumes.entry(first(&shell, t)).or_default() += a.dot(b.cross(c));
-        }
-        let inward = volumes.values().filter(|&&volume| volume < 0.0).count();
-        if inward > 0 {
-            return Err(format!(
-                "{of} has {inward} of its {} shells facing inward, which get their spheres from \
-                 the wrong side where they are thin",
-                volumes.len()
             ));
         }
     }
@@ -3382,7 +3363,7 @@ mod tests {
         .expect("a box has a surface");
         let (p, overhang) = (Vec3::new(face, 0.026_000_006, 0.0), 0.001);
         let (c, r) = fit
-            .tangent(&Depths::new(&fit.solids), p, Vec3::X, overhang)
+            .tangent(p, Vec3::X, overhang)
             .expect("the face has room");
         assert!(
             reaches(p, (c, r), overhang) && p.x > c.x + (r + overhang),
@@ -3495,21 +3476,15 @@ mod tests {
             Some(&surface),
         )
         .expect("the box has surface");
-        let depths = Depths::new(&fit.solids);
         let middle = fit
-            .medial(&depths, Vec3::new(0.0, half.y, 0.0), Vec3::Y, half.y)
+            .medial(Vec3::new(0.0, half.y, 0.0), Vec3::Y, half.y)
             .expect("inside the box");
         assert!(
             middle.0.y.abs() <= MIN_TANGENT_DEPTH && (middle.1 - half.y).abs() <= MIN_TANGENT_DEPTH,
             "{middle:?}"
         );
         let edge = fit
-            .medial(
-                &depths,
-                Vec3::new(0.0, half.y, half.z - 0.004),
-                Vec3::Y,
-                half.y,
-            )
+            .medial(Vec3::new(0.0, half.y, half.z - 0.004), Vec3::Y, half.y)
             .expect("inside the box");
         let (from_side, from_top) = (half.y - edge.0.y, half.z - edge.0.z);
         assert!(
