@@ -37,9 +37,7 @@ pub fn grasp_target(world: &World, rng: &mut Rng) -> Pose {
 pub fn tabletop_for(robot: &Robot, cpu: &Device, rng: &mut Rng) -> World {
     let mut reach = 0.0f32;
     for _ in 0..500 {
-        let q: Vec<f32> = (0..robot.dof())
-            .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
-            .collect();
+        let q = random_q(robot, rng);
         reach = reach.max(robot.ee_pose(&q, Hand(0)).position.truncate().length());
     }
     let model = robot.collision_model();
@@ -107,9 +105,7 @@ pub fn far_reaches(
     let mut problems = vec![];
     while problems.len() < count {
         let world = WorldId(problems.len() % 4);
-        let mut goal: Vec<f32> = (0..robot.dof())
-            .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
-            .collect();
+        let mut goal = random_q(robot, &mut rng);
         if above_table {
             goal[1] = rng.range(-3.0, -0.1);
         }

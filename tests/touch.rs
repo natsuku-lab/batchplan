@@ -87,9 +87,8 @@ fn links_touch_only_the_obstacles_the_world_lets_them() {
     let model = robot.collision_model();
     let every_link: Vec<&str> = model.spheres.keys().map(String::as_str).collect();
     let mut rng = Rng::new(5);
-    let n = robot.dof();
-    let many: Vec<f32> = (0..500 * n)
-        .map(|i| rng.range(robot.lower()[i % n], robot.upper()[i % n]))
+    let many: Vec<f32> = (0..500)
+        .flat_map(|_| common::random_q(&robot, &mut rng))
         .collect();
     let pushed = CollisionWeights {
         world: 100.0,
@@ -911,7 +910,6 @@ fn guarded_clearance_works_for_sdf_held_objects_and_mesh_model() {
 #[test]
 fn a_guard_no_check_reads_leaves_every_result_as_it_was() {
     let robot = common::panda().unwrap();
-    let n = robot.dof();
     let side = 16;
     let ball: Vec<f32> = (0..side * side * side)
         .map(|i| {
@@ -940,8 +938,8 @@ fn a_guard_no_check_reads_leaves_every_result_as_it_was() {
         .push(guarded(["panda_link0"], 0.02));
     let mut rng = Rng::new(23);
     let items = 4096;
-    let q: Vec<f32> = (0..items * n)
-        .map(|i| rng.range(robot.lower()[i % n], robot.upper()[i % n]))
+    let q: Vec<f32> = (0..items)
+        .flat_map(|_| common::random_q(&robot, &mut rng))
         .collect();
     let weights = CollisionWeights {
         world: 100.0,

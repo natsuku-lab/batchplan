@@ -96,11 +96,7 @@ fn main() -> Result<()> {
     let device = Device::cpu(&planner)?;
     let worlds = device.upload(&[World::default()])?;
     let mut rng = Rng::new(7);
-    let mut random = || -> Vec<f32> {
-        (0..n)
-            .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
-            .collect()
-    };
+    let mut random = || common::random_q(&robot, &mut rng);
     let problems: Vec<PlanProblem> = (0..512)
         .map(|_| PlanProblem::new(random(), random()))
         .collect();

@@ -555,11 +555,7 @@ fn replanning_while_moving_is_timed_about_as_fast_as_from_rest() {
     let cpu = Device::cpu(&robot).unwrap();
     let worlds = cpu.upload(&[World::default()]).unwrap();
     let mut rng = Rng::new(7);
-    let mut random = || -> Vec<f32> {
-        (0..n)
-            .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
-            .collect()
-    };
+    let mut random = || common::random_q(&robot, &mut rng);
     let problems: Vec<PlanProblem> = (0..16)
         .map(|_| PlanProblem::new(random(), random()))
         .collect();
@@ -622,11 +618,7 @@ fn paths_planned_from_a_moving_start_run_from_it() {
         let cpu = Device::cpu(&robot).unwrap();
         let worlds = cpu.upload(&[World::default()]).unwrap();
         let mut rng = Rng::new(17);
-        let mut random = || -> Vec<f32> {
-            (0..n)
-                .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
-                .collect()
-        };
+        let mut random = || common::random_q(&robot, &mut rng);
         let problems: Vec<PlanProblem> = (0..160)
             .map(|_| PlanProblem::new(random(), random()))
             .collect();

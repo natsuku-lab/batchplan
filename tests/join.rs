@@ -72,12 +72,6 @@ fn samples(robot: &Robot, path: &[f32]) -> Vec<f32> {
     trajectory.sample(500.0).unwrap().positions
 }
 
-/// The distance from `p` to the segment from `a` to `b`.
-fn off_segment(p: Vec3, a: Vec3, b: Vec3) -> f32 {
-    let t = ((p - a).dot(b - a) / (b - a).length_squared()).clamp(0.0, 1.0);
-    p.distance(a + (b - a) * t)
-}
-
 /// Seconds the paths take, each timed alone.
 fn duration(robot: &Robot, paths: &[Vec<f32>]) -> f32 {
     paths
@@ -120,7 +114,8 @@ fn joined_motions_turn_within_the_blend_and_finish_sooner() {
             let p = robot.ee_pose(q, Hand(0)).position;
             nearest = nearest.min(p.distance(corner));
             if p.distance(corner) > radius + 1e-4 {
-                let off = off_segment(p, start, corner).min(off_segment(p, corner, end));
+                let off =
+                    common::off_segment(p, start, corner).min(common::off_segment(p, corner, end));
                 assert!(off <= precision + 1e-4, "{name}: {off} m off the lines");
             }
         }
@@ -206,15 +201,10 @@ fn longer_sequences_never_finish_later_than_their_motions() {
         &Default::default(),
     )
     .unwrap();
-    let n = robot.dof();
     let device = Device::cpu(&robot).unwrap();
     let worlds = device.upload(&[World::default()]).unwrap();
     let mut rng = batchplan::rng::Rng::new(3);
-    let mut random = || -> Vec<f32> {
-        (0..n)
-            .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
-            .collect()
-    };
+    let mut random = || common::random_q(&robot, &mut rng);
     let mut sequences = vec![];
     for k in 0..60 {
         let stops: Vec<Vec<f32>> = std::iter::once(robot.default_q().to_vec())

@@ -1438,14 +1438,6 @@ const K: Intrinsics = Intrinsics {
     cy: 120.0,
 };
 
-/// A camera at `eye` looking at `target`, its image's x axis level.
-fn looking(eye: Vec3, target: Vec3) -> Pose {
-    let forward = (target - eye).normalize();
-    let right = forward.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
-    let down = forward.cross(right);
-    Pose::new(eye, Quat::from_mat3(&Mat3::from_cols(right, down, forward)))
-}
-
 /// What a camera at `eye` looking at `target` sees of `scene`: its points, those of `support`
 /// (an index into `scene`) marked as the support.
 fn seen(scene: &[Obstacle], support: &[usize], eye: Vec3, target: Vec3) -> Surface {
@@ -1454,7 +1446,7 @@ fn seen(scene: &[Obstacle], support: &[usize], eye: Vec3, target: Vec3) -> Surfa
 
 /// [`seen`], with every depth read off by up to `noise` (meters) either way.
 fn measured(scene: &[Obstacle], support: &[usize], eye: Vec3, target: Vec3, noise: f32) -> Surface {
-    let camera = looking(eye, target);
+    let camera = common::look_at(eye, target);
     let mut rng = Rng::new(11);
     let depth: Vec<f32> = (0..WIDTH * HEIGHT)
         .map(|i| {

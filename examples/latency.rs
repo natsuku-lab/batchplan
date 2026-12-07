@@ -63,10 +63,7 @@ fn main() -> Result<()> {
     )?;
     let n = panda.dof();
     let mut rng = Rng::new(3);
-    let mut random = |robot: &Robot| -> Vec<f32> {
-        let joints = robot.lower().iter().zip(robot.upper());
-        joints.map(|(&lo, &hi)| rng.range(lo, hi)).collect()
-    };
+    let mut random = |robot: &Robot| common::random_q(robot, &mut rng);
     for (kind, robot, push) in [
         ("no spheres", &bare, true),
         ("spheres, no push", &panda, false),

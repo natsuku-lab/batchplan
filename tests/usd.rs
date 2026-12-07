@@ -56,9 +56,7 @@ fn usd_follows_physics_conventions() {
         assert!((robot.upper()[0] - right).abs() < 1e-6 && (robot.upper()[1] - 0.05).abs() < 1e-7);
         let mut rng = Rng::new(9);
         for _ in 0..50 {
-            let q: Vec<f32> = (0..2)
-                .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
-                .collect();
+            let q = common::random_q(&robot, &mut rng);
             let (s, e) = (f64::from(q[0]), f64::from(q[1]) * 100.0);
             let base = t(0.0, 10.0, 0.0);
             // localPos1 = (-10, 0, 0): the body sits 10 cm from the joint along its x axis.
@@ -279,9 +277,7 @@ fn franka_usd_converted_from_our_urdf_matches_it() {
     let mut worst = 0.0f64;
     let mut q_all = vec![];
     for _ in 0..100 {
-        let q: Vec<f32> = (0..7)
-            .map(|j| rng.range(urdf.lower()[j], urdf.upper()[j]))
-            .collect();
+        let q = common::random_q(&urdf, &mut rng);
         for link in links {
             worst = worst.max(difference(
                 affine(usd.link_pose(&q, link).unwrap()),

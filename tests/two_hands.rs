@@ -2451,11 +2451,9 @@ fn what_an_object_is_set_on_stays_where_it_is() {
     // The devices agree on the collision gradient of a robot whose joint carries two branches
     // with joints of their own: each arm's forces reach the torso's joint apart from the other's.
     let mut rng = batchplan::rng::Rng::new(23);
-    let mut random = || -> Vec<f32> {
-        let joints = robot.lower().iter().zip(robot.upper());
-        joints.map(|(&lo, &hi)| rng.range(lo, hi)).collect()
-    };
-    let q: Vec<f32> = (0..200).flat_map(|_| random()).collect();
+    let q: Vec<f32> = (0..200)
+        .flat_map(|_| common::random_q(&robot, &mut rng))
+        .collect();
     let weights = batchplan::CollisionWeights {
         world: 1.0,
         self_collision: 1.0,

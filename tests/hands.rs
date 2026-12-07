@@ -454,9 +454,7 @@ fn over_the_wall(robot: &Robot, cpu: &Device) -> (World, Vec<PlanProblem>) {
     let mut rng = Rng::new(9);
     let (mut near, mut far) = (vec![], vec![]);
     while near.len() < 24 || far.len() < 24 {
-        let q: Vec<f32> = (0..n)
-            .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
-            .collect();
+        let q = common::random_q(robot, &mut rng);
         let hand = robot.ee_pose(&q, Hand(0)).position;
         // Below the wall's top and across from its middle, on either side.
         let (side_near, side_far) = (

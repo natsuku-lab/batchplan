@@ -17,12 +17,6 @@ fn panda() -> Robot {
     common::panda().unwrap()
 }
 
-fn random_q(robot: &Robot, rng: &mut Rng) -> Vec<f32> {
-    (0..robot.dof())
-        .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
-        .collect()
-}
-
 /// Flange pose from Franka's published modified-DH table, independent of the URDF parser.
 fn franka_dh_flange(q: &[f32]) -> (DMat3, DVec3) {
     let table = [
@@ -51,7 +45,7 @@ fn fk_matches_franka_dh_parameters() {
     assert_eq!(robot.dof(), 7);
     let mut rng = Rng::new(7);
     for _ in 0..200 {
-        let q = random_q(&robot, &mut rng);
+        let q = common::random_q(&robot, &mut rng);
         let pose = robot.link_pose(&q, "panda_link8").unwrap();
         let (r, p) = franka_dh_flange(&q);
         assert!(
@@ -202,7 +196,7 @@ fn collision_gradient_matches_finite_differences() {
     let worlds = cpu.upload(&worlds).unwrap();
     let mut checked = 0;
     for trial in 0..400 {
-        let q = random_q(&robot, &mut rng);
+        let q = common::random_q(&robot, &mut rng);
         let world = WorldId(trial % 8);
         let e = cpu.evaluate(&worlds, &[world], &q, &w).unwrap();
         if e.cost[0] < 1e-3 {
@@ -243,7 +237,7 @@ fn ik_reaches_targets_from_collision_free_configurations() {
     let empty = cpu.upload(&[World::default()]).unwrap();
     let mut problems = vec![];
     while problems.len() < 64 {
-        let q = random_q(&robot, &mut rng);
+        let q = common::random_q(&robot, &mut rng);
         if cpu
             .evaluate(&empty, &[WorldId(0)], &q, &CollisionWeights::NONE)
             .unwrap()
