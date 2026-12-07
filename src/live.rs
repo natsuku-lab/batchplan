@@ -664,44 +664,48 @@ impl Hit {
     }
 }
 
-/// How [`servo`] moves the hand.
-#[derive(Clone, Debug)]
-pub struct ServoOptions {
-    /// The hand that moves.
-    pub hand: Hand,
-    /// The control period (seconds): 10 ms.
-    pub dt: f32,
-    /// Gain from the pose's error to the hand's velocity (1/s): 4.
-    pub gain: f32,
-    /// Caps on the hand's speed (m/s) and on how fast it turns (rad/s): 0.1 and 0.5.
-    pub linear: f32,
-    /// See `linear`.
-    pub angular: f32,
-    /// The least damping of the least-squares solve: 0.05. Along a direction the arm moves the
-    /// hand in weakly, with singular value `s`, the solve gives the hand `s² / (s² + damping²)` of
-    /// the motion asked, so more damping reads steps near a singular pose as
-    /// [`ServoStatus::Stalled`] sooner, with the hand still creeping on. The hand's weakest
-    /// direction is damped by more where the joints could not follow what this much asks along
-    /// it: by the least that keeps the speed asked of them within their velocity limits, and its
-    /// change within their acceleration and jerk limits, on the way into the singular pose. So
-    /// with a fifth of this a step away from singular poses is nearly the undamped one, and the
-    /// arms tried (two Pandas, a UR5e, chains with a slide and with a mimic follower) still come
-    /// to rest at full stretch toward a target out of reach, stalled once; crossing a singular
-    /// pose the hand can pass its speed caps for some steps, by up to 1.3 times. With none at all
-    /// the solve is singular at a singular pose: the status changes back and forth there, hundreds
-    /// of times on some reaches, and the hand passes its caps by up to 2.4 times.
-    pub damping: f32,
+/// Gain from the pose's error to the hand's velocity (1/s).
+const GAIN: f32 = 4.0;
+/// Caps on the hand's speed (m/s) and on how fast it turns (rad/s).
+const LINEAR: f32 = 0.1;
+const ANGULAR: f32 = 0.5;
+/// The least damping of the least-squares solve. Along a direction the arm moves the hand in
+/// weakly, with singular value `s`, the solve gives the hand `s² / (s² + damping²)` of the motion
+/// asked, so more damping reads steps near a singular pose as [`ServoStatus::Stalled`] sooner,
+/// with the hand still creeping on. The hand's weakest direction is damped by more where the
+/// joints could not follow what this much asks along it: by the least that keeps the speed asked
+/// of them within their velocity limits, and its change within their acceleration and jerk
+/// limits, on the way into the singular pose. So with a fifth of this a step away from singular
+/// poses is nearly the undamped one, and the arms tried (two Pandas, a UR5e, chains with a slide
+/// and with a mimic follower) still come to rest at full stretch toward a target out of reach,
+/// stalled once; crossing a singular pose the hand can pass its speed caps for some steps, by up
+/// to 1.3 times. With none at all the solve is singular at a singular pose: the status changes
+/// back and forth there, hundreds of times on some reaches, and the hand passes its caps by up to
+/// 2.4 times.
+const DAMPING: f32 = 0.05;
+
+/// What a servo step runs with: the hand that moves, the control period (seconds), and the
+/// constants above, which the crate's tests vary.
+#[derive(Clone, Copy, Debug)]
+struct ServoSettings {
+    hand: Hand,
+    dt: f32,
+    gain: f32,
+    linear: f32,
+    angular: f32,
+    damping: f32,
 }
 
-impl Default for ServoOptions {
-    fn default() -> Self {
+impl ServoSettings {
+    /// Hand `hand`'s settings at a control period of `dt`, the constants as they are.
+    fn new(hand: Hand, dt: f32) -> Self {
         Self {
-            hand: Hand(0),
-            dt: 0.01,
-            gain: 4.0,
-            linear: 0.1,
-            angular: 0.5,
-            damping: 0.05,
+            hand,
+            dt,
+            gain: GAIN,
+            linear: LINEAR,
+            angular: ANGULAR,
+            damping: DAMPING,
         }
     }
 }
@@ -766,12 +770,12 @@ pub struct ServoStep {
     pub status: ServoStatus,
     /// The hand's distance from the target's position before the step (meters).
     pub error: f32,
-    /// What it slows or halts for, nearest first: what the robot comes within `slow_within` of
-    /// at the configuration that comes nearest on the braking path that decided it, from the state
-    /// it would command at full speed ([`Device::contacts`]); at a graze, within 0.1 mm more, as
-    /// a GPU device's clearances and its CPU threads' may differ. Pairs of the robot's own links
-    /// only where they halted it, at contact; otherwise only the world's obstacles. Empty for a
-    /// step that does neither.
+    /// What it slows or halts for, nearest first: what the robot comes within 2 cm of at the
+    /// configuration that comes nearest on the braking path that decided it, from the state it
+    /// would command at full speed ([`Device::contacts`]); at a graze, within 0.1 mm more, as a GPU
+    /// device's clearances and its CPU threads' may differ. Pairs of the robot's own links only
+    /// where they halted it, at contact; otherwise only the world's obstacles. Empty for a step
+    /// that does neither.
     pub contacts: Vec<Contact>,
 }
 
@@ -793,20 +797,37 @@ const AT_REST: f32 = 1e-3;
 /// joints turning back and a reach to near full stretch, which keeps more than a quarter.
 const STUCK: f32 = 1e-2;
 
-/// One servo step from `state` toward the hand at `target`, in world `world` of `worlds`: the
-/// joint state that best follows the hand velocity the pose's error asks for, within the joints'
-/// velocity, acceleration and jerk limits. It is slowed where braking from that state would bring
-/// the robot near an obstacle and braked to rest where it would bring it within `halt_within`,
-/// and each joint brakes in time to rest within its range. A step that slows or halts lists what
-/// for ([`ServoStep::contacts`]); one whose free joints give the hand under a hundredth of the
-/// motion asked is [`ServoStatus::Stalled`].
+/// One servo step of hand `hand` from `state` toward `target`, in world `world` of `worlds`: the
+/// joint state to command for the next `dt` seconds that best follows the hand velocity the pose's
+/// error asks for, within the joints' velocity, acceleration and jerk limits. `dt` is the period
+/// the caller's loop runs at: a step takes its joints that far along, so a loop that runs more
+/// often than it says moves the hand faster than its caps. The hand moves at 4 times the pose's
+/// error per second, within 0.1 m/s and 0.5 rad/s. It is slowed where braking from that state
+/// would bring the robot within 2 cm of an obstacle and braked to rest where it would bring it
+/// within 2 mm, and each joint brakes in time to rest within its range. A step that slows or halts
+/// lists what for ([`ServoStep::contacts`]); one whose free joints give the hand under a hundredth
+/// of the motion asked is [`ServoStatus::Stalled`].
 pub fn servo(
     device: &Device,
     worlds: &Worlds,
     world: WorldId,
     state: &JointState,
+    hand: Hand,
     target: Pose,
-    o: &ServoOptions,
+    dt: f32,
+) -> Result<ServoStep> {
+    let o = ServoSettings::new(hand, dt);
+    servo_with(device, worlds, world, state, target, &o)
+}
+
+/// [`servo`] with settings `o`.
+fn servo_with(
+    device: &Device,
+    worlds: &Worlds,
+    world: WorldId,
+    state: &JointState,
+    target: Pose,
+    o: &ServoSettings,
 ) -> Result<ServoStep> {
     let robot = device.robot();
     let n = robot.dof();
@@ -833,18 +854,9 @@ pub fn servo(
         robot.hands()
     );
     ensure_input!(
-        o.dt > 0.0 && o.dt.is_finite() && o.gain > 0.0 && o.gain.is_finite(),
-        "servo needs a finite positive period and gain, got {} s and {}",
-        o.dt,
-        o.gain
-    );
-    ensure_input!(
-        o.linear > 0.0 && o.angular > 0.0 && o.damping >= 0.0 && o.damping.is_finite(),
-        "servo needs positive speed caps and a finite damping of at least 0, got {} m/s, {} rad/s \
-         and {}",
-        o.linear,
-        o.angular,
-        o.damping
+        o.dt > 0.0 && o.dt.is_finite(),
+        "servo needs a finite positive period, got {} s",
+        o.dt
     );
     let q = &state.position;
     let pose = robot.ee_pose(q, o.hand);
@@ -929,7 +941,7 @@ pub fn servo(
 /// The state at full speed toward `twist` from `state`: the one [`command`] gives for the joint
 /// velocities that best move the hand at `twist` within what each joint may be asked
 /// ([`in_place_of`]), none at the target; and the [`share`] of `twist` they give the hand (`None`
-/// at the target). Out of line, so the solve's buffers take no room in [`servo`]'s frame.
+/// at the target). Out of line, so the solve's buffers take no room in [`servo_with`]'s frame.
 // With it, `slowed_for` and `joint_step` left to the compiler, the `servo_step` example's steps
 // without spheres took 1% to 2% longer on an M3 Max and its slowing steps 1% on a Ryzen AI Max+
 // 395, at one codegen unit; at sixteen, none.
@@ -939,7 +951,7 @@ fn full_speed(
     state: &JointState,
     twist: [f32; 6],
     at_target: bool,
-    o: &ServoOptions,
+    o: &ServoSettings,
 ) -> (JointState, Option<f32>) {
     let mut qdot = vec![0.0; robot.dof()];
     if at_target {
@@ -1042,7 +1054,7 @@ fn share(jacobian: &[f32], qdot: &[f32], twist: &[f32; 6]) -> Option<f32> {
     Some(along / asked)
 }
 
-/// What a step slows or halts for: what the robot comes within `slow_within` of at the
+/// What a step slows or halts for: what the robot comes within [`SLOW_WITHIN`] of at the
 /// configuration of `path`, the braking path from the state it would command at full speed, that
 /// comes nearest: by its clearances `world`, or where the robot's own links halt it, the lesser of
 /// those and `own`. Out of line, since most steps do neither, as [`full_speed`] says.
@@ -1230,4 +1242,162 @@ fn braking_distance(v: f32, a: f32, amax: f32, jmax: f32, dt: f32) -> f32 {
         2.0 * (v1 / jmax).sqrt()
     };
     v1 * dt + v1 * push / jmax + v1 * brake / 2.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixtures;
+    use crate::robot::RobotOptions;
+    use crate::world::World;
+
+    /// The crate's Panda ([`fixtures::panda_options`]) with its 10 cm tool frame as the hand and
+    /// the ready pose as its default configuration.
+    fn panda_options() -> RobotOptions {
+        let ready = [0.0, -1.3, 0.0, -2.5, 0.0, 1.5, 0.8].iter().enumerate();
+        RobotOptions {
+            ee_links: vec!["ee_link".into()],
+            default_q: ready
+                .map(|(k, &q)| (format!("panda_joint{}", k + 1), q))
+                .collect(),
+            ..fixtures::panda_options()
+        }
+    }
+
+    fn panda() -> Robot {
+        Robot::load(fixtures::PANDA, &panda_options()).unwrap()
+    }
+
+    /// The Panda with every joint locked where its default configuration has it, the fingers
+    /// open, but `free`, and where that starts.
+    fn panda_moving_only(free: &str) -> (Robot, Vec<f32>) {
+        let mut options = panda_options();
+        let ready = std::mem::take(&mut options.default_q);
+        options.lock_joints.extend(ready);
+        let start = options
+            .lock_joints
+            .remove(free)
+            .expect("a joint of the Panda");
+        let robot = Robot::load(fixtures::PANDA, &options).unwrap();
+        (robot, vec![start])
+    }
+
+    /// Steps of hand 0 with `o` from `start`, at rest, toward `target` in an empty world, until
+    /// one arrives, at most `count`.
+    fn steps(
+        robot: &Robot,
+        start: &[f32],
+        target: Pose,
+        count: usize,
+        o: &ServoSettings,
+    ) -> Vec<ServoStep> {
+        let device = Device::cpu(robot).unwrap();
+        let worlds = device.upload(&[World::default()]).unwrap();
+        let mut state = JointState {
+            position: start.to_vec(),
+            ..JointState::new(start.len())
+        };
+        let mut steps = vec![];
+        for _ in 0..count {
+            let step = servo_with(&device, &worlds, WorldId(0), &state, target, o).unwrap();
+            state = step.state.clone();
+            let arrived = step.status == ServoStatus::Arrived;
+            steps.push(step);
+            if arrived {
+                break;
+            }
+        }
+        steps
+    }
+
+    /// Without damping, the solve's task-space identity does not hold where the hand's Jacobian
+    /// is singular: what the joints give the hand is measured from the Jacobian instead. A finger
+    /// alone cannot move the hand toward a target ahead of it, nor the wrist's roll alone one above
+    /// it.
+    #[test]
+    fn servo_without_damping_stalls_where_the_joints_cannot_move_the_hand() {
+        let undamped = ServoSettings {
+            damping: 0.0,
+            ..ServoSettings::new(Hand(0), 0.01)
+        };
+        // A finger the fixture locks, the first by name.
+        let finger = fixtures::panda_options().lock_joints.into_keys().min();
+        let finger = finger.expect("the fixture locks the fingers");
+        for (joint, toward) in [
+            (finger.as_str(), Vec3::new(0.05, 0.0, 0.0)),
+            ("panda_joint7", Vec3::new(0.0, 0.0, 0.1)),
+        ] {
+            let (robot, start) = panda_moving_only(joint);
+            let hand = robot.ee_pose(&start, Hand(0));
+            let target = Pose::new(hand.position + toward, hand.rotation);
+            let steps = steps(&robot, &start, target, 200, &undamped);
+            for (k, step) in steps.iter().enumerate() {
+                assert_eq!(step.status, ServoStatus::Stalled, "{joint}, step {k}");
+            }
+        }
+    }
+
+    /// A fortieth of the gain: its last millimeters ask joint speeds under rest's, and every step
+    /// until it arrives is normal.
+    #[test]
+    fn a_slow_approach_is_normal_until_it_arrives() {
+        let robot = panda();
+        let start = robot.default_q().to_vec();
+        let hand = robot.ee_pose(&start, Hand(0));
+        let slow = ServoSettings {
+            gain: 0.1,
+            ..ServoSettings::new(Hand(0), 0.01)
+        };
+        let target = Pose::new(hand.position + Vec3::new(0.03, 0.02, -0.02), hand.rotation);
+        let steps = steps(&robot, &start, target, 6000, &slow);
+        let (last, before) = steps.split_last().unwrap();
+        assert_eq!(last.status, ServoStatus::Arrived, "it arrives");
+        assert!(
+            before.iter().all(|s| s.status == ServoStatus::Normal),
+            "{:?}",
+            before.iter().map(|s| &s.status).collect::<Vec<_>>()
+        );
+    }
+
+    /// With a fifth of the damping, a servo toward a target out of reach stretches out and stalls
+    /// there once, the hand never backing away: near the singular pose the solve's weakest
+    /// direction is damped by what the joints can follow. Without that they arrive at full stretch
+    /// too fast to stop, the solve turns over and the hand swings back 0.29 m.
+    #[test]
+    fn servo_with_little_damping_stalls_once_short_of_a_target_out_of_reach() {
+        let robot = panda();
+        let start = robot.default_q().to_vec();
+        let hand = robot.ee_pose(&start, Hand(0));
+        let target = Pose::new(hand.position + Vec3::new(1.5, 0.0, 0.0), hand.rotation);
+        let o = ServoSettings {
+            damping: 0.01,
+            ..ServoSettings::new(Hand(0), 0.01)
+        };
+        let steps = steps(&robot, &start, target, 2500, &o);
+        let stalled = steps
+            .iter()
+            .position(|s| s.status == ServoStatus::Stalled)
+            .expect("it stalls");
+        assert!(
+            steps[..stalled]
+                .iter()
+                .all(|s| s.status == ServoStatus::Normal)
+                && steps[stalled..]
+                    .iter()
+                    .all(|s| s.status == ServoStatus::Stalled),
+            "normal, then stalled from step {stalled} on"
+        );
+        // The hand never backs away from the target: by no more than the default damping's run is
+        // held to at its end.
+        let mut least = f32::INFINITY;
+        for (k, step) in steps.iter().enumerate() {
+            least = least.min(step.error);
+            assert!(
+                step.error - least < 1e-4,
+                "step {k}: {} m away, having come {least} m near",
+                step.error
+            );
+        }
+        assert!(least > 0.5, "the target is out of reach: {least} m");
+    }
 }

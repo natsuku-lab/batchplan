@@ -10,7 +10,7 @@ api_rows = 368
 public_fields = 450
 
 # fields docs/api.md lists of the `*Options` structs and `GripperCalibration`
-options_fields = 97
+options_fields = 91
 
 # lines of code: not blank once comments and strings' contents are left out
 code_lines = 43587

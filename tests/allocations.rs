@@ -16,7 +16,7 @@ use batchplan::{
     AttachedObject, Inertial, JointState, Obstacle, Robot, SphereOptions, TorqueOptions,
 };
 #[cfg(feature = "plan")]
-use batchplan::{Device, Hand, PlanOptions, Pose, ServoOptions, ServoStatus, World, WorldId};
+use batchplan::{Device, Hand, PlanOptions, Pose, ServoStatus, World, WorldId};
 
 struct Counting;
 
@@ -92,8 +92,8 @@ fn a_normal_servo_step_allocates_as_before_it_named_contacts() {
         position: start,
         ..JointState::new(robot.dof())
     };
-    let o = ServoOptions::default();
-    let step = || batchplan::servo(&device, &worlds, WorldId(0), &state, target, &o).unwrap();
+    let step =
+        || batchplan::servo(&device, &worlds, WorldId(0), &state, Hand(0), target, 0.01).unwrap();
     assert_eq!(step().status, ServoStatus::Normal);
     let made = allocations(|| drop(step()));
     // 32, counted before steps that slow or halt named what for and steps at rest could stall: what

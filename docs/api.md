@@ -371,6 +371,7 @@ Guide: [placing.md](placing.md).
 | `RestProblem` | One object `rests_on` sets down, on one of the call's surfaces. Fields: `object`, `surface`, `rotation`, `near`. |
 | `RestProblem::new(object, surface)` | `object` set down upright, as it stands in its own frame, on surface `surface`. Guide: [rests on what cameras see](placing.md#rests-on-what-cameras-see). |
 | `RestOptions` | How `rests_on` sets objects down. Fields: `turns`, `spacing`, `tipping`, `look_closer`, `seen_from_above_holds`. |
+| `RestOptions::TOUCHING` | The width of the cells `rests_on` and `falls_into` read a support in, each with its highest point, and how near under the object a support point counts as touching it (meters): 2 mm. |
 | `Rest` | A rest `rests_on` found. Fields: `pose`, `support`, `tipping`, `cost`. |
 | `rests_on(device, problems, surfaces, o)` | Rests of each of `problems`, in their order: poses of the problem's object where it rests on its surface's `object` points, the support it may touch (empty: every point is), clear of every other point by 1 cm and under none: what is under a point that is not the support's is taken as solid too, so nothing rests under a shelf that is not flagged, however high it is. Guide: [rests on what cameras see](placing.md#rests-on-what-cameras-see). |
 | `RestFailure` | Why a problem of `rests_on` has no rest (`rest_failures`): how near the search came. Variants: `Unsupported`, `Unheld`, `Tips`, `Blocked`. |
@@ -416,10 +417,9 @@ Guide: [planning.md](planning.md#live-motion).
 | `Follower::trajectory()` | The trajectory it follows now. |
 | `Follower::began()` | When the trajectory it follows now began (seconds, on the caller's clock). |
 | `Follower::tick(device, worlds, now, measured)` | The state to command at `now`, given the state the robot was `measured` in, if known. |
-| `ServoOptions` | How `servo` moves the hand. Fields: `hand`, `dt`, `gain`, `linear`, `angular`, `damping`. |
 | `ServoStatus` | What a servo step did. Variants: `Normal`, `Slowing`, `Halted`, `Arrived`, `Stalled`. |
 | `ServoStep` | One servo step: the state to command next, what the step did, and how far the hand is from the target (meters). Fields: `state`, `status`, `error`, `contacts`. |
-| `servo(device, worlds, world, state, target, o)` | One servo step from `state` toward the hand at `target`, in world `world` of `worlds`: the joint state that best follows the hand velocity the pose's error asks for, within the joints' velocity, acceleration and jerk limits. |
+| `servo(device, worlds, world, state, hand, target, dt)` | One servo step of hand `hand` from `state` toward `target`, in world `world` of `worlds`: the joint state to command for the next `dt` seconds that best follows the hand velocity the pose's error asks for, within the joints' velocity, acceleration and jerk limits. |
 
 ## Shared types
 

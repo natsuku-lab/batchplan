@@ -7,8 +7,7 @@
 //! stops and replans with it in the hand; servo steps slow and halt before a wall without entering
 //! it, naming it, reach a free target and brake joints before their ends, within the limits; they
 //! are stalled short of a target out of reach and where only a joint at its range end could turn
-//! the hand, and not on the first steps from rest, on a slow approach, near full stretch or while
-//! joints reverse.
+//! the hand, and not on the first steps from rest, near full stretch or while joints reverse.
 
 #[path = "../examples/common/mod.rs"]
 mod common;
@@ -19,8 +18,8 @@ use batchplan::{
     AttachedObject, CollisionModel, CollisionWeights, Contact, Device, Error, FollowStatus,
     Follower, FollowerOptions, Hand, HandConstraint, HandSpeed, Held, JointState, Keeps, Obstacle,
     ObstacleId, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, RobotPart, SdfGrid,
-    ServoOptions, ServoStatus, Shape, SphereOptions, ToolPath, ToolPathOptions, Trajectory, World,
-    WorldId, WorldPart, Worlds,
+    ServoStatus, ServoStep, Shape, SphereOptions, Timing, ToolPath, ToolPathOptions, Trajectory,
+    World, WorldId, WorldPart, Worlds,
 };
 
 const DT: f32 = 0.02;
@@ -32,6 +31,9 @@ const TO: [f32; 7] = [1.2, -0.4, 0.3, -2.0, 0.3, 1.9, 0.5];
 /// Options of a follower that replans, for the trajectories from `plan` these tests follow.
 /// The clearance a servo slows for (meters), where the hand would come to rest.
 const SLOW_WITHIN: f32 = 0.02;
+
+/// The control period of the servo's steps (seconds).
+const SERVO_DT: f32 = 0.01;
 
 fn replans() -> FollowerOptions {
     FollowerOptions {
@@ -234,6 +236,11 @@ fn with_no_time_to_replan_the_robot_stops_before_the_box() {
     }
 }
 
+/// A servo step of hand 0 from `state` toward `target` in world 0 of `worlds`.
+fn servo_step(device: &Device, worlds: &Worlds, state: &JointState, target: Pose) -> ServoStep {
+    batchplan::servo(device, worlds, WorldId(0), state, Hand(0), target, SERVO_DT).unwrap()
+}
+
 /// Servo steps from `start` toward `target` until it arrives or rests, at most `steps` of them:
 /// the states commanded, and each step's status and contacts.
 fn servo_until(
@@ -243,7 +250,6 @@ fn servo_until(
     target: Pose,
     steps: usize,
 ) -> (Vec<JointState>, Vec<ServoStatus>, Vec<Vec<Contact>>) {
-    let o = ServoOptions::default();
     let mut state = JointState {
         position: start.to_vec(),
         ..JointState::new(start.len())
@@ -251,7 +257,7 @@ fn servo_until(
     let (mut states, mut statuses, mut contacts) = (vec![state.clone()], vec![], vec![]);
     let mut still = 0;
     for _ in 0..steps {
-        let step = batchplan::servo(device, worlds, WorldId(0), &state, target, &o).unwrap();
+        let step = servo_step(device, worlds, &state, target);
         state = step.state;
         states.push(state.clone());
         statuses.push(step.status.clone());
@@ -341,9 +347,8 @@ fn servo_toward_a_wall(robot: &Robot) {
         reached.x > hand.position.x + 0.03,
         "it moved toward the wall: {reached}"
     );
-    within_limits(robot, &states, ServoOptions::default().dt);
+    within_limits(robot, &states, SERVO_DT);
     // Each step that slows or halts names the wall, and a link of the arm, nearest first.
-    let o = ServoOptions::default();
     let slowed =
         |s: &ServoStatus| matches!(s, ServoStatus::Slowing { .. } | ServoStatus::Halted { .. });
     assert!(statuses.iter().any(slowed), "{statuses:?}");
@@ -371,7 +376,7 @@ fn servo_toward_a_wall(robot: &Robot) {
                 &CollisionWeights::NONE,
             )
             .unwrap();
-        let step = batchplan::servo(&device, &worlds, WorldId(0), &state, hand, &o).unwrap();
+        let step = servo_step(&device, &worlds, &state, hand);
         if e.world_clearance[0] < SLOW_WITHIN {
             near += 1;
             assert_eq!(step.status, ServoStatus::Normal);
@@ -379,7 +384,7 @@ fn servo_toward_a_wall(robot: &Robot) {
         }
         state = step.state;
     }
-    assert!(near > 0, "it backs off from within slow_within of the wall");
+    assert!(near > 0, "it backs off from within SLOW_WITHIN of the wall");
 }
 
 #[test]
@@ -414,7 +419,7 @@ fn servo_reaches_a_free_target_within_the_limits() {
     assert!(!statuses.contains(&ServoStatus::Stalled), "{statuses:?}");
     let reached = robot.ee_pose(&states.last().unwrap().position, Hand(0));
     assert!(reached.position.distance(target.position) < 1e-3);
-    within_limits(&robot, &states, ServoOptions::default().dt);
+    within_limits(&robot, &states, SERVO_DT);
 }
 
 #[test]
@@ -463,7 +468,7 @@ fn servo_brakes_a_joint_before_the_end_of_its_range() {
         ends.count() > 0,
         "a joint reaches the end of its range: {last:?}"
     );
-    within_limits(&robot, &states, ServoOptions::default().dt);
+    within_limits(&robot, &states, SERVO_DT);
 }
 
 /// The speed under which `servo` takes a joint to be nearly at rest (rad/s).
@@ -477,7 +482,6 @@ fn servo_stalls_short_of_a_target_out_of_reach_and_stays_stalled() {
     let start = robot.default_q().to_vec();
     let hand = robot.ee_pose(&start, Hand(0));
     let target = Pose::new(hand.position + Vec3::new(1.5, 0.0, 0.0), hand.rotation);
-    let o = ServoOptions::default();
     let mut state = JointState {
         position: start,
         ..JointState::new(robot.dof())
@@ -486,7 +490,7 @@ fn servo_stalls_short_of_a_target_out_of_reach_and_stays_stalled() {
     // Stretched out after about 7 s, its joints give the hand a falling share of the motion asked,
     // under a hundredth after about 13 s, while it still creeps on.
     for _ in 0..2000 {
-        let step = batchplan::servo(&device, &worlds, WorldId(0), &state, target, &o).unwrap();
+        let step = servo_step(&device, &worlds, &state, target);
         state = step.state.clone();
         states.push(state.clone());
         steps.push(step);
@@ -515,7 +519,7 @@ fn servo_stalls_short_of_a_target_out_of_reach_and_stays_stalled() {
         "it ends {last} m away, came {least} m near"
     );
     assert!(last > 0.5, "the target is out of reach: {last} m");
-    within_limits(&robot, &states, o.dt);
+    within_limits(&robot, &states, SERVO_DT);
 }
 
 /// Normal while the joint still turns toward the target, decelerating into the end of its range,
@@ -556,7 +560,7 @@ fn servo_stalls_where_only_a_joint_at_its_range_end_could_turn_the_hand() {
         robot.upper()[0] - last.position[0] < 0.01,
         "it turned to the end of its range: {last:?}"
     );
-    within_limits(&robot, &states, ServoOptions::default().dt);
+    within_limits(&robot, &states, SERVO_DT);
 }
 
 #[test]
@@ -571,16 +575,13 @@ fn servo_from_rest_toward_a_reachable_target_is_not_stalled() {
         Quat::from_rotation_z(0.2) * hand.rotation,
     );
     for dt in [0.01, 0.001] {
-        let o = ServoOptions {
-            dt,
-            ..Default::default()
-        };
         let mut state = JointState {
             position: start.clone(),
             ..JointState::new(robot.dof())
         };
         for k in 0..10 {
-            let step = batchplan::servo(&device, &worlds, WorldId(0), &state, target, &o).unwrap();
+            let step = batchplan::servo(&device, &worlds, WorldId(0), &state, Hand(0), target, dt)
+                .unwrap();
             assert_eq!(step.status, ServoStatus::Normal, "dt {dt}, step {k}");
             let speed = step
                 .state
@@ -626,18 +627,13 @@ fn servo_turned_back_while_braking_into_a_range_end_is_not_stalled() {
     let hand = robot.ee_pose(&start, Hand(0));
     let ahead = Pose::new(hand.position, hand.rotation * Quat::from_rotation_z(3.0));
     let back = Pose::new(hand.position, hand.rotation * Quat::from_rotation_z(-0.5));
-    let o = ServoOptions::default();
     let mut states = vec![JointState {
         position: start,
         ..JointState::new(1)
     }];
     for _ in 0..470 {
         let last = states.last().unwrap();
-        states.push(
-            batchplan::servo(&device, &worlds, WorldId(0), last, ahead, &o)
-                .unwrap()
-                .state,
-        );
+        states.push(servo_step(&device, &worlds, last, ahead).state);
     }
     // Asked on at its speed cap, it slows only where it brakes for the end of its range.
     let upper = robot.upper()[0];
@@ -654,7 +650,7 @@ fn servo_turned_back_while_braking_into_a_range_end_is_not_stalled() {
         let mut state = states[k].clone();
         let mut statuses = vec![];
         for _ in 0..3000 {
-            let step = batchplan::servo(&device, &worlds, WorldId(0), &state, back, &o).unwrap();
+            let step = servo_step(&device, &worlds, &state, back);
             state = step.state;
             statuses.push(step.status);
             if statuses.last() == Some(&ServoStatus::Arrived) {
@@ -673,46 +669,14 @@ fn servo_turned_back_while_braking_into_a_range_end_is_not_stalled() {
     }
 }
 
-/// Without damping, the solve's task-space identity does not hold where the hand's Jacobian is
-/// singular: what the joints give the hand is measured from the Jacobian instead. A finger alone
-/// cannot move the hand toward a target ahead of it, nor the wrist's roll alone one above it.
-#[test]
-fn servo_without_damping_stalls_where_the_joints_cannot_move_the_hand() {
-    let undamped = ServoOptions {
-        damping: 0.0,
-        ..Default::default()
-    };
-    for (joint, toward) in [
-        ("panda_finger_joint1", Vec3::new(0.05, 0.0, 0.0)),
-        ("panda_joint7", Vec3::new(0.0, 0.0, 0.1)),
-    ] {
-        let (robot, start) = panda_moving_only(&[joint]);
-        let device = Device::cpu(&robot).unwrap();
-        let worlds = device.upload(&[World::default()]).unwrap();
-        let hand = robot.ee_pose(&start, Hand(0));
-        let target = Pose::new(hand.position + toward, hand.rotation);
-        let mut state = JointState {
-            position: start,
-            ..JointState::new(1)
-        };
-        for k in 0..200 {
-            let step =
-                batchplan::servo(&device, &worlds, WorldId(0), &state, target, &undamped).unwrap();
-            assert_eq!(step.status, ServoStatus::Stalled, "{joint}, step {k}");
-            state = step.state;
-        }
-    }
-}
-
 /// From random configurations of the Panda with two of its links a little apart, the first that
-/// slows for a ball ahead of the hand while those links are within `slow_within` of each other:
+/// slows for a ball ahead of the hand while those links are within `SLOW_WITHIN` of each other:
 /// its steps that slow list the ball, not the robot's own links, which only halt a step.
 #[test]
 fn a_step_slowed_for_an_obstacle_lists_it_and_not_the_robots_own_links() {
     let robot = common::panda().unwrap();
     let device = Device::cpu(&robot).unwrap();
     let free = device.upload(&[World::default()]).unwrap();
-    let o = ServoOptions::default();
     let mut rng = Rng::new(11);
     let own = |c: &Contact| matches!(c, Contact::SelfCollision { .. });
     for _ in 0..4000 {
@@ -740,7 +704,7 @@ fn a_step_slowed_for_an_obstacle_lists_it_and_not_the_robots_own_links() {
         let mut exercised = false;
         let mut slowing = vec![];
         for _ in 0..300 {
-            let step = batchplan::servo(&device, &worlds, WorldId(0), &state, target, &o).unwrap();
+            let step = servo_step(&device, &worlds, &state, target);
             if matches!(step.status, ServoStatus::Slowing { .. }) {
                 let at = device
                     .contacts(&worlds, &[WorldId(0)], &state.position, SLOW_WITHIN, &[])
@@ -791,13 +755,12 @@ fn a_step_halted_by_the_robots_own_links_lists_them() {
         })
         .expect("folded in, the hand touches the shoulder");
     let target = robot.ee_pose(&touching, Hand(0));
-    let o = ServoOptions::default();
     let mut state = JointState {
         position: start,
         ..JointState::new(robot.dof())
     };
     for _ in 0..3000 {
-        let step = batchplan::servo(&device, &worlds, WorldId(0), &state, target, &o).unwrap();
+        let step = servo_step(&device, &worlds, &state, target);
         if matches!(step.status, ServoStatus::Halted { .. }) {
             let own = matches!(step.contacts.first(), Some(Contact::SelfCollision { distance, .. }) if *distance <= 0.0);
             assert!(own, "{:?}", step.contacts);
@@ -808,15 +771,13 @@ fn a_step_halted_by_the_robots_own_links_lists_them() {
     panic!("the hand never reaches its own shoulder");
 }
 
-/// Servo steps with `o` from `start` toward `target` until it arrives, at most `steps`: their
-/// statuses.
+/// Servo steps from `start` toward `target` until it arrives, at most `steps`: their statuses.
 fn servo_statuses(
     device: &Device,
     worlds: &Worlds,
     start: &[f32],
     target: Pose,
     steps: usize,
-    o: &ServoOptions,
 ) -> Vec<ServoStatus> {
     let mut state = JointState {
         position: start.to_vec(),
@@ -824,7 +785,7 @@ fn servo_statuses(
     };
     let mut statuses = vec![];
     for _ in 0..steps {
-        let step = batchplan::servo(device, worlds, WorldId(0), &state, target, o).unwrap();
+        let step = servo_step(device, worlds, &state, target);
         state = step.state;
         statuses.push(step.status);
         if statuses.last() == Some(&ServoStatus::Arrived) {
@@ -832,28 +793,6 @@ fn servo_statuses(
         }
     }
     statuses
-}
-
-#[test]
-fn a_slow_approach_is_normal_until_it_arrives() {
-    let robot = common::panda().unwrap();
-    let device = Device::cpu(&robot).unwrap();
-    let worlds = device.upload(&[World::default()]).unwrap();
-    let start = robot.default_q().to_vec();
-    let hand = robot.ee_pose(&start, Hand(0));
-    // A fortieth of the default gain: its last millimeters ask joint speeds under rest's.
-    let o = ServoOptions {
-        gain: 0.1,
-        ..Default::default()
-    };
-    let target = Pose::new(hand.position + Vec3::new(0.03, 0.02, -0.02), hand.rotation);
-    let statuses = servo_statuses(&device, &worlds, &start, target, 6000, &o);
-    let (last, before) = statuses.split_last().unwrap();
-    assert_eq!(*last, ServoStatus::Arrived);
-    assert!(
-        before.iter().all(|s| *s == ServoStatus::Normal),
-        "{before:?}"
-    );
 }
 
 #[test]
@@ -866,8 +805,7 @@ fn a_reach_to_near_full_stretch_is_not_stalled() {
     // Half a centimeter short of where the arm, stretched out along x, stalls (0.845 m out): its
     // joints give the hand no less than about a quarter of the motion asked on the way.
     let target = Pose::new(Vec3::new(0.84, 0.0, 0.335), hand.rotation);
-    let o = ServoOptions::default();
-    let statuses = servo_statuses(&device, &worlds, &start, target, 1500, &o);
+    let statuses = servo_statuses(&device, &worlds, &start, target, 1500);
     assert_eq!(statuses.last(), Some(&ServoStatus::Arrived));
     assert!(!statuses.contains(&ServoStatus::Stalled), "{statuses:?}");
 }
@@ -905,7 +843,8 @@ fn servo_keeps_the_hand_within_its_speed_cap() {
         Vec3::new(0.5, 0.0, 0.5413129),
         Quat::from_xyzw(0.70708793, -0.0051624333, -0.70708793, 0.0051624337),
     );
-    let o = ServoOptions::default();
+    // The servo's cap on the hand's speed (m/s).
+    let cap = 0.1;
     let fastest = robot.max_velocity().iter().copied().fold(0.0, f32::max);
     for (start, target, arrives) in [(beside, across, true), (ready, turned, false)] {
         let (states, statuses, _) = servo_until(&device, &worlds, &start, target, 2500);
@@ -919,10 +858,10 @@ fn servo_keeps_the_hand_within_its_speed_cap() {
         for w in states.windows(2) {
             let moved = robot.ee_pose(&w[1].position, Hand(0)).position
                 - robot.ee_pose(&w[0].position, Hand(0)).position;
-            most = most.max(moved.length() / o.dt);
+            most = most.max(moved.length() / SERVO_DT);
         }
         assert!(
-            most <= o.linear * (1.0 + fastest * o.dt),
+            most <= cap * (1.0 + fastest * SERVO_DT),
             "the hand reaches {most} m/s"
         );
     }
@@ -978,57 +917,7 @@ fn servo_reaches_on_with_a_joint_at_the_end_of_its_range() {
         "the slide is at the end of its travel on {at_end} steps"
     );
     assert_eq!(statuses.last(), Some(&ServoStatus::Arrived));
-    within_limits(&robot, &states, ServoOptions::default().dt);
-}
-
-/// With a fifth of the default damping, a servo toward a target out of reach stretches out and
-/// stalls there once, the hand never backing away: near the singular pose the solve's weakest
-/// direction is damped by what the joints can follow. Without that they arrive at full stretch
-/// too fast to stop, the solve turns over and the hand swings back 0.29 m.
-#[test]
-fn servo_with_little_damping_stalls_once_short_of_a_target_out_of_reach() {
-    let robot = common::panda().unwrap();
-    let device = Device::cpu(&robot).unwrap();
-    let worlds = device.upload(&[World::default()]).unwrap();
-    let start = robot.default_q().to_vec();
-    let hand = robot.ee_pose(&start, Hand(0));
-    let target = Pose::new(hand.position + Vec3::new(1.5, 0.0, 0.0), hand.rotation);
-    let o = ServoOptions {
-        damping: 0.01,
-        ..Default::default()
-    };
-    let statuses = servo_statuses(&device, &worlds, &start, target, 2500, &o);
-    let stalled = statuses
-        .iter()
-        .position(|s| *s == ServoStatus::Stalled)
-        .expect("it stalls");
-    assert!(
-        statuses[..stalled]
-            .iter()
-            .all(|s| *s == ServoStatus::Normal)
-            && statuses[stalled..]
-                .iter()
-                .all(|s| *s == ServoStatus::Stalled),
-        "normal, then stalled from step {stalled} on"
-    );
-    // The hand never backs away from the target: by no more than the default damping's run is
-    // held to at its end.
-    let mut state = JointState {
-        position: start,
-        ..JointState::new(robot.dof())
-    };
-    let mut least = f32::INFINITY;
-    for k in 0..2500 {
-        let step = batchplan::servo(&device, &worlds, WorldId(0), &state, target, &o).unwrap();
-        least = least.min(step.error);
-        assert!(
-            step.error - least < 1e-4,
-            "step {k}: {} m away, having come {least} m near",
-            step.error
-        );
-        state = step.state;
-    }
-    assert!(least > 0.5, "the target is out of reach: {least} m");
+    within_limits(&robot, &states, SERVO_DT);
 }
 
 /// Moving well one way, then sent to a target the other way: its joints turn back, each commanded
@@ -1042,21 +931,18 @@ fn servo_turning_back_is_not_stalled() {
     let hand = robot.ee_pose(&start, Hand(0));
     let ahead = Pose::new(hand.position + Vec3::new(0.15, 0.0, 0.0), hand.rotation);
     let back = Pose::new(hand.position - Vec3::new(0.05, 0.0, 0.0), hand.rotation);
-    let o = ServoOptions::default();
     let mut state = JointState {
         position: start,
         ..JointState::new(robot.dof())
     };
     for _ in 0..40 {
-        state = batchplan::servo(&device, &worlds, WorldId(0), &state, ahead, &o)
-            .unwrap()
-            .state;
+        state = servo_step(&device, &worlds, &state, ahead).state;
     }
     let speed = state.velocity.iter().map(|v| v.abs()).fold(0.0, f32::max);
     assert!(speed > 0.1, "moving well: {speed} rad/s");
     let (mut states, mut statuses) = (vec![], vec![]);
     for _ in 0..3000 {
-        let step = batchplan::servo(&device, &worlds, WorldId(0), &state, back, &o).unwrap();
+        let step = servo_step(&device, &worlds, &state, back);
         state = step.state;
         states.push(state.clone());
         statuses.push(step.status);
@@ -1084,15 +970,12 @@ fn a_wall_too_close_to_stop_for_is_reported_as_a_halt_into_it() {
     let start = robot.default_q().to_vec();
     let hand = robot.ee_pose(&start, Hand(0));
     let target = Pose::new(hand.position + Vec3::new(0.4, 0.0, 0.0), hand.rotation);
-    let o = ServoOptions::default();
     let mut state = JointState {
         position: start,
         ..JointState::new(robot.dof())
     };
     for _ in 0..100 {
-        state = batchplan::servo(&device, &free, WorldId(0), &state, target, &o)
-            .unwrap()
-            .state;
+        state = servo_step(&device, &free, &state, target).state;
     }
     // A thin wall just ahead of the arm, moving at full speed: 3 mm away, closer than it can stop.
     let wall_at = |gap: f32| {
@@ -1117,7 +1000,7 @@ fn a_wall_too_close_to_stop_for_is_reported_as_a_halt_into_it() {
     assert!(speed > 0.05, "the arm moves at {speed} rad/s");
     let mut collided = false;
     for k in 0..200 {
-        let step = batchplan::servo(&device, &worlds, WorldId(0), &state, target, &o).unwrap();
+        let step = servo_step(&device, &worlds, &state, target);
         if !clear(&device, &worlds, &step.state.position) {
             collided = true;
             assert!(
@@ -2260,22 +2143,15 @@ fn non_finite_and_degenerate_inputs_are_errors() {
         ..JointState::new(robot.dof())
     };
     let hand = robot.ee_pose(&state.position, Hand(0));
-    let o = ServoOptions::default();
-    let servo = |state: &JointState, target: Pose, o: &ServoOptions| {
-        batchplan::servo(&device, &worlds, WorldId(0), state, target, o)
+    let servo = |state: &JointState, target: Pose, dt: f32| {
+        batchplan::servo(&device, &worlds, WorldId(0), state, Hand(0), target, dt)
     };
     let nan_target = Pose::new(Vec3::NAN, hand.rotation);
-    assert!(input(servo(&state, nan_target, &o)));
+    assert!(input(servo(&state, nan_target, SERVO_DT)));
     let mut moving = state.clone();
     moving.velocity[0] = f32::NAN;
-    assert!(input(servo(&moving, hand, &o)));
-    let forever = ServoOptions {
-        dt: f32::INFINITY,
-        ..o
-    };
-    assert!(input(servo(&state, hand, &forever)));
-    let backward = ServoOptions { linear: -0.1, ..o };
-    assert!(input(servo(&state, hand, &backward)));
+    assert!(input(servo(&moving, hand, SERVO_DT)));
+    assert!(input(servo(&state, hand, f32::INFINITY)));
 }
 
 /// The gripper's tilt from straight down at `q`.

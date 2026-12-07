@@ -129,8 +129,7 @@ pub use ik::{
 pub use join::{Joined, Sequence, join};
 #[cfg(feature = "plan")]
 pub use live::{
-    FollowStatus, Follower, FollowerOptions, Keeps, ServoOptions, ServoStatus, ServoStep, Tick,
-    servo,
+    FollowStatus, Follower, FollowerOptions, Keeps, ServoStatus, ServoStep, Tick, servo,
 };
 pub use meshes::{Clearance, MeshModel};
 #[cfg(feature = "plan")]

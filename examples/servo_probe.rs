@@ -16,13 +16,12 @@
 //! `finger-past`). The Robotiq 2F-85's right fingertip, a chain through two mimic followers of its
 //! one actuated joint, closes a little (`tip-in`) and past its travel (`tip-past`).
 //!
-//! Each run is at most `--steps` steps (2500) and stops at `Arrived`, once for each damping, and
-//! prints one tab-separated line (the header names the columns); lines starting with `#` give
-//! each scene's start and target. The last column hashes every commanded state and status, so two
-//! builds' runs compare to the bit.
+//! Each run is at most `--steps` steps (2500), 10 ms apart, stopping at `Arrived`, and prints one
+//! tab-separated line (the header names the columns); lines starting with `#` give each scene's
+//! start and target. The last column hashes every commanded state and status, so two builds' runs
+//! compare to the bit.
 //!
-//!   cargo run --release --example servo_probe -- [--robots a,b] [--scenes x,y]
-//!       [--dampings 0.05,0.01,0] [--linear 0.1] [--steps 2500]
+//!   cargo run --release --example servo_probe -- [--robots a,b] [--scenes x,y] [--steps 2500]
 
 #[path = "common/mod.rs"]
 mod common;
@@ -30,8 +29,8 @@ mod common;
 use batchplan::glam::{Quat, Vec3};
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionModel, Device, Hand, JointState, Pose, Robot, RobotOptions, ServoOptions, ServoStatus,
-    World, WorldId,
+    CollisionModel, Device, Hand, JointState, Pose, Robot, RobotOptions, ServoStatus, World,
+    WorldId,
 };
 
 type Result<T> = std::result::Result<T, batchplan::Error>;
@@ -41,6 +40,17 @@ type M6 = [[f64; 6]; 6];
 /// it (meters and radians).
 const AT_TARGET: f32 = 1e-3;
 const AT_TARGET_ANGLE: f32 = 1e-2;
+
+/// The servo's gain (1/s), caps on the hand's speed (m/s) and turn (rad/s) and least damping,
+/// mirroring the library's constants: the probe's own servo (`kinematic_end`) and its columns use
+/// them.
+const GAIN: f32 = 4.0;
+const LINEAR: f32 = 0.1;
+const ANGULAR: f32 = 0.5;
+const DAMPING: f32 = 0.05;
+
+/// The control period of every run (seconds).
+const DT: f32 = 0.01;
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -288,7 +298,7 @@ fn turn(from: Quat, to: Quat) -> Vec3 {
 
 /// The hand twist `servo` asks at `pose` for `target` (linear, then angular), and whether the hand
 /// is at the target.
-fn asked(pose: Pose, target: Pose, o: &ServoOptions) -> ([f64; 6], bool) {
+fn asked(pose: Pose, target: Pose) -> ([f64; 6], bool) {
     let dp = target.position - pose.position;
     let dr = turn(pose.rotation, target.rotation);
     let cap = |v: Vec3, most: f32| {
@@ -298,7 +308,7 @@ fn asked(pose: Pose, target: Pose, o: &ServoOptions) -> ([f64; 6], bool) {
             v
         }
     };
-    let (l, a) = (cap(dp * o.gain, o.linear), cap(dr * o.gain, o.angular));
+    let (l, a) = (cap(dp * GAIN, LINEAR), cap(dr * GAIN, ANGULAR));
     let at = dp.length() < AT_TARGET && dr.length() < AT_TARGET_ANGLE;
     ([l.x, l.y, l.z, a.x, a.y, a.z].map(f64::from), at)
 }
@@ -418,21 +428,20 @@ fn damped(jac: &[f64], twist: &[f64; 6], damping: f64) -> Vec<f64> {
         .collect()
 }
 
-/// Where a plain damped least-squares servo of the example's own, at `servo`'s default options,
-/// its joints within their velocity limits and ranges and nothing else, leaves the hand after
-/// `steps` steps toward `target`: a stand-in for where `servo` ends, the same in every build.
+/// Where a plain damped least-squares servo of the example's own, at `servo`'s gain, caps and
+/// damping, its joints within their velocity limits and ranges and nothing else, leaves the hand
+/// after `steps` steps toward `target`: a stand-in for where `servo` ends, the same in every build.
 fn kinematic_end(robot: &Robot, hand: Hand, start: &[f32], target: Pose, steps: usize) -> Pose {
-    let o = ServoOptions::default();
     let mut q = start.to_vec();
     for _ in 0..steps {
-        let (twist, at) = asked(robot.ee_pose(&q, hand), target, &o);
+        let (twist, at) = asked(robot.ee_pose(&q, hand), target);
         if at {
             break;
         }
-        let qdot = damped(&jacobian(robot, hand, &q), &twist, f64::from(o.damping));
+        let qdot = damped(&jacobian(robot, hand, &q), &twist, f64::from(DAMPING));
         for (j, v) in qdot.iter().enumerate() {
             let most = robot.max_velocity()[j];
-            q[j] = clamp(robot, j, q[j] + (*v as f32).clamp(-most, most) * o.dt);
+            q[j] = clamp(robot, j, q[j] + (*v as f32).clamp(-most, most) * DT);
         }
     }
     robot.ee_pose(&q, hand)
@@ -685,14 +694,8 @@ fn dot6(a: &[f64; 6], b: &[f64; 6]) -> f64 {
     a.iter().zip(b).map(|(a, b)| a * b).sum()
 }
 
-/// One run's columns after the robot, scene and damping.
-fn run(
-    device: &Device,
-    worlds: &batchplan::Worlds,
-    scene: &Scene,
-    o: &ServoOptions,
-    steps: usize,
-) -> Result<String> {
+/// One run's columns after the robot and scene.
+fn run(device: &Device, worlds: &batchplan::Worlds, scene: &Scene, steps: usize) -> Result<String> {
     let robot = device.robot();
     let n = robot.dof();
     let (amax, jmax) = (robot.max_acceleration(), robot.max_jerk());
@@ -704,14 +707,22 @@ fn run(
     let mut binds = [0; 3];
     for _ in 0..steps {
         let from = robot.ee_pose(&state.position, scene.hand);
-        let (twist, _) = asked(from, scene.target, o);
+        let (twist, _) = asked(from, scene.target);
         let error = scene.target.position.distance(from.position);
         least = least.min(error);
         low = low.min(error);
         growth = growth.max(error - low);
-        let step = batchplan::servo(device, worlds, WorldId(0), &state, scene.target, o)?;
+        let step = batchplan::servo(
+            device,
+            worlds,
+            WorldId(0),
+            &state,
+            scene.hand,
+            scene.target,
+            DT,
+        )?;
         let out = step.state;
-        let given = moved(from, robot.ee_pose(&out.position, scene.hand), o.dt);
+        let given = moved(from, robot.ee_pose(&out.position, scene.hand), DT);
         speed = speed.max(given[..3].iter().map(|v| v * v).sum::<f64>().sqrt());
         let (a, g) = (dot6(&twist, &twist).sqrt(), dot6(&given, &given).sqrt());
         if a > 0.0 && g >= 0.1 * a {
@@ -726,7 +737,7 @@ fn run(
         for j in 0..n {
             bound[0] |= out.acceleration[j].abs() >= 0.999 * amax[j];
             let jerk = (out.acceleration[j] - state.acceleration[j]).abs();
-            bound[1] |= jerk >= 0.999 * jmax[j] * o.dt;
+            bound[1] |= jerk >= 0.999 * jmax[j] * DT;
             bound[2] |= range(robot, j)
                 .is_some_and(|(lo, hi)| out.position[j] - lo < 1e-3 || hi - out.position[j] < 1e-3);
         }
@@ -760,7 +771,7 @@ fn run(
         scene.target.position.distance(end.position),
         turn(end.rotation, scene.target.rotation).length(),
         statuses.matches('S').count(),
-        speed / f64::from(o.linear),
+        speed / f64::from(LINEAR),
         binds[0],
         binds[1],
         binds[2],
@@ -771,8 +782,7 @@ fn run(
 fn main() -> Result<()> {
     let mut robots: Option<Vec<String>> = None;
     let mut wanted: Option<Vec<String>> = None;
-    let mut dampings = vec!["0.05".to_string(), "0.01".into(), "0".into()];
-    let (mut linear, mut steps) = (ServoOptions::default().linear, 2500);
+    let mut steps = 2500;
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         let value = args.next().expect("a value after each flag");
@@ -780,14 +790,12 @@ fn main() -> Result<()> {
         match flag.as_str() {
             "--robots" => robots = Some(list()),
             "--scenes" => wanted = Some(list()),
-            "--dampings" => dampings = list(),
-            "--linear" => linear = value.parse().expect("a speed cap (m/s)"),
             "--steps" => steps = value.parse().expect("a number of steps"),
             _ => panic!("unknown flag {flag}"),
         }
     }
     println!(
-        "#robot\tscene\tdamping\tsteps\tend\tfinal_error_m\tfinal_turn_rad\tchanges\tfirst_stall\t\
+        "#robot\tscene\tsteps\tend\tfinal_error_m\tfinal_turn_rad\tchanges\tfirst_stall\t\
          stalled\terror_least\terror_growth\tpeak_speed\tpeak_over_cap\tworst_angle_deg\tover_30deg\t\
          at_accel\tat_jerk\tat_range_end\thash"
     );
@@ -814,16 +822,8 @@ fn main() -> Result<()> {
                 scene.target.position,
                 scene.target.rotation,
             );
-            for damping in &dampings {
-                let o = ServoOptions {
-                    hand: scene.hand,
-                    damping: damping.parse().expect("a damping"),
-                    linear,
-                    ..Default::default()
-                };
-                let columns = run(&device, &worlds, scene, &o, steps)?;
-                println!("{}\t{}\t{damping}\t{columns}", subject.name, scene.name);
-            }
+            let columns = run(&device, &worlds, scene, steps)?;
+            println!("{}\t{}\t{columns}", subject.name, scene.name);
         }
     }
     Ok(())

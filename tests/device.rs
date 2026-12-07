@@ -12,8 +12,8 @@ use batchplan::{
     AttachedObject, CollisionWeights, Device, Error, GripperCalibration, Hand, HandConstraint,
     Held, IkOptions, IkProblem, IkResult, IkSeed, JointState, Obstacle, ObstacleId, Place,
     PlanOptions, PlanProblem, Pose, Pull, RestOptions, RestProblem, Robot, RobotOptions, SdfGrid,
-    Sequence, ServoOptions, Shape, SphereOptions, StartMotion, Surface, SurfaceGraspOptions,
-    TaskOptions, Timing, ToolPathOptions, Touch, Trajectory, Turn, World, WorldId, WorldPart,
+    Sequence, Shape, SphereOptions, StartMotion, Surface, SurfaceGraspOptions, TaskOptions, Timing,
+    ToolPathOptions, Touch, Trajectory, Turn, World, WorldId, WorldPart,
 };
 use glam::{Quat, Vec3};
 
@@ -254,8 +254,7 @@ fn malformed_batches_are_errors_on_every_device() {
                 matches!(r, Err(Error::Input(said)) if said.contains(&words))
             };
             let evaluated = d.evaluate(&worlds, &[WorldId(0), past], &[&q[..], &q].concat(), &none);
-            let servoed =
-                batchplan::servo(&d, &worlds, past, &state, pose, &ServoOptions::default());
+            let servoed = batchplan::servo(&d, &worlds, past, &state, Hand(0), pose, 0.01);
             let solved = batchplan::solve_ik(
                 &d,
                 &worlds,
