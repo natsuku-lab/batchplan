@@ -232,12 +232,8 @@ impl CollisionModel {
     /// Reads a model written by [`CollisionModel::save`].
     pub fn load(path: impl AsRef<Path>) -> error::Result<Self> {
         let path = path.as_ref();
-        let load = |message: String| Error::Load {
-            path: path.to_path_buf(),
-            message,
-        };
-        let text = std::fs::read_to_string(path).map_err(|e| load(e.to_string()))?;
-        serde_json::from_str(&text).map_err(|e| load(e.to_string()))
+        let text = std::fs::read_to_string(path).map_err(|e| Error::load(path, e))?;
+        serde_json::from_str(&text).map_err(|e| Error::load(path, e))
     }
 
     /// Writes the model as JSON, to commit and hand-tune.
@@ -709,10 +705,7 @@ impl Robot {
             prefix: String::new(),
             base: Pose::IDENTITY,
         };
-        let load = |e: anyhow::Error| Error::Load {
-            path: path.to_path_buf(),
-            message: format!("{e:#}"),
-        };
+        let load = |e: anyhow::Error| Error::load(path, e);
         let description = description::load_robot(path, &o.package_dirs, &o.variants);
         let description = with_frames(description.map_err(load)?, &o.frames)?;
         Self::from_description(&description, o)
@@ -740,14 +733,10 @@ impl Robot {
     /// hand in `ee_links`.
     pub fn assemble(parts: &[Part], o: &RobotOptions) -> error::Result<Self> {
         o.spheres.check().map_err(Error::Input)?;
-        let load_error = |path: &Path, e: anyhow::Error| Error::Load {
-            path: path.to_path_buf(),
-            message: format!("{e:#}"),
-        };
         let mut descriptions = vec![];
         for part in parts {
             let description = description::load_robot(&part.path, &o.package_dirs, &o.variants)
-                .map_err(|e| load_error(&part.path, e))?;
+                .map_err(|e| Error::load(&part.path, e))?;
             ensure_input!(
                 part.base.is_unit(),
                 "part '{}': its base must be finite with a unit rotation, got {:?}",
@@ -761,14 +750,15 @@ impl Robot {
             descriptions.push((description, part.prefix.clone(), base));
         }
         let first = parts.first().map_or_else(PathBuf::new, |p| p.path.clone());
-        let description = description::assemble(descriptions).map_err(|e| load_error(&first, e))?;
+        let description =
+            description::assemble(descriptions).map_err(|e| Error::load(&first, e))?;
         let description = with_frames(description, &o.frames)?;
         Self::from_description(&description, o)
             .map(|robot| Robot {
                 parts: parts.to_vec(),
                 ..robot
             })
-            .map_err(|e| load_error(&first, e))
+            .map_err(|e| Error::load(&first, e))
     }
 
     /// The descriptions the robot was loaded from: one for [`Robot::load`], its parts for
@@ -1795,18 +1785,15 @@ impl Robot {
     /// fitting, and [`spheres::QualifyOptions::pair_meshes`] seconds more. An `Error::Load` where
     /// a mesh cannot be read.
     pub fn qualify(&self, o: &spheres::QualifyOptions) -> error::Result<Qualification> {
+        let path = self
+            .parts
+            .first()
+            .map_or_else(|| Path::new(""), |p| p.path.as_path());
         let meshes_of = |link: &Link| {
             let meshes = link.shapes.iter().map(Shape::mesh);
             meshes
                 .collect::<Result<Vec<TriMesh>>>()
-                .map_err(|e| Error::Load {
-                    path: self
-                        .parts
-                        .first()
-                        .map(|p| p.path.clone())
-                        .unwrap_or_default(),
-                    message: format!("link '{}': {e:#}", link.name),
-                })
+                .map_err(|e| Error::load(path, e.context(format!("link '{}'", link.name))))
         };
         let mut links = vec![];
         for (i, link) in self.links.iter().enumerate() {

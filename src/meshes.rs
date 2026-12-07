@@ -101,10 +101,7 @@ impl MeshModel {
                             | Geometry::TriMesh(_)
                             | Geometry::ConvexHull(_) => PathBuf::from(&link.name),
                         };
-                        Error::Load {
-                            path,
-                            message: format!("{e:#}"),
-                        }
+                        Error::load(&path, e)
                     })?;
                     all.append(mesh);
                 }
