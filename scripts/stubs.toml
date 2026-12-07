@@ -8,6 +8,7 @@
 "batchplan::JointTrajectory" = { in = "JointTrajectory", out = "JointTrajectory" }
 "batchplan::Keeps" = { in = "Keeps", out = "Keeps" }
 "batchplan::RobotPart" = { in = "RobotPart | str", out = "RobotPart" }
+"batchplan::World" = { in = "World", out = "World" }
 "batchplan::ToolPathStop" = { in = "ToolPathStop", out = "ToolPathStop" }
 "batchplan_data::datagen::Origin" = { in = "datagen.Origin", out = "datagen.Origin" }
 "Map<String,Value>" = { in = "Mapping[str, object]", out = "MappingProxyType[str, object]" }
@@ -35,9 +36,9 @@
 "DepthImage.points.return" = "NDArray[np.float32]"
 "DepthImage.replace.changes" = { depth = "ArrayLike", intrinsics = "Intrinsics", camera = "Pose" }
 "Device.clearance.return" = "tuple[Clearance, ...]"
+"Device.clearance.holding" = "Iterable[Iterable[Held]] | None"
+"Device.contacts.holding" = "Iterable[Iterable[Held]] | None"
 "Device.contacts.return" = "tuple[tuple[Contact, ...], ...]"
-"Device.contacts_holding.holding" = "Iterable[Held | None]"
-"Device.contacts_holding.return" = "tuple[tuple[Contact, ...], ...]"
 "Evaluation.cost" = "NDArray[np.float32]"
 "Evaluation.gradient" = "NDArray[np.float32]"
 "Evaluation.self_clearance" = "NDArray[np.float32]"
@@ -78,6 +79,8 @@
 "JointTrajectory.__new__.positions" = "ArrayLike"
 "JointTrajectory.__new__.velocities" = "ArrayLike"
 "MeshModel.clearance.return" = "tuple[Clearance, ...]"
+"Obstacle.replace.changes" = { pose = "Pose", name = "str | None", touch = "Iterable[Touch]" }
+"Obstacle.touch" = "tuple[Touch, ...]"
 "OccupancyMap.occupied.return" = "NDArray[np.float32]"
 "OccupancyMap.refined.views" = "Iterable[tuple[DepthImage, RobotMask | None]]"
 "OccupancyMap.take_readings.inside" = "Callable[[NDArray[np.float32], float], bool] | None"
@@ -163,8 +166,6 @@
 "Tick.status" = "FollowStatus"
 "ToolPath.__new__.start" = "ArrayLike"
 "ToolPath.__new__.waypoints" = "Iterable[Pose]"
-"ToolPath.for_held.start" = "ArrayLike"
-"ToolPath.for_held.waypoints" = "Iterable[Pose]"
 "ToolPathStop.Collision.at" = "Pose"
 "ToolPathStop.Collision.contacts" = "tuple[Contact, ...]"
 "ToolPathStop.Jump.at" = "Pose"
@@ -177,12 +178,11 @@
 "Trajectory.torque_load.return" = "NDArray[np.float32]"
 "Trajectory.with_hand_speed.speeds" = "HandSpeed | Iterable[HandSpeed]"
 "World.__new__.obstacles" = "Iterable[Obstacle] | None"
-"World.always_touching.return" = "tuple[Touch, ...]"
+"World.__iter__.return" = "Iterator[int]"
 "World.bodies.return" = "tuple[Body, ...]"
 "World.sync_from_mujoco.data" = "object"
 "World.sync_from_mujoco.exclude" = "Iterable[str] | None"
 "World.sync_from_mujoco.model" = "object"
-"World.sync_from_mujoco.touch" = "Iterable[Touch] | None"
 "datagen.Carried.__new__.poses" = "Iterable[Pose]"
 "datagen.Demonstration.__new__.changes" = { origin = "datagen.Origin", carried = "datagen.Carried | None" }
 "datagen.Demonstration.__new__.trajectory" = "JointTrajectory"

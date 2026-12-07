@@ -77,8 +77,11 @@ DUNDERS = {
     "__ge__": "(self, value: Self, /) -> bool",
 }
 OVERRIDES = {"__repr__", "__str__", "__eq__", "__ne__", "__hash__"}
-# The comparisons PyO3 adds to a class that defines `__eq__` alone: they return NotImplemented.
-ORDER = {"__lt__", "__le__", "__gt__", "__ge__"}
+# What PyO3 adds beside a method a class defines, and raises or returns NotImplemented: the
+# comparisons beside `__eq__`, and `__delitem__` beside `__setitem__`.
+PAIRED = {n: "__eq__" for n in ("__lt__", "__le__", "__gt__", "__ge__")} | {
+    "__delitem__": "__setitem__"
+}
 
 # An unhashable class's `__hash__`, as typeshed has it, in each checker's words.
 UNHASHABLE = "# type: ignore[assignment]  # pyright: ignore[reportIncompatibleMethodOverride]"
@@ -86,7 +89,7 @@ UNHASHABLE = "# type: ignore[assignment]  # pyright: ignore[reportIncompatibleMe
 # Where each name a stub may use comes from.
 IMPORTS = {
     "collections": ("abc",),  # `abc.Sequence`, as `batchplan.Sequence` is a class
-    "collections.abc": ("Callable", "Iterable", "Mapping"),
+    "collections.abc": ("Callable", "Iterable", "Iterator", "Mapping"),
     "pathlib": ("Path",),
     "types": ("MappingProxyType",),
     "typing": ("ClassVar", "final"),
@@ -395,13 +398,12 @@ class Types:
         self.used = set()
         self.values = {c.inner: c for c in classes if c.value}
         self.hand = {rust_type(k): v for k, v in table.get("fields", {}).items()}
-        missing = [
-            t for t in impls
+        self.missing = [
+            f"Field written by hand for `{t}`: no [fields] entry in scripts/stubs.toml"
+            for t in impls
             if t not in self.hand and t not in self.values and t not in FIELDS
             and t.split("::")[-1] not in FIELDS and not self.wrapper(t)
         ]
-        if missing:
-            raise Unknown(f"Fields written by hand with no [fields] entry: {', '.join(missing)}")
 
     def wrapper(self, rust):
         """The class that holds a `rust` as `struct X(rust)`, if one does."""
@@ -695,7 +697,7 @@ class Writer:
                 out.append(self.klass(value, variant, inner))
             elif name == "__hash__" and value is None:
                 out.append(f"{inner}__hash__: ClassVar[None]  {UNHASHABLE}\n")
-            elif name in ORDER and "__eq__" in rust.fns:
+            elif name in PAIRED and name not in rust.fns and PAIRED[name] in rust.fns:
                 continue
             elif name == "__getitem__" and rust.variant:
                 items = [self.prop_type(f, rust) for f in rust.fields] or ["Never"]
@@ -815,7 +817,7 @@ def main():
         n: m for n, m in sorted(vars(native).items()) if isinstance(m, types.ModuleType)
     }
     place(classes, modules)
-    problems, written = [], {}
+    problems, written = list(types_.missing), {}
     for name, module in modules.items():
         writer = Writer(types_, classes, functions, module, name, problems)
         path = STUBS / f"{name or '__init__'}.pyi"

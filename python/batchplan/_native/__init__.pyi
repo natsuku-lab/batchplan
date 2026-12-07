@@ -1,6 +1,6 @@
 # Written by scripts/stubs.py from the built module and python/src: do not edit.
 from collections import abc
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from types import MappingProxyType
 from typing import ClassVar, final
@@ -415,23 +415,10 @@ class Device:
         robots have to match by name. Use it when the robot changes, as when it picks up an object
         or a locked joint moves, without starting a device or uploading worlds again.
         """
-    def holding(self, helds: Iterable[Held]) -> Device:
-        """This device with its robot holding each of `helds` (`Held`s) as a call given it as its
-        `holding` holds it: fingers relocked to `Held.locked`, each shape covered by spheres of its
-        own, free to touch the links of the hands that hold it and its `touch_links`, its payload
-        carried. For objects held in different hands at once: a problem's `holding` on the device
-        it gives holds its object on top. Held objects are checked against each other as any two
-        parts are: for two that must meet, one names the other (`RobotPart.Held`) in its
-        `touch_links`. On the same hardware, so worlds uploaded to this device serve it. Tasks
-        refuse a hand it holds with. Raises `InputError` naming a hand that holds an object
-        already, here or earlier in `helds`, the hands of a hold by more than one (`Held.also`),
-        which goes as a problem's `holding`, and a hold the robot cannot take.
-        """
     def upload(self, worlds: Iterable[World]) -> Worlds:
         """Prepares `worlds` for this device: every batched call takes the result. Errors if an
         obstacle has non-finite or negative sizes or a rotation that is not a unit quaternion,
-        or if a touch names an obstacle the world lacks or a link the
-        robot lacks.
+        or if a touch names a link the robot lacks.
         """
     def warmup(self) -> None:
         """Pays now what the first calls would: builds the kernels a GPU builds when first needed,
@@ -439,31 +426,26 @@ class Device:
         timing anything.
         """
     def contacts(
-        self, worlds: Worlds, item_world: Iterable[int], q: ArrayLike, within: float
-    ) -> tuple[tuple[Contact, ...], ...]:
-        """What each configuration comes within `within` meters of, nearest first: per row of `q`,
-        `(items, dof)`, in world `item_world[row]`, a tuple of `Contact`s, each a link and an
-        obstacle or two links checked against each other. `within=0` lists what collides, to say
-        why a start or a goal is in collision. The checks' rules hold: links may touch what the
-        world's `touch` lets them, links no joint moves are not checked against the world, and
-        pairs the collision model ignores are left out. Both devices list the same, measured on
-        the device's CPU threads. Raises `InputError` for a `q` not shaped `(len(item_world),
-        dof)` or not finite, a world index past `worlds`, worlds uploaded to another device, or a
-        `within` that is not finite.
-        """
-    def contacts_holding(
         self,
         worlds: Worlds,
         item_world: Iterable[int],
         q: ArrayLike,
         within: float,
-        holding: Iterable[Held | None],
+        holding: Iterable[Iterable[Held]] | None = None,
     ) -> tuple[tuple[Contact, ...], ...]:
-        """`contacts` for configurations that hold objects: `holding[item]` is what item `item` holds
-        (a `Held`), or `None`. The device is the one that does not hold them, as for a problem's
-        `holding`: what a held object comes near is listed as `RobotPart.Held`, and
-        what it may touch is the worlds' `Touch.held`. Raises as `contacts` does, and where the
-        holds are not one per item or one is a hold the robot cannot take, naming its item.
+        """What each configuration comes within `within` meters of, nearest first: per row of `q`,
+        `(items, dof)`, in world `item_world[row]`, a tuple of `Contact`s, each a part of the robot
+        and what it comes near, or two parts checked against each other. `within=0` lists what
+        collides, to say
+        why a start or a goal is in collision. The checks' rules hold: links may touch what the
+        obstacles' `touch` lets them, links no joint moves are not checked against the world, and
+        pairs the collision model ignores are left out. Both devices list the same, measured on
+        the device's CPU threads. `holding`, per row, the `Held`s it holds, as a problem's
+        `holding` (`None`: none holds anything): what a held object comes near is listed as
+        `RobotPart.Held`, and what it may touch is the worlds' `Touch.held`. Raises
+        `InputError` for a `q` not shaped `(len(item_world), dof)` or not finite, a world index
+        past `worlds`, worlds uploaded to another device, a `within` that is not finite, or holds
+        not one per row or that the robot cannot take, naming the row.
         """
     def evaluate(
         self,
@@ -481,13 +463,18 @@ class Device:
         a number, or an infinite margin with a weight on it.
         """
     def clearance(
-        self, worlds: Worlds, item_world: Iterable[int], q: ArrayLike
+        self,
+        worlds: Worlds,
+        item_world: Iterable[int],
+        q: ArrayLike,
+        holding: Iterable[Iterable[Held]] | None = None,
     ) -> tuple[Clearance, ...]:
         """The world and self clearance of each row of `q`, `(items, dof)`, in world `item_world[row]`,
         on the robot's spheres, a `Clearance` each: what a check of which configurations are free
         needs, without the cost and gradient `evaluate` computes. Negative where spheres overlap;
         exact up to zero and above it a lower bound that stays above it, so a configuration is free
-        where both are at least zero. Raises `InputError` as `contacts` does.
+        where both are at least zero. `holding` is what each row holds, as for `contacts`. Raises
+        `InputError` as `contacts` does.
         """
     @property
     def name(self) -> str:
@@ -727,7 +714,7 @@ class FollowerOptions:
         check_every: float = ...,
         plan: PlanOptions = ...,
         constraints: Iterable[HandConstraint] = ...,
-        holding: Held | None = ...,
+        holding: Iterable[Held] = ...,
         tolerance: float = ...,
         keeps: Keeps = ...,
     ) -> Self: ...
@@ -760,16 +747,17 @@ class FollowerOptions:
         planned to keep them. A replan that would start where they break stops instead.
         """
     @property
-    def holding(self) -> Held | None:
-        """An object a hand holds along the motion (`Held`), as the trajectory was planned holding
-        it: `None`, nothing. The rest of the motion is checked with the object in the hand, and
-        replans carry it. As for a problem's `holding`, the robot and the devices its ticks are
-        given are those that do not hold it, and what it may touch is named with `Touch.held`.
-        The first tick on a device builds the device that holds it, which later ticks on that
-        device reuse; a tick on another device builds one for it. On a GPU that builds kernels
-        too where no call there has held an object in that hand yet, as the plan the
-        trajectory came from has. Where more hands than one hold it (`Held.also`), replans keep
-        each at its grasp, as under `constraints` that pin them.
+    def holding(self) -> tuple[Held, ...]:
+        """Objects the hands hold along the motion (`Held`s), as the trajectory was planned
+        holding them: empty, nothing. The rest of the motion is checked with them in the hands,
+        and replans carry them; at most one of them has a mass to time. As for a problem's
+        `holding`, the robot and the devices its ticks are given are those that do not hold
+        them, and what they may touch is named with `Touch.held`. The first tick on a device
+        builds the device that holds them, which later ticks on that device reuse; a tick on
+        another device builds one for it. On a GPU that builds kernels too where no call there
+        has held so yet, as the plan the trajectory came from has. Where more hands than one
+        hold one (`Held.also`), replans keep each at its grasp, as under `constraints` that pin
+        them.
         """
     @property
     def tolerance(self) -> float:
@@ -795,7 +783,7 @@ class FollowerOptions:
         check_every: float = ...,
         plan: PlanOptions = ...,
         constraints: Iterable[HandConstraint] = ...,
-        holding: Held | None = ...,
+        holding: Iterable[Held] = ...,
         tolerance: float = ...,
         keeps: Keeps = ...,
     ) -> FollowerOptions:
@@ -1252,6 +1240,7 @@ class Handover:
         approach: float = ...,
         retreat: float = ...,
         constraints: Iterable[HandConstraint] = ...,
+        holding: Iterable[Held] = ...,
     ) -> Self: ...
     @property
     def world(self) -> int:
@@ -1284,6 +1273,12 @@ class Handover:
     @property
     def constraints(self) -> tuple[HandConstraint, ...]:
         """Where the hands must stay on the way to the meeting (`HandConstraint`)."""
+    @property
+    def holding(self) -> tuple[Held, ...]:
+        """What other hands hold through the task (`Held`s, as a problem's `holding`), each
+        checked as part of the robot: empty, nothing. Tasks of a call that hold alike run as a
+        batch of their own.
+        """
     @override
     def __repr__(self) -> str: ...
     def replace(
@@ -1298,6 +1293,7 @@ class Handover:
         approach: float = ...,
         retreat: float = ...,
         constraints: Iterable[HandConstraint] = ...,
+        holding: Iterable[Held] = ...,
     ) -> Handover:
         """A copy with the fields given changed."""
 
@@ -1735,7 +1731,7 @@ class IkProblem:
         targets: Pose | Iterable[Pose | None] = ...,
         seed: ArrayLike | None = ...,
         hold: Iterable[int] = ...,
-        holding: Held | None = ...,
+        holding: Iterable[Held] = ...,
         tool_offsets: Pose | Iterable[Pose | None] = ...,
     ) -> Self: ...
     @property
@@ -1759,9 +1755,10 @@ class IkProblem:
         moves on them: a mobile base placed beside a table while its arms reach.
         """
     @property
-    def holding(self) -> Held | None:
-        """An object a hand holds, as a pick leaves it: checked as part of the robot, as
-        attaching it (`Held.attachment`) would check it. `None` holds nothing.
+    def holding(self) -> tuple[Held, ...]:
+        """Objects the hands hold (`Held`s), as a pick leaves them: each checked as part of the
+        robot, as attaching it (`Held.attachment`) would check it, an object in each hand an
+        entry each. Empty: nothing.
         """
     @property
     def tool_offsets(self) -> tuple[Pose | None, ...]:
@@ -1774,23 +1771,6 @@ class IkProblem:
         """
     @override
     def __repr__(self) -> str: ...
-    @staticmethod
-    def for_held(
-        robot: Robot,
-        world: int,
-        held: Held,
-        target: Pose,
-        offset: Pose | None = None,
-        *,
-        targets: Pose | Iterable[Pose | None] = ...,
-        seed: ArrayLike | None = ...,
-        hold: Iterable[int] = ...,
-        holding: Held | None = ...,
-        tool_offsets: Pose | Iterable[Pose | None] = ...,
-    ) -> IkProblem:
-        """Targets `held`'s object frame (or a feature at `offset` in the object's frame) at
-        `target` in world `world`, holding `held`.
-        """
     def replace(
         self,
         *,
@@ -1798,7 +1778,7 @@ class IkProblem:
         targets: Pose | Iterable[Pose | None] = ...,
         seed: ArrayLike | None = ...,
         hold: Iterable[int] = ...,
-        holding: Held | None = ...,
+        holding: Iterable[Held] = ...,
         tool_offsets: Pose | Iterable[Pose | None] = ...,
     ) -> IkProblem:
         """A copy with the fields given changed."""
@@ -2201,40 +2181,59 @@ class Near:
 @final
 class Obstacle:
     """Something in a world: a box, ball, cylinder or capsule, made axis-aligned at a center, or a
-    distance grid, which `World.load` makes of a scene's mesh. `placed` sets its frame (center and
-    rotation) to a pose.
+    distance grid, which `World.load` makes of a scene's mesh, with what it is called (`name`) and
+    what may touch it (`touch`). `placed` sets its frame (center and rotation) to a pose; `replace`
+    changes its `pose`, `name` or `touch`.
     """
     @staticmethod
-    def cuboid(center: ArrayLike, half_extents: ArrayLike) -> Obstacle:
+    def cuboid(center: ArrayLike, half_extents: ArrayLike, *, name: str | None = None) -> Obstacle:
         """A box at `center` reaching `half_extents` along each axis (meters)."""
     @staticmethod
-    def sphere(center: ArrayLike, radius: float) -> Obstacle:
+    def sphere(center: ArrayLike, radius: float, *, name: str | None = None) -> Obstacle:
         """A ball."""
     @staticmethod
-    def cylinder(center: ArrayLike, radius: float, half_height: float) -> Obstacle:
+    def cylinder(
+        center: ArrayLike, radius: float, half_height: float, *, name: str | None = None
+    ) -> Obstacle:
         """A solid cylinder along z, `half_height` above and below its center."""
     @staticmethod
-    def capsule(center: ArrayLike, radius: float, half_length: float) -> Obstacle:
+    def capsule(
+        center: ArrayLike, radius: float, half_length: float, *, name: str | None = None
+    ) -> Obstacle:
         """A capsule around the z segment from `-half_length` to `half_length` about its center."""
     @staticmethod
-    def from_grid(grid: SdfGrid) -> Obstacle:
+    def from_grid(grid: SdfGrid, *, name: str | None = None) -> Obstacle:
         """A distance grid (`SdfGrid`) in world coordinates, its frame the world's, where grids built
         from points, depth images and maps belong; `placed` moves it. Obstacles of one grid share
         its values.
         """
     def placed(self, pose: Pose) -> Obstacle:
         """The obstacle moved so that its frame (center and rotation) is `pose`: the center it was
-        made at is replaced. Spheres keep no rotation. To compose `pose` on top of the obstacle's
-        current frame (such as placing a local geom by its body's pose), use `transformed`.
+        made at is replaced. To compose `pose` on top of the obstacle's current frame (such as
+        placing a local geom by its body's pose), use `transformed`.
         """
     def transformed(self, pose: Pose) -> Obstacle:
         """The obstacle moved by `pose`, composing on top of its current frame
         (`self.placed(pose.mul_pose(self.pose))`): keeps any local offset and rotation, unlike
-        `placed`, which replaces them. Spheres keep no rotation.
+        `placed`, which replaces them.
         """
     @property
     def pose(self) -> Pose:
-        """The obstacle's frame: its center and rotation."""
+        """The obstacle's frame: its center and rotation. A sphere is placed with no rotation."""
+    @property
+    def name(self) -> str | None:
+        """What it is called, or `None`: several may share a name, as the parts of one body do.
+        `World.named` finds them.
+        """
+    @property
+    def touch(self) -> tuple[Touch, ...]:
+        """What may touch it in a world (`Touch`s), as fingers touch what they grasp."""
+    def replace(
+        self, *, pose: Pose = ..., name: str | None = ..., touch: Iterable[Touch] = ...
+    ) -> Obstacle:
+        """A copy with `pose`, `name` or `touch` changed:
+        `world[k] = world[k].replace(touch=[*world[k].touch, bp.Touch.held(0)])`.
+        """
     def bounds(self) -> Bounds:
         """The smallest box that holds it along the axes of the frame its pose is in, not its own:
         for an obstacle of a world, a box along the world's axes.
@@ -2494,6 +2493,7 @@ class Pick:
         constraints: Iterable[HandConstraint] = ...,
         enough: int | None = ...,
         payload: Inertial | None = ...,
+        holding: Iterable[Held] = ...,
     ) -> Self: ...
     @property
     def world(self) -> int:
@@ -2575,6 +2575,12 @@ class Pick:
         keeps torque limits: the move away carries it, and `TaskPlan.held` gives it as
         `Held.payload`. `None`: it weighs nothing.
         """
+    @property
+    def holding(self) -> tuple[Held, ...]:
+        """What other hands hold through the task (`Held`s, as a problem's `holding`), each
+        checked as part of the robot: empty, nothing. Tasks of a call that hold alike run as a
+        batch of their own.
+        """
     def lift_world(self, departure: World) -> World:
         """The world for executing the lift with the returned hold attached."""
     @override
@@ -2599,6 +2605,7 @@ class Pick:
         constraints: Iterable[HandConstraint] = ...,
         enough: int | None = ...,
         payload: Inertial | None = ...,
+        holding: Iterable[Held] = ...,
     ) -> Pick:
         """A copy with the fields given changed."""
 
@@ -2638,6 +2645,7 @@ class Place:
         support: Iterable[int] = ...,
         onto: Held | None = ...,
         constraints: Iterable[HandConstraint] = ...,
+        holding: Iterable[Held] = ...,
     ) -> Self: ...
     @property
     def world(self) -> int:
@@ -2722,6 +2730,12 @@ class Place:
         keep them; a pose whose move in begins where they break stops at the transit. A task
         without its transit has no use for them.
         """
+    @property
+    def holding(self) -> tuple[Held, ...]:
+        """What other hands hold through the task (`Held`s, as a problem's `holding`), each
+        checked as part of the robot: empty, nothing. Tasks of a call that hold alike run as a
+        batch of their own.
+        """
     @override
     def __repr__(self) -> str: ...
     def replace(
@@ -2742,6 +2756,7 @@ class Place:
         support: Iterable[int] = ...,
         onto: Held | None = ...,
         constraints: Iterable[HandConstraint] = ...,
+        holding: Iterable[Held] = ...,
     ) -> Place:
         """A copy with the fields given changed."""
 
@@ -2956,7 +2971,7 @@ class PlanProblem:
         start_motion: StartMotion | None = ...,
         hold: Iterable[int] = ...,
         constraints: Iterable[HandConstraint] = ...,
-        holding: Held | None = ...,
+        holding: Iterable[Held] = ...,
         tool_offsets: Pose | Iterable[Pose | None] = ...,
     ) -> Self: ...
     @property
@@ -2997,9 +3012,10 @@ class PlanProblem:
         `goal` must keep them. Every state the path is checked at keeps them.
         """
     @property
-    def holding(self) -> Held | None:
-        """An object a hand holds along the path, as a pick leaves it: checked as part of the
-        robot, as attaching it (`Held.attachment`) would check it. `None` holds nothing.
+    def holding(self) -> tuple[Held, ...]:
+        """Objects the hands hold along the path (`Held`s), as a pick leaves them: each checked
+        as part of the robot, as attaching it (`Held.attachment`) would check it, an object in
+        each hand an entry each. Empty: nothing.
         """
     @property
     def tool_offsets(self) -> tuple[Pose | None, ...]:
@@ -3010,32 +3026,8 @@ class PlanProblem:
         so where an arm cannot cancel a turn left at the tool (one of five joints, or with a
         joint at its limit), a tool pose it can reach may still be reported unreachable.
         """
-    def with_vertical_approach(
-        self, robot: Robot, *, half_width: float, tilt: float, twist: float
-    ) -> PlanProblem:
-        """Bound each targeted hand origin to a vertical column about its goal, preserving the
-        problem's other constraints. Half-width is in world meters, tilt and twist in radians.
-        """
     @override
     def __repr__(self) -> str: ...
-    @staticmethod
-    def for_held(
-        robot: Robot,
-        world: int,
-        start: ArrayLike,
-        held: Held,
-        goal: Pose,
-        offset: Pose | None = None,
-        *,
-        start_motion: StartMotion | None = ...,
-        hold: Iterable[int] = ...,
-        constraints: Iterable[HandConstraint] = ...,
-        holding: Held | None = ...,
-        tool_offsets: Pose | Iterable[Pose | None] = ...,
-    ) -> PlanProblem:
-        """Plans from `start` at rest to place `held`'s object frame (or a feature at `offset` in
-        the object's frame) at `goal` in world `world`, holding `held`.
-        """
     def replace(
         self,
         *,
@@ -3045,10 +3037,16 @@ class PlanProblem:
         start_motion: StartMotion | None = ...,
         hold: Iterable[int] = ...,
         constraints: Iterable[HandConstraint] = ...,
-        holding: Held | None = ...,
+        holding: Iterable[Held] = ...,
         tool_offsets: Pose | Iterable[Pose | None] = ...,
     ) -> PlanProblem:
         """A copy with the fields given changed."""
+    def with_vertical_approach(
+        self, robot: Robot, *, half_width: float, tilt: float, twist: float
+    ) -> PlanProblem:
+        """Bound each targeted hand origin to a vertical column about its goal, preserving the
+        problem's other constraints. Half-width is in world meters, tilt and twist in radians.
+        """
 
 @final
 class PlanResult:
@@ -3191,6 +3189,7 @@ class Pull:
         approach: float = ...,
         constraints: Iterable[HandConstraint] = ...,
         enough: int | None = ...,
+        holding: Iterable[Held] = ...,
     ) -> Self: ...
     @property
     def world(self) -> int:
@@ -3239,6 +3238,12 @@ class Pull:
     @property
     def enough(self) -> int | None:
         """How many plans will do, as `Pick.enough`: `None`, every grasp is tried."""
+    @property
+    def holding(self) -> tuple[Held, ...]:
+        """What other hands hold through the task (`Held`s, as a problem's `holding`), each
+        checked as part of the robot: empty, nothing. Tasks of a call that hold alike run as a
+        batch of their own.
+        """
     @override
     def __repr__(self) -> str: ...
     def replace(
@@ -3256,6 +3261,7 @@ class Pull:
         distance: float = ...,
         constraints: Iterable[HandConstraint] = ...,
         enough: int | None = ...,
+        holding: Iterable[Held] = ...,
     ) -> Pull:
         """A copy with the fields given changed."""
 
@@ -4163,8 +4169,8 @@ class Sequence:
         """
     @property
     def holding(self) -> Held | None:
-        """An object a hand holds through the sequence (`Held`), as a pick leaves it: every blend is
-        checked with it. `None` holds nothing.
+        """Objects the hands hold through the sequence (`Held`s), as a pick leaves them: every blend
+        is checked with each. Empty: nothing.
         """
     def replace(
         self,
@@ -4989,7 +4995,7 @@ class ToolPath:
         hand: int = ...,
         also: Iterable[HandPath] = ...,
         hold: Iterable[int] = ...,
-        holding: Held | None = ...,
+        holding: Iterable[Held] = ...,
         tool_offset: Pose | None = ...,
         tolerance: PoseTolerance | None = ...,
     ) -> Self: ...
@@ -5014,9 +5020,10 @@ class ToolPath:
     def hold(self) -> tuple[int, ...]:
         """Joints that stay where `start` has them along the whole path."""
     @property
-    def holding(self) -> Held | None:
-        """An object a hand holds, as a pick leaves it: checked as part of the robot, as
-        attaching it (`Held.attachment`) would check it. `None` holds nothing.
+    def holding(self) -> tuple[Held, ...]:
+        """Objects the hands hold (`Held`s), as a pick leaves them: each checked as part of the
+        robot, as attaching it (`Held.attachment`) would check it, an object in each hand an
+        entry each. Empty: nothing.
         """
     @property
     def tool_offset(self) -> Pose | None:
@@ -5026,24 +5033,6 @@ class ToolPath:
         """Optional per-axis pose tolerances for `hand`."""
     @override
     def __repr__(self) -> str: ...
-    @staticmethod
-    def for_held(
-        world: int,
-        start: ArrayLike,
-        held: Held,
-        waypoints: Iterable[Pose],
-        offset: Pose | None = None,
-        *,
-        hand: int = ...,
-        also: Iterable[HandPath] = ...,
-        hold: Iterable[int] = ...,
-        holding: Held | None = ...,
-        tool_offset: Pose | None = ...,
-        tolerance: PoseTolerance | None = ...,
-    ) -> ToolPath:
-        """Follows `waypoints` directly on `held`'s object frame (or a feature at `offset` in the
-        object's frame, such as a mug's spout or a brush's tip) in world `world`.
-        """
     def replace(
         self,
         *,
@@ -5053,7 +5042,7 @@ class ToolPath:
         waypoints: Iterable[Pose] = ...,
         also: Iterable[HandPath] = ...,
         hold: Iterable[int] = ...,
-        holding: Held | None = ...,
+        holding: Iterable[Held] = ...,
         tool_offset: Pose | None = ...,
         tolerance: PoseTolerance | None = ...,
     ) -> ToolPath:
@@ -5195,17 +5184,13 @@ class TorqueOptions:
 
 @final
 class Touch:
-    """Links that may touch one obstacle of a `World`, or keep a per-pair clearance bound against
-    it. With `clearance=None` (default), contact between them is ignored altogether; with a
-    finite `clearance` (meters), negative or zero values allow guarded surface sliding while
-    still blocking deeper penetration, and positive values require extra standoff.
+    """Parts of the robot that may touch an obstacle (`Obstacle.touch`), or keep a per-pair
+    clearance bound against it. With `clearance=None` (default), contact between them is
+    ignored altogether; with a finite `clearance` (meters), negative or zero values allow
+    guarded surface sliding while still blocking deeper penetration, and positive values
+    require extra standoff.
     """
-    def __new__(
-        cls, obstacle: int, links: Iterable[RobotPart | str], clearance: float | None = None
-    ) -> Self: ...
-    @property
-    def obstacle(self) -> int:
-        """The obstacle's index in `World.obstacles`."""
+    def __new__(cls, links: Iterable[RobotPart | str], clearance: float | None = None) -> Self: ...
     @property
     def links(self) -> tuple[RobotPart, ...]:
         """Parts of the robot (`RobotPart`): its links, such as a hand's (`Robot.hand_links`),
@@ -5215,21 +5200,10 @@ class Touch:
     def clearance(self) -> float | None:
         """Minimum allowed signed distance (meters), or `None` to ignore contact altogether."""
     @staticmethod
-    def guarded(obstacle: int, links: Iterable[RobotPart | str], clearance: float) -> Touch:
-        """Sets a per-pair minimum signed distance `clearance` (meters) between `links` and
-        obstacle `obstacle`: negative or zero for guarded surface sliding, positive for extra
-        standoff.
-        """
-    @staticmethod
-    def held(obstacle: int, hand: int) -> Touch:
-        """Lets what hand `hand` holds touch obstacle `obstacle`, as an object rests on what it
-        is set down on: the object of a problem's `holding`. The device that holds nothing
-        takes it, for one hand in an upload.
-        """
-    @staticmethod
-    def held_guarded(obstacle: int, hand: int, clearance: float) -> Touch:
-        """Sets a per-pair minimum signed distance `clearance` (meters) between what hand `hand`
-        holds and obstacle `obstacle`, as `Touch.guarded` does for a robot link.
+    def held(hand: int, clearance: float | None = None) -> Touch:
+        """Lets what hand `hand` holds touch the obstacle, as an object rests on what it is set
+        down on: the object of a problem's `holding`; with `clearance`, as `Touch` guards a
+        link.
         """
     @override
     def __eq__(self, value: builtins.object, /) -> bool: ...
@@ -5239,11 +5213,7 @@ class Touch:
     @override
     def __repr__(self) -> str: ...
     def replace(
-        self,
-        *,
-        obstacle: int = ...,
-        links: Iterable[RobotPart | str] = ...,
-        clearance: float | None = ...,
+        self, *, links: Iterable[RobotPart | str] = ..., clearance: float | None = ...
     ) -> Touch:
         """A copy with the fields given changed."""
 
@@ -5346,6 +5316,7 @@ class Turn:
         stays: bool = ...,
         constraints: Iterable[HandConstraint] = ...,
         enough: int | None = ...,
+        holding: Iterable[Held] = ...,
     ) -> Self: ...
     @property
     def world(self) -> int:
@@ -5413,6 +5384,12 @@ class Turn:
     @property
     def enough(self) -> int | None:
         """How many plans will do, as `Pick.enough`: `None`, every grasp is tried."""
+    @property
+    def holding(self) -> tuple[Held, ...]:
+        """What other hands hold through the task (`Held`s, as a problem's `holding`), each
+        checked as part of the robot: empty, nothing. Tasks of a call that hold alike run as a
+        batch of their own.
+        """
     @override
     def __repr__(self) -> str: ...
     def replace(
@@ -5432,6 +5409,7 @@ class Turn:
         stays: bool = ...,
         constraints: Iterable[HandConstraint] = ...,
         enough: int | None = ...,
+        holding: Iterable[Held] = ...,
     ) -> Turn:
         """A copy with the fields given changed."""
 
@@ -5460,28 +5438,36 @@ class Weighing:
 
 @final
 class World:
-    """One scene to plan in. Problems name their world by its index in the list uploaded with
-    `Device.upload`.
+    """One scene to plan in, built in place: `add` gives each obstacle an id, which no other
+    obstacle's removal changes, and `world[id]` is that obstacle. Problems name their world by its
+    index in the list uploaded with `Device.upload`. A world read back from an upload (`worlds[0]`)
+    is a copy of what was uploaded, which a change would not reach: it raises `InputError` on any,
+    and `copy.copy` of it gives one to change and upload again.
     """
-    def __new__(
-        cls,
-        obstacles: Iterable[Obstacle] | None = None,
-        *,
-        touch: Iterable[Touch] = ...,
-        names: Iterable[str] = ...,
-    ) -> Self: ...
-    @property
-    def obstacles(self) -> tuple[Obstacle, ...]:
-        """Everything in the scene; uploading checks each is well formed."""
-    @property
-    def touch(self) -> tuple[Touch, ...]:
-        """Links allowed to touch particular obstacles."""
-    @property
-    def names(self) -> tuple[str, ...]:
-        """What each obstacle is called: `names[k]` names `obstacles[k]`, and obstacles past the
-        end, or named `""`, have none. Several may share a name, as the parts of one body do.
-        `World.load` names each by the file's body (or the world's own geom), `with_body` by
-        the body, and `named` finds them. Uploading refuses more names than obstacles.
+    def __new__(cls, obstacles: Iterable[Obstacle] | None = None) -> Self: ...
+    def add(self, obstacle: Obstacle) -> int:
+        """Adds `obstacle` and gives its id:
+        `table = world.add(bp.Obstacle.cuboid(..., name="table"))`.
+        """
+    def remove(self, id: int) -> Obstacle:
+        """Takes obstacle `id` out, as a hand picking it up does, and returns it: every other
+        obstacle keeps its id. Raises `InputError` for an id the world does not have.
+        """
+    def __getitem__(self, key: int, /) -> Obstacle: ...
+    def __setitem__(self, key: int, value: Obstacle, /) -> None: ...
+    def __len__(self) -> int: ...
+    def __iter__(self) -> Iterator[int]: ...
+    def items(self) -> list[tuple[int, Obstacle]]:
+        """Each obstacle with its id, `(id, obstacle)`, in the order of their ids."""
+    def named(self, name: str) -> list[int]:
+        """The ids of the obstacles named `name`, in order: empty where none is."""
+    def add_body(self, body: Body, pose: Pose) -> list[int]:
+        """Adds `body`'s shapes where its frame is at `pose`, named for the body, and gives their
+        ids: a simulator's body where it is now.
+        """
+    def add_always_touching(self, robot: Robot) -> None:
+        """Lets the links that touch an obstacle in every configuration touch it, as a link turning
+        just above the base touches its table: one `Touch` added to each such obstacle.
         """
     @staticmethod
     def load(path: StrPath, options: SdfOptions | None = None) -> World:
@@ -5492,9 +5478,9 @@ class World:
         file is left out, so a scene that includes its robot loads as what the robot plans
         around. Planes become slabs below their surface, ellipsoids their bounding boxes, and
         meshes distance grids of their convex hulls, as MuJoCo collides them, laid out by
-        `options` (`SdfOptions()` if not given). Each obstacle is named (`names`) for the body
-        it belongs to, or a geom of the world body by its own name, so a table is
-        `world.named("table")`. The world has no touches. Raises `LoadError`
+        `options` (`SdfOptions()` if not given). Each obstacle is named (`Obstacle.name`) for the
+        body it belongs to, or a geom of the world body by its own name, so a table is
+        `world.named("table")`. Nothing touches any. Raises `LoadError`
         naming the file where it cannot be read or understood, OpenUSD files among them:
         these builds leave out the library's `usd` feature.
         """
@@ -5502,45 +5488,20 @@ class World:
     def bodies(path: StrPath, options: SdfOptions | None = None) -> tuple[Body, ...]:
         """What an MJCF scene (`.xml`, `.mjcf`) moves as one piece, by name, each body with its
         collision shapes in its own frame, for a caller that knows where each is now, as a
-        simulator does: `body.at(pose)` gives a world its obstacles, with MuJoCo's pose
+        simulator does: `world.add_body(body, pose)` adds its shapes, with MuJoCo's pose
         `Pose(data.xpos[i], data.xquat[i], scalar_first=True)`. `World.load` reads what the
         file fixes in place; together they hold every colliding shape but the robot's, each
         once. A body is a named body directly in the world body whose subtree has no joint but
         a free joint of its own, or none on a mocap body. Its shapes are the colliding geoms of
         its whole subtree, as `World.load` reads them, meshes as distance grids laid out by
-        `options` (`SdfOptions()` if not given). Bodies with any other joint (a door, a robot)
-        are not bodies, and jointless bodies that are not mocap bodies are `World.load`'s, as
-        is an unnamed mocap body; an unnamed free body fails the load, as it fails
-        `World.load`. A body without colliding geoms has no shapes. In file order. Raises
-        `LoadError` naming the file where it cannot be read or understood, for a free body
-        MuJoCo aligns with its inertial frame (`alignfree`, `<freejoint align>`), naming it,
-        and for OpenUSD files: these builds leave out the library's `usd` feature.
+        `options` (`SdfOptions()` if not given), each named for the body. Bodies with any other
+        joint (a door, a robot) are not bodies, and jointless bodies that are not mocap bodies
+        are `World.load`'s, as is an unnamed mocap body; an unnamed free body fails the load, as
+        it fails `World.load`. A body without colliding geoms has no shapes. In file order.
+        Raises `LoadError` naming the file where it cannot be read or understood, for a free
+        body MuJoCo aligns with its inertial frame (`alignfree`, `<freejoint align>`), naming
+        it, and for OpenUSD files: these builds leave out the library's `usd` feature.
         """
-    def named(self, name: str) -> list[int]:
-        """The indices of the obstacles named `name`, in order: empty where none is, and for `""`."""
-    def with_body(self, body: Body, pose: Pose) -> World:
-        """A copy with `body`'s shapes added where its frame is at `pose`, named for the body
-        (Rust's `World::add_body`): a simulator's body where it is now.
-        """
-    def without(self, obstacle: int) -> World:
-        """A copy without obstacle `obstacle`, as a hand picking it up takes it (Rust's
-        `World::remove`): its touches and name go with it, and those of the obstacles after
-        it follow them down.
-        """
-    def always_touching(self, robot: Robot) -> tuple[Touch, ...]:
-        """The links that touch an obstacle in every configuration, as a link turning just
-        above the base touches its table.
-        """
-    @override
-    def __repr__(self) -> str: ...
-    def replace(
-        self,
-        *,
-        obstacles: Iterable[Obstacle] = ...,
-        touch: Iterable[Touch] = ...,
-        names: Iterable[str] = ...,
-    ) -> World:
-        """A copy with the fields given changed."""
     @staticmethod
     def sync_from_mujoco(
         model: builtins.object,
@@ -5549,18 +5510,21 @@ class World:
         robot: Robot | None = None,
         exclude: Iterable[str] | None = None,
         sdf_options: SdfOptions | None = None,
-        touch: Iterable[Touch] | None = None,
-    ) -> World:
-        """Builds a `World` directly from a live MuJoCo `(model, data)` pair: reads every
-        colliding geom (`contype != 0 or conaffinity != 0`) at its current `data.geom_xpos`
-        and `data.geom_xmat`, covering static fixtures, concave multi-geom assemblies,
-        cylinders, capsules, meshes (as cached convex-hull distance grids), free bodies,
-        mocap bodies and articulated fixtures (flaps, doors, drawers).
+    ) -> tuple[World, dict[int, int]]:
+        """A `World` read from a live MuJoCo `(model, data)` pair, and the id it gave each geom:
+        `world, geoms = World.sync_from_mujoco(...)`, `geoms` a dict from MuJoCo geom id to
+        obstacle id. Reads every colliding geom (`contype != 0 or conaffinity != 0`) at its
+        current `data.geom_xpos` and `data.geom_xmat`, covering static fixtures, concave
+        multi-geom assemblies, cylinders, capsules, meshes (as cached convex-hull distance
+        grids), free bodies, mocap bodies and articulated fixtures (flaps, doors, drawers). Each
+        obstacle is named for its body, or a geom of the world body by its own name.
 
         Pass `robot` to omit the robot's bodies automatically, `exclude` for body or geom
-        names to omit (such as a currently held object), `sdf_options` for mesh grids, and
-        `touch` for allowed or guarded contacts.
+        names to omit (such as a currently held object), and `sdf_options` for mesh grids.
         """
+    def __copy__(self) -> World: ...
+    @override
+    def __repr__(self) -> str: ...
 
 @disjoint_base
 class WorldPart:
