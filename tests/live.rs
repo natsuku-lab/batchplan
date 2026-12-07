@@ -709,7 +709,7 @@ fn a_step_slowed_for_an_obstacle_lists_it_and_not_the_robots_own_links() {
             .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
             .collect();
         let near = device
-            .contacts(&free, &[WorldId(0)], &q, o.slow_within)
+            .contacts(&free, &[WorldId(0)], &q, o.slow_within, &[])
             .unwrap()
             .remove(0);
         let apart = |c: &Contact| own(c) && c.distance() > 0.004;
@@ -734,7 +734,7 @@ fn a_step_slowed_for_an_obstacle_lists_it_and_not_the_robots_own_links() {
             let step = batchplan::servo(&device, &worlds, WorldId(0), &state, target, &o).unwrap();
             if matches!(step.status, ServoStatus::Slowing { .. }) {
                 let at = device
-                    .contacts(&worlds, &[WorldId(0)], &state.position, o.slow_within)
+                    .contacts(&worlds, &[WorldId(0)], &state.position, o.slow_within, &[])
                     .unwrap();
                 exercised |= at[0].iter().any(own);
                 slowing.push(step.contacts.clone());
@@ -1478,7 +1478,13 @@ fn a_graze_is_named_on_every_device() {
     for k in 0.. {
         let at = (t + k as f32 * o.check_every).min(duration);
         let near = cpu
-            .contacts(&point, &[WorldId(0)], &state_at(&first, at).position, 1.0)
+            .contacts(
+                &point,
+                &[WorldId(0)],
+                &state_at(&first, at).position,
+                1.0,
+                &[],
+            )
             .unwrap();
         let ball = near[0]
             .iter()
@@ -1545,7 +1551,7 @@ fn a_stop_that_cannot_end_short_of_a_box_reports_the_collision() {
                 // What the motion it is on meets at `at`, where its stop samples on its own clock.
                 let q = state_at(follower.trajectory(), at - follower.began()).position;
                 let there = device
-                    .contacts(&worlds, &[WorldId(0)], &q, 0.0)
+                    .contacts(&worlds, &[WorldId(0)], &q, 0.0, &[])
                     .unwrap()
                     .remove(0);
                 let same = there.len() == contacts.len()
@@ -1660,7 +1666,7 @@ fn rod() -> Held {
 fn carry_at(robot: &Robot, device: &Device, speed: f32) -> Trajectory {
     let worlds = device.upload(&[World::default()]).unwrap();
     let problem = PlanProblem {
-        holding: Some(rod()),
+        holding: vec![rod()],
         ..PlanProblem::new(FROM.to_vec(), TO.to_vec())
     };
     let plans = batchplan::plan(device, &worlds, &[problem], &PlanOptions::default()).unwrap();
@@ -1733,7 +1739,7 @@ fn a_follower_stops_for_what_the_object_it_holds_would_hit() {
             clear_along(&device, &blocked, &carry) && !clear_along(&holder, &blocked, &carry),
             "{name}: the box is in the rod's way and not the arm's"
         );
-        let run = |holding: Option<Held>| {
+        let run = |holding: Vec<Held>| {
             let o = FollowerOptions {
                 keeps: Keeps::Path,
                 holding,
@@ -1754,7 +1760,7 @@ fn a_follower_stops_for_what_the_object_it_holds_would_hit() {
             }
             statuses
         };
-        let statuses = run(Some(rod()));
+        let statuses = run(vec![rod()]);
         let stopping = |s: &FollowStatus| matches!(s, FollowStatus::Stopping { contacts } if name_the_rod(contacts));
         assert!(
             statuses.iter().any(|(s, _)| stopping(s))
@@ -1770,7 +1776,7 @@ fn a_follower_stops_for_what_the_object_it_holds_would_hit() {
             "{name}"
         );
         // Told of no rod, the follower sees a clear path and carries the rod through the box.
-        let statuses = run(None);
+        let statuses = run(vec![]);
         assert!(
             statuses.iter().any(|(_, clear)| !clear)
                 && statuses.last().map(|(s, _)| s) == Some(&FollowStatus::Arrived),
@@ -1796,7 +1802,7 @@ fn replans_carry_what_the_follower_holds() {
             "{name}: the box is in the rod's way and not the arm's"
         );
         let o = FollowerOptions {
-            holding: Some(rod()),
+            holding: vec![rod()],
             ..replans()
         };
         let mut follower = Follower::try_new(&robot, WorldId(0), carry.clone(), 0.0, o).unwrap();
@@ -1845,7 +1851,7 @@ fn a_robot_held_far_back_is_followed_from_where_it_is_with_what_it_holds() {
             "{name}: the box is in the rod's way and not the arm's"
         );
         let o = FollowerOptions {
-            holding: Some(rod()),
+            holding: vec![rod()],
             // Room to find the way around from rest.
             budget: 0.5,
             ..replans()
@@ -1884,7 +1890,7 @@ fn a_stop_that_takes_the_held_object_into_a_box_reports_the_collision() {
         let duration = carry.duration();
         let holder = holding_the_rod(&robot, &device);
         let o = FollowerOptions {
-            holding: Some(rod()),
+            holding: vec![rod()],
             ..replans()
         };
         let mut follower = Follower::try_new(&robot, WorldId(0), carry.clone(), 0.0, o).unwrap();
@@ -1949,7 +1955,7 @@ fn a_follower_holding_an_object_checks_the_robot_of_each_ticks_device() {
         );
         let o = FollowerOptions {
             keeps: Keeps::Path,
-            holding: Some(rod()),
+            holding: vec![rod()],
             ..Default::default()
         };
         let mut follower = Follower::try_new(&robot, WorldId(0), carry, 0.0, o).unwrap();
@@ -1972,7 +1978,7 @@ fn a_hold_the_robot_cannot_take_is_an_input_error() {
     let (carry, _) = carry(&robot, &device, 0.6);
     let refused = |robot: &Robot, holding: Held| {
         let o = FollowerOptions {
-            holding: Some(holding),
+            holding: vec![holding],
             ..replans()
         };
         matches!(
@@ -2028,7 +2034,7 @@ fn line(robot: &Robot, device: &Device) -> (Trajectory, Vec3, Vec3) {
         hand: Hand(0),
         waypoints: vec![to],
         hold: vec![],
-        holding: None,
+        holding: vec![],
         also: vec![],
         tool_offset: None,
         tolerance: None,

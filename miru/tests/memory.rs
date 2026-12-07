@@ -704,7 +704,7 @@ fn a_world_is_the_known_shapes_then_each_object() {
             }
             let worlds = device.upload(std::slice::from_ref(&planned.world));
             let worlds = worlds.expect("a world the device takes");
-            let contacts = device.contacts(&worlds, &[WorldId(0)], &OVER_THE_CAN, 0.0);
+            let contacts = device.contacts(&worlds, &[WorldId(0)], &OVER_THE_CAN, 0.0, &[]);
             let contacts = contacts.expect("the arm's contacts");
             if !contacts[0].is_empty() {
                 wrong.push(format!("{name}: the arm touches {:?}", contacts[0]));
@@ -833,7 +833,7 @@ fn the_arms_shadow_in_the_map_does_not_reach_the_arm() {
         let worlds = device.upload(std::slice::from_ref(&planned.world));
         let worlds = worlds.expect("a world the device takes");
         let contacts = device
-            .contacts(&worlds, &[WorldId(0)], &IN_BOWL, 0.0)
+            .contacts(&worlds, &[WorldId(0)], &IN_BOWL, 0.0, &[])
             .expect("the arm's contacts");
         if !contacts[0].is_empty() {
             let named: Vec<String> = (contacts[0].iter())
@@ -3197,7 +3197,7 @@ fn the_split_world_reaches_a_grip_and_lifts_only_attributable_material() {
             hand: Hand(0),
             waypoints: vec![Pose::new(g.pose.position + Vec3::Z * 0.01, g.pose.rotation)],
             hold: vec![],
-            holding: None,
+            holding: vec![],
             also: vec![],
             tool_offset: None,
             tolerance: None,

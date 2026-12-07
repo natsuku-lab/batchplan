@@ -48,12 +48,12 @@ pub struct Sequence {
     /// blends all break them stops. The paths should keep them already, as `plan` keeps a
     /// problem's.
     pub constraints: Vec<HandConstraint>,
-    /// An object a hand holds through the sequence, as a pick leaves it: every blend is checked
-    /// with it, as attaching it ([`Held::attachment`]) to the robot relocked at its
-    /// [`Held::locked`] would check it. `None` holds nothing. Where more hands than one hold it
-    /// ([`Held::also`]), every blend keeps each at its grasp, as under `constraints` that pin
-    /// them.
-    pub holding: Option<Held>,
+    /// Objects the hands hold through the sequence, as a pick leaves them: every blend is checked
+    /// with each, as attaching it ([`Held::attachment`]) to the robot relocked at its
+    /// [`Held::locked`] would check it, an object in each hand an entry each. Empty: nothing.
+    /// Where more hands than one hold one ([`Held::also`]), every blend keeps each at its grasp,
+    /// as under `constraints` that pin them.
+    pub holding: Vec<Held>,
 }
 
 /// How [`join`] checks its blends.
@@ -106,8 +106,8 @@ const MEET: f32 = 1e-5;
 /// Joins each sequence's motions into one path that passes each join without stopping, within the
 /// blend radius of it, where that is sooner and collision-free in the sequence's world: one
 /// [`Joined`] per sequence, in order. Sequences run in parallel on the device's threads; those
-/// that hold an object ([`Sequence::holding`]) run as a batch for each object and grasp, on a
-/// device holding it, and `device` must not hold one in that hand already.
+/// that hold objects ([`Sequence::holding`]) run as a batch for each set of objects and grasps,
+/// on a device holding them, and `device` must not hold one in those hands already.
 pub fn join(
     device: &Device,
     worlds: &Worlds,
@@ -132,9 +132,7 @@ pub fn join(
             sequence.paths.len()
         );
         constraint::check(robot, &sequence.constraints, &format!("sequence {i}"))?;
-        if let Some(held) = &sequence.holding {
-            held.check(robot, worlds, &format!("sequence {i}"))?;
-        }
+        held::check_holding(robot, worlds, &sequence.holding, || format!("sequence {i}"))?;
         for (k, &radius) in sequence.blends.iter().enumerate() {
             ensure_input!(
                 radius >= 0.0 && radius.is_finite(),
@@ -170,8 +168,8 @@ pub fn join(
     }
     // A robot holding an object keeps its joints and their limits, so the bare robot times every
     // blend; only the collision checks run on the device that holds it.
-    let holds: Vec<Option<&Held>> = sequences.iter().map(|s| s.holding.as_ref()).collect();
-    let parts = held::by_hold(device, &holds, |on, items| {
+    let holds: Vec<&[Held]> = sequences.iter().map(|s| &s.holding[..]).collect();
+    let parts = held::by_hold(device, worlds, &holds, |on, items| {
         let mut searches: Vec<_> = items
             .iter()
             .map(|&i| Deferred::new(None, move || Joining::new(robot, &sequences[i], o)))
@@ -249,7 +247,7 @@ struct Joining<'a> {
 impl<'a> Joining<'a> {
     fn new(robot: &'a Robot, sequence: &'a Sequence, o: &JoinOptions) -> Self {
         let n = robot.dof();
-        let constraints = held::pinned(sequence.holding.as_ref(), &sequence.constraints);
+        let constraints = held::pinned(&sequence.holding, &sequence.constraints);
         let last = sequence.paths.len() - 1;
         let radii = &sequence.blends[..];
         // The blend radius of the join before motion `k` and of the one after it, 0 where there is
@@ -683,7 +681,7 @@ mod tests {
             paths,
             blends: vec![blend],
             constraints: vec![],
-            holding: None,
+            holding: vec![],
         }
     }
 

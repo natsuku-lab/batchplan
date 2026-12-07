@@ -269,7 +269,7 @@ fn pose_goals_keep_what_the_hand_holds() {
     };
     let ik = batchplan::solve_ik(&device, &worlds, &[bare], &o.goal_ik).unwrap();
     let holding = |goal: Goal| PlanProblem {
-        holding: Some(rod.clone()),
+        holding: vec![rod.clone()],
         ..PlanProblem::new(start.clone(), goal)
     };
     let without = holding(ik.at(0).unwrap().nearest(&start).into());

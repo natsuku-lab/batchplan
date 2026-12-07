@@ -41,7 +41,7 @@ fn main() -> Result<()> {
         hand: Hand(0),
         waypoints: vec![to],
         hold: vec![],
-        holding: None,
+        holding: vec![],
         also: vec![],
         tool_offset: None,
         tolerance: None,

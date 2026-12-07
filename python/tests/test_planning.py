@@ -748,14 +748,22 @@ def test_transformed_guarded_clearance_for_held_and_pose_tolerance(tasks_robot):
     followed = bp.follow(
         device,
         empty,
-        [bp.ToolPath.for_held(0, q, held, [pour_end], offset=spout)],
+        [
+            bp.ToolPath(
+                0,
+                q,
+                [pour_end],
+                holding=[held],
+                tool_offset=held.offset_in_hand(spout),
+            )
+        ],
     )
     assert followed[0].fraction == 1.0, followed[0].stopped
     goal_spout = bp.Pose(spout_start.position + np.array([0.04, 0.05, -0.04]), spout_start.rotation)
     ik = bp.solve_ik(
         device,
         empty,
-        [bp.IkProblem.for_held(tasks_robot, 0, held, goal_spout, offset=spout)],
+        [bp.IkProblem(0, goal_spout, holding=[held], tool_offsets=[held.offset_in_hand(spout)])],
     )
     assert ik[0] is not None
     reached = held.object_pose(tasks_robot, ik[0].best).mul_pose(spout)
@@ -763,7 +771,11 @@ def test_transformed_guarded_clearance_for_held_and_pose_tolerance(tasks_robot):
     planned = bp.plan(
         device,
         empty,
-        [bp.PlanProblem.for_held(tasks_robot, 0, q, held, goal_spout, offset=spout)],
+        [
+            bp.PlanProblem(
+                0, q, goal_spout, holding=[held], tool_offsets=[held.offset_in_hand(spout)]
+            )
+        ],
     )
     assert not isinstance(planned[0], bp.PlanFailure), planned[0]
 

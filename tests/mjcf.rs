@@ -640,7 +640,7 @@ fn bodies_excluded_from_contact_do_not_collide() {
         let device = Device::cpu(robot).unwrap();
         let worlds = device.upload(&[World::default()]).unwrap();
         let contacts = device
-            .contacts(&worlds, &[WorldId(0)], &folded, 0.0)
+            .contacts(&worlds, &[WorldId(0)], &folded, 0.0, &[])
             .unwrap();
         let pairs = contacts[0].iter().filter_map(|c| match c {
             batchplan::Contact::SelfCollision {

@@ -72,7 +72,7 @@ impl Sequence {
                 "paths" => (s.paths, self.dof) = paths(&value)?,
                 "blends" => s.blends = Vec::from_py(&value)?,
                 "constraints" => s.constraints = Vec::from_py(&value)?,
-                "holding" => s.holding = Option::from_py(&value)?,
+                "holding" => s.holding = Vec::from_py(&value)?,
                 _ => {
                     return Err(PyTypeError::new_err(format!(
                         "Sequence has no field '{key}'"
@@ -104,7 +104,7 @@ impl Sequence {
                 paths,
                 blends: Vec::from_py(blends)?,
                 constraints: vec![],
-                holding: None,
+                holding: vec![],
             },
             dof,
         };
@@ -138,8 +138,8 @@ impl Sequence {
         self.inner.constraints.to_py(py)
     }
 
-    /// An object a hand holds through the sequence (`Held`), as a pick leaves it: every blend is
-    /// checked with it. `None` holds nothing.
+    /// Objects the hands hold through the sequence (`Held`s), as a pick leaves them: every blend
+    /// is checked with each. Empty: nothing.
     #[getter]
     fn holding<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         self.inner.holding.to_py(py)

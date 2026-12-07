@@ -388,13 +388,13 @@ def test_sync_from_mujoco_skips_excluded_high_poly_meshes_and_held_from_mujoco_b
     # Table sits 10 cm below mug base (z = 0 vs base z = 0.1): zero contacts on CPU and GPU.
     dev = bp.Device.cpu(robot)
     worlds = dev.upload([w2])
-    contacts = dev.contacts_holding(worlds, [0], q.reshape(1, -1), 0.0, [held])
+    contacts = dev.contacts(worlds, [0], q.reshape(1, -1), 0.0, holding=[[held]])
     assert contacts == ((),)
     # Table raised to z = 0.08 (still 2 cm below mug base z = 0.1): still zero contacts (would
     # have plunged 28 mm deep if Held wiped the +0.048 m local offset).
     high_table = bp.World([bp.Obstacle.cuboid([0.3, 0.0, 0.06], [0.2, 0.2, 0.02])])
     worlds_high = dev.upload([high_table])
-    assert dev.contacts_holding(worlds_high, [0], q.reshape(1, -1), 0.0, [held]) == ((),)
+    assert dev.contacts(worlds_high, [0], q.reshape(1, -1), 0.0, holding=[[held]]) == ((),)
 
 
 def test_observe_grasp_across_a_lift():

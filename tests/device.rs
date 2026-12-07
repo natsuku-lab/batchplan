@@ -277,7 +277,7 @@ fn malformed_batches_are_errors_on_every_device() {
         unknown[0] = f32::NAN;
         assert!(
             matches!(
-                d.contacts(&worlds, &[WorldId(0)], &unknown, 0.0),
+                d.contacts(&worlds, &[WorldId(0)], &unknown, 0.0, &[]),
                 Err(Error::Input(_))
             ),
             "{name}: contacts of a configuration that is not finite"
@@ -448,7 +448,7 @@ fn malformed_batches_are_errors_on_every_device() {
             blends: vec![0.05],
             paths,
             constraints: vec![],
-            holding: None,
+            holding: vec![],
         };
         let o = JoinOptions::default();
         let meeting = sequence(vec![motion(&q, &other), motion(&other, &q)]);
@@ -552,7 +552,7 @@ fn malformed_batches_are_errors_on_every_device() {
     let target = robot.ee_pose(&q, Hand(0));
     let ik = [
         IkProblem {
-            holding: Some(ball(0)),
+            holding: vec![ball(0)],
             ..IkProblem::new(target)
         },
         IkProblem::new(target),
@@ -574,7 +574,7 @@ fn malformed_batches_are_errors_on_every_device() {
     let touching = both.upload(&[resting]).unwrap();
     let at = two.default_q().to_vec();
     let other_hand = PlanProblem {
-        holding: Some(ball(1)),
+        holding: vec![ball(1)],
         ..PlanProblem::new(at.clone(), at)
     };
     let planned = batchplan::plan(&both, &touching, &[other_hand], &PlanOptions::default());
@@ -589,10 +589,10 @@ fn malformed_batches_are_errors_on_every_device() {
     let carried = Device::cpu(&torso).unwrap();
     let at = torso.default_q().to_vec();
     let turning = PlanProblem {
-        holding: Some(Held {
+        holding: vec![Held {
             locked: [("panda_joint1".to_string(), 0.8)].into(),
             ..ball(0)
-        }),
+        }],
         ..PlanProblem::new(at.clone(), at)
     };
     let worlds = carried.upload(&[World::default()]).unwrap();
@@ -1090,7 +1090,7 @@ fn contacts_measure_a_rotated_grid_as_clearance_does() {
         let worlds = device.upload(&scenes).unwrap();
         for (world, expected) in expected.iter().enumerate() {
             let found = device
-                .contacts(&worlds, &vec![WorldId(world); 128], &q, 2.0)
+                .contacts(&worlds, &vec![WorldId(world); 128], &q, 2.0, &[])
                 .unwrap();
             for (contacts, &distance) in found.iter().zip(expected) {
                 let nearest = contacts.iter().find_map(|contact| match contact {
@@ -1146,9 +1146,9 @@ fn contacts_name_what_each_clearance_measures() {
     let mut listed = None;
     for d in common::devices(&robot) {
         let worlds = d.upload(&scenes).unwrap();
-        let contacts = d.contacts(&worlds, &item_world, &q, within).unwrap();
+        let contacts = d.contacts(&worlds, &item_world, &q, within, &[]).unwrap();
         let on_mount = vec![WorldId(2); items];
-        let mounted = d.contacts(&worlds, &on_mount, &q, within).unwrap();
+        let mounted = d.contacts(&worlds, &on_mount, &q, within, &[]).unwrap();
         let exact = cpu
             .evaluate(&cpu_worlds, &item_world, &q, &everything)
             .unwrap();
@@ -1200,7 +1200,7 @@ fn contacts_name_what_each_clearance_measures() {
         );
         // Allowed to touch the table, the links name only the boxes.
         let touching = d
-            .contacts(&worlds, &vec![WorldId(1); items], &q, within)
+            .contacts(&worlds, &vec![WorldId(1); items], &q, within, &[])
             .unwrap();
         let on_table = touching.iter().flatten().any(|c| {
             matches!(
@@ -2706,7 +2706,7 @@ fn ik_takes_a_continuous_joint_past_a_turn_on_every_device() {
         targets: vec![Some(robot.ee_pose(&there, Hand(0)))],
         seed: Some(seed),
         hold: vec![],
-        holding: None,
+        holding: vec![],
         tool_offsets: vec![],
     };
     let one_seed = IkOptions {
@@ -2756,7 +2756,7 @@ fn seeded_ik_stays_on_the_branch_it_starts_from() {
             targets: vec![Some(target)],
             seed: Some(here.clone()),
             hold: vec![],
-            holding: None,
+            holding: vec![],
             tool_offsets: vec![],
         };
         let ik = batchplan::solve_ik(&d, &worlds, &[seeded], &one_seed).unwrap();

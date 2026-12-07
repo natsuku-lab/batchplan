@@ -181,11 +181,11 @@ def test_holding_and_constraints_reach_the_planner(tasks_robot):
     hand = tasks_robot.ee_pose(q)
     nowhere = bp.Held(5, bp.Obstacle.sphere((0.0, 0.0, 0.0), 0.02), bp.Pose.IDENTITY)
     with pytest.raises(bp.InputError, match="hand 5"):
-        bp.solve_ik(device, worlds, [bp.IkProblem(0, hand, holding=nowhere)])
+        bp.solve_ik(device, worlds, [bp.IkProblem(0, hand, holding=[nowhere])])
     with pytest.raises(bp.InputError, match="hand 5"):
-        bp.plan(device, worlds, [bp.PlanProblem(0, q, q, holding=nowhere)])
+        bp.plan(device, worlds, [bp.PlanProblem(0, q, q, holding=[nowhere])])
     with pytest.raises(bp.InputError, match="hand 5"):
-        bp.follow(device, worlds, [bp.ToolPath(0, q, [hand], holding=nowhere)])
+        bp.follow(device, worlds, [bp.ToolPath(0, q, [hand], holding=[nowhere])])
     away = bp.Pose(hand.position + np.array((0.5, 0.0, 0.0)), hand.rotation)
     pinned = bp.HandConstraint(0, away, position=(0.0, 0.0, 0.0))
     with pytest.raises(bp.InputError, match="start"):

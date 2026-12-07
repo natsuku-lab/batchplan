@@ -325,7 +325,7 @@ fn solutions(
         targets: vec![Some(at)],
         seed: Some(start.to_vec()),
         hold: vec![],
-        holding: None,
+        holding: vec![],
         tool_offsets: vec![],
     };
     let o = TaskOptions::default();
@@ -399,7 +399,7 @@ fn a_long_turn_the_nearest_configuration_cannot_make_is_made_by_another() {
                 hand: Hand(0),
                 waypoints: waypoints.clone(),
                 hold: vec![],
-                holding: Some(held.clone()),
+                holding: vec![held.clone()],
                 also: vec![],
                 tool_offset: None,
                 tolerance: None,
@@ -737,7 +737,7 @@ fn the_move_away_leaves_the_object_where_the_turn_left_it() {
         let worlds = device.upload(std::slice::from_ref(&stood)).unwrap();
         let items = vec![WorldId(0); samples.len()];
         let contacts = device
-            .contacts(&worlds, &items, &samples.positions, 0.0)
+            .contacts(&worlds, &items, &samples.positions, 0.0, &[])
             .unwrap();
         let met = contacts.iter().flatten().any(
             |c| matches!(c, Contact::World { part: RobotPart::Link(link), against: WorldPart::Obstacle(ObstacleId(1)), .. } if link == "panda_link4"),

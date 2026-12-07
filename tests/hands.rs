@@ -172,7 +172,7 @@ fn ik_reaches_both_hands_targets_of(robot: &Robot) {
             ],
             seed: None,
             hold: vec![],
-            holding: None,
+            holding: vec![],
             tool_offsets: vec![],
         })
         .collect();
@@ -237,7 +237,7 @@ fn the_collision_push_keeps_both_hands_at_their_targets() {
         ],
         seed: Some(q.clone()),
         hold: vec![],
-        holding: None,
+        holding: vec![],
         tool_offsets: vec![],
     };
     let o = IkOptions {
@@ -299,7 +299,7 @@ fn the_collision_push_keeps_both_hands_at_their_targets() {
         ],
         seed: Some(q.clone()),
         hold: vec![],
-        holding: None,
+        holding: vec![],
         tool_offsets: vec![],
     };
     for d in common::devices(&robot) {
@@ -344,7 +344,7 @@ fn ik_holds_the_joints_a_problem_names() {
                         .collect(),
                     seed: Some(seed.clone()),
                     hold: hold.clone(),
-                    holding: None,
+                    holding: vec![],
                     tool_offsets: vec![],
                 }
             })
@@ -406,7 +406,7 @@ fn a_hand_without_a_target_holds_its_arm() {
             targets: vec![Some(robot.ee_pose(&w[1], Hand(0))), None],
             seed: Some(w[0].clone()),
             hold: vec![],
-            holding: None,
+            holding: vec![],
             tool_offsets: vec![],
         })
         .collect();
@@ -489,7 +489,7 @@ fn over_the_wall(robot: &Robot, cpu: &Device) -> (World, Vec<PlanProblem>) {
                 start_motion: None,
                 hold: right.clone(),
                 constraints: vec![],
-                holding: None,
+                holding: vec![],
                 tool_offsets: vec![],
             }
         })

@@ -11,8 +11,8 @@ def test_what_a_hand_holds_collides_where_it_meets_an_obstacle(tasks_robot):
     """A ball held 20 cm past the hand, where the hand itself meets nothing.
 
     A ball of the world there stops a plan, an IK problem and a tool path that hold it, and none
-    that do not. On a device that holds it (`Device.holding`) a plan holding nothing is stopped,
-    and one holding it again is refused.
+    that do not, and the contacts of the configuration that holds it name it. Holding it twice is
+    refused.
     """
     q = tasks_robot.default_q
     hand = tasks_robot.ee_pose(q)
@@ -26,22 +26,21 @@ def test_what_a_hand_holds_collides_where_it_meets_an_obstacle(tasks_robot):
     for device in devices(tasks_robot):
         worlds = device.upload([bp.World([bp.Obstacle.sphere(ball, 0.02)])])
         name = device.name
-        plans = [bp.PlanProblem(0, q, away, holding=h) for h in (held, None)]
+        plans = [bp.PlanProblem(0, q, away, holding=h) for h in ([held], [])]
         failures = bp.plan(device, worlds, plans)
         assert isinstance(failures[0], bp.PlanFailure.StartCollides), (name, failures[0])
         assert any(c.part == bp.RobotPart.Held(0) for c in failures[0].contacts), failures[0]
         assert not isinstance(failures[1], bp.PlanFailure), f"{name}: the bare hand clears it"
-        problems = [bp.IkProblem(0, hand, seed=q, holding=h) for h in (held, None)]
+        problems = [bp.IkProblem(0, hand, seed=q, holding=h) for h in ([held], [])]
         ik = bp.solve_ik(device, worlds, problems, bp.IkOptions(seeds=1))
         assert ik[0] is None, f"{name}: IK holding the ball"
         assert ik[1] is not None, f"{name}: IK with the bare hand"
-        paths = [bp.ToolPath(0, q, [aside], holding=h) for h in (held, None)]
+        paths = [bp.ToolPath(0, q, [aside], holding=h) for h in ([held], [])]
         stopped = [followed.stopped for followed in bp.follow(device, worlds, paths)]
         assert isinstance(stopped[0], bp.ToolPathStop.Collision), (name, stopped[0])
         assert stopped[1] is None, f"{name}: the bare hand follows"
-        holder = device.holding([held])
-        failure = bp.plan(holder, worlds, plans[1:])[0]
-        assert isinstance(failure, bp.PlanFailure.StartCollides), (name, failure)
-        assert any(c.part == bp.RobotPart.Held(held.hand) for c in failure.contacts), failure
-        with pytest.raises(bp.InputError, match="hand 0 holds an object"):
-            bp.plan(holder, worlds, plans[:1])
+        (met, free) = device.contacts(worlds, [0, 0], [q, q], 0.0, holding=[[held], []])
+        assert any(c.part == bp.RobotPart.Held(held.hand) for c in met), (name, met)
+        assert free == (), f"{name}: the bare hand meets nothing"
+        with pytest.raises(bp.InputError, match="a hand holds one object"):
+            bp.plan(device, worlds, [plans[0].replace(holding=[held, held])])

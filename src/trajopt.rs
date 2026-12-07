@@ -226,12 +226,12 @@ pub struct PlanProblem {
     /// Where the hands must stay along the whole path, as a tray carried upright; `start` and
     /// `goal` must keep them. Every state the path is checked at keeps them.
     pub constraints: Vec<HandConstraint>,
-    /// An object a hand holds along the path, as a pick leaves it: checked as part of the robot,
-    /// as attaching it ([`Held::attachment`]) would check it. `None` holds nothing. Where more
-    /// hands than one hold it ([`Held::also`]), the path keeps each at its grasp, as under
-    /// `constraints` that pin them, `start` and a configuration `goal` must have them there, and
-    /// a pose goal for one of them places the others.
-    pub holding: Option<Held>,
+    /// Objects the hands hold along the path, as a pick leaves them: each checked as part of the
+    /// robot, as attaching it ([`Held::attachment`]) would check it, an object in each hand an
+    /// entry each. Empty: nothing. Where more hands than one hold one ([`Held::also`]), the path
+    /// keeps each at its grasp, as under `constraints` that pin them, `start` and a configuration
+    /// `goal` must have them there, and a pose goal for one of them places the others.
+    pub holding: Vec<Held>,
     /// Optional per-hand tool frame offset in each hand's IK frame (empty, or one `Option<Pose>`
     /// per hand): for [`Goal::Poses`], each targeted hand's pose targets that offset frame (such
     /// as a held object's frame, a mug's spout or a brush's tip) instead of the hand's IK frame,
@@ -253,7 +253,7 @@ impl PlanProblem {
             start_motion: None,
             hold: Vec::new(),
             constraints: Vec::new(),
-            holding: None,
+            holding: Vec::new(),
             tool_offsets: Vec::new(),
         }
     }
@@ -315,39 +315,6 @@ impl PlanProblem {
         }
         constraint::check(robot, &self.constraints, "vertical approach")?;
         Ok(self)
-    }
-
-    /// Plans from `start` at rest to place `held`'s object frame at `goal` in the first world,
-    /// holding `held`.
-    pub fn for_held(robot: &Robot, start: impl Into<Vec<f32>>, held: Held, goal: Pose) -> Self {
-        Self::for_held_offset(robot, start, held, Pose::IDENTITY, goal)
-    }
-
-    /// Plans from `start` at rest to place a feature at `in_object` (in `held`'s object frame,
-    /// such as a plate's centre or a mug's spout) at `goal` in the first world, holding `held`.
-    pub fn for_held_offset(
-        robot: &Robot,
-        start: impl Into<Vec<f32>>,
-        held: Held,
-        in_object: Pose,
-        goal: Pose,
-    ) -> Self {
-        let mut targets = vec![None; robot.hands()];
-        let mut tool_offsets = vec![None; robot.hands()];
-        if held.hand.0 < robot.hands() {
-            targets[held.hand.0] = Some(goal);
-            tool_offsets[held.hand.0] = Some(held.offset_in_hand(in_object));
-        }
-        Self {
-            world: WorldId::default(),
-            start: start.into(),
-            goal: Goal::Poses(targets),
-            start_motion: None,
-            hold: Vec::new(),
-            constraints: Vec::new(),
-            holding: Some(held),
-            tool_offsets,
-        }
     }
 }
 
@@ -608,8 +575,9 @@ impl PlanResult {
 /// Plans a collision-free path for each problem, all in one batch: a search, shortcuts and
 /// smoothing, then a B-spline fitted along it and checked; with [`PlanOptions::seeds`], trajectory
 /// optimization too. [`PlanResult::at`] gives each problem's shortest path, or why it has none.
-/// Problems that hold an object ([`PlanProblem::holding`]) run as a batch for each object and
-/// grasp, in parallel, on the device's hardware; `device` must not hold one in that hand already.
+/// Problems that hold objects ([`PlanProblem::holding`]) run as a batch for each set of objects
+/// and grasps, in parallel, on the device's hardware; `device` must not hold one in those hands
+/// already.
 pub fn plan(
     device: &Device,
     worlds: &Worlds,
@@ -653,8 +621,8 @@ pub fn plan(
         .filter(|&pi| goals.failures[pi].is_none())
         .collect();
     let resolved = held::subset(&goals.problems, &planning);
-    let holds: Vec<Option<&Held>> = resolved.iter().map(|p| p.holding.as_ref()).collect();
-    let parts = held::by_hold(device, &holds, |on, items| {
+    let holds: Vec<&[Held]> = resolved.iter().map(|p| &p.holding[..]).collect();
+    let parts = held::by_hold(device, worlds, &holds, |on, items| {
         planned(on, worlds, &held::subset(&resolved, items), o, deadline)
     })?;
     let parts = parts.into_iter().map(|(items, part)| {
@@ -677,39 +645,42 @@ pub fn plan(
 /// hands that hold together, which few calls have, as `ik::hands_placed` says.
 #[inline(never)]
 fn hands_pinned<'a>(robot: &Robot, problems: &'a [PlanProblem]) -> Result<Cow<'a, [PlanProblem]>> {
-    let together = |p: &PlanProblem| p.holding.as_ref().is_some_and(|held| !held.also.is_empty());
+    let together = |p: &PlanProblem| p.holding.iter().any(|held| !held.also.is_empty());
     if !problems.iter().any(together) {
         return Ok(Cow::Borrowed(problems));
     }
     let n = robot.dof();
     let mut pinned = problems.to_vec();
     for (pi, p) in pinned.iter_mut().enumerate() {
-        let Some(held) = p.holding.as_ref().filter(|held| !held.also.is_empty()) else {
+        if !together(p) {
             continue;
-        };
-        held.check_on(robot, &format!("problem {pi}"))?;
-        // Ends of another length are the checks' to refuse.
-        let ends = [("start", Some(&p.start[..])), ("goal", p.goal.joints())];
-        for (end, q) in ends {
-            if let Some(off) = q
-                .filter(|q| q.len() == n)
-                .and_then(|q| held.off_its_grasps(robot, q))
-            {
-                return Err(crate::error::input!("problem {pi}: at the {end}, {off}"));
+        }
+        held::check_holding_on(robot, &p.holding, &format!("problem {pi}"))?;
+        let shared = p.holding.iter().filter(|held| !held.also.is_empty());
+        for held in shared {
+            // Ends of another length are the checks' to refuse.
+            let ends = [("start", Some(&p.start[..])), ("goal", p.goal.joints())];
+            for (end, q) in ends {
+                if let Some(off) = q
+                    .filter(|q| q.len() == n)
+                    .and_then(|q| held.off_its_grasps(robot, q))
+                {
+                    return Err(crate::error::input!("problem {pi}: at the {end}, {off}"));
+                }
+            }
+            if let Goal::Poses(targets) = &p.goal {
+                if let Some(pose) = targets.iter().flatten().find(|t| !t.is_unit()) {
+                    return Err(crate::error::input!(
+                        "problem {pi}: goal pose must be finite with a unit rotation, got {pose:?}"
+                    ));
+                }
+                check_tool_offsets(robot, pi, &p.goal, &p.tool_offsets)?;
+                let mut adjusted = targets.clone();
+                ik::apply_tool_offsets(&mut adjusted, &p.tool_offsets);
+                held.place_hands(robot, &mut adjusted, &format!("problem {pi}"))?;
             }
         }
-        if let Goal::Poses(targets) = &p.goal {
-            if let Some(pose) = targets.iter().flatten().find(|t| !t.is_unit()) {
-                return Err(crate::error::input!(
-                    "problem {pi}: goal pose must be finite with a unit rotation, got {pose:?}"
-                ));
-            }
-            check_tool_offsets(robot, pi, &p.goal, &p.tool_offsets)?;
-            let mut adjusted = targets.clone();
-            ik::apply_tool_offsets(&mut adjusted, &p.tool_offsets);
-            held.place_hands(robot, &mut adjusted, &format!("problem {pi}"))?;
-        }
-        if let Cow::Owned(constraints) = held::pinned(Some(held), &p.constraints) {
+        if let Cow::Owned(constraints) = held::pinned(&p.holding, &p.constraints) {
             p.constraints = constraints;
         }
     }
@@ -933,9 +904,7 @@ fn check(robot: &Robot, worlds: &Worlds, problems: &[PlanProblem], o: &PlanOptio
                 "problem {pi}: the start motion exceeds the velocity or acceleration limits"
             );
         }
-        if let Some(held) = &p.holding {
-            held.check(robot, worlds, &format!("problem {pi}"))?;
-        }
+        held::check_holding(robot, worlds, &p.holding, || format!("problem {pi}"))?;
     }
     Ok(())
 }
@@ -1070,7 +1039,7 @@ fn planned(
         })
         .copied()
         .collect();
-    let contacts = device.contacts(worlds, &item_world, &q, 0.0)?;
+    let contacts = device.contacts(worlds, &item_world, &q, 0.0, &[])?;
     for ((pi, end), contacts) in ends.into_iter().zip(contacts) {
         result.failures[pi] = Some(match end {
             End::Start => PlanFailure::StartCollides { contacts },
@@ -1966,10 +1935,7 @@ fn validate(
                 ends: vec![q[..n].to_vec(), q[q.len() - n..].to_vec()],
                 ..rule.clone()
             };
-            let guarded = worlds[item_world[i].0]
-                .iter()
-                .flat_map(|(_, o)| &o.touch)
-                .any(|t| t.clearance.is_some());
+            let guarded = device.guarded(worlds, item_world[i]);
             let mut raw_min = f32::INFINITY;
             let min = (from[i]..from[i + 1])
                 .map(|s| {

@@ -206,6 +206,10 @@ pub struct Pick {
     /// ([`RobotOptions::torque`](crate::RobotOptions::torque)): the move away carries it, and [`TaskPlan::held`] gives it as [`Held::payload`]. `None`: it
     /// weighs nothing, and the arm keeps its own limits only.
     pub payload: Option<Inertial>,
+    /// What other hands hold through the task ([`Held`]s, as a problem's `holding`), each checked
+    /// as part of the robot at every step: empty, nothing. Every task of a call holds alike, and
+    /// works with a hand that holds none of them.
+    pub holding: Vec<Held>,
 }
 
 impl Pick {
@@ -327,6 +331,7 @@ impl Pick {
             constraints: vec![],
             enough: None,
             payload: None,
+            holding: vec![],
         }
     }
 }
@@ -407,6 +412,10 @@ pub struct Place {
     /// to where it goes. The start must keep them; a pose whose move in begins where they break
     /// stops at the transit. A task without its transit has no use for them.
     pub constraints: Vec<HandConstraint>,
+    /// What other hands hold through the task, beside `held` and `onto` ([`Held`]s, as a
+    /// problem's `holding`), each checked as part of the robot at every step: empty, nothing.
+    /// Every task of a call holds alike, and works with a hand that holds none of them.
+    pub holding: Vec<Held>,
 }
 
 impl Place {
@@ -435,6 +444,7 @@ impl Place {
             support: vec![],
             onto: None,
             constraints: vec![],
+            holding: vec![],
         }
     }
 }
@@ -793,11 +803,14 @@ pub fn pick(
     tasks: &[Pick],
     o: &TaskOptions,
 ) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
-    let tasks = checked_picks(device, worlds, tasks, o)?;
-    if tasks.iter().any(|t| t.also.is_some()) {
-        return by_pairs(device, worlds, &tasks, o);
-    }
-    by_grasps(device, worlds, &tasks, o, picked)
+    let holding = tasks.iter().map(|t| &t.holding[..]);
+    held::on_holder(device, worlds, holding, |device| {
+        let tasks = checked_picks(device, worlds, tasks, o)?;
+        if tasks.iter().any(|t| t.also.is_some()) {
+            return by_pairs(device, worlds, &tasks, o);
+        }
+        by_grasps(device, worlds, &tasks, o, picked)
+    })
 }
 
 /// Corrects measured starts and checks the full pick, including every candidate and finger lock.
@@ -1260,6 +1273,19 @@ pub fn place(
     tasks: &[Place],
     o: &TaskOptions,
 ) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
+    let holding = tasks.iter().map(|t| &t.holding[..]);
+    held::on_holder(device, worlds, holding, |device| {
+        set_down(device, worlds, tasks, o)
+    })
+}
+
+/// [`place`] on a device holding what the tasks hold beside their objects.
+fn set_down(
+    device: &Device,
+    worlds: &Worlds,
+    tasks: &[Place],
+    o: &TaskOptions,
+) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
     device.check_worlds(worlds)?;
     let robot = device.robot();
     let corrected = robot.correct_starts(
@@ -1301,7 +1327,9 @@ pub fn place(
                 ));
             }
         }
-        t.held.check(robot, worlds, &format!("task {i}"))?;
+        held::check_holding(robot, worlds, std::slice::from_ref(&t.held), || {
+            format!("task {i}")
+        })?;
         if let Some(onto) = &t.onto {
             check_onto(robot, worlds, i, t, onto)?;
         }
@@ -1684,7 +1712,7 @@ fn placed(
                 .flat_map(|&i| solutions[i][..n].iter().copied())
                 .collect();
             let uploaded = uploaded_for(reaching[first].hand);
-            let contacts = holder.contacts(uploaded, &item_world, &q, 0.0)?;
+            let contacts = holder.contacts(uploaded, &item_world, &q, 0.0, &[])?;
             for (&i, contacts) in colliding.iter().zip(contacts) {
                 met(&mut reaching[i].stop, contacts);
             }
@@ -1849,7 +1877,7 @@ fn placed(
     );
     let pinned: Vec<Cow<'_, [HandConstraint]>> = tasks
         .iter()
-        .map(|t| held::pinned(Some(&t.held), &t.constraints))
+        .map(|t| held::pinned(std::slice::from_ref(&t.held), &t.constraints))
         .collect();
     let constraints: Vec<&[HandConstraint]> = pinned.iter().map(|c| &c[..]).collect();
     device.in_turns(&mut going, |h, group| {
@@ -1908,9 +1936,9 @@ fn onto_held(
     o: &TaskOptions,
 ) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
     let robot = device.robot();
-    let supports: Vec<Option<&Held>> = tasks.iter().map(|t| t.onto.as_ref()).collect();
-    let groups = held::by_hold(device, &supports, |on, set_on| {
-        let support = set_on.first().and_then(|&i| supports[i]);
+    let supports: Vec<&[Held]> = tasks.iter().map(|t| t.onto.as_slice()).collect();
+    let groups = held::by_hold(device, worlds, &supports, |on, set_on| {
+        let support = set_on.first().and_then(|&i| supports[i].first());
         let onto = support.map(|held| -> Result<Onto<'_>> {
             let mut still: Vec<usize> = (held.hands())
                 .flat_map(|(hand, _)| robot.hand_joints(hand))
@@ -1963,6 +1991,7 @@ fn arriving_on(device: &Device, helds: &[&Held], onto: &Onto) -> Result<Vec<Devi
 fn check_onto(robot: &Robot, worlds: &Worlds, i: usize, t: &Place, onto: &Held) -> Result<()> {
     onto.check_on(
         robot,
+        &[],
         &format!("task {i}: what the object is set on (`onto`)"),
     )?;
     if let Some(off) = onto.off_its_grasps(robot, &t.start) {
@@ -2614,7 +2643,7 @@ pub(crate) fn start(
         .iter()
         .flat_map(|c| c.start.iter().copied())
         .collect();
-    let contacts = device.contacts(worlds, &item_world, &q, 0.0)?;
+    let contacts = device.contacts(worlds, &item_world, &q, 0.0, &[])?;
     for (c, contacts) in colliding.into_iter().zip(contacts) {
         met(&mut c.stop, contacts);
     }
@@ -2673,7 +2702,7 @@ fn solve(
                 .collect(),
             seed: Some(c.rest.clone()),
             hold: c.still.clone(),
-            holding: None,
+            holding: vec![],
             tool_offsets: vec![],
         })
         .collect();
@@ -2833,7 +2862,7 @@ pub(crate) fn straight(
                 (Some(giver), Leg::In) => giver.hold_in.clone(),
                 (Some(giver), Leg::Away) => giver.hold_away.clone(),
             },
-            holding: None,
+            holding: vec![],
             also: vec![],
             tool_offset: None,
             tolerance: None,
@@ -3230,8 +3259,8 @@ pub(crate) fn check_task<'a>(
     );
     ensure_input!(
         !held::holds(robot, hand),
-        "task {i}: hand {} holds an object on this device: work with another hand, or pass the \
-         device that does not hold it",
+        "task {i}: hand {} holds an object already, one of the tasks' `holding`: work with \
+         another hand",
         hand.0
     );
     constraint::check(robot, steps.constraints, &format!("task {i}"))?;
@@ -3292,6 +3321,10 @@ pub struct Pull {
     pub constraints: Vec<HandConstraint>,
     /// How many plans will do, as [`Pick::enough`].
     pub enough: Option<usize>,
+    /// What other hands hold through the task ([`Held`]s, as a problem's `holding`), each checked
+    /// as part of the robot at every step: empty, nothing. Every task of a call holds alike, and
+    /// works with a hand that holds none of them.
+    pub holding: Vec<Held>,
 }
 
 impl Pull {
@@ -3318,6 +3351,7 @@ impl Pull {
             distance,
             constraints: vec![],
             enough: None,
+            holding: vec![],
         }
     }
 }
@@ -3376,6 +3410,10 @@ pub struct Turn {
     /// the grasps are tried in their order, 32 and then twice as many each time, until that many
     /// have got through.
     pub enough: Option<usize>,
+    /// What other hands hold through the task ([`Held`]s, as a problem's `holding`), each checked
+    /// as part of the robot at every step: empty, nothing. Every task of a call holds alike, and
+    /// works with a hand that holds none of them.
+    pub holding: Vec<Held>,
 }
 
 impl Turn {
@@ -3404,6 +3442,7 @@ impl Turn {
             stays: false,
             constraints: vec![],
             enough: None,
+            holding: vec![],
         }
     }
 }
@@ -3439,14 +3478,17 @@ pub fn turn(
     tasks: &[Turn],
     o: &TaskOptions,
 ) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
-    let corrected = device.robot().correct_starts(
-        tasks,
-        o.plan.start_limit_tolerance,
-        "task",
-        |t| &t.start,
-        |t| &mut t.start,
-    )?;
-    articulate(device, worlds, corrected.as_ref(), o)
+    let holding = tasks.iter().map(|t| &t.holding[..]);
+    held::on_holder(device, worlds, holding, |device| {
+        let corrected = device.robot().correct_starts(
+            tasks,
+            o.plan.start_limit_tolerance,
+            "task",
+            |t| &t.start,
+            |t| &mut t.start,
+        )?;
+        articulate(device, worlds, corrected.as_ref(), o)
+    })
 }
 
 /// Plans each pull from the start through the approach, draw and departure. As in [`turn`], the
@@ -3461,14 +3503,17 @@ pub fn pull(
     tasks: &[Pull],
     o: &TaskOptions,
 ) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
-    let corrected = device.robot().correct_starts(
-        tasks,
-        o.plan.start_limit_tolerance,
-        "task",
-        |t| &t.start,
-        |t| &mut t.start,
-    )?;
-    articulate(device, worlds, corrected.as_ref(), o)
+    let holding = tasks.iter().map(|t| &t.holding[..]);
+    held::on_holder(device, worlds, holding, |device| {
+        let corrected = device.robot().correct_starts(
+            tasks,
+            o.plan.start_limit_tolerance,
+            "task",
+            |t| &t.start,
+            |t| &mut t.start,
+        )?;
+        articulate(device, worlds, corrected.as_ref(), o)
+    })
 }
 
 /// One constrained motion of a gripped part, in the world frame.
@@ -4224,8 +4269,8 @@ fn check_second<'a>(
     );
     ensure_input!(
         !held::holds(robot, also.hand),
-        "task {i}: hand {} takes hold too, and holds an object on this device: take hold with \
-         another hand, or pass the device that does not hold it",
+        "task {i}: hand {} takes hold too, and holds an object already, one of the tasks' \
+         `holding`: take hold with another hand",
         also.hand.0
     );
     ensure_input!(
@@ -4312,7 +4357,11 @@ fn by_two_hands(
         let paths: Vec<ToolPath> = holding
             .iter()
             .map(|(world, c)| ToolPath {
-                holding: c.partner.as_ref().map(|partner| partner.held.clone()),
+                holding: c
+                    .partner
+                    .iter()
+                    .map(|partner| partner.held.clone())
+                    .collect(),
                 world: *world,
                 ..ToolPath::new(c.grasped.clone(), c.hand, vec![goal(c)])
             })

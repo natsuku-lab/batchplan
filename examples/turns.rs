@@ -367,7 +367,7 @@ fn from_nearest(
                 targets: vec![Some(t)],
                 seed: Some(start.to_vec()),
                 hold: vec![],
-                holding: None,
+                holding: vec![],
                 tool_offsets: vec![],
             })
             .collect();
@@ -405,7 +405,7 @@ fn from_nearest(
                     hand: Hand(0),
                     waypoints: waypoints.clone(),
                     hold: vec![],
-                    holding: Some(held.clone()),
+                    holding: vec![held.clone()],
                     also: vec![],
                     tool_offset: None,
                     tolerance: None,

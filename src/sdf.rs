@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use crate::description::TriMesh;
 use crate::device::Device;
 use crate::error::{Error, Result, ensure_input, input};
-use crate::held::Held;
+use crate::held::{self, Held};
 use crate::robot::Robot;
 use crate::types::Pose;
 use crate::winding::Crossings;
@@ -457,9 +457,9 @@ impl DepthImage<'_> {
             padding.is_finite() && padding >= 0.0,
             "the padding must not be negative, got {padding}"
         );
+        held::check_holding_on(robot, holding, "a robot mask")?;
         let mut robot = Cow::Borrowed(robot);
         for held in holding {
-            held.check_on(&robot, "a robot mask")?;
             if !held.locked.is_empty() {
                 robot = Cow::Owned(robot.relock(&held.locked)?);
             }

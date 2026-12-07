@@ -154,7 +154,7 @@ fn a_search_without_a_limit_relaxes_its_clearance_as_one_with() {
         })
         .collect();
     let near = device
-        .contacts(&worlds, &vec![WorldId(0); angles + 1], &turned, 1.0)
+        .contacts(&worlds, &vec![WorldId(0); angles + 1], &turned, 1.0, &[])
         .unwrap();
     let first_link = |c: &Contact| matches!(c, Contact::World { part: RobotPart::Link(link), .. } if link == "panda_link1");
     assert!(

@@ -282,7 +282,12 @@ fn a_pick_uses_the_free_grasp_found_without_the_push() {
             "the approach ends at the recovered grasp"
         );
         let held = plan.held.as_ref().unwrap();
-        let holder = device.holding(std::slice::from_ref(held)).unwrap();
+        // The robot holding it, as a call that holds it does: its fingers where they closed.
+        let relocked = robot.relock(&held.locked).unwrap();
+        let attached = relocked
+            .attach(&held.attachment(&relocked).unwrap())
+            .unwrap();
+        let holder = device.with_robot(&attached).unwrap();
         let lifted = device.upload(&[task.lift_world(&world).unwrap()]).unwrap();
         for (motion, on, scene) in [
             (transit(plan), &device, &loaded),
@@ -1268,7 +1273,7 @@ fn ik_takes_the_solution_nearest_the_start() {
             targets: vec![Some(at)],
             seed: Some(start.to_vec()),
             hold: vec![],
-            holding: None,
+            holding: vec![],
             tool_offsets: vec![],
         };
         let solved =
@@ -2904,7 +2909,7 @@ fn a_place_lets_go_as_wide_as_it_has_room_to() {
         let clear = |open: &std::collections::HashMap<String, f32>| {
             let relocked = device.with_robot(&robot.relock(open).unwrap()).unwrap();
             let contacts = relocked
-                .contacts(&worlds, &[WorldId(1)], release, 0.0)
+                .contacts(&worlds, &[WorldId(1)], release, 0.0, &[])
                 .unwrap();
             !contacts[0].iter().any(of_posts)
         };

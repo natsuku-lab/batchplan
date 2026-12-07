@@ -162,7 +162,7 @@ fn timings(
                 .collect(),
             seed: None,
             hold: vec![],
-            holding: None,
+            holding: vec![],
             tool_offsets: vec![],
         })
         .collect();

@@ -109,7 +109,9 @@ fn ik_matches_cpu_among_grids() {
     let item_world: Vec<WorldId> = item_problem.iter().map(|p| p.world).collect();
     let q = |seeds: &[IkSeed]| -> Vec<f32> { seeds.iter().flat_map(|s| s.q).copied().collect() };
     // The grids are in the way: seeds end within 2 cm of them on the CPU.
-    let near = cpu.contacts(&on_cpu, &item_world, &q(&a), 0.02).unwrap();
+    let near = cpu
+        .contacts(&on_cpu, &item_world, &q(&a), 0.02, &[])
+        .unwrap();
     let grids = |contacts: &Vec<Contact>| {
         (contacts.iter())
             .any(|c| matches!(c, Contact::World { against: WorldPart::Obstacle(obstacle), .. } if *obstacle > ObstacleId(0)))

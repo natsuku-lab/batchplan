@@ -157,15 +157,15 @@ pub struct ToolPath {
     /// joints. The hand follows the path with the joints left; where they cannot keep it on the
     /// path, its motion stops there.
     pub hold: Vec<usize>,
-    /// An object a hand holds, as a pick leaves it: checked as part of the robot, as attaching it
-    /// ([`Held::attachment`]) would check it. `None` holds nothing. Where `hand` holds it with
-    /// other hands ([`Held::also`]), they move with it, the object rigid between them: `start`
-    /// must have each at its grasp, to what a pin allows, and each keeps the place in `hand`'s
-    /// frame it has there, at every step and along the motion within the path's precisions, on
-    /// the joints of its own chain that `hand` does not move. The motion stops where one cannot
-    /// keep up. A hand that does not hold it follows no path on joints that move one that does,
-    /// unless the path holds them.
-    pub holding: Option<Held>,
+    /// Objects the hands hold, as a pick leaves them: each checked as part of the robot, as
+    /// attaching it ([`Held::attachment`]) would check it, an object in each hand an entry each.
+    /// Empty: nothing. Where `hand` holds one with other hands ([`Held::also`]), they move with it,
+    /// the object rigid between them: `start` must have each at its grasp, to what a pin allows,
+    /// and each keeps the place in `hand`'s frame it has there, at every step and along the motion
+    /// within the path's precisions, on the joints of its own chain that `hand` does not move. The
+    /// motion stops where one cannot keep up. A hand that does not hold it follows no path on
+    /// joints that move one that does, unless the path holds them.
+    pub holding: Vec<Held>,
     /// Optional frame fixed in `hand`'s IK frame that `waypoints` target (in `hand`'s frame):
     /// `None` targets `hand`'s IK frame itself. Straight moves, turns, precisions and tolerances
     /// are tracked at this frame (for example, rotating about a held mug's spout keeps the spout
@@ -187,38 +187,8 @@ impl ToolPath {
             waypoints,
             also: vec![],
             hold: vec![],
-            holding: None,
+            holding: Vec::new(),
             tool_offset: None,
-            tolerance: None,
-        }
-    }
-
-    /// Follows `waypoints` directly on `held`'s object frame in the first world, holding `held`.
-    #[must_use]
-    pub fn for_held(start: impl Into<Vec<f32>>, held: Held, waypoints: Vec<Pose>) -> Self {
-        Self::for_held_offset(start, held, Pose::IDENTITY, waypoints)
-    }
-
-    /// Follows `waypoints` directly on a feature at `in_object` (in `held`'s object frame, such
-    /// as a mug's spout or a brush's tip) in the first world, holding `held`.
-    #[must_use]
-    pub fn for_held_offset(
-        start: impl Into<Vec<f32>>,
-        held: Held,
-        in_object: Pose,
-        waypoints: Vec<Pose>,
-    ) -> Self {
-        let hand = held.hand;
-        let offset = held.offset_in_hand(in_object);
-        Self {
-            world: WorldId::default(),
-            start: start.into(),
-            hand,
-            waypoints,
-            also: vec![],
-            hold: vec![],
-            holding: Some(held),
-            tool_offset: Some(offset),
             tolerance: None,
         }
     }
@@ -382,8 +352,9 @@ impl ToolPathStop {
 
 /// Follows each path from its start as far as it goes, its steps checked for collision in its
 /// world: one [`Followed`] per path, in order. Paths run in parallel on the device's threads.
-/// Paths that hold an object ([`ToolPath::holding`]) run as a batch for each object and grasp, in
-/// parallel, on the device's hardware; `device` must not hold one in that hand already.
+/// Paths that hold objects ([`ToolPath::holding`]) run as a batch for each set of objects and
+/// grasps, in parallel, on the device's hardware; `device` must not hold one in those hands
+/// already.
 pub fn follow(
     device: &Device,
     worlds: &Worlds,
@@ -400,8 +371,8 @@ pub fn follow(
     )?;
     let paths = corrected.as_ref();
     check(robot, worlds, paths, o)?;
-    let holds: Vec<Option<&Held>> = paths.iter().map(|p| p.holding.as_ref()).collect();
-    let parts = held::by_hold(device, &holds, |on, items| {
+    let holds: Vec<&[Held]> = paths.iter().map(|p| &p.holding[..]).collect();
+    let parts = held::by_hold(device, worlds, &holds, |on, items| {
         followed(on, worlds, &held::subset(paths, items), o)
     })?;
     Ok(gather(paths.len(), parts))
@@ -515,8 +486,8 @@ fn check(robot: &Robot, worlds: &Worlds, paths: &[ToolPath], o: &ToolPathOptions
                 tol.check(&format!("path {i}: also[{k}]"))?;
             }
         }
-        if let Some(held) = &p.holding {
-            held.check(robot, worlds, &format!("path {i}"))?;
+        held::check_holding(robot, worlds, &p.holding, || format!("path {i}"))?;
+        for held in &p.holding {
             held.check_moved_by(robot, p.hand, &p.hold, &format!("path {i}"))?;
             for (k, hp) in p.also.iter().enumerate() {
                 if !held.also.is_empty() && held.hands().any(|(h, _)| h == hp.hand) {
@@ -555,8 +526,8 @@ pub(crate) fn followed(
         !path.also.is_empty() || path.tool_offset.is_some() || path.tolerance.is_some()
     };
     let together = |path: &ToolPath| {
-        let held = path.holding.as_ref();
-        held.is_some_and(|held| held.partners(path.hand).next().is_some())
+        let mut held = path.holding.iter();
+        held.any(|held| held.partners(path.hand).next().is_some())
     };
     if !paths.iter().any(is_general) {
         let with_others = |path| Partners::of(robot, path);
@@ -626,7 +597,7 @@ fn searched<'a, O: Others>(
             stopped: done.stop,
         });
     }
-    let mut contacts = device.contacts(worlds, &item_world, &q, 0.0)?;
+    let mut contacts = device.contacts(worlds, &item_world, &q, 0.0, &[])?;
     for (i, group) in collided {
         if let Some(first) = contacts[group].iter_mut().find(|c| !c.is_empty())
             && let Some(ToolPathStop::Collision {
@@ -1506,8 +1477,10 @@ struct Partner {
 
 impl Partners {
     fn of(robot: &Robot, path: &ToolPath) -> Self {
-        let held = path.holding.as_ref();
-        let holding = held.into_iter().flat_map(|held| held.partners(path.hand));
+        let holding = path
+            .holding
+            .iter()
+            .flat_map(|held| held.partners(path.hand));
         let mut taken = robot.hand_joints(path.hand);
         taken.extend_from_slice(&path.hold);
         // Each keeps the place the start has it at, which is its grasp to what a pin allows
@@ -1646,7 +1619,7 @@ fn searched_general(
             stopped: done.stop,
         });
     }
-    let mut contacts = device.contacts(worlds, &item_world, &q, 0.0)?;
+    let mut contacts = device.contacts(worlds, &item_world, &q, 0.0, &[])?;
     for (i, group) in collided {
         if let Some(first) = contacts[group].iter_mut().find(|c| !c.is_empty())
             && let Some(ToolPathStop::Collision {
@@ -2364,10 +2337,8 @@ impl<'a> FollowGeneral<'a> {
                 }
             }
         }
-        let partners = path
-            .holding
-            .as_ref()
-            .filter(|held| held.partners(path.hand).next().is_some())
+        let holds_with = path.holding.iter();
+        let partners = (holds_with.flat_map(|held| held.partners(path.hand)).next())
             .map(|_| Partners::of(robot, path));
         if let Some(partners) = &partners {
             for p in &partners.0 {

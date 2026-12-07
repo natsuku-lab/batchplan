@@ -314,7 +314,7 @@ class Oracle:
         """
         held, name = self.holds[holding] if holding is not None else (None, None)
         worlds = self.upload(self.world([name] if name else []))
-        problem = bp.PlanProblem(0, self.q(), goals, holding=held)
+        problem = bp.PlanProblem(0, self.q(), goals, holding=[held] if held else [])
         path = self.timed(bp.plan, self.device, worlds, [problem])[0]
         if isinstance(path, bp.PlanFailure):
             raise Refused(f"plan: {path}")
@@ -328,7 +328,7 @@ class Oracle:
         """Moves a hand straight through poses (`follow`) at 10 cm/s, holding `holding`."""
         held, name = holding if holding else (None, None)
         worlds = self.upload(self.world([name] if name else []))
-        path = bp.ToolPath(0, self.q(), waypoints, hand=hand, holding=held)
+        path = bp.ToolPath(0, self.q(), waypoints, hand=hand, holding=[held] if held else [])
         followed = self.timed(bp.follow, self.device, worlds, [path])[0]
         if followed.stopped is not None or followed.path is None:
             raise Refused(f"follow: {followed.fraction:.0%}, {followed.stopped}")

@@ -54,9 +54,9 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   `batchplan::datagen`, `batchplan::npy` and `batchplan::lerobot` are now
   `batchplan_data::datagen`, `batchplan_data::npy` and `batchplan_data::lerobot`, and the
   `lerobot` feature, with Arrow and Parquet, is `batchplan-data`'s, so batchplan builds without
-  them. `reset_states` holds an object as every call holds one (`Device::holding`): only the
-  hand's own links may touch it, where its arm's last link and the links fixed to it could. New:
-  `Robot::ee_link(hand)`, a hand's IK frame by name; `Robot::hand_chain(hand)`, the links its
+  them. `reset_states` holds an object as every call holds one (a problem's `holding`): only
+  the hand's own links may touch it, where its arm's last link and the links fixed to it could.
+  New: `Robot::ee_link(hand)`, a hand's IK frame by name; `Robot::hand_chain(hand)`, the links its
   joints move; `Robot::bounds(joint)` and `Robot::within(q)`, the limits configurations are held
   to, unbounded for a continuous joint; and `Device::clearance`, each configuration's world and
   self clearance (a `Clearance`) without the cost and gradient `Device::evaluate` computes.
@@ -95,6 +95,19 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   constructors, and `World.sync_from_mujoco` returns the world and a dict from MuJoCo geom id to the
   obstacle id it got, its `touch=` argument gone. In miru, `GripCandidate::touches` pairs each
   `Touch` with its `ObstacleId`.
+- **Breaking:** holding is in one place. `holding` is a `Vec<Held>` on `IkProblem`, `PlanProblem`,
+  `ToolPath`, `Sequence` and `FollowerOptions`, and new on `Pick`, `Place`, `Turn`, `Pull` and
+  `Handover` (what other hands carry through the task, alike for every task of a call): an object in
+  each hand is an entry each, and two that must meet are let touch where either names the other
+  (`RobotPart::Held` of its hand), in any order, within one `holding`. `Device::holding` and
+  `Device::contacts_holding` are removed: `Device::contacts` and `Device::clearance` take what each
+  item holds (`&[&[Held]]`, empty for none). The six `for_held` and `for_held_offset` constructors
+  are removed: set `holding` and `tool_offsets` (`Held::object_offset`, `offset_in_hand`), or aim
+  the hand with `Held::hand_pose`. One upload may let several hands' held objects touch obstacles
+  (`Touch::held`), numbered in hand order. A device keeps what it builds for the last 16 sets of
+  holds, so a call holding a set again builds nothing for it. `Robot::attach` stays, for what is
+  fixed to the robot. In Python, `holding=[held]`, `device.contacts(..., holding=[[held], ...])` and
+  `device.clearance(..., holding=...)`; `Device.holding`, `contacts_holding` and `for_held` go.
 
 ### Removed
 

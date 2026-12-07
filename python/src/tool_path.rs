@@ -157,9 +157,10 @@ value_class! {
         also: Vec<batchplan::HandPath>,
         /// Joints that stay where `start` has them along the whole path.
         hold: Vec<usize>,
-        /// An object a hand holds, as a pick leaves it: checked as part of the robot, as
-        /// attaching it (`Held.attachment`) would check it. `None` holds nothing.
-        holding: Option<batchplan::Held>,
+        /// Objects the hands hold (`Held`s), as a pick leaves them: each checked as part of the
+        /// robot, as attaching it (`Held.attachment`) would check it, an object in each hand an
+        /// entry each. Empty: nothing.
+        holding: Vec<batchplan::Held>,
         /// Optional frame fixed in `hand`'s IK frame that `waypoints` target (in `hand`'s frame).
         tool_offset: Option<batchplan::Pose>,
         /// Optional per-axis pose tolerances for `hand`.
@@ -180,31 +181,6 @@ value_class! {
                 ..batchplan::ToolPath::new(
                     Vec::from_py(start)?,
                     batchplan::Hand(0),
-                    Vec::from_py(waypoints)?,
-                )
-            };
-            Ok(Self(Self::changed(path, changes)?))
-        }
-
-        /// Follows `waypoints` directly on `held`'s object frame (or a feature at `offset` in the
-        /// object's frame, such as a mug's spout or a brush's tip) in world `world`.
-        #[staticmethod]
-        #[pyo3(signature = (world, start, held, waypoints, offset = None, **changes))]
-        fn for_held(
-            world: usize,
-            start: &Bound<'_, PyAny>,
-            held: &crate::held::Held,
-            waypoints: &Bound<'_, PyAny>,
-            offset: Option<&crate::world::Pose>,
-            changes: Option<&Bound<'_, PyDict>>,
-        ) -> PyResult<Self> {
-            let in_object = offset.map(|p| p.0).unwrap_or(batchplan::Pose::IDENTITY);
-            let path = batchplan::ToolPath {
-                world: batchplan::WorldId(world),
-                ..batchplan::ToolPath::for_held_offset(
-                    Vec::from_py(start)?,
-                    held.0.clone(),
-                    in_object,
                     Vec::from_py(waypoints)?,
                 )
             };

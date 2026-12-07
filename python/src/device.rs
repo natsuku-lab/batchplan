@@ -287,23 +287,6 @@ impl Device {
         Ok(Self { device, robot })
     }
 
-    /// This device with its robot holding each of `helds` (`Held`s) as a call given it as its
-    /// `holding` holds it: fingers relocked to `Held.locked`, each shape covered by spheres of its
-    /// own, free to touch the links of the hands that hold it and its `touch_links`, its payload
-    /// carried. For objects held in different hands at once: a problem's `holding` on the device
-    /// it gives holds its object on top. Held objects are checked against each other as any two
-    /// parts are: for two that must meet, one names the other (`RobotPart.Held`) in its
-    /// `touch_links`. On the same hardware, so worlds uploaded to this device serve it. Tasks
-    /// refuse a hand it holds with. Raises `InputError` naming a hand that holds an object
-    /// already, here or earlier in `helds`, the hands of a hold by more than one (`Held.also`),
-    /// which goes as a problem's `holding`, and a hold the robot cannot take.
-    fn holding(&self, py: Python<'_>, helds: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let helds = Vec::<batchplan::Held>::from_py(helds)?;
-        let device = py.detach(|| self.device.holding(&helds)).or_raise()?;
-        let robot = Py::new(py, Robot(device.robot().clone()))?;
-        Ok(Self { device, robot })
-    }
-
     /// Prepares `worlds` for this device: every batched call takes the result. Errors if an
     /// obstacle has non-finite or negative sizes or a rotation that is not a unit quaternion,
     /// or if a touch names a link the robot lacks.
@@ -321,14 +304,19 @@ impl Device {
     }
 
     /// What each configuration comes within `within` meters of, nearest first: per row of `q`,
-    /// `(items, dof)`, in world `item_world[row]`, a tuple of `Contact`s, each a link and an
-    /// obstacle or two links checked against each other. `within=0` lists what collides, to say
+    /// `(items, dof)`, in world `item_world[row]`, a tuple of `Contact`s, each a part of the robot
+    /// and what it comes near, or two parts checked against each other. `within=0` lists what
+    /// collides, to say
     /// why a start or a goal is in collision. The checks' rules hold: links may touch what the
     /// obstacles' `touch` lets them, links no joint moves are not checked against the world, and
     /// pairs the collision model ignores are left out. Both devices list the same, measured on
-    /// the device's CPU threads. Raises `InputError` for a `q` not shaped `(len(item_world),
-    /// dof)` or not finite, a world index past `worlds`, worlds uploaded to another device, or a
-    /// `within` that is not finite.
+    /// the device's CPU threads. `holding`, per row, the `Held`s it holds, as a problem's
+    /// `holding` (`None`: none holds anything): what a held object comes near is listed as
+    /// `RobotPart.Held`, and what it may touch is the worlds' `Touch.held`. Raises
+    /// `InputError` for a `q` not shaped `(len(item_world), dof)` or not finite, a world index
+    /// past `worlds`, worlds uploaded to another device, a `within` that is not finite, or holds
+    /// not one per row or that the robot cannot take, naming the row.
+    #[pyo3(signature = (worlds, item_world, q, within, holding = None))]
     fn contacts<'py>(
         &self,
         py: Python<'py>,
@@ -336,38 +324,14 @@ impl Device {
         item_world: &Bound<'_, PyAny>,
         q: &Bound<'_, PyAny>,
         within: f32,
+        holding: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let item_world = Vec::<batchplan::WorldId>::from_py(item_world)?;
         let q = field::rows(q, self.device.robot().dof(), "q")?;
+        let holds = holds(holding)?;
+        let holding: Vec<&[batchplan::Held]> = holds.iter().map(Vec::as_slice).collect();
         let contacts = py
-            .detach(|| self.device.contacts(&worlds.0, &item_world, &q, within))
-            .or_raise()?;
-        contacts.to_py(py)
-    }
-
-    /// `contacts` for configurations that hold objects: `holding[item]` is what item `item` holds
-    /// (a `Held`), or `None`. The device is the one that does not hold them, as for a problem's
-    /// `holding`: what a held object comes near is listed as `RobotPart.Held`, and
-    /// what it may touch is the worlds' `Touch.held`. Raises as `contacts` does, and where the
-    /// holds are not one per item or one is a hold the robot cannot take, naming its item.
-    fn contacts_holding<'py>(
-        &self,
-        py: Python<'py>,
-        worlds: &Worlds,
-        item_world: &Bound<'_, PyAny>,
-        q: &Bound<'_, PyAny>,
-        within: f32,
-        holding: &Bound<'_, PyAny>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let item_world = Vec::<batchplan::WorldId>::from_py(item_world)?;
-        let q = field::rows(q, self.device.robot().dof(), "q")?;
-        let holds = field::items(holding)?
-            .into_iter()
-            .map(|h| Option::<batchplan::Held>::from_py(&h));
-        let holds: Vec<Option<batchplan::Held>> = holds.collect::<PyResult<_>>()?;
-        let holding: Vec<Option<&batchplan::Held>> = holds.iter().map(Option::as_ref).collect();
-        let contacts = py
-            .detach(|| (self.device).contacts_holding(&worlds.0, &item_world, &q, within, &holding))
+            .detach(|| (self.device).contacts(&worlds.0, &item_world, &q, within, &holding))
             .or_raise()?;
         contacts.to_py(py)
     }
@@ -409,18 +373,23 @@ impl Device {
     /// on the robot's spheres, a `Clearance` each: what a check of which configurations are free
     /// needs, without the cost and gradient `evaluate` computes. Negative where spheres overlap;
     /// exact up to zero and above it a lower bound that stays above it, so a configuration is free
-    /// where both are at least zero. Raises `InputError` as `contacts` does.
+    /// where both are at least zero. `holding` is what each row holds, as for `contacts`. Raises
+    /// `InputError` as `contacts` does.
+    #[pyo3(signature = (worlds, item_world, q, holding = None))]
     fn clearance<'py>(
         &self,
         py: Python<'py>,
         worlds: &Worlds,
         item_world: &Bound<'_, PyAny>,
         q: &Bound<'_, PyAny>,
+        holding: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyTuple>> {
         let item_world = Vec::<batchplan::WorldId>::from_py(item_world)?;
         let q = field::rows(q, self.device.robot().dof(), "q")?;
+        let holds = holds(holding)?;
+        let holding: Vec<&[batchplan::Held]> = holds.iter().map(Vec::as_slice).collect();
         let clearances = py
-            .detach(|| self.device.clearance(&worlds.0, &item_world, &q))
+            .detach(|| (self.device).clearance(&worlds.0, &item_world, &q, &holding))
             .or_raise()?;
         PyTuple::new(py, clearances.into_iter().map(Clearance))
     }
@@ -529,4 +498,13 @@ impl Evaluation {
             .count();
         format!("Evaluation({items} items, {free} collision-free)")
     }
+}
+
+/// What each row of a batch holds (`holding`, a sequence of `Held`s per row), or nothing.
+fn holds(holding: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Vec<batchplan::Held>>> {
+    let Some(holding) = holding else {
+        return Ok(vec![]);
+    };
+    let rows = field::items(holding)?;
+    rows.iter().map(Vec::<batchplan::Held>::from_py).collect()
 }

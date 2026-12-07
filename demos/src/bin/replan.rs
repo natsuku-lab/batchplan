@@ -279,7 +279,7 @@ fn main() -> Result<()> {
                         }),
                         hold: vec![],
                         constraints: vec![],
-                        holding: None,
+                        holding: vec![],
                         tool_offsets: vec![],
                     })
                     .collect();

@@ -112,7 +112,7 @@ fn main() -> Result<()> {
                     .chain([above, ready])
                     .collect(),
                 hold: vec![],
-                holding: None,
+                holding: vec![],
                 also: vec![],
                 tool_offset: None,
                 tolerance: None,

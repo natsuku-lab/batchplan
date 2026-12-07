@@ -162,7 +162,9 @@ fn links_touch_only_the_obstacles_the_world_lets_them() {
             assert_eq!(skipped.cost, removed.cost, "{name}: obstacle {touched}");
             // Its contacts name the others by their ids, beside the place it left.
             let item_world = vec![WorldId(2); many.len() / robot.dof()];
-            let contacts = device.contacts(&uploaded, &item_world, &many, 0.0).unwrap();
+            let contacts = device
+                .contacts(&uploaded, &item_world, &many, 0.0, &[])
+                .unwrap();
             let world_contact = |c: &Contact| {
                 let Contact::World {
                     against: WorldPart::Obstacle(obstacle),
@@ -188,7 +190,9 @@ fn links_touch_only_the_obstacles_the_world_lets_them() {
         }
         let worlds = device.upload(&[World::new(among_grids.clone())]).unwrap();
         let item_world = vec![WorldId(0); many.len() / robot.dof()];
-        let contacts = device.contacts(&worlds, &item_world, &many, 0.0).unwrap();
+        let contacts = device
+            .contacts(&worlds, &item_world, &many, 0.0, &[])
+            .unwrap();
         for k in 0..among_grids.len() {
             let named = |c: &Contact| matches!(c, Contact::World { against, .. } if *against == WorldPart::Obstacle(ObstacleId(k)));
             assert!(
@@ -565,7 +569,7 @@ fn guarded_clearance_allows_sliding_and_blocks_plunging_on_both_devices() {
     for d in &devices {
         let worlds = d.upload(&scenes).unwrap();
         let eval = d.evaluate(&worlds, &item_world, &qs, &weights).unwrap();
-        let contacts = d.contacts(&worlds, &item_world, &qs, 0.0).unwrap();
+        let contacts = d.contacts(&worlds, &item_world, &qs, 0.0, &[]).unwrap();
         // World 0: bare collides (-6 mm), non-zero cost, reported in contacts.
         assert!(
             eval.world_clearance[0] < -0.004,
@@ -828,17 +832,18 @@ fn guarded_clearance_works_for_sdf_held_objects_and_mesh_model() {
         );
         sdf_evals.push(eval);
 
-        // Held object guarded check via contacts_holding.
+        // Held object guarded check via contacts holding it.
         let hworlds = d
             .upload(&[held_world.clone(), held_plunge.clone()])
             .unwrap();
+        let holding = std::slice::from_ref(&held);
         let c = d
-            .contacts_holding(
+            .contacts(
                 &hworlds,
                 &[WorldId(0), WorldId(1)],
                 &q2,
                 0.0,
-                &[Some(&held), Some(&held)],
+                &[holding, holding],
             )
             .unwrap();
         assert!(
@@ -957,7 +962,7 @@ fn a_guard_no_check_reads_leaves_every_result_as_it_was() {
         let run = |world: &World| {
             let worlds = device.upload(std::slice::from_ref(world)).unwrap();
             let evaluated = device.evaluate(&worlds, &item_world, &q, &weights).unwrap();
-            let clear = device.clearance(&worlds, &item_world, &q).unwrap();
+            let clear = device.clearance(&worlds, &item_world, &q, &[]).unwrap();
             let clear: Vec<f32> = clear
                 .iter()
                 .flat_map(|c| [c.world, c.self_collision])
@@ -971,7 +976,7 @@ fn a_guard_no_check_reads_leaves_every_result_as_it_was() {
         // The scene reaches every check: configurations in it and clear of it, costs within the
         // margin, the grid among the obstacles met, paths that stop on it and that get through.
         let worlds = device.upload(std::slice::from_ref(&scene)).unwrap();
-        let contacts = device.contacts(&worlds, &item_world, &q, 0.0).unwrap();
+        let contacts = device.contacts(&worlds, &item_world, &q, 0.0, &[]).unwrap();
         let on_grid = contacts
             .iter()
             .filter(|c| {

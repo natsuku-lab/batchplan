@@ -54,16 +54,17 @@ pub struct FollowerOptions {
     /// Where the hands must stay along replans ([`HandConstraint`]), as the trajectory was planned
     /// to keep them. A replan that would start where they break stops instead.
     pub constraints: Vec<HandConstraint>,
-    /// An object a hand holds along the motion ([`Held`]), as the trajectory was planned holding
-    /// it: `None`, nothing. The rest of the motion is checked with the object in the hand, and
-    /// replans carry it. As for a problem's `holding`, the robot and the devices its ticks are
-    /// given are those that do not hold it, and what it may touch is named with
-    /// [`Touch::held`](crate::Touch::held). The first tick on a device builds the device that
-    /// holds it, which later ticks on that device reuse; a tick on another device builds one for
-    /// it. On a GPU that builds kernels too where no call there has held an object in that hand
-    /// yet, as the plan the trajectory came from has. Where more hands than one hold it
-    /// ([`Held::also`]), replans keep each at its grasp, as under `constraints` that pin them.
-    pub holding: Option<Held>,
+    /// Objects the hands hold along the motion ([`Held`]), as the trajectory was planned holding
+    /// them: empty, nothing. The rest of the motion is checked with them in the hands, and
+    /// replans carry them; at most one of them has a mass to time. As for a problem's `holding`,
+    /// the robot and the devices its ticks are given are those that do not hold them, and what
+    /// they may touch is named with [`Touch::held`](crate::Touch::held). The first tick on a
+    /// device builds the device that holds them, which later ticks on that device reuse; a tick
+    /// on another device builds one for it. On a GPU that builds kernels too where no call there
+    /// has held so yet, as the plan the trajectory came from has. Where more hands than one hold
+    /// one ([`Held::also`]), replans keep each at its grasp, as under `constraints` that pin
+    /// them.
+    pub holding: Vec<Held>,
     /// How far a joint of the measured state a tick is given may be from where the trajectory has
     /// it at that tick (radians, or meters for a prismatic joint) before the follower holds the
     /// robot there, or with [`Keeps::Goal`] plans again from the measured state: 0.2. Set it above
@@ -104,7 +105,7 @@ impl Default for FollowerOptions {
             check_every: 0.02,
             plan: PlanOptions::default(),
             constraints: vec![],
-            holding: None,
+            holding: vec![],
             tolerance: 0.2,
             keeps: Keeps::default(),
         }
@@ -280,12 +281,10 @@ impl Follower {
         o.plan.check()?;
         constraint::check(robot, &o.constraints, "the follower")?;
         let mut o = o;
-        if let Some(held) = &o.holding {
-            held.check_on(robot, "the follower")?;
-            // Hands that hold it together stay at their grasps, as constraints of the follower's.
-            if let Cow::Owned(pinned) = held::pinned(Some(held), &o.constraints) {
-                o.constraints = pinned;
-            }
+        held::check_holding_on(robot, &o.holding, "the follower")?;
+        // Hands that hold one together stay at their grasps, as constraints of the follower's.
+        if let Cow::Owned(pinned) = held::pinned(&o.holding, &o.constraints) {
+            o.constraints = pinned;
         }
         let points = &trajectory.control_points;
         let goal = points[points.len() - trajectory.dof..].to_vec();
@@ -307,10 +306,7 @@ impl Follower {
             stopping: false,
             stopped_for: vec![],
             holder: None,
-            carried: match &o.holding {
-                Some(held) => held.carried(robot)?,
-                None => None,
-            },
+            carried: held::carried(robot, &o.holding)?,
             o,
         })
     }
@@ -611,20 +607,22 @@ impl Follower {
         })
     }
 
-    /// The device the rest of the motion is checked on where the follower holds an object: one
-    /// for `device`'s robot holding it, built at the first tick on `device` and kept until a tick
+    /// The device the rest of the motion is checked on where the follower holds objects: one for
+    /// `device`'s robot holding them, built at the first tick on `device` and kept until a tick
     /// is given another. `None` where it holds nothing, and `device` checks.
     fn holder(&mut self, device: &Device, worlds: &Worlds) -> Result<Option<Arc<Device>>> {
-        let Some(held) = &self.o.holding else {
+        if self.o.holding.is_empty() {
             return Ok(None);
-        };
+        }
         if let Some((of, holder)) = &self.holder
             && *of == device.instance()
         {
             return Ok(Some(holder.clone()));
         }
-        held.check(device.robot(), worlds, "the follower")?;
-        let mut built = held::holders(device, device.robot(), &[held])?;
+        held::check_holding(device.robot(), worlds, &self.o.holding, || {
+            "the follower".into()
+        })?;
+        let mut built = held::sets_holders(device, worlds, &[&self.o.holding])?;
         let holder = Arc::new(built.remove(0));
         self.holder = Some((device.instance(), holder.clone()));
         Ok(Some(holder))
@@ -660,7 +658,8 @@ impl Follower {
         // A GPU device's check may find a graze its CPU threads' contacts put a hair outside: the
         // nearest then, from as far out as the two devices' clearances may differ.
         let n = self.robot.dof();
-        let mut near = device.contacts(worlds, &[self.world], &q[i * n..(i + 1) * n], GRAZE)?;
+        let mut near =
+            device.contacts(worlds, &[self.world], &q[i * n..(i + 1) * n], GRAZE, &[])?;
         let mut contacts = near.remove(0);
         let colliding = contacts.iter().take_while(|c| c.distance() <= 0.0).count();
         contacts.truncate(colliding.max(1));
@@ -1096,7 +1095,9 @@ fn slowed_for(
     // Finite, as `contacts` needs; a hair farther out where a GPU's clearances read nearer.
     let within = o.slow_within.clamp(0.0, f32::MAX) + GRAZE;
     let q = &path[nearest * n..(nearest + 1) * n];
-    let mut near = device.contacts(worlds, &[world], q, within)?.swap_remove(0);
+    let mut near = device
+        .contacts(worlds, &[world], q, within, &[])?
+        .swap_remove(0);
     // The robot's own links only halt a step, at contact: elsewhere they slow nothing.
     if own.is_none() {
         near.retain(|c| matches!(c, Contact::World { .. }));

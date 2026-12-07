@@ -116,7 +116,7 @@ fn evaluate_matches_cpu() {
     // does: the same where spheres overlap, and free where it finds them free, but within 1e-4 m
     // of touching.
     for (device, uploaded, e) in [(&cpu, &on_cpu, &a), (&gpu, &on_gpu, &b)] {
-        let clear = device.clearance(uploaded, &item_world, &q).unwrap();
+        let clear = device.clearance(uploaded, &item_world, &q, &[]).unwrap();
         for (i, c) in clear.iter().enumerate() {
             for (got, want) in [
                 (c.world, e.world_clearance[i]),
@@ -684,7 +684,7 @@ fn ik_matches_cpu() {
             targets: vec![Some(two.ee_pose(q, Hand(0))), Some(two.ee_pose(q, Hand(1)))],
             seed: None,
             hold: vec![],
-            holding: None,
+            holding: vec![],
             tool_offsets: vec![],
         })
         .collect();
@@ -829,7 +829,7 @@ fn ik_steps_of_hands_sharing_joints_match_cpu() {
                 ],
                 seed: Some(random(&mut rng)),
                 hold: vec![],
-                holding: None,
+                holding: vec![],
                 tool_offsets: vec![],
             }
         })
@@ -911,7 +911,7 @@ fn ik_errors_at_tools_match_cpu() {
                     targets: vec![Some(tool_at(0)), Some(tool_at(1))],
                     seed: None,
                     hold: vec![],
-                    holding: None,
+                    holding: vec![],
                     tool_offsets: tools.iter().copied().map(Some).collect(),
                 }
             })
@@ -1784,10 +1784,10 @@ fn clustered_links_match_all_pairs_and_cpu() {
                     .evaluate(&on_gpu, &iw[..check_n], &q[..check_n * n], &exact_w)
                     .unwrap();
                 let cpu_contacts = cpu
-                    .contacts(&on_cpu, &iw[..check_n], &q[..check_n * n], within)
+                    .contacts(&on_cpu, &iw[..check_n], &q[..check_n * n], within, &[])
                     .unwrap();
                 let gpu_contacts = gpu
-                    .contacts(&on_gpu, &iw[..check_n], &q[..check_n * n], within)
+                    .contacts(&on_gpu, &iw[..check_n], &q[..check_n * n], within, &[])
                     .unwrap();
                 let mut ref_hits = 0usize;
                 for i in 0..check_n {

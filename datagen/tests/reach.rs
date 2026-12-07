@@ -16,7 +16,7 @@ fn reach_demonstrations_need_a_first_hand_target() {
         targets: vec![None, Some(robot.ee_pose(robot.default_q(), Hand(1)))],
         seed: None,
         hold: vec![],
-        holding: None,
+        holding: vec![],
         tool_offsets: vec![],
     }];
     let err = datagen::demonstrations(&cpu, &worlds, &goals, &DemoOptions::default()).unwrap_err();

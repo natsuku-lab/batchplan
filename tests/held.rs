@@ -112,21 +112,21 @@ impl Scene {
 }
 
 /// Holding nothing, a cube by two grasps and a bar, interleaved, the first cube twice.
-fn holds() -> Vec<Option<Held>> {
+fn holds() -> Vec<Vec<Held>> {
     vec![
-        None,
-        Some(cube(0.0)),
-        Some(cube(0.02)),
-        Some(bar()),
-        None,
-        Some(cube(0.0)),
+        vec![],
+        vec![cube(0.0)],
+        vec![cube(0.02)],
+        vec![bar()],
+        vec![],
+        vec![cube(0.0)],
     ]
 }
 
 /// [`holds`], then as many problems all holding the cube by its first grasp, one batch each: in
 /// each, the problem first holding the cube goes down to the ready pose.
-fn batches() -> [(Vec<Option<Held>>, usize); 2] {
-    [(holds(), 1), (vec![Some(cube(0.0)); 6], 0)]
+fn batches() -> [(Vec<Vec<Held>>, usize); 2] {
+    [(holds(), 1), (vec![vec![cube(0.0)]; 6], 0)]
 }
 
 fn held_at_slab(contacts: &[Contact]) -> bool {
@@ -154,9 +154,9 @@ fn each_plan_holds_its_own_object() {
                 .collect();
             let all = batchplan::plan(&device, &worlds, &problems, &o).unwrap();
             for (i, p) in problems.iter().enumerate() {
-                let holder = s.holder(&device, p.holding.as_ref());
+                let holder = s.holder(&device, p.holding.first());
                 let alone = PlanProblem {
-                    holding: None,
+                    holding: vec![],
                     ..p.clone()
                 };
                 let one = batchplan::plan(&holder, &worlds, &[alone], &o).unwrap();
@@ -201,9 +201,9 @@ fn each_ik_problem_holds_its_own_object() {
             let all = batchplan::solve_ik(&device, &worlds, &problems, &o).unwrap();
             let why = batchplan::ik::failures(&device, &worlds, &problems, &all, &o).unwrap();
             for (i, p) in problems.iter().enumerate() {
-                let holder = s.holder(&device, p.holding.as_ref());
+                let holder = s.holder(&device, p.holding.first());
                 let alone = [IkProblem {
-                    holding: None,
+                    holding: vec![],
                     ..p.clone()
                 }];
                 let one = batchplan::solve_ik(&holder, &worlds, &alone, &o).unwrap();
@@ -255,10 +255,10 @@ fn each_tool_path_holds_its_own_object() {
                 .collect();
             let all = batchplan::follow(&device, &worlds, &paths, &o).unwrap();
             for (i, p) in paths.iter().enumerate() {
-                let holder = s.holder(&device, p.holding.as_ref());
+                let holder = s.holder(&device, p.holding.first());
                 let alone = ToolPath {
                     hold: vec![],
-                    holding: None,
+                    holding: vec![],
                     ..p.clone()
                 };
                 let one = batchplan::follow(&holder, &worlds, &[alone], &o).unwrap();
@@ -302,9 +302,9 @@ fn each_plan_holds_its_own_object_through_optimization() {
         let worlds = device.upload(&scene).unwrap();
         let all = batchplan::plan(&device, &worlds, &problems, &o).unwrap();
         for (i, p) in problems.iter().enumerate() {
-            let holder = s.holder(&device, p.holding.as_ref());
+            let holder = s.holder(&device, p.holding.first());
             let alone = PlanProblem {
-                holding: None,
+                holding: vec![],
                 ..p.clone()
             };
             let one = batchplan::plan(&holder, &worlds, &[alone], &o).unwrap();
@@ -317,7 +317,7 @@ fn each_plan_holds_its_own_object_through_optimization() {
         }
         let optimized = |i: usize| all.seeds(i).skip(1).any(|seed| seed.valid);
         assert!(
-            (0..problems.len()).any(|i| problems[i].holding.is_some() && optimized(i)),
+            (0..problems.len()).any(|i| !problems[i].holding.is_empty() && optimized(i)),
             "{name}: no held problem has a valid optimized seed"
         );
     }
@@ -337,17 +337,17 @@ fn a_world_lets_what_a_hand_comes_to_hold_touch_an_obstacle() {
         let name = device.name();
         // World 0 as it was, world 1 with the cube free to rest on the slab.
         let worlds = device.upload(&[s.world.clone(), resting.clone()]).unwrap();
-        let at_ready = |world: WorldId, holding: Option<Held>| IkProblem {
+        let at_ready = |world: WorldId, holding: Vec<Held>| IkProblem {
             seed: Some(s.up.clone()),
             holding,
             world,
             ..IkProblem::new(s.robot.ee_pose(&s.ready, Hand(0)))
         };
         let problems = [
-            at_ready(WorldId(0), Some(held.clone())),
-            at_ready(WorldId(1), Some(held.clone())),
-            at_ready(WorldId(1), None),
-            at_ready(WorldId(0), None),
+            at_ready(WorldId(0), vec![held.clone()]),
+            at_ready(WorldId(1), vec![held.clone()]),
+            at_ready(WorldId(1), vec![]),
+            at_ready(WorldId(0), vec![]),
         ];
         let all = batchplan::solve_ik(&device, &worlds, &problems, &o).unwrap();
         assert!(all.at(0).is_none(), "{name}: the cube meets the slab");
@@ -382,7 +382,7 @@ fn a_world_lets_what_a_hand_comes_to_hold_touch_an_obstacle() {
         let solved = batchplan::solve_ik(
             &device,
             &worlds,
-            &[at_ready(WorldId(0), Some(touching))],
+            &[at_ready(WorldId(0), vec![touching])],
             &o,
         );
         assert!(
@@ -390,7 +390,7 @@ fn a_world_lets_what_a_hand_comes_to_hold_touch_an_obstacle() {
             "{name}: a hold's touch links"
         );
         let one =
-            batchplan::solve_ik(&holder, &on_holder, &[at_ready(WorldId(1), None)], &o).unwrap();
+            batchplan::solve_ik(&holder, &on_holder, &[at_ready(WorldId(1), vec![])], &o).unwrap();
         assert_eq!(
             all.seeds(1).collect::<Vec<_>>(),
             one.seeds(0).collect::<Vec<_>>(),
@@ -399,7 +399,7 @@ fn a_world_lets_what_a_hand_comes_to_hold_touch_an_obstacle() {
 
         // A plan and a straight move holding the cube end where it rests, in that world alone.
         let down = |world: WorldId| PlanProblem {
-            holding: Some(held.clone()),
+            holding: vec![held.clone()],
             world,
             ..PlanProblem::new(s.up.clone(), s.ready.clone())
         };
@@ -415,7 +415,7 @@ fn a_world_lets_what_a_hand_comes_to_hold_touch_an_obstacle() {
             hand: Hand(0),
             waypoints: vec![s.robot.ee_pose(&s.ready, Hand(0))],
             hold: vec![],
-            holding: Some(held.clone()),
+            holding: vec![held.clone()],
             also: vec![],
             tool_offset: None,
             tolerance: None,
@@ -432,6 +432,93 @@ fn a_world_lets_what_a_hand_comes_to_hold_touch_an_obstacle() {
             followed[1].fraction, 1.0,
             "{name}: {:?}",
             followed[1].stopped
+        );
+    }
+}
+
+/// One upload names what each of two hands comes to hold (`Touch::held`), each on its own slab: a
+/// problem holding a cube in each hand rests each on its own slab and not on the other's, whichever
+/// order it lists them in, and contacts name the cube on the slab it may not touch. A problem
+/// holding only the second hand's cube there is an input error: the worlds number the first's
+/// before it.
+#[test]
+fn an_upload_lets_what_each_hand_comes_to_hold_touch_its_own_obstacle() {
+    let robot = common::two_pandas().unwrap();
+    let ready = robot.default_q().to_vec();
+    let cube_in = |hand: Hand| Held { hand, ..cube(0.0) };
+    let (left, right) = (cube_in(Hand(0)), cube_in(Hand(1)));
+    // A slab 4 cm under each hand's IK frame: clear of the hand, in the way of the cube held there.
+    let slab = |hand: Hand| {
+        let at = robot.ee_pose(&ready, hand).position;
+        Obstacle::cuboid(at - Vec3::Z * 0.045, Vec3::new(0.15, 0.15, 0.005))
+    };
+    let resting = |on_left: Hand, on_right: Hand| {
+        let mut world = World::new(vec![slab(Hand(0)), slab(Hand(1))]);
+        world[ObstacleId(0)].touch.push(Touch::held(on_left));
+        world[ObstacleId(1)].touch.push(Touch::held(on_right));
+        world
+    };
+    let targets: Vec<Option<Pose>> = (0..2)
+        .map(|h| Some(robot.ee_pose(&ready, Hand(h))))
+        .collect();
+    for device in common::devices(&robot) {
+        let name = device.name();
+        // World 0: each cube may rest on the slab under it; world 1: each on the other's.
+        let worlds = device
+            .upload(&[resting(Hand(0), Hand(1)), resting(Hand(1), Hand(0))])
+            .unwrap();
+        let orders = [
+            vec![left.clone(), right.clone()],
+            vec![right.clone(), left.clone()],
+        ];
+        let at_ready = |world: WorldId, holding: Vec<Held>| IkProblem {
+            world,
+            seed: Some(ready.clone()),
+            targets: targets.clone(),
+            holding,
+            ..IkProblem::new(Pose::IDENTITY)
+        };
+        let problems: Vec<IkProblem> = (orders.iter())
+            .flat_map(|holding| [0, 1].map(|w| at_ready(WorldId(w), holding.clone())))
+            .collect();
+        let solved = batchplan::solve_ik(&device, &worlds, &problems, &IkOptions::default());
+        let solved = solved.unwrap();
+        for (i, p) in problems.iter().enumerate() {
+            assert_eq!(
+                solved.at(i).is_some(),
+                p.world == WorldId(0),
+                "{name}: problem {i}, in world {}, each cube on its own slab only in world 0",
+                p.world.0
+            );
+        }
+        let q = [ready.clone(), ready.clone()].concat();
+        for holding in &orders {
+            let found = device
+                .contacts(
+                    &worlds,
+                    &[WorldId(0), WorldId(1)],
+                    &q,
+                    0.0,
+                    &[holding.as_slice(), holding.as_slice()],
+                )
+                .unwrap();
+            assert!(found[0].is_empty(), "{name}: {:?}", found[0]);
+            let on_the_others = |hand: Hand, slab: ObstacleId| {
+                found[1].iter().any(|c| {
+                    matches!(c, Contact::World { part, against, .. } if *part == RobotPart::Held(hand) && *against == WorldPart::Obstacle(slab))
+                })
+            };
+            assert!(
+                on_the_others(Hand(0), ObstacleId(0)) && on_the_others(Hand(1), ObstacleId(1)),
+                "{name}: {:?}",
+                found[1]
+            );
+        }
+        let lacking = [at_ready(WorldId(0), vec![right.clone()])];
+        let refused = batchplan::solve_ik(&device, &worlds, &lacking, &IkOptions::default());
+        assert!(
+            matches!(&refused, Err(Error::Input(m)) if m.contains("these worlds let what hand 0 holds touch obstacles before it")),
+            "{name}: {refused:?}"
         );
     }
 }
@@ -508,7 +595,7 @@ fn a_hold_checks_the_fingers_where_they_closed() {
         hand: Hand(0),
         waypoints: vec![up],
         hold: vec![],
-        holding: Some(holding),
+        holding: vec![holding],
         also: vec![],
         tool_offset: None,
         tolerance: None,
@@ -614,7 +701,7 @@ fn a_held_plate_passes_a_neighbor_a_few_millimeters_away_with_finer_spheres() {
         let worlds = device.upload(std::slice::from_ref(&world)).unwrap();
         let reach = IkProblem {
             seed: Some(ready.clone()),
-            holding: Some(plate(fine)),
+            holding: vec![plate(fine)],
             ..IkProblem::new(hand)
         };
         let solved =
@@ -630,7 +717,7 @@ fn a_held_plate_passes_a_neighbor_a_few_millimeters_away_with_finer_spheres() {
             hand: Hand(0),
             waypoints: vec![Pose::new(hand.position - toward * 0.05, hand.rotation)],
             hold: vec![],
-            holding: Some(plate(spheres)),
+            holding: vec![plate(spheres)],
             also: vec![],
             tool_offset: None,
             tolerance: None,
@@ -684,21 +771,15 @@ fn contacts_are_listed_for_what_each_configuration_holds() {
         let name = device.name();
         let worlds = device.upload(&[s.world.clone(), resting.clone()]).unwrap();
         // At the ready pose the hand is clear of the slab and a cube held there is in it.
-        let holds = [
-            None,
-            Some(&cube),
-            Some(&bar),
-            Some(&cube),
-            None,
-            Some(&cube),
-        ];
+        let (cube_held, bar_held) = (std::slice::from_ref(&cube), std::slice::from_ref(&bar));
+        let holds: [&[Held]; 6] = [&[], cube_held, bar_held, cube_held, &[], cube_held];
         let q: Vec<f32> = [&s.ready, &s.ready, &s.ready, &s.up, &s.up, &s.ready]
             .iter()
             .flat_map(|q| q.iter().copied())
             .collect();
         let item_world = [0, 0, 0, 0, 0, 1].map(WorldId);
         let found = device
-            .contacts_holding(&worlds, &item_world, &q, 0.0, &holds)
+            .contacts(&worlds, &item_world, &q, 0.0, &holds)
             .unwrap();
         assert_eq!(found.len(), holds.len(), "{name}");
         assert!(found[0].is_empty(), "{name}: {:?}", found[0]);
@@ -711,9 +792,15 @@ fn contacts_are_listed_for_what_each_configuration_holds() {
         // Each as a device holding its object alone lists it.
         let n = s.robot.dof();
         for (i, hold) in holds.iter().enumerate() {
-            let holder = s.holder(&device, *hold);
+            let holder = s.holder(&device, hold.first());
             let alone = holder
-                .contacts(&worlds, &item_world[i..=i], &q[i * n..(i + 1) * n], 0.0)
+                .contacts(
+                    &worlds,
+                    &item_world[i..=i],
+                    &q[i * n..(i + 1) * n],
+                    0.0,
+                    &[],
+                )
                 .unwrap();
             assert_eq!(found[i], alone[0], "{name}: item {i}");
         }
@@ -729,29 +816,31 @@ fn contacts_are_listed_for_what_each_configuration_holds() {
             hand: Hand(1),
             ..bar.clone()
         };
-        let wrong = [None, Some(&other_hand)];
-        let refused =
-            device.contacts_holding(&worlds, &[WorldId(0), WorldId(0)], &q[..2 * n], 0.0, &wrong);
+        let wrong: [&[Held]; 2] = [&[], std::slice::from_ref(&other_hand)];
+        let refused = device.contacts(&worlds, &[WorldId(0), WorldId(0)], &q[..2 * n], 0.0, &wrong);
         input(refused.unwrap_err(), "item 1");
         // A configuration that is not finite is named by its item, whichever lot it is in.
         let mut broken = q.clone();
         broken[5 * n] = f32::NAN;
-        let refused = device.contacts_holding(&worlds, &item_world, &broken, 0.0, &holds);
+        let refused = device.contacts(&worlds, &item_world, &broken, 0.0, &holds);
         input(refused.unwrap_err(), "item 5");
         // Holding nothing anywhere, it is `contacts`.
-        let nothing = [None; 6];
+        let nothing: [&[Held]; 6] = [&[]; 6];
         assert_eq!(
             device
-                .contacts_holding(&worlds, &item_world, &q, 0.01, &nothing)
+                .contacts(&worlds, &item_world, &q, 0.01, &nothing)
                 .unwrap(),
-            device.contacts(&worlds, &item_world, &q, 0.01).unwrap(),
+            device
+                .contacts(&worlds, &item_world, &q, 0.01, &[])
+                .unwrap(),
             "{name}"
         );
         assert!(
             device
-                .contacts_holding(&worlds, &[], &[], 0.0, &[])
+                .contacts(&worlds, &[], &[], 0.0, &[])
                 .unwrap()
-                .is_empty()
+                .is_empty(),
+            "{name}: no items, no contacts"
         );
     }
 }
@@ -770,11 +859,11 @@ fn as_many_holds_as_fill_a_stack_at_once_are_planned_in_one_call() {
     let holding = |way: usize| cube(0.05 + way as f32 * 1e-6);
     let across = |way: usize| {
         let there = PlanProblem {
-            holding: Some(holding(way)),
+            holding: vec![holding(way)],
             ..PlanProblem::new(s.up.clone(), s.aside.clone())
         };
         let back = PlanProblem {
-            holding: Some(holding(way)),
+            holding: vec![holding(way)],
             ..PlanProblem::new(s.aside.clone(), s.up.clone())
         };
         [there, back]
@@ -791,7 +880,7 @@ fn as_many_holds_as_fill_a_stack_at_once_are_planned_in_one_call() {
 
 /// A held object whose primary shape sits offset in the body's frame (like a MuJoCo mug whose
 /// body origin is at its base `z = 0` and cuboid center is at `(0, 0, +0.048)`) keeps that local
-/// offset in `Held::attachment`, `contacts_holding` and planning — never sinking into a table
+/// offset in `Held::attachment`, `contacts` holding it and planning — never sinking into a table
 /// below its base.
 #[test]
 fn held_object_preserves_local_offset_in_attachment_and_collision() {
@@ -857,13 +946,14 @@ fn held_object_preserves_local_offset_in_attachment_and_collision() {
                 World::new(vec![table_hit.clone()]),
             ])
             .unwrap();
+        let holding = std::slice::from_ref(&held);
         let contacts = device
-            .contacts_holding(
+            .contacts(
                 &worlds,
                 &[WorldId(0), WorldId(1)],
                 &[q, q].concat(),
                 0.0,
-                &[Some(&held), Some(&held)],
+                &[holding, holding],
             )
             .unwrap();
         assert!(

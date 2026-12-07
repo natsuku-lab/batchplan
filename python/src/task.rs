@@ -269,6 +269,9 @@ value_class! {
         /// keeps torque limits: the move away carries it, and `TaskPlan.held` gives it as
         /// `Held.payload`. `None`: it weighs nothing.
         payload: Option<batchplan::Inertial>,
+        /// What other hands hold through the task (`Held`s, as a problem's `holding`), each
+        /// checked as part of the robot: empty, nothing. Every task of a call holds alike.
+        holding: Vec<batchplan::Held>,
     }
     methods {
         /// The world for executing the lift with the returned hold attached.
@@ -361,6 +364,9 @@ value_class! {
         /// keep them; a pose whose move in begins where they break stops at the transit. A task
         /// without its transit has no use for them.
         constraints: Vec<batchplan::HandConstraint>,
+        /// What other hands hold through the task (`Held`s, as a problem's `holding`), each
+        /// checked as part of the robot: empty, nothing. Every task of a call holds alike.
+        holding: Vec<batchplan::Held>,
     }
     methods {
         /// Sets `held` down from `start` at any of `releases` in world `world`, lowering it the
@@ -431,6 +437,9 @@ value_class! {
         retreat: f32,
         /// Where the hands must stay on the way to the meeting (`HandConstraint`).
         constraints: Vec<batchplan::HandConstraint>,
+        /// What other hands hold through the task (`Held`s, as a problem's `holding`), each
+        /// checked as part of the robot: empty, nothing. Every task of a call holds alike.
+        holding: Vec<batchplan::Held>,
     }
     methods {
         /// `held` passed from its hand to hand `to` from `start` in world `world`: at the meetings
@@ -507,6 +516,9 @@ value_class! {
         constraints: Vec<batchplan::HandConstraint>,
         /// How many plans will do, as `Pick.enough`: `None`, every grasp is tried.
         enough: Option<usize>,
+        /// What other hands hold through the task (`Held`s, as a problem's `holding`), each
+        /// checked as part of the robot: empty, nothing. Every task of a call holds alike.
+        holding: Vec<batchplan::Held>,
     }
     methods {
         /// Hand 0 turns `object` of world `world` by `angle` radians about its own z axis, from
@@ -569,6 +581,9 @@ value_class! {
         constraints: Vec<batchplan::HandConstraint>,
         /// How many plans will do, as `Pick.enough`: `None`, every grasp is tried.
         enough: Option<usize>,
+        /// What other hands hold through the task (`Held`s, as a problem's `holding`), each
+        /// checked as part of the robot: empty, nothing. Every task of a call holds alike.
+        holding: Vec<batchplan::Held>,
     }
     methods {
         /// Pull the contact obstacle with hand 0 using one of its local grasp poses.

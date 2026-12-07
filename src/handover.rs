@@ -49,6 +49,10 @@ pub struct Handover {
     /// carried level. The start must keep them; a meeting whose move in begins where they break
     /// stops at the transit.
     pub constraints: Vec<HandConstraint>,
+    /// What other hands hold through the handover, beside `held` ([`Held`]s, as a problem's
+    /// `holding`), each checked as part of the robot at every step: empty, nothing. Every task of
+    /// a call holds alike, and gives and takes with hands that hold none of them.
+    pub holding: Vec<Held>,
 }
 
 impl Handover {
@@ -68,6 +72,7 @@ impl Handover {
             approach: 0.1,
             retreat: 0.1,
             constraints: vec![],
+            holding: vec![],
         }
     }
 }
@@ -89,6 +94,19 @@ pub fn handover(
     tasks: &[Handover],
     o: &TaskOptions,
 ) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
+    let holding = tasks.iter().map(|t| &t.holding[..]);
+    held::on_holder(device, worlds, holding, |device| {
+        hand_over(device, worlds, tasks, o)
+    })
+}
+
+/// [`handover`] on a device holding what the tasks hold beside their objects.
+fn hand_over(
+    device: &Device,
+    worlds: &Worlds,
+    tasks: &[Handover],
+    o: &TaskOptions,
+) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
     let robot = device.robot();
     let corrected = robot.correct_starts(
         tasks,
@@ -101,7 +119,9 @@ pub fn handover(
     task::check_options(o)?;
     for (i, t) in tasks.iter().enumerate() {
         task::check_task(robot, worlds, i, &steps(t), &t.start, t.to)?;
-        t.held.check(robot, worlds, &format!("task {i}"))?;
+        held::check_holding(robot, worlds, std::slice::from_ref(&t.held), || {
+            format!("task {i}")
+        })?;
         t.held.check_one_hand(&format!("task {i}"))?;
         ensure_input!(
             t.held.payload.is_none() || robot.dynamics.gravity.is_none(),
