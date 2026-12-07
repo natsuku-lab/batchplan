@@ -9,8 +9,8 @@ use std::ops::Range;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionWeights, Device, Error, Obstacle, Pick, Place, Pose, TaskOptions, TaskStep, Touch,
-    World,
+    CollisionWeights, Device, Error, Hand, Obstacle, ObstacleId, Pick, Place, Pose, TaskOptions,
+    TaskStep, Touch, World, WorldId,
 };
 use batchplan_data::datagen::{
     self, Handover, Origin, PickPlace, PickPlaceOptions, RecoveryOptions,
@@ -41,10 +41,10 @@ fn scenes(count: usize) -> (Vec<World>, Vec<PickPlace>) {
         );
         worlds.push(World::new(vec![table, clutter, object]));
         tasks.push(PickPlace {
-            world: w as u32,
-            object: 2,
+            world: WorldId(w),
+            object: ObstacleId(2),
             place,
-            support: vec![0],
+            support: vec![ObstacleId(0)],
         });
     }
     (worlds, tasks)
@@ -61,7 +61,7 @@ fn worlds_that_let_the_hand_touch_the_box_are_picked_from_alike() {
         .iter()
         .zip(&tasks)
         .map(|(w, t)| World {
-            touch: vec![Touch::new(t.object, robot.hand_links(0))],
+            touch: vec![Touch::new(t.object, robot.hand_links(Hand(0)))],
             ..w.clone()
         })
         .collect();
@@ -96,7 +96,7 @@ fn boxes_are_picked_up_carried_and_set_down_where_asked() {
         let cpu = Device::cpu(&robot).unwrap();
         for demo in &demos {
             let task = tasks.iter().find(|t| t.world == demo.world).unwrap();
-            let world = &worlds[demo.world as usize];
+            let world = &worlds[demo.world.0];
             let frames = demo.trajectory.len();
             let q = |f: usize| &demo.trajectory.positions[f * n..(f + 1) * n];
             // The gripper starts and ends open and closes once.
@@ -118,7 +118,7 @@ fn boxes_are_picked_up_carried_and_set_down_where_asked() {
             // The object starts where it is and ends where it was asked to go.
             let carried = demo.carried.as_ref().unwrap();
             assert_eq!(carried.obstacle, task.object);
-            assert_eq!(carried.poses[0], world.obstacles[task.object].pose());
+            assert_eq!(carried.poses[0], world.obstacles[task.object.0].pose());
             let end = carried.poses[frames - 1];
             assert!(
                 (end.position - task.place.position).length() < 3e-3,
@@ -133,7 +133,12 @@ fn boxes_are_picked_up_carried_and_set_down_where_asked() {
             );
             // While held, it keeps its place in the gripper.
             let held: Vec<usize> = (0..frames).filter(|&f| g[f] == 0.0).collect();
-            let grip = |f: usize| robot.ee_pose(q(f), 0).inverse().mul_pose(carried.poses[f]);
+            let grip = |f: usize| {
+                robot
+                    .ee_pose(q(f), Hand(0))
+                    .inverse()
+                    .mul_pose(carried.poses[f])
+            };
             let first = grip(held[0]);
             for &f in &held {
                 let now = grip(f);
@@ -146,12 +151,12 @@ fn boxes_are_picked_up_carried_and_set_down_where_asked() {
             // The arm never touches the table or the clutter, and the box, once lifted 2 cm,
             // touches nothing either.
             let mut without = world.clone();
-            without.obstacles.remove(task.object);
+            without.obstacles.remove(task.object.0);
             let uploaded = cpu.upload(std::slice::from_ref(&without)).unwrap();
             let clear = cpu
                 .evaluate(
                     &uploaded,
-                    &vec![0; frames],
+                    &vec![WorldId(0); frames],
                     &demo.trajectory.positions,
                     &CollisionWeights::NONE,
                 )
@@ -173,7 +178,7 @@ fn boxes_are_picked_up_carried_and_set_down_where_asked() {
                 lifted.obstacles = without.obstacles.clone();
                 lifted
                     .obstacles
-                    .push(world.obstacles[task.object].placed(carried.poses[f]));
+                    .push(world.obstacles[task.object.0].placed(carried.poses[f]));
                 let box_now = lifted.obstacles.last().unwrap();
                 let nearest = without
                     .obstacles
@@ -210,7 +215,7 @@ fn boxes_are_picked_up_carried_and_set_down_where_asked() {
             // The grasp point is inside the box, 2 cm below its top.
             let Obstacle::Cuboid {
                 half_extents: half, ..
-            } = world.obstacles[task.object]
+            } = world.obstacles[task.object.0]
             else {
                 unreachable!()
             };
@@ -223,8 +228,8 @@ fn boxes_are_picked_up_carried_and_set_down_where_asked() {
                 d.name()
             );
             // The fingers close across the box's narrower side, its x axis.
-            let closing = robot.ee_pose(q(held[0]), 0).rotation * Vec3::Y;
-            let narrow = world.obstacles[task.object].pose().rotation * Vec3::X;
+            let closing = robot.ee_pose(q(held[0]), Hand(0)).rotation * Vec3::Y;
+            let narrow = world.obstacles[task.object.0].pose().rotation * Vec3::X;
             assert!(
                 closing.dot(narrow).abs() > 0.999,
                 "{}: closing along {closing}",
@@ -293,16 +298,16 @@ fn a_box_is_neither_lifted_nor_lowered_into_a_ledge_nor_set_down_into_a_slab() {
     let place = Pose::new(to, Quat::IDENTITY);
     let tasks: Vec<PickPlace> = (0..4)
         .map(|w| PickPlace {
-            world: w,
-            object: 1,
+            world: WorldId(w),
+            object: ObstacleId(1),
             place,
-            support: vec![0],
+            support: vec![ObstacleId(0)],
         })
         .collect();
     for d in common::devices(&robot) {
         let demos =
             datagen::pick_and_place(&d, &worlds, &tasks, &PickPlaceOptions::default()).unwrap();
-        let done: Vec<u32> = demos.iter().map(|demo| demo.world).collect();
+        let done: Vec<usize> = demos.iter().map(|demo| demo.world.0).collect();
         assert_eq!(done, [0], "{}", d.name());
     }
     // Top-down, closing across the box's narrower side, either way round.
@@ -319,8 +324,8 @@ fn a_box_is_neither_lifted_nor_lowered_into_a_ledge_nor_set_down_into_a_slab() {
     let stops = worlds[1..].iter().map(|w| {
         let uploaded = cpu.upload(std::slice::from_ref(w)).unwrap();
         let pick = Pick {
-            support: vec![0],
-            ..Pick::new(0, robot.default_q(), 1, grasps.clone())
+            support: vec![ObstacleId(0)],
+            ..Pick::new(robot.default_q(), ObstacleId(1), grasps.clone())
         };
         let up = match batchplan::pick(&cpu, &uploaded, &[pick], &o)
             .unwrap()
@@ -331,13 +336,12 @@ fn a_box_is_neither_lifted_nor_lowered_into_a_ledge_nor_set_down_into_a_slab() {
             Err(why) => return why.step(),
         };
         let mut set_in = w.clone();
-        set_in.remove(1).unwrap();
+        set_in.remove(ObstacleId(1)).unwrap();
         let uploaded = cpu.upload(&[set_in]).unwrap();
         let box_shape = Obstacle::cuboid(Vec3::ZERO, half);
         let down = Place {
-            support: vec![0],
+            support: vec![ObstacleId(0)],
             ..Place::new(
-                0,
                 up.end(),
                 up.held.clone().unwrap(),
                 batchplan::place_poses(&box_shape, place, 1),
@@ -375,10 +379,10 @@ fn boxes_that_cannot_be_set_down_as_asked_are_set_down_turned() {
         };
         worlds.push(World::new(vec![table.clone(), object]));
         tasks.push(PickPlace {
-            world: w as u32,
-            object: 1,
+            world: WorldId(w),
+            object: ObstacleId(1),
             place: Pose::new(Vec3::new(0.45, -0.2, half.z), Quat::from_rotation_z(placed)),
-            support: vec![0],
+            support: vec![ObstacleId(0)],
         });
     }
     let cpu = Device::cpu(&robot).unwrap();
@@ -386,26 +390,26 @@ fn boxes_that_cannot_be_set_down_as_asked_are_set_down_turned() {
     o.task.ik = common::fixture_ik();
     o.task.ik.seeds = 1;
     let demos = datagen::pick_and_place(&cpu, &worlds, &tasks, &o).unwrap();
-    let done: Vec<u32> = demos.iter().map(|d| d.world).collect();
+    let done: Vec<usize> = demos.iter().map(|d| d.world.0).collect();
     assert_eq!(done, [0, 1, 2, 3]);
     for demo in &demos {
-        let asked = tasks[demo.world as usize].place;
+        let asked = tasks[demo.world.0].place;
         let turned = Pose::new(asked.position, asked.rotation * Quat::from_rotation_z(PI));
-        let expected = if demo.world % 2 == 1 { turned } else { asked };
+        let expected = if demo.world.0 % 2 == 1 { turned } else { asked };
         let close = |a: Pose, b: Pose| {
             a.position.distance(b.position) < 3e-3 && a.rotation.dot(b.rotation).abs() > 1.0 - 1e-4
         };
         assert!(
             close(demo.goal, expected),
             "world {}: goal {:?}",
-            demo.world,
+            demo.world.0,
             demo.goal
         );
         let end = *demo.carried.as_ref().unwrap().poses.last().unwrap();
         assert!(
             close(end, expected),
             "world {}: the box ends at {end:?}",
-            demo.world
+            demo.world.0
         );
     }
 }
@@ -512,10 +516,10 @@ fn walled(count: usize) -> (Vec<World>, Vec<PickPlace>) {
         }
         obstacles.push(upright(pick, half, rng.range(-1.0, 1.0)));
         tasks.push(PickPlace {
-            world: w as u32,
-            object: obstacles.len() - 1,
+            world: WorldId(w),
+            object: ObstacleId(obstacles.len() - 1),
             place: Pose::new(place, Quat::from_rotation_z(rng.range(-1.0, 1.0))),
-            support: vec![0],
+            support: vec![ObstacleId(0)],
         });
         worlds.push(World::new(obstacles));
     }
@@ -556,13 +560,13 @@ fn carries_keep_moving_around_obstacles() {
     let scenes: Vec<World> = tasks
         .iter()
         .map(|t| {
-            let mut scene = worlds[t.world as usize].clone();
-            scene.obstacles.remove(t.object);
+            let mut scene = worlds[t.world.0].clone();
+            scene.obstacles.remove(t.object.0);
             scene
         })
         .collect();
     let uploaded = cpu.upload(&scenes).unwrap();
-    let frames: Vec<u32> = demos
+    let frames: Vec<WorldId> = demos
         .iter()
         .flat_map(|d| std::iter::repeat_n(d.world, d.trajectory.len()))
         .collect();
@@ -621,13 +625,13 @@ fn handovers(count: usize) -> (Vec<World>, Vec<Handover>) {
         let wall = Obstacle::cuboid(Vec3::new(0.32, 0.35, 0.225), Vec3::new(0.01, 0.01, 0.225));
         worlds.push(World::new(vec![table, object, wall]));
         tasks.push(Handover {
-            world: w as u32,
-            object: 1,
-            from: 0,
-            to: 1,
+            world: WorldId(w),
+            object: ObstacleId(1),
+            from: Hand(0),
+            to: Hand(1),
             meet,
             place,
-            support: vec![0],
+            support: vec![ObstacleId(0)],
         });
     }
     (worlds, tasks)
@@ -641,7 +645,7 @@ fn handovers(count: usize) -> (Vec<World>, Vec<Handover>) {
 fn blocks_are_handed_from_one_hand_to_the_other() {
     let robot = common::two_pandas().unwrap();
     let n = robot.dof();
-    let (left, right) = (robot.hand_joints(0), robot.hand_joints(1));
+    let (left, right) = (robot.hand_joints(Hand(0)), robot.hand_joints(Hand(1)));
     let (worlds, tasks) = handovers(8);
     for d in common::devices(&robot) {
         let demos = datagen::handover(&d, &worlds, &tasks, &PickPlaceOptions::default()).unwrap();
@@ -654,7 +658,7 @@ fn blocks_are_handed_from_one_hand_to_the_other() {
             tasks.len()
         );
         for demo in &demos {
-            let task = &tasks[demo.world as usize];
+            let task = &tasks[demo.world.0];
             let frames = demo.trajectory.len();
             let q = |f: usize| &demo.trajectory.positions[f * n..(f + 1) * n];
             let g = |f: usize, h: usize| demo.gripper[f * 2 + h];
@@ -682,7 +686,8 @@ fn blocks_are_handed_from_one_hand_to_the_other() {
             );
             // The block rides without slipping, in the giver's hand and then in the taker's.
             let carried = &demo.carried.as_ref().unwrap().poses;
-            let grip = |f: usize, h: usize| robot.ee_pose(q(f), h).inverse().mul_pose(carried[f]);
+            let grip =
+                |f: usize, h: usize| robot.ee_pose(q(f), Hand(h)).inverse().mul_pose(carried[f]);
             // (The block moves with a hand from the frame after the one its gripper closes on, or
             // after the other gripper opens.)
             for (h, frames) in [
@@ -724,14 +729,14 @@ fn blocks_are_handed_from_one_hand_to_the_other() {
                 d.name()
             );
             // Neither arm touches the scene (the block left out) or the other.
-            let mut scene = worlds[demo.world as usize].clone();
-            scene.obstacles.remove(task.object);
+            let mut scene = worlds[demo.world.0].clone();
+            scene.obstacles.remove(task.object.0);
             let cpu = Device::cpu(&robot).unwrap();
             let uploaded = cpu.upload(std::slice::from_ref(&scene)).unwrap();
             let clear = cpu
                 .evaluate(
                     &uploaded,
-                    &vec![0; frames],
+                    &vec![WorldId(0); frames],
                     &demo.trajectory.positions,
                     &CollisionWeights::NONE,
                 )
@@ -796,9 +801,9 @@ fn reset_states_carry_the_block_in_the_hand_holding_it() {
             let q = &s.trajectory.positions;
             let block = s.carried.as_ref().unwrap().poses[0];
             let poses = &demo.carried.as_ref().unwrap().poses;
-            let task = &tasks[demo.world as usize];
-            let mut scene = worlds[demo.world as usize].clone();
-            let object = scene.obstacles.remove(task.object).placed(block);
+            let task = &tasks[demo.world.0];
+            let mut scene = worlds[demo.world.0].clone();
+            let object = scene.obstacles.remove(task.object.0).placed(block);
             match (s.gripper[0] == 0.0, s.gripper[1] == 0.0) {
                 (true, true) => panic!("{}: both hands hold the block", d.name()),
                 (false, false) => {
@@ -820,10 +825,10 @@ fn reset_states_carry_the_block_in_the_hand_holding_it() {
                     };
                     let f = (0..t.len()).rev().find(|&f| alone(f)).unwrap();
                     let grip = robot
-                        .ee_pose(&t.positions[f * n..(f + 1) * n], h)
+                        .ee_pose(&t.positions[f * n..(f + 1) * n], Hand(h))
                         .inverse()
                         .mul_pose(poses[f]);
-                    let now = robot.ee_pose(q, h).inverse().mul_pose(block);
+                    let now = robot.ee_pose(q, Hand(h)).inverse().mul_pose(block);
                     assert!(
                         (now.position - grip.position).length() < 1e-4,
                         "{}: the block slips",
@@ -841,7 +846,7 @@ fn reset_states_carry_the_block_in_the_hand_holding_it() {
             }
             let uploaded = cpu.upload(std::slice::from_ref(&scene)).unwrap();
             let clear = cpu
-                .evaluate(&uploaded, &[0], q, &CollisionWeights::NONE)
+                .evaluate(&uploaded, &[WorldId(0)], q, &CollisionWeights::NONE)
                 .unwrap();
             assert!(
                 clear.collision_free(0),

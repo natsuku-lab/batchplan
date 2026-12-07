@@ -29,8 +29,9 @@ use std::time::Instant;
 use anyhow::Result;
 use batchplan::glam::{Quat, Vec3};
 use batchplan::{
-    CollisionWeights, Device, Goal, IgnoreReason, IkOptions, IkProblem, PairMeshes, Part,
+    CollisionWeights, Device, Goal, Hand, IgnoreReason, IkOptions, IkProblem, PairMeshes, Part,
     PlanOptions, PlanProblem, Pose, QualifyOptions, Robot, RobotOptions, SphereOptions, World,
+    WorldId,
 };
 
 const CONFIGURATIONS: usize = 100_000;
@@ -146,7 +147,7 @@ fn timings(
     free: &[usize],
 ) -> Result<String> {
     let worlds = device.upload(&[World::default()])?;
-    let items = vec![0u32; CONFIGURATIONS];
+    let items = vec![WorldId(0); CONFIGURATIONS];
     let evaluate = best(|| {
         device.evaluate(&worlds, &items, q, &CollisionWeights::NONE)?;
         Ok(())
@@ -155,9 +156,9 @@ fn timings(
     let at = |i: usize| q[i * n..(i + 1) * n].to_vec();
     let targets: Vec<IkProblem> = (free.iter().take(TARGETS))
         .map(|&i| IkProblem {
-            world: 0,
+            world: WorldId(0),
             targets: (0..robot.hands())
-                .map(|h| Some(robot.ee_pose(&at(i), h)))
+                .map(|h| Some(robot.ee_pose(&at(i), Hand(h))))
                 .collect(),
             seed: None,
             hold: vec![],
@@ -174,7 +175,7 @@ fn timings(
     })?;
     let (pairs, _) = free[TARGETS..].as_chunks::<2>();
     let plans: Vec<PlanProblem> = (pairs.iter().take(PLANS))
-        .map(|&[start, goal]| PlanProblem::new(0, at(start), Goal::Joints(at(goal))))
+        .map(|&[start, goal]| PlanProblem::new(at(start), Goal::Joints(at(goal))))
         .collect();
     let mut planned = 0;
     let plan = best(|| {
@@ -261,7 +262,7 @@ fn main() -> Result<()> {
         let free_of = |robot: &Robot| -> Result<Vec<bool>> {
             let cpu = Device::cpu(robot)?;
             let worlds = cpu.upload(&[World::default()])?;
-            let items = vec![0u32; CONFIGURATIONS];
+            let items = vec![WorldId(0); CONFIGURATIONS];
             let e = cpu.evaluate(&worlds, &items, &configurations, &CollisionWeights::NONE)?;
             Ok((0..CONFIGURATIONS).map(|i| e.collision_free(i)).collect())
         };

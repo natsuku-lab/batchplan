@@ -13,7 +13,7 @@ use std::f32::consts::TAU;
 use batchplan::glam::{Mat3, Quat, Vec2, Vec3};
 use batchplan::rng::Rng;
 use batchplan::{
-    DepthImage, Device, Error, Grasp, Gripper, GripperCalibration, HandSphere, Intrinsics,
+    DepthImage, Device, Error, Grasp, Gripper, GripperCalibration, Hand, HandSphere, Intrinsics,
     Obstacle, Pose, RestOptions, RestProblem, Robot, Screw, SdfGrid, SdfOptions, Surface,
     SurfaceGraspOptions, falls_into, grasps_on,
 };
@@ -111,7 +111,7 @@ fn pressing(friction: f32) -> GripperCalibration {
 
 /// Hand 0 of `device`'s robot, a Panda, as [`calibration`] has it.
 fn gripper(device: &Device) -> Gripper {
-    device.robot().gripper(0, &calibration()).unwrap()
+    device.robot().gripper(Hand(0), &calibration()).unwrap()
 }
 
 fn grasps(surface: &Surface, o: &SurfaceGraspOptions) -> Vec<Grasp> {
@@ -125,7 +125,7 @@ fn grasps_by(
     o: &SurfaceGraspOptions,
 ) -> Vec<Grasp> {
     let device = device();
-    let gripper = device.robot().gripper(0, calibration).unwrap();
+    let gripper = device.robot().gripper(Hand(0), calibration).unwrap();
     grasps_on(&device, &gripper, std::slice::from_ref(surface), o)
         .unwrap()
         .remove(0)
@@ -173,7 +173,7 @@ fn the_closing_region_requires_two_pads_and_a_clear_gap_for_the_whole_ball() {
                 .expect("the Panda's spheres"),
         );
         let robot = Robot::load(common::asset("franka/franka_panda.urdf"), &options).unwrap();
-        robot.gripper(0, &calibration()).unwrap()
+        robot.gripper(Hand(0), &calibration()).unwrap()
     };
     for finger in ["panda_leftfinger", "panda_rightfinger"] {
         let one = panda_with(&|model| {
@@ -198,7 +198,7 @@ fn the_closing_region_requires_two_pads_and_a_clear_gap_for_the_whole_ball() {
     let robot = device.robot();
     let q = robot.default_q();
     let palm = robot.link_pose(q, "panda_hand").expect("the Panda's palm");
-    let in_palm = palm.inverse().mul_pose(robot.ee_pose(q, 0));
+    let in_palm = palm.inverse().mul_pose(robot.ee_pose(q, Hand(0)));
     let center = in_palm.position + in_palm.rotation * at;
     let palm_radius = hand
         .iter()
@@ -357,7 +357,7 @@ fn a_cup_is_grasped_around_it_and_across_its_wall_by_a_hand_that_fits_inside() {
     let narrow = robot.relock(&HashMap::from(fingers)).unwrap();
     let device = Device::cpu(&narrow).unwrap();
     let three = GripperCalibration::new(0.03, 0.0, common::panda_closed());
-    let hand = device.robot().gripper(0, &three).unwrap();
+    let hand = device.robot().gripper(Hand(0), &three).unwrap();
     let found = grasps_on(&device, &hand, &[cup], &o).unwrap().remove(0);
     assert!(width(&found, outer - inner), "across its wall, open 3 cm");
     assert!(!width(&found, 2.0 * outer));
@@ -643,7 +643,7 @@ fn hand_open(opening: f32) -> Vec<(Vec3, f32)> {
         .collect();
     let robot = common::panda().unwrap().relock(&locked).unwrap();
     let q = robot.default_q().to_vec();
-    let frame = robot.ee_pose(&q, 0).inverse();
+    let frame = robot.ee_pose(&q, Hand(0)).inverse();
     let near = robot.spheres(&q).into_iter().filter_map(|s| {
         let at = frame.rotation * Vec3::new(s[0], s[1], s[2]) + frame.position;
         (at.length() < 0.12).then_some((at, s[3]))
@@ -687,7 +687,7 @@ fn measured_grasps_use_the_loaded_gap_and_only_commandable_openings() {
             capacity: Some(capacity),
             ..loaded_hand.clone()
         };
-        device.robot().gripper(0, &calibration)
+        device.robot().gripper(Hand(0), &calibration)
     };
     let search = |s: &Surface, capacity| {
         let gripper = at_capacity(capacity)?;
@@ -771,7 +771,7 @@ fn measured_grasps_use_the_loaded_gap_and_only_commandable_openings() {
         search(&s, loaded).unwrap(),
         grasps_on(
             &device,
-            &device.robot().gripper(0, &loaded_hand).unwrap(),
+            &device.robot().gripper(Hand(0), &loaded_hand).unwrap(),
             &[s],
             &options
         )
@@ -960,7 +960,7 @@ fn fingers_that_may_come_in_narrower_leave_the_open_hands_grasps_where_they_are(
 /// grasp comes nearer on its way in, with the fingers open or come in narrower.
 #[test]
 fn a_hand_keeps_its_clearance_from_what_it_does_not_close_on() {
-    let tip = common::panda().unwrap().tip(0);
+    let tip = common::panda().unwrap().tip(Hand(0));
     let mut s = plates_of(0.02, 0.005);
     the_object(&mut s);
     face(
@@ -1020,7 +1020,7 @@ fn a_hand_keeps_its_clearance_from_what_it_does_not_close_on() {
 /// would be under, a grasp comes in with its fingers as far over it as they can be, on the plates.
 #[test]
 fn fingers_that_come_in_narrower_stay_over_the_floor() {
-    let tip = common::panda().unwrap().tip(0);
+    let tip = common::panda().unwrap().tip(Hand(0));
     let mut upright = Surface::default();
     for side in [1.0, -1.0] {
         face(
@@ -1061,7 +1061,7 @@ fn fingers_that_come_in_narrower_stay_over_the_floor() {
 #[test]
 fn the_hand_stays_over_the_floor() {
     let robot = common::panda().unwrap();
-    let tip = robot.tip(0);
+    let tip = robot.tip(Hand(0));
     let surface = plates_of(0.04, 0.005);
     let anywhere = grasps(&surface, &SurfaceGraspOptions::default());
     let floor = -0.01;
@@ -1127,7 +1127,7 @@ fn fingertips_stay_off_the_bottom_of_a_bowl() {
             bowl.normals.push(Vec3::Z);
         }
     }
-    let tip = common::panda().unwrap().tip(0);
+    let tip = common::panda().unwrap().tip(Hand(0));
     let found = grasps(&bowl, &SurfaceGraspOptions::default());
     let across = |g: &&Grasp| (g.width() - (outer - inner)).abs() < 1e-3;
     let from_above = |g: &&Grasp| (g.pose.rotation * Vec3::Z).dot(Vec3::NEG_Z) > 0.9999;
@@ -1320,7 +1320,7 @@ fn without_a_shell_what_two_cameras_see_between_them_is_grasped_and_what_one_see
     assert!(!found.is_empty());
     // Every side the box is grasped across seen, a shell adds nothing.
     assert_eq!(grasps(&both, &with_shell(0.015)), found);
-    let tip = common::panda().unwrap().tip(0);
+    let tip = common::panda().unwrap().tip(Hand(0));
     // Within the friction cone of the faces' own normals, and a little for the normals found
     // near the box's edges, which lean toward the next face.
     let cone = (calibration().friction.atan() + 0.05).cos();
@@ -1553,7 +1553,7 @@ const THIN: f32 = 0.003;
 fn hand() -> Vec<(Vec3, f32)> {
     let robot = common::panda().unwrap();
     let q = robot.default_q().to_vec();
-    let frame = robot.ee_pose(&q, 0).inverse();
+    let frame = robot.ee_pose(&q, Hand(0)).inverse();
     let near = robot.spheres(&q).into_iter().filter_map(|s| {
         let at = frame.rotation * Vec3::new(s[0], s[1], s[2]) + frame.position;
         (at.length() < 0.12).then_some((at, s[3]))
@@ -1827,7 +1827,7 @@ fn grasps_whose_fingers_meet_the_object_before_their_patches_come_after_the_rest
     };
     assert_eq!(sorted(&found), sorted(&plain));
     let robot = common::panda().unwrap();
-    let hand = robot.hand_spheres(0);
+    let hand = robot.hand_spheres(Hand(0));
     let bowl = bowl_points(THIN);
     let lots = first_touch_order(&plain, &hand, OPEN, &bowl, 0.0);
     assert!(
@@ -2230,7 +2230,7 @@ fn readings_of_the_robot_are_not_surfaces() {
     // shows nothing of them, and the table behind is still seen.
     let robot = common::panda().unwrap();
     let q = robot.default_q().to_vec();
-    let hand = robot.ee_pose(&q, 0).position;
+    let hand = robot.ee_pose(&q, Hand(0)).position;
     let spheres: Vec<[f32; 4]> = robot
         .spheres(&q)
         .into_iter()
@@ -2675,7 +2675,7 @@ fn a_grasps_moment_about_a_line_is_what_friction_its_patches_and_a_push_give() {
     // fingertip's slide across the line at its distance from it and its twist about the line, a
     // patch pressed evenly twisting by 2/3 of friction times its radius.
     let plates = plates_of(0.03, 0.02);
-    let rubber = device().robot().gripper(0, &pressing(2.0)).unwrap();
+    let rubber = device().robot().gripper(Hand(0), &pressing(2.0)).unwrap();
     for g in grasps(&plates, &o) {
         let line = g.pose.rotation * Vec3::Y;
         let along = Screw::about(Vec3::new(0.0, 0.01, -0.02), line);
@@ -2716,7 +2716,7 @@ fn a_grasps_moment_about_a_line_is_what_friction_its_patches_and_a_push_give() {
 #[test]
 fn the_grasp_closing_region_uses_a_rigid_frame() {
     let robot = common::panda().unwrap();
-    let hand = robot.gripper(0, &calibration()).unwrap();
+    let hand = robot.gripper(Hand(0), &calibration()).unwrap();
     let mut surface = Surface::default();
     for side in [-1.0, 1.0] {
         face(
@@ -2821,7 +2821,7 @@ fn insertion_overlap_comes_from_both_fingers() {
         close_on: Some(Vec3::new(0.0, -0.00525, -0.01025)),
         ..Default::default()
     };
-    let short = common::panda().unwrap().tip(0);
+    let short = common::panda().unwrap().tip(Hand(0));
     for extended in ["panda_hand", "panda_leftfinger"] {
         let mut model = common::panda_options();
         let spheres = &mut model.collision_model.as_mut().unwrap().spheres;
@@ -2833,7 +2833,7 @@ fn insertion_overlap_comes_from_both_fingers() {
             batchplan::Robot::load(common::asset("franka/franka_panda.urdf"), &model).unwrap();
         let device = Device::cpu_threads(&robot, 4).unwrap();
         assert!(
-            robot.tip(0) > short + 0.04,
+            robot.tip(Hand(0)) > short + 0.04,
             "the extension reaches past the ordinary fingertips"
         );
         let grasps = grasps_on(

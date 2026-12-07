@@ -1,0 +1,41 @@
+# A hand, an uploaded world or an obstacle in the public surface is a `Hand`, a `WorldId` or an
+# `ObstacleId`, never a bare integer, as an ast-grep rule over the fields and parameters it can
+# name. scripts/check.sh and CI run it from the repository's root with the ast-grep python/'s dev
+# group pins:
+#
+#   uv run --project python --only-group dev ast-grep scan --rule scripts/index_fields.yml
+id: index-field
+language: rust
+severity: error
+message: >-
+  A hand, a world or an obstacle is a `Hand`, a `WorldId` or an `ObstacleId`, not a bare integer.
+note: >-
+  Checked, in the library and the training-data crate: a `pub` field, a field of a `pub` enum's
+  variant and a `pub fn`'s parameter of one of the names below, typed `usize` or `u32`, or a
+  `Vec`, an `Option` or a slice of one. An index of something else keeps its own name
+  (`candidate`, `opening`, `surface`). The Python bindings take plain `int`s.
+files:
+  - src/**
+  - datagen/src/**
+utils:
+  index-name:
+    regex: '^(hand|hands|to|from|relative_to|world|transit_world|depart_world|item_world|obstacle|object|support|parts|other_parts)$'
+  bare-index:
+    regex: '^(usize|u32|(Vec|Option)<(usize|u32)>|&(mut )?\[(usize|u32)\])$'
+rule:
+  any:
+    - kind: field_declaration
+      regex: '^pub '
+      all:
+        - has: { field: name, matches: index-name }
+        - has: { field: type, matches: bare-index }
+    - kind: field_declaration
+      all:
+        - has: { field: name, matches: index-name }
+        - has: { field: type, matches: bare-index }
+      inside: { kind: enum_item, regex: '^pub enum', stopBy: end }
+    - kind: parameter
+      all:
+        - has: { field: pattern, matches: index-name }
+        - has: { field: type, matches: bare-index }
+      inside: { kind: parameters, inside: { kind: function_item, regex: '^pub fn' } }

@@ -38,11 +38,11 @@ fn planner(
         let ik = batchplan::solve_ik(
             &device,
             &worlds,
-            &[IkProblem::new(0, target)],
+            &[IkProblem::new(target)],
             &IkOptions::default(),
         )?;
         let Some(goal) = ik.best(0) else { continue };
-        let problem = PlanProblem::new(0, start, goal);
+        let problem = PlanProblem::new(start, goal);
         let options = PlanOptions {
             time_budget: Some(Duration::from_millis(500)),
             ..Default::default()

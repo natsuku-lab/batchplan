@@ -20,6 +20,7 @@ use crate::description::{Geometry, TriMesh};
 use crate::error::{Error, Result, ensure_input, input};
 use crate::robot::Robot;
 use crate::sdf::{self, SdfGrid};
+use crate::types::WorldId;
 use crate::world::{self, FAR, LinkSets, Obstacle, World};
 
 /// Points cover each link's surface for checks against distance grids: every surface point lies
@@ -150,7 +151,7 @@ impl MeshModel {
     pub fn clearance(
         &self,
         worlds: &[World],
-        item_world: &[u32],
+        item_world: &[WorldId],
         q: &[f32],
     ) -> Result<Vec<Clearance>> {
         let n = self.robot.dof();
@@ -160,8 +161,8 @@ impl MeshModel {
             q.len(),
             item_world.len()
         );
-        if let Some(w) = item_world.iter().find(|&&w| w as usize >= worlds.len()) {
-            return Err(input!("world {w} of {}", worlds.len()));
+        if let Some(w) = item_world.iter().find(|w| w.0 >= worlds.len()) {
+            return Err(input!("world {} of {}", w.0, worlds.len()));
         }
         for (i, w) in worlds.iter().enumerate() {
             w.check().map_err(|e| input!("world {i}: {e}"))?;
@@ -180,8 +181,7 @@ impl MeshModel {
             .collect();
         Ok(q.par_chunks(n)
             .zip(item_world)
-            .map(|(q, &w)| {
-                let w = w as usize;
+            .map(|(q, &WorldId(w))| {
                 let [world, self_collision] =
                     self.clearances(&placed[w], &worlds[w].obstacles, &touch[w], q);
                 Clearance {

@@ -36,7 +36,8 @@ use crate::sdf::{DepthImage, Layout, Occupancy, RobotMask, Weighing};
 #[cfg(feature = "plan")]
 use crate::trajopt::{self, PlanOptions};
 #[cfg(feature = "plan")]
-use crate::types::{JointPaths, Pose};
+use crate::types::{Hand, JointPaths, Pose};
+use crate::types::{ObstacleId, WorldId};
 use crate::world::World;
 
 /// The collision cost IK and trajectory optimization lower: each clearance's shortfall below its
@@ -126,8 +127,11 @@ pub enum Contact {
     World {
         /// The link's name.
         link: String,
-        /// The obstacle's index in [`World::obstacles`].
-        obstacle: usize,
+        /// The obstacle. In a task's [`CandidateStop::contacts`](crate::CandidateStop::contacts),
+        /// one at or past the end of the task's world's obstacles is no obstacle of it: the object
+        /// the task sets down or hands over, one of its parts or what rides on it, as that field
+        /// numbers them.
+        obstacle: ObstacleId,
         /// Signed distance from the link's spheres to the obstacle (meters): negative where they
         /// overlap.
         distance: f32,
@@ -335,9 +339,10 @@ impl Device {
             };
             ensure_input!(
                 held.is_none_or(|other| other == hand),
-                "world {i} lets what hand {hand} holds touch obstacles and an earlier world what \
+                "world {i} lets what hand {} holds touch obstacles and an earlier world what \
                  hand {} holds: one hand's per upload",
-                held.unwrap_or(hand)
+                hand.0,
+                held.unwrap_or(hand).0
             );
             held = Some(hand);
         }
@@ -367,16 +372,16 @@ impl Device {
         let robot = self.robot();
         let worlds = self.upload(&[World::default()])?;
         let q = robot.default_q();
-        self.evaluate(&worlds, &[0], q, &CollisionWeights::NONE)?;
+        self.evaluate(&worlds, &[WorldId(0)], q, &CollisionWeights::NONE)?;
         #[cfg(feature = "plan")]
         {
             let n = robot.dof();
             let target = (0..robot.hands())
-                .map(|h| Some(robot.ee_pose(q, h)))
+                .map(|h| Some(robot.ee_pose(q, Hand(h))))
                 .collect();
             let problem = IkProblem {
                 targets: target,
-                ..IkProblem::new(0, Pose::IDENTITY)
+                ..IkProblem::new(Pose::IDENTITY)
             };
             let ik = IkOptions {
                 seeds: 1,
@@ -419,6 +424,18 @@ impl Device {
     pub fn evaluate(
         &self,
         worlds: &Worlds,
+        item_world: &[WorldId],
+        q: &[f32],
+        w: &CollisionWeights,
+    ) -> Result<Evaluation> {
+        let item_world: Vec<u32> = item_world.iter().map(|w| w.stored()).collect();
+        self.evaluate_stored(worlds, &item_world, q, w)
+    }
+
+    /// [`Device::evaluate`] with each item's world as the backends store it.
+    pub(crate) fn evaluate_stored(
+        &self,
+        worlds: &Worlds,
         item_world: &[u32],
         q: &[f32],
         w: &CollisionWeights,
@@ -439,6 +456,18 @@ impl Device {
     /// of the worlds searches check, so both devices list the same. Errors as [`Device::evaluate`]
     /// does, or for a `within` or a configuration value that is not finite.
     pub fn contacts(
+        &self,
+        worlds: &Worlds,
+        item_world: &[WorldId],
+        q: &[f32],
+        within: f32,
+    ) -> Result<Vec<Vec<Contact>>> {
+        let item_world: Vec<u32> = item_world.iter().map(|w| w.stored()).collect();
+        self.contacts_stored(worlds, &item_world, q, within)
+    }
+
+    /// [`Device::contacts`] with each item's world as the backends store it.
+    pub(crate) fn contacts_stored(
         &self,
         worlds: &Worlds,
         item_world: &[u32],
@@ -485,13 +514,14 @@ impl Device {
     pub fn contacts_holding(
         &self,
         worlds: &Worlds,
-        item_world: &[u32],
+        item_world: &[WorldId],
         q: &[f32],
         within: f32,
         holding: &[Option<&Held>],
     ) -> Result<Vec<Vec<Contact>>> {
+        let item_world: Vec<u32> = item_world.iter().map(|w| w.stored()).collect();
         let dof = self.robot().dof();
-        self.check_batch(worlds, item_world, q.len(), dof)?;
+        self.check_batch(worlds, &item_world, q.len(), dof)?;
         ensure_input!(
             holding.len() == item_world.len(),
             "{} holds for {} items",
@@ -510,12 +540,12 @@ impl Device {
         }
         let parts = held::by_hold(self, holding, |on, items| {
             if items.len() == item_world.len() {
-                return on.contacts(worlds, item_world, q, within);
+                return on.contacts_stored(worlds, &item_world, q, within);
             }
             let item_world: Vec<u32> = items.iter().map(|&i| item_world[i]).collect();
             let rows = items.iter().flat_map(|&i| &q[i * dof..(i + 1) * dof]);
             let q: Vec<f32> = rows.copied().collect();
-            on.contacts(worlds, &item_world, &q, within)
+            on.contacts_stored(worlds, &item_world, &q, within)
         })?;
         let mut contacts = vec![vec![]; item_world.len()];
         for (items, part) in parts {
@@ -591,12 +621,13 @@ impl Device {
     pub fn clearance(
         &self,
         worlds: &Worlds,
-        item_world: &[u32],
+        item_world: &[WorldId],
         q: &[f32],
     ) -> Result<Vec<Clearance>> {
-        self.check_batch(worlds, item_world, q.len(), self.robot().dof())?;
+        let item_world: Vec<u32> = item_world.iter().map(|w| w.stored()).collect();
+        self.check_batch(worlds, &item_world, q.len(), self.robot().dof())?;
         finite(q, self.robot().dof())?;
-        let clearances = self.backend.clearance(worlds, item_world, q)?;
+        let clearances = self.backend.clearance(worlds, &item_world, q)?;
         Ok(clearances
             .into_iter()
             .map(|[world, self_collision]| Clearance {

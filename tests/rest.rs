@@ -12,8 +12,9 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 use batchplan::glam::{Mat3, Quat, Vec2, Vec3};
 use batchplan::rng::Rng;
 use batchplan::{
-    DepthImage, Device, Error, Fall, Held, Intrinsics, Obstacle, Place, Pose, Rest, RestFailure,
-    RestOptions, RestProblem, Surface, TaskOptions, World, falls_into, rest_failures, rests_on,
+    DepthImage, Device, Error, Fall, Hand, Held, Intrinsics, Obstacle, ObstacleId, Place, Pose,
+    Rest, RestFailure, RestOptions, RestProblem, Surface, TaskOptions, World, falls_into,
+    rest_failures, rests_on,
 };
 
 /// Points 2 mm apart, as a depth camera reads a surface under a meter.
@@ -1616,7 +1617,7 @@ fn rests_found_on_what_a_camera_sees_are_set_down_by_place() {
         also: vec![],
         locked: Default::default(),
         spheres: Default::default(),
-        hand: 0,
+        hand: Hand(0),
         object: a_box(),
         // From above, closing along its x axis, 2 cm in from its top.
         grasp: Pose::new(
@@ -1629,8 +1630,8 @@ fn rests_found_on_what_a_camera_sees_are_set_down_by_place() {
     let worlds = device.upload(&[world]).unwrap();
     let poses: Vec<Pose> = found.iter().take(16).map(|r| r.pose).collect();
     let place = Place {
-        support: vec![0],
-        ..Place::new(0, robot.default_q(), held, poses)
+        support: vec![ObstacleId(0)],
+        ..Place::new(robot.default_q(), held, poses)
     };
     let placed = batchplan::place(&device, &worlds, &[place], &TaskOptions::default()).unwrap();
     let plans = placed.outcomes[0].as_ref().expect("a rest is set down");

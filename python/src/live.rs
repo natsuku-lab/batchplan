@@ -245,13 +245,14 @@ impl Follower {
     fn new(
         py: Python<'_>,
         robot: &Robot,
-        world: u32,
+        world: usize,
         trajectory: &Trajectory,
         now: f32,
         options: Option<&FollowerOptions>,
     ) -> PyResult<Self> {
         let trajectory = trajectory.0.clone();
         let options = options.map(|o| o.0.clone()).unwrap_or_default();
+        let world = batchplan::WorldId(world);
         py.detach(|| batchplan::Follower::try_new(&robot.0, world, trajectory, now, options))
             .or_raise()
             .map(|follower| Self(Mutex::new(follower)))
@@ -318,7 +319,7 @@ value_class! {
     /// How `servo` moves the hand.
     ServoOptions(batchplan::ServoOptions) {
         /// The hand that moves.
-        hand: usize,
+        hand: batchplan::Hand,
         /// The control period (seconds): 10 ms.
         dt: f32,
         /// Gain from the pose's error to the hand's velocity (1/s): 4.
@@ -455,7 +456,7 @@ pub(crate) fn servo(
     py: Python<'_>,
     device: &Device,
     worlds: &Worlds,
-    world: u32,
+    world: usize,
     state: &JointState,
     target: &Pose,
     options: Option<&ServoOptions>,
@@ -466,7 +467,7 @@ pub(crate) fn servo(
             batchplan::servo(
                 &device.device,
                 &worlds.0,
-                world,
+                batchplan::WorldId(world),
                 &state.0,
                 target.0,
                 &options,

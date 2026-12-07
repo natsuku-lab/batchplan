@@ -15,8 +15,8 @@ use anyhow::Result;
 use batchplan::glam::{Quat, Vec3};
 use batchplan::rng::Rng;
 use batchplan::{
-    Device, GripperCalibration, Obstacle, Pick, Place, Pose, ShapeGraspOptions, TaskFailure,
-    TaskOptions, TaskPlan, TaskResult, TaskStep, World,
+    Device, GripperCalibration, Hand, Obstacle, ObstacleId, Pick, Place, Pose, ShapeGraspOptions,
+    TaskFailure, TaskOptions, TaskPlan, TaskResult, TaskStep, World, WorldId,
 };
 
 /// Calls of each size timed, and the best of so many runs kept.
@@ -104,7 +104,7 @@ fn main() -> Result<()> {
         .max(BATCHES[BATCHES.len() - 1]);
     let robot = common::panda()?;
     // The Panda's pads 8 cm apart as its fingers are held open; closed, they touch.
-    let hand = robot.gripper(0, &GripperCalibration::new(0.08, 0.0, HashMap::new()))?;
+    let hand = robot.gripper(Hand(0), &GripperCalibration::new(0.08, 0.0, HashMap::new()))?;
     let mut rng = Rng::new(7);
     let (worlds, spots): (Vec<World>, Vec<Pose>) = (0..count).map(|_| scene(&mut rng)).unzip();
     let o = TaskOptions::default();
@@ -126,8 +126,9 @@ fn main() -> Result<()> {
                     &ShapeGraspOptions::default(),
                 )?;
                 Ok(Pick {
-                    support: vec![0],
-                    ..Pick::new(w as u32, robot.default_q(), 1, grasps)
+                    support: vec![ObstacleId(0)],
+                    world: WorldId(w),
+                    ..Pick::new(robot.default_q(), ObstacleId(1), grasps)
                 })
             })
             .collect::<Result<_>>()?;
@@ -152,16 +153,16 @@ fn main() -> Result<()> {
         for (w, (outcome, spot)) in picked.outcomes.iter().zip(&spots).enumerate() {
             let Ok(plans) = outcome else { continue };
             let mut world = worlds[w].clone();
-            let object = world.remove(1)?;
+            let object = world.remove(ObstacleId(1))?;
             after.push(world);
             let held = plans[0]
                 .held
                 .clone()
                 .expect("a pick leaves its object held");
             places.push(Place {
-                support: vec![0],
+                support: vec![ObstacleId(0)],
+                world: WorldId(places.len()),
                 ..Place::new(
-                    places.len() as u32,
                     plans[0].end(),
                     held,
                     batchplan::place_poses(&object, *spot, 8),

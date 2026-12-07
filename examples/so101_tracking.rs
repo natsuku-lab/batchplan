@@ -20,8 +20,8 @@ use anyhow::{Context, Result, ensure};
 use batchplan::glam::Vec3;
 use batchplan::rng::Rng;
 use batchplan::{
-    Device, JoinOptions, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, Sequence, ToolPath,
-    ToolPathOptions, Trajectory, World,
+    Device, Hand, JoinOptions, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, Sequence,
+    ToolPath, ToolPathOptions, Trajectory, World, WorldId,
 };
 use serde_json::json;
 
@@ -121,7 +121,7 @@ fn main() -> Result<()> {
     let mut variants = vec![];
     if !sequences {
         let problems: Vec<PlanProblem> = (0..count)
-            .map(|_| PlanProblem::new(0, random(), random()))
+            .map(|_| PlanProblem::new(random(), random()))
             .collect();
         let plans = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default())?;
         let paths: Vec<&[f32]> = plans.solved().map(|s| s.solution).collect();
@@ -150,15 +150,15 @@ fn main() -> Result<()> {
         let transits: Vec<PlanProblem> = std::iter::once(robot.default_q().to_vec())
             .chain(targets.iter().cloned())
             .zip(&targets)
-            .map(|(a, b)| PlanProblem::new(0, a, b.clone()))
+            .map(|(a, b)| PlanProblem::new(a, b.clone()))
             .collect();
         let plans = batchplan::plan(&device, &worlds, &transits, &PlanOptions::default())?;
         let o = ToolPathOptions::default();
         let straight = |start: &[f32], to: Pose| -> Result<Option<Vec<f32>>> {
             let path = ToolPath {
-                world: 0,
+                world: WorldId(0),
                 start: start.to_vec(),
-                hand: 0,
+                hand: Hand(0),
                 waypoints: vec![to],
                 hold: vec![],
                 holding: None,
@@ -174,7 +174,7 @@ fn main() -> Result<()> {
             let (Some(transit), Some(_)) = (plans.best(k), plans.best(k + 1)) else {
                 continue;
             };
-            let pose = robot.ee_pose(&targets[k], 0);
+            let pose = robot.ee_pose(&targets[k], Hand(0));
             let inside = Pose::new(
                 pose.position + pose.rotation * Vec3::Z * REACH,
                 pose.rotation,
@@ -186,7 +186,7 @@ fn main() -> Result<()> {
                 continue;
             };
             let end = outward[outward.len() - n..].to_vec();
-            let onward = PlanProblem::new(0, end, targets[k + 1].clone());
+            let onward = PlanProblem::new(end, targets[k + 1].clone());
             let onward = batchplan::plan(&device, &worlds, &[onward], &PlanOptions::default())?;
             let Some(onward) = onward.best(0) else {
                 continue;
@@ -213,7 +213,7 @@ fn main() -> Result<()> {
             let joining: Vec<Sequence> = found
                 .iter()
                 .map(|paths| Sequence {
-                    world: 0,
+                    world: WorldId(0),
                     paths: paths.clone(),
                     blends: vec![blend],
                     constraints: vec![],

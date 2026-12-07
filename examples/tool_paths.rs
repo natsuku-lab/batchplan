@@ -12,7 +12,7 @@ use std::time::Instant;
 use anyhow::Result;
 use batchplan::glam::{Quat, Vec3};
 use batchplan::rng::Rng;
-use batchplan::{Device, Pose, ToolPath, ToolPathOptions, World};
+use batchplan::{Device, Hand, Pose, ToolPath, ToolPathOptions, World, WorldId};
 
 /// The median of `runs` timings of `f`, in milliseconds, after `warm` more.
 fn median(warm: usize, runs: usize, mut f: impl FnMut() -> Result<()>) -> Result<f64> {
@@ -33,12 +33,12 @@ fn main() -> Result<()> {
     let robot = common::panda()?;
     let mut rng = Rng::new(5);
     let start = robot.default_q().to_vec();
-    let hand = robot.ee_pose(&start, 0);
+    let hand = robot.ee_pose(&start, Hand(0));
     let mut direction = || Vec3::new(rng.normal(), rng.normal(), rng.normal()).normalize();
     let path = |to: Pose| ToolPath {
-        world: 0,
+        world: WorldId(0),
         start: start.clone(),
-        hand: 0,
+        hand: Hand(0),
         waypoints: vec![to],
         hold: vec![],
         holding: None,

@@ -7,8 +7,9 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use batchplan::{
-    CollisionModel, DepthImage, Device, Gripper, GripperCalibration, Held, IkOptions, IkProblem,
-    Intrinsics, Obstacle, Part, Pose, Robot, RobotOptions, SdfGrid, SphereOptions, World,
+    CollisionModel, DepthImage, Device, Gripper, GripperCalibration, Hand, Held, IkOptions,
+    IkProblem, Intrinsics, Obstacle, Part, Pose, Robot, RobotOptions, SdfGrid, SphereOptions,
+    World,
 };
 use glam::{Mat3, Quat, Vec2, Vec3};
 use miru::{Noise, Shape, View};
@@ -146,7 +147,7 @@ pub fn holding_at(device: &Device, ready: &[f32], targets: [Pose; 2]) -> Vec<f32
     let problem = IkProblem {
         seed: Some(ready.to_vec()),
         targets: targets.map(Some).to_vec(),
-        ..IkProblem::new(0, Pose::IDENTITY)
+        ..IkProblem::new(Pose::IDENTITY)
     };
     let solved = batchplan::solve_ik(device, &table_only, &[problem], &IkOptions::default());
     let solved = solved.expect("a sound problem");
@@ -171,7 +172,7 @@ pub fn held_from_above(shape: &Shape, hand: usize, off: f32) -> Held {
         carries: vec![],
         touch_links: vec![],
         also: vec![],
-        hand,
+        hand: Hand(hand),
         object: Obstacle::cuboid(Vec3::ZERO, half_extents),
         grasp: Pose::new(
             along * off,
@@ -193,7 +194,9 @@ pub fn panda_closed() -> HashMap<String, f32> {
 /// The hand of [`panda`] as a gripper: its pads 8 cm apart as loaded, closing to nothing.
 pub fn panda_gripper(robot: &Robot) -> Gripper {
     let calibration = GripperCalibration::new(0.08, 0.0, panda_closed());
-    robot.gripper(0, &calibration).expect("the Panda's hand")
+    robot
+        .gripper(Hand(0), &calibration)
+        .expect("the Panda's hand")
 }
 
 /// The devices a look runs on here: the CPU's of one thread and of all of them, and the GPU's

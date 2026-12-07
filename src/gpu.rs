@@ -4937,6 +4937,7 @@ fn scoped_module(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{Hand, WorldId};
 
     #[test]
     fn building_everything_builds_the_kernels_first_use_would() {
@@ -5588,7 +5589,7 @@ fn f() {
         // Few enough configurations that each takes eight lanes (`lanes_for`).
         let q: Vec<f32> = (0..64).flat_map(|_| random()).collect();
         let problems: Vec<crate::IkProblem> = (0..8)
-            .map(|_| crate::IkProblem::new(0, robot.ee_pose(&random(), 0)))
+            .map(|_| crate::IkProblem::new(robot.ee_pose(&random(), Hand(0))))
             .collect();
         let run = |device: &crate::Device| {
             let worlds = device
@@ -5601,7 +5602,7 @@ fn f() {
                 self_margin: 0.02,
             };
             let gradient = device
-                .evaluate(&worlds, &[0; 64], &q, &weights)
+                .evaluate(&worlds, &[WorldId(0); 64], &q, &weights)
                 .expect("it evaluates")
                 .gradient;
             let ik = crate::solve_ik(device, &worlds, &problems, &crate::IkOptions::default())
@@ -5713,8 +5714,8 @@ fn f() {
         q1[1] = -0.6;
         q1[2] = 0.5;
         let problems = [
-            crate::IkProblem::new(0, robot.ee_pose(&q0, 0)),
-            crate::IkProblem::new(0, robot.ee_pose(&q1, 0)),
+            crate::IkProblem::new(robot.ee_pose(&q0, Hand(0))),
+            crate::IkProblem::new(robot.ee_pose(&q1, Hand(0))),
         ];
         let o = IkOptions {
             seeds,
@@ -5769,7 +5770,7 @@ fn f() {
             ea.total_cmp(&eb)
         });
         let k = k.expect("the problems have seeds");
-        let hand = robot.ee_pose(&got.q[k * n..(k + 1) * n], 0);
+        let hand = robot.ee_pose(&got.q[k * n..(k + 1) * n], Hand(0));
         let target = tooled[k / seeds].targets[0].expect("hand 0 has a target");
         let at_tool = hand.mul_pose(tip).position.distance(target.position);
         let at_frame = hand

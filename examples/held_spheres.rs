@@ -11,13 +11,13 @@ mod common;
 use std::time::Instant;
 
 use anyhow::Result;
-use batchplan::{Held, Obstacle, Pose, SphereOptions};
+use batchplan::{Hand, Held, Obstacle, Pose, SphereOptions};
 use glam::{Quat, Vec3};
 
 fn main() -> Result<()> {
     let robot = common::panda()?;
     let q = robot.default_q().to_vec();
-    let hand = robot.ee_pose(&q, 0);
+    let hand = robot.ee_pose(&q, Hand(0));
     let own = robot.spheres(&q).len();
     let round = |radius: f32, half: f32, capsule: bool| match capsule {
         true => Obstacle::Capsule {
@@ -52,7 +52,7 @@ fn main() -> Result<()> {
                 carries: vec![],
                 touch_links: vec![],
                 also: vec![],
-                hand: 0,
+                hand: Hand(0),
                 object: round(radius, half, capsule),
                 grasp: Pose::IDENTITY,
                 locked: Default::default(),

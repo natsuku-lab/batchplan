@@ -16,7 +16,7 @@ use crate::held::{self, Held};
 use crate::rng::Rng;
 use crate::robot::Robot;
 use crate::task::{self, Candidate, Giver, Leg, Steps, TaskOptions, TaskResult, TaskStep};
-use crate::types::Pose;
+use crate::types::{Hand, ObstacleId, Pose, WorldId};
 use crate::world::Touch;
 
 /// One hand passing the object it holds to another hand of the same robot: both hands meet with
@@ -24,14 +24,15 @@ use crate::world::Touch;
 /// opens, the giver moves off.
 #[derive(Clone, Debug)]
 pub struct Handover {
-    /// The world's index in the batch. The held object is not one of its obstacles.
-    pub world: u32,
+    /// The world in the batch, the first by default. The held object is not one of its
+    /// obstacles.
+    pub world: WorldId,
     /// Where the robot starts, at rest, the giving hand holding the object.
     pub start: Vec<f32>,
     /// What the giving hand holds, and how: a pick's [`TaskPlan::held`](crate::TaskPlan::held).
     pub held: Held,
     /// The hand that takes it.
-    pub to: usize,
+    pub to: Hand,
     /// Poses of the object's frame where it changes hands, in the robot's frame; any one will do.
     /// [`handover_poses`] proposes some where both arms reach.
     pub meetings: Vec<Pose>,
@@ -49,20 +50,14 @@ pub struct Handover {
 }
 
 impl Handover {
-    /// `held` passed from its hand to hand `to` from `start` in world `world`: at the meetings
+    /// `held` passed from its hand to hand `to` from `start` in the first world: at the meetings
     /// [`handover_poses`] proposes, by the grasps [`handover_grasps`] gives, the taker moving in
     /// 10 cm and the giver backing off 10 cm, each along its z axis.
     #[must_use]
-    pub fn new(
-        robot: &Robot,
-        world: u32,
-        start: impl Into<Vec<f32>>,
-        held: Held,
-        to: usize,
-    ) -> Self {
+    pub fn new(robot: &Robot, start: impl Into<Vec<f32>>, held: Held, to: Hand) -> Self {
         let start = start.into();
         Self {
-            world,
+            world: WorldId::default(),
             meetings: handover_poses(robot, &start, &held, to, &MeetingOptions::default()),
             grasps: handover_grasps(&held),
             start,
@@ -116,7 +111,7 @@ pub fn handover(
         ensure_input!(
             t.to != t.held.hand,
             "task {i}: hand {} takes what it holds already",
-            t.to
+            t.to.0
         );
         task::check_poses(i, "meeting", t.meetings.iter())?;
         task::check_poses(i, "grasp", t.grasps.iter())?;
@@ -176,7 +171,7 @@ pub fn handover(
     }
 
     // Starts clear of everything, holding the object.
-    let worlds_of: Vec<u32> = tasks.iter().map(|t| t.world).collect();
+    let worlds_of: Vec<u32> = tasks.iter().map(|t| t.world.stored()).collect();
     let mut starting = task::by_holder(
         task::live(&mut candidates, TaskStep::Start),
         &holder_of,
@@ -192,16 +187,16 @@ pub fn handover(
         let mut first_meeting = vec![];
         let mut meetings = vec![];
         for t in tasks {
-            first_meeting.push(meetings.len() as u32);
+            first_meeting.push(meetings.len());
             let mut touching = robot.hand_links(t.held.hand);
             touching.extend(task::fingers(robot, t.to));
             for &meeting in &t.meetings {
-                let mut w = worlds[t.world as usize].clone();
+                let mut w = worlds[t.world.0].clone();
                 let first = w.obstacles.len();
                 w.obstacles.extend(t.held.shapes_at(meeting));
                 let shapes = first..w.obstacles.len();
                 w.touch
-                    .extend(shapes.map(|k| Touch::new(k, touching.iter().copied())));
+                    .extend(shapes.map(|k| Touch::new(ObstacleId(k), touching.iter().copied())));
                 // What rides on it stands with it, touched by no hand.
                 w.obstacles.extend(t.held.carried_at(meeting));
                 meetings.push(w);
@@ -209,7 +204,7 @@ pub fn handover(
         }
         let meetings = device.upload(&meetings)?;
         let at_its_meeting = |_: usize, c: &Candidate| {
-            first_meeting[c.task] + (c.index / tasks[c.task].grasps.len()) as u32
+            WorldId(first_meeting[c.task] + c.index / tasks[c.task].grasps.len())
         };
         // The fingers where each hold says they closed: a device relocked so for each set of
         // values, which builds nothing, its tasks' candidates a batch of their own at each step.
@@ -341,19 +336,19 @@ pub fn handover_poses(
     robot: &Robot,
     start: &[f32],
     held: &Held,
-    to: usize,
+    to: Hand,
     o: &MeetingOptions,
 ) -> Vec<Pose> {
     let from = held.hand;
     let hands = robot.hands();
     let finite = start.iter().chain(&o.tilts).all(|v| v.is_finite());
-    if start.len() != robot.dof() || !finite || from >= hands || to >= hands || from == to {
+    if start.len() != robot.dof() || !finite || from.0 >= hands || to.0 >= hands || from == to {
         return vec![];
     }
     let (giving, taking) = (robot.hand_joints(from), robot.hand_joints(to));
     let fk = robot.fk(start);
-    let shoulder = |hand: usize, other: &[usize]| {
-        let mut own = robot.chain(robot.ee_links[hand]);
+    let shoulder = |hand: Hand, other: &[usize]| {
+        let mut own = robot.chain(robot.ee_links[hand.0]);
         own.find(|(_, dof)| !other.contains(dof))
             .map(|(link, _)| fk.pos[link])
     };
@@ -361,7 +356,7 @@ pub fn handover_poses(
         return vec![];
     };
     // The farthest a hand reaches from its shoulder, over configurations of its own joints.
-    let reach = |hand: usize, shoulder: Vec3, other: &[usize]| {
+    let reach = |hand: Hand, shoulder: Vec3, other: &[usize]| {
         let own: Vec<usize> = robot
             .hand_joints(hand)
             .into_iter()
@@ -386,7 +381,7 @@ pub fn handover_poses(
     }
     // Forward, toward where the hands are.
     let middle = 0.5 * (giver + taker);
-    let ee = |hand: usize| fk.pos[robot.ee_links[hand]];
+    let ee = |hand: Hand| fk.pos[robot.ee_links[hand.0]];
     let ahead = 0.5 * (ee(from) + ee(to)) - middle;
     let forward = if ahead.dot(level) < 0.0 {
         -level

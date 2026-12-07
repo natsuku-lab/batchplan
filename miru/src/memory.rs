@@ -11,9 +11,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use batchplan::{
-    Bounds, DepthFilter, DepthImage, Device, Held, IkOptions, Intrinsics, Obstacle, Occlusion,
-    OccupancyMap, Pose, Robot, RobotMask, SdfOptions, Surface, SurfaceGraspOptions, Weighing,
-    World,
+    Bounds, DepthFilter, DepthImage, Device, Hand, Held, IkOptions, Intrinsics, Obstacle,
+    Occlusion, OccupancyMap, Pose, Robot, RobotMask, SdfOptions, Surface, SurfaceGraspOptions,
+    Weighing, World,
 };
 use glam::Vec3;
 
@@ -402,7 +402,7 @@ impl Memory {
     /// object, for a thing of several shapes the object its frame is in ([`Act::Picked`]); none
     /// where it holds nothing.
     #[must_use]
-    pub fn held(&self, hand: usize) -> Option<(u32, &Held)> {
+    pub fn held(&self, hand: Hand) -> Option<(u32, &Held)> {
         let holding = self.holder(hand)?;
         Some((holding.id, &holding.held))
     }
@@ -415,20 +415,20 @@ impl Memory {
     /// of this. For a caller to tell that an id rides, as to refuse a pick of it it does not plan.
     /// Empty where the hand holds nothing or nothing rides on it.
     #[must_use]
-    pub fn riders(&self, hand: usize) -> Vec<u32> {
+    pub fn riders(&self, hand: Hand) -> Vec<u32> {
         let holding = self.holder(hand);
         let riders = holding.into_iter().flat_map(|holding| &holding.riders);
         riders.map(|rider| rider.id).collect()
     }
 
     /// The hold hand `hand` has a part in: kept under the hand its thing is fixed to.
-    fn holder(&self, hand: usize) -> Option<&Holding> {
+    fn holder(&self, hand: Hand) -> Option<&Holding> {
         let at = self.holder_at(hand)?;
         self.hands[at].as_ref()
     }
 
     /// Where among `hands` the hold hand `hand` has a part in is kept.
-    fn holder_at(&self, hand: usize) -> Option<usize> {
+    fn holder_at(&self, hand: Hand) -> Option<usize> {
         let holds = |holding: &Option<Holding>| {
             holding.as_ref().is_some_and(|holding| {
                 let also = &holding.held.also;
@@ -494,8 +494,8 @@ impl Memory {
                         ));
                     }
                 }
-                let hand = held.hand;
-                let also = held.also.iter().map(|grip| grip.hand);
+                let hand = held.hand.0;
+                let also = held.also.iter().map(|grip| grip.hand.0);
                 let hands: Vec<usize> = std::iter::once(hand).chain(also).collect();
                 for (h, &hand) in hands.iter().enumerate() {
                     ensure_input!(
@@ -508,7 +508,7 @@ impl Memory {
                         "act {k} picks object {id} into hand {hand} twice: a hold names each hand \
                          that holds once"
                     );
-                    if let Some(holding) = self.holder(hand) {
+                    if let Some(holding) = self.holder(Hand(hand)) {
                         return Err(input!(
                             "act {k} picks object {id} into hand {hand}, which holds object {} \
                              already",
@@ -737,8 +737,8 @@ impl Memory {
     /// Lets go of object `id`, for act `k`, on what hand `held.hand` holds, which holds it as
     /// `held` from now on ([`Under::Held`]).
     fn ride(&mut self, k: usize, id: u32, held: &Held) -> Result<()> {
-        let hand = held.hand;
-        let Some(at) = self.holder_at(hand) else {
+        let hand = held.hand.0;
+        let Some(at) = self.holder_at(held.hand) else {
             return Err(input!(
                 "act {k} lets go of object {id} on what hand {hand} holds, which holds nothing"
             ));
@@ -985,10 +985,11 @@ impl Memory {
         }
         for (k, (hand, pose)) in step.reach.iter().enumerate() {
             ensure_input!(
-                *hand < robot.hands() && pose.is_unit(),
+                hand.0 < robot.hands() && pose.is_unit(),
                 "pose {k} of the step needs one of the robot's {} hands and a finite pose with a \
-                 unit rotation, got hand {hand} at {pose:?}",
-                robot.hands()
+                 unit rotation, got hand {} at {pose:?}",
+                robot.hands(),
+                hand.0
             );
         }
         // The robot's spheres where the step takes it, holding what the hands hold.
@@ -1165,7 +1166,7 @@ pub struct Step<'a> {
     /// `joint_names()`.
     pub at: &'a [&'a [f32]],
     /// Poses a hand goes to: the hand, and where its IK frame is.
-    pub reach: &'a [(usize, Pose)],
+    pub reach: &'a [(Hand, Pose)],
 }
 
 /// The world to plan a step against ([`Memory::world`]), and what each of its obstacles is.
@@ -1236,7 +1237,7 @@ struct HeldAt {
     id: u32,
     parts: Vec<u32>,
     riders: Vec<u32>,
-    hands: Vec<(usize, Pose)>,
+    hands: Vec<(Hand, Pose)>,
     readings: Vec<Vec<u32>>,
 }
 
@@ -1453,9 +1454,9 @@ impl Kept {
     ) -> Result<Option<Surface>> {
         let robot = device.robot();
         ensure_input!(
-            held.hand < robot.hands(),
+            held.hand.0 < robot.hands(),
             "the hold of object {id} is by hand {}, of the robot's {}",
-            held.hand,
+            held.hand.0,
             robot.hands()
         );
         ensure_input!(
@@ -1490,10 +1491,10 @@ impl Kept {
         }
         if let Some(seen) = self.held.iter().find(|seen| seen.id == id) {
             let Some(&(_, then)) = seen.hands.iter().find(|(at, _)| *at == held.hand) else {
-                let hands: Vec<usize> = seen.hands.iter().map(|(at, _)| *at).collect();
+                let hands: Vec<usize> = seen.hands.iter().map(|(at, _)| at.0).collect();
                 return Err(input!(
                     "the look saw object {id} in hands {hands:?}, and the hold names hand {}",
-                    held.hand
+                    held.hand.0
                 ));
             };
             let Some(surface) = self.readings_of(device, &seen.readings)? else {

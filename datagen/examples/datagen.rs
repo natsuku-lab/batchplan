@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use batchplan::rng::Rng;
-use batchplan::{Device, IkProblem, Robot, World};
+use batchplan::{Device, IkProblem, Robot, World, WorldId};
 use batchplan_data::datagen::{self, DemoOptions, Demonstration, Origin, PickPlaceOptions};
 use batchplan_data::npy;
 
@@ -54,7 +54,7 @@ fn main() -> Result<()> {
     let started = Instant::now();
     let (worlds, demos) = if pick_place {
         let (worlds, tasks): (Vec<World>, Vec<_>) = (0..episodes)
-            .map(|i| common::pick_place_scene(i as u32, &mut rng))
+            .map(|i| common::pick_place_scene(WorldId(i), &mut rng))
             .unzip();
         let options = PickPlaceOptions {
             dt: 1.0 / fps as f32,
@@ -72,7 +72,10 @@ fn main() -> Result<()> {
         let goals: Vec<IkProblem> = worlds
             .iter()
             .enumerate()
-            .map(|(i, w)| IkProblem::new(i as u32, common::grasp_target(w, &mut rng)))
+            .map(|(i, w)| IkProblem {
+                world: WorldId(i),
+                ..IkProblem::new(common::grasp_target(w, &mut rng))
+            })
             .collect();
         let options = DemoOptions {
             dt: 1.0 / fps as f32,

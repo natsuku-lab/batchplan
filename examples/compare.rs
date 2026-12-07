@@ -21,7 +21,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use batchplan::{
     Clearance, CollisionModel, CollisionWeights, Device, JointLimits, MeshModel, Obstacle,
-    PlanOptions, PlanProblem, Pose, Robot, RobotOptions, Trajectory, World,
+    PlanOptions, PlanProblem, Pose, Robot, RobotOptions, Trajectory, World, WorldId,
 };
 use glam::{EulerRot, Quat, Vec3};
 use serde::Deserialize;
@@ -189,10 +189,10 @@ fn parity(inputs: &Path, fixtures: &Path, out: &Path) -> Result<()> {
         .iter()
         .flat_map(|(q, _)| q.clone())
         .collect();
-    let item_world: Vec<u32> = fixtures
+    let item_world: Vec<WorldId> = fixtures
         .configurations
         .iter()
-        .map(|&(_, w)| w as u32)
+        .map(|&(_, w)| WorldId(w))
         .collect();
     let weights = CollisionWeights {
         margin: 0.1,
@@ -390,16 +390,16 @@ fn run(job_path: &Path, out_dir: &Path) -> Result<()> {
         })
         .collect::<Result<_>>()?;
     // Each distinct scene once; `world_of[k]` is item k's.
-    let mut scene_index: HashMap<&str, u32> = HashMap::new();
+    let mut scene_index: HashMap<&str, WorldId> = HashMap::new();
     let mut worlds: Vec<World> = vec![];
-    let world_of: Vec<u32> = chosen
+    let world_of: Vec<WorldId> = chosen
         .iter()
         .map(|item| {
             *scene_index
                 .entry(item.scene.id.as_str())
                 .or_insert_with(|| {
                     worlds.push(scene(item.scene));
-                    worlds.len() as u32 - 1
+                    WorldId(worlds.len() - 1)
                 })
         })
         .collect();
@@ -416,7 +416,7 @@ fn run(job_path: &Path, out_dir: &Path) -> Result<()> {
         .get(job.warmup.as_str())
         .context("no warmup problem")?;
     let w = device.upload(&[scene(warm)])?;
-    let one = [PlanProblem::new(0, warm.start.clone(), warm.goal.clone())];
+    let one = [PlanProblem::new(warm.start.clone(), warm.goal.clone())];
     if let Some(s) = batchplan::plan(&device, &w, &one, &options(&job, 0))?.best(0) {
         sampled(&robot, s, 100.0)?;
     }
@@ -428,16 +428,16 @@ fn run(job_path: &Path, out_dir: &Path) -> Result<()> {
             // Singles: each query alone, its scene uploaded unless the last query's was the same.
             let mut single_solutions = vec![];
             let started = Instant::now();
-            let mut loaded: Option<(u32, batchplan::Worlds)> = None;
+            let mut loaded: Option<(WorldId, batchplan::Worlds)> = None;
             for (k, p) in chosen.iter().enumerate() {
                 let t0 = Instant::now();
                 if loaded.as_ref().is_none_or(|(w, _)| *w != world_of[k]) {
-                    let w = &worlds[world_of[k] as usize];
+                    let w = &worlds[world_of[k].0];
                     loaded = Some((world_of[k], device.upload(std::slice::from_ref(w))?));
                 }
                 let w = &loaded.as_ref().expect("a scene is loaded").1;
                 let t1 = Instant::now();
-                let one = [PlanProblem::new(0, p.start.to_vec(), p.goal.to_vec())];
+                let one = [PlanProblem::new(p.start.to_vec(), p.goal.to_vec())];
                 let result = batchplan::plan(&device, w, &one, &o)?;
                 let t2 = Instant::now();
                 let solution = result.best(0).map(<[f32]>::to_vec);
@@ -493,7 +493,10 @@ fn run(job_path: &Path, out_dir: &Path) -> Result<()> {
             let problems: Vec<PlanProblem> = chosen
                 .iter()
                 .enumerate()
-                .map(|(k, p)| PlanProblem::new(world_of[k], p.start.to_vec(), p.goal.to_vec()))
+                .map(|(k, p)| PlanProblem {
+                    world: world_of[k],
+                    ..PlanProblem::new(p.start.to_vec(), p.goal.to_vec())
+                })
                 .collect();
             let result = batchplan::plan(&device, &uploaded, &problems, &o)?;
             let t2 = Instant::now();
@@ -657,13 +660,13 @@ fn mesh(inputs: &Path, run_dir: &Path) -> Result<()> {
         Ok(&values[offset..offset + rows * n])
     };
     // Each distinct scene once, and per answer its densified output, scene and ends.
-    let mut scene_index: HashMap<&str, u32> = HashMap::new();
+    let mut scene_index: HashMap<&str, WorldId> = HashMap::new();
     let (mut worlds, mut jobs) = (vec![], vec![]);
     for (problem, seed) in &answered {
         let &(start, goal, p) = ends.get(problem.as_str()).context("an answered id")?;
         let w = *scene_index.entry(p.id.as_str()).or_insert_with(|| {
             worlds.push(world(&p.scene));
-            worlds.len() as u32 - 1
+            WorldId(worlds.len() - 1)
         });
         let path = densified(output(problem, *seed)?, n, 0.005);
         jobs.push((path, w, [start, goal].concat()));

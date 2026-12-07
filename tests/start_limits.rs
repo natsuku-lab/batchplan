@@ -6,9 +6,9 @@ mod common;
 use std::collections::HashMap;
 
 use batchplan::{
-    Error, HandConstraint, Handover, Held, Obstacle, Pick, Place, PlanFailure, PlanOptions,
-    PlanProblem, Pose, Robot, RobotOptions, StartMotion, TaskOptions, TaskStep, ToolPath,
-    ToolPathOptions, ToolPathStop, World,
+    Error, Hand, HandConstraint, Handover, Held, Obstacle, ObstacleId, Pick, Place, PlanFailure,
+    PlanOptions, PlanProblem, Pose, Robot, RobotOptions, StartMotion, TaskOptions, TaskStep,
+    ToolPath, ToolPathOptions, ToolPathStop, World, WorldId,
 };
 use glam::{Quat, Vec3};
 
@@ -82,7 +82,7 @@ fn path(robot: &Robot, q: Vec<f32>) -> ToolPath {
             joint(robot, "spin"),
             joint(robot, "other"),
         ],
-        ..ToolPath::new(0, q, 0, vec![robot.ee_pose(&goal, 0)])
+        ..ToolPath::new(q, Hand(0), vec![robot.ee_pose(&goal, Hand(0))])
     }
 }
 
@@ -105,9 +105,9 @@ fn corrected_batches_match_explicit_starts_and_keep_continuous_and_held_joints()
     goal[slide] = 0.4;
     let first = PlanProblem {
         hold: vec![hinge, spin],
-        ..PlanProblem::new(0, measured.clone(), goal.clone())
+        ..PlanProblem::new(measured.clone(), goal.clone())
     };
-    let mut second = PlanProblem::new(0, corrected.clone(), goal.clone());
+    let mut second = PlanProblem::new(corrected.clone(), goal.clone());
     second.start[slide] = (-1.0f32).next_down();
     // Moving inward from past its limit: its velocity and acceleration are kept.
     let mut motion = StartMotion {
@@ -120,12 +120,12 @@ fn corrected_batches_match_explicit_starts_and_keep_continuous_and_held_joints()
     inward[hinge] = 0.5;
     let moving = PlanProblem {
         start_motion: Some(motion.clone()),
-        ..PlanProblem::new(0, measured.clone(), inward)
+        ..PlanProblem::new(measured.clone(), inward)
     };
     let problems = [
         first,
         second,
-        PlanProblem::new(0, corrected.clone(), goal),
+        PlanProblem::new(corrected.clone(), goal),
         moving,
     ];
     let mut explicit = problems.clone();
@@ -170,19 +170,19 @@ fn corrected_batches_match_explicit_starts_and_keep_continuous_and_held_joints()
             ..options()
         };
         for at in [1.125f32, -1.125] {
-            let mut problem = PlanProblem::new(0, corrected.clone(), corrected.clone());
+            let mut problem = PlanProblem::new(corrected.clone(), corrected.clone());
             problem.start[hinge] = at;
             let result = batchplan::plan(&device, &worlds, &[problem.clone()], &o).unwrap();
             assert_eq!(result.problems[0].start[hinge], at.signum());
             problem.start[hinge] = at + at.signum() * f32::EPSILON;
             input(batchplan::plan(&device, &worlds, &[problem], &o));
         }
-        let mut lost = PlanProblem::new(0, corrected.clone(), corrected.clone());
+        let mut lost = PlanProblem::new(corrected.clone(), corrected.clone());
         lost.start[spin] = f32::NAN;
         input(batchplan::plan(&device, &worlds, &[lost], &options()));
         let mut short = corrected.clone();
         short[hinge] = 1.0f32.next_down();
-        let mut held = PlanProblem::new(0, measured.clone(), short);
+        let mut held = PlanProblem::new(measured.clone(), short);
         held.hold.push(hinge);
         input(batchplan::plan(&device, &worlds, &[held], &options()));
         // A joint goal copied from a raw measured start past its limit (within tolerance) on a
@@ -193,7 +193,7 @@ fn corrected_batches_match_explicit_starts_and_keep_continuous_and_held_joints()
         goal_copy[slide] = 0.4;
         let held_copy = PlanProblem {
             hold: vec![hinge, spin],
-            ..PlanProblem::new(0, raw_past, goal_copy)
+            ..PlanProblem::new(raw_past, goal_copy)
         };
         let o_tol = PlanOptions {
             start_limit_tolerance: 0.02,
@@ -208,7 +208,7 @@ fn corrected_batches_match_explicit_starts_and_keep_continuous_and_held_joints()
         assert_eq!(res_copy.problems[0].goal.joints().unwrap()[hinge], 1.0);
         let mut past = corrected.clone();
         past[hinge] = 1.0f32.next_up();
-        let beyond = PlanProblem::new(0, corrected.clone(), past);
+        let beyond = PlanProblem::new(corrected.clone(), past);
         input(batchplan::plan(&device, &worlds, &[beyond], &options()));
         let paths = [path(&robot, measured.clone())];
         input(batchplan::follow(
@@ -257,7 +257,7 @@ fn corrected_starts_still_undergo_collision_and_constraint_checks() {
     let corrected = start(&robot);
     let mut measured = corrected.clone();
     measured[joint(&robot, "hinge")] = 1.0f32.next_up();
-    let pose = robot.ee_pose(&corrected, 0);
+    let pose = robot.ee_pose(&corrected, Hand(0));
     let obstacle = Obstacle::Sphere {
         center: pose.position,
         radius: 0.1,
@@ -266,7 +266,7 @@ fn corrected_starts_still_undergo_collision_and_constraint_checks() {
         let worlds = device
             .upload(&[World::new(vec![obstacle.clone()]), World::default()])
             .unwrap();
-        let mut problem = PlanProblem::new(0, measured.clone(), corrected.clone());
+        let mut problem = PlanProblem::new(measured.clone(), corrected.clone());
         let result = batchplan::plan(&device, &worlds, &[problem.clone()], &options()).unwrap();
         assert!(
             matches!(&result.failures[0], Some(PlanFailure::StartCollides { contacts }) if !contacts.is_empty()),
@@ -286,12 +286,12 @@ fn corrected_starts_still_undergo_collision_and_constraint_checks() {
             matches!(followed.stopped[0], Some(ToolPathStop::Collision { .. })),
             "follow must still check collision"
         );
-        problem.world = 1;
+        problem.world = WorldId(1);
         let mut away = pose;
         away.position += Vec3::Z;
         problem.constraints.push(HandConstraint {
             position: Vec3::splat(0.01),
-            ..HandConstraint::new(0, away)
+            ..HandConstraint::new(Hand(0), away)
         });
         input(batchplan::plan(&device, &worlds, &[problem], &options()));
     }
@@ -305,20 +305,23 @@ fn corrected_starts_still_undergo_collision_and_constraint_checks() {
         carries: vec![],
         touch_links: vec![],
         also: vec![],
-        hand: 0,
+        hand: Hand(0),
         object: object.clone(),
         grasp: Pose::IDENTITY,
         locked: HashMap::new(),
         spheres: Default::default(),
         payload: None,
     };
-    let pick = Pick::new(0, measured.clone(), 1, vec![Pose::IDENTITY]);
-    let place = Place::new(1, measured.clone(), held.clone(), vec![pose]);
+    let pick = Pick::new(measured.clone(), ObstacleId(1), vec![Pose::IDENTITY]);
+    let place = Place {
+        world: WorldId(1),
+        ..Place::new(measured.clone(), held.clone(), vec![pose])
+    };
     let handover = Handover {
-        world: 1,
+        world: WorldId(1),
         start: measured,
         held,
-        to: 1,
+        to: Hand(1),
         meetings: vec![pose],
         grasps: vec![Pose::IDENTITY],
         approach: 0.1,

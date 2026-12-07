@@ -41,8 +41,9 @@ use crate::sdf::{self, DepthImage, Layout, Occupancy, RobotMask, SdfGrid, Weighi
 use crate::spline;
 #[cfg(feature = "plan")]
 use crate::trajopt::{LINE_SEARCH, MAX_HISTORY, PlanOptions};
+use crate::types::ObstacleId;
 #[cfg(feature = "plan")]
-use crate::types::{JointPaths, Pose};
+use crate::types::{Hand, JointPaths, Pose};
 use crate::world::{self, FAR, LinkSets, Obstacle, World};
 
 /// Up to eight clearances out, their configurations and their worlds.
@@ -1232,7 +1233,7 @@ pub(crate) fn contacts(robot: &Robot, world: &CpuWorld, fk: &Fk, within: f32) ->
                 if distance < within {
                     out.push(Contact::World {
                         link: name(link),
-                        obstacle: k,
+                        obstacle: ObstacleId(k),
                         distance,
                     });
                 }
@@ -2879,7 +2880,9 @@ impl CpuBackend {
             .checked_div(batch.targets.len())
             .unwrap_or(1);
         let prepared: &CpuWorlds = worlds.prepared();
-        let hand_joints: Vec<Vec<usize>> = (0..hands).map(|h| self.robot.hand_joints(h)).collect();
+        let hand_joints: Vec<Vec<usize>> = (0..hands)
+            .map(|h| self.robot.hand_joints(Hand(h)))
+            .collect();
         let errors: Vec<[f32; 2]> = self.pool.install(|| {
             q.par_chunks_mut(n)
                 .enumerate()

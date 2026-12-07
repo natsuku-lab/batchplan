@@ -74,7 +74,7 @@ impl MeshModel {
         q: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, PyTuple>> {
         let worlds = Vec::<batchplan::World>::from_py(worlds)?;
-        let item_world = Vec::<u32>::from_py(item_world)?;
+        let item_world = Vec::<batchplan::WorldId>::from_py(item_world)?;
         let q = field::rows(q, self.dof, "q")?;
         let clearances = py
             .detach(|| self.model.clearance(&worlds, &item_world, &q))

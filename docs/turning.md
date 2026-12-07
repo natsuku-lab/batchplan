@@ -11,8 +11,8 @@ use std::collections::HashMap;
 
 use batchplan::glam::Vec3;
 use batchplan::{
-    CollisionModel, Device, Error, GripperCalibration, Obstacle, Pose, Robot, RobotOptions, Screw,
-    ShapeGraspOptions, TaskOptions, Turn, World,
+    CollisionModel, Device, Error, GripperCalibration, Hand, Obstacle, ObstacleId, Pose, Robot,
+    RobotOptions, Screw, ShapeGraspOptions, TaskOptions, Turn, World,
 };
 
 fn main() -> Result<(), Error> {
@@ -36,14 +36,14 @@ fn main() -> Result<(), Error> {
         hinge + Vec3::new(0.06, 0.0, 0.0075),
         Vec3::new(0.075, 0.01, 0.0075),
     );
-    let hand = robot.gripper(0, &GripperCalibration::new(0.08, 0.0, HashMap::new()))?;
+    let hand = robot.gripper(Hand(0), &GripperCalibration::new(0.08, 0.0, HashMap::new()))?;
     let o = ShapeGraspOptions::default();
     let grasps = batchplan::grasps(&arm.placed(Pose::IDENTITY), &hand, &o)?;
     // The arm rests on the post as it swings: what it may touch.
     let turn = Turn {
         screw: Some(Screw::about(hinge, Vec3::Z)),
-        support: vec![1],
-        ..Turn::new(0, robot.default_q(), 2, grasps, 60f32.to_radians())
+        support: vec![ObstacleId(1)],
+        ..Turn::new(robot.default_q(), ObstacleId(2), grasps, 60f32.to_radians())
     };
     let worlds = device.upload(&[World::new(vec![table, post, arm])])?;
     match batchplan::turn(&device, &worlds, &[turn], &TaskOptions::default())?.outcomes.remove(0) {

@@ -3,7 +3,7 @@
 #[path = "../examples/common/mod.rs"]
 mod common;
 
-use batchplan::{Device, Error, IkProblem, World};
+use batchplan::{Device, Error, Hand, IkProblem, World, WorldId};
 use batchplan_data::datagen::{self, DemoOptions};
 
 #[test]
@@ -12,8 +12,8 @@ fn reach_demonstrations_need_a_first_hand_target() {
     let cpu = Device::cpu(&robot).unwrap();
     let worlds = cpu.upload(&[World::default()]).unwrap();
     let goals = [IkProblem {
-        world: 0,
-        targets: vec![None, Some(robot.ee_pose(robot.default_q(), 1))],
+        world: WorldId(0),
+        targets: vec![None, Some(robot.ee_pose(robot.default_q(), Hand(1)))],
         seed: None,
         hold: vec![],
         holding: None,
@@ -31,7 +31,7 @@ fn reach_demonstrations_need_a_first_hand_target() {
 #[test]
 fn reach_demonstrations_need_a_speed_and_a_frame_period() {
     let robot = common::panda().unwrap();
-    let goals = [IkProblem::new(0, robot.ee_pose(robot.default_q(), 0))];
+    let goals = [IkProblem::new(robot.ee_pose(robot.default_q(), Hand(0)))];
     for d in common::devices(&robot) {
         let worlds = d.upload(&[World::default()]).unwrap();
         for o in [

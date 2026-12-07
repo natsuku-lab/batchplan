@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    AttachedObject, CollisionModel, CollisionWeights, Contact, Device, Error, HandConstraint,
-    IkOptions, IkProblem, Obstacle, Part, PlanOptions, PlanProblem, Pose, Robot, RobotOptions,
-    SdfGrid, Solved, SphereOptions, Touch, Trajectory, World,
+    AttachedObject, CollisionModel, CollisionWeights, Contact, Device, Error, Hand, HandConstraint,
+    IkOptions, IkProblem, Obstacle, ObstacleId, Part, PlanOptions, PlanProblem, Pose, Robot,
+    RobotOptions, SdfGrid, Solved, SphereOptions, Touch, Trajectory, World, WorldId,
 };
 use glam::{EulerRot, Quat, Vec2, Vec3};
 
@@ -51,7 +51,10 @@ fn ik_problems(worlds: &[World], seed: u64) -> Vec<IkProblem> {
     worlds
         .iter()
         .enumerate()
-        .map(|(i, s)| IkProblem::new(i as u32, common::grasp_target(s, &mut rng)))
+        .map(|(i, s)| IkProblem {
+            world: WorldId(i),
+            ..IkProblem::new(common::grasp_target(s, &mut rng))
+        })
         .collect()
 }
 
@@ -72,7 +75,7 @@ fn evaluate_matches_cpu() {
                 .collect::<Vec<_>>()
         })
         .collect();
-    let item_world: Vec<u32> = (0..items as u32).map(|i| i % 16).collect();
+    let item_world: Vec<WorldId> = (0..items).map(|i| WorldId(i % 16)).collect();
     let w = CollisionWeights {
         world: 1000.0,
         self_collision: 1000.0,
@@ -206,7 +209,7 @@ fn evaluate_matches_cpu_for_every_obstacle_kind() {
     let q: Vec<f32> = (0..items * n)
         .map(|i| rng.range(robot.lower()[i % n], robot.upper()[i % n]))
         .collect();
-    let item_world: Vec<u32> = (0..items as u32).map(|i| i % 6).collect();
+    let item_world: Vec<WorldId> = (0..items).map(|i| WorldId(i % 6)).collect();
     let w = CollisionWeights {
         world: 1000.0,
         self_collision: 0.0,
@@ -298,8 +301,8 @@ fn touches_past_the_first_word_match_cpu() {
         World::new(vec![block.clone(), grid.clone()]),
         World {
             touch: vec![
-                Touch::new(0, links),
-                Touch::new(1, ["ball 3", "ball 58", "panda_link7"]),
+                Touch::new(ObstacleId(0), links),
+                Touch::new(ObstacleId(1), ["ball 3", "ball 58", "panda_link7"]),
             ],
             ..World::new(vec![block.clone(), grid.clone()])
         },
@@ -310,7 +313,7 @@ fn touches_past_the_first_word_match_cpu() {
     let q: Vec<f32> = (0..items * n)
         .map(|i| rng.range(held.lower()[i % n], held.upper()[i % n]))
         .collect();
-    let item_world: Vec<u32> = (0..items as u32).map(|i| i % 2).collect();
+    let item_world: Vec<WorldId> = (0..items).map(|i| WorldId(i % 2)).collect();
     let w = CollisionWeights {
         world: 1000.0,
         self_collision: 0.0,
@@ -343,12 +346,17 @@ fn touches_past_the_first_word_match_cpu() {
         );
     }
     // The touches matter: the same configurations clear by more in the second world.
-    let same_q = vec![1; items];
+    let same_q = vec![WorldId(1); items];
     let touching = cpu
         .evaluate(&cpu.upload(&worlds).unwrap(), &same_q, &q, &w)
         .unwrap();
     let plain = cpu
-        .evaluate(&cpu.upload(&worlds).unwrap(), &vec![0; items], &q, &w)
+        .evaluate(
+            &cpu.upload(&worlds).unwrap(),
+            &vec![WorldId(0); items],
+            &q,
+            &w,
+        )
         .unwrap();
     let freed = (0..items)
         .filter(|&i| touching.world_clearance[i] > plain.world_clearance[i])
@@ -363,13 +371,16 @@ fn touches_past_the_first_word_match_cpu() {
             ..World::new(vec![far.clone(), grid.clone()])
         };
         let uploaded = cpu.upload(std::slice::from_ref(&world)).unwrap();
-        cpu.evaluate(&uploaded, &vec![0; items], &q, &w)
+        cpu.evaluate(&uploaded, &vec![WorldId(0); items], &q, &w)
             .unwrap()
             .world_clearance
     };
     let (alone, touched) = (
         clearances(vec![]),
-        clearances(vec![Touch::new(1, ["ball 3", "ball 58", "panda_link7"])]),
+        clearances(vec![Touch::new(
+            ObstacleId(1),
+            ["ball 3", "ball 58", "panda_link7"],
+        )]),
     );
     let freed = (0..items).filter(|&i| touched[i] > alone[i]).count();
     assert!(
@@ -379,11 +390,14 @@ fn touches_past_the_first_word_match_cpu() {
     // Worlds uploaded for the robot without the balls stay valid holding them, and the balls,
     // past the links their sets were built for, touch nothing.
     let hand = World {
-        touch: vec![Touch::new(0, ["panda_leftfinger", "panda_hand"])],
+        touch: vec![Touch::new(
+            ObstacleId(0),
+            ["panda_leftfinger", "panda_hand"],
+        )],
         ..World::new(vec![block, grid])
     };
     let world = std::slice::from_ref(&hand);
-    let each = vec![0; items];
+    let each = vec![WorldId(0); items];
     let for_held = cpu
         .evaluate(&cpu.upload(world).unwrap(), &each, &q, &w)
         .unwrap();
@@ -416,7 +430,7 @@ fn touches_past_the_first_word_match_cpu() {
     let cup = bare_cpu.with_robot(&other).unwrap();
     let held_worlds = cpu.upload(&worlds).unwrap();
     assert!(matches!(
-        cup.evaluate(&held_worlds, &[1], &q[..n], &w),
+        cup.evaluate(&held_worlds, &[WorldId(1)], &q[..n], &w),
         Err(Error::Input(_))
     ));
 }
@@ -430,7 +444,7 @@ fn a_derived_device_checks_grids_with_its_own_robots_kernels() {
         return;
     };
     let q = robot.default_q();
-    let hand = robot.ee_pose(q, 0);
+    let hand = robot.ee_pose(q, Hand(0));
     // A solid box 20 cm wide as a grid, 30 cm out along the hand's z axis.
     let (voxel, points) = (0.02, 11usize);
     let distances: Vec<f32> = (0..points.pow(3))
@@ -467,7 +481,11 @@ fn a_derived_device_checks_grids_with_its_own_robots_kernels() {
                 Vec3::Z * 0.13,
                 Vec3::new(0.01, 0.01, 0.12),
             )],
-            touch_links: robot.hand_links(0).iter().map(|l| l.to_string()).collect(),
+            touch_links: robot
+                .hand_links(Hand(0))
+                .iter()
+                .map(|l| l.to_string())
+                .collect(),
             spheres: SphereOptions::default(),
             inertial: None,
         })
@@ -479,21 +497,25 @@ fn a_derived_device_checks_grids_with_its_own_robots_kernels() {
     };
     // The device's own call among grids first: its kernels for grids are in use before another
     // device derives from it.
-    let bare = cpu.evaluate(&on_cpu, &[0], q, &weights).unwrap();
-    let bare_gpu = gpu.evaluate(&on_gpu, &[0], q, &weights).unwrap();
+    let bare = cpu.evaluate(&on_cpu, &[WorldId(0)], q, &weights).unwrap();
+    let bare_gpu = gpu.evaluate(&on_gpu, &[WorldId(0)], q, &weights).unwrap();
     assert!((bare_gpu.world_clearance[0] - bare.world_clearance[0]).abs() < 1e-4);
     let (held_gpu, held_cpu) = (
         gpu.with_robot(&holding).unwrap(),
         cpu.with_robot(&holding).unwrap(),
     );
-    let expected = held_cpu.evaluate(&on_cpu, &[0], q, &weights).unwrap();
+    let expected = held_cpu
+        .evaluate(&on_cpu, &[WorldId(0)], q, &weights)
+        .unwrap();
     assert!(
         bare.world_clearance[0] > 0.02 && expected.world_clearance[0] < -0.02,
         "the bare robot clears the grid by {} m and the rod by {} m",
         bare.world_clearance[0],
         expected.world_clearance[0]
     );
-    let found = held_gpu.evaluate(&on_gpu, &[0], q, &weights).unwrap();
+    let found = held_gpu
+        .evaluate(&on_gpu, &[WorldId(0)], q, &weights)
+        .unwrap();
     assert!(
         (found.world_clearance[0] - expected.world_clearance[0]).abs() < 1e-4
             && (found.cost[0] - expected.cost[0]).abs() < 1e-3 * expected.cost[0],
@@ -587,7 +609,7 @@ fn ik_seeds_past_a_chunk_reach_their_own_targets() {
     let succeeded = (0..result.success.len()).filter(|&i| result.success[i]);
     for i in succeeded {
         let target = problems[i / o.seeds].targets[0].expect("one hand");
-        let reached = robot.ee_pose(result.solution(i), 0).position;
+        let reached = robot.ee_pose(result.solution(i), Hand(0)).position;
         assert!(
             (reached - target.position).length() < o.position_tolerance * 1.01,
             "seed {i} of problem {} ends {reached} from its target {}",
@@ -657,8 +679,8 @@ fn ik_matches_cpu() {
         .iter()
         .enumerate()
         .map(|(world, q)| IkProblem {
-            world: world as u32,
-            targets: vec![Some(two.ee_pose(q, 0)), Some(two.ee_pose(q, 1))],
+            world: WorldId(world),
+            targets: vec![Some(two.ee_pose(q, Hand(0))), Some(two.ee_pose(q, Hand(1)))],
             seed: None,
             hold: vec![],
             holding: None,
@@ -717,7 +739,7 @@ fn ik_matches_cpu_on(
         for (hand, target) in problems[i / o.seeds].targets.iter().enumerate() {
             let target = target.expect("every hand has a target");
             assert!(
-                (robot.ee_pose(b.solution(i), hand).position - target.position).length()
+                (robot.ee_pose(b.solution(i), Hand(hand)).position - target.position).length()
                     < o.position_tolerance * 1.01
             );
         }
@@ -737,7 +759,8 @@ fn free_near_default(
     let worlds = cpu.upload(scene).unwrap();
     let mut rng = Rng::new(seed);
     let n = robot.dof();
-    (0..scene.len() as u32)
+    (0..scene.len())
+        .map(WorldId)
         .map(|world| {
             loop {
                 // Short of the limits, where optimized paths would be clamped.
@@ -780,12 +803,16 @@ fn ik_steps_of_hands_sharing_joints_match_cpu() {
             .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
             .collect()
     };
-    let problems: Vec<IkProblem> = (0..scene.len() as u32)
+    let problems: Vec<IkProblem> = (0..scene.len())
+        .map(WorldId)
         .map(|world| {
             let aim = random(&mut rng);
             IkProblem {
                 world,
-                targets: vec![Some(robot.ee_pose(&aim, 0)), Some(robot.ee_pose(&aim, 1))],
+                targets: vec![
+                    Some(robot.ee_pose(&aim, Hand(0))),
+                    Some(robot.ee_pose(&aim, Hand(1))),
+                ],
                 seed: Some(random(&mut rng)),
                 hold: vec![],
                 holding: None,
@@ -854,12 +881,13 @@ fn ik_errors_at_tools_match_cpu() {
         let (gpu, cpu) = (common::gpu(robot).unwrap(), Device::cpu(robot).unwrap());
         let (on_cpu, on_gpu) = (cpu.upload(&scene).unwrap(), gpu.upload(&scene).unwrap());
         let mut rng = Rng::new(9);
-        let problems: Vec<IkProblem> = (0..scene.len() as u32)
+        let problems: Vec<IkProblem> = (0..scene.len())
+            .map(WorldId)
             .map(|world| {
                 let aim: Vec<f32> = (0..robot.dof())
                     .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
                     .collect();
-                let tool_at = |h: usize| robot.ee_pose(&aim, h).mul_pose(tools[h]);
+                let tool_at = |h: usize| robot.ee_pose(&aim, Hand(h)).mul_pose(tools[h]);
                 IkProblem {
                     world,
                     targets: vec![Some(tool_at(0)), Some(tool_at(1))],
@@ -873,7 +901,7 @@ fn ik_errors_at_tools_match_cpu() {
         // The largest distance of a tool from its target at configuration `q` of problem `p`.
         let off = |q: &[f32], p: &IkProblem| {
             let targets = (p.targets.iter().enumerate()).filter_map(|(h, t)| Some((h, (*t)?)));
-            let tool_at = |h: usize| robot.ee_pose(q, h).mul_pose(tools[h]).position;
+            let tool_at = |h: usize| robot.ee_pose(q, Hand(h)).mul_pose(tools[h]).position;
             targets.fold(0.0f32, |m, (h, t)| m.max(tool_at(h).distance(t.position)))
         };
         for o in [still, IkOptions::default()] {
@@ -929,7 +957,10 @@ fn gpu_plans_are_collision_free_under_cpu_check() {
     let ik = batchplan::solve_ik(&gpu, &on_gpu, &problems, &IkOptions::default()).unwrap();
     let plan_problems: Vec<PlanProblem> = ik
         .solved()
-        .map(|s| PlanProblem::new(s.problem.world, robot.default_q(), s.solution))
+        .map(|s| PlanProblem {
+            world: s.problem.world,
+            ..PlanProblem::new(robot.default_q(), s.solution)
+        })
         .collect();
     let o = PlanOptions::default();
     let result = batchplan::plan(&gpu, &on_gpu, &plan_problems, &o).unwrap();
@@ -1009,8 +1040,8 @@ fn block_straight_lines(
             .map(|(a, b)| 0.5 * (a + b))
             .collect();
         for hand in 0..robot.hands() {
-            let center = robot.ee_pose(&middle, hand).position;
-            scene[p.world as usize]
+            let center = robot.ee_pose(&middle, Hand(hand)).position;
+            scene[p.world.0]
                 .obstacles
                 .push(Obstacle::sphere(center, 0.1));
         }
@@ -1095,7 +1126,10 @@ fn trajopt_directions_match_cpu_element_wise() {
     .unwrap();
     let reaches: Vec<PlanProblem> = ik
         .solved()
-        .map(|s| PlanProblem::new(s.problem.world, robot.default_q(), s.solution))
+        .map(|s| PlanProblem {
+            world: s.problem.world,
+            ..PlanProblem::new(robot.default_q(), s.solution)
+        })
         .collect();
     let problems = block_straight_lines(&robot, &mut worlds, reaches);
     // Two Pandas, whose kernels keep their links' frames in memory: all their paths a lane a
@@ -1145,7 +1179,10 @@ fn two_hand_reaches(
     let reaches = goals
         .into_iter()
         .enumerate()
-        .map(|(world, goal)| PlanProblem::new(world as u32, robot.default_q(), goal))
+        .map(|(world, goal)| PlanProblem {
+            world: WorldId(world),
+            ..PlanProblem::new(robot.default_q(), goal)
+        })
         .collect();
     block_straight_lines(robot, scene, reaches)
 }
@@ -1205,13 +1242,16 @@ fn constrained_trajopt_directions_match_cpu_element_wise() {
     let (start, goals) = common::upright_reaches(&cpu, &reaching, 48, &mut Rng::new(6)).unwrap();
     let upright = HandConstraint {
         tilt: 5f32.to_radians(),
-        ..HandConstraint::new(0, batchplan::Pose::new(Vec3::ZERO, common::upright(0.0)))
+        ..HandConstraint::new(
+            Hand(0),
+            batchplan::Pose::new(Vec3::ZERO, common::upright(0.0)),
+        )
     };
     let uprights: Vec<PlanProblem> = goals
         .into_iter()
         .map(|g| PlanProblem {
             constraints: vec![upright],
-            ..PlanProblem::new(0, start.clone(), g)
+            ..PlanProblem::new(start.clone(), g)
         })
         .collect();
     let two = common::two_pandas().unwrap();
@@ -1228,7 +1268,7 @@ fn constrained_trajopt_directions_match_cpu_element_wise() {
         .into_iter()
         .map(|g| PlanProblem {
             constraints: carried.clone(),
-            ..PlanProblem::new(0, start.clone(), g)
+            ..PlanProblem::new(start.clone(), g)
         })
         .collect();
     // Step 1 checks the constraints' gradient. A step's direction doesn't show how far its line
@@ -1291,7 +1331,10 @@ fn trajopt_lowers_the_cost_as_far_as_the_cpu() {
         .unwrap();
         let reaches: Vec<PlanProblem> = ik
             .solved()
-            .map(|s| PlanProblem::new(s.problem.world, robot.default_q(), s.solution))
+            .map(|s| PlanProblem {
+                world: s.problem.world,
+                ..PlanProblem::new(robot.default_q(), s.solution)
+            })
             .collect();
         let problems = block_straight_lines(&robot, &mut scene, reaches);
         (scene, problems)
@@ -1647,7 +1690,7 @@ fn clustered_links_match_all_pairs_and_cpu() {
                     .collect::<Vec<_>>()
             })
             .collect();
-        let iw = vec![0u32; large_n];
+        let iw = vec![WorldId(0); large_n];
         let on_cpu = cpu.upload(&empty).unwrap();
         let on_gpu = gpu.upload(&empty).unwrap();
 
@@ -1820,7 +1863,7 @@ fn clustered_links_match_all_pairs_and_cpu() {
                 .collect::<Vec<_>>()
         })
         .collect();
-    let pool_iw = vec![0u32; pool_n];
+    let pool_iw = vec![WorldId(0); pool_n];
     let pool_eval = base_cpu
         .evaluate(&on_cpu, &pool_iw, &pool_q, &CollisionWeights::NONE)
         .unwrap();
@@ -1833,8 +1876,8 @@ fn clustered_links_match_all_pairs_and_cpu() {
         .map(|(i, _)| {
             let q = &pool_q[i * n..(i + 1) * n];
             IkProblem {
-                targets: vec![Some(two_ur5e.ee_pose(q, 0)), None],
-                ..IkProblem::new(0, Pose::IDENTITY)
+                targets: vec![Some(two_ur5e.ee_pose(q, Hand(0))), None],
+                ..IkProblem::new(Pose::IDENTITY)
             }
         })
         .collect();
@@ -1874,9 +1917,9 @@ fn clustered_links_match_all_pairs_and_cpu() {
         .map(|&i| {
             let q = &pool_q[i * n..(i + 1) * n];
             IkProblem {
-                targets: vec![None, Some(two_ur5e.ee_pose(q, 1))],
+                targets: vec![None, Some(two_ur5e.ee_pose(q, Hand(1)))],
                 seed: Some(q.to_vec()),
-                ..IkProblem::new(0, Pose::IDENTITY)
+                ..IkProblem::new(Pose::IDENTITY)
             }
         })
         .collect();

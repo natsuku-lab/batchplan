@@ -33,8 +33,9 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 use batchplan::{
-    Clearance, CollisionModel, CollisionWeights, Device, IkOptions, IkProblem, MeshModel, Obstacle,
-    PlanOptions, PlanProblem, PlanResult, Pose, Robot, RobotOptions, Trajectory, World, Worlds,
+    Clearance, CollisionModel, CollisionWeights, Device, Hand, IkOptions, IkProblem, MeshModel,
+    Obstacle, PlanOptions, PlanProblem, PlanResult, Pose, Robot, RobotOptions, Trajectory, World,
+    WorldId, Worlds,
 };
 use glam::{EulerRot, Quat, Vec3};
 use serde::Deserialize;
@@ -296,7 +297,7 @@ fn score(
         )?;
         let collision_free = (0..items).all(|i| eval.collision_free(i));
         let within_limits = trajectory.check(robot).is_ok();
-        let goal = problems[s.problem.world as usize].hand_goal();
+        let goal = problems[s.problem.world.0].hand_goal();
         let hand = robot
             .link_pose(&dense[(items - 1) * n..], "panda_hand")
             .expect("panda_hand");
@@ -374,7 +375,10 @@ fn ik_and_plan(
     let plans: Vec<PlanProblem> = problems
         .iter()
         .enumerate()
-        .map(|(i, p)| PlanProblem::new(i as u32, p.start.clone(), p.hand_goal()))
+        .map(|(i, p)| PlanProblem {
+            world: WorldId(i),
+            ..PlanProblem::new(p.start.clone(), p.hand_goal())
+        })
         .collect();
     Ok(batchplan::plan(device, worlds, &plans, o)?)
 }
@@ -452,7 +456,7 @@ fn main() -> Result<()> {
         batchplan::solve_ik(
             device,
             &device.upload(&[World::default()])?,
-            &[IkProblem::new(0, robot.ee_pose(robot.default_q(), 0))],
+            &[IkProblem::new(robot.ee_pose(robot.default_q(), Hand(0)))],
             &IkOptions::default(),
         )?;
         for (name, problems) in &sets {
@@ -462,7 +466,10 @@ fn main() -> Result<()> {
             let to_ik: Vec<PlanProblem> = problems
                 .iter()
                 .enumerate()
-                .map(|(i, p)| PlanProblem::new(i as u32, p.start.clone(), p.goal_ik[0].clone()))
+                .map(|(i, p)| PlanProblem {
+                    world: WorldId(i),
+                    ..PlanProblem::new(p.start.clone(), p.goal_ik[0].clone())
+                })
                 .collect();
             let t = Instant::now();
             let planned = batchplan::plan(device, &device.upload(&scene)?, &to_ik, &args.plan)?;
@@ -490,7 +497,8 @@ fn main() -> Result<()> {
                 .iter()
                 .flat_map(|p| p.start.iter().chain(&p.goal_ik[0]).copied())
                 .collect();
-            let end_world: Vec<u32> = (0..problems.len() as u32).flat_map(|i| [i, i]).collect();
+            let end_world: Vec<WorldId> =
+                (0..problems.len()).flat_map(|i| [WorldId(i); 2]).collect();
             let eval = cpu.evaluate(&on_cpu, &end_world, &ends, &CollisionWeights::NONE)?;
             let free_ends = (0..problems.len())
                 .filter(|&i| eval.collision_free(2 * i) && eval.collision_free(2 * i + 1))
@@ -508,7 +516,7 @@ fn main() -> Result<()> {
                 )?;
                 latency.push(t.elapsed().as_secs_f64() * 1e3);
                 let one = [PlanProblem {
-                    world: 0,
+                    world: WorldId(0),
                     ..to_ik[i].clone()
                 }];
                 let t = Instant::now();

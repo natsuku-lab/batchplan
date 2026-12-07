@@ -29,7 +29,7 @@ use crate::rrt::{self, Ahead, Connect, End, RrtOptions, RrtProblem, Sampling};
 use crate::shortcut::{self, ShortcutOptions, Simplify};
 use crate::spline;
 use crate::timing::{JointState, Trajectory};
-use crate::types::{JointPaths, Pose, Solved, StartMotion};
+use crate::types::{Hand, JointPaths, Pose, Solved, StartMotion, WorldId};
 
 /// How [`plan`] searches, shortens, fits and optimizes paths.
 #[derive(Clone, Copy, Debug)]
@@ -208,8 +208,8 @@ pub(crate) fn path_state(points: usize, dof: usize, o: &PlanOptions) -> Option<u
 /// A path from a start to a goal, in one world.
 #[derive(Clone, Debug)]
 pub struct PlanProblem {
-    /// The world's index in the batch.
-    pub world: u32,
+    /// The world in the batch: the first by default.
+    pub world: WorldId,
     /// Where the path starts.
     pub start: Vec<f32>,
     /// Where the path ends: a configuration, or poses of the hands, which `plan` solves IK for.
@@ -242,11 +242,11 @@ pub struct PlanProblem {
 }
 
 impl PlanProblem {
-    /// From `start` at rest to `goal` in world `world`, every joint free to move, holding nothing:
-    /// a configuration (`Vec<f32>`, `&[f32]`) or one hand's pose (`Pose`).
-    pub fn new(world: u32, start: impl Into<Vec<f32>>, goal: impl Into<Goal>) -> Self {
+    /// From `start` at rest to `goal` in the first world, every joint free to move, holding
+    /// nothing: a configuration (`Vec<f32>`, `&[f32]`) or one hand's pose (`Pose`).
+    pub fn new(start: impl Into<Vec<f32>>, goal: impl Into<Goal>) -> Self {
         Self {
-            world,
+            world: WorldId::default(),
             start: start.into(),
             goal: goal.into(),
             start_motion: None,
@@ -309,30 +309,23 @@ impl PlanProblem {
                 ),
                 tilt,
                 twist,
-                ..HandConstraint::new(hand, center)
+                ..HandConstraint::new(Hand(hand), center)
             });
         }
         constraint::check(robot, &self.constraints, "vertical approach")?;
         Ok(self)
     }
 
-    /// Plans from `start` at rest to place `held`'s object frame at `goal` in world `world`,
+    /// Plans from `start` at rest to place `held`'s object frame at `goal` in the first world,
     /// holding `held`.
-    pub fn for_held(
-        robot: &Robot,
-        world: u32,
-        start: impl Into<Vec<f32>>,
-        held: Held,
-        goal: Pose,
-    ) -> Self {
-        Self::for_held_offset(robot, world, start, held, Pose::IDENTITY, goal)
+    pub fn for_held(robot: &Robot, start: impl Into<Vec<f32>>, held: Held, goal: Pose) -> Self {
+        Self::for_held_offset(robot, start, held, Pose::IDENTITY, goal)
     }
 
     /// Plans from `start` at rest to place a feature at `in_object` (in `held`'s object frame,
-    /// such as a plate's centre or a mug's spout) at `goal` in world `world`, holding `held`.
+    /// such as a plate's centre or a mug's spout) at `goal` in the first world, holding `held`.
     pub fn for_held_offset(
         robot: &Robot,
-        world: u32,
         start: impl Into<Vec<f32>>,
         held: Held,
         in_object: Pose,
@@ -340,12 +333,12 @@ impl PlanProblem {
     ) -> Self {
         let mut targets = vec![None; robot.hands()];
         let mut tool_offsets = vec![None; robot.hands()];
-        if held.hand < robot.hands() {
-            targets[held.hand] = Some(goal);
-            tool_offsets[held.hand] = Some(held.offset_in_hand(in_object));
+        if held.hand.0 < robot.hands() {
+            targets[held.hand.0] = Some(goal);
+            tool_offsets[held.hand.0] = Some(held.offset_in_hand(in_object));
         }
         Self {
-            world,
+            world: WorldId::default(),
             start: start.into(),
             goal: Goal::Poses(targets),
             start_motion: None,
@@ -800,9 +793,9 @@ fn check(robot: &Robot, worlds: &Worlds, problems: &[PlanProblem], o: &PlanOptio
     );
     for (pi, p) in problems.iter().enumerate() {
         ensure_input!(
-            (p.world as usize) < worlds.len(),
+            p.world.0 < worlds.len(),
             "problem {pi} references world {} of {}",
-            p.world,
+            p.world.0,
             worlds.len()
         );
         ensure_input!(
@@ -989,7 +982,7 @@ fn planned(
             Stopped::OutOfTime => PlanFailure::OutOfTime,
         });
     }
-    let item_world: Vec<u32> = ends.iter().map(|&(pi, _)| problems[pi].world).collect();
+    let item_world: Vec<WorldId> = ends.iter().map(|&(pi, _)| problems[pi].world).collect();
     let q: Vec<f32> = ends
         .iter()
         .flat_map(|&(pi, end)| match end {
@@ -1053,6 +1046,8 @@ const KEEP_ITERATIONS: usize = 500;
 struct Planning<'call> {
     robot: &'call Robot,
     problem: &'call PlanProblem,
+    /// The problem's world as the backends store it.
+    world: u32,
     o: &'call PlanOptions,
     phase: Phase<'call>,
     /// The shortest valid spline and its length.
@@ -1112,6 +1107,7 @@ impl<'call> Planning<'call> {
         Self {
             robot,
             problem,
+            world: problem.world.stored(),
             o,
             phase,
             chosen: None,
@@ -1152,7 +1148,7 @@ fn searching<'call>(
 ) -> Phase<'call> {
     let goals = search_goals(robot, problem);
     let search = RrtProblem {
-        world: problem.world,
+        world: problem.world.stored(),
         start: problem.start.clone(),
         goals,
         hold: problem.hold.clone(),
@@ -1276,7 +1272,7 @@ fn next_fit(
         let mut edges = edges::reuse(buffer);
         edges.extend_from_slice(&fit.dense[fit.from * n..]);
         return Some(EdgeQuery {
-            world: problem.world,
+            world: problem.world.stored(),
             edges,
             wanted: None,
             spacing: 0.0,
@@ -1511,7 +1507,7 @@ impl Search for Planning<'_> {
                     self.blocked = connect.blocked();
                     self.phase = match connect.path.take() {
                         Some(path) => Phase::Simplify(Box::new(Simplify::new(
-                            self.problem.world,
+                            self.world,
                             self.robot.dof(),
                             path,
                             &self.o.shortcut,
@@ -1630,7 +1626,7 @@ impl Search for Planning<'_> {
                     edges.extend_from_slice(&dense);
                     repair.checking = Some((spline, dense));
                     return Some(EdgeQuery {
-                        world: self.problem.world,
+                        world: self.world,
                         edges,
                         wanted: None,
                         spacing: 0.0,
@@ -1714,7 +1710,7 @@ impl Search for Planning<'_> {
         repair.optimized = true;
         repair.rounds += 1;
         Some(Optimize {
-            world: self.problem.world,
+            world: self.world,
             path: &mut repair.spline,
             optimizer: &mut repair.optimizer,
             through: repair.rounds,
@@ -1808,7 +1804,7 @@ fn optimize(
                     }
                 }
             }
-            item_world.push(p.world);
+            item_world.push(p.world.stored());
         }
     }
     device.trajopt(worlds, &item_world, &item_inset, &mut paths, o, deadline)?;
@@ -1868,7 +1864,7 @@ fn validate(
         self_margin: rule.apart,
         ..CollisionWeights::NONE
     };
-    let clear = device.evaluate(worlds, &dense_world, &dense, &gated)?;
+    let clear = device.evaluate_stored(worlds, &dense_world, &dense, &gated)?;
     let robot = device.robot();
     let keeps: Vec<bool> = device.install(|| {
         (0..items)
@@ -2244,6 +2240,7 @@ mod tests {
 
     use super::*;
     use crate::robot::RobotOptions;
+    use crate::types::ObstacleId;
 
     /// The control points pass through the ends and every pinned waypoint, and with every
     /// waypoint pinned the curve runs along the path; without pins they spread evenly along it.
@@ -2376,7 +2373,7 @@ mod tests {
         }
         let level = HandConstraint {
             tilt: 0.1,
-            ..HandConstraint::new(0, robot.ee_pose(&start, 0))
+            ..HandConstraint::new(Hand(0), robot.ee_pose(&start, Hand(0)))
         };
         let bounds = Some(Arc::new(Region::new(&robot, &[level])));
         let o = PlanOptions::default();
@@ -2409,9 +2406,9 @@ mod tests {
         let robot = Robot::load(path, &options).unwrap();
         let device = Device::cpu(&robot).unwrap();
         let (n, start) = (robot.dof(), robot.default_q().to_vec());
-        let hand = robot.ee_pose(&start, 0);
+        let hand = robot.ee_pose(&start, Hand(0));
         let tip_z = robot
-            .hand_spheres(0)
+            .hand_spheres(Hand(0))
             .iter()
             .map(|s| (hand.position + hand.rotation * s.center).z - s.radius)
             .fold(f32::INFINITY, f32::min);
@@ -2422,7 +2419,7 @@ mod tests {
         end[0] += 1.0;
         let mut mid = start.clone();
         mid[0] += 0.5;
-        let mid_hand = robot.ee_pose(&mid, 0);
+        let mid_hand = robot.ee_pose(&mid, Hand(0));
         // World 0: pad 6 mm above tip_z with guard -7 mm (+1 mm past guard, < 2 mm SPLINE_MARGIN).
         let mut guarded = World::new(vec![Obstacle::cuboid(
             Vec3::new(
@@ -2432,9 +2429,11 @@ mod tests {
             ),
             Vec3::new(0.25, 0.25, half_z),
         )]);
-        guarded
-            .touch
-            .push(Touch::guarded(0, robot.hand_links(0), -0.007));
+        guarded.touch.push(Touch::guarded(
+            ObstacleId(0),
+            robot.hand_links(Hand(0)),
+            -0.007,
+        ));
         // World 1: unguarded pad 1 mm below tip_z (+1 mm clearance, < 2 mm SPLINE_MARGIN).
         let unguarded = World::new(vec![Obstacle::cuboid(
             Vec3::new(
@@ -2504,7 +2503,7 @@ mod tests {
             (straight(2 * o.control_points), true),
         ] {
             let mut result = PlanResult {
-                problems: vec![PlanProblem::new(0, start.clone(), goal.clone())],
+                problems: vec![PlanProblem::new(start.clone(), goal.clone())],
                 seeds: 1 + o.seeds,
                 paths: vec![searched, vec![], vec![]],
                 valid: vec![true, false, false],
@@ -2543,7 +2542,7 @@ mod tests {
         let hold = vec![1, 3, 5];
         let problem = |hold: &[usize]| PlanProblem {
             hold: hold.to_vec(),
-            ..PlanProblem::new(0, start.clone(), goal.clone())
+            ..PlanProblem::new(start.clone(), goal.clone())
         };
         let (held, free) = (
             search_goals(&robot, &problem(&hold)),
@@ -2587,7 +2586,7 @@ mod tests {
             .flat_map(|w| (0..n).map(move |j| 0.5 * ((j + 1) as f32 * w as f32 * 0.5).sin()))
             .collect();
         let (start, goal) = (path[..n].to_vec(), path[path.len() - n..].to_vec());
-        let problem = PlanProblem::new(0, start, goal);
+        let problem = PlanProblem::new(start, goal);
         let o = PlanOptions::default();
         let keep = Arc::new(Keep {
             clearance: 0.0,
@@ -2670,7 +2669,7 @@ mod tests {
         for (smoothed, shortcut) in [(20, 25), (25, 20)] {
             let (smooth, short) = (zigzag(smoothed), zigzag(shortcut));
             let problem =
-                PlanProblem::new(0, smooth[..n].to_vec(), smooth[smooth.len() - n..].to_vec());
+                PlanProblem::new(smooth[..n].to_vec(), smooth[smooth.len() - n..].to_vec());
             let mut fit = Fitting {
                 paths: [smooth.clone(), short],
                 keeps: vec![],
@@ -2801,7 +2800,7 @@ mod tests {
         ];
         let problem = PlanProblem {
             start_motion: Some(motion),
-            ..PlanProblem::new(0, start.to_vec(), goal.to_vec())
+            ..PlanProblem::new(start.to_vec(), goal.to_vec())
         };
         #[rustfmt::skip] // one control point per row
         let spline = [

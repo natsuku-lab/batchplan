@@ -372,7 +372,7 @@ impl Kept {
         depth: f32,
         options: &SurfaceGraspOptions,
     ) -> Result<Option<BarOnDisk>> {
-        let (robot, hand) = (device.robot(), gripper.hand());
+        let (robot, hand) = (device.robot(), gripper.hand().0);
         ensure_input!(
             hand < robot.hands(),
             "invalid hand {hand} for {} hands",
@@ -458,7 +458,7 @@ fn hand_fits(
 
 #[cfg(test)]
 mod tests {
-    use batchplan::{CollisionModel, GripperCalibration, Robot, RobotOptions};
+    use batchplan::{CollisionModel, GripperCalibration, Hand, Robot, RobotOptions};
 
     use super::*;
 
@@ -505,7 +505,7 @@ mod tests {
                 capacity: Some(0.016),
                 ..GripperCalibration::new(loaded, closed_gap, locks.clone())
             };
-            robot.gripper(0, &calibration).unwrap()
+            robot.gripper(Hand(0), &calibration).unwrap()
         };
         let measured = gripper(closed);
         assert!(measured.sliding() && measured.opening() == loaded);

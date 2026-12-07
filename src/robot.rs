@@ -22,7 +22,7 @@ use crate::error::{self, Error, ensure_input, input};
 use crate::gripper::{Gripper, GripperCalibration};
 use crate::spheres::{self, LinkQualification, Qualification, SphereBudget, SphereOptions};
 use crate::timing::JointState;
-use crate::types::Pose;
+use crate::types::{Hand, Pose};
 use crate::world::{self, Obstacle};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1633,8 +1633,8 @@ impl Robot {
 
     /// World pose of hand `hand`'s IK target frame at configuration `q`.
     #[must_use]
-    pub fn ee_pose(&self, q: &[f32], hand: usize) -> Pose {
-        self.pose_of(&self.fk(q), self.ee_links[hand])
+    pub fn ee_pose(&self, q: &[f32], hand: Hand) -> Pose {
+        self.pose_of(&self.fk(q), self.ee_links[hand.0])
     }
 
     /// An outer bound for hand `hand`'s IK targets. None for an absent hand, a chain with a
@@ -1642,8 +1642,8 @@ impl Robot {
     /// full circle at every revolute joint, including joints with restricted travel.
     #[cfg(feature = "plan")]
     #[must_use]
-    pub fn hand_reach(&self, hand: usize) -> Option<crate::HandReach> {
-        self.reach.get(hand).cloned().flatten()
+    pub fn hand_reach(&self, hand: Hand) -> Option<crate::HandReach> {
+        self.reach.get(hand.0).cloned().flatten()
     }
 
     /// [`Robot::hand_reach`], found from hand `hand`'s chain.
@@ -1664,8 +1664,8 @@ impl Robot {
     /// The name of hand `hand`'s IK frame: the link [`RobotOptions::ee_links`] names for it, with
     /// its part's prefix on a robot made of parts, as [`Robot::link_pose`] takes it.
     #[must_use]
-    pub fn ee_link(&self, hand: usize) -> &str {
-        &self.links[self.ee_links[hand]].name
+    pub fn ee_link(&self, hand: Hand) -> &str {
+        &self.links[self.ee_links[hand.0]].name
     }
 
     /// Names of the links on the way to hand `hand`'s IK frame that a joint of their own moves,
@@ -1674,8 +1674,8 @@ impl Robot {
     /// where the arm stands on a fixed base, but a torso the hands share, or a mobile base, where
     /// a joint moves those.
     #[must_use]
-    pub fn hand_chain(&self, hand: usize) -> Vec<&str> {
-        let chain = self.chain(self.ee_links[hand]);
+    pub fn hand_chain(&self, hand: Hand) -> Vec<&str> {
+        let chain = self.chain(self.ee_links[hand.0]);
         chain
             .map(|(link, _)| self.links[link].name.as_str())
             .collect()
@@ -1684,9 +1684,9 @@ impl Robot {
     /// The joints that move hand `hand`, root first: the actuated joints of its chain (a mimic
     /// joint counts as its leader).
     #[must_use]
-    pub fn hand_joints(&self, hand: usize) -> Vec<usize> {
+    pub fn hand_joints(&self, hand: Hand) -> Vec<usize> {
         let mut joints = vec![];
-        for (_, dof) in self.chain(self.ee_links[hand]) {
+        for (_, dof) in self.chain(self.ee_links[hand.0]) {
             if !joints.contains(&dof) {
                 joints.push(dof);
             }
@@ -1698,7 +1698,9 @@ impl Robot {
     /// solves their targets as one system.
     #[cfg(feature = "plan")]
     pub(crate) fn hands_share_joints(&self) -> bool {
-        let joints: Vec<Vec<usize>> = (0..self.hands()).map(|h| self.hand_joints(h)).collect();
+        let joints: Vec<Vec<usize>> = (0..self.hands())
+            .map(|h| self.hand_joints(Hand(h)))
+            .collect();
         joints.iter().enumerate().any(|(h, a)| {
             joints[h + 1..]
                 .iter()
@@ -1713,9 +1715,9 @@ impl Robot {
     /// its origin, or that has several joints, loads as a link named `body/joint` for each such
     /// joint, without geometry, then the body's own; those names are no MuJoCo body's.
     #[must_use]
-    pub fn hand_links(&self, hand: usize) -> Vec<&str> {
-        let below = self.below_hand(hand, /* with_palm */ true);
-        let named = self.fingers[hand].iter().flatten();
+    pub fn hand_links(&self, hand: Hand) -> Vec<&str> {
+        let below = self.below_hand(hand.0, /* with_palm */ true);
+        let named = self.fingers[hand.0].iter().flatten();
         let links =
             (0..self.links.len()).filter(|i| below.contains(i) || named.clone().any(|f| f == i));
         links.map(|i| self.links[i].name.as_str()).collect()
@@ -1726,10 +1728,10 @@ impl Robot {
     /// its fingers (and any object it holds) without its palm. Empty for a hand with none, such as
     /// a suction cup or a bare flange, whose frames below the palm are only frames.
     #[must_use]
-    pub fn finger_links(&self, hand: usize) -> Vec<&str> {
-        let links = match &self.fingers[hand] {
+    pub fn finger_links(&self, hand: Hand) -> Vec<&str> {
+        let links = match &self.fingers[hand.0] {
             Some(named) => named.clone(),
-            None => self.below_hand(hand, /* with_palm */ false),
+            None => self.below_hand(hand.0, /* with_palm */ false),
         };
         links
             .into_iter()
@@ -1750,9 +1752,10 @@ impl Robot {
 
     /// The joints other hands move and hand `hand` does not, sorted: they wait while it works.
     #[cfg(feature = "plan")]
-    pub(crate) fn idle_joints(&self, hand: usize) -> Vec<usize> {
+    pub(crate) fn idle_joints(&self, hand: Hand) -> Vec<usize> {
         let mine = self.hand_joints(hand);
         let mut others: Vec<usize> = (0..self.hands())
+            .map(Hand)
             .filter(|&h| h != hand)
             .flat_map(|h| self.hand_joints(h))
             .filter(|j| !mine.contains(j))
@@ -1777,7 +1780,7 @@ impl Robot {
     /// ([`Qualification::finger_directions`]) it measures something else, such as a camera
     /// bracket's reach, until a frame turned to fit stands in ([`RobotOptions::frames`]).
     #[must_use]
-    pub fn tip(&self, hand: usize) -> f32 {
+    pub fn tip(&self, hand: Hand) -> f32 {
         self.hand_spheres(hand)
             .iter()
             .map(|sphere| sphere.center.z + sphere.radius)
@@ -1831,9 +1834,9 @@ impl Robot {
         });
         Ok(Qualification {
             links,
-            tips: (0..self.hands()).map(|h| self.tip(h)).collect(),
+            tips: (0..self.hands()).map(|h| self.tip(Hand(h))).collect(),
             finger_directions: (0..self.hands())
-                .map(|h| self.finger_direction(h))
+                .map(|h| self.finger_direction(Hand(h)))
                 .collect(),
             massless: massless.map(|(link, _)| link.name.clone()).collect(),
             ignored: self.ignored_pairs(o, meshes_of)?,
@@ -1929,7 +1932,7 @@ impl Robot {
     /// one the collision model was fitted with locked ([`CollisionModel::locked_joints`]): the
     /// calibration moves nothing, and grasps at the loaded opening keep the fingers there; a hold
     /// at another opening relocks them, which [`Robot::relock`] refuses for such a model.
-    pub fn gripper(&self, hand: usize, calibration: &GripperCalibration) -> error::Result<Gripper> {
+    pub fn gripper(&self, hand: Hand, calibration: &GripperCalibration) -> error::Result<Gripper> {
         let GripperCalibration {
             loaded_gap,
             closed_gap,
@@ -1938,7 +1941,7 @@ impl Robot {
             friction,
         } = *calibration;
         let capacity = capacity.unwrap_or(loaded_gap);
-        ensure_input!(hand < self.hands(), "hand {hand} of {}", self.hands());
+        ensure_input!(hand.0 < self.hands(), "hand {} of {}", hand.0, self.hands());
         ensure_input!(
             loaded_gap.is_finite() && loaded_gap > closed_gap && closed_gap >= 0.0,
             "expected a loaded gap above the nonnegative closed gap, got {loaded_gap} and {closed_gap} m"
@@ -1990,7 +1993,7 @@ impl Robot {
     /// `loaded_gap` as loaded, as [`Robot::gripper`] says.
     fn slides(
         &self,
-        hand: usize,
+        hand: Hand,
         loaded_gap: f32,
         capacity: f32,
         closed_gap: f32,
@@ -1999,7 +2002,7 @@ impl Robot {
         if closed_gap > crate::gripper::smallest_gap(capacity) {
             return false;
         }
-        let frame = &self.links[self.ee_links[hand]];
+        let frame = &self.links[self.ee_links[hand.0]];
         let links = self.hand_links(hand);
         if self.links.iter().enumerate().any(|(i, link)| {
             self.sphere_ranges[i][1] > 0
@@ -2018,7 +2021,7 @@ impl Robot {
             .filter(|(_, link)| links.contains(&link.name.as_str()));
         let moving_hand: HashSet<_> = hand_links.flat_map(|(i, _)| ancestors(i)).collect();
         let fk = self.fk(&self.default_q);
-        let into_hand = fk.rot[self.ee_links[hand]].transpose();
+        let into_hand = fk.rot[self.ee_links[hand.0]].transpose();
         let mut displacement = vec![Vec3::ZERO; self.links.len()];
         for link in &self.locked {
             let Some(&end) = closed.get(&link.joint) else {
@@ -2035,7 +2038,7 @@ impl Robot {
             if !moving_hand.contains(&link.link) {
                 continue;
             }
-            if !link.prismatic || ancestors(self.ee_links[hand]).any(|i| i == link.link) {
+            if !link.prismatic || ancestors(self.ee_links[hand.0]).any(|i| i == link.link) {
                 return false;
             }
             let stroke = (end - link.value) * link.curve.0[1];
@@ -2065,15 +2068,15 @@ impl Robot {
     /// ([`Robot::hand_links`]). Placed by a pose of the frame, they are the hand there, whatever
     /// the arm does: what a [`Gripper`]'s grasps hold the hand against ([`Gripper::spheres`]).
     #[must_use]
-    pub fn hand_spheres(&self, hand: usize) -> Vec<HandSphere> {
+    pub fn hand_spheres(&self, hand: Hand) -> Vec<HandSphere> {
         self.hand_spheres_by_link(hand, &self.fk(&self.default_q))
             .into_iter()
             .map(|(_, sphere)| sphere)
             .collect()
     }
 
-    fn hand_spheres_by_link(&self, hand: usize, fk: &Fk) -> Vec<(usize, HandSphere)> {
-        let frame = self.ee_links[hand];
+    fn hand_spheres_by_link(&self, hand: Hand, fk: &Fk) -> Vec<(usize, HandSphere)> {
+        let frame = self.ee_links[hand.0];
         let (rot, pos) = (fk.rot[frame], fk.pos[frame]);
         let links = self.hand_links(hand);
         let fingers = self.finger_links(hand);
@@ -3140,9 +3143,9 @@ impl Robot {
     /// palm rather than the frame, which may lie between the pads at the fingers' middle; and not
     /// along the fingers' longest extent, which for fingers that stand wider apart than they are
     /// long is the way they open.
-    fn finger_direction(&self, hand: usize) -> Option<Vec3> {
+    fn finger_direction(&self, hand: Hand) -> Option<Vec3> {
         let fk = self.fk(&self.default_q);
-        let frame = self.ee_links[hand];
+        let frame = self.ee_links[hand.0];
         let has_spheres = |link: usize| self.sphere_ranges[link][1] > 0;
         let ancestors = |link: usize| std::iter::successors(Some(link), |&l| self.links[l].parent);
         let palm = ancestors(frame).find(|&l| has_spheres(l)).unwrap_or(frame);

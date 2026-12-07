@@ -16,8 +16,8 @@ use anyhow::Result;
 use batchplan::glam::{Quat, Vec3};
 use batchplan::rng::Rng;
 use batchplan::{
-    GripperCalibration, Obstacle, Pick, Place, Pose, Robot, ShapeGraspOptions, TaskOptions,
-    TaskPlan, Trajectory, World,
+    GripperCalibration, Hand, Obstacle, ObstacleId, Pick, Place, Pose, Robot, ShapeGraspOptions,
+    TaskOptions, TaskPlan, Trajectory, World, WorldId,
 };
 use batchplan_demos::{Args, OPEN, RobotMeshes};
 
@@ -163,7 +163,7 @@ fn main() -> Result<()> {
     let count = args.count.unwrap_or(16);
     let robot = batchplan_demos::panda()?;
     // The Panda's pads 8 cm apart as its fingers are held open; closed, they touch.
-    let hand = robot.gripper(0, &GripperCalibration::new(0.08, 0.0, HashMap::new()))?;
+    let hand = robot.gripper(Hand(0), &GripperCalibration::new(0.08, 0.0, HashMap::new()))?;
     let device = args.device(&robot, /* default_gpu */ false)?;
     let mut rng = Rng::new(11);
     let (worlds, spots): (Vec<World>, Vec<Pose>) = (0..count).map(|i| scene(i, &mut rng)).unzip();
@@ -177,11 +177,11 @@ fn main() -> Result<()> {
         .map(|(w, world)| {
             let object = world.obstacles[BOX].placed(Pose::IDENTITY);
             Ok(Pick {
-                support: vec![0],
+                support: vec![ObstacleId(0)],
+                world: WorldId(w),
                 ..Pick::new(
-                    w as u32,
                     robot.default_q(),
-                    BOX,
+                    ObstacleId(BOX),
                     batchplan::grasps(&object, &hand, &ShapeGraspOptions::default())?,
                 )
             })
@@ -195,16 +195,16 @@ fn main() -> Result<()> {
     for (w, outcome) in picked.outcomes.iter().enumerate() {
         let Ok(plans) = outcome else { continue };
         let mut world = worlds[w].clone();
-        let object = world.remove(BOX)?;
+        let object = world.remove(ObstacleId(BOX))?;
         let held = plans[0]
             .held
             .clone()
             .expect("a pick leaves its object held");
         placing_of[w] = Some(places.len());
         places.push(Place {
-            support: vec![0],
+            support: vec![ObstacleId(0)],
+            world: WorldId(after.len()),
             ..Place::new(
-                after.len() as u32,
                 plans[0].end(),
                 held,
                 batchplan::place_poses(&object, spots[w], 8),
@@ -328,7 +328,7 @@ fn main() -> Result<()> {
             Some(e) => {
                 let hand: Vec<[f32; 3]> =
                     e.q.iter()
-                        .map(|q| robot.ee_pose(q, 0).position.to_array())
+                        .map(|q| robot.ee_pose(q, Hand(0)).position.to_array())
                         .collect();
                 rec.log_static(
                     format!("{scene}/hand_path"),

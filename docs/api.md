@@ -115,14 +115,14 @@ Guide: [perception.md](perception.md).
 | `Obstacle::distance(p)` | Signed distance from `p` to the obstacle surface, and its gradient. |
 | `World` | One scene to plan in. Fields: `obstacles`, `touch`, `names`. |
 | `World::new(obstacles)` | A world of `obstacles`, none of which any link may touch. |
-| `World::named(name)` | The indices of the obstacles named `name`, in order: empty where none is, and for `""`, which names nothing. |
+| `World::named(name)` | The obstacles named `name`, in order: empty where none is, and for `""`, which names nothing. |
 | `World::add_body(body, pose)` | Adds `body`'s shapes with its frame at `pose` (`Body::at`), named for the body: as a simulator's body where it is now. |
 | `World::remove(obstacle)` | Takes obstacle `obstacle` out of the world, as a hand picking it up does, and returns it. |
 | `World::always_touching(robot)` | Touches for the links of `robot` that touch an obstacle in every configuration, as the links just above a robot's base rest on the table it stands on: from rest there, every plan's start would collide. |
 | `World::load(path, grids)` | The static collision geometry of a scene file: what the file fixes in place. |
 | `World::bodies(path, grids)` | What a scene file moves as one piece, by name, each body with its collision shapes in its own frame, for a caller that knows where each is now, as a simulator does: `body.at(pose)` gives a world its obstacles. Guide: [bodies that move](perception.md#bodies-that-move). |
 | `Touch` | Links that may touch one obstacle of a `World`, or keep a per-pair clearance bound against it. Fields: `obstacle`, `links`, `clearance`. Guide: [allowed contacts](perception.md#allowed-contacts). |
-| `Touch::new(obstacle, links)` | Lets `links` touch obstacle `obstacle` freely: `Touch::new(0, robot.hand_links(0))`. |
+| `Touch::new(obstacle, links)` | Lets `links` touch obstacle `obstacle` freely: `Touch::new(ObstacleId(0), robot.hand_links(Hand(0)))`. |
 | `Touch::guarded(obstacle, links, clearance)` | Sets a per-pair minimum signed distance `clearance` (meters) between `links` and obstacle `obstacle`: negative or zero for guarded surface sliding (e.g. `-0.004` lets spheres graze 4 mm into a tabletop or rack divider without plunging through it), positive for extra standoff. |
 | `Touch::held(obstacle, hand)` | Lets what hand `hand` holds touch obstacle `obstacle`, as an object rests on what it is set down on: the object of a problem's `holding` (`Held`). Guide: [holding objects](robots.md#holding-objects). |
 | `Touch::held_guarded(obstacle, hand, clearance)` | Sets a per-pair minimum signed distance `clearance` (meters) between what hand `hand` holds and obstacle `obstacle`, as `Touch::guarded` does for a robot link. |
@@ -212,9 +212,9 @@ Guide: [planning.md](planning.md#inverse-kinematics).
 | `IkOptions` | How `solve_ik` searches. Fields: `seeds`, `iterations`, `screening`, `kept`, `damping`, `rotation_weight`, `max_step`, `collision_step`, `collision`, `position_tolerance`, `rotation_tolerance`, `rng_seed`. |
 | `IkOptions::check()` | An `Error::Input` naming the first option `solve_ik` cannot run with, as the call itself returns it: for a host to refuse options when they are set. |
 | `IkProblem` | Target poses for a robot's hands, in one world. Fields: `world`, `targets`, `seed`, `hold`, `holding`, `tool_offsets`. |
-| `IkProblem::new(world, target)` | A one-handed robot's hand at `target` in world `world`, seeded from its default configuration, holding nothing. |
-| `IkProblem::for_held(robot, world, held, target)` | Targets `held`'s object frame at `target` in world `world`, holding `held`. |
-| `IkProblem::for_held_offset(robot, world, held, in_object, target)` | Targets a feature at `in_object` (in `held`'s object frame, such as a mug's spout or a plate's centre) at `target` in world `world`, holding `held`. |
+| `IkProblem::new(target)` | A one-handed robot's hand at `target` in the first world, seeded from its default configuration, holding nothing. |
+| `IkProblem::for_held(robot, held, target)` | Targets `held`'s object frame at `target` in the first world, holding `held`. |
+| `IkProblem::for_held_offset(robot, held, in_object, target)` | Targets a feature at `in_object` (in `held`'s object frame, such as a mug's spout or a plate's centre) at `target` in the first world, holding `held`. |
 | `IkResult` | Per-seed results for `problems`; items are problem-major (`item = problem * seeds + seed`). Fields: `problems`, `dof`, `seeds`, `q`, `position_error`, `rotation_error`, `world_clearance`, `self_clearance`, `success`. |
 | `IkResult::solution(item)` | Item `item`'s configuration. |
 | `IkResult::best(problem)` | The successful seed with the most obstacle clearance. |
@@ -235,10 +235,10 @@ Guide: [planning.md](planning.md#planning-a-path).
 | `PlanOptions::check()` | An `Error::Input` naming the first option `plan` cannot run with, as the call itself returns it, those of its search, shortcuts and goal IK included: for a host to refuse options when they are set. |
 | `trajopt::MAX_HISTORY` | The most steps L-BFGS can remember. |
 | `PlanProblem` | A path from a start to a goal, in one world. Fields: `world`, `start`, `goal`, `start_motion`, `hold`, `constraints`, `holding`, `tool_offsets`. |
-| `PlanProblem::new(world, start, goal)` | From `start` at rest to `goal` in world `world`, every joint free to move, holding nothing: a configuration (`Vec<f32>`, `&[f32]`) or one hand's pose (`Pose`). Guide: [holding objects](robots.md#holding-objects). |
+| `PlanProblem::new(start, goal)` | From `start` at rest to `goal` in the first world, every joint free to move, holding nothing: a configuration (`Vec<f32>`, `&[f32]`) or one hand's pose (`Pose`). Guide: [holding objects](robots.md#holding-objects). |
 | `PlanProblem::with_vertical_approach(robot, half_width, tilt, twist)` | Adds a vertical column around each targeted hand origin in a pose-goal problem. |
-| `PlanProblem::for_held(robot, world, start, held, goal)` | Plans from `start` at rest to place `held`'s object frame at `goal` in world `world`, holding `held`. |
-| `PlanProblem::for_held_offset(robot, world, start, held, in_object, goal)` | Plans from `start` at rest to place a feature at `in_object` (in `held`'s object frame, such as a plate's centre or a mug's spout) at `goal` in world `world`, holding `held`. |
+| `PlanProblem::for_held(robot, start, held, goal)` | Plans from `start` at rest to place `held`'s object frame at `goal` in the first world, holding `held`. |
+| `PlanProblem::for_held_offset(robot, start, held, in_object, goal)` | Plans from `start` at rest to place a feature at `in_object` (in `held`'s object frame, such as a plate's centre or a mug's spout) at `goal` in the first world, holding `held`. |
 | `Goal` | Where a path ends. Variants: `Joints`, `Poses`. |
 | `Goal::joints()` | The configuration of a joint goal, or `None` for a pose goal. |
 | `PlanFailure` | Why a problem of a `PlanResult` has no valid path, the first thing that stopped it. Variants: `StartCollides`, `GoalCollides`, `GoalUnreachable`, `NoPath`, `NoSpline`, `OutOfTime`. Guide: [why a problem failed](planning.md#why-a-problem-failed). |
@@ -258,9 +258,9 @@ Guide: [planning.md](planning.md#planning-a-path).
 | `HandPath` | Another hand's synchronized path in a multi-hand `ToolPath`: its waypoints run in lockstep with the primary hand's, each waypoint `k` reached at the same phase as the primary hand's waypoint `k`. Fields: `hand`, `waypoints`, `tool_offset`, `tolerance`. |
 | `HandPath::new(hand, waypoints)` | Hand `hand` through `waypoints`, targeting its IK frame with full 6-DoF precision. |
 | `ToolPath` | A path for one or more hands to follow synchronously from a start configuration. Fields: `world`, `start`, `hand`, `waypoints`, `also`, `hold`, `holding`, `tool_offset`, `tolerance`. |
-| `ToolPath::new(world, start, hand, waypoints)` | One hand from `start` through `waypoints` in world `world`, holding nothing. |
-| `ToolPath::for_held(world, start, held, waypoints)` | Follows `waypoints` directly on `held`'s object frame in world `world`, holding `held`. |
-| `ToolPath::for_held_offset(world, start, held, in_object, waypoints)` | Follows `waypoints` directly on a feature at `in_object` (in `held`'s object frame, such as a mug's spout or a brush's tip) in world `world`, holding `held`. |
+| `ToolPath::new(start, hand, waypoints)` | One hand from `start` through `waypoints` in the first world, holding nothing. |
+| `ToolPath::for_held(start, held, waypoints)` | Follows `waypoints` directly on `held`'s object frame in the first world, holding `held`. |
+| `ToolPath::for_held_offset(start, held, in_object, waypoints)` | Follows `waypoints` directly on a feature at `in_object` (in `held`'s object frame, such as a mug's spout or a brush's tip) in the first world, holding `held`. |
 | `ToolPathOptions` | How `follow` tracks a path. Fields: `start_limit_tolerance`, `step`, `rotation_step`, `precision`, `rotation_precision`, `resolution`, `iterations`. |
 | `ToolPathOptions::check()` | An `Error::Input` naming the first option `follow` cannot run with, as the call itself returns it: for a host to refuse options when they are set. |
 | `ToolPathResult` | What `follow` did with each path. Fields: `problems`, `fraction`, `stopped`, `paths`, `contacts`. |
@@ -284,9 +284,9 @@ Guide: [planning.md](planning.md#picking-up-and-setting-down).
 | `PickBody` | The body lifted when the hand grasps one part of a larger object. Fields: `shape`, `other_parts`. Guide: [worlds, bodies and other arms](planning.md#worlds-bodies-and-other-arms). |
 | `Pick` | A hand picking up one obstacle of its world. Fields: `world`, `transit_world`, `depart_world`, `start`, `transit`, `hand`, `object`, `body`, `parts`, `grasps`, `also`, `approach`, `lift`, `support`, `constraints`, `enough`, `payload`. Guide: [finger openings](grasps.md#finger-openings). |
 | `Pick::lift_world(departure)` | The world for executing the lift with the returned hold attached. |
-| `Pick::new(world, start, object, grasps)` | Hand 0 picks up `object` of world `world` from `start` by any of `grasps` (holds, or poses held with the fingers as loaded), moving in 10 cm along the hand's z axis and lifting the object 10 cm, off nothing it rests on. |
+| `Pick::new(start, object, grasps)` | Hand 0 picks up `object` of the first world from `start` by any of `grasps` (holds, or poses held with the fingers as loaded), moving in 10 cm along the hand's z axis and lifting the object 10 cm, off nothing it rests on. |
 | `Place` | A hand setting down the object it holds. Fields: `world`, `transit_world`, `depart_world`, `start`, `transit`, `idle`, `held`, `releases`, `lower`, `retreat`, `open`, `enough`, `support`, `onto`, `constraints`. Guide: [onto what another hand holds](planning.md#onto-what-another-hand-holds). |
-| `Place::new(world, start, held, releases)` | Sets `held` down from `start` at any of `releases` (or poses, set down there) in world `world`, lowering it the last 10 cm and backing off 10 cm along the hand's z axis, onto nothing. |
+| `Place::new(start, held, releases)` | Sets `held` down from `start` at any of `releases` (or poses, set down there) in the first world, lowering it the last 10 cm and backing off 10 cm along the hand's z axis, onto nothing. |
 | `TaskOptions` | How `pick`, `place`, `handover` and `turn` solve, follow, plan and time their steps. Fields: `held_spheres`, `ik`, `plan`, `tool_path`, `tool_speed`, `tool_speed_near`, `min_fraction`. |
 | `TaskOptions::check()` | Validates the common task options and the options of each underlying solver. |
 | `TaskStep` | A task's steps, in the order they are checked. Variants: `Start`, `Reach`, `Turn`, `Pull`, `Approach`, `Depart`, `Transit`, `Timing`. |
@@ -303,9 +303,9 @@ Guide: [planning.md](planning.md#picking-up-and-setting-down).
 | `pick(device, worlds, tasks, o)` | Picks up each task's object, trying each of its grasps. |
 | `place(device, worlds, tasks, o)` | Sets down each task's held object, trying each of its releases. |
 | `Pull` | A hand drawing a handle along a line. Fields: `world`, `transit_world`, `start`, `transit`, `hand`, `object`, `grasps`, `approach`, `direction`, `distance`, `constraints`, `enough`. |
-| `Pull::new(world, start, object, grasps, direction, distance)` | Hand 0 grips `object` by any of `grasps`, draws it along the world direction by `distance` meters, then lets go. |
+| `Pull::new(start, object, grasps, direction, distance)` | Hand 0 grips `object` by any of `grasps`, draws it along the world direction by `distance` meters, then lets go. |
 | `Turn` | A hand turning one obstacle of its world about a line, as a knob, a cap, a lever or a valve's wheel turns. Fields: `world`, `transit_world`, `start`, `transit`, `hand`, `object`, `grasps`, `approach`, `screw`, `angle`, `support`, `stays`, `constraints`, `enough`. |
-| `Turn::new(world, start, object, grasps, angle)` | Hand 0 turns `object` of world `world` by `angle` radians about its own z axis, from `start` by any of `grasps`, moving in to the grasp and away from it 10 cm along that axis, the object turning and touching nothing as it turns. |
+| `Turn::new(start, object, grasps, angle)` | Hand 0 turns `object` of the first world by `angle` radians about its own z axis, from `start` by any of `grasps`, moving in to the grasp and away from it 10 cm along that axis, the object turning and touching nothing as it turns. |
 | `turn(device, worlds, tasks, o)` | Turns each task's object by its angle about its screw, trying each of its grasps. Guide: [turning a thing about an axis](turning.md#turning-a-thing-about-an-axis). |
 | `pull(device, worlds, tasks, o)` | Plans each pull from the start through the approach, draw and departure. Guide: [drawing a handle along a line](turning.md#drawing-a-handle-along-a-line). |
 | `HandGrasps` | A second hand's grasps of what a pick's hand picks up (`Pick::also`). Fields: `hand`, `grasps`. Guide: [two hands](planning.md#two-hands). |
@@ -318,7 +318,7 @@ Guide: [planning.md](planning.md#picking-up-and-setting-down).
 | `Held::attachment(robot)` | The object as `robot` holds it, for `Robot::attach`: fixed to the hand's IK frame as the link `"held by hand {hand}"`, its shapes the object, its parts (`Held::parts`) and then what it carries (`Held::carries`), and free to touch the links (`Robot::hand_links`) of every hand that holds it and its `Held::touch_links`. |
 | `Grip` | Another hand's hold of an object a hand holds (`Held::also`). Fields: `hand`, `grasp`. |
 | `Handover` | One hand passing the object it holds to another hand of the same robot: both hands meet with it, the taker moves in to its grasp, and once the taker's gripper closes and the giver's opens, the giver moves off. Fields: `world`, `start`, `held`, `to`, `meetings`, `grasps`, `approach`, `retreat`, `constraints`. |
-| `Handover::new(robot, world, start, held, to)` | `held` passed from its hand to hand `to` from `start` in world `world`: at the meetings `handover_poses` proposes, by the grasps `handover_grasps` gives, the taker moving in 10 cm and the giver backing off 10 cm, each along its z axis. |
+| `Handover::new(robot, start, held, to)` | `held` passed from its hand to hand `to` from `start` in the first world: at the meetings `handover_poses` proposes, by the grasps `handover_grasps` gives, the taker moving in 10 cm and the giver backing off 10 cm, each along its z axis. |
 | `handover(device, worlds, tasks, o)` | Passes each task's held object to the hand that takes it, trying each meeting with each of the taker's grasps: candidate `meeting * grasps.len() + grasp`. Guide: [handing over](planning.md#handing-over). |
 | `handover_grasps(held)` | Grasps for the hand that takes `held`'s object from the hand that holds it, for `Handover::grasps`, in the object's frame. |
 | `MeetingOptions` | How `handover_poses` proposes meetings. Fields: `tilts`. Guide: [handing over](planning.md#handing-over). |
@@ -431,6 +431,9 @@ Guide: [robots.md](robots.md) for poses and frames.
 
 | | |
 |---|---|
+| `Hand` | One of the robot's hands, by its place in `RobotOptions::ee_links`. |
+| `WorldId` | One of the worlds a device uploaded together, by its place in the slice given to `upload`. |
+| `ObstacleId` | One of a world's obstacles, by its place in `World::obstacles`. |
 | `Pose` | A rigid placement: a position, then a rotation about it. Fields: `position`, `rotation`. |
 | `Pose::IDENTITY` | No translation, no rotation. |
 | `Pose::new(position, rotation)` | At `position`, turned by `rotation`. |

@@ -7,8 +7,8 @@ use std::f32::consts::{FRAC_PI_2, PI};
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionWeights, Device, HandConstraint, IkOptions, IkProblem, Obstacle, PlanProblem, Pose,
-    Robot, World,
+    CollisionWeights, Device, Hand, HandConstraint, IkOptions, IkProblem, Obstacle, ObstacleId,
+    PlanProblem, Pose, Robot, World, WorldId,
 };
 use batchplan_data::datagen::PickPlace;
 use glam::{Quat, Vec3};
@@ -28,7 +28,7 @@ include!("../../../examples/common/plan.rs");
 
 /// A table with its top at z = 0, two tall boxes, and a small box to move across the table: the
 /// world and the task. The small box is the world's last obstacle.
-pub fn pick_place_scene(world: u32, rng: &mut Rng) -> (World, PickPlace) {
+pub fn pick_place_scene(world: WorldId, rng: &mut Rng) -> (World, PickPlace) {
     let table = Obstacle::cuboid(Vec3::new(0.4, 0.0, -0.02), Vec3::new(0.7, 0.8, 0.02));
     let mut obstacles = vec![table];
     for side in [-1.0, 1.0] {
@@ -61,9 +61,9 @@ pub fn pick_place_scene(world: u32, rng: &mut Rng) -> (World, PickPlace) {
         World::new(obstacles),
         PickPlace {
             world,
-            object,
+            object: ObstacleId(object),
             place,
-            support: vec![0],
+            support: vec![ObstacleId(0)],
         },
     )
 }

@@ -10,8 +10,8 @@ use std::path::PathBuf;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionModel, CollisionWeights, Device, Distance, Frame, JointLimits, Obstacle, Pose, Robot,
-    RobotOptions, SdfOptions, World,
+    CollisionModel, CollisionWeights, Device, Distance, Frame, Hand, JointLimits, Obstacle,
+    ObstacleId, Pose, Robot, RobotOptions, SdfOptions, World, WorldId,
 };
 use glam::{DAffine3, DMat3, DQuat, DVec3, Quat, Vec3};
 
@@ -440,10 +440,10 @@ fn nonlinear_joint_equalities_follow_their_polynomial_on_every_device() {
     let q: Vec<f32> = (0..400).map(|k| -1.0 + 2.0 * k as f32 / 399.0).collect();
     let cpu = Device::cpu(&robot).unwrap();
     let reference = cpu
-        .evaluate(&cpu.upload(&scene).unwrap(), &vec![0; 400], &q, &w)
+        .evaluate(&cpu.upload(&scene).unwrap(), &vec![WorldId(0); 400], &q, &w)
         .unwrap();
     let cost = |x: f32| {
-        cpu.evaluate(&cpu.upload(&scene).unwrap(), &[0], &[x], &w)
+        cpu.evaluate(&cpu.upload(&scene).unwrap(), &[WorldId(0)], &[x], &w)
             .unwrap()
             .cost[0]
     };
@@ -463,7 +463,7 @@ fn nonlinear_joint_equalities_follow_their_polynomial_on_every_device() {
     match common::gpu(&robot) {
         Ok(gpu) => {
             let e = gpu
-                .evaluate(&gpu.upload(&scene).unwrap(), &vec![0; 400], &q, &w)
+                .evaluate(&gpu.upload(&scene).unwrap(), &vec![WorldId(0); 400], &q, &w)
                 .unwrap();
             for (i, x) in q.iter().enumerate() {
                 let scale = reference.gradient[i].abs().max(1.0);
@@ -554,7 +554,7 @@ fn a_site_names_a_hands_frame() {
         Vec3::new(0.02, 0.0, 0.35),
         Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
     );
-    let (hand, wanted) = (tcp.ee_pose(&q, 0), fore.mul_pose(site));
+    let (hand, wanted) = (tcp.ee_pose(&q, Hand(0)), fore.mul_pose(site));
     assert!(hand.position.distance(wanted.position) < 1e-6, "{hand:?}");
     assert!(
         hand.rotation.dot(wanted.rotation).abs() > 1.0 - 1e-6,
@@ -567,10 +567,10 @@ fn a_site_names_a_hands_frame() {
 
     let tip = Robot::load(&path, &at("tip")).unwrap();
     let wanted = fore.mul_pose(Pose::new(Vec3::new(0.0, 0.0, 0.1), Quat::IDENTITY));
-    assert!(tip.ee_pose(&q, 0).position.distance(wanted.position) < 1e-6);
+    assert!(tip.ee_pose(&q, Hand(0)).position.distance(wanted.position) < 1e-6);
 
     let body = Robot::load(&path, &at("fore")).unwrap();
-    assert!(body.ee_pose(&q, 0).position.distance(fore.position) < 1e-6);
+    assert!(body.ee_pose(&q, Hand(0)).position.distance(fore.position) < 1e-6);
     assert!(
         body.link_pose(&q, "tcp").is_none(),
         "no link for a site not named"
@@ -601,7 +601,10 @@ fn a_frame_the_options_add_stands_on_a_site() {
     )
     .unwrap();
     let on_site = Robot::load(&path, &at(vec![Frame::new("grasp", "tcp", turn)])).unwrap();
-    let (got, wanted) = (on_site.ee_pose(&q, 0), tcp.ee_pose(&q, 0).mul_pose(turn));
+    let (got, wanted) = (
+        on_site.ee_pose(&q, Hand(0)),
+        tcp.ee_pose(&q, Hand(0)).mul_pose(turn),
+    );
     assert!(got.position.distance(wanted.position) < 1e-6, "{got:?}");
     assert!(
         got.rotation.dot(wanted.rotation).abs() > 1.0 - 1e-6,
@@ -637,7 +640,9 @@ fn bodies_excluded_from_contact_do_not_collide() {
     let meeting = |robot: &Robot| -> Vec<[String; 2]> {
         let device = Device::cpu(robot).unwrap();
         let worlds = device.upload(&[World::default()]).unwrap();
-        let contacts = device.contacts(&worlds, &[0], &folded, 0.0).unwrap();
+        let contacts = device
+            .contacts(&worlds, &[WorldId(0)], &folded, 0.0)
+            .unwrap();
         #[expect(
             clippy::wildcard_enum_match_arm,
             reason = "`Contact` is non-exhaustive: a match on it outside its crate needs a wildcard"
@@ -1021,8 +1026,9 @@ fn a_scene_is_its_fixed_world_and_its_bodies_each_thing_once() {
         ("hand", Vec3::new(0.0, 0.5, 0.5)),
     ];
     for (thing, p) in inside {
-        let holding: Vec<usize> = (0..world.obstacles.len())
+        let holding: Vec<ObstacleId> = (0..world.obstacles.len())
             .filter(|&k| world.obstacles[k].distance(p).value < 0.0)
+            .map(ObstacleId)
             .collect();
         assert_eq!(holding, world.named(thing), "{thing}: {:?}", world.names);
     }

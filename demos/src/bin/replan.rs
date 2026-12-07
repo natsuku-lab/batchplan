@@ -16,8 +16,8 @@ use anyhow::Result;
 use batchplan::glam::Vec3;
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionWeights, Device, IkOptions, IkProblem, JointState, Obstacle, PlanOptions, PlanProblem,
-    Pose, Robot, StartMotion, Trajectory, World, Worlds,
+    CollisionWeights, Device, Hand, IkOptions, IkProblem, JointState, Obstacle, PlanOptions,
+    PlanProblem, Pose, Robot, StartMotion, Trajectory, World, WorldId, Worlds,
 };
 use batchplan_demos::{Args, OPEN};
 
@@ -153,11 +153,9 @@ fn main() -> Result<()> {
         if !arrived.is_empty() {
             let goals: Vec<IkProblem> = arrived
                 .iter()
-                .map(|&i| {
-                    IkProblem::new(
-                        i as u32,
-                        batchplan_demos::grasp_target(&worlds[i], &mut rng),
-                    )
+                .map(|&i| IkProblem {
+                    world: WorldId(i),
+                    ..IkProblem::new(batchplan_demos::grasp_target(&worlds[i], &mut rng))
                 })
                 .collect();
             let ik = batchplan::solve_ik(&device, &uploaded, &goals, &IkOptions::default())?;
@@ -169,7 +167,13 @@ fn main() -> Result<()> {
                         Some(goal) => goal,
                         None => ik.best(k)?.to_vec(),
                     };
-                    Some((i, PlanProblem::new(i as u32, now[i].position.clone(), goal)))
+                    Some((
+                        i,
+                        PlanProblem {
+                            world: WorldId(i),
+                            ..PlanProblem::new(now[i].position.clone(), goal)
+                        },
+                    ))
                 })
                 .collect();
             let problems: Vec<PlanProblem> = reaches.iter().map(|(_, p)| p.clone()).collect();
@@ -221,14 +225,14 @@ fn main() -> Result<()> {
                 let tr = m.trajectory.as_ref().expect("a moving robot");
                 let left = tr.duration() - (t - m.began);
                 tr.at(t - m.began + left * rng.range(AHEAD.0, AHEAD.1), &mut state);
-                let center = robot.ee_pose(&state.position, 0).position;
+                let center = robot.ee_pose(&state.position, Hand(0)).position;
                 let last = worlds[i].obstacles.len() - 1;
                 let previous = worlds[i].obstacles[last].clone();
                 worlds[i].obstacles[last] = Obstacle::cuboid(center, BOX);
                 uploaded = device.upload(&worlds)?;
                 let ends = device.evaluate(
                     &uploaded,
-                    &[i as u32, i as u32],
+                    &[WorldId(i), WorldId(i)],
                     &[now[i].position.clone(), m.goal.clone()].concat(),
                     &CollisionWeights::NONE,
                 )?;
@@ -268,7 +272,7 @@ fn main() -> Result<()> {
                 let problems: Vec<PlanProblem> = blocked
                     .iter()
                     .map(|&i| PlanProblem {
-                        world: i as u32,
+                        world: WorldId(i),
                         start: now[i].position.clone(),
                         goal: motions[i].goal.clone().into(),
                         start_motion: Some(StartMotion {
@@ -449,12 +453,17 @@ fn collides_ahead(
     }
     let items = q.len() / robot.dof();
     let eval = device
-        .evaluate(worlds, &vec![i as u32; items], &q, &CollisionWeights::NONE)
+        .evaluate(
+            worlds,
+            &vec![WorldId(i); items],
+            &q,
+            &CollisionWeights::NONE,
+        )
         .expect("a valid batch");
     let hit = (0..items).find(|&k| !eval.collision_free(k))?;
     Some(
         robot
-            .ee_pose(&q[hit * robot.dof()..][..robot.dof()], 0)
+            .ee_pose(&q[hit * robot.dof()..][..robot.dof()], Hand(0))
             .position,
     )
 }
@@ -475,7 +484,7 @@ fn log_path(
         let mut s = from;
         while s <= tr.duration() {
             tr.at(s, &mut state);
-            points.push(robot.ee_pose(&state.position, 0).position.to_array());
+            points.push(robot.ee_pose(&state.position, Hand(0)).position.to_array());
             s += 1.0 / 30.0;
         }
     }

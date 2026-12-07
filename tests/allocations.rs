@@ -16,7 +16,7 @@ use batchplan::{
     AttachedObject, Inertial, JointState, Obstacle, Robot, SphereOptions, TorqueOptions,
 };
 #[cfg(feature = "plan")]
-use batchplan::{Device, PlanOptions, Pose, ServoOptions, ServoStatus, World};
+use batchplan::{Device, Hand, PlanOptions, Pose, ServoOptions, ServoStatus, World, WorldId};
 
 struct Counting;
 
@@ -84,7 +84,7 @@ fn a_normal_servo_step_allocates_as_before_it_named_contacts() {
     let robot = common::panda().unwrap();
     let device = Device::cpu(&robot).unwrap();
     let start = robot.default_q().to_vec();
-    let hand = robot.ee_pose(&start, 0);
+    let hand = robot.ee_pose(&start, Hand(0));
     let wall = Obstacle::cuboid(hand.position + Vec3::new(0.3, 0.0, 0.0), Vec3::splat(0.05));
     let worlds = device.upload(&[World::new(vec![wall])]).unwrap();
     let target = Pose::new(hand.position + Vec3::new(0.0, 0.1, 0.0), hand.rotation);
@@ -93,7 +93,7 @@ fn a_normal_servo_step_allocates_as_before_it_named_contacts() {
         ..JointState::new(robot.dof())
     };
     let o = ServoOptions::default();
-    let step = || batchplan::servo(&device, &worlds, 0, &state, target, &o).unwrap();
+    let step = || batchplan::servo(&device, &worlds, WorldId(0), &state, target, &o).unwrap();
     assert_eq!(step().status, ServoStatus::Normal);
     let made = allocations(|| drop(step()));
     // 32, counted before steps that slow or halt named what for and steps at rest could stall: what

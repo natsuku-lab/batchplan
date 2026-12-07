@@ -560,6 +560,7 @@ mod tests {
     use crate::robot::{Robot, RobotOptions};
     use crate::rrt::{RrtOptions, RrtProblem};
     use crate::trajopt::{PlanOptions, PlanProblem};
+    use crate::types::{Hand, WorldId};
     use crate::world::{Obstacle, World};
 
     fn ur5e() -> Robot {
@@ -616,7 +617,7 @@ mod tests {
             }
         }
         let e = cpu
-            .evaluate(worlds, &item_world, &q, &CollisionWeights::NONE)
+            .evaluate_stored(worlds, &item_world, &q, &CollisionWeights::NONE)
             .unwrap();
         e.world_clearance
             .iter()
@@ -630,7 +631,7 @@ mod tests {
         let mut rng = Rng::new(14);
         let free = |world: &World, q: &[f32]| {
             let worlds = cpu.upload(std::slice::from_ref(world)).unwrap();
-            let e = cpu.evaluate(&worlds, &[0], q, &CollisionWeights::NONE);
+            let e = cpu.evaluate(&worlds, &[WorldId(0)], q, &CollisionWeights::NONE);
             e.unwrap().collision_free(0)
         };
         let table = Obstacle::cuboid(Vec3::new(0.0, 0.0, -0.06), Vec3::new(2.0, 2.0, 0.04));
@@ -661,7 +662,7 @@ mod tests {
                 .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
                 .collect();
             goal[1] = rng.range(-3.0, -0.1);
-            let e = cpu.evaluate(&worlds, &[world], &goal, &CollisionWeights::NONE);
+            let e = cpu.evaluate_stored(&worlds, &[world], &goal, &CollisionWeights::NONE);
             if rrt::distance(&goal, robot.default_q()) > 4.0 && e.unwrap().collision_free(0) {
                 problems.push(RrtProblem {
                     world,
@@ -752,7 +753,10 @@ mod tests {
 
         let planning: Vec<PlanProblem> = problems
             .iter()
-            .map(|p| PlanProblem::new(p.world, p.start.clone(), p.goals[0].clone()))
+            .map(|p| PlanProblem {
+                world: WorldId(p.world as usize),
+                ..PlanProblem::new(p.start.clone(), p.goals[0].clone())
+            })
             .collect();
         let planned = crate::plan(&cpu, &worlds, &planning, &PlanOptions::default()).unwrap();
         for i in reached {
@@ -782,7 +786,7 @@ mod tests {
             .zip(&goal)
             .map(|(a, b)| 0.5 * (a + b))
             .collect();
-        let ball = Obstacle::sphere(robot.ee_pose(&middle, 0).position, 0.02);
+        let ball = Obstacle::sphere(robot.ee_pose(&middle, Hand(0)).position, 0.02);
         let worlds = cpu.upload(&[World::new(vec![ball])]).unwrap();
         let mut over = middle.clone();
         over[1] -= 0.4;
@@ -793,7 +797,7 @@ mod tests {
             ..Default::default()
         };
         let blocked = cpu
-            .evaluate(&worlds, &[0], &middle, &CollisionWeights::NONE)
+            .evaluate(&worlds, &[WorldId(0)], &middle, &CollisionWeights::NONE)
             .unwrap();
         assert!(!blocked.collision_free(0), "the straight line must collide");
         assert!(

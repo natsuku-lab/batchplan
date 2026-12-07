@@ -30,7 +30,8 @@ mod common;
 use batchplan::glam::{Quat, Vec3};
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionModel, Device, JointState, Pose, Robot, RobotOptions, ServoOptions, ServoStatus, World,
+    CollisionModel, Device, Hand, JointState, Pose, Robot, RobotOptions, ServoOptions, ServoStatus,
+    World, WorldId,
 };
 
 type Result<T> = std::result::Result<T, batchplan::Error>;
@@ -55,14 +56,14 @@ enum Kind {
 struct Subject {
     name: &'static str,
     robot: Robot,
-    hand: usize,
+    hand: Hand,
     start: Vec<f32>,
     kind: Kind,
 }
 
 struct Scene {
     name: String,
-    hand: usize,
+    hand: Hand,
     start: JointState,
     target: Pose,
 }
@@ -176,88 +177,94 @@ fn subjects() -> Result<Vec<Subject>> {
         arm(
             "panda",
             panda(5.0, 50.0)?,
-            0,
+            Hand(0),
             panda_start.clone(),
             /* panda */ true,
         ),
         arm(
             "panda-real",
             panda(15.0, 7500.0)?,
-            0,
+            Hand(0),
             panda_start,
             /* panda */ true,
         ),
         arm(
             "ur5e",
             ur5e,
-            0,
+            Hand(0),
             vec![0.2, -1.2, 1.6, -1.9, -1.3, 0.4],
             /* panda */ false,
         ),
         arm(
             "slide",
             chain("slide", slide, rigid)?,
-            0,
+            Hand(0),
             [vec![0.1], bent.clone()].concat(),
             /* panda */ false,
         ),
         arm(
             "follower",
             chain("follower", fixed, follower)?,
-            0,
+            Hand(0),
             bent.clone(),
             /* panda */ false,
         ),
         arm(
             "two-pandas0",
             two.clone(),
-            0,
+            Hand(0),
             two_start.clone(),
             /* panda */ false,
         ),
-        arm("two-pandas1", two, 1, two_start, /* panda */ false),
+        arm(
+            "two-pandas1",
+            two,
+            Hand(1),
+            two_start,
+            /* panda */ false,
+        ),
         // The slide chain with its slide at the end of its travel, the same arm with the slide
         // fixed there, and with the slide's travel shut to that one place: a joint held at rest
         // in the solve is to move the hand as one that is not there.
         arm(
             "slide-end",
             chain("slide-end", slide, rigid)?,
-            0,
+            Hand(0),
             [vec![0.5], bent.clone()].concat(),
             /* panda */ false,
         ),
         arm(
             "slide-fixed",
             chain("slide-fixed", fixed_at_end, rigid)?,
-            0,
+            Hand(0),
             bent.clone(),
             /* panda */ false,
         ),
         arm(
             "slide-pinned",
             chain("slide-pinned", pinned, rigid)?,
-            0,
+            Hand(0),
             [vec![0.5], bent].concat(),
             /* panda */ false,
         ),
         Subject {
             name: "panda-j7",
             robot: wrist,
-            hand: 0,
+            hand: Hand(0),
             start: wrist_start,
             kind: Kind::Wrist,
         },
         Subject {
             name: "panda-finger",
             robot: finger,
-            hand: 0,
+            hand: Hand(0),
             start: finger_start,
             kind: Kind::Finger,
         },
         Subject {
             name: "robotiq",
             robot: gripper,
-            hand: 0,
+            hand: Hand(0),
             start: vec![0.1],
             kind: Kind::Gripper,
         },
@@ -306,7 +313,7 @@ fn moved(from: Pose, to: Pose, dt: f32) -> [f64; 6] {
 }
 
 /// The hand's Jacobian at `q` by central differences of `ee_pose`: 6 rows of one column a joint.
-fn jacobian(robot: &Robot, hand: usize, q: &[f32]) -> Vec<f64> {
+fn jacobian(robot: &Robot, hand: Hand, q: &[f32]) -> Vec<f64> {
     const H: f32 = 1e-3;
     let n = q.len();
     let mut jac = vec![0.0; 6 * n];
@@ -414,7 +421,7 @@ fn damped(jac: &[f64], twist: &[f64; 6], damping: f64) -> Vec<f64> {
 /// Where a plain damped least-squares servo of the example's own, at `servo`'s default options,
 /// its joints within their velocity limits and ranges and nothing else, leaves the hand after
 /// `steps` steps toward `target`: a stand-in for where `servo` ends, the same in every build.
-fn kinematic_end(robot: &Robot, hand: usize, start: &[f32], target: Pose, steps: usize) -> Pose {
+fn kinematic_end(robot: &Robot, hand: Hand, start: &[f32], target: Pose, steps: usize) -> Pose {
     let o = ServoOptions::default();
     let mut q = start.to_vec();
     for _ in 0..steps {
@@ -447,11 +454,11 @@ fn arm_scenes(s: &Subject, panda: bool) -> Vec<Scene> {
         start,
         target,
     };
-    let at = robot.ee_pose(&s.start, hand);
+    let at = robot.ee_pose(&s.start, Hand(hand.0));
     let flat = Vec3::new(at.position.x, at.position.y, 0.0);
     let out = flat.try_normalize().unwrap_or(Vec3::X);
     let far = Pose::new(at.position + 1.5 * out, at.rotation);
-    let stretched = kinematic_end(robot, hand, &s.start, far, 4000);
+    let stretched = kinematic_end(robot, Hand(hand.0), &s.start, far, 4000);
     let reach_out = stretched.position.length();
     let mut scenes = vec![
         scene("far", at_rest(s.start.clone()), far),
@@ -479,9 +486,13 @@ fn arm_scenes(s: &Subject, panda: bool) -> Vec<Scene> {
         (0..n).all(|j| {
             let (lo, hi) = sample(j);
             range(robot, j).is_none() || (q[j] > lo && q[j] < hi)
-        }) && robot.ee_pose(q, hand).position.length() < 0.8 * reach_out
+        }) && robot.ee_pose(q, Hand(hand.0)).position.length() < 0.8 * reach_out
     };
-    let weakest = |q: &[f32]| eig6(gram(&jacobian(robot, hand, q))).0[0].max(0.0).sqrt();
+    let weakest = |q: &[f32]| {
+        eig6(gram(&jacobian(robot, Hand(hand.0), q))).0[0]
+            .max(0.0)
+            .sqrt()
+    };
     let mut best = (f64::INFINITY, s.start.clone());
     for _ in 0..20_000 {
         let q: Vec<f32> = (0..n)
@@ -515,7 +526,7 @@ fn arm_scenes(s: &Subject, panda: bool) -> Vec<Scene> {
             scale = (scale * 0.998f32).max(1e-4);
         }
     }
-    let (values, vectors) = eig6(gram(&jacobian(robot, hand, &best.1)));
+    let (values, vectors) = eig6(gram(&jacobian(robot, Hand(hand.0), &best.1)));
     let u: [f32; 6] = std::array::from_fn(|r| vectors[r][0] as f32);
     println!(
         "# {} singular: singular values {:?} at {:?}, weakest twist {u:?}; stretched {reach_out} \
@@ -532,12 +543,12 @@ fn arm_scenes(s: &Subject, panda: bool) -> Vec<Scene> {
                 .map(|j| clamp(robot, j, best.1[j] + by * w[j] / norm))
                 .collect()
         };
-        let target = robot.ee_pose(&side(0.3), hand);
+        let target = robot.ee_pose(&side(0.3), Hand(hand.0));
         scenes.push(scene(&format!("through{k}"), at_rest(side(-0.3)), target));
     }
     // From beside it, 0.3 along the twist its Jacobian gives least, each way.
     let beside: Vec<f32> = best.1.iter().map(|v| v + rng.range(-0.03, 0.03)).collect();
-    let from = robot.ee_pose(&beside, hand);
+    let from = robot.ee_pose(&beside, Hand(hand.0));
     for (name, by) in [("along+", 0.3f32), ("along-", -0.3)] {
         let target = Pose::new(
             from.position + by * Vec3::new(u[0], u[1], u[2]),
@@ -546,7 +557,7 @@ fn arm_scenes(s: &Subject, panda: bool) -> Vec<Scene> {
         scenes.push(scene(name, at_rest(beside.clone()), target));
     }
     // Moving outward at 0.1 m/s, then sent 5 cm back the other way.
-    let jac = jacobian(robot, hand, &s.start);
+    let jac = jacobian(robot, Hand(hand.0), &s.start);
     let outward = [out.x, out.y, out.z, 0.0, 0.0, 0.0].map(|v| f64::from(v) * 0.1);
     let qdot = damped(&jac, &outward, 1e-3);
     let moving = JointState {
@@ -587,7 +598,7 @@ fn scenes(s: &Subject) -> Vec<Scene> {
         Kind::Arm { panda } => arm_scenes(s, panda),
         Kind::Wrist => {
             let (q, upper) = (s.start[0], robot.upper()[0]);
-            let at = pose(q, 0);
+            let at = pose(q, Hand(0));
             // Three radians about the hand's own axis: past the end of the joint's range.
             let past = Pose::new(at.position, at.rotation * Quat::from_rotation_z(3.0));
             // A tenth short of the end, turning toward it at the angular cap.
@@ -598,36 +609,51 @@ fn scenes(s: &Subject) -> Vec<Scene> {
             };
             let up = Pose::new(at.position + Vec3::new(0.0, 0.0, 0.1), at.rotation);
             vec![
-                one("range-end", 0, at_rest(s.start.clone()), past),
-                one("range-end-back", 0, braking, pose(upper - 0.6, 0)),
-                one("wrist-up", 0, at_rest(s.start.clone()), up),
+                one("range-end", Hand(0), at_rest(s.start.clone()), past),
+                one(
+                    "range-end-back",
+                    Hand(0),
+                    braking,
+                    pose(upper - 0.6, Hand(0)),
+                ),
+                one("wrist-up", Hand(0), at_rest(s.start.clone()), up),
             ]
         }
         Kind::Finger => {
-            let at = pose(s.start[0], 0);
+            let at = pose(s.start[0], Hand(0));
             let ahead = Pose::new(at.position + Vec3::new(0.05, 0.0, 0.0), at.rotation);
             // Two centimeters past closed.
-            let closed = pose(0.0, 1);
+            let closed = pose(0.0, Hand(1));
             let past = Pose::new(
-                closed.position + (closed.position - pose(0.02, 1).position),
+                closed.position + (closed.position - pose(0.02, Hand(1)).position),
                 closed.rotation,
             );
             vec![
-                one("finger-hand", 0, at_rest(s.start.clone()), ahead),
-                one("finger-in", 1, at_rest(s.start.clone()), pose(0.02, 1)),
-                one("finger-past", 1, at_rest(s.start.clone()), past),
+                one("finger-hand", Hand(0), at_rest(s.start.clone()), ahead),
+                one(
+                    "finger-in",
+                    Hand(1),
+                    at_rest(s.start.clone()),
+                    pose(0.02, Hand(1)),
+                ),
+                one("finger-past", Hand(1), at_rest(s.start.clone()), past),
             ]
         }
         Kind::Gripper => {
             let upper = robot.upper()[0];
-            let end = pose(upper, 0);
+            let end = pose(upper, Hand(0));
             let past = Pose::new(
-                end.position + 2.0 * (end.position - pose(upper - 0.05, 0).position),
+                end.position + 2.0 * (end.position - pose(upper - 0.05, Hand(0)).position),
                 end.rotation,
             );
             vec![
-                one("tip-in", 0, at_rest(s.start.clone()), pose(0.2, 0)),
-                one("tip-past", 0, at_rest(s.start.clone()), past),
+                one(
+                    "tip-in",
+                    Hand(0),
+                    at_rest(s.start.clone()),
+                    pose(0.2, Hand(0)),
+                ),
+                one("tip-past", Hand(0), at_rest(s.start.clone()), past),
             ]
         }
     }
@@ -684,7 +710,7 @@ fn run(
         least = least.min(error);
         low = low.min(error);
         growth = growth.max(error - low);
-        let step = batchplan::servo(device, worlds, 0, &state, scene.target, o)?;
+        let step = batchplan::servo(device, worlds, WorldId(0), &state, scene.target, o)?;
         let out = step.state;
         let given = moved(from, robot.ee_pose(&out.position, scene.hand), o.dt);
         speed = speed.max(given[..3].iter().map(|v| v * v).sum::<f64>().sqrt());
@@ -783,7 +809,7 @@ fn main() -> Result<()> {
                 "# {} {} hand {}: from {:?} at {:?}, to {:?} {:?}",
                 subject.name,
                 scene.name,
-                scene.hand,
+                scene.hand.0,
                 scene.start.position,
                 scene.start.velocity,
                 scene.target.position,

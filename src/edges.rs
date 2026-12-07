@@ -467,6 +467,7 @@ mod tests {
     use crate::device::{self, Device};
     use crate::rng::Rng;
     use crate::robot::{CollisionModel, Robot, RobotOptions};
+    use crate::types::WorldId;
     use crate::world::{Obstacle, World};
 
     fn panda() -> Robot {
@@ -584,7 +585,7 @@ mod tests {
                             state(a, b, m + 1, total, out);
                         }
                         let clear = device
-                            .clearance(&worlds, &vec![query.world; total], &q)
+                            .clearance(&worlds, &vec![WorldId(query.world as usize); total], &q)
                             .unwrap();
                         clear
                             .into_iter()
@@ -626,7 +627,7 @@ mod tests {
         };
         let cpu = Device::cpu(&robot).unwrap();
         let probe = cpu.upload(&[ball(0.0)]).unwrap();
-        let touching = cpu.clearance(&probe, &[0], &q).unwrap()[0].world;
+        let touching = cpu.clearance(&probe, &[WorldId(0)], &q).unwrap()[0].world;
         let world = ball(0.008 - touching);
         let near: Vec<f32> = q.iter().map(|v| v + 1e-3).collect();
         let far: Vec<f32> = q.iter().map(|v| v + 2.0).collect();
@@ -653,7 +654,7 @@ mod tests {
         ];
         for device in devices(&robot) {
             let worlds = device.upload(std::slice::from_ref(&world)).unwrap();
-            let clear = device.clearance(&worlds, &[0], &q).unwrap()[0].world;
+            let clear = device.clearance(&worlds, &[WorldId(0)], &q).unwrap()[0].world;
             assert!(
                 clear > 0.005 && clear < 0.01,
                 "{}: the edge should pass 5-10 mm from the ball, not {clear}",

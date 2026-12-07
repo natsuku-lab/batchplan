@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use batchplan::rng::Rng;
-use batchplan::{Device, IkOptions, IkProblem, PlanOptions, PlanProblem, World};
+use batchplan::{Device, IkOptions, IkProblem, PlanOptions, PlanProblem, World, WorldId};
 
 fn main() -> Result<()> {
     let count: usize = std::env::args().nth(1).map_or(Ok(512), |a| a.parse())?;
@@ -20,7 +20,10 @@ fn main() -> Result<()> {
     let ik_problems: Vec<IkProblem> = worlds
         .iter()
         .enumerate()
-        .map(|(i, w)| IkProblem::new(i as u32, common::grasp_target(w, &mut rng)))
+        .map(|(i, w)| IkProblem {
+            world: WorldId(i),
+            ..IkProblem::new(common::grasp_target(w, &mut rng))
+        })
         .collect();
 
     let mut devices = vec![];
@@ -55,7 +58,10 @@ fn main() -> Result<()> {
         let ik_time = t.elapsed().as_secs_f64();
         let problems: Vec<PlanProblem> = ik
             .solved()
-            .map(|s| PlanProblem::new(s.problem.world, robot.default_q(), s.solution))
+            .map(|s| PlanProblem {
+                world: s.problem.world,
+                ..PlanProblem::new(robot.default_q(), s.solution)
+            })
             .collect();
 
         let t = Instant::now();

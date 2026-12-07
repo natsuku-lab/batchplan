@@ -1446,6 +1446,7 @@ impl Search for Connect<'_> {
 mod tests {
     use super::*;
     use crate::rng::Rng;
+    use crate::types::{Hand, WorldId};
 
     /// `next` counts each base's digits up rather than dividing them out: its points must be
     /// `point`'s bit for bit, across carries and from the starts seeds give.
@@ -1530,10 +1531,10 @@ mod tests {
             .zip(&goal)
             .map(|(a, b)| 0.5 * (a + b))
             .collect();
-        let ball = Obstacle::sphere(robot.ee_pose(&middle, 0).position, 0.02);
+        let ball = Obstacle::sphere(robot.ee_pose(&middle, Hand(0)).position, 0.02);
         let worlds = cpu.upload(&[World::new(vec![ball])]).unwrap();
         let blocked = cpu
-            .evaluate(&worlds, &[0], &middle, &CollisionWeights::NONE)
+            .evaluate(&worlds, &[WorldId(0)], &middle, &CollisionWeights::NONE)
             .unwrap();
         assert!(!blocked.collision_free(0), "the straight line must collide");
         let problem = RrtProblem {

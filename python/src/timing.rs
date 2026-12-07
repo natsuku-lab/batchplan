@@ -71,7 +71,7 @@ value_class! {
     /// `Trajectory.with_hand_speed` and `time`. `math.inf` leaves one uncapped.
     HandSpeed(batchplan::HandSpeed) {
         /// The hand, as `Robot.ee_pose` numbers them.
-        hand: usize,
+        hand: batchplan::Hand,
         /// The largest speed of the capped frame (`tool_offset`), meters per second.
         linear: f32,
         /// The largest rate at which it turns, radians per second.
@@ -98,7 +98,7 @@ value_class! {
             tool_offset: Option<&Pose>,
         ) -> Self {
             Self(batchplan::HandSpeed {
-                hand,
+                hand: batchplan::Hand(hand),
                 linear,
                 angular,
                 near: near.map(|near| near.0),

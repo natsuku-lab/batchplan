@@ -17,9 +17,10 @@ use batchplan::glam::{Quat, Vec3};
 use batchplan::rng::Rng;
 use batchplan::{
     AttachedObject, CollisionModel, CollisionWeights, Contact, Device, Error, FollowStatus,
-    Follower, FollowerOptions, HandConstraint, HandSpeed, Held, JointState, Keeps, Obstacle,
-    PlanOptions, PlanProblem, Pose, Robot, RobotOptions, RrtOptions, SdfGrid, ServoOptions,
-    ServoStatus, SphereOptions, ToolPath, ToolPathOptions, Trajectory, World, Worlds,
+    Follower, FollowerOptions, Hand, HandConstraint, HandSpeed, Held, JointState, Keeps, Obstacle,
+    ObstacleId, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, RrtOptions, SdfGrid,
+    ServoOptions, ServoStatus, SphereOptions, ToolPath, ToolPathOptions, Trajectory, World,
+    WorldId, Worlds,
 };
 
 const DT: f32 = 0.02;
@@ -44,7 +45,7 @@ fn sweep(robot: &Robot, device: &Device) -> Trajectory {
 
 fn sweep_at(robot: &Robot, device: &Device, speed: f32) -> Trajectory {
     let worlds = device.upload(&[World::default()]).unwrap();
-    let problem = PlanProblem::new(0, FROM.to_vec(), TO.to_vec());
+    let problem = PlanProblem::new(FROM.to_vec(), TO.to_vec());
     let plans = batchplan::plan(device, &worlds, &[problem], &PlanOptions::default()).unwrap();
     Trajectory::try_new(robot, plans.best(0).expect("a free sweep plans"), speed).unwrap()
 }
@@ -60,13 +61,13 @@ fn box_at(robot: &Robot, trajectory: &Trajectory, t: f32) -> Obstacle {
     let mut state = JointState::new(robot.dof());
     trajectory.at(t, &mut state);
     Obstacle::cuboid(
-        robot.ee_pose(&state.position, 0).position,
+        robot.ee_pose(&state.position, Hand(0)).position,
         Vec3::splat(0.05),
     )
 }
 
 /// Whether `contacts` name a link against obstacle `obstacle`, and nothing else.
-fn names(contacts: &[Contact], obstacle: usize) -> bool {
+fn names(contacts: &[Contact], obstacle: ObstacleId) -> bool {
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "`Contact` is non-exhaustive: a match on it outside its crate needs a wildcard"
@@ -84,7 +85,7 @@ fn names(contacts: &[Contact], obstacle: usize) -> bool {
 
 fn clear(device: &Device, worlds: &Worlds, q: &[f32]) -> bool {
     let e = device
-        .evaluate(worlds, &[0], q, &CollisionWeights::NONE)
+        .evaluate(worlds, &[WorldId(0)], q, &CollisionWeights::NONE)
         .unwrap();
     e.collision_free(0)
 }
@@ -109,7 +110,7 @@ fn replans_around_a_box(lead: f32) {
     let duration = first.duration();
     let o = FollowerOptions { lead, ..replans() };
     let budget = o.budget;
-    let mut follower = Follower::try_new(&robot, 0, first.clone(), 0.0, o).unwrap();
+    let mut follower = Follower::try_new(&robot, WorldId(0), first.clone(), 0.0, o).unwrap();
     let mut worlds = device.upload(&[World::default()]).unwrap();
     let inserted = 0.3 * duration;
     let (mut replanned, mut statuses) = (None, vec![]);
@@ -190,7 +191,7 @@ fn with_no_time_to_replan_the_robot_stops_before_the_box() {
             budget: duration,
             ..replans()
         };
-        let mut follower = Follower::try_new(&robot, 0, first.clone(), 0.0, o).unwrap();
+        let mut follower = Follower::try_new(&robot, WorldId(0), first.clone(), 0.0, o).unwrap();
         let mut worlds = device.upload(&[World::default()]).unwrap();
         let inserted = 0.2 * duration;
         let (mut t, mut statuses, mut stop) = (0.0, vec![], None);
@@ -208,7 +209,7 @@ fn with_no_time_to_replan_the_robot_stops_before_the_box() {
             );
             // Every tick of the stop names the box it is for.
             if let FollowStatus::Stopping { contacts } = &tick.status {
-                assert!(names(contacts, 0), "{contacts:?}");
+                assert!(names(contacts, ObstacleId(0)), "{contacts:?}");
                 stop.get_or_insert_with(|| (follower.trajectory().clone(), tick.state.clone()));
             }
             statuses.push(tick.status.clone());
@@ -244,7 +245,7 @@ fn servo_until(
     let (mut states, mut statuses, mut contacts) = (vec![state.clone()], vec![], vec![]);
     let mut still = 0;
     for _ in 0..steps {
-        let step = batchplan::servo(device, worlds, 0, &state, target, &o).unwrap();
+        let step = batchplan::servo(device, worlds, WorldId(0), &state, target, &o).unwrap();
         state = step.state;
         states.push(state.clone());
         statuses.push(step.status.clone());
@@ -293,7 +294,7 @@ fn within_limits(robot: &Robot, states: &[JointState], dt: f32) {
 fn servo_toward_a_wall(robot: &Robot) {
     let device = Device::cpu(robot).unwrap();
     let start = robot.default_q().to_vec();
-    let hand = robot.ee_pose(&start, 0);
+    let hand = robot.ee_pose(&start, Hand(0));
     let target = Pose::new(hand.position + Vec3::new(0.4, 0.0, 0.0), hand.rotation);
     let wall = Obstacle::cuboid(
         hand.position + Vec3::new(0.25, 0.0, 0.0),
@@ -301,7 +302,7 @@ fn servo_toward_a_wall(robot: &Robot) {
     );
     let worlds = device.upload(&[World::new(vec![wall])]).unwrap();
     let e = device
-        .evaluate(&worlds, &[0], &start, &CollisionWeights::NONE)
+        .evaluate(&worlds, &[WorldId(0)], &start, &CollisionWeights::NONE)
         .unwrap();
     assert!(
         e.world_clearance[0] > 0.05,
@@ -327,7 +328,9 @@ fn servo_toward_a_wall(robot: &Robot) {
     for (k, s) in states.iter().enumerate() {
         assert!(clear(&device, &worlds, &s.position), "step {k} collides");
     }
-    let reached = robot.ee_pose(&states.last().unwrap().position, 0).position;
+    let reached = robot
+        .ee_pose(&states.last().unwrap().position, Hand(0))
+        .position;
     assert!(
         reached.x > hand.position.x + 0.03,
         "it moved toward the wall: {reached}"
@@ -342,7 +345,7 @@ fn servo_toward_a_wall(robot: &Robot) {
         if slowed(status) {
             let named = matches!(
                 contacts.first(),
-                Some(Contact::World { link, obstacle: 0, distance })
+                Some(Contact::World { link, obstacle: ObstacleId(0), distance })
                     if link.starts_with("panda_") && *distance < o.slow_within
             );
             assert!(named, "step {k}, {status:?}: {contacts:?}");
@@ -355,9 +358,14 @@ fn servo_toward_a_wall(robot: &Robot) {
     let mut near = 0;
     for _ in 0..20 {
         let e = device
-            .evaluate(&worlds, &[0], &state.position, &CollisionWeights::NONE)
+            .evaluate(
+                &worlds,
+                &[WorldId(0)],
+                &state.position,
+                &CollisionWeights::NONE,
+            )
             .unwrap();
-        let step = batchplan::servo(&device, &worlds, 0, &state, hand, &o).unwrap();
+        let step = batchplan::servo(&device, &worlds, WorldId(0), &state, hand, &o).unwrap();
         if e.world_clearance[0] < o.slow_within {
             near += 1;
             assert_eq!(step.status, ServoStatus::Normal);
@@ -390,7 +398,7 @@ fn servo_reaches_a_free_target_within_the_limits() {
     let device = Device::cpu(&robot).unwrap();
     let worlds = device.upload(&[World::default()]).unwrap();
     let start = robot.default_q().to_vec();
-    let hand = robot.ee_pose(&start, 0);
+    let hand = robot.ee_pose(&start, Hand(0));
     let target = Pose::new(
         hand.position + Vec3::new(0.06, -0.05, -0.04),
         Quat::from_rotation_z(0.2) * hand.rotation,
@@ -398,7 +406,7 @@ fn servo_reaches_a_free_target_within_the_limits() {
     let (states, statuses, _) = servo_until(&device, &worlds, &start, target, 4000);
     assert_eq!(statuses.last(), Some(&ServoStatus::Arrived));
     assert!(!statuses.contains(&ServoStatus::Stalled), "{statuses:?}");
-    let reached = robot.ee_pose(&states.last().unwrap().position, 0);
+    let reached = robot.ee_pose(&states.last().unwrap().position, Hand(0));
     assert!(reached.position.distance(target.position) < 1e-3);
     within_limits(&robot, &states, ServoOptions::default().dt);
 }
@@ -409,7 +417,7 @@ fn servo_turns_the_shorter_way_whichever_sign_the_target_quaternion_has() {
     let device = Device::cpu(&robot).unwrap();
     let worlds = device.upload(&[World::default()]).unwrap();
     let start = robot.default_q().to_vec();
-    let hand = robot.ee_pose(&start, 0);
+    let hand = robot.ee_pose(&start, Hand(0));
     let turn = Quat::from_rotation_z(0.2) * hand.rotation;
     // The same rotation as `turn`, written as the quaternion of the other sign.
     let target = Pose::new(hand.position, -turn);
@@ -421,7 +429,7 @@ fn servo_turns_the_shorter_way_whichever_sign_the_target_quaternion_has() {
     assert_eq!(statuses.last(), Some(&ServoStatus::Arrived));
     for (k, s) in states.iter().enumerate() {
         let angle = robot
-            .ee_pose(&s.position, 0)
+            .ee_pose(&s.position, Hand(0))
             .rotation
             .angle_between(hand.rotation);
         assert!(
@@ -437,7 +445,7 @@ fn servo_brakes_a_joint_before_the_end_of_its_range() {
     let device = Device::cpu(&robot).unwrap();
     let worlds = device.upload(&[World::default()]).unwrap();
     let start = robot.default_q().to_vec();
-    let hand = robot.ee_pose(&start, 0);
+    let hand = robot.ee_pose(&start, Hand(0));
     // Three radians about the hand's own axis: past the end of the last joint's range.
     let target = Pose::new(hand.position, hand.rotation * Quat::from_rotation_z(3.0));
     let (states, _, _) = servo_until(&device, &worlds, &start, target, 1500);
@@ -461,7 +469,7 @@ fn servo_stalls_short_of_a_target_out_of_reach_and_stays_stalled() {
     let device = Device::cpu(&robot).unwrap();
     let worlds = device.upload(&[World::default()]).unwrap();
     let start = robot.default_q().to_vec();
-    let hand = robot.ee_pose(&start, 0);
+    let hand = robot.ee_pose(&start, Hand(0));
     let target = Pose::new(hand.position + Vec3::new(1.5, 0.0, 0.0), hand.rotation);
     let o = ServoOptions::default();
     let mut state = JointState {
@@ -472,7 +480,7 @@ fn servo_stalls_short_of_a_target_out_of_reach_and_stays_stalled() {
     // Stretched out after about 7 s, its joints give the hand a falling share of the motion asked,
     // under a hundredth after about 13 s, while it still creeps on.
     for _ in 0..2000 {
-        let step = batchplan::servo(&device, &worlds, 0, &state, target, &o).unwrap();
+        let step = batchplan::servo(&device, &worlds, WorldId(0), &state, target, &o).unwrap();
         state = step.state.clone();
         states.push(state.clone());
         steps.push(step);
@@ -512,7 +520,7 @@ fn servo_stalls_where_only_a_joint_at_its_range_end_could_turn_the_hand() {
     let (robot, start) = panda_moving_only(&["panda_joint7"]);
     let device = Device::cpu(&robot).unwrap();
     let worlds = device.upload(&[World::default()]).unwrap();
-    let hand = robot.ee_pose(&start, 0);
+    let hand = robot.ee_pose(&start, Hand(0));
     // Three radians about the hand's own axis: past the end of the joint's range.
     let target = Pose::new(hand.position, hand.rotation * Quat::from_rotation_z(3.0));
     assert!(
@@ -551,7 +559,7 @@ fn servo_from_rest_toward_a_reachable_target_is_not_stalled() {
     let device = Device::cpu(&robot).unwrap();
     let worlds = device.upload(&[World::default()]).unwrap();
     let start = robot.default_q().to_vec();
-    let hand = robot.ee_pose(&start, 0);
+    let hand = robot.ee_pose(&start, Hand(0));
     let target = Pose::new(
         hand.position + Vec3::new(0.06, -0.05, -0.04),
         Quat::from_rotation_z(0.2) * hand.rotation,
@@ -566,7 +574,7 @@ fn servo_from_rest_toward_a_reachable_target_is_not_stalled() {
             ..JointState::new(robot.dof())
         };
         for k in 0..10 {
-            let step = batchplan::servo(&device, &worlds, 0, &state, target, &o).unwrap();
+            let step = batchplan::servo(&device, &worlds, WorldId(0), &state, target, &o).unwrap();
             assert_eq!(step.status, ServoStatus::Normal, "dt {dt}, step {k}");
             let speed = step
                 .state
@@ -609,7 +617,7 @@ fn servo_turned_back_while_braking_into_a_range_end_is_not_stalled() {
     let (robot, start) = panda_moving_only(&["panda_joint7"]);
     let device = Device::cpu(&robot).unwrap();
     let worlds = device.upload(&[World::default()]).unwrap();
-    let hand = robot.ee_pose(&start, 0);
+    let hand = robot.ee_pose(&start, Hand(0));
     let ahead = Pose::new(hand.position, hand.rotation * Quat::from_rotation_z(3.0));
     let back = Pose::new(hand.position, hand.rotation * Quat::from_rotation_z(-0.5));
     let o = ServoOptions::default();
@@ -620,7 +628,7 @@ fn servo_turned_back_while_braking_into_a_range_end_is_not_stalled() {
     for _ in 0..470 {
         let last = states.last().unwrap();
         states.push(
-            batchplan::servo(&device, &worlds, 0, last, ahead, &o)
+            batchplan::servo(&device, &worlds, WorldId(0), last, ahead, &o)
                 .unwrap()
                 .state,
         );
@@ -640,7 +648,7 @@ fn servo_turned_back_while_braking_into_a_range_end_is_not_stalled() {
         let mut state = states[k].clone();
         let mut statuses = vec![];
         for _ in 0..3000 {
-            let step = batchplan::servo(&device, &worlds, 0, &state, back, &o).unwrap();
+            let step = batchplan::servo(&device, &worlds, WorldId(0), &state, back, &o).unwrap();
             state = step.state;
             statuses.push(step.status);
             if statuses.last() == Some(&ServoStatus::Arrived) {
@@ -675,14 +683,15 @@ fn servo_without_damping_stalls_where_the_joints_cannot_move_the_hand() {
         let (robot, start) = panda_moving_only(&[joint]);
         let device = Device::cpu(&robot).unwrap();
         let worlds = device.upload(&[World::default()]).unwrap();
-        let hand = robot.ee_pose(&start, 0);
+        let hand = robot.ee_pose(&start, Hand(0));
         let target = Pose::new(hand.position + toward, hand.rotation);
         let mut state = JointState {
             position: start,
             ..JointState::new(1)
         };
         for k in 0..200 {
-            let step = batchplan::servo(&device, &worlds, 0, &state, target, &undamped).unwrap();
+            let step =
+                batchplan::servo(&device, &worlds, WorldId(0), &state, target, &undamped).unwrap();
             assert_eq!(step.status, ServoStatus::Stalled, "{joint}, step {k}");
             state = step.state;
         }
@@ -705,14 +714,14 @@ fn a_step_slowed_for_an_obstacle_lists_it_and_not_the_robots_own_links() {
             .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
             .collect();
         let near = device
-            .contacts(&free, &[0], &q, o.slow_within)
+            .contacts(&free, &[WorldId(0)], &q, o.slow_within)
             .unwrap()
             .remove(0);
         let apart = |c: &Contact| own(c) && c.distance() > 0.004;
         if near.is_empty() || !near.iter().all(apart) {
             continue;
         }
-        let hand = robot.ee_pose(&q, 0);
+        let hand = robot.ee_pose(&q, Hand(0));
         let ahead = hand.rotation * Vec3::Z;
         let ball = Obstacle::sphere(hand.position + ahead * 0.12, 0.02);
         let target = Pose::new(hand.position + ahead * 0.42, hand.rotation);
@@ -727,10 +736,10 @@ fn a_step_slowed_for_an_obstacle_lists_it_and_not_the_robots_own_links() {
         let mut exercised = false;
         let mut slowing = vec![];
         for _ in 0..300 {
-            let step = batchplan::servo(&device, &worlds, 0, &state, target, &o).unwrap();
+            let step = batchplan::servo(&device, &worlds, WorldId(0), &state, target, &o).unwrap();
             if matches!(step.status, ServoStatus::Slowing { .. }) {
                 let at = device
-                    .contacts(&worlds, &[0], &state.position, o.slow_within)
+                    .contacts(&worlds, &[WorldId(0)], &state.position, o.slow_within)
                     .unwrap();
                 exercised |= at[0].iter().any(own);
                 slowing.push(step.contacts.clone());
@@ -741,7 +750,13 @@ fn a_step_slowed_for_an_obstacle_lists_it_and_not_the_robots_own_links() {
             continue;
         }
         for contacts in &slowing {
-            let ball_first = matches!(contacts.first(), Some(Contact::World { obstacle: 0, .. }));
+            let ball_first = matches!(
+                contacts.first(),
+                Some(Contact::World {
+                    obstacle: ObstacleId(0),
+                    ..
+                })
+            );
             assert!(ball_first && !contacts.iter().any(own), "{contacts:?}");
         }
         return;
@@ -767,18 +782,18 @@ fn a_step_halted_by_the_robots_own_links_lists_them() {
             q.collect::<Vec<f32>>()
         })
         .find(|q| {
-            let e = device.evaluate(&worlds, &[0], q, &CollisionWeights::NONE);
+            let e = device.evaluate(&worlds, &[WorldId(0)], q, &CollisionWeights::NONE);
             e.unwrap().self_clearance[0] <= 0.0
         })
         .expect("folded in, the hand touches the shoulder");
-    let target = robot.ee_pose(&touching, 0);
+    let target = robot.ee_pose(&touching, Hand(0));
     let o = ServoOptions::default();
     let mut state = JointState {
         position: start,
         ..JointState::new(robot.dof())
     };
     for _ in 0..3000 {
-        let step = batchplan::servo(&device, &worlds, 0, &state, target, &o).unwrap();
+        let step = batchplan::servo(&device, &worlds, WorldId(0), &state, target, &o).unwrap();
         if matches!(step.status, ServoStatus::Halted { .. }) {
             let own = matches!(step.contacts.first(), Some(Contact::SelfCollision { distance, .. }) if *distance <= 0.0);
             assert!(own, "{:?}", step.contacts);
@@ -805,7 +820,7 @@ fn servo_statuses(
     };
     let mut statuses = vec![];
     for _ in 0..steps {
-        let step = batchplan::servo(device, worlds, 0, &state, target, o).unwrap();
+        let step = batchplan::servo(device, worlds, WorldId(0), &state, target, o).unwrap();
         state = step.state;
         statuses.push(step.status);
         if statuses.last() == Some(&ServoStatus::Arrived) {
@@ -821,7 +836,7 @@ fn a_slow_approach_is_normal_until_it_arrives() {
     let device = Device::cpu(&robot).unwrap();
     let worlds = device.upload(&[World::default()]).unwrap();
     let start = robot.default_q().to_vec();
-    let hand = robot.ee_pose(&start, 0);
+    let hand = robot.ee_pose(&start, Hand(0));
     // A fortieth of the default gain: its last millimeters ask joint speeds under rest's.
     let o = ServoOptions {
         gain: 0.1,
@@ -843,7 +858,7 @@ fn a_reach_to_near_full_stretch_is_not_stalled() {
     let device = Device::cpu(&robot).unwrap();
     let worlds = device.upload(&[World::default()]).unwrap();
     let start = robot.default_q().to_vec();
-    let hand = robot.ee_pose(&start, 0);
+    let hand = robot.ee_pose(&start, Hand(0));
     // Half a centimeter short of where the arm, stretched out along x, stalls (0.845 m out): its
     // joints give the hand no less than about a quarter of the motion asked on the way.
     let target = Pose::new(Vec3::new(0.84, 0.0, 0.335), hand.rotation);
@@ -898,8 +913,8 @@ fn servo_keeps_the_hand_within_its_speed_cap() {
         );
         let mut most = 0.0f32;
         for w in states.windows(2) {
-            let moved = robot.ee_pose(&w[1].position, 0).position
-                - robot.ee_pose(&w[0].position, 0).position;
+            let moved = robot.ee_pose(&w[1].position, Hand(0)).position
+                - robot.ee_pose(&w[0].position, Hand(0)).position;
             most = most.max(moved.length() / o.dt);
         }
         assert!(
@@ -972,7 +987,7 @@ fn servo_with_little_damping_stalls_once_short_of_a_target_out_of_reach() {
     let device = Device::cpu(&robot).unwrap();
     let worlds = device.upload(&[World::default()]).unwrap();
     let start = robot.default_q().to_vec();
-    let hand = robot.ee_pose(&start, 0);
+    let hand = robot.ee_pose(&start, Hand(0));
     let target = Pose::new(hand.position + Vec3::new(1.5, 0.0, 0.0), hand.rotation);
     let o = ServoOptions {
         damping: 0.01,
@@ -1000,7 +1015,7 @@ fn servo_with_little_damping_stalls_once_short_of_a_target_out_of_reach() {
     };
     let mut least = f32::INFINITY;
     for k in 0..2500 {
-        let step = batchplan::servo(&device, &worlds, 0, &state, target, &o).unwrap();
+        let step = batchplan::servo(&device, &worlds, WorldId(0), &state, target, &o).unwrap();
         least = least.min(step.error);
         assert!(
             step.error - least < 1e-4,
@@ -1020,7 +1035,7 @@ fn servo_turning_back_is_not_stalled() {
     let device = Device::cpu(&robot).unwrap();
     let worlds = device.upload(&[World::default()]).unwrap();
     let start = robot.default_q().to_vec();
-    let hand = robot.ee_pose(&start, 0);
+    let hand = robot.ee_pose(&start, Hand(0));
     let ahead = Pose::new(hand.position + Vec3::new(0.15, 0.0, 0.0), hand.rotation);
     let back = Pose::new(hand.position - Vec3::new(0.05, 0.0, 0.0), hand.rotation);
     let o = ServoOptions::default();
@@ -1029,7 +1044,7 @@ fn servo_turning_back_is_not_stalled() {
         ..JointState::new(robot.dof())
     };
     for _ in 0..40 {
-        state = batchplan::servo(&device, &worlds, 0, &state, ahead, &o)
+        state = batchplan::servo(&device, &worlds, WorldId(0), &state, ahead, &o)
             .unwrap()
             .state;
     }
@@ -1037,7 +1052,7 @@ fn servo_turning_back_is_not_stalled() {
     assert!(speed > 0.1, "moving well: {speed} rad/s");
     let (mut states, mut statuses) = (vec![], vec![]);
     for _ in 0..3000 {
-        let step = batchplan::servo(&device, &worlds, 0, &state, back, &o).unwrap();
+        let step = batchplan::servo(&device, &worlds, WorldId(0), &state, back, &o).unwrap();
         state = step.state;
         states.push(state.clone());
         statuses.push(step.status);
@@ -1063,7 +1078,7 @@ fn a_wall_too_close_to_stop_for_is_reported_as_a_halt_into_it() {
     let device = Device::cpu(&robot).unwrap();
     let free = device.upload(&[World::default()]).unwrap();
     let start = robot.default_q().to_vec();
-    let hand = robot.ee_pose(&start, 0);
+    let hand = robot.ee_pose(&start, Hand(0));
     let target = Pose::new(hand.position + Vec3::new(0.4, 0.0, 0.0), hand.rotation);
     let o = ServoOptions::default();
     let mut state = JointState {
@@ -1071,13 +1086,13 @@ fn a_wall_too_close_to_stop_for_is_reported_as_a_halt_into_it() {
         ..JointState::new(robot.dof())
     };
     for _ in 0..100 {
-        state = batchplan::servo(&device, &free, 0, &state, target, &o)
+        state = batchplan::servo(&device, &free, WorldId(0), &state, target, &o)
             .unwrap()
             .state;
     }
     // A thin wall just ahead of the arm, moving at full speed: 3 mm away, closer than it can stop.
     let wall_at = |gap: f32| {
-        let at = robot.ee_pose(&state.position, 0).position + Vec3::new(gap, 0.0, 0.0);
+        let at = robot.ee_pose(&state.position, Hand(0)).position + Vec3::new(gap, 0.0, 0.0);
         World::new(vec![Obstacle::cuboid(at, Vec3::new(0.005, 0.15, 0.15))])
     };
     // Exact clearances, as far out as the wall goes.
@@ -1088,7 +1103,7 @@ fn a_wall_too_close_to_stop_for_is_reported_as_a_halt_into_it() {
     let clearance = |world: World| {
         let worlds = device.upload(&[world]).unwrap();
         let e = device
-            .evaluate(&worlds, &[0], &state.position, &exact)
+            .evaluate(&worlds, &[WorldId(0)], &state.position, &exact)
             .unwrap();
         e.world_clearance[0]
     };
@@ -1098,7 +1113,7 @@ fn a_wall_too_close_to_stop_for_is_reported_as_a_halt_into_it() {
     assert!(speed > 0.05, "the arm moves at {speed} rad/s");
     let mut collided = false;
     for k in 0..200 {
-        let step = batchplan::servo(&device, &worlds, 0, &state, target, &o).unwrap();
+        let step = batchplan::servo(&device, &worlds, WorldId(0), &state, target, &o).unwrap();
         if !clear(&device, &worlds, &step.state.position) {
             collided = true;
             assert!(
@@ -1124,7 +1139,7 @@ fn a_box_ahead_of_the_takeover_stops_the_robot_before_it() {
         budget: 0.6,
         ..replans()
     };
-    let mut follower = Follower::try_new(&robot, 0, first.clone(), 0.0, o).unwrap();
+    let mut follower = Follower::try_new(&robot, WorldId(0), first.clone(), 0.0, o).unwrap();
     let big = box_at(&robot, &first, 0.6 * duration);
     let mut worlds = device.upload(&[World::default()]).unwrap();
     let (mut t, mut takeover, mut statuses) = (0.0, None, vec![]);
@@ -1138,7 +1153,7 @@ fn a_box_ahead_of_the_takeover_stops_the_robot_before_it() {
             // where the replan takes over and of the replan, but not of the old trajectory between.
             let at = takeover.unwrap();
             let hand = robot
-                .ee_pose(&state_at(&first, at - 0.4).position, 0)
+                .ee_pose(&state_at(&first, at - 0.4).position, Hand(0))
                 .position;
             let small = Obstacle::cuboid(hand, Vec3::splat(0.005));
             worlds = device
@@ -1231,9 +1246,9 @@ fn replanning(
         budget,
         ..replans()
     };
-    let mut follower = Follower::try_new(robot, 0, first.clone(), 0.0, o).unwrap();
+    let mut follower = Follower::try_new(robot, WorldId(0), first.clone(), 0.0, o).unwrap();
     let hand = state_at(&first, when * first.duration()).position;
-    let big = Obstacle::cuboid(robot.ee_pose(&hand, 0).position, Vec3::splat(half));
+    let big = Obstacle::cuboid(robot.ee_pose(&hand, Hand(0)).position, Vec3::splat(half));
     let worlds = device.upload(&[World::new(vec![big.clone()])]).unwrap();
     let mut t = appears;
     loop {
@@ -1260,7 +1275,9 @@ fn a_pending_replan_that_collides_is_planned_again() {
     // A box on the replan a second after it takes over, clear of the old trajectory before.
     let (mut follower, first, big, t, at, replan) =
         replanning(&robot, &device, 0.3, (0.6, 0.05), 0.1 * duration);
-    let hand = robot.ee_pose(&state_at(&replan, 1.0).position, 0).position;
+    let hand = robot
+        .ee_pose(&state_at(&replan, 1.0).position, Hand(0))
+        .position;
     let small = Obstacle::cuboid(hand, Vec3::splat(0.04));
     let worlds = device.upload(&[World::new(vec![big, small])]).unwrap();
     assert!(!clear(&device, &worlds, &state_at(&replan, 1.0).position));
@@ -1391,13 +1408,13 @@ fn a_stop_that_runs_into_another_box_names_it() {
             budget: duration,
             ..replans()
         };
-        let mut follower = Follower::try_new(&robot, 0, first.clone(), 0.0, o).unwrap();
+        let mut follower = Follower::try_new(&robot, WorldId(0), first.clone(), 0.0, o).unwrap();
         let ahead = box_at(&robot, &first, 0.8 * duration);
         let worlds = device.upload(&[World::new(vec![ahead.clone()])]).unwrap();
         let t = 0.2 * duration;
         let tick = follower.tick(&device, &worlds, t, None).unwrap();
         assert!(
-            matches!(&tick.status, FollowStatus::Stopping { contacts } if names(contacts, 0)),
+            matches!(&tick.status, FollowStatus::Stopping { contacts } if names(contacts, ObstacleId(0))),
             "{:?}",
             tick.status
         );
@@ -1407,7 +1424,7 @@ fn a_stop_that_runs_into_another_box_names_it() {
         let worlds = device.upload(&[World::new(vec![ahead, rest])]).unwrap();
         let tick = follower.tick(&device, &worlds, t + DT, None).unwrap();
         assert!(
-            matches!(&tick.status, FollowStatus::Collides { contacts, .. } if names(contacts, 1)),
+            matches!(&tick.status, FollowStatus::Collides { contacts, .. } if names(contacts, ObstacleId(1))),
             "{}: {:?}",
             device.name(),
             tick.status
@@ -1423,7 +1440,8 @@ fn a_motion_too_near_its_end_to_stop_names_what_it_collides_with() {
         // the path ends sooner than any stop would, so it runs to its end, into the box.
         let first = sweep_at(&robot, &device, 1.0);
         let duration = first.duration();
-        let mut follower = Follower::try_new(&robot, 0, first.clone(), 0.0, replans()).unwrap();
+        let mut follower =
+            Follower::try_new(&robot, WorldId(0), first.clone(), 0.0, replans()).unwrap();
         let worlds = device
             .upload(&[World::new(vec![box_at(&robot, &first, duration)])])
             .unwrap();
@@ -1431,7 +1449,7 @@ fn a_motion_too_near_its_end_to_stop_names_what_it_collides_with() {
             .tick(&device, &worlds, duration - 0.2, None)
             .unwrap();
         assert!(
-            matches!(&tick.status, FollowStatus::Collides { contacts, .. } if names(contacts, 0)),
+            matches!(&tick.status, FollowStatus::Collides { contacts, .. } if names(contacts, ObstacleId(0))),
             "{}: {:?}",
             device.name(),
             tick.status
@@ -1454,7 +1472,7 @@ fn a_graze_is_named_on_every_device() {
     };
     let t = 0.2 * duration;
     let ahead = robot
-        .ee_pose(&state_at(&first, 0.6 * duration).position, 0)
+        .ee_pose(&state_at(&first, 0.6 * duration).position, Hand(0))
         .position;
     let center = ahead - Vec3::new(0.0, 0.0, 0.12);
     // The radius at which a ball there first touches the samples the follower checks.
@@ -1465,7 +1483,7 @@ fn a_graze_is_named_on_every_device() {
     for k in 0.. {
         let at = (t + k as f32 * o.check_every).min(duration);
         let near = cpu
-            .contacts(&point, &[0], &state_at(&first, at).position, 1.0)
+            .contacts(&point, &[WorldId(0)], &state_at(&first, at).position, 1.0)
             .unwrap();
         let ball = near[0]
             .iter()
@@ -1483,7 +1501,8 @@ fn a_graze_is_named_on_every_device() {
             let radius = touch + step as f32 * 1e-8;
             let ball = World::new(vec![Obstacle::sphere(center, radius)]);
             let worlds = device.upload(&[ball]).unwrap();
-            let mut follower = Follower::try_new(&robot, 0, first.clone(), 0.0, o.clone()).unwrap();
+            let mut follower =
+                Follower::try_new(&robot, WorldId(0), first.clone(), 0.0, o.clone()).unwrap();
             #[expect(
                 clippy::wildcard_enum_match_arm,
                 reason = "`FollowStatus` is non-exhaustive: a match on it outside its crate needs a wildcard"
@@ -1513,13 +1532,14 @@ fn a_stop_that_cannot_end_short_of_a_box_reports_the_collision() {
         // At full speed, with a box 0.2 s ahead: too close to stop for.
         let first = sweep_at(&robot, &device, 1.0);
         let duration = first.duration();
-        let mut follower = Follower::try_new(&robot, 0, first.clone(), 0.0, replans()).unwrap();
+        let mut follower =
+            Follower::try_new(&robot, WorldId(0), first.clone(), 0.0, replans()).unwrap();
         let mut worlds = device.upload(&[World::default()]).unwrap();
         let (mut t, mut reported, mut collided) = (0.0, None, None);
         while t < 4.0 * duration {
             if (t - 0.4 * duration).abs() < 0.005 {
                 let hand = robot
-                    .ee_pose(&state_at(&first, t + 0.2).position, 0)
+                    .ee_pose(&state_at(&first, t + 0.2).position, Hand(0))
                     .position;
                 worlds = device
                     .upload(&[World::new(vec![Obstacle::cuboid(hand, Vec3::splat(0.01))])])
@@ -1530,14 +1550,17 @@ fn a_stop_that_cannot_end_short_of_a_box_reports_the_collision() {
             if let FollowStatus::Collides { at, contacts } = &tick.status {
                 // What the motion it is on meets at `at`, where its stop samples on its own clock.
                 let q = state_at(follower.trajectory(), at - follower.began()).position;
-                let there = device.contacts(&worlds, &[0], &q, 0.0).unwrap().remove(0);
+                let there = device
+                    .contacts(&worlds, &[WorldId(0)], &q, 0.0)
+                    .unwrap()
+                    .remove(0);
                 let same = there.len() == contacts.len()
                     && there
                         .iter()
                         .zip(contacts)
                         .all(|(a, b)| (a.distance() - b.distance()).abs() < 1e-5);
                 assert!(
-                    names(contacts, 0) && same,
+                    names(contacts, ObstacleId(0)) && same,
                     "{name}: {contacts:?} against {there:?}"
                 );
                 reported.get_or_insert(*at);
@@ -1566,7 +1589,8 @@ fn a_robot_held_far_back_is_followed_from_where_it_is() {
     let worlds = device.upload(&[World::default()]).unwrap();
     let first = sweep(&robot, &device);
     let duration = first.duration();
-    let mut follower = Follower::try_new(&robot, 0, first.clone(), 0.0, replans()).unwrap();
+    let mut follower =
+        Follower::try_new(&robot, WorldId(0), first.clone(), 0.0, replans()).unwrap();
     // A servo a little short of its command: the trajectory goes on as it was.
     let t = 0.4 * duration;
     let mut short = state_at(&first, t);
@@ -1602,7 +1626,8 @@ fn a_robot_held_far_back_is_followed_from_where_it_is() {
     assert_eq!(status.status, FollowStatus::Arrived);
     assert_eq!(status.state.position, TO);
     // Held inside a box, it cannot plan from there: held at rest there, blocked.
-    let mut follower = Follower::try_new(&robot, 0, first.clone(), 0.0, replans()).unwrap();
+    let mut follower =
+        Follower::try_new(&robot, WorldId(0), first.clone(), 0.0, replans()).unwrap();
     let boxed = device
         .upload(&[World::new(vec![box_at(&robot, &first, 0.1 * duration)])])
         .unwrap();
@@ -1628,7 +1653,7 @@ fn rod() -> Held {
         carries: vec![],
         touch_links: vec![],
         also: vec![],
-        hand: 0,
+        hand: Hand(0),
         object: Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.02, 0.02, 0.12)),
         grasp: Pose::new(Vec3::new(0.0, 0.0, -0.12), Quat::IDENTITY),
         locked: Default::default(),
@@ -1642,7 +1667,7 @@ fn carry_at(robot: &Robot, device: &Device, speed: f32) -> Trajectory {
     let worlds = device.upload(&[World::default()]).unwrap();
     let problem = PlanProblem {
         holding: Some(rod()),
-        ..PlanProblem::new(0, FROM.to_vec(), TO.to_vec())
+        ..PlanProblem::new(FROM.to_vec(), TO.to_vec())
     };
     let plans = batchplan::plan(device, &worlds, &[problem], &PlanOptions::default()).unwrap();
     let path = plans.best(0).expect("a free sweep plans holding the rod");
@@ -1652,7 +1677,7 @@ fn carry_at(robot: &Robot, device: &Device, speed: f32) -> Trajectory {
 /// A box of half size `half` at the rod's far end as `trajectory` has it at time `t`: 21 cm out
 /// of the hand, clear of the arm.
 fn box_at_the_rod(robot: &Robot, trajectory: &Trajectory, t: f32, half: f32) -> Obstacle {
-    let hand = robot.ee_pose(&state_at(trajectory, t).position, 0);
+    let hand = robot.ee_pose(&state_at(trajectory, t).position, Hand(0));
     let tip = hand.position + hand.rotation * Vec3::Z * 0.21;
     Obstacle::cuboid(tip, Vec3::splat(half))
 }
@@ -1673,7 +1698,7 @@ fn holding_the_rod(robot: &Robot, device: &Device) -> Device {
 
 /// Whether `contacts` name the rod against obstacle 0, and nothing else.
 fn name_the_rod(contacts: &[Contact]) -> bool {
-    let named = |c: &Contact| matches!(c, Contact::World { link, obstacle: 0, .. } if link == "held by hand 0");
+    let named = |c: &Contact| matches!(c, Contact::World { link, obstacle: ObstacleId(0), .. } if link == "held by hand 0");
     !contacts.is_empty() && contacts.iter().all(named)
 }
 
@@ -1708,7 +1733,8 @@ fn a_follower_stops_for_what_the_object_it_holds_would_hit() {
                 holding,
                 ..Default::default()
             };
-            let mut follower = Follower::try_new(&robot, 0, carry.clone(), 0.0, o).unwrap();
+            let mut follower =
+                Follower::try_new(&robot, WorldId(0), carry.clone(), 0.0, o).unwrap();
             let (mut t, mut statuses) = (0.0, vec![]);
             while t < 4.0 * duration {
                 let worlds = if t < 0.1 * duration { &free } else { &blocked };
@@ -1767,7 +1793,7 @@ fn replans_carry_what_the_follower_holds() {
             holding: Some(rod()),
             ..replans()
         };
-        let mut follower = Follower::try_new(&robot, 0, carry.clone(), 0.0, o).unwrap();
+        let mut follower = Follower::try_new(&robot, WorldId(0), carry.clone(), 0.0, o).unwrap();
         let (mut t, mut statuses) = (0.0, vec![]);
         while t < 4.0 * duration {
             let worlds = if t < 0.3 * duration { &free } else { &blocked };
@@ -1819,7 +1845,7 @@ fn a_robot_held_far_back_is_followed_from_where_it_is_with_what_it_holds() {
             ..replans()
         };
         let free = device.upload(&[World::default()]).unwrap();
-        let mut follower = Follower::try_new(&robot, 0, carry.clone(), 0.0, o).unwrap();
+        let mut follower = Follower::try_new(&robot, WorldId(0), carry.clone(), 0.0, o).unwrap();
         follower.tick(&device, &free, 0.0, None).unwrap();
         // At rest where it started, a third of the way into the motion: the box is ahead.
         let t = 0.3 * duration;
@@ -1855,7 +1881,7 @@ fn a_stop_that_takes_the_held_object_into_a_box_reports_the_collision() {
             holding: Some(rod()),
             ..replans()
         };
-        let mut follower = Follower::try_new(&robot, 0, carry.clone(), 0.0, o).unwrap();
+        let mut follower = Follower::try_new(&robot, WorldId(0), carry.clone(), 0.0, o).unwrap();
         let free = device.upload(&[World::default()]).unwrap();
         let t = 0.4 * duration;
         assert_eq!(
@@ -1900,7 +1926,7 @@ fn a_follower_holding_an_object_checks_the_robot_of_each_ticks_device() {
         };
         let with_camera = robot.attach(&camera).unwrap();
         let filming = device.with_robot(&with_camera).unwrap();
-        let hand = robot.ee_pose(&state_at(&carry, 0.6 * duration).position, 0);
+        let hand = robot.ee_pose(&state_at(&carry, 0.6 * duration).position, Hand(0));
         let boxed = Obstacle::cuboid(hand.position + hand.rotation * beside, Vec3::splat(0.03));
         let blocked = device.upload(&[World::new(vec![boxed])]).unwrap();
         let rod_and_camera = filming
@@ -1920,7 +1946,7 @@ fn a_follower_holding_an_object_checks_the_robot_of_each_ticks_device() {
             holding: Some(rod()),
             ..Default::default()
         };
-        let mut follower = Follower::try_new(&robot, 0, carry, 0.0, o).unwrap();
+        let mut follower = Follower::try_new(&robot, WorldId(0), carry, 0.0, o).unwrap();
         let tick = follower.tick(&device, &blocked, 0.0, None).unwrap();
         assert_eq!(tick.status, FollowStatus::Following, "{name}");
         let tick = follower.tick(&filming, &blocked, DT, None).unwrap();
@@ -1944,12 +1970,18 @@ fn a_hold_the_robot_cannot_take_is_an_input_error() {
             ..replans()
         };
         matches!(
-            Follower::try_new(robot, 0, carry.clone(), 0.0, o),
+            Follower::try_new(robot, WorldId(0), carry.clone(), 0.0, o),
             Err(Error::Input(_))
         )
     };
     assert!(
-        refused(&robot, Held { hand: 1, ..rod() }),
+        refused(
+            &robot,
+            Held {
+                hand: Hand(1),
+                ..rod()
+            }
+        ),
         "a hand it lacks"
     );
     let grid = SdfGrid::try_new([2, 2, 2], 0.1, Vec3::ZERO, &[1.0; 8]).unwrap();
@@ -1983,12 +2015,12 @@ fn a_hold_the_robot_cannot_take_is_an_input_error() {
 /// moves it: the trajectory and the line's ends.
 fn line(robot: &Robot, device: &Device) -> (Trajectory, Vec3, Vec3) {
     let worlds = device.upload(&[World::default()]).unwrap();
-    let from = robot.ee_pose(robot.default_q(), 0);
+    let from = robot.ee_pose(robot.default_q(), Hand(0));
     let to = Pose::new(from.position + Vec3::new(0.3, 0.0, 0.0), from.rotation);
     let path = ToolPath {
-        world: 0,
+        world: WorldId(0),
         start: robot.default_q().to_vec(),
-        hand: 0,
+        hand: Hand(0),
         waypoints: vec![to],
         hold: vec![],
         holding: None,
@@ -1999,7 +2031,7 @@ fn line(robot: &Robot, device: &Device) -> (Trajectory, Vec3, Vec3) {
     let result = batchplan::follow(device, &worlds, &[path], &ToolPathOptions::default()).unwrap();
     assert_eq!(result.fraction[0], 1.0, "{:?}", result.stopped[0]);
     let speed = HandSpeed {
-        hand: 0,
+        hand: Hand(0),
         linear: 0.1,
         angular: f32::INFINITY,
         near: None,
@@ -2042,7 +2074,7 @@ fn a_follower_that_keeps_its_path_stops_on_it_where_the_rest_collides() {
             keeps,
             ..Default::default()
         };
-        let mut follower = Follower::try_new(&robot, 0, line.clone(), 0.0, o).unwrap();
+        let mut follower = Follower::try_new(&robot, WorldId(0), line.clone(), 0.0, o).unwrap();
         let (mut t, mut statuses, mut hand) = (0.0, vec![], vec![]);
         while t < 4.0 * duration {
             let worlds = if t < duration / 10.0 { &free } else { &blocked };
@@ -2052,7 +2084,7 @@ fn a_follower_that_keeps_its_path_stops_on_it_where_the_rest_collides() {
                 "at {t:.2} s the robot collides ({:?})",
                 tick.status
             );
-            hand.push(robot.ee_pose(&tick.state.position, 0).position);
+            hand.push(robot.ee_pose(&tick.state.position, Hand(0)).position);
             statuses.push(tick.status.clone());
             if matches!(tick.status, FollowStatus::Arrived | FollowStatus::Blocked) {
                 break;
@@ -2071,8 +2103,7 @@ fn a_follower_that_keeps_its_path_stops_on_it_where_the_rest_collides() {
     );
     // Keeping its path, it stops on the line short of the box, at rest.
     let (statuses, hand) = run(Keeps::Path);
-    let stopping =
-        |s: &FollowStatus| matches!(s, FollowStatus::Stopping { contacts } if names(contacts, 0));
+    let stopping = |s: &FollowStatus| matches!(s, FollowStatus::Stopping { contacts } if names(contacts, ObstacleId(0)));
     assert!(
         statuses.iter().any(stopping)
             && statuses.iter().all(|s| {
@@ -2099,7 +2130,7 @@ fn a_follower_that_keeps_its_path_holds_a_robot_held_far_back_where_it_is() {
     held.position[0] -= 0.3;
     assert!(held.velocity.iter().any(|&v| v.abs() > 0.01), "it moves");
     // Replanning, it would follow from there on a new motion.
-    let mut follower = Follower::try_new(&robot, 0, line.clone(), 0.0, replans()).unwrap();
+    let mut follower = Follower::try_new(&robot, WorldId(0), line.clone(), 0.0, replans()).unwrap();
     let tick = follower.tick(&device, &worlds, t, Some(&held)).unwrap();
     assert!(
         matches!(tick.status, FollowStatus::Reanchored { .. }),
@@ -2111,7 +2142,7 @@ fn a_follower_that_keeps_its_path_holds_a_robot_held_far_back_where_it_is() {
         keeps: Keeps::Path,
         ..Default::default()
     };
-    let mut follower = Follower::try_new(&robot, 0, line, 0.0, o).unwrap();
+    let mut follower = Follower::try_new(&robot, WorldId(0), line, 0.0, o).unwrap();
     for (now, measured) in [(t, Some(&held)), (t + DT, None)] {
         let tick = follower.tick(&device, &worlds, now, measured).unwrap();
         assert_eq!(tick.status, FollowStatus::Blocked);
@@ -2126,7 +2157,7 @@ fn non_finite_and_degenerate_inputs_are_errors() {
     let device = Device::cpu(&robot).unwrap();
     let worlds = device.upload(&[World::default()]).unwrap();
     let first = sweep(&robot, &device);
-    let mut follower = Follower::try_new(&robot, 0, first, 0.0, replans()).unwrap();
+    let mut follower = Follower::try_new(&robot, WorldId(0), first, 0.0, replans()).unwrap();
     fn input<T>(r: Result<T, Error>) -> bool {
         matches!(r, Err(Error::Input(_)))
     }
@@ -2139,7 +2170,7 @@ fn non_finite_and_degenerate_inputs_are_errors() {
     let trajectory = follower.trajectory().clone();
     assert!(input(Follower::try_new(
         &robot,
-        0,
+        WorldId(0),
         trajectory.clone(),
         0.0,
         fine
@@ -2149,7 +2180,7 @@ fn non_finite_and_degenerate_inputs_are_errors() {
         let early = FollowerOptions { lead, ..replans() };
         assert!(input(Follower::try_new(
             &robot,
-            0,
+            WorldId(0),
             trajectory.clone(),
             0.0,
             early
@@ -2169,7 +2200,7 @@ fn non_finite_and_degenerate_inputs_are_errors() {
     };
     assert!(input(Follower::try_new(
         &robot,
-        0,
+        WorldId(0),
         trajectory.clone(),
         0.0,
         unplannable
@@ -2181,7 +2212,7 @@ fn non_finite_and_degenerate_inputs_are_errors() {
     };
     assert!(input(Follower::try_new(
         &robot,
-        0,
+        WorldId(0),
         trajectory.clone(),
         0.0,
         sparse
@@ -2190,16 +2221,16 @@ fn non_finite_and_degenerate_inputs_are_errors() {
     // hand the robot lacks every plan.
     let far = HandConstraint {
         position: Vec3::splat(0.01),
-        ..HandConstraint::new(0, Pose::new(Vec3::new(0.0, 0.0, 2.0), Quat::IDENTITY))
+        ..HandConstraint::new(Hand(0), Pose::new(Vec3::new(0.0, 0.0, 2.0), Quat::IDENTITY))
     };
-    for constraint in [far, HandConstraint::new(1, Pose::IDENTITY)] {
+    for constraint in [far, HandConstraint::new(Hand(1), Pose::IDENTITY)] {
         let kept = FollowerOptions {
             constraints: vec![constraint],
             ..replans()
         };
         assert!(input(Follower::try_new(
             &robot,
-            0,
+            WorldId(0),
             trajectory.clone(),
             0.0,
             kept
@@ -2211,15 +2242,15 @@ fn non_finite_and_degenerate_inputs_are_errors() {
         keeps: Keeps::Path,
         ..Default::default()
     };
-    Follower::try_new(&robot, 0, trajectory, 0.0, unplanned).unwrap();
+    Follower::try_new(&robot, WorldId(0), trajectory, 0.0, unplanned).unwrap();
     let state = JointState {
         position: robot.default_q().to_vec(),
         ..JointState::new(robot.dof())
     };
-    let hand = robot.ee_pose(&state.position, 0);
+    let hand = robot.ee_pose(&state.position, Hand(0));
     let o = ServoOptions::default();
     let servo = |state: &JointState, target: Pose, o: &ServoOptions| {
-        batchplan::servo(&device, &worlds, 0, state, target, o)
+        batchplan::servo(&device, &worlds, WorldId(0), state, target, o)
     };
     let nan_target = Pose::new(Vec3::NAN, hand.rotation);
     assert!(input(servo(&state, nan_target, &o)));
@@ -2249,7 +2280,7 @@ fn non_finite_and_degenerate_inputs_are_errors() {
 
 /// The gripper's tilt from straight down at `q`.
 fn tilt(robot: &Robot, q: &[f32]) -> f32 {
-    (robot.ee_pose(q, 0).rotation * Vec3::Z).angle_between(Vec3::NEG_Z)
+    (robot.ee_pose(q, Hand(0)).rotation * Vec3::Z).angle_between(Vec3::NEG_Z)
 }
 
 /// A follower carrying the gripper upright replans around a box put in its way within the same
@@ -2263,7 +2294,7 @@ fn replans_keep_the_constraints_the_trajectory_was_planned_with() {
     let bound = 5f32.to_radians();
     let upright = HandConstraint {
         tilt: bound,
-        ..HandConstraint::new(0, Pose::new(Vec3::ZERO, common::upright(0.0)))
+        ..HandConstraint::new(Hand(0), Pose::new(Vec3::ZERO, common::upright(0.0)))
     };
     let scene = common::pillar_scene();
     let empty = device.upload(std::slice::from_ref(&scene)).unwrap();
@@ -2280,7 +2311,7 @@ fn replans_keep_the_constraints_the_trajectory_was_planned_with() {
             constraints: constraints.to_vec(),
             ..replans()
         };
-        let mut follower = Follower::try_new(&robot, 0, first.clone(), 0.0, o).unwrap();
+        let mut follower = Follower::try_new(&robot, WorldId(0), first.clone(), 0.0, o).unwrap();
         let (mut t, mut statuses, mut most, mut collided) = (0.0, vec![], 0.0f32, None);
         while t < 4.0 * duration {
             let worlds = if t < 0.3 * duration { &empty } else { blocked };
@@ -2319,7 +2350,7 @@ fn replans_keep_the_constraints_the_trajectory_was_planned_with() {
     for goal in by_distance {
         let problem = PlanProblem {
             constraints: vec![upright],
-            ..PlanProblem::new(0, start.clone(), goal.clone())
+            ..PlanProblem::new(start.clone(), goal.clone())
         };
         let plans = batchplan::plan(&device, &empty, &[problem], &PlanOptions::default()).unwrap();
         let Some(path) = plans.best(0) else { continue };
@@ -2350,10 +2381,10 @@ fn replans_keep_the_constraints_the_trajectory_was_planned_with() {
     // Within a centimeter of where the goal has the hand: the goal keeps it, a replan's start not,
     // so the follower stops.
     let points = &first.control_points;
-    let end = robot.ee_pose(&points[points.len() - robot.dof()..], 0);
+    let end = robot.ee_pose(&points[points.len() - robot.dof()..], Hand(0));
     let elsewhere = HandConstraint {
         position: Vec3::splat(0.01),
-        ..HandConstraint::new(0, end)
+        ..HandConstraint::new(Hand(0), end)
     };
     let (statuses, _, _, collided) = follow(&first, &blocked, &[elsewhere]);
     assert_eq!(collided, None, "held near the goal, it collides");

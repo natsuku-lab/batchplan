@@ -105,7 +105,7 @@ pub fn export(
     write(
         root.join("carried.npy"),
         &[m],
-        &column(&|d| d.carried.as_ref().map_or(-1, |c| c.obstacle as i32)),
+        &column(&|d| d.carried.as_ref().map_or(-1, |c| c.obstacle.0 as i32)),
     )?;
     write(
         root.join("carried_pose.npy"),
@@ -124,7 +124,7 @@ pub fn export(
         &[m],
         &column(&|d| d.origin.parent().map_or(-1, |p| p as i32)),
     )?;
-    write(root.join("world.npy"), &[m], &column(&|d| d.world as i32))?;
+    write(root.join("world.npy"), &[m], &column(&|d| d.world.0 as i32))?;
     let kinds: Vec<u8> = demos
         .iter()
         .map(|d| u8::from(d.origin.parent().is_some()))

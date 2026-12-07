@@ -421,7 +421,7 @@ impl Gripper {
     /// The robot's hand it is.
     #[getter]
     fn hand(&self) -> usize {
-        self.0.hand()
+        self.0.hand().0
     }
 
     /// How far apart the pads stand as the robot's locked joints hold the fingers (meters).
@@ -502,7 +502,7 @@ impl Gripper {
     fn __repr__(&self) -> String {
         format!(
             "Gripper(hand={}, opening={}, closed_gap={}, capacity={}, friction={}, sliding={})",
-            self.0.hand(),
+            self.0.hand().0,
             self.0.opening(),
             self.0.closed_gap(),
             self.0.capacity(),
@@ -976,7 +976,7 @@ impl Robot {
     #[pyo3(signature = (hand = 0))]
     fn hand_reach(&self, hand: usize) -> PyResult<Option<HandReach>> {
         self.check_hand(hand)?;
-        Ok(self.0.hand_reach(hand).map(HandReach))
+        Ok(self.0.hand_reach(batchplan::Hand(hand)).map(HandReach))
     }
 
     /// Why configuration `q` breaks `constraints` (`HandConstraint`s), if it does: the
@@ -999,7 +999,7 @@ impl Robot {
     fn ee_pose(&self, q: &Bound<'_, PyAny>, hand: usize) -> PyResult<Pose> {
         let q = self.configuration(q)?;
         self.check_hand(hand)?;
-        Ok(Pose(self.0.ee_pose(&q, hand)))
+        Ok(Pose(self.0.ee_pose(&q, batchplan::Hand(hand))))
     }
 
     /// World pose of the named link at configuration `q`, or `None` if the robot has no such
@@ -1013,7 +1013,7 @@ impl Robot {
     /// joint counts as its leader).
     fn hand_joints<'py>(&self, py: Python<'py>, hand: usize) -> PyResult<Bound<'py, PyAny>> {
         self.check_hand(hand)?;
-        self.0.hand_joints(hand).to_py(py)
+        self.0.hand_joints(batchplan::Hand(hand)).to_py(py)
     }
 
     /// Names of the links of hand `hand`, for `Touch`: the first link at or above its frame that
@@ -1025,7 +1025,7 @@ impl Robot {
         self.check_hand(hand)?;
         let links: Vec<String> = self
             .0
-            .hand_links(hand)
+            .hand_links(batchplan::Hand(hand))
             .into_iter()
             .map(String::from)
             .collect();
@@ -1039,7 +1039,7 @@ impl Robot {
         self.check_hand(hand)?;
         let links: Vec<String> = self
             .0
-            .finger_links(hand)
+            .finger_links(batchplan::Hand(hand))
             .into_iter()
             .map(String::from)
             .collect();
@@ -1050,7 +1050,7 @@ impl Robot {
     /// part's prefix on a robot made of parts, as `link_pose` takes it.
     fn ee_link(&self, hand: usize) -> PyResult<String> {
         self.check_hand(hand)?;
-        Ok(self.0.ee_link(hand).to_string())
+        Ok(self.0.ee_link(batchplan::Hand(hand)).to_string())
     }
 
     /// Names of the links on the way to hand `hand`'s IK frame that a joint of their own moves,
@@ -1062,7 +1062,7 @@ impl Robot {
         self.check_hand(hand)?;
         let links: Vec<String> = self
             .0
-            .hand_chain(hand)
+            .hand_chain(batchplan::Hand(hand))
             .into_iter()
             .map(String::from)
             .collect();
@@ -1096,7 +1096,7 @@ impl Robot {
     /// frame turned to fit stands in (`RobotOptions.frames`).
     fn tip(&self, hand: usize) -> PyResult<f64> {
         self.check_hand(hand)?;
-        Ok(field::shortest(self.0.tip(hand)))
+        Ok(field::shortest(self.0.tip(batchplan::Hand(hand))))
     }
 
     /// Hand `hand` as a parallel-jaw gripper with the widths, finger joints and friction a
@@ -1105,7 +1105,10 @@ impl Robot {
     /// Its `closed` joints may be ones the collision model was fitted with locked: a hold at
     /// another opening than the loaded one relocks them, which `Robot.relock` then refuses.
     fn gripper(&self, hand: usize, calibration: &GripperCalibration) -> PyResult<Gripper> {
-        self.0.gripper(hand, &calibration.0).or_raise().map(Gripper)
+        self.0
+            .gripper(batchplan::Hand(hand), &calibration.0)
+            .or_raise()
+            .map(Gripper)
     }
 
     /// Hand `hand`'s collision spheres at the default configuration, in its IK frame: its palm's
@@ -1113,7 +1116,7 @@ impl Robot {
     /// Placed by a pose of the frame, they are the hand there, whatever the arm does.
     fn hand_spheres<'py>(&self, py: Python<'py>, hand: usize) -> PyResult<Bound<'py, PyAny>> {
         self.check_hand(hand)?;
-        let spheres = self.0.hand_spheres(hand).into_iter();
+        let spheres = self.0.hand_spheres(batchplan::Hand(hand)).into_iter();
         let spheres: Vec<Bound<'py, HandSphere>> = spheres
             .map(|sphere| Bound::new(py, HandSphere(sphere)))
             .collect::<PyResult<_>>()?;

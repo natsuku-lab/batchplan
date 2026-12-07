@@ -68,7 +68,7 @@ value_class! {
     /// Target poses for a robot's hands, in one world.
     IkProblem(batchplan::IkProblem) {
         /// The world's index in the batch.
-        world: u32,
+        world: batchplan::WorldId,
         /// Each hand's target pose (see `RobotOptions.ee_links`), or `None` to hold the joints
         /// only that hand moves where the seed has them, as an arm that waits: a `Pose` for a
         /// robot with one hand, or a `Pose` or `None` per hand, as a `PlanProblem`'s goal takes
@@ -97,7 +97,7 @@ value_class! {
         #[new]
         #[pyo3(signature = (world, target = None, **changes))]
         fn new(
-            world: u32,
+            world: usize,
             target: Option<&Bound<'_, PyAny>>,
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
@@ -108,7 +108,10 @@ value_class! {
                     "give the targets as `target` or as `targets`, not both",
                 ));
             }
-            let mut problem = batchplan::IkProblem::new(world, batchplan::Pose::IDENTITY);
+            let mut problem = batchplan::IkProblem {
+                world: batchplan::WorldId(world),
+                ..batchplan::IkProblem::new(batchplan::Pose::IDENTITY)
+            };
             problem.targets = match target {
                 Some(t) => Vec::from_py(t)?,
                 None => vec![],
@@ -122,20 +125,22 @@ value_class! {
         #[pyo3(signature = (robot, world, held, target, offset = None, **changes))]
         fn for_held(
             robot: &crate::robot::Robot,
-            world: u32,
+            world: usize,
             held: &crate::held::Held,
             target: &crate::world::Pose,
             offset: Option<&crate::world::Pose>,
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
             let in_object = offset.map(|p| p.0).unwrap_or(batchplan::Pose::IDENTITY);
-            let problem = batchplan::IkProblem::for_held_offset(
-                &robot.0,
-                world,
-                held.0.clone(),
-                in_object,
-                target.0,
-            );
+            let problem = batchplan::IkProblem {
+                world: batchplan::WorldId(world),
+                ..batchplan::IkProblem::for_held_offset(
+                    &robot.0,
+                    held.0.clone(),
+                    in_object,
+                    target.0,
+                )
+            };
             Ok(Self(Self::changed(problem, changes)?))
         }
     }
@@ -342,7 +347,7 @@ impl HandResidual {
         hands: &[batchplan::HandResidual],
     ) -> PyResult<Py<PyTuple>> {
         let hands = hands.iter().map(|h| Self {
-            hand: h.hand,
+            hand: h.hand.0,
             target: crate::world::Pose(h.target),
             position_error: h.position_error,
             rotation_error: h.rotation_error,

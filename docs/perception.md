@@ -1,6 +1,6 @@
 # Worlds and perception
 
-A `World` is a list of obstacles, and the links allowed to touch some of them. Worlds are uploaded to a [`Device`](devices.md) once (`device.upload(&worlds)`) and stay there. Every IK and planning call takes the uploaded `Worlds`, and each problem names its world by index.
+A `World` is a list of obstacles, and the links allowed to touch some of them. Worlds are uploaded to a [`Device`](devices.md) once (`device.upload(&worlds)`) and stay there. Every IK and planning call takes the uploaded `Worlds`, and each problem names its world by its place among them, a `WorldId`: the first, `WorldId(0)`, unless it sets another.
 
 ## Obstacles
 
@@ -25,7 +25,8 @@ A grasp touches what it grasps. `World::touch` lists links that may touch partic
 ```rust,no_run
 use batchplan::glam::Vec3;
 use batchplan::{
-    Device, Error, Obstacle, PlanOptions, PlanProblem, Robot, RobotOptions, Touch, World,
+    Device, Error, Hand, Obstacle, ObstacleId, PlanOptions, PlanProblem, Robot, RobotOptions, Touch,
+    World,
 };
 
 fn main() -> Result<(), Error> {
@@ -35,12 +36,12 @@ fn main() -> Result<(), Error> {
     let table = Obstacle::cuboid(Vec3::new(0.5, 0.0, -0.02), Vec3::new(0.4, 0.4, 0.02));
     // The hand may touch the can it closes on, not the table; the arm may touch neither.
     let grasp = World {
-        touch: vec![Touch::new(0, robot.hand_links(0))],
+        touch: vec![Touch::new(ObstacleId(0), robot.hand_links(Hand(0)))],
         ..World::new(vec![can, table])
     };
     let worlds = device.upload(&[grasp])?;
     let (start, goal) = (robot.default_q().to_vec(), robot.default_q().to_vec());
-    let problem = PlanProblem::new(0, start, goal); // goal: the grasp, solved by IK in this world
+    let problem = PlanProblem::new(start, goal); // goal: the grasp, solved by IK in this world
     let _ = batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default())?;
     Ok(())
 }

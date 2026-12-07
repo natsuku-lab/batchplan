@@ -162,7 +162,7 @@ value_class! {
     /// A path from a start to a goal, a configuration or a pose per hand, in one world.
     PlanProblem(batchplan::PlanProblem) {
         /// The world's index in the batch.
-        world: u32,
+        world: batchplan::WorldId,
         /// Where the path starts.
         start: Vec<f32>,
         /// Where the path ends: a configuration, or a pose per hand.
@@ -205,16 +205,18 @@ value_class! {
         #[new]
         #[pyo3(signature = (world, start, goal, **changes))]
         fn new(
-            world: u32,
+            world: usize,
             start: &Bound<'_, PyAny>,
             goal: &Bound<'_, PyAny>,
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
-            let problem = batchplan::PlanProblem::new(
-                world,
-                Vec::<f32>::from_py(start)?,
-                batchplan::Goal::from_py(goal)?,
-            );
+            let problem = batchplan::PlanProblem {
+                world: batchplan::WorldId(world),
+                ..batchplan::PlanProblem::new(
+                    Vec::<f32>::from_py(start)?,
+                    batchplan::Goal::from_py(goal)?,
+                )
+            };
             Ok(Self(Self::changed(problem, changes)?))
         }
 
@@ -234,7 +236,7 @@ value_class! {
         #[pyo3(signature = (robot, world, start, held, goal, offset = None, **changes))]
         fn for_held(
             robot: &crate::robot::Robot,
-            world: u32,
+            world: usize,
             start: &Bound<'_, PyAny>,
             held: &crate::held::Held,
             goal: &Pose,
@@ -242,14 +244,16 @@ value_class! {
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
             let in_object = offset.map(|p| p.0).unwrap_or(batchplan::Pose::IDENTITY);
-            let problem = batchplan::PlanProblem::for_held_offset(
-                &robot.0,
-                world,
-                Vec::<f32>::from_py(start)?,
-                held.0.clone(),
-                in_object,
-                goal.0,
-            );
+            let problem = batchplan::PlanProblem {
+                world: batchplan::WorldId(world),
+                ..batchplan::PlanProblem::for_held_offset(
+                    &robot.0,
+                    Vec::<f32>::from_py(start)?,
+                    held.0.clone(),
+                    in_object,
+                    goal.0,
+                )
+            };
             Ok(Self(Self::changed(problem, changes)?))
         }
     }

@@ -65,7 +65,7 @@ impl Field for batchplan::Contact {
                 distance,
             } => Contact::World {
                 link: link.clone(),
-                obstacle: *obstacle,
+                obstacle: obstacle.0,
                 distance: field::shortest(*distance),
             },
             batchplan::Contact::SelfCollision {
@@ -214,7 +214,7 @@ impl Device {
         q: &Bound<'_, PyAny>,
         within: f32,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let item_world = Vec::<u32>::from_py(item_world)?;
+        let item_world = Vec::<batchplan::WorldId>::from_py(item_world)?;
         let q = field::rows(q, self.device.robot().dof(), "q")?;
         let contacts = py
             .detach(|| self.device.contacts(&worlds.0, &item_world, &q, within))
@@ -236,7 +236,7 @@ impl Device {
         within: f32,
         holding: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let item_world = Vec::<u32>::from_py(item_world)?;
+        let item_world = Vec::<batchplan::WorldId>::from_py(item_world)?;
         let q = field::rows(q, self.device.robot().dof(), "q")?;
         let holds = field::items(holding)?
             .into_iter()
@@ -265,7 +265,7 @@ impl Device {
         q: &Bound<'_, PyAny>,
         weights: Option<&CollisionWeights>,
     ) -> PyResult<Evaluation> {
-        let item_world = Vec::<u32>::from_py(item_world)?;
+        let item_world = Vec::<batchplan::WorldId>::from_py(item_world)?;
         let dof = self.device.robot().dof();
         let q = field::rows(q, dof, "q")?;
         let weights = weights.map(|w| w.0).unwrap_or_default();
@@ -294,7 +294,7 @@ impl Device {
         item_world: &Bound<'_, PyAny>,
         q: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, PyTuple>> {
-        let item_world = Vec::<u32>::from_py(item_world)?;
+        let item_world = Vec::<batchplan::WorldId>::from_py(item_world)?;
         let q = field::rows(q, self.device.robot().dof(), "q")?;
         let clearances = py
             .detach(|| self.device.clearance(&worlds.0, &item_world, &q))

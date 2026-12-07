@@ -106,7 +106,7 @@ impl Kept {
         shape_options: &ShapeGraspOptions,
         surface_options: &SurfaceGraspOptions,
     ) -> Result<Option<TurnGrips>> {
-        let (robot, hand) = (device.robot(), gripper.hand());
+        let (robot, hand) = (device.robot(), gripper.hand().0);
         ensure_input!(
             hand < robot.hands(),
             "invalid hand {hand} for {} hands",

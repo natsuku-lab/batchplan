@@ -22,9 +22,10 @@ use std::time::Instant;
 use anyhow::Result;
 use batchplan::rng::Rng;
 use batchplan::{
-    DepthImage, Device, Gripper, GripperCalibration, Held, Hold, IkProblem, Intrinsics, Obstacle,
-    Pose, Robot, Screw, ShapeGraspOptions, Surface, SurfaceGraspOptions, TaskFailure, TaskOptions,
-    TaskPlan, TaskResult, TaskStep, ToolPath, ToolPathOptions, Touch, Turn, World, Worlds,
+    DepthImage, Device, Gripper, GripperCalibration, Hand, Held, Hold, IkProblem, Intrinsics,
+    Obstacle, ObstacleId, Pose, Robot, Screw, ShapeGraspOptions, Surface, SurfaceGraspOptions,
+    TaskFailure, TaskOptions, TaskPlan, TaskResult, TaskStep, ToolPath, ToolPathOptions, Touch,
+    Turn, World, WorldId, Worlds,
 };
 use glam::{Mat3, Quat, Vec2, Vec3};
 use rayon::prelude::*;
@@ -72,8 +73,8 @@ fn table() -> Obstacle {
 /// and how far.
 struct Thing {
     world: World,
-    object: usize,
-    support: Vec<usize>,
+    object: ObstacleId,
+    support: Vec<ObstacleId>,
     grips: Vec<Hold>,
     screw: Screw,
     angle: f32,
@@ -152,7 +153,7 @@ fn knob(device: &Device, at: Vec2, yaw: f32) -> Result<Thing> {
     let screw = Screw::about(at.extend(0.11), Vec3::Z);
     // The Panda's pads 8 cm apart as its fingers are held open, touching closed.
     let calibration = GripperCalibration::new(0.08, 0.0, common::panda_closed());
-    let gripper = device.robot().gripper(0, &calibration)?;
+    let gripper = device.robot().gripper(Hand(0), &calibration)?;
     let mut found =
         batchplan::grasps_on(device, &gripper, std::slice::from_ref(&seen), &o)?.remove(0);
     o.order_for_turn(&gripper, &mut found, Some(screw));
@@ -163,8 +164,8 @@ fn knob(device: &Device, at: Vec2, yaw: f32) -> Result<Thing> {
     };
     Ok(Thing {
         world: World::new(scene.to_vec()),
-        object: 3,
-        support: vec![2],
+        object: ObstacleId(3),
+        support: vec![ObstacleId(2)],
         grips: found
             .iter()
             .map(|g| Hold {
@@ -181,7 +182,7 @@ fn knob(device: &Device, at: Vec2, yaw: f32) -> Result<Thing> {
 /// The Panda's hand of `robot` for grasps of a shape, its pads 8 cm apart: they need no fingers
 /// that slide.
 fn shape_hand(robot: &Robot) -> Result<Gripper> {
-    Ok(robot.gripper(0, &GripperCalibration::new(0.08, 0.0, HashMap::new()))?)
+    Ok(robot.gripper(Hand(0), &GripperCalibration::new(0.08, 0.0, HashMap::new()))?)
 }
 
 /// A cap 4 cm across and 2.5 cm tall on a bottle 7 cm across and 15 cm tall, its thread 5 mm a
@@ -199,8 +200,8 @@ fn cap(robot: &Robot) -> Result<Thing> {
             .map(Hold::from)
             .collect(),
         world: World::new(vec![table(), bottle, cap]),
-        object: 2,
-        support: vec![1],
+        object: ObstacleId(2),
+        support: vec![ObstacleId(1)],
         screw: Screw {
             point: Vec3::new(0.45, 0.2, 0.15),
             direction: Vec3::Z,
@@ -226,8 +227,8 @@ fn lever(robot: &Robot) -> Result<Thing> {
             .map(Hold::from)
             .collect(),
         world: World::new(vec![table(), post, arm]),
-        object: 2,
-        support: vec![1],
+        object: ObstacleId(2),
+        support: vec![ObstacleId(1)],
         screw: Screw::about(hinge, Vec3::Z),
         angle: FRAC_PI_3,
     })
@@ -245,8 +246,8 @@ fn wheel(robot: &Robot) -> Result<Thing> {
             .map(Hold::from)
             .collect(),
         world: World::new(vec![table(), pipe, rim]),
-        object: 2,
-        support: vec![1],
+        object: ObstacleId(2),
+        support: vec![ObstacleId(1)],
         screw: Screw::about(Vec3::new(0.5, 0.15, 0.25), Vec3::Z),
         angle: FRAC_PI_4,
     })
@@ -320,14 +321,23 @@ fn from_nearest(
     let mut touching = thing.world.clone();
     touching
         .touch
-        .push(Touch::new(thing.object, robot.finger_links(0)));
+        .push(Touch::new(thing.object, robot.finger_links(Hand(0))));
     let mut without = thing.world.clone();
     let object = without.remove(thing.object)?;
-    let shifted = |s: usize| if s > thing.object { s - 1 } else { s };
-    let touches = thing.support.iter().map(|&s| Touch::held(shifted(s), 0));
+    let shifted = |s: ObstacleId| {
+        if s > thing.object {
+            ObstacleId(s.0 - 1)
+        } else {
+            s
+        }
+    };
+    let touches = thing
+        .support
+        .iter()
+        .map(|&s| Touch::held(shifted(s), Hand(0)));
     without.touch.extend(touches);
     let worlds = device.upload(&[touching, without])?;
-    let placed = thing.world.obstacles[thing.object].pose();
+    let placed = thing.world.obstacles[thing.object.0].pose();
     let along = ToolPathOptions {
         precision: o.tool_path.precision / 2.0,
         ..o.tool_path.clone()
@@ -358,7 +368,7 @@ fn from_nearest(
         let problems: Vec<IkProblem> = at
             .iter()
             .map(|&t| IkProblem {
-                world: 0,
+                world: WorldId(0),
                 targets: vec![Some(t)],
                 seed: Some(start.to_vec()),
                 hold: vec![],
@@ -386,7 +396,7 @@ fn from_nearest(
                 carries: vec![],
                 touch_links: vec![],
                 also: vec![],
-                hand: 0,
+                hand: Hand(0),
                 object: object.placed(Pose::IDENTITY),
                 grasp: thing.grips[g].pose,
                 locked: HashMap::new(),
@@ -395,9 +405,9 @@ fn from_nearest(
             };
             for (rank, &i) in found.iter().enumerate() {
                 paths.push(ToolPath {
-                    world: 1,
+                    world: WorldId(1),
                     start: solved.solution(i).to_vec(),
-                    hand: 0,
+                    hand: Hand(0),
                     waypoints: waypoints.clone(),
                     hold: vec![],
                     holding: Some(held.clone()),
@@ -432,13 +442,8 @@ fn tasks_of(robot: &Robot, things: &[Thing], enough: Option<usize>) -> Vec<Turn>
         screw: Some(t.screw),
         support: t.support.clone(),
         enough,
-        ..Turn::new(
-            w as u32,
-            robot.default_q(),
-            t.object,
-            t.grips.clone(),
-            t.angle,
-        )
+        world: WorldId(w),
+        ..Turn::new(robot.default_q(), t.object, t.grips.clone(), t.angle)
     });
     each.collect()
 }
@@ -493,7 +498,7 @@ fn fixtures(device: &Device) -> Result<()> {
     };
     // The Panda's pads 8 cm apart as its fingers are held open, touching closed.
     let calibration = GripperCalibration::new(0.08, 0.0, common::panda_closed());
-    let gripper = device.robot().gripper(0, &calibration)?;
+    let gripper = device.robot().gripper(Hand(0), &calibration)?;
     let found = batchplan::grasps_on(device, &gripper, &[surface], &options)?.remove(0);
     let grasped: Vec<Pose> = found
         .iter()
@@ -503,9 +508,8 @@ fn fixtures(device: &Device) -> Result<()> {
         enough: Some(1),
         approach: options.approach,
         ..batchplan::Pull::new(
-            0,
             device.robot().default_q(),
-            2,
+            ObstacleId(2),
             grasped.clone(),
             Vec3::NEG_X,
             0.08,
@@ -517,7 +521,12 @@ fn fixtures(device: &Device) -> Result<()> {
         screw: Some(Screw::about(hinge, Vec3::Z)),
         enough: Some(1),
         approach: options.approach,
-        ..Turn::new(0, device.robot().default_q(), 2, grasped, FRAC_PI_4)
+        ..Turn::new(
+            device.robot().default_q(),
+            ObstacleId(2),
+            grasped,
+            FRAC_PI_4,
+        )
     }];
     let worlds = device.upload(&[World::new(scene)])?;
     let o = TaskOptions::default();

@@ -21,8 +21,8 @@ use anyhow::Result;
 use batchplan::glam::{Quat, Vec3};
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionModel, CollisionWeights, Device, IkOptions, IkProblem, Obstacle, PlanOptions,
-    PlanProblem, Robot, RobotOptions, SdfGrid, SphereOptions, World,
+    CollisionModel, CollisionWeights, Device, Hand, IkOptions, IkProblem, Obstacle, PlanOptions,
+    PlanProblem, Robot, RobotOptions, SdfGrid, SphereOptions, World, WorldId,
 };
 
 /// The median and the best of `calls` runs of `call`, in milliseconds.
@@ -89,8 +89,10 @@ fn main() -> Result<()> {
                     let q = random(robot);
                     let hands = 0..robot.hands();
                     IkProblem {
-                        targets: hands.map(|hand| Some(robot.ee_pose(&q, hand))).collect(),
-                        ..IkProblem::new(0, robot.ee_pose(&q, 0))
+                        targets: hands
+                            .map(|hand| Some(robot.ee_pose(&q, Hand(hand))))
+                            .collect(),
+                        ..IkProblem::new(robot.ee_pose(&q, Hand(0)))
                     }
                 })
                 .collect();
@@ -112,7 +114,7 @@ fn main() -> Result<()> {
     let worlds = device.upload(&tabletops)?;
     for count in [512, 16_384] {
         let q: Vec<f32> = (0..count).flat_map(|_| random(&panda)).collect();
-        let item_world: Vec<u32> = (0..count).map(|i| (i % 64) as u32).collect();
+        let item_world: Vec<WorldId> = (0..count).map(|i| WorldId(i % 64)).collect();
         let weights = CollisionWeights::default();
         let (median, best) = timed(30, || {
             device.evaluate(&worlds, &item_world, &q, &weights)?;
@@ -126,7 +128,10 @@ fn main() -> Result<()> {
     };
     for count in [16, 256] {
         let problems: Vec<PlanProblem> = (0..count)
-            .map(|i| PlanProblem::new((i % 64) as u32, panda.default_q(), random(&panda)))
+            .map(|i| PlanProblem {
+                world: WorldId(i % 64),
+                ..PlanProblem::new(panda.default_q(), random(&panda))
+            })
             .collect();
         let mut solved = 0;
         let (median, best) = timed(8, || {
@@ -154,7 +159,10 @@ fn main() -> Result<()> {
     let cluttered = device.with_robot(&many)?;
     for count in [300, 1000] {
         let problems: Vec<IkProblem> = (0..count)
-            .map(|i| IkProblem::new((i % 64) as u32, many.ee_pose(&random(&many), 0)))
+            .map(|i| IkProblem {
+                world: WorldId(i % 64),
+                ..IkProblem::new(many.ee_pose(&random(&many), Hand(0)))
+            })
             .collect();
         let mut solved = 0;
         let (median, best) = timed(8, || {
@@ -179,14 +187,22 @@ fn main() -> Result<()> {
             .map(|(a, b)| 0.5 * (a + b))
             .collect();
         let ball = World::new(vec![Obstacle::sphere(
-            panda.ee_pose(&halfway, 0).position,
+            panda.ee_pose(&halfway, Hand(0)).position,
             0.08,
         )]);
         let alone = chooser.upload(std::slice::from_ref(&ball))?;
         let ends = [start, &goal[..]].concat();
-        let at_ends = chooser.evaluate(&alone, &[0, 0], &ends, &CollisionWeights::NONE)?;
+        let at_ends = chooser.evaluate(
+            &alone,
+            &[WorldId(0), WorldId(0)],
+            &ends,
+            &CollisionWeights::NONE,
+        )?;
         if at_ends.collision_free(0) && at_ends.collision_free(1) {
-            problems.push(PlanProblem::new(balls.len() as u32, start, goal));
+            problems.push(PlanProblem {
+                world: WorldId(balls.len()),
+                ..PlanProblem::new(start, goal)
+            });
             balls.push(ball);
         }
     }
@@ -207,7 +223,10 @@ fn main() -> Result<()> {
     )?;
     let cluttered = device.with_robot(&ur5e)?;
     let problems: Vec<IkProblem> = (0..1000)
-        .map(|i| IkProblem::new((i % 64) as u32, ur5e.ee_pose(&random(&ur5e), 0)))
+        .map(|i| IkProblem {
+            world: WorldId(i % 64),
+            ..IkProblem::new(ur5e.ee_pose(&random(&ur5e), Hand(0)))
+        })
         .collect();
     let mut solved = 0;
     let (median, best) = timed(30, || {
@@ -254,7 +273,10 @@ fn main() -> Result<()> {
     let apart = device.upload(&with_the_ball_at(Vec3::new(-2.0, 0.0, 0.3)))?;
     let among = device.upload(&with_the_ball_at(Vec3::new(0.3, -0.5, 0.1)))?;
     let problems: Vec<IkProblem> = (0..1000)
-        .map(|i| IkProblem::new((i % 64) as u32, panda.ee_pose(&random(&panda), 0)))
+        .map(|i| IkProblem {
+            world: WorldId(i % 64),
+            ..IkProblem::new(panda.ee_pose(&random(&panda), Hand(0)))
+        })
         .collect();
     let kinds = [
         ("clutter", &worlds),

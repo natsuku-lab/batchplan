@@ -9,7 +9,7 @@ mod common;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use batchplan::{Device, PlanOptions, Robot, RobotOptions, RrtOptions};
+use batchplan::{Device, Hand, PlanOptions, Robot, RobotOptions, RrtOptions};
 
 const UR5E: &str = "ur5e/ur_description/urdf/ur5e.urdf";
 
@@ -27,9 +27,8 @@ fn a_budget_longer_than_the_clock_counts_is_no_deadline() {
     let mut goal = q.clone();
     goal[0] += 0.5;
     let reach = batchplan::PlanProblem::new(
-        0,
         q,
-        batchplan::Goal::Poses(vec![Some(robot.ee_pose(&goal, 0))]),
+        batchplan::Goal::Poses(vec![Some(robot.ee_pose(&goal, Hand(0)))]),
     );
     let patient = PlanOptions {
         seeds: 1,

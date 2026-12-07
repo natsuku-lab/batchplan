@@ -8,7 +8,7 @@ mod common;
 use batchplan::rng::Rng;
 use batchplan::{
     AttachedObject, Device, IkOptions, IkProblem, Obstacle, PlanOptions, PlanProblem,
-    SphereOptions, World, sdf,
+    SphereOptions, World, WorldId, sdf,
 };
 use glam::Vec3;
 
@@ -44,12 +44,18 @@ fn a_one_thread_device_works_on_its_one_thread() {
     let scene: Vec<World> = (0..2).map(|_| common::tabletop(&mut rng)).collect();
     let worlds = device.upload(&scene).unwrap();
     let goals: Vec<IkProblem> = (0..2)
-        .map(|w| IkProblem::new(w, common::grasp_target(&scene[w as usize], &mut rng)))
+        .map(|w| IkProblem {
+            world: WorldId(w),
+            ..IkProblem::new(common::grasp_target(&scene[w], &mut rng))
+        })
         .collect();
     let ik = batchplan::solve_ik(&device, &worlds, &goals, &IkOptions::default()).unwrap();
     let problems: Vec<PlanProblem> = ik
         .solved()
-        .map(|s| PlanProblem::new(s.problem.world, robot.default_q(), s.solution))
+        .map(|s| PlanProblem {
+            world: s.problem.world,
+            ..PlanProblem::new(robot.default_q(), s.solution)
+        })
         .collect();
     assert!(problems.len() >= 2, "{} reaches solved", problems.len());
     let planned = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default()).unwrap();

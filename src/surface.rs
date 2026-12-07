@@ -625,7 +625,7 @@ pub fn grasps_on(
     o: &SurfaceGraspOptions,
 ) -> Result<Vec<Vec<Grasp>>> {
     let (hand, hands) = (gripper.hand(), device.robot().hands());
-    ensure_input!(hand < hands, "hand {hand} of {hands}");
+    ensure_input!(hand.0 < hands, "hand {} of {hands}", hand.0);
     ensure_input!(
         o.turns > 0
             && o.contact > 0.0
@@ -642,7 +642,8 @@ pub fn grasps_on(
     );
     ensure_input!(
         !o.narrow || gripper.sliding(),
-        "narrowing needs jaws that slide (Gripper::sliding), and hand {hand}'s do not as its gripper was calibrated"
+        "narrowing needs jaws that slide (Gripper::sliding), and hand {}'s do not as its gripper was calibrated",
+        hand.0
     );
     ensure_input!(
         o.clearance >= 0.0 && o.clearance.is_finite(),

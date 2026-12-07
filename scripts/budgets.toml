@@ -4,7 +4,7 @@
 # `scripts/budgets.py --write` sets each to its count.
 
 # rows of docs/api.md
-api_rows = 365
+api_rows = 368
 
 # `pub` fields of structs
 public_fields = 459
@@ -13,7 +13,7 @@ public_fields = 459
 options_fields = 133
 
 # lines of code: not blank once comments and strings' contents are left out
-code_lines = 43037
+code_lines = 43109
 
 # `if`s, match arms, `while` and `for` loops
 branches = 4320
@@ -25,13 +25,13 @@ too_many_lines = 111
 excessive_nesting = 533
 
 # functions of more than 5 arguments (clippy::too_many_arguments)
-too_many_arguments = 124
+too_many_arguments = 122
 
 # functions of a cognitive complexity over 15 (clippy's lint of it)
 cognitive_complexity = 28
 
 # findings of clippy's three lints of casts that truncate, lose a sign or wrap
-lossy_casts = 472
+lossy_casts = 467
 
 # `inline(always)` and `inline(never)`
 inline_attributes = 146

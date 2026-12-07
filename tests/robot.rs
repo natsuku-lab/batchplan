@@ -10,10 +10,10 @@ use std::path::{Path, PathBuf};
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionModel, CollisionWeights, Device, Error, Frame, GripperCalibration, IgnoreReason,
+    CollisionModel, CollisionWeights, Device, Error, Frame, GripperCalibration, Hand, IgnoreReason,
     IkOptions, IkProblem, JointLimits, JointState, Obstacle, PairMeshes, Part, PlanOptions,
     PlanProblem, Pose, QualifyOptions, Robot, RobotOptions, SphereOptions, TorqueOptions,
-    Trajectory, World,
+    Trajectory, World, WorldId,
 };
 use glam::{DMat3, DVec3, Mat3, Quat, Vec3};
 use mesh_loader::Loader;
@@ -49,7 +49,7 @@ fn sliding_opening(
         capacity: Some(capacity),
         ..GripperCalibration::new(loaded_gap, closed_gap, closed.clone())
     };
-    let gripper = robot.gripper(0, &calibration).unwrap();
+    let gripper = robot.gripper(Hand(0), &calibration).unwrap();
     gripper.sliding().then_some(gripper.opening())
 }
 
@@ -78,8 +78,8 @@ fn parallel_jaw_motion_matches_the_calibrated_stroke_on_both_sides() {
         friction,
         ..GripperCalibration::new(0.08, 0.0, closed.clone())
     };
-    assert!(panda.gripper(1, &calibration(0.060, 0.5)).is_err());
-    assert!(panda.gripper(0, &calibration(0.081, 0.5)).is_err());
+    assert!(panda.gripper(Hand(1), &calibration(0.060, 0.5)).is_err());
+    assert!(panda.gripper(Hand(0), &calibration(0.081, 0.5)).is_err());
     // A capacity no wider than the closed gap, below it or where it and the closed gap are one
     // step under the loaded gap, which the opening then snaps to.
     let below = GripperCalibration {
@@ -92,7 +92,7 @@ fn parallel_jaw_motion_matches_the_calibrated_stroke_on_both_sides() {
         ..GripperCalibration::new(0.08, step, closed.clone())
     };
     for (wrong, value) in [(below, "0.01"), (at_closed, "0.07999999")] {
-        match panda.gripper(0, &wrong) {
+        match panda.gripper(Hand(0), &wrong) {
             Err(Error::Input(message)) => assert!(message.contains(value), "{message}"),
             other => panic!("{wrong:?}: {other:?}"),
         }
@@ -100,7 +100,7 @@ fn parallel_jaw_motion_matches_the_calibrated_stroke_on_both_sides() {
     for friction in [0.0, -0.5, f32::NAN, f32::INFINITY] {
         assert!(
             matches!(
-                panda.gripper(0, &calibration(0.060, friction)),
+                panda.gripper(Hand(0), &calibration(0.060, friction)),
                 Err(Error::Input(_))
             ),
             "friction {friction}"
@@ -124,7 +124,10 @@ fn an_unchanged_torso_lock_does_not_change_jaw_qualification() {
     assert_eq!(opening(&closed), Some(0.080));
     // A joint closed where it was loaded stays as loaded at every opening.
     let calibration = GripperCalibration::new(0.08, 0.0, closed.clone());
-    let locked = robot.gripper(0, &calibration).unwrap().locked_at(0.04);
+    let locked = robot
+        .gripper(Hand(0), &calibration)
+        .unwrap()
+        .locked_at(0.04);
     assert!(
         locked.len() == 2 && !locked.contains_key("panda_joint1"),
         "{locked:?}"
@@ -218,11 +221,11 @@ fn a_revolving_finger_mimic_cannot_qualify_as_a_slide() {
         ("panda_finger_joint2".into(), 0.0),
     ]);
     let shut = robot.relock(&closed).unwrap();
-    let open = robot.hand_spheres(0);
+    let open = robot.hand_spheres(Hand(0));
     assert!(open.iter().any(|s| s.radius == 0.003 && s.side != 0.0));
     assert!(
         open.iter()
-            .zip(shut.hand_spheres(0))
+            .zip(shut.hand_spheres(Hand(0)))
             .all(|(a, b)| { (a.center - Vec3::Y * a.side * 0.040).distance(b.center) < 1e-6 })
     );
     assert_eq!(sliding_opening(&robot, 0.080, 0.080, 0.0, &closed), None);
@@ -246,7 +249,7 @@ fn openings_convert_between_the_closed_and_loaded_gaps() {
         capacity: Some(capacity),
         ..GripperCalibration::new(loaded, 0.0, fingers(0.0))
     };
-    let gripper = robot.gripper(0, &calibration).unwrap();
+    let gripper = robot.gripper(Hand(0), &calibration).unwrap();
     assert!(gripper.sliding());
     assert_eq!(
         (gripper.opening(), gripper.capacity(), gripper.closed_gap()),
@@ -313,7 +316,7 @@ fn a_hinged_jaw_converts_widths_but_does_not_slide() {
         capacity: Some(capacity),
         ..GripperCalibration::new(loaded, 0.0, HashMap::from([("hinge".into(), -0.1)]))
     };
-    let gripper = robot.gripper(0, &calibration).unwrap();
+    let gripper = robot.gripper(Hand(0), &calibration).unwrap();
     assert!(!gripper.sliding());
     let angle = |opening: f32| gripper.locked_at(opening)["hinge"];
     assert_eq!((angle(loaded), angle(0.0)), (0.6, -0.1));
@@ -603,7 +606,7 @@ fn joints_locked_when_the_model_was_fitted_stay_there() {
     let moved = HashMap::from([("elbow_flex".into(), -1.0)]);
     // A gripper's calibration may name the joint closed elsewhere: it moves nothing.
     let calibration = GripperCalibration::new(0.08, 0.0, moved.clone());
-    let gripper = fitted.gripper(0, &calibration);
+    let gripper = fitted.gripper(Hand(0), &calibration);
     assert!(gripper.is_ok(), "{gripper:?}");
     for robot in [&fitted, &reloaded] {
         let message = format!("{}", robot.relock(&moved).unwrap_err());
@@ -693,11 +696,11 @@ fn mimic_collision_gradients_match_finite_differences() {
         margin: 0.02,
         self_margin: 0.01,
     };
-    let cost = |q: f32| cpu.evaluate(&worlds, &[0], &[q], &w).unwrap().cost[0];
+    let cost = |q: f32| cpu.evaluate(&worlds, &[WorldId(0)], &[q], &w).unwrap().cost[0];
     let (mut checked, mut worst) = (0, 0.0f32);
     for k in 0..60 {
         let q = 0.05 + 0.7 * k as f32 / 59.0;
-        let e = cpu.evaluate(&worlds, &[0], &[q], &w).unwrap();
+        let e = cpu.evaluate(&worlds, &[WorldId(0)], &[q], &w).unwrap();
         if e.cost[0] < 1e-3 {
             continue;
         }
@@ -721,7 +724,7 @@ fn mimic_gripper_evaluates_the_same_on_every_device() {
     let robot = load(GRIPPER);
     let scene = [between_the_fingers(&robot)];
     let q: Vec<f32> = (0..2000).map(|k| 0.8 * k as f32 / 1999.0).collect();
-    let item_world = vec![0; q.len()];
+    let item_world = vec![WorldId(0); q.len()];
     let w = CollisionWeights {
         world: 1000.0,
         self_collision: 1000.0,
@@ -919,7 +922,7 @@ fn collision_models_round_trip_through_files() {
     assert_eq!(reloaded.collision_model(), fitted.collision_model());
     let mut rng = Rng::new(4);
     let q: Vec<f32> = (0..200).flat_map(|_| random_q(&fitted, &mut rng)).collect();
-    let item_world = vec![0; 200];
+    let item_world = vec![WorldId(0); 200];
     let evaluate = |r: &Robot| {
         let cpu = Device::cpu(r).unwrap();
         cpu.evaluate(
@@ -962,7 +965,7 @@ fn srdf_disabled_pairs_are_not_checked() {
     );
     let mut rng = Rng::new(8);
     let q: Vec<f32> = (0..5000).flat_map(|_| random_q(&plain, &mut rng)).collect();
-    let item_world = vec![0; 5000];
+    let item_world = vec![WorldId(0); 5000];
     let clearance = |r: &Robot| {
         let cpu = Device::cpu(r).unwrap();
         cpu.evaluate(
@@ -994,7 +997,7 @@ fn packages_resolve_from_package_dirs_or_by_searching_upward() {
     // The default IK frame is the link with the most actuated joints above it.
     let q = [0.3, -1.0, 1.2, -0.4, 0.9, 0.2];
     assert_eq!(
-        ur5e.ee_pose(&q, 0),
+        ur5e.ee_pose(&q, Hand(0)),
         ur5e.link_pose(&q, "wrist_3_link").unwrap()
     );
 
@@ -1046,7 +1049,7 @@ fn a_urdf_given_as_text_loads_the_robot_its_file_does() {
     let mut rng = Rng::new(3);
     for _ in 0..20 {
         let q = random_q(&file, &mut rng);
-        assert_eq!(text.ee_pose(&q, 0), file.ee_pose(&q, 0));
+        assert_eq!(text.ee_pose(&q, Hand(0)), file.ee_pose(&q, Hand(0)));
     }
 
     // Text has no directory to search upward from or to resolve relative paths against.
@@ -1361,7 +1364,7 @@ fn every_test_arm_loads_spherizes_and_plans() {
         // alone does not escape.
         let mut problems = vec![];
         while problems.len() < 12 {
-            let world = problems.len() as u32 % 4;
+            let world = WorldId(problems.len() % 4);
             let goal: Vec<f32> = (0..robot.dof())
                 .map(|j| {
                     let d = robot.default_q()[j];
@@ -1383,7 +1386,10 @@ fn every_test_arm_loads_spherizes_and_plans() {
                     .unwrap()
                     .collision_free(0)
             {
-                problems.push(PlanProblem::new(world, robot.default_q(), goal));
+                problems.push(PlanProblem {
+                    world,
+                    ..PlanProblem::new(robot.default_q(), goal)
+                });
             }
         }
         for d in common::devices(&robot) {
@@ -1426,19 +1432,19 @@ fn devices_agree(robot: &Robot, scene: &[World]) -> Vec<Device> {
     };
     let devices = common::devices(robot);
     let worlds: Vec<_> = devices.iter().map(|d| d.upload(scene).unwrap()).collect();
-    let cpu = |item_world: &[u32], q: &[f32], w: &CollisionWeights| {
+    let cpu = |item_world: &[WorldId], q: &[f32], w: &CollisionWeights| {
         devices[0].evaluate(&worlds[0], item_world, q, w).unwrap()
     };
     for count in [500, 5000] {
         let q: Vec<f32> = (0..count).flat_map(|_| random_q(robot, &mut rng)).collect();
-        let item_world = vec![0; count];
+        let item_world = vec![WorldId(0); count];
         let reference = cpu(&item_world, &q, &w);
         assert!(
             reference.cost.iter().filter(|&&c| c > 0.0).count() > count / 10,
             "too few configurations carry cost"
         );
         // Seeds where one IK step leaves them, whose clearances IK measures.
-        let target = robot.ee_pose(&random_q(robot, &mut rng), 0);
+        let target = robot.ee_pose(&random_q(robot, &mut rng), Hand(0));
         let o = IkOptions {
             seeds: count,
             iterations: 1,
@@ -1473,7 +1479,7 @@ fn devices_agree(robot: &Robot, scene: &[World]) -> Vec<Device> {
                 "{}, {count}: gradient off by {worst}",
                 d.name()
             );
-            let problem = IkProblem::new(0, target);
+            let problem = IkProblem::new(target);
             let ik = batchplan::solve_ik(d, worlds, &[problem], &o).unwrap();
             let measured = cpu(&item_world, &ik.q, &CollisionWeights::NONE);
             for i in 0..count {
@@ -1546,7 +1552,7 @@ fn robots_past_the_old_kernel_limits_work_on_every_device() {
         let start = vec![0.0; 40];
         let mut goal = vec![0.0; 40];
         goal[0] = 1.0;
-        let problem = PlanProblem::new(0, start, goal);
+        let problem = PlanProblem::new(start, goal);
         let result = batchplan::plan(&d, &worlds, &[problem], &PlanOptions::default()).unwrap();
         assert!(
             result.best(0).is_some(),
@@ -1613,16 +1619,16 @@ fn floating_and_planar_joints_become_one_axis_joints() {
         assert_eq!(robot.dof(), joints.len() + 1);
         // Sliding along x moves the arm along x; the last rotation turns it about z.
         let mut q = vec![0.0; robot.dof()];
-        let home = robot.ee_pose(&q, 0);
+        let home = robot.ee_pose(&q, Hand(0));
         q[0] = 0.3;
-        let slid = robot.ee_pose(&q, 0);
+        let slid = robot.ee_pose(&q, Hand(0));
         assert!(
             (slid.position - home.position - Vec3::new(0.3, 0.0, 0.0)).length() < 1e-5,
             "{kind}: {slid:?}"
         );
         q[0] = 0.0;
         q[joints.len() - 1] = 0.7;
-        let turned = robot.ee_pose(&q, 0);
+        let turned = robot.ee_pose(&q, Hand(0));
         let expected = Mat3::from_quat(Quat::from_rotation_z(0.7) * home.rotation);
         let off = (Mat3::from_quat(turned.rotation) - expected)
             .to_cols_array()
@@ -1638,7 +1644,7 @@ fn floating_and_planar_joints_become_one_axis_joints() {
             let worlds = d.upload(&[World::default()]).unwrap();
             let mut goal = vec![0.0; robot.dof()];
             goal[0] = 0.8;
-            let problem = PlanProblem::new(0, vec![0.0; robot.dof()], goal);
+            let problem = PlanProblem::new(vec![0.0; robot.dof()], goal);
             let result = batchplan::plan(&d, &worlds, &[problem], &PlanOptions::default()).unwrap();
             assert!(
                 result.best(0).is_some(),
@@ -1939,9 +1945,9 @@ fn qualification_measures_how_the_spheres_fit_each_link() {
 fn a_hands_tip_is_how_far_its_spheres_reach_past_its_frame() {
     let robot = common::panda().unwrap();
     let q = robot.default_q();
-    let frame = robot.ee_pose(q, 0);
+    let frame = robot.ee_pose(q, Hand(0));
     let mut farthest = f32::NEG_INFINITY;
-    for link in robot.hand_links(0) {
+    for link in robot.hand_links(Hand(0)) {
         let Some(spheres) = robot.collision_model().spheres.get(link) else {
             continue;
         };
@@ -1956,10 +1962,10 @@ fn a_hands_tip_is_how_far_its_spheres_reach_past_its_frame() {
         farthest > 0.0,
         "the fingertips reach past the frame between them"
     );
-    assert!((robot.tip(0) - farthest).abs() < 1e-6);
+    assert!((robot.tip(Hand(0)) - farthest).abs() < 1e-6);
     assert_eq!(
         robot.qualify(&QualifyOptions::default()).unwrap().tips,
-        [robot.tip(0)]
+        [robot.tip(Hand(0))]
     );
 }
 
@@ -3191,11 +3197,11 @@ fn an_outer_reach_bound_keeps_fk_poses_and_accounts_for_ik_tolerance() {
         Robot::from_urdf(common::TURNTABLE, &RobotOptions::default()).unwrap(),
     ] {
         for hand in 0..robot.hands() {
-            let bound = robot.hand_reach(hand).expect("revolute chain");
+            let bound = robot.hand_reach(Hand(hand)).expect("revolute chain");
             let unit = |rng: &mut Rng| Vec3::new(rng.normal(), rng.normal(), rng.normal());
             let mut kept = vec![];
             for _ in 0..256 {
-                let pose = robot.ee_pose(&random_q(&robot, &mut rng), hand);
+                let pose = robot.ee_pose(&random_q(&robot, &mut rng), Hand(hand));
                 let axis = unit(&mut rng).normalize();
                 let turn = Quat::from_axis_angle(axis, 0.999 * options.rotation_tolerance);
                 let any_way = unit(&mut rng).normalize();
@@ -3232,8 +3238,8 @@ fn an_outer_reach_bound_keeps_fk_poses_and_accounts_for_ik_tolerance() {
         ..Default::default()
     };
     let robot = Robot::load(&path, &options).unwrap();
-    let bound = robot.hand_reach(0).unwrap();
-    let straight = robot.ee_pose(&[0.0; 3], 0);
+    let bound = robot.hand_reach(Hand(0)).unwrap();
+    let straight = robot.ee_pose(&[0.0; 3], Hand(0));
     assert_eq!(straight.position, Vec3::X * 2.5);
     let tight = batchplan::IkOptions {
         position_tolerance: 1e-6,
@@ -3288,7 +3294,7 @@ fn an_outer_reach_bound_keeps_fk_poses_and_accounts_for_ik_tolerance() {
     // of the pose farther out do not.
     let problems = [tool, farther.mul_pose(offset)].map(|target| IkProblem {
         tool_offsets: vec![Some(offset)],
-        ..IkProblem::new(0, target)
+        ..IkProblem::new(target)
     });
     let unmoved = IkOptions {
         iterations: 0,
@@ -3312,7 +3318,12 @@ fn an_outer_reach_bound_keeps_fk_poses_and_accounts_for_ik_tolerance() {
         lock_joints: HashMap::from([("a".into(), 0.0)]),
         ..options.clone()
     };
-    assert!(Robot::load(&path, &locked).unwrap().hand_reach(0).is_none());
+    assert!(
+        Robot::load(&path, &locked)
+            .unwrap()
+            .hand_reach(Hand(0))
+            .is_none()
+    );
     std::fs::write(
         &path,
         arm.replacen("axis xyz=\"0 0 1\"", "axis xyz=\"0 0 0\"", 1),
@@ -3321,14 +3332,14 @@ fn an_outer_reach_bound_keeps_fk_poses_and_accounts_for_ik_tolerance() {
     assert!(
         Robot::load(&path, &options)
             .unwrap()
-            .hand_reach(0)
+            .hand_reach(Hand(0))
             .is_none()
     );
     std::fs::write(&path, arm.replacen("revolute", "prismatic", 1)).unwrap();
     assert!(
         Robot::load(&path, &options)
             .unwrap()
-            .hand_reach(0)
+            .hand_reach(Hand(0))
             .is_none()
     );
 
@@ -3341,7 +3352,7 @@ fn an_outer_reach_bound_keeps_fk_poses_and_accounts_for_ik_tolerance() {
     assert!(
         Robot::load(&path, &options)
             .unwrap()
-            .hand_reach(0)
+            .hand_reach(Hand(0))
             .is_none()
     );
 
@@ -3378,9 +3389,9 @@ fn an_outer_reach_bound_keeps_fk_poses_and_accounts_for_ik_tolerance() {
         targets.push(hand + way * wide.position_tolerance * (1.0 + past));
     }
     let problems: Vec<IkProblem> = (targets.iter())
-        .map(|&at| IkProblem::new(0, Pose::new(at, Quat::from_rotation_z(1.0))))
+        .map(|&at| IkProblem::new(Pose::new(at, Quat::from_rotation_z(1.0))))
         .collect();
-    let bound = robot.hand_reach(0).expect("two revolute joints");
+    let bound = robot.hand_reach(Hand(0)).expect("two revolute joints");
     let ruled_out = |p: &IkProblem| bound.excludes(p.targets[0].expect("a target"), &wide);
     assert!(problems.iter().any(ruled_out), "the bound screens some");
     for d in common::devices(&robot) {
@@ -3446,8 +3457,8 @@ fn a_frame_the_options_add_is_a_hands_frame_where_named() {
     let mut rng = Rng::new(3);
     for _ in 0..20 {
         let q = random_q(&plain, &mut rng);
-        let wanted = plain.ee_pose(&q, 0).mul_pose(ahead).mul_pose(turn);
-        assert!(same_pose(turned.ee_pose(&q, 0), wanted), "at {q:?}");
+        let wanted = plain.ee_pose(&q, Hand(0)).mul_pose(ahead).mul_pose(turn);
+        assert!(same_pose(turned.ee_pose(&q, Hand(0)), wanted), "at {q:?}");
     }
     assert!(
         turned.link_pose(plain.default_q(), "ahead").is_none(),
@@ -3456,20 +3467,20 @@ fn a_frame_the_options_add_is_a_hands_frame_where_named() {
     let on_link = panda_with(vec![Frame::new("palm", "panda_hand", turn)], "palm").unwrap();
     let q = plain.default_q();
     let hand = plain.link_pose(q, "panda_hand").unwrap();
-    assert!(same_pose(on_link.ee_pose(q, 0), hand.mul_pose(turn)));
+    assert!(same_pose(on_link.ee_pose(q, Hand(0)), hand.mul_pose(turn)));
 
     // IK to poses of the turned frame lands them.
     let device = Device::cpu(&turned).unwrap();
     let worlds = device.upload(&[World::default()]).unwrap();
     let targets: Vec<Pose> = (0..8)
-        .map(|_| turned.ee_pose(&random_q(&turned, &mut rng), 0))
+        .map(|_| turned.ee_pose(&random_q(&turned, &mut rng), Hand(0)))
         .collect();
-    let problems: Vec<IkProblem> = targets.iter().map(|&t| IkProblem::new(0, t)).collect();
+    let problems: Vec<IkProblem> = targets.iter().map(|&t| IkProblem::new(t)).collect();
     let o = IkOptions::default();
     let solved = batchplan::solve_ik(&device, &worlds, &problems, &o).unwrap();
     let landed = (0..targets.len()).filter(|&p| {
         solved.best(p).is_some_and(|q| {
-            let at = turned.ee_pose(q, 0);
+            let at = turned.ee_pose(q, Hand(0));
             at.position.distance(targets[p].position) < o.position_tolerance
                 && at.rotation.angle_between(targets[p].rotation) < o.rotation_tolerance
         })
@@ -3477,13 +3488,13 @@ fn a_frame_the_options_add_is_a_hands_frame_where_named() {
     assert!(landed.count() >= 7, "IK lands poses of the frame");
 
     // The tip and the fingers follow the turn: along the tool frame's x, the fingers along -x.
-    let spheres = plain.hand_spheres(0);
+    let spheres = plain.hand_spheres(Hand(0));
     let along_x = spheres.iter().map(|s| s.center.x - 0.01 + s.radius);
     let along_x = along_x.fold(f32::NEG_INFINITY, f32::max);
     assert!(
-        (turned.tip(0) - along_x).abs() < 1e-5,
+        (turned.tip(Hand(0)) - along_x).abs() < 1e-5,
         "{} against {along_x}",
-        turned.tip(0)
+        turned.tip(Hand(0))
     );
     let pointing = |robot: &Robot| {
         robot
@@ -3498,8 +3509,11 @@ fn a_frame_the_options_add_is_a_hands_frame_where_named() {
         "the Panda's fingers point along z: {loaded}"
     );
     assert!(after.dot(Vec3::NEG_X) > 0.999, "turned, along -x: {after}");
-    assert_eq!(turned.hand_links(0).len(), plain.hand_links(0).len() + 1);
-    assert_eq!(turned.finger_links(0), plain.finger_links(0));
+    assert_eq!(
+        turned.hand_links(Hand(0)).len(),
+        plain.hand_links(Hand(0)).len() + 1
+    );
+    assert_eq!(turned.finger_links(Hand(0)), plain.finger_links(Hand(0)));
 }
 
 /// Frames are refused by name where their name is a link's or another frame's, their pose no

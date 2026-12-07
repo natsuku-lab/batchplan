@@ -15,7 +15,7 @@ value_class! {
     /// Another hand's hold of an object a hand holds (`Held.also`).
     Grip(batchplan::Grip) {
         /// The hand.
-        hand: usize,
+        hand: batchplan::Hand,
         /// Its IK frame in the object's frame: the grasp it holds the object by.
         grasp: batchplan::Pose,
     }
@@ -23,7 +23,7 @@ value_class! {
         #[new]
         fn new(hand: usize, grasp: &Pose) -> Self {
             Self(batchplan::Grip {
-                hand,
+                hand: batchplan::Hand(hand),
                 grasp: grasp.0,
             })
         }
@@ -37,7 +37,7 @@ value_class! {
     /// `PlanProblem.holding`, `IkProblem.holding` and `ToolPath.holding` take.
     Held(batchplan::Held) {
         /// The hand holding it: with several, the one whose frame the object is fixed to.
-        hand: usize,
+        hand: batchplan::Hand,
         /// Its shape in the held object's frame (centered at the origin or offset in the body's
         /// frame; its local pose is preserved when placed, like `parts`).
         object: batchplan::Obstacle,
@@ -91,7 +91,7 @@ value_class! {
                 also: vec![],
                 locked: Default::default(),
                 spheres: Default::default(),
-                hand,
+                hand: batchplan::Hand(hand),
                 object: object.0.clone(),
                 grasp: grasp.0,
                 payload: None,
@@ -116,10 +116,10 @@ value_class! {
         /// Where the held object's frame stands in the world when `robot` is at `q`.
         fn object_pose(&self, robot: &Robot, q: &Bound<'_, PyAny>) -> PyResult<Pose> {
             let q = crate::field::floats_of(q, robot.0.dof(), "a configuration")?;
-            if self.0.hand >= robot.0.hands() {
+            if self.0.hand.0 >= robot.0.hands() {
                 return Err(crate::error::InputError::new_err(format!(
                     "hand {} of {}",
-                    self.0.hand,
+                    self.0.hand.0,
                     robot.0.hands()
                 )));
             }
@@ -185,11 +185,11 @@ value_class! {
                 include_subtree,
                 exclude,
             )?;
-            let ee = robot.0.ee_pose(&q, hand);
+            let ee = robot.0.ee_pose(&q, batchplan::Hand(hand));
             let grasp = body_pose.inverse().mul_pose(ee);
             let object = shapes.remove(0);
             let held = batchplan::Held {
-                hand,
+                hand: batchplan::Hand(hand),
                 object,
                 parts: shapes,
                 grasp,
@@ -260,10 +260,10 @@ value_class! {
     /// carried upright is `HandConstraint(0, pose, tilt=0.17)`.
     HandConstraint(batchplan::HandConstraint) {
         /// The hand (`RobotOptions.ee_links`).
-        hand: usize,
+        hand: batchplan::Hand,
         /// The hand whose frame `pose` and the bounds are in, moving with it; `None` for the
         /// world.
-        relative_to: Option<usize>,
+        relative_to: Option<batchplan::Hand>,
         /// The pose the bounds are measured from.
         pose: batchplan::Pose,
         /// How far the hand's origin may be from `pose.position` along each axis of the world, or
@@ -283,7 +283,7 @@ value_class! {
         #[pyo3(signature = (hand, pose, **changes))]
         fn new(hand: usize, pose: &Pose, changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
             Ok(Self(Self::changed(
-                batchplan::HandConstraint::new(hand, pose.0),
+                batchplan::HandConstraint::new(batchplan::Hand(hand), pose.0),
                 changes,
             )?))
         }
