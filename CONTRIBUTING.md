@@ -29,7 +29,25 @@ nightly rustfmt has (`rustup toolchain install nightly --profile minimal -c rust
 checks `docs/api.md` against the rustdoc with a pinned nightly, `nightly-2026-10-21`
 (`rustup toolchain install "$(scripts/api.py --nightly)" --profile minimal`).
 It also runs [ast-grep](https://ast-grep.github.io)'s rule in `scripts/bool_arguments.yml`, from
-the Python crate's dev group.
+the Python crate's dev group, and the budgets below.
+
+## Budgets
+
+`scripts/budgets.toml` holds budgets for counts of the library: rows of `docs/api.md`, public
+fields and options fields, lines of code and branches, functions over 70 lines, of more than 5
+arguments or over a cognitive complexity of 15, blocks nested deeper than 4, the findings of
+clippy's three lints of lossy casts (a cast can count twice), inlining attributes, conditions on
+features, `#[non_exhaustive]` and files over 1,000 lines. `scripts/budgets.py`, which
+`scripts/check.sh` and CI run, counts them (each is defined in it) and fails where a count differs
+from its number:
+
+- A count that fell: lower its number in the same change.
+- A count that rose: bring it down again, or raise its number in the same change, where a reviewer
+  sees it and asks why.
+
+`scripts/budgets.py --write` sets every number to its count, after a rebase onto changes that moved
+them or a new toolchain in `rust-toolchain.toml` (the clippy counts are its lints' findings); read
+its diff before committing it.
 
 ## Review
 

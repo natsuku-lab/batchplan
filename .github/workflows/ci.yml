@@ -47,6 +47,8 @@ jobs:
       # CLAUDE.md's rule that a bare `true` or `false` argument carries a comment.
       - uses: astral-sh/setup-uv@v10.3.3  # tags only exact versions since v8
       - run: uv run --project python --only-group dev ast-grep scan --rule scripts/bool_arguments.yml
+      # The library's size and complexity, held to the budgets in scripts/budgets.toml.
+      - run: scripts/budgets.py
 
   # The Rerun demos, a crate of their own.
   demos:
