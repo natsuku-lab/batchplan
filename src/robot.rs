@@ -370,8 +370,8 @@ pub struct RobotOptions {
     /// How far past a joint's limit a start may read and still be planned from (radians, or
     /// meters for a prismatic joint): 1 mrad, as a joint held at its stop reads a hair past it.
     /// [`plan`](crate::plan), [`follow`](crate::follow) and the tasks clamp such a start onto the
-    /// limit before using it, and the result's problem keeps the clamped start; a start farther
-    /// out is an input error naming the joint, its value and its limits. 0 is strict. Continuous
+    /// limit. The path starts at the corrected configuration. A start farther out is an input error
+    /// naming the joint, its value and its limits. 0 is strict. Continuous
     /// joints have no limit to read past. It forgives joint limits, not contacts.
     pub limit_tolerance: f32,
     /// Directories searched for `package://` packages: each is a package or holds packages.
@@ -426,6 +426,17 @@ pub struct RobotOptions {
     /// ([`Qualification::massless`] lists those, and the links with geometry and no mass), the
     /// description gives no mass, or no joint a torque limit. `None`: torque is not kept.
     pub torque: Option<TorqueOptions>,
+}
+
+impl RobotOptions {
+    fn check(&self) -> error::Result<()> {
+        ensure_input!(
+            self.limit_tolerance.is_finite() && self.limit_tolerance >= 0.0,
+            "RobotOptions::limit_tolerance must be finite and not negative, got {}",
+            self.limit_tolerance
+        );
+        self.spheres.check().map_err(Error::Input)
+    }
 }
 
 impl Default for RobotOptions {
@@ -709,7 +720,7 @@ impl Fk {
 impl Robot {
     /// Loads a robot from URDF, MJCF (`.xml`, `.mjcf`) or OpenUSD (`.usd*`, feature `usd`).
     pub fn load(path: impl AsRef<Path>, o: &RobotOptions) -> error::Result<Self> {
-        o.spheres.check().map_err(Error::Input)?;
+        o.check()?;
         let path = path.as_ref();
         let part = Part {
             path: path.to_path_buf(),
@@ -731,7 +742,7 @@ impl Robot {
     /// paths must be `package://` (found through [`RobotOptions::package_dirs`]), `file://` or
     /// absolute.
     pub fn from_urdf(urdf: &str, o: &RobotOptions) -> error::Result<Self> {
-        o.spheres.check().map_err(Error::Input)?;
+        o.check()?;
         let urdf_error = |e: anyhow::Error| Error::Input(format!("URDF: {e:#}"));
         let description = crate::urdf::from_text(urdf, None, &o.package_dirs);
         let description = with_frames(description.map_err(urdf_error)?, &o.frames)?;
@@ -743,7 +754,7 @@ impl Robot {
     /// root link, `world`. The options name links and joints with their prefixes; give each arm's
     /// hand in `ee_links`.
     pub fn assemble(parts: &[Part], o: &RobotOptions) -> error::Result<Self> {
-        o.spheres.check().map_err(Error::Input)?;
+        o.check()?;
         let mut descriptions = vec![];
         for part in parts {
             let description = description::load_robot(&part.path, &o.package_dirs, &o.variants)
@@ -1530,8 +1541,7 @@ impl Robot {
     /// A batch's starts with each joint within `RobotOptions::limit_tolerance` past a limit
     /// clamped onto it, keeping the original batch when none change: what every call that takes a
     /// start plans from. A start farther out is an input error naming the joint, its value and its
-    /// limits. A strict robot (a tolerance of 0) leaves validation to the caller's own check,
-    /// without another pass over the starts.
+    /// limits.
     #[cfg(feature = "plan")]
     pub(crate) fn correct_starts<'a, T: Clone>(
         &self,
@@ -1541,9 +1551,6 @@ impl Robot {
         start_mut: impl Fn(&mut T) -> &mut [f32],
     ) -> error::Result<Cow<'a, [T]>> {
         let tolerance = self.limit_tolerance;
-        if tolerance == 0.0 {
-            return Ok(Cow::Borrowed(items));
-        }
         let mut changed = false;
         for (i, item) in items.iter().enumerate() {
             let q = start(item);
@@ -2848,11 +2855,6 @@ fn kinematics(desc: &RobotDescription, o: &RobotOptions) -> Result<Robot> {
             *l *= scale;
         }
     }
-    ensure!(
-        o.limit_tolerance.is_finite() && o.limit_tolerance >= 0.0,
-        "RobotOptions::limit_tolerance must be finite and not negative, got {}",
-        o.limit_tolerance
-    );
     Ok(Robot {
         name: desc.name.clone(),
         links,

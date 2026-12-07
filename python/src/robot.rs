@@ -320,7 +320,7 @@ value_class! {
         /// How far past a joint's limit a start may read and still be planned from (radians, or
         /// meters for a prismatic joint): 1 mrad, as a joint held at its stop reads a hair past
         /// it. `plan`, `follow` and the tasks clamp such a start onto the limit before using it,
-        /// and the result's problem keeps the clamped start; a start farther out raises
+        /// and the path starts at the corrected configuration. A start farther out raises
         /// `InputError` naming the joint, its value and its limits. 0 is strict. It forgives joint
         /// limits, not contacts.
         limit_tolerance: f32,

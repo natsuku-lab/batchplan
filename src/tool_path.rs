@@ -2920,3 +2920,68 @@ impl Search for FollowGeneral<'_> {
         self.stage = Stage::Spline;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Follow, ToolPath, ToolPathOptions};
+    use crate::{CollisionModel, Hand, Robot, RobotOptions, Timing, Trajectory, World, common};
+
+    #[test]
+    fn the_motion_through_a_singularity_stays_on_the_line() {
+        let robot = Robot::load(
+            common::asset("ur5e/ur_description/urdf/ur5e.urdf"),
+            &RobotOptions {
+                collision_model: Some(CollisionModel::default()),
+                ..RobotOptions::default()
+            },
+        )
+        .unwrap();
+        // The fifth joint crosses zero. To follow the straight line between these poses,
+        // the wrist needs nearly half a turn.
+        let start = vec![0.0, -1.2, 1.4, -1.8, 0.3, 0.4];
+        let mut mirrored = start.clone();
+        mirrored[4] = -0.3;
+        let from = robot.ee_pose(&start, Hand(0));
+        let to = robot.ee_pose(&mirrored, Hand(0));
+        let path = ToolPath::new(start, Hand(0), vec![to]);
+        let options = ToolPathOptions::default();
+        for device in common::devices(&robot) {
+            let worlds = device.upload(&[World::default()]).unwrap();
+            for (iterations, through) in [(300, false), (1000, true)] {
+                let mut search = Follow::new(&robot, &path, &options, ());
+                search.ik.iterations = iterations;
+                device.search(&worlds, &mut [&mut search], None).unwrap();
+                assert_eq!(
+                    search.covered == 1.0,
+                    through,
+                    "{} at {iterations} iterations: {:?}",
+                    device.name(),
+                    search.stop
+                );
+                let samples = Trajectory::time(&robot, &search.control, &Timing::default())
+                    .unwrap()
+                    .sample(250.0)
+                    .unwrap();
+                let mut swing = 0.0_f32;
+                for q in samples.positions.chunks_exact(robot.dof()) {
+                    swing = swing.max((q[5] - path.start[5]).abs());
+                    let off = common::off_segment(
+                        robot.ee_pose(q, Hand(0)).position,
+                        from.position,
+                        to.position,
+                    );
+                    assert!(
+                        off <= options.precision + 1e-4,
+                        "{}: {off} m off the line",
+                        device.name()
+                    );
+                }
+                assert!(
+                    !through || swing > 2.5,
+                    "{}: wrist swung {swing} rad",
+                    device.name()
+                );
+            }
+        }
+    }
+}

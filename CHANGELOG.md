@@ -119,7 +119,7 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
     step), `rotation_weight` 0.5 m a radian, `damping` 0.02, `collision_step` 0.05, `collision`
     100 and 100 within 1 cm and 5 mm; `IkOptions::COLLISION_MARGIN` reads the 1 cm.
   - `PlanOptions`: `iterations` 100, `collision` 1,000 and 1,000 within 1.2 cm and 1 cm,
-    `samples_per_span` 3, `history` 6 (with `trajopt::MAX_HISTORY`), `initial_step` 0.1,
+    `samples_per_span` 3, `history` 6 (remove imports of `trajopt::MAX_HISTORY`), `initial_step` 0.1,
     `acceleration_weight` 5, `velocity_weight` 10, `validate_substeps` 8. `RrtOptions` (`range` 1,
     `resolution` 1/32, `clearance_ramp` 0.5) and `ShortcutOptions` (`resolution` 1/32, `passes` 3,
     `min_change` 0.1, `straighten` on, `clearance_ramp` 0.5) go: their clearances are one
@@ -172,6 +172,11 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   the search and its shortcuts. In Python, `Detour` and the two `check` methods go.
 
 ### Fixed
+
+- Planning accepts seeds through `u64::MAX`. Robot loaders report invalid limit tolerances as
+  input errors, and a strict start error names the joint and its bounds. Speed caps must be
+  finite. Python checks the length of every list supplied to batched timing and exposes the
+  resting, grasp contact and IK collision distances as class attributes.
 
 - Fitted spheres of a link whose mesh folds over itself or has a shell facing inward could be
   centered outside it and reach many times its tolerance past it, while the collision model's

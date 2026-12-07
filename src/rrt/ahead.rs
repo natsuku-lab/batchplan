@@ -159,7 +159,7 @@ impl Connect<'_> {
             *sent = Some(trees.map(Tree::len));
             ahead.publish(Base {
                 trees: trees.map(Tree::clone),
-                halton: self.halton.rewound(sample as u64 + 1),
+                halton: self.halton.rewound((sample as u64).wrapping_add(1)),
                 world: self.world,
                 range: self.range,
                 resolution: self.resolution,
@@ -501,7 +501,7 @@ impl Helper<'_> {
         let (robot, base) = (self.robot, self.base.as_ref().expect("synced"));
         let target = &mut self.target;
         base.halton
-            .point(base.halton.index() + self.sample as u64 + 1, target);
+            .point_ahead((self.sample as u64).wrapping_add(1), target);
         // The tube's samples come first: while it lasts, as many were drawn before as this one's
         // index.
         let tube = connect::tube_radius(robot, &base.across, base.max_iterations, self.sample);

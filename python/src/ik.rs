@@ -37,6 +37,13 @@ value_class! {
         rng_seed: u64,
     }
     methods {
+        /// World clearance below which IK pushes a seed away from an obstacle (meters).
+        #[classattr]
+        #[pyo3(name = "COLLISION_MARGIN")]
+        fn collision_margin() -> f64 {
+            crate::field::shortest(batchplan::IkOptions::COLLISION_MARGIN)
+        }
+
         #[new]
         #[pyo3(signature = (**changes))]
         fn new(changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {

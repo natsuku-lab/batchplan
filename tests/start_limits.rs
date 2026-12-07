@@ -51,6 +51,31 @@ fn within(tolerance: f32) -> Robot {
     .unwrap()
 }
 
+#[test]
+fn invalid_limit_tolerances_are_input_errors_before_loading() {
+    let part = batchplan::Part {
+        path: "missing.urdf".into(),
+        prefix: String::new(),
+        base: Pose::IDENTITY,
+    };
+    for value in [-0.1, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let options = RobotOptions {
+            limit_tolerance: value,
+            ..RobotOptions::default()
+        };
+        for result in [
+            Robot::load(&part.path, &options),
+            Robot::assemble(std::slice::from_ref(&part), &options),
+            Robot::from_urdf("", &options),
+        ] {
+            assert!(
+                matches!(result, Err(Error::Input(ref message)) if message.contains("limit_tolerance") && message.contains(&value.to_string())),
+                "every loader must identify the invalid tolerance {value} before reading the robot"
+            );
+        }
+    }
+}
+
 fn joint(robot: &Robot, name: &str) -> usize {
     robot.joint_names().iter().position(|n| n == name).unwrap()
 }
@@ -139,7 +164,15 @@ fn corrected_batches_match_explicit_starts_and_keep_continuous_and_held_joints()
     {
         let worlds = device.upload(&[World::default()]).unwrap();
         let strict_worlds = strict.upload(&[World::default()]).unwrap();
-        input(batchplan::plan(&strict, &strict_worlds, &problems, &o));
+        let strict_result = batchplan::plan(&strict, &strict_worlds, &problems, &o);
+        let detail = format!(
+            "start joint {hinge} (hinge) at {} leaves the joint limits [-1, 1]",
+            measured[hinge]
+        );
+        assert!(
+            matches!(strict_result, Err(Error::Input(ref message)) if message.contains(&detail)),
+            "strict starts must identify the joint, value and bounds: {strict_result:?}"
+        );
         let result = batchplan::plan(&device, &worlds, &problems, &o).unwrap();
         let expected =
             batchplan::plan(&device, &worlds, &explicit, &PlanOptions::default()).unwrap();

@@ -1236,7 +1236,13 @@ fn hand_speed_caps_hold_and_bind() {
         ),
         Err(Error::Input(_))
     ));
-    let bad = [(1, 0.2, 0.5), (0, 0.0, 0.5), (0, 0.2, f32::NAN)];
+    let bad = [
+        (1, 0.2, 0.5),
+        (0, 0.0, 0.5),
+        (0, 0.2, f32::NAN),
+        (0, f32::INFINITY, 0.5),
+        (0, 0.2, f32::INFINITY),
+    ];
     for (hand, linear, angular) in bad {
         let speed = HandSpeed {
             hand: Hand(hand),
@@ -1254,7 +1260,7 @@ fn hand_speed_caps_hold_and_bind() {
                     ..Timing::default()
                 }
             ),
-            Err(Error::Input(_))
+            Err(Error::Input(message)) if !(linear.is_infinite() || angular.is_infinite()) || message.contains("inf")
         ));
     }
 }

@@ -62,6 +62,13 @@ value_class! {
         spacing: f32,
     }
     methods {
+        /// Support cell width and greatest distance below the object counted as touching (meters).
+        #[classattr]
+        #[pyo3(name = "TOUCHING")]
+        fn touching() -> f64 {
+            crate::field::shortest(batchplan::RestOptions::TOUCHING)
+        }
+
         #[new]
         #[pyo3(signature = (**changes))]
         fn new(changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {

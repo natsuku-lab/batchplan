@@ -103,6 +103,8 @@ def test_options_are_checked_as_their_calls_check_them():
         bp.IkOptions(seeds=10**12).check()
     with pytest.raises(bp.InputError, match="clearance must be finite"):
         bp.PlanOptions(clearance=-0.01).check()
+    with pytest.raises(bp.InputError, match=r"tool speed.*inf"):
+        bp.TaskOptions(tool_speed=math.inf).check()
     with pytest.raises(bp.InputError, match="step must be finite"):
         bp.ToolPathOptions(step=0.0).check()
 
@@ -119,6 +121,9 @@ def test_values_cannot_change_in_place():
 
 def test_floats_read_back_as_written():
     # f32 defaults read as the decimals they were written as, not their f64 expansions.
+    assert bp.RestOptions.TOUCHING == 0.002
+    assert bp.SurfaceGraspOptions.CONTACT == 0.005
+    assert bp.IkOptions.COLLISION_MARGIN == 0.01
     assert bp.IkOptions().rotation_tolerance == 0.01
     assert bp.TaskOptions().plan.clearance == 0.01
     assert bp.PlanOptions(time_budget=0.25).time_budget == 0.25

@@ -260,6 +260,13 @@ value_class! {
         clearance: f32,
     }
     methods {
+        /// Radius of a fingertip contact patch (meters).
+        #[classattr]
+        #[pyo3(name = "CONTACT")]
+        fn contact() -> f64 {
+            crate::field::shortest(batchplan::SurfaceGraspOptions::CONTACT)
+        }
+
         #[new]
         #[pyo3(signature = (**changes))]
         fn new(changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {

@@ -176,6 +176,21 @@ fn a_search_without_a_limit_relaxes_its_clearance_as_one_with() {
             result.at(0).err()
         );
     }
+    let options = PlanOptions {
+        rng_seed: u64::MAX,
+        ..PlanOptions::default()
+    };
+    let run =
+        || batchplan::plan(&device, &worlds, std::slice::from_ref(&problem), &options).unwrap();
+    let (first, again) = (run(), run());
+    assert_eq!(
+        first.at(0).expect("the search crosses the wall").path,
+        again
+            .at(0)
+            .expect("the repeated search crosses the wall")
+            .path,
+        "a search starting at the last Halton index is reproducible"
+    );
 }
 
 #[test]

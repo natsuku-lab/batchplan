@@ -3129,8 +3129,9 @@ pub(crate) fn check_poses<'a>(
 
 pub(crate) fn check_options(o: &TaskOptions) -> Result<()> {
     ensure_input!(
-        o.tool_speed.is_none_or(|speed| speed > 0.0),
-        "the tool speed must be positive, got {:?}",
+        o.tool_speed
+            .is_none_or(|speed| speed.is_finite() && speed > 0.0),
+        "the tool speed must be finite and positive, got {:?}",
         o.tool_speed
     );
     if let Some(radius) = o.tool_speed_near {

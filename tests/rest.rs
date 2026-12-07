@@ -2840,7 +2840,14 @@ fn near_where_the_caller_points_the_bottle_is_found_against_the_lip() {
     );
     let point = up_there[0].near.unwrap();
     let found = rests_on(&device(), up_there, racks, &o).unwrap().remove(0);
-    nearest_first(&found, &plain, point, |r| (r.pose, r.cost), alike, true);
+    nearest_first(
+        &found,
+        &plain,
+        point,
+        |r| (r.pose, r.cost),
+        alike,
+        /* in_order */ true,
+    );
     let below = found
         .iter()
         .filter(|r| (r.pose.position.x - x).abs() <= o.spacing + TOUCHING && !on_the_grid(r, &o));

@@ -503,6 +503,16 @@ def test_trajectories_start_moving_stop_and_cap_the_hand(ur5e_robot):
     timed = bp.time(device, [path, still.control_points], [1.0, 0.5], start=[motion, None])
     assert timed[0].duration == trajectory.duration
     assert timed[1].duration == bp.Trajectory(ur5e_robot, still.control_points, 0.5).duration
+    for keyword, what in (
+        ("speed_scale", "speed scales"),
+        ("start", "starts"),
+        ("hand_speeds", "lists of hand speeds"),
+        ("holding", "holds"),
+    ):
+        with pytest.raises(bp.InputError, match=f"0 {what} for 1 paths"):
+            bp.time(device, [path], **{keyword: []})
+    with pytest.raises(bp.InputError, match="1 speed scales for 2 paths"):
+        bp.time(device, [path, path], speed_scale=[0.5])
     with pytest.raises(bp.InputError, match="1 starts for 2 paths"):
         bp.time(device, [path, path], start=[motion])
 

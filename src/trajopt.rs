@@ -47,16 +47,16 @@ pub struct PlanOptions {
     /// twice as many (one found near the straight line is searched again first), while fewer are
     /// free than the path has waypoints. Optimized seeds keep this count.
     pub control_points: usize,
-    /// How far the path keeps from the world (meters), away from its ends, which may touch it: 1
-    /// cm. Shortcuts keep it; the search keeps one and a half times it, so they have room to pull
-    /// the path taut. Within 0.5 (joint-space distance) of the start and the goals it shrinks to
-    /// zero. On cuRobo's Panda spheres, which leave parts of its meshes uncovered by up to 18 mm,
-    /// 1 cm here clears the meshes on 93% of the benchmark's paths and none 57% (see the
-    /// benchmarks); 0 pulls paths taut against the spheres.
+    /// Requested distance from world obstacles (meters), 1 cm by default. The search first tries
+    /// 1.5 times this distance and shortcuts try the requested distance. If a spline cannot keep
+    /// it, its samples must still clear the world by 2 mm, or the requested distance if smaller.
+    /// These margins taper to zero within 0.5 joint-space distance of the start and goals.
+    /// On cuRobo's Panda spheres, which leave up to 18 mm of mesh uncovered, 1 cm clears the
+    /// meshes on 93% of the benchmark paths and zero on 57% (see the benchmarks).
     pub clearance: f32,
-    /// Samples a search draws from the joint ranges before it gives up: 10,000. Those near the
-    /// straight line come on top; 0 tries only the straight lines and their bends. More solve
-    /// rarer problems, and unsolvable ones take longer to give up.
+    /// Samples drawn from the joint ranges without clearance, 10,000 by default. The initial
+    /// clearance search gets up to `min(max_samples, 500)` additional samples. Samples near the
+    /// straight line are extra. Zero tries only straight lines and their bends.
     pub max_samples: usize,
     /// Seed of the plan's random choices: where the search's samples start in their Halton
     /// sequence, the optimization seeds' random via points, and the starting configurations of
@@ -890,10 +890,6 @@ fn check(robot: &Robot, worlds: &Worlds, problems: &[PlanProblem], o: &PlanSetti
             "problem {pi} references world {} of {}",
             p.world.0,
             worlds.len()
-        );
-        ensure_input!(
-            p.start.len() == n && p.start.iter().all(|v| v.is_finite()) && robot.within(&p.start),
-            "problem {pi}: the start must have {n} finite values within the joint limits"
         );
         // A pose goal's IK keeps the held joints where the start has them.
         let goal = match &p.goal {

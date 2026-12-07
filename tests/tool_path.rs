@@ -9,10 +9,10 @@ use std::f32::consts::{FRAC_PI_2, PI};
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionModel, CollisionWeights, Contact, Device, Error, Followed, Hand, HandPath, HandSpeed,
-    Held, IkOptions, IkProblem, Obstacle, ObstacleId, PlanOptions, PlanProblem, Pose,
-    PoseTolerance, Robot, RobotOptions, Screw, Timing, ToolPath, ToolPathOptions, ToolPathStop,
-    Touch, Trajectory, World, WorldId, WorldPart,
+    CollisionWeights, Contact, Device, Error, Followed, Hand, HandPath, HandSpeed, Held, IkOptions,
+    IkProblem, Obstacle, ObstacleId, PlanOptions, PlanProblem, Pose, PoseTolerance, Robot,
+    RobotOptions, Screw, Timing, ToolPath, ToolPathOptions, ToolPathStop, Touch, Trajectory, World,
+    WorldId, WorldPart,
 };
 use glam::{Quat, Vec3};
 
@@ -440,66 +440,6 @@ fn sharp_turns_keep_the_precision_at_any_step() {
                     common::off_segment(pose.position, corner.position, end.position),
                 );
                 assert!(off <= o.precision + 1e-4, "{name}: {off} m off the path");
-            }
-        }
-    }
-}
-
-#[test]
-fn the_motion_through_a_singularity_stays_on_the_line() {
-    // The UR5e's wrist lines up where its fifth joint passes zero, and a straight move whose ends
-    // lie on either side of it needs the wrist to swing about half a turn. IK held to the
-    // precision gives up short of it, the hand kept to the line.
-    let options = RobotOptions {
-        collision_model: Some(CollisionModel::default()),
-        ..Default::default()
-    };
-    let robot = Robot::load(
-        common::asset("ur5e/ur_description/urdf/ur5e.urdf"),
-        &options,
-    )
-    .unwrap();
-    let start = vec![0.0, -1.2, 1.4, -1.8, 0.3, 0.4];
-    let mut mirrored = start.clone();
-    mirrored[4] = -0.3;
-    let (from, to) = (
-        robot.ee_pose(&start, Hand(0)),
-        robot.ee_pose(&mirrored, Hand(0)),
-    );
-    for device in common::devices(&robot) {
-        let name = device.name();
-        let worlds = device.upload(&[World::default()]).unwrap();
-        let tool_path = ToolPath {
-            world: WorldId(0),
-            start: start.clone(),
-            hand: Hand(0),
-            waypoints: vec![to],
-            hold: vec![],
-            holding: vec![],
-            also: vec![],
-            tool_offset: None,
-            tolerance: None,
-        };
-        {
-            let o = ToolPathOptions::default();
-            let result =
-                batchplan::follow(&device, &worlds, std::slice::from_ref(&tool_path), &o).unwrap();
-            assert!(
-                result[0].fraction < 1.0,
-                "{name}: through the singularity: {:?}",
-                result[0].stopped
-            );
-            let samples = Trajectory::time(&robot, &result[0].path, &Timing::default())
-                .unwrap()
-                .sample(250.0)
-                .unwrap();
-            for q in samples.positions.chunks(robot.dof()) {
-                let off = common::off_segment(
-                    robot.ee_pose(q, Hand(0)).position,
-                    from.position,
-                    to.position,
-                );
-                assert!(off <= o.precision + 1e-4, "{name}: {off} m off the line");
             }
         }
     }

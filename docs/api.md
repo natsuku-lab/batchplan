@@ -399,7 +399,7 @@ Guide: [planning.md](planning.md#executable-trajectories).
 | `Trajectory::at(t, out)` | The state at time `t` (clamped to the trajectory), written into `out` without allocating. |
 | `Trajectory::stop(robot, t)` | This trajectory from time `t` on, braking to rest along its path: a controlled stop, on a path already checked, for when the motion must not go on (an obstacle appeared, a replan failed). |
 | `Trajectory::sample(hz)` | The trajectory sampled `hz` times per second, from its start to its exact end. |
-| `Trajectory::check(robot, from)` | Verifies the trajectory is safe to run on `robot`: finite, at rest at both ends, within every position limit, and within every velocity, acceleration and jerk limit: exactly for uniform timing, at 64 points per time-map span otherwise. |
+| `Trajectory::check(robot, from)` | Verifies the trajectory starts from `from` (at rest for `None`), ends at rest, and stays finite and within the robot's position, velocity, acceleration and jerk limits: exactly for uniform timing, at 64 points per time-map span otherwise. |
 | `Trajectory::torque_load(robot)` | Each joint's largest torque along the trajectory as a share of its limit on that side, sampled as `Trajectory::check` samples it: 1 at the limit, 0 for a joint without one. Guide: [torque limits](planning.md#torque-limits). |
 
 ## Live motion

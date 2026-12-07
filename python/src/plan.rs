@@ -21,15 +21,22 @@ value_class! {
         /// B-spline control points per path, including the three pinned at each end (at least 7).
         /// A searched path that no spline this size follows is fitted again with twice as many.
         control_points: usize,
-        /// How far the path keeps from the world (meters), away from its ends, which may touch
-        /// it: 1 cm. Shortcuts keep it; the search keeps one and a half times it.
+        /// Requested distance from world obstacles (meters), 1 cm by default. The search first
+        /// tries 1.5 times this distance and shortcuts try the requested distance. If a spline
+        /// cannot keep it, its samples must still clear the world by 2 mm, or the requested
+        /// distance if smaller. These margins taper to zero within 0.5 joint-space distance of the
+        /// start and goals.
         clearance: f32,
-        /// Samples a search draws from the joint ranges before it gives up: 10,000. More solve
-        /// rarer problems, and unsolvable ones take longer to give up.
+        /// Samples drawn from the joint ranges without clearance, 10,000 by default. The initial
+        /// clearance search gets up to `min(max_samples, 500)` additional samples. Samples near the
+        /// straight line are extra. Zero tries only straight lines and their bends.
         max_samples: usize,
-        /// Seed of the plan's random choices: where the search's samples start, and the
-        /// optimization seeds' random via points. Each problem draws its own from it and its start
-        /// and goal, so a problem's plan does not depend on the others in its batch.
+        /// Seed of the plan's random choices: where the search's samples start in their Halton
+        /// sequence, the optimization seeds' random via points, and the starting configurations of
+        /// IK for pose goals, so a retry with another seed varies all three. Each problem draws its
+        /// own via points from it and its start and goal, so a problem's plan does not depend on
+        /// the others in its batch, except that a GPU's IK for pose goals rounds by the batch's
+        /// size (as `solve_ik` there does).
         rng_seed: u64,
         /// Seconds after which optimizing and searching stop and the best valid paths so far are
         /// returned; validation still runs after it. Pose goals' first round of IK counts toward

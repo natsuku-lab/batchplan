@@ -415,11 +415,9 @@ pub(crate) fn time<'py>(
     let slices: Vec<&[f32]> = paths.iter().map(Vec::as_slice).collect();
     // One scale for every path, or a list of one per path.
     let (scale, scales) = match speed_scale {
-        None => (1.0, vec![]),
-        Some(given) => match given.extract::<f32>() {
-            Ok(one) => (one, vec![]),
-            Err(_) => (1.0, field::floats(given)?),
-        },
+        None => (1.0, None),
+        Some(given) if given.try_iter().is_ok() => (1.0, Some(field::floats(given)?)),
+        Some(given) => (given.extract::<f32>()?, None),
     };
     let speeds = match hand_speeds {
         Some(lists) => lists
@@ -443,24 +441,27 @@ pub(crate) fn time<'py>(
         None => vec![],
     };
     let lists = [
-        ("speed scales", scales.len()),
-        ("lists of hand speeds", speeds.len()),
-        ("starts", starts.len()),
-        ("holds", holds.len()),
+        ("speed scales", scales.as_ref().map(Vec::len)),
+        ("lists of hand speeds", hand_speeds.map(|_| speeds.len())),
+        ("starts", start.map(|_| starts.len())),
+        ("holds", holding.map(|_| holds.len())),
     ];
-    let given: Vec<&(&str, usize)> = lists.iter().filter(|(_, len)| *len > 0).collect();
-    if let Some((what, len)) = given.iter().find(|(_, len)| *len != slices.len()) {
-        return Err(InputError::new_err(format!(
-            "{len} {what} for {} paths: give one per path",
-            slices.len()
-        )));
+    for (what, len) in lists {
+        if let Some(len) = len
+            && len != slices.len()
+        {
+            return Err(InputError::new_err(format!(
+                "{len} {what} for {} paths: give one per path",
+                slices.len()
+            )));
+        }
     }
-    // No timing for any path times each as `Timing`'s default does.
-    let count = if given.is_empty() && scale == 1.0 {
+    let count = if scale == 1.0 && lists.iter().all(|(_, len)| len.is_none()) {
         0
     } else {
         slices.len()
     };
+    let scales = scales.unwrap_or_default();
     let each: Vec<batchplan::Timing> = (0..count)
         .map(|i| batchplan::Timing {
             speed_scale: scales.get(i).copied().unwrap_or(scale),

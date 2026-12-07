@@ -225,9 +225,9 @@ impl Trajectory {
                 robot.hands()
             );
             ensure_input!(
-                speed.linear.is_none_or(|cap| cap > 0.0)
-                    && speed.angular.is_none_or(|cap| cap > 0.0),
-                "hand speed caps must be positive, got {:?} m/s and {:?} rad/s",
+                speed.linear.is_none_or(|cap| cap.is_finite() && cap > 0.0)
+                    && speed.angular.is_none_or(|cap| cap.is_finite() && cap > 0.0),
+                "hand speed caps must be finite and positive, got {:?} m/s and {:?} rad/s",
                 speed.linear,
                 speed.angular
             );
@@ -646,9 +646,9 @@ impl Trajectory {
         Ok(out)
     }
 
-    /// Verifies the trajectory is safe to run on `robot`: finite, at rest at both ends, within
-    /// every position limit, and within every velocity, acceleration and jerk limit: exactly
-    /// for uniform timing, at 64 points per time-map span otherwise. Where the robot keeps
+    /// Verifies the trajectory starts from `from` (at rest for `None`), ends at rest, and stays
+    /// finite and within the robot's position, velocity, acceleration and jerk limits: exactly for
+    /// uniform timing, at 64 points per time-map span otherwise. Where the robot keeps
     /// torque limits ([`RobotOptions::torque`](crate::RobotOptions::torque)), every joint's torque
     /// is checked too, by its inverse dynamics at 64 points per time-map span, carrying what the
     /// robot has attached.
