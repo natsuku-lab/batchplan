@@ -23,9 +23,8 @@ READY = {"j1": 0.0, "j2": 30.0, "j3": 0.0, "j4": 90.0, "j5": 0.0, "j6": 60.0, "j
 # table under it. At 2 mm each finger took 105 spheres and the palms at 3 mm 123 each, past a
 # budget of 400 (the load error said so, and what would fit). The pedestal is a link no joint
 # moves: held to 3 cm it leaves the arms most of the budget. The default 10,000 configurations
-# that find pairs never in contact (200,000 for pairs of the two arms) left a finger unchecked
-# against its own arm's second link; 200,000 check every pair MuJoCo finds touching
-# (`python -m oracle.qualify`).
+# that find pairs never in contact left the two hands' fingers unchecked against each other;
+# 200,000 check every pair MuJoCo finds touching (`python -m oracle.qualify`).
 TOLERANCES = {f"{side}_finger_{pad}": 0.003 for side in SIDES for pad in "ab"}
 TOLERANCES["base"] = 0.03
 

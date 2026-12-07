@@ -37,7 +37,6 @@ use rayon::prelude::*;
 use crate::description::{self, TriMesh};
 use crate::rng::Rng;
 use crate::robot::Robot;
-use crate::types::Hand;
 use crate::winding::{Crossings, Surface};
 use crate::world::{self, Obstacle, Shape};
 
@@ -89,9 +88,7 @@ pub struct SphereOptions {
     /// Largest spacing of the interior grid that proposes sphere centers (meters). Small links
     /// use a finer grid.
     pub voxel_size: f32,
-    /// Random configurations used to find link pairs that never collide: 10,000. A pair whose
-    /// links two hands move, as the fingers of two arms, meets only where both arms reach toward
-    /// each other, and takes twenty times as many where these find it never touching.
+    /// Random configurations used to find link pairs that never collide.
     pub self_collision_samples: usize,
 }
 
@@ -1632,8 +1629,7 @@ pub(crate) fn ignore_pairs(
             solids[a].is_some() && solids[b].is_some() && !ignore.contains_key(&(a, b))
         })
         .collect();
-    // Whether each of `pairs` touches at `q`.
-    let touching = |q: &[f32], pairs: &[(usize, usize)]| -> Vec<bool> {
+    let touching = |q: &[f32]| -> Vec<bool> {
         let fk = robot.fk(q);
         let pose = |i: usize| Pose::from_parts(fk.pos[i], Quat::from_mat3(&fk.rot[i]));
         pairs
@@ -1663,43 +1659,24 @@ pub(crate) fn ignore_pairs(
             }
         }
     }
-    // Whether each of `pairs` touches at any of samples `from..to`.
-    let ever = |pairs: &[(usize, usize)], from: usize, to: usize| -> Vec<bool> {
-        (from as u64..to as u64)
-            .into_par_iter()
-            .map(|k| {
-                let mut rng =
-                    Rng::new(FIT_SEED.wrapping_add(k.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
-                let q: Vec<f32> = (0..robot.dof())
-                    .map(|j| rng.range(robot.lower[j], robot.upper[j]))
-                    .collect();
-                touching(&q, pairs)
-            })
-            .reduce(
-                || vec![false; pairs.len()],
-                |a, b| a.iter().zip(&b).map(|(x, y)| x | y).collect(),
-            )
-    };
-    let samples = o.self_collision_samples;
-    let mut found = ever(&pairs, 0, samples);
-    // Pairs whose links two hands' own joints move meet only where both arms reach toward each
-    // other, which few samples of every joint come near: those not yet found take more.
-    let unseen: Vec<usize> = (0..pairs.len())
-        .filter(|&k| !found[k] && !at_default.contains(&pairs[k]) && across_hands(robot, pairs[k]))
-        .collect();
-    let across = samples.saturating_mul(ACROSS_HANDS);
-    if !unseen.is_empty() {
-        let these: Vec<(usize, usize)> = unseen.iter().map(|&k| pairs[k]).collect();
-        let more = ever(&these, samples, across);
-        for (&k, more) in unseen.iter().zip(more) {
-            found[k] = more;
-        }
-    }
+    let ever = (0..o.self_collision_samples as u64)
+        .into_par_iter()
+        .map(|k| {
+            let mut rng = Rng::new(FIT_SEED.wrapping_add(k.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+            let q: Vec<f32> = (0..robot.dof())
+                .map(|j| rng.range(robot.lower[j], robot.upper[j]))
+                .collect();
+            touching(&q)
+        })
+        .reduce(
+            || vec![false; pairs.len()],
+            |a, b| a.iter().zip(&b).map(|(x, y)| x | y).collect(),
+        );
     for (k, &pair) in pairs.iter().enumerate() {
         if at_default.contains(&pair) {
             ignore.insert(pair, IgnoreReason::OverlapAtDefault);
-        } else if !found[k] {
-            let samples = if unseen.contains(&k) { across } else { samples };
+        } else if !ever[k] {
+            let samples = o.self_collision_samples;
             ignore.insert(pair, IgnoreReason::NeverColliding { samples });
         }
     }
@@ -1711,36 +1688,6 @@ pub(crate) fn ignore_pairs(
         reasons.insert(sorted(a, b), reason);
     }
     (out, reasons)
-}
-
-/// How many times [`SphereOptions::self_collision_samples`] a pair whose links two hands' own
-/// joints move takes, where those found it never touching: on the oracle's two arms, 10,000 left
-/// the hands' fingers unchecked against each other, which 80,000 found touching, and 200,000 what
-/// MuJoCo finds touching. Only those pairs are tested past the first samples, so a robot of one
-/// hand draws no more; the two arms load in 208 ms against 191 (on the Ryzen's 32 threads, the
-/// median of six alternated rounds).
-const ACROSS_HANDS: usize = 20;
-
-/// Whether `pair`'s links are each moved by joints of a different hand that the other hand's chain
-/// does not hold, as two arms' links are.
-fn across_hands(robot: &Robot, (a, b): (usize, usize)) -> bool {
-    let hands = robot.hands();
-    if hands < 2 {
-        return false;
-    }
-    let joints: Vec<Vec<usize>> = (0..hands).map(|h| robot.hand_joints(Hand(h))).collect();
-    // The hands whose own joints, those of no other hand, move `link`.
-    let moved_by = |link: usize| -> Vec<usize> {
-        let dofs: Vec<usize> = robot.chain(link).map(|(_, dof)| dof).collect();
-        (0..hands)
-            .filter(|&h| {
-                let own = |dof: &usize| (0..hands).all(|g| g == h || !joints[g].contains(dof));
-                dofs.iter().any(|dof| joints[h].contains(dof) && own(dof))
-            })
-            .collect()
-    };
-    let (of_a, of_b) = (moved_by(a), moved_by(b));
-    of_a.iter().any(|h| of_b.iter().any(|g| g != h))
 }
 
 /// Two links' names, sorted, as [`IgnoredPair::links`] has them.

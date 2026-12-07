@@ -173,12 +173,6 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Fixed
 
-- A robot of two arms fitted at the default `self_collision_samples` (10,000) could leave each
-  hand's fingers unchecked against the other's, which meet only where both arms reach toward each
-  other: a pair of links two hands move that those configurations never find touching takes
-  twenty times as many. The MuJoCo cross-check of two arms finds no contact the robot misses, where
-  it found the arms' links 30 mm into each other; they load 9% slower (208 ms against 191). A
-  robot of one hand fits as before.
 - Fitted spheres of a link whose mesh folds over itself or has a shell facing inward could be
   centered outside it and reach many times its tolerance past it, while the collision model's
   `source` reported the tolerance kept. They are now centered inside and keep within twice the
