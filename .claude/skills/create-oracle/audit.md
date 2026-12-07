@@ -20,7 +20,7 @@ Fix the physical cause the earliest of them shows (the bite’s height, the held
 
 Run the candidate on the same cases with the same evaluator, horizon, placements and controller. Include fresh seeds and identify them separately. Keep timeouts in duration comparisons. Report completion, settled outcome and simulated duration alongside the task observation that motivated the change. Measure planning or authoring time separately if claiming an improvement there.
 
-Use a control that could disprove the claimed behavior. A passive policy can expose a task that succeeds at reset. Lock each arm in turn when the task claims both are necessary: it fails both ways. For a mirrored one-arm task, run each layout with its assigned arm. Run one seed twice: the commanded trajectories match where no call takes a `time_budget`. [Determinism](../../../docs/planning.md#time-budgets-and-determinism)
+Use a control that could disprove the claimed behavior. A passive policy can expose a task that succeeds at reset. Lock each arm in turn when the task claims both are necessary: it fails both ways. For a mirrored one-arm task, run each layout with its assigned arm. Run one seed twice: the commanded trajectories match where no call takes a `time_budget` and no `Follower` replans, which plans under one. [Determinism](../../../docs/planning.md#time-budgets-and-determinism)
 
 ## Motion quality
 

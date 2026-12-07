@@ -10,8 +10,6 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Changed
 
-### Changed
-
 - The GPU backend uses `wgpu` 31; a lost device returns `Error::Gpu` at submission instead of
   continuing to encode or wait on work that was never submitted.
 - The `/create-oracle` skill reads the reset scene, writes a movement plan and probes it before

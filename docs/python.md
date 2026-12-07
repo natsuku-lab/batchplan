@@ -118,6 +118,18 @@ touch. The object pose comes from the simulator at both samples, even if all pad
 Use the contact and drift measurements appropriate to the grasp before attaching the object
 or lowering it onto a support. Importing this adapter requires MuJoCo.
 
+### Holding a MuJoCo body
+
+`Held.from_mujoco_body(model, data, body_name, robot, hand, q)` makes the hold of a live body
+after `mj_forward`: its colliding geoms as the object and its parts, and the grasp from the
+hand's pose at `q`. A mesh geom is held as its box in the geom's frame, so a bore or a slot is
+there only where primitive geoms shape it. The bodies below the named one in the tree are held
+with it unless `include_subtree=False`, which holds that body's geoms alone. Other keywords
+(`spheres`, `touch_links`, `also`, `grasp`) change the hold as `Held.replace` does.
+
+`World.sync_from_mujoco(..., exclude=[...])` leaves out what is held: a geom by its name, or a
+body by its name with every body below it. For one link of a chain, name that link's geoms.
+
 ## Qualifying a robot
 
 Before planning with a new robot or a hand-tuned collision model, check its spheres and what its configurations collide with, as [qualifying a robot](robots.md#qualifying-a-robot) explains:
