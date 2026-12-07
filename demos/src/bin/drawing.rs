@@ -139,15 +139,15 @@ fn main() -> Result<()> {
         tool_offset: None,
     };
     let mut drawings = vec![];
-    for (k, path) in result.paths.iter().enumerate() {
-        if let Some(why) = &result.stopped[k] {
+    for (k, followed) in result.iter().enumerate() {
+        if let Some(why) = &followed.stopped {
             println!(
                 "arm {k}: stopped {:.0}% of the way, {why:?}",
-                100.0 * result.fraction[k]
+                100.0 * followed.fraction
             );
             continue;
         }
-        let samples = Trajectory::with_hand_speed(&robot, path, &[speed])?.sample(HZ)?;
+        let samples = Trajectory::with_hand_speed(&robot, &followed.path, &[speed])?.sample(HZ)?;
         let positions: Vec<&[f32]> = samples.positions.chunks(robot.dof()).collect();
         let tip: Vec<[f32; 3]> = positions
             .iter()

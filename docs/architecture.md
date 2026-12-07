@@ -55,7 +55,7 @@ src/
 ├── live.rs          # Follower and servo: running a motion while the world changes
 │
 │   shared
-├── types.rs         # Pose, JointTrajectory, StartMotion, Solved
+├── types.rs         # Pose, JointTrajectory, StartMotion, Hand, WorldId, ObstacleId
 ├── error.rs         # Error: the kinds a host matches on
 └── rng.rs           # the generator every algorithm seeds from
 ```
@@ -67,7 +67,7 @@ Modules are grouped by what they do, in the order a call meets them. `demos/` is
 - **`Device` is the only way to run a batch.** It holds the robot and a CPU or GPU backend behind the crate-private `Backend` trait, and checks every batch (array shapes, world indices, worlds uploaded to it) before either backend sees it. Worlds go onto it once (`Device::upload`) and every algorithm takes them as `&Worlds`.
 - **Both backends compute the same numbers.** The GPU kernels and `cpu.rs` implement the same math function by function, held together by parity tests. Searches run on CPU threads on either device, so results depend on neither the batch nor the device.
 - **Algorithms are plain functions.** `solve_ik`, `plan`, `follow`, `join`, `pick`, `place` and `handover` take a device, its worlds and problems, and exchange the shared types. Each owns its seeding, validation and choice of answer. There are no planner plugins and no runtime configuration.
-- **Batch-first.** Every call covers many problems, and each problem names its world (a `WorldId`, the first by default), so one call spans many scenes. Results carry their problems (`solved()`).
+- **Batch-first.** Every call covers many problems, and each problem names its world (a `WorldId`, the first by default), so one call spans many scenes. A call answers each problem at its place in the batch: a `Vec` of answers, or for IK and plans, which keep every seed, `at(problem)`.
 - **Seeds come from the problem.** Each problem's generator mixes the options' seed with the problem's own numbers, so a problem draws alike in any batch and on either device.
 
 ## Principles

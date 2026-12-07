@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 use batchplan::rng::Rng;
 use batchplan::{
     CollisionModel, CollisionWeights, Device, Error, Frame, GripperCalibration, Hand, IgnoreReason,
-    IkOptions, IkProblem, JointLimits, JointState, Obstacle, PairMeshes, Part, PlanOptions,
-    PlanProblem, Pose, QualifyOptions, Robot, RobotOptions, SphereOptions, TorqueOptions,
-    Trajectory, World, WorldId,
+    IkOptions, IkProblem, IkResult, JointLimits, JointState, Obstacle, PairMeshes, Part,
+    PlanOptions, PlanProblem, Pose, QualifyOptions, Robot, RobotOptions, SphereOptions,
+    TorqueOptions, Trajectory, World, WorldId,
 };
 use glam::{DMat3, DVec3, Mat3, Quat, Vec3};
 use mesh_loader::Loader;
@@ -1400,7 +1400,7 @@ fn every_test_arm_loads_spherizes_and_plans() {
                 &PlanOptions::default(),
             )
             .unwrap();
-            let solved = result.solved().count();
+            let solved = result.iter().filter(Result::is_ok).count();
             eprintln!(
                 "{path} on {}: planned {solved}/{}",
                 d.name(),
@@ -1481,12 +1481,17 @@ fn devices_agree(robot: &Robot, scene: &[World]) -> Vec<Device> {
             );
             let problem = IkProblem::new(target);
             let ik = batchplan::solve_ik(d, worlds, &[problem], &o).unwrap();
-            let measured = cpu(&item_world, &ik.q, &CollisionWeights::NONE);
-            for i in 0..count {
+            let found: Vec<f32> = ik
+                .seeds(0)
+                .flat_map(|seed| seed.q.iter().copied())
+                .collect();
+            let measured = cpu(&item_world, &found, &CollisionWeights::NONE);
+            let seeds = ik.seeds(0).enumerate();
+            for (i, seed) in seeds {
                 let (world, own) = (measured.world_clearance[i], measured.self_clearance[i]);
                 assert!(
-                    (ik.world_clearance[i] - world).abs() < 1e-4
-                        && (ik.self_clearance[i] - own).abs() < 1e-4,
+                    (seed.world_clearance - world).abs() < 1e-4
+                        && (seed.self_clearance - own).abs() < 1e-4,
                     "{}, {count}: IK's clearances of seed {i}",
                     d.name()
                 );
@@ -1554,11 +1559,7 @@ fn robots_past_the_old_kernel_limits_work_on_every_device() {
         goal[0] = 1.0;
         let problem = PlanProblem::new(start, goal);
         let result = batchplan::plan(&d, &worlds, &[problem], &PlanOptions::default()).unwrap();
-        assert!(
-            result.best(0).is_some(),
-            "{}: no plan for the snake",
-            d.name()
-        );
+        assert!(result.at(0).is_ok(), "{}: no plan for the snake", d.name());
     }
 }
 
@@ -1647,7 +1648,7 @@ fn floating_and_planar_joints_become_one_axis_joints() {
             let problem = PlanProblem::new(vec![0.0; robot.dof()], goal);
             let result = batchplan::plan(&d, &worlds, &[problem], &PlanOptions::default()).unwrap();
             assert!(
-                result.best(0).is_some(),
+                result.at(0).is_ok(),
                 "{}: no plan for the {kind} base",
                 d.name()
             );
@@ -3304,15 +3305,14 @@ fn an_outer_reach_bound_keeps_fk_poses_and_accounts_for_ik_tolerance() {
         let worlds = d.upload(&[World::default()]).unwrap();
         let ik = batchplan::solve_ik(&d, &worlds, &problems, &turning).unwrap();
         let drawn = batchplan::solve_ik(&d, &worlds, &problems, &unmoved).unwrap();
-        let seeds =
-            |p: usize| p * turning.seeds * robot.dof()..(p + 1) * turning.seeds * robot.dof();
-        assert_ne!(ik.q[seeds(0)], drawn.q[seeds(0)], "{}: in reach", d.name());
-        assert_eq!(
-            ik.q[seeds(1)],
-            drawn.q[seeds(1)],
-            "{}: past reach",
-            d.name()
-        );
+        let seeds = |result: &IkResult, p: usize| -> Vec<f32> {
+            result
+                .seeds(p)
+                .flat_map(|seed| seed.q.iter().copied())
+                .collect()
+        };
+        assert_ne!(seeds(&ik, 0), seeds(&drawn, 0), "{}: in reach", d.name());
+        assert_eq!(seeds(&ik, 1), seeds(&drawn, 1), "{}: past reach", d.name());
     }
     let locked = RobotOptions {
         lock_joints: HashMap::from([("a".into(), 0.0)]),
@@ -3398,9 +3398,9 @@ fn an_outer_reach_bound_keeps_fk_poses_and_accounts_for_ik_tolerance() {
         let worlds = d.upload(&[World::default()]).unwrap();
         let ik = batchplan::solve_ik(&d, &worlds, &problems, &wide).unwrap();
         for (p, target) in targets.iter().enumerate() {
-            let measured = ik.position_error[p * wide.seeds];
+            let measured = ik.seeds(p).next().unwrap().position_error;
             assert_eq!(
-                ik.best(p).is_some(),
+                ik.at(p).is_some(),
                 measured < wide.position_tolerance,
                 "{}: {target} measured {measured} off",
                 d.name()
@@ -3479,8 +3479,8 @@ fn a_frame_the_options_add_is_a_hands_frame_where_named() {
     let o = IkOptions::default();
     let solved = batchplan::solve_ik(&device, &worlds, &problems, &o).unwrap();
     let landed = (0..targets.len()).filter(|&p| {
-        solved.best(p).is_some_and(|q| {
-            let at = turned.ee_pose(q, Hand(0));
+        solved.at(p).is_some_and(|solutions| {
+            let at = turned.ee_pose(solutions.best(), Hand(0));
             at.position.distance(targets[p].position) < o.position_tolerance
                 && at.rotation.angle_between(targets[p].rotation) < o.rotation_tolerance
         })

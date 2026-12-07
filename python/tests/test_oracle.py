@@ -45,10 +45,9 @@ def test_vertical_replan_keeps_each_hand_in_its_column():
         with pytest.raises(bp.InputError, match=r"at least 0\.01 rad"):
             problem.with_vertical_approach(o.robot, half_width=0.003, tilt=tilt, twist=twist)
     descent = problem.with_vertical_approach(o.robot, half_width=0.003, tilt=0.1, twist=0.1)
-    result = bp.plan(o.device, worlds, [descent])
-    path = result.best(0)
-    assert path is not None, result.failures[0]
-    o.execute(bp.Trajectory(o.robot, path))
+    path = bp.plan(o.device, worlds, [descent])[0]
+    assert not isinstance(path, bp.PlanFailure), path
+    o.execute(bp.Trajectory(o.robot, path.path))
     for hand, goal in enumerate(goals):
         assert np.linalg.norm(o.hand_pose(hand).position - goal.position) < 0.003
 
@@ -58,7 +57,7 @@ def test_vertical_replan_keeps_each_hand_in_its_column():
         displaced = goals.copy()
         displaced[hand] = bp.Pose(np.add(goal.position, (0.02, 0, 0)), goal.rotation)
         sideways = problem.replace(goal=displaced)
-        assert bp.plan(o.device, worlds, [sideways]).best(0) is not None
+        assert not isinstance(bp.plan(o.device, worlds, [sideways])[0], bp.PlanFailure)
         bounded = sideways.with_vertical_approach(o.robot, half_width=0.003, tilt=0.1, twist=0.1)
         with pytest.raises(bp.InputError, match=f"start breaks its constraints: hand {hand}"):
             bp.plan(o.device, worlds, [bounded])

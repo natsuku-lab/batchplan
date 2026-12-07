@@ -15,7 +15,9 @@ use crate::error::{Result, ensure_input};
 use crate::held::{self, Held};
 use crate::rng::Rng;
 use crate::robot::Robot;
-use crate::task::{self, Candidate, Giver, Leg, Steps, TaskOptions, TaskResult, TaskStep};
+use crate::task::{
+    self, Candidate, Extras, Giver, Leg, Steps, TaskFailure, TaskOptions, TaskPlan, TaskStep,
+};
 use crate::types::{Hand, ObstacleId, Pose, WorldId};
 use crate::world::Touch;
 
@@ -86,7 +88,7 @@ pub fn handover(
     worlds: &Worlds,
     tasks: &[Handover],
     o: &TaskOptions,
-) -> Result<TaskResult<Handover>> {
+) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
     let robot = device.robot();
     let corrected = robot.correct_starts(
         tasks,
@@ -239,6 +241,17 @@ pub fn handover(
         each(TaskStep::Depart, &|on, group| {
             task::straight(on, &meetings, group, &at_its_meeting, Leg::Away, o)
         })?;
+        // What the stops met past the obstacles of the tasks' worlds, named.
+        let meeting = |c: &Candidate| {
+            let t = &tasks[c.task];
+            Extras {
+                obstacles: worlds[t.world.0].obstacles.len(),
+                shapes: 1 + t.held.parts.len(),
+                riders: t.held.carries.len(),
+            }
+        };
+        let met = [TaskStep::Reach, TaskStep::Approach, TaskStep::Depart];
+        task::name_met(&mut candidates, &met, meeting);
     }
 
     // From the start to the meeting, the object in the giver's hand.
@@ -269,12 +282,8 @@ pub fn handover(
         (Some(held), None, 0.0)
     };
     // A held object with a mass is refused above, where the robot keeps torque limits.
-    let outcomes = task::choose(device, tasks.len(), &candidates, o, leaves, |_| {
+    task::choose(device, tasks.len(), &candidates, o, leaves, |_| {
         Ok([None; 3])
-    })?;
-    Ok(TaskResult {
-        problems: tasks.to_vec(),
-        outcomes,
     })
 }
 

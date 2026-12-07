@@ -80,16 +80,20 @@ fn a_gripper_carried_past_a_pillar_stays_upright() {
         };
         let result = batchplan::plan(&device, &worlds, &problems, &o).unwrap();
         assert_eq!(
-            result.solved().count(),
+            result.iter().filter(Result::is_ok).count(),
             problems.len(),
             "{}: every upright reach should be planned",
             device.name()
         );
         let (mut optimized, mut shorter) = (0, 0);
         for p in 0..problems.len() {
-            let base = p * result.seeds;
-            for seed in (0..result.seeds).filter(|&k| result.valid[base + k]) {
-                let q = samples(&robot, &result.paths[base + seed]);
+            let seeds: Vec<_> = result.seeds(p).collect();
+            let valid = seeds
+                .iter()
+                .enumerate()
+                .filter(|(_, planned)| planned.valid);
+            for (seed, planned) in valid {
+                let q = samples(&robot, planned.path);
                 let most = q
                     .iter()
                     .map(|q| tilt_and_twist(&robot, q, Hand(0), down).0)
@@ -107,7 +111,7 @@ fn a_gripper_carried_past_a_pillar_stays_upright() {
                 );
                 if seed > 0 {
                     optimized += 1;
-                    shorter += usize::from(result.length[base + seed] < result.length[base]);
+                    shorter += usize::from(planned.length < seeds[0].length);
                 }
             }
         }
@@ -124,10 +128,9 @@ fn a_gripper_carried_past_a_pillar_stays_upright() {
             })
             .collect();
         let free_result = batchplan::plan(&device, &worlds, &unconstrained, &o).unwrap();
-        let tilts: Vec<f32> = free_result
-            .solved()
-            .map(|s| {
-                samples(&robot, s.solution)
+        let tilts: Vec<f32> = (free_result.iter().filter_map(Result::ok))
+            .map(|planned| {
+                samples(&robot, planned.path)
                     .iter()
                     .map(|q| tilt_and_twist(&robot, q, Hand(0), down).0.to_degrees())
                     .fold(0.0, f32::max)
@@ -173,13 +176,14 @@ fn optimized_seeds_that_break_their_constraints_are_invalid() {
     let result = batchplan::plan(&device, &worlds, &problems, &o).unwrap();
     let (mut kept, mut refused) = (0, 0);
     for p in 0..problems.len() {
-        for seed in 1..result.seeds {
-            let item = p * result.seeds + seed;
-            if !result.valid[item] {
+        // Seed 0 is the searched path; the optimized seeds follow it.
+        let optimized = result.seeds(p).enumerate().skip(1);
+        for (seed, planned) in optimized {
+            if !planned.valid {
                 refused += 1;
                 continue;
             }
-            let most = samples(&robot, &result.paths[item])
+            let most = samples(&robot, planned.path)
                 .iter()
                 .map(|q| tilt_and_twist(&robot, q, Hand(0), down).0)
                 .fold(0.0, f32::max);
@@ -222,7 +226,8 @@ fn short_splines_are_repaired_within_their_constraints() {
     let problems: Vec<PlanProblem> = problems
         .into_iter()
         .enumerate()
-        .filter(|&(i, _)| searched.length[i] < 4.0)
+        // A problem's one seed is its searched path.
+        .filter(|&(i, _)| searched.seeds(i).all(|seed| seed.length < 4.0))
         .map(|(_, p)| p)
         .collect();
     assert!(
@@ -235,22 +240,25 @@ fn short_splines_are_repaired_within_their_constraints() {
         ..PlanOptions::default()
     };
     let result = batchplan::plan(&device, &worlds, &problems, &o).unwrap();
-    assert_eq!(result.solved().count(), problems.len(), "every reach plans");
-    for s in result.solved() {
+    assert_eq!(
+        result.iter().filter(Result::is_ok).count(),
+        problems.len(),
+        "every reach plans"
+    );
+    let solved = (result.iter().enumerate()).filter_map(|(i, answer)| Some((i, answer.ok()?)));
+    for (i, planned) in solved {
         assert_eq!(
-            s.solution.len(),
+            planned.path.len(),
             o.control_points * robot.dof(),
-            "problem {}'s spline grew",
-            s.index
+            "problem {i}'s spline grew"
         );
-        let most = samples(&robot, s.solution)
+        let most = samples(&robot, planned.path)
             .iter()
             .map(|q| tilt_and_twist(&robot, q, Hand(0), down).0)
             .fold(0.0, f32::max);
         assert!(
             most <= bound + 1e-4,
-            "problem {} tilts {:.3}°",
-            s.index,
+            "problem {i} tilts {:.3}°",
             most.to_degrees()
         );
     }
@@ -269,8 +277,9 @@ fn constrained_splines_stay_within_the_joint_ranges() {
     let corner = IkProblem::new(Pose::new(common::zone_corner(), common::upright(0.0)));
     let start = batchplan::solve_ik(&device, &worlds, &[corner], &common::fixture_ik())
         .unwrap()
-        .best(0)
+        .at(0)
         .expect("the corner is in reach")
+        .best()
         .to_vec();
     let goals = common::upright_goals(&device, &worlds, &start, 32, &mut Rng::new(109)).unwrap();
     assert_eq!(
@@ -287,7 +296,7 @@ fn constrained_splines_stay_within_the_joint_ranges() {
         ..PlanProblem::new(start, goals[6].clone())
     };
     let result = batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default()).unwrap();
-    let path = result.best(0).expect("a path");
+    let path = result.at(0).expect("a path").path;
     for point in path.chunks(robot.dof()) {
         for (j, v) in point.iter().enumerate() {
             assert!(
@@ -342,8 +351,8 @@ fn hands_stay_in_their_box_and_twist() {
             let (tilt, turn) = tilt_and_twist(&robot, q, Hand(0), from.rotation);
             tilt > 0.5 + 1e-4 || turn > twist + 1e-4
         };
-        if let Some(path) = result.best(0) {
-            let q = samples(&robot, path);
+        if let Ok(planned) = result.at(0) {
+            let q = samples(&robot, planned.path);
             assert!(
                 !q.iter().any(|q| outside(q)),
                 "a constrained path leaves its box"
@@ -354,7 +363,7 @@ fn hands_stay_in_their_box_and_twist() {
             );
             checked[0] += 1;
         }
-        let q = samples(&robot, result.best(1).expect("an unconstrained path"));
+        let q = samples(&robot, result.at(1).expect("an unconstrained path").path);
         checked[1] += usize::from(q.iter().any(|q| outside(q) || twisted(q)));
     }
     assert!(
@@ -393,7 +402,7 @@ fn an_arm_carries_upright_while_the_other_waits() {
             ..batchplan::IkProblem::new(Pose::new(target, rotation))
         };
         let solved = batchplan::solve_ik(&device, &worlds, &[ik], &Default::default()).unwrap();
-        let Some(goal) = solved.nearest(0, &start) else {
+        let Some(goal) = solved.at(0).map(|solutions| solutions.nearest(&start)) else {
             continue;
         };
         let problem = PlanProblem {
@@ -406,7 +415,9 @@ fn an_arm_carries_upright_while_the_other_waits() {
         };
         let result =
             batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default()).unwrap();
-        let Some(path) = result.best(0) else { continue };
+        let Ok(path) = result.at(0).map(|planned| planned.path) else {
+            continue;
+        };
         for point in path.chunks(robot.dof()) {
             assert!(
                 right.iter().all(|&j| point[j] == start[j]),
@@ -473,13 +484,14 @@ fn two_hands_carry_a_tray_level_between_them() {
         let o = PlanOptions::default();
         let result = batchplan::plan(&device, &worlds, &problems, &o).unwrap();
         assert_eq!(
-            result.solved().count(),
+            result.iter().filter(Result::is_ok).count(),
             problems.len(),
             "{}: every carry should be planned",
             device.name()
         );
-        for s in result.solved() {
-            let q = samples(&robot, s.solution);
+        let solved = (result.iter().enumerate()).filter_map(|(i, answer)| Some((i, answer.ok()?)));
+        for (i, planned) in solved {
+            let q = samples(&robot, planned.path);
             let (mut away, mut turned, mut tilted) = (0.0f32, 0.0f32, 0.0f32);
             for q in &q {
                 let (a, tilt, twist) = off_its_place(&robot, q, place);
@@ -492,16 +504,15 @@ fn two_hands_carry_a_tray_level_between_them() {
                 "{}: carry {} moves the right hand {:.2} mm and {:.4} rad off its place, and \
                  tilts the left {:.2}°",
                 device.name(),
-                s.index,
+                i,
                 away * 1e3,
                 turned,
                 tilted.to_degrees()
             );
             assert!(
                 free(&device, &worlds, &q),
-                "{}: carry {} collides",
-                device.name(),
-                s.index
+                "{}: carry {i} collides",
+                device.name()
             );
         }
         let unconstrained: Vec<PlanProblem> = problems
@@ -513,7 +524,9 @@ fn two_hands_carry_a_tray_level_between_them() {
             .collect();
         let loose = batchplan::plan(&device, &worlds, &unconstrained, &o).unwrap();
         let mean = |r: &batchplan::PlanResult| {
-            let lengths: Vec<f32> = r.solved().map(|s| r.length[s.index * r.seeds]).collect();
+            let lengths: Vec<f32> = (r.iter().filter_map(Result::ok))
+                .map(|planned| planned.length)
+                .collect();
             lengths.iter().sum::<f32>() / lengths.len() as f32
         };
         let (kept, free) = (mean(&result), mean(&loose));
@@ -526,10 +539,9 @@ fn two_hands_carry_a_tray_level_between_them() {
             "{}: carries average {kept:.3} rad, against {free:.3} unconstrained",
             device.name()
         );
-        let apart = loose
-            .solved()
-            .filter(|s| {
-                let q = samples(&robot, s.solution);
+        let apart = (loose.iter().filter_map(Result::ok))
+            .filter(|planned| {
+                let q = samples(&robot, planned.path);
                 q.iter().any(|q| off_its_place(&robot, q, place).0 > 0.01)
             })
             .count();
@@ -550,7 +562,7 @@ fn two_hands_carry_a_tray_level_between_them() {
                 constraints: carried.clone(),
                 ..PlanProblem::new(start.clone(), goal)
             };
-            batchplan::plan(&device, &worlds, &[problem], &o).map(|r| r.best(0).is_some())
+            batchplan::plan(&device, &worlds, &[problem], &o).map(|r| r.at(0).is_ok())
         };
         assert!(
             carry(1.5e-3).unwrap(),
@@ -594,23 +606,27 @@ fn splines_too_short_for_their_paths_grow() {
         ..PlanOptions::default()
     };
     let result = batchplan::plan(&device, &worlds, &problems, &o).unwrap();
-    assert_eq!(result.solved().count(), problems.len(), "every carry plans");
+    assert_eq!(
+        result.iter().filter(Result::is_ok).count(),
+        problems.len(),
+        "every carry plans"
+    );
     let n = robot.dof();
-    for s in result.solved() {
-        let optimized = &result.paths[s.index * result.seeds + 1..(s.index + 1) * result.seeds];
+    let solved = (result.iter().enumerate()).filter_map(|(i, answer)| Some((i, answer.ok()?)));
+    for (i, planned) in solved {
+        // Seed 0 is the searched path; the optimized seeds follow it.
+        let mut optimized = result.seeds(i).skip(1);
         assert!(
-            optimized.iter().all(|p| p.len() == o.control_points * n),
-            "carry {}: an optimized seed has other than {} control points",
-            s.index,
+            optimized.all(|seed| seed.path.len() == o.control_points * n),
+            "carry {i}: an optimized seed has other than {} control points",
             o.control_points
         );
         assert!(
-            s.solution.len() > o.control_points * n,
-            "carry {} plans with {} control points",
-            s.index,
+            planned.path.len() > o.control_points * n,
+            "carry {i} plans with {} control points",
             o.control_points
         );
-        let q = samples(&robot, s.solution);
+        let q = samples(&robot, planned.path);
         for q in &q {
             let (away, tilt, twist) = off_its_place(&robot, q, place);
             let level = tilt_and_twist(&robot, q, Hand(0), common::upright(0.0)).0;
@@ -618,13 +634,13 @@ fn splines_too_short_for_their_paths_grow() {
                 away <= 2e-3 + 1e-5 && tilt.max(twist) <= 0.02 + 1e-4 && level <= bound + 1e-4,
                 "carry {} moves the right hand {:.2} mm and {:.4} rad off its place, and tilts \
                  the left {:.2}°",
-                s.index,
+                i,
                 away * 1e3,
                 tilt.max(twist),
                 level.to_degrees()
             );
         }
-        assert!(free(&device, &worlds, &q), "carry {} collides", s.index);
+        assert!(free(&device, &worlds, &q), "carry {i} collides");
     }
 }
 
@@ -667,11 +683,12 @@ fn constrained_plans_do_not_depend_on_the_batch_or_device() {
             .iter()
             .map(|p| {
                 let r = batchplan::plan(&device, &worlds, std::slice::from_ref(p), &o).unwrap();
-                r.best(0).map(<[f32]>::to_vec)
+                r.at(0).ok().map(|planned| planned.path.to_vec())
             })
             .collect();
-        let batched: Vec<Option<Vec<f32>>> = (0..problems.len())
-            .map(|i| batch.best(i).map(<[f32]>::to_vec))
+        let batched: Vec<Option<Vec<f32>>> = batch
+            .iter()
+            .map(|answer| answer.ok().map(|planned| planned.path.to_vec()))
             .collect();
         assert_eq!(
             batched,
@@ -700,7 +717,7 @@ fn constrained_plans_do_not_depend_on_the_batch_or_device() {
     let other = batchplan::plan(&cpu, &worlds, &problems, &reseeded).unwrap();
     let changed = (0..problems.len())
         .step_by(2)
-        .filter(|&i| other.best(i).map(<[f32]>::to_vec) != runs[0][i])
+        .filter(|&i| other.at(i).ok().map(|planned| planned.path.to_vec()) != runs[0][i])
         .count();
     assert!(changed > 0, "no constrained plan depends on its samples");
 }

@@ -50,8 +50,9 @@ fn a_pose_goal_ends_with_the_hand_at_the_pose_on_every_device() {
         let result = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default()).unwrap();
         for (i, &target) in TARGETS.iter().enumerate() {
             let path = result
-                .best(i)
-                .unwrap_or_else(|| panic!("target {i}: {:?}", result.failures[i]));
+                .at(i)
+                .unwrap_or_else(|why| panic!("target {i}: {why}"))
+                .path;
             let (meters, radians) = missed(&robot, path, down(target));
             assert!(
                 meters < 1.5e-3 && radians < 1.5e-2,
@@ -59,12 +60,9 @@ fn a_pose_goal_ends_with_the_hand_at_the_pose_on_every_device() {
             );
             assert_eq!(&path[..robot.dof()], &start[..]);
         }
-        assert!(
-            matches!(result.problems[0].goal, Goal::Poses(_)),
-            "the problems as given"
-        );
-        let paths: Vec<Option<Vec<f32>>> = (0..TARGETS.len())
-            .map(|i| result.best(i).map(<[f32]>::to_vec))
+        let paths: Vec<Option<Vec<f32>>> = result
+            .iter()
+            .map(|answer| answer.ok().map(|planned| planned.path.to_vec()))
             .collect();
         // IK on a GPU rounds unlike the CPU's, so the goals planned to agree to rounding.
         match &first {
@@ -113,9 +111,9 @@ fn a_pose_goal_ends_at_the_solution_nearest_the_start() {
     };
     let o = PlanOptions::default();
     let ik = batchplan::solve_ik(&device, &worlds, &[ik], &o.goal_ik).unwrap();
-    let solutions = (0..o.goal_ik.seeds).filter(|&i| ik.success[i]);
-    let nearest = solutions
-        .min_by(|&a, &b| apart(ik.solution(a), &start).total_cmp(&apart(ik.solution(b), &start)))
+    let solutions = ik.seeds(0).enumerate().filter(|(_, seed)| seed.success);
+    let (nearest, solution) = solutions
+        .min_by(|(_, a), (_, b)| apart(a.q, &start).total_cmp(&apart(b.q, &start)))
         .unwrap();
     assert!(
         nearest != 0,
@@ -124,9 +122,9 @@ fn a_pose_goal_ends_at_the_solution_nearest_the_start() {
     // Goal IK draws its seeds around the start, so it finds this solution or a nearer one.
     let problem = PlanProblem::new(start.clone(), target);
     let result = batchplan::plan(&device, &worlds, &[problem], &o);
-    let path = result.unwrap().best(0).unwrap().to_vec();
+    let path = result.unwrap().at(0).unwrap().path.to_vec();
     let end = &path[path.len() - robot.dof()..];
-    let (ends, nearest) = (apart(end, &start), apart(ik.solution(nearest), &start));
+    let (ends, nearest) = (apart(end, &start), apart(solution.q, &start));
     assert!(
         ends <= nearest + 1e-4,
         "ends {ends} rad away, against {nearest}"
@@ -153,7 +151,7 @@ fn sixteen_times_the_seeds_solve_what_four_times_miss() {
         };
         let o = IkOptions { seeds, ..few };
         let ik = batchplan::solve_ik(&device, &worlds, &[problem], &o).unwrap();
-        ik.success.iter().any(|&s| s)
+        ik.at(0).is_some()
     };
     assert!(
         !solves(4) && solves(16),
@@ -165,7 +163,7 @@ fn sixteen_times_the_seeds_solve_what_four_times_miss() {
     };
     let problem = PlanProblem::new(start.clone(), target);
     let result = batchplan::plan(&device, &worlds, &[problem], &o).unwrap();
-    assert!(result.best(0).is_some(), "{:?}", result.failures[0]);
+    assert!(result.at(0).is_ok(), "{:?}", result.at(0).err());
 }
 
 /// Each joint of `q` at its value nearest `from` among whole turns within its limits.
@@ -211,11 +209,15 @@ fn a_pose_goal_ends_at_the_nearest_turn_of_its_solutions() {
         ..IkProblem::new(target)
     };
     let ik = batchplan::solve_ik(&device, &worlds, &[problem], &o.goal_ik).unwrap();
-    assert!(ik.success[0] && ik.success[1], "both seeds reach the pose");
+    let seeds: Vec<_> = ik.seeds(0).collect();
+    assert!(
+        seeds.iter().all(|seed| seed.success),
+        "both seeds reach the pose"
+    );
     let turned = |q: &[f32]| apart(&nearest_turn(&robot, &start, q), &start);
     let (raw, at_turns) = (
-        [0, 1].map(|i| apart(ik.solution(i), &start)),
-        [0, 1].map(|i| turned(ik.solution(i))),
+        [0, 1].map(|i| apart(seeds[i].q, &start)),
+        [0, 1].map(|i| turned(seeds[i].q)),
     );
     assert!(
         raw[0] < raw[1] && at_turns[1] < at_turns[0],
@@ -228,7 +230,7 @@ fn a_pose_goal_ends_at_the_nearest_turn_of_its_solutions() {
         &[PlanProblem::new(start.clone(), target)],
         &o,
     );
-    let path = result.unwrap().best(0).unwrap().to_vec();
+    let path = result.unwrap().at(0).unwrap().path.to_vec();
     let end = &path[path.len() - robot.dof()..];
     let ends = apart(end, &start);
     assert!(
@@ -270,15 +272,15 @@ fn pose_goals_keep_what_the_hand_holds() {
         holding: Some(rod.clone()),
         ..PlanProblem::new(start.clone(), goal)
     };
-    let without = holding(ik.nearest(0, &start).unwrap().into());
+    let without = holding(ik.at(0).unwrap().nearest(&start).into());
     let without = batchplan::plan(&device, &worlds, &[without], &o).unwrap();
     assert!(
-        matches!(without.failures[0], Some(PlanFailure::GoalCollides { .. })),
+        matches!(without.at(0), Err(PlanFailure::GoalCollides { .. })),
         "the rod collides where IK without it ends: {:?}",
-        without.failures[0]
+        without.at(0).err()
     );
     let result = batchplan::plan(&device, &worlds, &[holding(target.into())], &o).unwrap();
-    assert!(result.best(0).is_some(), "{:?}", result.failures[0]);
+    assert!(result.at(0).is_ok(), "{:?}", result.at(0).err());
 }
 
 #[test]
@@ -293,15 +295,12 @@ fn goal_ik_rounds_stop_once_the_time_budget_passes() {
         ..PlanOptions::default()
     };
     let result = batchplan::plan(&device, &worlds, std::slice::from_ref(&far), &at_once).unwrap();
-    assert_eq!(result.failures[0], Some(PlanFailure::OutOfTime));
+    assert_eq!(result.at(0).err(), Some(&PlanFailure::OutOfTime));
     let result = batchplan::plan(&device, &worlds, &[far], &PlanOptions::default()).unwrap();
     assert!(
-        matches!(
-            result.failures[0],
-            Some(PlanFailure::GoalUnreachable { .. })
-        ),
+        matches!(result.at(0), Err(PlanFailure::GoalUnreachable { .. })),
         "{:?}",
-        result.failures[0]
+        result.at(0).err()
     );
 }
 
@@ -322,27 +321,24 @@ fn pose_goals_out_of_reach_or_inside_an_obstacle_say_so() {
     ];
     let result = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default()).unwrap();
     assert!(
-        result.best(0).is_some() && result.best(3).is_some(),
+        result.at(0).is_ok() && result.at(3).is_ok(),
         "{:?}",
-        result.failures
+        result.iter().map(Result::err).collect::<Vec<_>>()
     );
     assert!(
-        matches!(
-            result.failures[1],
-            Some(PlanFailure::GoalUnreachable { .. })
-        ),
+        matches!(result.at(1), Err(PlanFailure::GoalUnreachable { .. })),
         "{:?}",
-        result.failures[1]
+        result.at(1).err()
     );
     assert!(
-        matches!(&result.failures[2], Some(PlanFailure::GoalCollides { contacts }) if !contacts.is_empty()),
+        matches!(result.at(2), Err(PlanFailure::GoalCollides { contacts }) if !contacts.is_empty()),
         "{:?}",
-        result.failures[2]
+        result.at(2).err()
     );
-    assert!(result.best(1).is_none() && result.best(2).is_none());
+    assert!(result.at(1).is_err() && result.at(2).is_err());
     // The joint goal planned beside them plans as it does alone.
     let alone = batchplan::plan(&device, &worlds, &problems[3..], &PlanOptions::default()).unwrap();
-    assert_eq!(result.best(3), alone.best(0));
+    assert_eq!(result.at(3), alone.at(0));
 }
 
 #[test]
@@ -360,7 +356,7 @@ fn pose_goals_keep_held_joints_and_constraints() {
         ..PlanProblem::new(start.clone(), target)
     };
     let result = batchplan::plan(&device, &worlds, &[held], &PlanOptions::default()).unwrap();
-    let path = result.best(0).unwrap();
+    let path = result.at(0).unwrap().path;
     assert!(
         path.chunks(robot.dof()).all(|q| q[0] == start[0]),
         "the base stays"
@@ -381,10 +377,10 @@ fn pose_goals_keep_held_joints_and_constraints() {
     let result = batchplan::plan(&device, &worlds, &[pinned], &PlanOptions::default()).unwrap();
     // IK reaches the pose: what fails is the constraint, which every hand converged says.
     assert!(
-        matches!(&result.failures[0], Some(PlanFailure::GoalUnreachable { hands })
+        matches!(result.at(0), Err(PlanFailure::GoalUnreachable { hands })
             if hands.len() == 1 && hands[0].converged),
         "{:?}",
-        result.failures[0]
+        result.at(0).err()
     );
 }
 
@@ -528,7 +524,7 @@ fn nearest_solution(
         ..IkProblem::new(Pose::IDENTITY)
     };
     let ik = batchplan::solve_ik(device, worlds, &[problem], o).unwrap();
-    ik.nearest(0, start).map(<[f32]>::to_vec)
+    ik.at(0).map(|solutions| solutions.nearest(start).to_vec())
 }
 
 /// Where the plan from `start` to `targets` ends.
@@ -540,7 +536,7 @@ fn planned_end(
 ) -> Vec<f32> {
     let problem = PlanProblem::new(start, Goal::Poses(targets.to_vec()));
     let result = batchplan::plan(device, worlds, &[problem], &PlanOptions::default()).unwrap();
-    let path = result.best(0).unwrap();
+    let path = result.at(0).unwrap().path;
     path[path.len() - start.len()..].to_vec()
 }
 

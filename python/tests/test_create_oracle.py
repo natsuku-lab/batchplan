@@ -34,17 +34,17 @@ def test_one_joined_motion_capped_near_the_grasp_beats_a_stop_start_chain(tasks_
     hand = tasks_robot.ee_pose(q)
     grasp = bp.Pose(np.add(hand.position, (0.15, 0.1, -0.15)), hand.rotation)
     above = bp.Pose(np.add(grasp.position, (0.0, 0.0, 0.1)), grasp.rotation)
-    over = bp.follow(device, worlds, [bp.ToolPath(0, q, [above])]).paths[0]
-    descent = bp.follow(device, worlds, [bp.ToolPath(0, over[-1], [grasp])]).paths[0]
+    over = bp.follow(device, worlds, [bp.ToolPath(0, q, [above])])[0].path
+    descent = bp.follow(device, worlds, [bp.ToolPath(0, over[-1], [grasp])])[0].path
     near = bp.HandSpeed(0, 0.05, near=bp.Near(grasp.position, 0.05))
 
     def timed(path):
         return bp.Trajectory.with_hand_speed(tasks_robot, path, near)
 
     chain = sum(timed(path).duration for path in (over, descent))
-    joined = bp.join(device, worlds, [bp.Sequence(0, [over, descent], [0.05])])
-    assert joined.blends[0][0] is not None, "the two blend"
-    ones = [timed(path) for path in joined.paths[0]]
+    joined = bp.join(device, worlds, [bp.Sequence(0, [over, descent], [0.05])])[0]
+    assert joined.blends[0] is not None, "the two blend"
+    ones = [timed(path) for path in joined.paths]
     assert sum(one.duration for one in ones) < chain * 0.97, ([o.duration for o in ones], chain)
     inside, outside = [], []
     for one in ones:
@@ -71,7 +71,7 @@ def test_one_tool_path_through_a_corner_against_two_strokes(tasks_robot):
     hand = tasks_robot.ee_pose(q)
     corner = bp.Pose(np.add(hand.position, (0.15, 0.1, -0.05)), hand.rotation)
     before = bp.Pose(np.add(corner.position, (-0.1, 0.0, 0.0)), hand.rotation)
-    start = bp.follow(device, worlds, [bp.ToolPath(0, q, [before])]).paths[0][-1]
+    start = bp.follow(device, worlds, [bp.ToolPath(0, q, [before])])[0].path[-1]
     cap = bp.HandSpeed(0, 0.1)
 
     def one_and_strokes(degrees):
@@ -79,9 +79,9 @@ def test_one_tool_path_through_a_corner_against_two_strokes(tasks_robot):
         turn = math.radians(degrees)
         end = np.add(corner.position, (0.1 * math.cos(turn), 0.0, -0.1 * math.sin(turn)))
         end = bp.Pose(end, hand.rotation)
-        both = bp.follow(device, worlds, [bp.ToolPath(0, start, [corner, end])]).paths[0]
-        first = bp.follow(device, worlds, [bp.ToolPath(0, start, [corner])]).paths[0]
-        second = bp.follow(device, worlds, [bp.ToolPath(0, first[-1], [end])]).paths[0]
+        both = bp.follow(device, worlds, [bp.ToolPath(0, start, [corner, end])])[0].path
+        first = bp.follow(device, worlds, [bp.ToolPath(0, start, [corner])])[0].path
+        second = bp.follow(device, worlds, [bp.ToolPath(0, first[-1], [end])])[0].path
         strokes = (bp.Trajectory.with_hand_speed(tasks_robot, p, cap) for p in (first, second))
         return bp.Trajectory.with_hand_speed(tasks_robot, both, cap), sum(
             t.duration for t in strokes
@@ -171,15 +171,16 @@ def test_a_pitched_hands_lowest_point_comes_from_its_spheres(tasks_robot):
                 ik = bp.solve_ik(
                     device, free, [bp.IkProblem(0, target, seed=tasks_robot.default_q)]
                 )
-                q = ik.nearest(0, tasks_robot.default_q)
-                assert q is not None, (pitch, roll)
+                assert ik[0] is not None, (pitch, roll)
+                q = ik[0].nearest(tasks_robot.default_q)
                 low = lowest_point(robot, q, 0)
                 lows.setdefault((pitch, roll), []).append(low)
                 for top, meets in ((low - 0.001, False), (low + 0.001, True)):
                     table = bp.Obstacle.cuboid((0.45, 0.0, top - 0.05), (0.4, 0.4, 0.05))
                     worlds = device.upload([bp.World([table])])
                     met = device.contacts(worlds, [0], [q], 0.0)[0]
-                    hit = any(getattr(c, "link", None) in links for c in met)
+                    parts = (getattr(c, "part", None) for c in met)
+                    hit = any(isinstance(p, bp.RobotPart.Link) and p.name in links for p in parts)
                     assert hit == meets, (pitch, roll, top, met)
     moved = max(abs(shut_low - open_low) for open_low, shut_low in lows.values())
     assert moved > 0.01, f"the fingers move the lowest point {moved} m at most"
@@ -217,7 +218,7 @@ def test_one_batch_of_tool_paths_chooses_a_staged_motions_orientation():
     def first_covered(paths):
         """The index of the first of `paths` covered whole, with their result."""
         result = bp.follow(device, worlds, paths)
-        return next(k for k, covered in enumerate(result.fraction) if covered == 1.0), result
+        return next(k for k, followed in enumerate(result) if followed.fraction == 1.0), result
 
     post = bp.Obstacle.cuboid((0.5, 0.417, 0.15), (0.01, 0.01, 0.15))
     links = [*robot.hand_links(0), *robot.hand_links(1)]
@@ -230,18 +231,20 @@ def test_one_batch_of_tool_paths_chooses_a_staged_motions_orientation():
             for turn in candidates
         ]
         ik = bp.solve_ik(device, worlds, firsts)
-        starts = [(k, ik.nearest(k, q)) for k in range(len(candidates))]
-        solved = [(k, start) for k, start in starts if start is not None]
+        solved = [
+            (k, solutions.nearest(q)) for k, solutions in enumerate(ik) if solutions is not None
+        ]
         j, result = first_covered([path(start, candidates[k], 1) for k, start in solved])
         chosen, start = solved[j]
-        assert at_the_work == chosen == first, (touch, at_the_work, chosen, result.fraction)
-    track = np.array(result.paths[j])
+        covered = [followed.fraction for followed in result]
+        assert at_the_work == chosen == first, (touch, at_the_work, chosen, covered)
+    track = np.array(result[j].path)
     assert np.allclose(track[0], start, atol=1e-6), "it starts at its IK solution"
     for hand in (0, 1):
         end = robot.ee_pose(track[-1], hand).position
         assert np.linalg.norm(end - stages(hand, down)[-1].position) < 0.001, (hand, end)
-    transit = bp.plan(device, worlds, [bp.PlanProblem(0, q, start)])
-    assert transit.best(0) is not None, transit.failures[0]
+    transit = bp.plan(device, worlds, [bp.PlanProblem(0, q, start)])[0]
+    assert not isinstance(transit, bp.PlanFailure), transit
 
 
 def test_a_wide_roll_band_leaves_the_jaw_turned(tasks_robot):
@@ -259,9 +262,9 @@ def test_a_wide_roll_band_leaves_the_jaw_turned(tasks_robot):
     )
     for band, left in ((0.01, 0.0), (0.35, 0.3)):
         tolerance = bp.PoseTolerance((0.001, 0.001, 0.001), (0.01, 0.01, band))
-        result = bp.follow(device, free, [bp.ToolPath(0, q, [target], tolerance=tolerance)])
-        assert result.fraction[0] == 1.0, result.stopped[0]
-        end = tasks_robot.ee_pose(result.paths[0][-1])
+        result = bp.follow(device, free, [bp.ToolPath(0, q, [target], tolerance=tolerance)])[0]
+        assert result.fraction == 1.0, result.stopped
+        end = tasks_robot.ee_pose(result.path[-1])
         turn = target.inverse().mul_pose(end)
         roll = math.remainder(2 * math.atan2(turn.rotation[2], turn.rotation[3]), math.tau)
         assert abs(abs(roll) - left) < 0.005, f"the jaw ends {roll} rad from the target"
@@ -293,9 +296,10 @@ def test_the_so101_needs_an_axis_freed_that_its_pose_decides():
                 tolerance = bp.PoseTolerance((0.001, 0.001, 0.001), tuple(rotation))
                 paths.append(bp.ToolPath(0, q, [aside], tolerance=tolerance))
         result = bp.follow(device, free, paths)
-        assert result.fraction[0] == 0.0, (roll, result.fraction[0])
-        assert isinstance(result.stopped[0], bp.ToolPathStop.Unreachable), result.stopped[0]
-        covered = [axis for axis in range(3) if result.fraction[1 + axis] == 1.0]
-        assert covered == [0, 1], (roll, "freed", result.fraction[1:4])
-        covered = [axis for axis in range(3) if result.fraction[4 + axis] == 1.0]
-        assert covered == [banded], (roll, "banded", result.fraction[4:7])
+        fraction, stopped = [followed.fraction for followed in result], result[0].stopped
+        assert fraction[0] == 0.0, (roll, fraction[0])
+        assert isinstance(stopped, bp.ToolPathStop.Unreachable), stopped
+        covered = [axis for axis in range(3) if fraction[1 + axis] == 1.0]
+        assert covered == [0, 1], (roll, "freed", fraction[1:4])
+        covered = [axis for axis in range(3) if fraction[4 + axis] == 1.0]
+        assert covered == [banded], (roll, "banded", fraction[4:7])

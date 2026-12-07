@@ -10,8 +10,9 @@ use std::sync::Arc;
 use batchplan::rng::Rng;
 use batchplan::{
     AttachedObject, CollisionModel, CollisionWeights, Contact, Device, Error, Hand, HandConstraint,
-    IkOptions, IkProblem, Obstacle, ObstacleId, Part, PlanOptions, PlanProblem, Pose, Robot,
-    RobotOptions, SdfGrid, Solved, SphereOptions, Touch, Trajectory, World, WorldId,
+    IkOptions, IkProblem, IkResult, IkSeed, Obstacle, ObstacleId, Part, PlanOptions, PlanProblem,
+    PlanResult, Pose, Robot, RobotOptions, RobotPart, SdfGrid, SphereOptions, Touch, Trajectory,
+    World, WorldId,
 };
 use glam::{EulerRot, Quat, Vec2, Vec3};
 
@@ -554,9 +555,10 @@ fn ik_lanes_step_as_one_configuration() {
     let on_gpu = gpu.upload(&scene).unwrap();
     let laned = batchplan::solve_ik(&gpu, &on_gpu, &few, &o).unwrap();
     let single = batchplan::solve_ik(&gpu, &on_gpu, &many, &o).unwrap();
-    let seeds = few.len() * o.seeds;
+    let (laned, single) = (every_seed(&laned), every_seed(&single));
+    let seeds = laned.len();
     let apart = |i: usize| {
-        let (a, b) = (laned.solution(i), single.solution(i));
+        let (a, b) = (laned[i].q, single[i].q);
         (0..n).map(|j| (a[j] - b[j]).abs()).fold(0.0, f32::max)
     };
     // The push away from obstacles moved some of them: without it the lanes would have nothing to
@@ -566,9 +568,8 @@ fn ik_lanes_step_as_one_configuration() {
         ..o
     };
     let plain = batchplan::solve_ik(&gpu, &on_gpu, &few, &unpushed).unwrap();
-    let pushed = (0..seeds)
-        .filter(|&i| laned.solution(i) != plain.solution(i))
-        .count();
+    let plain = every_seed(&plain);
+    let pushed = (0..seeds).filter(|&i| laned[i].q != plain[i].q).count();
     let together = (0..seeds).filter(|&i| apart(i) < 1e-2).count();
     eprintln!("{pushed} of {seeds} seeds pushed, {together} end within 0.01 rad");
     assert!(
@@ -606,14 +607,16 @@ fn ik_seeds_past_a_chunk_reach_their_own_targets() {
     let on_gpu = gpu.upload(&scene).unwrap();
     let result = batchplan::solve_ik(&gpu, &on_gpu, &problems, &o).unwrap();
     let mut past = 0;
-    let succeeded = (0..result.success.len()).filter(|&i| result.success[i]);
-    for i in succeeded {
-        let target = problems[i / o.seeds].targets[0].expect("one hand");
-        let reached = robot.ee_pose(result.solution(i), Hand(0)).position;
+    // Every seed, problem by problem, as the batch holds them.
+    let seeds = (problems.iter().enumerate())
+        .flat_map(|(p, problem)| result.seeds(p).map(move |seed| (p, problem, seed)));
+    let succeeded = seeds.enumerate().filter(|(_, (_, _, seed))| seed.success);
+    for (i, (p, problem, seed)) in succeeded {
+        let target = problem.targets[0].expect("one hand");
+        let reached = robot.ee_pose(seed.q, Hand(0)).position;
         assert!(
             (reached - target.position).length() < o.position_tolerance * 1.01,
-            "seed {i} of problem {} ends {reached} from its target {}",
-            i / o.seeds,
+            "seed {i} of problem {p} ends {reached} from its target {}",
             target.position
         );
         past += usize::from(i >= 65_536);
@@ -625,10 +628,9 @@ fn ik_seeds_past_a_chunk_reach_their_own_targets() {
 /// whole problems: past the first chunk too, no problem sends on more seeds than are kept.
 #[test]
 fn ik_screens_whole_problems_past_a_chunk() {
-    let Some((robot, gpu, _)) = setup() else {
+    let Some((_, gpu, _)) = setup() else {
         return;
     };
-    let n = robot.dof();
     let scene = worlds(34, 4);
     let problems = ik_problems(&scene, 5);
     let o = IkOptions {
@@ -654,9 +656,8 @@ fn ik_screens_whole_problems_past_a_chunk() {
     let staged = solve(&o);
     let mut went_on = 0;
     for p in 0..problems.len() {
-        let seeds = p * o.seeds..(p + 1) * o.seeds;
-        let moved = seeds
-            .filter(|&i| staged.q[i * n..(i + 1) * n] != screened.q[i * n..(i + 1) * n])
+        let moved = (staged.seeds(p).zip(screened.seeds(p)))
+            .filter(|(a, b)| a.q != b.q)
             .count();
         assert!(moved <= o.kept, "problem {p} sent {moved} seeds on");
         went_on += moved;
@@ -703,48 +704,61 @@ fn ik_matches_cpu_on(
     let (on_cpu, on_gpu) = (cpu.upload(scene).unwrap(), gpu.upload(scene).unwrap());
     let a = batchplan::solve_ik(cpu, &on_cpu, problems, &o).unwrap();
     let b = batchplan::solve_ik(gpu, &on_gpu, problems, &o).unwrap();
+    let (a, b) = (every_seed(&a), every_seed(&b));
     let agree = a
-        .success
         .iter()
-        .zip(&b.success)
-        .filter(|(x, y)| x == y)
+        .zip(&b)
+        .filter(|(x, y)| x.success == y.success)
         .count();
     let (sa, sb) = (
-        a.success.iter().filter(|&&s| s).count(),
-        b.success.iter().filter(|&&s| s).count(),
+        a.iter().filter(|s| s.success).count(),
+        b.iter().filter(|s| s.success).count(),
     );
     eprintln!(
         "{}: seed successes cpu {sa} gpu {sb}, agreement {agree}/{}",
         robot.name(),
-        a.success.len()
+        a.len()
     );
     assert!(
-        sa as f32 > least * a.success.len() as f32,
+        sa as f32 > least * a.len() as f32,
         "too few IK successes ({sa}) to compare"
     );
-    assert!(agree as f32 >= 0.97 * a.success.len() as f32);
+    assert!(agree as f32 >= 0.97 * a.len() as f32);
     // Every GPU success must be a real solution according to the CPU model.
+    let item_problem: Vec<&IkProblem> = (problems.iter())
+        .flat_map(|p| std::iter::repeat_n(p, o.seeds))
+        .collect();
     let eval = cpu
         .evaluate(
             &on_cpu,
-            &(0..b.success.len())
-                .map(|i| problems[i / o.seeds].world)
-                .collect::<Vec<_>>(),
-            &b.q,
+            &item_problem.iter().map(|p| p.world).collect::<Vec<_>>(),
+            &configurations(&b),
             &CollisionWeights::NONE,
         )
         .unwrap();
-    let succeeded = (0..b.success.len()).filter(|&i| b.success[i]);
-    for i in succeeded {
-        for (hand, target) in problems[i / o.seeds].targets.iter().enumerate() {
+    let succeeded = (b.iter().zip(&item_problem).enumerate()).filter(|(_, (s, _))| s.success);
+    for (i, (seed, problem)) in succeeded {
+        for (hand, target) in problem.targets.iter().enumerate() {
             let target = target.expect("every hand has a target");
             assert!(
-                (robot.ee_pose(b.solution(i), Hand(hand)).position - target.position).length()
+                (robot.ee_pose(seed.q, Hand(hand)).position - target.position).length()
                     < o.position_tolerance * 1.01
             );
         }
         assert!(eval.collision_free(i));
     }
+}
+
+/// Every seed of `result`, problem by problem.
+fn every_seed(result: &IkResult) -> Vec<IkSeed<'_>> {
+    (0..result.iter().len())
+        .flat_map(|p| result.seeds(p))
+        .collect()
+}
+
+/// The final configurations of `seeds`, back to back.
+fn configurations(seeds: &[IkSeed]) -> Vec<f32> {
+    seeds.iter().flat_map(|seed| seed.q).copied().collect()
 }
 
 /// A configuration of `robot` within `spread` of its default and 0.05 of its limits in each world
@@ -830,15 +844,19 @@ fn ik_steps_of_hands_sharing_joints_match_cpu() {
     let (on_cpu, on_gpu) = (cpu.upload(&scene).unwrap(), gpu.upload(&scene).unwrap());
     let a = batchplan::solve_ik(&cpu, &on_cpu, &problems, &o).unwrap();
     let b = batchplan::solve_ik(&gpu, &on_gpu, &problems, &o).unwrap();
+    let (a, b) = (
+        configurations(&every_seed(&a)),
+        configurations(&every_seed(&b)),
+    );
     let seeds = problems.iter().flat_map(|p| p.seed.clone().expect("given"));
-    let moved =
-        a.q.iter()
-            .zip(seeds)
-            .fold(0.0f32, |m, (x, s)| m.max((x - s).abs()));
-    let apart =
-        a.q.iter()
-            .zip(&b.q)
-            .fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
+    let moved = a
+        .iter()
+        .zip(seeds)
+        .fold(0.0f32, |m, (x, s)| m.max((x - s).abs()));
+    let apart = a
+        .iter()
+        .zip(&b)
+        .fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
     eprintln!("one step moves joints up to {moved:.3} rad; |cpu-gpu| at most {apart:.2e}");
     assert!(moved > 0.05, "the step moves the arm ({moved})");
     assert!(apart < 1e-4, "one IK step differs by {apart} rad");
@@ -907,7 +925,8 @@ fn ik_errors_at_tools_match_cpu() {
         for o in [still, IkOptions::default()] {
             let a = batchplan::solve_ik(&cpu, &on_cpu, &problems, &o).unwrap();
             let b = batchplan::solve_ik(&gpu, &on_gpu, &problems, &o).unwrap();
-            let count = |r: &batchplan::IkResult| r.success.iter().filter(|&&s| s).count();
+            let (a, b) = (every_seed(&a), every_seed(&b));
+            let count = |seeds: &[IkSeed]| seeds.iter().filter(|s| s.success).count();
             eprintln!(
                 "{}, tools at {}, {} steps: seed successes cpu {} gpu {} of {}",
                 robot.name(),
@@ -915,28 +934,37 @@ fn ik_errors_at_tools_match_cpu() {
                 o.iterations,
                 count(&a),
                 count(&b),
-                a.success.len()
+                a.len()
             );
             if o.iterations == 0 {
-                assert_eq!(a.q, b.q, "both devices draw the same seeds");
-                let apart = (a.rotation_error.iter().zip(&b.rotation_error))
-                    .fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
+                assert_eq!(
+                    configurations(&a),
+                    configurations(&b),
+                    "both devices draw the same seeds"
+                );
+                let apart = (a.iter().zip(&b)).fold(0.0f32, |m, (x, y)| {
+                    m.max((x.rotation_error - y.rotation_error).abs())
+                });
                 // Drivers' `atan2` is good to about 1e-4 rad.
                 assert!(apart < 2e-4, "rotation errors differ by {apart} rad");
             } else {
                 assert!(count(&a) > 0 && count(&b) > 0, "no seed reaches its tools");
             }
+            let item_problem: Vec<&IkProblem> = (problems.iter())
+                .flat_map(|p| std::iter::repeat_n(p, o.seeds))
+                .collect();
             for (name, r) in [("cpu", &a), ("gpu", &b)] {
-                for k in 0..r.success.len() {
-                    let read = r.position_error[k];
-                    let tool = off(r.solution(k), &problems[k / o.seeds]);
+                let seeds = r.iter().zip(&item_problem).enumerate();
+                for (k, (seed, &problem)) in seeds {
+                    let read = seed.position_error;
+                    let tool = off(seed.q, problem);
                     assert!(
                         (read - tool).abs() < 1e-5,
                         "{name}, {} steps: seed {k} reads {read} m, its tools are {tool} m off",
                         o.iterations
                     );
                     assert!(
-                        !r.success[k] || tool < o.position_tolerance * 1.01,
+                        !seed.success || tool < o.position_tolerance * 1.01,
                         "{name}: seed {k} succeeds with its tools {tool} m off"
                     );
                 }
@@ -955,16 +983,17 @@ fn gpu_plans_are_collision_free_under_cpu_check() {
     let problems = ik_problems(&scene, 7);
     let (on_cpu, on_gpu) = (cpu.upload(&scene).unwrap(), gpu.upload(&scene).unwrap());
     let ik = batchplan::solve_ik(&gpu, &on_gpu, &problems, &IkOptions::default()).unwrap();
-    let plan_problems: Vec<PlanProblem> = ik
-        .solved()
-        .map(|s| PlanProblem {
-            world: s.problem.world,
-            ..PlanProblem::new(robot.default_q(), s.solution)
+    let plan_problems: Vec<PlanProblem> = (problems.iter().zip(ik.iter()))
+        .filter_map(|(problem, solutions)| {
+            Some(PlanProblem {
+                world: problem.world,
+                ..PlanProblem::new(robot.default_q(), solutions?.best())
+            })
         })
         .collect();
     let o = PlanOptions::default();
     let result = batchplan::plan(&gpu, &on_gpu, &plan_problems, &o).unwrap();
-    let solved = result.solved().count();
+    let solved = result.iter().filter(Result::is_ok).count();
     eprintln!(
         "ik solved {}/{}; planned {solved}/{}",
         plan_problems.len(),
@@ -983,12 +1012,9 @@ fn gpu_plans_are_collision_free_under_cpu_check() {
     // the planner's validation.
     let per_span = (o.validate_substeps * 4) as f32;
     let (mut dense, mut dense_world) = (vec![], vec![]);
-    for Solved {
-        problem: prob,
-        solution: cp,
-        ..
-    } in result.solved()
-    {
+    let planned = (plan_problems.iter().zip(result.iter()))
+        .filter_map(|(prob, answer)| Some((prob, answer.ok()?.path)));
+    for (prob, cp) in planned {
         let trajectory = Trajectory::try_new(&robot, cp, 1.0).unwrap();
         trajectory.check(&robot).unwrap();
         let samples = trajectory
@@ -1058,17 +1084,18 @@ fn block_straight_lines(
     problems.into_iter().filter(free).collect()
 }
 
-/// Every seed's control points back to back, `per_path` values each, a seed without a path as
-/// zeros: the layout the step and cost comparisons index. No searched path here needs more control
-/// points than the options give.
-fn back_to_back(paths: Vec<Vec<f32>>, per_path: usize) -> Vec<f32> {
-    let mut all = Vec::with_capacity(paths.len() * per_path);
-    for path in paths {
-        if path.is_empty() {
+/// Every seed's control points back to back, problem by problem, `per_path` values each, a seed
+/// without a path as zeros: the layout the step and cost comparisons index. No searched path here
+/// needs more control points than the options give.
+fn back_to_back(result: &PlanResult, per_path: usize) -> Vec<f32> {
+    let mut all = Vec::new();
+    let seeds = (0..result.iter().len()).flat_map(|p| result.seeds(p));
+    for seed in seeds {
+        if seed.path.is_empty() {
             all.resize(all.len() + per_path, 0.0);
         } else {
-            assert_eq!(path.len(), per_path, "a searched path grew");
-            all.extend(path);
+            assert_eq!(seed.path.len(), per_path, "a searched path grew");
+            all.extend_from_slice(seed.path);
         }
     }
     all
@@ -1091,7 +1118,7 @@ fn step_directions(
     let after = |iterations: u32| {
         let result =
             batchplan::plan(d, &worlds, problems, &PlanOptions { iterations, ..*o }).unwrap();
-        back_to_back(result.paths, o.control_points * n)
+        back_to_back(&result, o.control_points * n)
     };
     let (seed, stepped) = (after(step - 1), after(step));
     let clamped = stepped
@@ -1117,18 +1144,20 @@ fn trajopt_directions_match_cpu_element_wise() {
         return;
     };
     let mut worlds = worlds(64, 8);
+    let goals = ik_problems(&worlds, 9);
     let ik = batchplan::solve_ik(
         &cpu,
         &cpu.upload(&worlds).unwrap(),
-        &ik_problems(&worlds, 9),
+        &goals,
         &common::fixture_ik(),
     )
     .unwrap();
-    let reaches: Vec<PlanProblem> = ik
-        .solved()
-        .map(|s| PlanProblem {
-            world: s.problem.world,
-            ..PlanProblem::new(robot.default_q(), s.solution)
+    let reaches: Vec<PlanProblem> = (goals.iter().zip(ik.iter()))
+        .filter_map(|(goal, solutions)| {
+            Some(PlanProblem {
+                world: goal.world,
+                ..PlanProblem::new(robot.default_q(), solutions?.best())
+            })
         })
         .collect();
     let problems = block_straight_lines(&robot, &mut worlds, reaches);
@@ -1322,18 +1351,20 @@ fn trajopt_lowers_the_cost_as_far_as_the_cpu() {
     // Two sets of scenes, pooled: one alone leaves the bound below little room.
     let sets = [(12, 13), (22, 23)].map(|(obstacles, targets)| {
         let mut scene = worlds(32, obstacles);
+        let goals = ik_problems(&scene, targets);
         let ik = batchplan::solve_ik(
             &cpu,
             &cpu.upload(&scene).unwrap(),
-            &ik_problems(&scene, targets),
+            &goals,
             &IkOptions::default(),
         )
         .unwrap();
-        let reaches: Vec<PlanProblem> = ik
-            .solved()
-            .map(|s| PlanProblem {
-                world: s.problem.world,
-                ..PlanProblem::new(robot.default_q(), s.solution)
+        let reaches: Vec<PlanProblem> = (goals.iter().zip(ik.iter()))
+            .filter_map(|(goal, solutions)| {
+                Some(PlanProblem {
+                    world: goal.world,
+                    ..PlanProblem::new(robot.default_q(), solutions?.best())
+                })
             })
             .collect();
         let problems = block_straight_lines(&robot, &mut scene, reaches);
@@ -1385,6 +1416,10 @@ fn costs_after_optimizing(
             ..Default::default()
         };
         let (points, k) = (o.control_points, o.samples_per_span);
+        // Each path's world, as `back_to_back` lays out each problem's seeds.
+        let path_world: Vec<WorldId> = (problems.iter())
+            .flat_map(|p| std::iter::repeat_n(p.world, 1 + o.seeds))
+            .collect();
         let cost =
             |paths: &[f32]| -> f64 {
                 let (mut q, mut item_world, mut smooth) = (vec![], vec![], 0.0f64);
@@ -1395,7 +1430,7 @@ fn costs_after_optimizing(
                             q.extend((0..n).map(|j| {
                                 (0..4).map(|i| w[i] * cp[(span + i) * n + j]).sum::<f32>()
                             }));
-                            item_world.push(problems[item / (1 + o.seeds)].world);
+                            item_world.push(path_world[item]);
                         }
                     }
                     let p = |t: usize, j: usize| f64::from(cp[t * n + j]);
@@ -1419,11 +1454,11 @@ fn costs_after_optimizing(
         let per_path = points * n;
         let seeds =
             batchplan::plan(cpu, &on_cpu, problems, &PlanOptions { iterations: 0, ..o }).unwrap();
-        let seeds = back_to_back(seeds.paths, per_path);
+        let seeds = back_to_back(&seeds, per_path);
         let on_cpu_paths = batchplan::plan(cpu, &on_cpu, problems, &o).unwrap();
-        let on_cpu_paths = back_to_back(on_cpu_paths.paths, per_path);
+        let on_cpu_paths = back_to_back(&on_cpu_paths, per_path);
         let on_gpu_paths = batchplan::plan(gpu, &gpu.upload(scene).unwrap(), problems, &o).unwrap();
-        let on_gpu_paths = back_to_back(on_gpu_paths.paths, per_path);
+        let on_gpu_paths = back_to_back(&on_gpu_paths, per_path);
         start += cost(&seeds);
         a += cost(&on_cpu_paths);
         b += cost(&on_gpu_paths);
@@ -1789,8 +1824,10 @@ fn clustered_links_match_all_pairs_and_cpu() {
                         ec.cost[i],
                         eg.cost[i]
                     );
-                    let ref_map: std::collections::BTreeMap<&[String; 2], f32> =
-                        ref_contacts.iter().map(|(l, d)| (l, *d)).collect();
+                    let ref_map: std::collections::BTreeMap<[RobotPart; 2], f32> = (ref_contacts
+                        .iter())
+                    .map(|(l, d)| (l.clone().map(RobotPart::from), *d))
+                    .collect();
                     for (dev_name, list) in [("cpu", &cpu_contacts[i]), ("gpu", &gpu_contacts[i])] {
                         assert_eq!(
                             list.len(),
@@ -1801,7 +1838,10 @@ fn clustered_links_match_all_pairs_and_cpu() {
                         let mut seen = std::collections::BTreeSet::new();
                         for got in list {
                             match got {
-                                Contact::SelfCollision { links, distance } => {
+                                Contact::SelfCollision {
+                                    parts: links,
+                                    distance,
+                                } => {
                                     assert!(
                                         *distance >= prev - 1e-6,
                                         "{label}[{i}] ({dev_name}): contacts out of order ({distance} < {prev})"
@@ -1820,20 +1860,17 @@ fn clustered_links_match_all_pairs_and_cpu() {
                                     );
                                 }
                                 Contact::World { .. } => panic!("empty world has world contact"),
-                                other => panic!("unexpected contact variant: {other:?}"),
                             }
                         }
                         if ref_smin < within {
-                            let exp_pair = ref_closest.as_ref().expect("closest pair exists");
-                            #[expect(
-                                clippy::wildcard_enum_match_arm,
-                                reason = "`Contact` is non-exhaustive: a match on it outside its crate needs a wildcard"
-                            )]
+                            let exp_pair = (ref_closest.clone())
+                                .expect("closest pair exists")
+                                .map(RobotPart::from);
                             let has_min = list.iter().any(|c| match c {
-                                Contact::SelfCollision { links, distance } => {
-                                    links == exp_pair && (*distance - ref_smin).abs() < 1e-4
+                                Contact::SelfCollision { parts, distance } => {
+                                    *parts == exp_pair && (*distance - ref_smin).abs() < 1e-4
                                 }
-                                _ => false,
+                                Contact::World { .. } => false,
                             });
                             assert!(
                                 has_min,
@@ -1889,15 +1926,15 @@ fn clustered_links_match_all_pairs_and_cpu() {
     let ik_o = IkOptions::default();
     let ik_c = batchplan::solve_ik(&base_cpu, &on_cpu, &problems, &ik_o).unwrap();
     let ik_g = batchplan::solve_ik(&base_gpu, &on_gpu, &problems, &ik_o).unwrap();
-    let solved_c = ik_c.solved().count();
-    let solved_g = ik_g.solved().count();
+    let solved_c = ik_c.iter().flatten().count();
+    let solved_g = ik_g.iter().flatten().count();
     assert!(
         solved_c >= 12 && solved_g >= 12,
         "clustered two_ur5e IK solved {solved_c} on CPU and {solved_g} on GPU of 16"
     );
-    for sol in ik_g.solved() {
+    for solutions in ik_g.iter().flatten() {
         let ref_smin =
-            public_all_pairs_self(&two_ur5e, sol.solution, &CollisionWeights::NONE, 0.0).smin;
+            public_all_pairs_self(&two_ur5e, solutions.best(), &CollisionWeights::NONE, 0.0).smin;
         assert!(
             ref_smin >= -1e-4,
             "GPU IK solution collides on all-pairs reference: self_clearance = {ref_smin}"
@@ -1935,14 +1972,14 @@ fn clustered_links_match_all_pairs_and_cpu() {
     let mut moved = 0;
     for (k, &i) in colliding.iter().enumerate() {
         let from = &pool_q[i * n..(i + 1) * n];
-        let by = |q: &[f32]| -> Vec<f32> {
-            q[k * n..(k + 1) * n]
-                .iter()
+        // Problem `k`'s one seed.
+        let by = |r: &IkResult| -> Vec<f32> {
+            (r.seeds(k).flat_map(|seed| seed.q))
                 .zip(from)
                 .map(|(a, b)| a - b)
                 .collect()
         };
-        let (dc, dg) = (by(&step_c.q), by(&step_g.q));
+        let (dc, dg) = (by(&step_c), by(&step_g));
         let size = dc.iter().map(|v| v * v).sum::<f32>().sqrt();
         if size < 1e-3 {
             continue;

@@ -76,9 +76,8 @@ fn main() -> Result<()> {
     let batch = median(20, 200, || follow(&all, &on_all, &moves))?;
     let poured = median(20, 200, || follow(&all, &on_all, &pours))?;
     let covered = batchplan::follow(&all, &on_all, &pours, &o)?
-        .fraction
         .iter()
-        .filter(|&&f| f == 1.0)
+        .filter(|followed| followed.fraction == 1.0)
         .count();
     println!(
         "{}: one move {:.4} ms on one thread; 64 moves {batch:.3} ms; 64 pours {poured:.3} ms \

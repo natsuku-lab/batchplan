@@ -7,9 +7,9 @@ use batchplan::glam::Vec3;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
+use crate::cached::Cached;
 use crate::error::{InputError, OrRaise};
 use crate::field::{self, Field, tuple_field, value_class};
-use crate::solved::Cached;
 use crate::timing::JointState;
 use crate::world::Pose;
 

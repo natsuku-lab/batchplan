@@ -2,8 +2,8 @@
 use std::collections::HashMap;
 
 use batchplan::{
-    CandidateStop, Device, Grasp, Gripper, Hold, ObstacleId, Pick, Pose, Pull, Screw, TaskOptions,
-    TaskPlan, TaskResult, TaskStep, Touch, Turn, WorldId, Worlds,
+    CandidateStop, Device, Grasp, Gripper, Hold, ObstacleId, Pick, Pose, Pull, Screw, TaskFailure,
+    TaskOptions, TaskPlan, TaskStep, Touch, Turn, WorldId, Worlds,
 };
 use glam::Vec3;
 
@@ -142,15 +142,15 @@ impl GripPlan {
     /// The world checked for this motion, with its original obstacle attribution and touches.
     /// For a pick's departure, use the returned hold and the closed finger values as well.
     #[must_use]
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "`TaskStep` is non-exhaustive: a match on it outside its crate needs a wildcard"
-    )]
     pub fn world(&self, stage: TaskStep) -> &Planned {
         match stage {
             TaskStep::Start | TaskStep::Transit => &self.grip.scene,
             TaskStep::Depart => self.lift.as_ref().unwrap_or(&self.contact),
-            _ => &self.contact,
+            TaskStep::Reach
+            | TaskStep::Turn
+            | TaskStep::Pull
+            | TaskStep::Approach
+            | TaskStep::Timing => &self.contact,
         }
     }
 }
@@ -230,9 +230,12 @@ impl GripTask for Pull {}
 
 mod sealed {
     use super::{
-        Device, GripCandidate, Gripped, Hold, ObstacleId, Pick, Planned, Pull, Result, TaskOptions,
-        TaskResult, Turn, Worlds,
+        Device, GripCandidate, Gripped, Hold, ObstacleId, Pick, Planned, Pull, Result, TaskFailure,
+        TaskOptions, TaskPlan, Turn, Worlds,
     };
+
+    /// Each task's answer, in order, as `batchplan::pick` gives them.
+    type Outcomes = Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>;
 
     pub trait Task: Clone {
         const PICK: bool = false;
@@ -241,7 +244,7 @@ mod sealed {
             worlds: &Worlds,
             tasks: &[Self],
             o: &TaskOptions,
-        ) -> Result<TaskResult<Self>>;
+        ) -> Result<Outcomes>;
         fn matches(&self, c: &GripCandidate<'_>) -> bool;
         fn holds(&self) -> &[Hold];
         fn lift(&self, _split: &Gripped) -> Result<Option<Planned>> {
@@ -251,7 +254,7 @@ mod sealed {
 
     impl Task for Pick {
         const PICK: bool = true;
-        fn run(d: &Device, w: &Worlds, t: &[Self], o: &TaskOptions) -> Result<TaskResult<Self>> {
+        fn run(d: &Device, w: &Worlds, t: &[Self], o: &TaskOptions) -> Result<Outcomes> {
             batchplan::pick(d, w, t, o)
         }
         fn holds(&self) -> &[Hold] {
@@ -284,7 +287,7 @@ mod sealed {
         }
     }
     impl Task for Pull {
-        fn run(d: &Device, w: &Worlds, t: &[Self], o: &TaskOptions) -> Result<TaskResult<Self>> {
+        fn run(d: &Device, w: &Worlds, t: &[Self], o: &TaskOptions) -> Result<Outcomes> {
             batchplan::pull(d, w, t, o)
         }
         fn holds(&self) -> &[Hold] {
@@ -300,7 +303,7 @@ mod sealed {
         }
     }
     impl Task for Turn {
-        fn run(d: &Device, w: &Worlds, t: &[Self], o: &TaskOptions) -> Result<TaskResult<Self>> {
+        fn run(d: &Device, w: &Worlds, t: &[Self], o: &TaskOptions) -> Result<Outcomes> {
             batchplan::turn(d, w, t, o)
         }
         fn holds(&self) -> &[Hold] {
@@ -439,9 +442,8 @@ impl GripWorlds<'_> {
             let uploaded = self.device.upload(&worlds)?;
             result.batches += 1;
             let solved = T::run(self.device, &uploaded, &tasks, options)?;
-            for (((index, grasp, grip), task), outcome) in
-                batch.into_iter().zip(tasks).zip(solved.outcomes)
-            {
+            let answered = batch.into_iter().zip(tasks).zip(solved);
+            for (((index, grasp, grip), task), outcome) in answered {
                 match outcome {
                     Ok(mut plans) => {
                         if result.plans.len() < enough {

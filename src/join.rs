@@ -79,22 +79,20 @@ impl JoinOptions {
     }
 }
 
-/// What [`join`] did with each sequence.
-#[derive(Clone, Debug)]
+/// One sequence's motions as joined: [`join`]'s answer for it. A join that no blend passes stops
+/// there, so every sequence has one.
+#[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
-pub struct JoinResult {
-    /// The sequences, in order.
-    pub problems: Vec<Sequence>,
-    /// Per sequence: its motions as joined, one rest-to-rest path (B-spline control points, for
+pub struct Joined {
+    /// Its motions as joined, one rest-to-rest path (B-spline control points, for
     /// [`Trajectory::try_new`](crate::Trajectory::try_new)) for each stretch the robot moves
     /// without stopping, in order. Every join blended gives one path; every stop starts another.
-    pub paths: Vec<Vec<Vec<f32>>>,
-    /// Per sequence, per join: the radius its blend turns within (meters), the farthest any hand
-    /// is from its place at the join where the path leaves or rejoins the motions: no more than
-    /// its [`Sequence::blends`] radius, less where a narrower blend is sooner or a wider one
-    /// collides.
+    pub paths: Vec<Vec<f32>>,
+    /// Per join: the radius its blend turns within (meters), the farthest any hand is from its
+    /// place at the join where the path leaves or rejoins the motions: no more than its
+    /// [`Sequence::blends`] radius, less where a narrower blend is sooner or a wider one collides.
     /// `None` where the motion stops.
-    pub blends: Vec<Vec<Option<f32>>>,
+    pub blends: Vec<Option<f32>>,
 }
 
 /// Splits of a path at most, each doubling its spans. Each makes the third differences timing reads
@@ -106,16 +104,16 @@ const CHECK_SAMPLES: usize = 4;
 const MEET: f32 = 1e-5;
 
 /// Joins each sequence's motions into one path that passes each join without stopping, within the
-/// blend radius of it, where that is sooner and collision-free in the sequence's world
-/// ([`JoinResult`]). Sequences run in parallel on the device's threads; those that hold an object
-/// ([`Sequence::holding`]) run as a batch for each object and grasp, on a device holding it, and
-/// `device` must not hold one in that hand already.
+/// blend radius of it, where that is sooner and collision-free in the sequence's world: one
+/// [`Joined`] per sequence, in order. Sequences run in parallel on the device's threads; those
+/// that hold an object ([`Sequence::holding`]) run as a batch for each object and grasp, on a
+/// device holding it, and `device` must not hold one in that hand already.
 pub fn join(
     device: &Device,
     worlds: &Worlds,
     sequences: &[Sequence],
     o: &JoinOptions,
-) -> Result<JoinResult> {
+) -> Result<Vec<Joined>> {
     let robot = device.robot();
     let n = robot.dof();
     o.check()?;
@@ -186,15 +184,13 @@ pub fn join(
             .map(Deferred::into_inner)
             .collect::<Vec<_>>())
     })?;
-    let mut result = JoinResult {
-        problems: sequences.to_vec(),
-        paths: vec![vec![]; sequences.len()],
-        blends: vec![vec![]; sequences.len()],
-    };
+    let mut result = vec![Joined::default(); sequences.len()];
     for (items, joined) in parts {
         for (i, done) in items.into_iter().zip(joined) {
-            result.paths[i] = done.stretches();
-            result.blends[i] = done.blends;
+            result[i] = Joined {
+                paths: done.stretches(),
+                blends: done.blends,
+            };
         }
     }
     Ok(result)
@@ -680,7 +676,7 @@ mod tests {
         let device = Device::cpu(robot).unwrap();
         let worlds = device.upload(&[World::default()]).unwrap();
         let plans = crate::plan(&device, &worlds, &problems, &PlanOptions::default()).unwrap();
-        let paths: Vec<Vec<f32>> = plans.solved().map(|s| s.solution.to_vec()).collect();
+        let paths: Vec<Vec<f32>> = plans.iter().flatten().map(|p| p.path.to_vec()).collect();
         assert_eq!(paths.len(), 2);
         Sequence {
             world: WorldId(0),
@@ -752,7 +748,7 @@ mod tests {
             vec![1.2, -0.4, 0.3, -2.0, 0.3, 1.9, 0.5],
         );
         let plans = crate::plan(&device, &worlds, &[onward], &PlanOptions::default()).unwrap();
-        sequence.paths.push(plans.best(0).unwrap().to_vec());
+        sequence.paths.push(plans.at(0).unwrap().path.to_vec());
         sequence.blends.push(1.0);
         let joining = Joining::new(&robot, &sequence, &JoinOptions::default());
         // The knots bounding the spans each seam's blends change: from `enter - 1` to `leave + 1`,

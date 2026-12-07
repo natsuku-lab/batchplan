@@ -9,13 +9,13 @@ use std::f32::consts::FRAC_PI_2;
 
 use batchplan::{
     AttachedObject, Contact, Device, Error, Hand, Held, IkOptions, IkProblem, Obstacle, ObstacleId,
-    PlanFailure, PlanOptions, PlanProblem, Pose, Robot, SphereOptions, ToolPath, ToolPathOptions,
-    ToolPathStop, Touch, World, WorldId,
+    PlanFailure, PlanOptions, PlanProblem, Pose, Robot, RobotPart, SphereOptions, ToolPath,
+    ToolPathOptions, ToolPathStop, Touch, World, WorldId, WorldPart,
 };
 use glam::{Quat, Vec3};
 
 const SLAB: ObstacleId = ObstacleId(0);
-const HELD: &str = "held by hand 0";
+const HELD: RobotPart = RobotPart::Held(Hand(0));
 
 /// A 10 cm cube held with the IK frame `inset` from its middle toward the hand.
 fn cube(inset: f32) -> Held {
@@ -79,7 +79,7 @@ impl Scene {
             };
             let solved =
                 batchplan::solve_ik(&device, &worlds, &[problem], &IkOptions::default()).unwrap();
-            solved.nearest(0, &ready).expect("reachable").to_vec()
+            solved.at(0).expect("reachable").nearest(&ready).to_vec()
         };
         let up = reach(Vec3::Z * 0.15);
         let aside = reach(Vec3::new(0.0, 0.2, 0.15));
@@ -131,7 +131,7 @@ fn batches() -> [(Vec<Option<Held>>, usize); 2] {
 
 fn held_at_slab(contacts: &[Contact]) -> bool {
     contacts.iter().any(|c| {
-        matches!(c, Contact::World { link, obstacle: SLAB, distance } if link == HELD && *distance < 0.0)
+        matches!(c, Contact::World { part: HELD, against: WorldPart::Obstacle(SLAB), distance } if *distance < 0.0)
     })
 }
 
@@ -154,36 +154,28 @@ fn each_plan_holds_its_own_object() {
                 .collect();
             let all = batchplan::plan(&device, &worlds, &problems, &o).unwrap();
             for (i, p) in problems.iter().enumerate() {
-                assert_eq!(all.problems[i].holding, p.holding, "{name}: problem {i}");
                 let holder = s.holder(&device, p.holding.as_ref());
                 let alone = PlanProblem {
                     holding: None,
                     ..p.clone()
                 };
                 let one = batchplan::plan(&holder, &worlds, &[alone], &o).unwrap();
-                let items = i * all.seeds..(i + 1) * all.seeds;
                 assert_eq!(
-                    all.paths[items.clone()],
-                    one.paths[..],
+                    all.seeds(i).collect::<Vec<_>>(),
+                    one.seeds(0).collect::<Vec<_>>(),
                     "{name}: problem {i}"
                 );
-                assert_eq!(
-                    all.valid[items.clone()],
-                    one.valid[..],
-                    "{name}: problem {i}"
-                );
-                assert_eq!(all.length[items], one.length[..], "{name}: problem {i}");
-                assert_eq!(all.failures[i], one.failures[0], "{name}: problem {i}");
+                assert_eq!(all.at(i), one.at(0), "{name}: problem {i}");
             }
             // Holding nothing, the hand reaches the ready pose over the slab; holding the cube, it
             // would put the cube into it.
             if cube > 0 {
-                assert!(all.best(0).is_some(), "{name}: {:?}", all.failures[0]);
+                assert!(all.at(0).is_ok(), "{name}: {:?}", all.at(0).err());
             }
             assert!(
-                matches!(&all.failures[cube], Some(PlanFailure::GoalCollides { contacts }) if held_at_slab(contacts)),
+                matches!(all.at(cube), Err(PlanFailure::GoalCollides { contacts }) if held_at_slab(contacts)),
                 "{name}: {:?}",
-                all.failures[cube]
+                all.at(cube).err()
             );
         }
     }
@@ -207,44 +199,27 @@ fn each_ik_problem_holds_its_own_object() {
                 })
                 .collect();
             let all = batchplan::solve_ik(&device, &worlds, &problems, &o).unwrap();
-            let why = batchplan::ik::failures(&device, &worlds, &all, &o).unwrap();
+            let why = batchplan::ik::failures(&device, &worlds, &problems, &all, &o).unwrap();
             for (i, p) in problems.iter().enumerate() {
-                assert_eq!(all.problems[i].holding, p.holding, "{name}: problem {i}");
                 let holder = s.holder(&device, p.holding.as_ref());
-                let alone = IkProblem {
+                let alone = [IkProblem {
                     holding: None,
                     ..p.clone()
-                };
-                let one = batchplan::solve_ik(&holder, &worlds, &[alone], &o).unwrap();
-                let items = i * all.seeds..(i + 1) * all.seeds;
-                let n = all.dof;
+                }];
+                let one = batchplan::solve_ik(&holder, &worlds, &alone, &o).unwrap();
                 assert_eq!(
-                    all.q[items.start * n..items.end * n],
-                    one.q[..],
+                    all.seeds(i).collect::<Vec<_>>(),
+                    one.seeds(0).collect::<Vec<_>>(),
                     "{name}: problem {i}"
                 );
-                assert_eq!(
-                    all.success[items.clone()],
-                    one.success[..],
-                    "{name}: problem {i}"
-                );
-                assert_eq!(
-                    all.world_clearance[items.clone()],
-                    one.world_clearance[..],
-                    "{name}: problem {i}"
-                );
-                assert_eq!(
-                    all.self_clearance[items],
-                    one.self_clearance[..],
-                    "{name}: problem {i}"
-                );
-                let alone_why = batchplan::ik::failures(&holder, &worlds, &one, &o).unwrap();
+                let alone_why =
+                    batchplan::ik::failures(&holder, &worlds, &alone, &one, &o).unwrap();
                 assert_eq!(why[i], alone_why[0], "{name}: problem {i}");
             }
             // The hand alone reaches the ready pose; the cube held there meets the slab, and its
             // failure says so.
             if cube > 0 {
-                assert!(all.best(0).is_some(), "{name}");
+                assert!(all.at(0).is_some(), "{name}");
             }
             assert!(
                 matches!(&why[cube], Some(batchplan::IkFailure::Collides { contacts }) if held_at_slab(contacts)),
@@ -280,7 +255,6 @@ fn each_tool_path_holds_its_own_object() {
                 .collect();
             let all = batchplan::follow(&device, &worlds, &paths, &o).unwrap();
             for (i, p) in paths.iter().enumerate() {
-                assert_eq!(all.problems[i].holding, p.holding, "{name}: path {i}");
                 let holder = s.holder(&device, p.holding.as_ref());
                 let alone = ToolPath {
                     hold: vec![],
@@ -288,21 +262,16 @@ fn each_tool_path_holds_its_own_object() {
                     ..p.clone()
                 };
                 let one = batchplan::follow(&holder, &worlds, &[alone], &o).unwrap();
-                assert_eq!(all.fraction[i], one.fraction[0], "{name}: path {i}");
-                assert_eq!(all.stopped[i], one.stopped[0], "{name}: path {i}");
-                assert_eq!(all.paths[i], one.paths[0], "{name}: path {i}");
-                assert_eq!(all.contacts[i], one.contacts[0], "{name}: path {i}");
+                assert_eq!(all[i], one[0], "{name}: path {i}");
             }
             // Down to the ready pose: the hand alone gets there; the cube stops on the slab.
             if cube > 0 {
-                assert_eq!(all.fraction[0], 1.0, "{name}: {:?}", all.stopped[0]);
+                assert_eq!(all[0].fraction, 1.0, "{name}: {:?}", all[0].stopped);
             }
             assert!(
-                matches!(all.stopped[cube], Some(ToolPathStop::Collision { .. }))
-                    && held_at_slab(&all.contacts[cube]),
-                "{name}: {:?} {:?}",
-                all.stopped[cube],
-                all.contacts[cube]
+                held_at_slab(common::collided(all[cube].stopped.as_ref())),
+                "{name}: {:?}",
+                all[cube].stopped
             );
         }
     }
@@ -339,21 +308,14 @@ fn each_plan_holds_its_own_object_through_optimization() {
                 ..p.clone()
             };
             let one = batchplan::plan(&holder, &worlds, &[alone], &o).unwrap();
-            let items = i * all.seeds..(i + 1) * all.seeds;
             assert_eq!(
-                all.paths[items.clone()],
-                one.paths[..],
+                all.seeds(i).collect::<Vec<_>>(),
+                one.seeds(0).collect::<Vec<_>>(),
                 "{name}: problem {i}"
             );
-            assert_eq!(
-                all.valid[items.clone()],
-                one.valid[..],
-                "{name}: problem {i}"
-            );
-            assert_eq!(all.length[items], one.length[..], "{name}: problem {i}");
-            assert_eq!(all.failures[i], one.failures[0], "{name}: problem {i}");
+            assert_eq!(all.at(i), one.at(0), "{name}: problem {i}");
         }
-        let optimized = |i: usize| (1..all.seeds).any(|k| all.valid[i * all.seeds + k]);
+        let optimized = |i: usize| all.seeds(i).skip(1).any(|seed| seed.valid);
         assert!(
             (0..problems.len()).any(|i| problems[i].holding.is_some() && optimized(i)),
             "{name}: no held problem has a valid optimized seed"
@@ -390,15 +352,11 @@ fn a_world_lets_what_a_hand_comes_to_hold_touch_an_obstacle() {
             at_ready(WorldId(0), None),
         ];
         let all = batchplan::solve_ik(&device, &worlds, &problems, &o).unwrap();
-        assert!(all.best(0).is_none(), "{name}: the cube meets the slab");
-        assert!(
-            all.best(1).is_some(),
-            "{name}: the cube may rest on the slab"
-        );
+        assert!(all.at(0).is_none(), "{name}: the cube meets the slab");
+        assert!(all.at(1).is_some(), "{name}: the cube may rest on the slab");
         // Nothing is held where nothing is: the two worlds are one to the bare hand.
-        let (n, seeds) = (all.dof, all.seeds);
-        let of = |i: usize| &all.q[i * seeds * n..(i + 1) * seeds * n];
-        assert!(all.best(2).is_some(), "{name}");
+        let of = |i: usize| all.seeds(i).map(|seed| seed.q).collect::<Vec<_>>();
+        assert!(all.at(2).is_some(), "{name}");
         assert_eq!(of(2), of(3), "{name}");
 
         // As the device holding the cube solves it, in the world uploaded to that one.
@@ -408,14 +366,40 @@ fn a_world_lets_what_a_hand_comes_to_hold_touch_an_obstacle() {
             ..s.world.clone()
         };
         let on_holder = holder.upload(&[s.world.clone(), named]).unwrap();
+        // What a hand holds has one name, `RobotPart::Held`: the link the holder's robot has for
+        // it, named as a link, is refused, in an upload's touch or in a hold's touch links, even
+        // where the robot has that link.
+        let bare = s.robot.link_names();
+        let mut added = holder.robot().link_names().into_iter();
+        let link = added
+            .find(|l| !bare.contains(l))
+            .expect("holding adds a link");
+        let spelled = World {
+            touch: vec![Touch::new(SLAB, [link])],
+            ..s.world.clone()
+        };
+        let refused = |e: Error| matches!(&e, Error::Input(m) if m.contains("RobotPart::Held"));
+        let e = holder.upload(&[spelled]).map(|_| ()).unwrap_err();
+        assert!(refused(e), "{name}: an upload's touch");
+        let touching = Held {
+            touch_links: vec![RobotPart::from(link)],
+            ..held.clone()
+        };
+        let solved = batchplan::solve_ik(
+            &device,
+            &worlds,
+            &[at_ready(WorldId(0), Some(touching))],
+            &o,
+        );
+        assert!(
+            refused(solved.map(|_| ()).unwrap_err()),
+            "{name}: a hold's touch links"
+        );
         let one =
             batchplan::solve_ik(&holder, &on_holder, &[at_ready(WorldId(1), None)], &o).unwrap();
-        assert_eq!(of(1), &one.q[..], "{name}");
-        let items = seeds..2 * seeds;
-        assert_eq!(all.success[items.clone()], one.success[..], "{name}");
         assert_eq!(
-            all.world_clearance[items],
-            one.world_clearance[..],
+            all.seeds(1).collect::<Vec<_>>(),
+            one.seeds(0).collect::<Vec<_>>(),
             "{name}"
         );
 
@@ -427,7 +411,9 @@ fn a_world_lets_what_a_hand_comes_to_hold_touch_an_obstacle() {
         };
         let plans = [down(WorldId(0)), down(WorldId(1))];
         let planned = batchplan::plan(&device, &worlds, &plans, &PlanOptions::default()).unwrap();
-        let solved: Vec<usize> = planned.solved().map(|p| p.index).collect();
+        let solved: Vec<usize> = (0..plans.len())
+            .filter(|&p| planned.at(p).is_ok())
+            .collect();
         assert_eq!(solved, [1], "{name}");
         let lower = |world: WorldId| ToolPath {
             world,
@@ -444,14 +430,14 @@ fn a_world_lets_what_a_hand_comes_to_hold_touch_an_obstacle() {
         let o = ToolPathOptions::default();
         let followed = batchplan::follow(&device, &worlds, &paths, &o).unwrap();
         assert!(
-            followed.fraction[0] < 1.0,
+            followed[0].fraction < 1.0,
             "{name}: {:?}",
-            followed.fraction
+            followed.iter().map(|f| f.fraction).collect::<Vec<_>>()
         );
         assert_eq!(
-            followed.fraction[1], 1.0,
+            followed[1].fraction, 1.0,
             "{name}: {:?}",
-            followed.stopped[1]
+            followed[1].stopped
         );
     }
 }
@@ -542,19 +528,19 @@ fn a_hold_checks_the_fingers_where_they_closed() {
         let both = [path(small.clone()), path(held_closed.clone())];
         let result = batchplan::follow(&device, &worlds, &both, &o).unwrap();
         assert!(
-            matches!(result.stopped[0], Some(ToolPathStop::Collision { .. })),
+            matches!(result[0].stopped, Some(ToolPathStop::Collision { .. })),
             "{name}: open, {:?}",
-            result.stopped[0]
+            result[0].stopped
         );
         assert_eq!(
-            result.fraction[1], 1.0,
+            result[1].fraction, 1.0,
             "{name}: closed, {:?}",
-            result.stopped[1]
+            result[1].stopped
         );
         let relocked = device.with_robot(&narrow).unwrap();
         let alone = batchplan::follow(&relocked, &worlds, &[path(small.clone())], &o).unwrap();
         assert_eq!(
-            result.paths[1], alone.paths[0],
+            result[1].path, alone[0].path,
             "{name}: as the relocked robot"
         );
         let wrong = Held {
@@ -643,7 +629,11 @@ fn a_held_plate_passes_a_neighbor_a_few_millimeters_away_with_finer_spheres() {
         };
         let solved =
             batchplan::solve_ik(&device, &worlds, &[reach], &IkOptions::default()).unwrap();
-        let start = solved.nearest(0, &ready).expect("over the plate").to_vec();
+        let start = solved
+            .at(0)
+            .expect("over the plate")
+            .nearest(&ready)
+            .to_vec();
         let slide = |spheres: SphereOptions| ToolPath {
             world: WorldId(0),
             start: start.clone(),
@@ -663,18 +653,29 @@ fn a_held_plate_passes_a_neighbor_a_few_millimeters_away_with_finer_spheres() {
         let paths = [slide(coarse), slide(fine), slide(held_in)];
         let followed =
             batchplan::follow(&device, &worlds, &paths, &ToolPathOptions::default()).unwrap();
-        assert_eq!(followed.fraction[0], 0.0, "{name}");
-        let against = |c: &Contact| matches!(c, Contact::World { link, obstacle: ObstacleId(1), .. } if link == HELD);
+        assert_eq!(followed[0].fraction, 0.0, "{name}");
+        let against = |c: &Contact| {
+            matches!(
+                c,
+                Contact::World {
+                    part: HELD,
+                    against: WorldPart::Obstacle(ObstacleId(1)),
+                    ..
+                }
+            )
+        };
         assert!(
-            followed.contacts[0].iter().any(against),
+            common::collided(followed[0].stopped.as_ref())
+                .iter()
+                .any(against),
             "{name}: {:?}",
-            followed.contacts[0]
+            followed[0].stopped
         );
         for path in [1, 2] {
             assert_eq!(
-                followed.fraction[path], 1.0,
-                "{name}: {:?} {:?}",
-                followed.stopped[path], followed.contacts[path]
+                followed[path].fraction, 1.0,
+                "{name}: {:?}",
+                followed[path].stopped
             );
         }
     }
@@ -792,11 +793,11 @@ fn as_many_holds_as_fill_a_stack_at_once_are_planned_in_one_call() {
     };
     let problems: Vec<PlanProblem> = (0..WAYS).flat_map(across).collect();
     let planned = batchplan::plan(&device, &worlds, &problems, &o).unwrap();
-    assert_eq!(planned.solved().count(), 2 * WAYS);
+    assert_eq!(planned.iter().filter(Result::is_ok).count(), 2 * WAYS);
     let alone = batchplan::plan(&device, &worlds, &across(WAYS - 1), &o).unwrap();
-    let among: Vec<_> = planned.solved().skip(2 * WAYS - 2).collect();
-    for (a, b) in among.iter().zip(alone.solved()) {
-        assert_eq!(a.solution, b.solution);
+    let among = planned.iter().filter_map(Result::ok).skip(2 * WAYS - 2);
+    for (a, b) in among.zip(alone.iter().filter_map(Result::ok)) {
+        assert_eq!(a.path, b.path);
     }
 }
 
@@ -884,9 +885,9 @@ fn held_object_preserves_local_offset_in_attachment_and_collision() {
             contacts[0]
         );
         assert!(
-            contacts[1].iter().any(
-                |c| matches!(c, batchplan::Contact::World { link, .. } if link == "held by hand 0")
-            ),
+            contacts[1]
+                .iter()
+                .any(|c| matches!(c, batchplan::Contact::World { part: HELD, .. })),
             "{}: held object should collide with table through its middle: {:?}",
             device.name(),
             contacts[1]

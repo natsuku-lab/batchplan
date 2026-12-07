@@ -148,31 +148,34 @@ fn devices_for_an_attached_robot_plan_in_worlds_already_uploaded() {
         let worlds = d.upload(&scene).unwrap();
         let holding = d.with_robot(&held).unwrap();
         let ik = batchplan::solve_ik(&holding, &worlds, &goals, &IkOptions::default()).unwrap();
-        let problems: Vec<PlanProblem> = ik
-            .solved()
-            .map(|s| PlanProblem {
-                world: s.problem.world,
-                ..PlanProblem::new(held.default_q(), s.solution)
+        let problems: Vec<PlanProblem> = (goals.iter().zip(ik.iter()))
+            .filter_map(|(goal, solutions)| Some((goal, solutions?)))
+            .map(|(goal, solutions)| PlanProblem {
+                world: goal.world,
+                ..PlanProblem::new(held.default_q(), solutions.best())
             })
             .collect();
         let result =
             batchplan::plan(&holding, &worlds, &problems, &PlanOptions::default()).unwrap();
+        let solved: Vec<_> = (problems.iter().zip(result.iter()))
+            .filter_map(|(problem, planned)| Some((problem, planned.ok()?)))
+            .collect();
         assert!(
-            result.solved().count() >= 6,
+            solved.len() >= 6,
             "{}: planned {} of 8",
             d.name(),
-            result.solved().count()
+            solved.len()
         );
         // Every plan keeps the box clear of the tables, checked independently.
         let n = held.dof();
         let (mut q, mut item_world) = (vec![], vec![]);
-        for s in result.solved() {
-            let trajectory = Trajectory::try_new(&held, s.solution, 1.0).unwrap();
+        for (problem, planned) in solved {
+            let trajectory = Trajectory::try_new(&held, planned.path, 1.0).unwrap();
             let samples = trajectory
                 .sample(32.0 / trajectory.knot_interval)
                 .unwrap()
                 .positions;
-            item_world.extend(std::iter::repeat_n(s.problem.world, samples.len() / n));
+            item_world.extend(std::iter::repeat_n(problem.world, samples.len() / n));
             q.extend(samples);
         }
         let e = checker

@@ -115,7 +115,8 @@ def qualify(description: Description, scenes: list, write: bool) -> None:
         frozenset((a, b)) for a, others in model.self_collision_ignore.items() for b in others
     }
     for q, contacts in zip(samples, ours, strict=True):
-        found = {frozenset(c.links) for c in contacts if isinstance(c, bp.Contact.SelfCollision)}
+        pairs = [c.parts for c in contacts if isinstance(c, bp.Contact.SelfCollision)]
+        found = {frozenset(part.name for part in parts) for parts in pairs}
         for pair in mujoco_pairs(mj, data, q, qpos, fingers):
             seen[pair] = seen.get(pair, 0) + 1
             if pair not in found:

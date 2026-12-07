@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use glam::{Mat3, Vec3};
 
 use crate::constraint::{self, HandConstraint};
-use crate::device::{Device, Worlds};
+use crate::device::{Device, RobotPart, Worlds};
 use crate::dynamics::{Carried, Inertial};
 use crate::error::{Result, ensure_input, input};
 use crate::robot::{self, AttachedObject, Fk, Robot};
@@ -55,12 +55,13 @@ pub struct Held {
     /// each to its place in `hand`'s frame. A hand that lets go leaves this list; the object stays
     /// fixed to `hand`.
     pub also: Vec<Grip>,
-    /// Other links of the robot that may touch it, by name, beside those of the hands that hold
-    /// it: the links of a hand that has let go of it and has still to back off, or of one that
-    /// works on what another holds ([`Robot::hand_links`]), or an arm it rests against. Contact
-    /// between them and the object is no collision in any call that holds it; they are not kept
-    /// anywhere. Empty: none.
-    pub touch_links: Vec<String>,
+    /// Other parts of the robot that may touch it, beside the links of the hands that hold it:
+    /// the links of a hand that has let go of it and has still to back off, or of one that works
+    /// on what another holds ([`Robot::hand_links`]), an arm it rests against, or what another
+    /// hand holds ([`RobotPart::Held`]) where the two meet, as a cap its pen. Contact between them
+    /// and the object is no collision in any call that holds it; they are not kept anywhere.
+    /// Empty: none.
+    pub touch_links: Vec<RobotPart>,
     /// Joints the robot was loaded with locked (`RobotOptions::lock_joints`), at the values they
     /// keep while it holds the object, as [`Robot::relock`] takes them: the fingers where they
     /// closed on it. Every call that holds it checks the robot so; joints not named keep their
@@ -118,26 +119,18 @@ impl Held {
         self.object_offset().mul_pose(in_object)
     }
 
-    /// The name of the link it is held as, `"held by hand {hand}"`: what another object's
-    /// [`Held::touch_links`] names for the two to meet, as a cap meets its pen in the other hand
-    /// ([`Device::holding`]), and what contacts name it by.
-    #[must_use]
-    pub fn link_name(&self) -> String {
-        held_link(self.hand)
-    }
-
     /// The pose of `self.hand`'s IK frame that places the held object's frame at `object_pose`.
     #[must_use]
     pub fn hand_pose(&self, object_pose: Pose) -> Pose {
         object_pose.mul_pose(self.grasp.rigid())
     }
 
-    /// The object as `robot` holds it, for [`Robot::attach`]: fixed to the hand's IK frame as the
-    /// link `"held by hand {hand}"`, its shapes the object, its parts ([`Held::parts`]) and then
-    /// what it carries ([`Held::carries`]), and free to touch the links ([`Robot::hand_links`]) of
-    /// every hand that holds it and its [`Held::touch_links`]. Attached so, several shapes are
-    /// fitted with spheres together; the calls that hold it, and [`Device::holding`], fit each
-    /// shape on its own.
+    /// The object as `robot` holds it, for [`Robot::attach`]: fixed to the hand's IK frame as a
+    /// link that contacts name [`RobotPart::Held`], its shapes the object, its parts
+    /// ([`Held::parts`]) and then what it carries ([`Held::carries`]), and free to touch the links
+    /// ([`Robot::hand_links`]) of every hand that holds it and its [`Held::touch_links`]. Attached
+    /// so, several shapes are fitted with spheres together; the calls that hold it, and
+    /// [`Device::holding`], fit each shape on its own.
     pub fn attachment(&self, robot: &Robot) -> Result<AttachedObject> {
         let hands = self.hands().map(|(hand, _)| hand);
         if let Some(hand) = hands.clone().find(|&hand| hand.0 >= robot.hands()) {
@@ -153,7 +146,7 @@ impl Held {
             touch_links: hands
                 .flat_map(|hand| robot.hand_links(hand))
                 .map(String::from)
-                .chain(self.touch_links.iter().cloned())
+                .chain(self.touch_links.iter().map(link_of))
                 .collect(),
             spheres: self.spheres,
             inertial: self.payload.map(|payload| in_frame(&payload, in_hand)),
@@ -184,11 +177,10 @@ impl Held {
             robot.hands()
         );
         // A robot that has it attached carries its mass already.
-        let link = held_link(self.hand);
         ensure_input!(
-            robot.links.iter().all(|l| l.name != link),
-            "hand {} holds an object of {} kg, and the robot has it attached already ('{link}'): \
-             its mass would count twice; time on the robot without it",
+            !holds(robot, self.hand),
+            "hand {} holds an object of {} kg, and the robot has it attached already: its mass \
+             would count twice; time on the robot without it",
             self.hand.0,
             payload.mass
         );
@@ -353,8 +345,9 @@ impl Held {
             && was != link
         {
             return Err(input!(
-                "{what}: holds an object in hand {}, but these worlds let '{was}' touch obstacles, the link after the robot's own: name what hand {} holds in them (`Touch::held`), or upload them without that touch",
+                "{what}: holds an object in hand {}, but these worlds let {} touch obstacles, the link after the robot's own: name what hand {} holds in them (`Touch::held`), or upload them without that touch",
                 self.hand.0,
+                part(was),
                 self.hand.0
             ));
         }
@@ -372,10 +365,9 @@ impl Held {
         );
         ensure_input!(
             !holds(robot, self.hand),
-            "{what}: hand {} holds an object, and the robot already has '{}': pass the device \
-             that does not hold it",
-            self.hand.0,
-            held_link(self.hand)
+            "{what}: hand {} holds an object, and the robot holds one there already: pass the \
+             device that does not hold it",
+            self.hand.0
         );
         for (k, grip) in self.also.iter().enumerate() {
             ensure_input!(
@@ -395,20 +387,29 @@ impl Held {
                 grip.hand.0,
                 grip.grasp
             );
-            let holds = held_link(grip.hand);
             ensure_input!(
-                robot.links.iter().all(|l| l.name != holds),
-                "{what}: hand {} holds the object too, and the robot already has '{holds}': pass \
-                 the device that does not hold it",
+                !holds(robot, grip.hand),
+                "{what}: hand {} holds the object too, and the robot holds one there already: \
+                 pass the device that does not hold it",
                 grip.hand.0
             );
         }
-        if let Some(unknown) =
-            (self.touch_links.iter()).find(|name| robot.links.iter().all(|l| l.name != **name))
-        {
-            return Err(input!(
-                "{what}: the held object may touch '{unknown}', which is no link of the robot"
-            ));
+        for part in &self.touch_links {
+            spelled(part, what)?;
+        }
+        let unknown = |part: &&RobotPart| robot.links.iter().all(|l| l.name != link_of(part));
+        if let Some(unknown) = self.touch_links.iter().find(unknown) {
+            return Err(match unknown {
+                RobotPart::Link(name) => {
+                    input!(
+                        "{what}: the held object may touch '{name}', which is no link of the robot"
+                    )
+                }
+                RobotPart::Held(hand) => input!(
+                    "{what}: the held object may touch what {hand} holds, which the robot does not \
+                     hold: hold that first"
+                ),
+            });
         }
         check_locked(robot, &self.locked, what)?;
         self.spheres
@@ -508,9 +509,45 @@ fn in_frame(inertial: &Inertial, pose: Pose) -> Inertial {
     })
 }
 
+/// What the name of the link an object held by hand `n` is attached as starts with: the one place
+/// that name is spelled. Callers name that link [`RobotPart::Held`].
+const HELD_LINK: &str = "held by hand ";
+
 /// The name of the link an object held by `hand` is attached as.
 pub(crate) fn held_link(hand: Hand) -> String {
-    format!("held by hand {}", hand.0)
+    format!("{HELD_LINK}{}", hand.0)
+}
+
+/// The part of the robot its link `name` is: what a hand holds where it is that link
+/// ([`held_link`]), else the link.
+pub(crate) fn part(name: &str) -> RobotPart {
+    let hand = name.strip_prefix(HELD_LINK).and_then(|n| n.parse().ok());
+    match hand.map(Hand).filter(|&hand| held_link(hand) == name) {
+        Some(hand) => RobotPart::Held(hand),
+        None => RobotPart::Link(name.to_owned()),
+    }
+}
+
+/// An input error naming `what` where `part` is a link named as what a hand holds is attached
+/// ([`held_link`]): that part is [`RobotPart::Held`], and has no other spelling.
+pub(crate) fn spelled(part: &RobotPart, what: &str) -> Result<()> {
+    if let RobotPart::Link(name) = part
+        && let RobotPart::Held(hand) = self::part(name)
+    {
+        return Err(input!(
+            "{what}: the link {name:?} is what {hand} holds: name it `RobotPart::Held(Hand({}))`",
+            hand.0
+        ));
+    }
+    Ok(())
+}
+
+/// The name of the link `part` is on a robot that has it.
+pub(crate) fn link_of(part: &RobotPart) -> String {
+    match part {
+        RobotPart::Link(name) => name.clone(),
+        RobotPart::Held(hand) => held_link(*hand),
+    }
 }
 
 /// Whether hand `hand` of `robot` holds an object: one a device holds ([`Device::holding`]).

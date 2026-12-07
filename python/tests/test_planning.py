@@ -24,11 +24,10 @@ def test_ik_reaches_each_target(ur5e_robot):
     for device in devices(ur5e_robot):
         worlds = device.upload([bp.World([TABLE])])
         result = bp.solve_ik(device, worlds, [bp.IkProblem(0, t) for t in targets])
-        assert result.q.shape == (2, 64, ur5e_robot.dof)
-        solved = result.solved()
-        assert [s.index for s in solved] == [0, 1], device
-        for s, target in zip(solved, targets, strict=True):
-            reached = ur5e_robot.ee_pose(s.solution)
+        assert len(result) == 2 and len(result.seeds(0)) == 64
+        assert all(solutions is not None for solutions in result), device
+        for solutions, target in zip(result, targets, strict=True):
+            reached = ur5e_robot.ee_pose(solutions.best)
             np.testing.assert_allclose(reached.position, target.position, atol=1e-3)
             assert same_rotation(reached.rotation, target.rotation), device
 
@@ -38,22 +37,23 @@ def test_ik_reports_each_seed_as_forward_kinematics_measures_it(ur5e_robot):
     worlds = device.upload([bp.World()])
     target = bp.Pose((0.4, 0.2, 0.3), (0.0, 1.0, 0.0, 0.0))
     result = bp.solve_ik(device, worlds, [bp.IkProblem(0, target)], bp.IkOptions(iterations=3))
-    for q, position, rotation in zip(
-        result.q[0], result.position_error[0], result.rotation_error[0], strict=True
-    ):
-        reached = ur5e_robot.ee_pose(q)
+    seeds = result.seeds(0)
+    for seed in seeds:
+        position, rotation = seed.position_error, seed.rotation_error
+        reached = ur5e_robot.ee_pose(seed.q)
         distance = np.linalg.norm(reached.position - target.position)
         angle = 2 * math.acos(min(1.0, abs(float(np.dot(reached.rotation, target.rotation)))))
         assert math.isclose(position, distance, abs_tol=1e-4), (position, distance)
         assert math.isclose(rotation, angle, abs_tol=2e-3), (rotation, angle)
-    assert (result.seeds, result.dof) == (64, ur5e_robot.dof)
-    assert bp.solve_ik(device, worlds, [bp.IkProblem(0, target)], bp.IkOptions(seeds=4)).seeds == 4
-    assert np.all(result.world_clearance > 1e20), "nothing to collide with is far away"
-    assert np.all(result.self_clearance < 1.0), "the links are near one another"
+    assert (len(seeds), len(seeds[0].q)) == (64, ur5e_robot.dof)
+    four = bp.solve_ik(device, worlds, [bp.IkProblem(0, target)], bp.IkOptions(seeds=4))
+    assert len(four.seeds(0)) == 4
+    assert all(s.world_clearance > 1e20 for s in seeds), "nothing to collide with is far away"
+    assert all(s.self_clearance < 1.0 for s in seeds), "the links are near one another"
     with pytest.raises(IndexError):
-        result.best(1)
+        result[1]
     with pytest.raises(IndexError):
-        result.nearest(1, ur5e_robot.default_q)
+        result.seeds(1)
 
 
 def test_ik_holds_the_joints_it_is_told_to(ur5e_robot):
@@ -63,7 +63,8 @@ def test_ik_holds_the_joints_it_is_told_to(ur5e_robot):
     seed[0] = 0.3
     problem = bp.IkProblem(0, bp.Pose((0.4, 0.2, 0.3), DOWN), seed=seed, hold=[0])
     result = bp.solve_ik(device, worlds, [problem])
-    assert np.all(result.q[0, :, 0] == np.float32(0.3)), "every seed keeps the held base joint"
+    held = [seed.q[0] for seed in result.seeds(0)]
+    assert np.all(np.array(held) == np.float32(0.3)), "every seed keeps the held base joint"
 
 
 def test_plans_run_from_start_to_goal_and_time_within_limits(ur5e_robot):
@@ -73,9 +74,10 @@ def test_plans_run_from_start_to_goal_and_time_within_limits(ur5e_robot):
         worlds = device.upload([bp.World([TABLE])])
         problem = bp.PlanProblem(0, ur5e_robot.default_q, goal)
         result = bp.plan(device, worlds, [problem])
-        assert result.failures == (None,), device
-        assert result.valid.shape == (1, 1)
-        path = result.best(0)
+        planned = result[0]
+        assert not isinstance(planned, bp.PlanFailure), (device, planned)
+        assert len(result) == 1 and len(result.seeds(0)) == 1
+        path = planned.path
         assert path.shape[1] == ur5e_robot.dof
         trajectory = bp.Trajectory(ur5e_robot, path)
         trajectory.check(ur5e_robot)
@@ -103,22 +105,25 @@ def test_plans_run_from_start_to_goal_and_time_within_limits(ur5e_robot):
         assert np.any(mid.velocity != 0), "the state halfway is moving"
 
 
-def test_results_name_each_problem_and_its_world(ur5e_robot):
+def test_results_answer_each_problem_in_its_place(ur5e_robot):
     device = bp.Device.cpu(ur5e_robot)
     worlds = device.upload([bp.World(), bp.World([TABLE])])
     targets = [bp.Pose((0.4, 0.2, 0.3), DOWN), bp.Pose((0.3, -0.3, 0.4), DOWN)]
-    ik = bp.solve_ik(device, worlds, [bp.IkProblem(1, targets[0]), bp.IkProblem(0, targets[1])])
-    assert [(s.index, s.problem.world) for s in ik.solved()] == [(0, 1), (1, 0)]
+    asked = [bp.IkProblem(1, targets[0]), bp.IkProblem(0, targets[1])]
+    ik = bp.solve_ik(device, worlds, asked)
+    assert all(solutions is not None for solutions in ik)
     problems = [
-        bp.PlanProblem(s.problem.world, ur5e_robot.default_q, s.solution) for s in ik.solved()
+        bp.PlanProblem(p.world, ur5e_robot.default_q, solutions.best)
+        for p, solutions in zip(asked, ik, strict=True)
     ]
     plans = bp.plan(device, worlds, problems)
-    assert [s.problem.world for s in plans.solved()] == [1, 0]
-    assert plans.seeds == 1
-    assert bp.plan(device, worlds, problems, bp.PlanOptions(seeds=2)).seeds == 3
+    assert len(plans) == 2 and not any(isinstance(p, bp.PlanFailure) for p in plans)
+    assert len(plans.seeds(0)) == 1
+    assert len(bp.plan(device, worlds, problems, bp.PlanOptions(seeds=2)).seeds(0)) == 3
     for i in range(len(problems)):
-        np.testing.assert_array_equal(plans.paths[i], plans.best(i))
-    assert np.all(np.isfinite(plans.length[plans.valid])) and np.all(plans.length[plans.valid] > 0)
+        (searched,) = plans.seeds(i)
+        np.testing.assert_array_equal(searched.path, plans[i].path)
+        assert searched.valid and np.isfinite(searched.length) and searched.length > 0
 
 
 def test_held_joints_stay_along_the_path(ur5e_robot):
@@ -128,9 +133,9 @@ def test_held_joints_stay_along_the_path(ur5e_robot):
     goal[1:3] += (-1.0, 1.2)
     between = (ur5e_robot.ee_pose(start).position + ur5e_robot.ee_pose(goal).position) / 2
     worlds = device.upload([bp.World([TABLE, bp.Obstacle.cuboid(between, (0.05, 0.05, 0.05))])])
-    free = bp.plan(device, worlds, [bp.PlanProblem(0, start, goal)]).best(0)
+    free = bp.plan(device, worlds, [bp.PlanProblem(0, start, goal)])[0].path
     assert np.ptp(free[:, 0]) > 0.1, "around the box, a free plan turns the base"
-    held = bp.plan(device, worlds, [bp.PlanProblem(0, start, goal, hold=[0])]).best(0)
+    held = bp.plan(device, worlds, [bp.PlanProblem(0, start, goal, hold=[0])])[0].path
     assert np.all(held[:, 0] == start[0]), "a held base stays"
 
 
@@ -140,17 +145,21 @@ def test_a_start_in_collision_names_what_it_touches(ur5e_robot):
     worlds = device.upload([bp.World([TABLE, block])])
     goal = ur5e_robot.default_q.copy()
     goal[0] += 1.0
-    result = bp.plan(device, worlds, [bp.PlanProblem(0, ur5e_robot.default_q, goal)])
-    failure = result.failures[0]
-    assert isinstance(failure, bp.PlanFailure.StartCollides)
-    assert result.best(0) is None and result.solved() == ()
-    contact = failure.contacts[0]
-    assert isinstance(contact, bp.Contact.World)
-    assert contact.obstacle == 1 and contact.distance < 0
-    assert contact.link.startswith("wrist"), contact
+    failure = bp.plan(device, worlds, [bp.PlanProblem(0, ur5e_robot.default_q, goal)])[0]
+    match failure:
+        case bp.PlanFailure.StartCollides(
+            contacts=[bp.Contact.World(part=bp.RobotPart.Link(name=link)) as contact, *_]
+        ):
+            assert link.startswith("wrist"), contact
+        case other:
+            pytest.fail(f"the start is in the block: {other!r}")
+    assert contact.against == bp.WorldPart.Obstacle(1) and contact.distance < 0
+    # In words, as Rust prints them: the nearest contact first.
+    assert str(contact).startswith(f"{link} is "), str(contact)
+    assert str(failure).startswith(f"the start collides: {contact}"), str(failure)
     assert str(contact.distance) == str(np.float32(contact.distance)), "f32 as written"
-    backward = bp.plan(device, worlds, [bp.PlanProblem(0, goal, ur5e_robot.default_q)])
-    assert isinstance(backward.failures[0], bp.PlanFailure.GoalCollides), backward.failures
+    backward = bp.plan(device, worlds, [bp.PlanProblem(0, goal, ur5e_robot.default_q)])[0]
+    assert isinstance(backward, bp.PlanFailure.GoalCollides), backward
 
 
 def test_unreachable_targets_say_so(ur5e_robot):
@@ -161,14 +170,15 @@ def test_unreachable_targets_say_so(ur5e_robot):
     assert reach.excludes(target) and reach.excludes_at(target, (0.0, 0.0, 0.1))
     problems = [bp.IkProblem(0, target)]
     result = bp.solve_ik(device, worlds, problems)
-    failures = bp.ik_failures(device, worlds, result)
+    failures = bp.ik_failures(device, worlds, problems, result)
     assert isinstance(failures, tuple) and isinstance(failures[0], bp.IkFailure.Unreachable)
     (hand,) = failures[0].hands
     assert hand.hand == 0 and hand.target == target and not hand.converged, hand
     # Within ten meters of the target, a seed reaches it.
     loose = bp.IkOptions(position_tolerance=10.0, rotation_tolerance=10.0)
     assert not reach.excludes(target, loose)
-    assert isinstance(bp.ik_failures(device, worlds, result, loose)[0], bp.IkFailure.Collides)
+    collides = bp.ik_failures(device, worlds, problems, result, loose)[0]
+    assert isinstance(collides, bp.IkFailure.Collides), collides
 
 
 def test_a_pose_goal_ends_with_the_hand_at_the_pose(ur5e_robot):
@@ -177,11 +187,10 @@ def test_a_pose_goal_ends_with_the_hand_at_the_pose(ur5e_robot):
     assert problem.goal == (target,), "poses come back as one per hand"
     for device in devices(ur5e_robot):
         worlds = device.upload([bp.World([TABLE])])
-        result = bp.plan(device, worlds, [problem])
-        reached = ur5e_robot.ee_pose(result.best(0)[-1])
+        path = bp.plan(device, worlds, [problem])[0].path
+        reached = ur5e_robot.ee_pose(path[-1])
         np.testing.assert_allclose(reached.position, target.position, atol=1.5e-3)
         assert same_rotation(reached.rotation, target.rotation), device
-        assert result.problems[0].goal == (target,), "the problems as given"
 
 
 def test_goals_are_configurations_or_a_pose_per_hand(ur5e_robot):
@@ -214,7 +223,7 @@ def test_pose_goals_out_of_reach_say_so(ur5e_robot):
     device = bp.Device.cpu(ur5e_robot)
     worlds = device.upload([bp.World()])
     far = bp.PlanProblem(0, ur5e_robot.default_q, bp.Pose((3.0, 0.0, 0.3), DOWN))
-    failure = bp.plan(device, worlds, [far]).failures[0]
+    failure = bp.plan(device, worlds, [far])[0]
     assert isinstance(failure, bp.PlanFailure.GoalUnreachable)
     assert repr(failure).startswith("PlanFailure.GoalUnreachable(hands=(HandResidual(hand=0,")
     # The pose is 3 m out, past the UR5e's reach of under 1 m.
@@ -222,7 +231,7 @@ def test_pose_goals_out_of_reach_say_so(ur5e_robot):
     assert not hand.converged and hand.position_error > 1.5, hand
     # Within ten meters of the pose, a seed of the goal's IK reaches it.
     loose = bp.PlanOptions(goal_ik=bp.IkOptions(position_tolerance=10.0, rotation_tolerance=10.0))
-    assert bp.plan(device, worlds, [far], loose).failures == (None,)
+    assert not isinstance(bp.plan(device, worlds, [far], loose)[0], bp.PlanFailure)
 
 
 def test_errors_raise_their_kind():
@@ -244,17 +253,8 @@ def test_errors_raise_their_kind():
     assert isinstance(worlds[-1], bp.World)
     plans = bp.plan(device, worlds, [bp.PlanProblem(0, robot.default_q, robot.default_q)])
     with pytest.raises(IndexError):
-        plans.best(1)
-
-
-def test_result_arrays_are_built_once(ur5e_robot):
-    device = bp.Device.cpu(ur5e_robot)
-    worlds = device.upload([bp.World()])
-    result = bp.solve_ik(device, worlds, [bp.IkProblem(0, bp.Pose((0.4, 0.2, 0.3), DOWN))])
-    assert result.q is result.q, "a loop over `result.q[i]` copies the result once"
-    assert result.problems is result.problems
-    plans = bp.plan(device, worlds, [bp.PlanProblem(0, ur5e_robot.default_q, result.best(0))])
-    assert plans.problems is plans.problems and plans.paths is plans.paths
+        plans[1]
+    assert not isinstance(plans[-1], bp.PlanFailure), "counted from the end, as a sequence"
 
 
 def reaches(robot: bp.Robot, n: int, seed: int = 3):
@@ -272,12 +272,13 @@ def test_failures_say_which_step_stopped_them(tasks_robot):
     scene, problems = reaches(tasks_robot, 64)
     worlds = device.upload(scene)
     no_samples = bp.PlanOptions(rrt=bp.RrtOptions(max_iterations=0))
-    failures = bp.plan(device, worlds, problems, no_samples).failures
+    planned = bp.plan(device, worlds, problems, no_samples)
+    failures = [f for f in planned if isinstance(f, bp.PlanFailure)]
     ends = (bp.PlanFailure.StartCollides, bp.PlanFailure.GoalCollides)
-    searched = [f for f in failures if f is not None and not isinstance(f, ends)]
+    searched = [f for f in failures if not isinstance(f, ends)]
     assert searched and all(isinstance(f, bp.PlanFailure.NoPath) for f in searched), searched
     no_time = bp.PlanOptions(time_budget=0.0)
-    failures = bp.plan(device, worlds, problems, no_time).failures
+    failures = list(bp.plan(device, worlds, problems, no_time))
     assert all(isinstance(f, bp.PlanFailure.OutOfTime) for f in failures), failures
 
 
@@ -286,10 +287,11 @@ def test_a_folded_arm_names_both_links_it_folds_onto(ur5e_robot):
     folded = ur5e_robot.default_q.copy()
     folded[2] = 2.9
     worlds = device.upload([bp.World()])
-    result = bp.plan(device, worlds, [bp.PlanProblem(0, folded, ur5e_robot.default_q)])
-    contacts = result.failures[0].contacts
-    pairs = [c.links for c in contacts if isinstance(c, bp.Contact.SelfCollision)]
-    assert ("upper_arm_link", "wrist_2_link") in pairs, contacts
+    failure = bp.plan(device, worlds, [bp.PlanProblem(0, folded, ur5e_robot.default_q)])[0]
+    contacts = failure.contacts
+    pairs = [c.parts for c in contacts if isinstance(c, bp.Contact.SelfCollision)]
+    link = bp.RobotPart.Link
+    assert (link("upper_arm_link"), link("wrist_2_link")) in pairs, contacts
     assert all(c.distance < 0 for c in contacts), "a folded arm overlaps itself"
 
 
@@ -297,10 +299,10 @@ def test_ik_says_what_a_target_collides_with(ur5e_robot):
     device = bp.Device.cpu(ur5e_robot)
     target = bp.Pose((0.4, 0.2, 0.3), DOWN)
     worlds = device.upload([bp.World([bp.Obstacle.sphere(target.position, 0.05)])])
-    result = bp.solve_ik(device, worlds, [bp.IkProblem(0, target)])
-    failure = bp.ik_failures(device, worlds, result)[0]
+    problems = [bp.IkProblem(0, target)]
+    failure = bp.ik_failures(device, worlds, problems, bp.solve_ik(device, worlds, problems))[0]
     assert isinstance(failure, bp.IkFailure.Collides)
-    assert failure.contacts[0].obstacle == 0
+    assert failure.contacts[0].against == bp.WorldPart.Obstacle(0)
 
 
 def test_nearest_takes_the_successful_seed_closest_to_a_configuration(ur5e_robot):
@@ -308,14 +310,16 @@ def test_nearest_takes_the_successful_seed_closest_to_a_configuration(ur5e_robot
     # A ball above the target, which every seed clears by its own distance.
     worlds = device.upload([bp.World([bp.Obstacle.sphere((0.4, 0.2, 0.6), 0.05)])])
     result = bp.solve_ik(device, worlds, [bp.IkProblem(0, bp.Pose((0.4, 0.2, 0.3), DOWN))])
-    solved = result.q[0][result.success[0]]
-    assert len(solved) > 1, "several seeds succeed, so nearest and best can differ"
-    for toward in solved:
-        np.testing.assert_array_equal(result.nearest(0, toward), toward)
-    clearance = np.where(result.success[0], result.world_clearance[0], -np.inf)
+    solutions = result[0]
+    seeds = result.seeds(0)
+    found = [s.q for s in seeds if s.success]
+    assert len(found) > 1, "several seeds succeed, so nearest and best can differ"
+    for toward in found:
+        np.testing.assert_array_equal(solutions.nearest(toward), toward)
+    clearance = np.array([s.world_clearance if s.success else -np.inf for s in seeds])
     assert np.sum(clearance == clearance.max()) == 1, "one seed is the clearest"
     clearest = np.argmax(clearance)
-    np.testing.assert_array_equal(result.best(0), result.q[0, clearest])
+    np.testing.assert_array_equal(solutions.best, seeds[clearest].q)
 
 
 def test_options_given_as_maps_reach_the_robot(ur5e_robot):
@@ -432,7 +436,7 @@ def test_two_arms_assemble_into_one_robot():
     device = bp.Device.cpu(robot)
     worlds = device.upload([bp.World()])
     result = bp.solve_ik(device, worlds, [bp.IkProblem(0, targets=[left, right])])
-    assert result.success.any(), "both hands reach where they stand"
+    assert result[0] is not None, "both hands reach where they stand"
 
     with pytest.raises(bp.InputError, match="pair"):
         bp.CollisionModel.assemble([("left_", model, 1)])
@@ -483,7 +487,7 @@ def test_trajectories_start_moving_stop_and_cap_the_hand(ur5e_robot):
     velocity[0] = 0.3
     motion = bp.StartMotion(velocity, np.zeros_like(velocity))
     moving = bp.PlanProblem(0, start, goal, start_motion=motion)
-    path = bp.plan(device, worlds, [moving]).best(0)
+    path = bp.plan(device, worlds, [moving])[0].path
     trajectory = bp.Trajectory.moving(ur5e_robot, path, motion)
     np.testing.assert_allclose(trajectory.at(0.0).velocity, velocity, atol=1e-4)
     trajectory.check_from(ur5e_robot, bp.JointState(start, velocity))
@@ -491,7 +495,7 @@ def test_trajectories_start_moving_stop_and_cap_the_hand(ur5e_robot):
         trajectory.check(ur5e_robot)  # it doesn't start at rest
 
     still = bp.Trajectory(
-        ur5e_robot, bp.plan(device, worlds, [bp.PlanProblem(0, start, goal)]).best(0)
+        ur5e_robot, bp.plan(device, worlds, [bp.PlanProblem(0, start, goal)])[0].path
     )
     t = still.duration / 3
     stopped = still.stop(ur5e_robot, t)
@@ -521,7 +525,7 @@ def test_trajectories_start_moving_stop_and_cap_the_hand(ur5e_robot):
         )
     wrist = start.copy()
     wrist[5] += 2.0
-    turn = bp.plan(device, worlds, [bp.PlanProblem(0, start, wrist)]).best(0)
+    turn = bp.plan(device, worlds, [bp.PlanProblem(0, start, wrist)])[0].path
     uncapped = bp.Trajectory(ur5e_robot, turn)
     turning = bp.HandSpeed(0, angular=0.2)
     capped = bp.Trajectory.with_hand_speed(ur5e_robot, turn, turning)
@@ -564,13 +568,15 @@ def out_of_reach(problems):
 
 def failures_of(robot, device, worlds, problems):
     """`ik_failures` for targets no seed reaches, so it solves every one again."""
-    result = bp.solve_ik(device, worlds, out_of_reach(problems))
-    return lambda: bp.ik_failures(device, worlds, result)
+    far = out_of_reach(problems)
+    result = bp.solve_ik(device, worlds, far)
+    return lambda: bp.ik_failures(device, worlds, far, result)
 
 
 def timings(robot, device, worlds, problems):
     """`time`, of the reaches' planned paths over and over."""
-    paths = [s.solution for s in bp.plan(device, worlds, problems).solved()]
+    planned = bp.plan(device, worlds, problems)
+    paths = [p.path for p in planned if not isinstance(p, bp.PlanFailure)]
     return lambda: bp.time(device, paths * (6000 // len(paths)))
 
 
@@ -674,7 +680,7 @@ def test_calls_let_other_threads_run(tasks_robot, call):
     assert last - first > took[0] / 2, "and kept running through it"
 
 
-def test_measured_start_correction_is_opt_in_and_retained(tasks_robot):
+def test_measured_start_correction_is_opt_in_and_starts_the_path(tasks_robot):
     corrected = tasks_robot.default_q.copy()
     corrected[0] = tasks_robot.upper[0]
     measured = corrected.copy()
@@ -689,9 +695,9 @@ def test_measured_start_correction_is_opt_in_and_retained(tasks_robot):
             bp.plan(device, worlds, [problem])
         result = bp.plan(device, worlds, [problem], bp.PlanOptions(start_limit_tolerance=0.001))
         manual = bp.plan(device, worlds, [bp.PlanProblem(0, corrected, goal)])
-        assert result.best(0) is not None, result.failures
-        np.testing.assert_array_equal(result.best(0), manual.best(0))
-        np.testing.assert_array_equal(result.problems[0].start, corrected)
+        assert not isinstance(result[0], bp.PlanFailure), result[0]
+        np.testing.assert_array_equal(result[0].path, manual[0].path)
+        np.testing.assert_array_equal(result[0].path[0], corrected)
         np.testing.assert_array_equal(problem.start, measured)
 
 
@@ -727,8 +733,8 @@ def test_transformed_guarded_clearance_for_held_and_pose_tolerance(tasks_robot):
         worlds,
         [bp.ToolPath(0, q, [across]), bp.ToolPath(0, q, [plunge])],
     )
-    assert res.fraction[0] == 1.0
-    assert res.fraction[1] < 1.0 and isinstance(res.stopped[1], bp.ToolPathStop.Collision)
+    assert res[0].fraction == 1.0
+    assert res[1].fraction < 1.0 and isinstance(res[1].stopped, bp.ToolPathStop.Collision)
 
     # Held-object / custom TCP offset targeting in follow, solve_ik and plan.
     mug = bp.Obstacle.cylinder((0.0, 0.0, 0.0), 0.03, 0.05)
@@ -743,22 +749,22 @@ def test_transformed_guarded_clearance_for_held_and_pose_tolerance(tasks_robot):
         empty,
         [bp.ToolPath.for_held(0, q, held, [pour_end], offset=spout)],
     )
-    assert followed.fraction[0] == 1.0, followed.stopped[0]
+    assert followed[0].fraction == 1.0, followed[0].stopped
     goal_spout = bp.Pose(spout_start.position + np.array([0.04, 0.05, -0.04]), spout_start.rotation)
     ik = bp.solve_ik(
         device,
         empty,
         [bp.IkProblem.for_held(tasks_robot, 0, held, goal_spout, offset=spout)],
     )
-    assert ik.best(0) is not None
-    reached = held.object_pose(tasks_robot, ik.best(0)).mul_pose(spout)
+    assert ik[0] is not None
+    reached = held.object_pose(tasks_robot, ik[0].best).mul_pose(spout)
     np.testing.assert_allclose(reached.position, goal_spout.position, atol=2e-3)
     planned = bp.plan(
         device,
         empty,
         [bp.PlanProblem.for_held(tasks_robot, 0, q, held, goal_spout, offset=spout)],
     )
-    assert planned.best(0) is not None
+    assert not isinstance(planned[0], bp.PlanFailure), planned[0]
 
     # Partial-DoF PoseTolerance.axis_aligned completes near a wrist limit.
     q_lim = q.copy()
@@ -780,8 +786,8 @@ def test_transformed_guarded_clearance_for_held_and_pose_tolerance(tasks_robot):
             ),
         ],
     )
-    assert tol_res.fraction[0] < 1.0
-    assert tol_res.fraction[1] == 1.0
+    assert tol_res[0].fraction < 1.0
+    assert tol_res[1].fraction == 1.0
 
 
 def test_simultaneous_multi_hand_follow():
@@ -813,9 +819,9 @@ def test_simultaneous_multi_hand_follow():
     device = bp.Device.cpu(robot)
     worlds = device.upload([bp.World()])
     path = bp.ToolPath(0, q, [l1], hand=0, also=[bp.HandPath(1, [r1])])
-    res = bp.follow(device, worlds, [path])
-    assert res.fraction[0] == 1.0, res.stopped[0]
-    end = res.paths[0][-1]
+    res = bp.follow(device, worlds, [path])[0]
+    assert res.fraction == 1.0, res.stopped
+    end = res.path[-1]
     np.testing.assert_allclose(robot.ee_pose(end, 0).position, l1.position, atol=1e-3)
     np.testing.assert_allclose(robot.ee_pose(end, 1).position, r1.position, atol=1e-3)
 
@@ -836,7 +842,7 @@ def test_simultaneous_multi_hand_follow():
             hold=list(range(robot.dof)),
             also=[bp.HandPath(1, [starts[1], goals[1]], tool_offset=offset)],
         )
-        stop = bp.follow(device, worlds, [path]).stopped[0]
+        stop = bp.follow(device, worlds, [path])[0].stopped
         assert isinstance(stop, bp.ToolPathStop.Unreachable)
         assert stop.at.position[1] == pytest.approx(starts[moving].position[1])
         assert stop.waypoint == 1

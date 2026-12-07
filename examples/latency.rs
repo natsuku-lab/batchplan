@@ -99,7 +99,8 @@ fn main() -> Result<()> {
             let mut solved = 0;
             let (median, best) = timed(60, || {
                 solved = batchplan::solve_ik(&device, &worlds, &problems, &options)?
-                    .solved()
+                    .iter()
+                    .flatten()
                     .count();
                 Ok(())
             })?;
@@ -136,7 +137,8 @@ fn main() -> Result<()> {
         let mut solved = 0;
         let (median, best) = timed(8, || {
             solved = batchplan::plan(&device, &worlds, &problems, &options)?
-                .solved()
+                .iter()
+                .flatten()
                 .count();
             Ok(())
         })?;
@@ -167,7 +169,8 @@ fn main() -> Result<()> {
         let mut solved = 0;
         let (median, best) = timed(8, || {
             solved = batchplan::solve_ik(&cluttered, &worlds, &problems, &IkOptions::default())?
-                .solved()
+                .iter()
+                .flatten()
                 .count();
             Ok(())
         })?;
@@ -210,7 +213,8 @@ fn main() -> Result<()> {
     let mut solved = 0;
     let (median, best) = timed(8, || {
         solved = batchplan::plan(&device, &past_balls, &problems, &options)?
-            .solved()
+            .iter()
+            .flatten()
             .count();
         Ok(())
     })?;
@@ -231,7 +235,8 @@ fn main() -> Result<()> {
     let mut solved = 0;
     let (median, best) = timed(30, || {
         solved = batchplan::solve_ik(&cluttered, &worlds, &problems, &IkOptions::default())?
-            .solved()
+            .iter()
+            .flatten()
             .count();
         Ok(())
     })?;
@@ -287,7 +292,8 @@ fn main() -> Result<()> {
         let mut solved = 0;
         let (median, best) = timed(30, || {
             solved = batchplan::solve_ik(&device, worlds, &problems, &IkOptions::default())?
-                .solved()
+                .iter()
+                .flatten()
                 .count();
             Ok(())
         })?;

@@ -40,7 +40,7 @@ pub(crate) struct Recovery(batchplan_data::datagen::Recovery);
 
 #[pymethods]
 impl Recovery {
-    /// Index in `result.problems` of the problem whose best path was perturbed.
+    /// The index in the batch of the problem whose best path was perturbed.
     #[getter]
     fn parent(&self) -> usize {
         self.0.parent
@@ -471,25 +471,28 @@ fn demonstrations<'py>(
     demos.to_py(py)
 }
 
-/// Simulates policy mistakes: perturbs states along the best path of each solved problem of
-/// `result` (a `PlanResult`) and keeps the collision-free ones as problems toward the same goal,
-/// a tuple of `Recovery`. Planning them yields demonstrations of recovering from off-nominal
-/// states. `RecoveryOptions()` if not given.
+/// Simulates policy mistakes: perturbs states along the best path of each of `problems` that
+/// `result` (a `PlanResult` of them) solved and keeps the collision-free ones as problems toward
+/// the same goal, a tuple of `Recovery`. Planning them yields demonstrations of recovering from
+/// off-nominal states. `RecoveryOptions()` if not given.
 #[pyfunction]
-#[pyo3(signature = (device, worlds, result, options = None))]
+#[pyo3(signature = (device, worlds, problems, result, options = None))]
 fn recovery_problems<'py>(
     py: Python<'py>,
     device: &Device,
     worlds: &Worlds,
+    problems: &Bound<'_, PyAny>,
     result: &PlanResult,
     options: Option<&RecoveryOptions>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let problems = Vec::<batchplan::PlanProblem>::from_py(problems)?;
     let options = options.map(|o| o.0).unwrap_or_default();
     let recoveries = py
         .detach(|| {
             batchplan_data::datagen::recovery_problems(
                 &device.device,
                 &worlds.0,
+                &problems,
                 &result.result,
                 &options,
             )

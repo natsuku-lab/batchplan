@@ -204,9 +204,9 @@ def handover(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     held, name = o.holds[0]
     task = bp.Handover(o.robot, 0, o.q(), held, 1)
     worlds = o.upload(o.world([name]))
-    outcome = o.timed(bp.handover, o.device, worlds, [task]).outcomes[0]
+    outcome = o.timed(bp.handover, o.device, worlds, [task])[0]
     if isinstance(outcome, bp.TaskFailure):
-        raise Refused(f"handover: {outcome}; {explain(outcome)}")
+        raise Refused(f"handover: {explain(outcome)}")
     plan = outcome[0]
     allowed = o.contact_pairs(0, name) | o.contact_pairs(1, name)
     o.execute(plan.transit, allowed)
@@ -303,9 +303,9 @@ def carry_long(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
         lift=(0.0, 0.0, 0.1),
     )
     worlds = o.upload(world)
-    outcome = o.timed(bp.pick, o.device, worlds, [task]).outcomes[0]
+    outcome = o.timed(bp.pick, o.device, worlds, [task])[0]
     if isinstance(outcome, bp.TaskFailure):
-        raise Refused(f"pick by two hands: {outcome}; {explain(outcome)}")
+        raise Refused(f"pick by two hands: {explain(outcome)}")
     plan = outcome[0]
     allowed = o.contact_pairs(0, "long_box") | o.contact_pairs(1, "long_box")
     o.execute(plan.transit)
@@ -323,9 +323,9 @@ def carry_long(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     table = o.world(["long_box"]).named(o.support)
     worlds = o.upload(o.world(["long_box"]))
     place = bp.Place(0, o.q(), held, bp.place_poses(held.object, goal, 0), support=table)
-    outcome = o.timed(bp.place, o.device, worlds, [place]).outcomes[0]
+    outcome = o.timed(bp.place, o.device, worlds, [place])[0]
     if isinstance(outcome, bp.TaskFailure):
-        raise Refused(f"place by two hands: {outcome}; {explain(outcome)}")
+        raise Refused(f"place by two hands: {explain(outcome)}")
     plan = outcome[0]
     o.execute(plan.transit, allowed)
     o.execute(plan.approach, allowed)
@@ -393,13 +393,15 @@ def named(world: bp.World, contacts) -> set[str]:
     """What contacts name, the world's obstacles by their names in it."""
     names = set()
     for contact in contacts:
-        if isinstance(contact, bp.Contact.World):
-            k = contact.obstacle
-            names.add(
-                world.names[k] if k < len(world.names) and world.names[k] else f"obstacle {k}"
-            )
-        elif isinstance(contact, bp.Contact.SelfCollision):
-            names.add("/".join(contact.links))
+        match contact:
+            case bp.Contact.World(against=bp.WorldPart.Obstacle(index=k)) if (
+                k < len(world.names) and world.names[k]
+            ):
+                names.add(world.names[k])
+            case bp.Contact.World(against=against):
+                names.add(str(against))
+            case bp.Contact.SelfCollision(parts=(one, other)):
+                names.add(f"{one} against {other}")
     return names
 
 
@@ -470,9 +472,10 @@ def follower_intruder(o: Oracle, rng: np.random.Generator, result: Result) -> bo
     worlds = o.upload(o.world())
     problem = bp.PlanProblem(0, o.q(), [goal, None])
     plans = o.timed(bp.plan, o.device, worlds, [problem])
-    if plans.best(0) is None:
-        raise Refused(f"plan: {plans.failures[0]}")
-    trajectory = bp.Trajectory(o.robot, plans.best(0), 0.4)
+    path = plans[0]
+    if isinstance(path, bp.PlanFailure):
+        raise Refused(f"plan: {path}")
+    trajectory = bp.Trajectory(o.robot, path.path, 0.4)
     replan = bp.FollowerOptions(keeps=bp.Keeps.Goal)
     follower = bp.Follower(o.robot, 0, trajectory, 0.0, replan)
     duration = trajectory.duration

@@ -36,7 +36,7 @@ def test_a_picked_box_is_carried_and_set_down(tasks_robot):
     for device in devices(tasks_robot):
         worlds = device.upload([scene()])
         task = bp.Pick(0, tasks_robot.default_q, BOX, box_grasps(tasks_robot), support=[TABLE])
-        outcome = bp.pick(device, worlds, [task]).outcomes[0]
+        outcome = bp.pick(device, worlds, [task])[0]
         assert isinstance(outcome, tuple) and outcome, f"{outcome} on {device}"
         plan = outcome[0]
         assert all(p.cost == 0.0 for p in outcome), "poses hold at cost 0"
@@ -46,7 +46,7 @@ def test_a_picked_box_is_carried_and_set_down(tasks_robot):
         costed = task.replace(
             grasps=[g.replace(cost=0.0 if k == cheap else 1.0) for k, g in enumerate(task.grasps)]
         )
-        by_cost = bp.pick(device, worlds, [costed]).outcomes[0]
+        by_cost = bp.pick(device, worlds, [costed])[0]
         assert [p.candidate for p in by_cost] == [cheap] + [p.candidate for p in outcome[:-1]]
         assert [p.cost for p in by_cost] == [0.0] + [1.0] * (len(outcome) - 1), by_cost
         for motion in (plan.transit, plan.approach, plan.depart):
@@ -61,7 +61,7 @@ def test_a_picked_box_is_carried_and_set_down(tasks_robot):
         np.testing.assert_allclose(lifted.position, at.position + task.lift, atol=2e-3)
         assert plan.held.hand == 0 and plan.held.grasp == grasp
         attached = plan.held.attachment(tasks_robot)
-        assert (attached.name, attached.link) == ("held by hand 0", "ee_link"), attached
+        assert attached.link == "ee_link", attached
         assert set(attached.touch_links) == set(tasks_robot.hand_links(0)), "it may touch the hand"
         motions = plan.transit.duration + plan.approach.duration + plan.depart.duration
         assert math.isclose(plan.duration, motions, rel_tol=1e-5)
@@ -77,7 +77,7 @@ def test_a_picked_box_is_carried_and_set_down(tasks_robot):
         alone = task.replace(transit=False, transit_world=0, depart_world=0)
         assert (alone.transit, alone.transit_world, alone.depart_world) == (False, 0, 0)
         assert (task.transit, task.transit_world, task.depart_world) == (True, None, None)
-        moves = bp.pick(device, worlds, [alone]).outcomes[0][0]
+        moves = bp.pick(device, worlds, [alone])[0][0]
         assert moves.transit is None and len(moves.motions) == 2
         assert isinstance(moves.motions, tuple)
         np.testing.assert_array_equal(moves.begin, moves.approach.start)
@@ -91,34 +91,34 @@ def test_a_picked_box_is_carried_and_set_down(tasks_robot):
         poses = bp.place_poses(plan.held.object, spot, 4)
         assert len(poses) == 2, "a box with unequal x and y sides sets down two ways"
         place = bp.Place(0, plan.end, plan.held, poses, support=[TABLE])
-        placed = bp.place(device, without, [place]).outcomes[0]
+        placed = bp.place(device, without, [place])[0]
         assert isinstance(placed, tuple) and placed, f"{placed} on {device}"
         np.testing.assert_allclose(placed[0].placed.pose.position, spot.position, atol=2e-3)
         assert placed[0].carried == (), "nothing rode on the box"
         assert [r.drop for r in place.releases] == [0.0, 0.0], "poses set it down there"
         costly = place.replace(releases=[bp.Release(p, cost=1.0) for p in poses])
-        costed = bp.place(device, without, [costly]).outcomes[0]
+        costed = bp.place(device, without, [costly])[0]
         assert costed[0].cost == 1.0 and costed[0].falling == (), costed
         far = place.replace(releases=[bp.Pose((2.0, 0.0, HALF[2]))])
-        assert isinstance(bp.place(device, without, [far]).outcomes[0], bp.TaskFailure)
+        assert isinstance(bp.place(device, without, [far])[0], bp.TaskFailure)
         with pytest.raises(bp.InputError, match="finite"):
             bp.place(device, without, [place.replace(releases=[bp.Release(spot, cost=math.nan)])])
         # It names no opening to let go at; with the loaded one named, its plan says so.
         assert placed[0].opening is None
-        loaded = bp.place(device, without, [place.replace(open=[{}])]).outcomes[0]
+        loaded = bp.place(device, without, [place.replace(open=[{}])])[0]
         assert loaded[0].opening == 0
 
         slow = bp.TaskOptions(tool_speed=0.02)
-        lowered = bp.place(device, without, [place], slow).outcomes[0][0]
+        lowered = bp.place(device, without, [place], slow)[0][0]
         assert lowered.approach.duration > 3 * placed[0].approach.duration, "2 cm/s against 10"
         result = bp.pick(device, worlds, [task], slow)
-        assert len(result.problems) == 1 and result.problems[0].object == BOX
-        crawl = result.outcomes[0][0]
+        assert len(result) == 1
+        crawl = result[0][0]
         assert crawl.approach.duration > 3 * plan.approach.duration, "2 cm/s against 10 cm/s"
         # The same cap within 2 cm of the grasp alone: sooner than all along, the same path.
         near = bp.TaskOptions(tool_speed=0.02, tool_speed_near=0.02)
         assert near.tool_speed_near == pytest.approx(0.02)
-        brief = bp.pick(device, worlds, [task], near).outcomes[0][0]
+        brief = bp.pick(device, worlds, [task], near)[0][0]
         np.testing.assert_array_equal(brief.approach.control_points, crawl.approach.control_points)
         assert brief.approach.duration < 0.6 * crawl.approach.duration, "capped near the grasp"
 
@@ -129,12 +129,12 @@ def test_a_task_no_grasp_gets_through_says_where_each_stopped(tasks_robot):
     worlds = device.upload([bp.World([scene().obstacles[TABLE], far])])
     options = bp.ShapeGraspOptions(tip=tasks_robot.tip(0), floor=0.005)
     grasps = bp.grasps(far, gripper_of(tasks_robot), options)
-    failure = bp.pick(device, worlds, [bp.Pick(0, tasks_robot.default_q, 1, grasps)]).outcomes[0]
+    failure = bp.pick(device, worlds, [bp.Pick(0, tasks_robot.default_q, 1, grasps)])[0]
     assert isinstance(failure, bp.TaskFailure)
     assert failure.step == bp.TaskStep.Reach
     assert failure.at(bp.TaskStep.Reach) == len(grasps)
     assert all(isinstance(c.why, bp.ToolPathStop.Unreachable) for c in failure.candidates)
-    assert all(c.step == bp.TaskStep.Reach and c.contacts == () for c in failure.candidates)
+    assert all(c.step == bp.TaskStep.Reach for c in failure.candidates)
     assert "reach" in str(failure).lower(), str(failure)
 
 
@@ -145,11 +145,11 @@ def test_a_tool_path_goes_as_far_as_it_is_clear(tasks_robot):
     down = bp.Pose(hand.position - np.array((0.0, 0.0, 0.1)), hand.rotation)
     clear = device.upload([bp.World()])
     result = bp.follow(device, clear, [bp.ToolPath(0, q, [down])])
-    assert result.fraction[0] == 1.0 and result.stopped == (None,)
-    reached = tasks_robot.ee_pose(result.paths[0][-1])
+    assert len(result) == 1 and result[0].fraction == 1.0 and result[0].stopped is None
+    reached = tasks_robot.ee_pose(result[0].path[-1])
     np.testing.assert_allclose(reached.position, down.position, atol=2e-3)
     coarse = bp.follow(device, clear, [bp.ToolPath(0, q, [down])], bp.ToolPathOptions(step=0.05))
-    assert len(coarse.paths[0]) < len(result.paths[0]), "longer steps, fewer points"
+    assert len(coarse[0].path) < len(result[0].path), "longer steps, fewer points"
     with pytest.raises(bp.InputError, match="hand"):
         bp.follow(device, clear, [bp.ToolPath(0, q, [down], hand=1)])
     # Across from a base turned to 0.4 rad, which the free motion turns further.
@@ -157,23 +157,21 @@ def test_a_tool_path_goes_as_far_as_it_is_clear(tasks_robot):
     turned[0] = 0.4
     start = tasks_robot.ee_pose(turned)
     across = bp.Pose(start.position + np.array((0.0, 0.1, 0.0)), start.rotation)
-    free = bp.follow(device, clear, [bp.ToolPath(0, turned, [across])])
-    assert np.abs(free.paths[0][:, 0] - 0.4).max() > 0.01, "free, the base turns"
-    held = bp.follow(device, clear, [bp.ToolPath(0, turned, [across], hold=[0])])
-    assert held.fraction[0] == 1.0 and held.problems[0].hold == (0,)
-    assert np.all(held.paths[0][:, 0] == turned[0]), "the held base stays"
+    free = bp.follow(device, clear, [bp.ToolPath(0, turned, [across])])[0]
+    assert np.abs(free.path[:, 0] - 0.4).max() > 0.01, "free, the base turns"
+    held = bp.follow(device, clear, [bp.ToolPath(0, turned, [across], hold=[0])])[0]
+    assert held.fraction == 1.0, held.stopped
+    assert np.all(held.path[:, 0] == turned[0]), "the held base stays"
     with pytest.raises(bp.InputError, match="holds joint 99"):
         bp.follow(device, clear, [bp.ToolPath(0, q, [down], hold=[99])])
 
     # A slab whose top is 5 cm below the hand, halfway down its path.
     block = bp.Obstacle.cuboid(hand.position - np.array((0.0, 0.0, 0.07)), (0.1, 0.1, 0.02))
     blocked = device.upload([bp.World([block])])
-    result = bp.follow(device, blocked, [bp.ToolPath(0, q, [down])])
-    assert 0 < result.fraction[0] < 1
-    assert isinstance(result.stopped[0], bp.ToolPathStop.Collision)
-    assert result.contacts[0][0].obstacle == 0
-    for read in ("problems", "fraction", "stopped", "paths", "contacts"):
-        assert getattr(result, read) is getattr(result, read), f"{read} is built once"
+    result = bp.follow(device, blocked, [bp.ToolPath(0, q, [down])])[0]
+    assert 0 < result.fraction < 1
+    assert isinstance(result.stopped, bp.ToolPathStop.Collision)
+    assert result.stopped.contacts[0].against == bp.WorldPart.Obstacle(0)
 
 
 def test_holding_and_constraints_reach_the_planner(tasks_robot):
@@ -206,7 +204,7 @@ def test_an_attached_object_moves_with_the_hand(tasks_robot):
     holding = device.with_robot(held)
     assert holding.robot is held
     result = bp.solve_ik(holding, worlds, [bp.IkProblem(0, tasks_robot.ee_pose(q))])
-    assert result.success.any()
+    assert result[0] is not None
     # An obstacle where only the ball reaches collides on the device made for the held robot.
     # The object's frame is the hand link's; the ball sits 20 cm out from it.
     at_ball = held.link_pose(q, "ball").mul_pose(bp.Pose((0.0, 0.0, 0.2))).position
@@ -214,10 +212,11 @@ def test_an_attached_object_moves_with_the_hand(tasks_robot):
     away = q.copy()
     away[0] += 0.5
     move = [bp.PlanProblem(0, q, away)]
-    failure = bp.plan(holding, shelf, move).failures[0]
+    failure = bp.plan(holding, shelf, move)[0]
     assert isinstance(failure, bp.PlanFailure.StartCollides), failure
-    assert any(c.link == "ball" for c in failure.contacts), failure.contacts
-    assert bp.plan(device, shelf, move).failures[0] is None, "the bare hand clears it"
+    assert any(c.part == bp.RobotPart.Link("ball") for c in failure.contacts), failure.contacts
+    clear = bp.plan(device, shelf, move)[0]
+    assert not isinstance(clear, bp.PlanFailure), f"the bare hand clears it: {clear}"
 
 
 def test_grasps_into_the_table_name_what_they_collide_with(tasks_robot):
@@ -225,11 +224,12 @@ def test_grasps_into_the_table_name_what_they_collide_with(tasks_robot):
     device = bp.Device.cpu(tasks_robot)
     worlds = device.upload([scene()])
     task = bp.Pick(0, tasks_robot.default_q, BOX, box_grasps(tasks_robot))
-    failure = bp.pick(device, worlds, [task]).outcomes[0]
+    failure = bp.pick(device, worlds, [task])[0]
     assert isinstance(failure, bp.TaskFailure)
-    colliding = [c for c in failure.candidates if c.contacts]
+    colliding = [c.why for c in failure.candidates if isinstance(c.why, bp.ToolPathStop.Collision)]
     assert colliding, failure.candidates
-    assert all(c.contacts[0].obstacle in (TABLE, BOX) for c in colliding)
+    things = (bp.WorldPart.Obstacle(TABLE), bp.WorldPart.Obstacle(BOX))
+    assert all(why.contacts[0].against in things for why in colliding)
 
 
 def test_a_transit_that_breaks_its_constraints_stops_there(tasks_robot):
@@ -247,7 +247,7 @@ def test_a_transit_that_breaks_its_constraints_stops_there(tasks_robot):
         support=[TABLE],
         constraints=[pinned],
     )
-    failure = bp.pick(device, worlds, [task]).outcomes[0]
+    failure = bp.pick(device, worlds, [task])[0]
     assert isinstance(failure, bp.TaskFailure)
     assert failure.step == bp.TaskStep.Transit, failure
     assert isinstance(failure.candidates, tuple)
@@ -299,7 +299,7 @@ def test_a_bar_is_handed_from_one_arm_to_the_other():
     worlds = device.upload([bp.World([table, bar]), bp.World([table])])
     grasps = bp.grasps(bar, gripper_of(robot), bp.ShapeGraspOptions(along=0.75))
     picked = bp.pick(device, worlds, [bp.Pick(0, q, 1, grasps, support=[0])])
-    plan = picked.outcomes[0][0]
+    plan = picked[0][0]
     task = bp.Handover(robot, 1, plan.end, plan.held, 1)
     meetings = bp.handover_poses(robot, plan.end, plan.held, 1)
     assert task.meetings == meetings and len(meetings) > 10
@@ -307,7 +307,7 @@ def test_a_bar_is_handed_from_one_arm_to_the_other():
     tilted = bp.handover_poses(robot, plan.end, plan.held, 1, side_on)
     assert tilted[: len(meetings)] == meetings and len(tilted) > len(meetings)
     handed = bp.handover(device, worlds, [task])
-    plans = handed.outcomes[0]
+    plans = handed[0]
     assert len(plans) > 1, plans
     first = plans[0]
     assert first.meeting == task.meetings[first.candidate // len(task.grasps)]
@@ -393,7 +393,7 @@ def test_a_knob_is_turned_in_place_and_a_screw_carries_a_pose(tasks_robot):
         task = bp.Turn(0, tasks_robot.default_q, 1, [grasp], math.pi / 2, support=[TABLE])
         assert task.screw is None and task.approach == pytest.approx(0.1)
         assert task.support == (TABLE,) and not task.stays
-        outcome = bp.turn(device, worlds, [task]).outcomes[0]
+        outcome = bp.turn(device, worlds, [task])[0]
         assert isinstance(outcome, tuple) and outcome, f"{outcome} on {device}"
         plan = outcome[0]
         assert [m.duration for m in plan.motions] == [
@@ -416,7 +416,7 @@ def test_a_knob_is_turned_in_place_and_a_screw_carries_a_pose(tasks_robot):
             (0.008, 0.008, half[2]),
         )
         blocked = device.upload([bp.World([table, knob, post])])
-        failure = bp.turn(device, blocked, [task]).outcomes[0]
+        failure = bp.turn(device, blocked, [task])[0]
         assert isinstance(failure, bp.TaskFailure)
         assert failure.step == bp.TaskStep.Turn and failure.at(bp.TaskStep.Turn) == 1
         stop = failure.candidates[0]
@@ -443,7 +443,7 @@ def test_a_drawer_is_drawn_along_the_signed_world_direction(tasks_robot):
     device = bp.Device.cpu(tasks_robot)
     worlds = device.upload([bp.World([scene().obstacles[TABLE], handle])])
     result = bp.pull(device, worlds, [task])
-    plan = result.outcomes[0][0]
+    plan = result[0][0]
     assert plan.pull is not None and plan.turn is None
     assert len(plan.motions) == 4 and plan.held is None and plan.placed is None
     np.testing.assert_allclose(

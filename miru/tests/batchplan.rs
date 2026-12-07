@@ -235,10 +235,12 @@ fn picked(
         support: vec![ObstacleId(0)],
         ..Pick::new(start, ObstacleId(object), [grasp])
     };
-    let mut picked = batchplan::pick(device, worlds, &[pick], &TaskOptions::default());
-    let plans = picked.as_mut().expect("a sound pick").outcomes.remove(0);
-    let plans = plans.unwrap_or_else(|failure| panic!("hand {hand} picks: {failure}"));
-    plans[0].held.clone().expect("the pick's hold")
+    let mut picked =
+        batchplan::pick(device, worlds, &[pick], &TaskOptions::default()).expect("a sound pick");
+    let mut plans = picked
+        .swap_remove(0)
+        .unwrap_or_else(|failure| panic!("hand {hand} picks: {failure}"));
+    plans.swap_remove(0).held.expect("the pick's hold")
 }
 
 /// The indices of the obstacles of `planned` that stand for object `id`.
@@ -382,9 +384,11 @@ fn a_place_onto_what_a_hand_holds_is_planned_from_one_look() {
             onto: Some(holds_plank.clone()),
             ..Place::new(start.clone(), holds_cube.clone(), first)
         };
-        let placed = batchplan::place(&device, &worlds, &[place], &TaskOptions::default());
-        let plans = placed.expect("a sound place").outcomes.remove(0);
-        let plans = plans.unwrap_or_else(|failure| panic!("{name}: {failure}"));
+        let placed = batchplan::place(&device, &worlds, &[place], &TaskOptions::default())
+            .expect("a sound place");
+        let plans = placed[0]
+            .as_ref()
+            .unwrap_or_else(|failure| panic!("{name}: {failure}"));
         let carrying = plans[0].held.as_ref().expect("the hold of the plank after");
         assert_eq!(
             carrying.carries.len(),
@@ -548,9 +552,11 @@ fn a_place_into_what_a_hand_holds_is_planned_from_one_look() {
             onto: Some(holds_tray.clone()),
             ..Place::new(start.clone(), holds_cube.clone(), first)
         };
-        let placed = batchplan::place(&device, &worlds, &[place], &TaskOptions::default());
-        let plans = placed.expect("a sound place").outcomes.remove(0);
-        let plans = plans.unwrap_or_else(|failure| panic!("{name}: {failure}"));
+        let placed = batchplan::place(&device, &worlds, &[place], &TaskOptions::default())
+            .expect("a sound place");
+        let plans = placed[0]
+            .as_ref()
+            .unwrap_or_else(|failure| panic!("{name}: {failure}"));
         let carrying = plans[0].held.as_ref().expect("the hold of the tray after");
         assert_eq!(
             carrying.carries.len(),
@@ -647,9 +653,11 @@ fn a_pot_two_hands_pick_by_its_handles_is_set_down_where_the_place_has_it() {
             support: vec![ObstacleId(0)],
             ..Pick::new(ready.clone(), index(first), [grasps[0]])
         };
-        let mut picked = batchplan::pick(&device, &worlds, &[pick], &TaskOptions::default());
-        let plans = picked.as_mut().expect("a sound pick").outcomes.remove(0);
-        let plans = plans.unwrap_or_else(|failure| panic!("{name}: both hands pick: {failure}"));
+        let picked = batchplan::pick(&device, &worlds, &[pick], &TaskOptions::default())
+            .expect("a sound pick");
+        let plans = picked[0]
+            .as_ref()
+            .unwrap_or_else(|failure| panic!("{name}: both hands pick: {failure}"));
         let held = plans[0].held.clone().expect("the pick's hold");
         assert!(
             held.parts.len() == 2 && held.also.len() == 1,
@@ -675,9 +683,11 @@ fn a_pot_two_hands_pick_by_its_handles_is_set_down_where_the_place_has_it() {
             support: vec![ObstacleId(0)],
             ..Place::new(start, held.clone(), [by.mul_pose(stood)])
         };
-        let placed = batchplan::place(&device, &worlds, &[place], &TaskOptions::default());
-        let plans = placed.expect("a sound place").outcomes.remove(0);
-        let plans = plans.unwrap_or_else(|failure| panic!("{name}: both hands place: {failure}"));
+        let placed = batchplan::place(&device, &worlds, &[place], &TaskOptions::default())
+            .expect("a sound place");
+        let plans = placed[0]
+            .as_ref()
+            .unwrap_or_else(|failure| panic!("{name}: both hands place: {failure}"));
         let set_down = plans[0].placed.as_ref().expect("the pot set down");
         let parts = &plans[0].carried;
         assert_eq!(parts.len(), 2, "{name}: the place sets both parts down");

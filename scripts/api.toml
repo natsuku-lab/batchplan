@@ -12,13 +12,15 @@ from the library's documentation, so edit the doc comment, not this page. Names 
 and field; the guide named under each heading explains the behaviour.
 
 Every batched call has the same shape: a `Device`, the `Worlds` uploaded to it, a slice of problems
-that each name their world by index, and an options struct whose `Default` is a good start. Results
-keep the problems they answer: `best(problem)` gives one problem's answer, and `solved()` yields
-each solved problem with its index and answer.
+that each name their world by index, and an options struct whose `Default` is a good start. A
+call answers each problem at its place in the batch: a `Vec` of answers, or for IK and plans,
+which keep every seed, `at(problem)`, `iter()` and `seeds(problem)`.
 
 Options and problems are built with struct update syntax (`..Default::default()`,
-`..PlanProblem::new(..)`). Results, `Trajectory` and the enums that may grow are
-`#[non_exhaustive]`: read their fields, and give a `match` on them a wildcard arm.
+`..PlanProblem::new(..)`). Answers (`Planned`, `Followed`, `Joined`, `IkSeed`), `Trajectory` and
+the enums that may grow (`Obstacle`, `Error`) are `#[non_exhaustive]`: read their fields, and give
+a `match` on them a wildcard arm. Failures, statuses and contacts are exhaustive, so a `match`
+names each case, and each prints as words.
 """
 
 [[section]]

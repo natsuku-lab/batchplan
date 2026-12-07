@@ -100,12 +100,12 @@ fn main() -> Result<()> {
             tool_offset: None,
             tolerance: None,
         };
-        let followed = batchplan::follow(&device, &worlds, &[path], &o)?;
-        Ok((followed.fraction[0] == 1.0).then(|| followed.paths[0].clone()))
+        let followed = batchplan::follow(&device, &worlds, &[path], &o)?.swap_remove(0);
+        Ok((followed.fraction == 1.0).then_some(followed.path))
     };
     let mut sequences = vec![];
     for k in 0..count {
-        let (Some(transit), Some(_)) = (plans.best(k), plans.best(k + 1)) else {
+        let (Ok(transit), Ok(_)) = (plans.at(k), plans.at(k + 1)) else {
             continue;
         };
         let pose = robot.ee_pose(&targets[k], Hand(0));
@@ -122,11 +122,11 @@ fn main() -> Result<()> {
         let end = outward[outward.len() - n..].to_vec();
         let onward = PlanProblem::new(end, targets[k + 1].clone());
         let onward = batchplan::plan(&device, &worlds, &[onward], &PlanOptions::default())?;
-        let Some(onward) = onward.best(0) else {
+        let Ok(onward) = onward.at(0) else {
             continue;
         };
-        sequences.push(vec![transit.to_vec(), inward]);
-        sequences.push(vec![outward, onward.to_vec()]);
+        sequences.push(vec![transit.path.to_vec(), inward]);
+        sequences.push(vec![outward, onward.path.to_vec()]);
     }
     println!("{name}: {} sequences of two motions", sequences.len());
 
@@ -149,16 +149,14 @@ fn main() -> Result<()> {
         let joined = batchplan::join(&device, &worlds, &joining, &JoinOptions::default())?;
         let took = start.elapsed().as_secs_f64() * 1e3;
         let mut saved: Vec<f32> = joined
-            .paths
             .iter()
             .zip(&apart)
-            .map(|(paths, apart)| Ok(1.0 - duration(&robot, paths)? / apart))
+            .map(|(each, apart)| Ok(1.0 - duration(&robot, &each.paths)? / apart))
             .collect::<Result<_>>()?;
         saved.sort_by(f32::total_cmp);
         let blended = joined
-            .blends
             .iter()
-            .flatten()
+            .flat_map(|each| &each.blends)
             .filter(|b| b.is_some())
             .count();
         println!(

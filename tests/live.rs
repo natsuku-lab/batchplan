@@ -18,9 +18,9 @@ use batchplan::rng::Rng;
 use batchplan::{
     AttachedObject, CollisionModel, CollisionWeights, Contact, Device, Error, FollowStatus,
     Follower, FollowerOptions, Hand, HandConstraint, HandSpeed, Held, JointState, Keeps, Obstacle,
-    ObstacleId, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, RrtOptions, SdfGrid,
-    ServoOptions, ServoStatus, SphereOptions, ToolPath, ToolPathOptions, Trajectory, World,
-    WorldId, Worlds,
+    ObstacleId, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, RobotPart, RrtOptions,
+    SdfGrid, ServoOptions, ServoStatus, SphereOptions, ToolPath, ToolPathOptions, Trajectory,
+    World, WorldId, WorldPart, Worlds,
 };
 
 const DT: f32 = 0.02;
@@ -47,7 +47,8 @@ fn sweep_at(robot: &Robot, device: &Device, speed: f32) -> Trajectory {
     let worlds = device.upload(&[World::default()]).unwrap();
     let problem = PlanProblem::new(FROM.to_vec(), TO.to_vec());
     let plans = batchplan::plan(device, &worlds, &[problem], &PlanOptions::default()).unwrap();
-    Trajectory::try_new(robot, plans.best(0).expect("a free sweep plans"), speed).unwrap()
+    let path = plans.at(0).expect("a free sweep plans").path;
+    Trajectory::try_new(robot, path, speed).unwrap()
 }
 
 fn state_at(trajectory: &Trajectory, t: f32) -> JointState {
@@ -68,17 +69,11 @@ fn box_at(robot: &Robot, trajectory: &Trajectory, t: f32) -> Obstacle {
 
 /// Whether `contacts` name a link against obstacle `obstacle`, and nothing else.
 fn names(contacts: &[Contact], obstacle: ObstacleId) -> bool {
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "`Contact` is non-exhaustive: a match on it outside its crate needs a wildcard"
-    )]
     let named = |c: &Contact| match c {
         Contact::World {
-            obstacle: o,
-            distance,
-            ..
-        } => *o == obstacle && *distance <= 0.0,
-        _ => false,
+            against, distance, ..
+        } => *against == WorldPart::Obstacle(obstacle) && *distance <= 0.0,
+        Contact::SelfCollision { .. } => false,
     };
     !contacts.is_empty() && contacts.iter().all(named)
 }
@@ -345,7 +340,7 @@ fn servo_toward_a_wall(robot: &Robot) {
         if slowed(status) {
             let named = matches!(
                 contacts.first(),
-                Some(Contact::World { link, obstacle: ObstacleId(0), distance })
+                Some(Contact::World { part: RobotPart::Link(link), against: WorldPart::Obstacle(ObstacleId(0)), distance })
                     if link.starts_with("panda_") && *distance < o.slow_within
             );
             assert!(named, "step {k}, {status:?}: {contacts:?}");
@@ -753,7 +748,7 @@ fn a_step_slowed_for_an_obstacle_lists_it_and_not_the_robots_own_links() {
             let ball_first = matches!(
                 contacts.first(),
                 Some(Contact::World {
-                    obstacle: ObstacleId(0),
+                    against: WorldPart::Obstacle(ObstacleId(0)),
                     ..
                 })
             );
@@ -1503,17 +1498,16 @@ fn a_graze_is_named_on_every_device() {
             let worlds = device.upload(&[ball]).unwrap();
             let mut follower =
                 Follower::try_new(&robot, WorldId(0), first.clone(), 0.0, o.clone()).unwrap();
-            #[expect(
-                clippy::wildcard_enum_match_arm,
-                reason = "`FollowStatus` is non-exhaustive: a match on it outside its crate needs a wildcard"
-            )]
             match follower.tick(&device, &worlds, t, None).unwrap().status {
                 FollowStatus::Stopping { contacts } | FollowStatus::Collides { contacts, .. } => {
                     assert!(!contacts.is_empty(), "{}: radius {radius}", device.name());
                     stopped += 1;
                 }
                 FollowStatus::Following => {}
-                status => panic!("{status:?}"),
+                status @ (FollowStatus::Replanned { .. }
+                | FollowStatus::Arrived
+                | FollowStatus::Blocked
+                | FollowStatus::Reanchored { .. }) => panic!("{status:?}"),
             }
         }
         assert!(
@@ -1670,7 +1664,10 @@ fn carry_at(robot: &Robot, device: &Device, speed: f32) -> Trajectory {
         ..PlanProblem::new(FROM.to_vec(), TO.to_vec())
     };
     let plans = batchplan::plan(device, &worlds, &[problem], &PlanOptions::default()).unwrap();
-    let path = plans.best(0).expect("a free sweep plans holding the rod");
+    let path = plans
+        .at(0)
+        .expect("a free sweep plans holding the rod")
+        .path;
     Trajectory::try_new(robot, path, speed).unwrap()
 }
 
@@ -1698,7 +1695,16 @@ fn holding_the_rod(robot: &Robot, device: &Device) -> Device {
 
 /// Whether `contacts` name the rod against obstacle 0, and nothing else.
 fn name_the_rod(contacts: &[Contact]) -> bool {
-    let named = |c: &Contact| matches!(c, Contact::World { link, obstacle: ObstacleId(0), .. } if link == "held by hand 0");
+    let named = |c: &Contact| {
+        matches!(
+            c,
+            Contact::World {
+                part: RobotPart::Held(Hand(0)),
+                against: WorldPart::Obstacle(ObstacleId(0)),
+                ..
+            }
+        )
+    };
     !contacts.is_empty() && contacts.iter().all(named)
 }
 
@@ -1950,7 +1956,7 @@ fn a_follower_holding_an_object_checks_the_robot_of_each_ticks_device() {
         let tick = follower.tick(&device, &blocked, 0.0, None).unwrap();
         assert_eq!(tick.status, FollowStatus::Following, "{name}");
         let tick = follower.tick(&filming, &blocked, DT, None).unwrap();
-        let named = |c: &Contact| matches!(c, Contact::World { link, .. } if link == "camera");
+        let named = |c: &Contact| matches!(c, Contact::World { part: RobotPart::Link(link), .. } if link == "camera");
         assert!(
             matches!(&tick.status, FollowStatus::Stopping { contacts } if contacts.iter().all(named)),
             "{name}: {:?}",
@@ -2029,7 +2035,8 @@ fn line(robot: &Robot, device: &Device) -> (Trajectory, Vec3, Vec3) {
         tolerance: None,
     };
     let result = batchplan::follow(device, &worlds, &[path], &ToolPathOptions::default()).unwrap();
-    assert_eq!(result.fraction[0], 1.0, "{:?}", result.stopped[0]);
+    let followed = &result[0];
+    assert_eq!(followed.fraction, 1.0, "{:?}", followed.stopped);
     let speed = HandSpeed {
         hand: Hand(0),
         linear: 0.1,
@@ -2037,7 +2044,7 @@ fn line(robot: &Robot, device: &Device) -> (Trajectory, Vec3, Vec3) {
         near: None,
         tool_offset: None,
     };
-    let trajectory = Trajectory::with_hand_speed(robot, &result.paths[0], &[speed]).unwrap();
+    let trajectory = Trajectory::with_hand_speed(robot, &followed.path, &[speed]).unwrap();
     (trajectory, from.position, to.position)
 }
 
@@ -2353,7 +2360,8 @@ fn replans_keep_the_constraints_the_trajectory_was_planned_with() {
             ..PlanProblem::new(start.clone(), goal.clone())
         };
         let plans = batchplan::plan(&device, &empty, &[problem], &PlanOptions::default()).unwrap();
-        let Some(path) = plans.best(0) else { continue };
+        let Ok(planned) = plans.at(0) else { continue };
+        let path = planned.path;
         let first = Trajectory::try_new(&robot, path, 0.5).unwrap();
         let mut blocked = scene.clone();
         blocked

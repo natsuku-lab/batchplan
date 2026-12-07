@@ -6,7 +6,8 @@
 //! - **Separate algorithms over shared types.** `ik`, `trajopt`, `tool_path`, `task` and
 //!   [`timing`] are independent modules (the planning and grasping modules behind the default
 //!   `plan` feature) that take a `Device` and exchange the [`types`]; there are no planner
-//!   plugins or runtime configuration. Results keep the problems they answer (`solved()`).
+//!   plugins or runtime configuration. A call answers each problem at its place in the batch: a
+//!   `Vec` of answers, or for IK and plans, whose seeds are kept, `at(problem)`.
 //! - **Standalone.** No middleware. Robots load from URDF, MJCF or OpenUSD; collision spheres are
 //!   fitted to their geometry or loaded from a committed collision-model file. Onboard controllers
 //!   can disable default features (`default-features = false`) for kinematics, inverse dynamics
@@ -23,7 +24,7 @@
 //! let goal = vec![0.5, -1.2, 1.0, -1.4, -1.5, 0.3];
 //! let problems = vec![PlanProblem::new(robot.default_q(), goal)];
 //! let result = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default())?;
-//! println!("solved: {}", result.best(0).is_some());
+//! println!("solved: {}", result.at(0).is_ok());
 //! # Ok(())
 //! # }
 //! # #[cfg(not(feature = "plan"))]
@@ -110,7 +111,7 @@ mod winding;
 pub mod world;
 
 pub use constraint::HandConstraint;
-pub use device::{CollisionWeights, Contact, Device, Evaluation, Worlds};
+pub use device::{CollisionWeights, Contact, Device, Evaluation, RobotPart, WorldPart, Worlds};
 pub use dynamics::{Inertial, TorqueOptions};
 pub use error::Error;
 /// The math types in batchplan's interface (`Vec3`, `Quat`), so callers use the same version.
@@ -120,9 +121,11 @@ pub use gripper::{Gripper, GripperCalibration};
 pub use handover::{Handover, MeetingOptions, handover, handover_grasps, handover_poses};
 pub use held::{Grip, Held};
 #[cfg(feature = "plan")]
-pub use ik::{HandResidual, IkFailure, IkOptions, IkProblem, IkResult, solve_ik};
+pub use ik::{
+    HandResidual, IkFailure, IkOptions, IkProblem, IkResult, IkSeed, IkSolutions, solve_ik,
+};
 #[cfg(feature = "plan")]
-pub use join::{JoinOptions, JoinResult, Sequence, join};
+pub use join::{JoinOptions, Joined, Sequence, join};
 #[cfg(feature = "plan")]
 pub use live::{
     FollowStatus, Follower, FollowerOptions, Keeps, ServoOptions, ServoStatus, ServoStep, Tick,
@@ -156,17 +159,17 @@ pub use surface::{Grasp, Surface, SurfaceGraspOptions, grasps_on};
 #[cfg(feature = "plan")]
 pub use task::{
     CandidateStop, HandGrasps, Hold, Pick, PickBody, Place, Pull, Release, ShapeGraspOptions,
-    TaskFailure, TaskOptions, TaskPlan, TaskResult, TaskStep, Turn, grasps, pick, place,
-    place_poses, pull, turn,
+    TaskFailure, TaskOptions, TaskPlan, TaskStep, Turn, grasps, pick, place, place_poses, pull,
+    turn,
 };
 pub use timing::{HandSpeed, JointState, Near, PathTiming, Trajectory, time};
 #[cfg(feature = "plan")]
 pub use tool_path::{
-    HandPath, PoseTolerance, ToolPath, ToolPathOptions, ToolPathResult, ToolPathStop, follow,
+    Followed, HandPath, PoseTolerance, ToolPath, ToolPathOptions, ToolPathStop, follow,
 };
 #[cfg(feature = "plan")]
-pub use trajopt::{Goal, PlanFailure, PlanOptions, PlanProblem, PlanResult, plan};
-pub use types::{Hand, JointTrajectory, ObstacleId, Pose, Screw, Solved, StartMotion, WorldId};
+pub use trajopt::{Goal, PlanFailure, PlanOptions, PlanProblem, PlanResult, Planned, plan};
+pub use types::{Hand, JointTrajectory, ObstacleId, Pose, Screw, StartMotion, WorldId};
 pub use world::{Body, Bounds, Distance, Obstacle, Touch, World};
 
 /// Compiles the code in the README and the guides under `docs/`.
@@ -192,6 +195,235 @@ mod guides {
 mod tests {
     use std::fs;
     use std::path::Path;
+
+    /// Every failure, status and contact prints as words a caller can show, one sentence per
+    /// variant: none empty, no two alike.
+    #[cfg(feature = "plan")]
+    #[test]
+    fn every_failure_status_and_contact_prints_as_words() {
+        use glam::Vec3;
+
+        use crate::{
+            Blocking, CandidateStop, Contact, FollowStatus, Hand, HandResidual, IkFailure,
+            ObstacleId, PlanFailure, Pose, Rest, RestFailure, RobotPart, ServoStatus, TaskFailure,
+            TaskStep, ToolPathStop, Trajectory, WorldPart,
+        };
+
+        let at = Pose::IDENTITY;
+        let missed = HandResidual {
+            hand: Hand(1),
+            target: at,
+            position_error: 0.0123,
+            rotation_error: 0.05,
+            converged: false,
+        };
+        let hands = vec![missed.clone()];
+        let held = RobotPart::Held(Hand(0));
+        let contacts = vec![
+            Contact::World {
+                part: held.clone(),
+                against: WorldPart::Obstacle(ObstacleId(3)),
+                distance: -0.004,
+            },
+            Contact::World {
+                part: RobotPart::from("panda_hand"),
+                against: WorldPart::Object { part: None },
+                distance: 0.002,
+            },
+            Contact::World {
+                part: held.clone(),
+                against: WorldPart::Object { part: Some(1) },
+                distance: -0.001,
+            },
+            Contact::World {
+                part: held.clone(),
+                against: WorldPart::Rider(0),
+                distance: -0.001,
+            },
+            Contact::World {
+                part: held.clone(),
+                against: WorldPart::OntoRider(2),
+                distance: -0.001,
+            },
+            Contact::SelfCollision {
+                parts: [RobotPart::from("panda_link2"), held],
+                distance: -0.003,
+            },
+            Contact::SelfCollision {
+                parts: [
+                    RobotPart::from("panda_link2"),
+                    RobotPart::from("panda_link6"),
+                ],
+                distance: 0.01,
+            },
+        ];
+        let rest = Rest {
+            pose: at,
+            support: vec![],
+            tipping: 0.3,
+            cost: 0.0,
+        };
+        let blocking = Blocking {
+            point: Vec3::X,
+            support: false,
+        };
+        let trajectory = Trajectory {
+            dof: 1,
+            control_points: vec![0.0; 7],
+            knot_interval: 1.0,
+            time_points: vec![0.0; 7],
+        };
+        let stop = |step, why, plan| CandidateStop {
+            step,
+            why,
+            plan,
+            turned: None,
+            pulled: None,
+        };
+        let stops = [
+            ToolPathStop::Unreachable {
+                at,
+                waypoint: Some(2),
+                hands: hands.clone(),
+            },
+            ToolPathStop::Collision {
+                at,
+                contacts: contacts.clone(),
+            },
+            ToolPathStop::Collision {
+                at,
+                contacts: vec![],
+            },
+            ToolPathStop::Jump { at },
+        ];
+        let mut words: Vec<String> = contacts.iter().map(Contact::to_string).collect();
+        words.extend(stops.iter().map(ToolPathStop::to_string));
+        words.extend(
+            [
+                IkFailure::Unreachable {
+                    hands: hands.clone(),
+                },
+                IkFailure::Collides {
+                    contacts: contacts.clone(),
+                },
+                IkFailure::ReachedWithoutPush {
+                    hands: hands.clone(),
+                    configuration: vec![],
+                },
+            ]
+            .iter()
+            .map(IkFailure::to_string),
+        );
+        let converged = HandResidual {
+            converged: true,
+            ..missed
+        };
+        words.extend(
+            [
+                PlanFailure::StartCollides {
+                    contacts: contacts.clone(),
+                },
+                PlanFailure::GoalCollides {
+                    contacts: contacts.clone(),
+                },
+                PlanFailure::GoalUnreachable { hands },
+                PlanFailure::GoalUnreachable {
+                    hands: vec![converged],
+                },
+                PlanFailure::NoPath,
+                PlanFailure::NoSpline,
+                PlanFailure::OutOfTime,
+            ]
+            .iter()
+            .map(PlanFailure::to_string),
+        );
+        words.extend(
+            [
+                RestFailure::Unsupported,
+                RestFailure::Unheld {
+                    pose: at,
+                    support: vec![],
+                    push: Vec3::Z,
+                    blocked: None,
+                },
+                RestFailure::Tips {
+                    pose: at,
+                    support: vec![],
+                    tipping: 0.05,
+                    blocked: Some(blocking),
+                },
+                RestFailure::Blocked { rest, by: blocking },
+            ]
+            .iter()
+            .map(RestFailure::to_string),
+        );
+        words.extend(
+            [
+                FollowStatus::Following,
+                FollowStatus::Replanned {
+                    at: 1.5,
+                    trajectory,
+                },
+                FollowStatus::Stopping {
+                    contacts: contacts.clone(),
+                },
+                FollowStatus::Collides {
+                    at: 2.0,
+                    contacts: contacts.clone(),
+                },
+                FollowStatus::Arrived,
+                FollowStatus::Blocked,
+                FollowStatus::Reanchored { off: 0.2 },
+            ]
+            .iter()
+            .map(FollowStatus::to_string),
+        );
+        words.extend(
+            [
+                ServoStatus::Normal,
+                ServoStatus::Slowing { clearance: 0.02 },
+                ServoStatus::Halted { clearance: 0.001 },
+                ServoStatus::Arrived,
+                ServoStatus::Stalled,
+            ]
+            .iter()
+            .map(ServoStatus::to_string),
+        );
+        let steps = [
+            TaskStep::Start,
+            TaskStep::Reach,
+            TaskStep::Turn,
+            TaskStep::Pull,
+            TaskStep::Approach,
+            TaskStep::Depart,
+            TaskStep::Transit,
+            TaskStep::Timing,
+        ];
+        words.extend(steps.iter().map(TaskStep::to_string));
+        let candidates: Vec<CandidateStop> = (stops.into_iter())
+            .map(|why| stop(TaskStep::Approach, Some(why), None))
+            .collect();
+        words.extend(candidates.iter().map(CandidateStop::to_string));
+        let unplanned = stop(TaskStep::Transit, None, Some(PlanFailure::NoSpline));
+        words.push(unplanned.to_string());
+        words.push(stop(TaskStep::Pull, None, None).to_string());
+        words.push(stop(TaskStep::Timing, None, None).to_string());
+        words.push(TaskFailure { candidates }.to_string());
+        for (k, word) in words.iter().enumerate() {
+            assert!(
+                !word.is_empty() && words[..k].iter().all(|other| other != word),
+                "{k}: {word:?}"
+            );
+        }
+        assert_eq!(
+            contacts[0].to_string(),
+            "what hand 0 holds is 4.0 mm into obstacle 3"
+        );
+        assert_eq!(
+            PlanFailure::StartCollides { contacts }.to_string(),
+            "the start collides: what hand 0 holds is 4.0 mm into obstacle 3, and 6 more"
+        );
+    }
 
     /// A page with Rust in it is one `mod guides` compiles, or that of a crate beside the library
     /// whose code the page uses, and each block is `rust,no_run`: it compiles on every test run

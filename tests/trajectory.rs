@@ -56,15 +56,18 @@ fn planned(robot: &Robot, count: usize) -> Vec<Vec<f32>> {
         .collect();
     let worlds = cpu.upload(&worlds).unwrap();
     let ik = batchplan::solve_ik(&cpu, &worlds, &goals, &common::fixture_ik()).unwrap();
-    let problems: Vec<PlanProblem> = ik
-        .solved()
-        .map(|s| PlanProblem {
-            world: s.problem.world,
-            ..PlanProblem::new(robot.default_q(), s.solution)
+    let problems: Vec<PlanProblem> = (goals.iter().zip(ik.iter()))
+        .filter_map(|(goal, solutions)| {
+            Some(PlanProblem {
+                world: goal.world,
+                ..PlanProblem::new(robot.default_q(), solutions?.best())
+            })
         })
         .collect();
     let result = batchplan::plan(&cpu, &worlds, &problems, &PlanOptions::default()).unwrap();
-    let paths: Vec<Vec<f32>> = result.solved().map(|s| s.solution.to_vec()).collect();
+    let paths: Vec<Vec<f32>> = (result.iter().filter_map(Result::ok))
+        .map(|planned| planned.path.to_vec())
+        .collect();
     assert!(
         paths.len() >= count * 3 / 4,
         "only {} of {count} problems planned",
@@ -563,8 +566,9 @@ fn replanning_while_moving_is_timed_about_as_fast_as_from_rest() {
     let plans = batchplan::plan(&cpu, &worlds, &problems, &PlanOptions::default()).unwrap();
     let mut state = JointState::new(n);
     let (mut replanned, mut against_rest) = (0, 0.0);
-    for s in plans.solved().take(12) {
-        let trajectory = Trajectory::try_new(&robot, s.solution, 1.0).unwrap();
+    let solved = (plans.iter().enumerate()).filter_map(|(i, answer)| Some((i, answer.ok()?)));
+    for (i, planned) in solved.take(12) {
+        let trajectory = Trajectory::try_new(&robot, planned.path, 1.0).unwrap();
         trajectory.at(0.5 * trajectory.duration(), &mut state);
         let motion = StartMotion {
             velocity: state.velocity.clone(),
@@ -577,18 +581,17 @@ fn replanning_while_moving_is_timed_about_as_fast_as_from_rest() {
         };
         let both =
             batchplan::plan(&cpu, &worlds, &[rest, moving], &PlanOptions::default()).unwrap();
-        let (Some(from_rest), Some(from_moving)) = (both.best(0), both.best(1)) else {
+        let (Ok(from_rest), Ok(from_moving)) = (both.at(0), both.at(1)) else {
             continue;
         };
-        let from_rest = Trajectory::try_new(&robot, from_rest, 1.0)
+        let from_rest = Trajectory::try_new(&robot, from_rest.path, 1.0)
             .unwrap()
             .duration();
-        let moving = Trajectory::moving(&robot, from_moving, &motion).unwrap();
+        let moving = Trajectory::moving(&robot, from_moving.path, &motion).unwrap();
         moving.check_from(&robot, &state).unwrap();
         assert!(
             moving.duration() < 3.0 * from_rest,
-            "motion {}: {} s from its moving start, {from_rest} s from rest",
-            s.index,
+            "motion {i}: {} s from its moving start, {from_rest} s from rest",
             moving.duration()
         );
         against_rest += moving.duration() / from_rest;
@@ -630,8 +633,9 @@ fn paths_planned_from_a_moving_start_run_from_it() {
         let plans = batchplan::plan(&cpu, &worlds, &problems, &PlanOptions::default()).unwrap();
         let mut state = JointState::new(n);
         let (mut moving, mut states) = (vec![], vec![]);
-        for (k, s) in plans.solved().take(96).enumerate() {
-            let trajectory = Trajectory::try_new(&robot, s.solution, 1.0).unwrap();
+        let solved = plans.iter().filter_map(Result::ok);
+        for (k, planned) in solved.take(96).enumerate() {
+            let trajectory = Trajectory::try_new(&robot, planned.path, 1.0).unwrap();
             trajectory.at([0.3, 0.5, 0.7][k % 3] * trajectory.duration(), &mut state);
             let motion = StartMotion {
                 velocity: state.velocity.clone(),
@@ -644,18 +648,20 @@ fn paths_planned_from_a_moving_start_run_from_it() {
             states.push(state.clone());
         }
         let replans = batchplan::plan(&cpu, &worlds, &moving, &PlanOptions::default()).unwrap();
-        let solved: Vec<_> = replans.solved().collect();
+        let solved: Vec<_> = (replans.iter().enumerate())
+            .filter_map(|(i, answer)| Some((i, answer.ok()?)))
+            .collect();
         assert!(
             solved.len() >= moving.len() * 3 / 4,
             "only {} of {} replanned",
             solved.len(),
             moving.len()
         );
-        for s in solved {
-            let motion = s.problem.start_motion.as_ref().unwrap();
-            let trajectory = Trajectory::moving(&robot, s.solution, motion).unwrap();
-            if let Err(e) = trajectory.check_from(&robot, &states[s.index]) {
-                panic!("replan {}: {e}", s.index);
+        for (i, planned) in solved {
+            let motion = moving[i].start_motion.as_ref().unwrap();
+            let trajectory = Trajectory::moving(&robot, planned.path, motion).unwrap();
+            if let Err(e) = trajectory.check_from(&robot, &states[i]) {
+                panic!("replan {i}: {e}");
             }
         }
         // So does every seed trajectory optimization keeps.
@@ -664,13 +670,16 @@ fn paths_planned_from_a_moving_start_run_from_it() {
             ..Default::default()
         };
         let optimized = batchplan::plan(&cpu, &worlds, &moving[..32], &o).unwrap();
-        for item in (0..optimized.valid.len()).filter(|&i| optimized.valid[i]) {
-            let index = item / optimized.seeds;
+        let kept = (0..optimized.iter().len()).flat_map(|index| {
+            (optimized.seeds(index).enumerate())
+                .filter(|(_, planned)| planned.valid)
+                .map(move |(seed, planned)| (index, seed, planned.path))
+        });
+        for (index, seed, path) in kept {
             let motion = moving[index].start_motion.as_ref().unwrap();
-            let path = &optimized.paths[item];
             let trajectory = Trajectory::moving(&robot, path, motion).unwrap();
             if let Err(e) = trajectory.check_from(&robot, &states[index]) {
-                panic!("replan {index}, seed {}: {e}", item % optimized.seeds);
+                panic!("replan {index}, seed {seed}: {e}");
             }
         }
     }
@@ -891,8 +900,9 @@ fn a_replan_keeps_the_start_only_the_timings_second_pass_fits() {
         };
         let plans = batchplan::plan(&cpu, &worlds, &[problem], &PlanOptions::default()).unwrap();
         let path = plans
-            .best(0)
-            .unwrap_or_else(|| panic!("world {world}: {:?}", plans.failures[0]));
+            .at(0)
+            .unwrap_or_else(|why| panic!("world {world}: {why}"))
+            .path;
         let trajectory = Trajectory::moving(&ur5e, path, &motion).unwrap();
         trajectory.check_from(&ur5e, &state).unwrap();
     }
@@ -1245,11 +1255,7 @@ fn a_hand_speed_near_a_point_follows_its_own_hand() {
     goal[joints[3]] += 0.5;
     let problem = PlanProblem::new(&start[..], &goal[..]);
     let planned = batchplan::plan(&cpu, &worlds, &[problem], &PlanOptions::default()).unwrap();
-    let path = planned
-        .solved()
-        .next()
-        .expect("a free motion plans")
-        .solution;
+    let path = planned.at(0).expect("a free motion plans").path;
     let still = [&start, &goal].map(|q| robot.ee_pose(q, Hand(0)).position);
     assert!(still[0].distance(still[1]) < 1e-6, "the first hand moves");
     let near = Near {

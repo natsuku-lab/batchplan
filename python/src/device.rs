@@ -1,14 +1,14 @@
 //! Devices, the worlds uploaded to them, and the contacts and clearances they measure.
 
-use pyo3::exceptions::{PyIndexError, PyTypeError};
+use pyo3::exceptions::PyIndexError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
+use crate::cached::Cached;
 use crate::error::OrRaise;
 use crate::field::{self, Field, tuple_field, value_class};
 use crate::meshes::Clearance;
 use crate::robot::Robot;
-use crate::solved::Cached;
 use crate::world::World;
 
 value_class! {
@@ -33,28 +33,132 @@ value_class! {
     }
 }
 
-/// A link of the robot near an obstacle, or two of its links near each other.
+/// A part of the robot: one of its links, by name, or what a hand holds. Where a part may touch
+/// something (`Touch.links`, `Held.touch_links`), a link's name is one too.
+#[pyclass(module = "batchplan", frozen, eq, hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) enum RobotPart {
+    /// A link of the robot, by its name.
+    Link { name: String },
+    /// What hand `hand` holds.
+    Held { hand: usize },
+}
+
+#[pymethods]
+impl RobotPart {
+    /// The part in words, as batchplan prints it: a link's name, or what a hand holds.
+    fn __str__(&self) -> String {
+        self.native().to_string()
+    }
+
+    fn __repr__(&self) -> String {
+        match self {
+            Self::Link { name } => format!("RobotPart.Link({name:?})"),
+            Self::Held { hand } => format!("RobotPart.Held({hand})"),
+        }
+    }
+}
+
+impl RobotPart {
+    /// The part as batchplan has it.
+    fn native(&self) -> batchplan::RobotPart {
+        match self {
+            Self::Link { name } => batchplan::RobotPart::Link(name.clone()),
+            Self::Held { hand } => batchplan::RobotPart::Held(batchplan::Hand(*hand)),
+        }
+    }
+}
+
+impl Field for batchplan::RobotPart {
+    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        use pyo3::IntoPyObjectExt;
+        match self {
+            batchplan::RobotPart::Link(name) => RobotPart::Link { name: name.clone() },
+            batchplan::RobotPart::Held(hand) => RobotPart::Held { hand: hand.0 },
+        }
+        .into_bound_py_any(py)
+    }
+    fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        if let Ok(name) = value.extract::<String>() {
+            return Ok(batchplan::RobotPart::Link(name));
+        }
+        Ok(value.cast::<RobotPart>()?.get().native())
+    }
+}
+
+tuple_field!(batchplan::RobotPart);
+
+/// What a part of the robot comes near: an obstacle of the world by its index, or in a task's
+/// stop, the object it sets down or hands over (`part` none, or one of its `Held.parts`), what
+/// rides on it (`Held.carries`), or what rides on the hold a place sets it onto.
+#[pyclass(module = "batchplan", frozen, eq, hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) enum WorldPart {
+    /// Obstacle `index` of the world.
+    Obstacle { index: usize },
+    /// The object a task sets down or hands over: its `Held.object` (`part` none) or one of its
+    /// `Held.parts`.
+    Object { part: Option<usize> },
+    /// What rides on that object: its `Held.carries[index]`.
+    Rider { index: usize },
+    /// What rides on the hold a place sets its object onto: that hold's `Held.carries[index]`.
+    OntoRider { index: usize },
+}
+
+#[pymethods]
+impl WorldPart {
+    /// What it is in words, as batchplan prints it.
+    fn __str__(&self) -> String {
+        self.native().to_string()
+    }
+
+    fn __repr__(&self) -> String {
+        match self {
+            Self::Obstacle { index } => format!("WorldPart.Obstacle({index})"),
+            Self::Object { part: None } => "WorldPart.Object(None)".to_owned(),
+            Self::Object { part: Some(k) } => format!("WorldPart.Object({k})"),
+            Self::Rider { index } => format!("WorldPart.Rider({index})"),
+            Self::OntoRider { index } => format!("WorldPart.OntoRider({index})"),
+        }
+    }
+}
+
+impl WorldPart {
+    fn new(thing: batchplan::WorldPart) -> Self {
+        match thing {
+            batchplan::WorldPart::Obstacle(obstacle) => Self::Obstacle { index: obstacle.0 },
+            batchplan::WorldPart::Object { part } => Self::Object { part },
+            batchplan::WorldPart::Rider(index) => Self::Rider { index },
+            batchplan::WorldPart::OntoRider(index) => Self::OntoRider { index },
+        }
+    }
+
+    /// The part as batchplan has it.
+    fn native(&self) -> batchplan::WorldPart {
+        match *self {
+            Self::Obstacle { index } => {
+                batchplan::WorldPart::Obstacle(batchplan::ObstacleId(index))
+            }
+            Self::Object { part } => batchplan::WorldPart::Object { part },
+            Self::Rider { index } => batchplan::WorldPart::Rider(index),
+            Self::OntoRider { index } => batchplan::WorldPart::OntoRider(index),
+        }
+    }
+}
+
+/// A part of the robot near something of the world, or two of its parts near each other.
 #[pyclass(module = "batchplan", frozen)]
-#[derive(Clone)]
 pub(crate) enum Contact {
-    /// A link and an obstacle of the world: the link's name, the obstacle's index in
-    /// `World.obstacles`, and the signed distance from the link's spheres to it (meters),
-    /// negative where they overlap. In a task's `CandidateStop.contacts`, an index at or past the
-    /// end of the task's world's obstacles is no obstacle of it: the object the task sets down or
-    /// hands over, one of its parts or what rides on it, as that field numbers them.
+    /// A part of the robot (a `RobotPart`) and what it comes near (a `WorldPart`), and the signed
+    /// distance from the part's spheres to it (meters), negative where they overlap.
     World {
-        link: String,
-        obstacle: usize,
+        part: Py<PyAny>,
+        against: Py<PyAny>,
         distance: f64,
     },
-    /// Two links of the robot that are checked against each other, and the signed distance
+    /// Two parts of the robot that are checked against each other, and the signed distance
     /// between their spheres (meters), self-collision buffers included.
-    SelfCollision {
-        links: (String, String),
-        distance: f64,
-    },
-    /// A kind of contact these bindings don't know yet, as batchplan describes it.
-    Other { description: String },
+    SelfCollision { parts: Py<PyTuple>, distance: f64 },
 }
 
 impl Field for batchplan::Contact {
@@ -62,49 +166,67 @@ impl Field for batchplan::Contact {
         use pyo3::IntoPyObjectExt;
         let mirror = match self {
             batchplan::Contact::World {
-                link,
-                obstacle,
+                part,
+                against,
                 distance,
             } => Contact::World {
-                link: link.clone(),
-                obstacle: obstacle.0,
+                part: part.to_py(py)?.unbind(),
+                against: WorldPart::new(*against).into_py_any(py)?,
                 distance: field::shortest(*distance),
             },
-            batchplan::Contact::SelfCollision {
-                links: [a, b],
-                distance,
-            } => Contact::SelfCollision {
-                links: (a.clone(), b.clone()),
+            batchplan::Contact::SelfCollision { parts, distance } => Contact::SelfCollision {
+                parts: PyTuple::new(py, [parts[0].to_py(py)?, parts[1].to_py(py)?])?.unbind(),
                 distance: field::shortest(*distance),
-            },
-            other => Contact::Other {
-                description: format!("{other:?}"),
             },
         };
         mirror.into_bound_py_any(py)
     }
-    fn from_py(_: &Bound<'_, PyAny>) -> PyResult<Self> {
-        Err(PyTypeError::new_err(
-            "contacts are what batchplan reports, not something to pass it",
-        ))
+    fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let py = value.py();
+        Ok(match value.cast::<Contact>()?.get() {
+            Contact::World {
+                part,
+                against,
+                distance,
+            } => batchplan::Contact::World {
+                part: Field::from_py(part.bind(py))?,
+                against: against.bind(py).cast::<WorldPart>()?.get().native(),
+                distance: field::narrow(*distance),
+            },
+            Contact::SelfCollision { parts, distance } => {
+                let (a, b): (Bound<'_, PyAny>, Bound<'_, PyAny>) = parts.bind(py).extract()?;
+                batchplan::Contact::SelfCollision {
+                    parts: [Field::from_py(&a)?, Field::from_py(&b)?],
+                    distance: field::narrow(*distance),
+                }
+            }
+        })
     }
 }
 
 #[pymethods]
 impl Contact {
-    fn __repr__(&self) -> String {
-        match self {
+    /// The contact in words, as batchplan prints it.
+    fn __str__(slf: &Bound<'_, Self>) -> PyResult<String> {
+        Ok(batchplan::Contact::from_py(slf.as_any())?.to_string())
+    }
+
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        Ok(match self {
             Self::World {
-                link,
-                obstacle,
+                part,
+                against,
                 distance,
-            } => format!("Contact.World(link={link:?}, obstacle={obstacle}, distance={distance})"),
-            Self::SelfCollision { links, distance } => format!(
-                "Contact.SelfCollision(links=({:?}, {:?}), distance={distance})",
-                links.0, links.1
+            } => format!(
+                "Contact.World(part={}, against={}, distance={distance})",
+                part.bind(py).repr()?,
+                against.bind(py).repr()?
             ),
-            Self::Other { description } => format!("Contact.Other({description:?})"),
-        }
+            Self::SelfCollision { parts, distance } => format!(
+                "Contact.SelfCollision(parts={}, distance={distance})",
+                parts.bind(py).repr()?
+            ),
+        })
     }
 }
 
@@ -170,7 +292,7 @@ impl Device {
     /// own, free to touch the links of the hands that hold it and its `touch_links`, its payload
     /// carried. For objects held in different hands at once: a problem's `holding` on the device
     /// it gives holds its object on top. Held objects are checked against each other as any two
-    /// links are: for two that must meet, one names the other's link (`Held.link_name()`) in its
+    /// parts are: for two that must meet, one names the other (`RobotPart.Held`) in its
     /// `touch_links`. On the same hardware, so worlds uploaded to this device serve it. Tasks
     /// refuse a hand it holds with. Raises `InputError` naming a hand that holds an object
     /// already, here or earlier in `helds`, the hands of a hold by more than one (`Held.also`),
@@ -226,7 +348,7 @@ impl Device {
 
     /// `contacts` for configurations that hold objects: `holding[item]` is what item `item` holds
     /// (a `Held`), or `None`. The device is the one that does not hold them, as for a problem's
-    /// `holding`: what a held object comes near is listed under its link, `"held by hand N"`, and
+    /// `holding`: what a held object comes near is listed as `RobotPart.Held`, and
     /// what it may touch is the worlds' `Touch.held`. Raises as `contacts` does, and where the
     /// holds are not one per item or one is a hold the robot cannot take, naming its item.
     fn contacts_holding<'py>(
@@ -334,14 +456,9 @@ impl Worlds {
     }
 
     fn __getitem__(&self, index: isize) -> PyResult<World> {
-        let n = self.0.len();
-        let i = if index < 0 {
-            n.checked_sub(index.unsigned_abs())
-        } else {
-            Some(index.unsigned_abs()).filter(|&i| i < n)
-        };
-        let i = i.ok_or_else(|| PyIndexError::new_err(format!("world {index} of {n}")))?;
-        Ok(World(self.0[i].clone()))
+        Ok(World(
+            self.0[field::index(index, self.0.len(), "world")?].clone(),
+        ))
     }
 
     fn __repr__(&self) -> String {

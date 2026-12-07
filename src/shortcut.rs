@@ -761,9 +761,9 @@ mod tests {
         let planned = crate::plan(&cpu, &worlds, &planning, &PlanOptions::default()).unwrap();
         for i in reached {
             assert!(
-                planned.best(i).is_some(),
+                planned.at(i).is_ok(),
                 "problem {i} is searched and not planned: {:?}",
-                planned.failures[i]
+                planned.at(i)
             );
         }
     }

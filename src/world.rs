@@ -8,6 +8,7 @@ use glam::{Mat3, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::description::{Geometry, Shape};
+use crate::device::RobotPart;
 use crate::error::{Error, Result};
 use crate::held;
 use crate::rng::Rng;
@@ -90,8 +91,9 @@ pub struct World {
 pub struct Touch {
     /// The obstacle.
     pub obstacle: ObstacleId,
-    /// Links of the robot, such as a hand's ([`Robot::hand_links`](crate::Robot::hand_links)).
-    pub links: Vec<String>,
+    /// Parts of the robot: its links, such as a hand's
+    /// ([`Robot::hand_links`](crate::Robot::hand_links)), or what a hand holds.
+    pub links: Vec<RobotPart>,
     /// Minimum allowed signed distance (meters) between `links` and `obstacle`, or `None` to
     /// ignore contact between them altogether (binary allowed contact, as [`Touch::new`]
     /// creates).
@@ -111,7 +113,10 @@ impl Touch {
     /// Lets `links` touch obstacle `obstacle` freely:
     /// `Touch::new(ObstacleId(0), robot.hand_links(Hand(0)))`.
     #[must_use]
-    pub fn new<S: Into<String>>(obstacle: ObstacleId, links: impl IntoIterator<Item = S>) -> Touch {
+    pub fn new<S: Into<RobotPart>>(
+        obstacle: ObstacleId,
+        links: impl IntoIterator<Item = S>,
+    ) -> Touch {
         Touch {
             obstacle,
             links: links.into_iter().map(Into::into).collect(),
@@ -124,7 +129,7 @@ impl Touch {
     /// 4 mm into a tabletop or rack divider without plunging through it), positive for extra
     /// standoff.
     #[must_use]
-    pub fn guarded<S: Into<String>>(
+    pub fn guarded<S: Into<RobotPart>>(
         obstacle: ObstacleId,
         links: impl IntoIterator<Item = S>,
         clearance: f32,
@@ -144,7 +149,7 @@ impl Touch {
     pub fn held(obstacle: ObstacleId, hand: Hand) -> Touch {
         Touch {
             obstacle,
-            links: vec![held::held_link(hand)],
+            links: vec![RobotPart::Held(hand)],
             clearance: None,
         }
     }
@@ -155,7 +160,7 @@ impl Touch {
     pub fn held_guarded(obstacle: ObstacleId, hand: Hand, clearance: f32) -> Touch {
         Touch {
             obstacle,
-            links: vec![held::held_link(hand)],
+            links: vec![RobotPart::Held(hand)],
             clearance: Some(clearance),
         }
     }
@@ -254,7 +259,7 @@ impl World {
             self.touch.iter().any(|t| {
                 t.obstacle.0 == obstacle
                     && t.clearance.is_none()
-                    && t.links.iter().any(|l| l == link)
+                    && t.links.iter().any(|l| held::link_of(l) == link)
             })
         };
         // Per obstacle, the moving links with spheres that touch it in every sample so far.
@@ -378,10 +383,12 @@ impl World {
         let links = if has_guards { n_links } else { 0 };
         let mut guards = vec![FAR; self.obstacles.len() * links];
         for (k, t) in self.touch.iter().enumerate() {
-            for name in &t.links {
-                let own = robot.links.iter().position(|l| &l.name == name);
+            for part in &t.links {
+                held::spelled(part, &format!("touch {k}"))?;
+                let name = held::link_of(part);
+                let own = robot.links.iter().position(|l| l.name == name);
                 let link = own
-                    .or_else(|| (held.as_ref() == Some(name)).then_some(robot.links.len()))
+                    .or_else(|| (held.as_ref() == Some(&name)).then_some(robot.links.len()))
                     .ok_or_else(|| {
                         Error::Input(format!(
                             "touch {k}: robot '{}' has no link '{name}'",
@@ -411,9 +418,8 @@ impl World {
     pub(crate) fn held_touch(&self, robot: &Robot) -> Result<Option<Hand>> {
         let mut held = None;
         for hand in (0..robot.hands()).map(Hand) {
-            let link = held::held_link(hand);
-            let named = self.touch.iter().any(|t| t.links.contains(&link));
-            if !named || robot.links.iter().any(|l| l.name == link) {
+            let named = (self.touch.iter()).any(|t| t.links.contains(&RobotPart::Held(hand)));
+            if !named || held::holds(robot, hand) {
                 continue;
             }
             if let Some(other) = held.replace(hand) {

@@ -1,0 +1,33 @@
+# What a call reports, and a caller matches whole, is exhaustive: a failure, a status, a contact
+# and what it names carry no `#[non_exhaustive]`, so a match names each case and a new one breaks
+# the callers that must handle it. scripts/check.sh and CI run it from the repository's root with
+# the ast-grep python/'s dev group pins:
+#
+#   uv run --project python --only-group dev ast-grep scan --rule scripts/exhaustive.yml
+id: exhaustive-report
+language: rust
+severity: error
+message: >-
+  A failure, a status or a contact is matched whole by its callers: it is not `#[non_exhaustive]`.
+note: >-
+  Checked: `#[non_exhaustive]` on the first item after it, where that item is one of the enums and
+  structs named below.
+files:
+  - src/**
+rule:
+  kind: attribute_item
+  regex: 'non_exhaustive'
+  precedes:
+    stopBy:
+      any:
+        - kind: enum_item
+        - kind: struct_item
+    any:
+      - kind: enum_item
+        has:
+          field: name
+          regex: '^(IkFailure|PlanFailure|ToolPathStop|RestFailure|FollowStatus|ServoStatus|TaskStep|Contact|RobotPart|WorldPart)$'
+      - kind: struct_item
+        has:
+          field: name
+          regex: '^(CandidateStop|TaskFailure)$'

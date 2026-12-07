@@ -57,17 +57,20 @@ fn main() -> Result<()> {
         let ik = batchplan::solve_ik(device, &worlds, &ik_problems, &ik_opts)?;
         let ik_time = t.elapsed().as_secs_f64();
         let problems: Vec<PlanProblem> = ik
-            .solved()
-            .map(|s| PlanProblem {
-                world: s.problem.world,
-                ..PlanProblem::new(robot.default_q(), s.solution)
+            .iter()
+            .zip(&ik_problems)
+            .filter_map(|(solutions, problem)| {
+                Some(PlanProblem {
+                    world: problem.world,
+                    ..PlanProblem::new(robot.default_q(), solutions?.best())
+                })
             })
             .collect();
 
         let t = Instant::now();
         let result = batchplan::plan(device, &worlds, &problems, &plan_opts)?;
         let plan_time = t.elapsed().as_secs_f64();
-        let solved = result.solved().count();
+        let solved = result.iter().flatten().count();
 
         println!("{}", device.name());
         println!("  upload {:6.1} ms for {count} worlds", upload_time * 1e3);

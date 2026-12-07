@@ -666,7 +666,6 @@ fn letter(status: &ServoStatus) -> char {
         ServoStatus::Halted { .. } => 'H',
         ServoStatus::Arrived => 'A',
         ServoStatus::Stalled => 'S',
-        _ => '?',
     }
 }
 

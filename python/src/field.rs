@@ -13,7 +13,7 @@ use std::time::Duration;
 use batchplan::glam::{Mat3, Quat, Vec3};
 use numpy::{AllowTypeChange, Element, PyArray1, PyArrayLike1, PyArrayMethods};
 use pyo3::IntoPyObjectExt;
-use pyo3::exceptions::PyTypeError;
+use pyo3::exceptions::{PyIndexError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyMapping, PyString, PyTuple};
 
@@ -66,17 +66,31 @@ pub(crate) fn shortest(x: f32) -> f64 {
         .expect("an f32's decimal form, `inf` and `NaN` included, parses as an f64")
 }
 
+/// Item `index` of `len`, counted from the end where negative, as a Python sequence counts: an
+/// `IndexError` naming `what` past either end.
+pub(crate) fn index(index: isize, len: usize, what: &str) -> PyResult<usize> {
+    let from_end = index.checked_add_unsigned(len).filter(|_| index < 0);
+    usize::try_from(from_end.unwrap_or(index))
+        .ok()
+        .filter(|&i| i < len)
+        .ok_or_else(|| PyIndexError::new_err(format!("{what} {index} of {len}")))
+}
+
+/// The f32 nearest `x`: what a float from Python, or one `shortest` gave it, means to batchplan.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "batchplan computes in f32; the nearest f32 is the value meant"
+)]
+pub(crate) fn narrow(x: f64) -> f32 {
+    x as f32
+}
+
 impl Field for f32 {
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         shortest(*self).into_bound_py_any(py)
     }
     fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let x: f64 = value.extract()?;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "batchplan computes in f32; the nearest f32 is the value meant"
-        )]
-        Ok(x as f32)
+        Ok(narrow(value.extract()?))
     }
 }
 

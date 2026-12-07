@@ -1336,19 +1336,18 @@ mod tests {
             .map(|goal| PlanProblem::new(robot.default_q().to_vec(), goal.to_vec()))
             .collect();
         let plans = crate::plan(&device, &worlds, &problems, &PlanOptions::default()).unwrap();
-        assert_eq!(plans.solved().count(), goals.len(), "every motion plans");
-        for s in plans.solved() {
-            let whole = Trajectory::try_new(&robot, s.solution, 1.0)
+        for (index, planned) in plans.iter().enumerate() {
+            let planned = planned.unwrap_or_else(|why| panic!("motion {index} plans: {why}"));
+            let whole = Trajectory::try_new(&robot, planned.path, 1.0)
                 .unwrap()
                 .duration();
-            let mut path = s.solution.to_vec();
+            let mut path = planned.path.to_vec();
             for splits in 1..=2 {
                 path = spline::split(&path, n);
                 let split = Trajectory::try_new(&robot, &path, 1.0).unwrap().duration();
                 assert!(
                     split < 1.03 * whole,
-                    "motion {}, split {splits} times: {split} s, {whole} s whole",
-                    s.index
+                    "motion {index}, split {splits} times: {split} s, {whole} s whole"
                 );
             }
         }

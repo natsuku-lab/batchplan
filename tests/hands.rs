@@ -180,7 +180,9 @@ fn ik_reaches_both_hands_targets_of(robot: &Robot) {
     for d in common::devices(robot) {
         let worlds = d.upload(&scene).unwrap();
         let ik = batchplan::solve_ik(&d, &worlds, &problems, &o).unwrap();
-        let solved: Vec<_> = ik.solved().collect();
+        let solved: Vec<_> = (problems.iter().zip(ik.iter()))
+            .filter_map(|(problem, solutions)| Some((problem, solutions?.best())))
+            .collect();
         eprintln!(
             "{}: {} of {} two-hand problems",
             d.name(),
@@ -194,9 +196,9 @@ fn ik_reaches_both_hands_targets_of(robot: &Robot) {
             solved.len(),
             problems.len()
         );
-        for s in &solved {
-            for (hand, target) in s.problem.targets.iter().enumerate() {
-                let reached = robot.ee_pose(s.solution, Hand(hand));
+        for &(problem, solution) in &solved {
+            for (hand, target) in problem.targets.iter().enumerate() {
+                let reached = robot.ee_pose(solution, Hand(hand));
                 let target = target.unwrap();
                 assert!(
                     (reached.position - target.position).length() < o.position_tolerance,
@@ -205,7 +207,7 @@ fn ik_reaches_both_hands_targets_of(robot: &Robot) {
                 );
             }
             let e = cpu
-                .evaluate(&on_cpu, &[WorldId(0)], s.solution, &CollisionWeights::NONE)
+                .evaluate(&on_cpu, &[WorldId(0)], solution, &CollisionWeights::NONE)
                 .unwrap();
             assert!(e.collision_free(0), "{}: the arms collide", d.name());
         }
@@ -246,7 +248,7 @@ fn the_collision_push_keeps_both_hands_at_their_targets() {
     for d in common::devices(&robot) {
         let worlds = d.upload(&scene).unwrap();
         let ik = batchplan::solve_ik(&d, &worlds, std::slice::from_ref(&problem), &o).unwrap();
-        let stepped = &ik.q;
+        let stepped = ik.seeds(0).next().unwrap().q;
         let (left, right) = (robot.hand_joints(Hand(0)), robot.hand_joints(Hand(1)));
         let moved = |joints: &[usize]| {
             joints
@@ -303,8 +305,9 @@ fn the_collision_push_keeps_both_hands_at_their_targets() {
     for d in common::devices(&robot) {
         let worlds = d.upload(&scene).unwrap();
         let ik = batchplan::solve_ik(&d, &worlds, std::slice::from_ref(&problem), &o).unwrap();
+        let stepped = ik.seeds(0).next().unwrap().q;
         for h in 0..2 {
-            let strayed = (robot.ee_pose(&ik.q, Hand(h)).position
+            let strayed = (robot.ee_pose(stepped, Hand(h)).position
                 - robot.ee_pose(&q, Hand(h)).position)
                 .length();
             assert!(
@@ -347,11 +350,10 @@ fn ik_holds_the_joints_a_problem_names() {
             })
             .collect();
         let o = IkOptions::default();
-        let n = robot.dof();
         for d in common::devices(&robot) {
             let worlds = d.upload(&scene).unwrap();
             let ik = batchplan::solve_ik(&d, &worlds, &problems, &o).unwrap();
-            let solved = ik.solved().count();
+            let solved = ik.iter().filter(Option::is_some).count();
             eprintln!(
                 "{}: {solved} of {} problems with two joints held, {} hands",
                 d.name(),
@@ -365,9 +367,10 @@ fn ik_holds_the_joints_a_problem_names() {
                 problems.len(),
                 robot.hands()
             );
-            for (i, q) in ik.q.chunks(n).enumerate() {
+            let ends = (0..problems.len()).flat_map(|p| ik.seeds(p));
+            for (i, end) in ends.enumerate() {
                 assert!(
-                    hold.iter().all(|&j| q[j] == seed[j]),
+                    hold.iter().all(|&j| end.q[j] == seed[j]),
                     "{}: seed {i} moves a held joint, {} hands",
                     d.name(),
                     robot.hands()
@@ -410,18 +413,19 @@ fn a_hand_without_a_target_holds_its_arm() {
     for d in common::devices(&robot) {
         let worlds = d.upload(&scene).unwrap();
         let ik = batchplan::solve_ik(&d, &worlds, &problems, &IkOptions::default()).unwrap();
+        let solved = ik.iter().filter(Option::is_some).count();
         assert!(
-            ik.solved().count() >= 12,
+            solved >= 12,
             "{}: solved {} of {}",
             d.name(),
-            ik.solved().count(),
+            solved,
             problems.len()
         );
         // Every seed, successful or not, keeps the right arm exactly where the seed has it.
         for (p, problem) in problems.iter().enumerate() {
             let seed = problem.seed.as_ref().unwrap();
-            for s in 0..ik.seeds {
-                let q = ik.solution(p * ik.seeds + s);
+            for (s, end) in ik.seeds(p).enumerate() {
+                let q = end.q;
                 let right = (0..robot.dof()).filter(|j| !left.contains(j));
                 for j in right {
                     assert_eq!(
@@ -513,7 +517,7 @@ fn plans_hold_an_arm_still() {
             ..Default::default()
         };
         let result = batchplan::plan(&d, &worlds, &problems, &o).unwrap();
-        let solved = result.solved().count();
+        let solved = result.iter().filter(Result::is_ok).count();
         eprintln!("{}: planned {solved} of {}", d.name(), problems.len());
         assert!(
             solved >= 20,
@@ -523,10 +527,10 @@ fn plans_hold_an_arm_still() {
         );
         let mut optimized = 0;
         for (p, problem) in problems.iter().enumerate() {
-            let valid = (0..result.seeds).filter(|&s| result.valid[p * result.seeds + s]);
-            for s in valid {
+            let valid = result.seeds(p).enumerate().filter(|(_, seed)| seed.valid);
+            for (s, seed) in valid {
                 optimized += usize::from(s > 0);
-                for q in result.paths[p * result.seeds + s].chunks(n) {
+                for q in seed.path.chunks(n) {
                     assert!(
                         problem.hold.iter().all(|&j| q[j] == problem.start[j]),
                         "{}: seed {s} moves the held arm",
@@ -534,9 +538,9 @@ fn plans_hold_an_arm_still() {
                     );
                 }
             }
-            if let Some(path) = result.best(p) {
+            if let Ok(planned) = result.at(p) {
                 // Blending equal control points is exact up to rounding.
-                for q in Trajectory::try_new(&robot, path, 1.0)
+                for q in Trajectory::try_new(&robot, planned.path, 1.0)
                     .unwrap()
                     .sample(100.0)
                     .unwrap()

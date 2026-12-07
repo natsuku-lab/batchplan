@@ -124,11 +124,12 @@ def test_a_scenes_bodies_are_planned_around_where_they_are_placed(tmp_path, ur5e
     on_the_hand = crate.at(bp.Pose(robot.ee_pose(robot.default_q).position))
     for device in devices(robot):
         in_the_way = bp.plan(device, device.upload([bp.World(on_the_hand)]), problems)
-        failure = in_the_way.failures[0]
+        failure = in_the_way[0]
         assert isinstance(failure, bp.PlanFailure.StartCollides), device
-        assert failure.contacts[0].obstacle == 0
+        assert failure.contacts[0].against == bp.WorldPart.Obstacle(0)
         aside = device.upload([bp.World(crate.at(crate.pose))])
-        assert bp.plan(device, aside, problems).failures == (None,), device
+        planned = bp.plan(device, aside, problems)[0]
+        assert not isinstance(planned, bp.PlanFailure), (device, planned)
     with pytest.raises(bp.LoadError, match="--features usd"):
         bp.World.bodies(tmp_path / "scene.usda")
 
@@ -183,8 +184,9 @@ def test_contacts_name_what_a_configuration_collides_with(tasks_robot):
         free, into = device.contacts(worlds, [0, 1], [q, q], 0.0)
         assert free == (), "the default configuration clears the table and itself"
         assert into, "the ball is in the hand"
-        assert all(isinstance(c, bp.Contact.World) and c.obstacle == 1 for c in into), into
-        assert into[0].distance < 0 and into[0].link in tasks_robot.hand_links(0), into
+        in_ball = bp.WorldPart.Obstacle(1)
+        assert all(isinstance(c, bp.Contact.World) and c.against == in_ball for c in into), into
+        assert into[0].distance < 0 and into[0].part.name in tasks_robot.hand_links(0), into
         distances = [c.distance for c in into]
         assert distances == sorted(distances), "nearest first"
         (near,) = device.contacts(worlds, [0], [q], 1.0)
@@ -200,8 +202,9 @@ def test_contacts_name_both_links_a_folded_arm_folds_onto(ur5e_robot):
     device = bp.Device.cpu(ur5e_robot)
     worlds = device.upload([bp.World()])
     (contacts,) = device.contacts(worlds, [0], [folded], 0.0)
-    pairs = [c.links for c in contacts if isinstance(c, bp.Contact.SelfCollision)]
-    assert ("upper_arm_link", "wrist_2_link") in pairs, contacts
+    pairs = [c.parts for c in contacts if isinstance(c, bp.Contact.SelfCollision)]
+    link = bp.RobotPart.Link
+    assert (link("upper_arm_link"), link("wrist_2_link")) in pairs, contacts
     assert all(c.distance < 0 for c in contacts), "a folded arm overlaps itself"
 
 

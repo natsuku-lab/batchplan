@@ -25,7 +25,7 @@ use rayon::{ThreadPool, ThreadPoolBuilder};
 
 #[cfg(feature = "plan")]
 use crate::constraint::{CostScratch, Region};
-use crate::device::{Backend, CollisionWeights, Contact, Evaluation, Worlds};
+use crate::device::{Backend, CollisionWeights, Contact, Evaluation, WorldPart, Worlds};
 #[cfg(feature = "plan")]
 use crate::edges::{self, EdgeScratch, Search};
 use crate::error::{Error, Result};
@@ -1211,7 +1211,7 @@ pub(crate) fn contacts(robot: &Robot, world: &CpuWorld, fk: &Fk, within: f32) ->
         let sphere = &robot.spheres[s];
         fk.rot[sphere.link] * sphere.center + fk.pos[sphere.link]
     };
-    let name = |link: usize| robot.links[link].name.clone();
+    let part = |link: usize| crate::held::part(&robot.links[link].name);
     let mut out = vec![];
     for (link, &[first, count]) in robot.sphere_ranges.iter().enumerate() {
         if count == 0 || robot.links[link].chain.is_empty() {
@@ -1238,8 +1238,8 @@ pub(crate) fn contacts(robot: &Robot, world: &CpuWorld, fk: &Fk, within: f32) ->
                 }
                 if distance < within {
                     out.push(Contact::World {
-                        link: name(link),
-                        obstacle: ObstacleId(k),
+                        part: part(link),
+                        against: WorldPart::Obstacle(ObstacleId(k)),
                         distance,
                     });
                 }
@@ -1256,7 +1256,7 @@ pub(crate) fn contacts(robot: &Robot, world: &CpuWorld, fk: &Fk, within: f32) ->
         }
         if distance < within {
             out.push(Contact::SelfCollision {
-                links: [name(lp.a as usize), name(lp.b as usize)],
+                parts: [part(lp.a as usize), part(lp.b as usize)],
                 distance,
             });
         }
@@ -4153,7 +4153,10 @@ mod tests {
             }
             if pair_min < within {
                 out_contacts.push(Contact::SelfCollision {
-                    links: [robot.links[la].name.clone(), robot.links[lb].name.clone()],
+                    parts: [
+                        crate::held::part(&robot.links[la].name),
+                        crate::held::part(&robot.links[lb].name),
+                    ],
                     distance: pair_min,
                 });
             }
@@ -4535,11 +4538,11 @@ mod tests {
                     match (a, b) {
                         (
                             Contact::SelfCollision {
-                                links: la,
+                                parts: la,
                                 distance: da,
                             },
                             Contact::SelfCollision {
-                                links: lb,
+                                parts: lb,
                                 distance: db,
                             },
                         ) => {
@@ -4566,12 +4569,12 @@ mod tests {
                         );
                         // Verify the winning link pair matches (order-preserving from `self_link_pairs`).
                         let expected_links = [
-                            robot.links[la.min(lb)].name.clone(),
-                            robot.links[la.max(lb)].name.clone(),
+                            crate::held::part(&robot.links[la.min(lb)].name),
+                            crate::held::part(&robot.links[la.max(lb)].name),
                         ];
                         let matched = got_contacts.iter().any(|c| match c {
-                            Contact::SelfCollision { links, distance } => {
-                                *links == expected_links && (*distance - ref_smin).abs() < 1e-5
+                            Contact::SelfCollision { parts, distance } => {
+                                *parts == expected_links && (*distance - ref_smin).abs() < 1e-5
                             }
                             Contact::World { .. } => false,
                         });

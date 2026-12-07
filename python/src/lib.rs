@@ -2,6 +2,7 @@
 //! re-exports. Each module here binds the library module of its name; `datagen`, `npy` and
 //! `lerobot` bind those of the crate `batchplan-data`.
 
+mod cached;
 mod datagen;
 mod device;
 mod dynamics;
@@ -18,7 +19,6 @@ mod plan;
 mod rest;
 mod robot;
 mod sdf;
-mod solved;
 mod surface;
 mod task;
 mod timing;
@@ -56,11 +56,12 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<robot::IgnoredPair>()?;
     m.add_class::<robot::IgnoreReason>()?;
     m.add_class::<robot::PairMeshes>()?;
+    m.add_class::<device::RobotPart>()?;
+    m.add_class::<device::WorldPart>()?;
     m.add_class::<device::Contact>()?;
     m.add_class::<device::Device>()?;
     m.add_class::<device::Worlds>()?;
     m.add_class::<device::Evaluation>()?;
-    m.add_class::<solved::Solved>()?;
     ik::register(m)?;
     plan::register(m)?;
     timing::register(m)?;

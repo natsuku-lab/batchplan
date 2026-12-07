@@ -111,7 +111,8 @@ def test_a_wall_over_the_goal_stops_it_at_rest_naming_the_wall(tasks_robot):
     for s in stops:
         assert s.contacts, "a stop names what it is for"
         for c in s.contacts:
-            assert isinstance(c, bp.Contact.World) and c.obstacle == 0 and c.distance <= 0, c
+            obstacle = c.against == bp.WorldPart.Obstacle(0)
+            assert isinstance(c, bp.Contact.World) and obstacle and c.distance <= 0, c
     assert isinstance(statuses[-1], bp.FollowStatus.Blocked), statuses[-1]
     np.testing.assert_allclose(ticks[-1][1].state.velocity, 0.0, atol=1e-4)
 
@@ -191,7 +192,8 @@ def test_a_motion_too_near_its_end_to_stop_names_what_it_collides_with(tasks_rob
         assert duration - 0.2 - 1e-5 <= status.at <= duration + 1e-5, (status.at, duration)
         assert status.contacts, status
         for c in status.contacts:
-            assert isinstance(c, bp.Contact.World) and c.obstacle == 0 and c.distance <= 0, c
+            obstacle = c.against == bp.WorldPart.Obstacle(0)
+            assert isinstance(c, bp.Contact.World) and obstacle and c.distance <= 0, c
 
 
 def servo_until(device, worlds, start, target, steps, options=None):
@@ -270,8 +272,10 @@ def test_servo_halts_before_a_wall_without_entering_it(tasks_robot):
     for step in steps:
         if isinstance(step.status, (bp.ServoStatus.Slowing, bp.ServoStatus.Halted)):
             first = step.contacts[0]
-            assert isinstance(first, bp.Contact.World) and first.obstacle == 0, step
-            assert first.link.startswith("panda_") and first.distance < options.slow_within, step
+            assert isinstance(first, bp.Contact.World), step
+            assert first.against == bp.WorldPart.Obstacle(0), step
+            assert first.part.name.startswith("panda_"), step
+            assert first.distance < options.slow_within, step
         else:
             assert step.contacts == (), step
     within_limits(tasks_robot, states, bp.ServoOptions().dt)

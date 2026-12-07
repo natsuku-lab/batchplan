@@ -19,13 +19,13 @@ def test_two_motions_join_without_stopping_between_them(tasks_robot):
     for device in devices(tasks_robot):
         worlds = device.upload([bp.World([TABLE])])
         problems = [bp.PlanProblem(0, first, middle), bp.PlanProblem(0, middle, last)]
-        planned = bp.plan(device, worlds, problems)
-        paths = [planned.best(0), planned.best(1)]
-        assert all(p is not None for p in paths), f"both plan on {device}"
-        joined = bp.join(device, worlds, [bp.Sequence(0, paths, [0.1])])
-        (stretches,) = joined.paths
+        planned = list(bp.plan(device, worlds, problems))
+        assert not any(isinstance(p, bp.PlanFailure) for p in planned), f"both plan on {device}"
+        paths = [p.path for p in planned]
+        (joined,) = bp.join(device, worlds, [bp.Sequence(0, paths, [0.1])])
+        stretches = joined.paths
         assert len(stretches) == 1, f"one stretch, the join blended, on {device}"
-        (radius,) = joined.blends[0]
+        (radius,) = joined.blends
         assert radius is not None and 0 < radius <= 0.1, radius
         trajectory = bp.Trajectory(tasks_robot, stretches[0])
         apart = sum(bp.Trajectory(tasks_robot, p).duration for p in paths)

@@ -9,8 +9,9 @@ mod common;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionWeights, Contact, Device, Hand, IkOptions, IkProblem, Obstacle, ObstacleId,
-    PlanOptions, PlanProblem, Pose, Robot, SdfGrid, World, WorldId,
+    CollisionWeights, Contact, Device, Hand, IkOptions, IkProblem, IkResult, IkSeed, Obstacle,
+    ObstacleId, PlanOptions, PlanProblem, PlanResult, Pose, Robot, SdfGrid, World, WorldId,
+    WorldPart,
 };
 use glam::{Quat, UVec3, Vec3};
 
@@ -104,46 +105,58 @@ fn ik_matches_cpu_among_grids() {
     let (on_cpu, on_gpu) = (cpu.upload(&scene).unwrap(), gpu.upload(&scene).unwrap());
     let a = batchplan::solve_ik(&cpu, &on_cpu, &problems, &o).unwrap();
     let b = batchplan::solve_ik(&gpu, &on_gpu, &problems, &o).unwrap();
-    let item_world: Vec<WorldId> = (0..a.success.len()).map(|i| WorldId(i / o.seeds)).collect();
+    let (a, b) = (every_seed(&a), every_seed(&b));
+    let item_problem: Vec<&IkProblem> = (problems.iter())
+        .flat_map(|p| std::iter::repeat_n(p, o.seeds))
+        .collect();
+    let item_world: Vec<WorldId> = item_problem.iter().map(|p| p.world).collect();
+    let q = |seeds: &[IkSeed]| -> Vec<f32> { seeds.iter().flat_map(|s| s.q).copied().collect() };
     // The grids are in the way: seeds end within 2 cm of them on the CPU.
-    let near = cpu.contacts(&on_cpu, &item_world, &a.q, 0.02).unwrap();
+    let near = cpu.contacts(&on_cpu, &item_world, &q(&a), 0.02).unwrap();
     let grids = |contacts: &Vec<Contact>| {
         (contacts.iter())
-            .any(|c| matches!(c, Contact::World { obstacle, .. } if *obstacle > ObstacleId(0)))
+            .any(|c| matches!(c, Contact::World { against: WorldPart::Obstacle(obstacle), .. } if *obstacle > ObstacleId(0)))
     };
     let by_grids = near.iter().filter(|c| grids(c)).count();
     let agree = a
-        .success
         .iter()
-        .zip(&b.success)
-        .filter(|(x, y)| x == y)
+        .zip(&b)
+        .filter(|(x, y)| x.success == y.success)
         .count();
     let (sa, sb) = (
-        a.success.iter().filter(|&&s| s).count(),
-        b.success.iter().filter(|&&s| s).count(),
+        a.iter().filter(|s| s.success).count(),
+        b.iter().filter(|s| s.success).count(),
     );
     eprintln!(
         "seed successes cpu {sa} gpu {sb}, agreement {agree}/{}, {by_grids} seeds near a grid",
-        a.success.len()
+        a.len()
     );
     assert!(by_grids > 100, "only {by_grids} seeds end near a grid");
     assert!(
-        sa as f32 > 0.2 * a.success.len() as f32,
+        sa as f32 > 0.2 * a.len() as f32,
         "too few IK successes ({sa}) to compare"
     );
-    assert!(agree as f32 >= 0.97 * a.success.len() as f32);
+    assert!(agree as f32 >= 0.97 * a.len() as f32);
     // Every GPU success must be a real solution according to the CPU model.
     let eval = cpu
-        .evaluate(&on_cpu, &item_world, &b.q, &CollisionWeights::NONE)
+        .evaluate(&on_cpu, &item_world, &q(&b), &CollisionWeights::NONE)
         .unwrap();
-    for i in (0..b.success.len()).filter(|&i| b.success[i]) {
-        let target = problems[i / o.seeds].targets[0].expect("one hand");
+    let successes = (item_problem.iter().zip(&b).enumerate()).filter(|(_, (_, s))| s.success);
+    for (i, (problem, seed)) in successes {
+        let target = problem.targets[0].expect("one hand");
         assert!(
-            (robot.ee_pose(b.solution(i), Hand(0)).position - target.position).length()
+            (robot.ee_pose(seed.q, Hand(0)).position - target.position).length()
                 < o.position_tolerance * 1.01
         );
         assert!(eval.collision_free(i));
     }
+}
+
+/// Every seed of `result`, problem by problem.
+fn every_seed(result: &IkResult) -> Vec<IkSeed<'_>> {
+    (0..result.iter().len())
+        .flat_map(|p| result.seeds(p))
+        .collect()
 }
 
 /// A distance grid of a ball 10 cm across, where each problem's hand passes halfway along its
@@ -186,33 +199,36 @@ fn block_straight_lines(
 /// Reaches from the default configuration to IK solutions among grids, each blocked by a grid.
 fn blocked_reaches(cpu: &Device, worlds: &mut [World], targets: u64) -> Vec<PlanProblem> {
     let robot = cpu.robot();
+    let problems = ik_problems(worlds, targets);
     let ik = batchplan::solve_ik(
         cpu,
         &cpu.upload(worlds).unwrap(),
-        &ik_problems(worlds, targets),
+        &problems,
         &common::fixture_ik(),
     )
     .unwrap();
-    let reaches: Vec<PlanProblem> = ik
-        .solved()
-        .map(|s| PlanProblem {
-            world: s.problem.world,
-            ..PlanProblem::new(robot.default_q(), s.solution)
+    let reaches: Vec<PlanProblem> = (problems.iter().zip(ik.iter()))
+        .filter_map(|(problem, solutions)| {
+            Some(PlanProblem {
+                world: problem.world,
+                ..PlanProblem::new(robot.default_q(), solutions?.best())
+            })
         })
         .collect();
     block_straight_lines(robot, worlds, reaches)
 }
 
-/// Every seed's control points back to back, `per_path` values each, a seed without a path as
-/// zeros: the layout the step and cost comparisons index.
-fn back_to_back(paths: Vec<Vec<f32>>, per_path: usize) -> Vec<f32> {
-    let mut all = Vec::with_capacity(paths.len() * per_path);
-    for path in paths {
-        if path.is_empty() {
+/// Every seed's control points back to back, problem by problem, `per_path` values each, a seed
+/// without a path as zeros: the layout the step and cost comparisons index.
+fn back_to_back(result: &PlanResult, per_path: usize) -> Vec<f32> {
+    let mut all = Vec::new();
+    let seeds = (0..result.iter().len()).flat_map(|p| result.seeds(p));
+    for seed in seeds {
+        if seed.path.is_empty() {
             all.resize(all.len() + per_path, 0.0);
         } else {
-            assert_eq!(path.len(), per_path, "a searched path grew");
-            all.extend(path);
+            assert_eq!(seed.path.len(), per_path, "a searched path grew");
+            all.extend_from_slice(seed.path);
         }
     }
     all
@@ -233,7 +249,7 @@ fn step_directions(
     let after = |iterations: u32| {
         let result =
             batchplan::plan(d, &worlds, problems, &PlanOptions { iterations, ..*o }).unwrap();
-        back_to_back(result.paths, o.control_points * n)
+        back_to_back(&result, o.control_points * n)
     };
     let (seed, stepped) = (after(step - 1), after(step));
     let clamped = stepped
@@ -328,6 +344,10 @@ fn trajopt_lowers_the_cost_past_grids_as_far_as_the_cpu() {
             ..Default::default()
         };
         let (points, k) = (o.control_points, o.samples_per_span);
+        // Each path's world, as `back_to_back` lays out each problem's seeds.
+        let path_world: Vec<WorldId> = (problems.iter())
+            .flat_map(|p| std::iter::repeat_n(p.world, 1 + o.seeds))
+            .collect();
         let cost =
             |paths: &[f32]| -> f64 {
                 let (mut q, mut item_world, mut smooth) = (vec![], vec![], 0.0f64);
@@ -338,7 +358,7 @@ fn trajopt_lowers_the_cost_past_grids_as_far_as_the_cpu() {
                             q.extend((0..n).map(|j| {
                                 (0..4).map(|i| w[i] * cp[(span + i) * n + j]).sum::<f32>()
                             }));
-                            item_world.push(problems[item / (1 + o.seeds)].world);
+                            item_world.push(path_world[item]);
                         }
                     }
                     let p = |t: usize, j: usize| f64::from(cp[t * n + j]);
@@ -362,12 +382,12 @@ fn trajopt_lowers_the_cost_past_grids_as_far_as_the_cpu() {
         let per_path = points * n;
         let unmoved = PlanOptions { iterations: 0, ..o };
         let seeds = batchplan::plan(&cpu, &on_cpu, &problems, &unmoved).unwrap();
-        let seeds = back_to_back(seeds.paths, per_path);
+        let seeds = back_to_back(&seeds, per_path);
         let on_cpu_paths = batchplan::plan(&cpu, &on_cpu, &problems, &o).unwrap();
-        let on_cpu_paths = back_to_back(on_cpu_paths.paths, per_path);
+        let on_cpu_paths = back_to_back(&on_cpu_paths, per_path);
         let on_gpu = gpu.upload(&scene).unwrap();
         let on_gpu_paths = batchplan::plan(&gpu, &on_gpu, &problems, &o).unwrap();
-        let on_gpu_paths = back_to_back(on_gpu_paths.paths, per_path);
+        let on_gpu_paths = back_to_back(&on_gpu_paths, per_path);
         start += cost(&seeds);
         a += cost(&on_cpu_paths);
         b += cost(&on_gpu_paths);

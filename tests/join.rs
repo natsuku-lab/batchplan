@@ -9,7 +9,7 @@ mod common;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionWeights, Device, Hand, HandConstraint, Held, JoinOptions, JoinResult, Obstacle,
+    CollisionWeights, Device, Hand, HandConstraint, Held, JoinOptions, Joined, Obstacle,
     PlanOptions, PlanProblem, Pose, Robot, Sequence, ToolPath, ToolPathOptions, Trajectory, World,
     WorldId, Worlds,
 };
@@ -19,7 +19,7 @@ use glam::{Quat, Vec3};
 const BLEND: f32 = 0.05;
 
 /// `paths` joined within `blend` at every join.
-fn join(device: &Device, worlds: &Worlds, paths: Vec<Vec<f32>>, blend: f32) -> JoinResult {
+fn join(device: &Device, worlds: &Worlds, paths: Vec<Vec<f32>>, blend: f32) -> Joined {
     let sequence = Sequence {
         world: WorldId(0),
         blends: vec![blend; paths.len() - 1],
@@ -27,7 +27,9 @@ fn join(device: &Device, worlds: &Worlds, paths: Vec<Vec<f32>>, blend: f32) -> J
         constraints: vec![],
         holding: None,
     };
-    batchplan::join(device, worlds, &[sequence], &JoinOptions::default()).unwrap()
+    batchplan::join(device, worlds, &[sequence], &JoinOptions::default())
+        .unwrap()
+        .remove(0)
 }
 
 /// The hand moved `down` meters down from the ready pose, then `side` sideways: two straight
@@ -53,9 +55,11 @@ fn corner(device: &Device, worlds: &Worlds, down: f32, side: f32) -> (Vec<Vec<f3
             tool_offset: None,
             tolerance: None,
         };
-        let followed = batchplan::follow(device, worlds, &[path], &o).unwrap();
-        assert_eq!(followed.fraction[0], 1.0, "{:?}", followed.stopped[0]);
-        let p = followed.paths[0].clone();
+        let followed = batchplan::follow(device, worlds, &[path], &o)
+            .unwrap()
+            .remove(0);
+        assert_eq!(followed.fraction, 1.0, "{:?}", followed.stopped);
+        let p = followed.path;
         from = p[p.len() - robot.dof()..].to_vec();
         paths.push(p);
     }
@@ -91,14 +95,14 @@ fn joined_motions_turn_within_the_blend_and_finish_sooner() {
         let worlds = device.upload(&[World::default()]).unwrap();
         let (paths, [start, corner, end]) = self::corner(&device, &worlds, 0.1, 0.1);
         let joined = join(&device, &worlds, paths.clone(), BLEND);
-        let radius = joined.blends[0][0].expect("a free corner blends");
+        let radius = joined.blends[0].expect("a free corner blends");
         assert!(radius > 0.0 && radius <= BLEND, "{name}: blend {radius} m");
         assert_eq!(
-            joined.paths[0].len(),
+            joined.paths.len(),
             1,
             "{name}: one motion, without stopping"
         );
-        let path = &joined.paths[0][0];
+        let path = &joined.paths[0];
 
         let trajectory = Trajectory::try_new(&robot, path, 1.0).unwrap();
         trajectory.check(&robot).unwrap();
@@ -142,26 +146,28 @@ fn planned_motions_join_within_the_limits_alike_on_every_device() {
         .windows(2)
         .map(|w| PlanProblem::new(w[0].clone(), w[1].clone()))
         .collect();
-    let mut first: Option<JoinResult> = None;
+    let mut first: Option<Joined> = None;
     for device in common::devices(&robot) {
         let name = device.name();
         let worlds = device.upload(&[World::default()]).unwrap();
         let plans = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default()).unwrap();
-        let paths: Vec<Vec<f32>> = plans.solved().map(|s| s.solution.to_vec()).collect();
+        let paths: Vec<Vec<f32>> = (plans.iter().filter_map(Result::ok))
+            .map(|planned| planned.path.to_vec())
+            .collect();
         assert_eq!(paths.len(), 3, "{name}: every motion plans");
         let joined = join(&device, &worlds, paths.clone(), BLEND);
-        assert_eq!(joined.blends[0].len(), 2);
+        assert_eq!(joined.blends.len(), 2);
         assert!(
-            joined.blends[0].iter().all(Option::is_some),
+            joined.blends.iter().all(Option::is_some),
             "{name}: {:?}",
-            joined.blends[0]
+            joined.blends
         );
         assert_eq!(
-            joined.paths[0].len(),
+            joined.paths.len(),
             1,
             "{name}: one motion, without stopping"
         );
-        let path = &joined.paths[0][0];
+        let path = &joined.paths[0];
         assert_eq!(
             &path[..n],
             &stops_at[0][..],
@@ -219,8 +225,9 @@ fn longer_sequences_never_finish_later_than_their_motions() {
             .map(|w| PlanProblem::new(w[0].clone(), w[1].clone()))
             .collect();
         let plans = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default()).unwrap();
-        let paths: Option<Vec<Vec<f32>>> = (0..problems.len())
-            .map(|i| plans.best(i).map(<[f32]>::to_vec))
+        let paths: Option<Vec<Vec<f32>>> = plans
+            .iter()
+            .map(|answer| answer.ok().map(|planned| planned.path.to_vec()))
             .collect();
         sequences.extend(paths);
     }
@@ -242,7 +249,8 @@ fn longer_sequences_never_finish_later_than_their_motions() {
             .collect();
         let joined =
             batchplan::join(&device, &worlds, &sequences, &JoinOptions::default()).unwrap();
-        for (i, (stretches, sequence)) in joined.paths.iter().zip(&sequences).enumerate() {
+        let each = joined.iter().map(|answer| &answer.paths).zip(&sequences);
+        for (i, (stretches, sequence)) in each.enumerate() {
             let (joined, apart) = (
                 duration(&robot, stretches),
                 duration(&robot, &sequence.paths),
@@ -279,11 +287,13 @@ fn longer_sequences_never_finish_later_than_their_motions() {
             .map(|w| PlanProblem::new(w[0].clone(), w[1].clone()))
             .collect();
         let plans = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default()).unwrap();
-        let paths: Vec<Vec<f32>> = plans.solved().map(|s| s.solution.to_vec()).collect();
+        let paths: Vec<Vec<f32>> = (plans.iter().filter_map(Result::ok))
+            .map(|planned| planned.path.to_vec())
+            .collect();
         assert_eq!(paths.len(), problems.len());
         for blend in [0.02, 0.05, 0.1, 0.2, 0.4] {
             let joined = join(&device, &worlds, paths.clone(), blend);
-            let (joined, apart) = (duration(&robot, &joined.paths[0]), duration(&robot, &paths));
+            let (joined, apart) = (duration(&robot, &joined.paths), duration(&robot, &paths));
             assert!(
                 joined <= apart,
                 "blend {blend} m: {joined} s joined, {apart} s apart"
@@ -299,7 +309,9 @@ fn planned(device: &Device, worlds: &Worlds, stops: &[Vec<f32>]) -> Vec<Vec<f32>
         .map(|w| PlanProblem::new(w[0].clone(), w[1].clone()))
         .collect();
     let plans = batchplan::plan(device, worlds, &problems, &PlanOptions::default()).unwrap();
-    let paths: Vec<Vec<f32>> = plans.solved().map(|s| s.solution.to_vec()).collect();
+    let paths: Vec<Vec<f32>> = (plans.iter().filter_map(Result::ok))
+        .map(|planned| planned.path.to_vec())
+        .collect();
     assert_eq!(paths.len(), problems.len(), "every motion plans");
     paths
 }
@@ -330,11 +342,11 @@ fn a_kept_stop_ends_one_stretch_at_rest_and_starts_the_next() {
     paths.push([end.repeat(3), middle, on.repeat(3)].concat());
     let joined = join(&device, &worlds, paths.clone(), BLEND);
     assert!(
-        matches!(joined.blends[0][..], [Some(_), None]),
+        matches!(joined.blends[..], [Some(_), None]),
         "{:?}",
-        joined.blends[0]
+        joined.blends
     );
-    let stretches = &joined.paths[0];
+    let stretches = &joined.paths;
     assert_eq!(stretches.len(), 2);
     assert_eq!(stretches[1], paths[2], "a lone motion is as given");
     assert_eq!(
@@ -386,7 +398,7 @@ fn each_join_turns_within_its_own_radius() {
     let joined = batchplan::join(&device, &worlds, &sequences, &JoinOptions::default()).unwrap();
     for (sequence, (blends, stretches)) in sequences
         .iter()
-        .zip(joined.blends.iter().zip(&joined.paths))
+        .zip(joined.iter().map(|answer| (&answer.blends, &answer.paths)))
     {
         let asked = &sequence.blends;
         for (k, (&radius, &got)) in asked.iter().zip(blends).enumerate() {
@@ -441,8 +453,9 @@ fn a_stop_separates_the_joins_either_side_of_it() {
             .map(|w| PlanProblem::new(w[0].clone(), w[1].clone()))
             .collect();
         let plans = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default()).unwrap();
-        let Some(paths) = (0..4)
-            .map(|i| plans.best(i).map(<[f32]>::to_vec))
+        let Some(paths) = plans
+            .iter()
+            .map(|answer| answer.ok().map(|planned| planned.path.to_vec()))
             .collect::<Option<Vec<_>>>()
         else {
             continue;
@@ -462,14 +475,13 @@ fn a_stop_separates_the_joins_either_side_of_it() {
         ];
         let joined =
             batchplan::join(&device, &worlds, &sequences, &JoinOptions::default()).unwrap();
-        let apart: Vec<Vec<f32>> = joined.paths[1]
-            .iter()
-            .chain(&joined.paths[2])
-            .cloned()
-            .collect();
-        let blends: Vec<Option<f32>> = [joined.blends[1][0], None, joined.blends[2][0]].to_vec();
-        assert_eq!(joined.blends[0], blends, "trial {trial}, {r} m");
-        assert_eq!(joined.paths[0], apart, "trial {trial}, {r} m");
+        let [whole, before, after]: [Joined; 3] = joined
+            .try_into()
+            .expect("join answers each of the three sequences");
+        let blends: Vec<Option<f32>> = vec![before.blends[0], None, after.blends[0]];
+        let apart: Vec<Vec<f32>> = before.paths.into_iter().chain(after.paths).collect();
+        assert_eq!(whole.blends, blends, "trial {trial}, {r} m");
+        assert_eq!(whole.paths, apart, "trial {trial}, {r} m");
         compared += 1;
     }
     assert!(compared >= 16, "{compared} trials planned");
@@ -509,8 +521,9 @@ fn blends_keep_the_sequence_constraints() {
             .collect();
         let planned =
             batchplan::plan(&device, &worlds, &problems, &PlanOptions::default()).unwrap();
-        let paths: Vec<Vec<f32>> = (0..problems.len())
-            .map(|i| planned.best(i).expect("an upright motion").to_vec())
+        let paths: Vec<Vec<f32>> = planned
+            .iter()
+            .map(|answer| answer.expect("an upright motion").path.to_vec())
             .collect();
         let most = |constraints: Vec<HandConstraint>| {
             let sequence = Sequence {
@@ -523,10 +536,11 @@ fn blends_keep_the_sequence_constraints() {
             let joined =
                 batchplan::join(&device, &worlds, &[sequence], &JoinOptions::default()).unwrap();
             assert!(
-                joined.blends[0].iter().any(Option::is_some),
+                joined[0].blends.iter().any(Option::is_some),
                 "nothing blended"
             );
-            joined.paths[0]
+            joined[0]
+                .paths
                 .iter()
                 .flat_map(|p| samples(&robot, p))
                 .collect::<Vec<f32>>()
@@ -591,12 +605,11 @@ fn a_blend_is_checked_with_what_the_hand_holds() {
                 tolerance: None,
             };
             let o = ToolPathOptions::default();
-            let followed = batchplan::follow(&device, &worlds, &[path], &o).unwrap();
-            assert_eq!(
-                followed.fraction[0], 1.0,
-                "{name}: the motions clear the ball"
-            );
-            let p = followed.paths[0].clone();
+            let followed = batchplan::follow(&device, &worlds, &[path], &o)
+                .unwrap()
+                .remove(0);
+            assert_eq!(followed.fraction, 1.0, "{name}: the motions clear the ball");
+            let p = followed.path;
             from = p[p.len() - n..].to_vec();
             paths.push(p);
         }
@@ -611,7 +624,7 @@ fn a_blend_is_checked_with_what_the_hand_holds() {
         let sequences = [sequence(Some(held.clone())), sequence(None)];
         let o = JoinOptions::default();
         let joined = batchplan::join(&device, &worlds, &sequences, &o).unwrap();
-        let (carrying, bare) = (joined.blends[0][0], joined.blends[1][0]);
+        let (carrying, bare) = (joined[0].blends[0], joined[1].blends[0]);
         assert!(
             bare > Some(0.1),
             "{name}: the bare hand turns wide, {bare:?}"
@@ -630,7 +643,7 @@ fn a_blend_is_checked_with_what_the_hand_holds() {
             let nearest = checked.unwrap().world_clearance.into_iter();
             nearest.fold(f32::INFINITY, f32::min)
         };
-        let (carried, alone) = (clearance(&joined.paths[0]), clearance(&joined.paths[1]));
+        let (carried, alone) = (clearance(&joined[0].paths), clearance(&joined[1].paths));
         assert!(
             alone < -0.005,
             "{name}: the wide blend clears the ball by {alone} m"

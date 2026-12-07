@@ -124,7 +124,7 @@ fn main() -> Result<()> {
             .map(|_| PlanProblem::new(random(), random()))
             .collect();
         let plans = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default())?;
-        let paths: Vec<&[f32]> = plans.solved().map(|s| s.solution).collect();
+        let paths: Vec<&[f32]> = plans.iter().flatten().map(|planned| planned.path).collect();
         println!("{} of {count} motions planned", paths.len());
         for (name, acceleration, jerk, speed) in VARIANTS {
             let limited = Robot::load(
@@ -166,12 +166,12 @@ fn main() -> Result<()> {
                 tool_offset: None,
                 tolerance: None,
             };
-            let followed = batchplan::follow(&device, &worlds, &[path], &o)?;
-            Ok((followed.fraction[0] == 1.0).then(|| followed.paths[0].clone()))
+            let followed = batchplan::follow(&device, &worlds, &[path], &o)?.swap_remove(0);
+            Ok((followed.fraction == 1.0).then_some(followed.path))
         };
         let mut found = vec![];
         for k in 0..count {
-            let (Some(transit), Some(_)) = (plans.best(k), plans.best(k + 1)) else {
+            let (Ok(transit), Ok(_)) = (plans.at(k), plans.at(k + 1)) else {
                 continue;
             };
             let pose = robot.ee_pose(&targets[k], Hand(0));
@@ -188,11 +188,11 @@ fn main() -> Result<()> {
             let end = outward[outward.len() - n..].to_vec();
             let onward = PlanProblem::new(end, targets[k + 1].clone());
             let onward = batchplan::plan(&device, &worlds, &[onward], &PlanOptions::default())?;
-            let Some(onward) = onward.best(0) else {
+            let Ok(onward) = onward.at(0) else {
                 continue;
             };
-            found.push(vec![transit.to_vec(), inward]);
-            found.push(vec![outward, onward.to_vec()]);
+            found.push(vec![transit.path.to_vec(), inward]);
+            found.push(vec![outward, onward.path.to_vec()]);
         }
         println!("{} sequences of two motions", found.len());
         let timed = |stretches: &[Vec<f32>]| -> Result<Timed> {
@@ -222,9 +222,8 @@ fn main() -> Result<()> {
                 .collect();
             let joined = batchplan::join(&device, &worlds, &joining, &JoinOptions::default())?;
             let motions = joined
-                .paths
                 .iter()
-                .map(|p| timed(p))
+                .map(|each| timed(&each.paths))
                 .collect::<Result<_>>()?;
             variants.push((format!("joined {} cm", blend * 100.0), motions));
         }

@@ -112,16 +112,17 @@ fn main() -> Result<(), Error> {
         .collect();
     let plans = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default())?;
 
-    // Time each path within the robot's velocity, acceleration and jerk limits.
-    for s in plans.solved() {
-        let trajectory = Trajectory::try_new(&robot, s.solution, 1.0)?;
-        let samples = trajectory.sample(100.0)?; // 100 Hz, for a controller
-        println!(
-            "motion {}: {:.2} s, {} samples",
-            s.index,
-            trajectory.duration(),
-            samples.len()
-        );
+    // One answer per problem, in its place: its path, timed within the robot's velocity,
+    // acceleration and jerk limits, or why it has none.
+    for (i, planned) in plans.iter().enumerate() {
+        match planned {
+            Ok(planned) => {
+                let trajectory = Trajectory::try_new(&robot, planned.path, 1.0)?;
+                let samples = trajectory.sample(100.0)?; // 100 Hz, for a controller
+                println!("motion {i}: {:.2} s, {} samples", trajectory.duration(), samples.len());
+            }
+            Err(why) => println!("motion {i}: {why}"),
+        }
     }
     Ok(())
 }
@@ -172,7 +173,7 @@ fn main() -> Result<(), Error> {
         })
         .collect();
     let picked = batchplan::pick(&device, &worlds, &picks, &TaskOptions::default())?;
-    for (world, outcome) in picked.outcomes.iter().enumerate() {
+    for (world, outcome) in picked.iter().enumerate() {
         match outcome {
             // Every grasp that works, quickest first: move in, close the gripper, lift.
             Ok(plans) => println!("scene {world}: picked up in {:.1} s", plans[0].duration()),

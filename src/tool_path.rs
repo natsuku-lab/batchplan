@@ -6,15 +6,16 @@
 //! hands ([`Held::also`]), each step takes them along, kept at their grasps (`Partners`).
 
 use std::f32::consts::PI;
+use std::fmt;
 
 use glam::{Mat3, Quat, Vec3};
 
 use crate::cpu::{self, Reach, TaskRow};
-use crate::device::{Contact, Device, Worlds};
+use crate::device::{Contact, Device, Nearest, Worlds};
 use crate::edges::{self, Deferred, EdgeQuery, Search};
 use crate::error::{Result, ensure_input};
 use crate::held::{self, Held};
-use crate::ik::{HandResidual, IkOptions};
+use crate::ik::{HandResidual, IkOptions, Missing};
 use crate::lanes::LANES;
 use crate::robot::{Fk, Robot};
 use crate::spline;
@@ -229,9 +230,8 @@ pub struct ToolPathOptions {
     /// Largest start-position violation to clamp to a joint's limit, in radians (meters for
     /// prismatic joints): 0, strict. Must be finite and nonnegative. Larger violations are input
     /// errors; continuous joints are unchanged. The hand's path and collision checks start from
-    /// the corrected configuration, which the result's problem retains. It forgives joint limits,
-    /// not contacts: a start against what a hand holds stops as [`ToolPathStop::Collision`],
-    /// which says what to do.
+    /// the corrected configuration. It forgives joint limits, not contacts: a start against what
+    /// a hand holds stops as [`ToolPathStop::Collision`], which says what to do.
     pub start_limit_tolerance: f32,
     /// Largest step of the hand between configurations (meters): 5 mm, at least 10 µm.
     pub step: f32,
@@ -268,58 +268,43 @@ impl Default for ToolPathOptions {
 /// an arm's repeatability. A step near zero would split a path into unbounded poses.
 const MIN_STEP: f32 = 1e-5;
 
-/// What [`follow`] did with each path.
-#[derive(Clone, Debug)]
+/// How far the hand followed one path: [`follow`]'s answer for it.
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
-pub struct ToolPathResult {
-    /// The paths, in order.
-    pub problems: Vec<ToolPath>,
-    /// Per path: how much of it the motion covers, from 0 to 1, in steps: each stretch between
-    /// poses counts its length over `step` or its turn over `rotation_step`, whichever is more. A
-    /// path that does not move the hand is covered, unless its start collides.
-    pub fraction: Vec<f32>,
-    /// Per path: why the motion stops short, where it does.
-    pub stopped: Vec<Option<ToolPathStop>>,
-    /// Per path: the motion from the start to the last pose it reaches, as B-spline control
-    /// points (`[points, dof]`, three equal at each end) for
+pub struct Followed {
+    /// The motion from the start to the last pose it reaches, as B-spline control points
+    /// (`[points, dof]`, three equal at each end) for
     /// [`Trajectory::try_new`](crate::Trajectory::try_new). It stops only where it must to keep
     /// the precision, as at a sharp turn. Empty where it reaches nothing past the start.
-    pub paths: Vec<Vec<f32>>,
-    /// Per path stopped by a collision: what the hand's next step, or the start, collides with
-    /// ([`Device::contacts`](crate::Device::contacts)), nearest first. Empty for the rest.
-    pub contacts: Vec<Vec<Contact>>,
+    pub path: Vec<f32>,
+    /// How much of the path the motion covers, from 0 to 1, in steps: each stretch between poses
+    /// counts its length over `step` or its turn over `rotation_step`, whichever is more. A path
+    /// that does not move the hand is covered, unless its start collides.
+    pub fraction: f32,
+    /// Why the motion stops short, where it does.
+    pub stopped: Option<ToolPathStop>,
 }
 
-impl ToolPathResult {
-    /// The results for groups of `paths` (`parts`, each with its paths' indices), as one.
-    fn gather(paths: &[ToolPath], parts: Vec<(Vec<usize>, Self)>) -> Self {
-        let mut parts = parts;
-        if parts.len() == 1 && parts[0].0.len() == paths.len() {
-            let (_, whole) = parts.remove(0);
-            return whole;
-        }
-        let mut out = Self {
-            problems: paths.to_vec(),
-            fraction: vec![0.0; paths.len()],
-            stopped: vec![None; paths.len()],
-            paths: vec![vec![]; paths.len()],
-            contacts: vec![vec![]; paths.len()],
-        };
-        for (mine, mut part) in parts {
-            for (k, &i) in mine.iter().enumerate() {
-                out.fraction[i] = part.fraction[k];
-                out.stopped[i] = part.stopped[k].take();
-                out.paths[i] = std::mem::take(&mut part.paths[k]);
-                out.contacts[i] = std::mem::take(&mut part.contacts[k]);
-            }
-        }
-        out
+/// The answers for `paths` paths in groups (`parts`, each with its paths' indices), in order.
+fn gather(paths: usize, parts: Vec<(Vec<usize>, Vec<Followed>)>) -> Vec<Followed> {
+    let mut parts = parts;
+    if parts.len() == 1 && parts[0].0.len() == paths {
+        return parts.remove(0).1;
     }
+    let mut followed: Vec<Option<Followed>> = vec![None; paths];
+    for (mine, part) in parts {
+        for (i, answer) in mine.into_iter().zip(part) {
+            followed[i] = Some(answer);
+        }
+    }
+    let each = followed
+        .into_iter()
+        .map(|f| f.expect("every path is in one group"));
+    each.collect()
 }
 
 /// Why a tool path's motion stops short.
 #[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
 pub enum ToolPathStop {
     /// No configuration near the last one reaches this pose: it lies beyond the arm's reach or at
     /// joint limits the other joints cannot make up for, at a singularity the arm cannot step
@@ -345,13 +330,17 @@ pub enum ToolPathStop {
     },
     /// The hand's next step collides, or the start does: then the motion covers none of the path,
     /// as a plan from it fails with [`PlanFailure::StartCollides`](crate::PlanFailure). At the
-    /// start, a link against what a hand holds (`"held by hand 1"` among
-    /// [`ToolPathResult::contacts`]) may be of a hand that has let go of it and backs off, or one
-    /// that works on it: name that hand's links ([`Robot::hand_links`]) in the hold's
-    /// [`Held::touch_links`], and they may touch it.
+    /// start, a link against what a hand holds ([`RobotPart::Held`](crate::RobotPart)) may be of a
+    /// hand that has let go of it and backs off, or one that works on it: name that hand's links
+    /// ([`Robot::hand_links`]) in the hold's [`Held::touch_links`], and they may touch it.
     Collision {
         /// The pose it stops before.
         at: Pose,
+        /// What the hand's next step, or the start, collides with
+        /// ([`Device::contacts`](crate::Device::contacts)), nearest first. In a task's stop
+        /// ([`CandidateStop`](crate::CandidateStop)), what its configuration collides with at the
+        /// step it stops at.
+        contacts: Vec<Contact>,
     },
     /// Configurations reach the poses on either side of this one, but the joints would jump
     /// between them, as a wrist spins half a turn at a singularity: no motion between them keeps
@@ -361,6 +350,22 @@ pub enum ToolPathStop {
         /// The pose it stops before.
         at: Pose,
     },
+}
+
+impl fmt::Display for ToolPathStop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ToolPathStop::Unreachable { hands, .. } => {
+                write!(f, "the next pose is out of reach: {}", Missing(hands))
+            }
+            ToolPathStop::Collision { contacts, .. } => {
+                write!(f, "collides{}", Nearest(contacts))
+            }
+            ToolPathStop::Jump { .. } => {
+                write!(f, "the arm would have to jump between configurations")
+            }
+        }
+    }
 }
 
 impl ToolPathStop {
@@ -375,16 +380,16 @@ impl ToolPathStop {
     }
 }
 
-/// Follows each path from its start as far as it goes ([`ToolPathResult`]), its steps checked for
-/// collision in its world. Paths run in parallel on the device's threads. Paths that hold an object
-/// ([`ToolPath::holding`]) run as a batch for each object and grasp, in parallel, on the device's
-/// hardware; `device` must not hold one in that hand already.
+/// Follows each path from its start as far as it goes, its steps checked for collision in its
+/// world: one [`Followed`] per path, in order. Paths run in parallel on the device's threads.
+/// Paths that hold an object ([`ToolPath::holding`]) run as a batch for each object and grasp, in
+/// parallel, on the device's hardware; `device` must not hold one in that hand already.
 pub fn follow(
     device: &Device,
     worlds: &Worlds,
     paths: &[ToolPath],
     o: &ToolPathOptions,
-) -> Result<ToolPathResult> {
+) -> Result<Vec<Followed>> {
     let robot = device.robot();
     let corrected = robot.correct_starts(
         paths,
@@ -399,7 +404,7 @@ pub fn follow(
     let parts = held::by_hold(device, &holds, |on, items| {
         followed(on, worlds, &held::subset(paths, items), o)
     })?;
-    Ok(ToolPathResult::gather(paths, parts))
+    Ok(gather(paths.len(), parts))
 }
 
 impl ToolPathOptions {
@@ -544,7 +549,7 @@ pub(crate) fn followed(
     worlds: &Worlds,
     paths: &[ToolPath],
     o: &ToolPathOptions,
-) -> Result<ToolPathResult> {
+) -> Result<Vec<Followed>> {
     let robot = device.robot();
     let is_general = |path: &ToolPath| {
         !path.also.is_empty() || path.tool_offset.is_some() || path.tolerance.is_some()
@@ -572,7 +577,7 @@ pub(crate) fn followed(
             with_others,
         )?;
         let parts = vec![(alone, lone), (holding, held)];
-        return Ok(ToolPathResult::gather(paths, parts));
+        return Ok(gather(paths.len(), parts));
     }
     if paths.iter().all(is_general) {
         return searched_general(device, worlds, paths, o);
@@ -581,8 +586,8 @@ pub(crate) fn followed(
         (0..paths.len()).partition(|&i| is_general(&paths[i]));
     let plain_res = followed(device, worlds, &held::subset(paths, &plain), o)?;
     let general_res = searched_general(device, worlds, &held::subset(paths, &general), o)?;
-    Ok(ToolPathResult::gather(
-        paths,
+    Ok(gather(
+        paths.len(),
         vec![(plain, plain_res), (general, general_res)],
     ))
 }
@@ -594,7 +599,7 @@ fn searched<'a, O: Others>(
     paths: &'a [ToolPath],
     o: &'a ToolPathOptions,
     others: impl Fn(&'a ToolPath) -> O + Copy + Send,
-) -> Result<ToolPathResult> {
+) -> Result<Vec<Followed>> {
     let robot = device.robot();
     let n = robot.dof();
     let mut searches: Vec<_> = paths
@@ -604,13 +609,7 @@ fn searched<'a, O: Others>(
     let mut running: Vec<&mut dyn Search> =
         searches.iter_mut().map(|s| s as &mut dyn Search).collect();
     device.search(worlds, &mut running, None)?;
-    let mut result = ToolPathResult {
-        problems: paths.to_vec(),
-        fraction: Vec::with_capacity(paths.len()),
-        stopped: Vec::with_capacity(paths.len()),
-        paths: Vec::with_capacity(paths.len()),
-        contacts: vec![vec![]; paths.len()],
-    };
+    let mut result = Vec::with_capacity(paths.len());
     // Each collided path's group of samples, checked whole: its first contacts are the collision's.
     let (mut collided, mut item_world, mut q) = (vec![], vec![], vec![]);
     for (i, search) in searches.into_iter().enumerate() {
@@ -621,14 +620,20 @@ fn searched<'a, O: Others>(
             item_world.extend(std::iter::repeat_n(paths[i].world, samples));
             q.extend_from_slice(&done.collided);
         }
-        result.fraction.push(done.covered);
-        result.stopped.push(done.stop);
-        result.paths.push(done.control);
+        result.push(Followed {
+            path: done.control,
+            fraction: done.covered,
+            stopped: done.stop,
+        });
     }
     let mut contacts = device.contacts(worlds, &item_world, &q, 0.0)?;
     for (i, group) in collided {
-        if let Some(first) = contacts[group].iter_mut().find(|c| !c.is_empty()) {
-            result.contacts[i] = std::mem::take(first);
+        if let Some(first) = contacts[group].iter_mut().find(|c| !c.is_empty())
+            && let Some(ToolPathStop::Collision {
+                contacts: named, ..
+            }) = &mut result[i].stopped
+        {
+            *named = std::mem::take(first);
         }
     }
     Ok(result)
@@ -995,6 +1000,7 @@ impl<'a, O: Others> Follow<'a, O> {
     fn truncate(&mut self, k: usize) {
         self.stop = Some(ToolPathStop::Collision {
             at: self.reached[k].pose(),
+            contacts: vec![],
         });
         self.q.truncate(k * self.n);
         self.reached.truncate(k);
@@ -1392,6 +1398,7 @@ impl<O: Others> Search for Follow<'_, O> {
                 self.collided.extend_from_slice(&self.q[..self.n]);
                 self.stop = Some(ToolPathStop::Collision {
                     at: self.points[0].pose(),
+                    contacts: vec![],
                 });
             }
             self.finish();
@@ -1613,7 +1620,7 @@ fn searched_general(
     worlds: &Worlds,
     paths: &[ToolPath],
     o: &ToolPathOptions,
-) -> Result<ToolPathResult> {
+) -> Result<Vec<Followed>> {
     let robot = device.robot();
     let n = robot.dof();
     let mut searches: Vec<_> = paths
@@ -1623,13 +1630,7 @@ fn searched_general(
     let mut running: Vec<&mut dyn Search> =
         searches.iter_mut().map(|s| s as &mut dyn Search).collect();
     device.search(worlds, &mut running, None)?;
-    let mut result = ToolPathResult {
-        problems: paths.to_vec(),
-        fraction: Vec::with_capacity(paths.len()),
-        stopped: Vec::with_capacity(paths.len()),
-        paths: Vec::with_capacity(paths.len()),
-        contacts: vec![vec![]; paths.len()],
-    };
+    let mut result = Vec::with_capacity(paths.len());
     let (mut collided, mut item_world, mut q) = (vec![], vec![], vec![]);
     for (i, search) in searches.into_iter().enumerate() {
         let done = search.into_inner();
@@ -1639,14 +1640,20 @@ fn searched_general(
             item_world.extend(std::iter::repeat_n(paths[i].world, samples));
             q.extend_from_slice(&done.collided);
         }
-        result.fraction.push(done.covered);
-        result.stopped.push(done.stop);
-        result.paths.push(done.control);
+        result.push(Followed {
+            path: done.control,
+            fraction: done.covered,
+            stopped: done.stop,
+        });
     }
     let mut contacts = device.contacts(worlds, &item_world, &q, 0.0)?;
     for (i, group) in collided {
-        if let Some(first) = contacts[group].iter_mut().find(|c| !c.is_empty()) {
-            result.contacts[i] = std::mem::take(first);
+        if let Some(first) = contacts[group].iter_mut().find(|c| !c.is_empty())
+            && let Some(ToolPathStop::Collision {
+                contacts: named, ..
+            }) = &mut result[i].stopped
+        {
+            *named = std::mem::take(first);
         }
     }
     Ok(result)
@@ -2651,6 +2658,7 @@ impl<'a> FollowGeneral<'a> {
     fn truncate(&mut self, k: usize) {
         self.stop = Some(ToolPathStop::Collision {
             at: self.reached[k].poses[0],
+            contacts: vec![],
         });
         self.q.truncate(k * self.n);
         self.reached.truncate(k);
@@ -2925,6 +2933,7 @@ impl Search for FollowGeneral<'_> {
                 self.collided.extend_from_slice(&self.q[..self.n]);
                 self.stop = Some(ToolPathStop::Collision {
                     at: self.points[0].poses[0],
+                    contacts: vec![],
                 });
             }
             self.finish();

@@ -137,12 +137,15 @@ pub(crate) enum FollowStatus {
     /// `off` at its farthest joint (radians or meters), as an arm held back or pushed: a new
     /// trajectory from the measured state takes over now.
     Reanchored { off: f64 },
-    /// A status these bindings don't know yet, as batchplan describes it.
-    Other { description: String },
 }
 
 #[pymethods]
 impl FollowStatus {
+    /// What the follower did, in words, as batchplan prints it.
+    fn __str__(&self, py: Python<'_>) -> PyResult<String> {
+        Ok(self.native(py)?.to_string())
+    }
+
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         Ok(match self {
             Self::Following() => "FollowStatus.Following()".to_owned(),
@@ -163,12 +166,34 @@ impl FollowStatus {
             Self::Arrived() => "FollowStatus.Arrived()".to_owned(),
             Self::Blocked() => "FollowStatus.Blocked()".to_owned(),
             Self::Reanchored { off } => format!("FollowStatus.Reanchored(off={off})"),
-            Self::Other { description } => format!("FollowStatus.Other({description:?})"),
         })
     }
 }
 
 impl FollowStatus {
+    /// The status as batchplan has it.
+    fn native(&self, py: Python<'_>) -> PyResult<batchplan::FollowStatus> {
+        Ok(match self {
+            Self::Following() => batchplan::FollowStatus::Following,
+            Self::Replanned { at, trajectory } => batchplan::FollowStatus::Replanned {
+                at: field::narrow(*at),
+                trajectory: Field::from_py(trajectory.bind(py))?,
+            },
+            Self::Stopping { contacts } => batchplan::FollowStatus::Stopping {
+                contacts: Field::from_py(contacts.bind(py))?,
+            },
+            Self::Collides { at, contacts } => batchplan::FollowStatus::Collides {
+                at: field::narrow(*at),
+                contacts: Field::from_py(contacts.bind(py))?,
+            },
+            Self::Arrived() => batchplan::FollowStatus::Arrived,
+            Self::Blocked() => batchplan::FollowStatus::Blocked,
+            Self::Reanchored { off } => batchplan::FollowStatus::Reanchored {
+                off: field::narrow(*off),
+            },
+        })
+    }
+
     fn new(py: Python<'_>, s: &batchplan::FollowStatus) -> PyResult<Self> {
         Ok(match s {
             batchplan::FollowStatus::Following => Self::Following(),
@@ -187,9 +212,6 @@ impl FollowStatus {
             batchplan::FollowStatus::Blocked => Self::Blocked(),
             batchplan::FollowStatus::Reanchored { off } => Self::Reanchored {
                 off: field::shortest(*off),
-            },
-            other => Self::Other {
-                description: format!("{other:?}"),
             },
         })
     }
@@ -370,12 +392,34 @@ pub(crate) enum ServoStatus {
     /// command, not about being at rest: a robot still coasting down is stalled where it can no
     /// longer approach the target.
     Stalled(),
-    /// A status these bindings don't know yet, as batchplan describes it.
-    Other { description: String },
 }
 
 #[pymethods]
 impl ServoStatus {
+    /// What the step did, in words, as batchplan prints it.
+    fn __str__(&self) -> String {
+        let clearance = |c: f64| {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "the clearance came from an f32, which it gives back exactly"
+            )]
+            let c = c as f32;
+            c
+        };
+        match *self {
+            Self::Normal() => batchplan::ServoStatus::Normal,
+            Self::Slowing { clearance: c } => batchplan::ServoStatus::Slowing {
+                clearance: clearance(c),
+            },
+            Self::Halted { clearance: c } => batchplan::ServoStatus::Halted {
+                clearance: clearance(c),
+            },
+            Self::Arrived() => batchplan::ServoStatus::Arrived,
+            Self::Stalled() => batchplan::ServoStatus::Stalled,
+        }
+        .to_string()
+    }
+
     fn __repr__(&self) -> String {
         match self {
             Self::Normal() => "ServoStatus.Normal()".to_owned(),
@@ -383,7 +427,6 @@ impl ServoStatus {
             Self::Halted { clearance } => format!("ServoStatus.Halted(clearance={clearance})"),
             Self::Arrived() => "ServoStatus.Arrived()".to_owned(),
             Self::Stalled() => "ServoStatus.Stalled()".to_owned(),
-            Self::Other { description } => format!("ServoStatus.Other({description:?})"),
         }
     }
 }
@@ -400,9 +443,6 @@ impl ServoStatus {
             },
             batchplan::ServoStatus::Arrived => Self::Arrived(),
             batchplan::ServoStatus::Stalled => Self::Stalled(),
-            other => Self::Other {
-                description: format!("{other:?}"),
-            },
         }
     }
 }

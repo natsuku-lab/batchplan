@@ -7,8 +7,8 @@ use batchplan::rng::Rng;
 use batchplan::{
     Clearance, Device, Hand, HandSpeed, Held, IkOptions, IkProblem, JointTrajectory, Near,
     Obstacle, ObstacleId, Pick, Place, PlanOptions, PlanProblem, PlanResult, Pose, Release, Robot,
-    Solved, TaskOptions, TaskPlan, TaskResult, ToolPath, Touch, Trajectory, World, WorldId, Worlds,
-    ik, task, tool_path, trajopt,
+    TaskFailure, TaskOptions, TaskPlan, ToolPath, Touch, Trajectory, World, WorldId, Worlds, ik,
+    task, tool_path, trajopt,
 };
 use glam::{Mat3, Quat, Vec3};
 use rayon::prelude::*;
@@ -43,7 +43,7 @@ impl Default for RecoveryOptions {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Recovery {
-    /// Index in `result.problems` of the problem whose best path was perturbed.
+    /// Index in the batch of the problem whose best path was perturbed.
     pub parent: usize,
     /// Fraction of the nominal path where the perturbation happened.
     pub phase: f32,
@@ -51,30 +51,37 @@ pub struct Recovery {
     pub problem: PlanProblem,
 }
 
-/// Simulates policy mistakes: perturbs states along the best path of each solved problem and
-/// keeps the collision-free ones as problems toward the same goal. Planning them yields
-/// demonstrations of recovering from off-nominal states, which raw planner output never contains.
+/// Simulates policy mistakes: perturbs states along the best path of each solved problem of
+/// `problems`, which `result` answers, and keeps the collision-free ones as problems toward the
+/// same goal. Planning them yields demonstrations of recovering from off-nominal states, which raw
+/// planner output never contains.
 pub fn recovery_problems(
     device: &Device,
     worlds: &Worlds,
+    problems: &[PlanProblem],
     result: &PlanResult,
     o: &RecoveryOptions,
 ) -> Result<Vec<Recovery>> {
+    ensure_input!(
+        problems.len() == result.iter().len(),
+        "{} problems for a result of {}",
+        problems.len(),
+        result.iter().len()
+    );
     let robot = device.robot();
     let n = robot.dof();
     let mut rng = Rng::new(o.rng_seed);
     let mut candidates = vec![];
     let mut on_path = vec![0.0; n];
-    for Solved {
-        index: parent,
-        problem,
-        solution: path,
-        ..
-    } in result.solved()
-    {
+    let solved = result
+        .iter()
+        .enumerate()
+        .filter_map(|(parent, answer)| Some((parent, answer.ok()?)));
+    for (parent, planned) in solved {
+        let problem = &problems[parent];
         for _ in 0..o.per_trajectory {
             let phase = rng.range(o.phase.0, o.phase.1);
-            at_phase(path, n, phase, &mut on_path);
+            at_phase(planned.path, n, phase, &mut on_path);
             let start: Vec<f32> = (0..n)
                 .map(|j| {
                     (on_path[j] + o.sigma * rng.normal())
@@ -459,29 +466,37 @@ pub fn demonstrations(
     }
     // Nominal plan problem p reaches the target of IK problem goal_of[p].
     let (goal_of, problems): (Vec<usize>, Vec<PlanProblem>) = ik
-        .solved()
-        .map(|s| {
-            let start = starts[s.index * n..(s.index + 1) * n].to_vec();
-            (
-                s.index,
+        .iter()
+        .enumerate()
+        .filter_map(|(index, solutions)| {
+            let goal = solutions?.best();
+            let start = starts[index * n..(index + 1) * n].to_vec();
+            Some((
+                index,
                 PlanProblem {
-                    world: s.problem.world,
-                    ..PlanProblem::new(start, s.solution)
+                    world: goals[index].world,
+                    ..PlanProblem::new(start, goal)
                 },
-            )
+            ))
         })
         .unzip();
     let nominal = trajopt::plan(device, worlds, &problems, &o.plan)?;
-    let recoveries = recovery_problems(device, worlds, &nominal, &o.recovery)?;
+    let recoveries = recovery_problems(device, worlds, &problems, &nominal, &o.recovery)?;
     let recovery_plans: Vec<PlanProblem> = recoveries.iter().map(|r| r.problem.clone()).collect();
     let recovered = trajopt::plan(device, worlds, &recovery_plans, &o.plan)?;
 
     // Speed scales are drawn in order, then the paths are timed in parallel (see `timed`).
     let mut scale = || rng.range(o.speed_scale.0, o.speed_scale.1);
-    let nominal_paths: Vec<(&[f32], f32)> =
-        nominal.solved().map(|s| (s.solution, scale())).collect();
-    let recovery_paths: Vec<(&[f32], f32)> =
-        recovered.solved().map(|s| (s.solution, scale())).collect();
+    let nominal_paths: Vec<(&[f32], f32)> = nominal
+        .iter()
+        .flatten()
+        .map(|planned| (planned.path, scale()))
+        .collect();
+    let recovery_paths: Vec<(&[f32], f32)> = recovered
+        .iter()
+        .flatten()
+        .map(|planned| (planned.path, scale()))
+        .collect();
     let mut nominal_timed = timed(robot, &nominal_paths, o.dt)?.into_iter();
     let mut recovery_timed = timed(robot, &recovery_paths, o.dt)?.into_iter();
     let reach = |origin, world, goal, trajectory: JointTrajectory| Demonstration {
@@ -496,18 +511,26 @@ pub fn demonstrations(
     let mut demos = vec![];
     // Demonstration index of each solved nominal problem, for recovery parents.
     let mut demo_of = vec![usize::MAX; problems.len()];
-    for s in nominal.solved() {
-        demo_of[s.index] = demos.len();
-        let goal = goals[goal_of[s.index]].targets[0].expect("reach goals target the first hand");
+    let solved = nominal
+        .iter()
+        .enumerate()
+        .filter(|(_, answer)| answer.is_ok());
+    for (p, _) in solved {
+        demo_of[p] = demos.len();
+        let goal = goals[goal_of[p]].targets[0].expect("reach goals target the first hand");
         demos.push(reach(
             Origin::Nominal,
-            s.problem.world,
+            problems[p].world,
             goal,
             nominal_timed.next().expect("one per path"),
         ));
     }
-    for s in recovered.solved() {
-        let rec = &recoveries[s.index];
+    let solved = recovered
+        .iter()
+        .enumerate()
+        .filter(|(_, answer)| answer.is_ok());
+    for (r, _) in solved {
+        let rec = &recoveries[r];
         let parent = demo_of[rec.parent];
         let goal = demos[parent].goal;
         let trajectory = recovery_timed.next().expect("one per path");
@@ -516,7 +539,7 @@ pub fn demonstrations(
                 parent,
                 phase: rec.phase,
             },
-            s.problem.world,
+            rec.problem.world,
             goal,
             trajectory,
         ));
@@ -945,8 +968,8 @@ pub fn handover(
         .collect();
     let met = ik::solve_ik(device, &clear, &meeting, &o.task.ik)?;
     for (k, e) in going.iter_mut().enumerate() {
-        if let Some(goal) = met.nearest(k, e.up.end()) {
-            e.meet = goal.to_vec();
+        if let Some(solutions) = met.at(k) {
+            e.meet = solutions.nearest(e.up.end()).to_vec();
         }
     }
     going.retain(|e| !e.meet.is_empty());
@@ -962,9 +985,14 @@ pub fn handover(
         })
         .collect();
     let mut planned = vec![false; going.len()];
-    for solved in trajopt::plan(device, &clear, &problems, &o.task.plan)?.solved() {
-        going[solved.index].meet = solved.solution.to_vec();
-        planned[solved.index] = true;
+    let plans = trajopt::plan(device, &clear, &problems, &o.task.plan)?;
+    let solved = plans
+        .iter()
+        .enumerate()
+        .filter_map(|(k, answer)| Some((k, answer.ok()?)));
+    for (k, found) in solved {
+        going[k].meet = found.path.to_vec();
+        planned[k] = true;
     }
     let mut planned = planned.into_iter();
     going.retain(|_| planned.next().expect("a flag per task going"));
@@ -993,10 +1021,11 @@ pub fn handover(
     // The taker straight down onto its end, then the giver straight back off it.
     let straight = |paths: Vec<ToolPath>| -> Result<Vec<Option<Vec<f32>>>> {
         let moved = tool_path::follow(device, &standing, &paths, &o.task.tool_path)?;
-        let whole = moved.paths.into_iter().zip(moved.fraction);
-        Ok(whole
-            .map(|(path, fraction)| (fraction == 1.0 && !path.is_empty()).then_some(path))
-            .collect())
+        let whole = moved.into_iter().map(|followed| {
+            let covered = followed.fraction == 1.0 && !followed.path.is_empty();
+            covered.then_some(followed.path)
+        });
+        Ok(whole.collect())
     };
     let path = |e: &Exchange, hand: Hand, start: &[f32], to: Pose| ToolPath {
         world: e.standing,
@@ -1317,21 +1346,21 @@ fn upright(pose: &Pose) -> bool {
 fn with_fallback<T: Clone>(
     tasks: &[T],
     others: fn(&T) -> Option<T>,
-    run: impl Fn(&[T]) -> Result<TaskResult<T>>,
+    run: impl Fn(&[T]) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>>,
 ) -> Result<Vec<Option<(T, TaskPlan)>>> {
-    let quickest = |result: TaskResult<T>| -> Vec<Option<(T, TaskPlan)>> {
-        let outcomes = result.problems.into_iter().zip(result.outcomes);
-        outcomes
-            .map(|(t, outcome)| Some((t, outcome.ok()?.into_iter().next()?)))
-            .collect()
+    let quickest = |batch: &[T]| -> Result<Vec<Option<(T, TaskPlan)>>> {
+        let outcomes = batch.iter().zip(run(batch)?);
+        Ok(outcomes
+            .map(|(t, outcome)| Some((t.clone(), outcome.ok()?.into_iter().next()?)))
+            .collect())
     };
-    let mut done = quickest(run(tasks)?);
+    let mut done = quickest(tasks)?;
     let (again, which): (Vec<T>, Vec<usize>) = (0..tasks.len())
         .filter(|&k| done[k].is_none())
         .filter_map(|k| Some((others(&tasks[k])?, k)))
         .unzip();
     if !again.is_empty() {
-        for (got, k) in quickest(run(&again)?).into_iter().zip(which) {
+        for (got, k) in quickest(&again)?.into_iter().zip(which) {
             done[k] = got;
         }
     }
@@ -1606,7 +1635,7 @@ mod tests {
 
     use batchplan::{
         CollisionModel, Contact, Device, Hand, Obstacle, ObstacleId, Pick, Pose, Robot,
-        RobotOptions, World,
+        RobotOptions, RobotPart, TaskFailure, ToolPathStop, World, WorldPart,
     };
     use glam::Vec3;
 
@@ -1664,25 +1693,27 @@ mod tests {
                 ..Pick::new(q, ObstacleId(0), vec![held_at])
             };
             let result = batchplan::pick(&device, &worlds, &[pick], &Default::default());
+            let result = result.expect("a pick runs");
             // What a stopped pick found colliding with the box; nothing where it got through.
-            let contacts = match result.expect("a pick runs").outcomes.remove(0) {
-                Ok(_) => vec![],
-                Err(failure) => failure.candidates[0].contacts.clone(),
+            let contacts: &[Contact] = match &result[0] {
+                Err(TaskFailure { candidates }) => match &candidates[0].why {
+                    Some(ToolPathStop::Collision { contacts, .. }) => contacts,
+                    Some(ToolPathStop::Unreachable { .. } | ToolPathStop::Jump { .. }) | None => {
+                        &[]
+                    }
+                },
+                Ok(_) => &[],
             };
             let hand: BTreeSet<&str> = robot.hand_links(Hand(0)).into_iter().collect();
-            #[expect(
-                clippy::wildcard_enum_match_arm,
-                reason = "`Contact` is non-exhaustive: a match on it outside its crate needs a wildcard"
-            )]
             let colliding: BTreeSet<&str> = contacts
                 .iter()
                 .filter_map(|c| match c {
                     Contact::World {
-                        link,
-                        obstacle: ObstacleId(0),
+                        part: RobotPart::Link(link),
+                        against: WorldPart::Obstacle(ObstacleId(0)),
                         ..
                     } => Some(link.as_str()).filter(|link| hand.contains(link)),
-                    _ => None,
+                    Contact::World { .. } | Contact::SelfCollision { .. } => None,
                 })
                 .collect();
             let touching: BTreeSet<&str> = &(&hand & &sphered) - &colliding;

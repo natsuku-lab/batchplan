@@ -11,6 +11,7 @@
 //! validated by sampling its curve densely; the shortest valid one is the result.
 
 use std::borrow::Cow;
+use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,18 +19,18 @@ use rayon::prelude::*;
 
 use crate::constraint::{self, HandConstraint, Projector, Region};
 use crate::cpu::PathOptimizer;
-use crate::device::{self, CollisionWeights, Contact, Device, Worlds};
+use crate::device::{self, CollisionWeights, Contact, Device, Nearest, Worlds};
 use crate::edges::{self, Deferred, EdgeQuery, Keep, Optimize, Search};
 use crate::error::{Result, ensure_input};
 use crate::held::{self, Held};
-use crate::ik::{self, HandResidual, IkOptions, IkProblem, IkResult, Seeds, Verdict};
+use crate::ik::{self, HandResidual, IkOptions, IkProblem, IkResult, Missing, Seeds, Verdict};
 use crate::rng::Rng;
 use crate::robot::{Fk, Robot};
 use crate::rrt::{self, Ahead, Connect, End, RrtOptions, RrtProblem, Sampling};
 use crate::shortcut::{self, ShortcutOptions, Simplify};
 use crate::spline;
 use crate::timing::{JointState, Trajectory};
-use crate::types::{Hand, JointPaths, Pose, Solved, StartMotion, WorldId};
+use crate::types::{Hand, JointPaths, Pose, StartMotion, WorldId};
 
 /// How [`plan`] searches, shortens, fits and optimizes paths.
 #[derive(Clone, Copy, Debug)]
@@ -37,7 +38,7 @@ pub struct PlanOptions {
     /// Largest start-position violation to clamp to a joint's limit, in radians (meters for
     /// prismatic joints): 0, strict. Must be finite and nonnegative. Larger violations are input
     /// errors; continuous joints are unchanged. Collision and constraint checks use the corrected
-    /// start, which the result's problem retains. Goals and start velocities are unchanged. It
+    /// start, where the path starts. Goals and start velocities are unchanged. It
     /// forgives joint limits, not contacts: a start against what a hand holds is
     /// [`PlanFailure::StartCollides`], which says what to do.
     pub start_limit_tolerance: f32,
@@ -419,11 +420,10 @@ impl From<Pose> for Goal {
 
 /// Why a problem of a [`PlanResult`] has no valid path, the first thing that stopped it.
 #[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
 pub enum PlanFailure {
     /// The start collides ([`Device::contacts`] says with what): plan from a free state. A link
-    /// against what a hand holds (`"held by hand 1"`) may be of a hand that has let go of it and
-    /// has still to back off, or of one that works on it: name that hand's links
+    /// against what a hand holds ([`RobotPart::Held`](crate::RobotPart)) may be of a hand that has
+    /// let go of it and has still to back off, or of one that works on it: name that hand's links
     /// ([`Robot::hand_links`]) in the hold's [`Held::touch_links`], and they may touch it.
     StartCollides {
         /// What it collides with, nearest first.
@@ -459,43 +459,129 @@ pub enum PlanFailure {
     OutOfTime,
 }
 
-/// Per-seed results for `problems`; paths are problem-major (`item = problem * seeds + seed`).
-/// Seed 0 is the searched path; optimized seeds follow, invalid where a problem was not optimized.
+impl fmt::Display for PlanFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PlanFailure::StartCollides { contacts } => {
+                write!(f, "the start collides{}", Nearest(contacts))
+            }
+            PlanFailure::GoalCollides { contacts } => {
+                write!(f, "the goal collides{}", Nearest(contacts))
+            }
+            PlanFailure::GoalUnreachable { hands } if hands.iter().all(|h| h.converged) => {
+                write!(f, "the goal's poses are reached only off the constraints")
+            }
+            PlanFailure::GoalUnreachable { hands } => {
+                write!(f, "the goal is out of reach: {}", Missing(hands))
+            }
+            PlanFailure::NoPath => write!(
+                f,
+                "no collision-free path found: the way is blocked, or too narrow for the samples \
+                 given"
+            ),
+            PlanFailure::NoSpline => write!(
+                f,
+                "a path was found, but no spline along it checked valid or kept the start's motion"
+            ),
+            PlanFailure::OutOfTime => write!(f, "the time budget ran out"),
+        }
+    }
+}
+
+/// What [`plan`] found: each problem's answer by its place in the batch ([`PlanResult::at`],
+/// which panics past the last problem), and each seed's path ([`PlanResult::seeds`]). Seed 0 is
+/// the searched path; optimized seeds follow, invalid where a problem was not optimized. Its seeds
+/// are stored flat, problem by problem.
 #[derive(Clone, Debug)]
-#[non_exhaustive]
 pub struct PlanResult {
-    /// The problems, in order.
-    pub problems: Vec<PlanProblem>,
     /// Seeds per problem: the searched path, then [`PlanOptions::seeds`] optimized ones.
-    pub seeds: usize,
+    pub(crate) seeds: usize,
     /// Every seed's path as B-spline control points (`[points, dof]`): as many as
     /// [`PlanOptions::control_points`], or more where the searched path needed them; empty where a
     /// seed has none.
-    pub paths: Vec<Vec<f32>>,
+    pub(crate) paths: Vec<Vec<f32>>,
     /// Per seed: whether its path passed validation, collision-free along it.
-    pub valid: Vec<bool>,
+    pub(crate) valid: Vec<bool>,
     /// Joint-space path length.
-    pub length: Vec<f32>,
+    pub(crate) length: Vec<f32>,
     /// Per problem: why it has no valid seed, or `None` where it has one.
-    pub failures: Vec<Option<PlanFailure>>,
+    pub(crate) failures: Vec<Option<PlanFailure>>,
+}
+
+/// A planned path: a problem's answer ([`PlanResult::at`]), or one of its seeds
+/// ([`PlanResult::seeds`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Planned<'a> {
+    /// The path as B-spline control points (`[points, dof]`, three equal at each end), as
+    /// [`Trajectory::try_new`] times one: as many as [`PlanOptions::control_points`], or more
+    /// where the searched path needed them. Empty for a seed that has none.
+    pub path: &'a [f32],
+    /// Whether it passed validation, collision-free along it: always, for a problem's answer.
+    pub valid: bool,
+    /// Its joint-space length.
+    pub length: f32,
 }
 
 impl PlanResult {
-    /// The results for groups of `problems` (`parts`, each with its problems' indices), as one.
-    fn gather(problems: &[PlanProblem], seeds: usize, parts: Vec<(Vec<usize>, Self)>) -> Self {
+    /// How many problems it answers.
+    pub(crate) fn problems(&self) -> usize {
+        self.failures.len()
+    }
+
+    /// Problem `problem`'s answer: its shortest valid path, or why it has none. One pass over its
+    /// seeds. Panics past the last problem.
+    pub fn at(&self, problem: usize) -> std::result::Result<Planned<'_>, &PlanFailure> {
+        match self.best(problem) {
+            Some(item) => Ok(self.seed(item)),
+            None => Err(self.failures[problem]
+                .as_ref()
+                .expect("plan gives every problem without a valid seed its failure")),
+        }
+    }
+
+    /// Each problem's answer, in order, as [`PlanResult::at`] gives it.
+    pub fn iter(
+        &self,
+    ) -> impl ExactSizeIterator<Item = std::result::Result<Planned<'_>, &PlanFailure>> {
+        (0..self.problems()).map(|problem| self.at(problem))
+    }
+
+    /// Every seed of problem `problem`, in order: the searched path, then the optimized ones.
+    /// Panics past the last problem.
+    pub fn seeds(&self, problem: usize) -> impl ExactSizeIterator<Item = Planned<'_>> {
+        assert!(
+            problem < self.problems(),
+            "problem {problem} of {}",
+            self.problems()
+        );
+        (problem * self.seeds..(problem + 1) * self.seeds).map(|item| self.seed(item))
+    }
+
+    /// Seed `item`, problem by problem.
+    fn seed(&self, item: usize) -> Planned<'_> {
+        Planned {
+            path: &self.paths[item],
+            valid: self.valid[item],
+            length: self.length[item],
+        }
+    }
+
+    /// The results for `problems` problems in groups (`parts`, each with its problems' indices),
+    /// as one.
+    fn gather(problems: usize, seeds: usize, parts: Vec<(Vec<usize>, Self)>) -> Self {
         let mut parts = parts;
-        if parts.len() == 1 && parts[0].0.len() == problems.len() {
+        if parts.len() == 1 && parts[0].0.len() == problems {
             let (_, whole) = parts.remove(0);
             return whole;
         }
-        let items = problems.len() * seeds;
+        let items = problems * seeds;
         let mut out = Self {
-            problems: problems.to_vec(),
             seeds,
             paths: vec![Vec::new(); items],
             valid: vec![false; items],
             length: vec![f32::INFINITY; items],
-            failures: vec![None; problems.len()],
+            failures: vec![None; problems],
         };
         for (mine, mut part) in parts {
             for (k, &pi) in mine.iter().enumerate() {
@@ -511,36 +597,19 @@ impl PlanResult {
         out
     }
 
-    /// The shortest valid seed.
-    #[must_use]
-    pub fn best(&self, problem: usize) -> Option<&[f32]> {
+    /// The item of the shortest valid seed of `problem`.
+    fn best(&self, problem: usize) -> Option<usize> {
         (problem * self.seeds..(problem + 1) * self.seeds)
             .filter(|&i| self.valid[i])
             .min_by(|&a, &b| self.length[a].total_cmp(&self.length[b]))
-            .map(|i| self.paths[i].as_slice())
-    }
-
-    /// Every problem with a valid seed, with its best path's control points (`[points, dof]`);
-    /// [`crate::timing::Trajectory::try_new`] times one for execution.
-    pub fn solved(&self) -> impl Iterator<Item = Solved<'_, PlanProblem>> {
-        self.problems
-            .iter()
-            .enumerate()
-            .filter_map(|(index, problem)| {
-                Some(Solved {
-                    index,
-                    problem,
-                    solution: self.best(index)?,
-                })
-            })
     }
 }
 
 /// Plans a collision-free path for each problem, all in one batch: a search, shortcuts and
 /// smoothing, then a B-spline fitted along it and checked; with [`PlanOptions::seeds`], trajectory
-/// optimization too. [`PlanResult::solved`] yields each solved problem's best path. Problems that
-/// hold an object ([`PlanProblem::holding`]) run as a batch for each object and grasp, in parallel,
-/// on the device's hardware; `device` must not hold one in that hand already.
+/// optimization too. [`PlanResult::at`] gives each problem's shortest path, or why it has none.
+/// Problems that hold an object ([`PlanProblem::holding`]) run as a batch for each object and
+/// grasp, in parallel, on the device's hardware; `device` must not hold one in that hand already.
 pub fn plan(
     device: &Device,
     worlds: &Worlds,
@@ -575,8 +644,7 @@ pub fn plan(
             }
         }
     }
-    let given = corrected.as_ref();
-    let pinned = hands_pinned(robot, given)?;
+    let pinned = hands_pinned(robot, corrected.as_ref())?;
     let problems = pinned.as_ref();
     check(robot, worlds, problems, o)?;
     let goals = resolve(device, worlds, problems, o, deadline)?;
@@ -593,9 +661,7 @@ pub fn plan(
         let items = items.into_iter().map(|i| planning[i]).collect();
         (items, part)
     });
-    let mut result = PlanResult::gather(problems, 1 + o.seeds, parts.collect());
-    // Keep the pose goals and the constraints as given, alongside any corrected starts.
-    result.problems = given.to_vec();
+    let mut result = PlanResult::gather(problems.len(), 1 + o.seeds, parts.collect());
     for (pi, failure) in goals.failures.into_iter().enumerate() {
         if failure.is_some() {
             result.failures[pi] = failure;
@@ -704,7 +770,7 @@ fn resolve(
                 }
             })
             .collect();
-        let solved = ik::solve_ik_near(device, worlds, &ik_problems, &ik_options)?;
+        let (solved, placed) = ik::solve_ik_near(device, worlds, &ik_problems, &ik_options)?;
         let mut still = vec![];
         for (k, &pi) in open.iter().enumerate() {
             if !accept_goal(robot, &mut out.problems[pi], &solved, k) {
@@ -721,8 +787,14 @@ fn resolve(
             break;
         }
         if seeds >= o.goal_ik.seeds * GOAL_SEED_LIMIT {
-            let mut diagnosis =
-                ik::diagnose(device, worlds, &solved, &ik_options, Seeds::AroundTheSeed)?;
+            let mut diagnosis = ik::diagnose(
+                device,
+                worlds,
+                &placed,
+                &solved,
+                &ik_options,
+                Seeds::AroundTheSeed,
+            )?;
             for (k, pi) in still {
                 out.failures[pi] = Some(match diagnosis.verdicts[k].take() {
                     Some(Verdict::Collides(contacts)) => PlanFailure::GoalCollides { contacts },
@@ -737,12 +809,12 @@ fn resolve(
                             continue;
                         }
                         PlanFailure::GoalUnreachable {
-                            hands: ik::nearest_hands(robot, retry, at, &ik_options),
+                            hands: ik::nearest_hands(robot, &placed[k], retry, at, &ik_options),
                         }
                     }
                     // Solved in the original round, but no solution keeps the constraints.
                     None => PlanFailure::GoalUnreachable {
-                        hands: ik::nearest_hands(robot, &solved, k, &ik_options),
+                        hands: ik::nearest_hands(robot, &placed[k], &solved, k, &ik_options),
                     },
                 });
             }
@@ -757,7 +829,7 @@ fn resolve(
 /// Resolves the goal to the nearest free solution that keeps the problem's constraints.
 fn accept_goal(robot: &Robot, p: &mut PlanProblem, solved: &IkResult, k: usize) -> bool {
     // Each solution's distance once: seeds drawn near the start arrive by the thousands.
-    let nearest = (k * solved.seeds..(k + 1) * solved.seeds)
+    let nearest = (solved.items(k))
         .filter(|&i| solved.success[i])
         .map(|i| solved.solution(i))
         .filter(|q| constraint::breach(robot, &p.constraints, q).is_none())
@@ -909,7 +981,6 @@ fn planned(
     let robot = device.robot();
     let seeds = 1 + o.seeds;
     let mut result = PlanResult {
-        problems: problems.to_vec(),
         seeds,
         paths: vec![Vec::new(); problems.len() * seeds],
         valid: vec![false; problems.len() * seeds],
@@ -942,7 +1013,15 @@ fn planned(
         searched.push(planning.start);
     }
     if o.seeds > 0 && deadline.is_none_or(|d| Instant::now() < d) {
-        optimize(device, worlds, &mut result, &searched, o, deadline)?;
+        optimize(
+            device,
+            worlds,
+            problems,
+            &mut result,
+            &searched,
+            o,
+            deadline,
+        )?;
     }
     // The searched paths run from their moving starts; optimized seeds are checked the same way.
     let optimized: Vec<usize> = (0..problems.len() * seeds)
@@ -1747,6 +1826,7 @@ const OPTIMIZE_SLACK: f32 = 0.02;
 fn optimize(
     device: &Device,
     worlds: &Worlds,
+    problems: &[PlanProblem],
     result: &mut PlanResult,
     searched: &[Option<Vec<f32>>],
     o: &PlanOptions,
@@ -1761,12 +1841,10 @@ fn optimize(
             && searched.len() == points * n
             // From the start itself: a moving start's first control point lies behind it.
             && result.length[item]
-                <= rrt::distance(
-                    &result.problems[pi].start,
-                    &searched[searched.len() - n..],
-                ) * (1.0 + OPTIMIZE_SLACK)
+                <= rrt::distance(&problems[pi].start, &searched[searched.len() - n..])
+                    * (1.0 + OPTIMIZE_SLACK)
     };
-    let wanted: Vec<usize> = (0..result.problems.len())
+    let wanted: Vec<usize> = (0..problems.len())
         .filter(|&pi| !near_straight(pi))
         .collect();
     let mut paths = JointPaths::zeros(wanted.len() * o.seeds, points, n);
@@ -1775,7 +1853,7 @@ fn optimize(
     // are checked against them as given.
     let (mut item_inset, mut item_bounds) = (vec![], vec![]);
     for (w, &pi) in wanted.iter().enumerate() {
-        let p = &result.problems[pi];
+        let p = &problems[pi];
         let constrained = !p.constraints.is_empty();
         let inset = constrained.then(|| Arc::new(Region::inset(robot, &p.constraints)));
         let bounds = constrained.then(|| Arc::new(Region::new(robot, &p.constraints)));
@@ -1809,8 +1887,8 @@ fn optimize(
         for s in 0..o.seeds {
             hold_still(
                 paths.path_mut(w * o.seeds + s),
-                &result.problems[pi].start,
-                &result.problems[pi].hold,
+                &problems[pi].start,
+                &problems[pi].hold,
             );
         }
     }
@@ -2508,7 +2586,6 @@ mod tests {
             (straight(2 * o.control_points), true),
         ] {
             let mut result = PlanResult {
-                problems: vec![PlanProblem::new(start.clone(), goal.clone())],
                 seeds: 1 + o.seeds,
                 paths: vec![searched, vec![], vec![]],
                 valid: vec![true, false, false],
@@ -2518,6 +2595,7 @@ mod tests {
             optimize(
                 &device,
                 &worlds,
+                &[PlanProblem::new(start.clone(), goal.clone())],
                 &mut result,
                 &[Some(base.clone())],
                 &o,

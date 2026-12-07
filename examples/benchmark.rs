@@ -281,23 +281,21 @@ fn score(
     let n = robot.dof();
     let per_span = JUDGE_PER_SPAN as f32;
     let mut out = Outcome::default();
-    for s in result.solved() {
+    // Problem i plans in world i (`ik_and_plan`, and the plans to the IK goals in `main`).
+    for (i, planned) in result.iter().enumerate() {
+        let Ok(planned) = planned else { continue };
+        let world = WorldId(i);
         // Check the timed trajectory a controller would run, sampled denser per span than the
         // planner validates by default.
-        let trajectory = Trajectory::try_new(robot, s.solution, 1.0)?;
+        let trajectory = Trajectory::try_new(robot, planned.path, 1.0)?;
         let dense = trajectory
             .sample(per_span / trajectory.knot_interval)?
             .positions;
         let items = dense.len() / n;
-        let eval = cpu.evaluate(
-            worlds,
-            &vec![s.problem.world; items],
-            &dense,
-            &CollisionWeights::NONE,
-        )?;
+        let eval = cpu.evaluate(worlds, &vec![world; items], &dense, &CollisionWeights::NONE)?;
         let collision_free = (0..items).all(|i| eval.collision_free(i));
         let within_limits = trajectory.check(robot).is_ok();
-        let goal = problems[s.problem.world.0].hand_goal();
+        let goal = problems[i].hand_goal();
         let hand = robot
             .link_pose(&dense[(items - 1) * n..], "panda_hand")
             .expect("panda_hand");
@@ -307,7 +305,7 @@ fn score(
         }
         out.success += 1;
         if let Some(meshes) = meshes {
-            let clear = meshes.clearance(worlds, &vec![s.problem.world; items], &dense)?;
+            let clear = meshes.clearance(worlds, &vec![world; items], &dense)?;
             out.on_meshes += usize::from(clear.iter().all(
                 |&Clearance {
                      world,

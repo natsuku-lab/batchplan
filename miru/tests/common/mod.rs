@@ -151,7 +151,11 @@ pub fn holding_at(device: &Device, ready: &[f32], targets: [Pose; 2]) -> Vec<f32
     };
     let solved = batchplan::solve_ik(device, &table_only, &[problem], &IkOptions::default());
     let solved = solved.expect("a sound problem");
-    solved.nearest(0, ready).expect("both hands reach").to_vec()
+    solved
+        .at(0)
+        .expect("both hands reach")
+        .nearest(ready)
+        .to_vec()
 }
 
 /// A hold by hand `hand` of the box `shape` from above, `off` along its longer side from its

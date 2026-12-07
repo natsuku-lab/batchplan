@@ -144,24 +144,33 @@ fn corrected_batches_match_explicit_starts_and_keep_continuous_and_held_joints()
         let expected =
             batchplan::plan(&device, &worlds, &explicit, &PlanOptions::default()).unwrap();
         assert_eq!(
-            result.solved().count(),
+            result.iter().filter(Result::is_ok).count(),
             problems.len(),
             "all corrected free-space paths must solve"
         );
-        assert_eq!(
-            result.paths, expected.paths,
-            "correction must precede seeding and planning"
-        );
-        for (actual, expected) in result.problems.iter().zip(&explicit) {
+        for p in 0..problems.len() {
             assert_eq!(
-                actual.start, expected.start,
-                "results retain the configuration actually planned"
+                result.seeds(p).collect::<Vec<_>>(),
+                expected.seeds(p).collect::<Vec<_>>(),
+                "correction must precede seeding and planning"
+            );
+        }
+        // A path from rest starts at its first control point; one from a moving start before it.
+        let from_rest = result
+            .iter()
+            .zip(&explicit)
+            .filter(|(_, expected)| expected.start_motion.is_none());
+        for (actual, expected) in from_rest {
+            let start = &actual.unwrap().path[..robot.dof()];
+            assert_eq!(
+                start,
+                &expected.start[..],
+                "paths start at the configuration actually planned"
             );
             assert_eq!(
-                actual.start[spin], 7.0,
+                start[spin], 7.0,
                 "continuous joints must not be wrapped or clamped"
             );
-            assert_eq!(actual.start_motion, expected.start_motion);
         }
         // Within the tolerance and no farther, of a start alone: past it, a start that is no
         // number, a held joint's start, and a goal are refused, not moved.
@@ -173,7 +182,7 @@ fn corrected_batches_match_explicit_starts_and_keep_continuous_and_held_joints()
             let mut problem = PlanProblem::new(corrected.clone(), corrected.clone());
             problem.start[hinge] = at;
             let result = batchplan::plan(&device, &worlds, &[problem.clone()], &o).unwrap();
-            assert_eq!(result.problems[0].start[hinge], at.signum());
+            assert_eq!(result.at(0).unwrap().path[hinge], at.signum());
             problem.start[hinge] = at + at.signum() * f32::EPSILON;
             input(batchplan::plan(&device, &worlds, &[problem], &o));
         }
@@ -201,11 +210,12 @@ fn corrected_batches_match_explicit_starts_and_keep_continuous_and_held_joints()
         };
         let res_copy = batchplan::plan(&device, &worlds, &[held_copy], &o_tol).unwrap();
         assert!(
-            res_copy.best(0).is_some(),
+            res_copy.at(0).is_ok(),
             "held joint copied from raw start must plan"
         );
-        assert_eq!(res_copy.problems[0].start[hinge], 1.0);
-        assert_eq!(res_copy.problems[0].goal.joints().unwrap()[hinge], 1.0);
+        let planned = res_copy.at(0).unwrap().path;
+        assert_eq!(planned[hinge], 1.0);
+        assert_eq!(planned[planned.len() - robot.dof() + hinge], 1.0);
         let mut past = corrected.clone();
         past[hinge] = 1.0f32.next_up();
         let beyond = PlanProblem::new(corrected.clone(), past);
@@ -234,13 +244,13 @@ fn corrected_batches_match_explicit_starts_and_keep_continuous_and_held_joints()
             &ToolPathOptions::default(),
         )
         .unwrap();
+        let (followed, manual) = (&followed[0], &manual[0]);
         assert_eq!(
-            followed.fraction,
-            vec![1.0],
+            followed.fraction, 1.0,
             "the fixture must follow a real path"
         );
-        assert_eq!(followed.paths, manual.paths);
-        assert_eq!(followed.problems[0].start, corrected);
+        assert_eq!(followed.path, manual.path);
+        assert_eq!(followed.path[..robot.dof()], corrected[..]);
     }
     assert_eq!(
         problems[0].start[hinge],
@@ -250,7 +260,7 @@ fn corrected_batches_match_explicit_starts_and_keep_continuous_and_held_joints()
 }
 
 /// A corrected start is checked as any other: for collisions and constraints, by plans and tool
-/// paths, and by every task, whose result keeps the start corrected.
+/// paths, and by every task.
 #[test]
 fn corrected_starts_still_undergo_collision_and_constraint_checks() {
     let robot = robot();
@@ -269,7 +279,7 @@ fn corrected_starts_still_undergo_collision_and_constraint_checks() {
         let mut problem = PlanProblem::new(measured.clone(), corrected.clone());
         let result = batchplan::plan(&device, &worlds, &[problem.clone()], &options()).unwrap();
         assert!(
-            matches!(&result.failures[0], Some(PlanFailure::StartCollides { contacts }) if !contacts.is_empty()),
+            matches!(result.at(0), Err(PlanFailure::StartCollides { contacts }) if !contacts.is_empty()),
             "a corrected colliding start must still fail"
         );
         let followed = batchplan::follow(
@@ -283,7 +293,7 @@ fn corrected_starts_still_undergo_collision_and_constraint_checks() {
         )
         .unwrap();
         assert!(
-            matches!(followed.stopped[0], Some(ToolPathStop::Collision { .. })),
+            matches!(followed[0].stopped, Some(ToolPathStop::Collision { .. })),
             "follow must still check collision"
         );
         problem.world = WorldId(1);
@@ -368,22 +378,8 @@ fn corrected_starts_still_undergo_collision_and_constraint_checks() {
         let placed = batchplan::place(&device, &worlds, std::slice::from_ref(&place), &o).unwrap();
         let passed =
             batchplan::handover(&device, &worlds, std::slice::from_ref(&handover), &o).unwrap();
-        for actual in [
-            &picked.problems[0].start,
-            &placed.problems[0].start,
-            &passed.problems[0].start,
-        ] {
-            assert_eq!(
-                actual, &corrected,
-                "task results retain their corrected starts"
-            );
-        }
-        for outcome in [
-            &picked.outcomes[0],
-            &placed.outcomes[0],
-            &passed.outcomes[0],
-        ] {
-            let failure = outcome.as_ref().unwrap_err();
+        for outcome in [picked[0].as_ref(), placed[0].as_ref(), passed[0].as_ref()] {
+            let failure = outcome.unwrap_err();
             assert_eq!(
                 failure.at(TaskStep::Start),
                 failure.candidates.len(),
@@ -405,10 +401,8 @@ fn corrected_starts_still_undergo_collision_and_constraint_checks() {
         alone_place.releases[0].pose.position += Vec3::Z;
         let picked = batchplan::pick(&device, &worlds, &[alone_pick], &o).unwrap();
         let placed = batchplan::place(&device, &worlds, &[alone_place], &o).unwrap();
-        assert_eq!(picked.problems[0].start, corrected);
-        assert_eq!(placed.problems[0].start, corrected);
-        for outcome in [&picked.outcomes[0], &placed.outcomes[0]] {
-            let failure = outcome.as_ref().unwrap_err();
+        for outcome in [picked[0].as_ref(), placed[0].as_ref()] {
+            let failure = outcome.unwrap_err();
             assert_eq!(
                 failure.at(TaskStep::Start),
                 0,

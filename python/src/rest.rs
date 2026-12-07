@@ -3,7 +3,6 @@
 
 use batchplan::glam::{Quat, Vec3};
 use pyo3::IntoPyObjectExt;
-use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
@@ -227,10 +226,8 @@ impl Field for batchplan::Blocking {
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         Ok(Bound::new(py, Blocking(*self))?.into_any())
     }
-    fn from_py(_: &Bound<'_, PyAny>) -> PyResult<Self> {
-        Err(PyTypeError::new_err(
-            "what blocks a rest is what batchplan reports, not something to pass it",
-        ))
+    fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Ok(value.cast::<Blocking>()?.get().0)
     }
 }
 
@@ -259,8 +256,6 @@ pub(crate) enum RestFailure {
     },
     /// It rests (`rest`, a `Rest`), but for a point in its way (`by`, a `Blocking`).
     Blocked { rest: Py<PyAny>, by: Py<PyAny> },
-    /// A reason these bindings don't know yet, as batchplan describes it.
-    Other { description: String },
 }
 
 impl RestFailure {
@@ -293,8 +288,40 @@ impl RestFailure {
                 rest: rest.to_py(py)?.unbind(),
                 by: by.to_py(py)?.unbind(),
             },
-            other => Self::Other {
-                description: format!("{other:?}"),
+        })
+    }
+}
+
+impl RestFailure {
+    /// The failure as batchplan has it.
+    fn native(&self, py: Python<'_>) -> PyResult<batchplan::RestFailure> {
+        Ok(match self {
+            Self::Unsupported() => batchplan::RestFailure::Unsupported,
+            Self::Unheld {
+                pose,
+                support,
+                push,
+                blocked,
+            } => batchplan::RestFailure::Unheld {
+                pose: Field::from_py(pose.bind(py))?,
+                support: Field::from_py(support.bind(py))?,
+                push: Field::from_py(push.bind(py))?,
+                blocked: Field::from_py(blocked.bind(py))?,
+            },
+            Self::Tips {
+                pose,
+                support,
+                tipping,
+                blocked,
+            } => batchplan::RestFailure::Tips {
+                pose: Field::from_py(pose.bind(py))?,
+                support: Field::from_py(support.bind(py))?,
+                tipping: field::narrow(*tipping),
+                blocked: Field::from_py(blocked.bind(py))?,
+            },
+            Self::Blocked { rest, by } => batchplan::RestFailure::Blocked {
+                rest: Field::from_py(rest.bind(py))?,
+                by: Field::from_py(by.bind(py))?,
             },
         })
     }
@@ -302,6 +329,11 @@ impl RestFailure {
 
 #[pymethods]
 impl RestFailure {
+    /// How near the search came, in words, as batchplan prints it.
+    fn __str__(&self, py: Python<'_>) -> PyResult<String> {
+        Ok(self.native(py)?.to_string())
+    }
+
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         Ok(match self {
             Self::Unsupported() => "RestFailure.Unsupported()".to_owned(),
@@ -325,7 +357,6 @@ impl RestFailure {
                 rest.bind(py).repr()?,
                 by.bind(py).repr()?
             ),
-            Self::Other { description } => format!("RestFailure.Other({description:?})"),
         })
     }
 }

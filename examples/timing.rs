@@ -105,7 +105,11 @@ fn main() -> Result<()> {
         .map(|_| PlanProblem::new(random(), random()))
         .collect();
     let plans = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default())?;
-    let planned: Vec<Vec<f32>> = plans.solved().map(|s| s.solution.to_vec()).collect();
+    let planned: Vec<Vec<f32>> = plans
+        .iter()
+        .flatten()
+        .map(|each| each.path.to_vec())
+        .collect();
 
     // Halfway along the first 64, moving, replanned to a new goal.
     let mut state = JointState::new(n);
@@ -125,8 +129,8 @@ fn main() -> Result<()> {
             ..PlanProblem::new(state.position.clone(), random())
         };
         let replanned = batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default())?;
-        if let Some(path) = replanned.best(0) {
-            moving.push(path.to_vec());
+        if let Ok(found) = replanned.at(0) {
+            moving.push(found.path.to_vec());
             motions.push(motion);
         }
     }
@@ -160,9 +164,9 @@ fn main() -> Result<()> {
         .collect();
     let followed = batchplan::follow(&device, &worlds, &moves, &ToolPathOptions::default())?;
     let straight: Vec<Vec<f32>> = followed
-        .paths
         .into_iter()
-        .filter(|p| p.len() / n >= 7)
+        .filter(|f| f.path.len() / n >= 7)
+        .map(|f| f.path)
         .collect();
 
     let rest = |_: usize, p: &[f32]| Trajectory::try_new(&robot, p, 1.0);
