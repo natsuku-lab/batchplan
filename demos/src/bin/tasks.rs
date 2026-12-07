@@ -16,7 +16,7 @@ use anyhow::Result;
 use batchplan::glam::{Quat, Vec3};
 use batchplan::rng::Rng;
 use batchplan::{
-    GripperCalibration, Hand, Obstacle, ObstacleId, Pick, Place, Pose, Robot, Shape,
+    GripperCalibration, Hand, Held, Obstacle, ObstacleId, Pick, Place, Placed, Pose, Robot, Shape,
     ShapeGraspOptions, TaskOptions, TaskPlan, Trajectory, World, WorldId,
 };
 use batchplan_demos::{Args, OPEN, RobotMeshes};
@@ -125,14 +125,15 @@ impl Episode {
 
 /// Pick then place, as one episode: the box where it stood, carried in the hand, then where it
 /// was set down.
-fn episode(robot: &Robot, start: Pose, picked: &TaskPlan, placed: &TaskPlan) -> Result<Episode> {
-    let held = picked.held.as_ref().expect("a pick leaves its object held");
+fn episode(
+    robot: &Robot,
+    start: Pose,
+    picked: &TaskPlan<Held>,
+    placed: &TaskPlan<Placed>,
+) -> Result<Episode> {
+    let held = &picked.effect;
     let carried = |q: &[f32]| robot.ee_pose(q, held.hand).mul_pose(held.grasp.inverse());
-    let set_down = placed
-        .placed
-        .as_ref()
-        .expect("a place leaves its object placed")
-        .pose;
+    let set_down = placed.effect.object.pose;
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "`Shape` is non-exhaustive: a match on it outside its crate needs a wildcard"
@@ -196,10 +197,7 @@ fn main() -> Result<()> {
         let Ok(plans) = outcome else { continue };
         let mut world = worlds[w].clone();
         let object = world.remove(ObstacleId(BOX))?;
-        let held = plans[0]
-            .held
-            .clone()
-            .expect("a pick leaves its object held");
+        let held = plans[0].effect.clone();
         placing_of[w] = Some(places.len());
         places.push(Place {
             support: vec![ObstacleId(0)],

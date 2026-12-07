@@ -56,7 +56,7 @@ fn turn_in(
     world: World,
     task: Turn,
     o: &TaskOptions,
-) -> Result<Vec<TaskPlan>, TaskFailure> {
+) -> Result<Vec<TaskPlan<Obstacle>>, TaskFailure> {
     let worlds = device.upload(&[world]).unwrap();
     batchplan::turn(device, &worlds, &[task], o)
         .unwrap()
@@ -80,11 +80,11 @@ fn hand_poses(robot: &Robot, t: &Trajectory) -> Vec<Pose> {
 
 /// The plan's motions keep the limits and join, from the transit to the move away, and its turn
 /// starts at the grasp `at`.
-fn check_joined(robot: &Robot, plan: &TaskPlan, at: Pose, name: &str) -> Trajectory {
+fn check_joined(robot: &Robot, plan: &TaskPlan<Obstacle>, at: Pose, name: &str) -> Trajectory {
     for t in plan.motions() {
         t.check(robot, None).unwrap();
     }
-    let turn = plan.turn.clone().expect("a turn's plan turns");
+    let turn = plan.stroke.clone().expect("a turn's plan turns");
     let transit = plan.transit.as_ref().expect("the task plans its transit");
     assert_eq!(last(transit), first(&plan.approach), "{name}");
     assert_eq!(last(&plan.approach), first(&turn), "{name}");
@@ -135,10 +135,7 @@ fn a_knob_turned_in_place_ends_with_the_hand_and_the_knob_turned_about_the_hands
             assert!(end.rotation.angle_between(turned) < 1e-2, "{name}");
             // The knob turns with it, about the hand's axis, which points down through the grasp:
             // a quarter turn back about up, through its middle or 2 cm off it.
-            let placed = plan
-                .placed
-                .clone()
-                .expect("a turn leaves the object turned");
+            let placed = plan.effect.clone();
             let back = Quat::from_rotation_z(-FRAC_PI_2);
             let expected = back * bar.pose.rotation;
             assert!(
@@ -149,7 +146,6 @@ fn a_knob_turned_in_place_ends_with_the_hand_and_the_knob_turned_about_the_hands
             assert!(placed.pose.position.distance(middle) < 1e-5, "{name}");
             let moved = placed.pose.position.distance(bar.pose.position);
             assert_eq!(moved > 0.02, plan.candidate == 2, "{name}: {moved} m");
-            assert!(plan.held.is_none(), "{name}: the hand lets go");
             // The move away goes back up along the hand's z axis from where the turn ends.
             let away = robot.ee_pose(&last(&plan.depart), Hand(0));
             let up = end.position - end.rotation * Vec3::Z * 0.1;
@@ -164,7 +160,7 @@ fn a_knob_turned_in_place_ends_with_the_hand_and_the_knob_turned_about_the_hands
             let alone = turn_in(&device, world.clone(), alone, &o)
                 .unwrap()
                 .remove(0);
-            let motions = |p: &TaskPlan| p.motions().cloned().collect::<Vec<_>>();
+            let motions = |p: &TaskPlan<Obstacle>| p.motions().cloned().collect::<Vec<_>>();
             assert_eq!(motions(&alone), motions(plan), "{name}");
         }
     }
@@ -236,7 +232,7 @@ fn a_lever_turned_about_its_hinge_follows_the_arc() {
         let ended = poses[poses.len() - 1];
         assert!(ended.position.distance(end.position) < 1e-3, "{name}");
         assert!(ended.rotation.angle_between(end.rotation) < 1e-2, "{name}");
-        let placed = plans[0].placed.clone().unwrap();
+        let placed = plans[0].effect.clone();
         assert!(
             placed
                 .pose
@@ -306,7 +302,7 @@ fn a_cap_with_a_pitch_rises_as_it_turns() {
         let end = screw.carry(at, PI);
         assert!((end.position.z - at.position.z - 0.0025).abs() < 1e-6);
         assert!(ended.position.distance(end.position) < 2e-4, "{name}");
-        let placed = plans[0].placed.clone().unwrap();
+        let placed = plans[0].effect.clone();
         let risen = placed.pose.position.z - cap.pose.position.z;
         assert!((risen - 0.0025).abs() < 1e-6, "{name}: {risen}");
     }
@@ -425,7 +421,7 @@ fn a_long_turn_the_nearest_configuration_cannot_make_is_made_by_another() {
         let whole = followed.iter().position(|f| f.fraction == 1.0);
         let whole = whole.unwrap_or_else(|| panic!("{name}: no configuration turns it"));
         let plans = turn_in(&device, world.clone(), task.clone(), &o).unwrap();
-        let turn = plans[0].turn.as_ref().unwrap();
+        let turn = plans[0].stroke.as_ref().unwrap();
         assert_eq!(first(turn), found[whole], "{name}");
         let ended = robot.ee_pose(&last(turn), Hand(0));
         let end = at.rotation * Quat::from_rotation_z(angle);
@@ -537,7 +533,7 @@ fn a_batch_of_worlds_gives_each_the_result_it_gives_alone() {
         let alone = turn_in(&device, worlds[w].clone(), task, &o);
         match (outcome, &alone) {
             (Ok(plans), Ok(lone)) => {
-                let motions = |p: &[TaskPlan]| {
+                let motions = |p: &[TaskPlan<Obstacle>]| {
                     let each = p
                         .iter()
                         .map(|p| (p.candidate, p.motions().cloned().collect()));
@@ -696,8 +692,8 @@ fn an_obstacle_that_stays_is_turned_in_by_the_fingers_and_its_sweep_is_not_check
         };
         let plans = turn_in(&device, world.clone(), staying, &o).unwrap();
         assert_eq!(
-            plans[0].placed,
-            Some(tall.clone()),
+            plans[0].effect,
+            tall.clone(),
             "{name}: it stands where it stood"
         );
     }
@@ -779,9 +775,12 @@ fn drawer_draws_are_signed_world_translations_and_stops_report_meters() {
                 .as_ref()
                 .unwrap_or_else(|why| panic!("{name}: {why}"));
             let plan = &plans[0];
-            let draw = plan.pull.as_ref().expect("a pull plan has a draw");
+            let draw = plan.stroke.as_ref().expect("a pull plan has a draw");
             assert_eq!(plan.motions().count(), 4, "{name}: includes draw");
-            assert!(plan.turn.is_none() && plan.placed.is_none() && plan.held.is_none());
+            assert_eq!(
+                plan.effect, clear[KNOB],
+                "{name}: the handle where it stood"
+            );
             assert_eq!(last(&plan.approach), first(draw), "{name}");
             assert_eq!(last(draw), first(&plan.depart), "{name}");
             for motion in plan.motions() {
@@ -865,15 +864,15 @@ fn a_placed_grid_is_a_contact_target_for_a_fixed_fixture() {
     let device = Device::cpu(&robot).unwrap();
     let worlds = device.upload(&[world]).unwrap();
     let pulled = batchplan::pull(&device, &worlds, &[pull], &o).unwrap();
-    let drawn = pulled[0].as_ref().unwrap()[0].pull.as_ref().unwrap();
+    let drawn = pulled[0].as_ref().unwrap()[0].stroke.as_ref().unwrap();
     let end = robot.ee_pose(&last(drawn), Hand(0));
     assert!(
         end.position.distance(at.position + axis * 0.05) < ToolPathOptions::default().precision
     );
     let turned = batchplan::turn(&device, &worlds, &[turn], &o).unwrap();
     let plan = &turned[0].as_ref().unwrap()[0];
-    assert_eq!(plan.placed.as_ref().unwrap().pose, supplied);
-    let end = robot.ee_pose(&last(plan.turn.as_ref().unwrap()), Hand(0));
+    assert_eq!(plan.effect.pose, supplied);
+    let end = robot.ee_pose(&last(plan.stroke.as_ref().unwrap()), Hand(0));
     assert!(end.position.distance(at.position) < ToolPathOptions::default().precision);
     assert!(
         end.rotation

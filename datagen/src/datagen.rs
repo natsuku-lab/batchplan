@@ -6,7 +6,7 @@ use std::f32::consts::PI;
 use batchplan::rng::Rng;
 use batchplan::{
     Clearance, Device, Hand, HandSpeed, Held, IkOptions, IkProblem, JointTrajectory, Near,
-    Obstacle, ObstacleId, Pick, Place, PlanOptions, PlanProblem, PlanResult, Pose, Release, Robot,
+    Obstacle, ObstacleId, Pick, Place, Placed, PlanOptions, PlanProblem, PlanResult, Pose, Release, Robot,
     Shape, TaskFailure, TaskOptions, TaskPlan, Timing, ToolPath, ToolPathOptions, Touch,
     Trajectory, World, WorldId, Worlds, ik, task, tool_path, trajopt,
 };
@@ -713,7 +713,7 @@ pub fn pick_and_place(
             continue;
         };
         let t = &tasks[i];
-        let held = up.held.clone().expect("a pick holds what it picked up");
+        let held = up.effect.clone();
         places.push(set_down(
             WorldId(i),
             up.end(),
@@ -729,7 +729,7 @@ pub fn pick_and_place(
     let near = near_seeds(&o.task);
     let place = |batch: &[Place]| task::place(device, &clear, batch, &near);
     let placed = with_fallback(&places, turned_poses, place)?;
-    let done: Vec<(usize, TaskPlan, TaskPlan, Pose)> = holding
+    let done: Vec<(usize, TaskPlan<Held>, TaskPlan<Placed>, Pose)> = holding
         .into_iter()
         .zip(placed)
         .filter_map(|((i, up), down)| {
@@ -771,12 +771,7 @@ pub fn pick_and_place(
         episode.hold(hold, &closed, &open);
         episode.append(&retreat, &open);
 
-        let in_hand = up
-            .held
-            .as_ref()
-            .expect("a pick holds what it picked up")
-            .grasp
-            .inverse();
+        let in_hand = up.effect.grasp.inverse();
         let q = |f: usize| &episode.trajectory.positions[f * n..(f + 1) * n];
         let carried = |f: usize| robot.ee_pose(q(f), Hand(0)).mul_pose(in_hand);
         let set_down = carried(released - 1);
@@ -911,7 +906,7 @@ pub fn handover(
     /// A task on its way from the pick to the place.
     struct Exchange {
         task: usize,
-        up: TaskPlan,
+        up: TaskPlan<Held>,
         /// The giver's grasp in the object's frame.
         giver: Pose,
         /// Its world while the object stands at the meeting pose.
@@ -926,11 +921,7 @@ pub fn handover(
         .enumerate()
         .filter_map(|(task, up)| {
             let (_, up) = up?;
-            let giver = up
-                .held
-                .as_ref()
-                .expect("a pick holds what it picked up")
-                .grasp;
+            let giver = up.effect.grasp;
             Some(Exchange {
                 task,
                 up,
@@ -974,7 +965,7 @@ pub fn handover(
     let problems: Vec<PlanProblem> = going
         .iter()
         .map(|e| PlanProblem {
-            holding: vec![e.up.held.clone().expect("a pick holds what it picked up")],
+            holding: vec![e.up.effect.clone()],
             world: WorldId(e.task),
             ..PlanProblem::new(e.up.end(), e.meet.as_slice())
         })
@@ -1089,7 +1080,7 @@ pub fn handover(
     let near = near_seeds(&o.task);
     let place = |batch: &[Place]| task::place(device, &clear, batch, &near);
     let placed = with_fallback(&places, turned_poses, place)?;
-    let done: Vec<(Exchange, TaskPlan, Pose)> = going
+    let done: Vec<(Exchange, TaskPlan<Placed>, Pose)> = going
         .into_iter()
         .zip(placed)
         .filter_map(|(e, down)| {
@@ -1352,15 +1343,18 @@ fn upright(pose: &Pose) -> bool {
         && (r * Vec3::Z).dot(Vec3::Z) > 1.0 - 1e-4
 }
 
+/// A task as it got through and its quickest plan, or none where it did not.
+type Through<T, E> = Option<(T, TaskPlan<E>)>;
+
 /// Each task run, then those that fail run again with `others` in their place, in a second batch
 /// only as large as the failures: per task, the task as it got through and its quickest plan. The
 /// grasp or pose asked for wins wherever it gets through.
-fn with_fallback<T: Clone>(
+fn with_fallback<T: Clone, E>(
     tasks: &[T],
     others: fn(&T) -> Option<T>,
-    run: impl Fn(&[T]) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>>,
-) -> Result<Vec<Option<(T, TaskPlan)>>> {
-    let quickest = |batch: &[T]| -> Result<Vec<Option<(T, TaskPlan)>>> {
+    run: impl Fn(&[T]) -> Result<Vec<std::result::Result<Vec<TaskPlan<E>>, TaskFailure>>>,
+) -> Result<Vec<Through<T, E>>> {
+    let quickest = |batch: &[T]| -> Result<Vec<Through<T, E>>> {
         let outcomes = batch.iter().zip(run(batch)?);
         Ok(outcomes
             .map(|(t, outcome)| Some((t.clone(), outcome.ok()?.into_iter().next()?)))

@@ -3027,7 +3027,7 @@ fn the_split_world_reaches_a_grip_and_lifts_only_attributable_material() {
             "an exact per-joint command survives independently of the nominal opening"
         );
         let draw = &draw.plans.first().expect("a full draw along z").plan;
-        assert!(draw.pull.is_some() && draw.turn.is_none() && draw.held.is_none());
+        assert!(draw.stroke.is_some());
         let miru::GripOutcome::Complete(turn) = source
             .plan(
                 &[*g],
@@ -3055,7 +3055,7 @@ fn the_split_world_reaches_a_grip_and_lifts_only_attributable_material() {
             .plans
             .first()
             .expect("the fixed part allows a small angle");
-        assert!(turned.plan.turn.is_some() && turned.plan.pull.is_none());
+        assert!(turned.plan.stroke.is_some());
         let touches = |step| {
             let world = &turned.world(step).world;
             world
@@ -3112,7 +3112,7 @@ fn the_split_world_reaches_a_grip_and_lifts_only_attributable_material() {
             partial.failures.is_empty(),
             "the point selector excluded the displaced grasp"
         );
-        let held = plan.held.as_ref().expect("the pick holds the box");
+        let held = &plan.effect;
         assert_eq!(held.object, body.shape.placed(Pose::IDENTITY));
         let after = seen.picked(&split, held).unwrap();
         assert!(!seen.kept.is_current(&after));

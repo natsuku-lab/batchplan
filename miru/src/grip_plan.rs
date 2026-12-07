@@ -2,8 +2,8 @@
 use std::collections::HashMap;
 
 use batchplan::{
-    CandidateStop, Device, Grasp, Gripper, Hold, ObstacleId, Pick, Pose, Pull, Screw, TaskFailure,
-    TaskOptions, TaskPlan, TaskStep, Touch, Turn, WorldId, Worlds,
+    CandidateStop, Device, Grasp, Gripper, Held, Hold, Obstacle, ObstacleId, Pick, Pose, Pull,
+    Screw, TaskFailure, TaskOptions, TaskPlan, TaskStep, Touch, Turn, WorldId, Worlds,
 };
 use glam::Vec3;
 
@@ -121,14 +121,15 @@ impl GripCandidate<'_> {
     }
 }
 
-/// A complete candidate and its collision worlds. Keep this result to execute its trajectories.
+/// A complete candidate and its collision worlds, `E` what its task's plan changes ([`GripTask`]).
+/// Keep this result to execute its trajectories.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
-pub struct GripPlan {
+pub struct GripPlan<E> {
     /// The measured grasp in the look's frame, including the opening used for the plan.
     pub grasp: Grasp,
     /// The trajectories. The candidate index is the original index in the supplied slice.
-    pub plan: TaskPlan,
+    pub plan: TaskPlan<E>,
     /// Exact locked joint values configured for this candidate, including asymmetric fingers:
     /// empty where the fingers are as loaded.
     pub locked: HashMap<String, f32>,
@@ -138,7 +139,7 @@ pub struct GripPlan {
     lift: Option<Planned>,
 }
 
-impl GripPlan {
+impl<E> GripPlan<E> {
     /// The world checked for this motion, with its original obstacle attribution and touches.
     /// For a pick's departure, use the returned hold and the closed finger values as well.
     #[must_use]
@@ -198,31 +199,43 @@ pub struct SupportedObjects {
 }
 
 /// The requested prefix of feasible candidates and diagnostics for attempted failures.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 #[non_exhaustive]
-pub struct GripPlans {
+pub struct GripPlans<E> {
     /// A pick was refused before projection because another perceived object stands on its target.
     /// Set once for the whole search, when at least one supplied grasp meets its target selector.
     pub blocked: Option<SupportedObjects>,
     /// Actual calls to a batched motion solver, excluding projection-only batches.
     pub batches: usize,
     /// Least cost first, the quickest among equals, ties in original input order.
-    pub plans: Vec<GripPlan>,
+    pub plans: Vec<GripPlan<E>>,
     /// Eligible candidates that failed, in original order.
     pub failures: Vec<GripFailure>,
+}
+
+impl<E> Default for GripPlans<E> {
+    fn default() -> Self {
+        Self {
+            blocked: None,
+            batches: 0,
+            plans: vec![],
+            failures: vec![],
+        }
+    }
 }
 
 /// An interruption stays distinct from a completed search, even when a plan was already found.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
-pub enum GripOutcome {
+pub enum GripOutcome<E> {
     /// The requested number of plans or the end of the input was reached.
-    Complete(GripPlans),
+    Complete(GripPlans<E>),
     /// The caller stopped the search; holds the completed work.
-    Interrupted(GripPlans),
+    Interrupted(GripPlans<E>),
 }
 
-/// An ordinary [`Pick`], [`Turn`] or [`Pull`] for a measured grasp.
+/// An ordinary [`Pick`], [`Turn`] or [`Pull`] for a measured grasp. Its plans' effect
+/// ([`TaskPlan::effect`]) is a pick's [`Held`], a turn's or a pull's [`Obstacle`].
 pub trait GripTask: sealed::Task {}
 impl GripTask for Pick {}
 impl GripTask for Turn {}
@@ -230,21 +243,23 @@ impl GripTask for Pull {}
 
 mod sealed {
     use super::{
-        Device, GripCandidate, Gripped, Hold, Pick, Planned, Pull, Result, TaskFailure,
-        TaskOptions, TaskPlan, Turn, Worlds,
+        Device, GripCandidate, Gripped, Held, Hold, Obstacle, Pick, Planned, Pull, Result,
+        TaskFailure, TaskOptions, TaskPlan, Turn, Worlds,
     };
 
     /// Each task's answer, in order, as `batchplan::pick` gives them.
-    type Outcomes = Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>;
+    type Outcomes<E> = Vec<std::result::Result<Vec<TaskPlan<E>>, TaskFailure>>;
 
     pub trait Task: Clone {
+        /// What a plan of the task changes.
+        type Effect;
         const PICK: bool = false;
         fn run(
             device: &Device,
             worlds: &Worlds,
             tasks: &[Self],
             o: &TaskOptions,
-        ) -> Result<Outcomes>;
+        ) -> Result<Outcomes<Self::Effect>>;
         fn matches(&self, c: &GripCandidate<'_>) -> bool;
         fn holds(&self) -> &[Hold];
         fn lift(&self, _split: &Gripped) -> Result<Option<Planned>> {
@@ -253,8 +268,9 @@ mod sealed {
     }
 
     impl Task for Pick {
+        type Effect = Held;
         const PICK: bool = true;
-        fn run(d: &Device, w: &Worlds, t: &[Self], o: &TaskOptions) -> Result<Outcomes> {
+        fn run(d: &Device, w: &Worlds, t: &[Self], o: &TaskOptions) -> Result<Outcomes<Held>> {
             batchplan::pick(d, w, t, o)
         }
         fn holds(&self) -> &[Hold] {
@@ -279,7 +295,8 @@ mod sealed {
         }
     }
     impl Task for Pull {
-        fn run(d: &Device, w: &Worlds, t: &[Self], o: &TaskOptions) -> Result<Outcomes> {
+        type Effect = Obstacle;
+        fn run(d: &Device, w: &Worlds, t: &[Self], o: &TaskOptions) -> Result<Outcomes<Obstacle>> {
             batchplan::pull(d, w, t, o)
         }
         fn holds(&self) -> &[Hold] {
@@ -295,7 +312,8 @@ mod sealed {
         }
     }
     impl Task for Turn {
-        fn run(d: &Device, w: &Worlds, t: &[Self], o: &TaskOptions) -> Result<Outcomes> {
+        type Effect = Obstacle;
+        fn run(d: &Device, w: &Worlds, t: &[Self], o: &TaskOptions) -> Result<Outcomes<Obstacle>> {
             batchplan::turn(d, w, t, o)
         }
         fn holds(&self) -> &[Hold] {
@@ -335,7 +353,7 @@ impl GripWorlds<'_> {
         options: &TaskOptions,
         mut should_stop: impl FnMut() -> bool,
         mut configure: impl FnMut(&mut GripCandidate<'_>) -> T,
-    ) -> Result<GripOutcome> {
+    ) -> Result<GripOutcome<T::Effect>> {
         ensure_input!(
             search.batch > 0 && search.enough != Some(0),
             "grip search needs a positive batch and plan count, got {search:?}"

@@ -336,7 +336,7 @@ fn a_box_is_neither_lifted_nor_lowered_into_a_ledge_nor_set_down_into_a_slab() {
             support: vec![ObstacleId(0)],
             ..Place::new(
                 up.end(),
-                up.held.clone().unwrap(),
+                up.effect.clone(),
                 batchplan::place_poses(&box_shape, place, 1),
             )
         };

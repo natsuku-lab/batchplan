@@ -130,7 +130,7 @@ pub use error::Error;
 pub use glam;
 pub use gripper::{Gripper, GripperCalibration};
 #[cfg(feature = "plan")]
-pub use handover::{Handover, MeetingOptions, handover, handover_grasps, handover_poses};
+pub use handover::{Handed, Handover, MeetingOptions, handover, handover_grasps, handover_poses};
 pub use held::{Grip, Held};
 #[cfg(feature = "plan")]
 pub use ik::{
@@ -165,9 +165,9 @@ pub use spheres::{
 pub use surface::{Grasp, Surface, SurfaceGraspOptions, grasps_on};
 #[cfg(feature = "plan")]
 pub use task::{
-    CandidateStop, HandGrasps, Hold, Pick, PickBody, Place, Pull, Release, ShapeGraspOptions,
-    TaskFailure, TaskOptions, TaskPlan, TaskStep, Turn, grasps, pick, place, place_poses, pull,
-    turn,
+    CandidateStop, HandGrasps, Hold, Pick, PickBody, Place, Placed, Pull, Release,
+    ShapeGraspOptions, TaskFailure, TaskOptions, TaskPlan, TaskStep, Turn, grasps, pick, place,
+    place_poses, pull, turn,
 };
 pub use timing::{HandSpeed, JointState, Near, Timing, Trajectory, time};
 #[cfg(feature = "plan")]

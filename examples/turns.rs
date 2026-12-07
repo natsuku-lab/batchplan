@@ -246,7 +246,7 @@ fn wheel(robot: &Robot) -> Result<Thing> {
 
 /// Where the candidates of `outcomes` that did not get through stopped, counted by step.
 fn stops<'a>(
-    outcomes: impl Iterator<Item = &'a std::result::Result<Vec<TaskPlan>, TaskFailure>>,
+    outcomes: impl Iterator<Item = &'a std::result::Result<Vec<TaskPlan<Obstacle>>, TaskFailure>>,
 ) -> String {
     let stops: Vec<TaskStep> = outcomes
         .filter_map(|o| o.as_ref().err())
@@ -271,7 +271,7 @@ fn stops<'a>(
 /// call with them says where each stopped.
 fn the_rest(
     tasks: &[Turn],
-    result: &[std::result::Result<Vec<TaskPlan>, TaskFailure>],
+    result: &[std::result::Result<Vec<TaskPlan<Obstacle>>, TaskFailure>],
 ) -> Vec<Turn> {
     let each = tasks.iter().zip(result.iter()).map(|(t, o)| {
         let through: Vec<usize> = match o {
@@ -448,7 +448,7 @@ fn report(
         true => None,
         false => Some(batchplan::turn(device, &uploaded, &rest, o)?),
     };
-    let through = result[0].as_deref().map_or(0, <[TaskPlan]>::len);
+    let through = result[0].as_deref().map_or(0, <[TaskPlan<Obstacle>]>::len);
     println!(
         "  {name}: {} grips, {through} through, the rest stopping at {}: {ms:.1} ms; {first_ms:.1} ms to the first plan",
         tasks[0].grasps.len(),

@@ -290,11 +290,12 @@ Guide: [planning.md](planning.md#picking-up-and-setting-down).
 | `TaskOptions` | How `pick`, `place`, `handover` and `turn` solve, follow, plan and time their steps. Fields: `ik`, `plan`, `tool_speed`, `tool_speed_near`, `min_fraction`. |
 | `TaskOptions::check()` | Validates the common task options and the options of each underlying solver. |
 | `TaskStep` | A task's steps, in the order they are checked. Variants: `Start`, `Reach`, `Turn`, `Pull`, `Approach`, `Depart`, `Transit`, `Timing`. |
-| `TaskPlan` | A task's motions by one candidate. Fields: `candidate`, `cost`, `transit`, `approach`, `turn`, `pull`, `depart`, `held`, `placed`, `carried`, `falling`, `opening`, `meeting`. |
-| `TaskPlan::motions()` | Its motions in the order they run: the transit if it has one, the move in, the turn if it has one, or the draw for a pull, then the move away. |
+| `TaskPlan` | A task's motions by one candidate, and what they change (`effect`): a pick's is what the hand then holds (`Held`), a place's where the object was set down (`Placed`), a turn's or a pull's the object where the move away leaves it (`Obstacle`), a handover's what the taker holds and where (`Handed`). Fields: `candidate`, `cost`, `transit`, `approach`, `stroke`, `depart`, `effect`. |
+| `TaskPlan::motions()` | Its motions in the order they run: the transit if it has one, the move in, the stroke if it has one, then the move away. |
 | `TaskPlan::duration()` | Seconds its motions take, one after another. |
 | `TaskPlan::begin()` | Where the move in begins, its first control point: where the transit ends, or a way planned apart must. |
 | `TaskPlan::end()` | Where the departure comes to rest, its last control point: the start of the next task. |
+| `Placed` | Where a place left the object it set down: the plan's effect (`TaskPlan::effect`). Fields: `object`, `carried`, `falling`, `opening`, `onto`. |
 | `CandidateStop` | Where one candidate stopped, and why. Fields: `step`, `why`, `plan`, `turned`, `pulled`. |
 | `TaskFailure` | Why none of a task's candidates got through: each one's step and reason, in the task's order. Fields: `candidates`. |
 | `TaskFailure::step()` | The furthest step a candidate got to. |
@@ -317,6 +318,7 @@ Guide: [planning.md](planning.md#picking-up-and-setting-down).
 | `Grip` | Another hand's hold of an object a hand holds (`Held::also`). Fields: `hand`, `grasp`. |
 | `Handover` | One hand passing the object it holds to another hand of the same robot: both hands meet with it, the taker moves in to its grasp, and once the taker's gripper closes and the giver's opens, the giver moves off. Fields: `world`, `start`, `held`, `to`, `meetings`, `grasps`, `approach`, `retreat`, `constraints`, `holding`. |
 | `Handover::new(robot, start, held, to)` | `held` passed from its hand to hand `to` from `start` in the first world: at the meetings `handover_poses` proposes, by the grasps `handover_grasps` gives, the taker moving in 10 cm and the giver backing off 10 cm, each along its z axis. |
+| `Handed` | What a handover leaves: the plan's effect (`TaskPlan::effect`). Fields: `held`, `meeting`. |
 | `handover(device, worlds, tasks, o)` | Passes each task's held object to the hand that takes it, trying each meeting with each of the taker's grasps: candidate `meeting * grasps.len() + grasp`. Guide: [handing over](planning.md#handing-over). |
 | `handover_grasps(held)` | Grasps for the hand that takes `held`'s object from the hand that holds it, for `Handover::grasps`, in the object's frame. |
 | `MeetingOptions` | How `handover_poses` proposes meetings. Fields: `tilts`. Guide: [handing over](planning.md#handing-over). |

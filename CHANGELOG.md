@@ -163,6 +163,17 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   many at once with `time(device, paths, speed_scale=None, hand_speeds=None, start=None,
   holding=None)`, its speed scale one number or one per path and its starts one per path, and
   checks with `check(robot, start=None)`.
+- **Breaking:** a task's plan is its motions and one typed effect, `TaskPlan<E> { candidate, cost,
+  transit, approach, stroke, depart, effect }`, where `stroke` is a turn's or a pull's motion
+  (`turn` and `pull` before) and `effect` what the task changed: `pick` gives `TaskPlan<Held>`
+  (read `plan.effect` for `plan.held.unwrap()`), `place` `TaskPlan<Placed>` (`plan.effect.object`
+  for `plan.placed.unwrap()`, `effect.carried`, `effect.falling`, `effect.opening`, and
+  `effect.onto` for the `held` of a place onto what another hand holds), `turn` and `pull`
+  `TaskPlan<Obstacle>` (`plan.effect` for `plan.placed.unwrap()`; a pull's is the obstacle where it
+  stood), `handover` `TaskPlan<Handed>` (`effect.held`, `effect.meeting` for `held` and
+  `meeting`). Code that handles plans of several tasks takes `TaskPlan<E>`. In Python one
+  `TaskPlan` class, its `effect` a `Held`, `Placed`, `Obstacle` or `Handed`; in miru `GripPlan`,
+  `GripPlans` and `GripOutcome` take the effect's type.
 
 ### Removed
 

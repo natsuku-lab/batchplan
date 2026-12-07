@@ -57,8 +57,8 @@ pub struct Hold {
     /// hold, as [`Robot::relock`] takes them: the fingers opened only as far as the grasp has room
     /// for, as a rim between walls lets them ([`Grasp::opening`](crate::Grasp::opening)). A joint
     /// that carries a hand (a torso) is refused. A call's holds are grouped by these, a relocked
-    /// robot for each group, and each plan's [`TaskPlan::held`] starts with its hold's (overwrite
-    /// them with where the fingers closed). Empty: as loaded.
+    /// robot for each group, and each pick's plan's hold ([`TaskPlan::effect`]) starts with its
+    /// hold's (overwrite them with where the fingers closed). Empty: as loaded.
     pub locked: HashMap<String, f32>,
     /// What the caller holds against this hold, in any unit (0 by default): a task's plans come
     /// least cost first, the quickest among equals. It does not change the order holds are tried
@@ -104,7 +104,7 @@ pub struct Release {
     /// How far the object drops once let go, in meters along world −z, to where it is expected
     /// to rest at the same attitude: 0, it is set down there. Finite and not negative. The move
     /// away is checked against an enclosure of the object through that drop
-    /// ([`TaskPlan::falling`]), and [`TaskPlan::placed`] is where it lands; the caller verifies
+    /// ([`Placed::falling`]), and [`Placed::object`] is where it lands; the caller verifies
     /// where it settled. [`falls_into`](crate::falls_into) gives the drop it found.
     pub drop: f32,
     /// What the caller holds against this release, as [`Hold::cost`]; finite.
@@ -179,7 +179,7 @@ pub struct Pick {
     /// at the grasp, where each hand's fingers may touch the object. The move in is `hand`'s
     /// straight move in, the second waiting where its own begins, then the second's, `hand`
     /// waiting at its grasp, with a rest between; the lift is `hand`'s, the second kept at its
-    /// grasp ([`ToolPath::holding`]), and [`TaskPlan::held`] names it in [`Held::also`].
+    /// grasp ([`ToolPath::holding`]), and the plan's hold names it in [`Held::also`].
     pub also: Option<HandGrasps>,
     /// How far back along its own z axis the hand begins to move in to a grasp (meters).
     pub approach: f32,
@@ -203,8 +203,9 @@ pub struct Pick {
     pub enough: Option<usize>,
     /// What it picks weighs, with its `parts`, in the frame of the shape it lifts (`body`'s, or the
     /// obstacle's), for a robot that keeps torque limits
-    /// ([`RobotOptions::torque`](crate::RobotOptions::torque)): the move away carries it, and [`TaskPlan::held`] gives it as [`Held::payload`]. `None`: it
-    /// weighs nothing, and the arm keeps its own limits only.
+    /// ([`RobotOptions::torque`](crate::RobotOptions::torque)): the move away carries it, and the
+    /// plan's hold ([`TaskPlan::effect`]) gives it as [`Held::payload`]. `None`: it weighs
+    /// nothing, and the arm keeps its own limits only.
     pub payload: Option<Inertial>,
     /// What other hands hold through the task ([`Held`]s, as a problem's `holding`), each checked
     /// as part of the robot at every step: empty, nothing. A call runs the tasks that hold alike
@@ -360,7 +361,7 @@ pub struct Place {
     /// goes. They wait there through the moves in and away. None keeps them where `start` has
     /// them. Where two hands hold the object, only the joints neither moves count.
     pub idle: Option<Vec<f32>>,
-    /// What the hand holds, and how: a pick's [`TaskPlan::held`]. Where another hand holds it
+    /// What the hand holds, and how: a pick's [`TaskPlan::effect`]. Where another hand holds it
     /// too ([`Held::also`], one other), the start has both at their grasps, IK solves both at
     /// once where the object is let go of, and the move in is `held.hand`'s straight move with
     /// the other kept at its grasp ([`ToolPath::holding`]); both grippers open at its end, and
@@ -378,7 +379,7 @@ pub struct Place {
     pub retreat: f32,
     /// Values the fingers may open to where the hand lets go, each as [`Held::locked`] names
     /// them, in the order preferred: a pose lets go at the first with which the hand, where it
-    /// lets go and on its move away, is clear, and its plan says which ([`TaskPlan::opening`]).
+    /// lets go and on its move away, is clear, and its plan says which ([`Placed::opening`]).
     /// The release is then solved with the fingers where they hold the object, not where the
     /// robot was loaded with them, so a hand can set an object down where it has no room to open
     /// all the way. Joints an opening does not name are where the robot was loaded with them,
@@ -405,7 +406,7 @@ pub struct Place {
     /// place, whatever `idle` says of it, so what the object is set on stays where it is: a
     /// torso both arms hang from does not move. None: the object is set on nothing a hand holds.
     /// A hand of `held` cannot hold it too, and two hands do not set their object on it, nor one
-    /// an object that carries others. The plan's [`TaskPlan::held`] is this hold carrying the
+    /// an object that carries others. The plan's [`Placed::onto`] is this hold carrying the
     /// object where it is set down.
     pub onto: Option<Held>,
     /// Where the hands must stay along the transit ([`HandConstraint`]), as a cup carried upright
@@ -547,10 +548,13 @@ const STEPS: [TaskStep; 6] = [
     TaskStep::Transit,
 ];
 
-/// A task's motions by one candidate.
+/// A task's motions by one candidate, and what they change (`effect`): a pick's is what the hand
+/// then holds ([`Held`]), a place's where the object was set down ([`Placed`]), a turn's or a
+/// pull's the object where the move away leaves it ([`Obstacle`]), a handover's what the taker
+/// holds and where ([`Handed`](crate::Handed)).
 #[derive(Clone, Debug)]
 #[non_exhaustive]
-pub struct TaskPlan {
+pub struct TaskPlan<E> {
     /// The candidate: its index among the task's grasps or releases (for a pick by two hands,
     /// its pairs, [`Pick::also`]).
     pub candidate: usize,
@@ -564,51 +568,52 @@ pub struct TaskPlan {
     /// a handover the taker's closes, then the giver's opens. Two hands that pick up an object
     /// together move in one after the other, and both grippers close at its end.
     pub approach: Trajectory,
-    /// After a [`turn`], the hand turning the object, the fingers closed on it, from where the
-    /// move in ends to where the move away starts. Open the gripper after it. None for the rest.
-    pub turn: Option<Trajectory>,
-    /// A [`pull`]'s straight draw from the grasp, with the fingers closed. Open them at its end.
-    pub pull: Option<Box<Trajectory>>,
+    /// A turn's or a pull's stroke, from where the move in ends to where the move away starts:
+    /// the hand turning the object ([`turn`]) or drawing it along its line ([`pull`]), the fingers
+    /// closed on it. Open the gripper after it. Every turn's and pull's plan has one; a pick's, a
+    /// place's and a handover's none.
+    pub stroke: Option<Trajectory>,
     /// The straight move away: holding the object after a pick; the giver's after a handover.
     pub depart: Trajectory,
-    /// After a pick, what the hand holds; after a handover, what the taker holds. After a place
-    /// onto what another hand holds ([`Place::onto`]), that hold as it is now: its
-    /// [`Held::carries`] with the object and its parts ([`Held::parts`]) appended, where the plan
-    /// sets them down in the frame of what holds it (whose pose is
-    /// `robot.ee_pose(q, onto.hand).mul_pose(onto.grasp.inverse())` where the hand lets go), less
-    /// the release's drop. Every call after that holds it carries the object.
-    pub held: Option<Held>,
-    /// After a place, the object where it was set down, to add to the world; after a turn, the
-    /// object where the turn leaves it, to put in the world in its place, or where it stood where
-    /// it stays ([`Turn::stays`]). After a place onto what another hand holds, it rides there
-    /// too ([`TaskPlan::held`]): leave it out of a world for a call that holds that.
-    pub placed: Option<Obstacle>,
-    /// After a place of an object of several shapes ([`Held::parts`]) or one that carries others
-    /// ([`Held::carries`]), each of its parts and then each of those where it then stands, in the
-    /// world's frame and in their order, to add to the world with `placed`. Empty for every other
-    /// plan.
-    pub carried: Vec<Obstacle>,
-    /// For a place with a positive fall, the released object as checked during departure: the
-    /// object and then each of its parts ([`Held::parts`]), each enclosing it where it is let go,
-    /// where it lands and the way between. Check the follower against these obstacles with the
-    /// releasing fingers allowed to touch them. Empty for every other plan.
-    pub falling: Vec<Obstacle>,
-    /// After a place that says how far its hand may open ([`Place::open`]), which of those the
-    /// hand lets go at and moves away with, by index.
-    pub opening: Option<usize>,
-    /// After a handover, the object's pose where it changed hands, in the robot's frame.
-    pub meeting: Option<Pose>,
+    /// What the task changed.
+    pub effect: E,
 }
 
-impl TaskPlan {
-    /// Its motions in the order they run: the transit if it has one, the move in, the turn if it
-    /// has one, or the draw for a pull, then the move away.
+/// Where a place left the object it set down: the plan's effect ([`TaskPlan::effect`]).
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Placed {
+    /// The object where it was set down, to add to the world. After a place onto what another
+    /// hand holds, it rides there ([`Placed::onto`]): leave it out of a world for a call that
+    /// holds that.
+    pub object: Obstacle,
+    /// For an object of several shapes ([`Held::parts`]) or one that carries others
+    /// ([`Held::carries`]), each of its parts and then each of those where it then stands, in the
+    /// world's frame and in their order, to add to the world with `object`: empty for the rest.
+    pub carried: Vec<Obstacle>,
+    /// For a release with a positive drop ([`Release::drop`]), the released object as the move
+    /// away is checked against it: the object and then each of its parts, each enclosing it where
+    /// it is let go, where it lands and the way between. Check the follower against these with
+    /// the releasing fingers allowed to touch them. Empty for a release without a drop.
+    pub falling: Vec<Obstacle>,
+    /// For a place that says how far its hand may open ([`Place::open`]), which of those the hand
+    /// lets go at and moves away with, by index; none for one that names none.
+    pub opening: Option<usize>,
+    /// For a place onto what another hand holds ([`Place::onto`]), that hold as it is now: its
+    /// [`Held::carries`] with the object and its parts appended, where the plan sets them down in
+    /// the frame of what holds it (whose pose is
+    /// `robot.ee_pose(q, onto.hand).mul_pose(onto.grasp.inverse())` where the hand lets go), less
+    /// the release's drop. Every call after that holds it carries the object. None for a place
+    /// onto nothing a hand holds.
+    pub onto: Option<Held>,
+}
+
+impl<E> TaskPlan<E> {
+    /// Its motions in the order they run: the transit if it has one, the move in, the stroke if
+    /// it has one, then the move away.
     pub fn motions(&self) -> impl Iterator<Item = &Trajectory> {
         let transit = self.transit.iter().chain([&self.approach]);
-        transit
-            .chain(self.turn.iter())
-            .chain(self.pull.as_deref())
-            .chain([&self.depart])
+        transit.chain(self.stroke.iter()).chain([&self.depart])
     }
 
     /// Seconds its motions take, one after another.
@@ -778,7 +783,7 @@ impl fmt::Display for TaskFailure {
 
 /// A task's answer: the motions of every candidate that got through, least cost first and the
 /// quickest among equals ([`TaskPlan::cost`]), never none; or where each candidate stopped.
-pub(crate) type Outcome = std::result::Result<Vec<TaskPlan>, TaskFailure>;
+pub(crate) type Outcome<E> = std::result::Result<Vec<TaskPlan<E>>, TaskFailure>;
 
 /// Picks up each task's object, trying each of its grasps. IK solves at the grasp, where the
 /// fingers ([`Robot::finger_links`], or the hand's links if it has none) may touch the object, and
@@ -791,7 +796,7 @@ pub fn pick(
     worlds: &Worlds,
     tasks: &[Pick],
     o: &TaskOptions,
-) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
+) -> Result<Vec<std::result::Result<Vec<TaskPlan<Held>>, TaskFailure>>> {
     let corrected = device
         .robot()
         .correct_starts(tasks, "task", |t| &t.start, |t| &mut t.start)?;
@@ -809,13 +814,13 @@ pub fn pick(
 /// Each task's plans by its grasps, as [`Pick::enough`] and [`Hold::locked`] say how a pick's are
 /// tried, `each` ([`picked`] or [`articulated`]) running checked tasks with some of their grasps
 /// that keep the robot's locked joints as its device's robot has them.
-fn by_grasps<T: Gripping>(
+fn by_grasps<T: Gripping, E: Send>(
     device: &Device,
     worlds: &Worlds,
     tasks: &[T],
     o: &TaskOptions,
-    each: impl Fn(&Device, &Worlds, &[T], &TaskOptions) -> Result<Vec<Outcome>> + Sync,
-) -> Result<Vec<Outcome>> {
+    each: impl Fn(&Device, &Worlds, &[T], &TaskOptions) -> Result<Vec<Outcome<E>>> + Sync,
+) -> Result<Vec<Outcome<E>>> {
     device.check_worlds(worlds)?;
     let whole = |t: &T| t.plans_wanted().is_none() && t.holds().iter().all(|h| h.locked.is_empty());
     if tasks.iter().all(whole) {
@@ -845,7 +850,7 @@ fn by_grasps<T: Gripping>(
                 }
             }
         }
-        let results: Vec<Vec<Outcome>> = device.in_turns(&mut groups, |_, group| {
+        let results: Vec<Vec<Outcome<E>>> = device.in_turns(&mut groups, |_, group| {
             let mine: Vec<T> = group
                 .tasks
                 .iter()
@@ -858,7 +863,7 @@ fn by_grasps<T: Gripping>(
                 each(&relocked, worlds, &mine, o)
             }
         })?;
-        let mut wave: Vec<Wave> = tasks.iter().map(|_| Wave::default()).collect();
+        let mut wave: Vec<Wave<E>> = tasks.iter().map(|_| Wave::default()).collect();
         for (group, result) in groups.iter().zip(results) {
             for ((i, grasps), outcome) in group.tasks.iter().zip(result) {
                 wave[*i].take(outcome, |k| grasps[k]);
@@ -871,20 +876,24 @@ fn by_grasps<T: Gripping>(
 
 /// What some of a task's candidates came to: the plans of those that got through, and where the
 /// others stopped where none did, each numbered as the task's candidates are.
-#[derive(Default)]
-struct Wave {
-    plans: Vec<TaskPlan>,
+struct Wave<E> {
+    plans: Vec<TaskPlan<E>>,
     stops: Vec<(usize, CandidateStop)>,
 }
 
-impl Wave {
+impl<E> Default for Wave<E> {
+    fn default() -> Self {
+        Self {
+            plans: vec![],
+            stops: vec![],
+        }
+    }
+}
+
+impl<E> Wave<E> {
     /// Adds the `outcome` of a call given some of the task's candidates, the call's `k`th being
     /// the task's `numbered(k)`th.
-    fn take(
-        &mut self,
-        outcome: std::result::Result<Vec<TaskPlan>, TaskFailure>,
-        numbered: impl Fn(usize) -> usize,
-    ) {
+    fn take(&mut self, outcome: Outcome<E>, numbered: impl Fn(usize) -> usize) {
         match outcome {
             Ok(found) => self.plans.extend(found.into_iter().map(|plan| TaskPlan {
                 candidate: numbered(plan.candidate),
@@ -905,12 +914,12 @@ impl Wave {
 /// (none for a task that has enough) and says what they came to. A task's plans are the first
 /// that many in its candidates' order, least cost first and the quickest among equals
 /// ([`by_cost`]); one without a plan has tried every candidate, and says where each stopped.
-fn in_waves(
+fn in_waves<E>(
     counts: &[usize],
     enough: &[Option<usize>],
-    mut tried: impl FnMut(&[Range<usize>]) -> Result<Vec<Wave>>,
-) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
-    let mut plans: Vec<Vec<TaskPlan>> = counts.iter().map(|_| vec![]).collect();
+    mut tried: impl FnMut(&[Range<usize>]) -> Result<Vec<Wave<E>>>,
+) -> Result<Vec<Outcome<E>>> {
+    let mut plans: Vec<Vec<TaskPlan<E>>> = counts.iter().map(|_| vec![]).collect();
     let mut stops: Vec<Vec<Option<CandidateStop>>> =
         counts.iter().map(|&count| vec![None; count]).collect();
     // How many of each task's candidates have been tried, and how many more a task that wants
@@ -964,7 +973,7 @@ const FEW: usize = 32;
 
 /// The order a task's plans come back in: least cost first, the quickest among equals, and of
 /// those as quick, in the order they came.
-fn by_cost(a: &TaskPlan, b: &TaskPlan) -> std::cmp::Ordering {
+fn by_cost<E>(a: &TaskPlan<E>, b: &TaskPlan<E>) -> std::cmp::Ordering {
     let cost = a.cost.partial_cmp(&b.cost);
     cost.expect("costs are checked finite")
         .then_with(|| a.duration().total_cmp(&b.duration()))
@@ -1089,7 +1098,7 @@ fn picked(
     worlds: &Worlds,
     tasks: &[Pick],
     o: &TaskOptions,
-) -> Result<Vec<Outcome>> {
+) -> Result<Vec<Outcome<Held>>> {
     let robot = device.robot();
     let mut candidates = vec![];
     for (t, task) in tasks.iter().enumerate() {
@@ -1226,7 +1235,7 @@ fn picked(
         tasks.len(),
         &candidates,
         o,
-        |c| (Some(picked(c)), None, tasks[c.task].grasps[c.index].cost),
+        |c| (picked(c), tasks[c.task].grasps[c.index].cost),
         // What it picks weighs on the move away.
         |c| Ok([None, None, picked(c).carried(robot)?]),
     )?;
@@ -1237,23 +1246,23 @@ fn picked(
 /// go, holding the object, which may touch what it is set on there and on the move in, run backward
 /// from there. Run transit and approach holding the object, open the gripper, then follow the
 /// departure. The releasing fingers may touch the object. When a fall is specified, check the
-/// follower against the returned `falling` obstacle through departure. Verify the expected landing
-/// in `placed` after release. If the task specifies [`Place::open`], the solver keeps the fingers
+/// follower against the plan's `falling` obstacles through departure ([`Placed`]). Verify the
+/// expected landing at its `object` after release. If the task specifies [`Place::open`], the solver keeps the fingers
 /// at the holding aperture until release, then backs off at the first clear opening
-/// ([`TaskPlan::opening`]): open the gripper that far, and follow the departure on the robot
+/// ([`Placed::opening`]): open the gripper that far, and follow the departure on the robot
 /// relocked there. A task that says how many plans will do ([`Place::enough`]) tries its releases
 /// in their order until that many have got through. `device` is the robot's without the object;
 /// each task's `held` is attached to it here. What two hands hold ([`Held::also`]) they set down
 /// together ([`Place::held`]), the transit keeping both at their grasps. What the object carries
 /// ([`Held::carries`]) is set down with it: the move away's world has each where it then stands,
-/// which no hand may touch, and the plan says where ([`TaskPlan::carried`]). A place onto what
-/// another hand holds ([`Place::onto`]) gives that hold carrying the object ([`TaskPlan::held`]).
+/// which no hand may touch, and the plan says where ([`Placed::carried`]). A place onto what
+/// another hand holds ([`Place::onto`]) gives that hold carrying the object ([`Placed::onto`]).
 pub fn place(
     device: &Device,
     worlds: &Worlds,
     tasks: &[Place],
     o: &TaskOptions,
-) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
+) -> Result<Vec<std::result::Result<Vec<TaskPlan<Placed>>, TaskFailure>>> {
     let corrected = device
         .robot()
         .correct_starts(tasks, "task", |t| &t.start, |t| &mut t.start)?;
@@ -1277,7 +1286,7 @@ fn set_down(
     tasks: &[Place],
     numbers: &[usize],
     o: &TaskOptions,
-) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
+) -> Result<Vec<Outcome<Placed>>> {
     device.check_worlds(worlds)?;
     let robot = device.robot();
     check_options(o)?;
@@ -1413,7 +1422,7 @@ fn tried(
     tasks: &[Place],
     o: &TaskOptions,
     onto: Option<&Onto<'_>>,
-) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
+) -> Result<Vec<Outcome<Placed>>> {
     if tasks.iter().all(|t| t.enough.is_none()) {
         return placed(device, worlds, tasks, o, onto);
     }
@@ -1428,7 +1437,7 @@ fn tried(
         });
         let some: Vec<Place> = some.collect();
         let result = placed(device, worlds, &some, o, onto)?;
-        let mut wave: Vec<Wave> = tasks.iter().map(|_| Wave::default()).collect();
+        let mut wave: Vec<Wave<Placed>> = tasks.iter().map(|_| Wave::default()).collect();
         for (&i, outcome) in going.iter().zip(result) {
             wave[i].take(outcome, |k| next[i].start + k);
         }
@@ -1444,7 +1453,7 @@ fn placed(
     tasks: &[Place],
     o: &TaskOptions,
     onto: Option<&Onto<'_>>,
-) -> Result<Vec<Outcome>> {
+) -> Result<Vec<Outcome<Placed>>> {
     let robot = device.robot();
     // A device holding each task's object, built in parallel; tasks holding theirs alike share one.
     // Every step below runs each holder's candidates as a batch of their own, as many holders
@@ -1874,40 +1883,48 @@ fn placed(
         at.position.z -= release.drop;
         at
     };
+    // The object's shapes where it lands, and the hold it leaves set on what another hand holds.
+    let lands = |c: &Candidate| {
+        let release = tasks[c.task].releases[c.index];
+        let shapes: Vec<Obstacle> = tasks[c.task].held.shapes_at(landing(release)).collect();
+        let onto = onto.map(|onto| onto.carrying(robot, &c.grasped, &shapes));
+        (shapes, onto)
+    };
     let leaves = |c: &Candidate| {
         let t = &tasks[c.task];
         let release = t.releases[c.index];
-        let shapes: Vec<Obstacle> = t.held.shapes_at(landing(release)).collect();
-        let held = onto.map(|onto| onto.carrying(robot, &c.grasped, &shapes));
-        (held, Some(shapes[0].clone()), release.cost)
+        let (shapes, onto) = lands(c);
+        let falling = match release.drop > 0.0 {
+            true => (t.held.shapes_at(release.pose))
+                .map(|s| s.falling(release.drop))
+                .collect(),
+            false => vec![],
+        };
+        let mut shapes = shapes.into_iter();
+        let object = shapes
+            .next()
+            .expect("an object's shapes begin with its own");
+        let carried = shapes.chain(t.held.carried_at(landing(release))).collect();
+        let placed = Placed {
+            object,
+            carried,
+            falling,
+            opening: c.opening,
+            onto,
+        };
+        (placed, release.cost)
     };
     // What it sets down weighs on the transit and the move in, and what it leaves held, on the
     // move away.
     let carrying = |c: &Candidate| {
         let carried = tasks[c.task].held.carried(robot)?;
-        let after = match leaves(c).0 {
+        let after = match lands(c).1 {
             Some(held) => held.carried(robot)?,
             None => None,
         };
         Ok([carried, carried, after])
     };
-    let mut outcomes = choose(device, tasks.len(), &candidates, o, leaves, carrying)?;
-    for (task, outcome) in tasks.iter().zip(&mut outcomes) {
-        if let Ok(plans) = outcome {
-            for plan in plans {
-                let release = task.releases[plan.candidate];
-                if release.drop > 0.0 {
-                    let released = task.held.shapes_at(release.pose);
-                    plan.falling = released.map(|s| s.falling(release.drop)).collect();
-                }
-                let parts = task.held.shapes_at(landing(release)).skip(1);
-                plan.carried = parts
-                    .chain(task.held.carried_at(landing(release)))
-                    .collect();
-            }
-        }
-    }
-    Ok(outcomes)
+    choose(device, tasks.len(), &candidates, o, leaves, carrying)
 }
 
 /// [`place`] where tasks set their objects on what other hands hold ([`Place::onto`]): the tasks
@@ -1918,7 +1935,7 @@ fn onto_held(
     worlds: &Worlds,
     tasks: &[Place],
     o: &TaskOptions,
-) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
+) -> Result<Vec<Outcome<Placed>>> {
     let robot = device.robot();
     let supports: Vec<&[Held]> = tasks.iter().map(|t| t.onto.as_slice()).collect();
     let groups = held::by_hold(device, worlds, &supports, |on, set_on| {
@@ -2939,17 +2956,17 @@ pub(crate) fn transit(
 }
 
 /// Each task's candidates that passed every step, timed, least cost first and the quickest among
-/// equals ([`by_cost`]), with what they leave held and placed and what each costs (`leaves`); or
-/// where each candidate stopped. `carrying` gives what the transit, the move in and the move away
-/// carry as mass ([`Held::carried`]).
-pub(crate) fn choose(
+/// equals ([`by_cost`]), with what each changes and costs (`leaves`); or where each candidate
+/// stopped. `carrying` gives what the transit, the move in and the move away carry as mass
+/// ([`Held::carried`]).
+pub(crate) fn choose<E: Clone + Send>(
     device: &Device,
     tasks: usize,
     candidates: &[Candidate],
     o: &TaskOptions,
-    leaves: impl Fn(&Candidate) -> (Option<Held>, Option<Obstacle>, f32) + Sync,
+    leaves: impl Fn(&Candidate) -> (E, f32) + Sync,
     carrying: impl Fn(&Candidate) -> Result<[Option<Carried>; 3]> + Sync,
-) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
+) -> Result<Vec<Outcome<E>>> {
     let robot = device.robot();
     let complete: Vec<&Candidate> = candidates
         .iter()
@@ -2958,7 +2975,7 @@ pub(crate) fn choose(
     // A robot holding an object keeps its joints and their limits, so the bare robot times every
     // motion, carrying the object's mass where it keeps torque limits. Timing is most of what is
     // left to do, so the device's threads share it.
-    let time = |c: &&Candidate| -> Result<TaskPlan> {
+    let time = |c: &&Candidate| -> Result<TaskPlan<E>> {
         let [on_transit, on_approach, on_depart] = carrying(c)?;
         // The cap on the straight moves; with `tool_speed_near`, it holds near the hand's
         // position at `q`.
@@ -2984,7 +3001,7 @@ pub(crate) fn choose(
                     Trajectory::capped(robot, path, 1.0, &caps, carried)
                 }
             };
-        let (held, placed, cost) = leaves(c);
+        let (effect, cost) = leaves(c);
         Ok(TaskPlan {
             candidate: c.index,
             cost,
@@ -2999,21 +3016,16 @@ pub(crate) fn choose(
                 false => None,
             },
             approach: capped(&c.approach, c.hand, in_end, on_approach.as_ref())?,
-            turn: None,
-            pull: None,
+            stroke: None,
             depart: capped(&c.depart, c.away_hand(), away_start, on_depart.as_ref())?,
-            held,
-            placed,
-            carried: vec![],
-            falling: vec![],
-            opening: c.opening,
-            meeting: c.giver.as_ref().map(|g| g.meeting),
+            effect,
         })
     };
-    let timed: Vec<Result<TaskPlan>> = device.install(|| complete.par_iter().map(time).collect());
+    let timed: Vec<Result<TaskPlan<E>>> =
+        device.install(|| complete.par_iter().map(time).collect());
     // A candidate whose motions no timing keeps within the limits (a torque gravity alone breaks)
     // stops there, as one that fails a step does.
-    let mut plans: Vec<Vec<TaskPlan>> = vec![vec![]; tasks];
+    let mut plans: Vec<Vec<TaskPlan<E>>> = vec![vec![]; tasks];
     for (c, plan) in complete.iter().zip(timed) {
         match plan {
             Ok(plan) => plans[c.task].push(plan),
@@ -3448,16 +3460,16 @@ impl Turn {
 /// fingers alone free to touch it, and nothing checks the part's sweep. Through the reach and
 /// the move in the fingers may touch the object, and nothing else of the robot may; the move
 /// away goes back along the hand's z axis from where the turn ends, the fingers free to touch
-/// the object where the turn leaves it ([`TaskPlan::placed`]). The turn is timed with the hand
-/// under [`TaskOptions::tool_speed`] all along. Run the transit and the approach, close the
-/// gripper, run the turn, open the gripper, then run the departure, and put `placed` in the world
-/// in the object's place.
+/// the object where the turn leaves it, the plan's effect ([`TaskPlan::effect`]). The turn is
+/// timed with the hand under [`TaskOptions::tool_speed`] all along. Run the transit and the
+/// approach, close the gripper, run the turn ([`TaskPlan::stroke`]), open the gripper, then run
+/// the departure, and put the effect in the world in the object's place.
 pub fn turn(
     device: &Device,
     worlds: &Worlds,
     tasks: &[Turn],
     o: &TaskOptions,
-) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
+) -> Result<Vec<std::result::Result<Vec<TaskPlan<Obstacle>>, TaskFailure>>> {
     let corrected = device
         .robot()
         .correct_starts(tasks, "task", |t| &t.start, |t| &mut t.start)?;
@@ -3478,13 +3490,14 @@ pub fn turn(
 /// straight segment with constant hand orientation, to the task's signed distance along the
 /// world direction. The whole draw must succeed. A stop during it reports signed meters in
 /// [`CandidateStop::pulled`]. The task's contact obstacle stays in the world for each stage.
-/// Close the gripper after the approach and open it after [`TaskPlan::pull`].
+/// Close the gripper after the approach and open it after the draw ([`TaskPlan::stroke`]). The
+/// plan's effect is the obstacle where it stood ([`TaskPlan::effect`]).
 pub fn pull(
     device: &Device,
     worlds: &Worlds,
     tasks: &[Pull],
     o: &TaskOptions,
-) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
+) -> Result<Vec<std::result::Result<Vec<TaskPlan<Obstacle>>, TaskFailure>>> {
     let corrected = device
         .robot()
         .correct_starts(tasks, "task", |t| &t.start, |t| &mut t.start)?;
@@ -3628,7 +3641,7 @@ fn articulate<T: Articulated>(
     tasks: &[T],
     numbers: &[usize],
     o: &TaskOptions,
-) -> Result<Vec<Outcome>> {
+) -> Result<Vec<Outcome<Obstacle>>> {
     check_options(o)?;
     let robot = device.robot();
     let mut checked = vec![];
@@ -3704,7 +3717,7 @@ fn articulated(
     worlds: &Worlds,
     tasks: &[Articulation<'_>],
     o: &TaskOptions,
-) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
+) -> Result<Vec<Outcome<Obstacle>>> {
     let robot = device.robot();
     let n = robot.dof();
     let pull = tasks
@@ -3961,17 +3974,14 @@ fn articulated(
         tasks.len(),
         &candidates,
         o,
-        |c| {
-            let cost = tasks[c.task].grasps[c.index].cost;
-            (None, (!pull).then(|| placed[id(c)].clone()), cost)
-        },
+        |c| (placed[id(c)].clone(), tasks[c.task].grasps[c.index].cost),
         // What the hand turns or pulls stays where it is fixed.
         |_| Ok([None; 3]),
     )?;
     // Each plan's turn, timed with the hand under the tool speed all along it, which the hand
     // holds the object through, the plans then in their order again ([`by_cost`]); and how far
     // each stop at the turn got.
-    let mut plans: Vec<(usize, &mut TaskPlan)> = vec![];
+    let mut plans: Vec<(usize, &mut TaskPlan<Obstacle>)> = vec![];
     for (t, outcome) in outcomes.iter_mut().enumerate() {
         match outcome {
             Ok(found) => plans.extend(found.iter_mut().map(|plan| (t, plan))),
@@ -3991,7 +4001,7 @@ fn articulated(
             }
         }
     }
-    let timed = |(t, plan): &mut (usize, &mut TaskPlan)| -> Result<()> {
+    let timed = |(t, plan): &mut (usize, &mut TaskPlan<Obstacle>)| -> Result<()> {
         let tried = chosen[first[*t] + plan.candidate].expect("a plan's grasp has its try");
         let cap = HandSpeed {
             hand: tasks[*t].hand,
@@ -4008,11 +4018,7 @@ fn articulated(
                 ..Timing::default()
             },
         )?;
-        if pull {
-            plan.pull = Some(Box::new(trajectory));
-        } else {
-            plan.turn = Some(trajectory);
-        }
+        plan.stroke = Some(trajectory);
         Ok(())
     };
     device.install(|| plans.par_iter_mut().try_for_each(timed))?;
@@ -4197,7 +4203,7 @@ fn by_pairs(
     tasks: &[Pick],
     numbers: &[usize],
     o: &TaskOptions,
-) -> Result<Vec<Outcome>> {
+) -> Result<Vec<Outcome<Held>>> {
     let paired: Vec<Pick> = numbers
         .iter()
         .zip(tasks)

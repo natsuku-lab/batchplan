@@ -33,7 +33,7 @@ value_class! {
 tuple_field!(batchplan::Grip);
 
 value_class! {
-    /// An object a hand holds, or several hands together: `TaskPlan.held` after a pick, and what
+    /// An object a hand holds, or several hands together: a pick's `TaskPlan.effect`, and what
     /// `PlanProblem.holding`, `IkProblem.holding` and `ToolPath.holding` take.
     Held(batchplan::Held) {
         /// The hand holding it: with several, the one whose frame the object is fixed to.
@@ -67,7 +67,7 @@ value_class! {
         parts: Vec<batchplan::Obstacle>,
         /// What rides on the object, set on or into it: each a shape placed in the object's
         /// frame. Every call that holds the object checks them as part of it. A place onto what
-        /// another hand holds gives that hold with its object added (`TaskPlan.held`). Empty:
+        /// another hand holds gives that hold with its object added (`Placed.onto`). Empty:
         /// nothing.
         carries: Vec<batchplan::Obstacle>,
         /// Its mass in its own frame, with what it carries (`Inertial`), for a robot that keeps

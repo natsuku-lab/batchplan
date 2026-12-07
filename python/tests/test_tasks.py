@@ -59,8 +59,10 @@ def test_a_picked_box_is_carried_and_set_down(tasks_robot):
         np.testing.assert_allclose(grasped.position, at.position, atol=2e-3)
         lifted = tasks_robot.ee_pose(plan.depart.end)
         np.testing.assert_allclose(lifted.position, at.position + task.lift, atol=2e-3)
-        assert plan.held.hand == 0 and plan.held.grasp == grasp
-        attached = plan.held.attachment(tasks_robot)
+        held = plan.effect
+        assert isinstance(held, bp.Held) and plan.stroke is None
+        assert held.hand == 0 and held.grasp == grasp
+        attached = held.attachment(tasks_robot)
         assert attached.link == "ee_link", attached
         assert set(attached.touch_links) == set(tasks_robot.hand_links(0)), "it may touch the hand"
         motions = plan.transit.duration + plan.approach.duration + plan.depart.duration
@@ -88,25 +90,29 @@ def test_a_picked_box_is_carried_and_set_down(tasks_robot):
         # Set it down 20 cm along y, in the world without it.
         without = device.upload([bp.World([scene()[TABLE]])])
         spot = bp.Pose((0.45, 0.0, HALF[2]))
-        poses = bp.place_poses(plan.held.object, spot, 4)
+        poses = bp.place_poses(held.object, spot, 4)
         assert len(poses) == 2, "a box with unequal x and y sides sets down two ways"
-        place = bp.Place(0, plan.end, plan.held, poses, support=[TABLE])
+        place = bp.Place(0, plan.end, held, poses, support=[TABLE])
         placed = bp.place(device, without, [place])[0]
         assert isinstance(placed, tuple) and placed, f"{placed} on {device}"
-        np.testing.assert_allclose(placed[0].placed.pose.position, spot.position, atol=2e-3)
-        assert placed[0].carried == (), "nothing rode on the box"
+        match placed[0].effect:
+            case bp.Placed(object=object, carried=carried, onto=None):
+                np.testing.assert_allclose(object.pose.position, spot.position, atol=2e-3)
+                assert carried == (), "nothing rode on the box"
+            case other:
+                raise AssertionError(f"a place's effect is where it set the box down: {other}")
         assert [r.drop for r in place.releases] == [0.0, 0.0], "poses set it down there"
         costly = place.replace(releases=[bp.Release(p, cost=1.0) for p in poses])
         costed = bp.place(device, without, [costly])[0]
-        assert costed[0].cost == 1.0 and costed[0].falling == (), costed
+        assert costed[0].cost == 1.0 and costed[0].effect.falling == (), costed
         far = place.replace(releases=[bp.Pose((2.0, 0.0, HALF[2]))])
         assert isinstance(bp.place(device, without, [far])[0], bp.TaskFailure)
         with pytest.raises(bp.InputError, match="finite"):
             bp.place(device, without, [place.replace(releases=[bp.Release(spot, cost=math.nan)])])
         # It names no opening to let go at; with the loaded one named, its plan says so.
-        assert placed[0].opening is None
+        assert placed[0].effect.opening is None
         loaded = bp.place(device, without, [place.replace(open=[{}])])[0]
-        assert loaded[0].opening == 0
+        assert loaded[0].effect.opening == 0
 
         slow = bp.TaskOptions(tool_speed=0.02)
         lowered = bp.place(device, without, [place], slow)[0][0]
@@ -300,19 +306,20 @@ def test_a_bar_is_handed_from_one_arm_to_the_other():
     grasps = bp.grasps(bar, gripper_of(robot), bp.ShapeGraspOptions(along=0.75))
     picked = bp.pick(device, worlds, [bp.Pick(0, q, 1, grasps, support=[0])])
     plan = picked[0][0]
-    task = bp.Handover(robot, 1, plan.end, plan.held, 1)
-    meetings = bp.handover_poses(robot, plan.end, plan.held, 1)
+    task = bp.Handover(robot, 1, plan.end, plan.effect, 1)
+    meetings = bp.handover_poses(robot, plan.end, plan.effect, 1)
     assert task.meetings == meetings and len(meetings) > 10
     side_on = bp.MeetingOptions(tilts=[math.pi / 2])
-    tilted = bp.handover_poses(robot, plan.end, plan.held, 1, side_on)
+    tilted = bp.handover_poses(robot, plan.end, plan.effect, 1, side_on)
     assert tilted[: len(meetings)] == meetings and len(tilted) > len(meetings)
     handed = bp.handover(device, worlds, [task])
     plans = handed[0]
     assert len(plans) > 1, plans
     first = plans[0]
-    assert first.meeting == task.meetings[first.candidate // len(task.grasps)]
+    assert isinstance(first.effect, bp.Handed)
+    assert first.effect.meeting == task.meetings[first.candidate // len(task.grasps)]
     grasp = task.grasps[first.candidate % len(task.grasps)]
-    assert first.held.hand == 1 and first.held.grasp == grasp
+    assert first.effect.held.hand == 1 and first.effect.held.grasp == grasp
 
 
 def test_a_gripper_turns_widths_into_finger_joints_and_back(tasks_robot):
@@ -397,18 +404,18 @@ def test_a_knob_is_turned_in_place_and_a_screw_carries_a_pose(tasks_robot):
         assert isinstance(outcome, tuple) and outcome, f"{outcome} on {device}"
         plan = outcome[0]
         assert [m.duration for m in plan.motions] == [
-            m.duration for m in (plan.transit, plan.approach, plan.turn, plan.depart)
+            m.duration for m in (plan.transit, plan.approach, plan.stroke, plan.depart)
         ]
-        np.testing.assert_array_equal(plan.turn.start, plan.approach.end)
-        np.testing.assert_array_equal(plan.depart.start, plan.turn.end)
+        np.testing.assert_array_equal(plan.stroke.start, plan.approach.end)
+        np.testing.assert_array_equal(plan.depart.start, plan.stroke.end)
         # In place: about the hand's own z axis, which points down through the bar's middle.
         about = bp.Screw(at.position, (0.0, 0.0, -1.0))
         end = about.carry(at, math.pi / 2)
-        ended = tasks_robot.ee_pose(plan.turn.end)
+        ended = tasks_robot.ee_pose(plan.stroke.end)
         np.testing.assert_allclose(ended.position, at.position, atol=1e-3)
         assert abs(np.dot(ended.rotation, end.rotation)) > 1 - 1e-4
         np.testing.assert_allclose(
-            plan.placed.pose.rotation, (0.0, 0.0, -math.sqrt(0.5), math.sqrt(0.5)), atol=1e-6
+            plan.effect.pose.rotation, (0.0, 0.0, -math.sqrt(0.5), math.sqrt(0.5)), atol=1e-6
         )
         # A post where the fingers come halfway round stops the turn there, saying how far.
         post = bp.Obstacle.cuboid(
@@ -444,10 +451,9 @@ def test_a_drawer_is_drawn_along_the_signed_world_direction(tasks_robot):
     worlds = device.upload([bp.World([scene()[TABLE], handle])])
     result = bp.pull(device, worlds, [task])
     plan = result[0][0]
-    assert plan.pull is not None and plan.turn is None
-    assert len(plan.motions) == 4 and plan.held is None and plan.placed is None
+    assert len(plan.motions) == 4 and plan.effect.pose == handle.pose, "the handle where it stood"
     np.testing.assert_allclose(
-        tasks_robot.ee_pose(plan.pull.end).position, (0.42, 0.05, 0.02), atol=1e-3
+        tasks_robot.ee_pose(plan.stroke.end).position, (0.42, 0.05, 0.02), atol=1e-3
     )
     assert bp.TaskStep.Reach < bp.TaskStep.Pull < bp.TaskStep.Approach
     steps = ["Start", "Reach", "Turn", "Pull", "Approach", "Depart", "Transit"]
