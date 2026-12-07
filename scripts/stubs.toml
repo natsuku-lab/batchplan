@@ -3,6 +3,7 @@
 
 # The Rust types of the `Field`s written by hand: what a call takes (`in`) and a getter gives (`out`).
 [fields]
+"batchplan::Stroke" = { in = "Stroke", out = "Stroke" }
 "batchplan::Contact" = { in = "Contact", out = "Contact" }
 "batchplan::Goal" = { in = "ArrayLike | Pose | Iterable[Pose | None]", out = "NDArray[np.float32] | tuple[Pose | None, ...]" }
 "batchplan::JointTrajectory" = { in = "JointTrajectory", out = "JointTrajectory" }
@@ -24,8 +25,6 @@
 "Blocking.point" = "NDArray[np.float32]"
 "Body.at.return" = "tuple[Obstacle, ...]"
 "Body.shapes" = "tuple[Obstacle, ...]"
-"CandidateStop.plan" = "PlanFailure | None"
-"CandidateStop.why" = "ToolPathStop | None"
 "CollisionModel.assemble.parts" = "Iterable[tuple[str, CollisionModel]]"
 "CollisionModel.ignored_pairs.return" = "tuple[tuple[str, str], ...]"
 "Contact.SelfCollision.parts" = "tuple[RobotPart, RobotPart]"
@@ -159,9 +158,9 @@
 "SurfaceGraspOptions.order_for_turn.return" = "tuple[Grasp, ...]"
 "TaskFailure.candidates" = "tuple[CandidateStop, ...]"
 "TaskPlan.begin" = "NDArray[np.float32]"
-"TaskPlan.carried" = "tuple[Obstacle, ...]"
+"Placed.carried" = "tuple[Obstacle, ...]"
 "TaskPlan.end" = "NDArray[np.float32]"
-"TaskPlan.falling" = "tuple[Obstacle, ...]"
+"Placed.falling" = "tuple[Obstacle, ...]"
 "TaskPlan.motions" = "tuple[Trajectory, ...]"
 "Tick.state" = "JointState"
 "Tick.status" = "FollowStatus"
@@ -209,7 +208,6 @@
 "pick.return" = "list[tuple[TaskPlan, ...] | TaskFailure]"
 "place.return" = "list[tuple[TaskPlan, ...] | TaskFailure]"
 "place_poses.return" = "tuple[Pose, ...]"
-"pull.return" = "list[tuple[TaskPlan, ...] | TaskFailure]"
 "rest_failures.return" = "tuple[RestFailure | None, ...]"
 "rests_on.return" = "tuple[tuple[Rest, ...], ...]"
 "time.hand_speeds" = "Iterable[HandSpeed | Iterable[HandSpeed]] | None"
@@ -218,4 +216,16 @@
 "time.speed_scale" = "SupportsFloat | ArrayLike | None"
 "time.start" = "Iterable[StartMotion | None] | None"
 "time.return" = "tuple[Trajectory | Error, ...]"
-"turn.return" = "list[tuple[TaskPlan, ...] | TaskFailure]"
+"articulate.return" = "list[tuple[TaskPlan, ...] | TaskFailure]"
+"TaskPlan.effect" = "Held | Placed | Obstacle | None | Handed"
+"CandidateStop.contacts" = "tuple[Contact, ...]"
+"CandidateStop.Start.contacts" = "tuple[Contact, ...]"
+"CandidateStop.Reach.why" = "ToolPathStop"
+"CandidateStop.Turn.why" = "ToolPathStop"
+"CandidateStop.Pull.why" = "ToolPathStop"
+"CandidateStop.Approach.why" = "ToolPathStop"
+"CandidateStop.Depart.why" = "ToolPathStop"
+"CandidateStop.Transit.failure" = "PlanFailure"
+"Stroke.Turn.screw" = "Screw | None"
+"Stroke.Turn.support" = "Iterable[int]"
+"Stroke.Pull.direction" = "ArrayLike"

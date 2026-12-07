@@ -59,6 +59,8 @@ def test_a_typed_program_plans_times_and_picks() -> None:
     match stopped:
         case None:
             end = "the whole path"
+        case bp.ToolPathStop.Stationary():
+            end = str(stopped)
         case bp.ToolPathStop.Unreachable() | bp.ToolPathStop.Collision() | bp.ToolPathStop.Jump():
             end = str(stopped)
         case _:

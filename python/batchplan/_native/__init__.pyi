@@ -11,6 +11,100 @@ import builtins
 import numpy as np
 
 @final
+class Articulate:
+    """A hand moving one obstacle of its world on a joint by a grasp of it: turning it about a
+    line, as a knob, a cap, a lever or a valve's wheel turns, or drawing it along one, as a
+    drawer's handle draws (`Stroke`).
+    """
+    def __new__(
+        cls,
+        world: SupportsIndex,
+        start: ArrayLike,
+        object: SupportsIndex,
+        grasps: Iterable[Hold | Pose],
+        stroke: Stroke,
+        *,
+        transit_world: SupportsIndex | None = ...,
+        transit: bool = ...,
+        hand: SupportsIndex = ...,
+        approach: SupportsFloat = ...,
+        constraints: Iterable[HandConstraint] = ...,
+        enough: SupportsIndex | None = ...,
+        holding: Iterable[Held] = ...,
+    ) -> Self: ...
+    @property
+    def world(self) -> int:
+        """The world's index in the batch: the one the hand grips, moves the object and lets go
+        in, and the transit's unless `transit_world` names another.
+        """
+    @property
+    def transit_world(self) -> int | None:
+        """The world the start is checked and the transit planned in, where it is another: as
+        many obstacles as `world` has, in its order, shaped or touched otherwise.
+        """
+    @property
+    def start(self) -> NDArray[np.float32]:
+        """Where the robot starts, at rest."""
+    @property
+    def transit(self) -> bool:
+        """Whether the path from the start to where the move in begins is planned: `True`.
+        Without it the plans hold the moves in and away and the stroke alone (`TaskPlan.begin`
+        is where a way to them ends).
+        """
+    @property
+    def hand(self) -> int:
+        """The hand that moves it."""
+    @property
+    def object(self) -> int:
+        """The object by index. A distance grid can be gripped where it stays where it is (a
+        pull, or a turn that `stays`).
+        """
+    @property
+    def grasps(self) -> tuple[Hold, ...]:
+        """Ways of holding the object (`Hold`s, or poses held with the fingers as loaded), each
+        in the object's frame, as `Pick.grasps`; any one will do.
+        """
+    @property
+    def approach(self) -> float:
+        """How far back along its own z axis the hand begins to move in to a grasp, and moves
+        away to once it lets go (meters).
+        """
+    @property
+    def stroke(self) -> Stroke.Turn | Stroke.Pull:
+        """How the hand moves the object once it holds it: a `Stroke.Turn` or a `Stroke.Pull`."""
+    @property
+    def constraints(self) -> tuple[HandConstraint, ...]:
+        """Where the hands must stay along the transit, as a pick's."""
+    @property
+    def enough(self) -> int | None:
+        """How many plans will do, as `Pick.enough`: `None`, every grasp is tried."""
+    @property
+    def holding(self) -> tuple[Held, ...]:
+        """What other hands hold through the task (`Held`s, as a problem's `holding`), each
+        checked as part of the robot: empty, nothing. Tasks of a call that hold alike run as a
+        batch of their own.
+        """
+    @override
+    def __repr__(self) -> str: ...
+    def replace(
+        self,
+        *,
+        world: SupportsIndex = ...,
+        transit_world: SupportsIndex | None = ...,
+        start: ArrayLike = ...,
+        transit: bool = ...,
+        hand: SupportsIndex = ...,
+        object: SupportsIndex = ...,
+        grasps: Iterable[Hold | Pose] = ...,
+        approach: SupportsFloat = ...,
+        stroke: Stroke = ...,
+        constraints: Iterable[HandConstraint] = ...,
+        enough: SupportsIndex | None = ...,
+        holding: Iterable[Held] = ...,
+    ) -> Articulate:
+        """A copy with the fields given changed."""
+
+@final
 class AttachedObject:
     """An object fixed to one of a robot's links, for `Robot.attach`: checked as part of the
     robot, and never with `link` or `touch_links` (such as the fingers holding it).
@@ -111,49 +205,139 @@ class Bounds:
     def replace(self, *, lower_corner: ArrayLike = ..., upper_corner: ArrayLike = ...) -> Bounds:
         """A copy with the fields given changed."""
 
-@final
+@disjoint_base
 class CandidateStop:
-    """Where one candidate stopped, and why."""
+    """Where one candidate stopped, a class per step, and what stopped it there: `Start(contacts)`,
+    `Reach(why)`, `Turn(turned, why)`, `Pull(pulled, why)`, `Approach(why)`, `Depart(why)`,
+    `Constrained()`, `Transit(failure)` and `Timing()`. A `why` is a `ToolPathStop` (at the reach
+    never a jump; `Unreachable` there means IK missed even without the collision push), `turned`
+    how far the hand turned (radians, signed as the angle) and `pulled` how far it drew (meters)
+    from the configuration that got farthest, and a transit's `failure` a `PlanFailure`.
+    `Constrained()` is a move in that begins where the task's constraints break. A collision's
+    contacts number obstacles as the world of the step does, and name the object a place sets
+    down or a handover passes, and what rides on it or on what it is set on, as a `WorldPart`.
+    """
     @property
     def step(self) -> TaskStep:
         """The step it did not get past."""
     @property
-    def why(self) -> ToolPathStop.Unreachable | ToolPathStop.Collision | ToolPathStop.Jump | None:
-        """What stopped it there: a pose out of reach, a collision or a jump at the start, at IK and
-        at the straight moves; at the transit, a collision where the move in begins, which the
-        transit's world does not let it touch, or `None` where no plan was found (`plan` says why).
-        At `Reach`, `Unreachable` means IK missed even without the collision push. `None` at
-        `Timing`. A collision's `contacts` number obstacles as the world of the step does (the
-        task's, or on a place's move away its `depart_world`), and name the object a place sets
-        down or a handover passes, and what rides on it or on what it is set on, as a `WorldPart`.
-        """
-    @property
-    def plan(
-        self,
-    ) -> (
-        PlanFailure.StartCollides
-        | PlanFailure.GoalCollides
-        | PlanFailure.GoalUnreachable
-        | PlanFailure.NoPath
-        | PlanFailure.NoSpline
-        | PlanFailure.OutOfTime
-        | None
-    ):
-        """At `TaskStep.Transit`, where `why` is `None`: why the transit has no plan (a
-        `PlanFailure`).
-        """
-    @property
-    def turned(self) -> float | None:
-        """At `TaskStep.Turn`: how far the hand turned before it stopped (radians, signed as the
-        task's angle), from the configuration that turned it farthest. `None` at every other step.
-        """
-    @property
-    def pulled(self) -> float | None:
-        """At `TaskStep.Pull`, the planned part of the draw in signed meters."""
+    def contacts(self) -> tuple[Contact.World | Contact.SelfCollision, ...]:
+        """What collides where it stopped, nearest first: empty where no collision stopped it."""
     @override
     def __str__(self) -> str: ...
     @override
     def __repr__(self) -> str: ...
+    @final
+    class Start(CandidateStop):
+        __match_args__ = ("contacts",)
+        def __new__(cls, contacts: tuple[Contact, ...]) -> Self: ...
+        @property
+        @override
+        def contacts(self) -> tuple[Contact.World | Contact.SelfCollision, ...]: ...
+
+    @final
+    class Reach(CandidateStop):
+        __match_args__ = ("why",)
+        def __new__(cls, why: ToolPathStop) -> Self: ...
+        @property
+        def why(
+            self,
+        ) -> (
+            ToolPathStop.Stationary
+            | ToolPathStop.Unreachable
+            | ToolPathStop.Collision
+            | ToolPathStop.Jump
+        ): ...
+
+    @final
+    class Turn(CandidateStop):
+        __match_args__ = ("turned", "why")
+        def __new__(cls, turned: SupportsFloat, why: ToolPathStop) -> Self: ...
+        @property
+        def turned(self) -> float: ...
+        @property
+        def why(
+            self,
+        ) -> (
+            ToolPathStop.Stationary
+            | ToolPathStop.Unreachable
+            | ToolPathStop.Collision
+            | ToolPathStop.Jump
+        ): ...
+
+    @final
+    class Pull(CandidateStop):
+        __match_args__ = ("pulled", "why")
+        def __new__(cls, pulled: SupportsFloat, why: ToolPathStop) -> Self: ...
+        @property
+        def pulled(self) -> float: ...
+        @property
+        def why(
+            self,
+        ) -> (
+            ToolPathStop.Stationary
+            | ToolPathStop.Unreachable
+            | ToolPathStop.Collision
+            | ToolPathStop.Jump
+        ): ...
+
+    @final
+    class Approach(CandidateStop):
+        __match_args__ = ("why",)
+        def __new__(cls, why: ToolPathStop) -> Self: ...
+        @property
+        def why(
+            self,
+        ) -> (
+            ToolPathStop.Stationary
+            | ToolPathStop.Unreachable
+            | ToolPathStop.Collision
+            | ToolPathStop.Jump
+        ): ...
+
+    @final
+    class Depart(CandidateStop):
+        __match_args__ = ("why",)
+        def __new__(cls, why: ToolPathStop) -> Self: ...
+        @property
+        def why(
+            self,
+        ) -> (
+            ToolPathStop.Stationary
+            | ToolPathStop.Unreachable
+            | ToolPathStop.Collision
+            | ToolPathStop.Jump
+        ): ...
+
+    @final
+    class Constrained(CandidateStop):
+        __match_args__ = ()
+        def __new__(cls) -> Self: ...
+        def __getitem__(self, key: SupportsIndex, /) -> Never: ...
+        def __len__(self) -> int: ...
+
+    @final
+    class Transit(CandidateStop):
+        __match_args__ = ("failure",)
+        def __new__(cls, failure: PlanFailure) -> Self: ...
+        @property
+        def failure(
+            self,
+        ) -> (
+            PlanFailure.StartCollides
+            | PlanFailure.GoalCollides
+            | PlanFailure.GoalUnreachable
+            | PlanFailure.NoPath
+            | PlanFailure.NoSpline
+            | PlanFailure.OutOfTime
+        ): ...
+
+    @final
+    class Timing(CandidateStop):
+        __match_args__ = ()
+        def __new__(cls) -> Self: ...
+        def __getitem__(self, key: SupportsIndex, /) -> Never: ...
+        def __len__(self) -> int: ...
 
 @final
 class Clearance:
@@ -589,7 +773,9 @@ class FollowStatus:
     def __repr__(self) -> str: ...
     @final
     class Following(FollowStatus):
-        """On its trajectory, the rest of it clear."""
+        """The remaining motion is clear. Before takeover this can mean the pending replan is
+        still clear, or that it was dropped and the original trajectory is clear.
+        """
 
         __match_args__ = ()
         def __new__(cls) -> Self: ...
@@ -600,9 +786,7 @@ class FollowStatus:
     class Replanned(FollowStatus):
         """The rest of the motion collided; `trajectory` takes over at `at` (seconds, on the caller's
         clock), from the state the old one reaches then. Until then the follower keeps commanding
-        the old one, and `Follower.trajectory` is still it. A replan that collides before it takes
-        over is dropped: a later `Replanned` replaces it, and a `Following` before `at` keeps the
-        old trajectory, which is then clear.
+        the old one, and `Follower.trajectory` is still it. A later `Replanned` replaces this one.
         """
 
         __match_args__ = ("at", "trajectory")
@@ -690,7 +874,13 @@ class Followed:
     @property
     def stopped(
         self,
-    ) -> ToolPathStop.Unreachable | ToolPathStop.Collision | ToolPathStop.Jump | None: ...
+    ) -> (
+        ToolPathStop.Stationary
+        | ToolPathStop.Unreachable
+        | ToolPathStop.Collision
+        | ToolPathStop.Jump
+        | None
+    ): ...
     @override
     def __repr__(self) -> str: ...
 
@@ -1249,6 +1439,18 @@ class HandSphere:
     def __repr__(self) -> str: ...
 
 @final
+class Handed:
+    """What a handover leaves: its plan's `effect`."""
+    @property
+    def held(self) -> Held:
+        """What the taker holds, and how."""
+    @property
+    def meeting(self) -> Pose:
+        """The object's pose where it changed hands, in the robot's frame."""
+    @override
+    def __repr__(self) -> str: ...
+
+@final
 class Handover:
     """One hand passing the object it holds to another hand of the same robot."""
     def __new__(
@@ -1274,7 +1476,7 @@ class Handover:
         """Where the robot starts, at rest, the giving hand holding the object."""
     @property
     def held(self) -> Held:
-        """What the giving hand holds, and how: a pick's `TaskPlan.held`."""
+        """What the giving hand holds, and how: a pick's `TaskPlan.effect`."""
     @property
     def to(self) -> int:
         """The hand that takes it."""
@@ -1323,7 +1525,7 @@ class Handover:
 
 @final
 class Held:
-    """An object a hand holds, or several hands together: `TaskPlan.held` after a pick, and what
+    """An object a hand holds, or several hands together: a pick's `TaskPlan.effect`, and what
     `PlanProblem.holding`, `IkProblem.holding` and `ToolPath.holding` take.
     """
     def __new__(
@@ -1387,7 +1589,7 @@ class Held:
     def carries(self) -> tuple[Obstacle, ...]:
         """What rides on the object, set on or into it: each a shape placed in the object's
         frame. Every call that holds the object checks them as part of it. A place onto what
-        another hand holds gives that hold with its object added (`TaskPlan.held`). Empty:
+        another hand holds gives that hold with its object added (`Placed.onto`). Empty:
         nothing.
         """
     @property
@@ -2589,7 +2791,7 @@ class Pick:
     @property
     def payload(self) -> Inertial | None:
         """What it picks weighs (`Inertial`), in the frame of the shape it lifts, for a robot that
-        keeps torque limits: the move away carries it, and `TaskPlan.held` gives it as
+        keeps torque limits: the move away carries it, and the plan's hold gives it as
         `Held.payload`. `None`: it weighs nothing.
         """
     @property
@@ -2700,7 +2902,7 @@ class Place:
         """
     @property
     def held(self) -> Held:
-        """What the hand holds, and how: a pick's `TaskPlan.held`. Where another hand holds it
+        """What the hand holds, and how: a pick's `TaskPlan.effect`. Where another hand holds it
         too (`Held.also`, one other), the start has both at their grasps and they set it down
         together: the lower keeps the other at its grasp, both grippers open, and each hand
         backs off in turn.
@@ -2721,7 +2923,7 @@ class Place:
         """Values the fingers may open to where the hand lets go, each as `Held.locked` names
         them, in the order preferred: a release lets go at the first with which the hand, where
         it lets go and on its move away, is clear, and its plan says which
-        (`TaskPlan.opening`). The release is then solved with the fingers where they hold the
+        (`Placed.opening`). The release is then solved with the fingers where they hold the
         object, not where the robot was loaded with them. Joints an opening does not name are
         as loaded. Empty: the hand opens to where the robot was loaded with them.
         """
@@ -2778,6 +2980,36 @@ class Place:
         holding: Iterable[Held] = ...,
     ) -> Place:
         """A copy with the fields given changed."""
+
+@final
+class Placed:
+    """Where a place left the object it set down: its plan's `effect`."""
+    @property
+    def object(self) -> Obstacle:
+        """The object where it was set down, to add to the world."""
+    @property
+    def carried(self) -> tuple[Obstacle, ...]:
+        """For an object of several shapes (`Held.parts`) or one that carries others
+        (`Held.carries`), each of its parts and then each of those where it then stands, in the
+        world's frame and in their order; empty for the rest.
+        """
+    @property
+    def falling(self) -> tuple[Obstacle, ...]:
+        """For a release with a drop, the released object's collision enclosures during departure:
+        the object's and then each of its parts' (`Held.parts`); empty for a release without one.
+        """
+    @property
+    def opening(self) -> int | None:
+        """For a place that says how far its hand may open (`Place.open`), which of those the hand
+        lets go at and moves away with, by index; `None` for one that names none.
+        """
+    @property
+    def onto(self) -> Held | None:
+        """For a place onto what another hand holds (`Place.onto`), that hold carrying the object;
+        `None` for a place onto nothing a hand holds.
+        """
+    @override
+    def __repr__(self) -> str: ...
 
 @disjoint_base
 class PlanFailure:
@@ -2960,13 +3192,13 @@ class PlanProblem:
         the long way, if that is the one that is free), and a joint whose range spans more than
         a turn may end a turn away from this value when that is nearer or free.
 
-        Poses are a `Pose` for a robot with one hand, or a `Pose` or `None` per hand (for
-        `None`, the joints only that hand moves stay where `start` has them), and come back as
-        that tuple. `plan`
-        solves IK for them from `start`, its other seeds drawn around it at spreads growing to
-        the joints' whole ranges (`IkOptions()`'s, with more seeds where those find
-        nothing collision-free), and the path ends at the collision-free solution nearest
-        `start`, up to whole turns, that keeps the problem's constraints.
+        Give a single hand a `Pose`, or give a `Pose` or `None` per hand. Pose goals come back
+        as a tuple. For `None`, IK leaves that hand's exclusive joints at their start values.
+        List them in `hold` to keep them still along the path. `plan` solves IK from `start`,
+        its other seeds drawn around it at spreads growing to the joints' whole ranges
+        (`IkOptions()`'s, with more seeds where those find nothing collision-free). The path
+        ends at the nearest free solution to `start`, up to whole turns, that keeps the
+        problem's constraints.
         """
     @property
     def start_motion(self) -> StartMotion | None:
@@ -3154,100 +3386,6 @@ class PoseTolerance:
         """A copy with the fields given changed."""
 
 @final
-class Pull:
-    """A hand drawing a handle along a line while the fixture stays in the planning world."""
-    def __new__(
-        cls,
-        world: SupportsIndex,
-        start: ArrayLike,
-        object: SupportsIndex,
-        grasps: Iterable[Hold | Pose],
-        direction: ArrayLike,
-        distance: SupportsFloat,
-        *,
-        transit_world: SupportsIndex | None = ...,
-        transit: bool = ...,
-        hand: SupportsIndex = ...,
-        approach: SupportsFloat = ...,
-        constraints: Iterable[HandConstraint] = ...,
-        enough: SupportsIndex | None = ...,
-        holding: Iterable[Held] = ...,
-    ) -> Self: ...
-    @property
-    def world(self) -> int:
-        """The world's index in the batch: the one the hand grips, draws and lets go in, and the
-        transit's unless `transit_world` names another.
-        """
-    @property
-    def transit_world(self) -> int | None:
-        """The world the start is checked and the transit planned in, where it is another: as
-        many obstacles as `world` has, in its order, shaped or touched otherwise.
-        """
-    @property
-    def start(self) -> NDArray[np.float32]:
-        """Where the robot starts, at rest."""
-    @property
-    def transit(self) -> bool:
-        """Whether the path from the start to where the move in begins is planned: `True`.
-        Without it the plans hold the moves in and away and the draw alone (`TaskPlan.begin`
-        is where a way to them ends).
-        """
-    @property
-    def hand(self) -> int:
-        """The hand that draws it."""
-    @property
-    def object(self) -> int:
-        """The contact obstacle's index in the world. A stationary distance grid may be contacted."""
-    @property
-    def grasps(self) -> tuple[Hold, ...]:
-        """Ways of holding the object (`Hold`s, or poses held with the fingers as loaded), each
-        in the object's frame, as `Pick.grasps`; any one will do.
-        """
-    @property
-    def approach(self) -> float:
-        """How far back along its own z axis the hand begins to move in to a grasp, and moves
-        away to once it lets go (meters).
-        """
-    @property
-    def direction(self) -> NDArray[np.float32]:
-        """The line's unit direction in the world frame."""
-    @property
-    def distance(self) -> float:
-        """Signed nonzero distance along the line in meters."""
-    @property
-    def constraints(self) -> tuple[HandConstraint, ...]:
-        """Where the hands must stay along the transit, as a pick's."""
-    @property
-    def enough(self) -> int | None:
-        """How many plans will do, as `Pick.enough`: `None`, every grasp is tried."""
-    @property
-    def holding(self) -> tuple[Held, ...]:
-        """What other hands hold through the task (`Held`s, as a problem's `holding`), each
-        checked as part of the robot: empty, nothing. Tasks of a call that hold alike run as a
-        batch of their own.
-        """
-    @override
-    def __repr__(self) -> str: ...
-    def replace(
-        self,
-        *,
-        world: SupportsIndex = ...,
-        transit_world: SupportsIndex | None = ...,
-        start: ArrayLike = ...,
-        transit: bool = ...,
-        hand: SupportsIndex = ...,
-        object: SupportsIndex = ...,
-        grasps: Iterable[Hold | Pose] = ...,
-        approach: SupportsFloat = ...,
-        direction: ArrayLike = ...,
-        distance: SupportsFloat = ...,
-        constraints: Iterable[HandConstraint] = ...,
-        enough: SupportsIndex | None = ...,
-        holding: Iterable[Held] = ...,
-    ) -> Pull:
-        """A copy with the fields given changed."""
-
-@final
 class Qualification:
     """How well a robot's collision spheres fit its geometry, from `Robot.qualify`: a robot that loads
     may still have spheres unfit to plan with, such as fingers inside spheres too large to grasp
@@ -3307,7 +3445,7 @@ class Release:
     def drop(self) -> float:
         """How far the object drops once let go, in meters along world -z, to where it is
         expected to rest at the same attitude: 0, set down there. The move away is checked
-        against the object through that drop (`TaskPlan.falling`).
+        against the object through that drop (`Placed.falling`).
         """
     @property
     def cost(self) -> float:
@@ -4351,6 +4489,52 @@ class StartMotion:
     def replace(self, *, velocity: ArrayLike = ..., acceleration: ArrayLike = ...) -> StartMotion:
         """A copy with the fields given changed."""
 
+@disjoint_base
+class Stroke:
+    """How an `Articulate`'s hand moves the object it holds: `Stroke.Turn` about a line, or
+    `Stroke.Pull` along one.
+    """
+    @override
+    def __repr__(self) -> str: ...
+    @final
+    class Turn(Stroke):
+        """Turning it about a line: `screw` (a `Screw`; `None`, the hand's own z axis through its IK
+        frame at the grasp, a turn in place) by `angle` radians, right-handed about its direction,
+        not 0. The object may touch `support` (obstacle indices: what it turns in or on) as it
+        turns; where it `stays`, the obstacle stays where it is, the fingers alone may touch it, and
+        nothing checks the part's sweep, as for a knob a camera could not tell from its panel.
+        """
+
+        __match_args__ = ("angle", "screw", "support", "stays")
+        def __new__(
+            cls,
+            angle: SupportsFloat,
+            screw: Screw | None = None,
+            support: Iterable[int] = ...,
+            stays: bool = False,
+        ) -> Self: ...
+        @property
+        def angle(self) -> float: ...
+        @property
+        def screw(self) -> Screw | None: ...
+        @property
+        def support(self) -> Iterable[int]: ...
+        @property
+        def stays(self) -> bool: ...
+
+    @final
+    class Pull(Stroke):
+        """Drawing it `distance` meters, signed and not 0, along the unit `direction` in the world's
+        frame, the hand keeping its turn; the obstacle stays where it is.
+        """
+
+        __match_args__ = ("direction", "distance")
+        def __new__(cls, direction: ArrayLike, distance: SupportsFloat) -> Self: ...
+        @property
+        def direction(self) -> ArrayLike: ...
+        @property
+        def distance(self) -> float: ...
+
 @final
 class Surface:
     """Points on the surfaces seen and the normals out of them, in one frame: what `grasps_on`
@@ -4542,7 +4726,20 @@ class TaskFailure:
     `str()` of it is a sentence saying where they stopped.
     """
     @property
-    def candidates(self) -> tuple[CandidateStop, ...]:
+    def candidates(
+        self,
+    ) -> tuple[
+        CandidateStop.Start
+        | CandidateStop.Reach
+        | CandidateStop.Turn
+        | CandidateStop.Pull
+        | CandidateStop.Approach
+        | CandidateStop.Depart
+        | CandidateStop.Constrained
+        | CandidateStop.Transit
+        | CandidateStop.Timing,
+        ...,
+    ]:
         """Per candidate: where it stopped."""
     @property
     def step(self) -> TaskStep:
@@ -4556,7 +4753,7 @@ class TaskFailure:
 
 @final
 class TaskOptions:
-    """How `pick`, `place`, `handover` and `turn` solve, follow, plan and time their steps."""
+    """How `pick`, `place`, `handover` and `articulate` solve, follow, plan and time their steps."""
     def __new__(
         cls,
         *,
@@ -4606,9 +4803,11 @@ class TaskOptions:
 
 @final
 class TaskPlan:
-    """A task's motions by one candidate: run the transit and the approach, close (pick) or open
-    (place) the gripper, then run the departure; after a turn, close the gripper, run the turn and
-    open it before the departure.
+    """A task's motions by one candidate, and what they change (`effect`): run the transit and the
+    approach, close (pick) or open (place) the gripper, then run the departure; after an
+    articulation, close the gripper, run the stroke and open it before the departure. The effect is
+    a pick's `Held`, a place's `Placed`, a turn's `Obstacle`, a pull's `None`, or a
+    handover's `Handed`.
     """
     @property
     def candidate(self) -> int:
@@ -4623,8 +4822,8 @@ class TaskPlan:
         """
     @property
     def motions(self) -> tuple[Trajectory, ...]:
-        """Its motions in the order they run: the transit if it has one, the move in, the turn if it
-        has one, the move away.
+        """Its motions in the order they run: the transit if it has one, the move in, the stroke if
+        it has one, the move away.
         """
     @property
     def begin(self) -> NDArray[np.float32]:
@@ -4637,46 +4836,19 @@ class TaskPlan:
         handover the taker's closes, then the giver's opens.
         """
     @property
-    def turn(self) -> Trajectory | None:
-        """After a turn, the hand turning the object, the fingers closed on it, from where the move in
-        ends to where the move away starts; `None` for the rest.
+    def stroke(self) -> Trajectory | None:
+        """An articulation's stroke, the fingers closed on the object, from where the move in ends
+        to where the move away starts; `None` for a pick's, a place's and a handover's.
         """
-    @property
-    def pull(self) -> Trajectory | None:
-        """A pull's straight draw from the grasp with the fingers closed."""
     @property
     def depart(self) -> Trajectory:
         """The straight move away: holding the object after a pick; the giver's after a handover."""
     @property
-    def held(self) -> Held | None:
-        """After a pick, what the hand holds; after a handover, what the taker holds; after a place
-        onto what another hand holds (`Place.onto`), that hold carrying the object.
+    def effect(self) -> Held | Placed | Obstacle | None | Handed:
+        """What the task changed: after a pick what the hand holds (a `Held`), after a place where
+        the object was set down (a `Placed`), after a turn the `Obstacle` it leaves, after a pull
+        `None`, after a handover what the taker holds and where (a `Handed`).
         """
-    @property
-    def placed(self) -> Obstacle | None:
-        """After a place, the object where it was set down, to add to the world; after a turn, the
-        object where the turn leaves it, to put in the world in its place, or where it stood where
-        it stays (`Turn.stays`).
-        """
-    @property
-    def carried(self) -> tuple[Obstacle, ...]:
-        """After a place of an object of several shapes (`Held.parts`) or one that carries others
-        (`Held.carries`), each of its parts and then each of those where it then stands, in the
-        world's frame and in their order; empty for every other plan.
-        """
-    @property
-    def falling(self) -> tuple[Obstacle, ...]:
-        """For a place with a fall, the released object's collision enclosures during departure: the
-        object's and then each of its parts' (`Held.parts`). Empty for every other plan.
-        """
-    @property
-    def opening(self) -> int | None:
-        """After a place that says how far its hand may open (`Place.open`), which of those the
-        hand lets go at and moves away with, by index.
-        """
-    @property
-    def meeting(self) -> Pose | None:
-        """After a handover, the object's pose where it changed hands, in the robot's frame."""
     @property
     def duration(self) -> float:
         """Seconds its motions take, one after another."""
@@ -4852,6 +5024,15 @@ class ToolPathStop:
     @override
     def __repr__(self) -> str: ...
     @final
+    class Stationary(ToolPathStop):
+        """A task's stroke or straight move rounded to its start."""
+
+        __match_args__ = ()
+        def __new__(cls) -> Self: ...
+        def __getitem__(self, key: SupportsIndex, /) -> Never: ...
+        def __len__(self) -> int: ...
+
+    @final
     class Unreachable(ToolPathStop):
         """No configuration near the last one reaches this pose: it lies beyond the arm's reach or
         its joint limits, at a singularity the arm cannot step through, or where the joints a path
@@ -5020,125 +5201,6 @@ class Trajectory:
     @override
     def __repr__(self) -> str: ...
 
-@final
-class Turn:
-    """A hand turning one obstacle of its world about a line, as a knob, a cap, a lever or a
-    valve's wheel turns.
-    """
-    def __new__(
-        cls,
-        world: SupportsIndex,
-        start: ArrayLike,
-        object: SupportsIndex,
-        grasps: Iterable[Hold | Pose],
-        angle: SupportsFloat,
-        *,
-        transit_world: SupportsIndex | None = ...,
-        transit: bool = ...,
-        hand: SupportsIndex = ...,
-        approach: SupportsFloat = ...,
-        screw: Screw | None = ...,
-        support: Iterable[SupportsIndex] = ...,
-        stays: bool = ...,
-        constraints: Iterable[HandConstraint] = ...,
-        enough: SupportsIndex | None = ...,
-        holding: Iterable[Held] = ...,
-    ) -> Self: ...
-    @property
-    def world(self) -> int:
-        """The world's index in the batch: the one the hand grips, turns and lets go in, and the
-        transit's unless `transit_world` names another.
-        """
-    @property
-    def transit_world(self) -> int | None:
-        """The world the start is checked and the transit planned in, where it is another: as
-        many obstacles as `world` has, in its order, shaped or touched otherwise.
-        """
-    @property
-    def start(self) -> NDArray[np.float32]:
-        """Where the robot starts, at rest."""
-    @property
-    def transit(self) -> bool:
-        """Whether the path from the start to where the move in begins is planned: `True`.
-        Without it the plans hold the moves in and away and the turn alone (`TaskPlan.begin`
-        is where a way to them ends).
-        """
-    @property
-    def hand(self) -> int:
-        """The hand that turns it."""
-    @property
-    def object(self) -> int:
-        """The contact obstacle by index. A distance grid can be gripped where it stays."""
-    @property
-    def grasps(self) -> tuple[Hold, ...]:
-        """Ways of holding the object (`Hold`s, or poses held with the fingers as loaded), each
-        in the object's frame, as `Pick.grasps`; any one will do.
-        """
-    @property
-    def approach(self) -> float:
-        """How far back along its own z axis the hand begins to move in to a grasp, and moves
-        away to once it lets go (meters).
-        """
-    @property
-    def screw(self) -> Screw | None:
-        """The line the object turns about and how far it moves along it as it turns, in the
-        world's frame (`Screw`). `None` is the hand's own z axis through its IK frame at the
-        grasp, without a pitch: a turn in place.
-        """
-    @property
-    def angle(self) -> float:
-        """How far it turns (radians), right-handed about the screw's direction, or about the
-        hand's z axis where there is no screw: not 0.
-        """
-    @property
-    def support(self) -> tuple[int, ...]:
-        """Obstacles the object may touch as it turns, by index: what it turns in or on, as a
-        lever's mount, a cap's bottle or the panel a knob sits in, as `Pick.support`. Not read
-        where the object `stays`.
-        """
-    @property
-    def stays(self) -> bool:
-        """Whether the obstacle stays where it is while the hand turns: `False`, the whole
-        obstacle turns, held by the hand and checked where it sweeps against everything else
-        but `support`. `True` where the world holds the part that turns and what it turns in
-        as one obstacle: then the obstacle stays where it is, the fingers alone may touch it,
-        and nothing checks the part's sweep.
-        """
-    @property
-    def constraints(self) -> tuple[HandConstraint, ...]:
-        """Where the hands must stay along the transit, as a pick's."""
-    @property
-    def enough(self) -> int | None:
-        """How many plans will do, as `Pick.enough`: `None`, every grasp is tried."""
-    @property
-    def holding(self) -> tuple[Held, ...]:
-        """What other hands hold through the task (`Held`s, as a problem's `holding`), each
-        checked as part of the robot: empty, nothing. Tasks of a call that hold alike run as a
-        batch of their own.
-        """
-    @override
-    def __repr__(self) -> str: ...
-    def replace(
-        self,
-        *,
-        world: SupportsIndex = ...,
-        transit_world: SupportsIndex | None = ...,
-        start: ArrayLike = ...,
-        transit: bool = ...,
-        hand: SupportsIndex = ...,
-        object: SupportsIndex = ...,
-        grasps: Iterable[Hold | Pose] = ...,
-        approach: SupportsFloat = ...,
-        screw: Screw | None = ...,
-        angle: SupportsFloat = ...,
-        support: Iterable[SupportsIndex] = ...,
-        stays: bool = ...,
-        constraints: Iterable[HandConstraint] = ...,
-        enough: SupportsIndex | None = ...,
-        holding: Iterable[Held] = ...,
-    ) -> Turn:
-        """A copy with the fields given changed."""
-
 class UnsafeError(Error):
     """A trajectory breaks a joint range or a motion limit."""
 
@@ -5242,7 +5304,8 @@ class World:
         obstacle is named for its body, or a geom of the world body by its own name.
 
         Pass `robot` to omit the robot's bodies automatically, `exclude` for body or geom
-        names to omit (such as a currently held object), and `sdf_options` for mesh grids.
+        names to omit, and `sdf_options` for mesh grids. Excluding a body removes its descendants
+        too. To omit one link of a chain, name just its geoms.
         """
     def __copy__(self) -> World: ...
     @override
@@ -5318,6 +5381,20 @@ class WriteError(Error):
     """Writing a file (a dataset or a collision model) failed."""
 
 __version__: str
+
+def articulate(
+    device: Device, worlds: Worlds, tasks: Iterable[Articulate], options: TaskOptions | None = None
+) -> list[tuple[TaskPlan, ...] | TaskFailure]:
+    """Moves each task's object by its stroke (`Stroke`), trying each of its grasps: IK at the grasp,
+    where the fingers may touch the object, then the stroke followed from every configuration IK
+    finds there, nearest the start first, a turn within the tool path's precision of its true arc;
+    a grasp gets through where some configuration makes the whole stroke and the moves in and away.
+    The hand holds a turned object through the turn, which checks what it sweeps against everything
+    else but its `support`, unless it `stays`; a pull's object stays. Run the transit and the
+    approach, close the gripper, run the stroke (`TaskPlan.stroke`), open the gripper, then run the
+    departure. Put a turn's effect in the world. A pull returns `None`. Measure the pulled
+    part's new pose before updating its world.
+    """
 
 from . import datagen as datagen
 
@@ -5445,8 +5522,9 @@ def place(
     go, holding the object, which may touch what it is set on there and on the move in, run backward
     from there. Run transit and approach holding the object, open the gripper, then follow the
     departure. The releasing fingers may touch the object. When a fall is specified, check the
-    follower against the returned `falling` obstacle through departure. Verify the expected landing
-    in `placed` after release. Each task attaches its `held` to the robot on `device`.
+    follower against the plan's `falling` obstacles through departure (`Placed`). Verify the
+    expected landing at its `object` after release. Each task attaches its `held` to the robot on
+    `device`.
     """
 
 def place_poses(object: Obstacle, pose: Pose, turns: SupportsIndex) -> tuple[Pose, ...]:
@@ -5465,13 +5543,6 @@ def plan(
     smoothing, then a B-spline fitted along it and checked; with `PlanOptions.seeds`, trajectory
     optimization too. `result[i]` is problem `i`'s shortest path (a `Planned`), or why it has
     none.
-    """
-
-def pull(
-    device: Device, worlds: Worlds, pulls: Iterable[Pull], options: TaskOptions | None = None
-) -> list[tuple[TaskPlan, ...] | TaskFailure]:
-    """Plans each grip, straight draw and release in a fixed world. The draw keeps its orientation,
-    and a stop along it reports its signed distance in meters.
     """
 
 def rest_failures(
@@ -5555,19 +5626,6 @@ def time(
     motion; and with `holding`, one `Held` or `None` per path, each is timed carrying what it holds
     where the robot keeps torque limits. The lists given hold one entry per path. A tuple holding
     each path's trajectory, or the error it would raise alone, in the paths' order.
-    """
-
-def turn(
-    device: Device, worlds: Worlds, turns: Iterable[Turn], options: TaskOptions | None = None
-) -> list[tuple[TaskPlan, ...] | TaskFailure]:
-    """Turns each task's object by its angle about its screw, trying each of its grasps: IK at the
-    grasp, where the fingers may touch the object, then the turn followed from every configuration
-    IK finds there, nearest the start first, within the tool path's precision of its true arc; a
-    grasp gets through where some configuration makes the whole turn and the moves in and away.
-    The hand holds the object through the turn, which checks what it sweeps against everything
-    else but its `support`, unless it `stays`. Run the transit and the approach, close the
-    gripper, run the turn, open the gripper, then run the departure, and put `placed` in the world
-    in the object's place.
     """
 
 __all__ = [
@@ -5664,17 +5722,18 @@ __all__ = [
     "Place",
     "MeetingOptions",
     "Handover",
-    "Turn",
-    "Pull",
+    "Articulate",
+    "Stroke",
     "TaskStep",
     "TaskPlan",
+    "Placed",
+    "Handed",
     "CandidateStop",
     "TaskFailure",
     "pick",
     "place",
     "handover",
-    "turn",
-    "pull",
+    "articulate",
     "handover_grasps",
     "handover_poses",
     "grasps",

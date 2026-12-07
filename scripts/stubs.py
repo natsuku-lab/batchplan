@@ -756,7 +756,8 @@ class Writer:
                 items = " | ".join(self.prop_type(f, rust) for f in rust.fields) or "Never"
                 out.append(f"{inner}def __getitem__(self, key: SupportsIndex, /) -> {items}: ...\n")
             elif isinstance(value, (types.GetSetDescriptorType, types.MemberDescriptorType)):
-                out.append(self.prop(name, value, rust, inner))
+                overrides = any(name in vars(base) for base in cls.__mro__[1:])
+                out.append(self.prop(name, value, rust, inner, overrides))
             elif isinstance(value, staticmethod):
                 out.append(self.function(name, value.__func__, fn, inner, rust, ("staticmethod",)))
             elif callable(value):
@@ -772,10 +773,11 @@ class Writer:
         text = "".join(out)
         return f"{head}\n{text}" if text else f"{head} ...\n"
 
-    def prop(self, name, value, rust, indent):
+    def prop(self, name, value, rust, indent, overrides):
         """A property: a value class's field, a getter, a `get_all` struct's or variant's field."""
+        override = f"{indent}@override\n" if overrides else ""
         return (
-            f"{indent}@property\n{indent}def {name}(self) -> {self.prop_type(name, rust)}:"
+            f"{indent}@property\n{override}{indent}def {name}(self) -> {self.prop_type(name, rust)}:"
             f"{body(value.__doc__, indent)}"
         )
 
