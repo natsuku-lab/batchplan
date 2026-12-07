@@ -7,10 +7,11 @@ mod common;
 
 use std::f32::consts::FRAC_PI_2;
 
+use batchplan::live::{FollowStatus, Follower, FollowerOptions};
 use batchplan::{
     AttachedObject, Contact, Device, Error, Hand, Held, IkOptions, IkProblem, Obstacle, ObstacleId,
     PlanFailure, PlanOptions, PlanProblem, Pose, Robot, RobotPart, SphereOptions, ToolPath,
-    ToolPathOptions, ToolPathStop, Touch, World, WorldId, WorldPart,
+    ToolPathOptions, ToolPathStop, Touch, Trajectory, World, WorldId, WorldPart,
 };
 use glam::{Quat, Vec3};
 
@@ -440,7 +441,8 @@ fn a_world_lets_what_a_hand_comes_to_hold_touch_an_obstacle() {
 /// problem holding a cube in each hand rests each on its own slab and not on the other's, whichever
 /// order it lists them in, and contacts name the cube on the slab it may not touch. A problem
 /// holding only the second hand's cube there is an input error: the worlds number the first's
-/// before it.
+/// before it. A follower holding both follows on where its next tick's worlds name the second's
+/// alone.
 #[test]
 fn an_upload_lets_what_each_hand_comes_to_hold_touch_its_own_obstacle() {
     let robot = common::two_pandas().unwrap();
@@ -520,6 +522,34 @@ fn an_upload_lets_what_each_hand_comes_to_hold_touch_its_own_obstacle() {
             matches!(&refused, Err(Error::Input(m)) if m.contains("these worlds let what hand 0 holds touch obstacles before it")),
             "{name}: {refused:?}"
         );
+        // A follower holding both, the left arm turning a little, follows on through a tick whose
+        // worlds let each cube rest on its slab and then one whose worlds let only the right's,
+        // the left's slab gone: each tick holds them in the order its worlds take.
+        let mut turned = ready.clone();
+        turned[0] += 0.1;
+        let between: Vec<f32> = ready
+            .iter()
+            .zip(&turned)
+            .map(|(a, b)| (a + b) / 2.0)
+            .collect();
+        let path = [&ready, &ready, &ready, &between, &turned, &turned, &turned];
+        let path: Vec<f32> = path.into_iter().flatten().copied().collect();
+        let trajectory = Trajectory::try_new(&robot, &path, 1.0).unwrap();
+        let o = FollowerOptions {
+            holding: orders[0].clone(),
+            ..FollowerOptions::default()
+        };
+        let mut follower = Follower::try_new(&robot, WorldId(0), trajectory, 0.0, o).unwrap();
+        let mut right_alone = resting(Hand(0), Hand(1));
+        right_alone.remove(ObstacleId(0)).unwrap();
+        let changed = device.upload(&[right_alone]).unwrap();
+        for (now, worlds) in [(0.0, &worlds), (0.01, &changed)] {
+            let tick = follower.tick(&device, worlds, now, None);
+            assert!(
+                matches!(&tick, Ok(tick) if tick.status == FollowStatus::Following),
+                "{name}: at {now} s: {tick:?}"
+            );
+        }
     }
 }
 

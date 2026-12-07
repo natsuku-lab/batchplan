@@ -17,7 +17,6 @@
 use std::borrow::Cow;
 use std::f32::consts::{PI, TAU};
 use std::fmt;
-use std::sync::Arc;
 use std::time::Duration;
 
 use glam::Vec3;
@@ -58,12 +57,12 @@ pub struct FollowerOptions {
     /// them: empty, nothing. The rest of the motion is checked with them in the hands, and
     /// replans carry them; at most one of them has a mass to time. As for a problem's `holding`,
     /// the robot and the devices its ticks are given are those that do not hold them, and what
-    /// they may touch is named with [`Touch::held`](crate::Touch::held). The first tick on a
-    /// device builds the device that holds them, which later ticks on that device reuse; a tick
-    /// on another device builds one for it. On a GPU that builds kernels too where no call there
-    /// has held so yet, as the plan the trajectory came from has. Where more hands than one hold
-    /// one ([`Held::also`]), replans keep each at its grasp, as under `constraints` that pin
-    /// them.
+    /// they may touch is named with [`Touch::held`](crate::Touch::held). A tick holds them as a
+    /// call does, on the device that the device it is given keeps for them in the order its
+    /// worlds take: the first tick or call to hold them so builds it. On a GPU that builds
+    /// kernels too where no call there has held so yet, as the plan the trajectory came from has.
+    /// Where more hands than one hold one ([`Held::also`]), replans keep each at its grasp, as
+    /// under `constraints` that pin them.
     pub holding: Vec<Held>,
     /// How far a joint of the measured state a tick is given may be from where the trajectory has
     /// it at that tick (radians, or meters for a prismatic joint) before the follower holds the
@@ -212,9 +211,6 @@ pub struct Follower {
     stopping: bool,
     /// What the stop it is on is for.
     stopped_for: Vec<Contact>,
-    /// A device holding what the follower holds, and the device it was made from
-    /// (`Device::instance`): that of the last tick that checked the rest of the motion.
-    holder: Option<(u64, Arc<Device>)>,
     o: FollowerOptions,
     /// What it holds as mass, where the robot keeps torque limits.
     carried: Option<Carried>,
@@ -305,7 +301,6 @@ impl Follower {
             next: None,
             stopping: false,
             stopped_for: vec![],
-            holder: None,
             carried: held::carried(robot, &o.holding)?,
             o,
         })
@@ -381,7 +376,7 @@ impl Follower {
             return Ok(Tick { state, status });
         }
         let holder = self.holder(device, worlds)?;
-        let checked = holder.as_deref().unwrap_or(device);
+        let checked = holder.as_ref().unwrap_or(device);
         // The rest of the motion: this trajectory up to a pending replan's takeover, then the
         // replan.
         let mut rest = vec![Stretch {
@@ -607,25 +602,18 @@ impl Follower {
         })
     }
 
-    /// The device the rest of the motion is checked on where the follower holds objects: one for
-    /// `device`'s robot holding them, built at the first tick on `device` and kept until a tick
-    /// is given another. `None` where it holds nothing, and `device` checks.
-    fn holder(&mut self, device: &Device, worlds: &Worlds) -> Result<Option<Arc<Device>>> {
+    /// The device the rest of the motion is checked on where the follower holds objects:
+    /// `device`'s robot holding them in the order `worlds` take, as `device` keeps it for every
+    /// call that holds them so. `None` where it holds nothing, and `device` checks.
+    fn holder(&self, device: &Device, worlds: &Worlds) -> Result<Option<Device>> {
         if self.o.holding.is_empty() {
             return Ok(None);
-        }
-        if let Some((of, holder)) = &self.holder
-            && *of == device.instance()
-        {
-            return Ok(Some(holder.clone()));
         }
         held::check_holding(device.robot(), worlds, &self.o.holding, || {
             "the follower".into()
         })?;
         let mut built = held::sets_holders(device, worlds, &[&self.o.holding])?;
-        let holder = Arc::new(built.remove(0));
-        self.holder = Some((device.instance(), holder.clone()));
-        Ok(Some(holder))
+        Ok(Some(built.remove(0)))
     }
 
     /// Where the robot first collides along `stretches` on `device`, each sampled `check_every`
