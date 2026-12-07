@@ -783,10 +783,14 @@ pub(crate) fn sets_holders(
 const KEPT: usize = 64;
 
 /// How many sets of holds [`Holders`] keeps devices for: those of the latest held. A call keeps one
-/// for each set its problems hold, and a program holds a few sets again and again (an object per
-/// hand, a pair passed between them), which fit; a caller that holds a new object every call (one
-/// measured each time) adds one per call and the oldest goes, so it keeps at most this many robots
-/// and, on a GPU, their buffers, a few hundred kilobytes each for the largest robots.
+/// for each set its problems hold. Sixteen is chosen against the sets a program with two hands
+/// alternates between, an object in either hand or one in each (three for each pair of objects it
+/// works with), with room for a few pairs at once; a caller that holds a new object every call (one
+/// measured each time) adds one a call and the oldest goes. A set kept holds its robot and what the
+/// backend built for it: for the repository's two Pandas holding a bar (230 spheres), 189 KB on a
+/// Ryzen AI Max+ 395's CPU threads (170 KB of it the robot), and 192 KB with 15.8 KB of GPU buffers
+/// on its Radeon 8060S, where robots of one shape share the kernels the device keeps: about 3 MB
+/// for sixteen.
 const HOLDERS_KEPT: usize = 16;
 
 /// Devices for robots holding sets of objects, kept by the devices that share hardware, so that a
