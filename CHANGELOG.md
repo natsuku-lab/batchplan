@@ -41,6 +41,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   `follow`, `join` and the tasks return lists, `plan(..)[i]` is a `Planned` or its `PlanFailure`,
   `solve_ik(..)[i]` an `IkSolutions` or `None`, and `bp.ik_failures` and
   `bp.datagen.recovery_problems` take the problems before the result.
+- A follower held at a measured position reports `Blocked` on subsequent clear ticks, including
+  when it had previously stopped for a collision.
 - In Python, `str()` of a failure, status, contact or part gives the words Rust's `Display` does,
   and a `match` takes each apart by its fields.
 - The GPU backend uses `wgpu` 31; a lost device returns `Error::Gpu` at submission instead of

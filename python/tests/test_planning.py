@@ -628,7 +628,7 @@ def places(robot, device, _worlds, problems):
 
 def checking_tick(robot, device, _worlds, _problems):
     """A follower's tick on a sweep slowed to minutes, the rest of which it checks every ms."""
-    slow = bp.Trajectory(robot, sweep(robot, device).control_points, 0.005)
+    slow = bp.Trajectory(robot, sweep(robot, device).control_points, 0.002)
     follower = bp.Follower(robot, 0, slow, 0.0, bp.FollowerOptions(check_every=0.001))
     free = device.upload([bp.World()])
 

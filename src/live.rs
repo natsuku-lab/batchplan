@@ -204,14 +204,30 @@ pub struct Follower {
     goal: Vec<f32>,
     trajectory: Trajectory,
     began: f32,
-    /// A replan and the time it takes over.
-    next: Option<(Trajectory, f32)>,
-    stopping: bool,
-    /// What the stop it is on is for.
-    stopped_for: Vec<Contact>,
+    mode: Mode,
     o: FollowerOptions,
     /// What it holds as mass, where the robot keeps torque limits.
     carried: Option<Carried>,
+}
+
+#[derive(Clone, Debug)]
+enum Mode {
+    /// A replan, if any, and the time it takes over.
+    Following(Option<(Trajectory, f32)>),
+    Stopping(Vec<Contact>),
+    Held,
+}
+
+impl Mode {
+    fn clear(&self) -> FollowStatus {
+        match self {
+            Self::Following(_) => FollowStatus::Following,
+            Self::Stopping(contacts) => FollowStatus::Stopping {
+                contacts: contacts.clone(),
+            },
+            Self::Held => FollowStatus::Blocked,
+        }
+    }
 }
 
 /// How far apart a GPU device's clearances and its CPU threads' may be (meters), as the parity
@@ -295,9 +311,7 @@ impl Follower {
             goal,
             trajectory,
             began: now,
-            next: None,
-            stopping: false,
-            stopped_for: vec![],
+            mode: Mode::Following(None),
             carried: held::carried(robot, &o.holding)?,
             o,
         })
@@ -343,7 +357,9 @@ impl Follower {
                 "a measured state needs {n} finite velocities"
             );
         }
-        if let Some((trajectory, at)) = self.next.take_if(|(_, at)| now >= *at) {
+        if let Mode::Following(next) = &mut self.mode
+            && let Some((trajectory, at)) = next.take_if(|(_, at)| now >= *at)
+        {
             self.trajectory = trajectory;
             self.began = at;
         }
@@ -368,10 +384,9 @@ impl Follower {
             }
         }
         if t >= duration {
-            let status = if self.stopping {
-                FollowStatus::Blocked
-            } else {
-                FollowStatus::Arrived
+            let status = match self.mode {
+                Mode::Following(_) => FollowStatus::Arrived,
+                Mode::Stopping(_) | Mode::Held => FollowStatus::Blocked,
             };
             return Ok(Tick { state, status });
         }
@@ -385,7 +400,7 @@ impl Follower {
             from: t,
             to: duration,
         }];
-        if let Some((next, at)) = &self.next {
+        if let Mode::Following(Some((next, at))) = &self.mode {
             rest[0].to = (at - self.began).min(duration);
             rest.push(Stretch {
                 trajectory: next,
@@ -396,26 +411,22 @@ impl Follower {
         }
         let hit = self.first_collision(checked, worlds, &rest)?;
         let Some(mut hit) = hit else {
-            let status = if self.stopping {
-                FollowStatus::Stopping {
-                    contacts: self.stopped_for.clone(),
-                }
-            } else {
-                FollowStatus::Following
-            };
-            return Ok(Tick { state, status });
+            return Ok(Tick {
+                state,
+                status: self.mode.clear(),
+            });
         };
-        if self.stopping {
+        let Mode::Following(next) = &mut self.mode else {
             return Ok(Tick {
                 state,
                 status: hit.collides(),
             });
-        }
+        };
         // A pending replan that collides, as where what it went around has moved since, is
         // dropped, and the rest of the motion is this trajectory alone: where that is clear, it is
         // followed on; where it collides, it is planned again as at any tick, from where this
         // trajectory is no sooner than `budget + lead` on and before where it collides.
-        if self.next.take().is_some() {
+        if next.take().is_some() {
             let alone = [Stretch {
                 trajectory: &self.trajectory,
                 began: self.began,
@@ -472,7 +483,7 @@ impl Follower {
                 )
             {
                 let at = self.began + start;
-                self.next = Some((next.clone(), at));
+                self.mode = Mode::Following(Some((next.clone(), at)));
                 return Ok(Tick {
                     state,
                     status: FollowStatus::Replanned {
@@ -495,8 +506,7 @@ impl Follower {
         };
         self.trajectory = stop;
         self.began = now;
-        self.stopping = true;
-        self.stopped_for = hit.contacts;
+        self.mode = Mode::Stopping(hit.contacts);
         self.trajectory.at(0.0, &mut state);
         let rest = [Stretch {
             trajectory: &self.trajectory,
@@ -506,9 +516,7 @@ impl Follower {
         }];
         let status = match self.first_collision(checked, worlds, &rest)? {
             Some(hit) => hit.collides(),
-            None => FollowStatus::Stopping {
-                contacts: self.stopped_for.clone(),
-            },
+            None => self.mode.clear(),
         };
         Ok(Tick { state, status })
     }
@@ -538,8 +546,6 @@ impl Follower {
             velocity,
             acceleration: vec![0.0; n],
         };
-        self.next = None;
-        self.began = now;
         let inside = constraint::breach(&self.robot, &self.o.constraints, &position).is_none();
         let planned = if self.o.keeps == Keeps::Goal && inside {
             let problem = PlanProblem {
@@ -579,7 +585,8 @@ impl Follower {
         let mut state = JointState::new(n);
         if let Some(trajectory) = planned {
             self.trajectory = trajectory;
-            self.stopping = false;
+            self.mode = Mode::Following(None);
+            self.began = now;
             self.trajectory.at(0.0, &mut state);
             return Ok(Tick {
                 state,
@@ -589,7 +596,8 @@ impl Follower {
         // Held where it is: a motion that does not move, at the measured position.
         let still: Vec<f32> = position.iter().copied().cycle().take(7 * n).collect();
         self.trajectory = Trajectory::capped(&self.robot, &still, 1.0, &[], self.carried.as_ref())?;
-        self.stopping = true;
+        self.mode = Mode::Held;
+        self.began = now;
         state.position = position;
         Ok(Tick {
             state,

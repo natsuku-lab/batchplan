@@ -2312,14 +2312,13 @@ fn seed_path(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
 
     use glam::{Quat, Vec3};
 
     use super::*;
     use crate::robot::RobotOptions;
     use crate::types::ObstacleId;
-    use crate::{Obstacle, Timing, World, common};
+    use crate::{Obstacle, Timing, World, common, fixtures};
 
     /// The control points pass through the ends and every pinned waypoint, and with every
     /// waypoint pinned the curve runs along the path; without pins they spread evenly along it.
@@ -2428,19 +2427,7 @@ mod tests {
         use crate::constraint::HandConstraint;
         use crate::world::World;
 
-        let fingers = [
-            ("panda_finger_joint1".to_string(), 0.04),
-            ("panda_finger_joint2".to_string(), 0.04),
-        ];
-        let options = RobotOptions {
-            lock_joints: HashMap::from(fingers),
-            ..Default::default()
-        };
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/assets/franka/franka_panda.urdf"
-        );
-        let robot = Robot::load(path, &options).unwrap();
+        let robot = fitted_panda();
         let device = Device::cpu(&robot).unwrap();
         let worlds = device.upload(&[World::default()]).unwrap();
         let (n, start) = (robot.dof(), robot.default_q().to_vec());
@@ -2470,19 +2457,7 @@ mod tests {
 
         use crate::world::{Obstacle, Touch, World};
 
-        let fingers = [
-            ("panda_finger_joint1".to_string(), 0.04),
-            ("panda_finger_joint2".to_string(), 0.04),
-        ];
-        let options = RobotOptions {
-            lock_joints: HashMap::from(fingers),
-            ..Default::default()
-        };
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/assets/franka/franka_panda.urdf"
-        );
-        let robot = Robot::load(path, &options).unwrap();
+        let robot = fitted_panda();
         let device = Device::cpu(&robot).unwrap();
         let (n, start) = (robot.dof(), robot.default_q().to_vec());
         let hand = robot.ee_pose(&start, Hand(0));
@@ -2560,15 +2535,7 @@ mod tests {
     fn grown_splines_near_the_straight_line_are_optimized() {
         use crate::world::World;
 
-        let fingers = [
-            ("panda_finger_joint1".to_string(), 0.04),
-            ("panda_finger_joint2".to_string(), 0.04),
-        ];
-        let options = RobotOptions {
-            lock_joints: HashMap::from(fingers),
-            ..Default::default()
-        };
-        let robot = Robot::load("assets/franka/franka_panda.urdf", &options).unwrap();
+        let robot = fitted_panda();
         let device = Device::cpu(&robot).unwrap();
         let worlds = device.upload(&[World::default()]).unwrap();
         let (n, start) = (robot.dof(), robot.default_q().to_vec());
@@ -2654,19 +2621,7 @@ mod tests {
     /// to the end: the samples before it are ones the last check passed.
     #[test]
     fn rechecks_start_where_the_spline_changed() {
-        use crate::robot::{CollisionModel, RobotOptions};
-        let fingers = [
-            ("panda_finger_joint1".to_string(), 0.04),
-            ("panda_finger_joint2".to_string(), 0.04),
-        ];
-        let options = RobotOptions {
-            lock_joints: HashMap::from(fingers),
-            collision_model: Some(
-                CollisionModel::load("assets/franka/panda_collision.json").unwrap(),
-            ),
-            ..Default::default()
-        };
-        let robot = Robot::load("assets/franka/franka_panda.urdf", &options).unwrap();
+        let robot = fixtures::panda();
         let n = robot.dof();
         let path: Vec<f32> = (0..6)
             .flat_map(|w| (0..n).map(move |j| 0.5 * ((j + 1) as f32 * w as f32 * 0.5).sin()))
@@ -2736,15 +2691,7 @@ mod tests {
     /// paths has waypoints, each time starting over spread along the smoothed path, unpinned.
     #[test]
     fn splines_grow_until_as_dense_as_their_waypoints() {
-        let fingers = [
-            ("panda_finger_joint1".to_string(), 0.04),
-            ("panda_finger_joint2".to_string(), 0.04),
-        ];
-        let options = RobotOptions {
-            lock_joints: HashMap::from(fingers),
-            ..Default::default()
-        };
-        let robot = Robot::load("assets/franka/franka_panda.urdf", &options).unwrap();
+        let robot = fitted_panda();
         let n = robot.dof();
         let zigzag = |waypoints: usize| -> Vec<f32> {
             (0..waypoints)
@@ -2935,25 +2882,26 @@ mod tests {
         );
     }
 
+    fn fitted_panda() -> Robot {
+        let options = RobotOptions {
+            lock_joints: fixtures::panda_fingers(),
+            ..Default::default()
+        };
+        Robot::load(fixtures::PANDA, &options).unwrap()
+    }
+
     /// The Panda as the examples load it: its hand `ee_link`, its fingers held open 8 cm apart, at
     /// its ready pose, on its shipped spheres.
     fn panda() -> Robot {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/franka");
         let ready = [0.0, -1.3, 0.0, -2.5, 0.0, 1.5, 0.8].iter().enumerate();
         let options = RobotOptions {
             ee_links: vec!["ee_link".into()],
-            lock_joints: HashMap::from(
-                ["panda_finger_joint1", "panda_finger_joint2"].map(|j| (j.into(), 0.04)),
-            ),
             default_q: ready
                 .map(|(k, &q)| (format!("panda_joint{}", k + 1), q))
                 .collect(),
-            collision_model: Some(
-                crate::CollisionModel::load(format!("{dir}/panda_collision.json")).unwrap(),
-            ),
-            ..Default::default()
+            ..fixtures::panda_options()
         };
-        Robot::load(format!("{dir}/franka_panda.urdf"), &options).unwrap()
+        Robot::load(fixtures::PANDA, &options).unwrap()
     }
 
     /// The hand pointing down, `position` in front of the robot.

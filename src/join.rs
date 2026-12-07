@@ -604,27 +604,19 @@ impl Search for Joining<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
 
     use super::*;
-    use crate::robot::{CollisionModel, RobotOptions};
+    use crate::fixtures;
+    use crate::robot::RobotOptions;
     use crate::trajopt::{PlanOptions, PlanProblem};
     use crate::world::World;
 
     fn panda() -> Robot {
-        let fingers = [
-            ("panda_finger_joint1".to_string(), 0.04),
-            ("panda_finger_joint2".to_string(), 0.04),
-        ];
         let options = RobotOptions {
             ee_links: vec!["ee_link".into()],
-            lock_joints: HashMap::from(fingers),
-            collision_model: Some(
-                CollisionModel::load("assets/franka/panda_collision.json").unwrap(),
-            ),
-            ..Default::default()
+            ..fixtures::panda_options()
         };
-        Robot::load("assets/franka/franka_panda.urdf", &options).unwrap()
+        Robot::load(fixtures::PANDA, &options).unwrap()
     }
 
     /// Two planned motions sweeping across the front, the second carrying on where the first was

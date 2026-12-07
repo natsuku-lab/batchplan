@@ -13,15 +13,19 @@ pub(crate) const PANDA: &str = concat!(
     "/assets/franka/franka_panda.urdf"
 );
 
+/// Both Panda fingers locked fully open.
+pub(crate) fn panda_fingers() -> HashMap<String, f32> {
+    HashMap::from(["panda_finger_joint1", "panda_finger_joint2"].map(|j| (j.to_string(), 0.04)))
+}
+
 /// The Panda as the examples hold it: its fingers locked fully open, with cuRobo's spheres.
 pub(crate) fn panda_options() -> RobotOptions {
-    let fingers = ["panda_finger_joint1", "panda_finger_joint2"].map(|j| (j.to_string(), 0.04));
     let spheres = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/assets/franka/panda_collision.json"
     );
     RobotOptions {
-        lock_joints: HashMap::from(fingers),
+        lock_joints: panda_fingers(),
         collision_model: Some(CollisionModel::load(spheres).expect("the Panda's spheres")),
         ..Default::default()
     }

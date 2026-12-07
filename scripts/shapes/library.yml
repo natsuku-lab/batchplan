@@ -10,16 +10,11 @@ message: >-
   The crate's unit tests take the Panda from `src/fixtures.rs`: `fixtures::panda()`, or
   `fixtures::PANDA` loaded with `RobotOptions { .., ..fixtures::panda_options() }`.
 note: >-
-  Checked: the name of a Panda finger joint as a string of its own, which locks the fingers. The
-  whole of `held.rs`, `join.rs` and `trajopt.rs` is left out while their test modules build
-  their own Pandas: take each off `ignores` as its tests move to the fixture.
+  Checked: the name of a Panda finger joint as a string of its own.
 files:
   - src/**
 ignores:
   - src/fixtures.rs
-  - src/held.rs
-  - src/join.rs
-  - src/trajopt.rs
 rule:
   kind: string_literal
   regex: '^"panda_finger_joint[12]"$'

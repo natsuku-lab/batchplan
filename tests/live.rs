@@ -1291,10 +1291,7 @@ fn a_stop_that_runs_into_another_box_names_it() {
     for device in common::devices(&robot) {
         let first = sweep(&robot, &device);
         let duration = first.duration();
-        let o = FollowerOptions {
-            budget: duration,
-            ..replans()
-        };
+        let o = FollowerOptions::default();
         let mut follower = Follower::try_new(&robot, WorldId(0), first.clone(), 0.0, o).unwrap();
         let ahead = box_at(&robot, &first, 0.8 * duration);
         let worlds = device.upload(&[World::new(vec![ahead.clone()])]).unwrap();
@@ -1304,6 +1301,21 @@ fn a_stop_that_runs_into_another_box_names_it() {
             matches!(&tick.status, FollowStatus::Stopping { contacts } if names(contacts, ObstacleId(0))),
             "{:?}",
             tick.status
+        );
+        // A measurement off the stop holds the robot there. A clear tick on that hold must
+        // report it as blocked, even before the stationary trajectory's time has elapsed.
+        let mut held = follower.clone();
+        let mut measured = state_at(&first, 0.8 * duration);
+        // Differences of these equal wrist positions can round to a nonzero duration.
+        measured.position[6] = 0.1;
+        let empty = device.upload(&[World::default()]).unwrap();
+        let blocked = held.tick(&device, &worlds, t, Some(&measured)).unwrap();
+        assert_eq!(blocked.status, FollowStatus::Blocked);
+        let tick = held.tick(&device, &empty, t, None).unwrap();
+        assert_eq!(
+            tick.status,
+            FollowStatus::Blocked,
+            "a hold has no stopping contacts"
         );
         // A second box where the stop comes to rest: the stop runs into it, not the first.
         let stop = follower.trajectory().clone();
