@@ -1,5 +1,6 @@
 """Value classes: what crosses into Rust is what was given, and nothing changes behind a value."""
 
+import copy
 import math
 
 import numpy as np
@@ -220,6 +221,30 @@ def test_a_world_keeps_its_ids_when_an_obstacle_leaves():
         world.remove(first)
     with pytest.raises(KeyError):
         world[first]
+    # A negative id is one the world does not have, as any other.
+    with pytest.raises(bp.InputError):
+        world.remove(-1)
+    with pytest.raises(KeyError):
+        world[-1]
+    with pytest.raises(KeyError):
+        world[-1] = ball
+
+
+def test_a_world_read_back_from_an_upload_is_a_copy_that_refuses_changes(panda_robot):
+    ball = bp.Obstacle.sphere((2.0, 0.0, 0.0), 0.1)
+    worlds = bp.Device.cpu(panda_robot).upload([bp.World([ball])])
+    uploaded = worlds[0]
+    for change in (
+        lambda w: w.add(ball),
+        lambda w: w.remove(0),
+        lambda w: w.__setitem__(0, ball.replace(name="moved")),
+        lambda w: w.add_always_touching(panda_robot),
+    ):
+        with pytest.raises(bp.InputError, match="read back from an upload"):
+            change(uploaded)
+    assert len(worlds[0]) == 1 and worlds[0][0].name is None, "the upload is as it was"
+    copied = copy.copy(uploaded)
+    assert copied.add(ball) == 1 and len(copied) == 2, "a copy takes changes"
 
 
 def test_cylinders_take_their_radius_and_half_height_in_order():

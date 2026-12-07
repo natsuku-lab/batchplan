@@ -90,11 +90,12 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   serialized form, as the training-data crate's `worlds.json` holds it, carries each obstacle's
   `pose`, `name` and `touch`. In Python, `World` is built in place (`add` returns the id,
   `world[id]`, `world[id] = ...`, `remove`, `items`, `add_body`, `add_always_touching`, `copy.copy`;
-  `with_body`, `without` and `replace` go), obstacles take `name=` and `replace(pose=, name=,
-  touch=)`, `Touch(parts, clearance=None)` and `Touch.held(hand, clearance=None)` replace the four
-  constructors, and `World.sync_from_mujoco` returns the world and a dict from MuJoCo geom id to the
-  obstacle id it got, its `touch=` argument gone. In miru, `GripCandidate::touches` pairs each
-  `Touch` with its `ObstacleId`.
+  `with_body`, `without` and `replace` go; one read back from an upload, `worlds[0]`, refuses
+  changes), obstacles take `name=` and `replace(pose=, name=, touch=)`, `Touch(parts,
+  clearance=None)` and `Touch.held(hand, clearance=None)` replace the four constructors, and
+  `World.sync_from_mujoco` returns the world and a dict from MuJoCo geom id to the obstacle id it
+  got, its `touch=` argument gone. In miru, `GripCandidate::touches` pairs each `Touch` with its
+  `ObstacleId`.
 - **Breaking:** holding is in one place. `holding` is a `Vec<Held>` on `IkProblem`, `PlanProblem`,
   `ToolPath`, `Sequence` and `FollowerOptions`, and new on `Pick`, `Place`, `Turn`, `Pull` and
   `Handover` (what other hands carry through the task; a call groups its tasks by it, as it groups

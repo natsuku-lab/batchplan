@@ -423,10 +423,10 @@ impl Worlds {
         self.0.len()
     }
 
+    /// World `index`, as uploaded: a copy that refuses changes.
     fn __getitem__(&self, index: isize) -> PyResult<World> {
-        Ok(World(
-            self.0[field::index(index, self.0.len(), "world")?].clone(),
-        ))
+        let world = &self.0[field::index(index, self.0.len(), "world")?];
+        Ok(World::uploaded(world.clone()))
     }
 
     fn __repr__(&self) -> String {

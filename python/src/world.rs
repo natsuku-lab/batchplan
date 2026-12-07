@@ -10,7 +10,7 @@ use numpy::{PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use crate::error::OrRaise;
+use crate::error::{InputError, OrRaise};
 use crate::field::{Field, tuple_field, value_class};
 
 value_class! {
@@ -401,16 +401,51 @@ value_class! {
 
 /// One scene to plan in, built in place: `add` gives each obstacle an id, which no other
 /// obstacle's removal changes, and `world[id]` is that obstacle. Problems name their world by its
-/// index in the list uploaded with `Device.upload`.
+/// index in the list uploaded with `Device.upload`. A world read back from an upload (`worlds[0]`)
+/// is a copy of what was uploaded, which a change would not reach: it raises `InputError` on any,
+/// and `copy.copy` of it gives one to change and upload again.
 #[pyclass(module = "batchplan")]
-#[derive(Clone)]
-pub(crate) struct World(pub(crate) batchplan::World);
+pub(crate) struct World {
+    pub(crate) world: batchplan::World,
+    /// Read back from an upload, and so refusing changes.
+    uploaded: bool,
+}
 
 impl World {
-    /// `id`'s obstacle, or a `KeyError` where the world does not have it.
-    fn obstacle(&self, id: usize) -> PyResult<&batchplan::Obstacle> {
-        let obstacle = self.0.get(batchplan::ObstacleId(id));
-        obstacle.ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(id))
+    /// `world`, to build on.
+    pub(crate) fn built(world: batchplan::World) -> Self {
+        Self {
+            world,
+            uploaded: false,
+        }
+    }
+
+    /// `world` as read back from an upload, refusing changes.
+    pub(crate) fn uploaded(world: batchplan::World) -> Self {
+        Self {
+            world,
+            uploaded: true,
+        }
+    }
+
+    /// An `InputError` where it was read back from an upload.
+    fn changing(&self) -> PyResult<()> {
+        if self.uploaded {
+            return Err(InputError::new_err(
+                "this world was read back from an upload, a copy that a change would not reach: \
+                 change the world you built and upload it again, or upload `copy.copy` of this \
+                 one changed",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Obstacle `id`'s id, or a `KeyError` where the world does not have it, a negative one
+    /// among them.
+    fn has(&self, id: isize) -> PyResult<batchplan::ObstacleId> {
+        let id_of = usize::try_from(id).ok().map(batchplan::ObstacleId);
+        let has = id_of.filter(|&k| self.world.get(k).is_some());
+        has.ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(id))
     }
 }
 
@@ -421,70 +456,79 @@ impl World {
     #[pyo3(signature = (obstacles = None))]
     fn new(obstacles: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
         let obstacles = obstacles.map(Vec::from_py).transpose()?.unwrap_or_default();
-        Ok(Self(batchplan::World::new(obstacles)))
+        Ok(Self::built(batchplan::World::new(obstacles)))
     }
 
     /// Adds `obstacle` and gives its id:
     /// `table = world.add(bp.Obstacle.cuboid(..., name="table"))`.
-    fn add(&mut self, obstacle: &Obstacle) -> usize {
-        self.0.add(obstacle.0.clone()).0
+    fn add(&mut self, obstacle: &Obstacle) -> PyResult<usize> {
+        self.changing()?;
+        Ok(self.world.add(obstacle.0.clone()).0)
     }
 
     /// Takes obstacle `id` out, as a hand picking it up does, and returns it: every other
     /// obstacle keeps its id. Raises `InputError` for an id the world does not have.
-    fn remove(&mut self, id: usize) -> PyResult<Obstacle> {
-        self.0
-            .remove(batchplan::ObstacleId(id))
-            .or_raise()
-            .map(Obstacle)
+    fn remove(&mut self, id: isize) -> PyResult<Obstacle> {
+        self.changing()?;
+        let Ok(k) = usize::try_from(id) else {
+            return Err(InputError::new_err(format!(
+                "obstacle {id} is not in the world"
+            )));
+        };
+        let removed = self.world.remove(batchplan::ObstacleId(k));
+        removed.or_raise().map(Obstacle)
     }
 
     /// Obstacle `id`; a `KeyError` where the world does not have it.
-    fn __getitem__(&self, id: usize) -> PyResult<Obstacle> {
-        self.obstacle(id).cloned().map(Obstacle)
+    fn __getitem__(&self, id: isize) -> PyResult<Obstacle> {
+        Ok(Obstacle(self.world[self.has(id)?].clone()))
     }
 
     /// Puts `obstacle` in obstacle `id`'s place, as `world[k] = world[k].replace(touch=...)`
     /// changes what may touch it; a `KeyError` where the world does not have `id`.
-    fn __setitem__(&mut self, id: usize, obstacle: &Obstacle) -> PyResult<()> {
-        self.obstacle(id)?;
-        self.0[batchplan::ObstacleId(id)] = obstacle.0.clone();
+    fn __setitem__(&mut self, id: isize, obstacle: &Obstacle) -> PyResult<()> {
+        self.changing()?;
+        let k = self.has(id)?;
+        self.world[k] = obstacle.0.clone();
         Ok(())
     }
 
     /// How many obstacles it has.
     fn __len__(&self) -> usize {
-        self.0.iter().count()
+        self.world.iter().count()
     }
 
     /// The obstacles' ids, in order.
     fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let ids: Vec<usize> = self.0.iter().map(|(id, _)| id.0).collect();
+        let ids: Vec<usize> = self.world.iter().map(|(id, _)| id.0).collect();
         ids.into_pyobject(py)?.try_iter().map(Bound::into_any)
     }
 
     /// Each obstacle with its id, `(id, obstacle)`, in the order of their ids.
     fn items(&self) -> Vec<(usize, Obstacle)> {
-        let items = self.0.iter().map(|(id, o)| (id.0, Obstacle(o.clone())));
+        let items = self.world.iter().map(|(id, o)| (id.0, Obstacle(o.clone())));
         items.collect()
     }
 
     /// The ids of the obstacles named `name`, in order: empty where none is.
     fn named(&self, name: &str) -> Vec<usize> {
-        self.0.named(name).into_iter().map(|id| id.0).collect()
+        self.world.named(name).into_iter().map(|id| id.0).collect()
     }
 
     /// Adds `body`'s shapes where its frame is at `pose`, named for the body, and gives their
     /// ids: a simulator's body where it is now.
-    fn add_body(&mut self, body: &Body, pose: &Pose) -> Vec<usize> {
-        let ids = self.0.add_body(&body.0, pose.0).into_iter();
-        ids.map(|id| id.0).collect()
+    fn add_body(&mut self, body: &Body, pose: &Pose) -> PyResult<Vec<usize>> {
+        self.changing()?;
+        let ids = self.world.add_body(&body.0, pose.0).into_iter();
+        Ok(ids.map(|id| id.0).collect())
     }
 
     /// Lets the links that touch an obstacle in every configuration touch it, as a link turning
     /// just above the base touches its table: one `Touch` added to each such obstacle.
-    fn add_always_touching(&mut self, robot: &crate::robot::Robot) {
-        self.0.add_always_touching(&robot.0);
+    fn add_always_touching(&mut self, robot: &crate::robot::Robot) -> PyResult<()> {
+        self.changing()?;
+        self.world.add_always_touching(&robot.0);
+        Ok(())
     }
 
     /// What an MJCF scene (`.xml`, `.mjcf`) fixes in place: the geoms of the world body and of
@@ -505,7 +549,7 @@ impl World {
         let options = options.map(|o| o.0).unwrap_or_default();
         py.detach(|| batchplan::World::load(path, &options))
             .or_raise()
-            .map(Self)
+            .map(Self::built)
     }
 
     /// What an MJCF scene (`.xml`, `.mjcf`) moves as one piece, by name, each body with its
@@ -563,25 +607,26 @@ impl World {
         sdf_options: Option<&SdfOptions>,
     ) -> PyResult<(Self, HashMap<usize, usize>)> {
         let (world, geoms) = sync_mujoco_world(model, data, robot, exclude, sdf_options)?;
-        Ok((Self(world), geoms))
+        Ok((Self::built(world), geoms))
     }
 
     /// A copy with the same ids, for `copy.copy(world)`: what is changed in it leaves this one.
+    /// A copy of a world read back from an upload takes changes.
     fn __copy__(&self) -> Self {
-        self.clone()
+        Self::built(self.world.clone())
     }
 
     fn __repr__(&self) -> String {
-        format!("World({} obstacles)", self.0.iter().count())
+        format!("World({} obstacles)", self.world.iter().count())
     }
 }
 
 impl Field for batchplan::World {
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        Ok(Bound::new(py, World(self.clone()))?.into_any())
+        Ok(Bound::new(py, World::built(self.clone()))?.into_any())
     }
     fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
-        Ok(value.cast::<World>()?.borrow().0.clone())
+        Ok(value.cast::<World>()?.borrow().world.clone())
     }
 }
 
