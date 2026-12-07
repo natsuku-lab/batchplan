@@ -309,11 +309,11 @@ fn a_place_onto_what_a_hand_holds_is_planned_from_one_look() {
         // at its end toward hand 0's arm; hand 1 holds the cube 30 cm to the right and higher.
         #[expect(
             clippy::wildcard_enum_match_arm,
-            reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+            reason = "`Shape` is non-exhaustive: a match on it outside its crate needs a wildcard"
         )]
-        let plank_half = match &holds_plank.object {
-            Obstacle::Cuboid { half_extents, .. } => *half_extents,
-            other => panic!("{name}: the pick holds the plank as {other:?}"),
+        let plank_half = match holds_plank.object.shape {
+            batchplan::Shape::Cuboid { half_extents } => half_extents,
+            ref other => panic!("{name}: the pick holds the plank as {other:?}"),
         };
         let lengthwise = match plank_half.x > plank_half.y {
             true => Quat::from_rotation_z(FRAC_PI_2),
@@ -451,8 +451,8 @@ fn a_place_into_what_a_hand_holds_is_planned_from_one_look() {
         let worlds = device.upload(std::slice::from_ref(&planned.world));
         let worlds = worlds.expect("a world");
         let parts = of_object(&planned, tray.id);
-        let obstacles = &planned.world.obstacles;
-        let nearest = |at: Vec3| move |&k: &usize| obstacles[k].distance(at).value;
+        let obstacles = &planned.world;
+        let nearest = |at: Vec3| move |&k: &usize| obstacles[ObstacleId(k)].distance(at).value;
         let wall = *parts
             .iter()
             .min_by(|a, b| {
@@ -468,14 +468,17 @@ fn a_place_into_what_a_hand_holds_is_planned_from_one_look() {
                 .map(ObstacleId)
                 .collect(),
         };
-        let grasp = obstacles[wall].pose().inverse().mul_pose(at_the_wall);
+        let grasp = obstacles[ObstacleId(wall)]
+            .pose
+            .inverse()
+            .mul_pose(at_the_wall);
         let holds_tray = picked(&device, &worlds, &ready, (0, wall, grasp), Some(body));
         let &[cube_index] = &of_object(&planned, cube.id)[..] else {
             panic!("{name}: the cube is one solid");
         };
         // Hand 1 closes on the cube's upper half from above, along x, so that it stands narrow
         // toward hand 0 and its fingertips stay over the tray's rim where it lets go.
-        let cube_room = room_of(&cube.shape).pose();
+        let cube_room = room_of(&cube.shape).pose;
         let along_x = Quat::from_mat3(&Mat3::from_cols(Vec3::Y, Vec3::X, Vec3::NEG_Z));
         let upper = Pose::new(cube_room.position + Vec3::Z * 0.01, along_x);
         let from_above = cube_room.inverse().mul_pose(upper);
@@ -483,7 +486,7 @@ fn a_place_into_what_a_hand_holds_is_planned_from_one_look() {
 
         // Hand 0 holds the tray level 30 cm up, as it stood; hand 1 holds the cube beside it,
         // higher, as it stood.
-        let room = room_of(&tray.shape).pose();
+        let room = room_of(&tray.shape).pose;
         let in_the_air = Pose::new(Vec3::new(0.45, 0.0, 0.3), room.rotation);
         let cube_over = Pose::new(Vec3::new(0.4, -0.3, 0.5), cube_room.rotation);
         let start = holding_at(
@@ -642,7 +645,7 @@ fn a_pot_two_hands_pick_by_its_handles_is_set_down_where_the_place_has_it() {
             [index] => ObstacleId(index),
             ref several => panic!("{name}: object {id} is obstacles {several:?}"),
         };
-        let stood = planned.world.obstacles[index(first).0].pose();
+        let stood = planned.world[index(first)].pose;
         let grasps = at_the_handles().map(|hand| stood.inverse().mul_pose(hand));
         let pick = Pick {
             parts: vec![index(body), index(second)],
@@ -693,14 +696,14 @@ fn a_pot_two_hands_pick_by_its_handles_is_set_down_where_the_place_has_it() {
         assert_eq!(parts.len(), 2, "{name}: the place sets both parts down");
         let let_go = Act::LetGo {
             id: first,
-            at: set_down.pose(),
+            at: set_down.pose,
             on: Some(Under::Known(0)),
         };
         let down = holding.after(&[let_go]).expect("the let-go told");
         for (id, wanted) in [(first, set_down), (body, &parts[0]), (second, &parts[1])] {
             let object = down.objects().iter().find(|object| object.id == id);
             let stands = room_of(&object.expect("the pot's object").shape);
-            let (at, to) = (stands.pose(), wanted.pose());
+            let (at, to) = (stands.pose, wanted.pose);
             assert!(
                 at.position.distance(to.position) < 1e-5
                     && at.rotation.dot(to.rotation).abs() > 1.0 - 1e-6,
@@ -729,22 +732,22 @@ fn room_of(shape: &Shape) -> Obstacle {
             half_extents,
             rotation,
             ..
-        } => Obstacle::Cuboid {
-            center,
-            half_extents,
-            rotation,
-        },
+        } => Obstacle::new(
+            batchplan::Shape::Cuboid { half_extents },
+            Pose::new(center, rotation),
+        ),
         Shape::Cylinder {
             center,
             rotation,
             radius,
             half_height,
-        } => Obstacle::Cylinder {
-            center,
-            rotation,
-            radius,
-            half_height,
-        },
+        } => Obstacle::new(
+            batchplan::Shape::Cylinder {
+                radius,
+                half_height,
+            },
+            Pose::new(center, rotation),
+        ),
         _ => panic!("a shape these tests do not know: {shape:?}"),
     }
 }

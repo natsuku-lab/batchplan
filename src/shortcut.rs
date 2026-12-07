@@ -560,8 +560,8 @@ mod tests {
     use crate::robot::{Robot, RobotOptions};
     use crate::rrt::{RrtOptions, RrtProblem};
     use crate::trajopt::{PlanOptions, PlanProblem};
-    use crate::types::{Hand, WorldId};
-    use crate::world::{Obstacle, World};
+    use crate::types::{Hand, Pose, WorldId};
+    use crate::world::{Obstacle, Shape, World};
 
     fn ur5e() -> Robot {
         let ur5e = concat!(
@@ -640,14 +640,18 @@ mod tests {
         let mut scene = vec![];
         while scene.len() < 4 {
             let mut world = table.clone();
-            while world.obstacles.len() < 4 {
+            while world.iter().count() < 4 {
                 let (angle, radius) = (rng.range(-3.1, 3.1), rng.range(0.35, 0.7));
                 let mut posted = world.clone();
-                posted.obstacles.push(Obstacle::Cuboid {
-                    center: Vec3::new(radius * angle.cos(), radius * angle.sin(), 0.23),
-                    half_extents: Vec3::new(0.05, 0.05, 0.25),
-                    rotation: Quat::from_rotation_z(rng.range(0.0, 3.1)),
-                });
+                posted.add(Obstacle::new(
+                    Shape::Cuboid {
+                        half_extents: Vec3::new(0.05, 0.05, 0.25),
+                    },
+                    Pose::new(
+                        Vec3::new(radius * angle.cos(), radius * angle.sin(), 0.23),
+                        Quat::from_rotation_z(rng.range(0.0, 3.1)),
+                    ),
+                ));
                 if free(&posted, robot.default_q()) {
                     world = posted;
                 }

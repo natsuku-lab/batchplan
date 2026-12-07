@@ -470,8 +470,8 @@ mod tests {
     use crate::device::{self, Device};
     use crate::rng::Rng;
     use crate::robot::{CollisionModel, Robot, RobotOptions};
-    use crate::types::WorldId;
-    use crate::world::{Obstacle, World};
+    use crate::types::{Pose, WorldId};
+    use crate::world::{Obstacle, Shape, World};
 
     fn panda() -> Robot {
         let fingers = [
@@ -528,12 +528,13 @@ mod tests {
         let world = World::new(vec![
             Obstacle::cuboid(Vec3::new(0.5, 0.0, 0.4), Vec3::new(0.05, 0.3, 0.2)),
             Obstacle::sphere(Vec3::new(0.0, 0.5, 0.5), 0.15),
-            Obstacle::Capsule {
-                center: Vec3::new(-0.3, -0.3, 0.6),
-                rotation: Quat::from_rotation_x(1.0),
-                radius: 0.06,
-                half_length: 0.2,
-            },
+            Obstacle::new(
+                Shape::Capsule {
+                    radius: 0.06,
+                    half_length: 0.2,
+                },
+                Pose::new(Vec3::new(-0.3, -0.3, 0.6), Quat::from_rotation_x(1.0)),
+            ),
         ]);
         let spacing = 0.03;
         let mut rng = Rng::new(9);
@@ -588,7 +589,7 @@ mod tests {
                             state(a, b, m + 1, total, out);
                         }
                         let clear = device
-                            .clearance(&worlds, &vec![WorldId(query.world); total], &q)
+                            .clearance(&worlds, &vec![WorldId(query.world); total], &q, &[])
                             .unwrap();
                         clear
                             .into_iter()
@@ -630,7 +631,7 @@ mod tests {
         };
         let cpu = Device::cpu(&robot).unwrap();
         let probe = cpu.upload(&[ball(0.0)]).unwrap();
-        let touching = cpu.clearance(&probe, &[WorldId(0)], &q).unwrap()[0].world;
+        let touching = cpu.clearance(&probe, &[WorldId(0)], &q, &[]).unwrap()[0].world;
         let world = ball(0.008 - touching);
         let near: Vec<f32> = q.iter().map(|v| v + 1e-3).collect();
         let far: Vec<f32> = q.iter().map(|v| v + 2.0).collect();
@@ -657,7 +658,7 @@ mod tests {
         ];
         for device in devices(&robot) {
             let worlds = device.upload(std::slice::from_ref(&world)).unwrap();
-            let clear = device.clearance(&worlds, &[WorldId(0)], &q).unwrap()[0].world;
+            let clear = device.clearance(&worlds, &[WorldId(0)], &q, &[]).unwrap()[0].world;
             assert!(
                 clear > 0.005 && clear < 0.01,
                 "{}: the edge should pass 5-10 mm from the ball, not {clear}",

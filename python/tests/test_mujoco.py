@@ -269,7 +269,7 @@ def test_world_sync_from_mujoco_matches_live_geoms_and_excludes_robot(tmp_path):
     data.qpos[model.joint("flap_hinge").qposadr[0]] = np.deg2rad(60.0)
     mujoco.mj_forward(model, data)
 
-    world = bp.World.sync_from_mujoco(model, data, robot=robot, exclude=["held_prop"])
+    world, geoms = bp.World.sync_from_mujoco(model, data, robot=robot, exclude=["held_prop"])
     assert len(world.named("floor")) == 1
     assert len(world.named("rack")) == 3
     assert len(world.named("flap")) == 1
@@ -279,24 +279,31 @@ def test_world_sync_from_mujoco_matches_live_geoms_and_excludes_robot(tmp_path):
     assert world.named("arm_link1") == []
     assert world.named("held_prop") == []
     assert world.named("visual_only") == []
-    assert len(world.obstacles) == 6
+    assert len(world) == 6
+    # Each geom it added by its id, and none of those it left out.
+    assert sorted(geoms.values()) == list(world), "every obstacle came from one geom"
+    omitted = ("held_prop", "arm_base", "arm_link1")
+    left_out = {model.geom("visual_only").id} | {
+        g for g in range(model.ngeom) if model.body(model.geom_bodyid[g]).name in omitted
+    }
+    assert not left_out & set(geoms), geoms
 
     # Verify live flap position and rotated rack cylinders match MuJoCo geom_xpos to 1e-5 m.
-    flap_obs = world.obstacles[world.named("flap")[0]]
     flap_gid = model.geom("flap_plate").id
+    flap_obs = world[geoms[flap_gid]]
+    assert geoms[flap_gid] in world.named("flap")
     np.testing.assert_allclose(flap_obs.pose.position, data.geom_xpos[flap_gid], atol=1e-5)
-    for rack_idx, gname in zip(
-        world.named("rack"), ("rack_base", "rack_post_l", "rack_post_r"), strict=True
-    ):
+    for gname in ("rack_base", "rack_post_l", "rack_post_r"):
         gid = model.geom(gname).id
-        obs = world.obstacles[rack_idx]
+        obs = world[geoms[gid]]
+        assert obs.name == "rack", "named for its body"
         np.testing.assert_allclose(obs.pose.position, data.geom_xpos[gid], atol=1e-5)
 
     # Swing flap to -45 deg and re-sync: obstacle tracks live pose directly.
     data.qpos[model.joint("flap_hinge").qposadr[0]] = np.deg2rad(-45.0)
     mujoco.mj_forward(model, data)
-    world2 = bp.World.sync_from_mujoco(model, data, robot=robot, exclude=["held_prop"])
-    flap_obs2 = world2.obstacles[world2.named("flap")[0]]
+    world2, geoms2 = bp.World.sync_from_mujoco(model, data, robot=robot, exclude=["held_prop"])
+    flap_obs2 = world2[geoms2[flap_gid]]
     np.testing.assert_allclose(flap_obs2.pose.position, data.geom_xpos[flap_gid], atol=1e-5)
     assert np.linalg.norm(flap_obs2.pose.position - flap_obs.pose.position) > 0.05
 
@@ -363,11 +370,11 @@ def test_sync_from_mujoco_skips_excluded_high_poly_meshes_and_held_from_mujoco_b
     robot = bp.Robot.load(rpath, bp.RobotOptions(ee_links=["arm_link1"]))
 
     # 1st call populates cache; 2nd call must NOT convert the 20k excluded robot vertices.
-    w1 = bp.World.sync_from_mujoco(model, data, robot=robot, exclude=["coffee_mug"])
+    w1, _ = bp.World.sync_from_mujoco(model, data, robot=robot, exclude=["coffee_mug"])
     assert len(w1.named("scene_wedge")) == 1
     t0 = time.perf_counter()
     for _ in range(10):
-        w2 = bp.World.sync_from_mujoco(model, data, robot=robot, exclude=["coffee_mug"])
+        w2, _ = bp.World.sync_from_mujoco(model, data, robot=robot, exclude=["coffee_mug"])
     avg_ms = (time.perf_counter() - t0) * 1e3 / 10.0
     assert len(w2.named("scene_wedge")) == 1
     assert avg_ms < 5.0, f"cached sync_from_mujoco took {avg_ms:.2f} ms (expected < 5 ms)"
@@ -381,13 +388,13 @@ def test_sync_from_mujoco_skips_excluded_high_poly_meshes_and_held_from_mujoco_b
     # Table sits 10 cm below mug base (z = 0 vs base z = 0.1): zero contacts on CPU and GPU.
     dev = bp.Device.cpu(robot)
     worlds = dev.upload([w2])
-    contacts = dev.contacts_holding(worlds, [0], q.reshape(1, -1), 0.0, [held])
+    contacts = dev.contacts(worlds, [0], q.reshape(1, -1), 0.0, holding=[[held]])
     assert contacts == ((),)
     # Table raised to z = 0.08 (still 2 cm below mug base z = 0.1): still zero contacts (would
     # have plunged 28 mm deep if Held wiped the +0.048 m local offset).
     high_table = bp.World([bp.Obstacle.cuboid([0.3, 0.0, 0.06], [0.2, 0.2, 0.02])])
     worlds_high = dev.upload([high_table])
-    assert dev.contacts_holding(worlds_high, [0], q.reshape(1, -1), 0.0, [held]) == ((),)
+    assert dev.contacts(worlds_high, [0], q.reshape(1, -1), 0.0, holding=[[held]]) == ((),)
 
 
 def test_observe_grasp_across_a_lift():

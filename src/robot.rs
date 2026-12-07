@@ -2912,7 +2912,7 @@ pub(crate) fn object_spheres(
     o.check().map_err(Error::Input)?;
     if let [shape] = shapes {
         let own = covered(std::slice::from_ref(&shape.placed(Pose::IDENTITY)), o)?;
-        return Ok(placed_spheres(&own, shape.pose()));
+        return Ok(placed_spheres(&own, shape.pose));
     }
     covered(shapes, o)
 }
@@ -2993,7 +2993,8 @@ fn covered(shapes: &[Obstacle], o: &SphereOptions) -> error::Result<Vec<[f32; 4]
 
 /// An attached object's shape, placed in its link's frame.
 fn attached_shape(shape: &Obstacle) -> error::Result<Shape> {
-    use crate::world::Obstacle;
+    use crate::world::Shape as Solid;
+    let (center, rotation) = (shape.pose.position, shape.pose.rotation);
     let placed = |center: Vec3, rotation: Quat, geometry: Geometry| Shape {
         origin: Transform {
             rot: world::frame(rotation),
@@ -3001,18 +3002,12 @@ fn attached_shape(shape: &Obstacle) -> error::Result<Shape> {
         },
         geometry,
     };
-    Ok(match *shape {
-        Obstacle::Cuboid {
-            center,
-            half_extents,
-            rotation,
-        } => placed(center, rotation, Geometry::Box { half: half_extents }),
-        Obstacle::Sphere { center, radius } => {
-            placed(center, Quat::IDENTITY, Geometry::Sphere { radius })
+    Ok(match shape.shape {
+        Solid::Cuboid { half_extents } => {
+            placed(center, rotation, Geometry::Box { half: half_extents })
         }
-        Obstacle::Cylinder {
-            center,
-            rotation,
+        Solid::Sphere { radius } => placed(center, Quat::IDENTITY, Geometry::Sphere { radius }),
+        Solid::Cylinder {
             radius,
             half_height,
         } => placed(
@@ -3023,9 +3018,7 @@ fn attached_shape(shape: &Obstacle) -> error::Result<Shape> {
                 half_length: half_height,
             },
         ),
-        Obstacle::Capsule {
-            center,
-            rotation,
+        Solid::Capsule {
             radius,
             half_length,
         } => placed(
@@ -3036,7 +3029,7 @@ fn attached_shape(shape: &Obstacle) -> error::Result<Shape> {
                 half_length,
             },
         ),
-        Obstacle::Sdf { .. } => return Err(input!("attached objects cannot be distance grids")),
+        Solid::Sdf { .. } => return Err(input!("attached objects cannot be distance grids")),
     })
 }
 

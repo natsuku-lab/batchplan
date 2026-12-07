@@ -176,7 +176,7 @@ impl Kept {
             None => None,
         };
         let shape = scene.objects[index].shape.obstacle();
-        let placed = shape.pose();
+        let placed = shape.pose;
         let screw = Screw::about(bar.as_ref().map_or(placed.position, |bar| bar.center), up);
         let open = gripper.opening();
         // With its options checked, `grasps` refuses only a shape no grasp fits.

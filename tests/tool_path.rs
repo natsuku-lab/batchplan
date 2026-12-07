@@ -474,7 +474,7 @@ fn the_motion_through_a_singularity_stays_on_the_line() {
             hand: Hand(0),
             waypoints: vec![to],
             hold: vec![],
-            holding: None,
+            holding: vec![],
             also: vec![],
             tool_offset: None,
             tolerance: None,
@@ -528,10 +528,10 @@ fn the_hand_moves_into_a_grasp_only_where_it_may_touch() {
     // The approach: 8 cm along the tool's own z, ending around a bar through the open fingers.
     let grasp = start.mul_pose(Pose::new(Vec3::new(0.0, 0.0, 0.08), Quat::IDENTITY));
     let bar = Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.01, 0.06, 0.01)).placed(grasp);
-    let touching = World {
-        touch: vec![Touch::new(ObstacleId(0), robot.hand_links(Hand(0)))],
-        ..World::new(vec![bar.clone()])
-    };
+    let touching = World::new(vec![Obstacle {
+        touch: vec![Touch::new(robot.hand_links(Hand(0)))],
+        ..bar.clone()
+    }]);
     for device in common::devices(&robot) {
         let name = device.name();
         let blocked = follow(
@@ -714,9 +714,9 @@ fn a_start_that_collides_stops_a_path_that_does_not_move_the_hand() {
         payload: None,
     };
     let scenes = [
-        (None, Obstacle::sphere(hand.position, 0.05)),
+        (vec![], Obstacle::sphere(hand.position, 0.05)),
         (
-            Some(ball),
+            vec![ball],
             Obstacle::sphere(hand.mul_pose(out).position, 0.02),
         ),
     ];
@@ -729,7 +729,7 @@ fn a_start_that_collides_stops_a_path_that_does_not_move_the_hand() {
             };
             let world = World::new(vec![obstacle.clone()]);
             let result = follow(&device, world.clone(), std::slice::from_ref(&path));
-            let what = format!("{name}, holding {}", holding.is_some());
+            let what = format!("{name}, holding {}", !holding.is_empty());
             assert_eq!(result[0].fraction, 0.0, "{what}");
             assert!(
                 matches!(result[0].stopped, Some(ToolPathStop::Collision { .. })),
@@ -743,10 +743,10 @@ fn a_start_that_collides_stops_a_path_that_does_not_move_the_hand() {
             assert!(result[0].path.is_empty(), "{what}: no motion");
             // Only the ball collides where it is held.
             let bare = ToolPath {
-                holding: None,
+                holding: vec![],
                 ..path
             };
-            let clear = if holding.is_some() {
+            let clear = if !holding.is_empty() {
                 world
             } else {
                 World::default()
@@ -1206,7 +1206,7 @@ fn simultaneous_multi_hand_follow_tracks_both_arms_and_checks_self_collision() {
 }
 
 #[test]
-fn tool_offset_and_for_held_targets_in_follow_plan_and_ik() {
+fn tool_offsets_target_a_held_objects_feature_in_follow_plan_and_ik() {
     let robot = common::panda().unwrap();
     let start = robot.default_q().to_vec();
     let mug = Obstacle::cylinder(Vec3::ZERO, 0.035, 0.05);
@@ -1232,8 +1232,11 @@ fn tool_offset_and_for_held_targets_in_follow_plan_and_ik() {
         spout_start.position,
         Quat::from_rotation_x(40f32.to_radians()) * spout_start.rotation,
     );
-    let follow_path =
-        ToolPath::for_held_offset(start.clone(), held.clone(), spout_in_mug, vec![pour_end]);
+    let follow_path = ToolPath {
+        holding: vec![held.clone()],
+        tool_offset: Some(spout_offset),
+        ..ToolPath::new(start.clone(), held.hand, vec![pour_end])
+    };
     let o = ToolPathOptions::default();
     for d in common::devices(&robot) {
         let worlds = d.upload(&[World::default()]).unwrap();
@@ -1263,14 +1266,18 @@ fn tool_offset_and_for_held_targets_in_follow_plan_and_ik() {
             d.name()
         );
 
-        // `IkProblem::for_held_offset` and `PlanProblem::for_held_offset` target the spout directly.
+        // IK and a plan holding the mug with the spout as the tool target the spout directly.
         let target_spout = Pose::new(
             spout_start.position + Vec3::new(0.05, 0.08, -0.05),
             spout_start.rotation,
         );
-        let ik_prob = IkProblem::for_held_offset(&robot, held.clone(), spout_in_mug, target_spout);
+        let ik_prob = IkProblem {
+            holding: vec![held.clone()],
+            tool_offsets: vec![Some(spout_offset)],
+            ..IkProblem::new(target_spout)
+        };
         let ik = batchplan::solve_ik(&d, &worlds, &[ik_prob], &IkOptions::default()).unwrap();
-        let q_ik = ik.at(0).expect("for_held_offset IK solves").best();
+        let q_ik = ik.at(0).expect("IK at the spout solves").best();
         let reached_spout = held.object_pose(&robot, q_ik).mul_pose(spout_in_mug);
         assert!(
             reached_spout.position.distance(target_spout.position)
@@ -1286,15 +1293,13 @@ fn tool_offset_and_for_held_targets_in_follow_plan_and_ik() {
             reached_spout.rotation.angle_between(target_spout.rotation)
         );
 
-        let plan_prob = PlanProblem::for_held_offset(
-            &robot,
-            start.clone(),
-            held.clone(),
-            spout_in_mug,
-            target_spout,
-        );
+        let plan_prob = PlanProblem {
+            holding: vec![held.clone()],
+            tool_offsets: vec![Some(spout_offset)],
+            ..PlanProblem::new(start.clone(), target_spout)
+        };
         let planned = batchplan::plan(&d, &worlds, &[plan_prob], &PlanOptions::default()).unwrap();
-        let path_cp = planned.at(0).expect("for_held_offset plan solves").path;
+        let path_cp = planned.at(0).expect("a plan to the spout solves").path;
         let end_q = &path_cp[path_cp.len() - robot.dof()..];
         let plan_spout = held.object_pose(&robot, end_q).mul_pose(spout_in_mug);
         assert!(
@@ -1458,7 +1463,7 @@ fn partial_dof_pose_tolerance_completes_descent_at_wrist_limit() {
     assert!((p_wp.y - (hand0.position.y + 0.04)).abs() <= 0.0025);
     assert!((p_wp.z - (hand0.position.z - 0.04)).abs() <= 0.0025);
 
-    // Non-unit / zero quaternions in waypoints and `for_held_offset` return Error::Input, never panic.
+    // Non-unit / zero quaternions in waypoints and tool offsets return Error::Input, never panic.
     let bad_zero = Pose::new(hand0.position, Quat::from_xyzw(0.0, 0.0, 0.0, 0.0));
     let bad_len = Pose::new(hand0.position, Quat::from_xyzw(0.0, 0.0, 0.0, 2.0));
     assert!(matches!(
@@ -1482,17 +1487,29 @@ fn partial_dof_pose_tolerance_completes_descent_at_wrist_limit() {
         carries: vec![],
         payload: None,
     };
-    let bad_off_tp = ToolPath::for_held_offset(start.clone(), held.clone(), bad_zero, vec![hand0]);
+    let bad_off_tp = ToolPath {
+        holding: vec![held.clone()],
+        tool_offset: Some(held.offset_in_hand(bad_zero)),
+        ..ToolPath::new(start.clone(), held.hand, vec![hand0])
+    };
     assert!(matches!(
         batchplan::follow(&device, &worlds, &[bad_off_tp], &o),
         Err(Error::Input(_))
     ));
-    let bad_off_ik = IkProblem::for_held_offset(&robot, held.clone(), bad_len, hand0);
+    let bad_off_ik = IkProblem {
+        holding: vec![held.clone()],
+        tool_offsets: vec![Some(held.offset_in_hand(bad_len))],
+        ..IkProblem::new(hand0)
+    };
     assert!(matches!(
         batchplan::solve_ik(&device, &worlds, &[bad_off_ik], &IkOptions::default()),
         Err(Error::Input(_))
     ));
-    let bad_off_plan = PlanProblem::for_held_offset(&robot, start, held, bad_zero, hand0);
+    let bad_off_plan = PlanProblem {
+        tool_offsets: vec![Some(held.offset_in_hand(bad_zero))],
+        holding: vec![held],
+        ..PlanProblem::new(start, hand0)
+    };
     assert!(matches!(
         batchplan::plan(&device, &worlds, &[bad_off_plan], &PlanOptions::default()),
         Err(Error::Input(_))

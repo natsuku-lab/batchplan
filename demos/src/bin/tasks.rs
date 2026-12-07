@@ -16,8 +16,8 @@ use anyhow::Result;
 use batchplan::glam::{Quat, Vec3};
 use batchplan::rng::Rng;
 use batchplan::{
-    GripperCalibration, Hand, Obstacle, ObstacleId, Pick, Place, Pose, Robot, ShapeGraspOptions,
-    TaskOptions, TaskPlan, Trajectory, World, WorldId,
+    GripperCalibration, Hand, Obstacle, ObstacleId, Pick, Place, Pose, Robot, Shape,
+    ShapeGraspOptions, TaskOptions, TaskPlan, Trajectory, World, WorldId,
 };
 use batchplan_demos::{Args, OPEN, RobotMeshes};
 
@@ -132,13 +132,13 @@ fn episode(robot: &Robot, start: Pose, picked: &TaskPlan, placed: &TaskPlan) -> 
         .placed
         .as_ref()
         .expect("a place leaves its object placed")
-        .pose();
+        .pose;
     #[expect(
         clippy::wildcard_enum_match_arm,
-        reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+        reason = "`Shape` is non-exhaustive: a match on it outside its crate needs a wildcard"
     )]
-    let closed = match held.object {
-        Obstacle::Cuboid { half_extents, .. } => half_extents.y,
+    let closed = match held.object.shape {
+        Shape::Cuboid { half_extents } => half_extents.y,
         _ => OPEN,
     };
     let mut e = Episode::new();
@@ -175,7 +175,7 @@ fn main() -> Result<()> {
         .iter()
         .enumerate()
         .map(|(w, world)| {
-            let object = world.obstacles[BOX].placed(Pose::IDENTITY);
+            let object = world[ObstacleId(BOX)].placed(Pose::IDENTITY);
             Ok(Pick {
                 support: vec![ObstacleId(0)],
                 world: WorldId(w),
@@ -219,7 +219,7 @@ fn main() -> Result<()> {
     let mut episodes: Vec<Option<Episode>> = vec![];
     let mut notes = vec![];
     for w in 0..count {
-        let start = worlds[w].obstacles[BOX].pose();
+        let start = worlds[w][ObstacleId(BOX)].pose;
         let note = match (
             picked[w].as_deref(),
             placing_of[w].map(|p| placed[p].as_deref()),
@@ -278,10 +278,9 @@ fn main() -> Result<()> {
             &rerun::Transform3D::from_translation(offsets[w].to_array()),
         )?;
         let fixed: Vec<(usize, &Obstacle)> = worlds[w]
-            .obstacles
             .iter()
-            .enumerate()
-            .filter(|(k, _)| *k != BOX)
+            .filter(|&(id, _)| id.0 != BOX)
+            .map(|(id, o)| (id.0, o))
             .collect();
         rec.log_static(
             format!("{scene}/obstacles"),
@@ -293,7 +292,7 @@ fn main() -> Result<()> {
                 }
             }),
         )?;
-        let Obstacle::Cuboid { half_extents, .. } = worlds[w].obstacles[BOX] else {
+        let Shape::Cuboid { half_extents } = worlds[w][ObstacleId(BOX)].shape else {
             unreachable!("every scene's box is a cuboid")
         };
         let color = if episodes[w].is_some() {
@@ -337,7 +336,7 @@ fn main() -> Result<()> {
             }
             None => rec.log_static(
                 format!("{scene}/object"),
-                &batchplan_demos::transform(&worlds[w].obstacles[BOX].pose()),
+                &batchplan_demos::transform(&worlds[w][ObstacleId(BOX)].pose),
             )?,
         }
     }

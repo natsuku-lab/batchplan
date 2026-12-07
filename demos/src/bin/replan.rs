@@ -61,7 +61,7 @@ fn main() -> Result<()> {
     let mut worlds: Vec<World> = (0..count)
         .map(|_| {
             let mut w = batchplan_demos::tabletop(&mut rng);
-            w.obstacles.push(Obstacle::cuboid(PARKED, BOX));
+            w.add(Obstacle::cuboid(PARKED, BOX));
             w
         })
         .collect();
@@ -90,12 +90,9 @@ fn main() -> Result<()> {
             scene.as_str(),
             &rerun::Transform3D::from_translation(offsets[i].to_array()),
         )?;
-        let fixed: Vec<(usize, &Obstacle)> = w
-            .obstacles
-            .iter()
-            .enumerate()
-            .take(w.obstacles.len() - 1)
-            .collect();
+        let mut fixed: Vec<(usize, &Obstacle)> = w.iter().map(|(id, o)| (id.0, o)).collect();
+        // All but the parked box, added last.
+        fixed.pop();
         rec.log_static(
             format!("{scene}/obstacles"),
             &batchplan_demos::boxes(&fixed, |k| {
@@ -226,9 +223,10 @@ fn main() -> Result<()> {
                 let left = tr.duration() - (t - m.began);
                 tr.at(t - m.began + left * rng.range(AHEAD.0, AHEAD.1), &mut state);
                 let center = robot.ee_pose(&state.position, Hand(0)).position;
-                let last = worlds[i].obstacles.len() - 1;
-                let previous = worlds[i].obstacles[last].clone();
-                worlds[i].obstacles[last] = Obstacle::cuboid(center, BOX);
+                // The box, parked or pushed, is the world's last obstacle.
+                let (last, previous) = worlds[i].iter().last().expect("each world has its box");
+                let previous = previous.clone();
+                worlds[i][last] = Obstacle::cuboid(center, BOX);
                 uploaded = device.upload(&worlds)?;
                 let ends = device.evaluate(
                     &uploaded,
@@ -262,7 +260,7 @@ fn main() -> Result<()> {
                         blocked.push(i);
                     }
                     None => {
-                        worlds[i].obstacles[last] = previous;
+                        worlds[i][last] = previous;
                         uploaded = device.upload(&worlds)?;
                     }
                 }
@@ -281,7 +279,7 @@ fn main() -> Result<()> {
                         }),
                         hold: vec![],
                         constraints: vec![],
-                        holding: None,
+                        holding: vec![],
                         tool_offsets: vec![],
                     })
                     .collect();

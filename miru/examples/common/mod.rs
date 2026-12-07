@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use batchplan::{CollisionModel, Device, Intrinsics, Obstacle, Pose, Robot, RobotOptions};
+use batchplan::{CollisionModel, Device, Intrinsics, Obstacle, Pose, Robot, RobotOptions, Shape};
 use glam::{Quat, Vec2, Vec3};
 use miru::Noise;
 use serde_json::Value;
@@ -226,17 +226,19 @@ pub fn fixtures(folder: &Path) -> Result<Vec<Obstacle>, Error> {
         let half_extents = numbers(&cuboid["half_extents"]);
         let round = (cylinder["radius"].as_f64()).zip(cylinder["half_height"].as_f64());
         let shape = match (&half_extents[..], round) {
-            (&[x, y, z], _) => Obstacle::Cuboid {
-                center,
-                half_extents: Vec3::new(x, y, z),
-                rotation,
-            },
-            (_, Some((radius, half_height))) => Obstacle::Cylinder {
-                center,
-                rotation,
-                radius: radius as f32,
-                half_height: half_height as f32,
-            },
+            (&[x, y, z], _) => Obstacle::new(
+                Shape::Cuboid {
+                    half_extents: Vec3::new(x, y, z),
+                },
+                Pose::new(center, rotation),
+            ),
+            (_, Some((radius, half_height))) => Obstacle::new(
+                Shape::Cylinder {
+                    radius: radius as f32,
+                    half_height: half_height as f32,
+                },
+                Pose::new(center, rotation),
+            ),
             _ => return Err(format!("a fixture neither box nor cylinder: {fixture}").into()),
         };
         Ok(shape)

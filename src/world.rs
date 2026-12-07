@@ -1,23 +1,24 @@
 //! Collision worlds: obstacles and their signed distance functions. Batched queries reference
 //! worlds by index, so one call can cover thousands of different environments.
 
+use std::ops::{Index, IndexMut};
 use std::path::Path;
 use std::sync::Arc;
 
 use glam::{Mat3, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
-use crate::description::{Geometry, Shape};
+use crate::description::{self, Geometry};
 use crate::device::RobotPart;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, input};
 use crate::held;
 use crate::rng::Rng;
 use crate::robot::Robot;
 use crate::sdf::{self, SdfGrid, SdfOptions};
 use crate::types::{Hand, ObstacleId, Pose};
 
-/// A solid shape a robot must not touch, in world coordinates (meters). Each is placed by its
-/// centre and, except for a sphere, a rotation that maps its own axes to the world's.
+/// A solid's shape in its own frame (meters), centred on the frame's origin along its axes: what
+/// an [`Obstacle`] places.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -25,143 +26,109 @@ use crate::types::{Hand, ObstacleId, Pose};
     missing_docs,
     reason = "the enum's doc gives every field's units and frame"
 )]
-pub enum Obstacle {
-    /// Oriented box.
+pub enum Shape {
+    /// A box.
     Cuboid {
-        center: Vec3,
         /// Half the box's size along each of its axes.
         half_extents: Vec3,
-        rotation: Quat,
     },
-    Sphere {
-        center: Vec3,
-        radius: f32,
-    },
-    /// Solid cylinder along its local z axis.
+    /// A ball.
+    Sphere { radius: f32 },
+    /// Solid cylinder along its z axis.
     Cylinder {
-        center: Vec3,
-        rotation: Quat,
         radius: f32,
         /// Half its length along its axis.
         half_height: f32,
     },
-    /// Capsule around the local z segment from `-half_length` to `half_length`.
-    Capsule {
-        center: Vec3,
-        rotation: Quat,
-        radius: f32,
-        half_length: f32,
-    },
-    /// A signed distance grid with its frame at `center`. Worlds can share a grid; a device
-    /// uploads it once.
-    Sdf {
-        grid: Arc<SdfGrid>,
-        center: Vec3,
-        rotation: Quat,
-    },
+    /// Capsule around the z segment from `-half_length` to `half_length`.
+    Capsule { radius: f32, half_length: f32 },
+    /// A signed distance grid, its frame the shape's. Worlds can share a grid; a device uploads it
+    /// once.
+    Sdf { grid: Arc<SdfGrid> },
+}
+
+/// A solid a robot must not touch: a shape placed by a pose, what it is called and what may
+/// touch it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Obstacle {
+    /// Its shape, in its own frame.
+    #[serde(flatten)]
+    pub shape: Shape,
+    /// Its frame (centre and rotation) in the frame it is given in: the world's for an obstacle of
+    /// a world, a held object's or a body's for their shapes. A sphere has no axes to turn:
+    /// [`Obstacle::new`], [`Obstacle::placed`], [`Obstacle::transformed`] and the loaders give it
+    /// no rotation.
+    pub pose: Pose,
+    /// What it is called, as a scene's named objects are: several may share a name, as the parts
+    /// of one body do. [`World::named`] finds them; [`World::load`] names each by the file's body
+    /// (or the geom or prim of the world's own), and [`World::bodies`] each body's by the body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// What may touch it, in a world, as fingers touch what they grasp: contact between them is
+    /// not a collision, anywhere batchplan checks one. It means nothing for a held object's,
+    /// an attached object's or a body's shapes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub touch: Vec<Touch>,
 }
 
 /// One scene to plan in. Problems name their world by its index in the batch uploaded with
-/// [`Device::upload`](crate::Device::upload).
+/// [`Device::upload`](crate::Device::upload); obstacles are named by the [`ObstacleId`]
+/// [`World::add`] gives them, which no other obstacle's removal changes: `world[id]`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct World {
-    /// Everything in the scene; uploading checks each is well formed.
-    pub obstacles: Vec<Obstacle>,
-    /// Links allowed to touch particular obstacles, as fingers touch what they grasp: contact
-    /// between them is not a collision, anywhere batchplan checks one.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub touch: Vec<Touch>,
-    /// What each obstacle is called, as a scene's named objects are: `names[k]` names
-    /// `obstacles[k]`, and obstacles past the end, or named `""`, have none. Several obstacles
-    /// may share a name, as the parts of one body do. [`World::load`] names each by the file's
-    /// body (or the geom or prim of the world's own), [`World::add_body`] by the body, and
-    /// [`World::named`] finds them, for a task's `support` or a [`Touch`]. Uploading refuses
-    /// more names than obstacles.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub names: Vec<String>,
+    /// Each obstacle at its id: `None` where one was removed. Uploading checks each is well
+    /// formed.
+    obstacles: Vec<Option<Obstacle>>,
 }
 
-/// Links that may touch one obstacle of a [`World`], or keep a per-pair clearance bound against
-/// it. Their names are resolved when the world is uploaded, against the robot of the device it is
-/// uploaded to; devices made from that one with [`Device::with_robot`](crate::Device::with_robot)
-/// for an attached object keep them. What a problem's held object may touch is named with
-/// [`Touch::held`] or [`Touch::held_guarded`], on the device that holds nothing; a world uploaded
-/// to a device that holds an object names its link.
+/// Parts of the robot that may touch an obstacle ([`Obstacle::touch`]), or keep a per-pair
+/// clearance bound against it. Their links are resolved when the world is uploaded, against the
+/// robot of the device it is uploaded to; devices made from that one with
+/// [`Device::with_robot`](crate::Device::with_robot) for an attached object keep them. What a
+/// problem's held object may touch is named with [`Touch::held`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Touch {
-    /// The obstacle.
-    pub obstacle: ObstacleId,
     /// Parts of the robot: its links, such as a hand's
     /// ([`Robot::hand_links`](crate::Robot::hand_links)), or what a hand holds.
     pub links: Vec<RobotPart>,
-    /// Minimum allowed signed distance (meters) between `links` and `obstacle`, or `None` to
+    /// Minimum allowed signed distance (meters) between `links` and the obstacle, or `None` to
     /// ignore contact between them altogether (binary allowed contact, as [`Touch::new`]
     /// creates).
     ///
     /// With `Some(clearance)`:
-    /// - `clearance <= 0.0` (e.g. `0.0` or `-0.005` for guarded surface sliding): the pair
+    /// - `clearance <= 0.0` (e.g. `0.0` or `-0.004` for guarded surface sliding, letting spheres
+    ///   graze 4 mm into a tabletop or rack divider without plunging through it): the pair
     ///   bypasses the planner's global standoff clearance and soft margin so the link can slide
     ///   along the surface without repulsion, while still colliding and repelling if spheres go
     ///   deeper than `clearance`.
     /// - `clearance > 0.0` (e.g. `0.02`): requires at least `clearance` meters of separation
     ///   everywhere (IK, planning, `follow`, `evaluate`, `contacts`).
+    ///
+    /// `Touch { clearance: Some(-0.004), ..Touch::new(fingers) }` guards a link set, and
+    /// `..Touch::held(hand)` what a hand holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clearance: Option<f32>,
 }
 
 impl Touch {
-    /// Lets `links` touch obstacle `obstacle` freely:
-    /// `Touch::new(ObstacleId(0), robot.hand_links(Hand(0)))`.
+    /// Lets `links` touch the obstacle freely:
+    /// `world[table].touch.push(Touch::new(robot.hand_links(Hand(0))))`.
     #[must_use]
-    pub fn new<S: Into<RobotPart>>(
-        obstacle: ObstacleId,
-        links: impl IntoIterator<Item = S>,
-    ) -> Touch {
+    pub fn new<S: Into<RobotPart>>(links: impl IntoIterator<Item = S>) -> Touch {
         Touch {
-            obstacle,
             links: links.into_iter().map(Into::into).collect(),
             clearance: None,
         }
     }
 
-    /// Sets a per-pair minimum signed distance `clearance` (meters) between `links` and obstacle
-    /// `obstacle`: negative or zero for guarded surface sliding (e.g. `-0.004` lets spheres graze
-    /// 4 mm into a tabletop or rack divider without plunging through it), positive for extra
-    /// standoff.
+    /// Lets what hand `hand` holds touch the obstacle freely, as an object rests on what it is
+    /// set down on: the object of a problem's `holding` ([`Held`](crate::Held)). The same touch as
+    /// `Touch::new([RobotPart::Held(hand)])`.
     #[must_use]
-    pub fn guarded<S: Into<RobotPart>>(
-        obstacle: ObstacleId,
-        links: impl IntoIterator<Item = S>,
-        clearance: f32,
-    ) -> Touch {
+    pub fn held(hand: Hand) -> Touch {
         Touch {
-            obstacle,
-            links: links.into_iter().map(Into::into).collect(),
-            clearance: Some(clearance),
-        }
-    }
-
-    /// Lets what hand `hand` holds touch obstacle `obstacle`, as an object rests on what it is set
-    /// down on: the object of a problem's `holding` ([`Held`](crate::Held)). The device that
-    /// holds nothing takes it, for one hand in an upload; problems that hold nothing are checked
-    /// as without it.
-    #[must_use]
-    pub fn held(obstacle: ObstacleId, hand: Hand) -> Touch {
-        Touch {
-            obstacle,
             links: vec![RobotPart::Held(hand)],
             clearance: None,
-        }
-    }
-
-    /// Sets a per-pair minimum signed distance `clearance` (meters) between what hand `hand` holds
-    /// and obstacle `obstacle`, as [`Touch::guarded`] does for a robot link.
-    #[must_use]
-    pub fn held_guarded(obstacle: ObstacleId, hand: Hand, clearance: f32) -> Touch {
-        Touch {
-            obstacle,
-            links: vec![RobotPart::Held(hand)],
-            clearance: Some(clearance),
         }
     }
 }
@@ -176,7 +143,8 @@ pub struct Distance {
     pub gradient: Vec3,
 }
 
-/// Random configurations [`World::always_touching`] tests besides the default one, and their seed.
+/// Random configurations [`World::add_always_touching`] tests besides the default one, and their
+/// seed.
 const ALWAYS_SAMPLES: usize = 1000;
 const ALWAYS_SEED: u64 = 11;
 
@@ -188,65 +156,69 @@ const PLANE_SLAB: f32 = 0.05;
 const PLANE_EXTENT: f32 = 50.0;
 
 impl World {
-    /// A world of `obstacles`, none of which any link may touch.
+    /// A world of `obstacles`, their ids `0..` in order.
     #[must_use]
     pub fn new(obstacles: Vec<Obstacle>) -> World {
         World {
-            obstacles,
-            touch: vec![],
-            names: vec![],
+            obstacles: obstacles.into_iter().map(Some).collect(),
         }
     }
 
-    /// The obstacles named `name`, in order: empty where none is, and for `""`, which names
-    /// nothing.
+    /// Adds `obstacle` and gives its id: one no obstacle of this world had.
+    pub fn add(&mut self, obstacle: Obstacle) -> ObstacleId {
+        self.obstacles.push(Some(obstacle));
+        ObstacleId(self.obstacles.len() - 1)
+    }
+
+    /// Takes obstacle `id` out of the world, as a hand picking it up does, and returns it, with
+    /// its name and touches. Every other obstacle keeps its id. An `Error::Input` for an id the
+    /// world does not have. Ids are never reused, and each removed one stays an empty place that
+    /// iterating, uploading and exporting the world still walk: a world changed over many ticks is
+    /// built again ([`World::new`], or Python's `World.sync_from_mujoco`), not kept.
+    pub fn remove(&mut self, id: ObstacleId) -> Result<Obstacle> {
+        let slot = self.obstacles.get_mut(id.0).and_then(Option::take);
+        slot.ok_or_else(|| input!("obstacle {} is not in the world", id.0))
+    }
+
+    /// Obstacle `id`, where the world has it.
+    #[must_use]
+    pub fn get(&self, id: ObstacleId) -> Option<&Obstacle> {
+        self.obstacles.get(id.0)?.as_ref()
+    }
+
+    /// Obstacle `id`, to change, where the world has it.
+    pub fn get_mut(&mut self, id: ObstacleId) -> Option<&mut Obstacle> {
+        self.obstacles.get_mut(id.0)?.as_mut()
+    }
+
+    /// Every obstacle with its id, in the order of their ids.
+    pub fn iter(&self) -> impl Iterator<Item = (ObstacleId, &Obstacle)> {
+        let slots = self.obstacles.iter().enumerate();
+        slots.filter_map(|(k, o)| Some((ObstacleId(k), o.as_ref()?)))
+    }
+
+    /// The obstacles named `name`, in order: empty where none is.
     #[must_use]
     pub fn named(&self, name: &str) -> Vec<ObstacleId> {
-        let names = self.names.iter().enumerate();
-        let named = names.filter(|(_, n)| !name.is_empty() && *n == name);
-        named.map(|(k, _)| ObstacleId(k)).collect()
+        let named = self.iter().filter(|(_, o)| o.name.as_deref() == Some(name));
+        named.map(|(id, _)| id).collect()
     }
 
-    /// Adds `body`'s shapes with its frame at `pose` ([`Body::at`]), named for the body: as a
-    /// simulator's body where it is now.
-    pub fn add_body(&mut self, body: &Body, pose: Pose) {
-        let shapes = body.at(pose);
-        self.names.resize(self.obstacles.len(), String::new());
-        self.names
-            .extend(std::iter::repeat_n(body.name.clone(), shapes.len()));
-        self.obstacles.extend(shapes);
+    /// Adds `body`'s shapes with its frame at `pose` ([`Body::at`]), named for the body, as a
+    /// simulator's body where it is now, and gives their ids.
+    pub fn add_body(&mut self, body: &Body, pose: Pose) -> Vec<ObstacleId> {
+        let shapes = body.at(pose).into_iter();
+        shapes.map(|shape| self.add(shape)).collect()
     }
 
-    /// Takes obstacle `obstacle` out of the world, as a hand picking it up does, and returns it.
-    /// Its touches and its name go with it, and those of the obstacles after it follow them
-    /// down.
-    pub fn remove(&mut self, obstacle: ObstacleId) -> Result<Obstacle> {
-        let (obstacle, count) = (obstacle.0, self.obstacles.len());
-        if obstacle >= count {
-            return Err(Error::Input(format!("obstacle {obstacle} of {count}")));
-        }
-        self.touch.retain(|t| t.obstacle.0 != obstacle);
-        for t in &mut self.touch {
-            if t.obstacle.0 > obstacle {
-                t.obstacle.0 -= 1;
-            }
-        }
-        if obstacle < self.names.len() {
-            self.names.remove(obstacle);
-        }
-        Ok(self.obstacles.remove(obstacle))
-    }
-
-    /// Touches for the links of `robot` that touch an obstacle in every configuration, as the
+    /// Lets the links of `robot` that touch an obstacle in every configuration touch it, as the
     /// links just above a robot's base rest on the table it stands on: from rest there, every
-    /// plan's start would collide. Add them to [`World::touch`]. MoveIt's setup assistant finds
-    /// link pairs that always collide the same way, by sampling: a link counts where its spheres
-    /// overlap the obstacle at the default configuration and at each of 1,000 random ones within
-    /// the joint limits. Links no joint moves are never checked against the world, so they are
-    /// left out; so are links the world already lets touch the obstacle. One touch per obstacle
-    /// that has any, in obstacle order.
-    #[must_use]
-    pub fn always_touching(&self, robot: &Robot) -> Vec<Touch> {
+    /// plan's start would collide. MoveIt's setup assistant finds link pairs that always collide
+    /// the same way, by sampling: a link counts where its spheres overlap the obstacle at the
+    /// default configuration and at each of 1,000 random ones within the joint limits. Links no
+    /// joint moves are never checked against the world, so they are left out; so are links the
+    /// obstacle already lets touch it. One [`Touch::new`] added to each obstacle that has any.
+    pub fn add_always_touching(&mut self, robot: &Robot) {
         let mut rng = Rng::new(ALWAYS_SEED);
         // Within `lower` and `upper`: a continuous joint's are the turn it samples from.
         let samples =
@@ -255,28 +227,28 @@ impl World {
                     .map(|j| rng.range(robot.lower[j], robot.upper[j]))
                     .collect::<Vec<f32>>()
             }));
-        let allowed = |obstacle: usize, link: &str| {
-            self.touch.iter().any(|t| {
-                t.obstacle.0 == obstacle
-                    && t.clearance.is_none()
-                    && t.links.iter().any(|l| held::link_of(l) == link)
-            })
+        let allowed = |obstacle: &Obstacle, link: &str| {
+            let free = obstacle.touch.iter().filter(|t| t.clearance.is_none());
+            free.flat_map(|t| &t.links)
+                .any(|l| held::link_of(l) == link)
         };
         // Per obstacle, the moving links with spheres that touch it in every sample so far.
-        let mut touching: Vec<Vec<usize>> = (0..self.obstacles.len())
-            .map(|k| {
-                (0..robot.links.len())
+        let mut touching: Vec<(ObstacleId, Vec<usize>)> = self
+            .iter()
+            .map(|(id, o)| {
+                let links = (0..robot.links.len())
                     .filter(|&l| robot.sphere_ranges[l][1] > 0 && !robot.links[l].chain.is_empty())
-                    .filter(|&l| !allowed(k, &robot.links[l].name))
-                    .collect()
+                    .filter(|&l| !allowed(o, &robot.links[l].name));
+                (id, links.collect())
             })
             .collect();
         for q in samples {
-            if touching.iter().all(Vec::is_empty) {
+            if touching.iter().all(|(_, links)| links.is_empty()) {
                 break;
             }
             let fk = robot.fk(&q);
-            for (obstacle, links) in self.obstacles.iter().zip(&mut touching) {
+            for (id, links) in &mut touching {
+                let obstacle = &self[*id];
                 links.retain(|&link| {
                     let [first, count] = robot.sphere_ranges[link];
                     robot.spheres[first as usize..(first + count) as usize]
@@ -288,17 +260,12 @@ impl World {
                 });
             }
         }
-        touching
-            .into_iter()
-            .enumerate()
-            .filter(|(_, links)| !links.is_empty())
-            .map(|(k, links)| {
-                Touch::new(
-                    ObstacleId(k),
-                    links.into_iter().map(|l| robot.links[l].name.clone()),
-                )
-            })
-            .collect()
+        for (id, links) in touching {
+            if !links.is_empty() {
+                let names = links.into_iter().map(|l| robot.links[l].name.clone());
+                self[id].touch.push(Touch::new(names));
+            }
+        }
     }
 
     /// The static collision geometry of a scene file: what the file fixes in place. MJCF (`.xml`,
@@ -308,9 +275,9 @@ impl World {
     /// bounding boxes; meshes become distance grids laid out by `grids`, as convex hulls where the
     /// format collides them that way (MJCF always, USD with `physics:approximation =
     /// "convexHull"`). Robots in the same file are left out. With [`World::bodies`], every
-    /// colliding shape of the file but the robot's, each once. Each is named ([`World::names`])
-    /// for the body it belongs to, or a geom or prim of the world's own by its own name, so a
-    /// table is `world.named("table")`.
+    /// colliding shape of the file but the robot's, each once. Each is named
+    /// ([`Obstacle::name`]) for the body it belongs to, or a geom or prim of the world's own by
+    /// its own name, so a table is `world.named("table")`.
     pub fn load(path: impl AsRef<Path>, grids: &SdfOptions) -> Result<World> {
         let path = path.as_ref();
         Self::read(path, grids).map_err(|e| Error::Load {
@@ -320,85 +287,114 @@ impl World {
     }
 
     fn read(path: &Path, grids: &SdfOptions) -> anyhow::Result<World> {
-        let scene = crate::description::load_scene(path)?;
+        let scene = description::load_scene(path)?;
         let obstacles = scene
             .iter()
-            .map(|(_, s)| obstacle(s, grids))
+            .map(|(name, s)| Ok(named(obstacle(s, grids)?, name)))
             .collect::<anyhow::Result<_>>()?;
-        Ok(World {
-            names: scene.into_iter().map(|(name, _)| name).collect(),
-            ..World::new(obstacles)
-        })
+        Ok(World::new(obstacles))
+    }
+}
+
+/// `obstacle` called `name`, but for `""`, which names nothing.
+fn named(obstacle: Obstacle, name: &str) -> Obstacle {
+    match name.is_empty() {
+        true => obstacle,
+        false => obstacle.named(name),
+    }
+}
+
+impl Index<ObstacleId> for World {
+    type Output = Obstacle;
+
+    /// Obstacle `id`. Panics where the world does not have it ([`World::get`] does not).
+    fn index(&self, id: ObstacleId) -> &Obstacle {
+        self.get(id)
+            .unwrap_or_else(|| panic!("obstacle {} is not in the world", id.0))
+    }
+}
+
+impl IndexMut<ObstacleId> for World {
+    /// Obstacle `id`, to change. Panics where the world does not have it.
+    fn index_mut(&mut self, id: ObstacleId) -> &mut Obstacle {
+        self.get_mut(id)
+            .unwrap_or_else(|| panic!("obstacle {} is not in the world", id.0))
     }
 }
 
 impl World {
+    /// The id its next [`World::add`] gives: one past the last it has given, removed or not.
+    /// What a task sets in its world in its own right is numbered from it: the object a place
+    /// sets down, the object a handover changes hands over, and what rides on each.
+    pub(crate) fn next_id(&self) -> ObstacleId {
+        ObstacleId(self.obstacles.len())
+    }
+
     /// Why these obstacles cannot be collision-checked, if they cannot.
     pub(crate) fn check(&self) -> Result<()> {
-        for (k, o) in self.obstacles.iter().enumerate() {
+        for (id, o) in self.iter() {
             o.check()
-                .map_err(|e| Error::Input(format!("obstacle {k}: {e}")))?;
-        }
-        for (k, t) in self.touch.iter().enumerate() {
-            if t.obstacle.0 >= self.obstacles.len() {
-                return Err(Error::Input(format!(
-                    "touch {k}: obstacle {} of {}",
-                    t.obstacle.0,
-                    self.obstacles.len()
-                )));
+                .map_err(|e| Error::Input(format!("obstacle {}: {e}", id.0)))?;
+            for (k, t) in o.touch.iter().enumerate() {
+                if let Some(c) = t.clearance
+                    && (!c.is_finite() || c.abs() >= 1e10)
+                {
+                    return Err(Error::Input(format!(
+                        "obstacle {}, touch {k}: clearance must be finite, got {c}",
+                        id.0
+                    )));
+                }
             }
-            if let Some(c) = t.clearance
-                && (!c.is_finite() || c.abs() >= 1e10)
-            {
-                return Err(Error::Input(format!(
-                    "touch {k}: clearance must be finite, got {c}"
-                )));
-            }
-        }
-        if self.names.len() > self.obstacles.len() {
-            return Err(Error::Input(format!(
-                "{} names for {} obstacles",
-                self.names.len(),
-                self.obstacles.len()
-            )));
         }
         Ok(())
     }
 
-    /// The links allowed to touch each obstacle, by index in `robot`'s links: `words` 64-bit
-    /// words per obstacle for binary touches, plus `guards` (`links` floats per obstacle, `FAR`
-    /// where unguarded) when any touch sets a per-pair `clearance`. Empty when no link may touch
-    /// anything.
-    pub(crate) fn touch_sets(&self, robot: &Robot) -> Result<LinkSets> {
-        if self.touch.is_empty() {
+    /// Whether any obstacle lets a link touch it.
+    pub(crate) fn touches(&self) -> bool {
+        self.iter().any(|(_, o)| !o.touch.is_empty())
+    }
+
+    /// The links allowed to touch each obstacle, by index in `robot`'s links and then, past them,
+    /// what each hand of `held` comes to hold, in that order: `words` 64-bit words per obstacle
+    /// slot for binary touches, plus `guards` (`links` floats per slot, `FAR` where unguarded)
+    /// when any touch sets a per-pair `clearance`. Empty when no link may touch anything.
+    pub(crate) fn touch_sets(&self, robot: &Robot, held: &[Hand]) -> Result<LinkSets> {
+        let touches = || {
+            let each = self
+                .iter()
+                .map(|(id, o)| o.touch.iter().map(move |t| (id, t)));
+            each.flatten()
+        };
+        if touches().next().is_none() {
             return Ok(LinkSets::default());
         }
-        // What a hand may come to hold is the link after the robot's own, as holding it adds it.
-        let held = self.held_touch(robot)?.map(held::held_link);
-        let n_links = robot.links.len() + usize::from(held.is_some());
-        let has_binary = self.touch.iter().any(|t| t.clearance.is_none());
-        let has_guards = self.touch.iter().any(|t| t.clearance.is_some());
+        let n_links = robot.links.len() + held.len();
+        let has_binary = touches().any(|(_, t)| t.clearance.is_none());
+        let has_guards = touches().any(|(_, t)| t.clearance.is_some());
         let words = if has_binary { n_links.div_ceil(64) } else { 0 };
-        let mut bits = vec![0u64; self.obstacles.len() * words];
+        let slots = self.next_id().0;
+        let mut bits = vec![0u64; slots * words];
         let links = if has_guards { n_links } else { 0 };
-        let mut guards = vec![FAR; self.obstacles.len() * links];
-        for (k, t) in self.touch.iter().enumerate() {
+        let mut guards = vec![FAR; slots * links];
+        for (id, t) in touches() {
             for part in &t.links {
-                held::spelled(part, &format!("touch {k}"))?;
+                held::spelled(part, &format!("{id}'s touch"))?;
                 let name = held::link_of(part);
                 let own = robot.links.iter().position(|l| l.name == name);
+                let holds = || held.iter().position(|&hand| *part == RobotPart::Held(hand));
                 let link = own
-                    .or_else(|| (held.as_ref() == Some(&name)).then_some(robot.links.len()))
+                    .or_else(|| Some(robot.links.len() + holds()?))
                     .ok_or_else(|| {
                         Error::Input(format!(
-                            "touch {k}: robot '{}' has no link '{name}'",
+                            "obstacle {}: robot '{}' has no link '{name}'",
+                            id.0,
                             robot.name()
                         ))
                     })?;
                 match t.clearance {
-                    None => bits[t.obstacle.0 * words + link / 64] |= 1 << (link % 64),
+                    None => bits[id.0 * words + link / 64] |= 1 << (link % 64),
                     Some(c) => {
-                        let slot = &mut guards[t.obstacle.0 * links + link];
+                        let slot = &mut guards[id.0 * links + link];
                         *slot = slot.min(c);
                     }
                 }
@@ -411,27 +407,24 @@ impl World {
             links,
         })
     }
+}
 
-    /// The hand whose held object the world's touches name ([`Touch::held`]) though `robot` holds
-    /// nothing in it: one hand's at most, since what either holds is the same link after the
-    /// robot's own.
-    pub(crate) fn held_touch(&self, robot: &Robot) -> Result<Option<Hand>> {
-        let mut held = None;
-        for hand in (0..robot.hands()).map(Hand) {
-            let named = (self.touch.iter()).any(|t| t.links.contains(&RobotPart::Held(hand)));
-            if !named || held::holds(robot, hand) {
-                continue;
-            }
-            if let Some(other) = held.replace(hand) {
-                return Err(Error::Input(format!(
-                    "touches name what hands {} and {} hold: a world lets one hand's held object \
-                     touch obstacles, on a device that holds nothing",
-                    other.0, hand.0
-                )));
-            }
-        }
-        Ok(held)
-    }
+/// The hands whose held objects the touches of `worlds` name ([`Touch::held`]) though `robot`
+/// holds nothing in them, in hand order: the links after the robot's own that uploading them for
+/// it numbers, in every world alike.
+pub(crate) fn held_touches(worlds: &[World], robot: &Robot) -> Vec<Hand> {
+    let named = |hand: Hand| {
+        let touches = worlds
+            .iter()
+            .flat_map(|w| w.iter())
+            .flat_map(|(_, o)| &o.touch);
+        touches
+            .flat_map(|t| &t.links)
+            .any(|l| *l == RobotPart::Held(hand))
+    };
+    let hands = (0..robot.hands()).map(Hand);
+    let held = hands.filter(|&hand| named(hand) && !held::holds(robot, hand));
+    held.collect()
 }
 
 /// The links allowed to touch each obstacle of a world ([`World::touch_sets`]), and any per-pair
@@ -507,15 +500,28 @@ impl From<SdfGrid> for Obstacle {
     /// The grid in world coordinates (its frame the world's), where grids built from points and
     /// depth images belong.
     fn from(grid: SdfGrid) -> Self {
-        Obstacle::Sdf {
-            grid: Arc::new(grid),
-            center: Vec3::ZERO,
-            rotation: Quat::IDENTITY,
-        }
+        Obstacle::new(
+            Shape::Sdf {
+                grid: Arc::new(grid),
+            },
+            Pose::IDENTITY,
+        )
     }
 }
 
 impl Obstacle {
+    /// `shape` with its frame at `pose`, unnamed, touched by nothing; a sphere's keeps no
+    /// rotation.
+    #[must_use]
+    pub fn new(shape: Shape, pose: Pose) -> Obstacle {
+        Obstacle {
+            pose: frame_of(&shape, pose),
+            shape,
+            name: None,
+            touch: vec![],
+        }
+    }
+
     /// The grid in world coordinates, as `Obstacle::from` makes it.
     #[must_use]
     pub fn from_grid(grid: SdfGrid) -> Obstacle {
@@ -525,73 +531,88 @@ impl Obstacle {
     /// An axis-aligned box; [`Obstacle::placed`] moves and turns it.
     #[must_use]
     pub fn cuboid(center: Vec3, half_extents: Vec3) -> Obstacle {
-        Obstacle::Cuboid {
-            center,
-            half_extents,
-            rotation: Quat::IDENTITY,
-        }
+        Obstacle::new(
+            Shape::Cuboid { half_extents },
+            Pose::new(center, Quat::IDENTITY),
+        )
     }
 
     /// A ball.
     #[must_use]
     pub fn sphere(center: Vec3, radius: f32) -> Obstacle {
-        Obstacle::Sphere { center, radius }
+        Obstacle::new(Shape::Sphere { radius }, Pose::new(center, Quat::IDENTITY))
     }
 
     /// A cylinder along the z axis; [`Obstacle::placed`] moves and turns it.
     #[must_use]
     pub fn cylinder(center: Vec3, radius: f32, half_height: f32) -> Obstacle {
-        Obstacle::Cylinder {
-            center,
-            rotation: Quat::IDENTITY,
+        let shape = Shape::Cylinder {
             radius,
             half_height,
-        }
+        };
+        Obstacle::new(shape, Pose::new(center, Quat::IDENTITY))
     }
 
     /// A capsule along the z axis; [`Obstacle::placed`] moves and turns it.
     #[must_use]
     pub fn capsule(center: Vec3, radius: f32, half_length: f32) -> Obstacle {
-        Obstacle::Capsule {
-            center,
-            rotation: Quat::IDENTITY,
+        let shape = Shape::Capsule {
             radius,
             half_length,
+        };
+        Obstacle::new(shape, Pose::new(center, Quat::IDENTITY))
+    }
+
+    /// The obstacle called `name` ([`Obstacle::name`]):
+    /// `Obstacle::cuboid(center, half_extents).named("table")`.
+    #[must_use]
+    pub fn named(self, name: impl Into<String>) -> Obstacle {
+        Obstacle {
+            name: Some(name.into()),
+            ..self
+        }
+    }
+
+    /// The obstacle's shape and pose alone, unnamed and touched by nothing: a held object's,
+    /// which has no touches where it stands in a world but those the call that sets it there gives
+    /// it, and whose holds are alike whatever the obstacle it was is called.
+    pub(crate) fn bare(self) -> Obstacle {
+        Obstacle::new(self.shape, self.pose)
+    }
+
+    /// The rotation that turns its shape: its pose's, but for a sphere, which nothing turns.
+    pub(crate) fn shape_rotation(&self) -> Quat {
+        match self.shape {
+            Shape::Sphere { .. } => Quat::IDENTITY,
+            Shape::Cuboid { .. }
+            | Shape::Cylinder { .. }
+            | Shape::Capsule { .. }
+            | Shape::Sdf { .. } => self.pose.rotation,
         }
     }
 
     /// Why this obstacle cannot be collision-checked, if it cannot.
     pub(crate) fn check(&self) -> Result<()> {
         let size = |v: f32| v.is_finite() && v >= 0.0;
-        let pose = |center: Vec3, rotation: Quat| {
-            center.is_finite() && rotation.is_finite() && (rotation.length() - 1.0).abs() < 1e-3
-        };
-        let ok = match *self {
-            Obstacle::Cuboid {
-                center,
-                half_extents,
-                rotation,
-            } => pose(center, rotation) && half_extents.to_array().into_iter().all(size),
-            Obstacle::Sphere { center, radius } => center.is_finite() && size(radius),
-            Obstacle::Cylinder {
-                center,
-                rotation,
+        let Pose { position, rotation } = self.pose;
+        let posed =
+            position.is_finite() && rotation.is_finite() && (rotation.length() - 1.0).abs() < 1e-3;
+        let sized = match self.shape {
+            Shape::Cuboid { half_extents } => half_extents.to_array().into_iter().all(size),
+            Shape::Sphere { radius } => size(radius),
+            Shape::Cylinder {
                 radius,
                 half_height: half,
             }
-            | Obstacle::Capsule {
-                center,
-                rotation,
+            | Shape::Capsule {
                 radius,
                 half_length: half,
-            } => pose(center, rotation) && size(radius) && size(half),
+            } => size(radius) && size(half),
             // A grid is checked when it is made (`SdfGrid::checked`), and nothing changes one
             // after.
-            Obstacle::Sdf {
-                center, rotation, ..
-            } => pose(center, rotation),
+            Shape::Sdf { .. } => true,
         };
-        if ok {
+        if posed && sized {
             Ok(())
         } else {
             Err(Error::Input(
@@ -600,55 +621,24 @@ impl Obstacle {
         }
     }
 
-    /// The obstacle moved so that its frame (centre and rotation) is `pose`, replacing any centre
-    /// and rotation it already has. Spheres keep no rotation. To compose `pose` on top of the
-    /// obstacle's current frame (such as placing a local geom by its body's pose), use
-    /// [`Obstacle::transformed`].
+    /// The obstacle moved so that its frame (centre and rotation) is `pose`, replacing the frame it
+    /// has; a sphere's keeps no rotation. To compose `pose` on top of the obstacle's current frame
+    /// (such as placing a local geom by its body's pose), use [`Obstacle::transformed`].
     #[must_use]
     pub fn placed(&self, pose: Pose) -> Obstacle {
-        let (center, rotation) = (pose.position, pose.rotation);
-        match self.clone() {
-            Obstacle::Cuboid { half_extents, .. } => Obstacle::Cuboid {
-                center,
-                half_extents,
-                rotation,
-            },
-            Obstacle::Sphere { radius, .. } => Obstacle::Sphere { center, radius },
-            Obstacle::Cylinder {
-                radius,
-                half_height,
-                ..
-            } => Obstacle::Cylinder {
-                center,
-                rotation,
-                radius,
-                half_height,
-            },
-            Obstacle::Capsule {
-                radius,
-                half_length,
-                ..
-            } => Obstacle::Capsule {
-                center,
-                rotation,
-                radius,
-                half_length,
-            },
-            Obstacle::Sdf { grid, .. } => Obstacle::Sdf {
-                grid,
-                center,
-                rotation,
-            },
+        Obstacle {
+            pose: frame_of(&self.shape, pose),
+            ..self.clone()
         }
     }
 
     /// The obstacle moved by `pose`, composing on top of its current frame
-    /// (`self.placed(pose.mul_pose(self.pose()))`): for a shape given in a body's frame,
+    /// (`self.placed(pose.mul_pose(self.pose))`): for a shape given in a body's frame,
     /// `shape.transformed(body_pose)` places it in the world while keeping its local offset and
-    /// rotation. Unlike [`Obstacle::placed`], which replaces the frame. Spheres keep no rotation.
+    /// rotation. Unlike [`Obstacle::placed`], which replaces the frame. A sphere keeps no rotation.
     #[must_use]
     pub fn transformed(&self, pose: Pose) -> Obstacle {
-        self.placed(pose.mul_pose(self.pose()))
+        self.placed(pose.mul_pose(self.pose))
     }
 
     /// A single collision obstacle enclosing every position on a vertical fall at fixed attitude.
@@ -658,41 +648,44 @@ impl Obstacle {
             return self;
         }
         let half = distance * 0.5;
-        let pose = self.pose().rigid();
+        let pose = self.pose.rigid();
         let middle = Pose::new(pose.position - Vec3::Z * half, pose.rotation);
         let delta = (pose.rotation.conjugate() * Vec3::Z).abs() * half;
-        match self {
-            Self::Sphere { radius, .. } => Self::capsule(middle.position, radius, half),
-            Self::Cuboid { half_extents, .. } => {
+        let swept = match self.shape {
+            Shape::Sphere { radius } => Self::capsule(middle.position, radius, half),
+            Shape::Cuboid { half_extents } => {
                 Self::cuboid(Vec3::ZERO, half_extents + delta).placed(middle)
             }
-            Self::Cylinder {
+            Shape::Cylinder {
                 radius,
                 half_height,
-                ..
             } => Self::cylinder(
                 Vec3::ZERO,
                 radius + delta.truncate().length(),
                 half_height + delta.z,
             )
             .placed(middle),
-            Self::Capsule {
+            Shape::Capsule {
                 radius,
                 half_length,
-                ..
             } => Self::capsule(
                 Vec3::ZERO,
                 radius + delta.truncate().length(),
                 half_length + delta.z,
             )
             .placed(middle),
-            Self::Sdf { .. } => {
+            Shape::Sdf { .. } => {
                 // The local grid bounds include the part of its field that extends past its faces.
                 let (lo, hi) = self.placed(Pose::IDENTITY).corners();
                 let center = middle.position + middle.rotation * ((hi + lo) * 0.5);
                 Self::cuboid(Vec3::ZERO, (hi - lo) * 0.5 + delta)
                     .placed(Pose::new(center, middle.rotation))
             }
+        };
+        Obstacle {
+            name: self.name,
+            touch: self.touch,
+            ..swept
         }
     }
 
@@ -702,13 +695,15 @@ impl Obstacle {
     /// box, grown by how far the grid reads solid past it.
     #[must_use]
     pub fn bounds(&self) -> Bounds {
-        let (lower_corner, upper_corner) = match *self {
+        let Pose {
+            position: center,
+            rotation,
+        } = self.pose;
+        let (lower_corner, upper_corner) = match self.shape {
             // A cylinder reaches across its axis by its radius times what the frame's other two
             // axes give: one less the axis's own square loses its digits where the cylinder
             // stands almost along a frame axis, and a rim would stick out of the box.
-            Obstacle::Cylinder {
-                center,
-                rotation,
+            Shape::Cylinder {
                 radius,
                 half_height,
             } => {
@@ -717,10 +712,10 @@ impl Obstacle {
                 let half = r.z_axis.abs() * half_height + across * radius;
                 (center - half, center + half)
             }
-            Obstacle::Cuboid { .. }
-            | Obstacle::Sphere { .. }
-            | Obstacle::Capsule { .. }
-            | Obstacle::Sdf { .. } => self.corners(),
+            Shape::Cuboid { .. }
+            | Shape::Sphere { .. }
+            | Shape::Capsule { .. }
+            | Shape::Sdf { .. } => self.corners(),
         };
         Bounds {
             lower_corner,
@@ -734,16 +729,14 @@ impl Obstacle {
             let r = frame(rotation);
             Mat3::from_cols(r.x_axis.abs(), r.y_axis.abs(), r.z_axis.abs()) * half
         };
-        let (center, half) = match *self {
-            Obstacle::Cuboid {
-                center,
-                half_extents,
-                rotation,
-            } => (center, turned(rotation, half_extents)),
-            Obstacle::Sphere { center, radius } => (center, Vec3::splat(radius)),
-            Obstacle::Cylinder {
-                center,
-                rotation,
+        let Pose {
+            position: center,
+            rotation,
+        } = self.pose;
+        let (center, half) = match self.shape {
+            Shape::Cuboid { half_extents } => (center, turned(rotation, half_extents)),
+            Shape::Sphere { radius } => (center, Vec3::splat(radius)),
+            Shape::Cylinder {
                 radius,
                 half_height,
             } => {
@@ -753,17 +746,11 @@ impl Obstacle {
                 let across = (Vec3::ONE - axis * axis).max(Vec3::ZERO).map(f32::sqrt);
                 (center, axis.abs() * half_height + across * radius)
             }
-            Obstacle::Capsule {
-                center,
-                rotation,
+            Shape::Capsule {
                 radius,
                 half_length,
             } => (center, frame(rotation).z_axis.abs() * half_length + radius),
-            Obstacle::Sdf {
-                ref grid,
-                center,
-                rotation,
-            } => {
+            Shape::Sdf { ref grid } => {
                 // Past its box a grid reads the value on its nearest face and the distance to
                 // it, so one solid on a face stays solid that far out.
                 let half = grid.half_extent();
@@ -774,57 +761,27 @@ impl Obstacle {
         (center - half, center + half)
     }
 
-    /// The obstacle's frame: its centre and rotation.
-    #[must_use]
-    pub fn pose(&self) -> Pose {
-        let (position, rotation) = match *self {
-            Obstacle::Cuboid {
-                center, rotation, ..
-            }
-            | Obstacle::Cylinder {
-                center, rotation, ..
-            }
-            | Obstacle::Capsule {
-                center, rotation, ..
-            }
-            | Obstacle::Sdf {
-                center, rotation, ..
-            } => (center, rotation),
-            Obstacle::Sphere { center, .. } => (center, Quat::IDENTITY),
-        };
-        Pose { position, rotation }
-    }
-
     /// Signed distance from `p` to the obstacle surface, and its gradient.
     #[must_use]
     pub fn distance(&self, p: Vec3) -> Distance {
-        let (value, gradient) = match *self {
-            Obstacle::Cuboid {
-                center,
-                half_extents,
-                rotation,
-            } => {
-                let r = frame(rotation);
-                box_distance(r, center, half_extents, p)
+        let Pose {
+            position: center,
+            rotation,
+        } = self.pose;
+        let (value, gradient) = match self.shape {
+            Shape::Cuboid { half_extents } => {
+                box_distance(frame(rotation), center, half_extents, p)
             }
-            Obstacle::Sphere { center, radius } => sphere_distance(center, radius, p),
-            Obstacle::Cylinder {
-                center,
-                rotation,
+            Shape::Sphere { radius } => sphere_distance(center, radius, p),
+            Shape::Cylinder {
                 radius,
                 half_height,
             } => cylinder_distance(frame(rotation), center, radius, half_height, p),
-            Obstacle::Capsule {
-                center,
-                rotation,
+            Shape::Capsule {
                 radius,
                 half_length,
             } => capsule_distance(frame(rotation), center, radius, half_length, p),
-            Obstacle::Sdf {
-                ref grid,
-                center,
-                rotation,
-            } => sdf_distance(frame(rotation), center, grid, p),
+            Shape::Sdf { ref grid } => sdf_distance(frame(rotation), center, grid, p),
         };
         Distance { value, gradient }
     }
@@ -986,11 +943,14 @@ impl World {
     fn read_bodies(path: &Path, grids: &SdfOptions) -> anyhow::Result<Vec<Body>> {
         use anyhow::Context;
 
-        let bodies = crate::description::load_bodies(path)?;
+        let bodies = description::load_bodies(path)?;
         bodies
             .into_iter()
             .map(|b| {
-                let shapes = b.shapes.iter().map(|s| obstacle(s, grids));
+                let shapes = b
+                    .shapes
+                    .iter()
+                    .map(|s| Ok(named(obstacle(s, grids)?, &b.name)));
                 let shapes = shapes
                     .collect::<anyhow::Result<_>>()
                     .with_context(|| format!("body '{}'", b.name))?;
@@ -1004,60 +964,62 @@ impl World {
     }
 }
 
+/// `pose` as `shape`'s frame: a sphere, which has no axes to turn, keeps its position alone.
+fn frame_of(shape: &Shape, pose: Pose) -> Pose {
+    match shape {
+        Shape::Sphere { .. } => Pose::new(pose.position, Quat::IDENTITY),
+        Shape::Cuboid { .. }
+        | Shape::Cylinder { .. }
+        | Shape::Capsule { .. }
+        | Shape::Sdf { .. } => pose,
+    }
+}
+
 /// A shape of a scene file as an obstacle in the frame its origin is given in.
-fn obstacle(s: &Shape, grids: &SdfOptions) -> anyhow::Result<Obstacle> {
+fn obstacle(s: &description::Shape, grids: &SdfOptions) -> anyhow::Result<Obstacle> {
     use anyhow::Context;
 
     let (center, rotation) = (s.origin.trans, Quat::from_mat3(&s.origin.rot));
-    Ok(match &s.geometry {
-        Geometry::Box { half } => Obstacle::Cuboid {
-            center,
+    let shape = match &s.geometry {
+        Geometry::Box { half } => Shape::Cuboid {
             half_extents: *half,
-            rotation,
         },
-        Geometry::Sphere { radius } => Obstacle::Sphere {
-            center,
-            radius: *radius,
-        },
+        Geometry::Sphere { radius } => Shape::Sphere { radius: *radius },
         Geometry::Cylinder {
             radius,
             half_length,
-        } => Obstacle::Cylinder {
-            center,
-            rotation,
+        } => Shape::Cylinder {
             radius: *radius,
             half_height: *half_length,
         },
         Geometry::Capsule {
             radius,
             half_length,
-        } => Obstacle::Capsule {
-            center,
-            rotation,
+        } => Shape::Capsule {
             radius: *radius,
             half_length: *half_length,
         },
-        Geometry::Ellipsoid { radii } => Obstacle::Cuboid {
-            center,
+        Geometry::Ellipsoid { radii } => Shape::Cuboid {
             half_extents: *radii,
-            rotation,
         },
-        Geometry::Plane => Obstacle::Cuboid {
-            center: center - s.origin.rot * Vec3::Z * PLANE_SLAB,
-            half_extents: Vec3::new(PLANE_EXTENT, PLANE_EXTENT, PLANE_SLAB),
-            rotation,
-        },
+        Geometry::Plane => {
+            let below = center - s.origin.rot * Vec3::Z * PLANE_SLAB;
+            let half_extents = Vec3::new(PLANE_EXTENT, PLANE_EXTENT, PLANE_SLAB);
+            return Ok(Obstacle::new(
+                Shape::Cuboid { half_extents },
+                Pose::new(below, rotation),
+            ));
+        }
         Geometry::Mesh { .. } | Geometry::TriMesh(_) | Geometry::ConvexHull(_) => {
             let mesh = s.geometry.mesh()?;
             let grid = SdfGrid::from_mesh(&mesh.vertices, &mesh.triangles, grids)
                 .with_context(|| format!("the scene mesh at {center}"))?;
-            Obstacle::Sdf {
+            Shape::Sdf {
                 grid: Arc::new(grid),
-                center,
-                rotation,
             }
         }
-    })
+    };
+    Ok(Obstacle::new(shape, Pose::new(center, rotation)))
 }
 
 /// A rigid body of a scene file, by name ([`World::bodies`]): its collision shapes in its own
@@ -1069,13 +1031,13 @@ pub struct Body {
     pub name: String,
     /// Its frame where the file places it, in the file's world frame.
     pub pose: Pose,
-    /// Its collision shapes, each placed in the body's frame.
+    /// Its collision shapes, each placed in the body's frame and named for the body.
     pub shapes: Vec<Obstacle>,
 }
 
 impl Body {
-    /// Its shapes with the body's frame at `pose`: obstacles for a world. `at(self.pose)` places
-    /// them where the file has them.
+    /// Its shapes with the body's frame at `pose`, named for the body: obstacles for a world.
+    /// `at(self.pose)` places them where the file has them.
     #[must_use]
     pub fn at(&self, pose: Pose) -> Vec<Obstacle> {
         self.shapes.iter().map(|s| s.transformed(pose)).collect()
@@ -1136,28 +1098,34 @@ mod tests {
         let composed = body.mul_pose(local);
         let grid = SdfGrid::try_new([2, 2, 2], 0.02, Vec3::ZERO, &[-0.01; 8]).unwrap();
         let shapes = [
-            Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.02, 0.03, 0.04)).placed(local),
-            Obstacle::sphere(local.position, 0.03),
-            Obstacle::cylinder(Vec3::ZERO, 0.02, 0.05).placed(local),
-            Obstacle::capsule(Vec3::ZERO, 0.02, 0.05).placed(local),
-            Obstacle::from_grid(grid).placed(local),
+            Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.02, 0.03, 0.04)),
+            Obstacle::sphere(Vec3::ZERO, 0.03),
+            Obstacle::cylinder(Vec3::ZERO, 0.02, 0.05),
+            Obstacle::capsule(Vec3::ZERO, 0.02, 0.05),
+            Obstacle::from_grid(grid),
         ];
-        for shape in shapes {
+        for shape in shapes.map(|s| s.placed(local)) {
             let moved = shape.transformed(body);
             assert!(
-                moved.pose().position.distance(composed.position) < 1e-6,
+                moved.pose.position.distance(composed.position) < 1e-6,
                 "{shape:?}: {:?} vs {:?}",
-                moved.pose().position,
+                moved.pose.position,
                 composed.position
             );
-            if !matches!(shape, Obstacle::Sphere { .. }) {
-                assert!(
-                    moved.pose().rotation.angle_between(composed.rotation) < 1e-6,
-                    "{shape:?}"
-                );
-            }
+            // A sphere keeps no rotation.
+            let turned = match shape.shape {
+                Shape::Sphere { .. } => Quat::IDENTITY,
+                Shape::Cuboid { .. }
+                | Shape::Cylinder { .. }
+                | Shape::Capsule { .. }
+                | Shape::Sdf { .. } => composed.rotation,
+            };
+            assert!(
+                moved.pose.rotation.angle_between(turned) < 1e-6,
+                "{shape:?}"
+            );
             // `placed` replaces the frame instead of composing.
-            assert!(shape.placed(body).pose().position.distance(body.position) < 1e-6);
+            assert!(shape.placed(body).pose.position.distance(body.position) < 1e-6);
         }
     }
 }

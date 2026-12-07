@@ -5,8 +5,8 @@
         reason = "multi-hand hold planning helpers are used under `plan`"
     )
 )]
-//! A hand holding an object ([`Held`]), for every call that solves, plans or follows with one: each
-//! object fitted with spheres once, a device holding it on the same hardware, and a call's items
+//! Hands holding objects ([`Held`]), for every call that solves, plans or follows with them: each
+//! object fitted with spheres once, a device holding them on the same hardware, and a call's items
 //! grouped by what they hold, a batch for each. Hands that hold one object together
 //! ([`Held::also`]) keep their places on it: the constraints that say so ([`pinned`]) and the
 //! poses that follow from one hand's ([`Held::place_hands`]) are made here, for each such call.
@@ -18,13 +18,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use glam::{Mat3, Vec3};
 
 use crate::constraint::{self, HandConstraint};
-use crate::device::{Device, RobotPart, Worlds};
+use crate::device::{Device, Kept, RobotPart, Worlds};
 use crate::dynamics::{Carried, Inertial};
 use crate::error::{Result, ensure_input, input};
 use crate::robot::{self, AttachedObject, Fk, Robot};
 use crate::spheres::SphereOptions;
 use crate::types::{Hand, Pose};
-use crate::world::Obstacle;
+use crate::world::{Obstacle, Shape};
 
 /// An object a hand holds, or several hands together.
 #[derive(Clone, Debug, PartialEq)]
@@ -66,8 +66,7 @@ pub struct Held {
     /// keep while it holds the object, as [`Robot::relock`] takes them: the fingers where they
     /// closed on it. Every call that holds it checks the robot so; joints not named keep their
     /// values. A joint that carries a hand (a torso) is refused: some steps solve on the robot as
-    /// loaded. To attach the object yourself, relock first, then attach [`Held::attachment`]; a
-    /// device that holds it as the calls do is [`Device::holding`].
+    /// loaded. To attach the object yourself, relock first, then attach [`Held::attachment`].
     /// Empty: as loaded.
     pub locked: HashMap<String, f32>,
     /// How spheres cover it: they hold all of it, no point of its surface outside them but for
@@ -129,8 +128,8 @@ impl Held {
     /// link that contacts name [`RobotPart::Held`], its shapes the object, its parts
     /// ([`Held::parts`]) and then what it carries ([`Held::carries`]), and free to touch the links
     /// ([`Robot::hand_links`]) of every hand that holds it and its [`Held::touch_links`]. Attached
-    /// so, several shapes are fitted with spheres together; the calls that hold it, and
-    /// [`Device::holding`], fit each shape on its own.
+    /// so, several shapes are fitted with spheres together; the calls that hold it fit each shape
+    /// on its own.
     pub fn attachment(&self, robot: &Robot) -> Result<AttachedObject> {
         let hands = self.hands().map(|(hand, _)| hand);
         if let Some(hand) = hands.clone().find(|&hand| hand.0 >= robot.hands()) {
@@ -190,16 +189,19 @@ impl Held {
         }))
     }
 
-    /// What it carries ([`Held::carries`]), in order, with the object's frame at `pose`.
+    /// What it carries ([`Held::carries`]), in order, with the object's frame at `pose`, bare
+    /// ([`Obstacle::bare`]).
     pub(crate) fn carried_at(&self, pose: Pose) -> impl Iterator<Item = Obstacle> + '_ {
-        let place = move |rider: &Obstacle| rider.transformed(pose);
-        self.carries.iter().map(place)
+        self.carries
+            .iter()
+            .map(move |rider| rider.transformed(pose).bare())
     }
 
-    /// The object and its parts ([`Held::parts`]), in order, with its frame at `pose`.
+    /// The object and its parts ([`Held::parts`]), in order, with its frame at `pose`, bare
+    /// ([`Obstacle::bare`]).
     pub(crate) fn shapes_at(&self, pose: Pose) -> impl Iterator<Item = Obstacle> + '_ {
-        let place = move |shape: &Obstacle| shape.transformed(pose);
-        std::iter::once(&self.object).chain(&self.parts).map(place)
+        let shapes = std::iter::once(&self.object).chain(&self.parts);
+        shapes.map(move |shape| shape.transformed(pose).bare())
     }
 
     /// Every hand that holds it with its grasp, `hand` first.
@@ -334,29 +336,10 @@ impl Held {
         Ok(())
     }
 
-    /// Whether `robot`, which must not hold one in that hand already, can hold it in `worlds`: an
-    /// `Error::Input` naming `what` holds it where not.
-    pub(crate) fn check(&self, robot: &Robot, worlds: &Worlds, what: &str) -> Result<()> {
-        self.check_on(robot, what)?;
-        // Worlds name the link after the robot's own where they let what a hand comes to hold
-        // touch something (`Touch::held`), or were uploaded for a robot holding something.
-        let link = held_link(self.hand);
-        if let Some(was) = worlds.link_name(robot.links.len())
-            && was != link
-        {
-            return Err(input!(
-                "{what}: holds an object in hand {}, but these worlds let {} touch obstacles, the link after the robot's own: name what hand {} holds in them (`Touch::held`), or upload them without that touch",
-                self.hand.0,
-                part(was),
-                self.hand.0
-            ));
-        }
-        Ok(())
-    }
-
     /// Whether `robot`, which must not hold one in that hand already, can hold it, whatever the
-    /// worlds: an `Error::Input` naming `what` holds it where not.
-    pub(crate) fn check_on(&self, robot: &Robot, what: &str) -> Result<()> {
+    /// worlds, its `touch_links` naming links of the robot or of `others`, the objects held with
+    /// it: an `Error::Input` naming `what` holds it where not.
+    pub(crate) fn check_on(&self, robot: &Robot, others: &[Hand], what: &str) -> Result<()> {
         ensure_input!(
             self.hand.0 < robot.hands(),
             "{what}: holds an object in hand {} of {}",
@@ -365,8 +348,9 @@ impl Held {
         );
         ensure_input!(
             !holds(robot, self.hand),
-            "{what}: hand {} holds an object, and the robot holds one there already: pass the \
-             device that does not hold it",
+            "{what}: hand {} holds an object, and the robot already holds one there, as a task's \
+             `holding` or a robot it is attached to does: work with another hand, or with the \
+             device that holds nothing there",
             self.hand.0
         );
         for (k, grip) in self.also.iter().enumerate() {
@@ -389,15 +373,19 @@ impl Held {
             );
             ensure_input!(
                 !holds(robot, grip.hand),
-                "{what}: hand {} holds the object too, and the robot holds one there already: \
-                 pass the device that does not hold it",
+                "{what}: hand {} holds the object too, and the robot already holds one there, as \
+                 a task's `holding` or a robot it is attached to does: work with another hand, or \
+                 with the device that holds nothing there",
                 grip.hand.0
             );
         }
         for part in &self.touch_links {
             spelled(part, what)?;
         }
-        let unknown = |part: &&RobotPart| robot.links.iter().all(|l| l.name != link_of(part));
+        let unknown = |part: &&RobotPart| match part {
+            RobotPart::Link(name) => robot.links.iter().all(|l| l.name != *name),
+            RobotPart::Held(hand) => !holds(robot, *hand) && !others.contains(hand),
+        };
         if let Some(unknown) = self.touch_links.iter().find(unknown) {
             return Err(match unknown {
                 RobotPart::Link(name) => {
@@ -406,8 +394,8 @@ impl Held {
                     )
                 }
                 RobotPart::Held(hand) => input!(
-                    "{what}: the held object may touch what {hand} holds, which the robot does not \
-                     hold: hold that first"
+                    "{what}: the held object may touch what {hand} holds, which neither the robot \
+                     nor what it holds with it holds: hold that too"
                 ),
             });
         }
@@ -416,7 +404,7 @@ impl Held {
             .check()
             .map_err(|e| input!("{what}: the held object's spheres: {e}"))?;
         ensure_input!(
-            !matches!(self.object, Obstacle::Sdf { .. }),
+            !matches!(self.object.shape, Shape::Sdf { .. }),
             "{what}: the held object is a distance grid, which cannot be held"
         );
         // In the object's frame, preserving any local offset.
@@ -425,7 +413,7 @@ impl Held {
             .map_err(|e| input!("{what}: the held object: {e}, got {:?}", self.object))?;
         for (k, part) in self.parts.iter().enumerate() {
             ensure_input!(
-                !matches!(part, Obstacle::Sdf { .. }),
+                !matches!(part.shape, Shape::Sdf { .. }),
                 "{what}: the held object's part {k} is a distance grid, which cannot be held"
             );
             part.check()
@@ -433,7 +421,7 @@ impl Held {
         }
         for (k, rider) in self.carries.iter().enumerate() {
             ensure_input!(
-                !matches!(rider, Obstacle::Sdf { .. }),
+                !matches!(rider.shape, Shape::Sdf { .. }),
                 "{what}: what the held object carries, shape {k}, is a distance grid, which cannot \
                  be held"
             );
@@ -464,11 +452,10 @@ impl Held {
         riders: &[&[[f32; 4]]],
     ) -> Result<Robot> {
         let in_hand = self.grasp.rigid().inverse();
-        let mut placed =
-            robot::placed_spheres(spheres, in_hand.mul_pose(self.object.pose().rigid()));
+        let mut placed = robot::placed_spheres(spheres, in_hand.mul_pose(self.object.pose.rigid()));
         let others = self.parts.iter().chain(&self.carries);
         for (rider, spheres) in others.zip(riders) {
-            let at = in_hand.mul_pose(rider.pose().rigid());
+            let at = in_hand.mul_pose(rider.pose.rigid());
             placed.extend(robot::placed_spheres(spheres, at));
         }
         if self.locked.is_empty() {
@@ -550,29 +537,143 @@ pub(crate) fn link_of(part: &RobotPart) -> String {
     }
 }
 
-/// Whether hand `hand` of `robot` holds an object: one a device holds ([`Device::holding`]).
+/// Whether hand `hand` of `robot` holds an object: one a device holds, as a task's `holding` gives
+/// it.
 pub(crate) fn holds(robot: &Robot, hand: Hand) -> bool {
     let link = held_link(hand);
     robot.links.iter().any(|l| l.name == link)
 }
 
+/// Whether `robot`, holding nothing in the hands that hold them, can hold each of `holding` at
+/// once in `worlds`: an `Error::Input` naming `what()` where not. `what` is named only where
+/// something is held, so that a batch that holds nothing makes no name for each item.
+pub(crate) fn check_holding(
+    robot: &Robot,
+    worlds: &Worlds,
+    holding: &[Held],
+    what: impl Fn() -> String,
+) -> Result<()> {
+    if holding.is_empty() {
+        return Ok(());
+    }
+    let what = what();
+    check_holding_on(robot, holding, &what)?;
+    check_order(robot, worlds, holding, &what)
+}
+
+/// Whether `robot`, holding nothing in the hands that hold them, can hold each of `holding` at
+/// once, whatever the worlds: each a hold it can take, no hand in two, any free to name another
+/// ([`RobotPart::Held`] of its hand), not itself, in its `touch_links`. An `Error::Input` naming
+/// `what` where not.
+pub(crate) fn check_holding_on(robot: &Robot, holding: &[Held], what: &str) -> Result<()> {
+    for (k, held) in holding.iter().enumerate() {
+        let what = match holding.len() {
+            1 => Cow::Borrowed(what),
+            _ => Cow::Owned(format!("{what}, held object {k}")),
+        };
+        let others = holding.iter().enumerate().filter(|&(j, _)| j != k);
+        let others: Vec<Hand> = others.map(|(_, other)| other.hand).collect();
+        held.check_on(robot, &others, &what)?;
+        let earlier = |hand: Hand| {
+            let mut before = holding[..k].iter();
+            before.position(|other| other.hands().any(|(holder, _)| holder == hand))
+        };
+        if let Some((hand, other)) = held
+            .hands()
+            .find_map(|(hand, _)| Some((hand, earlier(hand)?)))
+        {
+            return Err(input!(
+                "{what}: hand {} holds held object {other} too, and a hand holds one object",
+                hand.0
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The positions in `holding` in the order a robot attaches them to serve `worlds`: first those
+/// whose links the worlds number after the robot's own (what hands come to hold, which their
+/// touches let touch obstacles, `Touch::held`), in that order, then the rest in theirs. An
+/// `Error::Input` naming `what` where the links would not line up ([`check_order`]).
+fn attach_order(
+    robot: &Robot,
+    worlds: &Worlds,
+    holding: &[Held],
+    what: &str,
+) -> Result<Vec<usize>> {
+    check_order(robot, worlds, holding, what)?;
+    let numbered = (robot.links.len()..).map_while(|link| worlds.link_name(link));
+    let mut order: Vec<usize> = numbered
+        .filter_map(|link| holding_as(holding, &part(link)))
+        .collect();
+    let rest: Vec<usize> = (0..holding.len()).filter(|k| !order.contains(k)).collect();
+    order.extend(rest);
+    Ok(order)
+}
+
+/// That `holding` can be attached in an order `worlds` take ([`attach_order`]): an `Error::Input`
+/// naming `what` where the worlds number a link that `holding` lacks before one it has, or one at
+/// all where it holds an object they do not number, which is attached after those they do.
+fn check_order(robot: &Robot, worlds: &Worlds, holding: &[Held], what: &str) -> Result<()> {
+    let refused = |hand: Hand, lacking: &RobotPart| {
+        input!(
+            "{what}: holds an object in {hand}, and these worlds let {lacking} touch obstacles \
+             before it (`Touch::held`), which it does not hold: hold that too, or upload worlds \
+             that do not name it"
+        )
+    };
+    let numbered = || (robot.links.len()..).map_while(|link| worlds.link_name(link).map(part));
+    let (mut lacking, mut named) = (None, 0);
+    for link in numbered() {
+        match holding_as(holding, &link) {
+            Some(k) => {
+                if let Some(lacking) = &lacking {
+                    return Err(refused(holding[k].hand, lacking));
+                }
+                named += 1;
+            }
+            None => lacking = lacking.or(Some(link)),
+        }
+    }
+    if let Some(lacking) = lacking
+        && named < holding.len()
+    {
+        let listed = |held: &Held| numbered().any(|link| link == RobotPart::Held(held.hand));
+        let unnamed = holding
+            .iter()
+            .find(|&held| !listed(held))
+            .expect("fewer named than held leaves one unnamed");
+        return Err(refused(unnamed.hand, &lacking));
+    }
+    Ok(())
+}
+
+/// The position in `holding` of the object that is part `link` of the robot holding it.
+fn holding_as(holding: &[Held], link: &RobotPart) -> Option<usize> {
+    holding
+        .iter()
+        .position(|held| *link == RobotPart::Held(held.hand))
+}
+
 /// Runs `run` on each group of items that hold alike (`holds`: per item, what it holds), with the
 /// items' indices in order: on `device` for those holding nothing, and on a device holding the
-/// object for the rest, every object fitted once. Groups run on the device's threads, as many at
-/// a time as it has (`Device::in_turns`); a call with one group runs it on the calling thread,
-/// and one with no items runs `run` once on `device` with none.
+/// objects for the rest, every object fitted once and attached in the order `worlds` take
+/// ([`attach_order`]). Groups run on the device's threads, as many at a time as it has
+/// (`Device::in_turns`); a call with one group runs it on the calling thread, and one with no
+/// items runs `run` once on `device` with none.
 pub(crate) fn by_hold<R: Send>(
     device: &Device,
-    holds: &[Option<&Held>],
+    worlds: &Worlds,
+    holds: &[&[Held]],
     run: impl Fn(&Device, &[usize]) -> Result<R> + Sync,
 ) -> Result<Vec<(Vec<usize>, R)>> {
     // Group 0 holds nothing; group k + 1 holds `distinct[k]`.
-    let mut distinct: Vec<&Held> = vec![];
+    let mut distinct: Vec<&[Held]> = vec![];
     let mut groups: Vec<Vec<usize>> = vec![vec![]];
-    for (i, hold) in holds.iter().enumerate() {
+    for (i, &hold) in holds.iter().enumerate() {
         let group = match hold {
-            None => 0,
-            Some(held) => match distinct.iter().position(|d| d == held) {
+            [] => 0,
+            held => match distinct.iter().position(|&d| d == held) {
                 Some(k) => k + 1,
                 None => {
                     distinct.push(held);
@@ -583,7 +684,7 @@ pub(crate) fn by_hold<R: Send>(
         };
         groups[group].push(i);
     }
-    let holders = holders(device, device.robot(), &distinct)?;
+    let holders = sets_holders(device, worlds, &distinct)?;
     let on = |group: usize| match group {
         0 => device,
         k => &holders[k - 1],
@@ -623,8 +724,174 @@ pub(crate) fn holders(device: &Device, robot: &Robot, helds: &[&Held]) -> Result
     device.in_turns(&mut helds, |k, held| fitted.holder(device, robot, k, held))
 }
 
+/// A device for `device`'s robot holding each set of `sets`, each set attached in the order
+/// `worlds` take ([`attach_order`]): the one the device keeps for the set ([`Holders`]), or one
+/// built, in parallel, its spheres as [`Fitted`] fits them, and kept.
+pub(crate) fn sets_holders(
+    device: &Device,
+    worlds: &Worlds,
+    sets: &[&[Held]],
+) -> Result<Vec<Device>> {
+    if sets.is_empty() {
+        return Ok(vec![]);
+    }
+    let robot = device.robot();
+    let holders = device.holders();
+    let mut orders = Vec::with_capacity(sets.len());
+    let mut found = Vec::with_capacity(sets.len());
+    for &set in sets {
+        let order = attach_order(robot, worlds, set, "the call")?;
+        let kept = holders.get(device.instance(), set, &order);
+        found.push(kept.map(|kept| device.again(&kept)));
+        orders.push(order);
+    }
+    let missing: Vec<usize> = (0..sets.len()).filter(|&s| found[s].is_none()).collect();
+    if missing.is_empty() {
+        return Ok(found.into_iter().flatten().collect());
+    }
+    holders.room(missing.len());
+    let helds: Vec<&Held> = missing.iter().flat_map(|&s| sets[s].iter()).collect();
+    let fitted = Fitted::new(device, robot, &helds)?;
+    // Each set to build with where its objects start among those fitted.
+    let mut first = 0;
+    let mut starts = Vec::with_capacity(missing.len());
+    for &s in &missing {
+        starts.push((first, s));
+        first += sets[s].len();
+    }
+    let build = |&(first, s): &(usize, usize)| {
+        device.with_robot(&fitted.hold_all(robot, &orders[s], first, sets[s])?)
+    };
+    // One set is built on the calling thread, as `by_hold` runs one group: handed to the device's
+    // threads, a plan holding a new object took 0.046 ms on an x86 CPU against 0.032 ms built
+    // here.
+    let built = match &starts[..] {
+        [one] => vec![build(one)?],
+        _ => device.in_turns(&mut starts, |_, start| build(start))?,
+    };
+    for (s, holder) in missing.into_iter().zip(built) {
+        holders.keep(device.instance(), sets[s], &orders[s], holder.kept());
+        found[s] = Some(holder);
+    }
+    let found = found
+        .into_iter()
+        .map(|d| d.expect("every set has its device"));
+    Ok(found.collect())
+}
+
 /// How many objects' spheres [`Fits`] keeps: those of the latest held.
 const KEPT: usize = 64;
+
+/// How many sets of holds [`Holders`] keeps devices for: those of the latest held. A call keeps one
+/// for each set its problems hold. Sixteen is chosen against the sets a program with two hands
+/// alternates between, an object in either hand or one in each (three for each pair of objects it
+/// works with), with room for a few pairs at once; a caller that holds a new object every call (one
+/// measured each time) adds one a call and the oldest goes. A set kept holds its robot and what the
+/// backend built for it: for the repository's two Pandas holding a bar (230 spheres), 189 KB on a
+/// Ryzen AI Max+ 395's CPU threads (170 KB of it the robot), and 192 KB with 15.8 KB of GPU buffers
+/// on its Radeon 8060S, where robots of one shape share the kernels the device keeps: about 3 MB
+/// for sixteen.
+const HOLDERS_KEPT: usize = 16;
+
+/// Devices for robots holding sets of objects, kept by the devices that share hardware, so that a
+/// call holding a set again makes no robot and no device for it: what a caller that kept a device
+/// holding the set would have saved. Kept by the device whose robot took the holds, the holds in
+/// the order attached; holds alike but for names and touches, which no robot takes, share one. The
+/// least recently used goes first past [`HOLDERS_KEPT`].
+#[derive(Default)]
+pub(crate) struct Holders(Mutex<VecDeque<Holder>>);
+
+/// A set of holds a device was made for: the instance of the device whose robot took them, the
+/// holds in the order attached, and the device.
+struct Holder {
+    of: u64,
+    holds: Vec<Held>,
+    device: Kept,
+}
+
+impl Holders {
+    /// The device kept for the robot of device `of` holding `set` attached in `order`, now the most
+    /// recently used.
+    fn get(&self, of: u64, set: &[Held], order: &[usize]) -> Option<Kept> {
+        // A panic elsewhere cannot leave the list half changed: each change is one call on it.
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let k = kept.iter().position(|h| h.made_for(of, set, order))?;
+        let holder = kept.remove(k).expect("a position in the list");
+        let device = holder.device.clone();
+        kept.push_back(holder);
+        Some(device)
+    }
+
+    /// Lets `n` more be kept without passing [`HOLDERS_KEPT`]: drops the least recently used
+    /// first, before what is kept in their place is built, which then reuses what they held.
+    /// Dropped after, a plan holding a new object took 0.039 ms on an x86 CPU against 0.035 ms
+    /// for a device made for it and dropped; dropped before, 0.034 against 0.033 (bests).
+    fn room(&self, n: usize) {
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let over = (kept.len() + n)
+            .saturating_sub(HOLDERS_KEPT)
+            .min(kept.len());
+        let gone: Vec<Holder> = kept.drain(..over).collect();
+        drop(kept);
+        drop(gone);
+    }
+
+    /// Keeps `device`, made for the robot of device `of` holding `set` attached in `order`.
+    fn keep(&self, of: u64, set: &[Held], order: &[usize], device: Kept) {
+        let holds = order.iter().map(|&k| set[k].clone()).collect();
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // Another call may have made one for the set meanwhile: the latest stands for both.
+        if let Some(k) = kept.iter().position(|h| h.made_for(of, set, order)) {
+            kept.remove(k);
+        }
+        if kept.len() == HOLDERS_KEPT {
+            kept.pop_front();
+        }
+        kept.push_back(Holder { of, holds, device });
+    }
+}
+
+impl Holder {
+    /// Whether it was made for the robot of device `of` holding `set` attached in `order`.
+    fn made_for(&self, of: u64, set: &[Held], order: &[usize]) -> bool {
+        self.of == of
+            && self.holds.len() == order.len()
+            && (order.iter().zip(&self.holds)).all(|(&k, held)| held.makes_alike(&set[k]))
+    }
+}
+
+impl Held {
+    /// Whether a robot holding it is the one holding `other`: they differ in nothing but the names
+    /// and touches of what they hold.
+    fn makes_alike(&self, other: &Held) -> bool {
+        let Held {
+            hand,
+            object,
+            parts,
+            grasp,
+            also,
+            touch_links,
+            locked,
+            spheres,
+            carries,
+            payload,
+        } = self;
+        let solid = |a: &Obstacle, b: &Obstacle| a.shape == b.shape && a.pose == b.pose;
+        let solids = |a: &[Obstacle], b: &[Obstacle]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| solid(a, b))
+        };
+        *hand == other.hand
+            && *grasp == other.grasp
+            && solid(object, &other.object)
+            && solids(parts, &other.parts)
+            && solids(carries, &other.carries)
+            && *also == other.also
+            && *touch_links == other.touch_links
+            && *locked == other.locked
+            && *spheres == other.spheres
+            && *payload == other.payload
+    }
+}
 
 /// Spheres fitted to held objects, in their own frames, kept by the devices that share hardware:
 /// fitting a cylinder or a capsule takes milliseconds, and every call holding it would fit it
@@ -633,8 +900,8 @@ const KEPT: usize = 64;
 #[derive(Default)]
 pub(crate) struct Fits(Mutex<VecDeque<Fit>>);
 
-/// An object, the options it was fitted by and its spheres, once fitted.
-type Fit = (Obstacle, SphereOptions, Slot);
+/// An object's shape, the options it was fitted by and its spheres, once fitted.
+type Fit = (Shape, SphereOptions, Slot);
 
 /// Where one object's spheres are kept, held while they are fitted.
 type Slot = Arc<Mutex<Option<Arc<[[f32; 4]]>>>>;
@@ -642,7 +909,7 @@ type Slot = Arc<Mutex<Option<Arc<[[f32; 4]]>>>>;
 impl Fits {
     /// The slot kept for `object` fitted by `options`, now the most recently used: a new, empty
     /// one where there is none.
-    fn slot(&self, object: &Obstacle, options: &SphereOptions) -> Slot {
+    fn slot(&self, object: &Shape, options: &SphereOptions) -> Slot {
         // A panic elsewhere cannot leave the list half changed: each change is one call on it.
         let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let fit = match kept
@@ -664,7 +931,7 @@ impl Fits {
 
     /// The spheres kept for `object` fitted by `options`, now the most recently used.
     #[cfg(test)]
-    fn get(&self, object: &Obstacle, options: &SphereOptions) -> Option<Arc<[[f32; 4]]>> {
+    fn get(&self, object: &Shape, options: &SphereOptions) -> Option<Arc<[[f32; 4]]>> {
         let kept = self.0.lock().expect("no test panics holding the list");
         let known = kept.iter().any(|(o, f, _)| o == object && f == options);
         drop(kept);
@@ -674,7 +941,7 @@ impl Fits {
 
     /// Keeps `spheres` for `object` fitted by `options`.
     #[cfg(test)]
-    fn keep(&self, object: Obstacle, options: SphereOptions, spheres: Arc<[[f32; 4]]>) {
+    fn keep(&self, object: Shape, options: SphereOptions, spheres: Arc<[[f32; 4]]>) {
         let slot = self.slot(&object, &options);
         *slot.lock().expect("no fit panicked") = Some(spheres);
     }
@@ -682,7 +949,7 @@ impl Fits {
     /// `object`'s spheres in its own frame, fitted by `options`: as kept, or fitted and kept.
     pub(crate) fn spheres(
         &self,
-        object: &Obstacle,
+        object: &Shape,
         options: &SphereOptions,
     ) -> Result<Arc<[[f32; 4]]>> {
         let slot = self.slot(object, options);
@@ -691,8 +958,9 @@ impl Fits {
         if let Some(spheres) = &*kept {
             return Ok(spheres.clone());
         }
+        let own = Obstacle::new(object.clone(), Pose::IDENTITY);
         let fitted: Arc<[[f32; 4]]> =
-            robot::object_spheres(std::slice::from_ref(object), options)?.into();
+            robot::object_spheres(std::slice::from_ref(&own), options)?.into();
         *kept = Some(fitted.clone());
         Ok(fitted)
     }
@@ -713,15 +981,15 @@ pub(crate) struct Fitted {
 
 /// Where `object`, fitted by `options`, is among `objects`: added where it is not.
 fn fitted_as(
-    objects: &mut Vec<(Obstacle, SphereOptions)>,
-    object: Obstacle,
+    objects: &mut Vec<(Shape, SphereOptions)>,
+    object: &Shape,
     options: SphereOptions,
 ) -> usize {
-    let fitted_so = |(o, f): &(Obstacle, SphereOptions)| *o == object && *f == options;
+    let fitted_so = |(o, f): &(Shape, SphereOptions)| o == object && *f == options;
     match objects.iter().position(fitted_so) {
         Some(k) => k,
         None => {
-            objects.push((object, options));
+            objects.push((object.clone(), options));
             objects.len() - 1
         }
     }
@@ -731,22 +999,17 @@ impl Fitted {
     /// Each object among `helds`, each of its parts and each shape one carries, as the device keeps
     /// it ([`Fits`]), or fitted once, in parallel.
     pub(crate) fn new(device: &Device, robot: &Robot, helds: &[&Held]) -> Result<Self> {
-        // Each object at its own origin, as `Held::attachment` places it, with the options it fits
-        // by: one object held with two sets of options is fitted twice.
-        let mut objects: Vec<(Obstacle, SphereOptions)> = vec![];
+        // Each object's shape in its own frame, as `Held::attachment` places it, with the options
+        // it fits by: one object held with two sets of options is fitted twice.
+        let mut objects: Vec<(Shape, SphereOptions)> = vec![];
         let mut object_of = Vec::with_capacity(helds.len());
         let mut riders_of = vec![];
         for (k, held) in helds.iter().enumerate() {
             let options = held.attachment(robot)?.spheres;
-            object_of.push(fitted_as(
-                &mut objects,
-                held.object.placed(Pose::IDENTITY),
-                options,
-            ));
+            object_of.push(fitted_as(&mut objects, &held.object.shape, options));
             if !(held.parts.is_empty() && held.carries.is_empty()) {
                 let others = held.parts.iter().chain(&held.carries);
-                let own = others.map(|rider| rider.placed(Pose::IDENTITY));
-                let riders = own.map(|rider| fitted_as(&mut objects, rider, options));
+                let riders = others.map(|rider| fitted_as(&mut objects, &rider.shape, options));
                 riders_of.push((k, riders.collect()));
             }
         }
@@ -772,6 +1035,38 @@ impl Fitted {
         device.with_robot(&self.hold(robot, k, held)?)
     }
 
+    /// `robot` holding each of `set`, the held objects fitted from the `first`th on, attached in
+    /// `order` ([`attach_order`]), each free to touch those attached before it that it names or
+    /// that name it in their `touch_links`: two held objects meet where either names the other.
+    fn hold_all(
+        &self,
+        robot: &Robot,
+        order: &[usize],
+        first: usize,
+        set: &[Held],
+    ) -> Result<Robot> {
+        if let [held] = set {
+            return self.hold(robot, first, held);
+        }
+        let mut holding = Cow::Borrowed(robot);
+        for (n, &k) in order.iter().enumerate() {
+            let this = RobotPart::Held(set[k].hand);
+            let later: Vec<RobotPart> = (order[n + 1..].iter())
+                .map(|&j| RobotPart::Held(set[j].hand))
+                .collect();
+            let mut held = set[k].clone();
+            held.touch_links.retain(|part| !later.contains(part));
+            for &j in &order[..n] {
+                let earlier = RobotPart::Held(set[j].hand);
+                if set[j].touch_links.contains(&this) && !held.touch_links.contains(&earlier) {
+                    held.touch_links.push(earlier);
+                }
+            }
+            holding = Cow::Owned(self.hold(&holding, first + k, &held)?);
+        }
+        Ok(holding.into_owned())
+    }
+
     /// `robot` holding `held`, the `k`th of the held objects fitted.
     fn hold(&self, robot: &Robot, k: usize, held: &Held) -> Result<Robot> {
         let riders = self.riders_of.iter().find(|(of, _)| *of == k);
@@ -782,32 +1077,83 @@ impl Fitted {
     }
 }
 
-/// `device` with its robot holding each of `helds`, in order, each checked against the robot
-/// holding those before it: [`Device::holding`].
-pub(crate) fn holding(device: &Device, helds: &[Held]) -> Result<Device> {
-    let mut robot = Cow::Borrowed(device.robot());
-    for (k, held) in helds.iter().enumerate() {
-        ensure_input!(
-            held.also.is_empty(),
-            "held object {k}: hands {} and {} hold it together, and a device holds what one hand \
-             holds alone: give it as a problem's `holding`",
-            held.hand.0,
-            held.also.first().map_or(held.hand, |grip| grip.hand).0
-        );
-        held.check_on(&robot, &format!("held object {k}"))?;
-        let holds = Fitted::new(device, &robot, &[held])?.hold(&robot, 0, held)?;
-        robot = Cow::Owned(holds);
+/// Runs `run` on each group of a call's tasks that hold alike (`holding`, per task), as
+/// [`by_hold`] runs them, with the tasks' indices in the call to name them by, and gives each task
+/// its answer, in order. An `Error::Input` naming the task where an object it holds is held by two
+/// hands, whose grasps a task keeps no hand at, or where the robot cannot hold them.
+pub(crate) fn by_task_hold<R: Send>(
+    device: &Device,
+    worlds: &Worlds,
+    holding: &[&[Held]],
+    run: impl Fn(&Device, &[usize]) -> Result<Vec<R>> + Sync,
+) -> Result<Vec<R>> {
+    for (i, &held) in holding.iter().enumerate() {
+        if held.is_empty() {
+            continue;
+        }
+        let what = format!("task {i}'s holding");
+        check_holding_on(device.robot(), held, &what)?;
+        // A task attaches its own object after these: worlds that number it before one of them,
+        // as they number hands in order, cannot serve the task.
+        if let Err(why) = check_order(device.robot(), worlds, held, &what) {
+            return Err(input!(
+                "{why}; a task's own object is attached after them: let it touch what it rests \
+                 on by the task's `support`"
+            ));
+        }
+        if let Some(held) = held.iter().find(|held| !held.also.is_empty()) {
+            return Err(input!(
+                "{what}: hands {} and {} hold an object together, and a task keeps no hand but its \
+                 own at a grasp",
+                held.hand.0,
+                held.also[0].hand.0
+            ));
+        }
     }
-    device.with_robot(&robot)
+    let mut parts = by_hold(device, worlds, holding, run)?;
+    if let [(tasks, _)] = &parts[..]
+        && tasks.len() == holding.len()
+    {
+        return Ok(parts.remove(0).1);
+    }
+    let mut answers: Vec<Option<R>> = holding.iter().map(|_| None).collect();
+    for (tasks, part) in parts {
+        for (i, answer) in tasks.into_iter().zip(part) {
+            answers[i] = Some(answer);
+        }
+    }
+    let answers = answers.into_iter();
+    Ok(answers
+        .map(|a| a.expect("`by_hold` puts every task in a group"))
+        .collect())
 }
 
-/// `constraints` with, where more hands than one hold `holding`, the pins that keep each at its
-/// grasp ([`Held::also`]), but for those `constraints` state already.
+/// What `robot` carries holding `holding`, for timing: the payload of the one object that has a
+/// mass ([`Held::carried`]), or none. An `Error::Input` where more than one has: a motion is timed
+/// carrying one.
+pub(crate) fn carried(robot: &Robot, holding: &[Held]) -> Result<Option<Carried>> {
+    let mut carried = None;
+    for held in holding {
+        let Some(mass) = held.carried(robot)? else {
+            continue;
+        };
+        ensure_input!(
+            carried.is_none(),
+            "two held objects have a mass, and a motion is timed carrying one: give one of them \
+             its `payload`"
+        );
+        carried = Some(mass);
+    }
+    Ok(carried)
+}
+
+/// `constraints` with, where more hands than one hold an object of `holding`, the pins that keep
+/// each at its grasp ([`Held::also`]), but for those `constraints` state already.
 pub(crate) fn pinned<'a>(
-    holding: Option<&Held>,
+    holding: &[Held],
     constraints: &'a [HandConstraint],
 ) -> Cow<'a, [HandConstraint]> {
-    let pins = holding.into_iter().flat_map(Held::pins);
+    let pins = holding.iter().flat_map(Held::pins);
     let mut pins = pins.filter(|pin| !constraints.contains(pin)).peekable();
     if pins.peek().is_none() {
         return Cow::Borrowed(constraints);
@@ -869,11 +1215,10 @@ mod tests {
         }
         assert_eq!(robot.links.len(), 64);
         let slab = Obstacle::cuboid(Vec3::new(0.5, 0.0, 0.2), Vec3::splat(0.1));
-        let world = crate::World {
-            touch: vec![crate::Touch::held(ObstacleId(0), Hand(0))],
-            ..crate::World::new(vec![slab.clone(), slab])
-        };
-        let sets = world.touch_sets(&robot).expect("the touch resolves");
+        let mut world = crate::World::new(vec![slab.clone(), slab]);
+        world[ObstacleId(0)].touch.push(crate::Touch::held(Hand(0)));
+        let held = crate::world::held_touches(std::slice::from_ref(&world), &robot);
+        let sets = world.touch_sets(&robot, &held).expect("the touch resolves");
         assert!(
             sets.contains(0, 64),
             "what the hand holds may touch the first slab"
@@ -909,19 +1254,21 @@ mod tests {
         assert!(Arc::ptr_eq(&first.spheres[0], &again.spheres[0]));
         // Used again just before it would go, it stays; left unused, it goes.
         let options = can.attachment(&robot).unwrap().spheres;
-        let ball = |k: usize| Obstacle::sphere(Vec3::ZERO, 0.01 + 1e-3 * k as f32);
+        let ball = |k: usize| Shape::Sphere {
+            radius: 0.01 + 1e-3 * k as f32,
+        };
         let fits = device.fits();
         for k in 0..KEPT - 1 {
             fits.keep(ball(k), options, Arc::from(vec![]));
         }
-        assert!(fits.get(&can.object, &options).is_some());
+        assert!(fits.get(&can.object.shape, &options).is_some());
         fits.keep(ball(KEPT), options, Arc::from(vec![]));
-        assert!(fits.get(&can.object, &options).is_some());
+        assert!(fits.get(&can.object.shape, &options).is_some());
         assert!(fits.get(&ball(0), &options).is_none());
         for k in 0..KEPT {
             fits.keep(ball(KEPT + 1 + k), options, Arc::from(vec![]));
         }
-        assert!(fits.get(&can.object, &options).is_none());
+        assert!(fits.get(&can.object.shape, &options).is_none());
     }
 
     /// Pick and place hold each object as attaching [`Held::attachment`] holds it, collision model
@@ -932,18 +1279,8 @@ mod tests {
         let robot = panda();
         let device = Device::cpu(&robot).unwrap();
         let objects = [
-            Obstacle::Cylinder {
-                center: Vec3::ZERO,
-                rotation: Quat::IDENTITY,
-                radius: 0.03,
-                half_height: 0.06,
-            },
-            Obstacle::Capsule {
-                center: Vec3::ZERO,
-                rotation: Quat::IDENTITY,
-                radius: 0.025,
-                half_length: 0.04,
-            },
+            Obstacle::cylinder(Vec3::ZERO, 0.03, 0.06),
+            Obstacle::capsule(Vec3::ZERO, 0.025, 0.04),
         ];
         let grasps = [
             Pose::new(
@@ -1028,7 +1365,10 @@ mod tests {
     #[test]
     fn an_object_fitted_at_once_alike_is_fitted_once() {
         let fits = Fits::default();
-        let bowl = Obstacle::cylinder(glam::Vec3::ZERO, 0.056, 0.025);
+        let bowl = Shape::Cylinder {
+            radius: 0.056,
+            half_height: 0.025,
+        };
         let options = SphereOptions::default();
         let fitted: Vec<Arc<[[f32; 4]]>> = std::thread::scope(|scope| {
             let fitting: Vec<_> = (0..4)

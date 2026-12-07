@@ -1,5 +1,6 @@
 """Value classes: what crosses into Rust is what was given, and nothing changes behind a value."""
 
+import copy
 import math
 
 import numpy as np
@@ -116,8 +117,8 @@ def test_values_cannot_change_in_place():
         problem.world = 1
     with pytest.raises(ValueError, match="read-only"):
         problem.start[0] = 5.0
-    world = bp.World([bp.Obstacle.sphere((0.0, 0.0, 0.0), 0.1)])
-    assert isinstance(world.obstacles, tuple), "sequences come out immutable"
+    obstacle = bp.Obstacle.sphere((0.0, 0.0, 0.0), 0.1).replace(touch=[bp.Touch(["a"])])
+    assert isinstance(obstacle.touch, tuple), "sequences come out immutable"
 
 
 def test_floats_read_back_as_written():
@@ -128,11 +129,11 @@ def test_floats_read_back_as_written():
 
 
 def test_sequences_come_from_any_iterable_but_a_string():
-    touch = bp.Touch(0, (link for link in ["a", "b"]))
-    assert bp.Touch.held(2, 1) == bp.Touch(2, [bp.RobotPart.Held(1)]), "what hand 1 comes to hold"
+    touch = bp.Touch(link for link in ["a", "b"])
+    assert bp.Touch.held(1) == bp.Touch([bp.RobotPart.Held(1)]), "what hand 1 comes to hold"
     assert touch.links == (bp.RobotPart.Link("a"), bp.RobotPart.Link("b"))
     with pytest.raises(TypeError, match="string"):
-        bp.Touch(0, "panda_hand")
+        bp.Touch("panda_hand")
 
 
 def test_maps_and_pairs_cross_both_ways():
@@ -207,14 +208,43 @@ def test_spheres_need_four_numbers_each():
     assert bp.CollisionModel(spheres={"a": []}).spheres["a"].shape == (0, 4)
 
 
-def test_a_world_without_an_obstacle_renumbers_the_touches_after_it():
+def test_a_world_keeps_its_ids_when_an_obstacle_leaves():
     ball = bp.Obstacle.sphere((0.0, 0.0, 0.0), 0.1)
-    world = bp.World([ball, ball, ball], touch=[bp.Touch(0, ["a"]), bp.Touch(2, ["b"])])
-    picked = world.without(0)
-    assert len(picked.obstacles) == 2 and picked.touch == (bp.Touch(1, ["b"]),)
-    assert len(world.obstacles) == 3, "the world it was made from keeps its obstacles"
+    world = bp.World()
+    first = world.add(ball.replace(touch=[bp.Touch(["a"])]))
+    world.add(ball)
+    last = world.add(ball.replace(name="last", touch=[bp.Touch(["b"])]))
+    assert world.remove(first).touch == (bp.Touch(["a"]),), "its touches leave with it"
+    assert len(world) == 2 and list(world) == [1, last]
+    assert world.named("last") == [last] and world[last].touch == (bp.Touch(["b"]),)
     with pytest.raises(bp.InputError):
-        world.without(3)
+        world.remove(first)
+    with pytest.raises(KeyError):
+        world[first]
+    # A negative id is one the world does not have, as any other.
+    with pytest.raises(bp.InputError):
+        world.remove(-1)
+    with pytest.raises(KeyError):
+        world[-1]
+    with pytest.raises(KeyError):
+        world[-1] = ball
+
+
+def test_a_world_read_back_from_an_upload_is_a_copy_that_refuses_changes(panda_robot):
+    ball = bp.Obstacle.sphere((2.0, 0.0, 0.0), 0.1)
+    worlds = bp.Device.cpu(panda_robot).upload([bp.World([ball])])
+    uploaded = worlds[0]
+    for change in (
+        lambda w: w.add(ball),
+        lambda w: w.remove(0),
+        lambda w: w.__setitem__(0, ball.replace(name="moved")),
+        lambda w: w.add_always_touching(panda_robot),
+    ):
+        with pytest.raises(bp.InputError, match="read back from an upload"):
+            change(uploaded)
+    assert len(worlds[0]) == 1 and worlds[0][0].name is None, "the upload is as it was"
+    copied = copy.copy(uploaded)
+    assert copied.add(ball) == 1 and len(copied) == 2, "a copy takes changes"
 
 
 def test_cylinders_take_their_radius_and_half_height_in_order():

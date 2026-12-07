@@ -25,7 +25,7 @@ fn join(device: &Device, worlds: &Worlds, paths: Vec<Vec<f32>>, blend: f32) -> J
         blends: vec![blend; paths.len() - 1],
         paths,
         constraints: vec![],
-        holding: None,
+        holding: vec![],
     };
     batchplan::join(device, worlds, &[sequence], &JoinOptions::default())
         .unwrap()
@@ -50,7 +50,7 @@ fn corner(device: &Device, worlds: &Worlds, down: f32, side: f32) -> (Vec<Vec<f3
             hand: Hand(0),
             waypoints: vec![Pose::new(to, start.rotation)],
             hold: vec![],
-            holding: None,
+            holding: vec![],
             also: vec![],
             tool_offset: None,
             tolerance: None,
@@ -244,7 +244,7 @@ fn longer_sequences_never_finish_later_than_their_motions() {
                 paths: paths.clone(),
                 blends: vec![blend; paths.len() - 1],
                 constraints: vec![],
-                holding: None,
+                holding: vec![],
             })
             .collect();
         let joined =
@@ -392,7 +392,7 @@ fn each_join_turns_within_its_own_radius() {
             paths: paths.clone(),
             blends,
             constraints: vec![],
-            holding: None,
+            holding: vec![],
         })
         .collect();
     let joined = batchplan::join(&device, &worlds, &sequences, &JoinOptions::default()).unwrap();
@@ -466,7 +466,7 @@ fn a_stop_separates_the_joins_either_side_of_it() {
             paths: paths.to_vec(),
             blends,
             constraints: vec![],
-            holding: None,
+            holding: vec![],
         };
         let sequences = [
             sequence(&paths, vec![r, 0.0, r]),
@@ -531,7 +531,7 @@ fn blends_keep_the_sequence_constraints() {
                 blends: vec![0.3; paths.len() - 1],
                 paths: paths.clone(),
                 constraints,
-                holding: None,
+                holding: vec![],
             };
             let joined =
                 batchplan::join(&device, &worlds, &[sequence], &JoinOptions::default()).unwrap();
@@ -599,7 +599,7 @@ fn a_blend_is_checked_with_what_the_hand_holds() {
                 hand: Hand(0),
                 waypoints: vec![Pose::new(to, ready.rotation)],
                 hold: vec![],
-                holding: Some(held.clone()),
+                holding: vec![held.clone()],
                 also: vec![],
                 tool_offset: None,
                 tolerance: None,
@@ -613,7 +613,7 @@ fn a_blend_is_checked_with_what_the_hand_holds() {
             from = p[p.len() - n..].to_vec();
             paths.push(p);
         }
-        let sequence = |holding: Option<Held>| Sequence {
+        let sequence = |holding: Vec<Held>| Sequence {
             world: WorldId(0),
             paths: paths.clone(),
             blends: vec![0.15],
@@ -621,7 +621,7 @@ fn a_blend_is_checked_with_what_the_hand_holds() {
             holding,
         };
         // The one that holds the ball first: each comes back in its place.
-        let sequences = [sequence(Some(held.clone())), sequence(None)];
+        let sequences = [sequence(vec![held.clone()]), sequence(vec![])];
         let o = JoinOptions::default();
         let joined = batchplan::join(&device, &worlds, &sequences, &o).unwrap();
         let (carrying, bare) = (joined[0].blends[0], joined[1].blends[0]);

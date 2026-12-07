@@ -27,7 +27,7 @@ use crate::edges::Search;
 use crate::error::{Result, ensure_input, input};
 #[cfg(feature = "gpu")]
 use crate::gpu::GpuBackend;
-use crate::held::{self, Fits, Held};
+use crate::held::{self, Fits, Held, Holders};
 #[cfg(feature = "plan")]
 use crate::ik::{IkBatch, IkOptions, IkProblem};
 #[cfg(feature = "plan")]
@@ -39,7 +39,7 @@ use crate::trajopt::{self, PlanOptions};
 use crate::types::{Hand, ObstacleId, WorldId};
 #[cfg(feature = "plan")]
 use crate::types::{JointPaths, Pose};
-use crate::world::World;
+use crate::world::{self, World};
 
 /// The collision cost IK and trajectory optimization lower: each clearance's shortfall below its
 /// margin, weighted. The default, [`CollisionWeights::NONE`], weighs nothing.
@@ -298,14 +298,21 @@ pub struct Device {
     /// The hardware it runs on, which the devices made from it share and its worlds name.
     id: u64,
     /// This device alone, among those that share its hardware.
-    #[cfg_attr(
-        not(feature = "plan"),
-        expect(dead_code, reason = "read by held caches under `plan`")
-    )]
     instance: u64,
-    backend: Box<dyn Backend>,
+    backend: Arc<dyn Backend>,
     /// Held objects' spheres, shared with the devices made from this one.
     fits: Arc<Fits>,
+    /// Devices for its robots holding sets of objects, shared with the devices made from this one.
+    holders: Arc<Holders>,
+}
+
+/// A device's own part, kept to make it again on its hardware ([`Device::again`]): its number and
+/// its backend, which hold its robot and what the backend built for it, without the caches it
+/// shares with the devices made from it, so a cache can keep it.
+#[derive(Clone)]
+pub(crate) struct Kept {
+    instance: u64,
+    backend: Arc<dyn Backend>,
 }
 
 /// Numbers the devices: the hardware each one starts, and every device.
@@ -327,8 +334,8 @@ pub struct Worlds {
     worlds: Vec<World>,
     prepared: Box<dyn Any + Send + Sync>,
     /// The uploading robot's links, by name, when a world lets some touch: the touch sets hold
-    /// their indices. After them, what a hand comes to hold where a world names it
-    /// (`Touch::held`): the link a problem's `holding` adds.
+    /// their indices. After them, what hands come to hold where a world names it
+    /// (`Touch::held`), in hand order: the links a problem's `holding` adds.
     links: Vec<String>,
 }
 
@@ -408,8 +415,9 @@ impl Device {
         Self {
             id,
             instance: id,
-            backend,
+            backend: backend.into(),
             fits: Arc::default(),
+            holders: Arc::default(),
         }
     }
 
@@ -423,27 +431,30 @@ impl Device {
         Ok(Self {
             id: self.id,
             instance: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            backend: self.backend.with_robot(robot)?,
+            backend: self.backend.with_robot(robot)?.into(),
             fits: self.fits.clone(),
+            holders: self.holders.clone(),
         })
     }
 
-    /// This device with its robot holding each of `helds` as a call given it as its `holding`
-    /// holds it: the fingers relocked to [`Held::locked`], each shape covered by spheres of its
-    /// own, kept by the device as a call's are, free to touch the links of the hands that hold it
-    /// and its [`Held::touch_links`], its payload carried where the robot keeps torque limits.
-    /// For objects held in different hands at once, as a pen in one hand and its cap in the
-    /// other: a problem's `holding` on the device it gives holds its object on top. Held objects
-    /// are parts of the robot, checked against each other as any two are: for two that must meet,
-    /// one names the other ([`RobotPart::Held`]) in its `touch_links`, the other held by this
-    /// device or before it in `helds`. On the same hardware, as [`Device::with_robot`] makes
-    /// it, so worlds uploaded to this device serve it as [`Device::upload`] says. Tasks refuse a
-    /// hand it holds with. An `Error::Input` names a hand that holds an object already, on this
-    /// device or earlier in `helds`, the hands of a hold by more than one ([`Held::also`]), which
-    /// goes as a problem's `holding`, whose pins keep the hands on it, and a hold the robot cannot
-    /// take, as a problem's would.
-    pub fn holding(&self, helds: &[Held]) -> Result<Self> {
-        held::holding(self, helds)
+    /// This device's own part, to make it again ([`Device::again`]).
+    pub(crate) fn kept(&self) -> Kept {
+        Kept {
+            instance: self.instance,
+            backend: self.backend.clone(),
+        }
+    }
+
+    /// The device `kept` was kept from, on this one's hardware, sharing its caches: the same
+    /// instance and backend, so what it built for its robot is not built again.
+    pub(crate) fn again(&self, kept: &Kept) -> Self {
+        Self {
+            id: self.id,
+            instance: kept.instance,
+            backend: kept.backend.clone(),
+            fits: self.fits.clone(),
+            holders: self.holders.clone(),
+        }
     }
 
     /// Prepares `worlds` for this device: the [`Worlds`] every batched call takes, which deref to
@@ -452,38 +463,25 @@ impl Device {
     /// differ by name from this one's where both have links: attaching an object, detaching the
     /// last one attached, or holding another of the same name keeps the worlds valid; an object of
     /// another name at the same link does not. Errors if an obstacle has non-finite or negative
-    /// sizes or a rotation that is not a unit quaternion, or if a
-    /// touch names an obstacle the world lacks or a link the robot lacks. What a hand comes to
-    /// hold ([`Touch::held`](crate::Touch::held)) is a link the robot gains with it: the worlds
-    /// of one upload name one hand's, and serve problems holding in that hand or holding nothing.
+    /// sizes or a rotation that is not a unit quaternion, or if a touch names a link the robot
+    /// lacks. What hands come to hold ([`Touch::held`](crate::Touch::held)) are links the robot
+    /// gains with them, numbered after its own in hand order: a problem holding one of those the
+    /// worlds name holds those named before it too, and one holding an object they do not name
+    /// holds every one they name.
     pub fn upload(&self, worlds: &[World]) -> Result<Worlds> {
         for (i, w) in worlds.iter().enumerate() {
             w.check().map_err(|e| input!("world {i}: {e}"))?;
         }
-        let touching = worlds.iter().any(|w| !w.touch.is_empty());
-        // The hand whose held object the worlds let touch something, where the robot holds none.
-        let mut held = None;
-        for (i, w) in worlds.iter().enumerate() {
-            let hand = w.held_touch(self.robot());
-            let Some(hand) = hand.map_err(|e| input!("world {i}: {e}"))? else {
-                continue;
-            };
-            ensure_input!(
-                held.is_none_or(|other| other == hand),
-                "world {i} lets what hand {} holds touch obstacles and an earlier world what \
-                 hand {} holds: one hand's per upload",
-                hand.0,
-                held.unwrap_or(hand).0
-            );
-            held = Some(hand);
-        }
+        let touching = worlds.iter().any(World::touches);
+        // The hands whose held objects the worlds let touch something, where the robot holds none.
+        let held = world::held_touches(worlds, self.robot());
         let own = self.robot().links.iter().map(|l| l.name.clone());
         Ok(Worlds {
             device: self.id,
             worlds: worlds.to_vec(),
             prepared: self.backend.upload(worlds)?,
             links: if touching {
-                own.chain(held.map(held::held_link)).collect()
+                own.chain(held.into_iter().map(held::held_link)).collect()
             } else {
                 vec![]
             },
@@ -572,21 +570,35 @@ impl Device {
     /// world lets them, links no joint moves are not checked against the world, and pairs the
     /// collision model ignores are left out. Distances are exact to primitives and interpolated in
     /// distance grids, as the checks see them, computed on the device's CPU threads from the copy
-    /// of the worlds searches check, so both devices list the same. Errors as [`Device::evaluate`]
-    /// does, or for a `within` or a configuration value that is not finite.
+    /// of the worlds searches check, so both devices list the same. `holding` is what each item
+    /// holds ([`Held`]s, as a problem's `holding`; empty, none holds anything): what a held object
+    /// comes near is listed as [`RobotPart::Held`], and what it may touch is the worlds'
+    /// [`Touch::held`](crate::Touch::held). Items that hold alike are measured together,
+    /// each lot on a device holding its objects, as [`crate::plan`] groups its problems; on a
+    /// GPU, the first call that holds in a hand builds the kernels of the robot holding there, as
+    /// any call holding there does, though contacts are measured on the CPU threads. Errors as
+    /// [`Device::evaluate`] does, for a `within` or a configuration value that is not finite, and
+    /// where `holding` is not empty or one per item, or holds what the robot cannot, naming its
+    /// item.
     pub fn contacts(
         &self,
         worlds: &Worlds,
         item_world: &[WorldId],
         q: &[f32],
         within: f32,
+        holding: &[&[Held]],
     ) -> Result<Vec<Vec<Contact>>> {
-        let robot = self.robot();
-        self.check_batch(worlds, item_world, q.len(), robot.dof())?;
         ensure_input!(
             within.is_finite(),
             "contacts within a finite distance, got {within}"
         );
+        if !holding.is_empty() {
+            return self.each_holding(worlds, item_world, q, holding, |on, item_world, q| {
+                on.contacts(worlds, item_world, q, within, &[])
+            });
+        }
+        let robot = self.robot();
+        self.check_batch(worlds, item_world, q.len(), robot.dof())?;
         finite(q, robot.dof())?;
         let checked = self.backend.checked(worlds);
         let contacts = |(q, world): (&[f32], &WorldId)| {
@@ -609,62 +621,65 @@ impl Device {
         &self.fits
     }
 
-    /// [`Device::contacts`] for configurations that hold objects: `holding[item]` is what item
-    /// `item` holds, or `None`. The device is the one that does not hold them, as for a problem's
-    /// `holding`: what a held object comes near is listed as [`RobotPart::Held`], and what it may
-    /// touch is the worlds' [`Touch::held`](crate::Touch::held). Items that hold
-    /// alike are measured together, each lot on a device holding its object, as [`crate::plan`]
-    /// groups its problems. On a GPU, the first call that holds in a hand builds the kernels of
-    /// the robot holding there, as any call holding there does, though contacts are measured on
-    /// the CPU threads. Errors as [`Device::contacts`] does, and where the holds are not one per
-    /// item or one is a hold the robot cannot take, naming its item.
-    pub fn contacts_holding(
+    /// Whether world `world` of `worlds` has a touch that keeps a clearance
+    /// ([`Touch::clearance`](crate::Touch::clearance)), as its upload prepared it.
+    #[cfg(feature = "plan")]
+    pub(crate) fn guarded(&self, worlds: &Worlds, world: WorldId) -> bool {
+        self.backend.checked(worlds)[world.0].touch.has_guards()
+    }
+
+    /// The devices kept for its robots holding sets of objects.
+    pub(crate) fn holders(&self) -> &Holders {
+        &self.holders
+    }
+
+    /// `each` (a batch check of configurations: [`Device::contacts`], [`Device::clearance`]) for
+    /// configurations that hold objects, `holding[item]` what item `item` holds: items that hold
+    /// alike checked together, each lot on a device holding its objects, the answers in the items'
+    /// order.
+    fn each_holding<R: Clone + Send>(
         &self,
         worlds: &Worlds,
         item_world: &[WorldId],
         q: &[f32],
-        within: f32,
-        holding: &[Option<&Held>],
-    ) -> Result<Vec<Vec<Contact>>> {
+        holding: &[&[Held]],
+        each: impl Fn(&Device, &[WorldId], &[f32]) -> Result<Vec<R>> + Sync,
+    ) -> Result<Vec<R>> {
         let dof = self.robot().dof();
         self.check_batch(worlds, item_world, q.len(), dof)?;
         ensure_input!(
             holding.len() == item_world.len(),
-            "{} holds for {} items",
-            holding.len(),
-            item_world.len()
-        );
-        ensure_input!(
-            within.is_finite(),
-            "contacts within a finite distance, got {within}"
+            "{} items need a hold each, got {} holds",
+            item_world.len(),
+            holding.len()
         );
         finite(q, dof)?;
         for (item, held) in holding.iter().enumerate() {
-            if let Some(held) = held {
-                held.check(self.robot(), worlds, &format!("item {item}"))?;
-            }
+            held::check_holding(self.robot(), worlds, held, || format!("item {item}"))?;
         }
-        let parts = held::by_hold(self, holding, |on, items| {
+        let parts = held::by_hold(self, worlds, holding, |on, items| {
             if items.len() == item_world.len() {
-                return on.contacts(worlds, item_world, q, within);
+                return each(on, item_world, q);
             }
             let item_world: Vec<WorldId> = items.iter().map(|&i| item_world[i]).collect();
             let rows = items.iter().flat_map(|&i| &q[i * dof..(i + 1) * dof]);
             let q: Vec<f32> = rows.copied().collect();
-            on.contacts(worlds, &item_world, &q, within)
+            each(on, &item_world, &q)
         })?;
-        let mut contacts = vec![vec![]; item_world.len()];
+        let mut answers = vec![None; item_world.len()];
         for (items, part) in parts {
             for (item, found) in items.into_iter().zip(part) {
-                contacts[item] = found;
+                answers[item] = Some(found);
             }
         }
-        Ok(contacts)
+        let answered = answers
+            .into_iter()
+            .map(|a| a.expect("`by_hold` gives every item a group"));
+        Ok(answered.collect())
     }
 
     /// A number no other device has, those made from this one with [`Device::with_robot`]
     /// included: what is built for one device and its robot is kept by it.
-    #[cfg(feature = "plan")]
     pub(crate) fn instance(&self) -> u64 {
         self.instance
     }
@@ -722,14 +737,22 @@ impl Device {
     /// fastest way to it (the CPU's SIMD lanes, a GPU kernel that writes two values an item).
     /// Negative where spheres overlap; exact up to zero, and above it a lower bound that stays
     /// above it, as [`Evaluation`]'s are with no margin: a configuration is free where both are
-    /// at least zero. Errors as [`Device::evaluate`] does.
+    /// at least zero. `holding` is what each item holds, as for [`Device::contacts`] (empty, none
+    /// holds anything). Errors as [`Device::evaluate`] does, and as [`Device::contacts`] does for
+    /// `holding`.
     #[cfg(feature = "plan")]
     pub fn clearance(
         &self,
         worlds: &Worlds,
         item_world: &[WorldId],
         q: &[f32],
+        holding: &[&[Held]],
     ) -> Result<Vec<Clearance>> {
+        if !holding.is_empty() {
+            return self.each_holding(worlds, item_world, q, holding, |on, item_world, q| {
+                on.clearance(worlds, item_world, q, &[])
+            });
+        }
         self.check_batch(worlds, item_world, q.len(), self.robot().dof())?;
         finite(q, self.robot().dof())?;
         let clearances = self.backend.clearance(worlds, item_world, q)?;

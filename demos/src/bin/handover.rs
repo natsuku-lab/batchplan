@@ -21,7 +21,7 @@ use std::time::Instant;
 use anyhow::Result;
 use batchplan::glam::Vec3;
 use batchplan::rng::Rng;
-use batchplan::{Hand, Obstacle, Pose, Robot, World, WorldId};
+use batchplan::{Hand, Obstacle, Pose, Robot, Shape, World, WorldId};
 use batchplan_data::datagen::{self, Demonstration, Handover};
 use batchplan_demos::{Args, RobotMeshes};
 use rebot::FINGERS_OPEN;
@@ -116,7 +116,7 @@ fn main() -> Result<()> {
                 }
                 None => (robot.default_q(), [1.0, 1.0]),
             };
-            let Obstacle::Cuboid { half_extents, .. } = worlds[i].obstacles[task.object.0] else {
+            let Shape::Cuboid { half_extents } = worlds[i][task.object].shape else {
                 unreachable!()
             };
             let fingers = rebot_fingers(&robot, q, openings, half_extents.x.min(half_extents.y));
@@ -164,10 +164,9 @@ fn log_scene(
         &rerun::Transform3D::from_translation(offset.to_array()),
     )?;
     let fixed: Vec<(usize, &Obstacle)> = world
-        .obstacles
         .iter()
-        .enumerate()
-        .filter(|(k, _)| *k != task.object.0)
+        .filter(|&(id, _)| id != task.object)
+        .map(|(id, o)| (id.0, o))
         .collect();
     rec.log_static(
         format!("{scene}/obstacles"),
@@ -179,12 +178,8 @@ fn log_scene(
             }
         }),
     )?;
-    let Obstacle::Cuboid {
-        center,
-        half_extents,
-        rotation,
-    } = world.obstacles[task.object.0]
-    else {
+    let block = &world[task.object];
+    let Shape::Cuboid { half_extents } = block.shape else {
         anyhow::bail!("the block is not a box");
     };
     rec.log_static(
@@ -197,10 +192,7 @@ fn log_scene(
     if !episode.is_some_and(|d| d.carried.is_some()) {
         rec.log_static(
             format!("{scene}/block"),
-            &batchplan_demos::transform(&Pose {
-                position: center,
-                rotation,
-            }),
+            &batchplan_demos::transform(&block.pose),
         )?;
     }
     let color = if episode.is_some() {

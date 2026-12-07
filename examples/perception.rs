@@ -15,8 +15,8 @@ use std::time::Instant;
 use anyhow::Result;
 use batchplan::rng::Rng;
 use batchplan::{
-    DepthFilter, DepthImage, Device, Intrinsics, Occlusion, OccupancyMap, Pose, Robot, RobotMask,
-    RobotOptions, SdfGrid, SdfOptions, SphereOptions, Surface, World, sdf,
+    DepthFilter, DepthImage, Device, Intrinsics, Obstacle, Occlusion, OccupancyMap, Pose, Robot,
+    RobotMask, RobotOptions, SdfGrid, SdfOptions, SphereOptions, Surface, World, sdf,
 };
 use glam::{Mat3, Quat, Vec3};
 use rayon::prelude::*;
@@ -44,7 +44,7 @@ fn render(scene: &World, arm: &[[f32; 4]], camera: Pose, k: Intrinsics) -> Vec<f
             let (mut t, mut hit) = (0.0, f32::INFINITY);
             while t < 4.0 {
                 let p = camera.position + dir * t;
-                let obstacles = scene.obstacles.iter().map(|o| o.distance(p).value);
+                let obstacles = scene.iter().map(|(_, o)| o.distance(p).value);
                 let d = obstacles.fold(f32::INFINITY, f32::min);
                 if d < 1e-4 {
                     hit = t;
@@ -114,6 +114,7 @@ fn main() -> Result<()> {
     };
     println!("device: {}", device.name());
     let scene = common::tabletop(&mut Rng::new(3));
+    let shapes: Vec<Obstacle> = scene.iter().map(|(_, o)| o.clone()).collect();
     let q = panda.default_q().to_vec();
     let k = Intrinsics {
         fx: 525.0,
@@ -182,7 +183,7 @@ fn main() -> Result<()> {
         // The table's pixels, as a segmentation would give them, and every pixel.
         let table: Vec<bool> = points
             .iter()
-            .map(|p| p.is_some_and(|p| scene.obstacles[0].distance(p).value < 5e-4))
+            .map(|p| p.is_some_and(|p| shapes[0].distance(p).value < 5e-4))
             .collect();
         for (label, object) in [("the table's", &table), ("every reading's", &vec![])] {
             let (median, best, surface) = timed(9, || {
@@ -238,22 +239,20 @@ fn main() -> Result<()> {
         // of its own would have them: what is then fused is what no shape explains.
         let robot = masks[1].1.clone().expect("the Panda's mask");
         let (median, best, held) = timed(21, || {
-            (robot.clone()).with_shapes(&device, &image, &scene.obstacles, [0.004, 0.0, 0.0])
+            (robot.clone()).with_shapes(&device, &image, &shapes, [0.004, 0.0, 0.0])
         });
         let held = held?;
         let on = held.on_robot.iter().filter(|&&on| on).count();
         println!(
             "  the scene's {} shapes left out too: median {median:.2} ms, best {best:.2} ({on} pixels)",
-            scene.obstacles.len()
+            shapes.len()
         );
         // Which of those shapes each reading off the robot lies on, within the same margin: what
         // a library that tells objects apart asks of the shapes a world is known to hold.
         let (at, reach): (Vec<Vec3>, Vec<f32>) = (points.iter())
             .map(|p| p.map_or((Vec3::ZERO, -1.0), |p| (p, 0.004)))
             .unzip();
-        let (median, best, on) = timed(21, || {
-            sdf::on_shapes(&device, &scene.obstacles, &at, &reach)
-        });
+        let (median, best, on) = timed(21, || sdf::on_shapes(&device, &shapes, &at, &reach));
         let on = on?.iter().flatten().count();
         println!(
             "  which of the shapes each reading lies on: median {median:.2} ms, best {best:.2} ({on} readings on one)"
@@ -300,7 +299,7 @@ fn main() -> Result<()> {
             "  where the map is occupied: median {median:.2} ms, best {best:.2} ({} voxels)",
             occupied.len()
         );
-        let object = &scene.obstacles[1];
+        let object = &shapes[1];
         let (median, best, part) = timed(9, || map.part(object, 0.15));
         let part = part?;
         let counts = part.counts();

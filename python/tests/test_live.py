@@ -138,7 +138,7 @@ def replans_the_rod_around_a_box(robot, device):
     holder = device.with_robot(robot.attach(ROD.attachment(robot)))
     assert clear_along(device, blocked, carry), device
     assert not clear_along(holder, blocked, carry), device
-    follower = bp.Follower(robot, 0, carry, 0.0, REPLAN.replace(holding=ROD))
+    follower = bp.Follower(robot, 0, carry, 0.0, REPLAN.replace(holding=[ROD]))
 
     def worlds_at(t):
         return blocked if t >= 0.3 * duration else free
@@ -327,7 +327,7 @@ def test_live_options_round_trip_every_field():
     follower = bp.FollowerOptions()
     assert (follower.budget, follower.lead, follower.check_every) == (0.05, 0.0, 0.02)
     assert (follower.tolerance, follower.keeps) == (0.2, bp.Keeps.Path)
-    assert (follower.constraints, follower.holding) == ((), None)
+    assert (follower.constraints, follower.holding) == ((), ())
     servo = bp.ServoOptions()
     assert (servo.hand, servo.dt, servo.gain, servo.linear, servo.angular) == (0, 0.01, 4, 0.1, 0.5)
     assert (servo.slow_within, servo.halt_within, servo.damping) == (0.02, 0.002, 0.05)
@@ -338,7 +338,7 @@ def test_live_options_round_trip_every_field():
             "check_every": 0.01,
             "plan": bp.PlanOptions(seeds=2),
             "constraints": (bp.HandConstraint(0, bp.Pose(), tilt=0.2),),
-            "holding": ROD,
+            "holding": (ROD,),
             "tolerance": 0.3,
             "keeps": bp.Keeps.Goal,
         },

@@ -115,7 +115,7 @@ fn a_knob_turned_in_place_ends_with_the_hand_and_the_knob_turned_about_the_hands
             "{name}: either way round, and off its middle"
         );
         for plan in &plans {
-            let at = bar.pose().mul_pose(grasps[plan.candidate]);
+            let at = bar.pose.mul_pose(grasps[plan.candidate]);
             let turn = check_joined(&robot, plan, at, &name);
             // In place: the hand stays where it grips, turning about its own z axis as far as
             // the turn has gone; it ends turned by the angle.
@@ -140,14 +140,14 @@ fn a_knob_turned_in_place_ends_with_the_hand_and_the_knob_turned_about_the_hands
                 .clone()
                 .expect("a turn leaves the object turned");
             let back = Quat::from_rotation_z(-FRAC_PI_2);
-            let expected = back * bar.pose().rotation;
+            let expected = back * bar.pose.rotation;
             assert!(
-                placed.pose().rotation.angle_between(expected) < 1e-5,
+                placed.pose.rotation.angle_between(expected) < 1e-5,
                 "{name}"
             );
-            let middle = at.position + back * (bar.pose().position - at.position);
-            assert!(placed.pose().position.distance(middle) < 1e-5, "{name}");
-            let moved = placed.pose().position.distance(bar.pose().position);
+            let middle = at.position + back * (bar.pose.position - at.position);
+            assert!(placed.pose.position.distance(middle) < 1e-5, "{name}");
+            let moved = placed.pose.position.distance(bar.pose.position);
             assert_eq!(moved > 0.02, plan.candidate == 2, "{name}: {moved} m");
             assert!(plan.held.is_none(), "{name}: the hand lets go");
             // The move away goes back up along the hand's z axis from where the turn ends.
@@ -202,7 +202,7 @@ fn a_lever_turned_about_its_hinge_follows_the_arc() {
     for device in common::devices(&robot) {
         let name = device.name();
         let grasps = vec![lever_grasp()];
-        let at = arm.pose().mul_pose(grasps[0]);
+        let at = arm.pose.mul_pose(grasps[0]);
         let radius = (at.position - hinge).truncate().length();
         assert!((radius - 0.1).abs() < 1e-6, "{radius}");
         let task = Turn {
@@ -239,9 +239,9 @@ fn a_lever_turned_about_its_hinge_follows_the_arc() {
         let placed = plans[0].placed.clone().unwrap();
         assert!(
             placed
-                .pose()
+                .pose
                 .position
-                .distance(screw.carry(arm.pose(), FRAC_PI_3).position)
+                .distance(screw.carry(arm.pose, FRAC_PI_3).position)
                 < 1e-5
         );
     }
@@ -279,7 +279,7 @@ fn a_cap_with_a_pitch_rises_as_it_turns() {
             ..Turn::new(robot.default_q(), ObstacleId(2), grasps.clone(), PI)
         };
         let plans = turn_in(&device, world.clone(), task, &o).unwrap();
-        let at = cap.pose().mul_pose(grasps[plans[0].candidate]);
+        let at = cap.pose.mul_pose(grasps[plans[0].candidate]);
         let turn = check_joined(&robot, &plans[0], at, &name);
         // As far up as it has turned: the hand on the helix, the turn's share of 2.5 mm up. How
         // far it has turned is how far its level x axis has, between just under 0 and just over a
@@ -307,7 +307,7 @@ fn a_cap_with_a_pitch_rises_as_it_turns() {
         assert!((end.position.z - at.position.z - 0.0025).abs() < 1e-6);
         assert!(ended.position.distance(end.position) < 2e-4, "{name}");
         let placed = plans[0].placed.clone().unwrap();
-        let risen = placed.pose().position.z - cap.pose().position.z;
+        let risen = placed.pose.position.z - cap.pose.position.z;
         assert!((risen - 0.0025).abs() < 1e-6, "{name}: {risen}");
     }
 }
@@ -325,7 +325,7 @@ fn solutions(
         targets: vec![Some(at)],
         seed: Some(start.to_vec()),
         hold: vec![],
-        holding: None,
+        holding: vec![],
         tool_offsets: vec![],
     };
     let o = TaskOptions::default();
@@ -351,7 +351,7 @@ fn a_long_turn_the_nearest_configuration_cannot_make_is_made_by_another() {
     let bar = knob(Vec2::new(0.5, 0.05), 1.3);
     let mut world = World::new(vec![table(), bar.clone()]);
     let task = on_table(&robot, vec![from_above(1.0)], angle);
-    let at = bar.pose().mul_pose(from_above(1.0));
+    let at = bar.pose.mul_pose(from_above(1.0));
     let start = robot.default_q().to_vec();
     let fingers: Vec<String> = robot
         .finger_links(Hand(0))
@@ -371,16 +371,14 @@ fn a_long_turn_the_nearest_configuration_cannot_make_is_made_by_another() {
         spheres: Default::default(),
         payload: None,
     };
-    let without = World {
-        touch: vec![Touch::held(TABLE, Hand(0))],
-        ..World::new(vec![table()])
-    };
+    let mut without = World::new(vec![table()]);
+    without[TABLE].touch.push(Touch::held(Hand(0)));
     for device in common::devices(&robot) {
         let name = device.name();
         let mut touching = world.clone();
-        touching
+        touching[KNOB]
             .touch
-            .push(Touch::new(KNOB, fingers.iter().map(String::as_str)));
+            .push(Touch::new(fingers.iter().map(String::as_str)));
         let worlds = device.upload(&[touching]).unwrap();
         let found = solutions(&device, &worlds, &start, at);
         assert!(found.len() > 1, "{name}: {} solutions", found.len());
@@ -401,7 +399,7 @@ fn a_long_turn_the_nearest_configuration_cannot_make_is_made_by_another() {
                 hand: Hand(0),
                 waypoints: waypoints.clone(),
                 hold: vec![],
-                holding: Some(held.clone()),
+                holding: vec![held.clone()],
                 also: vec![],
                 tool_offset: None,
                 tolerance: None,
@@ -435,7 +433,7 @@ fn a_long_turn_the_nearest_configuration_cannot_make_is_made_by_another() {
     }
     // A post beside the knob, where the fingers come to two thirds of the way round: no
     // configuration gets past it.
-    world.obstacles.push(post_at(&bar, 2.0 / 3.0 * angle));
+    world.add(post_at(&bar, 2.0 / 3.0 * angle));
     for device in common::devices(&robot) {
         let failure = turn_in(&device, world.clone(), task.clone(), &o).unwrap_err();
         assert_eq!(failure.step(), TaskStep::Turn, "{}", device.name());
@@ -446,8 +444,8 @@ fn a_long_turn_the_nearest_configuration_cannot_make_is_made_by_another() {
 /// across its middle comes to as the hand turns it by `angle` about the vertical (either way: the
 /// fingers lie across the middle from each other).
 fn post_at(bar: &Obstacle, angle: f32) -> Obstacle {
-    let middle = bar.pose().position;
-    let across = bar.pose().rotation * Vec3::Y;
+    let middle = bar.pose.position;
+    let across = bar.pose.rotation * Vec3::Y;
     let at = Quat::from_rotation_z(-angle) * across * 0.06;
     Obstacle::cuboid(
         Vec3::new(middle.x + at.x, middle.y + at.y, BAR.z),
@@ -729,9 +727,9 @@ fn the_move_away_leaves_the_object_where_the_turn_left_it() {
         ..Turn::new(robot.default_q(), ObstacleId(1), vec![edge], -FRAC_PI_3)
     };
     let mut stood = world.clone();
-    stood
+    stood[ObstacleId(1)]
         .touch
-        .push(Touch::new(ObstacleId(1), robot.finger_links(Hand(0))));
+        .push(Touch::new(robot.finger_links(Hand(0))));
     for device in common::devices(&robot) {
         let name = device.name();
         let plans = turn_in(&device, world.clone(), task.clone(), &o).unwrap();
@@ -739,7 +737,7 @@ fn the_move_away_leaves_the_object_where_the_turn_left_it() {
         let worlds = device.upload(std::slice::from_ref(&stood)).unwrap();
         let items = vec![WorldId(0); samples.len()];
         let contacts = device
-            .contacts(&worlds, &items, &samples.positions, 0.0)
+            .contacts(&worlds, &items, &samples.positions, 0.0, &[])
             .unwrap();
         let met = contacts.iter().flatten().any(
             |c| matches!(c, Contact::World { part: RobotPart::Link(link), against: WorldPart::Obstacle(ObstacleId(1)), .. } if link == "panda_link4"),
@@ -760,12 +758,12 @@ fn drawer_draws_are_signed_world_translations_and_stops_report_meters() {
     let clear = World::new(vec![table(), handle.clone()]);
     let direction = Vec3::NEG_X;
     let grasp = from_above(1.0);
-    let at = handle.pose().mul_pose(grasp);
+    let at = handle.pose.mul_pose(grasp);
     // The stop meets the hand on its way in the positive x direction. A negative distance
     // along the world's -x axis goes that way even though the handle's frame is turned.
     let mut blocked = clear.clone();
     let wall = Obstacle::cuboid(Vec3::new(0.62, 0.05, 0.08), Vec3::new(0.008, 0.10, 0.08));
-    blocked.obstacles.push(wall);
+    blocked.add(wall);
     let tasks = [0.08, -0.08, -0.18].map(|distance| batchplan::Pull {
         world: WorldId(usize::from(distance < -0.1)),
         ..batchplan::Pull::new(robot.default_q(), KNOB, vec![grasp], direction, distance)
@@ -868,7 +866,7 @@ fn a_placed_grid_is_a_contact_target_for_a_fixed_fixture() {
     assert!(end.position.distance(at.position + axis * 0.05) < o.tool_path.precision);
     let turned = batchplan::turn(&device, &worlds, &[turn], &o).unwrap();
     let plan = &turned[0].as_ref().unwrap()[0];
-    assert_eq!(plan.placed.as_ref().unwrap().pose(), supplied);
+    assert_eq!(plan.placed.as_ref().unwrap().pose, supplied);
     let end = robot.ee_pose(&last(plan.turn.as_ref().unwrap()), Hand(0));
     assert!(end.position.distance(at.position) < o.tool_path.precision);
     assert!(
@@ -899,7 +897,7 @@ fn a_hand_without_finger_links_cannot_touch_the_contact_grid() {
     let center = at.position + at.rotation * finger.center;
     let grid = SdfGrid::try_new([3; 3], 0.01, -Vec3::splat(0.01), &[0.0; 27]).unwrap();
     let target = Obstacle::from_grid(grid).placed(Pose::new(center, Quat::IDENTITY));
-    let grasp = target.pose().inverse().mul_pose(at);
+    let grasp = target.pose.inverse().mul_pose(at);
     let device = Device::cpu(&robot).unwrap();
     let worlds = device.upload(&[World::new(vec![target])]).unwrap();
     let o = TaskOptions::default();

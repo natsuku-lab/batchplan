@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use batchplan::rng::Rng;
 use batchplan::{
     CollisionModel, CollisionWeights, Device, Distance, Frame, Hand, JointLimits, Obstacle,
-    ObstacleId, Pose, Robot, RobotOptions, RobotPart, SdfOptions, World, WorldId,
+    ObstacleId, Pose, Robot, RobotOptions, RobotPart, SdfOptions, Shape, World, WorldId,
 };
 use glam::{DAffine3, DMat3, DQuat, DVec3, Quat, Vec3};
 
@@ -273,11 +273,11 @@ fn scenes_load_as_worlds_without_their_robots() {
     )
     .unwrap();
     assert_eq!(
-        floor.obstacles.len(),
+        floor.iter().count(),
         1,
         "the floor only; the Panda is a robot, not scene"
     );
-    let Distance { value: top, .. } = floor.obstacles[0].distance(Vec3::new(0.3, 0.2, 0.0));
+    let Distance { value: top, .. } = floor[ObstacleId(0)].distance(Vec3::new(0.3, 0.2, 0.0));
     assert!(top.abs() < 1e-6, "the floor's surface is z = 0");
 
     let dir = scratch("scene");
@@ -298,7 +298,7 @@ fn scenes_load_as_worlds_without_their_robots() {
     std::fs::write(dir.join("scene.xml"), scene).unwrap();
     let world = World::load(dir.join("scene.xml"), &SdfOptions::default()).unwrap();
     assert_eq!(
-        world.obstacles.len(),
+        world.iter().count(),
         2,
         "the post and the table top; not the visual sphere or the arm"
     );
@@ -426,11 +426,10 @@ fn nonlinear_joint_equalities_follow_their_polynomial_on_every_device() {
     }
     // The collision gradient carries the curve's slope: it matches finite differences on the CPU,
     // and the GPU matches the CPU.
-    let scene = [World::new(vec![Obstacle::Cuboid {
-        center: Vec3::new(0.55, 0.0, 0.1),
-        half_extents: Vec3::new(0.2, 0.2, 0.05),
-        rotation: Quat::IDENTITY,
-    }])];
+    let scene = [World::new(vec![Obstacle::cuboid(
+        Vec3::new(0.55, 0.0, 0.1),
+        Vec3::new(0.2, 0.2, 0.05),
+    )])];
     let w = CollisionWeights {
         world: 1000.0,
         self_collision: 0.0,
@@ -641,7 +640,7 @@ fn bodies_excluded_from_contact_do_not_collide() {
         let device = Device::cpu(robot).unwrap();
         let worlds = device.upload(&[World::default()]).unwrap();
         let contacts = device
-            .contacts(&worlds, &[WorldId(0)], &folded, 0.0)
+            .contacts(&worlds, &[WorldId(0)], &folded, 0.0, &[])
             .unwrap();
         let pairs = contacts[0].iter().filter_map(|c| match c {
             batchplan::Contact::SelfCollision {
@@ -958,7 +957,7 @@ fn a_body_placed_carries_every_shape_with_it() {
     let bodies = World::bodies(props("placed"), &SdfOptions::default()).unwrap();
     let can = body(&bodies, "can");
     assert!(
-        only(can).pose().position.length() > 0.01,
+        only(can).pose.position.length() > 0.01,
         "the cylinder sits off its body's origin"
     );
     let moved = Pose::new(
@@ -973,7 +972,7 @@ fn a_body_placed_carries_every_shape_with_it() {
             for k in 0..27 {
                 let step = |i: i32| (i - 1) as f32 * 0.04;
                 let local =
-                    shape.pose().position + Vec3::new(step(k % 3), step(k / 3 % 3), step(k / 9));
+                    shape.pose.position + Vec3::new(step(k % 3), step(k / 3 % 3), step(k / 9));
                 let (here, carried) = (
                     shape.distance(local).value,
                     there
@@ -1015,7 +1014,7 @@ fn a_scene_is_its_fixed_world_and_its_bodies_each_thing_once() {
     for b in &bodies {
         world.add_body(b, b.pose);
     }
-    assert_eq!(world.obstacles.len(), 4, "{:?}", world.obstacles);
+    assert_eq!(world.iter().count(), 4, "{:?}", world);
     // A point inside each thing and nothing else: exactly one obstacle holds it, the one named
     // for it.
     let inside = [
@@ -1025,11 +1024,11 @@ fn a_scene_is_its_fixed_world_and_its_bodies_each_thing_once() {
         ("hand", Vec3::new(0.0, 0.5, 0.5)),
     ];
     for (thing, p) in inside {
-        let holding: Vec<ObstacleId> = (0..world.obstacles.len())
-            .filter(|&k| world.obstacles[k].distance(p).value < 0.0)
-            .map(ObstacleId)
+        let holding: Vec<ObstacleId> = (world.iter())
+            .filter(|(_, o)| o.distance(p).value < 0.0)
+            .map(|(id, _)| id)
             .collect();
-        assert_eq!(holding, world.named(thing), "{thing}: {:?}", world.names);
+        assert_eq!(holding, world.named(thing), "{thing}: {world:?}");
     }
 }
 
@@ -1081,8 +1080,8 @@ fn bodies_whose_frames_move_to_their_inertia_are_refused() {
         assert_eq!(
             World::load(path, &SdfOptions::default())
                 .unwrap()
-                .obstacles
-                .len(),
+                .iter()
+                .count(),
             0
         );
         Robot::load(path, &free_robot).unwrap();
@@ -1166,9 +1165,10 @@ fn a_mesh_body_is_a_grid_of_its_hull() {
     };
     let bodies = World::bodies(&path, &grids).unwrap();
     let part = only(body(&bodies, "part"));
-    let Obstacle::Sdf { grid, center, .. } = part else {
+    let Shape::Sdf { grid } = &part.shape else {
         panic!("a grid, got {part:?}");
     };
+    let center = part.pose.position;
     assert_eq!(grid.voxel(), grids.voxel);
     assert!(center.distance(Vec3::new(0.0, 0.1, 0.0)) < 1e-6, "{center}");
     // The cubes span x in [-0.04, -0.02] and [0.02, 0.04]: the hull fills the gap between them.
@@ -1190,16 +1190,16 @@ fn bodies_take_their_classes_and_leave_out_what_never_collides() {
     let bodies = World::bodies(&path, &SdfOptions::default()).unwrap();
     let crate_box = only(body(&bodies, "crate"));
     let world = World::load(&path, &SdfOptions::default()).unwrap();
-    for shape in [crate_box, &world.obstacles[2]] {
-        let Obstacle::Cuboid { half_extents, .. } = shape else {
+    for shape in [crate_box, &world[ObstacleId(2)]] {
+        let Shape::Cuboid { half_extents } = shape.shape else {
             panic!("the class's box, got {shape:?}");
         };
         assert!(half_extents.distance(Vec3::new(0.02, 0.03, 0.04)) < 1e-7);
     }
     let puck = only(body(&bodies, "puck"));
-    assert!(matches!(puck, Obstacle::Cylinder { radius, .. } if *radius == 0.04));
+    assert!(matches!(puck.shape, Shape::Cylinder { radius, .. } if radius == 0.04));
     let ball = only(body(&bodies, "ball"));
-    assert!(matches!(ball, Obstacle::Sphere { radius, .. } if *radius == 0.03));
+    assert!(matches!(ball.shape, Shape::Sphere { radius } if radius == 0.03));
     let marker = body(&bodies, "marker");
     assert!(marker.shapes.is_empty(), "{:?}", marker.shapes);
     assert!(marker.at(Pose::IDENTITY).is_empty());
@@ -1211,8 +1211,8 @@ fn bodies_take_their_classes_and_leave_out_what_never_collides() {
 #[test]
 fn a_scene_with_bodies_loads_its_fixed_world() {
     let world = World::load(props("fixed"), &SdfOptions::default()).unwrap();
-    assert_eq!(world.obstacles.len(), 4, "{:?}", world.obstacles);
-    let reads = |k: usize, p: Vec3| world.obstacles[k].distance(p).value;
+    assert_eq!(world.iter().count(), 4, "{:?}", world);
+    let reads = |k: usize, p: Vec3| world[ObstacleId(k)].distance(p).value;
     assert!(reads(0, Vec3::new(0.3, 0.2, 0.0)).abs() < 1e-6, "the floor");
     assert!(
         (reads(1, Vec3::new(0.6, 0.0, 0.45)) - 0.05).abs() < 1e-6,
@@ -1255,7 +1255,7 @@ fn unnamed_bodies_and_usd_scenes_are_not_bodies() {
     let bodies = World::bodies(&path, &SdfOptions::default()).unwrap();
     assert_eq!(names(&bodies), ["ball"]);
     let world = World::load(&path, &SdfOptions::default()).unwrap();
-    assert_eq!(world.obstacles.len(), 1, "the unnamed mocap ball");
+    assert_eq!(world.iter().count(), 1, "the unnamed mocap ball");
 
     let free = dir.join("free.xml");
     std::fs::write(

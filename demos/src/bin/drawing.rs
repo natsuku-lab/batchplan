@@ -1,9 +1,9 @@
 //! UR5e arms drawing shapes with a pen: each arm's pen goes down onto its table, along a shape's
 //! edges and back up in straight lines (`batchplan::follow`), every arm in one call. The pen may
-//! touch the table (`World::touch`); with `--no-touch` every pen stops just above it instead. Each
-//! motion is timed with the pen under 15 cm/s (`Trajectory::with_hand_speed`). Writes the motions
-//! to `<out_dir>/drawing.json` (joint positions and the pen tip, 30 times a second) with the pen's
-//! URDF beside it, for a viewer to replay.
+//! touch the table (`Obstacle::touch`); with `--no-touch` every pen stops just above it instead.
+//! Each motion is timed with the pen under 15 cm/s (`Trajectory::with_hand_speed`). Writes the
+//! motions to `<out_dir>/drawing.json` (joint positions and the pen tip, 30 times a second) with
+//! the pen's URDF beside it, for a viewer to replay.
 //!
 //!   cargo run --release --bin drawing -- ../data/drawing          # 20 arms
 //!   cargo run --release --bin drawing -- ../data/drawing 64 --no-touch
@@ -16,8 +16,8 @@ use anyhow::{Result, ensure};
 use batchplan::glam::Vec3;
 use batchplan::rng::Rng;
 use batchplan::{
-    Device, Hand, HandSpeed, Obstacle, ObstacleId, Pose, Robot, RobotOptions, ToolPath,
-    ToolPathOptions, Touch, Trajectory, World, WorldId,
+    Device, Hand, HandSpeed, Obstacle, Pose, Robot, RobotOptions, ToolPath, ToolPathOptions, Touch,
+    Trajectory, World, WorldId,
 };
 use batchplan_demos::ASSETS;
 
@@ -87,15 +87,11 @@ fn main() -> Result<()> {
         "the pen points down over the table at home, not {ready:?}"
     );
 
-    let table = Obstacle::cuboid(Vec3::new(0.4, 0.0, -0.02), Vec3::new(0.7, 0.8, 0.02));
-    let world = World {
-        touch: if touch {
-            vec![Touch::new(ObstacleId(0), robot.hand_links(Hand(0)))]
-        } else {
-            vec![]
-        },
-        ..World::new(vec![table])
-    };
+    let mut table = Obstacle::cuboid(Vec3::new(0.4, 0.0, -0.02), Vec3::new(0.7, 0.8, 0.02));
+    if touch {
+        table.touch.push(Touch::new(robot.hand_links(Hand(0))));
+    }
+    let world = World::new(vec![table]);
     let device = Device::cpu(&robot)?;
     let worlds = device.upload(&vec![world; arms])?;
     let mut rng = Rng::new(11);
@@ -116,7 +112,7 @@ fn main() -> Result<()> {
                     .chain([above, ready])
                     .collect(),
                 hold: vec![],
-                holding: None,
+                holding: vec![],
                 also: vec![],
                 tool_offset: None,
                 tolerance: None,

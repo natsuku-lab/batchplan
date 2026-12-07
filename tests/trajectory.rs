@@ -1627,11 +1627,7 @@ fn torqued_panda(torque: bool) -> Robot {
 
 /// A block held 6 cm out from the palm, weighing `mass` kg.
 fn block(mass: f32) -> Held {
-    let object = Obstacle::Cuboid {
-        center: Vec3::ZERO,
-        half_extents: Vec3::new(0.04, 0.04, 0.06),
-        rotation: Quat::IDENTITY,
-    };
+    let object = Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.04, 0.04, 0.06));
     Held {
         hand: Hand(0),
         grasp: Pose::new(Vec3::new(0.0, 0.0, -0.06), Quat::IDENTITY),

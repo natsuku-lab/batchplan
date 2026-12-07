@@ -10,7 +10,7 @@ use std::sync::Arc;
 use batchplan::rng::Rng;
 use batchplan::{
     Device, Error, Hand, IkProblem, JointTrajectory, Obstacle, ObstacleId, Pose, Robot, SdfGrid,
-    SdfOptions, World, WorldId,
+    SdfOptions, Shape, World, WorldId,
 };
 use batchplan_data::datagen::{self, Carried, DemoOptions, Demonstration, Origin};
 use glam::{BVec3, Quat, Vec3};
@@ -95,7 +95,7 @@ fn npy_export_round_trips_the_demonstrations() {
     let (robot, worlds, mut demos) = demos(0.05);
     // The first episode closes the gripper while carrying obstacle 1 upward, under its own task.
     let frames = demos[0].trajectory.len();
-    let start = worlds[demos[0].world.0].obstacles[1].pose();
+    let start = worlds[demos[0].world.0][ObstacleId(1)].pose;
     demos[0].task = "Lift the box.".into();
     demos[0].gripper = (0..frames)
         .map(|f| 1.0 - f as f32 / (frames - 1) as f32)
@@ -395,7 +395,7 @@ mod lerobot {
         assert_eq!(demos.len(), 3);
         // The second episode closes the gripper and carries its world's obstacle 1 upward.
         let frames = demos[1].trajectory.len();
-        let start = worlds[demos[1].world.0].obstacles[1].pose();
+        let start = worlds[demos[1].world.0][ObstacleId(1)].pose;
         demos[1].task = "Lift the box.".into();
         demos[1].gripper = (0..frames)
             .map(|f| 1.0 - f as f32 / (frames - 1) as f32)
@@ -409,7 +409,7 @@ mod lerobot {
                 })
                 .collect(),
         });
-        let start_of = |e: usize| worlds[demos[e].world.0].obstacles[1].pose().position.z;
+        let start_of = |e: usize| worlds[demos[e].world.0][ObstacleId(1)].pose.position.z;
         let root = scratch("lerobot-tasks");
         write(&root, &robot, &worlds, &demos, &ExportOptions::default()).unwrap();
         let tasks = read_parquet_rows(&root.join("meta/tasks.parquet"));
@@ -648,10 +648,11 @@ fn still_demo(robot: &Robot, world: WorldId) -> Demonstration {
 fn exports_write_each_grid_once() {
     let robot = common::panda().unwrap();
     let grid = box_grid(Vec3::splat(0.1));
-    let shared = |x: f32| Obstacle::Sdf {
-        grid: grid.clone(),
-        center: Vec3::new(x, 0.5, 0.0),
-        rotation: Quat::IDENTITY,
+    let shared = |x: f32| {
+        Obstacle::new(
+            Shape::Sdf { grid: grid.clone() },
+            Pose::new(Vec3::new(x, 0.5, 0.0), Quat::IDENTITY),
+        )
     };
     let worlds = vec![
         World::new(vec![shared(0.3)]),
@@ -686,11 +687,10 @@ fn lerobot_exports_describe_grids_by_their_boxes() {
     let robot = common::panda().unwrap();
     let grid = box_grid(Vec3::new(0.2, 0.1, 0.1));
     let (center, rotation) = (Vec3::new(0.5, 0.2, 0.0), Quat::from_rotation_z(0.5));
-    let worlds = vec![World::new(vec![Obstacle::Sdf {
-        grid: grid.clone(),
-        center,
-        rotation,
-    }])];
+    let worlds = vec![World::new(vec![Obstacle::new(
+        Shape::Sdf { grid: grid.clone() },
+        Pose::new(center, rotation),
+    )])];
     let root = scratch("grids-lerobot");
     batchplan_data::lerobot::export(
         &root,

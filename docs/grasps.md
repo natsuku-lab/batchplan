@@ -53,7 +53,7 @@ Per surface, each pair of patches from `turns` (8) directions around its line, e
 
 ## Using them in a pick
 
-`Pick::grasps` are in the picked obstacle's frame: bring each pose there, `obstacle.pose().inverse().mul_pose(g.pose)`, and hold it at its opening, `Hold::new(pose, grasp.opening, &gripper)` (as loaded at the loaded gap). When any grip on the object will do and the next motion depends on where it sits in the hand, give each hold `cost: grasp.unseen_span()`: two observed contacts come first, then the tighter one-sided width bounds. This measures where the unseen wall could end; friction, compliance and slip still affect where the object seats. For a grip asked for near a point, keep the cost 0 and the grasps' order. Pass every grasp in its order and set `Pick::enough` ([how many will do](planning.md#costs-and-how-many-will-do)).
+`Pick::grasps` are in the picked obstacle's frame: bring each pose there, `obstacle.pose.inverse().mul_pose(g.pose)`, and hold it at its opening, `Hold::new(pose, grasp.opening, &gripper)` (as loaded at the loaded gap). When any grip on the object will do and the next motion depends on where it sits in the hand, give each hold `cost: grasp.unseen_span()`: two observed contacts come first, then the tighter one-sided width bounds. This measures where the unseen wall could end; friction, compliance and slip still affect where the object seats. For a grip asked for near a point, keep the cost 0 and the grasps' order. Pass every grasp in its order and set `Pick::enough` ([how many will do](planning.md#costs-and-how-many-will-do)).
 
 ## Finger openings
 

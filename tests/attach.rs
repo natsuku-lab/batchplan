@@ -8,7 +8,7 @@ mod common;
 use batchplan::rng::Rng;
 use batchplan::{
     AttachedObject, CollisionWeights, Device, Hand, IkOptions, IkProblem, Obstacle, PlanOptions,
-    PlanProblem, Pose, Robot, SphereOptions, Trajectory, World, WorldId,
+    PlanProblem, Pose, Robot, Shape, SphereOptions, Trajectory, World, WorldId,
 };
 use glam::{Mat3, Quat, Vec2, Vec3};
 
@@ -214,12 +214,7 @@ fn devices_for_an_attached_robot_plan_in_worlds_already_uploaded() {
 #[test]
 fn a_held_shape_has_the_same_spheres_wherever_it_sits_on_its_link() {
     let robot = common::panda().unwrap();
-    let upright = Obstacle::Cylinder {
-        center: Vec3::ZERO,
-        rotation: Quat::IDENTITY,
-        radius: 0.03,
-        half_height: 0.08,
-    };
+    let upright = Obstacle::cylinder(Vec3::ZERO, 0.03, 0.08);
     let pose = Pose::new(
         Vec3::new(0.0, 0.02, 0.1),
         Quat::from_rotation_x(1.2) * Quat::from_rotation_z(0.3),
@@ -324,30 +319,39 @@ fn a_held_objects_spheres_hold_all_of_it() {
         Quat::from_rotation_z(0.4) * Quat::from_rotation_x(0.3),
         Vec3::new(0.0, 0.01, 0.12),
     );
-    let turned_box = Obstacle::Cuboid {
-        center: aside,
-        half_extents: Vec3::new(0.02, 0.035, 0.028),
-        rotation: turn,
+    let turned_box = Obstacle::new(
+        Shape::Cuboid {
+            half_extents: Vec3::new(0.02, 0.035, 0.028),
+        },
+        Pose::new(aside, turn),
+    );
+    let turned_cylinder = |radius, half_height| {
+        Obstacle::new(
+            Shape::Cylinder {
+                radius,
+                half_height,
+            },
+            Pose::new(aside, turn),
+        )
     };
-    let turned_cylinder = |radius, half_height| Obstacle::Cylinder {
-        center: aside,
-        rotation: turn,
-        radius,
-        half_height,
+    let turned_capsule = |radius, half_length| {
+        Obstacle::new(
+            Shape::Capsule {
+                radius,
+                half_length,
+            },
+            Pose::new(aside, turn),
+        )
     };
-    let turned_capsule = |radius, half_length| Obstacle::Capsule {
-        center: aside,
-        rotation: turn,
-        radius,
-        half_length,
-    };
-    let cereal = Obstacle::Cuboid {
-        center: Vec3::new(0.02, -0.01, 0.09),
-        half_extents: Vec3::new(0.095, 0.0325, 0.140),
-        rotation: Quat::from_rotation_x(0.7)
-            * Quat::from_rotation_y(1.1)
-            * Quat::from_rotation_z(0.5),
-    };
+    let cereal = Obstacle::new(
+        Shape::Cuboid {
+            half_extents: Vec3::new(0.095, 0.0325, 0.140),
+        },
+        Pose::new(
+            Vec3::new(0.02, -0.01, 0.09),
+            Quat::from_rotation_x(0.7) * Quat::from_rotation_y(1.1) * Quat::from_rotation_z(0.5),
+        ),
+    );
     let mug = vec![
         cylinder(0.04, 0.05),
         Obstacle::cuboid(Vec3::new(0.045, 0.0, 0.0), Vec3::new(0.02, 0.006, 0.03)),
@@ -494,14 +498,16 @@ fn a_held_objects_spheres_hold_all_of_it() {
         let mut points = vec![];
         for shape in &shapes {
             let mut on = vec![];
+            let Pose {
+                position: center,
+                rotation,
+            } = shape.pose;
             #[expect(
                 clippy::wildcard_enum_match_arm,
-                reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+                reason = "`Shape` is non-exhaustive: a match on it outside its crate needs a wildcard"
             )]
-            let (center, rotation) = match *shape {
-                Obstacle::Cylinder {
-                    center,
-                    rotation,
+            let (center, rotation) = match shape.shape {
+                Shape::Cylinder {
                     radius,
                     half_height: h,
                 } => {
@@ -522,9 +528,7 @@ fn a_held_objects_spheres_hold_all_of_it() {
                     }
                     (center, rotation)
                 }
-                Obstacle::Capsule {
-                    center,
-                    rotation,
+                Shape::Capsule {
                     radius,
                     half_length: h,
                 } => {
@@ -544,11 +548,7 @@ fn a_held_objects_spheres_hold_all_of_it() {
                     }
                     (center, rotation)
                 }
-                Obstacle::Cuboid {
-                    center,
-                    half_extents: half,
-                    rotation,
-                } => {
+                Shape::Cuboid { half_extents: half } => {
                     for corner in 0..8 {
                         let sign = |bit: i32| if corner & bit == 0 { -1.0 } else { 1.0 };
                         on.push(half * Vec3::new(sign(1), sign(2), sign(4)));
@@ -638,21 +638,20 @@ fn a_held_shape_turned_by_a_rotation_not_quite_unit_is_not_stretched() {
     let robot = common::panda().unwrap();
     let turn = Quat::from_rotation_y(1.6) * Quat::from_rotation_x(0.4);
     let shapes = |rotation: Quat| {
-        let board = Obstacle::Cuboid {
-            center: Vec3::new(0.0, 0.0, 0.1),
-            half_extents: Vec3::new(0.6, 0.03, 0.01),
-            rotation,
-        };
-        let rod = Obstacle::Cylinder {
-            center: Vec3::new(0.0, 0.05, 0.1),
-            rotation,
-            radius: 0.02,
-            half_height: 0.6,
-        };
-        let ball = Obstacle::Sphere {
-            center: Vec3::new(0.0, 0.0, 0.2),
-            radius: 0.03,
-        };
+        let board = Obstacle::new(
+            Shape::Cuboid {
+                half_extents: Vec3::new(0.6, 0.03, 0.01),
+            },
+            Pose::new(Vec3::new(0.0, 0.0, 0.1), rotation),
+        );
+        let rod = Obstacle::new(
+            Shape::Cylinder {
+                radius: 0.02,
+                half_height: 0.6,
+            },
+            Pose::new(Vec3::new(0.0, 0.05, 0.1), rotation),
+        );
+        let ball = Obstacle::sphere(Vec3::new(0.0, 0.0, 0.2), 0.03);
         [
             vec![board.clone()],
             vec![rod.clone()],
@@ -912,13 +911,12 @@ fn surface_points(shape: &Obstacle) -> Vec<Vec3> {
     };
     #[expect(
         clippy::wildcard_enum_match_arm,
-        reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+        reason = "`Shape` is non-exhaustive: a match on it outside its crate needs a wildcard"
     )]
-    match *shape {
-        Obstacle::Capsule {
+    match shape.shape {
+        Shape::Capsule {
             radius,
             half_length,
-            ..
         } => {
             side(radius, half_length);
             let rings = parts(FRAC_PI_2 * radius);
@@ -932,10 +930,9 @@ fn surface_points(shape: &Obstacle) -> Vec<Vec3> {
                 }
             }
         }
-        Obstacle::Cylinder {
+        Shape::Cylinder {
             radius,
             half_height,
-            ..
         } => {
             side(radius, half_height);
             let n = parts(radius) as i32;
@@ -948,7 +945,7 @@ fn surface_points(shape: &Obstacle) -> Vec<Vec3> {
                 }
             }
         }
-        Obstacle::Cuboid { half_extents, .. } => {
+        Shape::Cuboid { half_extents } => {
             for (a, b, c) in [(0, 1, 2), (1, 2, 0), (2, 0, 1)] {
                 let (na, nb) = (parts(2.0 * half_extents[a]), parts(2.0 * half_extents[b]));
                 for i in 0..=na {
@@ -978,22 +975,31 @@ fn surface_points(shape: &Obstacle) -> Vec<Vec3> {
 #[test]
 fn held_shapes_at_a_limit_of_zero_leave_no_more_outside_than_before() {
     let robot = common::panda().unwrap();
-    let capsule: fn(Vec3, Quat) -> Obstacle = |center, rotation| Obstacle::Capsule {
-        center,
-        rotation,
-        radius: 0.02,
-        half_length: 0.05,
+    let capsule: fn(Vec3, Quat) -> Obstacle = |center, rotation| {
+        Obstacle::new(
+            Shape::Capsule {
+                radius: 0.02,
+                half_length: 0.05,
+            },
+            Pose::new(center, rotation),
+        )
     };
-    let boxed: fn(Vec3, Quat) -> Obstacle = |center, rotation| Obstacle::Cuboid {
-        center,
-        half_extents: Vec3::new(0.02, 0.035, 0.028),
-        rotation,
+    let boxed: fn(Vec3, Quat) -> Obstacle = |center, rotation| {
+        Obstacle::new(
+            Shape::Cuboid {
+                half_extents: Vec3::new(0.02, 0.035, 0.028),
+            },
+            Pose::new(center, rotation),
+        )
     };
-    let bowl: fn(Vec3, Quat) -> Obstacle = |center, rotation| Obstacle::Cylinder {
-        center,
-        rotation,
-        radius: 0.05603,
-        half_height: 0.02537,
+    let bowl: fn(Vec3, Quat) -> Obstacle = |center, rotation| {
+        Obstacle::new(
+            Shape::Cylinder {
+                radius: 0.05603,
+                half_height: 0.02537,
+            },
+            Pose::new(center, rotation),
+        )
     };
     let inside = SphereOptions {
         max_overhang: Some(0.0),

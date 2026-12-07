@@ -18,8 +18,8 @@ use crate::robot::Robot;
 use crate::task::{
     self, Candidate, Extras, Giver, Leg, Steps, TaskFailure, TaskOptions, TaskPlan, TaskStep,
 };
-use crate::types::{Hand, ObstacleId, Pose, WorldId};
-use crate::world::Touch;
+use crate::types::{Hand, Pose, WorldId};
+use crate::world::{Obstacle, Touch};
 
 /// One hand passing the object it holds to another hand of the same robot: both hands meet with
 /// it, the taker moves in to its grasp, and once the taker's gripper closes and the giver's
@@ -49,6 +49,11 @@ pub struct Handover {
     /// carried level. The start must keep them; a meeting whose move in begins where they break
     /// stops at the transit.
     pub constraints: Vec<HandConstraint>,
+    /// What other hands hold through the handover, beside `held` ([`Held`]s, as a problem's
+    /// `holding`), each checked as part of the robot at every step: empty, nothing. A call runs the
+    /// tasks that hold alike as a batch of their own, as it runs problems, and a task gives and
+    /// takes with hands that hold none.
+    pub holding: Vec<Held>,
 }
 
 impl Handover {
@@ -68,6 +73,7 @@ impl Handover {
             approach: 0.1,
             retreat: 0.1,
             constraints: vec![],
+            holding: vec![],
         }
     }
 }
@@ -89,19 +95,41 @@ pub fn handover(
     tasks: &[Handover],
     o: &TaskOptions,
 ) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
-    let robot = device.robot();
-    let corrected = robot.correct_starts(
+    let corrected = device.robot().correct_starts(
         tasks,
         o.plan.start_limit_tolerance,
         "task",
         |t| &t.start,
         |t| &mut t.start,
     )?;
-    let tasks = corrected.as_ref();
+    let holding: Vec<&[Held]> = corrected.iter().map(|t| &t.holding[..]).collect();
+    held::by_task_hold(device, worlds, &holding, |device, numbers| {
+        hand_over(
+            device,
+            worlds,
+            &held::subset(&corrected, numbers),
+            numbers,
+            o,
+        )
+    })
+}
+
+/// [`handover`] on a device holding what the tasks hold beside their objects, each task named by
+/// its number in the call (`numbers`).
+fn hand_over(
+    device: &Device,
+    worlds: &Worlds,
+    tasks: &[Handover],
+    numbers: &[usize],
+    o: &TaskOptions,
+) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
+    let robot = device.robot();
     task::check_options(o)?;
-    for (i, t) in tasks.iter().enumerate() {
+    for (&i, t) in numbers.iter().zip(tasks) {
         task::check_task(robot, worlds, i, &steps(t), &t.start, t.to)?;
-        t.held.check(robot, worlds, &format!("task {i}"))?;
+        held::check_holding(robot, worlds, std::slice::from_ref(&t.held), || {
+            format!("task {i}")
+        })?;
         t.held.check_one_hand(&format!("task {i}"))?;
         ensure_input!(
             t.held.payload.is_none() || robot.dynamics.gravity.is_none(),
@@ -194,13 +222,16 @@ pub fn handover(
             touching.extend(task::fingers(robot, t.to));
             for &meeting in &t.meetings {
                 let mut w = worlds[t.world.0].clone();
-                let first = w.obstacles.len();
-                w.obstacles.extend(t.held.shapes_at(meeting));
-                let shapes = first..w.obstacles.len();
-                w.touch
-                    .extend(shapes.map(|k| Touch::new(ObstacleId(k), touching.iter().copied())));
+                for shape in t.held.shapes_at(meeting) {
+                    w.add(Obstacle {
+                        touch: vec![Touch::new(touching.iter().copied())],
+                        ..shape
+                    });
+                }
                 // What rides on it stands with it, touched by no hand.
-                w.obstacles.extend(t.held.carried_at(meeting));
+                for rider in t.held.carried_at(meeting) {
+                    w.add(rider);
+                }
                 meetings.push(w);
             }
         }
@@ -245,7 +276,7 @@ pub fn handover(
         let meeting = |c: &Candidate| {
             let t = &tasks[c.task];
             Extras {
-                obstacles: worlds[t.world.0].obstacles.len(),
+                obstacles: worlds[t.world.0].next_id().0,
                 shapes: 1 + t.held.parts.len(),
                 riders: t.held.carries.len(),
             }

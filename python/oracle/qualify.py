@@ -31,9 +31,10 @@ def directions(robot: bp.Robot) -> str:
 def scene_world(robot: bp.Robot, scene) -> bp.World:
     """A scene as its file has it, with the links that always touch something."""
     world = bp.World.load(scene)
-    shapes = [s for body in bp.World.bodies(scene) for s in body.at(body.pose)]
-    world = world.replace(obstacles=[*world.obstacles, *shapes])
-    return world.replace(touch=world.always_touching(robot))
+    for body in bp.World.bodies(scene):
+        world.add_body(body, body.pose)
+    world.add_always_touching(robot)
+    return world
 
 
 def mujoco_pairs(

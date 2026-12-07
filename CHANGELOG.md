@@ -54,9 +54,9 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   `batchplan::datagen`, `batchplan::npy` and `batchplan::lerobot` are now
   `batchplan_data::datagen`, `batchplan_data::npy` and `batchplan_data::lerobot`, and the
   `lerobot` feature, with Arrow and Parquet, is `batchplan-data`'s, so batchplan builds without
-  them. `reset_states` holds an object as every call holds one (`Device::holding`): only the
-  hand's own links may touch it, where its arm's last link and the links fixed to it could. New:
-  `Robot::ee_link(hand)`, a hand's IK frame by name; `Robot::hand_chain(hand)`, the links its
+  them. `reset_states` holds an object as every call holds one (a problem's `holding`): only
+  the hand's own links may touch it, where its arm's last link and the links fixed to it could.
+  New: `Robot::ee_link(hand)`, a hand's IK frame by name; `Robot::hand_chain(hand)`, the links its
   joints move; `Robot::bounds(joint)` and `Robot::within(q)`, the limits configurations are held
   to, unbounded for a continuous joint; and `Device::clearance`, each configuration's world and
   self clearance (a `Clearance`) without the cost and gradient `Device::evaluate` computes.
@@ -65,7 +65,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 - **Breaking:** hands, uploaded worlds and obstacles are `Hand`, `WorldId` and `ObstacleId` (a
   newtype over the index, `.0`) wherever they are public, in place of `usize` and `u32`: write
   `Hand(0)`, `WorldId(1)`, `ObstacleId(3)` (or what `World::named` returns) in fields, `item_world`
-  slices and calls such as `robot.ee_pose(q, Hand(0))` and `Touch::held(ObstacleId(0), Hand(0))`.
+  slices and calls such as `robot.ee_pose(q, Hand(0))` and
+  `Pick::new(start, ObstacleId(1), grasps)`.
   The constructors of problems and tasks no longer take a world: they are in `WorldId(0)`, the
   default, and another is set as a field, so `PlanProblem::new(0, start, goal)` is
   `PlanProblem::new(start, goal)` and world 1 is `PlanProblem { world: WorldId(1),
@@ -74,6 +75,41 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   `Handover`. In the training-data crate, `Demonstration`, `Carried`, `PickPlace` and `Handover`
   take them too, and in miru `Memory::held` and `riders` take a `Hand`, `Step::reach` pairs a
   `Hand` with each pose and `Gripped::part` is an `ObstacleId`. Python keeps plain `int`s.
+- **Breaking:** an obstacle carries its own name, pose and touches, and a world numbers its
+  obstacles by ids that stay put. `Obstacle` is a struct, `{ shape: Shape, pose, name, touch }`, its
+  shape the new enum `Shape` (`Cuboid { half_extents }`, `Sphere { radius }`, `Cylinder`, `Capsule`,
+  `Sdf { grid }`) and `pose()` the field `pose`; `Obstacle::new(shape, pose)` and `.named("table")`
+  are new. `World`'s `obstacles`, `touch` and `names` are private: `world.add(o)` gives an
+  `ObstacleId`, `world[id]` and `get`, `iter`, `named` read them, `world.remove(id)` leaves every
+  other id as it was (no index shifts), `add_body` gives its ids, and
+  `world.add_always_touching(&robot)` replaces `always_touching` and the merge. A sphere keeps no
+  rotation. `Touch` names no obstacle (it is on one: `world[id].touch.push(..)`) and has two
+  constructors, `Touch::new(parts)` and `Touch::held(hand)`, the touch
+  `Touch::new([RobotPart::Held(hand)])`; `Touch::guarded(o, links, c)` is `Touch { clearance:
+  Some(c), ..Touch::new(links) }`, and `held_guarded` the same on `Touch::held`. A world's
+  serialized form, as the training-data crate's `worlds.json` holds it, carries each obstacle's
+  `pose`, `name` and `touch`. In Python, `World` is built in place (`add` returns the id,
+  `world[id]`, `world[id] = ...`, `remove`, `items`, `add_body`, `add_always_touching`, `copy.copy`;
+  `with_body`, `without` and `replace` go; one read back from an upload, `worlds[0]`, refuses
+  changes), obstacles take `name=` and `replace(pose=, name=, touch=)`, `Touch(parts,
+  clearance=None)` and `Touch.held(hand, clearance=None)` replace the four constructors, and
+  `World.sync_from_mujoco` returns the world and a dict from MuJoCo geom id to the obstacle id it
+  got, its `touch=` argument gone. In miru, `GripCandidate::touches` pairs each `Touch` with its
+  `ObstacleId`.
+- **Breaking:** holding is in one place. `holding` is a `Vec<Held>` on `IkProblem`, `PlanProblem`,
+  `ToolPath`, `Sequence` and `FollowerOptions`, and new on `Pick`, `Place`, `Turn`, `Pull` and
+  `Handover` (what other hands carry through the task; a call groups its tasks by it, as it groups
+  problems): an object in each hand is an entry each, and two that must meet are let touch where
+  either names the other (`RobotPart::Held` of its hand), in any order, within one `holding`.
+  `Device::holding` and `Device::contacts_holding` are removed: `Device::contacts` and
+  `Device::clearance` take what each item holds (`&[&[Held]]`, empty for none). The six `for_held`
+  and `for_held_offset` constructors are removed: set `holding` and `tool_offsets`
+  (`Held::object_offset`, `offset_in_hand`), or aim the hand with `Held::hand_pose`. One upload may
+  let several hands' held objects touch obstacles (`Touch::held`), numbered in hand order. A device
+  keeps what it builds for the last 16 sets of holds, so a call holding a set again builds nothing
+  for it. `Robot::attach` stays, for what is fixed to the robot. In Python, `holding=[held]`,
+  `device.contacts(..., holding=[[held], ...])` and `device.clearance(..., holding=...)`;
+  `Device.holding`, `contacts_holding` and `for_held` go.
 
 ### Removed
 

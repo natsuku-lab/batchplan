@@ -53,30 +53,32 @@ impl Shape {
     fn obstacle(&self) -> Obstacle {
         let quat = |[w, x, y, z]: [f32; 4]| Quat::from_xyzw(x, y, z, w).normalize();
         match *self {
-            Shape::Box { centre, wxyz, half } => Obstacle::Cuboid {
-                center: centre.into(),
-                half_extents: half.into(),
-                rotation: quat(wxyz),
-            },
+            Shape::Box { centre, wxyz, half } => Obstacle::new(
+                batchplan::Shape::Cuboid {
+                    half_extents: half.into(),
+                },
+                Pose::new(centre.into(), quat(wxyz)),
+            ),
             Shape::Cylinder {
                 centre,
                 wxyz,
                 radius,
                 half_height,
-            } => Obstacle::Cylinder {
-                center: centre.into(),
-                rotation: quat(wxyz),
-                radius,
-                half_height,
-            },
+            } => Obstacle::new(
+                batchplan::Shape::Cylinder {
+                    radius,
+                    half_height,
+                },
+                Pose::new(centre.into(), quat(wxyz)),
+            ),
             Shape::Capsule { a, b, radius } => {
                 let (a, b) = (Vec3::from(a), Vec3::from(b));
-                Obstacle::Capsule {
-                    center: (a + b) / 2.0,
-                    rotation: Quat::from_rotation_arc(Vec3::Z, (b - a).normalize()),
+                let shape = batchplan::Shape::Capsule {
                     radius,
                     half_length: (b - a).length() / 2.0,
-                }
+                };
+                let axis = Quat::from_rotation_arc(Vec3::Z, (b - a).normalize());
+                Obstacle::new(shape, Pose::new((a + b) / 2.0, axis))
             }
         }
     }

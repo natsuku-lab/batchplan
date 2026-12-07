@@ -37,16 +37,17 @@ value_class! {
         /// Where the hands must stay along replans (`HandConstraint`), as the trajectory was
         /// planned to keep them. A replan that would start where they break stops instead.
         constraints: Vec<batchplan::HandConstraint>,
-        /// An object a hand holds along the motion (`Held`), as the trajectory was planned holding
-        /// it: `None`, nothing. The rest of the motion is checked with the object in the hand, and
-        /// replans carry it. As for a problem's `holding`, the robot and the devices its ticks are
-        /// given are those that do not hold it, and what it may touch is named with `Touch.held`.
-        /// The first tick on a device builds the device that holds it, which later ticks on that
-        /// device reuse; a tick on another device builds one for it. On a GPU that builds kernels
-        /// too where no call there has held an object in that hand yet, as the plan the
-        /// trajectory came from has. Where more hands than one hold it (`Held.also`), replans keep
-        /// each at its grasp, as under `constraints` that pin them.
-        holding: Option<batchplan::Held>,
+        /// Objects the hands hold along the motion (`Held`s), as the trajectory was planned
+        /// holding them: empty, nothing. The rest of the motion is checked with them in the hands,
+        /// and replans carry them; at most one of them has a mass to time. As for a problem's
+        /// `holding`, the robot and the devices its ticks are given are those that do not hold
+        /// them, and what they may touch is named with `Touch.held`. The first tick on a device
+        /// builds the device that holds them, which later ticks on that device reuse; a tick on
+        /// another device builds one for it. On a GPU that builds kernels too where no call there
+        /// has held so yet, as the plan the trajectory came from has. Where more hands than one
+        /// hold one (`Held.also`), replans keep each at its grasp, as under `constraints` that pin
+        /// them.
+        holding: Vec<batchplan::Held>,
         /// How far a joint of the measured state a tick is given may be from where the trajectory
         /// has it at that tick (radians, or meters for a prismatic joint) before the follower
         /// holds the robot there, or with `Keeps.Goal` plans again from the measured state: 0.2.

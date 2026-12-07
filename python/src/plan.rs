@@ -186,9 +186,10 @@ value_class! {
         /// Where the hands must stay along the whole path, as a tray carried upright; `start` and
         /// `goal` must keep them. Every state the path is checked at keeps them.
         constraints: Vec<batchplan::HandConstraint>,
-        /// An object a hand holds along the path, as a pick leaves it: checked as part of the
-        /// robot, as attaching it (`Held.attachment`) would check it. `None` holds nothing.
-        holding: Option<batchplan::Held>,
+        /// Objects the hands hold along the path (`Held`s), as a pick leaves them: each checked
+        /// as part of the robot, as attaching it (`Held.attachment`) would check it, an object in
+        /// each hand an entry each. Empty: nothing.
+        holding: Vec<batchplan::Held>,
         /// Optional per-hand tool frame offset in each hand's IK frame (empty, a single `Pose`,
         /// or a `Pose` or `None` per hand): for a pose goal, each targeted hand's pose targets
         /// that offset frame instead of the hand's IK frame, and `goal_ik`'s tolerances are met
@@ -226,33 +227,6 @@ value_class! {
         ) -> PyResult<Self> {
             self.0.clone().with_vertical_approach(&robot.0, half_width, tilt, twist)
                 .map(Self).or_raise()
-        }
-
-        /// Plans from `start` at rest to place `held`'s object frame (or a feature at `offset` in
-        /// the object's frame) at `goal` in world `world`, holding `held`.
-        #[staticmethod]
-        #[pyo3(signature = (robot, world, start, held, goal, offset = None, **changes))]
-        fn for_held(
-            robot: &crate::robot::Robot,
-            world: usize,
-            start: &Bound<'_, PyAny>,
-            held: &crate::held::Held,
-            goal: &Pose,
-            offset: Option<&Pose>,
-            changes: Option<&Bound<'_, PyDict>>,
-        ) -> PyResult<Self> {
-            let in_object = offset.map(|p| p.0).unwrap_or(batchplan::Pose::IDENTITY);
-            let problem = batchplan::PlanProblem {
-                world: batchplan::WorldId(world),
-                ..batchplan::PlanProblem::for_held_offset(
-                    &robot.0,
-                    Vec::<f32>::from_py(start)?,
-                    held.0.clone(),
-                    in_object,
-                    goal.0,
-                )
-            };
-            Ok(Self(Self::changed(problem, changes)?))
         }
     }
 }

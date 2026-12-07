@@ -9,8 +9,8 @@ use std::f32::consts::{FRAC_PI_2, PI};
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionWeights, Device, JointState, Pose, Robot, RobotOptions, SdfOptions, TorqueOptions,
-    World, WorldId,
+    CollisionWeights, Device, JointState, ObstacleId, Pose, Robot, RobotOptions, SdfOptions,
+    TorqueOptions, World, WorldId,
 };
 use glam::{DAffine3, DMat3, DVec3, Quat, Vec3};
 
@@ -212,15 +212,14 @@ fn newton_2f85_closes_its_four_bars() {
 fn usd_scenes_load_with_schema_defaults() {
     let world = World::load(common::asset("usd/scene.usda"), &SdfOptions::default()).unwrap();
     assert_eq!(
-        world.obstacles.len(),
+        world.iter().count(),
         4,
         "the visual-only sphere has no CollisionAPI"
     );
     let probe = |p: Vec3| {
         world
-            .obstacles
             .iter()
-            .map(|o| o.distance(p).value)
+            .map(|(_, o)| o.distance(p).value)
             .fold(f32::INFINITY, f32::min)
     };
     // Floor: a default cube (size 2) scaled to 2 m x 2 cm x 2 m, its top at z = 0.
@@ -568,17 +567,12 @@ def Xform "scene"
         frame * t(8.0, 0.0, 0.0) * DAffine3::from_rotation_x(45f64.to_radians()),
     ];
     for (obstacle, expected) in placed.iter().zip(stage) {
-        let err = difference(affine(obstacle.pose()), from_stage(expected));
+        let err = difference(affine(obstacle.pose), from_stage(expected));
         assert!(err < 1e-5, "{obstacle:?} is off by {err}");
     }
 
     let world = World::load(&path, &SdfOptions::default()).unwrap();
-    assert_eq!(
-        world.obstacles.len(),
-        1,
-        "the post alone: {:?}",
-        world.obstacles
-    );
-    let post = world.obstacles[0].pose().position;
+    assert_eq!(world.iter().count(), 1, "the post alone: {world:?}");
+    let post = world[ObstacleId(0)].pose.position;
     assert!(post.distance(Vec3::new(-0.5, 0.0, 0.03)) < 1e-6, "{post}");
 }

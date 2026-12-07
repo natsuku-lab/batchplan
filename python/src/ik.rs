@@ -79,9 +79,10 @@ value_class! {
         /// Joints that stay where the seed has them, in every seed, even where a targeted hand
         /// moves on them: a mobile base placed beside a table while its arms reach.
         hold: Vec<usize>,
-        /// An object a hand holds, as a pick leaves it: checked as part of the robot, as
-        /// attaching it (`Held.attachment`) would check it. `None` holds nothing.
-        holding: Option<batchplan::Held>,
+        /// Objects the hands hold (`Held`s), as a pick leaves them: each checked as part of the
+        /// robot, as attaching it (`Held.attachment`) would check it, an object in each hand an
+        /// entry each. Empty: nothing.
+        holding: Vec<batchplan::Held>,
         /// Optional per-hand tool frame offset in each hand's IK frame (empty, a single `Pose`,
         /// or a `Pose` or `None` per hand): each targeted hand's pose targets that offset frame
         /// instead of the hand's IK frame, and the IK tolerances are met there. The steps drive
@@ -114,31 +115,6 @@ value_class! {
             problem.targets = match target {
                 Some(t) => Vec::from_py(t)?,
                 None => vec![],
-            };
-            Ok(Self(Self::changed(problem, changes)?))
-        }
-
-        /// Targets `held`'s object frame (or a feature at `offset` in the object's frame) at
-        /// `target` in world `world`, holding `held`.
-        #[staticmethod]
-        #[pyo3(signature = (robot, world, held, target, offset = None, **changes))]
-        fn for_held(
-            robot: &crate::robot::Robot,
-            world: usize,
-            held: &crate::held::Held,
-            target: &crate::world::Pose,
-            offset: Option<&crate::world::Pose>,
-            changes: Option<&Bound<'_, PyDict>>,
-        ) -> PyResult<Self> {
-            let in_object = offset.map(|p| p.0).unwrap_or(batchplan::Pose::IDENTITY);
-            let problem = batchplan::IkProblem {
-                world: batchplan::WorldId(world),
-                ..batchplan::IkProblem::for_held_offset(
-                    &robot.0,
-                    held.0.clone(),
-                    in_object,
-                    target.0,
-                )
             };
             Ok(Self(Self::changed(problem, changes)?))
         }

@@ -143,10 +143,11 @@ pub struct IkProblem {
     /// Joints that stay where the seed has them, in every seed, even where a targeted hand moves
     /// on them: a mobile base placed beside a table while its arms reach.
     pub hold: Vec<usize>,
-    /// An object a hand holds, as a pick leaves it: checked as part of the robot, as attaching it
-    /// ([`Held::attachment`]) would check it. `None` holds nothing. Where more hands than one hold
-    /// it ([`Held::also`]), a target for one of them places the others at their grasps.
-    pub holding: Option<Held>,
+    /// Objects the hands hold, as a pick leaves them: each checked as part of the robot, as
+    /// attaching it ([`Held::attachment`]) would check it, an object in each hand an entry each.
+    /// Empty: nothing. Where more hands than one hold one ([`Held::also`]), a target for one of
+    /// them places the others at their grasps, and the result's problem has their targets.
+    pub holding: Vec<Held>,
     /// Optional per-hand tool frame offset in each hand's IK frame (empty, or one `Option<Pose>`
     /// per hand): each targeted hand's pose in `targets` targets that offset frame (such as a held
     /// object's frame, a mug's spout or a brush's tip) instead of the hand's IK frame itself, and
@@ -167,34 +168,8 @@ impl IkProblem {
             targets: vec![Some(target)],
             seed: None,
             hold: Vec::new(),
-            holding: None,
+            holding: Vec::new(),
             tool_offsets: Vec::new(),
-        }
-    }
-
-    /// Targets `held`'s object frame at `target` in the first world, holding `held`.
-    #[must_use]
-    pub fn for_held(robot: &Robot, held: Held, target: Pose) -> Self {
-        Self::for_held_offset(robot, held, Pose::IDENTITY, target)
-    }
-
-    /// Targets a feature at `in_object` (in `held`'s object frame, such as a mug's spout or a
-    /// plate's centre) at `target` in the first world, holding `held`.
-    #[must_use]
-    pub fn for_held_offset(robot: &Robot, held: Held, in_object: Pose, target: Pose) -> Self {
-        let mut targets = vec![None; robot.hands()];
-        let mut tool_offsets = vec![None; robot.hands()];
-        if held.hand.0 < robot.hands() {
-            targets[held.hand.0] = Some(target);
-            tool_offsets[held.hand.0] = Some(held.offset_in_hand(in_object));
-        }
-        Self {
-            world: WorldId::default(),
-            targets,
-            seed: None,
-            hold: Vec::new(),
-            holding: Some(held),
-            tool_offsets,
         }
     }
 }
@@ -685,13 +660,13 @@ pub(crate) fn diagnose(
         }
     }
     // What each collides with, holding what its problem holds.
-    let holds: Vec<Option<&Held>> = colliding
+    let holds: Vec<&[Held]> = colliding
         .iter()
-        .map(|&(p, _, _)| problems[p].holding.as_ref())
+        .map(|&(p, _, _)| &problems[p].holding[..])
         .collect();
     let item_world: Vec<WorldId> = colliding.iter().map(|&(_, world, _)| world).collect();
     let q: Vec<f32> = colliding.iter().flat_map(|&(_, _, q)| q).copied().collect();
-    let contacts = device.contacts_holding(worlds, &item_world, &q, 0.0, &holds)?;
+    let contacts = device.contacts(worlds, &item_world, &q, 0.0, &holds)?;
     for (&(p, _, _), contacts) in colliding.iter().zip(contacts) {
         verdicts[p] = Some(Verdict::Collides(contacts));
     }
@@ -787,9 +762,9 @@ fn reaching(result: &IkResult, problem: usize, o: &IkOptions) -> Option<usize> {
 /// [`IkResult`]: each problem's solutions, and every seed's configuration, errors and clearances.
 ///
 /// Seed 0 starts from the problem's seed or else the robot's default configuration, the rest with
-/// the joints the targeted hands move drawn uniformly within joint limits. Problems that hold an
-/// object ([`IkProblem::holding`]) run as a batch for each object and grasp, in parallel, on the
-/// device's hardware; `device` must not hold one in that hand already.
+/// the joints the targeted hands move drawn uniformly within joint limits. Problems that hold
+/// objects ([`IkProblem::holding`]) run as a batch for each set of objects and grasps, in
+/// parallel, on the device's hardware; `device` must not hold one in those hands already.
 ///
 /// A problem with a target that a hand's reach bound rules out ([`Robot::hand_reach`],
 /// [`HandReach::excludes_at`](crate::HandReach::excludes_at) with `o`, at the hand's tool where it
@@ -851,7 +826,7 @@ struct PlacedProblems<'a> {
 fn hands_placed<'a>(robot: &Robot, problems: &'a [IkProblem]) -> Result<PlacedProblems<'a>> {
     let needs_work = |p: &IkProblem| {
         p.tool_offsets.iter().any(Option::is_some)
-            || p.holding.as_ref().is_some_and(|held| !held.also.is_empty())
+            || p.holding.iter().any(|held| !held.also.is_empty())
     };
     if !problems.iter().any(needs_work) {
         return Ok(PlacedProblems {
@@ -869,7 +844,7 @@ fn hands_placed<'a>(robot: &Robot, problems: &'a [IkProblem]) -> Result<PlacedPr
                 *offset = None;
             }
         }
-        if let Some(held) = &solve.holding {
+        for held in &solve.holding {
             held.place_hands(robot, &mut solve.targets, &format!("IK problem {i}"))?;
             // The reported problem takes each placed target, at the hand's IK frame where the
             // caller gave the hand no target, as the solve measures it; a tool-frame target given
@@ -985,9 +960,7 @@ fn check(robot: &Robot, worlds: &Worlds, problems: &[IkProblem], o: &IkOptions) 
                 "IK problem {i}: holds joint {j} of a robot with {n}"
             ));
         }
-        if let Some(held) = &p.holding {
-            held.check(robot, worlds, &format!("IK problem {i}"))?;
-        }
+        held::check_holding(robot, worlds, &p.holding, || format!("IK problem {i}"))?;
     }
     Ok(())
 }
@@ -1216,8 +1189,8 @@ fn seeded<'a>(
     } else {
         vec![]
     };
-    let holds: Vec<Option<&Held>> = solving.iter().map(|p| p.holding.as_ref()).collect();
-    let parts = held::by_hold(device, &holds, |on, items| {
+    let holds: Vec<&[Held]> = solving.iter().map(|p| &p.holding[..]).collect();
+    let parts = held::by_hold(device, worlds, &holds, |on, items| {
         let these = held::subset(solving, items);
         if beyond.is_empty() {
             solved(on, worlds, &these, o, seeds, &[])

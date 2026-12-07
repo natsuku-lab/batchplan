@@ -102,22 +102,22 @@ impl Shape {
                 half_extents,
                 rotation,
                 ..
-            } => Obstacle::Cuboid {
-                center,
-                half_extents,
-                rotation,
-            },
+            } => Obstacle::new(
+                batchplan::Shape::Cuboid { half_extents },
+                Pose::new(center, rotation),
+            ),
             Shape::Cylinder {
                 center,
                 rotation,
                 radius,
                 half_height,
-            } => Obstacle::Cylinder {
-                center,
-                rotation,
-                radius,
-                half_height,
-            },
+            } => Obstacle::new(
+                batchplan::Shape::Cylinder {
+                    radius,
+                    half_height,
+                },
+                Pose::new(center, rotation),
+            ),
         }
     }
 
@@ -782,11 +782,11 @@ mod tests {
         assert_eq!(solids.len(), 5);
         #[expect(
             clippy::wildcard_enum_match_arm,
-            reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+            reason = "`Shape` is non-exhaustive: a match on it outside its crate needs a wildcard"
         )]
-        let sizes = solids.iter().map(|solid| match solid {
-            Obstacle::Cuboid { half_extents, .. } => 8.0 * half_extents.element_product(),
-            other => unreachable!("its solids are boxes, not {other:?}"),
+        let sizes = solids.iter().map(|solid| match solid.shape {
+            batchplan::Shape::Cuboid { half_extents } => 8.0 * half_extents.element_product(),
+            ref other => unreachable!("its solids are boxes, not {other:?}"),
         });
         let volume: f32 = sizes.sum();
         // The box less the room, from the floor's top up: 0.6 * 0.4 * 0.2 - 0.45 * 0.25 * 0.15.
@@ -816,9 +816,10 @@ mod tests {
         assert_eq!(open_side.solids().len(), 4);
         // Each solid's middle lies in it.
         for solid in &solids {
-            let Obstacle::Cuboid { center, .. } = *solid else {
+            let batchplan::Shape::Cuboid { .. } = solid.shape else {
                 unreachable!("its solids are boxes");
             };
+            let center = solid.pose.position;
             assert!(shape.distance(center) < 0.0, "{center} of {solid:?}");
         }
         assert!(shape.lowest() < shape.highest() && (shape.highest() - 3.1).abs() < 1e-6);
@@ -827,11 +828,10 @@ mod tests {
             half_extents,
             rotation,
         };
-        let as_obstacle = Obstacle::Cuboid {
-            center,
-            half_extents,
-            rotation,
-        };
+        let as_obstacle = Obstacle::new(
+            batchplan::Shape::Cuboid { half_extents },
+            Pose::new(center, rotation),
+        );
         assert_eq!(block.solids(), [as_obstacle]);
     }
 
@@ -876,14 +876,10 @@ mod tests {
             rotation,
         };
         for solid in past.solids() {
-            let Obstacle::Cuboid {
-                center: middle,
-                half_extents,
-                ..
-            } = solid
-            else {
+            let batchplan::Shape::Cuboid { half_extents } = solid.shape else {
                 unreachable!("its solids are boxes");
             };
+            let middle = solid.pose.position;
             let corners = [-1.0, 1.0].map(|x| {
                 [-1.0, 1.0].map(|y| {
                     [-1.0, 1.0].map(|z| middle + rotation * (half_extents * Vec3::new(x, y, z)))

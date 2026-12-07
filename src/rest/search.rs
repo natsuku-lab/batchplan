@@ -292,7 +292,7 @@ impl Read {
                 surfaces.len()
             );
             ensure_input!(
-                !matches!(p.object, Obstacle::Sdf { .. }),
+                !matches!(p.object.shape, crate::world::Shape::Sdf { .. }),
                 "problem {i}: the object is a distance grid, which has no rests"
             );
             p.object

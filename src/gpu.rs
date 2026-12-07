@@ -24,7 +24,7 @@ use crate::robot::{CLUSTER_SIZE, JointKind, Robot};
 use crate::sdf::{self, DepthImage, Layout, Occlusion, Occupancy, RobotMask, SdfGrid, Weighing};
 use crate::trajopt::{self, LINE_SEARCH, MAX_HISTORY, PlanOptions};
 use crate::types::{JointPaths, WorldId};
-use crate::world::{self, Obstacle, World};
+use crate::world::{self, Shape, World};
 
 const WORKGROUP: u32 = 64;
 const _: () = assert!(
@@ -3263,12 +3263,13 @@ impl GpuBackend {
         let (mut touches, mut words): (Vec<u32>, Vec<u32>) = (vec![0], vec![]);
         let mut grid_offsets: HashMap<*const SdfGrid, u32> = HashMap::new();
         for (s, prepared) in worlds.iter().zip(&cpu) {
-            ranges.push([obstacles.len() as u32, s.obstacles.len() as u32]);
-            for (k, o) in s.obstacles.iter().enumerate() {
-                let rotated = |kind: u32, center: Vec3, half: [f32; 4], rotation: Quat| {
+            let first = obstacles.len() as u32;
+            for (id, o) in s.iter() {
+                let k = id.0;
+                let rotated = |kind: u32, half: [f32; 4], rotation: Quat| {
                     let r = world::frame(rotation);
                     GpuObstacle {
-                        center: v4(center, kind as f32),
+                        center: v4(o.pose.position, kind as f32),
                         half,
                         r0: v4(r.x_axis, 0.0),
                         r1: v4(r.y_axis, 0.0),
@@ -3276,32 +3277,23 @@ impl GpuBackend {
                         ..Default::default()
                     }
                 };
-                obstacles.push(match *o {
-                    Obstacle::Cuboid {
-                        center,
-                        half_extents,
-                        rotation,
-                    } => rotated(CUBOID, center, v4(half_extents, 0.0), rotation),
-                    Obstacle::Sphere { center, radius } => {
-                        rotated(SPHERE, center, [radius, 0.0, 0.0, 0.0], Quat::IDENTITY)
+                let rotation = o.pose.rotation;
+                obstacles.push(match o.shape {
+                    Shape::Cuboid { half_extents } => {
+                        rotated(CUBOID, v4(half_extents, 0.0), rotation)
                     }
-                    Obstacle::Cylinder {
-                        center,
-                        rotation,
+                    Shape::Sphere { radius } => {
+                        rotated(SPHERE, [radius, 0.0, 0.0, 0.0], Quat::IDENTITY)
+                    }
+                    Shape::Cylinder {
                         radius,
                         half_height,
-                    } => rotated(CYLINDER, center, [radius, half_height, 0.0, 0.0], rotation),
-                    Obstacle::Capsule {
-                        center,
-                        rotation,
+                    } => rotated(CYLINDER, [radius, half_height, 0.0, 0.0], rotation),
+                    Shape::Capsule {
                         radius,
                         half_length,
-                    } => rotated(CAPSULE, center, [radius, half_length, 0.0, 0.0], rotation),
-                    Obstacle::Sdf {
-                        ref grid,
-                        center,
-                        rotation,
-                    } => {
+                    } => rotated(CAPSULE, [radius, half_length, 0.0, 0.0], rotation),
+                    Shape::Sdf { ref grid } => {
                         let offset = *grid_offsets.entry(Arc::as_ptr(grid)).or_insert_with(|| {
                             let offset = words.len() as u32;
                             words.extend(grid.values.chunks(2).map(|pair| {
@@ -3311,7 +3303,7 @@ impl GpuBackend {
                             offset
                         });
                         let [nx, ny, nz] = grid.dims;
-                        let mut o = rotated(SDF, center, v4(grid.origin, grid.voxel), rotation);
+                        let mut o = rotated(SDF, v4(grid.origin, grid.voxel), rotation);
                         o.r1[3] = grid.sunk();
                         GpuObstacle {
                             nx,
@@ -3337,6 +3329,7 @@ impl GpuBackend {
                     touches.extend(guards.iter().map(|&g| g.to_bits()));
                 }
             }
+            ranges.push([first, obstacles.len() as u32 - first]);
         }
         if touches.len() > 1 << 24 {
             return Err(Error::Gpu(format!(
@@ -4943,6 +4936,7 @@ fn scoped_module(
 mod tests {
     use super::*;
     use crate::types::{Hand, WorldId};
+    use crate::world::Obstacle;
 
     #[test]
     fn building_everything_builds_the_kernels_first_use_would() {
@@ -5117,7 +5111,7 @@ mod tests {
         assert!(gpu.kernels.gridded.get().is_none() && before.gridded.get().is_none());
         let grid = SdfGrid::try_new([2, 2, 2], 0.1, Vec3::ZERO, &[0.5; 8]).expect("a grid");
         let mut with_a_grid = boxes;
-        with_a_grid.obstacles.push(Obstacle::from(grid));
+        with_a_grid.add(Obstacle::from(grid));
         let with = gpu
             .upload_worlds(&[with_a_grid])
             .expect("the world uploads");

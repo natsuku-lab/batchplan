@@ -34,8 +34,8 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail, ensure};
 use batchplan::{
     Clearance, CollisionModel, CollisionWeights, Device, Hand, IkOptions, IkProblem, MeshModel,
-    Obstacle, PlanOptions, PlanProblem, PlanResult, Pose, Robot, RobotOptions, Trajectory, World,
-    WorldId, Worlds,
+    Obstacle, PlanOptions, PlanProblem, PlanResult, Pose, Robot, RobotOptions, Shape, Trajectory,
+    World, WorldId, Worlds,
 };
 use glam::{EulerRot, Quat, Vec3};
 use serde::Deserialize;
@@ -89,21 +89,20 @@ impl Problem {
         let cuboids = self.obstacles.cuboid.iter().flat_map(|m| m.values());
         for c in cuboids {
             let (center, rotation) = pose(&c.pose);
-            obstacles.push(Obstacle::Cuboid {
-                center,
-                half_extents: Vec3::from(c.dims) * 0.5,
-                rotation,
-            });
+            let half_extents = Vec3::from(c.dims) * 0.5;
+            obstacles.push(Obstacle::new(
+                Shape::Cuboid { half_extents },
+                Pose::new(center, rotation),
+            ));
         }
         let cylinders = self.obstacles.cylinder.iter().flat_map(|m| m.values());
         for c in cylinders {
             let (center, rotation) = pose(&c.pose);
-            obstacles.push(Obstacle::Cylinder {
-                center,
-                rotation,
+            let shape = Shape::Cylinder {
                 radius: c.radius,
                 half_height: c.height * 0.5,
-            });
+            };
+            obstacles.push(Obstacle::new(shape, Pose::new(center, rotation)));
         }
         World::new(obstacles)
     }

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use batchplan::glam::{EulerRot, Quat, Vec3};
 use batchplan::rng::Rng;
-use batchplan::{CollisionModel, Device, Obstacle, Pose, Robot, RobotOptions, World};
+use batchplan::{CollisionModel, Device, Obstacle, Pose, Robot, RobotOptions, Shape, World};
 
 pub const ASSETS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../assets");
 /// How far each Panda finger opens, metres.
@@ -330,17 +330,12 @@ pub fn boxes(
 ) -> rerun::Boxes3D {
     let (mut centers, mut halves, mut rotations, mut colors) = (vec![], vec![], vec![], vec![]);
     for &(k, o) in obstacles {
-        let Obstacle::Cuboid {
-            center,
-            half_extents,
-            rotation,
-        } = *o
-        else {
+        let Shape::Cuboid { half_extents } = o.shape else {
             continue;
         };
-        centers.push(center.to_array());
+        centers.push(o.pose.position.to_array());
         halves.push(half_extents.to_array());
-        rotations.push(quaternion(rotation));
+        rotations.push(quaternion(o.pose.rotation));
         colors.push(color(k));
     }
     rerun::Boxes3D::from_centers_and_half_sizes(centers, halves)
@@ -372,11 +367,13 @@ pub fn tabletop(rng: &mut Rng) -> World {
             rng.range(0.02, 0.08),
             rng.range(0.03, 0.2),
         );
-        obstacles.push(Obstacle::Cuboid {
-            center: Vec3::new(rng.range(0.3, 0.75), rng.range(-0.5, 0.5), half.z),
-            half_extents: half,
-            rotation: Quat::from_rotation_z(rng.range(0.0, PI)),
-        });
+        obstacles.push(Obstacle::new(
+            Shape::Cuboid { half_extents: half },
+            Pose::new(
+                Vec3::new(rng.range(0.3, 0.75), rng.range(-0.5, 0.5), half.z),
+                Quat::from_rotation_z(rng.range(0.0, PI)),
+            ),
+        ));
     }
     World::new(obstacles)
 }
@@ -389,7 +386,7 @@ pub fn grasp_target(world: &World, rng: &mut Rng) -> Pose {
             rng.range(-0.45, 0.45),
             rng.range(0.05, 0.4),
         );
-        if world.obstacles.iter().all(|o| o.distance(p).value > 0.06) {
+        if world.iter().all(|(_, o)| o.distance(p).value > 0.06) {
             let rotation = Quat::from_rotation_z(rng.range(-PI, PI)) * Quat::from_rotation_x(PI);
             return Pose {
                 position: p,

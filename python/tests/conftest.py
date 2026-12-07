@@ -52,7 +52,8 @@ def sweep(robot: bp.Robot, device: bp.Device, holding: bp.Held | None = None) ->
     start = [-1.2, -0.6, 0.0, -2.2, 0.0, 1.6, 0.8]
     goal = [1.2, -0.4, 0.3, -2.0, 0.3, 1.9, 0.5]
     worlds = device.upload([bp.World()])
-    path = bp.plan(device, worlds, [bp.PlanProblem(0, start, goal, holding=holding)])[0]
+    held = [holding] if holding is not None else []
+    path = bp.plan(device, worlds, [bp.PlanProblem(0, start, goal, holding=held)])[0]
     assert not isinstance(path, bp.PlanFailure), f"a free sweep plans: {path}"
     return bp.Trajectory(robot, path.path, 0.5)
 

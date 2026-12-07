@@ -284,7 +284,7 @@ def carry_long(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     o.reset({**PARKED, "long_box": start})
     world = o.world()
     index = world.named("long_box")[0]
-    obstacle = world.obstacles[index]
+    obstacle = world[index]
     support = world.named(o.support)
     floor = o.top(world, support)
     options = bp.ShapeGraspOptions(along=0.75)
@@ -347,7 +347,7 @@ def bin_drop(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     middle = np.asarray(o.pose("bin").position)
     problem = bp.RestProblem(held.object, 0, near=tuple(middle))
     world = o.world(["cube"])
-    shapes = [world.obstacles[k] for name in ("bin", "bin_cube") for k in world.named(name)]
+    shapes = [world[k] for name in ("bin", "bin_cube") for k in world.named(name)]
     surface = bp.Surface.from_shapes(shapes, bp.RestOptions().touching)
     falls = o.timed(bp.falls_into, o.device, [problem], [surface])[0]
     if not falls:
@@ -395,9 +395,9 @@ def named(world: bp.World, contacts) -> set[str]:
     for contact in contacts:
         match contact:
             case bp.Contact.World(against=bp.WorldPart.Obstacle(index=k)) if (
-                k < len(world.names) and world.names[k]
+                k in world and world[k].name
             ):
-                names.add(world.names[k])
+                names.add(world[k].name)
             case bp.Contact.World(against=against):
                 names.add(str(against))
             case bp.Contact.SelfCollision(parts=(one, other)):

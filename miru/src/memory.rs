@@ -647,7 +647,7 @@ impl Memory {
                 }
                 for (rider, carried) in riders.into_iter().zip(carries) {
                     self.lay(Object {
-                        shape: rider.shape.placed(at.mul_pose(carried.pose())),
+                        shape: rider.shape.placed(at.mul_pose(carried.pose)),
                         on: Some(Support::Object(under)),
                         ..rider
                     });
@@ -705,7 +705,7 @@ impl Memory {
     fn restarted_riders(&mut self, k: usize, id: u32, held: &Held) -> Result<Vec<Object>> {
         let mut riders = vec![];
         for (r, carried) in held.carries.iter().enumerate() {
-            let at = carried.pose();
+            let at = carried.pose;
             ensure_input!(
                 at.is_unit(),
                 "act {k} picks object {id} carrying shape {r} at {at:?}, which is no finite pose \
@@ -776,7 +776,7 @@ impl Memory {
         }
         let n = kept.carries.len();
         if let Some(rides) = held.carries.get(n) {
-            let at = rides.pose();
+            let at = rides.pose;
             ensure_input!(
                 at.is_unit(),
                 "act {k} lets go of object {id} on what hand {hand} holds, by a hold that carries \
@@ -862,22 +862,20 @@ impl Memory {
     /// Object `id`, which the memory never saw, made of `held`, for act `k`: solid, a box or a
     /// cylinder.
     fn made_of(k: usize, id: u32, held: &Obstacle) -> Result<Object> {
-        let pose = held.pose();
-        let (center, rotation) = (pose.position, pose.rotation);
+        let (center, rotation) = (held.pose.position, held.pose.rotation);
         #[expect(
             clippy::wildcard_enum_match_arm,
-            reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+            reason = "`Shape` is non-exhaustive: a match on it outside its crate needs a wildcard"
         )]
-        let shape = match *held {
-            Obstacle::Cuboid { half_extents, .. } => Shape::Cuboid {
+        let shape = match held.shape {
+            batchplan::Shape::Cuboid { half_extents } => Shape::Cuboid {
                 center,
                 half_extents,
                 rotation,
             },
-            Obstacle::Cylinder {
+            batchplan::Shape::Cylinder {
                 radius,
                 half_height,
-                ..
             } => Shape::Cylinder {
                 center,
                 rotation,
@@ -1176,7 +1174,8 @@ pub struct Planned {
     /// The obstacles, with no touches: which links may touch which obstacle is the caller's to
     /// say, by `of`.
     pub world: World,
-    /// Per obstacle of `world`, in its order, what it stands for.
+    /// Per obstacle of `world`, by its id (`of[id.0]`), what it stands for. An id the world has
+    /// taken out keeps what it stood for.
     pub of: Vec<Of>,
 }
 
@@ -1505,7 +1504,7 @@ impl Kept {
         let Some(object) = self.scene.objects.iter().find(|object| object.id == id) else {
             return Ok(None);
         };
-        let stood = object.shape.obstacle().pose();
+        let stood = object.shape.obstacle().pose;
         ensure_input!(
             held.grasp.is_unit(),
             "the hold of object {id} grasps it at {:?}, which is no finite pose with a unit \
@@ -1662,7 +1661,7 @@ fn set_apart(
             let pose = at.hands[0].1.mul_pose(holding.held.grasp.inverse());
             let carried = holding.held.carries.iter();
             let own: Vec<Obstacle> = std::iter::once(holding.held.object.placed(pose))
-                .chain(carried.map(|rider| rider.placed(pose.mul_pose(rider.pose()))))
+                .chain(carried.map(|rider| rider.placed(pose.mul_pose(rider.pose))))
                 .collect();
             let nearest = |of: &[Obstacle], p: Vec3| {
                 (of.iter()).fold(f32::INFINITY, |least, shape| {
@@ -2187,7 +2186,7 @@ fn read_riders(
     let pose = hand.mul_pose(holding.held.grasp.inverse());
     let carried = holding.held.carries.iter();
     let shapes: Vec<Obstacle> = std::iter::once(holding.held.object.placed(pose))
-        .chain(carried.map(|rider| rider.placed(pose.mul_pose(rider.pose()))))
+        .chain(carried.map(|rider| rider.placed(pose.mul_pose(rider.pose))))
         .collect();
     let mut read = Vec::with_capacity(holding.riders.len());
     for (r, rider) in holding.riders.iter().enumerate() {

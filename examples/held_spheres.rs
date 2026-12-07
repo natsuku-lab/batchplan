@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use batchplan::{Hand, Held, Obstacle, Pose, SphereOptions};
-use glam::{Quat, Vec3};
+use glam::Vec3;
 
 fn main() -> Result<()> {
     let robot = common::panda()?;
@@ -20,18 +20,8 @@ fn main() -> Result<()> {
     let hand = robot.ee_pose(&q, Hand(0));
     let own = robot.spheres(&q).len();
     let round = |radius: f32, half: f32, capsule: bool| match capsule {
-        true => Obstacle::Capsule {
-            center: Vec3::ZERO,
-            rotation: Quat::IDENTITY,
-            radius,
-            half_length: half,
-        },
-        false => Obstacle::Cylinder {
-            center: Vec3::ZERO,
-            rotation: Quat::IDENTITY,
-            radius,
-            half_height: half,
-        },
+        true => Obstacle::capsule(Vec3::ZERO, radius, half),
+        false => Obstacle::cylinder(Vec3::ZERO, radius, half),
     };
     let shapes = [
         ("a plate 13.9 cm across, 18 mm thick", 0.0695, 0.009, false),

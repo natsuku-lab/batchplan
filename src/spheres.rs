@@ -38,7 +38,7 @@ use crate::description::{self, TriMesh};
 use crate::rng::Rng;
 use crate::robot::Robot;
 use crate::winding::{Crossings, Surface};
-use crate::world::{self, Obstacle};
+use crate::world::{self, Obstacle, Shape};
 
 /// How spheres are fitted to a robot's links.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1328,7 +1328,7 @@ pub(crate) fn cover_primitives(
     budget: usize,
     o: &SphereOptions,
 ) -> Option<Vec<[f32; 4]>> {
-    if shapes.iter().any(|s| matches!(s, Obstacle::Sdf { .. })) {
+    if shapes.iter().any(|s| matches!(s.shape, Shape::Sdf { .. })) {
         return None;
     }
     // Under a limit, a cover reaches no farther than it, or the shapes are left to the fit.
@@ -1336,7 +1336,7 @@ pub(crate) fn cover_primitives(
     let tolerance = o.tolerance.min(limit);
     let balls = shapes
         .iter()
-        .filter(|s| matches!(s, Obstacle::Sphere { .. }))
+        .filter(|s| matches!(s.shape, Shape::Sphere { .. }))
         .count();
     let rest = shapes.len() - balls;
     let each = budget.checked_sub(balls)?.checked_div(rest).unwrap_or(0);
@@ -1353,15 +1353,12 @@ pub(crate) fn cover_primitives(
         }
     };
     for shape in shapes {
-        match *shape {
-            Obstacle::Sphere { center, radius } => {
+        let (center, rotation) = (shape.pose.position, shape.pose.rotation);
+        match shape.shape {
+            Shape::Sphere { radius } => {
                 spheres.push([center.x, center.y, center.z, radius]);
             }
-            Obstacle::Cuboid {
-                center,
-                half_extents,
-                rotation,
-            } => {
+            Shape::Cuboid { half_extents } => {
                 let cells = box_cells(half_extents, tolerance, each)?;
                 let cell = half_extents / cells.as_vec3();
                 // A hair wide, so rounding never leaves a corner uncovered.
@@ -1381,18 +1378,14 @@ pub(crate) fn cover_primitives(
                 }
                 placed(&mut spheres, center, rotation, own);
             }
-            Obstacle::Cylinder {
-                center,
-                rotation,
+            Shape::Cylinder {
                 radius,
                 half_height,
             } => {
                 let own = cylinder_cover(radius, half_height, tolerance, each)?;
                 placed(&mut spheres, center, rotation, own);
             }
-            Obstacle::Capsule {
-                center,
-                rotation,
+            Shape::Capsule {
                 radius,
                 half_length,
             } => {
@@ -1402,7 +1395,7 @@ pub(crate) fn cover_primitives(
                 }
                 placed(&mut spheres, center, rotation, own);
             }
-            Obstacle::Sdf { .. } => unreachable!("a distance grid returns above"),
+            Shape::Sdf { .. } => unreachable!("a distance grid returns above"),
         }
     }
     Some(spheres)
@@ -1848,19 +1841,14 @@ pub(crate) fn cover_tiles(shapes: &[Obstacle], o: &SphereOptions) -> Option<Vec<
     let tolerance = o.tolerance.min(o.max_overhang.unwrap_or(f32::INFINITY));
     let mut spheres = vec![];
     for shape in shapes {
-        let (center, rotation, own) = match *shape {
-            Obstacle::Sphere { center, radius } => {
-                (center, Quat::IDENTITY, vec![[0.0, 0.0, 0.0, radius]])
+        let (center, rotation) = (shape.pose.position, shape.pose.rotation);
+        let (center, rotation, own) = match shape.shape {
+            Shape::Sphere { radius } => (center, Quat::IDENTITY, vec![[0.0, 0.0, 0.0, radius]]),
+            Shape::Cuboid { half_extents } => {
+                (center, rotation, box_cover(half_extents, tolerance)?)
             }
-            Obstacle::Cuboid {
-                center,
-                half_extents,
-                rotation,
-            } => (center, rotation, box_cover(half_extents, tolerance)?),
-            Obstacle::Sdf { .. } => return None,
-            Obstacle::Cylinder {
-                center,
-                rotation,
+            Shape::Sdf { .. } => return None,
+            Shape::Cylinder {
                 radius,
                 half_height,
             } => {
@@ -1874,9 +1862,7 @@ pub(crate) fn cover_tiles(shapes: &[Obstacle], o: &SphereOptions) -> Option<Vec<
                 };
                 (center, rotation, fewer)
             }
-            Obstacle::Capsule {
-                center,
-                rotation,
+            Shape::Capsule {
                 radius,
                 half_length,
             } => {
@@ -1999,22 +1985,18 @@ pub(crate) fn surface_grid(shapes: &[Obstacle], tolerance: f32) -> (Vec<(Vec3, V
 
     let area: f32 = shapes
         .iter()
-        .map(|shape| match *shape {
-            Obstacle::Sphere { radius, .. } => 2.0 * TAU * radius * radius,
-            Obstacle::Cuboid {
-                half_extents: h, ..
-            } => 8.0 * (h.x * h.y + h.y * h.z + h.z * h.x),
-            Obstacle::Cylinder {
+        .map(|shape| match shape.shape {
+            Shape::Sphere { radius } => 2.0 * TAU * radius * radius,
+            Shape::Cuboid { half_extents: h } => 8.0 * (h.x * h.y + h.y * h.z + h.z * h.x),
+            Shape::Cylinder {
                 radius,
                 half_height,
-                ..
             } => TAU * radius * (radius + 2.0 * half_height),
-            Obstacle::Capsule {
+            Shape::Capsule {
                 radius,
                 half_length,
-                ..
             } => 2.0 * TAU * radius * (radius + half_length),
-            Obstacle::Sdf { .. } => 0.0,
+            Shape::Sdf { .. } => 0.0,
         })
         .sum();
     let spacing = (area / MAX_DENSE_SAMPLES as f32)
@@ -2023,18 +2005,15 @@ pub(crate) fn surface_grid(shapes: &[Obstacle], tolerance: f32) -> (Vec<(Vec3, V
     let mut out = vec![];
     for shape in shapes {
         let mut own = vec![];
-        let (center, rotation) = match *shape {
-            Obstacle::Sphere { center, radius } => {
+        let (center, rotation) = (shape.pose.position, shape.pose.rotation);
+        let (center, rotation) = match shape.shape {
+            Shape::Sphere { radius } => {
                 for up in [-1.0, 1.0] {
                     cap(&mut own, spacing, radius, 0.0, up);
                 }
                 (center, Quat::IDENTITY)
             }
-            Obstacle::Cuboid {
-                center,
-                half_extents: h,
-                rotation,
-            } => {
+            Shape::Cuboid { half_extents: h } => {
                 for axis in 0..3 {
                     let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
                     let (nu, nv) = (cells(2.0 * h[u], spacing), cells(2.0 * h[v], spacing));
@@ -2053,9 +2032,7 @@ pub(crate) fn surface_grid(shapes: &[Obstacle], tolerance: f32) -> (Vec<(Vec3, V
                 }
                 (center, rotation)
             }
-            Obstacle::Cylinder {
-                center,
-                rotation,
+            Shape::Cylinder {
                 radius,
                 half_height,
             } => {
@@ -2070,9 +2047,7 @@ pub(crate) fn surface_grid(shapes: &[Obstacle], tolerance: f32) -> (Vec<(Vec3, V
                 }
                 (center, rotation)
             }
-            Obstacle::Capsule {
-                center,
-                rotation,
+            Shape::Capsule {
                 radius,
                 half_length,
             } => {
@@ -2082,7 +2057,7 @@ pub(crate) fn surface_grid(shapes: &[Obstacle], tolerance: f32) -> (Vec<(Vec3, V
                 }
                 (center, rotation)
             }
-            Obstacle::Sdf { .. } => continue,
+            Shape::Sdf { .. } => continue,
         };
         let rotation = world::unit(rotation);
         let placed = own

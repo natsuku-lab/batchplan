@@ -647,7 +647,8 @@ mod tests {
     use crate::lanes::Lanes;
     use crate::robot::{CollisionModel, RobotOptions};
     use crate::rrt::{Connect, RrtOptions, RrtProblem, Sampling};
-    use crate::world::{Obstacle, World};
+    use crate::types::Pose;
+    use crate::world::{Obstacle, Shape, World};
 
     fn panda() -> Robot {
         let fingers = [
@@ -844,10 +845,16 @@ mod tests {
         ];
         let obstacles = boxes
             .iter()
-            .map(|&(dims, center, [w, z])| Obstacle::Cuboid {
-                center: Vec3::from(center),
-                half_extents: Vec3::from(dims) * 0.5,
-                rotation: Quat::from_xyzw(0.0, 0.0, z, w).normalize(),
+            .map(|&(dims, center, [w, z])| {
+                Obstacle::new(
+                    Shape::Cuboid {
+                        half_extents: Vec3::from(dims) * 0.5,
+                    },
+                    Pose::new(
+                        Vec3::from(center),
+                        Quat::from_xyzw(0.0, 0.0, z, w).normalize(),
+                    ),
+                )
             })
             .collect();
         let problem = RrtProblem {

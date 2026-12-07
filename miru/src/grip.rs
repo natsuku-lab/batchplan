@@ -3,7 +3,7 @@ use std::sync::Weak;
 
 use batchplan::{
     DepthImage, Device, Grasp, Gripper, Hand, HandReach, Held, IkOptions, Obstacle, ObstacleId,
-    Occlusion, OccupancyMap, PickBody, Pose, RobotMask, SdfOptions, SurfaceGraspOptions,
+    Occlusion, OccupancyMap, PickBody, Pose, RobotMask, SdfOptions, SurfaceGraspOptions, World,
 };
 use glam::Vec3;
 
@@ -136,15 +136,13 @@ impl Observed {
             },
         )?;
         let object = &memory.objects()[index];
-        let mut i = 0;
-        while i < scene.of.len() {
-            if matches!(scene.of[i], Of::Region(seen) | Of::Object(seen) if seen == id) {
-                scene.of.remove(i);
-                scene.world.remove(ObstacleId(i))?;
-            } else {
-                i += 1;
-            }
-        }
+        // The world without the object, made again so that `of` stays one per obstacle id.
+        let kept = (scene.world.iter().zip(&scene.of))
+            .filter(|(_, of)| !matches!(of, Of::Region(seen) | Of::Object(seen) if *seen == id));
+        let (obstacles, of): (Vec<Obstacle>, Vec<Of>) = kept
+            .map(|((_, obstacle), of)| (obstacle.clone(), *of))
+            .unzip();
+        (scene.world, scene.of) = (World::new(obstacles), of);
         let (mut mine, mut other) = (vec![], vec![]);
         let mut fixtures = vec![Vec::new(); memory.known.len()];
         let mut unassigned = vec![];
@@ -230,7 +228,7 @@ impl Observed {
                                 Occlusion::Free,
                                 Of::Known(fixture),
                             )?;
-                            fixture_parts.push((fixture, scene.world.obstacles[k].clone()));
+                            fixture_parts.push((fixture, scene.world[ObstacleId(k)].clone()));
                         }
                     }
                     if ambiguous.counts().occupied > 0 {
@@ -390,11 +388,11 @@ impl GripWorlds<'_> {
                     .install(|| part.grid(self.device, Occlusion::Occupied))?;
                 let obstacle = Obstacle::from_grid(grid);
                 if first {
-                    scene.world.obstacles[slot] = obstacle;
+                    scene.world[ObstacleId(slot)] = obstacle;
                     scene.of[slot] = Of::Region(support.id);
                     first = false;
                 } else {
-                    scene.world.obstacles.push(obstacle);
+                    scene.world.add(obstacle);
                     scene.of.push(Of::Region(support.id));
                 }
             }
@@ -557,20 +555,20 @@ impl GripWorlds<'_> {
             Occlusion::Free,
             Of::Gripped(id),
         )?;
-        let part_pose = scene.world.obstacles[part].pose();
+        let part_pose = scene.world[ObstacleId(part)].pose;
         let grasp = part_pose.inverse().mul_pose(pose);
         // Preserve the collision material a normal whole-room pickup would clear. A solid's
         // original model leaves with it; any foreign evidence inside it stays.
         let retained = (scene.of.iter().enumerate())
             .filter(|(k, of)| **of == Of::Region(id) && !other_parts.contains(k))
-            .map(|(k, _)| scene.world.obstacles[k].clone())
+            .map(|(k, _)| scene.world[ObstacleId(k)].clone())
             .collect();
         let pickup = Pickup {
             source: self.observed.kept.map.clone(),
             hand: self.gripper.hand(),
             id,
             shape: cover.clone(),
-            grasp: cover.pose().inverse().mul_pose(part_pose.mul_pose(grasp)),
+            grasp: cover.pose.inverse().mul_pose(part_pose.mul_pose(grasp)),
             retained,
             fixtures: self.fixtures.clone(),
         };
@@ -645,10 +643,9 @@ fn add_map(
     of: Of,
 ) -> Result<usize> {
     let grid = device.install(|| map.grid(device, unknown))?;
-    let index = scene.of.len();
-    scene.world.obstacles.push(Obstacle::from_grid(grid));
+    let id = scene.world.add(Obstacle::from_grid(grid));
     scene.of.push(of);
-    Ok(index)
+    Ok(id.0)
 }
 
 impl Pickup {
@@ -659,7 +656,7 @@ impl Pickup {
         if !pose.is_unit() {
             return false;
         }
-        let scale = 1.0 + self.shape.pose().position.length() + self.grasp.position.length();
+        let scale = 1.0 + self.shape.pose.position.length() + self.grasp.position.length();
         // Each rotation of a point takes two cross products, a scale and two additions.
         let error = 32.0 * f32::EPSILON;
         let a = pose.rotation.normalize();

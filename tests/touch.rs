@@ -1,4 +1,4 @@
-//! Links a world lets touch an obstacle (`World::touch`), on every device: evaluation, IK,
+//! Links a world lets touch an obstacle (`Obstacle::touch`), on every device: evaluation, IK,
 //! planning and the mesh check skip those pairs, and only those.
 
 #[path = "../examples/common/mod.rs"]
@@ -10,7 +10,8 @@ use batchplan::rng::Rng;
 use batchplan::{
     AttachedObject, CollisionWeights, Contact, Device, Error, Followed, Hand, IkOptions, IkProblem,
     MeshModel, Obstacle, ObstacleId, PlanOptions, PlanProblem, Pose, Robot, RobotPart, SdfGrid,
-    SphereOptions, ToolPath, ToolPathOptions, ToolPathStop, Touch, World, WorldId, WorldPart,
+    Shape, SphereOptions, ToolPath, ToolPathOptions, ToolPathStop, Touch, World, WorldId,
+    WorldPart,
 };
 use glam::{Quat, Vec3};
 
@@ -21,9 +22,26 @@ fn grasped(robot: &Robot, q: &[f32]) -> Obstacle {
 }
 
 fn touching(obstacles: Vec<Obstacle>, obstacle: ObstacleId, links: &[&str]) -> World {
-    World {
-        touch: vec![Touch::new(obstacle, links.iter().copied())],
-        ..World::new(obstacles)
+    let mut world = World::new(obstacles);
+    world[obstacle]
+        .touch
+        .push(Touch::new(links.iter().copied()));
+    world
+}
+
+/// A world of `obstacle` alone, which `touch` touches.
+fn touched(obstacle: Obstacle, touch: Touch) -> World {
+    World::new(vec![Obstacle {
+        touch: vec![touch],
+        ..obstacle
+    }])
+}
+
+/// `links` kept `clearance` from an obstacle (meters, negative to graze it).
+fn guarded<S: Into<RobotPart>>(links: impl IntoIterator<Item = S>, clearance: f32) -> Touch {
+    Touch {
+        clearance: Some(clearance),
+        ..Touch::new(links)
     }
 }
 
@@ -44,8 +62,8 @@ fn links_touch_only_the_obstacles_the_world_lets_them() {
     // An obstacle around the forearm, which no hand link reaches.
     let forearm = robot.link_pose(&q, "panda_link5").unwrap().position;
     let around_forearm = Obstacle::sphere(forearm, 0.08);
-    // A grid, a box, a grid and a sphere, in that order, and configurations all over the joints'
-    // ranges.
+    // A grid, a box, a grid, a sphere and a box, in that order, and configurations all over the
+    // joints' ranges.
     let ball = |center: Vec3, radius: f32| {
         let (cells, voxel, origin) = (21u32, 0.01, center - Vec3::splat(0.1));
         let at = |i: u32| {
@@ -64,6 +82,7 @@ fn links_touch_only_the_obstacles_the_world_lets_them() {
         Obstacle::cuboid(Vec3::new(0.5, 0.2, 0.3), Vec3::new(0.05, 0.1, 0.15)),
         ball(Vec3::new(0.3, -0.25, 0.55), 0.05),
         Obstacle::sphere(Vec3::new(0.2, 0.3, 0.6), 0.08),
+        Obstacle::cuboid(Vec3::new(0.35, -0.3, 0.2), Vec3::splat(0.06)),
     ];
     let model = robot.collision_model();
     let every_link: Vec<&str> = model.spheres.keys().map(String::as_str).collect();
@@ -111,16 +130,18 @@ fn links_touch_only_the_obstacles_the_world_lets_them() {
             "{name}: links not named still collide with a touched obstacle"
         );
         // A touch stays with its obstacle where a world holds distance grids among the others:
-        // an obstacle every link may touch is as good as gone, a box after a grid and a grid
-        // after a box, and contacts name each obstacle by its place in the world.
-        for touched in [1, 2] {
+        // obstacles every link may touch are as good as gone, as those removed are, at the start,
+        // a box after a grid, a grid after a box, two in a row between boxes and at the end, and
+        // contacts name each obstacle by its id.
+        for gone in [&[0][..], &[1], &[2], &[2, 3], &[4]] {
+            let mut skipping = World::new(among_grids.clone());
             let mut without = World::new(among_grids.clone());
-            without.remove(ObstacleId(touched)).unwrap();
-            let worlds = [
-                World::new(among_grids.clone()),
-                touching(among_grids.clone(), ObstacleId(touched), &every_link),
-                without,
-            ];
+            for &k in gone {
+                let every = Touch::new(every_link.iter().copied());
+                skipping[ObstacleId(k)].touch.push(every);
+                without.remove(ObstacleId(k)).unwrap();
+            }
+            let worlds = [World::new(among_grids.clone()), skipping, without];
             let uploaded = device.upload(&worlds).unwrap();
             let evaluated = |world: WorldId| {
                 let item_world = vec![world; many.len() / robot.dof()];
@@ -135,22 +156,51 @@ fn links_touch_only_the_obstacles_the_world_lets_them() {
             );
             assert_ne!(
                 whole.world_clearance, removed.world_clearance,
-                "{name}: obstacle {touched} must be in reach to test anything"
+                "{name}: obstacles {gone:?} must be in reach to test anything"
             );
             assert_eq!(
                 skipped.world_clearance, removed.world_clearance,
-                "{name}: obstacle {touched}, which every link may touch, still counts"
+                "{name}: obstacles {gone:?}, which every link may touch, still count"
             );
-            assert_eq!(skipped.cost, removed.cost, "{name}: obstacle {touched}");
+            assert_eq!(skipped.cost, removed.cost, "{name}: obstacles {gone:?}");
+            // Its contacts name the others by their ids, beside the place it left.
+            let item_world = vec![WorldId(2); many.len() / robot.dof()];
+            let contacts = device
+                .contacts(&uploaded, &item_world, &many, 0.0, &[])
+                .unwrap();
+            let world_contact = |c: &Contact| {
+                let Contact::World {
+                    against: WorldPart::Obstacle(obstacle),
+                    ..
+                } = c
+                else {
+                    return None;
+                };
+                Some(*obstacle)
+            };
+            let named: Vec<ObstacleId> = contacts
+                .iter()
+                .flatten()
+                .filter_map(world_contact)
+                .collect();
+            for k in (0..among_grids.len()).map(ObstacleId) {
+                assert_eq!(
+                    named.contains(&k),
+                    !gone.contains(&k.0),
+                    "{name}: {k}, beside obstacles {gone:?}, which were removed"
+                );
+            }
         }
         let worlds = device.upload(&[World::new(among_grids.clone())]).unwrap();
         let item_world = vec![WorldId(0); many.len() / robot.dof()];
-        let contacts = device.contacts(&worlds, &item_world, &many, 0.0).unwrap();
+        let contacts = device
+            .contacts(&worlds, &item_world, &many, 0.0, &[])
+            .unwrap();
         for k in 0..among_grids.len() {
             let named = |c: &Contact| matches!(c, Contact::World { against, .. } if *against == WorldPart::Obstacle(ObstacleId(k)));
             assert!(
                 contacts.iter().flatten().any(named),
-                "{name}: no contact names obstacle {k} by its place in the world"
+                "{name}: no contact names obstacle {k} by its id"
             );
         }
     }
@@ -286,28 +336,41 @@ fn a_held_object_may_touch_what_the_world_lets_it() {
 }
 
 #[test]
-fn removing_an_obstacle_keeps_every_touch_on_its_obstacle() {
-    let ball = |x: f32| Obstacle::sphere(Vec3::new(x, 0.0, 0.0), 0.1);
-    let mut world = World {
-        touch: vec![
-            Touch::new(ObstacleId(0), ["a"]),
-            Touch::new(ObstacleId(1), ["b"]),
-            Touch::new(ObstacleId(2), ["c"]),
-        ],
-        ..World::new(vec![ball(0.0), ball(1.0), ball(2.0)])
+fn removing_an_obstacle_keeps_every_other_id() {
+    let ball = |x: f32, link: &str| Obstacle {
+        touch: vec![Touch::new([link])],
+        ..Obstacle::sphere(Vec3::new(x, 0.0, 0.0), 0.1)
     };
-    assert_eq!(world.remove(ObstacleId(1)).unwrap(), ball(1.0));
-    assert_eq!(world.obstacles, vec![ball(0.0), ball(2.0)]);
+    let mut world = World::new(vec![ball(0.0, "a"), ball(1.0, "b"), ball(2.0, "c")]);
     assert_eq!(
-        world.touch,
-        vec![
-            Touch::new(ObstacleId(0), ["a"]),
-            Touch::new(ObstacleId(1), ["c"])
-        ]
+        world.remove(ObstacleId(1)).unwrap(),
+        ball(1.0, "b"),
+        "the obstacle goes with its touches"
     );
-    assert_eq!(world.remove(ObstacleId(0)).unwrap(), ball(0.0));
-    assert_eq!(world.touch, vec![Touch::new(ObstacleId(0), ["c"])]);
-    assert!(matches!(world.remove(ObstacleId(1)), Err(Error::Input(_))));
+    let left: Vec<(ObstacleId, &Obstacle)> = world.iter().collect();
+    assert_eq!(
+        left,
+        [
+            (ObstacleId(0), &ball(0.0, "a")),
+            (ObstacleId(2), &ball(2.0, "c"))
+        ],
+        "the others keep their ids and touches"
+    );
+    assert_eq!(
+        world.add(ball(3.0, "d")),
+        ObstacleId(3),
+        "a new id, never a freed one"
+    );
+    assert_eq!(world.remove(ObstacleId(0)).unwrap(), ball(0.0, "a"));
+    assert_eq!(
+        world[ObstacleId(2)],
+        ball(2.0, "c"),
+        "an id still names its obstacle"
+    );
+    assert!(
+        matches!(world.remove(ObstacleId(1)), Err(Error::Input(_))),
+        "an id removed is no obstacle"
+    );
 }
 
 #[test]
@@ -326,23 +389,23 @@ fn links_that_touch_their_table_in_every_configuration_are_found() {
     let block = Obstacle::sphere(at_rest.position, 0.03);
     // A slab under the table, 3.5 cm below the shoulder's spheres whatever the arm does.
     let below = Obstacle::cuboid(Vec3::new(0.0, 0.0, -0.33), Vec3::new(0.5, 0.5, 0.3));
-    let with_block = World::new(vec![table.clone(), post.clone(), block, below]);
-    assert_eq!(
-        with_block.always_touching(&robot),
-        vec![Touch::new(ObstacleId(0), ["shoulder_link"])]
-    );
+    let touches = |world: &World| -> Vec<(ObstacleId, Vec<Touch>)> {
+        let with = world.iter().filter(|(_, o)| !o.touch.is_empty());
+        with.map(|(id, o)| (id, o.touch.clone())).collect()
+    };
+    let shoulder = vec![(ObstacleId(0), vec![Touch::new(["shoulder_link"])])];
+    let mut with_block = World::new(vec![table.clone(), post.clone(), block, below]);
+    with_block.add_always_touching(&robot);
+    assert_eq!(touches(&with_block), shoulder);
     let world = World::new(vec![table, post]);
-    let touches = world.always_touching(&robot);
-    assert_eq!(touches, vec![Touch::new(ObstacleId(0), ["shoulder_link"])]);
+    let mut mounted = world.clone();
+    mounted.add_always_touching(&robot);
+    assert_eq!(touches(&mounted), shoulder);
     // Without them, nothing can be planned from rest; with them, it can.
     let start = robot.default_q().to_vec();
     let mut goal = start.clone();
     goal[0] += 1.0;
     let problem = PlanProblem::new(start, goal);
-    let mounted = World {
-        touch: touches,
-        ..world.clone()
-    };
     for d in common::devices(&robot) {
         let worlds = d.upload(&[world.clone(), mounted.clone()]).unwrap();
         let o = PlanOptions::default();
@@ -364,7 +427,9 @@ fn links_that_touch_their_table_in_every_configuration_are_found() {
         assert!(planned.at(0).is_ok(), "{}", d.name());
     }
     // Touches the world already has are not found again.
-    assert!(mounted.always_touching(&robot).is_empty());
+    let mut again = mounted.clone();
+    again.add_always_touching(&robot);
+    assert_eq!(touches(&again), shoulder);
     // A turntable turns without limit, its table always in a slab level with it.
     let dir = std::env::temp_dir().join(format!("batchplan-turntable-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -372,10 +437,12 @@ fn links_that_touch_their_table_in_every_configuration_are_found() {
     let turntable = Robot::load(dir.join("turntable.urdf"), &Default::default()).unwrap();
     assert_eq!(turntable.continuous(), [true, false]);
     let slab = Obstacle::cuboid(Vec3::new(0.0, 0.0, 0.04), Vec3::new(1.0, 1.0, 0.1));
-    let touches = World::new(vec![slab]).always_touching(&turntable);
+    let mut on_slab = World::new(vec![slab]);
+    on_slab.add_always_touching(&turntable);
+    let slab = &on_slab[ObstacleId(0)].touch;
     assert!(
-        touches.len() == 1 && touches[0].links.contains(&RobotPart::from("table")),
-        "{touches:?}"
+        slab.len() == 1 && slab[0].links.contains(&RobotPart::from("table")),
+        "{slab:?}"
     );
 }
 
@@ -481,37 +548,16 @@ fn guarded_clearance_allows_sliding_and_blocks_plunging_on_both_devices() {
     // World 0: unguarded grazing table (collides at -6 mm).
     let w_bare = World::new(vec![table.clone()]);
     // World 1: guarded sliding -12 mm on grazing table (free: -6 mm >= -12 mm, d_eff = +6 mm).
-    let w_slide = World {
-        touch: vec![Touch::guarded(
-            ObstacleId(0),
-            hand_links.iter().copied(),
-            -0.012,
-        )],
-        ..World::new(vec![table])
-    };
+    let w_slide = touched(table, guarded(hand_links.iter().copied(), -0.012));
     // World 2: guarded sliding -12 mm on deep table (collides: -30 mm < -12 mm, d_eff = -18 mm).
-    let w_plunge = World {
-        touch: vec![Touch::guarded(
-            ObstacleId(0),
-            hand_links.iter().copied(),
-            -0.012,
-        )],
-        ..World::new(vec![deep_table.clone()])
-    };
+    let w_plunge = touched(
+        deep_table.clone(),
+        guarded(hand_links.iter().copied(), -0.012),
+    );
     // World 3: binary Touch on deep table (blindly allows plunging).
-    let w_binary = World {
-        touch: vec![Touch::new(ObstacleId(0), hand_links.iter().copied())],
-        ..World::new(vec![deep_table])
-    };
+    let w_binary = touched(deep_table, Touch::new(hand_links.iter().copied()));
     // World 4: positive standoff +20 mm on near table 10 mm away (collides: +10 mm < +20 mm).
-    let w_standoff = World {
-        touch: vec![Touch::guarded(
-            ObstacleId(0),
-            hand_links.iter().copied(),
-            0.020,
-        )],
-        ..World::new(vec![near_table])
-    };
+    let w_standoff = touched(near_table, guarded(hand_links.iter().copied(), 0.020));
     let scenes = [w_bare, w_slide, w_plunge, w_binary, w_standoff];
     let weights = CollisionWeights {
         world: 100.0,
@@ -526,7 +572,7 @@ fn guarded_clearance_allows_sliding_and_blocks_plunging_on_both_devices() {
     for d in &devices {
         let worlds = d.upload(&scenes).unwrap();
         let eval = d.evaluate(&worlds, &item_world, &qs, &weights).unwrap();
-        let contacts = d.contacts(&worlds, &item_world, &qs, 0.0).unwrap();
+        let contacts = d.contacts(&worlds, &item_world, &qs, 0.0, &[]).unwrap();
         // World 0: bare collides (-6 mm), non-zero cost, reported in contacts.
         assert!(
             eval.world_clearance[0] < -0.004,
@@ -631,12 +677,10 @@ fn guarded_clearance_allows_sliding_and_blocks_plunging_on_both_devices() {
         // pairs. Setting `control_points` or a small waypoint detour forces L-BFGS to run.
         let mut q_yaw = q.to_vec();
         q_yaw[0] += 0.08;
-        let mut tight_world = World::new(vec![scenes[0].obstacles[0].clone()]);
-        tight_world.touch.push(Touch::guarded(
-            ObstacleId(0),
-            robot.hand_links(Hand(0)),
-            -0.007,
-        ));
+        let tight_world = touched(
+            scenes[0][ObstacleId(0)].clone(),
+            guarded(robot.hand_links(Hand(0)), -0.007),
+        );
         let tight_worlds = d.upload(&[tight_world]).unwrap();
         let tight_plan = batchplan::plan(
             d,
@@ -723,19 +767,14 @@ fn guarded_clearance_works_for_sdf_held_objects_and_mesh_model() {
     .unwrap();
     let sdf_obs =
         Obstacle::from_grid(grid).placed(batchplan::Pose::new(pad_center, glam::Quat::IDENTITY));
-    let mut sdf_guarded = World::new(vec![sdf_obs.clone()]);
-    sdf_guarded
-        .touch
-        .push(Touch::guarded(ObstacleId(0), hand_links.clone(), -0.025));
-    let mut sdf_deep = World::new(vec![sdf_obs.placed(batchplan::Pose::new(
+    let sdf_guarded = touched(sdf_obs.clone(), guarded(hand_links.clone(), -0.025));
+    let deeper = batchplan::Pose::new(
         pad_center + Vec3::new(0.0, 0.0, 0.035),
         glam::Quat::IDENTITY,
-    ))]);
-    sdf_deep
-        .touch
-        .push(Touch::guarded(ObstacleId(0), hand_links, -0.012));
+    );
+    let sdf_deep = touched(sdf_obs.placed(deeper), guarded(hand_links, -0.012));
 
-    // 2. Held object guarded against a surface via `Touch::held_guarded`.
+    // 2. Held object guarded against a surface via a guarded `Touch::held`.
     let held_ball = Obstacle::sphere(Vec3::ZERO, 0.025);
     let held = batchplan::Held {
         hand: Hand(0),
@@ -755,17 +794,16 @@ fn guarded_clearance_works_for_sdf_held_objects_and_mesh_model() {
         Vec3::new(hand.position.x, hand.position.y, table_top - 0.02),
         Vec3::new(0.08, 0.08, 0.02),
     );
-    let mut held_world = World::new(vec![table]);
-    held_world
-        .touch
-        .push(Touch::held_guarded(ObstacleId(0), Hand(0), -0.012));
-    let mut held_plunge = World::new(vec![Obstacle::cuboid(
+    let held_touch = Touch {
+        clearance: Some(-0.012),
+        ..Touch::held(Hand(0))
+    };
+    let held_world = touched(table, held_touch.clone());
+    let plunged = Obstacle::cuboid(
         Vec3::new(hand.position.x, hand.position.y, held_bottom + 0.025 - 0.02),
         Vec3::new(0.08, 0.08, 0.02),
-    )]);
-    held_plunge
-        .touch
-        .push(Touch::held_guarded(ObstacleId(0), Hand(0), -0.012));
+    );
+    let held_plunge = touched(plunged, held_touch);
 
     let q2: Vec<f32> = [q, q].concat();
     let q3: Vec<f32> = [q, q, q].concat();
@@ -797,28 +835,29 @@ fn guarded_clearance_works_for_sdf_held_objects_and_mesh_model() {
         );
         sdf_evals.push(eval);
 
-        // Held object guarded check via contacts_holding.
+        // Held object guarded check via contacts holding it.
         let hworlds = d
             .upload(&[held_world.clone(), held_plunge.clone()])
             .unwrap();
+        let holding = std::slice::from_ref(&held);
         let c = d
-            .contacts_holding(
+            .contacts(
                 &hworlds,
                 &[WorldId(0), WorldId(1)],
                 &q2,
                 0.0,
-                &[Some(&held), Some(&held)],
+                &[holding, holding],
             )
             .unwrap();
         assert!(
             c[0].is_empty(),
-            "{}: held_guarded graze should have no contacts: {:?}",
+            "{}: the guarded held box's graze should have no contacts: {:?}",
             d.name(),
             c[0]
         );
         assert!(
             !c[1].is_empty(),
-            "{}: held_guarded plunge must report contact",
+            "{}: the guarded held box's plunge must report contact",
             d.name()
         );
     }
@@ -836,30 +875,20 @@ fn guarded_clearance_works_for_sdf_held_objects_and_mesh_model() {
     // 3. MeshModel reports 0.0 (collision) when a link plunges past a negative guard on both
     //    solid primitives and SDF grids, and > 0.0 when clear of the guard.
     let meshes = batchplan::MeshModel::try_new(&robot).unwrap();
-    let solid_plunge = {
-        let mut w = World::new(vec![Obstacle::cuboid(
+    let solid_plunge = touched(
+        Obstacle::cuboid(
             Vec3::new(hand.position.x, hand.position.y, min_z + 0.04),
             Vec3::new(0.08, 0.08, 0.04),
-        )]);
-        w.touch.push(Touch::guarded(
-            ObstacleId(0),
-            robot.hand_links(Hand(0)),
-            -0.012,
-        ));
-        w
-    };
-    let solid_safe = {
-        let mut w = World::new(vec![Obstacle::cuboid(
+        ),
+        guarded(robot.hand_links(Hand(0)), -0.012),
+    );
+    let solid_safe = touched(
+        Obstacle::cuboid(
             Vec3::new(hand.position.x, hand.position.y, min_z - 0.03),
             Vec3::new(0.08, 0.08, 0.025),
-        )]);
-        w.touch.push(Touch::guarded(
-            ObstacleId(0),
-            robot.hand_links(Hand(0)),
-            -0.012,
-        ));
-        w
-    };
+        ),
+        guarded(robot.hand_links(Hand(0)), -0.012),
+    );
     let mc = meshes
         .clearance(
             &[solid_plunge, solid_safe, sdf_deep],
@@ -900,16 +929,15 @@ fn a_guard_no_check_reads_leaves_every_result_as_it_was() {
         Obstacle::sphere(Vec3::new(0.45, 0.25, 0.35), 0.08),
         Obstacle::cylinder(Vec3::new(0.5, -0.25, 0.2), 0.05, 0.2),
         Obstacle::capsule(Vec3::new(0.3, 0.0, 0.65), 0.04, 0.15),
-        Obstacle::Sdf {
-            grid,
-            center: Vec3::new(0.15, -0.6, 0.1),
-            rotation: Quat::from_rotation_z(0.3),
-        },
+        Obstacle::new(
+            Shape::Sdf { grid },
+            Pose::new(Vec3::new(0.15, -0.6, 0.1), Quat::from_rotation_z(0.3)),
+        ),
     ]);
-    let guarded = World {
-        touch: vec![Touch::guarded(ObstacleId(0), ["panda_link0"], 0.02)],
-        ..scene.clone()
-    };
+    let mut guarded_scene = scene.clone();
+    guarded_scene[ObstacleId(0)]
+        .touch
+        .push(guarded(["panda_link0"], 0.02));
     let mut rng = Rng::new(23);
     let items = 4096;
     let q: Vec<f32> = (0..items * n)
@@ -937,7 +965,7 @@ fn a_guard_no_check_reads_leaves_every_result_as_it_was() {
         let run = |world: &World| {
             let worlds = device.upload(std::slice::from_ref(world)).unwrap();
             let evaluated = device.evaluate(&worlds, &item_world, &q, &weights).unwrap();
-            let clear = device.clearance(&worlds, &item_world, &q).unwrap();
+            let clear = device.clearance(&worlds, &item_world, &q, &[]).unwrap();
             let clear: Vec<f32> = clear
                 .iter()
                 .flat_map(|c| [c.world, c.self_collision])
@@ -947,11 +975,11 @@ fn a_guard_no_check_reads_leaves_every_result_as_it_was() {
             (evaluated, clear, followed)
         };
         let (plain, plain_clear, plain_paths) = run(&scene);
-        let (with, with_clear, with_paths) = run(&guarded);
+        let (with, with_clear, with_paths) = run(&guarded_scene);
         // The scene reaches every check: configurations in it and clear of it, costs within the
         // margin, the grid among the obstacles met, paths that stop on it and that get through.
         let worlds = device.upload(std::slice::from_ref(&scene)).unwrap();
-        let contacts = device.contacts(&worlds, &item_world, &q, 0.0).unwrap();
+        let contacts = device.contacts(&worlds, &item_world, &q, 0.0, &[]).unwrap();
         let on_grid = contacts
             .iter()
             .filter(|c| {

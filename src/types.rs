@@ -18,7 +18,8 @@ pub struct Hand(pub usize);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct WorldId(pub usize);
 
-/// One of a world's obstacles, by its place in `World::obstacles`.
+/// One of a world's obstacles: what [`World::add`](crate::World::add) gave it, which no other
+/// obstacle's removal changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ObstacleId(pub usize);

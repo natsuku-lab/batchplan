@@ -1702,8 +1702,8 @@ mod tests {
     use crate::robot::{AttachedObject, CollisionModel, RobotOptions};
     use crate::sdf::SdfGrid;
     use crate::spheres::SphereOptions;
-    use crate::types::{Hand, ObstacleId, WorldId};
-    use crate::world::{self, Obstacle, Touch, World};
+    use crate::types::{Hand, ObstacleId, Pose, WorldId};
+    use crate::world::{self, Obstacle, Shape, Touch, World};
 
     fn panda() -> Robot {
         let fingers = [
@@ -1754,45 +1754,47 @@ mod tests {
         let solid = SdfGrid::try_new([10, 10, 10], voxel, far_frame, &solid).unwrap();
         let v = |x: f32, y: f32, z: f32| Vec3::new(x, y, z) * s;
         World::new(vec![
-            Obstacle::Cuboid {
-                center: v(0.5, 0.0, 0.3),
-                half_extents: v(0.05, 0.2, 0.1),
-                rotation: tilt,
-            },
+            Obstacle::new(
+                Shape::Cuboid {
+                    half_extents: v(0.05, 0.2, 0.1),
+                },
+                Pose::new(v(0.5, 0.0, 0.3), tilt),
+            ),
             // Upright: turned about z only.
-            Obstacle::Cuboid {
-                center: v(0.1, -0.5, 0.2),
-                half_extents: v(0.15, 0.05, 0.2),
-                rotation: Quat::from_rotation_z(0.7),
-            },
+            Obstacle::new(
+                Shape::Cuboid {
+                    half_extents: v(0.15, 0.05, 0.2),
+                },
+                Pose::new(v(0.1, -0.5, 0.2), Quat::from_rotation_z(0.7)),
+            ),
             Obstacle::sphere(v(0.0, 0.5, 0.5), 0.1 * s),
-            Obstacle::Cylinder {
-                center: v(-0.4, 0.0, 0.4),
-                rotation: tilt,
-                radius: 0.06 * s,
-                half_height: 0.2 * s,
-            },
-            Obstacle::Capsule {
-                center: v(0.2, 0.4, 0.1),
-                rotation: tilt,
-                radius: 0.05 * s,
-                half_length: 0.15 * s,
-            },
-            Obstacle::Sdf {
-                grid,
-                center: Vec3::ZERO,
-                rotation: Quat::IDENTITY,
-            },
-            Obstacle::Sdf {
-                grid: Arc::new(past_its_box),
-                center: v(-0.45, 0.25, 0.55),
-                rotation: tilt,
-            },
-            Obstacle::Sdf {
-                grid: Arc::new(solid),
-                center: v(3.3, -0.45, 0.75),
-                rotation: Quat::from_xyzw(0.0, 0.0, 0.99905, 0.0),
-            },
+            Obstacle::new(
+                Shape::Cylinder {
+                    radius: 0.06 * s,
+                    half_height: 0.2 * s,
+                },
+                Pose::new(v(-0.4, 0.0, 0.4), tilt),
+            ),
+            Obstacle::new(
+                Shape::Capsule {
+                    radius: 0.05 * s,
+                    half_length: 0.15 * s,
+                },
+                Pose::new(v(0.2, 0.4, 0.1), tilt),
+            ),
+            Obstacle::new(Shape::Sdf { grid }, Pose::new(Vec3::ZERO, Quat::IDENTITY)),
+            Obstacle::new(
+                Shape::Sdf {
+                    grid: Arc::new(past_its_box),
+                },
+                Pose::new(v(-0.45, 0.25, 0.55), tilt),
+            ),
+            Obstacle::new(
+                Shape::Sdf {
+                    grid: Arc::new(solid),
+                },
+                Pose::new(v(3.3, -0.45, 0.75), Quat::from_xyzw(0.0, 0.0, 0.99905, 0.0)),
+            ),
         ])
     }
 
@@ -1809,13 +1811,11 @@ mod tests {
             .filter(|&i| robot.sphere_ranges[i][1] > 0 && !robot.links[i].chain.is_empty())
             .map(|i| robot.links[i].name.as_str())
             .collect();
-        let touched = World {
-            touch: vec![
-                Touch::new(ObstacleId(0), [checked[checked.len() - 1]]),
-                Touch::new(ObstacleId(5), [checked[checked.len() / 2]]),
-            ],
-            ..scene(1.0)
-        };
+        let mut touched = scene(1.0);
+        let last = Touch::new([checked[checked.len() - 1]]);
+        touched[ObstacleId(0)].touch.push(last);
+        let middle = Touch::new([checked[checked.len() / 2]]);
+        touched[ObstacleId(5)].touch.push(middle);
         let scenes = [scene(1.0), World::default(), touched];
         let worlds = device.upload(&scenes).unwrap();
         let n = robot.dof();
@@ -1830,7 +1830,7 @@ mod tests {
             .collect();
         // Runs of three, so runs and chunks of eight cross.
         let item_world: Vec<WorldId> = (0..items).map(|i| WorldId(i / 3 % 3)).collect();
-        let clearances = device.clearance(&worlds, &item_world, &q).unwrap();
+        let clearances = device.clearance(&worlds, &item_world, &q, &[]).unwrap();
         let lanes: Vec<[f32; 2]> = clearances
             .iter()
             .map(|c| [c.world, c.self_collision])
@@ -2261,15 +2261,20 @@ mod tests {
             .filter(|&i| robot.sphere_ranges[i][1] > 0 && !robot.links[i].chain.is_empty())
             .map(|i| robot.links[i].name.as_str())
             .collect();
-        let guarded = World {
-            touch: vec![
-                Touch::guarded(ObstacleId(0), [checked[checked.len() - 1]], -0.025),
-                Touch::guarded(ObstacleId(1), [checked[checked.len() - 1]], 0.03),
-                Touch::guarded(ObstacleId(5), [checked[checked.len() / 2]], -0.02),
-                Touch::guarded(ObstacleId(6), [checked[checked.len() / 2]], 0.025),
-            ],
-            ..scene(1.0)
-        };
+        let mut guarded = scene(1.0);
+        let guards = [
+            (0, checked[checked.len() - 1], -0.025),
+            (1, checked[checked.len() - 1], 0.03),
+            (5, checked[checked.len() / 2], -0.02),
+            (6, checked[checked.len() / 2], 0.025),
+        ];
+        for (obstacle, link, clearance) in guards {
+            let touch = Touch {
+                clearance: Some(clearance),
+                ..Touch::new([link])
+            };
+            guarded[ObstacleId(obstacle)].touch.push(touch);
+        }
         let device = Device::cpu(&robot).unwrap();
         let worlds = device.upload(std::slice::from_ref(&guarded)).unwrap();
         let n = robot.dof();
@@ -2283,7 +2288,7 @@ mod tests {
             })
             .collect();
         let item_world = vec![WorldId(0); items];
-        let clearances = device.clearance(&worlds, &item_world, &q).unwrap();
+        let clearances = device.clearance(&worlds, &item_world, &q, &[]).unwrap();
         let lanes: Vec<[f32; 2]> = clearances
             .iter()
             .map(|c| [c.world, c.self_collision])
@@ -2304,7 +2309,7 @@ mod tests {
         let (mut kept, mut blocked) = (0, 0);
         // Also test positive margin (like RRT's 15 mm): negative guards bypass it while positive
         // guards take max(margin, c) and unguarded pairs enforce margin.
-        let unguarded_world = World::new(guarded.obstacles);
+        let unguarded_world = scene(1.0);
         let unguarded_worlds = device.upload(&[unguarded_world]).unwrap();
         let raw_exact = device
             .evaluate(&unguarded_worlds, &item_world, &q, &exact)

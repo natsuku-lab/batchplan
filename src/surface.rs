@@ -76,7 +76,7 @@ use crate::gripper::Gripper;
 use crate::robot::HandSphere;
 use crate::sdf::{DepthImage, RobotMask, SdfGrid};
 use crate::types::{Pose, Screw};
-use crate::world::Obstacle;
+use crate::world::{Obstacle, Shape};
 
 /// Points on the surfaces seen and the normals out of them, in one frame: what [`grasps_on`]
 /// finds grasps on.
@@ -2305,29 +2305,27 @@ const MOST_POINTS: f64 = 4.0 * crate::rest::MOST_CELLS as f64;
 /// passes through.
 fn estimated(shape: &Obstacle, step: f32) -> f64 {
     let (pi, step) = (std::f64::consts::PI, f64::from(step));
-    match *shape {
-        Obstacle::Cuboid { half_extents, .. } => {
+    match shape.shape {
+        Shape::Cuboid { half_extents } => {
             let h = half_extents.as_dvec3();
             8.0 * (h.x * h.y + h.y * h.z + h.z * h.x) / (step * step)
         }
-        Obstacle::Sphere { radius, .. } => 4.0 * pi * f64::from(radius).powi(2) / (step * step),
-        Obstacle::Cylinder {
+        Shape::Sphere { radius } => 4.0 * pi * f64::from(radius).powi(2) / (step * step),
+        Shape::Cylinder {
             radius,
             half_height,
-            ..
         } => {
             let r = f64::from(radius);
             2.0 * pi * r * (2.0 * f64::from(half_height) + r) / (step * step)
         }
-        Obstacle::Capsule {
+        Shape::Capsule {
             radius,
             half_length,
-            ..
         } => {
             let r = f64::from(radius);
             4.0 * pi * r * (f64::from(half_length) + r) / (step * step)
         }
-        Obstacle::Sdf { ref grid, .. } => {
+        Shape::Sdf { ref grid } => {
             let per_cell = f64::from(lattice_step(grid, step as f32).0);
             crossed(grid).count() as f64 * 3f64.sqrt() * per_cell * per_cell
         }
@@ -2337,12 +2335,12 @@ fn estimated(shape: &Obstacle, step: f32) -> f64 {
 /// Points over `shape`'s surface, no farther apart than `spacing` along it, each with the unit
 /// normal out of the shape, in the shape's world frame.
 fn on_shape(shape: &Obstacle, spacing: f32, out: &mut Vec<(Vec3, Vec3)>) {
-    let pose = shape.pose();
+    let (position, rotation) = (shape.pose.position, shape.shape_rotation());
     let mut push = |p: Vec3, n: Vec3| {
-        out.push((pose.position + pose.rotation * p, pose.rotation * n));
+        out.push((position + rotation * p, rotation * n));
     };
-    match *shape {
-        Obstacle::Cuboid { half_extents, .. } => {
+    match shape.shape {
+        Shape::Cuboid { half_extents } => {
             for (k, sign) in (0..3).flat_map(|k| [(k, -1.0), (k, 1.0)]) {
                 let (u, v) = ((k + 1) % 3, (k + 2) % 3);
                 let mut normal = Vec3::ZERO;
@@ -2356,11 +2354,10 @@ fn on_shape(shape: &Obstacle, spacing: f32, out: &mut Vec<(Vec3, Vec3)>) {
                 }
             }
         }
-        Obstacle::Sphere { radius, .. } => zone(radius, 0.0, 0.0..PI, spacing, &mut push),
-        Obstacle::Cylinder {
+        Shape::Sphere { radius } => zone(radius, 0.0, 0.0..PI, spacing, &mut push),
+        Shape::Cylinder {
             radius,
             half_height,
-            ..
         } => {
             side(radius, half_height, spacing, &mut push);
             for z in [-half_height, half_height] {
@@ -2371,16 +2368,15 @@ fn on_shape(shape: &Obstacle, spacing: f32, out: &mut Vec<(Vec3, Vec3)>) {
                 }
             }
         }
-        Obstacle::Capsule {
+        Shape::Capsule {
             radius,
             half_length,
-            ..
         } => {
             side(radius, half_length, spacing, &mut push);
             zone(radius, half_length, 0.0..FRAC_PI_2, spacing, &mut push);
             zone(radius, -half_length, FRAC_PI_2..PI, spacing, &mut push);
         }
-        Obstacle::Sdf { ref grid, .. } => on_grid(grid, spacing, &mut push),
+        Shape::Sdf { ref grid } => on_grid(grid, spacing, &mut push),
     }
 }
 

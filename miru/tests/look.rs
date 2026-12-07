@@ -4911,14 +4911,10 @@ fn a_bowl_in_a_lidless_box_stands_on_its_floor_with_room_beside_its_rim() {
         let free = own(Vec3::new(-room.x + 0.01, 0.0, thick + 0.04));
         let solids = scene.objects[open].shape.solids();
         let inside = |solid: &Obstacle| {
-            let Obstacle::Cuboid {
-                center,
-                half_extents,
-                rotation,
-            } = *solid
-            else {
+            let batchplan::Shape::Cuboid { half_extents } = solid.shape else {
                 panic!("a solid that is no box: {solid:?}");
             };
+            let (center, rotation) = (solid.pose.position, solid.pose.rotation);
             ((rotation.inverse() * (free - center)).abs() - half_extents).max_element() < 0.0
         };
         assert!(
@@ -4931,14 +4927,10 @@ fn a_bowl_in_a_lidless_box_stands_on_its_floor_with_room_beside_its_rim() {
 /// Whether `point` lies inside one of `shape`'s solids, each a box.
 fn in_solids(shape: &Shape, point: Vec3) -> bool {
     shape.solids().iter().any(|solid| {
-        let Obstacle::Cuboid {
-            center,
-            half_extents,
-            rotation,
-        } = *solid
-        else {
+        let batchplan::Shape::Cuboid { half_extents } = solid.shape else {
             panic!("a solid that is no box: {solid:?}");
         };
+        let (center, rotation) = (solid.pose.position, solid.pose.rotation);
         ((rotation.inverse() * (point - center)).abs() - half_extents).max_element() < 0.0
     })
 }
@@ -5175,22 +5167,21 @@ fn depth_in_solids(scene: &Scene, point: Vec3) -> f32 {
         .flat_map(|object| object.shape.solids());
     #[expect(
         clippy::wildcard_enum_match_arm,
-        reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+        reason = "`Shape` is non-exhaustive: a match on it outside its crate needs a wildcard"
     )]
-    let depth = solids.map(|solid| match solid {
-        Obstacle::Cuboid {
-            center,
-            half_extents,
-            rotation,
-        } => -((rotation.inverse() * (point - center)).abs() - half_extents).max_element(),
-        Obstacle::Cylinder {
-            center,
-            radius,
-            half_height,
-            ..
-        } => (radius - (point - center).truncate().length())
-            .min(half_height - (point.z - center.z).abs()),
-        _ => panic!("a solid these tests do not know: {solid:?}"),
+    let depth = solids.map(|solid| {
+        let (center, rotation) = (solid.pose.position, solid.pose.rotation);
+        match solid.shape {
+            batchplan::Shape::Cuboid { half_extents } => {
+                -((rotation.inverse() * (point - center)).abs() - half_extents).max_element()
+            }
+            batchplan::Shape::Cylinder {
+                radius,
+                half_height,
+            } => (radius - (point - center).truncate().length())
+                .min(half_height - (point.z - center.z).abs()),
+            _ => panic!("a solid these tests do not know: {solid:?}"),
+        }
     });
     depth.fold(0.0, f32::max)
 }
@@ -6760,15 +6751,12 @@ fn a_step_is_open_over_its_lower_part_and_a_post_a_notch_or_a_tilt_opens_nothing
     let solids = step.shape.solids();
     #[expect(
         clippy::wildcard_enum_match_arm,
-        reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+        reason = "`Shape` is non-exhaustive: a match on it outside its crate needs a wildcard"
     )]
     let holds = |point: Vec3| {
-        solids.iter().any(|solid| match *solid {
-            Obstacle::Cuboid {
-                center,
-                half_extents,
-                rotation,
-            } => {
+        solids.iter().any(|solid| match solid.shape {
+            batchplan::Shape::Cuboid { half_extents } => {
+                let (center, rotation) = (solid.pose.position, solid.pose.rotation);
                 let at = rotation.inverse() * (point - center);
                 (at.abs() - half_extents).max_element() <= 0.002
             }

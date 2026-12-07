@@ -7,7 +7,7 @@ use batchplan::{
 };
 use glam::Vec3;
 
-use crate::error::{Result, ensure_input};
+use crate::error::{Result, ensure_input, input};
 use crate::{GripWorlds, Gripped, Of, Planned};
 
 /// A measured point the fingers should close on, or a caller-specified neighborhood.
@@ -69,11 +69,11 @@ pub struct GripCandidate<'a> {
     pub index: usize,
     /// Original grasp, including its finger opening in meters.
     pub candidate: &'a Grasp,
-    /// The owner of each obstacle in the projection, in world order.
+    /// The owner of each obstacle in the projection, by its id (`of[id.0]`).
     pub of: &'a [Of],
-    /// The projected world's touches, which `configure` may add the cell's own to, such as a
-    /// mounted robot's base on its table.
-    pub touches: &'a mut Vec<Touch>,
+    /// Touches `configure` may add to obstacles of the projected world, each with the obstacle it
+    /// is added to: the cell's own, such as a mounted robot's base on its table. Empty at first.
+    pub touches: &'a mut Vec<(ObstacleId, Touch)>,
     split: &'a Gripped,
     world: WorldId,
     gripper: &'a Gripper,
@@ -230,7 +230,7 @@ impl GripTask for Pull {}
 
 mod sealed {
     use super::{
-        Device, GripCandidate, Gripped, Hold, ObstacleId, Pick, Planned, Pull, Result, TaskFailure,
+        Device, GripCandidate, Gripped, Hold, Pick, Planned, Pull, Result, TaskFailure,
         TaskOptions, TaskPlan, Turn, Worlds,
     };
 
@@ -271,18 +271,10 @@ mod sealed {
                 && self.body == c.split.body
         }
         fn lift(&self, split: &Gripped) -> Result<Option<Planned>> {
-            let body = split.body.as_ref().expect("split picks have a body");
-            let of = split
-                .scene
-                .of
-                .iter()
-                .enumerate()
-                .filter(|(k, _)| *k != split.part.0 && !body.other_parts.contains(&ObstacleId(*k)))
-                .map(|(_, of)| *of)
-                .collect();
+            // The lift's world keeps the split's ids, and so what each stands for.
             Ok(Some(Planned {
                 world: self.lift_world(&split.scene.world)?,
-                of,
+                of: split.scene.of.clone(),
             }))
         }
     }
@@ -407,7 +399,7 @@ impl GripWorlds<'_> {
                     continue;
                 };
                 let world = WorldId(batch.len());
-                let mut touches = std::mem::take(&mut split.scene.world.touch);
+                let mut touches = vec![];
                 let mut c = GripCandidate {
                     index,
                     candidate,
@@ -422,7 +414,16 @@ impl GripWorlds<'_> {
                     task.matches(&c),
                     "grip task {index} changed the source hand, world, grasp or collision body"
                 );
-                split.scene.world.touch = touches;
+                for (id, touch) in touches {
+                    let obstacle = split.scene.world.get_mut(id);
+                    let obstacle = obstacle.ok_or_else(|| {
+                        input!(
+                            "grip task {index} lets obstacle {} be touched, which its world lacks",
+                            id.0
+                        )
+                    })?;
+                    obstacle.touch.push(touch);
+                }
                 tasks.push(task);
                 batch.push((index, *candidate, split));
                 if batch.len() == search.batch {
@@ -451,10 +452,8 @@ impl GripWorlds<'_> {
                                 plans.pop().expect("a successful single grasp has one plan");
                             plan.candidate = index;
                             let mut contact = grip.scene.clone();
-                            contact.world.touch.push(Touch::new(
-                                grip.part,
-                                self.device.robot().finger_links(self.gripper.hand()),
-                            ));
+                            let fingers = self.device.robot().finger_links(self.gripper.hand());
+                            contact.world[grip.part].touch.push(Touch::new(fingers));
                             let lift = task.lift(&grip)?;
                             result.plans.push(GripPlan {
                                 grasp,

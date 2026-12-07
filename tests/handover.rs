@@ -13,8 +13,8 @@ use std::sync::LazyLock;
 use batchplan::{
     CollisionModel, CollisionWeights, Contact, Device, Frame, Gripper, GripperCalibration, Hand,
     Handover, Held, MeetingOptions, Obstacle, ObstacleId, Pick, Pose, Robot, RobotOptions,
-    RobotPart, ShapeGraspOptions, SphereOptions, TaskOptions, TaskPlan, TaskStep, ToolPathStop,
-    Trajectory, World, WorldId, WorldPart, Worlds,
+    RobotPart, Shape, ShapeGraspOptions, SphereOptions, TaskOptions, TaskPlan, TaskStep,
+    ToolPathStop, Trajectory, World, WorldId, WorldPart, Worlds,
 };
 use glam::{Quat, Vec2, Vec3};
 
@@ -35,11 +35,13 @@ fn hand() -> &'static Gripper {
 fn table_and_bar(robot: &Robot, half: Vec3) -> (Obstacle, Obstacle) {
     let hand = robot.ee_pose(robot.default_q(), Hand(0)).position;
     let table = Obstacle::cuboid(Vec3::new(0.3, 0.0, -0.02), Vec3::new(0.6, 0.9, 0.02));
-    let bar = Obstacle::Cuboid {
-        center: Vec3::new(hand.x + 0.2, hand.y, half.z),
-        half_extents: half,
-        rotation: Quat::from_rotation_z(FRAC_PI_2),
-    };
+    let bar = Obstacle::new(
+        Shape::Cuboid { half_extents: half },
+        Pose::new(
+            Vec3::new(hand.x + 0.2, hand.y, half.z),
+            Quat::from_rotation_z(FRAC_PI_2),
+        ),
+    );
     (table, bar)
 }
 
@@ -344,12 +346,7 @@ fn round_objects_are_grasped_toward_their_ends_above_the_floor() {
             "grasp {k}: {shift}"
         );
     }
-    let can = Obstacle::Cylinder {
-        center: Vec3::new(0.4, 0.0, 0.1),
-        radius: 0.02,
-        half_height: 0.1,
-        rotation: Quat::IDENTITY,
-    };
+    let can = Obstacle::cylinder(Vec3::new(0.4, 0.0, 0.1), 0.02, 0.1);
     let middle = batchplan::grasps(&can, hand(), &ShapeGraspOptions::default()).unwrap();
     let ends = ShapeGraspOptions {
         along: 0.75,
@@ -379,7 +376,7 @@ fn round_objects_are_grasped_toward_their_ends_above_the_floor() {
         ..ShapeGraspOptions::default()
     };
     for g in batchplan::grasps(&can, hand(), &floor).unwrap() {
-        let frame = can.pose().mul_pose(g).position;
+        let frame = can.pose.mul_pose(g).position;
         assert!(frame.z >= 0.005 - 1e-5, "above the floor: {frame}");
     }
 }

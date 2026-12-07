@@ -3,7 +3,7 @@
 
 use glam::{Mat3, Quat, Vec2, Vec3, Vec3A};
 
-use crate::world::{self, Obstacle};
+use crate::world::{self, Obstacle, Shape as Solid};
 
 /// A convex shape whose middle is its frame's origin.
 #[derive(Clone, Copy, Debug)]
@@ -19,20 +19,18 @@ pub(super) enum Shape {
 
 impl Shape {
     pub(super) fn of(object: &Obstacle) -> Self {
-        match *object {
-            Obstacle::Cuboid { half_extents, .. } => Shape::Cuboid(half_extents),
-            Obstacle::Sphere { radius, .. } => Shape::Sphere(radius),
-            Obstacle::Cylinder {
+        match object.shape {
+            Solid::Cuboid { half_extents } => Shape::Cuboid(half_extents),
+            Solid::Sphere { radius } => Shape::Sphere(radius),
+            Solid::Cylinder {
                 radius,
                 half_height,
-                ..
             } => Shape::Cylinder(radius, half_height),
-            Obstacle::Capsule {
+            Solid::Capsule {
                 radius,
                 half_length,
-                ..
             } => Shape::Capsule(radius, half_length),
-            Obstacle::Sdf { .. } => unreachable!("distance grids are refused before"),
+            Solid::Sdf { .. } => unreachable!("distance grids are refused before"),
         }
     }
 
