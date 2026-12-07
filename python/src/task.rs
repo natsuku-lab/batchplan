@@ -631,6 +631,11 @@ pub(crate) enum TaskStep {
 
 #[pymethods]
 impl TaskStep {
+    /// The step in words, as batchplan prints it: `"the move in"` for `Approach`.
+    fn __str__(&self) -> String {
+        self.rust().to_string()
+    }
+
     /// The step's name, as `TaskStep.Reach` is `"Reach"`.
     #[getter]
     fn name(&self) -> &'static str {
@@ -843,6 +848,11 @@ impl CandidateStop {
     #[getter]
     fn pulled(&self) -> Option<f64> {
         self.0.pulled.map(field::shortest)
+    }
+
+    /// Where it stopped and why, in words, as batchplan prints it.
+    fn __str__(&self) -> String {
+        self.0.to_string()
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {

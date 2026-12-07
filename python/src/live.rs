@@ -141,6 +141,11 @@ pub(crate) enum FollowStatus {
 
 #[pymethods]
 impl FollowStatus {
+    /// What the follower did, in words, as batchplan prints it.
+    fn __str__(&self, py: Python<'_>) -> PyResult<String> {
+        Ok(self.native(py)?.to_string())
+    }
+
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         Ok(match self {
             Self::Following() => "FollowStatus.Following()".to_owned(),
@@ -166,6 +171,29 @@ impl FollowStatus {
 }
 
 impl FollowStatus {
+    /// The status as batchplan has it.
+    fn native(&self, py: Python<'_>) -> PyResult<batchplan::FollowStatus> {
+        Ok(match self {
+            Self::Following() => batchplan::FollowStatus::Following,
+            Self::Replanned { at, trajectory } => batchplan::FollowStatus::Replanned {
+                at: field::narrow(*at),
+                trajectory: Field::from_py(trajectory.bind(py))?,
+            },
+            Self::Stopping { contacts } => batchplan::FollowStatus::Stopping {
+                contacts: Field::from_py(contacts.bind(py))?,
+            },
+            Self::Collides { at, contacts } => batchplan::FollowStatus::Collides {
+                at: field::narrow(*at),
+                contacts: Field::from_py(contacts.bind(py))?,
+            },
+            Self::Arrived() => batchplan::FollowStatus::Arrived,
+            Self::Blocked() => batchplan::FollowStatus::Blocked,
+            Self::Reanchored { off } => batchplan::FollowStatus::Reanchored {
+                off: field::narrow(*off),
+            },
+        })
+    }
+
     fn new(py: Python<'_>, s: &batchplan::FollowStatus) -> PyResult<Self> {
         Ok(match s {
             batchplan::FollowStatus::Following => Self::Following(),
@@ -368,6 +396,30 @@ pub(crate) enum ServoStatus {
 
 #[pymethods]
 impl ServoStatus {
+    /// What the step did, in words, as batchplan prints it.
+    fn __str__(&self) -> String {
+        let clearance = |c: f64| {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "the clearance came from an f32, which it gives back exactly"
+            )]
+            let c = c as f32;
+            c
+        };
+        match *self {
+            Self::Normal() => batchplan::ServoStatus::Normal,
+            Self::Slowing { clearance: c } => batchplan::ServoStatus::Slowing {
+                clearance: clearance(c),
+            },
+            Self::Halted { clearance: c } => batchplan::ServoStatus::Halted {
+                clearance: clearance(c),
+            },
+            Self::Arrived() => batchplan::ServoStatus::Arrived,
+            Self::Stalled() => batchplan::ServoStatus::Stalled,
+        }
+        .to_string()
+    }
+
     fn __repr__(&self) -> String {
         match self {
             Self::Normal() => "ServoStatus.Normal()".to_owned(),

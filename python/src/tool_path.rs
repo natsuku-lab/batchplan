@@ -1,7 +1,7 @@
 //! Moving a hand along a path of poses.
 
 use batchplan::glam::Vec3;
-use pyo3::exceptions::{PyIndexError, PyTypeError};
+use pyo3::exceptions::PyIndexError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
@@ -244,8 +244,37 @@ pub(crate) enum ToolPathStop {
     Jump { at: Py<PyAny> },
 }
 
+impl ToolPathStop {
+    /// The stop as batchplan has it.
+    fn native(&self, py: Python<'_>) -> PyResult<batchplan::ToolPathStop> {
+        Ok(match self {
+            Self::Unreachable {
+                at,
+                waypoint,
+                hands,
+            } => batchplan::ToolPathStop::Unreachable {
+                at: Field::from_py(at.bind(py))?,
+                waypoint: *waypoint,
+                hands: HandResidual::native(hands.bind(py))?,
+            },
+            Self::Collision { at, contacts } => batchplan::ToolPathStop::Collision {
+                at: Field::from_py(at.bind(py))?,
+                contacts: Field::from_py(contacts.bind(py))?,
+            },
+            Self::Jump { at } => batchplan::ToolPathStop::Jump {
+                at: Field::from_py(at.bind(py))?,
+            },
+        })
+    }
+}
+
 #[pymethods]
 impl ToolPathStop {
+    /// The stop in words, as batchplan prints it.
+    fn __str__(&self, py: Python<'_>) -> PyResult<String> {
+        Ok(self.native(py)?.to_string())
+    }
+
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         Ok(match self {
             Self::Unreachable {
@@ -293,10 +322,8 @@ impl Field for batchplan::ToolPathStop {
         };
         mirror.into_bound_py_any(py)
     }
-    fn from_py(_: &Bound<'_, PyAny>) -> PyResult<Self> {
-        Err(PyTypeError::new_err(
-            "stops are what batchplan reports, not something to pass it",
-        ))
+    fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        value.cast::<ToolPathStop>()?.get().native(value.py())
     }
 }
 

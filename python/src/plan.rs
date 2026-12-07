@@ -324,6 +324,11 @@ pub(crate) enum PlanFailure {
 
 #[pymethods]
 impl PlanFailure {
+    /// The failure in words, as batchplan prints it.
+    fn __str__(&self, py: Python<'_>) -> PyResult<String> {
+        Ok(self.native(py)?.to_string())
+    }
+
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         Ok(match self {
             Self::StartCollides { contacts } => {
@@ -352,6 +357,24 @@ impl PlanFailure {
 }
 
 impl PlanFailure {
+    /// The failure as batchplan has it.
+    fn native(&self, py: Python<'_>) -> PyResult<batchplan::PlanFailure> {
+        Ok(match self {
+            Self::StartCollides { contacts } => batchplan::PlanFailure::StartCollides {
+                contacts: Field::from_py(contacts.bind(py))?,
+            },
+            Self::GoalCollides { contacts } => batchplan::PlanFailure::GoalCollides {
+                contacts: Field::from_py(contacts.bind(py))?,
+            },
+            Self::GoalUnreachable { hands } => batchplan::PlanFailure::GoalUnreachable {
+                hands: HandResidual::native(hands.bind(py))?,
+            },
+            Self::NoPath() => batchplan::PlanFailure::NoPath,
+            Self::NoSpline() => batchplan::PlanFailure::NoSpline,
+            Self::OutOfTime() => batchplan::PlanFailure::OutOfTime,
+        })
+    }
+
     fn new(py: Python<'_>, f: &batchplan::PlanFailure) -> PyResult<Self> {
         Ok(match f {
             batchplan::PlanFailure::StartCollides { contacts } => Self::StartCollides {

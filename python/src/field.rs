@@ -66,17 +66,21 @@ pub(crate) fn shortest(x: f32) -> f64 {
         .expect("an f32's decimal form, `inf` and `NaN` included, parses as an f64")
 }
 
+/// The f32 nearest `x`: what a float from Python, or one `shortest` gave it, means to batchplan.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "batchplan computes in f32; the nearest f32 is the value meant"
+)]
+pub(crate) fn narrow(x: f64) -> f32 {
+    x as f32
+}
+
 impl Field for f32 {
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         shortest(*self).into_bound_py_any(py)
     }
     fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let x: f64 = value.extract()?;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "batchplan computes in f32; the nearest f32 is the value meant"
-        )]
-        Ok(x as f32)
+        Ok(narrow(value.extract()?))
     }
 }
 

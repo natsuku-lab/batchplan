@@ -455,9 +455,7 @@ def excludes(pair, rng):
             if links in excluded:
                 listed += 1
                 if listed <= SHOWN:
-                    report.failures.append(
-                        f"{tuple(links)} is excluded and listed at {c.distance:.4f} m"
-                    )
+                    report.failures.append(f"listed although excluded: {c}")
     if listed > SHOWN:
         report.failures.append(f"... {listed} listings of excluded pairs in all")
     report.counts.update(near=near, listed=listed)

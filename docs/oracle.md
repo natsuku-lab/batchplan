@@ -79,10 +79,9 @@ for hand in range(o.robot.hands):
     goals.append(bp.Pose(pose.position + [0, 0, -0.025], pose.rotation))
 problem = bp.PlanProblem(0, start, goals)
 bounded = problem.with_vertical_approach(o.robot, half_width=0.003, tilt=0.1, twist=0.1)
-plans = bp.plan(o.device, o.upload(o.world()), [bounded])
-path = plans.best(0)
-if path is None:
-    raise RuntimeError(plans.failures[0])
+path = bp.plan(o.device, o.upload(o.world()), [bounded])[0]
+if isinstance(path, bp.PlanFailure):
+    raise RuntimeError(str(path))
 o.execute(bp.Trajectory(o.robot, path))
 ```
 

@@ -145,11 +145,17 @@ def test_a_start_in_collision_names_what_it_touches(ur5e_robot):
     goal = ur5e_robot.default_q.copy()
     goal[0] += 1.0
     failure = bp.plan(device, worlds, [bp.PlanProblem(0, ur5e_robot.default_q, goal)])[0]
-    assert isinstance(failure, bp.PlanFailure.StartCollides)
-    contact = failure.contacts[0]
-    assert isinstance(contact, bp.Contact.World)
+    match failure:
+        case bp.PlanFailure.StartCollides(
+            contacts=[bp.Contact.World(part=bp.RobotPart.Link(name=link)) as contact, *_]
+        ):
+            assert link.startswith("wrist"), contact
+        case other:
+            pytest.fail(f"the start is in the block: {other!r}")
     assert contact.against == bp.WorldPart.Obstacle(1) and contact.distance < 0
-    assert contact.part.name.startswith("wrist"), contact
+    # In words, as Rust prints them: the nearest contact first.
+    assert str(contact).startswith(f"{link} is "), str(contact)
+    assert str(failure).startswith(f"the start collides: {contact}"), str(failure)
     assert str(contact.distance) == str(np.float32(contact.distance)), "f32 as written"
     backward = bp.plan(device, worlds, [bp.PlanProblem(0, goal, ur5e_robot.default_q)])[0]
     assert isinstance(backward, bp.PlanFailure.GoalCollides), backward

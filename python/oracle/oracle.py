@@ -43,21 +43,20 @@ class Refused(Exception):
 
 
 def explain(failure: bp.TaskFailure) -> str:
-    """What a task's candidates stopped at, by step, and the contacts that stopped them most."""
-    steps: dict[str, int] = {}
+    """The failure as the library says it, and the contacts that stopped its candidates most."""
     pairs: dict[str, int] = {}
     for stop in failure.candidates:
-        key = f"{stop.step.name}: {type(stop.why).__name__ if stop.why else 'no path'}"
-        steps[key] = steps.get(key, 0) + 1
-        contacts = stop.why.contacts if isinstance(stop.why, bp.ToolPathStop.Collision) else ()
-        for contact in contacts[:2]:
-            if isinstance(contact, bp.Contact.World):
-                pair = f"{contact.part!r}/{contact.against!r}"
-            else:
-                pair = "/".join(repr(part) for part in contact.parts)
+        if not isinstance(stop.why, bp.ToolPathStop.Collision):
+            continue
+        for contact in stop.why.contacts[:2]:
+            match contact:
+                case bp.Contact.World(part=part, against=against):
+                    pair = f"{part} against {against}"
+                case bp.Contact.SelfCollision(parts=(one, other)):
+                    pair = f"{one} against {other}"
             pairs[pair] = pairs.get(pair, 0) + 1
     common = sorted(pairs.items(), key=lambda item: -item[1])[:6]
-    return f"stops {steps}; contacts {dict(common)}"
+    return f"{failure}; contacts {dict(common)}"
 
 
 class Oracle:
@@ -403,7 +402,7 @@ class Oracle:
         worlds = self.upload(world)
         outcome = self.timed(bp.pick, self.device, worlds, [task])[0]
         if isinstance(outcome, bp.TaskFailure):
-            raise Refused(f"pick {name}: {outcome}; {explain(outcome)}")
+            raise Refused(f"pick {name}: {explain(outcome)}")
         plan = outcome[0] if choose is None else choose(outcome)
         allowed = self.contact_pairs(hand, name)
         self.execute(plan.transit)
@@ -487,7 +486,7 @@ class Oracle:
         )
         outcome = self.timed(bp.place, self.device, worlds, [task])[0]
         if isinstance(outcome, bp.TaskFailure):
-            raise Refused(f"place {name}: {outcome}; {explain(outcome)}")
+            raise Refused(f"place {name}: {explain(outcome)}")
         plan = outcome[0]
         allowed = self.contact_pairs(hand, name)
         if onto is not None:

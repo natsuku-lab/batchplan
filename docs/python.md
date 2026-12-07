@@ -49,18 +49,19 @@ for i, path in enumerate(plans):  # one answer per problem: its path, or why it 
 
 ## How it maps to Rust
 
-The names are Rust's: `Robot.load`, `Device.upload`, `solve_ik`, `IkResult.best`, `plan`, `PlanResult.solved`, `pick`, `follow`. [The API page](api.md) lists them by task, and each guide explains what they do. What differs:
+The names are Rust's: `Robot.load`, `Device.upload`, `solve_ik`, `plan`, `pick`, `follow`, `IkSolutions.best`. [The API page](api.md) lists them by task, and each guide explains what they do. What differs:
 
 - **Values are frozen.** Poses, obstacles, worlds, problems and options can't change in place: `options.replace(seeds=4)` returns a copy with a field changed, as Rust's struct update syntax does, `options.check()` raises the `InputError` a call would for them, and `world.without(i)` is Rust's `World::remove` on a copy. Constructors take the fields Rust's `new` does, and any others by keyword: `bp.PlanProblem(0, start, goal, hold=[0])`, `bp.PlanOptions(seeds=2)`. Defaults are Rust's.
-- **Arrays come out read-only.** Configurations, control points `(points, dof)` and per-seed results `(problems, seeds, ...)` are NumPy arrays, `float32` (`bool` for flags such as `success` and `valid`); copy one to change it. Anything array-like goes in. A result builds each array once, so reading `result.q[i]` in a loop costs nothing more.
+- **Arrays come out read-only.** Configurations and control points `(points, dof)` are NumPy arrays, `float32`; copy one to change it. Anything array-like goes in.
+- **A result is a sequence of answers, one per problem:** `result[i]`, `len(result)`, `for answer in result`. A plan's answer is its path, control points `(points, dof)`, or its `PlanFailure`; IK's an `IkSolutions` (`best`, `nearest(q)`, its solutions as it iterates) or `None`, why being `ik_failures(device, worlds, problems, result)`; a tool path's a `Followed` (`path`, `fraction`, `stopped`); a join's a `Joined`; a task's a tuple of `TaskPlan` or its `TaskFailure`. `result.seeds(i)` lists a plan's or IK's seeds (`Planned`, `IkSeed`).
 - **A name Python reserves ends in an underscore:** `Release.from_(rest)` is Rust's `Release::from(&rest)`.
 - **What Rust calls through its module is in a submodule:** `bp.datagen.demonstrations`, `bp.npy.export`, `bp.lerobot.export`, `bp.sdf.on_shapes`.
 - **Rotations are unit quaternions, scalar last:** `(x, y, z, w)`, as ROS, SciPy and glam order them. For one ordered scalar first, as MuJoCo's `xquat` is, `bp.Pose(position, (w, x, y, z), scalar_first=True)` takes it and `pose.rotation_scalar_first` gives it back.
 - **Poses compose and invert:** `a.mul_pose(b)` is `a` followed by `b` in `a`'s frame, and `a.inverse()` undoes it, so a grasp of an object is `object.inverse().mul_pose(hand)` and where a hold has the object is `hand.mul_pose(grasp.inverse())`. `pose.is_unit()` says whether a call will take it.
 - **A plan's goal is a configuration or poses:** an array, a `Pose` for a one-handed robot, or a `Pose` or `None` per hand, as Rust's `Goal` is. `problem.goal` gives poses back as that tuple. An `IkProblem` takes its targets the same way, positionally or as `targets=`: `bp.IkProblem(0, (left, right))`.
 - **No-argument accessors are properties:** `robot.dof`, `robot.default_q`, `robot.collision_model`, `trajectory.duration`, `device.name`. Where the Rust guides write `robot.collision_model()`, Python reads `robot.collision_model`; calling it raises `TypeError`. Calls that do work keep their parentheses: `robot.qualify()`, `device.warmup()`.
-- **Sequences come out as tuples, and maps as read-only views:** `world.obstacles`, `result.failures`, `result.solved()`, `bp.grasps(...)`, a task's plans, `options.lock_joints`.
-- **Failures and contacts are classes per kind,** for `isinstance` or `match`: `bp.PlanFailure.StartCollides(contacts)`, `bp.Contact.World(link, obstacle, distance)`, `bp.ToolPathStop.Collision(at)`.
+- **Sequences come out as tuples, and maps as read-only views:** `world.obstacles`, `bp.grasps(...)`, a task's plans, `options.lock_joints`.
+- **Failures, statuses and contacts are classes per kind,** for `isinstance` or `match`, and `str()` gives the words Rust's `Display` does: `case bp.PlanFailure.StartCollides(contacts=contacts)`, `bp.Contact.World(part, against, distance)` with a `RobotPart` (`Link(name)`, `Held(hand)`) and a `WorldPart` (`Obstacle(index)`, ...), `bp.ToolPathStop.Collision(at, contacts)`. A link's name goes in where a `RobotPart` is taken.
 
 ## Picking up and setting down
 

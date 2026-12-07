@@ -300,28 +300,48 @@ impl IkSeed {
 /// `PoseTolerance`, both errors count the slack of its bands and the whole of its free axes, so a
 /// hand within its bands can read far from its target: `converged` is the test, each constrained
 /// axis within its band to the IK's tolerances.
-#[pyclass(module = "batchplan", frozen, get_all)]
-pub(crate) struct HandResidual {
-    /// Index in the robot's end effectors.
-    hand: usize,
-    /// The target of the frame measured: the hand's IK frame, or its tool offset where one is
-    /// given. On a tool path, interpolated between its waypoints.
-    target: crate::world::Pose,
-    /// Euclidean position error in meters over all axes.
-    position_error: f32,
-    /// Angular distance in radians over all axes.
-    rotation_error: f32,
-    /// Whether the constrained axes meet the IK's tolerances: on a tool path, for a tracked hand,
-    /// whether it could have taken the step.
-    converged: bool,
-}
+#[pyclass(module = "batchplan", frozen)]
+pub(crate) struct HandResidual(batchplan::HandResidual);
 
 #[pymethods]
 impl HandResidual {
+    /// Index in the robot's end effectors.
+    #[getter]
+    fn hand(&self) -> usize {
+        self.0.hand.0
+    }
+
+    /// The target of the frame measured: the hand's IK frame, or its tool offset where one is
+    /// given. On a tool path, interpolated between its waypoints.
+    #[getter]
+    fn target(&self) -> crate::world::Pose {
+        crate::world::Pose(self.0.target)
+    }
+
+    /// Euclidean position error in meters over all axes.
+    #[getter]
+    fn position_error(&self) -> f32 {
+        self.0.position_error
+    }
+
+    /// Angular distance in radians over all axes.
+    #[getter]
+    fn rotation_error(&self) -> f32 {
+        self.0.rotation_error
+    }
+
+    /// Whether the constrained axes meet the IK's tolerances: on a tool path, for a tracked hand,
+    /// whether it could have taken the step.
+    #[getter]
+    fn converged(&self) -> bool {
+        self.0.converged
+    }
+
     fn __repr__(&self) -> String {
+        let h = &self.0;
         format!(
             "HandResidual(hand={}, position_error={}, rotation_error={}, converged={})",
-            self.hand, self.position_error, self.rotation_error, self.converged
+            h.hand.0, h.position_error, h.rotation_error, h.converged
         )
     }
 }
@@ -332,14 +352,13 @@ impl HandResidual {
         py: Python<'_>,
         hands: &[batchplan::HandResidual],
     ) -> PyResult<Py<PyTuple>> {
-        let hands = hands.iter().map(|h| Self {
-            hand: h.hand.0,
-            target: crate::world::Pose(h.target),
-            position_error: h.position_error,
-            rotation_error: h.rotation_error,
-            converged: h.converged,
-        });
-        Ok(PyTuple::new(py, hands)?.unbind())
+        Ok(PyTuple::new(py, hands.iter().cloned().map(Self))?.unbind())
+    }
+
+    /// The hands of `tuple` as batchplan has them.
+    pub(crate) fn native(tuple: &Bound<'_, PyTuple>) -> PyResult<Vec<batchplan::HandResidual>> {
+        let hands = tuple.iter().map(|h| Ok(h.cast::<Self>()?.get().0.clone()));
+        hands.collect()
     }
 }
 
@@ -373,8 +392,34 @@ pub(crate) enum IkFailure {
     },
 }
 
+impl IkFailure {
+    /// The failure as batchplan has it.
+    fn native(&self, py: Python<'_>) -> PyResult<batchplan::IkFailure> {
+        Ok(match self {
+            Self::Unreachable { hands } => batchplan::IkFailure::Unreachable {
+                hands: HandResidual::native(hands.bind(py))?,
+            },
+            Self::Collides { contacts } => batchplan::IkFailure::Collides {
+                contacts: Field::from_py(contacts.bind(py))?,
+            },
+            Self::ReachedWithoutPush {
+                hands,
+                configuration,
+            } => batchplan::IkFailure::ReachedWithoutPush {
+                hands: HandResidual::native(hands.bind(py))?,
+                configuration: field::floats(configuration.bind(py))?,
+            },
+        })
+    }
+}
+
 #[pymethods]
 impl IkFailure {
+    /// The failure in words, as batchplan prints it.
+    fn __str__(&self, py: Python<'_>) -> PyResult<String> {
+        Ok(self.native(py)?.to_string())
+    }
+
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         Ok(match self {
             Self::Unreachable { hands } => {

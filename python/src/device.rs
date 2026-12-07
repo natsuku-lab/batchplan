@@ -1,6 +1,6 @@
 //! Devices, the worlds uploaded to them, and the contacts and clearances they measure.
 
-use pyo3::exceptions::{PyIndexError, PyTypeError};
+use pyo3::exceptions::PyIndexError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
@@ -46,10 +46,25 @@ pub(crate) enum RobotPart {
 
 #[pymethods]
 impl RobotPart {
+    /// The part in words, as batchplan prints it: a link's name, or what a hand holds.
+    fn __str__(&self) -> String {
+        self.native().to_string()
+    }
+
     fn __repr__(&self) -> String {
         match self {
             Self::Link { name } => format!("RobotPart.Link({name:?})"),
             Self::Held { hand } => format!("RobotPart.Held({hand})"),
+        }
+    }
+}
+
+impl RobotPart {
+    /// The part as batchplan has it.
+    fn native(&self) -> batchplan::RobotPart {
+        match self {
+            Self::Link { name } => batchplan::RobotPart::Link(name.clone()),
+            Self::Held { hand } => batchplan::RobotPart::Held(batchplan::Hand(*hand)),
         }
     }
 }
@@ -67,10 +82,7 @@ impl Field for batchplan::RobotPart {
         if let Ok(name) = value.extract::<String>() {
             return Ok(batchplan::RobotPart::Link(name));
         }
-        Ok(match value.cast::<RobotPart>()?.get() {
-            RobotPart::Link { name } => batchplan::RobotPart::Link(name.clone()),
-            RobotPart::Held { hand } => batchplan::RobotPart::Held(batchplan::Hand(*hand)),
-        })
+        Ok(value.cast::<RobotPart>()?.get().native())
     }
 }
 
@@ -95,6 +107,11 @@ pub(crate) enum WorldPart {
 
 #[pymethods]
 impl WorldPart {
+    /// What it is in words, as batchplan prints it.
+    fn __str__(&self) -> String {
+        self.native().to_string()
+    }
+
     fn __repr__(&self) -> String {
         match self {
             Self::Obstacle { index } => format!("WorldPart.Obstacle({index})"),
@@ -113,6 +130,18 @@ impl WorldPart {
             batchplan::WorldPart::Object { part } => Self::Object { part },
             batchplan::WorldPart::Rider(index) => Self::Rider { index },
             batchplan::WorldPart::OntoRider(index) => Self::OntoRider { index },
+        }
+    }
+
+    /// The part as batchplan has it.
+    fn native(&self) -> batchplan::WorldPart {
+        match *self {
+            Self::Obstacle { index } => {
+                batchplan::WorldPart::Obstacle(batchplan::ObstacleId(index))
+            }
+            Self::Object { part } => batchplan::WorldPart::Object { part },
+            Self::Rider { index } => batchplan::WorldPart::Rider(index),
+            Self::OntoRider { index } => batchplan::WorldPart::OntoRider(index),
         }
     }
 }
@@ -152,15 +181,36 @@ impl Field for batchplan::Contact {
         };
         mirror.into_bound_py_any(py)
     }
-    fn from_py(_: &Bound<'_, PyAny>) -> PyResult<Self> {
-        Err(PyTypeError::new_err(
-            "contacts are what batchplan reports, not something to pass it",
-        ))
+    fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let py = value.py();
+        Ok(match value.cast::<Contact>()?.get() {
+            Contact::World {
+                part,
+                against,
+                distance,
+            } => batchplan::Contact::World {
+                part: Field::from_py(part.bind(py))?,
+                against: against.bind(py).cast::<WorldPart>()?.get().native(),
+                distance: field::narrow(*distance),
+            },
+            Contact::SelfCollision { parts, distance } => {
+                let (a, b): (Bound<'_, PyAny>, Bound<'_, PyAny>) = parts.bind(py).extract()?;
+                batchplan::Contact::SelfCollision {
+                    parts: [Field::from_py(&a)?, Field::from_py(&b)?],
+                    distance: field::narrow(*distance),
+                }
+            }
+        })
     }
 }
 
 #[pymethods]
 impl Contact {
+    /// The contact in words, as batchplan prints it.
+    fn __str__(slf: &Bound<'_, Self>) -> PyResult<String> {
+        Ok(batchplan::Contact::from_py(slf.as_any())?.to_string())
+    }
+
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         Ok(match self {
             Self::World {

@@ -33,6 +33,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   the result. In Python, `result[i]` is the answer: a plan's path or its `PlanFailure`, IK's
   `IkSolutions` or `None`, a `Followed`, a `Joined`, a task's plans or its `TaskFailure`;
   `bp.ik_failures` and `bp.datagen.recovery_problems` take the problems before the result.
+- In Python, `str()` of a failure, status, contact or part gives the words Rust's `Display` does,
+  and a `match` takes each apart by its fields.
 - The GPU backend uses `wgpu` 31; a lost device returns `Error::Gpu` at submission instead of
   continuing to encode or wait on work that was never submitted.
 - The `/create-oracle` skill reads the reset scene, writes a movement plan and probes it before
