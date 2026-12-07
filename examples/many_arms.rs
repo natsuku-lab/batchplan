@@ -4,11 +4,15 @@
 //!
 //! `cargo run --release --example many_arms -- [--cpu] [--arms N] [--targets 10|40] [--seeds K]`
 //!
-//! Reach draws clear joint goals for all arms. Weld assigns targets in draw order to the nearest
-//! base. Each arm waits during the other arms' serial moves. Each parallel round moves every
-//! arm with a target left. `alone_s` is the longest time any arm accumulates in the serial
-//! schedule. The composite plan can take different, faster paths, so this is not a lower bound.
-//! Reach repeats the same endpoints with ten times the samples and a 10 s deadline.
+//! Reach draws clear joint goals for all arms and sums absolute joint travel on replay. The same
+//! endpoints run again with ten times the samples and a 10 s deadline. Weld assigns targets in
+//! draw order to the nearest base. Each visit starts and ends at the checked ready configuration.
+//! Both schedules use the same individual joint goals from CPU IK, prepared outside their timers.
+//! Serial visits one target at a time. Parallel greedily adds each arm's next target in arm order
+//! if the combined goal is clear, and holds all waiting joints throughout the round trip.
+//! A time-coordinated planner could overlap withdrawals and approaches across these round barriers.
+//! `alone_s` is the longest time any arm accumulates in the serial schedule. The composite plan
+//! can take different, faster paths, so this is not a lower bound.
 //! First-plan times exclude the independent replay. Makespans use the robot's motion limits.
 //! Each invocation is one trial. GPU build time covers device construction before warmup.
 //!
@@ -16,8 +20,8 @@
 //! [Table II](https://cuarms.github.io/assets/paper/cuarms-paper.pdf).
 //! First plan and refined makespan were 0.20 s and 5.64 s
 //! (4 arms, 10 targets), 0.41 s and 16.56 s (4, 40), and 0.87 s and 14.87 s (8, 40).
-//! Their makespans precede a 1.49–1.66× slowdown for execution. On one-shot queries, Two, Four and
-//! Eight Robots solved 100%, 100% and 98% in 26, 52 and 130 ms, excluding roadmap construction
+//! On one-shot queries, Two, Four and Eight Robots solved 100%, 100% and 98% in 26, 52 and 130 ms,
+//! excluding roadmap construction
 //! ([appendix Table VI](https://cuarms.github.io/assets/paper/cuarms-appendix.pdf)).
 
 mod common;
@@ -29,7 +33,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, ensure};
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionModel, CollisionWeights, Contact, Device, Goal, Hand, IkOptions, Obstacle, Part,
+    CollisionModel, CollisionWeights, Contact, Device, Hand, IkOptions, IkProblem, Obstacle, Part,
     PlanFailure, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, Timing, Trajectory, World,
     WorldId, Worlds,
 };
@@ -147,28 +151,6 @@ fn endpoint(cpu: &Device, worlds: &Worlds, rng: &mut Rng) -> Result<Vec<f32>> {
     Ok(q)
 }
 
-fn cost(samples: &[f32], robot: &Robot) -> f32 {
-    let chains: Vec<_> = (0..robot.hands())
-        .map(|arm| robot.hand_joints(Hand(arm)))
-        .collect();
-    let n = robot.dof();
-    let steps = samples.chunks_exact(n).zip(samples[n..].chunks_exact(n));
-    steps
-        .map(|(a, b)| {
-            chains
-                .iter()
-                .map(|chain| {
-                    chain
-                        .iter()
-                        .map(|&j| (b[j] - a[j]).powi(2))
-                        .sum::<f32>()
-                        .sqrt()
-                })
-                .sum::<f32>()
-        })
-        .sum()
-}
-
 #[derive(Default)]
 struct Failures {
     start_collides: usize,
@@ -244,13 +226,13 @@ fn reach(device: &Device, worlds: &Worlds, cpu: &Device, reference: &Worlds) -> 
                         "Reach plan collided on replay"
                     );
                     times.push(elapsed.as_secs_f64() * 1e3);
-                    costs.push(cost(&states, device.robot()));
+                    costs.push(common::joint_travel(&states, device.robot().dof()));
                 }
                 Ok(_) => {}
             }
         }
         times.sort_by(f64::total_cmp);
-        costs.sort_by(f32::total_cmp);
+        costs.sort_by(f64::total_cmp);
         let n = times.len();
         let arms = device.robot().hands();
         let budget = limit.as_secs();
@@ -295,9 +277,44 @@ fn targets(robot: &Robot, count: usize, seed: u64) -> Vec<Vec<Pose>> {
     queues
 }
 
+/// Resolve the fixture once with all other arms withdrawn. Both schedules plan to these same
+/// configurations, so the goal screened for a conflict is the goal the planner receives.
+fn weld_goals(cpu: &Device, worlds: &Worlds, queues: &[Vec<Pose>]) -> Result<Vec<Vec<Vec<f32>>>> {
+    let robot = cpu.robot();
+    let mut problems = vec![];
+    for (arm, queue) in queues.iter().enumerate() {
+        for &target in queue {
+            let mut wanted = vec![None; queues.len()];
+            wanted[arm] = Some(target);
+            problems.push(IkProblem {
+                targets: wanted,
+                ..IkProblem::new(target)
+            });
+        }
+    }
+    let solutions = batchplan::solve_ik(cpu, worlds, &problems, &IkOptions::default())?;
+    let mut goals = vec![vec![]; queues.len()];
+    let mut i = 0;
+    for (arm, queue) in queues.iter().enumerate() {
+        for (visit, _) in queue.iter().enumerate() {
+            let solved = solutions.at(i).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no clear weld IK for arm {arm}, visit {visit}, with others withdrawn"
+                )
+            })?;
+            goals[arm].push(solved.nearest(robot.default_q()).to_vec());
+            i += 1;
+        }
+    }
+    Ok(goals)
+}
+
+#[derive(Default)]
 struct Weld {
     stopped: Option<PlanFailure>,
     reached: usize,
+    rounds: usize,
+    deferred: usize,
     planning: Duration,
     makespan: f32,
     per_arm: Vec<f32>,
@@ -308,69 +325,105 @@ fn weld(
     worlds: &Worlds,
     cpu: &Device,
     reference: &Worlds,
-    queues: &[Vec<Pose>],
+    goals: &[Vec<Vec<f32>>],
     simultaneous: bool,
 ) -> Result<Weld> {
     let robot = device.robot();
-    let mut start = robot.default_q().to_vec();
+    let withdrawn = robot.default_q();
+    let chains: Vec<_> = (0..goals.len())
+        .map(|a| robot.hand_joints(Hand(a)))
+        .collect();
+    let mut start = withdrawn.to_vec();
+    let mut next = vec![0; goals.len()];
     let mut result = Weld {
-        stopped: None,
-        reached: 0,
-        planning: Duration::ZERO,
-        makespan: 0.0,
-        per_arm: vec![0.0; queues.len()],
+        per_arm: vec![0.0; goals.len()],
+        ..Default::default()
     };
-    let rounds = queues.iter().map(Vec::len).max().unwrap_or(0);
-    for round in 0..rounds {
-        let goals: Vec<_> = queues.iter().map(|q| q.get(round).copied()).collect();
-        let groups = if simultaneous { 1 } else { goals.len() };
-        for arm in 0..groups {
-            let clock = Instant::now();
-            let (problem, visiting) = if simultaneous {
-                (
-                    PlanProblem::new(start.as_slice(), Goal::Poses(goals.clone())),
-                    goals.iter().flatten().count(),
-                )
+    while next.iter().zip(goals).any(|(&n, queue)| n < queue.len()) {
+        let clock = Instant::now();
+        let mut goal = withdrawn.to_vec();
+        let mut active = vec![];
+        for (arm, queue) in goals.iter().enumerate() {
+            let Some(target) = queue.get(next[arm]) else {
+                continue;
+            };
+            let mut candidate = goal.clone();
+            for &j in &chains[arm] {
+                candidate[j] = target[j];
+            }
+            if clear(cpu, reference, &candidate)? {
+                goal = candidate;
+                active.push(arm);
+                if !simultaneous {
+                    break;
+                }
             } else {
-                let Some(target) = goals[arm] else { continue };
-                let chain = robot.hand_joints(Hand(arm));
-                let hold: Vec<_> = (0..robot.dof()).filter(|j| !chain.contains(j)).collect();
-                let mut wanted = vec![None; queues.len()];
-                wanted[arm] = Some(target);
-                (
-                    PlanProblem {
-                        hold,
-                        ..PlanProblem::new(start.as_slice(), Goal::Poses(wanted))
-                    },
-                    1,
-                )
+                result.deferred += 1;
+                ensure!(
+                    !active.is_empty(),
+                    "arm {arm}'s individual weld goal collides"
+                );
+            }
+        }
+        let hold: Vec<_> = chains
+            .iter()
+            .enumerate()
+            .filter(|(arm, _)| !active.contains(arm))
+            .flat_map(|(_, chain)| chain.iter().copied())
+            .collect();
+        result.planning += clock.elapsed();
+        for destination in [goal.as_slice(), withdrawn] {
+            let clock = Instant::now();
+            let problem = PlanProblem {
+                hold: hold.clone(),
+                ..PlanProblem::new(start.as_slice(), destination)
             };
             let paths = batchplan::plan(device, worlds, &[problem], &PlanOptions::default())?;
             let planned = match paths.at(0) {
                 Ok(planned) => planned,
                 Err(reason) => {
                     result.stopped = Some(reason.clone());
+                    result.planning += clock.elapsed();
                     return Ok(result);
                 }
             };
             let t = Trajectory::time(robot, planned.path, &Timing::default())?;
             result.planning += clock.elapsed();
+            let states = sample(robot, &t)?;
             ensure!(
-                clear(cpu, reference, &sample(robot, &t)?)?,
+                clear(cpu, reference, &states)?,
                 "weld plan collided on replay"
             );
+            // The spline evaluates its pinned controls in f32.
+            ensure!(
+                states
+                    .chunks_exact(robot.dof())
+                    .all(|q| hold.iter().all(|&j| (q[j] - withdrawn[j]).abs() < 1e-5)),
+                "a waiting arm moved on replay"
+            );
             start = t.end();
-            result.reached += visiting;
+            ensure!(
+                start
+                    .iter()
+                    .zip(destination)
+                    .all(|(a, b)| (a - b).abs() < 1e-5),
+                "weld leg missed its joint goal"
+            );
             result.makespan += t.duration();
             if !simultaneous {
-                result.per_arm[arm] += t.duration();
+                result.per_arm[active[0]] += t.duration();
             }
+        }
+        result.rounds += 1;
+        result.reached += active.len();
+        for arm in active {
+            next[arm] += 1;
         }
     }
     Ok(result)
 }
 
-fn measure(arms: usize, target_count: usize, seeds: u64, on_cpu: bool) -> Result<bool> {
+fn measure(arms: usize, target_count: usize, seeds: u64, on_cpu: bool) -> Result<()> {
     let clock = Instant::now();
     let robot = rig(arms)?;
     let load = clock.elapsed().as_secs_f64() * 1e3;
@@ -450,22 +503,35 @@ fn measure(arms: usize, target_count: usize, seeds: u64, on_cpu: bool) -> Result
     println!("evaluate {arms} {CONFIGS} {ms:.3} ms");
     reach(device, &worlds, &cpu, &reference)?;
     println!(
-        "weld arms targets seed serial_reached parallel_reached serial_plan_s parallel_plan_s serial_s parallel_s alone_s"
+        "weld arms targets seed serial_reached parallel_reached serial_plan_s parallel_plan_s serial_s parallel_s parallel_rounds deferred order alone_s"
     );
-    let mut ordered = true;
     let mut serial_failures = Failures::default();
     let mut parallel_failures = Failures::default();
     for seed in 0..seeds {
         let queues = targets(&robot, target_count, seed);
+        let goals = weld_goals(&cpu, &reference, &queues)?;
         let serial = weld(
-            device, &worlds, &cpu, &reference, &queues, /* simultaneous */ false,
-        )?;
-        let parallel = weld(
-            device, &worlds, &cpu, &reference, &queues, /* simultaneous */ true,
+            device, &worlds, &cpu, &reference, &goals, /* simultaneous */ false,
         )?;
         if let Some(reason) = &serial.stopped {
             serial_failures.record(reason);
+            serial_failures.print(arms, "weld_serial");
+            anyhow::bail!(
+                "invalid weld fixture: serial replay reached {}/{target_count}: {reason}",
+                serial.reached
+            );
         }
+        ensure!(
+            serial.reached == target_count,
+            "serial replay did not complete every visit"
+        );
+        println!(
+            "baseline {arms} {target_count} {seed} reached={} makespan_s={:.3}",
+            serial.reached, serial.makespan
+        );
+        let parallel = weld(
+            device, &worlds, &cpu, &reference, &goals, /* simultaneous */ true,
+        )?;
         if let Some(reason) = &parallel.stopped {
             parallel_failures.record(reason);
         }
@@ -477,27 +543,31 @@ fn measure(arms: usize, target_count: usize, seeds: u64, on_cpu: bool) -> Result
                 "-".into()
             }
         };
+        let order = if parallel.reached < target_count {
+            "incomplete"
+        } else if parallel.makespan > serial.makespan {
+            "slower"
+        } else if parallel.makespan < serial.makespan {
+            "faster"
+        } else {
+            "equal"
+        };
         println!(
-            "weld {arms} {target_count} {seed} {} {} {} {} {} {} {}",
+            "weld {arms} {target_count} {seed} {} {} {} {} {} {} {} {} {order} {}",
             serial.reached,
             parallel.reached,
             full(&serial, serial.planning.as_secs_f64()),
             full(&parallel, parallel.planning.as_secs_f64()),
             full(&serial, f64::from(serial.makespan)),
             full(&parallel, f64::from(parallel.makespan)),
+            parallel.rounds,
+            parallel.deferred,
             full(&serial, f64::from(alone))
         );
-        if serial.reached == target_count
-            && parallel.reached == target_count
-            && parallel.makespan > serial.makespan
-        {
-            println!("order failed at {arms} arms, {target_count} targets, seed {seed}");
-            ordered = false;
-        }
     }
     serial_failures.print(arms, "weld_serial");
     parallel_failures.print(arms, "weld_parallel");
-    Ok(ordered)
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -523,10 +593,9 @@ fn main() -> Result<()> {
         arms.iter().all(|a| (2..=8).contains(a)) && matches!(count, 10 | 40) && seeds > 0,
         "expected 2 to 8 arms, 10 or 40 targets, and at least one seed"
     );
-    let mut ordered = true;
     for n in arms {
         match measure(n, count, seeds, cpu) {
-            Ok(order) => ordered &= order,
+            Ok(()) => {}
             Err(error)
                 if matches!(
                     error.downcast_ref::<batchplan::Error>(),
@@ -538,15 +607,45 @@ fn main() -> Result<()> {
             Err(error) => return Err(error),
         }
     }
-    ensure!(ordered, "a completed schedule violated parallel <= serial");
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use batchplan::{IkProblem, JointState, RobotPart};
+    use batchplan::{JointState, RobotPart};
 
     use super::*;
+
+    #[test]
+    fn conflicting_weld_goals_wait_and_all_visits_finish() -> Result<()> {
+        let robot = rig(8)?;
+        let cpu = Device::cpu(&robot)?;
+        let worlds = cpu.upload(&[scene()])?;
+        let goals = weld_goals(&cpu, &worlds, &targets(&robot, 10, 0))?;
+        let serial = weld(
+            &cpu, &worlds, &cpu, &worlds, &goals, /* simultaneous */ false,
+        )?;
+        assert_eq!(
+            serial.reached, 10,
+            "every visit must work with others withdrawn"
+        );
+        let parallel = weld(
+            &cpu, &worlds, &cpu, &worlds, &goals, /* simultaneous */ true,
+        )?;
+        assert_eq!(
+            parallel.reached, serial.reached,
+            "waiting arms must finish their visits"
+        );
+        assert!(
+            parallel.deferred > 0,
+            "the fixture must present conflicting goals"
+        );
+        assert!(
+            parallel.rounds < serial.rounds,
+            "some visits must also share a round"
+        );
+        Ok(())
+    }
 
     #[test]
     fn four_arms_cross_the_middle() -> Result<()> {
