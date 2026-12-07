@@ -171,7 +171,7 @@ pub fn handover(
     }
 
     // Starts clear of everything, holding the object.
-    let worlds_of: Vec<u32> = tasks.iter().map(|t| t.world.stored()).collect();
+    let worlds_of: Vec<WorldId> = tasks.iter().map(|t| t.world).collect();
     let mut starting = task::by_holder(
         task::live(&mut candidates, TaskStep::Start),
         &holder_of,

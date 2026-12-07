@@ -883,7 +883,7 @@ fn beyond_reach(robot: &Robot, problems: &[IkProblem], o: &IkOptions) -> Vec<boo
 /// empty for none), and which problems take no steps (`[problems]`, or empty for none).
 #[derive(Clone, Copy)]
 pub(crate) struct IkBatch<'a> {
-    pub(crate) item_world: &'a [u32],
+    pub(crate) item_world: &'a [WorldId],
     pub(crate) targets: &'a [Option<IkTarget>],
     pub(crate) held: &'a [bool],
     pub(crate) frozen: &'a [bool],
@@ -919,9 +919,9 @@ fn solved(
             })
         })
         .collect();
-    let item_world: Vec<u32> = problems
+    let item_world: Vec<WorldId> = problems
         .iter()
-        .flat_map(|p| std::iter::repeat_n(p.world.stored(), o.seeds))
+        .flat_map(|p| std::iter::repeat_n(p.world, o.seeds))
         .collect();
     // Per item and joint, whether it is held; empty when no problem holds one.
     let holding = problems.iter().any(|p| !p.hold.is_empty());

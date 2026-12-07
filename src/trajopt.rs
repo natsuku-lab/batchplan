@@ -1046,8 +1046,6 @@ const KEEP_ITERATIONS: usize = 500;
 struct Planning<'call> {
     robot: &'call Robot,
     problem: &'call PlanProblem,
-    /// The problem's world as the backends store it.
-    world: u32,
     o: &'call PlanOptions,
     phase: Phase<'call>,
     /// The shortest valid spline and its length.
@@ -1107,7 +1105,6 @@ impl<'call> Planning<'call> {
         Self {
             robot,
             problem,
-            world: problem.world.stored(),
             o,
             phase,
             chosen: None,
@@ -1148,7 +1145,7 @@ fn searching<'call>(
 ) -> Phase<'call> {
     let goals = search_goals(robot, problem);
     let search = RrtProblem {
-        world: problem.world.stored(),
+        world: problem.world.0,
         start: problem.start.clone(),
         goals,
         hold: problem.hold.clone(),
@@ -1272,7 +1269,7 @@ fn next_fit(
         let mut edges = edges::reuse(buffer);
         edges.extend_from_slice(&fit.dense[fit.from * n..]);
         return Some(EdgeQuery {
-            world: problem.world.stored(),
+            world: problem.world.0,
             edges,
             wanted: None,
             spacing: 0.0,
@@ -1507,7 +1504,7 @@ impl Search for Planning<'_> {
                     self.blocked = connect.blocked();
                     self.phase = match connect.path.take() {
                         Some(path) => Phase::Simplify(Box::new(Simplify::new(
-                            self.world,
+                            self.problem.world.0,
                             self.robot.dof(),
                             path,
                             &self.o.shortcut,
@@ -1626,7 +1623,7 @@ impl Search for Planning<'_> {
                     edges.extend_from_slice(&dense);
                     repair.checking = Some((spline, dense));
                     return Some(EdgeQuery {
-                        world: self.world,
+                        world: self.problem.world.0,
                         edges,
                         wanted: None,
                         spacing: 0.0,
@@ -1710,7 +1707,7 @@ impl Search for Planning<'_> {
         repair.optimized = true;
         repair.rounds += 1;
         Some(Optimize {
-            world: self.world,
+            world: self.problem.world.0,
             path: &mut repair.spline,
             optimizer: &mut repair.optimizer,
             through: repair.rounds,
@@ -1804,7 +1801,7 @@ fn optimize(
                     }
                 }
             }
-            item_world.push(p.world.stored());
+            item_world.push(p.world);
         }
     }
     device.trajopt(worlds, &item_world, &item_inset, &mut paths, o, deadline)?;
@@ -1839,7 +1836,7 @@ fn validate(
     device: &Device,
     worlds: &Worlds,
     paths: &JointPaths,
-    item_world: &[u32],
+    item_world: &[WorldId],
     item_bounds: &[Option<Arc<Region>>],
     o: &PlanOptions,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
@@ -1864,7 +1861,7 @@ fn validate(
         self_margin: rule.apart,
         ..CollisionWeights::NONE
     };
-    let clear = device.evaluate_stored(worlds, &dense_world, &dense, &gated)?;
+    let clear = device.evaluate(worlds, &dense_world, &dense, &gated)?;
     let robot = device.robot();
     let keeps: Vec<bool> = device.install(|| {
         (0..items)
@@ -1891,7 +1888,7 @@ fn validate(
                 ends: vec![q[..n].to_vec(), q[q.len() - n..].to_vec()],
                 ..rule.clone()
             };
-            let guarded = worlds[item_world[i] as usize]
+            let guarded = worlds[item_world[i].0]
                 .touch
                 .iter()
                 .any(|t| t.clearance.is_some());
@@ -1921,7 +1918,7 @@ fn validate(
                     raw_min,
                     GuardCheck {
                         query: Some(EdgeQuery {
-                            world: item_world[i],
+                            world: item_world[i].0,
                             edges: q.to_vec(),
                             wanted: None,
                             spacing: 0.0,
@@ -2377,8 +2374,8 @@ mod tests {
         };
         let bounds = Some(Arc::new(Region::new(&robot, &[level])));
         let o = PlanOptions::default();
-        let (free, _) = validate(&device, &worlds, &paths, &[0], &[None], &o).unwrap();
-        let (kept, _) = validate(&device, &worlds, &paths, &[0], &[bounds], &o).unwrap();
+        let (free, _) = validate(&device, &worlds, &paths, &[WorldId(0)], &[None], &o).unwrap();
+        let (kept, _) = validate(&device, &worlds, &paths, &[WorldId(0)], &[bounds], &o).unwrap();
         assert!(free[0] >= 0.0, "the path is clear of the world");
         assert!(kept[0].is_nan(), "the tilted path is valid: {}", kept[0]);
     }
@@ -2454,7 +2451,15 @@ mod tests {
             }
         }
         let o = PlanOptions::default();
-        let (clear, _) = validate(&device, &worlds, &paths, &[0, 1], &[None, None], &o).unwrap();
+        let (clear, _) = validate(
+            &device,
+            &worlds,
+            &paths,
+            &[WorldId(0), WorldId(1)],
+            &[None, None],
+            &o,
+        )
+        .unwrap();
         assert!(
             clear[0] >= 0.0,
             "guarded slide at +1 mm must validate: {}",

@@ -222,7 +222,7 @@ struct Blend {
 /// One sequence being joined, a search whose edge queries check each blend's new spans.
 struct Joining<'a> {
     robot: &'a Robot,
-    world: u32,
+    world: usize,
     n: usize,
     /// Each join's blend radius.
     radii: &'a [f32],
@@ -337,7 +337,7 @@ impl<'a> Joining<'a> {
             .collect();
         let mut joining = Self {
             robot,
-            world: sequence.world.stored(),
+            world: sequence.world.0,
             n,
             radii,
             resolution: o.resolution,

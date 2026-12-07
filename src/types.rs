@@ -59,14 +59,6 @@ impl From<usize> for ObstacleId {
     }
 }
 
-impl WorldId {
-    /// The index as the backends store it, a `u32`: past `u32::MAX`, `u32::MAX`, which names no
-    /// world an upload has, so the batch checks refuse it as any world past the end.
-    pub(crate) fn stored(self) -> u32 {
-        u32::try_from(self.0).unwrap_or(u32::MAX)
-    }
-}
-
 /// A rigid placement: a position, then a rotation about it.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Pose {

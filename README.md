@@ -99,7 +99,7 @@ fn main() -> Result<(), Error> {
     // The CPU is fastest for a few problems; Device::gpu(&robot) pays off from a few hundred.
     let device = Device::cpu(&robot)?;
 
-    // Scenes are uploaded once. Problems name their scene by index.
+    // Scenes are uploaded once. Problems are in the first scene unless they set `world`.
     let table = Obstacle::cuboid(Vec3::new(0.0, 0.0, -0.02), Vec3::new(1.0, 1.0, 0.02));
     let worlds = device.upload(&[World::new(vec![table])])?;
 

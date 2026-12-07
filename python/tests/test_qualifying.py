@@ -250,6 +250,8 @@ def test_configurations_go_in_one_row_each(tasks_robot):
         device.contacts(worlds, [0, 0], ragged, 0.0)
     with pytest.raises(bp.InputError, match="references world 1"):
         device.contacts(worlds, [0, 1], q, 0.0)
+    with pytest.raises(bp.InputError, match="references world 4294967296,"):
+        device.evaluate(worlds, [0, 2**32], q)
     with pytest.raises(bp.InputError, match="finite distance"):
         device.contacts(worlds, [0, 0], q, math.inf)
     with pytest.raises(bp.InputError, match="finite collision weights"):

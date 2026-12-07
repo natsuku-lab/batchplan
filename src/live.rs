@@ -625,8 +625,8 @@ impl Follower {
                 }
             }
         }
-        let items = vec![self.world.stored(); times.len()];
-        let e = device.evaluate_stored(worlds, &items, &q, &CollisionWeights::NONE)?;
+        let items = vec![self.world; times.len()];
+        let e = device.evaluate(worlds, &items, &q, &CollisionWeights::NONE)?;
         let Some(i) = (0..times.len()).find(|&i| !e.collision_free(i)) else {
             return Ok(None);
         };
@@ -857,13 +857,13 @@ pub fn servo(
     for s in [&full, &brake] {
         configs.extend(braking_path(robot, s, o.dt));
     }
-    let items = vec![world.stored(); configs.len() / n];
+    let items = vec![world; configs.len() / n];
     // Clearances are exact up to the margin: as far out as it slows for.
     let exact = CollisionWeights {
         margin: o.slow_within,
         ..CollisionWeights::NONE
     };
-    let e = device.evaluate_stored(worlds, &items, &configs, &exact)?;
+    let e = device.evaluate(worlds, &items, &configs, &exact)?;
     let least = |c: &[f32]| c.iter().copied().fold(f32::INFINITY, f32::min);
     let (now, self_now) = (e.world_clearance[0], e.self_clearance[0]);
     let paths = [

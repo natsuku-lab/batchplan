@@ -41,14 +41,14 @@ use crate::sdf::{self, DepthImage, Layout, Occupancy, RobotMask, SdfGrid, Weighi
 use crate::spline;
 #[cfg(feature = "plan")]
 use crate::trajopt::{LINE_SEARCH, MAX_HISTORY, PlanOptions};
-use crate::types::ObstacleId;
 #[cfg(feature = "plan")]
 use crate::types::{Hand, JointPaths, Pose};
+use crate::types::{ObstacleId, WorldId};
 use crate::world::{self, FAR, LinkSets, Obstacle, World};
 
 /// Up to eight clearances out, their configurations and their worlds.
 #[cfg(feature = "plan")]
-type Lanes8<'a> = (&'a mut [[f32; 2]], (&'a [f32], &'a [u32]));
+type Lanes8<'a> = (&'a mut [[f32; 2]], (&'a [f32], &'a [WorldId]));
 
 /// The largest batch of clearances a device of several threads checks on the calling thread rather
 /// than the pool's, however little its work (`SMALL_WORK`): `Lanes::clearance_work` leaves the
@@ -104,7 +104,7 @@ impl CpuBackend {
     /// World and self clearance of each configuration of `q` in its world of `prepared`
     /// (`Backend::clearance`).
     #[cfg(feature = "plan")]
-    fn clearances(&self, prepared: &CpuWorlds, item_world: &[u32], q: &[f32]) -> Vec<[f32; 2]> {
+    fn clearances(&self, prepared: &CpuWorlds, item_world: &[WorldId], q: &[f32]) -> Vec<[f32; 2]> {
         let n = self.robot.dof();
         let level = self.lanes.level();
         let mut out = vec![[0.0; 2]; item_world.len()];
@@ -115,11 +115,7 @@ impl CpuBackend {
             while start < worlds.len() {
                 let w = worlds[start];
                 let end = start + worlds[start..].iter().take_while(|&&x| x == w).count();
-                let (world, q, c) = (
-                    &prepared[w as usize],
-                    &q[start * n..end * n],
-                    &mut c[start..end],
-                );
+                let (world, q, c) = (&prepared[w.0], &q[start * n..end * n], &mut c[start..end]);
                 dispatch!(level, simd => {
                     self.lanes.clearance(simd, world, q, c, scratch)
                 });
@@ -2892,7 +2888,7 @@ impl CpuBackend {
                     |(scratch, goals), ((item, qi), &s)| {
                         let problem = item / seeds;
                         let item_targets = &batch.targets[problem * hands..][..hands];
-                        let world = &prepared[s as usize];
+                        let world = &prepared[s.0];
                         // A frozen problem's seeds take no steps.
                         let frozen = batch.frozen.get(problem).copied().unwrap_or(false);
                         let steps = if frozen { 0 } else { iterations };
@@ -2983,7 +2979,7 @@ impl Backend for CpuBackend {
     fn evaluate(
         &self,
         worlds: &Worlds,
-        item_world: &[u32],
+        item_world: &[WorldId],
         q: &[f32],
         w: &CollisionWeights,
     ) -> Result<Evaluation> {
@@ -2996,9 +2992,9 @@ impl Backend for CpuBackend {
             cost: vec![0.0; items],
             gradient: vec![0.0; items * n],
         };
-        let one = |scratch: &mut Scratch, qi: &[f32], s: u32, g: &mut [f32]| {
+        let one = |scratch: &mut Scratch, qi: &[f32], s: WorldId, g: &mut [f32]| {
             self.robot.fk_into(qi, &mut scratch.fk);
-            let world = &prepared[s as usize];
+            let world = &prepared[s.0];
             let c = collision::<true, true>(
                 &self.robot,
                 world,
@@ -3046,7 +3042,12 @@ impl Backend for CpuBackend {
     }
 
     #[cfg(feature = "plan")]
-    fn clearance(&self, worlds: &Worlds, item_world: &[u32], q: &[f32]) -> Result<Vec<[f32; 2]>> {
+    fn clearance(
+        &self,
+        worlds: &Worlds,
+        item_world: &[WorldId],
+        q: &[f32],
+    ) -> Result<Vec<[f32; 2]>> {
         Ok(self.clearances(worlds.prepared(), item_world, q))
     }
 
@@ -3143,7 +3144,8 @@ impl Backend for CpuBackend {
                 refined_held.extend_from_slice(&batch.held[item * n..(item + 1) * n]);
             }
         }
-        let refined_world: Vec<u32> = chosen.iter().map(|&item| batch.item_world[item]).collect();
+        let refined_world: Vec<WorldId> =
+            chosen.iter().map(|&item| batch.item_world[item]).collect();
         let refined_targets: Cow<'_, [Option<IkTarget>]> = if has_frozen {
             let hands = self.robot.hands();
             Cow::Owned(
@@ -3185,7 +3187,7 @@ impl Backend for CpuBackend {
     fn trajopt(
         &self,
         worlds: &Worlds,
-        item_world: &[u32],
+        item_world: &[WorldId],
         item_region: &[Option<Arc<Region>>],
         paths: &mut JointPaths,
         o: &PlanOptions,
@@ -3207,7 +3209,7 @@ impl Backend for CpuBackend {
                 .for_each(|((tr, &s), region)| {
                     optimize_path(
                         &self.robot,
-                        &prepared[s as usize],
+                        &prepared[s.0],
                         region.clone(),
                         tr,
                         o,
@@ -3763,7 +3765,7 @@ mod tests {
         let q: Vec<f32> = (0..past * n)
             .map(|k| rng.range(robot.lower()[k % n], robot.upper()[k % n]))
             .collect();
-        let item_world = vec![0; past];
+        let item_world = vec![WorldId(0); past];
         let bits = |c: Vec<[f32; 2]>| {
             c.into_iter()
                 .flatten()

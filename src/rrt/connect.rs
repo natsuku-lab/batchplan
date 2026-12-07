@@ -69,7 +69,7 @@ impl RrtOptions {
 #[derive(Clone, Debug)]
 pub(crate) struct RrtProblem {
     /// The world's index in the batch.
-    pub(crate) world: u32,
+    pub(crate) world: usize,
     /// Where the path starts.
     pub(crate) start: Vec<f32>,
     /// The path may end at any of these.
@@ -579,7 +579,7 @@ enum Stage {
 /// One problem's RRT-Connect.
 pub(crate) struct Connect<'call> {
     robot: &'call Robot,
-    pub(super) world: u32,
+    pub(super) world: usize,
     pub(super) range: f32,
     pub(super) resolution: f32,
     pub(super) max_iterations: usize,

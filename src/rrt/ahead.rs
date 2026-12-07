@@ -84,7 +84,7 @@ struct Log {
 struct Base {
     trees: [Tree; 2],
     halton: Halton,
-    world: u32,
+    world: usize,
     range: f32,
     resolution: f32,
     max_iterations: usize,

@@ -259,11 +259,12 @@ impl Pick {
                     && !self.support.contains(&part)
                     && !others.contains(&part),
                 "{what}: part {} must be another obstacle than the object {}, its parts {:?}, \
-                 its supports {:?} and its body's other parts {others:?}",
+                 its supports {:?} and its body's other parts {:?}",
                 part.0,
                 self.object.0,
-                &self.parts[..k],
-                self.support
+                numbers(&self.parts[..k]),
+                numbers(&self.support),
+                numbers(others)
             );
             ensure_input!(
                 obstacle.is_some_and(|o| !matches!(o, Obstacle::Sdf { .. })),
@@ -283,7 +284,7 @@ impl Pick {
                     part.0,
                     world.obstacles.len(),
                     self.object.0,
-                    self.support
+                    numbers(&self.support)
                 );
             }
         }
@@ -1018,6 +1019,11 @@ fn check_picks(robot: &Robot, worlds: &Worlds, tasks: &[Pick], o: &TaskOptions) 
     Ok(())
 }
 
+/// The obstacles' numbers, as a message prints them: `[2, 3]`.
+fn numbers(obstacles: &[ObstacleId]) -> Vec<usize> {
+    obstacles.iter().map(|o| o.0).collect()
+}
+
 /// That task `i`'s `object` is one of `world`'s obstacles and can be gripped to be `done` so: not
 /// a distance grid.
 fn check_object(world: &World, i: usize, object: usize, done: &str) -> Result<()> {
@@ -1096,9 +1102,9 @@ fn picked(
     }
 
     // Starts clear of everything, the object included.
-    let worlds_of: Vec<u32> = tasks
+    let worlds_of: Vec<WorldId> = tasks
         .iter()
-        .map(|t| Steps::of_pick(t).transit_world.stored())
+        .map(|t| Steps::of_pick(t).transit_world)
         .collect();
     start(
         device,
@@ -1484,9 +1490,9 @@ fn placed(
     }
 
     // Starts clear of everything, holding the object.
-    let worlds_of: Vec<u32> = tasks
+    let worlds_of: Vec<WorldId> = tasks
         .iter()
-        .map(|t| Steps::of_place(t).transit_world.stored())
+        .map(|t| Steps::of_place(t).transit_world)
         .collect();
     let mut starting = by_holder(live(&mut candidates, TaskStep::Start), &holder_of, &holders);
     device.in_turns(&mut starting, |h, group| {
@@ -1641,7 +1647,7 @@ fn placed(
             };
             let lists = mine
                 .iter()
-                .map(|&i| (reaching[i].task as u32, solutions[i].clone()))
+                .map(|&i| (reaching[i].task, solutions[i].clone()))
                 .collect();
             first_free(at_arrival(h), uploaded_for(reaching[first].hand), lists)
         })?;
@@ -1668,13 +1674,16 @@ fn placed(
                 continue;
             };
             let holder = at_arrival(h);
-            let item_world: Vec<u32> = colliding.iter().map(|&i| reaching[i].task as u32).collect();
+            let item_world: Vec<WorldId> = colliding
+                .iter()
+                .map(|&i| WorldId(reaching[i].task))
+                .collect();
             let q: Vec<f32> = colliding
                 .iter()
                 .flat_map(|&i| solutions[i][..n].iter().copied())
                 .collect();
             let uploaded = uploaded_for(reaching[first].hand);
-            let contacts = holder.contacts_stored(uploaded, &item_world, &q, 0.0)?;
+            let contacts = holder.contacts(uploaded, &item_world, &q, 0.0)?;
             for (&i, contacts) in colliding.iter().zip(contacts) {
                 reaching[i].contacts = contacts;
             }
@@ -2486,7 +2495,7 @@ pub(crate) fn start(
     device: &Device,
     worlds: &Worlds,
     starting: &mut [&mut Candidate],
-    worlds_of: &[u32],
+    worlds_of: &[WorldId],
 ) -> Result<()> {
     let mut checked = vec![];
     for c in starting.iter_mut() {
@@ -2501,7 +2510,7 @@ pub(crate) fn start(
     }
     let lists = checked
         .iter()
-        .map(|c| (worlds_of[c.task], c.start.clone()))
+        .map(|c| (worlds_of[c.task].0, c.start.clone()))
         .collect();
     let free = first_free(device, worlds, lists)?;
     let mut colliding = vec![];
@@ -2514,12 +2523,12 @@ pub(crate) fn start(
             colliding.push(c);
         }
     }
-    let item_world: Vec<u32> = colliding.iter().map(|c| worlds_of[c.task]).collect();
+    let item_world: Vec<WorldId> = colliding.iter().map(|c| worlds_of[c.task]).collect();
     let q: Vec<f32> = colliding
         .iter()
         .flat_map(|c| c.start.iter().copied())
         .collect();
-    let contacts = device.contacts_stored(worlds, &item_world, &q, 0.0)?;
+    let contacts = device.contacts(worlds, &item_world, &q, 0.0)?;
     for (c, contacts) in colliding.into_iter().zip(contacts) {
         c.contacts = contacts;
     }
@@ -2635,7 +2644,7 @@ fn reach_solutions(
 /// A search for the first collision-free configuration of a list: each as an edge that does not
 /// move.
 struct FirstFree {
-    world: u32,
+    world: usize,
     configurations: Vec<f32>,
     n: usize,
     asked: bool,
@@ -2673,7 +2682,7 @@ impl Search for FirstFree {
 fn first_free(
     device: &Device,
     worlds: &Worlds,
-    lists: Vec<(u32, Vec<f32>)>,
+    lists: Vec<(usize, Vec<f32>)>,
 ) -> Result<Vec<Option<usize>>> {
     let n = device.robot().dof();
     let mut searches: Vec<_> = lists
@@ -3638,10 +3647,7 @@ fn articulated(
     let id = |c: &Candidate| first[c.task] + c.index;
 
     // Starts clear of everything, the object included.
-    let worlds_of: Vec<u32> = tasks
-        .iter()
-        .map(|t| t.steps.transit_world.stored())
-        .collect();
+    let worlds_of: Vec<WorldId> = tasks.iter().map(|t| t.steps.transit_world).collect();
     start(
         device,
         worlds,

@@ -741,7 +741,7 @@ enum Stage {
 struct Follow<'a, O> {
     robot: &'a Robot,
     o: &'a ToolPathOptions,
-    world: u32,
+    world: usize,
     hand: usize,
     n: usize,
     /// The path's poses a step apart, the start's first.
@@ -795,7 +795,7 @@ impl<'a, O: Others> Follow<'a, O> {
         Self {
             robot,
             o,
-            world: path.world.stored(),
+            world: path.world.0,
             hand: path.hand.0,
             n: robot.dof(),
             points,
@@ -2272,7 +2272,7 @@ impl MultiPoint {
 struct FollowGeneral<'a> {
     robot: &'a Robot,
     o: &'a ToolPathOptions,
-    world: u32,
+    world: usize,
     hand: usize,
     n: usize,
     tracks: Vec<Track>,
@@ -2361,7 +2361,7 @@ impl<'a> FollowGeneral<'a> {
         Self {
             robot,
             o,
-            world: path.world.stored(),
+            world: path.world.0,
             hand: path.hand.0,
             n,
             tracks,

@@ -104,7 +104,7 @@ enum Step {
 
 /// One path's simplification.
 pub(crate) struct Simplify<'call> {
-    world: u32,
+    world: usize,
     n: usize,
     path: Vec<f32>,
     o: ShortcutOptions,
@@ -131,7 +131,7 @@ pub(crate) struct Simplify<'call> {
 
 impl<'call> Simplify<'call> {
     pub(crate) fn new(
-        world: u32,
+        world: usize,
         n: usize,
         path: Vec<f32>,
         o: &ShortcutOptions,
@@ -576,7 +576,7 @@ mod tests {
     fn shortcut(
         device: &Device,
         worlds: &Worlds,
-        world: &[u32],
+        world: &[usize],
         paths: &mut [Vec<f32>],
         o: &ShortcutOptions,
     ) {
@@ -601,7 +601,7 @@ mod tests {
     fn worst_clearance(
         cpu: &Device,
         worlds: &Worlds,
-        paths: &[(u32, &[f32])],
+        paths: &[(usize, &[f32])],
         resolution: f32,
     ) -> f32 {
         let n = cpu.robot().dof();
@@ -612,12 +612,12 @@ mod tests {
                 for k in 0..=count {
                     let t = k as f32 / count as f32;
                     q.extend(a.iter().zip(b).map(|(x, y)| x + (y - x) * t));
-                    item_world.push(world);
+                    item_world.push(WorldId(world));
                 }
             }
         }
         let e = cpu
-            .evaluate_stored(worlds, &item_world, &q, &CollisionWeights::NONE)
+            .evaluate(worlds, &item_world, &q, &CollisionWeights::NONE)
             .unwrap();
         e.world_clearance
             .iter()
@@ -657,12 +657,12 @@ mod tests {
         let worlds = cpu.upload(&scene).unwrap();
         let mut problems = vec![];
         while problems.len() < count {
-            let world = problems.len() as u32 % 4;
+            let world = problems.len() % 4;
             let mut goal: Vec<f32> = (0..robot.dof())
                 .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
                 .collect();
             goal[1] = rng.range(-3.0, -0.1);
-            let e = cpu.evaluate_stored(&worlds, &[world], &goal, &CollisionWeights::NONE);
+            let e = cpu.evaluate(&worlds, &[WorldId(world)], &goal, &CollisionWeights::NONE);
             if rrt::distance(&goal, robot.default_q()) > 4.0 && e.unwrap().collision_free(0) {
                 problems.push(RrtProblem {
                     world,
@@ -709,7 +709,7 @@ mod tests {
             raw.push(path);
         }
         assert!(raw.len() >= 10, "found only {} of 12 paths", raw.len());
-        let searched: Vec<(u32, &[f32])> = world
+        let searched: Vec<(usize, &[f32])> = world
             .iter()
             .copied()
             .zip(raw.iter().map(|p| &p[..]))
@@ -743,7 +743,7 @@ mod tests {
             after < before && after < 1.1 * straight,
             "shortcutting barely helped: {before} -> {after}, {straight} straight"
         );
-        let shortened: Vec<(u32, &[f32])> = world
+        let shortened: Vec<(usize, &[f32])> = world
             .iter()
             .copied()
             .zip(short.iter().map(|p| &p[..]))
@@ -754,7 +754,7 @@ mod tests {
         let planning: Vec<PlanProblem> = problems
             .iter()
             .map(|p| PlanProblem {
-                world: WorldId(p.world as usize),
+                world: WorldId(p.world),
                 ..PlanProblem::new(p.start.clone(), p.goals[0].clone())
             })
             .collect();

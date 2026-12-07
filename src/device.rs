@@ -399,7 +399,7 @@ impl Device {
                 control_points: points,
                 ..PlanOptions::default()
             };
-            self.trajopt(&worlds, &[0], &[None], &mut paths, &o, None)?;
+            self.trajopt(&worlds, &[WorldId(0)], &[None], &mut paths, &o, None)?;
         }
         Ok(())
     }
@@ -428,18 +428,6 @@ impl Device {
         q: &[f32],
         w: &CollisionWeights,
     ) -> Result<Evaluation> {
-        let item_world: Vec<u32> = item_world.iter().map(|w| w.stored()).collect();
-        self.evaluate_stored(worlds, &item_world, q, w)
-    }
-
-    /// [`Device::evaluate`] with each item's world as the backends store it.
-    pub(crate) fn evaluate_stored(
-        &self,
-        worlds: &Worlds,
-        item_world: &[u32],
-        q: &[f32],
-        w: &CollisionWeights,
-    ) -> Result<Evaluation> {
         self.check_batch(worlds, item_world, q.len(), self.robot().dof())?;
         finite(q, self.robot().dof())?;
         w.check("evaluate")?;
@@ -462,18 +450,6 @@ impl Device {
         q: &[f32],
         within: f32,
     ) -> Result<Vec<Vec<Contact>>> {
-        let item_world: Vec<u32> = item_world.iter().map(|w| w.stored()).collect();
-        self.contacts_stored(worlds, &item_world, q, within)
-    }
-
-    /// [`Device::contacts`] with each item's world as the backends store it.
-    pub(crate) fn contacts_stored(
-        &self,
-        worlds: &Worlds,
-        item_world: &[u32],
-        q: &[f32],
-        within: f32,
-    ) -> Result<Vec<Vec<Contact>>> {
         let robot = self.robot();
         self.check_batch(worlds, item_world, q.len(), robot.dof())?;
         ensure_input!(
@@ -482,8 +458,8 @@ impl Device {
         );
         finite(q, robot.dof())?;
         let checked = self.backend.checked(worlds);
-        let contacts = |(q, &world): (&[f32], &u32)| {
-            crate::cpu::contacts(robot, &checked[world as usize], &robot.fk(q), within)
+        let contacts = |(q, world): (&[f32], &WorldId)| {
+            crate::cpu::contacts(robot, &checked[world.0], &robot.fk(q), within)
         };
         let configurations = q.chunks(robot.dof()).zip(item_world);
         if item_world.len() <= 1 {
@@ -519,9 +495,8 @@ impl Device {
         within: f32,
         holding: &[Option<&Held>],
     ) -> Result<Vec<Vec<Contact>>> {
-        let item_world: Vec<u32> = item_world.iter().map(|w| w.stored()).collect();
         let dof = self.robot().dof();
-        self.check_batch(worlds, &item_world, q.len(), dof)?;
+        self.check_batch(worlds, item_world, q.len(), dof)?;
         ensure_input!(
             holding.len() == item_world.len(),
             "{} holds for {} items",
@@ -540,12 +515,12 @@ impl Device {
         }
         let parts = held::by_hold(self, holding, |on, items| {
             if items.len() == item_world.len() {
-                return on.contacts_stored(worlds, &item_world, q, within);
+                return on.contacts(worlds, item_world, q, within);
             }
-            let item_world: Vec<u32> = items.iter().map(|&i| item_world[i]).collect();
+            let item_world: Vec<WorldId> = items.iter().map(|&i| item_world[i]).collect();
             let rows = items.iter().flat_map(|&i| &q[i * dof..(i + 1) * dof]);
             let q: Vec<f32> = rows.copied().collect();
-            on.contacts_stored(worlds, &item_world, &q, within)
+            on.contacts(worlds, &item_world, &q, within)
         })?;
         let mut contacts = vec![vec![]; item_world.len()];
         for (items, part) in parts {
@@ -624,10 +599,9 @@ impl Device {
         item_world: &[WorldId],
         q: &[f32],
     ) -> Result<Vec<Clearance>> {
-        let item_world: Vec<u32> = item_world.iter().map(|w| w.stored()).collect();
-        self.check_batch(worlds, &item_world, q.len(), self.robot().dof())?;
+        self.check_batch(worlds, item_world, q.len(), self.robot().dof())?;
         finite(q, self.robot().dof())?;
-        let clearances = self.backend.clearance(worlds, &item_world, q)?;
+        let clearances = self.backend.clearance(worlds, item_world, q)?;
         Ok(clearances
             .into_iter()
             .map(|[world, self_collision]| Clearance {
@@ -708,7 +682,7 @@ impl Device {
     pub(crate) fn trajopt(
         &self,
         worlds: &Worlds,
-        item_world: &[u32],
+        item_world: &[WorldId],
         item_region: &[Option<Arc<Region>>],
         paths: &mut JointPaths,
         o: &PlanOptions,
@@ -773,7 +747,7 @@ impl Device {
     fn check_batch(
         &self,
         worlds: &Worlds,
-        item_world: &[u32],
+        item_world: &[WorldId],
         values: usize,
         per_item: usize,
     ) -> Result<()> {
@@ -787,10 +761,11 @@ impl Device {
         if let Some((item, &world)) = item_world
             .iter()
             .enumerate()
-            .find(|&(_, &w)| w as usize >= worlds.len())
+            .find(|&(_, w)| w.0 >= worlds.len())
         {
             return Err(input!(
-                "item {item} references world {world}, but only {} worlds were given",
+                "item {item} references world {}, but only {} worlds were given",
+                world.0,
                 worlds.len()
             ));
         }
@@ -837,14 +812,19 @@ pub(crate) trait Backend: Send + Sync {
     fn evaluate(
         &self,
         worlds: &Worlds,
-        item_world: &[u32],
+        item_world: &[WorldId],
         q: &[f32],
         w: &CollisionWeights,
     ) -> Result<Evaluation>;
     /// `[world, self]` clearance per configuration, computed as `evaluate` does with zero weights
     /// and margins, without the gradient.
     #[cfg(feature = "plan")]
-    fn clearance(&self, worlds: &Worlds, item_world: &[u32], q: &[f32]) -> Result<Vec<[f32; 2]>>;
+    fn clearance(
+        &self,
+        worlds: &Worlds,
+        item_world: &[WorldId],
+        q: &[f32],
+    ) -> Result<Vec<[f32; 2]>>;
     /// Runs every search to its end, or to `deadline`, each on one CPU thread (see `edges`).
     #[cfg(feature = "plan")]
     fn search(&self, worlds: &Worlds, searches: &mut [&mut dyn Search], deadline: Option<Instant>);
@@ -874,7 +854,7 @@ pub(crate) trait Backend: Send + Sync {
     fn trajopt(
         &self,
         worlds: &Worlds,
-        item_world: &[u32],
+        item_world: &[WorldId],
         item_region: &[Option<Arc<Region>>],
         paths: &mut JointPaths,
         o: &PlanOptions,

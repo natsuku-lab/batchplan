@@ -39,7 +39,9 @@ value_class! {
 pub(crate) enum Contact {
     /// A link and an obstacle of the world: the link's name, the obstacle's index in
     /// `World.obstacles`, and the signed distance from the link's spheres to it (meters),
-    /// negative where they overlap.
+    /// negative where they overlap. In a task's `CandidateStop.contacts`, an index at or past the
+    /// end of the task's world's obstacles is no obstacle of it: the object the task sets down or
+    /// hands over, one of its parts or what rides on it, as that field numbers them.
     World {
         link: String,
         obstacle: usize,

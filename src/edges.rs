@@ -38,7 +38,7 @@ pub(crate) enum Wanted {
 /// where it has one, and with `region`, its constraints.
 #[derive(Clone, Debug)]
 pub(crate) struct EdgeQuery {
-    pub(crate) world: u32,
+    pub(crate) world: usize,
     pub(crate) edges: Vec<f32>,
     pub(crate) wanted: Option<Wanted>,
     pub(crate) spacing: f32,
@@ -190,7 +190,7 @@ impl<S: Search, F: FnOnce() -> S + Send> Search for Deferred<S, F> {
 /// More rounds of a path's trajectory optimization in `world`: `optimizer`'s rounds through
 /// `through`, on the B-spline control points `path` its earlier rounds left.
 pub(crate) struct Optimize<'path> {
-    pub(crate) world: u32,
+    pub(crate) world: usize,
     pub(crate) path: &'path mut [f32],
     pub(crate) optimizer: &'path mut PathOptimizer,
     pub(crate) through: u32,
@@ -282,7 +282,7 @@ fn run_at<S: Simd>(
             }
             o.optimizer.run(
                 robot,
-                &worlds[o.world as usize],
+                &worlds[o.world],
                 o.path,
                 o.through,
                 deadline,
@@ -293,7 +293,7 @@ fn run_at<S: Simd>(
             }
             continue;
         };
-        let world = &worlds[query.world as usize];
+        let world = &worlds[query.world];
         let answer = answered(simd, lanes, world, &query, scratch);
         search.answer(answer);
         scratch.buffer = query.edges;
@@ -549,7 +549,7 @@ mod tests {
                     Wanted::FirstValid
                 };
                 EdgeQuery {
-                    world: (i % 2) as u32,
+                    world: i % 2,
                     edges,
                     wanted: Some(wanted),
                     spacing,
@@ -585,7 +585,7 @@ mod tests {
                             state(a, b, m + 1, total, out);
                         }
                         let clear = device
-                            .clearance(&worlds, &vec![WorldId(query.world as usize); total], &q)
+                            .clearance(&worlds, &vec![WorldId(query.world); total], &q)
                             .unwrap();
                         clear
                             .into_iter()

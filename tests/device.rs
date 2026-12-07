@@ -12,9 +12,9 @@ use batchplan::{
     AttachedObject, CollisionWeights, Device, Error, Goal, GripperCalibration, Hand,
     HandConstraint, Held, IkOptions, IkProblem, IkResult, JoinOptions, JointState, Obstacle,
     ObstacleId, Place, PlanOptions, PlanProblem, Pose, Pull, RestOptions, RestProblem, Robot,
-    RobotOptions, RrtOptions, Screw, SdfGrid, Sequence, ShortcutOptions, SphereOptions,
-    StartMotion, Surface, SurfaceGraspOptions, TaskOptions, ToolPathOptions, Touch, Trajectory,
-    Turn, World, WorldId,
+    RobotOptions, RrtOptions, Screw, SdfGrid, Sequence, ServoOptions, ShortcutOptions,
+    SphereOptions, StartMotion, Surface, SurfaceGraspOptions, TaskOptions, ToolPathOptions, Touch,
+    Trajectory, Turn, World, WorldId,
 };
 use glam::{Quat, Vec3};
 
@@ -232,10 +232,34 @@ fn malformed_batches_are_errors_on_every_device() {
             d.evaluate(&worlds, &[WorldId(0)], &q[..6], &none).is_err(),
             "{name}: configuration missing a joint"
         );
-        assert!(
-            d.evaluate(&worlds, &[WorldId(1)], &q, &none).is_err(),
-            "{name}: world index past the end"
-        );
+        // A world past the end is refused naming it, one past what 32 bits count too: evaluated,
+        // servoed to and as a problem's.
+        let state = JointState {
+            position: q.clone(),
+            ..JointState::new(robot.dof())
+        };
+        let pose = robot.ee_pose(&q, Hand(0));
+        for past in [WorldId(1), WorldId(1 << 32)] {
+            let named = |r: Result<(), Error>| {
+                let words = format!("references world {}", past.0);
+                matches!(r, Err(Error::Input(said)) if said.contains(&words))
+            };
+            let evaluated = d.evaluate(&worlds, &[WorldId(0), past], &[&q[..], &q].concat(), &none);
+            let servoed =
+                batchplan::servo(&d, &worlds, past, &state, pose, &ServoOptions::default());
+            let solved = batchplan::solve_ik(
+                &d,
+                &worlds,
+                &[IkProblem {
+                    world: past,
+                    ..IkProblem::new(pose)
+                }],
+                &IkOptions::default(),
+            );
+            assert!(named(evaluated.map(|_| ())), "{name}: evaluate in {past}");
+            assert!(named(servoed.map(|_| ())), "{name}: servo in {past}");
+            assert!(named(solved.map(|_| ())), "{name}: IK in {past}");
+        }
         let none_kept = IkOptions {
             kept: 0,
             ..IkOptions::default()
