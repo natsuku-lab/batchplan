@@ -1,0 +1,36 @@
+# The helpers the tests and examples share live once, in examples/common, which they include: a
+# camera looking at a point, the quickest of several timed runs, a random configuration within the
+# joints' limits, a temporary directory of a test's own and a point's distance from a segment.
+# scripts/check.sh and CI run it from the repository's root with the ast-grep python/'s dev group
+# pins:
+#
+#   uv run --project python --only-group dev ast-grep scan --rule scripts/shapes/tests.yml
+id: shared-helper-defined-again
+language: rust
+severity: error
+message: >-
+  This helper is shared: call it from `common` (examples/common/mod.rs) rather than define it here.
+files:
+  - tests/**
+  - examples/**
+ignores:
+  - examples/common/**
+rule:
+  kind: function_item
+  has:
+    field: name
+    regex: '^(look_at|looking|quickest|random_q|scratch|off_segment)$'
+---
+id: random-configuration-written-out
+language: rust
+severity: error
+message: >-
+  A configuration drawn within the joints' limits is `common::random_q(&robot, &mut rng)`; a
+  batch of them, `(0..k).flat_map(|_| common::random_q(&robot, &mut rng))`, draws in the same order.
+files:
+  - tests/**
+  - examples/**
+ignores:
+  - examples/common/**
+rule:
+  pattern: $RNG.range($R.lower()[$J], $R.upper()[$J])
