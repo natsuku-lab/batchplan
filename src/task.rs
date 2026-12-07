@@ -1550,14 +1550,14 @@ fn placed(
     };
     // Rests and falls are found for `Held::object` alone, and the object may touch its supports
     // where it arrives: a part of it (`Held::parts`) sunk into one where it lands is no rest. Each
-    // task's parts, covered as `Surface::from_shapes` covers them at the step their spheres reach
+    // task's parts, covered as `Surface::on_shapes` covers them at the step their spheres reach
     // past them by, are checked against its supports there: one deeper in a support than that
     // stops the release.
     let sinking: Vec<Option<Surface>> = tasks
         .iter()
         .map(|t| match t.held.parts.is_empty() || t.support.is_empty() {
             true => Ok(None),
-            false => Surface::from_shapes(&t.held.parts, t.held.spheres.tolerance).map(Some),
+            false => Surface::on_shapes(&t.held.parts, t.held.spheres.tolerance).map(Some),
         })
         .collect::<Result<_>>()?;
     for c in live(&mut candidates, TaskStep::Reach) {

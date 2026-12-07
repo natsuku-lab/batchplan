@@ -1,4 +1,8 @@
-"""The oracle still runs: a reach of both hands and a pick-and-place, in MuJoCo, on one seed.
+"""The oracle still runs its tasks in MuJoCo, on one seed.
+
+A reach of both hands, a pick-and-place, a cap of several shapes picked by grasps of their surface,
+and a cube let fall into a bin, the last two reading supports and objects known as shapes
+(`Surface.from_shapes`).
 
 The oracle itself is the test of the library (`python -m oracle`, a release check); this only
 notices when the oracle breaks. It needs MuJoCo: `uv run --with mujoco pytest`.
@@ -23,7 +27,7 @@ from oracle.oracle import Oracle
 from oracle.tasks import PARKED, TASKS, run
 
 
-@pytest.mark.parametrize("key", ["a", "b"])
+@pytest.mark.parametrize("key", ["a", "b", "e", "g1"])
 def test_the_oracle_runs_a_task(key):
     name, scene, task = TASKS[key]
     result = run(Oracle(scene, duo.DUO, "cpu"), name, task, 0, "cpu")

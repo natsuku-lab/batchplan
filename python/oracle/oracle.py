@@ -368,7 +368,7 @@ class Oracle:
         floor = self.top(world, support)
         if parts:
             shapes = [world[k] for k in (index, *parts)]
-            surface = bp.Surface.from_shapes(shapes, bp.RestOptions().touching)
+            surface = bp.Surface.from_shapes(shapes)
             options = bp.SurfaceGraspOptions(floor=floor + 0.005, shell=None)
             gripper = self.grippers[hand]
             found = bp.grasps_on(self.device, gripper, [surface], options)[0]

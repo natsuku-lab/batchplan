@@ -348,7 +348,7 @@ def bin_drop(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     problem = bp.RestProblem(held.object, 0, near=tuple(middle))
     world = o.world(["cube"])
     shapes = [world[k] for name in ("bin", "bin_cube") for k in world.named(name)]
-    surface = bp.Surface.from_shapes(shapes, bp.RestOptions().touching)
+    surface = bp.Surface.from_shapes(shapes)
     falls = o.timed(bp.falls_into, o.device, [problem], [surface])[0]
     if not falls:
         raise Refused("falls_into: no fall into the bin")

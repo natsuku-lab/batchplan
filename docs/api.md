@@ -346,7 +346,7 @@ Guide: [grasps.md](grasps.md).
 | `Surface` | Points on the surfaces seen and the normals out of them, in one frame: what `grasps_on` finds grasps on. Fields: `points`, `normals`, `object`, `seen_from`. |
 | `Surface::from_depth(device, image, object, robot, radius)` | What one depth image sees: a point for each reading off the robot, seen from the camera, and for each that shows the object (`object`, a flag per pixel; empty: every pixel does), the normal of the plane through the readings within `radius` of it (meters; about a fingertip's patch, 5 mm), toward the camera. Guide: [grasps of what cameras see](grasps.md#grasps-of-what-cameras-see). |
 | `Surface::from_points(points, seen_from, radius)` | The surface `points` lie on, all of them the object's, as seen from `seen_from`: each with the normal of the plane through the points within `radius` of it (meters), toward `seen_from`, or none where they are too few or lie on one line. |
-| `Surface::from_shapes(shapes, spacing)` | Points over the surfaces of known `shapes`, each with the unit normal out of its shape, as a simulator or a caller has them: what cameras that saw every side would read. |
+| `Surface::from_shapes(shapes)` | Points over the surfaces of known `shapes`, each with the unit normal out of its shape, as a simulator or a caller has them: what cameras that saw every side would read. |
 | `Surface::join(other)` | Adds `other`'s points after this surface's: two views of one scene as one surface. |
 | `Surface::moved(by)` | This surface moved rigidly by `by`: every point, normal and place it was seen from, as a thing seen where it stood is where a hand has carried it. |
 | `Grasp` | A grasp `grasps_on` found. Fields: `pose`, `contacts`, `one_sided`, `opening`. |

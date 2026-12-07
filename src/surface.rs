@@ -216,12 +216,9 @@ impl Surface {
 
     /// Points over the surfaces of known `shapes`, each with the unit normal out of its shape, as a
     /// simulator or a caller has them: what cameras that saw every side would read. Every point of
-    /// a box's, ball's, cylinder's or capsule's surface lies within half of `spacing` (meters) of
-    /// one, so that a disk that wide, and so each cell that wide, wholly over a top seen from above
-    /// holds one, however the shape is turned: for [`rests_on`](crate::rests_on) and
-    /// [`falls_into`](crate::falls_into), 2 mm, the cells they read the support in. The points lie
-    /// a step of `spacing` over root two apart,
-    /// which puts every point of a square lattice within half of `spacing` of one of its corners.
+    /// a box's, ball's, cylinder's or capsule's surface lies within 1 mm of one, so that each 2 mm
+    /// cell [`rests_on`](crate::rests_on) and [`falls_into`](crate::falls_into) read a support in
+    /// holds one wherever it lies wholly over a top seen from above, however the shape is turned.
     /// A distance grid's surface is where its distance is zero, which lies outside what it was
     /// built from by up to half a voxel's diagonal, as a grid errs toward collision; its points
     /// are a lattice that fine moved onto it, and cover it about as closely. A point inside
@@ -232,12 +229,16 @@ impl Surface {
     /// Every point of a shape is sampled, so a floor's slab gives its whole top: pass the shapes
     /// about where the object goes. Shapes that would give more points than the top and bottom of
     /// the widest support `rests_on` reads (four million cells) at two points a cell are an
-    /// `Error::Input` naming the largest, as is a `spacing` that is not finite and positive.
-    pub fn from_shapes(shapes: &[Obstacle], spacing: f32) -> Result<Self> {
-        ensure_input!(
-            spacing > 0.0 && spacing.is_finite(),
-            "a finite positive spacing, got {spacing} m"
-        );
+    /// `Error::Input` naming the largest.
+    pub fn from_shapes(shapes: &[Obstacle]) -> Result<Self> {
+        Self::on_shapes(shapes, crate::RestOptions::TOUCHING)
+    }
+
+    /// [`Surface::from_shapes`] with every point of a shape's surface within half of `spacing`
+    /// (meters) of one: the points lie a step of `spacing` over root two apart, which puts every
+    /// point of a square lattice within half of `spacing` of one of its corners. A place covers
+    /// the parts of what it holds at the step their spheres reach past them by.
+    pub(crate) fn on_shapes(shapes: &[Obstacle], spacing: f32) -> Result<Self> {
         let step = spacing / SQRT_2;
         let counts: Vec<f64> = shapes.iter().map(|s| estimated(s, step)).collect();
         let total: f64 = counts.iter().sum();
@@ -247,7 +248,7 @@ impl Surface {
             return Err(input!(
                 "shape {k} gives about {:.0} points at a spacing of {spacing} m, and the {} shapes \
                  together about {total:.0}, more than {MOST_POINTS}: pass the shapes about where \
-                 the object goes, or a wider spacing; got {:?}",
+                 the object goes; got {:?}",
                 counts[k],
                 shapes.len(),
                 shapes[k]

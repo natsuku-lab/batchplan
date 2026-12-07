@@ -125,6 +125,14 @@ impl Default for RestOptions {
     }
 }
 
+impl RestOptions {
+    /// The width of the cells [`rests_on`] and [`falls_into`](crate::falls_into) read a support
+    /// in, each with its highest point, and how near under the object a support point counts as
+    /// touching it (meters): 2 mm. [`Surface::from_shapes`](crate::Surface::from_shapes) puts a
+    /// point in every such cell over a top.
+    pub const TOUCHING: f32 = TOUCHING;
+}
+
 /// A rest [`rests_on`] found.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
