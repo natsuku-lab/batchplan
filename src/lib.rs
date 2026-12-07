@@ -93,10 +93,10 @@ mod rest;
 pub mod rng;
 pub mod robot;
 #[cfg(feature = "plan")]
-pub mod rrt;
+mod rrt;
 pub mod sdf;
 #[cfg(feature = "plan")]
-pub mod shortcut;
+mod shortcut;
 pub mod spheres;
 mod spline;
 #[cfg(feature = "plan")]
@@ -132,7 +132,7 @@ pub use ik::{HandResidual, IkFailure, IkOptions, IkProblem, IkResult, solve_ik};
 pub use join::{JoinOptions, JoinResult, Sequence, join};
 #[cfg(feature = "plan")]
 pub use live::{
-    Detour, FollowStatus, Follower, FollowerOptions, ServoOptions, ServoStatus, ServoStep, Tick,
+    FollowStatus, Follower, FollowerOptions, Keeps, ServoOptions, ServoStatus, ServoStep, Tick,
     servo,
 };
 pub use meshes::{Clearance, MeshModel};
@@ -147,7 +147,7 @@ pub use robot::{
     AttachedObject, CollisionModel, Frame, HandSphere, JointLimits, Part, Robot, RobotOptions,
 };
 #[cfg(feature = "plan")]
-pub use rrt::{RrtOptions, RrtProblem, RrtResult};
+pub use rrt::RrtOptions;
 pub use sdf::{
     DepthFilter, DepthImage, Intrinsics, MapCounts, Occlusion, OccupancyMap, OnShape, RobotMask,
     SdfGrid, SdfOptions, Weighing,

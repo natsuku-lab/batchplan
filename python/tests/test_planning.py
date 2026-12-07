@@ -603,7 +603,7 @@ def replanning_tick(robot, device, _worlds, _problems):
     first = sweep(robot, device)
     duration = first.duration
     plan = bp.PlanOptions(seeds=64, iterations=2000)
-    options = bp.FollowerOptions(budget=0.2 * duration, plan=plan)
+    options = bp.FollowerOptions(budget=0.2 * duration, plan=plan, keeps=bp.Keeps.Goal)
     follower = bp.Follower(robot, 0, first, 0.0, options)
     boxed = device.upload([bp.World([box_at(robot, first, 0.6 * duration)])])
 

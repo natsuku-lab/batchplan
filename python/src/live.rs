@@ -16,47 +16,18 @@ use crate::timing::{JointState, Trajectory};
 use crate::world::Pose;
 
 value_class! {
-    /// A detour a `Follower` may take from a trajectory that joins a motion whose path may change
-    /// with one whose path must not: a way joined into the straight move to a grasp, or a move
-    /// away joined into the next way.
-    Detour(batchplan::Detour) {
-        /// When the window opens, on the trajectory's own clock (seconds): before it the path is
-        /// kept, as along a move away joined into what follows. `from` in Rust.
-        from as "from_": f32,
-        /// When it closes (seconds): from then on the path is kept, as along the move in a way is
-        /// joined into.
-        until: f32,
-        /// What follows a detour, from rest at its first state, its path kept: the motion whose
-        /// path must not change, as planned apart (a task's move in, without its transit). It
-        /// must pass `Trajectory.check`, so it starts at rest.
-        then: batchplan::Trajectory,
-    }
-    methods {
-        #[new]
-        fn new(from_: f32, until: f32, then: &Trajectory) -> Self {
-            Self(batchplan::Detour {
-                from: from_,
-                until,
-                then: then.0.clone(),
-            })
-        }
-    }
-}
-
-value_class! {
     /// How a `Follower` checks and replans.
     FollowerOptions(batchplan::FollowerOptions) {
         /// The time a replan may take (seconds): 50 ms. It starts from where the robot will be
-        /// once this and `lead` have passed, or with a `Detour`, no sooner than its window opens.
+        /// once this and `lead` have passed.
         budget: f32,
         /// The time a replan has after its budget to reach the robot before it takes over
         /// (seconds): 0, for a controller in the same process. A controller elsewhere, sent each
         /// replan as `FollowStatus.Replanned` hands it over, needs about as long as sending takes.
-        /// Only replans and the start of a detour's `then` (`FollowStatus.Resumed`) wait for it: a
-        /// stop, a re-anchor and a collision take effect at the tick that reports them, and each
-        /// drops a replan sent before. On `Stopping`, `Collides` or `Blocked` such a controller
-        /// stops the robot itself; on `Reanchored` it takes up `Follower.trajectory` from
-        /// `Follower.began` as soon as it can.
+        /// Only replans wait for it: a stop, a re-anchor and a collision take effect at the tick
+        /// that reports them, and each drops a replan sent before. On `Stopping`, `Collides` or
+        /// `Blocked` such a controller stops the robot itself; on `Reanchored` it takes up
+        /// `Follower.trajectory` from `Follower.began` as soon as it can.
         lead: f32,
         /// Spacing in time of the checks along the rest of the motion (seconds), at least 1 ms:
         /// 20 ms.
@@ -78,27 +49,14 @@ value_class! {
         holding: Option<batchplan::Held>,
         /// How far a joint of the measured state a tick is given may be from where the trajectory
         /// has it at that tick (radians, or meters for a prismatic joint) before the follower
-        /// plans again from the measured state, or holds the robot there without `replan`: 0.2.
+        /// holds the robot there, or with `Keeps.Goal` plans again from the measured state: 0.2.
         /// Set it above how far the robot lags its commands at speed. Within it, as a servo
         /// settles short under load, plans continue from the trajectory's own states, so commands
         /// do not step.
         tolerance: f32,
-        /// Whether it plans a new motion to the goal where the rest of its motion collides or the
-        /// robot is measured past `tolerance`: on. Off, it keeps the trajectory's path, as a
-        /// motion along a tool path (`follow`) must, which a replan would leave: where the rest
-        /// collides, it stops on the path (`FollowStatus.Stopping`), and past `tolerance` it holds
-        /// the robot where it is measured (`FollowStatus.Blocked`). `budget`, `lead`, `plan` and
-        /// `constraints` shape replans only.
-        replan: bool,
-        /// Where the path may change, for a trajectory that joins a motion whose path may change
-        /// to one whose path must not: `None`, all of it, as `replan` says. With a `Detour`, the
-        /// follower replans only where the rest of its motion collides within the detour's window,
-        /// or anywhere along a detour, takes the replan over no sooner than the window opens,
-        /// plans it to the first state of the detour's `then`, and takes up `then` from rest there
-        /// (`FollowStatus.Resumed`). Elsewhere, and along `then`, it keeps the path, as without
-        /// `replan`; a robot measured past `tolerance` is planned from likewise. It needs `replan`
-        /// on.
-        detour: Option<batchplan::Detour>,
+        /// What it keeps where the rest of its motion collides or the robot is measured past
+        /// `tolerance` (`Keeps`): `Keeps.Path`.
+        keeps: batchplan::Keeps,
     }
     methods {
         #[new]
@@ -106,6 +64,43 @@ value_class! {
         fn new(changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
             Ok(Self(Self::changed(Default::default(), changes)?))
         }
+    }
+}
+
+/// What a `Follower` keeps where the rest of its motion collides, or the robot is measured past
+/// `FollowerOptions.tolerance`: the trajectory's path, or only its goal. `Path` is right for any
+/// trajectory; `Goal` only for one from `plan`, whose path was the planner's choice. A tool path
+/// (`follow`) or a joined motion (`join`) must keep its path, as the hand's straight move to a
+/// grasp or away from it must, and the follower cannot tell where a trajectory came from: the
+/// caller says.
+#[pyclass(module = "batchplan", frozen, eq, eq_int, hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Keeps {
+    /// The trajectory's path: it stops on it where the rest collides (`FollowStatus.Stopping`),
+    /// and holds the robot where it is measured past `tolerance` (`FollowStatus.Blocked`). Right
+    /// for any trajectory.
+    Path,
+    /// The trajectory's goal: it plans a new free-space motion to where the trajectory ends, from
+    /// the path (`FollowStatus.Replanned`) or from where the robot is measured
+    /// (`FollowStatus.Reanchored`), and stops on the path where none is found in time. For a
+    /// trajectory from `plan` only, as the new motion leaves the path. `budget`, `lead`, `plan`
+    /// and `constraints` shape these plans only.
+    Goal,
+}
+
+impl Field for batchplan::Keeps {
+    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match self {
+            Self::Path => Keeps::Path,
+            Self::Goal => Keeps::Goal,
+        }
+        .into_bound_py_any(py)
+    }
+    fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Ok(match *value.cast::<Keeps>()?.get() {
+            Keeps::Path => Self::Path,
+            Keeps::Goal => Self::Goal,
+        })
     }
 }
 
@@ -120,22 +115,18 @@ pub(crate) enum FollowStatus {
     /// over is dropped: a later `Replanned` replaces it, and a `Following` before `at` keeps the
     /// old trajectory, which is then clear.
     Replanned { at: f64, trajectory: Py<PyAny> },
-    /// No way around in time, or none sought without `FollowerOptions.replan`: stopping on its
-    /// path, the stop clear. `contacts` is what the rest of the motion collided with where it was
-    /// first found to, as `Device.contacts` lists it: nearest first, its obstacles numbered as in
-    /// the worlds given to the tick the stop began at. The same at every tick of the stop while
-    /// the stop is clear. Where a GPU device's check finds a graze its CPU threads put a hair
-    /// outside, the nearest contact, less than 0.1 mm away.
+    /// No way around in time, or none sought (`Keeps.Path`): stopping on its path, the stop
+    /// clear. `contacts` is what the rest of the motion collided with where it was first found
+    /// to, as `Device.contacts` lists it: nearest first, its obstacles numbered as in the worlds
+    /// given to the tick the stop began at. The same at every tick of the stop while the stop is
+    /// clear. Where a GPU device's check finds a graze its CPU threads put a hair outside, the
+    /// nearest contact, less than 0.1 mm away.
     Stopping { contacts: Py<PyAny> },
     /// The motion it is on collides at `at` (seconds, on the caller's clock) and no stop within
     /// the limits ends short of it: stop the robot some other way. `contacts` is what it collides
     /// with then, its obstacles numbered as in the worlds given to this tick; at a graze, as for
     /// `Stopping`.
     Collides { at: f64, contacts: Py<PyAny> },
-    /// At rest at the end of a detour (`FollowerOptions.detour`): `trajectory`, the detour's
-    /// `then`, takes over at `at` (seconds, on the caller's clock), from rest, its path kept.
-    /// From then `Follower.trajectory` is it.
-    Resumed { at: f64, trajectory: Py<PyAny> },
     /// At the goal, at rest.
     Arrived(),
     /// At rest short of the goal after a stop: plan again from here, or give up. A follower that
@@ -169,10 +160,6 @@ impl FollowStatus {
                 "FollowStatus.Collides(at={at}, contacts={})",
                 contacts.bind(py).repr()?
             ),
-            Self::Resumed { at, trajectory } => format!(
-                "FollowStatus.Resumed(at={at}, trajectory={})",
-                trajectory.bind(py).repr()?
-            ),
             Self::Arrived() => "FollowStatus.Arrived()".to_owned(),
             Self::Blocked() => "FollowStatus.Blocked()".to_owned(),
             Self::Reanchored { off } => format!("FollowStatus.Reanchored(off={off})"),
@@ -195,10 +182,6 @@ impl FollowStatus {
             batchplan::FollowStatus::Collides { at, contacts } => Self::Collides {
                 at: field::shortest(*at),
                 contacts: contacts.to_py(py)?.unbind(),
-            },
-            batchplan::FollowStatus::Resumed { at, trajectory } => Self::Resumed {
-                at: field::shortest(*at),
-                trajectory: trajectory.to_py(py)?.unbind(),
             },
             batchplan::FollowStatus::Arrived => Self::Arrived(),
             batchplan::FollowStatus::Blocked => Self::Blocked(),
@@ -232,9 +215,10 @@ impl Tick {
     }
 }
 
-/// Follows a trajectory and replans it as the world changes: each `tick` gives the state to
-/// command and checks the rest of the motion against the worlds it is given, which are uploaded
-/// again as the scene changes. Ticks from several threads take turns.
+/// Follows a trajectory as the world changes, stopping on its path, or replanning it, where the
+/// rest collides: each `tick` gives the state to command and checks the rest of the motion
+/// against the worlds it is given, which are uploaded again as the scene changes. Ticks from
+/// several threads take turns.
 #[pyclass(module = "batchplan", frozen)]
 pub(crate) struct Follower(Mutex<batchplan::Follower>);
 
@@ -251,9 +235,9 @@ impl Follower {
 #[pymethods]
 impl Follower {
     /// Follows `trajectory` in world `world` of the worlds each tick is given, from time `now`,
-    /// toward where it ends, or with a detour, toward the start of its `then` and along it. Plan
-    /// options that `plan` refuses raise `InputError` here, before a replan would fail with the
-    /// robot moving, and so, where it replans, do constraints the goal of its replans breaks.
+    /// toward where it ends. Plan options that `plan` refuses raise `InputError` here, before a
+    /// replan would fail with the robot moving, and so, where it replans, do constraints the goal
+    /// of its replans breaks.
     /// Times are seconds in single precision: count them from a recent origin, as
     /// `time.monotonic() - t0`, since they hold a millisecond only below about 16,000 s (4.5 h).
     #[new]
@@ -277,9 +261,9 @@ impl Follower {
     /// known. First, when the measured state is farther from the trajectory than the tolerance,
     /// a new trajectory from it (`FollowStatus.Reanchored`), or a hold there where it does not
     /// replan; then, when the rest of the motion collides in `worlds`, a replan from the state the
-    /// robot will be in at `now + budget + lead` (with a `Detour`, no sooner than its window
-    /// opens), or a controlled stop when none is found in time, the collision comes sooner or it
-    /// does not replan. A tick that replans takes as long as the plan does, up to `budget`.
+    /// robot will be in at `now + budget + lead`, or a controlled stop when none is found in time,
+    /// the collision comes sooner or it does not replan. A tick that replans takes as long as the
+    /// plan does, up to `budget`.
     /// `device` is one for the robot the follower was made with, not holding what it holds.
     /// `now` is on the clock the follower was made with: seconds from a recent origin.
     #[pyo3(signature = (device, worlds, now, measured = None))]
@@ -500,8 +484,8 @@ pub(crate) fn servo(
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<Detour>()?;
     m.add_class::<FollowerOptions>()?;
+    m.add_class::<Keeps>()?;
     m.add_class::<FollowStatus>()?;
     m.add_class::<Tick>()?;
     m.add_class::<Follower>()?;

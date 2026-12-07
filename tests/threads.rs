@@ -7,8 +7,8 @@ mod common;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    AttachedObject, Device, IkOptions, IkProblem, Obstacle, PlanOptions, PlanProblem, RrtOptions,
-    RrtProblem, ShortcutOptions, SphereOptions, World, rrt, sdf, shortcut,
+    AttachedObject, Device, IkOptions, IkProblem, Obstacle, PlanOptions, PlanProblem,
+    SphereOptions, World, sdf,
 };
 use glam::Vec3;
 
@@ -57,31 +57,6 @@ fn a_one_thread_device_works_on_its_one_thread() {
     assert!(planned.len() >= 2, "{} paths planned", planned.len());
     let timed = batchplan::time(&device, &planned, 1.0, &[]).unwrap();
     assert!(timed.iter().all(Result::is_ok));
-    let searches: Vec<RrtProblem> = problems
-        .iter()
-        .map(|p| RrtProblem {
-            world: p.world,
-            start: p.start.clone(),
-            goals: vec![p.goal.joints().unwrap().to_vec()],
-            hold: vec![],
-            constraints: vec![],
-        })
-        .collect();
-    let found = rrt::connect(&device, &worlds, &searches, &RrtOptions::default()).unwrap();
-    let (world, mut paths): (Vec<u32>, Vec<Vec<f32>>) = problems
-        .iter()
-        .zip(found.paths)
-        .filter_map(|(p, path)| Some((p.world, path?)))
-        .unzip();
-    assert!(!paths.is_empty());
-    shortcut::shortcut(
-        &device,
-        &worlds,
-        &world,
-        &mut paths,
-        &ShortcutOptions::default(),
-    )
-    .unwrap();
     // Picking something up mid-task fits its spheres on the calling thread.
     let held = robot
         .attach(&AttachedObject {

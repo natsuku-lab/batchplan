@@ -1,28 +1,28 @@
-//! RRT-Connect's search (`Connect`), its trees and samples, and the batched calls that run it.
+//! RRT-Connect's search (`Connect`), its trees and samples.
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use fearless_simd::prelude::*;
 use fearless_simd::{Level, Simd, dispatch, f32x8};
 
 use super::ahead::{Ahead, Sharing};
-use crate::constraint::{self, HandConstraint, Projector, Region};
-use crate::device::{Device, Worlds};
-use crate::edges::{self, Deferred, EdgeQuery, Keep, Search, Wanted};
+use crate::constraint::{HandConstraint, Projector, Region};
+use crate::edges::{self, EdgeQuery, Keep, Search, Wanted};
 use crate::error::{Result, ensure_input};
 use crate::lanes::LANES;
 use crate::robot::Robot;
 
-/// How [`connect`] searches.
+/// How [`plan`](crate::plan) searches for each path: the straight line to each goal, bent around
+/// what it only grazes, then RRT-Connect, whose trees grow toward samples near that line first and
+/// then from across the joint ranges.
 #[derive(Clone, Copy, Debug)]
 pub struct RrtOptions {
     /// Longest edge a tree grows by (joint-space distance).
     pub range: f32,
     /// Spacing of collision checks along edges (joint-space distance), at least 1e-4.
     pub resolution: f32,
-    /// Samples a problem draws from the joint ranges before it gives up; the tube's (see the
-    /// module docs) come on top. 0 tries only the straight lines and their bends.
+    /// Samples a problem draws from the joint ranges before it gives up; those near the straight
+    /// line come on top. 0 tries only the straight lines and their bends.
     pub max_iterations: usize,
     /// Where in the Halton sequence samples start.
     pub rng_seed: u64,
@@ -47,9 +47,8 @@ impl Default for RrtOptions {
 }
 
 impl RrtOptions {
-    /// An `Error::Input` naming the first option a search cannot run with, as the calls that take
-    /// them return it: for a host to refuse options when they are set.
-    pub fn check(&self) -> Result<()> {
+    /// An `Error::Input` naming the first option a search cannot run with.
+    pub(crate) fn check(&self) -> Result<()> {
         ensure_input!(
             self.range > 0.0,
             "the search's range must be positive, got {}",
@@ -68,34 +67,23 @@ impl RrtOptions {
 
 /// A search from a start to any of a set of goals, in one world.
 #[derive(Clone, Debug)]
-pub struct RrtProblem {
+pub(crate) struct RrtProblem {
     /// The world's index in the batch.
-    pub world: u32,
+    pub(crate) world: u32,
     /// Where the path starts.
-    pub start: Vec<f32>,
+    pub(crate) start: Vec<f32>,
     /// The path may end at any of these.
-    pub goals: Vec<Vec<f32>>,
+    pub(crate) goals: Vec<Vec<f32>>,
     /// Joints that stay where `start` has them, as an arm that waits while another moves; every
     /// goal has the same values there.
-    pub hold: Vec<usize>,
+    pub(crate) hold: Vec<usize>,
     /// Where the hands must stay along the path; the start and every goal must keep them.
-    pub constraints: Vec<HandConstraint>,
+    pub(crate) constraints: Vec<HandConstraint>,
 }
 
 /// Whether `hold` names joints of the configurations whose values `goal` keeps from `start`.
 pub(crate) fn holds(start: &[f32], goal: &[f32], hold: &[usize]) -> bool {
     hold.iter().all(|&j| j < start.len() && goal[j] == start[j])
-}
-
-/// What [`connect`] found for each problem.
-#[derive(Clone, Debug)]
-#[non_exhaustive]
-pub struct RrtResult {
-    /// The problems, in order.
-    pub problems: Vec<RrtProblem>,
-    /// Each problem's path as waypoints (`[k, dof]`, start first), if one was found. The edges
-    /// between waypoints are collision-free at `resolution`.
-    pub paths: Vec<Option<Vec<f32>>>,
 }
 
 pub(crate) fn distance(a: &[f32], b: &[f32]) -> f32 {
@@ -131,61 +119,17 @@ pub(crate) enum Sampling {
     JointRanges,
 }
 
-/// Finds a collision-free waypoint path from each problem's start to one of its goals. Starts and
-/// goals in collision are skipped; a problem without a free start or goal has no path.
-pub fn connect(
-    device: &Device,
-    worlds: &Worlds,
+/// Each problem's path as waypoints (`[k, dof]`, start first), if its search found one: the
+/// searches run on `device`'s threads as `plan` runs them, alone and keeping no clearance first.
+#[cfg(test)]
+pub(crate) fn connect(
+    device: &crate::Device,
+    worlds: &crate::Worlds,
     problems: &[RrtProblem],
     o: &RrtOptions,
-) -> Result<RrtResult> {
-    connect_until(device, worlds, problems, o, None)
-}
-
-/// [`connect`] that stops searching once `deadline` passes.
-pub(crate) fn connect_until(
-    device: &Device,
-    worlds: &Worlds,
-    problems: &[RrtProblem],
-    o: &RrtOptions,
-    deadline: Option<Instant>,
-) -> Result<RrtResult> {
+) -> Vec<Option<Vec<f32>>> {
+    use crate::edges::Deferred;
     let robot = device.robot();
-    let n = robot.dof();
-    o.check()?;
-    for (i, p) in problems.iter().enumerate() {
-        ensure_input!(
-            (p.world as usize) < worlds.len(),
-            "problem {i} references world {} of {}",
-            p.world,
-            worlds.len()
-        );
-        ensure_input!(
-            p.start.len() == n,
-            "problem {i}: the start must have {n} values"
-        );
-        ensure_input!(
-            p.goals.iter().all(|g| g.len() == n),
-            "problem {i}: goals must have {n} values"
-        );
-        ensure_input!(
-            robot.within(&p.start) && p.goals.iter().all(|g| robot.within(g)),
-            "problem {i}: the start and goals must be within the joint limits"
-        );
-        ensure_input!(
-            p.goals.iter().all(|g| holds(&p.start, g, &p.hold)),
-            "problem {i}: held joints must be joints of the robot, with the start's values in every goal"
-        );
-        if !p.constraints.is_empty() {
-            constraint::check(robot, &p.constraints, &format!("problem {i}"))?;
-            let mut ends = std::iter::once(&p.start).chain(&p.goals);
-            if let Some(why) = ends.find_map(|q| constraint::breach(robot, &p.constraints, q)) {
-                return Err(crate::error::input!(
-                    "problem {i}: an end breaks its constraints: {why}"
-                ));
-            }
-        }
-    }
     let mut searches: Vec<_> = problems
         .iter()
         .map(|p| {
@@ -199,11 +143,10 @@ pub(crate) fn connect_until(
         .collect();
     let mut running: Vec<&mut dyn Search> =
         searches.iter_mut().map(|s| s as &mut dyn Search).collect();
-    device.search(worlds, &mut running, deadline)?;
-    Ok(RrtResult {
-        problems: problems.to_vec(),
-        paths: searches.into_iter().map(|s| s.into_inner().path).collect(),
-    })
+    device
+        .search(worlds, &mut running, None)
+        .expect("the tests' worlds are uploaded to the device searched on");
+    searches.into_iter().map(|s| s.into_inner().path).collect()
 }
 
 /// Nodes with parents, and each node's dynamic-domain radius. Coordinates are stored per joint
@@ -1553,6 +1496,57 @@ mod tests {
                 "a bend moves a held joint: {d:?}"
             );
         }
+    }
+
+    /// A straight line a small ball only grazes is bent around it rather than given up for a
+    /// search's detour: the UR5e's path keeps to the line's route, through a via point or two
+    /// beside it, and is barely longer.
+    #[test]
+    fn a_line_a_small_ball_grazes_is_bent_around_it() {
+        use crate::device::{CollisionWeights, Device};
+        use crate::robot::RobotOptions;
+        use crate::world::{Obstacle, World};
+        let ur5e = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/ur5e/ur_description/urdf/ur5e.urdf"
+        );
+        let robot = Robot::load(ur5e, &RobotOptions::default()).unwrap();
+        let cpu = Device::cpu(&robot).unwrap();
+        let n = robot.dof();
+        let start = robot.default_q().to_vec();
+        let mut goal = start.clone();
+        goal[0] += 2.0;
+        goal[2] -= 0.8;
+        // A small ball where the hand passes halfway along the line.
+        let middle: Vec<f32> = start
+            .iter()
+            .zip(&goal)
+            .map(|(a, b)| 0.5 * (a + b))
+            .collect();
+        let ball = Obstacle::sphere(robot.ee_pose(&middle, 0).position, 0.02);
+        let worlds = cpu.upload(&[World::new(vec![ball])]).unwrap();
+        let blocked = cpu
+            .evaluate(&worlds, &[0], &middle, &CollisionWeights::NONE)
+            .unwrap();
+        assert!(!blocked.collision_free(0), "the straight line must collide");
+        let problem = RrtProblem {
+            world: 0,
+            start: start.clone(),
+            goals: vec![goal.clone()],
+            hold: vec![],
+            constraints: vec![],
+        };
+        let path = connect(&cpu, &worlds, &[problem], &RrtOptions::default())
+            .remove(0)
+            .expect("a path");
+        let edges = path.chunks(n).zip(path.chunks(n).skip(1));
+        let length: f32 = edges.map(|(a, b)| distance(a, b)).sum();
+        let straight = distance(&start, &goal);
+        assert!(path.len() / n <= 4, "{} waypoints", path.len() / n);
+        assert!(
+            length < 1.1 * straight,
+            "{length} rad against {straight} straight"
+        );
     }
 
     /// The k-d tree finds exactly the node the scan finds, as the tree grows: the same distance,

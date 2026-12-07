@@ -92,8 +92,6 @@ def test_options_are_checked_as_their_calls_check_them():
     defaults = (
         bp.IkOptions(),
         bp.PlanOptions(),
-        bp.RrtOptions(),
-        bp.ShortcutOptions(),
         bp.ToolPathOptions(),
     )
     for options in defaults:
@@ -105,9 +103,9 @@ def test_options_are_checked_as_their_calls_check_them():
     with pytest.raises(bp.InputError, match="goal_ik needs positive tolerances"):
         bp.PlanOptions(goal_ik=bp.IkOptions(position_tolerance=float("nan"))).check()
     with pytest.raises(bp.InputError, match="range must be positive"):
-        bp.RrtOptions(range=0.0).check()
+        bp.PlanOptions(rrt=bp.RrtOptions(range=0.0)).check()
     with pytest.raises(bp.InputError, match="smallest change must be positive"):
-        bp.ShortcutOptions(min_change=0.0).check()
+        bp.PlanOptions(shortcut=bp.ShortcutOptions(min_change=0.0)).check()
     with pytest.raises(bp.InputError, match="steps must be finite"):
         bp.ToolPathOptions(step=0.0).check()
 

@@ -1,30 +1,17 @@
-//! RRT-Connect, shortcutting and smoothing, and the planner searching with them. GPU parts are
-//! skipped when no adapter is available unless `BATCHPLAN_REQUIRE_GPU=1`.
+//! The planner's search, shortcuts and smoothing, through `plan`. GPU parts are skipped when no
+//! adapter is available unless `BATCHPLAN_REQUIRE_GPU=1`.
 
 #[path = "../examples/common/mod.rs"]
 mod common;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionWeights, Device, Obstacle, PlanOptions, PlanProblem, Robot, RobotOptions, RrtOptions,
-    RrtProblem, ShortcutOptions, Trajectory, World, Worlds, rrt, shortcut,
+    CollisionWeights, Contact, Device, Obstacle, PlanOptions, PlanProblem, Robot, RobotOptions,
+    Trajectory, World,
 };
 use glam::{Quat, Vec3};
 
 const UR5E: &str = "ur5e/ur_description/urdf/ur5e.urdf";
-
-fn searches(problems: &[PlanProblem]) -> Vec<RrtProblem> {
-    problems
-        .iter()
-        .map(|p| RrtProblem {
-            world: p.world,
-            start: p.start.clone(),
-            goals: vec![p.goal.joints().unwrap().to_vec()],
-            hold: vec![],
-            constraints: vec![],
-        })
-        .collect()
-}
 
 fn length(path: &[f32], n: usize) -> f32 {
     path.chunks(n)
@@ -39,181 +26,10 @@ fn length(path: &[f32], n: usize) -> f32 {
         .sum()
 }
 
-/// Every edge of every path sampled at `resolution` on the CPU: the worst clearance.
-fn worst_clearance(cpu: &Device, worlds: &Worlds, paths: &[(u32, &[f32])], resolution: f32) -> f32 {
-    let n = cpu.robot().dof();
-    let (mut q, mut item_world) = (vec![], vec![]);
-    for &(world, path) in paths {
-        for (a, b) in path.chunks(n).zip(path.chunks(n).skip(1)) {
-            let d = a
-                .iter()
-                .zip(b)
-                .map(|(x, y)| (x - y).powi(2))
-                .sum::<f32>()
-                .sqrt();
-            let count = (d / resolution).ceil().max(1.0) as usize;
-            for k in 0..=count {
-                let t = k as f32 / count as f32;
-                q.extend(a.iter().zip(b).map(|(x, y)| x + (y - x) * t));
-                item_world.push(world);
-            }
-        }
-    }
-    let e = cpu
-        .evaluate(worlds, &item_world, &q, &CollisionWeights::NONE)
-        .unwrap();
-    e.world_clearance
-        .iter()
-        .chain(&e.self_clearance)
-        .fold(f32::INFINITY, |m, &v| m.min(v))
-}
-
+/// Far reaches of the UR5e plan, their timed plans clear a check four times denser than
+/// validation, and every device plans them the same.
 #[test]
-fn rrt_paths_are_collision_free_under_a_denser_check() {
-    let robot = Robot::load(common::asset(UR5E), &RobotOptions::default()).unwrap();
-    let cpu = Device::cpu(&robot).unwrap();
-    let n = robot.dof();
-    let (scene, problems) = common::far_reaches(&robot, &cpu, 12, true);
-    let on_cpu = cpu.upload(&scene).unwrap();
-    let o = RrtOptions::default();
-    for d in common::devices(&robot) {
-        let found = rrt::connect(&d, &d.upload(&scene).unwrap(), &searches(&problems), &o).unwrap();
-        let mut paths = vec![];
-        for (p, path) in problems.iter().zip(&found.paths) {
-            let Some(path) = path else { continue };
-            assert!(
-                path[..n] == p.start[..] && path[path.len() - n..] == *p.goal.joints().unwrap(),
-                "{}: wrong ends",
-                d.name()
-            );
-            let longest = path
-                .chunks(n)
-                .zip(path.chunks(n).skip(1))
-                .map(|(a, b)| {
-                    a.iter()
-                        .zip(b)
-                        .map(|(x, y)| (x - y).powi(2))
-                        .sum::<f32>()
-                        .sqrt()
-                })
-                .fold(0.0f32, f32::max);
-            // Only a straight line from start to goal, or one bent through a via point or two, may
-            // have edges longer than the range.
-            assert!(
-                path.len() <= 4 * n || longest <= o.range * 1.0001,
-                "{}: an edge of {longest}",
-                d.name()
-            );
-            paths.push((p.world, &path[..]));
-        }
-        eprintln!(
-            "{}: RRT-Connect found {} of {} paths",
-            d.name(),
-            paths.len(),
-            problems.len()
-        );
-        assert!(
-            paths.len() >= 10,
-            "{}: found only {} paths",
-            d.name(),
-            paths.len()
-        );
-        let worst = worst_clearance(&cpu, &on_cpu, &paths, o.resolution / 4.0);
-        assert!(worst > -1e-3, "{}: an edge penetrates by {worst}", d.name());
-    }
-}
-
-#[test]
-fn shortcutting_never_lengthens_a_path() {
-    let robot = Robot::load(common::asset(UR5E), &RobotOptions::default()).unwrap();
-    let cpu = Device::cpu(&robot).unwrap();
-    let n = robot.dof();
-    let (scene, problems) = common::far_reaches(&robot, &cpu, 12, true);
-    let worlds = cpu.upload(&scene).unwrap();
-    let found = rrt::connect(&cpu, &worlds, &searches(&problems), &RrtOptions::default()).unwrap();
-    let (world, raw): (Vec<u32>, Vec<Vec<f32>>) = problems
-        .iter()
-        .zip(found.paths)
-        .filter_map(|(p, path)| Some((p.world, path?)))
-        .unzip();
-    let mut short = raw.clone();
-    let o = ShortcutOptions::default();
-    shortcut::shortcut(&cpu, &worlds, &world, &mut short, &o).unwrap();
-    let (mut before, mut after) = (0.0, 0.0);
-    for (a, b) in raw.iter().zip(&short) {
-        assert!(
-            length(b, n) <= length(a, n),
-            "shortcutting lengthened a path: {} > {}",
-            length(b, n),
-            length(a, n)
-        );
-        assert!(
-            a[..n] == b[..n] && a[a.len() - n..] == b[b.len() - n..],
-            "shortcutting moved an end"
-        );
-        (before, after) = (before + length(a, n), after + length(b, n));
-    }
-    let straight: f32 = raw
-        .iter()
-        .map(|p| length(&[&p[..n], &p[p.len() - n..]].concat(), n))
-        .sum();
-    eprintln!(
-        "total length {before:.1} -> {after:.1} over {} paths; straight lines {straight:.1}",
-        raw.len()
-    );
-    // Straight lines from start to goal bound the length from below.
-    assert!(
-        after < before && after < 1.1 * straight,
-        "shortcutting barely helped: {before} -> {after}"
-    );
-    let paths: Vec<(u32, &[f32])> = world
-        .iter()
-        .copied()
-        .zip(short.iter().map(|p| &p[..]))
-        .collect();
-    let worst = worst_clearance(&cpu, &worlds, &paths, o.resolution / 4.0);
-    assert!(worst > -1e-3, "a shortcut penetrates by {worst}");
-}
-
-#[test]
-fn fixed_seeds_give_fixed_results() {
-    let robot = Robot::load(common::asset(UR5E), &RobotOptions::default()).unwrap();
-    let cpu = Device::cpu(&robot).unwrap();
-    let (scene, problems) = common::far_reaches(&robot, &cpu, 6, true);
-    let worlds = cpu.upload(&scene).unwrap();
-    let run = |rrt: RrtOptions| {
-        let found = rrt::connect(&cpu, &worlds, &searches(&problems), &rrt).unwrap();
-        let (world, mut paths): (Vec<u32>, Vec<Vec<f32>>) = problems
-            .iter()
-            .zip(found.paths)
-            .filter_map(|(p, path)| Some((p.world, path?)))
-            .unzip();
-        shortcut::shortcut(
-            &cpu,
-            &worlds,
-            &world,
-            &mut paths,
-            &ShortcutOptions::default(),
-        )
-        .unwrap();
-        paths
-    };
-    let rrt = RrtOptions::default();
-    let first = run(rrt);
-    assert!(!first.is_empty());
-    assert_eq!(first, run(rrt));
-    assert_ne!(
-        first,
-        run(RrtOptions {
-            rng_seed: rrt.rng_seed + 1,
-            ..rrt
-        }),
-        "the seed changes nothing"
-    );
-}
-
-#[test]
-fn plan_solves_every_problem_rrt_connect_reaches() {
+fn far_reaches_plan_clear_and_alike_on_every_device() {
     let robot = Robot::load(common::asset(UR5E), &RobotOptions::default()).unwrap();
     let cpu = Device::cpu(&robot).unwrap();
     let n = robot.dof();
@@ -223,14 +39,7 @@ fn plan_solves_every_problem_rrt_connect_reaches() {
     for d in common::devices(&robot) {
         let worlds = d.upload(&scene).unwrap();
         let result = batchplan::plan(&d, &worlds, &problems, &PlanOptions::default()).unwrap();
-        let reachable =
-            rrt::connect(&d, &worlds, &searches(&problems), &RrtOptions::default()).unwrap();
-        let rrt = reachable.paths.iter().flatten().count();
-        eprintln!(
-            "{}: planned {}/24, RRT-Connect {rrt}/24",
-            d.name(),
-            result.solved().count()
-        );
+        eprintln!("{}: planned {}/24", d.name(), result.solved().count());
         // Many goals lie a turn away past the table, where only their equivalents can be reached.
         assert!(
             result.solved().count() >= 20,
@@ -238,13 +47,6 @@ fn plan_solves_every_problem_rrt_connect_reaches() {
             d.name(),
             result.solved().count()
         );
-        for (i, path) in reachable.paths.iter().enumerate() {
-            assert!(
-                path.is_none() || result.best(i).is_some(),
-                "{}: RRT-Connect reaches problem {i}; the plan does not",
-                d.name()
-            );
-        }
         // Every plan, timed and sampled 4x denser than validation, under the CPU model.
         let (mut q, mut item_world) = (vec![], vec![]);
         for s in result.solved() {
@@ -341,21 +143,27 @@ fn a_search_without_a_limit_relaxes_its_clearance_as_one_with() {
     let start = vec![-1.2, 0.3, 0.0, -1.8, 0.0, 2.0, 0.8];
     let mut goal = start.clone();
     goal[0] = 1.2;
-    let problem = PlanProblem::new(0, start, goal);
-    let keeping = RrtOptions {
-        clearance: 1.0,
-        ..PlanOptions::default().rrt
-    };
-    let kept = rrt::connect(
-        &device,
-        &worlds,
-        &searches(std::slice::from_ref(&problem)),
-        &keeping,
-    );
+    // No path keeps a metre from the wall: the first link, which only the first joint moves, turns
+    // in place beside it, within a metre of it at every angle.
+    let angles = 32;
+    let (lower, upper) = (robot.lower()[0], robot.upper()[0]);
+    let turned: Vec<f32> = (0..=angles)
+        .flat_map(|k| {
+            let mut q = start.clone();
+            q[0] = lower + (upper - lower) * k as f32 / angles as f32;
+            q
+        })
+        .collect();
+    let near = device
+        .contacts(&worlds, &vec![0; angles + 1], &turned, 1.0)
+        .unwrap();
+    let first_link =
+        |c: &Contact| matches!(c, Contact::World { link, .. } if link == "panda_link1");
     assert!(
-        kept.unwrap().paths[0].is_none(),
-        "a path keeps a metre from the wall"
+        near.iter().all(|at| at.iter().any(first_link)),
+        "the first link keeps a metre from the wall at some angle"
     );
+    let problem = PlanProblem::new(0, start, goal);
     for max_iterations in [10_000, usize::MAX] {
         let mut o = PlanOptions::default();
         o.rrt.clearance = 1.0;
@@ -421,6 +229,8 @@ fn continuous_joints_turn_the_short_way_unless_it_is_blocked() {
             d.name()
         );
 
+        // The long way round ends a whole turn from the goal the short way names, and the search
+        // finds it only where its distances and steps wrap.
         let blocked = PlanProblem {
             world: 1,
             ..problem.clone()
@@ -433,34 +243,6 @@ fn continuous_joints_turn_the_short_way_unless_it_is_blocked() {
         assert!(
             turned > 4.0,
             "{}: turned {turned} rad; the short way is blocked",
-            d.name()
-        );
-
-        // With the fin along +x instead, only the way through pi is open, and RRT-Connect finds
-        // it: its distances and steps wrap.
-        let fin = |x: f32| {
-            World::new(vec![Obstacle::Cuboid {
-                center: Vec3::new(x, 0.0, 0.15),
-                half_extents: Vec3::new(0.1, 0.01, 0.25),
-                rotation: Quat::IDENTITY,
-            }])
-        };
-        let worlds = d.upload(&[fin(0.55)]).unwrap();
-        let search = RrtProblem {
-            world: 0,
-            start: problem.start.clone(),
-            goals: vec![problem.goal.joints().unwrap().to_vec()],
-            hold: vec![],
-            constraints: vec![],
-        };
-        let found = rrt::connect(&d, &worlds, &[search], &RrtOptions::default()).unwrap();
-        let path = found.paths[0]
-            .as_ref()
-            .unwrap_or_else(|| panic!("{}: RRT-Connect found no way through pi", d.name()));
-        let turned = travel(path, 2)[0];
-        assert!(
-            turned < 5.0,
-            "{}: RRT-Connect turned {turned} rad, the blocked long way",
             d.name()
         );
     }
@@ -509,60 +291,9 @@ fn ur5e_reaches_a_goal_a_turn_away_the_other_way_round() {
     }
 }
 
-/// Shortcuts between whole configurations keep a joint that swings out and back on a detour;
-/// straightening each joint in turn removes it.
-#[test]
-fn shortcutting_straightens_a_joint_that_swings_back() {
-    let robot = Robot::load(common::asset(UR5E), &RobotOptions::default()).unwrap();
-    let cpu = Device::cpu(&robot).unwrap();
-    let n = robot.dof();
-    let start = robot.default_q().to_vec();
-    let mut goal = start.clone();
-    goal[0] += 2.0;
-    goal[2] -= 0.8;
-    // A small ball where the hand passes halfway along the straight line, and a detour over it on
-    // which the wrist turns 1.5 rad out and back.
-    let middle: Vec<f32> = start
-        .iter()
-        .zip(&goal)
-        .map(|(a, b)| 0.5 * (a + b))
-        .collect();
-    let ball = Obstacle::sphere(robot.ee_pose(&middle, 0).position, 0.02);
-    let worlds = cpu.upload(&[World::new(vec![ball])]).unwrap();
-    let mut over = middle.clone();
-    over[1] -= 0.4;
-    over[n - 1] += 1.5;
-    let detour = [start, over, goal.clone()].concat();
-    let o = ShortcutOptions {
-        straighten: true,
-        ..Default::default()
-    };
-    let blocked = cpu
-        .evaluate(&worlds, &[0], &middle, &CollisionWeights::NONE)
-        .unwrap();
-    assert!(!blocked.collision_free(0), "the straight line must collide");
-    assert!(
-        worst_clearance(&cpu, &worlds, &[(0, &detour)], o.resolution / 4.0) > o.clearance,
-        "the detour must be clear"
-    );
-    let mut paths = vec![detour];
-    shortcut::shortcut(&cpu, &worlds, &[0], &mut paths, &o).unwrap();
-    let wrist = travel(&paths[0], n)[n - 1];
-    // None; 0.84 rad without straightening, smoothing alone.
-    assert!(
-        wrist < 0.1,
-        "the wrist turns {wrist} rad, for none from start to goal"
-    );
-    assert!(
-        worst_clearance(&cpu, &worlds, &[(0, &paths[0])], o.resolution / 4.0) > -1e-3,
-        "the shortcut path collides"
-    );
-}
-
 /// Random Panda reaches with a ball where the hand passes halfway along the straight line: samples
 /// drawn near the line first keep the planned paths near it (3.8% longer on average, two more than
-/// 10% longer, against 7.3% and nine when samples come from the joint ranges at once). A UR5e's
-/// straight line a small ball only grazes is bent around it, barely longer.
+/// 10% longer, against 7.3% and nine when samples come from the joint ranges at once).
 #[test]
 fn plans_around_a_ball_on_the_straight_line_stay_near_it() {
     let robot = common::panda().unwrap();
@@ -631,44 +362,6 @@ fn plans_around_a_ball_on_the_straight_line_stay_near_it() {
     assert!(
         far <= 5,
         "{far} paths are more than 10% longer than straight"
-    );
-    // A straight line an obstacle only grazes is bent around it rather than given up for a
-    // search's detour: the path keeps to the line's route, through a via point or two beside it,
-    // and is barely longer.
-    let robot = Robot::load(common::asset(UR5E), &RobotOptions::default()).unwrap();
-    let cpu = Device::cpu(&robot).unwrap();
-    let n = robot.dof();
-    let start = robot.default_q().to_vec();
-    let mut goal = start.clone();
-    goal[0] += 2.0;
-    goal[2] -= 0.8;
-    // A small ball where the hand passes halfway along the line.
-    let middle: Vec<f32> = start
-        .iter()
-        .zip(&goal)
-        .map(|(a, b)| 0.5 * (a + b))
-        .collect();
-    let ball = Obstacle::sphere(robot.ee_pose(&middle, 0).position, 0.02);
-    let worlds = cpu.upload(&[World::new(vec![ball])]).unwrap();
-    let blocked = cpu
-        .evaluate(&worlds, &[0], &middle, &CollisionWeights::NONE)
-        .unwrap();
-    assert!(!blocked.collision_free(0), "the straight line must collide");
-    let problem = RrtProblem {
-        world: 0,
-        start: start.clone(),
-        goals: vec![goal.clone()],
-        hold: vec![],
-        constraints: vec![],
-    };
-    let result = rrt::connect(&cpu, &worlds, &[problem], &RrtOptions::default()).unwrap();
-    let path = result.paths[0].as_ref().expect("a path");
-    let straight = length(&[start, goal].concat(), n);
-    assert!(path.len() / n <= 4, "{} waypoints", path.len() / n);
-    assert!(
-        length(path, n) < 1.1 * straight,
-        "{} rad against {straight} straight",
-        length(path, n)
     );
 }
 

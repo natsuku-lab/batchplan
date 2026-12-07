@@ -241,14 +241,8 @@ Guide: [planning.md](planning.md#planning-a-path).
 | `PlanResult::best(problem)` | The shortest valid seed. |
 | `PlanResult::solved()` | Every problem with a valid seed, with its best path's control points (`[points, dof]`); `Trajectory::try_new` times one for execution. |
 | `plan(device, worlds, problems, o)` | Plans a collision-free path for each problem, all in one batch: a search, shortcuts and smoothing, then a B-spline fitted along it and checked; with `PlanOptions::seeds`, trajectory optimization too. |
-| `RrtOptions` | How `connect` searches. Fields: `range`, `resolution`, `max_iterations`, `rng_seed`, `clearance`, `clearance_ramp`. |
-| `RrtOptions::check()` | An `Error::Input` naming the first option a search cannot run with, as the calls that take them return it: for a host to refuse options when they are set. |
-| `RrtProblem` | A search from a start to any of a set of goals, in one world. Fields: `world`, `start`, `goals`, `hold`, `constraints`. |
-| `RrtResult` | What `connect` found for each problem. Fields: `problems`, `paths`. |
-| `rrt::connect(device, worlds, problems, o)` | Finds a collision-free waypoint path from each problem's start to one of its goals. |
-| `ShortcutOptions` | How `shortcut` shortens paths. Fields: `resolution`, `passes`, `min_change`, `straighten`, `clearance`, `clearance_ramp`. |
-| `ShortcutOptions::check()` | An `Error::Input` naming the first option shortcutting cannot run with, as the calls that take them return it: for a host to refuse options when they are set. |
-| `shortcut::shortcut(device, worlds, world, paths, o)` | Shortens and smooths each path (`[k, dof]` waypoints in world `world[i]`) in place. |
+| `RrtOptions` | How `plan` searches for each path: the straight line to each goal, bent around what it only grazes, then RRT-Connect, whose trees grow toward samples near that line first and then from across the joint ranges. Fields: `range`, `resolution`, `max_iterations`, `rng_seed`, `clearance`, `clearance_ramp`. |
+| `ShortcutOptions` | How `plan` shortens and smooths the path its search finds: passes of shortcuts between waypoints that see each other and of smoothing, and with `straighten`, each joint straightened in turn. Fields: `resolution`, `passes`, `min_change`, `straighten`, `clearance`, `clearance_ramp`. |
 | `HandConstraint` | Where hand `hand` may be at every point of a path: its origin within `position` of `pose.position` along each axis, its z axis within `tilt` of `pose`'s z axis, and turned about that axis within `twist` of `pose`'s turn, all in the world or, with `relative_to`, in another hand's frame. Fields: `hand`, `relative_to`, `pose`, `position`, `tilt`, `twist`. |
 | `HandConstraint::new(hand, pose)` | Hand `hand` measured from `pose` in the world, with every bound free. Guide: [constraints along the path](planning.md#constraints-along-the-path). |
 | `PoseTolerance` | Per-axis pose tolerances for `ToolPath` and `HandPath`: how far the tracked frame may stray from each interpolated pose along the path. Fields: `position`, `rotation`, `world_position`. |
@@ -412,12 +406,12 @@ Guide: [planning.md](planning.md#live-motion).
 
 | | |
 |---|---|
-| `FollowerOptions` | How a `Follower` checks and replans. Fields: `budget`, `lead`, `check_every`, `plan`, `constraints`, `holding`, `tolerance`, `replan`, `detour`. |
-| `Detour` | A detour a `Follower` may take from a trajectory that joins a motion whose path may change with one whose path must not: a way joined into the straight move to a grasp, or a move away joined into the next way. Fields: `from`, `until`, `then`. |
-| `FollowStatus` | What a `Follower` did at a tick. Variants: `Following`, `Replanned`, `Stopping`, `Collides`, `Resumed`, `Arrived`, `Blocked`, `Reanchored`. |
+| `FollowerOptions` | How a `Follower` checks and replans. Fields: `budget`, `lead`, `check_every`, `plan`, `constraints`, `holding`, `tolerance`, `keeps`. |
+| `Keeps` | What a `Follower` keeps where the rest of its motion collides, or the robot is measured past `FollowerOptions::tolerance`: the trajectory's path, or only its goal. Variants: `Path`, `Goal`. |
+| `FollowStatus` | What a `Follower` did at a tick. Variants: `Following`, `Replanned`, `Stopping`, `Collides`, `Arrived`, `Blocked`, `Reanchored`. |
 | `Tick` | The state to command at a tick, and what the follower did. Fields: `state`, `status`. |
-| `Follower` | Follows a trajectory and replans it as the world changes. |
-| `Follower::try_new(robot, world, trajectory, now, o)` | Follows `trajectory` in world `world` of the worlds each tick is given, from time `now` (seconds, on the caller's clock), toward where it ends, or with a detour, toward the start of its `then` and along it. |
+| `Follower` | Follows a trajectory as the world changes, stopping on its path, or replanning it, where the rest collides. |
+| `Follower::try_new(robot, world, trajectory, now, o)` | Follows `trajectory` in world `world` of the worlds each tick is given, from time `now` (seconds, on the caller's clock), toward where it ends. |
 | `Follower::trajectory()` | The trajectory it follows now. |
 | `Follower::began()` | When the trajectory it follows now began (seconds, on the caller's clock). |
 | `Follower::tick(device, worlds, now, measured)` | The state to command at `now`, given the state the robot was `measured` in, if known. |
