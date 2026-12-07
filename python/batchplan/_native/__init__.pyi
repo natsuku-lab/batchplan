@@ -118,7 +118,7 @@ class CandidateStop:
     def step(self) -> TaskStep:
         """The step it did not get past."""
     @property
-    def why(self) -> ToolPathStop | None:
+    def why(self) -> ToolPathStop.Unreachable | ToolPathStop.Collision | ToolPathStop.Jump | None:
         """What stopped it there: a pose out of reach, a collision or a jump at the start, at IK and
         at the straight moves; at the transit, a collision where the move in begins, which the
         transit's world does not let it touch, or `None` where no plan was found (`plan` says why).
@@ -128,7 +128,17 @@ class CandidateStop:
         down or a handover passes, and what rides on it or on what it is set on, as a `WorldPart`.
         """
     @property
-    def plan(self) -> PlanFailure | None:
+    def plan(
+        self,
+    ) -> (
+        PlanFailure.StartCollides
+        | PlanFailure.GoalCollides
+        | PlanFailure.GoalUnreachable
+        | PlanFailure.NoPath
+        | PlanFailure.NoSpline
+        | PlanFailure.OutOfTime
+        | None
+    ):
         """At `TaskStep.Transit`, where `why` is `None`: why the transit has no plan (a
         `PlanFailure`).
         """
@@ -287,9 +297,11 @@ class Contact:
         __match_args__ = ("part", "against", "distance")
         def __new__(cls, part: RobotPart, against: WorldPart, distance: float) -> Self: ...
         @property
-        def part(self) -> RobotPart: ...
+        def part(self) -> RobotPart.Link | RobotPart.Held: ...
         @property
-        def against(self) -> WorldPart: ...
+        def against(
+            self,
+        ) -> WorldPart.Obstacle | WorldPart.Object | WorldPart.Rider | WorldPart.OntoRider: ...
         @property
         def distance(self) -> float: ...
 
@@ -302,7 +314,9 @@ class Contact:
         __match_args__ = ("parts", "distance")
         def __new__(cls, parts: tuple[RobotPart, RobotPart], distance: float) -> Self: ...
         @property
-        def parts(self) -> tuple[RobotPart, RobotPart]: ...
+        def parts(
+            self,
+        ) -> tuple[RobotPart.Link | RobotPart.Held, RobotPart.Link | RobotPart.Held]: ...
         @property
         def distance(self) -> float: ...
 
@@ -432,7 +446,7 @@ class Device:
         q: ArrayLike,
         within: float,
         holding: Iterable[Iterable[Held]] | None = None,
-    ) -> tuple[tuple[Contact, ...], ...]:
+    ) -> tuple[tuple[Contact.World | Contact.SelfCollision, ...], ...]:
         """What each configuration comes within `within` meters of, nearest first: per row of `q`,
         `(items, dof)`, in world `item_world[row]`, a tuple of `Contact`s, each a part of the robot
         and what it comes near, or two parts checked against each other. `within=0` lists what
@@ -599,7 +613,7 @@ class FollowStatus:
         __match_args__ = ("contacts",)
         def __new__(cls, contacts: tuple[Contact, ...]) -> Self: ...
         @property
-        def contacts(self) -> tuple[Contact, ...]: ...
+        def contacts(self) -> tuple[Contact.World | Contact.SelfCollision, ...]: ...
 
     @final
     class Collides(FollowStatus):
@@ -614,7 +628,7 @@ class FollowStatus:
         @property
         def at(self) -> float: ...
         @property
-        def contacts(self) -> tuple[Contact, ...]: ...
+        def contacts(self) -> tuple[Contact.World | Contact.SelfCollision, ...]: ...
 
     @final
     class Arrived(FollowStatus):
@@ -662,7 +676,9 @@ class Followed:
     @property
     def fraction(self) -> float: ...
     @property
-    def stopped(self) -> ToolPathStop | None: ...
+    def stopped(
+        self,
+    ) -> ToolPathStop.Unreachable | ToolPathStop.Collision | ToolPathStop.Jump | None: ...
     @override
     def __repr__(self) -> str: ...
 
@@ -1335,7 +1351,7 @@ class Held:
         and every state of a path is checked to.
         """
     @property
-    def touch_links(self) -> tuple[RobotPart, ...]:
+    def touch_links(self) -> tuple[RobotPart.Link | RobotPart.Held, ...]:
         """Other parts of the robot that may touch it (`RobotPart`, or a link's name), beside the
         links of the hands that hold it: a hand that has let go of it and has still to back
         off, or one that works on what another holds (`Robot.hand_links`), or what another
@@ -1556,10 +1572,23 @@ class IgnoredPair:
     def links(self) -> tuple[str, str]:
         """The two links' names, sorted."""
     @property
-    def reason(self) -> IgnoreReason:
+    def reason(
+        self,
+    ) -> (
+        IgnoreReason.Adjacent
+        | IgnoreReason.Srdf
+        | IgnoreReason.Excluded
+        | IgnoreReason.Model
+        | IgnoreReason.Attached
+        | IgnoreReason.OverlapAtDefault
+        | IgnoreReason.NeverColliding
+        | IgnoreReason.Other
+    ):
         """Why the pair is never checked, an `IgnoreReason`."""
     @property
-    def meshes(self) -> PairMeshes | None:
+    def meshes(
+        self,
+    ) -> PairMeshes.Apart | PairMeshes.Meet | PairMeshes.Undecided | PairMeshes.Other | None:
         """What its meshes can do within the joint limits, a `PairMeshes`, where
         `qualify(pair_meshes=True)` asked, the pair is neither adjacent nor attached, and both links
         have geometry; else `None`.
@@ -1604,7 +1633,7 @@ class IkFailure:
         __match_args__ = ("contacts",)
         def __new__(cls, contacts: tuple[Contact, ...]) -> Self: ...
         @property
-        def contacts(self) -> tuple[Contact, ...]: ...
+        def contacts(self) -> tuple[Contact.World | Contact.SelfCollision, ...]: ...
 
     @final
     class ReachedWithoutPush(IkFailure):
@@ -2778,7 +2807,7 @@ class PlanFailure:
         __match_args__ = ("contacts",)
         def __new__(cls, contacts: tuple[Contact, ...]) -> Self: ...
         @property
-        def contacts(self) -> tuple[Contact, ...]: ...
+        def contacts(self) -> tuple[Contact.World | Contact.SelfCollision, ...]: ...
 
     @final
     class GoalCollides(PlanFailure):
@@ -2790,7 +2819,7 @@ class PlanFailure:
         __match_args__ = ("contacts",)
         def __new__(cls, contacts: tuple[Contact, ...]) -> Self: ...
         @property
-        def contacts(self) -> tuple[Contact, ...]: ...
+        def contacts(self) -> tuple[Contact.World | Contact.SelfCollision, ...]: ...
 
     @final
     class GoalUnreachable(PlanFailure):
@@ -3055,7 +3084,17 @@ class PlanResult:
     seed's path: the searched one, then the optimized ones.
     """
     def __len__(self) -> int: ...
-    def __getitem__(self, key: int, /) -> Planned | PlanFailure: ...
+    def __getitem__(
+        self, key: int, /
+    ) -> (
+        Planned
+        | PlanFailure.StartCollides
+        | PlanFailure.GoalCollides
+        | PlanFailure.GoalUnreachable
+        | PlanFailure.NoPath
+        | PlanFailure.NoSpline
+        | PlanFailure.OutOfTime
+    ): ...
     def seeds(self, problem: int) -> tuple[Planned, ...]:
         """Every seed of problem `problem`, in order (`Planned`s): the searched path, then
         `PlanOptions.seeds` optimized ones.
@@ -3331,7 +3370,7 @@ class Release:
     @override
     def __repr__(self) -> str: ...
     @staticmethod
-    def from_(source: Pose) -> Release:
+    def from_(source: Rest | Fall | Pose) -> Release:
         """Rust's `Release::from`: from a `Rest`, the object set down where it rests, and from a
         `Fall`, let go there to drop as it does, each at its cost; from a `Pose`, set down
         there at cost 0.
@@ -4322,13 +4361,21 @@ class ServoStep:
         state the next step starts from.
         """
     @property
-    def status(self) -> ServoStatus:
+    def status(
+        self,
+    ) -> (
+        ServoStatus.Normal
+        | ServoStatus.Slowing
+        | ServoStatus.Halted
+        | ServoStatus.Arrived
+        | ServoStatus.Stalled
+    ):
         """What the step did (`ServoStatus`)."""
     @property
     def error(self) -> float:
         """The hand's distance from the target's position before the step (meters)."""
     @property
-    def contacts(self) -> tuple[Contact, ...]:
+    def contacts(self) -> tuple[Contact.World | Contact.SelfCollision, ...]:
         """What it slows or halts for, nearest first, as `Device.contacts` lists it: what the robot
         comes within `slow_within` of at the configuration that comes nearest on the braking path
         that decided it, from the state it would command at full speed; at a graze, within 0.1 mm
@@ -4978,7 +5025,17 @@ class Tick:
     def state(self) -> JointState:
         """Position, velocity and acceleration to command (`JointState`)."""
     @property
-    def status(self) -> FollowStatus:
+    def status(
+        self,
+    ) -> (
+        FollowStatus.Following
+        | FollowStatus.Replanned
+        | FollowStatus.Stopping
+        | FollowStatus.Collides
+        | FollowStatus.Arrived
+        | FollowStatus.Blocked
+        | FollowStatus.Reanchored
+    ):
         """What happened at this tick (`FollowStatus`)."""
     @override
     def __repr__(self) -> str: ...
@@ -5150,7 +5207,7 @@ class ToolPathStop:
         @property
         def at(self) -> Pose: ...
         @property
-        def contacts(self) -> tuple[Contact, ...]: ...
+        def contacts(self) -> tuple[Contact.World | Contact.SelfCollision, ...]: ...
 
     @final
     class Jump(ToolPathStop):
@@ -5192,7 +5249,7 @@ class Touch:
     """
     def __new__(cls, links: Iterable[RobotPart | str], clearance: float | None = None) -> Self: ...
     @property
-    def links(self) -> tuple[RobotPart, ...]:
+    def links(self) -> tuple[RobotPart.Link | RobotPart.Held, ...]:
         """Parts of the robot (`RobotPart`): its links, such as a hand's (`Robot.hand_links`),
         by name, or what a hand holds.
         """
@@ -5685,7 +5742,7 @@ def ik_failures(
     problems: Iterable[IkProblem],
     result: IkResult,
     options: IkOptions | None = None,
-) -> tuple[IkFailure | None, ...]:
+) -> tuple[IkFailure.Unreachable | IkFailure.Collides | IkFailure.ReachedWithoutPush | None, ...]:
     """Why each of `problems`, solved with `options` into `result`, has no solution: `None` where it
     has one. Problems no seed reached are solved once more without the push away from obstacles.
     A retry that reaches only in collision supplies the contacts. If it finds a free solution,
@@ -5763,7 +5820,10 @@ def rest_failures(
     surfaces: Iterable[Surface],
     rests: Iterable[Iterable[Rest]],
     options: RestOptions | None = None,
-) -> tuple[RestFailure | None, ...]:
+) -> tuple[
+    RestFailure.Unsupported | RestFailure.Unheld | RestFailure.Tips | RestFailure.Blocked | None,
+    ...,
+]:
     """Why each of `problems` has no rest, given `rests`, what `rests_on` found for them with
     `options`: per problem a `RestFailure`, or `None` where it has one. The search runs again as
     `rests_on` ran it, so pass the options the rests were found with. It costs one to two more

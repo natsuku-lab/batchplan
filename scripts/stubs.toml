@@ -112,6 +112,7 @@
 "RestFailure.Unheld.pose" = "Pose"
 "RestFailure.Unheld.push" = "NDArray[np.float32]"
 "RestFailure.Unheld.support" = "NDArray[np.float32]"
+"Release.from_.source" = "Rest | Fall | Pose"
 "Robot.continuous" = "NDArray[np.bool_]"
 "Robot.default_q" = "NDArray[np.float32]"
 "Robot.ee_pose.q" = "ArrayLike"

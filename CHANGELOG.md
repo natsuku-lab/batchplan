@@ -8,6 +8,11 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ## [Unreleased]
 
+### Added
+
+- The Python package is typed: it ships `py.typed` and stubs, so a type checker and an editor
+  see every class, method, parameter and return.
+
 ### Changed
 
 - **Breaking:** input errors have new wording, and callers matching their text must update.

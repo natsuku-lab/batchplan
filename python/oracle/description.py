@@ -52,7 +52,7 @@ class Description:
     # The committed spheres, where there are some; fitted at every load otherwise.
     collision_model: Path | None = None
 
-    def options(self, fitted: bool = True) -> bp.RobotOptions:
+    def options(self, *, fitted: bool = True) -> bp.RobotOptions:
         """The options the robot loads with.
 
         The hands' frames, the fingers locked open, the home, and the committed spheres
@@ -71,9 +71,9 @@ class Description:
             options = options.replace(collision_model=bp.CollisionModel.load(self.collision_model))
         return options
 
-    def load(self, fitted: bool = True) -> bp.Robot:
+    def load(self, *, fitted: bool = True) -> bp.Robot:
         """The robot, loaded as the oracle plans with it."""
-        return bp.Robot.load(self.robot, self.options(fitted))
+        return bp.Robot.load(self.robot, self.options(fitted=fitted))
 
 
 @dataclass(frozen=True)
@@ -95,7 +95,8 @@ class Actuators:
         A position servo's bias pulls toward its command (`biasprm[1]` < 0); a velocity term's
         only damps.
         """
-        position, velocity = [], []
+        position: list[int] = []
+        velocity: list[int] = []
         for name in joints:
             joint = model.joint(name).id
             mine = [

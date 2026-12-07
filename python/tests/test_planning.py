@@ -674,7 +674,7 @@ def test_calls_let_other_threads_run(tasks_robot, call):
         try:
             run()
             took.append(time.perf_counter() - began[0])
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 (raised again after the loop, in the test)
             took.append(e)
         finally:
             done.set()

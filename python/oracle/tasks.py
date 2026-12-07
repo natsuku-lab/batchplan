@@ -9,10 +9,12 @@ Each task is a function of an `Oracle` (on the scene the task names) and a seed,
 import math
 import time
 import traceback
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
 import mujoco
 import numpy as np
+from numpy.typing import ArrayLike
 
 import batchplan as bp
 from oracle import duo
@@ -61,8 +63,12 @@ class Result:
     touched: dict[str, float] = field(default_factory=dict)
     steps: int = 0
     planning_ms: float = 0.0
-    notes: dict = field(default_factory=dict)
+    notes: dict[str, object] = field(default_factory=dict)
     expected: str | None = None
+
+
+# A task: what it does with the oracle, from a random generator, filling in its result.
+Task = Callable[[Oracle, np.random.Generator, Result], bool]
 
 
 def yaw(angle: float) -> tuple[float, float, float, float]:
@@ -103,9 +109,10 @@ def placed(
     name: str,
     goal: bp.Pose,
     result: Result,
+    *,
     symmetric_axis: bool = False,
     turns: int = 2,
-):
+) -> bool:
     """Measures a settled prop against its goal, and says whether it got there.
 
     A box's turn counts up to its `turns` symmetric turns about z, a cylinder's axis either way.
@@ -123,12 +130,18 @@ def placed(
     return result.position_error < PLACED_WITHIN and result.rotation_error < TURNED_WITHIN
 
 
-def on_table(rng: np.random.Generator, x: tuple, y: tuple, z: float, turn: float = 0.0) -> bp.Pose:
+def on_table(
+    rng: np.random.Generator,
+    x: tuple[float, float],
+    y: tuple[float, float],
+    z: float,
+    turn: float = 0.0,
+) -> bp.Pose:
     """A pose at a random spot in a box of the table, turned up to `turn` about z."""
     return bp.Pose((rng.uniform(*x), rng.uniform(*y), z), yaw(rng.uniform(-turn, turn)))
 
 
-def hand_down(o: Oracle, hand: int, position) -> bp.Pose:
+def hand_down(o: Oracle, hand: int, position: ArrayLike) -> bp.Pose:
     """A hand at `position`, turned as at the default configuration: pointing down."""
     ready = o.robot.ee_pose(o.robot.default_q, hand)
     return bp.Pose(position, ready.rotation)
@@ -200,7 +213,7 @@ def handover(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     """The left hand picks a bar toward one end, hands it to the right, which sets it down."""
     start = on_table(rng, (0.4, 0.48), (0.12, 0.2), TABLE_TOP + 0.015, math.pi / 8)
     o.reset({**PARKED, "bar": start})
-    o.pick(0, "bar", bp.ShapeGraspOptions(along=0.75), lift=(0.0, 0.0, 0.15))
+    o.pick(0, "bar", options=bp.ShapeGraspOptions(along=0.75), lift=(0.0, 0.0, 0.15))
     held, name = o.holds[0]
     task = bp.Handover(o.robot, 0, o.q(), held, 1)
     worlds = o.upload(o.world([name]))
@@ -209,13 +222,16 @@ def handover(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
         raise Refused(f"handover: {explain(outcome)}")
     plan = outcome[0]
     allowed = o.contact_pairs(0, name) | o.contact_pairs(1, name)
+    assert plan.transit is not None, "a handover moves to and holds"
     o.execute(plan.transit, allowed)
     o.execute(plan.approach, allowed)
-    o.grip(1, True, allowed)
-    o.grip(0, False, allowed)
+    o.grip(1, closed=True, allowed=allowed)
+    o.grip(0, closed=False, allowed=allowed)
     o.execute(plan.depart, allowed)
     del o.holds[0]
-    o.holds[1] = (o.measured_hold(plan.effect.held, name), name)
+    effect = plan.effect
+    assert isinstance(effect, bp.Handed), "a handover passes the object"
+    o.holds[1] = (o.measured_hold(effect.held, name), name)
     goal = on_table(rng, (0.4, 0.5), (-0.2, -0.1), TABLE_TOP + 0.015, math.pi / 4)
     table = o.world([name]).named(o.support)
     o.place(1, bp.place_poses(held.object, goal, 0), table)
@@ -251,7 +267,9 @@ def peg_in_cap(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
         return -float(axis(o.pose("cap").mul_pose(disk).mul_pose(grasp))[1])
 
     o.pick(1, "cap", lift=(0.0, 0.0, 0.15), keep=from_the_side, cost=toward_left)
-    o.pick(0, "peg", bp.ShapeGraspOptions(depth=0.01), lift=(0.0, 0.0, 0.1), keep=from_above)
+    o.pick(
+        0, "peg", options=bp.ShapeGraspOptions(depth=0.01), lift=(0.0, 0.0, 0.1), keep=from_above
+    )
     cap_held = o.holds[1][0]
     # The right hand brings the cap, upright, low and toward the left arm, which reaches over it:
     # the arms are short for a 14 cm peg over a 10 cm cap.
@@ -308,12 +326,14 @@ def carry_long(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
         raise Refused(f"pick by two hands: {explain(outcome)}")
     plan = outcome[0]
     allowed = o.contact_pairs(0, "long_box") | o.contact_pairs(1, "long_box")
+    assert plan.transit is not None, "a pick moves to and holds"
     o.execute(plan.transit)
     o.execute(plan.approach, allowed)
-    o.grip(0, True, allowed)
-    o.grip(1, True, allowed)
+    o.grip(0, closed=True, allowed=allowed)
+    o.grip(1, closed=True, allowed=allowed)
     o.execute(plan.depart, allowed)
     held = plan.effect
+    assert isinstance(held, bp.Held), "a pick holds the object"
     o.holds[0] = (held, "long_box")
     goal = bp.Pose(
         np.asarray(start.position)
@@ -327,10 +347,11 @@ def carry_long(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     if isinstance(outcome, bp.TaskFailure):
         raise Refused(f"place by two hands: {explain(outcome)}")
     plan = outcome[0]
+    assert plan.transit is not None, "a place moves to where it lets go"
     o.execute(plan.transit, allowed)
     o.execute(plan.approach, allowed)
-    o.grip(0, False, allowed)
-    o.grip(1, False, allowed)
+    o.grip(0, closed=False, allowed=allowed)
+    o.grip(1, closed=False, allowed=allowed)
     o.execute(plan.depart, allowed)
     del o.holds[0]
     return placed(o, "long_box", goal, result)
@@ -359,11 +380,13 @@ def bin_drop(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     deepest = sorted(falls, key=lambda fall: -fall.sunk)[:16]
     releases = [bp.Release.from_(fall).replace(cost=-fall.sunk) for fall in deepest]
     plan = o.place(1, releases, world.named("bin"))
+    effect = plan.effect
+    assert isinstance(effect, bp.Placed), "a place sets its object down"
     o.hold(1.0)
     at = np.asarray(o.pose("cube").position)
     floor = TABLE_TOP + 0.008 + 0.02
     # How far from where the place expected it to land.
-    result.position_error = distance(o.pose("cube"), plan.effect.object.pose)
+    result.position_error = distance(o.pose("cube"), effect.object.pose)
     result.notes["cube over the bin's floor (mm)"] = round(float(at[2] - floor) * 1e3, 1)
     inside = bool(np.all(np.abs(at[:2] - middle[:2]) < 0.062 - 0.02))
     return inside and abs(at[2] - floor) < 0.005
@@ -389,15 +412,17 @@ def command(o: Oracle, state: bp.JointState, seconds: float) -> None:
         o.step(o.holding(), target)
 
 
-def named(world: bp.World, contacts) -> set[str]:
+def named(
+    world: bp.World, contacts: Iterable[bp.Contact.World | bp.Contact.SelfCollision]
+) -> set[str]:
     """What contacts name, the world's obstacles by their names in it."""
-    names = set()
+    names: set[str] = set()
     for contact in contacts:
         match contact:
-            case bp.Contact.World(against=bp.WorldPart.Obstacle(index=k)) if (
-                k in world and world[k].name
+            case bp.Contact.World(against=bp.WorldPart.Obstacle(index=k)) if k in world and (
+                name := world[k].name
             ):
-                names.add(world[k].name)
+                names.add(name)
             case bp.Contact.World(against=against):
                 names.add(str(against))
             case bp.Contact.SelfCollision(parts=(one, other)):
@@ -405,7 +430,7 @@ def named(world: bp.World, contacts) -> set[str]:
     return names
 
 
-def intruder_at(o: Oracle, position) -> None:
+def intruder_at(o: Oracle, position: np.ndarray) -> None:
     """Puts the intruder at `position` and updates the simulator's poses."""
     o.move_mocap("intruder", position)
     mujoco.mj_forward(o.model, o.data)
@@ -426,7 +451,7 @@ def servo_intruder(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     state = bp.JointState(o.q())
     statuses: dict[str, int] = {}
     slowed_for: set[str] = set()
-    times = []
+    times: list[float] = []
     step = None
     target = start
     for k in range(1000):
@@ -530,7 +555,7 @@ TASKS = {
 }
 
 
-def run(o: Oracle, name: str, task, seed: int, device: str) -> Result:
+def run(o: Oracle, name: str, task: Task, seed: int, device: str) -> Result:
     """Runs one task on one seed, catching what ends it early, and measures it.
 
     The task is a function of the oracle, a random generator and the result it fills in.
@@ -541,7 +566,7 @@ def run(o: Oracle, name: str, task, seed: int, device: str) -> Result:
         result.success = bool(task(o, np.random.default_rng(seed), result))
     except Refused as refusal:
         result.error = str(refusal)
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 (a failed run is recorded and the next goes on)
         result.error = f"{type(error).__name__}: {error}"
         result.notes["trace"] = traceback.format_exc(limit=4)
     measured = o.measured

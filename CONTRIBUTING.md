@@ -17,6 +17,7 @@ cargo clippy --release --all-targets --features usd                   # zero war
 cargo doc --no-deps --features usd                                    # zero warnings
 (cd demos && cargo clippy --release --all-targets)                    # the Rerun demos, a crate of their own
 (cd python && BATCHPLAN_REQUIRE_GPU=1 uv run pytest)                  # the Python bindings, built and tested through the package
+(cd python && uv run python ../scripts/stubs.py)                      # the Python package's stubs, written again after a change to the bindings
 scripts/check.sh                                                      # every lint CI runs, on every crate: run it before pushing
 ```
 

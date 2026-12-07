@@ -2,7 +2,7 @@
 
 Install the distribution `batches` and import `batchplan`. For this checkout, run
 `pip install ./python` from the repository root. The [Python quick start](../README.md#quick-start)
-plans a motion with the bundled robot. The [task guides](README.md) cover the algorithms.
+plans a motion with the bundled robot. The package ships type stubs and `py.typed`. The [task guides](README.md) cover the algorithms.
 
 ## Calling the Rust API from Python
 

@@ -94,7 +94,7 @@ class Demonstration:
         carried: Carried | None = ...,
     ) -> Self: ...
     @property
-    def origin(self) -> Origin:
+    def origin(self) -> Origin.Nominal | Origin.Recovery | Origin.Other:
         """How the episode starts (`Origin`)."""
     @property
     def world(self) -> int:

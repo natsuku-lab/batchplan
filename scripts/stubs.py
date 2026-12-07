@@ -30,7 +30,7 @@ HEADER = "# Written by scripts/stubs.py from the built module and python/src: do
 ARRAY = "NDArray[np.float32]"
 
 # The Rust types python/src/field.rs converts, as (in, out): what a call takes, what a getter
-# gives. `Field.containers` adds the containers of them.
+# gives. `Types.field` adds the containers of them.
 FIELDS = {
     "bool": ("bool", "bool"),
     "u32": ("int", "int"),
@@ -231,7 +231,9 @@ class Fn:
     def converted(self, name):
         """The Rust type the body converts parameter `name` from by `Field` (`T::from_py(name)`,
         `name.map(T::from_py)`), or "ArrayLike" where it reads it as floats; None where it does
-        neither, or converts it two ways."""
+        neither, converts it two ways, or reads it otherwise too (`cast`, `extract`)."""
+        if re.search(rf"\b{name}\s*\.\s*(cast|extract|is_instance_of|is_none)\b", self.body):
+            return None
         found = {
             rust_type(m[1].replace("::<", "<"))
             for pattern in (
@@ -250,8 +252,9 @@ class Fn:
         """The function whose name ends at `start`."""
         options = " ".join(a for a in attrs if a.startswith("pyo3"))
         renamed = re.search(r'\bname\s*=\s*"(\w+)"', options)
-        kind = next((k for k in ("new", "getter", "staticmethod", "classattr") if k in attrs),
-                    "method")
+        kind = next(
+            (k for k in ("new", "getter", "staticmethod", "classattr") if k in attrs), "method"
+        )
         name = renamed[1] if renamed else rust_name
         if kind == "new":
             name = "__new__"
@@ -303,6 +306,7 @@ class Class:
         self.variants = {}  # an enum's: variant name to its fields, as `fields`
         self.fns = {}  # Python name to `Fn`
         self.variant = False  # an enum's variant: its fields are its constructor's parameters
+        self.matched = False  # an enum whose variants are classes, as a `match` reads them
 
 
 def read_value_class(code, text, file, at):
@@ -380,7 +384,7 @@ def read_source():
             attrs = attributes(code, text, m.start(), fn.start())
             f = Fn.read(code, text, fn.end(), attrs, fn[1])
             f.file = file
-            functions.append((file, f))
+            functions.append(f)
         for m in re.finditer(r"\bimpl\s+(?:\$crate::field::)?Field\s+for\s+([^{$]+?)\s*\{", code):
             impls.append(rust_type(m[1]))
     return classes, functions, impls
@@ -401,8 +405,11 @@ class Types:
         self.missing = [
             f"Field written by hand for `{t}`: no [fields] entry in scripts/stubs.toml"
             for t in impls
-            if t not in self.hand and t not in self.values and t not in FIELDS
-            and t.split("::")[-1] not in FIELDS and not self.wrapper(t)
+            if t not in self.hand
+            and t not in self.values
+            and t not in FIELDS
+            and t.split("::")[-1] not in FIELDS
+            and not self.wrapper(t)
         ]
 
     def wrapper(self, rust):
@@ -410,32 +417,36 @@ class Types:
         found = [c for c in self.classes if c.inner == rust and not c.value]
         return found[0] if len(found) == 1 else None
 
-    def entry(self, key, at):
+    def entry(self, key, at, out=False):
         """scripts/stubs.toml's type for `key`, its classes named as `at`'s module names them."""
         if key not in self.table:
             return None
         self.used.add(key)
-        return self.qualify(self.table[key], at)
+        return self.qualify(self.table[key], at, out)
 
-    def qualify(self, text, at):
+    def qualify(self, text, at, out=False):
         """`text` with each class named as `at`'s module names it (`datagen.Origin` in the main
         module, `_native.Pose` in a submodule)."""
 
         def one(m):
             module, name = m[1] or "", m[2]
             found = [c for c in self.classes if c.py_name == name and c.module == module]
-            return self.name(found[0], at) if found else m[0]
+            return self.name(found[0], at, out) if found else m[0]
 
         return re.sub(r"\b(?:(datagen|npy|lerobot|sdf)\.)?([A-Z]\w*)\b", one, text)
 
-    def name(self, c, at):
-        """How a stub of `at`'s module names class `c`."""
+    def name(self, c, at, out=False):
+        """How a stub of `at`'s module names class `c`; what a call gives (`out`) of an enum
+        whose variants are classes, as the union of its variants, so that a `match` on it is
+        checked whole."""
         here = at.module if at else ""
         if c.module == here:
-            return c.py_name
-        if here == "":
-            return f"{c.module}.{c.py_name}"
-        return f"_native.{c.module + '.' if c.module else ''}{c.py_name}"
+            name = c.py_name
+        elif here == "":
+            name = f"{c.module}.{c.py_name}"
+        else:
+            name = f"_native.{c.module + '.' if c.module else ''}{c.py_name}"
+        return " | ".join(f"{name}.{v}" for v in c.variants) if out and c.matched else name
 
     def cls(self, rust, at):
         """The class of the Rust type `rust` (`crate::world::Pose`, `Pose`) as `at`'s file names
@@ -451,7 +462,7 @@ class Types:
     def field(self, rust, out, at):
         """What `Field` takes a `rust` from (`out` False) or gives one as."""
         if rust in self.hand:
-            return self.qualify(self.hand[rust]["out" if out else "in"], at)
+            return self.qualify(self.hand[rust]["out" if out else "in"], at, out)
         if c := self.values.get(rust):
             name = self.name(c, at)
             return name if out or not c.other else f"{name} | {self.field(c.other, False, at)}"
@@ -471,7 +482,7 @@ class Types:
         if outer == "" and inner:
             return f"tuple[{', '.join(self.field(t, out, at) for t in inner)}]"
         if c := self.wrapper(rust):
-            return self.name(c, at)
+            return self.name(c, at, out)
         raise Unknown(rust)
 
     def pyo3(self, rust, out, at):
@@ -500,7 +511,7 @@ class Types:
         if rust == "Self":
             return self.name(at, at)
         if c := self.cls(rust, at):
-            return self.name(c, at)
+            return self.name(c, at, out)
         raise Unknown(rust)
 
 
@@ -542,9 +553,9 @@ class Writer:
         self.name = name  # "" for `batchplan._native`, else the submodule's
         self.problems = problems
 
-    def typed(self, key, at, convert):
+    def typed(self, key, at, convert, out=False):
         """The table's type for `key`, else `convert()`'s; a problem where neither has one."""
-        if (found := self.types.entry(key, at)) is not None:
+        if (found := self.types.entry(key, at, out)) is not None:
             return found.replace("object", "builtins.object")  # a property may be `object`
         try:
             return convert()
@@ -609,7 +620,7 @@ class Writer:
                 if keywords and not star:
                     parts.append("*")
                     star = True
-                parts += [f"{k} = ..." for k in keywords]
+                parts += [f"{word} = ..." for word in keywords]
                 continue
             rtype = rust.get(p.name)
             if rtype is None and p.kind == p.POSITIONAL_ONLY and k - receiver < len(positional):
@@ -631,7 +642,7 @@ class Writer:
         if fn.kind == "new":
             ret = "Self"
         else:
-            ret = self.typed(f"{key}.return", at, lambda: self.types.pyo3(fn.ret, True, at))
+            ret = self.typed(f"{key}.return", at, lambda: self.types.pyo3(fn.ret, True, at), True)
         return f"({', '.join(parts)}) -> {ret}"
 
     def function(self, name, func, fn, indent, owner=None, decorators=()):
@@ -668,7 +679,9 @@ class Writer:
         # A class that cannot be subclassed (no Py_TPFLAGS_BASETYPE) is final; an enum's, whose
         # variants are its subclasses, is a disjoint base (PEP 800), its layout its own.
         final = f"{indent}@disjoint_base\n" if cls.__flags__ & (1 << 10) else f"{indent}@final\n"
-        head = f"{final}{indent}class {cls.__name__}{'(' + ', '.join(bases) + ')' if bases else ''}:"
+        head = (
+            f"{final}{indent}class {cls.__name__}{'(' + ', '.join(bases) + ')' if bases else ''}:"
+        )
         inner = indent + "    "
         out = [docstring(cls.__doc__, inner)]
         members = vars(cls)
@@ -687,7 +700,9 @@ class Writer:
                 out.append(self.function(name, cls, fn, inner, rust))
             elif name == "replace" and rust.value:
                 changes = [("changes", "Option<Bound<PyDict>>")]
-                out.append(self.function(name, value, Fn(name, "method", changes, "Self"), inner, rust))
+                out.append(
+                    self.function(name, value, Fn(name, "method", changes, "Self"), inner, rust)
+                )
             elif isinstance(value, type):
                 variant = Class(rust.file, name, f"{rust.py_name}.{name}")
                 variant.module = rust.module
@@ -701,12 +716,13 @@ class Writer:
                 continue
             elif name == "__getitem__" and rust.variant:
                 items = [self.prop_type(f, rust) for f in rust.fields] or ["Never"]
-                out.append(f"{inner}def __getitem__(self, key: int, /) -> {' | '.join(items)}: ...\n")
+                out.append(
+                    f"{inner}def __getitem__(self, key: int, /) -> {' | '.join(items)}: ...\n"
+                )
             elif isinstance(value, (types.GetSetDescriptorType, types.MemberDescriptorType)):
                 out.append(self.prop(name, value, rust, inner))
             elif isinstance(value, staticmethod):
-                out.append(self.function(name, value.__func__, fn, inner, rust,
-                                         ("staticmethod",)))
+                out.append(self.function(name, value.__func__, fn, inner, rust, ("staticmethod",)))
             elif callable(value):
                 decorators = ("override",) if name in OVERRIDES else ()
                 out.append(self.function(name, value, fn, inner, rust, decorators))
@@ -720,27 +736,35 @@ class Writer:
     def prop(self, name, value, rust, indent):
         """A property: a value class's field, a getter, or a field of a `get_all` struct or a
         variant."""
-        return (f"{indent}@property\n{indent}def {name}(self) -> {self.prop_type(name, rust)}:"
-                f"{body(value.__doc__, indent)}")
+        return (
+            f"{indent}@property\n{indent}def {name}(self) -> {self.prop_type(name, rust)}:"
+            f"{body(value.__doc__, indent)}"
+        )
 
     def prop_type(self, name, rust):
         """A property's type."""
         key = self.key(rust, name)
         fn = rust.fns.get(name)
         if fn is not None:
-            ptype = self.typed(key, rust, lambda: self.types.pyo3(fn.ret, True, rust))
+            convert = lambda: self.types.pyo3(fn.ret, True, rust)  # noqa: E731
         elif rust.value:
-            ptype = self.typed(key, rust, lambda: self.types.field(rust.fields[name], True, rust))
+            convert = lambda: self.types.field(rust.fields[name], True, rust)  # noqa: E731
         else:
-            ptype = self.typed(key, rust, lambda: self.types.pyo3(rust.fields[name], True, rust))
-        return ptype
+            convert = lambda: self.types.pyo3(rust.fields[name], True, rust)  # noqa: E731
+        return self.typed(key, rust, convert, True)
 
     def rust_function(self, name):
         """The Rust function of this module's runtime function `name`."""
-        found = [f for file, f in self.functions if f.name == name]
-        if len(found) > 1:
-            found = [f for file, f in self.functions if f.name == name and
-                     (file == self.name if self.name else file not in SUBMODULES)]
+        found = [f for f in self.functions if f.name == name]
+        if len(found) > 1:  # `handover` is a task's and `datagen`'s: by the file's name
+            submodules = {
+                n for n, v in vars(self.module).items() if isinstance(v, types.ModuleType)
+            }
+            found = [
+                f
+                for f in found
+                if f.file == self.name or (not self.name and f.file not in submodules)
+            ]
         return found[0] if found else None
 
     def write(self):
@@ -779,9 +803,6 @@ class Writer:
         return HEADER + "\n".join(imports) + "\n\n" + text
 
 
-SUBMODULES = ("datagen", "npy", "lerobot", "sdf")
-
-
 def formatted(text, path):
     """`text` as ruff formats the Python package's files."""
     ruff = [sys.executable, "-m", "ruff", "format", "--stdin-filename", str(path), "-"]
@@ -789,17 +810,22 @@ def formatted(text, path):
 
 
 def place(classes, modules):
-    """Sets each class's module: the one that has it, by its file's name where several do."""
+    """Sets each class's module, the one that has it (by its file's name where several do), and
+    whether it is an enum whose variants are classes."""
     for c in classes:
         found = [n for n, m in modules.items() if isinstance(getattr(m, c.py_name, None), type)]
         if len(found) > 1:
             found = [n for n in found if n == c.file] or [n for n in found if n == ""]
         c.module = found[0] if found else ""
+        cls = getattr(modules[c.module], c.py_name, None)
+        c.matched = bool(c.variants) and all(
+            isinstance(getattr(cls, v, None), type) for v in c.variants
+        )
 
 
 def stubtest(modules):
     """mypy's stubtest on the stubs, against the built module: its exit status."""
-    from mypy import stubtest  # noqa: PLC0415 (only the check needs mypy)
+    from mypy import stubtest  # only the check needs mypy
 
     # The submodules are attributes, which stubtest imports by name.
     for name, module in modules.items():
@@ -823,15 +849,18 @@ def main():
         path = STUBS / f"{name or '__init__'}.pyi"
         written[path] = formatted(writer.write(), path)
     problems += [f"scripts/stubs.toml names nothing: {k}" for k in set(types_.table) - types_.used]
-    problems += [f"scripts/stubs.toml's [fields] names nothing: {k}" for k in set(types_.hand) - set(impls)]
+    problems += [
+        f"scripts/stubs.toml's [fields] names nothing: {k}" for k in set(types_.hand) - set(impls)
+    ]
     if problems:
         sys.exit("\n".join(sorted(problems)))
     if "--check" in sys.argv:
         diff = []
         for path, text in written.items():
             old = path.read_text() if path.exists() else ""
-            diff += difflib.unified_diff(old.splitlines(), text.splitlines(), str(path),
-                                         "written", lineterm="", n=1)
+            diff += difflib.unified_diff(
+                old.splitlines(), text.splitlines(), str(path), "written", lineterm="", n=1
+            )
         if diff:
             sys.exit("\n".join(diff[:80]) + "\nthe stubs are stale: run scripts/stubs.py")
         sys.exit(stubtest(modules))

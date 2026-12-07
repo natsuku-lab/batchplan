@@ -35,7 +35,7 @@ dev = [
 module-name = "batchplan._native"
 profile = "release"
 # The oracle is a release check of the package, not part of it.
-exclude = [{ path = "oracle/**", format = "sdist" }]
+exclude = [{ path = "oracle/**", format = "sdist" }, { path = "typings/**", format = "sdist" }]
 
 [tool.uv]
 # Rebuild the extension when the bindings or the library change.
@@ -52,11 +52,20 @@ line-length = 100
 target-version = "py310"
 
 [tool.ruff.lint]
-# pycodestyle, Pyflakes, isort, bugbear, pyupgrade, simplify and ruff's own; Google docstrings.
-select = ["E", "F", "I", "B", "UP", "SIM", "RUF", "D"]
+# pycodestyle, Pyflakes, isort, bugbear, pyupgrade, simplify and ruff's own; Google docstrings;
+# annotations, boolean traps, complexity, statements and positional arguments per function, blind
+# excepts and pathlib.
+select = [
+  "E", "F", "I", "B", "UP", "SIM", "RUF", "D",
+  "ANN", "FBT", "C901", "PLR0915", "PLR0917", "BLE", "PTH",
+]
 ignore = ["D100", "D103", "D104"]
 # The stubs scripts/stubs.py writes, whose docs are the Rust ones; ruff formats them.
 exclude = ["batchplan/_native/*.pyi"]
+
+[tool.ruff.lint.per-file-ignores]
+# pytest hands a test its fixtures by name, typed as the fixtures are; a test is one script.
+"tests/*" = ["ANN", "PLR0915"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
@@ -68,6 +77,12 @@ known-first-party = ["batchplan", "conftest", "oracle"]
 # Every rule (`recommended` fails on its warnings too), on the package, its stubs, the oracle and
 # the typed-usage test.
 typeCheckingMode = "recommended"
+# Left off: a call's unused result (`assert_type`, `parser.add_argument`) and strings joined
+# over lines, which are style; and values typed `Any`, which numpy's stubs give an array's
+# element, argparse's an argument and json's a value: a type the code names is still checked.
+reportUnusedCallResult = false
+reportImplicitStringConcatenation = false
+reportAny = false
 include = ["batchplan", "oracle", "tests/test_typing.py"]
 
 [tool.pytest.ini_options]

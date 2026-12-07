@@ -9,9 +9,10 @@ marked `LIBRARY:` where it is written.
 import copy
 import math
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TypeVar
 
 import mujoco
 import numpy as np
@@ -23,6 +24,10 @@ from oracle.description import Actuators, Description
 SETTLE = 0.3
 # How long a gripper takes to close or open.
 GRIP = 0.5
+# Pairs of the simulator's bodies, by name, that may touch.
+Pairs = frozenset[frozenset[str]]
+NONE: Pairs = frozenset()
+Result = TypeVar("Result")
 
 
 @dataclass
@@ -41,6 +46,13 @@ class Measured:
 
 class Refused(Exception):
     """A call returned no plan: its failure, as the library said it."""
+
+
+def holding(plan: bp.TaskPlan) -> bp.Held:
+    """What a pick's plan holds."""
+    effect = plan.effect
+    assert isinstance(effect, bp.Held), "a pick holds what it picked up"
+    return effect
 
 
 def explain(failure: bp.TaskFailure) -> str:
@@ -76,41 +88,45 @@ class Oracle:
         device: str = "cpu",
         robot: bp.Robot | None = None,
         support: str = "table",
-    ):
+    ) -> None:
         """Makes the robot's device, loads the scene into MuJoCo and batchplan, and maps them."""
-        self.description = description
-        self.support = support
-        self.robot = robot or description.load()
-        self.device = bp.Device.gpu(self.robot) if device == "gpu" else bp.Device.cpu(self.robot)
+        self.description: Description = description
+        self.support: str = support
+        self.robot: bp.Robot = robot or description.load()
+        self.device: bp.Device = (
+            bp.Device.gpu(self.robot) if device == "gpu" else bp.Device.cpu(self.robot)
+        )
         self.device.warmup()
-        self.on_gpu = device == "gpu"
+        self.on_gpu: bool = device == "gpu"
         if self.on_gpu:
             self.warm_holding()
-        self.model = mujoco.MjModel.from_xml_path(str(scene))
-        self.data = mujoco.MjData(self.model)
-        self.dt = self.model.opt.timestep
-        self.fixed = bp.World.load(scene)
+        self.model: mujoco.MjModel = mujoco.MjModel.from_xml_path(str(scene))
+        self.data: mujoco.MjData = mujoco.MjData(self.model)
+        self.dt: float = self.model.opt.timestep
+        self.fixed: bp.World = bp.World.load(scene)
         self.fixed.add_always_touching(self.robot)
-        self.bodies = {body.name: body for body in bp.World.bodies(scene)}
+        self.bodies: dict[str, bp.Body] = {body.name: body for body in bp.World.bodies(scene)}
         names = self.robot.joint_names
         joints = [self.model.joint(name) for name in names]
-        self.qpos = np.array([j.qposadr[0] for j in joints])
-        self.qvel = np.array([j.dofadr[0] for j in joints])
+        self.qpos: np.ndarray = np.array([j.qposadr[0] for j in joints])
+        self.qvel: np.ndarray = np.array([j.dofadr[0] for j in joints])
         actuators = Actuators.of(self.model, list(names))
-        self.position = actuators.position
+        self.position: np.ndarray = actuators.position
         # The joints with a velocity term, and their actuators.
-        self.fed = actuators.velocity >= 0
-        self.velocity = actuators.velocity[self.fed]
-        self.fingers = [self.model.actuator(hand.actuator).id for hand in description.hands]
+        self.fed: np.ndarray = actuators.velocity >= 0
+        self.velocity: np.ndarray = actuators.velocity[self.fed]
+        self.fingers: list[int] = [
+            self.model.actuator(hand.actuator).id for hand in description.hands
+        ]
         # The robot's bodies: every body under the root of a planned joint's body.
-        roots = {self.model.body_rootid[self.model.jnt_bodyid[j.id]] for j in joints}
-        self.robot_bodies = {
-            b for b in range(self.model.nbody) if self.model.body_rootid[b] in roots
+        roots = {int(self.model.body_rootid[self.model.jnt_bodyid[j.id]]) for j in joints}
+        self.robot_bodies: set[int] = {
+            b for b in range(self.model.nbody) if int(self.model.body_rootid[b]) in roots
         }
-        self.measured = Measured()
+        self.measured: Measured = Measured()
         # What each hand holds: its hold, and the body's name.
         self.holds: dict[int, tuple[bp.Held, str]] = {}
-        self.grippers = [
+        self.grippers: list[bp.Gripper] = [
             self.robot.gripper(k, bp.GripperCalibration(hand.gap, 0.0, hand.closed_joints))
             for k, hand in enumerate(description.hands)
         ]
@@ -199,12 +215,12 @@ class Oracle:
         at = bp.Pose(position, rotation, scalar_first=True)
         return at.mul_pose(description.frame.pose)
 
-    def move_mocap(self, body: str, position: Iterable[float]) -> None:
+    def move_mocap(self, body: str, position: np.ndarray) -> None:
         """Puts a mocap body at `position`."""
         mocap = self.model.body(body).mocapid[0]
         self.data.mocap_pos[mocap] = position
 
-    def step(self, allowed: frozenset = frozenset(), target: np.ndarray | None = None) -> None:
+    def step(self, allowed: Pairs = NONE, target: np.ndarray | None = None) -> None:
         """One physics step, recording the tracking error and the contacts not `allowed`.
 
         The error is how far the joints are from `target`; `allowed` holds pairs of body names.
@@ -218,8 +234,8 @@ class Oracle:
             contact = self.data.contact[k]
             if contact.dist >= 0.0:
                 continue
-            a = self.model.geom_bodyid[contact.geom1]
-            b = self.model.geom_bodyid[contact.geom2]
+            a = int(self.model.geom_bodyid[contact.geom1])
+            b = int(self.model.geom_bodyid[contact.geom2])
             if a not in self.robot_bodies and b not in self.robot_bodies:
                 continue
             pair = tuple(sorted((self.model.body(a).name, self.model.body(b).name)))
@@ -227,14 +243,14 @@ class Oracle:
                 continue
             self.measured.touch("/".join(pair), float(contact.dist))
 
-    def holding(self) -> frozenset:
+    def holding(self) -> Pairs:
         """The contacts the fingers of every hand that holds something make with it."""
-        pairs = frozenset()
+        pairs = NONE
         for hand, (_, name) in self.holds.items():
             pairs |= self.contact_pairs(hand, name)
         return pairs
 
-    def hold(self, seconds: float, allowed: frozenset = frozenset(), check: bool = True) -> None:
+    def hold(self, seconds: float, allowed: Pairs = NONE, *, check: bool = True) -> None:
         """Steps the simulator with the commands as they are."""
         allowed = allowed | self.holding()
         for _ in range(round(seconds / self.dt)):
@@ -243,7 +259,7 @@ class Oracle:
             else:
                 mujoco.mj_step(self.model, self.data)
 
-    def execute(self, trajectory: bp.Trajectory, allowed: frozenset = frozenset()) -> None:
+    def execute(self, trajectory: bp.Trajectory, allowed: Pairs = NONE) -> None:
         """Streams a trajectory to the servos, one state per physics step, then settles.
 
         What the hands hold, they may touch.
@@ -258,13 +274,13 @@ class Oracle:
             self.step(allowed, target)
         self.hold(SETTLE, allowed)
 
-    def grip(self, hand: int, closed: bool, allowed: frozenset = frozenset()) -> None:
+    def grip(self, hand: int, *, closed: bool, allowed: Pairs = NONE) -> None:
         """Closes or opens a hand's fingers and waits for them."""
         description = self.description.hands[hand]
         self.data.ctrl[self.fingers[hand]] = description.closed if closed else description.open
         self.hold(GRIP, allowed)
 
-    def contact_pairs(self, hand: int, body: str) -> frozenset:
+    def contact_pairs(self, hand: int, body: str) -> Pairs:
         """The contacts a hand's fingers may make with a body it grasps."""
         fingers = self.robot.finger_links(hand)
         return frozenset(frozenset((finger, body)) for finger in fingers)
@@ -292,7 +308,7 @@ class Oracle:
         """The height of the highest top among `support`, which stand unrotated."""
         return max(float(world[k].bounds().upper_corner[2]) for k in support)
 
-    def timed(self, call, *args):
+    def timed(self, call: Callable[..., Result], *args: object) -> Result:
         """A call of the library, its time added to the planning time."""
         begin = time.perf_counter()
         result = call(*args)
@@ -305,7 +321,7 @@ class Oracle:
 
     # Operations.
 
-    def reach(self, goals: list[bp.Pose | None], holding: int | None = None) -> bp.Trajectory:
+    def reach(self, goals: Sequence[bp.Pose | None], holding: int | None = None) -> bp.Trajectory:
         """Moves the hands to poses by one plan, carrying what hand `holding` holds.
 
         `None` keeps that arm still.
@@ -331,7 +347,7 @@ class Oracle:
         if followed.stopped is not None or followed.path is None:
             raise Refused(f"follow: {followed.fraction:.0%}, {followed.stopped}")
         speed = bp.HandSpeed(hand, 0.1)
-        allowed = self.contact_pairs(hand, name) if name else frozenset()
+        allowed = self.contact_pairs(hand, name) if name else NONE
         self.execute(bp.Trajectory(self.robot, followed.path, hand_speeds=speed), allowed)
 
     def grasps(
@@ -344,12 +360,13 @@ class Oracle:
         self,
         hand: int,
         name: str,
+        *,
         options: bp.ShapeGraspOptions | None = None,
         lift: tuple[float, float, float] = (0.0, 0.0, 0.1),
         support: list[int] | None = None,
-        keep=None,
-        cost=None,
-        choose=None,
+        keep: Callable[[bp.Pose], bool] | None = None,
+        cost: Callable[[bp.Pose], float] | None = None,
+        choose: Callable[[tuple[bp.TaskPlan, ...]], bp.TaskPlan] | None = None,
     ) -> bp.Held:
         """Picks a body up with a hand, by grasps of its shapes, and runs the pick.
 
@@ -367,9 +384,9 @@ class Oracle:
         if parts:
             shapes = [world[k] for k in (index, *parts)]
             surface = bp.Surface.from_shapes(shapes)
-            options = bp.SurfaceGraspOptions(floor=floor + 0.005, shell=None)
+            on_surface = bp.SurfaceGraspOptions(floor=floor + 0.005, shell=None)
             gripper = self.grippers[hand]
-            found = bp.grasps_on(self.device, gripper, [surface], options)[0]
+            found = bp.grasps_on(self.device, gripper, [surface], on_surface)[0]
             to_object = obstacle.pose.inverse()
             grasps = [
                 bp.Hold.at_opening(to_object.mul_pose(g.pose), g.opening, gripper) for g in found
@@ -404,11 +421,12 @@ class Oracle:
             raise Refused(f"pick {name}: {explain(outcome)}")
         plan = outcome[0] if choose is None else choose(outcome)
         allowed = self.contact_pairs(hand, name)
+        assert plan.transit is not None, "a pick moves to and holds"
         self.execute(plan.transit)
         self.execute(plan.approach, allowed)
-        self.grip(hand, True, allowed)
+        self.grip(hand, closed=True, allowed=allowed)
         self.execute(plan.depart, allowed)
-        held = self.measured_hold(plan.effect, name, self.bodies[name].shapes[0].pose)
+        held = self.measured_hold(holding(plan), name, self.bodies[name].shapes[0].pose)
         self.holds[hand] = (held, name)
         return held
 
@@ -422,15 +440,15 @@ class Oracle:
         whole = self.world()
         object = whole[whole.named(name)[0]]
         table = world.named(self.support)
-        chosen: list = []
+        chosen: list[bp.Pose] = []
 
-        def choose(plans: tuple) -> bp.TaskPlan:
+        def choose(plans: tuple[bp.TaskPlan, ...]) -> bp.TaskPlan:
             worlds = self.upload(world)
             places = [
                 bp.Place(
                     0,
                     plan.end,
-                    plan.effect,
+                    holding(plan),
                     bp.place_poses(object, goal, turns),
                     support=table,
                 )
@@ -465,7 +483,7 @@ class Oracle:
     def place(
         self,
         hand: int,
-        releases: list,
+        releases: Iterable[bp.Release | bp.Pose],
         support: list[int],
         onto: int | None = None,
         lower: tuple[float, float, float] = (0.0, 0.0, -0.1),
@@ -490,9 +508,10 @@ class Oracle:
         allowed = self.contact_pairs(hand, name)
         if onto is not None:
             allowed |= self.contact_pairs(onto, self.holds[onto][1])
+        assert plan.transit is not None, "a place moves to where it lets go"
         self.execute(plan.transit, allowed)
         self.execute(plan.approach, allowed)
-        self.grip(hand, False, allowed)
+        self.grip(hand, closed=False, allowed=allowed)
         self.execute(plan.depart, allowed)
         del self.holds[hand]
         return plan
