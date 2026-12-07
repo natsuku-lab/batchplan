@@ -807,8 +807,10 @@ fn collision<const GRADIENT: bool, const CLEARANCE: bool>(
 /// `collision`'s self-collision pass for robots where at least one link spans multiple spatial
 /// clusters (`> CLUSTER_MIN` spheres). It takes and returns `(cost, smin, touched)` by value, as
 /// `primitive_run_guarded` does, and `collision` branches to it once, outside the link-pair loop:
-/// a branch per link pair took 3–4% (median) of two Pandas' CPU IK at 100 and 1,000 targets on a
-/// Ryzen AI Max+ 395, at one codegen unit and at sixteen. Sphere pairs lower `smin` only with
+/// a branch per link pair, the plain loop gone, took 1% to 6% of two Pandas' CPU IK at 100 and
+/// 1,000 targets on a Ryzen AI Max+ 395, on one thread and on all, at one codegen unit and at
+/// sixteen, and none on an M3 Max; `clustered_self_collision_matches_all_pairs_reference` holds the
+/// plain loop and this to one reference. Sphere pairs lower `smin` only with
 /// `CLEARANCE`: the callers without it (the IK step, trajopt's gradient and cost) never read the
 /// self clearance, and out of line the compiler cannot drop that update for them as it does where
 /// `collision` is inlined. Without `CLEARANCE`, a pair of unsplit links is walked as its two links'
@@ -1028,6 +1030,13 @@ fn self_collision_clustered<const GRADIENT: bool, const CLEARANCE: bool>(
 
 /// `collision`'s loop over primitive obstacles for worlds with guarded clearances: out of line so
 /// unguarded worlds run the loop over primitives without extra branches or registers.
+// The guarded checks (this, `grid_run_guarded` and the lanes' `*_guarded`) are twins of the
+// unguarded ones, kept for speed: with them in their place for every world, the `latency`
+// example's IK with the push among tabletops and a distance grid took 2% to 4% longer on the CPU
+// of a Ryzen AI Max+ 395 and of an M3 Max, at one codegen unit and at sixteen, and the lanes'
+// clearances of 16,384 configurations among the tabletops alone 1.8% to 4.1% on one thread of the
+// Ryzen, at one codegen unit and at sixteen.
+// `a_guard_no_check_reads_leaves_every_result_as_it_was` holds the two to the bit.
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
@@ -1136,7 +1145,8 @@ fn grid_run<const GRADIENT: bool>(
     (cost, wmin, touched)
 }
 
-/// `grid_run` for worlds with guarded grid clearances, out of line from unguarded grid worlds.
+/// `grid_run` for worlds with guarded grid clearances, out of line from unguarded grid worlds: a
+/// twin kept for speed, as `primitive_run_guarded` says.
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
@@ -1257,7 +1267,10 @@ pub(crate) fn contacts(robot: &Robot, world: &CpuWorld, fk: &Fk, within: f32) ->
 
 #[cfg(feature = "plan")]
 /// Rotation vector (axis * angle) of `r`. Must stay in sync with `rot_log` in kernels.wgsl.
-/// Pinned into `pose_error`, as `chol6` is into `hand_system`.
+// In line in its callers (`pose_error`, the tool paths' rotation errors): left to the compiler, 64
+// moves of 10 cm on one thread took 3% to 5% longer on a Ryzen AI Max+ 395 at one codegen unit and
+// none at sixteen, and the `latency` example's IK of 1,000 targets 0% to 2% at one and 2% to 3% at
+// sixteen (the median of three rounds); unmeasured on Apple silicon.
 #[inline(always)]
 pub(crate) fn rot_log(r: Mat3) -> (Vec3, f32) {
     let m = |row: usize, col: usize| r.col(col)[row];
@@ -1289,6 +1302,10 @@ const PIVOT_FLOOR: f32 = 1e-12;
 
 #[cfg(feature = "plan")]
 /// In-place Cholesky factorization of a 6x6 SPD matrix (row-major, lower triangle used).
+// With `chol6_solve`, a twin of `chol_rows` and `chol_solve_rows` for one hand's six rows, kept
+// for its fixed size: as those, 400 tool paths from starts near the joints' limits took 3% to 12%
+// longer on one thread of a Ryzen AI Max+ 395 and 10% on an M3 Max, at one codegen unit and at
+// sixteen. `one_hands_factor_and_solve_are_the_rows_for_six` holds them to the bit.
 #[inline]
 fn chol6(a: &mut [f32; 36]) {
     for i in 0..6 {
@@ -2654,6 +2671,9 @@ impl PathOptimizer {
 
     /// `run`, with the constraints' costs compiled in only with `REGION`: inlined beside the
     /// collision checks, they grow the sample loops of plans that keep none.
+    // With `REGION` for every plan, the `latency` example's plans of 16 problems of 4 optimized
+    // seeds took 3% to 5% longer on the CPU of a Ryzen AI Max+ 395, and those of 256 from 1% less
+    // to 1.5% longer, at one codegen unit and at sixteen; unmeasured on Apple silicon.
     fn rounds<const REGION: bool>(
         &mut self,
         robot: &Robot,
@@ -3621,6 +3641,50 @@ mod tests {
     use crate::robot::{CollisionModel, RobotOptions};
     use crate::world::{Obstacle, World};
 
+    /// One hand's factor and solve (`chol6`, `chol6_solve`), kept apart for their fixed size, are
+    /// the rows' (`chol_rows`, `chol_solve_rows`) for six rows, to the bit: on damped normal
+    /// matrices from well conditioned to singular, whose pivots meet the floor.
+    #[test]
+    #[cfg(feature = "plan")]
+    fn one_hands_factor_and_solve_are_the_rows_for_six() {
+        let mut rng = Rng::new(3);
+        let mut floored = 0;
+        for k in 0..2000 {
+            // A 6 x 7 Jacobian of rank 6, or of less where rows repeat, and a damping.
+            let mut jac = [[0.0f32; 7]; 6];
+            for row in &mut jac {
+                for v in row.iter_mut() {
+                    *v = rng.range(-1.0, 1.0);
+                }
+            }
+            for r in 0..k % 4 {
+                jac[5 - r] = jac[r];
+            }
+            let damping = [0.0, 1e-4, 0.05][k % 3];
+            let mut a = [0.0f32; 36];
+            for r in 0..6 {
+                for c in 0..6 {
+                    let dot: f32 = (0..7).map(|j| jac[r][j] * jac[c][j]).sum();
+                    a[r * 6 + c] = dot + if r == c { damping * damping } else { 0.0 };
+                }
+            }
+            let mut rows = a;
+            chol6(&mut a);
+            chol_rows(&mut rows, 6, 0, 6);
+            assert_eq!(a.map(f32::to_bits), rows.map(f32::to_bits), "factor {k}");
+            floored += usize::from((0..6).any(|i| a[i * 6 + i] == PIVOT_FLOOR.sqrt()));
+            let b: [f32; 6] = std::array::from_fn(|_| rng.range(-1.0, 1.0));
+            let mut solved = b;
+            chol_solve_rows(&rows, 6, &mut solved);
+            let x = chol6_solve(&a, b);
+            assert_eq!(x.map(f32::to_bits), solved.map(f32::to_bits), "solve {k}");
+        }
+        assert!(
+            floored > 100,
+            "{floored} singular systems met the pivots' floor"
+        );
+    }
+
     /// A unit rotation's frame is its matrix as it stands, to the bit, so that no obstacle of a
     /// world given unit rotations moves in its last places; one off unit is made unit.
     #[test]
@@ -4126,7 +4190,8 @@ mod tests {
     /// Two-level spatial clustering on scalar CPU (`collision`, `contacts`) and SIMD `Lanes`
     /// (`clearance`, `keeps`) matches an exact all-pairs reference on multi-cluster links (> 64
     /// spheres/link) with overlapping cluster bounds, links in contact, a self buffer, a quartic
-    /// mimic joint, and a dense held object attached to a clustered link.
+    /// mimic joint, and a dense held object attached to a clustered link; and so does the plain
+    /// self check, its twin for robots without clusters, on the same robots.
     #[test]
     fn clustered_self_collision_matches_all_pairs_reference() {
         use crate::robot::{CLUSTER_MIN, CLUSTER_SIZE, Part};
@@ -4254,14 +4319,26 @@ mod tests {
         };
         let within = 0.05;
 
+        // Each again with its clusters ignored: the self check that robots without them take,
+        // a twin of the clustered one kept for their speed, held to the same reference.
+        let plain = |robot: &Robot| {
+            let mut plain = robot.clone();
+            plain.has_clusters = false;
+            plain
+        };
+        let (two_ur5e_plain, with_held_plain, mimic_plain) =
+            (plain(&two_ur5e), plain(&with_held), plain(&mimic));
         for (label, robot) in [
             ("two_ur5e", &two_ur5e),
             ("two_ur5e_held", &with_held),
             ("2f85_mimic", &mimic),
+            ("two_ur5e_plain", &two_ur5e_plain),
+            ("two_ur5e_held_plain", &with_held_plain),
+            ("2f85_mimic_plain", &mimic_plain),
         ] {
             assert!(
-                robot.has_clusters,
-                "{label} must enable multi-cluster paths"
+                robot.has_clusters != label.ends_with("_plain"),
+                "{label} must take the self check it is named for"
             );
             let multi_links: Vec<usize> = (0..robot.links.len())
                 .filter(|&i| robot.cluster_ranges[i][1] >= 3)
@@ -4524,7 +4601,7 @@ mod tests {
                 "{label}: only {in_contact} of {items} configs in self-contact"
             );
             assert!(
-                label == "two_ur5e_held" || last_cluster_closest >= 1,
+                label.starts_with("two_ur5e_held") || last_cluster_closest >= 1,
                 "{label}: no config had closest pair in a link's last cluster"
             );
             assert!(

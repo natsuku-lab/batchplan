@@ -534,6 +534,11 @@ fn check(robot: &Robot, worlds: &Worlds, paths: &[ToolPath], o: &ToolPathOptions
 /// [`follow`] for `paths`, checked, holding what `device` holds. Plain single-hand paths run the
 /// specialized fast path (`Follow<()>` or `Follow<Partners>`); paths with additional independent
 /// hands (`also`), a custom `tool_offset` or partial-DoF `tolerance` run [`FollowGeneral`].
+// The plain search is a twin of the general one, kept for speed: sent through `FollowGeneral`,
+// plain paths covered what they cover here and the `tool_paths` example's moves and pours took 18%
+// to 29% longer, `turns`' 7% to 18% and `tasks`' picks and places from none to 13%, on a Ryzen AI
+// Max+ 395 and an M3 Max, at one codegen unit and at sixteen.
+// `the_general_follower_follows_a_plain_path_as_the_plain_one_does` holds the two together.
 pub(crate) fn followed(
     device: &Device,
     worlds: &Worlds,
@@ -1424,6 +1429,9 @@ impl<O: Others> Search for Follow<'_, O> {
 /// nothing for a path whose hand holds alone or holds nothing (`()`), and [`Partners`] for the
 /// rest. Each kind is compiled into a search of its own, so a path of one hand is followed by the
 /// code that follows it without this.
+// With every plain path followed as one whose hand others hold (`Partners`, none of them), 64
+// moves of 10 cm and 64 pours took 1% to 3% longer on one thread and 5% to 13% on every thread of a
+// Ryzen AI Max+ 395 and of an M3 Max, at one codegen unit and at sixteen.
 trait Others: Send {
     fn partners(&self) -> &[Partner] {
         &[]

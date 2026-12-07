@@ -4007,7 +4007,7 @@ struct Partner {
 impl Partner {
     /// The second hand of pair `index` of `task`, whose object's pose is `object`, as both hands
     /// hold it once they lift it (`held`): at its grasp, its own move in beginning the task's
-    /// approach back along its z axis.
+    /// approach back along its z axis. Out of line, as `ik::hands_placed` says.
     #[inline(never)]
     fn picking(robot: &Robot, task: &Pick, held: Held, object: Pose, index: usize) -> Self {
         let also = task
@@ -4021,7 +4021,7 @@ impl Partner {
 
     /// The other hand that holds `task`'s object (checked one, [`check_two_hands`]) where the
     /// object is let go of at `release`: at its grasp there, its own move away ending the task's
-    /// retreat back along its z axis.
+    /// retreat back along its z axis. Out of line, as `ik::hands_placed` says.
     #[inline(never)]
     fn placing(robot: &Robot, task: &Place, release: Pose) -> Self {
         let other = task.held.also[0];
@@ -4075,7 +4075,7 @@ impl Partner {
 
 /// [`pick`] for checked tasks of which some are by two hands: each of those with its pairs'
 /// locked joints and costs folded into its grasps ([`paired`]), the result's problems the tasks
-/// as given.
+/// as given. Out of line, as `ik::hands_placed` says.
 #[inline(never)]
 fn by_pairs(
     device: &Device,
@@ -4135,7 +4135,7 @@ fn paired(i: usize, t: &Pick) -> Result<Pick> {
 
 /// That task `i`'s second hand (`also`) is another of `robot`'s hands than `hand`, and holds by
 /// a grasp for each of the task's `grasps`, as [`check_tries`] checks a task's: each set of locked
-/// joints' values checked once among those in `checked`.
+/// joints' values checked once among those in `checked`. Out of line, as `ik::hands_placed` says.
 #[inline(never)]
 fn check_second<'a>(
     robot: &Robot,
@@ -4177,7 +4177,7 @@ fn check_second<'a>(
 }
 
 /// That task `i`'s object, which other hands hold too, is held by one other, and that its start
-/// has both at their grasps.
+/// has both at their grasps. Out of line, as `ik::hands_placed` says.
 #[inline(never)]
 fn check_two_hands(robot: &Robot, i: usize, t: &Place) -> Result<()> {
     ensure_input!(
@@ -4207,6 +4207,7 @@ fn covers(result: &ToolPathResult, i: usize, o: &TaskOptions) -> bool {
 /// own, the other's joints held, one after the other: in to the grasp or release, the first hand
 /// and then the second, followed backward from there, the second first; away from it, the first
 /// and then the second. The two make one path with a rest between, where they meet.
+/// Out of line, as `ik::hands_placed` says.
 #[inline(never)]
 fn by_two_hands(
     device: &Device,

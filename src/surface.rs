@@ -1006,6 +1006,10 @@ fn on(s: &Surface, open: OpenHand<'_>, o: &SearchOptions) -> Vec<Grasp> {
 /// ([`SurfaceGraspOptions::narrow`]): where the open hand is clear, as deep as it is, so that a
 /// grasp it has stays where it is; where it is clear at no depth, as deep as the hand is clear at
 /// some opening. Each with the opening it comes in with there.
+// Out of line, as `FirstTouch::new` and `FirstTouch::order` are: inlined, all three, the
+// `surface_grasps` example's bowl of 9,201 points took 6% to 7% longer and its box in two depth
+// images 3% to 4% on an M3 Max at one codegen unit, and none took longer at sixteen; unmeasured
+// on x86.
 #[inline(never)]
 fn narrowly(
     pair: &Pair,
@@ -2064,7 +2068,7 @@ impl FirstTouch {
     /// ([`SurfaceGraspOptions::contact`]) that holds enough of its points for a patch
     /// ([`SUPPORT`]), their mean. What a finger meets is a patch, as what it presses on is: a
     /// reading or two off the surface by a stereo camera's noise make none. Over all the hand may
-    /// reach (`lower` to `upper`) where there are none.
+    /// reach (`lower` to `upper`) where there are none. Out of line, as [`narrowly`] says.
     #[inline(never)]
     fn new(s: &Surface, o: &SearchOptions, hand: &[HandSphere], lower: Vec3, upper: Vec3) -> Self {
         let cells = Cells::new(&s.points, o.contact, |i| s.object.is_empty() || s.object[i]);
@@ -2094,7 +2098,7 @@ impl FirstTouch {
     }
 
     /// `grasps`, those whose fingers close onto their patches first ([`closes_onto`]) ahead of
-    /// the rest, each in the order they came.
+    /// the rest, each in the order they came. Out of line, as [`narrowly`] says.
     #[inline(never)]
     fn order(&self, open: OpenHand<'_>, grasps: &mut [Grasp]) {
         let onto: Vec<bool> = grasps

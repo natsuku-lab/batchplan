@@ -13,6 +13,13 @@
 //! Point clouds, depth images and occupancy maps become grids through an exact distance transform
 //! of their solid voxels, which runs on the [`Device`] the builder is given.
 
+// Hot functions here say whether they are inlined, as a build of one codegen unit has it. Those
+// that give no number of their own were measured together: left to the compiler, the `perception`
+// example's fuses of an image without a mask into maps of 1.8M and 13.4M voxels took 4% to 12%
+// longer in sixteen units on an M3 Max and 2% to 3% in one, with the mask of 61 spheres into 13.4M
+// voxels 3% to 4% in sixteen, and a grid of the image without a mask 2% to 3% in sixteen;
+// unmeasured on x86.
+
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::num::FpCategory;
@@ -1910,6 +1917,9 @@ fn at_most(d: f32) -> f16 {
 }
 
 /// Must stay in sync with `grid_distance` in kernels.wgsl.
+// In line: left to the compiler, the `latency` example's CPU IK among tabletops and a distance grid
+// took 2% to 2.5% longer on a Ryzen AI Max+ 395 at one codegen unit, where IK without a grid moved
+// 1% to 2%, and 0.4% at sixteen; unmeasured on Apple silicon.
 #[inline(always)]
 pub(crate) fn grid_distance(g: &SdfGrid, p: Vec3) -> (f32, Vec3) {
     let top = (UVec3::from(g.dims) - 1).as_vec3();
@@ -1940,7 +1950,12 @@ pub(crate) fn grid_distance(g: &SdfGrid, p: Vec3) -> (f32, Vec3) {
 }
 
 /// `grid_distance`'s distance alone, the same to the bit: what a check that takes no gradient
-/// looks up, for less work.
+/// looks up, for less work. In line, as `world::sphere_distance` says.
+// A twin kept for speed: folded into `grid_distance`, the lanes' clearances of 16,384
+// configurations among tabletops and a distance grid took 0.8% to 1.1% longer on one thread of a
+// Ryzen AI Max+ 395 at one codegen unit (the best and the lower quartile of six rounds) and 0.3%
+// to 0.6% less at sixteen, and were within 0.4% on an M3 Max at both.
+// `a_lookup_without_its_gradient_reads_the_same_distance` holds the two to the bit.
 #[inline(always)]
 pub(crate) fn grid_value(g: &SdfGrid, p: Vec3) -> f32 {
     let top = (UVec3::from(g.dims) - 1).as_vec3();

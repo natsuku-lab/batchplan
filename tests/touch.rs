@@ -4,13 +4,15 @@
 #[path = "../examples/common/mod.rs"]
 mod common;
 
+use std::sync::Arc;
+
 use batchplan::rng::Rng;
 use batchplan::{
     AttachedObject, CollisionWeights, Contact, Device, Error, Hand, IkOptions, IkProblem,
-    MeshModel, Obstacle, ObstacleId, PlanOptions, PlanProblem, Robot, SdfGrid, SphereOptions,
-    Touch, World, WorldId,
+    MeshModel, Obstacle, ObstacleId, PlanOptions, PlanProblem, Pose, Robot, SdfGrid, SphereOptions,
+    ToolPath, ToolPathOptions, ToolPathStop, Touch, World, WorldId,
 };
-use glam::Vec3;
+use glam::{Quat, Vec3};
 
 /// A bar between the open fingers at `q`, as a grasp holds it: through both finger pads.
 fn grasped(robot: &Robot, q: &[f32]) -> Obstacle {
@@ -868,4 +870,143 @@ fn guarded_clearance_works_for_sdf_held_objects_and_mesh_model() {
     assert_eq!(mc[0].world, 0.0, "MeshModel solid plunge must read 0.0");
     assert!(mc[1].world > 0.01, "MeshModel solid safe must read > 0");
     assert_eq!(mc[2].world, 0.0, "MeshModel SDF plunge must read 0.0");
+}
+
+/// A world with a guarded touch is checked by copies of the world's checks that read each pair's
+/// guard (on the CPU `primitive_run_guarded`, `grid_run_guarded` and the lanes' `*_guarded`; on a
+/// GPU the kernels built for guarded touches), kept apart so that a world without guards runs
+/// checks with nothing of them. The two must agree wherever no guard applies: a guard on the
+/// robot's base, which nothing moves and so no check reads, sends a scene of every obstacle kind
+/// and a distance grid through the guarded copies, and every cost, gradient, clearance and
+/// followed path comes out as it does without the guard, to the bit.
+#[test]
+fn a_guard_no_check_reads_leaves_every_result_as_it_was() {
+    let robot = common::panda().unwrap();
+    let n = robot.dof();
+    let side = 16;
+    let ball: Vec<f32> = (0..side * side * side)
+        .map(|i| {
+            let at = Vec3::new(
+                (i % side) as f32,
+                (i / side % side) as f32,
+                (i / (side * side)) as f32,
+            );
+            ((at - 7.5) * 0.02).length() - 0.1
+        })
+        .collect();
+    let grid = Arc::new(SdfGrid::try_new([side as u32; 3], 0.02, Vec3::ZERO, &ball).unwrap());
+    let scene = World::new(vec![
+        Obstacle::cuboid(Vec3::new(0.4, 0.0, -0.02), Vec3::new(0.7, 0.8, 0.02)),
+        Obstacle::sphere(Vec3::new(0.45, 0.25, 0.35), 0.08),
+        Obstacle::cylinder(Vec3::new(0.5, -0.25, 0.2), 0.05, 0.2),
+        Obstacle::capsule(Vec3::new(0.3, 0.0, 0.65), 0.04, 0.15),
+        Obstacle::Sdf {
+            grid,
+            center: Vec3::new(0.15, -0.6, 0.1),
+            rotation: Quat::from_rotation_z(0.3),
+        },
+    ]);
+    let guarded = World {
+        touch: vec![Touch::guarded(ObstacleId(0), ["panda_link0"], 0.02)],
+        ..scene.clone()
+    };
+    let mut rng = Rng::new(23);
+    let items = 4096;
+    let q: Vec<f32> = (0..items * n)
+        .map(|i| rng.range(robot.lower()[i % n], robot.upper()[i % n]))
+        .collect();
+    let weights = CollisionWeights {
+        world: 100.0,
+        self_collision: 100.0,
+        margin: 0.03,
+        self_margin: 0.01,
+    };
+    let start = robot.default_q();
+    let hand = robot.ee_pose(start, Hand(0));
+    let paths: Vec<ToolPath> = (0..64)
+        .map(|_| {
+            let d = Vec3::new(rng.normal(), rng.normal(), rng.normal()).normalize();
+            let to = Pose::new(hand.position + d * 0.3, hand.rotation);
+            ToolPath::new(start, Hand(0), vec![to])
+        })
+        .collect();
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    let item_world = vec![WorldId(0); items];
+    for device in common::devices(&robot) {
+        let name = device.name();
+        let run = |world: &World| {
+            let worlds = device.upload(std::slice::from_ref(world)).unwrap();
+            let evaluated = device.evaluate(&worlds, &item_world, &q, &weights).unwrap();
+            let clear = device.clearance(&worlds, &item_world, &q).unwrap();
+            let clear: Vec<f32> = clear
+                .iter()
+                .flat_map(|c| [c.world, c.self_collision])
+                .collect();
+            let o = ToolPathOptions::default();
+            let followed = batchplan::follow(&device, &worlds, &paths, &o).unwrap();
+            (evaluated, clear, followed)
+        };
+        let (plain, plain_clear, plain_paths) = run(&scene);
+        let (with, with_clear, with_paths) = run(&guarded);
+        // The scene reaches every check: configurations in it and clear of it, costs within the
+        // margin, the grid among the obstacles met, paths that stop on it and that get through.
+        let worlds = device.upload(std::slice::from_ref(&scene)).unwrap();
+        let contacts = device.contacts(&worlds, &item_world, &q, 0.0).unwrap();
+        let on_grid = contacts
+            .iter()
+            .filter(|c| {
+                c.iter().any(|c| {
+                    matches!(
+                        c,
+                        Contact::World {
+                            obstacle: ObstacleId(4),
+                            ..
+                        }
+                    )
+                })
+            })
+            .count();
+        let hit = plain.world_clearance.iter().filter(|&&c| c < 0.0).count();
+        let costly = plain.cost.iter().filter(|&&c| c > 0.0).count();
+        let stopped = plain_paths.stopped.iter();
+        let stopped = stopped
+            .filter(|s| matches!(s, Some(ToolPathStop::Collision { .. })))
+            .count();
+        let through = plain_paths.fraction.iter().filter(|&&f| f == 1.0).count();
+        assert!(
+            hit > 200 && items - hit > 200 && costly > hit && on_grid > 20,
+            "{name}: {hit} in the scene, {costly} within its margin, {on_grid} on the grid"
+        );
+        assert!(
+            stopped > 4 && through > 4,
+            "{name}: {stopped} paths stop on the scene, {through} get through"
+        );
+        assert_eq!(bits(&plain.cost), bits(&with.cost), "{name}: costs");
+        assert_eq!(
+            bits(&plain.gradient),
+            bits(&with.gradient),
+            "{name}: gradients"
+        );
+        let clearances = [plain.world_clearance, plain.self_clearance].concat();
+        let guarded_clearances = [with.world_clearance, with.self_clearance].concat();
+        assert_eq!(
+            bits(&clearances),
+            bits(&guarded_clearances),
+            "{name}: clearances"
+        );
+        assert_eq!(
+            bits(&plain_clear),
+            bits(&with_clear),
+            "{name}: checked clearances"
+        );
+        assert_eq!(
+            bits(&plain_paths.fraction),
+            bits(&with_paths.fraction),
+            "{name}: covered"
+        );
+        assert_eq!(
+            plain_paths.paths, with_paths.paths,
+            "{name}: followed paths"
+        );
+    }
 }

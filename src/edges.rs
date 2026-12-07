@@ -430,6 +430,9 @@ pub(crate) fn state(a: &[f32], b: &[f32], m: usize, total: usize, out: &mut [f32
 /// `Lanes::keeps_with` keeping `keep`'s clearance between links too, as a spline's states do: out
 /// of the searches' loop, which it would grow by half inlined there, and entered at the search's
 /// SIMD level again (`vectorize`), so it runs at that level.
+// Inlined, the `latency` example's CPU plans of 16 problems took 1% to 3.4% longer on a Ryzen AI
+// Max+ 395 at sixteen codegen units, and its other plans, and all at one codegen unit, from 1.4%
+// less to 1.6% longer, on a loaded machine; unmeasured on Apple silicon.
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
