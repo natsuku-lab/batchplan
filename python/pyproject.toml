@@ -24,6 +24,10 @@ dev = [
   "ruff==0.17.4",
   # scripts/check.sh runs scripts/bool_arguments.yml with it.
   "ast-grep-cli==0.51.3",
+  # scripts/stubs.py --check holds the stubs to the built module with mypy's stubtest; scripts/check.sh
+  # type-checks the package, the oracle and tests/test_typing.py with basedpyright.
+  "mypy==2.4.1",
+  "basedpyright==1.40.2",
   "mujoco-core>=4.0.1; python_version >= '3.11' and (sys_platform != 'darwin' or platform_machine != 'x86_64')",
 ]
 
@@ -51,12 +55,20 @@ target-version = "py310"
 # pycodestyle, Pyflakes, isort, bugbear, pyupgrade, simplify and ruff's own; Google docstrings.
 select = ["E", "F", "I", "B", "UP", "SIM", "RUF", "D"]
 ignore = ["D100", "D103", "D104"]
+# The stubs scripts/stubs.py writes, whose docs are the Rust ones; ruff formats them.
+exclude = ["batchplan/_native/*.pyi"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
 
 [tool.ruff.lint.isort]
 known-first-party = ["batchplan", "conftest", "oracle"]
+
+[tool.basedpyright]
+# Every rule (`recommended` fails on its warnings too), on the package, its stubs, the oracle and
+# the typed-usage test.
+typeCheckingMode = "recommended"
+include = ["batchplan", "oracle", "tests/test_typing.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
