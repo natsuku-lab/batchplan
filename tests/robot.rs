@@ -2875,8 +2875,9 @@ fn a_limit_on_overhang_holds_supplied_models_and_names_what_it_refuses() {
     }
     // A cube beside the box is its own shell: a sphere beside it is outside, one at its middle
     // is in it, and fitted spheres keep to the two. Facing inward it is as solid, and without a
-    // limit is fitted so, every center in the box or the cube; under a limit it is refused, since
-    // a shell that faces inward gets its samples' candidates from the wrong side.
+    // limit is fitted so, every center in the box or the cube, and at 1 mm, where samples at its
+    // edges take candidates of their own, within the tolerance with the surface covered; under a
+    // limit it is refused.
     let apart = [(Vec3::ZERO, half), (Vec3::X * 0.2, Vec3::splat(0.02))];
     let text = std::fs::read_to_string(boxes_obj(&dir, "apart.obj", &apart, &[], &[])).unwrap();
     let lines: Vec<&str> = text.lines().collect();
@@ -2929,12 +2930,33 @@ fn a_limit_on_overhang_holds_supplied_models_and_names_what_it_refuses() {
     for urdf in [outward, meshed(&path)] {
         let mut free = fit.clone();
         free.spheres.max_overhang = None;
-        let robot = Robot::from_urdf(&urdf, &free).unwrap();
-        let spheres = &robot.collision_model().spheres["body"];
-        assert!(spheres.iter().any(|s| s[0] > 0.1), "the cube has spheres");
-        for &[x, y, z, _] in spheres {
-            let deep = depth(Vec3::new(x, y, z));
-            assert!(deep > -1e-6, "a center {} mm outside", -deep * 1e3);
+        // At the default tolerance and budget, and at 1 mm with a budget that reaches it.
+        for (tolerance, budget) in [(free.spheres.tolerance, None), (0.001, Some(4096))] {
+            let options = RobotOptions {
+                spheres: SphereOptions {
+                    tolerance,
+                    budget,
+                    ..free.spheres
+                },
+                ..free.clone()
+            };
+            let robot = Robot::from_urdf(&urdf, &options).unwrap();
+            let spheres = &robot.collision_model().spheres["body"];
+            assert!(spheres.iter().any(|s| s[0] > 0.1), "the cube has spheres");
+            for &[x, y, z, _] in spheres {
+                let deep = depth(Vec3::new(x, y, z));
+                assert!(deep > -1e-6, "a center {} mm outside", -deep * 1e3);
+            }
+            if let Some(budget) = budget {
+                assert!(spheres.len() < budget, "{} spheres", spheres.len());
+                // Within the tolerance, and no fresh sample of the surface farther outside every
+                // sphere than the fit's samples lie apart (3 mm).
+                let body = &robot.qualify(&QualifyOptions::default()).unwrap().links[0];
+                assert!(
+                    body.overhang <= tolerance + 1e-5 && body.gap < 0.003,
+                    "{body:?}"
+                );
+            }
         }
         // Measured without a limit, a sphere beside the cube reaches its radius and the 5 mm.
         free.collision_model = beside.collision_model.clone();

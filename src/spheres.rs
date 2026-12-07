@@ -17,10 +17,11 @@
 //!
 //! Inside a closed mesh is where its surface winds around the point (`winding`): shells that
 //! overlap are their union, a shell is solid whichever way it faces, and one facing inward inside
-//! one facing outward is a cavity. The grid's cells and the depth of a sphere's center are told so.
-//! A mesh with open edges has no inside, and the side of its nearest face stands in for it. So it
-//! does for a sample's own candidate, a little way in from its face: a shell that faces inward
-//! and is thinner than the grid has those on its outside, as it had before the grid was told so.
+//! one facing outward is a cavity. The grid's cells, a sample's own candidate and the depth of a
+//! sphere's center are told so, and a sample's own candidate is looked for on whichever side of its
+//! face that puts it inside: the side of a face tells nothing away from it where the surface turns
+//! inward or folds over itself. A mesh with open edges has no inside, and the side of its nearest
+//! face stands in for it.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -272,21 +273,6 @@ impl SphereCover {
     }
 }
 
-/// The largest sphere centered at `p` inside any of `solids`, if `p` is inside one, as the side of
-/// the nearest face tells it: for points a little way in from a face ([`LinkFit::tangent`]).
-fn inscribed(solids: &[Solid], p: Vec3) -> Option<(Vec3, f32)> {
-    use parry3d::query::PointQuery;
-
-    solids
-        .iter()
-        .filter_map(|s| {
-            let proj = s.mesh.project_local_point(p, /* solid */ false);
-            proj.is_inside.then(|| (p - proj.point).length())
-        })
-        .reduce(f32::max)
-        .map(|r| (p, r))
-}
-
 /// One link's surface samples and candidate spheres (center, largest radius inside the geometry).
 #[derive(Clone)]
 struct LinkFit {
@@ -429,7 +415,9 @@ impl LinkFit {
         if medial {
             // No ball inside the geometry is wider than its bounds' narrowest side.
             let widest = 0.5 * extent.min_element();
-            let ball = |(&p, &n): (&Vec3, &Vec3)| fit.medial(p, n, widest);
+            let solids = Arc::clone(&fit.solids);
+            let depths = Depths::new(&solids);
+            let ball = |(&p, &n): (&Vec3, &Vec3)| fit.medial(&depths, p, n, widest);
             let balls: Vec<(Vec3, f32)> = if parallel {
                 let samples = fit.samples.par_iter().zip(&fit.normals);
                 samples.filter_map(ball).collect()
@@ -588,6 +576,9 @@ impl LinkFit {
     fn refined_cover(&mut self, overhang: f32, growth: f32) -> Vec<usize> {
         let any_reaches =
             |spheres: &[(Vec3, f32)], p: Vec3| spheres.iter().any(|&s| reaches(p, s, overhang));
+        // Built only where a sample needs a candidate of its own.
+        let solids = Arc::clone(&self.solids);
+        let mut depths = None;
         loop {
             let (picks, left) = self.greedy(overhang, usize::MAX);
             // One candidate reaches many neighbouring samples: those an added one reaches get
@@ -601,7 +592,8 @@ impl LinkFit {
                 // Where no sphere inside reaches it, as at a vertex whose averaged normal leads out
                 // of a part thinner than `MIN_TANGENT_DEPTH`, a cover that must hold its samples
                 // centers one on it, so growing another to it never reaches past the overhang.
-                let own = self.tangent(p, n, overhang);
+                let depths = depths.get_or_insert_with(|| Depths::new(&solids));
+                let own = self.tangent(depths, p, n, overhang);
                 if let Some(candidate) = own.or_else(|| self.medial.then_some((p, 0.0))) {
                     added.push(candidate);
                 }
@@ -634,27 +626,31 @@ impl LinkFit {
         }
     }
 
-    /// The largest sphere inside the geometry that reaches surface point `p` within `overhang`
-    /// beyond its radius, as `greedy` tests it, centered along its inward normal `-n`: the deepest
-    /// center that does, halving the depth from the larger of the link's largest inscribed radius
-    /// and the overhang, down to `MIN_TANGENT_DEPTH`. `None` where `n` is zero or no such center
-    /// lies inside, as where a vertex's averaged normal leads out of the geometry.
-    fn tangent(&self, p: Vec3, n: Vec3, overhang: f32) -> Option<(Vec3, f32)> {
+    /// The largest sphere inside the geometry, as `depths` tells it, that reaches surface point `p`
+    /// within `overhang` beyond its radius, as `greedy` tests it, centered along its normal `n`:
+    /// the deepest center that does, halving the depth from the larger of the link's largest
+    /// inscribed radius and the overhang, down to `MIN_TANGENT_DEPTH`, against the normal and then
+    /// along it, for a face turned inward. `None` where `n` is zero or no such center lies inside,
+    /// as where a vertex's averaged normal leads out of the geometry.
+    fn tangent(&self, depths: &Depths, p: Vec3, n: Vec3, overhang: f32) -> Option<(Vec3, f32)> {
         if n == Vec3::ZERO {
             return None;
         }
-        let mut depth = self.largest.max(overhang).max(MIN_TANGENT_DEPTH);
-        loop {
-            if let Some(candidate) = inscribed(&self.solids, p - n * depth)
-                && reaches(p, candidate, overhang)
-            {
-                return Some(candidate);
+        let along = |inward: Vec3| {
+            let mut depth = self.largest.max(overhang).max(MIN_TANGENT_DEPTH);
+            loop {
+                let center = p + inward * depth;
+                let reaching = |radius: f32| reaches(p, (center, radius), overhang);
+                if let Some(radius) = depths.deep_enough(center, reaching) {
+                    return Some((center, radius));
+                }
+                if depth <= MIN_TANGENT_DEPTH {
+                    return None;
+                }
+                depth = (0.5 * depth).max(MIN_TANGENT_DEPTH);
             }
-            if depth <= MIN_TANGENT_DEPTH {
-                return None;
-            }
-            depth = (0.5 * depth).max(MIN_TANGENT_DEPTH);
-        }
+        };
+        along(-n).or_else(|| along(n))
     }
 
     /// The medial ball at surface point `p`: the largest inside the geometry that touches `p`,
@@ -662,22 +658,28 @@ impl LinkFit {
     /// interval of its radius down to `MIN_TANGENT_DEPTH` (the shrinking ball of Ma, Bae and Choi).
     /// Its center lies on the medial axis, where a sphere reaches the most surface for its
     /// overhang: the middle of a slab, which covers both its faces, or the bisector of an edge.
-    /// Returned as its center and the depth of that center. `None` where `n` is zero.
-    fn medial(&self, p: Vec3, n: Vec3, widest: f32) -> Option<(Vec3, f32)> {
+    /// Returned as its center and the depth of that center, inside as `depths` tells it. `None`
+    /// where `n` is zero.
+    fn medial(&self, depths: &Depths, p: Vec3, n: Vec3, widest: f32) -> Option<(Vec3, f32)> {
         if n == Vec3::ZERO {
             return None;
         }
         // Whether the ball of radius `r` along the normal touches the surface at `p` alone.
         let inside = |r: f32| {
             let pad = ROUNDING * (p.abs().max_element() + r);
-            inscribed(&self.solids, p - n * r).is_some_and(|(_, depth)| depth + pad >= r)
+            let touching = |depth: f32| depth > 0.0 && depth + pad >= r;
+            depths.deep_enough(p - n * r, touching).is_some()
         };
         let (mut lo, mut hi) = (0.0f32, widest);
         while hi - lo > MIN_TANGENT_DEPTH {
             let mid = 0.5 * (lo + hi);
             if inside(mid) { lo = mid } else { hi = mid }
         }
-        inscribed(&self.solids, p - n * lo).filter(|ball| ball.1 > MIN_TANGENT_DEPTH)
+        let center = p - n * lo;
+        let deep = |depth: f32| depth > MIN_TANGENT_DEPTH;
+        depths
+            .deep_enough(center, deep)
+            .map(|depth| (center, depth))
     }
 
     /// The picked spheres, grown until every sample is inside one, and the largest growth. Each
@@ -1730,6 +1732,26 @@ impl<'a> Depths<'a> {
         let (lo, hi) = self.bounds;
         let to_box = (lo - p).max(p - hi).max(Vec3::ZERO).length();
         deepest.unwrap_or_else(|| -nearest.max(to_box))
+    }
+
+    /// How deep `p` lies inside the solids, as [`Depths::at`] tells it, where `enough` holds of
+    /// that depth, a point on a surface to rounding ([`ROUNDING`]) inside from either side;
+    /// `None` elsewhere, outside them all among them. `enough` must hold of every depth past one it
+    /// holds of: a solid whose surface is too near is then not asked what winds around `p`, which
+    /// is most of what a point costs.
+    fn deep_enough(&self, p: Vec3, enough: impl Fn(f32) -> bool) -> Option<f32> {
+        use parry3d::query::PointQuery;
+
+        let on = ROUNDING * p.abs().max_element();
+        let solids = self.solids.iter().zip(&self.surfaces);
+        let depths = solids.filter_map(|(s, surface)| {
+            let proj = s.mesh.project_local_point(p, /* solid */ false);
+            let to_surface = (p - proj.point).length();
+            let wound = |surface: &Surface| surface.number(p) != 0;
+            let inside = || to_surface <= on || surface.as_ref().map_or(proj.is_inside, wound);
+            (enough(to_surface) && inside()).then_some(to_surface)
+        });
+        depths.reduce(f32::max)
     }
 }
 
@@ -3360,7 +3382,7 @@ mod tests {
         .expect("a box has a surface");
         let (p, overhang) = (Vec3::new(face, 0.026_000_006, 0.0), 0.001);
         let (c, r) = fit
-            .tangent(p, Vec3::X, overhang)
+            .tangent(&Depths::new(&fit.solids), p, Vec3::X, overhang)
             .expect("the face has room");
         assert!(
             reaches(p, (c, r), overhang) && p.x > c.x + (r + overhang),
@@ -3473,15 +3495,21 @@ mod tests {
             Some(&surface),
         )
         .expect("the box has surface");
+        let depths = Depths::new(&fit.solids);
         let middle = fit
-            .medial(Vec3::new(0.0, half.y, 0.0), Vec3::Y, half.y)
+            .medial(&depths, Vec3::new(0.0, half.y, 0.0), Vec3::Y, half.y)
             .expect("inside the box");
         assert!(
             middle.0.y.abs() <= MIN_TANGENT_DEPTH && (middle.1 - half.y).abs() <= MIN_TANGENT_DEPTH,
             "{middle:?}"
         );
         let edge = fit
-            .medial(Vec3::new(0.0, half.y, half.z - 0.004), Vec3::Y, half.y)
+            .medial(
+                &depths,
+                Vec3::new(0.0, half.y, half.z - 0.004),
+                Vec3::Y,
+                half.y,
+            )
             .expect("inside the box");
         let (from_side, from_top) = (half.y - edge.0.y, half.z - edge.0.z);
         assert!(

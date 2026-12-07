@@ -30,6 +30,13 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   the search and its shortcuts, `PlanOptions::check` checks their options, and `RrtOptions` and
   `ShortcutOptions` stay at the crate root. In Python, `Detour` and the two `check` methods go.
 
+### Fixed
+
+- Fitted spheres of a link whose mesh folds over itself or has a shell facing inward could be
+  centered outside it and reach far past it, while `source` reported the tolerance kept (a PAL
+  TIAGo Pro torso: 247 mm past its mesh against 5 mm, reported as 10.2 mm). Such spheres are now
+  centered inside, and keep within twice the link's tolerance as for any closed mesh.
+
 ## [0.18.0] - 2026-12-06
 
 ### Added
