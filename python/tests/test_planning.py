@@ -74,9 +74,10 @@ def test_plans_run_from_start_to_goal_and_time_within_limits(ur5e_robot):
         worlds = device.upload([bp.World([TABLE])])
         problem = bp.PlanProblem(0, ur5e_robot.default_q, goal)
         result = bp.plan(device, worlds, [problem])
-        path = result[0]
-        assert not isinstance(path, bp.PlanFailure), (device, path)
+        planned = result[0]
+        assert not isinstance(planned, bp.PlanFailure), (device, planned)
         assert len(result) == 1 and len(result.seeds(0)) == 1
+        path = planned.path
         assert path.shape[1] == ur5e_robot.dof
         trajectory = bp.Trajectory(ur5e_robot, path)
         trajectory.check(ur5e_robot)
@@ -121,7 +122,7 @@ def test_results_answer_each_problem_in_its_place(ur5e_robot):
     assert len(bp.plan(device, worlds, problems, bp.PlanOptions(seeds=2)).seeds(0)) == 3
     for i in range(len(problems)):
         (searched,) = plans.seeds(i)
-        np.testing.assert_array_equal(searched.path, plans[i])
+        np.testing.assert_array_equal(searched.path, plans[i].path)
         assert searched.valid and np.isfinite(searched.length) and searched.length > 0
 
 
@@ -132,9 +133,9 @@ def test_held_joints_stay_along_the_path(ur5e_robot):
     goal[1:3] += (-1.0, 1.2)
     between = (ur5e_robot.ee_pose(start).position + ur5e_robot.ee_pose(goal).position) / 2
     worlds = device.upload([bp.World([TABLE, bp.Obstacle.cuboid(between, (0.05, 0.05, 0.05))])])
-    free = bp.plan(device, worlds, [bp.PlanProblem(0, start, goal)])[0]
+    free = bp.plan(device, worlds, [bp.PlanProblem(0, start, goal)])[0].path
     assert np.ptp(free[:, 0]) > 0.1, "around the box, a free plan turns the base"
-    held = bp.plan(device, worlds, [bp.PlanProblem(0, start, goal, hold=[0])])[0]
+    held = bp.plan(device, worlds, [bp.PlanProblem(0, start, goal, hold=[0])])[0].path
     assert np.all(held[:, 0] == start[0]), "a held base stays"
 
 
@@ -186,7 +187,7 @@ def test_a_pose_goal_ends_with_the_hand_at_the_pose(ur5e_robot):
     assert problem.goal == (target,), "poses come back as one per hand"
     for device in devices(ur5e_robot):
         worlds = device.upload([bp.World([TABLE])])
-        path = bp.plan(device, worlds, [problem])[0]
+        path = bp.plan(device, worlds, [problem])[0].path
         reached = ur5e_robot.ee_pose(path[-1])
         np.testing.assert_allclose(reached.position, target.position, atol=1.5e-3)
         assert same_rotation(reached.rotation, target.rotation), device
@@ -310,10 +311,11 @@ def test_nearest_takes_the_successful_seed_closest_to_a_configuration(ur5e_robot
     worlds = device.upload([bp.World([bp.Obstacle.sphere((0.4, 0.2, 0.6), 0.05)])])
     result = bp.solve_ik(device, worlds, [bp.IkProblem(0, bp.Pose((0.4, 0.2, 0.3), DOWN))])
     solutions = result[0]
-    assert len(solutions) > 1, "several seeds succeed, so nearest and best can differ"
-    for toward in solutions:
-        np.testing.assert_array_equal(solutions.nearest(toward), toward)
     seeds = result.seeds(0)
+    found = [s.q for s in seeds if s.success]
+    assert len(found) > 1, "several seeds succeed, so nearest and best can differ"
+    for toward in found:
+        np.testing.assert_array_equal(solutions.nearest(toward), toward)
     clearance = np.array([s.world_clearance if s.success else -np.inf for s in seeds])
     assert np.sum(clearance == clearance.max()) == 1, "one seed is the clearest"
     clearest = np.argmax(clearance)
@@ -485,14 +487,16 @@ def test_trajectories_start_moving_stop_and_cap_the_hand(ur5e_robot):
     velocity[0] = 0.3
     motion = bp.StartMotion(velocity, np.zeros_like(velocity))
     moving = bp.PlanProblem(0, start, goal, start_motion=motion)
-    path = bp.plan(device, worlds, [moving])[0]
+    path = bp.plan(device, worlds, [moving])[0].path
     trajectory = bp.Trajectory.moving(ur5e_robot, path, motion)
     np.testing.assert_allclose(trajectory.at(0.0).velocity, velocity, atol=1e-4)
     trajectory.check_from(ur5e_robot, bp.JointState(start, velocity))
     with pytest.raises(bp.UnsafeError):
         trajectory.check(ur5e_robot)  # it doesn't start at rest
 
-    still = bp.Trajectory(ur5e_robot, bp.plan(device, worlds, [bp.PlanProblem(0, start, goal)])[0])
+    still = bp.Trajectory(
+        ur5e_robot, bp.plan(device, worlds, [bp.PlanProblem(0, start, goal)])[0].path
+    )
     t = still.duration / 3
     stopped = still.stop(ur5e_robot, t)
     np.testing.assert_allclose(stopped.start, still.at(t).position, atol=1e-5)
@@ -521,7 +525,7 @@ def test_trajectories_start_moving_stop_and_cap_the_hand(ur5e_robot):
         )
     wrist = start.copy()
     wrist[5] += 2.0
-    turn = bp.plan(device, worlds, [bp.PlanProblem(0, start, wrist)])[0]
+    turn = bp.plan(device, worlds, [bp.PlanProblem(0, start, wrist)])[0].path
     uncapped = bp.Trajectory(ur5e_robot, turn)
     turning = bp.HandSpeed(0, angular=0.2)
     capped = bp.Trajectory.with_hand_speed(ur5e_robot, turn, turning)
@@ -572,7 +576,7 @@ def failures_of(robot, device, worlds, problems):
 def timings(robot, device, worlds, problems):
     """`time`, of the reaches' planned paths over and over."""
     planned = bp.plan(device, worlds, problems)
-    paths = [path for path in planned if not isinstance(path, bp.PlanFailure)]
+    paths = [p.path for p in planned if not isinstance(p, bp.PlanFailure)]
     return lambda: bp.time(device, paths * (6000 // len(paths)))
 
 
@@ -692,8 +696,8 @@ def test_measured_start_correction_is_opt_in_and_starts_the_path(tasks_robot):
         result = bp.plan(device, worlds, [problem], bp.PlanOptions(start_limit_tolerance=0.001))
         manual = bp.plan(device, worlds, [bp.PlanProblem(0, corrected, goal)])
         assert not isinstance(result[0], bp.PlanFailure), result[0]
-        np.testing.assert_array_equal(result[0], manual[0])
-        np.testing.assert_array_equal(result[0][0], corrected)
+        np.testing.assert_array_equal(result[0].path, manual[0].path)
+        np.testing.assert_array_equal(result[0].path[0], corrected)
         np.testing.assert_array_equal(problem.start, measured)
 
 

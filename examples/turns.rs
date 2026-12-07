@@ -24,8 +24,8 @@ use batchplan::rng::Rng;
 use batchplan::{
     DepthImage, Device, Gripper, GripperCalibration, Hand, Held, Hold, IkProblem, Intrinsics,
     Obstacle, ObstacleId, Pose, Robot, Screw, ShapeGraspOptions, Surface, SurfaceGraspOptions,
-    TaskFailure, TaskOptions, TaskPlan, TaskResult, TaskStep, ToolPath, ToolPathOptions, Touch,
-    Turn, World, WorldId, Worlds,
+    TaskFailure, TaskOptions, TaskPlan, TaskStep, ToolPath, ToolPathOptions, Touch, Turn, World,
+    WorldId, Worlds,
 };
 use glam::{Mat3, Quat, Vec2, Vec3};
 use rayon::prelude::*;
@@ -255,10 +255,10 @@ fn wheel(robot: &Robot) -> Result<Thing> {
 
 /// Where the candidates of `outcomes` that did not get through stopped, counted by step.
 fn stops<'a>(
-    outcomes: impl Iterator<Item = std::result::Result<&'a [TaskPlan], &'a TaskFailure>>,
+    outcomes: impl Iterator<Item = &'a std::result::Result<Vec<TaskPlan>, TaskFailure>>,
 ) -> String {
     let stops: Vec<TaskStep> = outcomes
-        .filter_map(|o| o.err())
+        .filter_map(|o| o.as_ref().err())
         .flat_map(|f| f.candidates.iter().map(|c| c.step))
         .collect();
     let steps = [
@@ -290,7 +290,10 @@ fn timed<T>(mut f: impl FnMut() -> Result<T>) -> Result<(f64, T)> {
 
 /// Each of `tasks`, which `result` answers, with only the grips that did not get through, if any: a
 /// call with them says where each stopped.
-fn the_rest(tasks: &[Turn], result: &TaskResult) -> Vec<Turn> {
+fn the_rest(
+    tasks: &[Turn],
+    result: &[std::result::Result<Vec<TaskPlan>, TaskFailure>],
+) -> Vec<Turn> {
     let each = tasks.iter().zip(result.iter()).map(|(t, o)| {
         let through: Vec<usize> = match o {
             Ok(plans) => plans.iter().map(|p| p.candidate).collect(),
@@ -472,11 +475,11 @@ fn report(
         true => None,
         false => Some(batchplan::turn(device, &uploaded, &rest, o)?),
     };
-    let through = result.get(0).map_or(0, <[TaskPlan]>::len);
+    let through = result[0].as_deref().map_or(0, <[TaskPlan]>::len);
     println!(
         "  {name}: {} grips, {through} through, the rest stopping at {}: {ms:.1} ms; {first_ms:.1} ms to the first plan",
         tasks[0].grasps.len(),
-        stops(stopped.iter().flat_map(TaskResult::iter))
+        stops(stopped.iter().flatten())
     );
     Ok(())
 }
@@ -532,12 +535,12 @@ fn fixtures(device: &Device) -> Result<()> {
     let worlds = device.upload(&[World::new(scene)])?;
     let o = TaskOptions::default();
     let pulled = batchplan::pull(device, &worlds, &pulls, &o)?;
-    let draw = pulled
-        .get(0)
+    let draw = pulled[0]
+        .as_ref()
         .map_err(|failure| anyhow::anyhow!("{failure}"))?;
     let turned = batchplan::turn(device, &worlds, &turns, &o)?;
-    let swing = turned
-        .get(0)
+    let swing = turned[0]
+        .as_ref()
         .map_err(|failure| anyhow::anyhow!("{failure}"))?;
     println!(
         "{} measured grasps; 8 cm drawer draw in {:.2} s, 45 degree door swing in {:.2} s",

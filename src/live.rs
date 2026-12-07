@@ -169,17 +169,18 @@ impl fmt::Display for FollowStatus {
                 write!(f, "replanned: a new trajectory takes over at {at:.3} s")
             }
             FollowStatus::Stopping { contacts } => {
-                write!(f, "stopping on its path: {}", Nearest(contacts))
+                write!(f, "stopping on its path{}", Nearest(contacts))
             }
             FollowStatus::Collides { at, contacts } => {
-                write!(f, "collides at {at:.3} s: {}", Nearest(contacts))
+                write!(f, "collides at {at:.3} s{}", Nearest(contacts))
             }
             FollowStatus::Arrived => write!(f, "arrived at the goal"),
             FollowStatus::Blocked => write!(f, "blocked short of the goal"),
             FollowStatus::Reanchored { off } => {
                 write!(
                     f,
-                    "reanchored to the measured state, {off:.4} off the trajectory"
+                    "reanchored to the measured state, {off:.4} rad (or m) off the trajectory at \
+                     its farthest joint"
                 )
             }
         }
@@ -470,7 +471,7 @@ impl Follower {
                 ..self.o.plan
             };
             let planned = crate::plan(device, worlds, &[problem], &options)?;
-            if let Ok(planned) = planned.get(0)
+            if let Ok(planned) = planned.at(0)
                 && let Ok(next) = Trajectory::moving_by(
                     &self.robot,
                     planned.path,
@@ -570,7 +571,7 @@ impl Follower {
                 ..self.o.plan
             };
             let result = crate::plan(device, worlds, &[problem], &options)?;
-            result.get(0).ok().and_then(|planned| {
+            result.at(0).ok().and_then(|planned| {
                 let path = planned.path;
                 let carried = self.carried.as_ref();
                 let timed = if moving {

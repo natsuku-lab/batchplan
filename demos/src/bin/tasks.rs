@@ -220,7 +220,10 @@ fn main() -> Result<()> {
     let mut notes = vec![];
     for w in 0..count {
         let start = worlds[w].obstacles[BOX].pose();
-        let note = match (picked.get(w), placing_of[w].map(|p| placed.get(p))) {
+        let note = match (
+            picked[w].as_deref(),
+            placing_of[w].map(|p| placed[p].as_deref()),
+        ) {
             (Err(why), _) => {
                 episodes.push(None);
                 format!("no pick: {why}")

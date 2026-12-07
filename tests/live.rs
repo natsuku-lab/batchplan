@@ -47,7 +47,7 @@ fn sweep_at(robot: &Robot, device: &Device, speed: f32) -> Trajectory {
     let worlds = device.upload(&[World::default()]).unwrap();
     let problem = PlanProblem::new(FROM.to_vec(), TO.to_vec());
     let plans = batchplan::plan(device, &worlds, &[problem], &PlanOptions::default()).unwrap();
-    let path = plans.get(0).expect("a free sweep plans").path;
+    let path = plans.at(0).expect("a free sweep plans").path;
     Trajectory::try_new(robot, path, speed).unwrap()
 }
 
@@ -1665,7 +1665,7 @@ fn carry_at(robot: &Robot, device: &Device, speed: f32) -> Trajectory {
     };
     let plans = batchplan::plan(device, &worlds, &[problem], &PlanOptions::default()).unwrap();
     let path = plans
-        .get(0)
+        .at(0)
         .expect("a free sweep plans holding the rod")
         .path;
     Trajectory::try_new(robot, path, speed).unwrap()
@@ -2035,7 +2035,7 @@ fn line(robot: &Robot, device: &Device) -> (Trajectory, Vec3, Vec3) {
         tolerance: None,
     };
     let result = batchplan::follow(device, &worlds, &[path], &ToolPathOptions::default()).unwrap();
-    let followed = result.get(0);
+    let followed = &result[0];
     assert_eq!(followed.fraction, 1.0, "{:?}", followed.stopped);
     let speed = HandSpeed {
         hand: Hand(0),
@@ -2360,7 +2360,7 @@ fn replans_keep_the_constraints_the_trajectory_was_planned_with() {
             ..PlanProblem::new(start.clone(), goal.clone())
         };
         let plans = batchplan::plan(&device, &empty, &[problem], &PlanOptions::default()).unwrap();
-        let Ok(planned) = plans.get(0) else { continue };
+        let Ok(planned) = plans.at(0) else { continue };
         let path = planned.path;
         let first = Trajectory::try_new(&robot, path, 0.5).unwrap();
         let mut blocked = scene.clone();

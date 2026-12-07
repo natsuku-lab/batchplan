@@ -456,14 +456,9 @@ impl Worlds {
     }
 
     fn __getitem__(&self, index: isize) -> PyResult<World> {
-        let n = self.0.len();
-        let i = if index < 0 {
-            n.checked_sub(index.unsigned_abs())
-        } else {
-            Some(index.unsigned_abs()).filter(|&i| i < n)
-        };
-        let i = i.ok_or_else(|| PyIndexError::new_err(format!("world {index} of {n}")))?;
-        Ok(World(self.0[i].clone()))
+        Ok(World(
+            self.0[field::index(index, self.0.len(), "world")?].clone(),
+        ))
     }
 
     fn __repr__(&self) -> String {

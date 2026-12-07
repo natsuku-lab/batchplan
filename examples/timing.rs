@@ -129,7 +129,7 @@ fn main() -> Result<()> {
             ..PlanProblem::new(state.position.clone(), random())
         };
         let replanned = batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default())?;
-        if let Ok(found) = replanned.get(0) {
+        if let Ok(found) = replanned.at(0) {
             moving.push(found.path.to_vec());
             motions.push(motion);
         }
@@ -164,9 +164,9 @@ fn main() -> Result<()> {
         .collect();
     let followed = batchplan::follow(&device, &worlds, &moves, &ToolPathOptions::default())?;
     let straight: Vec<Vec<f32>> = followed
-        .iter()
+        .into_iter()
         .filter(|f| f.path.len() / n >= 7)
-        .map(|f| f.path.clone())
+        .map(|f| f.path)
         .collect();
 
     let rest = |_: usize, p: &[f32]| Trajectory::try_new(&robot, p, 1.0);

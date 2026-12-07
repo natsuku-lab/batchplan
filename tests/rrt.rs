@@ -66,7 +66,7 @@ fn far_reaches_plan_clear_and_alike_on_every_device() {
             .chain(&e.self_clearance)
             .fold(f32::INFINITY, |m, &v| m.min(v));
         assert!(worst > -2e-3, "{}: a plan penetrates by {worst}", d.name());
-        let paths: Vec<Vec<f32>> = (0..result.len())
+        let paths: Vec<Vec<f32>> = (0..problems.len())
             .flat_map(|p| result.seeds(p))
             .map(|seed| seed.path.to_vec())
             .collect();
@@ -115,7 +115,7 @@ fn a_long_slide_ends_at_its_goal() {
         );
         let plans = plans.unwrap();
         let path = plans
-            .get(0)
+            .at(0)
             .unwrap_or_else(|why| panic!("{}: no plan: {why}", d.name()))
             .path;
         let end = path[path.len() - 1];
@@ -172,9 +172,9 @@ fn a_search_without_a_limit_relaxes_its_clearance_as_one_with() {
         o.rrt.max_iterations = max_iterations;
         let result = batchplan::plan(&device, &worlds, std::slice::from_ref(&problem), &o).unwrap();
         assert!(
-            result.get(0).is_ok(),
+            result.at(0).is_ok(),
             "{max_iterations} samples at most: {:?}",
-            result.get(0).err()
+            result.at(0).err()
         );
     }
 }
@@ -206,7 +206,7 @@ fn continuous_joints_turn_the_short_way_unless_it_is_blocked() {
         )
         .unwrap();
         let path = open
-            .get(0)
+            .at(0)
             .unwrap_or_else(|why| panic!("{}: no plan: {why}", d.name()))
             .path;
         let turned = travel(path, 2)[0];
@@ -239,7 +239,7 @@ fn continuous_joints_turn_the_short_way_unless_it_is_blocked() {
         };
         let around = batchplan::plan(&d, &worlds, &[blocked], &PlanOptions::default()).unwrap();
         let path = around
-            .get(0)
+            .at(0)
             .unwrap_or_else(|why| panic!("{}: no plan around the wall: {why}", d.name()))
             .path;
         let turned = travel(path, 2)[0];
@@ -270,7 +270,7 @@ fn ur5e_reaches_a_goal_a_turn_away_the_other_way_round() {
         let problem = PlanProblem::new(start.clone(), goal.clone());
         let result = batchplan::plan(&d, &worlds, &[problem], &PlanOptions::default()).unwrap();
         let path = result
-            .get(0)
+            .at(0)
             .unwrap_or_else(|why| panic!("{}: no plan: {why}", d.name()))
             .path;
         let n = robot.dof();
@@ -449,7 +449,7 @@ fn a_path_no_spline_follows_is_searched_again() {
     );
     let worlds = cpu.upload(&[World::new(obstacles)]).unwrap();
     let result = batchplan::plan(&cpu, &worlds, &[problem], &PlanOptions::default()).unwrap();
-    assert!(result.get(0).is_ok(), "no path");
+    assert!(result.at(0).is_ok(), "no path");
 }
 
 /// A spline's samples as the planner checks them (`spline::checked`): each span of the uniform

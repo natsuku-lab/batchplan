@@ -7,7 +7,7 @@ use batchplan::rng::Rng;
 use batchplan::{
     Clearance, Device, Hand, HandSpeed, Held, IkOptions, IkProblem, JointTrajectory, Near,
     Obstacle, ObstacleId, Pick, Place, PlanOptions, PlanProblem, PlanResult, Pose, Release, Robot,
-    TaskOptions, TaskPlan, TaskResult, ToolPath, Touch, Trajectory, World, WorldId, Worlds, ik,
+    TaskFailure, TaskOptions, TaskPlan, ToolPath, Touch, Trajectory, World, WorldId, Worlds, ik,
     task, tool_path, trajopt,
 };
 use glam::{Mat3, Quat, Vec3};
@@ -63,10 +63,10 @@ pub fn recovery_problems(
     o: &RecoveryOptions,
 ) -> Result<Vec<Recovery>> {
     ensure_input!(
-        problems.len() == result.len(),
+        problems.len() == result.iter().len(),
         "{} problems for a result of {}",
         problems.len(),
-        result.len()
+        result.iter().len()
     );
     let robot = device.robot();
     let n = robot.dof();
@@ -968,7 +968,7 @@ pub fn handover(
         .collect();
     let met = ik::solve_ik(device, &clear, &meeting, &o.task.ik)?;
     for (k, e) in going.iter_mut().enumerate() {
-        if let Some(solutions) = met.get(k) {
+        if let Some(solutions) = met.at(k) {
             e.meet = solutions.nearest(e.up.end()).to_vec();
         }
     }
@@ -1021,9 +1021,9 @@ pub fn handover(
     // The taker straight down onto its end, then the giver straight back off it.
     let straight = |paths: Vec<ToolPath>| -> Result<Vec<Option<Vec<f32>>>> {
         let moved = tool_path::follow(device, &standing, &paths, &o.task.tool_path)?;
-        let whole = moved.iter().map(|followed| {
+        let whole = moved.into_iter().map(|followed| {
             let covered = followed.fraction == 1.0 && !followed.path.is_empty();
-            covered.then(|| followed.path.clone())
+            covered.then_some(followed.path)
         });
         Ok(whole.collect())
     };
@@ -1346,21 +1346,21 @@ fn upright(pose: &Pose) -> bool {
 fn with_fallback<T: Clone>(
     tasks: &[T],
     others: fn(&T) -> Option<T>,
-    run: impl Fn(&[T]) -> Result<TaskResult>,
+    run: impl Fn(&[T]) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>>,
 ) -> Result<Vec<Option<(T, TaskPlan)>>> {
-    let quickest = |batch: &[T], result: &TaskResult| -> Vec<Option<(T, TaskPlan)>> {
-        let outcomes = batch.iter().zip(result.iter());
-        outcomes
-            .map(|(t, outcome)| Some((t.clone(), outcome.ok()?.first()?.clone())))
-            .collect()
+    let quickest = |batch: &[T]| -> Result<Vec<Option<(T, TaskPlan)>>> {
+        let outcomes = batch.iter().zip(run(batch)?);
+        Ok(outcomes
+            .map(|(t, outcome)| Some((t.clone(), outcome.ok()?.into_iter().next()?)))
+            .collect())
     };
-    let mut done = quickest(tasks, &run(tasks)?);
+    let mut done = quickest(tasks)?;
     let (again, which): (Vec<T>, Vec<usize>) = (0..tasks.len())
         .filter(|&k| done[k].is_none())
         .filter_map(|k| Some((others(&tasks[k])?, k)))
         .unzip();
     if !again.is_empty() {
-        for (got, k) in quickest(&again, &run(&again)?).into_iter().zip(which) {
+        for (got, k) in quickest(&again)?.into_iter().zip(which) {
             done[k] = got;
         }
     }
@@ -1695,7 +1695,7 @@ mod tests {
             let result = batchplan::pick(&device, &worlds, &[pick], &Default::default());
             let result = result.expect("a pick runs");
             // What a stopped pick found colliding with the box; nothing where it got through.
-            let contacts: &[Contact] = match result.get(0) {
+            let contacts: &[Contact] = match &result[0] {
                 Err(TaskFailure { candidates }) => match &candidates[0].why {
                     Some(ToolPathStop::Collision { contacts, .. }) => contacts,
                     Some(ToolPathStop::Unreachable { .. } | ToolPathStop::Jump { .. }) | None => {

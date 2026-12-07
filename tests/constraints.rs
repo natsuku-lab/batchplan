@@ -277,7 +277,7 @@ fn constrained_splines_stay_within_the_joint_ranges() {
     let corner = IkProblem::new(Pose::new(common::zone_corner(), common::upright(0.0)));
     let start = batchplan::solve_ik(&device, &worlds, &[corner], &common::fixture_ik())
         .unwrap()
-        .get(0)
+        .at(0)
         .expect("the corner is in reach")
         .best()
         .to_vec();
@@ -296,7 +296,7 @@ fn constrained_splines_stay_within_the_joint_ranges() {
         ..PlanProblem::new(start, goals[6].clone())
     };
     let result = batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default()).unwrap();
-    let path = result.get(0).expect("a path").path;
+    let path = result.at(0).expect("a path").path;
     for point in path.chunks(robot.dof()) {
         for (j, v) in point.iter().enumerate() {
             assert!(
@@ -351,7 +351,7 @@ fn hands_stay_in_their_box_and_twist() {
             let (tilt, turn) = tilt_and_twist(&robot, q, Hand(0), from.rotation);
             tilt > 0.5 + 1e-4 || turn > twist + 1e-4
         };
-        if let Ok(planned) = result.get(0) {
+        if let Ok(planned) = result.at(0) {
             let q = samples(&robot, planned.path);
             assert!(
                 !q.iter().any(|q| outside(q)),
@@ -363,7 +363,7 @@ fn hands_stay_in_their_box_and_twist() {
             );
             checked[0] += 1;
         }
-        let q = samples(&robot, result.get(1).expect("an unconstrained path").path);
+        let q = samples(&robot, result.at(1).expect("an unconstrained path").path);
         checked[1] += usize::from(q.iter().any(|q| outside(q) || twisted(q)));
     }
     assert!(
@@ -402,7 +402,7 @@ fn an_arm_carries_upright_while_the_other_waits() {
             ..batchplan::IkProblem::new(Pose::new(target, rotation))
         };
         let solved = batchplan::solve_ik(&device, &worlds, &[ik], &Default::default()).unwrap();
-        let Some(goal) = solved.get(0).map(|solutions| solutions.nearest(&start)) else {
+        let Some(goal) = solved.at(0).map(|solutions| solutions.nearest(&start)) else {
             continue;
         };
         let problem = PlanProblem {
@@ -415,7 +415,7 @@ fn an_arm_carries_upright_while_the_other_waits() {
         };
         let result =
             batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default()).unwrap();
-        let Ok(path) = result.get(0).map(|planned| planned.path) else {
+        let Ok(path) = result.at(0).map(|planned| planned.path) else {
             continue;
         };
         for point in path.chunks(robot.dof()) {
@@ -562,7 +562,7 @@ fn two_hands_carry_a_tray_level_between_them() {
                 constraints: carried.clone(),
                 ..PlanProblem::new(start.clone(), goal)
             };
-            batchplan::plan(&device, &worlds, &[problem], &o).map(|r| r.get(0).is_ok())
+            batchplan::plan(&device, &worlds, &[problem], &o).map(|r| r.at(0).is_ok())
         };
         assert!(
             carry(1.5e-3).unwrap(),
@@ -683,7 +683,7 @@ fn constrained_plans_do_not_depend_on_the_batch_or_device() {
             .iter()
             .map(|p| {
                 let r = batchplan::plan(&device, &worlds, std::slice::from_ref(p), &o).unwrap();
-                r.get(0).ok().map(|planned| planned.path.to_vec())
+                r.at(0).ok().map(|planned| planned.path.to_vec())
             })
             .collect();
         let batched: Vec<Option<Vec<f32>>> = batch
@@ -717,7 +717,7 @@ fn constrained_plans_do_not_depend_on_the_batch_or_device() {
     let other = batchplan::plan(&cpu, &worlds, &problems, &reseeded).unwrap();
     let changed = (0..problems.len())
         .step_by(2)
-        .filter(|&i| other.get(i).ok().map(|planned| planned.path.to_vec()) != runs[0][i])
+        .filter(|&i| other.at(i).ok().map(|planned| planned.path.to_vec()) != runs[0][i])
         .count();
     assert!(changed > 0, "no constrained plan depends on its samples");
 }

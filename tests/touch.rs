@@ -8,10 +8,9 @@ use std::sync::Arc;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    AttachedObject, CollisionWeights, Contact, Device, Error, Hand, IkOptions, IkProblem,
+    AttachedObject, CollisionWeights, Contact, Device, Error, Followed, Hand, IkOptions, IkProblem,
     MeshModel, Obstacle, ObstacleId, PlanOptions, PlanProblem, Pose, Robot, RobotPart, SdfGrid,
-    SphereOptions, ToolPath, ToolPathOptions, ToolPathResult, ToolPathStop, Touch, World, WorldId,
-    WorldPart,
+    SphereOptions, ToolPath, ToolPathOptions, ToolPathStop, Touch, World, WorldId, WorldPart,
 };
 use glam::{Quat, Vec3};
 
@@ -176,7 +175,7 @@ fn ik_grasps_inside_an_object_only_where_the_hand_may_touch_it() {
                 ..IkProblem::new(target)
             };
             let result = batchplan::solve_ik(&device, &worlds, &[problem], &o).unwrap();
-            result.get(0).is_some()
+            result.at(0).is_some()
         };
         assert!(
             !solved(World::new(vec![bar.clone()])),
@@ -207,7 +206,7 @@ fn plans_reach_into_an_object_only_where_the_hand_may_touch_it() {
             let worlds = device.upload(std::slice::from_ref(world)).unwrap();
             let problem = PlanProblem::new(start.clone(), goal.clone());
             let result = batchplan::plan(&device, &worlds, &[problem], &o).unwrap();
-            result.get(0).ok().map(|planned| planned.path.to_vec())
+            result.at(0).ok().map(|planned| planned.path.to_vec())
         };
         assert!(
             planned(&World::new(vec![bar.clone()])).is_none(),
@@ -350,19 +349,19 @@ fn links_that_touch_their_table_in_every_configuration_are_found() {
         let bare = batchplan::plan(&d, &worlds, std::slice::from_ref(&problem), &o).unwrap();
         assert!(
             matches!(
-                bare.get(0),
+                bare.at(0),
                 Err(batchplan::PlanFailure::StartCollides { .. })
             ),
             "{}: {:?}",
             d.name(),
-            bare.get(0).err()
+            bare.at(0).err()
         );
         let on_table = PlanProblem {
             world: WorldId(1),
             ..problem.clone()
         };
         let planned = batchplan::plan(&d, &worlds, &[on_table], &o).unwrap();
-        assert!(planned.get(0).is_ok(), "{}", d.name());
+        assert!(planned.at(0).is_ok(), "{}", d.name());
     }
     // Touches the world already has are not found again.
     assert!(mounted.always_touching(&robot).is_empty());
@@ -595,28 +594,23 @@ fn guarded_clearance_allows_sliding_and_blocks_plunging_on_both_devices() {
         ];
         let moved =
             batchplan::follow(d, &worlds, &paths, &batchplan::ToolPathOptions::default()).unwrap();
+        assert_eq!(moved[0].fraction, 0.0, "{}: bare start collides", d.name());
         assert_eq!(
-            moved.get(0).fraction,
-            0.0,
-            "{}: bare start collides",
-            d.name()
-        );
-        assert_eq!(
-            moved.get(1).fraction,
+            moved[1].fraction,
             1.0,
             "{}: guarded slide completes",
             d.name()
         );
         assert!(
-            moved.get(2).fraction < 1.0
+            moved[2].fraction < 1.0
                 && matches!(
-                    moved.get(2).stopped,
+                    moved[2].stopped,
                     Some(batchplan::ToolPathStop::Collision { .. })
                 ),
             "{}: guarded plunge must stop on collision: {:?} ({})",
             d.name(),
-            moved.get(2).stopped,
-            moved.get(2).fraction
+            moved[2].stopped,
+            moved[2].fraction
         );
         // Planning a sideways move while grazing the table succeeds on World 1 despite RRT's 15 mm
         // clearance.
@@ -626,10 +620,10 @@ fn guarded_clearance_allows_sliding_and_blocks_plunging_on_both_devices() {
         };
         let planned = batchplan::plan(d, &worlds, &[problem], &PlanOptions::default()).unwrap();
         assert!(
-            planned.get(0).is_ok(),
+            planned.at(0).is_ok(),
             "{}: guarded slide plan failed: {:?}",
             d.name(),
-            planned.get(0).err()
+            planned.at(0).err()
         );
         // L-BFGS (`seeds: 2`) validates a guarded sliding path whose clearance past the guard is
         // +1 mm (smaller than SPLINE_MARGIN = 2 mm) at every sample (pure base-yaw rotation keeps
@@ -659,11 +653,11 @@ fn guarded_clearance_allows_sliding_and_blocks_plunging_on_both_devices() {
         )
         .unwrap();
         assert!(
-            tight_plan.get(0).is_ok(),
+            tight_plan.at(0).is_ok(),
             "{}: guarded plan at +1 mm above negative guard failed: valid={:?}, fail={:?}",
             d.name(),
             (tight_plan.seeds(0).map(|seed| seed.valid)).collect::<Vec<_>>(),
-            tight_plan.get(0).err()
+            tight_plan.at(0).err()
         );
         evals.push(eval);
     }
@@ -1005,13 +999,13 @@ fn a_guard_no_check_reads_leaves_every_result_as_it_was() {
             bits(&with_clear),
             "{name}: checked clearances"
         );
-        let fractions = |f: &ToolPathResult| f.iter().map(|f| f.fraction).collect::<Vec<_>>();
+        let fractions = |f: &[Followed]| f.iter().map(|f| f.fraction).collect::<Vec<_>>();
         assert_eq!(
             bits(&fractions(&plain_paths)),
             bits(&fractions(&with_paths)),
             "{name}: covered"
         );
-        let paths = |f: &ToolPathResult| f.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
+        let paths = |f: &[Followed]| f.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
         assert_eq!(
             paths(&plain_paths),
             paths(&with_paths),

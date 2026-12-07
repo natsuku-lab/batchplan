@@ -1634,7 +1634,7 @@ fn rests_found_on_what_a_camera_sees_are_set_down_by_place() {
         ..Place::new(robot.default_q(), held, poses)
     };
     let placed = batchplan::place(&device, &worlds, &[place], &TaskOptions::default()).unwrap();
-    let plans = placed.get(0).expect("a rest is set down");
+    let plans = placed[0].as_ref().expect("a rest is set down");
     assert!(!plans.is_empty());
 }
 

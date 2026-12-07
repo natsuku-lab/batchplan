@@ -751,7 +751,9 @@ fn ik_matches_cpu_on(
 
 /// Every seed of `result`, problem by problem.
 fn every_seed(result: &IkResult) -> Vec<IkSeed<'_>> {
-    (0..result.len()).flat_map(|p| result.seeds(p)).collect()
+    (0..result.iter().len())
+        .flat_map(|p| result.seeds(p))
+        .collect()
 }
 
 /// The final configurations of `seeds`, back to back.
@@ -1087,7 +1089,7 @@ fn block_straight_lines(
 /// needs more control points than the options give.
 fn back_to_back(result: &PlanResult, per_path: usize) -> Vec<f32> {
     let mut all = Vec::new();
-    let seeds = (0..result.len()).flat_map(|p| result.seeds(p));
+    let seeds = (0..result.iter().len()).flat_map(|p| result.seeds(p));
     for seed in seeds {
         if seed.path.is_empty() {
             all.resize(all.len() + per_path, 0.0);

@@ -5732,11 +5732,11 @@ fn f() {
         let got = crate::solve_ik(&tight_dev, &w_tight, &problems, &o).expect("tight GPU solve_ik");
         for p in 0..problems.len() {
             let a = expected
-                .get(p)
+                .at(p)
                 .unwrap_or_else(|| panic!("full GPU solved problem {p}"))
                 .best();
             let b = got
-                .get(p)
+                .at(p)
                 .unwrap_or_else(|| panic!("tight GPU solved problem {p}"))
                 .best();
             let max_dq = a

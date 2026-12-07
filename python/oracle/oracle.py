@@ -317,7 +317,7 @@ class Oracle:
         path = self.timed(bp.plan, self.device, worlds, [problem])[0]
         if isinstance(path, bp.PlanFailure):
             raise Refused(f"plan: {path}")
-        trajectory = bp.Trajectory(self.robot, path)
+        trajectory = bp.Trajectory(self.robot, path.path)
         self.execute(trajectory)
         return trajectory
 

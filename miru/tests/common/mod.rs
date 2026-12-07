@@ -152,7 +152,7 @@ pub fn holding_at(device: &Device, ready: &[f32], targets: [Pose; 2]) -> Vec<f32
     let solved = batchplan::solve_ik(device, &table_only, &[problem], &IkOptions::default());
     let solved = solved.expect("a sound problem");
     solved
-        .get(0)
+        .at(0)
         .expect("both hands reach")
         .nearest(ready)
         .to_vec()

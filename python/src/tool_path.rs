@@ -1,7 +1,6 @@
 //! Moving a hand along a path of poses.
 
 use batchplan::glam::Vec3;
-use pyo3::exceptions::PyIndexError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
@@ -329,49 +328,7 @@ impl Field for batchplan::ToolPathStop {
 
 tuple_field!(Option<batchplan::ToolPathStop>, Vec<batchplan::Contact>);
 
-/// What `follow` did with each path: one answer per path, `result[i]`, in the order given, a
-/// `Followed`.
-#[pyclass(module = "batchplan", frozen, sequence)]
-pub(crate) struct ToolPathResult {
-    result: batchplan::ToolPathResult,
-    dof: usize,
-}
-
-#[pymethods]
-impl ToolPathResult {
-    fn __len__(&self) -> usize {
-        self.result.len()
-    }
-
-    /// How far the hand followed path `path`.
-    fn __getitem__(&self, py: Python<'_>, path: isize) -> PyResult<Followed> {
-        let n = self.result.len();
-        let from_end = path.checked_add_unsigned(n).filter(|_| path < 0);
-        let index = usize::try_from(from_end.unwrap_or(path))
-            .ok()
-            .filter(|&i| i < n);
-        let index = index.ok_or_else(|| PyIndexError::new_err(format!("path {path} of {n}")))?;
-        let followed = self.result.get(index);
-        Ok(Followed {
-            path: match &followed.path[..] {
-                [] => py.None(),
-                cp => field::array(py, cp, &[cp.len() / self.dof, self.dof])?.unbind(),
-            },
-            fraction: field::shortest(followed.fraction),
-            stopped: followed.stopped.to_py(py)?.unbind(),
-        })
-    }
-
-    fn __repr__(&self) -> String {
-        let covered = self.result.iter().filter(|f| f.stopped.is_none()).count();
-        format!(
-            "ToolPathResult({} paths, {covered} covered)",
-            self.result.len()
-        )
-    }
-}
-
-/// How far the hand followed one path (`ToolPathResult[i]`): the motion from the start to the
+/// How far the hand followed one path (`follow(..)[i]`): the motion from the start to the
 /// last pose it reaches, as B-spline control points `(points, dof)` for `Trajectory`, or `None`
 /// where it reaches nothing past the start (`path`); how much of the path it covers, from 0 to 1,
 /// in steps, a path that does not move the hand covered (`fraction`); and why it stops short,
@@ -381,6 +338,19 @@ pub(crate) struct Followed {
     path: Py<PyAny>,
     fraction: f64,
     stopped: Py<PyAny>,
+}
+
+impl Followed {
+    fn new(py: Python<'_>, followed: batchplan::Followed, dof: usize) -> PyResult<Self> {
+        Ok(Followed {
+            path: match &followed.path[..] {
+                [] => py.None(),
+                cp => field::array(py, cp, &[cp.len() / dof, dof])?.unbind(),
+            },
+            fraction: field::shortest(followed.fraction),
+            stopped: followed.stopped.to_py(py)?.unbind(),
+        })
+    }
 }
 
 #[pymethods]
@@ -395,8 +365,9 @@ impl Followed {
 }
 
 /// Follows each path from its start as far as it goes, its steps checked for collision in its
-/// world. Paths run in parallel on the device's threads. Paths that hold an object run as a batch
-/// for each object and grasp; `device` must not hold one in that hand already.
+/// world: a list of one `Followed` per path, in order. Paths run in parallel on the device's
+/// threads. Paths that hold an object run as a batch for each object and grasp; `device` must not
+/// hold one in that hand already.
 #[pyfunction]
 #[pyo3(signature = (device, worlds, paths, options = None))]
 pub(crate) fn follow(
@@ -405,16 +376,15 @@ pub(crate) fn follow(
     worlds: &Worlds,
     paths: &Bound<'_, PyAny>,
     options: Option<&ToolPathOptions>,
-) -> PyResult<ToolPathResult> {
+) -> PyResult<Vec<Followed>> {
     let paths = Vec::<batchplan::ToolPath>::from_py(paths)?;
     let options = options.map(|o| o.0.clone()).unwrap_or_default();
     let result = py
         .detach(|| batchplan::follow(&device.device, &worlds.0, &paths, &options))
         .or_raise()?;
-    Ok(ToolPathResult {
-        result,
-        dof: device.device.robot().dof(),
-    })
+    let dof = device.device.robot().dof();
+    let followed = result.into_iter().map(|f| Followed::new(py, f, dof));
+    followed.collect()
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -423,7 +393,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ToolPathOptions>()?;
     m.add_class::<ToolPath>()?;
     m.add_class::<ToolPathStop>()?;
-    m.add_class::<ToolPathResult>()?;
     m.add_class::<Followed>()?;
     m.add_function(wrap_pyfunction!(follow, m)?)?;
     Ok(())

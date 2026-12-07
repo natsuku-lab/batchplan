@@ -231,7 +231,9 @@ def test_one_batch_of_tool_paths_chooses_a_staged_motions_orientation():
             for turn in candidates
         ]
         ik = bp.solve_ik(device, worlds, firsts)
-        solved = [(k, solutions.nearest(q)) for k, solutions in enumerate(ik) if solutions]
+        solved = [
+            (k, solutions.nearest(q)) for k, solutions in enumerate(ik) if solutions is not None
+        ]
         j, result = first_covered([path(start, candidates[k], 1) for k, start in solved])
         chosen, start = solved[j]
         covered = [followed.fraction for followed in result]

@@ -50,7 +50,7 @@ fn main() -> Result<(), Error> {
 `solve_ik` runs damped least squares from many seeds per target (64 by default, 30 steps at most), with the collision gradient projected into the Jacobian's null space so seeds slide away from obstacles without leaving the target. Every seed takes the first `screening` steps (8); then only `kept` of each problem's (4) take the rest: the seeds not yet at their targets, the nearest first, then seeds that have arrived, most of which stay at rest. Collision-free seeds go before the others where the steps push away from collisions; with `collision_step: 0`, or a robot without collision spheres, whether a seed collides after the screening says little about where it ends, and the seeds go by their errors alone. Most seeds that will arrive have by then, so the remaining steps go where they still matter, and the others are returned as the screening left them. On a GPU all of it is one round trip, and a small call of up to 64 steps one submission. `screening: 0` gives every seed every step, as more than 32,768 seeds per problem get. A step that would move no joint by more than 1e-6 rad is not taken, so a seed that has come to rest stays exactly there, and CPU threads skip the rest of its steps. A seed succeeds when it is within `position_tolerance` (1 mm) and `rotation_tolerance` (0.01 rad) of the target and collision-free. A target past the hand's reach bound by more than those tolerances ([what a hand can reach](robots.md#kinematics)) takes no steps at all, so a pose out of reach costs `solve_ik` little more than drawing its seeds: no configuration reaches it, its seeds come back where they start, measured there as with `iterations: 0`, and the call's other problems solve to the bit as they would beside it solved in full. With a tool offset (`IkProblem::tool_offsets`, `for_held`), the tolerances are read at the tool while the steps drive the hand's IK frame, so a tool pose an arm can reach may still be missed ([tool offsets](#moving-the-hand-along-a-path)).
 
 - `IkProblem::new(world, target)` targets a one-handed robot's hand from the default pose; the fields below cover the rest.
-- `ik.get(problem)` is the problem's answer: its solutions (`IkSolutions`), or `None` where no seed reached the targets collision-free. `best()` is the solution with the most obstacle clearance and `iter()` every one; `ik.seeds(problem)` says how each seed ended, solution or not (`IkSeed`).
+- `ik.at(problem)` is the problem's answer: its solutions (`IkSolutions`), or `None` where no seed reached the targets collision-free. `best()` is the solution with the most obstacle clearance; `ik.seeds(problem)` says how each seed ended, solution or not (`IkSeed`, its `success` set for each solution). `at` panics past the last problem.
 - `IkProblem::seed` starts seed 0 from a configuration you give (the robot's current state, say) instead of the default pose, and `solutions.nearest(&q)` returns the solution nearest `q`. Together they keep short moves on the same IK branch, as `pick` and `place` do at the grasp and where the hand lets go.
 - `ik::failures(&device, &worlds, &problems, &ik, &options)` says why each problem has no solution, `None` for solved problems. Where no seed reached the targets, diagnosis solves again without the collision push. This costs another solve of those problems only when diagnosis is called. A target past the reach bound, which took no steps, is solved there too, whatever `collision_step`, to measure how near each hand comes.
   - `Unreachable { hands }` means no seed reached the targets even without the push. A target may be beyond the arm's reach or a joint limit, or need more seeds or iterations. Each hand gives its target, position and rotation errors, and whether it converged. Of the hands that missed, the one with the largest error is measured at the seed nearest all targets. The others missed at every seed.
@@ -80,7 +80,7 @@ A plan into a grasp ends with the fingers around the object: let the hand touch 
 
 **Clearance.** A path that only just clears the spheres can graze the meshes where the spheres leave them uncovered. So RRT-Connect keeps `rrt.clearance` (1.5 cm) from obstacles, and shortcuts keep `shortcut.clearance` (1 cm). Both shrink to zero within `clearance_ramp` (0.5 rad) of the start and the goals, since paths often start or end in contact, as at a grasp. The search's wider clearance finds routes through open space, which clear the meshes more often; the shortcuts' narrower one lets the path pull tight. If RRT-Connect finds no path within 500 samples, it continues from the same trees without its clearance for up to `rrt.max_iterations` samples more, so narrow passages stay passable. Splines keep the shortcuts' clearance first, then a 2 mm margin (or the shortcuts' clearance, if smaller), so the curve cannot graze an obstacle between the samples it is checked at. They keep 2 mm between the robot's links too, ramped from the ends alike, which the searches and the shortcuts keep none of: a curve cutting a corner past what the other hand holds would otherwise pass into it between its samples. A last round keeps nothing there, so a path the shortcuts pulled tight against the robot itself, or a moving start's curve, still has its spline; such a spline can dip micrometres into the robot or what it holds between its samples.
 
-**Validation.** Each spline candidate is sampled at least `validate_substeps` times per span, no farther apart than `shortcut.resolution`, and checked for world and self-collision and joint limits. `result.get(problem)` is the problem's answer: the shortest valid path (`Planned { path, valid, length }`), or why it has none; `result.seeds(problem)` gives every seed's path, the searched one first.
+**Validation.** Each spline candidate is sampled at least `validate_substeps` times per span, no farther apart than `shortcut.resolution`, and checked for world and self-collision and joint limits. `result.at(problem)` is the problem's answer: the shortest valid path (`Planned { path, valid, length }`), or why it has none; `result.seeds(problem)` gives every seed's path, the searched one first.
 
 ### Trajectory optimization (optional)
 
@@ -109,7 +109,7 @@ Correction happens before IK, collision and constraint checks. Goals, held-joint
 
 ### Why a problem failed
 
-Where a problem has no valid path, `result.get(problem)` is why (`PlanFailure`): the first thing that stopped it. It prints as a sentence (`Display`), and a `match` names each case:
+Where a problem has no valid path, `result.at(problem)` is why (`PlanFailure`): the first thing that stopped it. It prints as a sentence (`Display`), and a `match` names each case:
 
 | `PlanFailure` | What stopped it | What to try |
 |---|---|---|
@@ -144,7 +144,7 @@ fn main() -> Result<(), Error> {
     let down = Quat::from_rotation_x(PI);
     let here = IkProblem::new(Pose::new(Vec3::new(0.4, -0.2, 0.3), down));
     let ik = batchplan::solve_ik(&device, &worlds, &[here], &o)?;
-    let Some(start) = ik.get(0).map(|solutions| solutions.best().to_vec()) else {
+    let Some(start) = ik.at(0).map(|solutions| solutions.best().to_vec()) else {
         return Ok(());
     };
     let there = IkProblem {
@@ -152,7 +152,7 @@ fn main() -> Result<(), Error> {
         ..IkProblem::new(Pose::new(Vec3::new(0.4, 0.2, 0.3), down))
     };
     let ik = batchplan::solve_ik(&device, &worlds, &[there], &o)?;
-    let Some(goal) = ik.get(0).map(|solutions| solutions.nearest(&start).to_vec()) else {
+    let Some(goal) = ik.at(0).map(|solutions| solutions.nearest(&start).to_vec()) else {
         return Ok(());
     };
     // Within 5° of straight down all the way, turning freely about the vertical.
@@ -165,7 +165,7 @@ fn main() -> Result<(), Error> {
         ..PlanProblem::new(start, goal)
     };
     let result = batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default())?;
-    println!("carried level: {}", result.get(0).is_ok());
+    println!("carried level: {}", result.at(0).is_ok());
     Ok(())
 }
 ```
@@ -211,7 +211,7 @@ fn main() -> Result<(), Error> {
         tolerance: None,
     };
     let result = batchplan::follow(&device, &worlds, &[path], &ToolPathOptions::default())?;
-    let followed = result.get(0);
+    let followed = &result[0];
     if let Some(why) = &followed.stopped {
         println!("{:.0}% of the way: {why}", 100.0 * followed.fraction);
     }
@@ -283,8 +283,8 @@ fn main() -> Result<(), Error> {
         ..Pick::new(robot.default_q(), ObstacleId(1), grasps)
     };
     let worlds = device.upload(std::slice::from_ref(&world))?;
-    let picked = match batchplan::pick(&device, &worlds, &[pick], &o)?.get(0) {
-        Ok(plans) => plans[0].clone(),
+    let picked = match batchplan::pick(&device, &worlds, &[pick], &o)?.remove(0) {
+        Ok(mut plans) => plans.remove(0),
         Err(why) => {
             println!("no pick: {why}");
             return Ok(());
@@ -300,7 +300,7 @@ fn main() -> Result<(), Error> {
         support: vec![ObstacleId(0)],
         ..Place::new(picked.end(), held, batchplan::place_poses(&block, to, 8))
     };
-    match batchplan::place(&device, &worlds, &[place], &o)?.get(0) {
+    match &batchplan::place(&device, &worlds, &[place], &o)?[0] {
         Ok(plans) => println!("{:.1} s up, {:.1} s down", picked.duration(), plans[0].duration()),
         Err(why) => println!("no place: {why}"),
     }
@@ -419,8 +419,7 @@ fn together(
         ..Pick::new(start, ObstacleId(1), firsts)
     };
     let o = TaskOptions::default();
-    let picks = batchplan::pick(device, worlds, &[pick], &o)?;
-    let Ok(picked) = picks.get(0) else {
+    let Ok(picked) = batchplan::pick(device, worlds, &[pick], &o)?.remove(0) else {
         return Ok(());
     };
     let held = picked[0].held.clone().expect("a pick holds what it picked up");
@@ -430,7 +429,7 @@ fn together(
         ..Place::new(picked[0].end(), held, [to])
     };
     let placed = batchplan::place(device, worlds, &[place], &o)?;
-    println!("{} plans set it down", placed.get(0).map_or(0, <[_]>::len));
+    println!("{} plans set it down", placed[0].as_ref().map_or(0, Vec::len));
     Ok(())
 }
 ```
@@ -468,7 +467,7 @@ fn onto_held(
         ..Place::new(start, peg, [at])
     };
     let placed = batchplan::place(device, worlds, &[place], &TaskOptions::default())?;
-    let plans = placed.get(0).map(<[TaskPlan]>::to_vec).unwrap_or_default();
+    let plans = placed.into_iter().next().and_then(Result::ok).unwrap_or_default();
     let carrying = plans.first().and_then(|plan| plan.held.clone());
     Ok((plans, carrying))
 }
@@ -505,8 +504,8 @@ Once the taker holds it, the giver's hand is still at the object, its hand links
 
 ```rust,no_run
 use batchplan::{
-    Device, Error, Hand, Held, PlanOptions, PlanProblem, PlanResult, Pose, RobotPart, ToolPath,
-    ToolPathOptions, ToolPathResult, WorldId, Worlds,
+    Device, Error, Followed, Hand, Held, PlanOptions, PlanProblem, PlanResult, Pose, RobotPart,
+    ToolPath, ToolPathOptions, WorldId, Worlds,
 };
 
 /// Hand `giver` from `start` straight to `away`, then its arm to `home`, in world `world`, while
@@ -521,7 +520,7 @@ fn back_off(
     giver: Hand,
     away: Pose,
     home: &[f32],
-) -> Result<(ToolPathResult, Option<PlanResult>), Error> {
+) -> Result<(Followed, Option<PlanResult>), Error> {
     let robot = device.robot();
     let held = Held {
         touch_links: robot.hand_links(giver).into_iter().map(RobotPart::from).collect(),
@@ -539,12 +538,12 @@ fn back_off(
         tool_offset: None,
         tolerance: None,
     };
-    let followed = batchplan::follow(device, worlds, &[retreat], &ToolPathOptions::default())?;
-    if followed.get(0).stopped.is_some() {
+    let o = ToolPathOptions::default();
+    let followed = batchplan::follow(device, worlds, &[retreat], &o)?.remove(0);
+    if followed.stopped.is_some() {
         return Ok((followed, None));
     }
-    let path = &followed.get(0).path;
-    let end = path[path.len() - robot.dof()..].to_vec();
+    let end = followed.path[followed.path.len() - robot.dof()..].to_vec();
     let going_home = PlanProblem {
         hold: still,
         holding: Some(held),
@@ -583,7 +582,7 @@ let arriving = HandSpeed {
     near: Some(Near { point: grasp, radius: 0.06 }),
     tool_offset: None,
 };
-for path in joined.get(0).paths {
+for path in &joined[0].paths {
     let trajectory = Trajectory::with_hand_speed(robot, path, &[arriving])?;
     println!("{:.2} s", trajectory.duration());
 }
@@ -592,7 +591,7 @@ for path in joined.get(0).paths {
 ```
 
 - **The blend.** Near a join, the joined path leaves the motions only while every hand is within the join's radius of where it is at the join (0 stops there), and is the motions themselves elsewhere: a tool path stays on its line outside the blend. Inside it, the path follows a curve that sets out and arrives along both motions without curving there, so jerk-limited timing can follow it at speed.
-- **Kept only where it is sooner.** Each join weighs three blends: the widest within the radius, one dropping half as many control points, and the narrowest. Those that make the stretch so far and the next motion finish sooner than with a stop between them are checked for collision, soonest first, and the first that is free is kept. A turn back, or a tight turn at speed, rarely gains, and keeps its stop. `JoinResult::blends` gives each join's radius, `None` where it stops. Joining never makes a sequence take longer.
+- **Kept only where it is sooner.** Each join weighs three blends: the widest within the radius, one dropping half as many control points, and the narrowest. Those that make the stretch so far and the next motion finish sooner than with a stop between them are checked for collision, soonest first, and the first that is free is kept. A turn back, or a tight turn at speed, rarely gains, and keeps its stop. `Joined::blends` gives each join's radius, `None` where it stops. Joining never makes a sequence take longer.
 - **The result.** Per sequence, one path for each stretch the robot moves without stopping, to time with `Trajectory::try_new` or `with_hand_speed`. A stretch of one motion is that motion as given.
 - **Holding an object.** A sequence's `holding` (a pick's `Held`) is carried through it: every blend is checked with the object in the hand, as `plan` and `follow` check a problem's, on the device without it. A carry joins into the move in of its place this way.
 - **What it gains.** On pick-like sequences, a transit into a straight move in and a straight move out into the next transit, a 5 cm radius finished 5.8% sooner on average on a reBot B601 (15% at most) and 8.4% on an SO-101 (17%), and joining 60 of them took 12 ms on 32 threads ([Benchmarks](benchmarks.md#joining-motions)). Motions that carry on in about the same direction gain more; a sharp turn needs most of a stop's braking anyway.
@@ -669,7 +668,7 @@ fn main() -> Result<(), Error> {
         ..PlanProblem::new(now.position.clone(), goal)
     };
     let result = batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default())?;
-    if let Ok(planned) = result.get(0) {
+    if let Ok(planned) = result.at(0) {
         let trajectory = Trajectory::moving(&robot, planned.path, &motion)?;
         trajectory.check_from(&robot, &now)?;
         println!("{:.2} s from the moving start", trajectory.duration());
@@ -716,7 +715,7 @@ fn main() -> Result<(), Error> {
     let goal = vec![0.5, -1.2, 1.0, -1.4, -1.5, 0.3];
     let problem = PlanProblem::new(robot.default_q(), goal);
     let result = batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default())?;
-    let Ok(planned) = result.get(0) else {
+    let Ok(planned) = result.at(0) else {
         return Ok(());
     };
     let trajectory = Trajectory::try_new(&robot, planned.path, 1.0)?;

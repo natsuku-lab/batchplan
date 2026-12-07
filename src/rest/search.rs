@@ -1023,11 +1023,16 @@ impl fmt::Display for RestFailure {
             }
             RestFailure::Tips { tipping, .. } => write!(
                 f,
-                "it tips: its weight tips past what holds it at {:.1} degrees",
+                "it tips: its weight can be tipped only {:.1} degrees before what it touches no \
+                 longer holds it",
                 tipping.to_degrees()
             ),
             RestFailure::Blocked { by, .. } => {
-                write!(f, "it rests, but for a point in its way at {}", by.point)
+                let [x, y, z] = by.point.to_array();
+                write!(
+                    f,
+                    "it rests, but for a point in its way at ({x:.3}, {y:.3}, {z:.3}) m"
+                )
             }
         }
     }

@@ -199,8 +199,9 @@ impl IkProblem {
     }
 }
 
-/// What [`solve_ik`] found: one answer per problem, in the order given ([`IkResult::get`]), and
-/// how each seed ended ([`IkResult::seeds`]). Its seeds are stored flat, problem by problem.
+/// What [`solve_ik`] found: each problem's solutions by its place in the batch
+/// ([`IkResult::at`], which panics past the last problem), and how each seed ended
+/// ([`IkResult::seeds`]). Its seeds are stored flat, problem by problem.
 #[derive(Clone, Debug)]
 pub struct IkResult {
     /// Joints per configuration.
@@ -221,8 +222,9 @@ pub struct IkResult {
     pub(crate) success: Vec<bool>,
 }
 
-/// A problem's solutions ([`IkResult::get`]): the configurations of its seeds that reached its
-/// targets within the tolerances, collision-free.
+/// A problem's solutions ([`IkResult::at`]): the configurations of its seeds that reached its
+/// targets within the tolerances, collision-free; [`IkResult::seeds`] gives each, its `success`
+/// set.
 #[derive(Clone, Copy)]
 pub struct IkSolutions<'a> {
     result: &'a IkResult,
@@ -245,13 +247,6 @@ impl<'a> IkSolutions<'a> {
         self.result
             .nearest(self.problem, q)
             .expect("a problem with solutions has one nearest any configuration")
-    }
-
-    /// Every solution, in the order of its seeds.
-    pub fn iter(&self) -> impl Iterator<Item = &'a [f32]> + use<'a> {
-        let result = self.result;
-        let found = result.items(self.problem).filter(|&i| result.success[i]);
-        found.map(|i| result.solution(i))
     }
 }
 
@@ -285,22 +280,15 @@ pub struct IkSeed<'a> {
 
 impl IkResult {
     /// How many problems it answers.
-    #[must_use]
-    pub fn len(&self) -> usize {
+    pub(crate) fn problems(&self) -> usize {
         self.success.len() / self.seeds
     }
 
-    /// Whether it answers none.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.success.is_empty()
-    }
-
     /// Problem `problem`'s solutions, the seeds that reached its targets collision-free: none
-    /// where no seed did ([`failures`] says why). One pass over its seeds, as indexing them takes.
-    /// Panics past the last problem, as indexing does.
+    /// where no seed did. Why it has none costs another solve, so it is not kept here:
+    /// [`failures`] says. One pass over its seeds. Panics past the last problem.
     #[must_use]
-    pub fn get(&self, problem: usize) -> Option<IkSolutions<'_>> {
+    pub fn at(&self, problem: usize) -> Option<IkSolutions<'_>> {
         let best = self.best(problem)?;
         Some(IkSolutions {
             result: self,
@@ -309,9 +297,9 @@ impl IkResult {
         })
     }
 
-    /// Each problem's solutions, in order, as [`IkResult::get`] gives them.
+    /// Each problem's solutions, in order, as [`IkResult::at`] gives them.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = Option<IkSolutions<'_>>> {
-        (0..self.len()).map(|problem| self.get(problem))
+        (0..self.problems()).map(|problem| self.at(problem))
     }
 
     /// How each seed of problem `problem` ended, in order: seed 0 from the problem's seed or the
@@ -321,7 +309,7 @@ impl IkResult {
         assert!(
             items.end <= self.success.len(),
             "problem {problem} of {}",
-            self.len()
+            self.problems()
         );
         items.map(|i| IkSeed {
             q: self.solution(i),
@@ -542,7 +530,7 @@ impl fmt::Display for IkFailure {
         match self {
             IkFailure::Unreachable { hands } => write!(f, "out of reach: {}", Missing(hands)),
             IkFailure::Collides { contacts } => {
-                write!(f, "reached only in collision: {}", Nearest(contacts))
+                write!(f, "reached only in collision{}", Nearest(contacts))
             }
             IkFailure::ReachedWithoutPush { .. } => write!(
                 f,
@@ -554,13 +542,13 @@ impl fmt::Display for IkFailure {
 }
 
 /// Why each of `problems`, solved by [`solve_ik`] with `o` into `result`, has no solution: `None`
-/// where it has one. The push away from obstacles can hold every seed off a pose that collides, so problems
-/// no seed reached are solved once more without it (`collision_step` 0). A retry that reaches
-/// only in collision supplies the contacts. [`IkFailure::ReachedWithoutPush`] gives a free
-/// solution and the original hand errors when the retry finds one. That solve costs what theirs
-/// did, so it runs only when asked for, here. A problem past a hand's reach bound took no steps
-/// in [`solve_ik`] and is solved here without the bound or the push, whatever `collision_step`,
-/// to measure how near each hand comes.
+/// where it has one. The push away from obstacles can hold every seed off a pose that collides,
+/// so problems no seed reached are solved once more without it (`collision_step` 0). A retry
+/// that reaches only in collision supplies the contacts. [`IkFailure::ReachedWithoutPush`] gives
+/// a free solution and the original hand errors when the retry finds one. That solve costs what
+/// theirs did, so it runs only when asked for, here. A problem past a hand's reach bound took no
+/// steps in [`solve_ik`] and is solved here without the bound or the push, whatever
+/// `collision_step`, to measure how near each hand comes.
 pub fn failures(
     device: &Device,
     worlds: &Worlds,
@@ -569,10 +557,10 @@ pub fn failures(
     o: &IkOptions,
 ) -> Result<Vec<Option<IkFailure>>> {
     ensure_input!(
-        problems.len() == result.len(),
+        problems.len() == result.problems(),
         "{} IK problems for a result of {}",
         problems.len(),
-        result.len()
+        result.problems()
     );
     check(device.robot(), worlds, problems, o)?;
     // As the solve saw them: each hand that holds an object with one given a pose placed.
@@ -616,9 +604,9 @@ pub(crate) struct Diagnosis {
     pub(crate) retry: Option<IkResult>,
 }
 
-/// Diagnoses the result of `problems`, as their solve placed them (`hands_placed`), drawn as `seeds`
-/// says, and keeps any solutions found without the push. Where the result's solve pushed, that
-/// solve draws its seeds over the whole joint range; where it did not, as `seeds` says.
+/// Diagnoses the result of `problems`, as their solve placed them (`hands_placed`), drawn as
+/// `seeds` says, and keeps any solutions found without the push. Where the result's solve pushed,
+/// that solve draws its seeds over the whole joint range; where it did not, as `seeds` says.
 pub(crate) fn diagnose(
     device: &Device,
     worlds: &Worlds,
@@ -634,7 +622,7 @@ pub(crate) fn diagnose(
         result.seeds,
         o.seeds
     );
-    let failed: Vec<usize> = (0..result.len())
+    let failed: Vec<usize> = (0..result.problems())
         .filter(|&p| result.best(p).is_none())
         .collect();
     let unreached: Vec<usize> = failed
@@ -680,7 +668,7 @@ pub(crate) fn diagnose(
     // solve that found it out of reach, and its place there.
     let mut colliding: Vec<(usize, WorldId, &[f32])> = vec![];
     let mut out_of_reach: Vec<(usize, &IkResult, usize)> = vec![];
-    let mut verdicts = vec![None; result.len()];
+    let mut verdicts = vec![None; result.problems()];
     for &p in &failed {
         let world = problems[p].world;
         if let Some(item) = reaching(result, p, o) {

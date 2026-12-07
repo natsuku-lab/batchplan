@@ -828,13 +828,24 @@ impl CandidateStop {
 
     /// What stopped it there: a pose out of reach, a collision or a jump at the start, at IK and
     /// at the straight moves; at the transit, a collision where the move in begins, which the
-    /// transit's world does not let it touch, or `None` where no plan was found. At `Reach`,
-    /// `Unreachable` means IK missed even without the collision push. A collision's `contacts`
-    /// number obstacles as the task's world does, and name the object a place sets down or a
-    /// handover passes, and what rides on it or on what it is set on, as a `WorldPart`.
+    /// transit's world does not let it touch, or `None` where no plan was found (`plan` says why).
+    /// At `Reach`, `Unreachable` means IK missed even without the collision push. `None` at
+    /// `Timing`. A collision's `contacts` number obstacles as the world of the step does (the
+    /// task's, or on a place's move away its `depart_world`), and name the object a place sets
+    /// down or a handover passes, and what rides on it or on what it is set on, as a `WorldPart`.
     #[getter]
     fn why<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         self.0.why.to_py(py)
+    }
+
+    /// At `TaskStep.Transit`, where `why` is `None`: why the transit has no plan (a
+    /// `PlanFailure`).
+    #[getter]
+    fn plan<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match &self.0.plan {
+            Some(failure) => crate::plan::PlanFailure::new(py, failure)?.into_bound_py_any(py),
+            None => Ok(py.None().into_bound(py)),
+        }
     }
 
     /// At `TaskStep.Turn`: how far the hand turned before it stopped (radians, signed as the
@@ -898,55 +909,21 @@ impl TaskFailure {
     }
 }
 
-/// What `pick`, `place`, `handover`, `turn` or `pull` did with each task: one answer per task,
-/// `result[i]`, in the order given: the motions of every candidate that got through, least cost
-/// first and the quickest among equals (a tuple of `TaskPlan`), or where each stopped (a
+/// Each task's answer as Python has it: the motions of every candidate that got through, least
+/// cost first and the quickest among equals (a tuple of `TaskPlan`), or where each stopped (a
 /// `TaskFailure`).
-#[pyclass(module = "batchplan", frozen, sequence)]
-pub(crate) struct TaskResult {
-    outcomes: Py<PyTuple>,
-}
-
-impl TaskResult {
-    fn new(py: Python<'_>, result: &batchplan::TaskResult) -> PyResult<Self> {
-        let outcomes = result.iter().map(|o| match o {
-            Ok(plans) => {
-                let plans: Vec<TaskPlan> = plans.iter().cloned().map(TaskPlan).collect();
-                PyTuple::new(py, plans)?.into_bound_py_any(py)
-            }
-            Err(failure) => TaskFailure(failure.clone()).into_bound_py_any(py),
-        });
-        let outcomes: Vec<Bound<'_, PyAny>> = outcomes.collect::<PyResult<_>>()?;
-        Ok(Self {
-            outcomes: PyTuple::new(py, outcomes)?.unbind(),
-        })
-    }
-}
-
-#[pymethods]
-impl TaskResult {
-    /// Task `task`'s answer: a tuple of `TaskPlan`, least cost first and the quickest among
-    /// equals, or a `TaskFailure`.
-    fn __getitem__<'py>(&self, py: Python<'py>, task: isize) -> PyResult<Bound<'py, PyAny>> {
-        self.outcomes.bind(py).as_any().get_item(task)
-    }
-
-    fn __len__(&self, py: Python<'_>) -> usize {
-        self.outcomes.bind(py).len()
-    }
-
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        let outcomes = self.outcomes.bind(py);
-        let failed = outcomes
-            .iter()
-            .filter(|o| o.is_instance_of::<TaskFailure>())
-            .count();
-        Ok(format!(
-            "TaskResult({} tasks, {} through)",
-            outcomes.len(),
-            outcomes.len() - failed
-        ))
-    }
+fn outcomes(
+    py: Python<'_>,
+    result: Vec<Result<Vec<batchplan::TaskPlan>, batchplan::TaskFailure>>,
+) -> PyResult<Vec<Py<PyAny>>> {
+    let outcomes = result.into_iter().map(|outcome| match outcome {
+        Ok(plans) => {
+            let plans: Vec<TaskPlan> = plans.into_iter().map(TaskPlan).collect();
+            PyTuple::new(py, plans)?.into_py_any(py)
+        }
+        Err(failure) => TaskFailure(failure).into_py_any(py),
+    });
+    outcomes.collect()
 }
 
 /// Picks up each task's object, trying each of its grasps. IK solves at the grasp, where the
@@ -961,13 +938,13 @@ pub(crate) fn pick(
     worlds: &Worlds,
     picks: &Bound<'_, PyAny>,
     options: Option<&TaskOptions>,
-) -> PyResult<TaskResult> {
+) -> PyResult<Vec<Py<PyAny>>> {
     let picks = Vec::<batchplan::Pick>::from_py(picks)?;
     let options = options.map(|o| o.0.clone()).unwrap_or_default();
     let result = py
         .detach(|| batchplan::pick(&device.device, &worlds.0, &picks, &options))
         .or_raise()?;
-    TaskResult::new(py, &result)
+    outcomes(py, result)
 }
 
 /// Sets down each task's held object, trying each of its releases. IK solves where the hand lets
@@ -984,13 +961,13 @@ pub(crate) fn place(
     worlds: &Worlds,
     places: &Bound<'_, PyAny>,
     options: Option<&TaskOptions>,
-) -> PyResult<TaskResult> {
+) -> PyResult<Vec<Py<PyAny>>> {
     let places = Vec::<batchplan::Place>::from_py(places)?;
     let options = options.map(|o| o.0.clone()).unwrap_or_default();
     let result = py
         .detach(|| batchplan::place(&device.device, &worlds.0, &places, &options))
         .or_raise()?;
-    TaskResult::new(py, &result)
+    outcomes(py, result)
 }
 
 /// Passes each task's held object to the hand that takes it, trying each meeting with each of the
@@ -1006,13 +983,13 @@ pub(crate) fn handover(
     worlds: &Worlds,
     handovers: &Bound<'_, PyAny>,
     options: Option<&TaskOptions>,
-) -> PyResult<TaskResult> {
+) -> PyResult<Vec<Py<PyAny>>> {
     let handovers = Vec::<batchplan::Handover>::from_py(handovers)?;
     let options = options.map(|o| o.0.clone()).unwrap_or_default();
     let result = py
         .detach(|| batchplan::handover(&device.device, &worlds.0, &handovers, &options))
         .or_raise()?;
-    TaskResult::new(py, &result)
+    outcomes(py, result)
 }
 
 /// Turns each task's object by its angle about its screw, trying each of its grasps: IK at the
@@ -1031,13 +1008,13 @@ pub(crate) fn turn(
     worlds: &Worlds,
     turns: &Bound<'_, PyAny>,
     options: Option<&TaskOptions>,
-) -> PyResult<TaskResult> {
+) -> PyResult<Vec<Py<PyAny>>> {
     let turns = Vec::<batchplan::Turn>::from_py(turns)?;
     let options = options.map(|o| o.0.clone()).unwrap_or_default();
     let result = py
         .detach(|| batchplan::turn(&device.device, &worlds.0, &turns, &options))
         .or_raise()?;
-    TaskResult::new(py, &result)
+    outcomes(py, result)
 }
 
 /// Plans each grip, straight draw and release in a fixed world. The draw keeps its orientation,
@@ -1050,13 +1027,13 @@ pub(crate) fn pull(
     worlds: &Worlds,
     pulls: &Bound<'_, PyAny>,
     options: Option<&TaskOptions>,
-) -> PyResult<TaskResult> {
+) -> PyResult<Vec<Py<PyAny>>> {
     let pulls = Vec::<batchplan::Pull>::from_py(pulls)?;
     let options = options.map(|o| o.0.clone()).unwrap_or_default();
     let result = py
         .detach(|| batchplan::pull(&device.device, &worlds.0, &pulls, &options))
         .or_raise()?;
-    TaskResult::new(py, &result)
+    outcomes(py, result)
 }
 
 /// Grasps for the hand that takes `held`'s object, for `Handover.grasps`, at the object's other
@@ -1139,7 +1116,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<TaskPlan>()?;
     m.add_class::<CandidateStop>()?;
     m.add_class::<TaskFailure>()?;
-    m.add_class::<TaskResult>()?;
     m.add_function(wrap_pyfunction!(pick, m)?)?;
     m.add_function(wrap_pyfunction!(place, m)?)?;
     m.add_function(wrap_pyfunction!(handover, m)?)?;

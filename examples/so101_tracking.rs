@@ -166,13 +166,12 @@ fn main() -> Result<()> {
                 tool_offset: None,
                 tolerance: None,
             };
-            let result = batchplan::follow(&device, &worlds, &[path], &o)?;
-            let followed = result.get(0);
-            Ok((followed.fraction == 1.0).then(|| followed.path.clone()))
+            let followed = batchplan::follow(&device, &worlds, &[path], &o)?.swap_remove(0);
+            Ok((followed.fraction == 1.0).then_some(followed.path))
         };
         let mut found = vec![];
         for k in 0..count {
-            let (Ok(transit), Ok(_)) = (plans.get(k), plans.get(k + 1)) else {
+            let (Ok(transit), Ok(_)) = (plans.at(k), plans.at(k + 1)) else {
                 continue;
             };
             let pose = robot.ee_pose(&targets[k], Hand(0));
@@ -189,7 +188,7 @@ fn main() -> Result<()> {
             let end = outward[outward.len() - n..].to_vec();
             let onward = PlanProblem::new(end, targets[k + 1].clone());
             let onward = batchplan::plan(&device, &worlds, &[onward], &PlanOptions::default())?;
-            let Ok(onward) = onward.get(0) else {
+            let Ok(onward) = onward.at(0) else {
                 continue;
             };
             found.push(vec![transit.path.to_vec(), inward]);
@@ -224,7 +223,7 @@ fn main() -> Result<()> {
             let joined = batchplan::join(&device, &worlds, &joining, &JoinOptions::default())?;
             let motions = joined
                 .iter()
-                .map(|each| timed(each.paths))
+                .map(|each| timed(&each.paths))
                 .collect::<Result<_>>()?;
             variants.push((format!("joined {} cm", blend * 100.0), motions));
         }

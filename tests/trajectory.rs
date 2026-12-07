@@ -581,7 +581,7 @@ fn replanning_while_moving_is_timed_about_as_fast_as_from_rest() {
         };
         let both =
             batchplan::plan(&cpu, &worlds, &[rest, moving], &PlanOptions::default()).unwrap();
-        let (Ok(from_rest), Ok(from_moving)) = (both.get(0), both.get(1)) else {
+        let (Ok(from_rest), Ok(from_moving)) = (both.at(0), both.at(1)) else {
             continue;
         };
         let from_rest = Trajectory::try_new(&robot, from_rest.path, 1.0)
@@ -670,7 +670,7 @@ fn paths_planned_from_a_moving_start_run_from_it() {
             ..Default::default()
         };
         let optimized = batchplan::plan(&cpu, &worlds, &moving[..32], &o).unwrap();
-        let kept = (0..optimized.len()).flat_map(|index| {
+        let kept = (0..optimized.iter().len()).flat_map(|index| {
             (optimized.seeds(index).enumerate())
                 .filter(|(_, planned)| planned.valid)
                 .map(move |(seed, planned)| (index, seed, planned.path))
@@ -900,7 +900,7 @@ fn a_replan_keeps_the_start_only_the_timings_second_pass_fits() {
         };
         let plans = batchplan::plan(&cpu, &worlds, &[problem], &PlanOptions::default()).unwrap();
         let path = plans
-            .get(0)
+            .at(0)
             .unwrap_or_else(|why| panic!("world {world}: {why}"))
             .path;
         let trajectory = Trajectory::moving(&ur5e, path, &motion).unwrap();
@@ -1255,7 +1255,7 @@ fn a_hand_speed_near_a_point_follows_its_own_hand() {
     goal[joints[3]] += 0.5;
     let problem = PlanProblem::new(&start[..], &goal[..]);
     let planned = batchplan::plan(&cpu, &worlds, &[problem], &PlanOptions::default()).unwrap();
-    let path = planned.get(0).expect("a free motion plans").path;
+    let path = planned.at(0).expect("a free motion plans").path;
     let still = [&start, &goal].map(|q| robot.ee_pose(q, Hand(0)).position);
     assert!(still[0].distance(still[1]) < 1e-6, "the first hand moves");
     let near = Near {

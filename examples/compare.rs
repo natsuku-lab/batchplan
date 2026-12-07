@@ -417,7 +417,7 @@ fn run(job_path: &Path, out_dir: &Path) -> Result<()> {
         .context("no warmup problem")?;
     let w = device.upload(&[scene(warm)])?;
     let one = [PlanProblem::new(warm.start.clone(), warm.goal.clone())];
-    if let Ok(planned) = batchplan::plan(&device, &w, &one, &options(&job, 0))?.get(0) {
+    if let Ok(planned) = batchplan::plan(&device, &w, &one, &options(&job, 0))?.at(0) {
         sampled(&robot, planned.path, 100.0)?;
     }
     let timed = job.workload == "B";
@@ -440,7 +440,7 @@ fn run(job_path: &Path, out_dir: &Path) -> Result<()> {
                 let one = [PlanProblem::new(p.start.to_vec(), p.goal.to_vec())];
                 let result = batchplan::plan(&device, w, &one, &o)?;
                 let t2 = Instant::now();
-                let solution = result.get(0).ok().map(|planned| planned.path.to_vec());
+                let solution = result.at(0).ok().map(|planned| planned.path.to_vec());
                 let mut phases =
                     json!({ "setup": (t1 - t0).as_secs_f64(), "plan": (t2 - t1).as_secs_f64() });
                 let mut trajectory = None;

@@ -428,7 +428,7 @@ fn malformed_batches_are_errors_on_every_device() {
         (finest.rrt.resolution, finest.shortcut.resolution) = (1e-4, 1e-4);
         let planned = batchplan::plan(&d, &worlds, &[reach], &finest).unwrap();
         assert!(
-            planned.get(0).is_ok(),
+            planned.at(0).is_ok(),
             "{name}: no path at the finest spacing"
         );
         // Motions that do not meet are not joined into one that jumps.
@@ -1004,7 +1004,7 @@ fn obstacles_of_no_size_are_measured_and_kept_out_of_on_every_device() {
         let problem = PlanProblem::new(start.clone(), goal.clone());
         let result = batchplan::plan(&d, &worlds, &[problem], &PlanOptions::default()).unwrap();
         let path = result
-            .get(0)
+            .at(0)
             .unwrap_or_else(|why| panic!("{name}: {why}"))
             .path;
         let samples = Trajectory::try_new(&robot, path, 1.0)
@@ -1243,7 +1243,7 @@ fn warming_up_builds_what_first_calls_would_and_changes_no_result() {
         let worlds = d.upload(&scene).unwrap();
         let plans = batchplan::plan(d, &worlds, problems, &o).unwrap();
         let ik = batchplan::solve_ik(d, &worlds, &goals, &IkOptions::default()).unwrap();
-        let seeds = (0..plans.len()).flat_map(|p| plans.seeds(p));
+        let seeds = (0..problems.len()).flat_map(|p| plans.seeds(p));
         let paths: Vec<_> = seeds.map(|seed| (seed.path.to_vec(), seed.valid)).collect();
         (paths, configurations(&ik))
     };
@@ -1926,7 +1926,7 @@ fn ik_does_not_depend_on_the_batch() {
         }
         let ik = batchplan::solve_ik(&d, &worlds, &tools, &unpushed).unwrap();
         assert!(
-            ik.get(0).is_some(),
+            ik.at(0).is_some(),
             "{}: the hand reaches its pose",
             d.name()
         );
@@ -2110,7 +2110,7 @@ fn same_bits(a: &IkResult, at: usize, b: &IkResult, bt: usize) -> bool {
 
 /// Every seed of every problem of `ik`, problem by problem.
 fn every_seed(ik: &IkResult) -> impl Iterator<Item = IkSeed<'_>> {
-    (0..ik.len()).flat_map(move |p| ik.seeds(p))
+    (0..ik.iter().len()).flat_map(move |p| ik.seeds(p))
 }
 
 /// Every seed's configuration, problem by problem (`[problems, seeds, dof]`).
@@ -2191,7 +2191,7 @@ fn obstacle_free_worlds_work_on_every_device() {
         )
         .unwrap();
         let goal = ik
-            .get(0)
+            .at(0)
             .unwrap_or_else(|| panic!("{name}: reachable target unsolved"))
             .best()
             .to_vec();
@@ -2203,7 +2203,7 @@ fn obstacle_free_worlds_work_on_every_device() {
         )
         .unwrap();
         assert!(
-            result.get(0).is_ok(),
+            result.at(0).is_ok(),
             "{name}: no valid plan in an empty world"
         );
     }
@@ -2227,7 +2227,7 @@ fn each_answer_is_planned_in_its_problems_world() {
     for d in common::devices(&robot) {
         let worlds = d.upload(&scene).unwrap();
         let ik = batchplan::solve_ik(&d, &worlds, &goals, &IkOptions::default()).unwrap();
-        assert_eq!(ik.len(), goals.len());
+        assert_eq!(ik.iter().len(), goals.len());
         let solved = goals.iter().zip(ik.iter());
         let problems: Vec<PlanProblem> = solved
             .filter_map(|(goal, solutions)| Some((goal, solutions?)))
@@ -2678,7 +2678,7 @@ fn a_robot_mounted_on_a_table_is_not_in_collision_with_it() {
         assert!(!e.collision_free(1), "{}: the pin should collide", d.name());
         let problem = PlanProblem::new(robot.default_q(), goal.clone());
         let result = batchplan::plan(&d, &worlds, &[problem], &PlanOptions::default()).unwrap();
-        assert!(result.get(0).is_ok(), "{}: no plan on the table", d.name());
+        assert!(result.at(0).is_ok(), "{}: no plan on the table", d.name());
     }
 }
 
@@ -2768,7 +2768,7 @@ fn seeded_ik_stays_on_the_branch_it_starts_from() {
         };
         let ik = batchplan::solve_ik(&d, &worlds, &[seeded], &one_seed).unwrap();
         let q = ik
-            .get(0)
+            .at(0)
             .unwrap_or_else(|| panic!("{}: no solution from the seed", d.name()))
             .nearest(&here);
         let moved: f32 = q
@@ -2988,7 +2988,7 @@ fn optimized_seeds_are_valid_where_they_keep_the_spline_margin() {
         let worlds = d.upload(std::slice::from_ref(&slab)).unwrap();
         let result = batchplan::plan(&d, &worlds, &under, &o).unwrap();
         let (mut kept, mut short) = (0, 0);
-        for p in 0..result.len() {
+        for p in 0..under.len() {
             // Seed 0 is the searched path.
             let optimized =
                 (result.seeds(p).enumerate().skip(1)).filter(|(_, seed)| !seed.path.is_empty());

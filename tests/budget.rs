@@ -44,7 +44,7 @@ fn a_budget_longer_than_the_clock_counts_is_no_deadline() {
             1,
             "{}: {:?}",
             d.name(),
-            planned.get(0).err()
+            planned.at(0).err()
         );
     }
 }
@@ -135,8 +135,8 @@ fn a_tiny_time_budget_returns_after_at_most_one_more_chunk() {
             "{}: the budget saved little ({spent:?} of {full:?})",
             d.name()
         );
-        assert_eq!(result.len(), problems.len());
-        assert!((0..result.len()).all(|p| result.seeds(p).len() == 1 + o.seeds));
+        assert_eq!(result.iter().len(), problems.len());
+        assert!((0..problems.len()).all(|p| result.seeds(p).len() == 1 + o.seeds));
     }
 }
 

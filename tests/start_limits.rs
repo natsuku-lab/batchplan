@@ -182,7 +182,7 @@ fn corrected_batches_match_explicit_starts_and_keep_continuous_and_held_joints()
             let mut problem = PlanProblem::new(corrected.clone(), corrected.clone());
             problem.start[hinge] = at;
             let result = batchplan::plan(&device, &worlds, &[problem.clone()], &o).unwrap();
-            assert_eq!(result.get(0).unwrap().path[hinge], at.signum());
+            assert_eq!(result.at(0).unwrap().path[hinge], at.signum());
             problem.start[hinge] = at + at.signum() * f32::EPSILON;
             input(batchplan::plan(&device, &worlds, &[problem], &o));
         }
@@ -210,10 +210,10 @@ fn corrected_batches_match_explicit_starts_and_keep_continuous_and_held_joints()
         };
         let res_copy = batchplan::plan(&device, &worlds, &[held_copy], &o_tol).unwrap();
         assert!(
-            res_copy.get(0).is_ok(),
+            res_copy.at(0).is_ok(),
             "held joint copied from raw start must plan"
         );
-        let planned = res_copy.get(0).unwrap().path;
+        let planned = res_copy.at(0).unwrap().path;
         assert_eq!(planned[hinge], 1.0);
         assert_eq!(planned[planned.len() - robot.dof() + hinge], 1.0);
         let mut past = corrected.clone();
@@ -244,7 +244,7 @@ fn corrected_batches_match_explicit_starts_and_keep_continuous_and_held_joints()
             &ToolPathOptions::default(),
         )
         .unwrap();
-        let (followed, manual) = (followed.get(0), manual.get(0));
+        let (followed, manual) = (&followed[0], &manual[0]);
         assert_eq!(
             followed.fraction, 1.0,
             "the fixture must follow a real path"
@@ -279,7 +279,7 @@ fn corrected_starts_still_undergo_collision_and_constraint_checks() {
         let mut problem = PlanProblem::new(measured.clone(), corrected.clone());
         let result = batchplan::plan(&device, &worlds, &[problem.clone()], &options()).unwrap();
         assert!(
-            matches!(result.get(0), Err(PlanFailure::StartCollides { contacts }) if !contacts.is_empty()),
+            matches!(result.at(0), Err(PlanFailure::StartCollides { contacts }) if !contacts.is_empty()),
             "a corrected colliding start must still fail"
         );
         let followed = batchplan::follow(
@@ -293,10 +293,7 @@ fn corrected_starts_still_undergo_collision_and_constraint_checks() {
         )
         .unwrap();
         assert!(
-            matches!(
-                followed.get(0).stopped,
-                Some(ToolPathStop::Collision { .. })
-            ),
+            matches!(followed[0].stopped, Some(ToolPathStop::Collision { .. })),
             "follow must still check collision"
         );
         problem.world = WorldId(1);
@@ -381,7 +378,7 @@ fn corrected_starts_still_undergo_collision_and_constraint_checks() {
         let placed = batchplan::place(&device, &worlds, std::slice::from_ref(&place), &o).unwrap();
         let passed =
             batchplan::handover(&device, &worlds, std::slice::from_ref(&handover), &o).unwrap();
-        for outcome in [picked.get(0), placed.get(0), passed.get(0)] {
+        for outcome in [picked[0].as_ref(), placed[0].as_ref(), passed[0].as_ref()] {
             let failure = outcome.unwrap_err();
             assert_eq!(
                 failure.at(TaskStep::Start),
@@ -404,7 +401,7 @@ fn corrected_starts_still_undergo_collision_and_constraint_checks() {
         alone_place.releases[0].pose.position += Vec3::Z;
         let picked = batchplan::pick(&device, &worlds, &[alone_pick], &o).unwrap();
         let placed = batchplan::place(&device, &worlds, &[alone_place], &o).unwrap();
-        for outcome in [picked.get(0), placed.get(0)] {
+        for outcome in [picked[0].as_ref(), placed[0].as_ref()] {
             let failure = outcome.unwrap_err();
             assert_eq!(
                 failure.at(TaskStep::Start),

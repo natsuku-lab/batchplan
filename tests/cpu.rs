@@ -255,7 +255,7 @@ fn ik_reaches_targets_from_collision_free_configurations() {
     let solved = result.iter().filter(Option::is_some).count();
     assert!(solved >= 60, "solved {solved}/64");
     for (p, problem) in problems.iter().enumerate() {
-        if let Some(q) = result.get(p).map(|s| s.best()) {
+        if let Some(q) = result.at(p).map(|s| s.best()) {
             assert!(
                 (robot.ee_pose(q, Hand(0)).position - problem.targets[0].unwrap().position)
                     .length()

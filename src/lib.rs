@@ -6,8 +6,8 @@
 //! - **Separate algorithms over shared types.** `ik`, `trajopt`, `tool_path`, `task` and
 //!   [`timing`] are independent modules (the planning and grasping modules behind the default
 //!   `plan` feature) that take a `Device` and exchange the [`types`]; there are no planner
-//!   plugins or runtime configuration. Every result gives one answer per problem, by its place in
-//!   the batch (`get(problem)`).
+//!   plugins or runtime configuration. A call answers each problem at its place in the batch: a
+//!   `Vec` of answers, or for IK and plans, whose seeds are kept, `at(problem)`.
 //! - **Standalone.** No middleware. Robots load from URDF, MJCF or OpenUSD; collision spheres are
 //!   fitted to their geometry or loaded from a committed collision-model file. Onboard controllers
 //!   can disable default features (`default-features = false`) for kinematics, inverse dynamics
@@ -24,7 +24,7 @@
 //! let goal = vec![0.5, -1.2, 1.0, -1.4, -1.5, 0.3];
 //! let problems = vec![PlanProblem::new(robot.default_q(), goal)];
 //! let result = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default())?;
-//! println!("solved: {}", result.get(0).is_ok());
+//! println!("solved: {}", result.at(0).is_ok());
 //! # Ok(())
 //! # }
 //! # #[cfg(not(feature = "plan"))]
@@ -125,7 +125,7 @@ pub use ik::{
     HandResidual, IkFailure, IkOptions, IkProblem, IkResult, IkSeed, IkSolutions, solve_ik,
 };
 #[cfg(feature = "plan")]
-pub use join::{JoinOptions, JoinResult, Joined, Sequence, join};
+pub use join::{JoinOptions, Joined, Sequence, join};
 #[cfg(feature = "plan")]
 pub use live::{
     FollowStatus, Follower, FollowerOptions, Keeps, ServoOptions, ServoStatus, ServoStep, Tick,
@@ -159,14 +159,13 @@ pub use surface::{Grasp, Surface, SurfaceGraspOptions, grasps_on};
 #[cfg(feature = "plan")]
 pub use task::{
     CandidateStop, HandGrasps, Hold, Pick, PickBody, Place, Pull, Release, ShapeGraspOptions,
-    TaskFailure, TaskOptions, TaskPlan, TaskResult, TaskStep, Turn, grasps, pick, place,
-    place_poses, pull, turn,
+    TaskFailure, TaskOptions, TaskPlan, TaskStep, Turn, grasps, pick, place, place_poses, pull,
+    turn,
 };
 pub use timing::{HandSpeed, JointState, Near, PathTiming, Trajectory, time};
 #[cfg(feature = "plan")]
 pub use tool_path::{
-    Followed, HandPath, PoseTolerance, ToolPath, ToolPathOptions, ToolPathResult, ToolPathStop,
-    follow,
+    Followed, HandPath, PoseTolerance, ToolPath, ToolPathOptions, ToolPathStop, follow,
 };
 #[cfg(feature = "plan")]
 pub use trajopt::{Goal, PlanFailure, PlanOptions, PlanProblem, PlanResult, Planned, plan};
@@ -274,9 +273,10 @@ mod tests {
             knot_interval: 1.0,
             time_points: vec![0.0; 7],
         };
-        let stop = |why| CandidateStop {
-            step: TaskStep::Approach,
+        let stop = |step, why, plan| CandidateStop {
+            step,
             why,
+            plan,
             turned: None,
             pulled: None,
         };
@@ -400,9 +400,14 @@ mod tests {
             TaskStep::Timing,
         ];
         words.extend(steps.iter().map(TaskStep::to_string));
-        let candidates: Vec<CandidateStop> = stops.into_iter().map(Some).map(stop).collect();
+        let candidates: Vec<CandidateStop> = (stops.into_iter())
+            .map(|why| stop(TaskStep::Approach, Some(why), None))
+            .collect();
         words.extend(candidates.iter().map(CandidateStop::to_string));
-        words.push(stop(None).to_string());
+        let unplanned = stop(TaskStep::Transit, None, Some(PlanFailure::NoSpline));
+        words.push(unplanned.to_string());
+        words.push(stop(TaskStep::Pull, None, None).to_string());
+        words.push(stop(TaskStep::Timing, None, None).to_string());
         words.push(TaskFailure { candidates }.to_string());
         for (k, word) in words.iter().enumerate() {
             assert!(

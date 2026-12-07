@@ -121,7 +121,9 @@ impl Evaluation {
 
 /// A part of the robot that a contact names, or that may touch something: one of its links, or
 /// what a hand holds ([`Held`]), which the robot carries as a part of its own. A world saves a
-/// link as its name and what a hand holds as `{"held": hand}`.
+/// link as its name and what a hand holds as `{"held": hand}`. What a hand holds is only ever
+/// `Held`: a `Link` by the name the robot gives that part, wherever it is taken in (an upload's
+/// touches, a hold's `touch_links`), is an input error.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(from = "SavedPart", into = "SavedPart")]
 pub enum RobotPart {
@@ -268,7 +270,8 @@ impl fmt::Display for Contact {
     }
 }
 
-/// Contacts in words: the nearest, and how many more.
+/// Contacts in words after what they explain, a colon first: the nearest, and how many more.
+/// Nothing where none are named.
 #[cfg(feature = "plan")]
 pub(crate) struct Nearest<'a>(pub(crate) &'a [Contact]);
 
@@ -276,9 +279,9 @@ pub(crate) struct Nearest<'a>(pub(crate) &'a [Contact]);
 impl fmt::Display for Nearest<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0 {
-            [] => write!(f, "nothing named"),
-            [one] => write!(f, "{one}"),
-            [first, rest @ ..] => write!(f, "{first}, and {} more", rest.len()),
+            [] => Ok(()),
+            [one] => write!(f, ": {one}"),
+            [first, rest @ ..] => write!(f, ": {first}, and {} more", rest.len()),
         }
     }
 }

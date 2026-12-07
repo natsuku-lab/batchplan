@@ -16,7 +16,7 @@ use batchplan::glam::{Quat, Vec3};
 use batchplan::rng::Rng;
 use batchplan::{
     Device, GripperCalibration, Hand, Obstacle, ObstacleId, Pick, Place, Pose, ShapeGraspOptions,
-    TaskFailure, TaskOptions, TaskResult, TaskStep, World, WorldId,
+    TaskFailure, TaskOptions, TaskPlan, TaskStep, World, WorldId,
 };
 
 /// Calls of each size timed, and the best of so many runs kept.
@@ -61,9 +61,9 @@ fn scene(rng: &mut Rng) -> (World, Pose) {
 }
 
 /// How many tasks got through, and where the others' candidates stopped, by step.
-fn tally(result: &TaskResult) -> String {
+fn tally(result: &[std::result::Result<Vec<TaskPlan>, TaskFailure>]) -> String {
     let done = result.iter().filter(|o| o.is_ok()).count();
-    let failures: Vec<&TaskFailure> = result.iter().filter_map(|o| o.err()).collect();
+    let failures: Vec<&TaskFailure> = result.iter().filter_map(|o| o.as_ref().err()).collect();
     let steps = [
         (TaskStep::Start, "start"),
         (TaskStep::Reach, "reach"),
@@ -145,7 +145,7 @@ fn main() -> Result<()> {
         }
         let picked = batchplan::pick(&device, &uploaded, &picks, &o)?;
         println!("  pick {count:>3}: {}", tally(&picked));
-        if let Some(f) = picked.iter().find_map(|o| o.err()) {
+        if let Some(f) = picked.iter().find_map(|o| o.as_ref().err()) {
             println!("    e.g. {f}");
         }
         // Set each picked box down at its spot, the world without it.
@@ -171,7 +171,7 @@ fn main() -> Result<()> {
         }
         let after = device.upload(&after)?;
         for size in BATCHES.into_iter().filter(|&s| s <= places.len()) {
-            let (ms, result): (f64, TaskResult) =
+            let (ms, result) =
                 timed(|| Ok(batchplan::place(&device, &after, &places[..size], &o)?))?;
             println!(
                 "  place {size:>2}: {ms:8.1} ms, {:6.2} ms a task; {}",
@@ -181,7 +181,7 @@ fn main() -> Result<()> {
         }
         let placed = batchplan::place(&device, &after, &places, &o)?;
         println!("  place {:>2}: {}", places.len(), tally(&placed));
-        if let Some(f) = placed.iter().find_map(|o| o.err()) {
+        if let Some(f) = placed.iter().find_map(|o| o.as_ref().err()) {
             println!("    e.g. {f}");
         }
     }

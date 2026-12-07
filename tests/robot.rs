@@ -1559,7 +1559,7 @@ fn robots_past_the_old_kernel_limits_work_on_every_device() {
         goal[0] = 1.0;
         let problem = PlanProblem::new(start, goal);
         let result = batchplan::plan(&d, &worlds, &[problem], &PlanOptions::default()).unwrap();
-        assert!(result.get(0).is_ok(), "{}: no plan for the snake", d.name());
+        assert!(result.at(0).is_ok(), "{}: no plan for the snake", d.name());
     }
 }
 
@@ -1648,7 +1648,7 @@ fn floating_and_planar_joints_become_one_axis_joints() {
             let problem = PlanProblem::new(vec![0.0; robot.dof()], goal);
             let result = batchplan::plan(&d, &worlds, &[problem], &PlanOptions::default()).unwrap();
             assert!(
-                result.get(0).is_ok(),
+                result.at(0).is_ok(),
                 "{}: no plan for the {kind} base",
                 d.name()
             );
@@ -3400,7 +3400,7 @@ fn an_outer_reach_bound_keeps_fk_poses_and_accounts_for_ik_tolerance() {
         for (p, target) in targets.iter().enumerate() {
             let measured = ik.seeds(p).next().unwrap().position_error;
             assert_eq!(
-                ik.get(p).is_some(),
+                ik.at(p).is_some(),
                 measured < wide.position_tolerance,
                 "{}: {target} measured {measured} off",
                 d.name()
@@ -3479,7 +3479,7 @@ fn a_frame_the_options_add_is_a_hands_frame_where_named() {
     let o = IkOptions::default();
     let solved = batchplan::solve_ik(&device, &worlds, &problems, &o).unwrap();
     let landed = (0..targets.len()).filter(|&p| {
-        solved.get(p).is_some_and(|solutions| {
+        solved.at(p).is_some_and(|solutions| {
             let at = turned.ee_pose(solutions.best(), Hand(0));
             at.position.distance(targets[p].position) < o.position_tolerance
                 && at.rotation.angle_between(targets[p].rotation) < o.rotation_tolerance

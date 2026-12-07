@@ -1789,7 +1789,7 @@ fn a_held_thing_carried_into_a_room_takes_the_step_into_it() {
             ..IkOptions::default()
         };
         let solved = batchplan::solve_ik(&device, &worlds, &[problem], &ik).expect("an IK call");
-        let q = solved.get(0).expect("the hand there").best().to_vec();
+        let q = solved.at(0).expect("the hand there").best().to_vec();
         assert!(
             !in_room(&robot.spheres(&q), &room),
             "{camera}: the arm is clear of the room"
@@ -3216,8 +3216,7 @@ fn the_split_world_reaches_a_grip_and_lifts_only_attributable_material() {
         )
         .unwrap();
         assert_eq!(
-            followed.get(0).fraction,
-            1.0,
+            followed[0].fraction, 1.0,
             "the fixed part permits the straight draw"
         );
     }

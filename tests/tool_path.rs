@@ -9,14 +9,14 @@ use std::f32::consts::{FRAC_PI_2, PI};
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionModel, CollisionWeights, Contact, Device, Error, Hand, HandPath, HandSpeed, Held,
-    IkOptions, IkProblem, Obstacle, ObstacleId, PlanOptions, PlanProblem, Pose, PoseTolerance,
-    Robot, RobotOptions, Screw, ToolPath, ToolPathOptions, ToolPathResult, ToolPathStop, Touch,
+    CollisionModel, CollisionWeights, Contact, Device, Error, Followed, Hand, HandPath, HandSpeed,
+    Held, IkOptions, IkProblem, Obstacle, ObstacleId, PlanOptions, PlanProblem, Pose,
+    PoseTolerance, Robot, RobotOptions, Screw, ToolPath, ToolPathOptions, ToolPathStop, Touch,
     Trajectory, World, WorldId, WorldPart,
 };
 use glam::{Quat, Vec3};
 
-fn follow(device: &Device, world: World, paths: &[ToolPath]) -> ToolPathResult {
+fn follow(device: &Device, world: World, paths: &[ToolPath]) -> Vec<Followed> {
     let worlds = device.upload(&[world]).unwrap();
     batchplan::follow(device, &worlds, paths, &ToolPathOptions::default()).unwrap()
 }
@@ -66,14 +66,9 @@ fn a_straight_line_is_followed_within_its_precision() {
     for device in common::devices(&robot) {
         let name = device.name();
         let result = follow(&device, World::default(), &[path(&robot, vec![end])]);
-        assert_eq!(
-            result.get(0).fraction,
-            1.0,
-            "{name}: {:?}",
-            result.get(0).stopped
-        );
-        assert_eq!(result.get(0).stopped, None, "{name}");
-        let poses = hand_poses(&robot, &result.get(0).path);
+        assert_eq!(result[0].fraction, 1.0, "{name}: {:?}", result[0].stopped);
+        assert_eq!(result[0].stopped, None, "{name}");
+        let poses = hand_poses(&robot, &result[0].path);
         assert!(poses.len() > 50, "{name}: {} samples", poses.len());
         for pose in &poses {
             let off = off_segment(pose.position, start.position, end.position);
@@ -138,7 +133,7 @@ fn following_within_joint_limits_and_pose_bands_avoids_unnecessary_rests() {
     let device = Device::cpu(&robot).unwrap();
     let result = follow(&device, World::default(), &paths);
     assert!(
-        result.get(3).fraction < 1.0,
+        result[3].fraction < 1.0,
         "the locked rail cannot reach the 1 mm box"
     );
     let cases = result.iter().take(3).enumerate();
@@ -216,9 +211,9 @@ fn poses_inside_an_endpoint_tolerance_do_not_reverse_the_motion() {
             };
             let result =
                 batchplan::follow(&cpu, &empty, &[travel(direction, tolerance)], &options).unwrap();
-            assert_eq!(result.get(0).fraction, 1.0);
-            assert!(result.get(0).stopped.is_none());
-            let control = &result.get(0).path;
+            assert_eq!(result[0].fraction, 1.0);
+            assert!(result[0].stopped.is_none());
+            let control = &result[0].path;
             let trajectory = Trajectory::try_new(&robot, control, 1.0).unwrap();
             trajectory.check(&robot).unwrap();
             let samples = trajectory.sample(500.0).unwrap().positions;
@@ -242,8 +237,8 @@ fn poses_inside_an_endpoint_tolerance_do_not_reverse_the_motion() {
         ..ToolPath::new(vec![start], Hand(0), vec![target(start + 0.008)])
     };
     let short = follow(&cpu, World::default(), &[short]);
-    assert_eq!(short.get(0).fraction, 1.0);
-    let points = &short.get(0).path;
+    assert_eq!(short[0].fraction, 1.0);
+    let points = &short[0].path;
     Trajectory::try_new(&robot, points, 1.0).unwrap();
     assert!(points[3] > points[0] && points[points.len() - 4] < points[points.len() - 1]);
     let stationary = ToolPath {
@@ -251,31 +246,26 @@ fn poses_inside_an_endpoint_tolerance_do_not_reverse_the_motion() {
         ..ToolPath::new(vec![start], Hand(0), vec![target(start + 0.012)])
     };
     let clear = follow(&cpu, World::default(), std::slice::from_ref(&stationary));
-    assert_eq!(clear.get(0).fraction, 1.0);
-    assert_eq!(clear.get(0).path.len(), 7);
-    assert!(clear.get(0).path.iter().all(|&x| x == start));
-    Trajectory::try_new(&robot, &clear.get(0).path, 1.0).unwrap();
+    assert_eq!(clear[0].fraction, 1.0);
+    assert_eq!(clear[0].path.len(), 7);
+    assert!(clear[0].path.iter().all(|&x| x == start));
+    Trajectory::try_new(&robot, &clear[0].path, 1.0).unwrap();
     let obstacle = |x| World::new(vec![Obstacle::sphere(Vec3::X * x, 0.003)]);
     let forward = travel(1.0, 0.015);
     let hit = follow(&cpu, obstacle(start), &[stationary, forward.clone()]);
-    for i in 0..2 {
-        assert!(matches!(
-            hit.get(i).stopped,
-            Some(ToolPathStop::Collision { .. })
-        ));
-        assert_eq!(hit.get(i).fraction, 0.0);
-        assert!(
-            hit.get(i).path.is_empty() && !common::collided(hit.get(i).stopped.as_ref()).is_empty()
-        );
+    for each in &hit {
+        assert!(matches!(each.stopped, Some(ToolPathStop::Collision { .. })));
+        assert_eq!(each.fraction, 0.0);
+        assert!(each.path.is_empty() && !common::collided(each.stopped.as_ref()).is_empty());
     }
     let hit = follow(&cpu, obstacle(start + 0.045), &[forward]);
     assert!(matches!(
-        hit.get(0).stopped,
+        hit[0].stopped,
         Some(ToolPathStop::Collision { .. })
     ));
-    assert!((0.0..1.0).contains(&hit.get(0).fraction) && hit.get(0).fraction > 0.0);
-    assert!(!common::collided(hit.get(0).stopped.as_ref()).is_empty());
-    Trajectory::try_new(&robot, &hit.get(0).path, 1.0).unwrap();
+    assert!((0.0..1.0).contains(&hit[0].fraction) && hit[0].fraction > 0.0);
+    assert!(!common::collided(hit[0].stopped.as_ref()).is_empty());
+    Trajectory::try_new(&robot, &hit[0].path, 1.0).unwrap();
 }
 
 #[test]
@@ -292,7 +282,7 @@ fn a_hand_speed_cap_moves_the_hand_at_that_speed() {
         near: None,
         tool_offset: None,
     };
-    let trajectory = Trajectory::with_hand_speed(&robot, &result.get(0).path, &[speed]).unwrap();
+    let trajectory = Trajectory::with_hand_speed(&robot, &result[0].path, &[speed]).unwrap();
     // 2 s at the cap, and a little more to start and stop.
     let at_cap = 0.1 / speed.linear;
     assert!(
@@ -317,15 +307,15 @@ fn an_obstacle_stops_the_motion_where_it_collides() {
     for device in common::devices(&robot) {
         let name = device.name();
         let result = follow(&device, world.clone(), &[path(&robot, vec![end])]);
-        let fraction = result.get(0).fraction;
+        let fraction = result[0].fraction;
         assert!(
             (0.1..0.6).contains(&fraction),
             "{name}: covers {fraction} of the way down"
         );
         assert!(
-            matches!(result.get(0).stopped, Some(ToolPathStop::Collision { .. })),
+            matches!(result[0].stopped, Some(ToolPathStop::Collision { .. })),
             "{name}: {:?}",
-            result.get(0).stopped
+            result[0].stopped
         );
         // What the next step collides with: the slab, and nothing else.
         let hits_slab = |c: &Contact| {
@@ -338,16 +328,16 @@ fn an_obstacle_stops_the_motion_where_it_collides() {
             )
         };
         assert!(
-            !common::collided(result.get(0).stopped.as_ref()).is_empty()
-                && common::collided(result.get(0).stopped.as_ref())
+            !common::collided(result[0].stopped.as_ref()).is_empty()
+                && common::collided(result[0].stopped.as_ref())
                     .iter()
                     .all(|c| hits_slab(c) && c.distance() < 0.0),
             "{name}: {:?}",
-            result.get(0).stopped
+            result[0].stopped
         );
         // The motion it returns keeps clear of the slab.
         let worlds = device.upload(std::slice::from_ref(&world)).unwrap();
-        let samples = Trajectory::try_new(&robot, &result.get(0).path, 1.0)
+        let samples = Trajectory::try_new(&robot, &result[0].path, 1.0)
             .unwrap()
             .sample(250.0)
             .unwrap();
@@ -371,21 +361,18 @@ fn poses_out_of_reach_stop_the_motion_before_them() {
     for device in common::devices(&robot) {
         let name = device.name();
         let result = follow(&device, World::default(), &[path(&robot, vec![far])]);
-        let fraction = result.get(0).fraction;
+        let fraction = result[0].fraction;
         assert!(
             fraction > 0.0 && fraction < 1.0,
             "{name}: covers {fraction} of the way"
         );
         assert!(
-            matches!(
-                result.get(0).stopped,
-                Some(ToolPathStop::Unreachable { .. })
-            ),
+            matches!(result[0].stopped, Some(ToolPathStop::Unreachable { .. })),
             "{name}: {:?}",
-            result.get(0).stopped
+            result[0].stopped
         );
         // As far as it went, it went straight.
-        let poses = hand_poses(&robot, &result.get(0).path);
+        let poses = hand_poses(&robot, &result[0].path);
         let reached = poses.last().unwrap().position;
         assert!(
             reached.x > start.position.x + 0.1,
@@ -405,13 +392,8 @@ fn a_turn_in_place_keeps_the_hand_where_it_is() {
     for device in common::devices(&robot) {
         let name = device.name();
         let result = follow(&device, World::default(), &[path(&robot, vec![turned])]);
-        assert_eq!(
-            result.get(0).fraction,
-            1.0,
-            "{name}: {:?}",
-            result.get(0).stopped
-        );
-        let poses = hand_poses(&robot, &result.get(0).path);
+        assert_eq!(result[0].fraction, 1.0, "{name}: {:?}", result[0].stopped);
+        let poses = hand_poses(&robot, &result[0].path);
         for pose in &poses {
             assert!(pose.position.distance(start.position) <= 1.1e-3, "{name}");
         }
@@ -442,13 +424,8 @@ fn sharp_turns_keep_the_precision_at_any_step() {
             let worlds = device.upload(&[World::default()]).unwrap();
             let tool_path = path(&robot, vec![corner, end]);
             let result = batchplan::follow(&device, &worlds, &[tool_path], &o).unwrap();
-            assert_eq!(
-                result.get(0).fraction,
-                1.0,
-                "{name}: {:?}",
-                result.get(0).stopped
-            );
-            let poses = hand_poses(&robot, &result.get(0).path);
+            assert_eq!(result[0].fraction, 1.0, "{name}: {:?}", result[0].stopped);
+            let poses = hand_poses(&robot, &result[0].path);
             let nearest = poses
                 .iter()
                 .map(|p| p.position.distance(corner.position))
@@ -510,12 +487,12 @@ fn the_motion_through_a_singularity_stays_on_the_line() {
             let result =
                 batchplan::follow(&device, &worlds, std::slice::from_ref(&tool_path), &o).unwrap();
             assert_eq!(
-                result.get(0).fraction == 1.0,
+                result[0].fraction == 1.0,
                 through,
                 "{name}, {iterations} iterations: {:?}",
-                result.get(0).stopped
+                result[0].stopped
             );
-            let samples = Trajectory::try_new(&robot, &result.get(0).path, 1.0)
+            let samples = Trajectory::try_new(&robot, &result[0].path, 1.0)
                 .unwrap()
                 .sample(250.0)
                 .unwrap();
@@ -563,17 +540,12 @@ fn the_hand_moves_into_a_grasp_only_where_it_may_touch() {
             &[path(&robot, vec![grasp])],
         );
         assert!(
-            blocked.get(0).fraction < 1.0
-                && matches!(blocked.get(0).stopped, Some(ToolPathStop::Collision { .. })),
+            blocked[0].fraction < 1.0
+                && matches!(blocked[0].stopped, Some(ToolPathStop::Collision { .. })),
             "{name}: the fingers may not enter the bar"
         );
         let allowed = follow(&device, touching.clone(), &[path(&robot, vec![grasp])]);
-        assert_eq!(
-            allowed.get(0).fraction,
-            1.0,
-            "{name}: {:?}",
-            allowed.get(0).stopped
-        );
+        assert_eq!(allowed[0].fraction, 1.0, "{name}: {:?}", allowed[0].stopped);
     }
 }
 
@@ -591,13 +563,13 @@ fn every_device_follows_paths_alike() {
             )
         })
         .collect();
-    let results: Vec<ToolPathResult> = common::devices(&robot)
+    let results: Vec<Vec<Followed>> = common::devices(&robot)
         .iter()
         .map(|d| follow(d, World::default(), &paths))
         .collect();
     for other in &results[1..] {
         for i in 0..paths.len() {
-            assert_eq!(other.get(i), results[0].get(i));
+            assert_eq!(other[i], results[0][i]);
         }
     }
     assert!(results[0].iter().all(|followed| followed.fraction == 1.0));
@@ -648,19 +620,19 @@ fn the_general_follower_follows_a_plain_path_as_the_plain_one_does() {
         for result in [&by_plain, &by_general] {
             let slabbed = ends.len() - 1;
             assert!(
-                result.iter().take(slabbed).all(|f| f.fraction == 1.0),
+                result[..slabbed].iter().all(|f| f.fraction == 1.0),
                 "{name}: {:?}",
                 result.iter().map(|f| &f.stopped).collect::<Vec<_>>()
             );
             assert!(
                 matches!(
-                    result.get(slabbed).stopped,
+                    result[slabbed].stopped,
                     Some(ToolPathStop::Collision { .. })
                 ),
                 "{name}: the slab stops the way down: {:?}",
-                result.get(slabbed).stopped
+                result[slabbed].stopped
             );
-            for (end, followed) in ends.iter().zip(result.iter()) {
+            for (end, followed) in ends.iter().zip(result) {
                 let fraction = followed.fraction;
                 let poses = hand_poses(&robot, &followed.path);
                 for pose in &poses {
@@ -683,11 +655,10 @@ fn the_general_follower_follows_a_plain_path_as_the_plain_one_does() {
         // Each reaches it by its own IK, whose configurations differ in their last bits (their
         // control points do), so what the slab's stop meets is compared by name, sorted so that a
         // near tie cannot swap two, and its distance to a tenth of a millimeter.
-        let fractions =
-            |result: &ToolPathResult| result.iter().map(|f| f.fraction).collect::<Vec<_>>();
+        let fractions = |result: &[Followed]| result.iter().map(|f| f.fraction).collect::<Vec<_>>();
         assert_eq!(fractions(&by_plain), fractions(&by_general), "{name}");
-        let met = |result: &ToolPathResult| {
-            let stopped = result.get(ends.len() - 1).stopped.as_ref();
+        let met = |result: &[Followed]| {
+            let stopped = result[ends.len() - 1].stopped.as_ref();
             let mut met: Vec<(String, f32)> = common::collided(stopped)
                 .iter()
                 .map(|c| (named(c), c.distance()))
@@ -718,9 +689,9 @@ fn paths_that_do_not_move_the_hand_are_covered() {
     let start = robot.ee_pose(robot.default_q(), Hand(0));
     let device = Device::cpu(&robot).unwrap();
     let result = follow(&device, World::default(), &[path(&robot, vec![start])]);
-    assert_eq!(result.get(0).fraction, 1.0);
-    assert_eq!(result.get(0).stopped, None);
-    assert!(result.get(0).path.is_empty());
+    assert_eq!(result[0].fraction, 1.0);
+    assert_eq!(result[0].stopped, None);
+    assert!(result[0].path.is_empty());
 }
 
 #[test]
@@ -759,17 +730,17 @@ fn a_start_that_collides_stops_a_path_that_does_not_move_the_hand() {
             let world = World::new(vec![obstacle.clone()]);
             let result = follow(&device, world.clone(), std::slice::from_ref(&path));
             let what = format!("{name}, holding {}", holding.is_some());
-            assert_eq!(result.get(0).fraction, 0.0, "{what}");
+            assert_eq!(result[0].fraction, 0.0, "{what}");
             assert!(
-                matches!(result.get(0).stopped, Some(ToolPathStop::Collision { .. })),
+                matches!(result[0].stopped, Some(ToolPathStop::Collision { .. })),
                 "{what}: {:?}",
-                result.get(0).stopped
+                result[0].stopped
             );
             assert!(
-                !common::collided(result.get(0).stopped.as_ref()).is_empty(),
+                !common::collided(result[0].stopped.as_ref()).is_empty(),
                 "{what}: names what it touches"
             );
-            assert!(result.get(0).path.is_empty(), "{what}: no motion");
+            assert!(result[0].path.is_empty(), "{what}: no motion");
             // Only the ball collides where it is held.
             let bare = ToolPath {
                 holding: None,
@@ -782,7 +753,7 @@ fn a_start_that_collides_stops_a_path_that_does_not_move_the_hand() {
             };
             let free = follow(&device, clear, &[bare]);
             assert_eq!(
-                (free.get(0).fraction, free.get(0).stopped.as_ref()),
+                (free[0].fraction, free[0].stopped.as_ref()),
                 (1.0, None),
                 "{what}"
             );
@@ -870,13 +841,8 @@ fn a_joint_at_its_limit_holds_there_while_the_others_carry_the_hand_on() {
             ..path(&robot, vec![end])
         };
         let result = follow(&device, World::default(), &[line]);
-        assert_eq!(
-            result.get(0).fraction,
-            1.0,
-            "{name}: {:?}",
-            result.get(0).stopped
-        );
-        let control = &result.get(0).path;
+        assert_eq!(result[0].fraction, 1.0, "{name}: {:?}", result[0].stopped);
+        let control = &result[0].path;
         let shoulder = control.chunks(n).map(|q| q[1]);
         let lowest = shoulder.fold(f32::INFINITY, f32::min);
         assert!(
@@ -927,7 +893,7 @@ fn turning_while_moving_a_little_keeps_the_precision_without_stopping() {
         .collect();
     let result = follow(&device, World::default(), &paths);
     let covered: Vec<usize> = (0..paths.len())
-        .filter(|&i| result.get(i).fraction == 1.0)
+        .filter(|&i| result[i].fraction == 1.0)
         .collect();
     assert!(covered.len() > 100, "only {} pours covered", covered.len());
     // Each motion rests at its two ends; a stop on the way rests a third time. A joint that
@@ -938,7 +904,7 @@ fn turning_while_moving_a_little_keeps_the_precision_without_stopping() {
     };
     let (mut stops, mut free) = (0, 0);
     for &i in &covered {
-        let control: Vec<&[f32]> = result.get(i).path.chunks(n).collect();
+        let control: Vec<&[f32]> = result[i].path.chunks(n).collect();
         if control.iter().any(|q| at_limit(q)) {
             continue;
         }
@@ -959,7 +925,7 @@ fn turning_while_moving_a_little_keeps_the_precision_without_stopping() {
             robot.ee_pose(&paths[i].start, Hand(0)),
             paths[i].waypoints[0],
         );
-        for pose in hand_poses(&robot, &result.get(i).path) {
+        for pose in hand_poses(&robot, &result[i].path) {
             let off = off_segment(pose.position, from.position, to.position);
             assert!(off <= o.precision + 1e-4, "pour {i}: {off} m off the line");
         }
@@ -997,43 +963,30 @@ fn held_joints_stay_where_they_start() {
         let name = device.name();
         // Free, the base turns for a move across.
         let free = follow(&device, World::default(), &[along(vec![])]);
-        assert_eq!(
-            free.get(0).fraction,
-            1.0,
-            "{name}: {:?}",
-            free.get(0).stopped
-        );
-        let turn = largest_turn(&free.get(0).path, &[0]);
+        assert_eq!(free[0].fraction, 1.0, "{name}: {:?}", free[0].stopped);
+        let turn = largest_turn(&free[0].path, &[0]);
         assert!(turn > 0.01, "{name}: free, the base turns {turn} rad");
         let result = follow(&device, World::default(), &[along(vec![0])]);
+        assert_eq!(result[0].fraction, 1.0, "{name}: {:?}", result[0].stopped);
         assert_eq!(
-            result.get(0).fraction,
-            1.0,
-            "{name}: {:?}",
-            result.get(0).stopped
-        );
-        assert_eq!(
-            largest_turn(&result.get(0).path, &[0]),
+            largest_turn(&result[0].path, &[0]),
             0.0,
             "{name}: the base turns"
         );
-        for pose in hand_poses(&robot, &result.get(0).path) {
+        for pose in hand_poses(&robot, &result[0].path) {
             let off = off_segment(pose.position, start.position, across.position);
             assert!(off <= o.precision + 1e-4, "{name}: {off} m off the line");
         }
         // The wrist alone cannot keep the hand's pose along the line.
         let result = follow(&device, World::default(), &[along(vec![0, 1, 2, 3])]);
         assert!(
-            result.get(0).fraction < 0.1
-                && matches!(
-                    result.get(0).stopped,
-                    Some(ToolPathStop::Unreachable { .. })
-                ),
+            result[0].fraction < 0.1
+                && matches!(result[0].stopped, Some(ToolPathStop::Unreachable { .. })),
             "{name}: {} of the way, {:?}",
-            result.get(0).fraction,
-            result.get(0).stopped
+            result[0].fraction,
+            result[0].stopped
         );
-        let turn = largest_turn(&result.get(0).path, &[0, 1, 2, 3]);
+        let turn = largest_turn(&result[0].path, &[0, 1, 2, 3]);
         assert_eq!(turn, 0.0, "{name}: a held joint turns");
     }
 }
@@ -1185,15 +1138,9 @@ fn simultaneous_multi_hand_follow_tracks_both_arms_and_checks_self_collision() {
     for d in common::devices(&robot) {
         let worlds = d.upload(&[World::default()]).unwrap();
         let res = batchplan::follow(&d, &worlds, std::slice::from_ref(&dual), &o).unwrap();
-        assert_eq!(
-            res.get(0).fraction,
-            1.0,
-            "{}: {:?}",
-            d.name(),
-            res.get(0).stopped
-        );
-        assert!(res.get(0).stopped.is_none());
-        let cp = &res.get(0).path;
+        assert_eq!(res[0].fraction, 1.0, "{}: {:?}", d.name(), res[0].stopped);
+        assert!(res[0].stopped.is_none());
+        let cp = &res[0].path;
         let traj = Trajectory::try_new(&robot, cp, 1.0).unwrap();
         let samples = traj.sample(250.0).unwrap();
         let n = robot.dof();
@@ -1241,20 +1188,19 @@ fn simultaneous_multi_hand_follow_tracks_both_arms_and_checks_self_collision() {
         };
         let hit = batchplan::follow(&d, &worlds, &[collide_path], &o).unwrap();
         assert!(
-            hit.get(0).fraction < 1.0
-                && matches!(hit.get(0).stopped, Some(ToolPathStop::Collision { .. })),
+            hit[0].fraction < 1.0 && matches!(hit[0].stopped, Some(ToolPathStop::Collision { .. })),
             "{}: crossing hands should collide: {:?} ({})",
             d.name(),
-            hit.get(0).stopped,
-            hit.get(0).fraction
+            hit[0].stopped,
+            hit[0].fraction
         );
         assert!(
-            common::collided(hit.get(0).stopped.as_ref())
+            common::collided(hit[0].stopped.as_ref())
                 .iter()
                 .any(|c| matches!(c, Contact::SelfCollision { .. })),
             "{}: expected SelfCollision contact, got {:?}",
             d.name(),
-            hit.get(0).stopped
+            hit[0].stopped
         );
     }
 }
@@ -1292,14 +1238,8 @@ fn tool_offset_and_for_held_targets_in_follow_plan_and_ik() {
     for d in common::devices(&robot) {
         let worlds = d.upload(&[World::default()]).unwrap();
         let res = batchplan::follow(&d, &worlds, std::slice::from_ref(&follow_path), &o).unwrap();
-        assert_eq!(
-            res.get(0).fraction,
-            1.0,
-            "{}: {:?}",
-            d.name(),
-            res.get(0).stopped
-        );
-        let traj = Trajectory::try_new(&robot, &res.get(0).path, 1.0).unwrap();
+        assert_eq!(res[0].fraction, 1.0, "{}: {:?}", d.name(), res[0].stopped);
+        let traj = Trajectory::try_new(&robot, &res[0].path, 1.0).unwrap();
         let samples = traj.sample(200.0).unwrap();
         let mut max_spout_drift = 0.0f32;
         let mut max_hand_arc = 0.0f32;
@@ -1330,7 +1270,7 @@ fn tool_offset_and_for_held_targets_in_follow_plan_and_ik() {
         );
         let ik_prob = IkProblem::for_held_offset(&robot, held.clone(), spout_in_mug, target_spout);
         let ik = batchplan::solve_ik(&d, &worlds, &[ik_prob], &IkOptions::default()).unwrap();
-        let q_ik = ik.get(0).expect("for_held_offset IK solves").best();
+        let q_ik = ik.at(0).expect("for_held_offset IK solves").best();
         let reached_spout = held.object_pose(&robot, q_ik).mul_pose(spout_in_mug);
         assert!(
             reached_spout.position.distance(target_spout.position)
@@ -1354,7 +1294,7 @@ fn tool_offset_and_for_held_targets_in_follow_plan_and_ik() {
             target_spout,
         );
         let planned = batchplan::plan(&d, &worlds, &[plan_prob], &PlanOptions::default()).unwrap();
-        let path_cp = planned.get(0).expect("for_held_offset plan solves").path;
+        let path_cp = planned.at(0).expect("for_held_offset plan solves").path;
         let end_q = &path_cp[path_cp.len() - robot.dof()..];
         let plan_spout = held.object_pose(&robot, end_q).mul_pose(spout_in_mug);
         assert!(
@@ -1405,18 +1345,17 @@ fn partial_dof_pose_tolerance_completes_descent_at_wrist_limit() {
     let res = batchplan::follow(&device, &worlds, &[strict, axis_only, pos_only], &o).unwrap();
     // Strict 6-DoF fails short of the goal due to the wrist limit.
     assert!(
-        res.get(0).fraction < 1.0 && res.get(0).stopped.is_some(),
+        res[0].fraction < 1.0 && res[0].stopped.is_some(),
         "strict 6-DoF should stop at wrist limit, got fraction {}",
-        res.get(0).fraction
+        res[0].fraction
     );
     // Axis-aligned (position + Z axis, free spin about Z) completes 100%!
     assert_eq!(
-        res.get(1).fraction,
-        1.0,
+        res[1].fraction, 1.0,
         "axis_aligned stopped: {:?}",
-        res.get(1).stopped
+        res[1].stopped
     );
-    let traj = Trajectory::try_new(&robot, &res.get(1).path, 1.0).unwrap();
+    let traj = Trajectory::try_new(&robot, &res[1].path, 1.0).unwrap();
     let samples = traj.sample(200.0).unwrap();
     let target_z = target.rotation * Vec3::Z;
     for q in samples.positions.chunks(robot.dof()) {
@@ -1439,12 +1378,11 @@ fn partial_dof_pose_tolerance_completes_descent_at_wrist_limit() {
     );
     // Position-only also completes 100% and lands within 1 mm.
     assert_eq!(
-        res.get(2).fraction,
-        1.0,
+        res[2].fraction, 1.0,
         "position_only stopped: {:?}",
-        res.get(2).stopped
+        res[2].stopped
     );
-    let end2 = &res.get(2).path[res.get(2).path.len() - robot.dof()..];
+    let end2 = &res[2].path[res[2].path.len() - robot.dof()..];
     assert!(
         robot
             .ee_pose(end2, Hand(0))
@@ -1468,10 +1406,9 @@ fn partial_dof_pose_tolerance_completes_descent_at_wrist_limit() {
     };
     let res_slack = batchplan::follow(&device, &worlds, &[slack], &o).unwrap();
     assert_eq!(
-        res_slack.get(0).fraction,
-        1.0,
+        res_slack[0].fraction, 1.0,
         "finite twist slack should complete: {:?}",
-        res_slack.get(0).stopped
+        res_slack[0].stopped
     );
 
     // SingleAxis rotation tolerance (only Z twist constrained; X/Y tilt free) must not miscompute
@@ -1507,18 +1444,16 @@ fn partial_dof_pose_tolerance_completes_descent_at_wrist_limit() {
     };
     let res_extra = batchplan::follow(&device, &worlds, &[single_axis, world_pos], &o).unwrap();
     assert_eq!(
-        res_extra.get(0).fraction,
-        1.0,
+        res_extra[0].fraction, 1.0,
         "SingleAxis should complete despite 0.8 rad X rotation: {:?}",
-        res_extra.get(0).stopped
+        res_extra[0].stopped
     );
     assert_eq!(
-        res_extra.get(1).fraction,
-        1.0,
+        res_extra[1].fraction, 1.0,
         "world_position + infinite X axis should complete: {:?}",
-        res_extra.get(1).stopped
+        res_extra[1].stopped
     );
-    let end_wp = &res_extra.get(1).path[res_extra.get(1).path.len() - robot.dof()..];
+    let end_wp = &res_extra[1].path[res_extra[1].path.len() - robot.dof()..];
     let p_wp = robot.ee_pose(end_wp, Hand(0)).position;
     assert!((p_wp.y - (hand0.position.y + 0.04)).abs() <= 0.0025);
     assert!((p_wp.z - (hand0.position.z - 0.04)).abs() <= 0.0025);
@@ -1728,15 +1663,12 @@ fn axes_inside_their_bands_are_held_so_banded_paths_go_through() {
         let worlds = device.upload(&[World::default()]).unwrap();
         let res = batchplan::follow(&device, &worlds, std::slice::from_ref(path), &o).unwrap();
         assert!(
-            res.get(0).stopped.is_none(),
+            res[0].stopped.is_none(),
             "banded path {i} stopped: {:?}",
-            res.get(0).stopped
+            res[0].stopped
         );
-        assert_eq!(res.get(0).fraction, 1.0, "banded path {i} went all the way");
-        let end = robot.ee_pose(
-            &res.get(0).path[res.get(0).path.len() - robot.dof()..],
-            Hand(0),
-        );
+        assert_eq!(res[0].fraction, 1.0, "banded path {i} went all the way");
+        let end = robot.ee_pose(&res[0].path[res[0].path.len() - robot.dof()..], Hand(0));
         let to = *path.waypoints.last().unwrap();
         let tol = path.tolerance.unwrap();
         let off = to.position - end.position;
@@ -1824,12 +1756,11 @@ fn coupled_shared_torso_multi_hand_follow_tracks_both_hands() {
     };
     let res = batchplan::follow(&device, &worlds, &[tp], &ToolPathOptions::default()).unwrap();
     assert_eq!(
-        res.get(0).fraction,
-        1.0,
+        res[0].fraction, 1.0,
         "coupled follow stopped: {:?}",
-        res.get(0).stopped
+        res[0].stopped
     );
-    let end = &res.get(0).path[res.get(0).path.len() - robot.dof()..];
+    let end = &res[0].path[res[0].path.len() - robot.dof()..];
     assert!(robot.ee_pose(end, Hand(0)).position.distance(l1.position) <= 0.0025);
     assert!(robot.ee_pose(end, Hand(1)).position.distance(r1.position) <= 0.0025);
     // A shared joint cannot turn the two aligned tool frames in opposite directions
@@ -1861,11 +1792,11 @@ fn coupled_shared_torso_multi_hand_follow_tracks_both_hands() {
         batchplan::follow(&device, &worlds, &[conflict], &ToolPathOptions::default()).unwrap();
     let Some(ToolPathStop::Unreachable {
         waypoint, hands, ..
-    }) = &res.get(0).stopped
+    }) = &res[0].stopped
     else {
         panic!(
             "expected contradictory rotations to stop the two tracks: {:?}",
-            res.get(0).stopped
+            res[0].stopped
         );
     };
     assert_eq!(*waypoint, Some(0));
@@ -1974,16 +1905,16 @@ fn a_stop_lists_each_hand_that_shares_no_joint_by_its_own_solve() {
                 fraction[0], fraction[1],
                 "{name}: the two stop where the left alone does"
             );
-            let Some(ToolPathStop::Unreachable { hands, .. }) = &followed.get(0).stopped else {
+            let Some(ToolPathStop::Unreachable { hands, .. }) = &followed[0].stopped else {
                 panic!(
                     "{name}: the left runs out of reach: {:?}",
-                    followed.get(0).stopped
+                    followed[0].stopped
                 );
             };
             let [left, right] = &hands[..] else {
                 panic!("{name}: the two hands: {hands:?}");
             };
-            let last = followed.get(0).path.chunks(n).last().unwrap_or(start);
+            let last = followed[0].path.chunks(n).last().unwrap_or(start);
             let stood = robot
                 .ee_pose(last, Hand(1))
                 .position
@@ -2127,13 +2058,8 @@ fn a_hand_follows_a_screws_waypoints_within_the_precision_of_its_arc() {
         let worlds = device.upload(&[World::default()]).unwrap();
         let swing = path(&robot, waypoints.clone());
         let result = batchplan::follow(&device, &worlds, &[swing], &o).unwrap();
-        assert_eq!(
-            result.get(0).fraction,
-            1.0,
-            "{name}: {:?}",
-            result.get(0).stopped
-        );
-        let poses = hand_poses(&robot, &result.get(0).path);
+        assert_eq!(result[0].fraction, 1.0, "{name}: {:?}", result[0].stopped);
+        let poses = hand_poses(&robot, &result[0].path);
         assert!(poses.len() > 50, "{name}: {} samples", poses.len());
         let mut farthest = 0.0f32;
         for pose in &poses {

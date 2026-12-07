@@ -367,7 +367,7 @@ fn ik_holds_the_joints_a_problem_names() {
                 problems.len(),
                 robot.hands()
             );
-            let ends = (0..ik.len()).flat_map(|p| ik.seeds(p));
+            let ends = (0..problems.len()).flat_map(|p| ik.seeds(p));
             for (i, end) in ends.enumerate() {
                 assert!(
                     hold.iter().all(|&j| end.q[j] == seed[j]),
@@ -538,7 +538,7 @@ fn plans_hold_an_arm_still() {
                     );
                 }
             }
-            if let Ok(planned) = result.get(p) {
+            if let Ok(planned) = result.at(p) {
                 // Blending equal control points is exact up to rounding.
                 for q in Trajectory::try_new(&robot, planned.path, 1.0)
                     .unwrap()

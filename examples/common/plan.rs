@@ -239,7 +239,7 @@ pub fn upright_reaches(
         ..IkProblem::new(Pose::new(zone_corner(), upright(0.0)))
     };
     let start = batchplan::solve_ik(device, worlds, &[first], &fixture_ik())?
-        .get(0)
+        .at(0)
         .expect("the start is in reach")
         .nearest(ready)
         .to_vec();
@@ -313,7 +313,7 @@ pub fn tray_grip(
     };
     let solved = batchplan::solve_ik(device, worlds, &[problem], &fixture_ik())?;
     Ok(solved
-        .get(0)
+        .at(0)
         .map(|solutions| solutions.nearest(seed).to_vec()))
 }
 

@@ -394,6 +394,9 @@ impl Held {
                 grip.hand.0
             );
         }
+        for part in &self.touch_links {
+            spelled(part, what)?;
+        }
         let unknown = |part: &&RobotPart| robot.links.iter().all(|l| l.name != link_of(part));
         if let Some(unknown) = self.touch_links.iter().find(unknown) {
             return Err(match unknown {
@@ -523,6 +526,20 @@ pub(crate) fn part(name: &str) -> RobotPart {
         Some(hand) => RobotPart::Held(hand),
         None => RobotPart::Link(name.to_owned()),
     }
+}
+
+/// An input error naming `what` where `part` is a link named as what a hand holds is attached
+/// ([`held_link`]): that part is [`RobotPart::Held`], and has no other spelling.
+pub(crate) fn spelled(part: &RobotPart, what: &str) -> Result<()> {
+    if let RobotPart::Link(name) = part
+        && let RobotPart::Held(hand) = self::part(name)
+    {
+        return Err(input!(
+            "{what}: the link {name:?} is what {hand} holds: name it `RobotPart::Held(Hand({}))`",
+            hand.0
+        ));
+    }
+    Ok(())
 }
 
 /// The name of the link `part` is on a robot that has it.

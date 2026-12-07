@@ -6,8 +6,9 @@ from the library's documentation, so edit the doc comment, not this page. Names 
 and field; the guide named under each heading explains the behaviour.
 
 Every batched call has the same shape: a `Device`, the `Worlds` uploaded to it, a slice of problems
-that each name their world by index, and an options struct whose `Default` is a good start. Every
-result answers each problem by its place in the batch: `len()`, `get(problem)`, `iter()`.
+that each name their world by index, and an options struct whose `Default` is a good start. A
+call answers each problem at its place in the batch: a `Vec` of answers, or for IK and plans,
+which keep every seed, `at(problem)`, `iter()` and `seeds(problem)`.
 
 Options and problems are built with struct update syntax (`..Default::default()`,
 `..PlanProblem::new(..)`). Answers (`Planned`, `Followed`, `Joined`, `IkSeed`), `Trajectory` and
@@ -218,16 +219,13 @@ Guide: [planning.md](planning.md#inverse-kinematics).
 | `IkProblem::new(target)` | A one-handed robot's hand at `target` in the first world, seeded from its default configuration, holding nothing. |
 | `IkProblem::for_held(robot, held, target)` | Targets `held`'s object frame at `target` in the first world, holding `held`. |
 | `IkProblem::for_held_offset(robot, held, in_object, target)` | Targets a feature at `in_object` (in `held`'s object frame, such as a mug's spout or a plate's centre) at `target` in the first world, holding `held`. |
-| `IkResult` | What `solve_ik` found: one answer per problem, in the order given (`IkResult::get`), and how each seed ended (`IkResult::seeds`). |
-| `IkResult::len()` | How many problems it answers. |
-| `IkResult::is_empty()` | Whether it answers none. |
-| `IkResult::get(problem)` | Problem `problem`'s solutions, the seeds that reached its targets collision-free: none where no seed did (`failures` says why). |
-| `IkResult::iter()` | Each problem's solutions, in order, as `IkResult::get` gives them. |
+| `IkResult` | What `solve_ik` found: each problem's solutions by its place in the batch (`IkResult::at`, which panics past the last problem), and how each seed ended (`IkResult::seeds`). |
+| `IkResult::at(problem)` | Problem `problem`'s solutions, the seeds that reached its targets collision-free: none where no seed did. |
+| `IkResult::iter()` | Each problem's solutions, in order, as `IkResult::at` gives them. |
 | `IkResult::seeds(problem)` | How each seed of problem `problem` ended, in order: seed 0 from the problem's seed or the robot's default configuration. |
-| `IkSolutions` | A problem's solutions (`IkResult::get`): the configurations of its seeds that reached its targets within the tolerances, collision-free. |
+| `IkSolutions` | A problem's solutions (`IkResult::at`): the configurations of its seeds that reached its targets within the tolerances, collision-free; `IkResult::seeds` gives each, its `success` set. |
 | `IkSolutions::best()` | The solution with the most obstacle clearance. |
 | `IkSolutions::nearest(q)` | The solution nearest `q` (Euclidean in joint space), which keeps a small move on the same IK branch: from the robot's current state, the one to go to. |
-| `IkSolutions::iter()` | Every solution, in the order of its seeds. |
 | `IkSeed` | How one seed of a problem ended (`IkResult::seeds`), whether or not it reached the targets. Fields: `q`, `position_error`, `rotation_error`, `world_clearance`, `self_clearance`, `success`. |
 | `HandResidual` | A targeted hand and its errors at the configuration that came nearest. Fields: `hand`, `target`, `position_error`, `rotation_error`, `converged`. |
 | `IkFailure` | Why a problem of an `IkResult` has no solution (`failures`). Variants: `Unreachable`, `Collides`, `ReachedWithoutPush`. |
@@ -251,13 +249,11 @@ Guide: [planning.md](planning.md#planning-a-path).
 | `Goal` | Where a path ends. Variants: `Joints`, `Poses`. |
 | `Goal::joints()` | The configuration of a joint goal, or `None` for a pose goal. |
 | `PlanFailure` | Why a problem of a `PlanResult` has no valid path, the first thing that stopped it. Variants: `StartCollides`, `GoalCollides`, `GoalUnreachable`, `NoPath`, `NoSpline`, `OutOfTime`. Guide: [why a problem failed](planning.md#why-a-problem-failed). |
-| `PlanResult` | What `plan` found: one answer per problem, in the order given (`PlanResult::get`), and each seed's path (`PlanResult::seeds`). |
-| `PlanResult::len()` | How many problems it answers. |
-| `PlanResult::is_empty()` | Whether it answers none. |
-| `PlanResult::get(problem)` | Problem `problem`'s answer: its shortest valid path, or why it has none. |
-| `PlanResult::iter()` | Each problem's answer, in order, as `PlanResult::get` gives it. |
+| `PlanResult` | What `plan` found: each problem's answer by its place in the batch (`PlanResult::at`, which panics past the last problem), and each seed's path (`PlanResult::seeds`). |
+| `PlanResult::at(problem)` | Problem `problem`'s answer: its shortest valid path, or why it has none. |
+| `PlanResult::iter()` | Each problem's answer, in order, as `PlanResult::at` gives it. |
 | `PlanResult::seeds(problem)` | Every seed of problem `problem`, in order: the searched path, then the optimized ones. |
-| `Planned` | A planned path: a problem's answer (`PlanResult::get`), or one of its seeds (`PlanResult::seeds`). Fields: `path`, `valid`, `length`. |
+| `Planned` | A planned path: a problem's answer (`PlanResult::at`), or one of its seeds (`PlanResult::seeds`). Fields: `path`, `valid`, `length`. |
 | `plan(device, worlds, problems, o)` | Plans a collision-free path for each problem, all in one batch: a search, shortcuts and smoothing, then a B-spline fitted along it and checked; with `PlanOptions::seeds`, trajectory optimization too. |
 | `RrtOptions` | How `plan` searches for each path: the straight line to each goal, bent around what it only grazes, then RRT-Connect, whose trees grow toward samples near that line first and then from across the joint ranges. Fields: `range`, `resolution`, `max_iterations`, `rng_seed`, `clearance`, `clearance_ramp`. |
 | `ShortcutOptions` | How `plan` shortens and smooths the path its search finds: passes of shortcuts between waypoints that see each other and of smoothing, and with `straighten`, each joint straightened in turn. Fields: `resolution`, `passes`, `min_change`, `straighten`, `clearance`, `clearance_ramp`. |
@@ -276,24 +272,14 @@ Guide: [planning.md](planning.md#planning-a-path).
 | `ToolPath::for_held_offset(start, held, in_object, waypoints)` | Follows `waypoints` directly on a feature at `in_object` (in `held`'s object frame, such as a mug's spout or a brush's tip) in the first world, holding `held`. |
 | `ToolPathOptions` | How `follow` tracks a path. Fields: `start_limit_tolerance`, `step`, `rotation_step`, `precision`, `rotation_precision`, `resolution`, `iterations`. |
 | `ToolPathOptions::check()` | An `Error::Input` naming the first option `follow` cannot run with, as the call itself returns it: for a host to refuse options when they are set. |
-| `ToolPathResult` | What `follow` did with each path: one answer per path, in the order given (`ToolPathResult::get`). |
-| `ToolPathResult::len()` | How many paths it answers. |
-| `ToolPathResult::is_empty()` | Whether it answers none. |
-| `ToolPathResult::get(path)` | Path `path`'s answer: how far the hand followed it. |
-| `ToolPathResult::iter()` | Each path's answer, in order. |
-| `Followed` | How far the hand followed one path (`ToolPathResult::get`). Fields: `path`, `fraction`, `stopped`. |
+| `Followed` | How far the hand followed one path: `follow`'s answer for it. Fields: `path`, `fraction`, `stopped`. |
 | `ToolPathStop` | Why a tool path's motion stops short. Variants: `Unreachable`, `Collision`, `Jump`. |
-| `follow(device, worlds, paths, o)` | Follows each path from its start as far as it goes (`ToolPathResult`), its steps checked for collision in its world. Guide: [moving the hand along a path](planning.md#moving-the-hand-along-a-path). |
+| `follow(device, worlds, paths, o)` | Follows each path from its start as far as it goes, its steps checked for collision in its world: one `Followed` per path, in order. Guide: [moving the hand along a path](planning.md#moving-the-hand-along-a-path). |
 | `Sequence` | Motions to run one after another in one world, each path starting where the one before ends. Fields: `world`, `paths`, `blends`, `constraints`, `holding`. |
 | `JoinOptions` | How `join` checks its blends. Fields: `resolution`. |
 | `JoinOptions::check()` | An `Error::Input` naming the first option `join` cannot run with, as the call itself returns it: for a host to refuse options when they are set. |
-| `JoinResult` | What `join` did with each sequence: one answer per sequence, in the order given (`JoinResult::get`). |
-| `JoinResult::len()` | How many sequences it answers. |
-| `JoinResult::is_empty()` | Whether it answers none. |
-| `JoinResult::get(sequence)` | Sequence `sequence`'s motions as joined: a join that no blend passes stops there, so every sequence has its answer. |
-| `JoinResult::iter()` | Each sequence's motions as joined, in order. |
-| `Joined` | One sequence's motions as joined (`JoinResult::get`). Fields: `paths`, `blends`. |
-| `join(device, worlds, sequences, o)` | Joins each sequence's motions into one path that passes each join without stopping, within the blend radius of it, where that is sooner and collision-free in the sequence's world (`JoinResult`). Guide: [joining motions](planning.md#joining-motions). |
+| `Joined` | One sequence's motions as joined: `join`'s answer for it. Fields: `paths`, `blends`. |
+| `join(device, worlds, sequences, o)` | Joins each sequence's motions into one path that passes each join without stopping, within the blend radius of it, where that is sooner and collision-free in the sequence's world: one `Joined` per sequence, in order. Guide: [joining motions](planning.md#joining-motions). |
 
 ## Tasks
 
@@ -318,15 +304,10 @@ Guide: [planning.md](planning.md#picking-up-and-setting-down).
 | `TaskPlan::duration()` | Seconds its motions take, one after another. |
 | `TaskPlan::begin()` | Where the move in begins, its first control point: where the transit ends, or a way planned apart must. |
 | `TaskPlan::end()` | Where the departure comes to rest, its last control point: the start of the next task. |
-| `CandidateStop` | Where one candidate stopped, and why. Fields: `step`, `why`, `turned`, `pulled`. |
+| `CandidateStop` | Where one candidate stopped, and why. Fields: `step`, `why`, `plan`, `turned`, `pulled`. |
 | `TaskFailure` | Why none of a task's candidates got through: each one's step and reason, in the task's order. Fields: `candidates`. |
 | `TaskFailure::step()` | The furthest step a candidate got to. |
 | `TaskFailure::at(step)` | How many candidates stopped at `step`. |
-| `TaskResult` | What `pick`, `place`, `handover`, `turn` or `pull` did with each task: one answer per task, in the order given (`TaskResult::get`). |
-| `TaskResult::len()` | How many tasks it answers. |
-| `TaskResult::is_empty()` | Whether it answers none. |
-| `TaskResult::get(task)` | Task `task`'s answer: the motions of every candidate that got through, least cost first and the quickest among equals (`TaskPlan::cost`), never none; or where each candidate stopped. |
-| `TaskResult::iter()` | Each task's answer, in order, as `TaskResult::get` gives it. |
 | `pick(device, worlds, tasks, o)` | Picks up each task's object, trying each of its grasps. |
 | `place(device, worlds, tasks, o)` | Sets down each task's held object, trying each of its releases. |
 | `Pull` | A hand drawing a handle along a line. Fields: `world`, `transit_world`, `start`, `transit`, `hand`, `object`, `grasps`, `approach`, `direction`, `distance`, `constraints`, `enough`. |

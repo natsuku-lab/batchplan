@@ -79,7 +79,7 @@ def plan_around(device: bp.Device, robot: bp.Robot, grid: bp.SdfGrid, box, start
     worlds = device.upload([bp.World([bp.Obstacle.from_grid(grid)])])
     path = bp.plan(device, worlds, [bp.PlanProblem(0, start, goal)])[0]
     assert not isinstance(path, bp.PlanFailure), f"no way around the grid on {device}: {path}"
-    assert not collides(device, robot, path, box), f"the plan meets the box on {device}"
+    assert not collides(device, robot, path.path, box), f"the plan meets the box on {device}"
 
 
 def test_a_plan_goes_around_what_one_depth_image_shows(tasks_robot):
@@ -89,7 +89,7 @@ def test_a_plan_goes_around_what_one_depth_image_shows(tasks_robot):
     for device in devices(tasks_robot):
         free = device.upload([bp.World()])
         straight = bp.plan(device, free, [bp.PlanProblem(0, start, goal)])[0]
-        assert collides(device, tasks_robot, straight, box), "the box is in the sweep's way"
+        assert collides(device, tasks_robot, straight.path, box), "the box is in the sweep's way"
 
         grid = bp.SdfGrid.from_depth(device, image, None, bp.Occlusion.Occupied())
         # The grid reads no farther from the box than the box is, and above it, where the

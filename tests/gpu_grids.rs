@@ -154,7 +154,9 @@ fn ik_matches_cpu_among_grids() {
 
 /// Every seed of `result`, problem by problem.
 fn every_seed(result: &IkResult) -> Vec<IkSeed<'_>> {
-    (0..result.len()).flat_map(|p| result.seeds(p)).collect()
+    (0..result.iter().len())
+        .flat_map(|p| result.seeds(p))
+        .collect()
 }
 
 /// A distance grid of a ball 10 cm across, where each problem's hand passes halfway along its
@@ -220,7 +222,7 @@ fn blocked_reaches(cpu: &Device, worlds: &mut [World], targets: u64) -> Vec<Plan
 /// without a path as zeros: the layout the step and cost comparisons index.
 fn back_to_back(result: &PlanResult, per_path: usize) -> Vec<f32> {
     let mut all = Vec::new();
-    let seeds = (0..result.len()).flat_map(|p| result.seeds(p));
+    let seeds = (0..result.iter().len()).flat_map(|p| result.seeds(p));
     for seed in seeds {
         if seed.path.is_empty() {
             all.resize(all.len() + per_path, 0.0);

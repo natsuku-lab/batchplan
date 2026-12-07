@@ -165,7 +165,7 @@ fn main() -> Result<()> {
                 .filter_map(|(k, &i)| {
                     let goal = match motions[i].resume.take() {
                         Some(goal) => goal,
-                        None => ik.get(k)?.best().to_vec(),
+                        None => ik.at(k)?.best().to_vec(),
                     };
                     Some((
                         i,
@@ -179,7 +179,7 @@ fn main() -> Result<()> {
             let problems: Vec<PlanProblem> = reaches.iter().map(|(_, p)| p.clone()).collect();
             let planned = batchplan::plan(&device, &uploaded, &problems, &PlanOptions::default())?;
             for (k, (i, p)) in reaches.iter().enumerate() {
-                let Ok(found) = planned.get(k) else {
+                let Ok(found) = planned.at(k) else {
                     continue;
                 };
                 motions[*i] = Motion {
@@ -310,7 +310,7 @@ fn main() -> Result<()> {
                         acceleration: now[i].acceleration.clone(),
                     };
                     match replanned
-                        .get(k)
+                        .at(k)
                         .ok()
                         .map(|found| Trajectory::moving(&robot, found.path, &motion))
                     {

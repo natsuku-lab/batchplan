@@ -2,7 +2,6 @@
 
 use std::time::Duration;
 
-use pyo3::exceptions::PyIndexError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 
@@ -375,7 +374,7 @@ impl PlanFailure {
         })
     }
 
-    fn new(py: Python<'_>, f: &batchplan::PlanFailure) -> PyResult<Self> {
+    pub(crate) fn new(py: Python<'_>, f: &batchplan::PlanFailure) -> PyResult<Self> {
         Ok(match f {
             batchplan::PlanFailure::StartCollides { contacts } => Self::StartCollides {
                 contacts: contacts.to_py(py)?.unbind(),
@@ -393,9 +392,9 @@ impl PlanFailure {
     }
 }
 
-/// What `plan` found: one answer per problem, `result[i]`, in the order given: its shortest valid
-/// path as B-spline control points `(points, dof)`, or a `PlanFailure` saying why it has none.
-/// `seeds(i)` gives each seed's path: the searched one, then the optimized ones.
+/// What `plan` found: problem `i`'s answer, `result[i]`, its shortest valid path (a `Planned`:
+/// `path`, `valid` and `length`), or a `PlanFailure` saying why it has none. `seeds(i)` gives each
+/// seed's path: the searched one, then the optimized ones.
 #[pyclass(module = "batchplan", frozen, sequence)]
 pub(crate) struct PlanResult {
     pub(crate) result: batchplan::PlanResult,
@@ -403,33 +402,35 @@ pub(crate) struct PlanResult {
 }
 
 impl PlanResult {
-    /// Control points `cp` as `(points, dof)`.
-    fn points<'py>(&self, py: Python<'py>, cp: &[f32]) -> PyResult<Bound<'py, PyAny>> {
-        field::array(py, cp, &[cp.len() / self.dof, self.dof])
+    /// A planned path, its control points as `(points, dof)`, or `None` where it has none.
+    fn planned(&self, py: Python<'_>, planned: batchplan::Planned<'_>) -> PyResult<Planned> {
+        Ok(Planned {
+            path: match planned.path {
+                [] => py.None(),
+                cp => field::array(py, cp, &[cp.len() / self.dof, self.dof])?.unbind(),
+            },
+            valid: planned.valid,
+            length: field::shortest(planned.length),
+        })
     }
 
     /// Problem `problem`, counted from the end where negative, as a sequence counts.
     fn problem(&self, problem: isize) -> PyResult<usize> {
-        let n = self.result.len();
-        let from_end = problem.checked_add_unsigned(n).filter(|_| problem < 0);
-        usize::try_from(from_end.unwrap_or(problem))
-            .ok()
-            .filter(|&p| p < n)
-            .ok_or_else(|| PyIndexError::new_err(format!("problem {problem} of {n}")))
+        field::index(problem, self.result.iter().len(), "problem")
     }
 }
 
 #[pymethods]
 impl PlanResult {
     fn __len__(&self) -> usize {
-        self.result.len()
+        self.result.iter().len()
     }
 
-    /// Problem `problem`'s shortest valid path, `(points, dof)`, or why it has none.
+    /// Problem `problem`'s shortest valid path (a `Planned`), or why it has none.
     fn __getitem__<'py>(&self, py: Python<'py>, problem: isize) -> PyResult<Bound<'py, PyAny>> {
         use pyo3::IntoPyObjectExt;
-        match self.result.get(self.problem(problem)?) {
-            Ok(planned) => self.points(py, planned.path),
+        match self.result.at(self.problem(problem)?) {
+            Ok(planned) => self.planned(py, planned)?.into_bound_py_any(py),
             Err(why) => PlanFailure::new(py, why)?.into_bound_py_any(py),
         }
     }
@@ -437,16 +438,8 @@ impl PlanResult {
     /// Every seed of problem `problem`, in order (`Planned`s): the searched path, then
     /// `PlanOptions.seeds` optimized ones.
     fn seeds<'py>(&self, py: Python<'py>, problem: isize) -> PyResult<Bound<'py, PyTuple>> {
-        let seeds = self.result.seeds(self.problem(problem)?).map(|seed| {
-            Ok(Planned {
-                path: match seed.path {
-                    [] => py.None(),
-                    cp => self.points(py, cp)?.unbind(),
-                },
-                valid: seed.valid,
-                length: field::shortest(seed.length),
-            })
-        });
+        let seeds = self.result.seeds(self.problem(problem)?);
+        let seeds = seeds.map(|seed| self.planned(py, seed));
         PyTuple::new(py, seeds.collect::<PyResult<Vec<_>>>()?)
     }
 
@@ -454,14 +447,15 @@ impl PlanResult {
         let solved = self.result.iter().filter(Result::is_ok).count();
         format!(
             "PlanResult({} problems, {solved} solved)",
-            self.result.len()
+            self.result.iter().len()
         )
     }
 }
 
-/// One seed of a problem's plan (`PlanResult.seeds`): its path as B-spline control points
-/// `(points, dof)`, or `None` where it has none; whether it passed validation, collision-free
-/// along it (`valid`); and its joint-space `length`.
+/// A planned path: a problem's answer (`PlanResult[i]`), or one of its seeds
+/// (`PlanResult.seeds`): its path as B-spline control points `(points, dof)` for `Trajectory`, or
+/// `None` for a seed that has none; whether it passed validation, collision-free along it
+/// (`valid`, always for an answer); and its joint-space `length`.
 #[pyclass(module = "batchplan", frozen, get_all)]
 pub(crate) struct Planned {
     path: Py<PyAny>,
@@ -478,7 +472,8 @@ impl Planned {
 
 /// Plans a collision-free path for each problem, all in one batch: a search, shortcuts and
 /// smoothing, then a B-spline fitted along it and checked; with `PlanOptions.seeds`, trajectory
-/// optimization too. `result[i]` is problem `i`'s shortest path, or why it has none.
+/// optimization too. `result[i]` is problem `i`'s shortest path (a `Planned`), or why it has
+/// none.
 #[pyfunction]
 #[pyo3(signature = (device, worlds, problems, options = None))]
 pub(crate) fn plan(

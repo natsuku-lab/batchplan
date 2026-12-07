@@ -15,7 +15,9 @@ use crate::error::{Result, ensure_input};
 use crate::held::{self, Held};
 use crate::rng::Rng;
 use crate::robot::Robot;
-use crate::task::{self, Candidate, Extras, Giver, Leg, Steps, TaskOptions, TaskResult, TaskStep};
+use crate::task::{
+    self, Candidate, Extras, Giver, Leg, Steps, TaskFailure, TaskOptions, TaskPlan, TaskStep,
+};
 use crate::types::{Hand, ObstacleId, Pose, WorldId};
 use crate::world::Touch;
 
@@ -86,7 +88,7 @@ pub fn handover(
     worlds: &Worlds,
     tasks: &[Handover],
     o: &TaskOptions,
-) -> Result<TaskResult> {
+) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
     let robot = device.robot();
     let corrected = robot.correct_starts(
         tasks,
@@ -280,10 +282,9 @@ pub fn handover(
         (Some(held), None, 0.0)
     };
     // A held object with a mass is refused above, where the robot keeps torque limits.
-    let outcomes = task::choose(device, tasks.len(), &candidates, o, leaves, |_| {
+    task::choose(device, tasks.len(), &candidates, o, leaves, |_| {
         Ok([None; 3])
-    })?;
-    Ok(TaskResult { outcomes })
+    })
 }
 
 /// Grasps for the hand that takes `held`'s object from the hand that holds it, for

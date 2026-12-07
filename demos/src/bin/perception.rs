@@ -129,7 +129,7 @@ fn main() -> Result<()> {
     let mut samples: Vec<f32> = vec![];
     let mut reached = 0;
     for k in 0..problems.len() {
-        let Ok(found) = planned.get(k) else { break };
+        let Ok(found) = planned.at(k) else { break };
         samples.extend(
             Trajectory::try_new(&robot, found.path, SPEED)?
                 .sample(HZ)?

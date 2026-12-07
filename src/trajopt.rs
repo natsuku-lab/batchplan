@@ -463,10 +463,10 @@ impl fmt::Display for PlanFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PlanFailure::StartCollides { contacts } => {
-                write!(f, "the start collides: {}", Nearest(contacts))
+                write!(f, "the start collides{}", Nearest(contacts))
             }
             PlanFailure::GoalCollides { contacts } => {
-                write!(f, "the goal collides: {}", Nearest(contacts))
+                write!(f, "the goal collides{}", Nearest(contacts))
             }
             PlanFailure::GoalUnreachable { hands } if hands.iter().all(|h| h.converged) => {
                 write!(f, "the goal's poses are reached only off the constraints")
@@ -481,16 +481,17 @@ impl fmt::Display for PlanFailure {
             ),
             PlanFailure::NoSpline => write!(
                 f,
-                "a path was found, but no spline along it checked collision-free"
+                "a path was found, but no spline along it checked valid or kept the start's motion"
             ),
             PlanFailure::OutOfTime => write!(f, "the time budget ran out"),
         }
     }
 }
 
-/// What [`plan`] found: one answer per problem, in the order given ([`PlanResult::get`]), and
-/// each seed's path ([`PlanResult::seeds`]). Seed 0 is the searched path; optimized seeds follow,
-/// invalid where a problem was not optimized. Its seeds are stored flat, problem by problem.
+/// What [`plan`] found: each problem's answer by its place in the batch ([`PlanResult::at`],
+/// which panics past the last problem), and each seed's path ([`PlanResult::seeds`]). Seed 0 is
+/// the searched path; optimized seeds follow, invalid where a problem was not optimized. Its seeds
+/// are stored flat, problem by problem.
 #[derive(Clone, Debug)]
 pub struct PlanResult {
     /// Seeds per problem: the searched path, then [`PlanOptions::seeds`] optimized ones.
@@ -507,7 +508,7 @@ pub struct PlanResult {
     pub(crate) failures: Vec<Option<PlanFailure>>,
 }
 
-/// A planned path: a problem's answer ([`PlanResult::get`]), or one of its seeds
+/// A planned path: a problem's answer ([`PlanResult::at`]), or one of its seeds
 /// ([`PlanResult::seeds`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
@@ -524,20 +525,13 @@ pub struct Planned<'a> {
 
 impl PlanResult {
     /// How many problems it answers.
-    #[must_use]
-    pub fn len(&self) -> usize {
+    pub(crate) fn problems(&self) -> usize {
         self.failures.len()
     }
 
-    /// Whether it answers none.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.failures.is_empty()
-    }
-
     /// Problem `problem`'s answer: its shortest valid path, or why it has none. One pass over its
-    /// seeds, as indexing them takes. Panics past the last problem, as indexing does.
-    pub fn get(&self, problem: usize) -> std::result::Result<Planned<'_>, &PlanFailure> {
+    /// seeds. Panics past the last problem.
+    pub fn at(&self, problem: usize) -> std::result::Result<Planned<'_>, &PlanFailure> {
         match self.best(problem) {
             Some(item) => Ok(self.seed(item)),
             None => Err(self.failures[problem]
@@ -546,17 +540,21 @@ impl PlanResult {
         }
     }
 
-    /// Each problem's answer, in order, as [`PlanResult::get`] gives it.
+    /// Each problem's answer, in order, as [`PlanResult::at`] gives it.
     pub fn iter(
         &self,
     ) -> impl ExactSizeIterator<Item = std::result::Result<Planned<'_>, &PlanFailure>> {
-        (0..self.len()).map(|problem| self.get(problem))
+        (0..self.problems()).map(|problem| self.at(problem))
     }
 
     /// Every seed of problem `problem`, in order: the searched path, then the optimized ones.
     /// Panics past the last problem.
     pub fn seeds(&self, problem: usize) -> impl ExactSizeIterator<Item = Planned<'_>> {
-        assert!(problem < self.len(), "problem {problem} of {}", self.len());
+        assert!(
+            problem < self.problems(),
+            "problem {problem} of {}",
+            self.problems()
+        );
         (problem * self.seeds..(problem + 1) * self.seeds).map(|item| self.seed(item))
     }
 
@@ -609,9 +607,9 @@ impl PlanResult {
 
 /// Plans a collision-free path for each problem, all in one batch: a search, shortcuts and
 /// smoothing, then a B-spline fitted along it and checked; with [`PlanOptions::seeds`], trajectory
-/// optimization too. [`PlanResult::get`] gives each problem's shortest path, or why it has none. Problems that
-/// hold an object ([`PlanProblem::holding`]) run as a batch for each object and grasp, in parallel,
-/// on the device's hardware; `device` must not hold one in that hand already.
+/// optimization too. [`PlanResult::at`] gives each problem's shortest path, or why it has none.
+/// Problems that hold an object ([`PlanProblem::holding`]) run as a batch for each object and
+/// grasp, in parallel, on the device's hardware; `device` must not hold one in that hand already.
 pub fn plan(
     device: &Device,
     worlds: &Worlds,

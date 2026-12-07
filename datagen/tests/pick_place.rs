@@ -328,7 +328,7 @@ fn a_box_is_neither_lifted_nor_lowered_into_a_ledge_nor_set_down_into_a_slab() {
             ..Pick::new(robot.default_q(), ObstacleId(1), grasps.clone())
         };
         let picked = batchplan::pick(&cpu, &uploaded, &[pick], &o).unwrap();
-        let up = match picked.get(0) {
+        let up = match &picked[0] {
             Ok(plans) => &plans[0],
             Err(why) => return why.step(),
         };
@@ -345,7 +345,7 @@ fn a_box_is_neither_lifted_nor_lowered_into_a_ledge_nor_set_down_into_a_slab() {
             )
         };
         let placed = batchplan::place(&cpu, &uploaded, &[down], &o).unwrap();
-        placed.get(0).unwrap_err().step()
+        placed[0].as_ref().unwrap_err().step()
     });
     let lifted_lowered_released = [TaskStep::Depart, TaskStep::Approach, TaskStep::Reach];
     assert_eq!(stops.collect::<Vec<_>>(), lifted_lowered_released);

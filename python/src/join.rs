@@ -182,30 +182,7 @@ value_class! {
     }
 }
 
-/// What `join` did with each sequence: one answer per sequence, `result[i]`, in the order given,
-/// a `Joined`.
-#[pyclass(module = "batchplan", frozen, sequence)]
-pub(crate) struct JoinResult {
-    joined: Py<PyTuple>,
-}
-
-#[pymethods]
-impl JoinResult {
-    fn __len__(&self, py: Python<'_>) -> usize {
-        self.joined.bind(py).len()
-    }
-
-    /// Sequence `sequence`'s motions as joined.
-    fn __getitem__<'py>(&self, py: Python<'py>, sequence: isize) -> PyResult<Bound<'py, PyAny>> {
-        self.joined.bind(py).as_any().get_item(sequence)
-    }
-
-    fn __repr__(&self, py: Python<'_>) -> String {
-        format!("JoinResult({} sequences)", self.joined.bind(py).len())
-    }
-}
-
-/// One sequence's motions as joined (`JoinResult[i]`): one rest-to-rest path (control points
+/// One sequence's motions as joined (`join(..)[i]`): one rest-to-rest path (control points
 /// `(points, dof)`, for `Trajectory`) for each stretch the robot moves without stopping, in order,
 /// every join blended giving one path and every stop starting another (`paths`); and per join, the
 /// radius its blend turns within (meters), no more than its `Sequence.blends` radius, or `None`
@@ -228,10 +205,10 @@ impl Joined {
 }
 
 /// Joins each sequence's motions into one path that passes each join without stopping, within the
-/// blend radius of it, where that is sooner and collision-free in the sequence's world. Sequences
-/// run on the device's threads; those that hold an object run as a batch for each object and
-/// grasp, on a device holding it, and `device` must not hold one in that hand already.
-/// `JoinOptions()` if not given.
+/// blend radius of it, where that is sooner and collision-free in the sequence's world: a list of
+/// one `Joined` per sequence, in order. Sequences run on the device's threads; those that hold an
+/// object run as a batch for each object and grasp, on a device holding it, and `device` must not
+/// hold one in that hand already. `JoinOptions()` if not given.
 #[pyfunction]
 #[pyo3(signature = (device, worlds, sequences, options = None))]
 pub(crate) fn join(
@@ -240,7 +217,7 @@ pub(crate) fn join(
     worlds: &Worlds,
     sequences: &Bound<'_, PyAny>,
     options: Option<&JoinOptions>,
-) -> PyResult<JoinResult> {
+) -> PyResult<Vec<Joined>> {
     let sequences = field::items(sequences)?.into_iter().map(|s| {
         let s = s.cast::<Sequence>()?;
         Ok(s.get().inner.clone())
@@ -254,19 +231,16 @@ pub(crate) fn join(
     let joined = result.iter().map(|joined| {
         let blends = joined.blends.iter().map(|b| b.map(field::shortest));
         Ok(Joined {
-            paths: Sequence::shaped(py, joined.paths, dof)?.unbind(),
+            paths: Sequence::shaped(py, &joined.paths, dof)?.unbind(),
             blends: PyTuple::new(py, blends)?.unbind(),
         })
     });
-    Ok(JoinResult {
-        joined: PyTuple::new(py, joined.collect::<PyResult<Vec<_>>>()?)?.unbind(),
-    })
+    joined.collect()
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Sequence>()?;
     m.add_class::<JoinOptions>()?;
-    m.add_class::<JoinResult>()?;
     m.add_class::<Joined>()?;
     m.add_function(wrap_pyfunction!(join, m)?)?;
     Ok(())

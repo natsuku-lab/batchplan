@@ -57,16 +57,16 @@ fn plans_say_which_end_collides_and_with_what() {
         let result = batchplan::plan(&d, &worlds, &problems, &PlanOptions::default()).unwrap();
         let name = d.name();
         assert!(
-            matches!(result.get(0), Err(PlanFailure::StartCollides { contacts }) if hand_in(contacts, ObstacleId(0))),
+            matches!(result.at(0), Err(PlanFailure::StartCollides { contacts }) if hand_in(contacts, ObstacleId(0))),
             "{name}: {:?}",
-            result.get(0).err()
+            result.at(0).err()
         );
         assert!(
-            matches!(result.get(1), Err(PlanFailure::GoalCollides { contacts }) if hand_in(contacts, ObstacleId(0))),
+            matches!(result.at(1), Err(PlanFailure::GoalCollides { contacts }) if hand_in(contacts, ObstacleId(0))),
             "{name}: {:?}",
-            result.get(1).err()
+            result.at(1).err()
         );
-        assert!(result.get(2).is_ok(), "{name}: the free reach is solved");
+        assert!(result.at(2).is_ok(), "{name}: the free reach is solved");
         let said: Vec<Option<PlanFailure>> = result.iter().map(|a| a.err().cloned()).collect();
         match &failures {
             None => failures = Some(said),
@@ -114,7 +114,7 @@ fn plans_say_whether_the_search_the_spline_or_the_time_ran_out() {
             result.iter().map(Result::err).collect::<Vec<_>>()
         );
         assert!(
-            (0..result.len()).all(|p| result.seeds(p).all(|seed| !seed.valid)),
+            (0..problems.len()).all(|p| result.seeds(p).all(|seed| !seed.valid)),
             "{}: a seed was planned or optimized",
             d.name()
         );
@@ -161,7 +161,7 @@ fn plans_say_whether_the_search_the_spline_or_the_time_ran_out() {
         ..PlanProblem::new(start, goal)
     };
     let result = batchplan::plan(&device, &worlds, &[moving], &PlanOptions::default()).unwrap();
-    assert_eq!(result.get(0).err(), Some(&PlanFailure::NoSpline));
+    assert_eq!(result.at(0).err(), Some(&PlanFailure::NoSpline));
 }
 
 #[test]
@@ -226,7 +226,7 @@ fn ik_tells_a_pose_out_of_reach_from_one_reached_only_in_collision() {
             "{name}: {held_off} poses held off by the push"
         );
         assert!(
-            (0..problems.len()).all(|p| result.get(p).is_some() == failures[p].is_none()),
+            (0..problems.len()).all(|p| result.at(p).is_some() == failures[p].is_none()),
             "{name}: a failure for every unsolved problem, and none for the rest"
         );
     }
@@ -290,7 +290,7 @@ fn a_free_solution_found_without_the_push_can_end_a_plan() {
         let unpushed = batchplan::solve_ik(&d, &worlds, problems, &free).unwrap();
         let stopped = pushed.seeds(0).next().unwrap();
         assert!(
-            pushed.get(0).is_none() && stopped.position_error > 0.015,
+            pushed.at(0).is_none() && stopped.position_error > 0.015,
             "the pushed seed stops at least 15 mm short"
         );
         let reached = unpushed.seeds(0).next().unwrap();
@@ -300,7 +300,7 @@ fn a_free_solution_found_without_the_push_can_end_a_plan() {
         );
         let planned = batchplan::plan(&d, &worlds, &goals, &options).unwrap();
         let end = planned
-            .get(0)
+            .at(0)
             .unwrap_or_else(|why| panic!("free goal: {why}"))
             .path;
         assert!(
@@ -308,10 +308,10 @@ fn a_free_solution_found_without_the_push_can_end_a_plan() {
             "the path ends within tolerance of the target"
         );
         assert!(
-            matches!(planned.get(1), Err(PlanFailure::GoalUnreachable { hands })
+            matches!(planned.at(1), Err(PlanFailure::GoalUnreachable { hands })
                 if hands.len() == 1 && hands[0].converged),
             "the free end breaches the constraint: {:?}",
-            planned.get(1).err()
+            planned.at(1).err()
         );
         let why = batchplan::ik::failures(&d, &worlds, problems, &pushed, &o).unwrap();
         let Some(IkFailure::ReachedWithoutPush {
@@ -381,7 +381,7 @@ fn a_pose_out_of_reach_names_the_hand_that_misses_and_by_how_far() {
             ..IkProblem::new(right)
         };
         let solved = batchplan::solve_ik(&cpu, &empty, &[alone], &IkOptions::default()).unwrap();
-        if solved.get(0).is_some() {
+        if solved.at(0).is_some() {
             rights.push((right, offset));
         }
     }
@@ -708,7 +708,7 @@ fn ik_meets_its_tolerances_at_the_tool() {
                 );
             }
             let failure = &batchplan::ik::failures(&d, &worlds, problems, &result, &o).unwrap()[0];
-            let solved = result.get(0).is_some();
+            let solved = result.at(0).is_some();
             assert_eq!(solved, *reached, "{name}, {case}: {failure:?}");
             if !reached {
                 assert!(
@@ -721,7 +721,7 @@ fn ik_meets_its_tolerances_at_the_tool() {
                     ..PlanProblem::new(start.clone(), Goal::Poses(vec![Some(*target)]))
                 };
                 let planned = batchplan::plan(&d, &worlds, &[to], &PlanOptions::default()).unwrap();
-                let failure = planned.get(0).err();
+                let failure = planned.at(0).err();
                 assert!(
                     matches!(failure, Some(PlanFailure::GoalUnreachable { hands })
                         if !hands[0].converged && hands[0].position_error >= o.position_tolerance),

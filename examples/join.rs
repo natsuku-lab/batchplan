@@ -100,13 +100,12 @@ fn main() -> Result<()> {
             tool_offset: None,
             tolerance: None,
         };
-        let result = batchplan::follow(&device, &worlds, &[path], &o)?;
-        let followed = result.get(0);
-        Ok((followed.fraction == 1.0).then(|| followed.path.clone()))
+        let followed = batchplan::follow(&device, &worlds, &[path], &o)?.swap_remove(0);
+        Ok((followed.fraction == 1.0).then_some(followed.path))
     };
     let mut sequences = vec![];
     for k in 0..count {
-        let (Ok(transit), Ok(_)) = (plans.get(k), plans.get(k + 1)) else {
+        let (Ok(transit), Ok(_)) = (plans.at(k), plans.at(k + 1)) else {
             continue;
         };
         let pose = robot.ee_pose(&targets[k], Hand(0));
@@ -123,7 +122,7 @@ fn main() -> Result<()> {
         let end = outward[outward.len() - n..].to_vec();
         let onward = PlanProblem::new(end, targets[k + 1].clone());
         let onward = batchplan::plan(&device, &worlds, &[onward], &PlanOptions::default())?;
-        let Ok(onward) = onward.get(0) else {
+        let Ok(onward) = onward.at(0) else {
             continue;
         };
         sequences.push(vec![transit.path.to_vec(), inward]);
@@ -152,12 +151,12 @@ fn main() -> Result<()> {
         let mut saved: Vec<f32> = joined
             .iter()
             .zip(&apart)
-            .map(|(each, apart)| Ok(1.0 - duration(&robot, each.paths)? / apart))
+            .map(|(each, apart)| Ok(1.0 - duration(&robot, &each.paths)? / apart))
             .collect::<Result<_>>()?;
         saved.sort_by(f32::total_cmp);
         let blended = joined
             .iter()
-            .flat_map(|each| each.blends)
+            .flat_map(|each| &each.blends)
             .filter(|b| b.is_some())
             .count();
         println!(

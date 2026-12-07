@@ -798,7 +798,7 @@ def ik(pair, rng):
         targets.append(tuple(bp.Pose(*pair.frame(name), scalar_first=True) for name in pair.ee))
     problems = [bp.IkProblem(0, poses) for poses in targets]
     result = bp.solve_ik(pair.device, pair.empty, problems)
-    solved = [(index, solutions) for index, solutions in enumerate(result) if solutions]
+    solved = [(index, solutions) for index, solutions in enumerate(result) if solutions is not None]
     worst_p = worst_r = 0.0
     for index, solutions in solved:
         pair.set(solutions.best)
@@ -897,7 +897,7 @@ def plans(pair, rng):
         report.failures.append("no two collision-free configurations among the samples")
         return report
     result = bp.plan(pair.device, worlds, [bp.PlanProblem(0, a, b) for a, b in chosen])
-    planned = [(i, p) for i, p in enumerate(result) if not isinstance(p, bp.PlanFailure)]
+    planned = [(i, p.path) for i, p in enumerate(result) if not isinstance(p, bp.PlanFailure)]
     checked, worst = 0, (0.0, None, None, None)
     for index, path in planned:
         positions = bp.Trajectory(robot, path).sample(SAMPLE_HZ).positions

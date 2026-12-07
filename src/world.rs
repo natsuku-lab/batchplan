@@ -384,6 +384,7 @@ impl World {
         let mut guards = vec![FAR; self.obstacles.len() * links];
         for (k, t) in self.touch.iter().enumerate() {
             for part in &t.links {
+                held::spelled(part, &format!("touch {k}"))?;
                 let name = held::link_of(part);
                 let own = robot.links.iter().position(|l| l.name == name);
                 let link = own

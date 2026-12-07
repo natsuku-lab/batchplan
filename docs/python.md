@@ -38,11 +38,11 @@ down = (1.0, 0.0, 0.0, 0.0)  # half a turn about x, scalar last
 targets = [(0.4, 0.2, 0.3), (0.3, -0.3, 0.4)]
 problems = [bp.PlanProblem(0, robot.default_q, bp.Pose(p, down)) for p in targets]
 plans = bp.plan(device, worlds, problems)  # IK from the start finds where each path ends
-for i, path in enumerate(plans):  # one answer per problem: its path, or why it has none
-    if isinstance(path, bp.PlanFailure):
-        print(f"motion {i}: {path}")
+for i, planned in enumerate(plans):  # one answer per problem: its path, or why it has none
+    if isinstance(planned, bp.PlanFailure):
+        print(f"motion {i}: {planned}")
         continue
-    trajectory = bp.Trajectory(robot, path)
+    trajectory = bp.Trajectory(robot, planned.path)
     samples = trajectory.sample(100.0)  # positions, velocities, accelerations: (samples, dof)
     print(f"motion {i}: {trajectory.duration:.2f} s, {len(samples)} samples")
 ```
@@ -53,7 +53,7 @@ The names are Rust's: `Robot.load`, `Device.upload`, `solve_ik`, `plan`, `pick`,
 
 - **Values are frozen.** Poses, obstacles, worlds, problems and options can't change in place: `options.replace(seeds=4)` returns a copy with a field changed, as Rust's struct update syntax does, `options.check()` raises the `InputError` a call would for them, and `world.without(i)` is Rust's `World::remove` on a copy. Constructors take the fields Rust's `new` does, and any others by keyword: `bp.PlanProblem(0, start, goal, hold=[0])`, `bp.PlanOptions(seeds=2)`. Defaults are Rust's.
 - **Arrays come out read-only.** Configurations and control points `(points, dof)` are NumPy arrays, `float32`; copy one to change it. Anything array-like goes in.
-- **A result is a sequence of answers, one per problem:** `result[i]`, `len(result)`, `for answer in result`. A plan's answer is its path, control points `(points, dof)`, or its `PlanFailure`; IK's an `IkSolutions` (`best`, `nearest(q)`, its solutions as it iterates) or `None`, why being `ik_failures(device, worlds, problems, result)`; a tool path's a `Followed` (`path`, `fraction`, `stopped`); a join's a `Joined`; a task's a tuple of `TaskPlan` or its `TaskFailure`. `result.seeds(i)` lists a plan's or IK's seeds (`Planned`, `IkSeed`).
+- **Answers come one per problem, in order.** `follow`, `join` and the tasks return lists: a `Followed` (`path`, `fraction`, `stopped`) per path, a `Joined` per sequence, and per task a tuple of `TaskPlan` or its `TaskFailure`. A plan's and IK's results are sequences too, `result[i]`, `len(result)`, `for answer in result`, that keep every seed: a plan's answer is a `Planned` (`path` as control points `(points, dof)`, `valid`, `length`) or its `PlanFailure`; IK's an `IkSolutions` (`best`, `nearest(q)`) or `None`, why being `ik_failures(device, worlds, problems, result)`. `result.seeds(i)` lists a plan's or IK's seeds (`Planned`, `IkSeed`).
 - **A name Python reserves ends in an underscore:** `Release.from_(rest)` is Rust's `Release::from(&rest)`.
 - **What Rust calls through its module is in a submodule:** `bp.datagen.demonstrations`, `bp.npy.export`, `bp.lerobot.export`, `bp.sdf.on_shapes`.
 - **Rotations are unit quaternions, scalar last:** `(x, y, z, w)`, as ROS, SciPy and glam order them. For one ordered scalar first, as MuJoCo's `xquat` is, `bp.Pose(position, (w, x, y, z), scalar_first=True)` takes it and `pose.rotation_scalar_first` gives it back.
@@ -181,8 +181,8 @@ robot = bp.Robot.load("assets/ur5e/ur_description/urdf/ur5e.urdf")
 device = bp.Device.cpu(robot)
 free = device.upload([bp.World()])
 goal = [0.5, -1.2, 1.0, -1.4, -1.5, 0.3]
-path = bp.plan(device, free, [bp.PlanProblem(0, robot.default_q, goal)])[0]
-trajectory = bp.Trajectory(robot, path)
+planned = bp.plan(device, free, [bp.PlanProblem(0, robot.default_q, goal)])[0]
+trajectory = bp.Trajectory(robot, planned.path)
 replan = bp.FollowerOptions(keeps=bp.Keeps.Goal)  # a trajectory from `plan`
 follower = bp.Follower(robot, 0, trajectory, 0.0, replan)
 # A box appears where the hand will be halfway along, a tenth of the way in.
@@ -316,7 +316,7 @@ print(f"{len(rests)} rests, the first at {rests[0].pose.position}")
 
 ## Joining motions
 
-`join(device, worlds, sequences, options)` runs each `Sequence`'s motions one after another without stopping where blending is sooner and collision-free, as [planning](planning.md#joining-motions) explains. A `Sequence` takes its paths as control points `(points, dof)` each and a blend radius per join; a `JoinResult` gives, per sequence, a path for each stretch the robot moves without stopping, and the radius each join blended within (`None` where it stops).
+`join(device, worlds, sequences, options)` runs each `Sequence`'s motions one after another without stopping where blending is sooner and collision-free, as [planning](planning.md#joining-motions) explains. A `Sequence` takes its paths as control points `(points, dof)` each and a blend radius per join; it returns a `Joined` per sequence: a path for each stretch the robot moves without stopping (`paths`), and the radius each join blended within (`blends`, `None` where it stops).
 
 ```python
 import batchplan as bp
@@ -326,7 +326,7 @@ device = bp.Device.cpu(robot)
 worlds = device.upload([bp.World()])
 a, b, c = robot.default_q, [0.5, -1.2, 1.0, -1.4, -1.5, 0.3], [1.2, -1.0, 0.8, -1.4, -1.5, 0.3]
 planned = bp.plan(device, worlds, [bp.PlanProblem(0, a, b), bp.PlanProblem(0, b, c)])
-sequence = bp.Sequence(0, [planned[0], planned[1]], [0.05])  # 5 cm about the join
+sequence = bp.Sequence(0, [planned[0].path, planned[1].path], [0.05])  # 5 cm about the join
 joined = bp.join(device, worlds, [sequence])[0]
 for path in joined.paths:  # one where the join blended
     print(f"{bp.Trajectory(robot, path).duration:.2f} s, blended within {joined.blends}")
@@ -378,4 +378,4 @@ Every call lets go of the interpreter while it works, so other Python threads ru
 
 ## What it binds
 
-Robots (`Robot.load`, `from_urdf`, `assemble` from `Part`s, hand frames added as `Frame`s (`RobotOptions.frames`), `attach`, `detach`, `relock`, forward kinematics and spheres, each hand's frame and links (`ee_link`, `hand_chain`, `hand_links`, `finger_links`), the limits configurations are held to (`bounds`, `within`), a hand as a `Gripper` from a `GripperCalibration` with `gripper`, `qualify` as a `Qualification` of `LinkQualification`s, its `SphereBudget` and `IgnoredPair`s, each with an `IgnoreReason` and, with `pair_meshes=True`, its `PairMeshes`; `CollisionModel` with `load`, `save`, `to_json`, `from_json`, `assemble`, and `ignores` and `ignored_pairs` for its pairs that are never checked), obstacles and worlds (`Obstacle.bounds`, a `Bounds` with its corners; `World.load` for MJCF scenes with the `SdfOptions` of their meshes' grids, `World.bodies` for what they move, by name, as `Body`s placed with `at`, `World.without`, `always_touching`), devices (`Device.contacts` as `Contact`s, `Device.evaluate` as an `Evaluation` under `CollisionWeights`, `Device.clearance` as `Clearance`s), IK, planning with hand constraints, timing, tool paths (`follow`), whole tasks (`pick`, `place`, `handover`, `turn` with `Screw`, `pull`, their candidates as `Hold`s and `Release`s or poses, each plan's `cost`, `grasps`, `place_poses`, `handover_poses` with `MeetingOptions`, `handover_grasps`), held objects (`Held`, per problem as `holding`, with a `Grip` for each other hand that holds it too) and live motion (`Follower` with `FollowerOptions` and `Keeps`, its `Tick`s and `FollowStatus`; `servo` with `ServoOptions`, its `ServoStep` and `ServoStatus`). What cameras see (`DepthImage` with `Intrinsics`, `filtered` by a `DepthFilter`, `points` and `robot_mask`; `RobotMask` with `with_shapes` and `with_band`; `SdfGrid` from a mesh, points, a depth image or its values, with its readers; `OccupancyMap` with its `Weighing`, `MapCounts` and every call; `Occlusion`; `Obstacle.from_grid`; `sdf.on_shapes`), grasps of a surface (`grasps_on`, `Surface`, `SurfaceGraspOptions` with `order_for_turn`, `Grasp` with `moment`), rests and falls (`rests_on`, `falls_into`, `rest_failures`, `RestProblem`, `RestOptions`, `Rest`, `Fall`, `RestFailure`, `Blocking`, `Release.from_`), joining motions (`join`, `Sequence`, `JoinOptions`, `JoinResult`), training data (`datagen` with every call, its options, tasks and `Demonstration`s; `npy.export` and `lerobot.export`), `MeshModel` with its `Clearance`s, `Robot.breach` and `Device.contacts_holding`. Left out: `rng::Rng` and `Device::install`, which runs a Rust closure on the device's threads, and the optional crate `batchplan-miru`. OpenUSD files need the library's `usd` feature, which these builds leave out.
+Robots (`Robot.load`, `from_urdf`, `assemble` from `Part`s, hand frames added as `Frame`s (`RobotOptions.frames`), `attach`, `detach`, `relock`, forward kinematics and spheres, each hand's frame and links (`ee_link`, `hand_chain`, `hand_links`, `finger_links`), the limits configurations are held to (`bounds`, `within`), a hand as a `Gripper` from a `GripperCalibration` with `gripper`, `qualify` as a `Qualification` of `LinkQualification`s, its `SphereBudget` and `IgnoredPair`s, each with an `IgnoreReason` and, with `pair_meshes=True`, its `PairMeshes`; `CollisionModel` with `load`, `save`, `to_json`, `from_json`, `assemble`, and `ignores` and `ignored_pairs` for its pairs that are never checked), obstacles and worlds (`Obstacle.bounds`, a `Bounds` with its corners; `World.load` for MJCF scenes with the `SdfOptions` of their meshes' grids, `World.bodies` for what they move, by name, as `Body`s placed with `at`, `World.without`, `always_touching`), devices (`Device.contacts` as `Contact`s, `Device.evaluate` as an `Evaluation` under `CollisionWeights`, `Device.clearance` as `Clearance`s), IK, planning with hand constraints, timing, tool paths (`follow`), whole tasks (`pick`, `place`, `handover`, `turn` with `Screw`, `pull`, their candidates as `Hold`s and `Release`s or poses, each plan's `cost`, `grasps`, `place_poses`, `handover_poses` with `MeetingOptions`, `handover_grasps`), held objects (`Held`, per problem as `holding`, with a `Grip` for each other hand that holds it too) and live motion (`Follower` with `FollowerOptions` and `Keeps`, its `Tick`s and `FollowStatus`; `servo` with `ServoOptions`, its `ServoStep` and `ServoStatus`). What cameras see (`DepthImage` with `Intrinsics`, `filtered` by a `DepthFilter`, `points` and `robot_mask`; `RobotMask` with `with_shapes` and `with_band`; `SdfGrid` from a mesh, points, a depth image or its values, with its readers; `OccupancyMap` with its `Weighing`, `MapCounts` and every call; `Occlusion`; `Obstacle.from_grid`; `sdf.on_shapes`), grasps of a surface (`grasps_on`, `Surface`, `SurfaceGraspOptions` with `order_for_turn`, `Grasp` with `moment`), rests and falls (`rests_on`, `falls_into`, `rest_failures`, `RestProblem`, `RestOptions`, `Rest`, `Fall`, `RestFailure`, `Blocking`, `Release.from_`), joining motions (`join`, `Sequence`, `JoinOptions`, `Joined`), training data (`datagen` with every call, its options, tasks and `Demonstration`s; `npy.export` and `lerobot.export`), `MeshModel` with its `Clearance`s, `Robot.breach` and `Device.contacts_holding`. Left out: `rng::Rng` and `Device::install`, which runs a Rust closure on the device's threads, and the optional crate `batchplan-miru`. OpenUSD files need the library's `usd` feature, which these builds leave out.

@@ -1,6 +1,6 @@
 //! Inverse kinematics.
 
-use pyo3::exceptions::{PyIndexError, PyTypeError};
+use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
@@ -147,9 +147,9 @@ value_class! {
 
 tuple_field!(batchplan::IkProblem);
 
-/// What `solve_ik` found: one answer per problem, `result[i]`, in the order given: an
-/// `IkSolutions`, or `None` where no seed reached the targets collision-free (`ik_failures` says
-/// why). `seeds(i)` says how each seed of problem `i` ended.
+/// What `solve_ik` found: problem `i`'s solutions, `result[i]`, an `IkSolutions`, or `None` where
+/// no seed reached the targets collision-free (why costs another solve: `ik_failures`).
+/// `seeds(i)` says how each seed of problem `i` ended.
 #[pyclass(module = "batchplan", frozen, sequence)]
 pub(crate) struct IkResult {
     pub(crate) result: batchplan::IkResult,
@@ -158,25 +158,20 @@ pub(crate) struct IkResult {
 impl IkResult {
     /// Problem `problem`, counted from the end where negative, as a sequence counts.
     fn problem(&self, problem: isize) -> PyResult<usize> {
-        let n = self.result.len();
-        let from_end = problem.checked_add_unsigned(n).filter(|_| problem < 0);
-        usize::try_from(from_end.unwrap_or(problem))
-            .ok()
-            .filter(|&p| p < n)
-            .ok_or_else(|| PyIndexError::new_err(format!("problem {problem} of {n}")))
+        field::index(problem, self.result.iter().len(), "problem")
     }
 }
 
 #[pymethods]
 impl IkResult {
     fn __len__(&self) -> usize {
-        self.result.len()
+        self.result.iter().len()
     }
 
     /// Problem `problem`'s solutions, or `None` where no seed reached its targets.
     fn __getitem__(slf: &Bound<'_, Self>, problem: isize) -> PyResult<Option<IkSolutions>> {
         let problem = slf.get().problem(problem)?;
-        let solved = slf.get().result.get(problem).is_some();
+        let solved = slf.get().result.at(problem).is_some();
         Ok(solved.then(|| IkSolutions {
             result: slf.clone().unbind(),
             problem,
@@ -201,13 +196,17 @@ impl IkResult {
 
     fn __repr__(&self) -> String {
         let solved = self.result.iter().flatten().count();
-        format!("IkResult({} problems, {solved} solved)", self.result.len())
+        format!(
+            "IkResult({} problems, {solved} solved)",
+            self.result.iter().len()
+        )
     }
 }
 
 /// A problem's solutions (`IkResult[i]`): the configurations of its seeds that reached its
-/// targets within the tolerances, collision-free, in seed order as it iterates.
-#[pyclass(module = "batchplan", frozen, sequence)]
+/// targets within the tolerances, collision-free; `IkResult.seeds(i)` gives each, its `success`
+/// set.
+#[pyclass(module = "batchplan", frozen)]
 pub(crate) struct IkSolutions {
     result: Py<IkResult>,
     problem: usize,
@@ -218,7 +217,7 @@ impl IkSolutions {
         self.result
             .get()
             .result
-            .get(self.problem)
+            .at(self.problem)
             .expect("an `IkSolutions` is made only for a problem that has some")
     }
 }
@@ -241,29 +240,12 @@ impl IkSolutions {
         field::array(py, nearest, &[nearest.len()])
     }
 
-    fn __len__(&self) -> usize {
-        self.of().iter().count()
-    }
-
-    /// Solution `k`, in seed order.
-    fn __getitem__<'py>(&self, py: Python<'py>, k: isize) -> PyResult<Bound<'py, PyAny>> {
-        let solutions = self.of();
-        let n = solutions.iter().count();
-        let from_end = k.checked_add_unsigned(n).filter(|_| k < 0);
-        let index = usize::try_from(from_end.unwrap_or(k))
-            .ok()
-            .filter(|&i| i < n);
-        let q = index
-            .and_then(|i| solutions.iter().nth(i))
-            .ok_or_else(|| PyIndexError::new_err(format!("solution {k} of {n}")))?;
-        field::array(py, q, &[q.len()])
-    }
-
     fn __repr__(&self) -> String {
+        let seeds = self.result.get().result.seeds(self.problem);
+        let solutions = seeds.filter(|seed| seed.success).count();
         format!(
-            "IkSolutions(problem {}, {} solutions)",
-            self.problem,
-            self.__len__()
+            "IkSolutions(problem {}, {solutions} solutions)",
+            self.problem
         )
     }
 }
