@@ -190,10 +190,12 @@ mod guides {
     pub struct Perception;
     #[doc = include_str!("../docs/placing.md")]
     pub struct Placing;
-    #[doc = include_str!("../docs/planning.md")]
-    pub struct Planning;
     #[doc = include_str!("../docs/robots.md")]
     pub struct Robots;
+    #[doc = include_str!("../docs/tasks.md")]
+    pub struct Tasks;
+    #[doc = include_str!("../docs/tool-paths.md")]
+    pub struct ToolPaths;
     #[doc = include_str!("../docs/turning.md")]
     pub struct Turning;
 }

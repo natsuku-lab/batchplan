@@ -65,7 +65,7 @@ The names are Rust's: `Robot.load`, `Device.upload`, `solve_ik`, `plan`, `pick`,
 
 ## Picking up and setting down
 
-A whole task in one call, as [planning](planning.md#picking-up-and-setting-down) explains:
+A whole task in one call, as [planning](tasks.md#picking-up-and-setting-down) explains:
 
 ```python
 import batchplan as bp
@@ -178,7 +178,7 @@ A hand whose fingers point another way in its frame, as a site with x along the 
 
 ## Live motion
 
-A `Follower` runs a trajectory while the world changes, as [live motion](planning.md#live-motion) explains. Each `tick(device, worlds, now, measured=None)` returns a `Tick`: the `JointState` to command and a `FollowStatus` (`Following`, `Replanned`, `Stopping`, `Collides`, `Arrived`, `Blocked` or `Reanchored`). `Keeps` is an enum: a follower keeps its trajectory's path unless given `bp.FollowerOptions(keeps=bp.Keeps.Goal)`, for a trajectory from `plan` alone. The tick checks the rest of the motion against the worlds it is given. When the scene changes, upload the worlds again and pass the new ones to the next tick. A tick that replans takes up to `FollowerOptions.budget` (50 ms) and lets go of the interpreter meanwhile. Times are seconds in single precision: count them from a recent origin, as `time.monotonic() - t0`, since they hold a millisecond only below about 16,000 s (4.5 h); from `time.time()` the commanded state stops moving. A follower is ticked from one thread at a time: ticks from other threads wait their turn, and so do its `trajectory` and `began`, which read it. A follower whose tick panicked raises `RuntimeError`, not a `bp.Error`, from then on.
+A `Follower` runs a trajectory while the world changes, as [live motion](live.md#live-motion) explains. Each `tick(device, worlds, now, measured=None)` returns a `Tick`: the `JointState` to command and a `FollowStatus` (`Following`, `Replanned`, `Stopping`, `Collides`, `Arrived`, `Blocked` or `Reanchored`). `Keeps` is an enum: a follower keeps its trajectory's path unless given `bp.FollowerOptions(keeps=bp.Keeps.Goal)`, for a trajectory from `plan` alone. The tick checks the rest of the motion against the worlds it is given. When the scene changes, upload the worlds again and pass the new ones to the next tick. A tick that replans takes up to `FollowerOptions.budget` (50 ms) and lets go of the interpreter meanwhile. Times are seconds in single precision: count them from a recent origin, as `time.monotonic() - t0`, since they hold a millisecond only below about 16,000 s (4.5 h); from `time.time()` the commanded state stops moving. A follower is ticked from one thread at a time: ticks from other threads wait their turn, and so do its `trajectory` and `began`, which read it. A follower whose tick panicked raises `RuntimeError`, not a `bp.Error`, from then on.
 
 ```python
 import batchplan as bp
@@ -322,7 +322,7 @@ print(f"{len(rests)} rests, the first at {rests[0].pose.position}")
 
 ## Joining motions
 
-`join(device, worlds, sequences, options)` runs each `Sequence`'s motions one after another without stopping where blending is sooner and collision-free, as [planning](planning.md#joining-motions) explains. A `Sequence` takes its paths as control points `(points, dof)` each and a blend radius per join; it returns a `Joined` per sequence: a path for each stretch the robot moves without stopping (`paths`), and the radius each join blended within (`blends`, `None` where it stops).
+`join(device, worlds, sequences, options)` runs each `Sequence`'s motions one after another without stopping where blending is sooner and collision-free, as [planning](tool-paths.md#joining-motions) explains. A `Sequence` takes its paths as control points `(points, dof)` each and a blend radius per join; it returns a `Joined` per sequence: a path for each stretch the robot moves without stopping (`paths`), and the radius each join blended within (`blends`, `None` where it stops).
 
 ```python
 import batchplan as bp

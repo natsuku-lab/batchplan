@@ -1,6 +1,6 @@
 # Grasps
 
-A pick takes its grasps as `Hold`s, each a pose of the hand in the picked object's frame ([picking up and setting down](planning.md#picking-up-and-setting-down)). `grasps` proposes them for a box, ball, cylinder or capsule; `grasps_on` finds them for any shape from what cameras see of it. Both take the hand as a `Gripper`. Each option and its default is in the [API](api.md) and the rustdoc.
+A pick takes its grasps as `Hold`s, each a pose of the hand in the picked object's frame ([picking up and setting down](tasks.md#picking-up-and-setting-down)). `grasps` proposes them for a box, ball, cylinder or capsule; `grasps_on` finds them for any shape from what cameras see of it. Both take the hand as a `Gripper`. Each option and its default is in the [API](api.md) and the rustdoc.
 
 ```rust,no_run
 use std::collections::HashMap;
@@ -63,7 +63,7 @@ A grasp closes on two patches of surface that face apart, within the gripper's c
 
 - **The surface.** `Surface::from_depth(&device, &image, &object, robot_mask, radius)` reads one image, `object` flagging the thing's pixels (a segmentation; empty for all), and `surface.join(other)` adds a view. `Surface::from_points` takes a cloud seen from one place and `Surface::from_shapes` known shapes. Keep the readings that are not the object's: the hand is kept clear of them.
 - **`floor`** at the top of what the object stands on keeps the hand's frame and open fingertips over it. What no camera saw, as the shadow under a flared rim, the hand's check cannot know.
-- **A carried thing.** `surface.moved(by)` is what was seen of a thing, moved to where a hand has carried it ([onto what another hand holds](planning.md#onto-what-another-hand-holds)); its grasps are near the original's, not equal, as the search reads cells fixed in the surface's frame.
+- **A carried thing.** `surface.moved(by)` is what was seen of a thing, moved to where a hand has carried it ([onto what another hand holds](tasks.md#onto-what-another-hand-holds)); its grasps are near the original's, not equal, as the search reads cells fixed in the surface's frame.
 
 A surface's grasps are the same alone, among others and on either device ([timings](benchmarks.md#grasps-of-a-surface)).
 
@@ -71,14 +71,14 @@ A surface's grasps are the same alone, among others and on either device ([timin
 
 A bowl seen from above shows its rim and inner wall, not its outer wall. `shell` (on by default) closes across such a wall where rays went past it, so `width()` is the most the wall can be and the `Grasp` is `one_sided`: judge it by something other than its width.
 
-- **How thick.** LIBERO's bowl, its flared wall 3 mm thick, seen from 40 cm above, is grasped 5.5 to 11.5 mm wide at its rim ([timings](benchmarks.md#grasps-of-a-surface)): `shell: Some(0.015)` suits it, and 4 mm finds nothing.
+- **How thick.** LIBERO's bowl, its flared wall 3 mm thick, seen from 40 cm above in the M4 Pro run, is grasped 5.5 to 11.5 mm wide at its rim ([timings](benchmarks.md#grasps-of-a-surface)): `shell: Some(0.015)` suits it, and 4 mm finds nothing.
 - **When to turn it off.** The evidence is each point's `seen_from`, and `Surface::from_points` takes a cloud as seen from one place: a cloud fused from several views needs `shell: None`, which closes only on patches seen from both sides.
 
 One-sided grasps come after those of two seen patches.
 
 ## Fingers that come in narrower
 
-Open fingers beside a drawer's wall or a neighbour are in it. `narrow: true`, for jaws that slide (`gripper.sliding()`), checks each grasp at `gripper.openings()` and gives it the `opening` that keeps the fingers farthest from what is not the object's: it moves no grasp the open hand has and adds those only narrower fingers clear. Lock the fingers there for the pick with `Hold::new(pose, grasp.opening, &gripper)` ([finger openings](#finger-openings)). It costs 30% more time for the Panda's hand on a bowl beside a wall ([timings](benchmarks.md#grasps-of-a-surface)).
+Open fingers beside a drawer's wall or a neighbour are in it. `narrow: true`, for jaws that slide (`gripper.sliding()`), checks each grasp at `gripper.openings()` and gives it the `opening` that keeps the fingers farthest from what is not the object's: it moves no grasp the open hand has and adds those only narrower fingers clear. Lock the fingers there for the pick with `Hold::new(pose, grasp.opening, &gripper)` ([finger openings](#finger-openings)). On the M4 Pro, checking narrower openings for the Panda beside the bowl’s wall took 8.2 ms versus 6.3 ms with the fingers open ([timings](benchmarks.md#grasps-of-a-surface)).
 
 ## Room a planner needs
 
@@ -94,7 +94,7 @@ Per surface, every pair of patches from `turns` directions about its line, both 
 
 ## Using them in a pick
 
-Bring each pose into the picked obstacle's frame and hold it at its opening, as the example does. Where any grip will do and the next motion depends on how the object sits in the hand, give each hold `cost: grasp.unseen_span()`, which puts two seen contacts first. For a grip near a point, keep the cost 0 and the order. Pass every grasp and set `Pick::enough` ([how many will do](planning.md#costs-and-how-many-will-do)).
+Bring each pose into the picked obstacle's frame and hold it at its opening, as the example does. Where any grip will do and the next motion depends on how the object sits in the hand, give each hold `cost: grasp.unseen_span()`, which puts two seen contacts first. For a grip near a point, keep the cost 0 and the order. Pass every grasp and set `Pick::enough` ([how many will do](tasks.md#costs-and-how-many-will-do)).
 
 ## Finger openings
 

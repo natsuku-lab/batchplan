@@ -54,7 +54,7 @@ batchplan builds on stable Rust 1.90 or later (1.96 with `usd`) with no build fl
 
 <img width="1135" height="654" alt="A UR5e at each of many tables drawing a triangle, square, hexagon or star with a pen, every arm planned in one call" src="https://raw.githubusercontent.com/natsuku-lab/batchplan/main/demos/gifs/tool_paths.gif" />
 
-<p align="center"><em>Twenty UR5e arms drawing with a pen, in <a href="docs/planning.md#moving-the-hand-along-a-path">straight lines</a> planned in one call, the pen <a href="docs/perception.md#allowed-contacts">allowed to touch</a> the table and kept under 15 cm/s (<a href="demos/README.md#moving-the-hand-in-straight-lines">demo</a>).</em></p>
+<p align="center"><em>Twenty UR5e arms drawing with a pen, in <a href="docs/tool-paths.md#moving-the-hand-along-a-path">straight lines</a> planned in one call, the pen <a href="docs/perception.md#allowed-contacts">allowed to touch</a> the table and kept under 15 cm/s (<a href="demos/README.md#moving-the-hand-in-straight-lines">demo</a>).</em></p>
 
 ## Quick start
 
@@ -163,7 +163,7 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-`batchplan::place` sets it down again, from where the pick ends ([Picking up and setting down](docs/planning.md#picking-up-and-setting-down)).
+`batchplan::place` sets it down again, from where the pick ends ([Picking up and setting down](docs/tasks.md#picking-up-and-setting-down)).
 
 ### Make a training dataset
 

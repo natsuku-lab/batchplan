@@ -8,7 +8,10 @@ Start with the [README](../README.md)'s quick start. Then read the page for the 
 |---|---|
 | Load a robot, make a device | [`robots.md`](robots.md): file formats, joints, several arms and hands, collision spheres and qualifying them, holding objects, meshes, devices and embedding |
 | Describe the scene | [`perception.md`](perception.md): obstacles, allowed contacts, scene files; distance grids, depth images, masking the robot, fused maps |
-| Solve IK, plan and time a path, move in straight lines, pick and place, hand over, run live | [`planning.md`](planning.md) |
+| Solve IK, plan around obstacles or time a path | [Planning](planning.md) |
+| Trace tool waypoints or blend consecutive paths | [Tool paths](tool-paths.md) |
+| Pick, place or transfer a held object | [Manipulation tasks](tasks.md) |
+| Execute a trajectory in a changing scene or servo to a moving target | [Live motion](live.md) |
 | Grasp what cameras see | [`grasps.md`](grasps.md): the gripper, finger openings, grasps of measured surfaces |
 | Set a thing down | [`placing.md`](placing.md): releases, rests on measured supports, letting go into a container |
 | Turn a knob, draw a drawer | [`turning.md`](turning.md) |

@@ -15,6 +15,7 @@ feature where scripts/check.sh checks it, the same target directory, flags and d
 library alone built apart.
 """
 
+import argparse
 import json
 import os
 import re
@@ -159,6 +160,17 @@ def words(path):
     return count
 
 
+def guide_counts():
+    pages = [ROOT / "README.md"]
+    pages.extend(p for p in sorted((ROOT / "docs").glob("*.md")) if p.name not in NOT_GUIDES)
+    per_page = {p.relative_to(ROOT).as_posix(): words(p) for p in pages}
+    return {
+        "guide_words": sum(per_page.values()),
+        "agents_words": words(ROOT / "AGENTS.md"),
+        "page_words": per_page,
+    }
+
+
 def feature_conditions(code):
     """`cfg(..)`, `cfg!(..)` and `cfg_attr(..)` whose condition names a feature."""
     found = 0
@@ -182,8 +194,6 @@ def static_counts():
             listed = re.search(r"Fields: ((?:`\w+`(?:, )?)+)", text)
             options += len(re.findall(r"`\w+`", listed.group(1))) if listed else 0
     branches = (r"\bif\b", r"=>", r"\bwhile\b", r"\bfor\b[^;{]*?\bin\b")
-    docs = sorted((ROOT / "docs").glob("*.md"))
-    guides = [ROOT / "README.md", *(page for page in docs if page.name not in NOT_GUIDES)]
     return {
         "api_rows": len(rows),
         "public_fields": len(re.findall(r"(?m)^\s*pub \w+\s*:\s", every)),
@@ -194,8 +204,6 @@ def static_counts():
         "feature_cfgs": sum(map(feature_conditions, code)),
         "non_exhaustive": len(re.findall(r"#\[non_exhaustive\]", every)),
         "long_files": sum(1 for f in files if len(f.read_text().splitlines()) > 1000),
-        "guide_words": sum(map(words, guides)),
-        "agents_words": words(ROOT / "AGENTS.md"),
     }
 
 
@@ -249,17 +257,32 @@ def write(counts):
     ]
     for name, what in RULES.items():
         lines += ["", f"# {what}", f"{name} = {counts[name]}"]
+    lines += ["", "[page_words]"]
+    lines.extend(f'"{page}" = {count}' for page, count in counts["page_words"].items())
     BUDGETS.write_text("\n".join(lines) + "\n")
 
 
 def main():
-    counts = static_counts() | clippy_counts()
-    if "--write" in sys.argv:
-        write(counts)
-        return
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--text", action="store_true", help="count only Markdown words")
+    parser.add_argument("--write", action="store_true", help="set budgets to the measured counts")
+    args = parser.parse_args()
     budgets = tomllib.loads(BUDGETS.read_text())
+    counts = guide_counts()
+    if not args.text:
+        counts.update(static_counts() | clippy_counts())
+    if args.write:
+        write(budgets | counts)
+        return
+    pages = counts.pop("page_words")
+    expected = budgets.pop("page_words", {})
     failed = False
-    for name, what in RULES.items():
+    for page in sorted(pages.keys() | expected.keys()):
+        if pages.get(page) != expected.get(page):
+            print(f"budgets: {page}: counted {pages.get(page)}, budget {expected.get(page)}")
+            failed = True
+    for name in counts:
+        what = RULES[name]
         count, budget = counts[name], budgets.get(name)
         if count == budget:
             continue

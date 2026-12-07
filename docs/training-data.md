@@ -1,12 +1,8 @@
 # Training data
 
-The crate `batchplan-data` (library `batchplan_data`, released with batchplan under its version) turns plans into datasets for robot learning: reaches with recoveries, pick-and-place episodes, handovers between two arms and reset states, exported as NumPy arrays or, with its feature `lerobot`, LeRobot v3.0 datasets:
-
-```toml
-[dependencies]
-batchplan = "0.19"
-batchplan-data = { version = "0.19", features = ["lerobot"] }
-```
+The `batchplan-data` crate generates reaches with recoveries, pick-and-place episodes, handovers
+and reset states. Use NumPy export for arrays or enable `lerobot` for LeRobot v3.0 datasets.
+[Add the crate to your project](../datagen/README.md#adding-it).
 
 A reach to one goal, with its recoveries, written as a LeRobot dataset:
 
@@ -38,7 +34,7 @@ Every generator plans as [`plan`](planning.md) does, batched over its tasks, wit
 
 ## Pick-and-place
 
-`datagen::pick_and_place` turns tasks (a box, where to set it down, what it rests on) into episodes: a top-down [`pick`](planning.md#picking-up-and-setting-down) by the first hand, then a `place`, with a second try where one fails (the hand turned half way round, or the box turned onto itself). The hand's IK frame must be the grasp point, z out of the gripper and y along the closing direction, as the Panda's `ee_link`. Each episode records the gripper's opening, the box's pose and a task string.
+`datagen::pick_and_place` turns tasks (a box, where to set it down, what it rests on) into episodes: a top-down [`pick`](tasks.md#picking-up-and-setting-down) by the first hand, then a `place`, with a second try where one fails (the hand turned half way round, or the box turned onto itself). The hand's IK frame must be the grasp point, z out of the gripper and y along the closing direction, as the Panda's `ee_link`. Each episode records the gripper's opening, the box's pose and a task string.
 
 `datagen/examples/datagen.rs` with `--pick-place` completes 492 of 512 random tabletop tasks in 0.21 s on the Radeon 8060S ([measured](benchmarks.md#pick-and-place-episodes)).
 

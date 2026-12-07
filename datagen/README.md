@@ -11,10 +11,12 @@ worlds and problems. Its errors are batchplan's.
 
 ## Adding it
 
+For a project beside a checkout named `batchplan`, use both crates from that checkout.
+
 ```toml
 [dependencies]
-batchplan = "0.19"
-batchplan-data = { version = "0.19", features = ["lerobot"] }
+batchplan = { path = "../batchplan" }
+batchplan-data = { path = "../batchplan/datagen", features = ["lerobot"] }
 ```
 
 The library is `batchplan_data`: the generators are in `batchplan_data::datagen`, the exports in

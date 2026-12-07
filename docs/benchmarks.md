@@ -325,7 +325,7 @@ The budget does not cap what a hand holds: each shape takes what its tolerance t
 
 ## Joining motions
 
-`examples/join.rs` [joins](planning.md#joining-motions) pick-like motions on one arm in free space: a transit planned from home or the last pre-grasp to a random pre-grasp configuration, then the hand's straight move in along its z (5 cm on the reBot, 3 cm on the SO-101); or the straight move back out, then the transit to the next pre-grasp. Each sequence is timed with its motions one after another, and joined. **Runs:** Ryzen AI Max+ 395, 32 threads, three runs, 2026-11-29, 01d4f77, load 16 to 23, the counts the same in each.
+`examples/join.rs` [joins](tool-paths.md#joining-motions) pick-like motions on one arm in free space: a transit planned from home or the last pre-grasp to a random pre-grasp configuration, then the hand's straight move in along its z (5 cm on the reBot, 3 cm on the SO-101); or the straight move back out, then the transit to the next pre-grasp. Each sequence is timed with its motions one after another, and joined. **Runs:** Ryzen AI Max+ 395, 32 threads, three runs, 2026-11-29, 01d4f77, load 16 to 23, the counts the same in each.
 
 | Blend radius | reBot B601-DM, 60 sequences: joined | Sooner, mean (most) | SO-101, 34 sequences: joined | Sooner, mean (most) |
 |---|---|---|---|---|

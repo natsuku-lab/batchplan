@@ -33,7 +33,8 @@ checks `docs/api.md` against the rustdoc with a pinned nightly, `nightly-2026-10
 (`rustup toolchain install "$(scripts/api.py --nightly)" --profile minimal`).
 It also runs [ast-grep](https://ast-grep.github.io)'s rules in `scripts/bool_arguments.yml`,
 `scripts/index_fields.yml` and `scripts/shapes/` (code merged into one home stays there), from the
-Python crate's dev group, `scripts/links.py` for local Markdown links and cited test names, and the budgets below.
+Python crate's dev group. `scripts/links.py` checks local Markdown links and cited test names.
+For documentation edits, `scripts/check.sh --text` runs the text gates without building. `scripts/budgets.py --text --write` recounts the words on each guide and in total.
 
 ## Budgets
 

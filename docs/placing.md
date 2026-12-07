@@ -1,6 +1,6 @@
 # Placing
 
-A place takes where it may let go of what the hand holds as `Release`s ([picking up and setting down](planning.md#picking-up-and-setting-down)). `place_poses` gives a shape's symmetric turns at one spot; `rests_on` finds where it rests on a support cameras see, and `falls_into` where to let it go to fall into a container they see. Each option and its default is in the [API](api.md) and the rustdoc.
+A place takes where it may let go of what the hand holds as `Release`s ([picking up and setting down](tasks.md#picking-up-and-setting-down)). `place_poses` gives a shape's symmetric turns at one spot; `rests_on` finds where it rests on a support cameras see, and `falls_into` where to let it go to fall into a container they see. Each option and its default is in the [API](api.md) and the rustdoc.
 
 ```rust,no_run
 use batchplan::glam::Vec3;
@@ -38,7 +38,7 @@ fn main() -> Result<(), Error> {
 
 ## Releases
 
-A `Release` is the object's `pose` where the hand lets go, how far it `drop`s from there, and a `cost`, as a hold's ([costs](planning.md#costs-and-how-many-will-do)). A plain `Pose` is a release with no drop at cost 0; `Release::from(&rest)` and `Release::from(&fall)` take a rest's or a fall's.
+A `Release` is the object's `pose` where the hand lets go, how far it `drop`s from there, and a `cost`, as a hold's ([costs](tasks.md#costs-and-how-many-will-do)). A plain `Pose` is a release with no drop at cost 0; `Release::from(&rest)` and `Release::from(&fall)` take a rest's or a fall's.
 
 - **Letting go above a rest.** Give the height above it as `drop`. The move away is checked against the object on its way down (`Placed::falling`): check the `Follower` that runs it against those too, the releasing fingers free to touch them. `Placed::object` is where it should land; verify where it settled.
 - **How far the hand opens.** As loaded; `Place::open` names narrower openings for a spot without room ([finger openings](grasps.md#finger-openings)).
@@ -63,7 +63,7 @@ Pass every rest to `Place::releases`: two turns that set the shape down alike (a
 | `RestFailure` | What to try |
 |---|---|
 | `Blocked` | Set it down elsewhere, or flag the point in the way if the object may lie on it. |
-| `Tips` | Ask less `tipping`, or set it down elsewhere. Against a lip or rim a rest may lie in a strip narrower than the spacing: give `RestProblem::near` there. |
+| `Tips` | Choose a steadier support. Against a lip or rim a rest may lie in a strip narrower than the spacing: give `RestProblem::near` there. |
 | `Unheld` | On a slope, give the rotation that lies flat on it, or flag the stop at its foot. |
 | `Unsupported` | Nothing flagged lies under it: flag the support's points. |
 

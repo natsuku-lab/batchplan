@@ -9,6 +9,34 @@
 #   scripts/check.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# What a hand holds is `RobotPart::Held`, never a link's name: the name is spelled once, in its
+# constant in src/held.rs (the changelog keeps the releases that named it).
+if [ "$(git grep -c '"held [b]y hand' -- ':!CHANGELOG.md')" != "src/held.rs:1" ]; then
+  echo "the held link's name, spelled outside its constant:"
+  git grep -n '"held [b]y hand' -- ':!CHANGELOG.md'; exit 1
+fi
+if named=$(git grep -niwE 'miru|batchplan[-_]data|datagen' -- src tests examples); then
+  echo "src, tests, examples: miru or batchplan-data named:"; echo "$named"; exit 1
+fi
+# The repository is public: no committed file holds a home directory's path.
+if paths=$(git grep -naE '/(Users|home)/[A-Za-z]'); then
+  echo "home directories named:"; echo "$paths"; exit 1
+fi
+# A lint is silenced with `expect`. clippy's `allow_attributes` sees outer attributes only, so an
+# inner `allow` and one inside `cfg_attr` are found here; none is exempt.
+if allowed=$(git grep -nE '#!\[allow\(|cfg_attr\(.*allow\(|^[[:space:]]*allow\(' -- '*.rs'); then
+  echo "allow, where expect is the rule:"; echo "$allowed"; exit 1
+fi
+# rustfmt leaves the bodies of the bindings' `value_class!` alone, so their lines are checked here.
+if long=$(grep -n '.\{101,\}' python/src/*.rs); then
+  echo "python/src: lines over 100 columns:"; echo "$long"; exit 1
+fi
+scripts/links.py
+if [[ "${1:-}" == --text ]]; then
+  scripts/budgets.py --text
+  echo "text checks pass"
+  exit 0
+fi
 # As CI sets them; the checks build in a directory of their own, so the flags leave the usual
 # build alone.
 export RUSTFLAGS="-D warnings" RUSTDOCFLAGS="-D warnings"
@@ -49,33 +77,8 @@ fi
 for r in "${shapes[@]}"; do
   uv run --project python --only-group dev ast-grep scan --rule "$r"
 done
-# What a hand holds is `RobotPart::Held`, never a link's name: the name is spelled once, in its
-# constant in src/held.rs (the changelog keeps the releases that named it).
-if [ "$(git grep -c '"held [b]y hand' -- ':!CHANGELOG.md')" != "src/held.rs:1" ]; then
-  echo "the held link's name, spelled outside its constant:"
-  git grep -n '"held [b]y hand' -- ':!CHANGELOG.md'; exit 1
-fi
-# Every link between the Markdown pages reaches its file and heading.
-scripts/links.py
-# The library's size and complexity, and the guides' words, held to scripts/budgets.toml.
-scripts/budgets.py
 # The library never depends on `miru` or `datagen`: no dependency of any kind, and nothing of it
 # names them, by package, library or directory.
 cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; deps = [d["name"] for p in json.load(sys.stdin)["packages"] if p["name"] == "batchplan" for d in p["dependencies"]]; found = [c for c in ("batchplan-miru", "batchplan-data") if c in deps]; sys.exit(f"batchplan depends on {found}" if found else 0)'
-if named=$(git grep -niwE 'miru|batchplan[-_]data|datagen' -- src tests examples); then
-  echo "src, tests, examples: miru or batchplan-data named:"; echo "$named"; exit 1
-fi
-# The repository is public: no committed file holds a home directory's path.
-if paths=$(git grep -naE '/(Users|home)/[A-Za-z]'); then
-  echo "home directories named:"; echo "$paths"; exit 1
-fi
-# A lint is silenced with `expect`. clippy's `allow_attributes` sees outer attributes only, so an
-# inner `allow` and one inside `cfg_attr` are found here; none is exempt.
-if allowed=$(git grep -nE '#!\[allow\(|cfg_attr\(.*allow\(|^[[:space:]]*allow\(' -- '*.rs'); then
-  echo "allow, where expect is the rule:"; echo "$allowed"; exit 1
-fi
-# rustfmt leaves the bodies of the bindings' `value_class!` alone, so their lines are checked here.
-if long=$(grep -n '.\{101,\}' python/src/*.rs); then
-  echo "python/src: lines over 100 columns:"; echo "$long"; exit 1
-fi
+scripts/budgets.py
 echo "every check passes"
