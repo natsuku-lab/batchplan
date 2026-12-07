@@ -215,7 +215,7 @@ def handover(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     o.grip(0, False, allowed)
     o.execute(plan.depart, allowed)
     del o.holds[0]
-    o.holds[1] = (o.measured_hold(plan.held, name), name)
+    o.holds[1] = (o.measured_hold(plan.effect.held, name), name)
     goal = on_table(rng, (0.4, 0.5), (-0.2, -0.1), TABLE_TOP + 0.015, math.pi / 4)
     table = o.world([name]).named(o.support)
     o.place(1, bp.place_poses(held.object, goal, 0), table)
@@ -313,7 +313,7 @@ def carry_long(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     o.grip(0, True, allowed)
     o.grip(1, True, allowed)
     o.execute(plan.depart, allowed)
-    held = plan.held
+    held = plan.effect
     o.holds[0] = (held, "long_box")
     goal = bp.Pose(
         np.asarray(start.position)
@@ -363,7 +363,7 @@ def bin_drop(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     at = np.asarray(o.pose("cube").position)
     floor = TABLE_TOP + 0.008 + 0.02
     # How far from where the place expected it to land.
-    result.position_error = distance(o.pose("cube"), plan.placed.pose)
+    result.position_error = distance(o.pose("cube"), plan.effect.object.pose)
     result.notes["cube over the bin's floor (mm)"] = round(float(at[2] - floor) * 1e3, 1)
     inside = bool(np.all(np.abs(at[:2] - middle[:2]) < 0.062 - 0.02))
     return inside and abs(at[2] - floor) < 0.005

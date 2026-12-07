@@ -26,8 +26,8 @@ rule:
       - kind: enum_item
         has:
           field: name
-          regex: '^(IkFailure|PlanFailure|ToolPathStop|RestFailure|FollowStatus|ServoStatus|TaskStep|Contact|RobotPart|WorldPart)$'
+          regex: '^(IkFailure|PlanFailure|ToolPathStop|RestFailure|FollowStatus|ServoStatus|TaskStep|CandidateStop|Contact|RobotPart|WorldPart)$'
       - kind: struct_item
         has:
           field: name
-          regex: '^(CandidateStop|TaskFailure)$'
+          regex: '^(TaskFailure)$'

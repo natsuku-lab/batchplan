@@ -9,11 +9,11 @@ use std::f32::consts::{FRAC_PI_2, PI};
 
 use batchplan::rng::Rng;
 use batchplan::{
-    AttachedObject, CollisionWeights, Device, Error, GripperCalibration, Hand, HandConstraint,
-    Held, IkOptions, IkProblem, IkResult, IkSeed, JointState, Obstacle, ObstacleId, Place,
-    PlanOptions, PlanProblem, Pose, Pull, RestOptions, RestProblem, Robot, RobotOptions, SdfGrid,
-    Sequence, Shape, SphereOptions, StartMotion, Surface, SurfaceGraspOptions, TaskOptions, Timing,
-    ToolPathOptions, Touch, Trajectory, Turn, World, WorldId, WorldPart,
+    Articulate, AttachedObject, CollisionWeights, Device, Error, GripperCalibration, Hand,
+    HandConstraint, Held, IkOptions, IkProblem, IkResult, IkSeed, JointState, Obstacle, ObstacleId,
+    Place, PlanOptions, PlanProblem, Pose, RestOptions, RestProblem, Robot, RobotOptions, Screw,
+    SdfGrid, Sequence, Shape, SphereOptions, StartMotion, Stroke, Surface, SurfaceGraspOptions,
+    TaskOptions, Timing, ToolPathOptions, Touch, Trajectory, World, WorldId, WorldPart,
 };
 use glam::{Quat, Vec3};
 
@@ -450,15 +450,37 @@ fn malformed_batches_are_errors_on_every_device() {
         let knobs = d.upload(&[World::new(vec![knob])]).unwrap();
         let above = Pose::new(Vec3::new(0.0, 0.0, 0.005), Quat::from_rotation_x(PI));
         let tasks = TaskOptions::default();
-        let turn = |angle| Turn::new(q.as_slice(), ObstacleId(0), vec![above], angle);
-        batchplan::turn(&d, &knobs, &[turn(FRAC_PI_2)], &tasks).expect("a quarter turn");
-        let turned = batchplan::turn(&d, &knobs, &[turn(1e13)], &tasks);
+        let moved = |stroke| Articulate::new(q.as_slice(), ObstacleId(0), vec![above], stroke);
+        let turn = |screw, angle| {
+            moved(Stroke::Turn {
+                screw,
+                angle,
+                support: vec![],
+                stays: false,
+            })
+        };
+        batchplan::articulate(&d, &knobs, &[turn(None, FRAC_PI_2)], &tasks)
+            .expect("a quarter turn");
+        let turned = batchplan::articulate(&d, &knobs, &[turn(None, 1e13)], &tasks);
         assert!(input(turned.map(|_| ())), "{name}: a turn of 1e13 rad");
-        let pull =
-            |distance| Pull::new(q.as_slice(), ObstacleId(0), vec![above], Vec3::Z, distance);
-        batchplan::pull(&d, &knobs, &[pull(0.05)], &tasks).expect("a pull of 5 cm");
+        let aside = turn(
+            Some(Screw::about(Vec3::new(1e30, 0.0, 0.0), Vec3::Z)),
+            FRAC_PI_2,
+        );
+        let turned = batchplan::articulate(&d, &knobs, &[aside], &tasks);
+        assert!(
+            input(turned.map(|_| ())),
+            "{name}: a quarter turn around an axis 1e30 m away"
+        );
+        let pull = |distance| {
+            moved(Stroke::Pull {
+                direction: Vec3::Z,
+                distance,
+            })
+        };
+        batchplan::articulate(&d, &knobs, &[pull(0.05)], &tasks).expect("a pull of 5 cm");
         let far = pull(f32::MAX);
-        let pulled = batchplan::pull(&d, &knobs, &[far], &tasks);
+        let pulled = batchplan::articulate(&d, &knobs, &[far], &tasks);
         assert!(input(pulled.map(|_| ())), "{name}: a pull of f32::MAX m");
     }
     // A breach of a hand's constraint is read within IK's precision: a hand pinned level turned

@@ -51,8 +51,8 @@ pub struct TurnGrip {
 pub struct TurnGroup {
     /// In the order to try them.
     pub grips: Vec<TurnGrip>,
-    /// What to plan the group with (`Turn::enough`): `Some(1)` where its order is a preference,
-    /// `None` where its grips are alike and the quickest should win.
+    /// What to plan the group with (`Articulate::enough`): `Some(1)` where its order is a
+    /// preference, `None` where its grips are alike and the quickest should win.
     pub enough: Option<usize>,
 }
 

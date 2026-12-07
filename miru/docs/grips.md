@@ -28,7 +28,7 @@ fn draw(
     seen: &Observed, device: &Device, gripper: &Gripper, id: u32,
     q: &[f32], grasps: &[Grasp], point: Vec3, outward: Vec3, distance: f32,
     mounted: &[(ObstacleId, Touch)], should_stop: impl FnMut() -> bool,
-) -> Result<GripOutcome, batchplan::Error> {
+) -> Result<GripOutcome<Option<batchplan::Obstacle>>, batchplan::Error> {
     let step = Step { at: &[q], ..Step::default() };
     let prepared = seen.grip_worlds(device, &step, gripper, id)?;
     let search = GripSearch { target: Some(GripTarget::Point(point)), ..GripSearch::default() };
@@ -57,13 +57,13 @@ fn draw(
 
 `kept.turn_grips(&device, id, &gripper, up, &shape_options, &surface_options)?` proposes grips to
 turn a control, `up` being its outward normal. It gives groups to plan in order with batchplan's
-`turn`, each with its `enough`: a raised bar over a round face where the readings show one,
+`articulate`, a `Stroke::Turn` each, with its `enough`: a raised bar over a round face where the readings show one,
 then grips from above the fitted shape, then grasps of the measured surface. It also gives the
 screw to turn about.
 
-Plan against `seen.memory.world(&device, &step)?`, with `Turn::object` the obstacle `i` that stands
-for the control (`planned.of[i] == Of::Object(id)`). A grip's pose is in the look's frame, and
-`Turn::grasps` takes it in that obstacle's. With
+Plan against `seen.memory.world(&device, &step)?`, with `Articulate::object` the obstacle `i` that
+stands for the control (`planned.of[i] == Of::Object(id)`). A grip's pose is in the look's frame,
+and `Articulate::grasps` takes it in that obstacle's. With
 `to_object = planned.world[ObstacleId(i)].pose.inverse()`, each grip is
 `Hold::new(to_object.mul_pose(grip.pose), grip.opening, &gripper)`.
 
@@ -102,7 +102,9 @@ start whose holding arm is the same.
 - **None** where the look read nothing of the thing: look again.
 
 ```rust,no_run
-use batchplan::{Device, Held, Place, RestOptions, RestProblem, TaskOptions, TaskPlan, Worlds};
+use batchplan::{
+    Device, Held, Place, Placed, RestOptions, RestProblem, TaskOptions, TaskPlan, Worlds,
+};
 use miru::Kept;
 
 /// The plans that set what `cube` holds on what `plank` holds, object `id` of the look, from
@@ -110,7 +112,7 @@ use miru::Kept;
 fn onto_the_plank(
     kept: &Kept, device: &Device, worlds: &Worlds, id: u32,
     plank: &Held, cube: &Held, start: &[f32],
-) -> Result<Vec<TaskPlan>, batchplan::Error> {
+) -> Result<Vec<TaskPlan<Placed>>, batchplan::Error> {
     let Some(surface) = kept.surface_held(device, id, plank, start)? else {
         return Ok(vec![]); // the look read nothing of it
     };
@@ -166,8 +168,8 @@ one thing, by a handle in each hand:
   leave the objects, `seen.memory.held(hand)` gives the hold for each hand, and each look leaves
   the whole thing out.
 - **Setting it down.** After a place of that hold, `Act::LetGo { id, at, on }` with `at` the
-  pose of the plan's `TaskPlan::placed`: each of the three is among the objects again under its
-  id, where the plan's `placed` and `carried` have them.
+  pose of the plan's `Placed::object`: each of the three is among the objects again under its
+  id, where the plan's `effect.object` and `effect.carried` have them.
 - **One hand lets go.** Let the thing go where it is and pick it as it is held then, in one
   `after`: `Act::LetGo { id, at: held.object_pose(&robot, &q), on: None }`, then `Act::Picked`
   with the same `parts` and the hold without that hand. Where that hand is `held.hand`, the one

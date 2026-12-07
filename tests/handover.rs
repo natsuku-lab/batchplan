@@ -11,10 +11,10 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
 use std::sync::LazyLock;
 
 use batchplan::{
-    CollisionModel, CollisionWeights, Contact, Device, Frame, Gripper, GripperCalibration, Hand,
-    Handover, Held, MeetingOptions, Obstacle, ObstacleId, Pick, Pose, Robot, RobotOptions,
-    RobotPart, Shape, ShapeGraspOptions, SphereOptions, TaskOptions, TaskPlan, TaskStep,
-    ToolPathStop, Trajectory, World, WorldId, WorldPart, Worlds,
+    CandidateStop, CollisionModel, CollisionWeights, Contact, Device, Frame, Gripper,
+    GripperCalibration, Hand, Handed, Handover, Held, MeetingOptions, Obstacle, ObstacleId, Pick,
+    Pose, Robot, RobotOptions, RobotPart, Shape, ShapeGraspOptions, SphereOptions, TaskOptions,
+    TaskPlan, TaskStep, ToolPathStop, Trajectory, World, WorldId, WorldPart, Worlds,
 };
 use glam::{Quat, Vec2, Vec3};
 
@@ -70,7 +70,7 @@ fn picked(device: &Device, half: Vec3) -> (Worlds, Vec<f32>, Held) {
         .swap_remove(0)
         .expect("the bar is picked up")
         .swap_remove(0);
-    (worlds, plan.end().to_vec(), plan.held.unwrap())
+    (worlds, plan.end().to_vec(), plan.effect)
 }
 
 fn configurations(t: &Trajectory) -> impl Iterator<Item = &[f32]> {
@@ -144,7 +144,7 @@ fn a_held_bar_is_passed_to_the_other_arm_each_hand_holding_the_other_still() {
         let result = result.unwrap();
         let plans = result[0].as_ref().unwrap_or_else(|f| panic!("{name}: {f}"));
         assert!(plans.len() > 1, "{name}: {} plans", plans.len());
-        let durations: Vec<f32> = plans.iter().map(TaskPlan::duration).collect();
+        let durations: Vec<f32> = plans.iter().map(TaskPlan::<Handed>::duration).collect();
         assert!(
             durations.is_sorted(),
             "{name}: quickest first, {durations:?}"
@@ -154,8 +154,8 @@ fn a_held_bar_is_passed_to_the_other_arm_each_hand_holding_the_other_still() {
                 task.meetings[plan.candidate / task.grasps.len()],
                 task.grasps[plan.candidate % task.grasps.len()],
             );
-            assert_eq!(plan.meeting, Some(meeting), "{name}");
-            let taken = plan.held.as_ref().unwrap();
+            assert_eq!(plan.effect.meeting, meeting, "{name}");
+            let taken = &plan.effect.held;
             assert_eq!((taken.hand, taken.grasp), (Hand(1), grasp), "{name}");
             assert_eq!(taken.object, held.object, "{name}");
             assert_eq!(taken.spheres, spheres, "{name}");
@@ -223,11 +223,11 @@ fn hands_that_cannot_meet_say_where_and_why() {
             Contact::SelfCollision { parts: [a, b], .. } => left(a) != left(b),
             Contact::World { .. } => false,
         };
-        let between = (failure.candidates.iter()).flat_map(|c| common::collided(c.why.as_ref()));
+        let between = (failure.candidates.iter()).flat_map(CandidateStop::contacts);
         assert!(between.filter(|c| both(c)).count() > 0, "{name}: {failure}");
         let past = &failure.candidates[(task.meetings.len() - 1) * task.grasps.len()..];
         for stop in past {
-            let Some(ToolPathStop::Unreachable { hands, .. }) = &stop.why else {
+            let CandidateStop::Reach(ToolPathStop::Unreachable { hands, .. }) = stop else {
                 panic!("{name}: the meeting is out of the giver's reach: {stop:?}");
             };
             let [giver, taker] = &hands[..] else {
@@ -276,8 +276,8 @@ fn tasks_together_plan_as_each_alone_and_the_giver_leaves_under_the_cap() {
         assert_eq!(together.len(), alone.len(), "task {k}");
         for (a, b) in together.iter().zip(alone) {
             assert_eq!(
-                (a.candidate, a.meeting),
-                (b.candidate, b.meeting),
+                (a.candidate, a.effect.meeting),
+                (b.candidate, b.effect.meeting),
                 "task {k}"
             );
             assert_eq!(
@@ -286,7 +286,7 @@ fn tasks_together_plan_as_each_alone_and_the_giver_leaves_under_the_cap() {
             );
             assert_eq!(a.depart.control_points, b.depart.control_points, "task {k}");
             let meeting = task.meetings[a.candidate / task.grasps.len()];
-            assert_eq!(a.meeting, Some(meeting), "task {k}");
+            assert_eq!(a.effect.meeting, meeting, "task {k}");
         }
     }
     let plan = &both[0].as_ref().unwrap()[0];
@@ -557,8 +557,8 @@ fn what_rides_on_a_held_thing_stands_on_it_at_the_meeting() {
     let failure = result[0].as_ref();
     let failure = failure.expect_err("a finger closes where the ball rides");
     let against = (failure.candidates.iter()).any(|c| {
-        c.step == TaskStep::Reach
-            && (common::collided(c.why.as_ref()).iter()).any(|contact| {
+        c.step() == TaskStep::Reach
+            && (c.contacts().iter()).any(|contact| {
                 matches!(
                     contact,
                     Contact::World {
@@ -570,7 +570,7 @@ fn what_rides_on_a_held_thing_stands_on_it_at_the_meeting() {
     });
     assert!(against, "{failure}");
     let plans = result[1].as_deref();
-    let count = plans.map(<[TaskPlan]>::len);
+    let count = plans.map(<[TaskPlan<Handed>]>::len);
     assert!(
         count.is_ok_and(|count| count > 0),
         "by the other grasp: {:?}",
@@ -579,7 +579,7 @@ fn what_rides_on_a_held_thing_stands_on_it_at_the_meeting() {
     // And it passes to the taker with the bar: every plan's hold of the bar carries it, in the
     // bar's frame as the giver's did.
     for plan in plans.unwrap() {
-        let taken = plan.held.as_ref().expect("the taker holds the bar");
+        let taken = &plan.effect.held;
         assert_eq!(taken.carries, carrying.carries);
     }
 }
@@ -653,7 +653,7 @@ fn a_box_picked_from_above_is_passed_side_on_where_no_hand_reaches_under_it() {
         .swap_remove(0)
         .expect("the box is picked up")
         .swap_remove(0);
-    let (start, held) = (plan.end().to_vec(), plan.held.unwrap());
+    let (start, held) = (plan.end().to_vec(), plan.effect);
     let points = |pose: Pose| pose.rotation * Vec3::Z;
     assert!(
         points(robot.ee_pose(&start, Hand(0))).z < -0.99,

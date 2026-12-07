@@ -1,12 +1,12 @@
-//! Turning things about a line (`turn`): a knob, a bar standing proud of a round dial, seen by two
-//! depth cameras, its grips taken from what they saw and ordered by the moment they give about its
-//! axis, turned a quarter turn; a cap unscrewed half a turn along its thread; a lever swung 60
-//! degrees about its hinge; a valve's wheel turned 45 degrees by its rim; then 64 knobs in 64
-//! worlds in one call. For each, how many grips, how many get through and where the rest stop, and
-//! the call's time, the quickest of five, and the time to the first plan (`Turn::enough`); for the
-//! knob, how many grips make the turn from the configuration nearest the start against from any IK
-//! finds at the grip, and how many configurations IK finds at a grip. The 64 knobs are turned to
-//! their first plans.
+//! Turning things about a line (`articulate`): a knob, a bar standing proud of a round dial, seen
+//! by two depth cameras, its grips taken from what they saw and ordered by the moment they give
+//! about its axis, turned a quarter turn; a cap unscrewed half a turn along its thread; a lever
+//! swung 60 degrees about its hinge; a valve's wheel turned 45 degrees by its rim; then 64 knobs in
+//! 64 worlds in one call. For each, how many grips, how many get through and where the rest stop,
+//! and the call's time, the quickest of five, and the time to the first plan
+//! (`Articulate::enough`); for the knob, how many grips make the turn from the configuration
+//! nearest the start against from any IK finds at the grip, and how many configurations IK finds
+//! at a grip. The 64 knobs are turned to their first plans.
 //!
 //!   cargo run --release --example turns            # on the CPU
 //!   cargo run --release --example turns -- --gpu   # on the GPU
@@ -21,10 +21,10 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, PI, TAU};
 use anyhow::Result;
 use batchplan::rng::Rng;
 use batchplan::{
-    DepthImage, Device, Gripper, GripperCalibration, Hand, Held, Hold, IkProblem, Intrinsics,
-    Obstacle, ObstacleId, Pose, Robot, Screw, ShapeGraspOptions, Surface, SurfaceGraspOptions,
-    TaskFailure, TaskOptions, TaskPlan, TaskStep, ToolPath, ToolPathOptions, Touch, Turn, World,
-    WorldId, Worlds,
+    Articulate, CandidateStop, DepthImage, Device, Gripper, GripperCalibration, Hand, Held, Hold,
+    IkProblem, Intrinsics, Obstacle, ObstacleId, Pose, Robot, Screw, ShapeGraspOptions, Stroke,
+    Surface, SurfaceGraspOptions, TaskFailure, TaskOptions, TaskPlan, TaskStep, ToolPath,
+    ToolPathOptions, Touch, World, WorldId, Worlds,
 };
 use glam::{Quat, Vec2, Vec3};
 use rayon::prelude::*;
@@ -246,11 +246,13 @@ fn wheel(robot: &Robot) -> Result<Thing> {
 
 /// Where the candidates of `outcomes` that did not get through stopped, counted by step.
 fn stops<'a>(
-    outcomes: impl Iterator<Item = &'a std::result::Result<Vec<TaskPlan>, TaskFailure>>,
+    outcomes: impl Iterator<
+        Item = &'a std::result::Result<Vec<TaskPlan<Option<Obstacle>>>, TaskFailure>,
+    >,
 ) -> String {
     let stops: Vec<TaskStep> = outcomes
         .filter_map(|o| o.as_ref().err())
-        .flat_map(|f| f.candidates.iter().map(|c| c.step))
+        .flat_map(|f| f.candidates.iter().map(CandidateStop::step))
         .collect();
     let steps = [
         (TaskStep::Start, "start"),
@@ -270,9 +272,9 @@ fn stops<'a>(
 /// Each of `tasks`, which `result` answers, with only the grips that did not get through, if any: a
 /// call with them says where each stopped.
 fn the_rest(
-    tasks: &[Turn],
-    result: &[std::result::Result<Vec<TaskPlan>, TaskFailure>],
-) -> Vec<Turn> {
+    tasks: &[Articulate],
+    result: &[std::result::Result<Vec<TaskPlan<Option<Obstacle>>>, TaskFailure>],
+) -> Vec<Articulate> {
     let each = tasks.iter().zip(result.iter()).map(|(t, o)| {
         let through: Vec<usize> = match o {
             Ok(plans) => plans.iter().map(|p| p.candidate).collect(),
@@ -281,7 +283,7 @@ fn the_rest(
         let left: Vec<usize> = (0..t.grasps.len())
             .filter(|g| !through.contains(g))
             .collect();
-        Turn {
+        Articulate {
             grasps: left.iter().map(|&g| t.grasps[g].clone()).collect(),
             ..t.clone()
         }
@@ -411,13 +413,19 @@ fn from_nearest(
 
 /// Each of `things` as a task of a world of its own, by its grips in their order, `enough` plans
 /// of each to do.
-fn tasks_of(robot: &Robot, things: &[Thing], enough: Option<usize>) -> Vec<Turn> {
-    let each = things.iter().enumerate().map(|(w, t)| Turn {
-        screw: Some(t.screw),
-        support: t.support.clone(),
-        enough,
-        world: WorldId(w),
-        ..Turn::new(robot.default_q(), t.object, t.grips.clone(), t.angle)
+fn tasks_of(robot: &Robot, things: &[Thing], enough: Option<usize>) -> Vec<Articulate> {
+    let each = things.iter().enumerate().map(|(w, t)| {
+        let turn = Stroke::Turn {
+            screw: Some(t.screw),
+            angle: t.angle,
+            support: t.support.clone(),
+            stays: false,
+        };
+        Articulate {
+            enough,
+            world: WorldId(w),
+            ..Articulate::new(robot.default_q(), t.object, t.grips.clone(), turn)
+        }
     });
     each.collect()
 }
@@ -435,20 +443,23 @@ fn report(
     let world = thing.world.clone();
     let uploaded: Worlds = device.upload(std::slice::from_ref(&world))?;
     let tasks = tasks_of(robot, std::slice::from_ref(thing), None);
-    let (ms, result) = common::quickest(RUNS, || batchplan::turn(device, &uploaded, &tasks, o));
+    let (ms, result) =
+        common::quickest(RUNS, || batchplan::articulate(device, &uploaded, &tasks, o));
     let result = result?;
     let first = tasks_of(robot, std::slice::from_ref(thing), Some(1));
     let (first_ms, first_plans) =
-        common::quickest(RUNS, || batchplan::turn(device, &uploaded, &first, o));
+        common::quickest(RUNS, || batchplan::articulate(device, &uploaded, &first, o));
     first_plans?;
     // The grips that did not get through, alone, say where each stopped: a task's plans leave
     // the others out.
-    let rest: Vec<Turn> = the_rest(&tasks, &result);
+    let rest: Vec<Articulate> = the_rest(&tasks, &result);
     let stopped = match rest[0].grasps.is_empty() {
         true => None,
-        false => Some(batchplan::turn(device, &uploaded, &rest, o)?),
+        false => Some(batchplan::articulate(device, &uploaded, &rest, o)?),
     };
-    let through = result[0].as_deref().map_or(0, <[TaskPlan]>::len);
+    let through = result[0]
+        .as_deref()
+        .map_or(0, <[TaskPlan<Option<Obstacle>>]>::len);
     println!(
         "  {name}: {} grips, {through} through, the rest stopping at {}: {ms:.1} ms; {first_ms:.1} ms to the first plan",
         tasks[0].grasps.len(),
@@ -481,37 +492,34 @@ fn fixtures(device: &Device) -> Result<()> {
         .iter()
         .map(|g| bar.pose.inverse().mul_pose(g.pose))
         .collect();
-    let pulls = [batchplan::Pull {
+    let by_handle = |stroke| Articulate {
         enough: Some(1),
         approach: options.approach,
-        ..batchplan::Pull::new(
+        ..Articulate::new(
             device.robot().default_q(),
             ObstacleId(2),
             grasped.clone(),
-            Vec3::NEG_X,
-            0.08,
+            stroke,
         )
-    }];
+    };
+    let pulls = [by_handle(Stroke::Pull {
+        direction: Vec3::NEG_X,
+        distance: 0.08,
+    })];
     let hinge = Vec3::new(0.55, -0.16, middle.z);
-    let turns = [Turn {
-        stays: true,
+    let turns = [by_handle(Stroke::Turn {
         screw: Some(Screw::about(hinge, Vec3::Z)),
-        enough: Some(1),
-        approach: options.approach,
-        ..Turn::new(
-            device.robot().default_q(),
-            ObstacleId(2),
-            grasped,
-            FRAC_PI_4,
-        )
-    }];
+        angle: FRAC_PI_4,
+        support: vec![],
+        stays: true,
+    })];
     let worlds = device.upload(&[World::new(scene)])?;
     let o = TaskOptions::default();
-    let pulled = batchplan::pull(device, &worlds, &pulls, &o)?;
+    let pulled = batchplan::articulate(device, &worlds, &pulls, &o)?;
     let draw = pulled[0]
         .as_ref()
         .map_err(|failure| anyhow::anyhow!("{failure}"))?;
-    let turned = batchplan::turn(device, &worlds, &turns, &o)?;
+    let turned = batchplan::articulate(device, &worlds, &turns, &o)?;
     let swing = turned[0]
         .as_ref()
         .map_err(|failure| anyhow::anyhow!("{failure}"))?;
@@ -541,7 +549,7 @@ fn main() -> Result<()> {
     let knob_a = knob(&device, Vec2::new(0.5, 0.0), 0.4)?;
     let mut warm = tasks_of(&robot, std::slice::from_ref(&knob_a), Some(1)).remove(0);
     warm.grasps.truncate(1);
-    batchplan::turn(
+    batchplan::articulate(
         &device,
         &device.upload(std::slice::from_ref(&knob_a.world))?,
         &[warm],
@@ -589,7 +597,9 @@ fn main() -> Result<()> {
     let worlds: Vec<World> = knobs.iter().map(|k| k.world.clone()).collect();
     let uploaded = device.upload(&worlds)?;
     let tasks = tasks_of(&robot, &knobs, Some(1));
-    let (ms, result) = common::quickest(RUNS, || batchplan::turn(&device, &uploaded, &tasks, &o));
+    let (ms, result) = common::quickest(RUNS, || {
+        batchplan::articulate(&device, &uploaded, &tasks, &o)
+    });
     let result = result?;
     let done = result.iter().filter(|o| o.is_ok()).count();
     let grips: usize = tasks.iter().map(|t| t.grasps.len()).sum();

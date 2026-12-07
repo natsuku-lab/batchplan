@@ -226,8 +226,8 @@ handle, the memory holds the three as one thing:
 batchplan's `pick` of the first handle in the memory's world, with the body and the second handle
 as `Pick::parts` and hand 1 on the second handle (`Pick::also`); the plan's hold told to the
 memory; `place` of the hold the memory then gives, turned 0.3 rad and 4 cm nearer the arms. Told
-the let-go at the plan's `TaskPlan::placed`, the memory has the three objects where the plan has
-its shapes (`placed`, and `TaskPlan::carried` in the parts' order), within 0.01 mm.
+the let-go at the plan's `Placed::object`, the memory has the three objects where the plan has
+its shapes (`object`, and `Placed::carried` in the parts' order), within 0.01 mm.
 
 Gaps:
 

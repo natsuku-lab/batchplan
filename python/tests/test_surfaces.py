@@ -85,11 +85,11 @@ def test_a_pick_holds_the_object_where_a_grasp_of_its_surface_put_it(tasks_robot
         assert isinstance(outcome, tuple), f"{outcome} on {device}"
         plan = outcome[0]
         grasp = grasps[plan.candidate]
-        assert plan.held.grasp == holds[plan.candidate].pose
+        assert plan.effect.grasp == holds[plan.candidate].pose
         # The hand closes where the grasp is, and holds the box where it stood.
         hand = tasks_robot.ee_pose(plan.approach.end)
         np.testing.assert_allclose(hand.position, grasp.pose.position, atol=2e-3)
-        held = hand.mul_pose(plan.held.grasp.inverse())
+        held = hand.mul_pose(plan.effect.grasp.inverse())
         np.testing.assert_allclose(held.position, box.pose.position, atol=2e-3)
         assert abs(np.dot(held.rotation, box.pose.rotation)) > 1 - 1e-4
 

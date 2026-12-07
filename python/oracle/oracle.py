@@ -47,9 +47,7 @@ def explain(failure: bp.TaskFailure) -> str:
     """The failure as the library says it, and the contacts that stopped its candidates most."""
     pairs: dict[str, int] = {}
     for stop in failure.candidates:
-        if not isinstance(stop.why, bp.ToolPathStop.Collision):
-            continue
-        for contact in stop.why.contacts[:2]:
+        for contact in stop.contacts[:2]:
             match contact:
                 case bp.Contact.World(part=part, against=against):
                     pair = f"{part} against {against}"
@@ -410,7 +408,7 @@ class Oracle:
         self.execute(plan.approach, allowed)
         self.grip(hand, True, allowed)
         self.execute(plan.depart, allowed)
-        held = self.measured_hold(plan.held, name, self.bodies[name].shapes[0].pose)
+        held = self.measured_hold(plan.effect, name, self.bodies[name].shapes[0].pose)
         self.holds[hand] = (held, name)
         return held
 
@@ -432,7 +430,7 @@ class Oracle:
                 bp.Place(
                     0,
                     plan.end,
-                    plan.held,
+                    plan.effect,
                     bp.place_poses(object, goal, turns),
                     support=table,
                 )

@@ -60,7 +60,7 @@ fn scene(rng: &mut Rng) -> (World, Pose) {
 }
 
 /// How many tasks got through, and where the others' candidates stopped, by step.
-fn tally(result: &[std::result::Result<Vec<TaskPlan>, TaskFailure>]) -> String {
+fn tally<E>(result: &[std::result::Result<Vec<TaskPlan<E>>, TaskFailure>]) -> String {
     let done = result.iter().filter(|o| o.is_ok()).count();
     let failures: Vec<&TaskFailure> = result.iter().filter_map(|o| o.as_ref().err()).collect();
     let steps = [
@@ -143,10 +143,7 @@ fn main() -> Result<()> {
             let mut world = worlds[w].clone();
             let object = world.remove(ObstacleId(1))?;
             after.push(world);
-            let held = plans[0]
-                .held
-                .clone()
-                .expect("a pick leaves its object held");
+            let held = plans[0].effect.clone();
             places.push(Place {
                 support: vec![ObstacleId(0)],
                 world: WorldId(places.len()),

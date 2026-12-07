@@ -16,7 +16,8 @@ use crate::held::{self, Held};
 use crate::rng::Rng;
 use crate::robot::Robot;
 use crate::task::{
-    self, Candidate, Extras, Giver, Leg, Steps, TaskFailure, TaskOptions, TaskPlan, TaskStep,
+    self, Candidate, Extras, Giver, Leg, Outcome, Steps, TaskFailure, TaskOptions, TaskPlan,
+    TaskStep,
 };
 use crate::types::{Hand, Pose, WorldId};
 use crate::world::{Obstacle, Touch};
@@ -31,7 +32,7 @@ pub struct Handover {
     pub world: WorldId,
     /// Where the robot starts, at rest, the giving hand holding the object.
     pub start: Vec<f32>,
-    /// What the giving hand holds, and how: a pick's [`TaskPlan::held`](crate::TaskPlan::held).
+    /// What the giving hand holds, and how: a pick's [`TaskPlan::effect`].
     pub held: Held,
     /// The hand that takes it.
     pub to: Hand,
@@ -78,6 +79,16 @@ impl Handover {
     }
 }
 
+/// What a handover leaves: the plan's effect ([`TaskPlan::effect`]).
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Handed {
+    /// What the taker holds, and how.
+    pub held: Held,
+    /// The object's pose where it changed hands, in the robot's frame.
+    pub meeting: Pose,
+}
+
 /// Passes each task's held object to the hand that takes it, trying each meeting with each of the
 /// taker's grasps: candidate `meeting * grasps.len() + grasp`. At a meeting the object stands in
 /// the world where it changes hands, the giver's hand and the taker's fingers free to touch it:
@@ -94,7 +105,7 @@ pub fn handover(
     worlds: &Worlds,
     tasks: &[Handover],
     o: &TaskOptions,
-) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
+) -> Result<Vec<std::result::Result<Vec<TaskPlan<Handed>>, TaskFailure>>> {
     let corrected = device
         .robot()
         .correct_starts(tasks, "task", |t| &t.start, |t| &mut t.start)?;
@@ -118,7 +129,7 @@ fn hand_over(
     tasks: &[Handover],
     numbers: &[usize],
     o: &TaskOptions,
-) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
+) -> Result<Vec<Outcome<Handed>>> {
     let robot = device.robot();
     task::check_options(o)?;
     for (&i, t) in numbers.iter().zip(tasks) {
@@ -294,6 +305,10 @@ fn hand_over(
 
     let leaves = |c: &Candidate| {
         let t = &tasks[c.task];
+        let giver = c
+            .giver
+            .as_ref()
+            .expect("a handover's candidate has its giver");
         let held = Held {
             parts: t.held.parts.clone(),
             carries: t.held.carries.clone(),
@@ -306,12 +321,19 @@ fn hand_over(
             grasp: t.grasps[c.index % t.grasps.len()],
             payload: t.held.payload,
         };
-        (Some(held), None, 0.0)
+        let meeting = giver.meeting;
+        (Handed { held, meeting }, 0.0)
     };
     // A held object with a mass is refused above, where the robot keeps torque limits.
-    task::choose(device, tasks.len(), &candidates, o, leaves, |_| {
-        Ok([None; 3])
-    })
+    task::choose(
+        device,
+        tasks.len(),
+        &candidates,
+        o,
+        leaves,
+        |_| Ok([None; 3]),
+        None,
+    )
 }
 
 /// Grasps for the hand that takes `held`'s object from the hand that holds it, for

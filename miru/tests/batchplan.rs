@@ -240,7 +240,7 @@ fn picked(
     let mut plans = picked
         .swap_remove(0)
         .unwrap_or_else(|failure| panic!("hand {hand} picks: {failure}"));
-    plans.swap_remove(0).held.expect("the pick's hold")
+    plans.swap_remove(0).effect
 }
 
 /// The indices of the obstacles of `planned` that stand for object `id`.
@@ -389,7 +389,11 @@ fn a_place_onto_what_a_hand_holds_is_planned_from_one_look() {
         let plans = placed[0]
             .as_ref()
             .unwrap_or_else(|failure| panic!("{name}: {failure}"));
-        let carrying = plans[0].held.as_ref().expect("the hold of the plank after");
+        let carrying = plans[0]
+            .effect
+            .onto
+            .as_ref()
+            .expect("the hold of the plank after");
         assert_eq!(
             carrying.carries.len(),
             1,
@@ -560,7 +564,11 @@ fn a_place_into_what_a_hand_holds_is_planned_from_one_look() {
         let plans = placed[0]
             .as_ref()
             .unwrap_or_else(|failure| panic!("{name}: {failure}"));
-        let carrying = plans[0].held.as_ref().expect("the hold of the tray after");
+        let carrying = plans[0]
+            .effect
+            .onto
+            .as_ref()
+            .expect("the hold of the tray after");
         assert_eq!(
             carrying.carries.len(),
             1,
@@ -594,9 +602,9 @@ fn id_showing(seen: &Observed, frames: &[Frame; 2], thing: usize) -> u32 {
 /// hand 1 on the second handle (`Pick::also`). The memory is told the plan's hold with the
 /// parts' ids in the order of the hold's shapes (`Act::Picked`), and a place of the hold it then
 /// gives, in the world it then gives, sets the pot down turned and nearer the arms. Told the
-/// let-go at the plan's `TaskPlan::placed`, the memory has each of the three objects where the
-/// library has its shape: the first handle at `placed`, and the body and the second handle at
-/// `TaskPlan::carried`, in the order of the parts. On exact depth, on a CPU device of one thread,
+/// let-go at the plan's `Placed::object`, the memory has each of the three objects where the
+/// library has its shape: the first handle at `object`, and the body and the second handle at
+/// `Placed::carried`, in the order of the parts. On exact depth, on a CPU device of one thread,
 /// of all of them, and on the GPU's where there is one.
 #[test]
 fn a_pot_two_hands_pick_by_its_handles_is_set_down_where_the_place_has_it() {
@@ -661,7 +669,7 @@ fn a_pot_two_hands_pick_by_its_handles_is_set_down_where_the_place_has_it() {
         let plans = picked[0]
             .as_ref()
             .unwrap_or_else(|failure| panic!("{name}: both hands pick: {failure}"));
-        let held = plans[0].held.clone().expect("the pick's hold");
+        let held = plans[0].effect.clone();
         assert!(
             held.parts.len() == 2 && held.also.len() == 1,
             "{name}: the pick's hold is of three shapes in two hands"
@@ -691,8 +699,8 @@ fn a_pot_two_hands_pick_by_its_handles_is_set_down_where_the_place_has_it() {
         let plans = placed[0]
             .as_ref()
             .unwrap_or_else(|failure| panic!("{name}: both hands place: {failure}"));
-        let set_down = plans[0].placed.as_ref().expect("the pot set down");
-        let parts = &plans[0].carried;
+        let set_down = &plans[0].effect.object;
+        let parts = &plans[0].effect.carried;
         assert_eq!(parts.len(), 2, "{name}: the place sets both parts down");
         let let_go = Act::LetGo {
             id: first,

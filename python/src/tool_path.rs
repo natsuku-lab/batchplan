@@ -182,6 +182,8 @@ tuple_field!(batchplan::ToolPath);
 /// Why a tool path's motion stops short, and the pose it stops before (`at`).
 #[pyclass(module = "batchplan", frozen)]
 pub(crate) enum ToolPathStop {
+    /// A task's stroke or straight move rounded to its start.
+    Stationary(),
     /// No configuration near the last one reaches this pose: it lies beyond the arm's reach or
     /// its joint limits, at a singularity the arm cannot step through, or where the joints a path
     /// holds (`ToolPath.hold`) leave too few to keep the hand on it.
@@ -224,6 +226,7 @@ impl ToolPathStop {
                 at: Field::from_py(at.bind(py))?,
                 contacts: Field::from_py(contacts.bind(py))?,
             },
+            Self::Stationary() => batchplan::ToolPathStop::Stationary,
             Self::Jump { at } => batchplan::ToolPathStop::Jump {
                 at: Field::from_py(at.bind(py))?,
             },
@@ -257,6 +260,7 @@ impl ToolPathStop {
                 at.bind(py).repr()?,
                 contacts.bind(py).repr()?
             ),
+            Self::Stationary() => "ToolPathStop.Stationary()".to_owned(),
             Self::Jump { at } => format!("ToolPathStop.Jump(at={})", at.bind(py).repr()?),
         })
     }
@@ -279,6 +283,7 @@ impl Field for batchplan::ToolPathStop {
                 at: at.to_py(py)?.unbind(),
                 contacts: contacts.to_py(py)?.cast_into::<PyTuple>()?.unbind(),
             },
+            batchplan::ToolPathStop::Stationary => ToolPathStop::Stationary(),
             batchplan::ToolPathStop::Jump { at } => ToolPathStop::Jump {
                 at: at.to_py(py)?.unbind(),
             },

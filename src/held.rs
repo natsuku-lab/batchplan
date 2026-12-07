@@ -81,11 +81,11 @@ pub struct Held {
     /// Every call that holds the object checks them as part of it, as shapes of its link: what
     /// may touch the object may touch them, and they touch it and one another freely. Each is
     /// covered by spheres of its own, by `spheres`, fitted in its own frame. A place onto what
-    /// another hand holds gives that hold with its object added ([`TaskPlan::held`]), and a place
-    /// of this one sets them down with it ([`TaskPlan::carried`]). Empty: nothing.
+    /// another hand holds gives that hold with its object added ([`Placed::onto`]), and a place
+    /// of this one sets them down with it ([`Placed::carried`]). Empty: nothing.
     ///
-    /// [`TaskPlan::held`]: crate::TaskPlan::held
-    /// [`TaskPlan::carried`]: crate::TaskPlan::carried
+    /// [`Placed::onto`]: crate::Placed::onto
+    /// [`Placed::carried`]: crate::Placed::carried
     pub carries: Vec<Obstacle>,
     /// Its mass in its own frame, with what it carries, for a robot that keeps torque limits
     /// ([`RobotOptions::torque`](crate::RobotOptions::torque)): every motion that holds it is

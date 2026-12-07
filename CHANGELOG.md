@@ -21,10 +21,10 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   distance }`. `Held::touch_links` and `Touch::links` take `RobotPart`s (a link's name converts),
   and `Held::link_name` is gone. `ToolPathStop::Collision` carries its `contacts`, which
   `ToolPathResult::contacts` and `CandidateStop::contacts` held; a candidate stopped at the
-  transit keeps the plan's own failure (`CandidateStop::plan`).
+  transit keeps the plan's own failure (`CandidateStop::Transit(failure)`).
 - **Breaking:** a call answers each problem at its place in the batch. `follow` returns a
   `Vec<Followed>` (`path`, `fraction`, `stopped`), `join` a `Vec<Joined>` (`paths`, `blends`), and
-  `pick`, `place`, `handover`, `turn` and `pull` a `Vec` of each task's plans or its
+  `pick`, `place`, `handover` and `articulate` a `Vec` of each task's plans or its
   `TaskFailure`; `ToolPathResult`, `JoinResult` and `TaskResult` are gone. `PlanResult` and
   `IkResult` keep every seed, their fields private: `at(problem)` is the shortest valid path
   (`Planned { path, valid, length }`) or the `PlanFailure`, or the problem's `IkSolutions`
@@ -163,6 +163,34 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   many at once with `time(device, paths, speed_scale=None, hand_speeds=None, start=None,
   holding=None)`, its speed scale one number or one per path and its starts one per path, and
   checks with `check(robot, start=None)`.
+- **Breaking:** a task's plan is its motions and one typed effect, `TaskPlan<E> { candidate, cost,
+  transit, approach, stroke, depart, effect }`, where `stroke` is a turn's or a pull's motion
+  (`turn` and `pull` before) and `effect` what the task changed: `pick` gives `TaskPlan<Held>`
+  (read `plan.effect` for `plan.held.unwrap()`), `place` `TaskPlan<Placed>` (`plan.effect.object`
+  for `plan.placed.unwrap()`, `effect.carried`, `effect.falling`, `effect.opening`, and
+  `effect.onto` for the `held` of a place onto what another hand holds), `articulate`
+  `TaskPlan<Option<Obstacle>>` (a turn gives `Some` of the obstacle after the turn, a pull
+  gives `None` and the caller measures the pulled part's new pose), and `handover`
+  `TaskPlan<Handed>` (`effect.held` and `effect.meeting` for `held` and `meeting`). Code that
+  handles plans of several tasks takes `TaskPlan<E>`. In Python,
+  `TaskPlan.effect` is a `Held`, `Placed`, `Obstacle`, `None` or `Handed`. In miru, `GripPlan`,
+  `GripPlans` and `GripOutcome` take the effect's type.
+- **Breaking:** `turn` and `pull` are one call, `articulate`, over one problem, `Articulate`, whose
+  `stroke` is a `Stroke::Turn { screw, angle, support, stays }` or a `Stroke::Pull { direction,
+  distance }`: write `Articulate::new(start, object, grasps, Stroke::Turn { .. })` for
+  `Turn { screw, support, stays, ..Turn::new(start, object, grasps, angle) }` and
+  `Articulate::new(start, object, grasps, Stroke::Pull { direction, distance })` for `Pull::new`,
+  the other fields as they were; one call may hold both. A candidate's stop is an enum by step:
+  `CandidateStop::Start { contacts }`, `Reach(why)`, `Turn { turned, why }`, `Pull { pulled, why }`,
+  `Approach(why)`, `Depart(why)`, `Constrained` (the move in begins off the task's constraints),
+  `Transit(failure)` (a goal colliding at the transit is `PlanFailure::GoalCollides`) and `Timing`.
+  A pull whose target rounds to the grasp is an input error. A stroke or straight leg that
+  rounds to its solved start stops with `ToolPathStop::Stationary`. Use
+  `stop.step()` for `stop.step`, `stop.contacts()` for a collision's contacts at any step, a `match`
+  for `why`, `plan`, `turned` and `pulled`. In Python `bp.articulate`, `bp.Articulate(world, start,
+  object, grasps, stroke)`, `bp.Stroke.Turn(angle, screw=None, support=(), stays=False)` and
+  `bp.Stroke.Pull(direction, distance)`, and a `CandidateStop` class per step. In miru,
+  `GripCandidate::turn` and `pull` give an `Articulate`.
 
 ### Removed
 

@@ -186,11 +186,11 @@ pub enum Act {
     /// id, its shape where `at` and its place in the object's frame put it, standing on the
     /// object and unseen, so that a push or a pick of the object's id carries them along until a
     /// look answers for each. For a hold a pick of batchplan's gave, set down by a place of its,
-    /// they are where the plan's `TaskPlan::carried` has the parts.
+    /// they are where the plan's `Placed::carried` has the parts.
     ///
     /// What rode on it ([`Memory::riders`]) is set down with it: each among the objects again
     /// under its id, its shape where `at` and its place in the object's frame
-    /// (`Held::carries`) put it, the place a place plan's `TaskPlan::carried` gives, standing on
+    /// (`Held::carries`) put it, the place a place plan's `Placed::carried` gives, standing on
     /// it and unseen.
     ///
     /// Where it is not solid the map holds it, and the room it takes up where it lies is never
@@ -1993,7 +1993,7 @@ pub enum Under {
     /// An object, by its id.
     Object(u32),
     /// What hand `held.hand` holds, which holds it as `held` from now on: a place plan's
-    /// `TaskPlan::held` after a place onto it (`Place::onto`). The thing let go rides on it
+    /// `Placed::onto` after a place onto it (`Place::onto`). The thing let go rides on it
     /// ([`Memory::riders`]): in no hand and among no objects, and [`Memory::held`] gives `held`
     /// for that hand, as given. Each look's mask leaves it out with what carries it, and says what
     /// the look read of it ([`Kept::riding`]); a look changes nothing of it, and one read gone is

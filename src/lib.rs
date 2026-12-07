@@ -130,7 +130,7 @@ pub use error::Error;
 pub use glam;
 pub use gripper::{Gripper, GripperCalibration};
 #[cfg(feature = "plan")]
-pub use handover::{Handover, MeetingOptions, handover, handover_grasps, handover_poses};
+pub use handover::{Handed, Handover, MeetingOptions, handover, handover_grasps, handover_poses};
 pub use held::{Grip, Held};
 #[cfg(feature = "plan")]
 pub use ik::{
@@ -165,9 +165,9 @@ pub use spheres::{
 pub use surface::{Grasp, Surface, SurfaceGraspOptions, grasps_on};
 #[cfg(feature = "plan")]
 pub use task::{
-    CandidateStop, HandGrasps, Hold, Pick, PickBody, Place, Pull, Release, ShapeGraspOptions,
-    TaskFailure, TaskOptions, TaskPlan, TaskStep, Turn, grasps, pick, place, place_poses, pull,
-    turn,
+    Articulate, CandidateStop, HandGrasps, Hold, Pick, PickBody, Place, Placed, Release,
+    ShapeGraspOptions, Stroke, TaskFailure, TaskOptions, TaskPlan, TaskStep, articulate, grasps,
+    pick, place, place_poses,
 };
 pub use timing::{HandSpeed, JointState, Near, Timing, Trajectory, time};
 #[cfg(feature = "plan")]
@@ -280,13 +280,6 @@ mod tests {
             knot_interval: 1.0,
             time_points: vec![0.0; 7],
         };
-        let stop = |step, why, plan| CandidateStop {
-            step,
-            why,
-            plan,
-            turned: None,
-            pulled: None,
-        };
         let stops = [
             ToolPathStop::Unreachable {
                 at,
@@ -302,6 +295,7 @@ mod tests {
                 contacts: vec![],
             },
             ToolPathStop::Jump { at },
+            ToolPathStop::Stationary,
         ];
         let mut words: Vec<String> = contacts.iter().map(Contact::to_string).collect();
         words.extend(stops.iter().map(ToolPathStop::to_string));
@@ -407,14 +401,28 @@ mod tests {
             TaskStep::Timing,
         ];
         words.extend(steps.iter().map(TaskStep::to_string));
-        let candidates: Vec<CandidateStop> = (stops.into_iter())
-            .map(|why| stop(TaskStep::Approach, Some(why), None))
-            .collect();
+        let [unreachable, collision, _, jump, _] = stops.clone();
+        let mut candidates: Vec<CandidateStop> =
+            (stops.into_iter()).map(CandidateStop::Approach).collect();
+        candidates.extend([
+            CandidateStop::Start {
+                contacts: contacts.clone(),
+            },
+            CandidateStop::Reach(unreachable),
+            CandidateStop::Turn {
+                turned: 0.4,
+                why: collision,
+            },
+            CandidateStop::Pull {
+                pulled: -0.02,
+                why: jump.clone(),
+            },
+            CandidateStop::Depart(jump),
+            CandidateStop::Constrained,
+            CandidateStop::Transit(PlanFailure::NoSpline),
+            CandidateStop::Timing,
+        ]);
         words.extend(candidates.iter().map(CandidateStop::to_string));
-        let unplanned = stop(TaskStep::Transit, None, Some(PlanFailure::NoSpline));
-        words.push(unplanned.to_string());
-        words.push(stop(TaskStep::Pull, None, None).to_string());
-        words.push(stop(TaskStep::Timing, None, None).to_string());
         words.push(TaskFailure { candidates }.to_string());
         for (k, word) in words.iter().enumerate() {
             assert!(

@@ -387,8 +387,12 @@ fn corrected_starts_still_undergo_collision_and_constraint_checks() {
         let placed = batchplan::place(&device, &worlds, std::slice::from_ref(&place), &o).unwrap();
         let passed =
             batchplan::handover(&device, &worlds, std::slice::from_ref(&handover), &o).unwrap();
-        for outcome in [picked[0].as_ref(), placed[0].as_ref(), passed[0].as_ref()] {
-            let failure = outcome.unwrap_err();
+        let failures = [
+            picked[0].as_ref().unwrap_err(),
+            placed[0].as_ref().unwrap_err(),
+            passed[0].as_ref().unwrap_err(),
+        ];
+        for failure in failures {
             assert_eq!(
                 failure.at(TaskStep::Start),
                 failure.candidates.len(),
@@ -410,8 +414,10 @@ fn corrected_starts_still_undergo_collision_and_constraint_checks() {
         alone_place.releases[0].pose.position += Vec3::Z;
         let picked = batchplan::pick(&device, &worlds, &[alone_pick], &o).unwrap();
         let placed = batchplan::place(&device, &worlds, &[alone_place], &o).unwrap();
-        for outcome in [picked[0].as_ref(), placed[0].as_ref()] {
-            let failure = outcome.unwrap_err();
+        for failure in [
+            picked[0].as_ref().unwrap_err(),
+            placed[0].as_ref().unwrap_err(),
+        ] {
             assert_eq!(
                 failure.at(TaskStep::Start),
                 0,

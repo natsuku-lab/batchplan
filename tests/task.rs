@@ -11,12 +11,12 @@ use std::sync::LazyLock;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CandidateStop, CollisionModel, CollisionWeights, Contact, Device, Error, Frame, Gripper,
-    GripperCalibration, Hand, HandConstraint, Held, Hold, IkFailure, IkOptions, IkProblem,
-    Inertial, Obstacle, ObstacleId, Pick, Place, Pose, Pull, Release, Robot, RobotOptions,
-    RobotPart, SdfGrid, Shape, ShapeGraspOptions, Surface, SurfaceGraspOptions, TaskFailure,
-    TaskOptions, TaskPlan, TaskStep, ToolPathOptions, ToolPathStop, TorqueOptions, Touch,
-    Trajectory, World, WorldId, WorldPart, Worlds,
+    Articulate, CandidateStop, CollisionModel, CollisionWeights, Contact, Device, Error, Frame,
+    Gripper, GripperCalibration, Hand, HandConstraint, Held, Hold, IkFailure, IkOptions, IkProblem,
+    Inertial, Obstacle, ObstacleId, Pick, Place, Placed, Pose, Release, Robot, RobotOptions,
+    RobotPart, SdfGrid, Shape, ShapeGraspOptions, Stroke, Surface, SurfaceGraspOptions,
+    TaskFailure, TaskOptions, TaskPlan, TaskStep, ToolPathOptions, ToolPathStop, TorqueOptions,
+    Touch, Trajectory, World, WorldId, WorldPart, Worlds,
 };
 use glam::{Mat3, Quat, Vec3};
 
@@ -91,7 +91,7 @@ fn dropping(releases: &[Release], drops: impl IntoIterator<Item = f32>) -> Vec<R
 
 /// The plan's motions keep the limits and join: transit from the start, approach from the
 /// transit's end to the grasp, departure from there by `lift`.
-fn check_pick(robot: &Robot, start: &[f32], plan: &TaskPlan, at: Pose, lift: Vec3) {
+fn check_pick(robot: &Robot, start: &[f32], plan: &TaskPlan<Held>, at: Pose, lift: Vec3) {
     let n = robot.dof();
     let first = |t: &Trajectory| t.control_points[..n].to_vec();
     let last = |t: &Trajectory| t.control_points[t.control_points.len() - n..].to_vec();
@@ -132,7 +132,7 @@ fn hand_speeds(robot: &Robot, t: &Trajectory, hand: Hand) -> Vec<(Vec3, f32)> {
 }
 
 /// The transit of a task that plans it.
-fn transit(plan: &TaskPlan) -> &Trajectory {
+fn transit<E>(plan: &TaskPlan<E>) -> &Trajectory {
     plan.transit.as_ref().expect("the task plans its transit")
 }
 
@@ -141,7 +141,7 @@ fn pick_in(
     world: World,
     task: Pick,
     o: &TaskOptions,
-) -> Result<Vec<TaskPlan>, TaskFailure> {
+) -> Result<Vec<TaskPlan<Held>>, TaskFailure> {
     let worlds = device.upload(&[world]).unwrap();
     batchplan::pick(device, &worlds, &[task], o)
         .unwrap()
@@ -164,10 +164,7 @@ fn the_quickest_grasp_that_gets_through_wins() {
         assert_eq!(plan.candidate, 2, "{name}");
         let at = Pose::new(Vec3::new(0.45, 0.2, HALF.z), Quat::IDENTITY).mul_pose(top_across());
         check_pick(&robot, &start, plan, at, task.lift);
-        let held = plan
-            .held
-            .as_ref()
-            .expect("a pick leaves the hand holding the box");
+        let held = &plan.effect;
         assert_eq!(held.grasp, top_across());
         assert_eq!(held.object, Obstacle::cuboid(Vec3::ZERO, HALF));
         // Without the post every grasp gets through, quickest first, and the first is not the
@@ -196,7 +193,7 @@ fn the_quickest_grasp_that_gets_through_wins() {
             )
             .unwrap()
             .remove(0);
-            let motions = |p: &TaskPlan| p.motions().cloned().collect::<Vec<_>>();
+            let motions = |p: &TaskPlan<Held>| p.motions().cloned().collect::<Vec<_>>();
             assert_eq!(
                 motions(&alone),
                 motions(plan),
@@ -294,7 +291,7 @@ fn a_pick_uses_the_free_grasp_found_without_the_push() {
             plan.approach.control_points.ends_with(configuration),
             "the approach ends at the recovered grasp"
         );
-        let held = plan.held.as_ref().unwrap();
+        let held = &plan.effect;
         // The robot holding it, as a call that holds it does: its fingers where they closed.
         let relocked = robot.relock(&held.locked).unwrap();
         let attached = relocked
@@ -337,25 +334,21 @@ fn a_pick_uses_the_free_grasp_found_without_the_push() {
         );
         let hits_ball = |c: &Contact| matches!(c, Contact::World { part, .. } if *part == RobotPart::Held(held.hand));
         assert!(
-            common::collided(stop.candidates[0].why.as_ref())
-                .iter()
-                .any(hits_ball),
+            stop.candidates[0].contacts().iter().any(hits_ball),
             "{stop:?}"
         );
 
-        let pull = Pull {
-            approach: 0.004,
-            ..Pull::new(
-                task.start.clone(),
-                ObstacleId(0),
-                [Pose::IDENTITY],
-                Vec3::NEG_Z,
-                0.01,
-            )
+        let draw = Stroke::Pull {
+            direction: Vec3::NEG_Z,
+            distance: 0.01,
         };
-        let pulled = batchplan::pull(&device, &worlds, &[pull], &o).unwrap();
+        let pull = Articulate {
+            approach: 0.004,
+            ..Articulate::new(task.start.clone(), ObstacleId(0), [Pose::IDENTITY], draw)
+        };
+        let pulled = batchplan::articulate(&device, &worlds, &[pull], &o).unwrap();
         let plans = pulled[0].as_ref().unwrap();
-        let draw = plans[0].pull.as_ref().expect("a pull plan has a draw");
+        let draw = plans[0].stroke.as_ref().expect("a pull plan has a draw");
         assert!(
             draw.control_points.starts_with(configuration),
             "the draw starts at the recovered grasp"
@@ -373,7 +366,13 @@ fn a_pick_uses_the_free_grasp_found_without_the_push() {
 /// paths they take capped all along (`along`): the hand keeps under `cap` within `radius` of
 /// there, on the way in and on the way out, moves faster farther off, and the moves take less
 /// time than capped all along.
-fn check_capped_near(robot: &Robot, hand: Hand, near: &TaskPlan, along: &TaskPlan, what: &str) {
+fn check_capped_near<E>(
+    robot: &Robot,
+    hand: Hand,
+    near: &TaskPlan<E>,
+    along: &TaskPlan<E>,
+    what: &str,
+) {
     let (cap, radius) = (NEAR_CAP, NEAR_RADIUS);
     let n = robot.dof();
     let cp = &near.approach.control_points;
@@ -462,7 +461,7 @@ fn on_two_arms_the_cap_holds_near_the_hand_that_moves_on(robot: &Robot, device: 
         support: vec![TABLE],
         ..Place::new(
             near.end(),
-            near.held.clone().unwrap(),
+            near.effect.clone(),
             vec![Pose::new(at + Vec3::X * 0.15, Quat::IDENTITY)],
         )
     };
@@ -483,15 +482,24 @@ fn a_task_none_of_whose_grasps_gets_through_says_where_and_why_each_stopped() {
     let o = TaskOptions::default();
     let tops = || pick_from(&robot, vec![top(), top_reversed(), top_across()]);
     let stops = |f: &TaskFailure, step: TaskStep, why: fn(&ToolPathStop) -> bool| {
-        f.candidates
-            .iter()
-            .all(|c| c.step == step && c.why.as_ref().is_some_and(why))
+        let at = |c: &CandidateStop| match c {
+            CandidateStop::Reach(stop)
+            | CandidateStop::Approach(stop)
+            | CandidateStop::Depart(stop) => why(stop),
+            CandidateStop::Start { .. }
+            | CandidateStop::Turn { .. }
+            | CandidateStop::Pull { .. }
+            | CandidateStop::Constrained
+            | CandidateStop::Transit(_)
+            | CandidateStop::Timing => false,
+        };
+        f.candidates.iter().all(|c| c.step() == step && at(c))
     };
     let collides = |s: &ToolPathStop| matches!(s, ToolPathStop::Collision { .. });
     // What each candidate collides with: obstacle `k`, among others.
     let names = |f: &TaskFailure, k: ObstacleId| {
         f.candidates.iter().all(|c| {
-            common::collided(c.why.as_ref()).iter().any(
+            c.contacts().iter().any(
                 |t| matches!(t, Contact::World { against, .. } if *against == WorldPart::Obstacle(k)),
             )
         })
@@ -507,11 +515,7 @@ fn a_task_none_of_whose_grasps_gets_through_says_where_and_why_each_stopped() {
     let f = pick_in(&device, far, tops(), &o).unwrap_err();
     let out = |s: &ToolPathStop| matches!(s, ToolPathStop::Unreachable { .. });
     assert!(stops(&f, TaskStep::Reach, out), "{f}");
-    assert!(
-        f.candidates
-            .iter()
-            .all(|c| common::collided(c.why.as_ref()).is_empty())
-    );
+    assert!(f.candidates.iter().all(|c| c.contacts().is_empty()));
     // From 40 cm up, the hand passes a small block high over the box that the arm clears at the
     // grasp: the moves in stop at it, unless they may stop short.
     let block = Obstacle::cuboid(Vec3::new(0.45, 0.2, 0.38), Vec3::new(0.02, 0.02, 0.01));
@@ -573,7 +577,8 @@ fn a_task_none_of_whose_grasps_gets_through_says_where_and_why_each_stopped() {
     let hand = robot.ee_pose(robot.default_q(), Hand(0)).position;
     let cage = Obstacle::cuboid(hand, Vec3::splat(0.05));
     let f = pick_in(&device, scene(vec![cage]), tops(), &o).unwrap_err();
-    assert!(stops(&f, TaskStep::Start, collides), "{f}");
+    let at_start = |c: &CandidateStop| matches!(c, CandidateStop::Start { .. });
+    assert!(f.candidates.iter().all(at_start), "{f}");
     assert!(names(&f, ObstacleId(2)), "{:?}", f.candidates);
     // Lifting 40 kg, gravity alone breaks a torque limit: that pick stops at its timing, and the
     // 0.5 kg pick in the same call goes through, as it would alone.
@@ -593,7 +598,7 @@ fn a_task_none_of_whose_grasps_gets_through_says_where_and_why_each_stopped() {
     assert!(picked[0].is_ok(), "{:?}", picked[0]);
     let f = picked[1].as_ref().unwrap_err();
     assert!(
-        f.candidates.iter().all(|c| c.step == TaskStep::Timing),
+        f.candidates.iter().all(|c| c.step() == TaskStep::Timing),
         "{f}"
     );
     assert_eq!(
@@ -678,7 +683,7 @@ fn a_picked_box_is_set_down_where_there_is_room() {
         )
         .unwrap();
         let picked = &picked[0];
-        let held = picked.held.clone().unwrap();
+        let held = picked.effect.clone();
         // The box goes with the hand: the world it is set down in no longer holds it.
         let mut after = world;
         after.remove(BOX).unwrap();
@@ -693,13 +698,13 @@ fn a_picked_box_is_set_down_where_there_is_room() {
         let plan = &plans[0];
         assert_eq!(plan.candidate, 1, "{name}");
         assert_eq!(
-            plan.placed,
-            Some(Obstacle::new(
+            plan.effect.object,
+            Obstacle::new(
                 Shape::Cuboid { half_extents: HALF },
                 Pose::new(second.position, second.rotation)
-            ))
+            )
         );
-        assert!(plan.held.is_none());
+        assert!(plan.effect.onto.is_none());
         let n = robot.dof();
         let last = |t: &Trajectory| t.control_points[t.control_points.len() - n..].to_vec();
         let at = second.mul_pose(held.grasp);
@@ -735,15 +740,12 @@ fn a_picked_box_is_set_down_where_there_is_room() {
                 }
             )
         };
-        let held_on_table = common::collided(failure.candidates[1].why.as_ref());
+        let held_on_table = failure.candidates[1].contacts();
         assert!(
             !held_on_table.is_empty() && held_on_table.iter().all(on_table),
             "{name}: {held_on_table:?}"
         );
-        assert!(
-            !common::collided(failure.candidates[0].why.as_ref()).is_empty(),
-            "{name}"
-        );
+        assert!(!failure.candidates[0].contacts().is_empty(), "{name}");
     }
 }
 
@@ -786,7 +788,7 @@ fn a_place_carries_the_box_upright() {
         };
         let failure = pick_in(&device, world.clone(), confined, &o).unwrap_err();
         assert_eq!(failure.step(), TaskStep::Transit, "{name}: {failure}");
-        let held = picked[0].held.clone().unwrap();
+        let held = picked[0].effect.clone();
         let mut after = world;
         after.remove(BOX).unwrap();
         let after = device.upload(&[after]).unwrap();
@@ -894,7 +896,7 @@ fn each_hand_lifts_and_sets_down_what_it_holds() {
     let picked = batchplan::pick(&device, &worlds, &tasks, &o).unwrap();
     for (hand, outcome) in picked.iter().enumerate() {
         let plan = &outcome.as_ref().unwrap()[0];
-        assert_eq!(plan.held.as_ref().unwrap().hand, Hand(hand));
+        assert_eq!(plan.effect.hand, Hand(hand));
     }
     // Each sets its box down 15 cm further out, from where its own pick left the robot.
     let mut after = world;
@@ -909,7 +911,7 @@ fn each_hand_lifts_and_sets_down_what_it_holds() {
             let to = Pose::new(boxes[hand] + Vec3::X * 0.15, Quat::IDENTITY);
             Place {
                 support: vec![TABLE],
-                ..Place::new(plan.end(), plan.held.clone().unwrap(), vec![to])
+                ..Place::new(plan.end(), plan.effect.clone(), vec![to])
             }
         })
         .collect();
@@ -957,13 +959,13 @@ fn a_place_takes_the_other_arms_where_they_wait() {
         idle,
         ..Place::new(
             start.clone(),
-            picked.held.clone().unwrap(),
+            picked.effect.clone(),
             vec![Pose::new(at + Vec3::X * 0.15, Quat::IDENTITY)],
         )
     };
     let tasks = [place(None), place(Some(idle.clone())), place(Some(ignored))];
     let placed = batchplan::place(&device, &worlds, &tasks, &o).unwrap();
-    let plans: Vec<&TaskPlan> = placed
+    let plans: Vec<&TaskPlan<Placed>> = placed
         .iter()
         .map(|outcome| &outcome.as_ref().unwrap()[0])
         .collect();
@@ -987,7 +989,7 @@ fn a_place_takes_the_other_arms_where_they_wait() {
     for t in [&turned.approach, &turned.depart] {
         assert!(rows(t).iter().all(|r| at(r, &idle)));
     }
-    let motions = |p: &TaskPlan| p.motions().cloned().collect::<Vec<_>>();
+    let motions = |p: &TaskPlan<Placed>| p.motions().cloned().collect::<Vec<_>>();
     assert_eq!(motions(plans[2]), motions(turned));
     // A configuration of the wrong length, or with an idle joint past its limits or not a number,
     // is refused; the left arm's joints may be anything.
@@ -1101,8 +1103,7 @@ fn a_place_names_the_object_it_sets_down_after_its_worlds_obstacles() {
         assert!(
             f.candidates
                 .iter()
-                .all(|c| c.step == TaskStep::Depart
-                    && common::collided(c.why.as_ref()).iter().any(palm)),
+                .all(|c| c.step() == TaskStep::Depart && c.contacts().iter().any(palm)),
             "{:?}",
             f.candidates
         );
@@ -1126,7 +1127,7 @@ fn a_place_names_the_object_it_sets_down_after_its_worlds_obstacles() {
     let to = Pose::new(Vec3::new(0.45, 0.0, wide.z), Quat::IDENTITY);
     let place = Place {
         support: vec![TABLE],
-        ..Place::new(picked[0].end(), picked[0].held.clone().unwrap(), vec![to])
+        ..Place::new(picked[0].end(), picked[0].effect.clone(), vec![to])
     };
     let placed = batchplan::place(&device, &after, &[place], &o).unwrap();
     placed[0].as_ref().unwrap();
@@ -1162,15 +1163,15 @@ fn placing_above_a_rest_returns_its_landing_and_the_checked_fall() {
             support: vec![TABLE],
             enough: Some(1),
             world: WorldId(1),
-            ..Place::new(picked.end(), picked.held.clone().unwrap(), releases)
+            ..Place::new(picked.end(), picked.effect.clone(), releases)
         };
         let run = |t: &Place| batchplan::place(&device, &worlds, std::slice::from_ref(t), &o);
         let plan = run(&task).unwrap().remove(0).unwrap().remove(0);
         assert_eq!(plan.candidate, 40);
-        let landed = plan.placed.as_ref().unwrap();
+        let landed = &plan.effect.object;
         assert!(landed.pose.position.distance(rest.position) < 1e-6);
-        let [swept] = &plan.falling[..] else {
-            panic!("one object falls: {:?}", plan.falling);
+        let [swept] = &plan.effect.falling[..] else {
+            panic!("one object falls: {:?}", plan.effect.falling);
         };
         let top = release.position + Vec3::Z * HALF.z;
         let bottom = rest.position - Vec3::Z * HALF.z;
@@ -1180,8 +1181,8 @@ fn placing_above_a_rest_returns_its_landing_and_the_checked_fall() {
             ..task.clone()
         };
         let exact = run(&on).unwrap().remove(0).unwrap().remove(0);
-        assert!(exact.falling.is_empty());
-        assert_eq!(exact.placed.unwrap().pose, release);
+        assert!(exact.effect.falling.is_empty());
+        assert_eq!(exact.effect.object.pose, release);
         assert_eq!(exact.approach.control_points, plan.approach.control_points);
         for invalid in [f32::NAN, -drop] {
             assert!(matches!(
@@ -1249,8 +1250,9 @@ fn a_held_object_collides_where_its_grasp_holds_it() {
         )
     };
     assert!(
-        f.candidates.iter().all(|c| c.step == TaskStep::Depart
-            && common::collided(c.why.as_ref()).iter().any(held_at_slab)),
+        f.candidates
+            .iter()
+            .all(|c| c.step() == TaskStep::Depart && c.contacts().iter().any(held_at_slab)),
         "{:?}",
         f.candidates
     );
@@ -1260,7 +1262,7 @@ fn a_held_object_collides_where_its_grasp_holds_it() {
     let worlds = device.upload(&[lift(vec![high])]).unwrap();
     let both = pick_from(&robot, vec![side(0.08), side(0.18)]);
     let picked = batchplan::pick(&device, &worlds, &[both], &o).unwrap();
-    assert_eq!(picked[0].as_deref().map(<[TaskPlan]>::len), Ok(2));
+    assert_eq!(picked[0].as_deref().map(<[TaskPlan<Held>]>::len), Ok(2));
 }
 
 #[test]
@@ -1321,7 +1323,7 @@ fn ik_takes_the_solution_nearest_the_start() {
     after.remove(BOX).unwrap();
     let uploaded = device.upload(std::slice::from_ref(&after)).unwrap();
     let to = Pose::new(Vec3::new(0.45, -0.1, HALF.z), Quat::IDENTITY);
-    let held = picked.held.clone().unwrap();
+    let held = picked.effect.clone();
     let release = to.mul_pose(held.grasp);
     let (released, nearest) = (0..100)
         .find_map(|_| {
@@ -1829,7 +1831,7 @@ fn a_flat_package_on_a_table_is_picked_from_above_by_its_top() {
         .into_iter()
         .partition(|g| (g.rotation * Vec3::Z).z < -0.5);
     let on_table = |c: &CandidateStop| {
-        common::collided(c.why.as_ref()).iter().any(|t| {
+        c.contacts().iter().any(|t| {
             matches!(
                 t,
                 Contact::World {
@@ -1857,7 +1859,7 @@ fn a_flat_package_on_a_table_is_picked_from_above_by_its_top() {
         let colliding: Vec<&CandidateStop> = failure
             .candidates
             .iter()
-            .filter(|c| !common::collided(c.why.as_ref()).is_empty())
+            .filter(|c| !c.contacts().is_empty())
             .collect();
         assert!(
             !colliding.is_empty() && colliding.iter().all(|c| on_table(c)),
@@ -1976,18 +1978,18 @@ fn place_poses_turn_an_object_onto_itself() {
 }
 
 /// Whether every candidate of `f` stopped at `step`, colliding with obstacle `with` among others,
-/// or for no stated reason where `with` is none.
+/// or with nothing colliding where `with` is none.
 fn all_stop(f: &TaskFailure, step: TaskStep, with: Option<ObstacleId>) -> bool {
     f.candidates.iter().all(|c| {
         let named = match with {
             Some(k) => {
                 let hits =
                     |t: &Contact| matches!(t, Contact::World { against, .. } if *against == WorldPart::Obstacle(k));
-                common::collided(c.why.as_ref()).iter().any(hits)
+                c.contacts().iter().any(hits)
             }
-            None => c.why.is_none(),
+            None => c.contacts().is_empty(),
         };
-        c.step == step && named
+        c.step() == step && named
     })
 }
 
@@ -2099,7 +2101,7 @@ fn each_step_runs_in_the_world_its_task_names() {
         let loose = Place {
             support: vec![TABLE],
             world: LOOSE,
-            ..Place::new(robot.default_q(), lifted.held.unwrap(), vec![home])
+            ..Place::new(robot.default_q(), lifted.effect, vec![home])
         };
         let near = Place {
             lower: Vec3::Z * -0.01,
@@ -2165,7 +2167,7 @@ fn a_task_without_its_transit_gives_its_moves_alone() {
     let n = robot.dof();
     // The moves of `alone`, a task without its transit, are those of `whole`, the same task
     // with it, candidate by candidate, and it keeps every candidate `whole` does.
-    let same_moves = |whole: &[TaskPlan], alone: &[TaskPlan], name: &str| {
+    fn same_moves<E>(whole: &[TaskPlan<E>], alone: &[TaskPlan<E>], n: usize, name: &str) {
         assert!(!whole.is_empty(), "{name}");
         for plan in whole {
             let moves = alone.iter().find(|m| m.candidate == plan.candidate);
@@ -2189,7 +2191,7 @@ fn a_task_without_its_transit_gives_its_moves_alone() {
         }
         let quickest_first = alone.windows(2).all(|w| w[0].duration() <= w[1].duration());
         assert!(quickest_first, "{name}");
-    };
+    }
     for device in common::devices(&robot) {
         let name = device.name();
         let whole = pick_from(&robot, vec![top(), top_reversed(), top_across()]);
@@ -2199,7 +2201,7 @@ fn a_task_without_its_transit_gives_its_moves_alone() {
         };
         let picked = pick_in(&device, scene(vec![]), whole.clone(), &o).unwrap();
         let moves = pick_in(&device, scene(vec![]), alone.clone(), &o).unwrap();
-        same_moves(&picked, &moves, &name);
+        same_moves(&picked, &moves, n, &name);
 
         // A start in a ball stops the task that leaves it, and only seeds the other's grasps;
         // tasks of both kinds share a call.
@@ -2225,7 +2227,7 @@ fn a_task_without_its_transit_gives_its_moves_alone() {
         let there = Pose::new(Vec3::new(0.45, -0.2, HALF.z), Quat::IDENTITY);
         let whole = Place {
             support: vec![TABLE],
-            ..Place::new(lifted.end(), lifted.held.clone().unwrap(), vec![there])
+            ..Place::new(lifted.end(), lifted.effect.clone(), vec![there])
         };
         let alone = Place {
             transit: false,
@@ -2237,7 +2239,7 @@ fn a_task_without_its_transit_gives_its_moves_alone() {
                 .remove(0)
                 .unwrap()
         };
-        same_moves(&place(whole), &place(alone), &name);
+        same_moves(&place(whole), &place(alone), n, &name);
     }
 }
 
@@ -2278,7 +2280,7 @@ fn a_pick_keeps_the_fingers_as_narrow_as_it_says() {
         failure
             .candidates
             .iter()
-            .flat_map(|c| common::collided(c.why.as_ref()))
+            .flat_map(|c| c.contacts())
             .any(|c| matches!(
                 c,
                 Contact::World {
@@ -2290,7 +2292,7 @@ fn a_pick_keeps_the_fingers_as_narrow_as_it_says() {
     );
     let plans = both[0]
         .as_ref()
-        .unwrap_or_else(|f| panic!("narrow: {f}: {:?}", f.candidates[0].why));
+        .unwrap_or_else(|f| panic!("narrow: {f}: {:?}", f.candidates[0]));
     let relocked = device.with_robot(&robot.relock(&narrow).unwrap()).unwrap();
     let alone = batchplan::pick(&relocked, &worlds, std::slice::from_ref(&open), &o).unwrap();
     let alone = alone[0].as_ref().unwrap();
@@ -2298,11 +2300,7 @@ fn a_pick_keeps_the_fingers_as_narrow_as_it_says() {
     for (a, b) in plans.iter().zip(alone) {
         assert_eq!(a.approach.control_points, b.approach.control_points);
         assert_eq!(a.depart.control_points, b.depart.control_points);
-        assert_eq!(
-            a.held.as_ref().unwrap().locked,
-            narrow,
-            "held says where the fingers are"
-        );
+        assert_eq!(a.effect.locked, narrow, "held says where the fingers are");
     }
     // The same grasp three times, the fingers narrow for the second alone: the one plan is its.
     let mixed = Pick {
@@ -2319,7 +2317,7 @@ fn a_pick_keeps_the_fingers_as_narrow_as_it_says() {
         assert_eq!(a.candidate, 1, "numbered as the pick's grasps are");
         assert_eq!(a.approach.control_points, b.approach.control_points);
         assert_eq!(a.depart.control_points, b.depart.control_points);
-        assert_eq!(a.held.as_ref().unwrap().locked, narrow);
+        assert_eq!(a.effect.locked, narrow);
     }
     // With every grasp's fingers open, each stops where the open pick's one does, in order.
     let open_thrice = Pick {
@@ -2400,10 +2398,10 @@ fn a_pick_stops_at_as_many_plans_as_will_do_in_its_grasps_order() {
             enough: Some(enough),
             ..every.clone()
         };
-        let same = |found: &[TaskPlan], first: &[usize], what: &str| {
+        let same = |found: &[TaskPlan<Held>], first: &[usize], what: &str| {
             // Those of them the whole pick gives, in its order: quickest first.
             let wanted = all.iter().filter(|plan| first.contains(&plan.candidate));
-            let wanted: Vec<&TaskPlan> = wanted.collect();
+            let wanted: Vec<&TaskPlan<Held>> = wanted.collect();
             assert_eq!(found.len(), wanted.len(), "{name}: {what}");
             for (a, b) in found.iter().zip(wanted) {
                 assert_eq!(a.candidate, b.candidate, "{name}: {what}");
@@ -2493,7 +2491,8 @@ fn a_picks_plans_come_least_cost_first_and_the_quickest_among_equals() {
             ..every.clone()
         }
     };
-    let candidates = |plans: &[TaskPlan]| plans.iter().map(|p| p.candidate).collect::<Vec<_>>();
+    let candidates =
+        |plans: &[TaskPlan<Held>]| plans.iter().map(|p| p.candidate).collect::<Vec<_>>();
     for device in common::devices(&robot) {
         let name = device.name();
         let worlds = device.upload(&[scene(vec![post()])]).unwrap();
@@ -2678,8 +2677,7 @@ fn grasps_whose_fingers_come_in_narrower_are_picked_beside_a_wall() {
         let plans = result[0].as_ref().unwrap_or_else(|f| panic!("{name}: {f}"));
         for plan in plans {
             assert_eq!(
-                plan.held.as_ref().unwrap().locked,
-                task.grasps[plan.candidate].locked,
+                plan.effect.locked, task.grasps[plan.candidate].locked,
                 "{name}: held as its grasp came in"
             );
         }
@@ -2702,10 +2700,10 @@ fn grasps_whose_fingers_come_in_narrower_are_picked_beside_a_wall() {
                     }
                 )
             };
-            common::collided(c.why.as_ref()).iter().any(walls)
+            c.contacts().iter().any(walls)
         };
         for (k, stop) in failure.candidates.iter().enumerate() {
-            let reached = !matches!(stop.why, Some(ToolPathStop::Unreachable { .. }));
+            let reached = !matches!(stop, CandidateStop::Reach(ToolPathStop::Unreachable { .. }));
             assert!(at_wall(stop) || !reached, "{name}: grasp {k}: {stop:?}");
         }
         for plan in plans {
@@ -2809,7 +2807,7 @@ fn as_many_finger_openings_as_fill_a_stack_at_once_are_picked_by_in_one_call() {
     let alone = &alone[0].as_ref().unwrap()[0];
     let last = last.expect("the last grasp's plan");
     assert_eq!(last.approach.control_points, alone.approach.control_points);
-    assert_eq!(last.held.as_ref().unwrap().locked, fingers(WAYS - 1));
+    assert_eq!(last.effect.locked, fingers(WAYS - 1));
 }
 
 /// A place may say how far its hand opens where it lets go (`Place::open`): between two posts 3 cm
@@ -2870,7 +2868,7 @@ fn a_place_lets_go_as_wide_as_it_has_room_to() {
             world: WorldId(1),
             ..Place::new(
                 picked.end(),
-                picked.held.clone().unwrap(),
+                picked.effect.clone(),
                 vec![Pose::new(spot, Quat::IDENTITY)],
             )
         };
@@ -2884,11 +2882,9 @@ fn a_place_lets_go_as_wide_as_it_has_room_to() {
         let stopped = placed[1]
             .as_ref()
             .expect_err("the fingers as loaded come down on the posts");
-        assert_eq!(stopped.candidates[0].step, TaskStep::Reach, "{stopped}");
+        assert_eq!(stopped.candidates[0].step(), TaskStep::Reach, "{stopped}");
         assert!(
-            common::collided(stopped.candidates[0].why.as_ref())
-                .iter()
-                .any(of_posts),
+            stopped.candidates[0].contacts().iter().any(of_posts),
             "{stopped}"
         );
         assert_eq!(
@@ -2898,7 +2894,7 @@ fn a_place_lets_go_as_wide_as_it_has_room_to() {
         );
         let plan = &placed[0]
             .as_ref()
-            .unwrap_or_else(|f| panic!("{f}: {:?}", f.candidates[0].why))[0];
+            .unwrap_or_else(|f| panic!("{f}: {:?}", f.candidates[0]))[0];
         // The first opening clear of the posts where the hand lets go is the plan's, and not
         // the first named.
         let n = robot.dof();
@@ -2915,7 +2911,7 @@ fn a_place_lets_go_as_wide_as_it_has_room_to() {
             first > 0 && first + 1 < open.len(),
             "opening {first} of {open:?}"
         );
-        assert_eq!(plan.opening, Some(first));
+        assert_eq!(plan.effect.opening, Some(first));
         for t in plan.motions() {
             t.check(&robot, None).unwrap();
         }
@@ -2931,8 +2927,8 @@ fn a_place_lets_go_as_wide_as_it_has_room_to() {
             "{backed:?} from {at:?}"
         );
         assert_eq!(
-            plan.placed,
-            Some(object.placed(Pose::new(spot, Quat::IDENTITY)))
+            plan.effect.object,
+            object.placed(Pose::new(spot, Quat::IDENTITY))
         );
 
         // Each place backs off in its own world: after one set down in the open, one whose
@@ -2968,7 +2964,7 @@ fn a_place_lets_go_as_wide_as_it_has_room_to() {
             all_stop(stopped, TaskStep::Reach, Some(the_block)),
             "{stopped:?}"
         );
-        let contacts = common::collided(stopped.candidates[0].why.as_ref());
+        let contacts = stopped.candidates[0].contacts();
         assert!(!contacts.iter().any(of_posts), "{contacts:?}");
 
         // With the loaded opening alone to choose from, the release is reached, the fingers
@@ -2979,11 +2975,9 @@ fn a_place_lets_go_as_wide_as_it_has_room_to() {
         };
         let placed = batchplan::place(&device, &worlds, &[loaded], &o).unwrap();
         let stopped = placed[0].as_ref().unwrap_err();
-        assert_eq!(stopped.candidates[0].step, TaskStep::Depart, "{stopped}");
+        assert_eq!(stopped.candidates[0].step(), TaskStep::Depart, "{stopped}");
         assert!(
-            common::collided(stopped.candidates[0].why.as_ref())
-                .iter()
-                .any(of_posts),
+            stopped.candidates[0].contacts().iter().any(of_posts),
             "{stopped}"
         );
 
@@ -2999,7 +2993,8 @@ fn a_place_lets_go_as_wide_as_it_has_room_to() {
         };
         let placed = batchplan::place(&device, &worlds, &[confined], &o).unwrap();
         let stopped = placed[0].as_ref().unwrap_err();
-        assert!(all_stop(stopped, TaskStep::Transit, None), "{stopped:?}");
+        let constrained = |c: &CandidateStop| *c == CandidateStop::Constrained;
+        assert!(stopped.candidates.iter().all(constrained), "{stopped:?}");
 
         let arm = Place {
             open: vec![fingers(0.02), [("panda_joint1".to_string(), 0.0)].into()],
@@ -3076,7 +3071,7 @@ fn gripping_one_part_lifts_the_whole_body_and_keeps_its_neighbors() {
         &TaskOptions::default(),
     )
     .unwrap();
-    let held = plans[0].held.as_ref().unwrap();
+    let held = &plans[0].effect;
     assert_eq!(held.object, body.placed(Pose::IDENTITY));
     assert!(held.grasp.position.distance(top().position) < 1e-6);
     assert!(held.grasp.rotation.dot(top().rotation).abs() > 0.99999);
@@ -3087,9 +3082,10 @@ fn gripping_one_part_lifts_the_whole_body_and_keeps_its_neighbors() {
         Vec3::new(0.01, 0.015, 0.004),
     ));
     let failure = pick_in(&device, world, task, &TaskOptions::default()).unwrap_err();
-    assert_eq!(failure.candidates[0].step, TaskStep::Depart);
+    assert_eq!(failure.candidates[0].step(), TaskStep::Depart);
     assert!(
-        common::collided(failure.candidates[0].why.as_ref())
+        failure.candidates[0]
+            .contacts()
             .iter()
             .any(|contact| matches!(
                 contact,
@@ -3145,7 +3141,7 @@ fn an_object_of_two_shapes_is_gripped_across_them_and_set_down_whole() {
     let worlds = device.upload(&[world, after, blocked]).unwrap();
     let picked = batchplan::pick(&device, &worlds, &[task], &o).unwrap();
     let picked = picked[0].as_ref().unwrap();
-    let held = picked[0].held.clone().unwrap();
+    let held = picked[0].effect.clone();
     assert_eq!(held.object, right.placed(Pose::IDENTITY));
     let [part] = &held.parts[..] else {
         panic!("the hold has the left half alone: {:?}", held.parts);
@@ -3178,12 +3174,15 @@ fn an_object_of_two_shapes_is_gripped_across_them_and_set_down_whole() {
         "the left half meets the block"
     );
     assert_eq!(
-        placed[0].opening,
+        placed[0].effect.opening,
         Some(0),
         "the hand opens no wider than it must"
     );
-    let [set_down] = &placed[0].carried[..] else {
-        panic!("the left half is set down alone: {:?}", placed[0].carried);
+    let [set_down] = &placed[0].effect.carried[..] else {
+        panic!(
+            "the left half is set down alone: {:?}",
+            placed[0].effect.carried
+        );
     };
     let at = set_down.pose.position;
     assert!(
@@ -3239,17 +3238,35 @@ fn a_pick_checks_its_carried_cylinder_against_a_wall_beside_it() {
     // A centimeter off, the cylinder clears the wall, its spheres reaching up to 5 mm past it.
     let plans =
         pick_in(&device, w.clone(), task.clone(), &o).expect("the cylinder clears the wall");
-    assert_eq!(
-        plans[0].held.as_ref().unwrap().spheres,
-        batchplan::SphereOptions::default()
-    );
-    // 3.5 mm off, they are in the wall as it is lifted.
-    w[side] = wall(0.0035);
-    let failure = pick_in(&device, w, task, &o).unwrap_err();
-    assert_eq!(failure.candidates[0].step, TaskStep::Depart);
-    assert!(common::collided(failure.candidates[0].why.as_ref()).iter().any(|contact|
-        matches!(contact, Contact::World { part: RobotPart::Held(Hand(0)), against, .. } if *against == WorldPart::Obstacle(side))
-    ));
+    assert_eq!(plans[0].effect.spheres, batchplan::SphereOptions::default());
+    // A caller can tighten the returned hold's cover for the same lift in a narrower gap.
+    let mut precise = plans[0].effect.clone();
+    precise.spheres.tolerance = 0.001;
+    precise.spheres.budget = Some(256);
+    let lift = plans[0].depart.sample(60.0).unwrap();
+    let worlds = vec![WorldId(0); lift.positions.len() / robot.dof()];
+    let holdings = vec![std::slice::from_ref(&precise); worlds.len()];
+    for gap in [0.0035, -0.0035] {
+        w[side] = wall(gap);
+        let failure = pick_in(&device, w.clone(), task.clone(), &o).unwrap_err();
+        assert_eq!(failure.candidates[0].step(), TaskStep::Depart);
+        let hits_wall = |contact: &Contact| {
+            matches!(contact,
+            Contact::World { part: RobotPart::Held(Hand(0)), against, .. } if *against == WorldPart::Obstacle(side))
+        };
+        assert!(failure.candidates[0].contacts().iter().any(hits_wall));
+        let mut lifted = w.clone();
+        lifted.remove(BOX).unwrap();
+        let lifted = device.upload(&[lifted]).unwrap();
+        let contacts = device
+            .contacts(&lifted, &worlds, &lift.positions, 0.0, &holdings)
+            .unwrap();
+        assert_eq!(
+            contacts.iter().flatten().any(hits_wall),
+            gap < 0.0,
+            "the tighter cover clears a 3.5 mm gap and detects a 3.5 mm overlap"
+        );
+    }
 }
 
 #[test]
@@ -3291,8 +3308,8 @@ fn the_release_sweep_stops_a_palm_below_the_falling_object() {
         };
         let stopped = plan(&falling).expect_err("the drop passes through the palm");
         let stop = &stopped.candidates[0];
-        assert_eq!(stop.step, TaskStep::Depart);
-        assert!(common::collided(stop.why.as_ref()).iter().any(|c| matches!(c, Contact::World { part: RobotPart::Link(link), against: WorldPart::Object { part: None }, distance } if link == "panda_hand" && *distance < 0.0)), "{stop:?}");
+        assert_eq!(stop.step(), TaskStep::Depart);
+        assert!(stop.contacts().iter().any(|c| matches!(c, Contact::World { part: RobotPart::Link(link), against: WorldPart::Object { part: None }, distance } if link == "panda_hand" && *distance < 0.0)), "{stop:?}");
     }
 }
 
@@ -3323,11 +3340,7 @@ fn holds(device: &Device, worlds: &Worlds, robot: &Robot, grasps: &[Pose]) -> Ve
         Place {
             support: vec![TABLE],
             world: WorldId(1),
-            ..Place::new(
-                plan.end(),
-                plan.held.clone().unwrap(),
-                Vec::<Release>::new(),
-            )
+            ..Place::new(plan.end(), plan.effect.clone(), Vec::<Release>::new())
         }
     });
     each.collect()
@@ -3347,10 +3360,14 @@ fn a_place_checks_which_device_prepared_its_worlds_with_no_tasks_too() {
     assert!(matches!(error, Error::Input(_)), "{error}");
     // So does a pull that plans no transit, which checks the worlds no search does.
     let elsewhere = other.upload(&[scene(vec![])]).unwrap();
-    let pull = batchplan::Pull {
-        transit: false,
-        ..batchplan::Pull::new(robot.default_q(), BOX, vec![top()], Vec3::Y, 0.05)
+    let draw = Stroke::Pull {
+        direction: Vec3::Y,
+        distance: 0.05,
     };
-    let error = batchplan::pull(&device, &elsewhere, &[pull], &o).unwrap_err();
+    let pull = Articulate {
+        transit: false,
+        ..Articulate::new(robot.default_q(), BOX, vec![top()], draw)
+    };
+    let error = batchplan::articulate(&device, &elsewhere, &[pull], &o).unwrap_err();
     assert!(matches!(error, Error::Input(_)), "{error}");
 }

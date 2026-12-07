@@ -10,11 +10,11 @@ use std::f32::consts::FRAC_PI_2;
 
 use batchplan::live::{Follower, FollowerOptions, Keeps};
 use batchplan::{
-    Contact, Device, Error, Goal, Grip, GripperCalibration, Hand, HandGrasps, Handover, Held, Hold,
-    IkFailure, IkProblem, Obstacle, ObstacleId, Pick, Place, PlanFailure, PlanOptions, PlanProblem,
-    Pose, Release, Robot, RobotPart, Sequence, Shape, ShapeGraspOptions, TaskFailure, TaskOptions,
-    TaskPlan, TaskStep, Timing, ToolPath, ToolPathOptions, ToolPathStop, Trajectory, World,
-    WorldId, WorldPart, Worlds,
+    CandidateStop, Contact, Device, Error, Goal, Grip, GripperCalibration, Hand, HandGrasps,
+    Handover, Held, Hold, IkFailure, IkProblem, Obstacle, ObstacleId, Pick, Place, PlanFailure,
+    PlanOptions, PlanProblem, Pose, Release, Robot, RobotPart, Sequence, Shape, ShapeGraspOptions,
+    TaskFailure, TaskOptions, TaskPlan, TaskStep, Timing, ToolPath, ToolPathOptions, ToolPathStop,
+    Trajectory, World, WorldId, WorldPart, Worlds,
 };
 use glam::{Quat, Vec3};
 
@@ -985,7 +985,7 @@ fn picked_by_two(device: &Device) -> (Vec<f32>, Held) {
     let mut picked = batchplan::pick(device, &worlds, &[task], &TaskOptions::default()).unwrap();
     let mut plans = picked.swap_remove(0).expect("the hands pick the bar up");
     let plan = plans.swap_remove(0);
-    (plan.end().to_vec(), plan.held.unwrap())
+    (plan.end().to_vec(), plan.effect)
 }
 
 /// That along `t`, sampled at 1 kHz, hand `second` stays where `t` starts it until hand `first`
@@ -1077,10 +1077,7 @@ fn two_hands_pick_up_the_bar_by_its_ends() {
             let what = format!("{name}: pair {}", plan.candidate);
             let k = plan.candidate;
             assert!(k < firsts.len(), "{what}");
-            let held = plan
-                .held
-                .clone()
-                .expect("a pick leaves the hands holding the bar");
+            let held = plan.effect.clone();
             let mut locked = firsts[k].locked.clone();
             locked.extend(seconds[k].locked.clone());
             assert_eq!(
@@ -1269,7 +1266,7 @@ fn two_hands_set_the_bar_down_and_back_off_in_turn() {
                 (lowered - 0.1).abs() < 2e-3,
                 "{name}: the right hand lowers {lowered} m"
             );
-            assert_eq!(plan.opening, Some(0), "{name}");
+            assert_eq!(plan.effect.opening, Some(0), "{name}");
             in_turn(
                 &robot,
                 &plan.depart,
@@ -1287,7 +1284,7 @@ fn two_hands_set_the_bar_down_and_back_off_in_turn() {
                 );
             }
             let set_down = held.object.placed(release);
-            assert_eq!(plan.placed.as_ref(), Some(&set_down), "{name}");
+            assert_eq!(plan.effect.object, set_down, "{name}");
             let mut there = common::tray_scene();
             there.add(set_down);
             let there = device.upload(&[there]).unwrap();
@@ -1314,7 +1311,7 @@ fn two_hands_pick_carry_and_place_the_bar() {
     let picked = &picked[0].as_ref().expect("the hands pick the bar up")[0];
     let pick_transit = picked.transit.as_ref().expect("the pick plans its transit");
     assert_eq!(&pick_transit.control_points[..n], robot.default_q());
-    let held = picked.held.clone().unwrap();
+    let held = picked.effect.clone();
     let up = common::tray(Vec3::new(0.3, 0.0, 0.45), 0.3).mul_pose(held.grasp);
     let carry = PlanProblem {
         holding: vec![held.clone()],
@@ -1352,7 +1349,7 @@ fn two_hands_pick_carry_and_place_the_bar() {
         away * 1e3
     );
     let release = releases[placed.candidate].pose;
-    assert_eq!(placed.placed, Some(held.object.placed(release)));
+    assert_eq!(placed.effect.object, held.object.placed(release));
 }
 
 /// Where the pot of `pot_on_the_table` stands at the pick, its body's center; where it is carried
@@ -1461,7 +1458,7 @@ fn two_hands_pick_carry_and_place_a_pot_by_its_handles() {
         let picked = batchplan::pick(&device, &worlds, std::slice::from_ref(&pick), &o).unwrap();
         let picked = picked[0].as_ref();
         let picked = &picked.unwrap_or_else(|failure| panic!("{name}: {failure}"))[0];
-        let held = picked.held.clone().expect("a pick holds what it picks up");
+        let held = picked.effect.clone();
         assert_eq!(
             held.object,
             body.placed(Pose::IDENTITY),
@@ -1594,12 +1591,12 @@ fn two_hands_pick_carry_and_place_a_pot_by_its_handles() {
         let plans = plans.unwrap_or_else(|failure| panic!("{name}: {failure}"));
         for plan in plans {
             assert_eq!(
-                plan.placed,
-                Some(body.placed(release)),
+                plan.effect.object,
+                body.placed(release),
                 "{name}: the body set down where the hands let go"
             );
-            let [left, right] = &plan.carried[..] else {
-                panic!("{name}: carried {:?}", plan.carried);
+            let [left, right] = &plan.effect.carried[..] else {
+                panic!("{name}: carried {:?}", plan.effect.carried);
             };
             let set_down = [left, right]
                 .into_iter()
@@ -1619,7 +1616,7 @@ fn two_hands_pick_carry_and_place_a_pot_by_its_handles() {
             }
             // Both hands back off, the fingers open, clear of the pot where it stands.
             let mut there = around.clone();
-            for set in plan.placed.iter().chain(&plan.carried) {
+            for set in std::iter::once(&plan.effect.object).chain(&plan.effect.carried) {
                 there.add(set.clone());
             }
             let there = device.upload(&[there]).unwrap();
@@ -1645,11 +1642,13 @@ fn two_hands_pick_carry_and_place_a_pot_by_its_handles() {
 
 /// What a task's plans come to, to tell two calls' apart: each plan's candidate, cost and
 /// motions' control points.
-fn plans_of(outcome: &Result<Vec<TaskPlan>, TaskFailure>) -> Vec<(usize, f32, Vec<Vec<f32>>)> {
+fn plans_of<E>(
+    outcome: &Result<Vec<TaskPlan<E>>, TaskFailure>,
+) -> Vec<(usize, f32, Vec<Vec<f32>>)> {
     let plans = outcome
         .as_ref()
         .unwrap_or_else(|failure| panic!("{failure}"));
-    let motions = |plan: &TaskPlan| plan.motions().map(|t| t.control_points.clone()).collect();
+    let motions = |plan: &TaskPlan<E>| plan.motions().map(|t| t.control_points.clone()).collect();
     plans
         .iter()
         .map(|plan| (plan.candidate, plan.cost, motions(plan)))
@@ -1680,7 +1679,7 @@ fn one_call_takes_tasks_by_one_hand_and_by_two() {
         let alone = batchplan::pick(&device, &worlds, std::slice::from_ref(task), &o).unwrap();
         assert_eq!(plans_of(outcome), plans_of(&alone[0]));
         let first = &outcome.as_ref().unwrap()[0];
-        let held = first.held.clone().expect("a pick holds what it picked up");
+        let held = first.effect.clone();
         assert_eq!(held.also.len(), usize::from(task.also.is_some()));
         places.push(Place {
             support: vec![ObstacleId(0)],
@@ -1765,7 +1764,7 @@ fn each_holding(device: &Device, worlds: &Worlds, cube: Pose) -> Vec<f32> {
 
 /// Whether the joints `joints` stay where `start` has them at every control point of `plan`'s
 /// motions.
-fn stay(plan: &TaskPlan, start: &[f32], joints: &[usize]) -> bool {
+fn stay<E>(plan: &TaskPlan<E>, start: &[f32], joints: &[usize]) -> bool {
     let n = start.len();
     plan.motions().into_iter().all(|t| {
         let mut points = t.control_points.chunks(n);
@@ -1803,8 +1802,8 @@ fn a_hand_sets_its_object_on_what_the_other_holds() {
         assert_eq!(failure.at(TaskStep::Reach), 1, "{name}: {failure}");
         assert!(
             matches!(
-                failure.candidates[0].why,
-                Some(ToolPathStop::Collision { .. })
+                failure.candidates[0],
+                CandidateStop::Reach(ToolPathStop::Collision { .. })
             ),
             "{name}: {failure}"
         );
@@ -1839,7 +1838,7 @@ fn a_hand_sets_its_object_on_what_the_other_holds() {
                 wanted.position
             );
             let set_down = cube.object.placed(release);
-            assert_eq!(plan.placed.as_ref(), Some(&set_down), "{name}");
+            assert_eq!(plan.effect.object, set_down, "{name}");
             // The cube lies in the world against the bar the left hand still holds.
             let mut there = common::tray_scene();
             let cube = there.add(set_down);
@@ -2244,7 +2243,7 @@ fn a_hand_picks_up_past_what_the_other_holds() {
         let plans = plans.unwrap_or_else(|failure| panic!("{name}: {failure}"));
         for plan in plans {
             let what = format!("{name}: candidate {}", plan.candidate);
-            let held = plan.held.as_ref().expect("a pick holds what it picked up");
+            let held = &plan.effect;
             let transit = plan.transit.as_ref().expect("the pick plans its transit");
             for (kind, t, worlds) in [
                 ("transit", transit, &worlds),
@@ -2269,10 +2268,7 @@ fn a_hand_picks_up_past_what_the_other_holds() {
             );
         }
         // Set down again where it lay, still past the other bar: the place holds it too.
-        let carried = plans[0]
-            .held
-            .clone()
-            .expect("a pick holds what it picked up");
+        let carried = plans[0].effect.clone();
         let back = Place {
             support: vec![ObstacleId(0)],
             holding: vec![other.clone()],
@@ -2591,11 +2587,14 @@ fn what_is_set_on_a_held_thing_rides_on_it() {
         let plans = result[0].as_ref();
         let plans = plans.unwrap_or_else(|failure| panic!("{name}: {failure}"));
         let plan = &plans[0];
-        assert!(plan.carried.is_empty(), "{name}: nothing rode on the cube");
+        assert!(
+            plan.effect.carried.is_empty(),
+            "{name}: nothing rode on the cube"
+        );
 
         // The cube in the bar's frame, where the plan sets it down.
         let bar_at = robot.ee_pose(&start, Hand(0)).mul_pose(bar.grasp.inverse());
-        let placed = plan.placed.as_ref().expect("a place sets its object down");
+        let placed = &plan.effect.object;
         let wanted = bar_at.inverse().mul_pose(placed.pose);
         let on_its_end = Vec3::new(0.0, -0.10, 0.035);
         assert!(
@@ -2603,7 +2602,11 @@ fn what_is_set_on_a_held_thing_rides_on_it() {
             "{name}: the cube lies on the bar's far end, at {}",
             wanted.position
         );
-        let carrying = plan.held.as_ref().expect("the place gives the bar's hold");
+        let carrying = plan
+            .effect
+            .onto
+            .as_ref()
+            .expect("the place gives the bar's hold");
         let bare = Held {
             carries: vec![],
             ..carrying.clone()
@@ -2707,9 +2710,9 @@ fn what_rides_on_a_thing_set_down_is_set_down_with_it() {
         let plans = plans.unwrap_or_else(|failure| panic!("{name}: {failure}"));
         for plan in plans {
             let bar = carrying.object.placed(lying);
-            assert_eq!(plan.placed.as_ref(), Some(&bar), "{name}: the bar alone");
-            let [stands] = &plan.carried[..] else {
-                panic!("{name}: carried {:?}", plan.carried);
+            assert_eq!(plan.effect.object, bar, "{name}: the bar alone");
+            let [stands] = &plan.effect.carried[..] else {
+                panic!("{name}: carried {:?}", plan.effect.carried);
             };
             let wanted = ON_BLOCK + Vec3::new(0.0, -0.10, 0.035);
             assert!(
@@ -2743,16 +2746,15 @@ fn what_rides_on_a_thing_set_down_is_set_down_with_it() {
         let failure = result[1].as_ref();
         let failure = failure.expect_err("the palm meets what rides where it stands");
         assert_eq!(failure.at(TaskStep::Depart), 1, "{name}: {failure}");
-        let against =
-            (common::collided(failure.candidates[0].why.as_ref()).iter()).any(|contact| {
-                matches!(
-                    contact,
-                    Contact::World {
-                        against: WorldPart::Rider(1),
-                        ..
-                    }
-                )
-            });
+        let against = (failure.candidates[0].contacts().iter()).any(|contact| {
+            matches!(
+                contact,
+                Contact::World {
+                    against: WorldPart::Rider(1),
+                    ..
+                }
+            )
+        });
         assert!(against, "{name}: {failure}");
     }
 }
@@ -2833,22 +2835,21 @@ fn what_rides_on_a_support_is_not_passed_through() {
         let failure = result[0].as_ref();
         let failure = failure.expect_err("the rod passes through the block");
         assert_eq!(failure.at(TaskStep::Reach), 1, "{name}: {failure}");
-        let against =
-            (common::collided(failure.candidates[0].why.as_ref()).iter()).any(|contact| {
-                matches!(
-                    contact,
-                    Contact::World {
-                        against: WorldPart::OntoRider(0),
-                        ..
-                    }
-                )
-            });
+        let against = (failure.candidates[0].contacts().iter()).any(|contact| {
+            matches!(
+                contact,
+                Contact::World {
+                    against: WorldPart::OntoRider(0),
+                    ..
+                }
+            )
+        });
         assert!(against, "{name}: {failure}");
 
         let plans = result[1].as_ref();
         let plans = plans.unwrap_or_else(|failure| panic!("{name}: beside the block, {failure}"));
         for plan in plans {
-            let carrying = plan.held.as_ref().expect("the bar's hold");
+            let carrying = plan.effect.onto.as_ref().expect("the bar's hold");
             let [first, second] = &carrying.carries[..] else {
                 panic!("{name}: the bar carries {:?}", carrying.carries);
             };
@@ -2868,7 +2869,7 @@ fn what_rides_on_a_support_is_not_passed_through() {
 /// A capsule riding on the bar lies along the bar's x axis, turned so in the bar's frame. Held,
 /// its spheres lie along that axis: a ball at its end meets what the left hand holds, and one
 /// where the capsule would stand unturned does not. Set down on the block with the bar, it stands
-/// turned so (`TaskPlan::carried`).
+/// turned so (`Placed::carried`).
 #[test]
 fn a_rider_turned_in_its_carriers_frame_rides_turned() {
     let robot = common::two_pandas().unwrap();
@@ -2943,8 +2944,8 @@ fn a_rider_turned_in_its_carriers_frame_rides_turned() {
         let plans = plans.unwrap_or_else(|failure| panic!("{name}: {failure}"));
         let wanted = on_block.mul_pose(lying);
         for plan in plans {
-            let [stands] = &plan.carried[..] else {
-                panic!("{name}: carried {:?}", plan.carried);
+            let [stands] = &plan.effect.carried[..] else {
+                panic!("{name}: carried {:?}", plan.effect.carried);
             };
             let at = stands.pose;
             assert!(
