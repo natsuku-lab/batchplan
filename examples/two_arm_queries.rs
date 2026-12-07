@@ -8,8 +8,9 @@
 //! 12.5 rad after 10 s of refinement. VAMP-MR RRT on a Core Ultra 9 285K: 98%, 0.2 ms,
 //! 12.5 rad. https://cuarms.github.io/assets/paper/cuarms-appendix.pdf
 //!
-//! Here both arms use the repository's Panda spheres with open fingers. Each elapsed time is a
-//! blocking plan call returning a replay-valid path, excluding setup and independent replay.
+//! The 50/50 published queries solved here use our Panda spheres, open fingers and hand mounts
+//! at −45° yaw on both wrists. The published mounts are at 0° on both wrists. Each elapsed time
+//! covers a warmed, blocking plan call returning a replay-valid path, excluding independent replay.
 //! All answers in a batch become available together. Cost is the median over solved queries.
 //!
 //!   cargo run --release --example two_arm_queries -- [--cpu] [--queries file.json]
@@ -114,6 +115,10 @@ fn measure(
     options: &PlanOptions,
     batch: usize,
 ) -> Result<()> {
+    // A straight path can skip optimization. Warm every group so detours exercise it too.
+    for group in problems.chunks(batch) {
+        batchplan::plan(device, worlds, group, options)?;
+    }
     let mut times = Vec::new();
     let mut costs = Vec::new();
     for group in problems.chunks(batch) {
