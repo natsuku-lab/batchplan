@@ -105,7 +105,7 @@ An `SdfGrid` holds signed distances on a regular grid (half floats, interpolated
 | `SdfGrid::from_depth(&device, &image, robot_mask, behind, &options)` | one depth image ([below](#depth-images)) | as `behind` says |
 | `map.grid(&device, unknown)` | depth images fused over time ([below](#fused-maps)) | as `unknown` says |
 
-Grids err toward collision: each point holds at most the true distance, lowered by half a voxel's diagonal, so a grid never reads farther from an obstacle than its geometry and a wall thinner than a voxel still blocks. Obstacles grow in return, by up to a voxel's diagonal for meshes and about three voxels for points and depth. Outside its box a grid reads the nearest box value plus the distance to it, which is exact when the padding exceeds the collision margin plus the robot's largest sphere. The rules of each builder (several shells, a shell facing in, the 4,096-voxel diagonal) are in its rustdoc ([API](api.md)).
+The builders above lower distances conservatively, so even a subvoxel wall in a mesh still blocks. Obstacles grow by up to a voxel's diagonal for meshes and about three voxels for points and depth. `SdfGrid::try_new` rounds caller-supplied distances to half floats without an offset. Outside its box a grid reads the nearest box value plus the distance to it. Padding beyond the collision margin plus the largest robot sphere preserves the collision decision there. The clearance is approximate. The rules of each builder (several shells, a shell facing in, the 4,096-voxel diagonal) are in its rustdoc ([API](api.md)).
 
 ## Depth images
 

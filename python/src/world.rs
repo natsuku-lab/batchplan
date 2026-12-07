@@ -589,7 +589,8 @@ impl World {
     /// obstacle is named for its body, or a geom of the world body by its own name.
     ///
     /// Pass `robot` to omit the robot's bodies automatically, `exclude` for body or geom
-    /// names to omit (such as a currently held object), and `sdf_options` for mesh grids.
+    /// names to omit, and `sdf_options` for mesh grids. Excluding a body removes its descendants
+    /// too. To omit one link of a chain, name just its geoms.
     #[staticmethod]
     #[pyo3(signature = (
         model,

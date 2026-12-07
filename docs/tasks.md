@@ -3,7 +3,8 @@
 ## Picking up and setting down
 
 Give `pick` candidate grasps in the object's frame. Give `place` candidate release poses for the
-object in the world. Each call returns one outcome per task. Run the selected plan's transit if
+object in the world. Each call returns one outcome per task. For a pick, command the fingers to the selected
+grasp's opening (`effect.locked`, or the loaded opening if empty). Run the plan's transit if
 present, then its approach. Close the fingers for a pick or open them for a place before running
 the departure. The task has already timed these motions.
 
@@ -53,9 +54,7 @@ fn main() -> Result<(), Error> {
             return Ok(());
         }
     };
-    // Run the transit and the approach, close the gripper, run the departure. Then set the block
-    // down 40 cm to the right, at any of its turns there, on the table it has left (which keeps
-    // its id).
+    // After executing the pick, set the block down 40 cm to the right on the same table.
     world.remove(block)?;
     let worlds = device.upload(&[world])?;
     let to = Pose::new(Vec3::new(0.45, -0.2, 0.03), Quat::from_rotation_z(0.5));

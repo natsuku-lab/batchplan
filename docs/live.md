@@ -10,7 +10,8 @@ feedback when an arm can lag or be pushed. Set `tolerance` above normal tracking
 
 Keep the default `Keeps::Path` for a tool path, a blended sequence or a grasp approach. The
 follower brakes on the path when the scene blocks it. `Keeps::Goal` permits a new route to the
-endpoint of a free-space plan. Give it the original constraints and holds. [Timing a path](planning.md#executable-trajectories)
+endpoint of a free-space plan at full joint speed scale, without the original hand-speed caps.
+Pass the hand constraints and held objects in `FollowerOptions`. [Timing a path](planning.md#executable-trajectories)
 
 | Tick status | Controller action |
 |---|---|
@@ -22,7 +23,8 @@ endpoint of a free-space plan. Give it the original constraints and holds. [Timi
 
 Resolve stopping contacts against the worlds from the tick where the stop began. A replan
 starts from the state predicted at `now + budget + lead`. A later replan supersedes an earlier one.
-A `Following` before takeover cancels a pending replan when the old trajectory is clear again. The [control-loop example](../examples/control_loop.rs)
+Before takeover, `Following` can mean the detour is still pending or has been dropped.
+Stream `tick.state` to a remote controller that needs to follow that decision. The [control-loop example](../examples/control_loop.rs)
 shows a separate planning worker feeding a fixed-rate joint controller.
 
 ## Servoing to a moving target

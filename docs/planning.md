@@ -9,8 +9,8 @@ must trace a particular line on the way, use a [tool path](tool-paths.md).
 Give `PlanProblem::new(start, goal)` a configuration in the robot's joint order. The goal can be
 joint values, a pose for a single hand, or `Goal::Poses` with one entry per hand. With a pose goal,
 IK starts at and around the start and selects the nearest free solution that keeps the constraints.
-Joints exclusive to an untargeted hand stay at the start for a pose goal. List any additional joints that
-must stay still in `hold`. Pass objects the hands carry in [holding](robots.md#holding-objects).
+IK leaves an untargeted hand's exclusive joints at their start values. List every joint that
+must stay still along the route in `hold`. Pass objects the hands carry in [holding](robots.md#holding-objects).
 
 Upload the scenes together. Set each problem's `world` to its scene's index (`WorldId(0)` by
 default), then call `plan` once with the whole slice. Keep the problems if you will need their goals
@@ -91,7 +91,7 @@ in Hz with `sample`, or reuse a `JointState` and fill it at a time in seconds wi
 
 ### Torque limits
 
-Enable `RobotOptions::torque` when loading the robot. Give gravity in the robot frame and inspect
+Enable `RobotOptions::torque` when loading the robot. `TorqueOptions` describes the model's limits. Give gravity in the robot frame and inspect
 `robot.qualify(false)?.massless` for missing inertials. Set the carried object's `Held::payload`
 and pass that hold in `Timing::holding` on the robot without it attached. Gravity alone can exceed
 a joint's limit, in which case slowing down cannot produce a feasible timing.

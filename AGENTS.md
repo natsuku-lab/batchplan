@@ -43,6 +43,8 @@ keeping the uploaded worlds. Warm the holds you will use on a GPU before startin
 | Generate demonstrations and export them for training | [Training data](docs/training-data.md) |
 | Translate Rust examples to Python or read a live MuJoCo scene | [Python bindings](docs/python.md) |
 
+For unlisted tasks, use the [guide index](docs/README.md). Look up calls and their arguments in the [API](docs/api.md).
+
 ## Qualify the robot
 
 Before relying on a new model, inspect sphere gaps, overhang at the fingertips, and ignored pairs

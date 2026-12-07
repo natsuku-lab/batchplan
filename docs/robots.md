@@ -1,6 +1,6 @@
 # Robots and devices
 
-`Robot::load(path, &RobotOptions)` loads a robot from URDF, MJCF or OpenUSD and gives it a collision model of spheres, fitted to its links or loaded from a file you commit. A `Device` runs batched work for one robot: `Device::gpu` on Vulkan, Metal or DX12 through [wgpu](https://wgpu.rs), or `Device::cpu` on CPU threads, with the same results but for IK, and plans to poses, which can differ slightly: a GPU's IK rounds unlike the CPU's. Make both once and reuse them for every call.
+`Robot::load(path, &RobotOptions)` loads a robot from URDF, MJCF or OpenUSD and gives it a collision model of spheres, fitted to its links or loaded from a file you commit. A `Device` runs batched work for one robot: `Device::gpu` on Vulkan, Metal or DX12 through [wgpu](https://wgpu.rs), or `Device::cpu` on CPU threads. Choose a [device](#devices) and reuse it.
 
 ```rust,no_run
 use batchplan::{CollisionModel, Device, Error, Robot, RobotOptions, World};
@@ -199,7 +199,7 @@ fn main() -> Result<(), Error> {
 
 ## Devices
 
-Both devices run the same calls with the same results, the test suite comparing them throughout, but for IK and plans to poses: a GPU's IK rounds unlike the CPU's, so their solutions can differ slightly. Planning searches run on CPU threads on either device; a GPU wins on large batches of IK seeds, trajectory optimization and distance grids, and the CPU device on a few problems a call, since each GPU call has a fixed cost ([Batches and the GPU](../README.md#batches-and-the-gpu)). `Device::cpu_threads(&robot, n)` runs on `n` threads it owns. Every batch is validated before either device sees it, so malformed input is an `Err` on both.
+Both devices run the same calls and agree within numerical tolerance. Rounding can change IK solutions, plans to poses and optimized trajectory costs. A depth voxel whose centre projects at a pixel boundary can fall in either pixel. Planning searches run on CPU threads on either device; a GPU wins on large batches of IK seeds, trajectory optimization and distance grids, and the CPU device on a few problems a call, since each GPU call has a fixed cost ([Batches and the GPU](../README.md#batches-and-the-gpu)). `Device::cpu_threads(&robot, n)` runs on `n` threads it owns. Every batch is validated before either device sees it, so malformed input is an `Err` on both.
 
 ### Make once, warm up, reuse
 

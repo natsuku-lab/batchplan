@@ -18,7 +18,7 @@ which keep every seed, `at(problem)`, `iter()` and `seeds(problem)`.
 
 Options and problems are built with struct update syntax (`..Default::default()`,
 `..PlanProblem::new(..)`). Answers (`Planned`, `Followed`, `Joined`, `IkSeed`), `Trajectory` and
-the enums that may grow (`Obstacle`, `Error`) are `#[non_exhaustive]`: read their fields, and give
+the enums that may grow (`Shape`, `Error`) are `#[non_exhaustive]`: read their fields, and give
 a `match` on them a wildcard arm. Failures, statuses and contacts are exhaustive, so a `match`
 names each case, and each prints as words.
 """

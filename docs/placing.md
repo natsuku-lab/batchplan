@@ -49,7 +49,7 @@ A `Release` is the object's `pose` where the hand lets go, how far it `drop`s fr
 
 Over spots `spacing` apart, at `turns` turns about the vertical, the object comes straight down and rests where what it touches holds it with its weight tipped 5° any way. It is not tipped or slid into place, so on a slope give the rotation that lies flat on it; a can on its side rolls into a groove or against a lip. What to give:
 
-- **The support's points, flagged** as the surface's `object` (none flagged: all). Every other point is kept 1 cm away, with what lies under it solid: a shelf under another has rests only where the upper one is flagged too.
+- **The support's points, flagged** as the surface's `object` (an empty flag array selects all points, an all-false array selects none). Every other point is kept 1 cm away, with what lies under it solid: a shelf under another has rests only where the upper one is flagged too.
 - **The object's true shape.** A round bottle given as a box rests on a ridge the bottle would roll off. A held object rests as `Held::object` alone, without its `parts` or what it `carries`: for one of several shapes, find rests for the shape that stands lowest, or a place stops where a part sinks into the support.
 - **Where you would have it** (`RestProblem::near`), as a plate's middle: rests come nearest it first, costing their distance, and spots a cell apart are tried around it, which finds a rest narrower than the spacing (a bowl on a dished plate's ring). Leave it out for a whole table.
 - A support seen from above can hold even where its normals face away. Overhanging faces can therefore yield false rests.
@@ -77,7 +77,7 @@ A can into a basket, a bowl into an open drawer: the object falls and lands some
 - **A floor it can see.** A floor, or a wall sloping in under the object, seen at least as deep as the object's middle is over its bottom; a floor no camera saw is no floor.
 - **As deep as it goes.** Falls come nearest `near` first; to prefer the deepest, price each by `sunk` (`Release { cost: -fall.sunk, ..Release::from(&fall) }`).
 - **Small objects.** An object narrower than about 1.6 cm at the defaults, as a standing pencil, has no falls, since gaps are judged as wide as the spots' spacing allows: space the spots nearer.
-- **A container in pieces.** A hollow counts only where its rim lies within the bounds of the support's points, so where a segmentation splits a cabinet from its pulled-out drawer, give every reading about the container, none flagged, with the container as `near`.
+- **A container in pieces.** A hollow counts only where its rim lies within the bounds of the support's points, so where a segmentation splits a cabinet from its pulled-out drawer, give every reading about the container with an empty flag array, with the container as `near`.
 
 ## The place nearest a spot
 
