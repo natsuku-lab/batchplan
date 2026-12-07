@@ -62,8 +62,8 @@ fn links_touch_only_the_obstacles_the_world_lets_them() {
     // An obstacle around the forearm, which no hand link reaches.
     let forearm = robot.link_pose(&q, "panda_link5").unwrap().position;
     let around_forearm = Obstacle::sphere(forearm, 0.08);
-    // A grid, a box, a grid and a sphere, in that order, and configurations all over the joints'
-    // ranges.
+    // A grid, a box, a grid, a sphere and a box, in that order, and configurations all over the
+    // joints' ranges.
     let ball = |center: Vec3, radius: f32| {
         let (cells, voxel, origin) = (21u32, 0.01, center - Vec3::splat(0.1));
         let at = |i: u32| {
@@ -82,6 +82,7 @@ fn links_touch_only_the_obstacles_the_world_lets_them() {
         Obstacle::cuboid(Vec3::new(0.5, 0.2, 0.3), Vec3::new(0.05, 0.1, 0.15)),
         ball(Vec3::new(0.3, -0.25, 0.55), 0.05),
         Obstacle::sphere(Vec3::new(0.2, 0.3, 0.6), 0.08),
+        Obstacle::cuboid(Vec3::new(0.35, -0.3, 0.2), Vec3::splat(0.06)),
     ];
     let model = robot.collision_model();
     let every_link: Vec<&str> = model.spheres.keys().map(String::as_str).collect();
@@ -129,16 +130,18 @@ fn links_touch_only_the_obstacles_the_world_lets_them() {
             "{name}: links not named still collide with a touched obstacle"
         );
         // A touch stays with its obstacle where a world holds distance grids among the others:
-        // an obstacle every link may touch is as good as gone, as one removed is, a box after a
-        // grid and a grid after a box, and contacts name each obstacle by its id.
-        for touched in [1, 2] {
+        // obstacles every link may touch are as good as gone, as those removed are, at the start,
+        // a box after a grid, a grid after a box, two in a row between boxes and at the end, and
+        // contacts name each obstacle by its id.
+        for gone in [&[0][..], &[1], &[2], &[2, 3], &[4]] {
+            let mut skipping = World::new(among_grids.clone());
             let mut without = World::new(among_grids.clone());
-            without.remove(ObstacleId(touched)).unwrap();
-            let worlds = [
-                World::new(among_grids.clone()),
-                touching(among_grids.clone(), ObstacleId(touched), &every_link),
-                without,
-            ];
+            for &k in gone {
+                let every = Touch::new(every_link.iter().copied());
+                skipping[ObstacleId(k)].touch.push(every);
+                without.remove(ObstacleId(k)).unwrap();
+            }
+            let worlds = [World::new(among_grids.clone()), skipping, without];
             let uploaded = device.upload(&worlds).unwrap();
             let evaluated = |world: WorldId| {
                 let item_world = vec![world; many.len() / robot.dof()];
@@ -153,13 +156,13 @@ fn links_touch_only_the_obstacles_the_world_lets_them() {
             );
             assert_ne!(
                 whole.world_clearance, removed.world_clearance,
-                "{name}: obstacle {touched} must be in reach to test anything"
+                "{name}: obstacles {gone:?} must be in reach to test anything"
             );
             assert_eq!(
                 skipped.world_clearance, removed.world_clearance,
-                "{name}: obstacle {touched}, which every link may touch, still counts"
+                "{name}: obstacles {gone:?}, which every link may touch, still count"
             );
-            assert_eq!(skipped.cost, removed.cost, "{name}: obstacle {touched}");
+            assert_eq!(skipped.cost, removed.cost, "{name}: obstacles {gone:?}");
             // Its contacts name the others by their ids, beside the place it left.
             let item_world = vec![WorldId(2); many.len() / robot.dof()];
             let contacts = device
@@ -183,8 +186,8 @@ fn links_touch_only_the_obstacles_the_world_lets_them() {
             for k in (0..among_grids.len()).map(ObstacleId) {
                 assert_eq!(
                     named.contains(&k),
-                    k.0 != touched,
-                    "{name}: {k}, beside obstacle {touched}, which was removed"
+                    !gone.contains(&k.0),
+                    "{name}: {k}, beside obstacles {gone:?}, which were removed"
                 );
             }
         }

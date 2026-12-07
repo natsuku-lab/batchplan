@@ -172,7 +172,9 @@ impl World {
 
     /// Takes obstacle `id` out of the world, as a hand picking it up does, and returns it, with
     /// its name and touches. Every other obstacle keeps its id. An `Error::Input` for an id the
-    /// world does not have.
+    /// world does not have. Ids are never reused, and each removed one stays an empty place that
+    /// iterating, uploading and exporting the world still walk: a world changed over many ticks is
+    /// built again ([`World::new`], or Python's `World.sync_from_mujoco`), not kept.
     pub fn remove(&mut self, id: ObstacleId) -> Result<Obstacle> {
         let slot = self.obstacles.get_mut(id.0).and_then(Option::take);
         slot.ok_or_else(|| input!("obstacle {} is not in the world", id.0))
