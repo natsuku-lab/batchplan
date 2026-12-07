@@ -10,10 +10,11 @@ use std::f32::consts::FRAC_PI_2;
 
 use batchplan::live::{Follower, FollowerOptions, Keeps};
 use batchplan::{
-    Contact, Device, Error, Goal, Grip, GripperCalibration, HandGrasps, Handover, Held, Hold,
-    IkFailure, IkProblem, JoinOptions, Obstacle, Pick, Place, PlanFailure, PlanOptions,
+    Contact, Device, Error, Goal, Grip, GripperCalibration, Hand, HandGrasps, Handover, Held, Hold,
+    IkFailure, IkProblem, JoinOptions, Obstacle, ObstacleId, Pick, Place, PlanFailure, PlanOptions,
     PlanProblem, Pose, Release, Robot, Sequence, ShapeGraspOptions, TaskFailure, TaskOptions,
-    TaskPlan, TaskStep, ToolPath, ToolPathOptions, ToolPathStop, Trajectory, World, Worlds,
+    TaskPlan, TaskStep, ToolPath, ToolPathOptions, ToolPathStop, Trajectory, World, WorldId,
+    Worlds,
 };
 use glam::{Quat, Vec3};
 
@@ -31,11 +32,11 @@ fn bar() -> Held {
         parts: vec![],
         carries: vec![],
         touch_links: vec![],
-        hand: 0,
+        hand: Hand(0),
         object: Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.015, 0.16, 0.015)),
         grasp: grasp(1.0),
         also: vec![Grip {
-            hand: 1,
+            hand: Hand(1),
             grasp: grasp(-1.0),
         }],
         locked: Default::default(),
@@ -94,7 +95,7 @@ fn holding_at(device: &Device, worlds: &Worlds, at: Vec3, seed: &[f32]) -> Vec<f
         holding: Some(bar()),
         ..IkProblem {
             targets: vec![Some(left_at(at, 0.0)), None],
-            ..IkProblem::new(0, Pose::IDENTITY)
+            ..IkProblem::new(Pose::IDENTITY)
         }
     };
     let solved = batchplan::solve_ik(device, worlds, &[problem], &common::fixture_ik()).unwrap();
@@ -138,7 +139,7 @@ fn ik_places_the_other_hand_at_its_grasp() {
             holding: Some(bar()),
             ..IkProblem {
                 targets: vec![Some(left), second],
-                ..IkProblem::new(0, Pose::IDENTITY)
+                ..IkProblem::new(Pose::IDENTITY)
             }
         };
         let o = common::fixture_ik();
@@ -160,7 +161,7 @@ fn ik_places_the_other_hand_at_its_grasp() {
             ..bar()
         };
         let touches = |held: &Held| {
-            let contacts = device.contacts_holding(&worlds, &[0], q, 0.0, &[Some(held)]);
+            let contacts = device.contacts_holding(&worlds, &[WorldId(0)], q, 0.0, &[Some(held)]);
             contacts.unwrap().remove(0)
         };
         assert!(touches(&held).is_empty(), "{:?}", touches(&held));
@@ -199,9 +200,9 @@ fn ik_places_the_other_hand_at_its_grasp() {
         );
         for k in 0..solved.seeds {
             let q = solved.solution(k);
-            let tool = robot.ee_pose(q, 0).mul_pose(tip).position;
+            let tool = robot.ee_pose(q, Hand(0)).mul_pose(tip).position;
             let tool = tool.distance(left.mul_pose(tip).position);
-            let hand = robot.ee_pose(q, 1).position.distance(right.position);
+            let hand = robot.ee_pose(q, Hand(1)).position.distance(right.position);
             let read = solved.position_error[k];
             assert!(
                 (read - tool.max(hand)).abs() < 1e-5,
@@ -225,7 +226,7 @@ fn ik_places_the_other_hand_at_its_grasp() {
         let failure = &batchplan::ik::failures(&device, &worlds, &result, &o).unwrap()[0];
         assert!(
             matches!(failure, Some(IkFailure::Unreachable { hands })
-                if hands.iter().any(|h| h.hand == 1 && !h.converged)),
+                if hands.iter().any(|h| h.hand == Hand(1) && !h.converged)),
             "{}: the right hand short of its grasp: {failure:?}",
             device.name()
         );
@@ -255,7 +256,6 @@ fn plans_carry_what_two_hands_hold_rigid_between_them() {
             .map(|&(at, yaw)| PlanProblem {
                 holding: Some(bar()),
                 ..PlanProblem::new(
-                    0,
                     start.clone(),
                     Goal::Poses(vec![Some(left_at(at, yaw)), None]),
                 )
@@ -287,7 +287,7 @@ fn plans_carry_what_two_hands_hold_rigid_between_them() {
             let samples = timed.positions.len() / timed.dof;
             let contacts = device.contacts_holding(
                 &worlds,
-                &vec![0; samples],
+                &vec![WorldId(0); samples],
                 &timed.positions,
                 0.0,
                 &vec![Some(&held); samples],
@@ -297,7 +297,7 @@ fn plans_carry_what_two_hands_hold_rigid_between_them() {
             // The same ends, holding nothing.
             let n = robot.dof();
             let goal = s.solution[s.solution.len() - n..].to_vec();
-            let loose = [PlanProblem::new(0, start.clone(), goal)];
+            let loose = [PlanProblem::new(start.clone(), goal)];
             let loose = batchplan::plan(&device, &worlds, &loose, &o).unwrap();
             if let Some(path) = loose.best(0)
                 && strays(&robot, path).0 > 0.01
@@ -349,11 +349,17 @@ fn a_hold_another_hand_cannot_share_is_an_input_error() {
     let not_finite = Pose::new(Vec3::new(f32::NAN, 0.0, 0.0), second.grasp.rotation);
     let cases = [
         (
-            vec![Grip { hand: 2, ..second }],
+            vec![Grip {
+                hand: Hand(2),
+                ..second
+            }],
             "hand 2 holds the object too",
         ),
         (
-            vec![Grip { hand: 0, ..second }],
+            vec![Grip {
+                hand: Hand(0),
+                ..second
+            }],
             "hand 0 holds the object too",
         ),
         (vec![second, second], "hand 1 holds the object too"),
@@ -377,7 +383,7 @@ fn a_hold_another_hand_cannot_share_is_an_input_error() {
         parts: vec![],
         carries: vec![],
         touch_links: vec![],
-        hand: 1,
+        hand: Hand(1),
         also: vec![],
         object: Obstacle::cuboid(Vec3::ZERO, Vec3::splat(0.02)),
         grasp: Pose::IDENTITY,
@@ -392,7 +398,7 @@ fn a_hold_another_hand_cannot_share_is_an_input_error() {
         holding: Some(bar()),
         ..IkProblem {
             targets: vec![Some(left_at(LOW, 0.0)), None],
-            ..IkProblem::new(0, Pose::IDENTITY)
+            ..IkProblem::new(Pose::IDENTITY)
         }
     };
     input(
@@ -406,14 +412,14 @@ fn a_hold_another_hand_cannot_share_is_an_input_error() {
             holding: Some(held.clone()),
             ..IkProblem {
                 targets: vec![Some(left_at(LOW, 0.0)), None],
-                ..IkProblem::new(0, Pose::IDENTITY)
+                ..IkProblem::new(Pose::IDENTITY)
             }
         };
         let solved = batchplan::solve_ik(&device, &worlds, &[ik], &common::fixture_ik());
         input(solved, names);
         let carry = PlanProblem {
             holding: Some(held),
-            ..PlanProblem::new(0, start.clone(), start.clone())
+            ..PlanProblem::new(start.clone(), start.clone())
         };
         let planned = batchplan::plan(&device, &worlds, &[carry], &PlanOptions::default());
         input(planned, names);
@@ -449,7 +455,6 @@ fn joins_keep_both_hands_on_what_they_hold() {
         let carry = PlanProblem {
             holding: Some(bar()),
             ..PlanProblem::new(
-                0,
                 from.clone(),
                 Goal::Poses(vec![Some(left_at(LOW + at, yaw)), None]),
             )
@@ -463,7 +468,7 @@ fn joins_keep_both_hands_on_what_they_hold() {
     // radians, and how many joins blend.
     let joined = |holding: Option<Held>| {
         let sequence = Sequence {
-            world: 0,
+            world: WorldId(0),
             blends: vec![0.3; paths.len() - 1],
             paths: paths.clone(),
             constraints: vec![],
@@ -500,7 +505,7 @@ fn a_follower_keeps_both_hands_on_what_it_holds() {
     let device = Device::cpu(&robot).unwrap();
     let worlds = device.upload(&[common::tray_scene()]).unwrap();
     let start = holding_at(&device, &worlds, LOW, robot.default_q());
-    let away = [PlanProblem::new(0, start, robot.default_q())];
+    let away = [PlanProblem::new(start, robot.default_q())];
     let away = batchplan::plan(&device, &worlds, &away, &PlanOptions::default()).unwrap();
     let path = away.best(0).expect("the hands leave the bar");
     let trajectory = Trajectory::try_new(&robot, path, 1.0).unwrap();
@@ -509,14 +514,20 @@ fn a_follower_keeps_both_hands_on_what_it_holds() {
         keeps: Keeps::Goal,
         ..FollowerOptions::default()
     };
-    assert!(Follower::try_new(&robot, 0, trajectory.clone(), 0.0, options(None)).is_ok());
+    assert!(Follower::try_new(&robot, WorldId(0), trajectory.clone(), 0.0, options(None)).is_ok());
     let one_hand = Held {
         also: vec![],
         ..bar()
     };
-    let alone = Follower::try_new(&robot, 0, trajectory.clone(), 0.0, options(Some(one_hand)));
+    let alone = Follower::try_new(
+        &robot,
+        WorldId(0),
+        trajectory.clone(),
+        0.0,
+        options(Some(one_hand)),
+    );
     assert!(alone.is_ok());
-    let refused = Follower::try_new(&robot, 0, trajectory, 0.0, options(Some(bar())));
+    let refused = Follower::try_new(&robot, WorldId(0), trajectory, 0.0, options(Some(bar())));
     input(
         refused.map(|_| ()),
         "the trajectory's goal breaks the follower's constraints",
@@ -524,10 +535,10 @@ fn a_follower_keeps_both_hands_on_what_it_holds() {
 }
 
 /// Hand `hand`'s straight move from `start` through `waypoints`, holding `holding`.
-fn straight(start: &[f32], hand: usize, waypoints: Vec<Pose>, holding: Option<Held>) -> ToolPath {
+fn straight(start: &[f32], hand: Hand, waypoints: Vec<Pose>, holding: Option<Held>) -> ToolPath {
     ToolPath {
         holding,
-        ..ToolPath::new(0, start, hand, waypoints)
+        ..ToolPath::new(start, hand, waypoints)
     }
 }
 
@@ -550,9 +561,9 @@ fn a_straight_move_takes_the_other_hand_along() {
                 .mul_pose(held.also[0].grasp)
         };
         let paths = [
-            straight(&start, 0, vec![lifted], Some(bar())),
-            straight(&start, 1, vec![right(lifted)], Some(bar())),
-            straight(&start, 0, vec![lifted], None),
+            straight(&start, Hand(0), vec![lifted], Some(bar())),
+            straight(&start, Hand(1), vec![right(lifted)], Some(bar())),
+            straight(&start, Hand(0), vec![lifted], None),
         ];
         let o = Default::default();
         let followed = batchplan::follow(&device, &worlds, &paths, &o).unwrap();
@@ -570,7 +581,8 @@ fn a_straight_move_takes_the_other_hand_along() {
                 away * 1e3
             );
             let end = &path[path.len() - n..];
-            let up = robot.ee_pose(end, 1).position.z - robot.ee_pose(&start, 1).position.z;
+            let up =
+                robot.ee_pose(end, Hand(1)).position.z - robot.ee_pose(&start, Hand(1)).position.z;
             assert!(
                 (up - 0.15).abs() < 2e-3,
                 "{name}: the right hand rose {up} m"
@@ -578,7 +590,6 @@ fn a_straight_move_takes_the_other_hand_along() {
             let on = PlanProblem {
                 holding: Some(bar()),
                 ..PlanProblem::new(
-                    0,
                     end.to_vec(),
                     Goal::Poses(vec![Some(left_at(LOW, 0.0)), None]),
                 )
@@ -594,7 +605,7 @@ fn a_straight_move_takes_the_other_hand_along() {
             left_behind > 0.1,
             "holding nothing, the right hand stays where it was: {left_behind} m"
         );
-        let off = straight(robot.default_q(), 0, vec![lifted], Some(bar()));
+        let off = straight(robot.default_q(), Hand(0), vec![lifted], Some(bar()));
         input(
             batchplan::follow(&device, &worlds, &[off], &o),
             "path 0: at the start, hand 1 is not at its grasp of the object hand 0 holds",
@@ -605,7 +616,10 @@ fn a_straight_move_takes_the_other_hand_along() {
 /// The other hand's place in the path's hand's frame, and the farthest it moves from `place`
 /// there over a path sampled at 1 kHz once timed: meters, radians.
 fn place_of_the_right(robot: &Robot, q: &[f32]) -> Pose {
-    robot.ee_pose(q, 0).inverse().mul_pose(robot.ee_pose(q, 1))
+    robot
+        .ee_pose(q, Hand(0))
+        .inverse()
+        .mul_pose(robot.ee_pose(q, Hand(1)))
 }
 
 fn moves_from(robot: &Robot, place: Pose, path: &[f32]) -> (f32, f32) {
@@ -653,7 +667,7 @@ fn a_straight_move_keeps_the_hands_as_the_start_has_them() {
             precision,
             ..Default::default()
         };
-        let path = straight(&start, 0, vec![lifted], Some(held.clone()));
+        let path = straight(&start, Hand(0), vec![lifted], Some(held.clone()));
         let followed = batchplan::follow(&device, &worlds, &[path], &o).unwrap();
         assert_eq!(followed.fraction[0], 1.0, "{:?}", followed.stopped[0]);
         let (away, turned) = moves_from(&robot, place, &followed.paths[0]);
@@ -682,9 +696,9 @@ fn a_hand_that_does_not_hold_leaves_those_that_do_alone() {
     assert_eq!((robot.hands(), robot.dof()), (3, two.dof()));
     let device = Device::cpu(&robot).unwrap();
     let worlds = device.upload(&[common::tray_scene()]).unwrap();
-    let elbow = robot.ee_pose(&start, 2);
+    let elbow = robot.ee_pose(&start, Hand(2));
     let raised = Pose::new(elbow.position + Vec3::Z * 0.02, elbow.rotation);
-    let path = straight(&start, 2, vec![raised], Some(bar()));
+    let path = straight(&start, Hand(2), vec![raised], Some(bar()));
     input(
         batchplan::follow(
             &device,
@@ -695,14 +709,14 @@ fn a_hand_that_does_not_hold_leaves_those_that_do_alone() {
         "path 0: hand 2 follows a path on joints that move hand 0",
     );
     let still = ToolPath {
-        hold: robot.hand_joints(2),
+        hold: robot.hand_joints(Hand(2)),
         ..path
     };
     // It has no joints left to move on. In one call with a path of a hand that holds, each comes
     // to what it does alone.
     let lifted = straight(
         &start,
-        0,
+        Hand(0),
         vec![left_at(LOW + Vec3::Z * 0.1, 0.0)],
         Some(bar()),
     );
@@ -717,13 +731,13 @@ fn a_hand_that_does_not_hold_leaves_those_that_do_alone() {
         also: vec![
             bar().also[0],
             Grip {
-                hand: 2,
+                hand: Hand(2),
                 grasp: Pose::IDENTITY,
             },
         ],
         ..bar()
     };
-    let place = Place::new(0, start, three, [common::tray(LOW, 0.0)]);
+    let place = Place::new(start, three, [common::tray(LOW, 0.0)]);
     input(
         batchplan::place(&device, &worlds, &[place], &Default::default()),
         "2 other hands hold the object with hand 0",
@@ -747,12 +761,16 @@ fn a_hand_that_let_go_backs_off_what_the_other_holds() {
             ..bar()
         };
         let touching = Held {
-            touch_links: robot.hand_links(1).into_iter().map(String::from).collect(),
+            touch_links: robot
+                .hand_links(Hand(1))
+                .into_iter()
+                .map(String::from)
+                .collect(),
             ..alone.clone()
         };
-        let at = robot.ee_pose(&start, 1);
+        let at = robot.ee_pose(&start, Hand(1));
         let back = Pose::new(at.position - at.rotation * Vec3::Z * 0.1, at.rotation);
-        let off = |held: &Held| straight(&start, 1, vec![back], Some(held.clone()));
+        let off = |held: &Held| straight(&start, Hand(1), vec![back], Some(held.clone()));
         let o = ToolPathOptions::default();
         let followed = batchplan::follow(&device, &worlds, &[off(&alone), off(&touching)], &o);
         let followed = followed.unwrap();
@@ -772,22 +790,22 @@ fn a_hand_that_let_go_backs_off_what_the_other_holds() {
         let end = &followed.paths[1][followed.paths[1].len() - n..];
         assert!(
             robot
-                .ee_pose(end, 0)
+                .ee_pose(end, Hand(0))
                 .position
-                .distance(robot.ee_pose(&start, 0).position)
+                .distance(robot.ee_pose(&start, Hand(0)).position)
                 < 1e-6
         );
-        assert!((robot.ee_pose(end, 1).position.distance(at.position) - 0.1).abs() < 2e-3);
+        assert!((robot.ee_pose(end, Hand(1)).position.distance(at.position) - 0.1).abs() < 2e-3);
         // A plan from there, the right arm going home while the left holds still.
         let home: Vec<f32> = (0..n)
-            .map(|j| match robot.hand_joints(1).contains(&j) {
+            .map(|j| match robot.hand_joints(Hand(1)).contains(&j) {
                 true => robot.default_q()[j],
                 false => start[j],
             })
             .collect();
         let away = |held: &Held| PlanProblem {
             holding: Some(held.clone()),
-            ..PlanProblem::new(0, start.clone(), home.clone())
+            ..PlanProblem::new(start.clone(), home.clone())
         };
         let plans = [away(&alone), away(&touching)];
         let planned = batchplan::plan(&device, &worlds, &plans, &PlanOptions::default()).unwrap();
@@ -830,7 +848,7 @@ fn the_other_hand_keeps_its_grasp_between_steps() {
     let device = Device::cpu(&robot).unwrap();
     let worlds = device.upload(&[common::tray_scene()]).unwrap();
     let start = holding_at(&device, &worlds, LOW + Vec3::Z * 0.1, robot.default_q());
-    let left = robot.ee_pose(&start, 0);
+    let left = robot.ee_pose(&start, Hand(0));
     let turned = Pose::new(
         left.position,
         left.rotation * glam::Quat::from_rotation_z(0.5),
@@ -842,8 +860,8 @@ fn the_other_hand_keeps_its_grasp_between_steps() {
         ..Default::default()
     };
     let turns = [
-        straight(&start, 0, vec![turned], Some(bar())),
-        straight(&start, 0, vec![turned], None),
+        straight(&start, Hand(0), vec![turned], Some(bar())),
+        straight(&start, Hand(0), vec![turned], None),
     ];
     let followed = batchplan::follow(&device, &worlds, &turns, &coarse).unwrap();
     assert_eq!(followed.fraction, [1.0; 2], "{:?}", followed.stopped);
@@ -862,7 +880,7 @@ fn the_other_hand_keeps_its_grasp_between_steps() {
     );
     let [turn, _] = turns;
     let held_still = ToolPath {
-        hold: robot.hand_joints(1),
+        hold: robot.hand_joints(Hand(1)),
         ..turn
     };
     let stopped = batchplan::follow(&device, &worlds, &[held_still], &coarse).unwrap();
@@ -878,7 +896,7 @@ fn the_other_hand_keeps_its_grasp_between_steps() {
     assert_eq!(*waypoint, Some(0));
     assert_eq!(hands.len(), 2);
     assert!(hands[0].converged && !hands[1].converged, "{hands:?}");
-    assert_eq!((hands[1].hand, hands[1].target), (1, *at));
+    assert_eq!((hands[1].hand, hands[1].target), (Hand(1), *at));
     assert!(
         hands[1].position_error > 0.05 && hands[1].rotation_error > 0.4,
         "{hands:?}"
@@ -892,7 +910,7 @@ fn a_handover_refuses_what_two_hands_hold() {
     let device = Device::cpu(&robot).unwrap();
     let worlds = device.upload(&[common::tray_scene()]).unwrap();
     let start = holding_at(&device, &worlds, LOW, robot.default_q());
-    let handover = Handover::new(&robot, 0, start, bar(), 1);
+    let handover = Handover::new(&robot, start, bar(), Hand(1));
     input(
         batchplan::handover(&device, &worlds, &[handover], &Default::default()),
         "hands 0 and 1 hold the object together",
@@ -914,7 +932,10 @@ fn bar_on_the_block() -> World {
 /// hand 0), as `grasps` holds it toward its ends: the two that close across it, each way round.
 fn from_above(hand: usize) -> Vec<Hold> {
     let calibration = GripperCalibration::new(0.08, 0.0, HashMap::new());
-    let gripper = common::panda().unwrap().gripper(0, &calibration).unwrap();
+    let gripper = common::panda()
+        .unwrap()
+        .gripper(Hand(0), &calibration)
+        .unwrap();
     let options = ShapeGraspOptions {
         along: 0.75,
         floor: Some(0.255),
@@ -948,11 +969,11 @@ fn pick_by_two(robot: &Robot) -> Pick {
         pairs.map(|(a, b)| (a.clone(), b.clone())).unzip();
     Pick {
         also: Some(HandGrasps {
-            hand: 1,
+            hand: Hand(1),
             grasps: seconds,
         }),
-        support: vec![0],
-        ..Pick::new(0, robot.default_q(), 1, firsts)
+        support: vec![ObstacleId(0)],
+        ..Pick::new(robot.default_q(), ObstacleId(1), firsts)
     }
 }
 
@@ -974,27 +995,27 @@ fn in_turn(robot: &Robot, t: &Trajectory, [first, second]: [usize; 2], what: &st
     let n = robot.dof();
     let points = &t.control_points;
     let (begin, end) = (&points[..n], &points[points.len() - n..]);
-    let waiting = robot.ee_pose(begin, second).position;
-    let done = robot.ee_pose(end, first).position;
+    let waiting = robot.ee_pose(begin, Hand(second)).position;
+    let done = robot.ee_pose(end, Hand(first)).position;
     let timed = t.sample(1000.0).unwrap();
     for (k, q) in timed.positions.chunks(n).enumerate() {
-        let waits = robot.ee_pose(q, second).position.distance(waiting) < 1e-4;
-        let there = robot.ee_pose(q, first).position.distance(done) < 1e-4;
+        let waits = robot.ee_pose(q, Hand(second)).position.distance(waiting) < 1e-4;
+        let there = robot.ee_pose(q, Hand(first)).position.distance(done) < 1e-4;
         assert!(
             waits || there,
             "{what}: at {k} ms hand {first} moves while hand {second} does"
         );
     }
     for hand in [first, second] {
-        let moved = robot.ee_pose(begin, hand).position;
-        let moved = moved.distance(robot.ee_pose(end, hand).position);
+        let moved = robot.ee_pose(begin, Hand(hand)).position;
+        let moved = moved.distance(robot.ee_pose(end, Hand(hand)).position);
         assert!(moved > 0.05, "{what}: hand {hand} moves {moved} m");
     }
 }
 
 /// The fastest hand `hand` moves along `t`, sampled at 1 kHz: from the joint velocities, the
 /// hand's positions 5 ms of that motion either side.
-fn fastest(robot: &Robot, t: &Trajectory, hand: usize) -> f32 {
+fn fastest(robot: &Robot, t: &Trajectory, hand: Hand) -> f32 {
     let n = robot.dof();
     let timed = t.sample(1000.0).unwrap();
     let states = timed.positions.chunks(n).zip(timed.velocities.chunks(n));
@@ -1015,7 +1036,7 @@ fn colliding(device: &Device, worlds: &Worlds, held: &Held, t: &Trajectory) -> u
     let samples = timed.positions.len() / timed.dof;
     let contacts = device.contacts_holding(
         worlds,
-        &vec![0; samples],
+        &vec![WorldId(0); samples],
         &timed.positions,
         0.0,
         &vec![Some(held); samples],
@@ -1068,11 +1089,11 @@ fn two_hands_pick_up_the_bar_by_its_ends() {
             locked.extend(seconds[k].locked.clone());
             assert_eq!(
                 (held.hand, held.grasp, &held.locked),
-                (0, firsts[k].pose, &locked),
+                (Hand(0), firsts[k].pose, &locked),
                 "{what}"
             );
             let second = Grip {
-                hand: 1,
+                hand: Hand(1),
                 grasp: seconds[k].pose,
             };
             assert_eq!(held.also, [second], "{what}");
@@ -1086,7 +1107,7 @@ fn two_hands_pick_up_the_bar_by_its_ends() {
             let points = &plan.approach.control_points;
             let grasped = &points[points.len() - n..];
             for (hand, grasp) in [(0, firsts[k].pose), (1, seconds[k].pose)] {
-                let (at, wanted) = (robot.ee_pose(grasped, hand), lying.mul_pose(grasp));
+                let (at, wanted) = (robot.ee_pose(grasped, Hand(hand)), lying.mul_pose(grasp));
                 assert!(
                     at.position.distance(wanted.position) < 2e-3
                         && at.rotation.angle_between(wanted.rotation) < 0.02,
@@ -1095,7 +1116,7 @@ fn two_hands_pick_up_the_bar_by_its_ends() {
             }
             for (kind, t) in [("in", &plan.approach), ("away", &plan.depart)] {
                 for hand in [0, 1] {
-                    let fastest = fastest(&robot, t, hand);
+                    let fastest = fastest(&robot, t, Hand(hand));
                     assert!(
                         fastest <= o.tool_speed * (1.0 + 1e-3),
                         "{what}: hand {hand} moves {kind} at {fastest} m/s"
@@ -1108,7 +1129,7 @@ fn two_hands_pick_up_the_bar_by_its_ends() {
                 "{what}: the lift moves the right hand {:.2} mm and {turned:.4} rad off its grasp",
                 away * 1e3
             );
-            let height = |q: &[f32]| robot.ee_pose(q, 1).position.z;
+            let height = |q: &[f32]| robot.ee_pose(q, Hand(1)).position.z;
             let rose = height(plan.end()) - height(grasped);
             assert!(
                 (rose - task.lift.z).abs() < 2e-3,
@@ -1163,11 +1184,11 @@ fn two_hands_refuse_what_they_cannot_share() {
     };
     let cases = [
         (
-            second(&|also| also.hand = 2),
+            second(&|also| also.hand = Hand(2)),
             "task 0: hand 2 takes hold with hand 0",
         ),
         (
-            second(&|also| also.hand = 0),
+            second(&|also| also.hand = Hand(0)),
             "task 0: hand 0 takes hold with hand 0",
         ),
         (
@@ -1201,7 +1222,7 @@ fn two_hands_refuse_what_they_cannot_share() {
         input(batchplan::pick(&device, &worlds, &[pick], &o), names);
     }
     let bare = device.upload(&[common::tray_scene()]).unwrap();
-    let off = Place::new(0, robot.default_q(), bar(), [common::tray(ON_BLOCK, 0.0)]);
+    let off = Place::new(robot.default_q(), bar(), [common::tray(ON_BLOCK, 0.0)]);
     input(
         batchplan::place(&device, &bare, &[off], &o),
         "task 0: at the start, hand 1 is not at its grasp of the object hand 0 holds",
@@ -1225,9 +1246,9 @@ fn two_hands_set_the_bar_down_and_back_off_in_turn() {
         let worlds = device.upload(&[common::tray_scene()]).unwrap();
         let on_the_bar = ["right_panda_finger_joint1", "right_panda_finger_joint2"];
         let place = Place {
-            support: vec![0],
+            support: vec![ObstacleId(0)],
             open: vec![HashMap::from(on_the_bar.map(|j| (j.to_string(), 0.015)))],
-            ..Place::new(0, start.clone(), held.clone(), [release])
+            ..Place::new(start.clone(), held.clone(), [release])
         };
         let result = batchplan::place(&device, &worlds, std::slice::from_ref(&place), &o).unwrap();
         let plans = result.outcomes[0].as_ref();
@@ -1246,7 +1267,7 @@ fn two_hands_set_the_bar_down_and_back_off_in_turn() {
             }
             let points = &plan.approach.control_points;
             let let_go = &points[points.len() - n..];
-            let height = |q: &[f32]| robot.ee_pose(q, 1).position.z;
+            let height = |q: &[f32]| robot.ee_pose(q, Hand(1)).position.z;
             let lowered = height(&points[..n]) - height(let_go);
             assert!(
                 (lowered - 0.1).abs() < 2e-3,
@@ -1263,7 +1284,7 @@ fn two_hands_set_the_bar_down_and_back_off_in_turn() {
             for (hand, grasp) in grasps {
                 let wanted = release.mul_pose(grasp);
                 let back = wanted.position - wanted.rotation * Vec3::Z * place.retreat;
-                let at = robot.ee_pose(plan.end(), hand).position;
+                let at = robot.ee_pose(plan.end(), Hand(hand)).position;
                 assert!(
                     at.distance(back) < 2e-3,
                     "{name}: hand {hand} backs off to {at}, not {back}"
@@ -1274,7 +1295,7 @@ fn two_hands_set_the_bar_down_and_back_off_in_turn() {
             let mut there = common::tray_scene();
             there.obstacles.push(set_down);
             let there = device.upload(&[there]).unwrap();
-            let away = [PlanProblem::new(0, plan.end().to_vec(), robot.default_q())];
+            let away = [PlanProblem::new(plan.end().to_vec(), robot.default_q())];
             let away = batchplan::plan(&device, &there, &away, &PlanOptions::default()).unwrap();
             assert!(away.best(0).is_some(), "{name}: {:?}", away.failures);
         }
@@ -1303,7 +1324,8 @@ fn two_hands_pick_carry_and_place_the_bar() {
     let up = common::tray(Vec3::new(0.3, 0.0, 0.45), 0.3).mul_pose(held.grasp);
     let carry = PlanProblem {
         holding: Some(held.clone()),
-        ..PlanProblem::new(1, picked.end().to_vec(), Goal::Poses(vec![Some(up), None]))
+        world: WorldId(1),
+        ..PlanProblem::new(picked.end().to_vec(), Goal::Poses(vec![Some(up), None]))
     };
     let carried = batchplan::plan(&device, &worlds, &[carry], &PlanOptions::default()).unwrap();
     let carried = carried.best(0).expect("the hands carry the bar").to_vec();
@@ -1314,8 +1336,9 @@ fn two_hands_pick_carry_and_place_the_bar() {
     let releases =
         [-0.04, 0.0, 0.04].map(|y| Release::from(common::tray(ON_BLOCK + Vec3::Y * y, 0.0)));
     let place = Place {
-        support: vec![0],
-        ..Place::new(1, end.to_vec(), held.clone(), releases)
+        support: vec![ObstacleId(0)],
+        world: WorldId(1),
+        ..Place::new(end.to_vec(), held.clone(), releases)
     };
     let placed = batchplan::place(&device, &worlds, &[place], &o).unwrap();
     let placed = &placed.outcomes[0]
@@ -1419,17 +1442,17 @@ fn two_hands_pick_carry_and_place_a_pot_by_its_handles() {
         .map(|handle| body.pose().inverse().mul_pose(handle.pose()))
         .collect();
     let pick = Pick {
-        parts: vec![3, 4],
+        parts: vec![ObstacleId(3), ObstacleId(4)],
         also: Some(HandGrasps {
-            hand: 1,
+            hand: Hand(1),
             grasps: vec![on_its_handle(1)],
         }),
-        support: vec![0],
-        ..Pick::new(0, robot.default_q(), 2, [on_its_handle(0)])
+        support: vec![ObstacleId(0)],
+        ..Pick::new(robot.default_q(), ObstacleId(2), [on_its_handle(0)])
     };
     let fingers: Vec<&str> = [0, 1]
         .into_iter()
-        .flat_map(|hand| robot.finger_links(hand))
+        .flat_map(|hand| robot.finger_links(Hand(hand)))
         .collect();
     for device in common::devices(&robot) {
         let name = device.name();
@@ -1459,7 +1482,7 @@ fn two_hands_pick_carry_and_place_a_pot_by_its_handles() {
             );
         }
         let second = Grip {
-            hand: 1,
+            hand: Hand(1),
             grasp: on_its_handle(1).pose,
         };
         assert_eq!(held.also, [second], "{name}: the right hand's grip");
@@ -1482,7 +1505,7 @@ fn two_hands_pick_carry_and_place_a_pot_by_its_handles() {
                 world.obstacles.extend(pot_at(q));
                 let pot = 2..world.obstacles.len();
                 world.touch = pot
-                    .map(|k| batchplan::Touch::new(k, fingers.iter().copied()))
+                    .map(|k| batchplan::Touch::new(ObstacleId(k), fingers.iter().copied()))
                     .collect();
                 world
             })
@@ -1490,19 +1513,19 @@ fn two_hands_pick_carry_and_place_a_pot_by_its_handles() {
         let mut grasped = lifting[0].clone();
         grasped.touch.clear();
         let grasped = gripping.upload(&[grasped]).unwrap();
-        let met = gripping.contacts(&grasped, &[0], &lift.positions[..n], 0.0);
+        let met = gripping.contacts(&grasped, &[WorldId(0)], &lift.positions[..n], 0.0);
         let met = met.unwrap().remove(0);
         for hand in [0, 1] {
             let closes = |contact: &Contact| {
                 matches!(contact, Contact::World { link, obstacle, .. }
-                    if *obstacle == 3 + hand && robot.finger_links(hand).contains(&link.as_str()))
+                    if *obstacle == ObstacleId(3 + hand) && robot.finger_links(Hand(hand)).contains(&link.as_str()))
             };
             assert!(
                 met.iter().any(closes),
                 "{name}: hand {hand}'s fingers close on its handle: {met:?}"
             );
         }
-        let items: Vec<u32> = (0..lifting.len() as u32).collect();
+        let items: Vec<WorldId> = (0..lifting.len()).map(WorldId).collect();
         let lifting = gripping.upload(&lifting).unwrap();
         let met = gripping.contacts(&lifting, &items, &lift.positions, 0.0);
         let met = met.unwrap();
@@ -1518,7 +1541,8 @@ fn two_hands_pick_carry_and_place_a_pot_by_its_handles() {
         let goal = Pose::new(CARRIED_TO, Quat::from_rotation_z(TURNED)).mul_pose(held.grasp);
         let problem = PlanProblem {
             holding: Some(held.clone()),
-            ..PlanProblem::new(1, start.clone(), Goal::Poses(vec![Some(goal), None]))
+            world: WorldId(1),
+            ..PlanProblem::new(start.clone(), Goal::Poses(vec![Some(goal), None]))
         };
         let planned = batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default());
         let planned = planned.unwrap();
@@ -1559,8 +1583,9 @@ fn two_hands_pick_carry_and_place_a_pot_by_its_handles() {
         let end = &carried[carried.len() - n..];
         let release = Pose::new(CARRIED_TO - Vec3::Z * 0.1, Quat::from_rotation_z(TURNED));
         let place = Place {
-            support: vec![0],
-            ..Place::new(1, end.to_vec(), held.clone(), [release])
+            support: vec![ObstacleId(0)],
+            world: WorldId(1),
+            ..Place::new(end.to_vec(), held.clone(), [release])
         };
         let placed = batchplan::place(&device, &worlds, &[place], &o).unwrap();
         let plans = placed.outcomes[0].as_ref();
@@ -1598,7 +1623,7 @@ fn two_hands_pick_carry_and_place_a_pot_by_its_handles() {
             let there = device.upload(&[there]).unwrap();
             let away = plan.depart.sample(1000.0).unwrap();
             let samples = away.positions.len() / n;
-            let met = device.contacts(&there, &vec![0; samples], &away.positions, 0.0);
+            let met = device.contacts(&there, &vec![WorldId(0); samples], &away.positions, 0.0);
             let met = met.unwrap();
             let first = met.iter().position(|contacts| !contacts.is_empty());
             assert!(
@@ -1637,8 +1662,8 @@ fn one_call_takes_tasks_by_one_hand_and_by_two() {
     let picks = [
         pick_by_two(&robot),
         Pick {
-            support: vec![0],
-            ..Pick::new(0, robot.default_q(), 1, from_above(0))
+            support: vec![ObstacleId(0)],
+            ..Pick::new(robot.default_q(), ObstacleId(1), from_above(0))
         },
     ];
     let together = batchplan::pick(&device, &worlds, &picks, &o).unwrap();
@@ -1650,9 +1675,8 @@ fn one_call_takes_tasks_by_one_hand_and_by_two() {
         let held = first.held.clone().expect("a pick holds what it picked up");
         assert_eq!(held.also.len(), usize::from(task.also.is_some()));
         places.push(Place {
-            support: vec![0],
+            support: vec![ObstacleId(0)],
             ..Place::new(
-                0,
                 first.end().to_vec(),
                 held,
                 [common::tray(ON_BLOCK + Vec3::Y * 0.04, 0.0)],
@@ -1666,7 +1690,7 @@ fn one_call_takes_tasks_by_one_hand_and_by_two() {
         assert_eq!(plans_of(outcome), plans_of(&alone.outcomes[0]));
     }
     let mut idle = places[0].start.clone();
-    for j in robot.hand_joints(1) {
+    for j in robot.hand_joints(Hand(1)) {
         idle[j] = 100.0;
     }
     let idling = Place {
@@ -1694,7 +1718,7 @@ fn cube_in_the_right() -> Held {
         parts: vec![],
         carries: vec![],
         touch_links: vec![],
-        hand: 1,
+        hand: Hand(1),
         object: Obstacle::cuboid(Vec3::ZERO, Vec3::splat(0.02)),
         grasp: Pose::new(Vec3::ZERO, common::upright(-FRAC_PI_2)),
         also: vec![],
@@ -1726,7 +1750,7 @@ fn each_holding(device: &Device, worlds: &Worlds, cube: Pose) -> Vec<f32> {
                     _ => None,
                 })
                 .collect(),
-            ..IkProblem::new(0, Pose::IDENTITY)
+            ..IkProblem::new(Pose::IDENTITY)
         }
     };
     let solved = batchplan::solve_ik(device, worlds, &[problem], &common::fixture_ik()).unwrap();
@@ -1759,7 +1783,7 @@ fn a_hand_sets_its_object_on_what_the_other_holds() {
     let o = TaskOptions::default();
     let (bar, cube) = (bar_in_the_left(), cube_in_the_right());
     let release = cube_on_the_bar();
-    let left = robot.hand_joints(0);
+    let left = robot.hand_joints(Hand(0));
     for device in common::devices(&robot) {
         let name = device.name();
         let worlds = device.upload(&[common::tray_scene()]).unwrap();
@@ -1768,7 +1792,7 @@ fn a_hand_sets_its_object_on_what_the_other_holds() {
         let holding_the_bar = robot.attach(&bar.attachment(&robot).unwrap()).unwrap();
         let holder = device.with_robot(&holding_the_bar).unwrap();
 
-        let unsupported = Place::new(0, start.clone(), cube.clone(), [release]);
+        let unsupported = Place::new(start.clone(), cube.clone(), [release]);
         let stopped = batchplan::place(&holder, &worlds, &[unsupported], &o).unwrap();
         let failure = stopped.outcomes[0]
             .as_ref()
@@ -1792,7 +1816,7 @@ fn a_hand_sets_its_object_on_what_the_other_holds() {
         let place = Place {
             onto: Some(bar.clone()),
             idle: Some(idle),
-            ..Place::new(0, start.clone(), cube.clone(), [release])
+            ..Place::new(start.clone(), cube.clone(), [release])
         };
         let result = batchplan::place(&device, &worlds, std::slice::from_ref(&place), &o).unwrap();
         let plans = result.outcomes[0].as_ref();
@@ -1803,7 +1827,7 @@ fn a_hand_sets_its_object_on_what_the_other_holds() {
             assert_eq!(colliding(&holder, &worlds, &cube, transit), 0, "{name}");
             let n = robot.dof();
             let points = &plan.approach.control_points;
-            let let_go = robot.ee_pose(&points[points.len() - n..], 1);
+            let let_go = robot.ee_pose(&points[points.len() - n..], Hand(1));
             let wanted = release.mul_pose(cube.grasp);
             assert!(
                 let_go.position.distance(wanted.position) < 2e-3,
@@ -1816,7 +1840,7 @@ fn a_hand_sets_its_object_on_what_the_other_holds() {
             // The cube lies in the world against the bar the left hand still holds.
             let mut there = common::tray_scene();
             there.obstacles.push(set_down);
-            there.touch = vec![batchplan::Touch::held(1, 0)];
+            there.touch = vec![batchplan::Touch::held(ObstacleId(1), Hand(0))];
             let there = holder.upload(&[there]).unwrap();
             let home: Vec<f32> = (0..n)
                 .map(|j| match left.contains(&j) {
@@ -1824,7 +1848,7 @@ fn a_hand_sets_its_object_on_what_the_other_holds() {
                     false => robot.default_q()[j],
                 })
                 .collect();
-            let away = [PlanProblem::new(0, plan.end().to_vec(), home)];
+            let away = [PlanProblem::new(plan.end().to_vec(), home)];
             let away = batchplan::plan(&holder, &there, &away, &PlanOptions::default()).unwrap();
             assert!(away.best(0).is_some(), "{name}: {:?}", away.failures);
         }
@@ -1835,7 +1859,7 @@ fn a_hand_sets_its_object_on_what_the_other_holds() {
         let beyond = each_holding(&device, &worlds, beyond);
         let around = Place {
             onto: Some(bar.clone()),
-            ..Place::new(0, beyond.clone(), cube.clone(), [release])
+            ..Place::new(beyond.clone(), cube.clone(), [release])
         };
         let result = batchplan::place(&device, &worlds, &[around], &o).unwrap();
         let plans = result.outcomes[0].as_ref();
@@ -1852,7 +1876,7 @@ fn a_hand_sets_its_object_on_what_the_other_holds() {
                 })
                 .collect();
             let holding = vec![Some(&cube); 51];
-            let met = holder.contacts_holding(&worlds, &[0; 51], &direct, 0.0, &holding);
+            let met = holder.contacts_holding(&worlds, &[WorldId(0); 51], &direct, 0.0, &holding);
             assert!(
                 met.unwrap().iter().any(|contacts| !contacts.is_empty()),
                 "{name}: the straight way is through the bar"
@@ -1863,7 +1887,7 @@ fn a_hand_sets_its_object_on_what_the_other_holds() {
         let against = each_holding(&device, &worlds, release);
         let touching = Place {
             onto: Some(bar.clone()),
-            ..Place::new(0, against, cube.clone(), [release])
+            ..Place::new(against, cube.clone(), [release])
         };
         let refused = batchplan::place(&device, &worlds, &[touching], &o).unwrap();
         let failure = refused.outcomes[0]
@@ -1905,7 +1929,7 @@ fn a_device_holds_one_hands_object_and_a_problem_the_others() {
                     Some(common::tray(BAR_AT - 0.15 * Vec3::Z, 0.0).mul_pose(bar.grasp)),
                     Some(above.mul_pose(cube.grasp)),
                 ],
-                ..IkProblem::new(0, Pose::IDENTITY)
+                ..IkProblem::new(Pose::IDENTITY)
             }
         };
         let goal = batchplan::solve_ik(&holder, &worlds, &[lowered], &common::fixture_ik());
@@ -1920,17 +1944,23 @@ fn a_device_holds_one_hands_object_and_a_problem_the_others() {
                 ends.map(move |(a, b)| a + (b - a) * k as f32 / 50.0)
             })
             .collect();
-        let met = checker.contacts_holding(&worlds, &[0; 51], &straight, 0.0, &[Some(&cube); 51]);
+        let met = checker.contacts_holding(
+            &worlds,
+            &[WorldId(0); 51],
+            &straight,
+            0.0,
+            &[Some(&cube); 51],
+        );
         let met: Vec<Contact> = met.unwrap().into_iter().flatten().collect();
         assert!(
             !met.is_empty()
                 && met.iter().all(|c| matches!(c,
-                    Contact::World { link, obstacle: 1, .. } if *link == bar.link_name())),
+                    Contact::World { link, obstacle: ObstacleId(1), .. } if *link == bar.link_name())),
             "{name}: the straight way takes the bar alone through the post: {met:?}"
         );
         let lower = PlanProblem {
             holding: Some(cube.clone()),
-            ..PlanProblem::new(0, start.clone(), goal.clone())
+            ..PlanProblem::new(start.clone(), goal.clone())
         };
         let planned = batchplan::plan(&holder, &worlds, &[lower], &PlanOptions::default());
         let planned = planned.unwrap();
@@ -1946,7 +1976,7 @@ fn a_device_holds_one_hands_object_and_a_problem_the_others() {
         };
         let away = |held: &Held| PlanProblem {
             holding: Some(held.clone()),
-            ..PlanProblem::new(0, against.clone(), start.clone())
+            ..PlanProblem::new(against.clone(), start.clone())
         };
         let plans = [away(&cube), away(&touching)];
         let planned = batchplan::plan(&holder, &worlds, &plans, &PlanOptions::default()).unwrap();
@@ -1969,7 +1999,7 @@ fn a_device_holds_one_hands_object_and_a_problem_the_others() {
             planned.failures
         );
         let both = device.holding(&[bar.clone(), cube.clone()]).unwrap();
-        let away = PlanProblem::new(0, against.clone(), start.clone());
+        let away = PlanProblem::new(against.clone(), start.clone());
         let planned = batchplan::plan(&both, &worlds, &[away], &PlanOptions::default()).unwrap();
         assert!(
             matches!(
@@ -1982,7 +2012,7 @@ fn a_device_holds_one_hands_object_and_a_problem_the_others() {
 
         let together = Held {
             also: vec![Grip {
-                hand: 1,
+                hand: Hand(1),
                 grasp: cube.grasp,
             }],
             ..bar.clone()
@@ -1991,19 +2021,19 @@ fn a_device_holds_one_hands_object_and_a_problem_the_others() {
             device.holding(&[together]),
             "hands 0 and 1 hold it together",
         );
-        let to_the_bar = Handover::new(&robot, 0, start.clone(), cube.clone(), 0);
+        let to_the_bar = Handover::new(&robot, start.clone(), cube.clone(), Hand(0));
         let o = TaskOptions::default();
         input(
             batchplan::handover(&holder, &worlds, &[to_the_bar], &o),
             "task 0: hand 0 holds an object on this device",
         );
         let with_the_left_too = Pick {
-            hand: 1,
+            hand: Hand(1),
             also: Some(HandGrasps {
-                hand: 0,
+                hand: Hand(0),
                 grasps: vec![Hold::from(bar.grasp)],
             }),
-            ..Pick::new(0, start.clone(), 0, [cube.grasp])
+            ..Pick::new(start.clone(), ObstacleId(0), [cube.grasp])
         };
         input(
             batchplan::pick(&holder, &worlds, &[with_the_left_too], &o),
@@ -2033,11 +2063,11 @@ fn a_hand_picks_up_past_what_the_other_holds() {
     let n = robot.dof();
     let o = TaskOptions::default();
     let pick = Pick {
-        support: vec![0],
-        ..Pick::new(0, robot.default_q(), 1, from_above(0))
+        support: vec![ObstacleId(0)],
+        ..Pick::new(robot.default_q(), ObstacleId(1), from_above(0))
     };
     let other = Held {
-        hand: 1,
+        hand: Hand(1),
         grasp: Pose::new(Vec3::new(0.0, -0.12, 0.0), common::upright(-FRAC_PI_2)),
         also: vec![],
         ..bar()
@@ -2062,7 +2092,7 @@ fn a_hand_picks_up_past_what_the_other_holds() {
             .control_points;
         let points = transit.len() / n;
         let over = robot
-            .ee_pose(&transit[points * 2 / 5 * n..][..n], 0)
+            .ee_pose(&transit[points * 2 / 5 * n..][..n], Hand(0))
             .position;
         // The other bar 5 cm under where the left hand passes two fifths along that way, its free
         // end there.
@@ -2071,10 +2101,10 @@ fn a_hand_picks_up_past_what_the_other_holds() {
             seed: Some(robot.default_q().to_vec()),
             ..IkProblem {
                 targets: vec![
-                    Some(robot.ee_pose(robot.default_q(), 0)),
+                    Some(robot.ee_pose(robot.default_q(), Hand(0))),
                     Some(crossing.mul_pose(other.grasp)),
                 ],
-                ..IkProblem::new(0, Pose::IDENTITY)
+                ..IkProblem::new(Pose::IDENTITY)
             }
         };
         let solved = batchplan::solve_ik(&device, &worlds, &[problem], &common::fixture_ik());
@@ -2083,7 +2113,7 @@ fn a_hand_picks_up_past_what_the_other_holds() {
             .nearest(0, robot.default_q())
             .expect("in reach")
             .to_vec();
-        let right = robot.hand_joints(1);
+        let right = robot.hand_joints(Hand(1));
         let right_holding = |q: &[f32]| -> Vec<f32> {
             q.chunks(n)
                 .flat_map(|q| (0..n).map(|j| if right.contains(&j) { start[j] } else { q[j] }))
@@ -2091,7 +2121,7 @@ fn a_hand_picks_up_past_what_the_other_holds() {
         };
         let way = right_holding(transit);
         let met = checker
-            .contacts(&worlds, &vec![0; points], &way, 0.0)
+            .contacts(&worlds, &vec![WorldId(0); points], &way, 0.0)
             .unwrap();
         assert!(
             met.iter().flatten().any(|c| matches!(c,
@@ -2102,7 +2132,12 @@ fn a_hand_picks_up_past_what_the_other_holds() {
         // by how the platform rounds.
         for plan in free {
             let moving_in = right_holding(&plan.approach.sample(1000.0).unwrap().positions);
-            let near = checker.contacts(&block, &vec![0; moving_in.len() / n], &moving_in, 0.02);
+            let near = checker.contacts(
+                &block,
+                &vec![WorldId(0); moving_in.len() / n],
+                &moving_in,
+                0.02,
+            );
             let across =
                 |links: &[String; 2]| links.iter().filter(|l| l.starts_with("left_")).count() == 1;
             assert!(
@@ -2131,7 +2166,8 @@ fn a_hand_picks_up_past_what_the_other_holds() {
             ] {
                 let timed = t.sample(1000.0).unwrap();
                 let samples = timed.positions.len() / n;
-                let met = checker.contacts(worlds, &vec![0; samples], &timed.positions, 0.0);
+                let met =
+                    checker.contacts(worlds, &vec![WorldId(0); samples], &timed.positions, 0.0);
                 let met = met.unwrap().into_iter().filter(|c| !c.is_empty()).count();
                 assert_eq!(met, 0, "{what}: the {kind} collides");
             }
@@ -2160,7 +2196,7 @@ fn what_an_object_is_set_on_is_another_hands() {
     );
     let onto = |onto: Held, held: Held, start: Vec<f32>| Place {
         onto: Some(onto),
-        ..Place::new(0, start, held, [cube_on_the_bar()])
+        ..Place::new(start, held, [cube_on_the_bar()])
     };
     let own = onto(cube_in_the_right(), cube_in_the_right(), start.clone());
     input(
@@ -2168,7 +2204,7 @@ fn what_an_object_is_set_on_is_another_hands() {
         "task 0: hand 1 holds the object and what it is set on (`onto`)",
     );
     let lacking = Held {
-        hand: 2,
+        hand: Hand(2),
         ..bar_in_the_left()
     };
     let lacking = onto(lacking, cube_in_the_right(), start.clone());
@@ -2183,7 +2219,7 @@ fn what_an_object_is_set_on_is_another_hands() {
         "task 0: an object 2 hands hold cannot be set on what another holds (`onto`)",
     );
     let mut touched = common::tray_scene();
-    touched.touch = vec![batchplan::Touch::held(0, 1)];
+    touched.touch = vec![batchplan::Touch::held(ObstacleId(0), Hand(1))];
     let touched = device.upload(&[touched]).unwrap();
     let named = onto(bar_in_the_left(), cube_in_the_right(), start);
     input(
@@ -2206,16 +2242,19 @@ fn a_support_two_hands_hold_starts_with_both_on_it() {
         common::tray(Vec3::new(0.35, -0.3, 0.6), 0.0),
     );
     let bar_at = robot
-        .ee_pose(&start, 0)
+        .ee_pose(&start, Hand(0))
         .mul_pose(bar_in_the_left().grasp.inverse());
-    let third = bar_at.inverse().mul_pose(robot.ee_pose(&start, 2));
+    let third = bar_at.inverse().mul_pose(robot.ee_pose(&start, Hand(2)));
     let by = |grasp: Pose| Held {
-        also: vec![Grip { hand: 2, grasp }],
+        also: vec![Grip {
+            hand: Hand(2),
+            grasp,
+        }],
         ..bar_in_the_left()
     };
     let onto = |onto: Held| Place {
         onto: Some(onto),
-        ..Place::new(0, start.clone(), cube_in_the_right(), [cube_on_the_bar()])
+        ..Place::new(start.clone(), cube_in_the_right(), [cube_on_the_bar()])
     };
     let o = TaskOptions::default();
     let held = batchplan::place(device, &worlds, &[onto(by(third))], &o).unwrap();
@@ -2243,18 +2282,18 @@ fn one_call_sets_objects_on_a_held_thing_and_on_none() {
     );
     let cube = cube_in_the_right();
     let aside = common::tray(Vec3::new(0.35, -0.35, 0.45), 0.0);
-    let plain = Place::new(0, start.clone(), cube.clone(), [aside]);
+    let plain = Place::new(start.clone(), cube.clone(), [aside]);
     let further = common::tray(BAR_AT + Vec3::new(0.0, -0.13, 0.035), 0.0);
     let onto = Place {
         onto: Some(bar_in_the_left()),
-        ..Place::new(0, start.clone(), cube, [cube_on_the_bar(), further])
+        ..Place::new(start.clone(), cube, [cube_on_the_bar(), further])
     };
     let alone = |task: &Place| {
         let result = batchplan::place(device, &worlds, std::slice::from_ref(task), &o).unwrap();
         plans_of(&result.outcomes[0])
     };
     let nearer = common::tray(Vec3::new(0.3, -0.35, 0.45), 0.0);
-    let other = Place::new(0, start, cube_in_the_right(), [nearer]);
+    let other = Place::new(start, cube_in_the_right(), [nearer]);
     assert_ne!(alone(&plain), alone(&other), "the two onto none differ");
     let tasks = [plain.clone(), onto.clone(), other];
     let together = batchplan::place(device, &worlds, &tasks, &o).unwrap();
@@ -2287,7 +2326,7 @@ fn what_an_object_is_set_on_stays_where_it_is() {
     let robot = common::pandas_on_a_torso();
     let torso = robot.joint_names().iter().position(|j| j == "torso_joint");
     let torso = torso.expect("the torso's joint");
-    let (left, right) = (robot.hand_joints(0), robot.hand_joints(1));
+    let (left, right) = (robot.hand_joints(Hand(0)), robot.hand_joints(Hand(1)));
     assert!(
         left.contains(&torso) && right.contains(&torso),
         "both hands move on the torso"
@@ -2310,7 +2349,7 @@ fn what_an_object_is_set_on_stays_where_it_is() {
         .iter()
         .map(|device| {
             let worlds = device.upload(&[common::tray_scene()]).unwrap();
-            let evaluated = device.evaluate(&worlds, &[0; 200], &q, &weights);
+            let evaluated = device.evaluate(&worlds, &[WorldId(0); 200], &q, &weights);
             (device.name(), evaluated.unwrap().gradient)
         })
         .collect();
@@ -2338,7 +2377,7 @@ fn what_an_object_is_set_on_stays_where_it_is() {
         let start = each_holding(&device, &worlds, beyond);
         let place = Place {
             onto: Some(bar_in_the_left()),
-            ..Place::new(0, start.clone(), cube.clone(), [cube_on_the_bar()])
+            ..Place::new(start.clone(), cube.clone(), [cube_on_the_bar()])
         };
         let result = batchplan::place(&device, &worlds, &[place], &o).unwrap();
         let plans = result.outcomes[0].as_ref();
@@ -2360,7 +2399,7 @@ fn what_an_object_is_set_on_stays_where_it_is() {
                 })
                 .collect();
             let holding = vec![Some(&cube); 51];
-            let met = device.contacts_holding(&worlds, &[0; 51], &direct, 0.0, &holding);
+            let met = device.contacts_holding(&worlds, &[WorldId(0); 51], &direct, 0.0, &holding);
             assert!(
                 met.unwrap().iter().any(|contacts| !contacts.is_empty()),
                 "{name}: the straight way is through the post"
@@ -2375,10 +2414,10 @@ fn left_holding(device: &Device, worlds: &Worlds, held: &Held, pose: Pose) -> Ve
     let robot = device.robot();
     let problem = IkProblem {
         seed: Some(robot.default_q().to_vec()),
-        hold: robot.hand_joints(1),
+        hold: robot.hand_joints(Hand(1)),
         holding: Some(held.clone()),
         targets: vec![Some(pose), None],
-        ..IkProblem::new(0, Pose::IDENTITY)
+        ..IkProblem::new(Pose::IDENTITY)
     };
     let solved = batchplan::solve_ik(device, worlds, &[problem], &common::fixture_ik()).unwrap();
     let nearest = solved.nearest(0, robot.default_q());
@@ -2421,7 +2460,7 @@ fn what_is_set_on_a_held_thing_rides_on_it() {
     let o = TaskOptions::default();
     let (bar, cube) = (bar_in_the_left(), cube_in_the_right());
     let release = cube_on_the_bar();
-    let right = robot.hand_joints(1);
+    let right = robot.hand_joints(Hand(1));
     for device in common::devices(&robot) {
         let name = device.name();
         let worlds = device.upload(&[common::tray_scene()]).unwrap();
@@ -2429,7 +2468,7 @@ fn what_is_set_on_a_held_thing_rides_on_it() {
         let start = each_holding(&device, &worlds, above);
         let place = Place {
             onto: Some(bar.clone()),
-            ..Place::new(0, start.clone(), cube.clone(), [release])
+            ..Place::new(start.clone(), cube.clone(), [release])
         };
         let result = batchplan::place(&device, &worlds, &[place], &o).unwrap();
         let plans = result.outcomes[0].as_ref();
@@ -2438,7 +2477,7 @@ fn what_is_set_on_a_held_thing_rides_on_it() {
         assert!(plan.carried.is_empty(), "{name}: nothing rode on the cube");
 
         // The cube in the bar's frame, where the plan sets it down.
-        let bar_at = robot.ee_pose(&start, 0).mul_pose(bar.grasp.inverse());
+        let bar_at = robot.ee_pose(&start, Hand(0)).mul_pose(bar.grasp.inverse());
         let placed = plan.placed.as_ref().expect("a place sets its object down");
         let wanted = bar_at.inverse().mul_pose(placed.pose());
         let on_its_end = Vec3::new(0.0, -0.10, 0.035);
@@ -2476,7 +2515,7 @@ fn what_is_set_on_a_held_thing_rides_on_it() {
             hold: right.clone(),
             holding: Some(carrying.clone()),
             targets: vec![Some(forward), None],
-            ..IkProblem::new(0, Pose::IDENTITY)
+            ..IkProblem::new(Pose::IDENTITY)
         };
         let solved = batchplan::solve_ik(&device, &worlds, &[goal], &common::fixture_ik()).unwrap();
         let goal = solved
@@ -2487,7 +2526,7 @@ fn what_is_set_on_a_held_thing_rides_on_it() {
             let problem = PlanProblem {
                 hold: right.clone(),
                 holding: Some(holding.clone()),
-                ..PlanProblem::new(0, from.clone(), goal.clone())
+                ..PlanProblem::new(from.clone(), goal.clone())
             };
             let result = batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default());
             let result = result.unwrap();
@@ -2535,14 +2574,14 @@ fn what_rides_on_a_thing_set_down_is_set_down_with_it() {
     };
     let lying = common::tray(ON_BLOCK, 0.0);
     let above = common::tray(ON_BLOCK + Vec3::Z * 0.15, 0.0).mul_pose(carrying.grasp);
-    let fingers = robot.finger_links(0);
+    let fingers = robot.finger_links(Hand(0));
     for device in common::devices(&robot) {
         let name = device.name();
         let worlds = device.upload(&[common::tray_scene()]).unwrap();
         let start = left_holding(&device, &worlds, &crowded, above);
         let set_down = |held: &Held| Place {
-            support: vec![0],
-            ..Place::new(0, start.clone(), held.clone(), [lying])
+            support: vec![ObstacleId(0)],
+            ..Place::new(start.clone(), held.clone(), [lying])
         };
         let tasks = [set_down(&carrying), set_down(&crowded)];
         let result = batchplan::place(&device, &worlds, &tasks, &o).unwrap();
@@ -2564,11 +2603,14 @@ fn what_rides_on_a_thing_set_down_is_set_down_with_it() {
             // The move away, the fingers touching the bar and nothing touching the cube.
             let mut there = common::tray_scene();
             there.obstacles.extend([bar, stands.clone()]);
-            there.touch = vec![batchplan::Touch::new(1, fingers.iter().copied())];
+            there.touch = vec![batchplan::Touch::new(
+                ObstacleId(1),
+                fingers.iter().copied(),
+            )];
             let there = device.upload(&[there]).unwrap();
             let timed = plan.depart.sample(1000.0).unwrap();
             let samples = timed.positions.len() / timed.dof;
-            let met = device.contacts(&there, &vec![0; samples], &timed.positions, 0.0);
+            let met = device.contacts(&there, &vec![WorldId(0); samples], &timed.positions, 0.0);
             assert!(
                 met.unwrap().iter().all(Vec::is_empty),
                 "{name}: the hand backs off into the cube"
@@ -2577,8 +2619,15 @@ fn what_rides_on_a_thing_set_down_is_set_down_with_it() {
         let failure = result.outcomes[1].as_ref();
         let failure = failure.expect_err("the palm meets what rides where it stands");
         assert_eq!(failure.at(TaskStep::Depart), 1, "{name}: {failure}");
-        let against = (failure.candidates[0].contacts.iter())
-            .any(|contact| matches!(contact, Contact::World { obstacle: 3, .. }));
+        let against = (failure.candidates[0].contacts.iter()).any(|contact| {
+            matches!(
+                contact,
+                Contact::World {
+                    obstacle: ObstacleId(3),
+                    ..
+                }
+            )
+        });
         assert!(against, "{name}: {failure}");
     }
 }
@@ -2602,7 +2651,7 @@ fn what_carries_others_is_not_set_on_a_held_thing() {
     };
     let place = Place {
         onto: Some(bar_in_the_left()),
-        ..Place::new(0, start, carrying, [cube_on_the_bar()])
+        ..Place::new(start, carrying, [cube_on_the_bar()])
     };
     input(
         batchplan::place(device, &worlds, &[place], &TaskOptions::default()),
@@ -2614,7 +2663,7 @@ fn what_carries_others_is_not_set_on_a_held_thing() {
 /// The bar's pose where `q` has the left hand at its grasp of it.
 fn bar_where(robot: &Robot, q: &[f32]) -> Pose {
     robot
-        .ee_pose(q, 0)
+        .ee_pose(q, Hand(0))
         .mul_pose(bar_in_the_left().grasp.inverse())
 }
 
@@ -2652,15 +2701,22 @@ fn what_rides_on_a_support_is_not_passed_through() {
         );
         let onto = |rod: Held, at: Pose| Place {
             onto: Some(bar.clone()),
-            ..Place::new(0, start.clone(), rod, [at])
+            ..Place::new(start.clone(), rod, [at])
         };
         let tasks = [onto(rod(0.08), through), onto(rod(0.04), beside)];
         let result = batchplan::place(&device, &worlds, &tasks, &o).unwrap();
         let failure = result.outcomes[0].as_ref();
         let failure = failure.expect_err("the rod passes through the block");
         assert_eq!(failure.at(TaskStep::Reach), 1, "{name}: {failure}");
-        let against = (failure.candidates[0].contacts.iter())
-            .any(|contact| matches!(contact, Contact::World { obstacle: 1, .. }));
+        let against = (failure.candidates[0].contacts.iter()).any(|contact| {
+            matches!(
+                contact,
+                Contact::World {
+                    obstacle: ObstacleId(1),
+                    ..
+                }
+            )
+        });
         assert!(against, "{name}: {failure}");
 
         let plans = result.outcomes[1].as_ref();
@@ -2727,10 +2783,18 @@ fn a_rider_turned_in_its_carriers_frame_rides_turned() {
         let q: Vec<f32> = [start.clone(), start.clone()].concat();
         let holding = [Some(&carrying); 2];
         let met = device
-            .contacts_holding(&probes, &[0, 1], &q, 0.0, &holding)
+            .contacts_holding(&probes, &[WorldId(0), WorldId(1)], &q, 0.0, &holding)
             .unwrap();
         let meets = |contacts: &[Contact]| {
-            (contacts.iter()).any(|contact| matches!(contact, Contact::World { obstacle: 1, .. }))
+            (contacts.iter()).any(|contact| {
+                matches!(
+                    contact,
+                    Contact::World {
+                        obstacle: ObstacleId(1),
+                        ..
+                    }
+                )
+            })
         };
         assert!(
             meets(&met[0]),
@@ -2745,8 +2809,8 @@ fn a_rider_turned_in_its_carriers_frame_rides_turned() {
 
         let start = left_holding(&device, &worlds, &carrying, above);
         let set_down = Place {
-            support: vec![0],
-            ..Place::new(0, start, carrying.clone(), [on_block])
+            support: vec![ObstacleId(0)],
+            ..Place::new(start, carrying.clone(), [on_block])
         };
         let result = batchplan::place(&device, &worlds, &[set_down], &o).unwrap();
         let plans = result.outcomes[0].as_ref();

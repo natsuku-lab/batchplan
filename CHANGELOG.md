@@ -34,6 +34,18 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   self clearance (a `Clearance`) without the cost and gradient `Device::evaluate` computes.
   Python keeps its names (`batchplan.datagen`, `batchplan.npy`, `batchplan.lerobot`), the package
   binding the new crate, and binds the five.
+- **Breaking:** hands, uploaded worlds and obstacles are `Hand`, `WorldId` and `ObstacleId` (a
+  newtype over the index, `.0`) wherever they are public, in place of `usize` and `u32`: write
+  `Hand(0)`, `WorldId(1)`, `ObstacleId(3)` (or what `World::named` returns) in fields, `item_world`
+  slices and calls such as `robot.ee_pose(q, Hand(0))` and `Touch::held(ObstacleId(0), Hand(0))`.
+  The constructors of problems and tasks no longer take a world: they are in `WorldId(0)`, the
+  default, and another is set as a field, so `PlanProblem::new(0, start, goal)` is
+  `PlanProblem::new(start, goal)` and world 1 is `PlanProblem { world: WorldId(1),
+  ..PlanProblem::new(start, goal) }`; the same for `IkProblem`, `ToolPath` (`new(start, hand,
+  waypoints)`), their `for_held` and `for_held_offset`, `Pick`, `Place`, `Turn`, `Pull` and
+  `Handover`. In the training-data crate, `Demonstration`, `Carried`, `PickPlace` and `Handover`
+  take them too, and in miru `Memory::held` and `riders` take a `Hand`, `Step::reach` pairs a
+  `Hand` with each pose and `Gripped::part` is an `ObstacleId`. Python keeps plain `int`s.
 
 ### Removed
 

@@ -12,9 +12,9 @@ use std::sync::{Arc, OnceLock};
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionWeights, DepthFilter, DepthImage, Device, Distance, Error, Held, Intrinsics, Obstacle,
-    Occlusion, OccupancyMap, Pose, Robot, RobotMask, SdfGrid, SdfOptions, SphereOptions, Weighing,
-    World, sdf,
+    CollisionWeights, DepthFilter, DepthImage, Device, Distance, Error, Hand, Held, Intrinsics,
+    Obstacle, Occlusion, OccupancyMap, Pose, Robot, RobotMask, SdfGrid, SdfOptions, SphereOptions,
+    Weighing, World, WorldId, sdf,
 };
 use glam::{BVec3, EulerRot, Mat3, Quat, Vec2, Vec3};
 
@@ -180,7 +180,7 @@ fn grid_collision_gradients_match_finite_differences() {
         let q: Vec<f32> = (0..n)
             .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
             .collect();
-        let e = cpu.evaluate(&worlds, &[0], &q, &w).unwrap();
+        let e = cpu.evaluate(&worlds, &[WorldId(0)], &q, &w).unwrap();
         if e.cost[0] < 1e-3 {
             continue;
         }
@@ -197,7 +197,7 @@ fn grid_collision_gradients_match_finite_differences() {
                 let (mut qp, mut qm) = (q.clone(), q.clone());
                 qp[j] += h;
                 qm[j] -= h;
-                let cost = |q: &[f32]| cpu.evaluate(&worlds, &[0], q, &w).unwrap().cost[0];
+                let cost = |q: &[f32]| cpu.evaluate(&worlds, &[WorldId(0)], q, &w).unwrap().cost[0];
                 (cost(&qp) - cost(&qm)) / (2.0 * h)
             });
             fd.zip(&e.gradient)
@@ -237,7 +237,7 @@ fn a_grid_reaches_past_its_box_as_far_as_its_faces_say() {
     let q: Vec<f32> = (0..items * n)
         .map(|i| rng.range(robot.lower()[i % n], robot.upper()[i % n]))
         .collect();
-    let item_world = vec![0; items];
+    let item_world = vec![WorldId(0); items];
     let weights = CollisionWeights {
         world: 1.0,
         margin: 0.05,
@@ -3352,7 +3352,7 @@ fn ball_ahead(center: Vec3, radius: f32, p: Vec3, dir: Vec3) -> bool {
 fn a_band_flags_exactly_the_readings_behind_a_thing_of_a_flag() {
     let robot = common::panda().unwrap();
     let q = robot.default_q().to_vec();
-    let hand = robot.ee_pose(&q, 0).position;
+    let hand = robot.ee_pose(&q, Hand(0)).position;
     let padding = 0.01;
     // A box 6 by 6 by 16 cm in the hand, a table 30 cm under the hand and a block on it.
     let held = Held {
@@ -3360,7 +3360,7 @@ fn a_band_flags_exactly_the_readings_behind_a_thing_of_a_flag() {
         carries: vec![],
         touch_links: vec![],
         also: vec![],
-        hand: 0,
+        hand: Hand(0),
         object: Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.03, 0.03, 0.08)),
         grasp: Pose::new(Vec3::new(0.0, 0.0, -0.04), Quat::IDENTITY),
         locked: Default::default(),
@@ -3369,7 +3369,7 @@ fn a_band_flags_exactly_the_readings_behind_a_thing_of_a_flag() {
     };
     let object = held
         .object
-        .placed(robot.ee_pose(&q, 0).mul_pose(held.grasp.inverse()));
+        .placed(robot.ee_pose(&q, Hand(0)).mul_pose(held.grasp.inverse()));
     let shapes = [
         Obstacle::cuboid(hand + Vec3::new(0.0, 0.0, -0.32), Vec3::new(0.4, 0.4, 0.02)),
         Obstacle::Cuboid {
@@ -4413,14 +4413,14 @@ fn a_mask_leaves_out_what_a_hand_holds() {
         carries: vec![],
         touch_links: vec![],
         also: vec![],
-        hand: 0,
+        hand: Hand(0),
         object: Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.03, 0.03, 0.08)),
         grasp: Pose::new(Vec3::new(0.0, 0.0, -0.04), Quat::IDENTITY),
         locked: Default::default(),
         spheres: SphereOptions::default(),
         payload: None,
     };
-    let pose = robot.ee_pose(&q, 0).mul_pose(held.grasp.inverse());
+    let pose = robot.ee_pose(&q, Hand(0)).mul_pose(held.grasp.inverse());
     let object = held.object.placed(pose);
     let camera = look_at(pose.position + Vec3::new(0.7, 0.5, 0.3), pose.position);
     // An image whose pixels do not fill whole words of a mask's bits.
@@ -4543,7 +4543,10 @@ fn a_mask_leaves_out_what_a_hand_holds() {
         image.robot_mask(&attached, &q, padding, std::slice::from_ref(&held)),
         Err(Error::Input(_))
     ));
-    let other = Held { hand: 1, ..held };
+    let other = Held {
+        hand: Hand(1),
+        ..held
+    };
     assert!(matches!(
         image.robot_mask(&robot, &q, padding, &[other]),
         Err(Error::Input(_))
@@ -4566,7 +4569,7 @@ fn a_mask_holds_the_fingers_where_a_hold_locks_them() {
         carries: vec![],
         touch_links: vec![],
         also: vec![],
-        hand: 0,
+        hand: Hand(0),
         object: Obstacle::sphere(Vec3::ZERO, 0.005),
         grasp: Pose::IDENTITY,
         locked: Default::default(),
@@ -4577,7 +4580,7 @@ fn a_mask_holds_the_fingers_where_a_hold_locks_them() {
         locked: shut,
         ..open.clone()
     };
-    let hand = robot.ee_pose(&q, 0).position;
+    let hand = robot.ee_pose(&q, Hand(0)).position;
     let k = Intrinsics {
         fx: 525.0,
         fy: 525.0,

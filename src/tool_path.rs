@@ -18,7 +18,7 @@ use crate::ik::{HandResidual, IkOptions};
 use crate::lanes::LANES;
 use crate::robot::{Fk, Robot};
 use crate::spline;
-use crate::types::Pose;
+use crate::types::{Hand, Pose, WorldId};
 
 /// Per-axis pose tolerances for [`ToolPath`] and [`HandPath`]: how far the tracked frame may
 /// stray from each interpolated pose along the path.
@@ -108,7 +108,7 @@ impl PoseTolerance {
 #[derive(Clone, Debug, PartialEq)]
 pub struct HandPath {
     /// The hand (`RobotOptions::ee_links`).
-    pub hand: usize,
+    pub hand: Hand,
     /// Poses this hand passes through after its start, in the robot's frame; must have the same
     /// length as the primary [`ToolPath::waypoints`].
     pub waypoints: Vec<Pose>,
@@ -123,7 +123,7 @@ pub struct HandPath {
 impl HandPath {
     /// Hand `hand` through `waypoints`, targeting its IK frame with full 6-DoF precision.
     #[must_use]
-    pub fn new(hand: usize, waypoints: Vec<Pose>) -> Self {
+    pub fn new(hand: Hand, waypoints: Vec<Pose>) -> Self {
         Self {
             hand,
             waypoints,
@@ -136,13 +136,13 @@ impl HandPath {
 /// A path for one or more hands to follow synchronously from a start configuration.
 #[derive(Clone, Debug)]
 pub struct ToolPath {
-    /// Index of its world in the uploaded batch.
-    pub world: u32,
+    /// The world in the batch: the first by default.
+    pub world: WorldId,
     /// Where the robot starts; each hand's path starts at its tracked frame's pose there.
     pub start: Vec<f32>,
     /// The primary hand that follows `waypoints`. Only the joints that move it (and any hands in
     /// `also`, plus those that keep other hands on what it holds with them in `holding`) move.
-    pub hand: usize,
+    pub hand: Hand,
     /// Poses the primary hand (or its `tool_offset` frame) passes through after its start, in the
     /// robot's frame.
     pub waypoints: Vec<Pose>,
@@ -176,11 +176,11 @@ pub struct ToolPath {
 }
 
 impl ToolPath {
-    /// One hand from `start` through `waypoints` in world `world`, holding nothing.
+    /// One hand from `start` through `waypoints` in the first world, holding nothing.
     #[must_use]
-    pub fn new(world: u32, start: impl Into<Vec<f32>>, hand: usize, waypoints: Vec<Pose>) -> Self {
+    pub fn new(start: impl Into<Vec<f32>>, hand: Hand, waypoints: Vec<Pose>) -> Self {
         Self {
-            world,
+            world: WorldId::default(),
             start: start.into(),
             hand,
             waypoints,
@@ -192,22 +192,16 @@ impl ToolPath {
         }
     }
 
-    /// Follows `waypoints` directly on `held`'s object frame in world `world`, holding `held`.
+    /// Follows `waypoints` directly on `held`'s object frame in the first world, holding `held`.
     #[must_use]
-    pub fn for_held(
-        world: u32,
-        start: impl Into<Vec<f32>>,
-        held: Held,
-        waypoints: Vec<Pose>,
-    ) -> Self {
-        Self::for_held_offset(world, start, held, Pose::IDENTITY, waypoints)
+    pub fn for_held(start: impl Into<Vec<f32>>, held: Held, waypoints: Vec<Pose>) -> Self {
+        Self::for_held_offset(start, held, Pose::IDENTITY, waypoints)
     }
 
     /// Follows `waypoints` directly on a feature at `in_object` (in `held`'s object frame, such
-    /// as a mug's spout or a brush's tip) in world `world`, holding `held`.
+    /// as a mug's spout or a brush's tip) in the first world, holding `held`.
     #[must_use]
     pub fn for_held_offset(
-        world: u32,
         start: impl Into<Vec<f32>>,
         held: Held,
         in_object: Pose,
@@ -216,7 +210,7 @@ impl ToolPath {
         let hand = held.hand;
         let offset = held.offset_in_hand(in_object);
         Self {
-            world,
+            world: WorldId::default(),
             start: start.into(),
             hand,
             waypoints,
@@ -448,15 +442,15 @@ fn check(robot: &Robot, worlds: &Worlds, paths: &[ToolPath], o: &ToolPathOptions
             p.start
         );
         ensure_input!(
-            p.hand < robot.hands(),
+            p.hand.0 < robot.hands(),
             "path {i}: hand {} of {}",
-            p.hand,
+            p.hand.0,
             robot.hands()
         );
         ensure_input!(
-            (p.world as usize) < worlds.len(),
+            p.world.0 < worlds.len(),
             "path {i}: world {} of {}",
-            p.world,
+            p.world.0,
             worlds.len()
         );
         ensure_input!(!p.waypoints.is_empty(), "path {i} has no waypoints");
@@ -485,15 +479,15 @@ fn check(robot: &Robot, worlds: &Worlds, paths: &[ToolPath], o: &ToolPathOptions
         }
         for (k, hp) in p.also.iter().enumerate() {
             ensure_input!(
-                hp.hand < robot.hands(),
+                hp.hand.0 < robot.hands(),
                 "path {i}: also[{k}] names hand {} of {}",
-                hp.hand,
+                hp.hand.0,
                 robot.hands()
             );
             ensure_input!(
                 hp.hand != p.hand && p.also[..k].iter().all(|other| other.hand != hp.hand),
                 "path {i}: also[{k}] repeats hand {}",
-                hp.hand
+                hp.hand.0
             );
             ensure_input!(
                 hp.waypoints.len() == p.waypoints.len(),
@@ -524,7 +518,7 @@ fn check(robot: &Robot, worlds: &Worlds, paths: &[ToolPath], o: &ToolPathOptions
                     return Err(crate::error::input!(
                         "path {i}: also[{k}] names hand {}, which holds the object together with \
                          another hand (lead with one of the holding hands instead)",
-                        hp.hand
+                        hp.hand.0
                     ));
                 }
                 held.check_moved_by(robot, hp.hand, &p.hold, &format!("path {i}: also[{k}]"))?;
@@ -747,7 +741,7 @@ enum Stage {
 struct Follow<'a, O> {
     robot: &'a Robot,
     o: &'a ToolPathOptions,
-    world: u32,
+    world: usize,
     hand: usize,
     n: usize,
     /// The path's poses a step apart, the start's first.
@@ -801,8 +795,8 @@ impl<'a, O: Others> Follow<'a, O> {
         Self {
             robot,
             o,
-            world: path.world,
-            hand: path.hand,
+            world: path.world.0,
+            hand: path.hand.0,
             n: robot.dof(),
             points,
             path,
@@ -1510,7 +1504,7 @@ impl Partners {
                 .collect();
             taken.extend(own);
             partners.push(Partner {
-                hand,
+                hand: hand.0,
                 place,
                 moving,
             });
@@ -2198,7 +2192,7 @@ impl Track {
         o: &ToolPathOptions,
     ) -> Self {
         let offset = offset.unwrap_or(Pose::IDENTITY).rigid();
-        let own = robot.hand_joints(hand);
+        let own = robot.hand_joints(Hand(hand));
         let free = (0..robot.dof())
             .map(|j| own.contains(&j) && !hold.contains(&j))
             .collect();
@@ -2278,7 +2272,7 @@ impl MultiPoint {
 struct FollowGeneral<'a> {
     robot: &'a Robot,
     o: &'a ToolPathOptions,
-    world: u32,
+    world: usize,
     hand: usize,
     n: usize,
     tracks: Vec<Track>,
@@ -2323,7 +2317,7 @@ impl<'a> FollowGeneral<'a> {
         let mut tracks = Vec::with_capacity(1 + path.also.len());
         tracks.push(Track::new(
             robot,
-            path.hand,
+            path.hand.0,
             path.tool_offset,
             path.tolerance,
             &path.hold,
@@ -2332,7 +2326,7 @@ impl<'a> FollowGeneral<'a> {
         for hp in &path.also {
             tracks.push(Track::new(
                 robot,
-                hp.hand,
+                hp.hand.0,
                 hp.tool_offset,
                 hp.tolerance,
                 &path.hold,
@@ -2367,8 +2361,8 @@ impl<'a> FollowGeneral<'a> {
         Self {
             robot,
             o,
-            world: path.world,
-            hand: path.hand,
+            world: path.world.0,
+            hand: path.hand.0,
             n,
             tracks,
             coupled,
@@ -2556,7 +2550,7 @@ impl<'a> FollowGeneral<'a> {
                     &mut rows,
                 );
                 HandResidual {
-                    hand: track.hand,
+                    hand: Hand(track.hand),
                     target,
                     position_error: p.distance(target.position),
                     rotation_error: cpu::rot_log(desired * r.transpose()).1,

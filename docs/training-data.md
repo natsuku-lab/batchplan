@@ -39,7 +39,9 @@ IK at the grasp and where the hand lets go takes the solution nearest the preced
 
 ```rust,no_run
 use batchplan::glam::{Quat, Vec3};
-use batchplan::{CollisionModel, Device, Error, Obstacle, Pose, Robot, RobotOptions, World};
+use batchplan::{
+    CollisionModel, Device, Error, Obstacle, ObstacleId, Pose, Robot, RobotOptions, World, WorldId,
+};
 use batchplan_data::datagen::{self, PickPlace, PickPlaceOptions};
 
 fn main() -> Result<(), Error> {
@@ -62,10 +64,10 @@ fn main() -> Result<(), Error> {
     let place = Pose::new(Vec3::new(0.45, -0.2, 0.03), Quat::from_rotation_z(0.5));
     // The block rests on the table (obstacle 0) where it lies and where it goes.
     let tasks = [PickPlace {
-        world: 0,
-        object: 1,
+        world: WorldId(0),
+        object: ObstacleId(1),
         place,
-        support: vec![0],
+        support: vec![ObstacleId(0)],
     }];
     let demos = datagen::pick_and_place(&device, &worlds, &tasks, &PickPlaceOptions::default())?;
     for d in &demos {
@@ -92,7 +94,7 @@ The steps cover DexMimicGen's subtask kinds: sequential (one arm waits for the o
 
 ```rust,no_run
 use batchplan::glam::{Quat, Vec3};
-use batchplan::{Device, Error, Pose, World};
+use batchplan::{Device, Error, Hand, ObstacleId, Pose, World, WorldId};
 use batchplan_data::datagen::{self, Handover, PickPlaceOptions};
 
 /// Hands a 22 cm block (obstacle 1 of world 0), lying on the table (obstacle 0) in front of the
@@ -102,13 +104,13 @@ fn pass_it(device: &Device, worlds: &[World]) -> Result<Vec<datagen::Demonstrati
     let meet = Pose::new(Vec3::new(0.5, 0.0, 0.3), across);
     let place = Pose::new(Vec3::new(0.45, -0.3, 0.025), across);
     let task = Handover {
-        world: 0,
-        object: 1,
-        from: 0,
-        to: 1,
+        world: WorldId(0),
+        object: ObstacleId(1),
+        from: Hand(0),
+        to: Hand(1),
         meet,
         place,
-        support: vec![0],
+        support: vec![ObstacleId(0)],
     };
     datagen::handover(device, worlds, &[task], &PickPlaceOptions::default())
 }
@@ -199,7 +201,7 @@ fn main() -> Result<(), Error> {
     let device = Device::gpu(&robot).or_else(|_| Device::cpu(&robot))?;
     let worlds = device.upload(&[World::default()])?;
     let down = Quat::from_rotation_x(std::f32::consts::PI);
-    let goals = vec![IkProblem::new(0, Pose::new(Vec3::new(0.4, 0.2, 0.3), down))];
+    let goals = vec![IkProblem::new(Pose::new(Vec3::new(0.4, 0.2, 0.3), down))];
     let demos = datagen::demonstrations(&device, &worlds, &goals, &DemoOptions::default())?;
     let options = ExportOptions {
         data_files_size_in_mb: 100,

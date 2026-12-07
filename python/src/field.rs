@@ -42,6 +42,22 @@ macro_rules! plain_field {
 
 plain_field!(bool, u32, u64, usize, String, PathBuf);
 
+/// Hands, worlds and obstacles are plain `int`s in Python, their indices.
+macro_rules! index_field {
+    ($($ty:ident),*) => {$(
+        impl Field for batchplan::$ty {
+            fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+                self.0.into_bound_py_any(py)
+            }
+            fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+                value.extract().map(batchplan::$ty)
+            }
+        }
+    )*};
+}
+
+index_field!(Hand, WorldId, ObstacleId);
+
 /// Python floats are f64: an f32 goes out as the shortest decimal that reads back as it, so
 /// `IkOptions().damping == 0.02` holds. Every f32 the package returns goes through here.
 pub(crate) fn shortest(x: f32) -> f64 {
@@ -163,7 +179,15 @@ macro_rules! tuple_field {
 
 pub(crate) use tuple_field;
 
-tuple_field!(u32, usize, String, PathBuf, HashMap<String, f32>);
+tuple_field!(
+    u32,
+    usize,
+    String,
+    PathBuf,
+    HashMap<String, f32>,
+    batchplan::WorldId,
+    batchplan::ObstacleId
+);
 
 /// A read-only array of `values` (`float32`, `bool`), shaped `shape`.
 pub(crate) fn array<'py, T: Element + Copy>(

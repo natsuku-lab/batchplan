@@ -29,16 +29,17 @@ use glam::{Mat3, Vec3};
 
 use crate::error::{Result, ensure_input};
 use crate::robot::{Fk, Robot};
-use crate::types::Pose;
+use crate::types::{Hand, Pose};
 
 /// Where hand `hand` may be at every point of a path: its origin within `position` of
 /// `pose.position` along each axis, its z axis within `tilt` of `pose`'s z axis, and turned about
 /// that axis within `twist` of `pose`'s turn, all in the world or, with `relative_to`, in another
 /// hand's frame. `HandConstraint::new` leaves all three free; set the ones that matter on top of
-/// it: a tray carried upright is `HandConstraint { tilt: 0.17, ..HandConstraint::new(0, pose) }`,
-/// and a second hand holding it with the first is pinned to its place in the first's frame,
-/// `HandConstraint { relative_to: Some(0), position: Vec3::ZERO, tilt: 0.0, twist: 0.0,
-/// ..HandConstraint::new(1, place) }`.
+/// it: a tray carried upright is
+/// `HandConstraint { tilt: 0.17, ..HandConstraint::new(Hand(0), pose) }`, and a second hand
+/// holding it with the first is pinned to its place in the first's frame,
+/// `HandConstraint { relative_to: Some(Hand(0)), position: Vec3::ZERO, tilt: 0.0, twist: 0.0,
+/// ..HandConstraint::new(Hand(1), place) }`.
 ///
 /// Bounds below what IK solves to (1 mm, 0.01 rad, or twice that relative to another hand, whose
 /// error adds) count as those, so a goal that IK solved for the pose keeps a constraint pinned to
@@ -46,9 +47,9 @@ use crate::types::Pose;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HandConstraint {
     /// The hand (`RobotOptions::ee_links`).
-    pub hand: usize,
+    pub hand: Hand,
     /// The hand whose frame `pose` and the bounds are in, moving with it; `None` for the world.
-    pub relative_to: Option<usize>,
+    pub relative_to: Option<Hand>,
     /// The pose the bounds are measured from.
     pub pose: Pose,
     /// How far the hand's origin may be from `pose.position` along each axis of the world, or of
@@ -66,7 +67,7 @@ pub struct HandConstraint {
 impl HandConstraint {
     /// Hand `hand` measured from `pose` in the world, with every bound free.
     #[must_use]
-    pub fn new(hand: usize, pose: Pose) -> Self {
+    pub fn new(hand: Hand, pose: Pose) -> Self {
         Self {
             hand,
             relative_to: None,
@@ -113,17 +114,18 @@ pub(crate) const CONSTRAINT_WEIGHT: f32 = 1e4;
 pub(crate) fn check(robot: &Robot, constraints: &[HandConstraint], what: &str) -> Result<()> {
     for (k, c) in constraints.iter().enumerate() {
         ensure_input!(
-            c.hand < robot.hands(),
+            c.hand.0 < robot.hands(),
             "{what}: constraint {k} names hand {} of {}",
-            c.hand,
+            c.hand.0,
             robot.hands()
         );
         if let Some(other) = c.relative_to {
             ensure_input!(
-                other < robot.hands() && other != c.hand,
-                "{what}: constraint {k} on hand {} is relative to hand {other}, which must be \
+                other.0 < robot.hands() && other != c.hand,
+                "{what}: constraint {k} on hand {} is relative to hand {}, which must be \
                  another of the robot's {}",
-                c.hand,
+                c.hand.0,
+                other.0,
                 robot.hands()
             );
         }
@@ -169,20 +171,20 @@ pub(crate) fn breach_at(robot: &Robot, constraints: &[HandConstraint], fk: &Fk) 
         if away.max_element() > 0.0 {
             Some(format!(
                 "hand {} is {:.1} mm past constraint {k}'s box",
-                c.hand,
+                c.hand.0,
                 1e3 * away.max_element()
             ))
         } else if tilt > limit.tilt {
             Some(format!(
                 "hand {} tilts {:.2}° from constraint {k}'s z axis, past {:.2}°",
-                c.hand,
+                c.hand.0,
                 tilt.to_degrees(),
                 limit.tilt.to_degrees()
             ))
         } else if twist > limit.twist {
             Some(format!(
                 "hand {} turns {:.2}° from constraint {k}'s turn, past {:.2}°",
-                c.hand,
+                c.hand.0,
                 twist.to_degrees(),
                 limit.twist.to_degrees()
             ))
@@ -429,11 +431,11 @@ impl Limit {
         };
         let (tilt, twist) = (angle(c.tilt), angle(c.twist));
         Self {
-            hand: c.hand,
-            link: robot.ee_links[c.hand],
+            hand: c.hand.0,
+            link: robot.ee_links[c.hand.0],
             frame: c.relative_to.map(|hand| Frame {
-                hand,
-                link: robot.ee_links[hand],
+                hand: hand.0,
+                link: robot.ee_links[hand.0],
             }),
             reference: Mat3::from_quat(c.pose.rotation.normalize()),
             center: c.pose.position,
@@ -764,13 +766,16 @@ pub(crate) fn pinned_pandas() -> (Robot, HandConstraint, Vec<f32>) {
     let robot = Robot::assemble(&[part("left_", 0.35), part("right_", -0.35)], &options)
         .expect("two Pandas assemble");
     let start = robot.default_q().to_vec();
-    let (left, right) = (robot.ee_pose(&start, 0), robot.ee_pose(&start, 1));
+    let (left, right) = (
+        robot.ee_pose(&start, Hand(0)),
+        robot.ee_pose(&start, Hand(1)),
+    );
     let pinned = HandConstraint {
-        relative_to: Some(0),
+        relative_to: Some(Hand(0)),
         position: Vec3::ZERO,
         tilt: 0.0,
         twist: 0.0,
-        ..HandConstraint::new(1, left.inverse().mul_pose(right))
+        ..HandConstraint::new(Hand(1), left.inverse().mul_pose(right))
     };
     (robot, pinned, start)
 }
@@ -825,18 +830,18 @@ mod tests {
                     let near = random(&robot, &mut rng);
                     let pose = if relative {
                         robot
-                            .ee_pose(&near, 1)
+                            .ee_pose(&near, Hand(1))
                             .inverse()
-                            .mul_pose(robot.ee_pose(&near, 0))
+                            .mul_pose(robot.ee_pose(&near, Hand(0)))
                     } else {
-                        robot.ee_pose(&near, 0)
+                        robot.ee_pose(&near, Hand(0))
                     };
                     let c = HandConstraint {
-                        relative_to: relative.then_some(1),
+                        relative_to: relative.then_some(Hand(1)),
                         position,
                         tilt,
                         twist,
-                        ..HandConstraint::new(0, pose)
+                        ..HandConstraint::new(Hand(0), pose)
                     };
                     let region = Region::new(&robot, &[c]);
                     let fk = robot.fk(&q);
@@ -909,18 +914,18 @@ mod tests {
                 let near: Vec<f32> = q.iter().map(|v| v + rng.range(-0.3, 0.3)).collect();
                 let pose = if relative {
                     robot
-                        .ee_pose(&near, 1)
+                        .ee_pose(&near, Hand(1))
                         .inverse()
-                        .mul_pose(robot.ee_pose(&near, 0))
+                        .mul_pose(robot.ee_pose(&near, Hand(0)))
                 } else {
-                    robot.ee_pose(&near, 0)
+                    robot.ee_pose(&near, Hand(0))
                 };
                 let c = HandConstraint {
-                    relative_to: relative.then_some(1),
+                    relative_to: relative.then_some(Hand(1)),
                     position: Vec3::new(0.02, 0.03, 0.01),
                     tilt: 0.1,
                     twist: 0.2,
-                    ..HandConstraint::new(0, pose)
+                    ..HandConstraint::new(Hand(0), pose)
                 };
                 let region = Region::new(&robot, &[c]);
                 let mut grad = vec![0.0; n];
@@ -965,19 +970,19 @@ mod tests {
         let world = HandConstraint {
             tilt: 0.1,
             twist: 0.4,
-            ..HandConstraint::new(0, robot.ee_pose(&start, 0))
+            ..HandConstraint::new(Hand(0), robot.ee_pose(&start, Hand(0)))
         };
         let relative = HandConstraint {
-            relative_to: Some(1),
+            relative_to: Some(Hand(1)),
             position: Vec3::new(0.05, 0.02, 0.03),
             tilt: 0.1,
             twist: 0.2,
             ..HandConstraint::new(
-                0,
+                Hand(0),
                 robot
-                    .ee_pose(&start, 1)
+                    .ee_pose(&start, Hand(1))
                     .inverse()
-                    .mul_pose(robot.ee_pose(&start, 0)),
+                    .mul_pose(robot.ee_pose(&start, Hand(0))),
             )
         };
         for constraints in [[world], [relative]] {

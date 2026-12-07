@@ -17,8 +17,8 @@ use anyhow::{Context, Result};
 use batchplan::glam::{Quat, Vec3};
 use batchplan::rng::Rng;
 use batchplan::{
-    Device, Error, Held, Inertial, JointState, Obstacle, PlanOptions, PlanProblem, Pose, Robot,
-    StartMotion, ToolPath, ToolPathOptions, TorqueOptions, Trajectory, World,
+    Device, Error, Hand, Held, Inertial, JointState, Obstacle, PlanOptions, PlanProblem, Pose,
+    Robot, StartMotion, ToolPath, ToolPathOptions, TorqueOptions, Trajectory, World, WorldId,
 };
 
 /// Passes over each kind, the fastest kept.
@@ -78,7 +78,7 @@ fn main() -> Result<()> {
         Some(mass) => {
             let object = Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.04, 0.04, 0.06));
             let held = Held {
-                hand: 0,
+                hand: Hand(0),
                 grasp: Pose::new(Vec3::new(0.0, 0.0, -0.06), Quat::IDENTITY),
                 payload: Some(Inertial::solid(mass, &object)?),
                 object,
@@ -102,7 +102,7 @@ fn main() -> Result<()> {
             .collect()
     };
     let problems: Vec<PlanProblem> = (0..512)
-        .map(|_| PlanProblem::new(0, random(), random()))
+        .map(|_| PlanProblem::new(random(), random()))
         .collect();
     let plans = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default())?;
     let planned: Vec<Vec<f32>> = plans.solved().map(|s| s.solution.to_vec()).collect();
@@ -122,7 +122,7 @@ fn main() -> Result<()> {
         };
         let problem = PlanProblem {
             start_motion: Some(motion.clone()),
-            ..PlanProblem::new(0, state.position.clone(), random())
+            ..PlanProblem::new(state.position.clone(), random())
         };
         let replanned = batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default())?;
         if let Some(path) = replanned.best(0) {
@@ -138,7 +138,7 @@ fn main() -> Result<()> {
         .take(128)
         .map(|p| {
             let start = p[p.len() - n..].to_vec();
-            let pose = robot.ee_pose(&start, 0);
+            let pose = robot.ee_pose(&start, Hand(0));
             let direction = Vec3::new(
                 rng.range(-1.0, 1.0),
                 rng.range(-1.0, 1.0),
@@ -146,9 +146,9 @@ fn main() -> Result<()> {
             );
             let to = pose.position + direction.normalize() * rng.range(0.05, 0.2);
             ToolPath {
-                world: 0,
+                world: WorldId(0),
                 start,
-                hand: 0,
+                hand: Hand(0),
                 waypoints: vec![Pose::new(to, pose.rotation)],
                 hold: vec![],
                 holding: None,

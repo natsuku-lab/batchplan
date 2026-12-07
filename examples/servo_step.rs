@@ -16,8 +16,8 @@ use std::time::Instant;
 
 use batchplan::glam::Vec3;
 use batchplan::{
-    CollisionModel, Device, JointState, Obstacle, Pose, Robot, RobotOptions, ServoOptions,
-    ServoStatus, World, Worlds,
+    CollisionModel, Device, Hand, JointState, Obstacle, Pose, Robot, RobotOptions, ServoOptions,
+    ServoStatus, World, WorldId, Worlds,
 };
 
 type Result<T> = std::result::Result<T, batchplan::Error>;
@@ -34,7 +34,7 @@ fn timed(
     let mut times = Vec::with_capacity(calls);
     for _ in 0..calls {
         let started = Instant::now();
-        let step = batchplan::servo(device, worlds, 0, state, target, o)?;
+        let step = batchplan::servo(device, worlds, WorldId(0), state, target, o)?;
         times.push(started.elapsed().as_secs_f64() * 1e6);
         drop(step);
     }
@@ -76,7 +76,7 @@ fn main() -> Result<()> {
             position: robot.default_q().to_vec(),
             ..JointState::new(robot.dof())
         };
-        let hand = robot.ee_pose(&start.position, 0);
+        let hand = robot.ee_pose(&start.position, Hand(0));
         let scene = World::new(vec![
             Obstacle::cuboid(Vec3::new(0.4, 0.0, -0.05), Vec3::new(0.5, 0.6, 0.02)),
             Obstacle::cuboid(Vec3::new(0.3, 0.5, 0.3), Vec3::splat(0.05)),
@@ -86,9 +86,9 @@ fn main() -> Result<()> {
         let target = Pose::new(hand.position + Vec3::new(0.0, 0.1, 0.0), hand.rotation);
         let mut state = start.clone();
         for _ in 0..30 {
-            state = batchplan::servo(&device, &worlds, 0, &state, target, &o)?.state;
+            state = batchplan::servo(&device, &worlds, WorldId(0), &state, target, &o)?.state;
         }
-        let status = batchplan::servo(&device, &worlds, 0, &state, target, &o)?.status;
+        let status = batchplan::servo(&device, &worlds, WorldId(0), &state, target, &o)?.status;
         assert_eq!(
             status,
             ServoStatus::Normal,
@@ -112,7 +112,7 @@ fn main() -> Result<()> {
         let toward = Pose::new(hand.position + Vec3::new(0.4, 0.0, 0.0), hand.rotation);
         let mut state = start;
         let slowing = loop {
-            let step = batchplan::servo(&device, &walled, 0, &state, toward, &o)?;
+            let step = batchplan::servo(&device, &walled, WorldId(0), &state, toward, &o)?;
             if matches!(step.status, ServoStatus::Slowing { .. }) {
                 break state;
             }

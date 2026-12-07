@@ -118,7 +118,7 @@ fn onto_the_plank(
     let rests = batchplan::rests_on(device, &[problem], &[surface], &RestOptions::default())?;
     let place = Place {
         onto: Some(plank.clone()),
-        ..Place::new(0, start, cube.clone(), &rests[0])
+        ..Place::new(start, cube.clone(), &rests[0])
     };
     let mut placed = batchplan::place(device, worlds, &[place], &TaskOptions::default())?;
     Ok(placed.outcomes.remove(0).unwrap_or_default())

@@ -21,7 +21,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use batchplan::rng::Rng;
-use batchplan::{Device, Robot, World};
+use batchplan::{Device, Robot, World, WorldId};
 use batchplan_data::datagen::{self, Demonstration, RecoveryOptions};
 use batchplan_data::npy;
 
@@ -62,7 +62,7 @@ fn main() -> Result<()> {
     let mut tasks = vec![];
     let mut dividers = vec![];
     for i in 0..count {
-        let (world, task, divider) = rebot::scene(i as u32, &mut rng);
+        let (world, task, divider) = rebot::scene(WorldId(i), &mut rng);
         worlds.push(world);
         tasks.push(task);
         dividers.push(divider);
@@ -102,10 +102,7 @@ fn main() -> Result<()> {
         .iter()
         .map(|&kind| {
             let tables = dividers.iter().filter(|&&d| d == kind).count();
-            let done = demos
-                .iter()
-                .filter(|d| dividers[d.world as usize] == kind)
-                .count();
+            let done = demos.iter().filter(|d| dividers[d.world.0] == kind).count();
             format!("{kind:?} {done} of {tables}")
         })
         .collect();

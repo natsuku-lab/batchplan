@@ -10,14 +10,14 @@ use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_3, PI, TAU};
 
 use batchplan::rng::Rng;
 use batchplan::{
-    Contact, Device, Held, IkProblem, Obstacle, Pose, Robot, Screw, SdfGrid, TaskFailure,
-    TaskOptions, TaskPlan, TaskStep, ToolPath, ToolPathOptions, ToolPathStop, Touch, Trajectory,
-    Turn, World,
+    Contact, Device, Hand, Held, IkProblem, Obstacle, ObstacleId, Pose, Robot, Screw, SdfGrid,
+    TaskFailure, TaskOptions, TaskPlan, TaskStep, ToolPath, ToolPathOptions, ToolPathStop, Touch,
+    Trajectory, Turn, World, WorldId,
 };
 use glam::{Mat3, Quat, Vec2, Vec3};
 
-const TABLE: usize = 0;
-const KNOB: usize = 1;
+const TABLE: ObstacleId = ObstacleId(0);
+const KNOB: ObstacleId = ObstacleId(1);
 /// A knob's bar: 9 cm long, 2.5 cm wide, 3 cm tall.
 const BAR: Vec3 = Vec3::new(0.045, 0.0125, 0.015);
 
@@ -47,7 +47,7 @@ fn from_above(closing: f32) -> Pose {
 fn on_table(robot: &Robot, grasps: Vec<Pose>, angle: f32) -> Turn {
     Turn {
         support: vec![TABLE],
-        ..Turn::new(0, robot.default_q(), KNOB, grasps, angle)
+        ..Turn::new(robot.default_q(), KNOB, grasps, angle)
     }
 }
 
@@ -76,7 +76,7 @@ fn last(t: &Trajectory) -> Vec<f32> {
 fn hand_poses(robot: &Robot, t: &Trajectory) -> Vec<Pose> {
     let samples = t.sample(64.0 / t.knot_interval).unwrap();
     let poses = samples.positions.chunks(robot.dof());
-    poses.map(|q| robot.ee_pose(q, 0)).collect()
+    poses.map(|q| robot.ee_pose(q, Hand(0))).collect()
 }
 
 /// The plan's motions keep the limits and join, from the transit to the move away, and its turn
@@ -90,7 +90,7 @@ fn check_joined(robot: &Robot, plan: &TaskPlan, at: Pose, name: &str) -> Traject
     assert_eq!(last(transit), first(&plan.approach), "{name}");
     assert_eq!(last(&plan.approach), first(&turn), "{name}");
     assert_eq!(last(&turn), first(&plan.depart), "{name}");
-    let grasped = robot.ee_pose(&first(&turn), 0);
+    let grasped = robot.ee_pose(&first(&turn), Hand(0));
     assert!(grasped.position.distance(at.position) < 1e-3, "{name}");
     assert!(grasped.rotation.angle_between(at.rotation) < 1e-2, "{name}");
     turn
@@ -152,7 +152,7 @@ fn a_knob_turned_in_place_ends_with_the_hand_and_the_knob_turned_about_the_hands
             assert_eq!(moved > 0.02, plan.candidate == 2, "{name}: {moved} m");
             assert!(plan.held.is_none(), "{name}: the hand lets go");
             // The move away goes back up along the hand's z axis from where the turn ends.
-            let away = robot.ee_pose(&last(&plan.depart), 0);
+            let away = robot.ee_pose(&last(&plan.depart), Hand(0));
             let up = end.position - end.rotation * Vec3::Z * 0.1;
             assert!(away.position.distance(up) < 2e-3, "{name}");
         }
@@ -208,8 +208,8 @@ fn a_lever_turned_about_its_hinge_follows_the_arc() {
         assert!((radius - 0.1).abs() < 1e-6, "{radius}");
         let task = Turn {
             screw: Some(screw),
-            support: vec![1],
-            ..Turn::new(0, robot.default_q(), 2, grasps, FRAC_PI_3)
+            support: vec![ObstacleId(1)],
+            ..Turn::new(robot.default_q(), ObstacleId(2), grasps, FRAC_PI_3)
         };
         let plans = turn_in(&device, world.clone(), task, &o).unwrap();
         let turn = check_joined(&robot, &plans[0], at, &name);
@@ -276,8 +276,8 @@ fn a_cap_with_a_pitch_rises_as_it_turns() {
         let name = device.name();
         let task = Turn {
             screw: Some(screw),
-            support: vec![1],
-            ..Turn::new(0, robot.default_q(), 2, grasps.clone(), PI)
+            support: vec![ObstacleId(1)],
+            ..Turn::new(robot.default_q(), ObstacleId(2), grasps.clone(), PI)
         };
         let plans = turn_in(&device, world.clone(), task, &o).unwrap();
         let at = cap.pose().mul_pose(grasps[plans[0].candidate]);
@@ -303,7 +303,7 @@ fn a_cap_with_a_pitch_rises_as_it_turns() {
                 "{name}: {risen} m up at {angle} rad"
             );
         }
-        let ended = robot.ee_pose(&last(&turn), 0);
+        let ended = robot.ee_pose(&last(&turn), Hand(0));
         let end = screw.carry(at, PI);
         assert!((end.position.z - at.position.z - 0.0025).abs() < 1e-6);
         assert!(ended.position.distance(end.position) < 2e-4, "{name}");
@@ -322,7 +322,7 @@ fn solutions(
     at: Pose,
 ) -> Vec<Vec<f32>> {
     let problem = IkProblem {
-        world: 0,
+        world: WorldId(0),
         targets: vec![Some(at)],
         seed: Some(start.to_vec()),
         hold: vec![],
@@ -354,7 +354,7 @@ fn a_long_turn_the_nearest_configuration_cannot_make_is_made_by_another() {
     let at = bar.pose().mul_pose(from_above(1.0));
     let start = robot.default_q().to_vec();
     let fingers: Vec<String> = robot
-        .finger_links(0)
+        .finger_links(Hand(0))
         .iter()
         .map(|l| l.to_string())
         .collect();
@@ -364,7 +364,7 @@ fn a_long_turn_the_nearest_configuration_cannot_make_is_made_by_another() {
         carries: vec![],
         touch_links: vec![],
         also: vec![],
-        hand: 0,
+        hand: Hand(0),
         object: bar.placed(Pose::IDENTITY),
         grasp: from_above(1.0),
         locked: Default::default(),
@@ -372,7 +372,7 @@ fn a_long_turn_the_nearest_configuration_cannot_make_is_made_by_another() {
         payload: None,
     };
     let without = World {
-        touch: vec![Touch::held(TABLE, 0)],
+        touch: vec![Touch::held(TABLE, Hand(0))],
         ..World::new(vec![table()])
     };
     for device in common::devices(&robot) {
@@ -396,9 +396,9 @@ fn a_long_turn_the_nearest_configuration_cannot_make_is_made_by_another() {
         let paths: Vec<ToolPath> = found
             .iter()
             .map(|q| ToolPath {
-                world: 0,
+                world: WorldId(0),
                 start: q.clone(),
-                hand: 0,
+                hand: Hand(0),
                 waypoints: waypoints.clone(),
                 hold: vec![],
                 holding: Some(held.clone()),
@@ -432,7 +432,7 @@ fn a_long_turn_the_nearest_configuration_cannot_make_is_made_by_another() {
         let plans = turn_in(&device, world.clone(), task.clone(), &o).unwrap();
         let turn = plans[0].turn.as_ref().unwrap();
         assert_eq!(first(turn), found[whole], "{name}");
-        let ended = robot.ee_pose(&last(turn), 0);
+        let ended = robot.ee_pose(&last(turn), Hand(0));
         let end = at.rotation * Quat::from_rotation_z(angle);
         assert!(ended.rotation.angle_between(end) < 1e-2, "{name}");
     }
@@ -485,10 +485,10 @@ fn a_turn_into_an_obstacle_stops_at_the_turn_and_says_how_far_it_got() {
                 turned > 0.1 && turned < FRAC_PI_2 / 2.0,
                 "{name}: {turned} rad"
             );
-            let mut fingers = robot.finger_links(0);
+            let mut fingers = robot.finger_links(Hand(0));
             fingers.push("held by hand 0");
             let post_hit = stop.contacts.iter().any(|c| {
-                matches!(c, Contact::World { obstacle: 2, link, .. } if fingers.contains(&link.as_str()))
+                matches!(c, Contact::World { obstacle: ObstacleId(2), link, .. } if fingers.contains(&link.as_str()))
             });
             assert!(post_hit, "{name}: {:?}", stop.contacts);
         }
@@ -517,7 +517,7 @@ fn a_batch_of_worlds_gives_each_the_result_it_gives_alone() {
             -FRAC_PI_2
         };
         tasks.push(Turn {
-            world: w,
+            world: WorldId(w),
             ..on_table(&robot, grasps, angle)
         });
     }
@@ -538,7 +538,7 @@ fn a_batch_of_worlds_gives_each_the_result_it_gives_alone() {
     );
     for (w, outcome) in all.outcomes.iter().enumerate() {
         let task = Turn {
-            world: 0,
+            world: WorldId(0),
             ..tasks[w].clone()
         };
         let alone = turn_in(&device, worlds[w].clone(), task, &o);
@@ -573,8 +573,13 @@ fn what_a_turned_lever_sweeps_is_checked_against_all_but_its_support() {
     let world = World::new(vec![table(), mount, arm, post]);
     let task = Turn {
         screw: Some(screw),
-        support: vec![1],
-        ..Turn::new(0, robot.default_q(), 2, vec![lever_grasp()], FRAC_PI_3)
+        support: vec![ObstacleId(1)],
+        ..Turn::new(
+            robot.default_q(),
+            ObstacleId(2),
+            vec![lever_grasp()],
+            FRAC_PI_3,
+        )
     };
     for device in common::devices(&robot) {
         let name = device.name();
@@ -587,12 +592,12 @@ fn what_a_turned_lever_sweeps_is_checked_against_all_but_its_support() {
             "{name}: {turned} rad"
         );
         let met = stop.contacts.iter().any(
-            |c| matches!(c, Contact::World { link, obstacle: 3, .. } if link == "held by hand 0"),
+            |c| matches!(c, Contact::World { link, obstacle: ObstacleId(3), .. } if link == "held by hand 0"),
         );
         assert!(met, "{name}: {:?}", stop.contacts);
         // Named as what the lever may touch, the post lets it by.
         let past = Turn {
-            support: vec![1, 3],
+            support: vec![ObstacleId(1), ObstacleId(3)],
             ..task.clone()
         };
         assert!(turn_in(&device, world.clone(), past, &o).is_ok(), "{name}");
@@ -608,7 +613,7 @@ fn what_a_turned_lever_sweeps_is_checked_against_all_but_its_support() {
     });
     let task = Turn {
         screw: Some(Screw::about(Vec3::new(0.45, 0.2, 0.15), Vec3::Z)),
-        ..Turn::new(0, robot.default_q(), 2, turns, FRAC_PI_2)
+        ..Turn::new(robot.default_q(), ObstacleId(2), turns, FRAC_PI_2)
     };
     for device in common::devices(&robot) {
         let name = device.name();
@@ -620,12 +625,12 @@ fn what_a_turned_lever_sweeps_is_checked_against_all_but_its_support() {
             .filter(|c| c.step == TaskStep::Turn)
         {
             let on_bottle = stop.contacts.iter().any(|c| {
-                matches!(c, Contact::World { link, obstacle: 1, .. } if link == "held by hand 0")
+                matches!(c, Contact::World { link, obstacle: ObstacleId(1), .. } if link == "held by hand 0")
             });
             assert!(on_bottle, "{name}: {:?}", stop.contacts);
         }
         let on = Turn {
-            support: vec![1],
+            support: vec![ObstacleId(1)],
             ..task.clone()
         };
         assert!(turn_in(&device, world.clone(), on, &o).is_ok(), "{name}");
@@ -655,9 +660,8 @@ fn an_obstacle_that_stays_is_turned_in_by_the_fingers_and_its_sweep_is_not_check
     let task = Turn {
         support: vec![TABLE],
         ..Turn::new(
-            0,
             robot.default_q(),
-            1,
+            ObstacleId(1),
             vec![grasp(-Vec3::Z, Vec3::Y, half, 0.01, Vec3::ZERO)],
             FRAC_PI_2,
         )
@@ -667,7 +671,7 @@ fn an_obstacle_that_stays_is_turned_in_by_the_fingers_and_its_sweep_is_not_check
         let failure = turn_in(&device, world.clone(), task.clone(), &o).unwrap_err();
         assert_eq!(failure.step(), TaskStep::Turn, "{name}: {failure}");
         let met = failure.candidates[0].contacts.iter().any(
-            |c| matches!(c, Contact::World { link, obstacle: 2, .. } if link == "held by hand 0"),
+            |c| matches!(c, Contact::World { link, obstacle: ObstacleId(2), .. } if link == "held by hand 0"),
         );
         assert!(met, "{name}: {:?}", failure.candidates[0].contacts);
         let staying = Turn {
@@ -704,21 +708,23 @@ fn the_move_away_leaves_the_object_where_the_turn_left_it() {
     let task = Turn {
         screw: Some(Screw::about(hinge, Vec3::Z)),
         support: vec![TABLE],
-        ..Turn::new(0, robot.default_q(), 1, vec![edge], -FRAC_PI_3)
+        ..Turn::new(robot.default_q(), ObstacleId(1), vec![edge], -FRAC_PI_3)
     };
     let mut stood = world.clone();
-    stood.touch.push(Touch::new(1, robot.finger_links(0)));
+    stood
+        .touch
+        .push(Touch::new(ObstacleId(1), robot.finger_links(Hand(0))));
     for device in common::devices(&robot) {
         let name = device.name();
         let plans = turn_in(&device, world.clone(), task.clone(), &o).unwrap();
         let samples = plans[0].depart.sample(250.0).unwrap();
         let worlds = device.upload(std::slice::from_ref(&stood)).unwrap();
-        let items = vec![0; samples.len()];
+        let items = vec![WorldId(0); samples.len()];
         let contacts = device
             .contacts(&worlds, &items, &samples.positions, 0.0)
             .unwrap();
         let met = contacts.iter().flatten().any(
-            |c| matches!(c, Contact::World { link, obstacle: 1, .. } if link == "panda_link4"),
+            |c| matches!(c, Contact::World { link, obstacle: ObstacleId(1), .. } if link == "panda_link4"),
         );
         assert!(
             met,
@@ -742,16 +748,9 @@ fn drawer_draws_are_signed_world_translations_and_stops_report_meters() {
     let mut blocked = clear.clone();
     let wall = Obstacle::cuboid(Vec3::new(0.62, 0.05, 0.08), Vec3::new(0.008, 0.10, 0.08));
     blocked.obstacles.push(wall);
-    let tasks = [0.08, -0.08, -0.18].map(|distance| {
-        let world = u32::from(distance < -0.1);
-        batchplan::Pull::new(
-            world,
-            robot.default_q(),
-            KNOB,
-            vec![grasp],
-            direction,
-            distance,
-        )
+    let tasks = [0.08, -0.08, -0.18].map(|distance| batchplan::Pull {
+        world: WorldId(usize::from(distance < -0.1)),
+        ..batchplan::Pull::new(robot.default_q(), KNOB, vec![grasp], direction, distance)
     });
     let o = TaskOptions::default();
     for device in common::devices(&robot) {
@@ -785,7 +784,7 @@ fn drawer_draws_are_signed_world_translations_and_stops_report_meters() {
                     "{name}"
                 );
             }
-            let away = robot.ee_pose(&last(&plan.depart), 0);
+            let away = robot.ee_pose(&last(&plan.depart), Hand(0));
             assert!(
                 away.position
                     .distance(end - at.rotation * Vec3::Z * t.approach)
@@ -802,9 +801,13 @@ fn drawer_draws_are_signed_world_translations_and_stops_report_meters() {
         assert!((-0.18..-0.01).contains(&drawn), "{name}: {drawn}");
         assert!(stop.turned.is_none(), "{name}: metres belong to a pull");
         assert!(
-            stop.contacts
-                .iter()
-                .any(|c| matches!(c, Contact::World { obstacle: 2, .. })),
+            stop.contacts.iter().any(|c| matches!(
+                c,
+                Contact::World {
+                    obstacle: ObstacleId(2),
+                    ..
+                }
+            )),
             "{name}: {:?}",
             stop.contacts
         );
@@ -828,10 +831,16 @@ fn a_placed_grid_is_a_contact_target_for_a_fixed_fixture() {
     let world = World::new(vec![table(), grid]);
     let axis = Vec3::NEG_Y;
     let o = TaskOptions::default();
-    let pull = batchplan::Pull::new(0, robot.default_q(), 1, vec![supplied_grasp], axis, 0.05);
+    let pull = batchplan::Pull::new(
+        robot.default_q(),
+        ObstacleId(1),
+        vec![supplied_grasp],
+        axis,
+        0.05,
+    );
     let turn = Turn {
         stays: true,
-        ..Turn::new(0, robot.default_q(), 1, vec![supplied_grasp], 0.3)
+        ..Turn::new(robot.default_q(), ObstacleId(1), vec![supplied_grasp], 0.3)
     };
     let at = pose.mul_pose(grasp);
     let device = Device::cpu(&robot).unwrap();
@@ -841,12 +850,12 @@ fn a_placed_grid_is_a_contact_target_for_a_fixed_fixture() {
         .pull
         .as_ref()
         .unwrap();
-    let end = robot.ee_pose(&last(drawn), 0);
+    let end = robot.ee_pose(&last(drawn), Hand(0));
     assert!(end.position.distance(at.position + axis * 0.05) < o.tool_path.precision);
     let turned = batchplan::turn(&device, &worlds, &[turn], &o).unwrap();
     let plan = &turned.outcomes[0].as_ref().unwrap()[0];
     assert_eq!(plan.placed.as_ref().unwrap().pose(), supplied);
-    let end = robot.ee_pose(&last(plan.turn.as_ref().unwrap()), 0);
+    let end = robot.ee_pose(&last(plan.turn.as_ref().unwrap()), Hand(0));
     assert!(end.position.distance(at.position) < o.tool_path.precision);
     assert!(
         end.rotation
@@ -866,10 +875,10 @@ fn a_hand_without_finger_links_cannot_touch_the_contact_grid() {
         },
     )
     .unwrap();
-    assert!(robot.finger_links(0).is_empty() && !robot.hand_links(0).is_empty());
-    let at = reference.ee_pose(reference.default_q(), 0);
+    assert!(robot.finger_links(Hand(0)).is_empty() && !robot.hand_links(Hand(0)).is_empty());
+    let at = reference.ee_pose(reference.default_q(), Hand(0));
     let finger = reference
-        .hand_spheres(0)
+        .hand_spheres(Hand(0))
         .into_iter()
         .find(|s| s.finger)
         .unwrap();
@@ -882,12 +891,12 @@ fn a_hand_without_finger_links_cannot_touch_the_contact_grid() {
     let o = TaskOptions::default();
     let pull = batchplan::Pull {
         transit: false,
-        ..batchplan::Pull::new(0, robot.default_q(), 0, vec![grasp], Vec3::X, 0.03)
+        ..batchplan::Pull::new(robot.default_q(), ObstacleId(0), vec![grasp], Vec3::X, 0.03)
     };
     let turn = Turn {
         transit: false,
         stays: true,
-        ..Turn::new(0, robot.default_q(), 0, vec![grasp], 0.2)
+        ..Turn::new(robot.default_q(), ObstacleId(0), vec![grasp], 0.2)
     };
     let pulls = batchplan::pull(&device, &worlds, &[pull], &o).unwrap();
     let turns = batchplan::turn(&device, &worlds, &[turn], &o).unwrap();
@@ -896,11 +905,12 @@ fn a_hand_without_finger_links_cannot_touch_the_contact_grid() {
             .as_ref()
             .expect_err("no finger has permission to touch the target");
         assert_eq!(failure.step(), TaskStep::Reach);
-        assert!(
-            failure.candidates[0]
-                .contacts
-                .iter()
-                .any(|c| matches!(c, Contact::World { obstacle: 0, .. }))
-        );
+        assert!(failure.candidates[0].contacts.iter().any(|c| matches!(
+            c,
+            Contact::World {
+                obstacle: ObstacleId(0),
+                ..
+            }
+        )));
     }
 }

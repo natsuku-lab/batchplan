@@ -6,8 +6,8 @@ mod common;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionWeights, Contact, Device, Obstacle, PlanOptions, PlanProblem, Robot, RobotOptions,
-    Trajectory, World,
+    CollisionWeights, Contact, Device, Hand, Obstacle, PlanOptions, PlanProblem, Robot,
+    RobotOptions, Trajectory, World, WorldId,
 };
 use glam::{Quat, Vec3};
 
@@ -102,7 +102,7 @@ fn a_long_slide_ends_at_its_goal() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("rail.urdf"), RAIL).unwrap();
     let robot = Robot::load(dir.join("rail.urdf"), &RobotOptions::default()).unwrap();
-    let problem = PlanProblem::new(0, vec![-3.5], vec![3.5]);
+    let problem = PlanProblem::new(vec![-3.5], vec![3.5]);
     for d in common::devices(&robot) {
         let worlds = d.upload(&[World::default()]).unwrap();
         let plans = batchplan::plan(
@@ -155,7 +155,7 @@ fn a_search_without_a_limit_relaxes_its_clearance_as_one_with() {
         })
         .collect();
     let near = device
-        .contacts(&worlds, &vec![0; angles + 1], &turned, 1.0)
+        .contacts(&worlds, &vec![WorldId(0); angles + 1], &turned, 1.0)
         .unwrap();
     let first_link =
         |c: &Contact| matches!(c, Contact::World { link, .. } if link == "panda_link1");
@@ -163,7 +163,7 @@ fn a_search_without_a_limit_relaxes_its_clearance_as_one_with() {
         near.iter().all(|at| at.iter().any(first_link)),
         "the first link keeps a metre from the wall at some angle"
     );
-    let problem = PlanProblem::new(0, start, goal);
+    let problem = PlanProblem::new(start, goal);
     for max_iterations in [10_000, usize::MAX] {
         let mut o = PlanOptions::default();
         o.rrt.clearance = 1.0;
@@ -186,7 +186,7 @@ fn continuous_joints_turn_the_short_way_unless_it_is_blocked() {
     let robot = Robot::load(dir.join("turntable.urdf"), &RobotOptions::default()).unwrap();
     assert_eq!(robot.continuous(), [true, false]);
     // From 2.6 rad to -2.6 rad is 1.08 rad through pi, or 5.2 rad the long way.
-    let problem = PlanProblem::new(0, vec![2.6, 0.0], vec![-2.6, 0.0]);
+    let problem = PlanProblem::new(vec![2.6, 0.0], vec![-2.6, 0.0]);
     let short = std::f32::consts::TAU - 5.2;
     // A fin along -x, beyond the turntable but within the arm's reach: across the short way only
     // (the arm points along -x at pi).
@@ -220,8 +220,8 @@ fn continuous_joints_turn_the_short_way_unless_it_is_blocked() {
             .unwrap();
         // The final pose is the goal's.
         let (end, goal) = (
-            robot.ee_pose(&path[path.len() - 2..], 0),
-            robot.ee_pose(problem.goal.joints().unwrap(), 0),
+            robot.ee_pose(&path[path.len() - 2..], Hand(0)),
+            robot.ee_pose(problem.goal.joints().unwrap(), Hand(0)),
         );
         assert!(
             (end.position - goal.position).length() < 1e-4,
@@ -232,7 +232,7 @@ fn continuous_joints_turn_the_short_way_unless_it_is_blocked() {
         // The long way round ends a whole turn from the goal the short way names, and the search
         // finds it only where its distances and steps wrap.
         let blocked = PlanProblem {
-            world: 1,
+            world: WorldId(1),
             ..problem.clone()
         };
         let around = batchplan::plan(&d, &worlds, &[blocked], &PlanOptions::default()).unwrap();
@@ -264,7 +264,7 @@ fn ur5e_reaches_a_goal_a_turn_away_the_other_way_round() {
     }]);
     for d in common::devices(&robot) {
         let worlds = d.upload(std::slice::from_ref(&wall)).unwrap();
-        let problem = PlanProblem::new(0, start.clone(), goal.clone());
+        let problem = PlanProblem::new(start.clone(), goal.clone());
         let result = batchplan::plan(&d, &worlds, &[problem], &PlanOptions::default()).unwrap();
         let path = result
             .best(0)
@@ -277,7 +277,7 @@ fn ur5e_reaches_a_goal_a_turn_away_the_other_way_round() {
             d.name(),
             end[0]
         );
-        let (reached, wanted) = (robot.ee_pose(end, 0), robot.ee_pose(&goal, 0));
+        let (reached, wanted) = (robot.ee_pose(end, Hand(0)), robot.ee_pose(&goal, Hand(0)));
         assert!(
             (reached.position - wanted.position).length() < 1e-4,
             "{}: ends at {reached:?}",
@@ -313,19 +313,22 @@ fn plans_around_a_ball_on_the_straight_line_stay_near_it() {
             .zip(&goal)
             .map(|(a, b)| 0.5 * (a + b))
             .collect();
-        let ball = Obstacle::sphere(robot.ee_pose(&middle, 0).position, 0.2);
+        let ball = Obstacle::sphere(robot.ee_pose(&middle, Hand(0)).position, 0.2);
         let world = World::new(vec![ball]);
         let one = cpu.upload(std::slice::from_ref(&world)).unwrap();
         let ends = cpu
             .evaluate(
                 &one,
-                &[0, 0],
+                &[WorldId(0), WorldId(0)],
                 &[&start[..], &goal[..]].concat(),
                 &CollisionWeights::NONE,
             )
             .unwrap();
         if ends.collision_free(0) && ends.collision_free(1) {
-            problems.push(PlanProblem::new(scene.len() as u32, start, goal));
+            problems.push(PlanProblem {
+                world: WorldId(scene.len()),
+                ..PlanProblem::new(start, goal)
+            });
             scene.push(world);
         }
     }
@@ -429,7 +432,6 @@ fn a_path_no_spline_follows_is_searched_again() {
         });
     }
     let problem = PlanProblem::new(
-        0,
         vec![0.0, -0.785, 0.0, -2.356, 0.0, 1.571, 0.785],
         vec![
             -1.9269282,

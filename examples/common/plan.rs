@@ -40,7 +40,7 @@ pub fn tabletop_for(robot: &Robot, cpu: &Device, rng: &mut Rng) -> World {
         let q: Vec<f32> = (0..robot.dof())
             .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
             .collect();
-        reach = reach.max(robot.ee_pose(&q, 0).position.truncate().length());
+        reach = reach.max(robot.ee_pose(&q, Hand(0)).position.truncate().length());
     }
     let model = robot.collision_model();
     let floor = model
@@ -78,7 +78,7 @@ pub fn tabletop_for(robot: &Robot, cpu: &Device, rng: &mut Rng) -> World {
             .upload(std::slice::from_ref(&trial))
             .expect("boxes upload");
         if cpu
-            .evaluate(&uploaded, &[0], robot.default_q(), &CollisionWeights::NONE)
+            .evaluate(&uploaded, &[WorldId(0)], robot.default_q(), &CollisionWeights::NONE)
             .expect("one configuration in one world")
             .collision_free(0)
         {
@@ -101,7 +101,7 @@ pub fn far_reaches(
     let worlds = cpu.upload(&scene).expect("boxes upload");
     let mut problems = vec![];
     while problems.len() < count {
-        let world = problems.len() as u32 % 4;
+        let world = WorldId(problems.len() % 4);
         let mut goal: Vec<f32> = (0..robot.dof())
             .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
             .collect();
@@ -121,7 +121,10 @@ pub fn far_reaches(
                 .expect("one configuration in one world")
                 .collision_free(0)
         {
-            problems.push(PlanProblem::new(world, robot.default_q(), goal));
+            problems.push(PlanProblem {
+                world,
+                ..PlanProblem::new(robot.default_q(), goal)
+            });
         }
     }
     (scene, problems)
@@ -135,7 +138,10 @@ pub fn reaches(robot: &Robot) -> (Vec<World>, Vec<PlanProblem>) {
     let goals: Vec<IkProblem> = scene
         .iter()
         .enumerate()
-        .map(|(i, w)| IkProblem::new(i as u32, grasp_target(w, &mut rng)))
+        .map(|(i, w)| IkProblem {
+            world: WorldId(i),
+            ..IkProblem::new(grasp_target(w, &mut rng))
+        })
         .collect();
     let ik = batchplan::solve_ik(
         &cpu,
@@ -146,7 +152,10 @@ pub fn reaches(robot: &Robot) -> (Vec<World>, Vec<PlanProblem>) {
     .expect("IK takes tabletop targets");
     let problems = ik
         .solved()
-        .map(|s| PlanProblem::new(s.problem.world, robot.default_q(), s.solution))
+        .map(|s| PlanProblem {
+            world: s.problem.world,
+            ..PlanProblem::new(robot.default_q(), s.solution)
+        })
         .collect();
     (scene, problems)
 }
@@ -163,8 +172,8 @@ pub fn blocked_reaches(robot: &Robot) -> (Vec<World>, Vec<PlanProblem>) {
             .zip(goal)
             .map(|(a, b)| 0.5 * (a + b))
             .collect();
-        let center = robot.ee_pose(&middle, 0).position;
-        scene[p.world as usize]
+        let center = robot.ee_pose(&middle, Hand(0)).position;
+        scene[p.world.0]
             .obstacles
             .push(Obstacle::sphere(center, 0.1));
     }
@@ -219,7 +228,7 @@ pub fn upright_reaches(
     let ready = device.robot().default_q();
     let first = IkProblem {
         seed: Some(ready.to_vec()),
-        ..IkProblem::new(0, Pose::new(zone_corner(), upright(0.0)))
+        ..IkProblem::new(Pose::new(zone_corner(), upright(0.0)))
     };
     let start = batchplan::solve_ik(device, worlds, &[first], &fixture_ik())?
         .nearest(0, ready)
@@ -248,7 +257,7 @@ pub fn upright_goals(
             );
             IkProblem {
                 seed: Some(start.to_vec()),
-                ..IkProblem::new(0, Pose::new(at, upright(rng.range(-PI, PI))))
+                ..IkProblem::new(Pose::new(at, upright(rng.range(-PI, PI))))
             }
         })
         .collect();
@@ -289,7 +298,7 @@ pub fn tray_grip(
     let problem = IkProblem {
         targets: vec![Some(left), Some(right)],
         seed: Some(seed.to_vec()),
-        ..IkProblem::new(0, Pose::IDENTITY)
+        ..IkProblem::new(Pose::IDENTITY)
     };
     let solved = batchplan::solve_ik(device, worlds, &[problem], &fixture_ik())?;
     Ok(solved.nearest(0, seed).map(<[f32]>::to_vec))
@@ -315,9 +324,9 @@ pub fn tray_carries(
     let start =
         tray_grip(device, worlds, at, None, robot.default_q())?.expect("the tray is in reach");
     let place = robot
-        .ee_pose(&start, 0)
+        .ee_pose(&start, Hand(0))
         .inverse()
-        .mul_pose(robot.ee_pose(&start, 1));
+        .mul_pose(robot.ee_pose(&start, Hand(1)));
     let mut goals = vec![];
     for (at, yaw) in [
         (Vec3::new(0.62, 0.0, 0.32), 0.0),
@@ -345,15 +354,15 @@ pub fn tray_carries(
 /// the left within `tilt` of straight down.
 pub fn carried_level(place: Pose, tilt: f32) -> [HandConstraint; 2] {
     let pinned = HandConstraint {
-        relative_to: Some(0),
+        relative_to: Some(Hand(0)),
         position: Vec3::ZERO,
         tilt: 0.0,
         twist: 0.0,
-        ..HandConstraint::new(1, place)
+        ..HandConstraint::new(Hand(1), place)
     };
     let level = HandConstraint {
         tilt,
-        ..HandConstraint::new(0, Pose::new(Vec3::ZERO, upright(0.0)))
+        ..HandConstraint::new(Hand(0), Pose::new(Vec3::ZERO, upright(0.0)))
     };
     [pinned, level]
 }

@@ -17,8 +17,8 @@ use anyhow::Result;
 use batchplan::glam::{Mat3, Quat, Vec3};
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionWeights, DepthImage, Device, IkOptions, IkProblem, Intrinsics, Obstacle, Occlusion,
-    OccupancyMap, PlanOptions, PlanProblem, Pose, Trajectory, World,
+    CollisionWeights, DepthImage, Device, Hand, IkOptions, IkProblem, Intrinsics, Obstacle,
+    Occlusion, OccupancyMap, PlanOptions, PlanProblem, Pose, Trajectory, World, WorldId,
 };
 use batchplan_demos::{Args, OPEN};
 use rayon::prelude::*;
@@ -100,7 +100,7 @@ fn main() -> Result<()> {
     let t = Instant::now();
     let worlds = device.upload(std::slice::from_ref(&observed))?;
     let targets: Vec<IkProblem> = (0..REACHES * 3)
-        .map(|_| IkProblem::new(0, batchplan_demos::grasp_target(&truth, &mut rng)))
+        .map(|_| IkProblem::new(batchplan_demos::grasp_target(&truth, &mut rng)))
         .collect();
     let ik = batchplan::solve_ik(&device, &worlds, &targets, &IkOptions::default())?;
     let goals: Vec<Vec<f32>> = (0..targets.len())
@@ -112,7 +112,6 @@ fn main() -> Result<()> {
         .enumerate()
         .map(|(k, goal)| {
             PlanProblem::new(
-                0,
                 if k == 0 {
                     q0.clone()
                 } else {
@@ -146,7 +145,7 @@ fn main() -> Result<()> {
         margin: 1.0,
         ..CollisionWeights::NONE
     };
-    let eval = cpu.evaluate(&exact, &vec![0; frames], &samples, &weights)?;
+    let eval = cpu.evaluate(&exact, &vec![WorldId(0); frames], &samples, &weights)?;
     let closest = eval
         .world_clearance
         .iter()
@@ -265,7 +264,7 @@ fn main() -> Result<()> {
     let meshes = batchplan_demos::panda_meshes(&rec, "world/panda", &robot)?;
     let hand: Vec<[f32; 3]> = samples
         .chunks(n)
-        .map(|q| robot.ee_pose(q, 0).position.to_array())
+        .map(|q| robot.ee_pose(q, Hand(0)).position.to_array())
         .collect();
     rec.log_static(
         "world/hand_path",

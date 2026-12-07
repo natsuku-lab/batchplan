@@ -23,14 +23,14 @@ use crate::dynamics::{Carried, Inertial};
 use crate::error::{Result, ensure_input, input};
 use crate::robot::{self, AttachedObject, Fk, Robot};
 use crate::spheres::SphereOptions;
-use crate::types::Pose;
+use crate::types::{Hand, Pose};
 use crate::world::Obstacle;
 
 /// An object a hand holds, or several hands together.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Held {
     /// The hand holding it: with several, the one whose frame the object is fixed to.
-    pub hand: usize,
+    pub hand: Hand,
     /// Its shape in the held object's frame (centered at the origin or offset in the body's frame;
     /// its local pose is preserved when placed, like [`Held::parts`]). Must not be a distance grid.
     pub object: Obstacle,
@@ -140,15 +140,15 @@ impl Held {
     /// shape on its own.
     pub fn attachment(&self, robot: &Robot) -> Result<AttachedObject> {
         let hands = self.hands().map(|(hand, _)| hand);
-        if let Some(hand) = hands.clone().find(|&hand| hand >= robot.hands()) {
-            return Err(input!("hand {hand} of {}", robot.hands()));
+        if let Some(hand) = hands.clone().find(|&hand| hand.0 >= robot.hands()) {
+            return Err(input!("hand {} of {}", hand.0, robot.hands()));
         }
         let in_hand = self.grasp.rigid().inverse();
         let mut shapes: Vec<Obstacle> = self.shapes_at(in_hand).collect();
         shapes.extend(self.carried_at(in_hand));
         Ok(AttachedObject {
             name: held_link(self.hand),
-            link: robot.links[robot.ee_links[self.hand]].name.clone(),
+            link: robot.links[robot.ee_links[self.hand.0]].name.clone(),
             shapes,
             touch_links: hands
                 .flat_map(|hand| robot.hand_links(hand))
@@ -172,15 +172,15 @@ impl Held {
             "hands {} hold an object of {} kg together, and how its weight is shared between the \
              arms is not determined: torque limits are kept for an object one hand holds",
             self.hands()
-                .map(|(hand, _)| hand.to_string())
+                .map(|(hand, _)| hand.0.to_string())
                 .collect::<Vec<_>>()
                 .join(" and "),
             payload.mass
         );
         ensure_input!(
-            self.hand < robot.hands(),
+            self.hand.0 < robot.hands(),
             "hand {} of {}",
-            self.hand,
+            self.hand.0,
             robot.hands()
         );
         // A robot that has it attached carries its mass already.
@@ -189,11 +189,11 @@ impl Held {
             robot.links.iter().all(|l| l.name != link),
             "hand {} holds an object of {} kg, and the robot has it attached already ('{link}'): \
              its mass would count twice; time on the robot without it",
-            self.hand,
+            self.hand.0,
             payload.mass
         );
         Ok(Some(Carried {
-            link: robot.ee_links[self.hand],
+            link: robot.ee_links[self.hand.0],
             inertial: in_frame(&payload, self.grasp.rigid().inverse()),
         }))
     }
@@ -211,14 +211,14 @@ impl Held {
     }
 
     /// Every hand that holds it with its grasp, `hand` first.
-    pub(crate) fn hands(&self) -> impl Iterator<Item = (usize, Pose)> + Clone + '_ {
+    pub(crate) fn hands(&self) -> impl Iterator<Item = (Hand, Pose)> + Clone + '_ {
         let also = self.also.iter().map(|grip| (grip.hand, grip.grasp));
         std::iter::once((self.hand, self.grasp)).chain(also)
     }
 
     /// The other hands that hold it with hand `hand`, each with its place in that hand's frame,
     /// as their grasps put them: none where `hand` does not hold it, or holds it alone.
-    pub(crate) fn partners(&self, hand: usize) -> impl Iterator<Item = (usize, Pose)> + '_ {
+    pub(crate) fn partners(&self, hand: Hand) -> impl Iterator<Item = (Hand, Pose)> + '_ {
         let own = self.hands().find(|&(holder, _)| holder == hand);
         own.into_iter().flat_map(move |(_, grasp)| {
             let to_object = grasp.rigid().inverse();
@@ -245,7 +245,7 @@ impl Held {
     pub(crate) fn check_moved_by(
         &self,
         robot: &Robot,
-        hand: usize,
+        hand: Hand,
         hold: &[usize],
         what: &str,
     ) -> Result<()> {
@@ -253,15 +253,17 @@ impl Held {
             return Ok(());
         }
         let moved = robot.hand_joints(hand);
-        let moves = |holder: usize| {
+        let moves = |holder: Hand| {
             let own = robot.hand_joints(holder);
             own.iter().any(|j| moved.contains(j) && !hold.contains(j))
         };
         if let Some((holder, _)) = self.hands().find(|&(holder, _)| moves(holder)) {
             return Err(input!(
-                "{what}: hand {hand} follows a path on joints that move hand {holder}, which \
+                "{what}: hand {} follows a path on joints that move hand {}, which \
                  holds an object with another hand: follow with one of the hands that hold it, \
-                 or hold those joints"
+                 or hold those joints",
+                hand.0,
+                holder.0
             ));
         }
         Ok(())
@@ -273,8 +275,8 @@ impl Held {
             self.also.is_empty(),
             "{what}: hands {} and {} hold the object together, and this call moves what one hand \
              holds",
-            self.hand,
-            self.also.first().map_or(self.hand, |grip| grip.hand)
+            self.hand.0,
+            self.also.first().map_or(self.hand, |grip| grip.hand).0
         );
         Ok(())
     }
@@ -286,7 +288,7 @@ impl Held {
             let off = constraint::breach(robot, &[pin], q)?;
             Some(format!(
                 "hand {} is not at its grasp of the object hand {} holds: {off}",
-                pin.hand, self.hand
+                pin.hand.0, self.hand.0
             ))
         })
     }
@@ -306,7 +308,7 @@ impl Held {
             return Ok(());
         }
         let given = self.hands().find_map(|(hand, grasp)| {
-            let target = targets.get(hand).copied().flatten()?;
+            let target = targets.get(hand.0).copied().flatten()?;
             Some((hand, target.rigid().mul_pose(grasp.rigid().inverse())))
         });
         let Some((first, object)) = given else {
@@ -315,25 +317,25 @@ impl Held {
         // The hands as given, and those not given where their grasps put them.
         let mut fk = Fk::new(robot.links.len());
         for (hand, grasp) in self.hands() {
-            let given = targets.get(hand).copied().flatten();
+            let given = targets.get(hand.0).copied().flatten();
             let at = given.map_or_else(|| object.mul_pose(grasp.rigid()), Pose::rigid);
-            let link = robot.ee_links[hand];
+            let link = robot.ee_links[hand.0];
             (fk.pos[link], fk.rot[link]) = (at.position, Mat3::from_quat(at.rotation));
         }
         let off = self.pins().find_map(|pin| {
             let off = constraint::breach_at(robot, &[pin], &fk)?;
-            Some((pin.hand, off))
+            Some((pin.hand.0, off))
         });
         if let Some((hand, off)) = off {
             return Err(input!(
                 "{what}: the pose given hand {hand} is off its grasp of the object hand {} holds \
                  ({off}): give one of the hands that hold it a pose, or poses that keep their \
                  grasps",
-                self.hand
+                self.hand.0
             ));
         }
         for (hand, grasp) in self.hands().filter(|&(hand, _)| hand != first) {
-            if let Some(target) = targets.get_mut(hand) {
+            if let Some(target) = targets.get_mut(hand.0) {
                 *target = Some(object.mul_pose(grasp.rigid()));
             }
         }
@@ -352,8 +354,8 @@ impl Held {
         {
             return Err(input!(
                 "{what}: holds an object in hand {}, but these worlds let '{was}' touch obstacles, the link after the robot's own: name what hand {} holds in them (`Touch::held`), or upload them without that touch",
-                self.hand,
-                self.hand
+                self.hand.0,
+                self.hand.0
             ));
         }
         Ok(())
@@ -363,34 +365,34 @@ impl Held {
     /// worlds: an `Error::Input` naming `what` holds it where not.
     pub(crate) fn check_on(&self, robot: &Robot, what: &str) -> Result<()> {
         ensure_input!(
-            self.hand < robot.hands(),
+            self.hand.0 < robot.hands(),
             "{what}: holds an object in hand {} of {}",
-            self.hand,
+            self.hand.0,
             robot.hands()
         );
         ensure_input!(
             !holds(robot, self.hand),
             "{what}: hand {} holds an object, and the robot already has '{}': pass the device \
              that does not hold it",
-            self.hand,
+            self.hand.0,
             held_link(self.hand)
         );
         for (k, grip) in self.also.iter().enumerate() {
             ensure_input!(
-                grip.hand < robot.hands()
+                grip.hand.0 < robot.hands()
                     && grip.hand != self.hand
                     && self.also[..k].iter().all(|other| other.hand != grip.hand),
                 "{what}: hand {} holds the object too, which must be another of the robot's {} \
                  hands than hand {}, named once",
-                grip.hand,
+                grip.hand.0,
                 robot.hands(),
-                self.hand
+                self.hand.0
             );
             ensure_input!(
                 grip.grasp.is_unit(),
                 "{what}: hand {}'s grasp of the held object must be finite with a unit rotation, \
                  got {:?}",
-                grip.hand,
+                grip.hand.0,
                 grip.grasp
             );
             let holds = held_link(grip.hand);
@@ -398,7 +400,7 @@ impl Held {
                 robot.links.iter().all(|l| l.name != holds),
                 "{what}: hand {} holds the object too, and the robot already has '{holds}': pass \
                  the device that does not hold it",
-                grip.hand
+                grip.hand.0
             );
         }
         if let Some(unknown) =
@@ -507,12 +509,12 @@ fn in_frame(inertial: &Inertial, pose: Pose) -> Inertial {
 }
 
 /// The name of the link an object held by `hand` is attached as.
-pub(crate) fn held_link(hand: usize) -> String {
-    format!("held by hand {hand}")
+pub(crate) fn held_link(hand: Hand) -> String {
+    format!("held by hand {}", hand.0)
 }
 
 /// Whether hand `hand` of `robot` holds an object: one a device holds ([`Device::holding`]).
-pub(crate) fn holds(robot: &Robot, hand: usize) -> bool {
+pub(crate) fn holds(robot: &Robot, hand: Hand) -> bool {
     let link = held_link(hand);
     robot.links.iter().any(|l| l.name == link)
 }
@@ -752,8 +754,8 @@ pub(crate) fn holding(device: &Device, helds: &[Held]) -> Result<Device> {
             held.also.is_empty(),
             "held object {k}: hands {} and {} hold it together, and a device holds what one hand \
              holds alone: give it as a problem's `holding`",
-            held.hand,
-            held.also.first().map_or(held.hand, |grip| grip.hand)
+            held.hand.0,
+            held.also.first().map_or(held.hand, |grip| grip.hand).0
         );
         held.check_on(&robot, &format!("held object {k}"))?;
         let holds = Fitted::new(device, &robot, &[held])?.hold(&robot, 0, held)?;
@@ -780,7 +782,7 @@ pub(crate) fn pinned<'a>(
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Grip {
     /// The hand.
-    pub hand: usize,
+    pub hand: Hand,
     /// Its IK frame in the object's frame: the grasp it holds the object by.
     pub grasp: Pose,
 }
@@ -793,6 +795,7 @@ mod tests {
 
     use super::*;
     use crate::robot::{CollisionModel, RobotOptions};
+    use crate::types::ObstacleId;
 
     fn panda() -> Robot {
         let fingers = [
@@ -830,7 +833,7 @@ mod tests {
         assert_eq!(robot.links.len(), 64);
         let slab = Obstacle::cuboid(Vec3::new(0.5, 0.0, 0.2), Vec3::splat(0.1));
         let world = crate::World {
-            touch: vec![crate::Touch::held(0, 0)],
+            touch: vec![crate::Touch::held(ObstacleId(0), Hand(0))],
             ..crate::World::new(vec![slab.clone(), slab])
         };
         let sets = world.touch_sets(&robot).expect("the touch resolves");
@@ -858,7 +861,7 @@ mod tests {
             also: vec![],
             locked: Default::default(),
             spheres: Default::default(),
-            hand: 0,
+            hand: Hand(0),
             object: Obstacle::cylinder(Vec3::ZERO, 0.03, 0.06),
             grasp: Pose::IDENTITY,
             payload: None,
@@ -925,7 +928,7 @@ mod tests {
                     also: vec![],
                     locked: Default::default(),
                     spheres: Default::default(),
-                    hand: 0,
+                    hand: Hand(0),
                     object: object.clone(),
                     grasp,
                     payload: None,
@@ -958,14 +961,14 @@ mod tests {
                 also: vec![],
                 locked: Default::default(),
                 spheres: Default::default(),
-                hand: 0,
+                hand: Hand(0),
                 object: Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.02, 0.02, 0.05)),
                 grasp: Pose::new(Vec3::new(0.0, 0.0, 0.28), rotation),
                 payload: None,
             };
             let attached = robot.attach(&held.attachment(&robot).unwrap()).unwrap();
             let holding = held.holding(&robot, &own, &[]).unwrap();
-            [attached, holding].map(|r| r.collision_model().spheres[&held_link(0)].clone())
+            [attached, holding].map(|r| r.collision_model().spheres[&held_link(Hand(0))].clone())
         };
         let unit = spheres(turn);
         for norm in [0.9991f32, 1.0009] {

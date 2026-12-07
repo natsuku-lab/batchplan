@@ -8,7 +8,10 @@ use std::path::Path;
 use anyhow::Result;
 use batchplan::glam::{Quat, Vec3};
 use batchplan::rng::Rng;
-use batchplan::{CollisionModel, Obstacle, Part, Pose, Robot, RobotOptions, SphereOptions, World};
+use batchplan::{
+    CollisionModel, Hand, Obstacle, ObstacleId, Part, Pose, Robot, RobotOptions, SphereOptions,
+    World, WorldId,
+};
 use batchplan_data::datagen::{Handover, PickPlaceOptions};
 
 /// The arms' bases, either side of the table's centre line.
@@ -107,8 +110,8 @@ pub enum Divider {
 /// [`Divider`]). Past a tall divider, the hands meet at one end of their reach and the block lies,
 /// and is set down, toward the other, so it is carried along the divider to the gap and back.
 /// 0-2 small boxes stand at the far edge. Even worlds go left to right.
-pub fn scene(world: u32, rng: &mut Rng) -> (World, Handover, Divider) {
-    let (from, to, side) = if world.is_multiple_of(2) {
+pub fn scene(world: WorldId, rng: &mut Rng) -> (World, Handover, Divider) {
+    let (from, to, side) = if world.0.is_multiple_of(2) {
         (0, 1, 1.0)
     } else {
         (1, 0, -1.0)
@@ -223,12 +226,12 @@ pub fn scene(world: u32, rng: &mut Rng) -> (World, Handover, Divider) {
         World::new(obstacles),
         Handover {
             world,
-            object: 1,
-            from,
-            to,
+            object: ObstacleId(1),
+            from: Hand(from),
+            to: Hand(to),
             meet,
             place,
-            support: vec![0],
+            support: vec![ObstacleId(0)],
         },
         divider,
     )

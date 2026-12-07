@@ -27,7 +27,7 @@ fn main() -> Result<(), Error> {
     let targets = [Vec3::new(0.4, 0.2, 0.3), Vec3::new(0.3, -0.3, 0.4)];
     let problems: Vec<PlanProblem> = targets
         .iter()
-        .map(|&p| PlanProblem::new(0, robot.default_q(), Pose::new(p, down)))
+        .map(|&p| PlanProblem::new(robot.default_q(), Pose::new(p, down)))
         .collect();
     let result = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default())?;
 
@@ -126,8 +126,8 @@ use std::f32::consts::PI;
 
 use batchplan::glam::{Quat, Vec3};
 use batchplan::{
-    Device, Error, HandConstraint, IkOptions, IkProblem, PlanOptions, PlanProblem, Pose, Robot,
-    RobotOptions, World,
+    Device, Error, Hand, HandConstraint, IkOptions, IkProblem, PlanOptions, PlanProblem, Pose,
+    Robot, RobotOptions, World,
 };
 
 fn main() -> Result<(), Error> {
@@ -137,14 +137,14 @@ fn main() -> Result<(), Error> {
     let o = IkOptions::default();
     // The gripper pointing straight down, then 40 cm across, by IK from where it starts.
     let down = Quat::from_rotation_x(PI);
-    let here = IkProblem::new(0, Pose::new(Vec3::new(0.4, -0.2, 0.3), down));
+    let here = IkProblem::new(Pose::new(Vec3::new(0.4, -0.2, 0.3), down));
     let ik = batchplan::solve_ik(&device, &worlds, &[here], &o)?;
     let Some(start) = ik.best(0).map(<[f32]>::to_vec) else {
         return Ok(());
     };
     let there = IkProblem {
         seed: Some(start.clone()),
-        ..IkProblem::new(0, Pose::new(Vec3::new(0.4, 0.2, 0.3), down))
+        ..IkProblem::new(Pose::new(Vec3::new(0.4, 0.2, 0.3), down))
     };
     let ik = batchplan::solve_ik(&device, &worlds, &[there], &o)?;
     let Some(goal) = ik.nearest(0, &start).map(<[f32]>::to_vec) else {
@@ -153,11 +153,11 @@ fn main() -> Result<(), Error> {
     // Within 5° of straight down all the way, turning freely about the vertical.
     let level = HandConstraint {
         tilt: 5f32.to_radians(),
-        ..HandConstraint::new(0, Pose::new(Vec3::ZERO, down))
+        ..HandConstraint::new(Hand(0), Pose::new(Vec3::ZERO, down))
     };
     let problem = PlanProblem {
         constraints: vec![level],
-        ..PlanProblem::new(0, start, goal)
+        ..PlanProblem::new(start, goal)
     };
     let result = batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default())?;
     println!("carried level: {}", result.best(0).is_some());
@@ -182,8 +182,8 @@ fn main() -> Result<(), Error> {
 ```rust,no_run
 use batchplan::glam::Vec3;
 use batchplan::{
-    Device, Error, HandSpeed, Pose, Robot, RobotOptions, ToolPath, ToolPathOptions, Trajectory,
-    World,
+    Device, Error, Hand, HandSpeed, Pose, Robot, RobotOptions, ToolPath, ToolPathOptions,
+    Trajectory, World, WorldId,
 };
 
 fn main() -> Result<(), Error> {
@@ -191,13 +191,13 @@ fn main() -> Result<(), Error> {
     let device = Device::cpu(&robot)?;
     let worlds = device.upload(&[World::default()])?;
     let start = robot.default_q().to_vec();
-    let hand = robot.ee_pose(&start, 0);
+    let hand = robot.ee_pose(&start, Hand(0));
     // Lower the hand 10 cm straight down, keeping its rotation.
     let down = Pose::new(hand.position - Vec3::new(0.0, 0.0, 0.1), hand.rotation);
     let path = ToolPath {
-        world: 0,
+        world: WorldId(0),
         start,
-        hand: 0,
+        hand: Hand(0),
         waypoints: vec![down],
         hold: vec![],
         holding: None,
@@ -212,7 +212,7 @@ fn main() -> Result<(), Error> {
     if !result.paths[0].is_empty() {
         // At 5 cm/s, turning as fast as the joints allow.
         let speed = HandSpeed {
-            hand: 0,
+            hand: Hand(0),
             linear: 0.05,
             angular: f32::INFINITY,
             near: None,
@@ -245,8 +245,8 @@ use std::collections::HashMap;
 
 use batchplan::glam::{Quat, Vec3};
 use batchplan::{
-    CollisionModel, Device, Error, GripperCalibration, Obstacle, Pick, Place, Pose, Robot,
-    RobotOptions, ShapeGraspOptions, TaskOptions, World,
+    CollisionModel, Device, Error, GripperCalibration, Hand, Obstacle, ObstacleId, Pick, Place,
+    Pose, Robot, RobotOptions, ShapeGraspOptions, TaskOptions, World,
 };
 
 fn main() -> Result<(), Error> {
@@ -269,12 +269,12 @@ fn main() -> Result<(), Error> {
     let o = TaskOptions::default();
     // By any grasp that fits the fingers, lifting the block off the table (obstacle 0). The pads
     // stand 8 cm apart as loaded, and touch closed.
-    let hand = robot.gripper(0, &GripperCalibration::new(0.08, 0.0, HashMap::new()))?;
+    let hand = robot.gripper(Hand(0), &GripperCalibration::new(0.08, 0.0, HashMap::new()))?;
     let block = world.obstacles[1].placed(Pose::IDENTITY);
     let grasps = batchplan::grasps(&block, &hand, &ShapeGraspOptions::default())?;
     let pick = Pick {
-        support: vec![0],
-        ..Pick::new(0, robot.default_q(), 1, grasps)
+        support: vec![ObstacleId(0)],
+        ..Pick::new(robot.default_q(), ObstacleId(1), grasps)
     };
     let worlds = device.upload(std::slice::from_ref(&world))?;
     let picked = match batchplan::pick(&device, &worlds, &[pick], &o)?.outcomes.remove(0) {
@@ -286,13 +286,13 @@ fn main() -> Result<(), Error> {
     };
     // Run the transit and the approach, close the gripper, run the departure. Then set the block
     // down 40 cm to the right, at any of its turns there, on the table it has left.
-    let block = world.remove(1)?;
+    let block = world.remove(ObstacleId(1))?;
     let worlds = device.upload(&[world])?;
     let to = Pose::new(Vec3::new(0.45, -0.2, 0.03), Quat::from_rotation_z(0.5));
     let held = picked.held.clone().expect("a pick holds what it picked up");
     let place = Place {
-        support: vec![0],
-        ..Place::new(0, picked.end(), held, batchplan::place_poses(&block, to, 8))
+        support: vec![ObstacleId(0)],
+        ..Place::new(picked.end(), held, batchplan::place_poses(&block, to, 8))
     };
     match batchplan::place(&device, &worlds, &[place], &o)?.outcomes.remove(0) {
         Ok(plans) => println!("{:.1} s up, {:.1} s down", picked.duration(), plans[0].duration()),
@@ -331,7 +331,7 @@ Three pages go further:
 ### Worlds, bodies and other arms
 
 - **A world per step.** A task's `world` is the one the hand grasps or lets go in, and each other step's unless that names its own: `transit_world` for the start and the planned path, `depart_world` for the move away. Each holds the task's obstacles, in the same order, shaped or touched (`World::touch`) otherwise, so a hand that may lean on the bin an object stands in at the grasp plans its way there touching nothing, or around the bin as measured where the grasp sees it as a box. Several ways of allowing a task are several tasks of one call, and the first of them with a plan is the one to run.
-- **Picking one part of a body.** When the world represents a movable object in pieces, give `Pick::object` the index of the part the fingers may touch. Express each grasp in that part's frame. In `Pick::body`, give the shape of the entire body in world coordinates and the indices of the other pieces that move with it. They still block the hand on approach. Once the gripper closes, the returned `Held` uses the body's frame and the departure checks that shape against the remaining world. An enclosing box or cylinder for a hollow body also fills its interior during the lift. Call `pick.lift_world(&departure_world)` to reproduce the departure checks with that hold attached. A failure's contacts name obstacles by their indices before the pieces were removed.
+- **Picking one part of a body.** When the world represents a movable object in pieces, give `Pick::object` the part the fingers may touch. Express each grasp in that part's frame. In `Pick::body`, give the shape of the entire body in world coordinates and the other pieces that move with it. They still block the hand on approach. Once the gripper closes, the returned `Held` uses the body's frame and the departure checks that shape against the remaining world. An enclosing box or cylinder for a hollow body also fills its interior during the lift. Call `pick.lift_world(&departure_world)` to reproduce the departure checks with that hold attached. A failure's contacts name obstacles by their indices before the pieces were removed.
 - **An object of several shapes.** A cap of a disk and a ring of walls, a mug and its handle: give `Pick::object` one of its obstacles, whose frame the grasps are in and the hold is of, and `Pick::parts` the rest (`world.named("cap")` finds them all, as `World::load` names them for their body). Unlike a body's other parts, the fingers may touch them, so a grasp may close across two walls, and the hold has them as they are (`Held::parts`), in its frame: every call that holds it checks them, a place sets them down with it (`TaskPlan::carried`), what is set on it (`Place::onto`) may touch them as it may the object, and nothing fills the space between them, so a peg goes into the held cap. Grasps across the shapes come from `grasps_on` of `Surface::from_shapes(&shapes, spacing)` with `shell: None`, each pose moved into the object's frame. Rests and falls are found for `Held::object` alone: a release that rests the object with a part sunk into a support (a lid on its top disk, its rim hanging into the table) is stopped at `TaskStep::Reach`, the part's depth in each support it is in among the contacts, where it goes deeper than the hold's spheres reach past it (`SphereOptions::tolerance`).
 - **The carried object's sphere fit.** `TaskOptions::held_spheres` controls the cover used during lift and during a turn that carries the object. For a narrow gap, decrease the tolerance: the cover reaches it however many spheres that takes, which the budget does not cap. Keeping `max_overhang: None` leaves the spheres untrimmed. Pass the pick's returned `Held` to the follower and to `place` so they use the same cover.
 - **Other arms.** A pick or place moves its hand's joints alone, or both hands' where two pick up or hold the object ([two hands](#two-hands)); the joints only other hands move wait where the start has them. A place's transit can take them elsewhere at the same time (`Place::idle`), as another arm going home while this one carries the object, and they wait there through the moves in and away: IK at the release starts from there.
@@ -352,7 +352,10 @@ let mut ways = vec![];
 for (task, outcome) in picks.iter().zip(&moves.outcomes) {
     if let Ok(plans) = outcome {
         let world = task.transit_world.unwrap_or(task.world);
-        ways.push(PlanProblem::new(world, task.start.clone(), plans[0].begin()));
+        ways.push(PlanProblem {
+            world,
+            ..PlanProblem::new(task.start.clone(), plans[0].begin())
+        });
         quickest.push(&plans[0]);
     }
 }
@@ -386,7 +389,10 @@ A pick by two hands gives `Pick::also` the second hand and its grasps (`HandGras
 The plan's `held` names the second hand in `Held::also`. `place` takes such a `Held` as it is: IK solves both hands where the object is let go of, the transit keeps both at their grasps, and the lower is `held.hand`'s straight move with the other kept at its grasp. Open both grippers at its end. The move away is `held.hand` backing off `retreat` along its z axis while the other waits, then the other backing off along its own, one trajectory with a rest between, and the fingers of both may touch the object where it now stands. The start must have both hands at their grasps. Each hand keeps under `tool_speed` on every straight move.
 
 ```rust,no_run
-use batchplan::{Device, Error, HandGrasps, Hold, Pick, Place, Pose, TaskOptions, Worlds};
+use batchplan::{
+    Device, Error, Hand, HandGrasps, Hold, ObstacleId, Pick, Place, Pose, TaskOptions, WorldId,
+    Worlds,
+};
 
 /// Hands 0 and 1 pick up obstacle 1 of world 0 off obstacle 0, by each of hand 0's grasps with
 /// each of hand 1's, and set it down at `to` in world 1, which lacks it, on its obstacle 0.
@@ -401,9 +407,9 @@ fn together(
     let pairs = left.iter().flat_map(|l| right.iter().map(move |r| (l.clone(), r.clone())));
     let (firsts, seconds): (Vec<Hold>, Vec<Hold>) = pairs.unzip();
     let pick = Pick {
-        also: Some(HandGrasps { hand: 1, grasps: seconds }),
-        support: vec![0],
-        ..Pick::new(0, start, 1, firsts)
+        also: Some(HandGrasps { hand: Hand(1), grasps: seconds }),
+        support: vec![ObstacleId(0)],
+        ..Pick::new(start, ObstacleId(1), firsts)
     };
     let o = TaskOptions::default();
     let Ok(picked) = batchplan::pick(device, worlds, &[pick], &o)?.outcomes.remove(0) else {
@@ -411,8 +417,9 @@ fn together(
     };
     let held = picked[0].held.clone().expect("a pick holds what it picked up");
     let place = Place {
-        support: vec![0],
-        ..Place::new(1, picked[0].end(), held, [to])
+        support: vec![ObstacleId(0)],
+        world: WorldId(1),
+        ..Place::new(picked[0].end(), held, [to])
     };
     let placed = batchplan::place(device, worlds, &[place], &o)?;
     println!("{} plans set it down", placed.outcomes[0].as_ref().map_or(0, Vec::len));
@@ -450,7 +457,7 @@ fn onto_held(
 ) -> Result<(Vec<TaskPlan>, Option<Held>), Error> {
     let place = Place {
         onto: Some(socket),
-        ..Place::new(0, start, peg, [at])
+        ..Place::new(start, peg, [at])
     };
     let mut placed = batchplan::place(device, worlds, &[place], &TaskOptions::default())?;
     let plans = placed.outcomes.remove(0).unwrap_or_default();
@@ -474,12 +481,12 @@ Those meetings keep the object as the giver holds it. After a pick from above, t
 
 ```rust,no_run
 # use std::f32::consts::FRAC_PI_2;
-# use batchplan::{Handover, Held, MeetingOptions, Robot};
+# use batchplan::{Hand, Handover, Held, MeetingOptions, Robot};
 # fn side_on(robot: &Robot, start: Vec<f32>, held: Held) -> Handover {
 let side_on = MeetingOptions { tilts: vec![FRAC_PI_2] };
 Handover {
-    meetings: batchplan::handover_poses(robot, &start, &held, 1, &side_on),
-    ..Handover::new(robot, 0, start, held, 1)
+    meetings: batchplan::handover_poses(robot, &start, &held, Hand(1), &side_on),
+    ..Handover::new(robot, start, held, Hand(1))
 }
 # }
 ```
@@ -490,8 +497,8 @@ Once the taker holds it, the giver's hand is still at the object, its hand links
 
 ```rust,no_run
 use batchplan::{
-    Device, Error, Held, PlanOptions, PlanProblem, PlanResult, Pose, ToolPath, ToolPathOptions,
-    ToolPathResult, Worlds,
+    Device, Error, Hand, Held, PlanOptions, PlanProblem, PlanResult, Pose, ToolPath,
+    ToolPathOptions, ToolPathResult, WorldId, Worlds,
 };
 
 /// Hand `giver` from `start` straight to `away`, then its arm to `home`, in world `world`, while
@@ -500,10 +507,10 @@ use batchplan::{
 fn back_off(
     device: &Device,
     worlds: &Worlds,
-    world: u32,
+    world: WorldId,
     start: &[f32],
     taker: &Held,
-    giver: usize,
+    giver: Hand,
     away: Pose,
     home: &[f32],
 ) -> Result<(ToolPathResult, Option<PlanResult>), Error> {
@@ -533,7 +540,8 @@ fn back_off(
     let going_home = PlanProblem {
         hold: still,
         holding: Some(held),
-        ..PlanProblem::new(world, end, home)
+        world,
+        ..PlanProblem::new(end, home)
     };
     let planned = batchplan::plan(device, worlds, &[going_home], &PlanOptions::default())?;
     Ok((followed, Some(planned)))
@@ -545,13 +553,13 @@ fn back_off(
 `join(&device, &worlds, &sequences, &JoinOptions)` runs consecutive motions without stopping between them, as MoveIt's Pilz planner blends a motion sequence. A `Sequence` names its world, its paths in order, each rest-to-rest as `plan` and `follow` return them and starting where the one before ends, and a blend radius for each join, as each item of a Pilz sequence gives its own.
 
 ```rust,no_run
-# use batchplan::{Device, Error, HandSpeed, JoinOptions, Near, Sequence, Trajectory, World};
+# use batchplan::{Device, Error, Hand, HandSpeed, JoinOptions, Near, Sequence, Trajectory, World, WorldId};
 # fn run(device: &Device, transit: Vec<f32>, approach: Vec<f32>) -> Result<(), Error> {
 let robot = device.robot();
-let grasp = robot.ee_pose(&approach[approach.len() - robot.dof()..], 0).position;
+let grasp = robot.ee_pose(&approach[approach.len() - robot.dof()..], Hand(0)).position;
 let worlds = device.upload(&[World::default()])?;
 let sequence = Sequence {
-    world: 0,
+    world: WorldId(0),
     paths: vec![transit, approach],
     blends: vec![0.05],
     constraints: vec![],
@@ -561,7 +569,7 @@ let joined = batchplan::join(device, &worlds, &[sequence], &JoinOptions::default
 // One path per stretch the robot moves without stopping: here one, unless the join stopped.
 // The hand comes as fast as the joints allow and covers the last 6 cm to the grasp at 5 cm/s.
 let arriving = HandSpeed {
-    hand: 0,
+    hand: Hand(0),
     linear: 0.05,
     angular: f32::INFINITY,
     near: Some(Near { point: grasp, radius: 0.06 }),
@@ -650,7 +658,7 @@ fn main() -> Result<(), Error> {
     let goal = vec![0.5, -1.2, 1.0, -1.4, -1.5, 0.3];
     let problem = PlanProblem {
         start_motion: Some(motion.clone()),
-        ..PlanProblem::new(0, now.position.clone(), goal)
+        ..PlanProblem::new(now.position.clone(), goal)
     };
     let result = batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default())?;
     if let Some(path) = result.best(0) {
@@ -687,7 +695,7 @@ A `Follower` runs a trajectory while the world changes. Each `tick(&device, &wor
 ```rust,no_run
 use batchplan::{
     Device, Error, FollowStatus, Follower, FollowerOptions, Keeps, PlanOptions, PlanProblem, Robot,
-    RobotOptions, Trajectory, World,
+    RobotOptions, Trajectory, World, WorldId,
 };
 
 fn main() -> Result<(), Error> {
@@ -698,7 +706,7 @@ fn main() -> Result<(), Error> {
     let device = Device::cpu(&robot)?;
     let worlds = device.upload(&[World::default()])?;
     let goal = vec![0.5, -1.2, 1.0, -1.4, -1.5, 0.3];
-    let problem = PlanProblem::new(0, robot.default_q(), goal);
+    let problem = PlanProblem::new(robot.default_q(), goal);
     let result = batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default())?;
     let Some(path) = result.best(0) else {
         return Ok(());
@@ -709,7 +717,7 @@ fn main() -> Result<(), Error> {
         keeps: Keeps::Goal,
         ..FollowerOptions::default()
     };
-    let mut follower = Follower::try_new(&robot, 0, trajectory, 0.0, replan)?;
+    let mut follower = Follower::try_new(&robot, WorldId(0), trajectory, 0.0, replan)?;
     // A 100 Hz loop; upload the worlds again whenever perception updates them. A tick that
     // replans can take up to the 50 ms budget.
     for step in 0..10_000 {

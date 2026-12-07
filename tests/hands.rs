@@ -6,8 +6,8 @@ mod common;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionWeights, Device, IkOptions, IkProblem, Obstacle, Part, PlanOptions, PlanProblem, Pose,
-    Robot, RobotOptions, SphereOptions, Trajectory, World, Worlds,
+    CollisionWeights, Device, Hand, IkOptions, IkProblem, Obstacle, Part, PlanOptions, PlanProblem,
+    Pose, Robot, RobotOptions, SphereOptions, Trajectory, World, WorldId, Worlds,
 };
 use glam::{Quat, Vec3};
 
@@ -49,7 +49,7 @@ fn configurations(robot: &Robot, cpu: &Device, worlds: &Worlds, count: usize) ->
             })
             .collect();
         if cpu
-            .evaluate(worlds, &[0], &q, &CollisionWeights::NONE)
+            .evaluate(worlds, &[WorldId(0)], &q, &CollisionWeights::NONE)
             .unwrap()
             .collision_free(0)
         {
@@ -70,7 +70,7 @@ fn two_arms_assemble_into_one_robot() {
             .iter()
             .all(|n| n.starts_with("left_") || n.starts_with("right_"))
     );
-    let (left, right) = (robot.hand_joints(0), robot.hand_joints(1));
+    let (left, right) = (robot.hand_joints(Hand(0)), robot.hand_joints(Hand(1)));
     assert_eq!((left.len(), right.len()), (6, 6));
     assert!(
         left.iter().all(|j| !right.contains(j)),
@@ -80,8 +80,8 @@ fn two_arms_assemble_into_one_robot() {
     let q: Vec<f32> = (0..12).map(|j| 0.1 * j as f32 - 0.5).collect();
     for (hand, joints, y) in [(0, &left, 0.5), (1, &right, -0.5)] {
         let arm: Vec<f32> = joints.iter().map(|&j| q[j]).collect();
-        let alone = single.ee_pose(&arm, 0);
-        let assembled = robot.ee_pose(&q, hand);
+        let alone = single.ee_pose(&arm, Hand(0));
+        let assembled = robot.ee_pose(&q, Hand(hand));
         assert!((assembled.position - alone.position - Vec3::new(0.0, y, 0.0)).length() < 1e-5);
         assert!(
             assembled.rotation.dot(alone.rotation).abs() > 1.0 - 1e-6,
@@ -99,15 +99,19 @@ fn two_arms_assemble_into_one_robot() {
         "wrist_2_link",
         "wrist_3_link",
     ];
-    assert_eq!(single.hand_chain(0), chain, "the UR5e's six moving links");
+    assert_eq!(
+        single.hand_chain(Hand(0)),
+        chain,
+        "the UR5e's six moving links"
+    );
     for (hand, joints, prefix, y) in [(0, &left, "left_", 0.5), (1, &right, "right_", -0.5)] {
         assert_eq!(
-            robot.ee_link(hand),
+            robot.ee_link(Hand(hand)),
             format!("{prefix}tool0"),
             "hand {hand}'s frame"
         );
         let own = chain.map(|l| format!("{prefix}{l}"));
-        assert_eq!(robot.hand_chain(hand), own, "hand {hand}'s links");
+        assert_eq!(robot.hand_chain(Hand(hand)), own, "hand {hand}'s links");
         let arm: Vec<f32> = joints.iter().map(|&j| q[j]).collect();
         let alone = single.link_pose(&arm, chain[0]).unwrap().position;
         let shoulder = robot.link_pose(&q, &own[0]).unwrap().position;
@@ -121,7 +125,11 @@ fn two_arms_assemble_into_one_robot() {
     for (hand, prefix) in [(0, "left_"), (1, "right_")] {
         let arm = (1..=7).map(|k| format!("{prefix}panda_link{k}"));
         let on_torso: Vec<String> = std::iter::once("torso".to_string()).chain(arm).collect();
-        assert_eq!(torso.hand_chain(hand), on_torso, "hand {hand} on the torso");
+        assert_eq!(
+            torso.hand_chain(Hand(hand)),
+            on_torso,
+            "hand {hand} on the torso"
+        );
     }
     // The default budget is derived from the robot: a single arm keeps 64, and each of two arms
     // keeps at least that, though their twelve links a joint moves would take six each.
@@ -139,7 +147,7 @@ fn two_arms_assemble_into_one_robot() {
 #[test]
 fn ik_reaches_both_hands_targets_at_once() {
     let sharing = sharing_hands();
-    let (first, second) = (sharing.hand_joints(0), sharing.hand_joints(1));
+    let (first, second) = (sharing.hand_joints(Hand(0)), sharing.hand_joints(Hand(1)));
     assert!(
         second.len() == 4 && second.iter().all(|j| first.contains(j)),
         "the second hand moves on four of the first's joints"
@@ -157,8 +165,11 @@ fn ik_reaches_both_hands_targets_of(robot: &Robot) {
     let problems: Vec<IkProblem> = configurations(robot, &cpu, &on_cpu, 32)
         .iter()
         .map(|q| IkProblem {
-            world: 0,
-            targets: vec![Some(robot.ee_pose(q, 0)), Some(robot.ee_pose(q, 1))],
+            world: WorldId(0),
+            targets: vec![
+                Some(robot.ee_pose(q, Hand(0))),
+                Some(robot.ee_pose(q, Hand(1))),
+            ],
             seed: None,
             hold: vec![],
             holding: None,
@@ -185,7 +196,7 @@ fn ik_reaches_both_hands_targets_of(robot: &Robot) {
         );
         for s in &solved {
             for (hand, target) in s.problem.targets.iter().enumerate() {
-                let reached = robot.ee_pose(s.solution, hand);
+                let reached = robot.ee_pose(s.solution, Hand(hand));
                 let target = target.unwrap();
                 assert!(
                     (reached.position - target.position).length() < o.position_tolerance,
@@ -194,7 +205,7 @@ fn ik_reaches_both_hands_targets_of(robot: &Robot) {
                 );
             }
             let e = cpu
-                .evaluate(&on_cpu, &[0], s.solution, &CollisionWeights::NONE)
+                .evaluate(&on_cpu, &[WorldId(0)], s.solution, &CollisionWeights::NONE)
                 .unwrap();
             assert!(e.collision_free(0), "{}: the arms collide", d.name());
         }
@@ -217,8 +228,11 @@ fn the_collision_push_keeps_both_hands_at_their_targets() {
     });
     let scene = [World::new(boxes.to_vec())];
     let problem = IkProblem {
-        world: 0,
-        targets: vec![Some(robot.ee_pose(&q, 0)), Some(robot.ee_pose(&q, 1))],
+        world: WorldId(0),
+        targets: vec![
+            Some(robot.ee_pose(&q, Hand(0))),
+            Some(robot.ee_pose(&q, Hand(1))),
+        ],
         seed: Some(q.clone()),
         hold: vec![],
         holding: None,
@@ -233,7 +247,7 @@ fn the_collision_push_keeps_both_hands_at_their_targets() {
         let worlds = d.upload(&scene).unwrap();
         let ik = batchplan::solve_ik(&d, &worlds, std::slice::from_ref(&problem), &o).unwrap();
         let stepped = &ik.q;
-        let (left, right) = (robot.hand_joints(0), robot.hand_joints(1));
+        let (left, right) = (robot.hand_joints(Hand(0)), robot.hand_joints(Hand(1)));
         let moved = |joints: &[usize]| {
             joints
                 .iter()
@@ -241,7 +255,8 @@ fn the_collision_push_keeps_both_hands_at_their_targets() {
                 .fold(0.0, f32::max)
         };
         let strayed = |h: usize| {
-            (robot.ee_pose(stepped, h).position - robot.ee_pose(&q, h).position).length()
+            (robot.ee_pose(stepped, Hand(h)).position - robot.ee_pose(&q, Hand(h)).position)
+                .length()
         };
         eprintln!(
             "{}: the arms move up to {:.4} and {:.4} rad, the hands {:.2e} and {:.2e} m",
@@ -275,8 +290,11 @@ fn the_collision_push_keeps_both_hands_at_their_targets() {
         Vec3::splat(0.06),
     )])];
     let problem = IkProblem {
-        world: 0,
-        targets: vec![Some(robot.ee_pose(&q, 0)), Some(robot.ee_pose(&q, 1))],
+        world: WorldId(0),
+        targets: vec![
+            Some(robot.ee_pose(&q, Hand(0))),
+            Some(robot.ee_pose(&q, Hand(1))),
+        ],
         seed: Some(q.clone()),
         hold: vec![],
         holding: None,
@@ -286,8 +304,9 @@ fn the_collision_push_keeps_both_hands_at_their_targets() {
         let worlds = d.upload(&scene).unwrap();
         let ik = batchplan::solve_ik(&d, &worlds, std::slice::from_ref(&problem), &o).unwrap();
         for h in 0..2 {
-            let strayed =
-                (robot.ee_pose(&ik.q, h).position - robot.ee_pose(&q, h).position).length();
+            let strayed = (robot.ee_pose(&ik.q, Hand(h)).position
+                - robot.ee_pose(&q, Hand(h)).position)
+                .length();
             assert!(
                 strayed < 1e-2,
                 "{}: the sharing hand {h} strays {strayed} m",
@@ -316,9 +335,9 @@ fn ik_holds_the_joints_a_problem_names() {
                     q[j] = seed[j];
                 }
                 IkProblem {
-                    world: 0,
+                    world: WorldId(0),
                     targets: (0..robot.hands())
-                        .map(|h| Some(robot.ee_pose(&q, h)))
+                        .map(|h| Some(robot.ee_pose(&q, Hand(h))))
                         .collect(),
                     seed: Some(seed.clone()),
                     hold: hold.clone(),
@@ -375,13 +394,13 @@ fn a_hand_without_a_target_holds_its_arm() {
     let scene = [World::default()];
     let on_cpu = cpu.upload(&scene).unwrap();
     let qs = configurations(&robot, &cpu, &on_cpu, 16);
-    let left = robot.hand_joints(0);
+    let left = robot.hand_joints(Hand(0));
     // The left hand moves to where another configuration has it; the right arm waits.
     let problems: Vec<IkProblem> = qs
         .windows(2)
         .map(|w| IkProblem {
-            world: 0,
-            targets: vec![Some(robot.ee_pose(&w[1], 0)), None],
+            world: WorldId(0),
+            targets: vec![Some(robot.ee_pose(&w[1], Hand(0))), None],
             seed: Some(w[0].clone()),
             hold: vec![],
             holding: None,
@@ -421,7 +440,7 @@ fn a_hand_without_a_target_holds_its_arm() {
 /// the other while the right arm stays where it starts.
 fn over_the_wall(robot: &Robot, cpu: &Device) -> (World, Vec<PlanProblem>) {
     let n = robot.dof();
-    let left = robot.hand_joints(0);
+    let left = robot.hand_joints(Hand(0));
     let right: Vec<usize> = (0..n).filter(|j| !left.contains(j)).collect();
     let wall = World::new(vec![Obstacle::cuboid(
         Vec3::new(0.47, 0.5, 0.25),
@@ -434,7 +453,7 @@ fn over_the_wall(robot: &Robot, cpu: &Device) -> (World, Vec<PlanProblem>) {
         let q: Vec<f32> = (0..n)
             .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
             .collect();
-        let hand = robot.ee_pose(&q, 0).position;
+        let hand = robot.ee_pose(&q, Hand(0)).position;
         // Below the wall's top and across from its middle, on either side.
         let (side_near, side_far) = (
             hand.x > 0.15 && hand.x < 0.35,
@@ -442,7 +461,7 @@ fn over_the_wall(robot: &Robot, cpu: &Device) -> (World, Vec<PlanProblem>) {
         );
         if hand.z > 0.05 && hand.z < 0.45 && (hand.y - 0.5).abs() < 0.3 && (side_near || side_far) {
             let free = cpu
-                .evaluate(&worlds, &[0], &q, &CollisionWeights::NONE)
+                .evaluate(&worlds, &[WorldId(0)], &q, &CollisionWeights::NONE)
                 .unwrap()
                 .collision_free(0);
             if free && side_near && near.len() < 24 {
@@ -460,7 +479,7 @@ fn over_the_wall(robot: &Robot, cpu: &Device) -> (World, Vec<PlanProblem>) {
                 .map(|j| if left.contains(&j) { b[j] } else { a[j] })
                 .collect();
             PlanProblem {
-                world: 0,
+                world: WorldId(0),
                 start: a.clone(),
                 goal: goal.into(),
                 start_motion: None,

@@ -9,9 +9,10 @@ use std::f32::consts::{FRAC_PI_2, PI};
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionModel, CollisionWeights, Contact, Device, Error, HandPath, HandSpeed, Held, IkOptions,
-    IkProblem, Obstacle, PlanOptions, PlanProblem, Pose, PoseTolerance, Robot, RobotOptions, Screw,
-    ToolPath, ToolPathOptions, ToolPathResult, ToolPathStop, Touch, Trajectory, World,
+    CollisionModel, CollisionWeights, Contact, Device, Error, Hand, HandPath, HandSpeed, Held,
+    IkOptions, IkProblem, Obstacle, ObstacleId, PlanOptions, PlanProblem, Pose, PoseTolerance,
+    Robot, RobotOptions, Screw, ToolPath, ToolPathOptions, ToolPathResult, ToolPathStop, Touch,
+    Trajectory, World, WorldId,
 };
 use glam::{Quat, Vec3};
 
@@ -21,7 +22,7 @@ fn follow(device: &Device, world: World, paths: &[ToolPath]) -> ToolPathResult {
 }
 
 fn path(robot: &Robot, waypoints: Vec<Pose>) -> ToolPath {
-    ToolPath::new(0, robot.default_q(), 0, waypoints)
+    ToolPath::new(robot.default_q(), Hand(0), waypoints)
 }
 
 /// The hand's poses along a followed path, timed and sampled at 250 Hz.
@@ -31,7 +32,7 @@ fn hand_poses(robot: &Robot, control_points: &[f32]) -> Vec<Pose> {
     samples
         .positions
         .chunks(robot.dof())
-        .map(|q| robot.ee_pose(q, 0))
+        .map(|q| robot.ee_pose(q, Hand(0)))
         .collect()
 }
 
@@ -44,7 +45,7 @@ fn off_segment(p: Vec3, a: Vec3, b: Vec3) -> f32 {
 #[test]
 fn a_straight_line_is_followed_within_its_precision() {
     let robot = common::panda().unwrap();
-    let start = robot.ee_pose(robot.default_q(), 0);
+    let start = robot.ee_pose(robot.default_q(), Hand(0));
     let end = Pose::new(start.position - Vec3::new(0.0, 0.0, 0.1), start.rotation);
     let o = ToolPathOptions::default();
     for device in common::devices(&robot) {
@@ -176,9 +177,8 @@ fn poses_inside_an_endpoint_tolerance_do_not_reverse_the_motion() {
     let travel = |direction: f32, tolerance| ToolPath {
         tolerance: Some(PoseTolerance::position_only(tolerance)),
         ..ToolPath::new(
-            0,
             vec![start],
-            0,
+            Hand(0),
             // The small reversal of the nominal target fits inside the final tolerance.
             [0.105, 0.103, 0.104, 0.102]
                 .map(|distance| target(start + direction * distance))
@@ -217,7 +217,7 @@ fn poses_inside_an_endpoint_tolerance_do_not_reverse_the_motion() {
     // Just one moving edge remains after the first target step inside the tolerance.
     let short = ToolPath {
         tolerance: Some(PoseTolerance::position_only(0.006)),
-        ..ToolPath::new(0, vec![start], 0, vec![target(start + 0.008)])
+        ..ToolPath::new(vec![start], Hand(0), vec![target(start + 0.008)])
     };
     let short = follow(&cpu, World::default(), &[short]);
     assert_eq!(short.fraction[0], 1.0);
@@ -226,7 +226,7 @@ fn poses_inside_an_endpoint_tolerance_do_not_reverse_the_motion() {
     assert!(points[3] > points[0] && points[points.len() - 4] < points[points.len() - 1]);
     let stationary = ToolPath {
         tolerance: Some(PoseTolerance::position_only(0.015)),
-        ..ToolPath::new(0, vec![start], 0, vec![target(start + 0.012)])
+        ..ToolPath::new(vec![start], Hand(0), vec![target(start + 0.012)])
     };
     let clear = follow(&cpu, World::default(), std::slice::from_ref(&stationary));
     assert_eq!(clear.fraction[0], 1.0);
@@ -257,12 +257,12 @@ fn poses_inside_an_endpoint_tolerance_do_not_reverse_the_motion() {
 #[test]
 fn a_hand_speed_cap_moves_the_hand_at_that_speed() {
     let robot = common::panda().unwrap();
-    let start = robot.ee_pose(robot.default_q(), 0);
+    let start = robot.ee_pose(robot.default_q(), Hand(0));
     let end = Pose::new(start.position - Vec3::new(0.0, 0.0, 0.1), start.rotation);
     let cpu = Device::cpu(&robot).unwrap();
     let result = follow(&cpu, World::default(), &[path(&robot, vec![end])]);
     let speed = HandSpeed {
-        hand: 0,
+        hand: Hand(0),
         linear: 0.05,
         angular: f32::INFINITY,
         near: None,
@@ -282,7 +282,7 @@ fn a_hand_speed_cap_moves_the_hand_at_that_speed() {
 fn an_obstacle_stops_the_motion_where_it_collides() {
     let robot = common::panda().unwrap();
     let q = robot.default_q();
-    let start = robot.ee_pose(q, 0);
+    let start = robot.ee_pose(q, Hand(0));
     let end = Pose::new(start.position - Vec3::new(0.0, 0.0, 0.2), start.rotation);
     // A slab across the hand's way down, 10 cm below the tool frame.
     let slab = Obstacle::cuboid(
@@ -304,7 +304,15 @@ fn an_obstacle_stops_the_motion_where_it_collides() {
             result.stopped[0]
         );
         // What the next step collides with: the slab, and nothing else.
-        let hits_slab = |c: &Contact| matches!(c, Contact::World { obstacle: 0, .. });
+        let hits_slab = |c: &Contact| {
+            matches!(
+                c,
+                Contact::World {
+                    obstacle: ObstacleId(0),
+                    ..
+                }
+            )
+        };
         assert!(
             !result.contacts[0].is_empty()
                 && result.contacts[0]
@@ -319,7 +327,7 @@ fn an_obstacle_stops_the_motion_where_it_collides() {
             .unwrap()
             .sample(250.0)
             .unwrap();
-        let items = vec![0; samples.positions.len() / robot.dof()];
+        let items = vec![WorldId(0); samples.positions.len() / robot.dof()];
         let clearance = device
             .evaluate(&worlds, &items, &samples.positions, &CollisionWeights::NONE)
             .unwrap()
@@ -334,7 +342,7 @@ fn an_obstacle_stops_the_motion_where_it_collides() {
 #[test]
 fn poses_out_of_reach_stop_the_motion_before_them() {
     let robot = common::panda().unwrap();
-    let start = robot.ee_pose(robot.default_q(), 0);
+    let start = robot.ee_pose(robot.default_q(), Hand(0));
     let far = Pose::new(start.position + Vec3::new(1.5, 0.0, 0.0), start.rotation);
     for device in common::devices(&robot) {
         let name = device.name();
@@ -366,7 +374,7 @@ fn poses_out_of_reach_stop_the_motion_before_them() {
 #[test]
 fn a_turn_in_place_keeps_the_hand_where_it_is() {
     let robot = common::panda().unwrap();
-    let start = robot.ee_pose(robot.default_q(), 0);
+    let start = robot.ee_pose(robot.default_q(), Hand(0));
     let turned = Pose::new(start.position, start.rotation * Quat::from_rotation_z(1.2));
     for device in common::devices(&robot) {
         let name = device.name();
@@ -387,7 +395,7 @@ fn a_turn_in_place_keeps_the_hand_where_it_is() {
 #[test]
 fn sharp_turns_keep_the_precision_at_any_step() {
     let robot = common::panda().unwrap();
-    let start = robot.ee_pose(robot.default_q(), 0);
+    let start = robot.ee_pose(robot.default_q(), Hand(0));
     let corner = Pose::new(start.position - Vec3::new(0.0, 0.0, 0.06), start.rotation);
     let end = Pose::new(corner.position + Vec3::new(0.0, 0.08, 0.0), start.rotation);
     // At the default 5 mm steps and at 5 cm ones, which leave the spline far between its
@@ -440,14 +448,17 @@ fn the_motion_through_a_singularity_stays_on_the_line() {
     let start = vec![0.0, -1.2, 1.4, -1.8, 0.3, 0.4];
     let mut mirrored = start.clone();
     mirrored[4] = -0.3;
-    let (from, to) = (robot.ee_pose(&start, 0), robot.ee_pose(&mirrored, 0));
+    let (from, to) = (
+        robot.ee_pose(&start, Hand(0)),
+        robot.ee_pose(&mirrored, Hand(0)),
+    );
     for device in common::devices(&robot) {
         let name = device.name();
         let worlds = device.upload(&[World::default()]).unwrap();
         let tool_path = ToolPath {
-            world: 0,
+            world: WorldId(0),
             start: start.clone(),
-            hand: 0,
+            hand: Hand(0),
             waypoints: vec![to],
             hold: vec![],
             holding: None,
@@ -485,7 +496,11 @@ fn the_motion_through_a_singularity_stays_on_the_line() {
                 "{name}: the wrist swings only {swing} rad"
             );
             for q in samples.positions.chunks(robot.dof()) {
-                let off = off_segment(robot.ee_pose(q, 0).position, from.position, to.position);
+                let off = off_segment(
+                    robot.ee_pose(q, Hand(0)).position,
+                    from.position,
+                    to.position,
+                );
                 assert!(off <= o.precision + 1e-4, "{name}: {off} m off the line");
             }
         }
@@ -496,12 +511,12 @@ fn the_motion_through_a_singularity_stays_on_the_line() {
 fn the_hand_moves_into_a_grasp_only_where_it_may_touch() {
     let robot = common::panda().unwrap();
     let q = robot.default_q();
-    let start = robot.ee_pose(q, 0);
+    let start = robot.ee_pose(q, Hand(0));
     // The approach: 8 cm along the tool's own z, ending around a bar through the open fingers.
     let grasp = start.mul_pose(Pose::new(Vec3::new(0.0, 0.0, 0.08), Quat::IDENTITY));
     let bar = Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.01, 0.06, 0.01)).placed(grasp);
     let touching = World {
-        touch: vec![Touch::new(0, robot.hand_links(0))],
+        touch: vec![Touch::new(ObstacleId(0), robot.hand_links(Hand(0)))],
         ..World::new(vec![bar.clone()])
     };
     for device in common::devices(&robot) {
@@ -524,7 +539,7 @@ fn the_hand_moves_into_a_grasp_only_where_it_may_touch() {
 #[test]
 fn every_device_follows_paths_alike() {
     let robot = common::panda().unwrap();
-    let start = robot.ee_pose(robot.default_q(), 0);
+    let start = robot.ee_pose(robot.default_q(), Hand(0));
     let paths: Vec<ToolPath> = (0..6)
         .map(|k| {
             let offset = Vec3::new(0.02 * k as f32, -0.03, -0.05 - 0.01 * k as f32);
@@ -550,7 +565,7 @@ fn every_device_follows_paths_alike() {
 #[test]
 fn paths_that_do_not_move_the_hand_are_covered() {
     let robot = common::panda().unwrap();
-    let start = robot.ee_pose(robot.default_q(), 0);
+    let start = robot.ee_pose(robot.default_q(), Hand(0));
     let device = Device::cpu(&robot).unwrap();
     let result = follow(&device, World::default(), &[path(&robot, vec![start])]);
     assert_eq!(result.fraction[0], 1.0);
@@ -563,10 +578,10 @@ fn a_start_that_collides_stops_a_path_that_does_not_move_the_hand() {
     // The hand in an obstacle, or a ball it holds 20 cm past it in one the bare hand clears; a
     // path that does not move the hand, which has no step whose check would see the start.
     let robot = common::panda().unwrap();
-    let hand = robot.ee_pose(robot.default_q(), 0);
+    let hand = robot.ee_pose(robot.default_q(), Hand(0));
     let out = Pose::new(Vec3::new(0.0, 0.0, 0.2), Quat::IDENTITY);
     let ball = Held {
-        hand: 0,
+        hand: Hand(0),
         object: Obstacle::sphere(Vec3::ZERO, 0.03),
         grasp: out.inverse(),
         also: vec![],
@@ -646,7 +661,7 @@ fn motions_keep_the_joint_limits() {
                     }
                 })
                 .collect();
-            let hand = robot.ee_pose(&start, 0);
+            let hand = robot.ee_pose(&start, Hand(0));
             let direction = Vec3::new(rng.normal(), rng.normal(), rng.normal()).normalize();
             ToolPath {
                 start,
@@ -688,7 +703,7 @@ fn a_joint_at_its_limit_holds_there_while_the_others_carry_the_hand_on() {
     let robot = common::panda().unwrap();
     let n = robot.dof();
     let start = LEANING_BACK.to_vec();
-    let hand = robot.ee_pose(&start, 0);
+    let hand = robot.ee_pose(&start, Hand(0));
     let end = Pose::new(
         hand.position + 0.2 * BACK_AND_DOWN.normalize(),
         hand.rotation,
@@ -737,7 +752,7 @@ fn turning_while_moving_a_little_keeps_the_precision_without_stopping() {
                 .enumerate()
                 .map(|(j, &v)| (v + 0.4 * rng.normal()).clamp(robot.lower()[j], robot.upper()[j]))
                 .collect();
-            let hand = robot.ee_pose(&start, 0);
+            let hand = robot.ee_pose(&start, Hand(0));
             let random = |rng: &mut Rng| Vec3::new(rng.normal(), rng.normal(), rng.normal());
             let axis = random(&mut rng).normalize();
             let shift = random(&mut rng).normalize() * rng.range(0.0005, 0.006);
@@ -781,7 +796,10 @@ fn turning_while_moving_a_little_keeps_the_precision_without_stopping() {
         "{stops} stops on the way in {free} pours"
     );
     for &i in covered.iter().take(20) {
-        let (from, to) = (robot.ee_pose(&paths[i].start, 0), paths[i].waypoints[0]);
+        let (from, to) = (
+            robot.ee_pose(&paths[i].start, Hand(0)),
+            paths[i].waypoints[0],
+        );
         for pose in hand_poses(&robot, &result.paths[i]) {
             let off = off_segment(pose.position, from.position, to.position);
             assert!(off <= o.precision + 1e-4, "pour {i}: {off} m off the line");
@@ -799,7 +817,7 @@ fn held_joints_stay_where_they_start() {
     // The base turned to a value a solve would round, unlike `default_q`'s 0.
     let mut at = robot.default_q().to_vec();
     at[0] = 0.4;
-    let start = robot.ee_pose(&at, 0);
+    let start = robot.ee_pose(&at, Hand(0));
     let across = Pose::new(start.position + Vec3::new(0.0, 0.1, 0.0), start.rotation);
     let along = |hold: Vec<usize>| ToolPath {
         start: at.clone(),
@@ -851,7 +869,7 @@ fn held_joints_stay_where_they_start() {
 #[test]
 fn malformed_paths_are_input_errors() {
     let robot = common::panda().unwrap();
-    let start = robot.ee_pose(robot.default_q(), 0);
+    let start = robot.ee_pose(robot.default_q(), Hand(0));
     let device = Device::cpu(&robot).unwrap();
     let worlds = device.upload(&[World::default()]).unwrap();
     let good = path(&robot, vec![start]);
@@ -859,7 +877,7 @@ fn malformed_paths_are_input_errors() {
     let cases = [
         (
             ToolPath {
-                hand: 3,
+                hand: Hand(3),
                 ..good.clone()
             },
             o.clone(),
@@ -875,7 +893,7 @@ fn malformed_paths_are_input_errors() {
         ),
         (
             ToolPath {
-                world: 2,
+                world: WorldId(2),
                 ..good.clone()
             },
             o.clone(),
@@ -967,8 +985,8 @@ fn malformed_paths_are_input_errors() {
 fn simultaneous_multi_hand_follow_tracks_both_arms_and_checks_self_collision() {
     let robot = common::two_pandas().unwrap();
     let start = robot.default_q().to_vec();
-    let left0 = robot.ee_pose(&start, 0);
-    let right0 = robot.ee_pose(&start, 1);
+    let left0 = robot.ee_pose(&start, Hand(0));
+    let right0 = robot.ee_pose(&start, Hand(1));
     // Synchronized independent cloth-pull / box-flap strokes: left moves (+x, +y, -z) while right
     // moves (+x, -y, +z) in lockstep over two waypoints.
     let left_w1 = Pose::new(
@@ -988,8 +1006,8 @@ fn simultaneous_multi_hand_follow_tracks_both_arms_and_checks_self_collision() {
         right0.rotation,
     );
     let dual = ToolPath {
-        also: vec![HandPath::new(1, vec![right_w1, right_w2])],
-        ..ToolPath::new(0, start.clone(), 0, vec![left_w1, left_w2])
+        also: vec![HandPath::new(Hand(1), vec![right_w1, right_w2])],
+        ..ToolPath::new(start.clone(), Hand(0), vec![left_w1, left_w2])
     };
     let o = ToolPathOptions::default();
     for d in common::devices(&robot) {
@@ -1004,8 +1022,8 @@ fn simultaneous_multi_hand_follow_tracks_both_arms_and_checks_self_collision() {
         let qs: Vec<&[f32]> = samples.positions.chunks(n).collect();
         // End configuration reaches BOTH hands' final waypoints simultaneously.
         let end = qs.last().unwrap();
-        let end_l = robot.ee_pose(end, 0);
-        let end_r = robot.ee_pose(end, 1);
+        let end_l = robot.ee_pose(end, Hand(0));
+        let end_r = robot.ee_pose(end, Hand(1));
         assert!(
             end_l.position.distance(left_w2.position) < o.precision,
             "{}: left end off by {}",
@@ -1019,7 +1037,7 @@ fn simultaneous_multi_hand_follow_tracks_both_arms_and_checks_self_collision() {
             end_r.position.distance(right_w2.position)
         );
         // Every sample along the synchronized trajectory is self-collision-free.
-        let world_ids = vec![0u32; qs.len()];
+        let world_ids = vec![WorldId(0); qs.len()];
         let eval = d
             .evaluate(
                 &worlds,
@@ -1037,8 +1055,11 @@ fn simultaneous_multi_hand_follow_tracks_both_arms_and_checks_self_collision() {
         // Now drive BOTH hands toward the exact same point in the middle: must stop on self-collision!
         let mid = left0.position.lerp(right0.position, 0.5);
         let collide_path = ToolPath {
-            also: vec![HandPath::new(1, vec![Pose::new(mid, right0.rotation)])],
-            ..ToolPath::new(0, start.clone(), 0, vec![Pose::new(mid, left0.rotation)])
+            also: vec![HandPath::new(
+                Hand(1),
+                vec![Pose::new(mid, right0.rotation)],
+            )],
+            ..ToolPath::new(start.clone(), Hand(0), vec![Pose::new(mid, left0.rotation)])
         };
         let hit = batchplan::follow(&d, &worlds, &[collide_path], &o).unwrap();
         assert!(
@@ -1067,7 +1088,7 @@ fn tool_offset_and_for_held_targets_in_follow_plan_and_ik() {
     // Hand grasps mug at +3.5 cm in X (side handle), mug spout is at -4 cm in X, +4 cm in Z.
     let grasp = Pose::new(Vec3::new(0.035, 0.0, 0.0), Quat::from_rotation_x(0.2));
     let held = Held {
-        hand: 0,
+        hand: Hand(0),
         object: mug,
         parts: vec![],
         grasp,
@@ -1080,14 +1101,14 @@ fn tool_offset_and_for_held_targets_in_follow_plan_and_ik() {
     };
     let spout_in_mug = Pose::new(Vec3::new(-0.04, 0.0, 0.04), Quat::IDENTITY);
     let spout_offset = held.offset_in_hand(spout_in_mug);
-    let spout_start = robot.ee_pose(&start, 0).mul_pose(spout_offset);
+    let spout_start = robot.ee_pose(&start, Hand(0)).mul_pose(spout_offset);
     // Pivot 40 degrees about the spout while keeping the spout's position fixed!
     let pour_end = Pose::new(
         spout_start.position,
         Quat::from_rotation_x(40f32.to_radians()) * spout_start.rotation,
     );
     let follow_path =
-        ToolPath::for_held_offset(0, start.clone(), held.clone(), spout_in_mug, vec![pour_end]);
+        ToolPath::for_held_offset(start.clone(), held.clone(), spout_in_mug, vec![pour_end]);
     let o = ToolPathOptions::default();
     for d in common::devices(&robot) {
         let worlds = d.upload(&[World::default()]).unwrap();
@@ -1097,9 +1118,9 @@ fn tool_offset_and_for_held_targets_in_follow_plan_and_ik() {
         let samples = traj.sample(200.0).unwrap();
         let mut max_spout_drift = 0.0f32;
         let mut max_hand_arc = 0.0f32;
-        let hand_start = robot.ee_pose(&start, 0).position;
+        let hand_start = robot.ee_pose(&start, Hand(0)).position;
         for q in samples.positions.chunks(robot.dof()) {
-            let hand_pose = robot.ee_pose(q, 0);
+            let hand_pose = robot.ee_pose(q, Hand(0));
             let spout_pose = hand_pose.mul_pose(spout_offset);
             max_spout_drift =
                 max_spout_drift.max(spout_pose.position.distance(spout_start.position));
@@ -1122,8 +1143,7 @@ fn tool_offset_and_for_held_targets_in_follow_plan_and_ik() {
             spout_start.position + Vec3::new(0.05, 0.08, -0.05),
             spout_start.rotation,
         );
-        let ik_prob =
-            IkProblem::for_held_offset(&robot, 0, held.clone(), spout_in_mug, target_spout);
+        let ik_prob = IkProblem::for_held_offset(&robot, held.clone(), spout_in_mug, target_spout);
         let ik = batchplan::solve_ik(&d, &worlds, &[ik_prob], &IkOptions::default()).unwrap();
         let q_ik = ik.best(0).expect("for_held_offset IK solves");
         let reached_spout = held.object_pose(&robot, q_ik).mul_pose(spout_in_mug);
@@ -1143,7 +1163,6 @@ fn tool_offset_and_for_held_targets_in_follow_plan_and_ik() {
 
         let plan_prob = PlanProblem::for_held_offset(
             &robot,
-            0,
             start.clone(),
             held.clone(),
             spout_in_mug,
@@ -1171,7 +1190,7 @@ fn partial_dof_pose_tolerance_completes_descent_at_wrist_limit() {
     // keeping position within 1 mm and tool Z axis aligned within 0.01 rad!
     let mut start = robot.default_q().to_vec();
     start[6] = robot.upper()[6] - 0.01;
-    let hand0 = robot.ee_pose(&start, 0);
+    let hand0 = robot.ee_pose(&start, Hand(0));
     // Spin about tool Z in the direction that drives joint 6 past its limit (try both signs to
     // guarantee we hit the limit cleanly, holding joints 0..4? No, spin by 120 deg about tool Z
     // while holding joint 4 so wrist spin must come from joint 6!).
@@ -1183,17 +1202,17 @@ fn partial_dof_pose_tolerance_completes_descent_at_wrist_limit() {
     let hold = vec![4];
     let strict = ToolPath {
         hold: hold.clone(),
-        ..ToolPath::new(0, start.clone(), 0, vec![target])
+        ..ToolPath::new(start.clone(), Hand(0), vec![target])
     };
     let axis_only = ToolPath {
         hold: hold.clone(),
         tolerance: Some(PoseTolerance::axis_aligned(0.001, 0.01)),
-        ..ToolPath::new(0, start.clone(), 0, vec![target])
+        ..ToolPath::new(start.clone(), Hand(0), vec![target])
     };
     let pos_only = ToolPath {
         hold,
         tolerance: Some(PoseTolerance::position_only(0.001)),
-        ..ToolPath::new(0, start.clone(), 0, vec![target])
+        ..ToolPath::new(start.clone(), Hand(0), vec![target])
     };
     let o = ToolPathOptions::default();
     let device = Device::cpu(&robot).unwrap();
@@ -1215,7 +1234,7 @@ fn partial_dof_pose_tolerance_completes_descent_at_wrist_limit() {
     let samples = traj.sample(200.0).unwrap();
     let target_z = target.rotation * Vec3::Z;
     for q in samples.positions.chunks(robot.dof()) {
-        let p = robot.ee_pose(q, 0);
+        let p = robot.ee_pose(q, Hand(0));
         // Position stays on the vertical line within 1 mm.
         let xy_err = (p.position.x - hand0.position.x).hypot(p.position.y - hand0.position.y);
         assert!(xy_err <= 0.0015, "xy stray {xy_err} m");
@@ -1225,7 +1244,11 @@ fn partial_dof_pose_tolerance_completes_descent_at_wrist_limit() {
     }
     let end_q = &samples.positions[samples.positions.len() - robot.dof()..];
     assert!(
-        robot.ee_pose(end_q, 0).position.distance(target.position) <= 0.001,
+        robot
+            .ee_pose(end_q, Hand(0))
+            .position
+            .distance(target.position)
+            <= 0.001,
         "end position error"
     );
     // Position-only also completes 100% and lands within 1 mm.
@@ -1235,7 +1258,13 @@ fn partial_dof_pose_tolerance_completes_descent_at_wrist_limit() {
         res.stopped[2]
     );
     let end2 = &res.paths[2][res.paths[2].len() - robot.dof()..];
-    assert!(robot.ee_pose(end2, 0).position.distance(target.position) <= 0.001);
+    assert!(
+        robot
+            .ee_pose(end2, Hand(0))
+            .position
+            .distance(target.position)
+            <= 0.001
+    );
 
     // Finite slack on twist (0.4 rad): allows a 0.25 rad twist without moving wrist joint 6.
     let small_twist = Pose::new(
@@ -1248,7 +1277,7 @@ fn partial_dof_pose_tolerance_completes_descent_at_wrist_limit() {
             Vec3::splat(0.002),
             Vec3::new(0.015, 0.015, 0.4),
         )),
-        ..ToolPath::new(0, start.clone(), 0, vec![small_twist])
+        ..ToolPath::new(start.clone(), Hand(0), vec![small_twist])
     };
     let res_slack = batchplan::follow(&device, &worlds, &[slack], &o).unwrap();
     assert_eq!(
@@ -1268,7 +1297,7 @@ fn partial_dof_pose_tolerance_completes_descent_at_wrist_limit() {
             Vec3::splat(0.002),
             Vec3::new(f32::INFINITY, f32::INFINITY, 0.02),
         )),
-        ..ToolPath::new(0, start.clone(), 0, vec![single_target])
+        ..ToolPath::new(start.clone(), Hand(0), vec![single_target])
     };
     // World-frame position tolerance with an unconstrained X axis and free rotation.
     let world_pos = ToolPath {
@@ -1280,9 +1309,8 @@ fn partial_dof_pose_tolerance_completes_descent_at_wrist_limit() {
             )
         }),
         ..ToolPath::new(
-            0,
             start.clone(),
-            0,
+            Hand(0),
             vec![Pose::new(
                 hand0.position + Vec3::new(0.0, 0.04, -0.04),
                 hand0.rotation,
@@ -1301,7 +1329,7 @@ fn partial_dof_pose_tolerance_completes_descent_at_wrist_limit() {
         res_extra.stopped[1]
     );
     let end_wp = &res_extra.paths[1][res_extra.paths[1].len() - robot.dof()..];
-    let p_wp = robot.ee_pose(end_wp, 0).position;
+    let p_wp = robot.ee_pose(end_wp, Hand(0)).position;
     assert!((p_wp.y - (hand0.position.y + 0.04)).abs() <= 0.0025);
     assert!((p_wp.z - (hand0.position.z - 0.04)).abs() <= 0.0025);
 
@@ -1312,13 +1340,13 @@ fn partial_dof_pose_tolerance_completes_descent_at_wrist_limit() {
         batchplan::follow(
             &device,
             &worlds,
-            &[ToolPath::new(0, start.clone(), 0, vec![bad_zero])],
+            &[ToolPath::new(start.clone(), Hand(0), vec![bad_zero])],
             &o
         ),
         Err(Error::Input(_))
     ));
     let held = Held {
-        hand: 0,
+        hand: Hand(0),
         object: Obstacle::cuboid(Vec3::ZERO, Vec3::splat(0.02)),
         parts: vec![],
         grasp: Pose::IDENTITY,
@@ -1329,18 +1357,17 @@ fn partial_dof_pose_tolerance_completes_descent_at_wrist_limit() {
         carries: vec![],
         payload: None,
     };
-    let bad_off_tp =
-        ToolPath::for_held_offset(0, start.clone(), held.clone(), bad_zero, vec![hand0]);
+    let bad_off_tp = ToolPath::for_held_offset(start.clone(), held.clone(), bad_zero, vec![hand0]);
     assert!(matches!(
         batchplan::follow(&device, &worlds, &[bad_off_tp], &o),
         Err(Error::Input(_))
     ));
-    let bad_off_ik = IkProblem::for_held_offset(&robot, 0, held.clone(), bad_len, hand0);
+    let bad_off_ik = IkProblem::for_held_offset(&robot, held.clone(), bad_len, hand0);
     assert!(matches!(
         batchplan::solve_ik(&device, &worlds, &[bad_off_ik], &IkOptions::default()),
         Err(Error::Input(_))
     ));
-    let bad_off_plan = PlanProblem::for_held_offset(&robot, 0, start, held, bad_zero, hand0);
+    let bad_off_plan = PlanProblem::for_held_offset(&robot, start, held, bad_zero, hand0);
     assert!(matches!(
         batchplan::plan(&device, &worlds, &[bad_off_plan], &PlanOptions::default()),
         Err(Error::Input(_))
@@ -1380,7 +1407,7 @@ fn axes_inside_their_bands_are_held_so_banded_paths_go_through() {
     ];
     let mut banded = vec![];
     for (from, by) in moves {
-        let hand = panda.ee_pose(&from, 0);
+        let hand = panda.ee_pose(&from, Hand(0));
         let along = hand.rotation.inverse() * by.normalize();
         assert!(
             along.abs().max_element() < 0.9,
@@ -1394,7 +1421,7 @@ fn axes_inside_their_bands_are_held_so_banded_paths_go_through() {
             });
             let path = ToolPath {
                 tolerance,
-                ..ToolPath::new(0, from.to_vec(), 0, vec![to])
+                ..ToolPath::new(from.to_vec(), Hand(0), vec![to])
             };
             banded.push((&panda, path));
         }
@@ -1432,7 +1459,7 @@ fn axes_inside_their_bands_are_held_so_banded_paths_go_through() {
         ];
         let path = ToolPath {
             tolerance,
-            ..ToolPath::new(0, start.to_vec(), 0, swing.to_vec())
+            ..ToolPath::new(start.to_vec(), Hand(0), swing.to_vec())
         };
         banded.push((&so101, path));
     }
@@ -1462,7 +1489,7 @@ fn axes_inside_their_bands_are_held_so_banded_paths_go_through() {
             ..tolerance
         }),
         hold: vec![0, 3],
-        ..ToolPath::new(0, start.to_vec(), 0, waypoints)
+        ..ToolPath::new(start.to_vec(), Hand(0), waypoints)
     };
     banded.push((&panda, held));
     let start = [
@@ -1482,7 +1509,7 @@ fn axes_inside_their_bands_are_held_so_banded_paths_go_through() {
     let held = ToolPath {
         tolerance: Some(tolerance),
         hold: vec![2, 4],
-        ..ToolPath::new(0, start.to_vec(), 0, vec![to])
+        ..ToolPath::new(start.to_vec(), Hand(0), vec![to])
     };
     banded.push((&panda, held));
     let start = [
@@ -1503,7 +1530,7 @@ fn axes_inside_their_bands_are_held_so_banded_paths_go_through() {
             world_position: true,
             ..tolerance
         }),
-        ..ToolPath::new(0, start.to_vec(), 0, vec![to])
+        ..ToolPath::new(start.to_vec(), Hand(0), vec![to])
     };
     banded.push((&panda, let_go));
     for (i, (robot, path)) in banded.iter().enumerate() {
@@ -1516,7 +1543,7 @@ fn axes_inside_their_bands_are_held_so_banded_paths_go_through() {
             res.stopped[0]
         );
         assert_eq!(res.fraction[0], 1.0, "banded path {i} went all the way");
-        let end = robot.ee_pose(&res.paths[0][res.paths[0].len() - robot.dof()..], 0);
+        let end = robot.ee_pose(&res.paths[0][res.paths[0].len() - robot.dof()..], Hand(0));
         let to = *path.waypoints.last().unwrap();
         let tol = path.tolerance.unwrap();
         let off = to.position - end.position;
@@ -1590,17 +1617,17 @@ fn coupled_shared_torso_multi_hand_follow_tracks_both_hands() {
             start[j] = -0.9;
         }
     }
-    let l0 = robot.ee_pose(&start, 0);
-    let r0 = robot.ee_pose(&start, 1);
+    let l0 = robot.ee_pose(&start, Hand(0));
+    let r0 = robot.ee_pose(&start, Hand(1));
     let l1 = Pose::new(l0.position + Vec3::new(-0.04, 0.03, 0.03), l0.rotation);
     let r1 = Pose::new(r0.position + Vec3::new(-0.04, -0.03, -0.03), r0.rotation);
     let tp = ToolPath {
         tolerance: Some(PoseTolerance::position_only(0.002)),
         also: vec![HandPath {
             tolerance: Some(PoseTolerance::position_only(0.002)),
-            ..HandPath::new(1, vec![r1])
+            ..HandPath::new(Hand(1), vec![r1])
         }],
-        ..ToolPath::new(0, start, 0, vec![l1])
+        ..ToolPath::new(start, Hand(0), vec![l1])
     };
     let res = batchplan::follow(&device, &worlds, &[tp], &ToolPathOptions::default()).unwrap();
     assert_eq!(
@@ -1609,25 +1636,27 @@ fn coupled_shared_torso_multi_hand_follow_tracks_both_hands() {
         res.stopped[0]
     );
     let end = &res.paths[0][res.paths[0].len() - robot.dof()..];
-    assert!(robot.ee_pose(end, 0).position.distance(l1.position) <= 0.0025);
-    assert!(robot.ee_pose(end, 1).position.distance(r1.position) <= 0.0025);
+    assert!(robot.ee_pose(end, Hand(0)).position.distance(l1.position) <= 0.0025);
+    assert!(robot.ee_pose(end, Hand(1)).position.distance(r1.position) <= 0.0025);
     // A shared joint cannot turn the two aligned tool frames in opposite directions
     // while all joints except that shared one are held.
     let yaw = Quat::from_rotation_z(0.08);
     let mut conflict = ToolPath::new(
-        0,
         end,
-        0,
-        vec![Pose::new(l1.position, yaw * robot.ee_pose(end, 0).rotation)],
+        Hand(0),
+        vec![Pose::new(
+            l1.position,
+            yaw * robot.ee_pose(end, Hand(0)).rotation,
+        )],
     );
     conflict.tolerance = Some(PoseTolerance::new(Vec3::INFINITY, Vec3::splat(0.001)));
     conflict.also.push(HandPath {
         tolerance: conflict.tolerance,
         ..HandPath::new(
-            1,
+            Hand(1),
             vec![Pose::new(
                 r1.position,
-                yaw.inverse() * robot.ee_pose(end, 1).rotation,
+                yaw.inverse() * robot.ee_pose(end, Hand(1)).rotation,
             )],
         )
     });
@@ -1679,7 +1708,7 @@ fn a_stop_lists_each_hand_that_shares_no_joint_by_its_own_solve() {
     }
     leaning[right_arm[1]] = robot.lower()[right_arm[1]];
     let moved = |q: &[f32], hand: usize, by: Vec3| {
-        let at = robot.ee_pose(q, hand);
+        let at = robot.ee_pose(q, Hand(hand));
         Pose::new(at.position + by, at.rotation)
     };
     let pairs = [
@@ -1707,7 +1736,7 @@ fn a_stop_lists_each_hand_that_shares_no_joint_by_its_own_solve() {
             Some(moved(&leaning, 1, o.step * BACK_AND_DOWN.normalize())),
         ],
         seed: Some(leaning.clone()),
-        ..IkProblem::new(0, Pose::IDENTITY)
+        ..IkProblem::new(Pose::IDENTITY)
     };
     let clamped = IkOptions {
         iterations: o.iterations,
@@ -1730,14 +1759,14 @@ fn a_stop_lists_each_hand_that_shares_no_joint_by_its_own_solve() {
         for (start, hold, left_to, right_to) in &pairs {
             let both = ToolPath {
                 hold: hold.clone(),
-                also: vec![HandPath::new(1, vec![*right_to])],
-                ..ToolPath::new(0, start.clone(), 0, vec![*left_to])
+                also: vec![HandPath::new(Hand(1), vec![*right_to])],
+                ..ToolPath::new(start.clone(), Hand(0), vec![*left_to])
             };
             // Each hand alone, by the search the two take (a tool offset takes it there).
             let alone = |hand: usize, to: Pose| ToolPath {
                 hold: hold.clone(),
                 tool_offset: Some(Pose::IDENTITY),
-                ..ToolPath::new(0, start.clone(), hand, vec![to])
+                ..ToolPath::new(start.clone(), Hand(hand), vec![to])
             };
             let paths = [both, alone(0, *left_to), alone(1, *right_to)];
             let followed = batchplan::follow(&device, &worlds, &paths, &o).unwrap();
@@ -1761,7 +1790,7 @@ fn a_stop_lists_each_hand_that_shares_no_joint_by_its_own_solve() {
             };
             let last = followed.paths[0].chunks(n).last().unwrap_or(start);
             let stood = robot
-                .ee_pose(last, 1)
+                .ee_pose(last, Hand(1))
                 .position
                 .distance(right.target.position);
             assert!(
@@ -1769,7 +1798,7 @@ fn a_stop_lists_each_hand_that_shares_no_joint_by_its_own_solve() {
                 "{name}: where the step began the right is {stood} m from its next pose"
             );
             assert!(
-                (left.hand, right.hand) == (0, 1) && !left.converged,
+                (left.hand, right.hand) == (Hand(0), Hand(1)) && !left.converged,
                 "{name}: the left stops the two: {hands:?}"
             );
             assert!(
@@ -1888,7 +1917,7 @@ fn a_hand_follows_a_screws_waypoints_within_the_precision_of_its_arc() {
     // An upright hinge 10 cm beside the hand: the hand swings a quarter turn about it, as round a
     // lever's. Half the precision is the waypoints' sag, half how far `follow` strays from them.
     let robot = common::panda().unwrap();
-    let start = robot.ee_pose(robot.default_q(), 0);
+    let start = robot.ee_pose(robot.default_q(), Hand(0));
     let hinge = start.position + Vec3::new(0.1, 0.0, 0.0);
     let screw = Screw::about(hinge, Vec3::Z);
     let precision = 0.001;

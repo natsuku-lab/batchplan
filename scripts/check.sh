@@ -2,8 +2,8 @@
 # Every check CI's lint, demos and python jobs run, on the library, `miru`, `datagen`, the demos
 # crate and the Python bindings: rustfmt with the style guide's options (stable, then the ones only
 # nightly has), clippy with each feature set, the docs and ruff on the Python, all with warnings
-# denied, then the comments on bare `bool` arguments and the library's budgets. Run it before every
-# push.
+# denied, then the comments on bare `bool` arguments, the public surface's typed indices and the
+# library's budgets. Run it before every push.
 #
 #   scripts/check.sh
 set -euo pipefail
@@ -36,6 +36,8 @@ cargo doc --no-deps -p batchplan-data --features lerobot
 (cd python && uv run --only-group dev ruff check . && uv run --only-group dev ruff format --check .)
 # CLAUDE.md's rule that a bare `true` or `false` argument carries a comment, which no lint checks.
 uv run --project python --only-group dev ast-grep scan --rule scripts/bool_arguments.yml
+# Hands, worlds and obstacles in the public surface are their newtypes, not bare integers.
+uv run --project python --only-group dev ast-grep scan --rule scripts/index_fields.yml
 # The library's size and complexity, held to the budgets in scripts/budgets.toml.
 scripts/budgets.py
 # The library never depends on `miru` or `datagen`: no dependency of any kind, and nothing of it

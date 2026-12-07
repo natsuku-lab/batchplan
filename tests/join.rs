@@ -9,8 +9,9 @@ mod common;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionWeights, Device, HandConstraint, Held, JoinOptions, JoinResult, Obstacle, PlanOptions,
-    PlanProblem, Pose, Robot, Sequence, ToolPath, ToolPathOptions, Trajectory, World, Worlds,
+    CollisionWeights, Device, Hand, HandConstraint, Held, JoinOptions, JoinResult, Obstacle,
+    PlanOptions, PlanProblem, Pose, Robot, Sequence, ToolPath, ToolPathOptions, Trajectory, World,
+    WorldId, Worlds,
 };
 use glam::{Quat, Vec3};
 
@@ -20,7 +21,7 @@ const BLEND: f32 = 0.05;
 /// `paths` joined within `blend` at every join.
 fn join(device: &Device, worlds: &Worlds, paths: Vec<Vec<f32>>, blend: f32) -> JoinResult {
     let sequence = Sequence {
-        world: 0,
+        world: WorldId(0),
         blends: vec![blend; paths.len() - 1],
         paths,
         constraints: vec![],
@@ -34,7 +35,7 @@ fn join(device: &Device, worlds: &Worlds, paths: Vec<Vec<f32>>, blend: f32) -> J
 /// end.
 fn corner(device: &Device, worlds: &Worlds, down: f32, side: f32) -> (Vec<Vec<f32>>, [Vec3; 3]) {
     let robot = device.robot();
-    let start = robot.ee_pose(robot.default_q(), 0);
+    let start = robot.ee_pose(robot.default_q(), Hand(0));
     let corner = start.position - Vec3::new(0.0, 0.0, down);
     let end = corner + Vec3::new(0.0, side, 0.0);
     let o = ToolPathOptions::default();
@@ -42,9 +43,9 @@ fn corner(device: &Device, worlds: &Worlds, down: f32, side: f32) -> (Vec<Vec<f3
     let mut paths = vec![];
     for to in [corner, end] {
         let path = ToolPath {
-            world: 0,
+            world: WorldId(0),
             start: from.clone(),
-            hand: 0,
+            hand: Hand(0),
             waypoints: vec![Pose::new(to, start.rotation)],
             hold: vec![],
             holding: None,
@@ -112,7 +113,7 @@ fn joined_motions_turn_within_the_blend_and_finish_sooner() {
         // without passing through the corner itself.
         let mut nearest = f32::INFINITY;
         for q in samples(&robot, path).chunks(robot.dof()) {
-            let p = robot.ee_pose(q, 0).position;
+            let p = robot.ee_pose(q, Hand(0)).position;
             nearest = nearest.min(p.distance(corner));
             if p.distance(corner) > radius + 1e-4 {
                 let off = off_segment(p, start, corner).min(off_segment(p, corner, end));
@@ -139,7 +140,7 @@ fn planned_motions_join_within_the_limits_alike_on_every_device() {
     ];
     let problems: Vec<PlanProblem> = stops_at
         .windows(2)
-        .map(|w| PlanProblem::new(0, w[0].clone(), w[1].clone()))
+        .map(|w| PlanProblem::new(w[0].clone(), w[1].clone()))
         .collect();
     let mut first: Option<JoinResult> = None;
     for device in common::devices(&robot) {
@@ -215,7 +216,7 @@ fn longer_sequences_never_finish_later_than_their_motions() {
             .collect();
         let problems: Vec<PlanProblem> = stops
             .windows(2)
-            .map(|w| PlanProblem::new(0, w[0].clone(), w[1].clone()))
+            .map(|w| PlanProblem::new(w[0].clone(), w[1].clone()))
             .collect();
         let plans = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default()).unwrap();
         let paths: Option<Vec<Vec<f32>>> = (0..problems.len())
@@ -232,7 +233,7 @@ fn longer_sequences_never_finish_later_than_their_motions() {
         let sequences: Vec<Sequence> = sequences
             .iter()
             .map(|paths| Sequence {
-                world: 0,
+                world: WorldId(0),
                 paths: paths.clone(),
                 blends: vec![blend; paths.len() - 1],
                 constraints: vec![],
@@ -275,7 +276,7 @@ fn longer_sequences_never_finish_later_than_their_motions() {
     for stops_at in sequences {
         let problems: Vec<PlanProblem> = stops_at
             .windows(2)
-            .map(|w| PlanProblem::new(0, w[0].clone(), w[1].clone()))
+            .map(|w| PlanProblem::new(w[0].clone(), w[1].clone()))
             .collect();
         let plans = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default()).unwrap();
         let paths: Vec<Vec<f32>> = plans.solved().map(|s| s.solution.to_vec()).collect();
@@ -295,7 +296,7 @@ fn longer_sequences_never_finish_later_than_their_motions() {
 fn planned(device: &Device, worlds: &Worlds, stops: &[Vec<f32>]) -> Vec<Vec<f32>> {
     let problems: Vec<PlanProblem> = stops
         .windows(2)
-        .map(|w| PlanProblem::new(0, w[0].clone(), w[1].clone()))
+        .map(|w| PlanProblem::new(w[0].clone(), w[1].clone()))
         .collect();
     let plans = batchplan::plan(device, worlds, &problems, &PlanOptions::default()).unwrap();
     let paths: Vec<Vec<f32>> = plans.solved().map(|s| s.solution.to_vec()).collect();
@@ -375,7 +376,7 @@ fn each_join_turns_within_its_own_radius() {
     let sequences: Vec<Sequence> = radii
         .into_iter()
         .map(|blends| Sequence {
-            world: 0,
+            world: WorldId(0),
             paths: paths.clone(),
             blends,
             constraints: vec![],
@@ -437,7 +438,7 @@ fn a_stop_separates_the_joins_either_side_of_it() {
             .collect();
         let problems: Vec<PlanProblem> = stops
             .windows(2)
-            .map(|w| PlanProblem::new(0, w[0].clone(), w[1].clone()))
+            .map(|w| PlanProblem::new(w[0].clone(), w[1].clone()))
             .collect();
         let plans = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default()).unwrap();
         let Some(paths) = (0..4)
@@ -448,7 +449,7 @@ fn a_stop_separates_the_joins_either_side_of_it() {
         };
         let r = [0.02, 0.05, 0.1][trial % 3];
         let sequence = |paths: &[Vec<f32>], blends: Vec<f32>| Sequence {
-            world: 0,
+            world: WorldId(0),
             paths: paths.to_vec(),
             blends,
             constraints: vec![],
@@ -486,9 +487,10 @@ fn blends_keep_the_sequence_constraints() {
     let down = common::upright(0.0);
     let upright = HandConstraint {
         tilt: 2f32.to_radians(),
-        ..HandConstraint::new(0, Pose::new(Vec3::ZERO, down))
+        ..HandConstraint::new(Hand(0), Pose::new(Vec3::ZERO, down))
     };
-    let tilt = |q: &[f32]| (robot.ee_pose(q, 0).rotation * Vec3::Z).angle_between(down * Vec3::Z);
+    let tilt =
+        |q: &[f32]| (robot.ee_pose(q, Hand(0)).rotation * Vec3::Z).angle_between(down * Vec3::Z);
     // The same stops for every device: IK on the GPU lands a little elsewhere.
     let cpu = Device::cpu(&robot).unwrap();
     let scene = common::pillar_scene();
@@ -502,7 +504,7 @@ fn blends_keep_the_sequence_constraints() {
             .windows(2)
             .map(|w| PlanProblem {
                 constraints: vec![upright],
-                ..PlanProblem::new(0, w[0].clone(), w[1].clone())
+                ..PlanProblem::new(w[0].clone(), w[1].clone())
             })
             .collect();
         let planned =
@@ -512,7 +514,7 @@ fn blends_keep_the_sequence_constraints() {
             .collect();
         let most = |constraints: Vec<HandConstraint>| {
             let sequence = Sequence {
-                world: 0,
+                world: WorldId(0),
                 blends: vec![0.3; paths.len() - 1],
                 paths: paths.clone(),
                 constraints,
@@ -557,12 +559,12 @@ fn a_blend_is_checked_with_what_the_hand_holds() {
         also: vec![],
         locked: Default::default(),
         spheres: Default::default(),
-        hand: 0,
+        hand: Hand(0),
         object: Obstacle::sphere(Vec3::ZERO, 0.02),
         grasp: Pose::new(Vec3::Z * -0.06, Quat::IDENTITY),
         payload: None,
     };
-    let ready = robot.ee_pose(robot.default_q(), 0);
+    let ready = robot.ee_pose(robot.default_q(), Hand(0));
     let down = ready.rotation * Vec3::Z;
     let first = ready.rotation * Vec3::X;
     let second = Quat::from_axis_angle(down, 60f32.to_radians()) * first;
@@ -578,9 +580,9 @@ fn a_blend_is_checked_with_what_the_hand_holds() {
         let mut paths = vec![];
         for to in [corner, corner + second * 0.25] {
             let path = ToolPath {
-                world: 0,
+                world: WorldId(0),
                 start: from.clone(),
-                hand: 0,
+                hand: Hand(0),
                 waypoints: vec![Pose::new(to, ready.rotation)],
                 hold: vec![],
                 holding: Some(held.clone()),
@@ -599,7 +601,7 @@ fn a_blend_is_checked_with_what_the_hand_holds() {
             paths.push(p);
         }
         let sequence = |holding: Option<Held>| Sequence {
-            world: 0,
+            world: WorldId(0),
             paths: paths.clone(),
             blends: vec![0.15],
             constraints: vec![],
@@ -624,7 +626,7 @@ fn a_blend_is_checked_with_what_the_hand_holds() {
         let clearance = |stretches: &[Vec<f32>]| {
             let q: Vec<f32> = stretches.iter().flat_map(|p| samples(&robot, p)).collect();
             let weights = CollisionWeights::default();
-            let checked = holder.evaluate(&worlds, &vec![0; q.len() / n], &q, &weights);
+            let checked = holder.evaluate(&worlds, &vec![WorldId(0); q.len() / n], &q, &weights);
             let nearest = checked.unwrap().world_clearance.into_iter();
             nearest.fold(f32::INFINITY, f32::min)
         };

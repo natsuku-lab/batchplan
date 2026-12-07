@@ -31,8 +31,8 @@ together. `scripts/check.sh` runs rustfmt with the style guide's options, some o
 nightly rustfmt has (`rustup toolchain install nightly --profile minimal -c rustfmt`), and
 checks `docs/api.md` against the rustdoc with a pinned nightly, `nightly-2026-10-21`
 (`rustup toolchain install "$(scripts/api.py --nightly)" --profile minimal`).
-It also runs [ast-grep](https://ast-grep.github.io)'s rule in `scripts/bool_arguments.yml`, from
-the Python crate's dev group, and the budgets below.
+It also runs [ast-grep](https://ast-grep.github.io)'s rules in `scripts/bool_arguments.yml` and
+`scripts/index_fields.yml`, from the Python crate's dev group, and the budgets below.
 
 ## Budgets
 

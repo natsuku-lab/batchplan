@@ -2,12 +2,62 @@
 //! the documented shapes) instead of hiding behind plugin interfaces.
 
 use std::f32::consts::FRAC_PI_2;
+use std::fmt;
 
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, ensure_input, input};
 use crate::world;
+
+/// One of the robot's hands, by its place in `RobotOptions::ee_links`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Hand(pub usize);
+
+/// One of the worlds a device uploaded together, by its place in the slice given to `upload`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct WorldId(pub usize);
+
+/// One of a world's obstacles, by its place in `World::obstacles`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ObstacleId(pub usize);
+
+impl fmt::Display for Hand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "hand {}", self.0)
+    }
+}
+
+impl fmt::Display for WorldId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "world {}", self.0)
+    }
+}
+
+impl fmt::Display for ObstacleId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "obstacle {}", self.0)
+    }
+}
+
+impl From<usize> for Hand {
+    fn from(index: usize) -> Self {
+        Self(index)
+    }
+}
+
+impl From<usize> for WorldId {
+    fn from(index: usize) -> Self {
+        Self(index)
+    }
+}
+
+impl From<usize> for ObstacleId {
+    fn from(index: usize) -> Self {
+        Self(index)
+    }
+}
 
 /// A rigid placement: a position, then a rotation about it.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

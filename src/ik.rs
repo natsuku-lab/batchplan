@@ -15,7 +15,7 @@ use crate::error::{Result, ensure_input, input};
 use crate::held::{self, Held};
 use crate::rng::Rng;
 use crate::robot::{Fk, Robot};
-use crate::types::{Pose, Solved};
+use crate::types::{Hand, Pose, Solved, WorldId};
 
 /// How [`solve_ik`] searches.
 #[derive(Clone, Copy, Debug)]
@@ -130,8 +130,8 @@ impl Default for IkOptions {
 /// Target poses for a robot's hands, in one world.
 #[derive(Clone, Debug)]
 pub struct IkProblem {
-    /// The world's index in the batch.
-    pub world: u32,
+    /// The world in the batch: the first by default.
+    pub world: WorldId,
     /// Each hand's target pose (see `RobotOptions::ee_links`), or `None` to hold the joints only
     /// that hand moves where the seed has them, as an arm that waits.
     pub targets: Vec<Option<Pose>>,
@@ -157,12 +157,12 @@ pub struct IkProblem {
 }
 
 impl IkProblem {
-    /// A one-handed robot's hand at `target` in world `world`, seeded from its default
+    /// A one-handed robot's hand at `target` in the first world, seeded from its default
     /// configuration, holding nothing.
     #[must_use]
-    pub fn new(world: u32, target: Pose) -> Self {
+    pub fn new(target: Pose) -> Self {
         Self {
-            world,
+            world: WorldId::default(),
             targets: vec![Some(target)],
             seed: None,
             hold: Vec::new(),
@@ -171,30 +171,24 @@ impl IkProblem {
         }
     }
 
-    /// Targets `held`'s object frame at `target` in world `world`, holding `held`.
+    /// Targets `held`'s object frame at `target` in the first world, holding `held`.
     #[must_use]
-    pub fn for_held(robot: &Robot, world: u32, held: Held, target: Pose) -> Self {
-        Self::for_held_offset(robot, world, held, Pose::IDENTITY, target)
+    pub fn for_held(robot: &Robot, held: Held, target: Pose) -> Self {
+        Self::for_held_offset(robot, held, Pose::IDENTITY, target)
     }
 
     /// Targets a feature at `in_object` (in `held`'s object frame, such as a mug's spout or a
-    /// plate's centre) at `target` in world `world`, holding `held`.
+    /// plate's centre) at `target` in the first world, holding `held`.
     #[must_use]
-    pub fn for_held_offset(
-        robot: &Robot,
-        world: u32,
-        held: Held,
-        in_object: Pose,
-        target: Pose,
-    ) -> Self {
+    pub fn for_held_offset(robot: &Robot, held: Held, in_object: Pose, target: Pose) -> Self {
         let mut targets = vec![None; robot.hands()];
         let mut tool_offsets = vec![None; robot.hands()];
-        if held.hand < robot.hands() {
-            targets[held.hand] = Some(target);
-            tool_offsets[held.hand] = Some(held.offset_in_hand(in_object));
+        if held.hand.0 < robot.hands() {
+            targets[held.hand.0] = Some(target);
+            tool_offsets[held.hand.0] = Some(held.offset_in_hand(in_object));
         }
         Self {
-            world,
+            world: WorldId::default(),
             targets,
             seed: None,
             hold: Vec::new(),
@@ -336,8 +330,8 @@ impl IkResult {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct HandResidual {
-    /// Index in the robot's end effectors.
-    pub hand: usize,
+    /// The hand.
+    pub hand: Hand,
     /// The target of the frame measured: the hand's IK frame, or its tool offset where one is
     /// given. On a tool path, interpolated between its waypoints.
     pub target: Pose,
@@ -377,7 +371,7 @@ impl HandResidual {
         let rotation_error =
             cpu::rot_log(Mat3::from_quat(target.rotation) * rotation.transpose()).1;
         Self {
-            hand,
+            hand: Hand(hand),
             target,
             position_error,
             rotation_error,
@@ -542,7 +536,7 @@ pub(crate) fn diagnose(
     };
     // Per failed problem, the reaching configuration whose contacts it reports, if any; else the
     // solve that found it out of reach, and its place there.
-    let mut colliding: Vec<(usize, u32, &[f32])> = vec![];
+    let mut colliding: Vec<(usize, WorldId, &[f32])> = vec![];
     let mut out_of_reach: Vec<(usize, &IkResult, usize)> = vec![];
     let mut verdicts = vec![None; result.problems.len()];
     for &p in &failed {
@@ -565,7 +559,7 @@ pub(crate) fn diagnose(
         .iter()
         .map(|&(p, _, _)| result.problems[p].holding.as_ref())
         .collect();
-    let item_world: Vec<u32> = colliding.iter().map(|&(_, world, _)| world).collect();
+    let item_world: Vec<WorldId> = colliding.iter().map(|&(_, world, _)| world).collect();
     let q: Vec<f32> = colliding.iter().flat_map(|&(_, _, q)| q).copied().collect();
     let contacts = device.contacts_holding(worlds, &item_world, &q, 0.0, &holds)?;
     for (&(p, _, _), contacts) in colliding.iter().zip(contacts) {
@@ -828,9 +822,9 @@ fn check(robot: &Robot, worlds: &Worlds, problems: &[IkProblem], o: &IkOptions) 
             "IK problem {i}: needs a target, or None, for each of the robot's {hands} hands, and at least one target"
         );
         ensure_input!(
-            (p.world as usize) < worlds.len(),
+            p.world.0 < worlds.len(),
             "IK problem {i} references world {} of {}",
-            p.world,
+            p.world.0,
             worlds.len()
         );
         ensure_input!(
@@ -889,7 +883,7 @@ fn beyond_reach(robot: &Robot, problems: &[IkProblem], o: &IkOptions) -> Vec<boo
 /// empty for none), and which problems take no steps (`[problems]`, or empty for none).
 #[derive(Clone, Copy)]
 pub(crate) struct IkBatch<'a> {
-    pub(crate) item_world: &'a [u32],
+    pub(crate) item_world: &'a [WorldId],
     pub(crate) targets: &'a [Option<IkTarget>],
     pub(crate) held: &'a [bool],
     pub(crate) frozen: &'a [bool],
@@ -925,7 +919,7 @@ fn solved(
             })
         })
         .collect();
-    let item_world: Vec<u32> = problems
+    let item_world: Vec<WorldId> = problems
         .iter()
         .flat_map(|p| std::iter::repeat_n(p.world, o.seeds))
         .collect();
@@ -935,7 +929,7 @@ fn solved(
         .iter()
         .flat_map(|p| (0..o.seeds * n).map(|i| p.hold.contains(&(i % n))));
     let held: Vec<bool> = if holding { flags.collect() } else { vec![] };
-    let hand_joints: Vec<Vec<usize>> = (0..hands).map(|h| robot.hand_joints(h)).collect();
+    let hand_joints: Vec<Vec<usize>> = (0..hands).map(|h| robot.hand_joints(Hand(h))).collect();
     // A problem's seeds: its own start, then random configurations of the joints its targets
     // move, drawn from its own generator, so they do not depend on where it is in the batch.
     // Drawn around the start, seed `s` of `o.seeds` takes each joint within `s / (o.seeds - 1)`

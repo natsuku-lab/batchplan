@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    Device, Error, IkProblem, JointTrajectory, Obstacle, Pose, Robot, SdfGrid, SdfOptions, World,
+    Device, Error, Hand, IkProblem, JointTrajectory, Obstacle, ObstacleId, Pose, Robot, SdfGrid,
+    SdfOptions, World, WorldId,
 };
 use batchplan_data::datagen::{self, Carried, DemoOptions, Demonstration, Origin};
 use glam::{BVec3, Quat, Vec3};
@@ -22,7 +23,10 @@ fn demos(dt: f32) -> (Robot, Vec<World>, Vec<Demonstration>) {
     let goals: Vec<IkProblem> = worlds
         .iter()
         .enumerate()
-        .map(|(i, w)| IkProblem::new(i as u32, common::grasp_target(w, &mut rng)))
+        .map(|(i, w)| IkProblem {
+            world: WorldId(i),
+            ..IkProblem::new(common::grasp_target(w, &mut rng))
+        })
         .collect();
     let uploaded = device.upload(&worlds).unwrap();
     let demos = datagen::demonstrations(
@@ -91,13 +95,13 @@ fn npy_export_round_trips_the_demonstrations() {
     let (robot, worlds, mut demos) = demos(0.05);
     // The first episode closes the gripper while carrying obstacle 1 upward, under its own task.
     let frames = demos[0].trajectory.len();
-    let start = worlds[demos[0].world as usize].obstacles[1].pose();
+    let start = worlds[demos[0].world.0].obstacles[1].pose();
     demos[0].task = "Lift the box.".into();
     demos[0].gripper = (0..frames)
         .map(|f| 1.0 - f as f32 / (frames - 1) as f32)
         .collect();
     demos[0].carried = Some(Carried {
-        obstacle: 1,
+        obstacle: ObstacleId(1),
         poses: (0..frames)
             .map(|f| Pose {
                 position: start.position + Vec3::Z * 0.01 * f as f32,
@@ -134,7 +138,7 @@ fn npy_export_round_trips_the_demonstrations() {
         assert_eq!(lengths[i] as usize, t.len());
         assert_eq!(parents[i], d.origin.parent().map_or(-1, |p| p as i32));
         assert_eq!(kinds[i], u8::from(d.origin.parent().is_some()));
-        assert_eq!(worlds_column[i], d.world as i32);
+        assert_eq!(worlds_column[i], d.world.0 as i32);
         let row = &positions[i * horizon * n..(i + 1) * horizon * n];
         assert_eq!(
             &row[..t.positions.len()],
@@ -168,7 +172,7 @@ fn npy_export_round_trips_the_demonstrations() {
     // Demonstrations must belong to the worlds given and match the robot.
     let elsewhere = scratch("npy-elsewhere");
     let lost = vec![Demonstration {
-        world: worlds.len() as u32,
+        world: WorldId(worlds.len()),
         ..demos[0].clone()
     }];
     let err = batchplan_data::npy::export(&elsewhere, &robot, &worlds, &lost, &Default::default())
@@ -391,13 +395,13 @@ mod lerobot {
         assert_eq!(demos.len(), 3);
         // The second episode closes the gripper and carries its world's obstacle 1 upward.
         let frames = demos[1].trajectory.len();
-        let start = worlds[demos[1].world as usize].obstacles[1].pose();
+        let start = worlds[demos[1].world.0].obstacles[1].pose();
         demos[1].task = "Lift the box.".into();
         demos[1].gripper = (0..frames)
             .map(|f| 1.0 - f as f32 / (frames - 1) as f32)
             .collect();
         demos[1].carried = Some(Carried {
-            obstacle: 1,
+            obstacle: ObstacleId(1),
             poses: (0..frames)
                 .map(|f| Pose {
                     position: start.position + Vec3::Z * 0.01 * f as f32,
@@ -405,12 +409,7 @@ mod lerobot {
                 })
                 .collect(),
         });
-        let start_of = |e: usize| {
-            worlds[demos[e].world as usize].obstacles[1]
-                .pose()
-                .position
-                .z
-        };
+        let start_of = |e: usize| worlds[demos[e].world.0].obstacles[1].pose().position.z;
         let root = scratch("lerobot-tasks");
         write(&root, &robot, &worlds, &demos, &ExportOptions::default()).unwrap();
         let tasks = read_parquet_rows(&root.join("meta/tasks.parquet"));
@@ -535,7 +534,7 @@ mod lerobot {
         };
         let demo = Demonstration {
             origin: Origin::Nominal,
-            world: 0,
+            world: WorldId(0),
             task: "Pass the box.".into(),
             goal: Pose::IDENTITY,
             trajectory,
@@ -553,7 +552,7 @@ mod lerobot {
         )
         .unwrap();
 
-        let (left, right) = (robot.hand_joints(0), robot.hand_joints(1));
+        let (left, right) = (robot.hand_joints(Hand(0)), robot.hand_joints(Hand(1)));
         let names = robot.joint_names();
         let expected: Vec<String> = left
             .iter()
@@ -624,7 +623,7 @@ fn box_grid(size: Vec3) -> Arc<SdfGrid> {
 }
 
 /// A two-frame demonstration in `world` that stays at the default pose.
-fn still_demo(robot: &Robot, world: u32) -> Demonstration {
+fn still_demo(robot: &Robot, world: WorldId) -> Demonstration {
     let q = robot.default_q();
     let trajectory = JointTrajectory {
         dof: q.len(),
@@ -638,7 +637,7 @@ fn still_demo(robot: &Robot, world: u32) -> Demonstration {
         origin: Origin::Nominal,
         world,
         task: datagen::REACH_TASK.into(),
-        goal: robot.ee_pose(q, 0),
+        goal: robot.ee_pose(q, Hand(0)),
         trajectory,
         gripper: vec![1.0; 2],
         carried: None,
@@ -663,7 +662,7 @@ fn exports_write_each_grid_once() {
         &root,
         &robot,
         &worlds,
-        &[still_demo(&robot, 1)],
+        &[still_demo(&robot, WorldId(1))],
         &Default::default(),
     )
     .unwrap();
@@ -697,7 +696,7 @@ fn lerobot_exports_describe_grids_by_their_boxes() {
         &root,
         &robot,
         &worlds,
-        &[still_demo(&robot, 0)],
+        &[still_demo(&robot, WorldId(0))],
         &Default::default(),
     )
     .unwrap();

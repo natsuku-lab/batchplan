@@ -39,7 +39,7 @@ fn main() -> Result<(), Error> {
     let target = Pose::new(Vec3::new(0.4, 0.2, 0.3), Quat::from_xyzw(1.0, 0.0, 0.0, 0.0));
     let start = robot.default_q();
     // IK from the start finds where the path ends: the nearest collision-free solution.
-    let problem = PlanProblem::new(0, start, target);
+    let problem = PlanProblem::new(start, target);
     let plans = batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default())?;
     match (plans.best(0), &plans.failures[0]) {
         (Some(path), _) => {
@@ -69,6 +69,7 @@ fn main() -> Result<(), Error> {
 - **Frames.** Targets, obstacles and depth-camera poses are all in the robot's frame: its description's root link, or `world` for a robot made with `Robot::assemble`. Transform camera and map data into it first.
 - **Joint order** is `robot.joint_names()`: the actuated joints after locking, numbered breadth first, so two arms' joints interleave. Map a controller's names to it; never assume the description's order. Options take joints by name (`lock_joints`, `default_q`, `joint_limits`), so none needs the order before the robot loads. Planar, ball and floating joints become one-axis joints named `<joint>_x`, `_theta` and so on ([robots](docs/robots.md#kinematics)).
 - **Hands** are the IK frames of `RobotOptions::ee_links`, numbered in that order: links by name, an MJCF's named `<site>`s, or frames of `RobotOptions::frames`. For a gripper, use a frame between the fingertips, z out of the hand and y along the closing direction: what `grasps`, `pick`, `place`, `handover` and `Robot::tip` assume. Where the description has none, add one (`Frame::new(name, parent, pose)`, fixed to a link, a site or another frame) rather than editing the file ([hands](docs/robots.md#several-arms-several-hands)).
+- **Indices** are newtypes over a position: a hand is a `Hand` (its place in `ee_links`), an uploaded world a `WorldId` (its place in the slice given to `upload`), an obstacle an `ObstacleId` (its place in `World::obstacles`); `.0` is the number. A problem is in `WorldId(0)` and a task's hand `Hand(0)` unless set: `PlanProblem { world: WorldId(1), ..PlanProblem::new(start, goal) }`. Python takes plain `int`s for all three.
 
 ### Lifecycle
 

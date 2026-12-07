@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use batchplan::{
-    DepthImage, Device, Grasp, GripperCalibration, Intrinsics, Obstacle, Pose, Surface,
+    DepthImage, Device, Grasp, GripperCalibration, Hand, Intrinsics, Obstacle, Pose, Surface,
     SurfaceGraspOptions,
 };
 use glam::{Mat3, Quat, Vec2, Vec3};
@@ -126,7 +126,7 @@ fn main() -> Result<()> {
     let device = Device::cpu(&robot)?;
     // The Panda's pads 8 cm apart as its fingers are held open, touching closed.
     let calibration = GripperCalibration::new(0.08, 0.0, common::panda_closed());
-    let gripper = robot.gripper(0, &calibration)?;
+    let gripper = robot.gripper(Hand(0), &calibration)?;
     // Without the first-touch sweep, for the rows to compare with: those that read `with
     // first_touch` take the default, which sweeps.
     let o = SurfaceGraspOptions {

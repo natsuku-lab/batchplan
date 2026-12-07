@@ -2,8 +2,8 @@
 use std::sync::Weak;
 
 use batchplan::{
-    DepthImage, Device, Grasp, Gripper, HandReach, Held, IkOptions, Obstacle, Occlusion,
-    OccupancyMap, PickBody, Pose, RobotMask, SdfOptions, SurfaceGraspOptions,
+    DepthImage, Device, Grasp, Gripper, Hand, HandReach, Held, IkOptions, Obstacle, ObstacleId,
+    Occlusion, OccupancyMap, PickBody, Pose, RobotMask, SdfOptions, SurfaceGraspOptions,
 };
 use glam::Vec3;
 
@@ -21,7 +21,7 @@ pub struct Gripped {
     pub scene: Planned,
     /// The obstacle containing only material between the fingers. The fingers may touch this
     /// obstacle while reaching and closing.
-    pub part: usize,
+    pub part: ObstacleId,
     /// The ID of the object whose readings the grasp closes on.
     pub owner: u32,
     /// The hand's pose expressed in the contact part's frame, as a pick or turn takes it.
@@ -36,7 +36,7 @@ pub struct Gripped {
 #[derive(Clone, Debug)]
 struct Pickup {
     source: Weak<Map>,
-    hand: usize,
+    hand: Hand,
     id: u32,
     shape: Obstacle,
     grasp: Pose,
@@ -106,18 +106,21 @@ impl Observed {
             "the grip on object {id} needs the memory of the look that saw it"
         );
         ensure_input!(
-            hand < device.robot().hands(),
-            "grip hand {hand} of {}",
+            hand.0 < device.robot().hands(),
+            "grip hand {} of {}",
+            hand.0,
             device.robot().hands()
         );
         ensure_input!(
-            hand < memory.hands(),
-            "grip hand {hand} of the memory's {}",
+            hand.0 < memory.hands(),
+            "grip hand {} of the memory's {}",
+            hand.0,
             memory.hands()
         );
         ensure_input!(
             memory.held(hand).is_none(),
-            "hand {hand} already holds an object"
+            "hand {} already holds an object",
+            hand.0
         );
         let index = memory.objects().iter().position(|o| o.id == id);
         let Some(index) = index else {
@@ -137,7 +140,7 @@ impl Observed {
         while i < scene.of.len() {
             if matches!(scene.of[i], Of::Region(seen) | Of::Object(seen) if seen == id) {
                 scene.of.remove(i);
-                scene.world.remove(i)?;
+                scene.world.remove(ObstacleId(i))?;
             } else {
                 i += 1;
             }
@@ -573,11 +576,11 @@ impl GripWorlds<'_> {
         };
         let body = self.blocked.is_none().then(|| PickBody {
             shape: cover.clone(),
-            other_parts,
+            other_parts: other_parts.into_iter().map(ObstacleId).collect(),
         });
         Ok(Some(Gripped {
             scene,
-            part,
+            part: ObstacleId(part),
             owner: id,
             grasp,
             body,
@@ -622,7 +625,7 @@ impl Observed {
                 && picked.matches_grasp(held.grasp)
                 && held.object == picked.shape.placed(Pose::IDENTITY),
             "the hold of object {id} must use its selected grip, body and hand {}",
-            picked.hand
+            picked.hand.0
         );
         self.memory.after_grip(
             index,

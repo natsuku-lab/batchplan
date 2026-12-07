@@ -69,7 +69,7 @@ impl RrtOptions {
 #[derive(Clone, Debug)]
 pub(crate) struct RrtProblem {
     /// The world's index in the batch.
-    pub(crate) world: u32,
+    pub(crate) world: usize,
     /// Where the path starts.
     pub(crate) start: Vec<f32>,
     /// The path may end at any of these.
@@ -579,7 +579,7 @@ enum Stage {
 /// One problem's RRT-Connect.
 pub(crate) struct Connect<'call> {
     robot: &'call Robot,
-    pub(super) world: u32,
+    pub(super) world: usize,
     pub(super) range: f32,
     pub(super) resolution: f32,
     pub(super) max_iterations: usize,
@@ -1446,6 +1446,7 @@ impl Search for Connect<'_> {
 mod tests {
     use super::*;
     use crate::rng::Rng;
+    use crate::types::{Hand, WorldId};
 
     /// `next` counts each base's digits up rather than dividing them out: its points must be
     /// `point`'s bit for bit, across carries and from the starts seeds give.
@@ -1530,10 +1531,10 @@ mod tests {
             .zip(&goal)
             .map(|(a, b)| 0.5 * (a + b))
             .collect();
-        let ball = Obstacle::sphere(robot.ee_pose(&middle, 0).position, 0.02);
+        let ball = Obstacle::sphere(robot.ee_pose(&middle, Hand(0)).position, 0.02);
         let worlds = cpu.upload(&[World::new(vec![ball])]).unwrap();
         let blocked = cpu
-            .evaluate(&worlds, &[0], &middle, &CollisionWeights::NONE)
+            .evaluate(&worlds, &[WorldId(0)], &middle, &CollisionWeights::NONE)
             .unwrap();
         assert!(!blocked.collision_free(0), "the straight line must collide");
         let problem = RrtProblem {

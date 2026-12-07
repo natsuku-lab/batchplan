@@ -30,7 +30,7 @@ use crate::held::{self, Held};
 use crate::robot::Robot;
 use crate::timing::{JointState, Trajectory};
 use crate::trajopt::{Goal, PlanOptions, PlanProblem};
-use crate::types::{Pose, StartMotion};
+use crate::types::{Hand, Pose, StartMotion, WorldId};
 
 /// How a [`Follower`] checks and replans.
 #[derive(Clone, Debug)]
@@ -176,7 +176,7 @@ pub struct Tick {
 #[derive(Clone, Debug)]
 pub struct Follower {
     robot: Robot,
-    world: u32,
+    world: WorldId,
     goal: Vec<f32>,
     trajectory: Trajectory,
     began: f32,
@@ -222,7 +222,7 @@ impl Follower {
     /// millisecond only below about 16,000 s (4.5 h).
     pub fn try_new(
         robot: &Robot,
-        world: u32,
+        world: WorldId,
         trajectory: Trajectory,
         now: f32,
         o: FollowerOptions,
@@ -657,7 +657,7 @@ impl Hit {
 #[derive(Clone, Debug)]
 pub struct ServoOptions {
     /// The hand that moves.
-    pub hand: usize,
+    pub hand: Hand,
     /// The control period (seconds): 10 ms.
     pub dt: f32,
     /// Gain from the pose's error to the hand's velocity (1/s): 4.
@@ -691,7 +691,7 @@ pub struct ServoOptions {
 impl Default for ServoOptions {
     fn default() -> Self {
         Self {
-            hand: 0,
+            hand: Hand(0),
             dt: 0.01,
             gain: 4.0,
             linear: 0.1,
@@ -779,7 +779,7 @@ const STUCK: f32 = 1e-2;
 pub fn servo(
     device: &Device,
     worlds: &Worlds,
-    world: u32,
+    world: WorldId,
     state: &JointState,
     target: Pose,
     o: &ServoOptions,
@@ -803,9 +803,9 @@ pub fn servo(
         "a finite target, got {target:?}"
     );
     ensure_input!(
-        o.hand < robot.hands(),
+        o.hand.0 < robot.hands(),
         "hand {} of {}",
-        o.hand,
+        o.hand.0,
         robot.hands()
     );
     ensure_input!(
@@ -935,7 +935,7 @@ fn full_speed(
     let mut reach = Reach::new(robot);
     let bound = |j: usize, wanted: f32| in_place_of(robot, state, j, wanted, o.dt);
     let q = &state.position;
-    reach.velocity(robot, o.hand, q, twist, o.damping, bound, &mut qdot);
+    reach.velocity(robot, o.hand.0, q, twist, o.damping, bound, &mut qdot);
     // The solve weighs the twist's linear and angular parts as one, and near a weak direction
     // gives more of one for less of the other: the joints not held are slowed as one where
     // the hand would pass either cap.
@@ -1037,7 +1037,7 @@ fn share(jacobian: &[f32], qdot: &[f32], twist: &[f32; 6]) -> Option<f32> {
 fn slowed_for(
     device: &Device,
     worlds: &Worlds,
-    world: u32,
+    world: WorldId,
     path: &[f32],
     clearances: &[f32],
     own: Option<&[f32]>,

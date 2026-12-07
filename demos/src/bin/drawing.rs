@@ -16,8 +16,8 @@ use anyhow::{Result, ensure};
 use batchplan::glam::Vec3;
 use batchplan::rng::Rng;
 use batchplan::{
-    Device, HandSpeed, Obstacle, Pose, Robot, RobotOptions, ToolPath, ToolPathOptions, Touch,
-    Trajectory, World,
+    Device, Hand, HandSpeed, Obstacle, ObstacleId, Pose, Robot, RobotOptions, ToolPath,
+    ToolPathOptions, Touch, Trajectory, World, WorldId,
 };
 use batchplan_demos::ASSETS;
 
@@ -81,7 +81,7 @@ fn main() -> Result<()> {
     let robot = Robot::from_urdf(&urdf, &options)?;
     // The UR's home, the pen pointing down over the table.
     let home = vec![0.0, -PI / 2.0, PI / 2.0, -PI / 2.0, -PI / 2.0, 0.0];
-    let ready = robot.ee_pose(&home, 0);
+    let ready = robot.ee_pose(&home, Hand(0));
     ensure!(
         ready.position.x > 0.0 && (ready.rotation * Vec3::Z).z < -0.99,
         "the pen points down over the table at home, not {ready:?}"
@@ -90,7 +90,7 @@ fn main() -> Result<()> {
     let table = Obstacle::cuboid(Vec3::new(0.4, 0.0, -0.02), Vec3::new(0.7, 0.8, 0.02));
     let world = World {
         touch: if touch {
-            vec![Touch::new(0, robot.hand_links(0))]
+            vec![Touch::new(ObstacleId(0), robot.hand_links(Hand(0)))]
         } else {
             vec![]
         },
@@ -107,9 +107,9 @@ fn main() -> Result<()> {
             let above = at(corners[0] + Vec3::Z * ABOVE);
             let around = corners.iter().chain(&corners[..1]).map(|&c| at(c));
             ToolPath {
-                world: k as u32,
+                world: WorldId(k),
                 start: home.clone(),
-                hand: 0,
+                hand: Hand(0),
                 waypoints: [above]
                     .into_iter()
                     .chain(around)
@@ -132,7 +132,7 @@ fn main() -> Result<()> {
     );
 
     let speed = HandSpeed {
-        hand: 0,
+        hand: Hand(0),
         linear: 0.15,
         angular: 1.0,
         near: None,
@@ -151,7 +151,7 @@ fn main() -> Result<()> {
         let positions: Vec<&[f32]> = samples.positions.chunks(robot.dof()).collect();
         let tip: Vec<[f32; 3]> = positions
             .iter()
-            .map(|q| robot.ee_pose(q, 0).position.to_array())
+            .map(|q| robot.ee_pose(q, Hand(0)).position.to_array())
             .collect();
         drawings.push(serde_json::json!({
             "corners": shapes[k].iter().map(|c| c.to_array()).collect::<Vec<_>>(),

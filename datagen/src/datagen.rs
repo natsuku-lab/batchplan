@@ -5,9 +5,10 @@ use std::f32::consts::PI;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    Clearance, Device, HandSpeed, Held, IkOptions, IkProblem, JointTrajectory, Near, Obstacle,
-    Pick, Place, PlanOptions, PlanProblem, PlanResult, Pose, Release, Robot, Solved, TaskOptions,
-    TaskPlan, TaskResult, ToolPath, Touch, Trajectory, World, Worlds, ik, task, tool_path, trajopt,
+    Clearance, Device, Hand, HandSpeed, Held, IkOptions, IkProblem, JointTrajectory, Near,
+    Obstacle, ObstacleId, Pick, Place, PlanOptions, PlanProblem, PlanResult, Pose, Release, Robot,
+    Solved, TaskOptions, TaskPlan, TaskResult, ToolPath, Touch, Trajectory, World, WorldId, Worlds,
+    ik, task, tool_path, trajopt,
 };
 use glam::{Mat3, Quat, Vec3};
 use rayon::prelude::*;
@@ -80,7 +81,10 @@ pub fn recovery_problems(
                         .clamp(robot.bounds(j)[0], robot.bounds(j)[1])
                 })
                 .collect();
-            let next = PlanProblem::new(problem.world, start, problem.goal.clone());
+            let next = PlanProblem {
+                world: problem.world,
+                ..PlanProblem::new(start, problem.goal.clone())
+            };
             candidates.push(Recovery {
                 parent,
                 phase,
@@ -92,7 +96,7 @@ pub fn recovery_problems(
         .iter()
         .flat_map(|c| c.problem.start.iter().copied())
         .collect();
-    let item_world: Vec<u32> = candidates.iter().map(|c| c.problem.world).collect();
+    let item_world: Vec<WorldId> = candidates.iter().map(|c| c.problem.world).collect();
     let clear = device.clearance(worlds, &item_world, &starts)?;
     Ok(candidates
         .into_iter()
@@ -176,7 +180,7 @@ pub fn reset_states(
                 let f = (0..t.len()).rev().find(|&f| holding(f) == [h])?;
                 Some(
                     robot
-                        .ee_pose(&t.positions[f * n..(f + 1) * n], h)
+                        .ee_pose(&t.positions[f * n..(f + 1) * n], Hand(h))
                         .inverse()
                         .mul_pose(c.poses[f]),
                 )
@@ -191,22 +195,22 @@ pub fn reset_states(
                     (at[j] + o.sigma * rng.normal()).clamp(robot.bounds(j)[0], robot.bounds(j)[1])
                 })
                 .collect();
-            let mut world = worlds[d.world as usize].clone();
+            let mut world = worlds[d.world.0].clone();
             let mut held = None;
             let carried = match &d.carried {
                 None => None,
                 Some(c) => {
                     let pose = match holding(f)[..] {
                         [] => {
-                            world.obstacles[c.obstacle] =
-                                world.obstacles[c.obstacle].placed(c.poses[f]);
+                            world.obstacles[c.obstacle.0] =
+                                world.obstacles[c.obstacle.0].placed(c.poses[f]);
                             c.poses[f]
                         }
                         [h] => {
                             let in_hand = grips[h].expect("the hand holds it alone at this sample");
                             let object = world.remove(c.obstacle)?;
                             held = Some((h, object.placed(in_hand)));
-                            robot.ee_pose(&q, h).mul_pose(in_hand)
+                            robot.ee_pose(&q, Hand(h)).mul_pose(in_hand)
                         }
                         _ => continue,
                     };
@@ -256,7 +260,7 @@ pub fn reset_states(
                 // Held as every call holds it, free to touch the hand's links; fitted once per
                 // shape on the device, wherever the hand holds it.
                 let held = Held {
-                    hand: h,
+                    hand: Hand(h),
                     object: object.placed(Pose::IDENTITY),
                     grasp: object.pose().inverse(),
                     parts: vec![],
@@ -271,7 +275,7 @@ pub fn reset_states(
                 &holder
             }
         };
-        let item_world: Vec<u32> = members.iter().map(|&i| i as u32).collect();
+        let item_world: Vec<WorldId> = members.iter().map(|&i| WorldId(i)).collect();
         let q: Vec<f32> = members
             .iter()
             .flat_map(|&i| states[i].0.trajectory.positions.iter().copied())
@@ -346,7 +350,7 @@ pub struct Demonstration {
     /// How the episode starts.
     pub origin: Origin,
     /// The world the episode happens in.
-    pub world: u32,
+    pub world: WorldId,
     /// What the episode does, in words; exporters index the distinct tasks.
     pub task: String,
     /// The pose the episode drives toward: the IK frame's for a reach, the object's for
@@ -364,8 +368,8 @@ pub struct Demonstration {
 /// (the obstacle's own frame: centre and rotation) at each sample.
 #[derive(Clone, Debug)]
 pub struct Carried {
-    /// Its index among the world's obstacles.
-    pub obstacle: usize,
+    /// The obstacle of the world it is.
+    pub obstacle: ObstacleId,
     /// Its pose at each sample of the trajectory.
     pub poses: Vec<Pose>,
 }
@@ -447,7 +451,7 @@ pub fn demonstrations(
                 .collect::<Vec<_>>()
         })
         .collect();
-    let item_world: Vec<u32> = goals.iter().map(|g| g.world).collect();
+    let item_world: Vec<WorldId> = goals.iter().map(|g| g.world).collect();
     let start_clear = device.clearance(worlds, &item_world, &starts)?;
     let colliding = (0..goals.len()).filter(|&g| !free(start_clear[g]));
     for g in colliding {
@@ -460,7 +464,10 @@ pub fn demonstrations(
             let start = starts[s.index * n..(s.index + 1) * n].to_vec();
             (
                 s.index,
-                PlanProblem::new(s.problem.world, start, s.solution),
+                PlanProblem {
+                    world: s.problem.world,
+                    ..PlanProblem::new(start, s.solution)
+                },
             )
         })
         .unzip();
@@ -526,9 +533,9 @@ pub(crate) fn check_demos(robot: &Robot, worlds: &[World], demos: &[Demonstratio
     for (i, d) in demos.iter().enumerate() {
         let t = &d.trajectory;
         ensure_input!(
-            (d.world as usize) < worlds.len(),
+            d.world.0 < worlds.len(),
             "demonstration {i} is in world {}, past the end",
-            d.world
+            d.world.0
         );
         ensure_input!(
             t.dof == robot.dof(),
@@ -549,11 +556,11 @@ pub(crate) fn check_demos(robot: &Robot, worlds: &[World], demos: &[Demonstratio
             "demonstration {i} needs a gripper opening in [0, 1] per hand per sample"
         );
         if let Some(c) = &d.carried {
-            let obstacles = worlds[d.world as usize].obstacles.len();
+            let obstacles = worlds[d.world.0].obstacles.len();
             ensure_input!(
-                c.obstacle < obstacles,
+                c.obstacle.0 < obstacles,
                 "demonstration {i} carries obstacle {} of {obstacles}",
-                c.obstacle
+                c.obstacle.0
             );
             ensure_input!(
                 c.poses.len() == t.len(),
@@ -571,14 +578,14 @@ pub(crate) fn check_demos(robot: &Robot, worlds: &[World], demos: &[Demonstratio
 #[derive(Clone, Debug)]
 pub struct PickPlace {
     /// The world holding the object.
-    pub world: u32,
-    /// The object's index among the world's obstacles: a cuboid.
-    pub object: usize,
+    pub world: WorldId,
+    /// The object, one of the world's obstacles: a cuboid.
+    pub object: ObstacleId,
     /// Where the object's centre and rotation end up, or turned onto itself about its z axis.
     pub place: Pose,
-    /// Obstacles the object rests on where it lies and where it is set down, by index in the
-    /// world: it may touch them as it is lifted off and as it is set down.
-    pub support: Vec<usize>,
+    /// Obstacles of the world the object rests on where it lies and where it is set down: it may
+    /// touch them as it is lifted off and as it is set down.
+    pub support: Vec<ObstacleId>,
 }
 
 /// How [`pick_and_place`] and [`handover`] grasp, move and time their episodes.
@@ -652,7 +659,7 @@ pub fn pick_and_place(
     let robot = device.robot();
     let (n, hands) = (robot.dof(), robot.hands());
     check_episodes(o)?;
-    let arm = Arm::of(robot, 0);
+    let arm = Arm::of(robot, Hand(0));
     let mut objects = vec![];
     let mut picks = vec![];
     for (i, t) in tasks.iter().enumerate() {
@@ -666,7 +673,7 @@ pub fn pick_and_place(
         picks.push(pick_up(
             t.world,
             robot.default_q(),
-            0,
+            Hand(0),
             t.object,
             grasp,
             &t.support,
@@ -690,7 +697,7 @@ pub fn pick_and_place(
         let t = &tasks[i];
         let held = up.held.clone().expect("a pick holds what it picked up");
         places.push(set_down(
-            i,
+            WorldId(i),
             up.end(),
             None,
             held,
@@ -753,7 +760,7 @@ pub fn pick_and_place(
             .grasp
             .inverse();
         let q = |f: usize| &episode.trajectory.positions[f * n..(f + 1) * n];
-        let carried = |f: usize| robot.ee_pose(q(f), 0).mul_pose(in_hand);
+        let carried = |f: usize| robot.ee_pose(q(f), Hand(0)).mul_pose(in_hand);
         let set_down = carried(released - 1);
         let poses = (0..episode.len())
             .map(|f| match f {
@@ -786,21 +793,21 @@ pub fn pick_and_place(
 #[derive(Clone, Debug)]
 pub struct Handover {
     /// The world holding the object.
-    pub world: u32,
-    /// The object's index among the world's obstacles: a cuboid.
-    pub object: usize,
+    pub world: WorldId,
+    /// The object, one of the world's obstacles: a cuboid.
+    pub object: ObstacleId,
     /// The hand that picks the object up.
-    pub from: usize,
+    pub from: Hand,
     /// The hand that takes it and sets it down.
-    pub to: usize,
+    pub to: Hand,
     /// Where the object is handed over (its centre and rotation), held by both hands.
     pub meet: Pose,
     /// Where the taker sets it down (its centre and rotation), or turned onto itself about its z
     /// axis where it cannot set it down so.
     pub place: Pose,
-    /// Obstacles the object rests on where it lies and where it is set down, by index in the
-    /// world: it may touch them as it is lifted off and as it is set down.
-    pub support: Vec<usize>,
+    /// Obstacles of the world the object rests on where it lies and where it is set down: it may
+    /// touch them as it is lifted off and as it is set down.
+    pub support: Vec<ObstacleId>,
 }
 
 /// How far along the longer side, as a fraction of its half length, each hand holds the object.
@@ -841,7 +848,7 @@ pub fn handover(
     let robot = device.robot();
     let (n, hands) = (robot.dof(), robot.hands());
     check_episodes(o)?;
-    let arms: Vec<Arm> = (0..hands).map(|h| Arm::of(robot, h)).collect();
+    let arms: Vec<Arm> = (0..hands).map(|h| Arm::of(robot, Hand(h))).collect();
     let home = robot.default_q().to_vec();
     // Per task: the object where it lies, the giver's pick, and the taker's grasp in the object's
     // frame.
@@ -850,10 +857,10 @@ pub fn handover(
     let mut takes = vec![];
     for (i, t) in tasks.iter().enumerate() {
         ensure_input!(
-            t.from < hands && t.to < hands && t.from != t.to,
+            t.from.0 < hands && t.to.0 < hands && t.from != t.to,
             "task {i}: hands {} and {} of {hands}: a handover needs two different hands",
-            t.from,
-            t.to
+            t.from.0,
+            t.to.0
         );
         let (object, half) = cuboid(worlds, i, t.world, t.object, o)?;
         ensure_input!(
@@ -865,14 +872,14 @@ pub fn handover(
         // The end toward each arm at `meet`: the giver's in the object's frame.
         let long = if half.x <= half.y { Vec3::Y } else { Vec3::X };
         let toward = (t.meet.rotation * long)
-            .dot(arms[t.from].base - t.meet.position)
+            .dot(arms[t.from.0].base - t.meet.position)
             .signum();
         let along = toward * HANDOVER_GRIP * half.x.max(half.y);
-        let giver = top_down(object, half, o.grasp_depth, along, &arms[t.from]);
+        let giver = top_down(object, half, o.grasp_depth, along, &arms[t.from.0]);
         picks.push(pick_up(
             t.world, &home, t.from, t.object, giver, &t.support, o,
         ));
-        takes.push(top_down(t.meet, half, o.grasp_depth, -along, &arms[t.to]));
+        takes.push(top_down(t.meet, half, o.grasp_depth, -along, &arms[t.to.0]));
         objects.push(object);
     }
     let uploaded = device.upload(worlds)?;
@@ -890,7 +897,7 @@ pub fn handover(
         /// The giver's grasp in the object's frame.
         giver: Pose,
         /// Its world while the object stands at the meeting pose.
-        standing: u32,
+        standing: WorldId,
         /// Both arms to the meeting pose, then the taker in and the giver off, as control points.
         meet: Vec<f32>,
         take: Vec<f32>,
@@ -910,7 +917,7 @@ pub fn handover(
                 task,
                 up,
                 giver,
-                standing: 0,
+                standing: WorldId(0),
                 meet: vec![],
                 take: vec![],
                 leave: vec![],
@@ -924,10 +931,10 @@ pub fn handover(
         .map(|e| {
             let t = &tasks[e.task];
             let mut targets = vec![None; hands];
-            targets[t.from] = Some(t.meet.mul_pose(e.giver));
-            targets[t.to] = Some(behind(t.meet.mul_pose(takes[e.task]), o.approach));
+            targets[t.from.0] = Some(t.meet.mul_pose(e.giver));
+            targets[t.to.0] = Some(behind(t.meet.mul_pose(takes[e.task]), o.approach));
             IkProblem {
-                world: e.task as u32,
+                world: WorldId(e.task),
                 targets,
                 seed: Some(e.up.end().to_vec()),
                 hold: vec![],
@@ -950,7 +957,8 @@ pub fn handover(
         .iter()
         .map(|e| PlanProblem {
             holding: Some(e.up.held.clone().expect("a pick holds what it picked up")),
-            ..PlanProblem::new(e.task as u32, e.up.end(), e.meet.as_slice())
+            world: WorldId(e.task),
+            ..PlanProblem::new(e.up.end(), e.meet.as_slice())
         })
         .collect();
     let mut planned = vec![false; going.len()];
@@ -971,13 +979,14 @@ pub fn handover(
             .mul_pose(e.giver.inverse());
         let mut w = clear_worlds[e.task].clone();
         w.obstacles
-            .push(worlds[t.world as usize].obstacles[t.object].placed(at));
+            .push(worlds[t.world.0].obstacles[t.object.0].placed(at));
         let links = robot
             .hand_links(t.from)
             .into_iter()
             .chain(fingers(robot, t.to));
-        w.touch.push(Touch::new(w.obstacles.len() - 1, links));
-        e.standing = standing.len() as u32;
+        w.touch
+            .push(Touch::new(ObstacleId(w.obstacles.len() - 1), links));
+        e.standing = WorldId(standing.len());
         standing.push(w);
     }
     let standing = device.upload(&standing)?;
@@ -989,11 +998,12 @@ pub fn handover(
             .map(|(path, fraction)| (fraction == 1.0 && !path.is_empty()).then_some(path))
             .collect())
     };
-    let path = |e: &Exchange, hand: usize, start: &[f32], to: Pose| {
-        ToolPath::new(e.standing, start, hand, vec![to])
+    let path = |e: &Exchange, hand: Hand, start: &[f32], to: Pose| ToolPath {
+        world: e.standing,
+        ..ToolPath::new(start, hand, vec![to])
     };
     let taking = going.iter().map(|e| {
-        let object = standing[e.standing as usize]
+        let object = standing[e.standing.0]
             .obstacles
             .last()
             .expect("the object stands there")
@@ -1035,13 +1045,13 @@ pub fn handover(
                 locked: Default::default(),
                 spheres: Default::default(),
                 hand: t.to,
-                object: worlds[t.world as usize].obstacles[t.object].placed(Pose::IDENTITY),
+                object: worlds[t.world.0].obstacles[t.object.0].placed(Pose::IDENTITY),
                 grasp: takes[e.task],
                 payload: None,
             };
             let start = last(&e.leave, n);
             set_down(
-                e.task,
+                WorldId(e.task),
                 start,
                 Some(&home),
                 held,
@@ -1069,7 +1079,7 @@ pub fn handover(
     // scale drawn in order and sampled on the device's threads.
     // The cap on the exchange's straight moves; with `tool_speed_near`, it holds near hand
     // `hand`'s position at `q`.
-    let speed = |hand: usize, q: &[f32]| HandSpeed {
+    let speed = |hand: Hand, q: &[f32]| HandSpeed {
         hand,
         linear: o.task.tool_speed,
         angular: f32::INFINITY,
@@ -1125,9 +1135,9 @@ pub fn handover(
         let grippers = |giver: f32, taker: f32| -> Vec<f32> {
             (0..hands)
                 .map(|h| {
-                    if h == t.from {
+                    if h == t.from.0 {
                         giver
-                    } else if h == t.to {
+                    } else if h == t.to.0 {
                         taker
                     } else {
                         1.0
@@ -1188,10 +1198,10 @@ pub fn handover(
 
 /// "Pass the box from the left hand to the right hand and put it down.", the hands named after
 /// their parts' prefixes, else numbered.
-fn describe_handover(robot: &Robot, from: usize, to: usize) -> String {
-    let name = |h: usize| match hand_prefix(robot, h) {
+fn describe_handover(robot: &Robot, from: Hand, to: Hand) -> String {
+    let name = |h: Hand| match hand_prefix(robot, h) {
         Some(prefix) => format!("the {} hand", prefix.trim_end_matches(['_', '/', '-', '.'])),
-        None => format!("hand {h}"),
+        None => format!("hand {}", h.0),
     };
     format!(
         "Pass the box from {} to {} and put it down.",
@@ -1258,12 +1268,12 @@ fn check_episodes(o: &PickPlaceOptions) -> Result<()> {
 fn cuboid(
     worlds: &[World],
     i: usize,
-    world: u32,
-    object: usize,
+    WorldId(world): WorldId,
+    ObstacleId(object): ObstacleId,
     o: &PickPlaceOptions,
 ) -> Result<(Pose, Vec3)> {
     let w = worlds
-        .get(world as usize)
+        .get(world)
         .ok_or_else(|| input!("task {i}: world {world} of {}", worlds.len()))?;
     let Some(&Obstacle::Cuboid {
         center,
@@ -1365,20 +1375,21 @@ fn turned_poses(place: &Place) -> Option<Place> {
 /// Hand `hand` picking up obstacle `object` of world `world` from `start` by `grasp`, moving in and
 /// lifting `o.approach`, off `support`.
 fn pick_up(
-    world: u32,
+    world: WorldId,
     start: &[f32],
-    hand: usize,
-    object: usize,
+    hand: Hand,
+    object: ObstacleId,
     grasp: Pose,
-    support: &[usize],
+    support: &[ObstacleId],
     o: &PickPlaceOptions,
 ) -> Pick {
     Pick {
+        world,
         hand,
         approach: o.approach,
         lift: Vec3::Z * o.approach,
         support: support.to_vec(),
-        ..Pick::new(world, start, object, vec![grasp])
+        ..Pick::new(start, object, vec![grasp])
     }
 }
 
@@ -1390,30 +1401,36 @@ fn pick_up(
     reason = "the two generators set down alike from their own tasks"
 )]
 fn set_down(
-    world: usize,
+    world: WorldId,
     start: &[f32],
     idle: Option<&[f32]>,
     held: Held,
     pose: Pose,
-    object: usize,
-    support: &[usize],
+    object: ObstacleId,
+    support: &[ObstacleId],
     o: &PickPlaceOptions,
 ) -> Place {
-    let renumbered = support.iter().map(|&s| if s > object { s - 1 } else { s });
+    let renumbered = support
+        .iter()
+        .map(|&s| if s > object { ObstacleId(s.0 - 1) } else { s });
     Place {
+        world,
         idle: idle.map(<[f32]>::to_vec),
         lower: Vec3::Z * -o.approach,
         retreat: o.approach,
         support: renumbered.collect(),
-        ..Place::new(world as u32, start, held, vec![pose])
+        ..Place::new(start, held, vec![pose])
     }
 }
 
 /// Each task's world (`(world, object)`) without its object.
-fn without(worlds: &[World], tasks: impl Iterator<Item = (u32, usize)>) -> Result<Vec<World>> {
+fn without(
+    worlds: &[World],
+    tasks: impl Iterator<Item = (WorldId, ObstacleId)>,
+) -> Result<Vec<World>> {
     tasks
         .map(|(world, object)| {
-            let mut w = worlds[world as usize].clone();
+            let mut w = worlds[world.0].clone();
             w.remove(object)?;
             Ok(w)
         })
@@ -1434,7 +1451,7 @@ struct Arm {
 }
 
 impl Arm {
-    fn of(robot: &Robot, hand: usize) -> Self {
+    fn of(robot: &Robot, hand: Hand) -> Self {
         let q = robot.default_q();
         let base = robot.hand_chain(hand).first().map_or(Vec3::ZERO, |link| {
             let pose = robot.link_pose(q, link);
@@ -1456,7 +1473,7 @@ fn behind(pose: Pose, distance: f32) -> Pose {
 
 /// The links of hand `hand` that may touch what it grasps: its fingers, or the whole hand if it
 /// has none.
-fn fingers(robot: &Robot, hand: usize) -> Vec<&str> {
+fn fingers(robot: &Robot, hand: Hand) -> Vec<&str> {
     let fingers = robot.finger_links(hand);
     if fingers.is_empty() {
         robot.hand_links(hand)
@@ -1466,7 +1483,7 @@ fn fingers(robot: &Robot, hand: usize) -> Vec<&str> {
 }
 
 /// The prefix of the part hand `hand`'s frame belongs to (`left_`), on a robot made of parts.
-pub(crate) fn hand_prefix(robot: &Robot, hand: usize) -> Option<&str> {
+pub(crate) fn hand_prefix(robot: &Robot, hand: Hand) -> Option<&str> {
     let frame = robot.ee_link(hand);
     robot
         .parts()
@@ -1588,7 +1605,8 @@ mod tests {
     use std::collections::{BTreeSet, HashMap};
 
     use batchplan::{
-        CollisionModel, Contact, Device, Obstacle, Pick, Pose, Robot, RobotOptions, World,
+        CollisionModel, Contact, Device, Hand, Obstacle, ObstacleId, Pick, Pose, Robot,
+        RobotOptions, World,
     };
     use glam::Vec3;
 
@@ -1631,7 +1649,7 @@ mod tests {
             // The hand at its ready pose, its palm and fingers sunk whole in a box; the pick goes
             // there without a transit, so the box is checked from the grasp on.
             let q = robot.default_q();
-            let grasp = robot.ee_pose(q, 0);
+            let grasp = robot.ee_pose(q, Hand(0));
             let palm = robot.link_pose(q, "panda_hand").expect("the palm");
             let center = 0.5 * (palm.position + grasp.position);
             let object = Obstacle::cuboid(center, Vec3::splat(0.12));
@@ -1643,7 +1661,7 @@ mod tests {
             let held_at = Pose::new(grasp.position - center, grasp.rotation);
             let pick = Pick {
                 transit: false,
-                ..Pick::new(0, q, 0, vec![held_at])
+                ..Pick::new(q, ObstacleId(0), vec![held_at])
             };
             let result = batchplan::pick(&device, &worlds, &[pick], &Default::default());
             // What a stopped pick found colliding with the box; nothing where it got through.
@@ -1651,7 +1669,7 @@ mod tests {
                 Ok(_) => vec![],
                 Err(failure) => failure.candidates[0].contacts.clone(),
             };
-            let hand: BTreeSet<&str> = robot.hand_links(0).into_iter().collect();
+            let hand: BTreeSet<&str> = robot.hand_links(Hand(0)).into_iter().collect();
             #[expect(
                 clippy::wildcard_enum_match_arm,
                 reason = "`Contact` is non-exhaustive: a match on it outside its crate needs a wildcard"
@@ -1660,13 +1678,15 @@ mod tests {
                 .iter()
                 .filter_map(|c| match c {
                     Contact::World {
-                        link, obstacle: 0, ..
+                        link,
+                        obstacle: ObstacleId(0),
+                        ..
                     } => Some(link.as_str()).filter(|link| hand.contains(link)),
                     _ => None,
                 })
                 .collect();
             let touching: BTreeSet<&str> = &(&hand & &sphered) - &colliding;
-            let copy: BTreeSet<&str> = fingers(&robot, 0).into_iter().collect();
+            let copy: BTreeSet<&str> = fingers(&robot, Hand(0)).into_iter().collect();
             assert_eq!(
                 colliding.is_empty(),
                 named.is_some(),

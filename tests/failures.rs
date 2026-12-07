@@ -10,19 +10,19 @@ use std::time::Duration;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionModel, CollisionWeights, Contact, Device, Goal, HandConstraint, IkFailure, IkOptions,
-    IkProblem, Obstacle, PlanFailure, PlanOptions, PlanProblem, Pose, Robot, RobotOptions,
-    RrtOptions, StartMotion, World,
+    CollisionModel, CollisionWeights, Contact, Device, Goal, Hand, HandConstraint, IkFailure,
+    IkOptions, IkProblem, Obstacle, ObstacleId, PlanFailure, PlanOptions, PlanProblem, Pose, Robot,
+    RobotOptions, RrtOptions, StartMotion, World, WorldId,
 };
 use glam::{Quat, Vec3};
 
 /// A box around the hand at configuration `q`.
 fn around_hand(robot: &Robot, q: &[f32]) -> Obstacle {
-    Obstacle::cuboid(robot.ee_pose(q, 0).position, Vec3::splat(0.05))
+    Obstacle::cuboid(robot.ee_pose(q, Hand(0)).position, Vec3::splat(0.05))
 }
 
 /// Whether `contacts` all collide and one of them is the hand's `panda_hand` link in `obstacle`.
-fn hand_in(contacts: &[Contact], obstacle: usize) -> bool {
+fn hand_in(contacts: &[Contact], obstacle: ObstacleId) -> bool {
     contacts.iter().all(|c| c.distance() < 0.0)
         && contacts.iter().any(|c| {
             matches!(c, Contact::World { link, obstacle: o, .. } if link == "panda_hand" && *o == obstacle)
@@ -41,9 +41,15 @@ fn plans_say_which_end_collides_and_with_what() {
         World::default(),
     ];
     let problems = [
-        PlanProblem::new(0, start.clone(), goal.clone()),
-        PlanProblem::new(1, start.clone(), goal.clone()),
-        PlanProblem::new(2, start, goal),
+        PlanProblem::new(start.clone(), goal.clone()),
+        PlanProblem {
+            world: WorldId(1),
+            ..PlanProblem::new(start.clone(), goal.clone())
+        },
+        PlanProblem {
+            world: WorldId(2),
+            ..PlanProblem::new(start, goal)
+        },
     ];
     let mut failures = None;
     for d in common::devices(&robot) {
@@ -51,12 +57,12 @@ fn plans_say_which_end_collides_and_with_what() {
         let result = batchplan::plan(&d, &worlds, &problems, &PlanOptions::default()).unwrap();
         let name = d.name();
         assert!(
-            matches!(&result.failures[0], Some(PlanFailure::StartCollides { contacts }) if hand_in(contacts, 0)),
+            matches!(&result.failures[0], Some(PlanFailure::StartCollides { contacts }) if hand_in(contacts, ObstacleId(0))),
             "{name}: {:?}",
             result.failures[0]
         );
         assert!(
-            matches!(&result.failures[1], Some(PlanFailure::GoalCollides { contacts }) if hand_in(contacts, 0)),
+            matches!(&result.failures[1], Some(PlanFailure::GoalCollides { contacts }) if hand_in(contacts, ObstacleId(0))),
             "{name}: {:?}",
             result.failures[1]
         );
@@ -140,7 +146,7 @@ fn plans_say_whether_the_search_the_spline_or_the_time_ran_out() {
     let worlds = device.upload(&[World::new(vec![ball])]).unwrap();
     let free = |q: &[f32]| {
         device
-            .evaluate(&worlds, &[0], q, &CollisionWeights::NONE)
+            .evaluate(&worlds, &[WorldId(0)], q, &CollisionWeights::NONE)
             .unwrap()
             .collision_free(0)
     };
@@ -157,7 +163,7 @@ fn plans_say_whether_the_search_the_spline_or_the_time_ran_out() {
             velocity,
             acceleration: vec![0.0; slowed.dof()],
         }),
-        ..PlanProblem::new(0, start, goal)
+        ..PlanProblem::new(start, goal)
     };
     let result = batchplan::plan(&device, &worlds, &[moving], &PlanOptions::default()).unwrap();
     assert_eq!(result.failures[0], Some(PlanFailure::NoSpline));
@@ -166,7 +172,7 @@ fn plans_say_whether_the_search_the_spline_or_the_time_ran_out() {
 #[test]
 fn ik_tells_a_pose_out_of_reach_from_one_reached_only_in_collision() {
     let robot = common::panda().unwrap();
-    let reachable = robot.ee_pose(robot.default_q(), 0);
+    let reachable = robot.ee_pose(robot.default_q(), Hand(0));
     let far = Pose::new(Vec3::new(2.0, 0.0, 0.5), reachable.rotation);
     let mut rng = Rng::new(9);
     // Balls in the hand's way at random reachable poses: some poses collide deep enough that the
@@ -176,15 +182,21 @@ fn ik_tells_a_pose_out_of_reach_from_one_reached_only_in_collision() {
         World::new(vec![around_hand(&robot, robot.default_q())]),
     ];
     let mut problems = vec![
-        IkProblem::new(0, reachable),
-        IkProblem::new(0, far),
-        IkProblem::new(1, reachable),
+        IkProblem::new(reachable),
+        IkProblem::new(far),
+        IkProblem {
+            world: WorldId(1),
+            ..IkProblem::new(reachable)
+        },
     ];
     for _ in 0..200 {
         let world = common::tabletop(&mut rng);
         let target = common::grasp_target(&world, &mut rng);
         let ball = Obstacle::sphere(target.position + Vec3::Z * rng.range(0.0, 0.15), 0.06);
-        problems.push(IkProblem::new(scene.len() as u32, target));
+        problems.push(IkProblem {
+            world: WorldId(scene.len()),
+            ..IkProblem::new(target)
+        });
         scene.push(World::new(vec![ball]));
     }
     let o = IkOptions::default();
@@ -200,7 +212,7 @@ fn ik_tells_a_pose_out_of_reach_from_one_reached_only_in_collision() {
             failures[1]
         );
         assert!(
-            matches!(&failures[2], Some(IkFailure::Collides { contacts }) if hand_in(contacts, 0)),
+            matches!(&failures[2], Some(IkFailure::Collides { contacts }) if hand_in(contacts, ObstacleId(0))),
             "{name}: {:?}",
             failures[2]
         );
@@ -243,20 +255,20 @@ fn a_free_solution_found_without_the_push_can_end_a_plan() {
         },
     )
     .unwrap();
-    let target = robot.ee_pose(&[0.0], 0);
+    let target = robot.ee_pose(&[0.0], Hand(0));
     let start = vec![-0.02];
-    let to = PlanProblem::new(0, start.clone(), target);
+    let to = PlanProblem::new(start.clone(), target);
     let kept = PlanProblem {
         constraints: vec![HandConstraint {
             position: Vec3::new(0.001, f32::INFINITY, f32::INFINITY),
-            ..HandConstraint::new(0, robot.ee_pose(&start, 0))
+            ..HandConstraint::new(Hand(0), robot.ee_pose(&start, Hand(0)))
         }],
         ..to.clone()
     };
     let goals = [to, kept];
     let problem = IkProblem {
         seed: Some(start),
-        ..IkProblem::new(0, target)
+        ..IkProblem::new(target)
     };
     let o = IkOptions {
         seeds: 1,
@@ -347,13 +359,13 @@ fn a_pose_out_of_reach_names_the_hand_that_misses_and_by_how_far() {
         stretched[joint(format!("left_panda_joint{}", k + 1))] = value;
     }
     let shoulder = robot.link_pose(&stretched, "left_panda_link2").unwrap();
-    let reached = robot.ee_pose(&stretched, 0);
+    let reached = robot.ee_pose(&stretched, Hand(0));
     let out = (reached.position - shoulder.position).normalize();
     let far = Pose::new(reached.position + 0.3 * out, reached.rotation);
     // The right hand's pose and tool frame in each problem: where it is, then 32 poses IK reaches
     // with the right hand alone, drawn where random configurations of its arm put its hand.
     let tool = Pose::new(Vec3::new(0.0, 0.0, 0.1), Quat::from_rotation_z(0.5));
-    let mut rights = vec![(robot.ee_pose(&start, 1), None)];
+    let mut rights = vec![(robot.ee_pose(&start, Hand(1)), None)];
     let cpu = Device::cpu(&robot).unwrap();
     let empty = cpu.upload(&[World::default()]).unwrap();
     let mut rng = Rng::new(3);
@@ -366,12 +378,12 @@ fn a_pose_out_of_reach_names_the_hand_that_misses_and_by_how_far() {
             q[j] = rng.range(robot.lower()[j] + 0.1, robot.upper()[j] - 0.1);
         }
         let offset = (rights.len() % 2 == 0).then_some(tool);
-        let at = robot.ee_pose(&q, 1);
+        let at = robot.ee_pose(&q, Hand(1));
         let right = offset.map_or(at, |offset| at.mul_pose(offset));
         let alone = IkProblem {
             targets: vec![None, Some(right)],
             tool_offsets: vec![None, offset],
-            ..IkProblem::new(0, right)
+            ..IkProblem::new(right)
         };
         let solved = batchplan::solve_ik(&cpu, &empty, &[alone], &IkOptions::default()).unwrap();
         if solved.best(0).is_some() {
@@ -382,7 +394,7 @@ fn a_pose_out_of_reach_names_the_hand_that_misses_and_by_how_far() {
     let problems: Vec<PlanProblem> = (rights.iter())
         .map(|&(right, offset)| PlanProblem {
             tool_offsets: vec![None, offset],
-            ..PlanProblem::new(0, start.clone(), Goal::Poses(vec![Some(far), Some(right)]))
+            ..PlanProblem::new(start.clone(), Goal::Poses(vec![Some(far), Some(right)]))
         })
         .collect();
     for d in common::devices(&robot) {
@@ -394,7 +406,7 @@ fn a_pose_out_of_reach_names_the_hand_that_misses_and_by_how_far() {
             let Some(PlanFailure::GoalUnreachable { hands }) = failure else {
                 panic!("{name}: the left hand's pose is out of reach: {failure:?}");
             };
-            let named: Vec<(usize, Pose)> = hands.iter().map(|h| (h.hand, h.target)).collect();
+            let named: Vec<(usize, Pose)> = hands.iter().map(|h| (h.hand.0, h.target)).collect();
             assert_eq!(
                 named,
                 [(0, far), (1, right_at)],
@@ -452,7 +464,7 @@ fn a_hand_within_its_tolerances_at_a_seed_reads_converged() {
     let (left, slide, turn) = (joint("l_turn"), joint("r_slide"), joint("r_turn"));
     let mut corner = vec![0.0; robot.dof()];
     (corner[slide], corner[turn]) = (0.004, 0.02);
-    let right = robot.ee_pose(&vec![0.0; robot.dof()], 1);
+    let right = robot.ee_pose(&vec![0.0; robot.dof()], Hand(1));
     let o = IkOptions {
         iterations: 0,
         rotation_weight: 0.001,
@@ -468,13 +480,13 @@ fn a_hand_within_its_tolerances_at_a_seed_reads_converged() {
             IkProblem {
                 targets: vec![Some(far), Some(right)],
                 seed: Some(corner.clone()),
-                ..IkProblem::new(0, right)
+                ..IkProblem::new(right)
             }
         })
         .collect();
     let kept = HandConstraint {
         position: Vec3::new(0.0025, f32::INFINITY, f32::INFINITY),
-        ..HandConstraint::new(1, robot.ee_pose(&corner, 1))
+        ..HandConstraint::new(Hand(1), robot.ee_pose(&corner, Hand(1)))
     };
     // Each started at another turn of the left arm, which draws other seeds.
     let plans: Vec<PlanProblem> = (0..16)
@@ -483,7 +495,7 @@ fn a_hand_within_its_tolerances_at_a_seed_reads_converged() {
             start[left] = 0.05 * i as f32;
             PlanProblem {
                 constraints: vec![kept],
-                ..PlanProblem::new(0, start, Goal::Poses(vec![None, Some(right)]))
+                ..PlanProblem::new(start, Goal::Poses(vec![None, Some(right)]))
             }
         })
         .collect();
@@ -529,7 +541,7 @@ fn a_hand_within_its_tolerances_at_a_seed_reads_converged() {
         for failure in &planned.failures {
             assert!(
                 matches!(failure, Some(PlanFailure::GoalUnreachable { hands })
-                    if hands.len() == 1 && hands[0].hand == 1 && hands[0].converged),
+                    if hands.len() == 1 && hands[0].hand == Hand(1) && hands[0].converged),
                 "{name}: IK reaches the pose, and the constraint is what fails: {failure:?}"
             );
         }
@@ -594,7 +606,7 @@ fn an_unreachable_failure_leaves_a_hand_short() {
             Some(Pose::new(Vec3::new(0.3, 0.0015, 0.0), Quat::IDENTITY)),
         ],
         seed: Some(vec![0.0]),
-        ..IkProblem::new(0, Pose::IDENTITY)
+        ..IkProblem::new(Pose::IDENTITY)
     };
     for d in common::devices(&robot) {
         let name = d.name();
@@ -675,7 +687,7 @@ fn ik_meets_its_tolerances_at_the_tool() {
         let problem = IkProblem {
             seed: Some(start.clone()),
             tool_offsets: vec![Some(*offset)],
-            ..IkProblem::new(0, *target)
+            ..IkProblem::new(*target)
         };
         for d in common::devices(robot) {
             let name = d.name();
@@ -683,7 +695,7 @@ fn ik_meets_its_tolerances_at_the_tool() {
             let problems = std::slice::from_ref(&problem);
             let result = batchplan::solve_ik(&d, &worlds, problems, &o).unwrap();
             for k in 0..o.seeds {
-                let at = robot.ee_pose(result.solution(k), 0).mul_pose(*offset);
+                let at = robot.ee_pose(result.solution(k), Hand(0)).mul_pose(*offset);
                 let off = at.position.distance(target.position);
                 let turned = at.rotation.angle_between(target.rotation);
                 let position = result.position_error[k];
@@ -708,7 +720,7 @@ fn ik_meets_its_tolerances_at_the_tool() {
                 );
                 let to = PlanProblem {
                     tool_offsets: vec![Some(*offset)],
-                    ..PlanProblem::new(0, start.clone(), Goal::Poses(vec![Some(*target)]))
+                    ..PlanProblem::new(start.clone(), Goal::Poses(vec![Some(*target)]))
                 };
                 let planned = batchplan::plan(&d, &worlds, &[to], &PlanOptions::default());
                 let failure = &planned.unwrap().failures[0];

@@ -282,7 +282,7 @@ value_class! {
     /// still blocking deeper penetration, and positive values require extra standoff.
     Touch(batchplan::Touch) {
         /// The obstacle's index in `World.obstacles`.
-        obstacle: usize,
+        obstacle: batchplan::ObstacleId,
         /// Links of the robot, such as a hand's (`Robot.hand_links`).
         links: Vec<String>,
         /// Minimum allowed signed distance (meters), or `None` to ignore contact altogether.
@@ -298,8 +298,8 @@ value_class! {
         ) -> PyResult<Self> {
             let links = Vec::<String>::from_py(links)?;
             let touch = match clearance {
-                None => batchplan::Touch::new(obstacle, links),
-                Some(c) => batchplan::Touch::guarded(obstacle, links, c),
+                None => batchplan::Touch::new(batchplan::ObstacleId(obstacle), links),
+                Some(c) => batchplan::Touch::guarded(batchplan::ObstacleId(obstacle), links, c),
             };
             Ok(Self(touch))
         }
@@ -310,7 +310,7 @@ value_class! {
         #[staticmethod]
         fn guarded(obstacle: usize, links: &Bound<'_, PyAny>, clearance: f32) -> PyResult<Self> {
             Ok(Self(batchplan::Touch::guarded(
-                obstacle,
+                batchplan::ObstacleId(obstacle),
                 Vec::<String>::from_py(links)?,
                 clearance,
             )))
@@ -321,6 +321,7 @@ value_class! {
         /// takes it, for one hand in an upload.
         #[staticmethod]
         fn held(obstacle: usize, hand: usize) -> Self {
+            let (obstacle, hand) = (batchplan::ObstacleId(obstacle), batchplan::Hand(hand));
             Self(batchplan::Touch::held(obstacle, hand))
         }
 
@@ -328,6 +329,7 @@ value_class! {
         /// holds and obstacle `obstacle`, as `Touch.guarded` does for a robot link.
         #[staticmethod]
         fn held_guarded(obstacle: usize, hand: usize, clearance: f32) -> Self {
+            let (obstacle, hand) = (batchplan::ObstacleId(obstacle), batchplan::Hand(hand));
             Self(batchplan::Touch::held_guarded(obstacle, hand, clearance))
         }
 
@@ -432,7 +434,7 @@ value_class! {
 
         /// The indices of the obstacles named `name`, in order: empty where none is, and for `""`.
         fn named(&self, name: &str) -> Vec<usize> {
-            self.0.named(name)
+            self.0.named(name).into_iter().map(|obstacle| obstacle.0).collect()
         }
 
         /// A copy with `body`'s shapes added where its frame is at `pose`, named for the body
@@ -448,7 +450,7 @@ value_class! {
         /// it follow them down.
         fn without(&self, obstacle: usize) -> PyResult<Self> {
             let mut world = self.0.clone();
-            world.remove(obstacle).or_raise()?;
+            world.remove(batchplan::ObstacleId(obstacle)).or_raise()?;
             Ok(Self(world))
         }
 

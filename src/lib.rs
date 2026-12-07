@@ -21,7 +21,7 @@
 //! let device = Device::gpu(&robot)?;
 //! let worlds = device.upload(&[World::default()])?;
 //! let goal = vec![0.5, -1.2, 1.0, -1.4, -1.5, 0.3];
-//! let problems = vec![PlanProblem::new(0, robot.default_q(), goal)];
+//! let problems = vec![PlanProblem::new(robot.default_q(), goal)];
 //! let result = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default())?;
 //! println!("solved: {}", result.best(0).is_some());
 //! # Ok(())
@@ -166,7 +166,7 @@ pub use tool_path::{
 };
 #[cfg(feature = "plan")]
 pub use trajopt::{Goal, PlanFailure, PlanOptions, PlanProblem, PlanResult, plan};
-pub use types::{JointTrajectory, Pose, Screw, Solved, StartMotion};
+pub use types::{Hand, JointTrajectory, ObstacleId, Pose, Screw, Solved, StartMotion, WorldId};
 pub use world::{Body, Bounds, Distance, Obstacle, Touch, World};
 
 /// Compiles the code in the README and the guides under `docs/`.

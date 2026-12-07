@@ -13,7 +13,7 @@ use crate::held;
 use crate::rng::Rng;
 use crate::robot::Robot;
 use crate::sdf::{self, SdfGrid, SdfOptions};
-use crate::types::Pose;
+use crate::types::{Hand, ObstacleId, Pose};
 
 /// A solid shape a robot must not touch, in world coordinates (meters). Each is placed by its
 /// centre and, except for a sphere, a rotation that maps its own axes to the world's.
@@ -88,8 +88,8 @@ pub struct World {
 /// to a device that holds an object names its link.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Touch {
-    /// The obstacle's index in [`World::obstacles`].
-    pub obstacle: usize,
+    /// The obstacle.
+    pub obstacle: ObstacleId,
     /// Links of the robot, such as a hand's ([`Robot::hand_links`](crate::Robot::hand_links)).
     pub links: Vec<String>,
     /// Minimum allowed signed distance (meters) between `links` and `obstacle`, or `None` to
@@ -108,9 +108,10 @@ pub struct Touch {
 }
 
 impl Touch {
-    /// Lets `links` touch obstacle `obstacle` freely: `Touch::new(0, robot.hand_links(0))`.
+    /// Lets `links` touch obstacle `obstacle` freely:
+    /// `Touch::new(ObstacleId(0), robot.hand_links(Hand(0)))`.
     #[must_use]
-    pub fn new<S: Into<String>>(obstacle: usize, links: impl IntoIterator<Item = S>) -> Touch {
+    pub fn new<S: Into<String>>(obstacle: ObstacleId, links: impl IntoIterator<Item = S>) -> Touch {
         Touch {
             obstacle,
             links: links.into_iter().map(Into::into).collect(),
@@ -124,7 +125,7 @@ impl Touch {
     /// standoff.
     #[must_use]
     pub fn guarded<S: Into<String>>(
-        obstacle: usize,
+        obstacle: ObstacleId,
         links: impl IntoIterator<Item = S>,
         clearance: f32,
     ) -> Touch {
@@ -140,7 +141,7 @@ impl Touch {
     /// holds nothing takes it, for one hand in an upload; problems that hold nothing are checked
     /// as without it.
     #[must_use]
-    pub fn held(obstacle: usize, hand: usize) -> Touch {
+    pub fn held(obstacle: ObstacleId, hand: Hand) -> Touch {
         Touch {
             obstacle,
             links: vec![held::held_link(hand)],
@@ -151,7 +152,7 @@ impl Touch {
     /// Sets a per-pair minimum signed distance `clearance` (meters) between what hand `hand` holds
     /// and obstacle `obstacle`, as [`Touch::guarded`] does for a robot link.
     #[must_use]
-    pub fn held_guarded(obstacle: usize, hand: usize, clearance: f32) -> Touch {
+    pub fn held_guarded(obstacle: ObstacleId, hand: Hand, clearance: f32) -> Touch {
         Touch {
             obstacle,
             links: vec![held::held_link(hand)],
@@ -192,13 +193,13 @@ impl World {
         }
     }
 
-    /// The indices of the obstacles named `name`, in order: empty where none is, and for `""`,
-    /// which names nothing.
+    /// The obstacles named `name`, in order: empty where none is, and for `""`, which names
+    /// nothing.
     #[must_use]
-    pub fn named(&self, name: &str) -> Vec<usize> {
+    pub fn named(&self, name: &str) -> Vec<ObstacleId> {
         let names = self.names.iter().enumerate();
         let named = names.filter(|(_, n)| !name.is_empty() && *n == name);
-        named.map(|(k, _)| k).collect()
+        named.map(|(k, _)| ObstacleId(k)).collect()
     }
 
     /// Adds `body`'s shapes with its frame at `pose` ([`Body::at`]), named for the body: as a
@@ -214,15 +215,15 @@ impl World {
     /// Takes obstacle `obstacle` out of the world, as a hand picking it up does, and returns it.
     /// Its touches and its name go with it, and those of the obstacles after it follow them
     /// down.
-    pub fn remove(&mut self, obstacle: usize) -> Result<Obstacle> {
-        let count = self.obstacles.len();
+    pub fn remove(&mut self, obstacle: ObstacleId) -> Result<Obstacle> {
+        let (obstacle, count) = (obstacle.0, self.obstacles.len());
         if obstacle >= count {
             return Err(Error::Input(format!("obstacle {obstacle} of {count}")));
         }
-        self.touch.retain(|t| t.obstacle != obstacle);
+        self.touch.retain(|t| t.obstacle.0 != obstacle);
         for t in &mut self.touch {
-            if t.obstacle > obstacle {
-                t.obstacle -= 1;
+            if t.obstacle.0 > obstacle {
+                t.obstacle.0 -= 1;
             }
         }
         if obstacle < self.names.len() {
@@ -251,7 +252,9 @@ impl World {
             }));
         let allowed = |obstacle: usize, link: &str| {
             self.touch.iter().any(|t| {
-                t.obstacle == obstacle && t.clearance.is_none() && t.links.iter().any(|l| l == link)
+                t.obstacle.0 == obstacle
+                    && t.clearance.is_none()
+                    && t.links.iter().any(|l| l == link)
             })
         };
         // Per obstacle, the moving links with spheres that touch it in every sample so far.
@@ -284,7 +287,12 @@ impl World {
             .into_iter()
             .enumerate()
             .filter(|(_, links)| !links.is_empty())
-            .map(|(k, links)| Touch::new(k, links.into_iter().map(|l| robot.links[l].name.clone())))
+            .map(|(k, links)| {
+                Touch::new(
+                    ObstacleId(k),
+                    links.into_iter().map(|l| robot.links[l].name.clone()),
+                )
+            })
             .collect()
     }
 
@@ -327,10 +335,10 @@ impl World {
                 .map_err(|e| Error::Input(format!("obstacle {k}: {e}")))?;
         }
         for (k, t) in self.touch.iter().enumerate() {
-            if t.obstacle >= self.obstacles.len() {
+            if t.obstacle.0 >= self.obstacles.len() {
                 return Err(Error::Input(format!(
                     "touch {k}: obstacle {} of {}",
-                    t.obstacle,
+                    t.obstacle.0,
                     self.obstacles.len()
                 )));
             }
@@ -381,9 +389,9 @@ impl World {
                         ))
                     })?;
                 match t.clearance {
-                    None => bits[t.obstacle * words + link / 64] |= 1 << (link % 64),
+                    None => bits[t.obstacle.0 * words + link / 64] |= 1 << (link % 64),
                     Some(c) => {
-                        let slot = &mut guards[t.obstacle * links + link];
+                        let slot = &mut guards[t.obstacle.0 * links + link];
                         *slot = slot.min(c);
                     }
                 }
@@ -400,9 +408,9 @@ impl World {
     /// The hand whose held object the world's touches name ([`Touch::held`]) though `robot` holds
     /// nothing in it: one hand's at most, since what either holds is the same link after the
     /// robot's own.
-    pub(crate) fn held_touch(&self, robot: &Robot) -> Result<Option<usize>> {
+    pub(crate) fn held_touch(&self, robot: &Robot) -> Result<Option<Hand>> {
         let mut held = None;
-        for hand in 0..robot.hands() {
+        for hand in (0..robot.hands()).map(Hand) {
             let link = held::held_link(hand);
             let named = self.touch.iter().any(|t| t.links.contains(&link));
             if !named || robot.links.iter().any(|l| l.name == link) {
@@ -410,8 +418,9 @@ impl World {
             }
             if let Some(other) = held.replace(hand) {
                 return Err(Error::Input(format!(
-                    "touches name what hands {other} and {hand} hold: a world lets one hand's \
-                     held object touch obstacles, on a device that holds nothing"
+                    "touches name what hands {} and {} hold: a world lets one hand's held object \
+                     touch obstacles, on a device that holds nothing",
+                    other.0, hand.0
                 )));
             }
         }

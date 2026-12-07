@@ -16,7 +16,7 @@ use anyhow::Result;
 use batchplan::rng::Rng;
 use batchplan::{
     CollisionWeights, DepthImage, Device, IkOptions, IkProblem, Intrinsics, Obstacle, Occlusion,
-    PlanOptions, PlanProblem, Pose, SdfGrid, SdfOptions, Trajectory, World,
+    PlanOptions, PlanProblem, Pose, SdfGrid, SdfOptions, Trajectory, World, WorldId,
 };
 use glam::{Mat3, Quat, Vec3};
 use rayon::prelude::*;
@@ -105,12 +105,12 @@ fn main() -> Result<()> {
     let worlds = device.upload(&[observed])?;
     // Grasp targets clear of the true scene; some lie in space the camera cannot see.
     let goals: Vec<IkProblem> = (0..64)
-        .map(|_| IkProblem::new(0, common::grasp_target(&scene, &mut rng)))
+        .map(|_| IkProblem::new(common::grasp_target(&scene, &mut rng)))
         .collect();
     let ik = batchplan::solve_ik(&device, &worlds, &goals, &IkOptions::default())?;
     let problems: Vec<PlanProblem> = ik
         .solved()
-        .map(|s| PlanProblem::new(0, robot.default_q(), s.solution))
+        .map(|s| PlanProblem::new(robot.default_q(), s.solution))
         .collect();
     let result = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default())?;
     println!(
@@ -139,7 +139,7 @@ fn main() -> Result<()> {
         margin: 1.0,
         ..CollisionWeights::NONE
     };
-    let eval = cpu.evaluate(&truth, &vec![0; items], &samples, &exact)?;
+    let eval = cpu.evaluate(&truth, &vec![WorldId(0); items], &samples, &exact)?;
     for i in 0..items {
         worst = worst.min(eval.world_clearance[i]);
     }

@@ -15,8 +15,8 @@ use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 
 use batchplan::{
-    Device, HandGrasps, Held, Obstacle, Pick, PickBody, Place, Pose, RestOptions, RestProblem,
-    Surface, TaskOptions, World, Worlds,
+    Device, Hand, HandGrasps, Held, Obstacle, ObstacleId, Pick, PickBody, Place, Pose, RestOptions,
+    RestProblem, Surface, TaskOptions, World, Worlds,
 };
 use common::{
     EYE, Frame, MIDDLE, NEAR, NOISE, POT, arm, at_the_handles, block, can, devices,
@@ -230,10 +230,10 @@ fn picked(
     body: Option<PickBody>,
 ) -> Held {
     let pick = Pick {
-        hand,
+        hand: Hand(hand),
         body,
-        support: vec![0],
-        ..Pick::new(0, start, object, [grasp])
+        support: vec![ObstacleId(0)],
+        ..Pick::new(start, ObstacleId(object), [grasp])
     };
     let mut picked = batchplan::pick(device, worlds, &[pick], &TaskOptions::default());
     let plans = picked.as_mut().expect("a sound pick").outcomes.remove(0);
@@ -335,10 +335,10 @@ fn a_place_onto_what_a_hand_holds_is_planned_from_one_look() {
             .expect("a hold of a box")
             .expect("the plank's readings");
         let carried = robot
-            .ee_pose(&start, 0)
+            .ee_pose(&start, Hand(0))
             .mul_pose(holds_plank.grasp.inverse());
-        let toward_the_hand =
-            carried.rotation.inverse() * (robot.ee_pose(&start, 0).position - carried.position);
+        let toward_the_hand = carried.rotation.inverse()
+            * (robot.ee_pose(&start, Hand(0)).position - carried.position);
         let far_end =
             carried.position - carried.rotation * (toward_the_hand * Vec3::new(1.0, 1.0, 0.0));
         let problem = RestProblem {
@@ -380,7 +380,7 @@ fn a_place_onto_what_a_hand_holds_is_planned_from_one_look() {
         let worlds = device.upload(&[planned.world]).expect("a world");
         let place = Place {
             onto: Some(holds_plank.clone()),
-            ..Place::new(0, start.clone(), holds_cube.clone(), first)
+            ..Place::new(start.clone(), holds_cube.clone(), first)
         };
         let placed = batchplan::place(&device, &worlds, &[place], &TaskOptions::default());
         let plans = placed.expect("a sound place").outcomes.remove(0);
@@ -457,7 +457,12 @@ fn a_place_into_what_a_hand_holds_is_planned_from_one_look() {
             .expect("the tray's solids");
         let body = PickBody {
             shape: room_of(&tray.shape),
-            other_parts: parts.iter().copied().filter(|&k| k != wall).collect(),
+            other_parts: parts
+                .iter()
+                .copied()
+                .filter(|&k| k != wall)
+                .map(ObstacleId)
+                .collect(),
         };
         let grasp = obstacles[wall].pose().inverse().mul_pose(at_the_wall);
         let holds_tray = picked(&device, &worlds, &ready, (0, wall, grasp), Some(body));
@@ -494,7 +499,7 @@ fn a_place_into_what_a_hand_holds_is_planned_from_one_look() {
             .expect("the tray's readings");
         // Where the hold has the tray, and its foot's middle in the true tray.
         let carried = robot
-            .ee_pose(&start, 0)
+            .ee_pose(&start, Hand(0))
             .mul_pose(holds_tray.grasp.inverse());
         let foot = carried
             .mul_pose(room.inverse())
@@ -541,7 +546,7 @@ fn a_place_into_what_a_hand_holds_is_planned_from_one_look() {
         let worlds = device.upload(&[planned.world]).expect("a world");
         let place = Place {
             onto: Some(holds_tray.clone()),
-            ..Place::new(0, start.clone(), holds_cube.clone(), first)
+            ..Place::new(start.clone(), holds_cube.clone(), first)
         };
         let placed = batchplan::place(&device, &worlds, &[place], &TaskOptions::default());
         let plans = placed.expect("a sound place").outcomes.remove(0);
@@ -628,19 +633,19 @@ fn a_pot_two_hands_pick_by_its_handles_is_set_down_where_the_place_has_it() {
         let worlds = device.upload(std::slice::from_ref(&planned.world));
         let worlds = worlds.expect("a world");
         let index = |id: u32| match of_object(&planned, id)[..] {
-            [index] => index,
+            [index] => ObstacleId(index),
             ref several => panic!("{name}: object {id} is obstacles {several:?}"),
         };
-        let stood = planned.world.obstacles[index(first)].pose();
+        let stood = planned.world.obstacles[index(first).0].pose();
         let grasps = at_the_handles().map(|hand| stood.inverse().mul_pose(hand));
         let pick = Pick {
             parts: vec![index(body), index(second)],
             also: Some(HandGrasps {
-                hand: 1,
+                hand: Hand(1),
                 grasps: vec![grasps[1].into()],
             }),
-            support: vec![0],
-            ..Pick::new(0, ready.clone(), index(first), [grasps[0]])
+            support: vec![ObstacleId(0)],
+            ..Pick::new(ready.clone(), index(first), [grasps[0]])
         };
         let mut picked = batchplan::pick(&device, &worlds, &[pick], &TaskOptions::default());
         let plans = picked.as_mut().expect("a sound pick").outcomes.remove(0);
@@ -656,7 +661,7 @@ fn a_pot_two_hands_pick_by_its_handles_is_set_down_where_the_place_has_it() {
             held: held.clone(),
         };
         let holding = seen.memory.after(&[told]).expect("the pick told");
-        assert_eq!(holding.held(1), Some((first, &held)), "{name}");
+        assert_eq!(holding.held(Hand(1)), Some((first, &held)), "{name}");
 
         let start = plans[0].end();
         let step = Step {
@@ -665,10 +670,10 @@ fn a_pot_two_hands_pick_by_its_handles_is_set_down_where_the_place_has_it() {
         };
         let planned = holding.world(&device, &step).expect("a world");
         let worlds = device.upload(&[planned.world]).expect("a world");
-        let (_, held) = holding.held(0).expect("hand 0 holds the pot");
+        let (_, held) = holding.held(Hand(0)).expect("hand 0 holds the pot");
         let place = Place {
-            support: vec![0],
-            ..Place::new(0, start, held.clone(), [by.mul_pose(stood)])
+            support: vec![ObstacleId(0)],
+            ..Place::new(start, held.clone(), [by.mul_pose(stood)])
         };
         let placed = batchplan::place(&device, &worlds, &[place], &TaskOptions::default());
         let plans = placed.expect("a sound place").outcomes.remove(0);

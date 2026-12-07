@@ -1679,6 +1679,7 @@ mod tests {
     use crate::robot::{AttachedObject, CollisionModel, RobotOptions};
     use crate::sdf::SdfGrid;
     use crate::spheres::SphereOptions;
+    use crate::types::{Hand, ObstacleId, WorldId};
     use crate::world::{self, Obstacle, Touch, World};
 
     fn panda() -> Robot {
@@ -1787,8 +1788,8 @@ mod tests {
             .collect();
         let touched = World {
             touch: vec![
-                Touch::new(0, [checked[checked.len() - 1]]),
-                Touch::new(5, [checked[checked.len() / 2]]),
+                Touch::new(ObstacleId(0), [checked[checked.len() - 1]]),
+                Touch::new(ObstacleId(5), [checked[checked.len() / 2]]),
             ],
             ..scene(1.0)
         };
@@ -1805,7 +1806,7 @@ mod tests {
             })
             .collect();
         // Runs of three, so runs and chunks of eight cross.
-        let item_world: Vec<u32> = (0..items as u32).map(|i| i / 3 % 3).collect();
+        let item_world: Vec<WorldId> = (0..items).map(|i| WorldId(i / 3 % 3)).collect();
         let clearances = device.clearance(&worlds, &item_world, &q).unwrap();
         let lanes: Vec<[f32; 2]> = clearances
             .iter()
@@ -1822,7 +1823,7 @@ mod tests {
         let mut out = [[0.0; 2]];
         let lanes_baseline: Vec<[f32; 2]> = (0..items)
             .map(|i| {
-                let (world, q) = (&prepared[item_world[i] as usize], &q[i * n..(i + 1) * n]);
+                let (world, q) = (&prepared[item_world[i].0], &q[i * n..(i + 1) * n]);
                 fearless_simd::dispatch!(baseline.level, simd => {
                     baseline.clearance(simd, world, q, &mut out, &mut scratch)
                 });
@@ -1830,9 +1831,14 @@ mod tests {
             })
             .collect();
         // The touches matter: the same configurations clear by more in the third world.
-        let world_clearance = |w: u32| {
+        let world_clearance = |w: usize| {
             device
-                .evaluate(&worlds, &vec![w; items], &q, &CollisionWeights::NONE)
+                .evaluate(
+                    &worlds,
+                    &vec![WorldId(w); items],
+                    &q,
+                    &CollisionWeights::NONE,
+                )
                 .unwrap()
                 .world_clearance
         };
@@ -1858,9 +1864,9 @@ mod tests {
                 }
             }
             hits += usize::from(expected[0] < 0.0);
-            misses += usize::from(item_world[i] != 1 && expected[0] > 0.0);
+            misses += usize::from(item_world[i] != WorldId(1) && expected[0] > 0.0);
             self_hits += usize::from(expected[1] < 0.0);
-            if item_world[i] != 1 {
+            if item_world[i] != WorldId(1) {
                 (lo, hi) = (lo.min(expected[0]), hi.max(expected[0]));
             }
         }
@@ -1891,7 +1897,7 @@ mod tests {
                 if (w - margin).abs() < 1e-4 || sc.abs() < 1e-4 || (sc - apart).abs() < 1e-4 {
                     continue;
                 }
-                let (world, q) = (&prepared[item_world[i] as usize], &q[i * n..(i + 1) * n]);
+                let (world, q) = (&prepared[item_world[i].0], &q[i * n..(i + 1) * n]);
                 let (keeps, apart_kept) = fearless_simd::dispatch!(level, simd => {
                     let margin = [margin; LANES];
                     let (none, both) = ([0.0; LANES], [apart; LANES]);
@@ -2014,18 +2020,18 @@ mod tests {
                 let near: Vec<f32> = q.iter().map(|v| v + rng.range(-0.5, 0.5)).collect();
                 let pose = if relative {
                     robot
-                        .ee_pose(&near, 1)
+                        .ee_pose(&near, Hand(1))
                         .inverse()
-                        .mul_pose(robot.ee_pose(&near, 0))
+                        .mul_pose(robot.ee_pose(&near, Hand(0)))
                 } else {
-                    robot.ee_pose(&near, 0)
+                    robot.ee_pose(&near, Hand(0))
                 };
                 let c = HandConstraint {
-                    relative_to: relative.then_some(1),
+                    relative_to: relative.then_some(Hand(1)),
                     position,
                     tilt,
                     twist,
-                    ..HandConstraint::new(0, pose)
+                    ..HandConstraint::new(Hand(0), pose)
                 };
                 let region = Region::new(&robot, &[c]);
                 // Self-collision fails both.
@@ -2234,10 +2240,10 @@ mod tests {
             .collect();
         let guarded = World {
             touch: vec![
-                Touch::guarded(0, [checked[checked.len() - 1]], -0.025),
-                Touch::guarded(1, [checked[checked.len() - 1]], 0.03),
-                Touch::guarded(5, [checked[checked.len() / 2]], -0.02),
-                Touch::guarded(6, [checked[checked.len() / 2]], 0.025),
+                Touch::guarded(ObstacleId(0), [checked[checked.len() - 1]], -0.025),
+                Touch::guarded(ObstacleId(1), [checked[checked.len() - 1]], 0.03),
+                Touch::guarded(ObstacleId(5), [checked[checked.len() / 2]], -0.02),
+                Touch::guarded(ObstacleId(6), [checked[checked.len() / 2]], 0.025),
             ],
             ..scene(1.0)
         };
@@ -2253,7 +2259,7 @@ mod tests {
                     .collect::<Vec<_>>()
             })
             .collect();
-        let item_world = vec![0u32; items];
+        let item_world = vec![WorldId(0); items];
         let clearances = device.clearance(&worlds, &item_world, &q).unwrap();
         let lanes: Vec<[f32; 2]> = clearances
             .iter()

@@ -21,7 +21,7 @@ use std::time::Instant;
 use anyhow::Result;
 use batchplan::glam::Vec3;
 use batchplan::rng::Rng;
-use batchplan::{Obstacle, Pose, Robot, World};
+use batchplan::{Hand, Obstacle, Pose, Robot, World, WorldId};
 use batchplan_data::datagen::{self, Demonstration, Handover};
 use batchplan_demos::{Args, RobotMeshes};
 use rebot::FINGERS_OPEN;
@@ -46,7 +46,7 @@ fn main() -> Result<()> {
     let mut rng = Rng::new(5);
     let (worlds, tasks): (Vec<World>, Vec<Handover>) = (0..count)
         .map(|i| {
-            let (world, task, _) = rebot::scene(i as u32, &mut rng);
+            let (world, task, _) = rebot::scene(WorldId(i), &mut rng);
             (world, task)
         })
         .unzip();
@@ -69,7 +69,7 @@ fn main() -> Result<()> {
         demos.len(),
         planned.as_secs_f64() * 1e3,
         device.name(),
-        featured.world,
+        featured.world.0,
         featured.task,
     );
     println!(
@@ -84,7 +84,7 @@ fn main() -> Result<()> {
     rec.log_static("summary", &rerun::TextDocument::from_markdown(summary))?;
     let mut episodes: Vec<Option<&Demonstration>> = vec![None; count];
     for d in &demos {
-        episodes[d.world as usize] = Some(d);
+        episodes[d.world.0] = Some(d);
     }
     let offsets = batchplan_demos::grid(count, SPACING);
     for (i, task) in tasks.iter().enumerate() {
@@ -116,7 +116,7 @@ fn main() -> Result<()> {
                 }
                 None => (robot.default_q(), [1.0, 1.0]),
             };
-            let Obstacle::Cuboid { half_extents, .. } = worlds[i].obstacles[task.object] else {
+            let Obstacle::Cuboid { half_extents, .. } = worlds[i].obstacles[task.object.0] else {
                 unreachable!()
             };
             let fingers = rebot_fingers(&robot, q, openings, half_extents.x.min(half_extents.y));
@@ -167,7 +167,7 @@ fn log_scene(
         .obstacles
         .iter()
         .enumerate()
-        .filter(|(k, _)| *k != task.object)
+        .filter(|(k, _)| *k != task.object.0)
         .collect();
     rec.log_static(
         format!("{scene}/obstacles"),
@@ -183,7 +183,7 @@ fn log_scene(
         center,
         half_extents,
         rotation,
-    } = world.obstacles[task.object]
+    } = world.obstacles[task.object.0]
     else {
         anyhow::bail!("the block is not a box");
     };
@@ -233,7 +233,7 @@ fn log_scene(
                 .trajectory
                 .positions
                 .chunks(robot.dof())
-                .map(|q| robot.ee_pose(q, h).position.to_array())
+                .map(|q| robot.ee_pose(q, Hand(h)).position.to_array())
                 .collect();
             rec.log_static(
                 format!("{scene}/{}hand_path", PREFIXES[h]),
@@ -259,7 +259,7 @@ fn rebot_fingers(
         .map(|h| {
             let closed = stop.min(FINGERS_OPEN);
             let finger = closed + openings[h] * (FINGERS_OPEN - closed);
-            robot.ee_pose(q, h).rotation * Vec3::Y * (finger - FINGERS_OPEN)
+            robot.ee_pose(q, Hand(h)).rotation * Vec3::Y * (finger - FINGERS_OPEN)
         })
         .collect();
     move |name: &str, mut pose: Pose| {

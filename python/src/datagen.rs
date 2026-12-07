@@ -126,7 +126,7 @@ value_class! {
     /// pose (the obstacle's own frame) at each sample.
     Carried(batchplan_data::datagen::Carried) in "batchplan.datagen" {
         /// Its index among the world's obstacles.
-        obstacle: usize,
+        obstacle: batchplan::ObstacleId,
         /// Its pose at each sample of the trajectory.
         poses: Vec<batchplan::Pose>,
     }
@@ -134,7 +134,7 @@ value_class! {
         #[new]
         fn new(obstacle: usize, poses: &Bound<'_, PyAny>) -> PyResult<Self> {
             Ok(Self(batchplan_data::datagen::Carried {
-                obstacle,
+                obstacle: batchplan::ObstacleId(obstacle),
                 poses: Vec::from_py(poses)?,
             }))
         }
@@ -169,7 +169,7 @@ impl Demonstration {
             let key: String = key.extract()?;
             match key.as_str() {
                 "origin" => d.origin = Field::from_py(&value)?,
-                "world" => d.world = value.extract()?,
+                "world" => d.world = batchplan::WorldId(value.extract()?),
                 "task" => d.task = value.extract()?,
                 "goal" => d.goal = Field::from_py(&value)?,
                 "trajectory" => d.trajectory = Field::from_py(&value)?,
@@ -204,7 +204,7 @@ impl Demonstration {
     #[new]
     #[pyo3(signature = (world, task, goal, trajectory, gripper, **changes))]
     fn new(
-        world: u32,
+        world: usize,
         task: String,
         goal: &Pose,
         trajectory: &Bound<'_, PyAny>,
@@ -213,7 +213,7 @@ impl Demonstration {
     ) -> PyResult<Self> {
         let demonstration = batchplan_data::datagen::Demonstration {
             origin: batchplan_data::datagen::Origin::Nominal,
-            world,
+            world: batchplan::WorldId(world),
             task,
             goal: goal.0,
             trajectory: Field::from_py(trajectory)?,
@@ -231,8 +231,8 @@ impl Demonstration {
 
     /// The world the episode happens in.
     #[getter]
-    fn world(&self) -> u32 {
-        self.0.world
+    fn world(&self) -> usize {
+        self.0.world.0
     }
 
     /// What the episode does, in words; exporters index the distinct tasks.
@@ -279,7 +279,7 @@ impl Demonstration {
         format!(
             "Demonstration({:?}, world={}, task={:?}, {} samples)",
             self.0.origin,
-            self.0.world,
+            self.0.world.0,
             self.0.task,
             self.0.trajectory.len()
         )
@@ -336,14 +336,14 @@ value_class! {
     /// set down so. Both must be upright.
     PickPlace(batchplan_data::datagen::PickPlace) in "batchplan.datagen" {
         /// The world holding the object.
-        world: u32,
+        world: batchplan::WorldId,
         /// The object's index among the world's obstacles: a cuboid.
-        object: usize,
+        object: batchplan::ObstacleId,
         /// Where the object's centre and rotation end up, or turned onto itself about its z axis.
         place: batchplan::Pose,
         /// Obstacles the object rests on where it lies and where it is set down, by index: it may
         /// touch them as it is lifted off and as it is set down.
-        support: Vec<usize>,
+        support: Vec<batchplan::ObstacleId>,
     }
     methods {
         /// `object` of world `world` set down at `place`, resting on nothing, but for what
@@ -351,14 +351,14 @@ value_class! {
         #[new]
         #[pyo3(signature = (world, object, place, **changes))]
         fn new(
-            world: u32,
+            world: usize,
             object: usize,
             place: &Pose,
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
             let task = batchplan_data::datagen::PickPlace {
-                world,
-                object,
+                world: batchplan::WorldId(world),
+                object: batchplan::ObstacleId(object),
                 place: place.0,
                 support: vec![],
             };
@@ -405,20 +405,20 @@ value_class! {
     /// `meet` and `place` must be upright.
     Handover(batchplan_data::datagen::Handover) in "batchplan.datagen" {
         /// The world holding the object.
-        world: u32,
+        world: batchplan::WorldId,
         /// The object's index among the world's obstacles: a cuboid.
-        object: usize,
+        object: batchplan::ObstacleId,
         /// The hand that picks the object up. `from` in Rust.
-        from as "from_": usize,
+        from as "from_": batchplan::Hand,
         /// The hand that takes it and sets it down.
-        to: usize,
+        to: batchplan::Hand,
         /// Where the object is handed over (its centre and rotation), held by both hands.
         meet: batchplan::Pose,
         /// Where the taker sets it down, or turned onto itself about its z axis where it cannot
         /// set it down so.
         place: batchplan::Pose,
         /// Obstacles the object rests on where it lies and where it is set down, by index.
-        support: Vec<usize>,
+        support: Vec<batchplan::ObstacleId>,
     }
     methods {
         /// `object` of world `world` passed from hand `from_` to hand `to` at `meet` and set down
@@ -426,7 +426,7 @@ value_class! {
         #[new]
         #[pyo3(signature = (world, object, from_, to, meet, place, **changes))]
         fn new(
-            world: u32,
+            world: usize,
             object: usize,
             from_: usize,
             to: usize,
@@ -435,10 +435,10 @@ value_class! {
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
             let task = batchplan_data::datagen::Handover {
-                world,
-                object,
-                from: from_,
-                to,
+                world: batchplan::WorldId(world),
+                object: batchplan::ObstacleId(object),
+                from: batchplan::Hand(from_),
+                to: batchplan::Hand(to),
                 meet: meet.0,
                 place: place.0,
                 support: vec![],

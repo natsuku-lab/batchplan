@@ -7,8 +7,8 @@ mod common;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    AttachedObject, CollisionWeights, Device, IkOptions, IkProblem, Obstacle, PlanOptions,
-    PlanProblem, Pose, Robot, SphereOptions, Trajectory, World,
+    AttachedObject, CollisionWeights, Device, Hand, IkOptions, IkProblem, Obstacle, PlanOptions,
+    PlanProblem, Pose, Robot, SphereOptions, Trajectory, World, WorldId,
 };
 use glam::{Mat3, Quat, Vec2, Vec3};
 
@@ -61,7 +61,7 @@ fn attached_objects_move_with_their_link_and_skip_touch_links() {
     )]);
     let worlds = cpu.upload(&[between]).unwrap();
     let evaluate = |d: &Device| {
-        d.evaluate(&worlds, &[0], pose, &CollisionWeights::NONE)
+        d.evaluate(&worlds, &[WorldId(0)], pose, &CollisionWeights::NONE)
             .unwrap()
     };
     let (bare, holding) = (evaluate(&cpu), evaluate(&cpu.with_robot(&held).unwrap()));
@@ -87,7 +87,7 @@ fn attached_objects_move_with_their_link_and_skip_touch_links() {
         margin: 0.03,
         self_margin: 0.0,
     };
-    let cost = |q: &[f32]| holder.evaluate(&worlds, &[0], q, &w).unwrap();
+    let cost = |q: &[f32]| holder.evaluate(&worlds, &[WorldId(0)], q, &w).unwrap();
     let at = cost(pose);
     assert!(at.cost[0] > 1.0, "the box should press into the obstacle");
     let h = 1e-3;
@@ -137,7 +137,10 @@ fn devices_for_an_attached_robot_plan_in_worlds_already_uploaded() {
     let mut rng = Rng::new(5);
     let scene: Vec<World> = (0..8).map(|_| common::tabletop(&mut rng)).collect();
     let goals: Vec<IkProblem> = (0..8)
-        .map(|w| IkProblem::new(w, common::grasp_target(&scene[w as usize], &mut rng)))
+        .map(|w| IkProblem {
+            world: WorldId(w),
+            ..IkProblem::new(common::grasp_target(&scene[w], &mut rng))
+        })
         .collect();
     let checker = Device::cpu(&held).unwrap();
     let on_checker = checker.upload(&scene).unwrap();
@@ -147,7 +150,10 @@ fn devices_for_an_attached_robot_plan_in_worlds_already_uploaded() {
         let ik = batchplan::solve_ik(&holding, &worlds, &goals, &IkOptions::default()).unwrap();
         let problems: Vec<PlanProblem> = ik
             .solved()
-            .map(|s| PlanProblem::new(s.problem.world, held.default_q(), s.solution))
+            .map(|s| PlanProblem {
+                world: s.problem.world,
+                ..PlanProblem::new(held.default_q(), s.solution)
+            })
             .collect();
         let result =
             batchplan::plan(&holding, &worlds, &problems, &PlanOptions::default()).unwrap();
@@ -730,9 +736,9 @@ fn a_hands_spheres_take_in_what_it_holds() {
     let everywhere = holding.spheres(q);
     let held = &everywhere[robot.spheres(q).len()..];
     assert!(!held.is_empty(), "the ball has spheres");
-    let hand = holding.hand_spheres(0);
-    assert_eq!(hand.len(), robot.hand_spheres(0).len() + held.len());
-    let frame = holding.ee_pose(q, 0);
+    let hand = holding.hand_spheres(Hand(0));
+    assert_eq!(hand.len(), robot.hand_spheres(Hand(0)).len() + held.len());
+    let frame = holding.ee_pose(q, Hand(0));
     for &[x, y, z, radius] in held {
         let at = |sphere: &batchplan::HandSphere| {
             let center = frame.position + frame.rotation * sphere.center;

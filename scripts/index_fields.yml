@@ -1,0 +1,79 @@
+# A hand, an uploaded world or an obstacle in the public surface is a `Hand`, a `WorldId` or an
+# `ObstacleId`, never a bare integer, as an ast-grep rule over the declarations it can name.
+# scripts/check.sh and CI run it from the repository's root with the ast-grep python/'s dev group
+# pins:
+#
+#   uv run --project python --only-group dev ast-grep scan --rule scripts/index_fields.yml
+id: index-field
+language: rust
+severity: error
+message: >-
+  A hand, a world or an obstacle is a `Hand`, a `WorldId` or an `ObstacleId`, not a bare integer.
+note: >-
+  Checked, in the library, miru and the training-data crate: a `pub` field, a field of a `pub`
+  enum's variant, a parameter of a `pub fn` or `pub const fn` and what one returns, named as
+  below and typed `usize` (a world `u32` too; miru's object ids are `u32`s), or any type that holds
+  one: a `Vec`, an `Option`, a slice, an array, a tuple, nested. A plural name only where a type
+  holds one: `hands: usize` is a count. Not checked: a name not below, such as a list of pairs
+  named for what it pairs. An index of something else keeps its own name (`candidate`,
+  `opening`, `surface`). The Python bindings take plain `int`s.
+files:
+  - src/**
+  - miru/src/**
+  - datagen/src/**
+utils:
+  world:
+    regex: '^(world|transit_world|depart_world|item_world)$'
+  one:
+    regex: '^(hand|to|from|relative_to|obstacle|object|support)$'
+  many:
+    regex: '^(hands|parts|other_parts)$'
+  # A field or a function holds its name in `name`, a parameter in `pattern`; a field or a
+  # parameter its type in `type`, a function in `return_type`.
+  named-world:
+    any: [{ has: { field: name, matches: world } }, { has: { field: pattern, matches: world } }]
+  named-one:
+    any: [{ has: { field: name, matches: one } }, { has: { field: pattern, matches: one } }]
+  named-many:
+    any: [{ has: { field: name, matches: many } }, { has: { field: pattern, matches: many } }]
+  world-integer:
+    kind: primitive_type
+    regex: '^(usize|u32)$'
+  integer:
+    kind: primitive_type
+    regex: '^usize$'
+  is-world-integer:
+    any: [{ matches: world-integer }, { has: { matches: world-integer, stopBy: end } }]
+  is-integer:
+    any: [{ matches: integer }, { has: { matches: integer, stopBy: end } }]
+  holds-integer:
+    has: { matches: integer, stopBy: end }
+  typed-world-integer:
+    any:
+      - has: { field: type, matches: is-world-integer }
+      - has: { field: return_type, matches: is-world-integer }
+  typed-integer:
+    any:
+      - has: { field: type, matches: is-integer }
+      - has: { field: return_type, matches: is-integer }
+  typed-holding-integer:
+    any:
+      - has: { field: type, matches: holds-integer }
+      - has: { field: return_type, matches: holds-integer }
+  public-fn:
+    kind: function_item
+    regex: '^pub (const )?fn'
+rule:
+  all:
+    - any:
+        - kind: field_declaration
+          regex: '^pub '
+        - kind: field_declaration
+          inside: { kind: enum_item, regex: '^pub enum', stopBy: end }
+        - kind: parameter
+          inside: { kind: parameters, inside: { matches: public-fn } }
+        - matches: public-fn
+    - any:
+        - all: [{ matches: named-world }, { matches: typed-world-integer }]
+        - all: [{ matches: named-one }, { matches: typed-integer }]
+        - all: [{ matches: named-many }, { matches: typed-holding-integer }]

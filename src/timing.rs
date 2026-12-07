@@ -22,7 +22,7 @@ use crate::held::Held;
 use crate::robot::Robot;
 use crate::spline::{self, BASIS_D3};
 use crate::topp::{self, CHECK_SAMPLES};
-use crate::types::{JointTrajectory, Pose, StartMotion};
+use crate::types::{Hand, JointTrajectory, Pose, StartMotion};
 
 /// Times each of `paths` as [`Trajectory::try_new`] times one, on the device's threads: the paths
 /// a call planned, timed in one call. With `each`, one per path, each path keeps its hands under
@@ -104,8 +104,8 @@ impl JointState {
 /// [`Trajectory::with_hand_speed`]. `f32::INFINITY` leaves one uncapped.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HandSpeed {
-    /// The hand, as [`Robot::ee_pose`] numbers them.
-    pub hand: usize,
+    /// The hand.
+    pub hand: Hand,
     /// The largest speed of the capped frame ([`HandSpeed::tool_offset`]), meters per second.
     pub linear: f32,
     /// The largest rate at which it turns, radians per second.
@@ -189,9 +189,9 @@ impl Trajectory {
     ) -> Result<Self> {
         for speed in speeds {
             ensure_input!(
-                speed.hand < robot.hands(),
+                speed.hand.0 < robot.hands(),
                 "hand {} does not exist: the robot has {}",
-                speed.hand,
+                speed.hand.0,
                 robot.hands()
             );
             ensure_input!(

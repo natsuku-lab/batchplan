@@ -29,13 +29,14 @@ use crate::error::{Result, ensure_input};
 use crate::held::{self, Held};
 use crate::robot::Robot;
 use crate::timing::Trajectory;
+use crate::types::{Hand, WorldId};
 use crate::{rrt, spline};
 
 /// Motions to run one after another in one world, each path starting where the one before ends.
 #[derive(Clone, Debug)]
 pub struct Sequence {
-    /// Index of its world in the uploaded batch.
-    pub world: u32,
+    /// The world in the batch: the first by default.
+    pub world: WorldId,
     /// The motions' paths in order: rest-to-rest B-spline control points (`[points, dof]`, three
     /// equal at each end), as [`plan`](crate::plan) and [`follow`](crate::follow) return them.
     pub paths: Vec<Vec<f32>>,
@@ -120,9 +121,9 @@ pub fn join(
     o.check()?;
     for (i, sequence) in sequences.iter().enumerate() {
         ensure_input!(
-            (sequence.world as usize) < worlds.len(),
+            sequence.world.0 < worlds.len(),
             "sequence {i}: world {} of {}",
-            sequence.world,
+            sequence.world.0,
             worlds.len()
         );
         ensure_input!(!sequence.paths.is_empty(), "sequence {i} has no paths");
@@ -221,7 +222,7 @@ struct Blend {
 /// One sequence being joined, a search whose edge queries check each blend's new spans.
 struct Joining<'a> {
     robot: &'a Robot,
-    world: u32,
+    world: usize,
     n: usize,
     /// Each join's blend radius.
     radii: &'a [f32],
@@ -336,7 +337,7 @@ impl<'a> Joining<'a> {
             .collect();
         let mut joining = Self {
             robot,
-            world: sequence.world,
+            world: sequence.world.0,
             n,
             radii,
             resolution: o.resolution,
@@ -557,6 +558,7 @@ fn bridge(path: &[f32], n: usize, at: usize, b: &Blend, out: &mut Vec<f32>) -> (
 /// The farthest any hand at `q` is from where it is at `join` (meters).
 fn reach(robot: &Robot, q: &[f32], join: &[f32]) -> f32 {
     (0..robot.hands())
+        .map(Hand)
         .map(|hand| {
             let (a, b) = (robot.ee_pose(q, hand), robot.ee_pose(join, hand));
             a.position.distance(b.position)
@@ -673,7 +675,7 @@ mod tests {
         ];
         let problems: Vec<PlanProblem> = stops
             .windows(2)
-            .map(|w| PlanProblem::new(0, w[0].clone(), w[1].clone()))
+            .map(|w| PlanProblem::new(w[0].clone(), w[1].clone()))
             .collect();
         let device = Device::cpu(robot).unwrap();
         let worlds = device.upload(&[World::default()]).unwrap();
@@ -681,7 +683,7 @@ mod tests {
         let paths: Vec<Vec<f32>> = plans.solved().map(|s| s.solution.to_vec()).collect();
         assert_eq!(paths.len(), 2);
         Sequence {
-            world: 0,
+            world: WorldId(0),
             paths,
             blends: vec![blend],
             constraints: vec![],
@@ -746,7 +748,6 @@ mod tests {
         let worlds = device.upload(&[World::default()]).unwrap();
         let last = &sequence.paths[1];
         let onward = PlanProblem::new(
-            0,
             last[last.len() - n..].to_vec(),
             vec![1.2, -0.4, 0.3, -2.0, 0.3, 1.9, 0.5],
         );

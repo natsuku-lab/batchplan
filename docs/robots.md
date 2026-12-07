@@ -184,7 +184,7 @@ Carrying it level is one more constraint, on `hand` (`tilt`). A hand that lets g
 ```rust,no_run
 use batchplan::glam::Vec3;
 use batchplan::{
-    Device, Error, Goal, Grip, Held, Obstacle, PlanProblem, PlanResult, Pose, Worlds,
+    Device, Error, Goal, Grip, Hand, Held, Obstacle, PlanProblem, PlanResult, Pose, Worlds,
 };
 
 /// Carries a bar that hand 0 holds by `left` and hand 1 by `right` to where hand 0 is at `goal`.
@@ -196,10 +196,10 @@ fn carry(
     goal: Pose,
 ) -> Result<PlanResult, Error> {
     let bar = Held {
-        hand: 0,
+        hand: Hand(0),
         object: Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.015, 0.16, 0.015)),
         grasp: left,
-        also: vec![Grip { hand: 1, grasp: right }],
+        also: vec![Grip { hand: Hand(1), grasp: right }],
         touch_links: vec![],
         locked: Default::default(),
         spheres: Default::default(),
@@ -210,7 +210,7 @@ fn carry(
     // Hand 0's goal pose alone: hand 1 follows from its grasp, and the path keeps it there.
     let carry = PlanProblem {
         holding: Some(bar),
-        ..PlanProblem::new(0, start, Goal::Poses(vec![Some(goal), None]))
+        ..PlanProblem::new(start, Goal::Poses(vec![Some(goal), None]))
     };
     batchplan::plan(device, worlds, &[carry], &Default::default())
 }
@@ -227,7 +227,7 @@ Spheres only approximate the links. `MeshModel::try_new(&robot)` loads each link
 
 ```rust,no_run
 use batchplan::glam::Vec3;
-use batchplan::{Error, MeshModel, Obstacle, Robot, RobotOptions, World};
+use batchplan::{Error, MeshModel, Obstacle, Robot, RobotOptions, World, WorldId};
 
 fn main() -> Result<(), Error> {
     let robot = Robot::load(
@@ -238,7 +238,7 @@ fn main() -> Result<(), Error> {
     let wall = Obstacle::cuboid(Vec3::new(1.0, 0.0, 0.4), Vec3::new(0.02, 0.5, 0.4));
     let worlds = vec![World::new(vec![wall])];
     let q = robot.default_q().to_vec(); // one configuration; pass a trajectory's samples to check it all
-    let clear = meshes.clearance(&worlds, &[0], &q)?[0];
+    let clear = meshes.clearance(&worlds, &[WorldId(0)], &q)?[0];
     println!(
         "{:.3} m from the wall, {:.3} m between links",
         clear.world, clear.self_collision

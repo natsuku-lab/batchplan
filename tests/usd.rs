@@ -10,7 +10,7 @@ use std::f32::consts::{FRAC_PI_2, PI};
 use batchplan::rng::Rng;
 use batchplan::{
     CollisionWeights, Device, JointState, Pose, Robot, RobotOptions, SdfOptions, TorqueOptions,
-    World,
+    World, WorldId,
 };
 use glam::{DAffine3, DMat3, DVec3, Quat, Vec3};
 
@@ -293,7 +293,7 @@ fn franka_usd_converted_from_our_urdf_matches_it() {
     }
     assert!(worst < 1e-5, "USD and URDF Franka differ by {worst}");
     let (a, b) = (Device::cpu(&usd).unwrap(), Device::cpu(&urdf).unwrap());
-    let item_world = vec![0; 100];
+    let item_world = vec![WorldId(0); 100];
     let (ea, eb) = (
         a.evaluate(
             &a.upload(&[World::default()]).unwrap(),

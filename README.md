@@ -99,7 +99,7 @@ fn main() -> Result<(), Error> {
     // The CPU is fastest for a few problems; Device::gpu(&robot) pays off from a few hundred.
     let device = Device::cpu(&robot)?;
 
-    // Scenes are uploaded once. Problems name their scene by index.
+    // Scenes are uploaded once. Problems are in the first scene unless they set `world`.
     let table = Obstacle::cuboid(Vec3::new(0.0, 0.0, -0.02), Vec3::new(1.0, 1.0, 0.02));
     let worlds = device.upload(&[World::new(vec![table])])?;
 
@@ -108,7 +108,7 @@ fn main() -> Result<(), Error> {
     let down = Quat::from_rotation_x(std::f32::consts::PI);
     let problems: Vec<PlanProblem> = [Vec3::new(0.4, 0.2, 0.3), Vec3::new(0.3, -0.3, 0.4)]
         .into_iter()
-        .map(|position| PlanProblem::new(0, robot.default_q(), Pose::new(position, down)))
+        .map(|position| PlanProblem::new(robot.default_q(), Pose::new(position, down)))
         .collect();
     let plans = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default())?;
 
@@ -134,8 +134,8 @@ use std::collections::HashMap;
 
 use batchplan::glam::{Quat, Vec3};
 use batchplan::{
-    CollisionModel, Device, Error, GripperCalibration, Obstacle, Pick, Pose, Robot, RobotOptions,
-    ShapeGraspOptions, TaskOptions, World,
+    CollisionModel, Device, Error, GripperCalibration, Hand, Obstacle, ObstacleId, Pick, Pose,
+    Robot, RobotOptions, ShapeGraspOptions, TaskOptions, World, WorldId,
 };
 
 fn main() -> Result<(), Error> {
@@ -162,12 +162,13 @@ fn main() -> Result<(), Error> {
 
     // Pick it up in every scene at once, by any grasp that fits the fingers, off the table. The
     // pads stand 8 cm apart as loaded, and touch closed.
-    let hand = robot.gripper(0, &GripperCalibration::new(0.08, 0.0, HashMap::new()))?;
+    let hand = robot.gripper(Hand(0), &GripperCalibration::new(0.08, 0.0, HashMap::new()))?;
     let grasps = batchplan::grasps(&block, &hand, &ShapeGraspOptions::default())?;
     let picks: Vec<Pick> = (0..3)
         .map(|world| Pick {
-            support: vec![0],
-            ..Pick::new(world, robot.default_q(), 1, grasps.clone())
+            world: WorldId(world),
+            support: vec![ObstacleId(0)],
+            ..Pick::new(robot.default_q(), ObstacleId(1), grasps.clone())
         })
         .collect();
     let picked = batchplan::pick(&device, &worlds, &picks, &TaskOptions::default())?;
@@ -212,7 +213,7 @@ fn main() -> Result<(), Error> {
                 0.3,
             )
         })
-        .map(|position| IkProblem::new(0, Pose::new(position, down)))
+        .map(|position| IkProblem::new(Pose::new(position, down)))
         .collect();
     let demos = datagen::demonstrations(&device, &worlds, &goals, &DemoOptions::default())?;
     println!("{} demonstrations", demos.len());

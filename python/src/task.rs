@@ -109,12 +109,13 @@ value_class! {
         /// The whole body's collision shape, at its pose in the world.
         shape: batchplan::Obstacle,
         /// The other obstacle indices that depart with the contact part, each given once.
-        other_parts: Vec<usize>,
+        other_parts: Vec<batchplan::ObstacleId>,
     }
     methods {
         #[new]
         #[pyo3(signature = (shape, other_parts))]
         fn new(shape: &Obstacle, other_parts: Vec<usize>) -> Self {
+            let other_parts = other_parts.into_iter().map(batchplan::ObstacleId).collect();
             Self(batchplan::PickBody { shape: shape.0.clone(), other_parts })
         }
     }
@@ -197,7 +198,7 @@ value_class! {
     /// A second hand's grasps of what a pick's hand picks up (`Pick.also`).
     HandGrasps(batchplan::HandGrasps) {
         /// The hand: another of the robot's than the pick's.
-        hand: usize,
+        hand: batchplan::Hand,
         /// Its ways of holding the object (`Hold`s, or poses held with the fingers as loaded),
         /// as `Pick.grasps` are, in the same frame: one for each of them, entry by entry.
         grasps: Vec<batchplan::Hold>,
@@ -206,7 +207,7 @@ value_class! {
         #[new]
         fn new(hand: usize, grasps: &Bound<'_, PyAny>) -> PyResult<Self> {
             let grasps = Vec::<batchplan::Hold>::from_py(grasps)?;
-            Ok(Self(batchplan::HandGrasps { hand, grasps }))
+            Ok(Self(batchplan::HandGrasps { hand: batchplan::Hand(hand), grasps }))
         }
     }
 }
@@ -216,12 +217,12 @@ value_class! {
     Pick(batchplan::Pick) {
         /// The world's index in the batch: the one the hand grasps and moves in in, and every
         /// other step's unless that names its own.
-        world: u32,
+        world: batchplan::WorldId,
         /// The world the start is checked and the transit planned in, where it is another: as
         /// many obstacles as `world` has, in its order, shaped or touched otherwise.
-        transit_world: Option<u32>,
+        transit_world: Option<batchplan::WorldId>,
         /// The world the object is lifted in, where it is another, likewise.
-        depart_world: Option<u32>,
+        depart_world: Option<batchplan::WorldId>,
         /// Where the robot starts, at rest.
         start: Vec<f32>,
         /// Whether the path from the start to where the move in begins is planned: `True`.
@@ -230,15 +231,15 @@ value_class! {
         /// solution of a grasp is nearest and where the joints other hands move wait.
         transit: bool,
         /// The hand that picks it up.
-        hand: usize,
+        hand: batchplan::Hand,
         /// The contact obstacle, by index. Grasps are expressed in its frame.
-        object: usize,
+        object: batchplan::ObstacleId,
         /// The whole body carried when the fingers grasp a part of it.
         body: Option<batchplan::PickBody>,
         /// The object's other shapes, by index, as `World.named` finds a body's: the fingers may
         /// touch them as they may `object`, they leave with it, and the hold has them as they are
         /// (`Held.parts`). Empty: none.
-        parts: Vec<usize>,
+        parts: Vec<batchplan::ObstacleId>,
         /// Ways of holding the object (`Hold`s, or poses held with the fingers as loaded), each
         /// in the object's frame (its center and rotation); any one will do. `grasps` proposes
         /// poses for a box, ball, cylinder or capsule.
@@ -254,7 +255,7 @@ value_class! {
         /// Where the hand takes the object once it holds it, in the world's frame (meters).
         lift: Vec3,
         /// Obstacles the object rests on, by index: it may touch them as it leaves.
-        support: Vec<usize>,
+        support: Vec<batchplan::ObstacleId>,
         /// Where the hands must stay along the transit. The start must keep them; a grasp whose
         /// move in begins where they break stops at the transit. A task without its transit has
         /// no use for them.
@@ -280,18 +281,20 @@ value_class! {
         #[new]
         #[pyo3(signature = (world, start, object, grasps, **changes))]
         fn new(
-            world: u32,
+            world: usize,
             start: &Bound<'_, PyAny>,
             object: usize,
             grasps: &Bound<'_, PyAny>,
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
-            let pick = batchplan::Pick::new(
-                world,
-                Vec::<f32>::from_py(start)?,
-                object,
-                Vec::<batchplan::Hold>::from_py(grasps)?,
-            );
+            let pick = batchplan::Pick {
+                world: batchplan::WorldId(world),
+                ..batchplan::Pick::new(
+                    Vec::<f32>::from_py(start)?,
+                    batchplan::ObstacleId(object),
+                    Vec::<batchplan::Hold>::from_py(grasps)?,
+                )
+            };
             Ok(Self(Self::changed(pick, changes)?))
         }
     }
@@ -303,12 +306,12 @@ value_class! {
         /// The world's index in the batch: the one the hand moves in in to where it lets go, and
         /// every other step's unless that names its own. The held object is not one of its
         /// obstacles.
-        world: u32,
+        world: batchplan::WorldId,
         /// The world the start is checked and the transit planned in, where it is another: as
         /// many obstacles as `world` has, in its order, shaped or touched otherwise.
-        transit_world: Option<u32>,
+        transit_world: Option<batchplan::WorldId>,
         /// The world the hand backs off in, where it is another, likewise.
-        depart_world: Option<u32>,
+        depart_world: Option<batchplan::WorldId>,
         /// Where the robot starts, at rest, holding the object.
         start: Vec<f32>,
         /// Whether the path from the start to where the move in begins is planned: `True`.
@@ -347,7 +350,7 @@ value_class! {
         /// among equals.
         enough: Option<usize>,
         /// Obstacles the object is set on, by index: it may touch them as it arrives.
-        support: Vec<usize>,
+        support: Vec<batchplan::ObstacleId>,
         /// What other hands hold that the object is set on or into: their `Held`, where `start`
         /// has it, on a device without it too. The object may touch it where it arrives and
         /// where it lies, not on the transit, and every joint that moves a hand that holds it
@@ -365,18 +368,20 @@ value_class! {
         #[new]
         #[pyo3(signature = (world, start, held, releases, **changes))]
         fn new(
-            world: u32,
+            world: usize,
             start: &Bound<'_, PyAny>,
             held: &Held,
             releases: &Bound<'_, PyAny>,
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
-            let place = batchplan::Place::new(
-                world,
-                Vec::<f32>::from_py(start)?,
-                held.0.clone(),
-                Vec::<batchplan::Release>::from_py(releases)?,
-            );
+            let place = batchplan::Place {
+                world: batchplan::WorldId(world),
+                ..batchplan::Place::new(
+                    Vec::<f32>::from_py(start)?,
+                    held.0.clone(),
+                    Vec::<batchplan::Release>::from_py(releases)?,
+                )
+            };
             Ok(Self(Self::changed(place, changes)?))
         }
     }
@@ -407,13 +412,13 @@ value_class! {
     /// One hand passing the object it holds to another hand of the same robot.
     Handover(batchplan::Handover) {
         /// The world's index in the batch. The held object is not one of its obstacles.
-        world: u32,
+        world: batchplan::WorldId,
         /// Where the robot starts, at rest, the giving hand holding the object.
         start: Vec<f32>,
         /// What the giving hand holds, and how: a pick's `TaskPlan.held`.
         held: batchplan::Held,
         /// The hand that takes it.
-        to: usize,
+        to: batchplan::Hand,
         /// Poses of the object's frame where it changes hands, in the robot's frame; any one will
         /// do. `handover_poses` proposes some where both arms reach.
         meetings: Vec<batchplan::Pose>,
@@ -435,19 +440,21 @@ value_class! {
         #[pyo3(signature = (robot, world, start, held, to, **changes))]
         fn new(
             robot: &Robot,
-            world: u32,
+            world: usize,
             start: &Bound<'_, PyAny>,
             held: &Held,
             to: usize,
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
-            let handover = batchplan::Handover::new(
-                &robot.0,
-                world,
-                Vec::<f32>::from_py(start)?,
-                held.0.clone(),
-                to,
-            );
+            let handover = batchplan::Handover {
+                world: batchplan::WorldId(world),
+                ..batchplan::Handover::new(
+                    &robot.0,
+                    Vec::<f32>::from_py(start)?,
+                    held.0.clone(),
+                    batchplan::Hand(to),
+                )
+            };
             Ok(Self(Self::changed(handover, changes)?))
         }
     }
@@ -459,10 +466,10 @@ value_class! {
     Turn(batchplan::Turn) {
         /// The world's index in the batch: the one the hand grips, turns and lets go in, and the
         /// transit's unless `transit_world` names another.
-        world: u32,
+        world: batchplan::WorldId,
         /// The world the start is checked and the transit planned in, where it is another: as
         /// many obstacles as `world` has, in its order, shaped or touched otherwise.
-        transit_world: Option<u32>,
+        transit_world: Option<batchplan::WorldId>,
         /// Where the robot starts, at rest.
         start: Vec<f32>,
         /// Whether the path from the start to where the move in begins is planned: `True`.
@@ -470,9 +477,9 @@ value_class! {
         /// is where a way to them ends).
         transit: bool,
         /// The hand that turns it.
-        hand: usize,
+        hand: batchplan::Hand,
         /// The contact obstacle by index. A distance grid can be gripped where it stays.
-        object: usize,
+        object: batchplan::ObstacleId,
         /// Ways of holding the object (`Hold`s, or poses held with the fingers as loaded), each
         /// in the object's frame, as `Pick.grasps`; any one will do.
         grasps: Vec<batchplan::Hold>,
@@ -489,7 +496,7 @@ value_class! {
         /// Obstacles the object may touch as it turns, by index: what it turns in or on, as a
         /// lever's mount, a cap's bottle or the panel a knob sits in, as `Pick.support`. Not read
         /// where the object `stays`.
-        support: Vec<usize>,
+        support: Vec<batchplan::ObstacleId>,
         /// Whether the obstacle stays where it is while the hand turns: `False`, the whole
         /// obstacle turns, held by the hand and checked where it sweeps against everything else
         /// but `support`. `True` where the world holds the part that turns and what it turns in
@@ -508,20 +515,22 @@ value_class! {
         #[new]
         #[pyo3(signature = (world, start, object, grasps, angle, **changes))]
         fn new(
-            world: u32,
+            world: usize,
             start: &Bound<'_, PyAny>,
             object: usize,
             grasps: &Bound<'_, PyAny>,
             angle: f32,
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
-            let turn = batchplan::Turn::new(
-                world,
-                Vec::<f32>::from_py(start)?,
-                object,
-                Vec::<batchplan::Hold>::from_py(grasps)?,
-                angle,
-            );
+            let turn = batchplan::Turn {
+                world: batchplan::WorldId(world),
+                ..batchplan::Turn::new(
+                    Vec::<f32>::from_py(start)?,
+                    batchplan::ObstacleId(object),
+                    Vec::<batchplan::Hold>::from_py(grasps)?,
+                    angle,
+                )
+            };
             Ok(Self(Self::changed(turn, changes)?))
         }
     }
@@ -532,10 +541,10 @@ value_class! {
     Pull(batchplan::Pull) {
         /// The world's index in the batch: the one the hand grips, draws and lets go in, and the
         /// transit's unless `transit_world` names another.
-        world: u32,
+        world: batchplan::WorldId,
         /// The world the start is checked and the transit planned in, where it is another: as
         /// many obstacles as `world` has, in its order, shaped or touched otherwise.
-        transit_world: Option<u32>,
+        transit_world: Option<batchplan::WorldId>,
         /// Where the robot starts, at rest.
         start: Vec<f32>,
         /// Whether the path from the start to where the move in begins is planned: `True`.
@@ -543,9 +552,9 @@ value_class! {
         /// is where a way to them ends).
         transit: bool,
         /// The hand that draws it.
-        hand: usize,
+        hand: batchplan::Hand,
         /// The contact obstacle's index in the world. A stationary distance grid may be contacted.
-        object: usize,
+        object: batchplan::ObstacleId,
         /// Ways of holding the object (`Hold`s, or poses held with the fingers as loaded), each
         /// in the object's frame, as `Pick.grasps`; any one will do.
         grasps: Vec<batchplan::Hold>,
@@ -566,7 +575,7 @@ value_class! {
         #[new]
         #[pyo3(signature = (world, start, object, grasps, direction, distance, **changes))]
         fn new(
-            world: u32,
+            world: usize,
             start: &Bound<'_, PyAny>,
             object: usize,
             grasps: &Bound<'_, PyAny>,
@@ -574,14 +583,16 @@ value_class! {
             distance: f32,
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
-            let pull = batchplan::Pull::new(
-                world,
-                Vec::<f32>::from_py(start)?,
-                object,
-                Vec::<batchplan::Hold>::from_py(grasps)?,
-                Vec3::from_py(direction)?,
-                distance,
-            );
+            let pull = batchplan::Pull {
+                world: batchplan::WorldId(world),
+                ..batchplan::Pull::new(
+                    Vec::<f32>::from_py(start)?,
+                    batchplan::ObstacleId(object),
+                    Vec::<batchplan::Hold>::from_py(grasps)?,
+                    Vec3::from_py(direction)?,
+                    distance,
+                )
+            };
             Ok(Self(Self::changed(pull, changes)?))
         }
     }
@@ -1091,7 +1102,7 @@ pub(crate) fn handover_poses<'py>(
 ) -> PyResult<Bound<'py, PyTuple>> {
     let start = Vec::<f32>::from_py(start)?;
     let options = options.map(|o| o.0.clone()).unwrap_or_default();
-    let poses = batchplan::handover_poses(&robot.0, &start, &held.0, to, &options);
+    let poses = batchplan::handover_poses(&robot.0, &start, &held.0, batchplan::Hand(to), &options);
     PyTuple::new(py, poses.into_iter().map(Pose))
 }
 

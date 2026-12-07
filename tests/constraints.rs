@@ -8,8 +8,8 @@ mod common;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionWeights, Device, Error, HandConstraint, IkProblem, PlanOptions, PlanProblem, Pose,
-    Robot, RrtOptions, Trajectory, Worlds,
+    CollisionWeights, Device, Error, Hand, HandConstraint, IkProblem, PlanOptions, PlanProblem,
+    Pose, Robot, RrtOptions, Trajectory, WorldId, Worlds,
 };
 use glam::{Quat, Vec3};
 
@@ -27,7 +27,7 @@ fn samples(robot: &Robot, path: &[f32]) -> Vec<Vec<f32>> {
 }
 
 /// How far hand `hand`'s z axis is from `rotation`'s, and how far it turns about it (radians).
-fn tilt_and_twist(robot: &Robot, q: &[f32], hand: usize, rotation: Quat) -> (f32, f32) {
+fn tilt_and_twist(robot: &Robot, q: &[f32], hand: Hand, rotation: Quat) -> (f32, f32) {
     let relative = rotation.inverse() * robot.ee_pose(q, hand).rotation;
     let tilt = (relative * Vec3::Z).angle_between(Vec3::Z);
     let m = glam::Mat3::from_quat(relative);
@@ -39,7 +39,12 @@ fn tilt_and_twist(robot: &Robot, q: &[f32], hand: usize, rotation: Quat) -> (f32
 fn free(device: &Device, worlds: &Worlds, q: &[Vec<f32>]) -> bool {
     let flat: Vec<f32> = q.concat();
     let e = device
-        .evaluate(worlds, &vec![0; q.len()], &flat, &CollisionWeights::NONE)
+        .evaluate(
+            worlds,
+            &vec![WorldId(0); q.len()],
+            &flat,
+            &CollisionWeights::NONE,
+        )
         .unwrap();
     (0..q.len()).all(|i| e.collision_free(i))
 }
@@ -60,13 +65,13 @@ fn a_gripper_carried_past_a_pillar_stays_upright() {
         assert!(goals.len() >= 12, "only {} goals in reach", goals.len());
         let upright = HandConstraint {
             tilt: bound,
-            ..HandConstraint::new(0, Pose::new(Vec3::ZERO, down))
+            ..HandConstraint::new(Hand(0), Pose::new(Vec3::ZERO, down))
         };
         let problems: Vec<PlanProblem> = goals
             .iter()
             .map(|g| PlanProblem {
                 constraints: vec![upright],
-                ..PlanProblem::new(0, start.clone(), g.clone())
+                ..PlanProblem::new(start.clone(), g.clone())
             })
             .collect();
         let o = PlanOptions {
@@ -87,7 +92,7 @@ fn a_gripper_carried_past_a_pillar_stays_upright() {
                 let q = samples(&robot, &result.paths[base + seed]);
                 let most = q
                     .iter()
-                    .map(|q| tilt_and_twist(&robot, q, 0, down).0)
+                    .map(|q| tilt_and_twist(&robot, q, Hand(0), down).0)
                     .fold(0.0, f32::max);
                 assert!(
                     most <= bound + 1e-4,
@@ -124,7 +129,7 @@ fn a_gripper_carried_past_a_pillar_stays_upright() {
             .map(|s| {
                 samples(&robot, s.solution)
                     .iter()
-                    .map(|q| tilt_and_twist(&robot, q, 0, down).0.to_degrees())
+                    .map(|q| tilt_and_twist(&robot, q, Hand(0), down).0.to_degrees())
                     .fold(0.0, f32::max)
             })
             .collect();
@@ -151,13 +156,13 @@ fn optimized_seeds_that_break_their_constraints_are_invalid() {
     let bound = 5f32.to_radians();
     let upright = HandConstraint {
         tilt: bound,
-        ..HandConstraint::new(0, Pose::new(Vec3::ZERO, down))
+        ..HandConstraint::new(Hand(0), Pose::new(Vec3::ZERO, down))
     };
     let problems: Vec<PlanProblem> = goals
         .iter()
         .map(|g| PlanProblem {
             constraints: vec![upright],
-            ..PlanProblem::new(0, start.clone(), g.clone())
+            ..PlanProblem::new(start.clone(), g.clone())
         })
         .collect();
     let o = PlanOptions {
@@ -176,7 +181,7 @@ fn optimized_seeds_that_break_their_constraints_are_invalid() {
             }
             let most = samples(&robot, &result.paths[item])
                 .iter()
-                .map(|q| tilt_and_twist(&robot, q, 0, down).0)
+                .map(|q| tilt_and_twist(&robot, q, Hand(0), down).0)
                 .fold(0.0, f32::max);
             assert!(
                 most <= bound + 1e-4,
@@ -204,13 +209,13 @@ fn short_splines_are_repaired_within_their_constraints() {
     let bound = 1f32.to_radians();
     let upright = HandConstraint {
         tilt: bound,
-        ..HandConstraint::new(0, Pose::new(Vec3::ZERO, down))
+        ..HandConstraint::new(Hand(0), Pose::new(Vec3::ZERO, down))
     };
     let problems: Vec<PlanProblem> = goals
         .iter()
         .map(|g| PlanProblem {
             constraints: vec![upright],
-            ..PlanProblem::new(0, start.clone(), g.clone())
+            ..PlanProblem::new(start.clone(), g.clone())
         })
         .collect();
     let searched = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default()).unwrap();
@@ -240,7 +245,7 @@ fn short_splines_are_repaired_within_their_constraints() {
         );
         let most = samples(&robot, s.solution)
             .iter()
-            .map(|q| tilt_and_twist(&robot, q, 0, down).0)
+            .map(|q| tilt_and_twist(&robot, q, Hand(0), down).0)
             .fold(0.0, f32::max);
         assert!(
             most <= bound + 1e-4,
@@ -261,7 +266,7 @@ fn constrained_splines_stay_within_the_joint_ranges() {
     let worlds = device.upload(&[common::pillar_scene()]).unwrap();
     // The IK solution with the most clearance in the zone's corner, not the one nearest the ready
     // pose: its third joint at its limit.
-    let corner = IkProblem::new(0, Pose::new(common::zone_corner(), common::upright(0.0)));
+    let corner = IkProblem::new(Pose::new(common::zone_corner(), common::upright(0.0)));
     let start = batchplan::solve_ik(&device, &worlds, &[corner], &common::fixture_ik())
         .unwrap()
         .best(0)
@@ -275,11 +280,11 @@ fn constrained_splines_stay_within_the_joint_ranges() {
     );
     let upright = HandConstraint {
         tilt: 1f32.to_radians(),
-        ..HandConstraint::new(0, Pose::new(Vec3::ZERO, common::upright(0.0)))
+        ..HandConstraint::new(Hand(0), Pose::new(Vec3::ZERO, common::upright(0.0)))
     };
     let problem = PlanProblem {
         constraints: vec![upright],
-        ..PlanProblem::new(0, start, goals[6].clone())
+        ..PlanProblem::new(start, goals[6].clone())
     };
     let result = batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default()).unwrap();
     let path = result.best(0).expect("a path");
@@ -303,24 +308,24 @@ fn hands_stay_in_their_box_and_twist() {
     let device = Device::cpu(&robot).unwrap();
     let worlds = device.upload(&[common::pillar_scene()]).unwrap();
     let (start, goals) = common::upright_reaches(&device, &worlds, 24, &mut Rng::new(8)).unwrap();
-    let from = robot.ee_pose(&start, 0);
+    let from = robot.ee_pose(&start, Hand(0));
     let mut checked = [0; 2];
     for goal in &goals {
-        let to = robot.ee_pose(goal, 0);
+        let to = robot.ee_pose(goal, Hand(0));
         let middle = 0.5 * (from.position + to.position);
         let half = 0.5 * (to.position - from.position).abs() + Vec3::splat(0.1);
-        let twist = tilt_and_twist(&robot, goal, 0, from.rotation).1 + 0.15;
+        let twist = tilt_and_twist(&robot, goal, Hand(0), from.rotation).1 + 0.15;
         let constraint = HandConstraint {
             position: half,
             tilt: 0.5,
             twist,
-            ..HandConstraint::new(0, Pose::new(middle, from.rotation))
+            ..HandConstraint::new(Hand(0), Pose::new(middle, from.rotation))
         };
         let problem = PlanProblem {
             constraints: vec![constraint],
-            ..PlanProblem::new(0, start.clone(), goal.clone())
+            ..PlanProblem::new(start.clone(), goal.clone())
         };
-        let plain = PlanProblem::new(0, start.clone(), goal.clone());
+        let plain = PlanProblem::new(start.clone(), goal.clone());
         // Problems the box leaves no way through give up sooner.
         let o = PlanOptions {
             rrt: RrtOptions {
@@ -330,10 +335,11 @@ fn hands_stay_in_their_box_and_twist() {
             ..PlanOptions::default()
         };
         let result = batchplan::plan(&device, &worlds, &[problem, plain], &o).unwrap();
-        let outside =
-            |q: &[f32]| ((robot.ee_pose(q, 0).position - middle).abs() - half).max_element() > 1e-4;
+        let outside = |q: &[f32]| {
+            ((robot.ee_pose(q, Hand(0)).position - middle).abs() - half).max_element() > 1e-4
+        };
         let twisted = |q: &[f32]| {
-            let (tilt, turn) = tilt_and_twist(&robot, q, 0, from.rotation);
+            let (tilt, turn) = tilt_and_twist(&robot, q, Hand(0), from.rotation);
             tilt > 0.5 + 1e-4 || turn > twist + 1e-4
         };
         if let Some(path) = result.best(0) {
@@ -368,14 +374,14 @@ fn an_arm_carries_upright_while_the_other_waits() {
     let device = Device::cpu(&robot).unwrap();
     let worlds = device.upload(&[batchplan::World::default()]).unwrap();
     let start = robot.default_q().to_vec();
-    let (left, right) = (robot.hand_joints(0), robot.hand_joints(1));
-    let rotation = robot.ee_pose(&start, 0).rotation;
+    let (left, right) = (robot.hand_joints(Hand(0)), robot.hand_joints(Hand(1)));
+    let rotation = robot.ee_pose(&start, Hand(0)).rotation;
     let bound = 0.1;
     let mut rng = Rng::new(3);
     let mut planned = 0;
     for _ in 0..8 {
         // A goal for the left arm by IK at an upright pose nearby.
-        let target = robot.ee_pose(&start, 0).position
+        let target = robot.ee_pose(&start, Hand(0)).position
             + Vec3::new(
                 rng.range(-0.15, 0.15),
                 rng.range(-0.2, 0.2),
@@ -384,7 +390,7 @@ fn an_arm_carries_upright_while_the_other_waits() {
         let ik = batchplan::IkProblem {
             targets: vec![Some(Pose::new(target, rotation)), None],
             seed: Some(start.clone()),
-            ..batchplan::IkProblem::new(0, Pose::new(target, rotation))
+            ..batchplan::IkProblem::new(Pose::new(target, rotation))
         };
         let solved = batchplan::solve_ik(&device, &worlds, &[ik], &Default::default()).unwrap();
         let Some(goal) = solved.nearest(0, &start) else {
@@ -394,9 +400,9 @@ fn an_arm_carries_upright_while_the_other_waits() {
             hold: right.clone(),
             constraints: vec![HandConstraint {
                 tilt: bound,
-                ..HandConstraint::new(0, Pose::new(Vec3::ZERO, rotation))
+                ..HandConstraint::new(Hand(0), Pose::new(Vec3::ZERO, rotation))
             }],
-            ..PlanProblem::new(0, start.clone(), goal.to_vec())
+            ..PlanProblem::new(start.clone(), goal.to_vec())
         };
         let result =
             batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default()).unwrap();
@@ -412,7 +418,7 @@ fn an_arm_carries_upright_while_the_other_waits() {
             .any(|p| left.iter().any(|&j| p[j] != start[j]));
         assert!(moved, "the left arm should move");
         for q in samples(&robot, path) {
-            assert!(tilt_and_twist(&robot, &q, 0, rotation).0 <= bound + 1e-4);
+            assert!(tilt_and_twist(&robot, &q, Hand(0), rotation).0 <= bound + 1e-4);
         }
         planned += 1;
     }
@@ -422,7 +428,7 @@ fn an_arm_carries_upright_while_the_other_waits() {
 /// How far hand 1 is from its place `relative` in hand 0's frame: along each of that frame's axes
 /// at most (meters), and its tilt and twist (radians).
 fn off_its_place(robot: &Robot, q: &[f32], relative: Pose) -> (f32, f32, f32) {
-    let (a, b) = (robot.ee_pose(q, 0), robot.ee_pose(q, 1));
+    let (a, b) = (robot.ee_pose(q, Hand(0)), robot.ee_pose(q, Hand(1)));
     let now = a.inverse().mul_pose(b);
     let away = (now.position - relative.position).abs().max_element();
     let (tilt, twist) = {
@@ -461,7 +467,7 @@ fn two_hands_carry_a_tray_level_between_them() {
             .iter()
             .map(|g| PlanProblem {
                 constraints: carried.clone(),
-                ..PlanProblem::new(0, start.clone(), g.clone())
+                ..PlanProblem::new(start.clone(), g.clone())
             })
             .collect();
         let o = PlanOptions::default();
@@ -479,7 +485,7 @@ fn two_hands_carry_a_tray_level_between_them() {
                 let (a, tilt, twist) = off_its_place(&robot, q, place);
                 away = away.max(a);
                 turned = turned.max(tilt.max(twist));
-                tilted = tilted.max(tilt_and_twist(&robot, q, 0, common::upright(0.0)).0);
+                tilted = tilted.max(tilt_and_twist(&robot, q, Hand(0), common::upright(0.0)).0);
             }
             assert!(
                 away <= 2e-3 + 1e-5 && turned <= 0.02 + 1e-4 && tilted <= bound + 1e-4,
@@ -542,7 +548,7 @@ fn two_hands_carry_a_tray_level_between_them() {
                 .expect("the shifted goal is in reach");
             let problem = PlanProblem {
                 constraints: carried.clone(),
-                ..PlanProblem::new(0, start.clone(), goal)
+                ..PlanProblem::new(start.clone(), goal)
             };
             batchplan::plan(&device, &worlds, &[problem], &o).map(|r| r.best(0).is_some())
         };
@@ -579,7 +585,7 @@ fn splines_too_short_for_their_paths_grow() {
         .iter()
         .map(|g| PlanProblem {
             constraints: carried.clone(),
-            ..PlanProblem::new(0, start.clone(), g.clone())
+            ..PlanProblem::new(start.clone(), g.clone())
         })
         .collect();
     let o = PlanOptions {
@@ -607,7 +613,7 @@ fn splines_too_short_for_their_paths_grow() {
         let q = samples(&robot, s.solution);
         for q in &q {
             let (away, tilt, twist) = off_its_place(&robot, q, place);
-            let level = tilt_and_twist(&robot, q, 0, common::upright(0.0)).0;
+            let level = tilt_and_twist(&robot, q, Hand(0), common::upright(0.0)).0;
             assert!(
                 away <= 2e-3 + 1e-5 && tilt.max(twist) <= 0.02 + 1e-4 && level <= bound + 1e-4,
                 "carry {} moves the right hand {:.2} mm and {:.4} rad off its place, and tilts \
@@ -635,7 +641,7 @@ fn constrained_plans_do_not_depend_on_the_batch_or_device() {
     let upright = HandConstraint {
         position: 0.5 * (common::ZONE_MAX - common::ZONE_MIN) + Vec3::splat(0.05),
         tilt: 0.1,
-        ..HandConstraint::new(0, Pose::new(middle, common::upright(0.0)))
+        ..HandConstraint::new(Hand(0), Pose::new(middle, common::upright(0.0)))
     };
     let problems: Vec<PlanProblem> = goals
         .iter()
@@ -643,7 +649,7 @@ fn constrained_plans_do_not_depend_on_the_batch_or_device() {
         .map(|(i, g)| PlanProblem {
             // Every other problem unconstrained, so constrained ones share batches with others.
             constraints: if i % 2 == 0 { vec![upright] } else { vec![] },
-            ..PlanProblem::new(0, start.clone(), g.clone())
+            ..PlanProblem::new(start.clone(), g.clone())
         })
         .collect();
     let o = PlanOptions {

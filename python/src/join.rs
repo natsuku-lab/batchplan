@@ -68,7 +68,7 @@ impl Sequence {
             let key: String = key.extract()?;
             let s = &mut self.inner;
             match key.as_str() {
-                "world" => s.world = value.extract()?,
+                "world" => s.world = batchplan::WorldId(value.extract()?),
                 "paths" => (s.paths, self.dof) = paths(&value)?,
                 "blends" => s.blends = Vec::from_py(&value)?,
                 "constraints" => s.constraints = Vec::from_py(&value)?,
@@ -92,7 +92,7 @@ impl Sequence {
     #[new]
     #[pyo3(signature = (world, paths, blends, **changes))]
     fn new(
-        world: u32,
+        world: usize,
         paths: &Bound<'_, PyAny>,
         blends: &Bound<'_, PyAny>,
         changes: Option<&Bound<'_, PyDict>>,
@@ -100,7 +100,7 @@ impl Sequence {
         let (paths, dof) = self::paths(paths)?;
         let sequence = Self {
             inner: batchplan::Sequence {
-                world,
+                world: batchplan::WorldId(world),
                 paths,
                 blends: Vec::from_py(blends)?,
                 constraints: vec![],
@@ -113,8 +113,8 @@ impl Sequence {
 
     /// Index of its world in the uploaded batch.
     #[getter]
-    fn world(&self) -> u32 {
-        self.inner.world
+    fn world(&self) -> usize {
+        self.inner.world.0
     }
 
     /// The motions' paths in order: rest-to-rest B-spline control points `(points, dof)` each.
@@ -154,7 +154,7 @@ impl Sequence {
     fn __repr__(&self) -> String {
         format!(
             "Sequence(world={}, {} paths, blends={:?})",
-            self.inner.world,
+            self.inner.world.0,
             self.inner.paths.len(),
             self.inner.blends
         )

@@ -11,9 +11,9 @@ use std::f32::consts::FRAC_PI_2;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    Device, Error, HandSpeed, Held, IkProblem, Inertial, JointLimits, JointState, Near, Obstacle,
-    PathTiming, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, SphereOptions, StartMotion,
-    TorqueOptions, Trajectory, World,
+    Device, Error, Hand, HandSpeed, Held, IkProblem, Inertial, JointLimits, JointState, Near,
+    Obstacle, PathTiming, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, SphereOptions,
+    StartMotion, TorqueOptions, Trajectory, World, WorldId,
 };
 use glam::{Quat, Vec3};
 
@@ -49,13 +49,19 @@ fn planned(robot: &Robot, count: usize) -> Vec<Vec<f32>> {
     let goals: Vec<IkProblem> = worlds
         .iter()
         .enumerate()
-        .map(|(i, w)| IkProblem::new(i as u32, common::grasp_target(w, &mut rng)))
+        .map(|(i, w)| IkProblem {
+            world: WorldId(i),
+            ..IkProblem::new(common::grasp_target(w, &mut rng))
+        })
         .collect();
     let worlds = cpu.upload(&worlds).unwrap();
     let ik = batchplan::solve_ik(&cpu, &worlds, &goals, &common::fixture_ik()).unwrap();
     let problems: Vec<PlanProblem> = ik
         .solved()
-        .map(|s| PlanProblem::new(s.problem.world, robot.default_q(), s.solution))
+        .map(|s| PlanProblem {
+            world: s.problem.world,
+            ..PlanProblem::new(robot.default_q(), s.solution)
+        })
         .collect();
     let result = batchplan::plan(&cpu, &worlds, &problems, &PlanOptions::default()).unwrap();
     let paths: Vec<Vec<f32>> = result.solved().map(|s| s.solution.to_vec()).collect();
@@ -216,11 +222,13 @@ fn many_paths_are_timed_in_one_call_as_each_alone() {
                     return vec![];
                 }
                 let near = Near {
-                    point: robot.ee_pose(&paths[i][paths[i].len() - 7..], 0).position,
+                    point: robot
+                        .ee_pose(&paths[i][paths[i].len() - 7..], Hand(0))
+                        .position,
                     radius: 0.1,
                 };
                 let cap = |near: Option<Near>| HandSpeed {
-                    hand: 0,
+                    hand: Hand(0),
                     linear: 0.1,
                     angular: f32::INFINITY,
                     near,
@@ -550,7 +558,7 @@ fn replanning_while_moving_is_timed_about_as_fast_as_from_rest() {
             .collect()
     };
     let problems: Vec<PlanProblem> = (0..16)
-        .map(|_| PlanProblem::new(0, random(), random()))
+        .map(|_| PlanProblem::new(random(), random()))
         .collect();
     let plans = batchplan::plan(&cpu, &worlds, &problems, &PlanOptions::default()).unwrap();
     let mut state = JointState::new(n);
@@ -562,7 +570,7 @@ fn replanning_while_moving_is_timed_about_as_fast_as_from_rest() {
             velocity: state.velocity.clone(),
             acceleration: state.acceleration.clone(),
         };
-        let rest = PlanProblem::new(0, state.position.clone(), random());
+        let rest = PlanProblem::new(state.position.clone(), random());
         let moving = PlanProblem {
             start_motion: Some(motion.clone()),
             ..rest.clone()
@@ -617,7 +625,7 @@ fn paths_planned_from_a_moving_start_run_from_it() {
                 .collect()
         };
         let problems: Vec<PlanProblem> = (0..160)
-            .map(|_| PlanProblem::new(0, random(), random()))
+            .map(|_| PlanProblem::new(random(), random()))
             .collect();
         let plans = batchplan::plan(&cpu, &worlds, &problems, &PlanOptions::default()).unwrap();
         let mut state = JointState::new(n);
@@ -631,7 +639,7 @@ fn paths_planned_from_a_moving_start_run_from_it() {
             };
             moving.push(PlanProblem {
                 start_motion: Some(motion),
-                ..PlanProblem::new(0, state.position.clone(), random())
+                ..PlanProblem::new(state.position.clone(), random())
             });
             states.push(state.clone());
         }
@@ -878,7 +886,8 @@ fn a_replan_keeps_the_start_only_the_timings_second_pass_fits() {
         };
         let problem = PlanProblem {
             start_motion: Some(motion.clone()),
-            ..PlanProblem::new(world, start.to_vec(), goal.to_vec())
+            world: WorldId(world),
+            ..PlanProblem::new(start.to_vec(), goal.to_vec())
         };
         let plans = batchplan::plan(&cpu, &worlds, &[problem], &PlanOptions::default()).unwrap();
         let path = plans
@@ -948,7 +957,7 @@ fn hand_motion(robot: &Robot, trajectory: &Trajectory, tool: Pose) -> ([f32; 2],
     let poses: Vec<_> = samples
         .positions
         .chunks(robot.dof())
-        .map(|q| robot.ee_pose(q, 0).mul_pose(tool))
+        .map(|q| robot.ee_pose(q, Hand(0)).mul_pose(tool))
         .collect();
     let (mut peaks, mut totals) = ([0.0f32; 2], [0.0f32; 2]);
     for w in poses.windows(3) {
@@ -1005,7 +1014,7 @@ fn hand_speed_caps_hold_and_bind() {
         ];
         for cap in caps {
             let speed = HandSpeed {
-                hand: 0,
+                hand: Hand(0),
                 linear: cap[0],
                 angular: cap[1],
                 near: None,
@@ -1028,7 +1037,7 @@ fn hand_speed_caps_hold_and_bind() {
         }
         let cap = hand_motion(&robot, &fastest, tip).0[0] / 2.0;
         let at_tip = HandSpeed {
-            hand: 0,
+            hand: Hand(0),
             linear: cap,
             angular: f32::INFINITY,
             near: None,
@@ -1050,7 +1059,7 @@ fn hand_speed_caps_hold_and_bind() {
     );
     // A hand with neither cap is timed as the joints alone allow.
     let uncapped = HandSpeed {
-        hand: 0,
+        hand: Hand(0),
         linear: f32::INFINITY,
         angular: f32::INFINITY,
         near: None,
@@ -1072,7 +1081,7 @@ fn hand_speed_caps_hold_and_bind() {
         "the hand moves at {moved} m/s and turns at {turned} rad/s"
     );
     let capped = |tool_offset: Option<Pose>| HandSpeed {
-        hand: 0,
+        hand: Hand(0),
         linear: 0.1,
         angular: f32::INFINITY,
         near: None,
@@ -1104,7 +1113,7 @@ fn hand_speed_caps_hold_and_bind() {
     let bad = [(1, 0.2, 0.5), (0, 0.0, 0.5), (0, 0.2, f32::NAN)];
     for (hand, linear, angular) in bad {
         let speed = HandSpeed {
-            hand,
+            hand: Hand(hand),
             linear,
             angular,
             near: None,
@@ -1159,7 +1168,7 @@ fn a_ball_the_hand_only_clips_slows_it_there_alone() {
     for path in &planned(&robot, 8)[..4] {
         let free = Trajectory::try_new(&robot, path, 1.0).unwrap();
         let whole = HandSpeed {
-            hand: 0,
+            hand: Hand(0),
             linear: cap,
             angular: f32::INFINITY,
             near: None,
@@ -1172,7 +1181,7 @@ fn a_ball_the_hand_only_clips_slows_it_there_alone() {
             .unwrap()
             .positions
             .chunks(robot.dof())
-            .map(|q| robot.ee_pose(q, 0).position)
+            .map(|q| robot.ee_pose(q, Hand(0)).position)
             .collect();
         for tenth in 2..9 {
             // A ball beside the path where the hand is after this share of the motion, reaching
@@ -1231,24 +1240,24 @@ fn a_hand_speed_near_a_point_follows_its_own_hand() {
     let worlds = cpu.upload(&[World::default()]).unwrap();
     let start = robot.default_q().to_vec();
     let mut goal = start.clone();
-    let joints = robot.hand_joints(1);
+    let joints = robot.hand_joints(Hand(1));
     goal[joints[0]] += 0.8;
     goal[joints[3]] += 0.5;
-    let problem = PlanProblem::new(0, &start[..], &goal[..]);
+    let problem = PlanProblem::new(&start[..], &goal[..]);
     let planned = batchplan::plan(&cpu, &worlds, &[problem], &PlanOptions::default()).unwrap();
     let path = planned
         .solved()
         .next()
         .expect("a free motion plans")
         .solution;
-    let still = [&start, &goal].map(|q| robot.ee_pose(q, 0).position);
+    let still = [&start, &goal].map(|q| robot.ee_pose(q, Hand(0)).position);
     assert!(still[0].distance(still[1]) < 1e-6, "the first hand moves");
     let near = Near {
-        point: robot.ee_pose(&path[path.len() - n..], 1).position,
+        point: robot.ee_pose(&path[path.len() - n..], Hand(1)).position,
         radius: 0.08,
     };
     let speed = HandSpeed {
-        hand: 1,
+        hand: Hand(1),
         linear: 0.03,
         angular: f32::INFINITY,
         near: Some(near),
@@ -1280,7 +1289,7 @@ fn a_hand_speed_near_a_point_holds_there_alone() {
     for path in &planned(&robot, 8) {
         let ends = [&path[path.len() - n..], &path[..n]];
         let speed = |near: Option<Near>| HandSpeed {
-            hand: 0,
+            hand: Hand(0),
             linear: cap,
             angular: f32::INFINITY,
             near,
@@ -1290,7 +1299,7 @@ fn a_hand_speed_near_a_point_holds_there_alone() {
         let whole = Trajectory::with_hand_speed(&robot, path, &[speed(None)]).unwrap();
         for (end, q) in ends.into_iter().enumerate() {
             let near = Near {
-                point: robot.ee_pose(q, 0).position,
+                point: robot.ee_pose(q, Hand(0)).position,
                 radius: 0.1,
             };
             let zoned = Trajectory::with_hand_speed(&robot, path, &[speed(Some(near))]).unwrap();
@@ -1335,13 +1344,13 @@ fn a_hand_speed_near_a_point_holds_there_alone() {
     let (turn, tip) = turning_in_place(&robot);
     let near = Near {
         point: robot
-            .ee_pose(&turn[turn.len() - n..], 0)
+            .ee_pose(&turn[turn.len() - n..], Hand(0))
             .mul_pose(tip)
             .position,
         radius: 0.1,
     };
     let at = |tool_offset: Option<Pose>| HandSpeed {
-        hand: 0,
+        hand: Hand(0),
         linear: cap,
         angular: f32::INFINITY,
         near: Some(near),
@@ -1378,13 +1387,13 @@ fn hand_speeds_hold_together_each_where_it_is() {
     let robot = common::panda().unwrap();
     let n = robot.dof();
     let path = &planned(&robot, 8)[0];
-    let ends = [&path[..n], &path[path.len() - n..]].map(|q| robot.ee_pose(q, 0).position);
+    let ends = [&path[..n], &path[path.len() - n..]].map(|q| robot.ee_pose(q, Hand(0)).position);
     assert!(
         ends[0].distance(ends[1]) > 0.3,
         "the motion is short: {ends:?}"
     );
     let zone = |point: Vec3, linear: f32| HandSpeed {
-        hand: 0,
+        hand: Hand(0),
         linear,
         angular: f32::INFINITY,
         near: Some(Near {
@@ -1419,7 +1428,7 @@ fn hand_speeds_hold_together_each_where_it_is() {
     // A cap on the hand's speed near the goal with one on its turning throughout: each binds,
     // though each leaves the other's kind uncapped.
     let turning = HandSpeed {
-        hand: 0,
+        hand: Hand(0),
         linear: f32::INFINITY,
         angular: hand_motion(&robot, &alone(tight), Pose::IDENTITY).0[1] / 2.0,
         near: None,
@@ -1618,7 +1627,7 @@ fn block(mass: f32) -> Held {
         rotation: Quat::IDENTITY,
     };
     Held {
-        hand: 0,
+        hand: Hand(0),
         grasp: Pose::new(Vec3::new(0.0, 0.0, -0.06), Quat::IDENTITY),
         payload: Some(Inertial::solid(mass, &object).unwrap()),
         object,

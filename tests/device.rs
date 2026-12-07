@@ -9,11 +9,12 @@ use std::f32::consts::{FRAC_PI_2, PI};
 
 use batchplan::rng::Rng;
 use batchplan::{
-    AttachedObject, CollisionWeights, Device, Error, Goal, GripperCalibration, HandConstraint,
-    Held, IkOptions, IkProblem, IkResult, JoinOptions, JointState, Obstacle, Place, PlanOptions,
-    PlanProblem, Pose, Pull, RestOptions, RestProblem, Robot, RobotOptions, RrtOptions, Screw,
-    SdfGrid, Sequence, ShortcutOptions, SphereOptions, StartMotion, Surface, SurfaceGraspOptions,
-    TaskOptions, ToolPathOptions, Touch, Trajectory, Turn, World,
+    AttachedObject, CollisionWeights, Device, Error, Goal, GripperCalibration, Hand,
+    HandConstraint, Held, IkOptions, IkProblem, IkResult, JoinOptions, JointState, Obstacle,
+    ObstacleId, Place, PlanOptions, PlanProblem, Pose, Pull, RestOptions, RestProblem, Robot,
+    RobotOptions, RrtOptions, Screw, SdfGrid, Sequence, ServoOptions, ShortcutOptions,
+    SphereOptions, StartMotion, Surface, SurfaceGraspOptions, TaskOptions, ToolPathOptions, Touch,
+    Trajectory, Turn, World, WorldId,
 };
 use glam::{Quat, Vec3};
 
@@ -70,9 +71,9 @@ fn an_obstacle_turned_by_a_rotation_not_quite_unit_is_not_stretched() {
         for device in common::devices(&robot) {
             let name = device.name();
             let worlds = device.upload(&[unit.clone(), scaled.clone()]).unwrap();
-            let of = |world: u32| {
+            let of = |world: usize| {
                 device
-                    .evaluate(&worlds, &vec![world; 300], &q, &weights)
+                    .evaluate(&worlds, &vec![WorldId(world); 300], &q, &weights)
                     .unwrap()
             };
             let (as_unit, as_scaled) = (of(0), of(1));
@@ -112,7 +113,7 @@ fn a_relocked_robot_collides_where_one_loaded_there_does() {
     let loaded = panda(0.9);
     // A box beside the arm turned 0.9 rad, clear of it unturned.
     let q = [0.3, 0.0, -2.0, 0.0, 1.8, 0.8];
-    let hand = loaded.ee_pose(&q, 0).position;
+    let hand = loaded.ee_pose(&q, Hand(0)).position;
     let world = World::new(vec![Obstacle::cuboid(hand, Vec3::splat(0.05))]);
     let w = CollisionWeights {
         world: 10.0,
@@ -122,14 +123,16 @@ fn a_relocked_robot_collides_where_one_loaded_there_does() {
     };
     for device in common::devices(&robot) {
         let worlds = device.upload(std::slice::from_ref(&world)).unwrap();
-        let unturned = device.evaluate(&worlds, &[0], &q, &w).unwrap();
+        let unturned = device.evaluate(&worlds, &[WorldId(0)], &q, &w).unwrap();
         assert!(unturned.collision_free(0), "{device:?}: clear before");
         let turned = device.with_robot(&relocked).unwrap();
         let fresh = Device::cpu(&loaded).unwrap();
         let fresh_worlds = fresh.upload(std::slice::from_ref(&world)).unwrap();
         let (a, b) = (
-            turned.evaluate(&worlds, &[0], &q, &w).unwrap(),
-            fresh.evaluate(&fresh_worlds, &[0], &q, &w).unwrap(),
+            turned.evaluate(&worlds, &[WorldId(0)], &q, &w).unwrap(),
+            fresh
+                .evaluate(&fresh_worlds, &[WorldId(0)], &q, &w)
+                .unwrap(),
         );
         assert!(!a.collision_free(0), "{device:?}: the box is in the way");
         let close = |x: f32, y: f32| (x - y).abs() <= 1e-4 * (1.0 + y.abs());
@@ -213,28 +216,55 @@ fn malformed_batches_are_errors_on_every_device() {
         let name = d.name();
         let worlds = d.upload(&scene).unwrap();
         let elsewhere = Device::cpu(&robot).unwrap().upload(&scene).unwrap();
-        let err = d.evaluate(&elsewhere, &[0], &q, &none).unwrap_err();
+        let err = d
+            .evaluate(&elsewhere, &[WorldId(0)], &q, &none)
+            .unwrap_err();
         assert!(
             matches!(err, Error::Input(_)),
             "{name}: worlds uploaded to another device give {err:?}"
         );
         assert!(
-            d.evaluate(&worlds, &[0, 0], &q, &none).is_err(),
+            d.evaluate(&worlds, &[WorldId(0), WorldId(0)], &q, &none)
+                .is_err(),
             "{name}: two items, one configuration"
         );
         assert!(
-            d.evaluate(&worlds, &[0], &q[..6], &none).is_err(),
+            d.evaluate(&worlds, &[WorldId(0)], &q[..6], &none).is_err(),
             "{name}: configuration missing a joint"
         );
-        assert!(
-            d.evaluate(&worlds, &[1], &q, &none).is_err(),
-            "{name}: world index past the end"
-        );
+        // A world past the end is refused naming it, one past what 32 bits count too: evaluated,
+        // servoed to and as a problem's.
+        let state = JointState {
+            position: q.clone(),
+            ..JointState::new(robot.dof())
+        };
+        let pose = robot.ee_pose(&q, Hand(0));
+        for past in [WorldId(1), WorldId(1 << 32)] {
+            let named = |r: Result<(), Error>| {
+                let words = format!("references world {}", past.0);
+                matches!(r, Err(Error::Input(said)) if said.contains(&words))
+            };
+            let evaluated = d.evaluate(&worlds, &[WorldId(0), past], &[&q[..], &q].concat(), &none);
+            let servoed =
+                batchplan::servo(&d, &worlds, past, &state, pose, &ServoOptions::default());
+            let solved = batchplan::solve_ik(
+                &d,
+                &worlds,
+                &[IkProblem {
+                    world: past,
+                    ..IkProblem::new(pose)
+                }],
+                &IkOptions::default(),
+            );
+            assert!(named(evaluated.map(|_| ())), "{name}: evaluate in {past}");
+            assert!(named(servoed.map(|_| ())), "{name}: servo in {past}");
+            assert!(named(solved.map(|_| ())), "{name}: IK in {past}");
+        }
         let none_kept = IkOptions {
             kept: 0,
             ..IkOptions::default()
         };
-        let reachable = [IkProblem::new(0, robot.ee_pose(&q, 0))];
+        let reachable = [IkProblem::new(robot.ee_pose(&q, Hand(0)))];
         assert!(
             matches!(
                 batchplan::solve_ik(&d, &worlds, &reachable, &none_kept),
@@ -246,14 +276,14 @@ fn malformed_batches_are_errors_on_every_device() {
         unknown[0] = f32::NAN;
         assert!(
             matches!(
-                d.contacts(&worlds, &[0], &unknown, 0.0),
+                d.contacts(&worlds, &[WorldId(0)], &unknown, 0.0),
                 Err(Error::Input(_))
             ),
             "{name}: contacts of a configuration that is not finite"
         );
         assert!(
             matches!(
-                d.evaluate(&worlds, &[0], &unknown, &none),
+                d.evaluate(&worlds, &[WorldId(0)], &unknown, &none),
                 Err(Error::Input(_))
             ),
             "{name}: a configuration that is not finite"
@@ -266,23 +296,29 @@ fn malformed_batches_are_errors_on_every_device() {
         };
         assert!(
             matches!(
-                d.evaluate(&worlds, &[0], &q, &no_margin),
+                d.evaluate(&worlds, &[WorldId(0)], &q, &no_margin),
                 Err(Error::Input(_))
             ),
             "{name}: a margin that is not a number"
         );
-        let target = robot.ee_pose(&q, 0);
+        let target = robot.ee_pose(&q, Hand(0));
         assert!(
             batchplan::solve_ik(
                 &d,
                 &worlds,
-                &[IkProblem::new(1, target)],
+                &[IkProblem {
+                    world: WorldId(1),
+                    ..IkProblem::new(target)
+                }],
                 &IkOptions::default()
             )
             .is_err(),
             "{name}: IK"
         );
-        let problem = PlanProblem::new(1, q.clone(), q.clone());
+        let problem = PlanProblem {
+            world: WorldId(1),
+            ..PlanProblem::new(q.clone(), q.clone())
+        };
         assert!(
             batchplan::plan(&d, &worlds, &[problem], &PlanOptions::default()).is_err(),
             "{name}: plan"
@@ -291,7 +327,7 @@ fn malformed_batches_are_errors_on_every_device() {
         let input = |r: Result<_, Error>| matches!(r, Err(Error::Input(_)));
         let mut beyond = q.clone();
         beyond[3] = robot.upper()[3] + 0.5;
-        let past_limits = PlanProblem::new(0, q.clone(), beyond);
+        let past_limits = PlanProblem::new(q.clone(), beyond);
         assert!(
             input(
                 batchplan::plan(&d, &worlds, &[past_limits], &PlanOptions::default()).map(|_| ())
@@ -305,7 +341,7 @@ fn malformed_batches_are_errors_on_every_device() {
         let ik = batchplan::solve_ik(
             &d,
             &worlds,
-            &[IkProblem::new(0, skewed)],
+            &[IkProblem::new(skewed)],
             &IkOptions::default(),
         );
         assert!(input(ik.map(|_| ())), "{name}: a non-unit target rotation");
@@ -359,7 +395,7 @@ fn malformed_batches_are_errors_on_every_device() {
         // all, are refused before any search; the finest spacing taken still plans.
         let mut aside = q.clone();
         aside[0] += 0.5;
-        let reach = PlanProblem::new(0, q.clone(), aside);
+        let reach = PlanProblem::new(q.clone(), aside);
         for resolution in [0.0, 1e-30, f32::INFINITY] {
             let mut searched = PlanOptions::default();
             searched.rrt.resolution = resolution;
@@ -404,7 +440,7 @@ fn malformed_batches_are_errors_on_every_device() {
             [a.repeat(3), between, b.repeat(3)].concat()
         };
         let sequence = |paths: Vec<Vec<f32>>| Sequence {
-            world: 0,
+            world: WorldId(0),
             blends: vec![0.05],
             paths,
             constraints: vec![],
@@ -422,7 +458,7 @@ fn malformed_batches_are_errors_on_every_device() {
         // A joint held that the robot lacks.
         let holding = IkProblem {
             hold: vec![robot.dof()],
-            ..IkProblem::new(0, target)
+            ..IkProblem::new(target)
         };
         let ik = batchplan::solve_ik(&d, &worlds, &[holding], &IkOptions::default());
         assert!(
@@ -432,18 +468,18 @@ fn malformed_batches_are_errors_on_every_device() {
         // A start or a goal past what its constraints keep, and a bound below nothing.
         let mut turned = q.clone();
         turned[6] -= 0.5;
-        let level = robot.ee_pose(&q, 0);
+        let level = robot.ee_pose(&q, Hand(0));
         let tipped = Pose::new(level.position, level.rotation * Quat::from_rotation_x(0.3));
         let kept = |constraint: HandConstraint| {
             let problem = PlanProblem {
                 constraints: vec![constraint],
-                ..PlanProblem::new(0, q.clone(), turned.clone())
+                ..PlanProblem::new(q.clone(), turned.clone())
             };
             batchplan::plan(&d, &worlds, &[problem], &PlanOptions::default()).map(|_| ())
         };
         let tilt = |pose, tilt| HandConstraint {
             tilt,
-            ..HandConstraint::new(0, pose)
+            ..HandConstraint::new(Hand(0), pose)
         };
         kept(tilt(level, 0.1)).expect("both ends keep a level hand");
         assert!(
@@ -456,7 +492,7 @@ fn malformed_batches_are_errors_on_every_device() {
         let knobs = d.upload(&[World::new(vec![knob])]).unwrap();
         let above = Pose::new(Vec3::new(0.0, 0.0, 0.005), Quat::from_rotation_x(PI));
         let tasks = TaskOptions::default();
-        let turn = |angle| Turn::new(0, q.as_slice(), 0, vec![above], angle);
+        let turn = |angle| Turn::new(q.as_slice(), ObstacleId(0), vec![above], angle);
         batchplan::turn(&d, &knobs, &[turn(FRAC_PI_2)], &tasks).expect("a quarter turn");
         let turned = batchplan::turn(&d, &knobs, &[turn(1e13)], &tasks);
         assert!(input(turned.map(|_| ())), "{name}: a turn of 1e13 rad");
@@ -471,7 +507,8 @@ fn malformed_batches_are_errors_on_every_device() {
             input(turned.map(|_| ())),
             "{name}: a turn at a precision of 1e-30 m"
         );
-        let pull = |distance| Pull::new(0, q.as_slice(), 0, vec![above], Vec3::Z, distance);
+        let pull =
+            |distance| Pull::new(q.as_slice(), ObstacleId(0), vec![above], Vec3::Z, distance);
         batchplan::pull(&d, &knobs, &[pull(0.05)], &tasks).expect("a pull of 5 cm");
         let far = pull(f32::MAX);
         let pulled = batchplan::pull(&d, &knobs, &[far], &tasks);
@@ -482,7 +519,7 @@ fn malformed_batches_are_errors_on_every_device() {
     let pinned = HandConstraint {
         tilt: 0.0,
         twist: 0.0,
-        ..HandConstraint::new(0, robot.ee_pose(&q, 0))
+        ..HandConstraint::new(Hand(0), robot.ee_pose(&q, Hand(0)))
     };
     let turned = |by: f32| {
         let mut at = q.clone();
@@ -501,21 +538,24 @@ fn malformed_batches_are_errors_on_every_device() {
         also: vec![],
         locked: HashMap::new(),
         spheres: SphereOptions::default(),
-        hand,
+        hand: Hand(hand),
         object: Obstacle::sphere(Vec3::ZERO, 0.02),
         grasp: Pose::new(Vec3::new(0.0, 0.0, -0.05), Quat::IDENTITY),
         payload: None,
     };
     let cpu = Device::cpu(&robot).unwrap();
     let worlds = cpu.upload(&scene).unwrap();
-    let target = robot.ee_pose(&q, 0);
+    let target = robot.ee_pose(&q, Hand(0));
     let ik = [
         IkProblem {
             holding: Some(ball(0)),
-            ..IkProblem::new(0, target)
+            ..IkProblem::new(target)
         },
-        IkProblem::new(0, target),
-        IkProblem::new(7, target),
+        IkProblem::new(target),
+        IkProblem {
+            world: WorldId(7),
+            ..IkProblem::new(target)
+        },
     ];
     let err = batchplan::solve_ik(&cpu, &worlds, &ik, &IkOptions::default()).unwrap_err();
     assert!(err.to_string().contains("IK problem 2"), "{err}");
@@ -526,14 +566,14 @@ fn malformed_batches_are_errors_on_every_device() {
     let two = Robot::load(common::asset("franka/franka_panda.urdf"), &two_hands).unwrap();
     let both = Device::cpu(&two).unwrap();
     let resting = World {
-        touch: vec![Touch::held(0, 0)],
+        touch: vec![Touch::held(ObstacleId(0), Hand(0))],
         ..scene[0].clone()
     };
     let touching = both.upload(&[resting]).unwrap();
     let at = two.default_q().to_vec();
     let other_hand = PlanProblem {
         holding: Some(ball(1)),
-        ..PlanProblem::new(0, at.clone(), at)
+        ..PlanProblem::new(at.clone(), at)
     };
     let planned = batchplan::plan(&both, &touching, &[other_hand], &PlanOptions::default());
     assert!(
@@ -551,7 +591,7 @@ fn malformed_batches_are_errors_on_every_device() {
             locked: [("panda_joint1".to_string(), 0.8)].into(),
             ..ball(0)
         }),
-        ..PlanProblem::new(0, at.clone(), at)
+        ..PlanProblem::new(at.clone(), at)
     };
     let worlds = carried.upload(&[World::default()]).unwrap();
     let planned = batchplan::plan(&carried, &worlds, &[turning], &PlanOptions::default());
@@ -563,7 +603,7 @@ fn malformed_batches_are_errors_on_every_device() {
     let turntable = Robot::from_urdf(common::TURNTABLE, &RobotOptions::default()).unwrap();
     let spinning = Device::cpu(&turntable).unwrap();
     let worlds = spinning.upload(&[World::default()]).unwrap();
-    let infinite = PlanProblem::new(0, vec![f32::INFINITY, 0.0], vec![0.0, 0.0]);
+    let infinite = PlanProblem::new(vec![f32::INFINITY, 0.0], vec![0.0, 0.0]);
     let planned = batchplan::plan(&spinning, &worlds, &[infinite], &PlanOptions::default());
     assert!(
         matches!(planned, Err(Error::Input(_))),
@@ -575,7 +615,7 @@ fn malformed_batches_are_errors_on_every_device() {
     let holder = cpu
         .with_robot(&robot.attach(&ball(0).attachment(&robot).unwrap()).unwrap())
         .unwrap();
-    let place = |held: Held| Place::new(0, q.as_slice(), held, vec![Pose::IDENTITY]);
+    let place = |held: Held| Place::new(q.as_slice(), held, vec![Pose::IDENTITY]);
     let tasks = TaskOptions::default();
     let placed = batchplan::place(&holder, &worlds, &[place(ball(0))], &tasks);
     assert!(
@@ -612,7 +652,7 @@ fn malformed_batches_are_errors_on_every_device() {
         Err(Error::Input(_))
     ));
     let gripper = robot
-        .gripper(0, &GripperCalibration::new(0.08, 0.0, HashMap::new()))
+        .gripper(Hand(0), &GripperCalibration::new(0.08, 0.0, HashMap::new()))
         .unwrap();
     let grasped = batchplan::grasps_on(
         &cpu,
@@ -655,7 +695,7 @@ fn a_batch_past_what_32_bits_count_is_refused_before_it_is_allocated() {
             ..IkOptions::default()
         };
         half.check().expect("2^31 seeds of one problem are a batch");
-        let problem = IkProblem::new(0, robot.ee_pose(&q, 0));
+        let problem = IkProblem::new(robot.ee_pose(&q, Hand(0)));
         let two = [problem.clone(), problem];
         let err = batchplan::solve_ik(&d, &worlds, &two, &half).unwrap_err();
         refused(&name, err);
@@ -666,7 +706,7 @@ fn a_batch_past_what_32_bits_count_is_refused_before_it_is_allocated() {
         };
         half.check()
             .expect("2^31 optimization seeds of one problem are a batch");
-        let problem = PlanProblem::new(0, q.clone(), q.clone());
+        let problem = PlanProblem::new(q.clone(), q.clone());
         let two = [problem.clone(), problem];
         let err = batchplan::plan(&d, &worlds, &two, &half).unwrap_err();
         refused(&name, err);
@@ -682,7 +722,10 @@ fn a_batch_past_what_32_bits_count_is_refused_before_it_is_allocated() {
         posed
             .check()
             .expect("sixteen times 2^28 - 1 seeds of one pose goal are a batch");
-        let reach = PlanProblem::new(0, q.clone(), Goal::Poses(vec![Some(robot.ee_pose(&q, 0))]));
+        let reach = PlanProblem::new(
+            q.clone(),
+            Goal::Poses(vec![Some(robot.ee_pose(&q, Hand(0)))]),
+        );
         let err = batchplan::plan(&d, &worlds, &[reach.clone(), reach], &posed).unwrap_err();
         refused(&name, err);
     }
@@ -725,7 +768,7 @@ fn exact_up_to_the_margins(robot: &Robot, self_counted: bool) {
     let q: Vec<f32> = (0..items * n)
         .map(|i| rng.range(robot.lower()[i % n], robot.upper()[i % n]))
         .collect();
-    let item_world = vec![0; items];
+    let item_world = vec![WorldId(0); items];
     let scene = [common::tabletop(&mut Rng::new(4))];
     let margin = 0.05;
     let near = CollisionWeights {
@@ -869,7 +912,7 @@ fn obstacles_of_no_size_are_measured_and_kept_out_of_on_every_device() {
             }
             near += usize::from(c >= 0.0);
             through += usize::from(c < 0.0);
-            item_world.push(w as u32);
+            item_world.push(WorldId(w));
             q.extend(at);
             expected.push(c);
         }
@@ -893,7 +936,8 @@ fn obstacles_of_no_size_are_measured_and_kept_out_of_on_every_device() {
     let seeded: Vec<IkProblem> = (q.chunks(n).zip(&item_world))
         .map(|(at, &w)| IkProblem {
             seed: Some(at.to_vec()),
-            ..IkProblem::new(w, robot.ee_pose(at, 0))
+            world: w,
+            ..IkProblem::new(robot.ee_pose(at, Hand(0)))
         })
         .collect();
     for d in common::devices(&robot) {
@@ -906,7 +950,7 @@ fn obstacles_of_no_size_are_measured_and_kept_out_of_on_every_device() {
         let ik = batchplan::solve_ik(&d, &worlds, &seeded, &unmoved).unwrap();
         assert_eq!(ik.q, q, "{name}: IK left its seeds where they start");
         for (i, &c) in expected.iter().enumerate() {
-            let shape = shapes[item_world[i] as usize].0;
+            let shape = shapes[item_world[i].0].0;
             let measured = exact.world_clearance[i];
             assert!(
                 (measured - c).abs() < 2e-5,
@@ -942,7 +986,7 @@ fn obstacles_of_no_size_are_measured_and_kept_out_of_on_every_device() {
         })
         .collect();
     let met = cpu
-        .evaluate(&on_cpu, &[0; 101], &line, &CollisionWeights::NONE)
+        .evaluate(&on_cpu, &[WorldId(0); 101], &line, &CollisionWeights::NONE)
         .unwrap();
     assert!(
         (0..101).any(|i| !met.collision_free(i)),
@@ -951,7 +995,7 @@ fn obstacles_of_no_size_are_measured_and_kept_out_of_on_every_device() {
     for d in common::devices(&robot) {
         let name = d.name();
         let worlds = d.upload(&walled).unwrap();
-        let problem = PlanProblem::new(0, start.clone(), goal.clone());
+        let problem = PlanProblem::new(start.clone(), goal.clone());
         let result = batchplan::plan(&d, &worlds, &[problem], &PlanOptions::default()).unwrap();
         let path = result
             .best(0)
@@ -961,7 +1005,7 @@ fn obstacles_of_no_size_are_measured_and_kept_out_of_on_every_device() {
             .sample(1000.0)
             .unwrap()
             .positions;
-        let items = vec![0; samples.len() / n];
+        let items = vec![WorldId(0); samples.len() / n];
         let e = cpu
             .evaluate(&on_cpu, &items, &samples, &CollisionWeights::NONE)
             .unwrap();
@@ -1015,7 +1059,7 @@ fn contacts_measure_a_rotated_grid_as_clearance_does() {
     let worlds = cpu.upload(&scenes).unwrap();
     let expected: Vec<Vec<f32>> = (0..2)
         .map(|world| {
-            cpu.evaluate(&worlds, &vec![world; 128], &q, &everything)
+            cpu.evaluate(&worlds, &vec![WorldId(world); 128], &q, &everything)
                 .unwrap()
                 .world_clearance
         })
@@ -1033,7 +1077,7 @@ fn contacts_measure_a_rotated_grid_as_clearance_does() {
         let worlds = device.upload(&scenes).unwrap();
         for (world, expected) in expected.iter().enumerate() {
             let found = device
-                .contacts(&worlds, &vec![world as u32; 128], &q, 2.0)
+                .contacts(&worlds, &vec![WorldId(world); 128], &q, 2.0)
                 .unwrap();
             for (contacts, &distance) in found.iter().zip(expected) {
                 #[expect(
@@ -1042,7 +1086,7 @@ fn contacts_measure_a_rotated_grid_as_clearance_does() {
                 )]
                 let nearest = contacts.iter().find_map(|contact| match contact {
                     batchplan::Contact::World {
-                        obstacle: 0,
+                        obstacle: ObstacleId(0),
                         distance,
                         ..
                     } => Some(*distance),
@@ -1066,12 +1110,14 @@ fn contacts_name_what_each_clearance_measures() {
     let q: Vec<f32> = (0..items * n)
         .map(|i| rng.range(robot.lower()[i % n], robot.upper()[i % n]))
         .collect();
-    let item_world = vec![0; items];
+    let item_world = vec![WorldId(0); items];
     let scene = common::tabletop(&mut Rng::new(4));
     // The table may touch every link: it names no contact.
     let mut touching = scene.clone();
     let links: Vec<String> = robot.collision_model().spheres.keys().cloned().collect();
-    touching.touch.push(batchplan::Touch::new(0, links));
+    touching
+        .touch
+        .push(batchplan::Touch::new(ObstacleId(0), links));
     // A table the base stands in, which no joint moves it out of: not a contact either.
     let mounted = World::new(vec![Obstacle::cuboid(
         Vec3::new(0.0, 0.0, -0.47),
@@ -1090,7 +1136,7 @@ fn contacts_name_what_each_clearance_measures() {
     for d in common::devices(&robot) {
         let worlds = d.upload(&scenes).unwrap();
         let contacts = d.contacts(&worlds, &item_world, &q, within).unwrap();
-        let on_mount = vec![2; items];
+        let on_mount = vec![WorldId(2); items];
         let mounted = d.contacts(&worlds, &on_mount, &q, within).unwrap();
         let exact = cpu
             .evaluate(&cpu_worlds, &item_world, &q, &everything)
@@ -1142,16 +1188,28 @@ fn contacts_name_what_each_clearance_measures() {
             "{world} in the world, {own} in themselves"
         );
         // Allowed to touch the table, the links name only the boxes.
-        let touching = d.contacts(&worlds, &vec![1; items], &q, within).unwrap();
-        let on_table = touching
-            .iter()
-            .flatten()
-            .any(|c| matches!(c, batchplan::Contact::World { obstacle: 0, .. }));
+        let touching = d
+            .contacts(&worlds, &vec![WorldId(1); items], &q, within)
+            .unwrap();
+        let on_table = touching.iter().flatten().any(|c| {
+            matches!(
+                c,
+                batchplan::Contact::World {
+                    obstacle: ObstacleId(0),
+                    ..
+                }
+            )
+        });
         assert!(!on_table, "{}: a touch is a contact", d.name());
-        let named_table = contacts
-            .iter()
-            .flatten()
-            .any(|c| matches!(c, batchplan::Contact::World { obstacle: 0, .. }));
+        let named_table = contacts.iter().flatten().any(|c| {
+            matches!(
+                c,
+                batchplan::Contact::World {
+                    obstacle: ObstacleId(0),
+                    ..
+                }
+            )
+        });
         assert!(named_table, "the table is near");
         match &listed {
             None => listed = Some(contacts),
@@ -1171,7 +1229,10 @@ fn warming_up_builds_what_first_calls_would_and_changes_no_result() {
     };
     let goals: Vec<IkProblem> = problems
         .iter()
-        .map(|p| IkProblem::new(p.world, robot.ee_pose(p.goal.joints().unwrap(), 0)))
+        .map(|p| IkProblem {
+            world: p.world,
+            ..IkProblem::new(robot.ee_pose(p.goal.joints().unwrap(), Hand(0)))
+        })
         .collect();
     let run = |d: &Device| {
         let worlds = d.upload(&scene).unwrap();
@@ -1193,7 +1254,7 @@ fn ik_reports_the_clearances_evaluate_finds() {
     let scene = [common::tabletop(&mut Rng::new(4))];
     let mut rng = Rng::new(9);
     let problems: Vec<IkProblem> = (0..48)
-        .map(|_| IkProblem::new(0, common::grasp_target(&scene[0], &mut rng)))
+        .map(|_| IkProblem::new(common::grasp_target(&scene[0], &mut rng)))
         .collect();
     let unpushed = IkOptions {
         collision_step: 0.0,
@@ -1212,7 +1273,12 @@ fn ik_reports_the_clearances_evaluate_finds() {
             let ik = batchplan::solve_ik(&d, &worlds, &problems[..count], &o).unwrap();
             let items = ik.q.len() / robot.dof();
             let e = d
-                .evaluate(&worlds, &vec![0; items], &ik.q, &CollisionWeights::NONE)
+                .evaluate(
+                    &worlds,
+                    &vec![WorldId(0); items],
+                    &ik.q,
+                    &CollisionWeights::NONE,
+                )
                 .unwrap();
             let close = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-6);
             let call = format!("{}, {count} problems, step {}", d.name(), o.collision_step);
@@ -1258,9 +1324,11 @@ fn evaluation_does_not_depend_on_the_batch() {
             for w in [weighted, CollisionWeights::NONE] {
                 let call = format!("{}, {}, {w:?}", robot.name(), d.name());
                 let alone = d
-                    .evaluate(&worlds, &vec![0; few], &q[..few * n], &w)
+                    .evaluate(&worlds, &vec![WorldId(0); few], &q[..few * n], &w)
                     .unwrap();
-                let batched = d.evaluate(&worlds, &vec![0; q.len() / n], &q, &w).unwrap();
+                let batched = d
+                    .evaluate(&worlds, &vec![WorldId(0); q.len() / n], &q, &w)
+                    .unwrap();
                 // A pair of links whose bounds are farther apart than the gate reports that gap:
                 // a self-clearance below it is a pair of spheres'.
                 let gate = w.self_margin;
@@ -1293,7 +1361,9 @@ fn evaluation_does_not_depend_on_the_batch() {
                 // pool: the same code, so the same bits.
                 if d.name().starts_with("cpu") {
                     for k in 1..=130 {
-                        let small = d.evaluate(&worlds, &vec![0; k], &q[..k * n], &w).unwrap();
+                        let small = d
+                            .evaluate(&worlds, &vec![WorldId(0); k], &q[..k * n], &w)
+                            .unwrap();
                         assert!(
                             small.world_clearance == batched.world_clearance[..k]
                                 && small.self_clearance == batched.self_clearance[..k]
@@ -1318,7 +1388,7 @@ fn ik_steps_move_a_seed_or_leave_it_at_rest() {
     let scene = [common::tabletop(&mut Rng::new(4))];
     let mut rng = Rng::new(9);
     let problems: Vec<IkProblem> = (0..8)
-        .map(|_| IkProblem::new(0, common::grasp_target(&scene[0], &mut rng)))
+        .map(|_| IkProblem::new(common::grasp_target(&scene[0], &mut rng)))
         .collect();
     for d in common::devices(&robot) {
         let worlds = d.upload(&scene).unwrap();
@@ -1407,7 +1477,7 @@ fn ik_without_the_push_reads_nothing_of_the_call_before() {
     let scene = [common::tabletop(&mut Rng::new(4))];
     let mut rng = Rng::new(9);
     let problems: Vec<IkProblem> = (0..16)
-        .map(|_| IkProblem::new(0, common::grasp_target(&scene[0], &mut rng)))
+        .map(|_| IkProblem::new(common::grasp_target(&scene[0], &mut rng)))
         .collect();
     let unpushed = IkOptions {
         collision_step: 0.0,
@@ -1441,7 +1511,10 @@ fn refines_the_nearest(o: IkOptions) {
     let problems: Vec<IkProblem> = scene
         .iter()
         .enumerate()
-        .map(|(i, world)| IkProblem::new(i as u32, common::grasp_target(world, &mut rng)))
+        .map(|(i, world)| IkProblem {
+            world: WorldId(i),
+            ..IkProblem::new(common::grasp_target(world, &mut rng))
+        })
         .collect();
     assert!(o.screening > 0 && o.screening < o.iterations && o.kept < o.seeds);
     let pushes = o.collision_step > 0.0;
@@ -1568,9 +1641,9 @@ fn ik_does_not_depend_on_the_batch() {
                         .mul_pose(tool.unwrap_or(Pose::IDENTITY))
                 };
                 IkProblem {
-                    targets: (0..hands).map(|h| Some(at(h))).collect(),
+                    targets: (0..hands).map(|h| Some(at(Hand(h)))).collect(),
                     tool_offsets: tool.map_or(vec![], |tool| vec![Some(tool); hands]),
-                    ..IkProblem::new(0, Pose::IDENTITY)
+                    ..IkProblem::new(Pose::IDENTITY)
                 }
             })
             .collect();
@@ -1611,16 +1684,16 @@ fn ik_does_not_depend_on_the_batch() {
     // the bit; beside forty past reach (80 problems = 5,120 seeds) a GPU takes the single-lane
     // pipeline of an 80-problem call, matching it to the bit, while the CPU matches `alone`.
     let problems: Vec<IkProblem> = (0..40)
-        .map(|_| IkProblem::new(0, common::grasp_target(&scene[0], &mut rng)))
+        .map(|_| IkProblem::new(common::grasp_target(&scene[0], &mut rng)))
         .collect();
     let bound = robot
-        .hand_reach(0)
+        .hand_reach(Hand(0))
         .expect("the Panda's arm is a revolute chain");
     let beyond = problems.iter().map(|p| {
         let near = p.targets[0].expect("a target");
         let far = Pose::new(near.position + Vec3::X * 2.0, near.rotation);
         assert!(bound.excludes(far, &o), "2 m past where the hand reaches");
-        IkProblem::new(0, far)
+        IkProblem::new(far)
     });
     let beside: Vec<IkProblem> = (problems.iter().cloned())
         .zip(beyond)
@@ -1634,11 +1707,11 @@ fn ik_does_not_depend_on_the_batch() {
     let tools = [
         IkProblem {
             tool_offsets: vec![Some(tool(1.0))],
-            ..IkProblem::new(0, out)
+            ..IkProblem::new(out)
         },
         IkProblem {
             tool_offsets: vec![Some(tool(-1.0))],
-            ..IkProblem::new(0, near)
+            ..IkProblem::new(near)
         },
     ];
     let unmoved = IkOptions { iterations: 0, ..o };
@@ -1788,7 +1861,7 @@ fn ik_does_not_depend_on_the_batch() {
                 "seed 0 unmoved"
             );
             let off = |item: usize| {
-                let at = robot.ee_pose(mixed.solution(item), 0);
+                let at = robot.ee_pose(mixed.solution(item), Hand(0));
                 at.position.distance(target.position)
             };
             for item in items.clone() {
@@ -1833,7 +1906,11 @@ fn ik_does_not_depend_on_the_batch() {
         };
         // The tool frame where each seed starts, as the reasons measure it: none is where they
         // leave the tool.
-        let tool_at = |item: usize| robot.ee_pose(ik.solution(item), 0).mul_pose(tool(-1.0));
+        let tool_at = |item: usize| {
+            robot
+                .ee_pose(ik.solution(item), Hand(0))
+                .mul_pose(tool(-1.0))
+        };
         let mut starts =
             (o.seeds..2 * o.seeds).map(|i| tool_at(i).position.distance(near.position));
         assert!(
@@ -1850,7 +1927,7 @@ fn ik_does_not_depend_on_the_batch() {
     let grip = Pose::new(Vec3::new(0.0, 0.1, 0.3), Quat::from_rotation_x(0.4));
     let gripping = |hand: Pose| IkProblem {
         tool_offsets: vec![Some(grip)],
-        ..IkProblem::new(0, hand.mul_pose(grip))
+        ..IkProblem::new(hand.mul_pose(grip))
     };
     let hand_at = |p: &IkProblem| p.targets[0].expect("a target");
     let past_with_tools: Vec<IkProblem> = (far.iter().enumerate())
@@ -1903,7 +1980,7 @@ fn ik_does_not_depend_on_the_batch() {
                 let target = problem.targets[0].expect("a target");
                 let tool = problem.tool_offsets.first().copied().flatten();
                 for item in p * o.seeds..(p + 1) * o.seeds {
-                    let at = robot.ee_pose(mixed.solution(item), 0);
+                    let at = robot.ee_pose(mixed.solution(item), Hand(0));
                     let at = at.mul_pose(tool.unwrap_or(Pose::IDENTITY));
                     let off = at.position.distance(target.position);
                     assert!(
@@ -1921,18 +1998,18 @@ fn ik_does_not_depend_on_the_batch() {
     // one lane), and as with no iterations among 64 (4,096 seeds, shared lanes).
     let two = common::two_pandas().unwrap();
     let bound = two
-        .hand_reach(0)
+        .hand_reach(Hand(0))
         .expect("the left Panda's arm is a revolute chain");
     let mut rng = Rng::new(11);
     let pairs = (0..65).flat_map(|_| {
         let joints = two.lower().iter().zip(two.upper());
         let q: Vec<f32> = joints.map(|(&lo, &hi)| rng.range(lo, hi)).collect();
-        let near = two.ee_pose(&q, 0);
+        let near = two.ee_pose(&q, Hand(0));
         let far = Pose::new(near.position + Vec3::X * 2.0, near.rotation);
         assert!(bound.excludes(far, &o), "2 m past where the hand reaches");
         [near, far].map(|t| IkProblem {
             targets: vec![Some(t), None],
-            ..IkProblem::new(0, t)
+            ..IkProblem::new(t)
         })
     });
     let beside: Vec<IkProblem> = pairs.collect();
@@ -1964,10 +2041,10 @@ fn ik_does_not_depend_on_the_batch() {
         .map(|_| {
             let joints = two.lower().iter().zip(two.upper());
             let q: Vec<f32> = joints.map(|(&lo, &hi)| rng.range(lo, hi)).collect();
-            let target = two.ee_pose(&q, 0);
+            let target = two.ee_pose(&q, Hand(0));
             IkProblem {
                 targets: vec![Some(target), None],
-                ..IkProblem::new(0, target)
+                ..IkProblem::new(target)
             }
         })
         .collect();
@@ -2069,12 +2146,12 @@ fn obstacle_free_worlds_work_on_every_device() {
     let mut elsewhere = start.clone();
     elsewhere[0] += 0.8;
     elsewhere[3] += 0.4;
-    let target = robot.ee_pose(&elsewhere, 0);
+    let target = robot.ee_pose(&elsewhere, Hand(0));
     for d in common::devices(&robot) {
         let name = d.name();
         let worlds = d.upload(&[World::default()]).unwrap();
         let e = d
-            .evaluate(&worlds, &[0], &start, &CollisionWeights::NONE)
+            .evaluate(&worlds, &[WorldId(0)], &start, &CollisionWeights::NONE)
             .unwrap();
         assert!(
             e.world_clearance[0] > 1e29,
@@ -2083,7 +2160,7 @@ fn obstacle_free_worlds_work_on_every_device() {
         let ik = batchplan::solve_ik(
             &d,
             &worlds,
-            &[IkProblem::new(0, target)],
+            &[IkProblem::new(target)],
             &IkOptions::default(),
         )
         .unwrap();
@@ -2094,7 +2171,7 @@ fn obstacle_free_worlds_work_on_every_device() {
         let result = batchplan::plan(
             &d,
             &worlds,
-            &[PlanProblem::new(0, start.clone(), goal)],
+            &[PlanProblem::new(start.clone(), goal)],
             &PlanOptions::default(),
         )
         .unwrap();
@@ -2111,9 +2188,12 @@ fn results_keep_the_worlds_of_their_problems() {
     let robot = common::panda().unwrap();
     let mut rng = Rng::new(21);
     let scene: Vec<World> = (0..2).map(|_| common::tabletop(&mut rng)).collect();
-    let goals: Vec<IkProblem> = [1u32, 1, 0]
+    let goals: Vec<IkProblem> = [1, 1, 0]
         .iter()
-        .map(|&w| IkProblem::new(w, common::grasp_target(&scene[w as usize], &mut rng)))
+        .map(|&w| IkProblem {
+            world: WorldId(w),
+            ..IkProblem::new(common::grasp_target(&scene[w], &mut rng))
+        })
         .collect();
     let cpu = Device::cpu(&robot).unwrap();
     let on_cpu = cpu.upload(&scene).unwrap();
@@ -2123,7 +2203,10 @@ fn results_keep_the_worlds_of_their_problems() {
         assert_eq!(ik.problems.len(), goals.len());
         let problems: Vec<PlanProblem> = ik
             .solved()
-            .map(|s| PlanProblem::new(s.problem.world, robot.default_q(), s.solution))
+            .map(|s| PlanProblem {
+                world: s.problem.world,
+                ..PlanProblem::new(robot.default_q(), s.solution)
+            })
             .collect();
         assert!(
             problems.len() >= 2,
@@ -2132,7 +2215,7 @@ fn results_keep_the_worlds_of_their_problems() {
         );
         let result = batchplan::plan(&d, &worlds, &problems, &PlanOptions::default()).unwrap();
         assert!(
-            result.solved().any(|s| s.index as u32 != s.problem.world),
+            result.solved().any(|s| WorldId(s.index) != s.problem.world),
             "{}: no solved problem whose index differs from its world",
             d.name()
         );
@@ -2153,7 +2236,7 @@ fn results_keep_the_worlds_of_their_problems() {
                 (0..item_world.len()).all(|i| e.collision_free(i)),
                 "{}: path collides in world {}",
                 d.name(),
-                s.problem.world
+                s.problem.world.0
             );
         }
     }
@@ -2176,8 +2259,8 @@ fn trajopt_smoothness_gradient_matches_its_cost() {
         .zip(&goal)
         .map(|(a, b)| 0.5 * (a + b))
         .collect();
-    let ball = Obstacle::sphere(robot.ee_pose(&middle, 0).position, 0.05);
-    let problems = vec![PlanProblem::new(0, robot.default_q(), goal)];
+    let ball = Obstacle::sphere(robot.ee_pose(&middle, Hand(0)).position, 0.05);
+    let problems = vec![PlanProblem::new(robot.default_q(), goal)];
     let scene = vec![World::new(vec![ball])];
     let o = PlanOptions {
         collision: CollisionWeights::NONE,
@@ -2276,7 +2359,7 @@ fn trajopt_collision_gradient_matches_its_cost() {
         .zip(&goal)
         .map(|(a, b)| 0.5 * (a + b))
         .collect();
-    let center = robot.ee_pose(&middle, 0).position;
+    let center = robot.ee_pose(&middle, Hand(0)).position;
     let post = Obstacle::Cylinder {
         center,
         rotation: Quat::IDENTITY,
@@ -2284,7 +2367,7 @@ fn trajopt_collision_gradient_matches_its_cost() {
         half_height: 0.3,
     };
     let scene = vec![World::new(vec![post])];
-    let problems = vec![PlanProblem::new(0, start, goal)];
+    let problems = vec![PlanProblem::new(start, goal)];
     // No search beyond the straight line, which the post blocks, so optimized seed 0 is that line.
     let o = PlanOptions {
         seeds: 8,
@@ -2350,7 +2433,7 @@ fn trajopt_collision_gradient_matches_its_cost() {
             let per_path = (points - 3) * k;
             let items = perturbed.len() / n;
             let costs = cpu
-                .evaluate(&on_cpu, &vec![0; items], &perturbed, &o.collision)
+                .evaluate(&on_cpu, &vec![WorldId(0); items], &perturbed, &o.collision)
                 .unwrap()
                 .cost;
             let collision = |p: usize| {
@@ -2399,7 +2482,12 @@ fn trajopt_collision_gradient_matches_its_cost() {
         let seed_samples = samples_of(&path);
         let items = seed_samples.len() / n;
         let touching = cpu
-            .evaluate(&on_cpu, &vec![0; items], &seed_samples, &o.collision)
+            .evaluate(
+                &on_cpu,
+                &vec![WorldId(0); items],
+                &seed_samples,
+                &o.collision,
+            )
             .unwrap()
             .cost;
         assert!(
@@ -2536,7 +2624,12 @@ fn a_robot_mounted_on_a_table_is_not_in_collision_with_it() {
             .copied()
             .collect();
         let e = d
-            .evaluate(&worlds, &[0, 1], &q, &CollisionWeights::NONE)
+            .evaluate(
+                &worlds,
+                &[WorldId(0), WorldId(1)],
+                &q,
+                &CollisionWeights::NONE,
+            )
             .unwrap();
         assert!(
             e.collision_free(0),
@@ -2545,7 +2638,7 @@ fn a_robot_mounted_on_a_table_is_not_in_collision_with_it() {
             e.world_clearance[0]
         );
         assert!(!e.collision_free(1), "{}: the pin should collide", d.name());
-        let problem = PlanProblem::new(0, robot.default_q(), goal.clone());
+        let problem = PlanProblem::new(robot.default_q(), goal.clone());
         let result = batchplan::plan(&d, &worlds, &[problem], &PlanOptions::default()).unwrap();
         assert!(
             result.best(0).is_some(),
@@ -2582,8 +2675,8 @@ fn ik_takes_a_continuous_joint_past_a_turn_on_every_device() {
     let (seed, there) = (vec![5.0, 0.2], [5.2, 0.35]);
     assert!(seed[0] > std::f32::consts::PI && there[0] > seed[0]);
     let problem = IkProblem {
-        world: 0,
-        targets: vec![Some(robot.ee_pose(&there, 0))],
+        world: WorldId(0),
+        targets: vec![Some(robot.ee_pose(&there, Hand(0)))],
         seed: Some(seed),
         hold: vec![],
         holding: None,
@@ -2622,7 +2715,7 @@ fn seeded_ik_stays_on_the_branch_it_starts_from() {
         far > 1.5,
         "the start should be far from the default configuration: {far}"
     );
-    let mut target = robot.ee_pose(&here, 0);
+    let mut target = robot.ee_pose(&here, Hand(0));
     target.position.z += 0.02;
     let one_seed = IkOptions {
         seeds: 1,
@@ -2631,7 +2724,7 @@ fn seeded_ik_stays_on_the_branch_it_starts_from() {
     for d in common::devices(&robot) {
         let worlds = d.upload(&[World::default()]).unwrap();
         let seeded = IkProblem {
-            world: 0,
+            world: WorldId(0),
             targets: vec![Some(target)],
             seed: Some(here.clone()),
             hold: vec![],
@@ -2650,7 +2743,7 @@ fn seeded_ik_stays_on_the_branch_it_starts_from() {
             .sqrt();
         assert!(moved < 0.2, "{}: moved {moved} rad from the seed", d.name());
         // Unseeded, the one seed starts from the default configuration and ends elsewhere.
-        let ik = batchplan::solve_ik(&d, &worlds, &[IkProblem::new(0, target)], &one_seed).unwrap();
+        let ik = batchplan::solve_ik(&d, &worlds, &[IkProblem::new(target)], &one_seed).unwrap();
         let elsewhere = ik
             .solution(0)
             .iter()
@@ -2681,7 +2774,7 @@ fn reaches_under_a_slab(robot: &Robot) -> (World, Vec<PlanProblem>) {
                 rng.range(-0.35, 0.35),
                 rng.range(0.12, 0.23),
             );
-            PlanProblem::new(0, start.clone(), Pose::new(at, side))
+            PlanProblem::new(start.clone(), Pose::new(at, side))
         })
         .collect();
     (World::new(vec![slab, floor]), under)
@@ -2700,13 +2793,13 @@ fn unmoved_optimized_seeds_are_valid_where_their_searched_splines_are() {
     let mut velocity = vec![0.0; n];
     velocity[0] = 2.0;
     // A sphere 0.3 mm behind the hand as it starts moving away.
-    let hand = robot.ee_pose(&start, 0).position;
+    let hand = robot.ee_pose(&start, Hand(0)).position;
     let ahead: Vec<f32> = start
         .iter()
         .zip(&velocity)
         .map(|(q, v)| q + 1e-3 * v)
         .collect();
-    let away = (robot.ee_pose(&ahead, 0).position - hand).normalize();
+    let away = (robot.ee_pose(&ahead, Hand(0)).position - hand).normalize();
     let behind = |gap: f32| World::new(vec![Obstacle::sphere(hand - away * (0.03 + gap), 0.03)]);
     let cpu = Device::cpu(&robot).unwrap();
     let near = CollisionWeights {
@@ -2715,7 +2808,7 @@ fn unmoved_optimized_seeds_are_valid_where_their_searched_splines_are() {
     };
     let clearance = |gap: f32| {
         let worlds = cpu.upload(&[behind(gap)]).unwrap();
-        cpu.evaluate(&worlds, &[0], &start, &near)
+        cpu.evaluate(&worlds, &[WorldId(0)], &start, &near)
             .unwrap()
             .world_clearance[0]
     };
@@ -2742,7 +2835,7 @@ fn unmoved_optimized_seeds_are_valid_where_their_searched_splines_are() {
             velocity,
             acceleration: vec![0.0; n],
         }),
-        ..PlanProblem::new(0, start, goal)
+        ..PlanProblem::new(start, goal)
     };
     let unmoved = PlanOptions {
         seeds: 1,
@@ -2860,7 +2953,9 @@ fn optimized_seeds_are_valid_where_they_keep_the_spline_margin() {
         for item in optimized.filter(|&i| !result.paths[i].is_empty()) {
             let q = checked_samples(&result.paths[item], n, k, spacing);
             let items = q.len() / n;
-            let e = d.evaluate(&worlds, &vec![0; items], &q, &near).unwrap();
+            let e = d
+                .evaluate(&worlds, &vec![WorldId(0); items], &q, &near)
+                .unwrap();
             let ends = [&q[..n], &q[q.len() - n..]];
             let (mut excess, mut clear) = (f32::INFINITY, true);
             for (i, s) in q.chunks(n).enumerate() {

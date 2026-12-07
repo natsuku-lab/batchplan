@@ -9,7 +9,9 @@ use std::f32::consts::PI;
 use batchplan::rng::Rng;
 use batchplan::{CollisionModel, Device, Obstacle, Part, Pose, Robot, RobotOptions, World};
 #[cfg(feature = "plan")]
-use batchplan::{CollisionWeights, HandConstraint, IkOptions, IkProblem, PlanProblem};
+use batchplan::{
+    CollisionWeights, Hand, HandConstraint, IkOptions, IkProblem, PlanProblem, WorldId,
+};
 use glam::{Quat, Vec3};
 
 // The fixtures that plan, which need batchplan's feature `plan`.

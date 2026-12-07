@@ -32,7 +32,7 @@ use arrow_array::{
     ArrayRef, FixedSizeListArray, Float32Array, Int64Array, RecordBatch, StringArray,
 };
 use arrow_schema::{DataType, Field, Schema};
-use batchplan::{Error, Obstacle, Pose, Robot, World};
+use batchplan::{Error, Hand, Obstacle, Pose, Robot, World};
 use glam::{Quat, Vec3};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
@@ -110,7 +110,7 @@ pub fn export(
     // Every obstacle the episodes' worlds hold is one the environment state describes, checked
     // before anything is written.
     for d in demos {
-        let world = &worlds[d.world as usize];
+        let world = &worlds[d.world.0];
         if let Some((k, o)) =
             (world.obstacles.iter().enumerate()).find(|(_, o)| described(o).is_none())
         {
@@ -121,13 +121,13 @@ pub fn export(
                 .unwrap_or_default();
             return Err(input!(
                 "world {}: obstacle {k} is a {kind}, a kind the LeRobot export does not describe",
-                d.world
+                d.world.0
             ));
         }
     }
     let max_obstacles = demos
         .iter()
-        .map(|d| worlds[d.world as usize].obstacles.len())
+        .map(|d| worlds[d.world.0].obstacles.len())
         .max()
         .unwrap_or(0);
     // Tasks in order of first appearance.
@@ -147,7 +147,7 @@ pub fn export(
     let (mut rows, mut names, mut features, mut totals) = (vec![], vec![], Map::new(), vec![]);
     let mut index = 0usize;
     for (e, demo) in demos.iter().enumerate() {
-        let world = &worlds[demo.world as usize];
+        let world = &worlds[demo.world.0];
         let columns = episode_columns(
             robot,
             world,
@@ -461,7 +461,9 @@ enum Slot {
 
 /// The state's entries: the joints no hand moves, then each hand's joints and its gripper.
 fn state_layout(robot: &Robot) -> Vec<Slot> {
-    let hands: Vec<Vec<usize>> = (0..robot.hands()).map(|h| robot.hand_joints(h)).collect();
+    let hands: Vec<Vec<usize>> = (0..robot.hands())
+        .map(|h| robot.hand_joints(Hand(h)))
+        .collect();
     let mut layout: Vec<Slot> = (0..robot.dof())
         .filter(|j| hands.iter().all(|joints| !joints.contains(j)))
         .map(Slot::Joint)
@@ -485,9 +487,9 @@ fn gripper_name(robot: &Robot, h: usize) -> String {
     if robot.hands() == 1 {
         return "gripper".into();
     }
-    match datagen::hand_prefix(robot, h) {
+    match datagen::hand_prefix(robot, Hand(h)) {
         Some(prefix) => format!("{prefix}gripper"),
-        None => format!("{}_gripper", robot.ee_link(h)),
+        None => format!("{}_gripper", robot.ee_link(Hand(h))),
     }
 }
 
@@ -516,8 +518,8 @@ fn robot_json(robot: &Robot) -> Value {
         })).collect::<Vec<_>>(),
         "joints": robot.joint_names(),
         "hands": (0..robot.hands()).map(|h| json!({
-            "frame": robot.ee_link(h),
-            "joints": robot.hand_joints(h).iter().map(|&j| robot.joint_names()[j].clone()).collect::<Vec<_>>(),
+            "frame": robot.ee_link(Hand(h)),
+            "joints": robot.hand_joints(Hand(h)).iter().map(|&j| robot.joint_names()[j].clone()).collect::<Vec<_>>(),
             "gripper": gripper_name(robot, h),
         })).collect::<Vec<_>>(),
     })
@@ -554,7 +556,7 @@ fn episode_columns(
     action.extend_from_slice(&state[(frames - 1) * width..]);
     let env: Vec<f32> = (0..frames)
         .flat_map(|f| {
-            let carried = demo.carried.as_ref().map(|c| (c.obstacle, c.poses[f]));
+            let carried = demo.carried.as_ref().map(|c| (c.obstacle.0, c.poses[f]));
             environment_state(world, demo.goal, carried, max_obstacles)
         })
         .collect();
@@ -575,7 +577,7 @@ fn episode_columns(
         Column::f32("action", width, Some(names), action),
         Column::i64("is_recovery", per_frame(is_recovery)),
         Column::i64("parent_episode_index", per_frame(parent)),
-        Column::i64("world_index", per_frame(i64::from(demo.world))),
+        Column::i64("world_index", per_frame(demo.world.0 as i64)),
         Column::f32(
             "timestamp",
             1,

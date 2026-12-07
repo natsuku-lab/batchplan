@@ -74,7 +74,7 @@ value_class! {
     /// lockstep with the primary hand's.
     HandPath(batchplan::HandPath) {
         /// The hand (`RobotOptions.ee_links`).
-        hand: usize,
+        hand: batchplan::Hand,
         /// Poses this hand passes through after its start, in the robot's frame; must have the
         /// same length as the primary `ToolPath.waypoints`.
         waypoints: Vec<batchplan::Pose>,
@@ -92,7 +92,7 @@ value_class! {
             waypoints: &Bound<'_, PyAny>,
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
-            let path = batchplan::HandPath::new(hand, Vec::from_py(waypoints)?);
+            let path = batchplan::HandPath::new(batchplan::Hand(hand), Vec::from_py(waypoints)?);
             Ok(Self(Self::changed(path, changes)?))
         }
 
@@ -147,11 +147,11 @@ value_class! {
     /// A path for one or more hands to follow synchronously from a start configuration.
     ToolPath(batchplan::ToolPath) {
         /// Index of its world in the uploaded batch.
-        world: u32,
+        world: batchplan::WorldId,
         /// Where the robot starts; each hand's path starts at its tracked frame's pose there.
         start: Vec<f32>,
         /// The primary hand that follows `waypoints`.
-        hand: usize,
+        hand: batchplan::Hand,
         /// Poses the primary hand (or its `tool_offset` frame) passes through after its start.
         waypoints: Vec<batchplan::Pose>,
         /// Additional hands that follow independent synchronized paths at the same time as
@@ -172,17 +172,19 @@ value_class! {
         #[new]
         #[pyo3(signature = (world, start, waypoints, **changes))]
         fn new(
-            world: u32,
+            world: usize,
             start: &Bound<'_, PyAny>,
             waypoints: &Bound<'_, PyAny>,
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
-            let path = batchplan::ToolPath::new(
-                world,
-                Vec::from_py(start)?,
-                0,
-                Vec::from_py(waypoints)?,
-            );
+            let path = batchplan::ToolPath {
+                world: batchplan::WorldId(world),
+                ..batchplan::ToolPath::new(
+                    Vec::from_py(start)?,
+                    batchplan::Hand(0),
+                    Vec::from_py(waypoints)?,
+                )
+            };
             Ok(Self(Self::changed(path, changes)?))
         }
 
@@ -191,7 +193,7 @@ value_class! {
         #[staticmethod]
         #[pyo3(signature = (world, start, held, waypoints, offset = None, **changes))]
         fn for_held(
-            world: u32,
+            world: usize,
             start: &Bound<'_, PyAny>,
             held: &crate::held::Held,
             waypoints: &Bound<'_, PyAny>,
@@ -199,13 +201,15 @@ value_class! {
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
             let in_object = offset.map(|p| p.0).unwrap_or(batchplan::Pose::IDENTITY);
-            let path = batchplan::ToolPath::for_held_offset(
-                world,
-                Vec::from_py(start)?,
-                held.0.clone(),
-                in_object,
-                Vec::from_py(waypoints)?,
-            );
+            let path = batchplan::ToolPath {
+                world: batchplan::WorldId(world),
+                ..batchplan::ToolPath::for_held_offset(
+                    Vec::from_py(start)?,
+                    held.0.clone(),
+                    in_object,
+                    Vec::from_py(waypoints)?,
+                )
+            };
             Ok(Self(Self::changed(path, changes)?))
         }
     }

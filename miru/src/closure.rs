@@ -45,7 +45,7 @@ impl Kept {
         poses: &[Pose],
         options: &SurfaceGraspOptions,
     ) -> Result<Option<Vec<ClosureEvidence>>> {
-        let (robot, hand) = (device.robot(), gripper.hand());
+        let (robot, hand) = (device.robot(), gripper.hand().0);
         ensure_input!(
             hand < robot.hands(),
             "invalid hand {hand} for {} hands",

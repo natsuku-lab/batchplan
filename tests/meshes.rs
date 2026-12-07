@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 use batchplan::rng::Rng;
 use batchplan::{
     AttachedObject, Clearance, CollisionWeights, Device, MeshModel, Obstacle, Robot, RobotOptions,
-    SdfGrid, SdfOptions, SphereOptions, World,
+    SdfGrid, SdfOptions, SphereOptions, World, WorldId,
 };
 use glam::{Quat, Vec3};
 
@@ -103,7 +103,8 @@ fn clearances_to_every_obstacle_kind_are_exact() {
     ];
     let straight = [0.0; 3];
     for (w, obstacle) in worlds.iter().enumerate() {
-        let Clearance { world, .. } = meshes.clearance(&worlds, &[w as u32], &straight).unwrap()[0];
+        let Clearance { world, .. } =
+            meshes.clearance(&worlds, &[WorldId(w)], &straight).unwrap()[0];
         assert!(
             (world - 0.2).abs() < 1e-4,
             "{:?}: {world}",
@@ -112,7 +113,7 @@ fn clearances_to_every_obstacle_kind_are_exact() {
     }
     // Turned a quarter turn, `a` runs along +y and passes the sphere 0.1 m away.
     let Clearance { world: turned, .. } = meshes
-        .clearance(&worlds, &[0], &[FRAC_PI_2, 0.0, 0.0])
+        .clearance(&worlds, &[WorldId(0)], &[FRAC_PI_2, 0.0, 0.0])
         .unwrap()[0];
     assert!(
         (turned - 0.1).abs() < 1e-4,
@@ -126,7 +127,10 @@ fn clearances_to_every_obstacle_kind_are_exact() {
         rotation: upright,
     });
     assert_eq!(
-        meshes.clearance(&[across], &[0], &straight).unwrap()[0].world,
+        meshes
+            .clearance(&[across], &[WorldId(0)], &straight)
+            .unwrap()[0]
+            .world,
         0.0
     );
     let inside = world(Obstacle::Cuboid {
@@ -134,14 +138,24 @@ fn clearances_to_every_obstacle_kind_are_exact() {
         half_extents: Vec3::splat(0.02),
         rotation: upright,
     });
-    assert!((meshes.clearance(&[inside], &[0], &straight).unwrap()[0].world - 0.03).abs() < 1e-4);
+    assert!(
+        (meshes
+            .clearance(&[inside], &[WorldId(0)], &straight)
+            .unwrap()[0]
+            .world
+            - 0.03)
+            .abs()
+            < 1e-4
+    );
     // Obstacles listed far to near: the search must not stop at the first one it measures.
     let crowd = World::new(
         [0.6, 0.45, 0.3]
             .map(|y| Obstacle::sphere(Vec3::new(0.2, y, 0.5), 0.05))
             .to_vec(),
     );
-    let Clearance { world: nearest, .. } = meshes.clearance(&[crowd], &[0], &straight).unwrap()[0];
+    let Clearance { world: nearest, .. } = meshes
+        .clearance(&[crowd], &[WorldId(0)], &straight)
+        .unwrap()[0];
     assert!((nearest - 0.2).abs() < 1e-4, "among several: {nearest}");
     // A ball 6 cm from link `c` (0.36 m from `a`), then one far away: measured link by link in
     // list order, `a` against the far ball would end the search before `c` is reached.
@@ -149,13 +163,14 @@ fn clearances_to_every_obstacle_kind_are_exact() {
         Obstacle::sphere(Vec3::new(0.8, 0.15, 0.5), 0.05),
         Obstacle::sphere(Vec3::new(-2.0, 0.0, 0.5), 0.05),
     ]);
-    let Clearance { world: nearest, .. } =
-        meshes.clearance(&[scattered], &[0], &straight).unwrap()[0];
+    let Clearance { world: nearest, .. } = meshes
+        .clearance(&[scattered], &[WorldId(0)], &straight)
+        .unwrap()[0];
     assert!((nearest - 0.06).abs() < 1e-4, "beside `c`: {nearest}");
     // Nothing to measure against.
     assert_eq!(
         meshes
-            .clearance(&[World::default()], &[0], &straight)
+            .clearance(&[World::default()], &[WorldId(0)], &straight)
             .unwrap()[0]
             .world,
         1e30
@@ -176,7 +191,7 @@ fn grids_are_checked_at_points_covering_the_surface() {
     // The cube turned by 0.3 rad is at most 0.2 m from `a`, a little less at its corners. The grid
     // reads up to a voxel diagonal less, and the surface points 5 mm less again.
     let corner = 0.05 * (0.3f32.cos() + 0.3f32.sin()) - 0.05;
-    let Clearance { world, .. } = meshes.clearance(&worlds, &[0], &[0.0; 3]).unwrap()[0];
+    let Clearance { world, .. } = meshes.clearance(&worlds, &[WorldId(0)], &[0.0; 3]).unwrap()[0];
     let truth = 0.2 - corner;
     assert!(
         world <= truth && world >= truth - 0.0174 - 0.005,
@@ -195,14 +210,16 @@ fn self_clearance_is_measured_between_link_meshes() {
         self_collision: folded,
         ..
     } = meshes
-        .clearance(&none, &[0], &[0.0, FRAC_PI_2, FRAC_PI_2])
+        .clearance(&none, &[WorldId(0)], &[0.0, FRAC_PI_2, FRAC_PI_2])
         .unwrap()[0];
     assert!((folded - 0.21).abs() < 1e-4, "folded: {folded}");
     // Folded further, `c` runs from (0.25, 0.26) down through `a` near (0.2, 0.015).
     let Clearance {
         self_collision: crossing,
         ..
-    } = meshes.clearance(&none, &[0], &[0.0, 2.094, 2.43]).unwrap()[0];
+    } = meshes
+        .clearance(&none, &[WorldId(0)], &[0.0, 2.094, 2.43])
+        .unwrap()[0];
     assert_eq!(crossing, 0.0);
 }
 
@@ -218,7 +235,7 @@ fn spheres_never_read_farther_than_the_meshes() {
     let worlds = cpu.upload(&scene).unwrap();
     let mut rng = Rng::new(3);
     let q: Vec<f32> = (0..300 * 3).map(|_| rng.range(-3.0, 3.0)).collect();
-    let items = vec![0; 300];
+    let items = vec![WorldId(0); 300];
     // Sphere clearances are exact up to the margins.
     let exact = CollisionWeights {
         margin: 1.0,
@@ -279,11 +296,11 @@ fn held_objects_and_real_robots_are_checked_as_meshes() {
     let tip = [world(Obstacle::sphere(Vec3::new(1.25, 0.0, 0.5), 0.05))];
     let Clearance { world: bare, .. } = MeshModel::try_new(&robot)
         .unwrap()
-        .clearance(&tip, &[0], &[0.0; 3])
+        .clearance(&tip, &[WorldId(0)], &[0.0; 3])
         .unwrap()[0];
     let Clearance { world: holding, .. } = MeshModel::try_new(&held)
         .unwrap()
-        .clearance(&tip, &[0], &[0.0; 3])
+        .clearance(&tip, &[WorldId(0)], &[0.0; 3])
         .unwrap()[0];
     assert!(
         (bare - 0.25).abs() < 1e-4 && (holding - 0.1).abs() < 1e-4,
@@ -299,14 +316,19 @@ fn held_objects_and_real_robots_are_checked_as_meshes() {
         world: free,
         self_collision,
         ..
-    } = meshes.clearance(&[World::default()], &[0], &q).unwrap()[0];
+    } = meshes
+        .clearance(&[World::default()], &[WorldId(0)], &q)
+        .unwrap()[0];
     assert!(
         free == 1e30 && self_collision > 0.0,
         "{free} {self_collision}"
     );
     let elbow = panda.link_pose(&q, "panda_link4").unwrap().position;
     let pin = [world(Obstacle::cuboid(elbow, Vec3::new(0.3, 0.005, 0.005)))];
-    assert_eq!(meshes.clearance(&pin, &[0], &q).unwrap()[0].world, 0.0);
+    assert_eq!(
+        meshes.clearance(&pin, &[WorldId(0)], &q).unwrap()[0].world,
+        0.0
+    );
 
     // Mounted on a table, the base rests on it; that is not a collision.
     let mut rng = Rng::new(1);
@@ -314,17 +336,17 @@ fn held_objects_and_real_robots_are_checked_as_meshes() {
     let Clearance {
         world: on_table, ..
     } = meshes
-        .clearance(std::slice::from_ref(&table), &[0], &q)
+        .clearance(std::slice::from_ref(&table), &[WorldId(0)], &q)
         .unwrap()[0];
     assert!(on_table > 0.0, "{on_table} on the table");
 
     // Malformed batches are errors.
     assert!(
-        meshes.clearance(&pin, &[0], &q[1..]).is_err(),
+        meshes.clearance(&pin, &[WorldId(0)], &q[1..]).is_err(),
         "a short configuration"
     );
     assert!(
-        meshes.clearance(&pin, &[1], &q).is_err(),
+        meshes.clearance(&pin, &[WorldId(1)], &q).is_err(),
         "a world past the end"
     );
 }
@@ -357,13 +379,13 @@ fn concave_links_are_measured_on_their_surface_not_their_hull() {
         self_collision: peg,
         ..
     } = meshes
-        .clearance(&[World::default()], &[0], &[0.0, 0.0])
+        .clearance(&[World::default()], &[WorldId(0)], &[0.0, 0.0])
         .unwrap()[0];
     assert!((peg - 0.08).abs() < 1e-4, "the peg: {peg}");
     // With the peg turned away, a ball in the notch is 9 cm from the bar.
     let ball = world(Obstacle::sphere(Vec3::new(0.15, 0.17, 0.5), 0.03));
     let Clearance { world: notch, .. } = meshes
-        .clearance(&[ball], &[0], &[0.0, std::f32::consts::PI])
+        .clearance(&[ball], &[WorldId(0)], &[0.0, std::f32::consts::PI])
         .unwrap()[0];
     assert!((notch - 0.09).abs() < 1e-4, "the ball: {notch}");
 }
@@ -401,8 +423,10 @@ fn obstacles_turned_by_a_rotation_not_quite_unit_are_not_stretched() {
             })
             .collect();
         for kind in 0..2 {
-            let of = |world: u32| -> Vec<f32> {
-                let clearances = meshes.clearance(&worlds, &[world; 200], &q).unwrap();
+            let of = |world: usize| -> Vec<f32> {
+                let clearances = meshes
+                    .clearance(&worlds, &[WorldId(world); 200], &q)
+                    .unwrap();
                 clearances.iter().map(|c| c.world).collect()
             };
             let (unit, scaled) = (of(kind), of(kind + 2));

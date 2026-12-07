@@ -80,10 +80,10 @@ impl HandRates {
         if let [whole @ HandSpeed { near: None, .. }] = caps {
             match whole.tool_offset {
                 None => along(robot, cp, |fk, dq| {
-                    rates.push(robot.hand_velocity(fk, whole.hand, dq).map(Vec3::length));
+                    rates.push(robot.hand_velocity(fk, whole.hand.0, dq).map(Vec3::length));
                 }),
                 Some(tool) => along(robot, cp, |fk, dq| {
-                    rates.push(capped_frame(robot, fk, whole.hand, tool.position, dq).1);
+                    rates.push(capped_frame(robot, fk, whole.hand.0, tool.position, dq).1);
                 }),
             }
             return Self {
@@ -137,11 +137,11 @@ impl HandRates {
                 ];
             };
             for &(cap, counts) in &own {
-                let rate = robot.hand_velocity(fk, cap.hand, dq).map(Vec3::length);
-                keep(cap, counts, fk.pos[robot.ee_links[cap.hand]], rate);
+                let rate = robot.hand_velocity(fk, cap.hand.0, dq).map(Vec3::length);
+                keep(cap, counts, fk.pos[robot.ee_links[cap.hand.0]], rate);
             }
             for &(cap, counts, offset) in &tools {
-                let (at, rate) = capped_frame(robot, fk, cap.hand, offset, dq);
+                let (at, rate) = capped_frame(robot, fk, cap.hand.0, offset, dq);
                 keep(cap, counts, at, rate);
             }
             rates.push(throughout);
@@ -1328,7 +1328,7 @@ mod tests {
         ];
         let problems: Vec<PlanProblem> = goals
             .iter()
-            .map(|goal| PlanProblem::new(0, robot.default_q().to_vec(), goal.to_vec()))
+            .map(|goal| PlanProblem::new(robot.default_q().to_vec(), goal.to_vec()))
             .collect();
         let plans = crate::plan(&device, &worlds, &problems, &PlanOptions::default()).unwrap();
         assert_eq!(plans.solved().count(), goals.len(), "every motion plans");

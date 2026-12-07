@@ -7,7 +7,9 @@ mod common;
 use std::f64::consts::FRAC_PI_2;
 
 use batchplan::rng::Rng;
-use batchplan::{CollisionWeights, Device, Distance, IkOptions, IkProblem, Obstacle, Robot, World};
+use batchplan::{
+    CollisionWeights, Device, Distance, Hand, IkOptions, IkProblem, Obstacle, Robot, World, WorldId,
+};
 use glam::{DMat3, DVec3, EulerRot, Quat, Vec3};
 
 fn panda() -> Robot {
@@ -196,7 +198,7 @@ fn collision_gradient_matches_finite_differences() {
     let mut checked = 0;
     for trial in 0..400 {
         let q = random_q(&robot, &mut rng);
-        let world = trial as u32 % 8;
+        let world = WorldId(trial % 8);
         let e = cpu.evaluate(&worlds, &[world], &q, &w).unwrap();
         if e.cost[0] < 1e-3 {
             continue;
@@ -238,11 +240,11 @@ fn ik_reaches_targets_from_collision_free_configurations() {
     while problems.len() < 64 {
         let q = random_q(&robot, &mut rng);
         if cpu
-            .evaluate(&empty, &[0], &q, &CollisionWeights::NONE)
+            .evaluate(&empty, &[WorldId(0)], &q, &CollisionWeights::NONE)
             .unwrap()
             .collision_free(0)
         {
-            problems.push(IkProblem::new(0, robot.ee_pose(&q, 0)));
+            problems.push(IkProblem::new(robot.ee_pose(&q, Hand(0))));
         }
     }
     let o = IkOptions {
@@ -257,7 +259,8 @@ fn ik_reaches_targets_from_collision_free_configurations() {
     for (p, problem) in problems.iter().enumerate() {
         if let Some(q) = result.best(p) {
             assert!(
-                (robot.ee_pose(q, 0).position - problem.targets[0].unwrap().position).length()
+                (robot.ee_pose(q, Hand(0)).position - problem.targets[0].unwrap().position)
+                    .length()
                     < o.position_tolerance
             );
         }

@@ -45,7 +45,7 @@ use crate::surface::Surface;
 use crate::timing::{HandSpeed, Near, Trajectory};
 use crate::tool_path::{self, ToolPath, ToolPathOptions, ToolPathResult, ToolPathStop};
 use crate::trajopt::{self, PlanFailure, PlanOptions, PlanProblem};
-use crate::types::{Pose, Screw};
+use crate::types::{Hand, ObstacleId, Pose, Screw, WorldId};
 use crate::world::{Obstacle, Touch, World};
 
 /// One way a hand may hold what it grips, as a pick, a turn or a pull tries it.
@@ -129,21 +129,21 @@ pub struct PickBody {
     /// cannot be attached. The returned hold uses this shape's frame.
     pub shape: Obstacle,
     /// World obstacles that leave with the grasped part. They remain collidable on approach.
-    /// Give each index once, excluding the grasped part and supports.
-    pub other_parts: Vec<usize>,
+    /// Give each once, excluding the grasped part and supports.
+    pub other_parts: Vec<ObstacleId>,
 }
 
 /// A hand picking up one obstacle of its world.
 #[derive(Clone, Debug)]
 pub struct Pick {
-    /// The world's index in the batch: the one the hand grasps and moves in in, and every other
-    /// step's unless that names its own.
-    pub world: u32,
+    /// The world in the batch, the first by default: the one the hand grasps and moves in in, and
+    /// every other step's unless that names its own.
+    pub world: WorldId,
     /// The world the start is checked and the transit planned in, where it is another: as many
     /// obstacles as `world` has, in its order, shaped or touched ([`World::touch`]) otherwise.
-    pub transit_world: Option<u32>,
+    pub transit_world: Option<WorldId>,
     /// The world the object is lifted in, where it is another, likewise.
-    pub depart_world: Option<u32>,
+    pub depart_world: Option<WorldId>,
     /// Where the robot starts, at rest.
     pub start: Vec<f32>,
     /// Whether the path from the start to where the move in begins is planned: true. Without it
@@ -152,20 +152,20 @@ pub struct Pick {
     /// grasp is nearest and where the joints other hands move wait.
     pub transit: bool,
     /// The hand that picks it up.
-    pub hand: usize,
+    pub hand: Hand,
     /// The obstacle the fingers may touch on approach. Grasps are in this obstacle's frame.
     /// A grid can be gripped when `body` supplies the shape carried on departure.
-    pub object: usize,
+    pub object: ObstacleId,
     /// What moves when `object` is only the contact part. None lifts that obstacle alone.
     pub body: Option<PickBody>,
-    /// The object's other shapes, by index, as [`World::named`] finds a body's: a cap of a disk
+    /// The object's other shapes, as [`World::named`] finds a body's: a cap of a disk
     /// and a ring of walls, a mug and its handle. The fingers may touch them as they may
     /// `object`, so a grasp may close across them; they leave with it, and the hold has them as
     /// they are ([`Held::parts`]), each placed in its frame: every call that holds it checks
     /// them, a place sets them down with it, and what is set on it may touch them. Each once,
     /// and none of them `object`, a support, one of `body`'s other parts or a distance grid.
     /// Empty: none.
-    pub parts: Vec<usize>,
+    pub parts: Vec<ObstacleId>,
     /// Ways of holding the object, each a pose of the hand's IK frame in the object's frame (its
     /// center and rotation), the fingers' locks and a cost; any one will do. [`grasps`] proposes
     /// poses for a box, ball, cylinder or capsule, [`Hold::new`] holds a grasp of a surface.
@@ -185,8 +185,8 @@ pub struct Pick {
     pub approach: f32,
     /// Where the hand takes the object once it holds it, in the world's frame (meters).
     pub lift: Vec3,
-    /// Obstacles the object rests on, by index: it may touch them as it leaves.
-    pub support: Vec<usize>,
+    /// Obstacles the object rests on: it may touch them as it leaves.
+    pub support: Vec<ObstacleId>,
     /// Where the hands must stay along the transit ([`HandConstraint`]), as MTC's Connect stage
     /// takes path constraints. The start must keep them; a grasp whose move in begins where they
     /// break stops at the transit. A task without its transit has no use for them.
@@ -217,21 +217,22 @@ impl Pick {
         self.check_parts(departure, format_args!("pick"))?;
         for &support in &self.support {
             ensure_input!(
-                support < departure.obstacles.len() && support != self.object,
-                "pick support {support} must be another of the world's {} obstacles",
+                support.0 < departure.obstacles.len() && support != self.object,
+                "pick support {} must be another of the world's {} obstacles",
+                support.0,
                 departure.obstacles.len()
             );
         }
         self.lift_in(departure, &self.leaving(), self.hand)
     }
 
-    fn lift_in(&self, departure: &World, parts: &[usize], hand: usize) -> Result<World> {
+    fn lift_in(&self, departure: &World, parts: &[ObstacleId], hand: Hand) -> Result<World> {
         let mut world = departure.clone();
         for &part in parts.iter().rev() {
             world.remove(part)?;
         }
         if self.hand == hand {
-            let shifted = |s: usize| s - parts.partition_point(|&part| part < s);
+            let shifted = |s: ObstacleId| ObstacleId(s.0 - parts.partition_point(|&part| part < s));
             world
                 .touch
                 .extend(self.support.iter().map(|&s| Touch::held(shifted(s), hand)));
@@ -241,9 +242,9 @@ impl Pick {
 
     fn check_parts(&self, world: &World, what: fmt::Arguments<'_>) -> Result<()> {
         ensure_input!(
-            self.object < world.obstacles.len(),
+            self.object.0 < world.obstacles.len(),
             "{what}: obstacle {} of {}",
-            self.object,
+            self.object.0,
             world.obstacles.len()
         );
         let others = self
@@ -251,43 +252,47 @@ impl Pick {
             .as_ref()
             .map_or(&[][..], |body| &body.other_parts[..]);
         for (k, &part) in self.parts.iter().enumerate() {
-            let obstacle = world.obstacles.get(part);
+            let obstacle = world.obstacles.get(part.0);
             ensure_input!(
                 part != self.object
                     && !self.parts[..k].contains(&part)
                     && !self.support.contains(&part)
                     && !others.contains(&part),
-                "{what}: part {part} must be another obstacle than the object {}, its parts {:?}, \
-                 its supports {:?} and its body's other parts {others:?}",
-                self.object,
-                &self.parts[..k],
-                self.support
+                "{what}: part {} must be another obstacle than the object {}, its parts {:?}, \
+                 its supports {:?} and its body's other parts {:?}",
+                part.0,
+                self.object.0,
+                numbers(&self.parts[..k]),
+                numbers(&self.support),
+                numbers(others)
             );
             ensure_input!(
                 obstacle.is_some_and(|o| !matches!(o, Obstacle::Sdf { .. })),
-                "{what}: part {part} must be one of the world's {} obstacles and no distance grid",
+                "{what}: part {} must be one of the world's {} obstacles and no distance grid",
+                part.0,
                 world.obstacles.len()
             );
         }
         if let Some(body) = &self.body {
             for (k, &part) in body.other_parts.iter().enumerate() {
                 ensure_input!(
-                    part < world.obstacles.len()
+                    part.0 < world.obstacles.len()
                         && part != self.object
                         && !body.other_parts[..k].contains(&part)
                         && !self.support.contains(&part),
-                    "{what}: body part {part} must be a distinct obstacle among {}, separate from the contact part {} and supports {:?}",
+                    "{what}: body part {} must be a distinct obstacle among {}, separate from the contact part {} and supports {:?}",
+                    part.0,
                     world.obstacles.len(),
-                    self.object,
-                    self.support
+                    self.object.0,
+                    numbers(&self.support)
                 );
             }
         }
         Ok(())
     }
 
-    /// The indices removed on lift, in increasing order. An ordinary pick borrows its one index.
-    fn leaving(&self) -> Cow<'_, [usize]> {
+    /// The obstacles removed on lift, in increasing order. An ordinary pick borrows its one.
+    fn leaving(&self) -> Cow<'_, [ObstacleId]> {
         let others = self
             .body
             .as_ref()
@@ -301,23 +306,22 @@ impl Pick {
         Cow::Owned(parts)
     }
 
-    /// Hand 0 picks up `object` of world `world` from `start` by any of `grasps` (holds, or poses
-    /// held with the fingers as loaded), moving in 10 cm along the hand's z axis and lifting the
-    /// object 10 cm, off nothing it rests on.
+    /// Hand 0 picks up `object` of the first world from `start` by any of `grasps` (holds, or
+    /// poses held with the fingers as loaded), moving in 10 cm along the hand's z axis and lifting
+    /// the object 10 cm, off nothing it rests on.
     #[must_use]
     pub fn new(
-        world: u32,
         start: impl Into<Vec<f32>>,
-        object: usize,
+        object: ObstacleId,
         grasps: impl IntoIterator<Item: Into<Hold>>,
     ) -> Self {
         Self {
-            world,
+            world: WorldId::default(),
             transit_world: None,
             depart_world: None,
             start: start.into(),
             transit: true,
-            hand: 0,
+            hand: Hand::default(),
             object,
             body: None,
             parts: vec![],
@@ -336,14 +340,15 @@ impl Pick {
 /// A hand setting down the object it holds.
 #[derive(Clone, Debug)]
 pub struct Place {
-    /// The world's index in the batch: the one the hand moves in in to where it lets go, and
-    /// every other step's unless that names its own. The held object is not one of its obstacles.
-    pub world: u32,
+    /// The world in the batch, the first by default: the one the hand moves in in to where it
+    /// lets go, and every other step's unless that names its own. The held object is not one of
+    /// its obstacles.
+    pub world: WorldId,
     /// The world the start is checked and the transit planned in, where it is another: as many
     /// obstacles as `world` has, in its order, shaped or touched ([`World::touch`]) otherwise.
-    pub transit_world: Option<u32>,
+    pub transit_world: Option<WorldId>,
     /// The world the hand backs off in, where it is another, likewise.
-    pub depart_world: Option<u32>,
+    pub depart_world: Option<WorldId>,
     /// Where the robot starts, at rest, holding the object.
     pub start: Vec<f32>,
     /// Whether the path from the start to where the move in begins is planned: true. Without it
@@ -391,8 +396,8 @@ pub struct Place {
     /// and `falls_into` give those nearest a point first. A task none gets through has tried every
     /// one, and says where each stopped.
     pub enough: Option<usize>,
-    /// Obstacles the object is set on, by index: it may touch them as it arrives.
-    pub support: Vec<usize>,
+    /// Obstacles the object is set on: it may touch them as it arrives.
+    pub support: Vec<ObstacleId>,
     /// What other hands hold that the object is set on or into, as a peg goes into a socket the
     /// other hand holds: their hold, as `held` is this hand's, where `start` has it. `device` is
     /// the robot's without it too. The object may touch it where it arrives (where the hand lets
@@ -411,18 +416,17 @@ pub struct Place {
 }
 
 impl Place {
-    /// Sets `held` down from `start` at any of `releases` (or poses, set down there) in world
-    /// `world`, lowering it the last 10 cm and backing off 10 cm along the hand's z axis, onto
+    /// Sets `held` down from `start` at any of `releases` (or poses, set down there) in the first
+    /// world, lowering it the last 10 cm and backing off 10 cm along the hand's z axis, onto
     /// nothing.
     #[must_use]
     pub fn new(
-        world: u32,
         start: impl Into<Vec<f32>>,
         held: Held,
         releases: impl IntoIterator<Item: Into<Release>>,
     ) -> Self {
         Self {
-            world,
+            world: WorldId::default(),
             transit_world: None,
             depart_world: None,
             start: start.into(),
@@ -966,7 +970,7 @@ fn by_cost(a: &TaskPlan, b: &TaskPlan) -> std::cmp::Ordering {
 /// its world among those the hands back off in.
 struct Opening<'a, 'c> {
     open: &'a HashMap<String, f32>,
-    worlds: Vec<u32>,
+    worlds: Vec<WorldId>,
     candidates: Vec<&'c mut Candidate>,
 }
 
@@ -994,7 +998,7 @@ fn check_picks(robot: &Robot, worlds: &Worlds, tasks: &[Pick], o: &TaskOptions) 
                 .check()
                 .map_err(|e| input!("task {i}: pick body {:?} {e}", body.shape))?;
         } else {
-            check_object(world, i, t.object, "picked up")?;
+            check_object(world, i, t.object.0, "picked up")?;
         }
         check_poses(i, "grasp", t.grasps.iter().map(|h| &h.pose))?;
         ensure_input!(
@@ -1013,6 +1017,11 @@ fn check_picks(robot: &Robot, worlds: &Worlds, tasks: &[Pick], o: &TaskOptions) 
         }
     }
     Ok(())
+}
+
+/// The obstacles' numbers, as a message prints them: `[2, 3]`.
+fn numbers(obstacles: &[ObstacleId]) -> Vec<usize> {
+    obstacles.iter().map(|o| o.0).collect()
 }
 
 /// That task `i`'s `object` is one of `world`'s obstacles and can be gripped to be `done` so: not
@@ -1074,9 +1083,7 @@ fn picked(
     let robot = device.robot();
     let mut candidates = vec![];
     for (t, task) in tasks.iter().enumerate() {
-        let object = worlds[task.world as usize].obstacles[task.object]
-            .pose()
-            .rigid();
+        let object = worlds[task.world.0].obstacles[task.object.0].pose().rigid();
         for (index, hold) in task.grasps.iter().enumerate() {
             let at = object.mul_pose(hold.pose.rigid());
             let poses = [
@@ -1095,7 +1102,7 @@ fn picked(
     }
 
     // Starts clear of everything, the object included.
-    let worlds_of: Vec<u32> = tasks
+    let worlds_of: Vec<WorldId> = tasks
         .iter()
         .map(|t| Steps::of_pick(t).transit_world)
         .collect();
@@ -1111,8 +1118,8 @@ fn picked(
         let touching: Vec<World> = tasks
             .iter()
             .map(|t| {
-                let mut w = worlds[t.world as usize].clone();
-                let links = |hand: usize| match t.body {
+                let mut w = worlds[t.world.0].clone();
+                let links = |hand: Hand| match t.body {
                     Some(_) => robot.finger_links(hand),
                     None => fingers(robot, hand),
                 };
@@ -1158,20 +1165,14 @@ fn picked(
         // The worlds a hand lifts in: each without its object, the held link of that hand's
         // tasks touching their supports.
         let removed: Vec<_> = tasks.iter().map(Pick::leaving).collect();
-        let lifting = |hand: usize| {
+        let lifting = |hand: Hand| {
             tasks
                 .iter()
                 .zip(&removed)
-                .map(|(t, parts)| {
-                    t.lift_in(
-                        &worlds[Steps::of_pick(t).depart_world as usize],
-                        parts,
-                        hand,
-                    )
-                })
+                .map(|(t, parts)| t.lift_in(&worlds[Steps::of_pick(t).depart_world.0], parts, hand))
                 .collect::<Result<Vec<World>>>()
         };
-        let mut lifted: Vec<(usize, Worlds)> = vec![];
+        let mut lifted: Vec<(Hand, Worlds)> = vec![];
         for (k, (holding, _)) in alike.iter().enumerate() {
             if lifted.iter().all(|(hand, _)| *hand != holding.hand) {
                 lifted.push((
@@ -1202,7 +1203,7 @@ fn picked(
                             if *obstacle < part {
                                 break;
                             }
-                            *obstacle += 1;
+                            obstacle.0 += 1;
                         }
                     }
                 }
@@ -1288,7 +1289,7 @@ pub fn place(
             // moves, nor one that holds what it is set on.
             let supporting = t.onto.iter().flat_map(Held::hands).map(|(hand, _)| hand);
             let also: Vec<usize> = (t.held.also.iter().map(|grip| grip.hand))
-                .chain(supporting.filter(|&hand| hand < robot.hands()))
+                .chain(supporting.filter(|&hand| hand.0 < robot.hands()))
                 .flat_map(|hand| robot.hand_joints(hand))
                 .collect();
             let mut waiting = robot.idle_joints(t.held.hand).into_iter();
@@ -1489,7 +1490,7 @@ fn placed(
     }
 
     // Starts clear of everything, holding the object.
-    let worlds_of: Vec<u32> = tasks
+    let worlds_of: Vec<WorldId> = tasks
         .iter()
         .map(|t| Steps::of_place(t).transit_world)
         .collect();
@@ -1514,11 +1515,11 @@ fn placed(
     // task in one batch; each task's solutions are then checked holding its object, nearest its
     // rest first, as searches check them. Holders for one hand name the held object's link
     // alike, so one upload per hand serves them all.
-    let arriving = |hand: usize| -> Vec<World> {
+    let arriving = |hand: Hand| -> Vec<World> {
         tasks
             .iter()
             .map(|t| {
-                let mut w = worlds[t.world as usize].clone();
+                let mut w = worlds[t.world.0].clone();
                 if t.held.hand == hand {
                     let link = held::held_link(hand);
                     w.touch
@@ -1551,10 +1552,10 @@ fn placed(
         let release = t.releases[c.index];
         let mut lands = release.pose.rigid();
         lands.position.z -= release.drop;
-        let world = &worlds[t.world as usize];
+        let world = &worlds[t.world.0];
         let support = t.support.iter().map(|&s| {
             let depth =
-                |p: &Vec3| world.obstacles[s].distance(lands.position + lands.rotation * *p);
+                |p: &Vec3| world.obstacles[s.0].distance(lands.position + lands.rotation * *p);
             let deepest = parts.points.iter().map(|p| depth(p).value);
             (s, deepest.fold(f32::INFINITY, f32::min))
         });
@@ -1571,7 +1572,7 @@ fn placed(
             c.contacts = sunk;
         }
     }
-    let mut arrived: Vec<(usize, Worlds)> = vec![];
+    let mut arrived: Vec<(Hand, Worlds)> = vec![];
     let as_loaded = HashMap::new();
     let reaching = live(&mut candidates, TaskStep::Reach).into_iter();
     let mut reaching: Vec<&mut Candidate> = reaching.filter(|c| c.stop.is_none()).collect();
@@ -1633,7 +1634,7 @@ fn placed(
         for (i, c) in reaching.iter().enumerate() {
             mine[holder_of[c.task]].push(i);
         }
-        let uploaded_for = |hand: usize| {
+        let uploaded_for = |hand: Hand| {
             let (_, uploaded) = arrived
                 .iter()
                 .find(|(h, _)| *h == hand)
@@ -1646,7 +1647,7 @@ fn placed(
             };
             let lists = mine
                 .iter()
-                .map(|&i| (reaching[i].task as u32, solutions[i].clone()))
+                .map(|&i| (reaching[i].task, solutions[i].clone()))
                 .collect();
             first_free(at_arrival(h), uploaded_for(reaching[first].hand), lists)
         })?;
@@ -1673,7 +1674,10 @@ fn placed(
                 continue;
             };
             let holder = at_arrival(h);
-            let item_world: Vec<u32> = colliding.iter().map(|&i| reaching[i].task as u32).collect();
+            let item_world: Vec<WorldId> = colliding
+                .iter()
+                .map(|&i| WorldId(reaching[i].task))
+                .collect();
             let q: Vec<f32> = colliding
                 .iter()
                 .flat_map(|&i| solutions[i][..n].iter().copied())
@@ -1708,7 +1712,7 @@ fn placed(
             .iter()
             .map(|c| {
                 let t = &tasks[c.task];
-                let mut w = worlds[Steps::of_place(t).depart_world as usize].clone();
+                let mut w = worlds[Steps::of_place(t).depart_world.0].clone();
                 let release = t.releases[c.index];
                 let first = w.obstacles.len();
                 let released = t.held.shapes_at(release.pose);
@@ -1722,7 +1726,7 @@ fn placed(
                 letting_go.extend(onto.map(|onto| onto.link.as_str()));
                 let shapes = first..w.obstacles.len();
                 w.touch
-                    .extend(shapes.map(|k| Touch::new(k, letting_go.clone())));
+                    .extend(shapes.map(|k| Touch::new(ObstacleId(k), letting_go.clone())));
                 // What rides on it is set down with it, touched by no hand.
                 let riders = t.held.carried_at(release.pose);
                 w.obstacles
@@ -1765,7 +1769,7 @@ fn placed(
                 })
         };
         let departing = leaving.first().map_or(0, |c| c.passed);
-        let mut waiting: Vec<(u32, &mut Candidate)> = (0..).zip(leaving).collect();
+        let mut waiting: Vec<(WorldId, &mut Candidate)> = (0..).map(WorldId).zip(leaving).collect();
         let mut round = 0;
         while !waiting.is_empty() {
             let mut lots: Vec<Opening<'_, '_>> = vec![];
@@ -1963,7 +1967,7 @@ fn check_onto(robot: &Robot, worlds: &Worlds, i: usize, t: &Place, onto: &Held) 
         onto.hands().all(|(hand, _)| hand != t.held.hand),
         "task {i}: hand {} holds the object and what it is set on (`onto`), which other hands \
          must hold",
-        t.held.hand
+        t.held.hand.0
     );
     // On the device that holds `onto`, the link after the robot's own is that one's: a touch
     // these worlds give what the task's hand comes to hold would fall to it.
@@ -1972,7 +1976,7 @@ fn check_onto(robot: &Robot, worlds: &Worlds, i: usize, t: &Place, onto: &Held) 
             "task {i}: these worlds let what hand {} holds touch obstacles (`Touch::held`), which \
              does not carry to a place onto what another hand holds (`onto`): name the obstacles \
              the object is set on with `support`",
-            t.held.hand
+            t.held.hand.0
         ));
     }
     Ok(())
@@ -2100,7 +2104,7 @@ pub fn grasps(object: &Obstacle, gripper: &Gripper, o: &ShapeGraspOptions) -> Re
             tip.is_finite(),
             "grasps over a floor need how far the fingertips reach past the frame, got {tip} m: \
              hand {} has no spheres, so give the options a tip",
-            gripper.hand()
+            gripper.hand().0
         );
     }
     ensure_input!(
@@ -2337,12 +2341,12 @@ pub(crate) struct Candidate {
     /// Its index among the task's grasps or poses.
     pub(crate) index: usize,
     /// Its task's world in the batch given.
-    world: u32,
+    world: WorldId,
     /// The world its start is checked and its transit planned in.
-    transit_world: u32,
+    transit_world: WorldId,
     /// Whether its task plans the transit, and so checks the start.
     transits: bool,
-    hand: usize,
+    hand: Hand,
     start: Vec<f32>,
     /// Where the joints only other hands move wait after the transit: the start, but for a
     /// place's idle joints.
@@ -2376,7 +2380,7 @@ pub(crate) struct Candidate {
 
 /// What a handover's candidate asks of the hand that gives the object.
 pub(crate) struct Giver {
-    pub(crate) hand: usize,
+    pub(crate) hand: Hand,
     /// Its IK frame's pose at the meeting.
     pub(crate) at: Pose,
     /// The joints held still on the taker's move in (the giver's) and on the giver's move away
@@ -2394,7 +2398,7 @@ impl Candidate {
         task: usize,
         index: usize,
         steps: &Steps<'_>,
-        hand: usize,
+        hand: Hand,
         start: &[f32],
         poses: [Pose; 3],
     ) -> Self {
@@ -2455,7 +2459,7 @@ impl Candidate {
     }
 
     /// The hand that moves away: its own, or a handover's giver.
-    fn away_hand(&self) -> usize {
+    fn away_hand(&self) -> Hand {
         self.giver.as_ref().map_or(self.hand, |g| g.hand)
     }
 }
@@ -2491,7 +2495,7 @@ pub(crate) fn start(
     device: &Device,
     worlds: &Worlds,
     starting: &mut [&mut Candidate],
-    worlds_of: &[u32],
+    worlds_of: &[WorldId],
 ) -> Result<()> {
     let mut checked = vec![];
     for c in starting.iter_mut() {
@@ -2506,7 +2510,7 @@ pub(crate) fn start(
     }
     let lists = checked
         .iter()
-        .map(|c| (worlds_of[c.task], c.start.clone()))
+        .map(|c| (worlds_of[c.task].0, c.start.clone()))
         .collect();
     let free = first_free(device, worlds, lists)?;
     let mut colliding = vec![];
@@ -2519,7 +2523,7 @@ pub(crate) fn start(
             colliding.push(c);
         }
     }
-    let item_world: Vec<u32> = colliding.iter().map(|c| worlds_of[c.task]).collect();
+    let item_world: Vec<WorldId> = colliding.iter().map(|c| worlds_of[c.task]).collect();
     let q: Vec<f32> = colliding
         .iter()
         .flat_map(|c| c.start.iter().copied())
@@ -2537,7 +2541,7 @@ pub(crate) fn reach(
     device: &Device,
     worlds: &Worlds,
     live: &mut [&mut Candidate],
-    worlds_of: &dyn Fn(usize, &Candidate) -> u32,
+    worlds_of: &dyn Fn(usize, &Candidate) -> WorldId,
     o: &IkOptions,
 ) -> Result<()> {
     if live.is_empty() {
@@ -2564,7 +2568,7 @@ fn solve(
     device: &Device,
     worlds: &Worlds,
     live: &[&mut Candidate],
-    worlds_of: &dyn Fn(usize, &Candidate) -> u32,
+    worlds_of: &dyn Fn(usize, &Candidate) -> WorldId,
     o: &IkOptions,
 ) -> Result<IkResult> {
     let hands = device.robot().hands();
@@ -2574,6 +2578,7 @@ fn solve(
         .map(|(k, c)| IkProblem {
             world: worlds_of(k, c),
             targets: (0..hands)
+                .map(Hand)
                 .map(|h| match (&c.giver, &c.partner) {
                     (Some(giver), _) if giver.hand == h => Some(giver.at),
                     (_, Some(partner)) if partner.hand == h => Some(partner.at),
@@ -2639,7 +2644,7 @@ fn reach_solutions(
 /// A search for the first collision-free configuration of a list: each as an edge that does not
 /// move.
 struct FirstFree {
-    world: u32,
+    world: usize,
     configurations: Vec<f32>,
     n: usize,
     asked: bool,
@@ -2677,7 +2682,7 @@ impl Search for FirstFree {
 fn first_free(
     device: &Device,
     worlds: &Worlds,
-    lists: Vec<(u32, Vec<f32>)>,
+    lists: Vec<(usize, Vec<f32>)>,
 ) -> Result<Vec<Option<usize>>> {
     let n = device.robot().dof();
     let mut searches: Vec<_> = lists
@@ -2714,7 +2719,7 @@ pub(crate) fn straight(
     device: &Device,
     worlds: &Worlds,
     live: &mut [&mut Candidate],
-    worlds_of: &dyn Fn(usize, &Candidate) -> u32,
+    worlds_of: &dyn Fn(usize, &Candidate) -> WorldId,
     leg: Leg,
     o: &TaskOptions,
 ) -> Result<()> {
@@ -2811,7 +2816,8 @@ pub(crate) fn transit(
                     .chain(still)
                     .collect(),
                 constraints: constraints[c.task].to_vec(),
-                ..PlanProblem::new(c.transit_world, c.start.clone(), &c.approach[..n])
+                world: c.transit_world,
+                ..PlanProblem::new(c.start.clone(), &c.approach[..n])
             }
         })
         .collect();
@@ -2858,7 +2864,7 @@ pub(crate) fn choose(
         let [on_transit, on_approach, on_depart] = carrying(c)?;
         // The cap on the straight moves; with `tool_speed_near`, it holds near the hand's
         // position at `q`.
-        let speed = |hand: usize, q: &[f32]| HandSpeed {
+        let speed = |hand: Hand, q: &[f32]| HandSpeed {
             hand,
             linear: o.tool_speed,
             angular: f32::INFINITY,
@@ -2873,7 +2879,7 @@ pub(crate) fn choose(
         let (in_end, away_start) = (&c.approach[c.approach.len() - n..], &c.depart[..n]);
         // A second hand is held under the cap on its own move too.
         let capped =
-            |path: &[f32], hand: usize, q: &[f32], carried: Option<&Carried>| match &c.partner {
+            |path: &[f32], hand: Hand, q: &[f32], carried: Option<&Carried>| match &c.partner {
                 None => Trajectory::capped(robot, path, 1.0, &[speed(hand, q)], carried),
                 Some(partner) => {
                     let caps = [speed(hand, q), speed(partner.hand, q)];
@@ -2942,13 +2948,13 @@ pub(crate) fn choose(
 }
 
 /// A candidate's world in a batch of one world per task.
-fn by_task(_: usize, c: &Candidate) -> u32 {
-    c.task as u32
+fn by_task(_: usize, c: &Candidate) -> WorldId {
+    WorldId(c.task)
 }
 
 /// The links of hand `hand` that may touch what it grasps: its fingers, or the whole hand if it
 /// has none.
-pub(crate) fn fingers(robot: &Robot, hand: usize) -> Vec<&str> {
+pub(crate) fn fingers(robot: &Robot, hand: Hand) -> Vec<&str> {
     let fingers = robot.finger_links(hand);
     if fingers.is_empty() {
         robot.hand_links(hand)
@@ -2960,8 +2966,8 @@ pub(crate) fn fingers(robot: &Robot, hand: usize) -> Vec<&str> {
 /// What `task`'s grasp `index` leaves the hand holding, with the second hand of a pick by two at
 /// its grasp of the pair.
 fn held(task: &Pick, worlds: &Worlds, index: usize, spheres: SphereOptions) -> Held {
-    let obstacles = &worlds[task.world as usize].obstacles;
-    let part = &obstacles[task.object];
+    let obstacles = &worlds[task.world.0].obstacles;
+    let part = &obstacles[task.object.0];
     // A grasp of the part as one of what is carried.
     let carried = |grasp: Pose| match &task.body {
         Some(body) => body
@@ -2975,7 +2981,7 @@ fn held(task: &Pick, worlds: &Worlds, index: usize, spheres: SphereOptions) -> H
     let shape = task.body.as_ref().map_or(part, |body| &body.shape);
     // Each of the object's other shapes where it stands in the frame of what is held.
     let frame = shape.pose().rigid().inverse();
-    let parts = task.parts.iter().map(|&k| &obstacles[k]);
+    let parts = task.parts.iter().map(|&k| &obstacles[k.0]);
     let parts = parts.map(|p| p.placed(frame.mul_pose(p.pose().rigid())));
     let also = task.also.iter().map(|also| Grip {
         hand: also.hand,
@@ -3042,9 +3048,9 @@ pub(crate) fn check_options(o: &TaskOptions) -> Result<()> {
 
 /// The world each step of a task runs in, and whether it plans its transit.
 pub(crate) struct Steps<'a> {
-    pub(crate) world: u32,
-    pub(crate) transit_world: u32,
-    pub(crate) depart_world: u32,
+    pub(crate) world: WorldId,
+    pub(crate) transit_world: WorldId,
+    pub(crate) depart_world: WorldId,
     pub(crate) transit: bool,
     pub(crate) constraints: &'a [HandConstraint],
 }
@@ -3088,18 +3094,19 @@ pub(crate) fn check_task<'a>(
     i: usize,
     steps: &Steps<'_>,
     start: &[f32],
-    hand: usize,
+    hand: Hand,
 ) -> Result<&'a World> {
-    let world = steps.world;
+    let world = steps.world.0;
     let w = worlds
-        .get(world as usize)
+        .get(world)
         .ok_or_else(|| input!("task {i}: world {world} of {}", worlds.len()))?;
     for (step, other) in [
         ("transit", steps.transit_world),
         ("depart", steps.depart_world),
     ] {
+        let other = other.0;
         let o = worlds
-            .get(other as usize)
+            .get(other)
             .ok_or_else(|| input!("task {i}: {step} world {other} of {}", worlds.len()))?;
         ensure_input!(
             o.obstacles.len() == w.obstacles.len(),
@@ -3124,14 +3131,16 @@ pub(crate) fn check_task<'a>(
         "task {i}: the start {start:?} leaves the joint limits"
     );
     ensure_input!(
-        hand < robot.hands(),
-        "task {i}: hand {hand} of {}",
+        hand.0 < robot.hands(),
+        "task {i}: hand {} of {}",
+        hand.0,
         robot.hands()
     );
     ensure_input!(
         !held::holds(robot, hand),
-        "task {i}: hand {hand} holds an object on this device: work with another hand, or pass \
-         the device that does not hold it"
+        "task {i}: hand {} holds an object on this device: work with another hand, or pass the \
+         device that does not hold it",
+        hand.0
     );
     constraint::check(robot, steps.constraints, &format!("task {i}"))?;
     if steps.transit
@@ -3142,13 +3151,19 @@ pub(crate) fn check_task<'a>(
     Ok(w)
 }
 
-fn check_support(i: usize, world: &World, support: &[usize], object: Option<usize>) -> Result<()> {
+fn check_support(
+    i: usize,
+    world: &World,
+    support: &[ObstacleId],
+    object: Option<ObstacleId>,
+) -> Result<()> {
     if let Some(&s) = support
         .iter()
-        .find(|&&s| s >= world.obstacles.len() || Some(s) == object)
+        .find(|&&s| s.0 >= world.obstacles.len() || Some(s) == object)
     {
         return Err(input!(
-            "task {i}: support {s} must be another of the world's {} obstacles",
+            "task {i}: support {} must be another of the world's {} obstacles",
+            s.0,
             world.obstacles.len()
         ));
     }
@@ -3160,19 +3175,19 @@ fn check_support(i: usize, world: &World, support: &[usize], object: Option<usiz
 /// drawer's own sweep and stops from measured force are outside the kinematic plan.
 #[derive(Clone, Debug)]
 pub struct Pull {
-    /// World in which the hand grips, draws and lets go.
-    pub world: u32,
+    /// World in which the hand grips, draws and lets go: the first by default.
+    pub world: WorldId,
     /// Optional world for the start and transit, with the same obstacles in the same order.
-    pub transit_world: Option<u32>,
+    pub transit_world: Option<WorldId>,
     /// Where the robot starts, at rest.
     pub start: Vec<f32>,
     /// Whether to check the start and plan the transit to the approach.
     pub transit: bool,
     /// The hand that pulls.
-    pub hand: usize,
-    /// Contact obstacle by index. Only fingers may touch it during the approach, draw and
-    /// departure. It can be a distance grid, as the fixture stays in place.
-    pub object: usize,
+    pub hand: Hand,
+    /// Contact obstacle. Only fingers may touch it during the approach, draw and departure. It
+    /// can be a distance grid, as the fixture stays in place.
+    pub object: ObstacleId,
     /// Ways of holding the contact obstacle, each a pose of the hand's IK frame in its frame
     /// ([`Obstacle::pose`]), as [`Pick::grasps`].
     pub grasps: Vec<Hold>,
@@ -3193,19 +3208,18 @@ impl Pull {
     /// `distance` meters, then lets go. The approach and departure each back off 10 cm.
     #[must_use]
     pub fn new(
-        world: u32,
         start: impl Into<Vec<f32>>,
-        object: usize,
+        object: ObstacleId,
         grasps: impl IntoIterator<Item: Into<Hold>>,
         direction: Vec3,
         distance: f32,
     ) -> Self {
         Self {
-            world,
+            world: WorldId::default(),
             transit_world: None,
             start: start.into(),
             transit: true,
-            hand: 0,
+            hand: Hand::default(),
             object,
             grasps: grasps.into_iter().map(Into::into).collect(),
             approach: 0.1,
@@ -3221,12 +3235,12 @@ impl Pull {
 /// wheel turns.
 #[derive(Clone, Debug)]
 pub struct Turn {
-    /// The world's index in the batch: the one the hand grips, turns and lets go in, and the
-    /// transit's unless `transit_world` names another.
-    pub world: u32,
+    /// The world in the batch, the first by default: the one the hand grips, turns and lets go
+    /// in, and the transit's unless `transit_world` names another.
+    pub world: WorldId,
     /// The world the start is checked and the transit planned in, where it is another: as many
     /// obstacles as `world` has, in its order, shaped or touched ([`World::touch`]) otherwise.
-    pub transit_world: Option<u32>,
+    pub transit_world: Option<WorldId>,
     /// Where the robot starts, at rest.
     pub start: Vec<f32>,
     /// Whether the path from the start to where the move in begins is planned: true. Without it
@@ -3235,10 +3249,10 @@ pub struct Turn {
     /// configuration at a grasp is nearest and where the joints other hands move wait.
     pub transit: bool,
     /// The hand that turns it.
-    pub hand: usize,
-    /// The object: an obstacle of the world, by index. A distance grid may only be gripped where it
+    pub hand: Hand,
+    /// The object: an obstacle of the world. A distance grid may only be gripped where it
     /// `stays`.
-    pub object: usize,
+    pub object: ObstacleId,
     /// Ways of holding the object, each a pose of the hand's IK frame in the object's frame (its
     /// center and rotation), as [`Pick::grasps`]; any one will do.
     pub grasps: Vec<Hold>,
@@ -3253,10 +3267,10 @@ pub struct Turn {
     /// How far it turns (radians), right-handed about the screw's direction, or about the hand's
     /// z axis where there is no screw: not 0.
     pub angle: f32,
-    /// Obstacles the object may touch as it turns, by index: what it turns in or on, as a
+    /// Obstacles the object may touch as it turns: what it turns in or on, as a
     /// lever's mount, a cap's bottle or the panel a knob sits in, as [`Pick::support`] is what a
     /// picked object may touch as it leaves. Not read where the object `stays`.
-    pub support: Vec<usize>,
+    pub support: Vec<ObstacleId>,
     /// Whether the obstacle stays where it is while the hand turns: false, the whole obstacle
     /// turns, held by the hand through the turn and checked where it sweeps against everything
     /// else of the world but `support`. True where the world holds the part that turns and what
@@ -3274,23 +3288,22 @@ pub struct Turn {
 }
 
 impl Turn {
-    /// Hand 0 turns `object` of world `world` by `angle` radians about its own z axis, from `start`
-    /// by any of `grasps`, moving in to the grasp and away from it 10 cm along that axis, the
-    /// object turning and touching nothing as it turns.
+    /// Hand 0 turns `object` of the first world by `angle` radians about its own z axis, from
+    /// `start` by any of `grasps`, moving in to the grasp and away from it 10 cm along that axis,
+    /// the object turning and touching nothing as it turns.
     #[must_use]
     pub fn new(
-        world: u32,
         start: impl Into<Vec<f32>>,
-        object: usize,
+        object: ObstacleId,
         grasps: impl IntoIterator<Item: Into<Hold>>,
         angle: f32,
     ) -> Self {
         Self {
-            world,
+            world: WorldId::default(),
             transit_world: None,
             start: start.into(),
             transit: true,
-            hand: 0,
+            hand: Hand::default(),
             object,
             grasps: grasps.into_iter().map(Into::into).collect(),
             approach: 0.1,
@@ -3412,7 +3425,7 @@ impl Motion {
 
     /// A pull uses the measured finger links alone. A turn keeps its grasp convention for a
     /// robot whose hand has no finger links when it grips a primitive.
-    fn contact(self, robot: &Robot, hand: usize, object: usize, shape: &Obstacle) -> Touch {
+    fn contact(self, robot: &Robot, hand: Hand, object: ObstacleId, shape: &Obstacle) -> Touch {
         let links = match (self, shape) {
             (Self::Pull { .. }, _) | (_, Obstacle::Sdf { .. }) => robot.finger_links(hand),
             (Self::Turn { .. }, _) => fingers(robot, hand),
@@ -3430,10 +3443,10 @@ impl Motion {
 struct Articulation<'a> {
     steps: Steps<'a>,
     start: &'a [f32],
-    hand: usize,
-    object: usize,
+    hand: Hand,
+    object: ObstacleId,
     grasps: &'a [Hold],
-    support: &'a [usize],
+    support: &'a [ObstacleId],
     approach: f32,
     stays: bool,
     motion: Motion,
@@ -3501,13 +3514,13 @@ fn articulate<T: Articulated>(
         let world = check_task(robot, worlds, i, &t.steps, t.start, t.hand)?;
         if t.stays {
             ensure_input!(
-                t.object < world.obstacles.len(),
+                t.object.0 < world.obstacles.len(),
                 "task {i}: obstacle {} of {}",
-                t.object,
+                t.object.0,
                 world.obstacles.len()
             );
         } else {
-            check_object(world, i, t.object, "turned")?;
+            check_object(world, i, t.object.0, "turned")?;
         }
         check_poses(i, "grasp", t.grasps.iter().map(|h| &h.pose))?;
         ensure_input!(
@@ -3525,7 +3538,7 @@ fn articulate<T: Articulated>(
         }
         check_support(i, world, t.support, Some(t.object))?;
         check_tries(robot, i, task, &mut checked)?;
-        let object = world.obstacles[t.object].pose().rigid();
+        let object = world.obstacles[t.object.0].pose().rigid();
         for (g, hold) in t.grasps.iter().enumerate() {
             let at = object.mul_pose(hold.pose.rigid());
             match t.motion {
@@ -3592,7 +3605,7 @@ fn articulated(
     let mut first = vec![];
     for (t, task) in tasks.iter().enumerate() {
         first.push(candidates.len());
-        let object = &worlds[task.steps.world as usize].obstacles[task.object];
+        let object = &worlds[task.steps.world.0].obstacles[task.object.0];
         for (index, hold) in task.grasps.iter().enumerate() {
             let at = object.pose().rigid().mul_pose(hold.pose.rigid());
             let (end, path, left) = match task.motion {
@@ -3634,7 +3647,7 @@ fn articulated(
     let id = |c: &Candidate| first[c.task] + c.index;
 
     // Starts clear of everything, the object included.
-    let worlds_of: Vec<u32> = tasks.iter().map(|t| t.steps.transit_world).collect();
+    let worlds_of: Vec<WorldId> = tasks.iter().map(|t| t.steps.transit_world).collect();
     start(
         device,
         worlds,
@@ -3649,10 +3662,10 @@ fn articulated(
     let touching: Vec<World> = tasks
         .iter()
         .map(|t| {
-            let mut w = worlds[t.steps.world as usize].clone();
+            let mut w = worlds[t.steps.world.0].clone();
             w.touch.push(
                 t.motion
-                    .contact(robot, t.hand, t.object, &w.obstacles[t.object]),
+                    .contact(robot, t.hand, t.object, &w.obstacles[t.object.0]),
             );
             w
         })
@@ -3668,13 +3681,9 @@ fn articulated(
     }
 
     // Every try's turn: where it is whole, its motion (`made`); where not, how far it got.
-    let path_of = |c: &Candidate| {
-        ToolPath::new(
-            c.task as u32,
-            c.grasped.clone(),
-            c.hand,
-            ways[id(c)].clone(),
-        )
+    let path_of = |c: &Candidate| ToolPath {
+        world: WorldId(c.task),
+        ..ToolPath::new(c.grasped.clone(), c.hand, ways[id(c)].clone())
     };
     let mut made: Vec<Vec<f32>> = vec![vec![]; tries.len()];
     let mut progress: Vec<Option<f32>> = vec![None; tries.len()];
@@ -3715,8 +3724,7 @@ fn articulated(
                     also: vec![],
                     locked: t.grasps[c.index].locked.clone(),
                     hand: t.hand,
-                    object: worlds[t.steps.world as usize].obstacles[t.object]
-                        .placed(Pose::IDENTITY),
+                    object: worlds[t.steps.world.0].obstacles[t.object.0].placed(Pose::IDENTITY),
                     grasp: t.grasps[c.index].pose,
                     spheres: o.held_spheres,
                     payload: None,
@@ -3729,14 +3737,15 @@ fn articulated(
         let helds: Vec<&Held> = grips.iter().map(|(held, _)| held).collect();
         let fitted = Fitted::new(device, robot, &helds)?;
         // One upload per hand: what one hand holds is the link its worlds name.
-        let without = |hand: usize| {
+        let without = |hand: Hand| {
             tasks
                 .iter()
                 .map(|t| {
-                    let mut w = worlds[t.steps.world as usize].clone();
+                    let mut w = worlds[t.steps.world.0].clone();
                     w.remove(t.object)?;
                     if t.hand == hand {
-                        let shifted = |s: usize| if s > t.object { s - 1 } else { s };
+                        let shifted =
+                            |s: ObstacleId| if s > t.object { ObstacleId(s.0 - 1) } else { s };
                         let touches = t.support.iter().map(|&s| Touch::held(shifted(s), hand));
                         w.touch.extend(touches);
                     }
@@ -3744,7 +3753,7 @@ fn articulated(
                 })
                 .collect::<Result<Vec<World>>>()
         };
-        let mut uploads: Vec<(usize, Worlds)> = vec![];
+        let mut uploads: Vec<(Hand, Worlds)> = vec![];
         for (held, _) in &grips {
             if uploads.iter().all(|(hand, _)| *hand != held.hand) {
                 uploads.push((held.hand, device.upload(&without(held.hand)?)?));
@@ -3769,7 +3778,7 @@ fn articulated(
                     if let Contact::World { obstacle, .. } = contact
                         && *obstacle >= object
                     {
-                        *obstacle += 1;
+                        obstacle.0 += 1;
                     }
                 }
             }
@@ -3796,11 +3805,11 @@ fn articulated(
             .map(|&g| {
                 let c = &candidates[g];
                 let t = &tasks[c.task];
-                let mut w = worlds[t.steps.world as usize].clone();
-                w.obstacles[t.object] = placed[g].clone();
+                let mut w = worlds[t.steps.world.0].clone();
+                w.obstacles[t.object.0] = placed[g].clone();
                 w.touch.push(
                     t.motion
-                        .contact(robot, t.hand, t.object, &w.obstacles[t.object]),
+                        .contact(robot, t.hand, t.object, &w.obstacles[t.object.0]),
                 );
                 w
             })
@@ -3808,7 +3817,7 @@ fn articulated(
         let left = device.upload(&left)?;
         let in_its = |_: usize, c: &Candidate| {
             let g = grasps.binary_search(&id(c));
-            g.expect("every grasp moving away has its world") as u32
+            WorldId(g.expect("every grasp moving away has its world"))
         };
         straight(device, &left, &mut leaving, &in_its, Leg::Away, o)?;
     }
@@ -3970,7 +3979,7 @@ impl Gripping for Pull {
 #[derive(Clone, Debug)]
 pub struct HandGrasps {
     /// The hand: another of the robot's than the pick's.
-    pub hand: usize,
+    pub hand: Hand,
     /// Its ways of holding the object, as [`Pick::grasps`] are, in the same frame: one for each
     /// of them, entry by entry, each the second hand's hold of that pair.
     pub grasps: Vec<Hold>,
@@ -3978,7 +3987,7 @@ pub struct HandGrasps {
 
 /// What a candidate of a pick or a place by two hands asks of the second hand.
 struct Partner {
-    hand: usize,
+    hand: Hand,
     /// Its IK frame's pose at the grasp or release.
     at: Pose,
     /// Where its own straight move begins (a pick's move in) or ends (a place's move away).
@@ -4031,8 +4040,8 @@ impl Partner {
     /// Hand `hand` holding with hand `first`, at `at` and moving to or from `off`.
     fn new(
         robot: &Robot,
-        first: usize,
-        hand: usize,
+        first: Hand,
+        hand: Hand,
         [at, off]: [Pose; 2],
         held: Held,
         holding: Leg,
@@ -4131,23 +4140,23 @@ fn paired(i: usize, t: &Pick) -> Result<Pick> {
 fn check_second<'a>(
     robot: &Robot,
     i: usize,
-    hand: usize,
+    hand: Hand,
     grasps: usize,
     also: &'a HandGrasps,
     checked: &mut Vec<&'a HashMap<String, f32>>,
 ) -> Result<()> {
     ensure_input!(
-        also.hand < robot.hands() && also.hand != hand,
-        "task {i}: hand {} takes hold with hand {hand}, and must be another of the robot's {} \
-         hands",
-        also.hand,
+        also.hand.0 < robot.hands() && also.hand != hand,
+        "task {i}: hand {} takes hold with hand {}, and must be another of the robot's {} hands",
+        also.hand.0,
+        hand.0,
         robot.hands()
     );
     ensure_input!(
         !held::holds(robot, also.hand),
         "task {i}: hand {} takes hold too, and holds an object on this device: take hold with \
          another hand, or pass the device that does not hold it",
-        also.hand
+        also.hand.0
     );
     ensure_input!(
         also.grasps.len() == grasps,
@@ -4176,7 +4185,7 @@ fn check_two_hands(robot: &Robot, i: usize, t: &Place) -> Result<()> {
         "task {i}: {} other hands hold the object with hand {}, and a place sets down what two \
          hold",
         t.held.also.len(),
-        t.held.hand
+        t.held.hand.0
     );
     if let Some(off) = t.held.off_its_grasps(robot, &t.start) {
         return Err(input!("task {i}: at the start, {off}"));
@@ -4203,7 +4212,7 @@ fn by_two_hands(
     device: &Device,
     worlds: &Worlds,
     live: &mut [&mut Candidate],
-    worlds_of: &dyn Fn(usize, &Candidate) -> u32,
+    worlds_of: &dyn Fn(usize, &Candidate) -> WorldId,
     leg: Leg,
     o: &TaskOptions,
 ) -> Result<()> {
@@ -4224,7 +4233,7 @@ fn by_two_hands(
     };
     let reversed = |path: &[f32]| -> Vec<f32> { path.chunks(n).rev().flatten().copied().collect() };
     if !alone.is_empty() {
-        let (in_worlds, mut alone): (Vec<u32>, Vec<&mut Candidate>) = alone.into_iter().unzip();
+        let (in_worlds, mut alone): (Vec<WorldId>, Vec<&mut Candidate>) = alone.into_iter().unzip();
         let in_its = |k: usize, _: &Candidate| in_worlds[k];
         straight(device, worlds, &mut alone, &in_its, leg, o)?;
     }
@@ -4233,7 +4242,8 @@ fn by_two_hands(
             .iter()
             .map(|(world, c)| ToolPath {
                 holding: c.partner.as_ref().map(|partner| partner.held.clone()),
-                ..ToolPath::new(*world, c.grasped.clone(), c.hand, vec![goal(c)])
+                world: *world,
+                ..ToolPath::new(c.grasped.clone(), c.hand, vec![goal(c)])
             })
             .collect();
         let mut result = tool_path::followed(device, worlds, &paths, &o.tool_path)?;
@@ -4279,7 +4289,8 @@ fn by_two_hands(
                 };
                 ToolPath {
                     hold,
-                    ..ToolPath::new(*world, start, hand, vec![to])
+                    world: *world,
+                    ..ToolPath::new(start, hand, vec![to])
                 }
             })
             .collect();

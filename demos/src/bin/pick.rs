@@ -18,7 +18,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use batchplan::glam::{Quat, Vec3};
 use batchplan::rng::Rng;
-use batchplan::{Obstacle, Pose, Robot, World};
+use batchplan::{Hand, Obstacle, ObstacleId, Pose, Robot, World, WorldId};
 use batchplan_data::datagen::{self, Demonstration, PickPlace, PickPlaceOptions};
 use batchplan_demos::{Args, OPEN, RobotMeshes};
 
@@ -35,7 +35,7 @@ fn main() -> Result<()> {
     let device = args.device(&robot, /* default_gpu */ false)?;
     let mut rng = Rng::new(3);
     let (worlds, tasks): (Vec<World>, Vec<PickPlace>) = (0..count)
-        .map(|i| pick_place_scene(i as u32, &mut rng))
+        .map(|i| pick_place_scene(WorldId(i), &mut rng))
         .unzip();
     let mut options = PickPlaceOptions {
         dt: 1.0 / HZ,
@@ -68,7 +68,7 @@ fn main() -> Result<()> {
         demos.len(),
         planned.as_secs_f64() * 1e3,
         device.name(),
-        featured.world,
+        featured.world.0,
         featured.task,
     );
     println!(
@@ -89,7 +89,7 @@ fn main() -> Result<()> {
     let n = robot.dof();
     for f in 0..scenes.frames() {
         rec.set_duration_secs("time", f as f32 / HZ);
-        scenes.log_frame(&rec, f, Some(featured.world as usize))?;
+        scenes.log_frame(&rec, f, Some(featured.world.0))?;
         if f < samples {
             let q = &featured.trajectory.positions[f * n..][..n];
             for (j, name) in robot.joint_names().iter().enumerate() {
@@ -126,7 +126,7 @@ enum Between {
 /// A table with a small box to move from one side of the robot to the other, something standing
 /// between the two spots (see [`Between`]), and 2-4 more boxes of clutter, none touching either
 /// spot. The box is of a random size.
-fn pick_place_scene(world: u32, rng: &mut Rng) -> (World, PickPlace) {
+fn pick_place_scene(world: WorldId, rng: &mut Rng) -> (World, PickPlace) {
     let table = Obstacle::cuboid(Vec3::new(0.4, 0.0, -0.02), Vec3::new(0.7, 0.8, 0.02));
     let half = Vec3::new(
         rng.range(0.015, 0.03),
@@ -235,9 +235,9 @@ fn pick_place_scene(world: u32, rng: &mut Rng) -> (World, PickPlace) {
         World::new(obstacles),
         PickPlace {
             world,
-            object,
+            object: ObstacleId(object),
             place,
-            support: vec![0],
+            support: vec![ObstacleId(0)],
         },
     )
 }
@@ -245,7 +245,7 @@ fn pick_place_scene(world: u32, rng: &mut Rng) -> (World, PickPlace) {
 /// Whether the straight carry, 10 cm above the table from the box to where it goes, passes through
 /// an obstacle of `world` other than the box: whether the task needs planning around something.
 fn straight_carry_blocked(world: &World, task: &PickPlace) -> bool {
-    let Obstacle::Cuboid { center, .. } = world.obstacles[task.object] else {
+    let Obstacle::Cuboid { center, .. } = world.obstacles[task.object.0] else {
         return false;
     };
     let lift = Vec3::new(0.0, 0.0, 0.1);
@@ -256,7 +256,7 @@ fn straight_carry_blocked(world: &World, task: &PickPlace) -> bool {
             .obstacles
             .iter()
             .enumerate()
-            .any(|(i, o)| i != task.object && i != 0 && o.distance(p).value < 0.0)
+            .any(|(i, o)| i != task.object.0 && i != 0 && o.distance(p).value < 0.0)
     })
 }
 
@@ -284,11 +284,11 @@ impl<'a> PickScenes<'a> {
     ) -> Result<Self> {
         let mut episodes = vec![None; tasks.len()];
         for d in demos {
-            episodes[d.world as usize] = Some(d);
+            episodes[d.world.0] = Some(d);
         }
         let offsets = batchplan_demos::grid(tasks.len(), spacing);
         for (i, task) in tasks.iter().enumerate() {
-            let world = &worlds[task.world as usize];
+            let world = &worlds[task.world.0];
             let scene = format!("world/scene_{i}");
             rec.log_static(
                 scene.as_str(),
@@ -298,7 +298,7 @@ impl<'a> PickScenes<'a> {
                 .obstacles
                 .iter()
                 .enumerate()
-                .filter(|(k, _)| *k != task.object)
+                .filter(|(k, _)| *k != task.object.0)
                 .collect();
             rec.log_static(
                 format!("{scene}/obstacles"),
@@ -314,7 +314,7 @@ impl<'a> PickScenes<'a> {
                 center,
                 half_extents,
                 rotation,
-            } = world.obstacles[task.object]
+            } = world.obstacles[task.object.0]
             else {
                 bail!("the object to move is not a box");
             };
@@ -354,7 +354,7 @@ impl<'a> PickScenes<'a> {
                     .trajectory
                     .positions
                     .chunks(robot.dof())
-                    .map(|q| robot.ee_pose(q, 0).position.to_array())
+                    .map(|q| robot.ee_pose(q, Hand(0)).position.to_array())
                     .collect();
                 rec.log_static(
                     format!("{scene}/hand_path"),
@@ -406,9 +406,9 @@ impl<'a> PickScenes<'a> {
                         )?;
                     }
                     // The fingers close until they meet the box, across its narrower side.
-                    let world = &self.worlds[self.tasks[i].world as usize];
+                    let world = &self.worlds[self.tasks[i].world.0];
                     let Obstacle::Cuboid { half_extents, .. } =
-                        world.obstacles[self.tasks[i].object]
+                        world.obstacles[self.tasks[i].object.0]
                     else {
                         unreachable!()
                     };

@@ -2,12 +2,12 @@
 use std::collections::HashMap;
 
 use batchplan::{
-    CandidateStop, Device, Grasp, Gripper, Hold, Pick, Pose, Pull, Screw, TaskOptions, TaskPlan,
-    TaskResult, TaskStep, Touch, Turn, Worlds,
+    CandidateStop, Device, Grasp, Gripper, Hold, ObstacleId, Pick, Pose, Pull, Screw, TaskOptions,
+    TaskPlan, TaskResult, TaskStep, Touch, Turn, WorldId, Worlds,
 };
 use glam::Vec3;
 
-use crate::error::{Result, ensure_input, input};
+use crate::error::{Result, ensure_input};
 use crate::{GripWorlds, Gripped, Of, Planned};
 
 /// A measured point the fingers should close on, or a caller-specified neighborhood.
@@ -75,7 +75,7 @@ pub struct GripCandidate<'a> {
     /// mounted robot's base on its table.
     pub touches: &'a mut Vec<Touch>,
     split: &'a Gripped,
-    world: u32,
+    world: WorldId,
     gripper: &'a Gripper,
 }
 
@@ -92,7 +92,8 @@ impl GripCandidate<'_> {
         Pick {
             hand: self.gripper.hand(),
             body: self.split.body.clone(),
-            ..Pick::new(self.world, start, self.split.part, [self.hold()])
+            world: self.world,
+            ..Pick::new(start, self.split.part, [self.hold()])
         }
     }
 
@@ -104,7 +105,8 @@ impl GripCandidate<'_> {
             hand: self.gripper.hand(),
             stays: true,
             screw,
-            ..Turn::new(self.world, start, self.split.part, [self.hold()], angle)
+            world: self.world,
+            ..Turn::new(start, self.split.part, [self.hold()], angle)
         }
     }
 
@@ -113,14 +115,8 @@ impl GripCandidate<'_> {
     pub fn pull(&self, start: &[f32], direction: Vec3, distance: f32) -> Pull {
         Pull {
             hand: self.gripper.hand(),
-            ..Pull::new(
-                self.world,
-                start,
-                self.split.part,
-                [self.hold()],
-                direction,
-                distance,
-            )
+            world: self.world,
+            ..Pull::new(start, self.split.part, [self.hold()], direction, distance)
         }
     }
 }
@@ -234,8 +230,8 @@ impl GripTask for Pull {}
 
 mod sealed {
     use super::{
-        Device, GripCandidate, Gripped, Hold, Pick, Planned, Pull, Result, TaskOptions, TaskResult,
-        Turn, Worlds,
+        Device, GripCandidate, Gripped, Hold, ObstacleId, Pick, Planned, Pull, Result, TaskOptions,
+        TaskResult, Turn, Worlds,
     };
 
     pub trait Task: Clone {
@@ -278,7 +274,7 @@ mod sealed {
                 .of
                 .iter()
                 .enumerate()
-                .filter(|(k, _)| *k != split.part && !body.other_parts.contains(k))
+                .filter(|(k, _)| *k != split.part.0 && !body.other_parts.contains(&ObstacleId(*k)))
                 .map(|(_, of)| *of)
                 .collect();
             Ok(Some(Planned {
@@ -407,12 +403,7 @@ impl GripWorlds<'_> {
                     });
                     continue;
                 };
-                let world = u32::try_from(batch.len()).map_err(|_| {
-                    input!(
-                        "a grip search has too many worlds in a batch: {}",
-                        batch.len()
-                    )
-                })?;
+                let world = WorldId(batch.len());
                 let mut touches = std::mem::take(&mut split.scene.world.touch);
                 let mut c = GripCandidate {
                     index,

@@ -9,8 +9,8 @@ mod common;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionWeights, Contact, Device, IkOptions, IkProblem, Obstacle, PlanOptions, PlanProblem,
-    Pose, Robot, SdfGrid, World,
+    CollisionWeights, Contact, Device, Hand, IkOptions, IkProblem, Obstacle, ObstacleId,
+    PlanOptions, PlanProblem, Pose, Robot, SdfGrid, World, WorldId,
 };
 use glam::{Quat, UVec3, Vec3};
 
@@ -85,7 +85,10 @@ fn ik_problems(worlds: &[World], seed: u64) -> Vec<IkProblem> {
     worlds
         .iter()
         .enumerate()
-        .map(|(i, s)| IkProblem::new(i as u32, common::grasp_target(s, &mut rng)))
+        .map(|(i, s)| IkProblem {
+            world: WorldId(i),
+            ..IkProblem::new(common::grasp_target(s, &mut rng))
+        })
         .collect()
 }
 
@@ -101,11 +104,12 @@ fn ik_matches_cpu_among_grids() {
     let (on_cpu, on_gpu) = (cpu.upload(&scene).unwrap(), gpu.upload(&scene).unwrap());
     let a = batchplan::solve_ik(&cpu, &on_cpu, &problems, &o).unwrap();
     let b = batchplan::solve_ik(&gpu, &on_gpu, &problems, &o).unwrap();
-    let item_world: Vec<u32> = (0..a.success.len()).map(|i| (i / o.seeds) as u32).collect();
+    let item_world: Vec<WorldId> = (0..a.success.len()).map(|i| WorldId(i / o.seeds)).collect();
     // The grids are in the way: seeds end within 2 cm of them on the CPU.
     let near = cpu.contacts(&on_cpu, &item_world, &a.q, 0.02).unwrap();
     let grids = |contacts: &Vec<Contact>| {
-        (contacts.iter()).any(|c| matches!(c, Contact::World { obstacle, .. } if *obstacle > 0))
+        (contacts.iter())
+            .any(|c| matches!(c, Contact::World { obstacle, .. } if *obstacle > ObstacleId(0)))
     };
     let by_grids = near.iter().filter(|c| grids(c)).count();
     let agree = a
@@ -135,7 +139,7 @@ fn ik_matches_cpu_among_grids() {
     for i in (0..b.success.len()).filter(|&i| b.success[i]) {
         let target = problems[i / o.seeds].targets[0].expect("one hand");
         assert!(
-            (robot.ee_pose(b.solution(i), 0).position - target.position).length()
+            (robot.ee_pose(b.solution(i), Hand(0)).position - target.position).length()
                 < o.position_tolerance * 1.01
         );
         assert!(eval.collision_free(i));
@@ -158,12 +162,12 @@ fn block_straight_lines(
             .zip(p.goal.joints().unwrap())
             .map(|(a, b)| 0.5 * (a + b))
             .collect();
-        let center = robot.ee_pose(&middle, 0).position;
+        let center = robot.ee_pose(&middle, Hand(0)).position;
         let turned = Pose::new(
             center,
             Quat::from_rotation_z(0.7) * Quat::from_rotation_x(0.4),
         );
-        scene[p.world as usize]
+        scene[p.world.0]
             .obstacles
             .push(grid_of(&ball, Vec3::splat(0.1), turned));
     }
@@ -191,7 +195,10 @@ fn blocked_reaches(cpu: &Device, worlds: &mut [World], targets: u64) -> Vec<Plan
     .unwrap();
     let reaches: Vec<PlanProblem> = ik
         .solved()
-        .map(|s| PlanProblem::new(s.problem.world, robot.default_q(), s.solution))
+        .map(|s| PlanProblem {
+            world: s.problem.world,
+            ..PlanProblem::new(robot.default_q(), s.solution)
+        })
         .collect();
     block_straight_lines(robot, worlds, reaches)
 }

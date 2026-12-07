@@ -19,7 +19,8 @@ use anyhow::Result;
 use batchplan::glam::Vec3;
 use batchplan::rng::Rng;
 use batchplan::{
-    Device, HandConstraint, PlanOptions, PlanProblem, PlanResult, Pose, Robot, Trajectory, Worlds,
+    Device, Hand, HandConstraint, PlanOptions, PlanProblem, PlanResult, Pose, Robot, Trajectory,
+    Worlds,
 };
 
 /// Each solved path's largest tilt of hand 0 from straight down, in degrees, sampled at 1 kHz
@@ -31,7 +32,7 @@ fn tilts(robot: &Robot, result: &PlanResult) -> Result<Vec<f32>> {
         let most = samples
             .positions
             .chunks(samples.dof)
-            .map(|q| (robot.ee_pose(q, 0).rotation * Vec3::Z).angle_between(Vec3::NEG_Z))
+            .map(|q| (robot.ee_pose(q, Hand(0)).rotation * Vec3::Z).angle_between(Vec3::NEG_Z))
             .fold(0.0, f32::max);
         out.push(most.to_degrees());
     }
@@ -98,7 +99,7 @@ fn main() -> Result<()> {
             Vec3::INFINITY
         },
         tilt: tilt.to_radians(),
-        ..HandConstraint::new(0, middle)
+        ..HandConstraint::new(Hand(0), middle)
     };
     println!(
         "{} upright goals of {count} in reach; the gripper within {tilt}° of straight down{}",
@@ -111,7 +112,7 @@ fn main() -> Result<()> {
             .iter()
             .map(|goal| PlanProblem {
                 constraints: constraints.clone(),
-                ..PlanProblem::new(0, start.clone(), goal.clone())
+                ..PlanProblem::new(start.clone(), goal.clone())
             })
             .collect();
         let (batch, batched, alone) = timed(&device, &worlds, &problems, &o)?;
@@ -164,7 +165,7 @@ fn main() -> Result<()> {
         .iter()
         .map(|goal| PlanProblem {
             constraints: carried.clone(),
-            ..PlanProblem::new(0, carries.start.clone(), goal.clone())
+            ..PlanProblem::new(carries.start.clone(), goal.clone())
         })
         .collect();
     let (batch, batched, alone) = timed(&device, &worlds, &problems, &o)?;

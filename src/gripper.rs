@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 
 use crate::robot::HandSphere;
+use crate::types::Hand;
 
 /// The nearest two patches may be (meters): closer, they are one surface's noise, not two sides.
 pub(crate) const THINNEST: f32 = 0.0025;
@@ -79,7 +80,7 @@ impl GripperCalibration {
 /// [`Grasp::moment`](crate::Grasp::moment)).
 #[derive(Clone, Debug)]
 pub struct Gripper {
-    pub(crate) hand: usize,
+    pub(crate) hand: Hand,
     /// The loaded gap.
     pub(crate) opening: f32,
     pub(crate) closed_gap: f32,
@@ -96,7 +97,7 @@ pub struct Gripper {
 impl Gripper {
     /// The robot's hand it is.
     #[must_use]
-    pub fn hand(&self) -> usize {
+    pub fn hand(&self) -> Hand {
         self.hand
     }
 

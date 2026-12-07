@@ -23,7 +23,7 @@ use crate::lanes::Lanes;
 use crate::robot::{CLUSTER_SIZE, JointKind, Robot};
 use crate::sdf::{self, DepthImage, Layout, Occlusion, Occupancy, RobotMask, SdfGrid, Weighing};
 use crate::trajopt::{self, LINE_SEARCH, MAX_HISTORY, PlanOptions};
-use crate::types::JointPaths;
+use crate::types::{JointPaths, WorldId};
 use crate::world::{self, Obstacle, World};
 
 const WORKGROUP: u32 = 64;
@@ -3633,13 +3633,14 @@ impl GpuBackend {
         kernel: fn(&CollisionKernels) -> &wgpu::ComputePipeline,
         stride: usize,
         worlds: &GpuWorlds,
-        item_world: &[u32],
+        item_world: &[WorldId],
         q: &[f32],
         w: &CollisionWeights,
     ) -> Result<Vec<f32>> {
         let items = item_world.len();
         let params = self.uniform(&self.params(items, w));
-        let world_buf = storage(&self.device, "item world", item_world);
+        let item_world: Vec<u32> = item_world.iter().map(|w| w.0 as u32).collect();
+        let world_buf = storage(&self.device, "item world", &item_world);
         let no_targets = storage::<[f32; 4]>(&self.device, "unused targets", &[]);
         // Frames, where they live in `aux`, are written before they are read.
         let aux = if self.uses_frames() {
@@ -3709,7 +3710,7 @@ impl Backend for GpuBackend {
     fn evaluate(
         &self,
         worlds: &Worlds,
-        item_world: &[u32],
+        item_world: &[WorldId],
         q: &[f32],
         w: &CollisionWeights,
     ) -> Result<Evaluation> {
@@ -3731,7 +3732,12 @@ impl Backend for GpuBackend {
         Ok(out)
     }
 
-    fn clearance(&self, worlds: &Worlds, item_world: &[u32], q: &[f32]) -> Result<Vec<[f32; 2]>> {
+    fn clearance(
+        &self,
+        worlds: &Worlds,
+        item_world: &[WorldId],
+        q: &[f32],
+    ) -> Result<Vec<[f32; 2]>> {
         let worlds: &GpuWorlds = worlds.prepared();
         let n = self.robot.dof();
         let chunk = self.eval_chunk();
@@ -3880,7 +3886,7 @@ impl Backend for GpuBackend {
     fn trajopt(
         &self,
         worlds: &Worlds,
-        item_world: &[u32],
+        item_world: &[WorldId],
         item_region: &[Option<Arc<Region>>],
         paths: &mut JointPaths,
         o: &PlanOptions,
@@ -4308,14 +4314,11 @@ impl GpuBackend {
             lent.borrow_mut().push(buffer.clone());
             buffer
         };
+        let item_world: Vec<u32> = batch.item_world.iter().map(|w| w.0 as u32).collect();
         let world_buf = if small {
-            lend(
-                storage_usage,
-                bytemuck::cast_slice(batch.item_world),
-                4 * items,
-            )
+            lend(storage_usage, bytemuck::cast_slice(&item_world), 4 * items)
         } else {
-            storage(&self.device, "item world", batch.item_world)
+            storage(&self.device, "item world", &item_world)
         };
         // Per problem (`P.per_target` items, the first entered at its seed `P.first_seed`) and
         // hand: the IK-frame position with w = 1 when the hand has a target, then the IK-frame
@@ -4671,7 +4674,7 @@ impl GpuBackend {
     fn trajopt_chunk(
         &self,
         worlds: &GpuWorlds,
-        item_world: &[u32],
+        item_world: &[WorldId],
         item_region: &[Option<Arc<Region>>],
         traj: &mut [f32],
         o: &PlanOptions,
@@ -4705,7 +4708,8 @@ impl GpuBackend {
             params.frames_offset = lbfgs_floats as u32;
         }
         let params_buf = self.uniform(&params);
-        let world_buf = storage(&self.device, "item world", item_world);
+        let item_world: Vec<u32> = item_world.iter().map(|w| w.0 as u32).collect();
+        let world_buf = storage(&self.device, "item world", &item_world);
         let constraints = storage(
             &self.device,
             "constraints",
@@ -4937,6 +4941,7 @@ fn scoped_module(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{Hand, WorldId};
 
     #[test]
     fn building_everything_builds_the_kernels_first_use_would() {
@@ -5588,7 +5593,7 @@ fn f() {
         // Few enough configurations that each takes eight lanes (`lanes_for`).
         let q: Vec<f32> = (0..64).flat_map(|_| random()).collect();
         let problems: Vec<crate::IkProblem> = (0..8)
-            .map(|_| crate::IkProblem::new(0, robot.ee_pose(&random(), 0)))
+            .map(|_| crate::IkProblem::new(robot.ee_pose(&random(), Hand(0))))
             .collect();
         let run = |device: &crate::Device| {
             let worlds = device
@@ -5601,7 +5606,7 @@ fn f() {
                 self_margin: 0.02,
             };
             let gradient = device
-                .evaluate(&worlds, &[0; 64], &q, &weights)
+                .evaluate(&worlds, &[WorldId(0); 64], &q, &weights)
                 .expect("it evaluates")
                 .gradient;
             let ik = crate::solve_ik(device, &worlds, &problems, &crate::IkOptions::default())
@@ -5713,8 +5718,8 @@ fn f() {
         q1[1] = -0.6;
         q1[2] = 0.5;
         let problems = [
-            crate::IkProblem::new(0, robot.ee_pose(&q0, 0)),
-            crate::IkProblem::new(0, robot.ee_pose(&q1, 0)),
+            crate::IkProblem::new(robot.ee_pose(&q0, Hand(0))),
+            crate::IkProblem::new(robot.ee_pose(&q1, Hand(0))),
         ];
         let o = IkOptions {
             seeds,
@@ -5769,7 +5774,7 @@ fn f() {
             ea.total_cmp(&eb)
         });
         let k = k.expect("the problems have seeds");
-        let hand = robot.ee_pose(&got.q[k * n..(k + 1) * n], 0);
+        let hand = robot.ee_pose(&got.q[k * n..(k + 1) * n], Hand(0));
         let target = tooled[k / seeds].targets[0].expect("hand 0 has a target");
         let at_tool = hand.mul_pose(tip).position.distance(target.position);
         let at_frame = hand
