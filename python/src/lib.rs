@@ -1,5 +1,6 @@
 //! Python bindings for batchplan: the `batchplan._native` module the `batchplan` package
-//! re-exports. Each module here binds the library module of its name.
+//! re-exports. Each module here binds the library module of its name; `datagen`, `npy` and
+//! `lerobot` bind those of the crate `batchplan-data`.
 
 mod datagen;
 mod device;

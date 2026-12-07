@@ -511,7 +511,7 @@ impl Follower {
         let n = self.robot.dof();
         let position: Vec<f32> = (0..n)
             .map(|j| {
-                let (lo, hi) = self.robot.bounds(j);
+                let [lo, hi] = self.robot.bounds(j);
                 m.position[j].clamp(lo, hi)
             })
             .collect();
@@ -1003,7 +1003,7 @@ fn braked_for_end(
         robot.max_jerk()[j],
     );
     let from = (state.position[j], state.velocity[j], state.acceleration[j]);
-    let (lo, hi) = robot.bounds(j);
+    let [lo, hi] = robot.bounds(j);
     let (p, v, a) = joint_step(from, wanted.clamp(-vmax, vmax), amax, jmax, dt);
     let rest = p + v.signum() * braking_distance(v, a, amax, jmax, dt);
     let toward = (rest > hi && wanted > 0.0) || (rest < lo && wanted < 0.0);
@@ -1072,7 +1072,7 @@ fn command(robot: &Robot, state: &JointState, qdot: &[f32], dt: f32) -> JointSta
     for j in 0..robot.dof() {
         let from = (state.position[j], state.velocity[j], state.acceleration[j]);
         let step = |wanted: f32| joint_step(from, wanted, amax[j], jmax[j], dt);
-        let (lo, hi) = robot.bounds(j);
+        let [lo, hi] = robot.bounds(j);
         let (mut p, mut v, mut a) = step(qdot[j].clamp(-vmax[j], vmax[j]));
         let rest = p + v.signum() * braking_distance(v, a, amax[j], jmax[j], dt);
         if !(lo..=hi).contains(&rest) {
@@ -1102,7 +1102,7 @@ fn track(robot: &Robot, state: &JointState, qdot: &[f32], dt: f32) -> JointState
     let from = |j: usize| (state.position[j], state.velocity[j], state.acceleration[j]);
     let asked = |j: usize| qdot[j].clamp(-vmax[j], vmax[j]);
     let rests_past = |j: usize, (p, v, a): (f32, f32, f32)| {
-        let (lo, hi) = robot.bounds(j);
+        let [lo, hi] = robot.bounds(j);
         let rest = p + v.signum() * braking_distance(v, a, amax[j], jmax[j], dt);
         !(lo..=hi).contains(&rest)
     };
@@ -1147,7 +1147,7 @@ fn track(robot: &Robot, state: &JointState, qdot: &[f32], dt: f32) -> JointState
                 next = together;
             }
         }
-        let (lo, hi) = robot.bounds(j);
+        let [lo, hi] = robot.bounds(j);
         let (p, v, a) = next;
         out.position[j] = p.clamp(lo, hi);
         out.velocity[j] = if p < lo || p > hi { 0.0 } else { v };
@@ -1194,7 +1194,7 @@ fn braking_path(robot: &Robot, state: &JointState, dt: f32) -> Vec<f32> {
     for k in 0..BRAKE_SAMPLES {
         let f = k as f32 / (BRAKE_SAMPLES - 1) as f32;
         for (j, travel) in travel.iter().enumerate() {
-            let (lo, hi) = robot.bounds(j);
+            let [lo, hi] = robot.bounds(j);
             path.push((state.position[j] + f * travel).clamp(lo, hi));
         }
     }

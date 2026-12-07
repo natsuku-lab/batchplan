@@ -16,10 +16,10 @@ use std::f32::consts::PI;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use batchplan::datagen::{Demonstration, PickPlace, PickPlaceOptions};
 use batchplan::glam::{Quat, Vec3};
 use batchplan::rng::Rng;
-use batchplan::{Obstacle, Pose, Robot, World, datagen};
+use batchplan::{Obstacle, Pose, Robot, World};
+use batchplan_data::datagen::{self, Demonstration, PickPlace, PickPlaceOptions};
 use batchplan_demos::{Args, OPEN, RobotMeshes};
 
 /// Distance between neighbouring scenes in the grid, metres.

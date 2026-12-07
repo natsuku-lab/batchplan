@@ -24,10 +24,10 @@ jobs:
       - run: rustup toolchain install nightly --profile minimal -c rustfmt
       - run: cargo +nightly fmt --check -- --config imports_granularity=Module,group_imports=StdExternalCrate,hex_literal_case=Lower,format_macro_matchers=true
       - run: cargo clippy --all-targets
-      - run: cargo clippy --all-targets --features lerobot,usd
+      - run: cargo clippy --all-targets --features usd
       - run: cargo clippy --all-targets --no-default-features --features plan
       - run: cargo clippy --all-targets --no-default-features
-      - run: cargo doc --no-deps --features lerobot,usd
+      - run: cargo doc --no-deps --features usd
       - run: cargo doc --no-deps --no-default-features
       # docs/api.md is written from the rustdoc, with the nightly scripts/api.py pins.
       - run: rustup toolchain install "$(scripts/api.py --nightly)" --profile minimal
@@ -36,10 +36,16 @@ jobs:
       - run: cargo clippy -p batchplan-miru --all-targets
       - run: cargo clippy -p batchplan-miru --all-targets --features gpu
       - run: cargo doc --no-deps -p batchplan-miru
-      # The library never depends on `miru`: no dependency of any kind, and nothing of it names it.
+      # `datagen`, the workspace's training-data crate.
+      - run: cargo clippy -p batchplan-data --all-targets
+      - run: cargo clippy -p batchplan-data --all-targets --features lerobot
+      - run: cargo clippy -p batchplan-data --all-targets --no-default-features
+      - run: cargo doc --no-deps -p batchplan-data --features lerobot
+      # The library never depends on `miru` or `datagen`: no dependency of any kind, and nothing of
+      # it names them, by package, library or directory.
       - run: >-
-          cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; deps = [d["name"] for p in json.load(sys.stdin)["packages"] if p["name"] == "batchplan" for d in p["dependencies"]]; sys.exit("batchplan depends on batchplan-miru" if "batchplan-miru" in deps else 0)'
-      - run: "! git grep -niw miru -- src tests examples"
+          cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; deps = [d["name"] for p in json.load(sys.stdin)["packages"] if p["name"] == "batchplan" for d in p["dependencies"]]; found = [c for c in ("batchplan-miru", "batchplan-data") if c in deps]; sys.exit(f"batchplan depends on {found}" if found else 0)'
+      - run: "! git grep -niwE 'miru|batchplan[-_]data|datagen' -- src tests examples"
       # The repository is public: no committed file holds a home directory's path.
       - run: "! git grep -naE '/(Users|home)/[A-Za-z]'"
       # A lint is silenced with `expect`: the inner `allow`s and those in `cfg_attr` clippy cannot see.
@@ -99,10 +105,17 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1
       - uses: Swatinem/rust-cache@v2
       # Every test file runs, so one failure does not hide the next.
-      - run: cargo test --release --features lerobot,usd --no-fail-fast
+      - run: cargo test --release --features usd --no-fail-fast
+        env:
+          BATCHPLAN_REQUIRE_GPU: 1
+      - run: cargo test --release -p batchplan-data --features lerobot --no-fail-fast
+        if: ${{ !cancelled() }}
         env:
           BATCHPLAN_REQUIRE_GPU: 1
       - run: cargo test --release --no-default-features --features plan --no-fail-fast
+        if: ${{ !cancelled() }}
+      # The training data on the CPU-only planner build: batchplan without `gpu`.
+      - run: cargo test --release -p batchplan-data --no-default-features --features lerobot --no-fail-fast
         if: ${{ !cancelled() }}
       - run: cargo test --release --no-default-features --no-fail-fast
         if: ${{ !cancelled() }}
@@ -129,4 +142,5 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --all-targets --features lerobot,usd
+      - run: cargo build --release --all-targets --features usd
+      - run: cargo build --release -p batchplan-data --all-targets --features lerobot

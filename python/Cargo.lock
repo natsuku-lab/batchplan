@@ -182,14 +182,11 @@ name = "batchplan"
 version = "0.18.0"
 dependencies = [
  "anyhow",
- "arrow-array",
- "arrow-schema",
  "bytemuck",
  "fearless_simd",
  "glam",
  "half",
  "mesh-loader",
- "parquet",
  "parry3d",
  "pollster",
  "rayon",
@@ -202,10 +199,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "batchplan-data"
+version = "0.18.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "batchplan",
+ "bytemuck",
+ "glam",
+ "parquet",
+ "rayon",
+ "serde_json",
+]
+
+[[package]]
 name = "batchplan-python"
 version = "0.18.0"
 dependencies = [
  "batchplan",
+ "batchplan-data",
  "numpy",
  "pyo3",
  "serde_json",

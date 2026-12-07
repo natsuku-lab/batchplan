@@ -4,11 +4,10 @@
 #[path = "../examples/common/mod.rs"]
 mod common;
 
-use batchplan::datagen::{self, DemoOptions};
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionWeights, Device, Error, IkOptions, IkProblem, Obstacle, Part, PlanOptions,
-    PlanProblem, Pose, Robot, RobotOptions, SphereOptions, Trajectory, World, Worlds,
+    CollisionWeights, Device, IkOptions, IkProblem, Obstacle, Part, PlanOptions, PlanProblem, Pose,
+    Robot, RobotOptions, SphereOptions, Trajectory, World, Worlds,
 };
 use glam::{Quat, Vec3};
 
@@ -90,6 +89,40 @@ fn two_arms_assemble_into_one_robot() {
         );
     }
     assert_eq!(robot.parts().len(), 2);
+    // Each hand's frame and the links its joints move are its arm's, prefixed: the first, its
+    // shoulder, stands where the arm alone has it, moved to its base.
+    let chain = [
+        "shoulder_link",
+        "upper_arm_link",
+        "forearm_link",
+        "wrist_1_link",
+        "wrist_2_link",
+        "wrist_3_link",
+    ];
+    assert_eq!(single.hand_chain(0), chain, "the UR5e's six moving links");
+    for (hand, joints, prefix, y) in [(0, &left, "left_", 0.5), (1, &right, "right_", -0.5)] {
+        assert_eq!(
+            robot.ee_link(hand),
+            format!("{prefix}tool0"),
+            "hand {hand}'s frame"
+        );
+        let own = chain.map(|l| format!("{prefix}{l}"));
+        assert_eq!(robot.hand_chain(hand), own, "hand {hand}'s links");
+        let arm: Vec<f32> = joints.iter().map(|&j| q[j]).collect();
+        let alone = single.link_pose(&arm, chain[0]).unwrap().position;
+        let shoulder = robot.link_pose(&q, &own[0]).unwrap().position;
+        assert!(
+            (shoulder - alone - Vec3::new(0.0, y, 0.0)).length() < 1e-5,
+            "hand {hand}'s shoulder stands off its base"
+        );
+    }
+    // Where the hands share a joint, the first is what it moves: the torso both arms stand on.
+    let torso = common::pandas_on_a_torso();
+    for (hand, prefix) in [(0, "left_"), (1, "right_")] {
+        let arm = (1..=7).map(|k| format!("{prefix}panda_link{k}"));
+        let on_torso: Vec<String> = std::iter::once("torso".to_string()).chain(arm).collect();
+        assert_eq!(torso.hand_chain(hand), on_torso, "hand {hand} on the torso");
+    }
     // The default budget is derived from the robot: a single arm keeps 64, and each of two arms
     // keeps at least that, though their twelve links a joint moves would take six each.
     let budget = |robot: &Robot| {
@@ -510,24 +543,4 @@ fn plans_hold_an_arm_still() {
             d.name()
         );
     }
-}
-
-#[test]
-fn reach_demonstrations_need_a_first_hand_target() {
-    let robot = two_arms();
-    let cpu = Device::cpu(&robot).unwrap();
-    let worlds = cpu.upload(&[World::default()]).unwrap();
-    let goals = [IkProblem {
-        world: 0,
-        targets: vec![None, Some(robot.ee_pose(robot.default_q(), 1))],
-        seed: None,
-        hold: vec![],
-        holding: None,
-        tool_offsets: vec![],
-    }];
-    let err = datagen::demonstrations(&cpu, &worlds, &goals, &DemoOptions::default()).unwrap_err();
-    assert!(
-        matches!(err, Error::Input(_)),
-        "a goal for the second hand alone is refused, not {err:?}"
-    );
 }

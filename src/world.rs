@@ -319,53 +319,6 @@ impl World {
     }
 }
 
-/// Worlds as JSON with each distance grid written once: `{"grids": [...], "worlds": [...]}`,
-/// where an `sdf` obstacle names its grid by index.
-#[cfg(feature = "plan")]
-pub(crate) fn worlds_json(worlds: &[World]) -> serde_json::Result<serde_json::Value> {
-    let mut grids: Vec<&Arc<SdfGrid>> = vec![];
-    let worlds = worlds
-        .iter()
-        .map(|w| {
-            let obstacles = w
-                .obstacles
-                .iter()
-                .map(|o| match o {
-                    Obstacle::Sdf {
-                        grid,
-                        center,
-                        rotation,
-                    } => {
-                        let index = grids
-                            .iter()
-                            .position(|g| Arc::ptr_eq(g, grid))
-                            .unwrap_or_else(|| {
-                                grids.push(grid);
-                                grids.len() - 1
-                            });
-                        Ok(serde_json::json!({
-                            "type": "sdf",
-                            "grid": index,
-                            "center": center,
-                            "rotation": rotation,
-                        }))
-                    }
-                    o @ (Obstacle::Cuboid { .. }
-                    | Obstacle::Sphere { .. }
-                    | Obstacle::Cylinder { .. }
-                    | Obstacle::Capsule { .. }) => serde_json::to_value(o),
-                })
-                .collect::<serde_json::Result<Vec<_>>>()?;
-            let mut world = serde_json::json!({ "obstacles": obstacles });
-            if !w.touch.is_empty() {
-                world["touch"] = serde_json::to_value(&w.touch)?;
-            }
-            Ok(world)
-        })
-        .collect::<serde_json::Result<Vec<_>>>()?;
-    Ok(serde_json::json!({ "grids": grids, "worlds": worlds }))
-}
-
 impl World {
     /// Why these obstacles cannot be collision-checked, if they cannot.
     pub(crate) fn check(&self) -> Result<()> {

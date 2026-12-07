@@ -267,8 +267,8 @@ fn held_round(
     spheres[..its].iter().map(own).collect()
 }
 
-/// Boxes a held object's medial cover takes: the blocks `examples/handover/` passes, a 6 cm cube,
-/// a cereal box and a box thinner than either tolerance.
+/// Boxes a held object's medial cover takes: the blocks two reBot arms hand over in the
+/// training-data examples, a 6 cm cube, a cereal box and a box thinner than either tolerance.
 const MEDIAL_BOXES: [(&str, Vec3); 7] = [
     ("block 1", Vec3::new(0.12, 0.0125, 0.025)),
     ("block 2", Vec3::new(0.125, 0.016, 0.028)),

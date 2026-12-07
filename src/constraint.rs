@@ -683,7 +683,7 @@ impl<'robot> Projector<'robot> {
                 1.0
             };
             for (j, (v, d)) in q.iter_mut().zip(&self.dq).enumerate() {
-                let (lo, hi) = robot.bounds(j);
+                let [lo, hi] = robot.bounds(j);
                 *v = (*v + d * scale).clamp(lo, hi);
             }
         }

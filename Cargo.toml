@@ -3,32 +3,33 @@ name = "batchplan"
 version.workspace = true
 edition = "2024"
 rust-version = "1.90"
-description = "Batched, collision-aware robot motion generation: IK, motion planning and training data for thousands of problems at once, on any GPU (wgpu) or CPU threads"
+description = "Batched, collision-aware robot motion generation: IK, motion planning and tasks for thousands of problems at once, on any GPU (wgpu) or CPU threads"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/natsuku-lab/batchplan"
-keywords = ["robotics", "motion-planning", "inverse-kinematics", "gpu", "lerobot"]
+keywords = ["robotics", "motion-planning", "inverse-kinematics", "gpu"]
 categories = ["science::robotics", "algorithms"]
 exclude = [".agents/", ".claude/", ".github/", "AGENTS.override.md", "CLAUDE.md", "rust-toolchain.toml"]
 
 [package.metadata.docs.rs]
-features = ["lerobot", "usd"]
+features = ["usd"]
 
 # `miru` builds with the library: what depth cameras show, as objects, on batchplan's types and
-# devices. The library never depends on it. `demos/` and `python/` are crates of their own, each
-# with its lock file.
+# devices; `datagen` too: training data from its plans. The library depends on neither.
+# `demos/` and `python/` are crates of their own, each with its lock file.
 [workspace]
-members = ["miru"]
+members = ["miru", "datagen"]
 exclude = ["demos", "python"]
 
-# The version of both crates, batchplan and `batchplan-miru`, released together under one tag.
+# The version of the three crates, batchplan, `batchplan-miru` and `batchplan-data`, released
+# together under one tag.
 [workspace.package]
 version = "0.18.0"
 
-# The math types in both crates' interfaces: one version, so a `Vec3` passes between them.
+# The math types in the crates' interfaces: one version, so a `Vec3` passes between them.
 [workspace.dependencies]
 glam = { version = "0.33", features = ["serde"] }
-# `batchplan-miru`'s requirement on batchplan names the version above; the release workflow checks
-# that the two match.
+# `batchplan-miru`'s and `batchplan-data`'s requirement on batchplan names the version above; the
+# release workflow checks that they match.
 batchplan = { path = ".", version = "0.18.0", default-features = false, features = ["plan"] }
 
 [dependencies]
@@ -50,27 +51,22 @@ wgpu = { version = "31", optional = true }
 # Pinned exactly: the openusd crates are pre-1.0.
 openusd = { version = "=0.7.0", optional = true }
 openusd-schemas = { version = "=0.7.0", optional = true, features = ["geom"] }
-arrow-array = { version = "60", optional = true }
-arrow-schema = { version = "60", optional = true }
-parquet = { version = "60", optional = true, default-features = false, features = ["arrow", "snap"] }
 
 [features]
 default = ["gpu", "plan"]
-# Batched IK, collision-free planning, Cartesian follow, task synthesis, and dataset export.
+# Batched IK, collision-free planning, Cartesian follow and task synthesis.
 # Disable with `default-features = false` for onboard controllers that only need kinematics,
 # inverse dynamics (`Robot::torque`), trajectory evaluation/braking, and CPU collision checking.
 plan = ["dep:bytemuck", "dep:fearless_simd"]
 # Run batches on GPUs through wgpu. Without it, only `Device::cpu` works, for boards without one.
 gpu = ["plan", "dep:wgpu", "dep:pollster"]
-# Export demonstrations as LeRobot v3.0 datasets (adds the Arrow/Parquet dependencies).
-lerobot = ["plan", "dep:arrow-array", "dep:arrow-schema", "dep:parquet"]
 # Load robots and scenes from OpenUSD (adds the pure-Rust openusd crates, which need Rust 1.96).
 usd = ["dep:openusd", "dep:openusd-schemas"]
 
 [lints]
 workspace = true
 
-# Every build of the library and of `miru` warns on these; CI denies warnings.
+# Every build of the library, `miru` and `datagen` warns on these; CI denies warnings.
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 # Rules of Google's Rust style guide that clippy checks.
@@ -111,6 +107,12 @@ debug = 1
 [profile.release.package.batchplan]
 codegen-units = 1
 
+# batchplan-data as one codegen unit too: in sixteen, the iterators its generators run per
+# configuration are calls between the units, and `datagen::recovery_problems` alone took 9% longer
+# with the CPU device and 13% with the GPU on a Ryzen AI Max+ 395, 2% and 3% on an M3 Max.
+[profile.release.package.batchplan-data]
+codegen-units = 1
+
 [profile.test]
 opt-level = 3
 
@@ -145,15 +147,7 @@ name = "control_loop"
 required-features = ["plan"]
 
 [[example]]
-name = "datagen"
-required-features = ["plan"]
-
-[[example]]
 name = "depth"
-required-features = ["plan"]
-
-[[example]]
-name = "handover"
 required-features = ["plan"]
 
 [[example]]
@@ -229,10 +223,6 @@ name = "device"
 required-features = ["plan"]
 
 [[test]]
-name = "export"
-required-features = ["plan"]
-
-[[test]]
 name = "failures"
 required-features = ["plan"]
 
@@ -270,10 +260,6 @@ required-features = ["plan"]
 
 [[test]]
 name = "mjcf"
-required-features = ["plan"]
-
-[[test]]
-name = "pick_place"
 required-features = ["plan"]
 
 [[test]]

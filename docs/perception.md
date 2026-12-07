@@ -50,7 +50,7 @@ Link names are resolved when the worlds are uploaded, against the device's robot
 
 **Guarded surface sliding and per-pair clearance bounds (`Touch::guarded`, `Touch::held_guarded`).** A plain `Touch::new` ignores contact between the link and obstacle altogether (`clearance: None`), which can let a hand plunge through a tabletop or fixture. `Touch::guarded(obstacle, links, clearance)` (and `Touch::held_guarded(obstacle, hand, clearance)`) sets a per-pair minimum signed distance instead:
 - `clearance <= 0.0` (e.g. `0.0` or `-0.004` m for 4 mm sphere overhang) bypasses the planner's global standoff clearance and soft repulsion so the hand or held object can slide smoothly along a tabletop, rack divider or enclosure mouth, while still colliding, repelling and reporting contacts if spheres penetrate deeper than `clearance`.
-- `clearance > 0.0` (e.g. `0.02` m) requires at least `clearance` meters of separation everywhere (IK, planning, `follow`, `evaluate`, `contacts`).
+- `clearance > 0.0` (e.g. `0.02` m) requires at least `clearance` meters of separation everywhere (IK, planning, `follow`, `evaluate`, `clearance`, `contacts`).
 
 ## Scenes
 

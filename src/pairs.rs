@@ -332,7 +332,7 @@ fn between(robot: &Robot, a: usize, b: usize) -> Vec<usize> {
 /// The values joint `dof` takes, as [`meeting`] spans them: its limits, or for a continuous joint
 /// the half turns either side of zero, which reach every angle.
 fn turns(robot: &Robot, dof: usize) -> (f64, f64) {
-    let (lo, hi) = robot.bounds(dof);
+    let [lo, hi] = robot.bounds(dof);
     if lo.is_finite() && hi.is_finite() {
         (f64::from(lo), f64::from(hi))
     } else {
@@ -370,7 +370,7 @@ fn closest(robot: &Robot, bodies: &[Option<Body>], a: usize, b: usize, seed: u64
     };
     let clamp = |q: &mut [f32]| {
         for &dof in &dofs {
-            let (lo, hi) = robot.bounds(dof);
+            let [lo, hi] = robot.bounds(dof);
             q[dof] = q[dof].clamp(lo, hi);
         }
     };

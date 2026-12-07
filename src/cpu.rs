@@ -1635,7 +1635,7 @@ fn ik_step(
     };
     let mut moved = 0.0f32;
     for j in 0..n {
-        let (lo, hi) = robot.bounds(j);
+        let [lo, hi] = robot.bounds(j);
         let next = (q[j] + dq[j] * scale).clamp(lo, hi);
         moved = moved.max((next - q[j]).abs());
         dq[j] = next;
@@ -1752,7 +1752,7 @@ impl Reach {
                 1.0
             };
             let past = |(j, (&qj, &d)): (usize, (&f32, &f32))| {
-                let (lo, hi) = robot.bounds(j);
+                let [lo, hi] = robot.bounds(j);
                 let next = qj + d * scale;
                 next < lo || next > hi
             };
@@ -1760,7 +1760,7 @@ impl Reach {
                 scale = self.within(robot, hand, q, e, o, scale);
             }
             for (j, qj) in q.iter_mut().enumerate() {
-                let (lo, hi) = robot.bounds(j);
+                let [lo, hi] = robot.bounds(j);
                 let next = *qj + self.dq[j] * scale;
                 *qj = next.clamp(lo, hi);
                 self.clamped |= *qj != next;
@@ -1930,7 +1930,7 @@ impl Reach {
                 self.step_scale(robot, q, m, o, within)
             };
             for (j, qj) in q.iter_mut().enumerate() {
-                let (lo, hi) = robot.bounds(j);
+                let [lo, hi] = robot.bounds(j);
                 let next = *qj + self.dq[j] * scale;
                 *qj = next.clamp(lo, hi);
                 self.clamped |= *qj != next;
@@ -1957,7 +1957,7 @@ impl Reach {
             1.0
         };
         let beyond = |(j, (&qj, &d)): (usize, (&f32, &f32))| {
-            let (lo, hi) = robot.bounds(j);
+            let [lo, hi] = robot.bounds(j);
             let next = qj + d * scale;
             next < lo || next > hi
         };
@@ -2144,7 +2144,7 @@ impl Reach {
         let d2 = o.damping * o.damping;
         self.rnormal.resize(m * m, 0.0);
         let bound = |j: usize, asked: f32| {
-            let (lo, hi) = robot.bounds(j);
+            let [lo, hi] = robot.bounds(j);
             let next = q[j] + asked * scale;
             if next > hi {
                 Some((hi - q[j]) / scale)
@@ -2337,7 +2337,7 @@ fn candidate(robot: &Robot, x: &[f32], d: &[f32], alpha: f32, t: usize, j: usize
     if t < 3 || t >= x.len() / n - 3 {
         return x[i];
     }
-    let (lo, hi) = robot.bounds(j);
+    let [lo, hi] = robot.bounds(j);
     (x[i] + alpha * d[i]).clamp(lo, hi)
 }
 
@@ -3572,7 +3572,7 @@ impl Reach {
         scale: f32,
     ) -> f32 {
         let mut bound = |j: usize, asked: f32| {
-            let (lo, hi) = robot.bounds(j);
+            let [lo, hi] = robot.bounds(j);
             let next = q[j] + asked * scale;
             if next > hi {
                 Some((hi - q[j]) / scale)

@@ -211,8 +211,6 @@ name = "batchplan"
 version = "0.18.0"
 dependencies = [
  "anyhow",
- "arrow-array",
- "arrow-schema",
  "bytemuck",
  "fearless_simd",
  "glam",
@@ -221,7 +219,6 @@ dependencies = [
  "mesh-loader",
  "openusd",
  "openusd-schemas",
- "parquet",
  "parry3d",
  "pollster",
  "rayon",
@@ -232,6 +229,21 @@ dependencies = [
  "thiserror 2.0.21",
  "urdf-rs",
  "wgpu",
+]
+
+[[package]]
+name = "batchplan-data"
+version = "0.18.0"
+dependencies = [
+ "anyhow",
+ "arrow-array",
+ "arrow-schema",
+ "batchplan",
+ "bytemuck",
+ "glam",
+ "parquet",
+ "rayon",
+ "serde_json",
 ]
 
 [[package]]

@@ -160,14 +160,6 @@ pub(crate) fn split(cp: &[f32], dof: usize) -> Vec<f32> {
     out
 }
 
-/// The point a fraction `phase` in [0, 1] of the way along the spline.
-pub(crate) fn at_phase(cp: &[f32], dof: usize, phase: f32, out: &mut [f32]) {
-    let spans = cp.len() / dof - 3;
-    let x = phase.clamp(0.0, 1.0) * spans as f32;
-    let span = (x as usize).min(spans - 1);
-    blend(cp, dof, span, basis(x - span as f32), out);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

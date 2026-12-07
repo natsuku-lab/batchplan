@@ -229,7 +229,7 @@ fn settle(tree: &Robot, l: &Loop, q: &mut [f32]) -> f64 {
             };
             let mut trial = q.to_vec();
             for (i, &(d, ..)) in l.passive.iter().enumerate() {
-                let (lo, hi) = tree.bounds(d);
+                let [lo, hi] = tree.bounds(d);
                 trial[d] = (f64::from(q[d]) + step[i]).clamp(f64::from(lo), f64::from(hi)) as f32;
             }
             let next = cost(&trial);

@@ -3,23 +3,16 @@
 
 use std::f32::consts::PI;
 
+use batchplan::rng::Rng;
+use batchplan::{
+    Clearance, Device, HandSpeed, Held, IkOptions, IkProblem, JointTrajectory, Near, Obstacle,
+    Pick, Place, PlanOptions, PlanProblem, PlanResult, Pose, Release, Robot, Solved, TaskOptions,
+    TaskPlan, TaskResult, ToolPath, Touch, Trajectory, World, Worlds, ik, task, tool_path, trajopt,
+};
 use glam::{Mat3, Quat, Vec3};
 use rayon::prelude::*;
 
-use crate::device::{self, Device, Worlds};
 use crate::error::{Result, ensure_input, input};
-use crate::held::{self, Held};
-use crate::ik::{self, IkOptions, IkProblem};
-use crate::rng::Rng;
-use crate::robot::{self, AttachedObject, Robot};
-use crate::spheres::SphereOptions;
-use crate::spline;
-use crate::task::{self, Pick, Place, Release, TaskOptions, TaskPlan, TaskResult};
-use crate::timing::{HandSpeed, Near, Trajectory};
-use crate::tool_path::{self, ToolPath};
-use crate::trajopt::{self, PlanOptions, PlanProblem, PlanResult};
-use crate::types::{JointTrajectory, Pose, Solved};
-use crate::world::{Obstacle, Touch, World};
 
 /// How [`recovery_problems`] perturbs planned paths.
 #[derive(Clone, Copy, Debug)]
@@ -75,15 +68,16 @@ pub fn recovery_problems(
         index: parent,
         problem,
         solution: path,
+        ..
     } in result.solved()
     {
         for _ in 0..o.per_trajectory {
             let phase = rng.range(o.phase.0, o.phase.1);
-            spline::at_phase(path, n, phase, &mut on_path);
+            at_phase(path, n, phase, &mut on_path);
             let start: Vec<f32> = (0..n)
                 .map(|j| {
                     (on_path[j] + o.sigma * rng.normal())
-                        .clamp(robot.bounds(j).0, robot.bounds(j).1)
+                        .clamp(robot.bounds(j)[0], robot.bounds(j)[1])
                 })
                 .collect();
             let next = PlanProblem::new(problem.world, start, problem.goal.clone());
@@ -103,9 +97,35 @@ pub fn recovery_problems(
     Ok(candidates
         .into_iter()
         .enumerate()
-        .filter(|&(i, _)| device::collision_free(clear[i]))
+        .filter(|&(i, _)| free(clear[i]))
         .map(|(_, c)| c)
         .collect())
+}
+
+/// Whether a configuration of this clearance is collision-free, as [`Device::clearance`] says.
+fn free(c: Clearance) -> bool {
+    c.world >= 0.0 && c.self_collision >= 0.0
+}
+
+/// The point a fraction `phase` in [0, 1] of the way along `path`, the uniform cubic B-spline
+/// over `[points, dof]` control points that plans return ([`Trajectory::control_points`]).
+fn at_phase(path: &[f32], dof: usize, phase: f32, out: &mut [f32]) {
+    let spans = path.len() / dof - 3;
+    let x = phase.clamp(0.0, 1.0) * spans as f32;
+    let span = (x as usize).min(spans - 1);
+    let u = x - span as f32;
+    let (u2, u3, v) = (u * u, u * u * u, 1.0 - u);
+    let weights = [
+        v * v * v / 6.0,
+        (3.0 * u3 - 6.0 * u2 + 4.0) / 6.0,
+        (-3.0 * u3 + 3.0 * u2 + 3.0 * u + 1.0) / 6.0,
+        u3 / 6.0,
+    ];
+    for (j, o) in out.iter_mut().enumerate().take(dof) {
+        *o = (0..4)
+            .map(|i| weights[i] * path[(span + i) * dof + j])
+            .sum();
+    }
 }
 
 /// States to start episodes from, such as a reinforcement learner's reset bank: samples of
@@ -168,7 +188,7 @@ pub fn reset_states(
             let at = &t.positions[f * n..(f + 1) * n];
             let q: Vec<f32> = (0..n)
                 .map(|j| {
-                    (at[j] + o.sigma * rng.normal()).clamp(robot.bounds(j).0, robot.bounds(j).1)
+                    (at[j] + o.sigma * rng.normal()).clamp(robot.bounds(j)[0], robot.bounds(j)[1])
                 })
                 .collect();
             let mut world = worlds[d.world as usize].clone();
@@ -227,34 +247,27 @@ pub fn reset_states(
             None => groups.push((held.clone(), vec![i])),
         }
     }
-    let mut free = vec![false; states.len()];
+    let mut is_free = vec![false; states.len()];
     for (held, members) in groups {
         let holder;
         let checker = match held {
             None => device,
             Some((h, object)) => {
-                let ee = robot.ee_links[h];
-                let touch_links = robot
-                    .links
-                    .iter()
-                    .filter(|l| l.chain == robot.links[ee].chain)
-                    .map(|l| l.name.clone())
-                    .collect();
-                // Fitted once per shape on the device, wherever the hand holds it.
-                let options = SphereOptions::default();
-                let own = device
-                    .fits()
-                    .spheres(&object.placed(Pose::IDENTITY), &options)?;
-                let placed = robot::placed_spheres(&own, object.pose());
-                let attached = AttachedObject {
-                    name: "held object".into(),
-                    link: robot.links[ee].name.clone(),
-                    shapes: vec![object],
-                    touch_links,
-                    spheres: options,
-                    inertial: None,
+                // Held as every call holds it, free to touch the hand's links; fitted once per
+                // shape on the device, wherever the hand holds it.
+                let held = Held {
+                    hand: h,
+                    object: object.placed(Pose::IDENTITY),
+                    grasp: object.pose().inverse(),
+                    parts: vec![],
+                    carries: vec![],
+                    touch_links: vec![],
+                    also: vec![],
+                    locked: Default::default(),
+                    spheres: Default::default(),
+                    payload: None,
                 };
-                holder = device.with_robot(&robot.attach_with(&attached, || Ok(placed))?)?;
+                holder = device.holding(&[held])?;
                 &holder
             }
         };
@@ -265,12 +278,12 @@ pub fn reset_states(
             .collect();
         let clear = checker.clearance(&uploaded, &item_world, &q)?;
         for (k, &i) in members.iter().enumerate() {
-            free[i] = device::collision_free(clear[k]);
+            is_free[i] = free(clear[k]);
         }
     }
     Ok(states
         .into_iter()
-        .zip(free)
+        .zip(is_free)
         .filter(|&(_, free)| free)
         .map(|((state, _), _)| state)
         .collect())
@@ -428,17 +441,17 @@ pub fn demonstrations(
         .flat_map(|_| {
             (0..n)
                 .map(|j| {
-                    (robot.default_q[j] + o.start_noise * rng.normal())
-                        .clamp(robot.bounds(j).0, robot.bounds(j).1)
+                    (robot.default_q()[j] + o.start_noise * rng.normal())
+                        .clamp(robot.bounds(j)[0], robot.bounds(j)[1])
                 })
                 .collect::<Vec<_>>()
         })
         .collect();
     let item_world: Vec<u32> = goals.iter().map(|g| g.world).collect();
     let start_clear = device.clearance(worlds, &item_world, &starts)?;
-    let colliding = (0..goals.len()).filter(|&g| !device::collision_free(start_clear[g]));
+    let colliding = (0..goals.len()).filter(|&g| !free(start_clear[g]));
     for g in colliding {
-        starts[g * n..(g + 1) * n].copy_from_slice(&robot.default_q);
+        starts[g * n..(g + 1) * n].copy_from_slice(robot.default_q());
     }
     // Nominal plan problem p reaches the target of IK problem goal_of[p].
     let (goal_of, problems): (Vec<usize>, Vec<PlanProblem>) = ik
@@ -571,13 +584,13 @@ pub struct PickPlace {
 /// How [`pick_and_place`] and [`handover`] grasp, move and time their episodes.
 #[derive(Clone, Debug)]
 pub struct PickPlaceOptions {
-    /// Picking the object up and setting it down ([`crate::pick`], [`crate::place`]): IK, the
-    /// planned paths, the straight moves and the hand's speed on them. By default the hand is
+    /// Picking the object up and setting it down ([`batchplan::pick`], [`batchplan::place`]): IK,
+    /// the planned paths, the straight moves and the hand's speed on them. By default the hand is
     /// uncapped, so the straight moves go as fast as the joints allow, as the planned paths do,
-    /// before their speed scales; and a move in or away may be shortened to 30% of its length
-    /// where an obstacle blocks the rest: a move in then starts nearer, the planned path going
-    /// round the obstacle to it, and a move away ends sooner. A handover's moves between the two
-    /// use these too, but its straight moves must cover their whole length.
+    /// before their speed scales; and a move in or away may be shortened to 30% of its length where
+    /// an obstacle blocks the rest: a move in then starts nearer, the planned path going round the
+    /// obstacle to it, and a move away ends sooner. A handover's moves between the two use these
+    /// too, but its straight moves must cover their whole length.
     pub task: TaskOptions,
     /// How far above the grasp and the place pose the gripper moves in from and backs off to
     /// (meters).
@@ -619,17 +632,17 @@ impl Default for PickPlaceOptions {
 /// skipped. The robot's IK frame is the grasp point, its z axis pointing out of the gripper and its
 /// y axis along the fingers' closing direction (as the Panda's `ee_link` in the examples).
 ///
-/// Each episode is a [`crate::pick`] by the first hand from the default configuration, then a
-/// [`crate::place`] from where it ends, each batched over the tasks: a planned path to above the
-/// object; straight down to the grasp, the fingers touching the object; close; straight up with
+/// Each episode is a [`batchplan::pick`] by the first hand from the default configuration, then a
+/// [`batchplan::place`] from where it ends, each batched over the tasks: a planned path to above
+/// the object; straight down to the grasp, the fingers touching the object; close; straight up with
 /// it, touching what it rests on; a planned path holding it to above the place pose; straight down
 /// onto its supports there; open; straight back up. The grasp is top-down, across the object's
-/// narrower side, the hand facing as at the default configuration; tasks that cannot be picked
-/// so are tried again with the hand turned half way round, and tasks that cannot be set down at
-/// `place` with the object turned onto itself there ([`crate::place_poses`]), each in a second
+/// narrower side, the hand facing as at the default configuration; tasks that cannot be picked so
+/// are tried again with the hand turned half way round, and tasks that cannot be set down at
+/// `place` with the object turned onto itself there ([`batchplan::place_poses`]), each in a second
 /// batch only as large as the failures. Each motion is slowed by its own speed scale. The
-/// demonstration records the gripper's opening and where the object is at every sample, and a
-/// task such as "Pick up the box and put it 20 cm to the left."
+/// demonstration records the gripper's opening and where the object is at every sample, and a task
+/// such as "Pick up the box and put it 20 cm to the left."
 pub fn pick_and_place(
     device: &Device,
     worlds: &[World],
@@ -652,7 +665,7 @@ pub fn pick_and_place(
         let grasp = top_down(object, half, o.grasp_depth, 0.0, &arm);
         picks.push(pick_up(
             t.world,
-            &robot.default_q,
+            robot.default_q(),
             0,
             t.object,
             grasp,
@@ -802,13 +815,13 @@ const NEAR_SEEDS: usize = 4;
 /// its options.
 ///
 /// Each episode is batched over the tasks, step by step:
-/// - the giver picks the object up ([`crate::pick`]) while the taker waits;
+/// - the giver picks the object up ([`batchplan::pick`]) while the taker waits;
 /// - both arms move at once: the giver carries the object to `meet` while the taker comes to
 ///   above its end, so they arrive together;
 /// - the taker moves straight down onto its end (the giver waits) and closes; the giver opens and
 ///   backs straight off (the taker waits);
-/// - the taker sets the object down ([`crate::place`]), the giver going home on the way at the
-///   same time ([`Place::idle`](crate::Place::idle)) and waiting there.
+/// - the taker sets the object down ([`batchplan::place`]), the giver going home on the way at the
+///   same time ([`Place::idle`]) and waiting there.
 ///
 /// As in `pick_and_place`, a pick that fails is tried again with the giver's hand turned half way
 /// round, and a place with the object turned onto itself. The straight moves between must cover
@@ -829,7 +842,7 @@ pub fn handover(
     let (n, hands) = (robot.dof(), robot.hands());
     check_episodes(o)?;
     let arms: Vec<Arm> = (0..hands).map(|h| Arm::of(robot, h)).collect();
-    let home = robot.default_q.clone();
+    let home = robot.default_q().to_vec();
     // Per task: the object where it lies, the giver's pick, and the taker's grasp in the object's
     // frame.
     let mut objects = vec![];
@@ -912,7 +925,7 @@ pub fn handover(
             let t = &tasks[e.task];
             let mut targets = vec![None; hands];
             targets[t.from] = Some(t.meet.mul_pose(e.giver));
-            targets[t.to] = Some(task::behind(t.meet.mul_pose(takes[e.task]), o.approach));
+            targets[t.to] = Some(behind(t.meet.mul_pose(takes[e.task]), o.approach));
             IkProblem {
                 world: e.task as u32,
                 targets,
@@ -931,32 +944,19 @@ pub fn handover(
     }
     going.retain(|e| !e.meet.is_empty());
 
-    // There both at once, holding the object as the giver grasps it: a device per grasp, each
+    // There both at once, holding the object as the giver grasps it: a batch per grasp, each
     // object fitted once for all its grasps.
-    let mut grasped: Vec<(Held, Vec<usize>)> = vec![];
-    for (k, e) in going.iter().enumerate() {
-        let held = e.up.held.clone().expect("a pick holds what it picked up");
-        match grasped.iter_mut().find(|(h, _)| *h == held) {
-            Some((_, alike)) => alike.push(k),
-            None => grasped.push((held, vec![k])),
-        }
-    }
-    let helds: Vec<&Held> = grasped.iter().map(|(held, _)| held).collect();
-    let holders = held::holders(device, robot, &helds)?;
+    let problems: Vec<PlanProblem> = going
+        .iter()
+        .map(|e| PlanProblem {
+            holding: Some(e.up.held.clone().expect("a pick holds what it picked up")),
+            ..PlanProblem::new(e.task as u32, e.up.end(), e.meet.as_slice())
+        })
+        .collect();
     let mut planned = vec![false; going.len()];
-    for ((_, alike), holder) in grasped.iter().zip(&holders) {
-        let problems: Vec<PlanProblem> = alike
-            .iter()
-            .map(|&k| {
-                let e = &going[k];
-                PlanProblem::new(e.task as u32, e.up.end(), e.meet.as_slice())
-            })
-            .collect();
-        for solved in trajopt::plan(holder, &clear, &problems, &o.task.plan)?.solved() {
-            let k = alike[solved.index];
-            going[k].meet = solved.solution.to_vec();
-            planned[k] = true;
-        }
+    for solved in trajopt::plan(device, &clear, &problems, &o.task.plan)?.solved() {
+        going[solved.index].meet = solved.solution.to_vec();
+        planned[solved.index] = true;
     }
     let mut planned = planned.into_iter();
     going.retain(|_| planned.next().expect("a flag per task going"));
@@ -975,7 +975,7 @@ pub fn handover(
         let links = robot
             .hand_links(t.from)
             .into_iter()
-            .chain(task::fingers(robot, t.to));
+            .chain(fingers(robot, t.to));
         w.touch.push(Touch::new(w.obstacles.len() - 1, links));
         e.standing = standing.len() as u32;
         standing.push(w);
@@ -1011,12 +1011,7 @@ pub fn handover(
     });
     let leaving = going.iter().map(|e| {
         let (from, at) = (tasks[e.task].from, last(&e.take, n));
-        path(
-            e,
-            from,
-            at,
-            task::behind(robot.ee_pose(at, from), o.approach),
-        )
+        path(e, from, at, behind(robot.ee_pose(at, from), o.approach))
     });
     let mut left = straight(leaving.collect())?.into_iter();
     going.retain_mut(|e| match left.next().flatten() {
@@ -1194,7 +1189,7 @@ pub fn handover(
 /// "Pass the box from the left hand to the right hand and put it down.", the hands named after
 /// their parts' prefixes, else numbered.
 fn describe_handover(robot: &Robot, from: usize, to: usize) -> String {
-    let name = |h: usize| match robot.hand_prefix(h) {
+    let name = |h: usize| match hand_prefix(robot, h) {
         Some(prefix) => format!("the {} hand", prefix.trim_end_matches(['_', '/', '-', '.'])),
         None => format!("hand {h}"),
     };
@@ -1225,10 +1220,8 @@ fn sampled(
         motions
             .par_iter()
             .map(|&(t, speed_scale)| {
-                let slowed = Trajectory {
-                    knot_interval: t.knot_interval / speed_scale,
-                    ..t.clone()
-                };
+                let mut slowed = t.clone();
+                slowed.knot_interval = t.knot_interval / speed_scale;
                 slowed.sample(1.0 / dt)
             })
             .collect()
@@ -1442,15 +1435,44 @@ struct Arm {
 
 impl Arm {
     fn of(robot: &Robot, hand: usize) -> Self {
-        let fk = robot.fk(&robot.default_q);
-        let ee = robot.ee_links[hand];
-        let base = robot.links[ee]
-            .chain
-            .first()
-            .map_or(Vec3::ZERO, |&i| fk.pos[i]);
-        let outward = fk.rot[ee].x_axis.dot((fk.pos[ee] - base).with_z(0.0)) >= 0.0;
+        let q = robot.default_q();
+        let base = robot.hand_chain(hand).first().map_or(Vec3::ZERO, |link| {
+            let pose = robot.link_pose(q, link);
+            pose.expect("the robot's own link").position
+        });
+        let ee = robot.ee_pose(q, hand);
+        let outward = (ee.rotation * Vec3::X).dot((ee.position - base).with_z(0.0)) >= 0.0;
         Self { base, outward }
     }
+}
+
+/// `pose` moved `distance` back along its own z axis.
+fn behind(pose: Pose, distance: f32) -> Pose {
+    Pose::new(
+        pose.position - pose.rotation * Vec3::Z * distance,
+        pose.rotation,
+    )
+}
+
+/// The links of hand `hand` that may touch what it grasps: its fingers, or the whole hand if it
+/// has none.
+fn fingers(robot: &Robot, hand: usize) -> Vec<&str> {
+    let fingers = robot.finger_links(hand);
+    if fingers.is_empty() {
+        robot.hand_links(hand)
+    } else {
+        fingers
+    }
+}
+
+/// The prefix of the part hand `hand`'s frame belongs to (`left_`), on a robot made of parts.
+pub(crate) fn hand_prefix(robot: &Robot, hand: usize) -> Option<&str> {
+    let frame = robot.ee_link(hand);
+    robot
+        .parts()
+        .iter()
+        .map(|p| p.prefix.as_str())
+        .find(|prefix| !prefix.is_empty() && frame.starts_with(prefix))
 }
 
 /// A top-down grasp of the upright cuboid of half sizes `half` at `object`, in its frame: `along`
@@ -1558,5 +1580,99 @@ impl Episode {
                 .extend(from.iter().zip(to).map(|(a, b)| a + (b - a) * u));
         }
         t.duration = (t.len() - 1) as f32 * t.dt;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeSet, HashMap};
+
+    use batchplan::{
+        CollisionModel, Contact, Device, Obstacle, Pick, Pose, Robot, RobotOptions, World,
+    };
+    use glam::Vec3;
+
+    use super::fingers;
+
+    /// A handover lets the taker's `fingers` touch the object as `pick` lets a grasp's: the links
+    /// of a hand sunk into the object that `pick` does not report colliding with it are the
+    /// copy's, on a hand with fingers and on one without, whose whole hand may touch.
+    #[test]
+    fn a_take_touches_the_object_with_what_a_pick_grasps_by() {
+        let asset = |path: &str| format!("{}/../assets/franka/{path}", env!("CARGO_MANIFEST_DIR"));
+        let model =
+            CollisionModel::load(asset("panda_collision.json")).expect("the Panda's spheres");
+        let sphered: BTreeSet<&str> = model
+            .spheres
+            .iter()
+            .filter(|(_, spheres)| !spheres.is_empty())
+            .map(|(link, _)| link.as_str())
+            .collect();
+        for named in [None, Some(vec![])] {
+            let options = RobotOptions {
+                ee_links: vec!["ee_link".into()],
+                lock_joints: HashMap::from([
+                    ("panda_finger_joint1".to_string(), 0.04),
+                    ("panda_finger_joint2".to_string(), 0.04),
+                ]),
+                finger_links: named
+                    .iter()
+                    .map(|f| ("ee_link".to_string(), f.clone()))
+                    .collect(),
+                default_q: [0.0, -1.3, 0.0, -2.5, 0.0, 1.5, 0.8]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(k, q)| (format!("panda_joint{}", k + 1), q))
+                    .collect(),
+                collision_model: Some(model.clone()),
+                ..Default::default()
+            };
+            let robot = Robot::load(asset("franka_panda.urdf"), &options).expect("the Panda");
+            // The hand at its ready pose, its palm and fingers sunk whole in a box; the pick goes
+            // there without a transit, so the box is checked from the grasp on.
+            let q = robot.default_q();
+            let grasp = robot.ee_pose(q, 0);
+            let palm = robot.link_pose(q, "panda_hand").expect("the palm");
+            let center = 0.5 * (palm.position + grasp.position);
+            let object = Obstacle::cuboid(center, Vec3::splat(0.12));
+            let device = Device::cpu(&robot).expect("a CPU device");
+            let worlds = device
+                .upload(&[World::new(vec![object])])
+                .expect("a box uploads");
+            // The grasp in the box's frame.
+            let held_at = Pose::new(grasp.position - center, grasp.rotation);
+            let pick = Pick {
+                transit: false,
+                ..Pick::new(0, q, 0, vec![held_at])
+            };
+            let result = batchplan::pick(&device, &worlds, &[pick], &Default::default());
+            // What a stopped pick found colliding with the box; nothing where it got through.
+            let contacts = match result.expect("a pick runs").outcomes.remove(0) {
+                Ok(_) => vec![],
+                Err(failure) => failure.candidates[0].contacts.clone(),
+            };
+            let hand: BTreeSet<&str> = robot.hand_links(0).into_iter().collect();
+            #[expect(
+                clippy::wildcard_enum_match_arm,
+                reason = "`Contact` is non-exhaustive: a match on it outside its crate needs a wildcard"
+            )]
+            let colliding: BTreeSet<&str> = contacts
+                .iter()
+                .filter_map(|c| match c {
+                    Contact::World {
+                        link, obstacle: 0, ..
+                    } => Some(link.as_str()).filter(|link| hand.contains(link)),
+                    _ => None,
+                })
+                .collect();
+            let touching: BTreeSet<&str> = &(&hand & &sphered) - &colliding;
+            let copy: BTreeSet<&str> = fingers(&robot, 0).into_iter().collect();
+            assert_eq!(
+                colliding.is_empty(),
+                named.is_some(),
+                "the palm collides where the fingers alone may touch: {colliding:?}"
+            );
+            assert_eq!(touching, &copy & &sphered, "fingers {named:?}");
+        }
     }
 }

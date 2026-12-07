@@ -1806,7 +1806,11 @@ mod tests {
             .collect();
         // Runs of three, so runs and chunks of eight cross.
         let item_world: Vec<u32> = (0..items as u32).map(|i| i / 3 % 3).collect();
-        let lanes = device.clearance(&worlds, &item_world, &q).unwrap();
+        let clearances = device.clearance(&worlds, &item_world, &q).unwrap();
+        let lanes: Vec<[f32; 2]> = clearances
+            .iter()
+            .map(|c| [c.world, c.self_collision])
+            .collect();
         let scalar = device
             .evaluate(&worlds, &item_world, &q, &CollisionWeights::NONE)
             .unwrap();
@@ -2250,7 +2254,11 @@ mod tests {
             })
             .collect();
         let item_world = vec![0u32; items];
-        let lanes = device.clearance(&worlds, &item_world, &q).unwrap();
+        let clearances = device.clearance(&worlds, &item_world, &q).unwrap();
+        let lanes: Vec<[f32; 2]> = clearances
+            .iter()
+            .map(|c| [c.world, c.self_collision])
+            .collect();
         let scalar = device
             .evaluate(&worlds, &item_world, &q, &CollisionWeights::NONE)
             .unwrap();

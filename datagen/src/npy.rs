@@ -1,17 +1,17 @@
 //! Demonstrations as plain NumPy arrays: one `.npy` file per field, loadable with `numpy.load`
-//! and nothing else. The dependency-free counterpart of [`crate::lerobot`].
+//! and nothing else. The dependency-free counterpart of `lerobot` (feature `lerobot`).
 
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
+use std::sync::Arc;
 
+use batchplan::{Obstacle, Robot, SdfGrid, World};
 use bytemuck::Pod;
 use serde_json::{Map, Value, json};
 
 use crate::datagen::{self, Demonstration};
 use crate::error::{Result, ensure_input};
-use crate::robot::Robot;
-use crate::world::{self, World};
 
 /// How [`export`] writes the arrays.
 #[derive(Clone, Debug, Default)]
@@ -140,7 +140,7 @@ pub fn export(
     write(root.join("goal_pose.npy"), &[m, 7], &poses)?;
     std::fs::write(
         root.join("worlds.json"),
-        serde_json::to_string(&world::worlds_json(worlds)?)?,
+        serde_json::to_string(&worlds_json(worlds)?)?,
     )?;
 
     let recoveries = kinds.iter().filter(|&&k| k == 1).count();
@@ -160,6 +160,54 @@ pub fn export(
         .extend(o.metadata.clone());
     std::fs::write(root.join("meta.json"), serde_json::to_string_pretty(&meta)?)?;
     Ok(())
+}
+
+/// Worlds as JSON with each distance grid written once: `{"grids": [...], "worlds": [...]}`,
+/// where an `sdf` obstacle names its grid by index.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+)]
+pub(crate) fn worlds_json(worlds: &[World]) -> serde_json::Result<Value> {
+    let mut grids: Vec<&Arc<SdfGrid>> = vec![];
+    let worlds = worlds
+        .iter()
+        .map(|w| {
+            let obstacles = w
+                .obstacles
+                .iter()
+                .map(|o| match o {
+                    Obstacle::Sdf {
+                        grid,
+                        center,
+                        rotation,
+                    } => {
+                        let index = grids
+                            .iter()
+                            .position(|g| Arc::ptr_eq(g, grid))
+                            .unwrap_or_else(|| {
+                                grids.push(grid);
+                                grids.len() - 1
+                            });
+                        Ok(json!({
+                            "type": "sdf",
+                            "grid": index,
+                            "center": center,
+                            "rotation": rotation,
+                        }))
+                    }
+                    o => serde_json::to_value(o),
+                })
+                .collect::<serde_json::Result<Vec<_>>>()?;
+            let mut world = json!({ "obstacles": obstacles });
+            if !w.touch.is_empty() {
+                world["touch"] = serde_json::to_value(&w.touch)?;
+            }
+            Ok(world)
+        })
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    let grids: Vec<&SdfGrid> = grids.into_iter().map(Arc::as_ref).collect();
+    Ok(json!({ "grids": grids, "worlds": worlds }))
 }
 
 trait Element: Pod {

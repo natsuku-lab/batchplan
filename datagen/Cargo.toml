@@ -1,0 +1,46 @@
+# Training data from batchplan's plans: a crate of its own, so the library never depends on it, or
+# on Arrow and Parquet. It takes batchplan's devices, worlds and problems and plans through the
+# library's public calls. Published as `batchplan-data`, with batchplan's version and in the same
+# release.
+[package]
+name = "batchplan-data"
+version.workspace = true
+edition = "2024"
+rust-version = "1.90"
+description = "Training data from batchplan's plans: reaches with recoveries, pick-and-place, two-arm handovers and reset states, as NumPy arrays or LeRobot v3.0 datasets"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/natsuku-lab/batchplan"
+readme = "README.md"
+keywords = ["robotics", "lerobot", "dataset", "imitation-learning", "motion-planning"]
+categories = ["science::robotics"]
+# The library, its README and the licences. The tests, the examples and the guide whose code the
+# doctests compile read the repository's robots, which the package does not hold.
+include = ["/src/", "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
+
+[package.metadata.docs.rs]
+features = ["lerobot"]
+
+[dependencies]
+batchplan = { workspace = true }
+bytemuck = "1"
+glam = { workspace = true }
+rayon = "1"
+serde_json = "1"
+arrow-array = { version = "60", optional = true }
+arrow-schema = { version = "60", optional = true }
+parquet = { version = "60", optional = true, default-features = false, features = ["arrow", "snap"] }
+
+[features]
+default = ["gpu"]
+# Generate on batchplan's GPU devices: its own feature `gpu`. Without it, on CPU threads only, as
+# batchplan's CPU-only planner build plans.
+gpu = ["batchplan/gpu"]
+# Export demonstrations as LeRobot v3.0 datasets (adds the Arrow and Parquet dependencies). Off,
+# the NumPy export builds without them.
+lerobot = ["dep:arrow-array", "dep:arrow-schema", "dep:parquet"]
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+anyhow = "1"

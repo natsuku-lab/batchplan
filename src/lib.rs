@@ -3,16 +3,15 @@
 //!
 //! - **Batch-first.** Every query covers many seeds, problems and worlds at once; a [`Device`]
 //!   checks each batch and runs it in parallel on a GPU or on all CPU cores.
-//! - **Separate algorithms over shared types.** `ik`, `trajopt`, `tool_path`, `task`, [`timing`],
-//!   `datagen` and the exporters (`npy`, `lerobot`) are independent modules (the planning,
-//!   grasping and export modules behind the default `plan` feature) that take a `Device` and
-//!   exchange the [`types`]; there are no planner plugins or runtime configuration. Results keep
-//!   the problems they answer (`solved()`).
+//! - **Separate algorithms over shared types.** `ik`, `trajopt`, `tool_path`, `task` and
+//!   [`timing`] are independent modules (the planning and grasping modules behind the default
+//!   `plan` feature) that take a `Device` and exchange the [`types`]; there are no planner
+//!   plugins or runtime configuration. Results keep the problems they answer (`solved()`).
 //! - **Standalone.** No middleware. Robots load from URDF, MJCF or OpenUSD; collision spheres are
 //!   fitted to their geometry or loaded from a committed collision-model file. Onboard controllers
 //!   can disable default features (`default-features = false`) for kinematics, inverse dynamics
 //!   ([`Robot::torque`]), trajectory evaluation/braking, and CPU collision checking without
-//!   compiling the planners. Datasets export to LeRobot v3.0 with the optional `lerobot` feature.
+//!   compiling the planners.
 //!
 //! ```no_run
 //! # #[cfg(feature = "plan")]
@@ -56,8 +55,6 @@
 
 mod constraint;
 mod cpu;
-#[cfg(feature = "plan")]
-pub mod datagen;
 mod description;
 pub mod device;
 mod dynamics;
@@ -76,15 +73,11 @@ pub mod ik;
 pub mod join;
 #[cfg(feature = "plan")]
 mod lanes;
-#[cfg(feature = "lerobot")]
-pub mod lerobot;
 #[cfg(feature = "plan")]
 pub mod live;
 mod loops;
 mod meshes;
 mod mjcf;
-#[cfg(feature = "plan")]
-pub mod npy;
 mod pairs;
 #[cfg(feature = "plan")]
 mod reach;
@@ -179,9 +172,6 @@ pub use world::{Body, Bounds, Distance, Obstacle, Touch, World};
 /// Compiles the code in the README and the guides under `docs/`.
 #[cfg(all(doctest, feature = "plan"))]
 mod guides {
-    #[cfg(feature = "lerobot")]
-    #[doc = include_str!("../README.md")]
-    pub struct Readme;
     #[doc = include_str!("../AGENTS.md")]
     pub struct Agents;
     #[doc = include_str!("../docs/devices.md")]
@@ -194,9 +184,6 @@ mod guides {
     pub struct Planning;
     #[doc = include_str!("../docs/robots.md")]
     pub struct Robots;
-    #[cfg(feature = "lerobot")]
-    #[doc = include_str!("../docs/training-data.md")]
-    pub struct TrainingData;
     #[doc = include_str!("../docs/turning.md")]
     pub struct Turning;
 }
@@ -206,12 +193,23 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    /// A page with Rust in it is one `mod guides` compiles, and each block is `rust,no_run`: it
-    /// compiles on every test run and runs only by hand.
+    /// A page with Rust in it is one `mod guides` compiles, or that of a crate beside the library
+    /// whose code the page uses, and each block is `rust,no_run`: it compiles on every test run
+    /// and runs only by hand.
     #[test]
     fn every_guide_with_rust_compiles_as_doctests() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let guides = include_str!("lib.rs");
+        // Each crate's `lib.rs`, with the way up from its `src/` to the repository's root.
+        let mut guides = vec![(include_str!("lib.rs").to_string(), "../")];
+        for entry in fs::read_dir(root).expect("the repository is readable") {
+            let lib = entry
+                .expect("the repository is readable")
+                .path()
+                .join("src/lib.rs");
+            if let Ok(text) = fs::read_to_string(lib) {
+                guides.push((text, "../../"));
+            }
+        }
         let mut pages = vec!["README.md".to_string(), "AGENTS.md".to_string()];
         for entry in fs::read_dir(root.join("docs")).expect("docs/ is in the repository") {
             let name = entry.expect("docs/ is readable").file_name();
@@ -227,10 +225,10 @@ mod tests {
             if fences.is_empty() {
                 continue;
             }
-            let included = format!("include_str!(\"../{page}\")");
+            let included = |up: &str| format!("include_str!(\"{up}{page}\")");
             assert!(
-                guides.contains(&included),
-                "{page} has Rust that `mod guides` does not compile"
+                guides.iter().any(|(lib, up)| lib.contains(&included(up))),
+                "{page} has Rust that no crate's `mod guides` compiles"
             );
             for fence in fences {
                 assert_eq!(

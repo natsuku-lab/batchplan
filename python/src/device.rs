@@ -2,10 +2,11 @@
 
 use pyo3::exceptions::{PyIndexError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyTuple};
 
 use crate::error::OrRaise;
 use crate::field::{self, Field, tuple_field, value_class};
+use crate::meshes::Clearance;
 use crate::robot::Robot;
 use crate::solved::Cached;
 use crate::world::World;
@@ -279,6 +280,26 @@ impl Device {
             cost: Cached::default(),
             gradient: Cached::default(),
         })
+    }
+
+    /// The world and self clearance of each row of `q`, `(items, dof)`, in world `item_world[row]`,
+    /// on the robot's spheres, a `Clearance` each: what a check of which configurations are free
+    /// needs, without the cost and gradient `evaluate` computes. Negative where spheres overlap;
+    /// exact up to zero and above it a lower bound that stays above it, so a configuration is free
+    /// where both are at least zero. Raises `InputError` as `contacts` does.
+    fn clearance<'py>(
+        &self,
+        py: Python<'py>,
+        worlds: &Worlds,
+        item_world: &Bound<'_, PyAny>,
+        q: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyTuple>> {
+        let item_world = Vec::<u32>::from_py(item_world)?;
+        let q = field::rows(q, self.device.robot().dof(), "q")?;
+        let clearances = py
+            .detach(|| self.device.clearance(&worlds.0, &item_world, &q))
+            .or_raise()?;
+        PyTuple::new(py, clearances.into_iter().map(Clearance))
     }
 
     /// What runs the batches: the GPU adapter and its API, or the CPU's thread count.

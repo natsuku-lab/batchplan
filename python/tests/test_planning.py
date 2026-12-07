@@ -453,6 +453,12 @@ def test_hands_name_their_links_and_fingers(tasks_robot):
     assert "panda_hand" in links and "panda_hand" not in fingers
     assert set(fingers) == {"panda_leftfinger", "panda_rightfinger"}
     assert set(fingers) < set(links)
+    assert tasks_robot.ee_link(0) == "ee_link"
+    assert list(tasks_robot.hand_chain(0)) == [f"panda_link{k}" for k in range(1, 8)]
+    lower, upper = tasks_robot.bounds(0)
+    assert (lower, upper) == pytest.approx((tasks_robot.lower[0], tasks_robot.upper[0]))
+    assert tasks_robot.within(tasks_robot.default_q)
+    assert not tasks_robot.within([upper + 0.1, *tasks_robot.default_q[1:]])
 
 
 def test_collision_models_save_and_load(tasks_robot, tmp_path):

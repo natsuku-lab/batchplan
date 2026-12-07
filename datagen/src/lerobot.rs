@@ -19,8 +19,8 @@
 //!
 //! `meta/batchplan.json` additionally holds the worlds (`grids` and `worlds`, as in the `.npy`
 //! export's `worlds.json`), the environment-state layout, and the robot: the descriptions it was
-//! assembled from (`Robot::parts`), its joints, and each hand's frame, joints and gripper, what a
-//! simulator needs to replay the episodes and render them.
+//! assembled from ([`Robot::parts`]), its joints, and each hand's frame, joints and gripper, what
+//! a simulator needs to replay the episodes and render them.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -31,19 +31,17 @@ use arrow_array::builder::{Float64Builder, Int64Builder, ListBuilder, StringBuil
 use arrow_array::{
     ArrayRef, FixedSizeListArray, Float32Array, Int64Array, RecordBatch, StringArray,
 };
-use arrow_schema::{ArrowError, DataType, Field, Schema};
+use arrow_schema::{DataType, Field, Schema};
+use batchplan::{Error, Obstacle, Pose, Robot, World};
 use glam::{Quat, Vec3};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
-use parquet::errors::ParquetError;
 use parquet::file::properties::WriterProperties;
 use serde_json::{Map, Value, json};
 
 use crate::datagen::{self, Demonstration, Origin};
-use crate::error::{Error, Result, ensure_input};
-use crate::robot::Robot;
-use crate::types::Pose;
-use crate::world::{self, Obstacle, World};
+use crate::error::{Result, ensure_input, input};
+use crate::npy;
 
 const CODEBASE_VERSION: &str = "v3.0";
 const CHUNKS_SIZE: usize = 1000;
@@ -109,6 +107,24 @@ pub fn export(
         1.0 / dt
     );
     let fps = fps as u32;
+    // Every obstacle the episodes' worlds hold is one the environment state describes, checked
+    // before anything is written.
+    for d in demos {
+        let world = &worlds[d.world as usize];
+        if let Some((k, o)) =
+            (world.obstacles.iter().enumerate()).find(|(_, o)| described(o).is_none())
+        {
+            let kind = format!("{o:?}");
+            let kind = kind
+                .split(|c: char| !c.is_alphanumeric())
+                .next()
+                .unwrap_or_default();
+            return Err(input!(
+                "world {}: obstacle {k} is a {kind}, a kind the LeRobot export does not describe",
+                d.world
+            ));
+        }
+    }
     let max_obstacles = demos
         .iter()
         .map(|d| worlds[d.world as usize].obstacles.len())
@@ -219,7 +235,7 @@ pub fn export(
             }
             e
         }).collect::<Vec<_>>(),
-        "worlds": world::worlds_json(worlds)?,
+        "worlds": npy::worlds_json(worlds)?,
         "robot": robot_json(robot),
     });
     fs::write(meta.join("info.json"), serde_json::to_string_pretty(&info)?)?;
@@ -469,9 +485,9 @@ fn gripper_name(robot: &Robot, h: usize) -> String {
     if robot.hands() == 1 {
         return "gripper".into();
     }
-    match robot.hand_prefix(h) {
+    match datagen::hand_prefix(robot, h) {
         Some(prefix) => format!("{prefix}gripper"),
-        None => format!("{}_gripper", robot.links[robot.ee_links[h]].name),
+        None => format!("{}_gripper", robot.ee_link(h)),
     }
 }
 
@@ -500,7 +516,7 @@ fn robot_json(robot: &Robot) -> Value {
         })).collect::<Vec<_>>(),
         "joints": robot.joint_names(),
         "hands": (0..robot.hands()).map(|h| json!({
-            "frame": robot.links[robot.ee_links[h]].name,
+            "frame": robot.ee_link(h),
             "joints": robot.hand_joints(h).iter().map(|&j| robot.joint_names()[j].clone()).collect::<Vec<_>>(),
             "gripper": gripper_name(robot, h),
         })).collect::<Vec<_>>(),
@@ -592,42 +608,8 @@ fn environment_state(
             Some((c, pose)) if c == k => o.placed(pose),
             _ => o.clone(),
         };
-        let round = |radius: f32, half: f32| Vec3::new(radius, radius, half);
-        let (kind, center, size, rot) = match o {
-            Obstacle::Cuboid {
-                center,
-                half_extents,
-                rotation,
-            } => (0.0, center, half_extents, rotation),
-            Obstacle::Sphere { center, radius } => {
-                (1.0, center, Vec3::splat(radius), Quat::IDENTITY)
-            }
-            Obstacle::Cylinder {
-                center,
-                rotation,
-                radius,
-                half_height,
-            } => (2.0, center, round(radius, half_height), rotation),
-            Obstacle::Capsule {
-                center,
-                rotation,
-                radius,
-                half_length,
-            } => (3.0, center, round(radius, half_length), rotation),
-            Obstacle::Sdf {
-                ref grid,
-                center,
-                rotation,
-            } => {
-                let (lo, hi) = (grid.lower_corner(), grid.upper_corner());
-                (
-                    4.0,
-                    center + world::unit(rotation) * (0.5 * (lo + hi)),
-                    0.5 * (hi - lo),
-                    rotation,
-                )
-            }
-        };
+        let (kind, center, size, rot) =
+            described(&o).expect("`export` checks every obstacle first");
         let rot = canonical(rot);
         env.extend([
             1.0, kind, center.x, center.y, center.z, size.x, size.y, size.z, rot.x, rot.y, rot.z,
@@ -636,6 +618,58 @@ fn environment_state(
     }
     env.resize(GOAL_WIDTH + OBSTACLE_WIDTH * max_obstacles, 0.0);
     env
+}
+
+/// An obstacle as the environment state describes it: its kind (0 cuboid, 1 sphere, 2 cylinder,
+/// 3 capsule, 4 distance grid), center, size and rotation; `None` for a kind newer than this
+/// export.
+fn described(o: &Obstacle) -> Option<(f32, Vec3, Vec3, Quat)> {
+    let round = |radius: f32, half: f32| Vec3::new(radius, radius, half);
+    Some(match *o {
+        Obstacle::Cuboid {
+            center,
+            half_extents,
+            rotation,
+        } => (0.0, center, half_extents, rotation),
+        Obstacle::Sphere { center, radius } => (1.0, center, Vec3::splat(radius), Quat::IDENTITY),
+        Obstacle::Cylinder {
+            center,
+            rotation,
+            radius,
+            half_height,
+        } => (2.0, center, round(radius, half_height), rotation),
+        Obstacle::Capsule {
+            center,
+            rotation,
+            radius,
+            half_length,
+        } => (3.0, center, round(radius, half_length), rotation),
+        Obstacle::Sdf {
+            ref grid,
+            center,
+            rotation,
+        } => {
+            let (lo, hi) = (grid.lower_corner(), grid.upper_corner());
+            (
+                4.0,
+                center + unit(rotation) * (0.5 * (lo + hi)),
+                0.5 * (hi - lo),
+                rotation,
+            )
+        }
+        _ => return None,
+    })
+}
+
+/// `rotation`, normalized where it is off unit by more than rounding, as batchplan places a shape
+/// by it.
+fn unit(rotation: Quat) -> Quat {
+    let off = (rotation.length_squared() - 1.0).abs();
+    if off > 1e-6 {
+        rotation.normalize()
+    } else {
+        rotation
+    }
 }
 
 fn environment_names(max_obstacles: usize) -> Vec<String> {
@@ -654,7 +688,7 @@ fn environment_names(max_obstacles: usize) -> Vec<String> {
 
 fn record_batch(columns: &[Column]) -> Result<RecordBatch> {
     let (fields, arrays): (Vec<Field>, Vec<ArrayRef>) = columns.iter().map(Column::arrow).unzip();
-    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)?)
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).map_err(failed)
 }
 
 struct EpisodeRow {
@@ -741,10 +775,11 @@ fn episodes_batch(
         .iter()
         .map(|(n, a)| Field::new(n, a.data_type().clone(), /* nullable */ true))
         .collect();
-    Ok(RecordBatch::try_new(
+    RecordBatch::try_new(
         Arc::new(Schema::new(fields)),
         columns.into_iter().map(|(_, a)| a).collect(),
-    )?)
+    )
+    .map_err(failed)
 }
 
 /// `meta/tasks.parquet` as pandas writes it: a `task_index` column indexed by the task string.
@@ -770,7 +805,7 @@ fn tasks_batch(tasks: &[&str]) -> Result<RecordBatch> {
         )),
         Arc::new(StringArray::from(tasks.to_vec())),
     ];
-    Ok(RecordBatch::try_new(Arc::new(schema), arrays)?)
+    RecordBatch::try_new(Arc::new(schema), arrays).map_err(failed)
 }
 
 fn properties() -> WriterProperties {
@@ -780,9 +815,10 @@ fn properties() -> WriterProperties {
 }
 
 fn write_parquet(path: &Path, batch: &RecordBatch) -> Result<()> {
-    let mut w = ArrowWriter::try_new(File::create(path)?, batch.schema(), Some(properties()))?;
-    w.write(batch)?;
-    w.close()?;
+    let file = File::create(path)?;
+    let mut w = ArrowWriter::try_new(file, batch.schema(), Some(properties())).map_err(failed)?;
+    w.write(batch).map_err(failed)?;
+    w.close().map_err(failed)?;
     Ok(())
 }
 
@@ -834,36 +870,27 @@ impl Files {
             let path = dir.join(format!("file-{:03}.parquet", self.file));
             let file = File::create(&path)
                 .map_err(|e| Error::Write(format!("creating {}: {e}", path.display())))?;
-            self.writer = Some(ArrowWriter::try_new(
-                file,
-                batch.schema(),
-                Some(properties()),
-            )?);
+            self.writer = Some(
+                ArrowWriter::try_new(file, batch.schema(), Some(properties())).map_err(failed)?,
+            );
             self.bytes = 0;
         }
         let w = self.writer.as_mut().expect("writer opened above");
-        w.write(batch)?;
-        w.flush()?;
+        w.write(batch).map_err(failed)?;
+        w.flush().map_err(failed)?;
         self.bytes += self.pending;
         Ok(())
     }
 
     fn finish(&mut self) -> Result<()> {
         if let Some(w) = self.writer.take() {
-            w.close()?;
+            w.close().map_err(failed)?;
         }
         Ok(())
     }
 }
 
-impl From<ParquetError> for Error {
-    fn from(e: ParquetError) -> Self {
-        Error::Write(e.to_string())
-    }
-}
-
-impl From<ArrowError> for Error {
-    fn from(e: ArrowError) -> Self {
-        Error::Write(e.to_string())
-    }
+/// A failure of Arrow or Parquet to build or write a file, as `Error::Write`.
+fn failed(e: impl std::fmt::Display) -> Error {
+    Error::Write(e.to_string())
 }

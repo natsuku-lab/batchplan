@@ -6,10 +6,10 @@ use std::f32::consts::FRAC_PI_2;
 use std::path::Path;
 
 use anyhow::Result;
-use batchplan::datagen::{Handover, PickPlaceOptions};
 use batchplan::glam::{Quat, Vec3};
 use batchplan::rng::Rng;
 use batchplan::{CollisionModel, Obstacle, Part, Pose, Robot, RobotOptions, SphereOptions, World};
+use batchplan_data::datagen::{Handover, PickPlaceOptions};
 
 /// The arms' bases, either side of the table's centre line.
 const BASE_Y: f32 = 0.22;

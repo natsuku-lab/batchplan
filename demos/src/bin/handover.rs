@@ -1,28 +1,28 @@
 //! Two reBot B601 arms handing blocks to each other, from batchplan, played back in Rerun.
 //!
-//! The scenes are `examples/handover`'s: a table with a block lying in front of one arm and a few
-//! small boxes. One `datagen::handover` call plans every episode: the giver picks the block up,
-//! both arms move at once to where they meet, the taker grasps its end, the giver lets go and
-//! returns home while the taker carries the block to the place pose and sets it down. Every step
-//! runs for every scene in one batch: planned paths, and straight moves in and away. The viewer
-//! shows every scene at once and the first episode's joints and grippers over time.
+//! The scenes are `datagen/examples/handover`'s: a table with a block lying in front of one arm
+//! and a few small boxes. One `datagen::handover` call plans every episode: the giver picks the
+//! block up, both arms move at once to where they meet, the taker grasps its end, the giver lets
+//! go and returns home while the taker carries the block to the place pose and sets it down.
+//! Every step runs for every scene in one batch: planned paths, and straight moves in and away.
+//! The viewer shows every scene at once and the first episode's joints and grippers over time.
 //!
 //!   ../scripts/fetch_rebot.sh ../data/rebot
 //!   cargo run --release --bin handover                            # 16 scenes, in the viewer
 //!   cargo run --release --bin handover -- 36 --gpu               # 36 scenes, planned on the GPU
 //!   cargo run --release --bin handover -- 16 --save handover.rrd  # writes a recording instead
 
-#[path = "../../../examples/handover/rebot.rs"]
+#[path = "../../../datagen/examples/handover/rebot.rs"]
 mod rebot;
 
 use std::path::Path;
 use std::time::Instant;
 
 use anyhow::Result;
-use batchplan::datagen::{self, Demonstration, Handover};
 use batchplan::glam::Vec3;
 use batchplan::rng::Rng;
 use batchplan::{Obstacle, Pose, Robot, World};
+use batchplan_data::datagen::{self, Demonstration, Handover};
 use batchplan_demos::{Args, RobotMeshes};
 use rebot::FINGERS_OPEN;
 

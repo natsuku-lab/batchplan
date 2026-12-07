@@ -3,7 +3,7 @@
 # https://github.com/Seeed-Projects/reBot-DevArm) at a pinned commit, verifies every file's
 # checksum, and writes a copy of its URDF with `tcp`, the grasp point between the fingers 2 cm
 # behind their tips (z out of the gripper, y along the fingers' travel), the frame
-# `examples/handover/` plans for.
+# `datagen/examples/handover/` plans for.
 #
 #   scripts/fetch_rebot.sh [dir=data/rebot]
 set -euo pipefail

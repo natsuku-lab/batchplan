@@ -11,7 +11,7 @@ use crate::robot::Robot;
 
 value_class! {
     /// How `lerobot.export` writes a dataset.
-    ExportOptions(batchplan::lerobot::ExportOptions) in "batchplan.lerobot" {
+    ExportOptions(batchplan_data::lerobot::ExportOptions) in "batchplan.lerobot" {
         /// `robot_type` in `meta/info.json`; the URDF robot name when `None`.
         robot_type: Option<String>,
         /// Frame data and episode metadata start a new file past this size, as LeRobot's own
@@ -42,9 +42,9 @@ fn export(
     options: Option<&ExportOptions>,
 ) -> PyResult<()> {
     let worlds = Vec::<batchplan::World>::from_py(worlds)?;
-    let demos = Vec::<batchplan::datagen::Demonstration>::from_py(demos)?;
+    let demos = Vec::<batchplan_data::datagen::Demonstration>::from_py(demos)?;
     let options = options.map(|o| o.0.clone()).unwrap_or_default();
-    py.detach(|| batchplan::lerobot::export(root, &robot.0, &worlds, &demos, &options))
+    py.detach(|| batchplan_data::lerobot::export(root, &robot.0, &worlds, &demos, &options))
         .or_raise()
 }
 

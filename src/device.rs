@@ -29,6 +29,8 @@ use crate::gpu::GpuBackend;
 use crate::held::{self, Fits, Held};
 #[cfg(feature = "plan")]
 use crate::ik::{IkBatch, IkOptions, IkProblem};
+#[cfg(feature = "plan")]
+use crate::meshes::Clearance;
 use crate::robot::Robot;
 use crate::sdf::{DepthImage, Layout, Occupancy, RobotMask, Weighing};
 #[cfg(feature = "plan")]
@@ -149,7 +151,8 @@ impl Contact {
     }
 }
 
-/// Whether a `[world, self]` clearance from [`Device::clearance`] is collision-free.
+/// Whether a `[world, self]` clearance from a backend's `clearance`, as [`Device::clearance`]
+/// gives it and IK screens seeds by, is collision-free.
 pub(crate) fn collision_free(c: [f32; 2]) -> bool {
     c[0] >= 0.0 && c[1] >= 0.0
 }
@@ -577,17 +580,30 @@ impl Device {
         Ok(())
     }
 
-    /// World and self clearance of each configuration (`[items, dof]`), without cost or gradient:
-    /// what validity checks need. Exact up to zero (see [`Evaluation`]).
+    /// The world and self clearance of each configuration in `q` (`[items, dof]`) against
+    /// `worlds[item_world[item]]`, on the robot's spheres: what a check of which configurations are
+    /// free needs, without the cost and gradient [`Device::evaluate`] computes, on each device's
+    /// fastest way to it (the CPU's SIMD lanes, a GPU kernel that writes two values an item).
+    /// Negative where spheres overlap; exact up to zero, and above it a lower bound that stays
+    /// above it, as [`Evaluation`]'s are with no margin: a configuration is free where both are
+    /// at least zero. Errors as [`Device::evaluate`] does.
     #[cfg(feature = "plan")]
-    pub(crate) fn clearance(
+    pub fn clearance(
         &self,
         worlds: &Worlds,
         item_world: &[u32],
         q: &[f32],
-    ) -> Result<Vec<[f32; 2]>> {
+    ) -> Result<Vec<Clearance>> {
         self.check_batch(worlds, item_world, q.len(), self.robot().dof())?;
-        self.backend.clearance(worlds, item_world, q)
+        finite(q, self.robot().dof())?;
+        let clearances = self.backend.clearance(worlds, item_world, q)?;
+        Ok(clearances
+            .into_iter()
+            .map(|[world, self_collision]| Clearance {
+                world,
+                self_collision,
+            })
+            .collect())
     }
 
     /// The stored values of the distance grid over `grid` whose occupancy is given, or seen in a

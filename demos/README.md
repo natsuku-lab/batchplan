@@ -6,7 +6,7 @@ batchplan planning live in [Rerun](https://rerun.io), and the GIFs of the README
 
 | Demo | What it shows |
 |---|---|
-| `handover` | Two reBot B601 arms hand blocks to each other in 16 scenes at once, those of [`examples/handover/`](../examples/handover/). One `datagen::handover` call plans every episode. |
+| `handover` | Two reBot B601 arms hand blocks to each other in 16 scenes at once, those of [`datagen/examples/handover/`](../datagen/examples/handover/). One `datagen::handover` call (`batchplan-data`) plans every episode. |
 | `pick` | Pick-and-place on the Franka Panda in 16 scenes, each with a wall, posts, an arch or a cluster of boxes between the box and its place; in 14 of them it blocks the straight carry. |
 | `tasks` | Whole tasks: in 16 scenes the Panda picks a box out of clutter (`batchplan::pick`, by any grasp `batchplan::grasps` proposes) and sets it down at a free spot (`batchplan::place`). Two calls plan every scene; a lid over one box and a crate over one spot show what a failed task reports. |
 | `perception` | Three simulated depth cameras, the robot masked out of their images, fused into a distance grid that the robot then plans around. |
@@ -32,7 +32,7 @@ cargo run --release --bin handover -- 16 --save handover.rrd      # a recording 
 
 <img width="1135" height="654" alt="Two reBot arms at each of many tables handing a block over, around posts, screens and low walls" src="gifs/handover.gif" />
 
-Two reBot B601 arms at each of 20 tables hand a block over, from the episodes of [`examples/handover/`](../examples/handover/): the giver picks it up (`batchplan::pick`), both arms move to meet at once, and the taker sets it down (`batchplan::place`) while the giver goes home (`Place::idle`).
+Two reBot B601 arms at each of 20 tables hand a block over, from the episodes of [`datagen/examples/handover/`](../datagen/examples/handover/): the giver picks it up (`batchplan::pick`), both arms move to meet at once, and the taker sets it down (`batchplan::place`) while the giver goes home (`Place::idle`).
 
 ### Picking up and setting down
 

@@ -759,7 +759,7 @@ struct Follow<'a, O> {
     /// With joints held ([`ToolPath::hold`]), the joints that may move: every other one.
     free: Option<Vec<bool>>,
     /// Each joint's range ([`Robot::bounds`]), which the spline's control points keep.
-    bounds: Vec<(f32, f32)>,
+    bounds: Vec<[f32; 2]>,
     /// Configurations along the path (`[k, dof]`), the start's first, the point each reaches, and
     /// whether the spline stops there.
     q: Vec<f32>,
@@ -1230,11 +1230,11 @@ fn bound_end_directions(
 
 /// A cubic B-spline stays in the convex hull of its controls. Keep each joint inside its
 /// interval without making the other joints rest where that one reaches a limit.
-fn bound_controls(control: &mut [f32], bounds: &[(f32, f32)], clipped: &mut Vec<bool>) {
+fn bound_controls(control: &mut [f32], bounds: &[[f32; 2]], clipped: &mut Vec<bool>) {
     clipped.clear();
     for point in control.chunks_exact_mut(bounds.len()) {
         let mut changed = false;
-        for (value, &(lo, hi)) in point.iter_mut().zip(bounds) {
+        for (value, &[lo, hi]) in point.iter_mut().zip(bounds) {
             if *value < lo - LIMIT_SLACK || *value > hi + LIMIT_SLACK {
                 *value = value.clamp(lo, hi);
                 changed = true;
@@ -2290,7 +2290,7 @@ struct FollowGeneral<'a> {
     path: &'a ToolPath,
     reach: Reach,
     ik: IkOptions,
-    bounds: Vec<(f32, f32)>,
+    bounds: Vec<[f32; 2]>,
     q: Vec<f32>,
     reached: Vec<MultiPoint>,
     pinned: Vec<bool>,

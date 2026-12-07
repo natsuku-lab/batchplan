@@ -1046,6 +1046,48 @@ impl Robot {
         links.to_py(py)
     }
 
+    /// The name of hand `hand`'s IK frame: the link `RobotOptions.ee_links` names for it, with its
+    /// part's prefix on a robot made of parts, as `link_pose` takes it.
+    fn ee_link(&self, hand: usize) -> PyResult<String> {
+        self.check_hand(hand)?;
+        Ok(self.0.ee_link(hand).to_string())
+    }
+
+    /// Names of the links on the way to hand `hand`'s IK frame that a joint of their own moves,
+    /// root first, as `link_pose` takes them; `hand_joints` lists the joints that move them. The
+    /// first is the link the root-most of those joints moves: an arm's shoulder where the arm
+    /// stands on a fixed base, but a torso the hands share, or a mobile base, where a joint moves
+    /// those.
+    fn hand_chain<'py>(&self, py: Python<'py>, hand: usize) -> PyResult<Bound<'py, PyAny>> {
+        self.check_hand(hand)?;
+        let links: Vec<String> = self
+            .0
+            .hand_chain(hand)
+            .into_iter()
+            .map(String::from)
+            .collect();
+        links.to_py(py)
+    }
+
+    /// Joint `joint`'s position limits, `(lower, upper)`: `lower` and `upper`, but unbounded for a
+    /// continuous joint, which turns without limit. What a configuration is checked and clamped
+    /// against.
+    fn bounds(&self, joint: usize) -> PyResult<(f64, f64)> {
+        if joint >= self.0.dof() {
+            return Err(InputError::new_err(format!(
+                "joint {joint} out of range: the robot has {}",
+                self.0.dof()
+            )));
+        }
+        let [lower, upper] = self.0.bounds(joint);
+        Ok((field::shortest(lower), field::shortest(upper)))
+    }
+
+    /// Whether every joint of `q` is within its `bounds`: any value of a continuous joint is.
+    fn within(&self, q: &Bound<'_, PyAny>) -> PyResult<bool> {
+        Ok(self.0.within(&self.configuration(q)?))
+    }
+
     /// How far hand `hand`'s spheres reach past its IK frame along the frame's z axis at the
     /// default configuration (meters): how much deeper than a grasp the fingertips go, for
     /// `ShapeGraspOptions.tip`. Negative where every sphere stays short of the frame. Along z, as

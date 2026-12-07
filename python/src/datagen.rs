@@ -15,7 +15,7 @@ use crate::world::Pose;
 
 value_class! {
     /// How `recovery_problems` and `reset_states` perturb planned paths.
-    RecoveryOptions(batchplan::datagen::RecoveryOptions) in "batchplan.datagen" {
+    RecoveryOptions(batchplan_data::datagen::RecoveryOptions) in "batchplan.datagen" {
         /// Perturbed states drawn per solved path; those that collide are dropped: 2.
         per_trajectory: usize,
         /// Standard deviation of the joint-space perturbation (radians): 0.15.
@@ -36,7 +36,7 @@ value_class! {
 
 /// A planning problem that starts from a perturbed state of a planned path.
 #[pyclass(module = "batchplan.datagen", frozen)]
-pub(crate) struct Recovery(batchplan::datagen::Recovery);
+pub(crate) struct Recovery(batchplan_data::datagen::Recovery);
 
 #[pymethods]
 impl Recovery {
@@ -89,11 +89,11 @@ impl Origin {
     }
 }
 
-impl Field for batchplan::datagen::Origin {
+impl Field for batchplan_data::datagen::Origin {
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         match *self {
-            batchplan::datagen::Origin::Nominal => Origin::Nominal(),
-            batchplan::datagen::Origin::Recovery { parent, phase } => Origin::Recovery {
+            batchplan_data::datagen::Origin::Nominal => Origin::Nominal(),
+            batchplan_data::datagen::Origin::Recovery { parent, phase } => Origin::Recovery {
                 parent,
                 phase: field::shortest(phase),
             },
@@ -124,7 +124,7 @@ impl Field for batchplan::datagen::Origin {
 value_class! {
     /// An obstacle that moves during an episode: its index among the world's obstacles and its
     /// pose (the obstacle's own frame) at each sample.
-    Carried(batchplan::datagen::Carried) in "batchplan.datagen" {
+    Carried(batchplan_data::datagen::Carried) in "batchplan.datagen" {
         /// Its index among the world's obstacles.
         obstacle: usize,
         /// Its pose at each sample of the trajectory.
@@ -133,7 +133,7 @@ value_class! {
     methods {
         #[new]
         fn new(obstacle: usize, poses: &Bound<'_, PyAny>) -> PyResult<Self> {
-            Ok(Self(batchplan::datagen::Carried {
+            Ok(Self(batchplan_data::datagen::Carried {
                 obstacle,
                 poses: Vec::from_py(poses)?,
             }))
@@ -145,13 +145,13 @@ value_class! {
 /// `handover` make them and `npy.export` and `lerobot.export` write them.
 #[pyclass(module = "batchplan.datagen", frozen)]
 #[derive(Clone)]
-pub(crate) struct Demonstration(batchplan::datagen::Demonstration);
+pub(crate) struct Demonstration(batchplan_data::datagen::Demonstration);
 
 impl Demonstration {
     /// Names every field, so a new one fails to build until it is covered.
     #[expect(dead_code, reason = "only compiled, to check the fields are all named")]
-    fn every_field(v: &batchplan::datagen::Demonstration) {
-        let batchplan::datagen::Demonstration {
+    fn every_field(v: &batchplan_data::datagen::Demonstration) {
+        let batchplan_data::datagen::Demonstration {
             origin: _,
             world: _,
             task: _,
@@ -211,8 +211,8 @@ impl Demonstration {
         gripper: &Bound<'_, PyAny>,
         changes: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
-        let demonstration = batchplan::datagen::Demonstration {
-            origin: batchplan::datagen::Origin::Nominal,
+        let demonstration = batchplan_data::datagen::Demonstration {
+            origin: batchplan_data::datagen::Origin::Nominal,
             world,
             task,
             goal: goal.0,
@@ -286,7 +286,7 @@ impl Demonstration {
     }
 }
 
-impl Field for batchplan::datagen::Demonstration {
+impl Field for batchplan_data::datagen::Demonstration {
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         Ok(Bound::new(py, Demonstration(self.clone()))?.into_any())
     }
@@ -296,20 +296,20 @@ impl Field for batchplan::datagen::Demonstration {
 }
 
 tuple_field!(
-    batchplan::datagen::Demonstration,
-    batchplan::datagen::PickPlace,
-    batchplan::datagen::Handover
+    batchplan_data::datagen::Demonstration,
+    batchplan_data::datagen::PickPlace,
+    batchplan_data::datagen::Handover
 );
 
 value_class! {
     /// How `demonstrations` solves, plans, perturbs and times its episodes.
-    DemoOptions(batchplan::datagen::DemoOptions) in "batchplan.datagen" {
+    DemoOptions(batchplan_data::datagen::DemoOptions) in "batchplan.datagen" {
         /// IK for the goals.
         ik: batchplan::IkOptions,
         /// Planning, nominal and recovery.
         plan: batchplan::PlanOptions,
         /// Perturbations for the recoveries.
-        recovery: batchplan::datagen::RecoveryOptions,
+        recovery: batchplan_data::datagen::RecoveryOptions,
         /// Standard deviation of the joint noise added to the default pose for start states
         /// (radians): 0.3. Starts that collide fall back to the default pose.
         start_noise: f32,
@@ -334,7 +334,7 @@ value_class! {
     /// One pick-and-place task: pick up the cuboid `object` of `worlds[world]` from above and set
     /// it down with its centre and rotation at `place`, or turned onto itself where it cannot be
     /// set down so. Both must be upright.
-    PickPlace(batchplan::datagen::PickPlace) in "batchplan.datagen" {
+    PickPlace(batchplan_data::datagen::PickPlace) in "batchplan.datagen" {
         /// The world holding the object.
         world: u32,
         /// The object's index among the world's obstacles: a cuboid.
@@ -356,7 +356,7 @@ value_class! {
             place: &Pose,
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
-            let task = batchplan::datagen::PickPlace {
+            let task = batchplan_data::datagen::PickPlace {
                 world,
                 object,
                 place: place.0,
@@ -369,7 +369,7 @@ value_class! {
 
 value_class! {
     /// How `pick_and_place` and `handover` grasp, move and time their episodes.
-    PickPlaceOptions(batchplan::datagen::PickPlaceOptions) in "batchplan.datagen" {
+    PickPlaceOptions(batchplan_data::datagen::PickPlaceOptions) in "batchplan.datagen" {
         /// Picking the object up and setting it down (`pick`, `place`): by default the hand is
         /// uncapped on the straight moves, and a move in or away may be shortened to 30% of its
         /// length where an obstacle blocks the rest.
@@ -403,7 +403,7 @@ value_class! {
     /// One handover: hand `from_` picks up the cuboid `object` of `worlds[world]` and brings it
     /// to `meet`, where hand `to` takes it; then hand `to` sets it down at `place`. The object,
     /// `meet` and `place` must be upright.
-    Handover(batchplan::datagen::Handover) in "batchplan.datagen" {
+    Handover(batchplan_data::datagen::Handover) in "batchplan.datagen" {
         /// The world holding the object.
         world: u32,
         /// The object's index among the world's obstacles: a cuboid.
@@ -434,7 +434,7 @@ value_class! {
             place: &Pose,
             changes: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
-            let task = batchplan::datagen::Handover {
+            let task = batchplan_data::datagen::Handover {
                 world,
                 object,
                 from: from_,
@@ -464,7 +464,9 @@ fn demonstrations<'py>(
     let goals = Vec::<batchplan::IkProblem>::from_py(goals)?;
     let options = options.map(|o| o.0).unwrap_or_default();
     let demos = py
-        .detach(|| batchplan::datagen::demonstrations(&device.device, &worlds.0, &goals, &options))
+        .detach(|| {
+            batchplan_data::datagen::demonstrations(&device.device, &worlds.0, &goals, &options)
+        })
         .or_raise()?;
     demos.to_py(py)
 }
@@ -485,7 +487,7 @@ fn recovery_problems<'py>(
     let options = options.map(|o| o.0).unwrap_or_default();
     let recoveries = py
         .detach(|| {
-            batchplan::datagen::recovery_problems(
+            batchplan_data::datagen::recovery_problems(
                 &device.device,
                 &worlds.0,
                 &result.result,
@@ -511,10 +513,10 @@ fn reset_states<'py>(
     options: Option<&RecoveryOptions>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let worlds = Vec::<batchplan::World>::from_py(worlds)?;
-    let demos = Vec::<batchplan::datagen::Demonstration>::from_py(demos)?;
+    let demos = Vec::<batchplan_data::datagen::Demonstration>::from_py(demos)?;
     let options = options.map(|o| o.0).unwrap_or_default();
     let states = py
-        .detach(|| batchplan::datagen::reset_states(&device.device, &worlds, &demos, &options))
+        .detach(|| batchplan_data::datagen::reset_states(&device.device, &worlds, &demos, &options))
         .or_raise()?;
     states.to_py(py)
 }
@@ -534,10 +536,12 @@ fn pick_and_place<'py>(
     options: Option<&PickPlaceOptions>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let worlds = Vec::<batchplan::World>::from_py(worlds)?;
-    let tasks = Vec::<batchplan::datagen::PickPlace>::from_py(tasks)?;
+    let tasks = Vec::<batchplan_data::datagen::PickPlace>::from_py(tasks)?;
     let options = options.map(|o| o.0.clone()).unwrap_or_default();
     let demos = py
-        .detach(|| batchplan::datagen::pick_and_place(&device.device, &worlds, &tasks, &options))
+        .detach(|| {
+            batchplan_data::datagen::pick_and_place(&device.device, &worlds, &tasks, &options)
+        })
         .or_raise()?;
     demos.to_py(py)
 }
@@ -555,10 +559,10 @@ fn handover<'py>(
     options: Option<&PickPlaceOptions>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let worlds = Vec::<batchplan::World>::from_py(worlds)?;
-    let tasks = Vec::<batchplan::datagen::Handover>::from_py(tasks)?;
+    let tasks = Vec::<batchplan_data::datagen::Handover>::from_py(tasks)?;
     let options = options.map(|o| o.0.clone()).unwrap_or_default();
     let demos = py
-        .detach(|| batchplan::datagen::handover(&device.device, &worlds, &tasks, &options))
+        .detach(|| batchplan_data::datagen::handover(&device.device, &worlds, &tasks, &options))
         .or_raise()?;
     demos.to_py(py)
 }
@@ -574,7 +578,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     datagen.add_class::<PickPlace>()?;
     datagen.add_class::<PickPlaceOptions>()?;
     datagen.add_class::<Handover>()?;
-    datagen.add("REACH_TASK", batchplan::datagen::REACH_TASK)?;
+    datagen.add("REACH_TASK", batchplan_data::datagen::REACH_TASK)?;
     datagen.add_function(wrap_pyfunction!(demonstrations, &datagen)?)?;
     datagen.add_function(wrap_pyfunction!(recovery_problems, &datagen)?)?;
     datagen.add_function(wrap_pyfunction!(reset_states, &datagen)?)?;
