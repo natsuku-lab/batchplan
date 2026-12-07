@@ -644,26 +644,19 @@ impl SdfGrid {
     }
 }
 
-/// How many of a map's voxels are occupied, free and never observed (`OccupancyMap.counts`).
-#[pyclass(module = "batchplan", frozen, get_all)]
-pub(crate) struct MapCounts {
-    /// Voxels more likely occupied than not.
-    occupied: usize,
-    /// Voxels observed and not more likely occupied than not.
-    free: usize,
-    /// Voxels no image has observed: outside every image, along pixels without a reading, or
-    /// hidden behind a surface or the robot.
-    unobserved: usize,
-}
-
-#[pymethods]
-impl MapCounts {
-    fn __repr__(&self) -> String {
-        format!(
-            "MapCounts(occupied={}, free={}, unobserved={})",
-            self.occupied, self.free, self.unobserved
-        )
+crate::field::data_class! {
+    /// How many of a map's voxels are occupied, free and never observed (`OccupancyMap.counts`).
+    #[pyclass(module = "batchplan", frozen, get_all)]
+    pub(crate) struct MapCounts {
+        /// Voxels more likely occupied than not.
+        occupied: usize,
+        /// Voxels observed and not more likely occupied than not.
+        free: usize,
+        /// Voxels no image has observed: outside every image, along pixels without a reading, or
+        /// hidden behind a surface or the robot.
+        unobserved: usize,
     }
+    repr(occupied, free, unobserved);
 }
 
 /// Views of a scene, an image and its mask or `None` each, held for a call.
@@ -1028,21 +1021,19 @@ impl OccupancyMap {
     }
 }
 
-/// Which shape each point lies on (`sdf.on_shapes`), per point: `shape`, the shape's index
-/// among those given, -1 where the point lies on none; and `distance`, how far from that
-/// shape's surface the point lies (meters, negative inside it), `NaN` where it lies on none.
-#[pyclass(module = "batchplan", frozen, get_all)]
-pub(crate) struct OnShape {
-    /// Per point, the shape it lies on, or -1 (`int64`).
-    shape: Py<PyArrayDyn<i64>>,
-    /// Per point, its distance from that shape's surface, or `NaN` (`float32`).
-    distance: Py<PyArrayDyn<f32>>,
-}
-
-#[pymethods]
-impl OnShape {
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(format!("OnShape({} points)", self.shape.bind(py).len()?))
+crate::field::data_class! {
+    /// Which shape each point lies on (`sdf.on_shapes`), per point: `shape`, the shape's index
+    /// among those given, -1 where the point lies on none; and `distance`, how far from that
+    /// shape's surface the point lies (meters, negative inside it), `NaN` where it lies on none.
+    #[pyclass(module = "batchplan", frozen, get_all)]
+    pub(crate) struct OnShape {
+        /// Per point, the shape it lies on, or -1 (`int64`).
+        shape: Py<PyArrayDyn<i64>>,
+        /// Per point, its distance from that shape's surface, or `NaN` (`float32`).
+        distance: Py<PyArrayDyn<f32>>,
+    }
+    repr(this, py) -> PyResult<String> {
+        Ok(format!("OnShape({} points)", this.shape.bind(py).len()?))
     }
 }
 

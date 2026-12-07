@@ -10,7 +10,9 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::PyDict;
 
 use crate::error::{InputError, OrRaise};
-use crate::field::{self, ArrayLike, Deferred, Field, In, Out, Tuple, tuple_field, value_class};
+use crate::field::{
+    self, ArrayLike, Deferred, Field, In, Out, Tuple, data_class, tuple_field, value_class,
+};
 use crate::timing::JointState;
 use crate::world::Pose;
 
@@ -233,40 +235,24 @@ tuple_field!(
     (String, batchplan::CollisionModel)
 );
 
-/// One of a hand's collision spheres, in the hand's IK frame (`Robot.hand_spheres`).
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) struct HandSphere(batchplan::HandSphere);
-
-#[pymethods]
-impl HandSphere {
-    /// Its center in the hand's IK frame, `(x, y, z)` in meters.
-    #[getter]
-    fn center(&self, py: Python<'_>) -> PyResult<Out<Vec3>> {
-        self.0.center.out(py)
+data_class! {
+    /// One of a hand's collision spheres, in the hand's IK frame (`Robot.hand_spheres`).
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) struct HandSphere(batchplan::HandSphere);
+    read(this, py) {
+        /// Its center in the hand's IK frame, `(x, y, z)` in meters.
+        center: PyResult<Out<Vec3>> = this.0.center.out(py),
+        /// Its radius (meters).
+        radius: f64 = field::shortest(this.0.radius),
+        /// Whether its link is one of `Robot.finger_links` for the hand: a finger's, or, where the
+        /// fingers are found rather than named (`RobotOptions.finger_links`), a held object's too.
+        finger: bool,
+        /// For a sphere whose link is one of `Robot.finger_links`, which way along the frame's y
+        /// axis its link's spheres stand from the frame, 1 or -1: the way a finger moves as the
+        /// fingers open. 0 for any other sphere, and for one of such a link that stands to neither
+        /// side.
+        side: f64 = field::shortest(this.0.side),
     }
-
-    /// Its radius (meters).
-    #[getter]
-    fn radius(&self) -> f64 {
-        field::shortest(self.0.radius)
-    }
-
-    /// Whether its link is one of `Robot.finger_links` for the hand: a finger's, or, where the
-    /// fingers are found rather than named (`RobotOptions.finger_links`), a held object's too.
-    #[getter]
-    fn finger(&self) -> bool {
-        self.0.finger
-    }
-
-    /// For a sphere whose link is one of `Robot.finger_links`, which way along the frame's y
-    /// axis its link's spheres stand from the frame, 1 or -1: the way a finger moves as the
-    /// fingers open. 0 for any other sphere, and for one of such a link that stands to neither
-    /// side.
-    #[getter]
-    fn side(&self) -> f64 {
-        field::shortest(self.0.side)
-    }
-
     fn __repr__(&self) -> String {
         let batchplan::HandSphere {
             center,
@@ -543,77 +529,51 @@ impl HandReach {
     }
 }
 
-/// How well a robot's collision spheres fit its geometry, from `Robot.qualify`: a robot that
-/// loads may still have spheres unfit to plan with, such as fingers inside spheres too large to
-/// grasp small objects.
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) struct Qualification(
-    batchplan::Qualification,
-    PyOnceLock<Tuple<LinkQualification>>,
-);
-
-#[pymethods]
-impl Qualification {
-    /// Every link with both geometry and spheres, in the robot's order.
-    #[getter]
-    fn links(&self, py: Python<'_>) -> PyResult<Tuple<LinkQualification>> {
-        {
-            let links = self.1.get_or_try_init(py, || {
-                Tuple::new(py, self.0.links.iter().cloned().map(LinkQualification))
+data_class! {
+    /// How well a robot's collision spheres fit its geometry, from `Robot.qualify`: a robot that
+    /// loads may still have spheres unfit to plan with, such as fingers inside spheres too large to
+    /// grasp small objects.
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) struct Qualification(batchplan::Qualification, PyOnceLock<Tuple<LinkQualification>>);
+    read(this, py) {
+        /// Every link with both geometry and spheres, in the robot's order.
+        links: PyResult<Tuple<LinkQualification>> = {
+            let links = this.1.get_or_try_init(py, || {
+                Tuple::new(py, this.0.links.iter().cloned().map(LinkQualification))
             })?;
             Ok(links.clone_ref(py))
-        }
-    }
-
-    /// Per hand: how far its spheres reach past its IK frame along the frame's z axis (meters),
-    /// as `Robot.tip` gives it.
-    #[getter]
-    fn tips(&self, py: Python<'_>) -> PyResult<Tuple<f64>> {
-        Tuple::new(py, self.0.tips.iter().copied().map(field::shortest))
-    }
-
-    /// Per hand: which way its fingers point in its IK frame, a unit `(x, y, z)`, measured from
-    /// the robot at its default configuration: from where the hand is fixed to the arm (its
-    /// palm's origin) to the middle of its fingers' spheres. A hand whose frame keeps the
-    /// convention `RobotOptions.ee_links` states, z out of the hand, has z as its largest part,
-    /// positive (a hand with one moving jaw leans toward that jaw); one whose largest part is
-    /// along another axis approaches its grasps, and measures its tip, along another axis than
-    /// its fingers: give it a frame turned to fit (`RobotOptions.frames`). `None` for a hand
-    /// without finger spheres.
-    #[getter]
-    fn finger_directions(&self, py: Python<'_>) -> PyResult<Tuple<Out<Option<Vec3>>>> {
-        {
-            let directions = self.0.finger_directions.iter().map(|d| d.out(py));
+        },
+        /// Per hand: how far its spheres reach past its IK frame along the frame's z axis (meters),
+        /// as `Robot.tip` gives it.
+        tips: PyResult<Tuple<f64>> =
+            Tuple::new(py, this.0.tips.iter().copied().map(field::shortest)),
+        /// Per hand: which way its fingers point in its IK frame, a unit `(x, y, z)`, measured from
+        /// the robot at its default configuration: from where the hand is fixed to the arm (its
+        /// palm's origin) to the middle of its fingers' spheres. A hand whose frame keeps the
+        /// convention `RobotOptions.ee_links` states, z out of the hand, has z as its largest part,
+        /// positive (a hand with one moving jaw leans toward that jaw); one whose largest part is
+        /// along another axis approaches its grasps, and measures its tip, along another axis than
+        /// its fingers: give it a frame turned to fit (`RobotOptions.frames`). `None` for a hand
+        /// without finger spheres.
+        finger_directions: PyResult<Tuple<Out<Option<Vec3>>>> = {
+            let directions = this.0.finger_directions.iter().map(|d| d.out(py));
             Tuple::new(py, directions.collect::<PyResult<Vec<_>>>()?)
-        }
-    }
-
-    /// Links with geometry and no mass, and links whose mass the description defines by a rule
-    /// its loader does not follow: what to look at before `RobotOptions.torque`.
-    #[getter]
-    fn massless(&self, py: Python<'_>) -> PyResult<Out<Vec<String>>> {
-        self.0.massless.out(py)
-    }
-
-    /// Every pair of links the collision model never checks against each other, as
-    /// `CollisionModel.ignored_pairs` orders them, each an `IgnoredPair` that says why: a
-    /// contact between them goes unseen.
-    #[getter]
-    fn ignored(&self, py: Python<'_>) -> PyResult<Tuple<IgnoredPair>> {
-        {
-            let pairs = self.0.ignored.iter().cloned().map(IgnoredPair);
+        },
+        /// Links with geometry and no mass, and links whose mass the description defines by a rule
+        /// its loader does not follow: what to look at before `RobotOptions.torque`.
+        massless: PyResult<Out<Vec<String>>> = this.0.massless.out(py),
+        /// Every pair of links the collision model never checks against each other, as
+        /// `CollisionModel.ignored_pairs` orders them, each an `IgnoredPair` that says why: a
+        /// contact between them goes unseen.
+        ignored: PyResult<Tuple<IgnoredPair>> = {
+            let pairs = this.0.ignored.iter().cloned().map(IgnoredPair);
             Tuple::new(py, pairs)
-        }
+        },
+        /// The budget the spheres were fitted within as the robot loaded, a `SphereBudget` that
+        /// says whether it was given or derived from the robot (`SphereOptions.budget`); what it
+        /// left each link is its `tolerance`. `None` where the options gave the collision model.
+        budget: Option<SphereBudget> = this.0.budget.map(SphereBudget),
     }
-
-    /// The budget the spheres were fitted within as the robot loaded, a `SphereBudget` that
-    /// says whether it was given or derived from the robot (`SphereOptions.budget`); what it
-    /// left each link is its `tolerance`. `None` where the options gave the collision model.
-    #[getter]
-    fn budget(&self) -> Option<SphereBudget> {
-        self.0.budget.map(SphereBudget)
-    }
-
     fn __repr__(&self) -> String {
         let budget = self
             .0
@@ -628,25 +588,17 @@ impl Qualification {
     }
 }
 
-/// The budget a robot's spheres were fitted within (`Qualification.budget`).
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) struct SphereBudget(batchplan::SphereBudget);
-
-#[pymethods]
-impl SphereBudget {
-    /// Spheres for the whole robot, at most.
-    #[getter]
-    fn spheres(&self) -> usize {
-        self.0.spheres
+data_class! {
+    /// The budget a robot's spheres were fitted within (`Qualification.budget`).
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) struct SphereBudget(batchplan::SphereBudget);
+    read(this, _py) {
+        /// Spheres for the whole robot, at most.
+        spheres: usize,
+        /// Whether it was derived from the robot, where `SphereOptions.budget` is `None`, rather
+        /// than given.
+        derived: bool,
     }
-
-    /// Whether it was derived from the robot, where `SphereOptions.budget` is `None`, rather
-    /// than given.
-    #[getter]
-    fn derived(&self) -> bool {
-        self.0.derived
-    }
-
     fn __repr__(&self) -> String {
         let batchplan::SphereBudget {
             spheres, derived, ..
@@ -656,39 +608,24 @@ impl SphereBudget {
     }
 }
 
-/// A pair of links never checked against each other (`Qualification.ignored`).
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) struct IgnoredPair(batchplan::IgnoredPair);
-
-#[pymethods]
-impl IgnoredPair {
-    /// The two links' names, sorted.
-    #[getter]
-    fn links(&self) -> (String, String) {
-        {
-            let [a, b] = self.0.links.clone();
+data_class! {
+    /// A pair of links never checked against each other (`Qualification.ignored`).
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) struct IgnoredPair(batchplan::IgnoredPair);
+    read(this, py) {
+        /// The two links' names, sorted.
+        links: (String, String) = {
+            let [a, b] = this.0.links.clone();
             (a, b)
-        }
+        },
+        /// Why the pair is never checked, an `IgnoreReason`.
+        reason: PyResult<IgnoreReason> = IgnoreReason::new(py, &this.0.reason),
+        /// What its meshes can do within the joint limits, a `PairMeshes`, where
+        /// `qualify(pair_meshes=True)` asked, the pair is neither adjacent nor attached, and both
+        /// links have geometry; else `None`.
+        meshes: PyResult<Option<PairMeshes>> =
+            this.0.meshes.as_ref().map(|m| PairMeshes::new(py, m)).transpose(),
     }
-
-    /// Why the pair is never checked, an `IgnoreReason`.
-    #[getter]
-    fn reason(&self, py: Python<'_>) -> PyResult<IgnoreReason> {
-        IgnoreReason::new(py, &self.0.reason)
-    }
-
-    /// What its meshes can do within the joint limits, a `PairMeshes`, where
-    /// `qualify(pair_meshes=True)` asked, the pair is neither adjacent nor attached, and both
-    /// links have geometry; else `None`.
-    #[getter]
-    fn meshes(&self, py: Python<'_>) -> PyResult<Option<PairMeshes>> {
-        self.0
-            .meshes
-            .as_ref()
-            .map(|m| PairMeshes::new(py, m))
-            .transpose()
-    }
-
     fn __repr__(&self) -> String {
         let batchplan::IgnoredPair {
             links,
@@ -743,60 +680,32 @@ crate::field::mirror_enum! {
     from(py);
 }
 
-/// How well one link's spheres fit its geometry (`Qualification.links`).
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) struct LinkQualification(batchplan::LinkQualification);
-
-#[pymethods]
-impl LinkQualification {
-    /// The link's name.
-    #[getter]
-    fn link(&self) -> &str {
-        &self.0.link
+data_class! {
+    /// How well one link's spheres fit its geometry (`Qualification.links`).
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) struct LinkQualification(batchplan::LinkQualification);
+    read(this, _py) {
+        /// The link's name.
+        link: &str = &this.0.link,
+        /// How many collision spheres it has.
+        spheres: usize,
+        /// The tolerance its spheres were fitted to (meters): its own, where
+        /// `RobotOptions.sphere_tolerances` names it, which the fit keeps; else
+        /// `SphereOptions.tolerance` scaled up by what the budget left the links not named. `None`
+        /// for spheres a collision model gave and an attached object's.
+        tolerance: Option<f64> = this.0.tolerance.map(field::shortest),
+        /// How far its spheres reach beyond its geometry, at most (meters).
+        overhang: f64 = field::shortest(this.0.overhang),
+        /// The share of its surface outside every sphere, from 0 to 1, on fresh samples: up to
+        /// about 0.02 for fitted spheres, more where a hand-tuned model leaves gaps.
+        uncovered: f64 = field::shortest(this.0.uncovered),
+        /// How far the farthest of that surface lies outside the spheres (meters), 0 where none
+        /// does: how deep an obstacle can reach into the link unseen.
+        gap: f64 = field::shortest(this.0.gap),
+        /// How thick its geometry is where thickest (meters): the largest sphere inside it, across.
+        /// A link thinner than its overhang is mostly sphere.
+        thickness: f64 = field::shortest(this.0.thickness),
     }
-
-    /// How many collision spheres it has.
-    #[getter]
-    fn spheres(&self) -> usize {
-        self.0.spheres
-    }
-
-    /// The tolerance its spheres were fitted to (meters): its own, where
-    /// `RobotOptions.sphere_tolerances` names it, which the fit keeps; else
-    /// `SphereOptions.tolerance` scaled up by what the budget left the links not named. `None`
-    /// for spheres a collision model gave and an attached object's.
-    #[getter]
-    fn tolerance(&self) -> Option<f64> {
-        self.0.tolerance.map(field::shortest)
-    }
-
-    /// How far its spheres reach beyond its geometry, at most (meters).
-    #[getter]
-    fn overhang(&self) -> f64 {
-        field::shortest(self.0.overhang)
-    }
-
-    /// The share of its surface outside every sphere, from 0 to 1, on fresh samples: up to
-    /// about 0.02 for fitted spheres, more where a hand-tuned model leaves gaps.
-    #[getter]
-    fn uncovered(&self) -> f64 {
-        field::shortest(self.0.uncovered)
-    }
-
-    /// How far the farthest of that surface lies outside the spheres (meters), 0 where none
-    /// does: how deep an obstacle can reach into the link unseen.
-    #[getter]
-    fn gap(&self) -> f64 {
-        field::shortest(self.0.gap)
-    }
-
-    /// How thick its geometry is where thickest (meters): the largest sphere inside it, across.
-    /// A link thinner than its overhang is mostly sphere.
-    #[getter]
-    fn thickness(&self) -> f64 {
-        field::shortest(self.0.thickness)
-    }
-
     fn __repr__(&self) -> String {
         let batchplan::LinkQualification {
             link,

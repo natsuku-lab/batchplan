@@ -8,7 +8,7 @@ use pyo3::types::{PyDict, PyTuple};
 use crate::device::{CollisionWeights, Device, Worlds};
 use crate::error::OrRaise;
 use crate::field::{
-    self, ArrayLike, Deferred, In, Out, Tuple, mirror_enum, tuple_field, value_class,
+    self, ArrayLike, Deferred, In, Out, Tuple, data_class, mirror_enum, tuple_field, value_class,
 };
 
 value_class! {
@@ -229,75 +229,48 @@ impl IkSolutions {
     }
 }
 
-/// How one seed of a problem ended (`IkResult.seeds`): its configuration `q`, its errors from
-/// the targets (meters and radians, the worst over the targeted hands), its clearances from the
-/// world and between the robot's own links (meters), and whether it is a solution (`success`:
-/// within both tolerances, collision-free).
-#[pyclass(module = "batchplan", frozen, get_all)]
-pub(crate) struct IkSeed {
-    q: Py<PyArrayDyn<f32>>,
-    position_error: f64,
-    rotation_error: f64,
-    world_clearance: f64,
-    self_clearance: f64,
-    success: bool,
+crate::field::data_class! {
+    /// How one seed of a problem ended (`IkResult.seeds`): its configuration `q`, its errors from
+    /// the targets (meters and radians, the worst over the targeted hands), its clearances from the
+    /// world and between the robot's own links (meters), and whether it is a solution (`success`:
+    /// within both tolerances, collision-free).
+    #[pyclass(module = "batchplan", frozen, get_all)]
+    pub(crate) struct IkSeed {
+        q: Py<PyArrayDyn<f32>>,
+        position_error: f64,
+        rotation_error: f64,
+        world_clearance: f64,
+        self_clearance: f64,
+        success: bool,
+    }
+    repr(position_error, rotation_error, world_clearance, success);
 }
 
-#[pymethods]
-impl IkSeed {
-    fn __repr__(&self) -> String {
-        format!(
-            "IkSeed(position_error={}, rotation_error={}, world_clearance={}, success={})",
-            self.position_error, self.rotation_error, self.world_clearance, self.success
-        )
+data_class! {
+    /// A targeted hand and its errors at the configuration that came nearest. For a tracked hand on
+    /// a tool path, this is the last iterate of its solve, together with the tracked hands it
+    /// shares joints with. A hand that holds the object with the path's hand stays where the step
+    /// began unless every tracked hand reached its pose. For IK, the nearest seeds are chosen as
+    /// `IkFailure.Unreachable` describes. For a hand under a tool path's `PoseTolerance`, both
+    /// errors count the slack of its bands and the whole of its free axes, so a hand within its
+    /// bands can read far from its target: `converged` is the test, each constrained axis within
+    /// its band to the IK's tolerances.
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) struct HandResidual(batchplan::HandResidual);
+    read(this, _py) {
+        /// Index in the robot's end effectors.
+        hand: usize = this.0.hand.0,
+        /// The target of the frame measured: the hand's IK frame, or its tool offset where one is
+        /// given. On a tool path, interpolated between its waypoints.
+        target: crate::world::Pose = crate::world::Pose(this.0.target),
+        /// Euclidean position error in meters over all axes.
+        position_error: f32,
+        /// Angular distance in radians over all axes.
+        rotation_error: f32,
+        /// Whether the constrained axes meet the IK's tolerances: on a tool path, for a tracked
+        /// hand, whether it could have taken the step.
+        converged: bool,
     }
-}
-
-/// A targeted hand and its errors at the configuration that came nearest. For a tracked hand on
-/// a tool path, this is the last iterate of its solve, together with the tracked hands it
-/// shares joints with. A hand that holds the object with the path's hand stays where the step
-/// began unless every tracked hand reached its pose. For IK, the nearest seeds are chosen as
-/// `IkFailure.Unreachable` describes. For a hand under a tool path's `PoseTolerance`, both
-/// errors count the slack of its bands and the whole of its free axes, so a hand within its
-/// bands can read far from its target: `converged` is the test, each constrained axis within
-/// its band to the IK's tolerances.
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) struct HandResidual(batchplan::HandResidual);
-
-#[pymethods]
-impl HandResidual {
-    /// Index in the robot's end effectors.
-    #[getter]
-    fn hand(&self) -> usize {
-        self.0.hand.0
-    }
-
-    /// The target of the frame measured: the hand's IK frame, or its tool offset where one is
-    /// given. On a tool path, interpolated between its waypoints.
-    #[getter]
-    fn target(&self) -> crate::world::Pose {
-        crate::world::Pose(self.0.target)
-    }
-
-    /// Euclidean position error in meters over all axes.
-    #[getter]
-    fn position_error(&self) -> f32 {
-        self.0.position_error
-    }
-
-    /// Angular distance in radians over all axes.
-    #[getter]
-    fn rotation_error(&self) -> f32 {
-        self.0.rotation_error
-    }
-
-    /// Whether the constrained axes meet the IK's tolerances: on a tool path, for a tracked
-    /// hand, whether it could have taken the step.
-    #[getter]
-    fn converged(&self) -> bool {
-        self.0.converged
-    }
-
     fn __repr__(&self) -> String {
         let h = &self.0;
         format!(

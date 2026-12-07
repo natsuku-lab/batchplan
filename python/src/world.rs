@@ -11,7 +11,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::error::{InputError, OrRaise};
-use crate::field::{Deferred, Field, In, Out, tuple_field, value_class};
+use crate::field::{Deferred, Field, In, Out, data_class, tuple_field, value_class};
 
 value_class! {
     /// A position and a rotation: a frame relative to another. Rotations are unit quaternions,
@@ -638,31 +638,19 @@ impl Field for batchplan::World {
     }
 }
 
-/// A rigid body of a scene file, by name (`World.bodies`): its collision shapes in its own
-/// frame, to place wherever it is now.
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) struct Body(batchplan::Body);
-
-#[pymethods]
-impl Body {
-    /// Its name in the file.
-    #[getter]
-    fn name(&self) -> &str {
-        &self.0.name
+data_class! {
+    /// A rigid body of a scene file, by name (`World.bodies`): its collision shapes in its own
+    /// frame, to place wherever it is now.
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) struct Body(batchplan::Body);
+    read(this, py) {
+        /// Its name in the file.
+        name: &str = &this.0.name,
+        /// Its frame where the file places it, in the file's world frame.
+        pose: Pose = Pose(this.0.pose),
+        /// Its collision shapes, each placed in the body's frame.
+        shapes: PyResult<Out<Vec<batchplan::Obstacle>>> = this.0.shapes.out(py),
     }
-
-    /// Its frame where the file places it, in the file's world frame.
-    #[getter]
-    fn pose(&self) -> Pose {
-        Pose(self.0.pose)
-    }
-
-    /// Its collision shapes, each placed in the body's frame.
-    #[getter]
-    fn shapes(&self, py: Python<'_>) -> PyResult<Out<Vec<batchplan::Obstacle>>> {
-        self.0.shapes.out(py)
-    }
-
     /// Its shapes with the body's frame at `pose`: obstacles for a world. `at(body.pose)` places
     /// them where the file has them.
     fn at(&self, py: Python<'_>, pose: &Pose) -> PyResult<Out<Vec<batchplan::Obstacle>>> {

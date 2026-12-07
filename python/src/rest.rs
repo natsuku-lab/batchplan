@@ -7,7 +7,9 @@ use pyo3::types::PyDict;
 
 use crate::device::Device;
 use crate::error::OrRaise;
-use crate::field::{self, Deferred, Field, In, Out, Tuple, mirror_enum, tuple_field, value_class};
+use crate::field::{
+    self, Deferred, Field, In, Out, Tuple, data_class, mirror_enum, tuple_field, value_class,
+};
 use crate::world::{Obstacle, Pose};
 
 value_class! {
@@ -76,40 +78,24 @@ value_class! {
     }
 }
 
-/// A rest `rests_on` found. `Release.from_(rest)` sets the object down there, at the rest's
-/// cost.
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) struct Rest(pub(crate) batchplan::Rest);
-
-#[pymethods]
-impl Rest {
-    /// The object's frame where it rests, in the surface's frame.
-    #[getter]
-    fn pose(&self) -> Pose {
-        Pose(self.0.pose)
+data_class! {
+    /// A rest `rests_on` found. `Release.from_(rest)` sets the object down there, at the rest's
+    /// cost.
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) struct Rest(pub(crate) batchplan::Rest);
+    read(this, py) {
+        /// The object's frame where it rests, in the surface's frame.
+        pose: Pose = Pose(this.0.pose),
+        /// What it touches, `(n, 3)`: the corners of the convex hull, seen from above, of the
+        /// support's points that touch it, anticlockwise from above, each at its height.
+        support: PyResult<Out<Vec<Vec3>>> = this.0.support.out(py),
+        /// How far its weight can be tipped, any way, before its contacts no longer hold it
+        /// (radians): at least 5°.
+        tipping: f64 = field::shortest(this.0.tipping),
+        /// How far it rests from the problem's `near`, in x and y (meters): 0 where the problem has
+        /// none. A place's release takes it as its cost.
+        cost: f64 = field::shortest(this.0.cost),
     }
-
-    /// What it touches, `(n, 3)`: the corners of the convex hull, seen from above, of the
-    /// support's points that touch it, anticlockwise from above, each at its height.
-    #[getter]
-    fn support(&self, py: Python<'_>) -> PyResult<Out<Vec<Vec3>>> {
-        self.0.support.out(py)
-    }
-
-    /// How far its weight can be tipped, any way, before its contacts no longer hold it
-    /// (radians): at least 5°.
-    #[getter]
-    fn tipping(&self) -> f64 {
-        field::shortest(self.0.tipping)
-    }
-
-    /// How far it rests from the problem's `near`, in x and y (meters): 0 where the problem has
-    /// none. A place's release takes it as its cost.
-    #[getter]
-    fn cost(&self) -> f64 {
-        field::shortest(self.0.cost)
-    }
-
     fn __repr__(&self) -> String {
         format!(
             "Rest(pose={:?}, tipping={} rad, cost={})",
@@ -128,40 +114,24 @@ impl Field for batchplan::Rest {
     }
 }
 
-/// A place `falls_into` found to let go at. `Release.from_(fall)` lets go there, to drop as it
-/// does, at the fall's cost.
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) struct Fall(pub(crate) batchplan::Fall);
-
-#[pymethods]
-impl Fall {
-    /// The object's frame where it is let go, in the surface's frame.
-    #[getter]
-    fn pose(&self) -> Pose {
-        Pose(self.0.pose)
+data_class! {
+    /// A place `falls_into` found to let go at. `Release.from_(fall)` lets go there, to drop as it
+    /// does, at the fall's cost.
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) struct Fall(pub(crate) batchplan::Fall);
+    read(this, _py) {
+        /// The object's frame where it is let go, in the surface's frame.
+        pose: Pose = Pose(this.0.pose),
+        /// How far it drops from `pose`, straight down, to where it lands as it is (meters): a
+        /// place's `Release.drop`.
+        drop: f64 = field::shortest(this.0.drop),
+        /// How far under the lowest of the hollow's rim the object's bottom lands (meters): what it
+        /// would have to be lifted by to leave.
+        sunk: f64 = field::shortest(this.0.sunk),
+        /// How far it is let go from the problem's `near`, in x and y (meters): 0 where the problem
+        /// has none.
+        cost: f64 = field::shortest(this.0.cost),
     }
-
-    /// How far it drops from `pose`, straight down, to where it lands as it is (meters): a
-    /// place's `Release.drop`.
-    #[getter]
-    fn drop(&self) -> f64 {
-        field::shortest(self.0.drop)
-    }
-
-    /// How far under the lowest of the hollow's rim the object's bottom lands (meters): what it
-    /// would have to be lifted by to leave.
-    #[getter]
-    fn sunk(&self) -> f64 {
-        field::shortest(self.0.sunk)
-    }
-
-    /// How far it is let go from the problem's `near`, in x and y (meters): 0 where the problem
-    /// has none.
-    #[getter]
-    fn cost(&self) -> f64 {
-        field::shortest(self.0.cost)
-    }
-
     fn __repr__(&self) -> String {
         format!(
             "Fall(pose={:?}, drop={} m, sunk={} m, cost={})",
@@ -187,25 +157,17 @@ tuple_field!(
     Vec<batchplan::Fall>
 );
 
-/// A point in the way of an object set down: within 1 cm of it, or over it.
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) struct Blocking(batchplan::Blocking);
-
-#[pymethods]
-impl Blocking {
-    /// The point, the first the check meets.
-    #[getter]
-    fn point(&self, py: Python<'_>) -> PyResult<Out<Vec3>> {
-        self.0.point.out(py)
+data_class! {
+    /// A point in the way of an object set down: within 1 cm of it, or over it.
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) struct Blocking(batchplan::Blocking);
+    read(this, py) {
+        /// The point, the first the check meets.
+        point: PyResult<Out<Vec3>> = this.0.point.out(py),
+        /// Whether it is the support's own, an underside of it that faces down, and not a reading
+        /// left unflagged.
+        support: bool,
     }
-
-    /// Whether it is the support's own, an underside of it that faces down, and not a reading
-    /// left unflagged.
-    #[getter]
-    fn support(&self) -> bool {
-        self.0.support
-    }
-
     fn __repr__(&self) -> String {
         format!(
             "Blocking(point={}, support={})",

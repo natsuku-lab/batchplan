@@ -7,7 +7,9 @@ use pyo3::types::PyDict;
 
 use crate::device::Device;
 use crate::error::OrRaise;
-use crate::field::{self, ArrayLike, Deferred, Field, In, Out, tuple_field, value_class};
+use crate::field::{
+    self, ArrayLike, Deferred, Field, In, Out, data_class, tuple_field, value_class,
+};
 use crate::robot::Gripper;
 use crate::sdf::{DepthImage, RobotMask};
 use crate::world::{Pose, Screw};
@@ -133,65 +135,38 @@ value_class! {
 
 tuple_field!(batchplan::Surface);
 
-/// A grasp `grasps_on` found.
-#[pyclass(module = "batchplan", frozen)]
-#[derive(Clone)]
-pub(crate) struct Grasp(batchplan::Grasp);
-
-#[pymethods]
-impl Grasp {
-    /// The hand's IK frame in the surface's frame: between the fingertips, its z axis out of
-    /// the hand and its y axis along the closing direction.
-    #[getter]
-    fn pose(&self) -> Pose {
-        Pose(self.0.pose)
+data_class! {
+    /// A grasp `grasps_on` found.
+    #[pyclass(module = "batchplan", frozen)]
+    #[derive(Clone)]
+    pub(crate) struct Grasp(batchplan::Grasp);
+    read(this, py) {
+        /// The hand's IK frame in the surface's frame: between the fingertips, its z axis out of
+        /// the hand and its y axis along the closing direction.
+        pose: Pose = Pose(this.0.pose),
+        /// Where the fingers press, `(2, 3)`, in the surface's frame: the first on the side the
+        /// frame's y axis points from.
+        contacts: PyResult<Out<Vec<Vec3>>> = this.0.contacts.to_vec().out(py),
+        /// Whether one of the two contacts was not seen (`SurfaceGraspOptions.shell`): it is where
+        /// the cameras saw past the wall, so the wall ends at or before it.
+        one_sided: bool,
+        /// How far apart the fingers come in to it (meters): `Gripper.opening`, or less where they
+        /// may come in narrower (`SurfaceGraspOptions.narrow`). Hold it there for a pick:
+        /// `Hold.at_opening(pose, grasp.opening, gripper)`.
+        opening: f64 = field::shortest(this.0.opening),
+        /// How far apart the two points it closes on are (meters): what the fingers close to, or
+        /// for a one-sided grasp the most they may.
+        width: f64 = field::shortest(this.0.width()),
+        /// How far it closes across what no camera saw (meters): its width where it is one-sided, 0
+        /// where both contacts were seen. As a `Hold.cost`, a pick's plans come those closing on
+        /// two seen patches first.
+        unseen_span: f64 = field::shortest(this.0.unseen_span()),
     }
-
-    /// Where the fingers press, `(2, 3)`, in the surface's frame: the first on the side the
-    /// frame's y axis points from.
-    #[getter]
-    fn contacts(&self, py: Python<'_>) -> PyResult<Out<Vec<Vec3>>> {
-        self.0.contacts.to_vec().out(py)
-    }
-
-    /// Whether one of the two contacts was not seen (`SurfaceGraspOptions.shell`): it is where
-    /// the cameras saw past the wall, so the wall ends at or before it.
-    #[getter]
-    fn one_sided(&self) -> bool {
-        self.0.one_sided
-    }
-
-    /// How far apart the fingers come in to it (meters): `Gripper.opening`, or less where they
-    /// may come in narrower (`SurfaceGraspOptions.narrow`). Hold it there for a pick:
-    /// `Hold.at_opening(pose, grasp.opening, gripper)`.
-    #[getter]
-    fn opening(&self) -> f64 {
-        field::shortest(self.0.opening)
-    }
-
-    /// How far apart the two points it closes on are (meters): what the fingers close to, or
-    /// for a one-sided grasp the most they may.
-    #[getter]
-    fn width(&self) -> f64 {
-        field::shortest(self.0.width())
-    }
-
-    /// How far it closes across what no camera saw (meters): its width where it is one-sided, 0
-    /// where both contacts were seen. As a `Hold.cost`, a pick's plans come those closing on
-    /// two seen patches first.
-    #[getter]
-    fn unseen_span(&self) -> f64 {
-        field::shortest(self.0.unseen_span())
-    }
-
     /// Whether a ball at `at` (the surface's frame) of `radius` lies wholly in the gap this grasp
     /// closes, clear of every sphere of the hand at its opening. Pass the gripper `grasps_on`
     /// found it with.
     fn closes_on(
-        &self,
-        gripper: &Gripper,
-        at: Deferred<'_, '_, In<Vec3>>,
-        radius: f32,
+        &self, gripper: &Gripper, at: Deferred<'_, '_, In<Vec3>>, radius: f32,
     ) -> PyResult<bool> {
         let at = at.read()?;
         Ok(self.0.closes_on(&gripper.0, at.0, radius))

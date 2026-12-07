@@ -148,22 +148,20 @@ mirror_enum! {
     display(py); representation(py);
 }
 
-/// The state to command at a tick, and what the follower did.
-#[pyclass(module = "batchplan", frozen, get_all)]
-pub(crate) struct Tick {
-    /// Position, velocity and acceleration to command (`JointState`).
-    state: Py<JointState>,
-    /// What happened at this tick (`FollowStatus`).
-    status: Py<FollowStatus>,
-}
-
-#[pymethods]
-impl Tick {
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+crate::field::data_class! {
+    /// The state to command at a tick, and what the follower did.
+    #[pyclass(module = "batchplan", frozen, get_all)]
+    pub(crate) struct Tick {
+        /// Position, velocity and acceleration to command (`JointState`).
+        state: Py<JointState>,
+        /// What happened at this tick (`FollowStatus`).
+        status: Py<FollowStatus>,
+    }
+    repr(this, py) -> PyResult<String> {
         Ok(format!(
             "Tick(state={}, status={})",
-            self.state.bind(py).repr()?,
-            self.status.bind(py).as_any().repr()?
+            this.state.bind(py).repr()?,
+            this.status.bind(py).as_any().repr()?
         ))
     }
 }
@@ -295,35 +293,33 @@ mirror_enum! {
     display(py); representation(py);
 }
 
-/// One servo step: the state to command next, what the step did, how far the hand is from the
-/// target, and what it slows or halts for.
-#[pyclass(module = "batchplan", frozen, get_all)]
-pub(crate) struct ServoStep {
-    /// Position, velocity and acceleration to command for the next `dt` (`JointState`): the
-    /// state the next step starts from.
-    state: Py<JointState>,
-    /// What the step did (`ServoStatus`).
-    status: Py<ServoStatus>,
-    /// The hand's distance from the target's position before the step (meters).
-    error: f64,
-    /// What it slows or halts for, nearest first, as `Device.contacts` lists it: what the robot
-    /// comes within 2 cm of at the configuration that comes nearest on the braking path that
-    /// decided it, from the state it would command at full speed; at a graze, within 0.1 mm
-    /// more, as a GPU device's clearances and its CPU threads' may differ. Pairs of the robot's
-    /// own links only where they halted it, at contact; otherwise only the world's obstacles.
-    /// Empty for a step that does neither.
-    contacts: Out<Vec<batchplan::Contact>>,
-}
-
-#[pymethods]
-impl ServoStep {
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+crate::field::data_class! {
+    /// One servo step: the state to command next, what the step did, how far the hand is from the
+    /// target, and what it slows or halts for.
+    #[pyclass(module = "batchplan", frozen, get_all)]
+    pub(crate) struct ServoStep {
+        /// Position, velocity and acceleration to command for the next `dt` (`JointState`): the
+        /// state the next step starts from.
+        state: Py<JointState>,
+        /// What the step did (`ServoStatus`).
+        status: Py<ServoStatus>,
+        /// The hand's distance from the target's position before the step (meters).
+        error: f64,
+        /// What it slows or halts for, nearest first, as `Device.contacts` lists it: what the robot
+        /// comes within 2 cm of at the configuration that comes nearest on the braking path that
+        /// decided it, from the state it would command at full speed; at a graze, within 0.1 mm
+        /// more, as a GPU device's clearances and its CPU threads' may differ. Pairs of the robot's
+        /// own links only where they halted it, at contact; otherwise only the world's obstacles.
+        /// Empty for a step that does neither.
+        contacts: Out<Vec<batchplan::Contact>>,
+    }
+    repr(this, py) -> PyResult<String> {
         Ok(format!(
             "ServoStep(state={}, status={}, error={}, contacts={})",
-            self.state.bind(py).repr()?,
-            self.status.bind(py).as_any().repr()?,
-            self.error,
-            self.contacts.bind(py).repr()?
+            this.state.bind(py).repr()?,
+            this.status.bind(py).as_any().repr()?,
+            this.error,
+            this.contacts.bind(py).repr()?
         ))
     }
 }

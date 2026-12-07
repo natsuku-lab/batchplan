@@ -317,35 +317,27 @@ impl PlanResult {
     }
 }
 
-/// A problem's shortest valid path as B-spline control points `(points, dof)`.
-#[pyclass(module = "batchplan", frozen, get_all)]
-pub(crate) struct Planned {
-    path: Py<numpy::PyArrayDyn<f32>>,
-    valid: bool,
-    length: f64,
-}
-
-#[pymethods]
-impl Planned {
-    fn __repr__(&self) -> String {
-        format!("Planned(valid={}, length={})", self.valid, self.length)
+crate::field::data_class! {
+    /// A problem's shortest valid path as B-spline control points `(points, dof)`.
+    #[pyclass(module = "batchplan", frozen, get_all)]
+    pub(crate) struct Planned {
+        path: Py<numpy::PyArrayDyn<f32>>,
+        valid: bool,
+        length: f64,
     }
+    repr(valid, length);
 }
 
-/// A search or optimization seed. Its path contains control points where the seed found a
-/// path, including one that failed validation. Its length is in joint space.
-#[pyclass(module = "batchplan", frozen, get_all)]
-pub(crate) struct PlanSeed {
-    path: Option<Py<numpy::PyArrayDyn<f32>>>,
-    valid: bool,
-    length: f64,
-}
-
-#[pymethods]
-impl PlanSeed {
-    fn __repr__(&self) -> String {
-        format!("PlanSeed(valid={}, length={})", self.valid, self.length)
+crate::field::data_class! {
+    /// A search or optimization seed. Its path contains control points where the seed found a
+    /// path, including one that failed validation. Its length is in joint space.
+    #[pyclass(module = "batchplan", frozen, get_all)]
+    pub(crate) struct PlanSeed {
+        path: Option<Py<numpy::PyArrayDyn<f32>>>,
+        valid: bool,
+        length: f64,
     }
+    repr(valid, length);
 }
 
 /// Plans a collision-free path for each problem, all in one batch: a search, shortcuts and

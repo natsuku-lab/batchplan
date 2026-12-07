@@ -3,29 +3,21 @@
 use pyo3::prelude::*;
 
 use crate::error::OrRaise;
-use crate::field::{self, ArrayLike, In, Tuple};
+use crate::field::{self, ArrayLike, In, Tuple, data_class};
 use crate::robot::Robot;
 
-/// A configuration's clearances in meters, 1e30 where there is nothing to measure: the meshes'
-/// from `MeshModel.clearance`, zero where they touch or overlap; the collision spheres' from
-/// `Device.clearance`, negative where they overlap.
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) struct Clearance(pub(crate) batchplan::Clearance);
-
-#[pymethods]
-impl Clearance {
-    /// From the links to the world's obstacles.
-    #[getter]
-    fn world(&self) -> f64 {
-        field::shortest(self.0.world)
+data_class! {
+    /// A configuration's clearances in meters, 1e30 where there is nothing to measure: the meshes'
+    /// from `MeshModel.clearance`, zero where they touch or overlap; the collision spheres' from
+    /// `Device.clearance`, negative where they overlap.
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) struct Clearance(pub(crate) batchplan::Clearance);
+    read(this, _py) {
+        /// From the links to the world's obstacles.
+        world: f64 = field::shortest(this.0.world),
+        /// Between the link pairs checked for self-collision.
+        self_collision: f64 = field::shortest(this.0.self_collision),
     }
-
-    /// Between the link pairs checked for self-collision.
-    #[getter]
-    fn self_collision(&self) -> f64 {
-        field::shortest(self.0.self_collision)
-    }
-
     fn __repr__(&self) -> String {
         format!(
             "Clearance(world={}, self_collision={})",

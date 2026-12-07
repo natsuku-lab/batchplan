@@ -158,24 +158,22 @@ impl Sequence {
     }
 }
 
-/// One sequence's motions as joined (`join(..)[i]`): one rest-to-rest path (control points
-/// `(points, dof)`, for `Trajectory`) for each stretch the robot moves without stopping, in
-/// order, every join blended giving one path and every stop starting another (`paths`); and per
-/// join, the radius its blend turns within (meters), no more than its `Sequence.blends` radius,
-/// or `None` where the motion stops (`blends`).
-#[pyclass(module = "batchplan", frozen, get_all)]
-pub(crate) struct Joined {
-    paths: Tuple<Py<numpy::PyArrayDyn<f32>>>,
-    blends: Tuple<Option<f64>>,
-}
-
-#[pymethods]
-impl Joined {
-    fn __repr__(&self, py: Python<'_>) -> String {
+crate::field::data_class! {
+    /// One sequence's motions as joined (`join(..)[i]`): one rest-to-rest path (control points
+    /// `(points, dof)`, for `Trajectory`) for each stretch the robot moves without stopping, in
+    /// order, every join blended giving one path and every stop starting another (`paths`); and per
+    /// join, the radius its blend turns within (meters), no more than its `Sequence.blends` radius,
+    /// or `None` where the motion stops (`blends`).
+    #[pyclass(module = "batchplan", frozen, get_all)]
+    pub(crate) struct Joined {
+        paths: Tuple<Py<numpy::PyArrayDyn<f32>>>,
+        blends: Tuple<Option<f64>>,
+    }
+    repr(this, py) -> String {
         format!(
             "Joined({} paths, {} joins)",
-            self.paths.bind(py).len(),
-            self.blends.bind(py).len()
+            this.paths.bind(py).len(),
+            this.blends.bind(py).len()
         )
     }
 }

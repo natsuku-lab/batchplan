@@ -1042,3 +1042,56 @@ macro_rules! mirror_enum {
 }
 
 pub(crate) use mirror_enum;
+
+/// A frozen output class. Each getter reads its field directly, or evaluates its conversion
+/// against the stored value. Additional methods keep the class's own printed representation.
+macro_rules! data_class {
+    ($(#[$attr:meta])* pub(crate) struct $name:ident { $($fields:tt)* }
+     repr($first:ident $(, $next:ident)*);) => {
+        $(#[$attr])* pub(crate) struct $name { $($fields)* }
+        #[pymethods]
+        impl $name {
+            fn __repr__(&self) -> String {
+                format!(concat!(stringify!($name), "(", stringify!($first), "={}",
+                    $(", ", stringify!($next), "={}"),*, ")"), self.$first $(, self.$next)*)
+            }
+        }
+    };
+    ($(#[$attr:meta])* pub(crate) struct $name:ident { $($fields:tt)* }
+     repr($this:ident, $py:ident) -> $result:ty $body:block) => {
+        $(#[$attr])* pub(crate) struct $name { $($fields)* }
+        #[pymethods]
+        impl $name {
+            fn __repr__(&self, $py: Python<'_>) -> $result {
+                let $this = self;
+                $body
+            }
+        }
+    };
+    (
+        $(#[$attr:meta])* pub(crate) struct $name:ident $storage:tt;
+        read($this:ident, $py:ident) {
+            $($(#[$doc:meta])* $field:ident: $ty:ty $(= $get:expr)?),* $(,)?
+        }
+        $($method:item)*
+    ) => {
+        $(#[$attr])* pub(crate) struct $name $storage;
+        #[pymethods]
+        impl $name {
+            $(
+                $(#[$doc])*
+                #[getter]
+                fn $field(&self, $py: Python<'_>) -> $ty {
+                    let $this = self;
+                    let _ = $py;
+                    $crate::field::data_class!(@read $this $field $(= $get)?)
+                }
+            )*
+            $($method)*
+        }
+    };
+    (@read $this:ident $field:ident) => { $this.0.$field };
+    (@read $this:ident $field:ident = $get:expr) => { $get };
+}
+
+pub(crate) use data_class;

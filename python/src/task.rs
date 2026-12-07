@@ -10,7 +10,8 @@ use pyo3::types::{PyDict, PyTuple};
 use crate::device::{Device, Worlds};
 use crate::error::OrRaise;
 use crate::field::{
-    self, Deferred, Either, Field, In, Out, Tuple, mirror_enum, tuple_field, value_class,
+    self, Deferred, Either, Field, In, Out, Tuple, data_class, mirror_enum, tuple_field,
+    value_class,
 };
 use crate::held::Held;
 use crate::robot::{Gripper, Robot};
@@ -682,148 +683,87 @@ pub(crate) enum Effect {
     Handed(Handed),
 }
 
-/// A task's motions by one candidate, and what they change (`effect`): run the transit and the
-/// approach, close (pick) or open (place) the gripper, then run the departure; after an
-/// articulation, close the gripper, run the stroke and open it before the departure. The effect
-/// is a pick's `Held`, a place's `Placed`, a turn's `Obstacle`, a pull's `None`, or a
-/// handover's `Handed`.
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) struct TaskPlan(Plan);
-
-#[pymethods]
-impl TaskPlan {
-    /// The candidate: its index among the task's grasps or releases.
-    #[getter]
-    fn candidate(&self) -> usize {
-        each_plan!(self, plan => plan.candidate)
-    }
-
-    /// Its hold's or release's cost (`Hold.cost`, `Release.cost`); 0 for a handover's.
-    #[getter]
-    fn cost(&self) -> f64 {
-        field::shortest(each_plan!(self, plan => plan.cost))
-    }
-
-    /// The planned path from the start to where the move in begins; `None` for a task that
-    /// leaves its transit out.
-    #[getter]
-    fn transit(&self) -> Option<Trajectory> {
-        each_plan!(self, plan => plan.transit.clone().map(Trajectory))
-    }
-
-    /// Its motions in the order they run: the transit if it has one, the move in, the stroke if
-    /// it has one, the move away.
-    #[getter]
-    fn motions(&self, py: Python<'_>) -> PyResult<Tuple<Trajectory>> {
-        {
+data_class! {
+    /// A task's motions by one candidate, and what they change (`effect`): run the transit and the
+    /// approach, close (pick) or open (place) the gripper, then run the departure; after an
+    /// articulation, close the gripper, run the stroke and open it before the departure. The effect
+    /// is a pick's `Held`, a place's `Placed`, a turn's `Obstacle`, a pull's `None`, or a
+    /// handover's `Handed`.
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) struct TaskPlan(Plan);
+    read(this, py) {
+        /// The candidate: its index among the task's grasps or releases.
+        candidate: usize = each_plan!(this, plan => plan.candidate),
+        /// Its hold's or release's cost (`Hold.cost`, `Release.cost`); 0 for a handover's.
+        cost: f64 = field::shortest(each_plan!(this, plan => plan.cost)),
+        /// The planned path from the start to where the move in begins; `None` for a task that
+        /// leaves its transit out.
+        transit: Option<Trajectory> =
+            each_plan!(this, plan => plan.transit.clone().map(Trajectory)),
+        /// Its motions in the order they run: the transit if it has one, the move in, the stroke if
+        /// it has one, the move away.
+        motions: PyResult<Tuple<Trajectory>> = {
             let motions: Vec<Trajectory> =
-                each_plan!(self, plan => plan.motions().cloned().map(Trajectory).collect());
+                each_plan!(this, plan => plan.motions().cloned().map(Trajectory).collect());
             Tuple::new(py, motions)
-        }
-    }
-
-    /// Where the move in begins, its first control point: where the transit ends, or a way
-    /// planned apart must.
-    #[getter]
-    fn begin(&self, py: Python<'_>) -> PyResult<Out<Vec<f32>>> {
-        each_plan!(self, plan => plan.begin().to_vec()).out(py)
-    }
-
-    /// The straight move in. The gripper closes (pick) or opens (place) at its end; in a
-    /// handover the taker's closes, then the giver's opens.
-    #[getter]
-    fn approach(&self) -> Trajectory {
-        Trajectory(each_plan!(self, plan => plan.approach.clone()))
-    }
-
-    /// An articulation's stroke, the fingers closed on the object, from where the move in ends
-    /// to where the move away starts; `None` for a pick's, a place's and a handover's.
-    #[getter]
-    fn stroke(&self) -> Option<Trajectory> {
-        each_plan!(self, plan => plan.stroke.clone().map(Trajectory))
-    }
-
-    /// The straight move away: holding the object after a pick; the giver's after a handover.
-    #[getter]
-    fn depart(&self) -> Trajectory {
-        Trajectory(each_plan!(self, plan => plan.depart.clone()))
-    }
-
-    /// What the task changed: after a pick what the hand holds (a `Held`), after a place where
-    /// the object was set down (a `Placed`), after a turn the `Obstacle` it leaves, after a
-    /// pull `None`, after a handover what the taker holds and where (a `Handed`).
-    #[getter]
-    fn effect(&self) -> Effect {
-        {
-            match &self.0 {
+        },
+        /// Where the move in begins, its first control point: where the transit ends, or a way
+        /// planned apart must.
+        begin: PyResult<Out<Vec<f32>>> = each_plan!(this, plan => plan.begin().to_vec()).out(py),
+        /// The straight move in. The gripper closes (pick) or opens (place) at its end; in a
+        /// handover the taker's closes, then the giver's opens.
+        approach: Trajectory = Trajectory(each_plan!(this, plan => plan.approach.clone())),
+        /// An articulation's stroke, the fingers closed on the object, from where the move in ends
+        /// to where the move away starts; `None` for a pick's, a place's and a handover's.
+        stroke: Option<Trajectory> = each_plan!(this, plan => plan.stroke.clone().map(Trajectory)),
+        /// The straight move away: holding the object after a pick; the giver's after a handover.
+        depart: Trajectory = Trajectory(each_plan!(this, plan => plan.depart.clone())),
+        /// What the task changed: after a pick what the hand holds (a `Held`), after a place where
+        /// the object was set down (a `Placed`), after a turn the `Obstacle` it leaves, after a
+        /// pull `None`, after a handover what the taker holds and where (a `Handed`).
+        effect: Effect = {
+            match &this.0 {
                 Plan::Pick(plan) => Effect::Held(Held(plan.effect.clone())),
                 Plan::Place(plan) => Effect::Placed(Placed(plan.effect.clone())),
                 Plan::Moved(plan) => Effect::Moved(plan.effect.clone().map(Obstacle)),
                 Plan::Handover(plan) => Effect::Handed(Handed(plan.effect.clone())),
             }
-        }
+        },
+        /// Seconds its motions take, one after another.
+        duration: f64 = field::shortest(each_plan!(this, plan => plan.duration())),
+        /// Where the departure comes to rest, its last control point: the start of the next task.
+        end: PyResult<Out<Vec<f32>>> = each_plan!(this, plan => plan.end().to_vec()).out(py),
     }
-
-    /// Seconds its motions take, one after another.
-    #[getter]
-    fn duration(&self) -> f64 {
-        field::shortest(each_plan!(self, plan => plan.duration()))
-    }
-
-    /// Where the departure comes to rest, its last control point: the start of the next task.
-    #[getter]
-    fn end(&self, py: Python<'_>) -> PyResult<Out<Vec<f32>>> {
-        each_plan!(self, plan => plan.end().to_vec()).out(py)
-    }
-
     fn __repr__(&self) -> String {
         let (candidate, duration) = each_plan!(self, plan => (plan.candidate, plan.duration()));
         format!("TaskPlan(candidate={candidate}, duration={duration} s)")
     }
 }
 
-/// Where a place left the object it set down: its plan's `effect`.
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) struct Placed(batchplan::Placed);
-
-#[pymethods]
-impl Placed {
-    /// The object where it was set down, to add to the world.
-    #[getter]
-    fn object(&self) -> Obstacle {
-        Obstacle(self.0.object.clone())
+data_class! {
+    /// Where a place left the object it set down: its plan's `effect`.
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) struct Placed(batchplan::Placed);
+    read(this, py) {
+        /// The object where it was set down, to add to the world.
+        object: Obstacle = Obstacle(this.0.object.clone()),
+        /// For an object of several shapes (`Held.parts`) or one that carries others
+        /// (`Held.carries`), each of its parts and then each of those where it then stands, in the
+        /// world's frame and in their order; empty for the rest.
+        carried: PyResult<Tuple<Obstacle>> =
+            Tuple::new(py, this.0.carried.iter().cloned().map(Obstacle)),
+        /// For a release with a drop, the released object's collision enclosures during departure:
+        /// the object's and then each of its parts' (`Held.parts`); empty for a release without
+        /// one.
+        falling: PyResult<Tuple<Obstacle>> =
+            Tuple::new(py, this.0.falling.iter().cloned().map(Obstacle)),
+        /// For a place that says how far its hand may open (`Place.open`), which of those the hand
+        /// lets go at and moves away with, by index; `None` for one that names none.
+        opening: Option<usize>,
+        /// For a place onto what another hand holds (`Place.onto`), that hold carrying the object;
+        /// `None` for a place onto nothing a hand holds.
+        onto: Option<Held> = this.0.onto.clone().map(Held),
     }
-
-    /// For an object of several shapes (`Held.parts`) or one that carries others
-    /// (`Held.carries`), each of its parts and then each of those where it then stands, in the
-    /// world's frame and in their order; empty for the rest.
-    #[getter]
-    fn carried(&self, py: Python<'_>) -> PyResult<Tuple<Obstacle>> {
-        Tuple::new(py, self.0.carried.iter().cloned().map(Obstacle))
-    }
-
-    /// For a release with a drop, the released object's collision enclosures during departure:
-    /// the object's and then each of its parts' (`Held.parts`); empty for a release without
-    /// one.
-    #[getter]
-    fn falling(&self, py: Python<'_>) -> PyResult<Tuple<Obstacle>> {
-        Tuple::new(py, self.0.falling.iter().cloned().map(Obstacle))
-    }
-
-    /// For a place that says how far its hand may open (`Place.open`), which of those the hand
-    /// lets go at and moves away with, by index; `None` for one that names none.
-    #[getter]
-    fn opening(&self) -> Option<usize> {
-        self.0.opening
-    }
-
-    /// For a place onto what another hand holds (`Place.onto`), that hold carrying the object;
-    /// `None` for a place onto nothing a hand holds.
-    #[getter]
-    fn onto(&self) -> Option<Held> {
-        self.0.onto.clone().map(Held)
-    }
-
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         Ok(format!(
             "Placed(object={}, opening={:?})",
@@ -835,24 +775,16 @@ impl Placed {
     }
 }
 
-/// What a handover leaves: its plan's `effect`.
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) struct Handed(batchplan::Handed);
-
-#[pymethods]
-impl Handed {
-    /// What the taker holds, and how.
-    #[getter]
-    fn held(&self) -> Held {
-        Held(self.0.held.clone())
+data_class! {
+    /// What a handover leaves: its plan's `effect`.
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) struct Handed(batchplan::Handed);
+    read(this, _py) {
+        /// What the taker holds, and how.
+        held: Held = Held(this.0.held.clone()),
+        /// The object's pose where it changed hands, in the robot's frame.
+        meeting: Pose = Pose(this.0.meeting),
     }
-
-    /// The object's pose where it changed hands, in the robot's frame.
-    #[getter]
-    fn meeting(&self) -> Pose {
-        Pose(self.0.meeting)
-    }
-
     fn __repr__(&self) -> String {
         format!(
             "Handed(hand={}, meeting={:?})",
@@ -937,32 +869,20 @@ mirror_enum! {
     }
 }
 
-/// Why none of a task's candidates got through: each one's step and reason, in the task's
-/// order. `str()` of it is a sentence saying where they stopped.
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) struct TaskFailure(batchplan::TaskFailure);
-
-#[pymethods]
-impl TaskFailure {
-    /// Per candidate: where it stopped.
-    #[getter]
-    fn candidates(&self, py: Python<'_>) -> PyResult<Tuple<CandidateStop>> {
-        {
-            let stops = self
-                .0
-                .candidates
-                .iter()
-                .map(|stop| CandidateStop::new(py, stop));
+data_class! {
+    /// Why none of a task's candidates got through: each one's step and reason, in the task's
+    /// order. `str()` of it is a sentence saying where they stopped.
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) struct TaskFailure(batchplan::TaskFailure);
+    read(this, py) {
+        /// Per candidate: where it stopped.
+        candidates: PyResult<Tuple<CandidateStop>> = {
+            let stops = this.0.candidates.iter().map(|stop| CandidateStop::new(py, stop));
             Tuple::new(py, stops.collect::<PyResult<Vec<_>>>()?)
-        }
+        },
+        /// The furthest step a candidate got to.
+        step: TaskStep = TaskStep::new(this.0.step()),
     }
-
-    /// The furthest step a candidate got to.
-    #[getter]
-    fn step(&self) -> TaskStep {
-        TaskStep::new(self.0.step())
-    }
-
     /// How many candidates stopped at `step`.
     fn at(&self, step: &TaskStep) -> usize {
         self.0.at(step.rust())

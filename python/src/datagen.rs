@@ -8,7 +8,7 @@ use pyo3::types::PyDict;
 
 use crate::device::{Device, Worlds};
 use crate::error::{InputError, OrRaise};
-use crate::field::{self, Deferred, Field, In, Out, Tuple, tuple_field, value_class};
+use crate::field::{self, Deferred, Field, In, Out, Tuple, data_class, tuple_field, value_class};
 use crate::plan::PlanResult;
 use crate::world::Pose;
 
@@ -33,30 +33,18 @@ value_class! {
     }
 }
 
-/// A planning problem that starts from a perturbed state of a planned path.
-#[pyclass(module = "batchplan.datagen", frozen)]
-pub(crate) struct Recovery(batchplan_data::datagen::Recovery);
-
-#[pymethods]
-impl Recovery {
-    /// The index in the batch of the problem whose best path was perturbed.
-    #[getter]
-    fn parent(&self) -> usize {
-        self.0.parent
+data_class! {
+    /// A planning problem that starts from a perturbed state of a planned path.
+    #[pyclass(module = "batchplan.datagen", frozen)]
+    pub(crate) struct Recovery(batchplan_data::datagen::Recovery);
+    read(this, py) {
+        /// The index in the batch of the problem whose best path was perturbed.
+        parent: usize,
+        /// Fraction of the nominal path where the perturbation happened.
+        phase: f64 = field::shortest(this.0.phase),
+        /// From the perturbed state to the parent's goal (`PlanProblem`).
+        problem: PyResult<Out<batchplan::PlanProblem>> = this.0.problem.out(py),
     }
-
-    /// Fraction of the nominal path where the perturbation happened.
-    #[getter]
-    fn phase(&self) -> f64 {
-        field::shortest(self.0.phase)
-    }
-
-    /// From the perturbed state to the parent's goal (`PlanProblem`).
-    #[getter]
-    fn problem(&self, py: Python<'_>) -> PyResult<Out<batchplan::PlanProblem>> {
-        self.0.problem.out(py)
-    }
-
     fn __repr__(&self) -> String {
         format!("Recovery(parent={}, phase={})", self.0.parent, self.0.phase)
     }

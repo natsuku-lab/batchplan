@@ -246,25 +246,23 @@ impl crate::field::Mirror for Tuple<Out<batchplan::Contact>> {
 
 tuple_field!(Option<batchplan::ToolPathStop>, Vec<batchplan::Contact>);
 
-/// How far the hand followed one path (`follow(..)[i]`): the motion from the start to the last
-/// pose it reaches, as B-spline control points `(points, dof)` for `Trajectory`, or `None`
-/// where it reaches nothing past the start (`path`); how much of the path it covers, from 0 to
-/// 1, in steps, a path that does not move the hand covered (`fraction`); and why it stops
-/// short, where it does (`stopped`, a `ToolPathStop`).
-#[pyclass(module = "batchplan", frozen, get_all)]
-pub(crate) struct Followed {
-    path: Option<Py<numpy::PyArrayDyn<f32>>>,
-    fraction: f64,
-    stopped: Out<Option<batchplan::ToolPathStop>>,
-}
-
-#[pymethods]
-impl Followed {
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+crate::field::data_class! {
+    /// How far the hand followed one path (`follow(..)[i]`): the motion from the start to the last
+    /// pose it reaches, as B-spline control points `(points, dof)` for `Trajectory`, or `None`
+    /// where it reaches nothing past the start (`path`); how much of the path it covers, from 0 to
+    /// 1, in steps, a path that does not move the hand covered (`fraction`); and why it stops
+    /// short, where it does (`stopped`, a `ToolPathStop`).
+    #[pyclass(module = "batchplan", frozen, get_all)]
+    pub(crate) struct Followed {
+        path: Option<Py<numpy::PyArrayDyn<f32>>>,
+        fraction: f64,
+        stopped: Out<Option<batchplan::ToolPathStop>>,
+    }
+    repr(this, py) -> PyResult<String> {
         Ok(format!(
             "Followed(fraction={}, stopped={})",
-            self.fraction,
-            self.stopped.bind(py).repr()?
+            this.fraction,
+            this.stopped.bind(py).repr()?
         ))
     }
 }
