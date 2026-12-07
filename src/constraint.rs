@@ -782,25 +782,19 @@ pub(crate) fn pinned_pandas() -> (Robot, HandConstraint, Vec<f32>) {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use super::*;
+    use crate::fixtures;
     use crate::rng::Rng;
     use crate::robot::RobotOptions;
 
     /// The Panda with a second hand at its fourth link, which shares the first's joints up to
     /// there: a constraint relative to it moves with the arm.
     fn two_frames() -> Robot {
-        let fingers = [
-            ("panda_finger_joint1".to_string(), 0.04),
-            ("panda_finger_joint2".to_string(), 0.04),
-        ];
         let options = RobotOptions {
             ee_links: vec!["panda_hand".into(), "panda_link4".into()],
-            lock_joints: HashMap::from(fingers),
-            ..Default::default()
+            ..fixtures::panda_options()
         };
-        Robot::load("assets/franka/franka_panda.urdf", &options).unwrap()
+        Robot::load(fixtures::PANDA, &options).unwrap()
     }
 
     fn random(robot: &Robot, rng: &mut Rng) -> Vec<f32> {

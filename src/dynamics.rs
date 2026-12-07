@@ -642,27 +642,19 @@ impl Dynamics {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use super::*;
+    use crate::fixtures;
     use crate::rng::Rng;
-    use crate::robot::{CollisionModel, RobotOptions};
+    use crate::robot::RobotOptions;
 
     #[test]
     fn inverse_matches_three_sweep_coefficients_at_nonzero_motion() {
         let mut options = RobotOptions {
             ee_links: vec!["ee_link".into()],
-            lock_joints: HashMap::from([
-                ("panda_finger_joint1".into(), 0.04),
-                ("panda_finger_joint2".into(), 0.04),
-            ]),
-            collision_model: Some(
-                CollisionModel::load("assets/franka/panda_collision.json").unwrap(),
-            ),
             torque: Some(TorqueOptions::default()),
-            ..Default::default()
+            ..fixtures::panda_options()
         };
-        let robot = Robot::load("assets/franka/franka_panda.urdf", &options).unwrap();
+        let robot = Robot::load(fixtures::PANDA, &options).unwrap();
         let dynamics = robot.cached_dynamics.as_deref().expect("torque enabled");
         let n = robot.dof();
         let mut coeff_ws = dynamics.workspace(&robot);
@@ -689,7 +681,7 @@ mod tests {
         }
         // Also verify with a prismatic locked joint freed on the Panda fingers (mass + prismatic).
         options.lock_joints.clear();
-        let with_fingers = Robot::load("assets/franka/franka_panda.urdf", &options).unwrap();
+        let with_fingers = Robot::load(fixtures::PANDA, &options).unwrap();
         let dyn_f = with_fingers
             .cached_dynamics
             .as_deref()

@@ -1691,34 +1691,19 @@ fn grid_values<S: Simd>(g: &PlacedGrid, p: V3<S>) -> F<S> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::Arc;
 
     use glam::Quat;
 
     use super::*;
     use crate::device::{CollisionWeights, Device};
+    use crate::fixtures;
     use crate::rng::Rng;
     use crate::robot::{AttachedObject, CollisionModel, RobotOptions};
     use crate::sdf::SdfGrid;
     use crate::spheres::SphereOptions;
     use crate::types::{Hand, ObstacleId, Pose, WorldId};
     use crate::world::{self, Obstacle, Shape, Touch, World};
-
-    fn panda() -> Robot {
-        let fingers = [
-            ("panda_finger_joint1".to_string(), 0.04),
-            ("panda_finger_joint2".to_string(), 0.04),
-        ];
-        let options = RobotOptions {
-            lock_joints: HashMap::from(fingers),
-            collision_model: Some(
-                CollisionModel::load("assets/franka/panda_collision.json").unwrap(),
-            ),
-            ..Default::default()
-        };
-        Robot::load("assets/franka/franka_panda.urdf", &options).unwrap()
-    }
 
     /// Every obstacle kind around an arm's workspace scaled by `s`, a distance grid of a ball
     /// among them, then the grid of a ball that reaches past its box: its faces' values are
@@ -1999,19 +1984,11 @@ mod tests {
 
         use crate::constraint::{HandConstraint, Region};
 
-        let fingers = [
-            ("panda_finger_joint1".to_string(), 0.04),
-            ("panda_finger_joint2".to_string(), 0.04),
-        ];
         let options = RobotOptions {
             ee_links: vec!["panda_hand".into(), "panda_link4".into()],
-            lock_joints: HashMap::from(fingers),
-            collision_model: Some(
-                CollisionModel::load("assets/franka/panda_collision.json").unwrap(),
-            ),
-            ..Default::default()
+            ..fixtures::panda_options()
         };
-        let robot = Robot::load("assets/franka/franka_panda.urdf", &options).unwrap();
+        let robot = Robot::load(fixtures::PANDA, &options).unwrap();
         let n = robot.dof();
         let prepared = crate::cpu::prepare(&robot, &[World::default()]).unwrap();
         let mut rng = Rng::new(11);
@@ -2085,7 +2062,7 @@ mod tests {
 
     #[test]
     fn lanes_match_the_scalar_twin_on_every_robot() {
-        let panda = panda();
+        let panda = fixtures::panda();
         lanes_match_the_scalar_twin(&panda, /* arm */ true);
         // Its fingers slide on prismatic joints.
         let model = CollisionModel::load("assets/franka/panda_collision.json").unwrap();
@@ -2171,17 +2148,12 @@ mod tests {
         // Self-collision buffers that narrow every link's spheres as far as a model may: the
         // world's checks still rule a link out by its spheres whole.
         let cached = || CollisionModel::load("assets/franka/panda_collision.json").unwrap();
-        let fingers = [
-            ("panda_finger_joint1".to_string(), 0.04),
-            ("panda_finger_joint2".to_string(), 0.04),
-        ];
         let with = |model: CollisionModel| {
             let options = RobotOptions {
-                lock_joints: HashMap::from(fingers.clone()),
                 collision_model: Some(model),
-                ..Default::default()
+                ..fixtures::panda_options()
             };
-            Robot::load("assets/franka/franka_panda.urdf", &options).unwrap()
+            Robot::load(fixtures::PANDA, &options).unwrap()
         };
         let mut narrowed = cached();
         for (link, spheres) in &narrowed.spheres {
@@ -2209,7 +2181,7 @@ mod tests {
     /// spheres and, against each link it is checked with, its clusters times that link's.
     #[test]
     fn a_link_split_into_clusters_counts_its_pairs_of_clusters() {
-        let panda = panda();
+        let panda = fixtures::panda();
         assert_eq!(
             Lanes::new(&panda).clearance_work(),
             1478,

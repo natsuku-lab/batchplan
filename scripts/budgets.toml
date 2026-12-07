@@ -13,10 +13,10 @@ public_fields = 450
 options_fields = 133
 
 # lines of code: not blank once comments and strings' contents are left out
-code_lines = 43616
+code_lines = 43587
 
 # `if`s, match arms, `while` and `for` loops
-branches = 4434
+branches = 4428
 
 # functions over 70 lines (clippy::too_many_lines)
 too_many_lines = 110

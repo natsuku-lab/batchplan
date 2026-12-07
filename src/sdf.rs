@@ -3327,33 +3327,24 @@ impl OccupancyMap {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::Arc;
 
     use glam::{Mat3, Quat, UVec2};
 
     use super::*;
-    use crate::{CollisionModel, RobotOptions};
+    use crate::{RobotOptions, fixtures};
 
     /// The Panda as the examples hold it.
     fn panda() -> Robot {
-        let fingers = [
-            ("panda_finger_joint1".to_string(), 0.04),
-            ("panda_finger_joint2".to_string(), 0.04),
-        ];
         let options = RobotOptions {
-            lock_joints: HashMap::from(fingers),
             default_q: [-1.3, 0.0, -2.5, 0.0, 1.5, 0.8]
                 .iter()
                 .enumerate()
                 .map(|(k, &q)| (format!("panda_joint{}", k + 2), q))
                 .collect(),
-            collision_model: Some(
-                CollisionModel::load("assets/franka/panda_collision.json").unwrap(),
-            ),
-            ..Default::default()
+            ..fixtures::panda_options()
         };
-        Robot::load("assets/franka/franka_panda.urdf", &options).unwrap()
+        Robot::load(fixtures::PANDA, &options).unwrap()
     }
 
     /// A 640x480 depth image of a table at z = 0 with a ball on it, from 1 m above the robot.

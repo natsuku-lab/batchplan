@@ -139,7 +139,17 @@ impl Defaults {
 
     /// The element's attributes over its class's defaults (and the class's ancestors').
     fn resolve(&self, el: &Element, inherited: &str) -> Result<Vec<(String, String)>> {
-        let class = el.attr("class").unwrap_or(inherited);
+        self.resolve_as(el, el.attr("class").unwrap_or(inherited), &[&el.tag])
+    }
+
+    /// The element's attributes over what `class` and its ancestors set for `tags`: the root's
+    /// first, and within a class the tags in their order.
+    fn resolve_as(
+        &self,
+        el: &Element,
+        class: &str,
+        tags: &[&str],
+    ) -> Result<Vec<(String, String)>> {
         let mut chain = vec![class.to_string()];
         while let Some(p) = self.parent.get(chain.last().expect("starts with a class")) {
             chain.push(p.clone());
@@ -150,13 +160,11 @@ impl Defaults {
         );
         let mut out: Vec<(String, String)> = vec![];
         for c in chain.iter().rev() {
-            for (k, v) in self
-                .attrs
-                .get(&(c.clone(), el.tag.clone()))
-                .into_iter()
-                .flatten()
-            {
-                set(&mut out, k, v);
+            for tag in tags {
+                let given = self.attrs.get(&(c.clone(), tag.to_string()));
+                for (k, v) in given.into_iter().flatten() {
+                    set(&mut out, k, v);
+                }
             }
         }
         for (k, v) in &el.attrs {
@@ -1002,27 +1010,6 @@ impl Defaults {
     /// An actuator's attributes over its class's actuator defaults, which every kind of actuator
     /// shares.
     fn resolve_actuator(&self, el: &Element) -> Result<Vec<(String, String)>> {
-        let class = el.attr("class").unwrap_or("main");
-        let mut chain = vec![class.to_string()];
-        while let Some(p) = self.parent.get(chain.last().expect("starts with a class")) {
-            chain.push(p.clone());
-        }
-        ensure!(
-            class == "main" || self.parent.contains_key(class),
-            "unknown default class '{class}'"
-        );
-        let mut out: Vec<(String, String)> = vec![];
-        for c in chain.iter().rev() {
-            for tag in ACTUATORS {
-                let given = self.attrs.get(&(c.clone(), tag.to_string()));
-                for (k, v) in given.into_iter().flatten() {
-                    set(&mut out, k, v);
-                }
-            }
-        }
-        for (k, v) in &el.attrs {
-            set(&mut out, k, v);
-        }
-        Ok(out)
+        self.resolve_as(el, el.attr("class").unwrap_or("main"), &ACTUATORS)
     }
 }

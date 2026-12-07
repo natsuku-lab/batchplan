@@ -57,6 +57,8 @@ jobs:
       - run: uv run --project python --only-group dev ast-grep scan --rule scripts/index_fields.yml
       # Failures, statuses and contacts are exhaustive: callers match them whole.
       - run: uv run --project python --only-group dev ast-grep scan --rule scripts/exhaustive.yml
+      # Code merged into one home is not written again elsewhere: a rule file per part of the tree.
+      - run: for rule in scripts/shapes/*.yml; do uv run --project python --only-group dev ast-grep scan --rule "$rule"; done
       # What a hand holds is `RobotPart::Held`, never a link's name: spelled once, in src/held.rs.
       - run: test "$(git grep -c '"held [b]y hand' -- ':!CHANGELOG.md')" = "src/held.rs:1"
       # The library's size and complexity, held to the budgets in scripts/budgets.toml.

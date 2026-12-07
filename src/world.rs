@@ -280,10 +280,7 @@ impl World {
     /// its own name, so a table is `world.named("table")`.
     pub fn load(path: impl AsRef<Path>, grids: &SdfOptions) -> Result<World> {
         let path = path.as_ref();
-        Self::read(path, grids).map_err(|e| Error::Load {
-            path: path.to_path_buf(),
-            message: format!("{e:#}"),
-        })
+        Self::read(path, grids).map_err(|e| Error::load(path, e))
     }
 
     fn read(path: &Path, grids: &SdfOptions) -> anyhow::Result<World> {
@@ -934,10 +931,7 @@ impl World {
     /// authored); its shapes are the colliders it owns.
     pub fn bodies(path: impl AsRef<Path>, grids: &SdfOptions) -> Result<Vec<Body>> {
         let path = path.as_ref();
-        Self::read_bodies(path, grids).map_err(|e| Error::Load {
-            path: path.to_path_buf(),
-            message: format!("{e:#}"),
-        })
+        Self::read_bodies(path, grids).map_err(|e| Error::load(path, e))
     }
 
     fn read_bodies(path: &Path, grids: &SdfOptions) -> anyhow::Result<Vec<Body>> {

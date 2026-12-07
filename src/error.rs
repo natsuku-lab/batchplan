@@ -1,6 +1,6 @@
 //! What can go wrong, in kinds a host can act on. Messages say what was wrong and where.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Every error batchplan returns, by what a host can do about it.
 #[derive(Debug, thiserror::Error)]
@@ -35,6 +35,16 @@ pub enum Error {
 
 /// What batchplan's functions return.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+impl Error {
+    /// `Error::Load` of the file at `path`, saying what was wrong with it through each cause.
+    pub(crate) fn load(path: &Path, e: impl Into<anyhow::Error>) -> Self {
+        Error::Load {
+            path: path.to_path_buf(),
+            message: format!("{:#}", e.into()),
+        }
+    }
+}
 
 /// Typed code reads no files; its I/O is writing exports.
 impl From<std::io::Error> for Error {

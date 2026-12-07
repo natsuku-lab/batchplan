@@ -62,6 +62,7 @@ mod dynamics;
 #[cfg(feature = "plan")]
 mod edges;
 pub mod error;
+mod fixtures;
 #[cfg(feature = "gpu")]
 mod gpu;
 mod gripper;
