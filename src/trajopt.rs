@@ -65,9 +65,10 @@ pub struct PlanOptions {
     /// rarer problems, and unsolvable ones take longer to give up.
     pub max_samples: usize,
     /// Seed of the plan's random choices: where the search's samples start in their Halton
-    /// sequence, and the optimization seeds' random via points. Each problem draws its own via
-    /// points from it and its start and goal, so a problem's plan does not depend on the others
-    /// in its batch, except that a GPU's IK for pose goals rounds by the batch's size (as
+    /// sequence, the optimization seeds' random via points, and the starting configurations of
+    /// IK for pose goals, so a retry with another seed varies all three. Each problem draws its
+    /// own via points from it and its start and goal, so a problem's plan does not depend on the
+    /// others in its batch, except that a GPU's IK for pose goals rounds by the batch's size (as
     /// `solve_ik` there does).
     pub rng_seed: u64,
     /// Stop optimizing and searching once this much time has passed, and return the best valid
@@ -108,6 +109,9 @@ const SEARCH_CLEARANCE: f32 = 1.5;
 /// What the optimizer's draws add to [`PlanOptions::rng_seed`], so its via points and the search's
 /// samples do not follow one sequence.
 const OPTIMIZER_SEED: u64 = 2;
+/// What IK for pose goals adds to [`PlanOptions::rng_seed`]: at the default seed, 1, the seed
+/// [`IkOptions::rng_seed`](crate::IkOptions::rng_seed) has by default.
+const GOAL_IK_SEED: u64 = 1;
 
 /// Collision samples per span during optimization.
 const SAMPLES_PER_SPAN: usize = 3;
@@ -160,7 +164,10 @@ impl PlanOptions {
                 clearance: self.clearance,
                 ..ShortcutOptions::default()
             },
-            goal_ik: IkSettings::default(),
+            goal_ik: IkSettings {
+                rng_seed: self.rng_seed.wrapping_add(GOAL_IK_SEED),
+                ..IkSettings::default()
+            },
             time_budget: self.time_budget,
         }
     }
