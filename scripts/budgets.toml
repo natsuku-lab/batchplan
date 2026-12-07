@@ -1,7 +1,7 @@
-# The library's size and complexity budgets: scripts/budgets.py counts them on every
-# check and fails where a count differs from its number. A change that lowers a count
-# lowers its number; one that raises a count raises it here, where review sees it.
-# `scripts/budgets.py --write` sets each to its count.
+# The library's size and complexity budgets, and the guides' words: scripts/budgets.py
+# counts them on every check and fails where a count differs from its number. A change
+# that lowers a count lowers its number; one that raises a count raises it here, where
+# review sees it. `scripts/budgets.py --write` sets each to its count.
 
 # rows of docs/api.md
 api_rows = 363
@@ -44,3 +44,9 @@ non_exhaustive = 31
 
 # files over 1,000 lines
 long_files = 22
+
+# words of README.md and docs/ but api, architecture, benchmarks, verification
+guide_words = 29111
+
+# words of AGENTS.md
+agents_words = 4293

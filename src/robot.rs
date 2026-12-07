@@ -388,13 +388,13 @@ pub struct RobotOptions {
     /// and the links not named share what the budget leaves, at `spheres.tolerance` scaled up by
     /// one factor where it is short, so a tighter named link costs the others overhang. To give a
     /// hand the budget first, name its links. A kept tolerance bounds a link's overhang at up to
-    /// twice it, and halving one about doubles the spheres the link takes: name the links that
-    /// need it, at the loosest tolerance the task allows. A budget that cannot hold the named
-    /// links, with one sphere for each other link with geometry, is an `Error::Load` that says how
-    /// many spheres they take and which take the most, the budget at which the robot fits as
-    /// asked (every other link at `spheres.tolerance`), and the least budget that loads at all,
-    /// with one sphere for each other link. Naming every link asks for all of them.
-    /// [`LinkQualification::tolerance`] reports what each link got.
+    /// twice it, and a tighter one takes the link more spheres: name the links that need it, at the
+    /// loosest tolerance the task allows. A budget that cannot hold the named links, with one
+    /// sphere for each other link with geometry, is an `Error::Load` that says how many spheres
+    /// they take and which take the most, the budget at which the robot fits as asked (every other
+    /// link at `spheres.tolerance`), and the least budget that loads at all, with one sphere for
+    /// each other link. Naming every link asks for all of them. [`LinkQualification::tolerance`]
+    /// reports what each link got.
     pub sphere_tolerances: HashMap<String, f32>,
     /// A MoveIt SRDF's text, whose disabled collision pairs are added to the collision model's.
     pub srdf: Option<String>,

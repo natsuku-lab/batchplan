@@ -380,7 +380,7 @@ except bp.InputError as e:
 
 ## Threads
 
-Every call lets go of the interpreter while it works, so other Python threads run meanwhile, and calls from several threads run at once. The work itself runs on the device's own threads ([devices](devices.md)).
+Every call lets go of the interpreter while it works, so other Python threads run meanwhile, and calls from several threads run at once. The work itself runs on the device's own threads ([devices](robots.md#devices)).
 
 ## What it binds
 

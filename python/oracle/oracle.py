@@ -118,7 +118,7 @@ class Oracle:
     def warm_onto(self, support: bp.Held, held: bp.Held) -> None:
         """Builds the GPU kernels of the three robots a place of `held` onto `support` runs on.
 
-        As `docs/devices.md` says: holding the support, holding both, and holding both with the
+        As `docs/robots.md` says: holding the support, holding both, and holding both with the
         object let touch the support.
         """
         holding = self.robot.attach(support.attachment(self.robot))

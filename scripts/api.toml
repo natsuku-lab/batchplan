@@ -35,7 +35,7 @@ modules = ["world", "sdf"]
 
 [[section]]
 title = "Devices"
-guide = "[devices.md](devices.md)"
+guide = "[robots.md](robots.md#devices)"
 modules = ["device"]
 
 [[section]]

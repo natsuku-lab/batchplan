@@ -61,6 +61,7 @@ jobs:
       - run: for rule in scripts/shapes/*.yml; do uv run --project python --only-group dev ast-grep scan --rule "$rule"; done
       # What a hand holds is `RobotPart::Held`, never a link's name: spelled once, in src/held.rs.
       - run: test "$(git grep -c '"held [b]y hand' -- ':!CHANGELOG.md')" = "src/held.rs:1"
+      - run: scripts/links.py
       # The library's size and complexity, held to the budgets in scripts/budgets.toml.
       - run: scripts/budgets.py
 

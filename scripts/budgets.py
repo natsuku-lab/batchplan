@@ -5,13 +5,14 @@
     scripts/budgets.py --write  # set every budget to its count
 
 The counts are of the library, `src/`: of its code but what only tests compile (as clippy's `--lib`
-sees it), of its files whole, and of docs/api.md. A count over its budget fails: lower the count,
-or raise the budget in the same change, where a reviewer sees it. A count under its budget fails
-too, so that no budget leaves room a later change could fill unseen: lower the budget in the same
-change. After a rebase onto changes that moved counts, or a new toolchain in rust-toolchain.toml
-(the clippy counts are its lints' findings), --write recounts: read its diff before committing it.
-The clippy counts check the library with every feature where scripts/check.sh checks it, the same
-target directory, flags and dependencies, the library alone built apart.
+sees it), of its files whole, and of docs/api.md; and of the words of the guides and AGENTS.md. A
+count over its budget fails: lower the count, or raise the budget in the same change, where a
+reviewer sees it. A count under its budget fails too, so that no budget leaves room a later change
+could fill unseen: lower the budget in the same change. After a rebase onto changes that moved
+counts, or a new toolchain in rust-toolchain.toml (the clippy counts are its lints' findings),
+--write recounts: read its diff before committing it. The clippy counts check the library with every
+feature where scripts/check.sh checks it, the same target directory, flags and dependencies, the
+library alone built apart.
 """
 
 import json
@@ -49,7 +50,12 @@ RULES = {
     "feature_cfgs": "`cfg`, `cfg!` and `cfg_attr` whose condition names a feature",
     "non_exhaustive": "`#[non_exhaustive]` attributes",
     "long_files": "files over 1,000 lines",
+    "guide_words": "words of README.md and docs/ but api, architecture, benchmarks, verification",
+    "agents_words": "words of AGENTS.md",
 }
+# The pages under docs/ that are not guides: generated from the rustdoc, or for contributors.
+# Words are counted as `words` counts them.
+NOT_GUIDES = ["api.md", "architecture.md", "benchmarks.md", "verification.md"]
 # What `strip` blanks: a line comment, a block comment's start, a raw string's start, a string, a
 # char literal (not a lifetime).
 LITERAL = re.compile(
@@ -141,6 +147,18 @@ def library(path):
     return "".join(out) + code[at:]
 
 
+def words(path):
+    """The words a reader reads on a Markdown page: outside its fenced code blocks, its tables'
+    cells included but not their pipes or separator rows, and no HTML tag or its attributes."""
+    count, fenced = 0, False
+    for line in path.read_text().splitlines():
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+        elif not fenced and not re.fullmatch(r"\s*\|[\s|:-]*", line):
+            count += len(re.sub(r"<[^>]*>|\|", " ", line).split())
+    return count
+
+
 def feature_conditions(code):
     """`cfg(..)`, `cfg!(..)` and `cfg_attr(..)` whose condition names a feature."""
     found = 0
@@ -164,6 +182,8 @@ def static_counts():
             listed = re.search(r"Fields: ((?:`\w+`(?:, )?)+)", text)
             options += len(re.findall(r"`\w+`", listed.group(1))) if listed else 0
     branches = (r"\bif\b", r"=>", r"\bwhile\b", r"\bfor\b[^;{]*?\bin\b")
+    docs = sorted((ROOT / "docs").glob("*.md"))
+    guides = [ROOT / "README.md", *(page for page in docs if page.name not in NOT_GUIDES)]
     return {
         "api_rows": len(rows),
         "public_fields": len(re.findall(r"(?m)^\s*pub \w+\s*:\s", every)),
@@ -174,6 +194,8 @@ def static_counts():
         "feature_cfgs": sum(map(feature_conditions, code)),
         "non_exhaustive": len(re.findall(r"#\[non_exhaustive\]", every)),
         "long_files": sum(1 for f in files if len(f.read_text().splitlines()) > 1000),
+        "guide_words": sum(map(words, guides)),
+        "agents_words": words(ROOT / "AGENTS.md"),
     }
 
 
@@ -220,10 +242,10 @@ def clippy_counts():
 
 def write(counts):
     lines = [
-        "# The library's size and complexity budgets: scripts/budgets.py counts them on every",
-        "# check and fails where a count differs from its number. A change that lowers a count",
-        "# lowers its number; one that raises a count raises it here, where review sees it.",
-        "# `scripts/budgets.py --write` sets each to its count.",
+        "# The library's size and complexity budgets, and the guides' words: scripts/budgets.py",
+        "# counts them on every check and fails where a count differs from its number. A change",
+        "# that lowers a count lowers its number; one that raises a count raises it here, where",
+        "# review sees it. `scripts/budgets.py --write` sets each to its count.",
     ]
     for name, what in RULES.items():
         lines += ["", f"# {what}", f"{name} = {counts[name]}"]

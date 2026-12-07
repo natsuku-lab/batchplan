@@ -191,6 +191,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   object, grasps, stroke)`, `bp.Stroke.Turn(angle, screw=None, support=(), stays=False)` and
   `bp.Stroke.Pull(direction, distance)`, and a `CandidateStop` class per step. In miru,
   `GripCandidate::turn` and `pull` give an `Articulate`.
+- The guides are shorter, each page opening with a whole program and leaving each option's
+  meaning to the rustdoc; `docs/devices.md` is the devices section of `docs/robots.md`.
 
 ### Removed
 

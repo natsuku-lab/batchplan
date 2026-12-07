@@ -55,7 +55,9 @@ if [ "$(git grep -c '"held [b]y hand' -- ':!CHANGELOG.md')" != "src/held.rs:1" ]
   echo "the held link's name, spelled outside its constant:"
   git grep -n '"held [b]y hand' -- ':!CHANGELOG.md'; exit 1
 fi
-# The library's size and complexity, held to the budgets in scripts/budgets.toml.
+# Every link between the Markdown pages reaches its file and heading.
+scripts/links.py
+# The library's size and complexity, and the guides' words, held to scripts/budgets.toml.
 scripts/budgets.py
 # The library never depends on `miru` or `datagen`: no dependency of any kind, and nothing of it
 # names them, by package, library or directory.

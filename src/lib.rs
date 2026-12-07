@@ -184,8 +184,8 @@ pub use world::{Body, Bounds, Distance, Obstacle, Shape, Touch, World};
 mod guides {
     #[doc = include_str!("../AGENTS.md")]
     pub struct Agents;
-    #[doc = include_str!("../docs/devices.md")]
-    pub struct Devices;
+    #[doc = include_str!("../docs/grasps.md")]
+    pub struct Grasps;
     #[doc = include_str!("../docs/perception.md")]
     pub struct Perception;
     #[doc = include_str!("../docs/placing.md")]

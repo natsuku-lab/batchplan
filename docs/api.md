@@ -180,7 +180,7 @@ Guide: [perception.md](perception.md).
 
 ## Devices
 
-Guide: [devices.md](devices.md).
+Guide: [robots.md](robots.md#devices).
 
 | | |
 |---|---|

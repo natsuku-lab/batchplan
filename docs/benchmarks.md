@@ -1,12 +1,8 @@
 # Benchmarks
 
-Measured results for planner comparisons, CPU/GPU scaling, motion timing, manipulation and
-perception. Each section says how its numbers were measured.
+How each number the other pages quote was measured, and how to rerun it ([Reproducing](#reproducing)). The machines are an Apple M4 Pro (14 CPU cores, 20-core GPU, Metal) and an AMD Ryzen AI Max+ 395 (16 cores, 32 threads, Radeon 8060S, Vulkan/RADV, Ubuntu 26.04). Compare a rerun at the revision and with the options its section names.
 
-The main machines are an Apple M4 Pro (14 CPU cores, 20-core GPU, Metal) and an AMD Ryzen AI
-Max+ 395 (16 cores, 32 threads, Radeon 8060S, Vulkan/RADV, Ubuntu 26.04). Load, warm-up and
-thread counts are recorded per experiment. The commands in [Reproducing](#reproducing) rerun
-the fixtures; use each result's revision and options when comparing with its recorded numbers.
+Each section's **Runs** line gives the date, the revision, the statistic and the load: the one-minute load average, the runs' own threads included unless it says "from other work". The M4 Pro's runs of 2026-11-26 were in two sessions, one on battery and one on the charger, which agreed. *One unit* is batchplan built as one codegen unit, as this workspace builds it; *sixteen units*, as a dependent crate does. *Trimming off* is three more runs on the Ryzen with glibc's heap trimming off (`MALLOC_MMAP_THRESHOLD_=33554432 MALLOC_TRIM_THRESHOLD_=-1`) beside those with its allocator as it comes.
 
 ## Against other planners
 
@@ -32,7 +28,7 @@ One robot model for every planner, one checker for every output, one machine, pl
 | [RoboPlan](https://github.com/open-planning/roboplan) | 0.7.0, Python, Coal | Its scene, RRT-Connect, shortcutting; for trajectories, TOPP-RA in each of its four modes | Edge steps of 0.05 rad, 100,000 nodes | 1/32 rad |
 | [MoveIt 2](https://moveit.ai) | Jazzy image, `moveit_py`, FCL | The planning pipeline (OMPL's RRTConnect, simplification); for trajectories, with TOTG or Ruckig and its validation | Edges every 1% of the space's extent | Every 1/32 rad |
 
-On 16 cores, VAMP, OMPL, RoboPlan and MoveIt 2 run 16 single-threaded workers, one pinned to each core, each taking the next query. batchplan plans one query at a time on 16 threads (*time per query*), then each pass in one `plan` call (*valid/s*). *Valid/s* counts valid outputs per second of a pass's wall time, failures included. The *relative* columns compare each row with batchplan's in the same family, on the problems both solve validly, paired by problem: time as the geometric mean of the ratios, length and duration as the mean. The reports give 95% bootstrap intervals.
+On 16 cores the other planners run 16 single-threaded workers, one pinned to each core, each taking the next query; batchplan plans one query at a time on 16 threads (*time per query*), then each pass in one `plan` call (*valid/s*: valid outputs per second of a pass's wall time, failures included). The *relative* columns compare a row with batchplan's in its family, on the problems both solve validly, paired by problem: time as the geometric mean of the ratios, length and duration as the mean. The reports give 95% bootstrap intervals.
 
 ### Paths
 
@@ -60,7 +56,7 @@ On the capsule scenes, 16 cores:
 
 ### Trajectories
 
-On the exact scenes, 16 cores: from the start and goal to a timed trajectory within the Panda's velocity, acceleration and jerk limits, RoboPlan in each of its TOPP-RA modes.
+On the exact scenes, 16 cores, from start and goal to a trajectory within the Panda's velocity, acceleration and jerk limits; RoboPlan in each of its TOPP-RA modes.
 
 | Planner | Valid (within 10%) | On the meshes | Time per query (median / p99) | Valid/s | Time, relative | Duration, relative |
 |---|---|---|---|---|---|---|
@@ -102,21 +98,18 @@ On the exact scenes, 16 cores: from the start and goal to a timed trajectory wit
 
 ### Reading the results
 
-- **Endpoints.** 23 of the 262 problems start or end in collision on the model, so no planner can solve them, and none can pass 91.2% valid. batchplan solves all 3,585 queries of the other 239, and every path and trajectory it returns passes the judge. VAMP checks neither end, so it returns paths for those 23 too.
-- **Speed.** batchplan answers a query in 0.11 ms, or 0.52 ms with its trajectory: 400 to 3,100 times sooner than RoboPlan and MoveIt 2 on the same spheres, and 50 to 167 times sooner for trajectories. Against VAMP, on 16 cores, its queries take 17% less time with each library's defaults and 7% less with matched settings. On one core the two tie (VAMP 1.01×, interval 0.95–1.08; matched 0.96×, interval 0.89–1.04).
-- **Throughput.** One `plan` call returns 42,000–93,000 valid paths per second on 16 cores, and 4,895–6,313 on one, more than any other planner except VAMP's 16 workers with matched settings (61,501 against 51,759). A batch lasts as long as its slowest searches: batchplan's matched passes take 4.5 ms, where its queries one at a time add up to 2.4 ms per core (VAMP's take 3.7 ms for 3.4). On the 1,818 held-out problems batchplan's batches return 38,814 valid paths per second against VAMP's 4,346 (VAMP's 100,000-sample searches of unsolvable problems set its pace there), and 47,503 against 38,382 matched.
-- **Quality.** batchplan's paths are the shortest: VAMP's are 11–16% longer, RoboPlan's and MoveIt 2's 34–48% longer. Its trajectories reach the goal sooner than RoboPlan's in every mode (11–17%), within the limits.
-- **The clearance.** batchplan keeps 1.5 cm while searching and 1 cm while shortcutting, and 86.6% of its paths clear the meshes. Without it (matched), 67.6% do, and RoboPlan's longer paths, checked at the same resolution, are valid slightly more often (89.1% against 88.4%) and clear the meshes more often (71.4% against 67.6%).
-- **Tails.** p99 counts every query, failures included. The 5 s figures are queries that ran into the limit.
+- **Endpoints.** 23 of the 262 problems start or end in collision on the model, so no planner can pass 91.2% valid. batchplan solves all 3,585 queries of the other 239, every output passing the judge; VAMP checks neither end and returns paths for those 23 too.
+- **Speed.** batchplan answers in 0.11 ms (0.52 ms with its trajectory): 400 to 3,100 times sooner than RoboPlan and MoveIt 2 on the same spheres, 50 to 167 times for trajectories. Against VAMP on 16 cores, 17% less time per query at each library's defaults and 7% less matched; on one core the two tie (VAMP 1.01×, interval 0.95–1.08; matched 0.96×, interval 0.89–1.04).
+- **Throughput.** One `plan` call returns 42,000–93,000 valid paths per second on 16 cores and 4,895–6,313 on one; only VAMP's 16 workers, matched, return more (61,501 against 51,759). A batch lasts as long as its slowest searches: batchplan's matched passes take 4.5 ms where its queries one at a time add up to 2.4 ms per core (VAMP's: 3.7 ms for 3.4). On the 1,818 held-out problems batchplan returns 38,814 valid paths per second against VAMP's 4,346, whose 100,000-sample searches of unsolvable problems set its pace, and 47,503 against 38,382 matched.
+- **Quality.** VAMP's paths are 11–16% longer than batchplan's, RoboPlan's and MoveIt 2's 34–48%; RoboPlan's trajectories take 11–17% longer in every mode.
+- **The clearance**, 1.5 cm while searching and 1 cm while shortcutting: 86.6% of batchplan's paths clear the meshes, and 67.6% without it (matched), where RoboPlan's longer paths are valid (89.1% against 88.4%) and clear (71.4% against 67.6%) slightly more often.
+- **Tails.** p99 counts every query, failures included; the 5 s figures ran into the limit.
 
 ## The 2,600 problems on every device
 
-`examples/benchmark.rs` runs every set in two modes:
+`examples/benchmark.rs` runs every set in two modes: **plan**, to the set's first IK solution; and **IK + plan**, to the goal pose, `plan` solving IK and ending at the nearest collision-free solution ([pose goals](planning.md#planning-a-path)). A problem succeeds where the final `panda_hand` position is within 1 cm of the goal, its timed trajectory passes `Trajectory::check`, and independent CPU collision checks pass at 4× the planner's validation density, on cuRobo's spheres, which ship with batchplan. *Free ends* counts the problems whose start and given IK solution are collision-free on these spheres, which caps what planning can reach. Throughput runs each set as one batch; time per problem, the first 20 problems of each set one at a time.
 
-- **plan:** plan from the start to the set's first IK solution, as in the comparison above;
-- **IK + plan:** plan to the goal pose: `plan` solves IK from the start and ends at the nearest collision-free solution ([pose goals](planning.md#planning-a-path)).
-
-Success requires the final `panda_hand` position within 1 cm of the goal, a timed trajectory passing `Trajectory::check`, and independent CPU collision checks at 4× the planner's validation density. These runs use cuRobo's spheres, which ship with batchplan. Each timing is the best of three runs on 2026-11-29 with the code of 01d4f77: the M4 Pro's at a load of 3.9 to 5.2 (its GPU also drives its display), the Ryzen's and the Radeon's at 5.2 to 8.9, with glibc's allocator as it comes (with its heap trimming off, `MALLOC_MMAP_THRESHOLD_=33554432 MALLOC_TRIM_THRESHOLD_=-1`, three more runs were within 2%). All were taken without `--meshes`, which only the mesh column was run with: in a run with it, the Ryzen's and the Radeon's IK + plan read 9,068 and 5,077 problems/s. Where those runs did not pass the page's earlier ones on searches that have not changed since, the earlier figure stands: the plan throughput of the Radeon and of the M4 Pro's GPU, and that GPU's plan p98, are from the code of 9d49051 and bf2f5b9 (medians of three runs, each started at a load under 6). "Free ends" counts the problems whose start and given IK solution are collision-free on these spheres, which caps what planning can reach. Throughput runs each set as one batch; time per problem covers the first 20 problems of each set, one at a time.
+**Runs:** best of three, 2026-11-29, 01d4f77; load 3.9 to 5.2 on the M4 Pro (its GPU also drives its display), 5.2 to 8.9 on the Ryzen and the Radeon; trimming off within 2%. All without `--meshes` but the mesh column: with it, the Ryzen's and the Radeon's IK + plan read 9,068 and 5,077 problems/s. The plan throughput of the Radeon and of the M4 Pro's GPU, and that GPU's plan p98, are from 9d49051 and bf2f5b9 (medians of three runs, each started at a load under 6), which 01d4f77 did not pass on unchanged searches.
 
 | Device | Free ends | Plan | IK + plan | IK + plan, clear on meshes | Plan, problems/s | Plan, time per problem (median / p98) | IK + plan, problems/s | IK + plan, time per problem (mean / p98) |
 |---|---|---|---|---|---|---|---|---|
@@ -125,27 +118,22 @@ Success requires the final `panda_hand` position within 1 cm of the goal, a time
 | Ryzen AI Max+ 395, 32 threads | 98.1% | 97.9% | 98.3% | 92.4% | 39,544 | 0.1 / 1.1 ms | 10,211 | under 1 / 2 ms |
 | Radeon 8060S | 98.1% | 97.9% | 98.3% | 92.3% | 34,121 | 0.1 / 1.1 ms | 11,592 | 2 / 4 ms |
 
-Planning runs on CPU threads on both devices; the GPU accelerates goal IK. The motions take 1.3–3.4 s at the median across sets and keep the Panda's checked limits. Mesh clearance is lower for pose goals because those goals are selected using spheres too.
+Planning runs on CPU threads on both devices; the GPU accelerates goal IK. The motions take 1.3–3.4 s at the median across sets. Pose goals clear the meshes less often because IK chooses them on the spheres too.
 
 ## GPU and CPU throughput
 
-`examples/bench.rs` solves IK and plans for 512 random scenes, each a table with 2–6 boxes and one top-down grasp target:
-
-- **IK:** 64 seeds per target and 30 iterations at most, 4 of the seeds past the first 8 (the defaults);
-- **planning:** default `PlanOptions`.
-
-Every device solves the same 484 of 512 targets and plans all 484.
+`examples/bench.rs` solves IK and plans for 512 random scenes, each a table with 2–6 boxes and one top-down grasp target, at the defaults (IK: 64 seeds per target, 30 iterations at most, 4 of the seeds past the first 8). Every device solves the same 484 of 512 targets and plans all 484.
 
 | Machine | IK seeds/s, GPU / CPU (64 per target, 4 of them past the first 8 steps) | Planning, problems/s | End to end, GPU | End to end, CPU |
 |---|---|---|---|---|
 | Ryzen AI Max+ 395 and Radeon 8060S | 5,554,000 / 1,629,000 | 379,000 | **66,921 problems/s** | 22,463 problems/s (32 threads) |
 | M4 Pro | 1,706,000 / 1,177,000 | 231,000 | **22,586 problems/s** | 16,160 problems/s (14 threads) |
 
-Each figure is the best of three runs on 2026-11-29 with the default build at 01d4f77, back to back: on the Ryzen at a load of 7.4 (the runs' own threads included), with glibc's allocator as it comes, and on the M4 Pro at 6.0 to 6.5. GPU warm-up and display activity affect these times, the M4 Pro's GPU most: at 512 its runs gave 16,575 to 22,586 problems/s end to end, and at one problem a call 144 to 485. With glibc's heap trimming off (`MALLOC_MMAP_THRESHOLD_=33554432 MALLOC_TRIM_THRESHOLD_=-1`, three more runs), the Radeon reaches 23,464 problems/s at 64 a call and 78,962 at 512, and every other figure is within 5% of the table: whether glibc hands back the freed pages of a call's megabytes of seeds depends on earlier allocations. The Ryzen's planning figure is from five runs on 2026-11-26 (load 17 to 25), which these did not pass on the same searches.
+**Runs:** best of three back to back, 2026-11-29, the default build at 01d4f77; load 7.4 on the Ryzen, 6.0 to 6.5 on the M4 Pro. Warm-up and display activity move the M4 Pro's GPU most: at 512 its runs gave 16,575 to 22,586 problems/s end to end, at one problem a call 144 to 485. Trimming off, the Radeon reaches 23,464 problems/s at 64 a call and 78,962 at 512, every other figure within 5%: whether glibc hands back the freed pages of a call's megabytes of seeds depends on earlier allocations. The Ryzen's planning figure is from five runs on 2026-11-26 (load 17 to 25), which these did not pass on the same searches.
 
-Uploading the 512 worlds, which the example times first, takes 0.1 ms on the M4 Pro's CPU and 0.2 ms on its GPU: preparing each obstacle for the CPU's checks and, on the GPU, one buffer write. A distance grid adds its values, uploaded once however many worlds share it.
+Uploading the 512 worlds takes 0.1 ms on the M4 Pro's CPU and 0.2 ms on its GPU: each obstacle prepared for the CPU's checks, and on the GPU one buffer write. A distance grid adds its values, uploaded once however many worlds share it.
 
-By batch size, end to end, in solved problems per second (the best of the same runs):
+By batch size, end to end, in solved problems per second (the same runs):
 
 | Problems per call | M4 Pro GPU | M4 Pro CPU | Radeon 8060S | Ryzen CPU |
 |---|---|---|---|---|
@@ -155,28 +143,34 @@ By batch size, end to end, in solved problems per second (the best of the same r
 | 512 | **22,586** | 16,160 | **66,921** | 22,463 |
 | 4,096 | **33,727** | 16,821 | **98,772** | 22,451 |
 
-For this workload the CPU is faster at small batches; the Radeon overtakes its CPU at 64 problems per call and the M4 Pro's GPU its own at 512.
-
 ### On a Raspberry Pi 5
 
-The same 512 problems on a Raspberry Pi 5 (16 GB, four Cortex-A76 cores, Raspberry Pi OS on Debian 13), the CPU device on its four threads: IK at 127,913 seeds a second, planning at 28,527 problems a second, and 1,772 solved problems a second end to end, the same 484 of 512 solved and all of them planned. `cargo run --release --example latency -- --cpu` there: IK of one target with collision spheres and the push away from obstacles in 0.377 ms, plans of 16 problems of 4 optimized seeds in 80.6 ms. Each figure is the best of three runs back to back on 2026-11-29 at 01d4f77, at a 1-minute load of about 4 (the runs' own threads), the board at 47 °C with its fan on automatic and never throttled (`vcgencmd get_throttled` read `0x0` after). Its GPU is not used: batchplan needs 12 storage buffers per shader stage and the Pi's V3D allows 8 ([devices](devices.md)).
+The same 512 problems on a Raspberry Pi 5 (16 GB, four Cortex-A76 cores, Raspberry Pi OS on Debian 13), the CPU device on its four threads: IK at 127,913 seeds a second, planning at 28,527 problems a second, 1,772 solved problems a second end to end, the same 484 of 512. `cargo run --release --example latency -- --cpu` there: one IK target with collision spheres and the push away from obstacles in 0.377 ms; plans of 16 problems of 4 optimized seeds in 80.6 ms.
+
+**Runs:** best of three back to back, 2026-11-29, 01d4f77, load about 4; the board at 47 °C, its fan on automatic, never throttled (`vcgencmd get_throttled` read `0x0` after). Its GPU is not used: batchplan needs 12 storage buffers per shader stage, and the Pi's V3D allows 8 ([which GPUs](robots.md#which-gpus)).
 
 ## Tool paths
 
-`examples/tool_paths.rs` times `follow` on the Panda from its ready pose: 64 straight 10 cm moves in random directions, and 64 pours (half a radian about a random axis while the hand moves 3 mm). A move at a time on a one-thread device is the median over the 64 of each one's median of five; a batch of 64 on every thread, the median of 200 calls after 20. Each figure is the best of three runs on 2026-11-29 at 01d4f77, on the Ryzen at a load of 21 to 29 and on the M4 Pro at 17 to 26, the runs' own threads included.
+`examples/tool_paths.rs` times `follow`, the path built and checked, on the Panda from its ready pose: 64 straight 10 cm moves in random directions, and 64 pours (half a radian about a random axis while the hand moves 3 mm). One move on a one-thread device is the median over the 64 of each one's median of five; 64 on every thread, the median of 200 calls after 20. **Runs:** best of three, 2026-11-29, 01d4f77; load 21 to 29 on the Ryzen, 17 to 26 on the M4 Pro.
 
 | Machine | One move, one thread | 64 moves | 64 pours |
 |---|---|---|---|
 | Ryzen AI Max+ 395, 32 threads | 0.041 ms | 0.28 ms | 0.20 ms |
 | M4 Pro, 14 threads | 0.035 ms | 0.37 ms | 0.23 ms |
 
-These are end-to-end `follow` measurements, including path construction and checking.
+`follow` retries a pose that a clamped step stops short of at a joint limit, holding the joints there. Its cost on one thread, in runs alternated with the code without it on 2026-11-28 (the moves above in one and sixteen units, the median of 41 calls); near the limits, the moves of the test `motions_keep_the_joint_limits`, which with the retry cover 25% more of their paths:
 
-No joint of these moves meets its limit, and they take what they took before `follow` retried poses its clamped steps stop short of at a limit (2026-11-28, alternated runs of both on the M4 Pro and the Ryzen, one and sixteen codegen units: 64 moves on one thread in 2.13 to 2.24 ms on the M4 Pro and 2.67 to 2.89 ms on the Ryzen either way, the median of 41 calls). Where joints meet their limits the retries cost more than they did: 400 moves of 15 cm from starts near the Panda's limits (those of the test `motions_keep_the_joint_limits`), on one thread, take 31.8 to 32.7 ms on the M4 Pro rather than 12.9 to 14.4, and 39.7 to 42.4 ms on the Ryzen rather than 19.1 to 21.5, covering 25% more of their paths.
+| One thread | M4 Pro | Ryzen |
+|---|---|---|
+| These 64 moves, which meet no limit, with or without the retry | 2.13 to 2.24 ms | 2.67 to 2.89 ms |
+| 400 moves of 15 cm from starts near the Panda's limits, with the retry | 31.8 to 32.7 ms | 39.7 to 42.4 ms |
+| The same, without it | 12.9 to 14.4 ms | 19.1 to 21.5 ms |
 
 ## Constraints along the path
 
-`examples/constraints.rs` keeps the Panda's gripper upright on reaches past a pillar: a floor, a pillar 6 cm in radius and 0.6 m tall, and a zone 0.30–0.75 m out, ±0.45 m across and 0.25–0.70 m up. The start is in a corner of the zone, by IK nearest the ready pose; each of the 53 goals is a random place in the zone at a random turn about the vertical, solved by IK from the start. The tool frame between the fingertips stays within the bound of straight down and turns freely. Each problem is planned alone on one thread (the median), then all of them in one `plan` call on every thread; the largest tilt is over every path sampled at 1 kHz once timed. Times are the best of three runs on 2026-11-29 at 01d4f77, at a load of about 25 (the runs' own threads included), but for the unconstrained batch, the same searches as before, whose 0.6 ms is from earlier runs (the median of three, each started at a load under 6) that these did not pass. On the Ryzen AI Max+ 395 (32 threads):
+`examples/constraints.rs` keeps the Panda's gripper upright on reaches past a pillar: a floor, a pillar 6 cm in radius and 0.6 m tall, and a zone 0.30–0.75 m out, ±0.45 m across and 0.25–0.70 m up. The start is in a corner of the zone (IK nearest the ready pose); each of the 53 goals is a random place in the zone at a random turn about the vertical, solved by IK from the start. The tool frame between the fingertips stays within the bound of straight down and turns freely.
+
+*Alone* is the median of each problem on one thread; *one batch*, all in one `plan` call on every thread; the largest tilt is over every path sampled at 1 kHz once timed. **Runs:** Ryzen AI Max+ 395 (32 threads), best of three, 2026-11-29, 01d4f77, load about 25; the unconstrained batch's 0.6 ms, on unchanged searches, is the median of three earlier runs, each started at a load under 6:
 
 | Bound | Solved | Alone | One batch | Largest tilt | Length | Optimized, 4 seeds |
 |---|---|---|---|---|---|---|
@@ -187,13 +181,13 @@ No joint of these moves meets its limit, and they take what they took before `fo
 | 5°, inside the zone | 53 of 53 | 0.07 ms | 2.7 ms | 4.93° | 2.209 rad | 25 shorter, 2.133 rad |
 | none | 53 of 53 | 0.05 ms | 0.6 ms | 48.52° | 2.129 rad | |
 
-- **The constraint costs**, at 5°, 0.02 ms more per problem alone and 3% more length. A batch takes longer because constrained searches take no help from idle threads, and its longest search sets its time.
+- **The constraint costs**, at 5°, 0.02 ms more per problem alone and 3% more length. A constrained batch's searches take no help from idle threads, so its longest search sets its time.
 - **Optimization** with 4 seeds takes 86–106 ms for the batch and keeps every bound; the optimized lengths are of the shortest valid seed.
-- **Two arms carrying a tray level** over a block 25 cm tall (two Pandas, the right hand pinned in the left hand's frame, the left within 5° of straight down), from below the block's top to 5 places beyond it: 5 of 5 solved, 1.20 ms per problem alone, 1.6 ms in one batch (the best of six runs, three of them at 64d3208, whose default sphere budget the two Pandas' spheres do not take). Optimization shortens the paths by 4% (2.460 to 2.369 rad on average): the shortcuts' projected walks leave it less to take out.
+- **Two arms carrying a tray level** over a block 25 cm tall (two Pandas, the right hand pinned in the left hand's frame, the left within 5° of straight down), from below the block's top to 5 places beyond it: 5 of 5 solved, 1.20 ms per problem alone, 1.6 ms in one batch (best of six runs, three at 64d3208, whose default sphere budget the two Pandas' spheres do not take). Optimization shortens the paths by 4% (2.460 to 2.369 rad on average).
 
 ## Picking and placing
 
-`examples/tasks.rs` picks a box out of clutter on 64 random tabletops and sets it down at a free spot: a table, a box 3–7 cm wide and 4–10 cm tall, 2–5 more boxes up to 30 cm tall, and a spot 12 cm clear of them. Each `pick` tries every grasp `grasps` proposes for the box (16 or 24), each `place` both of its turns at the spot (`place_poses`). Times are the best of five calls of each size, after a first call that compiles the GPU's kernels, and the best of three runs of the one-unit build on 2026-11-29 at 01d4f77: on the Ryzen and its Radeon at a load of 19 to 29 (with glibc's heap trimming off, three more runs were within the runs' spread), on the M4 Pro at 17 to 26, the runs' own threads included.
+`examples/tasks.rs` picks a box out of clutter on 64 random tabletops and sets it down at a free spot: a table, a box 3–7 cm wide and 4–10 cm tall, 2–5 more boxes up to 30 cm tall, and a spot 12 cm clear of them. Each `pick` tries every grasp `grasps` proposes for the box (16 or 24), each `place` both of its turns at the spot (`place_poses`). **Runs:** the best of five calls of each size after one that compiles the GPU's kernels; the best of three runs of the one-unit build, 2026-11-29, 01d4f77; load 19 to 29 on the Ryzen and its Radeon (trimming off within the runs' spread), 17 to 26 on the M4 Pro.
 
 | Device | Pick, 1 task | 16 | 64 | Place, 1 task | 16 | Through |
 |---|---|---|---|---|---|---|
@@ -202,7 +196,7 @@ No joint of these moves meets its limit, and they take what they took before `fo
 | M4 Pro, 14 threads | 4.2 ms | 34.7 ms | 131 ms | 1.6 ms | 8.2 ms | the same |
 | M4 Pro's GPU | 5.4 ms | 20.9 ms | 76.9 ms | 3.6 ms | 9.9 ms | the same |
 
-The failed pick has every grasp blocked or out of reach. Grasp IK dominates picking; the GPU gains from batching tasks. Place candidates are checked with their held objects, grouped by hold.
+The failed pick has every grasp blocked or out of reach. Grasp IK dominates picking, so the GPU gains from batching tasks.
 
 ## Turning things about a line
 
@@ -223,7 +217,9 @@ The failed pick has every grasp blocked or out of reach. Grasp IK dominates pick
 | Ryzen AI Max+ 395, 32 threads | 362 ms | 14.3 ms | 15.5 / 14.7 ms | 6.6 / 6.1 ms | 6.8 / 6.6 ms | 848 ms |
 | Radeon 8060S | 351 ms | 15.7 ms | 16.8 / 17.3 ms | 7.8 / 7.7 ms | 8.0 / 7.4 ms | 800 ms |
 
-The counts are the same on both devices of each machine and on every run, but at the knob the two machines differ: of its 972 grips, 799 make its turn from the configuration IK finds nearest the start, which a pick would take, and 834 from some configuration IK finds at the grip, all of which get past the turn, on the M4 Pro, and 797 and 836 on the Ryzen; the cap, the lever, the wheel and the 64 knobs are alike on both. Every configuration IK finds at a grasp is followed through the turn: at the knob, 4 to 35 at the default IK's 64 seeds on the M4 Pro and 5 to 36 on the Ryzen, the median 19 on both, over the 859 grips it finds any at (the example prints it), so following them is most of a call that tries every grip; one that stops at its first plan tries 32 grips.
+The counts are the same on both devices of a machine and on every run. At the knob the machines differ: of its 972 grips, 799 make the turn from the configuration IK finds nearest the start, which a pick would take, and 834 from some configuration IK finds at the grip on the M4 Pro, 797 and 836 on the Ryzen. Every configuration IK finds at a grip is followed through the turn: at the knob 4 to 35 at the default 64 seeds on the M4 Pro and 5 to 36 on the Ryzen, the median 19 on both, over the 859 grips it finds any at: most of a call that tries every grip.
+
+`follow`'s retry at a joint limit ([tool paths](#tool-paths)) against the code without it, alternated on the Ryzen on 2026-11-29: the cap takes 30 to 45% longer, the lever and the wheel 5 to 15%, the 64 knobs 12 to 13%, the knob the same. Summed over threads over the whole example (two instrumented runs of each on the M4 Pro, the lesser), a path that meets no limit takes 29 µs either way, and one that meets a limit 93 µs against 59 µs without.
 
 ## Grasps of a surface
 
@@ -237,13 +233,13 @@ The counts are the same on both devices of each machine and on every run, but at
 | That bowl 4 cm from a wall twice as tall, seen the same way | 307,200 | 654 with the shell; 698 where the fingers may come in narrower (`narrow`), every one narrower, down to 1.5 cm beside the wall | 6.3 ms with the shell, 8.2 ms with both |
 | 64 such bowls in one call | 588,864 | 126,720 | 217 ms, 3.4 ms a bowl |
 
-Nearly all of it is the hand's check: each of a bowl's 673 pairs of patches from 16 directions, 22 spheres swept 10 cm against the points near them.
+Nearly all of the time is the hand's check: each of a bowl's 673 pairs of patches from 16 directions, 22 spheres swept 10 cm against the points near them.
 
 Each finger of each grasp is swept over the object's patches, to put first within each turn the grasps whose fingers meet the object first at their patches ([what comes back](grasps.md#what-comes-back)). Its cost was measured while the sweep could be left out, on the Ryzen AI Max+ 395 on one thread (the example built with `Device::cpu_threads(&robot, 1)`), the quickest of six runs, the machine's load between 4 and 15: the 64 bowls take 2.67 s with it against 2.51 s without (6 percent more), the bowl 41.7 ms against 39.2 (6 percent), the box 71.8 ms against 71.5 (under 1 percent). The two rows of LIBERO's bowl were timed without it, and it gives them the same grasps: timed again the same way on 2026-12-07, `8c94af7` without it against the change that made it a constant, at a load of 3 to 27, LIBERO's bowl takes 34.5 ms with it against 34.9 without, and beside the wall 28.9 ms against 29.1 with the fingers open and 48.3 against 47.5 where they may come in narrower, within the runs' spread.
 
 ## Rests on a surface
 
-`examples/surface_rests.rs` finds where a held object rests on what cameras see (`rests_on`), and where to let it go to fall into a basket and into a bowl it barely fits (`falls_into`), with the default options (spots 1 cm apart, 8 turns, cells 2 mm wide, looking closer), on the M4 Pro's 14 threads, the quickest of five calls (of three for the 64 boxes), the least of twelve runs of the one-unit build in two sessions on 2026-11-26 (one on battery, one on the charger, which agreed), at a load of 4.8 to 10.9; on one thread, the least of six runs in the same sessions, at 1.6 to 10.0:
+`examples/surface_rests.rs` finds where a held object rests on what cameras see (`rests_on`), and where to let it go to fall into a basket and into a bowl it barely fits (`falls_into`), at the default options (spots 1 cm apart, 8 turns, cells 2 mm wide, looking closer). **Runs:** the M4 Pro's 14 threads, the quickest of five calls (of three for the 64 boxes), the least of twelve runs of the one-unit build in two sessions on 2026-11-26, load 4.8 to 10.9; on one thread, the least of six runs in the same sessions, load 1.6 to 10.0:
 
 | | Points | Rests | Time | On one thread |
 |---|---|---|---|---|
@@ -262,7 +258,9 @@ The table is read once for the 64 boxes. A flat bottom on a flat top is judged i
 
 ## Perception
 
-`examples/perception.rs` times each call for a 640×480 image that shows the arm: a tabletop seen from across the table, and from a camera on the Panda's palm that looks along its fingers. The mask is padded 4 cm, for the Panda's 61 spheres and for a Panda fitted with 573. Each cell is the camera over the table, then the one on the hand. Each figure is the median the example prints of 21 calls (9 for a surface, a grid, a fuse and the map's calls), in the one-unit build: on the M4 Pro the least of twelve runs in two sessions on 2026-11-26 (one on battery, one on the charger, which agreed), `perception --cpu 14` at a load of 6.0 to 12.4 and its GPU at 5.8 to 11.8; on the Ryzen AI Max+ 395 the least of six runs, `perception --cpu 32` at 1.12 to 3.95 and its Radeon at 3.63 to 4.3.
+`examples/perception.rs` times each call for a 640×480 image that shows the arm, each cell from a camera across the table and then from one on the Panda's palm looking along its fingers. The mask is padded 4 cm, for the Panda's 61 spheres and for a Panda fitted with 573.
+
+**Runs:** the median the example prints of 21 calls (9 for a surface, a grid, a fuse and the map's calls), one unit; on the M4 Pro the least of twelve runs in two sessions on 2026-11-26, `perception --cpu 14` at a load of 6.0 to 12.4 and its GPU at 5.8 to 11.8; on the Ryzen AI Max+ 395 the least of six runs, `perception --cpu 32` at 1.12 to 3.95 and its Radeon at 3.63 to 4.3.
 
 The filter, the masks, the points and a surface are read on the host (the `--cpu` runs):
 
@@ -306,7 +304,7 @@ The map's own calls run on the calling thread, and a part's grid on the device. 
 
 ## Spheres for what a hand holds
 
-`examples/held_spheres.rs` holds four round shapes within the default 5 mm with the default 64 spheres to spend and with 256 (`Held::spheres`), and within 2 and 1 mm with 64, on the M4 Pro: how many spheres each takes, how far they reach past it, and how long covering it took (one call, the least of twelve runs of the one-unit build in two sessions on 2026-11-26, one on battery and one on the charger, which agreed, at a load of 5.3 to 10.8).
+`examples/held_spheres.rs` covers four round shapes (`Held::spheres`) within the default 5 mm, with the default 64 spheres to spend and with 256, and within 2 and 1 mm with 64. **Runs:** M4 Pro, one call, the least of twelve runs of the one-unit build in two sessions on 2026-11-26, load 5.3 to 10.8.
 
 | | Within | Spheres | Past its side | Past its ends | Time |
 |---|---|---|---|---|---|
@@ -323,11 +321,11 @@ The map's own calls run on the calling thread, and a part's grid on the device. 
 | | 2 mm | 7 | 1.7 mm | 1.7 mm | 0.02 ms |
 | | 1 mm | 9 | 1.0 mm | 1.0 mm | 0.02 ms |
 
-The budget does not cap what a hand holds: each shape takes what its tolerance takes, the same with 64 to spend as with 256, and its spheres hold all of it. Nothing is fitted. The bowl and the can take rings along their medial structure, and the plate too within 2 and 1 mm; within 5 mm, the plate takes its tiles' layer, rings of the widths and sectors that take fewest spheres.
+The budget does not cap what a hand holds: each shape takes what its tolerance takes, the same with 64 to spend as with 256. Nothing is fitted: the bowl and the can take rings along their medial structure, and the plate too within 2 and 1 mm.
 
 ## Joining motions
 
-`examples/join.rs` [joins](planning.md#joining-motions) pick-like motions on one arm in free space: a transit planned from home or the last pre-grasp to a random pre-grasp configuration, then the hand's straight move in along its z (5 cm on the reBot, 3 cm on the SO-101); or the straight move back out, then the transit to the next pre-grasp. Each sequence is timed with its motions one after another, and joined; the Ryzen AI Max+ 395, 32 threads, three runs on 2026-11-29 at 01d4f77, at a load of 16 to 23 (the runs' own threads included), the counts the same in each.
+`examples/join.rs` [joins](planning.md#joining-motions) pick-like motions on one arm in free space: a transit planned from home or the last pre-grasp to a random pre-grasp configuration, then the hand's straight move in along its z (5 cm on the reBot, 3 cm on the SO-101); or the straight move back out, then the transit to the next pre-grasp. Each sequence is timed with its motions one after another, and joined. **Runs:** Ryzen AI Max+ 395, 32 threads, three runs, 2026-11-29, 01d4f77, load 16 to 23, the counts the same in each.
 
 | Blend radius | reBot B601-DM, 60 sequences: joined | Sooner, mean (most) | SO-101, 34 sequences: joined | Sooner, mean (most) |
 |---|---|---|---|---|
@@ -335,9 +333,7 @@ The budget does not cap what a hand holds: each shape takes what its tolerance t
 | 5 cm | 52 | 5.8% (15.0%) | 33 | 8.4% (17.0%) |
 | 10 cm | 45 | 5.6% (19.9%) | 29 | 7.1% (18.3%) |
 
-No sequence finished later than running its motions separately. Joining took 12–14 ms for the
-reBot batch and 6–8 ms for the SO-101 batch, the best of the runs at each radius. Tight turns may retain their stops when a blend
-cannot improve duration under the jerk limit.
+No sequence finished later joined. Joining took 12–14 ms for the reBot batch and 6–8 ms for the SO-101 batch, the best of the runs at each radius. A tight turn keeps its stop where a blend cannot shorten it under the jerk limit.
 
 ## Replanning while moving
 
@@ -354,9 +350,7 @@ are measured below.
 
 ## Timing up to the limits
 
-[#20](https://github.com/natsuku-lab/batchplan/pull/20) improved the time map to use the full
-velocity and acceleration limits while retaining jerk checks. `examples/timing.rs` and the
-2,600-problem benchmark compared it with its parent on the M4 Pro in three alternating runs:
+The time map of [#20](https://github.com/natsuku-lab/batchplan/pull/20) uses the full velocity and acceleration limits and keeps the jerk checks. `examples/timing.rs` and the 2,600-problem benchmark against its parent, on the M4 Pro, three alternating runs:
 
 | | Before | Now |
 |---|---|---|
@@ -367,23 +361,11 @@ velocity and acceleration limits while retaining jerk checks. `examples/timing.r
 | The 2,600 problems' motions, per set | | 2.2–7.1% sooner, 5.0% on average |
 | The 2,600 problems, `ik+plan` per second, 14 threads | 1,733, 2,441, 2,421 | 2,437, 2,465, 2,426 |
 
-Paths, lengths and solved problems were unchanged by that change. Subsequent work in
-[#27](https://github.com/natsuku-lab/batchplan/pull/27) and
-[#29](https://github.com/natsuku-lab/batchplan/pull/29) reduced moving-start timing from
-1,172 to 475 µs on one Ryzen thread (three rotating runs, load under 6). On 1,393 Panda and
-SO-101 replans, mean duration changed by −0.2%; three took over 10% longer, at most 11.5%.
-Stricter checks also caught between-sample acceleration and jerk overshoots and can refuse
-stops accepted by earlier versions. See the [changelog](../CHANGELOG.md) for behavior changes
-and [replanning](planning.md#starting-from-a-moving-state) for the contract.
+Paths, lengths and solved problems are unchanged. [#27](https://github.com/natsuku-lab/batchplan/pull/27) and [#29](https://github.com/natsuku-lab/batchplan/pull/29) then cut moving-start timing from 1,172 to 475 µs on one Ryzen thread (three rotating runs, load under 6); on 1,393 Panda and SO-101 replans the mean duration changed by −0.2%, three took over 10% longer, at most 11.5%. Their stricter checks catch acceleration and jerk overshoots between samples and can refuse a stop that passed before ([changelog](../CHANGELOG.md); the contract: [replanning](planning.md#starting-from-a-moving-state)).
 
 ## Timing for less work
 
-Timing works out each span's jerk cap once rather than at each of its stages, rules out the
-joints far from their limits by multiplying rather than dividing, and weighs the time map's even
-samples once per check rather than in every span. The trajectories are the same to the bit.
-`examples/timing.rs` (the fastest of five passes per kind, on one thread) against 0.12.0
-(`a45d2fd`), in four alternating rounds on the Ryzen with batchplan built as one codegen unit, at
-a load of 4.8 to 6.9; the best of the rounds, per trajectory:
+Timing works out each span's jerk cap once, rules out the joints far from their limits by multiplying rather than dividing, and weighs the time map's even samples once per check; the trajectories are the same to the bit. `examples/timing.rs` (the fastest of five passes per kind, on one thread) against 0.12.0 (`a45d2fd`). **Runs:** four alternating rounds on the Ryzen, one unit, load 4.8 to 6.9; the best of the rounds, per trajectory:
 
 | | 0.12.0 | After |
 |---|---:|---:|
@@ -392,18 +374,16 @@ a load of 4.8 to 6.9; the best of the rounds, per trajectory:
 | Replanned while moving (61) | 463 µs | 346 µs |
 | Stopped a quarter of the way (438) | 954 µs | 744 µs |
 
-Built in sixteen units, as a dependent crate builds it, three alternating rounds at a load of
-1.6 to 2.0 gave 304, 225, 467 and 957 µs against 242, 185, 359 and 753 µs. Five more runs of the
-branch alone, at a load of 3.5 to 3.8, gave at best 234, 178, 346 and 740 µs. Durations
-(2.1730, 1.0262, 3.5443 and 0.6320 s) are unchanged.
+The same four kinds, in the table's order, at best; on the M4 Pro *before* is 0.12.0 with the three merges after it (`cc59e0c`). Durations (2.1730, 1.0262, 3.5443 and 0.6320 s) are unchanged.
 
-On the M4 Pro, four alternating rounds at a load of 7 to 9 gave at best 208, 149, 307 and 647 µs
-for 0.12.0 with the three merges after it (`cc59e0c`) against 172, 124, 255 and 558 µs, and built
-in sixteen units, at a load of 12 to 19, 208, 151, 314 and 657 µs against 178, 128, 263 and
-549 µs. A plan from a moving start also times each spline it fits once, where a later round of a
-fit used to time the same spline again: 96 Panda replans from halfway along a motion took 0.96 ms
-each against 0.69 ms one at a time, and 26 ms against 10 ms as one batch, on that machine, with the
-same paths (a probe that is not among the examples).
+| Runs | Load | Before | After |
+|---|---|---|---|
+| Ryzen, sixteen units, three alternating rounds | 1.6 to 2.0 | 304, 225, 467, 957 µs | 242, 185, 359, 753 µs |
+| Ryzen, five more runs of the branch alone | 3.5 to 3.8 | | 234, 178, 346, 740 µs |
+| M4 Pro, one unit, four alternating rounds | 7 to 9 | 208, 149, 307, 647 µs | 172, 124, 255, 558 µs |
+| M4 Pro, sixteen units | 12 to 19 | 208, 151, 314, 657 µs | 178, 128, 263, 549 µs |
+
+A plan from a moving start times each spline it fits once, not again in a later round of the fit: 96 Panda replans from halfway along a motion took 0.96 ms each against 0.69 ms one at a time, and 26 ms against 10 ms as one batch, on that machine, with the same paths (a probe that is not among the examples).
 
 ```bash
 cargo run --release --example timing
@@ -412,8 +392,7 @@ cargo run --release --config 'profile.release.package.batchplan.codegen-units=16
 
 ## Timing with torque limits
 
-`RobotOptions::torque` is opt-in. Off, `examples/timing.rs` (the fastest of five passes per kind,
-on one thread) against `bc3639f`, in alternating rounds, the best of the rounds, per trajectory:
+`RobotOptions::torque` is opt-in. Off, `examples/timing.rs` (the fastest of five passes per kind, on one thread) against `bc3639f`, the best of alternating rounds, per trajectory. **Runs:** three rounds each, one unit, load 1.0 on the Ryzen and 7.9 on the M4 Pro:
 
 | | Ryzen, `bc3639f` | Ryzen, with it | M4 Pro, `bc3639f` | M4 Pro, with it |
 |---|---:|---:|---:|---:|
@@ -422,23 +401,11 @@ on one thread) against `bc3639f`, in alternating rounds, the best of the rounds,
 | Replanned while moving (61) | 346.2 µs | 347.5 µs | 255.2 µs | 256.7 µs |
 | Stopped a quarter of the way (438) | 742.8 µs | 740.9 µs | 560.4 µs | 559.8 µs |
 
-Three rounds each, at a load of 1.0 on the Ryzen and 7.9 on the M4 Pro, batchplan built as one
-codegen unit. Built in sixteen, five rounds on the Ryzen at a load of 1.6 to 1.9 gave 241.7,
-183.9, 356.6 and 752.3 µs against 243.6, 184.5, 358.0 and 752.9 µs, and three on the M4 Pro at 7.0
-to 7.4 gave 180.0, 131.0, 268.4 and 551.3 µs against 177.5, 128.8, 263.1 and 547.4 µs. Timing
-without torque limits is generic over them (`topp::Unlimited`), and the copy it runs is the size
-of `bc3639f`'s to the byte in the sixteen-unit builds (`assess`, `timed_map`, the stage bounds),
-16 bytes longer in `timed_map` in the one-unit build: what moves the Ryzen's one-unit timings by
-under 1% is where the code sits. Every trajectory is the same to the bit (a digest over the time
-maps of 212 plans, their stops, caps near their ends and 48 replans, on both machines and builds).
+Sixteen units: five rounds on the Ryzen at 1.6 to 1.9 gave 241.7, 183.9, 356.6 and 752.3 µs against 243.6, 184.5, 358.0 and 752.9 µs, and three on the M4 Pro at 7.0 to 7.4 gave 180.0, 131.0, 268.4 and 551.3 µs against 177.5, 128.8, 263.1 and 547.4 µs. Timing without torque limits is generic over them (`topp::Unlimited`); the copy it runs is `bc3639f`'s size to the byte in the sixteen-unit builds (`assess`, `timed_map`, the stage bounds) and 16 bytes longer in `timed_map` in the one-unit build, so what moves the Ryzen's one-unit timings by under 1% is where the code sits.
 
-On, the same examples with `--torque`, and `--payload 3` carrying a 3 kg block 6 cm out from the
-palm (the Panda's rating), the best of three runs on 2026-11-29 at 01d4f77, at a load of 17 to 27 on
-the Ryzen and 18 to 23 on the M4 Pro (the timing runs on one thread; the load is other work). Since
-this release the example's straight moves last longer on average (1.137 s against 1.026 s) because
-more of its 128 moves reach their end (91 against 86), from the tool path's retry at a joint limit;
-timing them costs more per path only with their length (on the Ryzen, 187 µs against 179 at the
-commits either side of that change):
+Every trajectory is the same to the bit, by a digest over the time maps of 212 plans, their stops, caps near their ends and 48 replans, on both machines and builds.
+
+On, the same examples with `--torque`, and with `--payload 3` carrying a 3 kg block 6 cm out from the palm (the Panda's rating). **Runs:** best of three, 2026-11-29, 01d4f77, load 17 to 27 on the Ryzen and 18 to 23 on the M4 Pro from other work, the timing on one thread. The straight moves average 1.137 s against 1.026 s without `follow`'s retry at a joint limit, since more of the 128 reach their end (91 against 86); per path they cost more only with their length (on the Ryzen, 187 µs against 179 at the commits either side of that change):
 
 | | Ryzen, off | `--torque` | `--payload 3` | M4 Pro, off | `--torque` | `--payload 3` |
 |---|---:|---:|---:|---:|---:|---:|
@@ -447,19 +414,11 @@ commits either side of that change):
 | Replanned while moving (61) | 345 µs | 593 µs | 830 µs | 254 µs | 454 µs | 639 µs |
 | Stopped a quarter of the way (438) | 743 µs | 931 µs | 1,146 µs | 557 µs | 713 µs | 898 µs |
 
-The time goes to the inverse dynamics at every stage, the table of `A`, `B` and `G` (one
-kinematics pass and one sweep per stage: 0.45 µs on the Ryzen and 0.37 µs on the M4 Pro for the
-Panda's 7 joints, 0.80 and 0.63 µs for two Pandas' 14, on a path of 21 spans, a probe that is not
-among the examples), and to the checks of the smoothed map, which bounds per span rule out away from
-the limits. Under the URDF's limits (no acceleration or jerk given: 5 rad/s² and 50 rad/s³) the arm
-alone never reaches its torques, and the durations are those without the option. Carrying 3 kg,
-motions from rest take 2.1950 s on average against 2.1730 s, replans from a moving start 3.5668 s
-against 3.5443 s with 4 of 61 refused (no timing from that start keeps the torques), and 432 of the
-438 stops are found.
+The time goes to the inverse dynamics at every stage, the table of `A`, `B` and `G` (one kinematics pass and one sweep per stage: 0.45 µs on the Ryzen and 0.37 µs on the M4 Pro for the Panda's 7 joints, 0.80 and 0.63 µs for two Pandas' 14, on a path of 21 spans; a probe that is not among the examples), and to the checks of the smoothed map, which bounds per span rule out away from the limits.
 
-On 110 random Panda motions, under the URDF's limits and under Franka's (accelerations of 7.5 to
-20 rad/s², jerks of 3,750 to 10,000 rad/s³), the mean duration and which limit each timed
-trajectory comes nearest, sampled at 1 kHz (a probe that is not among the examples):
+Under the URDF's limits (no acceleration or jerk given: 5 rad/s² and 50 rad/s³) the arm alone never reaches its torques, and the durations are those without the option. Carrying 3 kg, motions from rest take 2.1950 s on average against 2.1730 s, replans from a moving start 3.5668 s against 3.5443 s with 4 of 61 refused (no timing from that start keeps the torques), and 432 of the 438 stops are found.
+
+On 110 random Panda motions, under the URDF's limits and under Franka's (accelerations of 7.5 to 20 rad/s², jerks of 3,750 to 10,000 rad/s³), the mean duration and the limit each timed trajectory comes nearest, sampled at 1 kHz (a probe that is not among the examples):
 
 | | Mean duration | Velocity | Acceleration | Jerk | Torque | Refused |
 |---|---:|---:|---:|---:|---:|---:|
@@ -469,8 +428,7 @@ trajectory comes nearest, sampled at 1 kHz (a probe that is not among the exampl
 | Franka's limits, 3 kg | 1.7643 s | 34 | 26 | 0 | 50 | 0 |
 | Franka's limits, 5 kg | 1.9029 s | 2 | 3 | 0 | 12 | 93 |
 
-Timed without torque limits, the 3 kg motions under Franka's limits take 1.7201 s and break them;
-at 5 kg, gravity alone needs more than a joint has along 93 of the 110 paths, which are refused.
+Timed without torque limits, the 3 kg motions under Franka's limits take 1.7201 s and break them; at 5 kg, gravity alone needs more than a joint has along 93 of the 110 paths, which are refused.
 
 ```bash
 cargo run --release --example timing -- --torque
@@ -479,7 +437,7 @@ cargo run --release --example timing -- --payload 3
 
 ## Tracking on the SO-101's servos
 
-`examples/so101_tracking.rs` times random motions of the SO-101 in free space under several limits, and `scripts/so101_tracking.py` plays them in MuJoCo through the model of its Feetech STS3215 (7.4 V) servos that [BAM](https://github.com/Rhoban/bam) identified from recorded trajectories (model m6: the firmware's rate-limited P controller, PWM and supply limits, load-dependent friction). It measures the largest gap between the arm and the trajectory while it runs, the median over the motions, any joint. Each motion starts settled under gravity, and every 2 ms step sends that step's target. The stock arm powers these servos from 5 V; BAM identified them at 7.4 V. Gain 16 is what LeRobot sets; 32 is the firmware's default.
+`examples/so101_tracking.rs` times random motions of the SO-101 in free space under several limits, and `scripts/so101_tracking.py` plays them in MuJoCo through the model of its Feetech STS3215 (7.4 V) servos that [BAM](https://github.com/Rhoban/bam) identified from recorded trajectories (model m6: the firmware's rate-limited P controller, PWM and supply limits, load-dependent friction). Each cell is the largest gap between the arm and the trajectory while it runs, the median over the motions, any joint; each motion starts settled under gravity, and every 2 ms step sends that step's target. The stock arm powers these servos from 5 V. Gain 16 is LeRobot's; 32 is the firmware's default.
 
 | 165 motions | Duration | 5 V, gain 16 | 5 V, gain 32 | 7.4 V, gain 16 | 7.4 V, gain 32 |
 |---|---|---|---|---|---|
@@ -488,19 +446,25 @@ cargo run --release --example timing -- --payload 3
 | Acceleration × 0.5 | 2.15 s | 13.5° (0.8%) | 6.8° (0.7%) | 9.2° | 4.6° |
 | Jerk × 0.25 | 2.35 s | 14.2° (1.5%) | 7.0° (1.4%) | 9.5° | 4.6° |
 
-The share of steps with a servo at its PWM limit is in brackets; at 7.4 V none were. On the Ryzen, at 9d49051.
+In brackets, the share of steps with a servo at its PWM limit; at 7.4 V none were. On the Ryzen, at 9d49051.
 
 - **Speed, not jerk, sets how far the arm lags.** At about the same duration, a quarter of the jerk limit tracks no better than a slower speed or acceleration.
 - **At 5 V the SO-101 cannot keep up with its limits at full speed.** Its servos sit at the PWM limit on 7.4% of steps, and the worst motion lags 58°; at 0.75 of the speed, 0.8% and 29°. `Timing::speed_scale`, or `RobotOptions::velocity_scale`, slows it.
 - **[Joined](#joining-motions) pick-like sequences track as their motions do one after another:** 16.2° against 16.6° at 5 V, joined within 5 cm, finishing 8% sooner.
 
+## Pick-and-place episodes
+
+`datagen/examples/datagen.rs` with `--pick-place` makes [pick-and-place episodes](training-data.md#pick-and-place) of 512 random tabletop tasks, boxes of 512 sizes: 492 of the 512 get through, in 0.21 and 0.22 s on the Radeon 8060S.
+
+**Runs:** two back to back, 2026-12-07, 3cddcef; load 2.1 and 2.0.
+
+```bash
+cargo run --release -p batchplan-data --example datagen -- --pick-place data/pick 512 20
+```
+
 ## Bimanual handovers
 
-`datagen/examples/handover/` generates [training episodes](training-data.md#handovers) on two reBot
-B601-DM arms 44 cm apart. One arm picks up a 24–28 cm block, passes it to the other, and the
-other places it. Half go in each direction. Three quarters of the tables have a wall, a screen
-with an opening, or posts; both arms and the held block must clear the divider. Each stage is
-batched across tasks.
+`datagen/examples/handover/` generates [training episodes](training-data.md#handovers) on two reBot B601-DM arms 44 cm apart: one arm picks up a 24–28 cm block and passes it to the other, which places it, half in each direction. Three quarters of the tables have a wall, a screen with an opening, or posts, which both arms and the held block must clear. Each stage is batched across tasks. The fixture's settings are part of the measured workload: up to 30,000 search samples rather than the default 10,000 for its two-arm carries, four block sizes to share held-object models, and four seeds kept for place IK.
 
 | 512 tasks | M4 Pro GPU | M4 Pro CPU, 14 threads | Radeon 8060S | Ryzen CPU (32 threads) |
 |---|---|---|---|---|
@@ -508,19 +472,9 @@ batched across tasks.
 | Time | 0.47 s | 0.47 s | 0.28 s | 0.36 s |
 | Episodes/s | 1,089 | 1,087 | 1,813 | 1,408 |
 
-Each figure is the best of six runs per device of the one-unit build: on the M4 Pro in two
-sessions on 2026-11-29, at 01d4f77 and at 64d3208, whose default sphere budget for two arms these
-arms (fitted once and kept in `spheres.json`) do not take, at a load of 5.5 to 6.4; on the Ryzen
-and its Radeon in one session on 2026-12-06, the generator in `batchplan-data`
-(`cargo run --release -p batchplan-data --example handover -- 512`, with `--cpu` for the CPU),
-at a load of 3.2 to 9.1, where the generator as it was in the library, alternated with it in the
-same session, took 0.32 s and 0.38 s at best.
-The 510 episodes contain about 110 minutes of motion at 30 fps, with a 12.6 s median episode
-(12.7 s on the Ryzen). The two failures occur at grasp IK.
+**Runs:** best of six per device, one unit; on the M4 Pro in two sessions on 2026-11-29, at 01d4f77 and at 64d3208 (whose default sphere budget for two arms these arms, fitted once and kept in `spheres.json`, do not take), load 5.5 to 6.4; on the Ryzen and its Radeon in one session on 2026-12-06, the generator in `batchplan-data` (`cargo run --release -p batchplan-data --example handover -- 512`, with `--cpu` for the CPU), load 3.2 to 9.1, where the generator as it was in the library, alternated with it, took 0.32 s and 0.38 s at best.
 
-This fixture uses up to 30,000 search samples rather than the default 10,000 for its difficult
-two-arm carries, four block sizes to share held-object models, and four seeds kept for place IK.
-These settings are part of the measured workload.
+The 510 episodes hold about 110 minutes of motion at 30 fps, a 12.6 s median episode (12.7 s on the Ryzen); the two failures are at grasp IK.
 
 ## Spheres and meshes
 
@@ -537,23 +491,15 @@ cuRobo's hand-tuned Panda spheres leave parts of its meshes uncovered, by up to 
 | 2 cm / 1.25 cm | 97.9% | 93.3% | 3.46 rad | 35,187 |
 | 2 cm / 2 cm | 97.9% | 93.5% | 3.50 rad | 34,489 |
 
-Without clearance, paths pull taut against the spheres: they are the shortest, but the judge's denser samples find some of them touching, and 4 in 10 problems end with a path that touches the meshes. Below 1 cm in shortcuts, paths get no shorter but graze the meshes more often. On these spheres, a clearance costs 16–20% of planning throughput and its width little: the runs that keep one are within 5% of each other, all set by the longest searches, which helpers speed.
+Without clearance, paths pull taut against the spheres: the shortest, but 4 in 10 problems end with a path that touches the meshes. Below 1 cm in shortcuts, paths get no shorter but graze the meshes more often. A clearance costs 16–20% of planning throughput, and its width little: the runs that keep one are within 5% of each other.
 
 Spheres fitted to the meshes (`--spheres fitted`) cover them completely, but their 3 cm overhang puts most of these tight scenes' starts or goals in collision: 40% of the problems have free ends on them.
 
 ## Fitting collision spheres
 
-`examples/fitting.rs` times fitting a robot's spheres to the fixtures it names: each invocation
-warms up with one load, qualifies that model outside timing, and times three more loads. It
-prints the collision model's checksum, sphere counts and measured overhangs beside the times.
-The runs below set `self_collision_samples` to zero, leaving out the self-collision pair
-analysis.
+`examples/fitting.rs` times fitting a robot's spheres to the fixtures it names: each invocation warms up with one load, qualifies that model outside timing, and times three more loads, printing the model's checksum, sphere counts and measured overhangs beside the times. These runs set `self_collision_samples` to zero, leaving out the self-collision pair analysis.
 
-The greedy cover finds a candidate's samples in columns as wide as the median candidate reaches,
-and growing the spheres to their samples finds a sample's spheres among about one cell per
-sphere. With those, against `b6ffaaa` without them, in three alternating rounds on the M4 Pro
-with one caller thread, at a load of 3.0 to 3.8, with the same checksums; the best and the
-second-best of the rounds' best times, in milliseconds:
+The greedy cover finds a candidate's samples in columns as wide as the median candidate reaches, and growing the spheres finds a sample's spheres among about one cell per sphere. With those, against `b6ffaaa` without them. **Runs:** three alternating rounds on the M4 Pro with one caller thread, load 3.0 to 3.8, the same checksums; the best and the second-best of the rounds' best times, in milliseconds:
 
 | Model / sphere budget | One unit before | One unit after | Sixteen before | Sixteen after |
 |---|---:|---:|---:|---:|
@@ -571,7 +517,11 @@ cargo run --release --example fitting -- 14 panda 1200 10000 3
 cargo run --release --config 'profile.release.package.batchplan.codegen-units=16' --example fitting -- 1 so101 700 0 3
 ```
 
-The default budget is derived from the robot ([collision spheres](robots.md#collision-spheres)): 64 for one hand of at most ten links a joint moves, else six a link and at least 64 a hand. `examples/sphere_budget.rs` measures what that costs on the repository's robots it raises past 64: two UR5e arms a metre apart (128 spheres), two Pandas 70 cm apart with their fingers held open (128), and the UR5e URDF carrying the 2F-85 on its flange (90), each against a budget of 64. Overhang and the pairs ignored for overlapping at rest (and how many of those meet, with `pair_meshes`) come from `qualify`; "free" is the share of 100,000 configurations drawn uniformly within the joint limits whose spheres are free of self-collision. Every call runs in an empty world: `evaluate` of those 100,000; IK with the default options, the push away from collisions among them, for 100 targets of every hand, each its pose at a configuration free at both budgets; and plans of 16 between such configurations, the same problems at both budgets (solved counts in brackets). Each time is the best of five runs after one, and the best of three rounds that alternate the two budgets; overhang, pairs and free shares are the same every run. On the Ryzen AI Max+ 395 and its Radeon 8060S, at a load of 9 to 14 from other work:
+The default budget is derived from the robot ([collision spheres](robots.md#collision-spheres)): 64 for one hand of at most ten links a joint moves, else six a link and at least 64 a hand. `examples/sphere_budget.rs` measures what that costs on the repository's robots it raises past 64, each against a budget of 64: two UR5e arms a metre apart (128 spheres), two Pandas 70 cm apart with their fingers held open (128), and the UR5e URDF carrying the 2F-85 on its flange (90).
+
+Overhang and the pairs ignored for overlapping at rest (and how many of those meet, with `pair_meshes`) come from `qualify`; *free* is the share of 100,000 configurations drawn uniformly within the joint limits whose spheres are free of self-collision. Every call runs in an empty world: `evaluate` of those 100,000; IK at the default options, the push away from collisions among them, for 100 targets of every hand, each its pose at a configuration free at both budgets; plans of 16 between such configurations, the same at both budgets (solved counts in brackets).
+
+**Runs:** the best of five runs after one, and the best of three rounds that alternate the two budgets; overhang, pairs and free shares are the same every run. The Ryzen AI Max+ 395 and its Radeon 8060S, at a load of 9 to 14 from other work:
 
 | Robot, budget | Overhang, most / median | Overlapping at rest (meeting) | Free | CPU `evaluate` | CPU IK | CPU plans | GPU `evaluate` | GPU IK | GPU plans | Loading |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -582,7 +532,7 @@ The default budget is derived from the robot ([collision spheres](robots.md#coll
 | UR5e with the 2F-85, 64 | 33.1 / 29.7 mm | 16 (8) | 11.9% | 12.1 ms | 7.2 ms (100) | 9.6 ms (9) | 2.0 ms | 2.0 ms | 9.9 ms | 0.43 s |
 | UR5e with the 2F-85, 90 | 30.7 / 25.2 mm | 9 (8) | 33.2% | 17.4 ms | 9.2 ms (100) | 19.9 ms (12) | 2.8 ms | 3.2 ms | 19.9 ms | 0.42 s |
 
-On the M4 Pro, the same way, at a load of 16 to 23 from other work:
+The M4 Pro, the same way, at a load of 16 to 23 from other work:
 
 | Robot, budget | CPU `evaluate` | CPU IK | CPU plans | GPU `evaluate` | GPU IK | GPU plans |
 |---|---|---|---|---|---|---|
@@ -595,7 +545,9 @@ On the M4 Pro, the same way, at a load of 16 to 23 from other work:
 
 `evaluate` and IK take 1.1 to 2.7 times as long at the derived budget, the most for the two UR5e arms' IK on a GPU. Plans move both ways: the two UR5e arms solve all 16 problems where 64 spheres solved 8, in a third of the time; the two Pandas solve 10 where 64 spheres solved 16, with three pairs checked that 64 spheres dropped for overlapping at rest, none of which `pair_meshes` finds meeting.
 
-At a much finer budget of 1,024 spheres, links exceed 64 spheres (up to 178 on two UR5e arms and 104 on two Pandas) and self-collision groups each such link into 32-sphere spatial clusters on CPU and GPU. Before is `f28f5d1`, without clusters, and after is the change that adds them; both run the latter's `examples/sphere_budget.rs` (the former's takes only `64` or `derived`) with `-- 1024 two_ur5e` and `-- 1024 two_pandas`, the two builds in turn. Each time is the best of five calls after one, and the better of two rounds that alternate which build runs first. Each run started at a load of 0.2 to 5.1 on the Ryzen AI Max+ 395 and Radeon 8060S and 3.5 to 6.3 on the Apple M3 Max, which the runs' own threads raised to 7.3 and 7.4:
+At a budget of 1,024 spheres, links exceed 64 spheres (up to 178 on two UR5e arms and 104 on two Pandas), and self-collision groups each such link into 32-sphere spatial clusters on CPU and GPU. Before is `f28f5d1`, without clusters, after the change that adds them; both run the latter's `examples/sphere_budget.rs` (the former's takes only `64` or `derived`) with `-- 1024 two_ur5e` and `-- 1024 two_pandas`, the builds in turn.
+
+**Runs:** the best of five calls after one, the better of two rounds that alternate which build runs first; each run started at a load of 0.2 to 5.1 on the Ryzen AI Max+ 395 and Radeon 8060S and 3.5 to 6.3 on the Apple M3 Max, which the runs' own threads raised to 7.3 and 7.4:
 
 | Machine | Robot, 1,024 spheres (max link) | Overhang, most / median | CPU `evaluate` before → after | CPU IK before → after | GPU `evaluate` before → after | GPU IK before → after |
 |---|---|---|---|---|---|---|

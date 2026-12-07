@@ -1,6 +1,6 @@
 # Planning
 
-Planning in batchplan is three steps. IK and planning are batched calls on a [`Device`](devices.md); timing runs on each path:
+Planning in batchplan is three steps. IK and planning are batched calls on a [`Device`](robots.md#devices); timing runs on each path:
 
 1. **IK** (`solve_ik`) turns target poses into joint configurations. `plan` runs it itself for a goal given as a pose.
 2. **Planning** (`plan`) finds a collision-free path from a start to a goal, a configuration or the hand's pose (the straight line, bent if an obstacle only grazes it, else RRT-Connect), then shortens and smooths it into a B-spline. Trajectory optimization can polish it further.
