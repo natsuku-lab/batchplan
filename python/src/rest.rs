@@ -60,16 +60,6 @@ value_class! {
         /// How far apart the spots its middle is set down over lie, seen from above (meters):
         /// 1 cm.
         spacing: f32,
-        /// How far the object's weight must be able to tip, any way, with its contacts still
-        /// holding it (radians), in [0, π/2): 5°.
-        tipping: f32,
-        /// Whether a rest narrower than the spots are apart is looked for closer about one place
-        /// a turn: `True`.
-        look_closer: bool,
-        /// Whether a support point whose normal faces down holds the object up where it was seen
-        /// from above: `True`, since the normals of a top read with noise can face down in
-        /// places.
-        seen_from_above_holds: bool,
     }
     methods {
         #[new]
@@ -100,7 +90,7 @@ impl Rest {
     }
 
     /// How far its weight can be tipped, any way, before its contacts no longer hold it
-    /// (radians): at least `RestOptions.tipping`.
+    /// (radians): at least 5°.
     #[getter]
     fn tipping(&self) -> f64 {
         field::shortest(self.0.tipping)
@@ -240,7 +230,7 @@ pub(crate) enum RestFailure {
         blocked: Py<PyAny>,
     },
     /// It is held at `pose`, but its weight can be tipped only by `tipping` (radians), less than
-    /// `RestOptions.tipping`; `blocked` what would be in its way there even if it held.
+    /// 5°; `blocked` what would be in its way there even if it held.
     Tips {
         pose: Py<PyAny>,
         support: Py<PyAny>,

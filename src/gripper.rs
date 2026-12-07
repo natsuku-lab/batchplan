@@ -156,8 +156,7 @@ impl Gripper {
 
     /// How far the hand's spheres reach past its IK frame along the frame's z axis (meters), as
     /// [`Robot::tip`](crate::Robot::tip) measured it when the gripper was built: how far a shape's
-    /// grasps take the fingertips past the frame where their options name no `tip`
-    /// ([`ShapeGraspOptions::tip`](crate::ShapeGraspOptions::tip)).
+    /// grasps ([`grasps`](crate::grasps)) take the fingertips past the frame.
     #[must_use]
     pub fn tip(&self) -> f32 {
         self.tip

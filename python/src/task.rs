@@ -25,21 +25,16 @@ value_class! {
         depth: f32,
         /// Grasps spread around a round object's axis: 8.
         turns: usize,
-        /// How far the fingers reach past the IK frame along its z axis (meters): `None`, the
-        /// gripper's (`Gripper.tip`, as `Robot.tip` measures it).
-        tip: Option<f32>,
         /// A height the hand's frame and its open fingers stay above, in the frame the object is
-        /// placed in (meters): the top of the table it stands on, and room to spare. A grasp from
+        /// placed in (meters): the top of the table it stands on, and room to spare. The fingers
+        /// reach past the frame as far as the hand's spheres do (`Gripper.tip`). A grasp from
         /// above that would take them lower holds the object less deep, and one that leaves less
-        /// than `overlap` of the fingers in it is left out, as are grasps from the side whose lower
-        /// finger would be under the floor, and grasps from below: tilted up so far that the hand
-        /// behind the frame, as far back as its spheres reach, would drop past the room the frame
-        /// and the open fingertips keep over the floor. `None` for no floor.
+        /// than 1 cm of the fingers in it is left out (an object whose top is less than that over
+        /// the floor has no grasp from above), as are grasps from the side whose lower finger
+        /// would be under the floor, and grasps from below: tilted up so far that the hand behind
+        /// the frame, as far back as its spheres reach, would drop past the room the frame and the
+        /// open fingertips keep over the floor. `None` for no floor.
         floor: Option<f32>,
-        /// The least the fingers reach into the object, from their tips, in a grasp from above
-        /// over a `floor` (meters): 1 cm. An object whose top is less than this over the floor has
-        /// no grasp from above.
-        overlap: f32,
         /// How far toward the ends a grasp holds the object, along the side the fingers close on
         /// rather than across, as a fraction of half that side, in [0, 1): 0, the middle. Above
         /// 0, each grasp comes once toward each end; a hand that will pass the object to another
@@ -52,7 +47,7 @@ value_class! {
         /// turns the hand's z axis toward the square grasp's x axis, then by `-tilt`. A side grasp
         /// of an upright mug comes pitched down and pitched up, for an arm that reaches a low
         /// object only pitched. Over a `floor`, a turned grasp is kept by the square grasps'
-        /// rules but never drawn back to a shallower depth, and `overlap` is not asked of it.
+        /// rules but never drawn back to a shallower depth, and the overlap is not asked of it.
         tilt: f32,
     }
     methods {
@@ -67,9 +62,6 @@ value_class! {
 value_class! {
     /// How `pick`, `place`, `handover` and `turn` solve, follow, plan and time their steps.
     TaskOptions(batchplan::TaskOptions) {
-        /// Sphere fit for objects carried by a pick or a moving turn: holding all of it, within its
-        /// tolerance, however many spheres that takes.
-        held_spheres: batchplan::SphereOptions,
         /// IK at each grasp or release.
         ik: batchplan::IkOptions,
         /// The planned paths from the start.

@@ -366,7 +366,6 @@ fn round_objects_are_grasped_toward_their_ends_above_the_floor() {
     }
     let floor = ShapeGraspOptions {
         along: 0.97,
-        tip: Some(0.0),
         floor: Some(0.005),
         ..ShapeGraspOptions::default()
     };

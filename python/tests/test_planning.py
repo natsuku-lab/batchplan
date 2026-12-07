@@ -600,7 +600,7 @@ def picks(robot, device, _worlds, problems):
     """`pick`, of a box in front of the robot from each reach's start."""
     box = bp.Obstacle.cuboid((0.45, 0.2, 0.03), (0.02, 0.03, 0.03))
     worlds = device.upload([bp.World([box])])
-    grasps = bp.grasps(box, gripper_of(robot), bp.ShapeGraspOptions(tip=robot.tip(0)))
+    grasps = bp.grasps(box, gripper_of(robot))
     tasks = [bp.Pick(0, robot.default_q, 0, grasps) for _ in problems]
     return lambda: bp.pick(device, worlds, tasks)
 
@@ -608,7 +608,7 @@ def picks(robot, device, _worlds, problems):
 def places(robot, device, _worlds, problems):
     """`place`, of a box held from above, from each reach's start."""
     box = bp.Obstacle.cuboid((0.0, 0.0, 0.0), (0.02, 0.03, 0.03))
-    grasp = bp.grasps(box, gripper_of(robot), bp.ShapeGraspOptions(tip=robot.tip(0)))[0]
+    grasp = bp.grasps(box, gripper_of(robot))[0]
     held = bp.Held(0, box, grasp)
     worlds = device.upload([bp.World()])
     poses = bp.place_poses(box, bp.Pose((0.45, 0.0, 0.03)), 4)

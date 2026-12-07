@@ -72,7 +72,7 @@ def test_a_pick_holds_the_object_where_a_grasp_of_its_surface_put_it(tasks_robot
         # Ordered for a turn about the box's upright axis, the greatest moment first.
         screw = bp.Screw(box.pose.position, (0.0, 0.0, 1.0))
         turning = options.order_for_turn(gripper, grasps, screw)
-        moments = [g.moment(screw, gripper, options) for g in turning]
+        moments = [g.moment(screw, gripper) for g in turning]
         assert moments == sorted(moments, reverse=True) and moments[0] > moments[-1], moments
         # Each grasp in the box's frame, its fingers locked where it comes in.
         holds = [

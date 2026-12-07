@@ -454,11 +454,6 @@ impl Place {
 /// and time their steps.
 #[derive(Clone, Debug)]
 pub struct TaskOptions {
-    /// Collision spheres for the carried object created by a pick or a moving turn: holding all of
-    /// it, within the tolerance of it, however many spheres that takes ([`Held::spheres`]). A
-    /// smaller tolerance fits closer to narrow walls; the budget does not cap them. The returned
-    /// hold keeps the same options when passed to a place. Defaults to [`SphereOptions::default`].
-    pub held_spheres: SphereOptions,
     /// IK at each grasp or release.
     pub ik: IkOptions,
     /// The planned paths from the start.
@@ -491,7 +486,6 @@ impl TaskOptions {
 impl Default for TaskOptions {
     fn default() -> Self {
         Self {
-            held_spheres: SphereOptions::default(),
             ik: IkOptions::default(),
             plan: PlanOptions::default(),
             tool_speed: Some(0.1),
@@ -1110,7 +1104,7 @@ fn picked(
             let steps = Steps::of_pick(task);
             let mut c = Candidate::new(t, index, &steps, task.hand, &task.start, poses);
             if task.also.is_some() {
-                let held = held(task, worlds, index, o.held_spheres);
+                let held = held(task, worlds, index);
                 c.partner = Some(Partner::picking(robot, task, held, object, index));
             }
             candidates.push(c);
@@ -1170,7 +1164,7 @@ fn picked(
     if !departing.is_empty() {
         let mut alike: Vec<(Held, Vec<&mut Candidate>)> = vec![];
         for c in departing {
-            let holding = held(&tasks[c.task], worlds, c.index, o.held_spheres);
+            let holding = held(&tasks[c.task], worlds, c.index);
             match alike.iter_mut().find(|(h, _)| *h == holding) {
                 Some((_, group)) => group.push(c),
                 None => alike.push((holding, vec![c])),
@@ -1226,7 +1220,7 @@ fn picked(
         &o.plan,
     )?;
 
-    let picked = |c: &Candidate| held(&tasks[c.task], worlds, c.index, o.held_spheres);
+    let picked = |c: &Candidate| held(&tasks[c.task], worlds, c.index);
     let outcomes = choose(
         device,
         tasks.len(),
@@ -2055,24 +2049,20 @@ pub struct ShapeGraspOptions {
     pub depth: f32,
     /// Grasps spread around a round object's axis, and turned about each of its ends: 8.
     pub turns: usize,
-    /// How far the fingers reach past the IK frame along its z axis (meters): `None`, the
-    /// gripper's ([`Gripper::tip`](crate::Gripper::tip), as [`Robot::tip`] measures it).
-    pub tip: Option<f32>,
     /// A height the hand's frame and its open fingers stay above, in the frame the object is
     /// placed in (meters): the top of the table it stands on, and room to spare, for the fingers'
     /// thickness too. The fingers are taken open, the gripper's loaded gap apart, and reaching
-    /// `tip` past the frame, so one sits lower where the closing direction is not level. A grasp
-    /// from above that would take them lower holds the object less deep, its frame above the
-    /// object if need be, and one that leaves less than `overlap` of the fingers in it is left
-    /// out, as are grasps from the side whose lower finger would be under the floor, and grasps
-    /// from below: tilted up so far that the hand behind the frame, as far back as its spheres
-    /// reach, would drop past the room the frame and the open fingertips keep over the floor. So
-    /// a side grasp of an object a hair off upright stays. `None` for no floor.
+    /// past the frame as far as the hand's spheres do ([`Gripper::tip`](crate::Gripper::tip), as
+    /// [`Robot::tip`] measures it), so one sits lower where the closing direction is not level. A
+    /// grasp from above that would take them lower holds the object less deep, its frame above the
+    /// object if need be, and one that leaves less than 1 cm of the fingers in it is left out (as
+    /// MoveIt Grasps' minimum depth for the Panda: an object whose top is less than that over the
+    /// floor has no grasp from above), as are grasps from the side whose lower finger would be
+    /// under the floor, and grasps from below: tilted up so far that the hand behind the frame, as
+    /// far back as its spheres reach, would drop past the room the frame and the open fingertips
+    /// keep over the floor. So a side grasp of an object a hair off upright stays. `None` for no
+    /// floor.
     pub floor: Option<f32>,
-    /// The least the fingers reach into the object, from their tips, in a grasp from above over a
-    /// `floor` (meters): 1 cm, as MoveIt Grasps' minimum depth for the Panda. An object whose top
-    /// is less than this over the floor has no grasp from above.
-    pub overlap: f32,
     /// How far toward the ends a grasp holds the object, along the side the fingers close on
     /// rather than across, as a fraction of half that side, in [0, 1): 0, the middle. Above 0,
     /// each grasp comes once toward each end; a hand that will pass the object to another
@@ -2089,18 +2079,21 @@ pub struct ShapeGraspOptions {
     /// high over a low object may reach it only pitched, and a hand that takes it so in a
     /// handover can set it down upright. Over a `floor`, a turned grasp is kept by the square
     /// grasps' rules, its frame and open fingertips over the floor and not from below, but is
-    /// never drawn back to a shallower depth, and `overlap` is not asked of it.
+    /// never drawn back to a shallower depth, and the overlap is not asked of it.
     pub tilt: f32,
 }
+
+/// The least the fingers reach into the object, from their tips, in a grasp from above over a
+/// floor (meters): as MoveIt Grasps' minimum depth for the Panda. An object whose top is less than
+/// this over the floor has no grasp from above.
+const OVERLAP: f32 = 0.01;
 
 impl Default for ShapeGraspOptions {
     fn default() -> Self {
         Self {
             depth: 0.02,
             turns: 8,
-            tip: None,
             floor: None,
-            overlap: 0.01,
             along: 0.0,
             tilt: 0.0,
         }
@@ -2116,29 +2109,23 @@ impl Default for ShapeGraspOptions {
 /// line where `tilt` is above 0. With a `floor`, the object's pose places it: pass a world's
 /// obstacle as it stands. An `Error::Input` saying why where no grasp fits: the
 /// object is wider than the gripper grasps every way, or every grasp would take the open fingers
-/// below the floor or hold less than `overlap` of them.
+/// below the floor or hold less than 1 cm of them.
 pub fn grasps(object: &Obstacle, gripper: &Gripper, o: &ShapeGraspOptions) -> Result<Vec<Pose>> {
-    let tip = o.tip.unwrap_or_else(|| gripper.tip());
+    let tip = gripper.tip();
     ensure_input!(
-        o.depth >= 0.0
-            && o.turns > 0
-            && o.tip.is_none_or(f32::is_finite)
-            && o.overlap > 0.0
-            && o.overlap.is_finite(),
-        "grasps need a depth of at least 0, a turn, a finite tip and a finite positive overlap, got {} m, {}, {} m and {} m",
+        o.depth >= 0.0 && o.turns > 0,
+        "grasps need a depth of at least 0 and a turn, got {} m and {}",
         o.depth,
-        o.turns,
-        tip,
-        o.overlap
+        o.turns
     );
     let (capacity, open) = (gripper.capacity(), gripper.opening());
     if let Some(floor) = o.floor {
         ensure_input!(floor.is_finite(), "the floor must be finite, got {floor}");
-        // Only the gripper's can be infinite: `Robot::tip` of a hand without spheres.
+        // Infinite for a hand without spheres (`Robot::tip`).
         ensure_input!(
             tip.is_finite(),
             "grasps over a floor need how far the fingertips reach past the frame, got {tip} m: \
-             hand {} has no spheres, so give the options a tip",
+             hand {} has no spheres",
             gripper.hand().0
         );
     }
@@ -2174,7 +2161,7 @@ pub fn grasps(object: &Obstacle, gripper: &Gripper, o: &ShapeGraspOptions) -> Re
     };
     // The hand's z axis along `toward`, its fingers closing along `closing`, `depth` in from a
     // surface `surface` from the frame's origin and `shift` along it, or less deep where that takes
-    // the frame or an open finger below the floor; none where that leaves less than `overlap` of
+    // the frame or an open finger below the floor; none where that leaves less than `OVERLAP` of
     // the fingers in the object. Turned by `turn` about `closing` through the frame's origin, as
     // deep as with no floor, or none where the floor leaves it out.
     let mut fitting = 0;
@@ -2218,7 +2205,7 @@ pub fn grasps(object: &Obstacle, gripper: &Gripper, o: &ShapeGraspOptions) -> Re
                     }
                 }
             }
-            let shallow = from_above && depth + tip < o.overlap;
+            let shallow = from_above && depth + tip < OVERLAP;
             let lowest = points
                 .iter()
                 .map(|&p| height(depth, p))
@@ -2320,11 +2307,11 @@ pub fn grasps(object: &Obstacle, gripper: &Gripper, o: &ShapeGraspOptions) -> Re
                 capacity * 100.0
             )
         } else {
-            // Turned grasps are not drawn back, so `overlap` leaves none of them out.
+            // Turned grasps are not drawn back, so `OVERLAP` leaves none of them out.
             let (turned, short) = if o.tilt == 0.0 {
                 let short = format!(
                     ", or hold less than {:.1} cm of the fingers",
-                    o.overlap * 100.0
+                    OVERLAP * 100.0
                 );
                 (String::new(), short)
             } else {
@@ -3075,8 +3062,11 @@ pub(crate) fn fingers(robot: &Robot, hand: Hand) -> Vec<&str> {
 }
 
 /// What `task`'s grasp `index` leaves the hand holding, with the second hand of a pick by two at
-/// its grasp of the pair.
-fn held(task: &Pick, worlds: &Worlds, index: usize, spheres: SphereOptions) -> Held {
+/// its grasp of the pair. Its spheres ([`Held::spheres`]) are fitted at [`SphereOptions`]'
+/// defaults, as a moving turn's are: all of it, within 5 mm of it, however many spheres that
+/// takes. The returned hold keeps them for a place, whose own `Held::spheres` may fit it closer to
+/// narrow walls.
+fn held(task: &Pick, worlds: &Worlds, index: usize) -> Held {
     let world = &worlds[task.world.0];
     let part = &world[task.object];
     // A grasp of the part as one of what is carried.
@@ -3108,7 +3098,7 @@ fn held(task: &Pick, worlds: &Worlds, index: usize, spheres: SphereOptions) -> H
         hand: task.hand,
         object: shape.placed(Pose::IDENTITY).bare(),
         grasp: carried(task.grasps[index].pose),
-        spheres,
+        spheres: SphereOptions::default(),
         payload: task.payload,
     }
 }
@@ -3138,7 +3128,6 @@ pub(crate) fn check_poses<'a>(
 }
 
 pub(crate) fn check_options(o: &TaskOptions) -> Result<()> {
-    o.held_spheres.check().map_err(crate::Error::Input)?;
     ensure_input!(
         o.tool_speed.is_none_or(|speed| speed > 0.0),
         "the tool speed must be positive, got {:?}",
@@ -3853,7 +3842,8 @@ fn articulated(
                         .placed(Pose::IDENTITY)
                         .bare(),
                     grasp: t.grasps[c.index].pose,
-                    spheres: o.held_spheres,
+                    // As a pick's (`held`).
+                    spheres: SphereOptions::default(),
                     payload: None,
                 };
                 grips.push((held, vec![i]));

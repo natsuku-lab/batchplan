@@ -24,6 +24,8 @@ const SPACING: f32 = 0.002;
 const TOUCHING: f32 = 0.002;
 /// What every point that is not the support's keeps from a rest or a fall (meters).
 const CLEARANCE: f32 = 0.01;
+/// How far a rest's weight must be able to tip, any way, with its contacts still holding it.
+const TIPPING: f32 = 5f32.to_radians();
 
 /// Whether two rests are the same but for their cost.
 fn alike(a: &Rest, b: &Rest) -> bool {
@@ -194,7 +196,7 @@ fn a_box_rests_upright_on_a_table_at_each_of_its_own_turns() {
     let o = RestOptions::default();
     let found = rests(&a_box(), &table(), &o);
     assert!(!found.is_empty());
-    let lean = HALF.z * o.tipping.tan();
+    let lean = HALF.z * TIPPING.tan();
     for r in &found {
         // On the table, upright, its middle over the table by what it tips before it falls.
         assert!((r.pose.position.z - HALF.z).abs() < 1e-4, "{r:?}");
@@ -203,7 +205,7 @@ fn a_box_rests_upright_on_a_table_at_each_of_its_own_turns() {
             r.pose.position.truncate().abs().max_element() <= 0.15 - lean + 1e-4,
             "{r:?}"
         );
-        assert!(r.tipping >= o.tipping && r.support.len() >= 3, "{r:?}");
+        assert!(r.tipping >= TIPPING && r.support.len() >= 3, "{r:?}");
         for c in &r.support {
             assert!(
                 c.z.abs() < 1e-6 && distance(&a_box(), r, *c).abs() < 1e-4,
@@ -647,22 +649,18 @@ fn near_where_the_caller_would_have_it_the_spots_are_a_cell_apart() {
         }
     }
     let bowl = Obstacle::cylinder(Vec3::ZERO, 0.055, 0.025);
-    let o = RestOptions {
-        look_closer: false,
-        ..Default::default()
-    };
+    let o = RestOptions::default();
     let problem = RestProblem::new(bowl, 0);
-    let rests_with = |p: &RestProblem, s: &Surface, o: &RestOptions| {
+    let rests = |p: &RestProblem, s: &Surface| {
         rests_on(
             &device(),
             std::slice::from_ref(p),
             std::slice::from_ref(s),
-            o,
+            &o,
         )
         .unwrap()
         .remove(0)
     };
-    let rests = |p: &RestProblem, s: &Surface| rests_with(p, s, &o);
     let from_the_middle = |r: &Rest| r.pose.position.truncate().length();
     let plain = rests(&problem, &plate);
     assert!(plain.iter().all(|r| from_the_middle(r) > 0.01));
@@ -708,34 +706,22 @@ fn near_where_the_caller_would_have_it_the_spots_are_a_cell_apart() {
         false,
     );
     // Near a point off the plate, as far off as may be, none of the point's own spots is over
-    // it: nothing more is tried. Looking closer, what is looked at closer is about the one spot
-    // where the bowl nearly rests nearest the point: every rest it had without, and those more
-    // within a spacing of one spot.
-    let closer = RestOptions {
-        look_closer: true,
-        ..o
-    };
+    // it: what is looked at closer is about the one spot where the bowl nearly rests nearest the
+    // point: every rest it had without, and those more within a spacing of one spot.
     for far in [0.5f32, 1e7, f32::MAX] {
         let off = RestProblem {
             near: Some(Vec3::new(far, 0.5, 0.0)),
             ..problem.clone()
         };
-        // The same rests as without it, but for their order and cost.
-        let own = rests(&off, &plate);
-        assert_eq!(own.len(), plain.len(), "{far}");
-        assert!(
-            plain.iter().all(|r| own.iter().any(|f| alike(f, r))),
-            "{far}"
-        );
+        let found = rests(&off, &plate);
         nearest_first(
-            &own,
+            &found,
             &plain,
             off.near.unwrap(),
             |r| (r.pose, r.cost),
             alike,
-            true,
+            false,
         );
-        let found = rests_with(&off, &plate, &closer);
         for r in &plain {
             assert!(found.iter().any(|f| alike(f, r)), "lost near {far}: {r:?}");
         }
@@ -807,7 +793,7 @@ fn near_where_the_caller_would_have_it_the_spots_are_a_cell_apart() {
         ..problem
     };
     let cornered = rests(&corner, &plate);
-    assert_eq!(cornered.len(), plain.len());
+    assert!(plain.iter().all(|r| cornered.iter().any(|f| alike(f, r))));
     assert!(
         cornered.iter().all(|r| r.cost == f32::MAX),
         "{:?}",
@@ -845,9 +831,8 @@ fn near_where_the_caller_would_have_it_the_spots_are_a_cell_apart() {
 
 #[test]
 fn an_object_hangs_past_an_edge_only_as_far_as_it_stands() {
-    // Tipping 5 degrees about the edge before falling, the box's middle stays 2.2 mm in from it;
-    // asked to tip 20 degrees, 9.1 mm. The table's side is seen too, and nothing that rests is
-    // tilted over the edge.
+    // Tipping 5 degrees about the edge before falling, the box's middle stays 2.2 mm in from it.
+    // The table's side is seen too, and nothing that rests is tilted over the edge.
     let mut edged = table();
     let side = [Vec3::Y, Vec3::Z];
     face(
@@ -858,40 +843,33 @@ fn an_object_hangs_past_an_edge_only_as_far_as_it_stands() {
         true,
         &mut edged,
     );
-    for degrees in [5.0f32, 20.0] {
-        let o = RestOptions {
-            tipping: degrees.to_radians(),
-            turns: 1,
-            spacing: 0.002,
-            ..Default::default()
-        };
-        let found = rests(&a_box(), &edged, &o);
-        assert!(found.iter().all(|r| up(r).z > 0.9999));
-        let inset = HALF.z * o.tipping.tan();
-        let farthest = found
-            .iter()
-            .map(|r| r.pose.position.x)
-            .fold(f32::MIN, f32::max);
-        assert!(farthest <= 0.15 - inset + 1e-4, "{degrees}: {farthest}");
-        assert!(
-            farthest > 0.15 - inset - o.spacing - 1e-4,
-            "{degrees}: {farthest}"
-        );
-        // Over the edge, how far it tips is how far in its middle is, where that is short of
-        // where the friction gives out, 26 degrees and more: there it would slide.
-        let over = found.iter().filter(|r| {
-            let past = 0.15 - r.pose.position.x;
-            past.atan2(HALF.z) < 26f32.to_radians() && r.pose.position.y.abs() < 0.1
-        });
-        let mut checked = 0;
-        for r in over {
-            let past = 0.15 - r.pose.position.x;
-            assert!((r.tipping - past.atan2(HALF.z)).abs() < 1e-3, "{r:?}");
-            assert!(r.tipping <= 0.5f32.atan() + 1e-4, "{r:?}");
-            checked += 1;
-        }
-        assert!(checked > 0);
+    let o = RestOptions {
+        turns: 1,
+        spacing: 0.002,
+    };
+    let found = rests(&a_box(), &edged, &o);
+    assert!(found.iter().all(|r| up(r).z > 0.9999));
+    let inset = HALF.z * TIPPING.tan();
+    let farthest = found
+        .iter()
+        .map(|r| r.pose.position.x)
+        .fold(f32::MIN, f32::max);
+    assert!(farthest <= 0.15 - inset + 1e-4, "{farthest}");
+    assert!(farthest > 0.15 - inset - o.spacing - 1e-4, "{farthest}");
+    // Over the edge, how far it tips is how far in its middle is, where that is short of where
+    // the friction gives out, 26 degrees and more: there it would slide.
+    let over = found.iter().filter(|r| {
+        let past = 0.15 - r.pose.position.x;
+        past.atan2(HALF.z) < 26f32.to_radians() && r.pose.position.y.abs() < 0.1
+    });
+    let mut checked = 0;
+    for r in over {
+        let past = 0.15 - r.pose.position.x;
+        assert!((r.tipping - past.atan2(HALF.z)).abs() < 1e-3, "{r:?}");
+        assert!(r.tipping <= 0.5f32.atan() + 1e-4, "{r:?}");
+        checked += 1;
     }
+    assert!(checked > 0);
 }
 
 #[test]
@@ -1108,13 +1086,10 @@ fn a_slope_steeper_than_the_friction_holds_nothing_without_a_stop() {
             found.first()
         );
     }
-    // The friction holds it to within a degree of its angle, 26.6: at 26 and not at 27, asked to
-    // tip no further. Asked to tip 5 degrees, not at 24.
-    let barely = RestOptions { tipping: 0.0, ..o };
-    assert!(rests_turned(&tile, lying_on(26.0), &slope(26.0, false), &barely).len() > 50);
-    assert!(rests_turned(&tile, lying_on(27.0), &slope(27.0, false), &barely).is_empty());
-    assert!(rests_turned(&tile, lying_on(24.0), &slope(24.0, false), &barely).len() > 50);
-    assert!(rests_turned(&tile, lying_on(24.0), &slope(24.0, false), &o).is_empty());
+    // The friction holds it to within a degree of its angle, 26.6, less the 5 degrees it must tip
+    // by: at 21 and not at 22.
+    assert!(rests_turned(&tile, lying_on(21.0), &slope(21.0, false), &o).len() > 50);
+    assert!(rests_turned(&tile, lying_on(22.0), &slope(22.0, false), &o).is_empty());
     // Under the friction, the noisy slope holds the tile, and a lip holds it on the steep one.
     assert!(rests_turned(&tile, lying_on(20.0), &noisy(20.0), &o).len() > 50);
     let fine = RestOptions {
@@ -1209,7 +1184,7 @@ fn a_bottle_laid_on_the_cabinet_may_lie_against_the_side_of_the_rack_beside_it()
         }
         if r.support.iter().any(on_the_rack) && r.support.iter().any(on_the_cabinet) {
             against += 1;
-            assert!(r.tipping >= o.tipping, "{r:?}");
+            assert!(r.tipping >= TIPPING, "{r:?}");
         }
     }
     assert!(
@@ -1229,70 +1204,42 @@ fn board_read_at_a_slant() -> Surface {
 }
 
 #[test]
-fn a_support_seen_from_above_holds_whatever_its_normals_say_where_asked() {
-    // The board read at a slant. With the option, where the camera's place is known its normals
-    // that face down are the board's top, and the box rests where it does not when that place is
-    // not known; without it they block as any point that faces down does, the place known or not.
+fn a_support_seen_from_above_holds_whatever_its_normals_say() {
+    // The board read at a slant. Where the camera's place is known its normals that face down are
+    // the board's top, and the box rests where it does not when that place is not known.
     let s = board_read_at_a_slant();
     let down = (0..s.points.len()).filter(|&k| s.object[k] && s.normals[k].z < -0.5);
     assert!(down.count() > 20);
-    let o = RestOptions {
-        seen_from_above_holds: false,
-        ..Default::default()
-    };
-    let above = RestOptions {
-        seen_from_above_holds: true,
-        ..o
-    };
-    let known = rests(&a_box(), &s, &above);
+    let o = RestOptions::default();
+    let known = rests(&a_box(), &s, &o);
     let mut unknown = s.clone();
     unknown.seen_from.clear();
-    let without = rests(&a_box(), &unknown, &above);
+    let without = rests(&a_box(), &unknown, &o);
     assert!(
         known.len() > without.len() + 100,
         "{} with where it was seen from, {} without",
         known.len(),
         without.len()
     );
-    assert_eq!(rests(&a_box(), &s, &o), without);
-    assert_eq!(rests(&a_box(), &unknown, &o), without);
-    // A shelf seen from below holds nothing up, its place known or not, asked for or not: seen
-    // from a meter off, its points lie about one to a cell, each the highest of its own.
+    // A shelf seen from below holds nothing up, its place known or not: seen from a meter off,
+    // its points lie about one to a cell, each the highest of its own.
     let shelf = Obstacle::cuboid(Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.1, 0.1, 0.01));
     let from_below = Vec3::new(0.1, 0.0, 0.05);
     let mut under = seen(&[shelf], &[0], from_below, Vec3::new(0.0, 0.0, 1.0));
     assert!(under.points.len() > 1000);
     assert!(under.normals.iter().all(|n| n.z < -0.5));
-    for options in [&o, &above] {
-        assert!(rests(&a_box(), &under, options).is_empty());
-    }
+    assert!(rests(&a_box(), &under, &o).is_empty());
     under.seen_from.fill(Vec3::INFINITY);
-    for options in [&o, &above] {
-        assert!(rests(&a_box(), &under, options).is_empty());
-    }
-    // Why a box asked to tip 40 degrees has no rest on a table whose every normal faces down,
-    // seen from above, follows the option as its search does: with it, it is held and tips;
-    // without it nothing holds it up.
+    assert!(rests(&a_box(), &under, &o).is_empty());
+    // A table whose every normal faces down holds nothing up, but seen from above.
     let mut flipped = table();
     flipped.normals.fill(-Vec3::Z);
-    flipped.seen_from = vec![Vec3::new(0.0, 0.0, 0.5); flipped.points.len()];
-    let steep = |o: &RestOptions| RestOptions {
-        tipping: 40f32.to_radians(),
-        ..*o
-    };
-    let problem = RestProblem::new(a_box(), 0);
-    assert!(matches!(
-        failure(&problem, &flipped, &steep(&above)),
-        Some(RestFailure::Tips { .. })
-    ));
-    assert_eq!(
-        failure(&problem, &flipped, &steep(&o)),
-        Some(RestFailure::Unsupported)
-    );
-    assert!(!rests(&a_box(), &flipped, &above).is_empty());
     assert!(rests(&a_box(), &flipped, &o).is_empty());
-    // Without normals, a support is taken as it comes.
+    flipped.seen_from = vec![Vec3::new(0.0, 0.0, 0.5); flipped.points.len()];
+    assert!(!rests(&a_box(), &flipped, &o).is_empty());
+    // Without normals, or where it was seen from, a support is taken as it comes.
     flipped.normals.fill(Vec3::ZERO);
+    flipped.seen_from.clear();
     assert!(!rests(&a_box(), &flipped, &o).is_empty());
 }
 
@@ -1367,49 +1314,41 @@ fn rests_do_not_depend_on_the_threads_the_batch_or_the_device() {
         Err(e) if std::env::var("BATCHPLAN_REQUIRE_GPU").is_err() => eprintln!("skipping GPU: {e}"),
         Err(e) => panic!("no GPU: {e}"),
     }
-    // By default, and with neither option.
-    let neither = RestOptions {
-        look_closer: false,
-        seen_from_above_holds: false,
-        ..o
-    };
-    for o in [o, neither] {
-        let alone: Vec<Vec<Rest>> = problems
+    let alone: Vec<Vec<Rest>> = problems
+        .iter()
+        .map(|p| {
+            let problem = RestProblem {
+                surface: 0,
+                ..p.clone()
+            };
+            let s = std::slice::from_ref(&surfaces[p.surface]);
+            rests_on(&devices[0], &[problem], s, &o).unwrap().remove(0)
+        })
+        .collect();
+    assert!(alone[0].len() > 100 && !alone[1].is_empty() && alone[2].is_empty());
+    assert!(!alone[3].is_empty() && !alone[4].is_empty());
+    assert!(!alone[5].is_empty() && !alone[6].is_empty());
+    assert!(alone[7].len() > alone[0].len());
+    for device in &devices {
+        // Sharing surfaces, and each with a surface of its own.
+        let together = rests_on(device, &problems, &surfaces, &o).unwrap();
+        assert_eq!(together, alone, "{}", device.name());
+        let own: Vec<Surface> = problems
             .iter()
-            .map(|p| {
-                let problem = RestProblem {
-                    surface: 0,
-                    ..p.clone()
-                };
-                let s = std::slice::from_ref(&surfaces[p.surface]);
-                rests_on(&devices[0], &[problem], s, &o).unwrap().remove(0)
+            .map(|p| surfaces[p.surface].clone())
+            .collect();
+        let apart: Vec<RestProblem> = (0..problems.len())
+            .map(|k| RestProblem {
+                surface: k,
+                ..problems[k].clone()
             })
             .collect();
-        assert!(alone[0].len() > 100 && !alone[1].is_empty() && alone[2].is_empty());
-        assert!(!alone[3].is_empty() && !alone[4].is_empty());
-        assert!(!alone[5].is_empty() && !alone[6].is_empty());
-        assert!(alone[7].len() > alone[0].len());
-        for device in &devices {
-            // Sharing surfaces, and each with a surface of its own.
-            let together = rests_on(device, &problems, &surfaces, &o).unwrap();
-            assert_eq!(together, alone, "{} {o:?}", device.name());
-            let own: Vec<Surface> = problems
-                .iter()
-                .map(|p| surfaces[p.surface].clone())
-                .collect();
-            let apart: Vec<RestProblem> = (0..problems.len())
-                .map(|k| RestProblem {
-                    surface: k,
-                    ..problems[k].clone()
-                })
-                .collect();
-            assert_eq!(
-                rests_on(device, &apart, &own, &o).unwrap(),
-                alone,
-                "{} {o:?}",
-                device.name()
-            );
-        }
+        assert_eq!(
+            rests_on(device, &apart, &own, &o).unwrap(),
+            alone,
+            "{}",
+            device.name()
+        );
     }
 }
 
@@ -1920,7 +1859,6 @@ fn every_rest_on_a_rack_holds_by_force_and_torque() {
     let fine = RestOptions {
         turns: 1,
         spacing: 0.002,
-        ..o
     };
     let found = rests_turned(&bottle, lying_on(30.0) * laid, &rack, &fine);
     assert!(found.len() >= 10, "{}", found.len());
@@ -1979,7 +1917,6 @@ fn a_wall_at_the_foot_of_a_steep_slope_holds_what_lies_against_it_whatever_its_h
             let o = RestOptions {
                 turns: 1,
                 spacing: 0.002,
-                ..Default::default()
             };
             let found = rests_turned(&tile, lying_on(35.0), &s, &o);
             assert!(!found.is_empty(), "wall {height} m: none");
@@ -2388,35 +2325,26 @@ fn falls_do_not_depend_on_the_threads_the_batch_or_the_device() {
         Err(e) if std::env::var("BATCHPLAN_REQUIRE_GPU").is_err() => eprintln!("skipping GPU: {e}"),
         Err(e) => panic!("no GPU: {e}"),
     }
-    // Without looking closer and with it, which finds the box in the bowl.
-    for look_closer in [false, true] {
-        let o = RestOptions {
-            look_closer,
-            ..Default::default()
-        };
-        let alone: Vec<Vec<Fall>> = problems
-            .iter()
-            .map(|p| {
-                let problem = RestProblem {
-                    surface: 0,
-                    ..p.clone()
-                };
-                let s = std::slice::from_ref(&surfaces[p.surface]);
-                falls_into(&one, &[problem], s, &o).unwrap().remove(0)
-            })
-            .collect();
-        assert!(!alone[0].is_empty() && !alone[1].is_empty() && alone[2].is_empty());
-        assert!(!alone[3].is_empty());
-        assert!(
-            alone[4..]
-                .iter()
-                .all(|found| found.is_empty() != look_closer)
-        );
-        let each = std::iter::once(&one).chain(&devices);
-        for device in each {
-            let together = falls_into(device, &problems, &surfaces, &o).unwrap();
-            assert_eq!(together, alone, "{} {o:?}", device.name());
-        }
+    // Looking closer, which finds the box in the bowl.
+    let o = RestOptions::default();
+    let alone: Vec<Vec<Fall>> = problems
+        .iter()
+        .map(|p| {
+            let problem = RestProblem {
+                surface: 0,
+                ..p.clone()
+            };
+            let s = std::slice::from_ref(&surfaces[p.surface]);
+            falls_into(&one, &[problem], s, &o).unwrap().remove(0)
+        })
+        .collect();
+    assert!(!alone[0].is_empty() && !alone[1].is_empty() && alone[2].is_empty());
+    assert!(!alone[3].is_empty());
+    assert!(alone[4..].iter().all(|found| !found.is_empty()));
+    let each = std::iter::once(&one).chain(&devices);
+    for device in each {
+        let together = falls_into(device, &problems, &surfaces, &o).unwrap();
+        assert_eq!(together, alone, "{}", device.name());
     }
 }
 
@@ -2510,20 +2438,13 @@ fn a_box_that_barely_fits_into_a_bowl_falls_in_where_it_is_looked_at_closer() {
     // lands its middle's height under the rim only within about 3 mm of the axis. The axis lies
     // as far from the spots as a place can, 7 mm from the four around it, and where they are
     // the box lands 2 to 6 mm too high: the spots miss it.
-    let o = RestOptions {
-        look_closer: false,
-        ..Default::default()
-    };
+    let o = RestOptions::default();
     let s = bowl(Vec2::ZERO, 0.015);
     let cheese = Obstacle::cuboid(Vec3::ZERO, CHEESE);
-    assert!(falls(&cheese, &s, &o).is_empty());
     // Looking closer about the spot where it lands the deepest under the rim finds it, at every
-    // turn, over the axis first, on the lattice of the support's cells.
-    let closer = RestOptions {
-        look_closer: true,
-        ..o
-    };
-    let found = falls(&cheese, &s, &closer);
+    // turn, over the axis first, on the lattice of the support's cells, which no spot is on: half
+    // a spacing from the lattice's origin, 2.5 cells.
+    let found = falls(&cheese, &s, &o);
     into_the_bowl(&found, CHEESE, &s);
     let firsts = first_at_each_turn(&found);
     assert_eq!(firsts.len(), 8, "{found:?}");
@@ -2536,7 +2457,7 @@ fn a_box_that_barely_fits_into_a_bowl_falls_in_where_it_is_looked_at_closer() {
     }
     // Pointed at the axis, it looks closer about it, at every turn, and finds those and more:
     // the spot it looked about before lies 7 mm off the axis, so a spacing about it leaves out
-    // some of where the box is held in. Without looking closer, the point is not read.
+    // some of where the box is held in.
     let pointed = RestProblem {
         near: Some(Vec3::new(0.0, 0.0, 0.3)),
         ..RestProblem::new(cheese, 0)
@@ -2548,8 +2469,7 @@ fn a_box_that_barely_fits_into_a_bowl_falls_in_where_it_is_looked_at_closer() {
             .unwrap()
             .remove(0)
     };
-    assert!(near(&o).is_empty());
-    let there = near(&closer);
+    let there = near(&o);
     into_the_bowl(&there, CHEESE, &s);
     assert!(
         there.len() > found.len(),
@@ -2575,7 +2495,7 @@ fn a_box_that_barely_fits_into_a_bowl_falls_in_where_it_is_looked_at_closer() {
     // box in: a closer spot there is the same place, which comes once.
     let fine = RestOptions {
         spacing: 0.004,
-        ..closer
+        ..o
     };
     let found = near(&fine);
     let on_the_grid = |f: &Fall| {
@@ -2777,7 +2697,7 @@ fn against_the_lip(found: &[Rest], rack: &Surface, near: Option<Vec2>, o: &RestO
     let mut places = HashSet::new();
     for r in found {
         assert!(holds(&bottle(), r, rack), "{r:?}");
-        assert!(r.tipping >= o.tipping, "{r:?}");
+        assert!(r.tipping >= TIPPING, "{r:?}");
         assert!(up(r).z > 0.9999, "{r:?}");
         assert!(!on_the_grid(r, o), "{r:?}");
         let on = |origin: Vec2| {
@@ -2810,19 +2730,14 @@ fn an_upright_bottle_is_found_against_the_lip_about_where_it_nearly_rests() {
     // middle far enough in from the lip's edge to tip 5 degrees: a strip 2 mm deep between the
     // rows of the grid a centimeter apart, which find no rest. On the lip's top it nearly rests,
     // and about the spot there nearest the middle of the support the spots set closer find the
-    // strip, as far along the lip as the spacing each way. The rack lies 3.3 cm along x, so that
-    // the middle of the support is not the frame's origin. Without looking closer, it has none.
+    // strip, as far along the lip as the spacing each way, none on a spot of the grid. The rack
+    // lies 3.3 cm along x, so that the middle of the support is not the frame's origin.
     let o = RestOptions::default();
     let along = 0.033;
     let mut rack = slope(30.0, true);
     for p in &mut rack.points {
         p.x += along;
     }
-    let spots = RestOptions {
-        look_closer: false,
-        ..o
-    };
-    assert!(rests(&bottle(), &rack, &spots).is_empty());
     let found = rests(&bottle(), &rack, &o);
     assert!(!found.is_empty());
     against_the_lip(&found, &rack, None, &o);
@@ -2846,13 +2761,8 @@ fn an_upright_bottle_is_found_against_the_lip_about_where_it_nearly_rests() {
 fn near_where_the_caller_points_the_bottle_is_found_against_the_lip() {
     // Told where it would have the bottle, the search looks closer about the spot where it nearly
     // rests nearest that point: along the lip where the caller points, and below a point far up
-    // the slope, as a harness gives the middle of the rack's top. Without looking closer, only
-    // the point's own spots find it: within a spacing of the point, and none far up the slope.
+    // the slope, as a harness gives the middle of the rack's top.
     let o = RestOptions::default();
-    let spots = RestOptions {
-        look_closer: false,
-        ..o
-    };
     let rack = slope(30.0, true);
     let foot = 0.1 * 30f32.to_radians().cos();
     // At the lip, on the lattice of the support's cells and a tenth of a millimeter off it too,
@@ -2873,10 +2783,6 @@ fn near_where_the_caller_points_the_bottle_is_found_against_the_lip() {
         };
         let racks = std::slice::from_ref(&rack);
         let near = std::slice::from_ref(&near);
-        let own = rests_on(&device(), near, racks, &spots).unwrap().remove(0);
-        let beside = |r: &Rest| r.pose.position.truncate().distance(point) <= o.spacing + 1e-6;
-        assert!(own.iter().all(beside), "near {point}: {own:?}");
-        assert_eq!(own.is_empty(), point.y < foot, "near {point}");
         let found = rests_on(&device(), near, racks, &o).unwrap().remove(0);
         assert!(!found.is_empty(), "near {point}");
         against_the_lip(&found, &rack, Some(point), &o);
@@ -2901,7 +2807,7 @@ fn near_where_the_caller_points_the_bottle_is_found_against_the_lip() {
     // The rack turned half a degree, where a spot of the grid meets the strip: the grid finds
     // that place, and with nothing pointed at nothing more is looked for; pointed far up the
     // slope at the other end of the lip, the place below the point is found too, looking closer,
-    // and without it nothing more.
+    // with every rest the grid found in their order where as near.
     let turn = Quat::from_rotation_z(0.5f32.to_radians());
     let mut turned = slope(30.0, true);
     for p in &mut turned.points {
@@ -2932,14 +2838,9 @@ fn near_where_the_caller_points_the_bottle_is_found_against_the_lip() {
         std::slice::from_ref(&up_there),
         std::slice::from_ref(&turned),
     );
-    let own = rests_on(&device(), up_there, racks, &spots)
-        .unwrap()
-        .remove(0);
     let point = up_there[0].near.unwrap();
-    assert_eq!(own.len(), plain.len());
-    assert!(plain.iter().all(|r| own.iter().any(|f| alike(f, r))));
-    nearest_first(&own, &plain, point, |r| (r.pose, r.cost), alike, true);
     let found = rests_on(&device(), up_there, racks, &o).unwrap().remove(0);
+    nearest_first(&found, &plain, point, |r| (r.pose, r.cost), alike, true);
     let below = found
         .iter()
         .filter(|r| (r.pose.position.x - x).abs() <= o.spacing + TOUCHING && !on_the_grid(r, &o));
@@ -2978,13 +2879,9 @@ fn cluttered(flagged: bool) -> Surface {
 
 #[test]
 fn on_a_table_every_rest_stands_on_a_spot_of_the_grid() {
-    // Where a box or a can rests at a spot, and no place is pointed at, nothing is set closer,
-    // looking closer or not: as many rests as the grid alone found, each on a spot of it.
-    let closer = RestOptions::default();
-    let spots = RestOptions {
-        look_closer: false,
-        ..closer
-    };
+    // Where a box or a can rests at a spot, and no place is pointed at, nothing is set closer:
+    // each rest stands on a spot of the grid, and none on the lattice of cells set closer.
+    let o = RestOptions::default();
     let can = Obstacle::cylinder(Vec3::ZERO, 0.03, 0.05);
     let tall = Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.02, 0.02, 0.1));
     let scenes = [
@@ -2994,10 +2891,9 @@ fn on_a_table_every_rest_stands_on_a_spot_of_the_grid() {
     ];
     for (k, (s, objects)) in scenes.iter().enumerate() {
         for object in objects {
-            let found = rests(object, s, &closer);
+            let found = rests(object, s, &o);
             assert!(found.len() > 1000, "scene {k}: {object:?}: {}", found.len());
-            assert!(found.iter().all(|r| on_the_grid(r, &closer)), "scene {k}");
-            assert_eq!(rests(object, s, &spots), found);
+            assert!(found.iter().all(|r| on_the_grid(r, &o)), "scene {k}");
         }
     }
 }
@@ -3108,66 +3004,29 @@ fn a_problem_without_rests_says_how_near_the_search_came() {
     );
 
     // A box 20 cm tall on a post 1.5 cm across: held upright and tipping, as far as its middle
-    // is in from the post's edge allows, the steadiest of all; its support the post's top.
-    // Looking closer, the spots set closer about the spot nearest the post's middle find it near
-    // the middle; without, it stands on a spot of the grid, 5 mm off the middle each way.
-    let spots = RestOptions {
-        look_closer: false,
-        ..o
-    };
-    for options in [&o, &spots] {
-        let Some(RestFailure::Tips {
-            pose,
-            support,
-            tipping,
-            blocked,
-        }) = failure(&RestProblem::new(tall.clone(), 0), &post(0.0075), options)
-        else {
-            panic!("not tipping");
-        };
-        let inset = 0.0075 - pose.position.truncate().abs().max_element();
-        assert!(
-            (tipping - inset.atan2(0.1)).abs() < 0.5f32.to_radians(),
-            "{tipping} at {pose:?}"
-        );
-        let steadiest = if options.look_closer {
-            inset > 0.007
-        } else {
-            (pose.position.truncate().abs() - 0.005).abs().max_element() < 1e-6
-        };
-        assert!(tipping < o.tipping && steadiest, "{tipping} at {pose:?}");
-        assert!(blocked.is_none());
-        assert!(support.len() >= 3);
-        for c in &support {
-            assert!(c.z.abs() < 1e-6 && c.truncate().abs().max_element() <= 0.0075 + 1e-6);
-        }
-    }
-
-    // The bottle against the rack's lip, its rim on the slope and its bottom on the lip, asked to
-    // tip 10 degrees: it tips, as far as the steadiest of its rests asked for 5 does, found as a
-    // rest's is, looking closer.
-    let rack = slope(30.0, true);
-    let steadiest = rests(&bottle(), &rack, &o)
-        .iter()
-        .map(|r| r.tipping)
-        .fold(0.0, f32::max);
-    let steadier = RestOptions {
-        tipping: 10f32.to_radians(),
-        ..o
-    };
-    assert!(
-        steadiest > o.tipping && steadiest < steadier.tipping,
-        "{steadiest}"
-    );
-    let Some(RestFailure::Tips { tipping, .. }) =
-        failure(&RestProblem::new(bottle(), 0), &rack, &steadier)
+    // is in from the post's edge allows, the steadiest of all; its support the post's top. The
+    // spots set closer about the spot nearest the post's middle find it near the middle, where on
+    // a spot of the grid it would stand 5 mm off the middle each way.
+    let Some(RestFailure::Tips {
+        pose,
+        support,
+        tipping,
+        blocked,
+    }) = failure(&RestProblem::new(tall.clone(), 0), &post(0.0075), &o)
     else {
-        panic!("not tipping against the lip");
+        panic!("not tipping");
     };
+    let inset = 0.0075 - pose.position.truncate().abs().max_element();
     assert!(
-        (tipping - steadiest).abs() < 0.5f32.to_radians(),
-        "{tipping}, {steadiest}"
+        (tipping - inset.atan2(0.1)).abs() < 0.5f32.to_radians(),
+        "{tipping} at {pose:?}"
     );
+    assert!(tipping < TIPPING && inset > 0.007, "{tipping} at {pose:?}");
+    assert!(blocked.is_none());
+    assert!(support.len() >= 3);
+    for c in &support {
+        assert!(c.z.abs() < 1e-6 && c.truncate().abs().max_element() <= 0.0075 + 1e-6);
+    }
 
     // A table between walls that are not the support: it would rest, but for a wall within the
     // clearance; and the box 20 cm tall, which also tips at the table's edges, comes to that too.
@@ -3184,7 +3043,7 @@ fn a_problem_without_rests_says_how_near_the_search_came() {
             "{by:?} {rest:?}"
         );
         assert!(
-            rest.tipping >= o.tipping && rest.support.len() >= 3,
+            rest.tipping >= TIPPING && rest.support.len() >= 3,
             "{rest:?}"
         );
         assert!((rest.pose.position.z - object_half_height(&object)).abs() < 1e-4);
@@ -3231,34 +3090,27 @@ fn why_none_is_the_same_alone_in_a_batch_and_on_any_device_and_says_nothing_wher
         Err(e) => panic!("no GPU: {e}"),
     }
     let one = &devices[0];
-    // By default, which looks closer about the post's middle, and with neither option.
-    let neither = RestOptions {
-        look_closer: false,
-        seen_from_above_holds: false,
-        ..o
-    };
-    for o in [o, neither] {
-        let found = rests_on(one, &problems, &surfaces, &o).unwrap();
-        let alone: Vec<Option<RestFailure>> = (0..problems.len())
-            .map(|k| {
-                let s = std::slice::from_ref(&surfaces[problems[k].surface]);
-                let p = RestProblem {
-                    surface: 0,
-                    ..problems[k].clone()
-                };
-                let found = rests_on(one, std::slice::from_ref(&p), s, &o).unwrap();
-                rest_failures(one, &[p], s, &found, &o).unwrap().remove(0)
-            })
-            .collect();
-        assert!(alone[0].is_none());
-        assert!(matches!(alone[1], Some(RestFailure::Unheld { .. })));
-        assert!(matches!(alone[2], Some(RestFailure::Tips { .. })));
-        assert!(matches!(alone[3], Some(RestFailure::Blocked { .. })));
-        assert!(matches!(alone[4], Some(RestFailure::Blocked { .. })));
-        for device in &devices {
-            let together = rest_failures(device, &problems, &surfaces, &found, &o).unwrap();
-            assert_eq!(together, alone, "{} {o:?}", device.name());
-        }
+    // Looking closer about the post's middle.
+    let found = rests_on(one, &problems, &surfaces, &o).unwrap();
+    let alone: Vec<Option<RestFailure>> = (0..problems.len())
+        .map(|k| {
+            let s = std::slice::from_ref(&surfaces[problems[k].surface]);
+            let p = RestProblem {
+                surface: 0,
+                ..problems[k].clone()
+            };
+            let found = rests_on(one, std::slice::from_ref(&p), s, &o).unwrap();
+            rest_failures(one, &[p], s, &found, &o).unwrap().remove(0)
+        })
+        .collect();
+    assert!(alone[0].is_none());
+    assert!(matches!(alone[1], Some(RestFailure::Unheld { .. })));
+    assert!(matches!(alone[2], Some(RestFailure::Tips { .. })));
+    assert!(matches!(alone[3], Some(RestFailure::Blocked { .. })));
+    assert!(matches!(alone[4], Some(RestFailure::Blocked { .. })));
+    for device in &devices {
+        let together = rest_failures(device, &problems, &surfaces, &found, &o).unwrap();
+        assert_eq!(together, alone, "{}", device.name());
     }
     // Given no rests for a problem that has them, it says none either.
     let device = one;

@@ -558,7 +558,10 @@ fn something_else_between_the_fingers_leaves_a_grasp_out() {
     assert!(!found.is_empty() && found.len() < free.len());
     for g in &found {
         let off = (g.pose.position.z - 0.01).abs();
-        assert!(off > o.contact - SPACING, "the sheet is between: {g:?}");
+        assert!(
+            off > SurfaceGraspOptions::CONTACT - SPACING,
+            "the sheet is between: {g:?}"
+        );
     }
     let near_the_sheet = |g: &&Grasp| (g.pose.position.z - 0.01).abs() < 0.002;
     assert!(
@@ -1783,61 +1786,44 @@ fn met_past_the_patches(
     most
 }
 
-/// With `first_touch`, a grasp whose fingers meet the object before their patches comes after every
-/// one whose fingers meet it first there, and without it the same grasps come as before: closing
-/// level deep across the flared bowl's wall, seen from in front and over it as a robot's cameras
-/// see a bowl on a cabinet, the finger on the side the wall leans over meets the wall above its
-/// patch, a finger's length from the other contact, and the bowl turns in the hand as it is lifted
-/// (LIBERO's spatial task 9: the jaw read 8.7 mm at the close and 3.5 mm lifted, the bowl 15
-/// degrees over). Held to the bowl's true shape, its unseen outside too: within each turn of each
-/// lot, two seen sides and one, the grasps whose fingers meet the bowl more than two patches'
-/// radius past their own come after all whose fingers meet it no more than a surface's noise past,
-/// fingers that come in narrower swept from where they come in; and so of plates with a ledge
-/// beside one. From above still comes before a turn to either side: a hand turned 44 degrees about
-/// its closing line that closed cleanly on a bowl's rim came before every late grasp from above,
-/// and closed on nothing.
+/// A grasp whose fingers meet the object before their patches comes after every one of its turn
+/// whose fingers meet it first there: closing level deep across the flared bowl's wall, seen from
+/// in front and over it as a robot's cameras see a bowl on a cabinet, the finger on the side the
+/// wall leans over meets the wall above its patch, a finger's length from the other contact, and
+/// the bowl turns in the hand as it is lifted (LIBERO's spatial task 9: the jaw read 8.7 mm at the
+/// close and 3.5 mm lifted, the bowl 15 degrees over). Held to the bowl's true shape, its unseen
+/// outside too: within each turn of each lot, two seen sides and one, the grasps whose fingers meet
+/// the bowl more than two patches' radius past their own come after all whose fingers meet it no
+/// more than a surface's noise past, fingers that come in narrower swept from where they come in;
+/// and so of plates with a ledge beside one. From above still comes before a turn to either side:
+/// a hand turned 44 degrees about its closing line that closed cleanly on a bowl's rim came before
+/// every late grasp from above, and closed on nothing.
 #[test]
 fn grasps_whose_fingers_meet_the_object_before_their_patches_come_after_the_rest() {
     let seen = bowl_seen(THIN, &[FRONT, ABOVE]);
-    let o = SurfaceGraspOptions {
-        first_touch: true,
-        ..with_shell(0.08)
-    };
+    let o = with_shell(0.08);
     let rubber = pressing(2.0);
     let found = grasps_by(&seen, &rubber, &o);
-    // Without it, the same grasps in the order they came before, which puts some that meet the
-    // bowl past their patches before some that meet it there.
-    let plain = grasps_by(
-        &seen,
-        &rubber,
-        &SurfaceGraspOptions {
-            first_touch: false,
-            ..o
-        },
-    );
-    let sorted = |gs: &[Grasp]| {
-        let mut keys: Vec<_> = gs.iter().map(|g| format!("{g:?}")).collect();
-        keys.sort();
-        keys
-    };
-    assert_eq!(sorted(&found), sorted(&plain));
     let robot = common::panda().unwrap();
     let hand = robot.hand_spheres(Hand(0));
     let bowl = bowl_points(THIN);
-    let lots = first_touch_order(&plain, &hand, OPEN, &bowl, 0.0);
-    assert!(
-        lots.iter().any(|(_, lot)| lot.out_of_order.is_some()),
-        "{lots:?}"
-    );
-    // A late grasp comes before a clean one of a later turn too, which stays where it is: grasp
-    // for grasp, each lot's turns are those that came there without it.
-    assert!(
-        lots.iter().any(|(_, lot)| lot.late_before_a_later_turn),
-        "{lots:?}"
-    );
     let ordered = first_touch_order(&found, &hand, OPEN, &bowl, 0.0);
-    let turns = |lots: &[(bool, Lot); 2]| lots.each_ref().map(|(_, lot)| lot.steps.clone());
-    assert_eq!(turns(&ordered), turns(&lots), "from above before a turn");
+    // Turn by turn, from above first, where the closing line is not upright (one that is comes
+    // from above at every turn): a late grasp comes before a clean one of a later turn, which a
+    // sort of the whole lot would put ahead of it.
+    for one_sided in [false, true] {
+        let lot = found.iter().filter(|g| g.one_sided == one_sided);
+        let tilted = lot.filter(|g| (g.pose.rotation * Vec3::Y).z.abs() < 0.99);
+        let steps: Vec<usize> = tilted.map(steps_from_above).collect();
+        assert!(
+            steps.windows(2).all(|w| w[0] <= w[1]),
+            "one-sided {one_sided}: turns {steps:?}"
+        );
+    }
+    assert!(
+        ordered.iter().any(|(_, lot)| lot.late_before_a_later_turn),
+        "{ordered:?}"
+    );
     // Every grasp of two seen sides of this bowl closes onto its patches first; of one, level
     // grasps across the leaning wall are among the late. Fingers that may come in narrower are
     // swept from where they come in.
@@ -1877,7 +1863,7 @@ fn grasps_whose_fingers_meet_the_object_before_their_patches_come_after_the_rest
     );
     the_object(&mut ledged);
     let found = grasps_by(&ledged, &rubber, &o);
-    let cell = o.contact * 3f32.sqrt() / 2.0;
+    let cell = SurfaceGraspOptions::CONTACT * 3f32.sqrt() / 2.0;
     let [(_, both), (_, one)] = first_touch_order(&found, &hand, OPEN, &ledged.points, cell);
     assert!(
         both.clean > 0 && both.late > 0 && both.out_of_order.is_none() && one.clean + one.late == 0,
@@ -1889,8 +1875,7 @@ fn grasps_whose_fingers_meet_the_object_before_their_patches_come_after_the_rest
 /// their patches (`clean`), how many meet it more than two patches' radius past (`late`), how
 /// many level ones (`late_level`), of those less open than the hand, how many of each kind, the
 /// first late grasp that comes before a clean one of its own turn, with how far past each meets
-/// it (millimeters), whether a late grasp comes before a clean one of a later turn, and how many
-/// steps round its closing line each grasp's hand is turned from above (`steps`).
+/// it (millimeters), and whether a late grasp comes before a clean one of a later turn.
 #[derive(Debug)]
 struct Lot {
     clean: usize,
@@ -1900,7 +1885,6 @@ struct Lot {
     narrower_late: usize,
     out_of_order: Option<(usize, f32, usize, f32)>,
     late_before_a_later_turn: bool,
-    steps: Vec<usize>,
 }
 
 /// How many steps round its closing line, of the default `turns` to a round, `g`'s hand is turned
@@ -1924,7 +1908,7 @@ fn first_touch_order(
     points: &[Vec3],
     tolerance: f32,
 ) -> [(bool, Lot); 2] {
-    let (noise, late) = (0.0025, 2.0 * SurfaceGraspOptions::default().contact);
+    let (noise, late) = (0.0025, 2.0 * SurfaceGraspOptions::CONTACT);
     let level = |g: &Grasp| (g.pose.rotation * Vec3::Y).z.abs() < 1e-4;
     [false, true].map(|one_sided| {
         let lot: Vec<&Grasp> = found.iter().filter(|g| g.one_sided == one_sided).collect();
@@ -1973,7 +1957,6 @@ fn first_touch_order(
             narrower_late: count(&|g, _, late| narrower(g) && late),
             out_of_order,
             late_before_a_later_turn,
-            steps,
         };
         (one_sided, lot)
     })
@@ -2624,7 +2607,7 @@ fn a_grasps_moment_about_a_line_is_what_friction_its_patches_and_a_push_give() {
             .map(|g| {
                 let axis = screw
                     .unwrap_or_else(|| Screw::about(g.pose.position, g.pose.rotation * Vec3::Z));
-                g.moment(&axis, &hand, &o)
+                g.moment(&axis, &hand)
             })
             .collect();
         assert!(
@@ -2650,7 +2633,7 @@ fn a_grasps_moment_about_a_line_is_what_friction_its_patches_and_a_push_give() {
     let (mut at_axis, mut off_axis) = (0, 0);
     for g in &across {
         let off = middle(g).x - axis.point.x;
-        let moment = g.moment(&axis, &hand, &o);
+        let moment = g.moment(&axis, &hand);
         let expected = 0.5 * 0.025 + 2.0 * 0.005 + 2.0 * off.abs();
         assert!((moment - expected).abs() < 1e-5, "{moment} for {g:?}");
         if off.abs() < 1e-5 {
@@ -2672,19 +2655,13 @@ fn a_grasps_moment_about_a_line_is_what_friction_its_patches_and_a_push_give() {
         let line = g.pose.rotation * Vec3::Y;
         let along = Screw::about(Vec3::new(0.0, 0.01, -0.02), line);
         let from = (middle(&g) - along.point).reject_from(line).length();
-        let twist = 2.0 / 3.0 * hand.friction() * o.contact;
+        let twist = 2.0 / 3.0 * hand.friction() * SurfaceGraspOptions::CONTACT;
         let expected = 2.0 * hand.friction() * from + 2.0 * twist;
-        assert!(
-            (g.moment(&along, &hand, &o) - expected).abs() < 1e-5,
-            "{g:?}"
-        );
+        assert!((g.moment(&along, &hand) - expected).abs() < 1e-5, "{g:?}");
         // At the gripper's friction: rubber pads at 2 slide and twist four times as hard.
-        let twist = 2.0 / 3.0 * 2.0 * o.contact;
+        let twist = 2.0 / 3.0 * 2.0 * SurfaceGraspOptions::CONTACT;
         let expected = 2.0 * 2.0 * from + 2.0 * twist;
-        assert!(
-            (g.moment(&along, &rubber, &o) - expected).abs() < 1e-5,
-            "{g:?}"
-        );
+        assert!((g.moment(&along, &rubber) - expected).abs() < 1e-5, "{g:?}");
     }
     // An axis 5 mm across the bar from the middle of the grips: friction can give the farther
     // finger's slide 5 mm more, which a push along the closing line works against one way round,
@@ -2693,15 +2670,12 @@ fn a_grasps_moment_about_a_line_is_what_friction_its_patches_and_a_push_give() {
     for g in &across {
         let off = middle(g).x - axis.point.x;
         let expected = 0.0225 + (2.0 * off.abs() - 0.005).abs();
-        assert!(
-            (g.moment(&aside, &hand, &o) - expected).abs() < 1e-5,
-            "{g:?}"
-        );
+        assert!((g.moment(&aside, &hand) - expected).abs() < 1e-5, "{g:?}");
     }
     // Either way round the line alike.
     let reversed = Screw::about(axis.point, Vec3::NEG_Z);
     for g in &across {
-        assert!((g.moment(&reversed, &hand, &o) - g.moment(&axis, &hand, &o)).abs() < 1e-6);
+        assert!((g.moment(&reversed, &hand) - g.moment(&axis, &hand)).abs() < 1e-6);
     }
 }
 

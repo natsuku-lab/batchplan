@@ -1766,8 +1766,8 @@ impl Robot {
     }
 
     /// How far hand `hand`'s spheres reach past its IK frame along the frame's z axis at the
-    /// default configuration (meters): how much deeper than a grasp the fingertips go, for
-    /// [`ShapeGraspOptions::tip`](crate::ShapeGraspOptions::tip). Negative where every sphere stays
+    /// default configuration (meters): how much deeper than a grasp the fingertips go, as a
+    /// shape's grasps take it ([`grasps`](crate::grasps)). Negative where every sphere stays
     /// short of the frame. Along z, as a hand's frame points out of the hand
     /// ([`RobotOptions::ee_links`]): for a frame whose fingers point another way
     /// ([`Qualification::finger_directions`]) it measures something else, such as a camera

@@ -21,7 +21,7 @@ use glam::{Quat, Vec2, Vec3};
 use rayon::prelude::*;
 
 use super::field::Field;
-use super::search::{self, Read, RestOptions, RestProblem, Seen};
+use super::search::{self, Read, RestOptions, RestProblem, RestSettings, Seen};
 use super::shape::{Shape, Turned};
 use crate::device::Device;
 use crate::error::Result;
@@ -99,33 +99,32 @@ impl From<&Fall> for crate::Release {
 /// and over all it would land on there, so that the hand lets go of it clear of what is around.
 /// A box that goes through a bowl's opening, and grown by the clearance would not, falls in.
 ///
-/// With [`RestOptions::look_closer`], a hollow that holds the object in only nearer one place
-/// than the spots lie apart, as a bowl a box barely fits, is looked at closer as rests are: the
-/// spots a cell (2 mm) apart within the spacing of the problem's `near` are tried at
-/// every turn, or without it those of the spot of a hollow where the object lands the deepest
-/// under the rim, its lowest point, only where no spot holds it in at any turn. Falls found
-/// there come after the spots' of their turn.
+/// A hollow that holds the object in only nearer one place than the spots lie apart, as a bowl a
+/// box barely fits, is looked at closer as rests are: the spots a cell (2 mm) apart within the
+/// spacing of the problem's `near` are tried at every turn, or without it those of the spot of a
+/// hollow where the object lands the deepest under the rim, its lowest point, only where no spot
+/// holds it in at any turn. Falls found there come after the spots' of their turn.
 ///
 /// A problem's `object`, `surface` and `rotation` are read as [`rests_on`](super::rests_on) reads
-/// them, its `near` to look closer and to put the falls nearest it first, and of the options
-/// `turns`, `spacing`, `look_closer` and `seen_from_above_holds`; the problems and options are
-/// checked as `rests_on` checks them, `tipping` too, though falls do not read it. The falls come at
-/// every turn, and within a turn those with the most room around them first, and of those as roomy
-/// the nearest the middle of where it is held in, as the middle of a basket before its sides; where
-/// the problem has a `near`, nearest it first instead, in x and y, those as near in that order,
-/// each costing its distance ([`Fall::cost`]). The problems run in parallel on the device's
-/// threads, each surface read once, and a problem's falls are the same alone and among others.
+/// them, its `near` to look closer and to put the falls nearest it first, and the support as
+/// `rests_on` reads it; the problems and options are checked as `rests_on` checks them. The falls
+/// come at every turn, and within a turn those with the most room around them first, and of those
+/// as roomy the nearest the middle of where it is held in, as the middle of a basket before its
+/// sides; where the problem has a `near`, nearest it first instead, in x and y, those as near in
+/// that order, each costing its distance ([`Fall::cost`]). The problems run in parallel on the
+/// device's threads, each surface read once, and a problem's falls are the same alone and among
+/// others.
 pub fn falls_into(
     device: &Device,
     problems: &[RestProblem],
     surfaces: &[Surface],
     o: &RestOptions,
 ) -> Result<Vec<Vec<Fall>>> {
-    Read::each(device, problems, surfaces, o, into)
+    Read::each(device, problems, surfaces, &o.settings(), into)
 }
 
 /// `p`'s falls into the surface it names, as `seen`.
-fn into(p: &RestProblem, seen: &Seen, o: &RestOptions) -> Vec<Fall> {
+fn into(p: &RestProblem, seen: &Seen, o: &RestSettings) -> Vec<Fall> {
     let shape = Shape::of(&p.object);
     let grown = shape.grown(search::CLEARANCE);
     let (turns, first) = search::turns(shape, p.rotation, o);
@@ -158,14 +157,14 @@ fn into(p: &RestProblem, seen: &Seen, o: &RestOptions) -> Vec<Fall> {
     falls
 }
 
-/// The falls of `shape`, `grown` by the clearance it keeps, turned by `turn`; and with
-/// [`RestOptions::look_closer`], its hollows, for a closer look.
+/// The falls of `shape`, `grown` by the clearance it keeps, turned by `turn`; and where the
+/// settings look closer, its hollows, for a closer look.
 fn at_turn(
     shape: Shape,
     grown: Shape,
     turn: Quat,
     seen: &Seen,
-    o: &RestOptions,
+    o: &RestSettings,
 ) -> (Vec<Fall>, Option<Hollows>) {
     let (spots, field) = (seen.spots, &seen.field);
     let (across, rows) = (spots.across, spots.rows);
@@ -389,7 +388,7 @@ fn let_go(grown: &Turned, at: Vec2, rim: f32, field: &Field, turn: Quat) -> Pose
     Pose::new(at.extend(bottom + grown.depth), turn)
 }
 
-/// What a turn's spots say of its hollows, kept for a closer look ([`RestOptions::look_closer`]).
+/// What a turn's spots say of its hollows, kept for a closer look.
 struct Hollows {
     /// Per spot, the rim of the hollow it is in, in the object's bottom's height: what it would
     /// have to rise to before it could leave from anywhere in the spot's cell, as from the spot
@@ -417,7 +416,7 @@ impl Hollows {
         turn: Quat,
         near: Option<Vec2>,
         seen: &Seen,
-        o: &RestOptions,
+        o: &RestSettings,
     ) -> Vec<Fall> {
         let (spots, field) = (&seen.spots, &seen.field);
         let about = match (near, self.lowest) {

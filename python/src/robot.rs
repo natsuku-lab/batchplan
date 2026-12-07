@@ -462,8 +462,8 @@ impl Gripper {
     }
 
     /// How far the hand's spheres reach past its IK frame along the frame's z axis (meters), as
-    /// `Robot.tip` measured it when the gripper was built: a shape's grasps' where their options
-    /// name no `tip`.
+    /// `Robot.tip` measured it when the gripper was built: how far a shape's grasps (`grasps`)
+    /// take the fingertips past the frame.
     #[getter]
     fn tip(&self) -> f64 {
         field::shortest(self.0.tip())
@@ -1092,11 +1092,11 @@ impl Robot {
     }
 
     /// How far hand `hand`'s spheres reach past its IK frame along the frame's z axis at the
-    /// default configuration (meters): how much deeper than a grasp the fingertips go, for
-    /// `ShapeGraspOptions.tip`. Negative where every sphere stays short of the frame. Along z, as
-    /// a hand's frame points out of the hand (`RobotOptions.ee_links`): for a frame whose fingers
-    /// point another way (`Qualification.finger_directions`) it measures something else, until a
-    /// frame turned to fit stands in (`RobotOptions.frames`).
+    /// default configuration (meters): how much deeper than a grasp the fingertips go, as a
+    /// shape's grasps (`grasps`) take it. Negative where every sphere stays short of the frame.
+    /// Along z, as a hand's frame points out of the hand (`RobotOptions.ee_links`): for a frame
+    /// whose fingers point another way (`Qualification.finger_directions`) it measures something
+    /// else, until a frame turned to fit stands in (`RobotOptions.frames`).
     fn tip(&self, hand: usize) -> PyResult<f64> {
         self.check_hand(hand)?;
         Ok(field::shortest(self.0.tip(batchplan::Hand(hand))))

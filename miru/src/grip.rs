@@ -193,8 +193,7 @@ impl Observed {
         let voxel = memory.map.voxel;
         // Resolve a fingertip patch: at this spacing the maximum growth of a grid built from
         // depth (two voxel diagonals) is at most the radius used for its surface normals.
-        let divisions =
-            (2.0 * 3f32.sqrt() * voxel / SurfaceGraspOptions::default().contact).ceil() as u32;
+        let divisions = (2.0 * 3f32.sqrt() * voxel / SurfaceGraspOptions::CONTACT).ceil() as u32;
         let fine = SdfOptions {
             voxel: voxel / divisions as f32,
             padding: memory.padding,
