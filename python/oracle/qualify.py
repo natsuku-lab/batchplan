@@ -24,9 +24,10 @@ SAMPLES = 2000
 
 
 def directions(robot: bp.Robot) -> str:
-    """Each hand's finger direction, rounded."""
+    """Each hand's finger direction, rounded, or `none` for a hand with no fingers to measure."""
     found = robot.qualify().finger_directions
-    return ", ".join(f"({', '.join(f'{c:+.2f}' for c in d)})" for d in found)
+    each = ("none" if d is None else f"({', '.join(f'{c:+.2f}' for c in d)})" for d in found)
+    return ", ".join(each)
 
 
 def scene_world(robot: bp.Robot, scene: Path) -> bp.World:

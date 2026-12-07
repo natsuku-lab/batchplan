@@ -1,14 +1,15 @@
 """A user's program, typed, that runs here and type-checks against the package's stubs.
 
 `scripts/check.sh` checks this file with basedpyright, whose `assert_type`s hold only where the
-stubs give the types the calls return.
+stubs give the types the calls return, and whose `assert_never`s only where a `match` names every
+kind of failure or stop.
 """
 
 from pathlib import Path
 
 import numpy as np
 from numpy.typing import NDArray
-from typing_extensions import assert_type
+from typing_extensions import assert_never, assert_type
 
 import batchplan as bp
 
@@ -30,16 +31,42 @@ def test_a_typed_program_plans_times_and_picks() -> None:
     worlds = device.upload([world])
 
     down = bp.Pose((0.4, -0.2, 0.3), (1.0, 0.0, 0.0, 0.0))
-    planned = bp.plan(device, worlds, [bp.PlanProblem(0, robot.default_q, down)])[0]
-    assert not isinstance(planned, bp.PlanFailure), planned
-    assert_type(planned, bp.Planned)
+    answer = bp.plan(device, worlds, [bp.PlanProblem(0, robot.default_q, down)])[0]
+    # Case by case, each on its line: basedpyright says where a case can never match, but not
+    # within a pattern wrapped in parentheses.
+    match answer:
+        case bp.Planned():
+            planned = answer
+        case bp.PlanFailure.StartCollides(contacts=contacts):
+            raise AssertionError(f"the start collides: {contacts}")
+        case bp.PlanFailure.GoalCollides(contacts=contacts):
+            raise AssertionError(f"the goal collides: {contacts}")
+        case bp.PlanFailure.GoalUnreachable(hands=hands):
+            raise AssertionError(f"the goal is out of reach: {hands}")
+        case bp.PlanFailure.NoPath() | bp.PlanFailure.NoSpline() | bp.PlanFailure.OutOfTime():
+            raise AssertionError(f"no plan: {answer}")
+        case _:
+            assert_never(answer)
     assert planned.path is not None, "an answer has a path"
     trajectory = bp.Trajectory(robot, planned.path)
     assert_type(trajectory.duration, float)
-    assert_type(trajectory.at(0.0).position, NDArray[np.float32])
+    # NumPy's scalars go in where a number does.
+    halfway = trajectory.at(np.float32(trajectory.duration / 2))
+    assert_type(halfway.position, NDArray[np.float32])
+
+    followed = bp.follow(device, worlds, [bp.ToolPath(0, robot.default_q, [down])])[0]
+    stopped = followed.stopped
+    match stopped:
+        case None:
+            end = "the whole path"
+        case bp.ToolPathStop.Unreachable() | bp.ToolPathStop.Collision() | bp.ToolPathStop.Jump():
+            end = str(stopped)
+        case _:
+            assert_never(stopped)
+    assert end, "a stop prints as words"
 
     gripper = robot.gripper(0, bp.GripperCalibration(0.08, 0.0, {}))
-    options = bp.ShapeGraspOptions(tip=robot.tip(0), floor=0.005)
+    options = bp.ShapeGraspOptions(tip=robot.tip(np.intp(0)), floor=0.005)
     grasps = bp.grasps(world[box], gripper, options)
     pick = bp.Pick(0, robot.default_q, box, grasps, support=[table])
     outcome = bp.pick(device, worlds, [pick])[0]
@@ -57,3 +84,4 @@ def wrong(robot: bp.Robot, worlds: bp.Worlds) -> None:
     _ = bp.PlanProblem(0, robot.default_q, robot.default_q, hodl=[0])  # pyright: ignore[reportCallIssue]
     _ = bp.plan(bp.Device.cpu(robot), worlds, [bp.IkProblem(0)])  # pyright: ignore[reportArgumentType]
     _name: str = robot.default_q  # pyright: ignore[reportAssignmentType]
+    _ = bp.Keeps.Path < bp.Keeps.Goal  # pyright: ignore[reportOperatorIssue, reportUnknownVariableType]

@@ -28,6 +28,8 @@ dev = [
   # type-checks the package, the oracle and tests/test_typing.py with basedpyright.
   "mypy==2.4.1",
   "basedpyright==1.40.2",
+  # tests/test_typing.py's `assert_type` and `assert_never`, for Python 3.10.
+  "typing-extensions>=4.6",
   "mujoco-core>=4.0.1; python_version >= '3.11' and (sys_platform != 'darwin' or platform_machine != 'x86_64')",
 ]
 
@@ -83,6 +85,8 @@ typeCheckingMode = "recommended"
 reportUnusedCallResult = false
 reportImplicitStringConcatenation = false
 reportAny = false
+# tests/test_typing.py's wrong lines fail the check by it: each names the error it must raise.
+reportUnnecessaryTypeIgnoreComment = "error"
 include = ["batchplan", "oracle", "tests/test_typing.py"]
 
 [tool.pytest.ini_options]

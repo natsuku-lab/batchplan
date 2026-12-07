@@ -1,6 +1,6 @@
 # Written by scripts/stubs.py from the built module and python/src: do not edit.
 from collections.abc import Iterable
-from typing import final
+from typing import SupportsFloat, SupportsIndex, final
 from numpy.typing import ArrayLike, NDArray
 from typing_extensions import Never, Self, disjoint_base, override
 import numpy as np
@@ -11,7 +11,7 @@ class Carried:
     """An obstacle that moves during an episode: its index among the world's obstacles and its
     pose (the obstacle's own frame) at each sample.
     """
-    def __new__(cls, obstacle: int, poses: Iterable[_native.Pose]) -> Self: ...
+    def __new__(cls, obstacle: SupportsIndex, poses: Iterable[_native.Pose]) -> Self: ...
     @property
     def obstacle(self) -> int:
         """Its index among the world's obstacles."""
@@ -20,7 +20,9 @@ class Carried:
         """Its pose at each sample of the trajectory."""
     @override
     def __repr__(self) -> str: ...
-    def replace(self, *, obstacle: int = ..., poses: Iterable[_native.Pose] = ...) -> Carried:
+    def replace(
+        self, *, obstacle: SupportsIndex = ..., poses: Iterable[_native.Pose] = ...
+    ) -> Carried:
         """A copy with the fields given changed."""
 
 @final
@@ -32,10 +34,10 @@ class DemoOptions:
         ik: _native.IkOptions = ...,
         plan: _native.PlanOptions = ...,
         recovery: RecoveryOptions = ...,
-        start_noise: float = ...,
-        speed_scale: tuple[float, float] = ...,
-        dt: float = ...,
-        rng_seed: int = ...,
+        start_noise: SupportsFloat = ...,
+        speed_scale: tuple[SupportsFloat, SupportsFloat] = ...,
+        dt: SupportsFloat = ...,
+        rng_seed: SupportsIndex = ...,
     ) -> Self: ...
     @property
     def ik(self) -> _native.IkOptions:
@@ -70,10 +72,10 @@ class DemoOptions:
         ik: _native.IkOptions = ...,
         plan: _native.PlanOptions = ...,
         recovery: RecoveryOptions = ...,
-        start_noise: float = ...,
-        speed_scale: tuple[float, float] = ...,
-        dt: float = ...,
-        rng_seed: int = ...,
+        start_noise: SupportsFloat = ...,
+        speed_scale: tuple[SupportsFloat, SupportsFloat] = ...,
+        dt: SupportsFloat = ...,
+        rng_seed: SupportsIndex = ...,
     ) -> DemoOptions:
         """A copy with the fields given changed."""
 
@@ -84,7 +86,7 @@ class Demonstration:
     """
     def __new__(
         cls,
-        world: int,
+        world: SupportsIndex,
         task: str,
         goal: _native.Pose,
         trajectory: _native.JointTrajectory,
@@ -122,7 +124,7 @@ class Demonstration:
         self,
         *,
         origin: Origin = ...,
-        world: int = ...,
+        world: SupportsIndex = ...,
         task: str = ...,
         goal: _native.Pose = ...,
         trajectory: _native.JointTrajectory = ...,
@@ -141,14 +143,14 @@ class Handover:
     """
     def __new__(
         cls,
-        world: int,
-        object: int,
-        from_: int,
-        to: int,
+        world: SupportsIndex,
+        object: SupportsIndex,
+        from_: SupportsIndex,
+        to: SupportsIndex,
         meet: _native.Pose,
         place: _native.Pose,
         *,
-        support: Iterable[int] = ...,
+        support: Iterable[SupportsIndex] = ...,
     ) -> Self: ...
     @property
     def world(self) -> int:
@@ -178,13 +180,13 @@ class Handover:
     def replace(
         self,
         *,
-        world: int = ...,
-        object: int = ...,
-        from_: int = ...,
-        to: int = ...,
+        world: SupportsIndex = ...,
+        object: SupportsIndex = ...,
+        from_: SupportsIndex = ...,
+        to: SupportsIndex = ...,
         meet: _native.Pose = ...,
         place: _native.Pose = ...,
-        support: Iterable[int] = ...,
+        support: Iterable[SupportsIndex] = ...,
     ) -> Handover:
         """A copy with the fields given changed."""
 
@@ -199,7 +201,7 @@ class Origin:
 
         __match_args__ = ()
         def __new__(cls) -> Self: ...
-        def __getitem__(self, key: int, /) -> Never: ...
+        def __getitem__(self, key: SupportsIndex, /) -> Never: ...
         def __len__(self) -> int: ...
 
     @final
@@ -210,7 +212,7 @@ class Origin:
         """
 
         __match_args__ = ("parent", "phase")
-        def __new__(cls, parent: int, phase: float) -> Self: ...
+        def __new__(cls, parent: SupportsIndex, phase: SupportsFloat) -> Self: ...
         @property
         def parent(self) -> int: ...
         @property
@@ -232,7 +234,12 @@ class PickPlace:
     set down so. Both must be upright.
     """
     def __new__(
-        cls, world: int, object: int, place: _native.Pose, *, support: Iterable[int] = ...
+        cls,
+        world: SupportsIndex,
+        object: SupportsIndex,
+        place: _native.Pose,
+        *,
+        support: Iterable[SupportsIndex] = ...,
     ) -> Self: ...
     @property
     def world(self) -> int:
@@ -253,10 +260,10 @@ class PickPlace:
     def replace(
         self,
         *,
-        world: int = ...,
-        object: int = ...,
+        world: SupportsIndex = ...,
+        object: SupportsIndex = ...,
         place: _native.Pose = ...,
-        support: Iterable[int] = ...,
+        support: Iterable[SupportsIndex] = ...,
     ) -> PickPlace:
         """A copy with the fields given changed."""
 
@@ -267,13 +274,13 @@ class PickPlaceOptions:
         cls,
         *,
         task: _native.TaskOptions = ...,
-        approach: float = ...,
-        grasp_depth: float = ...,
-        max_width: float = ...,
-        gripper_time: float = ...,
-        speed_scale: tuple[float, float] = ...,
-        dt: float = ...,
-        rng_seed: int = ...,
+        approach: SupportsFloat = ...,
+        grasp_depth: SupportsFloat = ...,
+        max_width: SupportsFloat = ...,
+        gripper_time: SupportsFloat = ...,
+        speed_scale: tuple[SupportsFloat, SupportsFloat] = ...,
+        dt: SupportsFloat = ...,
+        rng_seed: SupportsIndex = ...,
     ) -> Self: ...
     @property
     def task(self) -> _native.TaskOptions:
@@ -310,13 +317,13 @@ class PickPlaceOptions:
         self,
         *,
         task: _native.TaskOptions = ...,
-        approach: float = ...,
-        grasp_depth: float = ...,
-        max_width: float = ...,
-        gripper_time: float = ...,
-        speed_scale: tuple[float, float] = ...,
-        dt: float = ...,
-        rng_seed: int = ...,
+        approach: SupportsFloat = ...,
+        grasp_depth: SupportsFloat = ...,
+        max_width: SupportsFloat = ...,
+        gripper_time: SupportsFloat = ...,
+        speed_scale: tuple[SupportsFloat, SupportsFloat] = ...,
+        dt: SupportsFloat = ...,
+        rng_seed: SupportsIndex = ...,
     ) -> PickPlaceOptions:
         """A copy with the fields given changed."""
 
@@ -343,10 +350,10 @@ class RecoveryOptions:
     def __new__(
         cls,
         *,
-        per_trajectory: int = ...,
-        sigma: float = ...,
-        phase: tuple[float, float] = ...,
-        rng_seed: int = ...,
+        per_trajectory: SupportsIndex = ...,
+        sigma: SupportsFloat = ...,
+        phase: tuple[SupportsFloat, SupportsFloat] = ...,
+        rng_seed: SupportsIndex = ...,
     ) -> Self: ...
     @property
     def per_trajectory(self) -> int:
@@ -365,10 +372,10 @@ class RecoveryOptions:
     def replace(
         self,
         *,
-        per_trajectory: int = ...,
-        sigma: float = ...,
-        phase: tuple[float, float] = ...,
-        rng_seed: int = ...,
+        per_trajectory: SupportsIndex = ...,
+        sigma: SupportsFloat = ...,
+        phase: tuple[SupportsFloat, SupportsFloat] = ...,
+        rng_seed: SupportsIndex = ...,
     ) -> RecoveryOptions:
         """A copy with the fields given changed."""
 

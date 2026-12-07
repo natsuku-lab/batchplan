@@ -83,8 +83,8 @@
 "Obstacle.touch" = "tuple[Touch, ...]"
 "OccupancyMap.occupied.return" = "NDArray[np.float32]"
 "OccupancyMap.refined.views" = "Iterable[tuple[DepthImage, RobotMask | None]]"
-"OccupancyMap.take_readings.inside" = "Callable[[NDArray[np.float32], float], bool] | None"
-"OccupancyMap.take_surfaces.inside" = "Callable[[NDArray[np.float32], float], bool] | None"
+"OccupancyMap.take_readings.inside" = "Callable[[NDArray[np.float32], float], object] | None"
+"OccupancyMap.take_surfaces.inside" = "Callable[[NDArray[np.float32], float], object] | None"
 "OccupancyMap.take_surfaces.selected" = "Iterable[ArrayLike]"
 "OccupancyMap.take_surfaces.views" = "Iterable[tuple[DepthImage, RobotMask | None]]"
 "OnShape.distance" = "NDArray[np.float32]"
@@ -97,7 +97,7 @@
 "Planned.path" = "NDArray[np.float32] | None"
 "Pose.__new__.rotation" = "ArrayLike | None"
 "Pose.rotation_scalar_first" = "NDArray[np.float32]"
-"Qualification.finger_directions" = "tuple[NDArray[np.float32], ...]"
+"Qualification.finger_directions" = "tuple[NDArray[np.float32] | None, ...]"
 "Qualification.ignored" = "tuple[IgnoredPair, ...]"
 "Qualification.links" = "tuple[LinkQualification, ...]"
 "Qualification.massless" = "tuple[str, ...]"
@@ -140,14 +140,14 @@
 "SdfGrid.from_mesh.triangles" = "ArrayLike"
 "SdfGrid.lower_corner" = "NDArray[np.float32]"
 "SdfGrid.upper_corner" = "NDArray[np.float32]"
-"Sequence.__new__.blends" = "Iterable[float]"
-"Sequence.__new__.changes" = { constraints = "Iterable[HandConstraint]", holding = "Held | None" }
+"Sequence.__new__.blends" = "ArrayLike"
+"Sequence.__new__.changes" = { constraints = "Iterable[HandConstraint]", holding = "Iterable[Held]" }
 "Sequence.__new__.paths" = "Iterable[ArrayLike]"
-"Sequence.blends" = "tuple[float, ...]"
+"Sequence.blends" = "NDArray[np.float32]"
 "Sequence.constraints" = "tuple[HandConstraint, ...]"
-"Sequence.holding" = "Held | None"
+"Sequence.holding" = "tuple[Held, ...]"
 "Sequence.paths" = "tuple[NDArray[np.float32], ...]"
-"Sequence.replace.changes" = { world = "int", paths = "Iterable[ArrayLike]", blends = "Iterable[float]", constraints = "Iterable[HandConstraint]", holding = "Held | None" }
+"Sequence.replace.changes" = { world = "SupportsIndex", paths = "Iterable[ArrayLike]", blends = "ArrayLike", constraints = "Iterable[HandConstraint]", holding = "Iterable[Held]" }
 "ServoStep.contacts" = "tuple[Contact, ...]"
 "ServoStep.state" = "JointState"
 "ServoStep.status" = "ServoStatus"
@@ -190,7 +190,7 @@
 "datagen.Demonstration.carried" = "datagen.Carried | None"
 "datagen.Demonstration.gripper" = "NDArray[np.float32]"
 "datagen.Demonstration.origin" = "datagen.Origin"
-"datagen.Demonstration.replace.changes" = { origin = "datagen.Origin", world = "int", task = "str", goal = "Pose", trajectory = "JointTrajectory", gripper = "ArrayLike", carried = "datagen.Carried | None" }
+"datagen.Demonstration.replace.changes" = { origin = "datagen.Origin", world = "SupportsIndex", task = "str", goal = "Pose", trajectory = "JointTrajectory", gripper = "ArrayLike", carried = "datagen.Carried | None" }
 "datagen.Demonstration.trajectory" = "JointTrajectory"
 "datagen.Recovery.problem" = "PlanProblem"
 "datagen.demonstrations.return" = "tuple[datagen.Demonstration, ...]"

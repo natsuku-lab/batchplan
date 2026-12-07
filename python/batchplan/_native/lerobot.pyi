@@ -1,6 +1,6 @@
 # Written by scripts/stubs.py from the built module and python/src: do not edit.
 from collections.abc import Iterable
-from typing import final
+from typing import SupportsIndex, final
 from _typeshed import StrPath
 from typing_extensions import Self, override
 from batchplan import _native
@@ -8,7 +8,9 @@ from batchplan import _native
 @final
 class ExportOptions:
     """How `lerobot.export` writes a dataset."""
-    def __new__(cls, *, robot_type: str | None = ..., data_files_size_in_mb: int = ...) -> Self: ...
+    def __new__(
+        cls, *, robot_type: str | None = ..., data_files_size_in_mb: SupportsIndex = ...
+    ) -> Self: ...
     @property
     def robot_type(self) -> str | None:
         """`robot_type` in `meta/info.json`; the URDF robot name when `None`."""
@@ -20,7 +22,7 @@ class ExportOptions:
     @override
     def __repr__(self) -> str: ...
     def replace(
-        self, *, robot_type: str | None = ..., data_files_size_in_mb: int = ...
+        self, *, robot_type: str | None = ..., data_files_size_in_mb: SupportsIndex = ...
     ) -> ExportOptions:
         """A copy with the fields given changed."""
 
