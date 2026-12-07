@@ -52,7 +52,7 @@ class Description:
     # The committed spheres, where there are some; fitted at every load otherwise.
     collision_model: Path | None = None
 
-    def options(self, *, fitted: bool = True) -> bp.RobotOptions:
+    def options(self, fitted: bool = True) -> bp.RobotOptions:  # noqa: FBT001, FBT002
         """The options the robot loads with.
 
         The hands' frames, the fingers locked open, the home, and the committed spheres
@@ -71,7 +71,7 @@ class Description:
             options = options.replace(collision_model=bp.CollisionModel.load(self.collision_model))
         return options
 
-    def load(self, *, fitted: bool = True) -> bp.Robot:
+    def load(self, fitted: bool = True) -> bp.Robot:  # noqa: FBT001, FBT002
         """The robot, loaded as the oracle plans with it."""
         return bp.Robot.load(self.robot, self.options(fitted=fitted))
 

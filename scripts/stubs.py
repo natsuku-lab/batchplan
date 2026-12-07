@@ -20,9 +20,13 @@ import inspect
 import re
 import subprocess
 import sys
-import tomllib
 import types
 from pathlib import Path
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "python" / "src"
@@ -32,7 +36,7 @@ HEADER = "# Written by scripts/stubs.py from the built module and python/src: do
 
 # A number in, as PyO3 extracts one: anything with `__float__`, or with `__index__` for an
 # integer, as NumPy's scalars have.
-FLOAT = ("SupportsFloat", "float")
+FLOAT = ("SupportsFloat | SupportsIndex", "float")
 INDEX = ("SupportsIndex", "int")
 
 # The Rust types PyO3 converts, as (in, out); its containers are in `Types.pyo3`.
@@ -74,7 +78,8 @@ IMPORTS = {
     "collections.abc": ("Callable", "Iterable", "Iterator", "Mapping"),
     "pathlib": ("Path",),
     "types": ("MappingProxyType",),
-    "typing": ("ClassVar", "SupportsFloat", "SupportsIndex", "final"),
+    "typing": ("ClassVar", "SupportsFloat", "SupportsIndex", "final", "overload"),
+    "batchplan._types": ("JsonValue", "BodyModel", "WorldModel", "GeomData", "BodyData"),
     "_typeshed": ("StrPath",),
     "numpy.typing": ("ArrayLike", "NDArray"),
     "typing_extensions": ("Never", "Self", "disjoint_base", "override"),
@@ -474,6 +479,8 @@ class Types:
         if outer in ("HashMap", "BTreeMap") and inner[0] == "String":
             value = self.field(inner[1], out, at, variants)
             return f"MappingProxyType[str, {value}]" if out else f"Mapping[str, {value}]"
+        if outer == "" and inner and not out:
+            return f"Iterable[{' | '.join(dict.fromkeys(self.field(t, False, at) for t in inner))}]"
         if outer == "" and inner:
             return f"tuple[{', '.join(self.field(t, out, at, variants) for t in inner)}]"
         if c := self.wrapper(rust):
@@ -483,11 +490,15 @@ class Types:
     def pyo3(self, rust, out, at):
         """What PyO3 takes a `rust` from (`out` False) or gives one as."""
         outer, inner = generic(rust)
+        if outer == "Arrays":
+            return "Iterable[ArrayLike]"
+        if outer == "Iter":
+            return f"Iterator[{self.pyo3(inner[0], True, at)}]"
         if outer == "Items":
             return f"Iterable[{self.pyo3(inner[0], False, at)}]"
         if outer == "Tuple":
             item = self.pyo3(inner[0], out, at)
-            return f"tuple[{item}, {item if inner[1:] == ['true'] else '...'}]"
+            return f"tuple[{item}, ...]"
         if outer == "Either":
             return " | ".join(self.pyo3(t, out, at) for t in inner)
         if outer in self.hand and not all(self.hand[outer].values()):
@@ -495,7 +506,7 @@ class Types:
         if outer in ("ArrayLike", "ArrayInput"):
             return "ArrayLike"
         if outer in ("In", "Out"):
-            return self.field(inner[0], outer == "Out" and inner[1:] != ["true"], at, variants=out)
+            return self.field(inner[0], outer == "Out" and out, at, variants=out)
         if outer in ("PyResult", "PyRef", "PyRefMut", "Bound", "Py", "Deferred") and inner:
             return self.pyo3(inner[0], out, at)
         if outer == "Option":
@@ -517,6 +528,8 @@ class Types:
             return "ArrayLike"
         if rust in PRIMITIVES:
             return PRIMITIVES[rust][out]
+        if rust == "Error":
+            return "Error"
         if rust == "Self":
             return self.name(at, at)
         if c := self.cls(rust, at):
@@ -622,7 +635,7 @@ class Writer:
             self.problems.append(f"{key}.changes: `Any`")
         return [f"{n}: {self.types.qualify(t, at)}" for n, t in given.items() if n not in named]
 
-    def signature(self, key, func, fn, owner, at):
+    def signature(self, key, func, fn, owner, at, target_form=None):
         """`(params) -> return` for runtime callable `func`, bound from Rust function `fn`."""
         params = list(inspect.signature(func).parameters.values())
         rust = dict(fn.params)
@@ -637,6 +650,8 @@ class Writer:
                 continue
             if p.kind == p.VAR_KEYWORD and rust.get(p.name, "").endswith("PyDict>>"):
                 keywords = self.keywords(key, owner, {q.name for q in params}, at)
+                if target_form == "target":
+                    keywords = [kw for kw in keywords if not kw.startswith("targets:")]
                 if keywords and not star:
                     parts.append("*")
                     star = True
@@ -646,6 +661,8 @@ class Writer:
             if rtype is None and p.kind == p.POSITIONAL_ONLY and k - receiver < len(positional):
                 rtype = positional[k - receiver]
             text = f"{p.name}: {self.parameter(key, p.name, rtype, at)}"
+            if target_form == "targets" and p.name == "target":
+                text = "target: None"
             if p.default is not p.empty:
                 text += f" = {literal(p.default)}"
             if p.kind == p.VAR_POSITIONAL:
@@ -675,6 +692,12 @@ class Writer:
             sig = "() -> Never"
         else:
             at = owner or self.context(fn)
+            if key == "IkProblem.__new__":
+                return "".join(
+                    f"{indent}@overload\n{indent}def {name}"
+                    f"{self.signature(key, func, fn, owner, at, form)}: ...\n"
+                    for form in ("target", "targets")
+                )
             sig = self.signature(key, func, fn, owner, at)
         doc = None if name.startswith("__") else func.__doc__
         lines = "".join(f"{indent}@{d}\n" for d in decorators)
@@ -705,6 +728,8 @@ class Writer:
         inner = indent + "    "
         out = [docstring(cls.__doc__, inner)]
         members = vars(cls)
+        if "__new__" not in members and cls.__new__ is object.__new__:
+            out.append(f"{inner}def __new__(cls, _: Never, /) -> Self: ...\n")
         if "__match_args__" in members:
             out.append(f"{inner}__match_args__ = {members['__match_args__']!r}\n")
         # In the order python/src declares them, the rest by name: PyO3 keeps a class's
@@ -879,6 +904,7 @@ def main():
             "collections.abc.",
             "builtins.",
             "typing.",
+            "batchplan._types.",
             "types.",
             "batchplan.",
         ):

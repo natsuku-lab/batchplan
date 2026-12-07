@@ -61,7 +61,7 @@ def mujoco_pairs(
     return pairs
 
 
-def qualify(description: Description, scenes: list[Path], *, write: bool) -> None:
+def qualify(description: Description, scenes: list[Path], write: bool) -> None:  # noqa: FBT001
     """Prints a robot's qualification against MuJoCo, and writes its spheres if `write`."""
     options = description.options(fitted=False)
     sited = bp.Robot.load(

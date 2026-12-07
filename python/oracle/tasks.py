@@ -104,13 +104,12 @@ def distance(a: bp.Pose, b: bp.Pose) -> float:
     return float(np.linalg.norm(np.subtract(a.position, b.position)))
 
 
-def placed(
+def placed(  # noqa: PLR0917
     o: Oracle,
     name: str,
     goal: bp.Pose,
     result: Result,
-    *,
-    symmetric_axis: bool = False,
+    symmetric_axis: bool = False,  # noqa: FBT001, FBT002
     turns: int = 2,
 ) -> bool:
     """Measures a settled prop against its goal, and says whether it got there.

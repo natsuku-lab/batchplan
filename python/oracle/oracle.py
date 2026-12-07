@@ -250,7 +250,7 @@ class Oracle:
             pairs |= self.contact_pairs(hand, name)
         return pairs
 
-    def hold(self, seconds: float, allowed: Pairs = NONE, *, check: bool = True) -> None:
+    def hold(self, seconds: float, allowed: Pairs = NONE, check: bool = True) -> None:  # noqa: FBT001, FBT002
         """Steps the simulator with the commands as they are."""
         allowed = allowed | self.holding()
         for _ in range(round(seconds / self.dt)):
@@ -274,7 +274,7 @@ class Oracle:
             self.step(allowed, target)
         self.hold(SETTLE, allowed)
 
-    def grip(self, hand: int, *, closed: bool, allowed: Pairs = NONE) -> None:
+    def grip(self, hand: int, closed: bool, allowed: Pairs = NONE) -> None:  # noqa: FBT001
         """Closes or opens a hand's fingers and waits for them."""
         description = self.description.hands[hand]
         self.data.ctrl[self.fingers[hand]] = description.closed if closed else description.open
@@ -356,11 +356,10 @@ class Oracle:
         """Grasps of a primitive as it stands, the fingers kept 5 mm over `floor`."""
         return bp.grasps(obstacle, self.grippers[hand], options.replace(floor=floor + 0.005))
 
-    def pick(
+    def pick(  # noqa: PLR0917
         self,
         hand: int,
         name: str,
-        *,
         options: bp.ShapeGraspOptions | None = None,
         lift: tuple[float, float, float] = (0.0, 0.0, 0.1),
         support: list[int] | None = None,

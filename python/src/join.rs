@@ -5,15 +5,14 @@ use pyo3::types::PyDict;
 
 use crate::device::{Device, Worlds};
 use crate::error::{InputError, OrRaise};
-use crate::field::{self, ArrayInput, Deferred, Field, In, Items, Out, Tuple};
+use crate::field::{self, Arrays, Deferred, Field, In, Items, Out, Tuple};
 
 /// Paths of control points, each `(points, dof)`, as one flat list each and their joints.
-fn paths(py: Python<'_>, value: Items<ArrayInput<'_>>) -> PyResult<(Vec<Vec<f32>>, usize)> {
+fn paths(py: Python<'_>, value: Arrays<'_>) -> PyResult<(Vec<Vec<f32>>, usize)> {
     let numpy = py.import("numpy")?;
     let mut dof = None;
     let mut flat = vec![];
-    for (k, item) in value.0.iter().enumerate() {
-        let path = &item.0;
+    for (k, path) in value.0.iter().enumerate() {
         let shape: Vec<usize> = numpy.call_method1("shape", (path,))?.extract()?;
         let &[_, width] = shape.as_slice() else {
             return Err(InputError::new_err(format!(
@@ -71,7 +70,7 @@ impl Sequence {
         let s = &mut self.inner;
         crate::field::change_fields! { Sequence(changes, value) {
             world: In<batchplan::WorldId> => s.world = value.0,
-            paths: Items<ArrayInput<'_>>; py => (s.paths, self.dof) = paths(py, value)?,
+            paths: Arrays<'_>; py => (s.paths, self.dof) = paths(py, value)?,
             blends: In<Vec<f32>> => s.blends = value.0,
             constraints: In<Vec<batchplan::HandConstraint>> => s.constraints = value.0,
             holding: In<Vec<batchplan::Held>> => s.holding = value.0,
@@ -90,7 +89,7 @@ impl Sequence {
     fn new(
         py: Python<'_>,
         world: usize,
-        paths: Items<ArrayInput<'_>>,
+        paths: Arrays<'_>,
         blends: Deferred<'_, '_, In<Vec<f32>>>,
         changes: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
@@ -188,7 +187,7 @@ pub(crate) fn join(
     py: Python<'_>,
     device: &Device,
     worlds: &Worlds,
-    sequences: crate::field::Items<Py<Sequence>>,
+    sequences: Items<Py<Sequence>>,
 ) -> PyResult<Vec<Joined>> {
     let sequences: Vec<_> = sequences.0.iter().map(|s| s.get().inner.clone()).collect();
     let result = py

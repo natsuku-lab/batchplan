@@ -3,11 +3,10 @@
 use batchplan::glam::Vec3;
 use numpy::{PyArray1, PyArrayDyn, PyArrayMethods};
 use pyo3::prelude::*;
-use pyo3::types::PyTuple;
 
 use crate::device::Device;
-use crate::error::{InputError, OrRaise};
-use crate::field::{self, ArrayLike, Deferred, Field, In, Out, value_class};
+use crate::error::{Error, InputError, OrRaise};
+use crate::field::{self, ArrayLike, Deferred, Either, Field, In, Out, Tuple, value_class};
 use crate::plan::StartMotion;
 use crate::robot::Robot;
 use crate::world::Pose;
@@ -419,8 +418,7 @@ pub(crate) fn time<'py>(
     hand_speeds: Option<Deferred<'_, 'py, crate::field::Items<HandSpeeds, true>>>,
     start: Option<Deferred<'_, 'py, In<Vec<Option<batchplan::StartMotion>>>>>,
     holding: Option<Deferred<'_, 'py, In<Vec<Option<batchplan::Held>>>>>,
-) -> PyResult<Bound<'py, PyTuple>> {
-    use pyo3::IntoPyObjectExt;
+) -> PyResult<Tuple<Either<Trajectory, Bound<'py, Error>>>> {
     let slices: Vec<_> = paths.0.iter().map(|path| path.0.as_slice()).collect();
     // One scale for every path, or a list of one per path.
     let (scale, scales) = match speed_scale {
@@ -474,10 +472,12 @@ pub(crate) fn time<'py>(
         .detach(|| batchplan::time(&device.device, &slices, &each))
         .or_raise()?;
     let each = timed.into_iter().map(|timed| match timed.or_raise() {
-        Ok(trajectory) => Trajectory(trajectory).into_bound_py_any(py),
-        Err(error) => Ok(error.into_value(py).into_any().into_bound(py)),
+        Ok(trajectory) => Ok(Either::Left(Trajectory(trajectory))),
+        Err(error) => Ok(Either::Right(
+            error.into_value(py).into_bound(py).cast_into::<Error>()?,
+        )),
     });
-    PyTuple::new(py, each.collect::<PyResult<Vec<_>>>()?)
+    Tuple::new(py, each.collect::<PyResult<Vec<_>>>()?)
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

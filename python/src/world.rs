@@ -496,9 +496,8 @@ impl World {
     }
 
     /// The obstacles' ids, in order.
-    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let ids: Vec<usize> = self.world.iter().map(|(id, _)| id.0).collect();
-        ids.into_pyobject(py)?.try_iter().map(Bound::into_any)
+    fn __iter__(&self) -> crate::field::Iter<usize> {
+        crate::field::Iter(self.world.iter().map(|(id, _)| id.0).collect())
     }
 
     /// Each obstacle with its id, `(id, obstacle)`, in the order of their ids.

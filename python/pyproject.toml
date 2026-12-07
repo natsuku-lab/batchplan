@@ -26,6 +26,7 @@ dev = [
   "ast-grep-cli==0.51.3",
   # scripts/stubs.py --check holds the stubs to the built module with mypy's stubtest; scripts/check.sh
   # type-checks the package, the oracle and tests/test_typing.py with basedpyright.
+  "tomli>=2; python_version < '3.11'",
   "mypy==2.4.1",
   "basedpyright==1.40.2",
   # tests/test_typing.py's `assert_type` and `assert_never`, for Python 3.10.

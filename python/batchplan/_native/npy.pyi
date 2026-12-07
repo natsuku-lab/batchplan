@@ -2,6 +2,7 @@
 from collections.abc import Iterable, Mapping
 from types import MappingProxyType
 from typing import final
+from batchplan._types import JsonValue
 from _typeshed import StrPath
 from typing_extensions import Self, override
 from batchplan import _native
@@ -9,15 +10,15 @@ from batchplan import _native
 @final
 class ExportOptions:
     """How `npy.export` writes the arrays."""
-    def __new__(cls, *, metadata: Mapping[str, object] = ...) -> Self: ...
+    def __new__(cls, *, metadata: Mapping[str, JsonValue] = ...) -> Self: ...
     @property
-    def metadata(self) -> MappingProxyType[str, object]:
+    def metadata(self) -> MappingProxyType[str, JsonValue]:
         """Extra entries merged into `meta.json`, e.g. generation parameters: any mapping JSON
         can hold.
         """
     @override
     def __repr__(self) -> str: ...
-    def replace(self, *, metadata: Mapping[str, object] = ...) -> ExportOptions:
+    def replace(self, *, metadata: Mapping[str, JsonValue] = ...) -> ExportOptions:
         """A copy with the fields given changed."""
 
 def export(

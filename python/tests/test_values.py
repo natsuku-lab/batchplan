@@ -269,3 +269,19 @@ def test_joint_states_keep_what_they_are_given():
     np.testing.assert_allclose(state.velocity, (0.3, 0.4))
     np.testing.assert_allclose(state.acceleration, (0.5, 0.6))
     np.testing.assert_array_equal(bp.JointState([0.1, 0.2]).acceleration, (0.0, 0.0))
+
+
+def test_caller_built_failures_have_the_same_payloads_as_solver_results():
+    failure = bp.PlanFailure.StartCollides([])
+    assert failure.contacts == (), "contacts are stored as a tuple"
+    parts = bp.Contact.SelfCollision(("arm", "tool"), 0.0).parts
+    assert parts == (bp.RobotPart.Link("arm"), bp.RobotPart.Link("tool"))
+    miss = bp.IkFailure.ReachedWithoutPush((), [1.0])
+    assert isinstance(miss.configuration, np.ndarray)
+    assert miss.configuration.dtype == np.float32
+    assert not miss.configuration.flags.writeable
+    np.testing.assert_array_equal(miss.configuration, [1.0])
+
+
+def test_a_non_collision_stop_has_an_empty_tuple_of_contacts():
+    assert bp.CandidateStop.Timing().contacts == (), "a non-collision has an empty tuple"

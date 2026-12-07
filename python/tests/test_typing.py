@@ -5,6 +5,7 @@ stubs give the types the calls return, and whose `assert_never`s only where a `m
 kind of failure or stop.
 """
 
+from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
@@ -28,6 +29,7 @@ def test_a_typed_program_plans_times_and_picks() -> None:
     world = bp.World()
     table = world.add(bp.Obstacle.cuboid((0.4, 0.0, -0.02), (0.7, 0.8, 0.02), name="table"))
     box = world.add(bp.Obstacle.cuboid((0.45, 0.2, 0.03), (0.02, 0.03, 0.03), name="box"))
+    assert_type(iter(world), Iterator[int])
     worlds = device.upload([world])
 
     down = bp.Pose((0.4, -0.2, 0.3), (1.0, 0.0, 0.0, 0.0))
@@ -51,6 +53,7 @@ def test_a_typed_program_plans_times_and_picks() -> None:
         case _:
             assert_never(answer)
     assert_type(planned.path, NDArray[np.float32])
+    assert_type(bp.time(device, [planned.path]), tuple[bp.Trajectory | bp.Error, ...])
     trajectory = bp.Trajectory(robot, planned.path)
     assert_type(trajectory.duration, float)
     # NumPy's scalars go in where a number does.
@@ -90,3 +93,17 @@ def wrong(robot: bp.Robot, worlds: bp.Worlds) -> None:
     _ = bp.plan(bp.Device.cpu(robot), worlds, [bp.IkProblem(0)])  # pyright: ignore[reportArgumentType]
     _name: str = robot.default_q  # pyright: ignore[reportAssignmentType]
     _ = bp.Keeps.Path < bp.Keeps.Goal  # pyright: ignore[reportOperatorIssue, reportUnknownVariableType]
+    _ = bp.Planned()  # pyright: ignore[reportCallIssue]
+    _ = bp.PlanSeed()  # pyright: ignore[reportCallIssue]
+    _ = bp.IkProblem(0, bp.Pose(), targets=[bp.Pose()])  # pyright: ignore[reportArgumentType]
+    _ = bp.World.sync_from_mujoco(1, 2)  # pyright: ignore[reportArgumentType]
+    _ = bp.npy.ExportOptions(metadata={"bad": object()})  # pyright: ignore[reportArgumentType]
+
+
+def test_numeric_input_protocols() -> None:
+    class Index:
+        def __index__(self) -> int:
+            return 1
+
+    assert bp.Intrinsics(Index(), 1, 0, 0).fx == 1
+    assert bp.datagen.DemoOptions(speed_scale=[0.5, 1.0]).speed_scale == (0.5, 1.0)

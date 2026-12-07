@@ -20,6 +20,23 @@ use pyo3::types::{PyDict, PyMapping, PyString, PyTuple};
 
 use crate::error::InputError;
 
+/// Iterates over an owned snapshot, leaving the world free to change.
+pub(crate) struct Iter<T>(pub(crate) Vec<T>);
+
+impl<'py, T: IntoPyObject<'py>> IntoPyObject<'py> for Iter<T> {
+    type Target = pyo3::types::PyIterator;
+    type Output = Bound<'py, Self::Target>;
+    type Error = PyErr;
+    const OUTPUT_TYPE: PyStaticExpr = pyo3::type_hint_subscript!(
+        pyo3::type_hint_identifier!("collections.abc", "Iterator"),
+        T::OUTPUT_TYPE
+    );
+
+    fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
+        self.0.into_pyobject(py)?.try_iter()
+    }
+}
+
 /// Either return value, passed through with its own Python representation.
 #[derive(IntoPyObject)]
 pub(crate) enum Either<A, B> {
@@ -87,6 +104,20 @@ impl<'a, 'py> FromPyObject<'a, 'py> for ArrayInput<'py> {
     }
 }
 
+/// An iterable of array-like objects whose shapes are checked together after iteration ends.
+pub(crate) struct Arrays<'py>(pub(crate) Vec<Bound<'py, PyAny>>);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for Arrays<'py> {
+    type Error = PyErr;
+    const INPUT_TYPE: PyStaticExpr = pyo3::type_hint_subscript!(
+        pyo3::type_hint_identifier!("collections.abc", "Iterable"),
+        ARRAY_LIKE
+    );
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        items(&obj).map(Self)
+    }
+}
+
 /// Items of a non-string iterable, each extracted by PyO3.
 pub(crate) struct Items<T, const STRINGS: bool = false>(pub(crate) Vec<T>);
 
@@ -116,13 +147,13 @@ impl<'a, 'py, T: pyo3::conversion::FromPyObjectOwned<'py>, const STRINGS: bool>
 }
 
 /// A converted field. Keeping the Python object preserves identity for stored result fields.
-pub(crate) struct Out<T, const AS_GIVEN: bool = false>(Py<PyAny>, std::marker::PhantomData<T>);
+pub(crate) struct Out<T>(Py<PyAny>, std::marker::PhantomData<T>);
 
-impl<'py, T: Field, const AS_GIVEN: bool> IntoPyObject<'py> for Out<T, AS_GIVEN> {
+impl<'py, T: Field> IntoPyObject<'py> for Out<T> {
     type Target = PyAny;
     type Output = Bound<'py, PyAny>;
     type Error = PyErr;
-    const OUTPUT_TYPE: PyStaticExpr = Out::<T, AS_GIVEN>::HINT;
+    const OUTPUT_TYPE: PyStaticExpr = T::OUTPUT;
 
     fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
         Ok(self.0.into_bound(py))
@@ -142,12 +173,9 @@ macro_rules! tuple_hint {
 pub(crate) use tuple_hint;
 
 /// A Python tuple built from values of one type, without copying it when a property is read.
-pub(crate) struct Tuple<T, const PAIR: bool = false>(
-    Py<PyTuple>,
-    std::marker::PhantomData<fn() -> T>,
-);
+pub(crate) struct Tuple<T>(Py<PyTuple>, std::marker::PhantomData<fn() -> T>);
 
-impl<T, const PAIR: bool> Tuple<T, PAIR> {
+impl<T> Tuple<T> {
     pub(crate) fn clone_ref(&self, py: Python<'_>) -> Self {
         Self(self.0.clone_ref(py), std::marker::PhantomData)
     }
@@ -173,42 +201,39 @@ impl<T, const PAIR: bool> Tuple<T, PAIR> {
     }
 }
 
-impl<'py, T: IntoPyObject<'py>, const PAIR: bool> IntoPyObject<'py> for Tuple<T, PAIR> {
+impl<'py, T: IntoPyObject<'py>> IntoPyObject<'py> for Tuple<T> {
     type Target = PyTuple;
     type Output = Bound<'py, PyTuple>;
     type Error = std::convert::Infallible;
-    const OUTPUT_TYPE: PyStaticExpr = if PAIR {
-        pyo3::type_hint_subscript!(
-            pyo3::type_hint_identifier!("builtins", "tuple"),
-            T::OUTPUT_TYPE,
-            T::OUTPUT_TYPE
-        )
-    } else {
-        tuple_hint!(T::OUTPUT_TYPE)
-    };
+    const OUTPUT_TYPE: PyStaticExpr = tuple_hint!(T::OUTPUT_TYPE);
 
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
         Ok(self.0.into_bound(py))
     }
 }
 
-impl<'a, 'py, T: IntoPyObject<'py>, const PAIR: bool> IntoPyObject<'py> for &'a Tuple<T, PAIR> {
+impl<'a, 'py, T: IntoPyObject<'py>> IntoPyObject<'py> for &'a Tuple<T> {
     type Target = PyTuple;
     type Output = Borrowed<'a, 'py, PyTuple>;
     type Error = std::convert::Infallible;
-    const OUTPUT_TYPE: PyStaticExpr = Tuple::<T, PAIR>::OUTPUT_TYPE;
+    const OUTPUT_TYPE: PyStaticExpr = Tuple::<T>::OUTPUT_TYPE;
 
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
         Ok(self.0.bind_borrowed(py))
     }
 }
 
-impl<'a, 'py, T: IntoPyObject<'py>, const PAIR: bool> FromPyObject<'a, 'py> for Tuple<T, PAIR> {
+impl<'a, 'py, T: IntoPyObject<'py>> FromPyObject<'a, 'py> for Tuple<T>
+where
+    Self: Mirror,
+{
     type Error = PyErr;
-    const INPUT_TYPE: PyStaticExpr = Tuple::<T, PAIR>::OUTPUT_TYPE;
+    const INPUT_TYPE: PyStaticExpr = Tuple::<T>::OUTPUT_TYPE;
 
     fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
-        Ok(Self(obj.extract()?, std::marker::PhantomData))
+        let tuple = Self(obj.extract()?, std::marker::PhantomData);
+        tuple.native(obj.py())?;
+        Ok(tuple)
     }
 }
 
@@ -421,9 +446,8 @@ map_field!(HashMap, BTreeMap);
 impl<A: Field, B: Field> Field for (A, B) {
     hints!(
         pyo3::type_hint_subscript!(
-            pyo3::type_hint_identifier!("builtins", "tuple"),
-            A::INPUT,
-            B::INPUT
+            pyo3::type_hint_identifier!("collections.abc", "Iterable"),
+            crate::field::union_hint!(A::INPUT, B::INPUT)
         ),
         pyo3::type_hint_subscript!(
             pyo3::type_hint_identifier!("builtins", "tuple"),
@@ -625,7 +649,13 @@ impl Field for Mat3 {
 
 /// `(lower, upper)`.
 impl Field for [f32; 2] {
-    hints!(<(f32, f32)>::INPUT_TYPE, <(f32, f32)>::OUTPUT_TYPE);
+    hints!(
+        pyo3::type_hint_subscript!(
+            pyo3::type_hint_identifier!("collections.abc", "Iterable"),
+            f32::INPUT_TYPE
+        ),
+        <(f32, f32) as Field>::OUTPUT
+    );
 
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         (self[0], self[1]).to_py(py)
@@ -851,7 +881,7 @@ pub(crate) trait Mirror: Sized {
     fn repr(&self, py: Python<'_>) -> PyResult<String>;
 }
 
-impl<T: Field, const AS_GIVEN: bool> Mirror for Out<T, AS_GIVEN> {
+impl<T: Field> Mirror for Out<T> {
     type Native = T;
     fn from_native(py: Python<'_>, value: &T) -> PyResult<Self> {
         Ok(Self::stored(value.to_py(py)?))
@@ -908,9 +938,10 @@ macro_rules! scalar_mirror {
 
 scalar_mirror!(bool, usize, String);
 
-impl<T: Field, const AS_GIVEN: bool> Out<T, AS_GIVEN> {
-    // A variant can retain the supplied object, such as a list of support indices.
-    const HINT: PyStaticExpr = if AS_GIVEN { T::INPUT } else { T::OUTPUT };
+impl<T: Field> Out<T> {
+    pub(crate) fn clone_ref(&self, py: Python<'_>) -> Self {
+        Self(self.0.clone_ref(py), std::marker::PhantomData)
+    }
 
     pub(crate) fn stored(value: Bound<'_, PyAny>) -> Self {
         Self(value.unbind(), std::marker::PhantomData)
@@ -921,23 +952,22 @@ impl<T: Field, const AS_GIVEN: bool> Out<T, AS_GIVEN> {
     }
 }
 
-impl<'a, 'py, T: Field, const AS_GIVEN: bool> IntoPyObject<'py> for &'a Out<T, AS_GIVEN> {
+impl<'a, 'py, T: Field> IntoPyObject<'py> for &'a Out<T> {
     type Target = PyAny;
     type Output = Borrowed<'a, 'py, PyAny>;
     type Error = std::convert::Infallible;
-    const OUTPUT_TYPE: PyStaticExpr = Out::<T, AS_GIVEN>::HINT;
+    const OUTPUT_TYPE: PyStaticExpr = T::OUTPUT;
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
         Ok(self.0.bind_borrowed(py))
     }
 }
 
-// Variant constructors keep the provided object. Converting a mirror back to Rust performs
-// the same checks as when a caller passes that field directly.
-impl<'a, 'py, T: Field, const AS_GIVEN: bool> FromPyObject<'a, 'py> for Out<T, AS_GIVEN> {
-    type Error = std::convert::Infallible;
-    const INPUT_TYPE: PyStaticExpr = Self::HINT;
-    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> Result<Self, Self::Error> {
-        Ok(Self(obj.to_owned().unbind(), std::marker::PhantomData))
+// A caller-built variant exposes the same canonical field as a library-built one.
+impl<'a, 'py, T: Field> FromPyObject<'a, 'py> for Out<T> {
+    type Error = PyErr;
+    const INPUT_TYPE: PyStaticExpr = T::INPUT;
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        T::from_py(&obj)?.out(obj.py())
     }
 }
 

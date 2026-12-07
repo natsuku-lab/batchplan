@@ -9,6 +9,7 @@ notices when the oracle breaks. It needs MuJoCo: `uv run --with mujoco pytest`.
 """
 
 import sys
+from inspect import signature
 from pathlib import Path
 
 import numpy as np
@@ -24,7 +25,8 @@ sys.path.append(str(Path(__file__).resolve().parents[1]))
 import batchplan as bp
 from oracle import duo
 from oracle.oracle import Oracle
-from oracle.tasks import PARKED, TASKS, run
+from oracle.qualify import qualify
+from oracle.tasks import PARKED, TASKS, placed, run
 
 
 @pytest.mark.parametrize("key", ["a", "b", "e", "g1"])
@@ -65,3 +67,19 @@ def test_vertical_replan_keeps_each_hand_in_its_column():
         bounded = sideways.with_vertical_approach(o.robot, half_width=0.003, tilt=0.1, twist=0.1)
         with pytest.raises(bp.InputError, match=f"start breaks its constraints: hand {hand}"):
             bp.plan(o.device, worlds, [bounded])
+
+
+@pytest.mark.parametrize(
+    ("method", "args"),
+    [
+        (Oracle.grip, (None, 0, True)),
+        (Oracle.hold, (None, 1.0, frozenset(), False)),
+        (Oracle.pick, (None, 0, "box", bp.ShapeGraspOptions())),
+        (duo.DUO.options, (False,)),
+        (duo.DUO.load, (False,)),
+        (qualify, (duo.DUO, [], True)),
+        (placed, (None, "box", bp.Pose(), None, False, 2)),
+    ],
+)
+def test_oracle_positional_calls_bind(method, args):
+    signature(method).bind(*args)

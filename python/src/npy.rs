@@ -18,12 +18,12 @@ impl Field for Map<String, Value> {
         pyo3::type_hint_subscript!(
             pyo3::type_hint_identifier!("collections.abc", "Mapping"),
             String::OUTPUT_TYPE,
-            pyo3::type_hint_identifier!("builtins", "object")
+            pyo3::type_hint_identifier!("batchplan._types", "JsonValue")
         ),
         pyo3::type_hint_subscript!(
             pyo3::type_hint_identifier!("types", "MappingProxyType"),
             String::OUTPUT_TYPE,
-            pyo3::type_hint_identifier!("builtins", "object")
+            pyo3::type_hint_identifier!("batchplan._types", "JsonValue")
         )
     );
 

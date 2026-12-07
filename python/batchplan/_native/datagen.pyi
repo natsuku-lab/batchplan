@@ -35,7 +35,7 @@ class DemoOptions:
         plan: _native.PlanOptions = ...,
         recovery: RecoveryOptions = ...,
         start_noise: SupportsFloat | SupportsIndex = ...,
-        speed_scale: tuple[SupportsFloat | SupportsIndex, SupportsFloat | SupportsIndex] = ...,
+        speed_scale: Iterable[SupportsFloat | SupportsIndex] = ...,
         dt: SupportsFloat | SupportsIndex = ...,
         rng_seed: SupportsIndex = ...,
     ) -> Self: ...
@@ -73,7 +73,7 @@ class DemoOptions:
         plan: _native.PlanOptions = ...,
         recovery: RecoveryOptions = ...,
         start_noise: SupportsFloat | SupportsIndex = ...,
-        speed_scale: tuple[SupportsFloat | SupportsIndex, SupportsFloat | SupportsIndex] = ...,
+        speed_scale: Iterable[SupportsFloat | SupportsIndex] = ...,
         dt: SupportsFloat | SupportsIndex = ...,
         rng_seed: SupportsIndex = ...,
     ) -> DemoOptions:
@@ -193,6 +193,7 @@ class Handover:
 @disjoint_base
 class Origin:
     """Where a demonstration starts."""
+    def __new__(cls, _: Never, /) -> Self: ...
     @final
     class Nominal(Origin):
         """From a start state toward the goal."""
@@ -210,7 +211,7 @@ class Origin:
         """
 
         __match_args__ = ("parent", "phase")
-        def __new__(cls, parent: SupportsIndex, phase: SupportsFloat) -> Self: ...
+        def __new__(cls, parent: SupportsIndex, phase: SupportsFloat | SupportsIndex) -> Self: ...
         @property
         def parent(self) -> int: ...
         @property
@@ -270,7 +271,7 @@ class PickPlaceOptions:
         grasp_depth: SupportsFloat | SupportsIndex = ...,
         max_width: SupportsFloat | SupportsIndex = ...,
         gripper_time: SupportsFloat | SupportsIndex = ...,
-        speed_scale: tuple[SupportsFloat | SupportsIndex, SupportsFloat | SupportsIndex] = ...,
+        speed_scale: Iterable[SupportsFloat | SupportsIndex] = ...,
         dt: SupportsFloat | SupportsIndex = ...,
         rng_seed: SupportsIndex = ...,
     ) -> Self: ...
@@ -313,7 +314,7 @@ class PickPlaceOptions:
         grasp_depth: SupportsFloat | SupportsIndex = ...,
         max_width: SupportsFloat | SupportsIndex = ...,
         gripper_time: SupportsFloat | SupportsIndex = ...,
-        speed_scale: tuple[SupportsFloat | SupportsIndex, SupportsFloat | SupportsIndex] = ...,
+        speed_scale: Iterable[SupportsFloat | SupportsIndex] = ...,
         dt: SupportsFloat | SupportsIndex = ...,
         rng_seed: SupportsIndex = ...,
     ) -> PickPlaceOptions:
@@ -324,6 +325,7 @@ REACH_TASK: str
 @final
 class Recovery:
     """A planning problem that starts from a perturbed state of a planned path."""
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def parent(self) -> int:
         """The index in the batch of the problem whose best path was perturbed."""
@@ -344,7 +346,7 @@ class RecoveryOptions:
         *,
         per_trajectory: SupportsIndex = ...,
         sigma: SupportsFloat | SupportsIndex = ...,
-        phase: tuple[SupportsFloat | SupportsIndex, SupportsFloat | SupportsIndex] = ...,
+        phase: Iterable[SupportsFloat | SupportsIndex] = ...,
         rng_seed: SupportsIndex = ...,
     ) -> Self: ...
     @property
@@ -366,7 +368,7 @@ class RecoveryOptions:
         *,
         per_trajectory: SupportsIndex = ...,
         sigma: SupportsFloat | SupportsIndex = ...,
-        phase: tuple[SupportsFloat | SupportsIndex, SupportsFloat | SupportsIndex] = ...,
+        phase: Iterable[SupportsFloat | SupportsIndex] = ...,
         rng_seed: SupportsIndex = ...,
     ) -> RecoveryOptions:
         """A copy with the fields given changed."""

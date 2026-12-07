@@ -46,6 +46,19 @@ class _Contacts:
 
 @final
 class MjModel:
+    name_jntadr: NDArray[np.int32]
+    mesh_vert: NDArray[np.float32] | NDArray[np.float64]
+    geom_size: NDArray[np.float64]
+    mesh_vertnum: NDArray[np.int32]
+    mesh_vertadr: NDArray[np.int32]
+    geom_dataid: NDArray[np.int32]
+    geom_conaffinity: NDArray[np.int32]
+    geom_contype: NDArray[np.int32]
+    geom_type: NDArray[np.int32]
+    name_geomadr: NDArray[np.int32]
+    name_bodyadr: NDArray[np.int32]
+    names: bytes
+    ngeom: int
     @staticmethod
     def from_xml_path(filename: str) -> MjModel: ...
     opt: _Option
@@ -67,6 +80,8 @@ class MjModel:
 
 @final
 class MjData:
+    geom_xmat: NDArray[np.float64]
+    geom_xpos: NDArray[np.float64]
     def __init__(self, model: MjModel, /) -> None: ...
     model: MjModel
     qpos: _Floats

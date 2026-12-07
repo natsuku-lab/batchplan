@@ -551,12 +551,12 @@ mirror_enum! {
         Turn {
             angle: f64,
             screw: Option<Out<batchplan::Screw>>,
-            support: Out<Vec<batchplan::ObstacleId>, true>,
+            support: Out<Vec<batchplan::ObstacleId>>,
             stays: bool,
         },
         /// Drawing it `distance` meters, signed and not 0, along the unit `direction` in the
         /// world's frame, the hand keeping its turn; the obstacle stays where it is.
-        Pull { direction: Out<Vec3, true>, distance: f64 },
+        Pull { direction: Out<Vec3>, distance: f64 },
     }
     mirrors batchplan::Stroke;
     from(py); to(py); representation(py);
@@ -842,7 +842,7 @@ mirror_enum! {
             use crate::plan::PlanFailure;
             use crate::tool_path::ToolPathStop;
             match self {
-                Self::Start { contacts } => return Ok(Out::stored(contacts.bind(py).clone())),
+                Self::Start { contacts } => return Ok(contacts.clone_ref(py)),
                 Self::Reach { why }
                 | Self::Turn { why, .. }
                 | Self::Pull { why, .. }
@@ -859,12 +859,12 @@ mirror_enum! {
                     | PlanFailure::GoalCollides { contacts } =
                         failure.bind(py).cast::<PlanFailure>()?.get()
                     {
-                        return Ok(Out::stored(contacts.bind(py).clone()));
+                        return Ok(contacts.clone_ref(py));
                     }
                 }
                 Self::Constrained() | Self::Timing() => {}
             }
-            Ok(Out::stored(PyTuple::empty(py).into_any()))
+            Vec::<batchplan::Contact>::new().out(py)
         }
     }
 }

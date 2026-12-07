@@ -121,17 +121,16 @@ impl Field for batchplan::WorldPart {
     }
 }
 
-impl crate::field::Mirror for Tuple<Out<batchplan::RobotPart>, true> {
+impl crate::field::Mirror for (Out<batchplan::RobotPart>, Out<batchplan::RobotPart>) {
     type Native = [batchplan::RobotPart; 2];
     fn from_native(py: Python<'_>, parts: &Self::Native) -> PyResult<Self> {
-        Self::new(py, [parts[0].out(py)?, parts[1].out(py)?])
+        Ok((parts[0].out(py)?, parts[1].out(py)?))
     }
     fn native(&self, py: Python<'_>) -> PyResult<Self::Native> {
-        let (a, b): (Bound<'_, PyAny>, Bound<'_, PyAny>) = self.bind(py).extract()?;
-        Ok([Field::from_py(&a)?, Field::from_py(&b)?])
+        Ok([self.0.native(py)?, self.1.native(py)?])
     }
     fn repr(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(self.bind(py).repr()?.to_string())
+        Ok(self.into_pyobject(py)?.repr()?.to_string())
     }
 }
 
@@ -148,7 +147,10 @@ crate::field::mirror_enum! {
         },
         /// Two parts of the robot that are checked against each other, and the signed distance
         /// between their spheres (meters), self-collision buffers included.
-        SelfCollision { parts: Tuple<Out<batchplan::RobotPart>, true>, distance: f64 },
+        SelfCollision {
+            parts: (Out<batchplan::RobotPart>, Out<batchplan::RobotPart>),
+            distance: f64,
+        },
     }
     mirrors batchplan::Contact;
     from(py); to(py);

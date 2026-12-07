@@ -22,6 +22,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 - **Breaking:** a `HandConstraint` requires a finite pose with a unit rotation, as IK targets do.
 - **Breaking:** `PairMeshes` and `datagen::Origin` are exhaustive. The Python classes
   `PairMeshes.Other` and `datagen.Origin.Other` are removed.
+- Python enum constructors convert their fields to the same types returned by the library,
+  including contact tuples and read-only configuration arrays.
 - **Breaking:** Python's `PlanResult.seeds(i)` returns `PlanSeed` objects, whose `path` can be
   `None`. A successful answer, `Planned`, always has an array of control points.
 

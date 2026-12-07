@@ -3,7 +3,8 @@ from collections import abc
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from types import MappingProxyType
-from typing import ClassVar, SupportsFloat, SupportsIndex, final
+from typing import ClassVar, SupportsFloat, SupportsIndex, final, overload
+from batchplan._types import BodyModel, WorldModel, GeomData, BodyData
 from _typeshed import StrPath
 from numpy.typing import ArrayLike, NDArray
 from typing_extensions import Never, Self, disjoint_base, override
@@ -159,6 +160,7 @@ class AttachedObject:
 @final
 class Blocking:
     """A point in the way of an object set down: within 1 cm of it, or over it."""
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def point(self) -> NDArray[np.float32]:
         """The point, the first the check meets."""
@@ -175,6 +177,7 @@ class Body:
     """A rigid body of a scene file, by name (`World.bodies`): its collision shapes in its own
     frame, to place wherever it is now.
     """
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def name(self) -> str:
         """Its name in the file."""
@@ -194,6 +197,7 @@ class Body:
 @final
 class Bounds:
     """The corners of a box along the frame's axes that holds an obstacle (`Obstacle.bounds`)."""
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def lower_corner(self) -> NDArray[np.float32]:
         """Its least corner (meters)."""
@@ -218,6 +222,7 @@ class CandidateStop:
     place sets down or a handover passes, and what rides on it or on what it is set on, as a
     `WorldPart`.
     """
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def step(self) -> TaskStep:
         """The step it did not get past."""
@@ -227,7 +232,7 @@ class CandidateStop:
     @final
     class Start(CandidateStop):
         __match_args__ = ("contacts",)
-        def __new__(cls, contacts: tuple[Contact, ...]) -> Self: ...
+        def __new__(cls, contacts: Iterable[Contact]) -> Self: ...
         @property
         @override
         def contacts(self) -> tuple[Contact.World | Contact.SelfCollision, ...]: ...
@@ -249,7 +254,7 @@ class CandidateStop:
     @final
     class Turn(CandidateStop):
         __match_args__ = ("turned", "why")
-        def __new__(cls, turned: SupportsFloat, why: ToolPathStop) -> Self: ...
+        def __new__(cls, turned: SupportsFloat | SupportsIndex, why: ToolPathStop) -> Self: ...
         @property
         def turned(self) -> float: ...
         @property
@@ -265,7 +270,7 @@ class CandidateStop:
     @final
     class Pull(CandidateStop):
         __match_args__ = ("pulled", "why")
-        def __new__(cls, pulled: SupportsFloat, why: ToolPathStop) -> Self: ...
+        def __new__(cls, pulled: SupportsFloat | SupportsIndex, why: ToolPathStop) -> Self: ...
         @property
         def pulled(self) -> float: ...
         @property
@@ -347,6 +352,7 @@ class Clearance:
     from `MeshModel.clearance`, zero where they touch or overlap; the collision spheres' from
     `Device.clearance`, negative where they overlap.
     """
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def world(self) -> float:
         """From the links to the world's obstacles."""
@@ -392,7 +398,7 @@ class CollisionModel:
     def load(path: StrPath) -> CollisionModel:
         """Reads a model written by `save`."""
     @staticmethod
-    def assemble(parts: Iterable[tuple[str, CollisionModel]]) -> CollisionModel:
+    def assemble(parts: Iterable[Iterable[str | CollisionModel]]) -> CollisionModel:
         """The model of a robot made with `Robot.assemble`, from each part's own model and the
         prefix its names take, as `(prefix, model)` pairs: two arms fitted once share one
         model. Links of different parts are always checked against each other.
@@ -470,6 +476,7 @@ class CollisionWeights:
 @disjoint_base
 class Contact:
     """A part of the robot near something of the world, or two of its parts near each other."""
+    def __new__(cls, _: Never, /) -> Self: ...
     @final
     class World(Contact):
         """A part of the robot (a `RobotPart`) and what it comes near (a `WorldPart`), and the
@@ -477,7 +484,9 @@ class Contact:
         """
 
         __match_args__ = ("part", "against", "distance")
-        def __new__(cls, part: RobotPart, against: WorldPart, distance: SupportsFloat) -> Self: ...
+        def __new__(
+            cls, part: RobotPart | str, against: WorldPart, distance: SupportsFloat | SupportsIndex
+        ) -> Self: ...
         @property
         def part(self) -> RobotPart.Link | RobotPart.Held: ...
         @property
@@ -494,7 +503,11 @@ class Contact:
         """
 
         __match_args__ = ("parts", "distance")
-        def __new__(cls, parts: tuple[RobotPart, RobotPart], distance: SupportsFloat) -> Self: ...
+        def __new__(
+            cls,
+            parts: tuple[RobotPart | str, RobotPart | str],
+            distance: SupportsFloat | SupportsIndex,
+        ) -> Self: ...
         @property
         def parts(
             self,
@@ -589,7 +602,7 @@ class DepthImage:
         self,
         robot: Robot,
         q: ArrayLike,
-        padding: SupportsFloat,
+        padding: SupportsFloat | SupportsIndex,
         holding: Iterable[Held] | None = None,
     ) -> RobotMask:
         """Which of this image's readings are of `robot` at configuration `q`, or of what it holds
@@ -608,6 +621,7 @@ class Device:
     """Runs batched IK, planning and optimization on a GPU or on CPU threads: the only way to run
     batched work. Each device owns its threads.
     """
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def robot(self) -> Robot:
         """The robot it plans for."""
@@ -643,7 +657,7 @@ class Device:
         worlds: Worlds,
         item_world: Iterable[SupportsIndex],
         q: ArrayLike,
-        within: SupportsFloat,
+        within: SupportsFloat | SupportsIndex,
         holding: Iterable[Iterable[Held]] | None = None,
     ) -> tuple[tuple[Contact.World | Contact.SelfCollision, ...], ...]:
         """What each configuration comes within `within` meters of, nearest first: per row of `q`,
@@ -698,6 +712,7 @@ class Device:
 @final
 class Distance:
     """A signed distance to a surface, and its gradient."""
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def value(self) -> float:
         """Meters: negative inside."""
@@ -721,6 +736,7 @@ class Evaluation:
     """What `Device.evaluate` measured, per item. Clearances are 1e30 where there is nothing to check:
     an empty world, or no pairs of links checked against each other.
     """
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def world_clearance(self) -> NDArray[np.float32]:
         """Per item: the signed distance from the robot's spheres to the nearest obstacle (meters),
@@ -748,6 +764,7 @@ class Fall:
     """A place `falls_into` found to let go at. `Release.from_(fall)` lets go there, to drop as it
     does, at the fall's cost.
     """
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def pose(self) -> Pose:
         """The object's frame where it is let go, in the surface's frame."""
@@ -772,6 +789,7 @@ class Fall:
 @disjoint_base
 class FollowStatus:
     """What a `Follower` did at a tick."""
+    def __new__(cls, _: Never, /) -> Self: ...
     @final
     class Following(FollowStatus):
         """The remaining motion is clear. Before takeover this can mean the pending replan is
@@ -792,7 +810,7 @@ class FollowStatus:
         """
 
         __match_args__ = ("at", "trajectory")
-        def __new__(cls, at: SupportsFloat, trajectory: Trajectory) -> Self: ...
+        def __new__(cls, at: SupportsFloat | SupportsIndex, trajectory: Trajectory) -> Self: ...
         @property
         def at(self) -> float: ...
         @property
@@ -809,7 +827,7 @@ class FollowStatus:
         """
 
         __match_args__ = ("contacts",)
-        def __new__(cls, contacts: tuple[Contact, ...]) -> Self: ...
+        def __new__(cls, contacts: Iterable[Contact]) -> Self: ...
         @property
         def contacts(self) -> tuple[Contact.World | Contact.SelfCollision, ...]: ...
 
@@ -822,7 +840,9 @@ class FollowStatus:
         """
 
         __match_args__ = ("at", "contacts")
-        def __new__(cls, at: SupportsFloat, contacts: tuple[Contact, ...]) -> Self: ...
+        def __new__(
+            cls, at: SupportsFloat | SupportsIndex, contacts: Iterable[Contact]
+        ) -> Self: ...
         @property
         def at(self) -> float: ...
         @property
@@ -857,7 +877,7 @@ class FollowStatus:
         """
 
         __match_args__ = ("off",)
-        def __new__(cls, off: SupportsFloat) -> Self: ...
+        def __new__(cls, off: SupportsFloat | SupportsIndex) -> Self: ...
         @property
         def off(self) -> float: ...
 
@@ -874,6 +894,7 @@ class Followed:
     1, in steps, a path that does not move the hand covered (`fraction`); and why it stops
     short, where it does (`stopped`, a `ToolPathStop`).
     """
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def path(self) -> NDArray[np.float32] | None: ...
     @property
@@ -903,11 +924,15 @@ class Follower:
         robot: Robot,
         world: SupportsIndex,
         trajectory: Trajectory,
-        now: SupportsFloat,
+        now: SupportsFloat | SupportsIndex,
         options: FollowerOptions | None = None,
     ) -> Self: ...
     def tick(
-        self, device: Device, worlds: Worlds, now: SupportsFloat, measured: JointState | None = None
+        self,
+        device: Device,
+        worlds: Worlds,
+        now: SupportsFloat | SupportsIndex,
+        measured: JointState | None = None,
     ) -> Tick:
         """The state to command at `now`, given the `JointState` the robot was `measured` in, if
         known. First, when the measured state is farther from the trajectory than the tolerance,
@@ -1045,6 +1070,7 @@ class GpuError(Error):
 @final
 class Grasp:
     """A grasp `grasps_on` found."""
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def pose(self) -> Pose:
         """The hand's IK frame in the surface's frame: between the fingertips, its z axis out of
@@ -1077,7 +1103,9 @@ class Grasp:
         where both contacts were seen. As a `Hold.cost`, a pick's plans come those closing on
         two seen patches first.
         """
-    def closes_on(self, gripper: Gripper, at: ArrayLike, radius: SupportsFloat) -> bool:
+    def closes_on(
+        self, gripper: Gripper, at: ArrayLike, radius: SupportsFloat | SupportsIndex
+    ) -> bool:
         """Whether a ball at `at` (the surface's frame) of `radius` lies wholly in the gap this grasp
         closes, clear of every sphere of the hand at its opening. Pass the gripper `grasps_on`
         found it with.
@@ -1109,6 +1137,7 @@ class Grip:
 @final
 class Gripper:
     """One hand of a robot as a parallel-jaw gripper, from `Robot.gripper`."""
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def hand(self) -> int:
         """The robot's hand it is."""
@@ -1147,7 +1176,7 @@ class Gripper:
         """The hand's collision spheres in its IK frame, as `Robot.hand_spheres` gave them when the
         gripper was built.
         """
-    def locked_at(self, opening: SupportsFloat) -> MappingProxyType[str, float]:
+    def locked_at(self, opening: SupportsFloat | SupportsIndex) -> MappingProxyType[str, float]:
         """The finger joints' values at which the pads stand `opening` apart (meters), as
         `Hold.locked`, `Place.open` and `Robot.relock` take them: each joint the calibration
         closes, between its closed value at the closed gap and its loaded value at the loaded gap,
@@ -1165,11 +1194,11 @@ class GripperCalibration:
     """What a caller measures of a parallel-jaw hand, once, for `Robot.gripper`."""
     def __new__(
         cls,
-        loaded_gap: SupportsFloat,
-        closed_gap: SupportsFloat,
+        loaded_gap: SupportsFloat | SupportsIndex,
+        closed_gap: SupportsFloat | SupportsIndex,
         closed: Mapping[str, SupportsFloat | SupportsIndex],
-        capacity: SupportsFloat | None = None,
-        friction: SupportsFloat = 0.5,
+        capacity: SupportsFloat | SupportsIndex | None = None,
+        friction: SupportsFloat | SupportsIndex = 0.5,
     ) -> Self: ...
     @property
     def loaded_gap(self) -> float:
@@ -1331,6 +1360,7 @@ class HandPath:
 @final
 class HandReach:
     """An outer bound on the poses of one hand."""
+    def __new__(cls, _: Never, /) -> Self: ...
     def excludes(self, target: Pose, options: IkOptions | None = None) -> bool:
         """Whether the requested pose lies beyond the arm even allowing IK's pose tolerances. For a
         tool's pose, see `excludes_at`.
@@ -1352,6 +1382,7 @@ class HandResidual:
     bands can read far from its target: `converged` is the test, each constrained axis within
     its band to the IK's tolerances.
     """
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def hand(self) -> int:
         """Index in the robot's end effectors."""
@@ -1380,8 +1411,8 @@ class HandSpeed:
     def __new__(
         cls,
         hand: SupportsIndex,
-        linear: SupportsFloat | None = None,
-        angular: SupportsFloat | None = None,
+        linear: SupportsFloat | SupportsIndex | None = None,
+        angular: SupportsFloat | SupportsIndex | None = None,
         near: Near | None = None,
         tool_offset: Pose | None = None,
     ) -> Self: ...
@@ -1424,6 +1455,7 @@ class HandSpeed:
 @final
 class HandSphere:
     """One of a hand's collision spheres, in the hand's IK frame (`Robot.hand_spheres`)."""
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def center(self) -> NDArray[np.float32]:
         """Its center in the hand's IK frame, `(x, y, z)` in meters."""
@@ -1448,6 +1480,7 @@ class HandSphere:
 @final
 class Handed:
     """What a handover leaves: its plan's `effect`."""
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def held(self) -> Held:
         """What the taker holds, and how."""
@@ -1623,8 +1656,8 @@ class Held:
         """
     @staticmethod
     def from_mujoco_body(
-        model: builtins.object,
-        data: builtins.object,
+        model: BodyModel,
+        data: BodyData,
         body_name: str,
         robot: Robot,
         hand: SupportsIndex,
@@ -1698,7 +1731,7 @@ class Hold:
     @override
     def __repr__(self) -> str: ...
     @staticmethod
-    def at_opening(pose: Pose, opening: SupportsFloat, gripper: Gripper) -> Hold:
+    def at_opening(pose: Pose, opening: SupportsFloat | SupportsIndex, gripper: Gripper) -> Hold:
         """The hand at `pose` with `gripper`'s pads `opening` apart (meters), at cost 0, as
         Rust's `Hold::new`: the fingers as loaded where that is the loaded gap or more (an
         empty `locked`, which keeps a pick of such holds as one of poses), else locked there
@@ -1716,6 +1749,7 @@ class Hold:
 @disjoint_base
 class IgnoreReason:
     """Why a pair of links is never checked (`IgnoredPair.reason`)."""
+    def __new__(cls, _: Never, /) -> Self: ...
     @final
     class Adjacent(IgnoreReason):
         """A link and its nearest ancestor with geometry."""
@@ -1793,6 +1827,7 @@ class IgnoreReason:
 @final
 class IgnoredPair:
     """A pair of links never checked against each other (`Qualification.ignored`)."""
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def links(self) -> tuple[str, str]:
         """The two links' names, sorted."""
@@ -1822,6 +1857,7 @@ class IgnoredPair:
 @disjoint_base
 class IkFailure:
     """Why a problem of an `IkResult` has no solution."""
+    def __new__(cls, _: Never, /) -> Self: ...
     @final
     class Unreachable(IkFailure):
         """No seed reaches the targets within the tolerances, even without the push away from
@@ -1850,7 +1886,7 @@ class IkFailure:
         """
 
         __match_args__ = ("contacts",)
-        def __new__(cls, contacts: tuple[Contact, ...]) -> Self: ...
+        def __new__(cls, contacts: Iterable[Contact]) -> Self: ...
         @property
         def contacts(self) -> tuple[Contact.World | Contact.SelfCollision, ...]: ...
 
@@ -1864,9 +1900,7 @@ class IkFailure:
         """
 
         __match_args__ = ("hands", "configuration")
-        def __new__(
-            cls, hands: tuple[HandResidual, ...], configuration: NDArray[np.float32]
-        ) -> Self: ...
+        def __new__(cls, hands: tuple[HandResidual, ...], configuration: ArrayLike) -> Self: ...
         @property
         def hands(self) -> tuple[HandResidual, ...]: ...
         @property
@@ -1949,10 +1983,22 @@ class IkOptions:
 @final
 class IkProblem:
     """Target poses for a robot's hands, in one world."""
+    @overload
     def __new__(
         cls,
         world: SupportsIndex,
         target: Pose | Iterable[Pose | None] | None = None,
+        *,
+        seed: ArrayLike | None = ...,
+        hold: Iterable[SupportsIndex] = ...,
+        holding: Iterable[Held] = ...,
+        tool_offsets: Pose | Iterable[Pose | None] = ...,
+    ) -> Self: ...
+    @overload
+    def __new__(
+        cls,
+        world: SupportsIndex,
+        target: None = None,
         *,
         targets: Pose | Iterable[Pose | None] = ...,
         seed: ArrayLike | None = ...,
@@ -2015,6 +2061,7 @@ class IkResult:
     no seed reached the targets collision-free (why costs another solve: `ik_failures`).
     `seeds(i)` says how each seed of problem `i` ended.
     """
+    def __new__(cls, _: Never, /) -> Self: ...
     def __len__(self) -> int: ...
     def __getitem__(self, key: SupportsIndex, /) -> IkSolutions | None: ...
     def seeds(self, problem: SupportsIndex) -> tuple[IkSeed, ...]:
@@ -2031,6 +2078,7 @@ class IkSeed:
     world and between the robot's own links (meters), and whether it is a solution (`success`:
     within both tolerances, collision-free).
     """
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def q(self) -> NDArray[np.float32]: ...
     @property
@@ -2052,6 +2100,7 @@ class IkSolutions:
     targets within the tolerances, collision-free; `IkResult.seeds(i)` gives each, its `success`
     set.
     """
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def best(self) -> NDArray[np.float32]:
         """The solution with the most obstacle clearance."""
@@ -2069,7 +2118,7 @@ class Inertial:
     """
     def __new__(
         cls,
-        mass: SupportsFloat,
+        mass: SupportsFloat | SupportsIndex,
         centre_of_mass: ArrayLike | None = None,
         inertia: ArrayLike | None = None,
     ) -> Self: ...
@@ -2083,7 +2132,7 @@ class Inertial:
     def inertia(self) -> NDArray[np.float32]:
         """About the centre of mass, in the frame's axes, kg m²: `(3, 3)`, symmetric."""
     @staticmethod
-    def solid(mass: SupportsFloat, shape: Obstacle) -> Inertial:
+    def solid(mass: SupportsFloat | SupportsIndex, shape: Obstacle) -> Inertial:
         """A solid of `mass` kg filling `shape` evenly, in the frame `shape` is given in."""
     @override
     def __eq__(self, value: builtins.object, /) -> bool: ...
@@ -2108,7 +2157,11 @@ class InputError(Error):
 class Intrinsics:
     """Pinhole intrinsics of a depth camera, in pixels."""
     def __new__(
-        cls, fx: SupportsFloat, fy: SupportsFloat, cx: SupportsFloat, cy: SupportsFloat
+        cls,
+        fx: SupportsFloat | SupportsIndex,
+        fy: SupportsFloat | SupportsIndex,
+        cx: SupportsFloat | SupportsIndex,
+        cy: SupportsFloat | SupportsIndex,
     ) -> Self: ...
     @property
     def fx(self) -> float:
@@ -2142,6 +2195,7 @@ class Joined:
     join, the radius its blend turns within (meters), no more than its `Sequence.blends` radius,
     or `None` where the motion stops (`blends`).
     """
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def paths(self) -> tuple[NDArray[np.float32], ...]: ...
     @property
@@ -2157,7 +2211,7 @@ class JointLimits:
     def __new__(
         cls,
         *,
-        position: tuple[SupportsFloat | SupportsIndex, SupportsFloat | SupportsIndex] | None = ...,
+        position: Iterable[SupportsFloat | SupportsIndex] | None = ...,
         velocity: SupportsFloat | SupportsIndex | None = ...,
         acceleration: SupportsFloat | SupportsIndex | None = ...,
         jerk: SupportsFloat | SupportsIndex | None = ...,
@@ -2190,7 +2244,7 @@ class JointLimits:
     def replace(
         self,
         *,
-        position: tuple[SupportsFloat | SupportsIndex, SupportsFloat | SupportsIndex] | None = ...,
+        position: Iterable[SupportsFloat | SupportsIndex] | None = ...,
         velocity: SupportsFloat | SupportsIndex | None = ...,
         acceleration: SupportsFloat | SupportsIndex | None = ...,
         jerk: SupportsFloat | SupportsIndex | None = ...,
@@ -2233,8 +2287,8 @@ class JointTrajectory:
     """One trajectory sampled every `dt` seconds: arrays are `(samples, dof)`."""
     def __new__(
         cls,
-        dt: SupportsFloat,
-        duration: SupportsFloat,
+        dt: SupportsFloat | SupportsIndex,
+        duration: SupportsFloat | SupportsIndex,
         positions: ArrayLike,
         velocities: ArrayLike,
         accelerations: ArrayLike,
@@ -2272,7 +2326,7 @@ class Keeps:
     grasp or away from it must, and the follower cannot tell where a trajectory came from: the
     caller says.
     """
-
+    def __new__(cls, _: Never, /) -> Self: ...
     Path: ClassVar[Keeps]
     Goal: ClassVar[Keeps]
     @override
@@ -2288,6 +2342,7 @@ class Keeps:
 @final
 class LinkQualification:
     """How well one link's spheres fit its geometry (`Qualification.links`)."""
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def link(self) -> str:
         """The link's name."""
@@ -2328,6 +2383,7 @@ class LoadError(Error):
 @final
 class MapCounts:
     """How many of a map's voxels are occupied, free and never observed (`OccupancyMap.counts`)."""
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def occupied(self) -> int:
         """Voxels more likely occupied than not."""
@@ -2386,7 +2442,7 @@ class Near:
     """The part of a path a `HandSpeed` holds on: where its capped frame
     (`HandSpeed.tool_offset`) is within `radius` of `point`.
     """
-    def __new__(cls, point: ArrayLike, radius: SupportsFloat) -> Self: ...
+    def __new__(cls, point: ArrayLike, radius: SupportsFloat | SupportsIndex) -> Self: ...
     @property
     def point(self) -> NDArray[np.float32]:
         """The point, in the robot's frame."""
@@ -2407,17 +2463,20 @@ class Obstacle:
     what may touch it (`touch`). `placed` sets its frame (center and rotation) to a pose; `replace`
     changes its `pose`, `name` or `touch`.
     """
+    def __new__(cls, _: Never, /) -> Self: ...
     @staticmethod
     def cuboid(center: ArrayLike, half_extents: ArrayLike, *, name: str | None = None) -> Obstacle:
         """A box at `center` reaching `half_extents` along each axis (meters)."""
     @staticmethod
-    def sphere(center: ArrayLike, radius: SupportsFloat, *, name: str | None = None) -> Obstacle:
+    def sphere(
+        center: ArrayLike, radius: SupportsFloat | SupportsIndex, *, name: str | None = None
+    ) -> Obstacle:
         """A ball."""
     @staticmethod
     def cylinder(
         center: ArrayLike,
-        radius: SupportsFloat,
-        half_height: SupportsFloat,
+        radius: SupportsFloat | SupportsIndex,
+        half_height: SupportsFloat | SupportsIndex,
         *,
         name: str | None = None,
     ) -> Obstacle:
@@ -2425,8 +2484,8 @@ class Obstacle:
     @staticmethod
     def capsule(
         center: ArrayLike,
-        radius: SupportsFloat,
-        half_length: SupportsFloat,
+        radius: SupportsFloat | SupportsIndex,
+        half_length: SupportsFloat | SupportsIndex,
         *,
         name: str | None = None,
     ) -> Obstacle:
@@ -2478,6 +2537,7 @@ class Occlusion:
     """What `SdfGrid.from_depth` assumes about space hidden behind observed surfaces, and
     `OccupancyMap.grid` about space no image has observed.
     """
+    def __new__(cls, _: Never, /) -> Self: ...
     @final
     class Free(Occlusion):
         """Only observed surfaces are obstacles."""
@@ -2518,7 +2578,7 @@ class Occlusion:
         """
 
         __match_args__ = ("distance",)
-        def __new__(cls, distance: SupportsFloat) -> Self: ...
+        def __new__(cls, distance: SupportsFloat | SupportsIndex) -> Self: ...
         @property
         def distance(self) -> float: ...
 
@@ -2532,7 +2592,9 @@ class OccupancyMap:
     changes in place (`integrate`, `free`, `clear`, `occupy`, `take_readings`, `take_surfaces`);
     calls from several threads take turns.
     """
-    def __new__(cls, lo: ArrayLike, hi: ArrayLike, voxel: SupportsFloat) -> Self: ...
+    def __new__(
+        cls, lo: ArrayLike, hi: ArrayLike, voxel: SupportsFloat | SupportsIndex
+    ) -> Self: ...
     @staticmethod
     def from_shape(shape: Obstacle, options: SdfOptions | None = None) -> OccupancyMap:
         """A map of one primitive obstacle (a distance grid raises `InputError`), laid out as
@@ -2557,21 +2619,21 @@ class OccupancyMap:
         """The middles of the voxels more likely occupied than not, `(n, 3)`, in the map's frame, x
         fastest.
         """
-    def part(self, region: Obstacle, padding: SupportsFloat) -> OccupancyMap:
+    def part(self, region: Obstacle, padding: SupportsFloat | SupportsIndex) -> OccupancyMap:
         """The part of the map inside `region`, a shape in the map's frame: a map of its own that
         reaches `padding` past the region's bounds, every voxel that does not reach into the region
         left out. `map.part(object, padding).grid(device, Occlusion.Occupied())` is the object as
         the cameras saw into it. A part takes no images.
         """
-    def free(self, shape: Obstacle, margin: SupportsFloat) -> None:
+    def free(self, shape: Obstacle, margin: SupportsFloat | SupportsIndex) -> None:
         """Marks the voxels within `margin` of `shape` free, as where an object stood before the
         robot carried it away.
         """
-    def clear(self, shape: Obstacle, margin: SupportsFloat) -> None:
+    def clear(self, shape: Obstacle, margin: SupportsFloat | SupportsIndex) -> None:
         """Marks the voxels within `margin` of `shape` never observed: what was seen there no longer
         holds, as where a drawer stood before it was pulled and where it stands now.
         """
-    def occupy(self, shape: Obstacle, margin: SupportsFloat) -> None:
+    def occupy(self, shape: Obstacle, margin: SupportsFloat | SupportsIndex) -> None:
         """Marks the voxels within `margin` of `shape` occupied, with one hit's weight or the
         voxel's own where that is more: a shape the world held as an obstacle of its own goes back
         into the map.
@@ -2595,7 +2657,7 @@ class OccupancyMap:
         self,
         take: ArrayLike,
         keep: ArrayLike,
-        padding: SupportsFloat,
+        padding: SupportsFloat | SupportsIndex,
         inside: Callable[[NDArray[np.float32], float], builtins.object] | None = None,
     ) -> OccupancyMap | None:
         """Takes out the occupied voxels that hold a point of `take` `(n, 3)` and none of `keep`, and
@@ -2608,7 +2670,7 @@ class OccupancyMap:
         device: Device,
         views: Iterable[tuple[DepthImage, RobotMask | None]],
         selected: Iterable[ArrayLike],
-        padding: SupportsFloat,
+        padding: SupportsFloat | SupportsIndex,
         inside: Callable[[NDArray[np.float32], float], builtins.object] | None = None,
     ) -> OccupancyMap | None:
         """Takes out the voxels of the readings `selected` flags, per view a `bool` array of the
@@ -2628,6 +2690,7 @@ class OnShape:
     among those given, -1 where the point lies on none; and `distance`, how far from that
     shape's surface the point lies (meters, negative inside it), `NaN` where it lies on none.
     """
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def shape(self) -> NDArray[np.int64]:
         """Per point, the shape it lies on, or -1 (`int64`)."""
@@ -2640,6 +2703,7 @@ class OnShape:
 @disjoint_base
 class PairMeshes:
     """What an ignored pair's meshes can do within the joint limits (`IgnoredPair.meshes`)."""
+    def __new__(cls, _: Never, /) -> Self: ...
     @final
     class Apart(PairMeshes):
         """They cannot meet at any joint values within the limits, nor one lie inside the other, by
@@ -2659,7 +2723,7 @@ class PairMeshes:
         """
 
         __match_args__ = ("depth",)
-        def __new__(cls, depth: SupportsFloat) -> Self: ...
+        def __new__(cls, depth: SupportsFloat | SupportsIndex) -> Self: ...
         @property
         def depth(self) -> float: ...
 
@@ -2668,7 +2732,7 @@ class PairMeshes:
         """Neither proven apart nor found meeting; `distance` is the least found (meters)."""
 
         __match_args__ = ("distance",)
-        def __new__(cls, distance: SupportsFloat) -> Self: ...
+        def __new__(cls, distance: SupportsFloat | SupportsIndex) -> Self: ...
         @property
         def distance(self) -> float: ...
 
@@ -2990,6 +3054,7 @@ class Place:
 @final
 class Placed:
     """Where a place left the object it set down: its plan's `effect`."""
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def object(self) -> Obstacle:
         """The object where it was set down, to add to the world."""
@@ -3021,6 +3086,7 @@ class Placed:
 @disjoint_base
 class PlanFailure:
     """Why a problem of a `PlanResult` has no valid path, the first thing that stopped it."""
+    def __new__(cls, _: Never, /) -> Self: ...
     @final
     class StartCollides(PlanFailure):
         """The start collides, with `contacts`, nearest first: plan from a free state. A link
@@ -3030,7 +3096,7 @@ class PlanFailure:
         """
 
         __match_args__ = ("contacts",)
-        def __new__(cls, contacts: tuple[Contact, ...]) -> Self: ...
+        def __new__(cls, contacts: Iterable[Contact]) -> Self: ...
         @property
         def contacts(self) -> tuple[Contact.World | Contact.SelfCollision, ...]: ...
 
@@ -3042,7 +3108,7 @@ class PlanFailure:
         """
 
         __match_args__ = ("contacts",)
-        def __new__(cls, contacts: tuple[Contact, ...]) -> Self: ...
+        def __new__(cls, contacts: Iterable[Contact]) -> Self: ...
         @property
         def contacts(self) -> tuple[Contact.World | Contact.SelfCollision, ...]: ...
 
@@ -3254,7 +3320,12 @@ class PlanProblem:
     ) -> PlanProblem:
         """A copy with the fields given changed."""
     def with_vertical_approach(
-        self, robot: Robot, *, half_width: SupportsFloat, tilt: SupportsFloat, twist: SupportsFloat
+        self,
+        robot: Robot,
+        *,
+        half_width: SupportsFloat | SupportsIndex,
+        tilt: SupportsFloat | SupportsIndex,
+        twist: SupportsFloat | SupportsIndex,
     ) -> PlanProblem:
         """Bound each targeted hand origin to a vertical column about its goal, preserving the
         problem's other constraints. Half-width is in world meters, tilt and twist in radians.
@@ -3266,6 +3337,7 @@ class PlanResult:
     `path`, `valid` and `length`), or a `PlanFailure` saying why it has none. `seeds(i)` gives each
     seed's path: the searched one, then the optimized ones.
     """
+    def __new__(cls, _: Never, /) -> Self: ...
     def __len__(self) -> int: ...
     def __getitem__(
         self, key: SupportsIndex, /
@@ -3290,6 +3362,7 @@ class PlanSeed:
     """A search or optimization seed. Its path contains control points where the seed found a
     path, including one that failed validation. Its length is in joint space.
     """
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def path(self) -> NDArray[np.float32] | None: ...
     @property
@@ -3302,6 +3375,7 @@ class PlanSeed:
 @final
 class Planned:
     """A problem's shortest valid path as B-spline control points `(points, dof)`."""
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def path(self) -> NDArray[np.float32]: ...
     @property
@@ -3381,13 +3455,17 @@ class PoseTolerance:
         local axes (`False`, default).
         """
     @staticmethod
-    def exact(position: SupportsFloat, rotation: SupportsFloat) -> PoseTolerance:
+    def exact(
+        position: SupportsFloat | SupportsIndex, rotation: SupportsFloat | SupportsIndex
+    ) -> PoseTolerance:
         """Tight isotropic tolerances on all 6 DoF (meters and radians)."""
     @staticmethod
-    def position_only(position: SupportsFloat) -> PoseTolerance:
+    def position_only(position: SupportsFloat | SupportsIndex) -> PoseTolerance:
         """Constrains position within `position` (meters) and leaves orientation free."""
     @staticmethod
-    def axis_aligned(position: SupportsFloat, tilt: SupportsFloat) -> PoseTolerance:
+    def axis_aligned(
+        position: SupportsFloat | SupportsIndex, tilt: SupportsFloat | SupportsIndex
+    ) -> PoseTolerance:
         """Constrains position within `position` (meters) and the tool's z axis within `tilt`
         (radians), leaving spin about z completely free.
         """
@@ -3409,6 +3487,7 @@ class Qualification:
     loads may still have spheres unfit to plan with, such as fingers inside spheres too large to
     grasp small objects.
     """
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def links(self) -> tuple[LinkQualification, ...]:
         """Every link with both geometry and spheres, in the robot's order."""
@@ -3494,6 +3573,7 @@ class Rest:
     """A rest `rests_on` found. `Release.from_(rest)` sets the object down there, at the rest's
     cost.
     """
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def pose(self) -> Pose:
         """The object's frame where it rests, in the surface's frame."""
@@ -3518,6 +3598,7 @@ class Rest:
 @disjoint_base
 class RestFailure:
     """Why a problem of `rests_on` has no rest (`rest_failures`): how near the search came."""
+    def __new__(cls, _: Never, /) -> Self: ...
     @final
     class Unsupported(RestFailure):
         """Nothing of the support lies under the object anywhere it was set down."""
@@ -3537,11 +3618,7 @@ class RestFailure:
 
         __match_args__ = ("pose", "support", "push", "blocked")
         def __new__(
-            cls,
-            pose: Pose,
-            support: NDArray[np.float32],
-            push: NDArray[np.float32],
-            blocked: Blocking | None,
+            cls, pose: Pose, support: ArrayLike, push: ArrayLike, blocked: Blocking | None
         ) -> Self: ...
         @property
         def pose(self) -> Pose: ...
@@ -3562,8 +3639,8 @@ class RestFailure:
         def __new__(
             cls,
             pose: Pose,
-            support: NDArray[np.float32],
-            tipping: SupportsFloat,
+            support: ArrayLike,
+            tipping: SupportsFloat | SupportsIndex,
             blocked: Blocking | None,
         ) -> Self: ...
         @property
@@ -3668,6 +3745,7 @@ class RestProblem:
 @final
 class Robot:
     """A robot's kinematic tree and collision spheres, from URDF or MJCF. Immutable once loaded."""
+    def __new__(cls, _: Never, /) -> Self: ...
     @staticmethod
     def load(path: StrPath, options: RobotOptions | None = None) -> Robot:
         """Loads a URDF or MJCF file. Collision spheres are fitted unless `options.collision_model`
@@ -3847,6 +3925,7 @@ class RobotMask:
     """Which of one depth image's readings are a robot's (`DepthImage.robot_mask`), or of the shapes
     a caller holds (`with_shapes`), or read just behind them (`with_band`).
     """
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def on_robot(self) -> NDArray[np.bool_]:
         """Per pixel, `(height, width)`: whether its reading is of the robot, of what it holds, or of
@@ -4047,6 +4126,7 @@ class RobotPart:
     """A part of the robot: one of its links, by name, or what a hand holds. Where a part may touch
     something (`Touch.links`, `Held.touch_links`), a link's name is one too.
     """
+    def __new__(cls, _: Never, /) -> Self: ...
     @final
     class Link(RobotPart):
         """A link of the robot, by its name."""
@@ -4083,7 +4163,7 @@ class Screw:
     carries it along.
     """
     def __new__(
-        cls, point: ArrayLike, direction: ArrayLike, pitch: SupportsFloat = 0.0
+        cls, point: ArrayLike, direction: ArrayLike, pitch: SupportsFloat | SupportsIndex = 0.0
     ) -> Self: ...
     @property
     def point(self) -> NDArray[np.float32]:
@@ -4096,11 +4176,16 @@ class Screw:
         """How far a thing carried about the line moves along `direction` for each radian it
         turns (meters): 0 for a turn about an axis.
         """
-    def carry(self, pose: Pose, angle: SupportsFloat) -> Pose:
+    def carry(self, pose: Pose, angle: SupportsFloat | SupportsIndex) -> Pose:
         """`pose` carried `angle` radians about the line, right-handed about `direction`, and
         `pitch * angle` along it.
         """
-    def path(self, pose: Pose, angle: SupportsFloat, precision: SupportsFloat) -> tuple[Pose, ...]:
+    def path(
+        self,
+        pose: Pose,
+        angle: SupportsFloat | SupportsIndex,
+        precision: SupportsFloat | SupportsIndex,
+    ) -> tuple[Pose, ...]:
         """The poses a frame at `pose` passes through carried `angle` about the line, after `pose`
         and up to it carried all the way, as `ToolPath.waypoints` takes them: near enough
         together that the straight moves `follow` makes between them stray at most
@@ -4134,7 +4219,7 @@ class SdfGrid:
     def __new__(
         cls,
         dims: abc.Sequence[SupportsIndex],
-        voxel: SupportsFloat,
+        voxel: SupportsFloat | SupportsIndex,
         origin: ArrayLike,
         distances: ArrayLike,
     ) -> Self: ...
@@ -4272,6 +4357,7 @@ class Sequence:
 @disjoint_base
 class ServoStatus:
     """What a servo step did."""
+    def __new__(cls, _: Never, /) -> Self: ...
     @final
     class Normal(ServoStatus):
         """Moving toward the target at the speed the gain and caps allow."""
@@ -4288,7 +4374,7 @@ class ServoStatus:
         """
 
         __match_args__ = ("clearance",)
-        def __new__(cls, clearance: SupportsFloat) -> Self: ...
+        def __new__(cls, clearance: SupportsFloat | SupportsIndex) -> Self: ...
         @property
         def clearance(self) -> float: ...
 
@@ -4299,7 +4385,7 @@ class ServoStatus:
         """
 
         __match_args__ = ("clearance",)
-        def __new__(cls, clearance: SupportsFloat) -> Self: ...
+        def __new__(cls, clearance: SupportsFloat | SupportsIndex) -> Self: ...
         @property
         def clearance(self) -> float: ...
 
@@ -4336,6 +4422,7 @@ class ServoStep:
     """One servo step: the state to command next, what the step did, how far the hand is from the
     target, and what it slows or halts for.
     """
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def state(self) -> JointState:
         """Position, velocity and acceleration to command for the next `dt` (`JointState`): the
@@ -4436,6 +4523,7 @@ class ShapeGraspOptions:
 @final
 class SphereBudget:
     """The budget a robot's spheres were fitted within (`Qualification.budget`)."""
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def spheres(self) -> int:
         """Spheres for the whole robot, at most."""
@@ -4542,6 +4630,7 @@ class Stroke:
     """How an `Articulate`'s hand moves the object it holds: `Stroke.Turn` about a line, or
     `Stroke.Pull` along one.
     """
+    def __new__(cls, _: Never, /) -> Self: ...
     @final
     class Turn(Stroke):
         """Turning it about a line: `screw` (a `Screw`; `None`, the hand's own z axis through its
@@ -4555,7 +4644,7 @@ class Stroke:
         __match_args__ = ("angle", "screw", "support", "stays")
         def __new__(
             cls,
-            angle: SupportsFloat,
+            angle: SupportsFloat | SupportsIndex,
             screw: Screw | None = None,
             support: Iterable[SupportsIndex] = ...,
             stays: bool = False,
@@ -4565,7 +4654,7 @@ class Stroke:
         @property
         def screw(self) -> Screw | None: ...
         @property
-        def support(self) -> Iterable[SupportsIndex]: ...
+        def support(self) -> tuple[int, ...]: ...
         @property
         def stays(self) -> bool: ...
 
@@ -4576,9 +4665,9 @@ class Stroke:
         """
 
         __match_args__ = ("direction", "distance")
-        def __new__(cls, direction: ArrayLike, distance: SupportsFloat) -> Self: ...
+        def __new__(cls, direction: ArrayLike, distance: SupportsFloat | SupportsIndex) -> Self: ...
         @property
-        def direction(self) -> ArrayLike: ...
+        def direction(self) -> NDArray[np.float32]: ...
         @property
         def distance(self) -> float: ...
 
@@ -4624,7 +4713,7 @@ class Surface:
         image: DepthImage,
         object: ArrayLike,
         robot: RobotMask | None,
-        radius: SupportsFloat,
+        radius: SupportsFloat | SupportsIndex,
     ) -> Surface:
         """What one depth image sees: a point for each reading off the robot (`robot`, the
         image's `RobotMask`, or `None`), seen from the camera, and for each that shows the
@@ -4633,7 +4722,9 @@ class Surface:
         5 mm), toward the camera. The image's rows are read on the device's threads.
         """
     @staticmethod
-    def from_points(points: ArrayLike, seen_from: ArrayLike, radius: SupportsFloat) -> Surface:
+    def from_points(
+        points: ArrayLike, seen_from: ArrayLike, radius: SupportsFloat | SupportsIndex
+    ) -> Surface:
         """The surface `points` `(n, 3)` lie on, all of them the object's, as seen from
         `seen_from`: each with the normal of the plane through the points within `radius` of
         it, toward `seen_from`. A cloud fused from several views and given one place reads as
@@ -4775,6 +4866,7 @@ class TaskFailure:
     """Why none of a task's candidates got through: each one's step and reason, in the task's
     order. `str()` of it is a sentence saying where they stopped.
     """
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def candidates(
         self,
@@ -4859,6 +4951,7 @@ class TaskPlan:
     is a pick's `Held`, a place's `Placed`, a turn's `Obstacle`, a pull's `None`, or a
     handover's `Handed`.
     """
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def candidate(self) -> int:
         """The candidate: its index among the task's grasps or releases."""
@@ -4911,6 +5004,7 @@ class TaskPlan:
 @final
 class TaskStep:
     """A task's steps, in the order they are checked."""
+    def __new__(cls, _: Never, /) -> Self: ...
     @override
     def __str__(self) -> str: ...
     @property
@@ -4944,6 +5038,7 @@ class ThreadsError(Error):
 @final
 class Tick:
     """The state to command at a tick, and what the follower did."""
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def state(self) -> JointState:
         """Position, velocity and acceleration to command (`JointState`)."""
@@ -5069,6 +5164,7 @@ class ToolPathOptions:
 @disjoint_base
 class ToolPathStop:
     """Why a tool path's motion stops short, and the pose it stops before (`at`)."""
+    def __new__(cls, _: Never, /) -> Self: ...
     @final
     class Stationary(ToolPathStop):
         """A task’s stroke or straight move rounded to its start."""
@@ -5158,7 +5254,9 @@ class Touch:
     require extra standoff.
     """
     def __new__(
-        cls, links: Iterable[RobotPart | str], clearance: SupportsFloat | None = None
+        cls,
+        links: Iterable[RobotPart | str],
+        clearance: SupportsFloat | SupportsIndex | None = None,
     ) -> Self: ...
     @property
     def links(self) -> tuple[RobotPart.Link | RobotPart.Held, ...]:
@@ -5169,7 +5267,7 @@ class Touch:
     def clearance(self) -> float | None:
         """Minimum allowed signed distance (meters), or `None` to ignore contact altogether."""
     @staticmethod
-    def held(hand: SupportsIndex, clearance: SupportsFloat | None = None) -> Touch:
+    def held(hand: SupportsIndex, clearance: SupportsFloat | SupportsIndex | None = None) -> Touch:
         """Lets what hand `hand` holds touch the obstacle, as an object rests on what it is set
         down on: the object of a problem's `holding`; with `clearance`, as `Touch` guards a
         link.
@@ -5201,7 +5299,7 @@ class Trajectory:
         cls,
         robot: Robot,
         control_points: ArrayLike,
-        speed_scale: SupportsFloat = 1.0,
+        speed_scale: SupportsFloat | SupportsIndex = 1.0,
         hand_speeds: HandSpeed | Iterable[HandSpeed] | None = None,
         start: StartMotion | None = None,
         holding: Held | None = None,
@@ -5233,14 +5331,14 @@ class Trajectory:
         """The configuration it comes to rest at: its last control point, or where a stop ends,
         short of its path's end. The start of the motion that follows.
         """
-    def at(self, t: SupportsFloat) -> JointState:
+    def at(self, t: SupportsFloat | SupportsIndex) -> JointState:
         """The state at time `t` (clamped to the trajectory)."""
-    def stop(self, robot: Robot, t: SupportsFloat) -> Trajectory:
+    def stop(self, robot: Robot, t: SupportsFloat | SupportsIndex) -> Trajectory:
         """This trajectory from time `t` on, braking to rest along its path: a controlled stop, for
         when the motion must not go on. It starts in exactly the state at `t`; verify it with
         `check` from that state. Raises `UnsafeError` if no such stop ends before the path does.
         """
-    def sample(self, hz: SupportsFloat) -> JointTrajectory:
+    def sample(self, hz: SupportsFloat | SupportsIndex) -> JointTrajectory:
         """The trajectory sampled `hz` times per second, from its start to its exact end."""
     def check(self, robot: Robot, start: JointState | None = None) -> None:
         """Verifies the trajectory is safe to run on `robot`: finite, at rest at both ends (or at
@@ -5261,7 +5359,7 @@ class UnsafeError(Error):
 @final
 class Weighing:
     """How much one image counts in a map (`OccupancyMap.with_weighing`)."""
-
+    def __new__(cls, _: Never, /) -> Self: ...
     Evidence: ClassVar[Weighing]
     Latest: ClassVar[Weighing]
     @override
@@ -5342,8 +5440,8 @@ class World:
         """
     @staticmethod
     def sync_from_mujoco(
-        model: builtins.object,
-        data: builtins.object,
+        model: WorldModel,
+        data: GeomData,
         *,
         robot: Robot | None = None,
         exclude: Iterable[str] | None = None,
@@ -5371,6 +5469,7 @@ class WorldPart:
     stop, the object it sets down or hands over (`part` none, or one of its `Held.parts`), what
     rides on it (`Held.carries`), or what rides on the hold a place sets it onto.
     """
+    def __new__(cls, _: Never, /) -> Self: ...
     @final
     class Obstacle(WorldPart):
         """Obstacle `index` of the world."""
@@ -5426,6 +5525,7 @@ class Worlds:
     grids stay in device memory, so every call that takes them reuses one upload. They read as the
     list of worlds uploaded.
     """
+    def __new__(cls, _: Never, /) -> Self: ...
     def __len__(self) -> int: ...
     def __getitem__(self, key: SupportsIndex, /) -> World: ...
     @override
@@ -5638,7 +5738,7 @@ def servo(
     state: JointState,
     hand: SupportsIndex,
     target: Pose,
-    dt: SupportsFloat,
+    dt: SupportsFloat | SupportsIndex,
 ) -> ServoStep:
     """One control step of hand `hand` from `state` toward `target`, in world `world` of `worlds`:
     the joint state to command for the next `dt` seconds that best follows the hand velocity the
@@ -5667,7 +5767,7 @@ def solve_ik(
 def time(
     device: Device,
     paths: Iterable[ArrayLike],
-    speed_scale: SupportsFloat | ArrayLike | None = None,
+    speed_scale: SupportsFloat | SupportsIndex | ArrayLike | None = None,
     hand_speeds: Iterable[HandSpeed | Iterable[HandSpeed]] | None = None,
     start: Iterable[StartMotion | None] | None = None,
     holding: Iterable[Held | None] | None = None,

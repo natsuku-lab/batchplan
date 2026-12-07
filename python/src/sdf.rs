@@ -964,7 +964,7 @@ impl OccupancyMap {
         py: Python<'py>,
         device: &Device,
         views: Deferred<'_, 'py, Views<'_>>,
-        selected: Deferred<'_, 'py, Items<crate::field::ArrayInput<'py>>>,
+        selected: Deferred<'_, 'py, crate::field::Arrays<'py>>,
         padding: f32,
         inside: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Option<Self>> {
@@ -986,7 +986,7 @@ impl OccupancyMap {
             .enumerate()
             .map(|(v, (flags, (image, _)))| {
                 let shape = [image.depth.len() / image.width.max(1), image.width];
-                image_flags(&flags.0, shape, &format!("view {v}'s selection"))
+                image_flags(flags, shape, &format!("view {v}'s selection"))
             });
         let selected: Vec<Vec<bool>> = each.collect::<PyResult<_>>()?;
         let is_selected = |view: usize, pixel: usize| selected[view][pixel];
