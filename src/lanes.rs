@@ -757,6 +757,12 @@ impl Lanes {
 
     /// `keeps`, where with `APART` pairs of links must also keep `apart[lane]` between their
     /// spheres, self-collision buffers included.
+    // Without `APART` for the checks that keep links no farther apart than touching, a copy kept
+    // for speed: with it in every check, apart zero, a tool path's move of 10 cm took 0.2% to 1.3%
+    // longer on one thread of a Ryzen AI Max+ 395 and of an M3 Max, at one codegen unit and at
+    // sixteen. One body compiled twice: `lanes_match_the_scalar_twin_on_every_robot` and
+    // `cpu::tests::clustered_self_collision_matches_all_pairs_reference` hold `keeps` with `apart`
+    // zero and above it, each form, to the scalar reference.
     #[inline(always)]
     #[expect(
         clippy::too_many_arguments,
