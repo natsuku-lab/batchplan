@@ -64,7 +64,7 @@ class AttachedObject:
 
 @final
 class Blocking:
-    """A point in the way of an object set down: within `RestOptions.clearance` of it, or over it."""
+    """A point in the way of an object set down: within 1 cm of it, or over it."""
     @property
     def point(self) -> NDArray[np.float32]:
         """The point, the first the check meets."""
@@ -740,7 +740,6 @@ class FollowerOptions:
         budget: SupportsFloat = ...,
         lead: SupportsFloat = ...,
         check_every: SupportsFloat = ...,
-        plan: PlanOptions = ...,
         constraints: Iterable[HandConstraint] = ...,
         holding: Iterable[Held] = ...,
         tolerance: SupportsFloat = ...,
@@ -749,7 +748,8 @@ class FollowerOptions:
     @property
     def budget(self) -> float:
         """The time a replan may take (seconds): 50 ms. It starts from where the robot will be
-        once this and `lead` have passed.
+        once this and `lead` have passed. A replan of a carry around what is in the way from
+        rest may need more, as half a second.
         """
     @property
     def lead(self) -> float:
@@ -766,9 +766,6 @@ class FollowerOptions:
         """Spacing in time of the checks along the rest of the motion (seconds), at least 1 ms:
         20 ms.
         """
-    @property
-    def plan(self) -> PlanOptions:
-        """How replans are planned; their time budget is `budget`."""
     @property
     def constraints(self) -> tuple[HandConstraint, ...]:
         """Where the hands must stay along replans (`HandConstraint`), as the trajectory was
@@ -809,7 +806,6 @@ class FollowerOptions:
         budget: SupportsFloat = ...,
         lead: SupportsFloat = ...,
         check_every: SupportsFloat = ...,
-        plan: PlanOptions = ...,
         constraints: Iterable[HandConstraint] = ...,
         holding: Iterable[Held] = ...,
         tolerance: SupportsFloat = ...,
@@ -889,13 +885,11 @@ class Grasp:
         closes, clear of every sphere of the hand at its opening. Pass the gripper `grasps_on`
         found it with.
         """
-    def moment(
-        self, screw: Screw, gripper: Gripper, options: SurfaceGraspOptions | None = None
-    ) -> float:
+    def moment(self, screw: Screw, gripper: Gripper) -> float:
         """The moment about `screw`'s line that the grasp's two fingertips can give what they hold,
         for each newton each presses with (meters): what turning it about the line asks of the
-        grip, to order grips for a `turn` by. It reads the gripper's friction and the options'
-        `contact` (`SurfaceGraspOptions()` if not given).
+        grip, to order grips for a `turn` by. It reads the gripper's friction and a fingertip's
+        patch, 5 mm in radius.
         """
     @override
     def __repr__(self) -> str: ...
@@ -943,8 +937,8 @@ class Gripper:
     @property
     def tip(self) -> float:
         """How far the hand's spheres reach past its IK frame along the frame's z axis (meters), as
-        `Robot.tip` measured it when the gripper was built: a shape's grasps' where their options
-        name no `tip`.
+        `Robot.tip` measured it when the gripper was built: how far a shape's grasps (`grasps`)
+        take the fingertips past the frame.
         """
     @property
     def sliding(self) -> bool:
@@ -1185,14 +1179,12 @@ class HandResidual:
 
 @final
 class HandSpeed:
-    """Caps on how fast a hand moves, on top of the joints' limits, for
-    `Trajectory.with_hand_speed` and `time`. `math.inf` leaves one uncapped.
-    """
+    """Caps on how fast a hand moves, on top of the joints' limits, for `Trajectory` and `time`."""
     def __new__(
         cls,
         hand: SupportsIndex,
-        linear: SupportsFloat = ...,
-        angular: SupportsFloat = ...,
+        linear: SupportsFloat | None = None,
+        angular: SupportsFloat | None = None,
         near: Near | None = None,
         tool_offset: Pose | None = None,
     ) -> Self: ...
@@ -1200,11 +1192,13 @@ class HandSpeed:
     def hand(self) -> int:
         """The hand, as `Robot.ee_pose` numbers them."""
     @property
-    def linear(self) -> float:
-        """The largest speed of the capped frame (`tool_offset`), meters per second."""
+    def linear(self) -> float | None:
+        """The largest speed of the capped frame (`tool_offset`), meters per second: `None`,
+        uncapped.
+        """
     @property
-    def angular(self) -> float:
-        """The largest rate at which it turns, radians per second."""
+    def angular(self) -> float | None:
+        """The largest rate at which it turns, radians per second: `None`, uncapped."""
     @property
     def near(self) -> Near | None:
         """Where the caps hold: while the capped frame is this near a point, as on the last
@@ -1223,8 +1217,8 @@ class HandSpeed:
         self,
         *,
         hand: SupportsIndex = ...,
-        linear: SupportsFloat = ...,
-        angular: SupportsFloat = ...,
+        linear: SupportsFloat | None = ...,
+        angular: SupportsFloat | None = ...,
         near: Near | None = ...,
         tool_offset: Pose | None = ...,
     ) -> HandSpeed:
@@ -1625,14 +1619,13 @@ class IkFailure:
     class Unreachable(IkFailure):
         """No seed reaches the targets within the tolerances, even without the push away from
         obstacles. A target may be beyond the arm's reach or a joint limit, or need more seeds
-        or iterations. When diagnosis solves without the push, its seeds give the errors.
-        Otherwise the original seeds give them. `hands` gives each targeted hand,
-        in hand order, at the seed nearest the targets (the least largest position error over the
-        hands plus `rotation_weight` times largest rotation error), but a hand not `converged`
-        there, other than the one of those that misses most, at the seed nearest its own target of
-        those where it is `converged`, where any is. So at least one hand is not `converged`, and
-        those not `converged` miss, the one with the largest error of those that miss at the seed
-        nearest all the targets and any other at every seed.
+        or iterations. The seeds of diagnosis's solve without the push give the errors. `hands`
+        gives each targeted hand, in hand order, at the seed nearest the targets (the least largest
+        position error over the hands plus half a meter per radian of largest rotation error), but
+        a hand not `converged` there, other than the one of those that misses most, at the seed
+        nearest its own target of those where it is `converged`, where any is. So at least one hand
+        is not `converged`, and those not `converged` miss, the one with the largest error of those
+        that miss at the seed nearest all the targets and any other at every seed.
         """
 
         __match_args__ = ("hands",)
@@ -1658,8 +1651,7 @@ class IkFailure:
         """No seed in the result reached the targets, but a seed reached them collision-free without
         the push away from obstacles. `hands` gives the original hand errors as for `Unreachable`.
         `configuration` gives the joint values in robot order of the reaching seed with the greatest
-        minimum world and self clearance. Use it as a joint goal or IK seed, or lower
-        `collision_step` or the collision margin to help `solve_ik` reach such poses itself.
+        minimum world and self clearance. Use it as a joint goal or IK seed.
         """
 
         __match_args__ = ("hands", "configuration")
@@ -1679,13 +1671,8 @@ class IkOptions:
         *,
         seeds: SupportsIndex = ...,
         iterations: SupportsIndex = ...,
-        screening: SupportsIndex = ...,
         kept: SupportsIndex = ...,
-        damping: SupportsFloat = ...,
-        rotation_weight: SupportsFloat = ...,
         max_step: SupportsFloat = ...,
-        collision_step: SupportsFloat = ...,
-        collision: CollisionWeights = ...,
         position_tolerance: SupportsFloat = ...,
         rotation_tolerance: SupportsFloat = ...,
         rng_seed: SupportsIndex = ...,
@@ -1699,33 +1686,15 @@ class IkOptions:
     def iterations(self) -> int:
         """Damped-least-squares steps per seed, at most: one that has come to rest takes no more."""
     @property
-    def screening(self) -> int:
-        """Of `iterations`, the steps every seed takes before only `kept` of each problem's go
-        on; 0 (or `iterations` and more) for every seed to take them all, as they do with
-        more than 32,768 seeds per problem.
-        """
-    @property
     def kept(self) -> int:
-        """Seeds per problem that go on past `screening`: those not yet at their targets, the
-        nearest first, then seeds that have arrived; collision-free seeds before the others
-        where the steps push away from collisions. The others are returned as the screening
-        left them.
+        """Seeds per problem that go on past the first 8 steps, which every seed takes: those not
+        yet at their targets, the nearest first, then seeds that have arrived; collision-free
+        seeds before the others on a robot with collision spheres. The others are returned as
+        those steps left them. `seeds` (or more) for every seed to take every step.
         """
-    @property
-    def damping(self) -> float:
-        """Damped-least-squares damping (lambda)."""
-    @property
-    def rotation_weight(self) -> float:
-        """Meters of position error equivalent to one radian of rotation error."""
     @property
     def max_step(self) -> float:
         """Largest joint change per iteration (radians)."""
-    @property
-    def collision_step(self) -> float:
-        """Step along the null-space-projected collision gradient."""
-    @property
-    def collision(self) -> CollisionWeights:
-        """The collision cost that gradient comes from."""
     @property
     def position_tolerance(self) -> float:
         """Largest position error of a successful seed (meters), at the hand's IK frame or,
@@ -1743,6 +1712,7 @@ class IkOptions:
         targets and seed, so a problem's starting configurations do not depend on the others in
         its batch.
         """
+    COLLISION_MARGIN: ClassVar[float]
     @override
     def __repr__(self) -> str: ...
     def check(self) -> None:
@@ -1754,13 +1724,8 @@ class IkOptions:
         *,
         seeds: SupportsIndex = ...,
         iterations: SupportsIndex = ...,
-        screening: SupportsIndex = ...,
         kept: SupportsIndex = ...,
-        damping: SupportsFloat = ...,
-        rotation_weight: SupportsFloat = ...,
         max_step: SupportsFloat = ...,
-        collision_step: SupportsFloat = ...,
-        collision: CollisionWeights = ...,
         position_tolerance: SupportsFloat = ...,
         rotation_tolerance: SupportsFloat = ...,
         rng_seed: SupportsIndex = ...,
@@ -1953,22 +1918,6 @@ class Intrinsics:
         cx: SupportsFloat = ...,
         cy: SupportsFloat = ...,
     ) -> Intrinsics:
-        """A copy with the fields given changed."""
-
-@final
-class JoinOptions:
-    """How `join` checks its blends."""
-    def __new__(cls, *, resolution: SupportsFloat = ...) -> Self: ...
-    @property
-    def resolution(self) -> float:
-        """Joint-space spacing of collision checks, as `RrtOptions.resolution`: 1/32."""
-    @override
-    def __repr__(self) -> str: ...
-    def check(self) -> None:
-        """Raises the `InputError` the call raises for these options, naming the first one it
-        cannot run with: for a host to refuse options when they are set.
-        """
-    def replace(self, *, resolution: SupportsFloat = ...) -> JoinOptions:
         """A copy with the fields given changed."""
 
 @final
@@ -2866,7 +2815,7 @@ class PlanFailure:
     class GoalUnreachable(PlanFailure):
         """No configuration IK finds reaches the goal's poses within its tolerances, keeping the
         problem's held joints and constraints: they lie beyond the arm's reach or its joint limits,
-        or need more seeds or iterations than `PlanOptions.goal_ik` gives. `hands` gives each hand
+        or need more seeds or iterations than `IkOptions()` gives. `hands` gives each hand
         the goal's IK targets as `IkFailure.Unreachable` does, from the last round or its retry
         without the collision push. The hands not `converged` miss, the one with the
         largest error at the seed nearest all the poses and any other at every seed. Where every
@@ -2881,7 +2830,7 @@ class PlanFailure:
 
     @final
     class NoPath(PlanFailure):
-        """The search drew every sample it may (`RrtOptions.max_iterations`) without joining the
+        """The search drew every sample it may (`PlanOptions.max_samples`) without joining the
         start to the goal: the way is blocked, or too narrow for the samples given.
         """
 
@@ -2916,30 +2865,13 @@ class PlanOptions:
     def __new__(
         cls,
         *,
-        start_limit_tolerance: SupportsFloat = ...,
         seeds: SupportsIndex = ...,
         control_points: SupportsIndex = ...,
-        samples_per_span: SupportsIndex = ...,
-        iterations: SupportsIndex = ...,
-        history: SupportsIndex = ...,
-        initial_step: SupportsFloat = ...,
-        acceleration_weight: SupportsFloat = ...,
-        velocity_weight: SupportsFloat = ...,
-        collision: CollisionWeights = ...,
-        validate_substeps: SupportsIndex = ...,
+        clearance: SupportsFloat = ...,
+        max_samples: SupportsIndex = ...,
         rng_seed: SupportsIndex = ...,
-        rrt: RrtOptions = ...,
-        shortcut: ShortcutOptions = ...,
-        goal_ik: IkOptions = ...,
         time_budget: SupportsFloat | None = ...,
     ) -> Self: ...
-    @property
-    def start_limit_tolerance(self) -> float:
-        """Largest start-position violation to clamp, in radians (meters for prismatic joints).
-        Default 0 is strict. Larger violations are errors; continuous joints stay unchanged.
-        Goals and start velocities stay unchanged. It forgives joint limits, not contacts:
-        see `PlanFailure.StartCollides`.
-        """
     @property
     def seeds(self) -> int:
         """Seeds trajectory optimization runs per problem, besides the searched path: its spline,
@@ -2952,47 +2884,27 @@ class PlanOptions:
         A searched path that no spline this size follows is fitted again with twice as many.
         """
     @property
-    def samples_per_span(self) -> int:
-        """Collision samples per span during optimization."""
+    def clearance(self) -> float:
+        """Requested distance from world obstacles (meters), 1 cm by default. The search first
+        tries 1.5 times this distance and shortcuts try the requested distance. If a spline
+        cannot keep it, its samples must still clear the world by 2 mm, or the requested
+        distance if smaller. These margins taper to zero within 0.5 joint-space distance of the
+        start and goals.
+        """
     @property
-    def iterations(self) -> int:
-        """L-BFGS steps of trajectory optimization."""
-    @property
-    def history(self) -> int:
-        """Steps L-BFGS remembers (1 to 8)."""
-    @property
-    def initial_step(self) -> float:
-        """Largest joint change of a step without history: the first, and any after a reset."""
-    @property
-    def acceleration_weight(self) -> float:
-        """Weight of squared second differences of control points."""
-    @property
-    def velocity_weight(self) -> float:
-        """Weight of squared differences of control points (path length)."""
-    @property
-    def collision(self) -> CollisionWeights:
-        """Collision cost of the optimization."""
-    @property
-    def validate_substeps(self) -> int:
-        """Samples per span splines are checked at, at least: more where samples would lie
-        farther apart than `shortcut.resolution`.
+    def max_samples(self) -> int:
+        """Samples drawn from the joint ranges without clearance, 10,000 by default. The initial
+        clearance search gets up to `min(max_samples, 500)` additional samples. Samples near the
+        straight line are extra. Zero tries only straight lines and their bends.
         """
     @property
     def rng_seed(self) -> int:
-        """Seed of the optimization seeds' random via points. Each problem draws its own from it
-        and its start and goal, so a problem's plan does not depend on the others in its batch.
-        """
-    @property
-    def rrt(self) -> RrtOptions:
-        """Searching for each path: RRT-Connect after the straight line."""
-    @property
-    def shortcut(self) -> ShortcutOptions:
-        """Shortening and smoothing the path found."""
-    @property
-    def goal_ik(self) -> IkOptions:
-        """IK for pose goals: its seeds, iterations and tolerances. Problems it finds no
-        collision-free solution for are solved again with four times the seeds, up to sixteen
-        times.
+        """Seed of the plan's random choices: where the search's samples start in their Halton
+        sequence, the optimization seeds' random via points, and the starting configurations of
+        IK for pose goals, so a retry with another seed varies all three. Each problem draws its
+        own via points from it and its start and goal, so a problem's plan does not depend on
+        the others in its batch, except that a GPU's IK for pose goals rounds by the batch's
+        size (as `solve_ik` there does).
         """
     @property
     def time_budget(self) -> float | None:
@@ -3010,21 +2922,11 @@ class PlanOptions:
     def replace(
         self,
         *,
-        start_limit_tolerance: SupportsFloat = ...,
         seeds: SupportsIndex = ...,
         control_points: SupportsIndex = ...,
-        samples_per_span: SupportsIndex = ...,
-        iterations: SupportsIndex = ...,
-        history: SupportsIndex = ...,
-        initial_step: SupportsFloat = ...,
-        acceleration_weight: SupportsFloat = ...,
-        velocity_weight: SupportsFloat = ...,
-        collision: CollisionWeights = ...,
-        validate_substeps: SupportsIndex = ...,
+        clearance: SupportsFloat = ...,
+        max_samples: SupportsIndex = ...,
         rng_seed: SupportsIndex = ...,
-        rrt: RrtOptions = ...,
-        shortcut: ShortcutOptions = ...,
-        goal_ik: IkOptions = ...,
         time_budget: SupportsFloat | None = ...,
     ) -> PlanOptions:
         """A copy with the fields given changed."""
@@ -3062,7 +2964,7 @@ class PlanProblem:
         `None`, the joints only that hand moves stay where `start` has them), and come back as
         that tuple. `plan`
         solves IK for them from `start`, its other seeds drawn around it at spreads growing to
-        the joints' whole ranges (`PlanOptions.goal_ik`, with more seeds where those find
+        the joints' whole ranges (`IkOptions()`'s, with more seeds where those find
         nothing collision-free), and the path ends at the collision-free solution nearest
         `start`, up to whole turns, that keeps the problem's constraints.
         """
@@ -3091,7 +2993,7 @@ class PlanProblem:
     def tool_offsets(self) -> tuple[Pose | None, ...]:
         """Optional per-hand tool frame offset in each hand's IK frame (empty, a single `Pose`,
         or a `Pose` or `None` per hand): for a pose goal, each targeted hand's pose targets
-        that offset frame instead of the hand's IK frame, and `goal_ik`'s tolerances are met
+        that offset frame instead of the hand's IK frame, and `IkOptions()`'s tolerances are met
         there. Its steps drive the hand's IK frame toward the target moved back by the offset,
         so where an arm cannot cancel a turn left at the tool (one of five joints, or with a
         joint at its limit), a tool pose it can reach may still be reported unreachable.
@@ -3437,7 +3339,7 @@ class Rest:
     @property
     def tipping(self) -> float:
         """How far its weight can be tipped, any way, before its contacts no longer hold it
-        (radians): at least `RestOptions.tipping`.
+        (radians): at least 5°.
         """
     @property
     def cost(self) -> float:
@@ -3491,7 +3393,7 @@ class RestFailure:
     @final
     class Tips(RestFailure):
         """It is held at `pose`, but its weight can be tipped only by `tipping` (radians), less than
-        `RestOptions.tipping`; `blocked` what would be in its way there even if it held.
+        5°; `blocked` what would be in its way there even if it held.
         """
 
         __match_args__ = ("pose", "support", "tipping", "blocked")
@@ -3527,18 +3429,7 @@ class RestOptions:
     """How `rests_on` and `falls_into` set objects down. The surfaces' frame has its z axis up,
     against gravity.
     """
-    def __new__(
-        cls,
-        *,
-        turns: SupportsIndex = ...,
-        spacing: SupportsFloat = ...,
-        touching: SupportsFloat = ...,
-        clearance: SupportsFloat = ...,
-        tipping: SupportsFloat = ...,
-        friction: SupportsFloat = ...,
-        look_closer: bool = ...,
-        seen_from_above_holds: bool = ...,
-    ) -> Self: ...
+    def __new__(cls, *, turns: SupportsIndex = ..., spacing: SupportsFloat = ...) -> Self: ...
     @property
     def turns(self) -> int:
         """The turns about the vertical each spot is tried at, from a problem's `rotation` round a
@@ -3549,47 +3440,10 @@ class RestOptions:
         """How far apart the spots its middle is set down over lie, seen from above (meters):
         1 cm.
         """
-    @property
-    def touching(self) -> float:
-        """How near under the object a support point counts as touching it (meters): 2 mm."""
-    @property
-    def clearance(self) -> float:
-        """How far every point that is not the support's stays from the object (meters): 1 cm,
-        so that `place` checks it clear where it was found clear.
-        """
-    @property
-    def tipping(self) -> float:
-        """How far the object's weight must be able to tip, any way, with its contacts still
-        holding it (radians), in [0, π/2): 5°.
-        """
-    @property
-    def friction(self) -> float:
-        """The friction between the object and what it rests on: 0.5."""
-    @property
-    def look_closer(self) -> bool:
-        """Whether a rest narrower than the spots are apart is looked for closer about one place
-        a turn: `True`.
-        """
-    @property
-    def seen_from_above_holds(self) -> bool:
-        """Whether a support point whose normal faces down holds the object up where it was seen
-        from above: `True`, since the normals of a top read with noise can face down in
-        places.
-        """
+    TOUCHING: ClassVar[float]
     @override
     def __repr__(self) -> str: ...
-    def replace(
-        self,
-        *,
-        turns: SupportsIndex = ...,
-        spacing: SupportsFloat = ...,
-        touching: SupportsFloat = ...,
-        clearance: SupportsFloat = ...,
-        tipping: SupportsFloat = ...,
-        friction: SupportsFloat = ...,
-        look_closer: bool = ...,
-        seen_from_above_holds: bool = ...,
-    ) -> RestOptions:
+    def replace(self, *, turns: SupportsIndex = ..., spacing: SupportsFloat = ...) -> RestOptions:
         """A copy with the fields given changed."""
 
 @final
@@ -3761,11 +3615,11 @@ class Robot:
         """Whether every joint of `q` is within its `bounds`: any value of a continuous joint is."""
     def tip(self, hand: SupportsIndex) -> float:
         """How far hand `hand`'s spheres reach past its IK frame along the frame's z axis at the
-        default configuration (meters): how much deeper than a grasp the fingertips go, for
-        `ShapeGraspOptions.tip`. Negative where every sphere stays short of the frame. Along z, as
-        a hand's frame points out of the hand (`RobotOptions.ee_links`): for a frame whose fingers
-        point another way (`Qualification.finger_directions`) it measures something else, until a
-        frame turned to fit stands in (`RobotOptions.frames`).
+        default configuration (meters): how much deeper than a grasp the fingertips go, as a
+        shape's grasps (`grasps`) take it. Negative where every sphere stays short of the frame.
+        Along z, as a hand's frame points out of the hand (`RobotOptions.ee_links`): for a frame
+        whose fingers point another way (`Qualification.finger_directions`) it measures something
+        else, until a frame turned to fit stands in (`RobotOptions.frames`).
         """
     def gripper(self, hand: SupportsIndex, calibration: GripperCalibration) -> Gripper:
         """Hand `hand` as a parallel-jaw gripper with the widths, finger joints and friction a
@@ -3794,11 +3648,10 @@ class Robot:
         """How well the collision spheres fit the robot's geometry, link by link, how far each hand's
         spheres reach past its IK frame, which way its fingers point in it, and the pairs of links
         never checked and why: what to check before planning with a new robot or a hand-tuned
-        collision model. Measured against the geometry the spheres are fitted to, with
-        `RobotOptions.spheres`' seed. It reads the mesh files, so it takes about as long as
-        fitting, and `pair_meshes` (off by default) seconds more: for each ignored pair but adjacent
-        links and attached objects, what its meshes can do (`IgnoredPair.meshes`). Raises
-        `LoadError` where a mesh cannot be read.
+        collision model. Measured against the geometry the spheres are fitted to. It reads the mesh
+        files, so it takes about as long as fitting, and `pair_meshes` (off by default) seconds
+        more: for each ignored pair but adjacent links and attached objects, what its meshes can do
+        (`IgnoredPair.meshes`). Raises `LoadError` where a mesh cannot be read.
         """
     def detach(self, name: str) -> Robot:
         """The robot without the attached object named `name`."""
@@ -3859,13 +3712,13 @@ class RobotOptions:
     def __new__(
         cls,
         *,
-        base_link: str | None = ...,
         ee_links: Iterable[str] = ...,
         frames: Iterable[Frame] = ...,
         finger_links: Mapping[str, Iterable[str]] = ...,
         default_q: Mapping[str, SupportsFloat] = ...,
         lock_joints: Mapping[str, SupportsFloat] = ...,
         joint_limits: Mapping[str, JointLimits] = ...,
+        limit_tolerance: SupportsFloat = ...,
         package_dirs: Iterable[StrPath] = ...,
         collision_model: CollisionModel | None = ...,
         spheres: SphereOptions = ...,
@@ -3879,9 +3732,6 @@ class RobotOptions:
         jerk_scale: SupportsFloat = ...,
         torque: TorqueOptions | None = ...,
     ) -> Self: ...
-    @property
-    def base_link(self) -> str | None:
-        """Root of the planned tree; defaults to the description's root link."""
     @property
     def ee_links(self) -> tuple[str, ...]:
         """IK target frames, one per hand (end effector): links by name, an MJCF's named
@@ -3925,6 +3775,15 @@ class RobotOptions:
         scales below apply on top. Planar, ball and floating joints become joints named
         `<joint>_x`, `_y`, `_z` (translations, which need position limits from here) and
         `_theta` or `_rx`, `_ry`, `_rz` (rotations).
+        """
+    @property
+    def limit_tolerance(self) -> float:
+        """How far past a joint's limit a start may read and still be planned from (radians, or
+        meters for a prismatic joint): 1 mrad, as a joint held at its stop reads a hair past
+        it. `plan`, `follow` and the tasks clamp such a start onto the limit before using it,
+        and the path starts at the corrected configuration. A start farther out raises
+        `InputError` naming the joint, its value and its limits. 0 is strict. It forgives joint
+        limits, not contacts.
         """
     @property
     def package_dirs(self) -> tuple[Path, ...]:
@@ -3990,13 +3849,13 @@ class RobotOptions:
     def replace(
         self,
         *,
-        base_link: str | None = ...,
         ee_links: Iterable[str] = ...,
         frames: Iterable[Frame] = ...,
         finger_links: Mapping[str, Iterable[str]] = ...,
         default_q: Mapping[str, SupportsFloat] = ...,
         lock_joints: Mapping[str, SupportsFloat] = ...,
         joint_limits: Mapping[str, JointLimits] = ...,
+        limit_tolerance: SupportsFloat = ...,
         package_dirs: Iterable[StrPath] = ...,
         collision_model: CollisionModel | None = ...,
         spheres: SphereOptions = ...,
@@ -4045,56 +3904,6 @@ class RobotPart:
     def __hash__(self) -> int: ...
     @override
     def __ne__(self, value: builtins.object, /) -> bool: ...
-
-@final
-class RrtOptions:
-    """How the search for each path runs: RRT-Connect after the straight line."""
-    def __new__(
-        cls,
-        *,
-        range: SupportsFloat = ...,
-        resolution: SupportsFloat = ...,
-        max_iterations: SupportsIndex = ...,
-        rng_seed: SupportsIndex = ...,
-        clearance: SupportsFloat = ...,
-        clearance_ramp: SupportsFloat = ...,
-    ) -> Self: ...
-    @property
-    def range(self) -> float:
-        """Longest edge a tree grows by (joint-space distance)."""
-    @property
-    def resolution(self) -> float:
-        """Spacing of collision checks along edges (joint-space distance), at least 1e-4."""
-    @property
-    def max_iterations(self) -> int:
-        """Samples a problem draws from the joint ranges before it gives up. 0 tries only the
-        straight lines and their bends.
-        """
-    @property
-    def rng_seed(self) -> int:
-        """Where in the Halton sequence samples start."""
-    @property
-    def clearance(self) -> float:
-        """Clearance edges keep from the world (meters), shrinking to zero within
-        `clearance_ramp` (joint-space distance) of the start and the goals, which may touch the
-        world.
-        """
-    @property
-    def clearance_ramp(self) -> float:
-        """Joint-space distance from the path's ends over which the clearance ramps up."""
-    @override
-    def __repr__(self) -> str: ...
-    def replace(
-        self,
-        *,
-        range: SupportsFloat = ...,
-        resolution: SupportsFloat = ...,
-        max_iterations: SupportsIndex = ...,
-        rng_seed: SupportsIndex = ...,
-        clearance: SupportsFloat = ...,
-        clearance_ramp: SupportsFloat = ...,
-    ) -> RrtOptions:
-        """A copy with the fields given changed."""
 
 @final
 class Screw:
@@ -4275,71 +4084,6 @@ class Sequence:
     @override
     def __repr__(self) -> str: ...
 
-@final
-class ServoOptions:
-    """How `servo` moves the hand."""
-    def __new__(
-        cls,
-        *,
-        hand: SupportsIndex = ...,
-        dt: SupportsFloat = ...,
-        gain: SupportsFloat = ...,
-        linear: SupportsFloat = ...,
-        angular: SupportsFloat = ...,
-        slow_within: SupportsFloat = ...,
-        halt_within: SupportsFloat = ...,
-        damping: SupportsFloat = ...,
-    ) -> Self: ...
-    @property
-    def hand(self) -> int:
-        """The hand that moves."""
-    @property
-    def dt(self) -> float:
-        """The control period (seconds): 10 ms."""
-    @property
-    def gain(self) -> float:
-        """Gain from the pose's error to the hand's velocity (1/s): 4."""
-    @property
-    def linear(self) -> float:
-        """Cap on the hand's speed (m/s): 0.1."""
-    @property
-    def angular(self) -> float:
-        """Cap on how fast it turns (rad/s): 0.5."""
-    @property
-    def slow_within(self) -> float:
-        """Clearance where it would come to rest, braking from the state it commands, below which
-        it slows (meters): 2 cm, as MoveIt Servo's scene threshold.
-        """
-    @property
-    def halt_within(self) -> float:
-        """Clearance where it would come to rest at which it brakes to rest instead (meters):
-        2 mm.
-        """
-    @property
-    def damping(self) -> float:
-        """The least damping of the least-squares solve: 0.05. Along a direction the arm moves the
-        hand in weakly, with singular value `s`, the solve gives the hand
-        `s² / (s² + damping²)` of the motion asked, so more damping reads steps near a singular
-        pose as `ServoStatus.Stalled` sooner, with the hand still creeping on. The hand's
-        weakest direction is damped by more where the joints could not follow what this much
-        asks along it. With none at all the status changes back and forth at a singular pose.
-        """
-    @override
-    def __repr__(self) -> str: ...
-    def replace(
-        self,
-        *,
-        hand: SupportsIndex = ...,
-        dt: SupportsFloat = ...,
-        gain: SupportsFloat = ...,
-        linear: SupportsFloat = ...,
-        angular: SupportsFloat = ...,
-        slow_within: SupportsFloat = ...,
-        halt_within: SupportsFloat = ...,
-        damping: SupportsFloat = ...,
-    ) -> ServoOptions:
-        """A copy with the fields given changed."""
-
 @disjoint_base
 class ServoStatus:
     """What a servo step did."""
@@ -4428,11 +4172,11 @@ class ServoStep:
     @property
     def contacts(self) -> tuple[Contact.World | Contact.SelfCollision, ...]:
         """What it slows or halts for, nearest first, as `Device.contacts` lists it: what the robot
-        comes within `slow_within` of at the configuration that comes nearest on the braking path
-        that decided it, from the state it would command at full speed; at a graze, within 0.1 mm
-        more, as a GPU device's clearances and its CPU threads' may differ. Pairs of the robot's
-        own links only where they halted it, at contact; otherwise only the world's obstacles.
-        Empty for a step that does neither.
+        comes within 2 cm of at the configuration that comes nearest on the braking path that
+        decided it, from the state it would command at full speed; at a graze, within 0.1 mm more,
+        as a GPU device's clearances and its CPU threads' may differ. Pairs of the robot's own
+        links only where they halted it, at contact; otherwise only the world's obstacles. Empty
+        for a step that does neither.
         """
     @override
     def __repr__(self) -> str: ...
@@ -4448,9 +4192,7 @@ class ShapeGraspOptions:
         *,
         depth: SupportsFloat = ...,
         turns: SupportsIndex = ...,
-        tip: SupportsFloat | None = ...,
         floor: SupportsFloat | None = ...,
-        overlap: SupportsFloat = ...,
         along: SupportsFloat = ...,
         tilt: SupportsFloat = ...,
     ) -> Self: ...
@@ -4463,25 +4205,16 @@ class ShapeGraspOptions:
     def turns(self) -> int:
         """Grasps spread around a round object's axis: 8."""
     @property
-    def tip(self) -> float | None:
-        """How far the fingers reach past the IK frame along its z axis (meters): `None`, the
-        gripper's (`Gripper.tip`, as `Robot.tip` measures it).
-        """
-    @property
     def floor(self) -> float | None:
         """A height the hand's frame and its open fingers stay above, in the frame the object is
-        placed in (meters): the top of the table it stands on, and room to spare. A grasp from
+        placed in (meters): the top of the table it stands on, and room to spare. The fingers
+        reach past the frame as far as the hand's spheres do (`Gripper.tip`). A grasp from
         above that would take them lower holds the object less deep, and one that leaves less
-        than `overlap` of the fingers in it is left out, as are grasps from the side whose lower
-        finger would be under the floor, and grasps from below: tilted up so far that the hand
-        behind the frame, as far back as its spheres reach, would drop past the room the frame
-        and the open fingertips keep over the floor. `None` for no floor.
-        """
-    @property
-    def overlap(self) -> float:
-        """The least the fingers reach into the object, from their tips, in a grasp from above
-        over a `floor` (meters): 1 cm. An object whose top is less than this over the floor has
-        no grasp from above.
+        than 1 cm of the fingers in it is left out (an object whose top is less than that over
+        the floor has no grasp from above), as are grasps from the side whose lower finger
+        would be under the floor, and grasps from below: tilted up so far that the hand behind
+        the frame, as far back as its spheres reach, would drop past the room the frame and the
+        open fingertips keep over the floor. `None` for no floor.
         """
     @property
     def along(self) -> float:
@@ -4499,7 +4232,7 @@ class ShapeGraspOptions:
         turns the hand's z axis toward the square grasp's x axis, then by `-tilt`. A side grasp
         of an upright mug comes pitched down and pitched up, for an arm that reaches a low
         object only pitched. Over a `floor`, a turned grasp is kept by the square grasps'
-        rules but never drawn back to a shallower depth, and `overlap` is not asked of it.
+        rules but never drawn back to a shallower depth, and the overlap is not asked of it.
         """
     @override
     def __repr__(self) -> str: ...
@@ -4508,66 +4241,10 @@ class ShapeGraspOptions:
         *,
         depth: SupportsFloat = ...,
         turns: SupportsIndex = ...,
-        tip: SupportsFloat | None = ...,
         floor: SupportsFloat | None = ...,
-        overlap: SupportsFloat = ...,
         along: SupportsFloat = ...,
         tilt: SupportsFloat = ...,
     ) -> ShapeGraspOptions:
-        """A copy with the fields given changed."""
-
-@final
-class ShortcutOptions:
-    """How the path found is shortened and smoothed."""
-    def __new__(
-        cls,
-        *,
-        resolution: SupportsFloat = ...,
-        passes: SupportsIndex = ...,
-        min_change: SupportsFloat = ...,
-        straighten: bool = ...,
-        clearance: SupportsFloat = ...,
-        clearance_ramp: SupportsFloat = ...,
-    ) -> Self: ...
-    @property
-    def resolution(self) -> float:
-        """Spacing of collision checks along new edges (joint-space distance), at least 1e-4."""
-    @property
-    def passes(self) -> int:
-        """Passes of shortcutting and smoothing at most; they stop early once a pass changes
-        nothing.
-        """
-    @property
-    def min_change(self) -> float:
-        """Smoothing moves a waypoint, and straightening a joint shortens the path, only by at
-        least this much (joint-space distance); infinity turns both off.
-        """
-    @property
-    def straighten(self) -> bool:
-        """Straighten each joint in turn after the first pass's shortcuts: about 1% shorter paths
-        on the Panda benchmark, and 13-18% on pick-and-place carries.
-        """
-    @property
-    def clearance(self) -> float:
-        """Clearance new edges keep from the world (meters), so the path does not pull taut
-        against obstacles. It shrinks to zero within `clearance_ramp` (joint-space distance) of
-        the path's ends, which may touch the world.
-        """
-    @property
-    def clearance_ramp(self) -> float:
-        """Joint-space distance from the path's ends over which the clearance ramps up."""
-    @override
-    def __repr__(self) -> str: ...
-    def replace(
-        self,
-        *,
-        resolution: SupportsFloat = ...,
-        passes: SupportsIndex = ...,
-        min_change: SupportsFloat = ...,
-        straighten: bool = ...,
-        clearance: SupportsFloat = ...,
-        clearance_ramp: SupportsFloat = ...,
-    ) -> ShortcutOptions:
         """A copy with the fields given changed."""
 
 @final
@@ -4595,7 +4272,6 @@ class SphereOptions:
         max_overhang: SupportsFloat | None = ...,
         voxel_size: SupportsFloat = ...,
         self_collision_samples: SupportsIndex = ...,
-        rng_seed: SupportsIndex = ...,
     ) -> Self: ...
     @property
     def budget(self) -> int | None:
@@ -4637,9 +4313,6 @@ class SphereOptions:
     @property
     def self_collision_samples(self) -> int:
         """Random configurations used to find link pairs that never collide."""
-    @property
-    def rng_seed(self) -> int:
-        """Seed of the fit's random choices and those configurations."""
     @override
     def __eq__(self, value: builtins.object, /) -> bool: ...
     __hash__: ClassVar[None]  # type: ignore[assignment]  # pyright: ignore[reportIncompatibleMethodOverride]
@@ -4655,7 +4328,6 @@ class SphereOptions:
         max_overhang: SupportsFloat | None = ...,
         voxel_size: SupportsFloat = ...,
         self_collision_samples: SupportsIndex = ...,
-        rng_seed: SupportsIndex = ...,
     ) -> SphereOptions:
         """A copy with the fields given changed."""
 
@@ -4734,13 +4406,13 @@ class Surface:
         one camera's view: grasp it with `shell=None`.
         """
     @staticmethod
-    def from_shapes(shapes: Iterable[Obstacle], spacing: SupportsFloat) -> Surface:
+    def from_shapes(shapes: Iterable[Obstacle]) -> Surface:
         """Points over the surfaces of known `shapes` (`Obstacle`s), each with the unit normal
-        out of its shape, every point of a surface within half of `spacing` of one: for
-        `rests_on` and `falls_into`, `RestOptions().touching`, the cells they read the support
-        in, so every cell over a top holds one. Too many points in all is an `InputError`. A
-        point inside another of the shapes is left out, and a distance grid's surface is where
-        its distance is zero. Every point is the object's; where it was seen from is not known.
+        out of its shape, every point of a surface within 1 mm of one, so every 2 mm cell
+        `rests_on` and `falls_into` read the support in holds one over a top. Too many points
+        in all is an `InputError`. A point inside another of the shapes is left out, and a
+        distance grid's surface is where its distance is zero. Every point is the object's;
+        where it was seen from is not known.
         """
     def join(self, other: Surface) -> Surface:
         """A copy with `other`'s points after this surface's: two views of one scene as one
@@ -4782,14 +4454,12 @@ class SurfaceGraspOptions:
         turns: SupportsIndex = ...,
         floor: SupportsFloat | None = ...,
         overlap: SupportsFloat = ...,
-        contact: SupportsFloat = ...,
         approach: SupportsFloat = ...,
         shell: SupportsFloat | None = ...,
         narrow: bool = ...,
         near: ArrayLike | None = ...,
         close_on: ArrayLike | None = ...,
         clearance: SupportsFloat = ...,
-        first_touch: bool = ...,
     ) -> Self: ...
     @property
     def turns(self) -> int:
@@ -4805,9 +4475,6 @@ class SurfaceGraspOptions:
         """The least of the fingers that stays on the patches they close on where the hand is
         drawn back to stay clear (meters): 1 cm.
         """
-    @property
-    def contact(self) -> float:
-        """The radius of the patch a fingertip presses on (meters): 5 mm."""
     @property
     def approach(self) -> float:
         """How far the hand comes in straight along its z axis to a grasp, a way that must be
@@ -4843,21 +4510,16 @@ class SurfaceGraspOptions:
         at the grasp (meters): 0. 2.5 mm suits a world of distance grids a few millimeters
         fine.
         """
-    @property
-    def first_touch(self) -> bool:
-        """Whether, within each turn, grasps whose fingers close onto their patches before they
-        meet any other part of what was seen of the object come first: `True`.
-        """
+    CONTACT: ClassVar[float]
     @override
     def __repr__(self) -> str: ...
     def order_for_turn(
         self, gripper: Gripper, grasps: Iterable[Grasp], screw: Screw | None = None
     ) -> tuple[Grasp, ...]:
         """`grasps` ordered by the moment their fingertips can exert about this turn's axis,
-        greatest first, with `gripper`'s friction and these options' `contact`
-        (`Grasp.moment`), equal moments in the order given: Rust's `order_for_turn`, which
-        orders them in place. `screw` is the measured screw in the grasps' frame, or `None` to
-        turn each hand about its own z axis.
+        greatest first, with `gripper`'s friction (`Grasp.moment`), equal moments in the order
+        given: Rust's `order_for_turn`, which orders them in place. `screw` is the measured
+        screw in the grasps' frame, or `None` to turn each hand about its own z axis.
         """
     def replace(
         self,
@@ -4865,14 +4527,12 @@ class SurfaceGraspOptions:
         turns: SupportsIndex = ...,
         floor: SupportsFloat | None = ...,
         overlap: SupportsFloat = ...,
-        contact: SupportsFloat = ...,
         approach: SupportsFloat = ...,
         shell: SupportsFloat | None = ...,
         narrow: bool = ...,
         near: ArrayLike | None = ...,
         close_on: ArrayLike | None = ...,
         clearance: SupportsFloat = ...,
-        first_touch: bool = ...,
     ) -> SurfaceGraspOptions:
         """A copy with the fields given changed."""
 
@@ -4900,34 +4560,22 @@ class TaskOptions:
     def __new__(
         cls,
         *,
-        held_spheres: SphereOptions = ...,
         ik: IkOptions = ...,
         plan: PlanOptions = ...,
-        tool_path: ToolPathOptions = ...,
-        tool_speed: SupportsFloat = ...,
+        tool_speed: SupportsFloat | None = ...,
         tool_speed_near: SupportsFloat | None = ...,
         min_fraction: SupportsFloat = ...,
     ) -> Self: ...
-    @property
-    def held_spheres(self) -> SphereOptions:
-        """Sphere fit for objects carried by a pick or a moving turn: holding all of it, within its
-        tolerance, however many spheres that takes.
-        """
     @property
     def ik(self) -> IkOptions:
         """IK at each grasp or release."""
     @property
     def plan(self) -> PlanOptions:
-        """The planned paths from the start; start_limit_tolerance also corrects the task's initial
-        configuration, even when its transit is disabled.
-        """
+        """The planned paths from the start."""
     @property
-    def tool_path(self) -> ToolPathOptions:
-        """The straight moves."""
-    @property
-    def tool_speed(self) -> float:
-        """The hand's speed cap on the straight moves (m/s): 10 cm/s. `math.inf` leaves it
-        uncapped, the moves as fast as the joints' limits allow.
+    def tool_speed(self) -> float | None:
+        """The hand's speed cap on the straight moves (m/s): 10 cm/s. `None` leaves it uncapped,
+        the moves as fast as the joints' limits allow.
         """
     @property
     def tool_speed_near(self) -> float | None:
@@ -4948,11 +4596,9 @@ class TaskOptions:
     def replace(
         self,
         *,
-        held_spheres: SphereOptions = ...,
         ik: IkOptions = ...,
         plan: PlanOptions = ...,
-        tool_path: ToolPathOptions = ...,
-        tool_speed: SupportsFloat = ...,
+        tool_speed: SupportsFloat | None = ...,
         tool_speed_near: SupportsFloat | None = ...,
         min_fraction: SupportsFloat = ...,
     ) -> TaskOptions:
@@ -5166,27 +4812,13 @@ class ToolPathOptions:
     def __new__(
         cls,
         *,
-        start_limit_tolerance: SupportsFloat = ...,
         step: SupportsFloat = ...,
-        rotation_step: SupportsFloat = ...,
         precision: SupportsFloat = ...,
         rotation_precision: SupportsFloat = ...,
-        resolution: SupportsFloat = ...,
-        iterations: SupportsIndex = ...,
     ) -> Self: ...
-    @property
-    def start_limit_tolerance(self) -> float:
-        """Largest start-position violation to clamp, in radians (meters for prismatic joints).
-        Default 0 is strict. Larger violations are errors; continuous joints stay unchanged.
-        The path begins at the corrected configuration. It forgives joint limits, not
-        contacts: see `ToolPathStop.Collision`.
-        """
     @property
     def step(self) -> float:
         """Largest step of the hand between configurations (meters): 5 mm, at least 10 µm."""
-    @property
-    def rotation_step(self) -> float:
-        """Largest turn of the hand between configurations (radians): 0.05, at least 1e-5."""
     @property
     def precision(self) -> float:
         """Default position accuracy along the path, in meters (0.001). This also scales IK
@@ -5197,14 +4829,6 @@ class ToolPathOptions:
         """Default orientation accuracy along the path, in radians (0.01). This also scales IK
         convergence. Give a hand intentional roll or yaw freedom with `PoseTolerance`.
         """
-    @property
-    def resolution(self) -> float:
-        """Joint-space spacing of collision checks, as `RrtOptions.resolution`."""
-    @property
-    def iterations(self) -> int:
-        """Damped-least-squares iterations per step at most: 30. Each configuration is held to a
-        tenth of the precisions.
-        """
     @override
     def __repr__(self) -> str: ...
     def check(self) -> None:
@@ -5214,13 +4838,9 @@ class ToolPathOptions:
     def replace(
         self,
         *,
-        start_limit_tolerance: SupportsFloat = ...,
         step: SupportsFloat = ...,
-        rotation_step: SupportsFloat = ...,
         precision: SupportsFloat = ...,
         rotation_precision: SupportsFloat = ...,
-        resolution: SupportsFloat = ...,
-        iterations: SupportsIndex = ...,
     ) -> ToolPathOptions:
         """A copy with the fields given changed."""
 
@@ -5337,30 +4957,20 @@ class Touch:
 @final
 class Trajectory:
     """A rest-to-rest joint trajectory: a path whose first three and last three control points are
-    equal, and the time map that runs along it. A trajectory from a moving start
-    (`Trajectory.moving`) starts with the motion its first control points encode; a controlled stop
+    equal, and the time map that runs along it. A trajectory from a moving start (`start`) starts
+    with the motion its first control points encode; a controlled stop
     (`Trajectory.stop`) starts partway along its path and comes to rest before its end.
     `Trajectory.check` verifies one before it runs.
     """
     def __new__(
-        cls, robot: Robot, control_points: ArrayLike, speed_scale: SupportsFloat = 1.0
+        cls,
+        robot: Robot,
+        control_points: ArrayLike,
+        speed_scale: SupportsFloat = 1.0,
+        hand_speeds: HandSpeed | Iterable[HandSpeed] | None = None,
+        start: StartMotion | None = None,
+        holding: Held | None = None,
     ) -> Self: ...
-    @staticmethod
-    def with_hand_speed(
-        robot: Robot, control_points: ArrayLike, speeds: HandSpeed | Iterable[HandSpeed]
-    ) -> Trajectory:
-        """Times a planned path as fast as `Trajectory(...)` does while each of `speeds` (one
-        `HandSpeed` or several) keeps its hand under its caps too: along the whole path, as a
-        tool moved along one may need, or only near a point (`HandSpeed.near`), as a motion
-        joined into the move to a grasp needs to arrive slowly. `check` checks the joints' limits
-        only.
-        """
-    @staticmethod
-    def moving(robot: Robot, control_points: ArrayLike, motion: StartMotion) -> Trajectory:
-        """Times a path planned from a moving start (`PlanProblem.start_motion`) so that it starts
-        with exactly that velocity and acceleration. Raises `UnsafeError` if no timing of the path
-        from that motion keeps the limits, as when it cannot brake in time.
-        """
     @property
     def dof(self) -> int:
         """Joints per configuration."""
@@ -5393,22 +5003,19 @@ class Trajectory:
     def stop(self, robot: Robot, t: SupportsFloat) -> Trajectory:
         """This trajectory from time `t` on, braking to rest along its path: a controlled stop, for
         when the motion must not go on. It starts in exactly the state at `t`; verify it with
-        `check_from`. Raises `UnsafeError` if no such stop ends before the path does.
+        `check` from that state. Raises `UnsafeError` if no such stop ends before the path does.
         """
     def sample(self, hz: SupportsFloat) -> JointTrajectory:
         """The trajectory sampled `hz` times per second, from its start to its exact end."""
-    def check(self, robot: Robot) -> None:
-        """Verifies the trajectory is safe to run on `robot`: finite, at rest at both ends, within
-        every position limit, and within every velocity, acceleration and jerk limit, and where
-        the robot keeps torque limits, every torque limit. Raises `UnsafeError` if not.
+    def check(self, robot: Robot, start: JointState | None = None) -> None:
+        """Verifies the trajectory is safe to run on `robot`: finite, at rest at both ends (or at
+        `start`, the `JointState` a trajectory that starts in motion starts in), within every
+        position limit, and within every velocity, acceleration and jerk limit, and where the
+        robot keeps torque limits, every torque limit. Raises `UnsafeError` if not.
         """
     def torque_load(self, robot: Robot) -> NDArray[np.float32]:
         """Each joint's largest torque along the trajectory as a share of its limit on that side:
         1 at the limit, 0 for a joint without one. For a robot loaded with `RobotOptions.torque`.
-        """
-    def check_from(self, robot: Robot, start: JointState) -> None:
-        """`check` for a trajectory that starts in motion (`Trajectory.moving`): it must start at
-        `start` instead of at rest.
         """
     @override
     def __repr__(self) -> str: ...
@@ -5806,21 +5413,16 @@ def ik_failures(
     A retry that reaches only in collision supplies the contacts. If it finds a free solution,
     `ReachedWithoutPush` gives its configuration and the original hand errors. That solve costs
     what theirs did, so it runs only when asked for, here. A problem past a hand's reach bound
-    takes no steps in `solve_ik` and is solved here without the bound or the push, whatever
-    `collision_step`, to measure how near each hand comes.
+    takes no steps in `solve_ik` and is solved here without the bound or the push, to measure how
+    near each hand comes.
     """
 
-def join(
-    device: Device,
-    worlds: Worlds,
-    sequences: Iterable[Sequence],
-    options: JoinOptions | None = None,
-) -> list[Joined]:
+def join(device: Device, worlds: Worlds, sequences: Iterable[Sequence]) -> list[Joined]:
     """Joins each sequence's motions into one path that passes each join without stopping, within the
     blend radius of it, where that is sooner and collision-free in the sequence's world: a list of
     one `Joined` per sequence, in order. Sequences run on the device's threads; those that hold an
     object run as a batch for each object and grasp, on a device holding it, and `device` must not
-    hold one in that hand already. `JoinOptions()` if not given.
+    hold one in that hand already.
     """
 
 from . import lerobot as lerobot
@@ -5897,7 +5499,7 @@ def rests_on(
     """Rests of each of `problems` (`RestProblem`s) on `surfaces` (`Surface`s), in their order: per
     problem, a tuple of `Rest`, poses of its object where it rests on its surface's `object`
     points (the support; empty flags: every point is), clear of every other point by
-    `RestOptions.clearance` and under none. They come at every turn, the first few spread over the
+    1 cm and under none. They come at every turn, the first few spread over the
     support, or nearest the problem's `near` first. The problems run on the device's threads.
     `RestOptions()` if not given.
     """
@@ -5909,19 +5511,22 @@ def servo(
     worlds: Worlds,
     world: SupportsIndex,
     state: JointState,
+    hand: SupportsIndex,
     target: Pose,
-    options: ServoOptions | None = None,
+    dt: SupportsFloat,
 ) -> ServoStep:
-    """One control step from `state` toward the hand at `target`, in world `world` of `worlds`: the
-    joint state that best follows the hand velocity the pose's error asks for, within the joints'
-    velocity, acceleration and jerk limits. It is slowed where braking from that state would bring
-    the robot near an obstacle and braked to rest where it would bring it within
-    `ServoOptions.halt_within`, and each joint brakes in time to rest within its range. A step that
-    slows or halts lists what for (`ServoStep.contacts`); one whose free joints give the hand under
-    a hundredth of the motion asked is `ServoStatus.Stalled`. A caller
-    holds the `JointState` between steps: each step starts from the one the last returned
-    (`ServoStep.state`), its velocity and acceleration with it, and the first from where the robot
-    is, at rest.
+    """One control step of hand `hand` from `state` toward `target`, in world `world` of `worlds`:
+    the joint state to command for the next `dt` seconds that best follows the hand velocity the
+    pose's error asks for, within the joints' velocity, acceleration and jerk limits. `dt` is the
+    period the caller's loop runs at: a step takes its joints that far along, so a loop that runs
+    more often than it says moves the hand faster than its caps. The hand moves at 4 times the
+    pose's error per second, within 0.1 m/s and 0.5 rad/s. It is slowed where braking from that
+    state would bring the robot within 2 cm of an obstacle and braked to rest where it would bring
+    it within 2 mm, and each joint brakes in time to rest within its range. A step that slows or
+    halts lists what for (`ServoStep.contacts`); one whose free joints give the hand under a
+    hundredth of the motion asked is `ServoStatus.Stalled`. A caller holds the `JointState` between
+    steps: each step starts from the one the last returned (`ServoStep.state`), its velocity and
+    acceleration with it, and the first from where the robot is, at rest.
     """
 
 def solve_ik(
@@ -5937,17 +5542,19 @@ def solve_ik(
 def time(
     device: Device,
     paths: Iterable[ArrayLike],
-    speed_scale: SupportsFloat = 1.0,
+    speed_scale: SupportsFloat | ArrayLike | None = None,
     hand_speeds: Iterable[HandSpeed | Iterable[HandSpeed]] | None = None,
+    start: Iterable[StartMotion | None] | None = None,
     holding: Iterable[Held | None] | None = None,
 ) -> tuple[Trajectory | Error, ...]:
-    """Times each of `paths` (control points, `(points, dof)` each) as `Trajectory` times one, on
-    the device's threads: the paths a call planned, timed in one call. With `hand_speeds`, one
-    list of `HandSpeed` per path, each path keeps its hands under its list's caps as
-    `Trajectory.with_hand_speed` does, and with `holding`, one `Held` or `None` per path, each is
-    timed carrying what it holds where the robot keeps torque limits, before `speed_scale` slows
-    it. A tuple holding each path's trajectory, or the error it would raise alone, in the paths'
-    order.
+    """Times each of `paths` (control points, `(points, dof)` each) as `Trajectory` times one, on the
+    device's threads: the paths a call planned, timed in one call. `speed_scale` slows the paths as
+    `Trajectory`'s does: one number for every path, or one per path. With `hand_speeds`, one list
+    of `HandSpeed` per path, each path keeps its hands under its list's caps; with `start`, one
+    `StartMotion` or `None` per path, each path planned from a moving start starts with that
+    motion; and with `holding`, one `Held` or `None` per path, each is timed carrying what it holds
+    where the robot keeps torque limits. The lists given hold one entry per path. A tuple holding
+    each path's trajectory, or the error it would raise alone, in the paths' order.
     """
 
 def turn(
@@ -6013,8 +5620,6 @@ __all__ = [
     "CollisionWeights",
     "solve_ik",
     "ik_failures",
-    "RrtOptions",
-    "ShortcutOptions",
     "PlanOptions",
     "StartMotion",
     "PlanProblem",
@@ -6046,7 +5651,6 @@ __all__ = [
     "FollowStatus",
     "Tick",
     "Follower",
-    "ServoOptions",
     "ServoStatus",
     "ServoStep",
     "servo",
@@ -6100,7 +5704,6 @@ __all__ = [
     "falls_into",
     "rest_failures",
     "Sequence",
-    "JoinOptions",
     "Joined",
     "join",
     "Clearance",

@@ -762,6 +762,9 @@ class Writer:
             elif callable(value):
                 decorators = ("override",) if name in OVERRIDES else ()
                 out.append(self.function(name, value, fn, inner, rust, decorators))
+            elif fn and fn.kind == "classattr":
+                ty = self.types.pyo3(fn.ret, True, rust)
+                out.append(f"{inner}{name}: ClassVar[{ty}]\n")
             elif isinstance(value, cls):
                 out.append(f"{inner}{name}: ClassVar[{cls.__name__}]\n")
             else:

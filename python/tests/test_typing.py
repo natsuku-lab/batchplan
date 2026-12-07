@@ -66,7 +66,7 @@ def test_a_typed_program_plans_times_and_picks() -> None:
     assert end, "a stop prints as words"
 
     gripper = robot.gripper(0, bp.GripperCalibration(0.08, 0.0, {}))
-    options = bp.ShapeGraspOptions(tip=robot.tip(np.intp(0)), floor=0.005)
+    options = bp.ShapeGraspOptions(floor=0.005)
     grasps = bp.grasps(world[box], gripper, options)
     pick = bp.Pick(0, robot.default_q, box, grasps, support=[table])
     outcome = bp.pick(device, worlds, [pick])[0]

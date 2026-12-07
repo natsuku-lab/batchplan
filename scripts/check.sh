@@ -2,9 +2,8 @@
 # Every check CI's lint, demos and python jobs run, on the library, `miru`, `datagen`, the demos
 # crate and the Python bindings: rustfmt with the style guide's options (stable, then the ones only
 # nightly has), clippy with each feature set, the docs and ruff on the Python, all with warnings
-# denied, the Python package's stubs and types, then the comments on bare `bool` arguments, the public surface's typed indices, the
-# exhaustive reports, the rules in scripts/shapes/ and the library's budgets. Run it before every
-# push.
+# denied, the Python package's stubs and types, the bare `bool` arguments, typed indices, exhaustive
+# reports, rules in scripts/shapes/ and library budgets. Run it before every push.
 #
 #   scripts/check.sh
 set -euo pipefail
