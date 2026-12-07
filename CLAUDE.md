@@ -56,7 +56,6 @@ How the pieces work is in [`docs/architecture.md`](docs/architecture.md) and eac
 - **Being removed: leave working, add nothing in their style.**
   - Kernel loops written out as source (`loops_written_out`, `WRITTEN_OUT`): naga's loop counters are off behind one audited `unsafe` block (`build_kernels`) and one hand's least squares is ordinary WGSL over vectors (`Chol6`); the loops still written out (over the joints, and over the stacked hands' vectors of four joints) go when what they index stays in registers without a constant index.
   - The cutoff on screened IK seeds (`SCREENED_SEEDS`), which a selection that is a reduction does not need.
-  - Type parameters and duplicated functions that exist only to steer the inliner.
   - Private arrays indexed at run time in the collision kernels past 64 link pairs or 32 joints (Mesa's RADV spills them, DX12's FXC refuses them): the answer is spheres placed in the world once per forward-kinematics pass, not more unrolling.
 
 ## Docs
@@ -91,5 +90,6 @@ The code follows [Google's Rust style guide](https://google.github.io/styleguide
   - A single run proves nothing.
   - Cover every class the change touches (CPU and GPU, each robot, batch sizes); none may regress.
 - **An inlining attribute carries its measurement.** `#[inline(always)]` or `#[inline(never)]` on hot code says in its comment what it bought and on which build; one without a measurement is removed and the removal measured. This workspace builds batchplan as one codegen unit (`Cargo.toml`) and a crate that depends on it builds it in sixteen, so a hot-path A/B covers both (`--config 'profile.release.package.batchplan.codegen-units=16'`), on x86 and on Apple silicon.
+- **A twin kept for speed is done right, or it goes.** Code duplicated or specialized for speed says in its comment what it bought, on which build and machine. A second copy of a function also has a parity test that holds the copies to each other; a type parameter over one body (`REGION`, `APART`, `Others`) needs none, each form held to the reference as the body is. It is removed only where a fresh A/B shows it buys nothing on any class: speed is never traded for fewer lines.
 - **The repo is public.** Keep hostnames and account details out of committed files (CI fails on a home directory's path).
 - **Comments only for what the next reader can't quickly recover from the code.** No comments referencing conversation context. If a workaround needs a paragraph of justification, fix the code instead.
