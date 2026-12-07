@@ -12,7 +12,7 @@ which keep every seed, `at(problem)`, `iter()` and `seeds(problem)`.
 
 Options and problems are built with struct update syntax (`..Default::default()`,
 `..PlanProblem::new(..)`). Answers (`Planned`, `Followed`, `Joined`, `IkSeed`), `Trajectory` and
-the enums that may grow (`Obstacle`, `Error`) are `#[non_exhaustive]`: read their fields, and give
+the enums that may grow (`Shape`, `Error`) are `#[non_exhaustive]`: read their fields, and give
 a `match` on them a wildcard arm. Failures, statuses and contacts are exhaustive, so a `match`
 names each case, and each prints as words.
 
@@ -180,7 +180,7 @@ Guide: [perception.md](perception.md).
 
 ## Devices
 
-Guide: [devices.md](devices.md).
+Guide: [robots.md](robots.md#devices).
 
 | | |
 |---|---|
@@ -267,25 +267,25 @@ Guide: [planning.md](planning.md#planning-a-path).
 | `ToolPathOptions::check()` | An `Error::Input` naming the first option `follow` cannot run with, as the call itself returns it: for a host to refuse options when they are set. |
 | `Followed` | How far the hand followed one path: `follow`'s answer for it. Fields: `path`, `fraction`, `stopped`. |
 | `ToolPathStop` | Why a tool path stops or a task cannot use its motion. Variants: `Stationary`, `Unreachable`, `Collision`, `Jump`. |
-| `follow(device, worlds, paths, o)` | Follows each path from its start as far as it goes, its steps checked for collision in its world: one `Followed` per path, in order. Guide: [moving the hand along a path](planning.md#moving-the-hand-along-a-path). |
+| `follow(device, worlds, paths, o)` | Follows each path from its start as far as it goes, its steps checked for collision in its world: one `Followed` per path, in order. Guide: [moving the hand along a path](tool-paths.md#moving-the-hand-along-a-path). |
 | `Sequence` | Motions to run one after another in one world, each path starting where the one before ends. Fields: `world`, `paths`, `blends`, `constraints`, `holding`. |
 | `Joined` | One sequence's motions as joined: `join`'s answer for it. Fields: `paths`, `blends`. |
-| `join(device, worlds, sequences)` | Joins each sequence's motions into one path that passes each join without stopping, within the blend radius of it, where that is sooner and collision-free in the sequence's world: one `Joined` per sequence, in order. Guide: [joining motions](planning.md#joining-motions). |
+| `join(device, worlds, sequences)` | Joins each sequence's motions into one path that passes each join without stopping, within the blend radius of it, where that is sooner and collision-free in the sequence's world: one `Joined` per sequence, in order. Guide: [joining motions](tool-paths.md#joining-motions). |
 
 ## Tasks
 
-Guide: [planning.md](planning.md#picking-up-and-setting-down).
+Guide: [tasks.md](tasks.md#picking-up-and-setting-down).
 
 | | |
 |---|---|
-| `Hold` | One way a hand may hold what it grips, as a pick, a turn or a pull tries it. Fields: `pose`, `locked`, `cost`. Guide: [finger openings](grasps.md#finger-openings), [costs and how many will do](planning.md#costs-and-how-many-will-do). |
+| `Hold` | One way a hand may hold what it grips, as a pick, a turn or a pull tries it. Fields: `pose`, `locked`, `cost`. Guide: [finger openings](grasps.md#finger-openings), [costs and how many will do](tasks.md#costs-and-how-many-will-do). |
 | `Hold::new(pose, opening, gripper)` | The hand at `pose` with `gripper`'s pads `opening` apart (meters): as loaded where that is the loaded gap or more, else the fingers locked there (`Gripper::locked_at`). |
 | `Release` | One place a hand may let go of what it holds, as a place tries it. Fields: `pose`, `drop`, `cost`. Guide: [releases](placing.md#releases). |
-| `PickBody` | The body lifted when the hand grasps one part of a larger object. Fields: `shape`, `other_parts`. Guide: [worlds, bodies and other arms](planning.md#worlds-bodies-and-other-arms). |
+| `PickBody` | The body lifted when the hand grasps one part of a larger object. Fields: `shape`, `other_parts`. Guide: [worlds, bodies and other arms](tasks.md#worlds-bodies-and-other-arms). |
 | `Pick` | A hand picking up one obstacle of its world. Fields: `world`, `transit_world`, `depart_world`, `start`, `transit`, `hand`, `object`, `body`, `parts`, `grasps`, `also`, `approach`, `lift`, `support`, `constraints`, `enough`, `payload`, `holding`. Guide: [finger openings](grasps.md#finger-openings). |
 | `Pick::lift_world(departure)` | The world for executing the lift with the returned hold attached. |
 | `Pick::new(start, object, grasps)` | Hand 0 picks up `object` of the first world from `start` by any of `grasps` (holds, or poses held with the fingers as loaded), moving in 10 cm along the hand's z axis and lifting the object 10 cm, off nothing it rests on. |
-| `Place` | A hand setting down the object it holds. Fields: `world`, `transit_world`, `depart_world`, `start`, `transit`, `idle`, `held`, `releases`, `lower`, `retreat`, `open`, `enough`, `support`, `onto`, `constraints`, `holding`. Guide: [onto what another hand holds](planning.md#onto-what-another-hand-holds). |
+| `Place` | A hand setting down the object it holds. Fields: `world`, `transit_world`, `depart_world`, `start`, `transit`, `idle`, `held`, `releases`, `lower`, `retreat`, `open`, `enough`, `support`, `onto`, `constraints`, `holding`. Guide: [onto what another hand holds](tasks.md#onto-what-another-hand-holds). |
 | `Place::new(start, held, releases)` | Sets `held` down from `start` at any of `releases` (or poses, set down there) in the first world, lowering it the last 10 cm and backing off 10 cm along the hand's z axis, onto nothing. |
 | `TaskOptions` | How `pick`, `place`, `handover` and `articulate` solve, follow, plan and time their steps. Fields: `ik`, `plan`, `tool_speed`, `tool_speed_near`, `min_fraction`. |
 | `TaskOptions::check()` | Validates the common task options and the options of each underlying solver. |
@@ -308,7 +308,7 @@ Guide: [planning.md](planning.md#picking-up-and-setting-down).
 | `Articulate::new(start, object, grasps, stroke)` | Hand 0 moves `object` of the first world by `stroke` from `start` by any of `grasps` (holds, or poses held with the fingers as loaded), moving in to the grasp and away from it 10 cm along the hand's z axis. |
 | `Stroke` | How an `Articulate`'s hand moves the object it holds, its plan's stroke (`TaskPlan::stroke`). Variants: `Turn`, `Pull`. |
 | `articulate(device, worlds, tasks, o)` | Moves each task's object by its stroke (`Stroke`), trying each of its grasps. Guide: [turning a thing about an axis](turning.md#turning-a-thing-about-an-axis), [drawing a handle along a line](turning.md#drawing-a-handle-along-a-line). |
-| `HandGrasps` | A second hand's grasps of what a pick's hand picks up (`Pick::also`). Fields: `hand`, `grasps`. Guide: [two hands](planning.md#two-hands). |
+| `HandGrasps` | A second hand's grasps of what a pick's hand picks up (`Pick::also`). Fields: `hand`, `grasps`. Guide: [two hands](tasks.md#two-hands). |
 | `Held` | An object a hand holds, or several hands together. Fields: `hand`, `object`, `parts`, `grasp`, `also`, `touch_links`, `locked`, `spheres`, `carries`, `payload`. Guide: [holding objects](robots.md#holding-objects). |
 | `Held::object_pose(robot, q)` | Where the held object's frame stands in the world when `robot` is at `q`. |
 | `Held::object_offset()` | The held object's frame in `self.hand`'s IK frame (`grasp.inverse()`): pass as a `tool_offset` to target the held object's frame directly. |
@@ -319,9 +319,9 @@ Guide: [planning.md](planning.md#picking-up-and-setting-down).
 | `Handover` | One hand passing the object it holds to another hand of the same robot: both hands meet with it, the taker moves in to its grasp, and once the taker's gripper closes and the giver's opens, the giver moves off. Fields: `world`, `start`, `held`, `to`, `meetings`, `grasps`, `approach`, `retreat`, `constraints`, `holding`. |
 | `Handover::new(robot, start, held, to)` | `held` passed from its hand to hand `to` from `start` in the first world: at the meetings `handover_poses` proposes, by the grasps `handover_grasps` gives, the taker moving in 10 cm and the giver backing off 10 cm, each along its z axis. |
 | `Handed` | What a handover leaves: the plan's effect (`TaskPlan::effect`). Fields: `held`, `meeting`. |
-| `handover(device, worlds, tasks, o)` | Passes each task's held object to the hand that takes it, trying each meeting with each of the taker's grasps: candidate `meeting * grasps.len() + grasp`. Guide: [handing over](planning.md#handing-over). |
+| `handover(device, worlds, tasks, o)` | Passes each task's held object to the hand that takes it, trying each meeting with each of the taker's grasps: candidate `meeting * grasps.len() + grasp`. Guide: [handing over](tasks.md#handing-over). |
 | `handover_grasps(held)` | Grasps for the hand that takes `held`'s object from the hand that holds it, for `Handover::grasps`, in the object's frame. |
-| `MeetingOptions` | How `handover_poses` proposes meetings. Fields: `tilts`. Guide: [handing over](planning.md#handing-over). |
+| `MeetingOptions` | How `handover_poses` proposes meetings. Fields: `tilts`. Guide: [handing over](tasks.md#handing-over). |
 | `handover_poses(robot, start, held, to, o)` | Poses of `held`'s object where hand `to` may take it from the hand that holds it, for `Handover::meetings`. |
 
 ## Grasps
@@ -360,7 +360,7 @@ Guide: [grasps.md](grasps.md).
 | `SurfaceGraspOptions::order_for_turn(gripper, grasps, screw)` | Orders measured grasps by the moment their finger contacts can exert about this turn's axis, greatest first, with `gripper`'s friction (`Grasp::moment`). Guide: [turning a thing about an axis](turning.md#turning-a-thing-about-an-axis). |
 | `grasps_on(device, gripper, surfaces, o)` | Grasps on each of `surfaces` for `gripper`, one of the hands of `device`'s robot, its fingers as the gripper's spheres hold them: each pair of patches the hand can close on, no farther apart than the gripper's capacity, is grasped from `turns` directions around its closing line, each both ways round, wherever the hand and its straight way in (`approach`) are clear of every point and over the `floor`, drawn back by up to what leaves `overlap` of the fingers on the patches. Guide: [grasps of what cameras see](grasps.md#grasps-of-what-cameras-see). |
 | `ShapeGraspOptions` | How `grasps` proposes grasps of a box, ball, cylinder or capsule for a parallel gripper whose IK frame lies between its fingertips, its z axis pointing out of the hand and its y axis along the fingers' closing direction (as the examples' Panda `ee_link`). Fields: `depth`, `turns`, `floor`, `along`, `tilt`. |
-| `grasps(object, gripper, o)` | Grasps of a box, ball, cylinder or capsule in its frame, for `Pick::grasps`, by `gripper`: the hand facing each side and closing across what the gripper grasps (its `capacity`). Guide: [picking up and setting down](planning.md#picking-up-and-setting-down). |
+| `grasps(object, gripper, o)` | Grasps of a box, ball, cylinder or capsule in its frame, for `Pick::grasps`, by `gripper`: the hand facing each side and closing across what the gripper grasps (its `capacity`). Guide: [picking up and setting down](tasks.md#picking-up-and-setting-down). |
 
 ## Placing
 
@@ -379,7 +379,7 @@ Guide: [placing.md](placing.md).
 | `RestFailure` | Why a problem of `rests_on` has no rest (`rest_failures`): how near the search came. Variants: `Unsupported`, `Unheld`, `Tips`, `Blocked`. |
 | `Blocking` | A point in the way of an object set down: within 1 cm of it, or over it. Fields: `point`, `support`. |
 | `rest_failures(device, problems, surfaces, rests, o)` | Why each of `problems` has no rest, given `rests`, what `rests_on` found for them with `o`: `None` where it has one. Guide: [why no rest](placing.md#why-no-rest). |
-| `place_poses(object, pose, turns)` | Poses that set `object` down at `pose` alike, for `Place::releases`: `pose` turned about the object's own z axis by its symmetries. Guide: [picking up and setting down](planning.md#picking-up-and-setting-down). |
+| `place_poses(object, pose, turns)` | Poses that set `object` down at `pose` alike, for `Place::releases`: `pose` turned about the object's own z axis by its symmetries. Guide: [picking up and setting down](tasks.md#picking-up-and-setting-down). |
 
 ## Timing
 
@@ -406,7 +406,7 @@ Guide: [planning.md](planning.md#executable-trajectories).
 
 ## Live motion
 
-Guide: [planning.md](planning.md#live-motion).
+Guide: [live.md](live.md#live-motion).
 
 | | |
 |---|---|

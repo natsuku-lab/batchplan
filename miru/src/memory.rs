@@ -370,7 +370,7 @@ impl Memory {
         })?;
         let fused = fused.with_weighing(o.weighing);
         // A grid is exact where its box reaches past every surface by the collision margin and
-        // the robot's largest sphere (batchplan's `docs/perception.md`, "Padding").
+        // the robot's largest sphere (batchplan's `docs/perception.md`, "Distance grids").
         let spheres = robot.spheres(robot.default_q());
         let largest = spheres.iter().map(|sphere| sphere[3]).fold(0.0, f32::max);
         Ok(Memory {
@@ -962,7 +962,7 @@ impl Memory {
     ///
     /// A part reaches past its object's room by batchplan's `IkOptions::COLLISION_MARGIN` and the
     /// robot's largest sphere: as far as a grid must be exact
-    /// (batchplan's `docs/perception.md`, "Padding"). An id in `into` that no object has, a
+    /// (batchplan's `docs/perception.md`, "Distance grids"). An id in `into` that no object has, a
     /// configuration of `at` that is not one of the robot's, and a pose of `reach` of a hand the
     /// robot has not or that is no number are an `Error::Input`.
     pub fn world(&self, device: &Device, step: &Step<'_>) -> Result<Planned> {
@@ -1097,8 +1097,8 @@ impl Memory {
     }
 
     /// What the map holds outside every one of `covers`, gridded with never-seen space free, as
-    /// the space around a scene is (batchplan's `docs/perception.md`, "One memory for each
-    /// thing"): the part of the map over the occupied voxels that reach into no cover, each cover
+    /// the space around a scene is (batchplan's `docs/perception.md`, "With a perception
+    /// library"): the part of the map over the occupied voxels that reach into no cover, each cover
     /// freed in it as far as a voxel reaches into it. None where no occupied voxel lies outside
     /// them.
     ///
@@ -1849,8 +1849,8 @@ pub fn observe(
     // What becomes a shape is read no more from this look on, but what earlier looks filled around
     // it stays until seen through: it is freed before the fuse, as far as a reading of it may lie
     // from it, its margin at its depth from each camera, and a voxel's reach past that, so that it
-    // takes the voxels its readings fell in (batchplan's `docs/perception.md`, "A thing passes from
-    // one memory to the other").
+    // takes the voxels its readings fell in (batchplan's `docs/perception.md`, "With a perception
+    // library").
     let was_shape = |id: u32| (memory.scene.objects.iter()).any(|o| o.id == id && o.solid);
     let became: Vec<&Object> = (scene.objects.iter())
         .filter(|object| object.solid && !was_shape(object.id))

@@ -521,11 +521,11 @@ pub struct SurfaceGraspOptions {
     /// grasps by, the pairs whose middles lie nearest it come first, the squarest first of two as
     /// near. It orders the grasps and finds no others.
     pub near: Option<Vec3>,
-    /// A point to enclose between the pads in surface grasps. After the ordinary grasps come
-    /// intermediate approaches sampled around nearby contact pairs, only those whose fingers close
-    /// on this point, and last shallower insertions of point-enclosing grasps, which keep the
-    /// contact patches and the required overlap. Ordinary grasps come first, including ones that
-    /// miss the point.
+    /// A point, in the surface's frame, to enclose between the pads in surface grasps. After the
+    /// ordinary grasps come intermediate approaches sampled around nearby contact pairs, only those
+    /// whose fingers close on this point, and last shallower insertions of point-enclosing grasps,
+    /// which keep the contact patches and the required overlap. Ordinary grasps come first,
+    /// including ones that miss the point.
     pub close_on: Option<Vec3>,
     /// How far the hand's spheres stay from what they do not close on, on their way in to a grasp
     /// of a surface and at it (meters): 0, a hand is clear that touches nothing. The hand is drawn

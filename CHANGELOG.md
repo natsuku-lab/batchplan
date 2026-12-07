@@ -191,6 +191,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   object, grasps, stroke)`, `bp.Stroke.Turn(angle, screw=None, support=(), stays=False)` and
   `bp.Stroke.Pull(direction, distance)`, and a `CandidateStop` class per step. In miru,
   `GripCandidate::turn` and `pull` give an `Articulate`.
+- The README runs a first plan in Rust and Python, with separate guides for planning, tool paths,
+  manipulation tasks and live control, and device setup in the robot guide.
 
 ### Removed
 

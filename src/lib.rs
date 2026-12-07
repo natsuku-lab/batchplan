@@ -182,18 +182,20 @@ pub use world::{Body, Bounds, Distance, Obstacle, Shape, Touch, World};
 /// Compiles the code in the README and the guides under `docs/`.
 #[cfg(all(doctest, feature = "plan"))]
 mod guides {
-    #[doc = include_str!("../AGENTS.md")]
-    pub struct Agents;
-    #[doc = include_str!("../docs/devices.md")]
-    pub struct Devices;
+    #[doc = include_str!("../README.md")]
+    pub struct Readme;
+    #[doc = include_str!("../docs/grasps.md")]
+    pub struct Grasps;
     #[doc = include_str!("../docs/perception.md")]
     pub struct Perception;
     #[doc = include_str!("../docs/placing.md")]
     pub struct Placing;
-    #[doc = include_str!("../docs/planning.md")]
-    pub struct Planning;
     #[doc = include_str!("../docs/robots.md")]
     pub struct Robots;
+    #[doc = include_str!("../docs/tasks.md")]
+    pub struct Tasks;
+    #[doc = include_str!("../docs/tool-paths.md")]
+    pub struct ToolPaths;
     #[doc = include_str!("../docs/turning.md")]
     pub struct Turning;
 }
@@ -478,9 +480,9 @@ mod tests {
                 "{page} has Rust that no crate's `mod guides` compiles"
             );
             for fence in fences {
-                assert_eq!(
-                    fence, "```rust,no_run",
-                    "{page}: a Rust block is marked otherwise"
+                assert!(
+                    matches!(fence, "```rust" | "```rust,no_run"),
+                    "{page}: Rust blocks must run or compile as doctests"
                 );
             }
         }

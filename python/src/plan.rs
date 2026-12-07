@@ -95,13 +95,13 @@ value_class! {
         /// the long way, if that is the one that is free), and a joint whose range spans more than
         /// a turn may end a turn away from this value when that is nearer or free.
         ///
-        /// Poses are a `Pose` for a robot with one hand, or a `Pose` or `None` per hand (for
-        /// `None`, the joints only that hand moves stay where `start` has them), and come back as
-        /// that tuple. `plan`
-        /// solves IK for them from `start`, its other seeds drawn around it at spreads growing to
-        /// the joints' whole ranges (`IkOptions()`'s, with more seeds where those find
-        /// nothing collision-free), and the path ends at the collision-free solution nearest
-        /// `start`, up to whole turns, that keeps the problem's constraints.
+        /// Give a single hand a `Pose`, or give a `Pose` or `None` per hand. Pose goals come back
+        /// as a tuple. For `None`, IK leaves that hand's exclusive joints at their start values.
+        /// List them in `hold` to keep them still along the path. `plan` solves IK from `start`,
+        /// its other seeds drawn around it at spreads growing to the joints' whole ranges
+        /// (`IkOptions()`'s, with more seeds where those find nothing collision-free). The path
+        /// ends at the nearest free solution to `start`, up to whole turns, that keeps the
+        /// problem's constraints.
         goal: batchplan::Goal,
         /// How the robot is already moving at `start`, to replan mid-motion; `None` starts at
         /// rest.

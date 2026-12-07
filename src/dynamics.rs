@@ -24,6 +24,8 @@ use crate::robot::{Fk, Robot, RobotOptions, Transform};
 use crate::world::{Obstacle, Shape};
 
 /// How [`Robot::load`] keeps joint torques within their limits ([`RobotOptions::torque`]).
+/// The model omits base motion outside the robot's joints, joint friction and damping, torque-speed
+/// curves and limits on how fast torque can change.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TorqueOptions {
     /// Gravity's acceleration in the robot's frame, m/s²: (0, 0, -9.81) for a robot standing

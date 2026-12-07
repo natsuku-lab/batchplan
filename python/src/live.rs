@@ -85,6 +85,7 @@ pub(crate) enum Keeps {
     /// (`FollowStatus.Reanchored`), and stops on the path where none is found in time. For a
     /// trajectory from `plan` only, as the new motion leaves the path, with the default
     /// `PlanOptions`. `budget`, `lead` and `constraints` shape these plans only.
+    /// The new motion uses full joint speed scale and no hand-speed caps.
     Goal,
 }
 
@@ -107,13 +108,12 @@ impl Field for batchplan::Keeps {
 /// What a `Follower` did at a tick.
 #[pyclass(module = "batchplan", frozen)]
 pub(crate) enum FollowStatus {
-    /// On its trajectory, the rest of it clear.
+    /// The remaining motion is clear. Before takeover this can mean the pending replan is
+    /// still clear, or that it was dropped and the original trajectory is clear.
     Following(),
     /// The rest of the motion collided; `trajectory` takes over at `at` (seconds, on the caller's
     /// clock), from the state the old one reaches then. Until then the follower keeps commanding
-    /// the old one, and `Follower.trajectory` is still it. A replan that collides before it takes
-    /// over is dropped: a later `Replanned` replaces it, and a `Following` before `at` keeps the
-    /// old trajectory, which is then clear.
+    /// the old one, and `Follower.trajectory` is still it. A later `Replanned` replaces this one.
     Replanned { at: f64, trajectory: Py<PyAny> },
     /// No way around in time, or none sought (`Keeps.Path`): stopping on its path, the stop
     /// clear. `contacts` is what the rest of the motion collided with where it was first found

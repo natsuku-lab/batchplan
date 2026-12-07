@@ -1,27 +1,31 @@
 """Every Python block in the docs runs, from the repository's root as the guides assume."""
 
-import os
 import re
+import sys
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 BLOCK = re.compile(r"```python\n(.*?)```", re.DOTALL)
-PAGES = [ROOT / "docs/python.md"]
+PAGES = [ROOT / "README.md", ROOT / "docs/python.md", ROOT / "docs/oracle.md"]
 BLOCKS = [
-    pytest.param(code, id=f"{page.name}:{i}")
+    pytest.param(page, code, id=f"{page.name}:{i}")
     for page in PAGES
     for i, code in enumerate(BLOCK.findall(page.read_text()))
 ]
 
 
-@pytest.mark.parametrize("code", BLOCKS)
-def test_block_runs(code, monkeypatch):
+@pytest.mark.parametrize("page,code", BLOCKS)
+def test_block_runs(page, code, monkeypatch):
+    if page.name == "oracle.md":
+        pytest.importorskip("mujoco")
+        # Load the oracle from the checkout and batchplan from the installed wheel.
+        monkeypatch.setattr(sys, "path", [*sys.path, str(ROOT / "python")])
     monkeypatch.chdir(ROOT)
-    exec(compile(code, "<docs>", "exec"), {"__name__": "__docs__"})
+    exec(compile(code, str(page), "exec"), {"__name__": "__docs__"})
 
 
 def test_every_page_has_blocks():
-    assert len(BLOCKS) >= 2, "the pattern finds the pages' blocks"
-    assert os.path.isfile(PAGES[0])
+    for page in PAGES:
+        assert BLOCK.search(page.read_text()), f"{page.name} has a runnable Python example"

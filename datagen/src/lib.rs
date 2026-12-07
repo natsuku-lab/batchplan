@@ -41,12 +41,9 @@ mod error;
 pub mod lerobot;
 pub mod npy;
 
-/// Compiles the code in batchplan's README, whose third quick start makes a dataset, and in the
-/// training-data guide.
+/// Compiles the code in the training-data guide.
 #[cfg(all(doctest, feature = "lerobot"))]
 mod guides {
-    #[doc = include_str!("../../README.md")]
-    pub struct Readme;
     #[doc = include_str!("../../docs/training-data.md")]
     pub struct TrainingData;
 }

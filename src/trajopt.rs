@@ -369,9 +369,10 @@ pub enum Goal {
     /// may end a turn away from this value when that is nearer or free. Every such end is the same
     /// pose.
     Joints(Vec<f32>),
-    /// Each hand's pose (see `RobotOptions::ee_links`), or `None` for a hand without one: the
-    /// joints only that hand moves stay where `start` has them. `plan` solves IK for them from
-    /// `start`, its other seeds drawn around it at spreads growing to the joints' whole ranges
+    /// Each hand's pose (see `RobotOptions::ee_links`), or `None` for an untargeted hand. IK leaves
+    /// its exclusive joints at their start values. List them in [`PlanProblem::hold`] to keep
+    /// them still along the path. `plan` solves IK from `start`, its other seeds drawn around it
+    /// at spreads growing to the joints' whole ranges
     /// ([`IkOptions::default`](crate::IkOptions::default)'s seeds, iterations and tolerances, with
     /// more seeds where those find nothing collision-free), and the path ends at the collision-free
     /// solution nearest `start`, up to whole turns, that keeps the problem's constraints.
