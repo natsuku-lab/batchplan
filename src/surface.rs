@@ -968,7 +968,16 @@ fn on(s: &Surface, open: OpenHand<'_>, o: &SearchOptions) -> Vec<Grasp> {
             while depth - back >= o.overlap {
                 let pose = Pose::new(g.pose.position - toward * back, g.pose.rotation);
                 let opening = if o.narrow {
-                    narrowed(&near, open, &pose, g.width(), reach, o, true).map(|(gap, _)| gap)
+                    narrowed(
+                        &near,
+                        open,
+                        &pose,
+                        g.width(),
+                        reach,
+                        o,
+                        /* whole */ true,
+                    )
+                    .map(|(gap, _)| gap)
                 } else {
                     clear(&pose, g.width()).then_some(open.gap)
                 };
@@ -1029,8 +1038,10 @@ fn narrowly(
                     Some((opening, /* open */ true)) => {
                         let opening = match whole {
                             true => opening,
-                            false => narrowed(near, open, &pose, pair.width, reach, o, true)
-                                .map_or(opening, |(opening, _)| opening),
+                            false => narrowed(
+                                near, open, &pose, pair.width, reach, o, /* whole */ true,
+                            )
+                            .map_or(opening, |(opening, _)| opening),
                         };
                         narrower = Some((pose, opening));
                         break;

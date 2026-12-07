@@ -1047,10 +1047,10 @@ pub(crate) fn walk(
     loop {
         let d = distance(&q[..n], target);
         if d == 0.0 {
-            return ended(true, bent);
+            return ended(/* reached */ true, bent);
         }
         if walked >= length {
-            return ended(false, bent);
+            return ended(/* reached */ false, bent);
         }
         let at = steps.len();
         let straight = |j: usize, q: &[f32]| {
@@ -1067,7 +1067,7 @@ pub(crate) fn walk(
         let (step, left) = (distance(&q[..n], next), distance(next, target));
         if !landed || left >= d || step > 2.0 * size {
             steps.truncate(at);
-            return ended(false, bent);
+            return ended(/* reached */ false, bent);
         }
         let moved = !kept && (0..n).any(|j| steps[at + j] != straight(j, q));
         if halve {
@@ -1081,7 +1081,7 @@ pub(crate) fn walk(
             if bulges {
                 steps.truncate(at);
                 if size <= hop / 8.0 {
-                    return ended(false, bent);
+                    return ended(/* reached */ false, bent);
                 }
                 size *= 0.5;
                 continue;
@@ -1092,7 +1092,7 @@ pub(crate) fn walk(
         bent |= moved;
         size = (2.0 * size).min(hop);
         if left == 0.0 {
-            return ended(true, bent);
+            return ended(/* reached */ true, bent);
         }
     }
 }

@@ -22,6 +22,8 @@ Documentation = "https://github.com/natsuku-lab/batchplan/blob/main/docs/python.
 dev = [
   "pytest>=8",
   "ruff==0.17.4",
+  # scripts/check.sh runs scripts/bool_arguments.yml with it.
+  "ast-grep-cli==0.51.3",
   "mujoco-core>=4.0.1; python_version >= '3.11' and (sys_platform != 'darwin' or platform_machine != 'x86_64')",
 ]
 

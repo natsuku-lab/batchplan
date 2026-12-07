@@ -406,7 +406,7 @@ fn robot_wgsl(robot: &Robot) -> String {
 }
 
 fn robot_wgsl_with(robot: &Robot, wg_frames: bool) -> String {
-    robot_wgsl_inner(robot, wg_frames, false)
+    robot_wgsl_inner(robot, wg_frames, /* guarded */ false)
 }
 
 fn robot_wgsl_inner(robot: &Robot, wg_frames: bool, guarded: bool) -> String {

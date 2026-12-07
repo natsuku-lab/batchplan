@@ -44,6 +44,9 @@ jobs:
       - run: "! git grep -naE '/(Users|home)/[A-Za-z]'"
       # A lint is silenced with `expect`: the inner `allow`s and those in `cfg_attr` clippy cannot see.
       - run: "! git grep -nE '#!\\[allow\\(|cfg_attr\\(.*allow\\(|^[[:space:]]*allow\\(' -- '*.rs'"
+      # CLAUDE.md's rule that a bare `true` or `false` argument carries a comment.
+      - uses: astral-sh/setup-uv@v10.3.3  # tags only exact versions since v8
+      - run: uv run --project python --only-group dev ast-grep scan --rule scripts/bool_arguments.yml
 
   # The Rerun demos, a crate of their own.
   demos:
