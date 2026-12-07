@@ -461,12 +461,8 @@ pub struct TaskOptions {
     pub held_spheres: SphereOptions,
     /// IK at each grasp or release.
     pub ik: IkOptions,
-    /// The planned paths from the start. `start_limit_tolerance` applies to the task's initial
-    /// configuration too, even when its transit is disabled; the result retains a corrected start.
+    /// The planned paths from the start.
     pub plan: PlanOptions,
-    /// The straight moves, and a turn's, which follows it at half its precision: the other half
-    /// is for how far the straight moves between the screw's waypoints sag from the arc.
-    pub tool_path: ToolPathOptions,
     /// The hand's speed cap on the straight moves and on a turn (m/s): 10 cm/s. `f32::INFINITY`
     /// leaves it uncapped, the moves as fast as the joints' limits allow.
     pub tool_speed: f32,
@@ -488,8 +484,7 @@ impl TaskOptions {
     pub fn check(&self) -> Result<()> {
         check_options(self)?;
         self.ik.check()?;
-        self.plan.check()?;
-        self.tool_path.check()
+        self.plan.check()
     }
 }
 
@@ -499,7 +494,6 @@ impl Default for TaskOptions {
             held_spheres: SphereOptions::default(),
             ik: IkOptions::default(),
             plan: PlanOptions::default(),
-            tool_path: ToolPathOptions::default(),
             tool_speed: 0.1,
             tool_speed_near: None,
             min_fraction: 1.0,
@@ -804,13 +798,9 @@ pub fn pick(
     tasks: &[Pick],
     o: &TaskOptions,
 ) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
-    let corrected = device.robot().correct_starts(
-        tasks,
-        o.plan.start_limit_tolerance,
-        "task",
-        |t| &t.start,
-        |t| &mut t.start,
-    )?;
+    let corrected = device
+        .robot()
+        .correct_starts(tasks, "task", |t| &t.start, |t| &mut t.start)?;
     let holding: Vec<&[Held]> = corrected.iter().map(|t| &t.holding[..]).collect();
     held::by_task_hold(device, worlds, &holding, |device, numbers| {
         let tasks = held::subset(&corrected, numbers);
@@ -1270,13 +1260,9 @@ pub fn place(
     tasks: &[Place],
     o: &TaskOptions,
 ) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
-    let corrected = device.robot().correct_starts(
-        tasks,
-        o.plan.start_limit_tolerance,
-        "task",
-        |t| &t.start,
-        |t| &mut t.start,
-    )?;
+    let corrected = device
+        .robot()
+        .correct_starts(tasks, "task", |t| &t.start, |t| &mut t.start)?;
     let holding: Vec<&[Held]> = corrected.iter().map(|t| &t.holding[..]).collect();
     held::by_task_hold(device, worlds, &holding, |device, numbers| {
         set_down(
@@ -2872,7 +2858,7 @@ pub(crate) fn straight(
             tolerance: None,
         })
         .collect();
-    let result = tool_path::follow(device, worlds, &paths, &o.tool_path)?;
+    let result = tool_path::follow(device, worlds, &paths, &ToolPathOptions::default())?;
     for (c, followed) in live.iter_mut().zip(result) {
         if covers(&followed, o) {
             match leg {
@@ -3482,13 +3468,9 @@ pub fn turn(
     tasks: &[Turn],
     o: &TaskOptions,
 ) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
-    let corrected = device.robot().correct_starts(
-        tasks,
-        o.plan.start_limit_tolerance,
-        "task",
-        |t| &t.start,
-        |t| &mut t.start,
-    )?;
+    let corrected = device
+        .robot()
+        .correct_starts(tasks, "task", |t| &t.start, |t| &mut t.start)?;
     let holding: Vec<&[Held]> = corrected.iter().map(|t| &t.holding[..]).collect();
     held::by_task_hold(device, worlds, &holding, |device, numbers| {
         articulate(
@@ -3513,13 +3495,9 @@ pub fn pull(
     tasks: &[Pull],
     o: &TaskOptions,
 ) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
-    let corrected = device.robot().correct_starts(
-        tasks,
-        o.plan.start_limit_tolerance,
-        "task",
-        |t| &t.start,
-        |t| &mut t.start,
-    )?;
+    let corrected = device
+        .robot()
+        .correct_starts(tasks, "task", |t| &t.start, |t| &mut t.start)?;
     let holding: Vec<&[Held]> = corrected.iter().map(|t| &t.holding[..]).collect();
     held::by_task_hold(device, worlds, &holding, |device, numbers| {
         articulate(
@@ -3684,11 +3662,11 @@ fn articulate<T: Articulated>(
         );
         t.motion.check(i)?;
         if let Motion::Pull { distance, .. } = t.motion {
-            o.tool_path.check()?;
-            let steps = (distance.abs() / o.tool_path.step).ceil() as usize;
+            let step = ToolPathOptions::default().step;
+            let steps = (distance.abs() / step).ceil() as usize;
             Vec::<(Pose, f32)>::new()
                 .try_reserve_exact(steps.saturating_add(1))
-                .map_err(|_| input!("task {i}: a pull of {distance} m at steps of {} m needs more poses than can be held", o.tool_path.step))?;
+                .map_err(|_| input!("task {i}: a pull of {distance} m at steps of {step} m needs more poses than can be held"))?;
         }
         check_support(i, world, t.support, Some(t.object))?;
         check_tries(robot, i, task, &mut checked)?;
@@ -3698,7 +3676,7 @@ fn articulate<T: Articulated>(
             match t.motion {
                 Motion::Turn { screw, angle } => {
                     Motion::screw(screw, at)
-                        .count(at, angle, o.tool_path.precision / 2.0)
+                        .count(at, angle, ToolPathOptions::default().precision / 2.0)
                         .map_err(|e| input!("task {i}, grasp {g}: {e}"))?;
                 }
                 Motion::Pull {
@@ -3723,10 +3701,10 @@ fn articulate<T: Articulated>(
 /// How a turn is followed: at half the tool path's precision, the other half being for how far
 /// the straight moves between the screw's waypoints sag from the arc. The two add, and neither is
 /// held tighter than the other.
-fn turning_options(o: &TaskOptions) -> ToolPathOptions {
+fn turning_options() -> ToolPathOptions {
     ToolPathOptions {
-        precision: o.tool_path.precision / 2.0,
-        ..o.tool_path.clone()
+        precision: ToolPathOptions::default().precision / 2.0,
+        ..ToolPathOptions::default()
     }
 }
 
@@ -3743,9 +3721,9 @@ fn articulated(
         .first()
         .is_some_and(|t| matches!(t.motion, Motion::Pull { .. }));
     let along = if pull {
-        o.tool_path.clone()
+        ToolPathOptions::default()
     } else {
-        turning_options(o)
+        turning_options()
     };
     // Per grasp of each task, in order: a candidate, the waypoints its turn follows and the
     // object as the turn leaves it.
@@ -4386,7 +4364,7 @@ fn by_two_hands(
                 ..ToolPath::new(c.grasped.clone(), c.hand, vec![goal(c)])
             })
             .collect();
-        let result = tool_path::followed(device, worlds, &paths, &o.tool_path)?;
+        let result = tool_path::followed(device, worlds, &paths, &ToolPathOptions::default())?;
         for ((_, c), followed) in holding.into_iter().zip(result) {
             if covers(&followed, o) {
                 match leg {
@@ -4432,7 +4410,7 @@ fn by_two_hands(
                 }
             })
             .collect();
-        let result = tool_path::follow(device, worlds, &paths, &o.tool_path)?;
+        let result = tool_path::follow(device, worlds, &paths, &ToolPathOptions::default())?;
         let mut next = vec![];
         for (&k, followed) in going.iter().zip(result) {
             let c = &mut *in_turn[k].1;

@@ -1,4 +1,5 @@
-//! Opt-in correction of measured starts at joint limits, before the usual planning checks.
+//! Correction of measured starts a hair past their joint limits (`RobotOptions::limit_tolerance`),
+//! before the usual planning checks.
 
 #[path = "../examples/common/mod.rs"]
 mod common;
@@ -12,9 +13,13 @@ use batchplan::{
 };
 use glam::{Quat, Vec3};
 
-const TOLERANCE: f32 = 0.001;
-
+/// The robot with the default `limit_tolerance`, 1 mrad.
 fn robot() -> Robot {
+    within(RobotOptions::default().limit_tolerance)
+}
+
+/// The robot that forgives a start `tolerance` past a limit.
+fn within(tolerance: f32) -> Robot {
     Robot::from_urdf(
         r#"<robot name="limits">
           <link name="base"/><link name="arm"/><link name="carriage"/>
@@ -39,6 +44,7 @@ fn robot() -> Robot {
         </robot>"#,
         &RobotOptions {
             ee_links: vec!["tip".into(), "other_tip".into()],
+            limit_tolerance: tolerance,
             ..RobotOptions::default()
         },
     )
@@ -63,13 +69,6 @@ fn input<T>(result: Result<T, Error>) {
         Err(Error::Input(_)) => {}
         Err(error) => panic!("expected an input error, got {error}"),
         Ok(_) => panic!("invalid input was accepted"),
-    }
-}
-
-fn options() -> PlanOptions {
-    PlanOptions {
-        start_limit_tolerance: TOLERANCE,
-        ..PlanOptions::default()
     }
 }
 
@@ -132,15 +131,16 @@ fn corrected_batches_match_explicit_starts_and_keep_continuous_and_held_joints()
     explicit[0].start[hinge] = 1.0;
     explicit[1].start[slide] = -1.0;
     explicit[3].start[hinge] = 1.0;
-    for device in common::devices(&robot) {
+    let strict = within(0.0);
+    let o = PlanOptions::default();
+    for (device, strict) in common::devices(&robot)
+        .into_iter()
+        .zip(common::devices(&strict))
+    {
         let worlds = device.upload(&[World::default()]).unwrap();
-        input(batchplan::plan(
-            &device,
-            &worlds,
-            &problems,
-            &PlanOptions::default(),
-        ));
-        let result = batchplan::plan(&device, &worlds, &problems, &options()).unwrap();
+        let strict_worlds = strict.upload(&[World::default()]).unwrap();
+        input(batchplan::plan(&strict, &strict_worlds, &problems, &o));
+        let result = batchplan::plan(&device, &worlds, &problems, &o).unwrap();
         let expected =
             batchplan::plan(&device, &worlds, &explicit, &PlanOptions::default()).unwrap();
         assert_eq!(
@@ -174,26 +174,25 @@ fn corrected_batches_match_explicit_starts_and_keep_continuous_and_held_joints()
         }
         // Within the tolerance and no farther, of a start alone: past it, a start that is no
         // number, a held joint's start, and a goal are refused, not moved.
-        let o = PlanOptions {
-            start_limit_tolerance: 0.125,
-            ..options()
-        };
+        let wide = within(0.125);
+        let wide = common::devices(&wide).into_iter().next().unwrap();
+        let wide_worlds = wide.upload(&[World::default()]).unwrap();
         for at in [1.125f32, -1.125] {
             let mut problem = PlanProblem::new(corrected.clone(), corrected.clone());
             problem.start[hinge] = at;
-            let result = batchplan::plan(&device, &worlds, &[problem.clone()], &o).unwrap();
+            let result = batchplan::plan(&wide, &wide_worlds, &[problem.clone()], &o).unwrap();
             assert_eq!(result.at(0).unwrap().path[hinge], at.signum());
             problem.start[hinge] = at + at.signum() * f32::EPSILON;
-            input(batchplan::plan(&device, &worlds, &[problem], &o));
+            input(batchplan::plan(&wide, &wide_worlds, &[problem], &o));
         }
         let mut lost = PlanProblem::new(corrected.clone(), corrected.clone());
         lost.start[spin] = f32::NAN;
-        input(batchplan::plan(&device, &worlds, &[lost], &options()));
+        input(batchplan::plan(&device, &worlds, &[lost], &o));
         let mut short = corrected.clone();
         short[hinge] = 1.0f32.next_down();
         let mut held = PlanProblem::new(measured.clone(), short);
         held.hold.push(hinge);
-        input(batchplan::plan(&device, &worlds, &[held], &options()));
+        input(batchplan::plan(&device, &worlds, &[held], &o));
         // A joint goal copied from a raw measured start past its limit (within tolerance) on a
         // held joint clamps both start and held goal together, avoiding the hold+limit catch-22.
         let mut raw_past = corrected.clone();
@@ -204,11 +203,10 @@ fn corrected_batches_match_explicit_starts_and_keep_continuous_and_held_joints()
             hold: vec![hinge, spin],
             ..PlanProblem::new(raw_past, goal_copy)
         };
-        let o_tol = PlanOptions {
-            start_limit_tolerance: 0.02,
-            ..PlanOptions::default()
-        };
-        let res_copy = batchplan::plan(&device, &worlds, &[held_copy], &o_tol).unwrap();
+        let loose = within(0.02);
+        let loose = common::devices(&loose).into_iter().next().unwrap();
+        let loose_worlds = loose.upload(&[World::default()]).unwrap();
+        let res_copy = batchplan::plan(&loose, &loose_worlds, &[held_copy], &o).unwrap();
         assert!(
             res_copy.at(0).is_ok(),
             "held joint copied from raw start must plan"
@@ -219,24 +217,11 @@ fn corrected_batches_match_explicit_starts_and_keep_continuous_and_held_joints()
         let mut past = corrected.clone();
         past[hinge] = 1.0f32.next_up();
         let beyond = PlanProblem::new(corrected.clone(), past);
-        input(batchplan::plan(&device, &worlds, &[beyond], &options()));
+        input(batchplan::plan(&device, &worlds, &[beyond], &o));
         let paths = [path(&robot, measured.clone())];
-        input(batchplan::follow(
-            &device,
-            &worlds,
-            &paths,
-            &ToolPathOptions::default(),
-        ));
-        let followed = batchplan::follow(
-            &device,
-            &worlds,
-            &paths,
-            &ToolPathOptions {
-                start_limit_tolerance: TOLERANCE,
-                ..ToolPathOptions::default()
-            },
-        )
-        .unwrap();
+        let along = ToolPathOptions::default();
+        input(batchplan::follow(&strict, &strict_worlds, &paths, &along));
+        let followed = batchplan::follow(&device, &worlds, &paths, &along).unwrap();
         let manual = batchplan::follow(
             &device,
             &worlds,
@@ -274,7 +259,8 @@ fn corrected_starts_still_undergo_collision_and_constraint_checks() {
             .upload(&[World::new(vec![obstacle.clone()]), World::default()])
             .unwrap();
         let mut problem = PlanProblem::new(measured.clone(), corrected.clone());
-        let result = batchplan::plan(&device, &worlds, &[problem.clone()], &options()).unwrap();
+        let o = PlanOptions::default();
+        let result = batchplan::plan(&device, &worlds, &[problem.clone()], &o).unwrap();
         assert!(
             matches!(result.at(0), Err(PlanFailure::StartCollides { contacts }) if !contacts.is_empty()),
             "a corrected colliding start must still fail"
@@ -283,10 +269,7 @@ fn corrected_starts_still_undergo_collision_and_constraint_checks() {
             &device,
             &worlds,
             &[path(&robot, measured.clone())],
-            &ToolPathOptions {
-                start_limit_tolerance: TOLERANCE,
-                ..ToolPathOptions::default()
-            },
+            &ToolPathOptions::default(),
         )
         .unwrap();
         assert!(
@@ -300,7 +283,7 @@ fn corrected_starts_still_undergo_collision_and_constraint_checks() {
             position: Vec3::splat(0.01),
             ..HandConstraint::new(Hand(0), away)
         });
-        input(batchplan::plan(&device, &worlds, &[problem], &options()));
+        input(batchplan::plan(&device, &worlds, &[problem], &o));
     }
     // So does every task.
     let object = Obstacle::sphere(Vec3::ZERO, 0.01);
@@ -333,38 +316,39 @@ fn corrected_starts_still_undergo_collision_and_constraint_checks() {
         constraints: vec![],
         holding: vec![],
     };
-    let o = TaskOptions {
-        plan: options(),
-        ..TaskOptions::default()
-    };
-    for device in common::devices(&robot) {
+    let o = TaskOptions::default();
+    let strict = within(0.0);
+    for (device, strict) in common::devices(&robot)
+        .into_iter()
+        .zip(common::devices(&strict))
+    {
         let barrier = Obstacle::sphere(pose.position, 0.1);
-        let worlds = device
-            .upload(&[
-                World::new(vec![
-                    barrier.clone(),
-                    object.placed(Pose::new(Vec3::new(2.0, 0.0, 0.0), Quat::IDENTITY)),
-                ]),
-                World::new(vec![barrier]),
-            ])
-            .unwrap();
+        let scene = [
+            World::new(vec![
+                barrier.clone(),
+                object.placed(Pose::new(Vec3::new(2.0, 0.0, 0.0), Quat::IDENTITY)),
+            ]),
+            World::new(vec![barrier]),
+        ];
+        let worlds = device.upload(&scene).unwrap();
+        let strict_worlds = strict.upload(&scene).unwrap();
         input(batchplan::pick(
-            &device,
-            &worlds,
+            &strict,
+            &strict_worlds,
             std::slice::from_ref(&pick),
-            &TaskOptions::default(),
+            &o,
         ));
         input(batchplan::place(
-            &device,
-            &worlds,
+            &strict,
+            &strict_worlds,
             std::slice::from_ref(&place),
-            &TaskOptions::default(),
+            &o,
         ));
         input(batchplan::handover(
-            &device,
-            &worlds,
+            &strict,
+            &strict_worlds,
             std::slice::from_ref(&handover),
-            &TaskOptions::default(),
+            &o,
         ));
         let picked = batchplan::pick(&device, &worlds, std::slice::from_ref(&pick), &o).unwrap();
         let placed = batchplan::place(&device, &worlds, std::slice::from_ref(&place), &o).unwrap();

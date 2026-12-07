@@ -1,6 +1,6 @@
 //! How long one call takes on a device, by kind of call, on the Panda: IK of 1 to 1,000 targets
-//! without collision spheres, with them and no push away from obstacles, with the push, and with a
-//! second hand on its fourth link, so that the hands share joints; `evaluate` of 512 and 16,384
+//! without collision spheres, with them and the push away from obstacles, and with a second hand
+//! on its fourth link, so that the hands share joints; `evaluate` of 512 and 16,384
 //! configurations; plans of 16 and 256 problems with 4 optimized seeds. Then the two kinds that
 //! spend longest in the collision code: IK with the push for a Panda fitted with several hundred
 //! spheres, among tabletops' clutter, and plans to goals past a ball in the way; and a UR5e's IK
@@ -64,22 +64,14 @@ fn main() -> Result<()> {
     let n = panda.dof();
     let mut rng = Rng::new(3);
     let mut random = |robot: &Robot| common::random_q(robot, &mut rng);
-    for (kind, robot, push) in [
-        ("no spheres", &bare, true),
-        ("spheres, no push", &panda, false),
-        ("spheres and the push", &panda, true),
-        ("two hands, the push", &two_hands, true),
+    for (kind, robot) in [
+        ("no spheres", &bare),
+        ("spheres and the push", &panda),
+        ("two hands, the push", &two_hands),
     ] {
         let device = device(robot)?;
         let worlds = device.upload(&[World::default()])?;
-        let options = IkOptions {
-            collision_step: if push {
-                IkOptions::default().collision_step
-            } else {
-                0.0
-            },
-            ..IkOptions::default()
-        };
+        let options = IkOptions::default();
         for count in [1, 10, 100, 1000] {
             let problems: Vec<IkProblem> = (0..count)
                 .map(|_| {

@@ -257,12 +257,13 @@ def test_servo_halts_before_a_wall_without_entering_it(tasks_robot):
     states, steps = servo_until(device, worlds, start, target, 3000)
     statuses = [s.status for s in steps]
     assert isinstance(statuses[-1], bp.ServoStatus.Halted), statuses[-1]
-    options = bp.ServoOptions()
+    # It slows within 2 cm of the wall, as MoveIt Servo does, and halts within 2 mm.
+    slow_within, halt_within = 0.02, 0.002
     slowing = [s for s in statuses if isinstance(s, bp.ServoStatus.Slowing)]
     assert slowing, "it slows before it halts"
     for s in slowing:
-        assert options.halt_within < s.clearance < options.slow_within, s
-    assert 0 < statuses[-1].clearance < options.slow_within, "it halts short of the wall"
+        assert halt_within < s.clearance < slow_within, s
+    assert 0 < statuses[-1].clearance < slow_within, "it halts short of the wall"
     halted = next(k for k, s in enumerate(statuses) if isinstance(s, bp.ServoStatus.Halted))
     assert not any(isinstance(s, bp.ServoStatus.Normal) for s in statuses[halted:])
     assert all(clear(device, worlds, s.position) for s in states), "no step enters the wall"
@@ -275,7 +276,7 @@ def test_servo_halts_before_a_wall_without_entering_it(tasks_robot):
             assert isinstance(first, bp.Contact.World), step
             assert first.against == bp.WorldPart.Obstacle(0), step
             assert first.part.name.startswith("panda_"), step
-            assert first.distance < options.slow_within, step
+            assert first.distance < slow_within, step
         else:
             assert step.contacts == (), step
     within_limits(tasks_robot, states, bp.ServoOptions().dt)
@@ -330,13 +331,12 @@ def test_live_options_round_trip_every_field():
     assert (follower.constraints, follower.holding) == ((), ())
     servo = bp.ServoOptions()
     assert (servo.hand, servo.dt, servo.gain, servo.linear, servo.angular) == (0, 0.01, 4, 0.1, 0.5)
-    assert (servo.slow_within, servo.halt_within, servo.damping) == (0.02, 0.002, 0.05)
+    assert servo.damping == 0.05
     changes = {
         bp.FollowerOptions: {
             "budget": 0.1,
             "lead": 0.03,
             "check_every": 0.01,
-            "plan": bp.PlanOptions(seeds=2),
             "constraints": (bp.HandConstraint(0, bp.Pose(), tilt=0.2),),
             "holding": (ROD,),
             "tolerance": 0.3,
@@ -348,8 +348,6 @@ def test_live_options_round_trip_every_field():
             "gain": 2.0,
             "linear": 0.2,
             "angular": 0.25,
-            "slow_within": 0.03,
-            "halt_within": 0.004,
             "damping": 0.1,
         },
     }
@@ -376,8 +374,6 @@ def test_bad_live_inputs_are_input_errors(tasks_robot):
             follower(**changes)
     with pytest.raises(bp.InputError, match="positive tolerance"):
         follower(tolerance=0.0)
-    with pytest.raises(bp.InputError, match="resolution"):
-        follower(plan=bp.PlanOptions(rrt=bp.RrtOptions(resolution=0.0)))
     with pytest.raises(bp.InputError, match="a finite start time"):
         bp.Follower(tasks_robot, 0, trajectory, math.nan)
     ticked = follower()
@@ -395,10 +391,8 @@ def test_bad_live_inputs_are_input_errors(tasks_robot):
     bad = {
         "dt": (math.inf, "finite positive period"),
         "linear": (-0.1, "positive speed caps"),
-        "slow_within": (math.nan, "servo needs slow_within"),
         "hand": (1, "hand 1 of 1"),
     }
     for name, (value, message) in bad.items():
         with pytest.raises(bp.InputError, match=message):
             bp.servo(device, worlds, 0, state, hand, bp.ServoOptions(**{name: value}))
-    bp.servo(device, worlds, 0, state, hand, bp.ServoOptions(slow_within=math.inf))

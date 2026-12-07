@@ -72,11 +72,8 @@ value_class! {
         held_spheres: batchplan::SphereOptions,
         /// IK at each grasp or release.
         ik: batchplan::IkOptions,
-        /// The planned paths from the start; start_limit_tolerance also corrects the task's initial
-        /// configuration, even when its transit is disabled.
+        /// The planned paths from the start.
         plan: batchplan::PlanOptions,
-        /// The straight moves.
-        tool_path: batchplan::ToolPathOptions,
         /// The hand's speed cap on the straight moves (m/s): 10 cm/s. `math.inf` leaves it
         /// uncapped, the moves as fast as the joints' limits allow.
         tool_speed: f32,

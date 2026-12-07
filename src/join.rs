@@ -56,28 +56,8 @@ pub struct Sequence {
     pub holding: Vec<Held>,
 }
 
-/// How [`join`] checks its blends.
-#[derive(Clone, Debug)]
-pub struct JoinOptions {
-    /// Joint-space spacing of collision checks, as [`RrtOptions::resolution`](crate::RrtOptions).
-    pub resolution: f32,
-}
-
-impl Default for JoinOptions {
-    fn default() -> Self {
-        Self {
-            resolution: 1.0 / 32.0,
-        }
-    }
-}
-
-impl JoinOptions {
-    /// An `Error::Input` naming the first option [`join`] cannot run with, as the call itself
-    /// returns it: for a host to refuse options when they are set.
-    pub fn check(&self) -> Result<()> {
-        edges::check_resolution("the resolution", self.resolution)
-    }
-}
+/// Joint-space spacing of the blends' collision checks, as a plan's.
+const RESOLUTION: f32 = 1.0 / 32.0;
 
 /// One sequence's motions as joined: [`join`]'s answer for it. A join that no blend passes stops
 /// there, so every sequence has one.
@@ -108,15 +88,9 @@ const MEET: f32 = 1e-5;
 /// [`Joined`] per sequence, in order. Sequences run in parallel on the device's threads; those
 /// that hold objects ([`Sequence::holding`]) run as a batch for each set of objects and grasps,
 /// on a device holding them, and `device` must not hold one in those hands already.
-pub fn join(
-    device: &Device,
-    worlds: &Worlds,
-    sequences: &[Sequence],
-    o: &JoinOptions,
-) -> Result<Vec<Joined>> {
+pub fn join(device: &Device, worlds: &Worlds, sequences: &[Sequence]) -> Result<Vec<Joined>> {
     let robot = device.robot();
     let n = robot.dof();
-    o.check()?;
     for (i, sequence) in sequences.iter().enumerate() {
         ensure_input!(
             sequence.world.0 < worlds.len(),
@@ -172,7 +146,7 @@ pub fn join(
     let parts = held::by_hold(device, worlds, &holds, |on, items| {
         let mut searches: Vec<_> = items
             .iter()
-            .map(|&i| Deferred::new(None, move || Joining::new(robot, &sequences[i], o)))
+            .map(|&i| Deferred::new(None, move || Joining::new(robot, &sequences[i])))
             .collect();
         let mut running: Vec<&mut dyn Search> =
             searches.iter_mut().map(|s| s as &mut dyn Search).collect();
@@ -220,7 +194,6 @@ struct Joining<'a> {
     n: usize,
     /// Each join's blend radius.
     radii: &'a [f32],
-    resolution: f32,
     /// The motions as given, how long each beside a blend takes so, and the path so far: them,
     /// split, one after another, the joins decided so far blended.
     given: &'a [Vec<f32>],
@@ -245,7 +218,7 @@ struct Joining<'a> {
 }
 
 impl<'a> Joining<'a> {
-    fn new(robot: &'a Robot, sequence: &'a Sequence, o: &JoinOptions) -> Self {
+    fn new(robot: &'a Robot, sequence: &'a Sequence) -> Self {
         let n = robot.dof();
         let constraints = held::pinned(&sequence.holding, &sequence.constraints);
         let last = sequence.paths.len() - 1;
@@ -334,7 +307,6 @@ impl<'a> Joining<'a> {
             world: sequence.world.0,
             n,
             radii,
-            resolution: o.resolution,
             given: &sequence.paths,
             so_far: apart.first().copied().unwrap_or(0.0),
             apart,
@@ -599,7 +571,7 @@ impl Search for Joining<'_> {
             n,
             first..end,
             CHECK_SAMPLES,
-            self.resolution,
+            RESOLUTION,
             &mut samples,
             &mut self.starts,
         );
@@ -691,7 +663,7 @@ mod tests {
         let robot = panda();
         let n = robot.dof();
         let sequence = sweep(&robot, 0.2);
-        let joining = Joining::new(&robot, &sequence, &JoinOptions::default());
+        let joining = Joining::new(&robot, &sequence);
         let at = joining.seams[0].at;
         assert!(!joining.candidates.is_empty(), "the sweep blends");
         let curve = |cp: &[f32], span: usize, u: f32| {
@@ -748,7 +720,7 @@ mod tests {
         let plans = crate::plan(&device, &worlds, &[onward], &PlanOptions::default()).unwrap();
         sequence.paths.push(plans.at(0).unwrap().path.to_vec());
         sequence.blends.push(1.0);
-        let joining = Joining::new(&robot, &sequence, &JoinOptions::default());
+        let joining = Joining::new(&robot, &sequence);
         // The knots bounding the spans each seam's blends change: from `enter - 1` to `leave + 1`,
         // both still the paths' own; neighbours may share one.
         let changed: Vec<(usize, usize)> = (0..joining.seams.len())
@@ -817,9 +789,8 @@ mod tests {
     fn colliding_blends_give_way_to_the_next_then_to_the_stop() {
         let robot = panda();
         let sequence = sweep(&robot, 0.2);
-        let o = JoinOptions::default();
         let mut buffer = vec![];
-        let mut every_one_collides = Joining::new(&robot, &sequence, &o);
+        let mut every_one_collides = Joining::new(&robot, &sequence);
         let tries = every_one_collides.candidates.len();
         assert!(tries >= 2, "the sweep has blends to fall back between");
         let mut asked = 0;
@@ -831,7 +802,7 @@ mod tests {
         assert_eq!(every_one_collides.blends, vec![None]);
         assert_eq!(every_one_collides.stretches(), sequence.paths);
 
-        let mut second_clears = Joining::new(&robot, &sequence, &o);
+        let mut second_clears = Joining::new(&robot, &sequence);
         let (second, _) = second_clears.candidates[1];
         second_clears.request(&mut buffer).unwrap();
         second_clears.answer(0);

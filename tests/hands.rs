@@ -134,7 +134,7 @@ fn two_arms_assemble_into_one_robot() {
     // The default budget is derived from the robot: a single arm keeps 64, and each of two arms
     // keeps at least that, though their twelve links a joint moves would take six each.
     let budget = |robot: &Robot| {
-        let budget = robot.qualify(&Default::default()).unwrap().budget;
+        let budget = robot.qualify(/* pair_meshes */ false).unwrap().budget;
         budget.map(|b| (b.spheres, b.derived))
     };
     assert_eq!(budget(&single), Some((64, true)));

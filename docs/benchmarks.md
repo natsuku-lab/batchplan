@@ -526,7 +526,7 @@ These settings are part of the measured workload.
 
 Planning runs on spheres. `benchmark --meshes` checks each successful plan against the meshes with [`MeshModel`](robots.md#checking-against-meshes), at 4× the planner's validation density.
 
-cuRobo's hand-tuned Panda spheres leave parts of its meshes uncovered, by up to 18 mm on `panda_link5`, so a path that only just clears the spheres can graze an obstacle on the meshes. That is why plans keep a [clearance](planning.md#planning-a-path) away from their ends, wider while searching than while shortcutting. On the Ryzen's CPU device, one run each on 2026-11-29 at 01d4f77, at a load of 16 to 30 (the runs' own threads included):
+cuRobo's hand-tuned Panda spheres leave parts of its meshes uncovered, by up to 18 mm on `panda_link5`, so a path that only just clears the spheres can graze an obstacle on the meshes. That is why plans keep a [clearance](planning.md#planning-a-path) away from their ends, wider while searching than while shortcutting (`PlanOptions::clearance`, which searches keep one and a half times of). On the Ryzen's CPU device, one run each on 2026-11-29 at 01d4f77, with the two clearances set apart as the options then allowed, at a load of 16 to 30 (the runs' own threads included):
 
 | Clearance, searching / shortcutting | Plan | Clear on the meshes | Path length (median) | Planning, problems/s |
 |---|---|---|---|---|
@@ -649,7 +649,7 @@ cargo run --release -p batchplan-data --features lerobot --example handover -- 1
 # The 2,600 problems on every device (downloads robometrics' YAML and VAMP's Panda spheres at pinned commits, with checksums)
 scripts/fetch_benchmark.sh
 cargo run --release --example benchmark                # the table's timings; with --meshes, its mesh column
-cargo run --release --example benchmark -- --meshes    # --clearance M (or --search-clearance, --shortcut-clearance), --passes N, --no-straighten, --optimize S, --rrt-seed N, --spheres curobo|vamp|fitted, --device gpu|cpu
+cargo run --release --example benchmark -- --meshes    # --clearance M, --optimize S, --rng-seed N, --spheres curobo|vamp|fitted, --device gpu|cpu
 
 # The gripper kept upright past a pillar, and kept inside the zone too
 cargo run --release --example constraints -- 64 5

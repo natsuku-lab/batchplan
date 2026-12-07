@@ -1,6 +1,6 @@
 //! What of the support pushes on an object set down on it, and which way.
 //!
-//! The support's points within [`touching`](super::RestOptions::touching) under the object are
+//! The support's points within 2 mm (`TOUCHING`) under the object are
 //! taken patch by patch: the cells that touch one piece of its surface (a face, an end, a round
 //! side) and adjoin each other. Whether a point so near pushes is not the point's to say: a can
 //! laid on a table has points that near under 2 cm of its side, and a box stood on an edge has

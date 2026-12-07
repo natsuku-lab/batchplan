@@ -36,7 +36,8 @@ use crate::types::{Hand, Pose, StartMotion, WorldId};
 #[derive(Clone, Debug)]
 pub struct FollowerOptions {
     /// The time a replan may take (seconds): 50 ms. It starts from where the robot will be once
-    /// this and `lead` have passed.
+    /// this and `lead` have passed. A replan of a carry around what is in the way from rest may
+    /// need more, as half a second.
     pub budget: f32,
     /// The time a replan has after its budget to reach the robot before it takes over (seconds): 0,
     /// for a controller in the same process. A controller elsewhere, sent each replan as
@@ -48,8 +49,6 @@ pub struct FollowerOptions {
     pub lead: f32,
     /// Spacing in time of the checks along the rest of the motion (seconds), at least 1 ms: 20 ms.
     pub check_every: f32,
-    /// How replans are planned; their time budget is `budget`.
-    pub plan: PlanOptions,
     /// Where the hands must stay along replans ([`HandConstraint`]), as the trajectory was planned
     /// to keep them. A replan that would start where they break stops instead.
     pub constraints: Vec<HandConstraint>,
@@ -91,8 +90,8 @@ pub enum Keeps {
     /// The trajectory's goal: it plans a new free-space motion to where the trajectory ends, from
     /// the path ([`FollowStatus::Replanned`]) or from where the robot is measured
     /// ([`FollowStatus::Reanchored`]), and stops on the path where none is found in time. For a
-    /// trajectory from [`crate::plan`] only, as the new motion leaves the path. `budget`, `lead`,
-    /// `plan` and `constraints` shape these plans only.
+    /// trajectory from [`crate::plan`] only, as the new motion leaves the path, with the default
+    /// [`PlanOptions`]. `budget`, `lead` and `constraints` shape these plans only.
     Goal,
 }
 
@@ -102,7 +101,6 @@ impl Default for FollowerOptions {
             budget: 0.05,
             lead: 0.0,
             check_every: 0.02,
-            plan: PlanOptions::default(),
             constraints: vec![],
             holding: vec![],
             tolerance: 0.2,
@@ -238,9 +236,9 @@ struct Stretch<'a> {
 
 impl Follower {
     /// Follows `trajectory` in world `world` of the worlds each tick is given, from time `now`
-    /// (seconds, on the caller's clock), toward where it ends. Plan options that [`crate::plan`]
-    /// refuses are refused here, before a replan would fail with the robot moving, and so, where
-    /// it replans, are constraints the goal of its replans breaks. Times are single precision:
+    /// (seconds, on the caller's clock), toward where it ends. Where it replans, constraints the
+    /// goal of its replans breaks are refused here, before a replan would fail with the robot
+    /// moving. Times are single precision:
     /// count them from a recent origin, as the seconds since the loop started, since they hold a
     /// millisecond only below about 16,000 s (4.5 h).
     pub fn try_new(
@@ -274,7 +272,6 @@ impl Follower {
             "a follower needs a positive tolerance, got {}",
             o.tolerance
         );
-        o.plan.check()?;
         constraint::check(robot, &o.constraints, "the follower")?;
         let mut o = o;
         held::check_holding_on(robot, &o.holding, "the follower")?;
@@ -459,7 +456,7 @@ impl Follower {
             };
             let options = PlanOptions {
                 time_budget: Some(Duration::from_secs_f32(self.o.budget.max(1e-3))),
-                ..self.o.plan
+                ..PlanOptions::default()
             };
             let planned = crate::plan(device, worlds, &[problem], &options)?;
             if let Ok(planned) = planned.at(0)
@@ -559,7 +556,7 @@ impl Follower {
             };
             let options = PlanOptions {
                 time_budget: Some(Duration::from_secs_f32(self.o.budget.max(1e-3))),
-                ..self.o.plan
+                ..PlanOptions::default()
             };
             let result = crate::plan(device, worlds, &[problem], &options)?;
             result.at(0).ok().and_then(|planned| {
@@ -680,12 +677,6 @@ pub struct ServoOptions {
     pub linear: f32,
     /// See `linear`.
     pub angular: f32,
-    /// Clearance where it would come to rest, braking from the state it commands, below which it
-    /// slows (meters), and at which it brakes to rest instead: 2 cm and 2 mm, as MoveIt Servo's
-    /// scene thresholds.
-    pub slow_within: f32,
-    /// See `slow_within`.
-    pub halt_within: f32,
     /// The least damping of the least-squares solve: 0.05. Along a direction the arm moves the
     /// hand in weakly, with singular value `s`, the solve gives the hand `s² / (s² + damping²)` of
     /// the motion asked, so more damping reads steps near a singular pose as
@@ -710,12 +701,16 @@ impl Default for ServoOptions {
             gain: 4.0,
             linear: 0.1,
             angular: 0.5,
-            slow_within: 0.02,
-            halt_within: 0.002,
             damping: 0.05,
         }
     }
 }
+
+/// Clearance where the hand would come to rest, braking from the state [`servo`] commands, below
+/// which it slows (meters), and at which it brakes to rest instead, as MoveIt Servo's scene
+/// thresholds.
+const SLOW_WITHIN: f32 = 0.02;
+const HALT_WITHIN: f32 = 0.002;
 
 /// What a servo step did.
 #[derive(Clone, Debug, PartialEq)]
@@ -851,12 +846,6 @@ pub fn servo(
         o.angular,
         o.damping
     );
-    ensure_input!(
-        !o.slow_within.is_nan() && !o.halt_within.is_nan(),
-        "servo needs slow_within and halt_within that are numbers, got {} m and {} m",
-        o.slow_within,
-        o.halt_within
-    );
     let q = &state.position;
     let pose = robot.ee_pose(q, o.hand);
     let dp = target.position - pose.position;
@@ -889,7 +878,7 @@ pub fn servo(
     let items = vec![world; configs.len() / n];
     // Clearances are exact up to the margin: as far out as it slows for.
     let exact = CollisionWeights {
-        margin: o.slow_within,
+        margin: SLOW_WITHIN,
         ..CollisionWeights::NONE
     };
     let e = device.evaluate(worlds, &items, &configs, &exact)?;
@@ -903,12 +892,12 @@ pub fn servo(
     let [self_ahead, self_braking] = paths.map(|p| least(&e.self_clearance[p]));
     // The robot's own links only halt it short of touching, as they sit close by design.
     let self_contact = self_ahead < self_now && self_ahead <= 0.0;
-    let (out, mut status) = if (ahead < now && ahead <= o.halt_within) || self_contact {
+    let (out, mut status) = if (ahead < now && ahead <= HALT_WITHIN) || self_contact {
         let clearance = braking.min(self_braking);
         (brake, ServoStatus::Halted { clearance })
-    } else if ahead < now && ahead < o.slow_within {
+    } else if ahead < now && ahead < SLOW_WITHIN {
         // As fast as an even deceleration to rest at the halt clearance allows, so it gets there.
-        let scale = ((ahead - o.halt_within) / (o.slow_within - o.halt_within)).sqrt();
+        let scale = ((ahead - HALT_WITHIN) / (SLOW_WITHIN - HALT_WITHIN)).sqrt();
         let (out, _) = full_speed(robot, state, twist.map(|t| t * scale), at_target, o);
         (out, ServoStatus::Slowing { clearance: ahead })
     } else {
@@ -925,15 +914,7 @@ pub fn servo(
             let full = 1..1 + BRAKE_SAMPLES;
             let path = &configs[full.start * n..full.end * n];
             let own = self_contact.then(|| &e.self_clearance[full.clone()]);
-            slowed_for(
-                device,
-                worlds,
-                world,
-                path,
-                &e.world_clearance[full],
-                own,
-                o,
-            )?
+            slowed_for(device, worlds, world, path, &e.world_clearance[full], own)?
         }
         ServoStatus::Normal | ServoStatus::Arrived | ServoStatus::Stalled => Vec::new(),
     };
@@ -1073,7 +1054,6 @@ fn slowed_for(
     path: &[f32],
     clearances: &[f32],
     own: Option<&[f32]>,
-    o: &ServoOptions,
 ) -> Result<Vec<Contact>> {
     let n = device.robot().dof();
     let least = |k: usize| own.map_or(clearances[k], |own| clearances[k].min(own[k]));
@@ -1081,7 +1061,7 @@ fn slowed_for(
         .min_by(|&a, &b| least(a).total_cmp(&least(b)))
         .expect("a braking path has BRAKE_SAMPLES configurations");
     // Finite, as `contacts` needs; a hair farther out where a GPU's clearances read nearer.
-    let within = o.slow_within.clamp(0.0, f32::MAX) + GRAZE;
+    let within = SLOW_WITHIN + GRAZE;
     let q = &path[nearest * n..(nearest + 1) * n];
     let mut near = device
         .contacts(worlds, &[world], q, within, &[])?

@@ -128,11 +128,11 @@ fn a_long_slide_ends_at_its_goal() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// A plan's search with no limit on its samples searches again without its clearance, as one
-/// with a limit does, once the clearance proves too much. The Panda reaches around a wall keeping
-/// a metre from it, which no path can: the first search fails, and the second goes on from the
-/// samples the first drew. Counted from them without care, a limit of `usize::MAX` wrapped to
-/// fewer than were drawn, and the second search found nothing.
+/// A plan's search with no limit on its samples searches again without its clearance, as one with a
+/// limit does, once the clearance proves too much. The Panda reaches around a wall keeping a metre
+/// and a half from it, which no path can: the first search fails, and the second goes on from the
+/// samples the first drew. Counted from them without care, a limit of `usize::MAX` wrapped to fewer
+/// than were drawn, and the second search found nothing.
 #[test]
 fn a_search_without_a_limit_relaxes_its_clearance_as_one_with() {
     let robot = common::panda().unwrap();
@@ -162,14 +162,17 @@ fn a_search_without_a_limit_relaxes_its_clearance_as_one_with() {
         "the first link keeps a metre from the wall at some angle"
     );
     let problem = PlanProblem::new(start, goal);
-    for max_iterations in [10_000, usize::MAX] {
-        let mut o = PlanOptions::default();
-        o.rrt.clearance = 1.0;
-        o.rrt.max_iterations = max_iterations;
+    for max_samples in [10_000, usize::MAX] {
+        // The search keeps a metre and a half.
+        let o = PlanOptions {
+            clearance: 1.0,
+            max_samples,
+            ..PlanOptions::default()
+        };
         let result = batchplan::plan(&device, &worlds, std::slice::from_ref(&problem), &o).unwrap();
         assert!(
             result.at(0).is_ok(),
-            "{max_iterations} samples at most: {:?}",
+            "{max_samples} samples at most: {:?}",
             result.at(0).err()
         );
     }
@@ -481,7 +484,7 @@ fn checked_samples(cp: &[f32], n: usize, per_span: usize, spacing: f32) -> Vec<f
 }
 
 /// Optimized seeds that pass validation keep 2 mm between the robot's links at every sample they
-/// are checked at, ramped to nothing over `shortcut.clearance_ramp` toward their ends, as searched
+/// are checked at, ramped to nothing over 0.5 (joint-space distance) toward their ends, as searched
 /// splines keep it: the UR5e's far reaches, 48 of them with eight seeds each, on every device. Some
 /// come within a centimetre, so the margin is what decides them.
 #[test]
@@ -494,7 +497,7 @@ fn optimized_seeds_keep_their_links_apart() {
         seeds: 8,
         ..PlanOptions::default()
     };
-    let (margin, ramp) = (0.002, o.shortcut.clearance_ramp);
+    let (margin, ramp) = (0.002, 0.5);
     let exact = CollisionWeights {
         self_margin: 1.0,
         ..CollisionWeights::NONE
@@ -511,7 +514,7 @@ fn optimized_seeds_keep_their_links_apart() {
                 .map(move |(s, seed)| (p, s, problem.world, seed.path))
         });
         for (p, s, world, path) in optimized {
-            let samples = checked_samples(path, n, o.validate_substeps, o.shortcut.resolution);
+            let samples = checked_samples(path, n, 8, 1.0 / 32.0);
             let m = samples.len() / n;
             let e = d
                 .evaluate(&worlds, &vec![world; m], &samples, &exact)

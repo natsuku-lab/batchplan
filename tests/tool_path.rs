@@ -409,7 +409,6 @@ fn sharp_turns_keep_the_precision_at_any_step() {
     // configurations around the corner.
     let coarse = ToolPathOptions {
         step: 0.05,
-        rotation_step: 0.5,
         ..ToolPathOptions::default()
     };
     for o in [ToolPathOptions::default(), coarse] {
@@ -442,8 +441,7 @@ fn sharp_turns_keep_the_precision_at_any_step() {
 fn the_motion_through_a_singularity_stays_on_the_line() {
     // The UR5e's wrist lines up where its fifth joint passes zero, and a straight move whose ends
     // lie on either side of it needs the wrist to swing about half a turn. IK held to the
-    // precision gives up short of it; given more iterations, it swings the wrist on the way
-    // through. Either way the hand keeps to the line.
+    // precision gives up short of it, the hand kept to the line.
     let options = RobotOptions {
         collision_model: Some(CollisionModel::default()),
         ..Default::default()
@@ -474,35 +472,19 @@ fn the_motion_through_a_singularity_stays_on_the_line() {
             tool_offset: None,
             tolerance: None,
         };
-        for (iterations, through) in [(300, false), (1000, true)] {
-            let o = ToolPathOptions {
-                iterations,
-                ..ToolPathOptions::default()
-            };
+        {
+            let o = ToolPathOptions::default();
             let result =
                 batchplan::follow(&device, &worlds, std::slice::from_ref(&tool_path), &o).unwrap();
-            assert_eq!(
-                result[0].fraction == 1.0,
-                through,
-                "{name}, {iterations} iterations: {:?}",
+            assert!(
+                result[0].fraction < 1.0,
+                "{name}: through the singularity: {:?}",
                 result[0].stopped
             );
             let samples = Trajectory::try_new(&robot, &result[0].path, 1.0)
                 .unwrap()
                 .sample(250.0)
                 .unwrap();
-            let wrist: Vec<f32> = samples
-                .positions
-                .chunks(robot.dof())
-                .map(|q| q[5])
-                .collect();
-            let swing = wrist
-                .iter()
-                .fold(0.0f32, |m, &w| m.max((w - wrist[0]).abs()));
-            assert!(
-                !through || swing > 2.5,
-                "{name}: the wrist swings only {swing} rad"
-            );
             for q in samples.positions.chunks(robot.dof()) {
                 let off = common::off_segment(
                     robot.ee_pose(q, Hand(0)).position,
@@ -1046,26 +1028,10 @@ fn malformed_paths_are_input_errors() {
         (
             good.clone(),
             ToolPathOptions {
-                resolution: f32::INFINITY,
-                ..o.clone()
-            },
-            "resolution",
-        ),
-        (
-            good.clone(),
-            ToolPathOptions {
-                resolution: 1e-30,
-                ..o.clone()
-            },
-            "resolution",
-        ),
-        (
-            good.clone(),
-            ToolPathOptions {
                 step: f32::INFINITY,
                 ..o.clone()
             },
-            "steps",
+            "step must be",
         ),
         (
             good.clone(),
@@ -1073,15 +1039,7 @@ fn malformed_paths_are_input_errors() {
                 step: 1e-30,
                 ..o.clone()
             },
-            "steps",
-        ),
-        (
-            good.clone(),
-            ToolPathOptions {
-                rotation_step: 1e-9,
-                ..o.clone()
-            },
-            "steps",
+            "step must be",
         ),
         (
             good,
@@ -1875,9 +1833,10 @@ fn a_stop_lists_each_hand_that_shares_no_joint_by_its_own_solve() {
         seed: Some(leaning.clone()),
         ..IkProblem::new(Pose::IDENTITY)
     };
+    // As `follow` solves each step: 30 iterations, every seed taking them all.
     let clamped = IkOptions {
-        iterations: o.iterations,
-        screening: 0,
+        iterations: 30,
+        kept: usize::MAX,
         collision_step: 0.0,
         position_tolerance: o.precision / 10.0,
         rotation_tolerance: o.rotation_precision / 10.0,

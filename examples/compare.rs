@@ -313,13 +313,12 @@ impl Outputs {
 
 /// Seed `seed`'s options: RRT-Connect's Halton samples start at a point of their own.
 fn options(job: &Job, seed: u64) -> PlanOptions {
-    let mut o = PlanOptions::default();
-    o.rrt.rng_seed = seed * 1_000_003;
-    if let Some(&c) = job.settings.get("search_clearance") {
-        o.rrt.clearance = c;
-    }
-    if let Some(&c) = job.settings.get("shortcut_clearance") {
-        o.shortcut.clearance = c;
+    let mut o = PlanOptions {
+        rng_seed: seed * 1_000_003,
+        ..PlanOptions::default()
+    };
+    if let Some(&c) = job.settings.get("clearance") {
+        o.clearance = c;
     }
     o
 }

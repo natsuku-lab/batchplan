@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionModel, CollisionWeights, Contact, Device, Goal, Hand, HandConstraint, IkFailure,
-    IkOptions, IkProblem, IkSeed, Obstacle, ObstacleId, PlanFailure, PlanOptions, PlanProblem,
-    Pose, Robot, RobotOptions, RobotPart, RrtOptions, StartMotion, World, WorldId, WorldPart,
+    CollisionWeights, Contact, Device, Goal, Hand, IkFailure, IkOptions, IkProblem, Obstacle,
+    ObstacleId, PlanFailure, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, RobotPart,
+    StartMotion, World, WorldId, WorldPart,
 };
 use glam::{Quat, Vec3};
 
@@ -84,10 +84,7 @@ fn plans_say_whether_the_search_the_spline_or_the_time_ran_out() {
     let worlds = device.upload(&scene).unwrap();
     // A ball across every straight line leaves a search that may not sample nothing to find.
     let no_samples = PlanOptions {
-        rrt: RrtOptions {
-            max_iterations: 0,
-            ..PlanOptions::default().rrt
-        },
+        max_samples: 0,
         ..PlanOptions::default()
     };
     let result = batchplan::plan(&device, &worlds, &problems, &no_samples).unwrap();
@@ -232,106 +229,6 @@ fn ik_tells_a_pose_out_of_reach_from_one_reached_only_in_collision() {
     }
 }
 
-/// The collision gradient pushes a slide off its target throughout its travel. At the target
-/// its sphere is still 5 mm clear of the obstacle, so the solve without the push finds a free end.
-#[test]
-fn a_free_solution_found_without_the_push_can_end_a_plan() {
-    let robot = Robot::from_urdf(
-        r#"<robot name="slide"><link name="base"/><link name="tip"/>
-          <joint name="slide" type="prismatic"><parent link="base"/><child link="tip"/>
-            <axis xyz="1 0 0"/><limit lower="-0.02" upper="0" velocity="1" effort="1"/></joint>
-        </robot>"#,
-        &RobotOptions {
-            collision_model: Some(CollisionModel {
-                spheres: [("tip".into(), vec![[0.0, 0.0, 0.0, 0.01]])].into(),
-                ..Default::default()
-            }),
-            ..RobotOptions::default()
-        },
-    )
-    .unwrap();
-    let target = robot.ee_pose(&[0.0], Hand(0));
-    let start = vec![-0.02];
-    let to = PlanProblem::new(start.clone(), target);
-    let kept = PlanProblem {
-        constraints: vec![HandConstraint {
-            position: Vec3::new(0.001, f32::INFINITY, f32::INFINITY),
-            ..HandConstraint::new(Hand(0), robot.ee_pose(&start, Hand(0)))
-        }],
-        ..to.clone()
-    };
-    let goals = [to, kept];
-    let problem = IkProblem {
-        seed: Some(start),
-        ..IkProblem::new(target)
-    };
-    let o = IkOptions {
-        seeds: 1,
-        damping: 0.5,
-        collision: CollisionWeights {
-            margin: 0.1,
-            ..IkOptions::default().collision
-        },
-        ..IkOptions::default()
-    };
-    let options = PlanOptions {
-        goal_ik: o,
-        ..PlanOptions::default()
-    };
-    for d in common::devices(&robot) {
-        let ball = Obstacle::sphere(target.position + 0.025 * Vec3::X, 0.01);
-        let worlds = d.upload(&[World::new(vec![ball])]).unwrap();
-        let problems = std::slice::from_ref(&problem);
-        let pushed = batchplan::solve_ik(&d, &worlds, problems, &o).unwrap();
-        let free = IkOptions {
-            collision_step: 0.0,
-            ..o
-        };
-        let unpushed = batchplan::solve_ik(&d, &worlds, problems, &free).unwrap();
-        let stopped = pushed.seeds(0).next().unwrap();
-        assert!(
-            pushed.at(0).is_none() && stopped.position_error > 0.015,
-            "the pushed seed stops at least 15 mm short"
-        );
-        let reached = unpushed.seeds(0).next().unwrap();
-        assert!(
-            reached.success && reached.position_error < 0.0001 && reached.world_clearance > 0.004,
-            "the same seed reaches within 0.1 mm with more than 4 mm clearance"
-        );
-        let planned = batchplan::plan(&d, &worlds, &goals, &options).unwrap();
-        let end = planned
-            .at(0)
-            .unwrap_or_else(|why| panic!("free goal: {why}"))
-            .path;
-        assert!(
-            end.last().unwrap().abs() < o.position_tolerance,
-            "the path ends within tolerance of the target"
-        );
-        assert!(
-            matches!(planned.at(1), Err(PlanFailure::GoalUnreachable { hands })
-                if hands.len() == 1 && hands[0].converged),
-            "the free end breaches the constraint: {:?}",
-            planned.at(1).err()
-        );
-        let why = batchplan::ik::failures(&d, &worlds, problems, &pushed, &o).unwrap();
-        let Some(IkFailure::ReachedWithoutPush {
-            hands,
-            configuration,
-        }) = &why[0]
-        else {
-            panic!("a free solution exists without the push: {:?}", why[0]);
-        };
-        assert!(
-            hands.len() == 1 && !hands[0].converged && hands[0].position_error > 0.015,
-            "the hands report where the pushed seed stopped: {hands:?}"
-        );
-        assert_eq!(
-            configuration, reached.q,
-            "the configuration is the single seed verified within tolerance and clear"
-        );
-    }
-}
-
 /// A pose goal out of reach says which hand misses and by how far: the left Panda's pose 30 cm out
 /// past where its stretched arm puts the hand, the right's one its arm reaches. A hand that misses
 /// at the seed nearest both poses, other than the one that misses most, is measured at the seed
@@ -425,146 +322,6 @@ fn a_pose_out_of_reach_names_the_hand_that_misses_and_by_how_far() {
                 "{name}: the right hand reaches its pose, at {offset:?}: {right:?}"
             );
         }
-    }
-}
-
-/// A hand within both tolerances at a seed reads converged, though a seed past one of them is
-/// nearer its pose by the weighted sum: on a robot whose left hand turns on a 30 cm arm, out of
-/// reach of a pose 1.7 m off, and whose right slides up to 4 mm and turns up to 0.02 rad on the
-/// spot, its pose where both are zero. Without IK steps the seeds stay where they are drawn, and a
-/// rotation weight of 0.001 ranks them by position alone: the right's nearest seed by it is past
-/// the rotation tolerance about half the time, where an eighth of the seeds meet both. Planned to
-/// the right's pose alone and kept more than a millimetre from it, where every solution breaks the
-/// constraint, the right reads converged too.
-#[test]
-fn a_hand_within_its_tolerances_at_a_seed_reads_converged() {
-    let urdf = r#"<robot name="turn_and_slide">
-      <link name="base"/><link name="l1"/><link name="l_ee"/><link name="r1"/><link name="r_ee"/>
-      <joint name="l_turn" type="revolute"><parent link="base"/><child link="l1"/>
-        <origin xyz="0 0.3 0"/><axis xyz="0 0 1"/>
-        <limit lower="-1" upper="1" velocity="1" effort="1"/></joint>
-      <joint name="l_tip" type="fixed"><parent link="l1"/><child link="l_ee"/>
-        <origin xyz="0.3 0 0"/></joint>
-      <joint name="r_slide" type="prismatic"><parent link="base"/><child link="r1"/>
-        <origin xyz="0 -0.3 0"/><axis xyz="1 0 0"/>
-        <limit lower="0" upper="0.004" velocity="1" effort="1"/></joint>
-      <joint name="r_turn" type="revolute"><parent link="r1"/><child link="r_ee"/>
-        <axis xyz="0 0 1"/><limit lower="0" upper="0.02" velocity="1" effort="1"/></joint>
-    </robot>"#;
-    let options = RobotOptions {
-        ee_links: vec!["l_ee".into(), "r_ee".into()],
-        ..RobotOptions::default()
-    };
-    let robot = Robot::from_urdf(urdf, &options).unwrap();
-    let joint = |name: &str| robot.joint_names().iter().position(|n| n == name).unwrap();
-    let (left, slide, turn) = (joint("l_turn"), joint("r_slide"), joint("r_turn"));
-    let mut corner = vec![0.0; robot.dof()];
-    (corner[slide], corner[turn]) = (0.004, 0.02);
-    let right = robot.ee_pose(&vec![0.0; robot.dof()], Hand(1));
-    let o = IkOptions {
-        iterations: 0,
-        rotation_weight: 0.001,
-        collision_step: 0.0,
-        ..IkOptions::default()
-    };
-    let within = |q: &[f32]| q[slide] < o.position_tolerance && q[turn] < o.rotation_tolerance;
-    let weighted = |q: &[f32]| q[slide] + o.rotation_weight * q[turn];
-    // Seeded from the corner farthest from the right's pose; each far pose draws its own seeds.
-    let problems: Vec<IkProblem> = (0..32)
-        .map(|i| {
-            let far = Pose::new(Vec3::new(2.0, 0.3, 0.01 * i as f32), right.rotation);
-            IkProblem {
-                targets: vec![Some(far), Some(right)],
-                seed: Some(corner.clone()),
-                ..IkProblem::new(right)
-            }
-        })
-        .collect();
-    let kept = HandConstraint {
-        position: Vec3::new(0.0025, f32::INFINITY, f32::INFINITY),
-        ..HandConstraint::new(Hand(1), robot.ee_pose(&corner, Hand(1)))
-    };
-    // Each started at another turn of the left arm, which draws other seeds.
-    let plans: Vec<PlanProblem> = (0..16)
-        .map(|i| {
-            let mut start = corner.clone();
-            start[left] = 0.05 * i as f32;
-            PlanProblem {
-                constraints: vec![kept],
-                ..PlanProblem::new(start, Goal::Poses(vec![None, Some(right)]))
-            }
-        })
-        .collect();
-    let plan_options = PlanOptions {
-        goal_ik: o,
-        ..PlanOptions::default()
-    };
-    for d in common::devices(&robot) {
-        let name = d.name();
-        let worlds = d.upload(&[World::default()]).unwrap();
-        let result = batchplan::solve_ik(&d, &worlds, &problems, &o).unwrap();
-        let failures = batchplan::ik::failures(&d, &worlds, &problems, &result, &o).unwrap();
-        let mut passed_over = 0;
-        for (p, failure) in failures.iter().enumerate() {
-            let Some(IkFailure::Unreachable { hands }) = failure else {
-                panic!("{name}: the left hand's pose is out of reach: {failure:?}");
-            };
-            let seeds = || result.seeds(p).map(|seed| seed.q);
-            let reaches = seeds().any(within);
-            let all = result
-                .seeds(p)
-                .min_by(|a, b| {
-                    let error = |seed: &IkSeed<'_>| {
-                        seed.position_error + o.rotation_weight * seed.rotation_error
-                    };
-                    error(a).total_cmp(&error(b))
-                })
-                .unwrap();
-            let own = seeds()
-                .min_by(|a, b| weighted(a).total_cmp(&weighted(b)))
-                .unwrap();
-            passed_over += usize::from(reaches && !within(all.q) && !within(own));
-            assert!(
-                !hands[0].converged && hands[1].converged == reaches,
-                "{name}: problem {p}, where a seed reaches the right's pose: {reaches}: {hands:?}"
-            );
-        }
-        assert!(
-            passed_over > 3,
-            "{name}: {passed_over} problems whose seeds nearest by the weighted sum miss the \
-             right's pose where another reaches it"
-        );
-        let planned = batchplan::plan(&d, &worlds, &plans, &plan_options).unwrap();
-        let failures = planned.iter().map(Result::err);
-        for failure in failures {
-            assert!(
-                matches!(failure, Some(PlanFailure::GoalUnreachable { hands })
-                    if hands.len() == 1 && hands[0].hand == Hand(1) && hands[0].converged),
-                "{name}: IK reaches the pose, and the constraint is what fails: {failure:?}"
-            );
-        }
-        // Of the same seeds, the one nearest the right's pose by the weighted sum alone is past
-        // the rotation tolerance in some plans: what a rotation tolerance past the turn's range,
-        // where the slide alone decides, reports there.
-        let loose = PlanOptions {
-            goal_ik: IkOptions {
-                rotation_tolerance: 1.0,
-                ..o
-            },
-            ..plan_options
-        };
-        let loosely = batchplan::plan(&d, &worlds, &plans, &loose).unwrap();
-        let passed_over = (loosely.iter())
-            .filter(|answer| {
-                matches!(answer, Err(PlanFailure::GoalUnreachable { hands })
-                    if hands[0].rotation_error >= o.rotation_tolerance)
-            })
-            .count();
-        assert!(
-            passed_over > 4,
-            "{name}: {passed_over} plans whose seed nearest by the weighted sum misses the right's \
-             pose"
-        );
     }
 }
 

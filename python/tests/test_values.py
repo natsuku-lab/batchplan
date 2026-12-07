@@ -56,9 +56,9 @@ def test_poses_compose_and_invert():
 
 def test_replace_changes_only_what_it_names():
     options = bp.PlanOptions()
-    changed = options.replace(seeds=4, rrt=options.rrt.replace(max_iterations=5))
-    assert (changed.seeds, changed.rrt.max_iterations) == (4, 5)
-    assert (options.seeds, options.rrt.max_iterations) == (0, 10_000), "the original is unchanged"
+    changed = options.replace(seeds=4, max_samples=5)
+    assert (changed.seeds, changed.max_samples) == (4, 5)
+    assert (options.seeds, options.max_samples) == (0, 10_000), "the original is unchanged"
     assert changed.control_points == options.control_points
     with pytest.raises(TypeError, match="no field 'seed'"):
         options.replace(seed=4)
@@ -101,13 +101,9 @@ def test_options_are_checked_as_their_calls_check_them():
         bp.IkOptions(seeds=0).check()
     with pytest.raises(bp.InputError, match="IK needs at most 4294967295 seeds"):
         bp.IkOptions(seeds=10**12).check()
-    with pytest.raises(bp.InputError, match="goal_ik needs positive tolerances"):
-        bp.PlanOptions(goal_ik=bp.IkOptions(position_tolerance=float("nan"))).check()
-    with pytest.raises(bp.InputError, match="range must be positive"):
-        bp.PlanOptions(rrt=bp.RrtOptions(range=0.0)).check()
-    with pytest.raises(bp.InputError, match="smallest change must be positive"):
-        bp.PlanOptions(shortcut=bp.ShortcutOptions(min_change=0.0)).check()
-    with pytest.raises(bp.InputError, match="steps must be finite"):
+    with pytest.raises(bp.InputError, match="clearance must be finite"):
+        bp.PlanOptions(clearance=-0.01).check()
+    with pytest.raises(bp.InputError, match="step must be finite"):
         bp.ToolPathOptions(step=0.0).check()
 
 

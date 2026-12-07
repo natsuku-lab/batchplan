@@ -1,6 +1,6 @@
-//! What an ignored pair of links' meshes can do over the joint limits
-//! ([`QualifyOptions::pair_meshes`](crate::QualifyOptions::pair_meshes)): proven apart by branch
-//! and bound on their distance, found meeting and how deep, or neither.
+//! What an ignored pair of links' meshes can do over the joint limits (`pair_meshes` of
+//! [`Robot::qualify`](crate::Robot::qualify)): proven apart by branch and bound on their distance,
+//! found meeting and how deep, or neither.
 
 use std::collections::BinaryHeap;
 

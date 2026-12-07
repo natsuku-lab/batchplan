@@ -10,7 +10,7 @@ use std::time::Duration;
 use batchplan::glam::{Quat, Vec3};
 use batchplan::{
     Device, Goal, Hand, Held, IkOptions, IkProblem, Obstacle, PlanFailure, PlanOptions,
-    PlanProblem, Pose, Robot, RobotOptions, World,
+    PlanProblem, Pose, Robot, World,
 };
 
 /// The hand pointing down, `position` in front of the robot.
@@ -110,7 +110,7 @@ fn a_pose_goal_ends_at_the_solution_nearest_the_start() {
         ..batchplan::IkProblem::new(target)
     };
     let o = PlanOptions::default();
-    let ik = batchplan::solve_ik(&device, &worlds, &[ik], &o.goal_ik).unwrap();
+    let ik = batchplan::solve_ik(&device, &worlds, &[ik], &IkOptions::default()).unwrap();
     let solutions = ik.seeds(0).enumerate().filter(|(_, seed)| seed.success);
     let (nearest, solution) = solutions
         .min_by(|(_, a), (_, b)| apart(a.q, &start).total_cmp(&apart(b.q, &start)))
@@ -128,115 +128,6 @@ fn a_pose_goal_ends_at_the_solution_nearest_the_start() {
     assert!(
         ends <= nearest + 1e-4,
         "ends {ends} rad away, against {nearest}"
-    );
-}
-
-#[test]
-fn sixteen_times_the_seeds_solve_what_four_times_miss() {
-    // One seed of ten iterations, then four, then sixteen: only the last reaches this pose.
-    let robot = common::panda().unwrap();
-    let device = Device::cpu(&robot).unwrap();
-    let worlds = device.upload(&[World::default()]).unwrap();
-    let start = robot.default_q().to_vec();
-    let target = down(Vec3::new(-0.3, -0.28, 0.39));
-    let few = IkOptions {
-        seeds: 1,
-        iterations: 10,
-        ..IkOptions::default()
-    };
-    let solves = |seeds: usize| {
-        let problem = IkProblem {
-            seed: Some(start.clone()),
-            ..IkProblem::new(target)
-        };
-        let o = IkOptions { seeds, ..few };
-        let ik = batchplan::solve_ik(&device, &worlds, &[problem], &o).unwrap();
-        ik.at(0).is_some()
-    };
-    assert!(
-        !solves(4) && solves(16),
-        "four times the seeds miss, sixteen reach"
-    );
-    let o = PlanOptions {
-        goal_ik: few,
-        ..PlanOptions::default()
-    };
-    let problem = PlanProblem::new(start.clone(), target);
-    let result = batchplan::plan(&device, &worlds, &[problem], &o).unwrap();
-    assert!(result.at(0).is_ok(), "{:?}", result.at(0).err());
-}
-
-/// Each joint of `q` at its value nearest `from` among whole turns within its limits.
-fn nearest_turn(robot: &Robot, from: &[f32], q: &[f32]) -> Vec<f32> {
-    let turns = |j: usize| (-2..=2).map(move |k| q[j] + k as f32 * std::f32::consts::TAU);
-    (0..q.len())
-        .map(|j| {
-            let within = turns(j).filter(|v| (robot.lower()[j]..=robot.upper()[j]).contains(v));
-            within
-                .min_by(|a, b| (a - from[j]).abs().total_cmp(&(b - from[j]).abs()))
-                .unwrap_or(q[j])
-        })
-        .collect()
-}
-
-#[test]
-fn a_pose_goal_ends_at_the_nearest_turn_of_its_solutions() {
-    // The UR5e's joints span two turns, and the path ends at a solution's nearest turn: the
-    // solution nearest the start counts there, not where IK left it. With two seeds, goal IK's
-    // second spans the joints' whole ranges, drawn as `solve_ik` draws it, so `solve_ik` shows the
-    // two solutions `plan` chooses between: the start's is nearer as IK leaves them, the other's
-    // nearer turned.
-    let robot = Robot::load(
-        common::asset("ur5e/ur_description/urdf/ur5e.urdf"),
-        &RobotOptions::default(),
-    )
-    .unwrap();
-    let device = Device::cpu(&robot).unwrap();
-    let table = Obstacle::cuboid(Vec3::new(0.0, 0.0, -0.02), Vec3::new(1.0, 1.0, 0.02));
-    let worlds = device.upload(&[World::new(vec![table])]).unwrap();
-    let start = robot.default_q().to_vec();
-    let target = down(Vec3::new(0.3, -0.3, 0.2));
-    let o = PlanOptions {
-        goal_ik: IkOptions {
-            seeds: 2,
-            rng_seed: 18,
-            ..IkOptions::default()
-        },
-        ..PlanOptions::default()
-    };
-    let problem = IkProblem {
-        seed: Some(start.clone()),
-        ..IkProblem::new(target)
-    };
-    let ik = batchplan::solve_ik(&device, &worlds, &[problem], &o.goal_ik).unwrap();
-    let seeds: Vec<_> = ik.seeds(0).collect();
-    assert!(
-        seeds.iter().all(|seed| seed.success),
-        "both seeds reach the pose"
-    );
-    let turned = |q: &[f32]| apart(&nearest_turn(&robot, &start, q), &start);
-    let (raw, at_turns) = (
-        [0, 1].map(|i| apart(seeds[i].q, &start)),
-        [0, 1].map(|i| turned(seeds[i].q)),
-    );
-    assert!(
-        raw[0] < raw[1] && at_turns[1] < at_turns[0],
-        "the start's solution is nearer as IK leaves it ({raw:?} rad), the other turned \
-         ({at_turns:?} rad)"
-    );
-    let result = batchplan::plan(
-        &device,
-        &worlds,
-        &[PlanProblem::new(start.clone(), target)],
-        &o,
-    );
-    let path = result.unwrap().at(0).unwrap().path.to_vec();
-    let end = &path[path.len() - robot.dof()..];
-    let ends = apart(end, &start);
-    assert!(
-        (ends - at_turns[1]).abs() < 1e-4,
-        "ends {ends} rad away, against {}",
-        at_turns[1]
     );
 }
 
@@ -267,7 +158,7 @@ fn pose_goals_keep_what_the_hand_holds() {
         seed: Some(start.clone()),
         ..IkProblem::new(target)
     };
-    let ik = batchplan::solve_ik(&device, &worlds, &[bare], &o.goal_ik).unwrap();
+    let ik = batchplan::solve_ik(&device, &worlds, &[bare], &IkOptions::default()).unwrap();
     let holding = |goal: Goal| PlanProblem {
         holding: vec![rod.clone()],
         ..PlanProblem::new(start.clone(), goal)
@@ -413,22 +304,9 @@ fn malformed_pose_goals_are_input_errors() {
         assert!(e.contains("problem 1") && e.contains(why), "{e}");
     }
     let nowhere = Pose::new(Vec3::NAN, Quat::IDENTITY);
-    let problems = [PlanProblem::new(fine.start.clone(), nowhere)];
+    let problems = [PlanProblem::new(fine.start, nowhere)];
     let e = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default()).unwrap_err();
     assert!(e.to_string().contains("finite position"), "{e}");
-    // Goal IK's options are checked with the plan's, whatever the goals.
-    let no_seeds = PlanOptions {
-        goal_ik: IkOptions {
-            seeds: 0,
-            ..IkOptions::default()
-        },
-        ..PlanOptions::default()
-    };
-    let e = batchplan::plan(&device, &worlds, &[fine], &no_seeds).unwrap_err();
-    assert!(
-        e.to_string().contains("goal_ik needs at least one seed"),
-        "{e}"
-    );
 }
 
 /// Two Pandas' joints, left and right interleaved: a start, and a configuration with the left arm
@@ -550,7 +428,7 @@ fn a_pose_goal_ends_on_the_branch_near_the_start() {
     let worlds = device.upload(&[World::default()]).unwrap();
     let Scene { start, near } = LEFT_MOVES;
     let targets = [Some(robot.ee_pose(&near, Hand(0))), None];
-    let goal_ik = PlanOptions::default().goal_ik;
+    let goal_ik = IkOptions::default();
     let start_only = IkOptions {
         seeds: 1,
         ..goal_ik
@@ -593,7 +471,7 @@ fn a_hand_posed_where_it_is_keeps_its_arm_where_it_was() {
         Some(robot.ee_pose(&near, Hand(0))),
         Some(robot.ee_pose(&start, Hand(1))),
     ];
-    let goal_ik = PlanOptions::default().goal_ik;
+    let goal_ik = IkOptions::default();
     let far = nearest_solution(&device, &worlds, &start, &posed, &goal_ik).unwrap();
     assert!(
         turned(&far) > 1.0,

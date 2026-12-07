@@ -208,9 +208,9 @@ fn write(
         _ => anyhow::bail!("a distance grid has no rests"),
     };
     let rim = rim.map_or(String::new(), |rim| format!(r#", "rim": {rim}"#));
+    // The friction and the cells' width `rests_on` reads the support with.
     let about = format!(
-        r#"{{"what": {what:?}, "object": {shape}, "friction": {}, "touching": {}{rim}}}"#,
-        o.friction, o.touching
+        r#"{{"what": {what:?}, "object": {shape}, "friction": 0.5, "touching": 0.002{rim}}}"#
     );
     std::fs::write(dir.join(format!("{name}.json")), about)?;
     Ok(())

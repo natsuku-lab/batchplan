@@ -11,10 +11,10 @@ use std::f32::consts::FRAC_PI_2;
 use batchplan::live::{Follower, FollowerOptions, Keeps};
 use batchplan::{
     Contact, Device, Error, Goal, Grip, GripperCalibration, Hand, HandGrasps, Handover, Held, Hold,
-    IkFailure, IkProblem, JoinOptions, Obstacle, ObstacleId, Pick, Place, PlanFailure, PlanOptions,
-    PlanProblem, Pose, Release, Robot, RobotPart, Sequence, Shape, ShapeGraspOptions, TaskFailure,
-    TaskOptions, TaskPlan, TaskStep, ToolPath, ToolPathOptions, ToolPathStop, Trajectory, World,
-    WorldId, WorldPart, Worlds,
+    IkFailure, IkProblem, Obstacle, ObstacleId, Pick, Place, PlanFailure, PlanOptions, PlanProblem,
+    Pose, Release, Robot, RobotPart, Sequence, Shape, ShapeGraspOptions, TaskFailure, TaskOptions,
+    TaskPlan, TaskStep, ToolPath, ToolPathOptions, ToolPathStop, Trajectory, World, WorldId,
+    WorldPart, Worlds,
 };
 use glam::{Quat, Vec3};
 
@@ -476,7 +476,7 @@ fn joins_keep_both_hands_on_what_they_hold() {
             constraints: vec![],
             holding,
         };
-        let joined = batchplan::join(&device, &worlds, &[sequence], &JoinOptions::default());
+        let joined = batchplan::join(&device, &worlds, &[sequence]);
         let joined = joined.unwrap().swap_remove(0);
         let off = joined.paths.iter().map(|path| strays(&robot, path));
         let (away, turned) = off.fold((0.0, 0.0), |(a, b), (c, d)| {
@@ -834,10 +834,11 @@ fn a_hand_that_let_go_backs_off_what_the_other_holds() {
 }
 
 /// The other hand is held to the path's precisions between steps too. Turning the left hand half a
-/// radian about its own axis in one step is one joint's motion, which keeps the left hand on its
-/// path, and moves the right hand along an arc 12 cm long, which the joints' straight move from
-/// one end to the other leaves by a third of a millimeter: held to 0.2 mm, the step is halved
-/// until the right hand keeps its grasp, where the same turn holding nothing takes the one step.
+/// radian about its own axis, in steps of under 0.05 rad, is one joint's motion, which keeps the
+/// left hand on its path, and moves the right hand along an arc 12 cm long, which the joints'
+/// straight move across a step leaves by more than 50 µm (and less than 0.2 mm): held to 50 µm,
+/// steps are halved until the right hand keeps its grasp, where the same turn holding nothing
+/// takes the steps alone.
 /// With the right arm's joints held it cannot keep up, and the motion stops at the start.
 #[test]
 fn the_other_hand_keeps_its_grasp_between_steps() {
@@ -852,8 +853,7 @@ fn the_other_hand_keeps_its_grasp_between_steps() {
     );
     let coarse = ToolPathOptions {
         step: 1.0,
-        rotation_step: 1.0,
-        precision: 2e-4,
+        precision: 5e-5,
         ..Default::default()
     };
     let turns = [
@@ -897,8 +897,9 @@ fn the_other_hand_keeps_its_grasp_between_steps() {
     assert_eq!(hands.len(), 2);
     assert!(hands[0].converged && !hands[1].converged, "{hands:?}");
     assert_eq!((hands[1].hand, hands[1].target), (Hand(1), *at));
+    // A first step's turn (0.045 rad) away, on the arc's 24 cm radius.
     assert!(
-        hands[1].position_error > 0.05 && hands[1].rotation_error > 0.4,
+        hands[1].position_error > 0.005 && hands[1].rotation_error > 0.02,
         "{hands:?}"
     );
 }

@@ -15,6 +15,13 @@ use batchplan::{
 };
 use glam::{Quat, UVec3, Vec3};
 
+/// The smoothness cost trajectory optimization lowers beside the collision cost, as `plan` weighs
+/// it: its samples per span, and the weights of control points' squared differences (length) and
+/// second differences.
+const SAMPLES_PER_SPAN: usize = 3;
+const VELOCITY_WEIGHT: f32 = 10.0;
+const ACCELERATION_WEIGHT: f32 = 5.0;
+
 fn setup() -> Option<(Robot, Device, Device)> {
     let robot = common::panda().unwrap();
     match common::gpu(&robot) {
@@ -340,7 +347,7 @@ fn trajopt_lowers_the_cost_past_grids_as_far_as_the_cpu() {
             seeds: 8,
             ..Default::default()
         };
-        let (points, k) = (o.control_points, o.samples_per_span);
+        let (points, k) = (o.control_points, SAMPLES_PER_SPAN);
         // Each path's world, as `back_to_back` lays out each problem's seeds.
         let path_world: Vec<WorldId> = (problems.iter())
             .flat_map(|p| std::iter::repeat_n(p.world, 1 + o.seeds))
@@ -361,11 +368,11 @@ fn trajopt_lowers_the_cost_past_grids_as_far_as_the_cpu() {
                     let p = |t: usize, j: usize| f64::from(cp[t * n + j]);
                     for j in 0..n {
                         smooth += (0..points - 1)
-                            .map(|t| f64::from(o.velocity_weight) * (p(t + 1, j) - p(t, j)).powi(2))
+                            .map(|t| f64::from(VELOCITY_WEIGHT) * (p(t + 1, j) - p(t, j)).powi(2))
                             .sum::<f64>();
                         smooth += (1..points - 1)
                             .map(|t| {
-                                f64::from(o.acceleration_weight)
+                                f64::from(ACCELERATION_WEIGHT)
                                     * (p(t + 1, j) - 2.0 * p(t, j) + p(t - 1, j)).powi(2)
                             })
                             .sum::<f64>();

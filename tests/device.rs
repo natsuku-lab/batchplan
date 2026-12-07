@@ -9,14 +9,23 @@ use std::f32::consts::{FRAC_PI_2, PI};
 
 use batchplan::rng::Rng;
 use batchplan::{
-    AttachedObject, CollisionWeights, Device, Error, Goal, GripperCalibration, Hand,
-    HandConstraint, Held, IkOptions, IkProblem, IkResult, IkSeed, JoinOptions, JointState,
-    Obstacle, ObstacleId, Place, PlanOptions, PlanProblem, Pose, Pull, RestOptions, RestProblem,
-    Robot, RobotOptions, RrtOptions, Screw, SdfGrid, Sequence, ServoOptions, Shape,
-    ShortcutOptions, SphereOptions, StartMotion, Surface, SurfaceGraspOptions, TaskOptions,
-    ToolPathOptions, Touch, Trajectory, Turn, World, WorldId, WorldPart,
+    AttachedObject, CollisionWeights, Device, Error, GripperCalibration, Hand, HandConstraint,
+    Held, IkOptions, IkProblem, IkResult, IkSeed, JointState, Obstacle, ObstacleId, Place,
+    PlanOptions, PlanProblem, Pose, Pull, RestOptions, RestProblem, Robot, RobotOptions, SdfGrid,
+    Sequence, ServoOptions, Shape, SphereOptions, StartMotion, Surface, SurfaceGraspOptions,
+    TaskOptions, ToolPathOptions, Touch, Trajectory, Turn, World, WorldId, WorldPart,
 };
 use glam::{Quat, Vec3};
+
+/// Meters of position error IK ranks one radian of rotation error as.
+const ROTATION_WEIGHT: f32 = 0.5;
+
+/// The smoothness cost trajectory optimization lowers beside the collision cost, as `plan` weighs
+/// it: its samples per span, and the weights of control points' squared differences (length) and
+/// second differences.
+const SAMPLES_PER_SPAN: usize = 3;
+const VELOCITY_WEIGHT: f32 = 10.0;
+const ACCELERATION_WEIGHT: f32 = 5.0;
 
 /// A rotation a thousandth off a unit quaternion is accepted, and turns its obstacle as the unit
 /// one does: nothing is stretched. Each kind of obstacle that turns, long enough for a stretch of
@@ -389,51 +398,6 @@ fn malformed_batches_are_errors_on_every_device() {
         };
         let called = batchplan::follow(&d, &worlds, &[], &paths).map(|_| ());
         same("tool path options", paths.check(), called);
-        let joins = JoinOptions {
-            resolution: f32::NAN,
-        };
-        let called = batchplan::join(&d, &worlds, &[], &joins).map(|_| ());
-        same("join options", joins.check(), called);
-        // Spacings at which an edge, a blend or a turn would be checked without end, or not at
-        // all, are refused before any search; the finest spacing taken still plans.
-        let mut aside = q.clone();
-        aside[0] += 0.5;
-        let reach = PlanProblem::new(q.clone(), aside);
-        for resolution in [0.0, 1e-30, f32::INFINITY] {
-            let mut searched = PlanOptions::default();
-            searched.rrt.resolution = resolution;
-            let mut shortened = PlanOptions::default();
-            shortened.shortcut.resolution = resolution;
-            for o in [searched, shortened] {
-                let reaching = std::slice::from_ref(&reach);
-                let planned = batchplan::plan(&d, &worlds, reaching, &o).map(|_| ());
-                assert!(input(planned), "{name}: plan at a spacing of {resolution}");
-            }
-            let joined = batchplan::join(&d, &worlds, &[], &JoinOptions { resolution });
-            assert!(
-                input(joined.map(|_| ())),
-                "{name}: join at a spacing of {resolution}"
-            );
-        }
-        // A path with more optimizer state than a `u32` indexes is refused before any of it is
-        // allocated: a GPU's loop over its samples would never end.
-        let dense = PlanOptions {
-            seeds: 1,
-            samples_per_span: (u32::MAX / 4) as usize,
-            ..PlanOptions::default()
-        };
-        let planned = batchplan::plan(&d, &worlds, std::slice::from_ref(&reach), &dense);
-        assert!(
-            input(planned.map(|_| ())),
-            "{name}: a path of 2^30 samples a span"
-        );
-        let mut finest = PlanOptions::default();
-        (finest.rrt.resolution, finest.shortcut.resolution) = (1e-4, 1e-4);
-        let planned = batchplan::plan(&d, &worlds, &[reach], &finest).unwrap();
-        assert!(
-            planned.at(0).is_ok(),
-            "{name}: no path at the finest spacing"
-        );
         // Motions that do not meet are not joined into one that jumps.
         let mut other = q.clone();
         other[0] += 0.1;
@@ -449,11 +413,10 @@ fn malformed_batches_are_errors_on_every_device() {
             constraints: vec![],
             holding: vec![],
         };
-        let o = JoinOptions::default();
         let meeting = sequence(vec![motion(&q, &other), motion(&other, &q)]);
-        batchplan::join(&d, &worlds, &[meeting], &o).expect("motions that meet");
+        batchplan::join(&d, &worlds, &[meeting]).expect("motions that meet");
         let apart = sequence(vec![motion(&q, &other), motion(&q, &other)]);
-        let joined = batchplan::join(&d, &worlds, &[apart], &o);
+        let joined = batchplan::join(&d, &worlds, &[apart]);
         assert!(
             input(joined.map(|_| ())),
             "{name}: motions that do not meet"
@@ -499,17 +462,6 @@ fn malformed_batches_are_errors_on_every_device() {
         batchplan::turn(&d, &knobs, &[turn(FRAC_PI_2)], &tasks).expect("a quarter turn");
         let turned = batchplan::turn(&d, &knobs, &[turn(1e13)], &tasks);
         assert!(input(turned.map(|_| ())), "{name}: a turn of 1e13 rad");
-        let mut fine = TaskOptions::default();
-        fine.tool_path.precision = 1e-30;
-        let aside = Turn {
-            screw: Some(Screw::about(Vec3::new(0.54, 0.0, 0.0), Vec3::Z)),
-            ..turn(FRAC_PI_2)
-        };
-        let turned = batchplan::turn(&d, &knobs, &[aside], &fine);
-        assert!(
-            input(turned.map(|_| ())),
-            "{name}: a turn at a precision of 1e-30 m"
-        );
         let pull =
             |distance| Pull::new(q.as_slice(), ObstacleId(0), vec![above], Vec3::Z, distance);
         batchplan::pull(&d, &knobs, &[pull(0.05)], &tasks).expect("a pull of 5 cm");
@@ -710,24 +662,6 @@ fn a_batch_past_what_32_bits_count_is_refused_before_it_is_allocated() {
         let problem = PlanProblem::new(q.clone(), q.clone());
         let two = [problem.clone(), problem];
         let err = batchplan::plan(&d, &worlds, &two, &half).unwrap_err();
-        refused(&name, err);
-
-        let base = PlanOptions::default();
-        let posed = PlanOptions {
-            goal_ik: IkOptions {
-                seeds: (1 << 28) - 1,
-                ..base.goal_ik
-            },
-            ..base
-        };
-        posed
-            .check()
-            .expect("sixteen times 2^28 - 1 seeds of one pose goal are a batch");
-        let reach = PlanProblem::new(
-            q.clone(),
-            Goal::Poses(vec![Some(robot.ee_pose(&q, Hand(0)))]),
-        );
-        let err = batchplan::plan(&d, &worlds, &[reach.clone(), reach], &posed).unwrap_err();
         refused(&name, err);
     }
 }
@@ -932,7 +866,6 @@ fn obstacles_of_no_size_are_measured_and_kept_out_of_on_every_device() {
         seeds: 1,
         kept: 1,
         iterations: 0,
-        screening: 0,
         ..IkOptions::default()
     };
     let seeded: Vec<IkProblem> = (q.chunks(n).zip(&item_world))
@@ -1398,7 +1331,7 @@ fn ik_steps_move_a_seed_or_leave_it_at_rest() {
         let after = |iterations: u32| {
             let o = IkOptions {
                 iterations,
-                screening: 0,
+                kept: usize::MAX,
                 ..IkOptions::default()
             };
             batchplan::solve_ik(&d, &worlds, &problems, &o).unwrap()
@@ -1527,23 +1460,20 @@ fn refines_the_nearest(o: IkOptions) {
             ..IkProblem::new(common::grasp_target(world, &mut rng))
         })
         .collect();
-    assert!(o.screening > 0 && o.screening < o.iterations && o.kept < o.seeds);
+    // The first 8 steps screen.
+    assert!(8 < o.iterations && o.kept < o.seeds);
     let pushes = o.collision_step > 0.0;
     for d in common::devices(&robot) {
         let worlds = d.upload(&scene).unwrap();
         let solve = |o: &IkOptions| batchplan::solve_ik(&d, &worlds, &problems, o).unwrap();
         let every = |iterations: u32| IkOptions {
             iterations,
-            screening: 0,
+            kept: o.seeds,
             ..o
         };
-        let (screened, staged, full) = (
-            solve(&every(o.screening)),
-            solve(&o),
-            solve(&every(o.iterations)),
-        );
+        let (screened, staged, full) = (solve(&every(8)), solve(&o), solve(&every(o.iterations)));
         let clear = |s: IkSeed<'_>| s.world_clearance >= 0.0 && s.self_clearance >= 0.0;
-        let error = |s: IkSeed<'_>| s.position_error + o.rotation_weight * s.rotation_error;
+        let error = |s: IkSeed<'_>| s.position_error + ROTATION_WEIGHT * s.rotation_error;
         // How near a seed that had not arrived was after the screening, as the choice ranks them:
         // where IK pushes, any collision-free seed before any that is not.
         let cost = |s: IkSeed<'_>| {
@@ -1827,7 +1757,7 @@ fn ik_does_not_depend_on_the_batch() {
         let wide = IkOptions {
             seeds: 3500,
             iterations: 10,
-            screening: 0,
+            kept: usize::MAX,
             collision_step: 0.0,
             ..o
         };
@@ -1863,7 +1793,7 @@ fn ik_does_not_depend_on_the_batch() {
         // also matches both its stepping and frozen problems.
         let odd = IkOptions {
             seeds: 7,
-            screening: 0,
+            kept: usize::MAX,
             ..o
         };
         let odd_mixed = batchplan::solve_ik(&d, &worlds, &beside[..4], &odd).unwrap();
@@ -1908,7 +1838,7 @@ fn ik_does_not_depend_on_the_batch() {
                 panic!("{}: problem {k}: {:?}", d.name(), why[k]);
             };
             // Nearest as `failures` ranks them: position error plus weighted rotation error.
-            let error = |p: f32, r: f32| p + o.rotation_weight * r;
+            let error = |p: f32, r: f32| p + ROTATION_WEIGHT * r;
             let starts = mixed
                 .seeds(k)
                 .map(|seed| error(seed.position_error, seed.rotation_error));
@@ -2298,10 +2228,10 @@ fn trajopt_smoothness_gradient_matches_its_cost() {
         let mut c = 0.0;
         for j in 0..n {
             for t in 0..t_count - 1 {
-                c += f64::from(o.velocity_weight) * (q(t + 1, j) - q(t, j)).powi(2);
+                c += f64::from(VELOCITY_WEIGHT) * (q(t + 1, j) - q(t, j)).powi(2);
             }
             for t in 1..t_count - 1 {
-                c += f64::from(o.acceleration_weight)
+                c += f64::from(ACCELERATION_WEIGHT)
                     * (q(t + 1, j) - 2.0 * q(t, j) + q(t - 1, j)).powi(2);
             }
         }
@@ -2392,13 +2322,10 @@ fn trajopt_collision_gradient_matches_its_cost() {
     // No search beyond the straight line, which the post blocks, so optimized seed 0 is that line.
     let o = PlanOptions {
         seeds: 8,
-        rrt: RrtOptions {
-            max_iterations: 0,
-            ..Default::default()
-        },
+        max_samples: 0,
         ..Default::default()
     };
-    let (points, k) = (o.control_points, o.samples_per_span);
+    let (points, k) = (o.control_points, SAMPLES_PER_SPAN);
     let samples_of = |cp: &[f64]| -> Vec<f32> {
         let mut out = vec![];
         for span in 0..points - 3 {
@@ -2417,10 +2344,10 @@ fn trajopt_collision_gradient_matches_its_cost() {
         let mut c = 0.0;
         for j in 0..n {
             for t in 0..points - 1 {
-                c += f64::from(o.velocity_weight) * (q(t + 1, j) - q(t, j)).powi(2);
+                c += f64::from(VELOCITY_WEIGHT) * (q(t + 1, j) - q(t, j)).powi(2);
             }
             for t in 1..points - 1 {
-                c += f64::from(o.acceleration_weight)
+                c += f64::from(ACCELERATION_WEIGHT)
                     * (q(t + 1, j) - 2.0 * q(t, j) + q(t - 1, j)).powi(2);
             }
         }
@@ -2863,10 +2790,7 @@ fn unmoved_optimized_seeds_are_valid_where_their_searched_splines_are() {
         ..Default::default()
     };
     let loose = PlanOptions {
-        shortcut: ShortcutOptions {
-            clearance: 0.0,
-            ..Default::default()
-        },
+        clearance: 0.0,
         ..unmoved
     };
     let cases = [
@@ -2960,7 +2884,8 @@ fn optimized_seeds_are_valid_where_they_keep_the_spline_margin() {
         iterations: 30,
         ..Default::default()
     };
-    let (k, spacing) = (o.validate_substeps, o.shortcut.resolution);
+    // `plan` checks splines at least 8 samples a span, and at most 1/32 apart.
+    let (k, spacing) = (8, 1.0 / 32.0);
     let near = CollisionWeights {
         margin: 0.01,
         ..CollisionWeights::NONE
@@ -2983,7 +2908,7 @@ fn optimized_seeds_are_valid_where_they_keep_the_spline_margin() {
                 let (mut excess, mut clear) = (f32::INFINITY, true);
                 for (i, s) in q.chunks(n).enumerate() {
                     let from_end = apart(s, ends[0]).min(apart(s, ends[1]));
-                    let margin = MARGIN * (from_end / o.shortcut.clearance_ramp).min(1.0);
+                    let margin = MARGIN * (from_end / 0.5).min(1.0);
                     let (world, own) = (e.world_clearance[i], e.self_clearance[i]);
                     excess = excess.min((world - margin).min(own));
                     clear &= world >= 0.0 && own >= 0.0;
@@ -3038,8 +2963,6 @@ fn plans_without_seeds_ignore_the_optimization_weights() {
         })
         .collect();
     let weighed = PlanOptions {
-        acceleration_weight: 0.5,
-        velocity_weight: 40.0,
         collision: CollisionWeights {
             margin: 0.003,
             ..PlanOptions::default().collision

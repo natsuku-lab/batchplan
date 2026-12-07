@@ -110,17 +110,38 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   for it. `Robot::attach` stays, for what is fixed to the robot. In Python, `holding=[held]`,
   `device.contacts(..., holding=[[held], ...])` and `device.clearance(..., holding=...)`;
   `Device.holding`, `contacts_holding` and `for_held` go.
+- **Breaking:** options no caller sets are constants at their defaults, so results do not move.
+  `PlanOptions` is `seeds`, `control_points`, `iterations`, `collision`, `time_budget` and new
+  `clearance` (what paths keep from the world, 1 cm; searches keep one and a half times it, as
+  `rrt.clearance` and `shortcut.clearance` did at 1.5 and 1 cm), `max_samples` (was
+  `rrt.max_iterations`) and `rng_seed`, which now also sets where the search's samples start (0 by
+  default, as `rrt.rng_seed` was; the optimizer's draws take it plus 2, as they took 2):
+  `RrtOptions`, `ShortcutOptions`, `goal_ik`, `samples_per_span`, `history`, `initial_step`, the two
+  smoothness weights and `validate_substeps` go, with `trajopt::MAX_HISTORY`. `IkOptions` loses
+  `screening` (`kept` at `seeds` takes every seed through every step) and `rotation_weight`;
+  `ToolPathOptions` keeps `step`, `precision` and `rotation_precision`; `JoinOptions` goes
+  (`join(device, worlds, sequences)`), and so do `TaskOptions::tool_path`,
+  `RobotOptions::base_link`, `SphereOptions::rng_seed`, `RestOptions::touching`, `clearance` and
+  `friction`, `ServoOptions::slow_within` and `halt_within`, and `FollowerOptions::plan`.
+  `QualifyOptions` is `Robot::qualify(pair_meshes)`. `start_limit_tolerance` (on `PlanOptions` and
+  `ToolPathOptions`) is `RobotOptions::limit_tolerance`, 1 mrad by default: a start that far past a
+  limit is clamped onto it by `plan`, `follow` and the tasks where it was refused. Python follows.
 
 ### Removed
 
 - **Breaking:** `Detour`, with `FollowerOptions::detour` and `FollowStatus::Resumed`.
   `rrt::connect`, `shortcut::shortcut`, `RrtProblem`, `RrtResult`, `RrtOptions::check`,
   `ShortcutOptions::check` and the `rrt` and `shortcut` modules are no longer public: `plan` runs
-  the search and its shortcuts, `PlanOptions::check` checks their options, and `RrtOptions` and
-  `ShortcutOptions` stay at the crate root. In Python, `Detour` and the two `check` methods go.
+  the search and its shortcuts. In Python, `Detour` and the two `check` methods go.
 
 ### Fixed
 
+- A robot of two arms fitted at the default `self_collision_samples` (10,000) could leave each
+  hand's fingers unchecked against the other's, which meet only where both arms reach toward each
+  other: a pair of links two hands move that those configurations never find touching takes
+  twenty times as many. The MuJoCo cross-check of two arms finds no contact the robot misses, where
+  it found the arms' links 30 mm into each other; they load 9% slower (208 ms against 191). A
+  robot of one hand fits as before.
 - Fitted spheres of a link whose mesh folds over itself or has a shell facing inward could be
   centered outside it and reach many times its tolerance past it, while the collision model's
   `source` reported the tolerance kept. They are now centered inside and keep within twice the

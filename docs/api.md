@@ -31,7 +31,7 @@ Guide: [robots.md](robots.md).
 | `CollisionModel::ignores(a, b)` | Whether links `a` and `b` are never checked against each other, in either order: `self_collision_ignore` stores the pair under one of them. |
 | `CollisionModel::ignored_pairs()` | Every pair of links never checked against each other, once each, its names in order, the pairs sorted. |
 | `JointLimits` | Limits replacing a joint's own: its description's, or the defaults in `RobotOptions` where the description gives none. Fields: `position`, `velocity`, `acceleration`, `jerk`, `torque`. |
-| `RobotOptions` | How `Robot::load` and `Robot::assemble` build a robot from its description. Fields: `base_link`, `ee_links`, `frames`, `finger_links`, `default_q`, `lock_joints`, `joint_limits`, `package_dirs`, `collision_model`, `spheres`, `sphere_tolerances`, `srdf`, `variants`, `max_velocity`, `max_acceleration`, `max_jerk`, `velocity_scale`, `acceleration_scale`, `jerk_scale`, `torque`. |
+| `RobotOptions` | How `Robot::load` and `Robot::assemble` build a robot from its description. Fields: `ee_links`, `frames`, `finger_links`, `default_q`, `lock_joints`, `joint_limits`, `limit_tolerance`, `package_dirs`, `collision_model`, `spheres`, `sphere_tolerances`, `srdf`, `variants`, `max_velocity`, `max_acceleration`, `max_jerk`, `velocity_scale`, `acceleration_scale`, `jerk_scale`, `torque`. |
 | `Robot` | A robot's kinematic tree and collision-sphere model. |
 | `Robot::load(path, o)` | Loads a robot from URDF, MJCF (`.xml`, `.mjcf`) or OpenUSD (`.usd*`, feature `usd`). |
 | `Robot::from_urdf(urdf, o)` | Loads a robot from a URDF's text, as ROS publishes it on `/robot_description`. |
@@ -64,7 +64,7 @@ Guide: [robots.md](robots.md).
 | `Robot::finger_links(hand)` | Names of the links hand `hand` grips with: those `RobotOptions::finger_links` names for it, or else the links below the first of `Robot::hand_links` that have collision spheres, its fingers (and any object it holds) without its palm. |
 | `Robot::link_pose(q, link)` | World pose of the named link at configuration `q`. |
 | `Robot::tip(hand)` | How far hand `hand`'s spheres reach past its IK frame along the frame's z axis at the default configuration (meters): how much deeper than a grasp the fingertips go, for `ShapeGraspOptions::tip`. |
-| `Robot::qualify(o)` | How well the collision spheres fit the robot's geometry, link by link, how far each hand's reach past its frame, which way its fingers point in it, and the pairs of links never checked and why: what to check before planning with a new robot or a hand-tuned collision model (`Qualification`). Guide: [qualifying a robot](robots.md#qualifying-a-robot). |
+| `Robot::qualify(pair_meshes)` | How well the collision spheres fit the robot's geometry, link by link, how far each hand's reach past its frame, which way its fingers point in it, and the pairs of links never checked and why: what to check before planning with a new robot or a hand-tuned collision model (`Qualification`). Guide: [qualifying a robot](robots.md#qualifying-a-robot). |
 | `Robot::gripper(hand, calibration)` | Hand `hand` as a parallel-jaw gripper (`Gripper`) with the widths, finger joints and friction a caller measured of it, for every call that grasps with it. Guide: [the gripper](grasps.md#the-gripper). |
 | `Robot::hand_spheres(hand)` | Hand `hand`'s collision spheres at the default configuration, in its IK frame: its palm's and its fingers', as the locked joints hold them, and those of any object it holds (`Robot::hand_links`). |
 | `Robot::spheres(q)` | Every collision sphere at configuration `q`, in the robot's frame, as `[x, y, z, radius]`, link by link: what the world is checked against, to mask the robot out of a camera's view or draw it. |
@@ -78,10 +78,9 @@ Guide: [robots.md](robots.md).
 | `HandSphere` | One of a hand's collision spheres, in the hand's IK frame (`Robot::hand_spheres`). Fields: `center`, `radius`, `finger`, `side`. |
 | `Frame` | A named frame fixed to a link, or to another frame, as an MJCF `<site>` is (`RobotOptions::frames`): a hand's IK frame where the description has none that keeps the convention `RobotOptions::ee_links` states, such as a tool frame turned so its z axis points along the fingers. Fields: `name`, `parent`, `pose`. |
 | `Frame::new(name, parent, pose)` | The frame `name` fixed to `parent` at `pose`. |
-| `SphereOptions` | How spheres are fitted to a robot's links. Fields: `budget`, `tolerance`, `max_overhang`, `voxel_size`, `self_collision_samples`, `rng_seed`. Guide: [collision spheres](robots.md#collision-spheres). |
+| `SphereOptions` | How spheres are fitted to a robot's links. Fields: `budget`, `tolerance`, `max_overhang`, `voxel_size`, `self_collision_samples`. Guide: [collision spheres](robots.md#collision-spheres). |
 | `Qualification` | How well a robot's collision spheres fit its geometry (`Robot::qualify`): a robot that loads may still have spheres unfit to plan with, such as fingers inside spheres too large to grasp small objects. Fields: `links`, `tips`, `finger_directions`, `massless`, `ignored`, `budget`. |
 | `SphereBudget` | The budget a robot's spheres were fitted within (`Qualification::budget`). Fields: `spheres`, `derived`. |
-| `QualifyOptions` | What `Robot::qualify` measures besides the spheres. Fields: `pair_meshes`. |
 | `IgnoredPair` | A pair of links never checked against each other (`Qualification::ignored`). Fields: `links`, `reason`, `meshes`. |
 | `IgnoreReason` | Why a pair of links is never checked (`IgnoredPair::reason`). Variants: `Adjacent`, `Srdf`, `Excluded`, `Model`, `Attached`, `OverlapAtDefault`, `NeverColliding`. |
 | `PairMeshes` | What an ignored pair's meshes can do within the joint limits (`IgnoredPair::meshes`). Variants: `Apart`, `Meet`, `Undecided`. |
@@ -215,7 +214,7 @@ Guide: [planning.md](planning.md#inverse-kinematics).
 
 | | |
 |---|---|
-| `IkOptions` | How `solve_ik` searches. Fields: `seeds`, `iterations`, `screening`, `kept`, `damping`, `rotation_weight`, `max_step`, `collision_step`, `collision`, `position_tolerance`, `rotation_tolerance`, `rng_seed`. |
+| `IkOptions` | How `solve_ik` searches. Fields: `seeds`, `iterations`, `kept`, `damping`, `max_step`, `collision_step`, `collision`, `position_tolerance`, `rotation_tolerance`, `rng_seed`. |
 | `IkOptions::check()` | An `Error::Input` naming the first option `solve_ik` cannot run with, as the call itself returns it: for a host to refuse options when they are set. |
 | `IkProblem` | Target poses for a robot's hands, in one world. Fields: `world`, `targets`, `seed`, `hold`, `holding`, `tool_offsets`. |
 | `IkProblem::new(target)` | A one-handed robot's hand at `target` in the first world, seeded from its default configuration, holding nothing. |
@@ -238,9 +237,8 @@ Guide: [planning.md](planning.md#planning-a-path).
 
 | | |
 |---|---|
-| `PlanOptions` | How `plan` searches, shortens, fits and optimizes paths. Fields: `start_limit_tolerance`, `seeds`, `control_points`, `samples_per_span`, `iterations`, `history`, `initial_step`, `acceleration_weight`, `velocity_weight`, `collision`, `validate_substeps`, `rng_seed`, `rrt`, `shortcut`, `goal_ik`, `time_budget`. |
-| `PlanOptions::check()` | An `Error::Input` naming the first option `plan` cannot run with, as the call itself returns it, those of its search, shortcuts and goal IK included: for a host to refuse options when they are set. |
-| `trajopt::MAX_HISTORY` | The most steps L-BFGS can remember. |
+| `PlanOptions` | How `plan` searches, shortens, fits and optimizes paths. Fields: `seeds`, `control_points`, `iterations`, `collision`, `clearance`, `max_samples`, `rng_seed`, `time_budget`. |
+| `PlanOptions::check()` | An `Error::Input` naming the first option `plan` cannot run with, as the call itself returns it: for a host to refuse options when they are set. |
 | `PlanProblem` | A path from a start to a goal, in one world. Fields: `world`, `start`, `goal`, `start_motion`, `hold`, `constraints`, `holding`, `tool_offsets`. |
 | `PlanProblem::new(start, goal)` | From `start` at rest to `goal` in the first world, every joint free to move, holding nothing: a configuration (`Vec<f32>`, `&[f32]`) or one hand's pose (`Pose`). Guide: [holding objects](robots.md#holding-objects). |
 | `PlanProblem::with_vertical_approach(robot, half_width, tilt, twist)` | Adds a vertical column around each targeted hand origin in a pose-goal problem. |
@@ -253,8 +251,6 @@ Guide: [planning.md](planning.md#planning-a-path).
 | `PlanResult::seeds(problem)` | Every seed of problem `problem`, in order: the searched path, then the optimized ones. |
 | `Planned` | A planned path: a problem's answer (`PlanResult::at`), or one of its seeds (`PlanResult::seeds`). Fields: `path`, `valid`, `length`. |
 | `plan(device, worlds, problems, o)` | Plans a collision-free path for each problem, all in one batch: a search, shortcuts and smoothing, then a B-spline fitted along it and checked; with `PlanOptions::seeds`, trajectory optimization too. |
-| `RrtOptions` | How `plan` searches for each path: the straight line to each goal, bent around what it only grazes, then RRT-Connect, whose trees grow toward samples near that line first and then from across the joint ranges. Fields: `range`, `resolution`, `max_iterations`, `rng_seed`, `clearance`, `clearance_ramp`. |
-| `ShortcutOptions` | How `plan` shortens and smooths the path its search finds: passes of shortcuts between waypoints that see each other and of smoothing, and with `straighten`, each joint straightened in turn. Fields: `resolution`, `passes`, `min_change`, `straighten`, `clearance`, `clearance_ramp`. |
 | `HandConstraint` | Where hand `hand` may be at every point of a path: its origin within `position` of `pose.position` along each axis, its z axis within `tilt` of `pose`'s z axis, and turned about that axis within `twist` of `pose`'s turn, all in the world or, with `relative_to`, in another hand's frame. Fields: `hand`, `relative_to`, `pose`, `position`, `tilt`, `twist`. |
 | `HandConstraint::new(hand, pose)` | Hand `hand` measured from `pose` in the world, with every bound free. Guide: [constraints along the path](planning.md#constraints-along-the-path). |
 | `PoseTolerance` | Per-axis pose tolerances for `ToolPath` and `HandPath`: how far the tracked frame may stray from each interpolated pose along the path. Fields: `position`, `rotation`, `world_position`. |
@@ -266,7 +262,7 @@ Guide: [planning.md](planning.md#planning-a-path).
 | `HandPath::new(hand, waypoints)` | Hand `hand` through `waypoints`, targeting its IK frame with full 6-DoF precision. |
 | `ToolPath` | A path for one or more hands to follow synchronously from a start configuration. Fields: `world`, `start`, `hand`, `waypoints`, `also`, `hold`, `holding`, `tool_offset`, `tolerance`. |
 | `ToolPath::new(start, hand, waypoints)` | One hand from `start` through `waypoints` in the first world, holding nothing. |
-| `ToolPathOptions` | How `follow` tracks a path. Fields: `start_limit_tolerance`, `step`, `rotation_step`, `precision`, `rotation_precision`, `resolution`, `iterations`. |
+| `ToolPathOptions` | How `follow` tracks a path. Fields: `step`, `precision`, `rotation_precision`. |
 | `ToolPathOptions::check()` | An `Error::Input` naming the first option `follow` cannot run with, as the call itself returns it: for a host to refuse options when they are set. |
 | `Followed` | How far the hand followed one path: `follow`'s answer for it. Fields: `path`, `fraction`, `stopped`. |
 | `ToolPathStop` | Why a tool path's motion stops short. Variants: `Unreachable`, `Collision`, `Jump`. |
@@ -292,7 +288,7 @@ Guide: [planning.md](planning.md#picking-up-and-setting-down).
 | `Pick::new(start, object, grasps)` | Hand 0 picks up `object` of the first world from `start` by any of `grasps` (holds, or poses held with the fingers as loaded), moving in 10 cm along the hand's z axis and lifting the object 10 cm, off nothing it rests on. |
 | `Place` | A hand setting down the object it holds. Fields: `world`, `transit_world`, `depart_world`, `start`, `transit`, `idle`, `held`, `releases`, `lower`, `retreat`, `open`, `enough`, `support`, `onto`, `constraints`, `holding`. Guide: [onto what another hand holds](planning.md#onto-what-another-hand-holds). |
 | `Place::new(start, held, releases)` | Sets `held` down from `start` at any of `releases` (or poses, set down there) in the first world, lowering it the last 10 cm and backing off 10 cm along the hand's z axis, onto nothing. |
-| `TaskOptions` | How `pick`, `place`, `handover` and `turn` solve, follow, plan and time their steps. Fields: `held_spheres`, `ik`, `plan`, `tool_path`, `tool_speed`, `tool_speed_near`, `min_fraction`. |
+| `TaskOptions` | How `pick`, `place`, `handover` and `turn` solve, follow, plan and time their steps. Fields: `held_spheres`, `ik`, `plan`, `tool_speed`, `tool_speed_near`, `min_fraction`. |
 | `TaskOptions::check()` | Validates the common task options and the options of each underlying solver. |
 | `TaskStep` | A task's steps, in the order they are checked. Variants: `Start`, `Reach`, `Turn`, `Pull`, `Approach`, `Depart`, `Transit`, `Timing`. |
 | `TaskPlan` | A task's motions by one candidate. Fields: `candidate`, `cost`, `transit`, `approach`, `turn`, `pull`, `depart`, `held`, `placed`, `carried`, `falling`, `opening`, `meeting`. |
@@ -374,11 +370,11 @@ Guide: [placing.md](placing.md).
 | `falls_into(device, problems, surfaces, o)` | For each of `problems`, in their order, poses to let go of its object at from which it falls into a hollow of its surface's support and is held in: over a basket, a bin, an open drawer. Guide: [letting go into a container](placing.md#letting-go-into-a-container). |
 | `RestProblem` | One object `rests_on` sets down, on one of the call's surfaces. Fields: `object`, `surface`, `rotation`, `near`. |
 | `RestProblem::new(object, surface)` | `object` set down upright, as it stands in its own frame, on surface `surface`. Guide: [rests on what cameras see](placing.md#rests-on-what-cameras-see). |
-| `RestOptions` | How `rests_on` sets objects down. Fields: `turns`, `spacing`, `touching`, `clearance`, `tipping`, `friction`, `look_closer`, `seen_from_above_holds`. |
+| `RestOptions` | How `rests_on` sets objects down. Fields: `turns`, `spacing`, `tipping`, `look_closer`, `seen_from_above_holds`. |
 | `Rest` | A rest `rests_on` found. Fields: `pose`, `support`, `tipping`, `cost`. |
-| `rests_on(device, problems, surfaces, o)` | Rests of each of `problems`, in their order: poses of the problem's object where it rests on its surface's `object` points, the support it may touch (empty: every point is), clear of every other point by `RestOptions::clearance` and under none: what is under a point that is not the support's is taken as solid too, so nothing rests under a shelf that is not flagged, however high it is. Guide: [rests on what cameras see](placing.md#rests-on-what-cameras-see). |
+| `rests_on(device, problems, surfaces, o)` | Rests of each of `problems`, in their order: poses of the problem's object where it rests on its surface's `object` points, the support it may touch (empty: every point is), clear of every other point by 1 cm and under none: what is under a point that is not the support's is taken as solid too, so nothing rests under a shelf that is not flagged, however high it is. Guide: [rests on what cameras see](placing.md#rests-on-what-cameras-see). |
 | `RestFailure` | Why a problem of `rests_on` has no rest (`rest_failures`): how near the search came. Variants: `Unsupported`, `Unheld`, `Tips`, `Blocked`. |
-| `Blocking` | A point in the way of an object set down: within `RestOptions::clearance` of it, or over it. Fields: `point`, `support`. |
+| `Blocking` | A point in the way of an object set down: within 1 cm of it, or over it. Fields: `point`, `support`. |
 | `rest_failures(device, problems, surfaces, rests, o)` | Why each of `problems` has no rest, given `rests`, what `rests_on` found for them with `o`: `None` where it has one. Guide: [why no rest](placing.md#why-no-rest). |
 | `place_poses(object, pose, turns)` | Poses that set `object` down at `pose` alike, for `Place::releases`: `pose` turned about the object's own z axis by its symmetries. Guide: [picking up and setting down](planning.md#picking-up-and-setting-down). |
 
@@ -414,7 +410,7 @@ Guide: [planning.md](planning.md#live-motion).
 
 | | |
 |---|---|
-| `FollowerOptions` | How a `Follower` checks and replans. Fields: `budget`, `lead`, `check_every`, `plan`, `constraints`, `holding`, `tolerance`, `keeps`. |
+| `FollowerOptions` | How a `Follower` checks and replans. Fields: `budget`, `lead`, `check_every`, `constraints`, `holding`, `tolerance`, `keeps`. |
 | `Keeps` | What a `Follower` keeps where the rest of its motion collides, or the robot is measured past `FollowerOptions::tolerance`: the trajectory's path, or only its goal. Variants: `Path`, `Goal`. |
 | `FollowStatus` | What a `Follower` did at a tick. Variants: `Following`, `Replanned`, `Stopping`, `Collides`, `Arrived`, `Blocked`, `Reanchored`. |
 | `Tick` | The state to command at a tick, and what the follower did. Fields: `state`, `status`. |
@@ -423,7 +419,7 @@ Guide: [planning.md](planning.md#live-motion).
 | `Follower::trajectory()` | The trajectory it follows now. |
 | `Follower::began()` | When the trajectory it follows now began (seconds, on the caller's clock). |
 | `Follower::tick(device, worlds, now, measured)` | The state to command at `now`, given the state the robot was `measured` in, if known. |
-| `ServoOptions` | How `servo` moves the hand. Fields: `hand`, `dt`, `gain`, `linear`, `angular`, `slow_within`, `halt_within`, `damping`. |
+| `ServoOptions` | How `servo` moves the hand. Fields: `hand`, `dt`, `gain`, `linear`, `angular`, `damping`. |
 | `ServoStatus` | What a servo step did. Variants: `Normal`, `Slowing`, `Halted`, `Arrived`, `Stalled`. |
 | `ServoStep` | One servo step: the state to command next, what the step did, and how far the hand is from the target (meters). Fields: `state`, `status`, `error`, `contacts`. |
 | `servo(device, worlds, world, state, target, o)` | One servo step from `state` toward the hand at `target`, in world `world` of `worlds`: the joint state that best follows the hand velocity the pose's error asks for, within the joints' velocity, acceleration and jerk limits. |

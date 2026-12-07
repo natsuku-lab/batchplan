@@ -246,7 +246,7 @@ pub fn scene(world: WorldId, rng: &mut Rng) -> (World, Handover, Divider) {
 /// more than the default 10,000.
 pub fn options(hz: f32) -> PickPlaceOptions {
     let mut task = PickPlaceOptions::default().task;
-    task.plan.rrt.max_iterations = 30_000;
+    task.plan.max_samples = 30_000;
     PickPlaceOptions {
         task,
         approach: 0.05,

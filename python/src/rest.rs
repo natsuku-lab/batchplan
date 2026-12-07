@@ -60,16 +60,9 @@ value_class! {
         /// How far apart the spots its middle is set down over lie, seen from above (meters):
         /// 1 cm.
         spacing: f32,
-        /// How near under the object a support point counts as touching it (meters): 2 mm.
-        touching: f32,
-        /// How far every point that is not the support's stays from the object (meters): 1 cm,
-        /// so that `place` checks it clear where it was found clear.
-        clearance: f32,
         /// How far the object's weight must be able to tip, any way, with its contacts still
         /// holding it (radians), in [0, π/2): 5°.
         tipping: f32,
-        /// The friction between the object and what it rests on: 0.5.
-        friction: f32,
         /// Whether a rest narrower than the spots are apart is looked for closer about one place
         /// a turn: `True`.
         look_closer: bool,
@@ -195,7 +188,7 @@ tuple_field!(
     Vec<batchplan::Fall>
 );
 
-/// A point in the way of an object set down: within `RestOptions.clearance` of it, or over it.
+/// A point in the way of an object set down: within 1 cm of it, or over it.
 #[pyclass(module = "batchplan", frozen)]
 pub(crate) struct Blocking(batchplan::Blocking);
 
@@ -364,7 +357,7 @@ impl RestFailure {
 /// Rests of each of `problems` (`RestProblem`s) on `surfaces` (`Surface`s), in their order: per
 /// problem, a tuple of `Rest`, poses of its object where it rests on its surface's `object`
 /// points (the support; empty flags: every point is), clear of every other point by
-/// `RestOptions.clearance` and under none. They come at every turn, the first few spread over the
+/// 1 cm and under none. They come at every turn, the first few spread over the
 /// support, or nearest the problem's `near` first. The problems run on the device's threads.
 /// `RestOptions()` if not given.
 #[pyfunction]

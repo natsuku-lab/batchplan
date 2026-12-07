@@ -19,7 +19,8 @@ value_class! {
     /// How a `Follower` checks and replans.
     FollowerOptions(batchplan::FollowerOptions) {
         /// The time a replan may take (seconds): 50 ms. It starts from where the robot will be
-        /// once this and `lead` have passed.
+        /// once this and `lead` have passed. A replan of a carry around what is in the way from
+        /// rest may need more, as half a second.
         budget: f32,
         /// The time a replan has after its budget to reach the robot before it takes over
         /// (seconds): 0, for a controller in the same process. A controller elsewhere, sent each
@@ -32,8 +33,6 @@ value_class! {
         /// Spacing in time of the checks along the rest of the motion (seconds), at least 1 ms:
         /// 20 ms.
         check_every: f32,
-        /// How replans are planned; their time budget is `budget`.
-        plan: batchplan::PlanOptions,
         /// Where the hands must stay along replans (`HandConstraint`), as the trajectory was
         /// planned to keep them. A replan that would start where they break stops instead.
         constraints: Vec<batchplan::HandConstraint>,
@@ -84,8 +83,8 @@ pub(crate) enum Keeps {
     /// The trajectory's goal: it plans a new free-space motion to where the trajectory ends, from
     /// the path (`FollowStatus.Replanned`) or from where the robot is measured
     /// (`FollowStatus.Reanchored`), and stops on the path where none is found in time. For a
-    /// trajectory from `plan` only, as the new motion leaves the path. `budget`, `lead`, `plan`
-    /// and `constraints` shape these plans only.
+    /// trajectory from `plan` only, as the new motion leaves the path, with the default
+    /// `PlanOptions`. `budget`, `lead` and `constraints` shape these plans only.
     Goal,
 }
 
@@ -351,12 +350,6 @@ value_class! {
         linear: f32,
         /// Cap on how fast it turns (rad/s): 0.5.
         angular: f32,
-        /// Clearance where it would come to rest, braking from the state it commands, below which
-        /// it slows (meters): 2 cm, as MoveIt Servo's scene threshold.
-        slow_within: f32,
-        /// Clearance where it would come to rest at which it brakes to rest instead (meters):
-        /// 2 mm.
-        halt_within: f32,
         /// The least damping of the least-squares solve: 0.05. Along a direction the arm moves the
         /// hand in weakly, with singular value `s`, the solve gives the hand
         /// `s² / (s² + damping²)` of the motion asked, so more damping reads steps near a singular

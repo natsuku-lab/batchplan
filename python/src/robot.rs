@@ -76,8 +76,6 @@ value_class! {
         voxel_size: f32,
         /// Random configurations used to find link pairs that never collide.
         self_collision_samples: usize,
-        /// Seed of the fit's random choices and those configurations.
-        rng_seed: u64,
     }
     methods {
         #[new]
@@ -287,8 +285,6 @@ impl HandSphere {
 value_class! {
     /// How `Robot.load` and `Robot.assemble` build a robot from its description.
     RobotOptions(batchplan::RobotOptions) {
-        /// Root of the planned tree; defaults to the description's root link.
-        base_link: Option<String>,
         /// IK target frames, one per hand (end effector): links by name, an MJCF's named
         /// `<site>`s on the robot's bodies, or `frames`. Defaults to the link with the most
         /// actuated joints above it. Set it for robots with grippers, and name each hand of a
@@ -321,6 +317,13 @@ value_class! {
         /// `<joint>_x`, `_y`, `_z` (translations, which need position limits from here) and
         /// `_theta` or `_rx`, `_ry`, `_rz` (rotations).
         joint_limits: HashMap<String, batchplan::JointLimits>,
+        /// How far past a joint's limit a start may read and still be planned from (radians, or
+        /// meters for a prismatic joint): 1 mrad, as a joint held at its stop reads a hair past
+        /// it. `plan`, `follow` and the tasks clamp such a start onto the limit before using it,
+        /// and the result's problem keeps the clamped start; a start farther out raises
+        /// `InputError` naming the joint, its value and its limits. 0 is strict. It forgives joint
+        /// limits, not contacts.
+        limit_tolerance: f32,
         /// Directories searched for `package://` packages: each is a package or holds packages.
         /// Directories above the description file are searched after these.
         package_dirs: Vec<PathBuf>,
@@ -1142,15 +1145,13 @@ impl Robot {
     /// How well the collision spheres fit the robot's geometry, link by link, how far each hand's
     /// spheres reach past its IK frame, which way its fingers point in it, and the pairs of links
     /// never checked and why: what to check before planning with a new robot or a hand-tuned
-    /// collision model. Measured against the geometry the spheres are fitted to, with
-    /// `RobotOptions.spheres`' seed. It reads the mesh files, so it takes about as long as
-    /// fitting, and `pair_meshes` (off by default) seconds more: for each ignored pair but adjacent
-    /// links and attached objects, what its meshes can do (`IgnoredPair.meshes`). Raises
-    /// `LoadError` where a mesh cannot be read.
+    /// collision model. Measured against the geometry the spheres are fitted to. It reads the mesh
+    /// files, so it takes about as long as fitting, and `pair_meshes` (off by default) seconds
+    /// more: for each ignored pair but adjacent links and attached objects, what its meshes can do
+    /// (`IgnoredPair.meshes`). Raises `LoadError` where a mesh cannot be read.
     #[pyo3(signature = (pair_meshes = false))]
     fn qualify(&self, py: Python<'_>, pair_meshes: bool) -> PyResult<Qualification> {
-        let o = batchplan::QualifyOptions { pair_meshes };
-        let qualified = py.detach(|| self.0.qualify(&o)).or_raise()?;
+        let qualified = py.detach(|| self.0.qualify(pair_meshes)).or_raise()?;
         Ok(Qualification(qualified, Cached::default()))
     }
 

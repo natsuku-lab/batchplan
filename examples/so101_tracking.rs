@@ -20,8 +20,8 @@ use anyhow::{Context, Result, ensure};
 use batchplan::glam::Vec3;
 use batchplan::rng::Rng;
 use batchplan::{
-    Device, Hand, JoinOptions, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, Sequence,
-    ToolPath, ToolPathOptions, Trajectory, World, WorldId,
+    Device, Hand, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, Sequence, ToolPath,
+    ToolPathOptions, Trajectory, World, WorldId,
 };
 use serde_json::json;
 
@@ -216,7 +216,7 @@ fn main() -> Result<()> {
                     holding: vec![],
                 })
                 .collect();
-            let joined = batchplan::join(&device, &worlds, &joining, &JoinOptions::default())?;
+            let joined = batchplan::join(&device, &worlds, &joining)?;
             let motions = joined
                 .iter()
                 .map(|each| timed(&each.paths))

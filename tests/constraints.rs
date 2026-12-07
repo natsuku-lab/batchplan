@@ -9,7 +9,7 @@ mod common;
 use batchplan::rng::Rng;
 use batchplan::{
     CollisionWeights, Device, Error, Hand, HandConstraint, IkProblem, PlanOptions, PlanProblem,
-    Pose, Robot, RrtOptions, Trajectory, WorldId, Worlds,
+    Pose, Robot, Trajectory, WorldId, Worlds,
 };
 use glam::{Quat, Vec3};
 
@@ -337,10 +337,7 @@ fn hands_stay_in_their_box_and_twist() {
         let plain = PlanProblem::new(start.clone(), goal.clone());
         // Problems the box leaves no way through give up sooner.
         let o = PlanOptions {
-            rrt: RrtOptions {
-                max_iterations: 2000,
-                ..PlanOptions::default().rrt
-            },
+            max_samples: 2000,
             ..PlanOptions::default()
         };
         let result = batchplan::plan(&device, &worlds, &[problem, plain], &o).unwrap();
@@ -669,10 +666,7 @@ fn constrained_plans_do_not_depend_on_the_batch_or_device() {
         })
         .collect();
     let o = PlanOptions {
-        rrt: RrtOptions {
-            max_iterations: 1000,
-            ..PlanOptions::default().rrt
-        },
+        max_samples: 1000,
         ..PlanOptions::default()
     };
     let mut runs = vec![];
@@ -707,13 +701,7 @@ fn constrained_plans_do_not_depend_on_the_batch_or_device() {
     }
     // The constrained plans come from sampling, which the batch could disturb: another seed plans
     // some of them differently.
-    let reseeded = PlanOptions {
-        rrt: RrtOptions {
-            rng_seed: 99,
-            ..o.rrt
-        },
-        ..o
-    };
+    let reseeded = PlanOptions { rng_seed: 99, ..o };
     let other = batchplan::plan(&cpu, &worlds, &problems, &reseeded).unwrap();
     let changed = (0..problems.len())
         .step_by(2)

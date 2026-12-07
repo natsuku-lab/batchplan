@@ -126,7 +126,7 @@ pub use ik::{
     HandResidual, IkFailure, IkOptions, IkProblem, IkResult, IkSeed, IkSolutions, solve_ik,
 };
 #[cfg(feature = "plan")]
-pub use join::{JoinOptions, Joined, Sequence, join};
+pub use join::{Joined, Sequence, join};
 #[cfg(feature = "plan")]
 pub use live::{
     FollowStatus, Follower, FollowerOptions, Keeps, ServoOptions, ServoStatus, ServoStep, Tick,
@@ -143,17 +143,13 @@ pub use rest::{
 pub use robot::{
     AttachedObject, CollisionModel, Frame, HandSphere, JointLimits, Part, Robot, RobotOptions,
 };
-#[cfg(feature = "plan")]
-pub use rrt::RrtOptions;
 pub use sdf::{
     DepthFilter, DepthImage, Intrinsics, MapCounts, Occlusion, OccupancyMap, OnShape, RobotMask,
     SdfGrid, SdfOptions, Weighing,
 };
-#[cfg(feature = "plan")]
-pub use shortcut::ShortcutOptions;
 pub use spheres::{
-    IgnoreReason, IgnoredPair, LinkQualification, PairMeshes, Qualification, QualifyOptions,
-    SphereBudget, SphereOptions,
+    IgnoreReason, IgnoredPair, LinkQualification, PairMeshes, Qualification, SphereBudget,
+    SphereOptions,
 };
 #[cfg(feature = "plan")]
 pub use surface::{Grasp, Surface, SurfaceGraspOptions, grasps_on};

@@ -22,8 +22,11 @@ def panda() -> bp.Robot:
     return bp.Robot.load(ASSETS / "franka/franka_panda.urdf", options)
 
 
-def tasks_panda() -> bp.Robot:
-    """The Panda as the examples load it: its tool frame as the hand, fingers held open."""
+def tasks_panda(limit_tolerance: float = 0.001) -> bp.Robot:
+    """The Panda as the examples load it: its tool frame as the hand, fingers held open.
+
+    It clamps a start up to `limit_tolerance` past a limit onto it.
+    """
     model = bp.CollisionModel.load(ASSETS / "franka/panda_collision.json")
     options = bp.RobotOptions(
         ee_links=["ee_link"],
@@ -35,6 +38,7 @@ def tasks_panda() -> bp.Robot:
             "panda_joint7": 0.8,
         },
         collision_model=model,
+        limit_tolerance=limit_tolerance,
     )
     return bp.Robot.load(ASSETS / "franka/franka_panda.urdf", options)
 

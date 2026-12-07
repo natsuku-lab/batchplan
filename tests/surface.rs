@@ -21,6 +21,9 @@ use batchplan::{
 /// Points 2 mm apart: a fingertip's patch of 5 mm holds a few dozen.
 const SPACING: f32 = 0.002;
 
+/// The width of the cells `rests_on` and `falls_into` read a support in (meters).
+const TOUCHING: f32 = 0.002;
+
 fn device() -> Device {
     Device::cpu(&common::panda().unwrap()).unwrap()
 }
@@ -2948,7 +2951,7 @@ fn known_shapes_become_their_surface_as_finely_as_asked() {
         }
     }
     // Each cell over a box's top, turned about the vertical, holds a point of the top.
-    let spacing = RestOptions::default().touching;
+    let spacing = 0.002;
     for degrees in [10.0f32, 45.0] {
         let turn = Quat::from_rotation_z(degrees.to_radians());
         let top = Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.04, 0.03, 0.01));
@@ -2994,7 +2997,7 @@ fn known_shapes_become_their_surface_as_finely_as_asked() {
         wall(0.0, -0.058, Vec2::new(0.06, 0.002)),
     ];
     let o = RestOptions::default();
-    let s = Surface::from_shapes(&bin, o.touching).unwrap();
+    let s = Surface::from_shapes(&bin, TOUCHING).unwrap();
     for p in &s.points {
         let deepest = bin
             .iter()
@@ -3007,7 +3010,7 @@ fn known_shapes_become_their_surface_as_finely_as_asked() {
     let falls = falls_into(&device(), &[problem], &[s], &o)
         .unwrap()
         .remove(0);
-    let floor = falls.iter().filter(|f| (f.sunk - 0.04).abs() < o.touching);
+    let floor = falls.iter().filter(|f| (f.sunk - 0.04).abs() < TOUCHING);
     assert!(
         floor.count() > 0,
         "{} falls, none onto the floor",

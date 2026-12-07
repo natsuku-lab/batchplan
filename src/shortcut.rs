@@ -18,7 +18,6 @@ use std::sync::Arc;
 
 use crate::constraint::{Projector, Region};
 use crate::edges::{self, EdgeQuery, Keep, Search, Wanted};
-use crate::error::{Result, ensure_input};
 use crate::lanes::LANES;
 use crate::rrt;
 
@@ -26,25 +25,25 @@ use crate::rrt;
 /// between waypoints that see each other and of smoothing, and with `straighten`, each joint
 /// straightened in turn. None lengthens the path or moves its ends, and every new edge is checked.
 #[derive(Clone, Copy, Debug)]
-pub struct ShortcutOptions {
+pub(crate) struct ShortcutOptions {
     /// Spacing of collision checks along new edges (joint-space distance), at least 1e-4.
-    pub resolution: f32,
+    pub(crate) resolution: f32,
     /// Passes of shortcutting and smoothing at most; they stop early once a pass changes nothing.
-    pub passes: usize,
+    pub(crate) passes: usize,
     /// Smoothing moves a waypoint, and straightening a joint shortens the path, only by at least
     /// this much (joint-space distance); infinity turns both off.
-    pub min_change: f32,
+    pub(crate) min_change: f32,
     /// Straighten each joint in turn after the first pass's shortcuts, to change at one rate along
     /// the whole path where that is shorter, which removes a swing out and back that shortcuts
     /// between whole configurations keep: about 1% shorter paths on the Panda benchmark, and
     /// 13-18% on pick-and-place carries.
-    pub straighten: bool,
+    pub(crate) straighten: bool,
     /// Clearance new edges keep from the world (meters), so the path does not pull taut against
     /// obstacles. It shrinks to zero within `clearance_ramp` (joint-space distance) of the path's
     /// ends, which may touch the world.
-    pub clearance: f32,
+    pub(crate) clearance: f32,
     /// Joint-space distance from the path's ends over which the clearance ramps up.
-    pub clearance_ramp: f32,
+    pub(crate) clearance_ramp: f32,
 }
 
 impl Default for ShortcutOptions {
@@ -57,25 +56,6 @@ impl Default for ShortcutOptions {
             clearance_ramp: 0.5,
             straighten: true,
         }
-    }
-}
-
-impl ShortcutOptions {
-    /// An `Error::Input` naming the first option shortcutting cannot run with.
-    pub(crate) fn check(&self) -> Result<()> {
-        edges::check_resolution("the shortcuts' resolution", self.resolution)?;
-        ensure_input!(
-            self.min_change > 0.0,
-            "the shortcuts' smallest change must be positive, got {}",
-            self.min_change
-        );
-        ensure_input!(
-            self.clearance >= 0.0 && self.clearance_ramp > 0.0,
-            "the shortcuts' clearance must not be negative, and its ramp positive, got {} m and {}",
-            self.clearance,
-            self.clearance_ramp
-        );
-        Ok(())
     }
 }
 

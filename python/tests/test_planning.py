@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 import batchplan as bp
-from conftest import ASSETS, box_at, devices, gripper_of, sweep, ur5e
+from conftest import ASSETS, devices, gripper_of, sweep, tasks_panda, ur5e
 
 DOWN = (1.0, 0.0, 0.0, 0.0)  # half a turn about x: the tool pointing down
 TABLE = bp.Obstacle.cuboid((0.0, 0.0, -0.02), (1.0, 1.0, 0.02))
@@ -229,9 +229,6 @@ def test_pose_goals_out_of_reach_say_so(ur5e_robot):
     # The pose is 3 m out, past the UR5e's reach of under 1 m.
     (hand,) = failure.hands
     assert not hand.converged and hand.position_error > 1.5, hand
-    # Within ten meters of the pose, a seed of the goal's IK reaches it.
-    loose = bp.PlanOptions(goal_ik=bp.IkOptions(position_tolerance=10.0, rotation_tolerance=10.0))
-    assert not isinstance(bp.plan(device, worlds, [far], loose)[0], bp.PlanFailure)
 
 
 def test_errors_raise_their_kind():
@@ -271,7 +268,7 @@ def test_failures_say_which_step_stopped_them(tasks_robot):
     device = bp.Device.cpu(tasks_robot)
     scene, problems = reaches(tasks_robot, 64)
     worlds = device.upload(scene)
-    no_samples = bp.PlanOptions(rrt=bp.RrtOptions(max_iterations=0))
+    no_samples = bp.PlanOptions(max_samples=0)
     planned = bp.plan(device, worlds, problems, no_samples)
     failures = [f for f in planned if isinstance(f, bp.PlanFailure)]
     ends = (bp.PlanFailure.StartCollides, bp.PlanFailure.GoalCollides)
@@ -611,18 +608,15 @@ def places(robot, device, _worlds, problems):
     return lambda: bp.place(device, worlds, tasks)
 
 
-def replanning_tick(robot, device, _worlds, _problems):
-    """A follower's tick that finds a box ahead and replans, optimizing until its budget ends."""
-    first = sweep(robot, device)
-    duration = first.duration
-    plan = bp.PlanOptions(seeds=64, iterations=2000)
-    options = bp.FollowerOptions(budget=0.2 * duration, plan=plan, keeps=bp.Keeps.Goal)
-    follower = bp.Follower(robot, 0, first, 0.0, options)
-    boxed = device.upload([bp.World([box_at(robot, first, 0.6 * duration)])])
+def checking_tick(robot, device, _worlds, _problems):
+    """A follower's tick on a sweep slowed to minutes, the rest of which it checks every ms."""
+    slow = bp.Trajectory(robot, sweep(robot, device).control_points, 0.005)
+    follower = bp.Follower(robot, 0, slow, 0.0, bp.FollowerOptions(check_every=0.001))
+    free = device.upload([bp.World()])
 
     def tick():
-        status = follower.tick(device, boxed, 0.0).status
-        assert isinstance(status, bp.FollowStatus.Replanned), status
+        status = follower.tick(device, free, 0.0).status
+        assert isinstance(status, bp.FollowStatus.Following), status
 
     return tick
 
@@ -639,7 +633,7 @@ LONG_CALLS = {
     "ik_failures": (1000, failures_of),
     "Robot.load": (1, lambda *_: lambda: [ur5e() for _ in range(3)]),
     "Robot.assemble": (1, lambda *_: lambda: bp.Robot.assemble(two_ur5e())),
-    "Follower.tick": (1, replanning_tick),
+    "Follower.tick": (1, checking_tick),
 }
 
 
@@ -681,7 +675,7 @@ def test_calls_let_other_threads_run(tasks_robot, call):
     assert last - first > took[0] / 2, "and kept running through it"
 
 
-def test_measured_start_correction_is_opt_in_and_starts_the_path(tasks_robot):
+def test_a_start_a_hair_past_a_limit_is_clamped_onto_it_and_starts_the_path(tasks_robot):
     corrected = tasks_robot.default_q.copy()
     corrected[0] = tasks_robot.upper[0]
     measured = corrected.copy()
@@ -690,11 +684,12 @@ def test_measured_start_correction_is_opt_in_and_starts_the_path(tasks_robot):
     goal = corrected.copy()
     goal[0] -= 0.1
     problem = bp.PlanProblem(0, measured, goal)
-    for device in devices(tasks_robot):
+    strict = tasks_panda(limit_tolerance=0.0)
+    for device, strict_device in zip(devices(tasks_robot), devices(strict), strict=True):
         worlds = device.upload([bp.World()])
         with pytest.raises(bp.InputError, match="start"):
-            bp.plan(device, worlds, [problem])
-        result = bp.plan(device, worlds, [problem], bp.PlanOptions(start_limit_tolerance=0.001))
+            bp.plan(strict_device, strict_device.upload([bp.World()]), [problem])
+        result = bp.plan(device, worlds, [problem])
         manual = bp.plan(device, worlds, [bp.PlanProblem(0, corrected, goal)])
         assert not isinstance(result[0], bp.PlanFailure), result[0]
         np.testing.assert_array_equal(result[0].path, manual[0].path)

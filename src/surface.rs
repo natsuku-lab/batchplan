@@ -214,13 +214,13 @@ impl Surface {
         })
     }
 
-    /// Points over the surfaces of known `shapes`, each with the unit normal out of its shape, as
-    /// a simulator or a caller has them: what cameras that saw every side would read. Every point
-    /// of a box's, ball's, cylinder's or capsule's surface lies within half of `spacing` (meters)
-    /// of one, so that a disk that wide, and so each cell that wide, wholly over a top seen from
-    /// above holds one, however the shape is turned: for [`rests_on`](crate::rests_on) and
-    /// [`falls_into`](crate::falls_into), [`RestOptions::touching`](crate::RestOptions::touching),
-    /// the cells they read the support in. The points lie a step of `spacing` over root two apart,
+    /// Points over the surfaces of known `shapes`, each with the unit normal out of its shape, as a
+    /// simulator or a caller has them: what cameras that saw every side would read. Every point of
+    /// a box's, ball's, cylinder's or capsule's surface lies within half of `spacing` (meters) of
+    /// one, so that a disk that wide, and so each cell that wide, wholly over a top seen from above
+    /// holds one, however the shape is turned: for [`rests_on`](crate::rests_on) and
+    /// [`falls_into`](crate::falls_into), 2 mm, the cells they read the support in. The points lie
+    /// a step of `spacing` over root two apart,
     /// which puts every point of a square lattice within half of `spacing` of one of its corners.
     /// A distance grid's surface is where its distance is zero, which lies outside what it was
     /// built from by up to half a voxel's diagonal, as a grid errs toward collision; its points

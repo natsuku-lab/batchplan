@@ -20,6 +20,11 @@ use batchplan::{
 /// Points 2 mm apart, as a depth camera reads a surface under a meter.
 const SPACING: f32 = 0.002;
 
+/// What the rests read as touching the support (meters): its cells' width.
+const TOUCHING: f32 = 0.002;
+/// What every point that is not the support's keeps from a rest or a fall (meters).
+const CLEARANCE: f32 = 0.01;
+
 /// Whether two rests are the same but for their cost.
 fn alike(a: &Rest, b: &Rest) -> bool {
     a.pose == b.pose && a.support == b.support && a.tipping == b.tipping
@@ -341,24 +346,10 @@ fn rests_keep_clear_of_what_is_not_the_support() {
         let nearest = other.iter().map(|&p| distance(&a_box(), r, p));
         let nearest = nearest.fold(f32::INFINITY, f32::min);
         assert!(
-            nearest >= o.clearance - 1e-4,
+            nearest >= CLEARANCE - 1e-4,
             "{nearest} m from the block: {r:?}"
         );
     }
-    // Let near it, some come nearer than a centimeter.
-    let close = RestOptions {
-        clearance: 0.0,
-        ..o
-    };
-    let near = rests(&a_box(), &s, &close);
-    let nearest = |r: &Rest| {
-        let each = other.iter().map(|&p| distance(&a_box(), r, p));
-        each.fold(f32::INFINITY, f32::min)
-    };
-    assert!(
-        near.iter()
-            .any(|r| nearest(r) < 0.005 && nearest(r) > -1e-4)
-    );
     // As the support, it is rested on.
     s.object = vec![];
     let on_it = rests(&a_box(), &s, &o);
@@ -406,7 +397,7 @@ fn a_basket_holds_what_is_set_on_its_floor_inside_its_walls() {
     for r in &found {
         // On the floor, a centimeter clear of the walls' insides.
         assert!((r.pose.position.z - 0.07).abs() < 1e-4, "{r:?}");
-        let room = Vec2::new(0.09, 0.07) - 0.03 - o.clearance + 1e-4;
+        let room = Vec2::new(0.09, 0.07) - 0.03 - CLEARANCE + 1e-4;
         assert!(r.pose.position.truncate().abs().cmple(room).all(), "{r:?}");
     }
     // With its walls the support too, it may stand on the rim where two walls meet it, never
@@ -601,7 +592,7 @@ fn a_ball_rests_on_a_rim_or_three_posts_under_it_and_rolls_off_a_table() {
             let nearest = s.points.iter().map(from).fold(f32::INFINITY, f32::min);
             assert!(nearest.abs() < 1e-4, "{nearest} m off {what}: {r:?}");
             for c in &r.support {
-                assert!(from(c) < fine.touching, "{} m off {what}: {r:?}", from(c));
+                assert!(from(c) < TOUCHING, "{} m off {what}: {r:?}", from(c));
             }
             // Held from every side: what it touches reaches round its middle.
             let around = |c: &Vec3| c.y.atan2(c.x);
@@ -778,7 +769,7 @@ fn near_where_the_caller_would_have_it_the_spots_are_a_cell_apart() {
         let (mut own, mut farthest) = (0, 0.0f32);
         for i in -5..=5 {
             for j in -5..=5 {
-                let aside = Vec2::new(i as f32, j as f32) * o.touching;
+                let aside = Vec2::new(i as f32, j as f32) * TOUCHING;
                 let spot = point + aside;
                 let grid = ((spot / o.spacing).floor() + 0.5) * o.spacing;
                 // Just at the spacing, either way.
@@ -1007,7 +998,7 @@ fn a_slope_holds_what_lies_on_it_by_friction_or_against_a_stop() {
         // Flat on the slope, against the lip's top edge.
         // Within `touching` of the slope, where its end leans on the lip's edge.
         assert!(
-            (r.pose.position.dot(normal(35.0)) - 0.01).abs() < o.touching,
+            (r.pose.position.dot(normal(35.0)) - 0.01).abs() < TOUCHING,
             "{r:?}"
         );
         let edge = lip.with_x(r.pose.position.x);
@@ -1048,10 +1039,6 @@ fn a_slope_holds_what_lies_on_it_by_friction_or_against_a_stop() {
         let gap = tile.placed(r.pose).distance(edge).value;
         assert!(gap.abs() < 2.5e-3, "{gap} m from the lip: {r:?}");
     }
-    // With friction enough to hold it there tipped 5 degrees more, 45 degrees, it stays where it is
-    // set on the steep slope too.
-    let rough = RestOptions { friction: 1.0, ..o };
-    assert!(rests_turned(&tile, lying_on(35.0), &slope(35.0, false), &rough).len() > 50);
 }
 
 #[test]
@@ -1216,12 +1203,9 @@ fn a_bottle_laid_on_the_cabinet_may_lie_against_the_side_of_the_rack_beside_it()
         // Nothing of either board in it, and every corner of what holds it up touching it.
         let placed = bottle.placed(r.pose);
         let deepest = s.points.iter().map(|&p| placed.distance(p).value);
-        assert!(deepest.fold(f32::INFINITY, f32::min) > -o.touching, "{r:?}");
+        assert!(deepest.fold(f32::INFINITY, f32::min) > -TOUCHING, "{r:?}");
         for c in &r.support {
-            assert!(
-                placed.distance(*c).value.abs() <= o.touching + 1e-4,
-                "{r:?}"
-            );
+            assert!(placed.distance(*c).value.abs() <= TOUCHING + 1e-4, "{r:?}");
         }
         if r.support.iter().any(on_the_rack) && r.support.iter().any(on_the_cabinet) {
             against += 1;
@@ -1598,7 +1582,7 @@ fn rests_found_on_what_a_camera_sees_are_set_down_by_place() {
             .filter(|(_, support)| !**support);
         let nearest = block_points.map(|(p, _)| box_at.distance(*p).value);
         assert!(
-            nearest.fold(f32::INFINITY, f32::min) >= o.clearance - 1e-4,
+            nearest.fold(f32::INFINITY, f32::min) >= CLEARANCE - 1e-4,
             "{r:?}"
         );
     }
@@ -1724,7 +1708,7 @@ fn unbalanced(columns: &[[f64; 6]], b: [f64; 6]) -> f64 {
 /// the object's own normal where it lies against the inside of a face, half a millimeter from
 /// its edges, and along its own elsewhere, as hard as it takes. Every point that near counts,
 /// more than touch it, so a rest that fails this cannot hold.
-fn holds(object: &Obstacle, r: &Rest, s: &Surface, o: &RestOptions) -> bool {
+fn holds(object: &Obstacle, r: &Rest, s: &Surface) -> bool {
     // The face nearest a point in the object's frame: the way out of it, and whether the point
     // lies inside its edges.
     #[expect(
@@ -1755,12 +1739,13 @@ fn holds(object: &Obstacle, r: &Rest, s: &Surface, o: &RestOptions) -> bool {
         _ => panic!("the check is written for boxes and cylinders, got {object:?}"),
     };
     let placed = object.placed(r.pose);
-    let cone = o.friction.atan();
+    // The friction between the object and what it rests on.
+    let cone = 0.5f32.atan();
     let mut rays: Vec<[f64; 6]> = vec![];
     for (k, &p) in s.points.iter().enumerate() {
         let distance = placed.distance(p).value;
         let support = s.object.is_empty() || s.object[k];
-        if !support || distance > o.touching || distance < -1e-3 {
+        if !support || distance > TOUCHING || distance < -1e-3 {
             continue;
         }
         let local = r.pose.rotation.inverse() * (p - r.pose.position);
@@ -1809,7 +1794,7 @@ fn a_ramp_up_to_a_platform_holds_nothing_on_the_ramp() {
             for r in &found {
                 let on_the_platform = r.support.iter().any(|p| p.y <= top.y + 1e-3);
                 assert!(on_the_platform, "{degrees}: on the ramp alone: {r:?}");
-                assert!(holds(object, r, &s, o), "{degrees}: cannot hold: {r:?}");
+                assert!(holds(object, r, &s), "{degrees}: cannot hold: {r:?}");
             }
         }
     }
@@ -1852,7 +1837,7 @@ fn a_board_a_camera_measured_holds_only_short_of_the_friction() {
     let found = rests_turned(&tile, lying_on(20.0), &gentle, &o);
     assert!(found.len() > 100, "{}", found.len());
     for r in &found {
-        assert!(holds(&tile, r, &gentle, &o), "{r:?}");
+        assert!(holds(&tile, r, &gentle), "{r:?}");
     }
 }
 
@@ -1888,7 +1873,7 @@ fn a_log_holds_a_tile_only_as_far_round_as_the_friction_does() {
             let out = r.pose.position - Vec3::new(r.pose.position.x, 0.0, -radius);
             let off = out - Vec3::new(0.0, sin, cos) * (radius + 0.01);
             assert!(off.length() < 0.021, "{off} from tangent: {r:?}");
-            assert!(holds(&tile, r, &log, &o), "{r:?}");
+            assert!(holds(&tile, r, &log), "{r:?}");
         }
     }
     for degrees in [25.0f32, 30.0] {
@@ -1940,7 +1925,7 @@ fn every_rest_on_a_rack_holds_by_force_and_torque() {
     let found = rests_turned(&bottle, lying_on(30.0) * laid, &rack, &fine);
     assert!(found.len() >= 10, "{}", found.len());
     for r in &found {
-        assert!(holds(&bottle, r, &rack, &fine), "{r:?}");
+        assert!(holds(&bottle, r, &rack), "{r:?}");
         // Its lower long edge at the lip's top edge.
         let edge = (down * 0.06 + Vec3::Z * 0.01).with_x(r.pose.position.x);
         let gap = bottle.placed(r.pose).distance(edge).value;
@@ -1962,7 +1947,7 @@ fn every_rest_on_a_rack_holds_by_force_and_torque() {
         let checked = (found.iter().enumerate()).filter(|&(k, r)| k % 16 == 0 || against(r));
         let (mut leaning, mut lying) = (0, 0);
         for (_, r) in checked {
-            assert!(holds(&bottle, r, &s, &o), "{degrees}: {r:?}");
+            assert!(holds(&bottle, r, &s), "{degrees}: {r:?}");
             leaning += usize::from(against(r));
             lying += usize::from(!against(r));
         }
@@ -2006,10 +1991,10 @@ fn a_wall_at_the_foot_of_a_steep_slope_holds_what_lies_against_it_whatever_its_h
                 let from_the_foot = (foot - edge).dot(down);
                 let against = (height * angle.sin()).min(0.02 * angle.tan());
                 assert!(
-                    (from_the_foot - against).abs() < o.touching + 1e-3,
+                    (from_the_foot - against).abs() < TOUCHING + 1e-3,
                     "wall {height} m: {from_the_foot} m up from the foot: {r:?}"
                 );
-                assert!(holds(&tile, r, &s, &o), "wall {height} m: {r:?}");
+                assert!(holds(&tile, r, &s), "wall {height} m: {r:?}");
             }
         }
     }
@@ -2249,7 +2234,7 @@ fn what_is_let_go_over_a_pen_falls_in_and_stays() {
     let found = falls(&can, &pen(0.08, 0.0), &o);
     for f in &found {
         let at = f.pose.position;
-        assert!((at.z - 0.04 - (0.09 + o.clearance)).abs() < 1e-4, "{f:?}");
+        assert!((at.z - 0.04 - (0.09 + CLEARANCE)).abs() < 1e-4, "{f:?}");
         let room = Vec2::new(0.1, 0.08) - 0.03 + 1e-4;
         assert!(at.truncate().abs().cmple(room).all(), "{f:?}");
         assert!((f.sunk - 0.08).abs() < 1e-4, "{f:?}");
@@ -2368,7 +2353,7 @@ fn what_falls_onto_something_already_in_a_pen_may_not_stay() {
         assert!(gap(f) >= 0.03 - 1e-4, "{} m from the block: {f:?}", gap(f));
     }
     // Beside it, nearer than the clearance, the can lands as it is, on the floor.
-    assert!(found.iter().any(|f| gap(f) < 0.03 + o.clearance));
+    assert!(found.iter().any(|f| gap(f) < 0.03 + CLEARANCE));
 }
 
 #[test]
@@ -2463,17 +2448,17 @@ const CHEESE: Vec3 = Vec3::new(0.0415, 0.021, 0.0095);
 /// What every fall of the upright box of half size `half` into [`bowl`] keeps: its bottom the
 /// clearance over the rim, nothing of the bowl within the clearance of it there, and where it
 /// lands at least its middle's height under the rim.
-fn into_the_bowl(found: &[Fall], half: Vec3, s: &Surface, o: &RestOptions) {
+fn into_the_bowl(found: &[Fall], half: Vec3, s: &Surface) {
     let object = Obstacle::cuboid(Vec3::ZERO, half);
     for f in found {
         let bottom = f.pose.position.z - half.z;
-        assert!((bottom - (0.045 + o.clearance)).abs() < 1e-4, "{f:?}");
+        assert!((bottom - (0.045 + CLEARANCE)).abs() < 1e-4, "{f:?}");
         assert!(f.sunk >= half.z, "{f:?}");
         let placed = object.placed(f.pose);
         let from = s.points.iter().map(|p| placed.distance(*p).value);
         let nearest = from.fold(f32::INFINITY, f32::min);
         assert!(
-            nearest > o.clearance - 1e-4,
+            nearest > CLEARANCE - 1e-4,
             "{nearest} m from the bowl: {f:?}"
         );
     }
@@ -2503,12 +2488,12 @@ fn a_box_that_fits_into_a_bowl_only_as_it_is_falls_in() {
     let o = RestOptions::default();
     let opening = 0.056;
     assert!(CHEESE.truncate().length() < opening);
-    assert!((CHEESE.truncate() + o.clearance).length() > opening);
+    assert!((CHEESE.truncate() + CLEARANCE).length() > opening);
     // The bowl's axis over a spot.
     let axis = Vec2::splat(0.5 * o.spacing);
     let s = bowl(axis, 0.04);
     let found = falls(&Obstacle::cuboid(Vec3::ZERO, CHEESE), &s, &o);
-    into_the_bowl(&found, CHEESE, &s, &o);
+    into_the_bowl(&found, CHEESE, &s);
     // At every turn, over the axis first, and beside it at some.
     let firsts = first_at_each_turn(&found);
     assert_eq!(firsts.len(), 8, "{found:?}");
@@ -2539,14 +2524,14 @@ fn a_box_that_barely_fits_into_a_bowl_falls_in_where_it_is_looked_at_closer() {
         ..o
     };
     let found = falls(&cheese, &s, &closer);
-    into_the_bowl(&found, CHEESE, &s, &closer);
+    into_the_bowl(&found, CHEESE, &s);
     let firsts = first_at_each_turn(&found);
     assert_eq!(firsts.len(), 8, "{found:?}");
     for f in firsts {
         assert!(f.pose.position.truncate().length() < 1e-5, "{f:?}");
     }
     for f in &found {
-        let cells = f.pose.position.truncate() / o.touching;
+        let cells = f.pose.position.truncate() / TOUCHING;
         assert!((cells - cells.round()).abs().max_element() < 1e-3, "{f:?}");
     }
     // Pointed at the axis, it looks closer about it, at every turn, and finds those and more:
@@ -2565,7 +2550,7 @@ fn a_box_that_barely_fits_into_a_bowl_falls_in_where_it_is_looked_at_closer() {
     };
     assert!(near(&o).is_empty());
     let there = near(&closer);
-    into_the_bowl(&there, CHEESE, &s, &closer);
+    into_the_bowl(&there, CHEESE, &s);
     assert!(
         there.len() > found.len(),
         "{} and {}",
@@ -2642,7 +2627,7 @@ fn what_is_let_go_beside_what_stands_taller_than_the_rim_is_let_go_over_it() {
         // Where the can grown by the clearance reaches over it.
         let near_it = |at: Vec2| {
             let off = ((at - middle).abs() - half).max(Vec2::ZERO).length();
-            off < 0.03 + o.clearance
+            off < 0.03 + CLEARANCE
         };
         let found = falls(&can, &s, &o);
         let mut beside = 0;
@@ -2650,10 +2635,7 @@ fn what_is_let_go_beside_what_stands_taller_than_the_rim_is_let_go_over_it() {
             let placed = can.placed(f.pose);
             let from = s.points.iter().map(|p| placed.distance(*p).value);
             let nearest = from.fold(f32::INFINITY, f32::min);
-            assert!(
-                nearest > o.clearance - 1e-4,
-                "{nearest} m from {what}: {f:?}"
-            );
+            assert!(nearest > CLEARANCE - 1e-4, "{nearest} m from {what}: {f:?}");
             assert!((f.sunk - 0.08).abs() < 1e-4, "{what}: {f:?}");
             // It drops from there to the floor, 1 cm up, where its middle is 4 cm over that.
             assert!(
@@ -2661,11 +2643,11 @@ fn what_is_let_go_beside_what_stands_taller_than_the_rim_is_let_go_over_it() {
                 "{what}: {f:?}"
             );
             if near_it(f.pose.position.truncate()) {
-                let over = f.pose.position.z - 0.04 - (0.13 + o.clearance);
+                let over = f.pose.position.z - 0.04 - (0.13 + CLEARANCE);
                 assert!(over.abs() < 1e-4, "{what}: {f:?}");
                 // 13 cm, where the clearance and how far it sinks under the rim give 9.
                 assert!((f.drop - 0.13).abs() < 1e-4, "{what}: {f:?}");
-                assert!(f.drop > o.clearance + f.sunk + 0.03, "{what}: {f:?}");
+                assert!(f.drop > CLEARANCE + f.sunk + 0.03, "{what}: {f:?}");
                 beside += 1;
             }
         }
@@ -2694,7 +2676,7 @@ fn a_box_let_go_turned_askew_drops_from_where_it_is_let_go_to_where_it_lands() {
         .remove(0);
     assert!(!found.is_empty());
     let landed = 0.01 + HALF.y * tilt.sin() + HALF.z * tilt.cos();
-    let grown = o.clearance * (tilt.sin() + tilt.cos());
+    let grown = CLEARANCE * (tilt.sin() + tilt.cos());
     for f in &found {
         // Under the rim the walls' readings make of it, 4 cm to within a fifth of a millimeter.
         assert!((f.sunk - 0.04).abs() < 3e-4, "{f:?}");
@@ -2706,7 +2688,7 @@ fn a_box_let_go_turned_askew_drops_from_where_it_is_let_go_to_where_it_lands() {
         // At least the box grown askew under the rim: more beside a wall read higher than it.
         assert!(f.drop >= f.sunk + grown - 1e-5, "{f:?}");
         assert!((f.drop - 0.0528).abs() < 5e-4, "{f:?}");
-        assert!(f.drop > o.clearance + f.sunk + 0.0025, "{f:?}");
+        assert!(f.drop > CLEARANCE + f.sunk + 0.0025, "{f:?}");
         let release = batchplan::Release::from(f);
         assert_eq!(
             (release.pose, release.drop, release.cost),
@@ -2794,12 +2776,12 @@ fn against_the_lip(found: &[Rest], rack: &Surface, near: Option<Vec2>, o: &RestO
     let foot = 0.1 * 30f32.to_radians().cos();
     let mut places = HashSet::new();
     for r in found {
-        assert!(holds(&bottle(), r, rack, o), "{r:?}");
+        assert!(holds(&bottle(), r, rack), "{r:?}");
         assert!(r.tipping >= o.tipping, "{r:?}");
         assert!(up(r).z > 0.9999, "{r:?}");
         assert!(!on_the_grid(r, o), "{r:?}");
         let on = |origin: Vec2| {
-            let cells = (r.pose.position.truncate() - origin) / o.touching;
+            let cells = (r.pose.position.truncate() - origin) / TOUCHING;
             (cells - cells.round()).abs().max_element() < 1e-3
         };
         assert!(on(Vec2::ZERO) || near.is_some_and(on), "{r:?}");
@@ -2809,7 +2791,7 @@ fn against_the_lip(found: &[Rest], rack: &Surface, near: Option<Vec2>, o: &RestO
         } else {
             near.unwrap_or_default()
         };
-        let cells = (r.pose.position.truncate() - origin) / o.touching;
+        let cells = (r.pose.position.truncate() - origin) / TOUCHING;
         let place = (
             origin.to_array().map(f32::to_bits),
             cells.round().as_ivec2().to_array(),
@@ -2875,7 +2857,7 @@ fn near_where_the_caller_points_the_bottle_is_found_against_the_lip() {
     let foot = 0.1 * 30f32.to_radians().cos();
     // At the lip, on the lattice of the support's cells and a tenth of a millimeter off it too,
     // where the point's own spots and those set closer overlap: a place both meet comes once.
-    let on = Vec2::new(0.0, ((foot + 0.002) / o.touching).round() * o.touching);
+    let on = Vec2::new(0.0, ((foot + 0.002) / TOUCHING).round() * TOUCHING);
     let points = [
         Vec2::new(-0.062, foot + 0.002),
         Vec2::new(0.0, foot + 0.002),
@@ -2902,7 +2884,7 @@ fn near_where_the_caller_points_the_bottle_is_found_against_the_lip() {
             let at = r.pose.position.truncate();
             let again = found[..k].iter().find(|q| {
                 q.pose.rotation == r.pose.rotation
-                    && q.pose.position.truncate().distance(at) < 0.5 * o.touching
+                    && q.pose.position.truncate().distance(at) < 0.5 * TOUCHING
             });
             assert!(again.is_none(), "near {point}, twice: {r:?} and {again:?}");
         }
@@ -2960,7 +2942,7 @@ fn near_where_the_caller_points_the_bottle_is_found_against_the_lip() {
     let found = rests_on(&device(), up_there, racks, &o).unwrap().remove(0);
     let below = found
         .iter()
-        .filter(|r| (r.pose.position.x - x).abs() <= o.spacing + o.touching && !on_the_grid(r, &o));
+        .filter(|r| (r.pose.position.x - x).abs() <= o.spacing + TOUCHING && !on_the_grid(r, &o));
     assert!(below.count() > 0, "nothing near {x}: {found:?}");
     for r in &plain {
         assert!(found.iter().any(|f| alike(f, r)), "lost: {r:?}");
@@ -3099,10 +3081,7 @@ fn a_problem_without_rests_says_how_near_the_search_came() {
     assert!(support.len() >= 3);
     for c in &support {
         assert!(c.dot(normal).abs() < 1e-3, "off the slope: {c}");
-        assert!(
-            tile.placed(pose).distance(*c).value.abs() < o.touching,
-            "{c}"
-        );
+        assert!(tile.placed(pose).distance(*c).value.abs() < TOUCHING, "{c}");
     }
     // An upright bottle there, the lip left unflagged and the place asked for at the lip: held
     // nowhere, and the lip's points in its way.
@@ -3201,7 +3180,7 @@ fn a_problem_without_rests_says_how_near_the_search_came() {
         };
         assert!(walls.contains(&by.point) && !by.support, "{by:?}");
         assert!(
-            distance(&object, &rest, by.point) < o.clearance,
+            distance(&object, &rest, by.point) < CLEARANCE,
             "{by:?} {rest:?}"
         );
         assert!(

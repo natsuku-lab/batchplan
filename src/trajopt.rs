@@ -23,7 +23,7 @@ use crate::device::{self, CollisionWeights, Contact, Device, Nearest, Worlds};
 use crate::edges::{self, Deferred, EdgeQuery, Keep, Optimize, Search};
 use crate::error::{Result, ensure_input};
 use crate::held::{self, Held};
-use crate::ik::{self, HandResidual, IkOptions, IkProblem, IkResult, Missing, Seeds, Verdict};
+use crate::ik::{self, HandResidual, IkProblem, IkResult, IkSettings, Missing, Seeds, Verdict};
 use crate::rng::Rng;
 use crate::robot::{Fk, Robot};
 use crate::rrt::{self, Ahead, Connect, End, RrtOptions, RrtProblem, Sampling};
@@ -35,13 +35,6 @@ use crate::types::{Hand, JointPaths, Pose, StartMotion, WorldId};
 /// How [`plan`] searches, shortens, fits and optimizes paths.
 #[derive(Clone, Copy, Debug)]
 pub struct PlanOptions {
-    /// Largest start-position violation to clamp to a joint's limit, in radians (meters for
-    /// prismatic joints): 0, strict. Must be finite and nonnegative. Larger violations are input
-    /// errors; continuous joints are unchanged. Collision and constraint checks use the corrected
-    /// start, where the path starts. Goals and start velocities are unchanged. It
-    /// forgives joint limits, not contacts: a start against what a hand holds is
-    /// [`PlanFailure::StartCollides`], which says what to do.
-    pub start_limit_tolerance: f32,
     /// Seeds trajectory optimization runs per problem, besides the searched path: its spline, the
     /// straight lines to the goal and its equivalents, then bends through random via points.
     /// Problems searched to within 2% of the straight line are not optimized (their seeds stay
@@ -54,36 +47,29 @@ pub struct PlanOptions {
     /// twice as many (one found near the straight line is searched again first), while fewer are
     /// free than the path has waypoints. Optimized seeds keep this count.
     pub control_points: usize,
-    /// Collision samples per span during optimization.
-    pub samples_per_span: usize,
-    /// L-BFGS steps of trajectory optimization.
+    /// L-BFGS steps of trajectory optimization: 100. More shorten optimized seeds further, at
+    /// proportional cost.
     pub iterations: u32,
-    /// Steps L-BFGS remembers (1 to [`MAX_HISTORY`]).
-    pub history: usize,
-    /// Largest joint change of a step without history: the first, and any after a reset.
-    pub initial_step: f32,
-    /// Weight of squared second differences of control points.
-    pub acceleration_weight: f32,
-    /// Weight of squared differences of control points (path length).
-    pub velocity_weight: f32,
     /// Collision cost of the optimization. Repairs of stuck splines keep their own weights and a
     /// 2 cm margin.
     pub collision: CollisionWeights,
-    /// Samples per span splines are checked at, at least: more where samples would lie farther
-    /// apart than `shortcut.resolution`.
-    pub validate_substeps: usize,
-    /// Seed of the optimization seeds' random via points. Each problem draws its own from it and
-    /// its start and goal, so a problem's plan does not depend on the others in its batch, except
-    /// that a GPU's IK for pose goals rounds by the batch's size (as `solve_ik` there does).
+    /// How far the path keeps from the world (meters), away from its ends, which may touch it: 1
+    /// cm. Shortcuts keep it; the search keeps one and a half times it, so they have room to pull
+    /// the path taut. Within 0.5 (joint-space distance) of the start and the goals it shrinks to
+    /// zero. On cuRobo's Panda spheres, which leave parts of its meshes uncovered by up to 18 mm,
+    /// 1 cm here clears the meshes on 93% of the benchmark's paths and none 57% (see the
+    /// benchmarks); 0 pulls paths taut against the spheres.
+    pub clearance: f32,
+    /// Samples a search draws from the joint ranges before it gives up: 10,000. Those near the
+    /// straight line come on top; 0 tries only the straight lines and their bends. More solve
+    /// rarer problems, and unsolvable ones take longer to give up.
+    pub max_samples: usize,
+    /// Seed of the plan's random choices: where the search's samples start in their Halton
+    /// sequence, and the optimization seeds' random via points. Each problem draws its own via
+    /// points from it and its start and goal, so a problem's plan does not depend on the others
+    /// in its batch, except that a GPU's IK for pose goals rounds by the batch's size (as
+    /// `solve_ik` there does).
     pub rng_seed: u64,
-    /// Searching for each path: RRT-Connect after the straight line.
-    pub rrt: RrtOptions,
-    /// Shortening and smoothing the path found.
-    pub shortcut: ShortcutOptions,
-    /// IK for pose goals ([`Goal::Poses`]): its seeds, iterations and tolerances. Problems it finds
-    /// no collision-free solution for are solved again with four times the seeds, up to sixteen
-    /// times.
-    pub goal_ik: IkOptions,
     /// Stop optimizing and searching once this much time has passed, and return the best valid
     /// paths so far. The budget is checked between rounds (on a GPU, between submissions of
     /// several rounds), and validation still runs after it; optimization does not start once it
@@ -93,48 +79,133 @@ pub struct PlanOptions {
     pub time_budget: Option<Duration>,
 }
 
-/// Fractions of the L-BFGS direction each line search tries, in order of preference on ties.
-pub(crate) const LINE_SEARCH: [f32; 4] = [1.0, 0.5, 0.25, 0.1];
-/// The most steps L-BFGS can remember.
-pub const MAX_HISTORY: usize = 8;
-
 impl Default for PlanOptions {
     fn default() -> Self {
         Self {
-            start_limit_tolerance: 0.0,
             seeds: 0,
             control_points: 24,
-            samples_per_span: 3,
             iterations: 100,
-            history: 6,
-            initial_step: 0.1,
-            acceleration_weight: 5.0,
-            velocity_weight: 10.0,
             collision: CollisionWeights {
                 world: 1000.0,
                 self_collision: 1000.0,
                 margin: 0.012,
                 self_margin: 0.01,
             },
-            validate_substeps: 8,
-            rng_seed: 2,
-            rrt: RrtOptions {
-                clearance: 0.015,
-                ..RrtOptions::default()
-            },
-            shortcut: ShortcutOptions::default(),
-            goal_ik: IkOptions::default(),
+            clearance: 0.01,
+            max_samples: 10_000,
+            rng_seed: 0,
             time_budget: None,
         }
     }
 }
 
+/// How much more clearance the search keeps than the shortcuts ([`PlanOptions::clearance`]): 1.5
+/// cm to 1 cm by default. On the benchmark's Panda, 1.5 / 1 cleared the meshes as often as 2 / 1
+/// and 2 / 2 within a point, and kept paths as short as the tightest (benchmarks, "Spheres and
+/// meshes").
+const SEARCH_CLEARANCE: f32 = 1.5;
+
+/// What the optimizer's draws add to [`PlanOptions::rng_seed`], so its via points and the search's
+/// samples do not follow one sequence.
+const OPTIMIZER_SEED: u64 = 2;
+
+/// Collision samples per span during optimization.
+const SAMPLES_PER_SPAN: usize = 3;
+/// Steps L-BFGS remembers (1 to [`MAX_HISTORY`]).
+const HISTORY: usize = 6;
+/// Largest joint change of a step without history: the first, and any after a reset.
+const INITIAL_STEP: f32 = 0.1;
+/// Weight of squared second differences of control points.
+const ACCELERATION_WEIGHT: f32 = 5.0;
+/// Weight of squared differences of control points (path length).
+const VELOCITY_WEIGHT: f32 = 10.0;
+/// Samples per span splines are checked at, at least: more where samples would lie farther apart
+/// than the shortcuts' resolution.
+const VALIDATE_SUBSTEPS: usize = 8;
+
 impl PlanOptions {
     /// An `Error::Input` naming the first option [`plan`] cannot run with, as the call itself
-    /// returns it, those of its search, shortcuts and goal IK included: for a host to refuse
-    /// options when they are set.
+    /// returns it: for a host to refuse options when they are set.
     pub fn check(&self) -> Result<()> {
-        Robot::check_start_limit_tolerance(self.start_limit_tolerance)?;
+        ensure_input!(
+            self.clearance.is_finite() && self.clearance >= 0.0,
+            "the clearance must be finite and not negative, got {} m",
+            self.clearance
+        );
+        self.collision.check("plan")?;
+        self.settings().check()
+    }
+
+    /// What the planner runs with: these options and the constants they leave out.
+    pub(crate) fn settings(&self) -> PlanSettings {
+        PlanSettings {
+            seeds: self.seeds,
+            control_points: self.control_points,
+            samples_per_span: SAMPLES_PER_SPAN,
+            iterations: self.iterations,
+            history: HISTORY,
+            initial_step: INITIAL_STEP,
+            acceleration_weight: ACCELERATION_WEIGHT,
+            velocity_weight: VELOCITY_WEIGHT,
+            collision: self.collision,
+            validate_substeps: VALIDATE_SUBSTEPS,
+            rng_seed: self.rng_seed.wrapping_add(OPTIMIZER_SEED),
+            rrt: RrtOptions {
+                max_iterations: self.max_samples,
+                rng_seed: self.rng_seed,
+                clearance: self.clearance * SEARCH_CLEARANCE,
+                ..RrtOptions::default()
+            },
+            shortcut: ShortcutOptions {
+                clearance: self.clearance,
+                ..ShortcutOptions::default()
+            },
+            goal_ik: IkSettings::default(),
+            time_budget: self.time_budget,
+        }
+    }
+}
+
+/// What [`plan`] runs with: [`PlanOptions`] and the constants it fills in, which calls inside the
+/// library vary (a repair's optimization, a warm-up's).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PlanSettings {
+    pub(crate) seeds: usize,
+    pub(crate) control_points: usize,
+    pub(crate) samples_per_span: usize,
+    pub(crate) iterations: u32,
+    pub(crate) history: usize,
+    pub(crate) initial_step: f32,
+    pub(crate) acceleration_weight: f32,
+    pub(crate) velocity_weight: f32,
+    pub(crate) collision: CollisionWeights,
+    pub(crate) validate_substeps: usize,
+    /// Seed of the optimization seeds' random via points.
+    pub(crate) rng_seed: u64,
+    /// Searching for each path: RRT-Connect after the straight line.
+    pub(crate) rrt: RrtOptions,
+    /// Shortening and smoothing the path found.
+    pub(crate) shortcut: ShortcutOptions,
+    /// IK for pose goals. Problems it finds no collision-free solution for are solved again with
+    /// four times the seeds, up to sixteen times.
+    pub(crate) goal_ik: IkSettings,
+    pub(crate) time_budget: Option<Duration>,
+}
+
+impl Default for PlanSettings {
+    fn default() -> Self {
+        PlanOptions::default().settings()
+    }
+}
+
+/// Fractions of the L-BFGS direction each line search tries, in order of preference on ties.
+pub(crate) const LINE_SEARCH: [f32; 4] = [1.0, 0.5, 0.25, 0.1];
+/// The most steps L-BFGS can remember.
+pub(crate) const MAX_HISTORY: usize = 8;
+
+impl PlanSettings {
+    /// An `Error::Input` naming the first setting [`plan`] cannot run with: those a caller gives.
+    pub(crate) fn check(&self) -> Result<()> {
         ensure_input!(
             self.seeds
                 .checked_add(1)
@@ -149,44 +220,12 @@ impl PlanOptions {
             self.control_points
         );
         ensure_input!(
-            self.samples_per_span > 0,
-            "need at least one collision sample per span"
-        );
-        ensure_input!(
-            u32::try_from(self.control_points).is_ok()
-                && u32::try_from(self.samples_per_span).is_ok(),
-            "{} control points of {} samples per span are more than a path holds ({})",
+            u32::try_from(self.control_points).is_ok(),
+            "{} control points are more than a path holds ({})",
             self.control_points,
-            self.samples_per_span,
             u32::MAX
         );
-        ensure_input!(
-            (1..=MAX_HISTORY).contains(&self.history),
-            "L-BFGS history must be 1 to {MAX_HISTORY} steps, got {}",
-            self.history
-        );
-        ensure_input!(
-            self.initial_step.is_finite() && self.initial_step > 0.0,
-            "the initial step must be finite and positive, got {}",
-            self.initial_step
-        );
-        ensure_input!(
-            self.acceleration_weight.is_finite() && self.velocity_weight.is_finite(),
-            "the acceleration and velocity weights must be finite, got {} and {}",
-            self.acceleration_weight,
-            self.velocity_weight
-        );
-        self.collision.check("plan")?;
-        self.goal_ik.check_as("goal_ik")?;
-        ensure_input!(
-            device::fits_batch(GOAL_SEED_LIMIT, self.goal_ik.seeds),
-            "goal_ik's {} seeds, tried with up to {GOAL_SEED_LIMIT} times as many, are more than \
-             a batch holds ({})",
-            self.goal_ik.seeds,
-            u32::MAX
-        );
-        self.rrt.check()?;
-        self.shortcut.check()
+        Ok(())
     }
 }
 
@@ -195,7 +234,7 @@ impl PlanOptions {
 /// and six scalars. `None` past half of what a `u32` indexes: the kernels index it by `u32`, and
 /// their loops that step a workgroup at a time end only while their bounds stay that far below
 /// where a counter wraps.
-pub(crate) fn path_state(points: usize, dof: usize, o: &PlanOptions) -> Option<usize> {
+pub(crate) fn path_state(points: usize, dof: usize, o: &PlanSettings) -> Option<usize> {
     let samples = points.checked_sub(3)?.checked_mul(o.samples_per_span)?;
     let per_sample = dof.checked_add(LINE_SEARCH.len())?;
     let vectors = (4 + 2 * o.history).checked_mul(points)?.checked_mul(dof)?;
@@ -235,7 +274,7 @@ pub struct PlanProblem {
     /// Optional per-hand tool frame offset in each hand's IK frame (empty, or one `Option<Pose>`
     /// per hand): for [`Goal::Poses`], each targeted hand's pose targets that offset frame (such
     /// as a held object's frame, a mug's spout or a brush's tip) instead of the hand's IK frame,
-    /// and [`PlanOptions::goal_ik`]'s tolerances are met there. Its steps drive the hand's IK frame
+    /// and IK's default tolerances ([`IkOptions`](crate::IkOptions)) are met there. Its steps drive the hand's IK frame
     /// toward the target moved back by the offset, so where an arm cannot cancel a turn left at the
     /// tool (one of five joints, or with a joint at its limit), a tool pose it can reach may still
     /// be reported unreachable.
@@ -329,9 +368,9 @@ pub enum Goal {
     /// Each hand's pose (see `RobotOptions::ee_links`), or `None` for a hand without one: the
     /// joints only that hand moves stay where `start` has them. `plan` solves IK for them from
     /// `start`, its other seeds drawn around it at spreads growing to the joints' whole ranges
-    /// ([`PlanOptions::goal_ik`], with more seeds where those find nothing collision-free), and the
-    /// path ends at the collision-free solution nearest `start`, up to whole turns, that keeps the
-    /// problem's constraints.
+    /// ([`IkOptions::default`](crate::IkOptions::default)'s seeds, iterations and tolerances, with more seeds where those find
+    /// nothing collision-free), and the path ends at the collision-free solution nearest `start`,
+    /// up to whole turns, that keeps the problem's constraints.
     Poses(Vec<Option<Pose>>),
 }
 
@@ -404,7 +443,7 @@ pub enum PlanFailure {
     },
     /// No configuration IK finds reaches the goal's poses within its tolerances, keeping the
     /// problem's held joints and constraints: they lie beyond the arm's reach or its joint limits,
-    /// or need more seeds or iterations than [`PlanOptions::goal_ik`] gives.
+    /// or need more seeds or iterations than [`IkOptions::default`](crate::IkOptions::default) gives.
     GoalUnreachable {
         /// Each targeted hand as [`ik::IkFailure::Unreachable`] measures it, from the last goal IK
         /// round or its retry. With the collision push on, the retry draws seeds after the start
@@ -416,7 +455,7 @@ pub enum PlanFailure {
         /// measured at the reaching seed nearest the poses in that solve and all read `converged`.
         hands: Vec<HandResidual>,
     },
-    /// The search drew every sample it may ([`RrtOptions::max_iterations`]) without joining the
+    /// The search drew every sample it may ([`PlanOptions::max_samples`]) without joining the
     /// start to the goal: the way is blocked, or too narrow for the samples given.
     NoPath,
     /// A path was found, but no spline along it (fitted, repaired, or with more control points)
@@ -584,19 +623,25 @@ pub fn plan(
     problems: &[PlanProblem],
     o: &PlanOptions,
 ) -> Result<PlanResult> {
+    o.check()?;
+    plan_with(device, worlds, problems, &o.settings())
+}
+
+/// [`plan`] with the settings `o` fills in, the constants a caller cannot change among them.
+pub(crate) fn plan_with(
+    device: &Device,
+    worlds: &Worlds,
+    problems: &[PlanProblem],
+    o: &PlanSettings,
+) -> Result<PlanResult> {
     // A budget past what the clock counts is no deadline.
     let deadline = o
         .time_budget
         .and_then(|budget| Instant::now().checked_add(budget));
     let robot = device.robot();
-    let mut corrected = robot.correct_starts(
-        problems,
-        o.start_limit_tolerance,
-        "problem",
-        |p| &p.start,
-        |p| &mut p.start,
-    )?;
-    // When `start_limit_tolerance` clamped a held joint in `start`, a joint goal copied from the
+    let mut corrected =
+        robot.correct_starts(problems, "problem", |p| &p.start, |p| &mut p.start)?;
+    // When `RobotOptions::limit_tolerance` clamped a held joint in `start`, a joint goal copied from the
     // raw `start` carries that same out-of-limit value on the held joint: clamp it to match.
     if let Cow::Owned(ref mut probs) = corrected {
         let n = robot.dof();
@@ -695,7 +740,7 @@ struct Resolved {
 }
 
 /// Each round of goal IK that leaves problems without a collision-free solution solves those again
-/// with four times the seeds, up to sixteen times `PlanOptions::goal_ik`'s.
+/// with four times the seeds, up to sixteen times `IkOptions::default`'s.
 const GOAL_SEED_GROWTH: usize = 4;
 const GOAL_SEED_LIMIT: usize = 16;
 
@@ -710,7 +755,7 @@ fn resolve(
     device: &Device,
     worlds: &Worlds,
     problems: &[PlanProblem],
-    o: &PlanOptions,
+    o: &PlanSettings,
     deadline: Option<Instant>,
 ) -> Result<Resolved> {
     let robot = device.robot();
@@ -723,7 +768,7 @@ fn resolve(
         .collect();
     let mut seeds = o.goal_ik.seeds;
     while !open.is_empty() {
-        let ik_options = IkOptions { seeds, ..o.goal_ik };
+        let ik_options = IkSettings { seeds, ..o.goal_ik };
         let ik_problems: Vec<IkProblem> = open
             .iter()
             .map(|&pi| {
@@ -813,9 +858,8 @@ fn accept_goal(robot: &Robot, p: &mut PlanProblem, solved: &IkResult, k: usize) 
 }
 
 /// Whether `problems` and `o` can be planned for `robot` in `worlds`.
-fn check(robot: &Robot, worlds: &Worlds, problems: &[PlanProblem], o: &PlanOptions) -> Result<()> {
+fn check(robot: &Robot, worlds: &Worlds, problems: &[PlanProblem], o: &PlanSettings) -> Result<()> {
     let n = robot.dof();
-    o.check()?;
     // `o.check` has passed: neither product of the options alone overflows.
     ensure_input!(
         device::fits_batch(problems.len(), o.seeds + 1),
@@ -944,7 +988,7 @@ fn planned(
     device: &Device,
     worlds: &Worlds,
     problems: &[PlanProblem],
-    o: &PlanOptions,
+    o: &PlanSettings,
     deadline: Option<Instant>,
 ) -> Result<PlanResult> {
     let robot = device.robot();
@@ -1094,7 +1138,7 @@ const KEEP_ITERATIONS: usize = 500;
 struct Planning<'call> {
     robot: &'call Robot,
     problem: &'call PlanProblem,
-    o: &'call PlanOptions,
+    o: &'call PlanSettings,
     phase: Phase<'call>,
     /// The shortest valid spline and its length.
     chosen: Option<(Vec<f32>, f32)>,
@@ -1146,7 +1190,7 @@ impl<'call> Planning<'call> {
     fn new(
         robot: &'call Robot,
         problem: &'call PlanProblem,
-        o: &'call PlanOptions,
+        o: &'call PlanSettings,
         ahead: Arc<Ahead>,
     ) -> Self {
         let phase = searching(robot, problem, o, Sampling::NearLine, &ahead);
@@ -1187,7 +1231,7 @@ impl<'call> Planning<'call> {
 fn searching<'call>(
     robot: &'call Robot,
     problem: &PlanProblem,
-    o: &'call PlanOptions,
+    o: &'call PlanSettings,
     sampling: Sampling,
     ahead: &Arc<Ahead>,
 ) -> Phase<'call> {
@@ -1238,7 +1282,7 @@ fn search_goals(robot: &Robot, problem: &PlanProblem) -> Vec<Vec<f32>> {
 fn next_fit(
     robot: &Robot,
     problem: &PlanProblem,
-    o: &PlanOptions,
+    o: &PlanSettings,
     fit: &mut Fitting,
     buffer: &mut Vec<f32>,
 ) -> Option<EdgeQuery> {
@@ -1768,14 +1812,14 @@ impl Search for Planning<'_> {
 const REPAIR_ITERATIONS: u32 = 10;
 
 /// Repairs weigh smoothness over length and keep a 2 cm margin whatever the options say: their
-/// job is a spline clear of the obstacles, which `PlanOptions`' weights for shortening seeds solve
+/// job is a spline clear of the obstacles, which the weights for shortening seeds solve
 /// fewer of.
-fn repairing(o: &PlanOptions) -> PlanOptions {
+fn repairing(o: &PlanSettings) -> PlanSettings {
     let collision = CollisionWeights {
         margin: 0.02,
         ..o.collision
     };
-    PlanOptions {
+    PlanSettings {
         iterations: REPAIR_ITERATIONS,
         acceleration_weight: 50.0,
         velocity_weight: 2.0,
@@ -1798,7 +1842,7 @@ fn optimize(
     problems: &[PlanProblem],
     result: &mut PlanResult,
     searched: &[Option<Vec<f32>>],
-    o: &PlanOptions,
+    o: &PlanSettings,
     deadline: Option<Instant>,
 ) -> Result<()> {
     let robot = device.robot();
@@ -1885,7 +1929,7 @@ fn validate(
     paths: &JointPaths,
     item_world: &[WorldId],
     item_bounds: &[Option<Arc<Region>>],
-    o: &PlanOptions,
+    o: &PlanSettings,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
     let (n, items) = (paths.dof, paths.len());
     let k = o.validate_substeps.max(1);
@@ -2279,9 +2323,12 @@ fn seed_path(
 mod tests {
     use std::collections::HashMap;
 
+    use glam::{Quat, Vec3};
+
     use super::*;
     use crate::robot::RobotOptions;
     use crate::types::ObstacleId;
+    use crate::{Obstacle, World};
 
     /// The control points pass through the ends and every pinned waypoint, and with every
     /// waypoint pinned the curve runs along the path; without pins they spread evenly along it.
@@ -2417,7 +2464,7 @@ mod tests {
             ..HandConstraint::new(Hand(0), robot.ee_pose(&start, Hand(0)))
         };
         let bounds = Some(Arc::new(Region::new(&robot, &[level])));
-        let o = PlanOptions::default();
+        let o = PlanSettings::default();
         let (free, _) = validate(&device, &worlds, &paths, &[WorldId(0)], &[None], &o).unwrap();
         let (kept, _) = validate(&device, &worlds, &paths, &[WorldId(0)], &[bounds], &o).unwrap();
         assert!(free[0] >= 0.0, "the path is clear of the world");
@@ -2493,7 +2540,7 @@ mod tests {
                 }
             }
         }
-        let o = PlanOptions::default();
+        let o = PlanSettings::default();
         let (clear, _) = validate(
             &device,
             &worlds,
@@ -2536,9 +2583,9 @@ mod tests {
         let (n, start) = (robot.dof(), robot.default_q().to_vec());
         let mut goal = start.clone();
         goal[0] += 1.0;
-        let o = PlanOptions {
+        let o = PlanSettings {
             seeds: 2,
-            ..PlanOptions::default()
+            ..PlanSettings::default()
         };
         let straight = |points: usize| {
             let mut path = vec![0.0; points * n];
@@ -2635,7 +2682,7 @@ mod tests {
             .collect();
         let (start, goal) = (path[..n].to_vec(), path[path.len() - n..].to_vec());
         let problem = PlanProblem::new(start, goal);
-        let o = PlanOptions::default();
+        let o = PlanSettings::default();
         let keep = Arc::new(Keep {
             clearance: 0.0,
             apart: 0.0,
@@ -2894,6 +2941,153 @@ mod tests {
                 &robot, &problem, &spline, /* thorough */ true, &mut timed
             ),
             "the first pass's verdict was kept for the second"
+        );
+    }
+
+    /// The Panda as the examples load it: its hand `ee_link`, its fingers held open 8 cm apart, at
+    /// its ready pose, on its shipped spheres.
+    fn panda() -> Robot {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/franka");
+        let ready = [0.0, -1.3, 0.0, -2.5, 0.0, 1.5, 0.8].iter().enumerate();
+        let options = RobotOptions {
+            ee_links: vec!["ee_link".into()],
+            lock_joints: HashMap::from(
+                ["panda_finger_joint1", "panda_finger_joint2"].map(|j| (j.into(), 0.04)),
+            ),
+            default_q: ready
+                .map(|(k, &q)| (format!("panda_joint{}", k + 1), q))
+                .collect(),
+            collision_model: Some(
+                crate::CollisionModel::load(format!("{dir}/panda_collision.json")).unwrap(),
+            ),
+            ..Default::default()
+        };
+        Robot::load(format!("{dir}/franka_panda.urdf"), &options).unwrap()
+    }
+
+    /// The hand pointing down, `position` in front of the robot.
+    fn down(position: Vec3) -> Pose {
+        Pose::new(position, Quat::from_rotation_x(std::f32::consts::PI))
+    }
+
+    /// Joint-space distance.
+    fn apart(a: &[f32], b: &[f32]) -> f32 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).powi(2))
+            .sum::<f32>()
+            .sqrt()
+    }
+
+    /// Each joint of `q` at its value nearest `from` among whole turns within its limits.
+    fn nearest_turn(robot: &Robot, from: &[f32], q: &[f32]) -> Vec<f32> {
+        let turns = |j: usize| (-2..=2).map(move |k| q[j] + k as f32 * std::f32::consts::TAU);
+        (0..q.len())
+            .map(|j| {
+                let within = turns(j).filter(|v| (robot.lower()[j]..=robot.upper()[j]).contains(v));
+                within
+                    .min_by(|a, b| (a - from[j]).abs().total_cmp(&(b - from[j]).abs()))
+                    .unwrap_or(q[j])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sixteen_times_the_seeds_solve_what_four_times_miss() {
+        // One seed of ten iterations, then four, then sixteen: only the last reaches this pose.
+        let robot = panda();
+        let device = Device::cpu(&robot).unwrap();
+        let worlds = device.upload(&[World::default()]).unwrap();
+        let start = robot.default_q().to_vec();
+        let target = down(Vec3::new(-0.3, -0.28, 0.39));
+        let few = IkSettings {
+            seeds: 1,
+            iterations: 10,
+            ..IkSettings::default()
+        };
+        let solves = |seeds: usize| {
+            let problem = IkProblem {
+                seed: Some(start.clone()),
+                ..IkProblem::new(target)
+            };
+            let o = IkSettings { seeds, ..few };
+            let ik = ik::solve_with(&device, &worlds, &[problem], &o).unwrap();
+            ik.at(0).is_some()
+        };
+        assert!(
+            !solves(4) && solves(16),
+            "four times the seeds miss, sixteen reach"
+        );
+        let o = PlanSettings {
+            goal_ik: few,
+            ..PlanSettings::default()
+        };
+        let problem = PlanProblem::new(start.clone(), target);
+        let result = plan_with(&device, &worlds, &[problem], &o).unwrap();
+        assert!(result.at(0).is_ok(), "{:?}", result.at(0).err());
+    }
+
+    #[test]
+    fn a_pose_goal_ends_at_the_nearest_turn_of_its_solutions() {
+        // The UR5e's joints span two turns, and the path ends at a solution's nearest turn: the
+        // solution nearest the start counts there, not where IK left it. With two seeds, goal IK's
+        // second spans the joints' whole ranges, drawn as `solve_ik` draws it, so `solve_ik` shows the
+        // two solutions `plan` chooses between: the start's is nearer as IK leaves them, the other's
+        // nearer turned.
+        let robot = Robot::load(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/ur5e/ur_description/urdf/ur5e.urdf"
+            ),
+            &RobotOptions::default(),
+        )
+        .unwrap();
+        let device = Device::cpu(&robot).unwrap();
+        let table = Obstacle::cuboid(Vec3::new(0.0, 0.0, -0.02), Vec3::new(1.0, 1.0, 0.02));
+        let worlds = device.upload(&[World::new(vec![table])]).unwrap();
+        let start = robot.default_q().to_vec();
+        let target = down(Vec3::new(0.3, -0.3, 0.2));
+        let o = PlanSettings {
+            goal_ik: IkSettings {
+                seeds: 2,
+                rng_seed: 18,
+                ..IkSettings::default()
+            },
+            ..PlanSettings::default()
+        };
+        let problem = IkProblem {
+            seed: Some(start.clone()),
+            ..IkProblem::new(target)
+        };
+        let ik = ik::solve_with(&device, &worlds, &[problem], &o.goal_ik).unwrap();
+        let seeds: Vec<_> = ik.seeds(0).collect();
+        assert!(
+            seeds.iter().all(|seed| seed.success),
+            "both seeds reach the pose"
+        );
+        let turned = |q: &[f32]| apart(&nearest_turn(&robot, &start, q), &start);
+        let (raw, at_turns) = (
+            [0, 1].map(|i| apart(seeds[i].q, &start)),
+            [0, 1].map(|i| turned(seeds[i].q)),
+        );
+        assert!(
+            raw[0] < raw[1] && at_turns[1] < at_turns[0],
+            "the start's solution is nearer as IK leaves it ({raw:?} rad), the other turned \
+             ({at_turns:?} rad)"
+        );
+        let result = plan_with(
+            &device,
+            &worlds,
+            &[PlanProblem::new(start.clone(), target)],
+            &o,
+        );
+        let path = result.unwrap().at(0).unwrap().path.to_vec();
+        let end = &path[path.len() - robot.dof()..];
+        let ends = apart(end, &start);
+        assert!(
+            (ends - at_turns[1]).abs() < 1e-4,
+            "ends {ends} rad away, against {}",
+            at_turns[1]
         );
     }
 }

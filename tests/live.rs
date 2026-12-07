@@ -18,9 +18,9 @@ use batchplan::rng::Rng;
 use batchplan::{
     AttachedObject, CollisionModel, CollisionWeights, Contact, Device, Error, FollowStatus,
     Follower, FollowerOptions, Hand, HandConstraint, HandSpeed, Held, JointState, Keeps, Obstacle,
-    ObstacleId, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, RobotPart, RrtOptions,
-    SdfGrid, ServoOptions, ServoStatus, Shape, SphereOptions, ToolPath, ToolPathOptions,
-    Trajectory, World, WorldId, WorldPart, Worlds,
+    ObstacleId, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, RobotPart, SdfGrid,
+    ServoOptions, ServoStatus, Shape, SphereOptions, ToolPath, ToolPathOptions, Trajectory, World,
+    WorldId, WorldPart, Worlds,
 };
 
 const DT: f32 = 0.02;
@@ -30,6 +30,9 @@ const FROM: [f32; 7] = [-1.2, -0.6, 0.0, -2.2, 0.0, 1.6, 0.8];
 const TO: [f32; 7] = [1.2, -0.4, 0.3, -2.0, 0.3, 1.9, 0.5];
 
 /// Options of a follower that replans, for the trajectories from `plan` these tests follow.
+/// The clearance a servo slows for (meters), where the hand would come to rest.
+const SLOW_WITHIN: f32 = 0.02;
+
 fn replans() -> FollowerOptions {
     FollowerOptions {
         keeps: Keeps::Goal,
@@ -341,7 +344,7 @@ fn servo_toward_a_wall(robot: &Robot) {
             let named = matches!(
                 contacts.first(),
                 Some(Contact::World { part: RobotPart::Link(link), against: WorldPart::Obstacle(ObstacleId(0)), distance })
-                    if link.starts_with("panda_") && *distance < o.slow_within
+                    if link.starts_with("panda_") && *distance < SLOW_WITHIN
             );
             assert!(named, "step {k}, {status:?}: {contacts:?}");
         } else {
@@ -361,7 +364,7 @@ fn servo_toward_a_wall(robot: &Robot) {
             )
             .unwrap();
         let step = batchplan::servo(&device, &worlds, WorldId(0), &state, hand, &o).unwrap();
-        if e.world_clearance[0] < o.slow_within {
+        if e.world_clearance[0] < SLOW_WITHIN {
             near += 1;
             assert_eq!(step.status, ServoStatus::Normal);
             assert!(step.contacts.is_empty(), "{:?}", step.contacts);
@@ -707,7 +710,7 @@ fn a_step_slowed_for_an_obstacle_lists_it_and_not_the_robots_own_links() {
     for _ in 0..4000 {
         let q = common::random_q(&robot, &mut rng);
         let near = device
-            .contacts(&free, &[WorldId(0)], &q, o.slow_within, &[])
+            .contacts(&free, &[WorldId(0)], &q, SLOW_WITHIN, &[])
             .unwrap()
             .remove(0);
         let apart = |c: &Contact| own(c) && c.distance() > 0.004;
@@ -732,7 +735,7 @@ fn a_step_slowed_for_an_obstacle_lists_it_and_not_the_robots_own_links() {
             let step = batchplan::servo(&device, &worlds, WorldId(0), &state, target, &o).unwrap();
             if matches!(step.status, ServoStatus::Slowing { .. }) {
                 let at = device
-                    .contacts(&worlds, &[WorldId(0)], &state.position, o.slow_within, &[])
+                    .contacts(&worlds, &[WorldId(0)], &state.position, SLOW_WITHIN, &[])
                     .unwrap();
                 exercised |= at[0].iter().any(own);
                 slowing.push(step.contacts.clone());
@@ -2190,25 +2193,6 @@ fn non_finite_and_degenerate_inputs_are_errors() {
             early
         )));
     }
-    // Options `plan` refuses would fail the first replan, with the robot moving.
-    let defaults = PlanOptions::default();
-    let unplannable = FollowerOptions {
-        plan: PlanOptions {
-            rrt: RrtOptions {
-                resolution: 0.0,
-                ..defaults.rrt
-            },
-            ..defaults
-        },
-        ..replans()
-    };
-    assert!(input(Follower::try_new(
-        &robot,
-        WorldId(0),
-        trajectory.clone(),
-        0.0,
-        unplannable
-    )));
     // Infinitely far apart, the first check would come at no time at all.
     let sparse = FollowerOptions {
         check_every: f32::INFINITY,
@@ -2268,18 +2252,6 @@ fn non_finite_and_degenerate_inputs_are_errors() {
     assert!(input(servo(&state, hand, &forever)));
     let backward = ServoOptions { linear: -0.1, ..o };
     assert!(input(servo(&state, hand, &backward)));
-    // A distance to slow within that is not a number never slows; any distance, always.
-    let unsure = ServoOptions {
-        slow_within: f32::NAN,
-        ..o
-    };
-    let err = servo(&state, hand, &unsure).unwrap_err().to_string();
-    assert!(err.contains("servo needs slow_within"), "{err}");
-    let wary = ServoOptions {
-        slow_within: f32::INFINITY,
-        ..o
-    };
-    servo(&state, hand, &wary).expect("slowing for obstacles at any distance");
 }
 
 /// The gripper's tilt from straight down at `q`.

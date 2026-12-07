@@ -16,6 +16,13 @@ use batchplan::{
 };
 use glam::{EulerRot, Quat, Vec2, Vec3};
 
+/// The smoothness cost trajectory optimization lowers beside the collision cost, as `plan` weighs
+/// it: its samples per span, and the weights of control points' squared differences (length) and
+/// second differences.
+const SAMPLES_PER_SPAN: usize = 3;
+const VELOCITY_WEIGHT: f32 = 10.0;
+const ACCELERATION_WEIGHT: f32 = 5.0;
+
 fn setup() -> Option<(Robot, Device, Device)> {
     let robot = common::panda().unwrap();
     match common::gpu(&robot) {
@@ -535,16 +542,15 @@ fn ik_lanes_step_as_one_configuration() {
     let n = robot.dof();
     let scene = worlds(8, 4);
     let few = ik_problems(&scene, 5);
-    // The same problems again and again, and half of each one's seeds kept after a short
-    // screening: neither the screening (65,536 seeds) nor the seeds that go on (32,768) are few
-    // enough for lanes, which up to 4,096 configurations get, and the seeds that go on have most
-    // of their way to go, in lanes where there are few. An odd count of steps after the
-    // screening: configurations taken from the neighbouring seed's lanes and back would cancel
-    // over an even one.
+    // The same problems again and again, and half of each one's seeds kept after the screening's 8
+    // steps: neither the screening (65,536 seeds) nor the seeds that go on (32,768) are few enough
+    // for lanes, which up to 4,096 configurations get, and the seeds that go on have most of their
+    // way to go, in lanes where there are few. An odd count of steps after the screening:
+    // configurations taken from the neighbouring seed's lanes and back would cancel over an even
+    // one.
     let many: Vec<IkProblem> = few.iter().cycle().take(1024).cloned().collect();
     let o = IkOptions {
         iterations: 31,
-        screening: 2,
         kept: 32,
         ..IkOptions::default()
     };
@@ -558,12 +564,9 @@ fn ik_lanes_step_as_one_configuration() {
         (0..n).map(|j| (a[j] - b[j]).abs()).fold(0.0, f32::max)
     };
     // The push away from obstacles moved some of them: without it the lanes would have nothing to
-    // split.
-    let unpushed = IkOptions {
-        collision_step: 0.0,
-        ..o
-    };
-    let plain = batchplan::solve_ik(&gpu, &on_gpu, &few, &unpushed).unwrap();
+    // split. Without the obstacles, nothing pushes them away from these.
+    let empty = gpu.upload(&vec![World::default(); scene.len()]).unwrap();
+    let plain = batchplan::solve_ik(&gpu, &empty, &few, &o).unwrap();
     let plain = every_seed(&plain);
     let pushed = (0..seeds).filter(|&i| laned[i].q != plain[i].q).count();
     let together = (0..seeds).filter(|&i| apart(i) < 1e-2).count();
@@ -593,7 +596,7 @@ fn ik_seeds_past_a_chunk_reach_their_own_targets() {
     let o = IkOptions {
         seeds: 4000,
         iterations: 10,
-        screening: 0,
+        kept: 4000,
         ..Default::default()
     };
     assert!(
@@ -634,10 +637,8 @@ fn ik_screens_whole_problems_past_a_chunk() {
         iterations: 10,
         ..Default::default()
     };
-    assert!(
-        o.screening > 0 && o.screening < o.iterations && o.kept < o.seeds,
-        "nothing is screened"
-    );
+    // The first 8 steps screen.
+    assert!(8 < o.iterations && o.kept < o.seeds, "nothing is screened");
     assert!(
         problems.len() * o.seeds > 2 * 65_536 && 65_536 % o.seeds != 0,
         "chunks of 65,536 seeds would not split a problem"
@@ -645,8 +646,8 @@ fn ik_screens_whole_problems_past_a_chunk() {
     let on_gpu = gpu.upload(&scene).unwrap();
     let solve = |o: &IkOptions| batchplan::solve_ik(&gpu, &on_gpu, &problems, o).unwrap();
     let screened = solve(&IkOptions {
-        iterations: o.screening,
-        screening: 0,
+        iterations: 8,
+        kept: o.seeds,
         ..o
     });
     let staged = solve(&o);
@@ -882,7 +883,6 @@ fn ik_errors_at_tools_match_cpu() {
     let scene = worlds(16, 8);
     let still = IkOptions {
         iterations: 0,
-        screening: 0,
         ..IkOptions::default()
     };
     let cases = robots.iter().flat_map(|r| [(r, moved), (r, turned)]);
@@ -999,7 +999,8 @@ fn gpu_plans_are_collision_free_under_cpu_check() {
 
     // Independent check: the CPU model on the timed trajectory, sampled 4x denser per span than
     // the planner's validation.
-    let per_span = (o.validate_substeps * 4) as f32;
+    // `plan` checks at least 8 samples a span.
+    let per_span = (8 * 4) as f32;
     let (mut dense, mut dense_world) = (vec![], vec![]);
     let planned = (plan_problems.iter().zip(result.iter()))
         .filter_map(|(prob, answer)| Some((prob, answer.ok()?.path)));
@@ -1402,7 +1403,7 @@ fn costs_after_optimizing(
             seeds: 8,
             ..Default::default()
         };
-        let (points, k) = (o.control_points, o.samples_per_span);
+        let (points, k) = (o.control_points, SAMPLES_PER_SPAN);
         // Each path's world, as `back_to_back` lays out each problem's seeds.
         let path_world: Vec<WorldId> = (problems.iter())
             .flat_map(|p| std::iter::repeat_n(p.world, 1 + o.seeds))
@@ -1423,11 +1424,11 @@ fn costs_after_optimizing(
                     let p = |t: usize, j: usize| f64::from(cp[t * n + j]);
                     for j in 0..n {
                         smooth += (0..points - 1)
-                            .map(|t| f64::from(o.velocity_weight) * (p(t + 1, j) - p(t, j)).powi(2))
+                            .map(|t| f64::from(VELOCITY_WEIGHT) * (p(t + 1, j) - p(t, j)).powi(2))
                             .sum::<f64>();
                         smooth += (1..points - 1)
                             .map(|t| {
-                                f64::from(o.acceleration_weight)
+                                f64::from(ACCELERATION_WEIGHT)
                                     * (p(t + 1, j) - 2.0 * p(t, j) + p(t - 1, j)).powi(2)
                             })
                             .sum::<f64>();
@@ -1951,7 +1952,6 @@ fn clustered_links_match_all_pairs_and_cpu() {
         seeds: 1,
         kept: 1,
         iterations: 1,
-        screening: 0,
         ..IkOptions::default()
     };
     let step_c = batchplan::solve_ik(&base_cpu, &on_cpu, &steps, &one).unwrap();

@@ -38,7 +38,7 @@ pub struct RestProblem {
     /// Where the caller would have it set down, if it rests near there: a point in the surface's
     /// frame, as the middle of a plate or where an agent pointed; its height is not read. Within
     /// [`RestOptions::spacing`] of it, seen from above, and over the support, the object is also
-    /// set down a cell ([`RestOptions::touching`]) apart, 77 more spots at the defaults. With
+    /// set down a cell (2 mm) apart, 77 more spots at the defaults. With
     /// [`RestOptions::look_closer`], rests look closer about the place nearest it where the object
     /// nearly rests, and [`falls_into`](crate::falls_into) about the point itself. The rests and
     /// falls come nearest it first, in x and y, each costing that distance ([`Rest::cost`],
@@ -73,33 +73,15 @@ pub struct RestOptions {
     /// How far apart the spots its middle is set down over lie, seen from above (meters): 1 cm,
     /// the step of Wang and Hauser's search.
     pub spacing: f32,
-    /// How near under the object a support point counts as touching it (meters): 2 mm, a depth
-    /// camera's noise under a meter, so a flat bottom on a measured table touches it across. The
-    /// support is read in cells this wide, each with its highest point; a support of more than
-    /// four million of them is an input error that asks for a wider one.
-    pub touching: f32,
-    /// How far every point that is not the support's stays from the object (meters): 1 cm, twice
-    /// the 5 mm a held object's spheres reach past it by default ([`Held::spheres`]), so that
-    /// [`place`](crate::place) checks it clear where it was found clear.
-    /// [`falls_into`](crate::falls_into) keeps it where it lets go of the object, over the rim
-    /// and from every point around it there, the support's too; where the object lands is the
-    /// object's own.
-    ///
-    /// [`Held::spheres`]: crate::Held::spheres
-    pub clearance: f32,
     /// How far the object's weight must be able to tip, any way, with its contacts still holding
     /// it (radians), in [0, π/2): 5°, chosen so that a nudge as the hand opens neither topples it
     /// nor starts it sliding. A tall object needs its centre of mass farther in than a flat one,
     /// and a slope holds an object only this far short of the friction's angle.
     pub tipping: f32,
-    /// The friction between the object and what it rests on: 0.5, as
-    /// [`GripperCalibration::friction`](crate::GripperCalibration::friction). A slope steeper than
-    /// `atan(friction)` (27°) less `tipping` holds the object only against a stop below it.
-    pub friction: f32,
     /// Whether a rest narrower than the spots are apart is looked for closer about one place a
     /// turn: true; `false` tries the spots alone. Of the spots where the object nearly rests at a
     /// turn (held as set down and not rolled, but not with its weight tipped by `tipping`), the one
-    /// nearest [`RestProblem::near`] has the spots a cell (`touching`) apart within `spacing` of it
+    /// nearest [`RestProblem::near`] has the spots a cell (2 mm) apart within `spacing` of it
     /// tried too, at every turn; without `near`, the one nearest the middle of the support, only
     /// where no spot rests at any turn, so a search that finds rests costs nothing more. One place
     /// is looked at, not every place: a strip narrower than the spacing, as an upright bottle's
@@ -114,15 +96,29 @@ pub struct RestOptions {
     pub seen_from_above_holds: bool,
 }
 
+/// How near under the object a support point counts as touching it (meters): a depth camera's
+/// noise under a meter, so a flat bottom on a measured table touches it across. The support is read
+/// in cells this wide, each with its highest point; a support of more than four million of them is
+/// an input error.
+pub(super) const TOUCHING: f32 = 0.002;
+/// How far every point that is not the support's stays from the object (meters): twice the 5 mm a
+/// held object's spheres reach past it by default ([`Held::spheres`](crate::Held::spheres)), so
+/// that [`place`](crate::place) checks it clear where it was found clear.
+/// [`falls_into`](crate::falls_into) keeps it where it lets go of the object, over the rim and from
+/// every point around it there, the support's too; where the object lands is the object's own.
+pub(super) const CLEARANCE: f32 = 0.01;
+/// The friction between the object and what it rests on, as
+/// [`GripperCalibration::friction`](crate::GripperCalibration::friction) is by default. A slope
+/// steeper than `atan(friction)` (27°) less `tipping` holds the object only against a stop below
+/// it.
+const FRICTION: f32 = 0.5;
+
 impl Default for RestOptions {
     fn default() -> Self {
         Self {
             turns: 8,
             spacing: 0.01,
-            touching: 0.002,
-            clearance: 0.01,
             tipping: 5f32.to_radians(),
-            friction: 0.5,
             look_closer: true,
             seen_from_above_holds: true,
         }
@@ -172,11 +168,11 @@ const SPREAD: usize = 1024;
 
 /// Rests of each of `problems`, in their order: poses of the problem's object where it rests on its
 /// surface's `object` points, the support it may touch (empty: every point is), clear of every
-/// other point by [`RestOptions::clearance`] and under none: what is under a point that is not
+/// other point by 1 cm and under none: what is under a point that is not
 /// the support's is taken as solid too, so nothing rests under a shelf that is not flagged, however
 /// high it is.
 ///
-/// The support is read from above, as a height in each cell [`RestOptions::touching`] wide: what
+/// The support is read from above, as a height in each cell 2 mm wide: what
 /// is under a cell's highest point is taken as solid, so a support point whose normal faces down,
 /// as a shelf seen from below, holds nothing up (with [`RestOptions::seen_from_above_holds`],
 /// only where it was not seen from above), and a cell no point lies in is empty space: a floor no
@@ -187,7 +183,7 @@ const SPREAD: usize = 1024;
 /// by `tipping` any way. It rests as it is set down: it is not tipped or slid to where it would
 /// come to rest, so on a slope it needs the `rotation` that lies flat on it. A can or a capsule
 /// laid on its side is the one thing that moves: where it is not held it rolls, up to half the
-/// spots' spacing and `touching` more, to where it lies lowest, as into the cradle between two
+/// spots' spacing and 2 mm more, to where it lies lowest, as into the cradle between two
 /// bars or down to a lip, and rests there if that holds it.
 ///
 /// A rest narrower than the spots are apart is found where the problem says where it would have
@@ -254,19 +250,10 @@ impl Read {
             o.turns > 0
                 && o.spacing > 0.0
                 && o.spacing.is_finite()
-                && o.touching > 0.0
-                && o.touching.is_finite()
-                && o.clearance >= 0.0
-                && o.clearance.is_finite()
-                && (0.0..FRAC_PI_2).contains(&o.tipping)
-                && o.friction >= 0.0
-                && o.friction.is_finite(),
-            "rests need a turn, a finite positive spacing and touching, a finite clearance and friction of at least 0 and a tipping angle in [0, pi/2), got {}, {} m, {} m, {} m, {} and {} rad",
+                && (0.0..FRAC_PI_2).contains(&o.tipping),
+            "rests need a turn, a finite positive spacing and a tipping angle in [0, pi/2), got {}, {} m and {} rad",
             o.turns,
             o.spacing,
-            o.touching,
-            o.clearance,
-            o.friction,
             o.tipping
         );
         let mut spots = Vec::with_capacity(surfaces.len());
@@ -328,7 +315,7 @@ impl Read {
                 ensure_input!(
                     count <= MOST_SPOTS as f32,
                     "problem {i}: {count} spots {} m apart within {} m of the point to rest near, more than {MOST_SPOTS}; space the spots nearer",
-                    o.touching,
+                    TOUCHING,
                     o.spacing
                 );
             }
@@ -338,14 +325,14 @@ impl Read {
         let mut margins = Vec::with_capacity(surfaces.len());
         for (i, spots) in spots.iter().enumerate() {
             let on = problems.iter().filter(|p| p.surface == i);
-            let grown = on.map(|p| Shape::of(&p.object).grown(o.clearance).radius());
-            let margin = grown.reduce(f32::max).map(|reach| reach + o.touching);
+            let grown = on.map(|p| Shape::of(&p.object).grown(CLEARANCE).radius());
+            let margin = grown.reduce(f32::max).map(|reach| reach + TOUCHING);
             if let (Some(spots), Some(margin)) = (spots, margin) {
-                let cells = Field::cells(spots.lower, spots.upper, o.touching, margin);
+                let cells = Field::cells(spots.lower, spots.upper, TOUCHING, margin);
                 ensure_input!(
                     cells <= field::MOST_CELLS,
                     "surface {i}: {cells} cells {} m wide over its support and the {margin} m around it that its objects reach, more than {}; read it in wider cells",
-                    o.touching,
+                    TOUCHING,
                     field::MOST_CELLS
                 );
             }
@@ -364,9 +351,9 @@ impl Read {
                 // A copy each way: chosen inside the loop over every point, the option cost
                 // reading a surface without it a percent.
                 let field = if o.seen_from_above_holds {
-                    Field::new::<true>(s, lower, upper, o.touching, margin)
+                    Field::new::<true>(s, lower, upper, TOUCHING, margin)
                 } else {
-                    Field::new::<false>(s, lower, upper, o.touching, margin)
+                    Field::new::<false>(s, lower, upper, TOUCHING, margin)
                 };
                 Some(Seen { field, spots })
             })
@@ -438,7 +425,7 @@ impl Closer {
     /// Along x and along y, the spots about `near` that lie within the spacing of it and over
     /// the support of `spots`, where alone a rest's middle can be.
     fn about(near: Vec2, spots: &Spots, o: &RestOptions) -> [Self; 2] {
-        let cell = o.touching;
+        let cell = TOUCHING;
         let first = ((spots.lower - near).max(Vec2::splat(-o.spacing)) / cell).ceil();
         let last = ((spots.upper - near).min(Vec2::splat(o.spacing)) / cell).floor();
         let along = |axis: usize| Self {
@@ -536,11 +523,11 @@ impl Setting<'_> {
             s.center = center;
         }
         s.touch
-            .contacts(self.field, object, center, o.touching, &mut s.contacts);
+            .contacts(self.field, object, center, TOUCHING, &mut s.contacts);
         let size = self.shape.radius();
         match s
             .statics
-            .holds::<WHY>(&s.contacts, center, size, o.tipping, o.friction)
+            .holds::<WHY>(&s.contacts, center, size, o.tipping, FRICTION)
         {
             Holding::By(tipping) => {
                 if WHY {
@@ -584,7 +571,7 @@ impl Setting<'_> {
         // a cradle lie within `touching` under it unless they stand steeper than 83 degrees.
         // Half the spacing on and `touching` more, so that a place midway between two spots is
         // in reach of both.
-        let (far, fine) = (0.5 * o.spacing + o.touching, o.touching / 16.0);
+        let (far, fine) = (0.5 * o.spacing + TOUCHING, TOUCHING / 16.0);
         let ratio = 0.618_034f32;
         let rounds = ((far / fine).ln() / -ratio.ln()).ceil().max(0.0) as usize;
         let (mut from, mut to) = (0.0, far);
@@ -624,7 +611,7 @@ fn on(p: &RestProblem, seen: &Seen, o: &RestOptions) -> Vec<Rest> {
         // grid's spot and a closer one, within half of that, so that a closer spot a cell from
         // a grid's is a place of its own. Those kept, by the cell that wide they are in, each
         // with whether it rolled and whether it is of the closer spots.
-        let one = o.touching.min(0.5 * o.spacing);
+        let one = TOUCHING.min(0.5 * o.spacing);
         let mut cells: HashMap<[i32; 3], Vec<(Vec3, bool, bool)>> = HashMap::new();
         for (k, outcome) in found.into_iter().enumerate() {
             let Outcome::Rests(rest, rolled) = outcome else {
@@ -825,7 +812,7 @@ impl<'a> Problem<'a> {
         let setting = Setting {
             field: &seen.field,
             shape,
-            grown: shape.grown(o.clearance),
+            grown: shape.grown(CLEARANCE),
             o,
         };
         let (turns, first) = turns(shape, p.rotation, o);
@@ -836,7 +823,7 @@ impl<'a> Problem<'a> {
             for j in 0..rows.count {
                 for i in 0..across.count {
                     let cells = Vec2::new(across.first + i as f32, rows.first + j as f32);
-                    let aside = cells * o.touching;
+                    let aside = cells * TOUCHING;
                     if aside.length() <= o.spacing {
                         closer.push(near.truncate() + aside);
                     }
@@ -939,7 +926,7 @@ fn tipping_nearest(
 // In line, as before `falls_into` called it too: shared, it left the search's closer look.
 #[inline(always)]
 pub(super) fn nearer(about: Vec2, spots: &Spots, near: Option<Vec2>, o: &RestOptions) -> Vec<Vec2> {
-    let cell = o.touching;
+    let cell = TOUCHING;
     let from = ((about - o.spacing).max(spots.lower) / cell)
         .ceil()
         .as_ivec2();
@@ -1050,7 +1037,7 @@ impl fmt::Display for RestFailure {
     }
 }
 
-/// A point in the way of an object set down: within [`RestOptions::clearance`] of it, or over it.
+/// A point in the way of an object set down: within 1 cm of it, or over it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Blocking {
@@ -1360,12 +1347,12 @@ mod tests {
         let kinds = searched(slender, &table(0.001), &o);
         // The lattice points within a spacing of a grid's spot, which lies half a spacing from the
         // lattice's origin, in cells.
-        let spot = Vec2::splat(0.5 * o.spacing / o.touching);
-        let reach = (o.spacing / o.touching).ceil() as i32 + 1;
+        let spot = Vec2::splat(0.5 * o.spacing / TOUCHING);
+        let reach = (o.spacing / TOUCHING).ceil() as i32 + 1;
         let around = (-reach..=reach).flat_map(|i| (-reach..=reach).map(move |j| (i, j)));
         let disc = around
             .map(|(i, j)| Vec2::new(i as f32, j as f32) + spot.round())
-            .filter(|at| at.distance(spot) * o.touching <= o.spacing)
+            .filter(|at| at.distance(spot) * TOUCHING <= o.spacing)
             .count();
         assert!(kinds.iter().all(|(_, rests, _)| !rests));
         assert!(kinds.iter().any(|(nearer, _, _)| !nearer.is_empty()));

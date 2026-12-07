@@ -9,9 +9,9 @@ mod common;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionWeights, Device, Hand, HandConstraint, Held, JoinOptions, Joined, Obstacle,
-    PlanOptions, PlanProblem, Pose, Robot, Sequence, ToolPath, ToolPathOptions, Trajectory, World,
-    WorldId, Worlds,
+    CollisionWeights, Device, Hand, HandConstraint, Held, Joined, Obstacle, PlanOptions,
+    PlanProblem, Pose, Robot, Sequence, ToolPath, ToolPathOptions, Trajectory, World, WorldId,
+    Worlds,
 };
 use glam::{Quat, Vec3};
 
@@ -27,7 +27,7 @@ fn join(device: &Device, worlds: &Worlds, paths: Vec<Vec<f32>>, blend: f32) -> J
         constraints: vec![],
         holding: vec![],
     };
-    batchplan::join(device, worlds, &[sequence], &JoinOptions::default())
+    batchplan::join(device, worlds, &[sequence])
         .unwrap()
         .remove(0)
 }
@@ -237,8 +237,7 @@ fn longer_sequences_never_finish_later_than_their_motions() {
                 holding: vec![],
             })
             .collect();
-        let joined =
-            batchplan::join(&device, &worlds, &sequences, &JoinOptions::default()).unwrap();
+        let joined = batchplan::join(&device, &worlds, &sequences).unwrap();
         let each = joined.iter().map(|answer| &answer.paths).zip(&sequences);
         for (i, (stretches, sequence)) in each.enumerate() {
             let (joined, apart) = (
@@ -385,7 +384,7 @@ fn each_join_turns_within_its_own_radius() {
             holding: vec![],
         })
         .collect();
-    let joined = batchplan::join(&device, &worlds, &sequences, &JoinOptions::default()).unwrap();
+    let joined = batchplan::join(&device, &worlds, &sequences).unwrap();
     for (sequence, (blends, stretches)) in sequences
         .iter()
         .zip(joined.iter().map(|answer| (&answer.blends, &answer.paths)))
@@ -463,8 +462,7 @@ fn a_stop_separates_the_joins_either_side_of_it() {
             sequence(&paths[..2], vec![r]),
             sequence(&paths[2..], vec![r]),
         ];
-        let joined =
-            batchplan::join(&device, &worlds, &sequences, &JoinOptions::default()).unwrap();
+        let joined = batchplan::join(&device, &worlds, &sequences).unwrap();
         let [whole, before, after]: [Joined; 3] = joined
             .try_into()
             .expect("join answers each of the three sequences");
@@ -523,8 +521,7 @@ fn blends_keep_the_sequence_constraints() {
                 constraints,
                 holding: vec![],
             };
-            let joined =
-                batchplan::join(&device, &worlds, &[sequence], &JoinOptions::default()).unwrap();
+            let joined = batchplan::join(&device, &worlds, &[sequence]).unwrap();
             assert!(
                 joined[0].blends.iter().any(Option::is_some),
                 "nothing blended"
@@ -612,8 +609,7 @@ fn a_blend_is_checked_with_what_the_hand_holds() {
         };
         // The one that holds the ball first: each comes back in its place.
         let sequences = [sequence(vec![held.clone()]), sequence(vec![])];
-        let o = JoinOptions::default();
-        let joined = batchplan::join(&device, &worlds, &sequences, &o).unwrap();
+        let joined = batchplan::join(&device, &worlds, &sequences).unwrap();
         let (carrying, bare) = (joined[0].blends[0], joined[1].blends[0]);
         assert!(
             bare > Some(0.1),

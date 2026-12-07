@@ -105,26 +105,14 @@ tuple_field!(batchplan::HandPath);
 value_class! {
     /// How `follow` tracks a path.
     ToolPathOptions(batchplan::ToolPathOptions) {
-        /// Largest start-position violation to clamp, in radians (meters for prismatic joints).
-        /// Default 0 is strict. Larger violations are errors; continuous joints stay unchanged.
-        /// The path begins at the corrected configuration. It forgives joint limits, not
-        /// contacts: see `ToolPathStop.Collision`.
-        start_limit_tolerance: f32,
         /// Largest step of the hand between configurations (meters): 5 mm, at least 10 µm.
         step: f32,
-        /// Largest turn of the hand between configurations (radians): 0.05, at least 1e-5.
-        rotation_step: f32,
         /// Default position accuracy along the path, in meters (0.001). This also scales IK
         /// convergence. Set per-axis contact allowances on the tracked hand with `PoseTolerance`.
         precision: f32,
         /// Default orientation accuracy along the path, in radians (0.01). This also scales IK
         /// convergence. Give a hand intentional roll or yaw freedom with `PoseTolerance`.
         rotation_precision: f32,
-        /// Joint-space spacing of collision checks, as `RrtOptions.resolution`.
-        resolution: f32,
-        /// Damped-least-squares iterations per step at most: 30. Each configuration is held to a
-        /// tenth of the precisions.
-        iterations: u32,
     }
     methods {
         #[new]

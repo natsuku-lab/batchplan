@@ -7,8 +7,8 @@ use batchplan::rng::Rng;
 use batchplan::{
     Clearance, Device, Hand, HandSpeed, Held, IkOptions, IkProblem, JointTrajectory, Near,
     Obstacle, ObstacleId, Pick, Place, PlanOptions, PlanProblem, PlanResult, Pose, Release, Robot,
-    Shape, TaskFailure, TaskOptions, TaskPlan, ToolPath, Touch, Trajectory, World, WorldId, Worlds,
-    ik, task, tool_path, trajopt,
+    Shape, TaskFailure, TaskOptions, TaskPlan, ToolPath, ToolPathOptions, Touch, Trajectory, World,
+    WorldId, Worlds, ik, task, tool_path, trajopt,
 };
 use glam::{Mat3, Quat, Vec3};
 use rayon::prelude::*;
@@ -1015,7 +1015,7 @@ pub fn handover(
     let standing = device.upload(&standing)?;
     // The taker straight down onto its end, then the giver straight back off it.
     let straight = |paths: Vec<ToolPath>| -> Result<Vec<Option<Vec<f32>>>> {
-        let moved = tool_path::follow(device, &standing, &paths, &o.task.tool_path)?;
+        let moved = tool_path::follow(device, &standing, &paths, &ToolPathOptions::default())?;
         let whole = moved.into_iter().map(|followed| {
             let covered = followed.fraction == 1.0 && !followed.path.is_empty();
             covered.then_some(followed.path)

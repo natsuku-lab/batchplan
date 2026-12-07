@@ -30,7 +30,7 @@ use crate::device::{Backend, CollisionWeights, Contact, Evaluation, WorldPart, W
 use crate::edges::{self, EdgeScratch, Search};
 use crate::error::{Error, Result};
 #[cfg(feature = "plan")]
-use crate::ik::{IkBatch, IkOptions, IkTarget};
+use crate::ik::{IkBatch, IkSettings, IkTarget};
 #[cfg(feature = "plan")]
 use crate::lanes::{LANES, LaneScratch, Lanes};
 use crate::robot::{CLUSTER_SIZE, Fk, JointKind, Robot};
@@ -40,7 +40,7 @@ use crate::sdf::{self, DepthImage, Layout, Occupancy, RobotMask, SdfGrid, Weighi
 #[cfg(feature = "plan")]
 use crate::spline;
 #[cfg(feature = "plan")]
-use crate::trajopt::{LINE_SEARCH, MAX_HISTORY, PlanOptions};
+use crate::trajopt::{LINE_SEARCH, MAX_HISTORY, PlanSettings};
 #[cfg(feature = "plan")]
 use crate::types::{Hand, JointPaths};
 use crate::types::{ObstacleId, Pose, WorldId};
@@ -1405,7 +1405,7 @@ fn hand_system(
     robot: &Robot,
     fk: &Fk,
     h: usize,
-    o: &IkOptions,
+    o: &IkSettings,
     moving: Option<&[bool]>,
     jac: &mut [f32],
     a: &mut [f32; 36],
@@ -1439,7 +1439,7 @@ fn stack_system(
     robot: &Robot,
     fk: &Fk,
     targets: &[Option<(Vec3, Mat3)>],
-    o: &IkOptions,
+    o: &IkSettings,
     moving: Option<&[bool]>,
     jac: &mut [f32],
     s: &mut Stack,
@@ -1481,7 +1481,7 @@ fn hand_jacobian(
     robot: &Robot,
     fk: &Fk,
     h: usize,
-    o: &IkOptions,
+    o: &IkSettings,
     moving: Option<&[bool]>,
     jac: &mut [f32],
 ) {
@@ -1551,7 +1551,7 @@ fn ik_step(
     world: &CpuWorld,
     targets: &[Option<(Vec3, Mat3)>],
     q: &mut [f32],
-    o: &IkOptions,
+    o: &IkSettings,
     s: &mut Scratch,
 ) -> bool {
     let n = q.len();
@@ -1738,7 +1738,7 @@ impl Reach {
         hand: usize,
         target: &(Vec3, Mat3),
         q: &mut [f32],
-        o: &IkOptions,
+        o: &IkSettings,
         moving: Option<&[bool]>,
         within: bool,
     ) -> bool {
@@ -1807,10 +1807,10 @@ impl Reach {
         mut bound: impl FnMut(usize, f32) -> Option<f32>,
         out: &mut [f32],
     ) {
-        let o = IkOptions {
+        let o = IkSettings {
             damping,
             rotation_weight: 1.0,
-            ..IkOptions::default()
+            ..IkSettings::default()
         };
         let mut a = [0.0f32; 36];
         robot.fk_into(q, &mut self.fk);
@@ -1885,7 +1885,7 @@ impl Reach {
         &mut self,
         robot: &Robot,
         q: &mut [f32],
-        o: &IkOptions,
+        o: &IkSettings,
         moving: Option<&[bool]>,
         within: bool,
         mut build: impl FnMut(&Fk, &mut Vec<TaskRow>) -> bool,
@@ -1958,7 +1958,7 @@ impl Reach {
         robot: &Robot,
         q: &[f32],
         m: usize,
-        o: &IkOptions,
+        o: &IkSettings,
         within: bool,
     ) -> f32 {
         let largest = self.dq.iter().fold(0.0f32, |mx, v| mx.max(v.abs()));
@@ -2005,7 +2005,7 @@ impl Reach {
         &mut self,
         robot: &Robot,
         q: &[f32],
-        o: &IkOptions,
+        o: &IkSettings,
         within: bool,
         mut active: usize,
     ) -> f32 {
@@ -2148,7 +2148,7 @@ impl Reach {
         robot: &Robot,
         q: &[f32],
         m: usize,
-        o: &IkOptions,
+        o: &IkSettings,
         scale: f32,
     ) -> f32 {
         let n = robot.dof();
@@ -2275,7 +2275,7 @@ fn traj_sample_grad<const REGION: bool>(
     cp: &[f32],
     span: usize,
     s: usize,
-    o: &PlanOptions,
+    o: &PlanSettings,
     out: &mut [f32],
     scratch: &mut Scratch,
 ) {
@@ -2312,7 +2312,7 @@ fn traj_grad(
     sample_grad: &[f32],
     n: usize,
     t: usize,
-    o: &PlanOptions,
+    o: &PlanSettings,
     out: &mut [f32],
 ) {
     let k = o.samples_per_span;
@@ -2368,7 +2368,7 @@ fn traj_cost<const REGION: bool>(
     alpha: f32,
     span: usize,
     s: usize,
-    o: &PlanOptions,
+    o: &PlanSettings,
     scratch: &mut Scratch,
 ) -> f32 {
     let n = robot.dof();
@@ -2415,7 +2415,7 @@ struct Lbfgs {
 
 #[cfg(feature = "plan")]
 impl Lbfgs {
-    fn new(points: usize, n: usize, samples: usize, o: &PlanOptions) -> Self {
+    fn new(points: usize, n: usize, samples: usize, o: &PlanSettings) -> Self {
         let tn = points * n;
         Self {
             costs: vec![0.0; LINE_SEARCH.len() * samples],
@@ -2437,7 +2437,7 @@ impl Lbfgs {
 #[cfg(feature = "plan")]
 /// Line search: the trajectory cost of each step along the direction; the cheapest moves the path
 /// if it lowers the cost, otherwise the history resets. Must match `traj_search` in kernels.wgsl.
-fn traj_search(robot: &Robot, x: &mut [f32], st: &mut Lbfgs, o: &PlanOptions) {
+fn traj_search(robot: &Robot, x: &mut [f32], st: &mut Lbfgs, o: &PlanSettings) {
     let n = robot.dof();
     let t_count = x.len() / n;
     let samples = st.costs.len() / LINE_SEARCH.len();
@@ -2487,7 +2487,7 @@ fn traj_search(robot: &Robot, x: &mut [f32], st: &mut Lbfgs, o: &PlanOptions) {
 /// Records the last step and the gradient change it caused, then the L-BFGS two-loop recursion
 /// for the next direction; steepest descent scaled to `initial_step` without history or when
 /// the recursion fails to descend. Must match `lbfgs_direction` in kernels.wgsl.
-fn lbfgs_direction(st: &mut Lbfgs, n: usize, o: &PlanOptions) {
+fn lbfgs_direction(st: &mut Lbfgs, n: usize, o: &PlanSettings) {
     let tn = st.grad.len();
     let free = 3 * n..tn - 3 * n;
     let m = o.history;
@@ -2595,7 +2595,7 @@ pub(crate) fn optimize_path(
     world: &CpuWorld,
     region: Option<Arc<Region>>,
     tr: &mut [f32],
-    o: &PlanOptions,
+    o: &PlanSettings,
     deadline: Option<Instant>,
     parallel: bool,
 ) {
@@ -2607,7 +2607,7 @@ pub(crate) fn optimize_path(
 /// One path's trajectory optimization (`optimize_path`), run a few rounds at a time: each `run`
 /// goes on where the last stopped, so the rounds take the same steps however they are split.
 pub(crate) struct PathOptimizer {
-    o: PlanOptions,
+    o: PlanSettings,
     /// The constraints its samples keep, as costs (`Region::inset`).
     region: Option<Arc<Region>>,
     st: Lbfgs,
@@ -2625,7 +2625,7 @@ impl PathOptimizer {
     pub(crate) fn new(
         robot: &Robot,
         points: usize,
-        o: &PlanOptions,
+        o: &PlanSettings,
         region: Option<Arc<Region>>,
     ) -> Self {
         let n = robot.dof();
@@ -2885,7 +2885,7 @@ impl CpuBackend {
         batch: IkBatch<'_>,
         q: &mut [f32],
         iterations: u32,
-        o: &IkOptions,
+        o: &IkSettings,
     ) -> Result<Vec<[f32; 2]>> {
         let (n, hands) = (self.robot.dof(), self.robot.hands());
         // Items to a problem, whose targets they share.
@@ -3087,7 +3087,7 @@ impl Backend for CpuBackend {
         worlds: &Worlds,
         batch: IkBatch<'_>,
         q: &mut [f32],
-        o: &IkOptions,
+        o: &IkSettings,
     ) -> Result<Vec<[f32; 4]>> {
         let rows = |errors: Vec<[f32; 2]>, clear: &[[f32; 2]]| -> Vec<[f32; 4]> {
             let items = errors.iter().zip(clear);
@@ -3207,7 +3207,7 @@ impl Backend for CpuBackend {
         item_world: &[WorldId],
         item_region: &[Option<Arc<Region>>],
         paths: &mut JointPaths,
-        o: &PlanOptions,
+        o: &PlanSettings,
         deadline: Option<Instant>,
     ) -> Result<()> {
         let prepared: &CpuWorlds = worlds.prepared();
@@ -3590,7 +3590,7 @@ impl Reach {
         hand: usize,
         q: &[f32],
         e: [f32; 6],
-        o: &IkOptions,
+        o: &IkSettings,
         scale: f32,
     ) -> f32 {
         let mut bound = |j: usize, asked: f32| {
@@ -3846,7 +3846,7 @@ mod tests {
         // Three remembered steps in a ring of four, newest in slot 0 after wrapping around; the
         // two-loop recursion must equal -H g with H built by explicit BFGS updates.
         let (n, points) = (2, 10);
-        let o = PlanOptions {
+        let o = PlanSettings {
             history: 4,
             ..Default::default()
         };
@@ -3928,7 +3928,7 @@ mod tests {
         };
         let robot = Robot::load(format!("{dir}/franka_panda.urdf"), &options).unwrap();
         let (n, points) = (robot.dof(), 10);
-        let o = PlanOptions {
+        let o = PlanSettings {
             control_points: points,
             ..Default::default()
         };
@@ -3965,7 +3965,7 @@ mod tests {
         let prepared = prepare(&robot, &[world]).expect("the box is well formed");
         let n = robot.dof();
         // A repair's ten rounds.
-        let o = PlanOptions {
+        let o = PlanSettings {
             iterations: 10,
             ..Default::default()
         };

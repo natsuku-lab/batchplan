@@ -687,10 +687,7 @@ fn guarded_clearance_allows_sliding_and_blocks_plunging_on_both_devices() {
             &[PlanProblem::new(q, q_yaw)],
             &PlanOptions {
                 seeds: 2,
-                rrt: batchplan::RrtOptions {
-                    max_iterations: 0,
-                    ..Default::default()
-                },
+                max_samples: 0,
                 ..Default::default()
             },
         )

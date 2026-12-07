@@ -15,8 +15,8 @@ use batchplan::{
     GripperCalibration, Hand, HandConstraint, Held, Hold, IkFailure, IkOptions, IkProblem,
     Inertial, Obstacle, ObstacleId, Pick, Place, Pose, Pull, Release, Robot, RobotOptions,
     RobotPart, SdfGrid, Shape, ShapeGraspOptions, Surface, SurfaceGraspOptions, TaskFailure,
-    TaskOptions, TaskPlan, TaskStep, ToolPathStop, TorqueOptions, Touch, Trajectory, World,
-    WorldId, WorldPart, Worlds,
+    TaskOptions, TaskPlan, TaskStep, ToolPathOptions, ToolPathStop, TorqueOptions, Touch,
+    Trajectory, World, WorldId, WorldPart, Worlds,
 };
 use glam::{Mat3, Quat, Vec3};
 
@@ -349,7 +349,8 @@ fn a_pick_uses_the_free_grasp_found_without_the_push() {
         );
         let end = robot.ee_pose(&draw.end(), Hand(0));
         assert!(
-            end.position.distance(at.position - 0.01 * Vec3::Z) < o.tool_path.precision,
+            end.position.distance(at.position - 0.01 * Vec3::Z)
+                < ToolPathOptions::default().precision,
             "the slide draws the handle 10 mm"
         );
     }

@@ -10,7 +10,7 @@ batchplan = "0.19"
 batchplan-data = { version = "0.19", features = ["lerobot"] }
 ```
 
-Every episode plans as [`plan`](planning.md) does, straightening each joint (`ShortcutOptions::straighten`) so it does not swing one way and back, as a wrist can on a searched path. On 512 pick-and-place tasks with obstacles across the carry, that cuts the carries' joint travel by 13% at the median and 18% at the 90th percentile.
+Every episode plans as [`plan`](planning.md) does, straightening each joint so it does not swing one way and back, as a wrist can on a searched path. On 512 pick-and-place tasks with obstacles across the carry, that cuts the carries' joint travel by 13% at the median and 18% at the 90th percentile.
 
 ## Reaches and recoveries
 

@@ -95,13 +95,9 @@ pub fn handover(
     tasks: &[Handover],
     o: &TaskOptions,
 ) -> Result<Vec<std::result::Result<Vec<TaskPlan>, TaskFailure>>> {
-    let corrected = device.robot().correct_starts(
-        tasks,
-        o.plan.start_limit_tolerance,
-        "task",
-        |t| &t.start,
-        |t| &mut t.start,
-    )?;
+    let corrected = device
+        .robot()
+        .correct_starts(tasks, "task", |t| &t.start, |t| &mut t.start)?;
     let holding: Vec<&[Held]> = corrected.iter().map(|t| &t.holding[..]).collect();
     held::by_task_hold(device, worlds, &holding, |device, numbers| {
         hand_over(

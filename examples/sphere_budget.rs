@@ -30,8 +30,7 @@ use anyhow::Result;
 use batchplan::glam::{Quat, Vec3};
 use batchplan::{
     CollisionWeights, Device, Goal, Hand, IgnoreReason, IkOptions, IkProblem, PairMeshes, Part,
-    PlanOptions, PlanProblem, Pose, QualifyOptions, Robot, RobotOptions, SphereOptions, World,
-    WorldId,
+    PlanOptions, PlanProblem, Pose, Robot, RobotOptions, SphereOptions, World, WorldId,
 };
 
 const CONFIGURATIONS: usize = 100_000;
@@ -225,7 +224,7 @@ fn main() -> Result<()> {
         let started = Instant::now();
         let robot = load(name, budget)?;
         let load_ms = started.elapsed().as_secs_f64() * 1e3;
-        let q = robot.qualify(&QualifyOptions { pair_meshes: pairs })?;
+        let q = robot.qualify(pairs)?;
         let derived = q
             .budget
             .ok_or_else(|| anyhow::anyhow!("a fitted robot has a budget"))?;

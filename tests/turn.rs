@@ -99,7 +99,7 @@ fn check_joined(robot: &Robot, plan: &TaskPlan, at: Pose, name: &str) -> Traject
 fn a_knob_turned_in_place_ends_with_the_hand_and_the_knob_turned_about_the_hands_axis() {
     let robot = common::panda().unwrap();
     let o = TaskOptions::default();
-    let precision = o.tool_path.precision;
+    let precision = ToolPathOptions::default().precision;
     let bar = knob(Vec2::new(0.5, 0.05), 0.3);
     let world = World::new(vec![table(), bar.clone()]);
     for device in common::devices(&robot) {
@@ -195,7 +195,7 @@ fn a_lever_turned_about_its_hinge_follows_the_arc() {
         tool_speed: 0.03,
         ..TaskOptions::default()
     };
-    let precision = o.tool_path.precision;
+    let precision = ToolPathOptions::default().precision;
     let (post, arm, screw) = lever();
     let hinge = screw.point;
     let world = World::new(vec![table(), post, arm.clone()]);
@@ -298,7 +298,7 @@ fn a_cap_with_a_pitch_rises_as_it_turns() {
             let risen = pose.position.z - at.position.z;
             let expected = screw.pitch * angle;
             assert!(
-                (risen - expected).abs() <= o.tool_path.precision,
+                (risen - expected).abs() <= ToolPathOptions::default().precision,
                 "{name}: {risen} m up at {angle} rad"
             );
         }
@@ -385,8 +385,8 @@ fn a_long_turn_the_nearest_configuration_cannot_make_is_made_by_another() {
         // Each configuration's turn, as `turn` follows it: holding the knob.
         let worlds = device.upload(std::slice::from_ref(&without)).unwrap();
         let along = ToolPathOptions {
-            precision: o.tool_path.precision / 2.0,
-            ..o.tool_path.clone()
+            precision: ToolPathOptions::default().precision / 2.0,
+            ..ToolPathOptions::default()
         };
         let waypoints = Screw::about(at.position, at.rotation * Vec3::Z)
             .path(at, angle, along.precision)
@@ -790,14 +790,18 @@ fn drawer_draws_are_signed_world_translations_and_stops_report_meters() {
             let poses = hand_poses(&robot, draw);
             let end = at.position + direction * t.distance;
             assert!(
-                poses.last().unwrap().position.distance(end) < o.tool_path.precision,
+                poses.last().unwrap().position.distance(end) < ToolPathOptions::default().precision,
                 "{name}"
             );
             for pose in poses {
                 let off = (pose.position - at.position).reject_from_normalized(direction);
-                assert!(off.length() <= o.tool_path.precision, "{name}: {off}");
                 assert!(
-                    pose.rotation.angle_between(at.rotation) < o.tool_path.rotation_precision,
+                    off.length() <= ToolPathOptions::default().precision,
+                    "{name}: {off}"
+                );
+                assert!(
+                    pose.rotation.angle_between(at.rotation)
+                        < ToolPathOptions::default().rotation_precision,
                     "{name}"
                 );
             }
@@ -863,16 +867,18 @@ fn a_placed_grid_is_a_contact_target_for_a_fixed_fixture() {
     let pulled = batchplan::pull(&device, &worlds, &[pull], &o).unwrap();
     let drawn = pulled[0].as_ref().unwrap()[0].pull.as_ref().unwrap();
     let end = robot.ee_pose(&last(drawn), Hand(0));
-    assert!(end.position.distance(at.position + axis * 0.05) < o.tool_path.precision);
+    assert!(
+        end.position.distance(at.position + axis * 0.05) < ToolPathOptions::default().precision
+    );
     let turned = batchplan::turn(&device, &worlds, &[turn], &o).unwrap();
     let plan = &turned[0].as_ref().unwrap()[0];
     assert_eq!(plan.placed.as_ref().unwrap().pose, supplied);
     let end = robot.ee_pose(&last(plan.turn.as_ref().unwrap()), Hand(0));
-    assert!(end.position.distance(at.position) < o.tool_path.precision);
+    assert!(end.position.distance(at.position) < ToolPathOptions::default().precision);
     assert!(
         end.rotation
             .angle_between(at.rotation * Quat::from_rotation_z(0.3))
-            < o.tool_path.rotation_precision
+            < ToolPathOptions::default().rotation_precision
     );
 }
 

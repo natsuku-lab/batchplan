@@ -8,7 +8,6 @@ use fearless_simd::{Level, Simd, dispatch, f32x8};
 use super::ahead::{Ahead, Sharing};
 use crate::constraint::{HandConstraint, Projector, Region};
 use crate::edges::{self, EdgeQuery, Keep, Search, Wanted};
-use crate::error::{Result, ensure_input};
 use crate::lanes::LANES;
 use crate::robot::Robot;
 
@@ -16,21 +15,21 @@ use crate::robot::Robot;
 /// what it only grazes, then RRT-Connect, whose trees grow toward samples near that line first and
 /// then from across the joint ranges.
 #[derive(Clone, Copy, Debug)]
-pub struct RrtOptions {
+pub(crate) struct RrtOptions {
     /// Longest edge a tree grows by (joint-space distance).
-    pub range: f32,
+    pub(crate) range: f32,
     /// Spacing of collision checks along edges (joint-space distance), at least 1e-4.
-    pub resolution: f32,
+    pub(crate) resolution: f32,
     /// Samples a problem draws from the joint ranges before it gives up; those near the straight
     /// line come on top. 0 tries only the straight lines and their bends.
-    pub max_iterations: usize,
+    pub(crate) max_iterations: usize,
     /// Where in the Halton sequence samples start.
-    pub rng_seed: u64,
+    pub(crate) rng_seed: u64,
     /// Clearance edges keep from the world (meters), shrinking to zero within `clearance_ramp`
     /// (joint-space distance) of the start and the goals, which may touch the world.
-    pub clearance: f32,
+    pub(crate) clearance: f32,
     /// Joint-space distance from the path's ends over which the clearance ramps up.
-    pub clearance_ramp: f32,
+    pub(crate) clearance_ramp: f32,
 }
 
 impl Default for RrtOptions {
@@ -43,25 +42,6 @@ impl Default for RrtOptions {
             clearance: 0.0,
             clearance_ramp: 0.5,
         }
-    }
-}
-
-impl RrtOptions {
-    /// An `Error::Input` naming the first option a search cannot run with.
-    pub(crate) fn check(&self) -> Result<()> {
-        ensure_input!(
-            self.range > 0.0,
-            "the search's range must be positive, got {}",
-            self.range
-        );
-        edges::check_resolution("the search's resolution", self.resolution)?;
-        ensure_input!(
-            self.clearance >= 0.0 && self.clearance_ramp > 0.0,
-            "the search's clearance must not be negative, and its ramp positive, got {} m and {}",
-            self.clearance,
-            self.clearance_ramp
-        );
-        Ok(())
     }
 }
 

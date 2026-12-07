@@ -131,17 +131,17 @@ def test_rests_lie_on_a_table_and_falls_land_inside_a_pen(tasks_robot):
         for rest in rests:
             assert abs(rest.pose.position[2] - 0.025) < 1e-4, f"on the table: {rest}"
             assert np.all(np.abs(rest.support[:, 2]) < 1e-6), "it touches the table's top"
-            # Clear of the block by the clearance.
+            # Clear of the block by the clearance rests keep, 1 cm.
             nearest = box_distance((0.02, 0.03, 0.025), rest.pose, standing).min()
-            assert nearest >= options.clearance - 1e-4, f"{nearest} m from the block: {rest}"
+            assert nearest >= 0.01 - 1e-4, f"{nearest} m from the block: {rest}"
 
         (falls,) = bp.falls_into(device, [bp.RestProblem(can, 0, near=near)], [pen], options)
         assert falls, f"the can falls into the pen on {device}"
         assert any(f.cost > 0 for f in falls), "those away from the point cost how far"
         for fall in falls:
             at = np.asarray(fall.pose.position)
-            # Let go a clearance over the walls' tops, inside them, it lands on the floor.
-            assert abs(at[2] - 0.04 - (0.09 + options.clearance)) < 1e-4, fall
+            # Let go 1 cm (the clearance) over the walls' tops, inside them, it lands on the floor.
+            assert abs(at[2] - 0.04 - (0.09 + 0.01)) < 1e-4, fall
             assert np.all(np.abs(at[:2]) <= np.array([0.1, 0.08]) - 0.03 + 1e-4), fall
             assert abs(at[2] - fall.drop - (0.01 + 0.04)) < 1e-4, f"on the floor: {fall}"
             assert abs(fall.sunk - 0.08) < 1e-4, fall
