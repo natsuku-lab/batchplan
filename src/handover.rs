@@ -109,34 +109,32 @@ pub fn handover(
     let corrected = device
         .robot()
         .correct_starts(tasks, "task", |t| &t.start, |t| &mut t.start)?;
+    check_handovers(device.robot(), worlds, &corrected, o)?;
     let holding: Vec<&[Held]> = corrected.iter().map(|t| &t.holding[..]).collect();
     held::by_task_hold(device, worlds, &holding, |device, numbers| {
-        hand_over(
-            device,
-            worlds,
-            &held::subset(&corrected, numbers),
-            numbers,
-            o,
-        )
+        hand_over(device, worlds, &held::subset(&corrected, numbers), o)
     })
 }
 
-/// [`handover`] on a device holding what the tasks hold beside their objects, each task named by
-/// its number in the call (`numbers`).
-fn hand_over(
-    device: &Device,
+fn check_handovers(
+    robot: &Robot,
     worlds: &Worlds,
     tasks: &[Handover],
-    numbers: &[usize],
     o: &TaskOptions,
-) -> Result<Vec<Outcome<Handed>>> {
-    let robot = device.robot();
+) -> Result<()> {
     task::check_options(o)?;
-    for (&i, t) in numbers.iter().zip(tasks) {
-        task::check_task(robot, worlds, i, &steps(t), &t.start, t.to)?;
-        held::check_holding(robot, worlds, std::slice::from_ref(&t.held), || {
-            format!("task {i}")
-        })?;
+    for (i, t) in tasks.iter().enumerate() {
+        task::check_task(
+            robot,
+            worlds,
+            i,
+            &steps(t),
+            &t.start,
+            ("to", t.to),
+            &t.holding,
+        )?;
+        t.held
+            .check_for_task(robot, worlds, &t.holding, &format!("task {i}: held"))?;
         t.held.check_one_hand(&format!("task {i}"))?;
         ensure_input!(
             t.held.payload.is_none() || robot.dynamics.gravity.is_none(),
@@ -159,6 +157,16 @@ fn hand_over(
             t.retreat
         );
     }
+    Ok(())
+}
+
+fn hand_over(
+    device: &Device,
+    worlds: &Worlds,
+    tasks: &[Handover],
+    o: &TaskOptions,
+) -> Result<Vec<Outcome<Handed>>> {
+    let robot = device.robot();
     // A device holding each task's object, as `place` builds them.
     let mut helds: Vec<&Held> = vec![];
     let mut holder_of = vec![];

@@ -315,10 +315,7 @@ impl Surface {
     /// place seen from that is not known stays unknown. A pose that is not finite with a unit
     /// rotation (`Pose::is_unit`) is an `Error::Input`.
     pub fn moved(&self, by: Pose) -> Result<Self> {
-        ensure_input!(
-            by.is_unit(),
-            "a surface is moved by a finite pose with a unit rotation, got {by:?}"
-        );
+        by.check("the pose moving the surface")?;
         let by = by.rigid();
         let place = |p: &Vec3| by.position + by.rotation * *p;
         let seen_from = (self.seen_from.iter())
@@ -618,8 +615,8 @@ pub fn grasps_on(
     surfaces: &[Surface],
     o: &SurfaceGraspOptions,
 ) -> Result<Vec<Vec<Grasp>>> {
-    let (hand, hands) = (gripper.hand(), device.robot().hands());
-    ensure_input!(hand.0 < hands, "hand {} of {hands}", hand.0);
+    let hand = gripper.hand();
+    device.robot().check_hand(hand, "the gripper names ")?;
     ensure_input!(
         o.turns > 0
             && o.approach >= 0.0

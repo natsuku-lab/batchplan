@@ -28,7 +28,7 @@ use crate::constraint::{CostScratch, Region};
 use crate::device::{Backend, CollisionWeights, Contact, Evaluation, WorldPart, Worlds};
 #[cfg(feature = "plan")]
 use crate::edges::{self, EdgeScratch, Search};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, input};
 #[cfg(feature = "plan")]
 use crate::ik::{IkBatch, IkSettings, IkTarget};
 #[cfg(feature = "plan")]
@@ -380,7 +380,7 @@ pub(crate) fn prepare(robot: &Robot, worlds: &[World]) -> Result<CpuWorlds> {
             let bounds = primitives.iter().map(Prepared::bounding_sphere).collect();
             let touch = s
                 .touch_sets(robot, &held)
-                .map_err(|e| Error::Input(format!("world {i}: {e}")))?;
+                .map_err(|e| input!("world {i}: {e}"))?;
             Ok(CpuWorld {
                 primitives,
                 bounds,

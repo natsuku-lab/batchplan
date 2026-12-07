@@ -16,7 +16,7 @@ use super::statics::{Contact, Holding, Statics};
 use crate::device::Device;
 use crate::error::{Result, ensure_input, input};
 use crate::surface::Surface;
-use crate::types::Pose;
+use crate::types::{self, Pose};
 use crate::world::{self, Obstacle};
 
 /// One object [`rests_on`] sets down, on one of the call's surfaces.
@@ -333,7 +333,7 @@ impl Read {
                 .check()
                 .map_err(|e| input!("problem {i}: the object: {e}, got {:?}", p.object))?;
             ensure_input!(
-                p.rotation.is_finite() && (p.rotation.length() - 1.0).abs() < 1e-3,
+                types::unit_rotation(p.rotation),
                 "problem {i}: the rotation must be a finite unit quaternion, got {}",
                 p.rotation
             );

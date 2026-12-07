@@ -50,7 +50,7 @@ pub struct HandConstraint {
     pub hand: Hand,
     /// The hand whose frame `pose` and the bounds are in, moving with it; `None` for the world.
     pub relative_to: Option<Hand>,
-    /// The pose the bounds are measured from.
+    /// The pose the bounds are measured from, finite with a unit rotation (to 1e-3).
     pub pose: Pose,
     /// How far the hand's origin may be from `pose.position` along each axis of the world, or of
     /// the hand it is relative to (meters): a box. Infinity leaves an axis free.
@@ -113,15 +113,17 @@ pub(crate) const CONSTRAINT_WEIGHT: f32 = 1e4;
 /// keep: finite where given, and none negative.
 pub(crate) fn check(robot: &Robot, constraints: &[HandConstraint], what: &str) -> Result<()> {
     for (k, c) in constraints.iter().enumerate() {
-        ensure_input!(
-            c.hand.0 < robot.hands(),
-            "{what}: constraint {k} names hand {} of {}",
-            c.hand.0,
-            robot.hands()
-        );
+        robot.check_hand(c.hand, format_args!("{what}: constraint {k} names "))?;
         if let Some(other) = c.relative_to {
+            robot.check_hand(
+                other,
+                format_args!(
+                    "{what}: relative_to for constraint {k} on {} names ",
+                    c.hand
+                ),
+            )?;
             ensure_input!(
-                other.0 < robot.hands() && other != c.hand,
+                other != c.hand,
                 "{what}: constraint {k} on hand {} is relative to hand {}, which must be \
                  another of the robot's {}",
                 c.hand.0,
@@ -129,11 +131,8 @@ pub(crate) fn check(robot: &Robot, constraints: &[HandConstraint], what: &str) -
                 robot.hands()
             );
         }
-        let p = c.pose;
-        ensure_input!(
-            p.position.is_finite() && p.rotation.is_finite() && p.rotation.length() > 0.5,
-            "{what}: constraint {k}'s pose must be finite, with a unit rotation, got {p:?}"
-        );
+        c.pose
+            .check(format_args!("{what}: constraint {k}'s pose"))?;
         ensure_input!(
             c.position.cmpge(Vec3::ZERO).all() && c.tilt >= 0.0 && c.twist >= 0.0,
             "{what}: constraint {k}'s bounds must not be negative or NaN, got {} m, {} and {} rad",

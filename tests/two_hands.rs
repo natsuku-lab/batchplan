@@ -350,7 +350,7 @@ fn a_hold_another_hand_cannot_share_is_an_input_error() {
                 hand: Hand(2),
                 ..second
             }],
-            "hand 2 holds the object too",
+            "also[0].hand names hand 2 of 2",
         ),
         (
             vec![Grip {
@@ -1178,7 +1178,7 @@ fn two_hands_refuse_what_they_cannot_share() {
     let cases = [
         (
             second(&|also| also.hand = Hand(2)),
-            "task 0: hand 2 takes hold with hand 0",
+            "task 0: also.hand names hand 2 of 2",
         ),
         (
             second(&|also| also.hand = Hand(0)),
@@ -2323,7 +2323,7 @@ fn what_an_object_is_set_on_is_another_hands() {
     let lacking = onto(lacking, cube_in_the_right(), start.clone());
     input(
         batchplan::place(device, &worlds, &[lacking], &o),
-        "task 0: what the object is set on (`onto`): holds an object in hand 2 of 2",
+        "task 0: what the object is set on (`onto`): the held object's hand names hand 2 of 2",
     );
     let both = holding_at(device, &worlds, LOW, robot.default_q());
     let by_two = onto(cube_in_the_right(), bar(), both);

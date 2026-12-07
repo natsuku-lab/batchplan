@@ -314,8 +314,8 @@ impl PlanProblem {
         twist: f32,
     ) -> Result<Self> {
         let Goal::Poses(goals) = &self.goal else {
-            return Err(crate::Error::Input(
-                "a vertical approach needs hand pose goals".into(),
+            return Err(crate::error::input!(
+                "a vertical approach needs hand pose goals",
             ));
         };
         ensure_input!(
@@ -664,9 +664,9 @@ pub(crate) fn plan_with(
             }
         }
     }
-    let pinned = hands_pinned(robot, corrected.as_ref())?;
+    check(robot, worlds, &corrected, o)?;
+    let pinned = hands_pinned(robot, &corrected)?;
     let problems = pinned.as_ref();
-    check(robot, worlds, problems, o)?;
     let goals = resolve(device, worlds, problems, o, deadline)?;
     // Problems whose pose goals IK found no way to reach fail before planning.
     let planning: Vec<usize> = (0..problems.len())
@@ -701,38 +701,31 @@ fn hands_pinned<'a>(robot: &Robot, problems: &'a [PlanProblem]) -> Result<Cow<'a
     if !problems.iter().any(together) {
         return Ok(Cow::Borrowed(problems));
     }
-    let n = robot.dof();
     let mut pinned = problems.to_vec();
     for (pi, p) in pinned.iter_mut().enumerate() {
         if !together(p) {
             continue;
         }
-        held::check_holding_on(robot, &p.holding, &format!("problem {pi}"))?;
         let shared = p.holding.iter().filter(|held| !held.also.is_empty());
         for held in shared {
-            // Ends of another length are the checks' to refuse.
             let ends = [("start", Some(&p.start[..])), ("goal", p.goal.joints())];
             for (end, q) in ends {
-                if let Some(off) = q
-                    .filter(|q| q.len() == n)
-                    .and_then(|q| held.off_its_grasps(robot, q))
-                {
+                if let Some(off) = q.and_then(|q| held.off_its_grasps(robot, q)) {
                     return Err(crate::error::input!("problem {pi}: at the {end}, {off}"));
                 }
             }
             if let Goal::Poses(targets) = &p.goal {
-                if let Some(pose) = targets.iter().flatten().find(|t| !t.is_unit()) {
-                    return Err(crate::error::input!(
-                        "problem {pi}: goal pose must be finite with a unit rotation, got {pose:?}"
-                    ));
-                }
-                check_tool_offsets(robot, pi, &p.goal, &p.tool_offsets)?;
                 let mut adjusted = targets.clone();
                 ik::apply_tool_offsets(&mut adjusted, &p.tool_offsets);
                 held.place_hands(robot, &mut adjusted, &format!("problem {pi}"))?;
             }
         }
         if let Cow::Owned(constraints) = held::pinned(&p.holding, &p.constraints) {
+            constraint::check(
+                robot,
+                &constraints[p.constraints.len()..],
+                &format!("problem {pi}"),
+            )?;
             p.constraints = constraints;
         }
     }
@@ -878,6 +871,9 @@ fn check(robot: &Robot, worlds: &Worlds, problems: &[PlanProblem], o: &PlanSetti
     );
     let posed = problems.iter().filter(|p| matches!(p.goal, Goal::Poses(_)));
     let posed = posed.count();
+    if posed != 0 {
+        o.goal_ik.check_as("goal IK")?;
+    }
     ensure_input!(
         device::fits_batch(posed, GOAL_SEED_LIMIT * o.goal_ik.seeds),
         "{posed} pose goals of {} goal IK seeds each, tried with up to {GOAL_SEED_LIMIT} times as \
@@ -886,21 +882,18 @@ fn check(robot: &Robot, worlds: &Worlds, problems: &[PlanProblem], o: &PlanSetti
         u32::MAX
     );
     for (pi, p) in problems.iter().enumerate() {
-        ensure_input!(
-            p.world.0 < worlds.len(),
-            "problem {pi} references world {} of {}",
-            p.world.0,
-            worlds.len()
-        );
+        worlds.check(p.world, format_args!("problem {pi}"))?;
         // A pose goal's IK keeps the held joints where the start has them.
         let goal = match &p.goal {
-            Goal::Joints(q) => q,
+            Goal::Joints(q) => {
+                ensure_input!(
+                    q.len() == n && q.iter().all(|v| v.is_finite()) && robot.within(q),
+                    "problem {pi}: the goal must have {n} finite values within the joint limits"
+                );
+                q
+            }
             Goal::Poses(_) => &p.start,
         };
-        ensure_input!(
-            goal.len() == n && goal.iter().all(|v| v.is_finite()) && robot.within(goal),
-            "problem {pi}: the goal must have {n} finite values within the joint limits"
-        );
         ensure_input!(
             crate::rrt::holds(&p.start, goal, &p.hold),
             "problem {pi}: held joints must be joints of the robot, with the start's values in the goal"
@@ -913,11 +906,9 @@ fn check(robot: &Robot, worlds: &Worlds, problems: &[PlanProblem], o: &PlanSetti
                 robot.hands(),
                 targets.len()
             );
-            if let Some(pose) = targets.iter().flatten().find(|t| !t.is_unit()) {
-                return Err(crate::error::input!(
-                    "problem {pi}: a pose goal needs a finite position and a unit-quaternion \
-                     rotation, got {pose:?}"
-                ));
+            let goals = targets.iter().flatten();
+            for pose in goals {
+                pose.check(format_args!("problem {pi}: goal pose"))?;
             }
         }
         check_tool_offsets(robot, pi, &p.goal, &p.tool_offsets)?;
@@ -972,10 +963,10 @@ fn check_tool_offsets(
         robot.hands(),
         offsets.len()
     );
-    ensure_input!(
-        offsets.iter().flatten().all(Pose::is_unit),
-        "problem {pi}: tool_offsets need a finite position and a unit-quaternion rotation"
-    );
+    let poses = offsets.iter().flatten();
+    for pose in poses {
+        pose.check(format_args!("problem {pi}: tool_offsets"))?;
+    }
     if matches!(goal, Goal::Joints(_)) {
         ensure_input!(
             offsets.iter().all(Option::is_none),
@@ -2324,14 +2315,13 @@ fn seed_path(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
 
     use glam::{Quat, Vec3};
 
     use super::*;
     use crate::robot::RobotOptions;
     use crate::types::ObstacleId;
-    use crate::{Obstacle, Timing, World, common};
+    use crate::{Obstacle, Timing, World, common, fixtures};
 
     /// The control points pass through the ends and every pinned waypoint, and with every
     /// waypoint pinned the curve runs along the path; without pins they spread evenly along it.
@@ -2440,19 +2430,7 @@ mod tests {
         use crate::constraint::HandConstraint;
         use crate::world::World;
 
-        let fingers = [
-            ("panda_finger_joint1".to_string(), 0.04),
-            ("panda_finger_joint2".to_string(), 0.04),
-        ];
-        let options = RobotOptions {
-            lock_joints: HashMap::from(fingers),
-            ..Default::default()
-        };
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/assets/franka/franka_panda.urdf"
-        );
-        let robot = Robot::load(path, &options).unwrap();
+        let robot = fitted_panda();
         let device = Device::cpu(&robot).unwrap();
         let worlds = device.upload(&[World::default()]).unwrap();
         let (n, start) = (robot.dof(), robot.default_q().to_vec());
@@ -2482,19 +2460,7 @@ mod tests {
 
         use crate::world::{Obstacle, Touch, World};
 
-        let fingers = [
-            ("panda_finger_joint1".to_string(), 0.04),
-            ("panda_finger_joint2".to_string(), 0.04),
-        ];
-        let options = RobotOptions {
-            lock_joints: HashMap::from(fingers),
-            ..Default::default()
-        };
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/assets/franka/franka_panda.urdf"
-        );
-        let robot = Robot::load(path, &options).unwrap();
+        let robot = fitted_panda();
         let device = Device::cpu(&robot).unwrap();
         let (n, start) = (robot.dof(), robot.default_q().to_vec());
         let hand = robot.ee_pose(&start, Hand(0));
@@ -2572,15 +2538,7 @@ mod tests {
     fn grown_splines_near_the_straight_line_are_optimized() {
         use crate::world::World;
 
-        let fingers = [
-            ("panda_finger_joint1".to_string(), 0.04),
-            ("panda_finger_joint2".to_string(), 0.04),
-        ];
-        let options = RobotOptions {
-            lock_joints: HashMap::from(fingers),
-            ..Default::default()
-        };
-        let robot = Robot::load("assets/franka/franka_panda.urdf", &options).unwrap();
+        let robot = fitted_panda();
         let device = Device::cpu(&robot).unwrap();
         let worlds = device.upload(&[World::default()]).unwrap();
         let (n, start) = (robot.dof(), robot.default_q().to_vec());
@@ -2666,19 +2624,7 @@ mod tests {
     /// to the end: the samples before it are ones the last check passed.
     #[test]
     fn rechecks_start_where_the_spline_changed() {
-        use crate::robot::{CollisionModel, RobotOptions};
-        let fingers = [
-            ("panda_finger_joint1".to_string(), 0.04),
-            ("panda_finger_joint2".to_string(), 0.04),
-        ];
-        let options = RobotOptions {
-            lock_joints: HashMap::from(fingers),
-            collision_model: Some(
-                CollisionModel::load("assets/franka/panda_collision.json").unwrap(),
-            ),
-            ..Default::default()
-        };
-        let robot = Robot::load("assets/franka/franka_panda.urdf", &options).unwrap();
+        let robot = fixtures::panda();
         let n = robot.dof();
         let path: Vec<f32> = (0..6)
             .flat_map(|w| (0..n).map(move |j| 0.5 * ((j + 1) as f32 * w as f32 * 0.5).sin()))
@@ -2748,15 +2694,7 @@ mod tests {
     /// paths has waypoints, each time starting over spread along the smoothed path, unpinned.
     #[test]
     fn splines_grow_until_as_dense_as_their_waypoints() {
-        let fingers = [
-            ("panda_finger_joint1".to_string(), 0.04),
-            ("panda_finger_joint2".to_string(), 0.04),
-        ];
-        let options = RobotOptions {
-            lock_joints: HashMap::from(fingers),
-            ..Default::default()
-        };
-        let robot = Robot::load("assets/franka/franka_panda.urdf", &options).unwrap();
+        let robot = fitted_panda();
         let n = robot.dof();
         let zigzag = |waypoints: usize| -> Vec<f32> {
             (0..waypoints)
@@ -2947,25 +2885,26 @@ mod tests {
         );
     }
 
+    fn fitted_panda() -> Robot {
+        let options = RobotOptions {
+            lock_joints: fixtures::panda_fingers(),
+            ..Default::default()
+        };
+        Robot::load(fixtures::PANDA, &options).unwrap()
+    }
+
     /// The Panda as the examples load it: its hand `ee_link`, its fingers held open 8 cm apart, at
     /// its ready pose, on its shipped spheres.
     fn panda() -> Robot {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/franka");
         let ready = [0.0, -1.3, 0.0, -2.5, 0.0, 1.5, 0.8].iter().enumerate();
         let options = RobotOptions {
             ee_links: vec!["ee_link".into()],
-            lock_joints: HashMap::from(
-                ["panda_finger_joint1", "panda_finger_joint2"].map(|j| (j.into(), 0.04)),
-            ),
             default_q: ready
                 .map(|(k, &q)| (format!("panda_joint{}", k + 1), q))
                 .collect(),
-            collision_model: Some(
-                crate::CollisionModel::load(format!("{dir}/panda_collision.json")).unwrap(),
-            ),
-            ..Default::default()
+            ..fixtures::panda_options()
         };
-        Robot::load(format!("{dir}/franka_panda.urdf"), &options).unwrap()
+        Robot::load(fixtures::PANDA, &options).unwrap()
     }
 
     /// The hand pointing down, `position` in front of the robot.

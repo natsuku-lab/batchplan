@@ -204,14 +204,30 @@ pub struct Follower {
     goal: Vec<f32>,
     trajectory: Trajectory,
     began: f32,
-    /// A replan and the time it takes over.
-    next: Option<(Trajectory, f32)>,
-    stopping: bool,
-    /// What the stop it is on is for.
-    stopped_for: Vec<Contact>,
+    mode: Mode,
     o: FollowerOptions,
     /// What it holds as mass, where the robot keeps torque limits.
     carried: Option<Carried>,
+}
+
+#[derive(Clone, Debug)]
+enum Mode {
+    /// A replan, if any, and the time it takes over.
+    Following(Option<(Trajectory, f32)>),
+    Stopping(Vec<Contact>),
+    Held,
+}
+
+impl Mode {
+    fn clear(&self) -> FollowStatus {
+        match self {
+            Self::Following(_) => FollowStatus::Following,
+            Self::Stopping(contacts) => FollowStatus::Stopping {
+                contacts: contacts.clone(),
+            },
+            Self::Held => FollowStatus::Blocked,
+        }
+    }
 }
 
 /// How far apart a GPU device's clearances and its CPU threads' may be (meters), as the parity
@@ -295,9 +311,7 @@ impl Follower {
             goal,
             trajectory,
             began: now,
-            next: None,
-            stopping: false,
-            stopped_for: vec![],
+            mode: Mode::Following(None),
             carried: held::carried(robot, &o.holding)?,
             o,
         })
@@ -316,6 +330,8 @@ impl Follower {
     }
 
     /// The state to command at `now`, given the state the robot was `measured` in, if known.
+    /// Measured positions follow the start joint limits (`RobotOptions::limit_tolerance`). An
+    /// off-path measurement cancels a pending takeover even if planning from the measurement fails.
     /// First, when the measured state is farther from the trajectory than the tolerance, a new
     /// trajectory from it ([`FollowStatus::Reanchored`]), or a hold there where it does not
     /// replan; then, when the rest of the motion collides in `worlds`, a replan from the state the
@@ -333,25 +349,31 @@ impl Follower {
     ) -> Result<Tick> {
         ensure_input!(now.is_finite(), "a tick at a finite time, got {now}");
         let n = self.robot.dof();
-        if let Some(m) = measured {
-            let finite = |v: &[f32]| v.len() == n && v.iter().all(|x| x.is_finite());
-            ensure_input!(
-                finite(&m.position) && finite(&m.velocity),
-                "a measured state needs {n} finite positions and velocities"
-            );
-        }
-        if let Some((trajectory, at)) = self.next.take_if(|(_, at)| now >= *at) {
-            self.trajectory = trajectory;
-            self.began = at;
-        }
-        let duration = self.trajectory.duration();
-        let t = (now - self.began).max(0.0);
+        let measured = measured
+            .map(|m| {
+                let position = measured_position(&self.robot, m)?;
+                ensure_input!(
+                    m.velocity.len() == n && m.velocity.iter().all(|x| x.is_finite()),
+                    "a measured state needs {n} finite velocities"
+                );
+                Result::Ok((position, m.velocity.as_slice()))
+            })
+            .transpose()?;
+        let takeover = match &mut self.mode {
+            Mode::Following(next) => next.take_if(|(_, at)| now >= *at),
+            Mode::Stopping(_) | Mode::Held => None,
+        };
+        let (trajectory, began) = takeover
+            .as_ref()
+            .map_or((&self.trajectory, self.began), |(next, at)| (next, *at));
+        let duration = trajectory.duration();
+        let t = (now - began).max(0.0);
         let mut state = JointState::new(n);
-        self.trajectory.at(t.min(duration), &mut state);
-        if let Some(m) = measured {
+        trajectory.at(t.min(duration), &mut state);
+        if let Some((position, velocity)) = measured {
             let off = (0..n)
                 .map(|j| {
-                    let d = m.position[j] - state.position[j];
+                    let d = position[j] - state.position[j];
                     if self.robot.continuous()[j] {
                         (d + PI).rem_euclid(TAU) - PI
                     } else {
@@ -361,14 +383,20 @@ impl Follower {
                 })
                 .fold(0.0, f32::max);
             if off > self.o.tolerance {
-                return self.reanchor(device, worlds, now, m, off);
+                if let Mode::Following(next) = &mut self.mode {
+                    *next = None;
+                }
+                return self.reanchor(device, worlds, now, position.into_owned(), velocity, off);
             }
         }
+        if let Some((next, at)) = takeover {
+            self.trajectory = next;
+            self.began = at;
+        }
         if t >= duration {
-            let status = if self.stopping {
-                FollowStatus::Blocked
-            } else {
-                FollowStatus::Arrived
+            let status = match self.mode {
+                Mode::Following(_) => FollowStatus::Arrived,
+                Mode::Stopping(_) | Mode::Held => FollowStatus::Blocked,
             };
             return Ok(Tick { state, status });
         }
@@ -382,7 +410,7 @@ impl Follower {
             from: t,
             to: duration,
         }];
-        if let Some((next, at)) = &self.next {
+        if let Mode::Following(Some((next, at))) = &self.mode {
             rest[0].to = (at - self.began).min(duration);
             rest.push(Stretch {
                 trajectory: next,
@@ -393,26 +421,22 @@ impl Follower {
         }
         let hit = self.first_collision(checked, worlds, &rest)?;
         let Some(mut hit) = hit else {
-            let status = if self.stopping {
-                FollowStatus::Stopping {
-                    contacts: self.stopped_for.clone(),
-                }
-            } else {
-                FollowStatus::Following
-            };
-            return Ok(Tick { state, status });
+            return Ok(Tick {
+                state,
+                status: self.mode.clear(),
+            });
         };
-        if self.stopping {
+        let Mode::Following(next) = &mut self.mode else {
             return Ok(Tick {
                 state,
                 status: hit.collides(),
             });
-        }
+        };
         // A pending replan that collides, as where what it went around has moved since, is
         // dropped, and the rest of the motion is this trajectory alone: where that is clear, it is
         // followed on; where it collides, it is planned again as at any tick, from where this
         // trajectory is no sooner than `budget + lead` on and before where it collides.
-        if self.next.take().is_some() {
+        if next.take().is_some() {
             let alone = [Stretch {
                 trajectory: &self.trajectory,
                 began: self.began,
@@ -469,7 +493,7 @@ impl Follower {
                 )
             {
                 let at = self.began + start;
-                self.next = Some((next.clone(), at));
+                self.mode = Mode::Following(Some((next.clone(), at)));
                 return Ok(Tick {
                     state,
                     status: FollowStatus::Replanned {
@@ -492,8 +516,7 @@ impl Follower {
         };
         self.trajectory = stop;
         self.began = now;
-        self.stopping = true;
-        self.stopped_for = hit.contacts;
+        self.mode = Mode::Stopping(hit.contacts);
         self.trajectory.at(0.0, &mut state);
         let rest = [Stretch {
             trajectory: &self.trajectory,
@@ -503,36 +526,29 @@ impl Follower {
         }];
         let status = match self.first_collision(checked, worlds, &rest)? {
             Some(hit) => hit.collides(),
-            None => FollowStatus::Stopping {
-                contacts: self.stopped_for.clone(),
-            },
+            None => self.mode.clear(),
         };
         Ok(Tick { state, status })
     }
 
-    /// A new trajectory to the goal from the measured state `m`, taking over now: from its
+    /// A new trajectory to the goal from the measured state, taking over now: from its
     /// position (within the joint ranges) and its velocity (within the limits), planned within the
-    /// budget. Where none is found, `m` breaks the constraints or the follower does not replan, the
-    /// robot is held at rest where it is, blocked.
+    /// budget. If planning fails to find a path, the state breaks the constraints, or the
+    /// follower keeps its path, it holds the robot at rest where measured.
     fn reanchor(
         &mut self,
         device: &Device,
         worlds: &Worlds,
         now: f32,
-        m: &JointState,
+        position: Vec<f32>,
+        velocity: &[f32],
         off: f32,
     ) -> Result<Tick> {
         let n = self.robot.dof();
-        let position: Vec<f32> = (0..n)
-            .map(|j| {
-                let [lo, hi] = self.robot.bounds(j);
-                m.position[j].clamp(lo, hi)
-            })
-            .collect();
         let velocity: Vec<f32> = (0..n)
             .map(|j| {
                 let most = self.robot.max_velocity()[j];
-                m.velocity[j].clamp(-most, most)
+                velocity[j].clamp(-most, most)
             })
             .collect();
         let moving = velocity.iter().any(|&v| v != 0.0);
@@ -540,8 +556,6 @@ impl Follower {
             velocity,
             acceleration: vec![0.0; n],
         };
-        self.next = None;
-        self.began = now;
         let inside = constraint::breach(&self.robot, &self.o.constraints, &position).is_none();
         let planned = if self.o.keeps == Keeps::Goal && inside {
             let problem = PlanProblem {
@@ -581,7 +595,8 @@ impl Follower {
         let mut state = JointState::new(n);
         if let Some(trajectory) = planned {
             self.trajectory = trajectory;
-            self.stopping = false;
+            self.mode = Mode::Following(None);
+            self.began = now;
             self.trajectory.at(0.0, &mut state);
             return Ok(Tick {
                 state,
@@ -591,7 +606,8 @@ impl Follower {
         // Held where it is: a motion that does not move, at the measured position.
         let still: Vec<f32> = position.iter().copied().cycle().take(7 * n).collect();
         self.trajectory = Trajectory::capped(&self.robot, &still, 1.0, &[], self.carried.as_ref())?;
-        self.stopping = true;
+        self.mode = Mode::Held;
+        self.began = now;
         state.position = position;
         Ok(Tick {
             state,
@@ -806,7 +822,8 @@ const STUCK: f32 = 1e-2;
 /// would bring the robot within 2 cm of an obstacle and braked to rest where it would bring it
 /// within 2 mm, and each joint brakes in time to rest within its range. A step that slows or halts
 /// lists what for ([`ServoStep::contacts`]); one whose free joints give the hand under a hundredth
-/// of the motion asked is [`ServoStatus::Stalled`].
+/// of the motion asked is [`ServoStatus::Stalled`]. Measured positions follow the start joint
+/// limits (`RobotOptions::limit_tolerance`).
 pub fn servo(
     device: &Device,
     worlds: &Worlds,
@@ -820,6 +837,33 @@ pub fn servo(
     servo_with(device, worlds, world, state, target, &o)
 }
 
+/// The measured position, borrowed unless a joint just beyond its limit needs clamping.
+fn measured_position<'a>(robot: &Robot, state: &'a JointState) -> Result<Cow<'a, [f32]>> {
+    let mut position = Cow::Borrowed(state.position.as_slice());
+    robot.correct_position(&state.position, "measured position", |j, value| {
+        position.to_mut()[j] = value;
+    })?;
+    Ok(position)
+}
+
+/// A servo's corrected position and the measured derivatives that go with it.
+#[derive(Clone, Copy)]
+struct ServoState<'a> {
+    position: &'a [f32],
+    velocity: &'a [f32],
+    acceleration: &'a [f32],
+}
+
+impl<'a> From<&'a JointState> for ServoState<'a> {
+    fn from(state: &'a JointState) -> Self {
+        Self {
+            position: &state.position,
+            velocity: &state.velocity,
+            acceleration: &state.acceleration,
+        }
+    }
+}
+
 /// [`servo`] with settings `o`.
 fn servo_with(
     device: &Device,
@@ -831,8 +875,9 @@ fn servo_with(
 ) -> Result<ServoStep> {
     let robot = device.robot();
     let n = robot.dof();
+    let position = measured_position(robot, state)?;
     ensure_input!(
-        state.position.len() == n && state.velocity.len() == n && state.acceleration.len() == n,
+        state.velocity.len() == n && state.acceleration.len() == n,
         "a state of {n} joints, got {} positions, {} velocities and {} accelerations",
         state.position.len(),
         state.velocity.len(),
@@ -840,25 +885,24 @@ fn servo_with(
     );
     let finite = |v: &[f32]| v.iter().all(|x| x.is_finite());
     ensure_input!(
-        finite(&state.position) && finite(&state.velocity) && finite(&state.acceleration),
+        finite(&state.velocity) && finite(&state.acceleration),
         "a finite state, got {state:?}"
     );
     ensure_input!(
         target.position.is_finite() && target.rotation.is_finite(),
         "a finite target, got {target:?}"
     );
-    ensure_input!(
-        o.hand.0 < robot.hands(),
-        "hand {} of {}",
-        o.hand.0,
-        robot.hands()
-    );
+    robot.check_hand(o.hand, "the servo hand argument names ")?;
     ensure_input!(
         o.dt > 0.0 && o.dt.is_finite(),
         "servo needs a finite positive period, got {} s",
         o.dt
     );
-    let q = &state.position;
+    let state = ServoState {
+        position: &position,
+        ..ServoState::from(state)
+    };
+    let q = state.position;
     let pose = robot.ee_pose(q, o.hand);
     let dp = target.position - pose.position;
     let turn = target.rotation * pose.rotation.inverse();
@@ -883,7 +927,7 @@ fn servo_with(
     // path, with the state it starts in, in one batch.
     let (full, share) = full_speed(robot, state, twist, at_target, o);
     let brake = command(robot, state, &vec![0.0; n], o.dt);
-    let mut configs = q.clone();
+    let mut configs = q.to_vec();
     for s in [&full, &brake] {
         configs.extend(braking_path(robot, s, o.dt));
     }
@@ -948,7 +992,7 @@ fn servo_with(
 #[inline(never)]
 fn full_speed(
     robot: &Robot,
-    state: &JointState,
+    state: ServoState<'_>,
     twist: [f32; 6],
     at_target: bool,
     o: &ServoSettings,
@@ -959,7 +1003,7 @@ fn full_speed(
     }
     let mut reach = Reach::new(robot);
     let bound = |j: usize, wanted: f32| in_place_of(robot, state, j, wanted, o.dt);
-    let q = &state.position;
+    let q = state.position;
     reach.velocity(robot, o.hand.0, q, twist, o.damping, bound, &mut qdot);
     // The solve weighs the twist's linear and angular parts as one, and near a weak direction
     // gives more of one for less of the other: the joints not held are slowed as one where
@@ -994,7 +1038,7 @@ fn full_speed(
         let stopped = !held.is_nan()
             && braked_for_end(robot, state, j, qdot[j], o.dt).is_some()
             && full.velocity[j] * qdot[j] <= 0.0
-            && braked_for_end(robot, &full, j, qdot[j], o.dt).is_some();
+            && braked_for_end(robot, (&full).into(), j, qdot[j], o.dt).is_some();
         qdot[j] = if stopped {
             held
         } else {
@@ -1007,7 +1051,13 @@ fn full_speed(
 /// The velocity joint `j` will have a period on in place of `wanted`, where [`command`] would not
 /// take it there from `state`: its velocity limit, or what braking for an end of its range
 /// leaves it ([`braked_for_end`]). `None` for a velocity `command` follows as asked.
-fn in_place_of(robot: &Robot, state: &JointState, j: usize, wanted: f32, dt: f32) -> Option<f32> {
+fn in_place_of(
+    robot: &Robot,
+    state: ServoState<'_>,
+    j: usize,
+    wanted: f32,
+    dt: f32,
+) -> Option<f32> {
     let vmax = robot.max_velocity()[j];
     let within = wanted.clamp(-vmax, vmax);
     braked_for_end(robot, state, j, wanted, dt).or_else(|| (within != wanted).then_some(within))
@@ -1017,7 +1067,7 @@ fn in_place_of(robot: &Robot, state: &JointState, j: usize, wanted: f32, dt: f32
 /// would brake it for the end of its range it is asked toward: what braking leaves it.
 fn braked_for_end(
     robot: &Robot,
-    state: &JointState,
+    state: ServoState<'_>,
     j: usize,
     wanted: f32,
     dt: f32,
@@ -1088,7 +1138,7 @@ fn slowed_for(
 /// The state one period `dt` on from `state` that tracks the joint velocities `qdot`: within the
 /// velocity, acceleration and jerk limits, reaching each velocity without overshooting it, and
 /// braking a joint instead where braking any later would carry it past the end of its range.
-fn command(robot: &Robot, state: &JointState, qdot: &[f32], dt: f32) -> JointState {
+fn command(robot: &Robot, state: ServoState<'_>, qdot: &[f32], dt: f32) -> JointState {
     let (vmax, amax, jmax) = (
         robot.max_velocity(),
         robot.max_acceleration(),
@@ -1118,7 +1168,7 @@ fn command(robot: &Robot, state: &JointState, qdot: &[f32], dt: f32) -> JointSta
 /// it); the accelerations that gives are approached by one share too, the least any joint's jerk
 /// limit allows. A joint never accelerates toward its velocity harder than it would alone, and
 /// one `command` would brake for an end of its range is braked as there, apart from the rest.
-fn track(robot: &Robot, state: &JointState, qdot: &[f32], dt: f32) -> JointState {
+fn track(robot: &Robot, state: ServoState<'_>, qdot: &[f32], dt: f32) -> JointState {
     let n = robot.dof();
     let (vmax, amax, jmax) = (
         robot.max_velocity(),

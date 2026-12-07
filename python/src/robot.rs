@@ -1199,7 +1199,7 @@ impl Robot {
             Ok(())
         } else {
             Err(InputError::new_err(format!(
-                "hand {hand} out of range: the robot has {}",
+                "the hand argument names hand {hand} of {}",
                 self.0.hands()
             )))
         }

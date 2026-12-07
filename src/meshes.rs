@@ -158,8 +158,12 @@ impl MeshModel {
             q.len(),
             item_world.len()
         );
-        if let Some(w) = item_world.iter().find(|w| w.0 >= worlds.len()) {
-            return Err(input!("world {} of {}", w.0, worlds.len()));
+        if let Some((i, w)) = item_world
+            .iter()
+            .enumerate()
+            .find(|(_, w)| w.0 >= worlds.len())
+        {
+            return Err(input!("item {i} references {w} of {}", worlds.len()));
         }
         for (i, w) in worlds.iter().enumerate() {
             w.check().map_err(|e| input!("world {i}: {e}"))?;

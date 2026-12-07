@@ -132,8 +132,9 @@ impl Held {
     /// on its own.
     pub fn attachment(&self, robot: &Robot) -> Result<AttachedObject> {
         let hands = self.hands().map(|(hand, _)| hand);
-        if let Some(hand) = hands.clone().find(|&hand| hand.0 >= robot.hands()) {
-            return Err(input!("hand {} of {}", hand.0, robot.hands()));
+        robot.check_hand(self.hand, "held.hand names ")?;
+        for (k, grip) in self.also.iter().enumerate() {
+            robot.check_hand(grip.hand, format_args!("held.also[{k}] names "))?;
         }
         let in_hand = self.grasp.rigid().inverse();
         let mut shapes: Vec<Obstacle> = self.shapes_at(in_hand).collect();
@@ -169,12 +170,7 @@ impl Held {
                 .join(" and "),
             payload.mass
         );
-        ensure_input!(
-            self.hand.0 < robot.hands(),
-            "hand {} of {}",
-            self.hand.0,
-            robot.hands()
-        );
+        robot.check_hand(self.hand, "the payload's held.hand names ")?;
         // A robot that has it attached carries its mass already.
         ensure_input!(
             !holds(robot, self.hand),
@@ -336,16 +332,37 @@ impl Held {
         Ok(())
     }
 
+    /// Checks the task's object before the other objects in `holding` become links of the robot.
+    pub(crate) fn check_for_task(
+        &self,
+        robot: &Robot,
+        worlds: &Worlds,
+        holding: &[Held],
+        what: &str,
+    ) -> Result<()> {
+        let others: Vec<Hand> = holding.iter().map(|h| h.hand).collect();
+        self.check_on(robot, &others, what)?;
+        if let Some((hand, _)) = self.hands().find(|(hand, _)| others.contains(hand)) {
+            return Err(input!(
+                "{what}: {hand} holds an object in the task's `holding` already"
+            ));
+        }
+        check_order(
+            robot.links.len() + holding.len(),
+            worlds,
+            std::slice::from_ref(self),
+            what,
+        )
+    }
+
     /// Whether `robot`, which must not hold one in that hand already, can hold it, whatever the
     /// worlds, its `touch_links` naming links of the robot or of `others`, the objects held with
     /// it: an `Error::Input` naming `what` holds it where not.
-    pub(crate) fn check_on(&self, robot: &Robot, others: &[Hand], what: &str) -> Result<()> {
-        ensure_input!(
-            self.hand.0 < robot.hands(),
-            "{what}: holds an object in hand {} of {}",
-            self.hand.0,
-            robot.hands()
-        );
+    fn check_on(&self, robot: &Robot, others: &[Hand], what: &str) -> Result<()> {
+        robot.check_hand(
+            self.hand,
+            format_args!("{what}: the held object's hand names "),
+        )?;
         ensure_input!(
             !holds(robot, self.hand),
             "{what}: hand {} holds an object, and the robot already holds one there, as a task's \
@@ -354,9 +371,12 @@ impl Held {
             self.hand.0
         );
         for (k, grip) in self.also.iter().enumerate() {
+            robot.check_hand(
+                grip.hand,
+                format_args!("{what}: the held object's also[{k}].hand names "),
+            )?;
             ensure_input!(
-                grip.hand.0 < robot.hands()
-                    && grip.hand != self.hand
+                grip.hand != self.hand
                     && self.also[..k].iter().all(|other| other.hand != grip.hand),
                 "{what}: hand {} holds the object too, which must be another of the robot's {} \
                  hands than hand {}, named once",
@@ -364,13 +384,10 @@ impl Held {
                 robot.hands(),
                 self.hand.0
             );
-            ensure_input!(
-                grip.grasp.is_unit(),
-                "{what}: hand {}'s grasp of the held object must be finite with a unit rotation, \
-                 got {:?}",
-                grip.hand.0,
-                grip.grasp
-            );
+            grip.grasp.check(format_args!(
+                "{what}: {}'s grasp of the held object",
+                grip.hand
+            ))?;
             ensure_input!(
                 !holds(robot, grip.hand),
                 "{what}: hand {} holds the object too, and the robot already holds one there, as \
@@ -380,7 +397,7 @@ impl Held {
             );
         }
         for part in &self.touch_links {
-            spelled(part, what)?;
+            check_part(robot, part, format_args!("{what}: touch_links"))?;
         }
         let unknown = |part: &&RobotPart| match part {
             RobotPart::Link(name) => robot.links.iter().all(|l| l.name != *name),
@@ -429,11 +446,7 @@ impl Held {
                 input!("{what}: what the held object carries, shape {k}: {e}, got {rider:?}")
             })?;
         }
-        ensure_input!(
-            self.grasp.is_unit(),
-            "{what}: the held grasp must be finite with a unit rotation, got {:?}",
-            self.grasp
-        );
+        self.grasp.check(format_args!("{what}: the held grasp"))?;
         if let Some(fault) = self.payload.as_ref().and_then(Inertial::fault) {
             return Err(input!("{what}: the held object's payload has {fault}"));
         }
@@ -515,18 +528,25 @@ pub(crate) fn part(name: &str) -> RobotPart {
     }
 }
 
-/// An input error naming `what` where `part` is a link named as what a hand holds is attached
-/// ([`held_link`]): that part is [`RobotPart::Held`], and has no other spelling.
-pub(crate) fn spelled(part: &RobotPart, what: &str) -> Result<()> {
-    if let RobotPart::Link(name) = part
-        && let RobotPart::Held(hand) = self::part(name)
-    {
-        return Err(input!(
-            "{what}: the link {name:?} is what {hand} holds: name it `RobotPart::Held(Hand({}))`",
-            hand.0
-        ));
+/// Checks a touch argument's hand index or link spelling. A held link has one spelling,
+/// [`RobotPart::Held`], even on a robot with the object already attached.
+pub(crate) fn check_part(
+    robot: &Robot,
+    part: &RobotPart,
+    what: impl std::fmt::Display,
+) -> Result<()> {
+    match part {
+        RobotPart::Held(hand) => robot.check_hand(*hand, format_args!("{what} names ")),
+        RobotPart::Link(name) => {
+            if let RobotPart::Held(hand) = self::part(name) {
+                return Err(input!(
+                    "{what}: the link {name:?} is what {hand} holds: name it `RobotPart::Held(Hand({}))`",
+                    hand.0
+                ));
+            }
+            Ok(())
+        }
     }
-    Ok(())
 }
 
 /// The name of the link `part` is on a robot that has it.
@@ -544,6 +564,11 @@ pub(crate) fn holds(robot: &Robot, hand: Hand) -> bool {
     robot.links.iter().any(|l| l.name == link)
 }
 
+/// Whether the hand will be occupied after attaching the task's other objects.
+pub(crate) fn occupied(robot: &Robot, holding: &[Held], hand: Hand) -> bool {
+    holds(robot, hand) || holding.iter().any(|held| held.hand == hand)
+}
+
 /// Whether `robot`, holding nothing in the hands that hold them, can hold each of `holding` at
 /// once in `worlds`: an `Error::Input` naming `what()` where not. `what` is named only where
 /// something is held, so that a batch that holds nothing makes no name for each item.
@@ -558,7 +583,7 @@ pub(crate) fn check_holding(
     }
     let what = what();
     check_holding_on(robot, holding, &what)?;
-    check_order(robot, worlds, holding, &what)
+    check_order(robot.links.len(), worlds, holding, &what)
 }
 
 /// Whether `robot`, holding nothing in the hands that hold them, can hold each of `holding` at
@@ -601,7 +626,7 @@ fn attach_order(
     holding: &[Held],
     what: &str,
 ) -> Result<Vec<usize>> {
-    check_order(robot, worlds, holding, what)?;
+    check_order(robot.links.len(), worlds, holding, what)?;
     let numbered = (robot.links.len()..).map_while(|link| worlds.link_name(link));
     let mut order: Vec<usize> = numbered
         .filter_map(|link| holding_as(holding, &part(link)))
@@ -614,7 +639,7 @@ fn attach_order(
 /// That `holding` can be attached in an order `worlds` take ([`attach_order`]): an `Error::Input`
 /// naming `what` where the worlds number a link that `holding` lacks before one it has, or one at
 /// all where it holds an object they do not number, which is attached after those they do.
-fn check_order(robot: &Robot, worlds: &Worlds, holding: &[Held], what: &str) -> Result<()> {
+fn check_order(first_link: usize, worlds: &Worlds, holding: &[Held], what: &str) -> Result<()> {
     let refused = |hand: Hand, lacking: &RobotPart| {
         input!(
             "{what}: holds an object in {hand}, and these worlds let {lacking} touch obstacles \
@@ -622,7 +647,7 @@ fn check_order(robot: &Robot, worlds: &Worlds, holding: &[Held], what: &str) -> 
              that do not name it"
         )
     };
-    let numbered = || (robot.links.len()..).map_while(|link| worlds.link_name(link).map(part));
+    let numbered = || (first_link..).map_while(|link| worlds.link_name(link).map(part));
     let (mut lacking, mut named) = (None, 0);
     for link in numbered() {
         match holding_as(holding, &link) {
@@ -1087,6 +1112,7 @@ pub(crate) fn by_task_hold<R: Send>(
     holding: &[&[Held]],
     run: impl Fn(&Device, &[usize]) -> Result<Vec<R>> + Sync,
 ) -> Result<Vec<R>> {
+    device.check_worlds(worlds)?;
     for (i, &held) in holding.iter().enumerate() {
         if held.is_empty() {
             continue;
@@ -1095,7 +1121,7 @@ pub(crate) fn by_task_hold<R: Send>(
         check_holding_on(device.robot(), held, &what)?;
         // A task attaches its own object after these: worlds that number it before one of them,
         // as they number hands in order, cannot serve the task.
-        if let Err(why) = check_order(device.robot(), worlds, held, &what) {
+        if let Err(why) = check_order(device.robot().links.len(), worlds, held, &what) {
             return Err(input!(
                 "{why}; a task's own object is attached after them: let it touch what it rests \
                  on by the task's `support`"
@@ -1172,28 +1198,20 @@ pub struct Grip {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
 
     use glam::{Quat, Vec3};
 
     use super::*;
-    use crate::robot::{CollisionModel, RobotOptions};
+    use crate::fixtures;
+    use crate::robot::RobotOptions;
     use crate::types::ObstacleId;
 
     fn panda() -> Robot {
-        let fingers = [
-            ("panda_finger_joint1".to_string(), 0.04),
-            ("panda_finger_joint2".to_string(), 0.04),
-        ];
         let options = RobotOptions {
             ee_links: vec!["ee_link".into()],
-            lock_joints: HashMap::from(fingers),
-            collision_model: Some(
-                CollisionModel::load("assets/franka/panda_collision.json").unwrap(),
-            ),
-            ..Default::default()
+            ..fixtures::panda_options()
         };
-        Robot::load("assets/franka/franka_panda.urdf", &options).unwrap()
+        Robot::load(fixtures::PANDA, &options).unwrap()
     }
 
     /// What a hand comes to hold is the link after the robot's own: with 64 of its own, the
@@ -1230,13 +1248,8 @@ mod tests {
         );
     }
 
-    /// Devices on one GPU or thread pool fit a held object once and keep it, the least recently
-    /// used going first.
-    #[test]
-    fn devices_on_one_hardware_fit_a_held_object_once() {
-        let robot = panda();
-        let device = Device::cpu(&robot).unwrap();
-        let can = Held {
+    fn can() -> Held {
+        Held {
             parts: vec![],
             carries: vec![],
             touch_links: vec![],
@@ -1247,7 +1260,80 @@ mod tests {
             object: Obstacle::cylinder(Vec3::ZERO, 0.03, 0.06),
             grasp: Pose::IDENTITY,
             payload: None,
+        }
+    }
+
+    #[cfg(feature = "plan")]
+    #[test]
+    fn an_idle_place_checks_the_other_holding_hand() {
+        let robot = panda();
+        let device = Device::cpu(&robot).unwrap();
+        let worlds = device.upload(&[crate::World::default()]).unwrap();
+        let mut held = can();
+        held.also.push(Grip {
+            hand: Hand(4),
+            grasp: Pose::IDENTITY,
+        });
+        let task = crate::Place {
+            idle: Some(robot.default_q().to_vec()),
+            ..crate::Place::new(robot.default_q(), held, [Pose::IDENTITY])
         };
+        let error = crate::place(&device, &worlds, &[task], &Default::default()).unwrap_err();
+        assert!(
+            matches!(error, crate::Error::Input(ref s) if s.contains("also[0]") && s.contains("hand 4 of 1")),
+            "{error}"
+        );
+    }
+
+    #[cfg(feature = "plan")]
+    #[test]
+    fn invalid_tasks_leave_the_holder_cache_empty() {
+        let robot = crate::common::two_pandas().unwrap();
+        let device = Device::cpu(&robot).unwrap();
+        let held = can();
+        let world = crate::World::new(vec![held.object.clone()]);
+        let worlds = device.upload(&[world]).unwrap();
+        let good = crate::Pick {
+            hand: Hand(1),
+            holding: vec![held],
+            ..crate::Pick::new(robot.default_q(), ObstacleId(0), [Pose::IDENTITY])
+        };
+        let mut bad_pose = good.clone();
+        bad_pose.grasps[0].pose.position.x = f32::NAN;
+        for bad in [
+            crate::Pick {
+                world: crate::WorldId(7),
+                ..good.clone()
+            },
+            crate::Pick {
+                hand: Hand(7),
+                ..good.clone()
+            },
+            bad_pose,
+        ] {
+            let error = crate::pick(&device, &worlds, &[good.clone(), bad], &Default::default())
+                .unwrap_err();
+            assert!(
+                matches!(error, crate::Error::Input(ref s) if s.contains("task 1")),
+                "{error}"
+            );
+            assert!(
+                device
+                    .holders()
+                    .get(device.instance(), &good.holding, &[0])
+                    .is_none(),
+                "an invalid batch built the holder for its first task"
+            );
+        }
+    }
+
+    /// Devices on one GPU or thread pool fit a held object once and keep it, the least recently
+    /// used going first.
+    #[test]
+    fn devices_on_one_hardware_fit_a_held_object_once() {
+        let robot = panda();
+        let device = Device::cpu(&robot).unwrap();
+        let can = can();
         let first = Fitted::new(&device, &robot, &[&can]).unwrap();
         let holder = holders(&device, &robot, &[&can]).unwrap().remove(0);
         let again = Fitted::new(&holder, &robot, &[&can]).unwrap();

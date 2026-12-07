@@ -23,6 +23,7 @@ Pass the hand constraints and held objects in `FollowerOptions`. [Timing a path]
 
 Resolve stopping contacts against the worlds from the tick where the stop began. A replan
 starts from the state predicted at `now + budget + lead`. A later replan supersedes an earlier one.
+An off-path measurement cancels the pending takeover even if reanchoring returns an error.
 Before takeover, `Following` can mean the detour is still pending or has been dropped.
 Stream `tick.state` to a remote controller that needs to follow that decision. The [control-loop example](../examples/control_loop.rs)
 shows a separate planning worker feeding a fixed-rate joint controller.

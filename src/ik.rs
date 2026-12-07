@@ -184,7 +184,8 @@ pub struct IkProblem {
     /// that hand moves where the seed has them, as an arm that waits.
     pub targets: Vec<Option<Pose>>,
     /// Where seed 0 starts instead of the robot's default configuration: the current state, for a
-    /// target close to it (see [`IkSolutions::nearest`]). Every seed starts held joints here.
+    /// target close to it (see [`IkSolutions::nearest`]). Every seed starts held joints here. The seed
+    /// follows the start joint limits (`RobotOptions::limit_tolerance`).
     pub seed: Option<Vec<f32>>,
     /// Joints that stay where the seed has them, in every seed, even where a targeted hand moves
     /// on them: a mobile base placed beside a table while its arms reach.
@@ -591,9 +592,8 @@ pub(crate) fn failures_with(
         problems.len(),
         result.problems()
     );
-    check(device.robot(), worlds, problems, o)?;
     // As the solve saw them: each hand that holds an object with one given a pose placed.
-    let placed = hands_placed(device.robot(), problems)?;
+    let placed = checked(device.robot(), worlds, problems, o)?;
     let problems = placed.reported.as_ref();
     let diagnosis = diagnose(device, worlds, problems, result, o, Seeds::Uniform)?;
     let verdicts = diagnosis.verdicts.into_iter().enumerate();
@@ -668,9 +668,8 @@ pub(crate) fn diagnose(
         vec![]
     } else {
         let unreached_problems = held::subset(problems, &unreached);
-        check(device.robot(), worlds, &unreached_problems, o)?;
-        let placed = hands_placed(device.robot(), &unreached_problems)?;
-        let beyond = beyond_reach(device.robot(), &placed.solving, o);
+        let placed = hands_placed(device.robot(), unreached_problems)?;
+        let beyond = beyond_reach(device.robot(), placed.solving(), o);
         (unreached.iter().zip(beyond))
             .filter_map(|(&p, beyond)| beyond.then_some(p))
             .collect()
@@ -688,8 +687,9 @@ pub(crate) fn diagnose(
         } else {
             Seeds::Uniform
         };
+        let placed = hands_placed(device.robot(), again)?;
         let unbounded = seeded(
-            device, worlds, &again, &unpushed, spread, /* bounded */ false,
+            device, worlds, placed, &unpushed, spread, /* bounded */ false,
         );
         Some(unbounded?.0)
     };
@@ -846,7 +846,7 @@ pub(crate) fn solve_with(
     let (result, _) = seeded(
         device,
         worlds,
-        problems,
+        checked(device.robot(), worlds, problems, o)?,
         o,
         Seeds::Uniform,
         /* bounded */ true,
@@ -874,8 +874,14 @@ pub(crate) struct IkTarget {
 /// Prepared IK problems: the solving copy (with tool offsets applied and partners placed) and the
 /// reported copy that diagnosis reads ([`diagnose`]).
 struct PlacedProblems<'a> {
-    solving: Cow<'a, [IkProblem]>,
+    solving: Option<Vec<IkProblem>>,
     reported: Cow<'a, [IkProblem]>,
+}
+
+impl PlacedProblems<'_> {
+    fn solving(&self) -> &[IkProblem] {
+        self.solving.as_deref().unwrap_or(&self.reported)
+    }
 }
 
 /// `problems` prepared for solving: each problem's `tool_offsets` folded into its `targets` (and
@@ -887,19 +893,19 @@ struct PlacedProblems<'a> {
 // out of line as this is, the `tasks` example's places on the CPU took 2% to 7% longer on an M3
 // Max at one codegen unit; unmeasured at sixteen and on x86.
 #[inline(never)]
-fn hands_placed<'a>(robot: &Robot, problems: &'a [IkProblem]) -> Result<PlacedProblems<'a>> {
+fn hands_placed<'a>(robot: &Robot, problems: Cow<'a, [IkProblem]>) -> Result<PlacedProblems<'a>> {
     let needs_work = |p: &IkProblem| {
         p.tool_offsets.iter().any(Option::is_some)
             || p.holding.iter().any(|held| !held.also.is_empty())
     };
     if !problems.iter().any(needs_work) {
         return Ok(PlacedProblems {
-            solving: Cow::Borrowed(problems),
-            reported: Cow::Borrowed(problems),
+            solving: None,
+            reported: problems,
         });
     }
     let mut solving = problems.to_vec();
-    let mut reported = problems.to_vec();
+    let mut reported = problems.into_owned();
     for (i, (solve, report)) in solving.iter_mut().zip(reported.iter_mut()).enumerate() {
         apply_tool_offsets(&mut solve.targets, &solve.tool_offsets);
         let pairs = solve.targets.iter().zip(&mut solve.tool_offsets);
@@ -928,7 +934,7 @@ fn hands_placed<'a>(robot: &Robot, problems: &'a [IkProblem]) -> Result<PlacedPr
         }
     }
     Ok(PlacedProblems {
-        solving: Cow::Owned(solving),
+        solving: Some(solving),
         reported: Cow::Owned(reported),
     })
 }
@@ -970,8 +976,14 @@ impl IkSettings {
     }
 }
 
-/// Whether `problems` and `o` can be solved for `robot` in `worlds`.
-fn check(robot: &Robot, worlds: &Worlds, problems: &[IkProblem], o: &IkSettings) -> Result<()> {
+/// The problems ready to solve, with their seeds corrected and hands placed.
+fn checked<'a>(
+    robot: &Robot,
+    worlds: &Worlds,
+    problems: &'a [IkProblem],
+    o: &IkSettings,
+) -> Result<PlacedProblems<'a>> {
+    let mut corrected = Cow::Borrowed(problems);
     let n = robot.dof();
     o.check_as("IK")?;
     ensure_input!(
@@ -988,30 +1000,28 @@ fn check(robot: &Robot, worlds: &Worlds, problems: &[IkProblem], o: &IkSettings)
             p.targets.len() == hands && p.targets.iter().any(Option::is_some),
             "IK problem {i}: needs a target, or None, for each of the robot's {hands} hands, and at least one target"
         );
-        ensure_input!(
-            p.world.0 < worlds.len(),
-            "IK problem {i} references world {} of {}",
-            p.world.0,
-            worlds.len()
-        );
-        ensure_input!(
-            p.targets.iter().flatten().all(Pose::is_unit),
-            "IK problem {i}: targets need a finite position and a unit-quaternion rotation"
-        );
+        worlds.check(p.world, format_args!("IK problem {i}"))?;
+        let poses = p.targets.iter().flatten();
+        for pose in poses {
+            pose.check(format_args!("IK problem {i}: target"))?;
+        }
         ensure_input!(
             p.tool_offsets.is_empty() || p.tool_offsets.len() == hands,
             "IK problem {i}: tool_offsets must be empty or have one entry per hand ({hands}), got {}",
             p.tool_offsets.len()
         );
-        ensure_input!(
-            p.tool_offsets.iter().flatten().all(Pose::is_unit),
-            "IK problem {i}: tool_offsets need a finite position and a unit-quaternion rotation"
-        );
+        let poses = p.tool_offsets.iter().flatten();
+        for pose in poses {
+            pose.check(format_args!("IK problem {i}: tool_offsets"))?;
+        }
         if let Some(seed) = &p.seed {
-            ensure_input!(
-                seed.len() == n && seed.iter().all(|v| v.is_finite()),
-                "IK problem {i}: the seed needs {n} finite values"
-            );
+            robot.correct_position(seed, format_args!("IK problem {i}: seed"), |j, value| {
+                let seed = corrected.to_mut()[i]
+                    .seed
+                    .as_mut()
+                    .expect("the cloned problem has a seed");
+                seed[j] = value;
+            })?;
         }
         if let Some(&j) = p.hold.iter().find(|&&j| j >= n) {
             return Err(input!(
@@ -1020,7 +1030,7 @@ fn check(robot: &Robot, worlds: &Worlds, problems: &[IkProblem], o: &IkSettings)
         }
         held::check_holding(robot, worlds, &p.holding, || format!("IK problem {i}"))?;
     }
-    Ok(())
+    hands_placed(robot, corrected)
 }
 
 /// Seeds (items) under which a batch is seeded on the calling thread: handing fewer to the
@@ -1214,7 +1224,7 @@ pub(crate) fn solve_ik_near<'a>(
     seeded(
         device,
         worlds,
-        problems,
+        hands_placed(device.robot(), Cow::Borrowed(problems))?,
         o,
         Seeds::AroundTheSeed,
         /* bounded */ true,
@@ -1227,14 +1237,12 @@ pub(crate) fn solve_ik_near<'a>(
 fn seeded<'a>(
     device: &Device,
     worlds: &Worlds,
-    problems: &'a [IkProblem],
+    placed: PlacedProblems<'a>,
     o: &IkSettings,
     seeds: Seeds,
     bounded: bool,
 ) -> Result<(IkResult, Cow<'a, [IkProblem]>)> {
-    check(device.robot(), worlds, problems, o)?;
-    let placed = hands_placed(device.robot(), problems)?;
-    let solving = placed.solving.as_ref();
+    let solving = placed.solving();
     // Of the targets IK solves for: a tool offset folded in, a hold's other hand placed. Holding
     // an object leaves the hands' chains, and so their bounds, as they are.
     let beyond = if bounded && o.iterations > 0 {

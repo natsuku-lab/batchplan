@@ -253,8 +253,7 @@ impl CollisionModel {
     /// The model in JSON text, as [`CollisionModel::to_json`] and [`CollisionModel::save`] write
     /// it.
     pub fn from_json(text: &str) -> error::Result<Self> {
-        serde_json::from_str(text)
-            .map_err(|e| Error::Input(format!("the collision model's JSON: {e}")))
+        serde_json::from_str(text).map_err(|e| input!("the collision model's JSON: {e}"))
     }
 
     /// The model of a robot made with [`Robot::assemble`], from each part's own model and the
@@ -367,12 +366,12 @@ pub struct RobotOptions {
     /// `<joint>_x`, `_y`, `_z` (translations, which need position limits from here) and
     /// `_theta` or `_rx`, `_ry`, `_rz` (rotations).
     pub joint_limits: HashMap<String, JointLimits>,
-    /// How far past a joint's limit a start may read and still be planned from (radians, or
-    /// meters for a prismatic joint): 1 mrad, as a joint held at its stop reads a hair past it.
-    /// [`plan`](crate::plan), [`follow`](crate::follow) and the tasks clamp such a start onto the
-    /// limit. The path starts at the corrected configuration. A start farther out is an input error
-    /// naming the joint, its value and its limits. 0 is strict. Continuous
-    /// joints have no limit to read past. It forgives joint limits, not contacts.
+    /// How far past a joint's limit a start, supplied IK seed or live measurement may read
+    /// (radians, or meters for a prismatic joint): 1 mrad, as a joint held at its stop reads a
+    /// hair past it. The position is clamped onto the limit before planning, solving IK or
+    /// computing a live command. A reading farther out is an input error naming the joint, its
+    /// value and its limits. 0 is strict. Continuous joints have no limit to read past. It
+    /// forgives joint limits, not contacts.
     pub limit_tolerance: f32,
     /// Directories searched for `package://` packages: each is a package or holds packages.
     /// Directories above the description file are searched after these.
@@ -743,7 +742,7 @@ impl Robot {
     /// absolute.
     pub fn from_urdf(urdf: &str, o: &RobotOptions) -> error::Result<Self> {
         o.check()?;
-        let urdf_error = |e: anyhow::Error| Error::Input(format!("URDF: {e:#}"));
+        let urdf_error = |e: anyhow::Error| input!("URDF: {e:#}");
         let description = crate::urdf::from_text(urdf, None, &o.package_dirs);
         let description = with_frames(description.map_err(urdf_error)?, &o.frames)?;
         Self::from_description(&description, o).map_err(urdf_error)
@@ -759,12 +758,8 @@ impl Robot {
         for part in parts {
             let description = description::load_robot(&part.path, &o.package_dirs, &o.variants)
                 .map_err(|e| Error::load(&part.path, e))?;
-            ensure_input!(
-                part.base.is_unit(),
-                "part '{}': its base must be finite with a unit rotation, got {:?}",
-                part.prefix,
-                part.base
-            );
+            part.base
+                .check(format_args!("part '{}': its base", part.prefix))?;
             let base = Transform {
                 rot: world::frame(part.base.rotation),
                 trans: part.base.position,
@@ -1538,6 +1533,11 @@ impl Robot {
             .filter(move |v| (lower..=upper).contains(v))
     }
 
+    pub(crate) fn check_hand(&self, hand: Hand, what: impl std::fmt::Display) -> error::Result<()> {
+        ensure_input!(hand.0 < self.hands(), "{what}{hand} of {}", self.hands());
+        Ok(())
+    }
+
     /// A batch's starts with each joint within `RobotOptions::limit_tolerance` past a limit
     /// clamped onto it, keeping the original batch when none change: what every call that takes a
     /// start plans from. A start farther out is an input error naming the joint, its value and its
@@ -1550,39 +1550,49 @@ impl Robot {
         start: impl Fn(&T) -> &[f32],
         start_mut: impl Fn(&mut T) -> &mut [f32],
     ) -> error::Result<Cow<'a, [T]>> {
-        let tolerance = self.limit_tolerance;
-        let mut changed = false;
+        let mut corrected = Cow::Borrowed(items);
         for (i, item) in items.iter().enumerate() {
-            let q = start(item);
+            self.correct_position(
+                start(item),
+                format_args!("{what} {i}: a start"),
+                |j, value| {
+                    start_mut(&mut corrected.to_mut()[i])[j] = value;
+                },
+            )?;
+        }
+        Ok(corrected)
+    }
+
+    /// Checks a position in one pass, passing only joints that need correction to the caller.
+    #[cfg(feature = "plan")]
+    pub(crate) fn correct_position(
+        &self,
+        q: &[f32],
+        what: impl std::fmt::Display,
+        mut correct: impl FnMut(usize, f32),
+    ) -> error::Result<()> {
+        ensure_input!(
+            q.len() == self.dof(),
+            "{what} of {} joints, not {}",
+            q.len(),
+            self.dof()
+        );
+        let tolerance = self.limit_tolerance;
+        for (j, &value) in q.iter().enumerate() {
+            let [lower, upper] = self.bounds(j);
+            if (lower..=upper).contains(&value) && value.is_finite() {
+                continue;
+            }
+            let excess = (lower - value).max(value - upper);
             ensure_input!(
-                q.len() == self.dof(),
-                "{what} {i}: a start of {} joints, not {}",
-                q.len(),
-                self.dof()
+                value.is_finite() && excess <= tolerance,
+                "{what} joint {j} ({}) at {value} leaves the joint limits \
+                 [{lower}, {upper}] by more than {tolerance}",
+                self.dof_names[j]
             );
-            for (j, &value) in q.iter().enumerate() {
-                let [lower, upper] = self.bounds(j);
-                let excess = (lower - value).max(value - upper).max(0.0);
-                ensure_input!(
-                    value.is_finite() && excess <= tolerance,
-                    "{what} {i}: start joint {j} ({}) at {value} leaves the joint limits \
-                     [{lower}, {upper}] by more than {tolerance}",
-                    self.dof_names[j]
-                );
-                changed |= excess > 0.0;
-            }
+            correct(j, value.clamp(lower, upper));
         }
-        if !changed {
-            return Ok(Cow::Borrowed(items));
-        }
-        let mut corrected = items.to_vec();
-        for item in &mut corrected {
-            for (j, value) in start_mut(item).iter_mut().enumerate() {
-                let [lower, upper] = self.bounds(j);
-                *value = value.clamp(lower, upper);
-            }
-        }
-        Ok(Cow::Owned(corrected))
+        Ok(())
     }
 
     /// Whether every joint of `q` is within its [`Robot::bounds`]: any value of a continuous joint
@@ -1942,7 +1952,7 @@ impl Robot {
             friction,
         } = *calibration;
         let capacity = capacity.unwrap_or(loaded_gap);
-        ensure_input!(hand.0 < self.hands(), "hand {} of {}", hand.0, self.hands());
+        self.check_hand(hand, "the gripper hand argument names ")?;
         ensure_input!(
             loaded_gap.is_finite() && loaded_gap > closed_gap && closed_gap >= 0.0,
             "expected a loaded gap above the nonnegative closed gap, got {loaded_gap} and {closed_gap} m"
@@ -3071,11 +3081,7 @@ fn with_frames(mut desc: RobotDescription, frames: &[Frame]) -> error::Result<Ro
             frames[..k].iter().all(|f| f.name != *name),
             "two frames are named '{name}'"
         );
-        ensure_input!(
-            frame.pose.is_unit(),
-            "frame '{name}': its pose must be finite with a unit rotation, got {:?}",
-            frame.pose
-        );
+        frame.pose.check(format_args!("frame '{name}': its pose"))?;
     }
     let mut resolved = vec![];
     for frame in frames {

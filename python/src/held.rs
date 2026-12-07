@@ -112,7 +112,7 @@ value_class! {
             let q = crate::field::floats_of(q, robot.0.dof(), "a configuration")?;
             if self.0.hand.0 >= robot.0.hands() {
                 return Err(crate::error::InputError::new_err(format!(
-                    "hand {} of {}",
+                    "held.hand names hand {} of {}",
                     self.0.hand.0,
                     robot.0.hands()
                 )));
@@ -168,7 +168,7 @@ value_class! {
             let q = crate::field::floats_of(q, robot.0.dof(), "a configuration")?;
             if hand >= robot.0.hands() {
                 return Err(crate::error::InputError::new_err(format!(
-                    "hand {hand} of {}",
+                    "the hand argument names hand {hand} of {}",
                     robot.0.hands()
                 )));
             }

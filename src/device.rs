@@ -348,6 +348,12 @@ impl fmt::Debug for Worlds {
 }
 
 impl Worlds {
+    #[cfg(feature = "plan")]
+    pub(crate) fn check(&self, world: WorldId, what: impl fmt::Display) -> Result<&World> {
+        self.get(world.0)
+            .ok_or_else(|| input!("{what} references {world} of {}", self.len()))
+    }
+
     /// The name link `link` had on the robot these worlds were uploaded for, where a world lets
     /// links touch obstacles and the robot had that link, or the worlds name it as what a hand
     /// comes to hold.

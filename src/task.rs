@@ -898,10 +898,10 @@ pub fn pick(
     let corrected = device
         .robot()
         .correct_starts(tasks, "task", |t| &t.start, |t| &mut t.start)?;
+    check_picks(device.robot(), worlds, &corrected, o)?;
     let holding: Vec<&[Held]> = corrected.iter().map(|t| &t.holding[..]).collect();
     held::by_task_hold(device, worlds, &holding, |device, numbers| {
         let tasks = held::subset(&corrected, numbers);
-        check_picks(device.robot(), worlds, &tasks, numbers, o)?;
         if tasks.iter().any(|t| t.also.is_some()) {
             return by_pairs(device, worlds, &tasks, numbers, o);
         }
@@ -1092,20 +1092,21 @@ struct Group<'a> {
     tasks: Vec<(usize, Vec<usize>)>,
 }
 
-/// That `tasks` and `o` can be picked by `robot` in `worlds`, each task named by its number in the
-/// call (`numbers`).
-fn check_picks(
-    robot: &Robot,
-    worlds: &Worlds,
-    tasks: &[Pick],
-    numbers: &[usize],
-    o: &TaskOptions,
-) -> Result<()> {
+/// That `robot` can pick these tasks in `worlds` with options `o`.
+fn check_picks(robot: &Robot, worlds: &Worlds, tasks: &[Pick], o: &TaskOptions) -> Result<()> {
     check_options(o)?;
     // The locked joints' values found good, each once however many grasps keep them.
     let mut checked: Vec<&HashMap<String, f32>> = vec![];
-    for (&i, t) in numbers.iter().zip(tasks) {
-        let world = check_task(robot, worlds, i, &Steps::of_pick(t), &t.start, t.hand)?;
+    for (i, t) in tasks.iter().enumerate() {
+        let world = check_task(
+            robot,
+            worlds,
+            i,
+            &Steps::of_pick(t),
+            &t.start,
+            ("hand", t.hand),
+            &t.holding,
+        )?;
         t.check_parts(world, format_args!("task {i}"))?;
         if let Some(body) = &t.body {
             ensure_input!(
@@ -1131,7 +1132,7 @@ fn check_picks(
         check_support(i, world, &t.support, Some(t.object))?;
         check_tries(robot, i, t, &mut checked)?;
         if let Some(also) = &t.also {
-            check_second(robot, i, t.hand, t.grasps.len(), also, &mut checked)?;
+            check_second(robot, i, t, also, &mut checked)?;
         }
     }
     Ok(())
@@ -1365,34 +1366,37 @@ pub fn place(
     let corrected = device
         .robot()
         .correct_starts(tasks, "task", |t| &t.start, |t| &mut t.start)?;
+    check_places(device.robot(), worlds, &corrected, o)?;
     let holding: Vec<&[Held]> = corrected.iter().map(|t| &t.holding[..]).collect();
     held::by_task_hold(device, worlds, &holding, |device, numbers| {
-        set_down(
-            device,
-            worlds,
-            &held::subset(&corrected, numbers),
-            numbers,
-            o,
-        )
+        let tasks = held::subset(&corrected, numbers);
+        if tasks.iter().any(|t| t.onto.is_some()) {
+            onto_held(device, worlds, &tasks, o)
+        } else {
+            tried(device, worlds, &tasks, o, None)
+        }
     })
 }
 
-/// [`place`] on a device holding what the tasks hold beside their objects, each task named by its
-/// number in the call (`numbers`).
-fn set_down(
-    device: &Device,
-    worlds: &Worlds,
-    tasks: &[Place],
-    numbers: &[usize],
-    o: &TaskOptions,
-) -> Result<Vec<Outcome<Placed>>> {
-    device.check_worlds(worlds)?;
-    let robot = device.robot();
+fn check_places(robot: &Robot, worlds: &Worlds, tasks: &[Place], o: &TaskOptions) -> Result<()> {
     check_options(o)?;
     // The openings checked so far: tasks that offer the same ones check them once.
     let mut opened: Vec<&HashMap<String, f32>> = vec![];
-    for (&i, t) in numbers.iter().zip(tasks) {
-        let world = check_task(robot, worlds, i, &Steps::of_place(t), &t.start, t.held.hand)?;
+    for (i, t) in tasks.iter().enumerate() {
+        let world = check_task(
+            robot,
+            worlds,
+            i,
+            &Steps::of_place(t),
+            &t.start,
+            ("held.hand", t.held.hand),
+            &t.holding,
+        )?;
+        t.held
+            .check_for_task(robot, worlds, &t.holding, &format!("task {i}: held"))?;
+        if let Some(onto) = &t.onto {
+            check_onto(robot, worlds, i, t, onto)?;
+        }
         if let Some(idle) = &t.idle {
             ensure_input!(
                 idle.len() == robot.dof(),
@@ -1408,7 +1412,7 @@ fn set_down(
             // moves, nor one that holds what it is set on.
             let supporting = t.onto.iter().flat_map(Held::hands).map(|(hand, _)| hand);
             let also: Vec<usize> = (t.held.also.iter().map(|grip| grip.hand))
-                .chain(supporting.filter(|&hand| hand.0 < robot.hands()))
+                .chain(supporting)
                 .flat_map(|hand| robot.hand_joints(hand))
                 .collect();
             let mut waiting = robot.idle_joints(t.held.hand).into_iter();
@@ -1418,12 +1422,6 @@ fn set_down(
                     idle[j]
                 ));
             }
-        }
-        held::check_holding(robot, worlds, std::slice::from_ref(&t.held), || {
-            format!("task {i}")
-        })?;
-        if let Some(onto) = &t.onto {
-            check_onto(robot, worlds, i, t, onto)?;
         }
         if !t.held.also.is_empty() {
             check_two_hands(robot, i, t)?;
@@ -1458,11 +1456,7 @@ fn set_down(
             }
         }
     }
-    let outcomes = match tasks.iter().any(|t| t.onto.is_some()) {
-        false => tried(device, worlds, tasks, o, None)?,
-        true => onto_held(device, worlds, tasks, o)?,
-    };
-    Ok(outcomes)
+    Ok(())
 }
 
 /// What a place's object is set on that other hands hold ([`Place::onto`]), on the device that
@@ -2094,9 +2088,21 @@ fn arriving_on(device: &Device, helds: &[&Held], onto: &Onto) -> Result<Vec<Devi
 /// Whether task `i` can set its object on `onto`, what other hands hold: an `Error::Input` where
 /// not.
 fn check_onto(robot: &Robot, worlds: &Worlds, i: usize, t: &Place, onto: &Held) -> Result<()> {
-    onto.check_on(
+    // On the device that holds `onto`, the link after the robot's own is that one's: a touch
+    // these worlds give what the task's hand comes to hold would fall to it.
+    ensure_input!(
+        worlds
+            .link_name(robot.links.len() + t.holding.len())
+            .is_none(),
+        "task {i}: these worlds let what hand {} holds touch obstacles (`Touch::held`), which \
+             does not carry to a place onto what another hand holds (`onto`): name the obstacles \
+             the object is set on with `support`",
+        t.held.hand.0
+    );
+    onto.check_for_task(
         robot,
-        &[],
+        worlds,
+        &t.holding,
         &format!("task {i}: what the object is set on (`onto`)"),
     )?;
     if let Some(off) = onto.off_its_grasps(robot, &t.start) {
@@ -2121,16 +2127,6 @@ fn check_onto(robot: &Robot, worlds: &Worlds, i: usize, t: &Place, onto: &Held) 
          must hold",
         t.held.hand.0
     );
-    // On the device that holds `onto`, the link after the robot's own is that one's: a touch
-    // these worlds give what the task's hand comes to hold would fall to it.
-    if worlds.link_name(robot.links.len()).is_some() {
-        return Err(input!(
-            "task {i}: these worlds let what hand {} holds touch obstacles (`Touch::held`), which \
-             does not carry to a place onto what another hand holds (`onto`): name the obstacles \
-             the object is set on with `support`",
-            t.held.hand.0
-        ));
-    }
     Ok(())
 }
 
@@ -3257,10 +3253,8 @@ pub(crate) fn check_poses<'a>(
     poses: impl ExactSizeIterator<Item = &'a Pose>,
 ) -> Result<()> {
     ensure_input!(poses.len() > 0, "task {i} has no {what}s");
-    if let Some((k, p)) = poses.enumerate().find(|(_, p)| !p.is_unit()) {
-        return Err(input!(
-            "task {i}: {what} {k} must be finite with a unit rotation, got {p:?}"
-        ));
+    for (k, pose) in poses.enumerate() {
+        pose.check(format_args!("task {i}: {what} {k}"))?;
     }
     Ok(())
 }
@@ -3324,49 +3318,30 @@ pub(crate) fn check_task<'a>(
     i: usize,
     steps: &Steps<'_>,
     start: &[f32],
-    hand: Hand,
+    (argument, hand): (&str, Hand),
+    holding: &[Held],
 ) -> Result<&'a World> {
-    let world = steps.world.0;
-    let w = worlds
-        .get(world)
-        .ok_or_else(|| input!("task {i}: world {world} of {}", worlds.len()))?;
+    let w = worlds.check(steps.world, format_args!("task {i}"))?;
     for (step, other) in [
         ("transit", steps.transit_world),
         ("depart", steps.depart_world),
     ] {
-        let other = other.0;
-        let o = worlds
-            .get(other)
-            .ok_or_else(|| input!("task {i}: {step} world {other} of {}", worlds.len()))?;
+        if other == steps.world {
+            continue;
+        }
+        let o = worlds.check(other, format_args!("task {i}: {step}"))?;
         let ids = |w: &World| w.iter().map(|(id, _)| id).collect::<Vec<_>>();
         ensure_input!(
             ids(o) == ids(w),
-            "task {i}: {step} world {other} has other obstacles than world {world}; a step's \
-             world holds the same obstacles, by the same ids"
+            "task {i}: {step} {other} has other obstacles than {}; a step's world holds the same \
+             obstacles, by the same ids",
+            steps.world
         );
     }
+
+    robot.check_hand(hand, format_args!("task {i}: {argument} names "))?;
     ensure_input!(
-        start.len() == robot.dof(),
-        "task {i}: a start of {} joints, not {}",
-        start.len(),
-        robot.dof()
-    );
-    ensure_input!(
-        start.iter().all(|v| v.is_finite()),
-        "task {i}: the start {start:?} is not finite"
-    );
-    ensure_input!(
-        robot.within(start),
-        "task {i}: the start {start:?} leaves the joint limits"
-    );
-    ensure_input!(
-        hand.0 < robot.hands(),
-        "task {i}: hand {} of {}",
-        hand.0,
-        robot.hands()
-    );
-    ensure_input!(
-        !held::holds(robot, hand),
+        !held::occupied(robot, holding, hand),
         "task {i}: hand {} holds an object already, one of the task's `holding`: work with \
          another hand",
         hand.0
@@ -3567,15 +3542,14 @@ pub fn articulate(
     let corrected = device
         .robot()
         .correct_starts(tasks, "task", |t| &t.start, |t| &mut t.start)?;
+    check_articulations(device.robot(), worlds, &corrected, o)?;
     let holding: Vec<&[Held]> = corrected.iter().map(|t| &t.holding[..]).collect();
     held::by_task_hold(device, worlds, &holding, |device, numbers| {
-        articulating(
-            device,
-            worlds,
-            &held::subset(&corrected, numbers),
-            numbers,
-            o,
-        )
+        let tasks = held::subset(&corrected, numbers);
+        by_grasps(device, worlds, &tasks, o, |device, worlds, group, o| {
+            let motions: Vec<_> = group.iter().map(Articulate::articulation).collect();
+            articulated(device, worlds, &motions, o)
+        })
     })
 }
 
@@ -3645,21 +3619,25 @@ struct Articulation<'a> {
     stroke: &'a Stroke,
 }
 
-/// [`articulate`] on a device holding what the tasks hold beside their objects, each task named by
-/// its number in the call (`numbers`).
-fn articulating(
-    device: &Device,
+fn check_articulations(
+    robot: &Robot,
     worlds: &Worlds,
     tasks: &[Articulate],
-    numbers: &[usize],
     o: &TaskOptions,
-) -> Result<Vec<Outcome<Option<Obstacle>>>> {
+) -> Result<()> {
     check_options(o)?;
-    let robot = device.robot();
     let mut checked = vec![];
-    for (&i, task) in numbers.iter().zip(tasks) {
+    for (i, task) in tasks.iter().enumerate() {
         let t = task.articulation();
-        let world = check_task(robot, worlds, i, &t.steps, t.start, t.hand)?;
+        let world = check_task(
+            robot,
+            worlds,
+            i,
+            &t.steps,
+            t.start,
+            ("hand", t.hand),
+            &task.holding,
+        )?;
         if t.stays {
             ensure_input!(
                 world.get(t.object).is_some(),
@@ -3700,8 +3678,9 @@ fn articulating(
                 } => {
                     let direction = direction.normalize();
                     let end = at.position + direction * distance;
+                    at.check(format_args!("task {i}, grasp {g}: the start pose"))?;
                     ensure_input!(
-                        at.is_unit() && end.distance(at.position).is_finite(),
+                        end.distance(at.position).is_finite(),
                         "task {i}, grasp {g}: drawing from {at:?} by {distance} m along {direction} ends at {end}"
                     );
                     if end == at.position {
@@ -3714,10 +3693,7 @@ fn articulating(
             }
         }
     }
-    by_grasps(device, worlds, tasks, o, |device, worlds, group, o| {
-        let motions: Vec<_> = group.iter().map(Articulate::articulation).collect();
-        articulated(device, worlds, &motions, o)
-    })
+    Ok(())
 }
 
 /// Positive float bits increase with magnitude. Search only after a pull rounded to its start,
@@ -4278,20 +4254,22 @@ fn paired(i: usize, t: &Pick) -> Result<Pick> {
 fn check_second<'a>(
     robot: &Robot,
     i: usize,
-    hand: Hand,
-    grasps: usize,
+    task: &Pick,
     also: &'a HandGrasps,
     checked: &mut Vec<&'a HashMap<String, f32>>,
 ) -> Result<()> {
+    let hand = task.hand;
+    let grasps = task.grasps.len();
+    robot.check_hand(also.hand, format_args!("task {i}: also.hand names "))?;
     ensure_input!(
-        also.hand.0 < robot.hands() && also.hand != hand,
+        also.hand != hand,
         "task {i}: hand {} takes hold with hand {}, and must be another of the robot's {} hands",
         also.hand.0,
         hand.0,
         robot.hands()
     );
     ensure_input!(
-        !held::holds(robot, also.hand),
+        !held::occupied(robot, &task.holding, also.hand),
         "task {i}: hand {} takes hold too, and holds an object already, one of the task's \
          `holding`: take hold with another hand",
         also.hand.0
