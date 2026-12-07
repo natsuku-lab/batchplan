@@ -334,7 +334,7 @@ class Oracle:
             raise Refused(f"follow: {followed.fraction:.0%}, {followed.stopped}")
         speed = bp.HandSpeed(hand, 0.1)
         allowed = self.contact_pairs(hand, name) if name else frozenset()
-        self.execute(bp.Trajectory.with_hand_speed(self.robot, followed.path, speed), allowed)
+        self.execute(bp.Trajectory(self.robot, followed.path, hand_speeds=speed), allowed)
 
     def grasps(
         self, hand: int, obstacle: bp.Obstacle, floor: float, options: bp.ShapeGraspOptions
@@ -368,7 +368,7 @@ class Oracle:
         floor = self.top(world, support)
         if parts:
             shapes = [world[k] for k in (index, *parts)]
-            surface = bp.Surface.from_shapes(shapes, bp.RestOptions().touching)
+            surface = bp.Surface.from_shapes(shapes)
             options = bp.SurfaceGraspOptions(floor=floor + 0.005, shell=None)
             gripper = self.grippers[hand]
             found = bp.grasps_on(self.device, gripper, [surface], options)[0]

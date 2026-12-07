@@ -10,6 +10,7 @@ import batchplan as bp
 from conftest import box_at, devices, sweep
 
 DT = 0.02
+SERVO_DT = 0.01  # the control period of the servo's steps (seconds)
 ENDS = (bp.FollowStatus.Arrived, bp.FollowStatus.Blocked)
 # The trajectories these tests follow come from `plan`: their followers replan.
 REPLAN = bp.FollowerOptions(keeps=bp.Keeps.Goal)
@@ -196,7 +197,7 @@ def test_a_motion_too_near_its_end_to_stop_names_what_it_collides_with(tasks_rob
             assert isinstance(c, bp.Contact.World) and obstacle and c.distance <= 0, c
 
 
-def servo_until(device, worlds, start, target, steps, options=None):
+def servo_until(device, worlds, start, target, steps):
     """Servo steps from `start` toward `target` until it arrives or rests, at most `steps`.
 
     The states commanded, from `start` on, and the steps.
@@ -204,7 +205,7 @@ def servo_until(device, worlds, start, target, steps, options=None):
     state = bp.JointState(start)
     states, steps_taken, still = [state], [], 0
     for _ in range(steps):
-        step = bp.servo(device, worlds, 0, state, target, options)
+        step = bp.servo(device, worlds, 0, state, 0, target, SERVO_DT)
         state = step.state
         states.append(state)
         steps_taken.append(step)
@@ -243,7 +244,7 @@ def test_servo_reaches_a_free_target_within_the_limits(tasks_robot):
     assert all(s.contacts == () for s in steps), "nothing to slow for"
     reached = tasks_robot.ee_pose(states[-1].position)
     assert np.linalg.norm(reached.position - target.position) < 1e-3
-    within_limits(tasks_robot, states, bp.ServoOptions().dt)
+    within_limits(tasks_robot, states, SERVO_DT)
 
 
 def test_servo_halts_before_a_wall_without_entering_it(tasks_robot):
@@ -257,12 +258,13 @@ def test_servo_halts_before_a_wall_without_entering_it(tasks_robot):
     states, steps = servo_until(device, worlds, start, target, 3000)
     statuses = [s.status for s in steps]
     assert isinstance(statuses[-1], bp.ServoStatus.Halted), statuses[-1]
-    options = bp.ServoOptions()
+    # It slows within 2 cm of the wall, as MoveIt Servo does, and halts within 2 mm.
+    slow_within, halt_within = 0.02, 0.002
     slowing = [s for s in statuses if isinstance(s, bp.ServoStatus.Slowing)]
     assert slowing, "it slows before it halts"
     for s in slowing:
-        assert options.halt_within < s.clearance < options.slow_within, s
-    assert 0 < statuses[-1].clearance < options.slow_within, "it halts short of the wall"
+        assert halt_within < s.clearance < slow_within, s
+    assert 0 < statuses[-1].clearance < slow_within, "it halts short of the wall"
     halted = next(k for k, s in enumerate(statuses) if isinstance(s, bp.ServoStatus.Halted))
     assert not any(isinstance(s, bp.ServoStatus.Normal) for s in statuses[halted:])
     assert all(clear(device, worlds, s.position) for s in states), "no step enters the wall"
@@ -275,10 +277,10 @@ def test_servo_halts_before_a_wall_without_entering_it(tasks_robot):
             assert isinstance(first, bp.Contact.World), step
             assert first.against == bp.WorldPart.Obstacle(0), step
             assert first.part.name.startswith("panda_"), step
-            assert first.distance < options.slow_within, step
+            assert first.distance < slow_within, step
         else:
             assert step.contacts == (), step
-    within_limits(tasks_robot, states, bp.ServoOptions().dt)
+    within_limits(tasks_robot, states, SERVO_DT)
 
 
 def test_servo_brakes_a_joint_before_the_end_of_its_range(tasks_robot):
@@ -292,7 +294,7 @@ def test_servo_brakes_a_joint_before_the_end_of_its_range(tasks_robot):
     last = states[-1].position
     ends = np.minimum(tasks_robot.upper - last, last - tasks_robot.lower)
     assert np.any(ends < 0.05), "a joint reaches the end of its range"
-    within_limits(tasks_robot, states, bp.ServoOptions().dt)
+    within_limits(tasks_robot, states, SERVO_DT)
 
 
 def test_servo_toward_a_target_out_of_reach_stalls(tasks_robot):
@@ -304,7 +306,7 @@ def test_servo_toward_a_target_out_of_reach_stalls(tasks_robot):
     errors, statuses, state = [], [], bp.JointState(start)
     states = [state]
     for _ in range(2000):
-        step = bp.servo(device, worlds, 0, state, target)
+        step = bp.servo(device, worlds, 0, state, 0, target, SERVO_DT)
         errors.append(step.error)
         statuses.append(step.status)
         state = step.state
@@ -315,7 +317,7 @@ def test_servo_toward_a_target_out_of_reach_stalls(tasks_robot):
     assert all(isinstance(s, bp.ServoStatus.Stalled) for s in statuses[stalled:]), statuses
     assert errors[-1] < errors[0] - 0.2, "it reached toward the target"
     assert errors[-1] > 0.5, "and stays far short of it"
-    within_limits(tasks_robot, states, bp.ServoOptions().dt)
+    within_limits(tasks_robot, states, SERVO_DT)
 
 
 def fields(cls) -> set[str]:
@@ -328,32 +330,18 @@ def test_live_options_round_trip_every_field():
     assert (follower.budget, follower.lead, follower.check_every) == (0.05, 0.0, 0.02)
     assert (follower.tolerance, follower.keeps) == (0.2, bp.Keeps.Path)
     assert (follower.constraints, follower.holding) == ((), ())
-    servo = bp.ServoOptions()
-    assert (servo.hand, servo.dt, servo.gain, servo.linear, servo.angular) == (0, 0.01, 4, 0.1, 0.5)
-    assert (servo.slow_within, servo.halt_within, servo.damping) == (0.02, 0.002, 0.05)
     changes = {
         bp.FollowerOptions: {
             "budget": 0.1,
             "lead": 0.03,
             "check_every": 0.01,
-            "plan": bp.PlanOptions(seeds=2),
             "constraints": (bp.HandConstraint(0, bp.Pose(), tilt=0.2),),
             "holding": (ROD,),
             "tolerance": 0.3,
             "keeps": bp.Keeps.Goal,
         },
-        bp.ServoOptions: {
-            "hand": 1,
-            "dt": 0.002,
-            "gain": 2.0,
-            "linear": 0.2,
-            "angular": 0.25,
-            "slow_within": 0.03,
-            "halt_within": 0.004,
-            "damping": 0.1,
-        },
     }
-    values = {bp.FollowerOptions: follower, bp.ServoOptions: servo}
+    values = {bp.FollowerOptions: follower}
     for cls, fields_changed in changes.items():
         assert set(fields_changed) == fields(cls), cls
         for name, value in fields_changed.items():
@@ -376,8 +364,6 @@ def test_bad_live_inputs_are_input_errors(tasks_robot):
             follower(**changes)
     with pytest.raises(bp.InputError, match="positive tolerance"):
         follower(tolerance=0.0)
-    with pytest.raises(bp.InputError, match="resolution"):
-        follower(plan=bp.PlanOptions(rrt=bp.RrtOptions(resolution=0.0)))
     with pytest.raises(bp.InputError, match="a finite start time"):
         bp.Follower(tasks_robot, 0, trajectory, math.nan)
     ticked = follower()
@@ -388,17 +374,11 @@ def test_bad_live_inputs_are_input_errors(tasks_robot):
     state = bp.JointState(tasks_robot.default_q)
     hand = tasks_robot.ee_pose(state.position)
     with pytest.raises(bp.InputError, match="a finite target"):
-        bp.servo(device, worlds, 0, state, bp.Pose((math.nan, 0.0, 0.0)))
+        bp.servo(device, worlds, 0, state, 0, bp.Pose((math.nan, 0.0, 0.0)), SERVO_DT)
     moving = bp.JointState(state.position, [math.nan] + [0.0] * 6)
     with pytest.raises(bp.InputError, match="a finite state"):
-        bp.servo(device, worlds, 0, moving, hand)
-    bad = {
-        "dt": (math.inf, "finite positive period"),
-        "linear": (-0.1, "positive speed caps"),
-        "slow_within": (math.nan, "servo needs slow_within"),
-        "hand": (1, "hand 1 of 1"),
-    }
-    for name, (value, message) in bad.items():
-        with pytest.raises(bp.InputError, match=message):
-            bp.servo(device, worlds, 0, state, hand, bp.ServoOptions(**{name: value}))
-    bp.servo(device, worlds, 0, state, hand, bp.ServoOptions(slow_within=math.inf))
+        bp.servo(device, worlds, 0, moving, 0, hand, SERVO_DT)
+    with pytest.raises(bp.InputError, match="finite positive period"):
+        bp.servo(device, worlds, 0, state, 0, hand, math.inf)
+    with pytest.raises(bp.InputError, match="hand 1 of 1"):
+        bp.servo(device, worlds, 0, state, 1, hand, SERVO_DT)

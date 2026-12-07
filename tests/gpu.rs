@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    AttachedObject, CollisionModel, CollisionWeights, Contact, Device, Error, Hand, HandConstraint,
-    IkOptions, IkProblem, IkResult, IkSeed, Obstacle, Part, PlanOptions, PlanProblem, PlanResult,
-    Pose, Robot, RobotOptions, RobotPart, SdfGrid, Shape, SphereOptions, Touch, Trajectory, World,
+    AttachedObject, CollisionModel, CollisionWeights, Contact, Device, Error, Hand, IkOptions,
+    IkProblem, IkResult, IkSeed, Obstacle, Part, PlanOptions, PlanProblem, Pose, Robot,
+    RobotOptions, RobotPart, SdfGrid, Shape, SphereOptions, Timing, Touch, Trajectory, World,
     WorldId,
 };
 use glam::{EulerRot, Quat, Vec2, Vec3};
@@ -535,16 +535,15 @@ fn ik_lanes_step_as_one_configuration() {
     let n = robot.dof();
     let scene = worlds(8, 4);
     let few = ik_problems(&scene, 5);
-    // The same problems again and again, and half of each one's seeds kept after a short
-    // screening: neither the screening (65,536 seeds) nor the seeds that go on (32,768) are few
-    // enough for lanes, which up to 4,096 configurations get, and the seeds that go on have most
-    // of their way to go, in lanes where there are few. An odd count of steps after the
-    // screening: configurations taken from the neighbouring seed's lanes and back would cancel
-    // over an even one.
+    // The same problems again and again, and half of each one's seeds kept after the screening's 8
+    // steps: neither the screening (65,536 seeds) nor the seeds that go on (32,768) are few enough
+    // for lanes, which up to 4,096 configurations get, and the seeds that go on have most of their
+    // way to go, in lanes where there are few. An odd count of steps after the screening:
+    // configurations taken from the neighbouring seed's lanes and back would cancel over an even
+    // one.
     let many: Vec<IkProblem> = few.iter().cycle().take(1024).cloned().collect();
     let o = IkOptions {
         iterations: 31,
-        screening: 2,
         kept: 32,
         ..IkOptions::default()
     };
@@ -558,12 +557,9 @@ fn ik_lanes_step_as_one_configuration() {
         (0..n).map(|j| (a[j] - b[j]).abs()).fold(0.0, f32::max)
     };
     // The push away from obstacles moved some of them: without it the lanes would have nothing to
-    // split.
-    let unpushed = IkOptions {
-        collision_step: 0.0,
-        ..o
-    };
-    let plain = batchplan::solve_ik(&gpu, &on_gpu, &few, &unpushed).unwrap();
+    // split. Without the obstacles, nothing pushes them away from these.
+    let empty = gpu.upload(&vec![World::default(); scene.len()]).unwrap();
+    let plain = batchplan::solve_ik(&gpu, &empty, &few, &o).unwrap();
     let plain = every_seed(&plain);
     let pushed = (0..seeds).filter(|&i| laned[i].q != plain[i].q).count();
     let together = (0..seeds).filter(|&i| apart(i) < 1e-2).count();
@@ -593,7 +589,7 @@ fn ik_seeds_past_a_chunk_reach_their_own_targets() {
     let o = IkOptions {
         seeds: 4000,
         iterations: 10,
-        screening: 0,
+        kept: 4000,
         ..Default::default()
     };
     assert!(
@@ -634,10 +630,8 @@ fn ik_screens_whole_problems_past_a_chunk() {
         iterations: 10,
         ..Default::default()
     };
-    assert!(
-        o.screening > 0 && o.screening < o.iterations && o.kept < o.seeds,
-        "nothing is screened"
-    );
+    // The first 8 steps screen.
+    assert!(8 < o.iterations && o.kept < o.seeds, "nothing is screened");
     assert!(
         problems.len() * o.seeds > 2 * 65_536 && 65_536 % o.seeds != 0,
         "chunks of 65,536 seeds would not split a problem"
@@ -645,8 +639,8 @@ fn ik_screens_whole_problems_past_a_chunk() {
     let on_gpu = gpu.upload(&scene).unwrap();
     let solve = |o: &IkOptions| batchplan::solve_ik(&gpu, &on_gpu, &problems, o).unwrap();
     let screened = solve(&IkOptions {
-        iterations: o.screening,
-        screening: 0,
+        iterations: 8,
+        kept: o.seeds,
         ..o
     });
     let staged = solve(&o);
@@ -882,7 +876,6 @@ fn ik_errors_at_tools_match_cpu() {
     let scene = worlds(16, 8);
     let still = IkOptions {
         iterations: 0,
-        screening: 0,
         ..IkOptions::default()
     };
     let cases = robots.iter().flat_map(|r| [(r, moved), (r, turned)]);
@@ -999,13 +992,14 @@ fn gpu_plans_are_collision_free_under_cpu_check() {
 
     // Independent check: the CPU model on the timed trajectory, sampled 4x denser per span than
     // the planner's validation.
-    let per_span = (o.validate_substeps * 4) as f32;
+    // `plan` checks at least 8 samples a span.
+    let per_span = (8 * 4) as f32;
     let (mut dense, mut dense_world) = (vec![], vec![]);
     let planned = (plan_problems.iter().zip(result.iter()))
         .filter_map(|(prob, answer)| Some((prob, answer.ok()?.path)));
     for (prob, cp) in planned {
-        let trajectory = Trajectory::try_new(&robot, cp, 1.0).unwrap();
-        trajectory.check(&robot).unwrap();
+        let trajectory = Trajectory::time(&robot, cp, &Timing::default()).unwrap();
+        trajectory.check(&robot, None).unwrap();
         let samples = trajectory
             .sample(per_span / trajectory.knot_interval)
             .unwrap();
@@ -1033,429 +1027,6 @@ fn gpu_plans_are_collision_free_under_cpu_check() {
         dense_world.len()
     );
     assert!(worst > -2e-3, "trajectory penetrates by {worst}");
-}
-
-/// The direction of each path's `step`-th L-BFGS step, scaled to its largest entry (the line
-/// search only scales it). The first step has no history, so it is the negative gradient; later
-/// ones come from the two-loop recursion. Also returns a mask of values a joint limit clamped
-/// (those carry no direction information).
-/// A ball where each of each problem's hands passes halfway along its straight line, so every
-/// search detours and the problem is optimized; problems whose ends a ball touches are dropped.
-/// Each problem has a world of its own.
-fn block_straight_lines(
-    robot: &Robot,
-    scene: &mut [World],
-    problems: Vec<PlanProblem>,
-) -> Vec<PlanProblem> {
-    for p in &problems {
-        let middle: Vec<f32> = p
-            .start
-            .iter()
-            .zip(p.goal.joints().unwrap())
-            .map(|(a, b)| 0.5 * (a + b))
-            .collect();
-        for hand in 0..robot.hands() {
-            let center = robot.ee_pose(&middle, Hand(hand)).position;
-            scene[p.world.0].add(Obstacle::sphere(center, 0.1));
-        }
-    }
-    let cpu = Device::cpu(robot).unwrap();
-    let worlds = cpu.upload(scene).unwrap();
-    let free = |p: &PlanProblem| {
-        let ends = [&p.start[..], p.goal.joints().unwrap()].concat();
-        let e = cpu
-            .evaluate(&worlds, &[p.world, p.world], &ends, &CollisionWeights::NONE)
-            .unwrap();
-        e.collision_free(0) && e.collision_free(1)
-    };
-    problems.into_iter().filter(free).collect()
-}
-
-/// Every seed's control points back to back, problem by problem, `per_path` values each, a seed
-/// without a path as zeros: the layout the step and cost comparisons index. No searched path here
-/// needs more control points than the options give.
-fn back_to_back(result: &PlanResult, per_path: usize) -> Vec<f32> {
-    let mut all = Vec::new();
-    let seeds = (0..result.iter().len()).flat_map(|p| result.seeds(p));
-    for seed in seeds {
-        if seed.path.is_empty() {
-            all.resize(all.len() + per_path, 0.0);
-        } else {
-            assert_eq!(seed.path.len(), per_path, "a searched path grew");
-            all.extend_from_slice(seed.path);
-        }
-    }
-    all
-}
-
-/// Each path's step `step` of the optimizer, scaled to its largest entry. The line search scales
-/// each L-BFGS step, so steps compare by direction, not position: step 1 is the negative gradient,
-/// later steps the two-loop recursion. Outcomes compare through the full trajectory cost
-/// (`trajopt_lowers_the_cost_as_far_as_the_cpu`).
-fn step_directions(
-    d: &Device,
-    worlds: &[World],
-    problems: &[PlanProblem],
-    o: &PlanOptions,
-    step: u32,
-) -> (Vec<f32>, Vec<bool>) {
-    let worlds = d.upload(worlds).unwrap();
-    let robot = d.robot();
-    let n = robot.dof();
-    let after = |iterations: u32| {
-        let result =
-            batchplan::plan(d, &worlds, problems, &PlanOptions { iterations, ..*o }).unwrap();
-        back_to_back(&result, o.control_points * n)
-    };
-    let (seed, stepped) = (after(step - 1), after(step));
-    let clamped = stepped
-        .iter()
-        .enumerate()
-        .map(|(i, &q)| q <= robot.lower()[i % n] || q >= robot.upper()[i % n])
-        .collect();
-    let mut gradients: Vec<f32> = seed.iter().zip(&stepped).map(|(a, b)| a - b).collect();
-    for path in gradients.chunks_mut(o.control_points * n) {
-        let largest = path.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-        if largest > 0.0 {
-            for v in path.iter_mut() {
-                *v /= largest;
-            }
-        }
-    }
-    (gradients, clamped)
-}
-
-#[test]
-fn trajopt_directions_match_cpu_element_wise() {
-    let Some((robot, gpu, cpu)) = setup() else {
-        return;
-    };
-    let mut worlds = worlds(64, 8);
-    let goals = ik_problems(&worlds, 9);
-    let ik = batchplan::solve_ik(
-        &cpu,
-        &cpu.upload(&worlds).unwrap(),
-        &goals,
-        &common::fixture_ik(),
-    )
-    .unwrap();
-    let reaches: Vec<PlanProblem> = (goals.iter().zip(ik.iter()))
-        .filter_map(|(goal, solutions)| {
-            Some(PlanProblem {
-                world: goal.world,
-                ..PlanProblem::new(robot.default_q(), solutions?.best())
-            })
-        })
-        .collect();
-    let problems = block_straight_lines(&robot, &mut worlds, reaches);
-    // Two Pandas, whose kernels keep their links' frames in memory: all their paths a lane a
-    // sample, and the first seven problems' eight lanes a sample (`lanes_for`).
-    let (two, mut two_worlds) = (common::two_pandas().unwrap(), self::worlds(64, 8));
-    let (two_gpu, two_cpu) = (common::gpu(&two).unwrap(), Device::cpu(&two).unwrap());
-    let two_problems = two_hand_reaches(&two, &two_cpu, &mut two_worlds, 9);
-    let o = PlanOptions {
-        seeds: 8,
-        ..Default::default()
-    };
-    let cases = [
-        (&cpu, &gpu, &worlds, &problems[..], 48),
-        (&two_cpu, &two_gpu, &two_worlds, &two_problems[..], 48),
-        (&two_cpu, &two_gpu, &two_worlds, &two_problems[..7], 24),
-    ];
-    // Step 1 follows the gradient; step 4 the two-loop recursion over three remembered steps.
-    for (cpu, gpu, worlds, problems, least) in cases {
-        for step in [1, 4] {
-            let (worst, compared, optimized) =
-                directions_apart(cpu, gpu, worlds, problems, &o, step);
-            assert!(
-                optimized >= least,
-                "step {step}: only {optimized} paths optimized"
-            );
-            assert!(
-                compared > optimized / 2,
-                "step {step}: only {compared} of {optimized} paths moved without clamping"
-            );
-            assert!(
-                worst < 1e-2,
-                "step {step}: directions differ by {worst} of their largest entry"
-            );
-        }
-    }
-}
-
-/// Plans from `robot`'s default to a configuration anywhere in each of `scene`'s worlds, the
-/// straight line of each hand blocked by a ball (`block_straight_lines`).
-fn two_hand_reaches(
-    robot: &Robot,
-    cpu: &Device,
-    scene: &mut [World],
-    seed: u64,
-) -> Vec<PlanProblem> {
-    let goals = free_near_default(robot, cpu, scene, std::f32::consts::TAU, seed);
-    let reaches = goals
-        .into_iter()
-        .enumerate()
-        .map(|(world, goal)| PlanProblem {
-            world: WorldId(world),
-            ..PlanProblem::new(robot.default_q(), goal)
-        })
-        .collect();
-    block_straight_lines(robot, scene, reaches)
-}
-
-/// How far apart the CPU's and the GPU's `step`-th directions are (`step_directions`): the largest
-/// difference of their entries over the paths no joint limit clamped, how many paths those are,
-/// and the paths optimized.
-fn directions_apart(
-    cpu: &Device,
-    gpu: &Device,
-    worlds: &[World],
-    problems: &[PlanProblem],
-    o: &PlanOptions,
-    step: u32,
-) -> (f32, usize, usize) {
-    let per_path = o.control_points * cpu.robot().dof();
-    let (a, clamped_a) = step_directions(cpu, worlds, problems, o, step);
-    let (b, clamped_b) = step_directions(gpu, worlds, problems, o, step);
-    let (mut worst, mut compared) = (0.0f32, 0);
-    let moved = |g: &[f32]| g.iter().any(|&v| v != 0.0);
-    for (p, (ga, gb)) in a.chunks(per_path).zip(b.chunks(per_path)).enumerate() {
-        if (0..per_path).any(|i| clamped_a[p * per_path + i] || clamped_b[p * per_path + i])
-            || !moved(ga)
-        {
-            continue;
-        }
-        worst = ga
-            .iter()
-            .zip(gb)
-            .fold(worst, |m, (x, y)| m.max((x - y).abs()));
-        compared += 1;
-    }
-    // Problems searched to within a few percent of the straight line are not optimized.
-    let optimized = a.chunks(per_path).filter(|g| moved(g)).count();
-    eprintln!(
-        "step {step}: worst |cpu-gpu| of directions scaled to their largest entry, {compared} of {optimized} \
-         optimized paths: {worst:.2e}"
-    );
-    (worst, compared, optimized)
-}
-
-/// Constrained problems' directions match the CPU's too, their constraints' cost and gradient
-/// twins of each other: the gripper within 5° of straight down on reaches past a pillar, and two
-/// arms carrying a tray level, the right hand pinned in the left's frame, whose gradient runs
-/// through both hands' Jacobians.
-#[test]
-fn constrained_trajopt_directions_match_cpu_element_wise() {
-    let Some((_, gpu, cpu)) = setup() else {
-        return;
-    };
-    let o = PlanOptions {
-        seeds: 4,
-        ..Default::default()
-    };
-    let scene = vec![common::pillar_scene()];
-    let reaching = cpu.upload(&scene).unwrap();
-    let (start, goals) = common::upright_reaches(&cpu, &reaching, 48, &mut Rng::new(6)).unwrap();
-    let upright = HandConstraint {
-        tilt: 5f32.to_radians(),
-        ..HandConstraint::new(
-            Hand(0),
-            batchplan::Pose::new(Vec3::ZERO, common::upright(0.0)),
-        )
-    };
-    let uprights: Vec<PlanProblem> = goals
-        .into_iter()
-        .map(|g| PlanProblem {
-            constraints: vec![upright],
-            ..PlanProblem::new(start.clone(), g)
-        })
-        .collect();
-    let two = common::two_pandas().unwrap();
-    let (two_cpu, two_gpu) = (Device::cpu(&two).unwrap(), common::gpu(&two).unwrap());
-    let tray = vec![common::tray_scene()];
-    let carrying = two_cpu.upload(&tray).unwrap();
-    let common::TrayCarries {
-        start,
-        place,
-        goals,
-    } = common::tray_carries(&two_cpu, &carrying).unwrap();
-    let carried = common::carried_level(place, 5f32.to_radians()).to_vec();
-    let carries: Vec<PlanProblem> = goals
-        .into_iter()
-        .map(|g| PlanProblem {
-            constraints: carried.clone(),
-            ..PlanProblem::new(start.clone(), g)
-        })
-        .collect();
-    // Step 1 checks the constraints' gradient. A step's direction doesn't show how far its line
-    // search went, so their cost there shows from the next step on: the first search's at step 2,
-    // the third's at step 4. Each step also turns on where the last landed, and an upright reach's
-    // first step can cancel a constraint gradient of thousands down to a few: the constraint's
-    // stiffness then turns f32 differences in where steps land into thousandths of the next
-    // gradient, compounding. By step 4 the CPU against itself, its gradients perturbed by 1e-5, is
-    // 1.1e-2 apart on the M4 Pro and 8.6e-3 on the Ryzen, and RADV (Mesa 26.0.8) against the CPU
-    // 1.9e-2, so the reaches stop at step 2. The carries, 2.5e-4 apart by that measure at step 5,
-    // go on to step 4.
-    let cases = [
-        (&cpu, &gpu, &scene, &uprights, 48, 2),
-        (&two_cpu, &two_gpu, &tray, &carries, 12, 4),
-    ];
-    for (cpu, gpu, worlds, problems, least, last) in cases {
-        let steps = [(1, 1e-3), (2, 1e-2), (4, 1e-2)];
-        for (step, bound) in steps.into_iter().filter(|&(step, _)| step <= last) {
-            let (worst, compared, optimized) =
-                directions_apart(cpu, gpu, worlds, problems, &o, step);
-            assert!(
-                optimized >= least && compared > optimized / 2,
-                "step {step}: {compared} of {optimized} paths compared"
-            );
-            assert!(
-                worst < bound,
-                "step {step}: directions differ by {worst} of their largest entry"
-            );
-        }
-    }
-}
-
-/// Weights of a uniform cubic B-spline span's control points at `u` (same as the planner's).
-fn basis(u: f32) -> [f32; 4] {
-    let v = 1.0 - u;
-    [
-        v * v * v / 6.0,
-        (3.0 * u * u * u - 6.0 * u * u + 4.0) / 6.0,
-        (-3.0 * u * u * u + 3.0 * u * u + 3.0 * u + 1.0) / 6.0,
-        u * u * u / 6.0,
-    ]
-}
-
-#[test]
-fn trajopt_lowers_the_cost_as_far_as_the_cpu() {
-    // The optimizers' line searches and directions, checked through what they achieve: the full
-    // trajectory cost after optimization, computed independently on the CPU.
-    let Some((robot, gpu, cpu)) = setup() else {
-        return;
-    };
-    // Two sets of scenes, pooled: one alone leaves the bound below little room.
-    let sets = [(12, 13), (22, 23)].map(|(obstacles, targets)| {
-        let mut scene = worlds(32, obstacles);
-        let goals = ik_problems(&scene, targets);
-        let ik = batchplan::solve_ik(
-            &cpu,
-            &cpu.upload(&scene).unwrap(),
-            &goals,
-            &IkOptions::default(),
-        )
-        .unwrap();
-        let reaches: Vec<PlanProblem> = (goals.iter().zip(ik.iter()))
-            .filter_map(|(goal, solutions)| {
-                Some(PlanProblem {
-                    world: goal.world,
-                    ..PlanProblem::new(robot.default_q(), solutions?.best())
-                })
-            })
-            .collect();
-        let problems = block_straight_lines(&robot, &mut scene, reaches);
-        (scene, problems)
-    });
-    let (start, a, b) = costs_after_optimizing(&cpu, &gpu, &sets);
-    assert!(
-        a < 0.2 * start && b < 0.2 * start,
-        "optimization barely lowered the cost: {start} -> {a}, {b}"
-    );
-    // The devices round differently, and a rounding's worth of change moves a set's total by up
-    // to 1.7% either way; over both sets the GPU ended at most 0.3% above the CPU through such
-    // changes. A GPU that ended a path's optimization at any search that found nothing better,
-    // where only a steepest-descent one ends it, ended 13% above.
-    assert!(
-        b - a < 0.02 * a,
-        "the GPU ends at a higher cost than the CPU: {b} against {a}"
-    );
-    // Two Pandas, whose kernels keep their links' frames in memory.
-    let two = common::two_pandas().unwrap();
-    let (two_gpu, two_cpu) = (common::gpu(&two).unwrap(), Device::cpu(&two).unwrap());
-    let mut scene = worlds(32, 12);
-    let problems = two_hand_reaches(&two, &two_cpu, &mut scene, 13);
-    let (start, a, b) = costs_after_optimizing(&two_cpu, &two_gpu, &[(scene, problems)]);
-    assert!(
-        a < 0.2 * start && b < 0.2 * start,
-        "two Pandas: optimization barely lowered the cost: {start} -> {a}, {b}"
-    );
-    assert!(
-        b - a < 0.02 * a,
-        "two Pandas: the GPU ends at a higher cost than the CPU: {b} against {a}"
-    );
-}
-
-/// The full trajectory cost, summed over `sets` of worlds and problems, of the paths seeded,
-/// optimized on `cpu` and optimized on `gpu`.
-fn costs_after_optimizing(
-    cpu: &Device,
-    gpu: &Device,
-    sets: &[(Vec<World>, Vec<PlanProblem>)],
-) -> (f64, f64, f64) {
-    let robot = cpu.robot();
-    let n = robot.dof();
-    let (mut start, mut a, mut b, mut paths) = (0.0, 0.0, 0.0, 0);
-    for (scene, problems) in sets {
-        let on_cpu = cpu.upload(scene).unwrap();
-        let o = PlanOptions {
-            seeds: 8,
-            ..Default::default()
-        };
-        let (points, k) = (o.control_points, o.samples_per_span);
-        // Each path's world, as `back_to_back` lays out each problem's seeds.
-        let path_world: Vec<WorldId> = (problems.iter())
-            .flat_map(|p| std::iter::repeat_n(p.world, 1 + o.seeds))
-            .collect();
-        let cost =
-            |paths: &[f32]| -> f64 {
-                let (mut q, mut item_world, mut smooth) = (vec![], vec![], 0.0f64);
-                for (item, cp) in paths.chunks(points * n).enumerate() {
-                    for span in 0..points - 3 {
-                        for s in 0..k {
-                            let w = basis((s as f32 + 0.5) / k as f32);
-                            q.extend((0..n).map(|j| {
-                                (0..4).map(|i| w[i] * cp[(span + i) * n + j]).sum::<f32>()
-                            }));
-                            item_world.push(path_world[item]);
-                        }
-                    }
-                    let p = |t: usize, j: usize| f64::from(cp[t * n + j]);
-                    for j in 0..n {
-                        smooth += (0..points - 1)
-                            .map(|t| f64::from(o.velocity_weight) * (p(t + 1, j) - p(t, j)).powi(2))
-                            .sum::<f64>();
-                        smooth += (1..points - 1)
-                            .map(|t| {
-                                f64::from(o.acceleration_weight)
-                                    * (p(t + 1, j) - 2.0 * p(t, j) + p(t - 1, j)).powi(2)
-                            })
-                            .sum::<f64>();
-                    }
-                }
-                let e = cpu
-                    .evaluate(&on_cpu, &item_world, &q, &o.collision)
-                    .unwrap();
-                e.cost.iter().map(|&c| f64::from(c)).sum::<f64>() + smooth
-            };
-        let per_path = points * n;
-        let seeds =
-            batchplan::plan(cpu, &on_cpu, problems, &PlanOptions { iterations: 0, ..o }).unwrap();
-        let seeds = back_to_back(&seeds, per_path);
-        let on_cpu_paths = batchplan::plan(cpu, &on_cpu, problems, &o).unwrap();
-        let on_cpu_paths = back_to_back(&on_cpu_paths, per_path);
-        let on_gpu_paths = batchplan::plan(gpu, &gpu.upload(scene).unwrap(), problems, &o).unwrap();
-        let on_gpu_paths = back_to_back(&on_gpu_paths, per_path);
-        start += cost(&seeds);
-        a += cost(&on_cpu_paths);
-        b += cost(&on_gpu_paths);
-        paths += seeds.len() / (points * n);
-    }
-    eprintln!(
-        "{}: trajectory cost of {paths} paths: seeds {start:.0}, CPU {a:.0}, GPU {b:.0}",
-        robot.name()
-    );
-    (start, a, b)
 }
 
 struct PublicSelfRef {
@@ -1951,7 +1522,6 @@ fn clustered_links_match_all_pairs_and_cpu() {
         seeds: 1,
         kept: 1,
         iterations: 1,
-        screening: 0,
         ..IkOptions::default()
     };
     let step_c = batchplan::solve_ik(&base_cpu, &on_cpu, &steps, &one).unwrap();

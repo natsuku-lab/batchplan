@@ -10,7 +10,7 @@ use crate::surface::Surface;
 pub(crate) const MOST_CELLS: f32 = (1 << 22) as f32;
 
 /// A support point whose normal's z is under this faces down: it holds nothing up, and blocks,
-/// unless it was seen from above where that is asked for (`RestOptions::seen_from_above_holds`).
+/// unless it was seen from above where that is asked for (`RestSettings::seen_from_above_holds`).
 /// 30 degrees under level, so that the noise of a wall's normals, which are level, does not turn
 /// its points into undersides.
 const FACING: f32 = -0.5;

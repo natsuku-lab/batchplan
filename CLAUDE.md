@@ -8,7 +8,7 @@ batchplan is a Rust library for batched, collision-aware robot motion generation
 
 ```bash
 BATCHPLAN_REQUIRE_GPU=1 cargo test --release [--features usd]   # without the env var, GPU tests skip silently when no adapter exists
-cargo test --release --test gpu trajopt_directions_match_cpu_element_wise   # one test of one file in tests/
+cargo test --release --test gpu ik_steps_of_hands_sharing_joints_match_cpu   # one test of one file in tests/
 scripts/check.sh                                                 # every lint CI runs, on every crate, warnings denied
 (cd python && BATCHPLAN_REQUIRE_GPU=1 uv run pytest)             # the Python bindings, built and tested through `import batchplan`
 cargo test --release -p batchplan-miru                           # miru

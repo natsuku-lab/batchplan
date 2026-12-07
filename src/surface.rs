@@ -24,7 +24,7 @@
 //! From each seed point the search goes in along the normal, through every surface that faces the
 //! other way within the opening: a cup seen from outside gives its wall, grasped with one finger
 //! inside, and its whole width, grasped around it. Patches are a fingertip's size
-//! ([`SurfaceGraspOptions::contact`]), each the mean of the points in it, so noise in single points
+//! ([`SurfaceGraspOptions::CONTACT`]), each the mean of the points in it, so noise in single points
 //! and their normals averages out. Where two patches lean toward each other, as a wedge's faces,
 //! the line is the one that splits the angle between their normals.
 //!
@@ -55,8 +55,8 @@
 //! 2 mm at a time while `overlap` of the fingers stays on the patches, each checked again as any
 //! grasp is.
 //!
-//! Whether a finger meets the object before its patch ([`SurfaceGraspOptions::first_touch`]) is a
-//! sweep of the finger over the object's patches: the means of its readings in cells a patch wide
+//! Whether a finger meets the object before its patch, which orders the grasps ([`grasps_on`]), is
+//! a sweep of the finger over the object's patches: the means of its readings in cells a patch wide
 //! that hold three or more, so that a reading or two off the surface by a stereo camera's noise is
 //! none. A part of the object no camera saw, or one seen with fewer readings than that in every
 //! such cell, as a wall read sparser than every 3 mm or a lip that cells' sides split, is met
@@ -214,14 +214,11 @@ impl Surface {
         })
     }
 
-    /// Points over the surfaces of known `shapes`, each with the unit normal out of its shape, as
-    /// a simulator or a caller has them: what cameras that saw every side would read. Every point
-    /// of a box's, ball's, cylinder's or capsule's surface lies within half of `spacing` (meters)
-    /// of one, so that a disk that wide, and so each cell that wide, wholly over a top seen from
-    /// above holds one, however the shape is turned: for [`rests_on`](crate::rests_on) and
-    /// [`falls_into`](crate::falls_into), [`RestOptions::touching`](crate::RestOptions::touching),
-    /// the cells they read the support in. The points lie a step of `spacing` over root two apart,
-    /// which puts every point of a square lattice within half of `spacing` of one of its corners.
+    /// Points over the surfaces of known `shapes`, each with the unit normal out of its shape, as a
+    /// simulator or a caller has them: what cameras that saw every side would read. Every point of
+    /// a box's, ball's, cylinder's or capsule's surface lies within 1 mm of one, so that each 2 mm
+    /// cell [`rests_on`](crate::rests_on) and [`falls_into`](crate::falls_into) read a support in
+    /// holds one wherever it lies wholly over a top seen from above, however the shape is turned.
     /// A distance grid's surface is where its distance is zero, which lies outside what it was
     /// built from by up to half a voxel's diagonal, as a grid errs toward collision; its points
     /// are a lattice that fine moved onto it, and cover it about as closely. A point inside
@@ -232,12 +229,16 @@ impl Surface {
     /// Every point of a shape is sampled, so a floor's slab gives its whole top: pass the shapes
     /// about where the object goes. Shapes that would give more points than the top and bottom of
     /// the widest support `rests_on` reads (four million cells) at two points a cell are an
-    /// `Error::Input` naming the largest, as is a `spacing` that is not finite and positive.
-    pub fn from_shapes(shapes: &[Obstacle], spacing: f32) -> Result<Self> {
-        ensure_input!(
-            spacing > 0.0 && spacing.is_finite(),
-            "a finite positive spacing, got {spacing} m"
-        );
+    /// `Error::Input` naming the largest.
+    pub fn from_shapes(shapes: &[Obstacle]) -> Result<Self> {
+        Self::on_shapes(shapes, crate::RestOptions::TOUCHING)
+    }
+
+    /// [`Surface::from_shapes`] with every point of a shape's surface within half of `spacing`
+    /// (meters) of one: the points lie a step of `spacing` over root two apart, which puts every
+    /// point of a square lattice within half of `spacing` of one of its corners. A place covers
+    /// the parts of what it holds at the step their spheres reach past them by.
+    pub(crate) fn on_shapes(shapes: &[Obstacle], spacing: f32) -> Result<Self> {
         let step = spacing / SQRT_2;
         let counts: Vec<f64> = shapes.iter().map(|s| estimated(s, step)).collect();
         let total: f64 = counts.iter().sum();
@@ -247,7 +248,7 @@ impl Surface {
             return Err(input!(
                 "shape {k} gives about {:.0} points at a spacing of {spacing} m, and the {} shapes \
                  together about {total:.0}, more than {MOST_POINTS}: pass the shapes about where \
-                 the object goes, or a wider spacing; got {:?}",
+                 the object goes; got {:?}",
                 counts[k],
                 shapes.len(),
                 shapes[k]
@@ -492,10 +493,6 @@ pub struct SurfaceGraspOptions {
     /// The least of the fingers that stays on the patches they close on where the hand is drawn
     /// back to stay clear (meters): 1 cm.
     pub overlap: f32,
-    /// The radius of the patch a fingertip presses on, for grasps of a surface (meters): 5 mm.
-    /// A patch is the mean of the points within it, and surfaces nearer each other than this
-    /// along a closing line count as one.
-    pub contact: f32,
     /// How far the hand comes in straight along its z axis to a grasp of a surface, a way that
     /// must be clear of what was seen (meters): 10 cm, a pick's `approach`.
     pub approach: f32,
@@ -536,27 +533,25 @@ pub struct SurfaceGraspOptions {
     /// grasp is left out; fingers that may come in narrower ([`narrow`](Self::narrow)) keep it too.
     /// 2.5 mm suits a world of distance grids a few millimeters fine, which err toward collision.
     pub clearance: f32,
-    /// Whether, within each turn of the grasps of two seen sides and again of one, those of a
-    /// surface whose fingers close onto their patches before they meet any other part of what was
-    /// seen of the object come first, so from above still comes before a turn to either side: true.
-    /// A finger that meets a wall leaning over its patch, as a flared bowl's, closes there instead,
-    /// a finger's length from the other contact, and the object turns in the hand as it is lifted:
-    /// such grasps come after the rest, none left out. `false` keeps each turn's grasps as they
-    /// came and saves a sweep of each finger of each grasp over the object's patches.
-    pub first_touch: bool,
 }
 
 impl SurfaceGraspOptions {
+    /// The radius of the patch a fingertip presses on, for grasps of a surface (meters): 5 mm. A
+    /// patch is the mean of the points within it, and surfaces nearer each other than this along
+    /// a closing line count as one. A caller reads it for where a grasp's fingertip may press:
+    /// within it of a contact, as [`Grasp::moment`] takes it.
+    pub const CONTACT: f32 = 0.005;
+
     /// Orders measured grasps by the moment their finger contacts can exert about this turn's
-    /// axis, greatest first, with `gripper`'s friction and these options' `contact`
-    /// ([`Grasp::moment`]). Equal moments retain the input order. Give the measured screw in
-    /// the grasps' frame, or `None` to turn each hand about its own z axis.
+    /// axis, greatest first, with `gripper`'s friction ([`Grasp::moment`]). Equal moments retain
+    /// the input order. Give the measured screw in the grasps' frame, or `None` to turn each hand
+    /// about its own z axis.
     pub fn order_for_turn(&self, gripper: &Gripper, grasps: &mut [Grasp], screw: Option<Screw>) {
         let moment = |g: &Grasp| {
             let axis = screw.unwrap_or_else(|| {
                 Screw::about(g.pose.position, g.pose.rigid().rotation * Vec3::Z)
             });
-            g.moment(&axis, gripper, self)
+            g.moment(&axis, gripper)
         };
         grasps.sort_by(|a, b| moment(b).total_cmp(&moment(a)));
     }
@@ -608,16 +603,15 @@ const RINGS: usize = 8;
 /// over the object, each the farthest from those before it, or with a point to grip near
 /// ([`SurfaceGraspOptions::near`]) the nearest it first. With a
 /// [`shell`](SurfaceGraspOptions::shell), grasps supported by views past a wall follow those with
-/// both sides seen. With [`first_touch`](SurfaceGraspOptions::first_touch), within each turn of
-/// each of those two lots, the grasps whose fingers close onto their patches before they meet any
-/// other part of what was seen of the object come first, the rest after them in the same order, so
-/// that from above still comes before a turn to either side: a finger that meets a wall leaning
-/// over its patch, or a lip above it, closes there instead, a finger's length from the other
-/// contact, and the object turns in the hand. [`SurfaceGraspOptions::close_on`] appends
-/// intermediate approaches that enclose the point after all ordinary grasps, again with two seen
-/// sides first. Finally it tries shallower insertions of those grasps that enclose the point, in
-/// parent grasp order. The surfaces run on the device's threads, and a surface's grasps are the
-/// same alone and among others.
+/// both sides seen. Within each turn of each of those two lots, the grasps whose fingers close onto
+/// their patches before they meet any other part of what was seen of the object come first, the
+/// rest after them in the same order, none left out, so that from above still comes before a turn
+/// to either side: a finger that meets a wall leaning over its patch, or a lip above it, closes
+/// there instead, a finger's length from the other contact, and the object turns in the hand.
+/// [`SurfaceGraspOptions::close_on`] appends intermediate approaches that enclose the point after
+/// all ordinary grasps, again with two seen sides first. Finally it tries shallower insertions of
+/// those grasps that enclose the point, in parent grasp order. The surfaces run on the device's
+/// threads, and a surface's grasps are the same alone and among others.
 pub fn grasps_on(
     device: &Device,
     gripper: &Gripper,
@@ -628,15 +622,12 @@ pub fn grasps_on(
     ensure_input!(hand.0 < hands, "hand {} of {hands}", hand.0);
     ensure_input!(
         o.turns > 0
-            && o.contact > 0.0
-            && o.contact.is_finite()
             && o.approach >= 0.0
             && o.approach.is_finite()
             && o.overlap > 0.0
             && o.overlap.is_finite(),
-        "grasps need a turn, a finite positive contact and overlap, and a finite approach of at least 0, got {}, {} m, {} m and {} m",
+        "grasps need a turn, a finite positive overlap and a finite approach of at least 0, got {}, {} m and {} m",
         o.turns,
-        o.contact,
         o.overlap,
         o.approach
     );
@@ -720,14 +711,13 @@ pub fn grasps_on(
         floor: o.floor,
         overlap: o.overlap,
         friction: gripper.friction(),
-        contact: o.contact,
+        contact: SurfaceGraspOptions::CONTACT,
         approach: o.approach,
         shell: o.shell,
         narrow: o.narrow,
         near: o.near,
         close_on: o.close_on,
         clearance: o.clearance,
-        first_touch: o.first_touch,
     };
     let each = || surfaces.par_iter().map(|s| on(s, open, &options)).collect();
     Ok(device.install(each))
@@ -755,8 +745,8 @@ struct OpenHand<'a> {
 }
 
 /// What the search reads of the gripper and the options, built once by [`grasps_on`]: each
-/// field as [`SurfaceGraspOptions`] has it, and `opening`, the widest pair closed on, the gripper's
-/// capacity, and `friction`, its pads'.
+/// field as [`SurfaceGraspOptions`] has it, `contact` its constant, and `opening`, the widest pair
+/// closed on, the gripper's capacity, and `friction`, its pads'.
 #[derive(Clone, Copy)]
 struct SearchOptions {
     opening: f32,
@@ -771,7 +761,6 @@ struct SearchOptions {
     near: Option<Vec3>,
     close_on: Option<Vec3>,
     clearance: f32,
-    first_touch: bool,
 }
 
 /// One surface's grasps for a hand of spheres `hand`.
@@ -802,9 +791,11 @@ fn on(s: &Surface, open: OpenHand<'_>, o: &SearchOptions) -> Vec<Grasp> {
     let lower = middles.clone().fold(Vec3::INFINITY, Vec3::min) - extent;
     let upper = middles.fold(Vec3::NEG_INFINITY, Vec3::max) + extent;
     let near = Near::new(s, lower, upper);
-    let touch = o
-        .first_touch
-        .then(|| FirstTouch::new(s, o, hand, lower, upper));
+    // Every grasp's fingers are swept over the object's patches, to put those that meet the object
+    // first within their turn: on the Ryzen AI Max+ 395 on one thread, 64 bowls take 2.67 s with
+    // the sweep against 2.51 s without (6 percent more), one bowl 41.7 ms against 39.2 (6
+    // percent), a box in two depth images 71.8 ms against 71.5 (under 1 percent).
+    let touch = FirstTouch::new(s, o, hand, lower, upper);
     // Whether the hand at `pose`, open, and the straight way in to it along its z axis, are
     // clear of what was seen and over the floor: each sphere swept back the approach, as GPD
     // takes a hand's fingers to reach back without end, so that a sheet of points between two
@@ -891,9 +882,7 @@ fn on(s: &Surface, open: OpenHand<'_>, o: &SearchOptions) -> Vec<Grasp> {
                 .iter()
                 .flat_map(|by_turn| by_turn[turn].iter().copied());
             grasps.extend(at_turn);
-            if let Some(touch) = &touch {
-                touch.order(open, &mut grasps[start..]);
-            }
+            touch.order(open, &mut grasps[start..]);
         }
     }
     if let Some(point) = o.close_on {
@@ -2011,8 +2000,9 @@ impl Grasp {
     /// The moment about `screw`'s line that the grasp's two fingertips can give what they hold,
     /// for each newton each presses with (meters): what turning it about the line asks of the
     /// grip, to order grips for a [`turn`](crate::turn()) by, the most first. It reads the
-    /// gripper's [`friction`](Gripper::friction) and the options' `contact`; the screw's direction
-    /// must be unit, as [`Screw::path`] checks, or the moment is no number.
+    /// gripper's [`friction`](Gripper::friction) and a fingertip's patch,
+    /// [`SurfaceGraspOptions::CONTACT`]; the screw's direction must be unit, as [`Screw::path`]
+    /// checks, or the moment is no number.
     ///
     /// A force `F` at a contact `c` gives `F · (ŝ × (c − q))` about the line through `q` along
     /// `ŝ`, and each fingertip presses along the closing line `n`. Friction lets it push across
@@ -2030,10 +2020,9 @@ impl Grasp {
     /// line that gives less. The patch's term puts the press at its edge and the twist's spreads
     /// it evenly: they are separate bounds, exact together where the line is square to `n`, where
     /// the twist gives nothing. A bar 2.5 cm wide gripped across it on its axis gives 2.25 cm at
-    /// a friction of 0.5 and the default options, half of it friction; 3 cm along the bar from its
-    /// axis, 8.25 cm.
+    /// a friction of 0.5, half of it friction; 3 cm along the bar from its axis, 8.25 cm.
     #[must_use]
-    pub fn moment(&self, screw: &Screw, gripper: &Gripper, o: &SurfaceGraspOptions) -> f32 {
+    pub fn moment(&self, screw: &Screw, gripper: &Gripper) -> f32 {
         let friction = gripper.friction();
         let along = screw.direction.normalize();
         let [first, second] = self.contacts;
@@ -2046,8 +2035,9 @@ impl Grasp {
             (arm - closing * arm.dot(closing)).length()
         };
         let (near, far) = (lever(first), lever(second));
-        let twist = 2.0 / 3.0 * friction * o.contact;
-        let patches = o.contact * closing.cross(along).length() + twist * closing.dot(along).abs();
+        let contact = SurfaceGraspOptions::CONTACT;
+        let twist = 2.0 / 3.0 * friction * contact;
+        let patches = contact * closing.cross(along).length() + twist * closing.dot(along).abs();
         let held = friction * (near + far) + 2.0 * patches;
         let middle = (first + second) / 2.0;
         let pushed = 2.0 * closing.dot(along.cross(middle - screw.point)).abs();
@@ -2055,9 +2045,9 @@ impl Grasp {
     }
 }
 
-/// What the fingers of a hand are swept against for [`SurfaceGraspOptions::first_touch`]: the
-/// object's patches, kept to be found in a box over their own bounds, a few cells, and the hand's
-/// fingers.
+/// What the fingers of a hand are swept against, to put first within a turn the grasps whose
+/// fingers meet the object first at their patches: the object's patches, kept to be found in a box
+/// over their own bounds, a few cells, and the hand's fingers.
 struct FirstTouch {
     patches: Near,
     fingers: Vec<Finger>,
@@ -2065,7 +2055,7 @@ struct FirstTouch {
 
 impl FirstTouch {
     /// The patches of the object `s` shows: in each cell a patch wide
-    /// ([`SurfaceGraspOptions::contact`]) that holds enough of its points for a patch
+    /// ([`SurfaceGraspOptions::CONTACT`]) that holds enough of its points for a patch
     /// ([`SUPPORT`]), their mean. What a finger meets is a patch, as what it presses on is: a
     /// reading or two off the surface by a stereo camera's noise make none. Over all the hand may
     /// reach (`lower` to `upper`) where there are none. Out of line, as [`narrowly`] says.
@@ -2284,14 +2274,12 @@ impl Default for SurfaceGraspOptions {
             turns: 8,
             floor: None,
             overlap: 0.01,
-            contact: 0.005,
             approach: 0.1,
             shell: Some(f32::INFINITY),
             narrow: false,
             near: None,
             close_on: None,
             clearance: 0.0,
-            first_touch: true,
         }
     }
 }

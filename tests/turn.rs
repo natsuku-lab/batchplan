@@ -82,7 +82,7 @@ fn hand_poses(robot: &Robot, t: &Trajectory) -> Vec<Pose> {
 /// starts at the grasp `at`.
 fn check_joined(robot: &Robot, plan: &TaskPlan, at: Pose, name: &str) -> Trajectory {
     for t in plan.motions() {
-        t.check(robot).unwrap();
+        t.check(robot, None).unwrap();
     }
     let turn = plan.turn.clone().expect("a turn's plan turns");
     let transit = plan.transit.as_ref().expect("the task plans its transit");
@@ -99,7 +99,7 @@ fn check_joined(robot: &Robot, plan: &TaskPlan, at: Pose, name: &str) -> Traject
 fn a_knob_turned_in_place_ends_with_the_hand_and_the_knob_turned_about_the_hands_axis() {
     let robot = common::panda().unwrap();
     let o = TaskOptions::default();
-    let precision = o.tool_path.precision;
+    let precision = ToolPathOptions::default().precision;
     let bar = knob(Vec2::new(0.5, 0.05), 0.3);
     let world = World::new(vec![table(), bar.clone()]);
     for device in common::devices(&robot) {
@@ -192,10 +192,10 @@ fn a_lever_turned_about_its_hinge_follows_the_arc() {
     // gripped from above 10 cm from the hinge and swung 60 degrees.
     let robot = common::panda().unwrap();
     let o = TaskOptions {
-        tool_speed: 0.03,
+        tool_speed: Some(0.03),
         ..TaskOptions::default()
     };
-    let precision = o.tool_path.precision;
+    let precision = ToolPathOptions::default().precision;
     let (post, arm, screw) = lever();
     let hinge = screw.point;
     let world = World::new(vec![table(), post, arm.clone()]);
@@ -230,8 +230,8 @@ fn a_lever_turned_about_its_hinge_follows_the_arc() {
             .windows(2)
             .map(|w| w[0].position.distance(w[1].position));
         let fastest = gaps.fold(0.0f32, f32::max) / (turn.knot_interval / 64.0);
-        assert!(fastest <= o.tool_speed * 1.02, "{name}: {fastest} m/s");
-        assert!(turn.duration() >= 0.1 * FRAC_PI_3 / o.tool_speed, "{name}");
+        assert!(fastest <= 0.03 * 1.02, "{name}: {fastest} m/s");
+        assert!(turn.duration() >= 0.1 * FRAC_PI_3 / 0.03, "{name}");
         let end = screw.carry(at, FRAC_PI_3);
         let ended = poses[poses.len() - 1];
         assert!(ended.position.distance(end.position) < 1e-3, "{name}");
@@ -298,7 +298,7 @@ fn a_cap_with_a_pitch_rises_as_it_turns() {
             let risen = pose.position.z - at.position.z;
             let expected = screw.pitch * angle;
             assert!(
-                (risen - expected).abs() <= o.tool_path.precision,
+                (risen - expected).abs() <= ToolPathOptions::default().precision,
                 "{name}: {risen} m up at {angle} rad"
             );
         }
@@ -385,8 +385,8 @@ fn a_long_turn_the_nearest_configuration_cannot_make_is_made_by_another() {
         // Each configuration's turn, as `turn` follows it: holding the knob.
         let worlds = device.upload(std::slice::from_ref(&without)).unwrap();
         let along = ToolPathOptions {
-            precision: o.tool_path.precision / 2.0,
-            ..o.tool_path.clone()
+            precision: ToolPathOptions::default().precision / 2.0,
+            ..ToolPathOptions::default()
         };
         let waypoints = Screw::about(at.position, at.rotation * Vec3::Z)
             .path(at, angle, along.precision)
@@ -785,19 +785,23 @@ fn drawer_draws_are_signed_world_translations_and_stops_report_meters() {
             assert_eq!(last(&plan.approach), first(draw), "{name}");
             assert_eq!(last(draw), first(&plan.depart), "{name}");
             for motion in plan.motions() {
-                motion.check(&robot).unwrap();
+                motion.check(&robot, None).unwrap();
             }
             let poses = hand_poses(&robot, draw);
             let end = at.position + direction * t.distance;
             assert!(
-                poses.last().unwrap().position.distance(end) < o.tool_path.precision,
+                poses.last().unwrap().position.distance(end) < ToolPathOptions::default().precision,
                 "{name}"
             );
             for pose in poses {
                 let off = (pose.position - at.position).reject_from_normalized(direction);
-                assert!(off.length() <= o.tool_path.precision, "{name}: {off}");
                 assert!(
-                    pose.rotation.angle_between(at.rotation) < o.tool_path.rotation_precision,
+                    off.length() <= ToolPathOptions::default().precision,
+                    "{name}: {off}"
+                );
+                assert!(
+                    pose.rotation.angle_between(at.rotation)
+                        < ToolPathOptions::default().rotation_precision,
                     "{name}"
                 );
             }
@@ -863,16 +867,18 @@ fn a_placed_grid_is_a_contact_target_for_a_fixed_fixture() {
     let pulled = batchplan::pull(&device, &worlds, &[pull], &o).unwrap();
     let drawn = pulled[0].as_ref().unwrap()[0].pull.as_ref().unwrap();
     let end = robot.ee_pose(&last(drawn), Hand(0));
-    assert!(end.position.distance(at.position + axis * 0.05) < o.tool_path.precision);
+    assert!(
+        end.position.distance(at.position + axis * 0.05) < ToolPathOptions::default().precision
+    );
     let turned = batchplan::turn(&device, &worlds, &[turn], &o).unwrap();
     let plan = &turned[0].as_ref().unwrap()[0];
     assert_eq!(plan.placed.as_ref().unwrap().pose, supplied);
     let end = robot.ee_pose(&last(plan.turn.as_ref().unwrap()), Hand(0));
-    assert!(end.position.distance(at.position) < o.tool_path.precision);
+    assert!(end.position.distance(at.position) < ToolPathOptions::default().precision);
     assert!(
         end.rotation
             .angle_between(at.rotation * Quat::from_rotation_z(0.3))
-            < o.tool_path.rotation_precision
+            < ToolPathOptions::default().rotation_precision
     );
 }
 

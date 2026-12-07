@@ -163,17 +163,15 @@ fn write(
     object: &Obstacle,
     rows: &[[f32; 8]],
     rim: Option<f32>,
-    o: &RestOptions,
 ) -> Result<()> {
     let name = what.split([' ', ',']).nth(1).unwrap_or("scene");
     let support = (0..s.points.len()).filter(|&k| s.object.is_empty() || s.object[k]);
     // What holds the object up, as `rests_on` reads it: not a point that faces down, unless it
-    // was seen from above where that is asked for.
+    // was seen from above.
     let from_above = |k: usize| {
-        o.seen_from_above_holds
-            && s.seen_from
-                .get(k)
-                .is_some_and(|f| f.is_finite() && f.z > s.points[k].z)
+        s.seen_from
+            .get(k)
+            .is_some_and(|f| f.is_finite() && f.z > s.points[k].z)
     };
     let facing = support.filter(|&k| s.normals[k].z >= -0.5 || from_above(k));
     let points: Vec<u8> = facing
@@ -208,9 +206,9 @@ fn write(
         _ => anyhow::bail!("a distance grid has no rests"),
     };
     let rim = rim.map_or(String::new(), |rim| format!(r#", "rim": {rim}"#));
+    // The friction and the cells' width `rests_on` reads the support with.
     let about = format!(
-        r#"{{"what": {what:?}, "object": {shape}, "friction": {}, "touching": {}{rim}}}"#,
-        o.friction, o.touching
+        r#"{{"what": {what:?}, "object": {shape}, "friction": 0.5, "touching": 0.002{rim}}}"#
     );
     std::fs::write(dir.join(format!("{name}.json")), about)?;
     Ok(())
@@ -257,7 +255,7 @@ fn main() -> Result<()> {
         let found = found?.remove(0);
         if let Some(dir) = &dump {
             let rows: Vec<[f32; 8]> = found.iter().map(rest_row).collect();
-            write(dir, what, s, &problems[0].object, &rows, None, o)?;
+            write(dir, what, s, &problems[0].object, &rows, None)?;
         }
         let support = if s.object.is_empty() {
             s.points.len()
@@ -352,7 +350,6 @@ fn main() -> Result<()> {
             &can,
             &rows,
             Some(0.12),
-            &o,
         )?;
     }
 
@@ -365,19 +362,18 @@ fn main() -> Result<()> {
     let cheese = Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.0415, 0.021, 0.0095));
     let over = [RestProblem::new(cheese.clone(), 0)];
     let dishes = std::slice::from_ref(&dish);
-    let spots = RestOptions {
-        look_closer: false,
-        ..o
-    };
-    let spots_alone = batchplan::falls_into(&device, &over, dishes, &spots)?
-        .remove(0)
-        .len();
     let (ms, falls) = common::quickest(5, || batchplan::falls_into(&device, &over, dishes, &o));
     let falls = falls?.remove(0);
+    // Those at the spots, which lie half a spacing off the lattice of cells the closer look tries.
+    let at_spots = falls.iter().filter(|f| {
+        let spots = f.pose.position.truncate() / o.spacing - 0.5;
+        (spots - spots.round()).abs().max_element() < 1e-3
+    });
+    let at_spots = at_spots.count();
     let from_axis = |f: &Fall| f.pose.position.truncate().distance(middle.truncate()) * 1e3;
     println!(
-        "a box of cream cheese let go over a bowl it barely fits: {spots_alone} places, and looking closer {} in {ms:.1} ms, the first {:.1} mm from its axis",
-        falls.len(),
+        "a box of cream cheese let go over a bowl it barely fits: {at_spots} places at the spots, and looking closer {} in {ms:.1} ms, the first {:.1} mm from its axis",
+        falls.len() - at_spots,
         falls.first().map_or(f32::NAN, from_axis)
     );
     if let Some(dir) = &dump {
@@ -390,7 +386,6 @@ fn main() -> Result<()> {
             &cheese,
             &rows,
             rim,
-            &o,
         )?;
     }
 
@@ -414,7 +409,7 @@ fn main() -> Result<()> {
 
     // A bottle 16 cm long laid across a rack sloping 30 degrees, a lip 1 cm high at its foot:
     // turned to lie flat on the slope, which is steeper than the friction holds, it rests only
-    // against the lip, where spots 2 mm apart come within `touching` of it. Turned about the
+    // against the lip, where spots 2 mm apart come within 2 mm of it. Turned about the
     // vertical it would not lie flat: the one turn is tried.
     let tilt = 30f32.to_radians();
     let (normal, down) = (
@@ -436,7 +431,6 @@ fn main() -> Result<()> {
     let fine = RestOptions {
         turns: 1,
         spacing: 0.002,
-        ..o
     };
     report(
         "a sloping rack with a lip, a bottle laid flat on it",

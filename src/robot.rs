@@ -336,8 +336,6 @@ pub struct JointLimits {
 /// How [`Robot::load`] and [`Robot::assemble`] build a robot from its description.
 #[derive(Clone, Debug)]
 pub struct RobotOptions {
-    /// Root of the planned tree; defaults to the description's root link.
-    pub base_link: Option<String>,
     /// IK target frames, one per hand (end effector): links by name, an MJCF's named `<site>`s
     /// on the robot's bodies, or `frames`. Defaults to the link with the most actuated joints
     /// above it. Set it for robots with grippers, and name each hand of a robot with several. A
@@ -369,6 +367,13 @@ pub struct RobotOptions {
     /// `<joint>_x`, `_y`, `_z` (translations, which need position limits from here) and
     /// `_theta` or `_rx`, `_ry`, `_rz` (rotations).
     pub joint_limits: HashMap<String, JointLimits>,
+    /// How far past a joint's limit a start may read and still be planned from (radians, or
+    /// meters for a prismatic joint): 1 mrad, as a joint held at its stop reads a hair past it.
+    /// [`plan`](crate::plan), [`follow`](crate::follow) and the tasks clamp such a start onto the
+    /// limit. The path starts at the corrected configuration. A start farther out is an input error
+    /// naming the joint, its value and its limits. 0 is strict. Continuous
+    /// joints have no limit to read past. It forgives joint limits, not contacts.
+    pub limit_tolerance: f32,
     /// Directories searched for `package://` packages: each is a package or holds packages.
     /// Directories above the description file are searched after these.
     pub package_dirs: Vec<PathBuf>,
@@ -404,8 +409,8 @@ pub struct RobotOptions {
     /// Scales every joint's velocity limit, its description's or `max_velocity`, in (0, 1], as
     /// MoveIt's velocity scaling factor does. Plans, timings and checks all keep within the scaled
     /// limits, so a robot slowed here replans mid-motion at its own pace. To slow every motion by
-    /// `s`, as `Trajectory::try_new`'s speed scale does, scale velocity by `s`, acceleration by
-    /// `s²` and jerk by `s³`.
+    /// `s`, as `Timing::speed_scale` does, scale velocity by `s`, acceleration by `s²` and jerk
+    /// by `s³`.
     pub velocity_scale: f32,
     /// Scales every joint's acceleration limit, in (0, 1].
     pub acceleration_scale: f32,
@@ -423,16 +428,27 @@ pub struct RobotOptions {
     pub torque: Option<TorqueOptions>,
 }
 
+impl RobotOptions {
+    fn check(&self) -> error::Result<()> {
+        ensure_input!(
+            self.limit_tolerance.is_finite() && self.limit_tolerance >= 0.0,
+            "RobotOptions::limit_tolerance must be finite and not negative, got {}",
+            self.limit_tolerance
+        );
+        self.spheres.check().map_err(Error::Input)
+    }
+}
+
 impl Default for RobotOptions {
     fn default() -> Self {
         Self {
-            base_link: None,
             ee_links: vec![],
             frames: vec![],
             finger_links: HashMap::new(),
             default_q: HashMap::new(),
             lock_joints: HashMap::new(),
             joint_limits: HashMap::new(),
+            limit_tolerance: 1e-3,
             package_dirs: vec![],
             collision_model: None,
             spheres: SphereOptions::default(),
@@ -524,6 +540,12 @@ pub struct Robot {
         expect(dead_code, reason = "read by trajectory optimization under `plan`")
     )]
     pub(crate) turns: Vec<bool>,
+    /// `RobotOptions::limit_tolerance`: how far past a limit a start is clamped onto it.
+    #[cfg_attr(
+        not(feature = "plan"),
+        expect(dead_code, reason = "read where starts are taken, under `plan`")
+    )]
+    pub(crate) limit_tolerance: f32,
     pub(crate) max_velocity: Vec<f32>,
     pub(crate) max_acceleration: Vec<f32>,
     pub(crate) max_jerk: Vec<f32>,
@@ -698,7 +720,7 @@ impl Fk {
 impl Robot {
     /// Loads a robot from URDF, MJCF (`.xml`, `.mjcf`) or OpenUSD (`.usd*`, feature `usd`).
     pub fn load(path: impl AsRef<Path>, o: &RobotOptions) -> error::Result<Self> {
-        o.spheres.check().map_err(Error::Input)?;
+        o.check()?;
         let path = path.as_ref();
         let part = Part {
             path: path.to_path_buf(),
@@ -720,7 +742,7 @@ impl Robot {
     /// paths must be `package://` (found through [`RobotOptions::package_dirs`]), `file://` or
     /// absolute.
     pub fn from_urdf(urdf: &str, o: &RobotOptions) -> error::Result<Self> {
-        o.spheres.check().map_err(Error::Input)?;
+        o.check()?;
         let urdf_error = |e: anyhow::Error| Error::Input(format!("URDF: {e:#}"));
         let description = crate::urdf::from_text(urdf, None, &o.package_dirs);
         let description = with_frames(description.map_err(urdf_error)?, &o.frames)?;
@@ -732,7 +754,7 @@ impl Robot {
     /// root link, `world`. The options name links and joints with their prefixes; give each arm's
     /// hand in `ee_links`.
     pub fn assemble(parts: &[Part], o: &RobotOptions) -> error::Result<Self> {
-        o.spheres.check().map_err(Error::Input)?;
+        o.check()?;
         let mut descriptions = vec![];
         for part in parts {
             let description = description::load_robot(&part.path, &o.package_dirs, &o.variants)
@@ -1516,37 +1538,25 @@ impl Robot {
             .filter(move |v| (lower..=upper).contains(v))
     }
 
-    /// An `Error::Input` for a `start_limit_tolerance` no start can be corrected within.
-    #[cfg(feature = "plan")]
-    pub(crate) fn check_start_limit_tolerance(tolerance: f32) -> error::Result<()> {
-        ensure_input!(
-            tolerance.is_finite() && tolerance >= 0.0,
-            "start_limit_tolerance must be finite and nonnegative, got {tolerance}"
-        );
-        Ok(())
-    }
-
-    /// Corrects a batch's starts within `tolerance`, keeping the original batch when none change.
-    /// Zero leaves validation to the caller's strict path, without another pass over the starts.
+    /// A batch's starts with each joint within `RobotOptions::limit_tolerance` past a limit
+    /// clamped onto it, keeping the original batch when none change: what every call that takes a
+    /// start plans from. A start farther out is an input error naming the joint, its value and its
+    /// limits.
     #[cfg(feature = "plan")]
     pub(crate) fn correct_starts<'a, T: Clone>(
         &self,
         items: &'a [T],
-        tolerance: f32,
         what: &str,
         start: impl Fn(&T) -> &[f32],
         start_mut: impl Fn(&mut T) -> &mut [f32],
     ) -> error::Result<Cow<'a, [T]>> {
-        if tolerance == 0.0 {
-            return Ok(Cow::Borrowed(items));
-        }
-        Self::check_start_limit_tolerance(tolerance)?;
+        let tolerance = self.limit_tolerance;
         let mut changed = false;
         for (i, item) in items.iter().enumerate() {
             let q = start(item);
             ensure_input!(
                 q.len() == self.dof(),
-                "{what} {i}: the start has {} joints, expected {}",
+                "{what} {i}: a start of {} joints, not {}",
                 q.len(),
                 self.dof()
             );
@@ -1555,8 +1565,8 @@ impl Robot {
                 let excess = (lower - value).max(value - upper).max(0.0);
                 ensure_input!(
                     value.is_finite() && excess <= tolerance,
-                    "{what} {i}: start joint {j} ({}) at {value} must be finite and within \
-                     {tolerance} of its limits [{lower}, {upper}]",
+                    "{what} {i}: start joint {j} ({}) at {value} leaves the joint limits \
+                     [{lower}, {upper}] by more than {tolerance}",
                     self.dof_names[j]
                 );
                 changed |= excess > 0.0;
@@ -1763,8 +1773,8 @@ impl Robot {
     }
 
     /// How far hand `hand`'s spheres reach past its IK frame along the frame's z axis at the
-    /// default configuration (meters): how much deeper than a grasp the fingertips go, for
-    /// [`ShapeGraspOptions::tip`](crate::ShapeGraspOptions::tip). Negative where every sphere stays
+    /// default configuration (meters): how much deeper than a grasp the fingertips go, as a
+    /// shape's grasps take it ([`grasps`](crate::grasps)). Negative where every sphere stays
     /// short of the frame. Along z, as a hand's frame points out of the hand
     /// ([`RobotOptions::ee_links`]): for a frame whose fingers point another way
     /// ([`Qualification::finger_directions`]) it measures something else, such as a camera
@@ -1782,9 +1792,13 @@ impl Robot {
     /// checked and why: what to check before planning with a new robot or a hand-tuned collision
     /// model ([`Qualification`]). Measured against the geometry spheres are fitted to
     /// ([`RobotOptions::spheres`]), with its seed; reads mesh files, so it takes about as long as
-    /// fitting, and [`spheres::QualifyOptions::pair_meshes`] seconds more. An `Error::Load` where
-    /// a mesh cannot be read.
-    pub fn qualify(&self, o: &spheres::QualifyOptions) -> error::Result<Qualification> {
+    /// fitting. With `pair_meshes`, also what the meshes of each ignored pair can do within the
+    /// joint limits, but adjacent and attached pairs, which touch by design
+    /// ([`IgnoredPair::meshes`](spheres::IgnoredPair::meshes)): seconds more for an arm, and longer
+    /// for denser meshes and more pairs. A pair a model or a description lists that meets is
+    /// information, not an error: their author may ignore it on purpose, as where the collision
+    /// meshes overstate the links. An `Error::Load` where a mesh cannot be read.
+    pub fn qualify(&self, pair_meshes: bool) -> error::Result<Qualification> {
         let path = self
             .parts
             .first()
@@ -1826,18 +1840,18 @@ impl Robot {
                 .map(|h| self.finger_direction(Hand(h)))
                 .collect(),
             massless: massless.map(|(link, _)| link.name.clone()).collect(),
-            ignored: self.ignored_pairs(o, meshes_of)?,
+            ignored: self.ignored_pairs(pair_meshes, meshes_of)?,
             budget: self.fitted_budget,
         })
     }
 
     /// Every pair the collision model ignores that names two of the robot's links, with why
-    /// ([`Qualification::ignored`]), and where `o` asks, what the meshes of each can do but those
-    /// of adjacent links, attached objects and links without geometry (`meshes_of` reads a
+    /// ([`Qualification::ignored`]), and with `pair_meshes`, what the meshes of each can do but
+    /// those of adjacent links, attached objects and links without geometry (`meshes_of` reads a
     /// link's).
     fn ignored_pairs(
         &self,
-        o: &spheres::QualifyOptions,
+        pair_meshes: bool,
         meshes_of: impl Fn(&Link) -> error::Result<Vec<TriMesh>>,
     ) -> error::Result<Vec<spheres::IgnoredPair>> {
         use spheres::IgnoreReason;
@@ -1869,7 +1883,7 @@ impl Robot {
                 })
             })
             .collect();
-        if !o.pair_meshes {
+        if !pair_meshes {
             return Ok(ignored);
         }
         // A link and its parent, or an object and what holds it, touch by design.
@@ -1891,7 +1905,7 @@ impl Robot {
                 pairs.push((a, b));
             }
         }
-        let found = crate::pairs::measure(self, &geometry, &pairs, self.sphere_options.rng_seed);
+        let found = crate::pairs::measure(self, &geometry, &pairs, spheres::FIT_SEED);
         for (k, meshes) in measured.into_iter().zip(found) {
             ignored[k].meshes = Some(meshes);
         }
@@ -2499,30 +2513,19 @@ fn kinematics(desc: &RobotDescription, o: &RobotOptions) -> Result<Robot> {
         .enumerate()
         .map(|(i, j)| (j.name.as_str(), i))
         .collect();
-    let base = match &o.base_link {
-        Some(b) => {
-            ensure!(
-                desc.links.iter().any(|l| &l.name == b),
-                "unknown base_link '{b}'"
-            );
-            b.clone()
-        }
-        None => {
-            let children: HashSet<&str> = desc.joints.iter().map(|j| j.child.as_str()).collect();
-            let roots: Vec<&str> = desc
-                .links
-                .iter()
-                .map(|l| l.name.as_str())
-                .filter(|n| !children.contains(n))
-                .collect();
-            match roots[..] {
-                [root] => root.to_string(),
-                _ => bail!(
-                    "the description has {} root links {roots:?}; set RobotOptions::base_link",
-                    roots.len()
-                ),
-            }
-        }
+    let children: HashSet<&str> = desc.joints.iter().map(|j| j.child.as_str()).collect();
+    let roots: Vec<&str> = desc
+        .links
+        .iter()
+        .map(|l| l.name.as_str())
+        .filter(|n| !children.contains(n))
+        .collect();
+    let base = match roots[..] {
+        [root] => root.to_string(),
+        _ => bail!(
+            "the description has {} root links {roots:?}, where a robot has one",
+            roots.len()
+        ),
     };
     for (name, value) in &o.lock_joints {
         let j = joint_index
@@ -2860,6 +2863,7 @@ fn kinematics(desc: &RobotDescription, o: &RobotOptions) -> Result<Robot> {
         upper,
         continuous,
         turns,
+        limit_tolerance: o.limit_tolerance,
         max_velocity,
         max_acceleration,
         max_jerk,

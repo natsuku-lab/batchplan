@@ -106,26 +106,7 @@ fn main() -> Result<()> {
     // The Panda's pads 8 cm apart as its fingers are held open, touching closed.
     let calibration = GripperCalibration::new(0.08, 0.0, common::panda_closed());
     let gripper = robot.gripper(Hand(0), &calibration)?;
-    // Without the first-touch sweep, for the rows to compare with: those that read `with
-    // first_touch` take the default, which sweeps.
-    let o = SurfaceGraspOptions {
-        first_touch: false,
-        ..SurfaceGraspOptions::default()
-    };
-    let first = SurfaceGraspOptions::default();
-    // The same surfaces' grasps, those whose fingers close onto their patches first.
-    let first_touch = |surfaces: &[Surface], rounds: usize| -> Result<()> {
-        let (ms, found) = common::quickest(rounds, || {
-            batchplan::grasps_on(&device, &gripper, surfaces, &first)
-        });
-        let found: Vec<Grasp> = found?.into_iter().flatten().collect();
-        println!(
-            "  with first_touch: {} grasps in {ms:.1} ms (sum {:.6})",
-            found.len(),
-            sum(&found)
-        );
-        Ok(())
-    };
+    let o = SurfaceGraspOptions::default();
 
     let bowl = bowl();
     let (ms, found) = common::quickest(5, || {
@@ -139,7 +120,6 @@ fn main() -> Result<()> {
         found.len(),
         sum(&found)
     );
-    first_touch(std::slice::from_ref(&bowl), 5)?;
 
     // A box 4 by 6 by 5 cm on a table, seen from either side.
     let table = Obstacle::cuboid(Vec3::new(0.0, 0.0, -0.01), Vec3::new(0.5, 0.5, 0.01));
@@ -199,7 +179,6 @@ fn main() -> Result<()> {
         found.len(),
         sum(&found)
     );
-    first_touch(std::slice::from_ref(&seen), 5)?;
 
     // LIBERO's bowl on the table, seen from 40 cm above by a wrist camera alone: its rim and its
     // inner wall, not its outer wall, which flares out of sight under the rim.
@@ -304,6 +283,5 @@ fn main() -> Result<()> {
         "64 bowls in one call: {grasps} grasps in {ms:.1} ms, {:.1} ms a bowl",
         ms / 64.0
     );
-    first_touch(&bowls, 3)?;
     Ok(())
 }

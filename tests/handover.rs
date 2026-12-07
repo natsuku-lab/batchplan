@@ -264,6 +264,7 @@ fn tasks_together_plan_as_each_alone_and_the_giver_leaves_under_the_cap() {
         ..first.clone()
     };
     let o = TaskOptions::default();
+    let cap = o.tool_speed.expect("the default caps the hand");
     let alone = |task: &Handover| {
         batchplan::handover(&device, &worlds, std::slice::from_ref(task), &o).unwrap()
     };
@@ -299,14 +300,8 @@ fn tasks_together_plan_as_each_alone_and_the_giver_leaves_under_the_cap() {
         .windows(2)
         .map(|w| w[0].distance(w[1]) * 500.0)
         .fold(0.0, f32::max);
-    assert!(
-        fastest > 0.5 * o.tool_speed,
-        "the giver moves away: {fastest} m/s"
-    );
-    assert!(
-        fastest <= 1.02 * o.tool_speed,
-        "the giver leaves at {fastest} m/s"
-    );
+    assert!(fastest > 0.5 * cap, "the giver moves away: {fastest} m/s");
+    assert!(fastest <= 1.02 * cap, "the giver leaves at {fastest} m/s");
 }
 
 /// Grasps toward the ends hold a bar at three quarters of its half length either side, along the
@@ -371,7 +366,6 @@ fn round_objects_are_grasped_toward_their_ends_above_the_floor() {
     }
     let floor = ShapeGraspOptions {
         along: 0.97,
-        tip: Some(0.0),
         floor: Some(0.005),
         ..ShapeGraspOptions::default()
     };

@@ -12,71 +12,8 @@ use crate::ik::HandResidual;
 use crate::world::Pose;
 
 value_class! {
-    /// How the search for each path runs: RRT-Connect after the straight line.
-    RrtOptions(batchplan::RrtOptions) {
-        /// Longest edge a tree grows by (joint-space distance).
-        range: f32,
-        /// Spacing of collision checks along edges (joint-space distance), at least 1e-4.
-        resolution: f32,
-        /// Samples a problem draws from the joint ranges before it gives up. 0 tries only the
-        /// straight lines and their bends.
-        max_iterations: usize,
-        /// Where in the Halton sequence samples start.
-        rng_seed: u64,
-        /// Clearance edges keep from the world (meters), shrinking to zero within
-        /// `clearance_ramp` (joint-space distance) of the start and the goals, which may touch the
-        /// world.
-        clearance: f32,
-        /// Joint-space distance from the path's ends over which the clearance ramps up.
-        clearance_ramp: f32,
-    }
-    methods {
-        #[new]
-        #[pyo3(signature = (**changes))]
-        fn new(changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
-            Ok(Self(Self::changed(Default::default(), changes)?))
-        }
-    }
-}
-
-value_class! {
-    /// How the path found is shortened and smoothed.
-    ShortcutOptions(batchplan::ShortcutOptions) {
-        /// Spacing of collision checks along new edges (joint-space distance), at least 1e-4.
-        resolution: f32,
-        /// Passes of shortcutting and smoothing at most; they stop early once a pass changes
-        /// nothing.
-        passes: usize,
-        /// Smoothing moves a waypoint, and straightening a joint shortens the path, only by at
-        /// least this much (joint-space distance); infinity turns both off.
-        min_change: f32,
-        /// Straighten each joint in turn after the first pass's shortcuts: about 1% shorter paths
-        /// on the Panda benchmark, and 13-18% on pick-and-place carries.
-        straighten: bool,
-        /// Clearance new edges keep from the world (meters), so the path does not pull taut
-        /// against obstacles. It shrinks to zero within `clearance_ramp` (joint-space distance) of
-        /// the path's ends, which may touch the world.
-        clearance: f32,
-        /// Joint-space distance from the path's ends over which the clearance ramps up.
-        clearance_ramp: f32,
-    }
-    methods {
-        #[new]
-        #[pyo3(signature = (**changes))]
-        fn new(changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
-            Ok(Self(Self::changed(Default::default(), changes)?))
-        }
-    }
-}
-
-value_class! {
     /// How `plan` searches, shortens, fits and optimizes paths.
     PlanOptions(batchplan::PlanOptions) {
-        /// Largest start-position violation to clamp, in radians (meters for prismatic joints).
-        /// Default 0 is strict. Larger violations are errors; continuous joints stay unchanged.
-        /// Goals and start velocities stay unchanged. It forgives joint limits, not contacts:
-        /// see `PlanFailure.StartCollides`.
-        start_limit_tolerance: f32,
         /// Seeds trajectory optimization runs per problem, besides the searched path: its spline,
         /// the straight lines to the goal and its equivalents, then bends through random via
         /// points. 0 keeps the searched path as it is.
@@ -84,34 +21,23 @@ value_class! {
         /// B-spline control points per path, including the three pinned at each end (at least 7).
         /// A searched path that no spline this size follows is fitted again with twice as many.
         control_points: usize,
-        /// Collision samples per span during optimization.
-        samples_per_span: usize,
-        /// L-BFGS steps of trajectory optimization.
-        iterations: u32,
-        /// Steps L-BFGS remembers (1 to 8).
-        history: usize,
-        /// Largest joint change of a step without history: the first, and any after a reset.
-        initial_step: f32,
-        /// Weight of squared second differences of control points.
-        acceleration_weight: f32,
-        /// Weight of squared differences of control points (path length).
-        velocity_weight: f32,
-        /// Collision cost of the optimization.
-        collision: batchplan::CollisionWeights,
-        /// Samples per span splines are checked at, at least: more where samples would lie
-        /// farther apart than `shortcut.resolution`.
-        validate_substeps: usize,
-        /// Seed of the optimization seeds' random via points. Each problem draws its own from it
-        /// and its start and goal, so a problem's plan does not depend on the others in its batch.
+        /// Requested distance from world obstacles (meters), 1 cm by default. The search first
+        /// tries 1.5 times this distance and shortcuts try the requested distance. If a spline
+        /// cannot keep it, its samples must still clear the world by 2 mm, or the requested
+        /// distance if smaller. These margins taper to zero within 0.5 joint-space distance of the
+        /// start and goals.
+        clearance: f32,
+        /// Samples drawn from the joint ranges without clearance, 10,000 by default. The initial
+        /// clearance search gets up to `min(max_samples, 500)` additional samples. Samples near the
+        /// straight line are extra. Zero tries only straight lines and their bends.
+        max_samples: usize,
+        /// Seed of the plan's random choices: where the search's samples start in their Halton
+        /// sequence, the optimization seeds' random via points, and the starting configurations of
+        /// IK for pose goals, so a retry with another seed varies all three. Each problem draws its
+        /// own via points from it and its start and goal, so a problem's plan does not depend on
+        /// the others in its batch, except that a GPU's IK for pose goals rounds by the batch's
+        /// size (as `solve_ik` there does).
         rng_seed: u64,
-        /// Searching for each path: RRT-Connect after the straight line.
-        rrt: batchplan::RrtOptions,
-        /// Shortening and smoothing the path found.
-        shortcut: batchplan::ShortcutOptions,
-        /// IK for pose goals: its seeds, iterations and tolerances. Problems it finds no
-        /// collision-free solution for are solved again with four times the seeds, up to sixteen
-        /// times.
-        goal_ik: batchplan::IkOptions,
         /// Seconds after which optimizing and searching stop and the best valid paths so far are
         /// returned; validation still runs after it. Pose goals' first round of IK counts toward
         /// it and always runs; their later rounds do not start once it has passed. Results then
@@ -173,7 +99,7 @@ value_class! {
         /// `None`, the joints only that hand moves stay where `start` has them), and come back as
         /// that tuple. `plan`
         /// solves IK for them from `start`, its other seeds drawn around it at spreads growing to
-        /// the joints' whole ranges (`PlanOptions.goal_ik`, with more seeds where those find
+        /// the joints' whole ranges (`IkOptions()`'s, with more seeds where those find
         /// nothing collision-free), and the path ends at the collision-free solution nearest
         /// `start`, up to whole turns, that keeps the problem's constraints.
         goal: batchplan::Goal,
@@ -192,7 +118,7 @@ value_class! {
         holding: Vec<batchplan::Held>,
         /// Optional per-hand tool frame offset in each hand's IK frame (empty, a single `Pose`,
         /// or a `Pose` or `None` per hand): for a pose goal, each targeted hand's pose targets
-        /// that offset frame instead of the hand's IK frame, and `goal_ik`'s tolerances are met
+        /// that offset frame instead of the hand's IK frame, and `IkOptions()`'s tolerances are met
         /// there. Its steps drive the hand's IK frame toward the target moved back by the offset,
         /// so where an arm cannot cancel a turn left at the tool (one of five joints, or with a
         /// joint at its limit), a tool pose it can reach may still be reported unreachable.
@@ -278,14 +204,14 @@ pub(crate) enum PlanFailure {
     GoalCollides { contacts: Py<PyAny> },
     /// No configuration IK finds reaches the goal's poses within its tolerances, keeping the
     /// problem's held joints and constraints: they lie beyond the arm's reach or its joint limits,
-    /// or need more seeds or iterations than `PlanOptions.goal_ik` gives. `hands` gives each hand
+    /// or need more seeds or iterations than `IkOptions()` gives. `hands` gives each hand
     /// the goal's IK targets as `IkFailure.Unreachable` does, from the last round or its retry
     /// without the collision push. The hands not `converged` miss, the one with the
     /// largest error at the seed nearest all the poses and any other at every seed. Where every
     /// hand has converged, IK reached the poses, but none of its solutions keeps the problem's
     /// constraints.
     GoalUnreachable { hands: Py<PyTuple> },
-    /// The search drew every sample it may (`RrtOptions.max_iterations`) without joining the
+    /// The search drew every sample it may (`PlanOptions.max_samples`) without joining the
     /// start to the goal: the way is blocked, or too narrow for the samples given.
     NoPath(),
     /// A path was found, but no spline along it (fitted, repaired, or with more control points)
@@ -469,8 +395,6 @@ pub(crate) fn plan(
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<RrtOptions>()?;
-    m.add_class::<ShortcutOptions>()?;
     m.add_class::<PlanOptions>()?;
     m.add_class::<StartMotion>()?;
     m.add_class::<PlanProblem>()?;

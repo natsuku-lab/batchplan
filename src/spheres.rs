@@ -90,8 +90,6 @@ pub struct SphereOptions {
     pub voxel_size: f32,
     /// Random configurations used to find link pairs that never collide.
     pub self_collision_samples: usize,
-    /// Seed of the fit's random choices and those configurations.
-    pub rng_seed: u64,
 }
 
 impl SphereOptions {
@@ -152,10 +150,12 @@ impl Default for SphereOptions {
             max_overhang: None,
             voxel_size: 0.01,
             self_collision_samples: 10_000,
-            rng_seed: 1,
         }
     }
 }
+
+/// Seed of the fit's random choices and of the configurations that find pairs never in contact.
+pub(crate) const FIT_SEED: u64 = 1;
 
 const SURFACE_SAMPLES: usize = 1500;
 /// Surface each sample every final sphere set must contain stands for (square meters): one per
@@ -345,6 +345,12 @@ impl<'a> Depths<'a> {
         }
         deepest
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Most refinement rounds completed by one cover on this thread.
+    static MAX_REFINEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// One link's surface samples and candidate spheres (center, largest radius inside the geometry).
@@ -649,7 +655,14 @@ impl LinkFit {
     fn refined_cover(&mut self, overhang: f32, growth: f32) -> Vec<usize> {
         let any_reaches =
             |spheres: &[(Vec3, f32)], p: Vec3| spheres.iter().any(|&s| reaches(p, s, overhang));
+        #[cfg(test)]
+        let mut rounds = 0;
         loop {
+            #[cfg(test)]
+            {
+                MAX_REFINEMENTS.with(|max| max.set(max.get().max(rounds)));
+                rounds += 1;
+            }
             let (picks, left) = self.greedy(overhang, usize::MAX);
             // One candidate reaches many neighbouring samples: those an added one reaches get
             // none.
@@ -876,8 +889,8 @@ pub struct Qualification {
     pub massless: Vec<String>,
     /// Every pair of links the collision model never checks against each other, in the order of
     /// [`CollisionModel::ignored_pairs`](crate::CollisionModel::ignored_pairs), with why: a
-    /// contact between them goes unseen. With [`QualifyOptions::pair_meshes`], each but adjacent
-    /// links and attached objects also says what its meshes can do.
+    /// contact between them goes unseen. Qualified with `pair_meshes`, each but adjacent links and
+    /// attached objects also says what its meshes can do.
     pub ignored: Vec<IgnoredPair>,
     /// The budget the spheres were fitted within as the robot loaded, and whether the options gave
     /// it or it was derived from the robot ([`SphereOptions::budget`]); what it left each link is
@@ -897,18 +910,6 @@ pub struct SphereBudget {
     pub derived: bool,
 }
 
-/// What [`Robot::qualify`](crate::Robot::qualify) measures besides the spheres.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct QualifyOptions {
-    /// For each ignored pair but [`IgnoreReason::Adjacent`] and [`IgnoreReason::Attached`] ones,
-    /// which touch by design, what its meshes can do within the joint limits
-    /// ([`IgnoredPair::meshes`]). A pair a model or a description lists that meets is information,
-    /// not an error: their author may ignore it on purpose, as where the collision meshes overstate
-    /// the links. Off by default: it takes seconds for an arm, and longer for denser meshes and
-    /// more pairs.
-    pub pair_meshes: bool,
-}
-
 /// A pair of links never checked against each other ([`Qualification::ignored`]).
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -917,9 +918,9 @@ pub struct IgnoredPair {
     pub links: [String; 2],
     /// Why the pair is never checked.
     pub reason: IgnoreReason,
-    /// What its meshes can do within the joint limits, where asked for
-    /// ([`QualifyOptions::pair_meshes`]), the pair is neither adjacent nor attached, and both links
-    /// have geometry.
+    /// What its meshes can do within the joint limits, where asked for (`pair_meshes` of
+    /// [`Robot::qualify`](crate::Robot::qualify)), the pair is neither adjacent nor attached, and
+    /// both links have geometry.
     pub meshes: Option<PairMeshes>,
 }
 
@@ -1029,11 +1030,11 @@ pub(crate) fn measure(
     spheres: &[[f32; 4]],
     o: &SphereOptions,
 ) -> Option<LinkQualification> {
-    // Samples the fit did not draw: its rng starts at `o.rng_seed`.
+    // Samples the fit did not draw: its rng starts at `FIT_SEED`.
     let fit = LinkFit::new(
         meshes,
         o,
-        &mut Rng::new(o.rng_seed.wrapping_add(1)),
+        &mut Rng::new(FIT_SEED.wrapping_add(1)),
         /* parallel */ true,
         /* surface */ None,
     )?;
@@ -1164,7 +1165,7 @@ pub(crate) fn fit(
     let kept = kept.as_slice();
     // Link `i`'s scale where the others' is `scale`.
     let at = |i: usize, scale: f32| if kept[i] { 1.0 } else { scale };
-    let mut rng = Rng::new(o.rng_seed);
+    let mut rng = Rng::new(FIT_SEED);
     let mut fits: Vec<Option<LinkFit>> = links
         .iter()
         .map(|m| LinkFit::new(m, o, &mut rng, parallel, surface))
@@ -1663,10 +1664,7 @@ pub(crate) fn ignore_pairs(
     let ever = (0..o.self_collision_samples as u64)
         .into_par_iter()
         .map(|k| {
-            let mut rng = Rng::new(
-                o.rng_seed
-                    .wrapping_add(k.wrapping_mul(0x9e37_79b9_7f4a_7c15)),
-            );
+            let mut rng = Rng::new(FIT_SEED.wrapping_add(k.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
             let q: Vec<f32> = (0..robot.dof())
                 .map(|j| rng.range(robot.lower[j], robot.upper[j]))
                 .collect();
@@ -3431,6 +3429,57 @@ mod tests {
                     "overhang {overhang}"
                 );
             }
+        }
+    }
+
+    /// The stand's two boxes, fitted at 2 cm within 1,024 spheres at the seed every fit draws, on
+    /// this thread alone: one cover takes more than eight refinement rounds, candidates for samples
+    /// none reached and dense samples the covers missed, and every link still keeps its tolerance,
+    /// with spheres to spare.
+    #[test]
+    fn covers_refined_round_after_round_keep_their_tolerance() {
+        let feet = Geometry::Box {
+            half: Vec3::new(0.385, 0.35, 0.155),
+        };
+        let mut stand = Geometry::Box {
+            half: Vec3::new(0.11, 0.2, 0.265),
+        }
+        .mesh()
+        .expect("a box meshes");
+        for v in &mut stand.vertices {
+            v.z += 0.5;
+        }
+        let links = [
+            vec![],
+            vec![feet.mesh().expect("a box meshes")],
+            vec![stand],
+        ];
+        let o = SphereOptions {
+            tolerance: 0.02,
+            ..SphereOptions::default()
+        };
+        MAX_REFINEMENTS.set(0);
+        let fitted = fit(
+            &links, &[None; 3], 1024, &o, /* parallel */ false, None,
+        )
+        .expect("1,024 spheres hold the stand");
+        let rounds = MAX_REFINEMENTS.get();
+        assert!(
+            rounds > 8,
+            "the longest cover took {rounds} refinement rounds"
+        );
+        let spheres: usize = fitted.spheres.iter().map(Vec::len).sum();
+        assert!(
+            spheres < 1024,
+            "the budget was the limit: {spheres} spheres"
+        );
+        for (meshes, spheres) in links.iter().zip(&fitted.spheres).skip(1) {
+            let link = measure("box", meshes, spheres, &o).expect("a box has a surface");
+            assert!(
+                link.overhang <= o.tolerance + 1e-5,
+                "a box reaches {:.1} mm past its geometry",
+                link.overhang * 1e3
+            );
         }
     }
 

@@ -20,8 +20,8 @@ use anyhow::{Context, Result, ensure};
 use batchplan::glam::Vec3;
 use batchplan::rng::Rng;
 use batchplan::{
-    Device, Hand, JoinOptions, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, Sequence,
-    ToolPath, ToolPathOptions, Trajectory, World, WorldId,
+    Device, Hand, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, Sequence, Timing, ToolPath,
+    ToolPathOptions, Trajectory, World, WorldId,
 };
 use serde_json::json;
 
@@ -134,7 +134,14 @@ fn main() -> Result<()> {
             )?;
             let mut motions = vec![];
             for path in &paths {
-                let trajectory = Trajectory::try_new(&limited, path, speed)?;
+                let trajectory = Trajectory::time(
+                    &limited,
+                    path,
+                    &Timing {
+                        speed_scale: speed,
+                        ..Timing::default()
+                    },
+                )?;
                 motions.push((rows(&trajectory, n)?, trajectory.duration()));
             }
             variants.push((name.to_string(), motions));
@@ -194,7 +201,7 @@ fn main() -> Result<()> {
         let timed = |stretches: &[Vec<f32>]| -> Result<Timed> {
             let (mut all, mut duration) = (vec![], 0.0);
             for path in stretches {
-                let trajectory = Trajectory::try_new(&robot, path, 1.0)?;
+                let trajectory = Trajectory::time(&robot, path, &Timing::default())?;
                 duration += trajectory.duration();
                 all.extend(rows(&trajectory, n)?);
             }
@@ -216,7 +223,7 @@ fn main() -> Result<()> {
                     holding: vec![],
                 })
                 .collect();
-            let joined = batchplan::join(&device, &worlds, &joining, &JoinOptions::default())?;
+            let joined = batchplan::join(&device, &worlds, &joining)?;
             let motions = joined
                 .iter()
                 .map(|each| timed(&each.paths))

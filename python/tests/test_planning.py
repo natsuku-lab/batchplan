@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 import batchplan as bp
-from conftest import ASSETS, box_at, devices, gripper_of, sweep, ur5e
+from conftest import ASSETS, devices, gripper_of, sweep, tasks_panda, ur5e
 
 DOWN = (1.0, 0.0, 0.0, 0.0)  # half a turn about x: the tool pointing down
 TABLE = bp.Obstacle.cuboid((0.0, 0.0, -0.02), (1.0, 1.0, 0.02))
@@ -229,9 +229,6 @@ def test_pose_goals_out_of_reach_say_so(ur5e_robot):
     # The pose is 3 m out, past the UR5e's reach of under 1 m.
     (hand,) = failure.hands
     assert not hand.converged and hand.position_error > 1.5, hand
-    # Within ten meters of the pose, a seed of the goal's IK reaches it.
-    loose = bp.PlanOptions(goal_ik=bp.IkOptions(position_tolerance=10.0, rotation_tolerance=10.0))
-    assert not isinstance(bp.plan(device, worlds, [far], loose)[0], bp.PlanFailure)
 
 
 def test_errors_raise_their_kind():
@@ -271,7 +268,7 @@ def test_failures_say_which_step_stopped_them(tasks_robot):
     device = bp.Device.cpu(tasks_robot)
     scene, problems = reaches(tasks_robot, 64)
     worlds = device.upload(scene)
-    no_samples = bp.PlanOptions(rrt=bp.RrtOptions(max_iterations=0))
+    no_samples = bp.PlanOptions(max_samples=0)
     planned = bp.plan(device, worlds, problems, no_samples)
     failures = [f for f in planned if isinstance(f, bp.PlanFailure)]
     ends = (bp.PlanFailure.StartCollides, bp.PlanFailure.GoalCollides)
@@ -488,9 +485,9 @@ def test_trajectories_start_moving_stop_and_cap_the_hand(ur5e_robot):
     motion = bp.StartMotion(velocity, np.zeros_like(velocity))
     moving = bp.PlanProblem(0, start, goal, start_motion=motion)
     path = bp.plan(device, worlds, [moving])[0].path
-    trajectory = bp.Trajectory.moving(ur5e_robot, path, motion)
+    trajectory = bp.Trajectory(ur5e_robot, path, start=motion)
     np.testing.assert_allclose(trajectory.at(0.0).velocity, velocity, atol=1e-4)
-    trajectory.check_from(ur5e_robot, bp.JointState(start, velocity))
+    trajectory.check(ur5e_robot, bp.JointState(start, velocity))
     with pytest.raises(bp.UnsafeError):
         trajectory.check(ur5e_robot)  # it doesn't start at rest
 
@@ -500,10 +497,26 @@ def test_trajectories_start_moving_stop_and_cap_the_hand(ur5e_robot):
     t = still.duration / 3
     stopped = still.stop(ur5e_robot, t)
     np.testing.assert_allclose(stopped.start, still.at(t).position, atol=1e-5)
-    stopped.check_from(ur5e_robot, still.at(t))
+    stopped.check(ur5e_robot, still.at(t))
     assert still.sample(100.0).dt == 0.01
+    # Many at once, each with its own start and speed scale.
+    timed = bp.time(device, [path, still.control_points], [1.0, 0.5], start=[motion, None])
+    assert timed[0].duration == trajectory.duration
+    assert timed[1].duration == bp.Trajectory(ur5e_robot, still.control_points, 0.5).duration
+    for keyword, what in (
+        ("speed_scale", "speed scales"),
+        ("start", "starts"),
+        ("hand_speeds", "lists of hand speeds"),
+        ("holding", "holds"),
+    ):
+        with pytest.raises(bp.InputError, match=f"0 {what} for 1 paths"):
+            bp.time(device, [path], **{keyword: []})
+    with pytest.raises(bp.InputError, match="1 speed scales for 2 paths"):
+        bp.time(device, [path, path], speed_scale=[0.5])
+    with pytest.raises(bp.InputError, match="1 starts for 2 paths"):
+        bp.time(device, [path, path], start=[motion])
 
-    slow = bp.Trajectory.with_hand_speed(ur5e_robot, still.control_points, bp.HandSpeed(0, 0.05))
+    slow = bp.Trajectory(ur5e_robot, still.control_points, hand_speeds=bp.HandSpeed(0, 0.05))
     assert slow.duration > 2 * still.duration, "a 5 cm/s cap slows a long reach"
     # The same cap near the goal alone: slower than none, far sooner than throughout; one cap or
     # a list of them, and many paths timed at once, each under its own.
@@ -511,7 +524,7 @@ def test_trajectories_start_moving_stop_and_cap_the_hand(ur5e_robot):
     assert arrive.radius == pytest.approx(0.08)
     near = bp.HandSpeed(0, 0.05, near=arrive)
     assert near.near.point == pytest.approx(arrive.point) and slow.duration > 0
-    arriving = bp.Trajectory.with_hand_speed(ur5e_robot, still.control_points, [near])
+    arriving = bp.Trajectory(ur5e_robot, still.control_points, hand_speeds=[near])
     assert still.duration < arriving.duration < 0.7 * slow.duration
     timed = bp.time(
         device, [still.control_points] * 3, hand_speeds=[[], [near], near.replace(near=None)]
@@ -520,21 +533,23 @@ def test_trajectories_start_moving_stop_and_cap_the_hand(ur5e_robot):
     with pytest.raises(bp.InputError):
         bp.time(device, [still.control_points] * 3, hand_speeds=[[near]])
     with pytest.raises(bp.InputError):
-        bp.Trajectory.with_hand_speed(
-            ur5e_robot, still.control_points, bp.HandSpeed(0, 0.05, near=bp.Near(arrive.point, 0.0))
+        bp.Trajectory(
+            ur5e_robot,
+            still.control_points,
+            hand_speeds=bp.HandSpeed(0, 0.05, near=bp.Near(arrive.point, 0.0)),
         )
     wrist = start.copy()
     wrist[5] += 2.0
     turn = bp.plan(device, worlds, [bp.PlanProblem(0, start, wrist)])[0].path
     uncapped = bp.Trajectory(ur5e_robot, turn)
     turning = bp.HandSpeed(0, angular=0.2)
-    capped = bp.Trajectory.with_hand_speed(ur5e_robot, turn, turning)
+    capped = bp.Trajectory(ur5e_robot, turn, hand_speeds=turning)
     assert capped.duration > 2 * uncapped.duration, "0.2 rad/s slows two radians of the wrist"
     # A cap at a tool's tip, 30 cm out from the axis the wrist turns about, where the hand's
     # frame stands nearly still.
-    at_hand = bp.Trajectory.with_hand_speed(ur5e_robot, turn, bp.HandSpeed(0, 0.1))
+    at_hand = bp.Trajectory(ur5e_robot, turn, hand_speeds=bp.HandSpeed(0, 0.1))
     tip = bp.HandSpeed(0, 0.1, tool_offset=bp.Pose((0.3, 0.0, 0.0)))
-    at_tip = bp.Trajectory.with_hand_speed(ur5e_robot, turn, tip)
+    at_tip = bp.Trajectory(ur5e_robot, turn, hand_speeds=tip)
     assert at_tip.duration > 2 * at_hand.duration, "the tip sweeps faster than the hand moves"
 
     slowed = bp.Robot.load(
@@ -595,7 +610,7 @@ def picks(robot, device, _worlds, problems):
     """`pick`, of a box in front of the robot from each reach's start."""
     box = bp.Obstacle.cuboid((0.45, 0.2, 0.03), (0.02, 0.03, 0.03))
     worlds = device.upload([bp.World([box])])
-    grasps = bp.grasps(box, gripper_of(robot), bp.ShapeGraspOptions(tip=robot.tip(0)))
+    grasps = bp.grasps(box, gripper_of(robot))
     tasks = [bp.Pick(0, robot.default_q, 0, grasps) for _ in problems]
     return lambda: bp.pick(device, worlds, tasks)
 
@@ -603,7 +618,7 @@ def picks(robot, device, _worlds, problems):
 def places(robot, device, _worlds, problems):
     """`place`, of a box held from above, from each reach's start."""
     box = bp.Obstacle.cuboid((0.0, 0.0, 0.0), (0.02, 0.03, 0.03))
-    grasp = bp.grasps(box, gripper_of(robot), bp.ShapeGraspOptions(tip=robot.tip(0)))[0]
+    grasp = bp.grasps(box, gripper_of(robot))[0]
     held = bp.Held(0, box, grasp)
     worlds = device.upload([bp.World()])
     poses = bp.place_poses(box, bp.Pose((0.45, 0.0, 0.03)), 4)
@@ -611,18 +626,15 @@ def places(robot, device, _worlds, problems):
     return lambda: bp.place(device, worlds, tasks)
 
 
-def replanning_tick(robot, device, _worlds, _problems):
-    """A follower's tick that finds a box ahead and replans, optimizing until its budget ends."""
-    first = sweep(robot, device)
-    duration = first.duration
-    plan = bp.PlanOptions(seeds=64, iterations=2000)
-    options = bp.FollowerOptions(budget=0.2 * duration, plan=plan, keeps=bp.Keeps.Goal)
-    follower = bp.Follower(robot, 0, first, 0.0, options)
-    boxed = device.upload([bp.World([box_at(robot, first, 0.6 * duration)])])
+def checking_tick(robot, device, _worlds, _problems):
+    """A follower's tick on a sweep slowed to minutes, the rest of which it checks every ms."""
+    slow = bp.Trajectory(robot, sweep(robot, device).control_points, 0.005)
+    follower = bp.Follower(robot, 0, slow, 0.0, bp.FollowerOptions(check_every=0.001))
+    free = device.upload([bp.World()])
 
     def tick():
-        status = follower.tick(device, boxed, 0.0).status
-        assert isinstance(status, bp.FollowStatus.Replanned), status
+        status = follower.tick(device, free, 0.0).status
+        assert isinstance(status, bp.FollowStatus.Following), status
 
     return tick
 
@@ -639,7 +651,7 @@ LONG_CALLS = {
     "ik_failures": (1000, failures_of),
     "Robot.load": (1, lambda *_: lambda: [ur5e() for _ in range(3)]),
     "Robot.assemble": (1, lambda *_: lambda: bp.Robot.assemble(two_ur5e())),
-    "Follower.tick": (1, replanning_tick),
+    "Follower.tick": (1, checking_tick),
 }
 
 
@@ -681,7 +693,7 @@ def test_calls_let_other_threads_run(tasks_robot, call):
     assert last - first > took[0] / 2, "and kept running through it"
 
 
-def test_measured_start_correction_is_opt_in_and_starts_the_path(tasks_robot):
+def test_a_start_a_hair_past_a_limit_is_clamped_onto_it_and_starts_the_path(tasks_robot):
     corrected = tasks_robot.default_q.copy()
     corrected[0] = tasks_robot.upper[0]
     measured = corrected.copy()
@@ -690,11 +702,12 @@ def test_measured_start_correction_is_opt_in_and_starts_the_path(tasks_robot):
     goal = corrected.copy()
     goal[0] -= 0.1
     problem = bp.PlanProblem(0, measured, goal)
-    for device in devices(tasks_robot):
+    strict = tasks_panda(limit_tolerance=0.0)
+    for device, strict_device in zip(devices(tasks_robot), devices(strict), strict=True):
         worlds = device.upload([bp.World()])
         with pytest.raises(bp.InputError, match="start"):
-            bp.plan(device, worlds, [problem])
-        result = bp.plan(device, worlds, [problem], bp.PlanOptions(start_limit_tolerance=0.001))
+            bp.plan(strict_device, strict_device.upload([bp.World()]), [problem])
+        result = bp.plan(device, worlds, [problem])
         manual = bp.plan(device, worlds, [bp.PlanProblem(0, corrected, goal)])
         assert not isinstance(result[0], bp.PlanFailure), result[0]
         np.testing.assert_array_equal(result[0].path, manual[0].path)

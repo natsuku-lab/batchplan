@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use batchplan::rng::Rng;
 use batchplan::{
-    Device, IkOptions, IkProblem, JointState, PlanOptions, PlanProblem, Robot, Trajectory, World,
+    Device, IkOptions, IkProblem, JointState, PlanOptions, PlanProblem, Robot, Timing, Trajectory,
+    World,
 };
 
 const PERIOD: Duration = Duration::from_millis(20);
@@ -49,9 +50,16 @@ fn planner(
         };
         let result = batchplan::plan(&device, &worlds, &[problem], &options)?;
         let Ok(planned) = result.at(0) else { continue };
-        let trajectory = Trajectory::try_new(&robot, planned.path, 0.8)?;
+        let trajectory = Trajectory::time(
+            &robot,
+            planned.path,
+            &Timing {
+                speed_scale: 0.8,
+                ..Timing::default()
+            },
+        )?;
         // The controller only ever receives trajectories that pass the safety check.
-        trajectory.check(&robot)?;
+        trajectory.check(&robot, None)?;
         println!(
             "planner: {:.2} s reach planned in {:.0} ms",
             trajectory.duration(),

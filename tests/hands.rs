@@ -7,7 +7,7 @@ mod common;
 use batchplan::rng::Rng;
 use batchplan::{
     CollisionWeights, Device, Hand, IkOptions, IkProblem, Obstacle, Part, PlanOptions, PlanProblem,
-    Pose, Robot, RobotOptions, SphereOptions, Trajectory, World, WorldId, Worlds,
+    Pose, Robot, RobotOptions, SphereOptions, Timing, Trajectory, World, WorldId, Worlds,
 };
 use glam::{Quat, Vec3};
 
@@ -134,7 +134,7 @@ fn two_arms_assemble_into_one_robot() {
     // The default budget is derived from the robot: a single arm keeps 64, and each of two arms
     // keeps at least that, though their twelve links a joint moves would take six each.
     let budget = |robot: &Robot| {
-        let budget = robot.qualify(&Default::default()).unwrap().budget;
+        let budget = robot.qualify(/* pair_meshes */ false).unwrap().budget;
         budget.map(|b| (b.spheres, b.derived))
     };
     assert_eq!(budget(&single), Some((64, true)));
@@ -538,7 +538,7 @@ fn plans_hold_an_arm_still() {
             }
             if let Ok(planned) = result.at(p) {
                 // Blending equal control points is exact up to rounding.
-                for q in Trajectory::try_new(&robot, planned.path, 1.0)
+                for q in Trajectory::time(&robot, planned.path, &Timing::default())
                     .unwrap()
                     .sample(100.0)
                     .unwrap()

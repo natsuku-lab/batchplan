@@ -86,8 +86,8 @@ Each snippet below is a whole program. Its paths point at test robots in this re
 ```rust,no_run
 use batchplan::glam::{Quat, Vec3};
 use batchplan::{
-    Device, Error, Obstacle, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, Trajectory,
-    World,
+    Device, Error, Obstacle, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, Timing,
+    Trajectory, World,
 };
 
 fn main() -> Result<(), Error> {
@@ -117,7 +117,7 @@ fn main() -> Result<(), Error> {
     for (i, planned) in plans.iter().enumerate() {
         match planned {
             Ok(planned) => {
-                let trajectory = Trajectory::try_new(&robot, planned.path, 1.0)?;
+                let trajectory = Trajectory::time(&robot, planned.path, &Timing::default())?;
                 let samples = trajectory.sample(100.0)?; // 100 Hz, for a controller
                 println!("motion {i}: {:.2} s, {} samples", trajectory.duration(), samples.len());
             }

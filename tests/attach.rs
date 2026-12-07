@@ -8,7 +8,7 @@ mod common;
 use batchplan::rng::Rng;
 use batchplan::{
     AttachedObject, CollisionWeights, Device, Hand, IkOptions, IkProblem, Obstacle, PlanOptions,
-    PlanProblem, Pose, Robot, Shape, SphereOptions, Trajectory, World, WorldId,
+    PlanProblem, Pose, Robot, Shape, SphereOptions, Timing, Trajectory, World, WorldId,
 };
 use glam::{Mat3, Quat, Vec2, Vec3};
 
@@ -168,7 +168,7 @@ fn devices_for_an_attached_robot_plan_in_worlds_already_uploaded() {
         let n = held.dof();
         let (mut q, mut item_world) = (vec![], vec![]);
         for (problem, planned) in solved {
-            let trajectory = Trajectory::try_new(&held, planned.path, 1.0).unwrap();
+            let trajectory = Trajectory::time(&held, planned.path, &Timing::default()).unwrap();
             let samples = trajectory
                 .sample(32.0 / trajectory.knot_interval)
                 .unwrap()

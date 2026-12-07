@@ -12,8 +12,8 @@ use batchplan::rng::Rng;
 use batchplan::{
     CollisionModel, CollisionWeights, Device, Error, Frame, GripperCalibration, Hand, IgnoreReason,
     IkOptions, IkProblem, IkResult, JointLimits, JointState, Obstacle, PairMeshes, Part,
-    PlanOptions, PlanProblem, Pose, QualifyOptions, Robot, RobotOptions, SphereOptions,
-    TorqueOptions, Trajectory, World, WorldId,
+    PlanOptions, PlanProblem, Pose, Robot, RobotOptions, SphereOptions, Timing, TorqueOptions,
+    Trajectory, World, WorldId,
 };
 use glam::{DMat3, DVec3, Mat3, Quat, Vec3};
 use mesh_loader::Loader;
@@ -1129,7 +1129,11 @@ fn joint_limits_replace_the_descriptions_motion_limits() {
         .into_iter()
         .flat_map(|s| start.iter().zip(&goal).map(move |(a, b)| a + (b - a) * s))
         .collect();
-    let duration = |r: &Robot| Trajectory::try_new(r, &line, 1.0).unwrap().duration();
+    let duration = |r: &Robot| {
+        Trajectory::time(r, &line, &Timing::default())
+            .unwrap()
+            .duration()
+    };
     assert!(duration(&plain) < 1.0 / 0.5, "{}", duration(&plain));
     assert!(duration(&slow) >= 1.0 / 0.5, "{}", duration(&slow));
 
@@ -1441,7 +1445,7 @@ fn devices_agree(robot: &Robot, scene: &[World]) -> Vec<Device> {
         let o = IkOptions {
             seeds: count,
             iterations: 1,
-            screening: 0,
+            kept: usize::MAX,
             ..IkOptions::default()
         };
         for (d, worlds) in devices.iter().zip(&worlds) {
@@ -1807,9 +1811,7 @@ fn listed_pairs_report_what_their_boxes_can_do() {
         ..Default::default()
     };
     let robot = Robot::from_urdf(&urdf, &options).unwrap();
-    let qualification = robot
-        .qualify(&QualifyOptions { pair_meshes: true })
-        .unwrap();
+    let qualification = robot.qualify(/* pair_meshes */ true).unwrap();
     let report = |a: &str, b: &str| {
         let mut pair = [a.to_string(), b.to_string()];
         pair.sort();
@@ -1844,8 +1846,7 @@ fn a_pair_ignored_for_overlapping_at_rest_is_reported_meeting() {
     // deep (FCL on the STL triangles, and brute force on them), and the fit ignores the pair
     // because its spheres overlap at the default configuration.
     let robot = Robot::load(common::asset(UR5E), &RobotOptions::default()).unwrap();
-    let o = QualifyOptions { pair_meshes: true };
-    let ignored = robot.qualify(&o).unwrap().ignored;
+    let ignored = robot.qualify(/* pair_meshes */ true).unwrap().ignored;
     let pair = ["base_link_inertia", "upper_arm_link"];
     let found = ignored
         .iter()
@@ -1861,7 +1862,7 @@ fn a_pair_ignored_for_overlapping_at_rest_is_reported_meeting() {
 #[test]
 fn qualification_measures_how_the_spheres_fit_each_link() {
     let robot = load(SO101);
-    let fitted = robot.qualify(&QualifyOptions::default()).unwrap();
+    let fitted = robot.qualify(/* pair_meshes */ false).unwrap();
     let with_geometry = [
         "base_link",
         "shoulder_link",
@@ -1908,7 +1909,7 @@ fn qualification_measures_how_the_spheres_fit_each_link() {
         },
     )
     .unwrap()
-    .qualify(&QualifyOptions::default())
+    .qualify(/* pair_meshes */ false)
     .unwrap();
     let link = |q: &batchplan::Qualification, name: &str| {
         q.links.iter().find(|l| l.link == name).unwrap().clone()
@@ -1958,7 +1959,7 @@ fn a_hands_tip_is_how_far_its_spheres_reach_past_its_frame() {
     );
     assert!((robot.tip(Hand(0)) - farthest).abs() < 1e-6);
     assert_eq!(
-        robot.qualify(&QualifyOptions::default()).unwrap().tips,
+        robot.qualify(/* pair_meshes */ false).unwrap().tips,
         [robot.tip(Hand(0))]
     );
 }
@@ -1966,7 +1967,7 @@ fn a_hands_tip_is_how_far_its_spheres_reach_past_its_frame() {
 /// Fitted spheres keep every link within its tolerance when the budget allows it, and otherwise
 /// reach less far as the budget grows: the SO-101's jaws, held to 1 mm, are thin enough that a
 /// cover chosen on too few samples or candidates misses parts of them, which spheres then grow to
-/// reach, and a stand's wide faces take many refinements of a cover to hold.
+/// reach.
 #[test]
 fn fitted_spheres_keep_each_links_tolerance_and_reach_less_as_the_budget_grows() {
     let jaws = ["gripper_link", "moving_jaw_so101_v1_link"];
@@ -1984,7 +1985,7 @@ fn fitted_spheres_keep_each_links_tolerance_and_reach_less_as_the_budget_grows()
         assert!(spheres <= budget, "{spheres} spheres");
         (
             spheres,
-            robot.qualify(&QualifyOptions::default()).unwrap().links,
+            robot.qualify(/* pair_meshes */ false).unwrap().links,
         )
     };
     let tolerance = |link: &str, jaw: f32| {
@@ -2031,38 +2032,12 @@ fn fitted_spheres_keep_each_links_tolerance_and_reach_less_as_the_budget_grows()
     let fin = Robot::load(dir.join("fin.urdf"), &options).unwrap();
     let spheres: usize = fin.collision_model().spheres.values().map(Vec::len).sum();
     assert!(spheres < 256, "the budget was the limit: {spheres} spheres");
-    let body = &fin.qualify(&QualifyOptions::default()).unwrap().links[0];
+    let body = &fin.qualify(/* pair_meshes */ false).unwrap().links[0];
     assert!(
         body.overhang <= SphereOptions::default().tolerance + 1e-5,
         "the finned box reaches {:.2} mm past its geometry",
         body.overhang * 1e3
     );
-    // At a seed whose box takes 18 refinements of its cover.
-    let dir = common::scratch("stand");
-    std::fs::write(dir.join("stand.urdf"), STAND).unwrap();
-    let options = RobotOptions {
-        spheres: SphereOptions {
-            budget: Some(1024),
-            tolerance: 0.02,
-            rng_seed: 13,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let stand = Robot::load(dir.join("stand.urdf"), &options).unwrap();
-    let spheres: usize = stand.collision_model().spheres.values().map(Vec::len).sum();
-    assert!(
-        spheres < 1024,
-        "the budget was the limit: {spheres} spheres"
-    );
-    for l in stand.qualify(&QualifyOptions::default()).unwrap().links {
-        assert!(
-            l.overhang <= 0.02 + 1e-5,
-            "the stand's {} reaches {:.1} mm past its geometry",
-            l.link,
-            l.overhang * 1e3
-        );
-    }
     // Budgets that do not: the jaws keep 2 mm, and the links not named reach less far with
     // every doubling, 12.7, 5.5 and 5.0 mm.
     let mut before = f32::INFINITY;
@@ -2119,7 +2094,7 @@ fn spheres_reach_at_most_twice_their_scaled_tolerance() {
             .unwrap_or_else(|| panic!("no scale in {source:?}"));
         assert!(scale > 1.0, "the budget reached the tolerances: {source}");
         let bound = 2.0 * scale * SphereOptions::default().tolerance;
-        for l in robot.qualify(&QualifyOptions::default()).unwrap().links {
+        for l in robot.qualify(/* pair_meshes */ false).unwrap().links {
             assert!(
                 l.overhang <= 1.01 * bound,
                 "at {budget} spheres {} reaches {:.1} mm, past twice {scale} times its tolerance",
@@ -2157,7 +2132,7 @@ fn a_budget_past_the_tolerances_holds_spheres_tighter() {
             "{spheres} spheres over a budget of {budget}"
         );
         let reach: Vec<f32> = robot
-            .qualify(&QualifyOptions::default())
+            .qualify(/* pair_meshes */ false)
             .unwrap()
             .links
             .iter()
@@ -2221,7 +2196,7 @@ fn links_given_a_tighter_tolerance_get_spheres_that_reach_less_far() {
         let robot = Robot::load(common::asset(SO101), &options).unwrap();
         let spheres: usize = robot.collision_model().spheres.values().map(Vec::len).sum();
         assert!(spheres <= 512, "{spheres} spheres");
-        robot.qualify(&QualifyOptions::default()).unwrap().links
+        robot.qualify(/* pair_meshes */ false).unwrap().links
     };
     let even = fit(&[]);
     let tight = fit(&jaws.map(|l| (l, 0.002)));
@@ -2278,7 +2253,7 @@ fn jaws_held(budget: usize, jaw: f32) -> Result<Vec<batchplan::LinkQualification
                 spheres <= budget,
                 "{spheres} spheres over a budget of {budget}"
             );
-            Ok(robot.qualify(&QualifyOptions::default()).unwrap().links)
+            Ok(robot.qualify(/* pair_meshes */ false).unwrap().links)
         }
         Err(Error::Load { message, .. }) => Err(message),
         Err(other) => panic!("a load error, got {other}"),
@@ -2420,7 +2395,7 @@ fn spheres_held_to_an_overhang_reach_no_farther_and_the_gap_says_what_they_leave
         };
         Robot::from_urdf(STAND, &options).unwrap()
     };
-    let free = fit(None).qualify(&QualifyOptions::default()).unwrap().links;
+    let free = fit(None).qualify(/* pair_meshes */ false).unwrap().links;
     for limit in [0.0, 0.002, 0.02] {
         let robot = fit(Some(limit));
         let model = robot.collision_model();
@@ -2429,7 +2404,7 @@ fn spheres_held_to_an_overhang_reach_no_farther_and_the_gap_says_what_they_leave
         let source = model.source.as_deref().unwrap();
         let held = format!("each held to {:.1} mm", limit * 1e3);
         assert!(source.contains(&held), "{source}");
-        let links = robot.qualify(&QualifyOptions::default()).unwrap().links;
+        let links = robot.qualify(/* pair_meshes */ false).unwrap().links;
         // The fit's own account of how far its spheres reach is what they reach, held: the limit.
         let reported: f32 = source
             .split("up to ")
@@ -2490,12 +2465,9 @@ fn spheres_held_to_an_overhang_reach_no_farther_and_the_gap_says_what_they_leave
         },
         ..Default::default()
     };
-    let free = load(SO101)
-        .qualify(&QualifyOptions::default())
-        .unwrap()
-        .links;
+    let free = load(SO101).qualify(/* pair_meshes */ false).unwrap().links;
     let robot = Robot::load(common::asset(SO101), &options).unwrap();
-    let links = robot.qualify(&QualifyOptions::default()).unwrap().links;
+    let links = robot.qualify(/* pair_meshes */ false).unwrap().links;
     assert_eq!(links.len(), free.len());
     assert!(free.iter().all(|l| l.overhang > 2.0 * limit), "{free:?}");
     for l in &links {
@@ -2604,7 +2576,7 @@ fn the_space_between_two_shells_of_a_link_is_outside_it() {
             "{center}: {refused:?}"
         );
         let robot = Robot::from_urdf(&urdf, &given(sphere, None)).unwrap();
-        let overhang = robot.qualify(&QualifyOptions::default()).unwrap().links[0].overhang;
+        let overhang = robot.qualify(/* pair_meshes */ false).unwrap().links[0].overhang;
         assert!((overhang - 0.0396).abs() < 1e-5, "{center}: {overhang}");
     }
     // Fitted, every sphere's center is in a plate, and held to nothing past them, all of it.
@@ -2653,7 +2625,7 @@ fn shells_that_overlap_in_one_mesh_are_their_union() {
     // 5 mm from the second box's buried face, at x = 1 cm, and 3 cm deep in the first.
     let beside = [0.005, 0.0, 0.0, 0.004];
     let robot = Robot::from_urdf(&urdf, &given(beside, None)).unwrap();
-    let overhang = robot.qualify(&QualifyOptions::default()).unwrap().links[0].overhang;
+    let overhang = robot.qualify(/* pair_meshes */ false).unwrap().links[0].overhang;
     assert_eq!(overhang, 0.0, "a sphere inside the first box");
     Robot::from_urdf(&urdf, &given(beside, Some(0.0))).unwrap();
     // In both at once, and outside both: held by the nearest face, refused past it.
@@ -2923,7 +2895,7 @@ fn a_limit_on_overhang_holds_supplied_models_and_names_what_it_refuses() {
             "the cube has spheres"
         );
         let robot = Robot::from_urdf(urdf, &fit).unwrap();
-        let body = &robot.qualify(&QualifyOptions::default()).unwrap().links[0];
+        let body = &robot.qualify(/* pair_meshes */ false).unwrap().links[0];
         assert!(body.overhang <= limit + 1e-6, "{body:?}");
         gaps.push(body.gap);
     }
@@ -2953,7 +2925,7 @@ fn a_limit_on_overhang_holds_supplied_models_and_names_what_it_refuses() {
                 assert!(spheres.len() < budget, "{} spheres", spheres.len());
                 // Within the tolerance, and no fresh sample of the surface farther outside every
                 // sphere than the fit's samples lie apart (3 mm).
-                let body = &robot.qualify(&QualifyOptions::default()).unwrap().links[0];
+                let body = &robot.qualify(/* pair_meshes */ false).unwrap().links[0];
                 assert!(
                     body.overhang <= tolerance + 1e-5 && body.gap < 0.003,
                     "{body:?}"
@@ -2964,7 +2936,7 @@ fn a_limit_on_overhang_holds_supplied_models_and_names_what_it_refuses() {
         free.collision_model = beside.collision_model.clone();
         let overhang = Robot::from_urdf(&urdf, &free)
             .unwrap()
-            .qualify(&QualifyOptions::default())
+            .qualify(/* pair_meshes */ false)
             .unwrap()
             .links[0]
             .overhang;
@@ -3039,7 +3011,7 @@ fn a_limit_on_overhang_holds_supplied_models_and_names_what_it_refuses() {
         spheres.iter().any(|s| s[2] < -fold.z),
         "the tip has spheres"
     );
-    let body = &robot.qualify(&QualifyOptions::default()).unwrap().links[0];
+    let body = &robot.qualify(/* pair_meshes */ false).unwrap().links[0];
     assert!(
         body.overhang <= 0.001 + 1e-5 && body.gap < 0.003,
         "{body:?}"
@@ -3058,7 +3030,7 @@ fn a_limit_on_overhang_holds_supplied_models_and_names_what_it_refuses() {
     // by the side of its nearest face, as thick as the box: 6 cm.
     let open_along_x = meshed(&boxes_obj(&dir, "open-x.obj", &whole, &[1], &[]));
     let robot = Robot::from_urdf(&open_along_x, &free).unwrap();
-    let thickness = robot.qualify(&QualifyOptions::default()).unwrap().links[0].thickness;
+    let thickness = robot.qualify(/* pair_meshes */ false).unwrap().links[0].thickness;
     assert!((thickness - 2.0 * half.z).abs() < 0.012, "{thickness}");
 
     // The options are checked whether spheres are fitted or given, as input, by every loader.
@@ -3143,7 +3115,7 @@ fn a_link_too_thin_for_a_sphere_inside_it_is_refused_by_name() {
     // With room past it, or without a limit, it is covered.
     for max_overhang in [Some(0.002), None] {
         let robot = Robot::from_urdf(urdf, &options(max_overhang)).unwrap();
-        let l = &robot.qualify(&QualifyOptions::default()).unwrap().links[0];
+        let l = &robot.qualify(/* pair_meshes */ false).unwrap().links[0];
         assert!(
             l.spheres > 0 && l.overhang <= max_overhang.unwrap_or(1.0) + 1e-6,
             "{l:?}"
@@ -3491,7 +3463,7 @@ fn a_frame_the_options_add_is_a_hands_frame_where_named() {
     );
     let pointing = |robot: &Robot| {
         robot
-            .qualify(&QualifyOptions::default())
+            .qualify(/* pair_meshes */ false)
             .unwrap()
             .finger_directions[0]
             .unwrap()

@@ -18,7 +18,8 @@ use batchplan::glam::{Quat, Vec3};
 use batchplan::rng::Rng;
 use batchplan::{
     Device, Error, Hand, Held, Inertial, JointState, Obstacle, PlanOptions, PlanProblem, Pose,
-    Robot, StartMotion, ToolPath, ToolPathOptions, TorqueOptions, Trajectory, World, WorldId,
+    Robot, StartMotion, Timing, ToolPath, ToolPathOptions, TorqueOptions, Trajectory, World,
+    WorldId,
 };
 
 /// Passes over each kind, the fastest kept.
@@ -112,7 +113,7 @@ fn main() -> Result<()> {
     let mut moving = vec![];
     let mut motions = vec![];
     for path in planned.iter().take(64) {
-        let Ok(trajectory) = Trajectory::try_new(&robot, path, 1.0) else {
+        let Ok(trajectory) = Trajectory::time(&robot, path, &Timing::default()) else {
             continue;
         };
         trajectory.at(0.5 * trajectory.duration(), &mut state);
@@ -165,7 +166,7 @@ fn main() -> Result<()> {
         .map(|f| f.path)
         .collect();
 
-    let rest = |_: usize, p: &[f32]| Trajectory::try_new(&robot, p, 1.0);
+    let rest = |_: usize, p: &[f32]| Trajectory::time(&robot, p, &Timing::default());
     println!(
         "{:<34}{:>8}{:>14}{:>12}",
         "", "paths", "duration s", "µs each"
@@ -181,8 +182,16 @@ fn main() -> Result<()> {
             note(refused)
         );
     }
-    let (duration, cost, refused) =
-        timed(&moving, |i, p| Trajectory::moving(&robot, p, &motions[i]))?;
+    let (duration, cost, refused) = timed(&moving, |i, p| {
+        Trajectory::time(
+            &robot,
+            p,
+            &Timing {
+                start: Some(motions[i].clone()),
+                ..Timing::default()
+            },
+        )
+    })?;
     println!(
         "{:<34}{:>8}{duration:>14.4}{cost:>12.1}{}",
         "replanned while moving",
@@ -192,7 +201,7 @@ fn main() -> Result<()> {
     // Stops: how long each takes to come to rest, and to find. Those refused are left out.
     let trajectories: Vec<Trajectory> = planned
         .iter()
-        .filter_map(|p| Trajectory::try_new(&robot, p, 1.0).ok())
+        .filter_map(|p| Trajectory::time(&robot, p, &Timing::default()).ok())
         .collect();
     let (mut fastest, mut total, mut stopped) = (f64::INFINITY, 0.0, 0);
     for _ in 0..PASSES {

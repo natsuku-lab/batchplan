@@ -68,7 +68,7 @@ fn a_one_thread_device_works_on_its_one_thread() {
         .map(|planned| planned.path)
         .collect();
     assert!(planned.len() >= 2, "{} paths planned", planned.len());
-    let timed = batchplan::time(&device, &planned, 1.0, &[]).unwrap();
+    let timed = batchplan::time(&device, &planned, &[]).unwrap();
     assert!(timed.iter().all(Result::is_ok));
     // Picking something up mid-task fits its spheres on the calling thread.
     let held = robot

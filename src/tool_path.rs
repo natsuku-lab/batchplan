@@ -15,7 +15,7 @@ use crate::device::{Contact, Device, Nearest, Worlds};
 use crate::edges::{self, Deferred, EdgeQuery, Search};
 use crate::error::{Result, ensure_input};
 use crate::held::{self, Held};
-use crate::ik::{HandResidual, IkOptions, Missing};
+use crate::ik::{HandResidual, IkSettings, Missing};
 use crate::lanes::LANES;
 use crate::robot::{Fk, Robot};
 use crate::spline;
@@ -197,45 +197,38 @@ impl ToolPath {
 /// How [`follow`] tracks a path.
 #[derive(Clone, Debug)]
 pub struct ToolPathOptions {
-    /// Largest start-position violation to clamp to a joint's limit, in radians (meters for
-    /// prismatic joints): 0, strict. Must be finite and nonnegative. Larger violations are input
-    /// errors; continuous joints are unchanged. The hand's path and collision checks start from
-    /// the corrected configuration. It forgives joint limits, not contacts: a start against what
-    /// a hand holds stops as [`ToolPathStop::Collision`], which says what to do.
-    pub start_limit_tolerance: f32,
     /// Largest step of the hand between configurations (meters): 5 mm, at least 10 µm.
     pub step: f32,
-    /// Largest turn of the hand between configurations (radians): 0.05, at least 1e-5.
-    pub rotation_step: f32,
     /// Default position accuracy along the path, in meters (0.001). This also scales IK
     /// convergence. Set per-axis contact allowances on the tracked hand with `PoseTolerance`.
     pub precision: f32,
     /// Default orientation accuracy along the path, in radians (0.01). This also scales IK
     /// convergence. Give a hand intentional roll or yaw freedom with `PoseTolerance`.
     pub rotation_precision: f32,
-    /// Joint-space spacing of collision checks, as [`RrtOptions::resolution`](crate::RrtOptions).
-    pub resolution: f32,
-    /// Damped-least-squares iterations per step at most: 30. Each configuration is held to a
-    /// tenth of the precisions.
-    pub iterations: u32,
 }
 
 impl Default for ToolPathOptions {
     fn default() -> Self {
         Self {
-            start_limit_tolerance: 0.0,
             step: 0.005,
-            rotation_step: 0.05,
             precision: 0.001,
             rotation_precision: 0.01,
-            resolution: 1.0 / 32.0,
-            iterations: 30,
         }
     }
 }
 
-/// The finest `step` and `rotation_step` [`follow`] takes (meters and radians): 10 µm, a tenth of
-/// an arm's repeatability. A step near zero would split a path into unbounded poses.
+/// Largest turn of the hand between configurations (radians).
+const ROTATION_STEP: f32 = 0.05;
+
+/// Joint-space spacing of collision checks along the motion, as a plan's.
+const RESOLUTION: f32 = 1.0 / 32.0;
+
+/// Damped-least-squares iterations per step at most. Each configuration is held to a tenth of the
+/// precisions.
+const ITERATIONS: u32 = 30;
+
+/// The finest `step` [`follow`] takes (meters): 10 µm, a tenth of an arm's repeatability. A step
+/// near zero would split a path into unbounded poses.
 const MIN_STEP: f32 = 1e-5;
 
 /// How far the hand followed one path: [`follow`]'s answer for it.
@@ -244,11 +237,11 @@ const MIN_STEP: f32 = 1e-5;
 pub struct Followed {
     /// The motion from the start to the last pose it reaches, as B-spline control points
     /// (`[points, dof]`, three equal at each end) for
-    /// [`Trajectory::try_new`](crate::Trajectory::try_new). It stops only where it must to keep
+    /// [`Trajectory::time`](crate::Trajectory::time). It stops only where it must to keep
     /// the precision, as at a sharp turn. Empty where it reaches nothing past the start.
     pub path: Vec<f32>,
     /// How much of the path the motion covers, from 0 to 1, in steps: each stretch between poses
-    /// counts its length over `step` or its turn over `rotation_step`, whichever is more. A path
+    /// counts its length over `step` or its turn over 0.05 rad, whichever is more. A path
     /// that does not move the hand is covered, unless its start collides.
     pub fraction: f32,
     /// Why the motion stops short, where it does.
@@ -362,13 +355,7 @@ pub fn follow(
     o: &ToolPathOptions,
 ) -> Result<Vec<Followed>> {
     let robot = device.robot();
-    let corrected = robot.correct_starts(
-        paths,
-        o.start_limit_tolerance,
-        "path",
-        |p| &p.start,
-        |p| &mut p.start,
-    )?;
+    let corrected = robot.correct_starts(paths, "path", |p| &p.start, |p| &mut p.start)?;
     let paths = corrected.as_ref();
     check(robot, worlds, paths, o)?;
     let holds: Vec<&[Held]> = paths.iter().map(|p| &p.holding[..]).collect();
@@ -382,13 +369,10 @@ impl ToolPathOptions {
     /// An `Error::Input` naming the first option [`follow`] cannot run with, as the call itself
     /// returns it: for a host to refuse options when they are set.
     pub fn check(&self) -> Result<()> {
-        Robot::check_start_limit_tolerance(self.start_limit_tolerance)?;
-        let steps = MIN_STEP..f32::INFINITY;
         ensure_input!(
-            steps.contains(&self.step) && steps.contains(&self.rotation_step),
-            "steps must be finite and at least {MIN_STEP}, got {} m and {} rad",
-            self.step,
-            self.rotation_step
+            (MIN_STEP..f32::INFINITY).contains(&self.step),
+            "the step must be finite and at least {MIN_STEP} m, got {}",
+            self.step
         );
         ensure_input!(
             self.precision > 0.0 && self.rotation_precision > 0.0,
@@ -396,8 +380,6 @@ impl ToolPathOptions {
             self.precision,
             self.rotation_precision
         );
-        edges::check_resolution("the resolution", self.resolution)?;
-        ensure_input!(self.iterations > 0, "the IK needs at least one iteration");
         Ok(())
     }
 }
@@ -733,7 +715,7 @@ struct Follow<'a, O> {
     path: &'a ToolPath,
     reach: Reach,
     /// Each step's IK, holding configurations to a tenth of the precisions.
-    ik: IkOptions,
+    ik: IkSettings,
     /// With joints held ([`ToolPath::hold`]), the joints that may move: every other one.
     free: Option<Vec<bool>>,
     /// Each joint's range ([`Robot::bounds`]), which the spline's control points keep.
@@ -785,11 +767,11 @@ impl<'a, O: Others> Follow<'a, O> {
             points,
             path,
             reach: Reach::new(robot),
-            ik: IkOptions {
-                iterations: o.iterations,
+            ik: IkSettings {
+                iterations: ITERATIONS,
                 position_tolerance: o.precision * TOLERANCE,
                 rotation_tolerance: o.rotation_precision * TOLERANCE,
-                ..IkOptions::default()
+                ..IkSettings::default()
             },
             free: (!path.hold.is_empty())
                 .then(|| (0..robot.dof()).map(|j| !path.hold.contains(&j)).collect()),
@@ -1260,7 +1242,7 @@ fn solve_one_four_one(d: &mut [f32], scratch: &mut Vec<f32>) {
 }
 
 fn exact_steps(a: &Pose, b: &Pose, o: &ToolPathOptions) -> f32 {
-    let turn = a.rotation.angle_between(b.rotation) / o.rotation_step;
+    let turn = a.rotation.angle_between(b.rotation) / ROTATION_STEP;
     (a.position.distance(b.position) / o.step).max(turn)
 }
 
@@ -1347,7 +1329,7 @@ impl<O: Others> Search for Follow<'_, O> {
             &self.control,
             self.n,
             CHECK_SAMPLES,
-            self.o.resolution,
+            RESOLUTION,
             &mut samples,
             &mut self.starts,
         );
@@ -1427,7 +1409,7 @@ trait Others: Send {
         reach: &mut Reach,
         hand: usize,
         q: &mut [f32],
-        ik: &IkOptions,
+        ik: &IkSettings,
         within: bool,
     ) -> bool;
 
@@ -1451,7 +1433,7 @@ impl Others for () {
         _: &mut Reach,
         _: usize,
         _: &mut [f32],
-        _: &IkOptions,
+        _: &IkSettings,
         _: bool,
     ) -> bool {
         true
@@ -1522,7 +1504,7 @@ fn partner_residuals(
     robot: &Robot,
     fk: &Fk,
     hand: usize,
-    ik: &IkOptions,
+    ik: &IkSettings,
     hands: &mut Vec<HandResidual>,
 ) {
     if partners.is_empty() {
@@ -1553,7 +1535,7 @@ impl Others for Partners {
         reach: &mut Reach,
         hand: usize,
         q: &mut [f32],
-        ik: &IkOptions,
+        ik: &IkSettings,
         within: bool,
     ) -> bool {
         self.0.iter().all(|partner| {
@@ -2060,7 +2042,7 @@ impl ActiveTolerance {
             .abs(),
             RotMode::SwingTwist { .. } | RotMode::Full => a.rotation.angle_between(b.rotation),
         };
-        pos_steps.max(turn / o.rotation_step)
+        pos_steps.max(turn / ROTATION_STEP)
     }
 
     /// Whether `current` stays within this hand's tolerances of the segment from `from` to `to`.
@@ -2218,7 +2200,7 @@ impl Track {
         robot: &Robot,
         reach: &mut Reach,
         q: &mut [f32],
-        ik: &IkOptions,
+        ik: &IkSettings,
         target: &Pose,
         within: bool,
     ) -> bool {
@@ -2275,7 +2257,7 @@ struct FollowGeneral<'a> {
     points: Vec<MultiPoint>,
     path: &'a ToolPath,
     reach: Reach,
-    ik: IkOptions,
+    ik: IkSettings,
     bounds: Vec<[f32; 2]>,
     q: Vec<f32>,
     reached: Vec<MultiPoint>,
@@ -2360,11 +2342,11 @@ impl<'a> FollowGeneral<'a> {
             points,
             path,
             reach: Reach::new(robot),
-            ik: IkOptions {
-                iterations: o.iterations,
+            ik: IkSettings {
+                iterations: ITERATIONS,
                 position_tolerance: o.precision * TOLERANCE,
                 rotation_tolerance: o.rotation_precision * TOLERANCE,
-                ..IkOptions::default()
+                ..IkSettings::default()
             },
             bounds: (0..n).map(|j| robot.bounds(j)).collect(),
             q: path.start.clone(),
@@ -2882,7 +2864,7 @@ impl Search for FollowGeneral<'_> {
             &self.control,
             self.n,
             CHECK_SAMPLES,
-            self.o.resolution,
+            RESOLUTION,
             &mut samples,
             &mut self.starts,
         );
@@ -2936,5 +2918,70 @@ impl Search for FollowGeneral<'_> {
         }
         self.truncate(self.spans[at(answer).0] + 1);
         self.stage = Stage::Spline;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Follow, ToolPath, ToolPathOptions};
+    use crate::{CollisionModel, Hand, Robot, RobotOptions, Timing, Trajectory, World, common};
+
+    #[test]
+    fn the_motion_through_a_singularity_stays_on_the_line() {
+        let robot = Robot::load(
+            common::asset("ur5e/ur_description/urdf/ur5e.urdf"),
+            &RobotOptions {
+                collision_model: Some(CollisionModel::default()),
+                ..RobotOptions::default()
+            },
+        )
+        .unwrap();
+        // The fifth joint crosses zero. To follow the straight line between these poses,
+        // the wrist needs nearly half a turn.
+        let start = vec![0.0, -1.2, 1.4, -1.8, 0.3, 0.4];
+        let mut mirrored = start.clone();
+        mirrored[4] = -0.3;
+        let from = robot.ee_pose(&start, Hand(0));
+        let to = robot.ee_pose(&mirrored, Hand(0));
+        let path = ToolPath::new(start, Hand(0), vec![to]);
+        let options = ToolPathOptions::default();
+        for device in common::devices(&robot) {
+            let worlds = device.upload(&[World::default()]).unwrap();
+            for (iterations, through) in [(300, false), (1000, true)] {
+                let mut search = Follow::new(&robot, &path, &options, ());
+                search.ik.iterations = iterations;
+                device.search(&worlds, &mut [&mut search], None).unwrap();
+                assert_eq!(
+                    search.covered == 1.0,
+                    through,
+                    "{} at {iterations} iterations: {:?}",
+                    device.name(),
+                    search.stop
+                );
+                let samples = Trajectory::time(&robot, &search.control, &Timing::default())
+                    .unwrap()
+                    .sample(250.0)
+                    .unwrap();
+                let mut swing = 0.0_f32;
+                for q in samples.positions.chunks_exact(robot.dof()) {
+                    swing = swing.max((q[5] - path.start[5]).abs());
+                    let off = common::off_segment(
+                        robot.ee_pose(q, Hand(0)).position,
+                        from.position,
+                        to.position,
+                    );
+                    assert!(
+                        off <= options.precision + 1e-4,
+                        "{}: {off} m off the line",
+                        device.name()
+                    );
+                }
+                assert!(
+                    !through || swing > 2.5,
+                    "{}: wrist swung {swing} rad",
+                    device.name()
+                );
+            }
+        }
     }
 }

@@ -67,15 +67,15 @@ value_class! {
 }
 
 value_class! {
-    /// Caps on how fast a hand moves, on top of the joints' limits, for
-    /// `Trajectory.with_hand_speed` and `time`. `math.inf` leaves one uncapped.
+    /// Caps on how fast a hand moves, on top of the joints' limits, for `Trajectory` and `time`.
     HandSpeed(batchplan::HandSpeed) {
         /// The hand, as `Robot.ee_pose` numbers them.
         hand: batchplan::Hand,
-        /// The largest speed of the capped frame (`tool_offset`), meters per second.
-        linear: f32,
-        /// The largest rate at which it turns, radians per second.
-        angular: f32,
+        /// The largest speed of the capped frame (`tool_offset`), meters per second: `None`,
+        /// uncapped.
+        linear: Option<f32>,
+        /// The largest rate at which it turns, radians per second: `None`, uncapped.
+        angular: Option<f32>,
         /// Where the caps hold: while the capped frame is this near a point, as on the last
         /// centimeters to a grasp, with the rest of the path as fast as the joints allow.
         /// `None` caps the whole path.
@@ -87,13 +87,11 @@ value_class! {
     }
     methods {
         #[new]
-        #[pyo3(signature = (
-            hand, linear = f32::INFINITY, angular = f32::INFINITY, near = None, tool_offset = None
-        ))]
+        #[pyo3(signature = (hand, linear = None, angular = None, near = None, tool_offset = None))]
         fn new(
             hand: usize,
-            linear: f32,
-            angular: f32,
+            linear: Option<f32>,
+            angular: Option<f32>,
             near: Option<&Near>,
             tool_offset: Option<&Pose>,
         ) -> Self {
@@ -219,8 +217,8 @@ impl JointTrajectory {
 }
 
 /// A rest-to-rest joint trajectory: a path whose first three and last three control points are
-/// equal, and the time map that runs along it. A trajectory from a moving start
-/// (`Trajectory.moving`) starts with the motion its first control points encode; a controlled stop
+/// equal, and the time map that runs along it. A trajectory from a moving start (`start`) starts
+/// with the motion its first control points encode; a controlled stop
 /// (`Trajectory.stop`) starts partway along its path and comes to rest before its end.
 /// `Trajectory.check` verifies one before it runs.
 #[pyclass(module = "batchplan", frozen)]
@@ -229,52 +227,40 @@ pub(crate) struct Trajectory(pub(crate) batchplan::Trajectory);
 #[pymethods]
 impl Trajectory {
     /// Times a planned path (control points `(points, dof)`, at least 7) as fast as the robot's
-    /// velocity, acceleration and jerk limits allow, then slows it by `speed_scale` in (0, 1].
+    /// velocity, acceleration and jerk limits allow, and the hands' caps, then slows it:
+    /// `speed_scale`, in (0, 1], keeps every joint within its velocity limit times it, its
+    /// acceleration limit times its square and its jerk limit times its cube, as MoveIt's scaling
+    /// factors slow a motion, the hands still under their caps. `hand_speeds` (one `HandSpeed` or
+    /// several) caps the hands along the whole path, as a tool moved along one may need, or only
+    /// near a point (`HandSpeed.near`), as a motion joined into the move to a grasp needs to
+    /// arrive slowly; `check` checks the joints' limits only. A path planned from a moving start
+    /// (`PlanProblem.start_motion`) starts with exactly that motion (`start`), timed at full speed
+    /// without caps, and raises `UnsafeError` where no timing of it keeps the limits. Where the
+    /// robot keeps torque limits, it is timed carrying `holding`'s payload.
     #[new]
-    #[pyo3(signature = (robot, control_points, speed_scale = 1.0))]
+    #[pyo3(signature = (
+        robot, control_points, speed_scale = 1.0, hand_speeds = None, start = None, holding = None
+    ))]
     fn new(
         py: Python<'_>,
         robot: &Robot,
         control_points: &Bound<'_, PyAny>,
         speed_scale: f32,
+        hand_speeds: Option<&Bound<'_, PyAny>>,
+        start: Option<&StartMotion>,
+        holding: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let cp = field::floats(control_points)?;
-        py.detach(|| batchplan::Trajectory::try_new(&robot.0, &cp, speed_scale))
-            .or_raise()
-            .map(Self)
-    }
-
-    /// Times a planned path as fast as `Trajectory(...)` does while each of `speeds` (one
-    /// `HandSpeed` or several) keeps its hand under its caps too: along the whole path, as a
-    /// tool moved along one may need, or only near a point (`HandSpeed.near`), as a motion
-    /// joined into the move to a grasp needs to arrive slowly. `check` checks the joints' limits
-    /// only.
-    #[staticmethod]
-    fn with_hand_speed(
-        py: Python<'_>,
-        robot: &Robot,
-        control_points: &Bound<'_, PyAny>,
-        speeds: &Bound<'_, PyAny>,
-    ) -> PyResult<Self> {
-        let cp = field::floats(control_points)?;
-        let speeds = hand_speeds(speeds)?;
-        py.detach(|| batchplan::Trajectory::with_hand_speed(&robot.0, &cp, &speeds))
-            .or_raise()
-            .map(Self)
-    }
-
-    /// Times a path planned from a moving start (`PlanProblem.start_motion`) so that it starts
-    /// with exactly that velocity and acceleration. Raises `UnsafeError` if no timing of the path
-    /// from that motion keeps the limits, as when it cannot brake in time.
-    #[staticmethod]
-    fn moving(
-        py: Python<'_>,
-        robot: &Robot,
-        control_points: &Bound<'_, PyAny>,
-        motion: &StartMotion,
-    ) -> PyResult<Self> {
-        let cp = field::floats(control_points)?;
-        py.detach(|| batchplan::Trajectory::moving(&robot.0, &cp, &motion.0))
+        let timing = batchplan::Timing {
+            speed_scale,
+            hand_speeds: hand_speeds
+                .map(self::hand_speeds)
+                .transpose()?
+                .unwrap_or_default(),
+            start: start.map(|motion| motion.0.clone()),
+            holding: holding.map(batchplan::Held::from_py).transpose()?,
+        };
+        py.detach(|| batchplan::Trajectory::time(&robot.0, &cp, &timing))
             .or_raise()
             .map(Self)
     }
@@ -334,7 +320,7 @@ impl Trajectory {
 
     /// This trajectory from time `t` on, braking to rest along its path: a controlled stop, for
     /// when the motion must not go on. It starts in exactly the state at `t`; verify it with
-    /// `check_from`. Raises `UnsafeError` if no such stop ends before the path does.
+    /// `check` from that state. Raises `UnsafeError` if no such stop ends before the path does.
     fn stop(&self, py: Python<'_>, robot: &Robot, t: f32) -> PyResult<Self> {
         py.detach(|| self.0.stop(&robot.0, t)).or_raise().map(Self)
     }
@@ -345,23 +331,19 @@ impl Trajectory {
         JointTrajectory::new(py, sampled)
     }
 
-    /// Verifies the trajectory is safe to run on `robot`: finite, at rest at both ends, within
-    /// every position limit, and within every velocity, acceleration and jerk limit, and where
-    /// the robot keeps torque limits, every torque limit. Raises `UnsafeError` if not.
-    fn check(&self, robot: &Robot) -> PyResult<()> {
-        self.0.check(&robot.0).or_raise()
+    /// Verifies the trajectory is safe to run on `robot`: finite, at rest at both ends (or at
+    /// `start`, the `JointState` a trajectory that starts in motion starts in), within every
+    /// position limit, and within every velocity, acceleration and jerk limit, and where the
+    /// robot keeps torque limits, every torque limit. Raises `UnsafeError` if not.
+    #[pyo3(signature = (robot, start = None))]
+    fn check(&self, robot: &Robot, start: Option<&JointState>) -> PyResult<()> {
+        self.0.check(&robot.0, start.map(|s| &s.0)).or_raise()
     }
 
     /// Each joint's largest torque along the trajectory as a share of its limit on that side:
     /// 1 at the limit, 0 for a joint without one. For a robot loaded with `RobotOptions.torque`.
     fn torque_load<'py>(&self, py: Python<'py>, robot: &Robot) -> PyResult<Bound<'py, PyAny>> {
         self.0.torque_load(&robot.0).or_raise()?.to_py(py)
-    }
-
-    /// `check` for a trajectory that starts in motion (`Trajectory.moving`): it must start at
-    /// `start` instead of at rest.
-    fn check_from(&self, robot: &Robot, start: &JointState) -> PyResult<()> {
-        self.0.check_from(&robot.0, &start.0).or_raise()
     }
 
     fn __repr__(&self) -> String {
@@ -406,31 +388,48 @@ impl Field for batchplan::JointTrajectory {
     }
 }
 
-/// Times each of `paths` (control points, `(points, dof)` each) as `Trajectory` times one, on
-/// the device's threads: the paths a call planned, timed in one call. With `hand_speeds`, one
-/// list of `HandSpeed` per path, each path keeps its hands under its list's caps as
-/// `Trajectory.with_hand_speed` does, and with `holding`, one `Held` or `None` per path, each is
-/// timed carrying what it holds where the robot keeps torque limits, before `speed_scale` slows
-/// it. A tuple holding each path's trajectory, or the error it would raise alone, in the paths'
-/// order.
+/// Times each of `paths` (control points, `(points, dof)` each) as `Trajectory` times one, on the
+/// device's threads: the paths a call planned, timed in one call. `speed_scale` slows the paths as
+/// `Trajectory`'s does: one number for every path, or one per path. With `hand_speeds`, one list
+/// of `HandSpeed` per path, each path keeps its hands under its list's caps; with `start`, one
+/// `StartMotion` or `None` per path, each path planned from a moving start starts with that
+/// motion; and with `holding`, one `Held` or `None` per path, each is timed carrying what it holds
+/// where the robot keeps torque limits. The lists given hold one entry per path. A tuple holding
+/// each path's trajectory, or the error it would raise alone, in the paths' order.
 #[pyfunction]
-#[pyo3(signature = (device, paths, speed_scale = 1.0, hand_speeds = None, holding = None))]
+#[pyo3(signature = (
+    device, paths, speed_scale = None, hand_speeds = None, start = None, holding = None
+))]
 pub(crate) fn time<'py>(
     py: Python<'py>,
     device: &Device,
     paths: &Bound<'py, PyAny>,
-    speed_scale: f32,
+    speed_scale: Option<&Bound<'py, PyAny>>,
     hand_speeds: Option<&Bound<'py, PyAny>>,
+    start: Option<&Bound<'py, PyAny>>,
     holding: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyTuple>> {
     use pyo3::IntoPyObjectExt;
     let paths = paths.try_iter()?.map(|path| field::floats(&path?));
     let paths: Vec<Vec<f32>> = paths.collect::<PyResult<_>>()?;
     let slices: Vec<&[f32]> = paths.iter().map(Vec::as_slice).collect();
+    // One scale for every path, or a list of one per path.
+    let (scale, scales) = match speed_scale {
+        None => (1.0, None),
+        Some(given) if given.try_iter().is_ok() => (1.0, Some(field::floats(given)?)),
+        Some(given) => (given.extract::<f32>()?, None),
+    };
     let speeds = match hand_speeds {
         Some(lists) => lists
             .try_iter()?
             .map(|list| self::hand_speeds(&list?))
+            .collect::<PyResult<Vec<_>>>()?,
+        None => vec![],
+    };
+    let starts = match start {
+        Some(starts) => field::items(starts)?
+            .iter()
+            .map(Option::<batchplan::StartMotion>::from_py)
             .collect::<PyResult<Vec<_>>>()?,
         None => vec![],
     };
@@ -441,22 +440,38 @@ pub(crate) fn time<'py>(
             .collect::<PyResult<Vec<_>>>()?,
         None => vec![],
     };
-    if !speeds.is_empty() && !holds.is_empty() && speeds.len() != holds.len() {
-        return Err(InputError::new_err(format!(
-            "{} lists of hand speeds and {} holds: give one of each per path",
-            speeds.len(),
-            holds.len()
-        )));
+    let lists = [
+        ("speed scales", scales.as_ref().map(Vec::len)),
+        ("lists of hand speeds", hand_speeds.map(|_| speeds.len())),
+        ("starts", start.map(|_| starts.len())),
+        ("holds", holding.map(|_| holds.len())),
+    ];
+    for (what, len) in lists {
+        if let Some(len) = len
+            && len != slices.len()
+        {
+            return Err(InputError::new_err(format!(
+                "{len} {what} for {} paths: give one per path",
+                slices.len()
+            )));
+        }
     }
-    let count = speeds.len().max(holds.len());
-    let each: Vec<batchplan::PathTiming<'_>> = (0..count)
-        .map(|i| batchplan::PathTiming {
-            hand_speeds: speeds.get(i).map_or(&[][..], Vec::as_slice),
-            holding: holds.get(i).and_then(Option::as_ref),
+    let count = if scale == 1.0 && lists.iter().all(|(_, len)| len.is_none()) {
+        0
+    } else {
+        slices.len()
+    };
+    let scales = scales.unwrap_or_default();
+    let each: Vec<batchplan::Timing> = (0..count)
+        .map(|i| batchplan::Timing {
+            speed_scale: scales.get(i).copied().unwrap_or(scale),
+            hand_speeds: speeds.get(i).cloned().unwrap_or_default(),
+            start: starts.get(i).cloned().flatten(),
+            holding: holds.get(i).cloned().flatten(),
         })
         .collect();
     let timed = py
-        .detach(|| batchplan::time(&device.device, &slices, speed_scale, &each))
+        .detach(|| batchplan::time(&device.device, &slices, &each))
         .or_raise()?;
     let each = timed.into_iter().map(|timed| match timed.or_raise() {
         Ok(trajectory) => Trajectory(trajectory).into_bound_py_any(py),

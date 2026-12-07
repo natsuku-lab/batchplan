@@ -11,9 +11,9 @@ use std::f32::consts::FRAC_PI_2;
 use batchplan::live::{Follower, FollowerOptions, Keeps};
 use batchplan::{
     Contact, Device, Error, Goal, Grip, GripperCalibration, Hand, HandGrasps, Handover, Held, Hold,
-    IkFailure, IkProblem, JoinOptions, Obstacle, ObstacleId, Pick, Place, PlanFailure, PlanOptions,
-    PlanProblem, Pose, Release, Robot, RobotPart, Sequence, Shape, ShapeGraspOptions, TaskFailure,
-    TaskOptions, TaskPlan, TaskStep, ToolPath, ToolPathOptions, ToolPathStop, Trajectory, World,
+    IkFailure, IkProblem, Obstacle, ObstacleId, Pick, Place, PlanFailure, PlanOptions, PlanProblem,
+    Pose, Release, Robot, RobotPart, Sequence, Shape, ShapeGraspOptions, TaskFailure, TaskOptions,
+    TaskPlan, TaskStep, Timing, ToolPath, ToolPathOptions, ToolPathStop, Trajectory, World,
     WorldId, WorldPart, Worlds,
 };
 use glam::{Quat, Vec3};
@@ -77,8 +77,8 @@ fn strays(robot: &Robot, path: &[f32]) -> (f32, f32) {
 /// The farthest `held`'s other hand strays from its grasp over a path, sampled at 1 kHz once
 /// timed.
 fn strays_from(robot: &Robot, held: &Held, path: &[f32]) -> (f32, f32) {
-    let trajectory = Trajectory::try_new(robot, path, 1.0).unwrap();
-    trajectory.check(robot).unwrap();
+    let trajectory = Trajectory::time(robot, path, &Timing::default()).unwrap();
+    trajectory.check(robot, None).unwrap();
     let timed = trajectory.sample(1000.0).unwrap();
     let off = timed.positions.chunks(timed.dof);
     off.map(|q| off_grasp(robot, held, q))
@@ -279,7 +279,7 @@ fn plans_carry_what_two_hands_hold_rigid_between_them() {
                 "{name}: carry {i} moves the right hand {:.2} mm and {turned:.4} rad off its grasp",
                 away * 1e3
             );
-            let timed = Trajectory::try_new(&robot, planned.path, 1.0).unwrap();
+            let timed = Trajectory::time(&robot, planned.path, &Timing::default()).unwrap();
             let timed = timed.sample(1000.0).unwrap();
             let samples = timed.positions.len() / timed.dof;
             let contacts = device.contacts(
@@ -476,7 +476,7 @@ fn joins_keep_both_hands_on_what_they_hold() {
             constraints: vec![],
             holding,
         };
-        let joined = batchplan::join(&device, &worlds, &[sequence], &JoinOptions::default());
+        let joined = batchplan::join(&device, &worlds, &[sequence]);
         let joined = joined.unwrap().swap_remove(0);
         let off = joined.paths.iter().map(|path| strays(&robot, path));
         let (away, turned) = off.fold((0.0, 0.0), |(a, b), (c, d)| {
@@ -510,7 +510,7 @@ fn a_follower_keeps_both_hands_on_what_it_holds() {
     let away = [PlanProblem::new(start, robot.default_q())];
     let away = batchplan::plan(&device, &worlds, &away, &PlanOptions::default()).unwrap();
     let path = away.at(0).expect("the hands leave the bar").path;
-    let trajectory = Trajectory::try_new(&robot, path, 1.0).unwrap();
+    let trajectory = Trajectory::time(&robot, path, &Timing::default()).unwrap();
     let options = |holding: Vec<Held>| FollowerOptions {
         holding,
         keeps: Keeps::Goal,
@@ -623,7 +623,7 @@ fn place_of_the_right(robot: &Robot, q: &[f32]) -> Pose {
 }
 
 fn moves_from(robot: &Robot, place: Pose, path: &[f32]) -> (f32, f32) {
-    let trajectory = Trajectory::try_new(robot, path, 1.0).unwrap();
+    let trajectory = Trajectory::time(robot, path, &Timing::default()).unwrap();
     let timed = trajectory.sample(1000.0).unwrap();
     let off = timed.positions.chunks(timed.dof).map(|q| {
         let now = place_of_the_right(robot, q);
@@ -834,10 +834,11 @@ fn a_hand_that_let_go_backs_off_what_the_other_holds() {
 }
 
 /// The other hand is held to the path's precisions between steps too. Turning the left hand half a
-/// radian about its own axis in one step is one joint's motion, which keeps the left hand on its
-/// path, and moves the right hand along an arc 12 cm long, which the joints' straight move from
-/// one end to the other leaves by a third of a millimeter: held to 0.2 mm, the step is halved
-/// until the right hand keeps its grasp, where the same turn holding nothing takes the one step.
+/// radian about its own axis, in steps of under 0.05 rad, is one joint's motion, which keeps the
+/// left hand on its path, and moves the right hand along an arc 12 cm long, which the joints'
+/// straight move across a step leaves by more than 50 µm (and less than 0.2 mm): held to 50 µm,
+/// steps are halved until the right hand keeps its grasp, where the same turn holding nothing
+/// takes the steps alone.
 /// With the right arm's joints held it cannot keep up, and the motion stops at the start.
 #[test]
 fn the_other_hand_keeps_its_grasp_between_steps() {
@@ -852,8 +853,7 @@ fn the_other_hand_keeps_its_grasp_between_steps() {
     );
     let coarse = ToolPathOptions {
         step: 1.0,
-        rotation_step: 1.0,
-        precision: 2e-4,
+        precision: 5e-5,
         ..Default::default()
     };
     let turns = [
@@ -897,8 +897,9 @@ fn the_other_hand_keeps_its_grasp_between_steps() {
     assert_eq!(hands.len(), 2);
     assert!(hands[0].converged && !hands[1].converged, "{hands:?}");
     assert_eq!((hands[1].hand, hands[1].target), (Hand(1), *at));
+    // A first step's turn (0.045 rad) away, on the arc's 24 cm radius.
     assert!(
-        hands[1].position_error > 0.05 && hands[1].rotation_error > 0.4,
+        hands[1].position_error > 0.005 && hands[1].rotation_error > 0.02,
         "{hands:?}"
     );
 }
@@ -1060,6 +1061,7 @@ fn two_hands_pick_up_the_bar_by_its_ends() {
     let (firsts, seconds) = (&task.grasps, &task.also.as_ref().unwrap().grasps);
     let lying = common::tray(ON_BLOCK, 0.0);
     let o = TaskOptions::default();
+    let cap = o.tool_speed.expect("the default caps the hand");
     for device in common::devices(&robot) {
         let name = device.name();
         let worlds = device.upload(&[bar_on_the_block()]).unwrap();
@@ -1112,7 +1114,7 @@ fn two_hands_pick_up_the_bar_by_its_ends() {
                 for hand in [0, 1] {
                     let fastest = fastest(&robot, t, Hand(hand));
                     assert!(
-                        fastest <= o.tool_speed * (1.0 + 1e-3),
+                        fastest <= cap * (1.0 + 1e-3),
                         "{what}: hand {hand} moves {kind} at {fastest} m/s"
                     );
                 }
@@ -1551,7 +1553,7 @@ fn two_hands_pick_carry_and_place_a_pot_by_its_handles() {
         let carried = carried.path.to_vec();
         // Whether a handle reaches into one of `obstacles` along `path`'s control points.
         let handles_meet = |path: &[f32], obstacles: &[Obstacle]| {
-            let timed = Trajectory::try_new(&robot, path, 1.0).unwrap();
+            let timed = Trajectory::time(&robot, path, &Timing::default()).unwrap();
             let timed = timed.sample(1000.0).unwrap();
             let mut states = timed.positions.chunks(n);
             states.any(|q| {
@@ -1971,7 +1973,7 @@ fn a_problem_holds_an_object_in_each_hand() {
         let planned = planned.unwrap();
         let path = planned.at(0);
         let path = path.unwrap_or_else(|why| panic!("{name}: {why}")).path;
-        let t = Trajectory::try_new(&robot, path, 1.0).unwrap();
+        let t = Trajectory::time(&robot, path, &Timing::default()).unwrap();
         assert_eq!(colliding(&checker, &worlds, &cube, &t), 0, "{name}");
 
         // The device a call holds its objects on is kept for the next to hold them, and changes no
@@ -2648,7 +2650,7 @@ fn what_is_set_on_a_held_thing_rides_on_it() {
             let result = result.unwrap();
             let path = result.at(0);
             let path = path.unwrap_or_else(|why| panic!("{name}: {why}")).path;
-            Trajectory::try_new(&robot, path, 1.0).unwrap()
+            Trajectory::time(&robot, path, &Timing::default()).unwrap()
         };
         let riding = planned(carrying);
         assert_eq!(

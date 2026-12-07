@@ -8,7 +8,6 @@ use fearless_simd::{Level, Simd, dispatch, f32x8};
 use super::ahead::{Ahead, Sharing};
 use crate::constraint::{HandConstraint, Projector, Region};
 use crate::edges::{self, EdgeQuery, Keep, Search, Wanted};
-use crate::error::{Result, ensure_input};
 use crate::lanes::LANES;
 use crate::robot::Robot;
 
@@ -16,21 +15,21 @@ use crate::robot::Robot;
 /// what it only grazes, then RRT-Connect, whose trees grow toward samples near that line first and
 /// then from across the joint ranges.
 #[derive(Clone, Copy, Debug)]
-pub struct RrtOptions {
+pub(crate) struct RrtOptions {
     /// Longest edge a tree grows by (joint-space distance).
-    pub range: f32,
+    pub(crate) range: f32,
     /// Spacing of collision checks along edges (joint-space distance), at least 1e-4.
-    pub resolution: f32,
+    pub(crate) resolution: f32,
     /// Samples a problem draws from the joint ranges before it gives up; those near the straight
     /// line come on top. 0 tries only the straight lines and their bends.
-    pub max_iterations: usize,
+    pub(crate) max_iterations: usize,
     /// Where in the Halton sequence samples start.
-    pub rng_seed: u64,
+    pub(crate) rng_seed: u64,
     /// Clearance edges keep from the world (meters), shrinking to zero within `clearance_ramp`
     /// (joint-space distance) of the start and the goals, which may touch the world.
-    pub clearance: f32,
+    pub(crate) clearance: f32,
     /// Joint-space distance from the path's ends over which the clearance ramps up.
-    pub clearance_ramp: f32,
+    pub(crate) clearance_ramp: f32,
 }
 
 impl Default for RrtOptions {
@@ -43,25 +42,6 @@ impl Default for RrtOptions {
             clearance: 0.0,
             clearance_ramp: 0.5,
         }
-    }
-}
-
-impl RrtOptions {
-    /// An `Error::Input` naming the first option a search cannot run with.
-    pub(crate) fn check(&self) -> Result<()> {
-        ensure_input!(
-            self.range > 0.0,
-            "the search's range must be positive, got {}",
-            self.range
-        );
-        edges::check_resolution("the search's resolution", self.resolution)?;
-        ensure_input!(
-            self.clearance >= 0.0 && self.clearance_ramp > 0.0,
-            "the search's clearance must not be negative, and its ramp positive, got {} m and {}",
-            self.clearance,
-            self.clearance_ramp
-        );
-        Ok(())
     }
 }
 
@@ -444,7 +424,7 @@ pub(super) struct Halton {
     /// dividing it out: samples far into the sequence (each seed starts a million on) cost a
     /// division per digit and base otherwise.
     digits: Vec<Vec<u32>>,
-    /// Each base's negative powers, `1/b`, `1/b²`, …, as `point` divides them out.
+    /// Each base's negative powers, `1/b`, `1/b²`, …, as `point_ahead` divides them out.
     scales: Vec<Vec<f64>>,
 }
 
@@ -486,19 +466,21 @@ impl Halton {
         }
     }
 
-    /// The last point's index.
-    pub(super) fn index(&self) -> u64 {
-        self.index
-    }
-
     /// The sequence `by` points earlier.
     pub(super) fn rewound(&self, by: u64) -> Self {
-        Self::at(self.bases.clone(), self.index - by)
+        Self::at(self.bases.clone(), self.index.wrapping_sub(by))
     }
 
-    /// The next point, as `point` computes it.
+    /// The next point, as `point_ahead` computes it.
     fn next(&mut self, out: &mut [f32]) {
-        self.index += 1;
+        self.index = self.index.wrapping_add(1);
+        if self.index == 0 {
+            for digits in &mut self.digits {
+                digits.clear();
+            }
+            out.fill(0.0);
+            return;
+        }
         let dims = self
             .bases
             .iter()
@@ -529,8 +511,9 @@ impl Halton {
         }
     }
 
-    /// Point `index` of the sequence.
-    pub(super) fn point(&self, index: u64, out: &mut [f32]) {
+    /// The point `by` samples ahead, without advancing the sequence.
+    pub(super) fn point_ahead(&self, by: u64, out: &mut [f32]) {
+        let index = self.index.wrapping_add(by);
         for (o, &b) in out.iter_mut().zip(&self.bases) {
             let (mut i, mut f, mut r) = (index, 1.0f64, 0.0f64);
             while i > 0 {
@@ -1449,21 +1432,30 @@ mod tests {
     use crate::types::{Hand, WorldId};
 
     /// `next` counts each base's digits up rather than dividing them out: its points must be
-    /// `point`'s bit for bit, across carries and from the starts seeds give.
+    /// `point_ahead`'s bit for bit, across carries and from the starts seeds give.
     #[test]
     fn halton_points_follow_on_exactly() {
-        for start in [0, 1, 25, 3_000_009, u64::from(u32::MAX) - 2] {
-            let mut halton = Halton::new(7, start);
+        for start in [
+            0,
+            1,
+            25,
+            3_000_009,
+            u64::from(u32::MAX) - 2,
+            u64::MAX - 2500,
+        ] {
+            let base = Halton::new(7, start);
+            let mut halton = base.clone();
             let (mut next, mut point) = (vec![0.0; 7], vec![0.0; 7]);
             for k in 1..=5000 {
                 halton.next(&mut next);
-                halton.point(start + k, &mut point);
-                assert_eq!(next, point, "point {} from {start}", start + k);
+                let index = start.wrapping_add(k);
+                base.point_ahead(k, &mut point);
+                assert_eq!(next, point, "point {index} from {start}");
             }
-            assert_eq!(halton.index(), start + 5000);
+            assert_eq!(halton.index, start.wrapping_add(5000));
             let mut back = halton.rewound(4000);
             back.next(&mut next);
-            halton.point(start + 1001, &mut point);
+            base.point_ahead(1001, &mut point);
             assert_eq!(next, point, "rewound from {start}");
         }
     }

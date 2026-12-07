@@ -1,13 +1,13 @@
 //! Times single servo steps of the Panda on a CPU device, each call timed on its own: a `Normal`
 //! step without collision spheres and one with them, 30 steps into a 10 cm reach among a table
 //! and two boxes none of the arm comes near, and the first `Slowing` step toward a wall. Prints
-//! the best, the lower quartile and the median of `calls` calls of each (4000), at a damping
-//! (0.05), on a device of `threads` threads (0, one per core, as `Device::cpu`): a step's collision
+//! the best, the lower quartile and the median of `calls` calls of each (4000), at a period of
+//! 10 ms, on a device of `threads` threads (0, one per core, as `Device::cpu`): a step's collision
 //! check is handed to the device's threads, which costs a device of one thread per core several
 //! times what the step's own work does. `only` (`bare`, `spheres` or `slowing`) times one of them,
 //! as for counting a step's instructions: the difference between two runs of different `calls`.
 //!
-//!   cargo run --release --example servo_step [-- damping [threads [calls [only]]]]
+//!   cargo run --release --example servo_step [-- threads [calls [only]]]
 
 #[path = "common/mod.rs"]
 mod common;
@@ -16,11 +16,14 @@ use std::time::Instant;
 
 use batchplan::glam::Vec3;
 use batchplan::{
-    CollisionModel, Device, Hand, JointState, Obstacle, Pose, Robot, RobotOptions, ServoOptions,
-    ServoStatus, World, WorldId, Worlds,
+    CollisionModel, Device, Hand, JointState, Obstacle, Pose, Robot, RobotOptions, ServoStatus,
+    World, WorldId, Worlds,
 };
 
 type Result<T> = std::result::Result<T, batchplan::Error>;
+
+/// The control period of the steps (seconds).
+const DT: f32 = 0.01;
 
 /// The best, lower quartile and median time of `calls` steps from `state` (microseconds).
 fn timed(
@@ -29,12 +32,11 @@ fn timed(
     worlds: &Worlds,
     state: &JointState,
     target: Pose,
-    o: &ServoOptions,
 ) -> Result<[f64; 3]> {
     let mut times = Vec::with_capacity(calls);
     for _ in 0..calls {
         let started = Instant::now();
-        let step = batchplan::servo(device, worlds, WorldId(0), state, target, o)?;
+        let step = batchplan::servo(device, worlds, WorldId(0), state, Hand(0), target, DT)?;
         times.push(started.elapsed().as_secs_f64() * 1e6);
         drop(step);
     }
@@ -44,19 +46,14 @@ fn timed(
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let damping = args.get(1).map_or(0.05, |d| d.parse().expect("a damping"));
     let threads = args
-        .get(2)
+        .get(1)
         .map_or(0, |t| t.parse().expect("a number of threads"));
     let calls = args
-        .get(3)
+        .get(2)
         .map_or(4000, |c| c.parse().expect("a number of calls"));
-    let only = args.get(4).map(String::as_str);
+    let only = args.get(3).map(String::as_str);
     let timing = |case: &str| only.is_none_or(|only| only == case);
-    let o = ServoOptions {
-        damping,
-        ..Default::default()
-    };
     let bare = Robot::load(
         common::asset("franka/franka_panda.urdf"),
         &RobotOptions {
@@ -86,9 +83,11 @@ fn main() -> Result<()> {
         let target = Pose::new(hand.position + Vec3::new(0.0, 0.1, 0.0), hand.rotation);
         let mut state = start.clone();
         for _ in 0..30 {
-            state = batchplan::servo(&device, &worlds, WorldId(0), &state, target, &o)?.state;
+            state =
+                batchplan::servo(&device, &worlds, WorldId(0), &state, Hand(0), target, DT)?.state;
         }
-        let status = batchplan::servo(&device, &worlds, WorldId(0), &state, target, &o)?.status;
+        let status =
+            batchplan::servo(&device, &worlds, WorldId(0), &state, Hand(0), target, DT)?.status;
         assert_eq!(
             status,
             ServoStatus::Normal,
@@ -97,7 +96,7 @@ fn main() -> Result<()> {
         if timing(if kind == "spheres" { "spheres" } else { "bare" }) {
             print(
                 &format!("normal, {kind}"),
-                timed(calls, &device, &worlds, &state, target, &o)?,
+                timed(calls, &device, &worlds, &state, target)?,
             );
         }
         if kind != "spheres" || !timing("slowing") {
@@ -112,7 +111,7 @@ fn main() -> Result<()> {
         let toward = Pose::new(hand.position + Vec3::new(0.4, 0.0, 0.0), hand.rotation);
         let mut state = start;
         let slowing = loop {
-            let step = batchplan::servo(&device, &walled, WorldId(0), &state, toward, &o)?;
+            let step = batchplan::servo(&device, &walled, WorldId(0), &state, Hand(0), toward, DT)?;
             if matches!(step.status, ServoStatus::Slowing { .. }) {
                 break state;
             }
@@ -125,7 +124,7 @@ fn main() -> Result<()> {
         };
         print(
             &format!("slowing, {kind}"),
-            timed(calls, &device, &walled, &slowing, toward, &o)?,
+            timed(calls, &device, &walled, &slowing, toward)?,
         );
     }
     Ok(())

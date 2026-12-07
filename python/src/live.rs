@@ -19,7 +19,8 @@ value_class! {
     /// How a `Follower` checks and replans.
     FollowerOptions(batchplan::FollowerOptions) {
         /// The time a replan may take (seconds): 50 ms. It starts from where the robot will be
-        /// once this and `lead` have passed.
+        /// once this and `lead` have passed. A replan of a carry around what is in the way from
+        /// rest may need more, as half a second.
         budget: f32,
         /// The time a replan has after its budget to reach the robot before it takes over
         /// (seconds): 0, for a controller in the same process. A controller elsewhere, sent each
@@ -32,8 +33,6 @@ value_class! {
         /// Spacing in time of the checks along the rest of the motion (seconds), at least 1 ms:
         /// 20 ms.
         check_every: f32,
-        /// How replans are planned; their time budget is `budget`.
-        plan: batchplan::PlanOptions,
         /// Where the hands must stay along replans (`HandConstraint`), as the trajectory was
         /// planned to keep them. A replan that would start where they break stops instead.
         constraints: Vec<batchplan::HandConstraint>,
@@ -84,8 +83,8 @@ pub(crate) enum Keeps {
     /// The trajectory's goal: it plans a new free-space motion to where the trajectory ends, from
     /// the path (`FollowStatus.Replanned`) or from where the robot is measured
     /// (`FollowStatus.Reanchored`), and stops on the path where none is found in time. For a
-    /// trajectory from `plan` only, as the new motion leaves the path. `budget`, `lead`, `plan`
-    /// and `constraints` shape these plans only.
+    /// trajectory from `plan` only, as the new motion leaves the path, with the default
+    /// `PlanOptions`. `budget`, `lead` and `constraints` shape these plans only.
     Goal,
 }
 
@@ -338,42 +337,6 @@ impl Follower {
     }
 }
 
-value_class! {
-    /// How `servo` moves the hand.
-    ServoOptions(batchplan::ServoOptions) {
-        /// The hand that moves.
-        hand: batchplan::Hand,
-        /// The control period (seconds): 10 ms.
-        dt: f32,
-        /// Gain from the pose's error to the hand's velocity (1/s): 4.
-        gain: f32,
-        /// Cap on the hand's speed (m/s): 0.1.
-        linear: f32,
-        /// Cap on how fast it turns (rad/s): 0.5.
-        angular: f32,
-        /// Clearance where it would come to rest, braking from the state it commands, below which
-        /// it slows (meters): 2 cm, as MoveIt Servo's scene threshold.
-        slow_within: f32,
-        /// Clearance where it would come to rest at which it brakes to rest instead (meters):
-        /// 2 mm.
-        halt_within: f32,
-        /// The least damping of the least-squares solve: 0.05. Along a direction the arm moves the
-        /// hand in weakly, with singular value `s`, the solve gives the hand
-        /// `s² / (s² + damping²)` of the motion asked, so more damping reads steps near a singular
-        /// pose as `ServoStatus.Stalled` sooner, with the hand still creeping on. The hand's
-        /// weakest direction is damped by more where the joints could not follow what this much
-        /// asks along it. With none at all the status changes back and forth at a singular pose.
-        damping: f32,
-    }
-    methods {
-        #[new]
-        #[pyo3(signature = (**changes))]
-        fn new(changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
-            Ok(Self(Self::changed(Default::default(), changes)?))
-        }
-    }
-}
-
 /// What a servo step did.
 #[pyclass(module = "batchplan", frozen)]
 pub(crate) enum ServoStatus {
@@ -460,11 +423,11 @@ pub(crate) struct ServoStep {
     /// The hand's distance from the target's position before the step (meters).
     error: f64,
     /// What it slows or halts for, nearest first, as `Device.contacts` lists it: what the robot
-    /// comes within `slow_within` of at the configuration that comes nearest on the braking path
-    /// that decided it, from the state it would command at full speed; at a graze, within 0.1 mm
-    /// more, as a GPU device's clearances and its CPU threads' may differ. Pairs of the robot's
-    /// own links only where they halted it, at contact; otherwise only the world's obstacles.
-    /// Empty for a step that does neither.
+    /// comes within 2 cm of at the configuration that comes nearest on the braking path that
+    /// decided it, from the state it would command at full speed; at a graze, within 0.1 mm more,
+    /// as a GPU device's clearances and its CPU threads' may differ. Pairs of the robot's own
+    /// links only where they halted it, at contact; otherwise only the world's obstacles. Empty
+    /// for a step that does neither.
     contacts: Py<PyAny>,
 }
 
@@ -481,28 +444,33 @@ impl ServoStep {
     }
 }
 
-/// One control step from `state` toward the hand at `target`, in world `world` of `worlds`: the
-/// joint state that best follows the hand velocity the pose's error asks for, within the joints'
-/// velocity, acceleration and jerk limits. It is slowed where braking from that state would bring
-/// the robot near an obstacle and braked to rest where it would bring it within
-/// `ServoOptions.halt_within`, and each joint brakes in time to rest within its range. A step that
-/// slows or halts lists what for (`ServoStep.contacts`); one whose free joints give the hand under
-/// a hundredth of the motion asked is `ServoStatus.Stalled`. A caller
-/// holds the `JointState` between steps: each step starts from the one the last returned
-/// (`ServoStep.state`), its velocity and acceleration with it, and the first from where the robot
-/// is, at rest.
+/// One control step of hand `hand` from `state` toward `target`, in world `world` of `worlds`:
+/// the joint state to command for the next `dt` seconds that best follows the hand velocity the
+/// pose's error asks for, within the joints' velocity, acceleration and jerk limits. `dt` is the
+/// period the caller's loop runs at: a step takes its joints that far along, so a loop that runs
+/// more often than it says moves the hand faster than its caps. The hand moves at 4 times the
+/// pose's error per second, within 0.1 m/s and 0.5 rad/s. It is slowed where braking from that
+/// state would bring the robot within 2 cm of an obstacle and braked to rest where it would bring
+/// it within 2 mm, and each joint brakes in time to rest within its range. A step that slows or
+/// halts lists what for (`ServoStep.contacts`); one whose free joints give the hand under a
+/// hundredth of the motion asked is `ServoStatus.Stalled`. A caller holds the `JointState` between
+/// steps: each step starts from the one the last returned (`ServoStep.state`), its velocity and
+/// acceleration with it, and the first from where the robot is, at rest.
 #[pyfunction]
-#[pyo3(signature = (device, worlds, world, state, target, options = None))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "servo's seven arguments and the interpreter's token"
+)]
 pub(crate) fn servo(
     py: Python<'_>,
     device: &Device,
     worlds: &Worlds,
     world: usize,
     state: &JointState,
+    hand: usize,
     target: &Pose,
-    options: Option<&ServoOptions>,
+    dt: f32,
 ) -> PyResult<ServoStep> {
-    let options = options.map(|o| o.0.clone()).unwrap_or_default();
     let step = py
         .detach(|| {
             batchplan::servo(
@@ -510,8 +478,9 @@ pub(crate) fn servo(
                 &worlds.0,
                 batchplan::WorldId(world),
                 &state.0,
+                batchplan::Hand(hand),
                 target.0,
-                &options,
+                dt,
             )
         })
         .or_raise()?;
@@ -531,7 +500,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<FollowStatus>()?;
     m.add_class::<Tick>()?;
     m.add_class::<Follower>()?;
-    m.add_class::<ServoOptions>()?;
     m.add_class::<ServoStatus>()?;
     m.add_class::<ServoStep>()?;
     m.add_function(wrap_pyfunction!(servo, m)?)?;

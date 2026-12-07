@@ -16,25 +16,13 @@ value_class! {
         seeds: usize,
         /// Damped-least-squares steps per seed, at most: one that has come to rest takes no more.
         iterations: u32,
-        /// Of `iterations`, the steps every seed takes before only `kept` of each problem's go
-        /// on; 0 (or `iterations` and more) for every seed to take them all, as they do with
-        /// more than 32,768 seeds per problem.
-        screening: u32,
-        /// Seeds per problem that go on past `screening`: those not yet at their targets, the
-        /// nearest first, then seeds that have arrived; collision-free seeds before the others
-        /// where the steps push away from collisions. The others are returned as the screening
-        /// left them.
+        /// Seeds per problem that go on past the first 8 steps, which every seed takes: those not
+        /// yet at their targets, the nearest first, then seeds that have arrived; collision-free
+        /// seeds before the others on a robot with collision spheres. The others are returned as
+        /// those steps left them. `seeds` (or more) for every seed to take every step.
         kept: usize,
-        /// Damped-least-squares damping (lambda).
-        damping: f32,
-        /// Meters of position error equivalent to one radian of rotation error.
-        rotation_weight: f32,
         /// Largest joint change per iteration (radians).
         max_step: f32,
-        /// Step along the null-space-projected collision gradient.
-        collision_step: f32,
-        /// The collision cost that gradient comes from.
-        collision: batchplan::CollisionWeights,
         /// Largest position error of a successful seed (meters), at the hand's IK frame or,
         /// where `IkProblem.tool_offsets` gives one, at the tool frame. The steps drive the
         /// hand's IK frame either way, so where an arm cannot cancel a turn left at the tool (one
@@ -49,6 +37,13 @@ value_class! {
         rng_seed: u64,
     }
     methods {
+        /// World clearance below which IK pushes a seed away from an obstacle (meters).
+        #[classattr]
+        #[pyo3(name = "COLLISION_MARGIN")]
+        fn collision_margin() -> f64 {
+            crate::field::shortest(batchplan::IkOptions::COLLISION_MARGIN)
+        }
+
         #[new]
         #[pyo3(signature = (**changes))]
         fn new(changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
@@ -325,14 +320,13 @@ impl HandResidual {
 pub(crate) enum IkFailure {
     /// No seed reaches the targets within the tolerances, even without the push away from
     /// obstacles. A target may be beyond the arm's reach or a joint limit, or need more seeds
-    /// or iterations. When diagnosis solves without the push, its seeds give the errors.
-    /// Otherwise the original seeds give them. `hands` gives each targeted hand,
-    /// in hand order, at the seed nearest the targets (the least largest position error over the
-    /// hands plus `rotation_weight` times largest rotation error), but a hand not `converged`
-    /// there, other than the one of those that misses most, at the seed nearest its own target of
-    /// those where it is `converged`, where any is. So at least one hand is not `converged`, and
-    /// those not `converged` miss, the one with the largest error of those that miss at the seed
-    /// nearest all the targets and any other at every seed.
+    /// or iterations. The seeds of diagnosis's solve without the push give the errors. `hands`
+    /// gives each targeted hand, in hand order, at the seed nearest the targets (the least largest
+    /// position error over the hands plus half a meter per radian of largest rotation error), but
+    /// a hand not `converged` there, other than the one of those that misses most, at the seed
+    /// nearest its own target of those where it is `converged`, where any is. So at least one hand
+    /// is not `converged`, and those not `converged` miss, the one with the largest error of those
+    /// that miss at the seed nearest all the targets and any other at every seed.
     Unreachable { hands: Py<PyTuple> },
     /// Seeds reach the targets, but only in collision: what the one with the most clearance
     /// collides with, nearest first. A link against what a hand holds (`RobotPart.Held`) may
@@ -342,8 +336,7 @@ pub(crate) enum IkFailure {
     /// No seed in the result reached the targets, but a seed reached them collision-free without
     /// the push away from obstacles. `hands` gives the original hand errors as for `Unreachable`.
     /// `configuration` gives the joint values in robot order of the reaching seed with the greatest
-    /// minimum world and self clearance. Use it as a joint goal or IK seed, or lower
-    /// `collision_step` or the collision margin to help `solve_ik` reach such poses itself.
+    /// minimum world and self clearance. Use it as a joint goal or IK seed.
     ReachedWithoutPush {
         hands: Py<PyTuple>,
         configuration: Py<PyAny>,
@@ -425,8 +418,8 @@ pub(crate) fn solve_ik(
 /// A retry that reaches only in collision supplies the contacts. If it finds a free solution,
 /// `ReachedWithoutPush` gives its configuration and the original hand errors. That solve costs
 /// what theirs did, so it runs only when asked for, here. A problem past a hand's reach bound
-/// takes no steps in `solve_ik` and is solved here without the bound or the push, whatever
-/// `collision_step`, to measure how near each hand comes.
+/// takes no steps in `solve_ik` and is solved here without the bound or the push, to measure how
+/// near each hand comes.
 #[pyfunction]
 #[pyo3(name = "ik_failures", signature = (device, worlds, problems, result, options = None))]
 pub(crate) fn failures<'py>(

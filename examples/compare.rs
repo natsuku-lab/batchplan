@@ -21,7 +21,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use batchplan::{
     Clearance, CollisionModel, CollisionWeights, Device, JointLimits, MeshModel, Obstacle,
-    PlanOptions, PlanProblem, Pose, Robot, RobotOptions, Trajectory, World, WorldId,
+    PlanOptions, PlanProblem, Pose, Robot, RobotOptions, Timing, Trajectory, World, WorldId,
 };
 use glam::{EulerRot, Quat, Vec3};
 use serde::Deserialize;
@@ -313,20 +313,19 @@ impl Outputs {
 
 /// Seed `seed`'s options: RRT-Connect's Halton samples start at a point of their own.
 fn options(job: &Job, seed: u64) -> PlanOptions {
-    let mut o = PlanOptions::default();
-    o.rrt.rng_seed = seed * 1_000_003;
-    if let Some(&c) = job.settings.get("search_clearance") {
-        o.rrt.clearance = c;
-    }
-    if let Some(&c) = job.settings.get("shortcut_clearance") {
-        o.shortcut.clearance = c;
+    let mut o = PlanOptions {
+        rng_seed: seed * 1_000_003,
+        ..PlanOptions::default()
+    };
+    if let Some(&c) = job.settings.get("clearance") {
+        o.clearance = c;
     }
     o
 }
 
 /// A solved problem's timed trajectory, sampled at `hz`.
 fn sampled(robot: &Robot, solution: &[f32], hz: f32) -> Result<batchplan::JointTrajectory> {
-    Ok(Trajectory::try_new(robot, solution, 1.0)?.sample(hz)?)
+    Ok(Trajectory::time(robot, solution, &Timing::default())?.sample(hz)?)
 }
 
 fn record(out: &mut impl Write, job: &Job, mut value: serde_json::Value) -> Result<()> {

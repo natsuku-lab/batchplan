@@ -1,13 +1,14 @@
 //! How long one call takes on a device, by kind of call, on the Panda: IK of 1 to 1,000 targets
-//! without collision spheres, with them and no push away from obstacles, with the push, and with a
-//! second hand on its fourth link, so that the hands share joints; `evaluate` of 512 and 16,384
+//! without collision spheres, with them and the push away from obstacles, and with a second hand
+//! on its fourth link, so that the hands share joints; `evaluate` of 512 and 16,384
 //! configurations; plans of 16 and 256 problems with 4 optimized seeds. Then the two kinds that
 //! spend longest in the collision code: IK with the push for a Panda fitted with several hundred
 //! spheres, among tabletops' clutter, and plans to goals past a ball in the way; and a UR5e's IK
 //! among the same clutter, a robot of other links and spheres; and the Panda's IK among that
 //! clutter without a distance grid, with one that no link comes near and with one where the arm
 //! reaches. Each kind is called many times and its median and best kept: a GPU's pace over calls
-//! this short varies, so compare builds by running them in turn.
+//! this short varies, so compare builds by running them in turn. Each row draws its problems from
+//! its own seed, so that it times the same problems whichever rows run.
 //!
 //!   cargo run --release --example latency [-- --cpu]
 
@@ -37,6 +38,14 @@ fn timed(calls: usize, mut call: impl FnMut() -> Result<()>) -> Result<(f64, f64
     Ok((times[calls / 2], times[0]))
 }
 
+/// The random draws of the row `label` names, seeded by it.
+fn draws(label: &str) -> Rng {
+    let seed = (label.bytes()).fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    Rng::new(seed)
+}
+
 fn main() -> Result<()> {
     let cpu = std::env::args().any(|a| a == "--cpu");
     let device = |robot: &Robot| {
@@ -62,28 +71,19 @@ fn main() -> Result<()> {
         },
     )?;
     let n = panda.dof();
-    let mut rng = Rng::new(3);
-    let mut random = |robot: &Robot| common::random_q(robot, &mut rng);
-    for (kind, robot, push) in [
-        ("no spheres", &bare, true),
-        ("spheres, no push", &panda, false),
-        ("spheres and the push", &panda, true),
-        ("two hands, the push", &two_hands, true),
+    for (kind, robot) in [
+        ("no spheres", &bare),
+        ("spheres and the push", &panda),
+        ("two hands, the push", &two_hands),
     ] {
         let device = device(robot)?;
         let worlds = device.upload(&[World::default()])?;
-        let options = IkOptions {
-            collision_step: if push {
-                IkOptions::default().collision_step
-            } else {
-                0.0
-            },
-            ..IkOptions::default()
-        };
+        let options = IkOptions::default();
         for count in [1, 10, 100, 1000] {
+            let mut rng = draws(&format!("IK, {kind}, {count}"));
             let problems: Vec<IkProblem> = (0..count)
                 .map(|_| {
-                    let q = random(robot);
+                    let q = common::random_q(robot, &mut rng);
                     let hands = 0..robot.hands();
                     IkProblem {
                         targets: hands
@@ -111,7 +111,10 @@ fn main() -> Result<()> {
     let tabletops: Vec<World> = (0..64).map(|_| common::tabletop(&mut scenes)).collect();
     let worlds = device.upload(&tabletops)?;
     for count in [512, 16_384] {
-        let q: Vec<f32> = (0..count).flat_map(|_| random(&panda)).collect();
+        let mut rng = draws(&format!("evaluate, {count}"));
+        let q: Vec<f32> = (0..count)
+            .flat_map(|_| common::random_q(&panda, &mut rng))
+            .collect();
         let item_world: Vec<WorldId> = (0..count).map(|i| WorldId(i % 64)).collect();
         let weights = CollisionWeights::default();
         let (median, best) = timed(30, || {
@@ -125,10 +128,11 @@ fn main() -> Result<()> {
         ..PlanOptions::default()
     };
     for count in [16, 256] {
+        let mut rng = draws(&format!("plans, {count}"));
         let problems: Vec<PlanProblem> = (0..count)
             .map(|i| PlanProblem {
                 world: WorldId(i % 64),
-                ..PlanProblem::new(panda.default_q(), random(&panda))
+                ..PlanProblem::new(panda.default_q(), common::random_q(&panda, &mut rng))
             })
             .collect();
         let mut solved = 0;
@@ -157,10 +161,11 @@ fn main() -> Result<()> {
     let spheres = many.spheres(many.default_q()).len();
     let cluttered = device.with_robot(&many)?;
     for count in [300, 1000] {
+        let mut rng = draws(&format!("IK, many spheres, {count}"));
         let problems: Vec<IkProblem> = (0..count)
             .map(|i| IkProblem {
                 world: WorldId(i % 64),
-                ..IkProblem::new(many.ee_pose(&random(&many), Hand(0)))
+                ..IkProblem::new(many.ee_pose(&common::random_q(&many, &mut rng), Hand(0)))
             })
             .collect();
         let mut solved = 0;
@@ -178,9 +183,10 @@ fn main() -> Result<()> {
     // A ball where the hand is halfway along the straight line to each goal, kept where it leaves
     // both ends free. The CPU chooses, so that every build and device times the same problems.
     let chooser = Device::cpu(&panda)?;
+    let mut rng = draws("plans past a ball");
     let (mut balls, mut problems) = (Vec::new(), Vec::new());
     while problems.len() < 256 {
-        let (start, goal) = (panda.default_q(), random(&panda));
+        let (start, goal) = (panda.default_q(), common::random_q(&panda, &mut rng));
         let halfway: Vec<f32> = start
             .iter()
             .zip(&goal)
@@ -223,10 +229,11 @@ fn main() -> Result<()> {
         &RobotOptions::default(),
     )?;
     let cluttered = device.with_robot(&ur5e)?;
+    let mut rng = draws("IK, a UR5e");
     let problems: Vec<IkProblem> = (0..1000)
         .map(|i| IkProblem {
             world: WorldId(i % 64),
-            ..IkProblem::new(ur5e.ee_pose(&random(&ur5e), Hand(0)))
+            ..IkProblem::new(ur5e.ee_pose(&common::random_q(&ur5e, &mut rng), Hand(0)))
         })
         .collect();
     let mut solved = 0;
@@ -273,10 +280,12 @@ fn main() -> Result<()> {
     };
     let apart = device.upload(&with_the_ball_at(Vec3::new(-2.0, 0.0, 0.3)))?;
     let among = device.upload(&with_the_ball_at(Vec3::new(0.3, -0.5, 0.1)))?;
+    // The three kinds time the same problems.
+    let mut rng = draws("IK, the push, clutter");
     let problems: Vec<IkProblem> = (0..1000)
         .map(|i| IkProblem {
             world: WorldId(i % 64),
-            ..IkProblem::new(panda.ee_pose(&random(&panda), Hand(0)))
+            ..IkProblem::new(panda.ee_pose(&common::random_q(&panda, &mut rng), Hand(0)))
         })
         .collect();
     let kinds = [

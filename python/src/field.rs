@@ -59,7 +59,8 @@ macro_rules! index_field {
 index_field!(Hand, WorldId, ObstacleId);
 
 /// Python floats are f64: an f32 goes out as the shortest decimal that reads back as it, so
-/// `IkOptions().damping == 0.02` holds. Every f32 the package returns goes through here.
+/// `IkOptions().position_tolerance == 0.001` holds. Every f32 the package returns goes through
+/// here.
 pub(crate) fn shortest(x: f32) -> f64 {
     x.to_string()
         .parse()

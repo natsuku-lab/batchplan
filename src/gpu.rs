@@ -18,11 +18,11 @@ use crate::cpu::{self, CpuWorlds};
 use crate::device::{Backend, CollisionWeights, Evaluation, Worlds};
 use crate::edges::Search;
 use crate::error::{Error, Result};
-use crate::ik::{IkBatch, IkOptions};
+use crate::ik::{IkBatch, IkSettings};
 use crate::lanes::Lanes;
 use crate::robot::{CLUSTER_SIZE, JointKind, Robot};
 use crate::sdf::{self, DepthImage, Layout, Occlusion, Occupancy, RobotMask, SdfGrid, Weighing};
-use crate::trajopt::{self, LINE_SEARCH, MAX_HISTORY, PlanOptions};
+use crate::trajopt::{self, LINE_SEARCH, MAX_HISTORY, PlanSettings};
 use crate::types::{JointPaths, WorldId};
 use crate::world::{self, Shape, World};
 
@@ -2982,8 +2982,8 @@ fn compile_module(
         // spheres, pairs and obstacles of buffers this backend sized (`RobotBuffers`,
         // `upload_worlds`); items within `u32` (`device::fits_batch`); shapes
         // (`Device::check_batch`); at least 7 control points (`Device::trajopt`,
-        // `PlanOptions::check`, so `P.points - 3u` and `- 6u` do not wrap), at least one sample
-        // per span and 1 to MAX_HISTORY steps of history (`PlanOptions::check`), which
+        // `PlanSettings::check`, so `P.points - 3u` and `- 6u` do not wrap), at least one sample
+        // per span and 1 to MAX_HISTORY steps of history (`PlanSettings::check`), which
         // `lbfgs_direction` keeps its count within; IK steps per pass up to `IK_MOST_STEPS`. A
         // step of one ends at any bound, so those to counts read at run time (a robot's link pairs
         // past those written out, a link's spatial clusters, a path's constraints, `P.per_target`,
@@ -3755,7 +3755,7 @@ impl Backend for GpuBackend {
         worlds_in: &Worlds,
         batch: IkBatch<'_>,
         q: &mut [f32],
-        o: &IkOptions,
+        o: &IkSettings,
     ) -> Result<Vec<[f32; 4]>> {
         let worlds: &GpuWorlds = worlds_in.prepared();
         let (n, hands) = (self.robot.dof(), self.robot.hands());
@@ -3775,7 +3775,7 @@ impl Backend for GpuBackend {
         if o.screens() && seeds > limit {
             // One problem's seeds do not fit a single binding: screen across chunks, pick each
             // problem's `kept` seeds on the host as `ik_select` does, and finish only those.
-            let screen = IkOptions {
+            let screen = IkSettings {
                 iterations: o.screening,
                 screening: 0,
                 ..*o
@@ -3822,7 +3822,7 @@ impl Backend for GpuBackend {
                     kept_held.extend_from_slice(&batch.held[idx * n..(idx + 1) * n]);
                 }
             }
-            let finish = IkOptions {
+            let finish = IkSettings {
                 iterations: o.iterations - o.screening,
                 screening: 0,
                 ..*o
@@ -3841,7 +3841,7 @@ impl Backend for GpuBackend {
             return Ok(errors);
         }
         let mut errors = Vec::with_capacity(batch.item_world.len());
-        // Seeds are chosen among a problem's (`IkOptions::screens`), so a chunk then holds whole
+        // Seeds are chosen among a problem's (`IkSettings::screens`), so a chunk then holds whole
         // problems unless every problem is frozen and takes no steps.
         let all_frozen = !batch.frozen.is_empty() && batch.frozen.iter().all(|&f| f);
         let chunk = if o.screens() && !all_frozen {
@@ -3883,7 +3883,7 @@ impl Backend for GpuBackend {
         item_world: &[WorldId],
         item_region: &[Option<Arc<Region>>],
         paths: &mut JointPaths,
-        o: &PlanOptions,
+        o: &PlanSettings,
         deadline: Option<Instant>,
     ) -> Result<()> {
         let worlds: &GpuWorlds = worlds.prepared();
@@ -4226,7 +4226,7 @@ fn transform_steps<'a>(
 }
 
 /// Floats of L-BFGS state per path; must match `lbfgs_stride` in kernels.wgsl.
-fn lbfgs_stride(points: usize, n: usize, o: &PlanOptions) -> usize {
+fn lbfgs_stride(points: usize, n: usize, o: &PlanSettings) -> usize {
     trajopt::path_state(points, n, o).expect("`Device::trajopt` checked that a path's state fits")
 }
 
@@ -4239,7 +4239,7 @@ impl GpuBackend {
         batch: IkBatch<'_>,
         (seeds, first): (usize, usize),
         q: &mut [f32],
-        o: &IkOptions,
+        o: &IkSettings,
         results: &mut Vec<[f32; 4]>,
     ) -> Result<()> {
         let items = batch.item_world.len();
@@ -4561,7 +4561,7 @@ impl GpuBackend {
             // Every stepping seed's screening (with the companion zero-step pass for frozen items
             // on a mixed chunk); then each stepping seed finds its place among its problem's, from
             // the errors and clearances; then those chosen take the other steps. The choice counts
-            // collisions where the steps push away from them (`IkOptions::pushes` on a robot with
+            // collisions where the steps push away from them (`IkSettings::pushes` on a robot with
             // spheres): elsewhere the kernel leaves the clearances unread, which a small call's
             // buffer still has from the call before, and all are found at the end when the robot
             // has spheres.
@@ -4671,7 +4671,7 @@ impl GpuBackend {
         item_world: &[WorldId],
         item_region: &[Option<Arc<Region>>],
         traj: &mut [f32],
-        o: &PlanOptions,
+        o: &PlanSettings,
         deadline: Option<Instant>,
     ) -> Result<()> {
         let items = item_world.len();
@@ -5716,11 +5716,11 @@ fn f() {
             crate::IkProblem::new(robot.ee_pose(&q0, Hand(0))),
             crate::IkProblem::new(robot.ee_pose(&q1, Hand(0))),
         ];
-        let o = IkOptions {
+        let o = crate::IkOptions {
             seeds,
-            ..IkOptions::default()
+            ..crate::IkOptions::default()
         };
-        assert!(o.screens());
+        assert!(o.settings().screens());
         let expected =
             crate::solve_ik(&full_dev, &w_full, &problems, &o).expect("full GPU solve_ik");
         let got = crate::solve_ik(&tight_dev, &w_tight, &problems, &o).expect("tight GPU solve_ik");

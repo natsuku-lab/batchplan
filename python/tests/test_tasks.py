@@ -20,13 +20,13 @@ def scene(*more: bp.Obstacle) -> bp.World:
 
 
 def box_grasps(robot: bp.Robot) -> list[bp.Pose]:
-    options = bp.ShapeGraspOptions(tip=robot.tip(0), floor=0.005)
+    options = bp.ShapeGraspOptions(floor=0.005)
     return bp.grasps(scene()[BOX], gripper_of(robot), options)
 
 
 def test_grasps_and_place_poses_follow_their_options(tasks_robot):
     box, gripper = scene()[BOX], gripper_of(tasks_robot)
-    floored = bp.grasps(box, gripper, bp.ShapeGraspOptions(tip=0.0, floor=0.005))
+    floored = bp.grasps(box, gripper, bp.ShapeGraspOptions(floor=0.005))
     assert 0 < len(floored) < len(bp.grasps(box, gripper)), "a floor leaves out grasps from below"
     can = bp.Obstacle.cylinder((0.0, 0.0, 0.05), 0.03, 0.05)
     assert len(bp.place_poses(can, bp.Pose((0.4, 0.0, 0.05)), 6)) == 6
@@ -127,7 +127,7 @@ def test_a_task_no_grasp_gets_through_says_where_each_stopped(tasks_robot):
     device = bp.Device.cpu(tasks_robot)
     far = bp.Obstacle.cuboid((2.0, 0.0, HALF[2]), HALF)
     worlds = device.upload([bp.World([scene()[TABLE], far])])
-    options = bp.ShapeGraspOptions(tip=tasks_robot.tip(0), floor=0.005)
+    options = bp.ShapeGraspOptions(floor=0.005)
     grasps = bp.grasps(far, gripper_of(tasks_robot), options)
     failure = bp.pick(device, worlds, [bp.Pick(0, tasks_robot.default_q, 1, grasps)])[0]
     assert isinstance(failure, bp.TaskFailure)

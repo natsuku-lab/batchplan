@@ -313,8 +313,8 @@ fn from_nearest(
     let worlds = device.upload(&[touching, without])?;
     let placed = thing.world[thing.object].pose;
     let along = ToolPathOptions {
-        precision: o.tool_path.precision / 2.0,
-        ..o.tool_path.clone()
+        precision: ToolPathOptions::default().precision / 2.0,
+        ..ToolPathOptions::default()
     };
     // The grips by where they lock the fingers, each lot on the robot relocked so.
     let mut lots: Vec<(HashMap<String, f32>, Vec<usize>)> = vec![];

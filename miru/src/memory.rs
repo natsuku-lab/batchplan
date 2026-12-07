@@ -382,7 +382,7 @@ impl Memory {
             marks: vec![],
             corners: [lower, upper],
             acted: false,
-            padding: IkOptions::default().collision.margin + largest,
+            padding: IkOptions::COLLISION_MARGIN + largest,
         })
     }
 
@@ -960,8 +960,8 @@ impl Memory {
     /// 3. What the map holds outside every room an object takes up, as one grid with never-seen
     ///    space free, where it holds anything there.
     ///
-    /// A part reaches past its object's room by the collision margin of batchplan's
-    /// `IkOptions::default()` and the robot's largest sphere: as far as a grid must be exact
+    /// A part reaches past its object's room by batchplan's `IkOptions::COLLISION_MARGIN` and the
+    /// robot's largest sphere: as far as a grid must be exact
     /// (batchplan's `docs/perception.md`, "Padding"). An id in `into` that no object has, a
     /// configuration of `at` that is not one of the robot's, and a pose of `reach` of a hand the
     /// robot has not or that is no number are an `Error::Input`.
@@ -1319,7 +1319,7 @@ impl Kept {
     /// Object `id`'s readings over the look's views as one surface, for its grasps and rests
     /// (`grasps_on`, `rests_on`): each camera's filtered depth, a point for each reading off the
     /// robot, those the look's labels give the object flagged as its, each with the normal of a
-    /// fingertip's patch about it (`SurfaceGraspOptions::default().contact`), the views joined
+    /// fingertip's patch about it (`SurfaceGraspOptions::CONTACT`), the views joined
     /// (`Surface::from_depth`, `Surface::join`). On `device`'s threads. None where no label of the
     /// look names the object: an id the look has not, or one it kept unseen.
     pub fn surface(&self, device: &Device, id: u32) -> Result<Option<Surface>> {
@@ -1341,7 +1341,7 @@ impl Kept {
         if !self.scene.labels.iter().flatten().any(named) {
             return Ok(None);
         }
-        let radius = SurfaceGraspOptions::default().contact;
+        let radius = SurfaceGraspOptions::CONTACT;
         let mut joined: Option<Surface> = None;
         for (view, labels) in self.views.iter().zip(&self.scene.labels) {
             let flags: Vec<bool> = labels.iter().map(named).collect();
@@ -1373,7 +1373,7 @@ impl Kept {
     ///
     /// Each camera's filtered depth, a point for each reading in reach off the robot and what
     /// its hands hold, each with the normal of a fingertip's patch about it
-    /// (`SurfaceGraspOptions::default().contact`), the views joined. On `device`'s threads. None
+    /// (`SurfaceGraspOptions::CONTACT`), the views joined. On `device`'s threads. None
     /// where the look has no views; a point or a reach that is no number, or a reach that is not
     /// positive, is an `Error::Input`.
     pub fn surface_about(&self, device: &Device, at: Vec3, reach: f32) -> Result<Option<Surface>> {
@@ -1381,7 +1381,7 @@ impl Kept {
             at.is_finite() && reach.is_finite() && reach > 0.0,
             "the readings about a point within a positive reach, got {at} and {reach}"
         );
-        let radius = SurfaceGraspOptions::default().contact;
+        let radius = SurfaceGraspOptions::CONTACT;
         let mut joined: Option<Surface> = None;
         for view in &self.views {
             let image = view.image();
@@ -1411,7 +1411,7 @@ impl Kept {
     /// `q`, for `rests_on` and `falls_into` on what a hand holds as [`Kept::surface`] gives them
     /// for what stands: every point the object's (`Surface::object` empty), in the world's frame,
     /// each with the normal of a fingertip's patch about it
-    /// (`SurfaceGraspOptions::default().contact`) and where it was seen from, all moved rigidly to
+    /// (`SurfaceGraspOptions::CONTACT`) and where it was seen from, all moved rigidly to
     /// where the hold has the object with the robot at `q` (`Surface::moved`). `q` is read only
     /// through the pose of `held.hand`'s IK frame there (`Robot::ee_pose`): configurations that
     /// put that hand in one place give one surface, so one serves every start whose holding arm
@@ -1527,7 +1527,7 @@ impl Kept {
         if readings.iter().all(Vec::is_empty) {
             return Ok(None);
         }
-        let radius = SurfaceGraspOptions::default().contact;
+        let radius = SurfaceGraspOptions::CONTACT;
         let mut joined: Option<Surface> = None;
         for (view, pixels) in self.views.iter().zip(readings) {
             let mut flags = vec![false; view.depth.len()];

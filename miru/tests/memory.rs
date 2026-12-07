@@ -2669,7 +2669,7 @@ fn a_grasp_of_the_rim_separates_its_own_readings() {
         assert!(
             g.contacts
                 .iter()
-                .any(|p| part.distance(*p).value <= SurfaceGraspOptions::default().contact),
+                .any(|p| part.distance(*p).value <= SurfaceGraspOptions::CONTACT),
             "{camera}: its contact is on the selected patch"
         );
         let opposite = MIDDLE
@@ -3260,9 +3260,13 @@ fn gripping_the_knob_leaves_the_panel_and_dial_in_collision() {
             .grip_worlds(&device, &Step::default(), &gripper, id)
             .unwrap();
         let grips = gs.iter().filter(|g| {
-            g.contacts
-                .iter()
-                .any(|p| (*p - bar).abs().cmple(half + options.contact).all() && p.z > bar.z)
+            g.contacts.iter().any(|p| {
+                (*p - bar)
+                    .abs()
+                    .cmple(half + SurfaceGraspOptions::CONTACT)
+                    .all()
+                    && p.z > bar.z
+            })
         });
         let split = grips
             .filter_map(|g| prepared.project(g).unwrap())

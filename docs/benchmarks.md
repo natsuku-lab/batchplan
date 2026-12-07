@@ -26,7 +26,7 @@ One robot model for every planner, one checker for every output, one machine, pl
 
 | Planner | Version | Timed per query | Defaults | Matched |
 |---|---|---|---|---|
-| batchplan | ef619b1 | `plan` on its scene: straight line or RRT-Connect, simplification, a B-spline; for trajectories, also `Trajectory::try_new` and sampling at 100 Hz | `PlanOptions::default()` | No clearance |
+| batchplan | ef619b1 | `plan` on its scene: straight line or RRT-Connect, simplification, a B-spline; for trajectories, also `Trajectory::time` and sampling at 100 Hz | `PlanOptions::default()` | No clearance |
 | [VAMP](https://github.com/KavrakiLab/vamp) | 0.6.4, C++, `-O3 -march=native` | Building the scene, RRT-Connect (1 rad steps), simplification | 100,000 samples | 10,000 samples |
 | [OMPL](https://ompl.kavrakilab.org) | 1.7.0, C++, with VAMP's state checks | `RRTConnect`, `simplifySolution` | Edges checked every 1% of the space's extent | Every 1/32 rad |
 | [RoboPlan](https://github.com/open-planning/roboplan) | 0.7.0, Python, Coal | Its scene, RRT-Connect, shortcutting; for trajectories, TOPP-RA in each of its four modes | Edge steps of 0.05 rad, 100,000 nodes | 1/32 rad |
@@ -227,19 +227,19 @@ The counts are the same on both devices of each machine and on every run, but at
 
 ## Grasps of a surface
 
-`examples/surface_grasps.rs` finds the grasps of what cameras see (`grasps_on`) for the Panda's hand of 22 spheres, open 8 cm, with `first_touch: false` (and with it where a cell says so), on the M4 Pro's 14 threads, the quickest of five calls (of three for the 64 bowls), the least of twelve runs of the one-unit build in two sessions on 2026-11-26 (one on battery, one on the charger, which agreed), at a load of 2.9 to 11.6:
+`examples/surface_grasps.rs` finds the grasps of what cameras see (`grasps_on`) for the Panda's hand of 22 spheres, open 8 cm, on the M4 Pro's 14 threads, the quickest of five calls (of three for the 64 bowls), the least of twelve runs of the one-unit build in two sessions on 2026-11-26 (one on battery, one on the charger, which agreed), at a load of 2.9 to 11.6:
 
 | | Points | Grasps | Time |
 |---|---|---|---|
-| A bowl 11 cm across with a wall 8 mm thick, as points 2 mm apart with their normals | 9,201 | 1,980, all across its wall | 6.2 ms, and as long with `first_touch` within the runs' spread |
-| A box on a table in two 640×480 depth images | 593,920, 12,492 of them the box's | 686 | 2.7 ms to read both images, 14.1 ms to grasp; 14.8 ms with `first_touch` |
+| A bowl 11 cm across with a wall 8 mm thick, as points 2 mm apart with their normals | 9,201 | 1,980, all across its wall | 6.2 ms |
+| A box on a table in two 640×480 depth images | 593,920, 12,492 of them the box's | 686 | 2.7 ms to read both images, 14.8 ms to grasp |
 | LIBERO's bowl, its wall 3 mm thick and flared, seen from 40 cm above in one 640×480 depth image (focal length 313 pixels), its outer wall nowhere | 307,200, 6,728 of them the bowl's | none without a shell (`shell: None`); with a `shell` of 1.5 cm 1,132, 5.5 to 14.5 mm wide (5.5 to 11.5 mm at its rim) | 6.8 ms with the shell |
 | That bowl 4 cm from a wall twice as tall, seen the same way | 307,200 | 654 with the shell; 698 where the fingers may come in narrower (`narrow`), every one narrower, down to 1.5 cm beside the wall | 6.3 ms with the shell, 8.2 ms with both |
-| 64 such bowls in one call | 588,864 | 126,720 | 207 ms, 3.2 ms a bowl; 217 ms with `first_touch` |
+| 64 such bowls in one call | 588,864 | 126,720 | 217 ms, 3.4 ms a bowl |
 
 Nearly all of it is the hand's check: each of a bowl's 673 pairs of patches from 16 directions, 22 spheres swept 10 cm against the points near them.
 
-`first_touch`, on by default, sweeps each finger of each grasp over the object's patches; the example times the bowl, the box and the 64 bowls with it (its lines `with first_touch`) and with it turned off for the comparison. On the Ryzen AI Max+ 395 on one thread (the example built with `Device::cpu_threads(&robot, 1)`), the quickest of six runs, the machine's load between 4 and 15: the 64 bowls take 2.67 s with it against 2.51 s without (6 percent more), the bowl 41.7 ms against 39.2 (6 percent), the box 71.8 ms against 71.5 (under 1 percent).
+Each finger of each grasp is swept over the object's patches, to put first within each turn the grasps whose fingers meet the object first at their patches ([what comes back](grasps.md#what-comes-back)). Its cost was measured while the sweep could be left out, on the Ryzen AI Max+ 395 on one thread (the example built with `Device::cpu_threads(&robot, 1)`), the quickest of six runs, the machine's load between 4 and 15: the 64 bowls take 2.67 s with it against 2.51 s without (6 percent more), the bowl 41.7 ms against 39.2 (6 percent), the box 71.8 ms against 71.5 (under 1 percent). The two rows of LIBERO's bowl were timed without it, and it gives them the same grasps: timed again the same way on 2026-12-07, `8c94af7` without it against the change that made it a constant, at a load of 3 to 27, LIBERO's bowl takes 34.5 ms with it against 34.9 without, and beside the wall 28.9 ms against 29.1 with the fingers open and 48.3 against 47.5 where they may come in narrower, within the runs' spread.
 
 ## Rests on a surface
 
@@ -250,7 +250,7 @@ Nearly all of it is the hand's check: each of a bowl's 673 pairs of patches from
 | A box 4 by 6 by 5 cm on a table 60 cm square among three blocks, in two 640×480 depth images | 392,708, 359,217 of them the table's | 23,616 | 54.2 ms | 507 ms |
 | A can in a basket 20 cm square, seen from above | 99,225 | 1,952, on its floor | 2.3 ms | 10.9 ms |
 | That can let go over that basket to fall in (`falls_into`) | 99,225 | 1,152 places to let go at | 1.2 ms | 1.3 ms |
-| A box of cream cheese 8.3 by 4.2 by 1.9 cm let go over a bowl 11.2 cm across that it barely fits (`falls_into` with `look_closer`) | 2,821 | none at the spots; 52 places looking closer, the first over the bowl's axis | 0.3 ms | 1.0 ms |
+| A box of cream cheese 8.3 by 4.2 by 1.9 cm let go over a bowl 11.2 cm across that it barely fits (`falls_into`, looking closer) | 2,821 | none at the spots; 52 places looking closer, the first over the bowl's axis | 0.3 ms | 1.0 ms |
 | A tray 12 by 6 cm across two bars 2 cm thick, 8 cm apart | 9,362 | 822 | 16.9 ms | 163 ms |
 | A can 6.6 cm across laid along those bars, rolling in between them | 9,362 | 60, both ways round for each centimeter along them | 5.6 ms | 51.4 ms |
 | A bottle 16 cm long laid flat on a rack sloping 30° against the lip at its foot, spots 2 mm apart at the one turn that lies flat | 10,117 | 150, all against the lip | 44.1 ms | 450 ms |
@@ -258,7 +258,7 @@ Nearly all of it is the hand's check: each of a bowl's 673 pairs of patches from
 | That bottle against the lip with a top 1 cm wide | 11,023 | 224, all against the lip | 0.6 ms | 2.1 ms |
 | 64 boxes of as many heights on that table in one call | 392,708 | 1,511,244 | 3.10 s, 48.4 ms a box | 32.5 s |
 
-The table is read once for the 64 boxes. A flat bottom on a flat top is judged in closed form; the tray and the bottle touch two stretches of support that push different ways, which takes a balance of forces per pose and most of their time. The default options [look closer](placing.md#rests-on-what-cameras-see) (`look_closer`), with no `near` given, only where the spots find nothing, and of the scenes in the table only the bowl does: each other has rests or falls, but for the bare lip, where the bottle nowhere nearly rests. Over the bowl the spots find no fall, so it looks closer about the spot where the box lands the deepest under the rim. `scripts/validate_rests.py` lets go of up to 250 rests of each scene in MuJoCo, on the support as a height field: all stay on the table, in the basket and between the bars, 249 of 250 trays across the bars, 148 of 150 bottles laid on the rack, the others at the very end of the support, and 224 of 224 upright bottles against the lip with a top. It lets go of falls too, each for as long as its middle takes to drop to the lowest of the support and then a rest's second, and a fall stays in where its middle then lies under the rim, over the support, moving and turning no more in a second than a rest may in all: 250 of the 250 it tries of the can's 1,152 over the basket, and 52 of 52 of the box over the bowl. Rests come at every turn; those of a turn that sets the shape down as an earlier one does are copied from it, not found again. A can or capsule on its side that is not held where it is set down is rolled to where it lies lowest, eleven more set-downs for that spot and a second reading of its contacts, so one laid where it has no rest anywhere, as on a flat top, costs the most.
+The table is read once for the 64 boxes. A flat bottom on a flat top is judged in closed form; the tray and the bottle touch two stretches of support that push different ways, which takes a balance of forces per pose and most of their time. Rests and falls [look closer](placing.md#rests-on-what-cameras-see), with no `near` given, only where the spots find nothing, and of the scenes in the table only the bowl does: each other has rests or falls, but for the bare lip, where the bottle nowhere nearly rests. Over the bowl the spots find no fall, so it looks closer about the spot where the box lands the deepest under the rim. `scripts/validate_rests.py` lets go of up to 250 rests of each scene in MuJoCo, on the support as a height field: all stay on the table, in the basket and between the bars, 249 of 250 trays across the bars, 148 of 150 bottles laid on the rack, the others at the very end of the support, and 224 of 224 upright bottles against the lip with a top. It lets go of falls too, each for as long as its middle takes to drop to the lowest of the support and then a rest's second, and a fall stays in where its middle then lies under the rim, over the support, moving and turning no more in a second than a rest may in all: 250 of the 250 it tries of the can's 1,152 over the basket, and 52 of 52 of the box over the bowl. Rests come at every turn; those of a turn that sets the shape down as an earlier one does are copied from it, not found again. A can or capsule on its side that is not held where it is set down is rolled to where it lies lowest, eleven more set-downs for that spot and a second reading of its contacts, so one laid where it has no rest anywhere, as on a flat top, costs the most.
 
 ## Perception
 
@@ -342,7 +342,7 @@ cannot improve duration under the jerk limit.
 ## Replanning while moving
 
 `examples/timing.rs` replans Panda motions from halfway along their paths, with nonzero joint
-velocities, using `Trajectory::moving`. In three alternating Ryzen runs, the timing change in
+velocities, timing them from those (`Timing::start`). In three alternating Ryzen runs, the timing change in
 [008bc10](https://github.com/natsuku-lab/batchplan/commit/008bc10) reduced mean duration from 12.93 s to
 3.76 s on 61 replans. Timing each path on one thread cost 1,160 µs instead of 735 µs.
 
@@ -491,7 +491,7 @@ cargo run --release --example timing -- --payload 3
 The share of steps with a servo at its PWM limit is in brackets; at 7.4 V none were. On the Ryzen, at 9d49051.
 
 - **Speed, not jerk, sets how far the arm lags.** At about the same duration, a quarter of the jerk limit tracks no better than a slower speed or acceleration.
-- **At 5 V the SO-101 cannot keep up with its limits at full speed.** Its servos sit at the PWM limit on 7.4% of steps, and the worst motion lags 58°; at 0.75 of the speed, 0.8% and 29°. `Trajectory::try_new`'s speed scale, or `RobotOptions::velocity_scale`, slows it.
+- **At 5 V the SO-101 cannot keep up with its limits at full speed.** Its servos sit at the PWM limit on 7.4% of steps, and the worst motion lags 58°; at 0.75 of the speed, 0.8% and 29°. `Timing::speed_scale`, or `RobotOptions::velocity_scale`, slows it.
 - **[Joined](#joining-motions) pick-like sequences track as their motions do one after another:** 16.2° against 16.6° at 5 V, joined within 5 cm, finishing 8% sooner.
 
 ## Bimanual handovers
@@ -526,7 +526,7 @@ These settings are part of the measured workload.
 
 Planning runs on spheres. `benchmark --meshes` checks each successful plan against the meshes with [`MeshModel`](robots.md#checking-against-meshes), at 4× the planner's validation density.
 
-cuRobo's hand-tuned Panda spheres leave parts of its meshes uncovered, by up to 18 mm on `panda_link5`, so a path that only just clears the spheres can graze an obstacle on the meshes. That is why plans keep a [clearance](planning.md#planning-a-path) away from their ends, wider while searching than while shortcutting. On the Ryzen's CPU device, one run each on 2026-11-29 at 01d4f77, at a load of 16 to 30 (the runs' own threads included):
+cuRobo's hand-tuned Panda spheres leave parts of its meshes uncovered, by up to 18 mm on `panda_link5`, so a path that only just clears the spheres can graze an obstacle on the meshes. That is why plans keep a [clearance](planning.md#planning-a-path) away from their ends, wider while searching than while shortcutting (`PlanOptions::clearance`, which searches keep one and a half times of). On the Ryzen's CPU device, one run each on 2026-11-29 at 01d4f77, with the two clearances set apart as the options then allowed, at a load of 16 to 30 (the runs' own threads included):
 
 | Clearance, searching / shortcutting | Plan | Clear on the meshes | Path length (median) | Planning, problems/s |
 |---|---|---|---|---|
@@ -649,7 +649,7 @@ cargo run --release -p batchplan-data --features lerobot --example handover -- 1
 # The 2,600 problems on every device (downloads robometrics' YAML and VAMP's Panda spheres at pinned commits, with checksums)
 scripts/fetch_benchmark.sh
 cargo run --release --example benchmark                # the table's timings; with --meshes, its mesh column
-cargo run --release --example benchmark -- --meshes    # --clearance M (or --search-clearance, --shortcut-clearance), --passes N, --no-straighten, --optimize S, --rrt-seed N, --spheres curobo|vamp|fitted, --device gpu|cpu
+cargo run --release --example benchmark -- --meshes    # --clearance M, --optimize S, --rng-seed N, --spheres curobo|vamp|fitted, --device gpu|cpu
 
 # The gripper kept upright past a pillar, and kept inside the zone too
 cargo run --release --example constraints -- 64 5

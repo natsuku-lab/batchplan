@@ -18,8 +18,8 @@ use anyhow::{Result, ensure};
 use batchplan::glam::Vec3;
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionModel, Device, Hand, JoinOptions, PlanOptions, PlanProblem, Pose, Robot, RobotOptions,
-    Sequence, ToolPath, ToolPathOptions, Trajectory, World, WorldId,
+    CollisionModel, Device, Hand, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, Sequence,
+    Timing, ToolPath, ToolPathOptions, Trajectory, World, WorldId,
 };
 
 /// Blend radii tried (meters).
@@ -58,7 +58,7 @@ fn arm(name: &str) -> Result<(Robot, f32)> {
 fn duration(robot: &Robot, paths: &[Vec<f32>]) -> Result<f32> {
     let mut total = 0.0;
     for path in paths {
-        total += Trajectory::try_new(robot, path, 1.0)?.duration();
+        total += Trajectory::time(robot, path, &Timing::default())?.duration();
     }
     Ok(total)
 }
@@ -142,7 +142,7 @@ fn main() -> Result<()> {
             })
             .collect();
         let start = Instant::now();
-        let joined = batchplan::join(&device, &worlds, &joining, &JoinOptions::default())?;
+        let joined = batchplan::join(&device, &worlds, &joining)?;
         let took = start.elapsed().as_secs_f64() * 1e3;
         let mut saved: Vec<f32> = joined
             .iter()

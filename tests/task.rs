@@ -11,12 +11,12 @@ use std::sync::LazyLock;
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CandidateStop, CollisionModel, CollisionWeights, Contact, Device, Error, Gripper,
+    CandidateStop, CollisionModel, CollisionWeights, Contact, Device, Error, Frame, Gripper,
     GripperCalibration, Hand, HandConstraint, Held, Hold, IkFailure, IkOptions, IkProblem,
     Inertial, Obstacle, ObstacleId, Pick, Place, Pose, Pull, Release, Robot, RobotOptions,
     RobotPart, SdfGrid, Shape, ShapeGraspOptions, Surface, SurfaceGraspOptions, TaskFailure,
-    TaskOptions, TaskPlan, TaskStep, ToolPathStop, TorqueOptions, Touch, Trajectory, World,
-    WorldId, WorldPart, Worlds,
+    TaskOptions, TaskPlan, TaskStep, ToolPathOptions, ToolPathStop, TorqueOptions, Touch,
+    Trajectory, World, WorldId, WorldPart, Worlds,
 };
 use glam::{Mat3, Quat, Vec3};
 
@@ -96,7 +96,7 @@ fn check_pick(robot: &Robot, start: &[f32], plan: &TaskPlan, at: Pose, lift: Vec
     let first = |t: &Trajectory| t.control_points[..n].to_vec();
     let last = |t: &Trajectory| t.control_points[t.control_points.len() - n..].to_vec();
     for t in plan.motions() {
-        t.check(robot).unwrap();
+        t.check(robot, None).unwrap();
     }
     assert_eq!(first(transit(plan)), start);
     assert_eq!(last(transit(plan)), plan.begin());
@@ -207,32 +207,43 @@ fn the_quickest_grasp_that_gets_through_wins() {
     }
 }
 
-/// A slide's hand stays 5 mm clear of a ball at the grasp, inside the collision margin.
+/// Two slides raise the hand, and the lower one's link stops 2 mm under a shelf at the grasp,
+/// inside the collision margin: the push away from the shelf lowers that link and raises the upper
+/// slide to its limit, which leaves the hand short. Without the push the grasp is free. The hand
+/// stays 5 mm clear of a ball at the grasp.
 #[test]
 fn a_pick_uses_the_free_grasp_found_without_the_push() {
     let robot = Robot::from_urdf(
-        r#"<robot name="slide"><link name="base"/><link name="hand"/>
-          <joint name="slide" type="prismatic"><parent link="base"/><child link="hand"/>
+        r#"<robot name="slides"><link name="base"/><link name="lower"/><link name="hand"/>
+          <joint name="lower" type="prismatic"><parent link="base"/><child link="lower"/>
             <axis xyz="0 0 1"/><limit lower="-0.02" upper="0" velocity="1" effort="1"/></joint>
+          <joint name="upper" type="prismatic"><parent link="lower"/><child link="hand"/>
+            <origin xyz="0 0 0.05"/><axis xyz="0 0 1"/>
+            <limit lower="-0.02" upper="0" velocity="1" effort="1"/></joint>
         </robot>"#,
         &RobotOptions {
             collision_model: Some(CollisionModel {
-                spheres: [("hand".into(), vec![[0.0, 0.0, 0.0, 0.01]])].into(),
+                spheres: [
+                    ("lower".into(), vec![[-0.05, 0.0, 0.0, 0.01]]),
+                    ("hand".into(), vec![[0.0, 0.0, 0.0, 0.01]]),
+                ]
+                .into(),
                 ..CollisionModel::default()
             }),
             ..RobotOptions::default()
         },
     )
     .unwrap();
-    let at = robot.ee_pose(&[0.0], Hand(0));
+    let at = robot.ee_pose(&[-0.005, -0.005], Hand(0));
     let task = Pick {
         approach: 0.016,
         lift: -0.012 * Vec3::Z,
-        ..Pick::new(vec![-0.02], ObstacleId(0), vec![Pose::IDENTITY])
+        ..Pick::new(vec![-0.02, -0.02], ObstacleId(0), vec![Pose::IDENTITY])
     };
     let world = World::new(vec![
         Obstacle::sphere(at.position, 0.003),
         Obstacle::sphere(at.position + 0.025 * Vec3::Z, 0.01),
+        Obstacle::sphere(Vec3::new(-0.05, 0.0, 0.017), 0.01),
     ]);
     let mut touching = world.clone();
     touching[ObstacleId(0)]
@@ -241,14 +252,14 @@ fn a_pick_uses_the_free_grasp_found_without_the_push() {
     let o = TaskOptions {
         ik: IkOptions {
             seeds: 1,
-            damping: 0.5,
-            collision: CollisionWeights {
-                margin: 0.1,
-                ..IkOptions::default().collision
-            },
             ..IkOptions::default()
         },
         ..TaskOptions::default()
+    };
+    // Clearances exact out to 1 cm, past the 2 mm the test reads.
+    let near = CollisionWeights {
+        margin: IkOptions::COLLISION_MARGIN,
+        ..CollisionWeights::NONE
     };
     for device in common::devices(&robot) {
         let worlds = device.upload(std::slice::from_ref(&touching)).unwrap();
@@ -257,20 +268,22 @@ fn a_pick_uses_the_free_grasp_found_without_the_push() {
             ..IkProblem::new(at)
         }];
         let solved = batchplan::solve_ik(&device, &worlds, &problems, &o.ik).unwrap();
+        let missed = solved.seeds(0).next().unwrap().position_error;
         assert!(
-            solved.at(0).is_none() && solved.seeds(0).next().unwrap().position_error > 0.015,
-            "the pushed seed misses by more than 15 mm"
+            solved.at(0).is_none() && missed > o.ik.position_tolerance,
+            "the pushed seed misses: {missed} m"
         );
         let reasons = batchplan::ik::failures(&device, &worlds, &problems, &solved, &o.ik).unwrap();
         let [Some(IkFailure::ReachedWithoutPush { configuration, .. })] = &reasons[..] else {
             panic!("the grasp is reached free without the push: {reasons:?}");
         };
         let clearance = device
-            .evaluate(&worlds, &[WorldId(0)], configuration, &o.ik.collision)
+            .evaluate(&worlds, &[WorldId(0)], configuration, &near)
             .unwrap();
         assert!(
-            (0.004..0.006).contains(&clearance.world_clearance[0]),
-            "5 mm clear at the grasp"
+            (0.0015..0.0025).contains(&clearance.world_clearance[0]),
+            "2 mm under the shelf at the grasp: {} m",
+            clearance.world_clearance[0]
         );
         let loaded = device.upload(std::slice::from_ref(&world)).unwrap();
         let picked = batchplan::pick(&device, &loaded, std::slice::from_ref(&task), &o).unwrap();
@@ -300,7 +313,7 @@ fn a_pick_uses_the_free_grasp_found_without_the_push() {
                     scene,
                     &vec![WorldId(0); samples.len()],
                     &samples.positions,
-                    &o.ik.collision,
+                    &near,
                 )
                 .unwrap();
             assert!(
@@ -349,8 +362,9 @@ fn a_pick_uses_the_free_grasp_found_without_the_push() {
         );
         let end = robot.ee_pose(&draw.end(), Hand(0));
         assert!(
-            end.position.distance(at.position - 0.01 * Vec3::Z) < o.tool_path.precision,
-            "the slide draws the handle 10 mm"
+            end.position.distance(at.position - 0.01 * Vec3::Z)
+                < ToolPathOptions::default().precision,
+            "the slides draw the handle 10 mm"
         );
     }
 }
@@ -404,7 +418,7 @@ const NEAR_RADIUS: f32 = 0.02;
 /// `tool_speed` (`NEAR_CAP`) held near the contact alone, or all along.
 fn capped(near: bool) -> TaskOptions {
     TaskOptions {
-        tool_speed: NEAR_CAP,
+        tool_speed: Some(NEAR_CAP),
         tool_speed_near: near.then_some(NEAR_RADIUS),
         ..TaskOptions::default()
     }
@@ -630,7 +644,7 @@ fn the_fingers_may_touch_what_they_grasp_and_the_palm_may_not() {
     let mut world = scene(vec![]);
     world[BOX] = Obstacle::cuboid(Vec3::new(0.45, 0.2, wide.z), wide);
     let plans = pick_in(&device, world, pick_from(&robot, vec![top_across()]), &o).unwrap();
-    plans[0].approach.check(&robot).unwrap();
+    plans[0].approach.check(&robot, None).unwrap();
     // A tall box held 2 cm into its top, and 5.5 cm in, deeper than the fingers reach below the
     // palm.
     let tall = Vec3::new(HALF.x, HALF.y, 0.08);
@@ -700,7 +714,7 @@ fn a_picked_box_is_set_down_where_there_is_room() {
         let back = at.position - at.rotation * Vec3::Z * task.retreat;
         assert!(backed.position.distance(back) < 2e-3, "{name}");
         for t in plan.motions() {
-            t.check(&robot).unwrap();
+            t.check(&robot, None).unwrap();
         }
         // Without the table to set it on, it cannot be let go of there.
         let unsupported = Place {
@@ -789,7 +803,7 @@ fn a_place_carries_the_box_upright() {
         let free = batchplan::place(&device, &after, &[place(vec![level], vec![])], &o);
         let free = free.unwrap();
         let loose = free[0].as_ref().unwrap();
-        transit(&plans[0]).check(&robot).unwrap();
+        transit(&plans[0]).check(&robot, None).unwrap();
         let (kept, tipping) = (
             most_tilt(&robot, transit(&plans[0])),
             most_tilt(&robot, transit(&loose[0])),
@@ -1391,28 +1405,22 @@ fn hand() -> &'static Gripper {
     &HAND
 }
 
-/// How far `o`'s fingertips reach past the frame: its `tip`, or the hand's.
-fn reach(o: &ShapeGraspOptions) -> f32 {
-    o.tip.unwrap_or_else(|| hand().tip())
-}
-
-/// The lowest of a grasp's frame and its open fingertips, [`reach`] past the frame and the hand's
+/// The lowest of a grasp's frame and its open fingertips, the hand's tip past the frame and its
 /// loaded gap apart, with `object` placed as it stands.
-fn lowest(object: &Obstacle, grasp: &Pose, o: &ShapeGraspOptions) -> f32 {
+fn lowest(object: &Obstacle, grasp: &Pose) -> f32 {
     let at = object.pose.mul_pose(*grasp);
     let (out, closing) = (at.rotation * Vec3::Z, at.rotation * Vec3::Y);
-    let open = hand().opening();
-    let fingers =
-        [1.0, -1.0].map(|side| at.position + out * reach(o) + closing * side * open / 2.0);
+    let (tip, open) = (hand().tip(), hand().opening());
+    let fingers = [1.0, -1.0].map(|side| at.position + out * tip + closing * side * open / 2.0);
     fingers.iter().map(|p| p.z).fold(at.position.z, f32::min)
 }
 
 #[test]
 fn grasps_keep_the_hand_above_the_floor_or_say_why_there_are_none() {
-    // A 2.5 cm cube on a table whose top is at z = 0, fingertips 12 mm past the frame.
+    // A 2.5 cm cube on a table whose top is at z = 0, the Panda's fingertips 12.4 mm past the
+    // frame.
     let cube = Obstacle::cuboid(Vec3::new(0.4, 0.0, 0.0125), Vec3::splat(0.0125));
     let o = ShapeGraspOptions {
-        tip: Some(0.012),
         floor: Some(0.002),
         ..ShapeGraspOptions::default()
     };
@@ -1422,7 +1430,7 @@ fn grasps_keep_the_hand_above_the_floor_or_say_why_there_are_none() {
         at.mul_pose(*g).position.z + (at.rotation * g.rotation * Vec3::Z).z * reach
     };
     let down = |g: &Pose| (at.rotation * g.rotation * Vec3::Z).z;
-    assert!(grasps.iter().all(|g| lowest(&cube, g, &o) >= 0.002 - 1e-5));
+    assert!(grasps.iter().all(|g| lowest(&cube, g) >= 0.002 - 1e-5));
     // From above, as deep as keeps the fingertips at the floor; from the sides, the full depth,
     // closing level: closing upright, the lower finger would be in the table. From below, none.
     let from_above: Vec<&Pose> = grasps.iter().filter(|g| down(g) < -0.5).collect();
@@ -1430,7 +1438,7 @@ fn grasps_keep_the_hand_above_the_floor_or_say_why_there_are_none() {
     assert!(
         from_above
             .iter()
-            .all(|g| (height(g, reach(&o)) - 0.002).abs() < 1e-5)
+            .all(|g| (height(g, hand().tip()) - 0.002).abs() < 1e-5)
     );
     let from_sides: Vec<&Pose> = grasps.iter().filter(|g| down(g).abs() < 0.5).collect();
     assert_eq!(from_sides.len(), 8);
@@ -1516,7 +1524,7 @@ fn turned_grasps_are_square_ones_turned_about_their_closing_line_over_the_floor(
                 let up = (object.pose.rotation * out).z;
                 if let Some(g) = kept.next_if(twin) {
                     twins += 1;
-                    let low = lowest(&object, g, &o);
+                    let low = lowest(&object, g);
                     assert!(
                         low >= floor - 1e-5 && low - behind * up.max(0.0) >= floor - 1e-5,
                         "{object:?}: {g:?} kept, its lowest at {low}"
@@ -1532,7 +1540,7 @@ fn turned_grasps_are_square_ones_turned_about_their_closing_line_over_the_floor(
                         .map(|sphere| (at.position + at.rotation * sphere.center).z - sphere.radius)
                         .any(|bottom| bottom < floor);
                     assert!(
-                        lowest(&object, &g, &o) < floor || palm_under,
+                        lowest(&object, &g) < floor || palm_under,
                         "{object:?}: {g:?} left out over the floor"
                     );
                 }
@@ -1594,9 +1602,8 @@ fn over_a_floor_the_open_fingers_stand_the_loaded_gap_apart() {
         Vec3::new(0.4, 0.0, 0.05),
         Quat::from_rotation_x(20f32.to_radians()),
     ));
-    let (tip, floor) = (0.01, 0.03);
+    let (tip, floor) = (gripper.tip(), 0.03);
     let o = ShapeGraspOptions {
-        tip: Some(tip),
         floor: Some(floor),
         ..ShapeGraspOptions::default()
     };
@@ -1637,52 +1644,31 @@ fn every_grasp_from_above_over_a_floor_keeps_the_overlap_in_the_object() {
             .filter(|g| (g.rotation * Vec3::Z).z < -0.5)
             .collect()
     };
-    // An 8 mm package, the fingertips at the frame: at most 8 mm of them can ever reach in, short
-    // of the 1 cm overlap, whether the floor holds the grasp less deep (5 mm) or not (2 mm).
+    // An 8 mm package, the fingertips 12.4 mm past the frame: held as deep as keeps them at the
+    // floor, at most 6 mm of them reach in, short of the 1 cm overlap.
     let flat = package(0.4, 0.0, 0.008);
     for floor in [0.002, 0.005] {
         let o = ShapeGraspOptions {
-            tip: Some(0.0),
             floor: Some(floor),
             ..ShapeGraspOptions::default()
         };
         // Over the high floor the side grasps' frames, at its middle, are below the floor too.
         let grasps = batchplan::grasps(&flat, hand(), &o).unwrap_or_default();
         assert!(from_above(&grasps).is_empty(), "floor {floor}: {grasps:?}");
-        // With a 2.5 mm overlap: from above at the full depth over the low floor, the middle, and
-        // over the high one 3 mm in, the fingertips at the floor.
-        let shallow = ShapeGraspOptions {
-            overlap: 0.0025,
-            ..o
-        };
-        let grasps = from_above(&batchplan::grasps(&flat, hand(), &shallow).unwrap());
-        let depth = if floor < 0.004 { 0.004 } else { 0.003 };
-        assert_eq!(grasps.len(), 2, "floor {floor}");
-        assert!(
-            grasps
-                .iter()
-                .all(|g| (flat.pose.mul_pose(*g).position.z - (0.008 - depth)).abs() < 1e-5),
-            "floor {floor}: {grasps:?}"
-        );
     }
-    // Fingertips 2 mm short of the frame, a 2.4 cm package and a floor at 13 mm: the frame stops
-    // at the floor, 11 mm in, and the fingers reach only 9 mm in.
-    let o = ShapeGraspOptions {
-        tip: Some(-0.002),
-        floor: Some(0.013),
+    // A frame past the fingertips, by 2 mm, a 2.6 cm package and a floor at 14.5 mm: the frame
+    // stops at the floor, 11.5 mm in, and the fingers reach only 9.5 mm in, where the fingertips
+    // alone would hold it 13 mm in, as over a floor at 13 mm, the fingers 11.
+    let past = past_the_fingertips();
+    assert!((past.tip() + 0.002).abs() < 1e-5, "{}", past.tip());
+    let tall = package(0.4, 0.0, 0.026);
+    let over = |floor: f32| ShapeGraspOptions {
+        floor: Some(floor),
         ..ShapeGraspOptions::default()
     };
-    let grasps = batchplan::grasps(&package(0.4, 0.0, 0.024), hand(), &o).unwrap_or_default();
+    let grasps = batchplan::grasps(&tall, &past, &over(0.0145)).unwrap_or_default();
     assert!(from_above(&grasps).is_empty(), "{grasps:?}");
-    let grasps = batchplan::grasps(
-        &package(0.4, 0.0, 0.024),
-        hand(),
-        &ShapeGraspOptions {
-            overlap: 0.009,
-            ..o
-        },
-    )
-    .unwrap();
+    let grasps = batchplan::grasps(&tall, &past, &over(0.013)).unwrap();
     assert_eq!(from_above(&grasps).len(), 2);
     // Tilted a hair, as a simulator or perception reports it, the package is grasped as level:
     // with the floor over its middle, nowhere.
@@ -1691,7 +1677,6 @@ fn every_grasp_from_above_over_a_floor_keeps_the_overlap_in_the_object() {
         Quat::from_rotation_y(-5e-7),
     ));
     let o = ShapeGraspOptions {
-        tip: Some(0.0124),
         floor: Some(0.01),
         ..ShapeGraspOptions::default()
     };
@@ -1755,7 +1740,7 @@ fn every_grasp_from_above_over_a_floor_keeps_the_overlap_in_the_object() {
         for g in all.iter().filter(|g| up(g) > 1e-6) {
             if kept.iter().any(|k| same(g, k)) {
                 kept_up += 1;
-                let back = lowest(&object, g, &o) - behind * up(g);
+                let back = lowest(&object, g) - behind * up(g);
                 assert!(
                     back >= floor - 1e-5,
                     "tilted {tilt} rad, {g:?} kept, its back at {back}"
@@ -1771,17 +1756,16 @@ fn every_grasp_from_above_over_a_floor_keeps_the_overlap_in_the_object() {
     }
     assert!(kept_up > 0, "the floor keeps grasps that point up a little");
     assert!(left_out > 0, "the floor leaves out grasps that point up");
-    // A package 1.85 cm tall, fingertips 2 cm past the frame and a floor 5 mm over the table: at
-    // the package's top the frame would put them 6.5 mm below the floor, and above it they reach
-    // 13.5 mm in.
-    let object = package(0.4, 0.0, 0.0185);
+    // A package 1.6 cm tall, the fingertips 12.4 mm past the frame and a floor 5 mm over the
+    // table: at the package's top the frame would put them 1.4 mm below the floor, and above it
+    // they reach 11 mm in, past the 1 cm overlap.
+    let top = 0.016;
+    let object = package(0.4, 0.0, top);
     let o = ShapeGraspOptions {
-        tip: Some(0.02),
         floor: Some(0.005),
         ..ShapeGraspOptions::default()
     };
-    let top = 0.0185;
-    assert!(top - reach(&o) < 0.005 && top - 0.005 > o.overlap);
+    assert!(top - hand().tip() < 0.005 && top - 0.005 > 0.01);
     let grasps = batchplan::grasps(&object, hand(), &o).unwrap();
     let at = object.pose;
     let height = |g: &Pose, reach: f32| {
@@ -1795,17 +1779,32 @@ fn every_grasp_from_above_over_a_floor_keeps_the_overlap_in_the_object() {
     assert!(
         above
             .iter()
-            .all(|g| (height(g, reach(&o)) - 0.005).abs() < 1e-5 && height(g, 0.0) > top)
+            .all(|g| (height(g, hand().tip()) - 0.005).abs() < 1e-5 && height(g, 0.0) > top)
     );
     assert_eq!(grasps.len(), 6, "4 from the sides, closing level");
-    // Asked to hold more of the fingers than reach in, none from above.
-    let deeper = ShapeGraspOptions {
-        overlap: top - 0.005 + 1e-3,
-        ..o
-    };
-    let grasps = batchplan::grasps(&object, hand(), &deeper).unwrap();
+    // 1.4 cm tall, the fingers reach 9 mm in, less than the overlap: none from above.
+    let lower = package(0.4, 0.0, 0.014);
+    let grasps = batchplan::grasps(&lower, hand(), &o).unwrap();
     assert!(grasps.iter().all(|g| down(g) > -0.5), "{grasps:?}");
     assert_eq!(grasps.len(), 4);
+}
+
+/// The Panda's hand, its pads 8 cm apart, with its IK frame 1.44 cm past the Panda's along its
+/// fingers: its fingertips 2 mm short of the frame.
+fn past_the_fingertips() -> Gripper {
+    let frame = Frame::new(
+        "past",
+        "ee_link",
+        Pose::new(Vec3::Z * 0.0144, Quat::IDENTITY),
+    );
+    let options = RobotOptions {
+        ee_links: vec!["past".into()],
+        frames: vec![frame],
+        ..common::panda_options()
+    };
+    let robot = Robot::load(common::asset("franka/franka_panda.urdf"), &options).unwrap();
+    let calibration = GripperCalibration::new(0.08, 0.0, HashMap::new());
+    robot.gripper(Hand(0), &calibration).unwrap()
 }
 
 /// A package and a small cube lower than the fingertips reach past the frame: grasped deep from
@@ -1816,14 +1815,13 @@ fn a_flat_package_on_a_table_is_picked_from_above_by_its_top() {
     let (tip, floor, top) = (robot.tip(Hand(0)), 0.005, 0.016);
     let object = package(0.45, 0.1, top);
     let o = ShapeGraspOptions {
-        tip: Some(tip),
         floor: Some(floor),
         ..ShapeGraspOptions::default()
     };
     // Lower than the fingertips reach past the frame and the floor, but taller than the floor and
-    // the overlap.
+    // the 1 cm overlap.
     assert!(
-        top < tip + floor && top - floor > o.overlap,
+        top < tip + floor && top - floor > 0.01,
         "the fingertips reach {tip} m past the frame"
     );
     let (from_above, from_sides): (Vec<Pose>, Vec<Pose>) = batchplan::grasps(&object, hand(), &o)
@@ -1906,18 +1904,17 @@ fn a_bar_over_a_plate_is_gripped_tilted_with_the_open_fingers_kept_off_the_plate
     // A bar 1 cm in radius lying along y, its top 3.7 cm over the plate, as a drawer's handle out
     // of its front. Tilted about the bar, an open finger swings down toward the plate.
     let robot = common::panda().unwrap();
-    let (tip, floor) = (robot.tip(Hand(0)), 0.005);
+    let floor = 0.005;
     let middle = Vec3::new(0.5, 0.1, 0.027);
     let bar = Obstacle::cylinder(middle, 0.01, 0.06)
         .placed(Pose::new(middle, Quat::from_rotation_x(PI / 2.0)));
     let o = ShapeGraspOptions {
-        tip: Some(tip),
         floor: Some(floor),
         turns: 16,
         ..ShapeGraspOptions::default()
     };
     let grasps = batchplan::grasps(&bar, hand(), &o).unwrap();
-    assert!(grasps.iter().all(|g| lowest(&bar, g, &o) >= floor - 1e-5));
+    assert!(grasps.iter().all(|g| lowest(&bar, g) >= floor - 1e-5));
     let down = |g: &Pose| (bar.pose.rotation * g.rotation * Vec3::Z).z;
     let tilted: Vec<Pose> = grasps
         .iter()
@@ -1929,7 +1926,7 @@ fn a_bar_over_a_plate_is_gripped_tilted_with_the_open_fingers_kept_off_the_plate
     assert!(
         tilted
             .iter()
-            .all(|g| (lowest(&bar, g, &o) - floor).abs() < 1e-5)
+            .all(|g| (lowest(&bar, g) - floor).abs() < 1e-5)
     );
     let world = World::new(vec![scene(vec![])[TABLE].clone(), bar]);
     for device in common::devices(&robot) {
@@ -2920,7 +2917,7 @@ fn a_place_lets_go_as_wide_as_it_has_room_to() {
         );
         assert_eq!(plan.opening, Some(first));
         for t in plan.motions() {
-            t.check(&robot).unwrap();
+            t.check(&robot, None).unwrap();
         }
         assert_eq!(
             plan.approach.control_points[plan.approach.control_points.len() - n..],
@@ -3222,7 +3219,7 @@ fn an_object_of_two_shapes_is_gripped_across_them_and_set_down_whole() {
 }
 
 #[test]
-fn a_pick_can_fit_its_carried_cylinder_beside_a_wall() {
+fn a_pick_checks_its_carried_cylinder_against_a_wall_beside_it() {
     let robot = common::panda().unwrap();
     let device = Device::cpu_threads(&robot, 4).unwrap();
     let center = Vec3::new(0.45, 0.2, 0.023);
@@ -3235,28 +3232,20 @@ fn a_pick_can_fit_its_carried_cylinder_beside_a_wall() {
             Vec3::new(0.005, 0.09, 0.055),
         )
     };
-    let side = w.add(wall(0.0035));
+    let side = w.add(wall(0.01));
     let grasp = Pose::new(Vec3::new(-0.03, 0.0, 0.022), top_across().rotation);
     let task = pick_from(&robot, vec![grasp]);
-    let ordinary = TaskOptions::default();
-    let f = pick_in(&device, w.clone(), task.clone(), &ordinary).unwrap_err();
-    assert_eq!(f.candidates[0].step, TaskStep::Depart);
-    let precise = TaskOptions {
-        held_spheres: batchplan::SphereOptions {
-            budget: Some(256),
-            tolerance: 0.001,
-            ..Default::default()
-        },
-        ..ordinary
-    };
-    let plans = pick_in(&device, w.clone(), task.clone(), &precise)
-        .expect("the finer cylinder clears the wall");
+    let o = TaskOptions::default();
+    // A centimeter off, the cylinder clears the wall, its spheres reaching up to 5 mm past it.
+    let plans =
+        pick_in(&device, w.clone(), task.clone(), &o).expect("the cylinder clears the wall");
     assert_eq!(
         plans[0].held.as_ref().unwrap().spheres,
-        precise.held_spheres
+        batchplan::SphereOptions::default()
     );
-    w[side] = wall(-0.0035);
-    let failure = pick_in(&device, w, task, &precise).unwrap_err();
+    // 3.5 mm off, they are in the wall as it is lifted.
+    w[side] = wall(0.0035);
+    let failure = pick_in(&device, w, task, &o).unwrap_err();
     assert_eq!(failure.candidates[0].step, TaskStep::Depart);
     assert!(common::collided(failure.candidates[0].why.as_ref()).iter().any(|contact|
         matches!(contact, Contact::World { part: RobotPart::Held(Hand(0)), against, .. } if *against == WorldPart::Obstacle(side))

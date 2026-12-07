@@ -19,8 +19,8 @@ use anyhow::Result;
 use batchplan::glam::Vec3;
 use batchplan::rng::Rng;
 use batchplan::{
-    Device, Hand, HandConstraint, PlanOptions, PlanProblem, PlanResult, Pose, Robot, Trajectory,
-    Worlds,
+    Device, Hand, HandConstraint, PlanOptions, PlanProblem, PlanResult, Pose, Robot, Timing,
+    Trajectory, Worlds,
 };
 
 /// Each solved path's largest tilt of hand 0 from straight down, in degrees, sampled at 1 kHz
@@ -29,7 +29,7 @@ fn tilts(robot: &Robot, result: &PlanResult) -> Result<Vec<f32>> {
     let mut out = vec![];
     let solved = result.iter().flatten();
     for planned in solved {
-        let samples = Trajectory::try_new(robot, planned.path, 1.0)?.sample(1000.0)?;
+        let samples = Trajectory::time(robot, planned.path, &Timing::default())?.sample(1000.0)?;
         let most = samples
             .positions
             .chunks(samples.dof)

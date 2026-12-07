@@ -6,7 +6,7 @@ use pyo3::types::{PyDict, PyTuple};
 
 use crate::device::{Device, Worlds};
 use crate::error::{InputError, OrRaise};
-use crate::field::{self, Field, value_class};
+use crate::field::{self, Field};
 
 /// Paths of control points, each `(points, dof)`, as one flat list each and their joints.
 fn paths(value: &Bound<'_, PyAny>) -> PyResult<(Vec<Vec<f32>>, usize)> {
@@ -161,27 +161,6 @@ impl Sequence {
     }
 }
 
-value_class! {
-    /// How `join` checks its blends.
-    JoinOptions(batchplan::JoinOptions) {
-        /// Joint-space spacing of collision checks, as `RrtOptions.resolution`: 1/32.
-        resolution: f32,
-    }
-    methods {
-        #[new]
-        #[pyo3(signature = (**changes))]
-        fn new(changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
-            Ok(Self(Self::changed(Default::default(), changes)?))
-        }
-
-        /// Raises the `InputError` the call raises for these options, naming the first one it
-        /// cannot run with: for a host to refuse options when they are set.
-        fn check(&self) -> PyResult<()> {
-            self.0.check().or_raise()
-        }
-    }
-}
-
 /// One sequence's motions as joined (`join(..)[i]`): one rest-to-rest path (control points
 /// `(points, dof)`, for `Trajectory`) for each stretch the robot moves without stopping, in order,
 /// every join blended giving one path and every stop starting another (`paths`); and per join, the
@@ -208,24 +187,21 @@ impl Joined {
 /// blend radius of it, where that is sooner and collision-free in the sequence's world: a list of
 /// one `Joined` per sequence, in order. Sequences run on the device's threads; those that hold an
 /// object run as a batch for each object and grasp, on a device holding it, and `device` must not
-/// hold one in that hand already. `JoinOptions()` if not given.
+/// hold one in that hand already.
 #[pyfunction]
-#[pyo3(signature = (device, worlds, sequences, options = None))]
 pub(crate) fn join(
     py: Python<'_>,
     device: &Device,
     worlds: &Worlds,
     sequences: &Bound<'_, PyAny>,
-    options: Option<&JoinOptions>,
 ) -> PyResult<Vec<Joined>> {
     let sequences = field::items(sequences)?.into_iter().map(|s| {
         let s = s.cast::<Sequence>()?;
         Ok(s.get().inner.clone())
     });
     let sequences: Vec<batchplan::Sequence> = sequences.collect::<PyResult<_>>()?;
-    let options = options.map(|o| o.0.clone()).unwrap_or_default();
     let result = py
-        .detach(|| batchplan::join(&device.device, &worlds.0, &sequences, &options))
+        .detach(|| batchplan::join(&device.device, &worlds.0, &sequences))
         .or_raise()?;
     let dof = device.device.robot().dof();
     let joined = result.iter().map(|joined| {
@@ -240,7 +216,6 @@ pub(crate) fn join(
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Sequence>()?;
-    m.add_class::<JoinOptions>()?;
     m.add_class::<Joined>()?;
     m.add_function(wrap_pyfunction!(join, m)?)?;
     Ok(())

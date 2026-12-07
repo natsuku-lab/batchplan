@@ -115,12 +115,24 @@ impl HandReach {
     /// distance from the tool, not from the IK frame. `solve_ik` screens a problem with a tool so.
     #[must_use]
     pub fn excludes_at(&self, target: Pose, tool: Vec3, options: &IkOptions) -> bool {
+        let (position, rotation) = (options.position_tolerance, options.rotation_tolerance);
+        self.excludes_within(target, tool, position, rotation)
+    }
+
+    /// [`HandReach::excludes_at`] for IK's `position` and `rotation` tolerances.
+    pub(crate) fn excludes_within(
+        &self,
+        target: Pose,
+        tool: Vec3,
+        position_tolerance: f32,
+        rotation_tolerance: f32,
+    ) -> bool {
         // IK accepts slightly nonunit rotations and uses their unnormalized matrix. Only
         // apply the circle argument to rigid targets up to ordinary quaternion roundoff.
         if !target.is_unit()
             || (target.rotation.length_squared() - 1.0).abs() > 8.0 * f32::EPSILON
             || !tool.is_finite()
-            || !(options.position_tolerance > 0.0 && options.rotation_tolerance > 0.0)
+            || !(position_tolerance > 0.0 && rotation_tolerance > 0.0)
         {
             return false;
         }
@@ -137,8 +149,8 @@ impl HandReach {
         // GPU drivers approximate (RADV: to 1e-4 rad and 2e-5 of the angle), so a GPU may take a
         // hand turned by any angle a those leave within it: a <= (tolerance + 1e-4) / (1 - 2e-5).
         let short = 1.0 + 8.0 * f64::from(f32::EPSILON);
-        let position = f64::from(options.position_tolerance) * short;
-        let rotation = (f64::from(options.rotation_tolerance) + 1e-4) / (1.0 - 2e-5);
+        let position = f64::from(position_tolerance) * short;
+        let rotation = (f64::from(rotation_tolerance) + 1e-4) / (1.0 - 2e-5);
         let rotation = rotation.min(2.0);
         // The wrist circle turns about the tool, which lengthens the chain by its offset.
         let tool = tool.as_dvec3();

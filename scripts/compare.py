@@ -321,7 +321,7 @@ EXTERNAL = {"batchplan", "vamp", "ompl"}
 # every `segment_fraction` of the space's L2 extent (13.42 rad): 0.01 by default, matched 1/32 rad.
 # batchplan's defaults keep 1.5 cm while searching and 1 cm while shortcutting; matched, it keeps none, as
 # no other planner does. It checks edges at 1/32 rad either way.
-SETTINGS["batchplan"] = {"defaults": {}, "matched": {"search_clearance": 0.0, "shortcut_clearance": 0.0}}
+SETTINGS["batchplan"] = {"defaults": {}, "matched": {"clearance": 0.0}}
 # Matched, VAMP stops sampling where batchplan does, at 10,000 samples (its default is 100,000).
 SETTINGS["vamp"] = {"defaults": {"range": 1.0, "max_iterations": 0}, "matched": {"range": 1.0, "max_iterations": 10_000}}
 SETTINGS["ompl"] = {"defaults": {"segment_fraction": 0.01}, "matched": {"segment_resolution": RESOLUTION}}

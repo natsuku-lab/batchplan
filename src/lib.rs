@@ -54,6 +54,17 @@
     )
 )]
 
+// The crate's tests of settings no caller gives (`ik::IkSettings`, `trajopt::PlanSettings`) build
+// on the fixtures the examples and the tests in `tests/` share, which name the library.
+#[cfg(all(test, feature = "plan"))]
+extern crate self as batchplan;
+#[cfg(all(test, feature = "plan"))]
+#[expect(
+    unreachable_pub,
+    reason = "the fixtures are written for the crates that include them"
+)]
+#[path = "../examples/common/mod.rs"]
+mod common;
 mod constraint;
 mod cpu;
 mod description;
@@ -126,11 +137,10 @@ pub use ik::{
     HandResidual, IkFailure, IkOptions, IkProblem, IkResult, IkSeed, IkSolutions, solve_ik,
 };
 #[cfg(feature = "plan")]
-pub use join::{JoinOptions, Joined, Sequence, join};
+pub use join::{Joined, Sequence, join};
 #[cfg(feature = "plan")]
 pub use live::{
-    FollowStatus, Follower, FollowerOptions, Keeps, ServoOptions, ServoStatus, ServoStep, Tick,
-    servo,
+    FollowStatus, Follower, FollowerOptions, Keeps, ServoStatus, ServoStep, Tick, servo,
 };
 pub use meshes::{Clearance, MeshModel};
 #[cfg(feature = "plan")]
@@ -143,17 +153,13 @@ pub use rest::{
 pub use robot::{
     AttachedObject, CollisionModel, Frame, HandSphere, JointLimits, Part, Robot, RobotOptions,
 };
-#[cfg(feature = "plan")]
-pub use rrt::RrtOptions;
 pub use sdf::{
     DepthFilter, DepthImage, Intrinsics, MapCounts, Occlusion, OccupancyMap, OnShape, RobotMask,
     SdfGrid, SdfOptions, Weighing,
 };
-#[cfg(feature = "plan")]
-pub use shortcut::ShortcutOptions;
 pub use spheres::{
-    IgnoreReason, IgnoredPair, LinkQualification, PairMeshes, Qualification, QualifyOptions,
-    SphereBudget, SphereOptions,
+    IgnoreReason, IgnoredPair, LinkQualification, PairMeshes, Qualification, SphereBudget,
+    SphereOptions,
 };
 #[cfg(feature = "plan")]
 pub use surface::{Grasp, Surface, SurfaceGraspOptions, grasps_on};
@@ -163,7 +169,7 @@ pub use task::{
     TaskFailure, TaskOptions, TaskPlan, TaskStep, Turn, grasps, pick, place, place_poses, pull,
     turn,
 };
-pub use timing::{HandSpeed, JointState, Near, PathTiming, Trajectory, time};
+pub use timing::{HandSpeed, JointState, Near, Timing, Trajectory, time};
 #[cfg(feature = "plan")]
 pub use tool_path::{
     Followed, HandPath, PoseTolerance, ToolPath, ToolPathOptions, ToolPathStop, follow,

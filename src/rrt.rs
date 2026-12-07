@@ -21,9 +21,8 @@ mod ahead;
 mod connect;
 
 pub(crate) use ahead::{Ahead, HELPERS};
-pub use connect::RrtOptions;
 #[cfg(test)]
 pub(crate) use connect::connect;
 pub(crate) use connect::{
-    Connect, End, RrtProblem, Sampling, connect_edges, distance, holds, walk,
+    Connect, End, RrtOptions, RrtProblem, Sampling, connect_edges, distance, holds, walk,
 };

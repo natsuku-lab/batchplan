@@ -348,7 +348,7 @@ def bin_drop(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     problem = bp.RestProblem(held.object, 0, near=tuple(middle))
     world = o.world(["cube"])
     shapes = [world[k] for name in ("bin", "bin_cube") for k in world.named(name)]
-    surface = bp.Surface.from_shapes(shapes, bp.RestOptions().touching)
+    surface = bp.Surface.from_shapes(shapes)
     falls = o.timed(bp.falls_into, o.device, [problem], [surface])[0]
     if not falls:
         raise Refused("falls_into: no fall into the bin")
@@ -418,7 +418,7 @@ def servo_intruder(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     hand slows, says what for, halts if it must, and goes on once the way is clear.
     """
     o.reset(PARKED)
-    options = bp.ServoOptions(hand=0)
+    period = 0.01  # the servo's control period (seconds)
     start = o.hand_pose(0)
     travel = np.array((0.0, -0.3, 0.0))
     crossing = np.asarray(start.position) + 0.75 * travel + (rng.uniform(-0.02, 0.02), 0.0, 0.0)
@@ -430,7 +430,7 @@ def servo_intruder(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
     step = None
     target = start
     for k in range(1000):
-        t = k * options.dt
+        t = k * period
         # In from the table's far side over 0.5 s from t = 0.5 s, there until t = 4.5 s, then
         # back out the way it came: away from the arm.
         there = min(max((t - 0.5) / 0.5, 0.0), 1.0) - min(max((t - 4.5) / 0.5, 0.0), 1.0)
@@ -439,7 +439,7 @@ def servo_intruder(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
         world = o.world()
         worlds = o.upload(world)
         begin = time.perf_counter()
-        step = o.timed(bp.servo, o.device, worlds, 0, state, target, options)
+        step = o.timed(bp.servo, o.device, worlds, 0, state, 0, target, period)
         times.append(time.perf_counter() - begin)
         kind = type(step.status).__name__
         statuses[kind] = statuses.get(kind, 0) + 1
@@ -447,7 +447,7 @@ def servo_intruder(o: Oracle, rng: np.random.Generator, result: Result) -> bool:
             slowed_for |= named(world, step.contacts)
         state = step.state
         touched = len(o.measured.touched)
-        command(o, state, options.dt)
+        command(o, state, period)
         if len(o.measured.touched) > touched and "first touch" not in result.notes:
             clearance = getattr(step.status, "clearance", None)
             result.notes["first touch"] = f"{t:.2f} s, {kind}, clearance {clearance}"

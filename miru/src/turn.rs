@@ -121,37 +121,27 @@ impl Kept {
         ensure_input!(
             shape_options.depth.is_finite()
                 && shape_options.depth > 0.0
-                && shape_options.overlap.is_finite()
-                && shape_options.overlap > 0.0
                 && shape_options.floor.is_none_or(f32::is_finite),
-            "invalid insertion {}, overlap {} or floor {:?} of the shape's grasps",
+            "invalid insertion {} or floor {:?} of the shape's grasps",
             shape_options.depth,
-            shape_options.overlap,
             shape_options.floor
         );
         // What `batchplan::grasps` refuses besides a shape no grasp fits.
         ensure_input!(
-            shape_options.turns > 0
-                && shape_options.tip.is_none_or(f32::is_finite)
-                && (0.0..1.0).contains(&shape_options.along),
-            "invalid turns {}, tip {:?} or along {} of the shape's grasps",
+            shape_options.turns > 0 && (0.0..1.0).contains(&shape_options.along),
+            "invalid turns {} or along {} of the shape's grasps",
             shape_options.turns,
-            shape_options.tip,
             shape_options.along
         );
         ensure_input!(
             surface_options.turns > 0
-                && surface_options.contact.is_finite()
-                && surface_options.contact > 0.0
                 && surface_options.overlap.is_finite()
                 && surface_options.overlap > 0.0
                 && surface_options.approach.is_finite()
                 && surface_options.approach >= 0.0
                 && surface_options.floor.is_none_or(f32::is_finite),
-            "invalid turns {}, contact {}, overlap {}, approach {} or floor {:?} of the surface's \
-             grasps",
+            "invalid turns {}, overlap {}, approach {} or floor {:?} of the surface's grasps",
             surface_options.turns,
-            surface_options.contact,
             surface_options.overlap,
             surface_options.approach,
             surface_options.floor

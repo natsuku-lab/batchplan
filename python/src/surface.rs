@@ -95,19 +95,15 @@ value_class! {
         }
 
         /// Points over the surfaces of known `shapes` (`Obstacle`s), each with the unit normal
-        /// out of its shape, every point of a surface within half of `spacing` of one: for
-        /// `rests_on` and `falls_into`, `RestOptions().touching`, the cells they read the support
-        /// in, so every cell over a top holds one. Too many points in all is an `InputError`. A
-        /// point inside another of the shapes is left out, and a distance grid's surface is where
-        /// its distance is zero. Every point is the object's; where it was seen from is not known.
+        /// out of its shape, every point of a surface within 1 mm of one, so every 2 mm cell
+        /// `rests_on` and `falls_into` read the support in holds one over a top. Too many points
+        /// in all is an `InputError`. A point inside another of the shapes is left out, and a
+        /// distance grid's surface is where its distance is zero. Every point is the object's;
+        /// where it was seen from is not known.
         #[staticmethod]
-        fn from_shapes(
-            py: Python<'_>,
-            shapes: &Bound<'_, PyAny>,
-            spacing: f32,
-        ) -> PyResult<Self> {
+        fn from_shapes(py: Python<'_>, shapes: &Bound<'_, PyAny>) -> PyResult<Self> {
             let shapes = Vec::<batchplan::Obstacle>::from_py(shapes)?;
-            py.detach(|| batchplan::Surface::from_shapes(&shapes, spacing))
+            py.detach(|| batchplan::Surface::from_shapes(&shapes))
                 .or_raise()
                 .map(Self)
         }
@@ -197,17 +193,10 @@ impl Grasp {
 
     /// The moment about `screw`'s line that the grasp's two fingertips can give what they hold,
     /// for each newton each presses with (meters): what turning it about the line asks of the
-    /// grip, to order grips for a `turn` by. It reads the gripper's friction and the options'
-    /// `contact` (`SurfaceGraspOptions()` if not given).
-    #[pyo3(signature = (screw, gripper, options = None))]
-    fn moment(
-        &self,
-        screw: &Screw,
-        gripper: &Gripper,
-        options: Option<&SurfaceGraspOptions>,
-    ) -> f64 {
-        let options = options.map(|o| o.0).unwrap_or_default();
-        field::shortest(self.0.moment(&screw.0, &gripper.0, &options))
+    /// grip, to order grips for a `turn` by. It reads the gripper's friction and a fingertip's
+    /// patch, 5 mm in radius.
+    fn moment(&self, screw: &Screw, gripper: &Gripper) -> f64 {
+        field::shortest(self.0.moment(&screw.0, &gripper.0))
     }
 
     fn __repr__(&self) -> String {
@@ -246,8 +235,6 @@ value_class! {
         /// The least of the fingers that stays on the patches they close on where the hand is
         /// drawn back to stay clear (meters): 1 cm.
         overlap: f32,
-        /// The radius of the patch a fingertip presses on (meters): 5 mm.
-        contact: f32,
         /// How far the hand comes in straight along its z axis to a grasp, a way that must be
         /// clear of what was seen (meters): 10 cm, a pick's `approach`.
         approach: f32,
@@ -271,11 +258,15 @@ value_class! {
         /// at the grasp (meters): 0. 2.5 mm suits a world of distance grids a few millimeters
         /// fine.
         clearance: f32,
-        /// Whether, within each turn, grasps whose fingers close onto their patches before they
-        /// meet any other part of what was seen of the object come first: `True`.
-        first_touch: bool,
     }
     methods {
+        /// Radius of a fingertip contact patch (meters).
+        #[classattr]
+        #[pyo3(name = "CONTACT")]
+        fn contact() -> f64 {
+            crate::field::shortest(batchplan::SurfaceGraspOptions::CONTACT)
+        }
+
         #[new]
         #[pyo3(signature = (**changes))]
         fn new(changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
@@ -283,10 +274,9 @@ value_class! {
         }
 
         /// `grasps` ordered by the moment their fingertips can exert about this turn's axis,
-        /// greatest first, with `gripper`'s friction and these options' `contact`
-        /// (`Grasp.moment`), equal moments in the order given: Rust's `order_for_turn`, which
-        /// orders them in place. `screw` is the measured screw in the grasps' frame, or `None` to
-        /// turn each hand about its own z axis.
+        /// greatest first, with `gripper`'s friction (`Grasp.moment`), equal moments in the order
+        /// given: Rust's `order_for_turn`, which orders them in place. `screw` is the measured
+        /// screw in the grasps' frame, or `None` to turn each hand about its own z axis.
         #[pyo3(signature = (gripper, grasps, screw = None))]
         fn order_for_turn<'py>(
             &self,

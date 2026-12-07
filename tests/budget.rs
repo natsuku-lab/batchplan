@@ -6,10 +6,12 @@
 #[path = "../examples/common/mod.rs"]
 mod common;
 
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use batchplan::{Device, Hand, PlanOptions, Robot, RobotOptions, RrtOptions};
+use batchplan::glam::Vec3;
+use batchplan::{Hand, Obstacle, PlanOptions, PlanProblem, Robot, RobotOptions, World};
 
 const UR5E: &str = "ur5e/ur_description/urdf/ur5e.urdf";
 
@@ -52,16 +54,29 @@ fn a_budget_longer_than_the_clock_counts_is_no_deadline() {
 #[test]
 fn the_search_keeps_the_time_budget() {
     let _alone = ALONE.lock().expect("another timed test panicked");
-    // Fine steps make the search long enough to cut.
+    // A turn of the UR5e's base, its other joints held still, blocked both ways round (the
+    // search also tries the goal a turn away) by a box where the hand passes: no path exists, so
+    // each search draws all its samples, long enough to cut.
     let robot = Robot::load(common::asset(UR5E), &RobotOptions::default()).unwrap();
-    let cpu = Device::cpu(&robot).unwrap();
-    let (scene, problems) = common::far_reaches(&robot, &cpu, 48, false);
+    let start = robot.default_q().to_vec();
+    let turned = |yaw: f32| {
+        let mut q = start.clone();
+        q[0] = yaw;
+        q
+    };
+    let in_the_way = |yaw: f32| {
+        let hand = robot.ee_pose(&turned(yaw), Hand(0)).position;
+        Obstacle::cuboid(hand, Vec3::splat(0.05))
+    };
+    let scene = vec![World::new(vec![in_the_way(FRAC_PI_4), in_the_way(-PI)])];
+    let blocked = PlanProblem {
+        hold: (1..robot.dof()).collect(),
+        ..PlanProblem::new(start.clone(), turned(FRAC_PI_2))
+    };
+    let problems = vec![blocked; 64];
     let slow = PlanOptions {
-        rrt: RrtOptions {
-            range: 0.02,
-            ..Default::default()
-        },
-        ..Default::default()
+        max_samples: 100_000,
+        ..PlanOptions::default()
     };
     for d in common::devices(&robot) {
         let worlds = d.upload(&scene).unwrap();
@@ -98,10 +113,9 @@ fn a_tiny_time_budget_returns_after_at_most_one_more_chunk() {
     let _alone = ALONE.lock().expect("another timed test panicked");
     let robot = common::panda().unwrap();
     let (scene, problems) = common::blocked_reaches(&robot);
-    // Enough rounds (20 chunks) that a fast GPU's plan still lasts well beyond one chunk.
+    // Its 100 rounds of optimization (13 chunks) last a fast GPU's plan well beyond one chunk.
     let o = PlanOptions {
         seeds: 8,
-        iterations: 160,
         ..Default::default()
     };
     for d in common::devices(&robot) {
@@ -113,16 +127,18 @@ fn a_tiny_time_budget_returns_after_at_most_one_more_chunk() {
         };
         timed(&o); // warm up
         let (full, _) = timed(&o);
-        // A GPU checks the budget between submissions of 8 rounds; time one such chunk, with
-        // seeding and validation.
-        let (chunk, _) = timed(&PlanOptions { iterations: 8, ..o });
+        // A GPU checks the budget between submissions of 8 rounds: one such chunk takes what the
+        // plan does but for the optimization, and 8 of its 100 rounds.
+        let (searched, _) = timed(&PlanOptions { seeds: 0, ..o });
+        let chunk = searched + full.saturating_sub(searched) * 8 / 100;
         let budget = Duration::from_millis(1);
         let (spent, result) = timed(&PlanOptions {
             time_budget: Some(budget),
             ..o
         });
         eprintln!(
-            "{}: full {full:?}, one chunk {chunk:?}, budget {budget:?} -> {spent:?}",
+            "{}: full {full:?}, searched {searched:?}, one chunk {chunk:?}, budget {budget:?} -> \
+             {spent:?}",
             d.name()
         );
         assert!(

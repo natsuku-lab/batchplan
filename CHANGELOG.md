@@ -110,16 +110,73 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   for it. `Robot::attach` stays, for what is fixed to the robot. In Python, `holding=[held]`,
   `device.contacts(..., holding=[[held], ...])` and `device.clearance(..., holding=...)`;
   `Device.holding`, `contacts_holding` and `for_held` go.
+- **Breaking:** options no caller sets are private constants at their old defaults, so results at
+  the defaults do not move. Where you set one, drop it: you get the value below.
+  `start_limit_tolerance` (on `PlanOptions` and `ToolPathOptions`) is
+  `RobotOptions::limit_tolerance`, 1 mrad by default: a start that far past a limit is clamped onto
+  it by `plan`, `follow` and the tasks where it was refused. Python follows.
+  - `IkOptions`: `screening` 8 steps (`kept` at `seeds` still takes every seed through every
+    step), `rotation_weight` 0.5 m a radian, `damping` 0.02, `collision_step` 0.05, `collision`
+    100 and 100 within 1 cm and 5 mm; `IkOptions::COLLISION_MARGIN` reads the 1 cm.
+  - `PlanOptions`: `iterations` 100, `collision` 1,000 and 1,000 within 1.2 cm and 1 cm,
+    `samples_per_span` 3, `history` 6 (remove imports of `trajopt::MAX_HISTORY`), `initial_step` 0.1,
+    `acceleration_weight` 5, `velocity_weight` 10, `validate_substeps` 8. `RrtOptions` (`range` 1,
+    `resolution` 1/32, `clearance_ramp` 0.5) and `ShortcutOptions` (`resolution` 1/32, `passes` 3,
+    `min_change` 0.1, `straighten` on, `clearance_ramp` 0.5) go: their clearances are one
+    `clearance`, 1 cm, which searches keep one and a half times (as `rrt.clearance` 1.5 cm and
+    `shortcut.clearance` 1 cm did), and `rrt.max_iterations` is `max_samples`, 10,000. `goal_ik`
+    goes: `plan` solves pose goals with `IkOptions::default()`; for other IK (more seeds or
+    iterations, other tolerances), call `solve_ik` and plan to the configuration it returns.
+    `rng_seed`, 0, now seeds the search's samples and goal IK as well as the optimizer (the search
+    at it, goal IK at it plus 1, the optimizer at it plus 2: at the default, the seeds used
+    before), so a retry with another seed varies all three, and a caller who set `rng_seed` or
+    `rrt.rng_seed` gets other searches than before.
+  - `ToolPathOptions`: `rotation_step` 0.05 rad, `resolution` 1/32, `iterations` 30.
+  - `TaskOptions`: `tool_path` (`ToolPathOptions::default()`, its precisions halved for a turn as
+    before) and `held_spheres` (`SphereOptions::default()`).
+  - `ShapeGraspOptions`: `tip` (the gripper's own), `overlap` 1 cm. `SurfaceGraspOptions`:
+    `first_touch` on, and `contact`, 5 mm, read as `SurfaceGraspOptions::CONTACT`;
+    `Grasp::moment` takes no options.
+  - `RestOptions`: `touching`, 2 mm, read as `RestOptions::TOUCHING`, `clearance` 1 cm, `friction`
+    0.5, `tipping` 5°, and `look_closer` and `seen_from_above_holds` on.
+    `Surface::from_shapes(shapes)` takes no spacing: it puts points that cell apart, which is what
+    rests and falls read (a spacing other than `touching` left them reading the support wrong).
+  - `ServoOptions` goes: `servo(device, worlds, world, state, hand, target, dt)` takes the control
+    period as an argument, where a 10 ms default moved a hand on a faster loop past its caps;
+    `gain` 4 a second, `linear` 0.1 m/s, `angular` 0.5 rad/s, `damping` 0.05, `slow_within` 2 cm,
+    `halt_within` 2 mm.
+  - `FollowerOptions::plan` (`PlanOptions::default()`), `RobotOptions::base_link` (the
+    description's root) and `SphereOptions::rng_seed` (1). `JoinOptions` goes (`resolution` 1/32):
+    `join(device, worlds, sequences)`. `QualifyOptions` is `Robot::qualify(pair_meshes)`.
+- **Breaking:** `Trajectory::time(&robot, path, &Timing)` times a path, in place of `try_new`,
+  `with_hand_speed` and `moving`: `Timing` holds `speed_scale`, `hand_speeds`, `start` (the motion
+  a path planned from a moving start begins with) and `holding`, and `Timing::default()` times as
+  `try_new(.., 1.0)` did. `time(device, paths, &timings)` takes one `Timing` per path in place of
+  a speed scale and `PathTiming`s. `HandSpeed::linear` and `angular` and `TaskOptions::tool_speed`
+  are `Option`s, `None` uncapped where `f32::INFINITY` was. `check(robot, from)` takes the state a
+  trajectory that starts in motion starts in, in place of `check_from`. A speed scale below 1 now
+  keeps the hands under their caps as given while the joints slow, as MoveIt's scaling factors do,
+  where `time` slowed the caps with the joints; every other timing is the same to the bit. A caller
+  that rescaled a timed trajectory by hand for a speed factor (sampled it faster and slowed its
+  rates, as a ROS node's velocity scaling does) sets `Timing::speed_scale` instead. Python times
+  with `Trajectory(robot, path, speed_scale=1.0, hand_speeds=None, start=None, holding=None)`,
+  many at once with `time(device, paths, speed_scale=None, hand_speeds=None, start=None,
+  holding=None)`, its speed scale one number or one per path and its starts one per path, and
+  checks with `check(robot, start=None)`.
 
 ### Removed
 
 - **Breaking:** `Detour`, with `FollowerOptions::detour` and `FollowStatus::Resumed`.
   `rrt::connect`, `shortcut::shortcut`, `RrtProblem`, `RrtResult`, `RrtOptions::check`,
   `ShortcutOptions::check` and the `rrt` and `shortcut` modules are no longer public: `plan` runs
-  the search and its shortcuts, `PlanOptions::check` checks their options, and `RrtOptions` and
-  `ShortcutOptions` stay at the crate root. In Python, `Detour` and the two `check` methods go.
+  the search and its shortcuts. In Python, `Detour` and the two `check` methods go.
 
 ### Fixed
+
+- Planning accepts seeds through `u64::MAX`. Robot loaders report invalid limit tolerances as
+  input errors, and a strict start error names the joint and its bounds. Speed caps must be
+  finite. Python checks the length of every list supplied to batched timing and exposes the
+  resting, grasp contact and IK collision distances as class attributes.
 
 - Fitted spheres of a link whose mesh folds over itself or has a shell facing inward could be
   centered outside it and reach many times its tolerance past it, while the collision model's

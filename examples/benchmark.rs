@@ -5,11 +5,8 @@
 //!     [--device gpu|cpu|all]
 //!     [--points N]                 (B-spline control points)
 //!     [--optimize S]               (also run trajectory optimization on S seeds per problem)
-//!     [--clearance M] [--ramp R]   (clearance paths keep, and how far from their ends it ramps)
-//!     [--passes N] [--min-change D] (shortcut and smoothing passes, smallest smoothing move)
-//!     [--rrt-seed N]               (where RRT-Connect's Halton samples start)
-//!     [--no-straighten]            (shortcuts without straightening each joint)
-//!     [--search-clearance M] [--shortcut-clearance M] (either clearance alone)
+//!     [--clearance M]              (clearance paths keep; searches keep 1.5 times it)
+//!     [--rng-seed N]               (the plan's seed: where RRT-Connect's Halton samples start)
 //!     [--meshes]                   (also check successful plans against the Panda's meshes)
 //!     [--spheres curobo|vamp|fitted] (the Panda's collision spheres: cuRobo's hand-tuned
 //!                                    ones, VAMP's, or fitted to the meshes)
@@ -34,8 +31,8 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail, ensure};
 use batchplan::{
     Clearance, CollisionModel, CollisionWeights, Device, Hand, IkOptions, IkProblem, MeshModel,
-    Obstacle, PlanOptions, PlanProblem, PlanResult, Pose, Robot, RobotOptions, Shape, Trajectory,
-    World, WorldId, Worlds,
+    Obstacle, PlanOptions, PlanProblem, PlanResult, Pose, Robot, RobotOptions, Shape, Timing,
+    Trajectory, World, WorldId, Worlds,
 };
 use glam::{EulerRot, Quat, Vec3};
 use serde::Deserialize;
@@ -224,29 +221,8 @@ fn args() -> Result<Args> {
             "--device" => a.device = it.next().context("--device gpu|cpu|all")?,
             "--points" => a.plan.control_points = it.next().context("--points N")?.parse()?,
             "--optimize" => a.plan.seeds = it.next().context("--optimize S")?.parse()?,
-            "--clearance" => {
-                let m = it.next().context("--clearance M")?.parse()?;
-                (a.plan.rrt.clearance, a.plan.shortcut.clearance) = (m, m);
-            }
-            "--passes" => a.plan.shortcut.passes = it.next().context("--passes N")?.parse()?,
-            "--no-straighten" => a.plan.shortcut.straighten = false,
-            "--rrt-seed" => a.plan.rrt.rng_seed = it.next().context("--rrt-seed N")?.parse()?,
-            "--substeps" => {
-                a.plan.validate_substeps = it.next().context("--substeps K")?.parse()?
-            }
-            "--search-clearance" => {
-                a.plan.rrt.clearance = it.next().context("--search-clearance M")?.parse()?
-            }
-            "--shortcut-clearance" => {
-                a.plan.shortcut.clearance = it.next().context("--shortcut-clearance M")?.parse()?
-            }
-            "--min-change" => {
-                a.plan.shortcut.min_change = it.next().context("--min-change D")?.parse()?
-            }
-            "--ramp" => {
-                let r = it.next().context("--ramp R")?.parse()?;
-                (a.plan.rrt.clearance_ramp, a.plan.shortcut.clearance_ramp) = (r, r);
-            }
+            "--clearance" => a.plan.clearance = it.next().context("--clearance M")?.parse()?,
+            "--rng-seed" => a.plan.rng_seed = it.next().context("--rng-seed N")?.parse()?,
             "--meshes" => a.meshes = true,
             "--spheres" => a.spheres = it.next().context("--spheres curobo|vamp|fitted")?,
             s if s.starts_with("--") => bail!("unknown flag {s}"),
@@ -286,14 +262,14 @@ fn score(
         let world = WorldId(i);
         // Check the timed trajectory a controller would run, sampled denser per span than the
         // planner validates by default.
-        let trajectory = Trajectory::try_new(robot, planned.path, 1.0)?;
+        let trajectory = Trajectory::time(robot, planned.path, &Timing::default())?;
         let dense = trajectory
             .sample(per_span / trajectory.knot_interval)?
             .positions;
         let items = dense.len() / n;
         let eval = cpu.evaluate(worlds, &vec![world; items], &dense, &CollisionWeights::NONE)?;
         let collision_free = (0..items).all(|i| eval.collision_free(i));
-        let within_limits = trajectory.check(robot).is_ok();
+        let within_limits = trajectory.check(robot, None).is_ok();
         let goal = problems[i].hand_goal();
         let hand = robot
             .link_pose(&dense[(items - 1) * n..], "panda_hand")

@@ -3,7 +3,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::f32::consts::{FRAC_PI_2, TAU};
+use std::f32::consts::TAU;
 use std::fmt;
 
 use glam::{IVec2, IVec3, Quat, Vec2, Vec3};
@@ -38,11 +38,10 @@ pub struct RestProblem {
     /// Where the caller would have it set down, if it rests near there: a point in the surface's
     /// frame, as the middle of a plate or where an agent pointed; its height is not read. Within
     /// [`RestOptions::spacing`] of it, seen from above, and over the support, the object is also
-    /// set down a cell ([`RestOptions::touching`]) apart, 77 more spots at the defaults. With
-    /// [`RestOptions::look_closer`], rests look closer about the place nearest it where the object
-    /// nearly rests, and [`falls_into`](crate::falls_into) about the point itself. The rests and
-    /// falls come nearest it first, in x and y, each costing that distance ([`Rest::cost`],
-    /// [`Fall::cost`]).
+    /// set down a cell (2 mm) apart, 77 more spots at the defaults. Rests look closer about the
+    /// place nearest it where the object nearly rests ([`rests_on`]), and
+    /// [`falls_into`](crate::falls_into) about the point itself. The rests and falls come nearest
+    /// it first, in x and y, each costing that distance ([`Rest::cost`], [`Fall::cost`]).
     ///
     /// [`Fall::cost`]: crate::Fall::cost
     pub near: Option<Vec3>,
@@ -73,59 +72,88 @@ pub struct RestOptions {
     /// How far apart the spots its middle is set down over lie, seen from above (meters): 1 cm,
     /// the step of Wang and Hauser's search.
     pub spacing: f32,
-    /// How near under the object a support point counts as touching it (meters): 2 mm, a depth
-    /// camera's noise under a meter, so a flat bottom on a measured table touches it across. The
-    /// support is read in cells this wide, each with its highest point; a support of more than
-    /// four million of them is an input error that asks for a wider one.
-    pub touching: f32,
-    /// How far every point that is not the support's stays from the object (meters): 1 cm, twice
-    /// the 5 mm a held object's spheres reach past it by default ([`Held::spheres`]), so that
-    /// [`place`](crate::place) checks it clear where it was found clear.
-    /// [`falls_into`](crate::falls_into) keeps it where it lets go of the object, over the rim
-    /// and from every point around it there, the support's too; where the object lands is the
-    /// object's own.
-    ///
-    /// [`Held::spheres`]: crate::Held::spheres
-    pub clearance: f32,
-    /// How far the object's weight must be able to tip, any way, with its contacts still holding
-    /// it (radians), in [0, π/2): 5°, chosen so that a nudge as the hand opens neither topples it
-    /// nor starts it sliding. A tall object needs its centre of mass farther in than a flat one,
-    /// and a slope holds an object only this far short of the friction's angle.
-    pub tipping: f32,
-    /// The friction between the object and what it rests on: 0.5, as
-    /// [`GripperCalibration::friction`](crate::GripperCalibration::friction). A slope steeper than
-    /// `atan(friction)` (27°) less `tipping` holds the object only against a stop below it.
-    pub friction: f32,
-    /// Whether a rest narrower than the spots are apart is looked for closer about one place a
-    /// turn: true; `false` tries the spots alone. Of the spots where the object nearly rests at a
-    /// turn (held as set down and not rolled, but not with its weight tipped by `tipping`), the one
-    /// nearest [`RestProblem::near`] has the spots a cell (`touching`) apart within `spacing` of it
-    /// tried too, at every turn; without `near`, the one nearest the middle of the support, only
-    /// where no spot rests at any turn, so a search that finds rests costs nothing more. One place
-    /// is looked at, not every place: a strip narrower than the spacing, as an upright bottle's
-    /// against a rack's lip, is found near that spot and not along its length. Rests found there
-    /// come in the order the others do. [`falls_into`](crate::falls_into) reads it too.
-    pub look_closer: bool,
-    /// Whether a support point whose normal faces down holds the object up where it was seen from
-    /// above ([`Surface::seen_from`] higher than it): true, since the normals of a top read with
-    /// noise can face down in places. With it, a face of the support that leans out over empty
-    /// space, seen from above, is taken as a top at its own height: turn it off for a support with
-    /// one. [`falls_into`](crate::falls_into) reads the support so too.
-    pub seen_from_above_holds: bool,
 }
+
+/// How far the object's weight must be able to tip, any way, with its contacts still holding it
+/// (radians): chosen so that a nudge as the hand opens neither topples it nor starts it sliding. A
+/// tall object needs its centre of mass farther in than a flat one, and a slope holds an object
+/// only this far short of the friction's angle.
+const TIPPING: f32 = 5f32.to_radians();
+/// Whether a rest narrower than the spots are apart is looked for closer about one place a turn.
+/// Of the spots where the object nearly rests at a turn (held as set down and not rolled, but not
+/// with its weight tipped by [`TIPPING`]), the one nearest [`RestProblem::near`] has the spots a
+/// cell apart within `spacing` of it tried too, at every turn; without `near`, the one nearest the
+/// middle of the support, only where no spot rests at any turn, so a search that finds rests costs
+/// nothing more. One place is looked at, not every place: a strip narrower than the spacing, as an
+/// upright bottle's against a rack's lip, is found near that spot and not along its length. Rests
+/// found there come in the order the others do. [`falls_into`](crate::falls_into) looks so too.
+const LOOK_CLOSER: bool = true;
+/// Whether a support point whose normal faces down holds the object up where it was seen from
+/// above ([`Surface::seen_from`] higher than it): the normals of a top read with noise can face
+/// down in places. A face of the support that leans out over empty space, seen from above, is so
+/// taken as a top at its own height. [`falls_into`](crate::falls_into) reads the support so too.
+const SEEN_FROM_ABOVE_HOLDS: bool = true;
+
+/// How near under the object a support point counts as touching it (meters): a depth camera's
+/// noise under a meter, so a flat bottom on a measured table touches it across. The support is read
+/// in cells this wide, each with its highest point; a support of more than four million of them is
+/// an input error.
+pub(super) const TOUCHING: f32 = 0.002;
+/// How far every point that is not the support's stays from the object (meters): twice the 5 mm a
+/// held object's spheres reach past it by default ([`Held::spheres`](crate::Held::spheres)), so
+/// that [`place`](crate::place) checks it clear where it was found clear.
+/// [`falls_into`](crate::falls_into) keeps it where it lets go of the object, over the rim and from
+/// every point around it there, the support's too; where the object lands is the object's own.
+pub(super) const CLEARANCE: f32 = 0.01;
+/// The friction between the object and what it rests on, as
+/// [`GripperCalibration::friction`](crate::GripperCalibration::friction) is by default. A slope
+/// steeper than `atan(friction)` (27°) less [`TIPPING`] holds the object only against a stop below
+/// it.
+const FRICTION: f32 = 0.5;
 
 impl Default for RestOptions {
     fn default() -> Self {
         Self {
             turns: 8,
             spacing: 0.01,
-            touching: 0.002,
-            clearance: 0.01,
-            tipping: 5f32.to_radians(),
-            friction: 0.5,
-            look_closer: true,
-            seen_from_above_holds: true,
         }
+    }
+}
+
+impl RestOptions {
+    /// The width of the cells [`rests_on`] and [`falls_into`](crate::falls_into) read a support
+    /// in, each with its highest point, and how near under the object a support point counts as
+    /// touching it (meters): 2 mm. [`Surface::from_shapes`](crate::Surface::from_shapes) puts a
+    /// point in every such cell over a top.
+    pub const TOUCHING: f32 = TOUCHING;
+
+    /// What the search runs with: these options and the constants it fills in.
+    pub(super) fn settings(&self) -> RestSettings {
+        RestSettings {
+            turns: self.turns,
+            spacing: self.spacing,
+            tipping: TIPPING,
+            look_closer: LOOK_CLOSER,
+            seen_from_above_holds: SEEN_FROM_ABOVE_HOLDS,
+        }
+    }
+}
+
+/// What the search runs with: [`RestOptions`] and the constants it fills in, which the crate's
+/// tests vary.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RestSettings {
+    pub(super) turns: usize,
+    pub(super) spacing: f32,
+    /// In [0, π/2).
+    pub(super) tipping: f32,
+    pub(super) look_closer: bool,
+    pub(super) seen_from_above_holds: bool,
+}
+
+impl Default for RestSettings {
+    fn default() -> Self {
+        RestOptions::default().settings()
     }
 }
 
@@ -142,7 +170,7 @@ pub struct Rest {
     /// that touch it, anticlockwise from above, each at its height.
     pub support: Vec<Vec3>,
     /// How far its weight can be tipped, any way, before its contacts no longer hold it
-    /// (radians): at least [`RestOptions::tipping`]. It is tried toward eight directions; where
+    /// (radians): at least 5° ([`rests_on`]). It is tried toward eight directions; where
     /// the object lies on one flat face it is exact toward each, the lesser of the angle to the
     /// edge of what that face touches and the friction's, and elsewhere it is found to half a
     /// degree, from below.
@@ -172,27 +200,33 @@ const SPREAD: usize = 1024;
 
 /// Rests of each of `problems`, in their order: poses of the problem's object where it rests on its
 /// surface's `object` points, the support it may touch (empty: every point is), clear of every
-/// other point by [`RestOptions::clearance`] and under none: what is under a point that is not
+/// other point by 1 cm and under none: what is under a point that is not
 /// the support's is taken as solid too, so nothing rests under a shelf that is not flagged, however
 /// high it is.
 ///
-/// The support is read from above, as a height in each cell [`RestOptions::touching`] wide: what
+/// The support is read from above, as a height in each cell 2 mm wide: what
 /// is under a cell's highest point is taken as solid, so a support point whose normal faces down,
-/// as a shelf seen from below, holds nothing up (with [`RestOptions::seen_from_above_holds`],
-/// only where it was not seen from above), and a cell no point lies in is empty space: a floor no
-/// camera saw holds nothing. Each spot [`RestOptions::spacing`] apart over the support is
-/// tried at each turn `o` gives, the object set straight down until it touches. It rests where
-/// what it then touches holds it: its contacts, as stiff springs that push and do not pull, carry
-/// its weight, with friction only where the weight presses, and still do with the weight tipped
-/// by `tipping` any way. It rests as it is set down: it is not tipped or slid to where it would
+/// as a shelf seen from below, holds nothing up where it was not seen from above (the normals of
+/// a top read with noise can face down in places, so a face of the support that leans out over
+/// empty space, seen from above, is taken as a top at its own height), and a cell no point lies in
+/// is empty space: a floor no camera saw holds nothing. Each spot [`RestOptions::spacing`] apart
+/// over the support is tried at each turn `o` gives, the object set straight down until it
+/// touches. It rests where what it then touches holds it: its contacts, as stiff springs that push
+/// and do not pull, carry its weight, with friction only where the weight presses, and still do
+/// with the weight tipped by 5° any way, so that a nudge as the hand opens neither topples it nor
+/// starts it sliding. It rests as it is set down: it is not tipped or slid to where it would
 /// come to rest, so on a slope it needs the `rotation` that lies flat on it. A can or a capsule
 /// laid on its side is the one thing that moves: where it is not held it rolls, up to half the
-/// spots' spacing and `touching` more, to where it lies lowest, as into the cradle between two
+/// spots' spacing and 2 mm more, to where it lies lowest, as into the cradle between two
 /// bars or down to a lip, and rests there if that holds it.
 ///
 /// A rest narrower than the spots are apart is found where the problem says where it would have
-/// the object ([`RestProblem::near`]), whose spots a cell apart are tried as well, and with
-/// [`RestOptions::look_closer`] about one place a turn where the object nearly rests. Only the
+/// the object ([`RestProblem::near`]), whose spots a cell apart are tried as well, and about one
+/// place a turn where the object nearly rests, looked at closer: of the spots where it is held as
+/// set down but tips too easily, the one nearest `near`, or without it the middle of the support
+/// only where no spot rests at any turn, has the spots a cell apart within `spacing` of it tried
+/// too. One place is looked at, not every place: a strip narrower than the spacing, as an upright
+/// bottle's against a rack's lip, is found near that spot and not along its length. Only the
 /// object's rest is checked: the hand that sets it down and its way there are
 /// [`place`](crate::place)'s to check, with what the object may touch as its `support`.
 ///
@@ -210,7 +244,7 @@ pub fn rests_on(
     surfaces: &[Surface],
     o: &RestOptions,
 ) -> Result<Vec<Vec<Rest>>> {
-    Read::each(device, problems, surfaces, o, on)
+    Read::each(device, problems, surfaces, &o.settings(), on)
 }
 
 /// What a call reads of its surfaces, once its problems, surfaces and options are checked.
@@ -229,8 +263,8 @@ impl Read {
         device: &Device,
         problems: &[RestProblem],
         surfaces: &[Surface],
-        o: &RestOptions,
-        per: impl Fn(&RestProblem, &Seen, &RestOptions) -> Vec<T> + Sync,
+        o: &RestSettings,
+        per: impl Fn(&RestProblem, &Seen, &RestSettings) -> Vec<T> + Sync,
     ) -> Result<Vec<Vec<T>>> {
         let read = Read::checked(problems, surfaces, o)?;
         let each = || {
@@ -248,26 +282,13 @@ impl Read {
     pub(super) fn checked(
         problems: &[RestProblem],
         surfaces: &[Surface],
-        o: &RestOptions,
+        o: &RestSettings,
     ) -> Result<Self> {
         ensure_input!(
-            o.turns > 0
-                && o.spacing > 0.0
-                && o.spacing.is_finite()
-                && o.touching > 0.0
-                && o.touching.is_finite()
-                && o.clearance >= 0.0
-                && o.clearance.is_finite()
-                && (0.0..FRAC_PI_2).contains(&o.tipping)
-                && o.friction >= 0.0
-                && o.friction.is_finite(),
-            "rests need a turn, a finite positive spacing and touching, a finite clearance and friction of at least 0 and a tipping angle in [0, pi/2), got {}, {} m, {} m, {} m, {} and {} rad",
+            o.turns > 0 && o.spacing > 0.0 && o.spacing.is_finite(),
+            "rests need a turn and a finite positive spacing, got {} and {} m",
             o.turns,
-            o.spacing,
-            o.touching,
-            o.clearance,
-            o.friction,
-            o.tipping
+            o.spacing
         );
         let mut spots = Vec::with_capacity(surfaces.len());
         for (i, s) in surfaces.iter().enumerate() {
@@ -328,7 +349,7 @@ impl Read {
                 ensure_input!(
                     count <= MOST_SPOTS as f32,
                     "problem {i}: {count} spots {} m apart within {} m of the point to rest near, more than {MOST_SPOTS}; space the spots nearer",
-                    o.touching,
+                    TOUCHING,
                     o.spacing
                 );
             }
@@ -338,14 +359,14 @@ impl Read {
         let mut margins = Vec::with_capacity(surfaces.len());
         for (i, spots) in spots.iter().enumerate() {
             let on = problems.iter().filter(|p| p.surface == i);
-            let grown = on.map(|p| Shape::of(&p.object).grown(o.clearance).radius());
-            let margin = grown.reduce(f32::max).map(|reach| reach + o.touching);
+            let grown = on.map(|p| Shape::of(&p.object).grown(CLEARANCE).radius());
+            let margin = grown.reduce(f32::max).map(|reach| reach + TOUCHING);
             if let (Some(spots), Some(margin)) = (spots, margin) {
-                let cells = Field::cells(spots.lower, spots.upper, o.touching, margin);
+                let cells = Field::cells(spots.lower, spots.upper, TOUCHING, margin);
                 ensure_input!(
                     cells <= field::MOST_CELLS,
                     "surface {i}: {cells} cells {} m wide over its support and the {margin} m around it that its objects reach, more than {}; read it in wider cells",
-                    o.touching,
+                    TOUCHING,
                     field::MOST_CELLS
                 );
             }
@@ -355,18 +376,18 @@ impl Read {
     }
 
     /// Each surface a problem names, read once, on the device's threads.
-    pub(super) fn seen(&self, surfaces: &[Surface], o: &RestOptions) -> Vec<Option<Seen>> {
+    pub(super) fn seen(&self, surfaces: &[Surface], o: &RestSettings) -> Vec<Option<Seen>> {
         (0..surfaces.len())
             .into_par_iter()
             .map(|i| {
                 let (spots, margin) = (self.spots[i]?, self.margins[i]?);
                 let (s, lower, upper) = (&surfaces[i], spots.lower, spots.upper);
-                // A copy each way: chosen inside the loop over every point, the option cost
+                // A copy each way: chosen inside the loop over every point, the setting cost
                 // reading a surface without it a percent.
                 let field = if o.seen_from_above_holds {
-                    Field::new::<true>(s, lower, upper, o.touching, margin)
+                    Field::new::<true>(s, lower, upper, TOUCHING, margin)
                 } else {
-                    Field::new::<false>(s, lower, upper, o.touching, margin)
+                    Field::new::<false>(s, lower, upper, TOUCHING, margin)
                 };
                 Some(Seen { field, spots })
             })
@@ -437,8 +458,8 @@ struct Closer {
 impl Closer {
     /// Along x and along y, the spots about `near` that lie within the spacing of it and over
     /// the support of `spots`, where alone a rest's middle can be.
-    fn about(near: Vec2, spots: &Spots, o: &RestOptions) -> [Self; 2] {
-        let cell = o.touching;
+    fn about(near: Vec2, spots: &Spots, o: &RestSettings) -> [Self; 2] {
+        let cell = TOUCHING;
         let first = ((spots.lower - near).max(Vec2::splat(-o.spacing)) / cell).ceil();
         let last = ((spots.upper - near).min(Vec2::splat(o.spacing)) / cell).floor();
         let along = |axis: usize| Self {
@@ -474,7 +495,7 @@ struct Setting<'a> {
     shape: Shape,
     /// The shape grown by the clearance it keeps.
     grown: Shape,
-    o: &'a RestOptions,
+    o: &'a RestSettings,
 }
 
 impl Setting<'_> {
@@ -536,11 +557,11 @@ impl Setting<'_> {
             s.center = center;
         }
         s.touch
-            .contacts(self.field, object, center, o.touching, &mut s.contacts);
+            .contacts(self.field, object, center, TOUCHING, &mut s.contacts);
         let size = self.shape.radius();
         match s
             .statics
-            .holds::<WHY>(&s.contacts, center, size, o.tipping, o.friction)
+            .holds::<WHY>(&s.contacts, center, size, o.tipping, FRICTION)
         {
             Holding::By(tipping) => {
                 if WHY {
@@ -584,7 +605,7 @@ impl Setting<'_> {
         // a cradle lie within `touching` under it unless they stand steeper than 83 degrees.
         // Half the spacing on and `touching` more, so that a place midway between two spots is
         // in reach of both.
-        let (far, fine) = (0.5 * o.spacing + o.touching, o.touching / 16.0);
+        let (far, fine) = (0.5 * o.spacing + TOUCHING, TOUCHING / 16.0);
         let ratio = 0.618_034f32;
         let rounds = ((far / fine).ln() / -ratio.ln()).ceil().max(0.0) as usize;
         let (mut from, mut to) = (0.0, far);
@@ -607,7 +628,7 @@ impl Setting<'_> {
 }
 
 /// `p`'s rests on the surface it names, as `seen`.
-fn on(p: &RestProblem, seen: &Seen, o: &RestOptions) -> Vec<Rest> {
+fn on(p: &RestProblem, seen: &Seen, o: &RestSettings) -> Vec<Rest> {
     let problem = Problem::new(p, seen, o);
     let spots = seen.spots;
     // Each kind of turn's rests in their order, the kinds side by side.
@@ -624,7 +645,7 @@ fn on(p: &RestProblem, seen: &Seen, o: &RestOptions) -> Vec<Rest> {
         // grid's spot and a closer one, within half of that, so that a closer spot a cell from
         // a grid's is a place of its own. Those kept, by the cell that wide they are in, each
         // with whether it rolled and whether it is of the closer spots.
-        let one = o.touching.min(0.5 * o.spacing);
+        let one = TOUCHING.min(0.5 * o.spacing);
         let mut cells: HashMap<[i32; 3], Vec<(Vec3, bool, bool)>> = HashMap::new();
         for (k, outcome) in found.into_iter().enumerate() {
             let Outcome::Rests(rest, rolled) = outcome else {
@@ -696,7 +717,7 @@ pub(super) fn cost_from(near: Option<Vec3>, at: Vec3) -> f32 {
 
 /// The turns `o` gives of `rotation`, and for each the first that sets `shape` down as it does:
 /// what is found at a turn is found once for its kind.
-pub(super) fn turns(shape: Shape, rotation: Quat, o: &RestOptions) -> (Vec<Quat>, Vec<usize>) {
+pub(super) fn turns(shape: Shape, rotation: Quat, o: &RestSettings) -> (Vec<Quat>, Vec<usize>) {
     let rotation = world::unit(rotation);
     let turns: Vec<Quat> = (0..o.turns)
         .map(|k| Quat::from_rotation_z(TAU * k as f32 / o.turns as f32) * rotation)
@@ -820,12 +841,12 @@ struct Tried {
 }
 
 impl<'a> Problem<'a> {
-    fn new(p: &RestProblem, seen: &'a Seen, o: &'a RestOptions) -> Self {
+    fn new(p: &RestProblem, seen: &'a Seen, o: &'a RestSettings) -> Self {
         let shape = Shape::of(&p.object);
         let setting = Setting {
             field: &seen.field,
             shape,
-            grown: shape.grown(o.clearance),
+            grown: shape.grown(CLEARANCE),
             o,
         };
         let (turns, first) = turns(shape, p.rotation, o);
@@ -836,7 +857,7 @@ impl<'a> Problem<'a> {
             for j in 0..rows.count {
                 for i in 0..across.count {
                     let cells = Vec2::new(across.first + i as f32, rows.first + j as f32);
-                    let aside = cells * o.touching;
+                    let aside = cells * TOUCHING;
                     if aside.length() <= o.spacing {
                         closer.push(near.truncate() + aside);
                     }
@@ -873,8 +894,8 @@ impl<'a> Problem<'a> {
         }
     }
 
-    /// Each kind of turn tried ([`tried`](Self::tried)), and with
-    /// [`RestOptions::look_closer`], where the object nearly rests, looked at closer about one
+    /// Each kind of turn tried ([`tried`](Self::tried)), and where the settings look closer
+    /// ([`LOOK_CLOSER`]), where the object nearly rests, looked at closer about one
     /// place ([`look_closer`](Self::look_closer)): at every kind where the caller says where it
     /// would have the object, and otherwise only where no spot of the grid rests at any turn, so
     /// that a search that finds rests costs what it did.
@@ -938,8 +959,13 @@ fn tipping_nearest(
 /// within `spacing` of `near`, wherever it lies, whose own spots cover them.
 // In line, as before `falls_into` called it too: shared, it left the search's closer look.
 #[inline(always)]
-pub(super) fn nearer(about: Vec2, spots: &Spots, near: Option<Vec2>, o: &RestOptions) -> Vec<Vec2> {
-    let cell = o.touching;
+pub(super) fn nearer(
+    about: Vec2,
+    spots: &Spots,
+    near: Option<Vec2>,
+    o: &RestSettings,
+) -> Vec<Vec2> {
+    let cell = TOUCHING;
     let from = ((about - o.spacing).max(spots.lower) / cell)
         .ceil()
         .as_ivec2();
@@ -1002,7 +1028,7 @@ pub enum RestFailure {
         /// What would be in its way there even if it were held.
         blocked: Option<Blocking>,
     },
-    /// It is held, but its weight can be tipped by less than [`RestOptions::tipping`].
+    /// It is held, but its weight can be tipped by less than 5° ([`rests_on`]).
     Tips {
         /// The object's frame set down there.
         pose: Pose,
@@ -1050,37 +1076,35 @@ impl fmt::Display for RestFailure {
     }
 }
 
-/// A point in the way of an object set down: within [`RestOptions::clearance`] of it, or over it.
+/// A point in the way of an object set down: within 1 cm of it, or over it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Blocking {
     /// The point, the first the check meets.
     pub point: Vec3,
-    /// Whether it is the support's own, an underside of it that faces down (and, with
-    /// [`RestOptions::seen_from_above_holds`], was not seen from above), and not a reading left
-    /// unflagged. Flags that leave out part of what the object would lie against give points
-    /// that are not; a support seen from below gives points that are.
+    /// Whether it is the support's own, an underside of it that faces down and was not seen from
+    /// above, and not a reading left unflagged. Flags that leave out part of what the object would
+    /// lie against give points that are not; a support seen from below gives points that are.
     pub support: bool,
 }
 
 /// Why each of `problems` has no rest, given `rests`, what [`rests_on`] found for them with `o`:
-/// `None` where it has one. The search is run again as `rests_on` ran it with `o`, whether it
-/// looks closer ([`RestOptions::look_closer`]) and how it reads the support
-/// ([`RestOptions::seen_from_above_holds`]) included, so pass the options the rests were found
-/// with. The answer is how far the search came: in this order, a place where it rests but for a
-/// point in its way ([`RestFailure::Blocked`], the steadiest such place), one where it is held
-/// but tips too easily (`Tips`, the steadiest), one where it touches the support and is not held
-/// (`Unheld`, the one nearest the problem's `near`, or without one the middle of the support seen
-/// from above), and none where nothing of the support lies under it anywhere (`Unsupported`); of
-/// two alike, that at the lower turn, then at the lower spot.
+/// `None` where it has one. The search is run again as `rests_on` ran it with `o`, looking closer
+/// as it does, so pass the options the rests were found with. The answer is how far the search
+/// came: in this order, a place where it rests but for a point in its way
+/// ([`RestFailure::Blocked`], the steadiest such place), one where it is held but tips too easily
+/// (`Tips`, the steadiest), one where it touches the support and is not held (`Unheld`, the one
+/// nearest the problem's `near`, or without one the middle of the support seen from above), and
+/// none where nothing of the support lies under it anywhere (`Unsupported`); of two alike, that at
+/// the lower turn, then at the lower spot.
 ///
 /// Where it is not held or tips, what would be in its way there even if it held comes with it:
 /// flags that leave out part of what the object must lie against both leave it unheld and put
 /// that part in its way. The problems with no rest are searched again, every spot's outcome
 /// kept, and where the furthest stage is `Tips` or `Blocked` each of its places is judged once
 /// more for the steadiest, so this costs one to two more searches of those problems: on a table
-/// where a box asked to tip 40 degrees tips everywhere, 63 ms to search and 126 ms to say why. It
-/// runs only when asked for, here.
+/// where a box tips everywhere, as one held to tipping 40 degrees does, 63 ms to search and 126 ms
+/// to say why. It runs only when asked for, here.
 pub fn rest_failures(
     device: &Device,
     problems: &[RestProblem],
@@ -1088,6 +1112,7 @@ pub fn rest_failures(
     rests: &[Vec<Rest>],
     o: &RestOptions,
 ) -> Result<Vec<Option<RestFailure>>> {
+    let o = &o.settings();
     Read::checked(problems, surfaces, o)?;
     ensure_input!(
         rests.len() == problems.len(),
@@ -1123,7 +1148,7 @@ fn failure(
     p: &RestProblem,
     seen: &Seen,
     surface: &Surface,
-    o: &RestOptions,
+    o: &RestSettings,
 ) -> Option<RestFailure> {
     let problem = Problem::new(p, seen, o);
     let searched = problem.search();
@@ -1318,7 +1343,7 @@ mod tests {
     fn searched(
         object: Obstacle,
         surface: &Surface,
-        o: &RestOptions,
+        o: &RestSettings,
     ) -> Vec<(Vec<Vec2>, bool, bool)> {
         let p = RestProblem::new(object, 0);
         let surfaces = std::slice::from_ref(surface);
@@ -1343,7 +1368,7 @@ mod tests {
     /// does.
     #[test]
     fn a_search_that_finds_rests_sets_nothing_closer() {
-        let o = RestOptions::default();
+        let o = RestSettings::default();
         let tall = Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.02, 0.02, 0.1));
         let kinds = searched(tall, &table(0.0), &o);
         assert!(kinds.iter().any(|(_, rests, _)| *rests));
@@ -1355,22 +1380,81 @@ mod tests {
     /// set closer for it is at most one spot's disc a kind of turn, whatever the noise.
     #[test]
     fn where_nothing_rests_one_disc_a_turn_is_set_closer() {
-        let o = RestOptions::default();
+        let o = RestSettings::default();
         let slender = Obstacle::cylinder(Vec3::ZERO, 0.01, 0.12);
         let kinds = searched(slender, &table(0.001), &o);
         // The lattice points within a spacing of a grid's spot, which lies half a spacing from the
         // lattice's origin, in cells.
-        let spot = Vec2::splat(0.5 * o.spacing / o.touching);
-        let reach = (o.spacing / o.touching).ceil() as i32 + 1;
+        let spot = Vec2::splat(0.5 * o.spacing / TOUCHING);
+        let reach = (o.spacing / TOUCHING).ceil() as i32 + 1;
         let around = (-reach..=reach).flat_map(|i| (-reach..=reach).map(move |j| (i, j)));
         let disc = around
             .map(|(i, j)| Vec2::new(i as f32, j as f32) + spot.round())
-            .filter(|at| at.distance(spot) * o.touching <= o.spacing)
+            .filter(|at| at.distance(spot) * TOUCHING <= o.spacing)
             .count();
         assert!(kinds.iter().all(|(_, rests, _)| !rests));
         assert!(kinds.iter().any(|(nearer, _, _)| !nearer.is_empty()));
         for (nearer, _, _) in &kinds {
             assert!(nearer.len() <= disc, "{} past {disc}", nearer.len());
         }
+    }
+
+    /// A slope rising 30 degrees toward -y, 20 cm square, through the origin, with a lip 1 cm high
+    /// and wide along its foot at y = 0.1: points 2 mm apart, all of it the support.
+    fn rack() -> Surface {
+        let (sin, cos) = 30f32.to_radians().sin_cos();
+        let (normal, down) = (Vec3::new(0.0, sin, cos), Vec3::new(0.0, cos, -sin));
+        let mut s = Surface::default();
+        let mut face = |middle: Vec3, normal: Vec3, across: [Vec3; 2], half: [f32; 2]| {
+            let steps = |h: f32| (2.0 * h / 0.002).round() as i32;
+            for i in 0..=steps(half[0]) {
+                for j in 0..=steps(half[1]) {
+                    let (u, v) = (i as f32 * 0.002 - half[0], j as f32 * 0.002 - half[1]);
+                    s.points.push(middle + across[0] * u + across[1] * v);
+                    s.normals.push(normal);
+                }
+            }
+        };
+        let foot = down * 0.1;
+        face(Vec3::ZERO, normal, [Vec3::X, down], [0.1, 0.1]);
+        let front = foot + Vec3::Z * 0.005;
+        face(front, Vec3::NEG_Y, [Vec3::X, Vec3::Z], [0.1, 0.005]);
+        let top = foot + Vec3::new(0.0, 0.005, 0.01);
+        face(top, Vec3::Z, [Vec3::X, Vec3::Y], [0.1, 0.005]);
+        s
+    }
+
+    /// An upright bottle against the rack's lip, its rim on the slope and its bottom on the lip,
+    /// asked to tip 10 degrees, tips as far as the steadiest of its rests at 5 does: found as a
+    /// rest's is, looking closer, where two stretches of support push it different ways.
+    #[test]
+    fn what_tips_tips_as_far_as_a_rest_would_be_found_to() {
+        let p = RestProblem::new(Obstacle::cylinder(Vec3::ZERO, 0.0215, 0.079), 0);
+        let rack = rack();
+        let surfaces = std::slice::from_ref(&rack);
+        let seen = |o: &RestSettings| {
+            let read = Read::checked(std::slice::from_ref(&p), surfaces, o);
+            let read = read.expect("a problem rests_on takes");
+            read.seen(surfaces, o).remove(0).expect("a support to read")
+        };
+        let o = RestSettings::default();
+        let rests = on(&p, &seen(&o), &o);
+        let steadiest = rests.iter().map(|r| r.tipping).fold(0.0, f32::max);
+        let steadier = RestSettings {
+            tipping: 10f32.to_radians(),
+            ..o
+        };
+        assert!(
+            steadiest > o.tipping && steadiest < steadier.tipping,
+            "the steadiest rest tips {steadiest} rad, between the two asked for"
+        );
+        let why = failure(&p, &seen(&steadier), &rack, &steadier);
+        let Some(RestFailure::Tips { tipping, .. }) = why else {
+            panic!("not tipping against the lip: {why:?}");
+        };
+        assert!(
+            (tipping - steadiest).abs() < 0.5f32.to_radians(),
+            "it tips {tipping} rad, as the steadiest rest {steadiest} to half a degree"
+        );
     }
 }

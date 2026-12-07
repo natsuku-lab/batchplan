@@ -29,13 +29,13 @@ use crate::error::{Result, ensure_input, input};
 use crate::gpu::GpuBackend;
 use crate::held::{self, Fits, Held, Holders};
 #[cfg(feature = "plan")]
-use crate::ik::{IkBatch, IkOptions, IkProblem};
+use crate::ik::{IkBatch, IkOptions, IkProblem, IkSettings};
 #[cfg(feature = "plan")]
 use crate::meshes::Clearance;
 use crate::robot::Robot;
 use crate::sdf::{DepthImage, Layout, Occupancy, RobotMask, Weighing};
 #[cfg(feature = "plan")]
-use crate::trajopt::{self, PlanOptions};
+use crate::trajopt::{self, PlanSettings};
 use crate::types::{Hand, ObstacleId, WorldId};
 #[cfg(feature = "plan")]
 use crate::types::{JointPaths, Pose};
@@ -523,10 +523,10 @@ impl Device {
             for p in 0..points {
                 paths.path_mut(0)[p * n..(p + 1) * n].copy_from_slice(q);
             }
-            let o = PlanOptions {
+            let o = PlanSettings {
                 iterations: 1,
                 control_points: points,
-                ..PlanOptions::default()
+                ..PlanSettings::default()
             };
             self.trajopt(&worlds, &[WorldId(0)], &[None], &mut paths, &o, None)?;
         }
@@ -805,7 +805,7 @@ impl Device {
         worlds: &Worlds,
         batch: IkBatch<'_>,
         q: &mut [f32],
-        o: &IkOptions,
+        o: &IkSettings,
     ) -> Result<Vec<[f32; 4]>> {
         self.check_batch(worlds, batch.item_world, q.len(), self.robot().dof())?;
         let (items, hands) = (batch.item_world.len(), self.robot().hands());
@@ -839,7 +839,7 @@ impl Device {
         item_world: &[WorldId],
         item_region: &[Option<Arc<Region>>],
         paths: &mut JointPaths,
-        o: &PlanOptions,
+        o: &PlanSettings,
         deadline: Option<Instant>,
     ) -> Result<()> {
         ensure_input!(
@@ -990,17 +990,17 @@ pub(crate) trait Backend: Send + Sync {
     /// no steps and are measured where they start, as with `iterations: 0`. Returns each item's
     /// largest position and rotation errors over its targeted hands, then the `[world, self]`
     /// clearance of its final configuration (as `clearance` gives it): `[position error, rotation
-    /// error, world clearance, self clearance]`. Where the options screen (`IkOptions::screens`),
-    /// items are `IkOptions::seeds` to a problem, and past the screening only `kept` of each
-    /// stepping problem's take steps (`IkOptions::standing`), collisions counting in the choice
-    /// where the steps push away from them (`IkOptions::pushes`).
+    /// error, world clearance, self clearance]`. Where the options screen (`IkSettings::screens`),
+    /// items are `IkSettings::seeds` to a problem, and past the screening only `kept` of each
+    /// stepping problem's take steps (`IkSettings::standing`), collisions counting in the choice
+    /// where the steps push away from them (`IkSettings::pushes`).
     #[cfg(feature = "plan")]
     fn ik(
         &self,
         worlds: &Worlds,
         batch: IkBatch<'_>,
         q: &mut [f32],
-        o: &IkOptions,
+        o: &IkSettings,
     ) -> Result<Vec<[f32; 4]>>;
     /// Optimizes each path's control points in place, holding the three at each end fixed, and
     /// stops between rounds once `deadline` passes.
@@ -1011,7 +1011,7 @@ pub(crate) trait Backend: Send + Sync {
         item_world: &[WorldId],
         item_region: &[Option<Arc<Region>>],
         paths: &mut JointPaths,
-        o: &PlanOptions,
+        o: &PlanSettings,
         deadline: Option<Instant>,
     ) -> Result<()>;
     /// The stored values of a distance grid over `grid` (`sdf::depth_occupancy` for images, then
