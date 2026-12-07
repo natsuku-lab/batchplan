@@ -6,7 +6,7 @@ use pyo3::types::PyDict;
 
 use crate::device::{Device, Worlds};
 use crate::error::OrRaise;
-use crate::field::{self, Deferred, Field, In, Out, Tuple, tuple_field, value_class};
+use crate::field::{self, Deferred, Field, In, Out, Tuple, mirror_enum, tuple_field, value_class};
 use crate::ik::HandResidual;
 
 value_class! {
@@ -181,115 +181,40 @@ value_class! {
 
 tuple_field!(batchplan::ToolPath);
 
-/// Why a tool path's motion stops short, and the pose it stops before (`at`).
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) enum ToolPathStop {
-    /// A task’s stroke or straight move rounded to its start.
-    Stationary(),
-    /// No configuration near the last one reaches this pose: it lies beyond the arm's reach or
-    /// its joint limits, at a singularity the arm cannot step through, or where the joints a
-    /// path holds (`ToolPath.hold`) leave too few to keep the hand on it.
-    #[pyo3(constructor = (at, waypoint = None, hands = Python::attach(|py| {
+mirror_enum! {
+    /// Why a tool path's motion stops short, and the pose it stops before (`at`).
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) enum ToolPathStop {
+        /// A task’s stroke or straight move rounded to its start.
+        Stationary(),
+        /// No configuration near the last one reaches this pose: it lies beyond the arm's reach or
+        /// its joint limits, at a singularity the arm cannot step through, or where the joints a
+        /// path holds (`ToolPath.hold`) leave too few to keep the hand on it.
+        #[pyo3(constructor = (at, waypoint = None, hands = Python::attach(|py| {
             Tuple::empty(py)
         })))]
-    Unreachable {
-        at: Out<batchplan::Pose>,
-        waypoint: Option<usize>,
-        hands: Tuple<HandResidual>,
-    },
-    /// The hand's next step collides, or the start does, with `contacts`, nearest first. At the
-    /// start (`fraction` 0), a link against what a hand holds (`RobotPart.Held`) may be of a
-    /// hand that has let go of it and backs off, or of one that works on it: name that hand's
-    /// links (`Robot.hand_links`) in the hold's `Held.touch_links`, and they may touch it.
-    #[pyo3(constructor = (at, contacts = Python::attach(|py| Tuple::empty(py))))]
-    Collision {
-        at: Out<batchplan::Pose>,
-        contacts: Tuple<Out<batchplan::Contact>>,
-    },
-    /// Configurations reach the poses on either side of this one, but the joints would jump
-    /// between them, as a wrist spins half a turn at a singularity.
-    Jump { at: Out<batchplan::Pose> },
-}
-
-impl ToolPathStop {
-    pub(crate) fn new(py: Python<'_>, value: &batchplan::ToolPathStop) -> PyResult<Self> {
-        use batchplan::ToolPathStop as Native;
-        Ok(match value {
-            Native::Stationary => Self::Stationary(),
-            Native::Unreachable {
-                at,
-                waypoint,
-                hands,
-            } => Self::Unreachable {
-                at: <Out<batchplan::Pose> as crate::field::Mirror>::from_native(py, at)?,
-                waypoint: <Option<usize> as crate::field::Mirror>::from_native(py, waypoint)?,
-                hands: <Tuple<HandResidual> as crate::field::Mirror>::from_native(py, hands)?,
-            },
-            Native::Collision { at, contacts } => Self::Collision {
-                at: <Out<batchplan::Pose> as crate::field::Mirror>::from_native(py, at)?,
-                contacts: <Tuple<Out<batchplan::Contact>> as crate::field::Mirror>::from_native(
-                    py, contacts,
-                )?,
-            },
-            Native::Jump { at } => Self::Jump {
-                at: <Out<batchplan::Pose> as crate::field::Mirror>::from_native(py, at)?,
-            },
-        })
+        Unreachable {
+            at: Out<batchplan::Pose>,
+            waypoint: Option<usize>,
+            hands: Tuple<HandResidual>,
+        },
+        /// The hand's next step collides, or the start does, with `contacts`, nearest first. At the
+        /// start (`fraction` 0), a link against what a hand holds (`RobotPart.Held`) may be of a
+        /// hand that has let go of it and backs off, or of one that works on it: name that hand's
+        /// links (`Robot.hand_links`) in the hold's `Held.touch_links`, and they may touch it.
+        #[pyo3(constructor = (at, contacts = Python::attach(|py| Tuple::empty(py))))]
+        Collision {
+            at: Out<batchplan::Pose>,
+            contacts: Tuple<Out<batchplan::Contact>>,
+        },
+        /// Configurations reach the poses on either side of this one, but the joints would jump
+        /// between them, as a wrist spins half a turn at a singularity.
+        Jump { at: Out<batchplan::Pose> },
     }
-    fn native(&self, py: Python<'_>) -> PyResult<batchplan::ToolPathStop> {
-        use batchplan::ToolPathStop as Native;
-        Ok(match self {
-            Self::Stationary() => Native::Stationary,
-            Self::Unreachable {
-                at,
-                waypoint,
-                hands,
-            } => Native::Unreachable {
-                at: crate::field::Mirror::native(at, py)?,
-                waypoint: crate::field::Mirror::native(waypoint, py)?,
-                hands: crate::field::Mirror::native(hands, py)?,
-            },
-            Self::Collision { at, contacts } => Native::Collision {
-                at: crate::field::Mirror::native(at, py)?,
-                contacts: crate::field::Mirror::native(contacts, py)?,
-            },
-            Self::Jump { at } => Native::Jump {
-                at: crate::field::Mirror::native(at, py)?,
-            },
-        })
-    }
-}
-
-#[pymethods]
-impl ToolPathStop {
+    mirrors batchplan::ToolPathStop;
+    from(py); to(py);
     /// The stop in words, as batchplan prints it.
-    fn __str__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(self.native(py)?.to_string())
-    }
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(match self {
-            Self::Stationary() => "ToolPathStop.Stationary()".to_owned(),
-            Self::Unreachable {
-                at,
-                waypoint,
-                hands,
-            } => format!(
-                "ToolPathStop.Unreachable(at={}, waypoint={}, hands={})",
-                crate::field::Mirror::repr(at, py)?,
-                crate::field::Mirror::repr(waypoint, py)?,
-                crate::field::Mirror::repr(hands, py)?
-            ),
-            Self::Collision { at, contacts } => format!(
-                "ToolPathStop.Collision(at={}, contacts={})",
-                crate::field::Mirror::repr(at, py)?,
-                crate::field::Mirror::repr(contacts, py)?
-            ),
-            Self::Jump { at } => format!(
-                "ToolPathStop.Jump(at={})",
-                crate::field::Mirror::repr(at, py)?
-            ),
-        })
-    }
+    display(py); representation(py);
 }
 
 impl Field for batchplan::ToolPathStop {

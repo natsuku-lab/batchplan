@@ -7,7 +7,7 @@ use pyo3::types::PyDict;
 
 use crate::device::Device;
 use crate::error::OrRaise;
-use crate::field::{self, Deferred, Field, In, Out, Tuple, tuple_field, value_class};
+use crate::field::{self, Deferred, Field, In, Out, Tuple, mirror_enum, tuple_field, value_class};
 use crate::world::{Obstacle, Pose};
 
 value_class! {
@@ -224,115 +224,39 @@ impl Field for batchplan::Blocking {
     }
 }
 
-/// Why a problem of `rests_on` has no rest (`rest_failures`): how near the search came.
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) enum RestFailure {
-    /// Nothing of the support lies under the object anywhere it was set down.
-    Unsupported(),
-    /// Set down at `pose`, it touches the support (`support`, as `Rest.support`) and that does
-    /// not hold it. `push` is the unit mean of the directions the support pushes it along
-    /// there, zero where it touches nothing; `blocked` what would be in its way there even if
-    /// it were held (`Blocking`), or `None`.
-    Unheld {
-        pose: Out<batchplan::Pose>,
-        support: Out<Vec<Vec3>>,
-        push: Out<Vec3>,
-        blocked: Out<Option<batchplan::Blocking>>,
-    },
-    /// It is held at `pose`, but its weight can be tipped only by `tipping` (radians), less
-    /// than 5°; `blocked` what would be in its way there even if it held.
-    Tips {
-        pose: Out<batchplan::Pose>,
-        support: Out<Vec<Vec3>>,
-        tipping: f64,
-        blocked: Out<Option<batchplan::Blocking>>,
-    },
-    /// It rests (`rest`, a `Rest`), but for a point in its way (`by`, a `Blocking`).
-    Blocked {
-        rest: Out<batchplan::Rest>,
-        by: Out<batchplan::Blocking>,
-    },
-}
-
-impl RestFailure {
-    pub(crate) fn new(py: Python<'_>, value: &batchplan::RestFailure) -> PyResult<Self> {
-        use batchplan::RestFailure as Native;
-        Ok(match value {
-            Native::Unsupported => Self::Unsupported(),
-            Native::Unheld {
-                pose,
-                support,
-                push,
-                blocked,
-            } => Self::Unheld {
-                pose: <Out<batchplan::Pose> as crate::field::Mirror>::from_native(py, pose)?,
-                support: <Out<Vec<Vec3>> as crate::field::Mirror>::from_native(py, support)?,
-                push: <Out<Vec3> as crate::field::Mirror>::from_native(py, push)?,
-                blocked: <Out<Option<batchplan::Blocking>> as crate::field::Mirror>::from_native(
-                    py, blocked,
-                )?,
-            },
-            Native::Tips {
-                pose,
-                support,
-                tipping,
-                blocked,
-            } => Self::Tips {
-                pose: <Out<batchplan::Pose> as crate::field::Mirror>::from_native(py, pose)?,
-                support: <Out<Vec<Vec3>> as crate::field::Mirror>::from_native(py, support)?,
-                tipping: <f64 as crate::field::Mirror>::from_native(py, tipping)?,
-                blocked: <Out<Option<batchplan::Blocking>> as crate::field::Mirror>::from_native(
-                    py, blocked,
-                )?,
-            },
-            Native::Blocked { rest, by } => Self::Blocked {
-                rest: <Out<batchplan::Rest> as crate::field::Mirror>::from_native(py, rest)?,
-                by: <Out<batchplan::Blocking> as crate::field::Mirror>::from_native(py, by)?,
-            },
-        })
+mirror_enum! {
+    /// Why a problem of `rests_on` has no rest (`rest_failures`): how near the search came.
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) enum RestFailure {
+        /// Nothing of the support lies under the object anywhere it was set down.
+        Unsupported(),
+        /// Set down at `pose`, it touches the support (`support`, as `Rest.support`) and that does
+        /// not hold it. `push` is the unit mean of the directions the support pushes it along
+        /// there, zero where it touches nothing; `blocked` what would be in its way there even if
+        /// it were held (`Blocking`), or `None`.
+        Unheld {
+            pose: Out<batchplan::Pose>,
+            support: Out<Vec<Vec3>>,
+            push: Out<Vec3>,
+            blocked: Out<Option<batchplan::Blocking>>,
+        },
+        /// It is held at `pose`, but its weight can be tipped only by `tipping` (radians), less
+        /// than 5°; `blocked` what would be in its way there even if it held.
+        Tips {
+            pose: Out<batchplan::Pose>,
+            support: Out<Vec<Vec3>>,
+            tipping: f64,
+            blocked: Out<Option<batchplan::Blocking>>,
+        },
+        /// It rests (`rest`, a `Rest`), but for a point in its way (`by`, a `Blocking`).
+        Blocked { rest: Out<batchplan::Rest>, by: Out<batchplan::Blocking> },
     }
-    fn native(&self, py: Python<'_>) -> PyResult<batchplan::RestFailure> {
-        use batchplan::RestFailure as Native;
-        Ok(match self {
-            Self::Unsupported() => Native::Unsupported,
-            Self::Unheld {
-                pose,
-                support,
-                push,
-                blocked,
-            } => Native::Unheld {
-                pose: crate::field::Mirror::native(pose, py)?,
-                support: crate::field::Mirror::native(support, py)?,
-                push: crate::field::Mirror::native(push, py)?,
-                blocked: crate::field::Mirror::native(blocked, py)?,
-            },
-            Self::Tips {
-                pose,
-                support,
-                tipping,
-                blocked,
-            } => Native::Tips {
-                pose: crate::field::Mirror::native(pose, py)?,
-                support: crate::field::Mirror::native(support, py)?,
-                tipping: crate::field::Mirror::native(tipping, py)?,
-                blocked: crate::field::Mirror::native(blocked, py)?,
-            },
-            Self::Blocked { rest, by } => Native::Blocked {
-                rest: crate::field::Mirror::native(rest, py)?,
-                by: crate::field::Mirror::native(by, py)?,
-            },
-        })
-    }
-}
-
-#[pymethods]
-impl RestFailure {
+    mirrors batchplan::RestFailure;
+    from(py); to(py);
     /// How near the search came, in words, as batchplan prints it.
-    fn __str__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(self.native(py)?.to_string())
-    }
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(match self {
+    display(py);
+    repr(this, py) {
+        Ok(match this {
             Self::Unsupported() => "RestFailure.Unsupported()".to_owned(),
             Self::Unheld { pose, blocked, .. } => format!(
                 "RestFailure.Unheld(pose={}, blocked={})",

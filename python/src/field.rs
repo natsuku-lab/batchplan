@@ -931,3 +931,114 @@ impl<'a, 'py, T: Field, const AS_GIVEN: bool> FromPyObject<'a, 'py> for Out<T, A
         Ok(Self(obj.to_owned().unbind(), std::marker::PhantomData))
     }
 }
+
+/// A data-carrying enum with the native variant and field names. Empty Python tuple variants
+/// mirror Rust unit variants. A custom repr can omit large fields from the printed summary.
+macro_rules! mirror_enum {
+    (
+        $(# $meta:tt)* pub(crate) enum $name:ident {
+            $($(#[$vm:meta])* $variant:ident $fields:tt $(=> $shape:tt)?),* $(,)?
+        }
+        mirrors $inner:path;
+        $(unknown $other:ident($doc:literal);)?
+        $(from($input:ident);)?
+        $(to($output:ident);)?
+        $( $(#[$display_doc:meta])* display($strpy:ident);)?
+        $(representation($reprpy:ident);)?
+        $(repr($this:ident, $py:ident) $body:block)?
+        $(methods { $($method:item)* })?
+    ) => {
+        $crate::field::mirror_enum!(@emit [$(# $meta)*] $name $inner,
+            [$($(#[$vm])* $variant $fields,)* $(#[doc = $doc] $other { description: String },)?]
+            {$($variant $fields $(=> $shape)?),*} [$( $other )?]
+            $(from($input);)? $(to($output);)? $( $(#[$display_doc])* display($strpy);)?
+            $(representation($reprpy);)?
+            $(repr($this, $py) $body)? $(methods { $($method)* })?);
+    };
+    (@emit [$($attr:tt)*] $name:ident $inner:path, [$($decl:tt)*] $variants:tt $unknown:tt
+        $(from($input:ident);)? $(to($output:ident);)?
+        $( $(#[$display_doc:meta])* display($strpy:ident);)?
+        $(representation($reprpy:ident);)? $(repr($this:ident, $py:ident) $body:block)?
+        $(methods { $($method:item)* })?) => {
+        $crate::field::mirror_enum!(@declare [$($attr)*] $name {$($decl)*});
+        impl $name {
+            $(pub(crate) fn new($input: Python<'_>, value: &$inner) -> PyResult<Self> {
+                use $inner as Native;
+                $crate::field::mirror_enum!(@from $input value $variants $unknown)
+            })?
+            $(pub(crate) fn native(&self, $output: Python<'_>) -> PyResult<$inner> {
+                use $inner as Native;
+                $crate::field::mirror_enum!(@to self $output $variants)
+            })?
+        }
+        #[pymethods]
+        impl $name {
+            $($($method)*)?
+            $( $(#[$display_doc])* fn __str__(&self, $strpy: Python<'_>) -> PyResult<String> {
+                Ok(self.native($strpy)?.to_string())
+            })?
+            $(fn __repr__(&self, $reprpy: Python<'_>) -> PyResult<String> {
+                $crate::field::mirror_enum!(@repr self $reprpy $name $variants)
+            })?
+            $(fn __repr__(&self, $py: Python<'_>) -> PyResult<String> {
+                let $this = self;
+                $body
+            })?
+        }
+    };
+    // PyO3 generates its equality match arms at the span of `eq`. Emit that token together
+    // with the attribute so its arms and their local bindings share the same macro hygiene.
+    (@declare [$(#[doc = $doc:expr])* #[pyclass(module = $module:literal, frozen, eq, hash)]
+        #[derive($($trait:path),*)]] $name:ident $fields:tt) => {
+        $(#[doc = $doc])* #[pyclass(module = $module, frozen, eq, hash)]
+        #[derive($($trait),*)] pub(crate) enum $name $fields
+    };
+    (@declare [$($attr:tt)*] $name:ident $fields:tt) => {
+        $($attr)* pub(crate) enum $name $fields
+    };
+    (@from $py:ident $val:ident {$($v:ident $f:tt $(=> $shape:tt)?),*} [$($other:ident)?]) => {
+        Ok(match $val {
+            $($crate::field::mirror_enum!(@pattern Native::$v $f $(=> $shape)?) =>
+                $crate::field::mirror_enum!(@new Self::$v $f $py),)*
+            $(other => Self::$other { description: format!("{other:?}") },)?
+        })
+    };
+    (@to $val:ident $py:ident {$($v:ident $f:tt $(=> $shape:tt)?),*}) => {
+        Ok(match $val {
+            $($crate::field::mirror_enum!(@bind Self::$v $f) =>
+                $crate::field::mirror_enum!(@native Native::$v $f $py $(=> $shape)?)),*
+        })
+    };
+    (@repr $s:ident $py:ident $name:ident {$($v:ident $fields:tt $(=> $shape:tt)?),*}) => {
+        Ok(match $s {
+            $($crate::field::mirror_enum!(@bind Self::$v $fields) =>
+                $crate::field::mirror_enum!(@text $name $v $fields $py)),*
+        })
+    };
+    (@pattern $e:ident::$v:ident $fields:tt => $shape:tt) => { $e::$v $shape };
+    (@native $e:ident::$v:ident { $($f:ident: $t:ty),+ $(,)? } $py:ident => $shape:tt) => {{
+        $(let $f = $crate::field::Mirror::native($f, $py)?;)+
+        $e::$v $shape
+    }};
+    (@pattern $e:ident::$v:ident ()) => { $e::$v };
+    (@pattern $e:ident::$v:ident { $($f:ident: $t:ty),* $(,)? }) => { $e::$v { $($f),* } };
+    (@bind $e:ident::$v:ident ()) => { $e::$v() };
+    (@bind $e:ident::$v:ident { $($f:ident: $t:ty),* $(,)? }) => { $e::$v { $($f),* } };
+    (@new $e:ident::$v:ident () $py:ident) => { $e::$v() };
+    (@new $e:ident::$v:ident { $($f:ident: $t:ty),* $(,)? } $py:ident) => {
+        $e::$v { $($f: <$t as $crate::field::Mirror>::from_native($py, $f)?),* }
+    };
+    (@native $e:ident::$v:ident () $py:ident) => { $e::$v };
+    (@native $e:ident::$v:ident { $($f:ident: $t:ty),* $(,)? } $py:ident) => {
+        $e::$v { $($f: $crate::field::Mirror::native($f, $py)?),* }
+    };
+    (@text $name:ident $v:ident () $py:ident) => {
+        concat!(stringify!($name), ".", stringify!($v), "()").to_owned()
+    };
+    (@text $name:ident $v:ident { $($f:ident: $t:ty),+ $(,)? } $py:ident) => {{
+        let fields = [$(format!("{}={}", stringify!($f), $crate::field::Mirror::repr($f, $py)?)),+];
+        format!("{}.{}({})", stringify!($name), stringify!($v), fields.join(", "))
+    }};
+}
+
+pub(crate) use mirror_enum;

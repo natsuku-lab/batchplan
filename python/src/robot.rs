@@ -700,75 +700,47 @@ impl IgnoredPair {
     }
 }
 
-/// Why a pair of links is never checked (`IgnoredPair.reason`).
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) enum IgnoreReason {
-    /// A link and its nearest ancestor with geometry.
-    Adjacent(),
-    /// The SRDF (`RobotOptions.srdf`) disables it.
-    Srdf(),
-    /// The description excludes it: an MJCF `<contact><exclude>`.
-    Excluded(),
-    /// The collision model given with the options lists it.
-    Model(),
-    /// An attached object and the link it is attached to, or a link it may touch.
-    Attached(),
-    /// Their spheres overlap at the default configuration.
-    OverlapAtDefault(),
-    /// Their meshes never intersected in `samples` configurations drawn at random
-    /// (`SphereOptions.self_collision_samples`).
-    NeverColliding { samples: usize },
-    /// A reason these bindings don't know yet, as batchplan describes it.
-    Other { description: String },
-}
-
-impl IgnoreReason {
-    pub(crate) fn new(py: Python<'_>, value: &batchplan::IgnoreReason) -> PyResult<Self> {
-        use batchplan::IgnoreReason as Native;
-        Ok(match value {
-            Native::Adjacent => Self::Adjacent(),
-            Native::Srdf => Self::Srdf(),
-            Native::Excluded => Self::Excluded(),
-            Native::Model => Self::Model(),
-            Native::Attached => Self::Attached(),
-            Native::OverlapAtDefault => Self::OverlapAtDefault(),
-            Native::NeverColliding { samples } => Self::NeverColliding {
-                samples: <usize as crate::field::Mirror>::from_native(py, samples)?,
-            },
-            other => Self::Other {
-                description: format!("{other:?}"),
-            },
-        })
+crate::field::mirror_enum! {
+    /// Why a pair of links is never checked (`IgnoredPair.reason`).
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) enum IgnoreReason {
+        /// A link and its nearest ancestor with geometry.
+        Adjacent(),
+        /// The SRDF (`RobotOptions.srdf`) disables it.
+        Srdf(),
+        /// The description excludes it: an MJCF `<contact><exclude>`.
+        Excluded(),
+        /// The collision model given with the options lists it.
+        Model(),
+        /// An attached object and the link it is attached to, or a link it may touch.
+        Attached(),
+        /// Their spheres overlap at the default configuration.
+        OverlapAtDefault(),
+        /// Their meshes never intersected in `samples` configurations drawn at random
+        /// (`SphereOptions.self_collision_samples`).
+        NeverColliding { samples: usize },
     }
+    mirrors batchplan::IgnoreReason;
+    unknown Other("A reason these bindings don't know yet, as batchplan describes it.");
+    from(py);
 }
 
-/// What an ignored pair's meshes can do within the joint limits (`IgnoredPair.meshes`).
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) enum PairMeshes {
-    /// They cannot meet at any joint values within the limits, nor one lie inside the other, by
-    /// branch and bound on their distance.
-    Apart(),
-    /// They meet, `depth` deep at the deepest found (meters): evidence, not a bound. Depth is
-    /// how far any of one link's surface points, at most 3 mm apart and at most 6,000 a link,
-    /// lies inside the other. The robot's checks can miss their contacts up to this deep.
-    Meet { depth: f64 },
-    /// Neither proven apart nor found meeting; `distance` is the least found (meters).
-    Undecided { distance: f64 },
-}
-
-impl PairMeshes {
-    pub(crate) fn new(py: Python<'_>, value: &batchplan::PairMeshes) -> PyResult<Self> {
-        use batchplan::PairMeshes as Native;
-        Ok(match value {
-            Native::Apart => Self::Apart(),
-            Native::Meet { depth } => Self::Meet {
-                depth: <f64 as crate::field::Mirror>::from_native(py, depth)?,
-            },
-            Native::Undecided { distance } => Self::Undecided {
-                distance: <f64 as crate::field::Mirror>::from_native(py, distance)?,
-            },
-        })
+crate::field::mirror_enum! {
+    /// What an ignored pair's meshes can do within the joint limits (`IgnoredPair.meshes`).
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) enum PairMeshes {
+        /// They cannot meet at any joint values within the limits, nor one lie inside the other, by
+        /// branch and bound on their distance.
+        Apart(),
+        /// They meet, `depth` deep at the deepest found (meters): evidence, not a bound. Depth is
+        /// how far any of one link's surface points, at most 3 mm apart and at most 6,000 a link,
+        /// lies inside the other. The robot's checks can miss their contacts up to this deep.
+        Meet { depth: f64 },
+        /// Neither proven apart nor found meeting; `distance` is the least found (meters).
+        Undecided { distance: f64 },
     }
+    mirrors batchplan::PairMeshes;
+    from(py);
 }
 
 /// How well one link's spheres fit its geometry (`Qualification.links`).

@@ -193,8 +193,6 @@ class Handover:
 @disjoint_base
 class Origin:
     """Where a demonstration starts."""
-    @override
-    def __repr__(self) -> str: ...
     @final
     class Nominal(Origin):
         """From a start state toward the goal."""
@@ -217,6 +215,9 @@ class Origin:
         def parent(self) -> int: ...
         @property
         def phase(self) -> float: ...
+
+    @override
+    def __repr__(self) -> str: ...
 
 @final
 class PickPlace:

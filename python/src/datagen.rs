@@ -62,52 +62,19 @@ impl Recovery {
     }
 }
 
-/// Where a demonstration starts.
-#[pyclass(module = "batchplan.datagen", frozen)]
-pub(crate) enum Origin {
-    /// From a start state toward the goal.
-    Nominal(),
-    /// From a perturbed state of demonstration `parent`, `phase` of the way along it: a
-    /// replanned recovery (`parent` an index into the same output), or that state alone
-    /// (`reset_states`, `parent` an index into the demonstrations it perturbs).
-    Recovery { parent: usize, phase: f64 },
-}
-
-impl Origin {
-    pub(crate) fn new(py: Python<'_>, value: &batchplan_data::datagen::Origin) -> PyResult<Self> {
-        use batchplan_data::datagen::Origin as Native;
-        Ok(match value {
-            Native::Nominal => Self::Nominal(),
-            Native::Recovery { parent, phase } => Self::Recovery {
-                parent: <usize as crate::field::Mirror>::from_native(py, parent)?,
-                phase: <f64 as crate::field::Mirror>::from_native(py, phase)?,
-            },
-        })
+crate::field::mirror_enum! {
+    /// Where a demonstration starts.
+    #[pyclass(module = "batchplan.datagen", frozen)]
+    pub(crate) enum Origin {
+        /// From a start state toward the goal.
+        Nominal(),
+        /// From a perturbed state of demonstration `parent`, `phase` of the way along it: a
+        /// replanned recovery (`parent` an index into the same output), or that state alone
+        /// (`reset_states`, `parent` an index into the demonstrations it perturbs).
+        Recovery { parent: usize, phase: f64 },
     }
-    fn native(&self, py: Python<'_>) -> PyResult<batchplan_data::datagen::Origin> {
-        use batchplan_data::datagen::Origin as Native;
-        Ok(match self {
-            Self::Nominal() => Native::Nominal,
-            Self::Recovery { parent, phase } => Native::Recovery {
-                parent: crate::field::Mirror::native(parent, py)?,
-                phase: crate::field::Mirror::native(phase, py)?,
-            },
-        })
-    }
-}
-
-#[pymethods]
-impl Origin {
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(match self {
-            Self::Nominal() => "Origin.Nominal()".to_owned(),
-            Self::Recovery { parent, phase } => format!(
-                "Origin.Recovery(parent={}, phase={})",
-                crate::field::Mirror::repr(parent, py)?,
-                crate::field::Mirror::repr(phase, py)?
-            ),
-        })
-    }
+    mirrors batchplan_data::datagen::Origin;
+    from(py); to(py); representation(py);
 }
 
 impl Field for batchplan_data::datagen::Origin {

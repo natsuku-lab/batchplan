@@ -7,7 +7,9 @@ use pyo3::types::{PyDict, PyTuple};
 
 use crate::device::{CollisionWeights, Device, Worlds};
 use crate::error::OrRaise;
-use crate::field::{self, ArrayLike, Deferred, In, Out, Tuple, tuple_field, value_class};
+use crate::field::{
+    self, ArrayLike, Deferred, In, Out, Tuple, mirror_enum, tuple_field, value_class,
+};
 
 value_class! {
     /// How `solve_ik` searches.
@@ -327,108 +329,40 @@ impl crate::field::Mirror for Tuple<HandResidual> {
     }
 }
 
-/// Why a problem of an `IkResult` has no solution.
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) enum IkFailure {
-    /// No seed reaches the targets within the tolerances, even without the push away from
-    /// obstacles. A target may be beyond the arm's reach or a joint limit, or need more seeds
-    /// or iterations. The seeds of diagnosis's solve without the push give the errors. `hands`
-    /// gives each targeted hand, in hand order, at the seed nearest the targets (the least
-    /// largest position error over the hands plus half a meter per radian of largest rotation
-    /// error), but a hand not `converged` there, other than the one of those that misses most,
-    /// at the seed nearest its own target of those where it is `converged`, where any is. So at
-    /// least one hand is not `converged`, and those not `converged` miss, the one with the
-    /// largest error of those that miss at the seed nearest all the targets and any other at
-    /// every seed.
-    Unreachable { hands: Tuple<HandResidual> },
-    /// Seeds reach the targets, but only in collision: what the one with the most clearance
-    /// collides with, nearest first. A link against what a hand holds (`RobotPart.Held`) may
-    /// be of a hand that works on it: name that hand's links (`Robot.hand_links`) in the hold's
-    /// `Held.touch_links`, and they may touch it.
-    Collides {
-        contacts: Out<Vec<batchplan::Contact>>,
-    },
-    /// No seed in the result reached the targets, but a seed reached them collision-free
-    /// without the push away from obstacles. `hands` gives the original hand errors as for
-    /// `Unreachable`. `configuration` gives the joint values in robot order of the reaching
-    /// seed with the greatest minimum world and self clearance. Use it as a joint goal or IK
-    /// seed.
-    ReachedWithoutPush {
-        hands: Tuple<HandResidual>,
-        configuration: Out<Vec<f32>>,
-    },
-}
-
-impl IkFailure {
-    pub(crate) fn new(py: Python<'_>, value: &batchplan::IkFailure) -> PyResult<Self> {
-        use batchplan::IkFailure as Native;
-        Ok(match value {
-            Native::Unreachable { hands } => Self::Unreachable {
-                hands: <Tuple<HandResidual> as crate::field::Mirror>::from_native(py, hands)?,
-            },
-            Native::Collides { contacts } => Self::Collides {
-                contacts: <Out<Vec<batchplan::Contact>> as crate::field::Mirror>::from_native(
-                    py, contacts,
-                )?,
-            },
-            Native::ReachedWithoutPush {
-                hands,
-                configuration,
-            } => Self::ReachedWithoutPush {
-                hands: <Tuple<HandResidual> as crate::field::Mirror>::from_native(py, hands)?,
-                configuration: <Out<Vec<f32>> as crate::field::Mirror>::from_native(
-                    py,
-                    configuration,
-                )?,
-            },
-        })
+mirror_enum! {
+    /// Why a problem of an `IkResult` has no solution.
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) enum IkFailure {
+        /// No seed reaches the targets within the tolerances, even without the push away from
+        /// obstacles. A target may be beyond the arm's reach or a joint limit, or need more seeds
+        /// or iterations. The seeds of diagnosis's solve without the push give the errors. `hands`
+        /// gives each targeted hand, in hand order, at the seed nearest the targets (the least
+        /// largest position error over the hands plus half a meter per radian of largest rotation
+        /// error), but a hand not `converged` there, other than the one of those that misses most,
+        /// at the seed nearest its own target of those where it is `converged`, where any is. So at
+        /// least one hand is not `converged`, and those not `converged` miss, the one with the
+        /// largest error of those that miss at the seed nearest all the targets and any other at
+        /// every seed.
+        Unreachable { hands: Tuple<HandResidual> },
+        /// Seeds reach the targets, but only in collision: what the one with the most clearance
+        /// collides with, nearest first. A link against what a hand holds (`RobotPart.Held`) may
+        /// be of a hand that works on it: name that hand's links (`Robot.hand_links`) in the hold's
+        /// `Held.touch_links`, and they may touch it.
+        Collides { contacts: Out<Vec<batchplan::Contact>> },
+        /// No seed in the result reached the targets, but a seed reached them collision-free
+        /// without the push away from obstacles. `hands` gives the original hand errors as for
+        /// `Unreachable`. `configuration` gives the joint values in robot order of the reaching
+        /// seed with the greatest minimum world and self clearance. Use it as a joint goal or IK
+        /// seed.
+        ReachedWithoutPush {
+            hands: Tuple<HandResidual>,
+            configuration: Out<Vec<f32>>,
+        },
     }
-    fn native(&self, py: Python<'_>) -> PyResult<batchplan::IkFailure> {
-        use batchplan::IkFailure as Native;
-        Ok(match self {
-            Self::Unreachable { hands } => Native::Unreachable {
-                hands: crate::field::Mirror::native(hands, py)?,
-            },
-            Self::Collides { contacts } => Native::Collides {
-                contacts: crate::field::Mirror::native(contacts, py)?,
-            },
-            Self::ReachedWithoutPush {
-                hands,
-                configuration,
-            } => Native::ReachedWithoutPush {
-                hands: crate::field::Mirror::native(hands, py)?,
-                configuration: crate::field::Mirror::native(configuration, py)?,
-            },
-        })
-    }
-}
-
-#[pymethods]
-impl IkFailure {
+    mirrors batchplan::IkFailure;
+    from(py); to(py);
     /// The failure in words, as batchplan prints it.
-    fn __str__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(self.native(py)?.to_string())
-    }
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(match self {
-            Self::Unreachable { hands } => format!(
-                "IkFailure.Unreachable(hands={})",
-                crate::field::Mirror::repr(hands, py)?
-            ),
-            Self::Collides { contacts } => format!(
-                "IkFailure.Collides(contacts={})",
-                crate::field::Mirror::repr(contacts, py)?
-            ),
-            Self::ReachedWithoutPush {
-                hands,
-                configuration,
-            } => format!(
-                "IkFailure.ReachedWithoutPush(hands={}, configuration={})",
-                crate::field::Mirror::repr(hands, py)?,
-                crate::field::Mirror::repr(configuration, py)?
-            ),
-        })
-    }
+    display(py); representation(py);
 }
 
 /// Collision-free IK from many seeds per problem, all in one batch. A problem with a target past

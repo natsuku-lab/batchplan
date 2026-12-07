@@ -34,52 +34,23 @@ value_class! {
     }
 }
 
-/// A part of the robot: one of its links, by name, or what a hand holds. Where a part may touch
-/// something (`Touch.links`, `Held.touch_links`), a link's name is one too.
-#[pyclass(module = "batchplan", frozen, eq, hash)]
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) enum RobotPart {
-    /// A link of the robot, by its name.
-    Link { name: String },
-    /// What hand `hand` holds.
-    Held { hand: usize },
-}
-
-impl RobotPart {
-    pub(crate) fn new(py: Python<'_>, value: &batchplan::RobotPart) -> PyResult<Self> {
-        use batchplan::RobotPart as Native;
-        Ok(match value {
-            Native::Link(name) => Self::Link {
-                name: <String as crate::field::Mirror>::from_native(py, name)?,
-            },
-            Native::Held(batchplan::Hand(hand)) => Self::Held {
-                hand: <usize as crate::field::Mirror>::from_native(py, hand)?,
-            },
-        })
+crate::field::mirror_enum! {
+    /// A part of the robot: one of its links, by name, or what a hand holds. Where a part may touch
+    /// something (`Touch.links`, `Held.touch_links`), a link's name is one too.
+    #[pyclass(module = "batchplan", frozen, eq, hash)]
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    pub(crate) enum RobotPart {
+        /// A link of the robot, by its name.
+        Link { name: String } => (name),
+        /// What hand `hand` holds.
+        Held { hand: usize } => (batchplan::Hand(hand)),
     }
-    fn native(&self, py: Python<'_>) -> PyResult<batchplan::RobotPart> {
-        use batchplan::RobotPart as Native;
-        Ok(match self {
-            Self::Link { name } => {
-                let name = crate::field::Mirror::native(name, py)?;
-                Native::Link(name)
-            }
-            Self::Held { hand } => {
-                let hand = crate::field::Mirror::native(hand, py)?;
-                Native::Held(batchplan::Hand(hand))
-            }
-        })
-    }
-}
-
-#[pymethods]
-impl RobotPart {
+    mirrors batchplan::RobotPart;
+    from(py); to(py);
     /// The part in words, as batchplan prints it: a link's name, or what a hand holds.
-    fn __str__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(self.native(py)?.to_string())
-    }
-    fn __repr__(&self, _py: Python<'_>) -> PyResult<String> {
-        Ok(match self {
+    display(py);
+    repr(this, _py) {
+        Ok(match this {
             Self::Link { name } => format!("RobotPart.Link({name:?})"),
             Self::Held { hand } => format!("RobotPart.Held({hand})"),
         })
@@ -108,71 +79,29 @@ impl Field for batchplan::RobotPart {
 
 tuple_field!(batchplan::RobotPart);
 
-/// What a part of the robot comes near: an obstacle of the world by its index, or in a task's
-/// stop, the object it sets down or hands over (`part` none, or one of its `Held.parts`), what
-/// rides on it (`Held.carries`), or what rides on the hold a place sets it onto.
-#[pyclass(module = "batchplan", frozen, eq, hash)]
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) enum WorldPart {
-    /// Obstacle `index` of the world.
-    Obstacle { index: usize },
-    /// The object a task sets down or hands over: its `Held.object` (`part` none) or one of its
-    /// `Held.parts`.
-    Object { part: Option<usize> },
-    /// What rides on that object: its `Held.carries[index]`.
-    Rider { index: usize },
-    /// What rides on the hold a place sets its object onto: that hold's `Held.carries[index]`.
-    OntoRider { index: usize },
-}
-
-impl WorldPart {
-    pub(crate) fn new(py: Python<'_>, value: &batchplan::WorldPart) -> PyResult<Self> {
-        use batchplan::WorldPart as Native;
-        Ok(match value {
-            Native::Obstacle(batchplan::ObstacleId(index)) => Self::Obstacle {
-                index: <usize as crate::field::Mirror>::from_native(py, index)?,
-            },
-            Native::Object { part } => Self::Object {
-                part: <Option<usize> as crate::field::Mirror>::from_native(py, part)?,
-            },
-            Native::Rider(index) => Self::Rider {
-                index: <usize as crate::field::Mirror>::from_native(py, index)?,
-            },
-            Native::OntoRider(index) => Self::OntoRider {
-                index: <usize as crate::field::Mirror>::from_native(py, index)?,
-            },
-        })
+crate::field::mirror_enum! {
+    /// What a part of the robot comes near: an obstacle of the world by its index, or in a task's
+    /// stop, the object it sets down or hands over (`part` none, or one of its `Held.parts`), what
+    /// rides on it (`Held.carries`), or what rides on the hold a place sets it onto.
+    #[pyclass(module = "batchplan", frozen, eq, hash)]
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    pub(crate) enum WorldPart {
+        /// Obstacle `index` of the world.
+        Obstacle { index: usize } => (batchplan::ObstacleId(index)),
+        /// The object a task sets down or hands over: its `Held.object` (`part` none) or one of its
+        /// `Held.parts`.
+        Object { part: Option<usize> },
+        /// What rides on that object: its `Held.carries[index]`.
+        Rider { index: usize } => (index),
+        /// What rides on the hold a place sets its object onto: that hold's `Held.carries[index]`.
+        OntoRider { index: usize } => (index),
     }
-    fn native(&self, py: Python<'_>) -> PyResult<batchplan::WorldPart> {
-        use batchplan::WorldPart as Native;
-        Ok(match self {
-            Self::Obstacle { index } => {
-                let index = crate::field::Mirror::native(index, py)?;
-                Native::Obstacle(batchplan::ObstacleId(index))
-            }
-            Self::Object { part } => Native::Object {
-                part: crate::field::Mirror::native(part, py)?,
-            },
-            Self::Rider { index } => {
-                let index = crate::field::Mirror::native(index, py)?;
-                Native::Rider(index)
-            }
-            Self::OntoRider { index } => {
-                let index = crate::field::Mirror::native(index, py)?;
-                Native::OntoRider(index)
-            }
-        })
-    }
-}
-
-#[pymethods]
-impl WorldPart {
+    mirrors batchplan::WorldPart;
+    from(py); to(py);
     /// What it is in words, as batchplan prints it.
-    fn __str__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(self.native(py)?.to_string())
-    }
-    fn __repr__(&self, _py: Python<'_>) -> PyResult<String> {
-        Ok(match self {
+    display(py);
+    repr(this, _py) {
+        Ok(match this {
             Self::Obstacle { index } => format!("WorldPart.Obstacle({index})"),
             Self::Object { part: None } => "WorldPart.Object(None)".to_owned(),
             Self::Object { part: Some(k) } => format!("WorldPart.Object({k})"),
@@ -206,93 +135,25 @@ impl crate::field::Mirror for Tuple<Out<batchplan::RobotPart>, true> {
     }
 }
 
-/// A part of the robot near something of the world, or two of its parts near each other.
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) enum Contact {
-    /// A part of the robot (a `RobotPart`) and what it comes near (a `WorldPart`), and the
-    /// signed distance from the part's spheres to it (meters), negative where they overlap.
-    World {
-        part: Out<batchplan::RobotPart>,
-        against: Out<batchplan::WorldPart>,
-        distance: f64,
-    },
-    /// Two parts of the robot that are checked against each other, and the signed distance
-    /// between their spheres (meters), self-collision buffers included.
-    SelfCollision {
-        parts: Tuple<Out<batchplan::RobotPart>, true>,
-        distance: f64,
-    },
-}
-
-impl Contact {
-    pub(crate) fn new(py: Python<'_>, value: &batchplan::Contact) -> PyResult<Self> {
-        use batchplan::Contact as Native;
-        Ok(match value {
-            Native::World {
-                part,
-                against,
-                distance,
-            } => Self::World {
-                part: <Out<batchplan::RobotPart> as crate::field::Mirror>::from_native(py, part)?,
-                against: <Out<batchplan::WorldPart> as crate::field::Mirror>::from_native(
-                    py, against,
-                )?,
-                distance: <f64 as crate::field::Mirror>::from_native(py, distance)?,
-            },
-            Native::SelfCollision { parts, distance } => Self::SelfCollision {
-                parts:
-                    <Tuple<Out<batchplan::RobotPart>, true> as crate::field::Mirror>::from_native(
-                        py, parts,
-                    )?,
-                distance: <f64 as crate::field::Mirror>::from_native(py, distance)?,
-            },
-        })
+crate::field::mirror_enum! {
+    /// A part of the robot near something of the world, or two of its parts near each other.
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) enum Contact {
+        /// A part of the robot (a `RobotPart`) and what it comes near (a `WorldPart`), and the
+        /// signed distance from the part's spheres to it (meters), negative where they overlap.
+        World {
+            part: Out<batchplan::RobotPart>,
+            against: Out<batchplan::WorldPart>,
+            distance: f64,
+        },
+        /// Two parts of the robot that are checked against each other, and the signed distance
+        /// between their spheres (meters), self-collision buffers included.
+        SelfCollision { parts: Tuple<Out<batchplan::RobotPart>, true>, distance: f64 },
     }
-    fn native(&self, py: Python<'_>) -> PyResult<batchplan::Contact> {
-        use batchplan::Contact as Native;
-        Ok(match self {
-            Self::World {
-                part,
-                against,
-                distance,
-            } => Native::World {
-                part: crate::field::Mirror::native(part, py)?,
-                against: crate::field::Mirror::native(against, py)?,
-                distance: crate::field::Mirror::native(distance, py)?,
-            },
-            Self::SelfCollision { parts, distance } => Native::SelfCollision {
-                parts: crate::field::Mirror::native(parts, py)?,
-                distance: crate::field::Mirror::native(distance, py)?,
-            },
-        })
-    }
-}
-
-#[pymethods]
-impl Contact {
+    mirrors batchplan::Contact;
+    from(py); to(py);
     /// The contact in words, as batchplan prints it.
-    fn __str__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(self.native(py)?.to_string())
-    }
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(match self {
-            Self::World {
-                part,
-                against,
-                distance,
-            } => format!(
-                "Contact.World(part={}, against={}, distance={})",
-                crate::field::Mirror::repr(part, py)?,
-                crate::field::Mirror::repr(against, py)?,
-                crate::field::Mirror::repr(distance, py)?
-            ),
-            Self::SelfCollision { parts, distance } => format!(
-                "Contact.SelfCollision(parts={}, distance={})",
-                crate::field::Mirror::repr(parts, py)?,
-                crate::field::Mirror::repr(distance, py)?
-            ),
-        })
-    }
+    display(py); representation(py);
 }
 
 impl Field for batchplan::Contact {

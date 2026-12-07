@@ -152,53 +152,27 @@ value_class! {
     }
 }
 
-/// What `SdfGrid.from_depth` assumes about space hidden behind observed surfaces, and
-/// `OccupancyMap.grid` about space no image has observed.
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) enum Occlusion {
-    /// Only observed surfaces are obstacles.
-    Free(),
-    /// Everything behind an observed surface, as seen from the camera, is solid, the robot's
-    /// shadow included.
-    Occupied(),
-    /// As `Occupied`, except the space only the robot hides, or a shape the mask was given,
-    /// which is free; in a map, space no image has hidden behind another surface either.
-    OccupiedExceptRobotShadow(),
-    /// Within `distance` (meters) behind an observed surface, in depth as seen from the camera,
-    /// is solid; past it, the shadow of the robot and of the mask's shapes and pixels without a
-    /// reading are free. In a map, space no image has observed is solid within `distance` of an
-    /// occupied voxel, in any direction, and the robot's shadow is free.
-    Band { distance: f64 },
-}
-
-impl Occlusion {
-    fn native(&self, py: Python<'_>) -> PyResult<batchplan::Occlusion> {
-        use batchplan::Occlusion as Native;
-        Ok(match self {
-            Self::Free() => Native::Free,
-            Self::Occupied() => Native::Occupied,
-            Self::OccupiedExceptRobotShadow() => Native::OccupiedExceptRobotShadow,
-            Self::Band { distance } => {
-                let distance = crate::field::Mirror::native(distance, py)?;
-                Native::Band(distance)
-            }
-        })
+crate::field::mirror_enum! {
+    /// What `SdfGrid.from_depth` assumes about space hidden behind observed surfaces, and
+    /// `OccupancyMap.grid` about space no image has observed.
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) enum Occlusion {
+        /// Only observed surfaces are obstacles.
+        Free(),
+        /// Everything behind an observed surface, as seen from the camera, is solid, the robot's
+        /// shadow included.
+        Occupied(),
+        /// As `Occupied`, except the space only the robot hides, or a shape the mask was given,
+        /// which is free; in a map, space no image has hidden behind another surface either.
+        OccupiedExceptRobotShadow(),
+        /// Within `distance` (meters) behind an observed surface, in depth as seen from the camera,
+        /// is solid; past it, the shadow of the robot and of the mask's shapes and pixels without a
+        /// reading are free. In a map, space no image has observed is solid within `distance` of an
+        /// occupied voxel, in any direction, and the robot's shadow is free.
+        Band { distance: f64 } => (distance),
     }
-}
-
-#[pymethods]
-impl Occlusion {
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(match self {
-            Self::Free() => "Occlusion.Free()".to_owned(),
-            Self::Occupied() => "Occlusion.Occupied()".to_owned(),
-            Self::OccupiedExceptRobotShadow() => "Occlusion.OccupiedExceptRobotShadow()".to_owned(),
-            Self::Band { distance } => format!(
-                "Occlusion.Band(distance={})",
-                crate::field::Mirror::repr(distance, py)?
-            ),
-        })
-    }
+    mirrors batchplan::Occlusion;
+    to(py); representation(py);
 }
 
 /// How much one image counts in a map (`OccupancyMap.with_weighing`).

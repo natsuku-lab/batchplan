@@ -218,10 +218,6 @@ class CandidateStop:
     place sets down or a handover passes, and what rides on it or on what it is set on, as a
     `WorldPart`.
     """
-    @override
-    def __str__(self) -> str: ...
-    @override
-    def __repr__(self) -> str: ...
     @property
     def step(self) -> TaskStep:
         """The step it did not get past."""
@@ -339,6 +335,11 @@ class CandidateStop:
         def __new__(cls) -> Self: ...
         def __getitem__(self, key: SupportsIndex, /) -> Never: ...
         def __len__(self) -> int: ...
+
+    @override
+    def __repr__(self) -> str: ...
+    @override
+    def __str__(self) -> str: ...
 
 @final
 class Clearance:
@@ -469,10 +470,6 @@ class CollisionWeights:
 @disjoint_base
 class Contact:
     """A part of the robot near something of the world, or two of its parts near each other."""
-    @override
-    def __str__(self) -> str: ...
-    @override
-    def __repr__(self) -> str: ...
     @final
     class World(Contact):
         """A part of the robot (a `RobotPart`) and what it comes near (a `WorldPart`), and the
@@ -504,6 +501,11 @@ class Contact:
         ) -> tuple[RobotPart.Link | RobotPart.Held, RobotPart.Link | RobotPart.Held]: ...
         @property
         def distance(self) -> float: ...
+
+    @override
+    def __repr__(self) -> str: ...
+    @override
+    def __str__(self) -> str: ...
 
 @final
 class DepthFilter:
@@ -770,10 +772,6 @@ class Fall:
 @disjoint_base
 class FollowStatus:
     """What a `Follower` did at a tick."""
-    @override
-    def __str__(self) -> str: ...
-    @override
-    def __repr__(self) -> str: ...
     @final
     class Following(FollowStatus):
         """The remaining motion is clear. Before takeover this can mean the pending replan is
@@ -787,9 +785,10 @@ class FollowStatus:
 
     @final
     class Replanned(FollowStatus):
-        """The rest of the motion collided; `trajectory` takes over at `at` (seconds, on the caller's
-        clock), from the state the old one reaches then. Until then the follower keeps commanding
-        the old one, and `Follower.trajectory` is still it. A later `Replanned` replaces this one.
+        """The rest of the motion collided; `trajectory` takes over at `at` (seconds, on the
+        caller's clock), from the state the old one reaches then. Until then the follower keeps
+        commanding the old one, and `Follower.trajectory` is still it. A later `Replanned`
+        replaces this one.
         """
 
         __match_args__ = ("at", "trajectory")
@@ -861,6 +860,11 @@ class FollowStatus:
         def __new__(cls, off: SupportsFloat) -> Self: ...
         @property
         def off(self) -> float: ...
+
+    @override
+    def __repr__(self) -> str: ...
+    @override
+    def __str__(self) -> str: ...
 
 @final
 class Followed:
@@ -1818,10 +1822,6 @@ class IgnoredPair:
 @disjoint_base
 class IkFailure:
     """Why a problem of an `IkResult` has no solution."""
-    @override
-    def __str__(self) -> str: ...
-    @override
-    def __repr__(self) -> str: ...
     @final
     class Unreachable(IkFailure):
         """No seed reaches the targets within the tolerances, even without the push away from
@@ -1871,6 +1871,11 @@ class IkFailure:
         def hands(self) -> tuple[HandResidual, ...]: ...
         @property
         def configuration(self) -> NDArray[np.float32]: ...
+
+    @override
+    def __repr__(self) -> str: ...
+    @override
+    def __str__(self) -> str: ...
 
 @final
 class IkOptions:
@@ -2473,8 +2478,6 @@ class Occlusion:
     """What `SdfGrid.from_depth` assumes about space hidden behind observed surfaces, and
     `OccupancyMap.grid` about space no image has observed.
     """
-    @override
-    def __repr__(self) -> str: ...
     @final
     class Free(Occlusion):
         """Only observed surfaces are obstacles."""
@@ -2518,6 +2521,9 @@ class Occlusion:
         def __new__(cls, distance: SupportsFloat) -> Self: ...
         @property
         def distance(self) -> float: ...
+
+    @override
+    def __repr__(self) -> str: ...
 
 @final
 class OccupancyMap:
@@ -3015,10 +3021,6 @@ class Placed:
 @disjoint_base
 class PlanFailure:
     """Why a problem of a `PlanResult` has no valid path, the first thing that stopped it."""
-    @override
-    def __str__(self) -> str: ...
-    @override
-    def __repr__(self) -> str: ...
     @final
     class StartCollides(PlanFailure):
         """The start collides, with `contacts`, nearest first: plan from a free state. A link
@@ -3091,6 +3093,11 @@ class PlanFailure:
         def __new__(cls) -> Self: ...
         def __getitem__(self, key: SupportsIndex, /) -> Never: ...
         def __len__(self) -> int: ...
+
+    @override
+    def __repr__(self) -> str: ...
+    @override
+    def __str__(self) -> str: ...
 
 @final
 class PlanOptions:
@@ -3511,10 +3518,6 @@ class Rest:
 @disjoint_base
 class RestFailure:
     """Why a problem of `rests_on` has no rest (`rest_failures`): how near the search came."""
-    @override
-    def __str__(self) -> str: ...
-    @override
-    def __repr__(self) -> str: ...
     @final
     class Unsupported(RestFailure):
         """Nothing of the support lies under the object anywhere it was set down."""
@@ -3582,6 +3585,11 @@ class RestFailure:
         def rest(self) -> Rest: ...
         @property
         def by(self) -> Blocking: ...
+
+    @override
+    def __repr__(self) -> str: ...
+    @override
+    def __str__(self) -> str: ...
 
 @final
 class RestOptions:
@@ -4039,10 +4047,6 @@ class RobotPart:
     """A part of the robot: one of its links, by name, or what a hand holds. Where a part may touch
     something (`Touch.links`, `Held.touch_links`), a link's name is one too.
     """
-    @override
-    def __str__(self) -> str: ...
-    @override
-    def __repr__(self) -> str: ...
     @final
     class Link(RobotPart):
         """A link of the robot, by its name."""
@@ -4067,6 +4071,10 @@ class RobotPart:
     def __hash__(self) -> int: ...
     @override
     def __ne__(self, value: builtins.object, /) -> bool: ...
+    @override
+    def __repr__(self) -> str: ...
+    @override
+    def __str__(self) -> str: ...
 
 @final
 class Screw:
@@ -4264,10 +4272,6 @@ class Sequence:
 @disjoint_base
 class ServoStatus:
     """What a servo step did."""
-    @override
-    def __str__(self) -> str: ...
-    @override
-    def __repr__(self) -> str: ...
     @final
     class Normal(ServoStatus):
         """Moving toward the target at the speed the gain and caps allow."""
@@ -4321,6 +4325,11 @@ class ServoStatus:
         def __new__(cls) -> Self: ...
         def __getitem__(self, key: SupportsIndex, /) -> Never: ...
         def __len__(self) -> int: ...
+
+    @override
+    def __repr__(self) -> str: ...
+    @override
+    def __str__(self) -> str: ...
 
 @final
 class ServoStep:
@@ -4533,8 +4542,6 @@ class Stroke:
     """How an `Articulate`'s hand moves the object it holds: `Stroke.Turn` about a line, or
     `Stroke.Pull` along one.
     """
-    @override
-    def __repr__(self) -> str: ...
     @final
     class Turn(Stroke):
         """Turning it about a line: `screw` (a `Screw`; `None`, the hand's own z axis through its
@@ -4574,6 +4581,9 @@ class Stroke:
         def direction(self) -> ArrayLike: ...
         @property
         def distance(self) -> float: ...
+
+    @override
+    def __repr__(self) -> str: ...
 
 @final
 class Surface:
@@ -5059,10 +5069,6 @@ class ToolPathOptions:
 @disjoint_base
 class ToolPathStop:
     """Why a tool path's motion stops short, and the pose it stops before (`at`)."""
-    @override
-    def __str__(self) -> str: ...
-    @override
-    def __repr__(self) -> str: ...
     @final
     class Stationary(ToolPathStop):
         """A task’s stroke or straight move rounded to its start."""
@@ -5118,6 +5124,11 @@ class ToolPathStop:
         def __new__(cls, at: Pose) -> Self: ...
         @property
         def at(self) -> Pose: ...
+
+    @override
+    def __repr__(self) -> str: ...
+    @override
+    def __str__(self) -> str: ...
 
 @final
 class TorqueOptions:
@@ -5360,10 +5371,6 @@ class WorldPart:
     stop, the object it sets down or hands over (`part` none, or one of its `Held.parts`), what
     rides on it (`Held.carries`), or what rides on the hold a place sets it onto.
     """
-    @override
-    def __str__(self) -> str: ...
-    @override
-    def __repr__(self) -> str: ...
     @final
     class Obstacle(WorldPart):
         """Obstacle `index` of the world."""
@@ -5408,6 +5415,10 @@ class WorldPart:
     def __hash__(self) -> int: ...
     @override
     def __ne__(self, value: builtins.object, /) -> bool: ...
+    @override
+    def __repr__(self) -> str: ...
+    @override
+    def __str__(self) -> str: ...
 
 @final
 class Worlds:

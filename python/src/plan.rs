@@ -7,7 +7,9 @@ use pyo3::types::{PyDict, PyList};
 
 use crate::device::{Device, Worlds};
 use crate::error::OrRaise;
-use crate::field::{self, Deferred, Either, Field, In, Out, Tuple, tuple_field, value_class};
+use crate::field::{
+    self, Deferred, Either, Field, In, Out, Tuple, mirror_enum, tuple_field, value_class,
+};
 use crate::ik::HandResidual;
 use crate::world::Pose;
 
@@ -201,107 +203,41 @@ impl Field for batchplan::Goal {
     }
 }
 
-/// Why a problem of a `PlanResult` has no valid path, the first thing that stopped it.
-#[pyclass(module = "batchplan", frozen)]
-pub(crate) enum PlanFailure {
-    /// The start collides, with `contacts`, nearest first: plan from a free state. A link
-    /// against what a hand holds (`RobotPart.Held`) may be of a hand that has let go of it and
-    /// has still to back off, or of one that works on it: name that hand's links
-    /// (`Robot.hand_links`) in the hold's `Held.touch_links`, and they may touch it.
-    StartCollides {
-        contacts: Out<Vec<batchplan::Contact>>,
-    },
-    /// The goal collides, and so does every equivalent of it a whole turn away; for a pose
-    /// goal, IK reaches the poses only in collision, at the solution with the most clearance.
-    /// `contacts` says with what, nearest first.
-    GoalCollides {
-        contacts: Out<Vec<batchplan::Contact>>,
-    },
-    /// No configuration IK finds reaches the goal's poses within its tolerances, keeping the
-    /// problem's held joints and constraints: they lie beyond the arm's reach or its joint
-    /// limits, or need more seeds or iterations than `IkOptions()` gives. `hands` gives each
-    /// hand the goal's IK targets as `IkFailure.Unreachable` does, from the last round or its
-    /// retry without the collision push. The hands not `converged` miss, the one with the
-    /// largest error at the seed nearest all the poses and any other at every seed. Where every
-    /// hand has converged, IK reached the poses, but none of its solutions keeps the problem's
-    /// constraints.
-    GoalUnreachable { hands: Tuple<HandResidual> },
-    /// The search drew every sample it may (`PlanOptions.max_samples`) without joining the
-    /// start to the goal: the way is blocked, or too narrow for the samples given.
-    NoPath(),
-    /// A path was found, but no spline along it (fitted, repaired, or with more control points)
-    /// checked collision-free, or followed the start's motion.
-    NoSpline(),
-    /// The time budget ran out first.
-    OutOfTime(),
-}
-
-impl PlanFailure {
-    pub(crate) fn new(py: Python<'_>, value: &batchplan::PlanFailure) -> PyResult<Self> {
-        use batchplan::PlanFailure as Native;
-        Ok(match value {
-            Native::StartCollides { contacts } => Self::StartCollides {
-                contacts: <Out<Vec<batchplan::Contact>> as crate::field::Mirror>::from_native(
-                    py, contacts,
-                )?,
-            },
-            Native::GoalCollides { contacts } => Self::GoalCollides {
-                contacts: <Out<Vec<batchplan::Contact>> as crate::field::Mirror>::from_native(
-                    py, contacts,
-                )?,
-            },
-            Native::GoalUnreachable { hands } => Self::GoalUnreachable {
-                hands: <Tuple<HandResidual> as crate::field::Mirror>::from_native(py, hands)?,
-            },
-            Native::NoPath => Self::NoPath(),
-            Native::NoSpline => Self::NoSpline(),
-            Native::OutOfTime => Self::OutOfTime(),
-        })
+mirror_enum! {
+    /// Why a problem of a `PlanResult` has no valid path, the first thing that stopped it.
+    #[pyclass(module = "batchplan", frozen)]
+    pub(crate) enum PlanFailure {
+        /// The start collides, with `contacts`, nearest first: plan from a free state. A link
+        /// against what a hand holds (`RobotPart.Held`) may be of a hand that has let go of it and
+        /// has still to back off, or of one that works on it: name that hand's links
+        /// (`Robot.hand_links`) in the hold's `Held.touch_links`, and they may touch it.
+        StartCollides { contacts: Out<Vec<batchplan::Contact>> },
+        /// The goal collides, and so does every equivalent of it a whole turn away; for a pose
+        /// goal, IK reaches the poses only in collision, at the solution with the most clearance.
+        /// `contacts` says with what, nearest first.
+        GoalCollides { contacts: Out<Vec<batchplan::Contact>> },
+        /// No configuration IK finds reaches the goal's poses within its tolerances, keeping the
+        /// problem's held joints and constraints: they lie beyond the arm's reach or its joint
+        /// limits, or need more seeds or iterations than `IkOptions()` gives. `hands` gives each
+        /// hand the goal's IK targets as `IkFailure.Unreachable` does, from the last round or its
+        /// retry without the collision push. The hands not `converged` miss, the one with the
+        /// largest error at the seed nearest all the poses and any other at every seed. Where every
+        /// hand has converged, IK reached the poses, but none of its solutions keeps the problem's
+        /// constraints.
+        GoalUnreachable { hands: Tuple<HandResidual> },
+        /// The search drew every sample it may (`PlanOptions.max_samples`) without joining the
+        /// start to the goal: the way is blocked, or too narrow for the samples given.
+        NoPath(),
+        /// A path was found, but no spline along it (fitted, repaired, or with more control points)
+        /// checked collision-free, or followed the start's motion.
+        NoSpline(),
+        /// The time budget ran out first.
+        OutOfTime(),
     }
-    fn native(&self, py: Python<'_>) -> PyResult<batchplan::PlanFailure> {
-        use batchplan::PlanFailure as Native;
-        Ok(match self {
-            Self::StartCollides { contacts } => Native::StartCollides {
-                contacts: crate::field::Mirror::native(contacts, py)?,
-            },
-            Self::GoalCollides { contacts } => Native::GoalCollides {
-                contacts: crate::field::Mirror::native(contacts, py)?,
-            },
-            Self::GoalUnreachable { hands } => Native::GoalUnreachable {
-                hands: crate::field::Mirror::native(hands, py)?,
-            },
-            Self::NoPath() => Native::NoPath,
-            Self::NoSpline() => Native::NoSpline,
-            Self::OutOfTime() => Native::OutOfTime,
-        })
-    }
-}
-
-#[pymethods]
-impl PlanFailure {
+    mirrors batchplan::PlanFailure;
+    from(py); to(py);
     /// The failure in words, as batchplan prints it.
-    fn __str__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(self.native(py)?.to_string())
-    }
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(match self {
-            Self::StartCollides { contacts } => format!(
-                "PlanFailure.StartCollides(contacts={})",
-                crate::field::Mirror::repr(contacts, py)?
-            ),
-            Self::GoalCollides { contacts } => format!(
-                "PlanFailure.GoalCollides(contacts={})",
-                crate::field::Mirror::repr(contacts, py)?
-            ),
-            Self::GoalUnreachable { hands } => format!(
-                "PlanFailure.GoalUnreachable(hands={})",
-                crate::field::Mirror::repr(hands, py)?
-            ),
-            Self::NoPath() => "PlanFailure.NoPath()".to_owned(),
-            Self::NoSpline() => "PlanFailure.NoSpline()".to_owned(),
-            Self::OutOfTime() => "PlanFailure.OutOfTime()".to_owned(),
-        })
-    }
+    display(py); representation(py);
 }
 
 impl Field for batchplan::PlanFailure {
