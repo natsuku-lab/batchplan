@@ -2874,9 +2874,10 @@ fn a_limit_on_overhang_holds_supplied_models_and_names_what_it_refuses() {
         );
     }
     // A cube beside the box is its own shell: a sphere beside it is outside, one at its middle
-    // is in it, and fitted spheres keep to the two. Facing inward it is as solid, and without a
-    // limit is fitted so, every center in the box or the cube; under a limit it is refused, since
-    // a shell that faces inward gets its samples' candidates from the wrong side.
+    // is in it, and fitted spheres keep to the two, the cube facing outward or inward, which is
+    // as solid. Without a limit it is fitted so too, every center in the box or the cube, and at
+    // 1 mm, where samples at its edges take candidates of their own, within the tolerance with
+    // the surface covered.
     let apart = [(Vec3::ZERO, half), (Vec3::X * 0.2, Vec3::splat(0.02))];
     let text = std::fs::read_to_string(boxes_obj(&dir, "apart.obj", &apart, &[], &[])).unwrap();
     let lines: Vec<&str> = text.lines().collect();
@@ -2903,38 +2904,61 @@ fn a_limit_on_overhang_holds_supplied_models_and_names_what_it_refuses() {
     let beside = options(vec![[0.225, 0.0, 0.0, 0.005]], "body");
     let within = options(vec![[0.2, 0.0, 0.0, 0.02]], "body");
     let outward = meshed(&dir.join("apart.obj"));
-    let message = refused(&outward, &beside);
-    assert!(message.contains("its center 5.000 mm outside"), "{message}");
-    Robot::from_urdf(&outward, &within).unwrap();
-    let spheres = fitted(&outward);
-    for &(center, radius) in &spheres {
-        let reach = radius - depth(center);
+    let mut gaps = vec![];
+    for urdf in [&outward, &meshed(&path)] {
+        let message = refused(urdf, &beside);
+        assert!(message.contains("its center 5.000 mm outside"), "{message}");
+        Robot::from_urdf(urdf, &within).unwrap();
+        let spheres = fitted(urdf);
+        for &(center, radius) in &spheres {
+            let reach = radius - depth(center);
+            assert!(
+                reach <= limit + 1e-6,
+                "{radius} at {center} reaches {reach}"
+            );
+        }
+        let in_the_cube = |&&(center, _): &&(Vec3, f32)| center.x > 0.1;
         assert!(
-            reach <= limit + 1e-6,
-            "{radius} at {center} reaches {reach}"
+            spheres.iter().filter(in_the_cube).count() > 2,
+            "the cube has spheres"
         );
+        let robot = Robot::from_urdf(urdf, &fit).unwrap();
+        let body = &robot.qualify(&QualifyOptions::default()).unwrap().links[0];
+        assert!(body.overhang <= limit + 1e-6, "{body:?}");
+        gaps.push(body.gap);
     }
-    let in_the_cube = |&&(center, _): &&(Vec3, f32)| center.x > 0.1;
-    assert!(
-        spheres.iter().filter(in_the_cube).count() > 2,
-        "the cube has spheres"
-    );
-    for o in [&beside, &within, &fit] {
-        let message = refused(&meshed(&path), o);
-        assert!(
-            message.contains("link 'body': mesh 0 of 1 has 1 of its 2 shells facing inward"),
-            "{message}"
-        );
-    }
+    // Facing inward, the cube leaves no more of the link outside its spheres than facing outward.
+    assert!(gaps[1] <= gaps[0] + 1e-6, "{gaps:?}");
     for urdf in [outward, meshed(&path)] {
         let mut free = fit.clone();
         free.spheres.max_overhang = None;
-        let robot = Robot::from_urdf(&urdf, &free).unwrap();
-        let spheres = &robot.collision_model().spheres["body"];
-        assert!(spheres.iter().any(|s| s[0] > 0.1), "the cube has spheres");
-        for &[x, y, z, _] in spheres {
-            let deep = depth(Vec3::new(x, y, z));
-            assert!(deep > -1e-6, "a center {} mm outside", -deep * 1e3);
+        // At the default tolerance and budget, and at 1 mm with a budget that reaches it.
+        for (tolerance, budget) in [(free.spheres.tolerance, None), (0.001, Some(4096))] {
+            let options = RobotOptions {
+                spheres: SphereOptions {
+                    tolerance,
+                    budget,
+                    ..free.spheres
+                },
+                ..free.clone()
+            };
+            let robot = Robot::from_urdf(&urdf, &options).unwrap();
+            let spheres = &robot.collision_model().spheres["body"];
+            assert!(spheres.iter().any(|s| s[0] > 0.1), "the cube has spheres");
+            for &[x, y, z, _] in spheres {
+                let deep = depth(Vec3::new(x, y, z));
+                assert!(deep > -1e-6, "a center {} mm outside", -deep * 1e3);
+            }
+            if let Some(budget) = budget {
+                assert!(spheres.len() < budget, "{} spheres", spheres.len());
+                // Within the tolerance, and no fresh sample of the surface farther outside every
+                // sphere than the fit's samples lie apart (3 mm).
+                let body = &robot.qualify(&QualifyOptions::default()).unwrap().links[0];
+                assert!(
+                    body.overhang <= tolerance + 1e-5 && body.gap < 0.003,
+                    "{body:?}"
+                );
+            }
         }
         // Measured without a limit, a sphere beside the cube reaches its radius and the 5 mm.
         free.collision_model = beside.collision_model.clone();
@@ -2946,6 +2970,80 @@ fn a_limit_on_overhang_holds_supplied_models_and_names_what_it_refuses() {
             .overhang;
         assert!((overhang - 0.01).abs() < 1e-5, "{overhang}");
     }
+    // A fold in a mesh whose every shell faces outward: a box whose top has a square dent pushed
+    // down through its bottom. The pit the dent leaves is outside the box, and the dent's tip
+    // below the box winds the other way round, so the side of its faces, which have the outside
+    // behind them, calls the outside inside. Fitted at 1 mm, every center lies in the box less the
+    // pit or in the tip, the tip has spheres of its own, and they keep the tolerance.
+    let fold = Vec3::new(0.03, 0.02, 0.015);
+    let (dent, poke) = (0.018, 0.01);
+    let mut lines: Vec<String> = (0..8)
+        .map(|k| {
+            let sign = |bit: usize| if k >> bit & 1 == 1 { 1.0 } else { -1.0 };
+            let v = Vec3::new(sign(0), sign(1), sign(2)) * fold;
+            format!("v {} {} {}", v.x, v.y, v.z)
+        })
+        .collect();
+    let square = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+    lines.extend(square.map(|(x, y)| format!("v {} {} {}", x * dent, y * dent, fold.z)));
+    lines.push(format!("v 0 0 {}", -fold.z - poke));
+    // The box's faces but its top, counterclockwise seen from outside, then its top: a ring around
+    // the dent, and the dent's four sides down to its tip, vertex 13.
+    for [a, b, c, d] in [
+        [1, 5, 7, 3],
+        [2, 4, 8, 6],
+        [1, 2, 6, 5],
+        [3, 7, 8, 4],
+        [1, 3, 4, 2],
+    ] {
+        lines.push(format!("f {a} {b} {c}\nf {a} {c} {d}"));
+    }
+    let (top, mouth) = ([5, 6, 8, 7], [9, 10, 11, 12]);
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        let (t, u, s, r) = (top[i], top[j], mouth[j], mouth[i]);
+        lines.push(format!("f {t} {u} {s}\nf {t} {s} {r}\nf {r} {s} 13"));
+    }
+    let path = dir.join("folded.obj");
+    std::fs::write(&path, lines.join("\n")).unwrap();
+    let apex = -fold.z - poke;
+    let in_dent = |p: Vec3, slack: f32| {
+        p.z >= apex - slack
+            && p.x.abs().max(p.y.abs()) <= dent * (p.z - apex) / (fold.z - apex) + slack
+    };
+    let inside = |p: Vec3| {
+        let in_box = (p.abs() - fold).max_element() <= 1e-6;
+        (in_box && !in_dent(p, -1e-6)) || (p.z <= -fold.z + 1e-6 && in_dent(p, 1e-6))
+    };
+    let tight = RobotOptions {
+        spheres: SphereOptions {
+            tolerance: 0.001,
+            voxel_size: 0.004,
+            budget: Some(4096),
+            max_overhang: None,
+            ..fit.spheres
+        },
+        ..fit.clone()
+    };
+    let robot = Robot::from_urdf(&meshed(&path), &tight).unwrap();
+    let spheres = &robot.collision_model().spheres["body"];
+    assert!(spheres.len() < 4096, "{} spheres", spheres.len());
+    for &[x, y, z, _] in spheres {
+        let center = Vec3::new(x, y, z);
+        assert!(
+            inside(center),
+            "a center at {center} outside the folded box"
+        );
+    }
+    assert!(
+        spheres.iter().any(|s| s[2] < -fold.z),
+        "the tip has spheres"
+    );
+    let body = &robot.qualify(&QualifyOptions::default()).unwrap().links[0];
+    assert!(
+        body.overhang <= 0.001 + 1e-5 && body.gap < 0.003,
+        "{body:?}"
+    );
     // A sphere farther away than its distance can be told to a digit is outside all the same.
     let message = refused(&closed, &options(vec![[1e20, 0.0, 0.0, 0.01]], "body"));
     assert!(
