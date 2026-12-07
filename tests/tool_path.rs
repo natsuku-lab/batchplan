@@ -36,12 +36,6 @@ fn hand_poses(robot: &Robot, control_points: &[f32]) -> Vec<Pose> {
         .collect()
 }
 
-/// The distance from `p` to the segment from `a` to `b`.
-fn off_segment(p: Vec3, a: Vec3, b: Vec3) -> f32 {
-    let t = ((p - a).dot(b - a) / (b - a).length_squared()).clamp(0.0, 1.0);
-    p.distance(a + (b - a) * t)
-}
-
 /// The angle from `r` to the turn from `a` to `b`: to the nearest of a thousand and one rotations
 /// spread evenly along it, so at most a two-thousandth of the turn more than the angle to the turn.
 fn off_turn(r: Quat, a: Quat, b: Quat) -> f32 {
@@ -71,7 +65,7 @@ fn a_straight_line_is_followed_within_its_precision() {
         let poses = hand_poses(&robot, &result[0].path);
         assert!(poses.len() > 50, "{name}: {} samples", poses.len());
         for pose in &poses {
-            let off = off_segment(pose.position, start.position, end.position);
+            let off = common::off_segment(pose.position, start.position, end.position);
             assert!(off <= o.precision + 1e-4, "{name}: {off} m off the line");
             let turned = pose.rotation.angle_between(start.rotation);
             assert!(
@@ -155,8 +149,8 @@ fn following_within_joint_limits_and_pose_bands_avoids_unnecessary_rests() {
             assert!(poses.iter().any(|p| p.position.distance(corner) <= 0.001));
             for p in poses {
                 assert!(
-                    off_segment(p.position, Vec3::ZERO, corner)
-                        .min(off_segment(p.position, corner, end))
+                    common::off_segment(p.position, Vec3::ZERO, corner)
+                        .min(common::off_segment(p.position, corner, end))
                         <= 0.0011
                 );
             }
@@ -379,7 +373,7 @@ fn poses_out_of_reach_stop_the_motion_before_them() {
             "{name}: reached {reached}"
         );
         for pose in &poses {
-            assert!(off_segment(pose.position, start.position, far.position) < 1.1e-3);
+            assert!(common::off_segment(pose.position, start.position, far.position) < 1.1e-3);
         }
     }
 }
@@ -435,8 +429,9 @@ fn sharp_turns_keep_the_precision_at_any_step() {
                 "{name}: passes {nearest} m from the corner"
             );
             for pose in &poses {
-                let off = off_segment(pose.position, start.position, corner.position)
-                    .min(off_segment(pose.position, corner.position, end.position));
+                let off = common::off_segment(pose.position, start.position, corner.position).min(
+                    common::off_segment(pose.position, corner.position, end.position),
+                );
                 assert!(off <= o.precision + 1e-4, "{name}: {off} m off the path");
             }
         }
@@ -509,7 +504,7 @@ fn the_motion_through_a_singularity_stays_on_the_line() {
                 "{name}: the wrist swings only {swing} rad"
             );
             for q in samples.positions.chunks(robot.dof()) {
-                let off = off_segment(
+                let off = common::off_segment(
                     robot.ee_pose(q, Hand(0)).position,
                     from.position,
                     to.position,
@@ -636,7 +631,7 @@ fn the_general_follower_follows_a_plain_path_as_the_plain_one_does() {
                 let fraction = followed.fraction;
                 let poses = hand_poses(&robot, &followed.path);
                 for pose in &poses {
-                    let off = off_segment(pose.position, start.position, end.position);
+                    let off = common::off_segment(pose.position, start.position, end.position);
                     assert!(off <= o.precision + 1e-4, "{name}: {off} m off the line");
                     let off = off_turn(pose.rotation, start.rotation, end.rotation);
                     assert!(
@@ -854,7 +849,7 @@ fn a_joint_at_its_limit_holds_there_while_the_others_carry_the_hand_on() {
             .check(&robot)
             .unwrap();
         for pose in hand_poses(&robot, control) {
-            let off = off_segment(pose.position, hand.position, end.position);
+            let off = common::off_segment(pose.position, hand.position, end.position);
             assert!(off <= o.precision + 1e-4, "{name}: {off} m off the line");
         }
     }
@@ -926,7 +921,7 @@ fn turning_while_moving_a_little_keeps_the_precision_without_stopping() {
             paths[i].waypoints[0],
         );
         for pose in hand_poses(&robot, &result[i].path) {
-            let off = off_segment(pose.position, from.position, to.position);
+            let off = common::off_segment(pose.position, from.position, to.position);
             assert!(off <= o.precision + 1e-4, "pour {i}: {off} m off the line");
         }
     }
@@ -974,7 +969,7 @@ fn held_joints_stay_where_they_start() {
             "{name}: the base turns"
         );
         for pose in hand_poses(&robot, &result[0].path) {
-            let off = off_segment(pose.position, start.position, across.position);
+            let off = common::off_segment(pose.position, start.position, across.position);
             assert!(off <= o.precision + 1e-4, "{name}: {off} m off the line");
         }
         // The wrist alone cannot keep the hand's pose along the line.

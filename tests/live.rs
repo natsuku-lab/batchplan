@@ -705,9 +705,7 @@ fn a_step_slowed_for_an_obstacle_lists_it_and_not_the_robots_own_links() {
     let mut rng = Rng::new(11);
     let own = |c: &Contact| matches!(c, Contact::SelfCollision { .. });
     for _ in 0..4000 {
-        let q: Vec<f32> = (0..robot.dof())
-            .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
-            .collect();
+        let q = common::random_q(&robot, &mut rng);
         let near = device
             .contacts(&free, &[WorldId(0)], &q, o.slow_within, &[])
             .unwrap()
@@ -2053,12 +2051,6 @@ fn line(robot: &Robot, device: &Device) -> (Trajectory, Vec3, Vec3) {
     (trajectory, from.position, to.position)
 }
 
-/// The distance from `p` to the segment from `a` to `b`.
-fn off_segment(p: Vec3, a: Vec3, b: Vec3) -> f32 {
-    let t = ((p - a).dot(b - a) / (b - a).length_squared()).clamp(0.0, 1.0);
-    p.distance(a + (b - a) * t)
-}
-
 #[test]
 fn a_follower_that_keeps_its_path_stops_on_it_where_the_rest_collides() {
     let robot = common::panda().unwrap();
@@ -2126,7 +2118,7 @@ fn a_follower_that_keeps_its_path_stops_on_it_where_the_rest_collides() {
     assert_eq!(statuses.last(), Some(&FollowStatus::Blocked));
     let off = hand
         .iter()
-        .map(|&p| off_segment(p, from, to))
+        .map(|&p| common::off_segment(p, from, to))
         .fold(0.0, f32::max);
     assert!(off < 2e-3, "the hand strays {off} m from the line");
 }

@@ -10,14 +10,13 @@
 mod common;
 
 use std::f32::consts::TAU;
-use std::time::Instant;
 
 use anyhow::Result;
 use batchplan::{
     DepthImage, Device, Grasp, GripperCalibration, Hand, Intrinsics, Obstacle, Pose, Surface,
     SurfaceGraspOptions,
 };
-use glam::{Mat3, Quat, Vec2, Vec3};
+use glam::{Vec2, Vec3};
 use rayon::prelude::*;
 
 const WIDTH: usize = 640;
@@ -68,14 +67,6 @@ fn flared_bowl(p: Vec3) -> f32 {
     wall.min(from(Vec2::new(0.0, half), edge)) - half
 }
 
-/// A camera at `eye` looking at `target`, in OpenCV axes (x right, y down, z forward).
-fn look_at(eye: Vec3, target: Vec3) -> Pose {
-    let forward = (target - eye).normalize();
-    let right = forward.cross(Vec3::Z).normalize();
-    let down = forward.cross(right);
-    Pose::new(eye, Quat::from_mat3(&Mat3::from_cols(right, down, forward)))
-}
-
 /// z depth per pixel by sphere tracing the scene's distance function; 0 where a ray hits nothing.
 fn render(distance: impl Fn(Vec3) -> f32 + Sync, camera: Pose, k: Intrinsics) -> Vec<f32> {
     (0..WIDTH * HEIGHT)
@@ -109,18 +100,6 @@ fn sum(grasps: &[Grasp]) -> f64 {
     each.sum()
 }
 
-/// The quickest of `rounds` runs of `run`, in milliseconds, and its last result.
-fn quickest<T>(rounds: usize, mut run: impl FnMut() -> T) -> (f64, T) {
-    let mut best = f64::INFINITY;
-    let mut last = None;
-    for _ in 0..rounds {
-        let start = Instant::now();
-        last = Some(run());
-        best = best.min(start.elapsed().as_secs_f64() * 1e3);
-    }
-    (best, last.expect("at least one round"))
-}
-
 fn main() -> Result<()> {
     let robot = common::panda()?;
     let device = Device::cpu(&robot)?;
@@ -136,7 +115,7 @@ fn main() -> Result<()> {
     let first = SurfaceGraspOptions::default();
     // The same surfaces' grasps, those whose fingers close onto their patches first.
     let first_touch = |surfaces: &[Surface], rounds: usize| -> Result<()> {
-        let (ms, found) = quickest(rounds, || {
+        let (ms, found) = common::quickest(rounds, || {
             batchplan::grasps_on(&device, &gripper, surfaces, &first)
         });
         let found: Vec<Grasp> = found?.into_iter().flatten().collect();
@@ -149,7 +128,7 @@ fn main() -> Result<()> {
     };
 
     let bowl = bowl();
-    let (ms, found) = quickest(5, || {
+    let (ms, found) = common::quickest(5, || {
         batchplan::grasps_on(&device, &gripper, std::slice::from_ref(&bowl), &o)
     });
     let found = found?.remove(0);
@@ -175,7 +154,7 @@ fn main() -> Result<()> {
     let mut seen = Surface::default();
     let mut reading = 0.0;
     for eye in [Vec3::new(0.35, 0.0, 0.35), Vec3::new(-0.35, 0.0, 0.35)] {
-        let camera = look_at(eye, Vec3::new(0.0, 0.0, 0.025));
+        let camera = common::look_at(eye, Vec3::new(0.0, 0.0, 0.025));
         let depth = render(
             |p| {
                 scene
@@ -203,13 +182,13 @@ fn main() -> Result<()> {
                 z > 0.0 && block.distance(p).value < 5e-4 && p.z > 1e-3
             })
             .collect();
-        let (ms, surface) = quickest(5, || {
+        let (ms, surface) = common::quickest(5, || {
             Surface::from_depth(&device, &image, &object, None, 0.005)
         });
         reading += ms;
         seen.join(surface?);
     }
-    let (ms, found) = quickest(5, || {
+    let (ms, found) = common::quickest(5, || {
         batchplan::grasps_on(&device, &gripper, std::slice::from_ref(&seen), &o)
     });
     let found = found?.remove(0);
@@ -230,7 +209,7 @@ fn main() -> Result<()> {
         fy: 313.0,
         ..k
     };
-    let camera = look_at(Vec3::new(0.02, 0.0, 0.42), Vec3::new(0.0, 0.0, 0.025));
+    let camera = common::look_at(Vec3::new(0.02, 0.0, 0.42), Vec3::new(0.0, 0.0, 0.025));
     // The bowl among what else `around` holds, as the camera sees them.
     let from_above = |around: &(dyn Fn(Vec3) -> f32 + Sync)| {
         let depth = render(|p| flared_bowl(p).min(around(p)), camera, wrist);
@@ -264,7 +243,7 @@ fn main() -> Result<()> {
         shell: Some(0.015),
         ..o
     };
-    let (ms, found) = quickest(5, || {
+    let (ms, found) = common::quickest(5, || {
         batchplan::grasps_on(&device, &gripper, std::slice::from_ref(&seen), &shell)
     });
     let found = found?.remove(0);
@@ -290,7 +269,7 @@ fn main() -> Result<()> {
     // of a grasp on that side would be in. Fingers that may come in narrower pass between them.
     let cabinet = Obstacle::cuboid(Vec3::new(0.105, 0.0, 0.05), Vec3::new(0.01, 0.15, 0.05));
     let seen = from_above(&|p| table.distance(p).value.min(cabinet.distance(p).value))?;
-    let (open_ms, open) = quickest(5, || {
+    let (open_ms, open) = common::quickest(5, || {
         batchplan::grasps_on(&device, &gripper, std::slice::from_ref(&seen), &shell)
     });
     let open = open?.remove(0);
@@ -298,7 +277,7 @@ fn main() -> Result<()> {
         narrow: true,
         ..shell
     };
-    let (ms, found) = quickest(5, || {
+    let (ms, found) = common::quickest(5, || {
         batchplan::grasps_on(&device, &gripper, std::slice::from_ref(&seen), &narrow)
     });
     let found = found?.remove(0);
@@ -319,7 +298,7 @@ fn main() -> Result<()> {
     );
 
     let bowls = vec![bowl; 64];
-    let (ms, found) = quickest(3, || batchplan::grasps_on(&device, &gripper, &bowls, &o));
+    let (ms, found) = common::quickest(3, || batchplan::grasps_on(&device, &gripper, &bowls, &o));
     let grasps: usize = found?.iter().map(Vec::len).sum();
     println!(
         "64 bowls in one call: {grasps} grasps in {ms:.1} ms, {:.1} ms a bowl",

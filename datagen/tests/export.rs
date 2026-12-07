@@ -4,7 +4,7 @@
 #[path = "../examples/common/mod.rs"]
 mod common;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use batchplan::rng::Rng;
@@ -44,12 +44,6 @@ fn demos(dt: f32) -> (Robot, Vec<World>, Vec<Demonstration>) {
         "fixture should include recoveries"
     );
     (robot, worlds, demos)
-}
-
-fn scratch(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!("batchplan-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    root
 }
 
 /// Reads a `.npy` file written by the exporter: (shape, raw little-endian data).
@@ -109,7 +103,7 @@ fn npy_export_round_trips_the_demonstrations() {
             })
             .collect(),
     });
-    let root = scratch("npy");
+    let root = common::scratch("npy");
     batchplan_data::npy::export(&root, &robot, &worlds, &demos, &Default::default()).unwrap();
 
     let n = robot.dof();
@@ -170,7 +164,7 @@ fn npy_export_round_trips_the_demonstrations() {
         batchplan_data::npy::export(&root, &robot, &worlds, &demos, &Default::default()).is_err()
     );
     // Demonstrations must belong to the worlds given and match the robot.
-    let elsewhere = scratch("npy-elsewhere");
+    let elsewhere = common::scratch("npy-elsewhere");
     let lost = vec![Demonstration {
         world: WorldId(worlds.len()),
         ..demos[0].clone()
@@ -285,7 +279,7 @@ mod lerobot {
         let (robot, worlds, fixture) = demos(0.05);
         // Enough episodes to pass 1 MB of frames and of episode metadata several times over.
         let demos: Vec<Demonstration> = fixture.iter().cycle().take(1500).cloned().collect();
-        let root = scratch("lerobot-large");
+        let root = common::scratch("lerobot-large");
         write(
             &root,
             &robot,
@@ -410,7 +404,7 @@ mod lerobot {
                 .collect(),
         });
         let start_of = |e: usize| worlds[demos[e].world.0][ObstacleId(1)].pose.position.z;
-        let root = scratch("lerobot-tasks");
+        let root = common::scratch("lerobot-tasks");
         write(&root, &robot, &worlds, &demos, &ExportOptions::default()).unwrap();
         let tasks = read_parquet_rows(&root.join("meta/tasks.parquet"));
         assert_eq!(tasks, 2, "two distinct tasks");
@@ -468,11 +462,11 @@ mod lerobot {
     fn export_writes_a_consistent_v3_dataset() {
         // LeRobot stores a whole number of frames per second: 33.3 is refused.
         let (robot, worlds, at_30_ms) = demos(0.03);
-        let fps = scratch("lerobot-fps");
+        let fps = common::scratch("lerobot-fps");
         let fractional = write(&fps, &robot, &worlds, &at_30_ms, &ExportOptions::default());
         assert!(matches!(fractional, Err(Error::Input(_))), "{fractional:?}");
         let (robot, worlds, demos) = demos(0.05);
-        let root = scratch("lerobot");
+        let root = common::scratch("lerobot");
         write(&root, &robot, &worlds, &demos, &ExportOptions::default()).unwrap();
 
         let info: serde_json::Value =
@@ -542,7 +536,7 @@ mod lerobot {
             carried: None,
         };
         let worlds = [World::default()];
-        let root = scratch("two-hands");
+        let root = common::scratch("two-hands");
         write(
             &root,
             &robot,
@@ -599,7 +593,7 @@ mod lerobot {
         std::fs::remove_dir_all(&root).unwrap();
 
         // The arrays keep the robot's joint order and every hand's gripper.
-        let root = scratch("two-hands-npy");
+        let root = common::scratch("two-hands-npy");
         batchplan_data::npy::export(&root, &robot, &worlds, &[demo], &Default::default()).unwrap();
         let (shape, gripper) = read_npy(&root.join("gripper.npy"));
         assert_eq!(shape, [1, frames, 2]);
@@ -658,7 +652,7 @@ fn exports_write_each_grid_once() {
         World::new(vec![shared(0.3)]),
         World::new(vec![shared(0.5), shared(0.6)]),
     ];
-    let root = scratch("grids-npy");
+    let root = common::scratch("grids-npy");
     batchplan_data::npy::export(
         &root,
         &robot,
@@ -691,7 +685,7 @@ fn lerobot_exports_describe_grids_by_their_boxes() {
         Shape::Sdf { grid: grid.clone() },
         Pose::new(center, rotation),
     )])];
-    let root = scratch("grids-lerobot");
+    let root = common::scratch("grids-lerobot");
     batchplan_data::lerobot::export(
         &root,
         &robot,

@@ -36,13 +36,6 @@ fn difference(a: DAffine3, b: DAffine3) -> f64 {
     rot.max((a.translation - b.translation).length())
 }
 
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("batchplan-mjcf-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
 #[test]
 fn menagerie_panda_matches_the_urdf_panda() {
     // Menagerie couples the fingers with a joint equality; locking one locks both.
@@ -67,9 +60,7 @@ fn menagerie_panda_matches_the_urdf_panda() {
     let mut rng = Rng::new(5);
     let mut worst = 0.0f64;
     for _ in 0..100 {
-        let q: Vec<f32> = (0..7)
-            .map(|j| rng.range(urdf.lower()[j], urdf.upper()[j]))
-            .collect();
+        let q = common::random_q(&urdf, &mut rng);
         let pairs = (0..8)
             .map(|k| (format!("link{k}"), format!("panda_link{k}")))
             .chain([("hand".into(), "panda_hand".into())]);
@@ -208,7 +199,7 @@ const DEFAULTS: &str = r#"<mujoco>
 
 #[test]
 fn mjcf_follows_mujoco_conventions() {
-    let dir = scratch("conventions");
+    let dir = common::scratch("conventions");
     std::fs::write(dir.join("model.xml"), CONVENTIONS).unwrap();
     std::fs::write(dir.join("defaults.xml"), DEFAULTS).unwrap();
     let robot = Robot::load(dir.join("model.xml"), &RobotOptions::default()).unwrap();
@@ -222,9 +213,7 @@ fn mjcf_follows_mujoco_conventions() {
     let r = |m: DMat3| DAffine3::from_mat3(m);
     let mut rng = Rng::new(2);
     for _ in 0..50 {
-        let q: Vec<f32> = (0..4)
-            .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
-            .collect();
+        let q = common::random_q(&robot, &mut rng);
         let [q1, q2, q3, q4] = [
             f64::from(q[0]),
             f64::from(q[1]),
@@ -280,7 +269,7 @@ fn scenes_load_as_worlds_without_their_robots() {
     let Distance { value: top, .. } = floor[ObstacleId(0)].distance(Vec3::new(0.3, 0.2, 0.0));
     assert!(top.abs() < 1e-6, "the floor's surface is z = 0");
 
-    let dir = scratch("scene");
+    let dir = common::scratch("scene");
     let scene = r#"<mujoco>
       <compiler angle="radian"/>
       <worldbody>
@@ -313,7 +302,7 @@ fn scenes_load_as_worlds_without_their_robots() {
 
 #[test]
 fn free_and_ball_joints_become_one_axis_joints() {
-    let dir = scratch("mjcf-compound");
+    let dir = common::scratch("mjcf-compound");
     let path = dir.join("free.xml");
     std::fs::write(
         &path,
@@ -381,7 +370,7 @@ fn free_and_ball_joints_become_one_axis_joints() {
 
 #[test]
 fn nonlinear_joint_equalities_follow_their_polynomial_on_every_device() {
-    let dir = scratch("mjcf-polycoef");
+    let dir = common::scratch("mjcf-polycoef");
     let path = dir.join("rocker.xml");
     std::fs::write(
         &path,
@@ -523,7 +512,7 @@ const EDGES: &str = r#"<mujoco model="edges">
 </mujoco>"#;
 
 fn edges(name: &str, text: &str) -> PathBuf {
-    let path = scratch(name).join("edges.xml");
+    let path = common::scratch(name).join("edges.xml");
     std::fs::write(&path, text).unwrap();
     path
 }
@@ -841,7 +830,7 @@ const PROPS: &str = r#"<mujoco model="props">
 </mujoco>"#;
 
 fn props(name: &str) -> PathBuf {
-    let path = scratch(name).join("props.xml");
+    let path = common::scratch(name).join("props.xml");
     std::fs::write(&path, PROPS).unwrap();
     path
 }
@@ -996,7 +985,7 @@ fn a_body_placed_carries_every_shape_with_it() {
 /// hand.
 #[test]
 fn a_scene_is_its_fixed_world_and_its_bodies_each_thing_once() {
-    let path = scratch("split").join("scene.xml");
+    let path = common::scratch("split").join("scene.xml");
     std::fs::write(
         &path,
         r#"<mujoco><worldbody>
@@ -1038,7 +1027,7 @@ fn a_scene_is_its_fixed_world_and_its_bodies_each_thing_once() {
 /// and the robot load.
 #[test]
 fn bodies_whose_frames_move_to_their_inertia_are_refused() {
-    let dir = scratch("align");
+    let dir = common::scratch("align");
     let scene = |name: &str, compiler: &str, joint: &str, child: &str| {
         let path = dir.join(format!("{name}.xml"));
         let text = format!(
@@ -1143,7 +1132,7 @@ fn two_cubes() -> String {
 /// between its two cubes reads solid.
 #[test]
 fn a_mesh_body_is_a_grid_of_its_hull() {
-    let dir = scratch("mesh-body");
+    let dir = common::scratch("mesh-body");
     std::fs::write(dir.join("cubes.obj"), two_cubes()).unwrap();
     let path = dir.join("scene.xml");
     std::fs::write(
@@ -1240,7 +1229,7 @@ fn a_scene_with_bodies_loads_its_fixed_world() {
 /// cannot be read fails as `World::load` fails it, with or without the `usd` feature.
 #[test]
 fn unnamed_bodies_and_usd_scenes_are_not_bodies() {
-    let dir = scratch("unnamed");
+    let dir = common::scratch("unnamed");
     let path = dir.join("scene.xml");
     std::fs::write(
         &path,

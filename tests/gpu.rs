@@ -70,11 +70,7 @@ fn evaluate_matches_cpu() {
     let mut rng = Rng::new(9);
     let items = 20_000;
     let q: Vec<f32> = (0..items)
-        .flat_map(|_| {
-            (0..n)
-                .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
-                .collect::<Vec<_>>()
-        })
+        .flat_map(|_| common::random_q(&robot, &mut rng))
         .collect();
     let item_world: Vec<WorldId> = (0..items).map(|i| WorldId(i % 16)).collect();
     let w = CollisionWeights {
@@ -207,8 +203,8 @@ fn evaluate_matches_cpu_for_every_obstacle_kind() {
     ];
     let mut rng = Rng::new(19);
     let items = 12_000;
-    let q: Vec<f32> = (0..items * n)
-        .map(|i| rng.range(robot.lower()[i % n], robot.upper()[i % n]))
+    let q: Vec<f32> = (0..items)
+        .flat_map(|_| common::random_q(&robot, &mut rng))
         .collect();
     let item_world: Vec<WorldId> = (0..items).map(|i| WorldId(i % 6)).collect();
     let w = CollisionWeights {
@@ -312,8 +308,8 @@ fn touches_past_the_first_word_match_cpu() {
     let n = held.dof();
     let mut rng = Rng::new(23);
     let items = 2000;
-    let q: Vec<f32> = (0..items * n)
-        .map(|i| rng.range(held.lower()[i % n], held.upper()[i % n]))
+    let q: Vec<f32> = (0..items)
+        .flat_map(|_| common::random_q(&held, &mut rng))
         .collect();
     let item_world: Vec<WorldId> = (0..items).map(|i| WorldId(i % 2)).collect();
     let w = CollisionWeights {
@@ -812,22 +808,17 @@ fn ik_steps_of_hands_sharing_joints_match_cpu() {
     let (gpu, cpu) = (common::gpu(&robot).unwrap(), Device::cpu(&robot).unwrap());
     let scene = worlds(32, 6);
     let mut rng = Rng::new(7);
-    let random = |rng: &mut Rng| -> Vec<f32> {
-        (0..robot.dof())
-            .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
-            .collect()
-    };
     let problems: Vec<IkProblem> = (0..scene.len())
         .map(WorldId)
         .map(|world| {
-            let aim = random(&mut rng);
+            let aim = common::random_q(&robot, &mut rng);
             IkProblem {
                 world,
                 targets: vec![
                     Some(robot.ee_pose(&aim, Hand(0))),
                     Some(robot.ee_pose(&aim, Hand(1))),
                 ],
-                seed: Some(random(&mut rng)),
+                seed: Some(common::random_q(&robot, &mut rng)),
                 hold: vec![],
                 holding: vec![],
                 tool_offsets: vec![],
@@ -902,9 +893,7 @@ fn ik_errors_at_tools_match_cpu() {
         let problems: Vec<IkProblem> = (0..scene.len())
             .map(WorldId)
             .map(|world| {
-                let aim: Vec<f32> = (0..robot.dof())
-                    .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
-                    .collect();
+                let aim = common::random_q(robot, &mut rng);
                 let tool_at = |h: usize| robot.ee_pose(&aim, Hand(h)).mul_pose(tools[h]);
                 IkProblem {
                     world,

@@ -18,19 +18,11 @@ use batchplan::{
     CollisionWeights, DepthImage, Device, IkOptions, IkProblem, Intrinsics, Obstacle, Occlusion,
     PlanOptions, PlanProblem, Pose, SdfGrid, SdfOptions, Trajectory, World, WorldId,
 };
-use glam::{Mat3, Quat, Vec3};
+use glam::Vec3;
 use rayon::prelude::*;
 
 const WIDTH: usize = 640;
 const HEIGHT: usize = 480;
-
-/// A camera at `eye` looking at `target`, in OpenCV axes (x right, y down, z forward).
-fn look_at(eye: Vec3, target: Vec3) -> Pose {
-    let forward = (target - eye).normalize();
-    let right = forward.cross(Vec3::Z).normalize();
-    let down = forward.cross(right);
-    Pose::new(eye, Quat::from_mat3(&Mat3::from_cols(right, down, forward)))
-}
 
 /// z depth per pixel by sphere tracing the scene's distance functions; 0 where a ray hits nothing.
 fn render(scene: &World, camera: Pose, k: Intrinsics) -> Vec<f32> {
@@ -67,7 +59,7 @@ fn main() -> Result<()> {
     println!("device: {}", device.name());
     let mut rng = Rng::new(3);
     let scene = common::tabletop(&mut rng);
-    let camera = look_at(Vec3::new(1.6, 0.4, 1.0), Vec3::new(0.5, 0.0, 0.0));
+    let camera = common::look_at(Vec3::new(1.6, 0.4, 1.0), Vec3::new(0.5, 0.0, 0.0));
     let k = Intrinsics {
         fx: 525.0,
         fy: 525.0,

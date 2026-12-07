@@ -7,7 +7,6 @@ mod common;
 
 use std::collections::HashMap;
 use std::f32::consts::PI;
-use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use batchplan::rng::Rng;
@@ -38,13 +37,6 @@ fn devices() -> &'static [Device] {
         }
         devices
     })
-}
-
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("batchplan-sdf-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
 }
 
 /// An axis-aligned box as a closed, outward-facing triangle mesh, appended to `mesh`.
@@ -175,9 +167,7 @@ fn grid_collision_gradients_match_finite_differences() {
     let mut rng = Rng::new(17);
     let mut checked = 0;
     while checked < 60 {
-        let q: Vec<f32> = (0..n)
-            .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
-            .collect();
+        let q = common::random_q(&robot, &mut rng);
         let e = cpu.evaluate(&worlds, &[WorldId(0)], &q, &w).unwrap();
         if e.cost[0] < 1e-3 {
             continue;
@@ -232,8 +222,8 @@ fn a_grid_reaches_past_its_box_as_far_as_its_faces_say() {
         .collect();
     let mut rng = Rng::new(11);
     let items = 6000;
-    let q: Vec<f32> = (0..items * n)
-        .map(|i| rng.range(robot.lower()[i % n], robot.upper()[i % n]))
+    let q: Vec<f32> = (0..items)
+        .flat_map(|_| common::random_q(&robot, &mut rng))
         .collect();
     let item_world = vec![WorldId(0); items];
     let weights = CollisionWeights {
@@ -1280,7 +1270,7 @@ fn l_prism_obj() -> String {
 
 #[test]
 fn mjcf_scene_meshes_load_as_grids_of_their_convex_hulls() {
-    let dir = scratch("mjcf");
+    let dir = common::scratch("mjcf");
     std::fs::write(dir.join("l.obj"), l_prism_obj()).unwrap();
     let scene = r#"<mujoco>
       <asset><mesh name="l" file="l.obj"/></asset>
@@ -1314,7 +1304,7 @@ fn mjcf_scene_meshes_load_as_grids_of_their_convex_hulls() {
 #[cfg(feature = "usd")]
 #[test]
 fn usd_scene_meshes_load_as_grids_honoring_the_approximation() {
-    let dir = scratch("usd");
+    let dir = common::scratch("usd");
     let outline = "(0, 0, 0), (0.2, 0, 0), (0.2, 0.1, 0), (0.1, 0.1, 0), (0.1, 0.2, 0), (0, 0.2, 0), \
         (0, 0, 0.1), (0.2, 0, 0.1), (0.2, 0.1, 0.1), (0.1, 0.1, 0.1), (0.1, 0.2, 0.1), (0, 0.2, 0.1)";
     // Bottom and top as hexagons, then the six sides.
@@ -2191,7 +2181,7 @@ fn what_one_image_does_not_see_keeps_what_it_was() {
 fn a_voxel_holding_a_reading_is_occupied_whatever_passes_through_it() {
     let blank = vec![0.0; 640 * 480];
     let image = DepthImage {
-        camera: look_at(Vec3::new(0.0, -0.6, 0.2), Vec3::ZERO),
+        camera: common::look_at(Vec3::new(0.0, -0.6, 0.2), Vec3::ZERO),
         ..from_above(&blank)
     };
     let depth = scene_depth(&image, &[&table_at(-0.004)]);
@@ -2339,7 +2329,7 @@ fn a_fuse_changes_only_what_the_image_sees_and_the_mask_frees() {
         fy: 200.0,
         ..k
     };
-    let above = look_at(Vec3::new(0.1, 0.1, 2.4), Vec3::ZERO);
+    let above = common::look_at(Vec3::new(0.1, 0.1, 2.4), Vec3::ZERO);
     let from_above = look(above, wide);
     let from_above = DepthImage {
         depth: &from_above,
@@ -2357,12 +2347,12 @@ fn a_fuse_changes_only_what_the_image_sees_and_the_mask_frees() {
     let cameras = [
         (
             "inside, looking out",
-            look_at(Vec3::new(0.5, -1.2, 0.7), Vec3::new(0.5, 1.0, 0.0)),
+            common::look_at(Vec3::new(0.5, -1.2, 0.7), Vec3::new(0.5, 1.0, 0.0)),
             k,
         ),
         (
             "outside, looking in",
-            look_at(Vec3::new(2.4, 0.9, 1.3), Vec3::new(0.4, 0.0, 0.1)),
+            common::look_at(Vec3::new(2.4, 0.9, 1.3), Vec3::new(0.4, 0.0, 0.1)),
             zoomed,
         ),
     ];
@@ -2777,7 +2767,7 @@ fn held_shapes() -> ([Obstacle; 3], Pose, Intrinsics) {
         Obstacle::cuboid(Vec3::new(2.5, 0.0, 0.05), Vec3::splat(0.05)),
         Obstacle::cuboid(Vec3::new(2.3, 0.2, 0.03), Vec3::splat(0.03)),
     ];
-    let camera = look_at(Vec3::new(3.3, 0.0, 0.7), Vec3::new(2.5, 0.0, 0.0));
+    let camera = common::look_at(Vec3::new(3.3, 0.0, 0.7), Vec3::new(2.5, 0.0, 0.0));
     (shapes, camera, k)
 }
 
@@ -3084,7 +3074,7 @@ fn a_mask_given_shapes_keeps_the_robot_and_earlier_shapes() {
         cx: 319.5,
         cy: 239.5,
     };
-    let camera = look_at(Vec3::new(1.3, 0.2, 0.8), Vec3::new(0.45, 0.0, 0.0));
+    let camera = common::look_at(Vec3::new(1.3, 0.2, 0.8), Vec3::new(0.45, 0.0, 0.0));
     // Where a ray meets neither shape it may still meet the arm: no reading is as far as can be.
     let shapes: Vec<f32> = look_at_shapes(&[&table, &block], camera, k)
         .into_iter()
@@ -3398,7 +3388,7 @@ fn a_band_flags_exactly_the_readings_behind_a_thing_of_a_flag() {
         cx: 23.5,
         cy: 17.5,
     };
-    let camera = look_at(
+    let camera = common::look_at(
         hand + Vec3::new(0.55, 0.3, 0.2),
         hand + Vec3::new(0.0, 0.0, -0.15),
     );
@@ -3626,17 +3616,17 @@ fn a_band_keeps_what_stands_on_a_held_table_at_any_band() {
     // the table too slowly to arrive in the steps a ray is given, and is taken to enter it.
     let views = [
         (
-            look_at(Vec3::new(1.4, 0.3, 0.9), Vec3::new(0.4, 0.0, 0.1)),
+            common::look_at(Vec3::new(1.4, 0.3, 0.9), Vec3::new(0.4, 0.0, 0.1)),
             &[1, 2, 5, 8][..],
             250,
         ),
         (
-            look_at(Vec3::new(2.05, -0.1, 0.3), Vec3::new(0.55, -0.1, 0.005)),
+            common::look_at(Vec3::new(2.05, -0.1, 0.3), Vec3::new(0.55, -0.1, 0.005)),
             &[3, 5][..],
             250,
         ),
         (
-            look_at(Vec3::new(2.05, -0.1, 0.085), Vec3::new(0.55, -0.1, 0.005)),
+            common::look_at(Vec3::new(2.05, -0.1, 0.085), Vec3::new(0.55, -0.1, 0.005)),
             &[3, 5][..],
             50,
         ),
@@ -3988,14 +3978,6 @@ fn a_band_leaves_out_what_is_read_behind_a_held_shape() {
     }
 }
 
-/// A camera at `eye` looking at `target`, in OpenCV axes (x right, y down, z forward).
-fn look_at(eye: Vec3, target: Vec3) -> Pose {
-    let forward = (target - eye).normalize();
-    let right = forward.cross(Vec3::Z).normalize();
-    let down = forward.cross(right);
-    Pose::new(eye, Quat::from_mat3(&Mat3::from_cols(right, down, forward)))
-}
-
 #[test]
 fn robot_masking_drops_the_arm_and_keeps_what_is_around_it() {
     for d in devices() {
@@ -4023,7 +4005,7 @@ fn robot_masking_on(device: &Device) {
         .collect();
     // A box between the camera and the arm, and a wall behind the robot.
     let (box_center, box_half, wall) = (Vec3::new(0.9, 0.0, 0.5), Vec3::splat(0.05), -0.5);
-    let camera = look_at(Vec3::new(1.6, 0.0, 0.6), Vec3::new(0.3, 0.0, 0.4));
+    let camera = common::look_at(Vec3::new(1.6, 0.0, 0.6), Vec3::new(0.3, 0.0, 0.4));
     let k = Intrinsics {
         fx: 525.0,
         fy: 525.0,
@@ -4435,7 +4417,7 @@ fn a_mask_leaves_out_what_a_hand_holds() {
     };
     let pose = robot.ee_pose(&q, Hand(0)).mul_pose(held.grasp.inverse());
     let object = held.object.placed(pose);
-    let camera = look_at(pose.position + Vec3::new(0.7, 0.5, 0.3), pose.position);
+    let camera = common::look_at(pose.position + Vec3::new(0.7, 0.5, 0.3), pose.position);
     // An image whose pixels do not fill whole words of a mask's bits.
     let k = Intrinsics {
         fx: 525.0,
@@ -4605,7 +4587,7 @@ fn a_mask_holds_the_fingers_where_a_hold_locks_them() {
         depth: &far,
         width: 640,
         intrinsics: k,
-        camera: look_at(hand + Vec3::new(0.5, 0.4, 0.1), hand),
+        camera: common::look_at(hand + Vec3::new(0.5, 0.4, 0.1), hand),
     };
     // The arm with its fingers shut, before a wall; and where it would read with them open.
     let (seen, as_loaded) = (

@@ -18,19 +18,11 @@ use batchplan::{
     DepthFilter, DepthImage, Device, Intrinsics, Obstacle, Occlusion, OccupancyMap, Pose, Robot,
     RobotMask, RobotOptions, SdfGrid, SdfOptions, SphereOptions, Surface, World, sdf,
 };
-use glam::{Mat3, Quat, Vec3};
+use glam::{Quat, Vec3};
 use rayon::prelude::*;
 
 const WIDTH: usize = 640;
 const HEIGHT: usize = 480;
-
-/// A camera at `eye` looking at `target`, in OpenCV axes (x right, y down, z forward).
-fn look_at(eye: Vec3, target: Vec3) -> Pose {
-    let forward = (target - eye).normalize();
-    let right = forward.cross(Vec3::Z).normalize();
-    let down = forward.cross(right);
-    Pose::new(eye, Quat::from_mat3(&Mat3::from_cols(right, down, forward)))
-}
 
 /// z depth per pixel: the scene by sphere tracing its distance functions, and the arm's spheres
 /// before it where they stand in front; 0 where a ray meets neither.
@@ -133,7 +125,7 @@ fn main() -> Result<()> {
     let cameras = [
         (
             "a camera over the table",
-            look_at(Vec3::new(1.4, 0.3, 0.9), Vec3::new(0.4, 0.0, 0.1)),
+            common::look_at(Vec3::new(1.4, 0.3, 0.9), Vec3::new(0.4, 0.0, 0.1)),
             k,
         ),
         (

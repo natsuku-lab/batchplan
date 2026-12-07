@@ -10,7 +10,7 @@ mod common;
 use std::collections::HashMap;
 use std::f32::consts::TAU;
 
-use batchplan::glam::{Mat3, Quat, Vec2, Vec3};
+use batchplan::glam::{Quat, Vec2, Vec3};
 use batchplan::rng::Rng;
 use batchplan::{
     DepthImage, Device, Error, Grasp, Gripper, GripperCalibration, Hand, HandSphere, Intrinsics,
@@ -1181,14 +1181,6 @@ const K: Intrinsics = Intrinsics {
     cy: 120.0,
 };
 
-/// A camera at `eye` looking at `target`, its image's x axis level.
-fn looking(eye: Vec3, target: Vec3) -> Pose {
-    let forward = (target - eye).normalize();
-    let right = forward.cross(Vec3::Z).normalize();
-    let down = forward.cross(right);
-    Pose::new(eye, Quat::from_mat3(&Mat3::from_cols(right, down, forward)))
-}
-
 /// z depth per pixel by sphere tracing the scene's distance functions; 0 where a ray hits nothing.
 fn render(scene: &[Obstacle], camera: Pose) -> Vec<f32> {
     let distance = |p: Vec3| {
@@ -1231,7 +1223,7 @@ fn box_on_a_table(eye: Vec3) -> Surface {
 fn box_read_farther(eye: Vec3, farther: f32) -> Surface {
     let table = Obstacle::cuboid(Vec3::new(0.0, 0.0, -0.01), Vec3::new(0.5, 0.5, 0.01));
     let block = Obstacle::cuboid(Vec3::new(0.0, 0.0, 0.025), Vec3::new(0.02, 0.03, 0.025));
-    let camera = looking(eye, Vec3::new(0.0, 0.0, 0.025));
+    let camera = common::look_at(eye, Vec3::new(0.0, 0.0, 0.025));
     let mut depth = render(&[table, block.clone()], camera);
     for reading in depth.iter_mut().filter(|z| **z > 0.0) {
         *reading += farther;
@@ -1359,7 +1351,7 @@ fn box_seen_in(frame: Pose, near: Vec3, far: Vec3) -> Surface {
     let block = Obstacle::cuboid(Vec3::new(0.0, 0.0, 0.025), Vec3::new(0.02, 0.03, 0.025));
     let mut seen: Option<Surface> = None;
     for eye in [near, far] {
-        let camera = looking(eye, Vec3::new(0.0, 0.0, 0.025));
+        let camera = common::look_at(eye, Vec3::new(0.0, 0.0, 0.025));
         let depth = render(&[table.clone(), block.clone()], camera);
         let points = DepthImage {
             depth: &depth,
@@ -1508,7 +1500,7 @@ fn bowl_read_farther(wall: f32, eyes: &[Vec3], farther: f32) -> Surface {
     let table = Obstacle::cuboid(Vec3::new(0.0, 0.0, -0.01), Vec3::new(0.5, 0.5, 0.01));
     let mut seen = Surface::default();
     for &eye in eyes {
-        let camera = looking(eye, Vec3::new(0.0, 0.0, 0.025));
+        let camera = common::look_at(eye, Vec3::new(0.0, 0.0, 0.025));
         let mut depth = render_with(
             |p| bowl_distance(p, wall).min(table.distance(p).value),
             camera,
@@ -2245,7 +2237,7 @@ fn readings_of_the_robot_are_not_surfaces() {
         hand - Vec3::Z * 0.3,
         Vec3::new(0.5, 0.5, 0.01),
     ));
-    let camera = looking(hand + Vec3::new(0.4, 0.0, 0.3), hand);
+    let camera = common::look_at(hand + Vec3::new(0.4, 0.0, 0.3), hand);
     let depth = render(&scene, camera);
     let image = DepthImage {
         depth: &depth,

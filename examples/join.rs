@@ -75,11 +75,7 @@ fn main() -> Result<()> {
     // Pre-grasps at random configurations, in free space: the planner turns down any in
     // self-collision. Transits run from home to the first and from each to the next.
     let mut rng = Rng::new(1);
-    let mut random = || -> Vec<f32> {
-        (0..n)
-            .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
-            .collect()
-    };
+    let mut random = || common::random_q(&robot, &mut rng);
     let targets: Vec<Vec<f32>> = (0..=count).map(|_| random()).collect();
     let transits: Vec<PlanProblem> = std::iter::once(robot.default_q().to_vec())
         .chain(targets.iter().cloned())

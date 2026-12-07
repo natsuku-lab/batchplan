@@ -4,6 +4,9 @@
 //! `{"joints", "q": [[..]], "poses": [[[x, y, z, qx, qy, qz, qw], ..], ..]}`: random joint values
 //! within the limits and the pose of each named link at each of them.
 
+#[path = "common/mod.rs"]
+mod common;
+
 use std::collections::HashMap;
 
 use anyhow::Result;
@@ -31,9 +34,7 @@ fn main() -> Result<()> {
     let mut qs = vec![];
     let mut poses = vec![];
     for _ in 0..samples {
-        let q: Vec<f32> = (0..robot.dof())
-            .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
-            .collect();
+        let q = common::random_q(&robot, &mut rng);
         let at: Vec<Value> = links
             .iter()
             .map(|l| {

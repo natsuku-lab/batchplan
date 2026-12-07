@@ -18,26 +18,16 @@ mod common;
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use anyhow::Result;
 use batchplan::{
-    DepthImage, Device, Fall, Intrinsics, Obstacle, Pose, Rest, RestOptions, RestProblem, Shape,
-    Surface,
+    DepthImage, Device, Fall, Intrinsics, Obstacle, Rest, RestOptions, RestProblem, Shape, Surface,
 };
-use glam::{Mat3, Quat, Vec2, Vec3};
+use glam::{Quat, Vec2, Vec3};
 use rayon::prelude::*;
 
 const WIDTH: usize = 640;
 const HEIGHT: usize = 480;
-
-/// A camera at `eye` looking at `target`, in OpenCV axes (x right, y down, z forward).
-fn look_at(eye: Vec3, target: Vec3) -> Pose {
-    let forward = (target - eye).normalize();
-    let right = forward.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
-    let down = forward.cross(right);
-    Pose::new(eye, Quat::from_mat3(&Mat3::from_cols(right, down, forward)))
-}
 
 /// What a camera at `eye` looking at `target` sees of `scene`, the points of `support` (indices
 /// into `scene`) marked as the support, as a segmentation would mark them.
@@ -54,7 +44,7 @@ fn seen(
         cx: WIDTH as f32 / 2.0,
         cy: HEIGHT as f32 / 2.0,
     };
-    let camera = look_at(eye, target);
+    let camera = common::look_at(eye, target);
     let point = |i: usize, z: f32| {
         let (u, v) = ((i % WIDTH) as f32, (i / WIDTH) as f32);
         camera.rotation * Vec3::new((u - k.cx) / k.fx * z, (v - k.cy) / k.fy * z, z)
@@ -238,18 +228,6 @@ fn fall_row(f: &Fall) -> [f32; 8] {
     [p.x, p.y, p.z, q.x, q.y, q.z, q.w, f.sunk]
 }
 
-/// The quickest of `rounds` runs of `run`, in milliseconds, and its last result.
-fn quickest<T>(rounds: usize, mut run: impl FnMut() -> T) -> (f64, T) {
-    let mut best = f64::INFINITY;
-    let mut last = None;
-    for _ in 0..rounds {
-        let start = Instant::now();
-        last = Some(run());
-        best = best.min(start.elapsed().as_secs_f64() * 1e3);
-    }
-    (best, last.expect("at least one round"))
-}
-
 fn main() -> Result<()> {
     let robot = common::panda()?;
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -274,7 +252,8 @@ fn main() -> Result<()> {
             ..RestProblem::new(object, 0)
         }];
         let surfaces = std::slice::from_ref(s);
-        let (ms, found) = quickest(5, || batchplan::rests_on(&device, &problems, surfaces, o));
+        let (ms, found) =
+            common::quickest(5, || batchplan::rests_on(&device, &problems, surfaces, o));
         let found = found?.remove(0);
         if let Some(dir) = &dump {
             let rows: Vec<[f32; 8]> = found.iter().map(rest_row).collect();
@@ -356,7 +335,8 @@ fn main() -> Result<()> {
     // Where to let that can go over the basket for it to fall in and stay.
     let into = [RestProblem::new(can.clone(), 0)];
     let basket_seen = std::slice::from_ref(&inside);
-    let (ms, falls) = quickest(5, || batchplan::falls_into(&device, &into, basket_seen, &o));
+    let (ms, falls) =
+        common::quickest(5, || batchplan::falls_into(&device, &into, basket_seen, &o));
     let falls = falls?.remove(0);
     let first = falls.first().map(|f| f.pose.position);
     println!(
@@ -392,7 +372,7 @@ fn main() -> Result<()> {
     let spots_alone = batchplan::falls_into(&device, &over, dishes, &spots)?
         .remove(0)
         .len();
-    let (ms, falls) = quickest(5, || batchplan::falls_into(&device, &over, dishes, &o));
+    let (ms, falls) = common::quickest(5, || batchplan::falls_into(&device, &over, dishes, &o));
     let falls = falls?.remove(0);
     let from_axis = |f: &Fall| f.pose.position.truncate().distance(middle.truncate()) * 1e3;
     println!(
@@ -480,7 +460,7 @@ fn main() -> Result<()> {
     )?;
     let upright = [RestProblem::new(wine.clone(), 0)];
     let racks = std::slice::from_ref(&rack);
-    let (ms, why) = quickest(5, || {
+    let (ms, why) = common::quickest(5, || {
         batchplan::rest_failures(&device, &upright, racks, std::slice::from_ref(&bare), &o)
     });
     println!("  why none, in {ms:.1} ms: {:?}", why?[0]);
@@ -509,7 +489,7 @@ fn main() -> Result<()> {
         })
         .collect();
     let table = std::slice::from_ref(&clutter);
-    let (ms, found) = quickest(3, || batchplan::rests_on(&device, &boxes, table, &o));
+    let (ms, found) = common::quickest(3, || batchplan::rests_on(&device, &boxes, table, &o));
     let rests: usize = found?.iter().map(Vec::len).sum();
     println!(
         "64 boxes on that table in one call: {rests} rests in {ms:.1} ms, {:.1} ms a box",

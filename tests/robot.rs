@@ -349,19 +349,6 @@ fn a_hinged_jaw_converts_widths_but_does_not_slide() {
     assert!(batchplan::grasps_on(&device, &gripper, surfaces, &open).is_ok());
 }
 
-fn random_q(robot: &Robot, rng: &mut Rng) -> Vec<f32> {
-    (0..robot.dof())
-        .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
-        .collect()
-}
-
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("batchplan-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
 /// World poses of every link of a URDF, composed independently of the library in f64. Mimic
 /// joints take `multiplier * leader + offset`; other moving joints take `values[name]`.
 fn reference_poses(path: &Path, values: &HashMap<String, f64>) -> HashMap<String, (DMat3, DVec3)> {
@@ -413,7 +400,7 @@ fn mimic_joints_follow_their_leader() {
     let urdf = urdf_rs::read_file(common::asset(GRIPPER)).unwrap();
     let mut rng = Rng::new(3);
     for _ in 0..50 {
-        let q = random_q(&robot, &mut rng);
+        let q = common::random_q(&robot, &mut rng);
         let expected = reference_poses(
             Path::new(&common::asset(GRIPPER)),
             &HashMap::from([(robot.joint_names()[0].clone(), f64::from(q[0]))]),
@@ -441,7 +428,7 @@ fn mimic_joints_follow_their_leader() {
 
 #[test]
 fn mimic_limits_and_velocities_constrain_the_leader() {
-    let dir = scratch("mimic");
+    let dir = common::scratch("mimic");
     let urdf = r#"<robot name="mimic">
       <link name="base"/><link name="a"/><link name="b"/><link name="c"/>
       <joint name="leader" type="revolute"><parent link="base"/><child link="a"/><axis xyz="0 0 1"/>
@@ -484,7 +471,7 @@ fn same_poses(a: &Robot, b: &Robot, q: &[f32], links: &[&str]) {
 /// robot loaded with the new value has them, and leaves the other locked joints alone.
 #[test]
 fn relocked_joints_move_their_links_as_a_robot_loaded_there() {
-    let dir = scratch("relock");
+    let dir = common::scratch("relock");
     let urdf = r#"<robot name="relock">
       <link name="base"/><link name="a"/><link name="b"/><link name="c"/><link name="d"/>
       <joint name="leader" type="revolute"><parent link="base"/><child link="a"/><axis xyz="0 0 1"/>
@@ -593,7 +580,7 @@ fn joints_locked_when_the_model_was_fitted_stay_there() {
         fitted.collision_model().locked_joints,
         BTreeMap::from([("elbow_flex".to_string(), 0.3)])
     );
-    let saved = scratch("locked_model").join("model.json");
+    let saved = common::scratch("locked_model").join("model.json");
     fitted.collision_model().save(&saved).unwrap();
     let model = CollisionModel::load(&saved).unwrap();
     // The same text without a file, and text that is no model refused as input.
@@ -884,7 +871,7 @@ fn binary_stls_that_start_with_solid_load_as_their_ascii_twin() {
         ascii += "endloop\nendfacet\n";
     }
     ascii += "endsolid exported cube\n";
-    let dir = scratch("solid-stl");
+    let dir = common::scratch("solid-stl");
     std::fs::write(dir.join("binary.stl"), binary).unwrap();
     std::fs::write(dir.join("ascii.stl"), ascii).unwrap();
     let robot = |mesh: &str| {
@@ -912,7 +899,7 @@ fn binary_stls_that_start_with_solid_load_as_their_ascii_twin() {
 #[test]
 fn collision_models_round_trip_through_files() {
     let fitted = load(SO101);
-    let file = scratch("model").join("so101_collision.json");
+    let file = common::scratch("model").join("so101_collision.json");
     fitted.collision_model().save(&file).unwrap();
     let options = RobotOptions {
         collision_model: Some(CollisionModel::load(&file).unwrap()),
@@ -921,7 +908,9 @@ fn collision_models_round_trip_through_files() {
     let reloaded = Robot::load(common::asset(SO101), &options).unwrap();
     assert_eq!(reloaded.collision_model(), fitted.collision_model());
     let mut rng = Rng::new(4);
-    let q: Vec<f32> = (0..200).flat_map(|_| random_q(&fitted, &mut rng)).collect();
+    let q: Vec<f32> = (0..200)
+        .flat_map(|_| common::random_q(&fitted, &mut rng))
+        .collect();
     let item_world = vec![WorldId(0); 200];
     let evaluate = |r: &Robot| {
         let cpu = Device::cpu(r).unwrap();
@@ -964,7 +953,9 @@ fn srdf_disabled_pairs_are_not_checked() {
             .contains(&"panda_hand".to_string())
     );
     let mut rng = Rng::new(8);
-    let q: Vec<f32> = (0..5000).flat_map(|_| random_q(&plain, &mut rng)).collect();
+    let q: Vec<f32> = (0..5000)
+        .flat_map(|_| common::random_q(&plain, &mut rng))
+        .collect();
     let item_world = vec![WorldId(0); 5000];
     let clearance = |r: &Robot| {
         let cpu = Device::cpu(r).unwrap();
@@ -1002,7 +993,7 @@ fn packages_resolve_from_package_dirs_or_by_searching_upward() {
     );
 
     // A copy outside its package needs the package's parent in package_dirs.
-    let dir = scratch("packages");
+    let dir = common::scratch("packages");
     std::fs::copy(common::asset(GRIPPER), dir.join("gripper.urdf")).unwrap();
     let err = Robot::load(dir.join("gripper.urdf"), &RobotOptions::default()).unwrap_err();
     assert!(
@@ -1048,7 +1039,7 @@ fn a_urdf_given_as_text_loads_the_robot_its_file_does() {
     assert_eq!(text.collision_model(), file.collision_model());
     let mut rng = Rng::new(3);
     for _ in 0..20 {
-        let q = random_q(&file, &mut rng);
+        let q = common::random_q(&file, &mut rng);
         assert_eq!(text.ee_pose(&q, Hand(0)), file.ee_pose(&q, Hand(0)));
     }
 
@@ -1436,7 +1427,9 @@ fn devices_agree(robot: &Robot, scene: &[World]) -> Vec<Device> {
         devices[0].evaluate(&worlds[0], item_world, q, w).unwrap()
     };
     for count in [500, 5000] {
-        let q: Vec<f32> = (0..count).flat_map(|_| random_q(robot, &mut rng)).collect();
+        let q: Vec<f32> = (0..count)
+            .flat_map(|_| common::random_q(robot, &mut rng))
+            .collect();
         let item_world = vec![WorldId(0); count];
         let reference = cpu(&item_world, &q, &w);
         assert!(
@@ -1444,7 +1437,7 @@ fn devices_agree(robot: &Robot, scene: &[World]) -> Vec<Device> {
             "too few configurations carry cost"
         );
         // Seeds where one IK step leaves them, whose clearances IK measures.
-        let target = robot.ee_pose(&random_q(robot, &mut rng), Hand(0));
+        let target = robot.ee_pose(&common::random_q(robot, &mut rng), Hand(0));
         let o = IkOptions {
             seeds: count,
             iterations: 1,
@@ -1532,7 +1525,7 @@ fn snake_urdf(joints: usize) -> String {
 fn robots_past_the_old_kernel_limits_work_on_every_device() {
     // 40 actuated joints, 41 links and more than 128 spheres: past every former fixed limit
     // (16 joints, 32 links, 128 spheres).
-    let dir = scratch("snake");
+    let dir = common::scratch("snake");
     std::fs::write(dir.join("snake.urdf"), snake_urdf(40)).unwrap();
     let options = RobotOptions {
         spheres: SphereOptions {
@@ -1579,7 +1572,7 @@ fn mounted_arm_urdf(kind: &str) -> String {
 
 #[test]
 fn floating_and_planar_joints_become_one_axis_joints() {
-    let dir = scratch("compound");
+    let dir = common::scratch("compound");
     let floating = [
         "mount_x", "mount_y", "mount_z", "mount_rx", "mount_ry", "mount_rz",
     ];
@@ -1660,7 +1653,7 @@ fn floating_and_planar_joints_become_one_axis_joints() {
 fn spheres_are_the_collision_model_placed_at_the_configuration() {
     let robot = load(UR5E);
     let mut rng = Rng::new(3);
-    let q = random_q(&robot, &mut rng);
+    let q = common::random_q(&robot, &mut rng);
     let mut expected = vec![];
     for link in robot.collision_model().spheres.keys() {
         let pose = robot.link_pose(&q, link).unwrap();
@@ -1682,7 +1675,7 @@ fn spheres_are_the_collision_model_placed_at_the_configuration() {
 
 #[test]
 fn reach_bounds_every_sphere_and_stays_near_the_farthest_one() {
-    let dir = scratch("reach");
+    let dir = common::scratch("reach");
     let planar = dir.join("planar.urdf");
     std::fs::write(&planar, mounted_arm_urdf("planar")).unwrap();
     // The same base on a slope: its slides rise and fall as they go.
@@ -1723,7 +1716,7 @@ fn reach_bounds_every_sphere_and_stays_near_the_farthest_one() {
         // The farthest of random configurations, then climbed toward farther ones.
         let mut best = robot.default_q().to_vec();
         for _ in 0..2000 {
-            let q = random_q(&robot, &mut rng);
+            let q = common::random_q(&robot, &mut rng);
             if far(&q) > far(&best) {
                 best = q;
             }
@@ -2017,7 +2010,7 @@ fn fitted_spheres_keep_each_links_tolerance_and_reach_less_as_the_budget_grows()
     }
     // A box with a fin 0.15 mm thick, thinner than the grid and than a quarter of the tolerance:
     // the fin's samples get candidates of their own, and keep to it too.
-    let dir = scratch("fin");
+    let dir = common::scratch("fin");
     let urdf = r#"<robot name="fin">
       <link name="base"/>
       <link name="body">
@@ -2045,7 +2038,7 @@ fn fitted_spheres_keep_each_links_tolerance_and_reach_less_as_the_budget_grows()
         body.overhang * 1e3
     );
     // At a seed whose box takes 18 refinements of its cover.
-    let dir = scratch("stand");
+    let dir = common::scratch("stand");
     std::fs::write(dir.join("stand.urdf"), STAND).unwrap();
     let options = RobotOptions {
         spheres: SphereOptions {
@@ -2097,7 +2090,7 @@ fn fitted_spheres_keep_each_links_tolerance_and_reach_less_as_the_budget_grows()
 /// centimeters apart, spheres grown to take in the dense samples between them would reach farther.
 #[test]
 fn spheres_reach_at_most_twice_their_scaled_tolerance() {
-    let dir = scratch("plates");
+    let dir = common::scratch("plates");
     let urdf = r#"<robot name="plates">
       <link name="base"/>
       <link name="wide"><collision><geometry><box size="0.9 0.6 0.004"/></geometry></collision></link>
@@ -2143,7 +2136,7 @@ fn spheres_reach_at_most_twice_their_scaled_tolerance() {
 /// hold.
 #[test]
 fn a_budget_past_the_tolerances_holds_spheres_tighter() {
-    let dir = scratch("stand-budget");
+    let dir = common::scratch("stand-budget");
     std::fs::write(dir.join("stand.urdf"), STAND).unwrap();
     // Spheres, each link's reach over its tolerance, and the source, with the default tolerance 2
     // cm and `named` as `sphere_tolerances`.
@@ -2582,7 +2575,7 @@ fn the_space_between_two_shells_of_a_link_is_outside_it() {
         let of = |&(center, half): &(Vec3, Vec3)| depth_in_box(p, center, half);
         plates.iter().map(of).fold(f32::NEG_INFINITY, f32::max)
     };
-    let dir = scratch("two-shells");
+    let dir = common::scratch("two-shells");
     let urdf = meshed(&boxes_obj(&dir, "plates.obj", &plates, &[], &[]));
     let given = |sphere: [f32; 4], max_overhang: Option<f32>| RobotOptions {
         collision_model: Some(CollisionModel {
@@ -2640,7 +2633,7 @@ fn the_space_between_two_shells_of_a_link_is_outside_it() {
 fn shells_that_overlap_in_one_mesh_are_their_union() {
     let half = Vec3::new(0.05, 0.04, 0.03);
     let boxes = [(Vec3::ZERO, half), (Vec3::X * 0.06, half)];
-    let dir = scratch("overlap");
+    let dir = common::scratch("overlap");
     let urdf = meshed(&boxes_obj(&dir, "overlap.obj", &boxes, &[], &[]));
     let depth = |p: Vec3| {
         let of = |&(center, half): &(Vec3, Vec3)| depth_in_box(p, center, half);
@@ -2794,7 +2787,7 @@ fn a_limit_on_overhang_holds_supplied_models_and_names_what_it_refuses() {
     // Geometry that is not closed has no inside to hold spheres in: refused with the link and
     // its open edges, whether the model is given or fitted, and so is a face given twice, which
     // leaves its edges with a triangle too many.
-    let dir = scratch("overhang");
+    let dir = common::scratch("overhang");
     let whole = [(Vec3::ZERO, half)];
     let closed = meshed(&boxes_obj(&dir, "closed.obj", &whole, &[], &[]));
     let open = meshed(&boxes_obj(&dir, "open.obj", &whole, &[5], &[]));
@@ -3202,7 +3195,7 @@ fn an_outer_reach_bound_keeps_fk_poses_and_accounts_for_ik_tolerance() {
             let unit = |rng: &mut Rng| Vec3::new(rng.normal(), rng.normal(), rng.normal());
             let mut kept = vec![];
             for _ in 0..256 {
-                let pose = robot.ee_pose(&random_q(&robot, &mut rng), Hand(hand));
+                let pose = robot.ee_pose(&common::random_q(&robot, &mut rng), Hand(hand));
                 let axis = unit(&mut rng).normalize();
                 let turn = Quat::from_axis_angle(axis, 0.999 * options.rotation_tolerance);
                 let any_way = unit(&mut rng).normalize();
@@ -3221,7 +3214,7 @@ fn an_outer_reach_bound_keeps_fk_poses_and_accounts_for_ik_tolerance() {
         }
     }
 
-    let dir = scratch("outer-reach");
+    let dir = common::scratch("outer-reach");
     let path = dir.join("arm.urdf");
     let arm = r#"<robot name="arm">
       <link name="base"/><link name="one"/><link name="two"/><link name="three"/><link name="tcp"/>
@@ -3456,7 +3449,7 @@ fn a_frame_the_options_add_is_a_hands_frame_where_named() {
     let turned = panda_with(frames, "turned").unwrap();
     let mut rng = Rng::new(3);
     for _ in 0..20 {
-        let q = random_q(&plain, &mut rng);
+        let q = common::random_q(&plain, &mut rng);
         let wanted = plain.ee_pose(&q, Hand(0)).mul_pose(ahead).mul_pose(turn);
         assert!(same_pose(turned.ee_pose(&q, Hand(0)), wanted), "at {q:?}");
     }
@@ -3473,7 +3466,7 @@ fn a_frame_the_options_add_is_a_hands_frame_where_named() {
     let device = Device::cpu(&turned).unwrap();
     let worlds = device.upload(&[World::default()]).unwrap();
     let targets: Vec<Pose> = (0..8)
-        .map(|_| turned.ee_pose(&random_q(&turned, &mut rng), Hand(0)))
+        .map(|_| turned.ee_pose(&common::random_q(&turned, &mut rng), Hand(0)))
         .collect();
     let problems: Vec<IkProblem> = targets.iter().map(|&t| IkProblem::new(t)).collect();
     let o = IkOptions::default();

@@ -25,7 +25,6 @@ use glam::{Quat, Vec3};
 #[test]
 fn an_obstacle_turned_by_a_rotation_not_quite_unit_is_not_stretched() {
     let robot = common::panda().unwrap();
-    let n = robot.dof();
     let turn = Quat::from_rotation_z(3.0) * Quat::from_rotation_x(0.4);
     let grid = {
         let dims = [41u32, 3, 3];
@@ -61,8 +60,8 @@ fn an_obstacle_turned_by_a_rotation_not_quite_unit_is_not_stretched() {
                 assert!((da - db).abs() < 2e-5, "{da} and {db} from {p}");
             }
         }
-        let q: Vec<f32> = (0..300 * n)
-            .map(|k| rng.range(robot.lower()[k % n], robot.upper()[k % n]))
+        let q: Vec<f32> = (0..300)
+            .flat_map(|_| common::random_q(&robot, &mut rng))
             .collect();
         let weights = CollisionWeights {
             margin: 0.05,
@@ -765,10 +764,10 @@ fn links_with_narrowed_self_buffers_keep_their_world_clearances() {
 }
 
 fn exact_up_to_the_margins(robot: &Robot, self_counted: bool) {
-    let (n, items) = (robot.dof(), 4000);
+    let items = 4000;
     let mut rng = Rng::new(5);
-    let q: Vec<f32> = (0..items * n)
-        .map(|i| rng.range(robot.lower()[i % n], robot.upper()[i % n]))
+    let q: Vec<f32> = (0..items)
+        .flat_map(|_| common::random_q(robot, &mut rng))
         .collect();
     let item_world = vec![WorldId(0); items];
     let scene = [common::tabletop(&mut Rng::new(4))];
@@ -908,9 +907,7 @@ fn obstacles_of_no_size_are_measured_and_kept_out_of_on_every_device() {
         while near < 160 || through < 40 {
             tried += 1;
             assert!(tried < 200_000, "{name}: {near} near and {through} through");
-            let at: Vec<f32> = (0..n)
-                .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
-                .collect();
+            let at = common::random_q(&robot, &mut rng);
             let c = clearance(&at, *measure);
             if c >= 0.1 || (c >= 0.0 && near >= 160) || (c < 0.0 && through >= 40) {
                 continue;
@@ -1038,13 +1035,8 @@ fn obstacles_of_no_size_are_measured_and_kept_out_of_on_every_device() {
 fn contacts_measure_a_rotated_grid_as_clearance_does() {
     let robot = common::panda().unwrap();
     let mut rng = Rng::new(17);
-    let q: Vec<f32> = (0..128 * robot.dof())
-        .map(|i| {
-            rng.range(
-                robot.lower()[i % robot.dof()],
-                robot.upper()[i % robot.dof()],
-            )
-        })
+    let q: Vec<f32> = (0..128)
+        .flat_map(|_| common::random_q(&robot, &mut rng))
         .collect();
     let distances: Vec<f32> = (0..11 * 9 * 7)
         .map(|i| {
@@ -1116,10 +1108,10 @@ fn contacts_measure_a_rotated_grid_as_clearance_does() {
 #[test]
 fn contacts_name_what_each_clearance_measures() {
     let robot = common::panda().unwrap();
-    let (n, items) = (robot.dof(), 2000);
+    let items = 2000;
     let mut rng = Rng::new(6);
-    let q: Vec<f32> = (0..items * n)
-        .map(|i| rng.range(robot.lower()[i % n], robot.upper()[i % n]))
+    let q: Vec<f32> = (0..items)
+        .flat_map(|_| common::random_q(&robot, &mut rng))
         .collect();
     let item_world = vec![WorldId(0); items];
     let scene = common::tabletop(&mut Rng::new(4));
@@ -1327,8 +1319,8 @@ fn evaluation_does_not_depend_on_the_batch() {
     for robot in [common::panda().unwrap(), common::two_pandas().unwrap()] {
         let n = robot.dof();
         let mut rng = Rng::new(13);
-        let q: Vec<f32> = (0..40_000 * n)
-            .map(|i| rng.range(robot.lower()[i % n], robot.upper()[i % n]))
+        let q: Vec<f32> = (0..40_000)
+            .flat_map(|_| common::random_q(&robot, &mut rng))
             .collect();
         for d in common::devices(&robot) {
             let worlds = d.upload(&scene).unwrap();
@@ -1650,15 +1642,13 @@ fn ik_does_not_depend_on_the_batch() {
     let tool = Pose::new(Vec3::new(0.0, 0.1, 0.3), Quat::from_rotation_x(0.4));
     let o = IkOptions::default();
     for robot in &robots {
-        let (n, hands) = (robot.dof(), robot.hands());
+        let hands = robot.hands();
         let mut rng = Rng::new(9);
         // Each problem aims the hands where a random configuration puts them, every other one a
         // tool on each hand.
         let problems: Vec<IkProblem> = (0..16)
             .map(|i| {
-                let q: Vec<f32> = (0..n)
-                    .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
-                    .collect();
+                let q = common::random_q(robot, &mut rng);
                 let tool = (i % 2 == 1).then_some(tool);
                 let at = |h| {
                     robot
@@ -2036,8 +2026,7 @@ fn ik_does_not_depend_on_the_batch() {
         .expect("the left Panda's arm is a revolute chain");
     let mut rng = Rng::new(11);
     let pairs = (0..65).flat_map(|_| {
-        let joints = two.lower().iter().zip(two.upper());
-        let q: Vec<f32> = joints.map(|(&lo, &hi)| rng.range(lo, hi)).collect();
+        let q = common::random_q(&two, &mut rng);
         let near = two.ee_pose(&q, Hand(0));
         let far = Pose::new(near.position + Vec3::X * 2.0, near.rotation);
         assert!(bound.excludes(far, &o), "2 m past where the hand reaches");
@@ -2073,8 +2062,7 @@ fn ik_does_not_depend_on_the_batch() {
     let sixteen = IkOptions { seeds: 16, ..o };
     let near: Vec<IkProblem> = (0..1024)
         .map(|_| {
-            let joints = two.lower().iter().zip(two.upper());
-            let q: Vec<f32> = joints.map(|(&lo, &hi)| rng.range(lo, hi)).collect();
+            let q = common::random_q(&two, &mut rng);
             let target = two.ee_pose(&q, Hand(0));
             IkProblem {
                 targets: vec![Some(target), None],

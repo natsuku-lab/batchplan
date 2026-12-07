@@ -5,6 +5,9 @@ use std::collections::HashMap;
 #[cfg(feature = "plan")]
 use std::f32::consts::FRAC_PI_2;
 use std::f32::consts::PI;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 
 use batchplan::rng::Rng;
 use batchplan::{CollisionModel, Device, Obstacle, Part, Pose, Robot, RobotOptions, Shape, World};
@@ -13,7 +16,7 @@ use batchplan::{
     CollisionWeights, Contact, Hand, HandConstraint, IkOptions, IkProblem, PlanProblem,
     ToolPathStop, WorldId,
 };
-use glam::{Quat, Vec3};
+use glam::{Mat3, Quat, Vec3};
 
 // The fixtures that plan, which need batchplan's feature `plan`.
 #[cfg(feature = "plan")]
@@ -88,6 +91,52 @@ pub fn devices(robot: &Robot) -> Vec<Device> {
         Err(e) => panic!("no GPU: {e}"),
     }
     devices
+}
+
+/// A configuration of `robot` within its joints' limits, drawn from `rng` joint by joint.
+pub fn random_q(robot: &Robot, rng: &mut Rng) -> Vec<f32> {
+    (0..robot.dof())
+        .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
+        .collect()
+}
+
+/// A camera at `eye` looking at `target`, in OpenCV axes (x right, y down, z forward), its image's
+/// x axis level; looking straight down, along the world's x.
+pub fn look_at(eye: Vec3, target: Vec3) -> Pose {
+    let forward = (target - eye).normalize();
+    let right = forward.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
+    let down = forward.cross(right);
+    Pose::new(eye, Quat::from_mat3(&Mat3::from_cols(right, down, forward)))
+}
+
+/// The distance from `p` to the segment from `a` to `b`.
+pub fn off_segment(p: Vec3, a: Vec3, b: Vec3) -> f32 {
+    let t = ((p - a).dot(b - a) / (b - a).length_squared()).clamp(0.0, 1.0);
+    p.distance(a + (b - a) * t)
+}
+
+/// The quickest of `rounds` runs of `run`, in milliseconds, and its last result.
+pub fn quickest<T>(rounds: usize, mut run: impl FnMut() -> T) -> (f64, T) {
+    let mut best = f64::INFINITY;
+    let mut last = None;
+    for _ in 0..rounds {
+        let start = Instant::now();
+        last = Some(run());
+        best = best.min(start.elapsed().as_secs_f64() * 1e3);
+    }
+    (best, last.expect("at least one round"))
+}
+
+/// An empty directory named for `name` in the temporary directory, a new one at each call, so
+/// tests running at once never share one.
+pub fn scratch(name: &str) -> PathBuf {
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    let dir = format!("batchplan-{name}-{}-{call}", std::process::id());
+    let dir = std::env::temp_dir().join(dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("the temporary directory takes a directory");
+    dir
 }
 
 /// Two Pandas 70 cm apart along y, facing +x, as `left_` and `right_` parts: hands 0 and 1, each

@@ -38,9 +38,7 @@ fn attached_objects_move_with_their_link_and_skip_touch_links() {
     let held = robot.attach(&held_box(&FINGERS)).unwrap();
     let mut rng = Rng::new(2);
     for _ in 0..20 {
-        let q: Vec<f32> = (0..robot.dof())
-            .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
-            .collect();
+        let q = common::random_q(&robot, &mut rng);
         let (object, hand) = (
             held.link_pose(&q, "box").unwrap(),
             robot.link_pose(&q, "panda_hand").unwrap(),

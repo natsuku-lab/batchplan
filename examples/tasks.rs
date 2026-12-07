@@ -9,7 +9,6 @@ mod common;
 
 use std::collections::HashMap;
 use std::f32::consts::PI;
-use std::time::Instant;
 
 use anyhow::Result;
 use batchplan::glam::{Quat, Vec3};
@@ -85,18 +84,6 @@ fn tally(result: &[std::result::Result<Vec<TaskPlan>, TaskFailure>]) -> String {
     )
 }
 
-/// The best of `RUNS` timings of `f`, in milliseconds, and its last result.
-fn timed<T>(mut f: impl FnMut() -> Result<T>) -> Result<(f64, T)> {
-    let mut best = f64::INFINITY;
-    let mut last = None;
-    for _ in 0..RUNS {
-        let t = Instant::now();
-        last = Some(f()?);
-        best = best.min(t.elapsed().as_secs_f64() * 1e3);
-    }
-    Ok((best, last.expect("at least one run")))
-}
-
 fn main() -> Result<()> {
     let count: usize = std::env::args()
         .nth(1)
@@ -135,12 +122,13 @@ fn main() -> Result<()> {
         // A first call compiles the GPU's kernels; time the calls after it.
         batchplan::pick(&device, &uploaded, &picks[..1], &o)?;
         for size in BATCHES {
-            let (ms, result) =
-                timed(|| Ok(batchplan::pick(&device, &uploaded, &picks[..size], &o)?))?;
+            let (ms, result) = common::quickest(RUNS, || {
+                batchplan::pick(&device, &uploaded, &picks[..size], &o)
+            });
             println!(
                 "  pick {size:>3}: {ms:8.1} ms, {:6.2} ms a task; {}",
                 ms / size as f64,
-                tally(&result)
+                tally(&result?)
             );
         }
         let picked = batchplan::pick(&device, &uploaded, &picks, &o)?;
@@ -171,12 +159,13 @@ fn main() -> Result<()> {
         }
         let after = device.upload(&after)?;
         for size in BATCHES.into_iter().filter(|&s| s <= places.len()) {
-            let (ms, result) =
-                timed(|| Ok(batchplan::place(&device, &after, &places[..size], &o)?))?;
+            let (ms, result) = common::quickest(RUNS, || {
+                batchplan::place(&device, &after, &places[..size], &o)
+            });
             println!(
                 "  place {size:>2}: {ms:8.1} ms, {:6.2} ms a task; {}",
                 ms / size as f64,
-                tally(&result)
+                tally(&result?)
             );
         }
         let placed = batchplan::place(&device, &after, &places, &o)?;

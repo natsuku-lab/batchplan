@@ -17,7 +17,6 @@ mod common;
 
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, PI, TAU};
-use std::time::Instant;
 
 use anyhow::Result;
 use batchplan::rng::Rng;
@@ -27,20 +26,12 @@ use batchplan::{
     TaskFailure, TaskOptions, TaskPlan, TaskStep, ToolPath, ToolPathOptions, Touch, Turn, World,
     WorldId, Worlds,
 };
-use glam::{Mat3, Quat, Vec2, Vec3};
+use glam::{Quat, Vec2, Vec3};
 use rayon::prelude::*;
 
 const WIDTH: usize = 640;
 const HEIGHT: usize = 480;
 const RUNS: usize = 5;
-
-/// A camera at `eye` looking at `target`, in OpenCV axes (x right, y down, z forward).
-fn look_at(eye: Vec3, target: Vec3) -> Pose {
-    let forward = (target - eye).normalize();
-    let right = forward.cross(Vec3::Z).normalize();
-    let down = forward.cross(right);
-    Pose::new(eye, Quat::from_mat3(&Mat3::from_cols(right, down, forward)))
-}
 
 /// z depth per pixel by sphere tracing the scene's distance function; 0 where a ray hits nothing.
 fn render(distance: impl Fn(Vec3) -> f32 + Sync, camera: Pose, k: Intrinsics) -> Vec<f32> {
@@ -141,8 +132,8 @@ fn knob(device: &Device, at: Vec2, yaw: f32) -> Result<Thing> {
     let scene = [table(), console, dial, bar.clone()];
     let middle = bar.pose.position;
     let across = Quat::from_rotation_z(yaw) * Vec3::Y;
-    let cameras =
-        [1.0, -1.0].map(|side| look_at(middle + across * side * 0.3 + Vec3::Z * 0.3, middle));
+    let cameras = [1.0, -1.0]
+        .map(|side| common::look_at(middle + across * side * 0.3 + Vec3::Z * 0.3, middle));
     let seen = seen_bar(device, &scene, &bar, cameras)?;
     // The fingers come in as narrow as keeps them off the dial, above its top.
     let o = SurfaceGraspOptions {
@@ -274,18 +265,6 @@ fn stops<'a>(
         format!("{name} {count}")
     });
     each.collect::<Vec<String>>().join(", ")
-}
-
-/// The best of `RUNS` timings of `f`, in milliseconds, and its last result.
-fn timed<T>(mut f: impl FnMut() -> Result<T>) -> Result<(f64, T)> {
-    let mut best = f64::INFINITY;
-    let mut last = None;
-    for _ in 0..RUNS {
-        let t = Instant::now();
-        last = Some(f()?);
-        best = best.min(t.elapsed().as_secs_f64() * 1e3);
-    }
-    Ok((best, last.expect("at least one run")))
 }
 
 /// Each of `tasks`, which `result` answers, with only the grips that did not get through, if any: a
@@ -456,9 +435,12 @@ fn report(
     let world = thing.world.clone();
     let uploaded: Worlds = device.upload(std::slice::from_ref(&world))?;
     let tasks = tasks_of(robot, std::slice::from_ref(thing), None);
-    let (ms, result) = timed(|| Ok(batchplan::turn(device, &uploaded, &tasks, o)?))?;
+    let (ms, result) = common::quickest(RUNS, || batchplan::turn(device, &uploaded, &tasks, o));
+    let result = result?;
     let first = tasks_of(robot, std::slice::from_ref(thing), Some(1));
-    let (first_ms, _) = timed(|| Ok(batchplan::turn(device, &uploaded, &first, o)?))?;
+    let (first_ms, first_plans) =
+        common::quickest(RUNS, || batchplan::turn(device, &uploaded, &first, o));
+    first_plans?;
     // The grips that did not get through, alone, say where each stopped: a task's plans leave
     // the others out.
     let rest: Vec<Turn> = the_rest(&tasks, &result);
@@ -484,7 +466,7 @@ fn fixtures(device: &Device) -> Result<()> {
     let face = Obstacle::cuboid(Vec3::new(0.57, 0.0, 0.18), Vec3::new(0.018, 0.19, 0.18));
     let scene = vec![table(), face, bar.clone()];
     let cameras = [-1.0, 1.0]
-        .map(|side| look_at(middle + Vec3::new(-0.24, side * 0.08, side * 0.15), middle));
+        .map(|side| common::look_at(middle + Vec3::new(-0.24, side * 0.08, side * 0.15), middle));
     let surface = seen_bar(device, &scene, &bar, cameras)?;
     let options = SurfaceGraspOptions {
         near: Some(middle),
@@ -607,7 +589,8 @@ fn main() -> Result<()> {
     let worlds: Vec<World> = knobs.iter().map(|k| k.world.clone()).collect();
     let uploaded = device.upload(&worlds)?;
     let tasks = tasks_of(&robot, &knobs, Some(1));
-    let (ms, result) = timed(|| Ok(batchplan::turn(&device, &uploaded, &tasks, &o)?))?;
+    let (ms, result) = common::quickest(RUNS, || batchplan::turn(&device, &uploaded, &tasks, &o));
+    let result = result?;
     let done = result.iter().filter(|o| o.is_ok()).count();
     let grips: usize = tasks.iter().map(|t| t.grasps.len()).sum();
     println!(

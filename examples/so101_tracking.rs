@@ -113,11 +113,7 @@ fn main() -> Result<()> {
     // Random configurations within the joints' limits, in free space: the planner turns down any
     // in self-collision.
     let mut rng = Rng::new(1);
-    let mut random = || -> Vec<f32> {
-        (0..n)
-            .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
-            .collect()
-    };
+    let mut random = || common::random_q(&robot, &mut rng);
     let mut variants = vec![];
     if !sequences {
         let problems: Vec<PlanProblem> = (0..count)

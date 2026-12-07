@@ -300,12 +300,8 @@ fn plans_around_a_ball_on_the_straight_line_stay_near_it() {
     let mut rng = Rng::new(3);
     let (mut scene, mut problems) = (vec![], vec![]);
     while problems.len() < 48 {
-        let start: Vec<f32> = (0..n)
-            .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
-            .collect();
-        let goal: Vec<f32> = (0..n)
-            .map(|j| rng.range(robot.lower()[j], robot.upper()[j]))
-            .collect();
+        let start = common::random_q(&robot, &mut rng);
+        let goal = common::random_q(&robot, &mut rng);
         let middle: Vec<f32> = start
             .iter()
             .zip(&goal)
