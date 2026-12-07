@@ -147,13 +147,19 @@ pub fn two_pandas() -> Result<Robot, batchplan::Error> {
 
 /// [`two_pandas`] with a hand at each of `ee_links`, as a third on a link of one of the arms.
 pub fn two_pandas_with(ee_links: &[&str]) -> Result<Robot, batchplan::Error> {
+    let bases = [0.35, -0.35].map(|y| Pose::new(Vec3::new(0.0, y, 0.0), Quat::IDENTITY));
+    two_pandas_at(bases, ee_links)
+}
+
+/// Two Pandas with the same grippers and collision spheres, mounted at the given poses.
+pub fn two_pandas_at(bases: [Pose; 2], ee_links: &[&str]) -> Result<Robot, batchplan::Error> {
     let one = panda_options();
-    let arm = |prefix: &str, y: f32| Part {
+    let arm = |prefix: &str, base| Part {
         path: asset("franka/franka_panda.urdf").into(),
         prefix: prefix.into(),
-        base: Pose::new(Vec3::new(0.0, y, 0.0), Quat::IDENTITY),
+        base,
     };
-    let parts = [arm("left_", 0.35), arm("right_", -0.35)];
+    let parts = [arm("left_", bases[0]), arm("right_", bases[1])];
     let spheres = one.collision_model.as_ref().expect("Panda spheres");
     let prefixed = |map: &HashMap<String, f32>| -> HashMap<String, f32> {
         let each = ["left_", "right_"].iter();

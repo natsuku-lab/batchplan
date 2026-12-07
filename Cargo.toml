@@ -207,6 +207,11 @@ required-features = ["plan"]
 name = "turns"
 required-features = ["plan"]
 
+[[example]]
+name = "two_arm_queries"
+test = true
+required-features = ["plan"]
+
 [[test]]
 name = "attach"
 required-features = ["plan"]
