@@ -313,7 +313,7 @@ impl Trajectory {
         let optimal = topp::time_map(
             robot,
             control_points,
-            Some(1.0 / h0 as f64),
+            Some(1.0 / f64::from(h0)),
             None,
             torques.as_ref(),
             thorough,

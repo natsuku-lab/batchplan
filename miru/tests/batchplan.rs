@@ -8,7 +8,7 @@
 //! is one (miru's `gpu` feature; skipped with a message where there is none, unless
 //! `BATCHPLAN_REQUIRE_GPU` is set), where the scene is the same.
 
-#[allow(dead_code, reason = "each test file uses part of it")]
+#[expect(dead_code, reason = "each test file uses part of it")]
 mod common;
 
 use std::collections::HashMap;
@@ -89,6 +89,7 @@ fn a_looks_output_goes_through_batchplans_calls_on_a_robots_device() {
             .map(|thing| {
                 let its = |i: usize| frame.shows[i].is_some_and(|part| thing.contains(&part));
                 let shows = (0..labels.len()).filter(|&i| its(i));
+                #[expect(clippy::wildcard_enum_match_arm, reason = "`Label` is non-exhaustive: a match on it outside its crate needs a wildcard")]
                 let held = shows.filter_map(|i| match labels[i] {
                     Label::Object(object) => Some(object),
                     _ => None,
@@ -304,6 +305,10 @@ fn a_place_onto_what_a_hand_holds_is_planned_from_one_look() {
 
         // Hand 0 holds the plank level 45 cm up between the arms, its length along y and the hand
         // at its end toward hand 0's arm; hand 1 holds the cube 30 cm to the right and higher.
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+        )]
         let plank_half = match &holds_plank.object {
             Obstacle::Cuboid { half_extents, .. } => *half_extents,
             other => panic!("{name}: the pick holds the plank as {other:?}"),

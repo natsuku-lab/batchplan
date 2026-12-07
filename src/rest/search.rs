@@ -1168,7 +1168,7 @@ fn failure(
             tipping: s.tipping,
             blocked: blocking,
         },
-        _ => {
+        Outcome::Rests(..) | Outcome::Unheld | Outcome::Unsupported => {
             let push: Vec3 = s.contacts.iter().map(|c| c.push).sum();
             RestFailure::Unheld {
                 pose,
@@ -1185,7 +1185,7 @@ impl Outcome {
     fn rolled(self) -> Self {
         match self {
             Self::Tips(_) => Self::Tips(true),
-            other => other,
+            other @ (Self::Rests(..) | Self::Blocked | Self::Unheld | Self::Unsupported) => other,
         }
     }
 }

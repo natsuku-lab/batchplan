@@ -1052,6 +1052,10 @@ fn contacts_measure_a_rotated_grid_as_clearance_does() {
                 .contacts(&worlds, &vec![world as u32; 128], &q, 2.0)
                 .unwrap();
             for (contacts, &distance) in found.iter().zip(expected) {
+                #[expect(
+                    clippy::wildcard_enum_match_arm,
+                    reason = "`Contact` is non-exhaustive: a match on it outside its crate needs a wildcard"
+                )]
                 let nearest = contacts.iter().find_map(|contact| match contact {
                     batchplan::Contact::World {
                         obstacle: 0,
@@ -2202,10 +2206,10 @@ fn trajopt_smoothness_gradient_matches_its_cost() {
         let mut c = 0.0;
         for j in 0..n {
             for t in 0..t_count - 1 {
-                c += o.velocity_weight as f64 * (q(t + 1, j) - q(t, j)).powi(2);
+                c += f64::from(o.velocity_weight) * (q(t + 1, j) - q(t, j)).powi(2);
             }
             for t in 1..t_count - 1 {
-                c += o.acceleration_weight as f64
+                c += f64::from(o.acceleration_weight)
                     * (q(t + 1, j) - 2.0 * q(t, j) + q(t - 1, j)).powi(2);
             }
         }
@@ -2223,7 +2227,7 @@ fn trajopt_smoothness_gradient_matches_its_cost() {
         // the straight line), after the searched path. Only control points 3..points - 3 move.
         let points = o.control_points;
         let (seed, stepped) = (&seed[3], &stepped[3]);
-        let path: Vec<f64> = seed.iter().map(|&v| v as f64).collect();
+        let path: Vec<f64> = seed.iter().map(|&v| f64::from(v)).collect();
         let free = 3 * n..(points - 3) * n;
         let fd: Vec<f64> = free
             .clone()
@@ -2236,7 +2240,7 @@ fn trajopt_smoothness_gradient_matches_its_cost() {
             })
             .collect();
         // Without history the step is steepest descent: -gradient times a positive scale.
-        let step: Vec<f64> = free.map(|i| (seed[i] - stepped[i]) as f64).collect();
+        let step: Vec<f64> = free.map(|i| f64::from(seed[i] - stepped[i])).collect();
         let largest = |v: &[f64]| v.iter().fold(0.0f64, |m, x| m.max(x.abs()));
         let (fd_max, step_max) = (largest(&fd), largest(&step));
         assert!(
@@ -2325,10 +2329,10 @@ fn trajopt_collision_gradient_matches_its_cost() {
         let mut c = 0.0;
         for j in 0..n {
             for t in 0..points - 1 {
-                c += o.velocity_weight as f64 * (q(t + 1, j) - q(t, j)).powi(2);
+                c += f64::from(o.velocity_weight) * (q(t + 1, j) - q(t, j)).powi(2);
             }
             for t in 1..points - 1 {
-                c += o.acceleration_weight as f64
+                c += f64::from(o.acceleration_weight)
                     * (q(t + 1, j) - 2.0 * q(t, j) + q(t - 1, j)).powi(2);
             }
         }
@@ -2346,7 +2350,7 @@ fn trajopt_collision_gradient_matches_its_cost() {
             .paths;
         // Optimized seed 0, the straight line through the post, after the (unsolved) searched path.
         let (seed, stepped) = (&seed[1], &stepped[1]);
-        let path: Vec<f64> = seed.iter().map(|&v| v as f64).collect();
+        let path: Vec<f64> = seed.iter().map(|&v| f64::from(v)).collect();
         let free: Vec<usize> = (3 * n..(points - 3) * n).collect();
         // Central differences at two step sizes: the cost is only piecewise smooth (obstacle
         // edges, hinge activation) and evaluated in f32, so take the closer of the two.
@@ -2368,7 +2372,7 @@ fn trajopt_collision_gradient_matches_its_cost() {
             let collision = |p: usize| {
                 costs[p * per_path..(p + 1) * per_path]
                     .iter()
-                    .map(|&c| c as f64)
+                    .map(|&c| f64::from(c))
                     .sum::<f64>()
             };
             free.iter()
@@ -2387,7 +2391,7 @@ fn trajopt_collision_gradient_matches_its_cost() {
         // gradients are compared scaled to their largest entries.
         let step: Vec<f64> = free
             .iter()
-            .map(|&i| (seed[i] - stepped[i]) as f64)
+            .map(|&i| f64::from(seed[i] - stepped[i]))
             .collect();
         let largest = |v: &[f64]| v.iter().fold(0.0f64, |m, x| m.max(x.abs()));
         let (fine_max, coarse_max, step_max) = (largest(&fine), largest(&coarse), largest(&step));

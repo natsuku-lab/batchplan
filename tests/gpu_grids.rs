@@ -52,6 +52,10 @@ fn grid_of(shape: &Obstacle, half: Vec3, pose: Pose) -> Obstacle {
 /// Tabletops whose boxes are each a distance grid of itself, as turned as the box.
 fn worlds(n: usize, seed: u64) -> Vec<World> {
     let mut rng = Rng::new(seed);
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+    )]
     let gridded = |o: Obstacle| match o {
         Obstacle::Cuboid {
             center,
@@ -330,14 +334,14 @@ fn trajopt_lowers_the_cost_past_grids_as_far_as_the_cpu() {
                             item_world.push(problems[item / (1 + o.seeds)].world);
                         }
                     }
-                    let p = |t: usize, j: usize| cp[t * n + j] as f64;
+                    let p = |t: usize, j: usize| f64::from(cp[t * n + j]);
                     for j in 0..n {
                         smooth += (0..points - 1)
-                            .map(|t| o.velocity_weight as f64 * (p(t + 1, j) - p(t, j)).powi(2))
+                            .map(|t| f64::from(o.velocity_weight) * (p(t + 1, j) - p(t, j)).powi(2))
                             .sum::<f64>();
                         smooth += (1..points - 1)
                             .map(|t| {
-                                o.acceleration_weight as f64
+                                f64::from(o.acceleration_weight)
                                     * (p(t + 1, j) - 2.0 * p(t, j) + p(t - 1, j)).powi(2)
                             })
                             .sum::<f64>();
@@ -346,7 +350,7 @@ fn trajopt_lowers_the_cost_past_grids_as_far_as_the_cpu() {
                 let e = cpu
                     .evaluate(&on_cpu, &item_world, &q, &o.collision)
                     .unwrap();
-                e.cost.iter().map(|&c| c as f64).sum::<f64>() + smooth
+                e.cost.iter().map(|&c| f64::from(c)).sum::<f64>() + smooth
             };
         let per_path = points * n;
         let unmoved = PlanOptions { iterations: 0, ..o };

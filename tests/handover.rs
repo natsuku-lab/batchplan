@@ -203,6 +203,10 @@ fn hands_that_cannot_meet_say_where_and_why() {
             Err(failure) => failure,
         };
         assert_eq!(failure.step(), TaskStep::Reach, "{name}: {failure}");
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "`Contact` is non-exhaustive: a match on it outside its crate needs a wildcard"
+        )]
         let both = |c: &Contact| match c {
             Contact::SelfCollision { links, .. } => {
                 links[0].starts_with("left_") != links[1].starts_with("left_")

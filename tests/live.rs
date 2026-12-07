@@ -67,6 +67,10 @@ fn box_at(robot: &Robot, trajectory: &Trajectory, t: f32) -> Obstacle {
 
 /// Whether `contacts` name a link against obstacle `obstacle`, and nothing else.
 fn names(contacts: &[Contact], obstacle: usize) -> bool {
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`Contact` is non-exhaustive: a match on it outside its crate needs a wildcard"
+    )]
     let named = |c: &Contact| match c {
         Contact::World {
             obstacle: o,
@@ -1480,6 +1484,10 @@ fn a_graze_is_named_on_every_device() {
             let ball = World::new(vec![Obstacle::sphere(center, radius)]);
             let worlds = device.upload(&[ball]).unwrap();
             let mut follower = Follower::try_new(&robot, 0, first.clone(), 0.0, o.clone()).unwrap();
+            #[expect(
+                clippy::wildcard_enum_match_arm,
+                reason = "`FollowStatus` is non-exhaustive: a match on it outside its crate needs a wildcard"
+            )]
             match follower.tick(&device, &worlds, t, None).unwrap().status {
                 FollowStatus::Stopping { contacts } | FollowStatus::Collides { contacts, .. } => {
                     assert!(!contacts.is_empty(), "{}: radius {radius}", device.name());

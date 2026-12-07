@@ -276,7 +276,7 @@ impl Column {
 
     fn values(&self) -> Vec<f64> {
         match &self.data {
-            Data::F32(v) => v.iter().map(|&x| x as f64).collect(),
+            Data::F32(v) => v.iter().map(|&x| f64::from(x)).collect(),
             Data::I64(v) => v.iter().map(|&x| x as f64).collect(),
         }
     }
@@ -559,7 +559,7 @@ fn episode_columns(
         Column::f32("action", width, Some(names), action),
         Column::i64("is_recovery", per_frame(is_recovery)),
         Column::i64("parent_episode_index", per_frame(parent)),
-        Column::i64("world_index", per_frame(demo.world as i64)),
+        Column::i64("world_index", per_frame(i64::from(demo.world))),
         Column::f32(
             "timestamp",
             1,

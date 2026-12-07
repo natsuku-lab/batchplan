@@ -13,7 +13,7 @@
 //! renderer does, they join what the depth shows no connection between and divide what it shows as
 //! one surface.
 
-#[allow(dead_code, reason = "each test file uses part of it")]
+#[expect(dead_code, reason = "each test file uses part of it")]
 mod common;
 
 use std::collections::BTreeMap;
@@ -5173,6 +5173,10 @@ fn depth_in_solids(scene: &Scene, point: Vec3) -> f32 {
     let solids = (scene.objects.iter())
         .filter(|object| object.solid)
         .flat_map(|object| object.shape.solids());
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+    )]
     let depth = solids.map(|solid| match solid {
         Obstacle::Cuboid {
             center,
@@ -5931,6 +5935,10 @@ fn a_tray_seen_again_from_above_has_the_room_that_look_sees_into() {
     // every side, and reads each wall's inner face. The tray is the object it was, solid, and
     // its room is as that look measures it: every wall as thin as it is.
     let (before, was) = open_tray();
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`Shape` is non-exhaustive: a match on it outside its crate needs a wildcard"
+    )]
     let near = match was.shape {
         Shape::OpenBox {
             half_extents,
@@ -6750,6 +6758,10 @@ fn a_step_is_open_over_its_lower_part_and_a_post_a_notch_or_a_tilt_opens_nothing
     let (open, step) = open_from_above(slab_with(vec![end()]), None);
     assert!(open && step.solid, "{step:?}");
     let solids = step.shape.solids();
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+    )]
     let holds = |point: Vec3| {
         solids.iter().any(|solid| match *solid {
             Obstacle::Cuboid {

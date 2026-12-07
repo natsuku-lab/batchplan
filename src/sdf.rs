@@ -147,7 +147,7 @@ impl Occlusion {
     pub(crate) fn band(self) -> f32 {
         match self {
             Occlusion::Band(distance) => distance,
-            _ => 0.0,
+            Occlusion::Free | Occlusion::Occupied | Occlusion::OccupiedExceptRobotShadow => 0.0,
         }
     }
 
@@ -362,7 +362,12 @@ impl DepthImage<'_> {
         };
         match seen {
             Seen::Near | Seen::Hidden | Seen::Shadow | Seen::Unseen if MASK && inside => Seen::Free,
-            seen => seen,
+            seen @ (Seen::Unseen
+            | Seen::Free
+            | Seen::Surface
+            | Seen::Near
+            | Seen::Hidden
+            | Seen::Shadow) => seen,
         }
     }
 
@@ -1735,7 +1740,7 @@ impl SdfGrid {
         let (verts, tris) = parry3d::transformation::try_convex_hull(vertices)
             .map_err(|e| input!("no convex hull: {e}"))?;
         let (lo, hi) = bounds(&verts);
-        let extent = (hi - lo).max_element() as f64;
+        let extent = f64::from((hi - lo).max_element());
         let volume = tris
             .iter()
             .map(|&[a, b, c]| {
@@ -3672,7 +3677,10 @@ mod tests {
                 let box_volume = (hi - lo).element_product();
                 let volume = match *shape {
                     Obstacle::Cuboid { half_extents, .. } => 8.0 * half_extents.element_product(),
-                    _ => box_volume,
+                    Obstacle::Sphere { .. }
+                    | Obstacle::Cylinder { .. }
+                    | Obstacle::Capsule { .. }
+                    | Obstacle::Sdf { .. } => box_volume,
                 };
                 thin += usize::from(volume < 0.1 * box_volume);
                 let overlap = (hi.min(top) - lo.max(origin))

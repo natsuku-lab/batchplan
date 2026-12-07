@@ -1,6 +1,6 @@
 #![cfg_attr(
     not(feature = "plan"),
-    allow(
+    expect(
         dead_code,
         reason = "path sampling and splitting helpers are used under `plan`"
     )

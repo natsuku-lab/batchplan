@@ -35,7 +35,7 @@ pub enum Support {
 /// takes any of them as obstacles ([`Shape::solids`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
-#[allow(
+#[expect(
     missing_docs,
     reason = "the enum's doc gives every field's units and frame"
 )]
@@ -84,7 +84,7 @@ impl Shape {
             Shape::OpenBox { .. } => (self.parts().iter().flatten())
                 .map(Shape::obstacle)
                 .collect(),
-            shape => vec![shape.obstacle()],
+            shape @ (Shape::Cuboid { .. } | Shape::Cylinder { .. }) => vec![shape.obstacle()],
         }
     }
 
@@ -173,7 +173,7 @@ impl Shape {
                 room_lower.clamp(-half, half),
                 room_upper.clamp(-half.truncate(), half.truncate()),
             ),
-            _ => (Vec3::ZERO, Vec2::ZERO),
+            Shape::Cuboid { .. } | Shape::Cylinder { .. } => (Vec3::ZERO, Vec2::ZERO),
         }
     }
 
@@ -192,7 +192,7 @@ impl Shape {
                 half_extents,
                 rotation,
             },
-            shape => shape,
+            shape @ (Shape::Cuboid { .. } | Shape::Cylinder { .. }) => shape,
         }
     }
 
@@ -238,7 +238,7 @@ impl Shape {
         let parts = self.parts();
         move |p| match self {
             Shape::OpenBox { .. } => self.open_distance(p, || parts),
-            _ => self.distance(p),
+            Shape::Cuboid { .. } | Shape::Cylinder { .. } => self.distance(p),
         }
     }
 
@@ -353,7 +353,7 @@ impl Shape {
             Shape::OpenBox { .. } => (self.parts().iter().flatten())
                 .map(Shape::highest)
                 .fold(self.floor(), f32::max),
-            _ => 2.0 * self.middle().z - self.lowest(),
+            Shape::Cuboid { .. } | Shape::Cylinder { .. } => 2.0 * self.middle().z - self.lowest(),
         }
     }
 
@@ -780,6 +780,10 @@ mod tests {
         let shape = open_box(Vec3::new(1.0, 2.0, 3.0), Quat::from_rotation_z(0.7));
         let solids = shape.solids();
         assert_eq!(solids.len(), 5);
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+        )]
         let sizes = solids.iter().map(|solid| match solid {
             Obstacle::Cuboid { half_extents, .. } => 8.0 * half_extents.element_product(),
             other => unreachable!("its solids are boxes, not {other:?}"),

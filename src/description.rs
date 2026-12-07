@@ -241,11 +241,11 @@ impl Curve {
             }
             out
         };
-        let inner: Vec<f64> = inner.0.iter().map(|&c| c as f64).collect();
+        let inner: Vec<f64> = inner.0.iter().map(|&c| f64::from(c)).collect();
         let (mut sum, mut power) = (vec![0.0; 17], vec![1.0]);
         for &c in &self.0 {
             for (s, p) in sum.iter_mut().zip(&power) {
-                *s += c as f64 * p;
+                *s += f64::from(c) * p;
             }
             power = mul(&power, &inner);
         }
@@ -292,7 +292,7 @@ pub(crate) enum Geometry {
     /// A mesh given inline (USD) rather than by file.
     #[cfg_attr(
         not(feature = "usd"),
-        allow(dead_code, reason = "only the USD loader makes one")
+        expect(dead_code, reason = "only the USD loader makes one")
     )]
     TriMesh(TriMesh),
     /// The convex hull of a geometry, as MuJoCo collides meshes.
@@ -399,7 +399,12 @@ impl Geometry {
         let (radius, directions) = match *self {
             Geometry::Cylinder { radius, .. } => (radius, 1.0),
             Geometry::Capsule { radius, .. } | Geometry::Sphere { radius } => (radius, 2.0),
-            _ => return self.mesh(),
+            Geometry::Box { .. }
+            | Geometry::Ellipsoid { .. }
+            | Geometry::Plane
+            | Geometry::Mesh { .. }
+            | Geometry::TriMesh(_)
+            | Geometry::ConvexHull(_) => return self.mesh(),
         };
         let chord = (1.0 - error / (directions * radius)).clamp(-1.0, 1.0);
         let sectors = (PI / chord.acos()).ceil();

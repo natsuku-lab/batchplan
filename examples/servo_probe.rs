@@ -173,31 +173,49 @@ fn subjects() -> Result<Vec<Subject>> {
     .to_vec();
     let two_start = two.default_q().to_vec();
     Ok(vec![
-        arm("panda", panda(5.0, 50.0)?, 0, panda_start.clone(), true),
-        arm("panda-real", panda(15.0, 7500.0)?, 0, panda_start, true),
+        arm(
+            "panda",
+            panda(5.0, 50.0)?,
+            0,
+            panda_start.clone(),
+            /* panda */ true,
+        ),
+        arm(
+            "panda-real",
+            panda(15.0, 7500.0)?,
+            0,
+            panda_start,
+            /* panda */ true,
+        ),
         arm(
             "ur5e",
             ur5e,
             0,
             vec![0.2, -1.2, 1.6, -1.9, -1.3, 0.4],
-            false,
+            /* panda */ false,
         ),
         arm(
             "slide",
             chain("slide", slide, rigid)?,
             0,
             [vec![0.1], bent.clone()].concat(),
-            false,
+            /* panda */ false,
         ),
         arm(
             "follower",
             chain("follower", fixed, follower)?,
             0,
             bent.clone(),
-            false,
+            /* panda */ false,
         ),
-        arm("two-pandas0", two.clone(), 0, two_start.clone(), false),
-        arm("two-pandas1", two, 1, two_start, false),
+        arm(
+            "two-pandas0",
+            two.clone(),
+            0,
+            two_start.clone(),
+            /* panda */ false,
+        ),
+        arm("two-pandas1", two, 1, two_start, /* panda */ false),
         // The slide chain with its slide at the end of its travel, the same arm with the slide
         // fixed there, and with the slide's travel shut to that one place: a joint held at rest
         // in the solve is to move the hand as one that is not there.
@@ -206,21 +224,21 @@ fn subjects() -> Result<Vec<Subject>> {
             chain("slide-end", slide, rigid)?,
             0,
             [vec![0.5], bent.clone()].concat(),
-            false,
+            /* panda */ false,
         ),
         arm(
             "slide-fixed",
             chain("slide-fixed", fixed_at_end, rigid)?,
             0,
             bent.clone(),
-            false,
+            /* panda */ false,
         ),
         arm(
             "slide-pinned",
             chain("slide-pinned", pinned, rigid)?,
             0,
             [vec![0.5], bent].concat(),
-            false,
+            /* panda */ false,
         ),
         Subject {
             name: "panda-j7",

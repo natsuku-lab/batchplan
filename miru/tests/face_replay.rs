@@ -1,6 +1,6 @@
 //! Visible empty space distinguishes a scalloped plate from an intact disk.
 
-#[allow(
+#[expect(
     dead_code,
     reason = "this test uses the renderer and its stereo camera models"
 )]

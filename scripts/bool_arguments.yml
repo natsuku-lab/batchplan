@@ -1,0 +1,48 @@
+# CLAUDE.md's rule that a bare `true` or `false` argument carries a comment, as an ast-grep rule,
+# for the calls it can parse: not those in a macro's arguments. scripts/check.sh and CI run it from
+# the repository's root with the ast-grep python/'s dev group pins:
+#
+#   uv run --project python --only-group dev ast-grep scan --rule scripts/bool_arguments.yml
+id: bool-argument-comment
+language: rust
+severity: error
+message: >-
+  A bare `true` or `false` argument carries a comment naming what it sets, as `/* parallel */ true`.
+note: >-
+  Exempt: a call of one argument (`push(true)`, `Some(false)`), a constructor
+  (`Outcome::Rests(rest, false)`), a call whose name ends in `_or`, which names its fallback
+  (`map_or(false, ..)`), the standard library's calls that store or combine the value (`resize`,
+  `insert`, `replace`, `fold`, `store`, `swap`, `repeat_n`; PyO3's `set_item`), a literal inside a
+  macro, and tests.
+ignores:
+  - tests/**
+  - miru/tests/**
+rule:
+  kind: boolean_literal
+  inside:
+    kind: arguments
+    inside:
+      kind: call_expression
+      not:
+        has:
+          field: function
+          any:
+            - regex: '(^|::)[A-Z]\w*$'
+            - regex: '(^|[.:])(\w+_or|resize|insert|replace|fold|store|swap|set_item|repeat_n)$'
+  not:
+    any:
+      - follows:
+          kind: block_comment
+      - all:
+          - nthChild: 1
+          - nthChild:
+              position: 1
+              reverse: true
+      - inside:
+          stopBy: end
+          any:
+            - kind: mod_item
+            - kind: function_item
+          follows:
+            kind: attribute_item
+            regex: '^#\[cfg\(test\)\]$'

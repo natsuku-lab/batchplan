@@ -182,6 +182,10 @@ fn main() -> Result<()> {
             .with_fill_mode(rerun::FillMode::MajorWireframe),
     )?;
     for (k, o) in truth.obstacles.iter().enumerate() {
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+        )]
         match *o {
             Obstacle::Sphere { center, radius } => {
                 rec.log_static(

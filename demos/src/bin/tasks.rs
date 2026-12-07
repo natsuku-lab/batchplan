@@ -133,6 +133,10 @@ fn episode(robot: &Robot, start: Pose, picked: &TaskPlan, placed: &TaskPlan) -> 
         .as_ref()
         .expect("a place leaves its object placed")
         .pose();
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+    )]
     let closed = match held.object {
         Obstacle::Cuboid { half_extents, .. } => half_extents.y,
         _ => OPEN,

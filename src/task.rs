@@ -2245,7 +2245,10 @@ pub fn grasps(object: &Obstacle, gripper: &Gripper, o: &ShapeGraspOptions) -> Re
         } => {
             let end = match object {
                 Obstacle::Capsule { .. } => length + radius,
-                _ => length,
+                Obstacle::Cuboid { .. }
+                | Obstacle::Sphere { .. }
+                | Obstacle::Cylinder { .. }
+                | Obstacle::Sdf { .. } => length,
             };
             for turn in 0..o.turns {
                 let outward = around(turn);

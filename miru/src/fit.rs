@@ -344,7 +344,7 @@ pub(crate) fn opened(shape: &Shape, readings: &[Reading]) -> Option<Shape> {
             rotation,
             Some((room_lower, room_upper)),
         ),
-        _ => return None,
+        Shape::Cylinder { .. } => return None,
     };
     let (mut lower, mut upper) = room(center, half_extents.truncate(), rotation, readings)?;
     lower.z = lower.z.clamp(-half_extents.z, half_extents.z);

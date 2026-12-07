@@ -485,6 +485,10 @@ fn a_held_objects_spheres_hold_all_of_it() {
         let mut points = vec![];
         for shape in &shapes {
             let mut on = vec![];
+            #[expect(
+                clippy::wildcard_enum_match_arm,
+                reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+            )]
             let (center, rotation) = match *shape {
                 Obstacle::Cylinder {
                     center,
@@ -897,6 +901,10 @@ fn surface_points(shape: &Obstacle) -> Vec<Vec3> {
             ring(r, -half + 2.0 * half * k as f32 / up as f32);
         }
     };
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+    )]
     match *shape {
         Obstacle::Capsule {
             radius,

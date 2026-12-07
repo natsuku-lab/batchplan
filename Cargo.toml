@@ -91,6 +91,14 @@ or_fun_call = "warn"
 implicit_clone = "warn"
 assigning_clones = "warn"
 allow_attributes_without_reason = "warn"
+# A match names every variant it handles, so a new one cannot fall into `_` (where the enum is
+# another crate's and non-exhaustive, the wildcard is `expect`ed); lints are silenced with
+# `expect`, not `allow`; a cast that cannot lose is `From`.
+wildcard_enum_match_arm = "warn"
+match_wildcard_for_single_variants = "warn"
+match_same_arms = "warn"
+allow_attributes = "warn"
+cast_lossless = "warn"
 # The library reads no environment variables (clippy.toml); `src/lib.rs` turns this on for it.
 disallowed_methods = "allow"
 

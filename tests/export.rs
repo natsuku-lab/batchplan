@@ -348,9 +348,12 @@ mod lerobot {
         let n = robot.dof();
         let total: usize = demos.iter().map(|d| d.trajectory.len()).sum();
         for j in 0..n {
-            let values = demos
-                .iter()
-                .flat_map(|d| d.trajectory.positions.chunks(n).map(move |q| q[j] as f64));
+            let values = demos.iter().flat_map(|d| {
+                d.trajectory
+                    .positions
+                    .chunks(n)
+                    .map(move |q| f64::from(q[j]))
+            });
             let mean = values.clone().sum::<f64>() / total as f64;
             let std =
                 (values.clone().map(|v| (v - mean).powi(2)).sum::<f64>() / total as f64).sqrt();

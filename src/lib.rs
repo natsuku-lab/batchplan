@@ -38,7 +38,7 @@
 #![warn(missing_docs, missing_debug_implementations, unreachable_pub)]
 #![cfg_attr(
     not(feature = "plan"),
-    allow(
+    expect(
         rustdoc::broken_intra_doc_links,
         reason = "core docs cross-reference optional `plan` items"
     )

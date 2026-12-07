@@ -121,7 +121,7 @@
 //! | a can seen by its side near | D435 | can | 3 objects, a box, 19 x 61 x 94 mm (-51 -9 -6; 23), 27 mm off (20), not solid, holds 0.62 (0.85) |
 //! | a can seen by its side near | D435+D405 | can | 3 objects, a box, 32 x 72 x 94 mm (-38 +2 -6; 23), 21 mm off (20), not solid, holds 0.67 (0.89) |
 
-#[allow(dead_code, reason = "each test file uses part of it")]
+#[expect(dead_code, reason = "each test file uses part of it")]
 mod common;
 
 use std::fmt::Write as _;

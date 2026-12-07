@@ -70,7 +70,9 @@ pub(crate) fn from_text(
                 J::Prismatic => JointType::Prismatic,
                 J::Planar => JointType::Planar,
                 J::Floating => JointType::Floating,
-                ref other => bail!("joint '{}' has unsupported type {other:?}", j.name),
+                ref other @ J::Spherical => {
+                    bail!("joint '{}' has unsupported type {other:?}", j.name)
+                }
             };
             let (lower, upper) = (j.limit.lower as f32, j.limit.upper as f32);
             if matches!(kind, JointType::Revolute | JointType::Prismatic)

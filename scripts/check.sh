@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Every check CI's lint, demos and python jobs run, on the library, `miru`, the demos crate and the
 # Python bindings: rustfmt with the style guide's options (stable, then the ones only nightly has),
-# clippy with each feature set, the docs, and ruff on the Python, all with warnings denied. Run it
-# before every push.
+# clippy with each feature set, the docs and ruff on the Python, all with warnings denied, then the
+# comments on bare `bool` arguments and the library's budgets. Run it before every push.
 #
 #   scripts/check.sh
 set -euo pipefail
@@ -29,6 +29,10 @@ cargo doc --no-deps -p batchplan-miru
 (cd demos && CARGO_TARGET_DIR="$CARGO_TARGET_DIR/demos" cargo clippy --release --all-targets)
 (cd python && CARGO_TARGET_DIR="$CARGO_TARGET_DIR/python" cargo clippy --all-targets)
 (cd python && uv run --only-group dev ruff check . && uv run --only-group dev ruff format --check .)
+# CLAUDE.md's rule that a bare `true` or `false` argument carries a comment, which no lint checks.
+uv run --project python --only-group dev ast-grep scan --rule scripts/bool_arguments.yml
+# The library's size and complexity, held to the budgets in scripts/budgets.toml.
+scripts/budgets.py
 # The library never depends on `miru`: no dependency of any kind, and nothing of it names it.
 cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; deps = [d["name"] for p in json.load(sys.stdin)["packages"] if p["name"] == "batchplan" for d in p["dependencies"]]; sys.exit("batchplan depends on batchplan-miru" if "batchplan-miru" in deps else 0)'
 if named=$(git grep -niw miru -- src tests examples); then
@@ -37,6 +41,11 @@ fi
 # The repository is public: no committed file holds a home directory's path.
 if paths=$(git grep -naE '/(Users|home)/[A-Za-z]'); then
   echo "home directories named:"; echo "$paths"; exit 1
+fi
+# A lint is silenced with `expect`. clippy's `allow_attributes` sees outer attributes only, so an
+# inner `allow` and one inside `cfg_attr` are found here; none is exempt.
+if allowed=$(git grep -nE '#!\[allow\(|cfg_attr\(.*allow\(|^[[:space:]]*allow\(' -- '*.rs'); then
+  echo "allow, where expect is the rule:"; echo "$allowed"; exit 1
 fi
 # rustfmt leaves the bodies of the bindings' `value_class!` alone, so their lines are checked here.
 if long=$(grep -n '.\{101,\}' python/src/*.rs); then

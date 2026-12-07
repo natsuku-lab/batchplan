@@ -90,7 +90,14 @@ impl MeshModel {
                     let mesh = shape.mesh().map_err(|e| {
                         let path = match &shape.geometry {
                             Geometry::Mesh { path, .. } => path.clone(),
-                            _ => PathBuf::from(&link.name),
+                            Geometry::Box { .. }
+                            | Geometry::Sphere { .. }
+                            | Geometry::Cylinder { .. }
+                            | Geometry::Capsule { .. }
+                            | Geometry::Ellipsoid { .. }
+                            | Geometry::Plane
+                            | Geometry::TriMesh(_)
+                            | Geometry::ConvexHull(_) => PathBuf::from(&link.name),
                         };
                         Error::Load {
                             path,

@@ -2,7 +2,7 @@
 //! errors as the datasheet and the geometry of two imagers give it, on depth images whose truth is
 //! known: a wall at one depth, and a box before it.
 
-#[allow(dead_code, reason = "each test file uses part of it")]
+#[expect(dead_code, reason = "each test file uses part of it")]
 mod common;
 
 use batchplan::Pose;

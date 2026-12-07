@@ -197,6 +197,10 @@ fn write(
         .flat_map(|v| v.to_le_bytes())
         .collect();
     std::fs::write(dir.join(format!("{name}.{kind}.f32")), rows)?;
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`Obstacle` is non-exhaustive: a match on it outside its crate needs a wildcard"
+    )]
     let shape = match *object {
         Obstacle::Cuboid { half_extents, .. } => {
             format!(r#"{{"box": {:?}}}"#, half_extents.to_array())

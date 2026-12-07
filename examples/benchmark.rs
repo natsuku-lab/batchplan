@@ -168,7 +168,10 @@ fn vamp_spheres(robot: &Robot, data: &Path) -> Result<CollisionModel> {
                 urdf_rs::Geometry::Sphere { radius } => {
                     Some((pose(&c.origin).position, radius as f32))
                 }
-                _ => None,
+                urdf_rs::Geometry::Box { .. }
+                | urdf_rs::Geometry::Cylinder { .. }
+                | urdf_rs::Geometry::Capsule { .. }
+                | urdf_rs::Geometry::Mesh { .. } => None,
             })
             .collect();
         if spheres.is_empty() {

@@ -1,7 +1,7 @@
 //! CPU reference backend (rayon over items, on a pool it owns). Every function here has a WGSL twin
 //! in `kernels.wgsl`; the GPU parity tests compare the two.
 
-#![allow(
+#![expect(
     clippy::needless_range_loop,
     reason = "index loops mirror kernels.wgsl line for line, which keeps the two easy to compare"
 )]
@@ -170,7 +170,7 @@ pub(crate) enum Prepared {
         half: Vec3,
         #[cfg_attr(
             not(feature = "plan"),
-            allow(dead_code, reason = "read by SIMD lanes under `plan`")
+            expect(dead_code, reason = "read by SIMD lanes under `plan`")
         )]
         upright: bool,
     },
@@ -255,7 +255,7 @@ impl Prepared {
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(
     not(feature = "plan"),
-    allow(dead_code, reason = "read by SIMD lanes under `plan`")
+    expect(dead_code, reason = "read by SIMD lanes under `plan`")
 )]
 pub(crate) struct BoundingSphere {
     pub(crate) center: Vec3,
@@ -283,7 +283,7 @@ pub(crate) struct CpuWorld {
     pub(crate) primitives: Vec<Prepared>,
     #[cfg_attr(
         not(feature = "plan"),
-        allow(dead_code, reason = "read by SIMD lanes under `plan`")
+        expect(dead_code, reason = "read by SIMD lanes under `plan`")
     )]
     pub(crate) bounds: Vec<BoundingSphere>,
     pub(crate) grids: Vec<PlacedGrid>,
@@ -3818,7 +3818,7 @@ mod tests {
         let k = free.len();
         let (_, s_new, y_new) = &pairs[2];
         let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
-        let pick = |v: &[f32]| free.iter().map(|&i| v[i] as f64).collect::<Vec<f64>>();
+        let pick = |v: &[f32]| free.iter().map(|&i| f64::from(v[i])).collect::<Vec<f64>>();
         let gamma = dot(&pick(s_new), &pick(y_new)) / dot(&pick(y_new), &pick(y_new));
         let mut h: Vec<f64> = (0..k * k)
             .map(|i| if i % (k + 1) == 0 { gamma } else { 0.0 })
@@ -3844,7 +3844,7 @@ mod tests {
         for (row, &i) in free.iter().enumerate() {
             let expected = -(0..k).map(|c| h[row * k + c] * g[c]).sum::<f64>();
             assert!(
-                (st.dir[i] as f64 - expected).abs() < 1e-4 * expected.abs().max(1.0),
+                (f64::from(st.dir[i]) - expected).abs() < 1e-4 * expected.abs().max(1.0),
                 "{} vs {expected}",
                 st.dir[i]
             );
