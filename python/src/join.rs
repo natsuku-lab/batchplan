@@ -27,7 +27,7 @@ fn paths(py: Python<'_>, value: Items<ArrayInput<'_>>) -> PyResult<(Vec<Vec<f32>
             )));
         }
         dof = Some(width);
-        flat.push(field::floats(path)?);
+        flat.push(field::flat::<f32>(path)?);
     }
     Ok((flat, dof.unwrap_or_default()))
 }

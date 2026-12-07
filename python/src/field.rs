@@ -508,17 +508,20 @@ pub(crate) fn read_only<T>(array: Bound<'_, T>) -> PyResult<Bound<'_, T>> {
     Ok(array)
 }
 
-/// Floats from any array-like (a NumPy array of any numeric type, a list), flattened in C order.
-pub(crate) fn floats(value: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
+/// Array-like values flattened in C order and converted to the requested dtype.
+pub(crate) fn flat<'py, T: Element + Copy + 'py>(value: &Bound<'py, PyAny>) -> PyResult<Vec<T>>
+where
+    for<'a> Vec<T>: FromPyObject<'a, 'py>,
+{
     let np = value.py().import("numpy")?;
     let flat = np.call_method1("ravel", (value,))?;
-    let array: PyArrayLike1<'_, f32, AllowTypeChange> = flat.extract()?;
+    let array: PyArrayLike1<'_, T, AllowTypeChange> = flat.extract()?;
     Ok(array.as_array().iter().copied().collect())
 }
 
 /// Floats from any array-like, with exactly `n` of them: an `InputError` naming `what` if not.
 pub(crate) fn floats_of(value: &Bound<'_, PyAny>, n: usize, what: &str) -> PyResult<Vec<f32>> {
-    let v = floats(value)?;
+    let v = flat::<f32>(value)?;
     if v.len() == n {
         Ok(v)
     } else {
@@ -544,7 +547,7 @@ pub(crate) fn rows(value: &Bound<'_, PyAny>, width: usize, what: &str) -> PyResu
             "{what} needs the shape (rows, {width}), got {shape:?}"
         )));
     }
-    floats(value)
+    flat::<f32>(value)
 }
 
 /// A configuration or other vector: a 1-D array.
@@ -555,7 +558,7 @@ impl Field for Vec<f32> {
         ndarray(py, self, &[self.len()]).map(Bound::into_any)
     }
     fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
-        floats(value)
+        flat::<f32>(value)
     }
 }
 
@@ -603,7 +606,7 @@ impl Field for Vec<[f32; 4]> {
                 "spheres need the shape (n, 4), as x, y, z, radius each; got {shape:?}"
             )));
         }
-        Ok(floats(value)?.as_chunks::<4>().0.to_vec())
+        Ok(flat::<f32>(value)?.as_chunks::<4>().0.to_vec())
     }
 }
 
@@ -734,28 +737,7 @@ macro_rules! value_class {
             $( $($methods)* )?
         }
 
-        impl $crate::field::Field for $($inner)::+ {
-             $crate::field::hints!(crate::field::union_hint!(
-                <$name as pyo3::PyTypeInfo>::TYPE_HINT
-                    $(, <$($other)::+ as $crate::field::Field>::INPUT)?),
-                <$name as pyo3::PyTypeInfo>::TYPE_HINT);
-
-            fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-                Ok(Bound::new(py, $name(self.to_owned()))?.into_any())
-            }
-            fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
-                let not = match value.cast::<$name>() {
-                    Ok(value) => return Ok(value.get().0.to_owned()),
-                    Err(not) => not,
-                };
-                $(
-                    if let Ok(other) = <$($other)::+ as $crate::field::Field>::from_py(value) {
-                        return Ok(other.into());
-                    }
-                )?
-                Err(not.into())
-            }
-        }
+        $crate::field::wrapper_field!($name($($inner)::+) $(or $($other)::+)?);
     };
 }
 
@@ -784,6 +766,36 @@ macro_rules! change_fields {
 }
 
 pub(crate) use change_fields;
+
+/// Convert a frozen tuple class that owns a native value, optionally accepting another class.
+macro_rules! wrapper_field {
+    ($name:ident($inner:ty) $(or $other:ty)?) => {
+        impl $crate::field::Field for $inner {
+             $crate::field::hints!(crate::field::union_hint!(
+                <$name as pyo3::PyTypeInfo>::TYPE_HINT
+                    $(, <$other as $crate::field::Field>::INPUT)?),
+                <$name as pyo3::PyTypeInfo>::TYPE_HINT);
+
+            fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+                Ok(Bound::new(py, $name(self.to_owned()))?.into_any())
+            }
+            fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+                let not = match value.cast::<$name>() {
+                    Ok(value) => return Ok(value.get().0.to_owned()),
+                    Err(not) => not,
+                };
+                $(
+                    if let Ok(other) = <$other as $crate::field::Field>::from_py(value) {
+                        return Ok(other.into());
+                    }
+                )?
+                Err(not.into())
+            }
+        }
+    };
+}
+
+pub(crate) use wrapper_field;
 
 /// A field's name in Python: its own, or the one `value_class!` gives it with `as`.
 macro_rules! py_name {
@@ -817,9 +829,6 @@ pub(crate) fn _field_hints() -> BTreeMap<&'static str, (String, String)> {
         batchplan::RobotPart, batchplan::WorldPart, batchplan::World, batchplan::ToolPathStop,
         batchplan_data::datagen::Origin, Map<String, Value>, Vec<Option<batchplan::Pose>>,
         Vec<Vec3>, Vec<bool>, [f32; 3],
-        batchplan::Rest, batchplan::Fall, batchplan::Blocking, batchplan::Grasp,
-        batchplan::Trajectory, batchplan::Obstacle, batchplan::Body,
-        batchplan_data::datagen::Demonstration,
     );
     for (name, input) in [
         ("HandSpeeds", crate::timing::HandSpeeds::INPUT_TYPE),

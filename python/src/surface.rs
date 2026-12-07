@@ -191,15 +191,7 @@ data_class! {
     }
 }
 
-impl Field for batchplan::Grasp {
-    crate::field::hints!(class Grasp);
-    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        Ok(Bound::new(py, Grasp(*self))?.into_any())
-    }
-    fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
-        Ok(value.cast::<Grasp>()?.get().0)
-    }
-}
+crate::field::wrapper_field!(Grasp(batchplan::Grasp));
 
 tuple_field!(batchplan::Grasp, Vec<batchplan::Grasp>);
 

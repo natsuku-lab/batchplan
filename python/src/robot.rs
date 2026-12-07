@@ -915,28 +915,14 @@ impl Robot {
     /// joints, loads as a link named `body/joint` for each such joint, without geometry, then the
     /// body's own; those names are no MuJoCo body's.
     fn hand_links(&self, py: Python<'_>, hand: usize) -> PyResult<Tuple<String>> {
-        self.check_hand(hand)?;
-        Tuple::new(
-            py,
-            self.0
-                .hand_links(batchplan::Hand(hand))
-                .into_iter()
-                .map(str::to_owned),
-        )
+        self.hand_link_names(py, hand, batchplan::Robot::hand_links)
     }
 
     /// Names of the links hand `hand` grips with: those `RobotOptions.finger_links` names for it,
     /// or else its links below the palm that have collision spheres. Empty for a hand with none,
     /// such as a suction cup or a bare flange.
     fn finger_links(&self, py: Python<'_>, hand: usize) -> PyResult<Tuple<String>> {
-        self.check_hand(hand)?;
-        Tuple::new(
-            py,
-            self.0
-                .finger_links(batchplan::Hand(hand))
-                .into_iter()
-                .map(str::to_owned),
-        )
+        self.hand_link_names(py, hand, batchplan::Robot::finger_links)
     }
 
     /// The name of hand `hand`'s IK frame: the link `RobotOptions.ee_links` names for it, with its
@@ -952,14 +938,7 @@ impl Robot {
     /// stands on a fixed base, but a torso the hands share, or a mobile base, where a joint moves
     /// those.
     fn hand_chain(&self, py: Python<'_>, hand: usize) -> PyResult<Tuple<String>> {
-        self.check_hand(hand)?;
-        Tuple::new(
-            py,
-            self.0
-                .hand_chain(batchplan::Hand(hand))
-                .into_iter()
-                .map(str::to_owned),
-        )
+        self.hand_link_names(py, hand, batchplan::Robot::hand_chain)
     }
 
     /// Joint `joint`'s position limits, `(lower, upper)`: `lower` and `upper`, but unbounded for a
@@ -1080,6 +1059,21 @@ impl Robot {
     /// `q` as floats, checked to have one per joint.
     fn configuration(&self, q: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
         field::floats_of(q, self.0.dof(), "a configuration")
+    }
+
+    fn hand_link_names(
+        &self,
+        py: Python<'_>,
+        hand: usize,
+        links: fn(&batchplan::Robot, batchplan::Hand) -> Vec<&str>,
+    ) -> PyResult<Tuple<String>> {
+        self.check_hand(hand)?;
+        Tuple::new(
+            py,
+            links(&self.0, batchplan::Hand(hand))
+                .into_iter()
+                .map(str::to_owned),
+        )
     }
 
     fn check_hand(&self, hand: usize) -> PyResult<()> {

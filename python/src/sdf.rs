@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use batchplan::glam::Vec3;
-use numpy::{AllowTypeChange, PyArrayDyn, PyArrayLike1};
+use numpy::PyArrayDyn;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
@@ -40,10 +40,7 @@ impl Field for Vec<bool> {
         field::ndarray(py, self, &[self.len()]).map(Bound::into_any)
     }
     fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let numpy = value.py().import("numpy")?;
-        let flat = numpy.call_method1("ravel", (value,))?;
-        let flags: PyArrayLike1<'_, bool, AllowTypeChange> = flat.extract()?;
-        Ok(flags.as_array().iter().copied().collect())
+        field::flat(value)
     }
 }
 
@@ -59,14 +56,6 @@ impl Field for [f32; 3] {
         let c = field::floats_of(value, 3, "three coefficients")?;
         Ok([c[0], c[1], c[2]])
     }
-}
-
-/// Indices from any array-like of integers, flattened in C order.
-fn indices(value: &Bound<'_, PyAny>) -> PyResult<Vec<u32>> {
-    let numpy = value.py().import("numpy")?;
-    let flat = numpy.call_method1("ravel", (value,))?;
-    let array: PyArrayLike1<'_, u32, AllowTypeChange> = flat.extract()?;
-    Ok(array.as_array().iter().copied().collect())
 }
 
 /// A depth image's shape, `(height, width)`: an `InputError` naming `what` for any other.
@@ -248,7 +237,7 @@ impl DepthImage {
         let depth = &depth.0;
         let [_, width] = image_shape(depth, "a depth image")?;
         Ok(Self {
-            depth: field::floats(depth)?,
+            depth: field::flat::<f32>(depth)?,
             width,
             intrinsics: intrinsics.0,
             camera: camera.0,
@@ -292,7 +281,7 @@ impl DepthImage {
         crate::field::change_fields! { DepthImage(changes, value) {
             depth: crate::field::ArrayInput<'_> => {
                 image.width = image_shape(&value.0, "a depth image")?[1];
-                image.depth = field::floats(&value.0)?;
+                image.depth = field::flat::<f32>(&value.0)?;
             },
             intrinsics: In<batchplan::Intrinsics> => image.intrinsics = value.0,
             camera: In<batchplan::Pose> => image.camera = value.0,
@@ -509,7 +498,7 @@ impl SdfGrid {
                  flat one, got {shape:?}"
             )));
         }
-        let distances = field::floats(distances)?;
+        let distances = field::flat::<f32>(distances)?;
         batchplan::SdfGrid::try_new(dims, voxel, origin.read()?.0, &distances)
             .or_raise()
             .map(|grid| Self(Arc::new(grid)))
@@ -528,7 +517,7 @@ impl SdfGrid {
     ) -> PyResult<Self> {
         let vertices = vertices.read()?;
         let triangles = &triangles.0;
-        let flat = indices(triangles)?;
+        let flat = field::flat::<u32>(triangles)?;
         let shape: Vec<usize> = py
             .import("numpy")?
             .call_method1("shape", (triangles,))?
@@ -733,6 +722,18 @@ fn poisoned() -> PyErr {
 }
 
 impl OccupancyMap {
+    fn change(
+        &self,
+        py: Python<'_>,
+        edit: impl FnOnce(&mut batchplan::OccupancyMap) -> batchplan::error::Result<()> + Send,
+    ) -> PyResult<()> {
+        py.detach(|| {
+            let mut kept = self.lock()?;
+            kept.changes += 1;
+            edit(&mut kept.map).or_raise()
+        })
+    }
+
     fn of(map: batchplan::OccupancyMap) -> Self {
         Self(Mutex::new(Kept { map, changes: 0 }))
     }
@@ -877,32 +878,20 @@ impl OccupancyMap {
     /// Marks the voxels within `margin` of `shape` free, as where an object stood before the
     /// robot carried it away.
     fn free(&self, py: Python<'_>, shape: &Obstacle, margin: f32) -> PyResult<()> {
-        py.detach(|| {
-            let mut kept = self.lock()?;
-            kept.changes += 1;
-            kept.map.free(&shape.0, margin).or_raise()
-        })
+        self.change(py, |map| map.free(&shape.0, margin))
     }
 
     /// Marks the voxels within `margin` of `shape` never observed: what was seen there no longer
     /// holds, as where a drawer stood before it was pulled and where it stands now.
     fn clear(&self, py: Python<'_>, shape: &Obstacle, margin: f32) -> PyResult<()> {
-        py.detach(|| {
-            let mut kept = self.lock()?;
-            kept.changes += 1;
-            kept.map.clear(&shape.0, margin).or_raise()
-        })
+        self.change(py, |map| map.clear(&shape.0, margin))
     }
 
     /// Marks the voxels within `margin` of `shape` occupied, with one hit's weight or the
     /// voxel's own where that is more: a shape the world held as an obstacle of its own goes back
     /// into the map.
     fn occupy(&self, py: Python<'_>, shape: &Obstacle, margin: f32) -> PyResult<()> {
-        py.detach(|| {
-            let mut kept = self.lock()?;
-            kept.changes += 1;
-            kept.map.occupy(&shape.0, margin).or_raise()
-        })
+        self.change(py, |map| map.occupy(&shape.0, margin))
     }
 
     /// The distance grid of the map, built on `device`: voxels more likely occupied than not are

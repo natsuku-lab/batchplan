@@ -331,15 +331,7 @@ impl Obstacle {
     }
 }
 
-impl Field for batchplan::Obstacle {
-    crate::field::hints!(class Obstacle);
-    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        Ok(Bound::new(py, Obstacle(self.clone()))?.into_any())
-    }
-    fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
-        Ok(value.cast::<Obstacle>()?.get().0.clone())
-    }
-}
+crate::field::wrapper_field!(Obstacle(batchplan::Obstacle));
 
 value_class! {
     /// Parts of the robot that may touch an obstacle (`Obstacle.touch`), or keep a per-pair
@@ -667,15 +659,7 @@ data_class! {
     }
 }
 
-impl Field for batchplan::Body {
-    crate::field::hints!(class Body);
-    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        Ok(Bound::new(py, Body(self.clone()))?.into_any())
-    }
-    fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
-        Ok(value.cast::<Body>()?.get().0.clone())
-    }
-}
+crate::field::wrapper_field!(Body(batchplan::Body));
 
 tuple_field!(
     batchplan::Body,

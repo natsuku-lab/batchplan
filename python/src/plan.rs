@@ -189,7 +189,7 @@ impl Field for batchplan::Goal {
         }
         // A scalar, a configuration of one joint, has no items.
         let Ok(items) = field::items(value) else {
-            return Ok(batchplan::Goal::Joints(field::floats(value)?));
+            return Ok(batchplan::Goal::Joints(field::flat::<f32>(value)?));
         };
         // From the items, since an iterator has given them up.
         let items = PyList::new(value.py(), items)?;
@@ -199,7 +199,7 @@ impl Field for batchplan::Goal {
         {
             return Ok(batchplan::Goal::Poses(Poses::from_py(items.as_any())?));
         }
-        Ok(batchplan::Goal::Joints(field::floats(items.as_any())?))
+        Ok(batchplan::Goal::Joints(field::flat::<f32>(items.as_any())?))
     }
 }
 

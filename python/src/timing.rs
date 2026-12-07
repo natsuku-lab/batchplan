@@ -372,15 +372,7 @@ impl Trajectory {
     }
 }
 
-impl Field for batchplan::Trajectory {
-    crate::field::hints!(class Trajectory);
-    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        Ok(Bound::new(py, Trajectory(self.clone()))?.into_any())
-    }
-    fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
-        Ok(value.cast::<Trajectory>()?.get().0.clone())
-    }
-}
+crate::field::wrapper_field!(Trajectory(batchplan::Trajectory));
 
 /// A `JointTrajectory`, for the classes that hold one (a demonstration's joints).
 impl Field for batchplan::JointTrajectory {
@@ -400,9 +392,9 @@ impl Field for batchplan::JointTrajectory {
             dof: t.dof,
             dt: t.dt as f32,
             duration: t.duration as f32,
-            positions: field::floats(t.positions.bind(py).as_any())?,
-            velocities: field::floats(t.velocities.bind(py).as_any())?,
-            accelerations: field::floats(t.accelerations.bind(py).as_any())?,
+            positions: field::flat::<f32>(t.positions.bind(py).as_any())?,
+            velocities: field::flat::<f32>(t.velocities.bind(py).as_any())?,
+            accelerations: field::flat::<f32>(t.accelerations.bind(py).as_any())?,
         })
     }
 }
@@ -433,7 +425,7 @@ pub(crate) fn time<'py>(
     // One scale for every path, or a list of one per path.
     let (scale, scales) = match speed_scale {
         None => (1.0, None),
-        Some(given) if given.try_iter().is_ok() => (1.0, Some(field::floats(given)?)),
+        Some(given) if given.try_iter().is_ok() => (1.0, Some(field::flat::<f32>(given)?)),
         Some(given) => (given.extract::<f32>()?, None),
     };
     let speeds = hand_speeds.map(Deferred::read).transpose()?.map(|s| s.0);

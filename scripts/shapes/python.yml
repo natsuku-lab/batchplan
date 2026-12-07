@@ -1,0 +1,25 @@
+id: python-wrapper-field
+language: rust
+severity: error
+message: Use wrapper_field! for a Python class that holds the native value.
+files:
+  - python/src/**
+ignores:
+  - python/src/field.rs
+rule:
+  pattern: Ok(Bound::new($PY, $WRAPPER($$$ARGS))?.into_any())
+constraints:
+  WRAPPER:
+    kind: identifier
+    regex: '^[A-Z]'
+---
+id: python-flat-array
+language: rust
+severity: error
+message: Read a flat NumPy array with field::flat.
+files:
+  - python/src/**
+ignores:
+  - python/src/field.rs
+rule:
+  pattern: $NP.call_method1("ravel", $$$ARGS)

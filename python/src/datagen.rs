@@ -232,15 +232,7 @@ impl Demonstration {
     }
 }
 
-impl Field for batchplan_data::datagen::Demonstration {
-    crate::field::hints!(class Demonstration);
-    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        Ok(Bound::new(py, Demonstration(self.clone()))?.into_any())
-    }
-    fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
-        Ok(value.cast::<Demonstration>()?.get().0.clone())
-    }
-}
+crate::field::wrapper_field!(Demonstration(batchplan_data::datagen::Demonstration));
 
 tuple_field!(
     batchplan_data::datagen::Demonstration,

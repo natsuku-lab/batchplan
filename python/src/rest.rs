@@ -104,15 +104,7 @@ data_class! {
     }
 }
 
-impl Field for batchplan::Rest {
-    crate::field::hints!(class Rest);
-    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        Ok(Bound::new(py, Rest(self.clone()))?.into_any())
-    }
-    fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
-        Ok(value.cast::<Rest>()?.get().0.clone())
-    }
-}
+crate::field::wrapper_field!(Rest(batchplan::Rest));
 
 data_class! {
     /// A place `falls_into` found to let go at. `Release.from_(fall)` lets go there, to drop as it
@@ -140,15 +132,7 @@ data_class! {
     }
 }
 
-impl Field for batchplan::Fall {
-    crate::field::hints!(class Fall);
-    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        Ok(Bound::new(py, Fall(self.clone()))?.into_any())
-    }
-    fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
-        Ok(value.cast::<Fall>()?.get().0.clone())
-    }
-}
+crate::field::wrapper_field!(Fall(batchplan::Fall));
 
 tuple_field!(
     batchplan::Rest,
@@ -176,15 +160,7 @@ data_class! {
     }
 }
 
-impl Field for batchplan::Blocking {
-    crate::field::hints!(class Blocking);
-    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        Ok(Bound::new(py, Blocking(*self))?.into_any())
-    }
-    fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
-        Ok(value.cast::<Blocking>()?.get().0)
-    }
-}
+crate::field::wrapper_field!(Blocking(batchplan::Blocking));
 
 mirror_enum! {
     /// Why a problem of `rests_on` has no rest (`rest_failures`): how near the search came.
