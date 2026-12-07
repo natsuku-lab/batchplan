@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use batchplan::rng::Rng;
 use batchplan::{
     CollisionModel, CollisionWeights, Device, Distance, Frame, Hand, JointLimits, Obstacle,
-    ObstacleId, Pose, Robot, RobotOptions, SdfOptions, World, WorldId,
+    ObstacleId, Pose, Robot, RobotOptions, RobotPart, SdfOptions, World, WorldId,
 };
 use glam::{DAffine3, DMat3, DQuat, DVec3, Quat, Vec3};
 
@@ -643,17 +643,16 @@ fn bodies_excluded_from_contact_do_not_collide() {
         let contacts = device
             .contacts(&worlds, &[WorldId(0)], &folded, 0.0)
             .unwrap();
-        #[expect(
-            clippy::wildcard_enum_match_arm,
-            reason = "`Contact` is non-exhaustive: a match on it outside its crate needs a wildcard"
-        )]
         let pairs = contacts[0].iter().filter_map(|c| match c {
-            batchplan::Contact::SelfCollision { links, .. } => {
-                let mut pair = links.clone();
+            batchplan::Contact::SelfCollision {
+                parts: [RobotPart::Link(a), RobotPart::Link(b)],
+                ..
+            } => {
+                let mut pair = [a.clone(), b.clone()];
                 pair.sort();
                 Some(pair)
             }
-            _ => None,
+            batchplan::Contact::SelfCollision { .. } | batchplan::Contact::World { .. } => None,
         });
         pairs.collect()
     };

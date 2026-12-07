@@ -12,9 +12,9 @@ use batchplan::live::{Follower, FollowerOptions, Keeps};
 use batchplan::{
     Contact, Device, Error, Goal, Grip, GripperCalibration, Hand, HandGrasps, Handover, Held, Hold,
     IkFailure, IkProblem, JoinOptions, Obstacle, ObstacleId, Pick, Place, PlanFailure, PlanOptions,
-    PlanProblem, Pose, Release, Robot, Sequence, ShapeGraspOptions, TaskFailure, TaskOptions,
-    TaskPlan, TaskStep, ToolPath, ToolPathOptions, ToolPathStop, Trajectory, World, WorldId,
-    Worlds,
+    PlanProblem, Pose, Release, Robot, RobotPart, Sequence, ShapeGraspOptions, TaskFailure,
+    TaskOptions, TaskPlan, TaskStep, ToolPath, ToolPathOptions, ToolPathStop, Trajectory, World,
+    WorldId, WorldPart, Worlds,
 };
 use glam::{Quat, Vec3};
 
@@ -403,7 +403,7 @@ fn a_hold_another_hand_cannot_share_is_an_input_error() {
     };
     input(
         batchplan::solve_ik(&busy, &worlds, &[ik], &common::fixture_ik()),
-        "hand 1 holds the object too, and the robot already has 'held by hand 1'",
+        "hand 1 holds the object too, and the robot holds one there already",
     );
     for (also, names) in cases {
         let held = with(also);
@@ -764,7 +764,7 @@ fn a_hand_that_let_go_backs_off_what_the_other_holds() {
             touch_links: robot
                 .hand_links(Hand(1))
                 .into_iter()
-                .map(String::from)
+                .map(RobotPart::from)
                 .collect(),
             ..alone.clone()
         };
@@ -809,13 +809,9 @@ fn a_hand_that_let_go_backs_off_what_the_other_holds() {
         };
         let plans = [away(&alone), away(&touching)];
         let planned = batchplan::plan(&device, &worlds, &plans, &PlanOptions::default()).unwrap();
-        #[expect(
-            clippy::wildcard_enum_match_arm,
-            reason = "`Contact` is non-exhaustive: a match on it outside its crate needs a wildcard"
-        )]
         let against_the_bar = |c: &Contact| match c {
-            Contact::SelfCollision { links, .. } => links.iter().any(|l| l == "held by hand 0"),
-            _ => false,
+            Contact::SelfCollision { parts, .. } => parts.contains(&RobotPart::Held(Hand(0))),
+            Contact::World { .. } => false,
         };
         assert!(
             matches!(
@@ -1517,8 +1513,8 @@ fn two_hands_pick_carry_and_place_a_pot_by_its_handles() {
         let met = met.unwrap().remove(0);
         for hand in [0, 1] {
             let closes = |contact: &Contact| {
-                matches!(contact, Contact::World { link, obstacle, .. }
-                    if *obstacle == ObstacleId(3 + hand) && robot.finger_links(Hand(hand)).contains(&link.as_str()))
+                matches!(contact, Contact::World { part: RobotPart::Link(link), against, .. }
+                    if *against == WorldPart::Obstacle(ObstacleId(3 + hand)) && robot.finger_links(Hand(hand)).contains(&link.as_str()))
             };
             assert!(
                 met.iter().any(closes),
@@ -1955,7 +1951,7 @@ fn a_device_holds_one_hands_object_and_a_problem_the_others() {
         assert!(
             !met.is_empty()
                 && met.iter().all(|c| matches!(c,
-                    Contact::World { link, obstacle: ObstacleId(1), .. } if *link == bar.link_name())),
+                    Contact::World { part, against: WorldPart::Obstacle(ObstacleId(1)), .. } if *part == RobotPart::Held(bar.hand))),
             "{name}: the straight way takes the bar alone through the post: {met:?}"
         );
         let lower = PlanProblem {
@@ -1971,7 +1967,7 @@ fn a_device_holds_one_hands_object_and_a_problem_the_others() {
 
         let against = each_holding(&device, &worlds, cube_on_the_bar());
         let touching = Held {
-            touch_links: vec![bar.link_name()],
+            touch_links: vec![RobotPart::Held(bar.hand)],
             ..cube.clone()
         };
         let away = |held: &Held| PlanProblem {
@@ -1980,15 +1976,12 @@ fn a_device_holds_one_hands_object_and_a_problem_the_others() {
         };
         let plans = [away(&cube), away(&touching)];
         let planned = batchplan::plan(&holder, &worlds, &plans, &PlanOptions::default()).unwrap();
-        #[expect(
-            clippy::wildcard_enum_match_arm,
-            reason = "`Contact` is non-exhaustive: a match on it outside its crate needs a wildcard"
-        )]
         let held_together = |c: &Contact| match c {
-            Contact::SelfCollision { links, .. } => {
-                links.contains(&bar.link_name()) && links.contains(&cube.link_name())
+            Contact::SelfCollision { parts, .. } => {
+                parts.contains(&RobotPart::Held(bar.hand))
+                    && parts.contains(&RobotPart::Held(cube.hand))
             }
-            _ => false,
+            Contact::World { .. } => false,
         };
         assert!(
             matches!(
@@ -2125,7 +2118,7 @@ fn a_hand_picks_up_past_what_the_other_holds() {
             .unwrap();
         assert!(
             met.iter().flatten().any(|c| matches!(c,
-                Contact::SelfCollision { links, .. } if links.contains(&other.link_name()))),
+                Contact::SelfCollision { parts, .. } if parts.contains(&RobotPart::Held(other.hand)))),
             "{name}: the way the left takes with nothing held meets the other bar"
         );
         // A move in that passed the right arm or the other bar by a hair would get through or not
@@ -2138,11 +2131,12 @@ fn a_hand_picks_up_past_what_the_other_holds() {
                 &moving_in,
                 0.02,
             );
-            let across =
-                |links: &[String; 2]| links.iter().filter(|l| l.starts_with("left_")).count() == 1;
+            let left =
+                |part: &RobotPart| matches!(part, RobotPart::Link(l) if l.starts_with("left_"));
+            let across = |parts: &[RobotPart; 2]| parts.iter().filter(|p| left(p)).count() == 1;
             assert!(
                 near.unwrap().iter().flatten().all(|c| !matches!(c,
-                    Contact::SelfCollision { links, .. } if across(links))),
+                    Contact::SelfCollision { parts, .. } if across(parts))),
                 "{name}: candidate {}: the move in with nothing held comes within 2 cm of the \
                  right arm or the other bar",
                 plan.candidate
@@ -2556,7 +2550,7 @@ fn what_is_set_on_a_held_thing_rides_on_it() {
 /// `placed` is the bar where it lies, its `carried` the cube where it then stands on it, and the
 /// left hand backs off with its fingers clear of the cube, sampled at 1 kHz. A second rider where
 /// the left hand's palm stands as it lets go, which the hand may touch while it holds the bar,
-/// stops the move away: it stands in that world, the obstacle after the cube.
+/// stops the move away: it stands in that world, what rides on the bar after the cube.
 #[test]
 fn what_rides_on_a_thing_set_down_is_set_down_with_it() {
     let robot = common::two_pandas().unwrap();
@@ -2619,15 +2613,16 @@ fn what_rides_on_a_thing_set_down_is_set_down_with_it() {
         let failure = result.outcomes[1].as_ref();
         let failure = failure.expect_err("the palm meets what rides where it stands");
         assert_eq!(failure.at(TaskStep::Depart), 1, "{name}: {failure}");
-        let against = (failure.candidates[0].contacts.iter()).any(|contact| {
-            matches!(
-                contact,
-                Contact::World {
-                    obstacle: ObstacleId(3),
-                    ..
-                }
-            )
-        });
+        let against =
+            (common::collided(failure.candidates[0].why.as_ref()).iter()).any(|contact| {
+                matches!(
+                    contact,
+                    Contact::World {
+                        against: WorldPart::Rider(1),
+                        ..
+                    }
+                )
+            });
         assert!(against, "{name}: {failure}");
     }
 }
@@ -2669,7 +2664,7 @@ fn bar_where(robot: &Robot, q: &[f32]) -> Pose {
 
 /// A rod the right hand sets on the bar the left holds, a block riding on the bar already, may
 /// touch the bar but not the block: where the rod's end would cover the block, the place stops
-/// where the hand lets go, against the block, the obstacle after the world's own. Set beside the
+/// where the hand lets go, against the block, what rides on the bar. Set beside the
 /// block, a shorter rod turned 0.6 rad about the vertical is taken, and the plan's hold of the bar
 /// carries both, the rod turned so in the bar's frame.
 #[test]
@@ -2708,15 +2703,16 @@ fn what_rides_on_a_support_is_not_passed_through() {
         let failure = result.outcomes[0].as_ref();
         let failure = failure.expect_err("the rod passes through the block");
         assert_eq!(failure.at(TaskStep::Reach), 1, "{name}: {failure}");
-        let against = (failure.candidates[0].contacts.iter()).any(|contact| {
-            matches!(
-                contact,
-                Contact::World {
-                    obstacle: ObstacleId(1),
-                    ..
-                }
-            )
-        });
+        let against =
+            (common::collided(failure.candidates[0].why.as_ref()).iter()).any(|contact| {
+                matches!(
+                    contact,
+                    Contact::World {
+                        against: WorldPart::OntoRider(0),
+                        ..
+                    }
+                )
+            });
         assert!(against, "{name}: {failure}");
 
         let plans = result.outcomes[1].as_ref();
@@ -2790,7 +2786,7 @@ fn a_rider_turned_in_its_carriers_frame_rides_turned() {
                 matches!(
                     contact,
                     Contact::World {
-                        obstacle: ObstacleId(1),
+                        against: WorldPart::Obstacle(ObstacleId(1)),
                         ..
                     }
                 )

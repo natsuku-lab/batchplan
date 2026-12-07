@@ -7,8 +7,8 @@ use std::f32::consts::{FRAC_PI_2, PI};
 
 use batchplan::rng::Rng;
 use batchplan::{
-    CollisionWeights, Device, Hand, HandConstraint, IkOptions, IkProblem, Obstacle, ObstacleId,
-    PlanProblem, Pose, Robot, World, WorldId,
+    CollisionWeights, Contact, Device, Hand, HandConstraint, IkOptions, IkProblem, Obstacle,
+    ObstacleId, PlanProblem, Pose, Robot, ToolPathStop, World, WorldId,
 };
 use batchplan_data::datagen::PickPlace;
 use glam::{Quat, Vec3};

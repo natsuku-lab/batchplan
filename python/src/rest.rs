@@ -259,8 +259,6 @@ pub(crate) enum RestFailure {
     },
     /// It rests (`rest`, a `Rest`), but for a point in its way (`by`, a `Blocking`).
     Blocked { rest: Py<PyAny>, by: Py<PyAny> },
-    /// A reason these bindings don't know yet, as batchplan describes it.
-    Other { description: String },
 }
 
 impl RestFailure {
@@ -293,9 +291,6 @@ impl RestFailure {
                 rest: rest.to_py(py)?.unbind(),
                 by: by.to_py(py)?.unbind(),
             },
-            other => Self::Other {
-                description: format!("{other:?}"),
-            },
         })
     }
 }
@@ -325,7 +320,6 @@ impl RestFailure {
                 rest.bind(py).repr()?,
                 by.bind(py).repr()?
             ),
-            Self::Other { description } => format!("RestFailure.Other({description:?})"),
         })
     }
 }

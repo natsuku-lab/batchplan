@@ -1606,7 +1606,7 @@ mod tests {
 
     use batchplan::{
         CollisionModel, Contact, Device, Hand, Obstacle, ObstacleId, Pick, Pose, Robot,
-        RobotOptions, World,
+        RobotOptions, RobotPart, TaskFailure, ToolPathStop, World, WorldPart,
     };
     use glam::Vec3;
 
@@ -1666,23 +1666,24 @@ mod tests {
             let result = batchplan::pick(&device, &worlds, &[pick], &Default::default());
             // What a stopped pick found colliding with the box; nothing where it got through.
             let contacts = match result.expect("a pick runs").outcomes.remove(0) {
+                Err(TaskFailure { mut candidates }) => match candidates.swap_remove(0).why {
+                    Some(ToolPathStop::Collision { contacts, .. }) => contacts,
+                    Some(ToolPathStop::Unreachable { .. } | ToolPathStop::Jump { .. }) | None => {
+                        vec![]
+                    }
+                },
                 Ok(_) => vec![],
-                Err(failure) => failure.candidates[0].contacts.clone(),
             };
             let hand: BTreeSet<&str> = robot.hand_links(Hand(0)).into_iter().collect();
-            #[expect(
-                clippy::wildcard_enum_match_arm,
-                reason = "`Contact` is non-exhaustive: a match on it outside its crate needs a wildcard"
-            )]
             let colliding: BTreeSet<&str> = contacts
                 .iter()
                 .filter_map(|c| match c {
                     Contact::World {
-                        link,
-                        obstacle: ObstacleId(0),
+                        part: RobotPart::Link(link),
+                        against: WorldPart::Obstacle(ObstacleId(0)),
                         ..
                     } => Some(link.as_str()).filter(|link| hand.contains(link)),
-                    _ => None,
+                    Contact::World { .. } | Contact::SelfCollision { .. } => None,
                 })
                 .collect();
             let touching: BTreeSet<&str> = &(&hand & &sphered) - &colliding;

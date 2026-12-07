@@ -9,13 +9,13 @@ use std::f32::consts::FRAC_PI_2;
 
 use batchplan::{
     AttachedObject, Contact, Device, Error, Hand, Held, IkOptions, IkProblem, Obstacle, ObstacleId,
-    PlanFailure, PlanOptions, PlanProblem, Pose, Robot, SphereOptions, ToolPath, ToolPathOptions,
-    ToolPathStop, Touch, World, WorldId,
+    PlanFailure, PlanOptions, PlanProblem, Pose, Robot, RobotPart, SphereOptions, ToolPath,
+    ToolPathOptions, ToolPathStop, Touch, World, WorldId, WorldPart,
 };
 use glam::{Quat, Vec3};
 
 const SLAB: ObstacleId = ObstacleId(0);
-const HELD: &str = "held by hand 0";
+const HELD: RobotPart = RobotPart::Held(Hand(0));
 
 /// A 10 cm cube held with the IK frame `inset` from its middle toward the hand.
 fn cube(inset: f32) -> Held {
@@ -131,7 +131,7 @@ fn batches() -> [(Vec<Option<Held>>, usize); 2] {
 
 fn held_at_slab(contacts: &[Contact]) -> bool {
     contacts.iter().any(|c| {
-        matches!(c, Contact::World { link, obstacle: SLAB, distance } if link == HELD && *distance < 0.0)
+        matches!(c, Contact::World { part: HELD, against: WorldPart::Obstacle(SLAB), distance } if *distance < 0.0)
     })
 }
 
@@ -291,18 +291,15 @@ fn each_tool_path_holds_its_own_object() {
                 assert_eq!(all.fraction[i], one.fraction[0], "{name}: path {i}");
                 assert_eq!(all.stopped[i], one.stopped[0], "{name}: path {i}");
                 assert_eq!(all.paths[i], one.paths[0], "{name}: path {i}");
-                assert_eq!(all.contacts[i], one.contacts[0], "{name}: path {i}");
             }
             // Down to the ready pose: the hand alone gets there; the cube stops on the slab.
             if cube > 0 {
                 assert_eq!(all.fraction[0], 1.0, "{name}: {:?}", all.stopped[0]);
             }
             assert!(
-                matches!(all.stopped[cube], Some(ToolPathStop::Collision { .. }))
-                    && held_at_slab(&all.contacts[cube]),
-                "{name}: {:?} {:?}",
-                all.stopped[cube],
-                all.contacts[cube]
+                held_at_slab(common::collided(all.stopped[cube].as_ref())),
+                "{name}: {:?}",
+                all.stopped[cube]
             );
         }
     }
@@ -664,17 +661,28 @@ fn a_held_plate_passes_a_neighbor_a_few_millimeters_away_with_finer_spheres() {
         let followed =
             batchplan::follow(&device, &worlds, &paths, &ToolPathOptions::default()).unwrap();
         assert_eq!(followed.fraction[0], 0.0, "{name}");
-        let against = |c: &Contact| matches!(c, Contact::World { link, obstacle: ObstacleId(1), .. } if link == HELD);
+        let against = |c: &Contact| {
+            matches!(
+                c,
+                Contact::World {
+                    part: HELD,
+                    against: WorldPart::Obstacle(ObstacleId(1)),
+                    ..
+                }
+            )
+        };
         assert!(
-            followed.contacts[0].iter().any(against),
+            common::collided(followed.stopped[0].as_ref())
+                .iter()
+                .any(against),
             "{name}: {:?}",
-            followed.contacts[0]
+            followed.stopped[0]
         );
         for path in [1, 2] {
             assert_eq!(
                 followed.fraction[path], 1.0,
-                "{name}: {:?} {:?}",
-                followed.stopped[path], followed.contacts[path]
+                "{name}: {:?}",
+                followed.stopped[path]
             );
         }
     }
@@ -884,9 +892,9 @@ fn held_object_preserves_local_offset_in_attachment_and_collision() {
             contacts[0]
         );
         assert!(
-            contacts[1].iter().any(
-                |c| matches!(c, batchplan::Contact::World { link, .. } if link == "held by hand 0")
-            ),
+            contacts[1]
+                .iter()
+                .any(|c| matches!(c, batchplan::Contact::World { part: HELD, .. })),
             "{}: held object should collide with table through its middle: {:?}",
             device.name(),
             contacts[1]

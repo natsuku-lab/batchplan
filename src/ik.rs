@@ -6,11 +6,12 @@
 //! them.
 
 use std::borrow::Cow;
+use std::fmt;
 
 use glam::{Mat3, Vec3};
 
 use crate::cpu;
-use crate::device::{self, CollisionWeights, Contact, Device, Worlds};
+use crate::device::{self, CollisionWeights, Contact, Device, Nearest, Worlds};
 use crate::error::{Result, ensure_input, input};
 use crate::held::{self, Held};
 use crate::rng::Rng;
@@ -380,9 +381,31 @@ impl HandResidual {
     }
 }
 
+/// Hands in words: each that misses its target, and by how much.
+pub(crate) struct Missing<'a>(pub(crate) &'a [HandResidual]);
+
+impl fmt::Display for Missing<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut missing = self.0.iter().filter(|hand| !hand.converged).peekable();
+        if missing.peek().is_none() {
+            return write!(f, "every hand reaches its pose");
+        }
+        for (k, hand) in missing.enumerate() {
+            let separator = if k == 0 { "" } else { ", " };
+            write!(
+                f,
+                "{separator}{} misses by {:.1} mm and {:.3} rad",
+                hand.hand,
+                1e3 * hand.position_error,
+                hand.rotation_error
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// Why a problem of an [`IkResult`] has no solution ([`failures`]).
 #[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
 pub enum IkFailure {
     /// No seed reaches the targets within the tolerances, even without the push away from
     /// obstacles. A target may be beyond the arm's reach or a joint limit, or need more seeds
@@ -404,9 +427,9 @@ pub enum IkFailure {
         hands: Vec<HandResidual>,
     },
     /// Seeds reach the targets, but only in collision: what the one with the most clearance
-    /// collides with ([`Device::contacts`]). A link against what a hand holds (`"held by hand
-    /// 1"`) may be of a hand that works on it: name that hand's links ([`Robot::hand_links`]) in
-    /// the hold's [`Held::touch_links`], and they may touch it.
+    /// collides with ([`Device::contacts`]). A link against what a hand holds
+    /// ([`RobotPart::Held`](crate::RobotPart)) may be of a hand that works on it: name that hand's
+    /// links ([`Robot::hand_links`]) in the hold's [`Held::touch_links`], and they may touch it.
     Collides {
         /// Its contacts, nearest first.
         contacts: Vec<Contact>,
@@ -422,6 +445,22 @@ pub enum IkFailure {
         /// and self clearance in the solve without the push.
         configuration: Vec<f32>,
     },
+}
+
+impl fmt::Display for IkFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            IkFailure::Unreachable { hands } => write!(f, "out of reach: {}", Missing(hands)),
+            IkFailure::Collides { contacts } => {
+                write!(f, "reached only in collision: {}", Nearest(contacts))
+            }
+            IkFailure::ReachedWithoutPush { .. } => write!(
+                f,
+                "reached only without the push away from obstacles: its configuration is a joint \
+                 goal or a seed"
+            ),
+        }
+    }
 }
 
 /// Why each problem of `result`, solved by [`solve_ik`] with `o`, has no solution: `None` where it

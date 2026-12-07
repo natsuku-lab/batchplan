@@ -10,7 +10,8 @@ use batchplan::rng::Rng;
 use batchplan::{CollisionModel, Device, Obstacle, Part, Pose, Robot, RobotOptions, World};
 #[cfg(feature = "plan")]
 use batchplan::{
-    CollisionWeights, Hand, HandConstraint, IkOptions, IkProblem, PlanProblem, WorldId,
+    CollisionWeights, Contact, Hand, HandConstraint, IkOptions, IkProblem, PlanProblem,
+    ToolPathStop, WorldId,
 };
 use glam::{Quat, Vec3};
 

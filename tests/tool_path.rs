@@ -12,7 +12,7 @@ use batchplan::{
     CollisionModel, CollisionWeights, Contact, Device, Error, Hand, HandPath, HandSpeed, Held,
     IkOptions, IkProblem, Obstacle, ObstacleId, PlanOptions, PlanProblem, Pose, PoseTolerance,
     Robot, RobotOptions, Screw, ToolPath, ToolPathOptions, ToolPathResult, ToolPathStop, Touch,
-    Trajectory, World, WorldId,
+    Trajectory, World, WorldId, WorldPart,
 };
 use glam::{Quat, Vec3};
 
@@ -52,9 +52,8 @@ fn off_turn(r: Quat, a: Quat, b: Quat) -> f32 {
 /// What a contact is between, without how far.
 fn named(c: &Contact) -> String {
     let mut c = c.clone();
-    if let Contact::World { distance, .. } | Contact::SelfCollision { distance, .. } = &mut c {
-        *distance = 0.0;
-    }
+    let (Contact::World { distance, .. } | Contact::SelfCollision { distance, .. }) = &mut c;
+    *distance = 0.0;
     format!("{c:?}")
 }
 
@@ -258,7 +257,7 @@ fn poses_inside_an_endpoint_tolerance_do_not_reverse_the_motion() {
             Some(ToolPathStop::Collision { .. })
         ));
         assert_eq!(hit.fraction[i], 0.0);
-        assert!(hit.paths[i].is_empty() && !hit.contacts[i].is_empty());
+        assert!(hit.paths[i].is_empty() && !common::collided(hit.stopped[i].as_ref()).is_empty());
     }
     let hit = follow(&cpu, obstacle(start + 0.045), &[forward]);
     assert!(matches!(
@@ -266,7 +265,7 @@ fn poses_inside_an_endpoint_tolerance_do_not_reverse_the_motion() {
         Some(ToolPathStop::Collision { .. })
     ));
     assert!((0.0..1.0).contains(&hit.fraction[0]) && hit.fraction[0] > 0.0);
-    assert!(!hit.contacts[0].is_empty());
+    assert!(!common::collided(hit.stopped[0].as_ref()).is_empty());
     Trajectory::try_new(&robot, &hit.paths[0], 1.0).unwrap();
 }
 
@@ -324,18 +323,18 @@ fn an_obstacle_stops_the_motion_where_it_collides() {
             matches!(
                 c,
                 Contact::World {
-                    obstacle: ObstacleId(0),
+                    against: WorldPart::Obstacle(ObstacleId(0)),
                     ..
                 }
             )
         };
         assert!(
-            !result.contacts[0].is_empty()
-                && result.contacts[0]
+            !common::collided(result.stopped[0].as_ref()).is_empty()
+                && common::collided(result.stopped[0].as_ref())
                     .iter()
                     .all(|c| hits_slab(c) && c.distance() < 0.0),
             "{name}: {:?}",
-            result.contacts[0]
+            result.stopped[0]
         );
         // The motion it returns keeps clear of the slab.
         let worlds = device.upload(std::slice::from_ref(&world)).unwrap();
@@ -373,7 +372,6 @@ fn poses_out_of_reach_stop_the_motion_before_them() {
             "{name}: {:?}",
             result.stopped[0]
         );
-        assert!(result.contacts[0].is_empty(), "{name}: nothing collides");
         // As far as it went, it went straight.
         let poses = hand_poses(&robot, &result.paths[0]);
         let reached = poses.last().unwrap().position;
@@ -660,7 +658,8 @@ fn the_general_follower_follows_a_plain_path_as_the_plain_one_does() {
         // near tie cannot swap two, and its distance to a tenth of a millimeter.
         assert_eq!(by_plain.fraction, by_general.fraction, "{name}");
         let met = |result: &ToolPathResult| {
-            let mut met: Vec<(String, f32)> = result.contacts[ends.len() - 1]
+            let stopped = result.stopped[ends.len() - 1].as_ref();
+            let mut met: Vec<(String, f32)> = common::collided(stopped)
                 .iter()
                 .map(|c| (named(c), c.distance()))
                 .collect();
@@ -738,7 +737,7 @@ fn a_start_that_collides_stops_a_path_that_does_not_move_the_hand() {
                 result.stopped[0]
             );
             assert!(
-                !result.contacts[0].is_empty(),
+                !common::collided(result.stopped[0].as_ref()).is_empty(),
                 "{what}: names what it touches"
             );
             assert!(result.paths[0].is_empty(), "{what}: no motion");
@@ -1192,12 +1191,12 @@ fn simultaneous_multi_hand_follow_tracks_both_arms_and_checks_self_collision() {
             hit.fraction[0]
         );
         assert!(
-            hit.contacts[0]
+            common::collided(hit.stopped[0].as_ref())
                 .iter()
                 .any(|c| matches!(c, Contact::SelfCollision { .. })),
             "{}: expected SelfCollision contact, got {:?}",
             d.name(),
-            hit.contacts[0]
+            hit.stopped[0]
         );
     }
 }

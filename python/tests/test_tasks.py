@@ -61,7 +61,7 @@ def test_a_picked_box_is_carried_and_set_down(tasks_robot):
         np.testing.assert_allclose(lifted.position, at.position + task.lift, atol=2e-3)
         assert plan.held.hand == 0 and plan.held.grasp == grasp
         attached = plan.held.attachment(tasks_robot)
-        assert (attached.name, attached.link) == ("held by hand 0", "ee_link"), attached
+        assert attached.link == "ee_link", attached
         assert set(attached.touch_links) == set(tasks_robot.hand_links(0)), "it may touch the hand"
         motions = plan.transit.duration + plan.approach.duration + plan.depart.duration
         assert math.isclose(plan.duration, motions, rel_tol=1e-5)
@@ -134,7 +134,7 @@ def test_a_task_no_grasp_gets_through_says_where_each_stopped(tasks_robot):
     assert failure.step == bp.TaskStep.Reach
     assert failure.at(bp.TaskStep.Reach) == len(grasps)
     assert all(isinstance(c.why, bp.ToolPathStop.Unreachable) for c in failure.candidates)
-    assert all(c.step == bp.TaskStep.Reach and c.contacts == () for c in failure.candidates)
+    assert all(c.step == bp.TaskStep.Reach for c in failure.candidates)
     assert "reach" in str(failure).lower(), str(failure)
 
 
@@ -171,8 +171,8 @@ def test_a_tool_path_goes_as_far_as_it_is_clear(tasks_robot):
     result = bp.follow(device, blocked, [bp.ToolPath(0, q, [down])])
     assert 0 < result.fraction[0] < 1
     assert isinstance(result.stopped[0], bp.ToolPathStop.Collision)
-    assert result.contacts[0][0].obstacle == 0
-    for read in ("problems", "fraction", "stopped", "paths", "contacts"):
+    assert result.stopped[0].contacts[0].against == bp.WorldPart.Obstacle(0)
+    for read in ("problems", "fraction", "stopped", "paths"):
         assert getattr(result, read) is getattr(result, read), f"{read} is built once"
 
 
@@ -216,7 +216,7 @@ def test_an_attached_object_moves_with_the_hand(tasks_robot):
     move = [bp.PlanProblem(0, q, away)]
     failure = bp.plan(holding, shelf, move).failures[0]
     assert isinstance(failure, bp.PlanFailure.StartCollides), failure
-    assert any(c.link == "ball" for c in failure.contacts), failure.contacts
+    assert any(c.part == bp.RobotPart.Link("ball") for c in failure.contacts), failure.contacts
     assert bp.plan(device, shelf, move).failures[0] is None, "the bare hand clears it"
 
 
@@ -227,9 +227,10 @@ def test_grasps_into_the_table_name_what_they_collide_with(tasks_robot):
     task = bp.Pick(0, tasks_robot.default_q, BOX, box_grasps(tasks_robot))
     failure = bp.pick(device, worlds, [task]).outcomes[0]
     assert isinstance(failure, bp.TaskFailure)
-    colliding = [c for c in failure.candidates if c.contacts]
+    colliding = [c.why for c in failure.candidates if isinstance(c.why, bp.ToolPathStop.Collision)]
     assert colliding, failure.candidates
-    assert all(c.contacts[0].obstacle in (TABLE, BOX) for c in colliding)
+    things = (bp.WorldPart.Obstacle(TABLE), bp.WorldPart.Obstacle(BOX))
+    assert all(why.contacts[0].against in things for why in colliding)
 
 
 def test_a_transit_that_breaks_its_constraints_stops_there(tasks_robot):

@@ -12,7 +12,7 @@ use batchplan::rng::Rng;
 use batchplan::{
     CollisionModel, CollisionWeights, Contact, Device, Goal, Hand, HandConstraint, IkFailure,
     IkOptions, IkProblem, Obstacle, ObstacleId, PlanFailure, PlanOptions, PlanProblem, Pose, Robot,
-    RobotOptions, RrtOptions, StartMotion, World, WorldId,
+    RobotOptions, RobotPart, RrtOptions, StartMotion, World, WorldId, WorldPart,
 };
 use glam::{Quat, Vec3};
 
@@ -25,7 +25,7 @@ fn around_hand(robot: &Robot, q: &[f32]) -> Obstacle {
 fn hand_in(contacts: &[Contact], obstacle: ObstacleId) -> bool {
     contacts.iter().all(|c| c.distance() < 0.0)
         && contacts.iter().any(|c| {
-            matches!(c, Contact::World { link, obstacle: o, .. } if link == "panda_hand" && *o == obstacle)
+            matches!(c, Contact::World { part: RobotPart::Link(link), against, .. } if link == "panda_hand" && *against == WorldPart::Obstacle(obstacle))
         })
 }
 

@@ -648,8 +648,8 @@ impl TaskStep {
 }
 
 impl TaskStep {
-    fn new(step: batchplan::TaskStep) -> PyResult<Self> {
-        Ok(match step {
+    fn new(step: batchplan::TaskStep) -> Self {
+        match step {
             batchplan::TaskStep::Start => Self::Start,
             batchplan::TaskStep::Reach => Self::Reach,
             batchplan::TaskStep::Turn => Self::Turn,
@@ -658,12 +658,7 @@ impl TaskStep {
             batchplan::TaskStep::Depart => Self::Depart,
             batchplan::TaskStep::Transit => Self::Transit,
             batchplan::TaskStep::Timing => Self::Timing,
-            other => {
-                return Err(crate::error::Error::new_err(format!(
-                    "batchplan reported a step these bindings don't know: {other:?}"
-                )));
-            }
-        })
+        }
     }
 
     fn rust(self) -> batchplan::TaskStep {
@@ -822,25 +817,19 @@ pub(crate) struct CandidateStop(batchplan::CandidateStop);
 impl CandidateStop {
     /// The step it did not get past.
     #[getter]
-    fn step(&self) -> PyResult<TaskStep> {
+    fn step(&self) -> TaskStep {
         TaskStep::new(self.0.step)
     }
 
     /// What stopped it there: a pose out of reach, a collision or a jump at the start, at IK and
     /// at the straight moves; at the transit, a collision where the move in begins, which the
     /// transit's world does not let it touch, or `None` where no plan was found. At `Reach`,
-    /// `Unreachable` means IK missed even without the collision push.
+    /// `Unreachable` means IK missed even without the collision push. A collision's `contacts`
+    /// number obstacles as the task's world does, and name the object a place sets down or a
+    /// handover passes, and what rides on it or on what it is set on, as a `WorldPart`.
     #[getter]
     fn why<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         self.0.why.to_py(py)
-    }
-
-    /// For a collision, what collides, nearest first. Empty for the rest. Obstacles are
-    /// numbered as in the task's world; in a place, `len(world.obstacles)` is the object where it
-    /// is set down, and in a handover, the object where it changes hands.
-    #[getter]
-    fn contacts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.0.contacts.to_py(py)
     }
 
     /// At `TaskStep.Turn`: how far the hand turned before it stopped (radians, signed as the
@@ -881,7 +870,7 @@ impl TaskFailure {
 
     /// The furthest step a candidate got to.
     #[getter]
-    fn step(&self) -> PyResult<TaskStep> {
+    fn step(&self) -> TaskStep {
         TaskStep::new(self.0.step())
     }
 

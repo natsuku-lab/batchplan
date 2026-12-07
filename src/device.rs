@@ -17,6 +17,7 @@ use std::time::Instant;
 
 use rayon::ThreadPool;
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "plan")]
 use crate::constraint::Region;
@@ -35,9 +36,9 @@ use crate::robot::Robot;
 use crate::sdf::{DepthImage, Layout, Occupancy, RobotMask, Weighing};
 #[cfg(feature = "plan")]
 use crate::trajopt::{self, PlanOptions};
+use crate::types::{Hand, ObstacleId, WorldId};
 #[cfg(feature = "plan")]
-use crate::types::{Hand, JointPaths, Pose};
-use crate::types::{ObstacleId, WorldId};
+use crate::types::{JointPaths, Pose};
 use crate::world::World;
 
 /// The collision cost IK and trajectory optimization lower: each clearance's shortfall below its
@@ -118,28 +119,120 @@ impl Evaluation {
     }
 }
 
-/// A link of the robot near an obstacle, or two of its links near each other: one of a
-/// configuration's [`Device::contacts`].
+/// A part of the robot that a contact names, or that may touch something: one of its links, or
+/// what a hand holds ([`Held`]), which the robot carries as a part of its own. A world saves a
+/// link as its name and what a hand holds as `{"held": hand}`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(from = "SavedPart", into = "SavedPart")]
+pub enum RobotPart {
+    /// A link of the robot, by name.
+    Link(String),
+    /// What the hand holds.
+    Held(Hand),
+}
+
+/// A [`RobotPart`] as a world saves it.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum SavedPart {
+    Link(String),
+    Held { held: usize },
+}
+
+impl From<SavedPart> for RobotPart {
+    fn from(saved: SavedPart) -> Self {
+        match saved {
+            SavedPart::Link(name) => RobotPart::Link(name),
+            SavedPart::Held { held } => RobotPart::Held(Hand(held)),
+        }
+    }
+}
+
+impl From<RobotPart> for SavedPart {
+    fn from(part: RobotPart) -> Self {
+        match part {
+            RobotPart::Link(name) => SavedPart::Link(name),
+            RobotPart::Held(hand) => SavedPart::Held { held: hand.0 },
+        }
+    }
+}
+
+impl From<&str> for RobotPart {
+    fn from(link: &str) -> Self {
+        RobotPart::Link(link.to_owned())
+    }
+}
+
+impl From<String> for RobotPart {
+    fn from(link: String) -> Self {
+        RobotPart::Link(link)
+    }
+}
+
+impl From<&String> for RobotPart {
+    fn from(link: &String) -> Self {
+        RobotPart::Link(link.clone())
+    }
+}
+
+impl fmt::Display for RobotPart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RobotPart::Link(name) => write!(f, "{name}"),
+            RobotPart::Held(hand) => write!(f, "what {hand} holds"),
+        }
+    }
+}
+
+/// What a part of the robot comes near in a contact's world.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WorldPart {
+    /// An obstacle of the world.
+    Obstacle(ObstacleId),
+    /// What a task sets down or hands over, where it is let go or changes hands: its
+    /// [`Held::object`] (`part` none) or [`Held::parts`]`[part]`.
+    Object {
+        /// Which of its shapes: none for the object, else one of its parts.
+        part: Option<usize>,
+    },
+    /// What rides on that object, set down or handed over with it: its [`Held::carries`]`[k]`.
+    Rider(usize),
+    /// What rides on the hold a place sets its object onto
+    /// ([`Place::onto`](crate::Place::onto)): that hold's [`Held::carries`]`[k]`.
+    OntoRider(usize),
+}
+
+impl fmt::Display for WorldPart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WorldPart::Obstacle(obstacle) => write!(f, "{obstacle}"),
+            WorldPart::Object { part: None } => write!(f, "the object"),
+            WorldPart::Object { part: Some(k) } => write!(f, "part {k} of the object"),
+            WorldPart::Rider(k) => write!(f, "rider {k} of the object"),
+            WorldPart::OntoRider(k) => write!(f, "rider {k} of what it is set on"),
+        }
+    }
+}
+
+/// A part of the robot near something of the world, or two of its parts near each other: one of
+/// a configuration's [`Device::contacts`].
 #[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
 pub enum Contact {
-    /// A link and an obstacle of the world.
+    /// A part of the robot and something of the world.
     World {
-        /// The link's name.
-        link: String,
-        /// The obstacle. In a task's [`CandidateStop::contacts`](crate::CandidateStop::contacts),
-        /// one at or past the end of the task's world's obstacles is no obstacle of it: the object
-        /// the task sets down or hands over, one of its parts or what rides on it, as that field
-        /// numbers them.
-        obstacle: ObstacleId,
-        /// Signed distance from the link's spheres to the obstacle (meters): negative where they
-        /// overlap.
+        /// The robot's part: a link, or what a hand holds.
+        part: RobotPart,
+        /// What it comes near: an obstacle of the world, or in a task's stop
+        /// ([`CandidateStop`](crate::CandidateStop)), the object it sets down or hands over, or
+        /// what rides on it or on what it is set on.
+        against: WorldPart,
+        /// Signed distance from the part's spheres to it (meters): negative where they overlap.
         distance: f32,
     },
-    /// Two links of the robot that are checked against each other.
+    /// Two parts of the robot that are checked against each other.
     SelfCollision {
-        /// The links' names.
-        links: [String; 2],
+        /// The two parts.
+        parts: [RobotPart; 2],
         /// Signed distance between their spheres (meters), self-collision buffers included.
         distance: f32,
     },
@@ -151,6 +244,41 @@ impl Contact {
     pub fn distance(&self) -> f32 {
         match *self {
             Contact::World { distance, .. } | Contact::SelfCollision { distance, .. } => distance,
+        }
+    }
+}
+
+impl fmt::Display for Contact {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (mm, overlap) = (self.distance().abs() * 1e3, self.distance() < 0.0);
+        match self {
+            Contact::World { part, against, .. } if overlap => {
+                write!(f, "{part} is {mm:.1} mm into {against}")
+            }
+            Contact::World { part, against, .. } => {
+                write!(f, "{part} is {mm:.1} mm from {against}")
+            }
+            Contact::SelfCollision { parts: [a, b], .. } if overlap => {
+                write!(f, "{a} and {b} overlap by {mm:.1} mm")
+            }
+            Contact::SelfCollision { parts: [a, b], .. } => {
+                write!(f, "{a} and {b} are {mm:.1} mm apart")
+            }
+        }
+    }
+}
+
+/// Contacts in words: the nearest, and how many more.
+#[cfg(feature = "plan")]
+pub(crate) struct Nearest<'a>(pub(crate) &'a [Contact]);
+
+#[cfg(feature = "plan")]
+impl fmt::Display for Nearest<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            [] => write!(f, "nothing named"),
+            [one] => write!(f, "{one}"),
+            [first, rest @ ..] => write!(f, "{first}, and {} more", rest.len()),
         }
     }
 }
@@ -303,9 +431,9 @@ impl Device {
     /// and its [`Held::touch_links`], its payload carried where the robot keeps torque limits.
     /// For objects held in different hands at once, as a pen in one hand and its cap in the
     /// other: a problem's `holding` on the device it gives holds its object on top. Held objects
-    /// are links of the robot, checked against each other as any two are: for two that must meet,
-    /// one names the other's link ([`Held::link_name`]) in its `touch_links`, the other held by
-    /// this device or before it in `helds`. On the same hardware, as [`Device::with_robot`] makes
+    /// are parts of the robot, checked against each other as any two are: for two that must meet,
+    /// one names the other ([`RobotPart::Held`]) in its `touch_links`, the other held by this
+    /// device or before it in `helds`. On the same hardware, as [`Device::with_robot`] makes
     /// it, so worlds uploaded to this device serve it as [`Device::upload`] says. Tasks refuse a
     /// hand it holds with. An `Error::Input` names a hand that holds an object already, on this
     /// device or earlier in `helds`, the hands of a hold by more than one ([`Held::also`]), which
@@ -480,8 +608,8 @@ impl Device {
 
     /// [`Device::contacts`] for configurations that hold objects: `holding[item]` is what item
     /// `item` holds, or `None`. The device is the one that does not hold them, as for a problem's
-    /// `holding`: what a held object comes near is listed under its link, `"held by hand N"`,
-    /// and what it may touch is the worlds' [`Touch::held`](crate::Touch::held). Items that hold
+    /// `holding`: what a held object comes near is listed as [`RobotPart::Held`], and what it may
+    /// touch is the worlds' [`Touch::held`](crate::Touch::held). Items that hold
     /// alike are measured together, each lot on a device holding its object, as [`crate::plan`]
     /// groups its problems. On a GPU, the first call that holds in a hand builds the kernels of
     /// the robot holding there, as any call holding there does, though contacts are measured on

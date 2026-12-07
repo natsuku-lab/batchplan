@@ -231,16 +231,18 @@ pub(crate) enum ToolPathStop {
         waypoint: Option<usize>,
         hands: Py<PyTuple>,
     },
-    /// The hand's next step collides. At the start (`fraction` 0), a link against what a hand
-    /// holds (`"held by hand 1"` among `ToolPathResult.contacts`) may be of a hand that has let
-    /// go of it and backs off, or of one that works on it: name that hand's links
-    /// (`Robot.hand_links`) in the hold's `Held.touch_links`, and they may touch it.
-    Collision { at: Py<PyAny> },
+    /// The hand's next step collides, or the start does, with `contacts`, nearest first. At the
+    /// start (`fraction` 0), a link against what a hand holds (`RobotPart.Held`) may be of a
+    /// hand that has let go of it and backs off, or of one that works on it: name that hand's
+    /// links (`Robot.hand_links`) in the hold's `Held.touch_links`, and they may touch it.
+    #[pyo3(constructor = (at, contacts = Python::attach(|py| PyTuple::empty(py).unbind())))]
+    Collision {
+        at: Py<PyAny>,
+        contacts: Py<PyTuple>,
+    },
     /// Configurations reach the poses on either side of this one, but the joints would jump
     /// between them, as a wrist spins half a turn at a singularity.
     Jump { at: Py<PyAny> },
-    /// A reason these bindings don't know yet, as batchplan describes it.
-    Other { description: String },
 }
 
 #[pymethods]
@@ -259,11 +261,12 @@ impl ToolPathStop {
                     hands.bind(py).repr()?
                 )
             }
-            Self::Collision { at } => {
-                format!("ToolPathStop.Collision(at={})", at.bind(py).repr()?)
-            }
+            Self::Collision { at, contacts } => format!(
+                "ToolPathStop.Collision(at={}, contacts={})",
+                at.bind(py).repr()?,
+                contacts.bind(py).repr()?
+            ),
             Self::Jump { at } => format!("ToolPathStop.Jump(at={})", at.bind(py).repr()?),
-            Self::Other { description } => format!("ToolPathStop.Other({description:?})"),
         })
     }
 }
@@ -281,14 +284,12 @@ impl Field for batchplan::ToolPathStop {
                 waypoint: *waypoint,
                 hands: HandResidual::tuple(py, hands)?,
             },
-            batchplan::ToolPathStop::Collision { at } => ToolPathStop::Collision {
+            batchplan::ToolPathStop::Collision { at, contacts } => ToolPathStop::Collision {
                 at: at.to_py(py)?.unbind(),
+                contacts: contacts.to_py(py)?.cast_into::<PyTuple>()?.unbind(),
             },
             batchplan::ToolPathStop::Jump { at } => ToolPathStop::Jump {
                 at: at.to_py(py)?.unbind(),
-            },
-            other => ToolPathStop::Other {
-                description: format!("{other:?}"),
             },
         };
         mirror.into_bound_py_any(py)
@@ -311,7 +312,6 @@ pub(crate) struct ToolPathResult {
     fraction: Cached,
     stopped: Cached,
     paths: Cached,
-    contacts: Cached,
 }
 
 #[pymethods]
@@ -352,13 +352,6 @@ impl ToolPathResult {
         })
     }
 
-    /// Per path stopped by a collision: what the hand's next step collides with, nearest first.
-    /// Empty for the rest.
-    #[getter]
-    fn contacts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.contacts.get(py, || self.result.contacts.to_py(py))
-    }
-
     fn __len__(&self) -> usize {
         self.result.problems.len()
     }
@@ -396,7 +389,6 @@ pub(crate) fn follow(
         fraction: Cached::default(),
         stopped: Cached::default(),
         paths: Cached::default(),
-        contacts: Cached::default(),
     })
 }
 

@@ -296,7 +296,7 @@ impl Field for batchplan::Goal {
 #[pyclass(module = "batchplan", frozen)]
 pub(crate) enum PlanFailure {
     /// The start collides, with `contacts`, nearest first: plan from a free state. A link against
-    /// what a hand holds (`"held by hand 1"`) may be of a hand that has let go of it and has
+    /// what a hand holds (`RobotPart.Held`) may be of a hand that has let go of it and has
     /// still to back off, or of one that works on it: name that hand's links
     /// (`Robot.hand_links`) in the hold's `Held.touch_links`, and they may touch it.
     StartCollides { contacts: Py<PyAny> },
@@ -321,8 +321,6 @@ pub(crate) enum PlanFailure {
     NoSpline(),
     /// The time budget ran out first.
     OutOfTime(),
-    /// A reason these bindings don't know yet, as batchplan describes it.
-    Other { description: String },
 }
 
 #[pymethods]
@@ -350,7 +348,6 @@ impl PlanFailure {
             Self::NoPath() => "PlanFailure.NoPath()".to_owned(),
             Self::NoSpline() => "PlanFailure.NoSpline()".to_owned(),
             Self::OutOfTime() => "PlanFailure.OutOfTime()".to_owned(),
-            Self::Other { description } => format!("PlanFailure.Other({description:?})"),
         })
     }
 }
@@ -370,9 +367,6 @@ impl PlanFailure {
             batchplan::PlanFailure::NoPath => Self::NoPath(),
             batchplan::PlanFailure::NoSpline => Self::NoSpline(),
             batchplan::PlanFailure::OutOfTime => Self::OutOfTime(),
-            other => Self::Other {
-                description: format!("{other:?}"),
-            },
         })
     }
 }

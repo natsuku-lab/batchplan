@@ -10,6 +10,16 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Changed
 
+- **Breaking:** failures, statuses and contacts are exhaustive and print as words: `IkFailure`,
+  `PlanFailure`, `ToolPathStop`, `RestFailure`, `FollowStatus`, `ServoStatus`, `TaskStep`,
+  `CandidateStop`, `TaskFailure` and `Contact` lose `#[non_exhaustive]` (a `match` names each
+  case) and implement `Display`. A contact names a `RobotPart` (a link, or what a hand holds,
+  `RobotPart::Held(hand)`, where it named the link `"held by hand N"`) against a `WorldPart` (an
+  obstacle, or in a task's stop the object it sets down or hands over and what rides on it, where
+  it gave an index past the world's obstacles): `Contact::World { part, against, distance }`,
+  `Contact::SelfCollision { parts, distance }`. `Held::touch_links` and `Touch::links` take
+  `RobotPart`s (a link's name converts), and `Held::link_name` is gone. `ToolPathStop::Collision`
+  carries its `contacts`, which `ToolPathResult::contacts` and `CandidateStop::contacts` held.
 - The GPU backend uses `wgpu` 31; a lost device returns `Error::Gpu` at submission instead of
   continuing to encode or wait on work that was never submitted.
 - The `/create-oracle` skill reads the reset scene, writes a movement plan and probes it before

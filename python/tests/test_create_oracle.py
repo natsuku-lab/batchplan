@@ -179,7 +179,8 @@ def test_a_pitched_hands_lowest_point_comes_from_its_spheres(tasks_robot):
                     table = bp.Obstacle.cuboid((0.45, 0.0, top - 0.05), (0.4, 0.4, 0.05))
                     worlds = device.upload([bp.World([table])])
                     met = device.contacts(worlds, [0], [q], 0.0)[0]
-                    hit = any(getattr(c, "link", None) in links for c in met)
+                    parts = (getattr(c, "part", None) for c in met)
+                    hit = any(isinstance(p, bp.RobotPart.Link) and p.name in links for p in parts)
                     assert hit == meets, (pitch, roll, top, met)
     moved = max(abs(shut_low - open_low) for open_low, shut_low in lows.values())
     assert moved > 0.01, f"the fingers move the lowest point {moved} m at most"

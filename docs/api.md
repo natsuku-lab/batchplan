@@ -11,8 +11,9 @@ keep the problems they answer: `best(problem)` gives one problem's answer, and `
 each solved problem with its index and answer.
 
 Options and problems are built with struct update syntax (`..Default::default()`,
-`..PlanProblem::new(..)`). Results, `Trajectory` and the enums that may grow are
-`#[non_exhaustive]`: read their fields, and give a `match` on them a wildcard arm.
+`..PlanProblem::new(..)`). Results, `Trajectory` and the enums that may grow (`Obstacle`, `Error`)
+are `#[non_exhaustive]`: read their fields, and give a `match` on them a wildcard arm. Failures,
+statuses and contacts are exhaustive, so a `match` names each case, and each prints as words.
 
 ## Robots
 
@@ -183,7 +184,9 @@ Guide: [devices.md](devices.md).
 | `CollisionWeights::NONE` | Zero weights: evaluate clearances only. |
 | `Evaluation` | Per-configuration collision evaluation, indexed by item. Fields: `world_clearance`, `self_clearance`, `cost`, `gradient`. |
 | `Evaluation::collision_free(item)` | Whether item `item` clears the world and itself. |
-| `Contact` | A link of the robot near an obstacle, or two of its links near each other: one of a configuration's `Device::contacts`. Variants: `World`, `SelfCollision`. |
+| `RobotPart` | A part of the robot that a contact names, or that may touch something: one of its links, or what a hand holds (`Held`), which the robot carries as a part of its own. Variants: `Link`, `Held`. |
+| `WorldPart` | What a part of the robot comes near in a contact's world. Variants: `Obstacle`, `Object`, `Rider`, `OntoRider`. |
+| `Contact` | A part of the robot near something of the world, or two of its parts near each other: one of a configuration's `Device::contacts`. Variants: `World`, `SelfCollision`. |
 | `Contact::distance()` | The signed distance between the two (meters): negative where they overlap. |
 | `Device` | Runs batched IK, planning, optimization and grid building on a GPU or on CPU threads: the only way to run batched work. |
 | `Device::cpu(robot)` | One thread per CPU core. |
@@ -263,7 +266,7 @@ Guide: [planning.md](planning.md#planning-a-path).
 | `ToolPath::for_held_offset(start, held, in_object, waypoints)` | Follows `waypoints` directly on a feature at `in_object` (in `held`'s object frame, such as a mug's spout or a brush's tip) in the first world, holding `held`. |
 | `ToolPathOptions` | How `follow` tracks a path. Fields: `start_limit_tolerance`, `step`, `rotation_step`, `precision`, `rotation_precision`, `resolution`, `iterations`. |
 | `ToolPathOptions::check()` | An `Error::Input` naming the first option `follow` cannot run with, as the call itself returns it: for a host to refuse options when they are set. |
-| `ToolPathResult` | What `follow` did with each path. Fields: `problems`, `fraction`, `stopped`, `paths`, `contacts`. |
+| `ToolPathResult` | What `follow` did with each path. Fields: `problems`, `fraction`, `stopped`, `paths`. |
 | `ToolPathStop` | Why a tool path's motion stops short. Variants: `Unreachable`, `Collision`, `Jump`. |
 | `follow(device, worlds, paths, o)` | Follows each path from its start as far as it goes (`ToolPathResult`), its steps checked for collision in its world. Guide: [moving the hand along a path](planning.md#moving-the-hand-along-a-path). |
 | `Sequence` | Motions to run one after another in one world, each path starting where the one before ends. Fields: `world`, `paths`, `blends`, `constraints`, `holding`. |
@@ -295,7 +298,7 @@ Guide: [planning.md](planning.md#picking-up-and-setting-down).
 | `TaskPlan::duration()` | Seconds its motions take, one after another. |
 | `TaskPlan::begin()` | Where the move in begins, its first control point: where the transit ends, or a way planned apart must. |
 | `TaskPlan::end()` | Where the departure comes to rest, its last control point: the start of the next task. |
-| `CandidateStop` | Where one candidate stopped, and why. Fields: `step`, `why`, `contacts`, `turned`, `pulled`. |
+| `CandidateStop` | Where one candidate stopped, and why. Fields: `step`, `why`, `turned`, `pulled`. |
 | `TaskFailure` | Why none of a task's candidates got through: each one's step and reason, in the task's order. Fields: `candidates`. |
 | `TaskFailure::step()` | The furthest step a candidate got to. |
 | `TaskFailure::at(step)` | How many candidates stopped at `step`. |
@@ -313,9 +316,8 @@ Guide: [planning.md](planning.md#picking-up-and-setting-down).
 | `Held::object_pose(robot, q)` | Where the held object's frame stands in the world when `robot` is at `q`. |
 | `Held::object_offset()` | The held object's frame in `self.hand`'s IK frame (`grasp.inverse()`): pass as a `tool_offset` to target the held object's frame directly. |
 | `Held::offset_in_hand(in_object)` | A frame given in the held object's frame (such as a mug's spout, a plate's centre or a brush's tip) expressed in `self.hand`'s IK frame: pass as a `tool_offset` to target that feature directly. |
-| `Held::link_name()` | The name of the link it is held as, `"held by hand {hand}"`: what another object's `Held::touch_links` names for the two to meet, as a cap meets its pen in the other hand (`Device::holding`), and what contacts name it by. |
 | `Held::hand_pose(object_pose)` | The pose of `self.hand`'s IK frame that places the held object's frame at `object_pose`. |
-| `Held::attachment(robot)` | The object as `robot` holds it, for `Robot::attach`: fixed to the hand's IK frame as the link `"held by hand {hand}"`, its shapes the object, its parts (`Held::parts`) and then what it carries (`Held::carries`), and free to touch the links (`Robot::hand_links`) of every hand that holds it and its `Held::touch_links`. |
+| `Held::attachment(robot)` | The object as `robot` holds it, for `Robot::attach`: fixed to the hand's IK frame as a link that contacts name `RobotPart::Held`, its shapes the object, its parts (`Held::parts`) and then what it carries (`Held::carries`), and free to touch the links (`Robot::hand_links`) of every hand that holds it and its `Held::touch_links`. |
 | `Grip` | Another hand's hold of an object a hand holds (`Held::also`). Fields: `hand`, `grasp`. |
 | `Handover` | One hand passing the object it holds to another hand of the same robot: both hands meet with it, the taker moves in to its grasp, and once the taker's gripper closes and the giver's opens, the giver moves off. Fields: `world`, `start`, `held`, `to`, `meetings`, `grasps`, `approach`, `retreat`, `constraints`. |
 | `Handover::new(robot, start, held, to)` | `held` passed from its hand to hand `to` from `start` in the first world: at the meetings `handover_poses` proposes, by the grasps `handover_grasps` gives, the taker moving in 10 cm and the giver backing off 10 cm, each along its z axis. |

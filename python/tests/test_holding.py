@@ -29,7 +29,7 @@ def test_what_a_hand_holds_collides_where_it_meets_an_obstacle(tasks_robot):
         plans = [bp.PlanProblem(0, q, away, holding=h) for h in (held, None)]
         failures = bp.plan(device, worlds, plans).failures
         assert isinstance(failures[0], bp.PlanFailure.StartCollides), (name, failures[0])
-        assert any(c.link == "held by hand 0" for c in failures[0].contacts), failures[0]
+        assert any(c.part == bp.RobotPart.Held(0) for c in failures[0].contacts), failures[0]
         assert failures[1] is None, f"{name}: the bare hand clears it"
         problems = [bp.IkProblem(0, hand, seed=q, holding=h) for h in (held, None)]
         ik = bp.solve_ik(device, worlds, problems, bp.IkOptions(seeds=1))
@@ -42,6 +42,6 @@ def test_what_a_hand_holds_collides_where_it_meets_an_obstacle(tasks_robot):
         holder = device.holding([held])
         failure = bp.plan(holder, worlds, plans[1:]).failures[0]
         assert isinstance(failure, bp.PlanFailure.StartCollides), (name, failure)
-        assert any(c.link == held.link_name() for c in failure.contacts), failure
+        assert any(c.part == bp.RobotPart.Held(held.hand) for c in failure.contacts), failure
         with pytest.raises(bp.InputError, match="hand 0 holds an object"):
             bp.plan(holder, worlds, plans[:1])

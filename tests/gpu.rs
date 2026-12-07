@@ -11,7 +11,7 @@ use batchplan::rng::Rng;
 use batchplan::{
     AttachedObject, CollisionModel, CollisionWeights, Contact, Device, Error, Hand, HandConstraint,
     IkOptions, IkProblem, Obstacle, ObstacleId, Part, PlanOptions, PlanProblem, Pose, Robot,
-    RobotOptions, SdfGrid, Solved, SphereOptions, Touch, Trajectory, World, WorldId,
+    RobotOptions, RobotPart, SdfGrid, Solved, SphereOptions, Touch, Trajectory, World, WorldId,
 };
 use glam::{EulerRot, Quat, Vec2, Vec3};
 
@@ -1789,8 +1789,10 @@ fn clustered_links_match_all_pairs_and_cpu() {
                         ec.cost[i],
                         eg.cost[i]
                     );
-                    let ref_map: std::collections::BTreeMap<&[String; 2], f32> =
-                        ref_contacts.iter().map(|(l, d)| (l, *d)).collect();
+                    let ref_map: std::collections::BTreeMap<[RobotPart; 2], f32> = (ref_contacts
+                        .iter())
+                    .map(|(l, d)| (l.clone().map(RobotPart::from), *d))
+                    .collect();
                     for (dev_name, list) in [("cpu", &cpu_contacts[i]), ("gpu", &gpu_contacts[i])] {
                         assert_eq!(
                             list.len(),
@@ -1801,7 +1803,10 @@ fn clustered_links_match_all_pairs_and_cpu() {
                         let mut seen = std::collections::BTreeSet::new();
                         for got in list {
                             match got {
-                                Contact::SelfCollision { links, distance } => {
+                                Contact::SelfCollision {
+                                    parts: links,
+                                    distance,
+                                } => {
                                     assert!(
                                         *distance >= prev - 1e-6,
                                         "{label}[{i}] ({dev_name}): contacts out of order ({distance} < {prev})"
@@ -1820,20 +1825,17 @@ fn clustered_links_match_all_pairs_and_cpu() {
                                     );
                                 }
                                 Contact::World { .. } => panic!("empty world has world contact"),
-                                other => panic!("unexpected contact variant: {other:?}"),
                             }
                         }
                         if ref_smin < within {
-                            let exp_pair = ref_closest.as_ref().expect("closest pair exists");
-                            #[expect(
-                                clippy::wildcard_enum_match_arm,
-                                reason = "`Contact` is non-exhaustive: a match on it outside its crate needs a wildcard"
-                            )]
+                            let exp_pair = (ref_closest.clone())
+                                .expect("closest pair exists")
+                                .map(RobotPart::from);
                             let has_min = list.iter().any(|c| match c {
-                                Contact::SelfCollision { links, distance } => {
-                                    links == exp_pair && (*distance - ref_smin).abs() < 1e-4
+                                Contact::SelfCollision { parts, distance } => {
+                                    *parts == exp_pair && (*distance - ref_smin).abs() < 1e-4
                                 }
-                                _ => false,
+                                Contact::World { .. } => false,
                             });
                             assert!(
                                 has_min,

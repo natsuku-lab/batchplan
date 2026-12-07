@@ -449,12 +449,14 @@ def excludes(pair, rng):
         pair.set(q)
         if any(pair.body_distance(a, b, NEAR) < NEAR for a, b in pairs):
             near += 1
-        for c in found:
-            if isinstance(c, bp.Contact.SelfCollision) and frozenset(c.links) in excluded:
+        touching = [c for c in found if isinstance(c, bp.Contact.SelfCollision)]
+        for c in touching:
+            links = frozenset(part.name for part in c.parts)
+            if links in excluded:
                 listed += 1
                 if listed <= SHOWN:
                     report.failures.append(
-                        f"{c.links} is excluded and listed at {c.distance:.4f} m"
+                        f"{tuple(links)} is excluded and listed at {c.distance:.4f} m"
                     )
     if listed > SHOWN:
         report.failures.append(f"... {listed} listings of excluded pairs in all")
@@ -573,7 +575,8 @@ def self_collision(pair, rng):
             if d.contact.dist[i] < 0 and a in bodies and b in bodies and a != b:
                 key = frozenset((names[a], names[b]))
                 theirs[key] = max(theirs.get(key, 0.0), -float(d.contact.dist[i]))
-        ours = {frozenset(c.links) for c in found if isinstance(c, bp.Contact.SelfCollision)}
+        pairs = [c.parts for c in found if isinstance(c, bp.Contact.SelfCollision)]
+        ours = {frozenset(part.name for part in parts) for parts in pairs}
         touching += len(theirs)
         listed += len(ours)
         for key, depth in theirs.items():

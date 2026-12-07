@@ -49,13 +49,12 @@ def explain(failure: bp.TaskFailure) -> str:
     for stop in failure.candidates:
         key = f"{stop.step.name}: {type(stop.why).__name__ if stop.why else 'no path'}"
         steps[key] = steps.get(key, 0) + 1
-        for contact in stop.contacts[:2]:
+        contacts = stop.why.contacts if isinstance(stop.why, bp.ToolPathStop.Collision) else ()
+        for contact in contacts[:2]:
             if isinstance(contact, bp.Contact.World):
-                pair = f"{contact.link}/obstacle {contact.obstacle}"
-            elif isinstance(contact, bp.Contact.SelfCollision):
-                pair = "/".join(contact.links)
+                pair = f"{contact.part!r}/{contact.against!r}"
             else:
-                pair = str(contact)
+                pair = "/".join(repr(part) for part in contact.parts)
             pairs[pair] = pairs.get(pair, 0) + 1
     common = sorted(pairs.items(), key=lambda item: -item[1])[:6]
     return f"stops {steps}; contacts {dict(common)}"
@@ -125,7 +124,7 @@ class Oracle:
         object let touch the support.
         """
         holding = self.robot.attach(support.attachment(self.robot))
-        touching = held.replace(touch_links=[*held.touch_links, f"held by hand {support.hand}"])
+        touching = held.replace(touch_links=[*held.touch_links, bp.RobotPart.Held(support.hand)])
         for robot in (
             holding,
             holding.attach(held.attachment(holding)),

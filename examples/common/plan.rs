@@ -366,3 +366,11 @@ pub fn carried_level(place: Pose, tilt: f32) -> [HandConstraint; 2] {
     };
     [pinned, level]
 }
+
+/// What a stop collides with, nearest first: a collision's contacts, none for another stop.
+pub fn collided(stop: Option<&ToolPathStop>) -> &[Contact] {
+    match stop {
+        Some(ToolPathStop::Collision { contacts, .. }) => contacts,
+        Some(ToolPathStop::Unreachable { .. } | ToolPathStop::Jump { .. }) | None => &[],
+    }
+}

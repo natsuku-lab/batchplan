@@ -283,8 +283,9 @@ value_class! {
     Touch(batchplan::Touch) {
         /// The obstacle's index in `World.obstacles`.
         obstacle: batchplan::ObstacleId,
-        /// Links of the robot, such as a hand's (`Robot.hand_links`).
-        links: Vec<String>,
+        /// Parts of the robot (`RobotPart`): its links, such as a hand's (`Robot.hand_links`),
+        /// by name, or what a hand holds.
+        links: Vec<batchplan::RobotPart>,
         /// Minimum allowed signed distance (meters), or `None` to ignore contact altogether.
         clearance: Option<f32>,
     }
@@ -296,7 +297,7 @@ value_class! {
             links: &Bound<'_, PyAny>,
             clearance: Option<f32>,
         ) -> PyResult<Self> {
-            let links = Vec::<String>::from_py(links)?;
+            let links = Vec::<batchplan::RobotPart>::from_py(links)?;
             let touch = match clearance {
                 None => batchplan::Touch::new(batchplan::ObstacleId(obstacle), links),
                 Some(c) => batchplan::Touch::guarded(batchplan::ObstacleId(obstacle), links, c),
@@ -311,7 +312,7 @@ value_class! {
         fn guarded(obstacle: usize, links: &Bound<'_, PyAny>, clearance: f32) -> PyResult<Self> {
             Ok(Self(batchplan::Touch::guarded(
                 batchplan::ObstacleId(obstacle),
-                Vec::<String>::from_py(links)?,
+                Vec::<batchplan::RobotPart>::from_py(links)?,
                 clearance,
             )))
         }

@@ -16,6 +16,7 @@
 
 use std::borrow::Cow;
 use std::f32::consts::{PI, TAU};
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,7 +24,7 @@ use glam::Vec3;
 
 use crate::constraint::{self, HandConstraint};
 use crate::cpu::Reach;
-use crate::device::{CollisionWeights, Contact, Device, Worlds};
+use crate::device::{CollisionWeights, Contact, Device, Nearest, Worlds};
 use crate::dynamics::Carried;
 use crate::error::{Result, ensure_input};
 use crate::held::{self, Held};
@@ -112,7 +113,6 @@ impl Default for FollowerOptions {
 
 /// What a [`Follower`] did at a tick.
 #[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
 pub enum FollowStatus {
     /// On its trajectory, the rest of it clear.
     Following,
@@ -159,6 +159,31 @@ pub enum FollowStatus {
         /// How far the farthest joint was from the trajectory (radians or meters).
         off: f32,
     },
+}
+
+impl fmt::Display for FollowStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FollowStatus::Following => write!(f, "following"),
+            FollowStatus::Replanned { at, .. } => {
+                write!(f, "replanned: a new trajectory takes over at {at:.3} s")
+            }
+            FollowStatus::Stopping { contacts } => {
+                write!(f, "stopping on its path: {}", Nearest(contacts))
+            }
+            FollowStatus::Collides { at, contacts } => {
+                write!(f, "collides at {at:.3} s: {}", Nearest(contacts))
+            }
+            FollowStatus::Arrived => write!(f, "arrived at the goal"),
+            FollowStatus::Blocked => write!(f, "blocked short of the goal"),
+            FollowStatus::Reanchored { off } => {
+                write!(
+                    f,
+                    "reanchored to the measured state, {off:.4} off the trajectory"
+                )
+            }
+        }
+    }
 }
 
 /// The state to command at a tick, and what the follower did.
@@ -705,7 +730,6 @@ impl Default for ServoOptions {
 
 /// What a servo step did.
 #[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
 pub enum ServoStatus {
     /// Moving toward the target at the speed the gain and caps allow.
     Normal,
@@ -729,6 +753,22 @@ pub enum ServoStatus {
     /// command, not about being at rest: a robot still coasting down is stalled where it can no
     /// longer approach the target.
     Stalled,
+}
+
+impl fmt::Display for ServoStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ServoStatus::Normal => write!(f, "moving toward the target"),
+            ServoStatus::Slowing { clearance } => {
+                write!(f, "slowing for {:.1} mm of clearance", 1e3 * clearance)
+            }
+            ServoStatus::Halted { clearance } => {
+                write!(f, "halting with {:.1} mm of clearance", 1e3 * clearance)
+            }
+            ServoStatus::Arrived => write!(f, "at the target"),
+            ServoStatus::Stalled => write!(f, "stalled short of the target"),
+        }
+    }
 }
 
 /// One servo step: the state to command next, what the step did, and how far the hand is from

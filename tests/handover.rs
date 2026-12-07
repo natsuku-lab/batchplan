@@ -13,8 +13,8 @@ use std::sync::LazyLock;
 use batchplan::{
     CollisionModel, CollisionWeights, Contact, Device, Frame, Gripper, GripperCalibration, Hand,
     Handover, Held, MeetingOptions, Obstacle, ObstacleId, Pick, Pose, Robot, RobotOptions,
-    ShapeGraspOptions, SphereOptions, TaskOptions, TaskPlan, TaskStep, ToolPathStop, Trajectory,
-    World, WorldId, Worlds,
+    RobotPart, ShapeGraspOptions, SphereOptions, TaskOptions, TaskPlan, TaskStep, ToolPathStop,
+    Trajectory, World, WorldId, WorldPart, Worlds,
 };
 use glam::{Quat, Vec2, Vec3};
 
@@ -213,17 +213,12 @@ fn hands_that_cannot_meet_say_where_and_why() {
             Err(failure) => failure,
         };
         assert_eq!(failure.step(), TaskStep::Reach, "{name}: {failure}");
-        #[expect(
-            clippy::wildcard_enum_match_arm,
-            reason = "`Contact` is non-exhaustive: a match on it outside its crate needs a wildcard"
-        )]
+        let left = |part: &RobotPart| matches!(part, RobotPart::Link(l) if l.starts_with("left_"));
         let both = |c: &Contact| match c {
-            Contact::SelfCollision { links, .. } => {
-                links[0].starts_with("left_") != links[1].starts_with("left_")
-            }
-            _ => false,
+            Contact::SelfCollision { parts: [a, b], .. } => left(a) != left(b),
+            Contact::World { .. } => false,
         };
-        let between = failure.candidates.iter().flat_map(|c| &c.contacts);
+        let between = (failure.candidates.iter()).flat_map(|c| common::collided(c.why.as_ref()));
         assert!(between.filter(|c| both(c)).count() > 0, "{name}: {failure}");
         let past = &failure.candidates[(task.meetings.len() - 1) * task.grasps.len()..];
         for stop in past {
@@ -523,8 +518,8 @@ fn transits_clear_the_held_bar_between_the_states_checked() {
 
 /// What rides on the bar stands on it at the meeting, where no hand may touch it: with a ball
 /// riding where one of the taker's grasps puts a finger, every meeting by that grasp stops, some
-/// against the ball, the obstacle after the bar; by the other grasp the bar is passed, and the ball
-/// with it.
+/// against the ball, what rides on the bar; by the other grasp the bar is passed, and the ball with
+/// it.
 #[test]
 fn what_rides_on_a_held_thing_stands_on_it_at_the_meeting() {
     let robot = common::two_pandas().unwrap();
@@ -579,11 +574,11 @@ fn what_rides_on_a_held_thing_stands_on_it_at_the_meeting() {
     let failure = failure.expect_err("a finger closes where the ball rides");
     let against = (failure.candidates.iter()).any(|c| {
         c.step == TaskStep::Reach
-            && (c.contacts.iter()).any(|contact| {
+            && (common::collided(c.why.as_ref()).iter()).any(|contact| {
                 matches!(
                     contact,
                     Contact::World {
-                        obstacle: ObstacleId(2),
+                        against: WorldPart::Rider(0),
                         ..
                     }
                 )

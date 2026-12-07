@@ -38,6 +38,14 @@ cargo doc --no-deps -p batchplan-data --features lerobot
 uv run --project python --only-group dev ast-grep scan --rule scripts/bool_arguments.yml
 # Hands, worlds and obstacles in the public surface are their newtypes, not bare integers.
 uv run --project python --only-group dev ast-grep scan --rule scripts/index_fields.yml
+# Failures, statuses and contacts are exhaustive: callers match them whole.
+uv run --project python --only-group dev ast-grep scan --rule scripts/exhaustive.yml
+# What a hand holds is `RobotPart::Held`, never a link's name: the name is spelled once, in its
+# constant in src/held.rs (the changelog keeps the releases that named it).
+if [ "$(git grep -c '"held [b]y hand' -- ':!CHANGELOG.md')" != "src/held.rs:1" ]; then
+  echo "the held link's name, spelled outside its constant:"
+  git grep -n '"held [b]y hand' -- ':!CHANGELOG.md'; exit 1
+fi
 # The library's size and complexity, held to the budgets in scripts/budgets.toml.
 scripts/budgets.py
 # The library never depends on `miru` or `datagen`: no dependency of any kind, and nothing of it

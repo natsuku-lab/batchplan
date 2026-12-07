@@ -9,8 +9,8 @@ use std::sync::Arc;
 use batchplan::rng::Rng;
 use batchplan::{
     AttachedObject, CollisionWeights, Contact, Device, Error, Hand, IkOptions, IkProblem,
-    MeshModel, Obstacle, ObstacleId, PlanOptions, PlanProblem, Pose, Robot, SdfGrid, SphereOptions,
-    ToolPath, ToolPathOptions, ToolPathStop, Touch, World, WorldId,
+    MeshModel, Obstacle, ObstacleId, PlanOptions, PlanProblem, Pose, Robot, RobotPart, SdfGrid,
+    SphereOptions, ToolPath, ToolPathOptions, ToolPathStop, Touch, World, WorldId, WorldPart,
 };
 use glam::{Quat, Vec3};
 
@@ -147,7 +147,7 @@ fn links_touch_only_the_obstacles_the_world_lets_them() {
         let item_world = vec![WorldId(0); many.len() / robot.dof()];
         let contacts = device.contacts(&worlds, &item_world, &many, 0.0).unwrap();
         for k in 0..among_grids.len() {
-            let named = |c: &Contact| matches!(c, Contact::World { obstacle, .. } if *obstacle == ObstacleId(k));
+            let named = |c: &Contact| matches!(c, Contact::World { against, .. } if *against == WorldPart::Obstacle(ObstacleId(k)));
             assert!(
                 contacts.iter().flatten().any(named),
                 "{name}: no contact names obstacle {k} by its place in the world"
@@ -374,7 +374,7 @@ fn links_that_touch_their_table_in_every_configuration_are_found() {
     let slab = Obstacle::cuboid(Vec3::new(0.0, 0.0, 0.04), Vec3::new(1.0, 1.0, 0.1));
     let touches = World::new(vec![slab]).always_touching(&turntable);
     assert!(
-        touches.len() == 1 && touches[0].links.iter().any(|l| l == "table"),
+        touches.len() == 1 && touches[0].links.contains(&RobotPart::from("table")),
         "{touches:?}"
     );
 }
@@ -959,7 +959,7 @@ fn a_guard_no_check_reads_leaves_every_result_as_it_was() {
                     matches!(
                         c,
                         Contact::World {
-                            obstacle: ObstacleId(4),
+                            against: WorldPart::Obstacle(ObstacleId(4)),
                             ..
                         }
                     )

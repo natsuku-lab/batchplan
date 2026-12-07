@@ -17,8 +17,9 @@ keep the problems they answer: `best(problem)` gives one problem's answer, and `
 each solved problem with its index and answer.
 
 Options and problems are built with struct update syntax (`..Default::default()`,
-`..PlanProblem::new(..)`). Results, `Trajectory` and the enums that may grow are
-`#[non_exhaustive]`: read their fields, and give a `match` on them a wildcard arm.
+`..PlanProblem::new(..)`). Results, `Trajectory` and the enums that may grow (`Obstacle`, `Error`)
+are `#[non_exhaustive]`: read their fields, and give a `match` on them a wildcard arm. Failures,
+statuses and contacts are exhaustive, so a `match` names each case, and each prints as words.
 """
 
 [[section]]

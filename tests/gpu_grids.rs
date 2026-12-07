@@ -10,7 +10,7 @@ mod common;
 use batchplan::rng::Rng;
 use batchplan::{
     CollisionWeights, Contact, Device, Hand, IkOptions, IkProblem, Obstacle, ObstacleId,
-    PlanOptions, PlanProblem, Pose, Robot, SdfGrid, World, WorldId,
+    PlanOptions, PlanProblem, Pose, Robot, SdfGrid, World, WorldId, WorldPart,
 };
 use glam::{Quat, UVec3, Vec3};
 
@@ -109,7 +109,7 @@ fn ik_matches_cpu_among_grids() {
     let near = cpu.contacts(&on_cpu, &item_world, &a.q, 0.02).unwrap();
     let grids = |contacts: &Vec<Contact>| {
         (contacts.iter())
-            .any(|c| matches!(c, Contact::World { obstacle, .. } if *obstacle > ObstacleId(0)))
+            .any(|c| matches!(c, Contact::World { against: WorldPart::Obstacle(obstacle), .. } if *obstacle > ObstacleId(0)))
     };
     let by_grids = near.iter().filter(|c| grids(c)).count();
     let agree = a

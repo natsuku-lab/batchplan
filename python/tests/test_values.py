@@ -129,8 +129,8 @@ def test_floats_read_back_as_written():
 
 def test_sequences_come_from_any_iterable_but_a_string():
     touch = bp.Touch(0, (link for link in ["a", "b"]))
-    assert bp.Touch.held(2, 1) == bp.Touch(2, ["held by hand 1"]), "what hand 1 comes to hold"
-    assert touch.links == ("a", "b")
+    assert bp.Touch.held(2, 1) == bp.Touch(2, [bp.RobotPart.Held(1)]), "what hand 1 comes to hold"
+    assert touch.links == (bp.RobotPart.Link("a"), bp.RobotPart.Link("b"))
     with pytest.raises(TypeError, match="string"):
         bp.Touch(0, "panda_hand")
 
@@ -157,8 +157,8 @@ def test_a_hold_names_the_other_hands_that_hold_it():
     assert grip.hand == 1 and grip.grasp == right
     assert held.replace(also=[]).also == ()
     assert held.touch_links == (), "none but the hands that hold it"
-    touching = held.replace(touch_links=["right_panda_hand"])
-    assert touching.touch_links == ("right_panda_hand",)
+    touching = held.replace(touch_links=["right_panda_hand", bp.RobotPart.Held(1)])
+    assert touching.touch_links == (bp.RobotPart.Link("right_panda_hand"), bp.RobotPart.Held(1))
 
 
 def test_a_hold_names_what_rides_on_it():

@@ -137,8 +137,6 @@ pub(crate) enum FollowStatus {
     /// `off` at its farthest joint (radians or meters), as an arm held back or pushed: a new
     /// trajectory from the measured state takes over now.
     Reanchored { off: f64 },
-    /// A status these bindings don't know yet, as batchplan describes it.
-    Other { description: String },
 }
 
 #[pymethods]
@@ -163,7 +161,6 @@ impl FollowStatus {
             Self::Arrived() => "FollowStatus.Arrived()".to_owned(),
             Self::Blocked() => "FollowStatus.Blocked()".to_owned(),
             Self::Reanchored { off } => format!("FollowStatus.Reanchored(off={off})"),
-            Self::Other { description } => format!("FollowStatus.Other({description:?})"),
         })
     }
 }
@@ -187,9 +184,6 @@ impl FollowStatus {
             batchplan::FollowStatus::Blocked => Self::Blocked(),
             batchplan::FollowStatus::Reanchored { off } => Self::Reanchored {
                 off: field::shortest(*off),
-            },
-            other => Self::Other {
-                description: format!("{other:?}"),
             },
         })
     }
@@ -370,8 +364,6 @@ pub(crate) enum ServoStatus {
     /// command, not about being at rest: a robot still coasting down is stalled where it can no
     /// longer approach the target.
     Stalled(),
-    /// A status these bindings don't know yet, as batchplan describes it.
-    Other { description: String },
 }
 
 #[pymethods]
@@ -383,7 +375,6 @@ impl ServoStatus {
             Self::Halted { clearance } => format!("ServoStatus.Halted(clearance={clearance})"),
             Self::Arrived() => "ServoStatus.Arrived()".to_owned(),
             Self::Stalled() => "ServoStatus.Stalled()".to_owned(),
-            Self::Other { description } => format!("ServoStatus.Other({description:?})"),
         }
     }
 }
@@ -400,9 +391,6 @@ impl ServoStatus {
             },
             batchplan::ServoStatus::Arrived => Self::Arrived(),
             batchplan::ServoStatus::Stalled => Self::Stalled(),
-            other => Self::Other {
-                description: format!("{other:?}"),
-            },
         }
     }
 }

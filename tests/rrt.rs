@@ -7,7 +7,7 @@ mod common;
 use batchplan::rng::Rng;
 use batchplan::{
     CollisionWeights, Contact, Device, Hand, Obstacle, PlanOptions, PlanProblem, Robot,
-    RobotOptions, Trajectory, World, WorldId,
+    RobotOptions, RobotPart, Trajectory, World, WorldId,
 };
 use glam::{Quat, Vec3};
 
@@ -157,8 +157,7 @@ fn a_search_without_a_limit_relaxes_its_clearance_as_one_with() {
     let near = device
         .contacts(&worlds, &vec![WorldId(0); angles + 1], &turned, 1.0)
         .unwrap();
-    let first_link =
-        |c: &Contact| matches!(c, Contact::World { link, .. } if link == "panda_link1");
+    let first_link = |c: &Contact| matches!(c, Contact::World { part: RobotPart::Link(link), .. } if link == "panda_link1");
     assert!(
         near.iter().all(|at| at.iter().any(first_link)),
         "the first link keeps a metre from the wall at some angle"

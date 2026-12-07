@@ -56,6 +56,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<robot::IgnoredPair>()?;
     m.add_class::<robot::IgnoreReason>()?;
     m.add_class::<robot::PairMeshes>()?;
+    m.add_class::<device::RobotPart>()?;
+    m.add_class::<device::WorldPart>()?;
     m.add_class::<device::Contact>()?;
     m.add_class::<device::Device>()?;
     m.add_class::<device::Worlds>()?;

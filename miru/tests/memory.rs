@@ -835,18 +835,17 @@ fn the_arms_shadow_in_the_map_does_not_reach_the_arm() {
             .contacts(&worlds, &[WorldId(0)], &IN_BOWL, 0.0)
             .expect("the arm's contacts");
         if !contacts[0].is_empty() {
-            #[expect(
-                clippy::wildcard_enum_match_arm,
-                reason = "`Contact` is non-exhaustive: a match on it outside its crate needs a wildcard"
-            )]
             let named: Vec<String> = (contacts[0].iter())
                 .map(|contact| {
                     format!(
                         "{contact:?} of {:?}",
                         match contact {
-                            batchplan::Contact::World { obstacle, .. } =>
-                                Some(planned.of[obstacle.0]),
-                            _ => None,
+                            batchplan::Contact::World {
+                                against: batchplan::WorldPart::Obstacle(obstacle),
+                                ..
+                            } => Some(planned.of[obstacle.0]),
+                            batchplan::Contact::World { .. }
+                            | batchplan::Contact::SelfCollision { .. } => None,
                         }
                     )
                 })
@@ -2921,9 +2920,17 @@ fn the_split_world_reaches_a_grip_and_lifts_only_attributable_material() {
                 batchplan::TaskStep::Depart,
                 "the grasp and approach were clear"
             );
+            let contacts = match &stop.why {
+                Some(batchplan::ToolPathStop::Collision { contacts, .. }) => &contacts[..],
+                Some(
+                    batchplan::ToolPathStop::Unreachable { .. }
+                    | batchplan::ToolPathStop::Jump { .. },
+                )
+                | None => &[],
+            };
             assert!(
-                stop.contacts.iter().any(|contact| matches!(contact,
-                batchplan::Contact::World { obstacle, .. } if of[obstacle.0] == Of::Region(id))),
+                contacts.iter().any(|contact| matches!(contact,
+                batchplan::Contact::World { against: batchplan::WorldPart::Obstacle(obstacle), .. } if of[obstacle.0] == Of::Region(id))),
                 "unattributed boundary material must remain in the lift world"
             );
             continue;

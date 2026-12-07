@@ -11,6 +11,7 @@
 //! validated by sampling its curve densely; the shortest valid one is the result.
 
 use std::borrow::Cow;
+use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,11 +19,11 @@ use rayon::prelude::*;
 
 use crate::constraint::{self, HandConstraint, Projector, Region};
 use crate::cpu::PathOptimizer;
-use crate::device::{self, CollisionWeights, Contact, Device, Worlds};
+use crate::device::{self, CollisionWeights, Contact, Device, Nearest, Worlds};
 use crate::edges::{self, Deferred, EdgeQuery, Keep, Optimize, Search};
 use crate::error::{Result, ensure_input};
 use crate::held::{self, Held};
-use crate::ik::{self, HandResidual, IkOptions, IkProblem, IkResult, Seeds, Verdict};
+use crate::ik::{self, HandResidual, IkOptions, IkProblem, IkResult, Missing, Seeds, Verdict};
 use crate::rng::Rng;
 use crate::robot::{Fk, Robot};
 use crate::rrt::{self, Ahead, Connect, End, RrtOptions, RrtProblem, Sampling};
@@ -419,11 +420,10 @@ impl From<Pose> for Goal {
 
 /// Why a problem of a [`PlanResult`] has no valid path, the first thing that stopped it.
 #[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
 pub enum PlanFailure {
     /// The start collides ([`Device::contacts`] says with what): plan from a free state. A link
-    /// against what a hand holds (`"held by hand 1"`) may be of a hand that has let go of it and
-    /// has still to back off, or of one that works on it: name that hand's links
+    /// against what a hand holds ([`RobotPart::Held`](crate::RobotPart)) may be of a hand that has
+    /// let go of it and has still to back off, or of one that works on it: name that hand's links
     /// ([`Robot::hand_links`]) in the hold's [`Held::touch_links`], and they may touch it.
     StartCollides {
         /// What it collides with, nearest first.
@@ -457,6 +457,35 @@ pub enum PlanFailure {
     NoSpline,
     /// The time budget ran out first.
     OutOfTime,
+}
+
+impl fmt::Display for PlanFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PlanFailure::StartCollides { contacts } => {
+                write!(f, "the start collides: {}", Nearest(contacts))
+            }
+            PlanFailure::GoalCollides { contacts } => {
+                write!(f, "the goal collides: {}", Nearest(contacts))
+            }
+            PlanFailure::GoalUnreachable { hands } if hands.iter().all(|h| h.converged) => {
+                write!(f, "the goal's poses are reached only off the constraints")
+            }
+            PlanFailure::GoalUnreachable { hands } => {
+                write!(f, "the goal is out of reach: {}", Missing(hands))
+            }
+            PlanFailure::NoPath => write!(
+                f,
+                "no collision-free path found: the way is blocked, or too narrow for the samples \
+                 given"
+            ),
+            PlanFailure::NoSpline => write!(
+                f,
+                "a path was found, but no spline along it checked collision-free"
+            ),
+            PlanFailure::OutOfTime => write!(f, "the time budget ran out"),
+        }
+    }
 }
 
 /// Per-seed results for `problems`; paths are problem-major (`item = problem * seeds + seed`).

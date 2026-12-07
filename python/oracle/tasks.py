@@ -394,12 +394,12 @@ def named(world: bp.World, contacts) -> set[str]:
     names = set()
     for contact in contacts:
         if isinstance(contact, bp.Contact.World):
-            k = contact.obstacle
+            k = contact.against.index
             names.add(
                 world.names[k] if k < len(world.names) and world.names[k] else f"obstacle {k}"
             )
         elif isinstance(contact, bp.Contact.SelfCollision):
-            names.add("/".join(contact.links))
+            names.add("/".join(repr(part) for part in contact.parts))
     return names
 
 

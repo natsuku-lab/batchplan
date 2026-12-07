@@ -4,6 +4,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, TAU};
+use std::fmt;
 
 use glam::{IVec2, IVec3, Quat, Vec2, Vec3};
 use rayon::prelude::*;
@@ -973,7 +974,6 @@ impl Problem<'_> {
 
 /// Why a problem of [`rests_on`] has no rest ([`rest_failures`]): how near the search came.
 #[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
 pub enum RestFailure {
     /// Nothing of the support lies under the object anywhere it was set down.
     Unsupported,
@@ -1009,6 +1009,28 @@ pub enum RestFailure {
         /// What is in its way.
         by: Blocking,
     },
+}
+
+impl fmt::Display for RestFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RestFailure::Unsupported => write!(
+                f,
+                "nothing of the support lies under the object anywhere it was set down"
+            ),
+            RestFailure::Unheld { .. } => {
+                write!(f, "the support does not hold it where it touches")
+            }
+            RestFailure::Tips { tipping, .. } => write!(
+                f,
+                "it tips: its weight tips past what holds it at {:.1} degrees",
+                tipping.to_degrees()
+            ),
+            RestFailure::Blocked { by, .. } => {
+                write!(f, "it rests, but for a point in its way at {}", by.point)
+            }
+        }
+    }
 }
 
 /// A point in the way of an object set down: within [`RestOptions::clearance`] of it, or over it.

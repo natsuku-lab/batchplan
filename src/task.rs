@@ -32,7 +32,7 @@ use glam::{Mat3, Quat, Vec3};
 use rayon::prelude::*;
 
 use crate::constraint::{self, HandConstraint};
-use crate::device::{Contact, Device, Worlds};
+use crate::device::{Contact, Device, RobotPart, WorldPart, Worlds};
 use crate::dynamics::{Carried, Inertial};
 use crate::edges::{self, Deferred, EdgeQuery, Search, Wanted};
 use crate::error::{Error, Result, ensure_input, input};
@@ -504,7 +504,6 @@ impl Default for TaskOptions {
 
 /// A task's steps, in the order they are checked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-#[non_exhaustive]
 pub enum TaskStep {
     /// The start, checked for collision. A task without its transit skips it.
     Start,
@@ -529,6 +528,21 @@ pub enum TaskStep {
     ///
     /// [`RobotOptions::torque`]: crate::RobotOptions::torque
     Timing,
+}
+
+impl fmt::Display for TaskStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            TaskStep::Start => "the start",
+            TaskStep::Reach => "the grasp or release",
+            TaskStep::Turn => "the turn",
+            TaskStep::Pull => "the draw",
+            TaskStep::Approach => "the move in",
+            TaskStep::Depart => "the move away",
+            TaskStep::Transit => "the transit",
+            TaskStep::Timing => "timing",
+        })
+    }
 }
 
 const STEPS: [TaskStep; 6] = [
@@ -627,7 +641,6 @@ impl TaskPlan {
 
 /// Where one candidate stopped, and why.
 #[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
 pub struct CandidateStop {
     /// The step it did not get past.
     pub step: TaskStep,
@@ -636,33 +649,46 @@ pub struct CandidateStop {
     /// transit's world does not let it touch (as an object lowered into what another hand holds
     /// from too near), or nothing where no plan was found. At [`TaskStep::Reach`], `Unreachable`
     /// means IK missed even without the collision push.
-    pub why: Option<ToolPathStop>,
-    /// For a collision, what collides ([`Device::contacts`]), nearest first: at the start, at the
+    ///
+    /// A collision says what collides ([`Device::contacts`]), nearest first: at the start, at the
     /// IK solution with the most clearance that reaches the grasp or release, holding the object
     /// at the solution nearest the rest where every one collides holding it (a place), or at the
-    /// straight move's next step. Empty for the rest. Obstacles are numbered as in the task's
-    /// world; on a place's move away, `world.obstacles.len()` is the object where it is set
-    /// down, and in a handover, the object where it changes hands; its parts ([`Held::parts`])
-    /// are the obstacles after that, in their order, and what rides on it ([`Held::carries`]) the
-    /// obstacles after those. In a place onto what another hand holds ([`Place::onto`]), what
-    /// rides on that hold stands in its own place, which nothing may touch: from
-    /// `world.obstacles.len()` where the hand lets go and on the move in, and after the object,
-    /// its parts and what rides on it on the move away. A part of the object sunk into a support
-    /// where it lands stops its release at [`TaskStep::Reach`], each support it is in named with
-    /// the held object's link and how deep the part goes (a negative distance).
-    pub contacts: Vec<Contact>,
+    /// straight move's next step. Obstacles are numbered as in the world of the task's step (its
+    /// world, or on the move away its `depart_world`). The object a place sets down or a handover
+    /// passes, where it stands, is [`WorldPart::Object`], what rides on it ([`Held::carries`])
+    /// [`WorldPart::Rider`], and in a place onto what another hand holds ([`Place::onto`]) what rides
+    /// on that hold, which nothing may touch, [`WorldPart::OntoRider`]. A part of the object sunk
+    /// into a support where it lands stops its release at [`TaskStep::Reach`], each support it is
+    /// in named with what the hand holds ([`RobotPart::Held`]) and how deep the part goes (a
+    /// negative distance).
+    pub why: Option<ToolPathStop>,
     /// At [`TaskStep::Turn`]: how far the hand turned before it stopped (radians, signed as the
     /// task's angle), from the configuration at the grasp that turned it farthest, whose stop
-    /// `why` and `contacts` are. None at every other step.
+    /// `why` is. None at every other step.
     pub turned: Option<f32>,
     /// At [`TaskStep::Pull`], the greatest distance planned along the draw before it stopped
-    /// (meters, signed as the task's distance). Its reason and contacts come from that try.
+    /// (meters, signed as the task's distance). Its reason comes from that try.
     pub pulled: Option<f32>,
+}
+
+impl fmt::Display for CandidateStop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.why {
+            Some(why) => write!(f, "at {}: {why}", self.step)?,
+            None => write!(f, "at {}: no path found", self.step)?,
+        }
+        if let Some(turned) = self.turned {
+            write!(f, ", after turning {turned:.3} rad")?;
+        }
+        if let Some(pulled) = self.pulled {
+            write!(f, ", after drawing {:.1} mm", 1e3 * pulled)?;
+        }
+        Ok(())
+    }
 }
 
 /// Why none of a task's candidates got through: each one's step and reason, in the task's order.
 #[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
 pub struct TaskFailure {
     /// Per candidate: where it stopped.
     pub candidates: Vec<CandidateStop>,
@@ -1197,14 +1223,15 @@ fn picked(
             )?;
             // Contacts name obstacles as the task's world does, which still holds the object.
             for c in group.iter_mut() {
-                for contact in &mut c.contacts {
-                    if let Contact::World { obstacle, .. } = contact {
-                        for &part in removed[c.task].iter() {
-                            if *obstacle < part {
-                                break;
-                            }
-                            obstacle.0 += 1;
+                for against in met_against(&mut c.stop) {
+                    let WorldPart::Obstacle(obstacle) = against else {
+                        continue;
+                    };
+                    for &part in removed[c.task].iter() {
+                        if *obstacle < part {
+                            break;
                         }
+                        obstacle.0 += 1;
                     }
                 }
             }
@@ -1348,12 +1375,11 @@ pub fn place(
 }
 
 /// What a place's object is set on that other hands hold ([`Place::onto`]), on the device that
-/// holds it: the hold, its link there, the joints that move it, and where the hold carries others
+/// holds it: the hold, the joints that move it, and where the hold carries others
 /// ([`Held::carries`]), a device holding it without them, for the steps where the object may
 /// touch it.
 struct Onto<'a> {
     held: &'a Held,
-    link: String,
     still: Vec<usize>,
     bare: Option<Device>,
 }
@@ -1521,9 +1547,8 @@ fn placed(
             .map(|t| {
                 let mut w = worlds[t.world.0].clone();
                 if t.held.hand == hand {
-                    let link = held::held_link(hand);
                     w.touch
-                        .extend(t.support.iter().map(|&s| Touch::new(s, [&link])));
+                        .extend(t.support.iter().map(|&s| Touch::held(s, hand)));
                 }
                 let riding = onto
                     .into_iter()
@@ -1562,14 +1587,16 @@ fn placed(
         let sunk: Vec<Contact> = support
             .filter(|&(_, deepest)| deepest < -t.held.spheres.tolerance)
             .map(|(obstacle, distance)| Contact::World {
-                link: held::held_link(t.held.hand),
-                obstacle,
+                part: RobotPart::Held(t.held.hand),
+                against: WorldPart::Obstacle(obstacle),
                 distance,
             })
             .collect();
         if !sunk.is_empty() {
-            c.stop = Some(ToolPathStop::Collision { at: c.poses[1] });
-            c.contacts = sunk;
+            c.stop = Some(ToolPathStop::Collision {
+                at: c.poses[1],
+                contacts: sunk,
+            });
         }
     }
     let mut arrived: Vec<(Hand, Worlds)> = vec![];
@@ -1663,7 +1690,10 @@ fn placed(
                 }
                 None if solutions[i].is_empty() => {}
                 None => {
-                    c.stop = Some(ToolPathStop::Collision { at: c.poses[1] });
+                    c.stop = Some(ToolPathStop::Collision {
+                        at: c.poses[1],
+                        contacts: vec![],
+                    });
                     holding[holder_of[c.task]].push(i);
                 }
             }
@@ -1685,7 +1715,7 @@ fn placed(
             let uploaded = uploaded_for(reaching[first].hand);
             let contacts = holder.contacts(uploaded, &item_world, &q, 0.0)?;
             for (&i, contacts) in colliding.iter().zip(contacts) {
-                reaching[i].contacts = contacts;
+                met(&mut reaching[i].stop, contacts);
             }
         }
     }
@@ -1718,12 +1748,13 @@ fn placed(
                 let released = t.held.shapes_at(release.pose);
                 w.obstacles
                     .extend(released.map(|shape| shape.falling(release.drop)));
-                let mut letting_go = fingers(robot, t.held.hand);
+                let mut letting_go: Vec<RobotPart> =
+                    (fingers(robot, t.held.hand).into_iter().map(RobotPart::from)).collect();
                 for grip in &t.held.also {
-                    letting_go.extend(fingers(robot, grip.hand));
+                    letting_go.extend(fingers(robot, grip.hand).into_iter().map(RobotPart::from));
                 }
                 // Where it lies it rests on what it was set on.
-                letting_go.extend(onto.map(|onto| onto.link.as_str()));
+                letting_go.extend(onto.map(|onto| RobotPart::Held(onto.held.hand)));
                 let shapes = first..w.obstacles.len();
                 w.touch
                     .extend(shapes.map(|k| Touch::new(ObstacleId(k), letting_go.clone())));
@@ -1760,13 +1791,16 @@ fn placed(
             if let Some(partner) = &c.partner {
                 letting_go.extend(fingers(robot, partner.hand));
             }
-            let theirs = |link: &String| letting_go.contains(&link.as_str());
-            let collided = matches!(c.stop, Some(ToolPathStop::Collision { .. }));
-            collided
-                && c.contacts.iter().all(|contact| match contact {
-                    Contact::World { link, .. } => theirs(link),
-                    Contact::SelfCollision { links, .. } => links.iter().any(theirs),
-                })
+            let theirs = |part: &RobotPart| matches!(part, RobotPart::Link(link) if letting_go.contains(&link.as_str()));
+            match &c.stop {
+                Some(ToolPathStop::Collision { contacts, .. }) => {
+                    contacts.iter().all(|contact| match contact {
+                        Contact::World { part, .. } => theirs(part),
+                        Contact::SelfCollision { parts, .. } => parts.iter().any(theirs),
+                    })
+                }
+                Some(ToolPathStop::Unreachable { .. } | ToolPathStop::Jump { .. }) | None => false,
+            }
         };
         let departing = leaving.first().map_or(0, |c| c.passed);
         let mut waiting: Vec<(WorldId, &mut Candidate)> = (0..).map(WorldId).zip(leaving).collect();
@@ -1806,7 +1840,6 @@ fn placed(
                         c.opening = named.then_some(round);
                     } else if round + 1 < openings(c).len() && of_fingers(c) {
                         c.stop = None;
-                        c.contacts.clear();
                         waiting.push((world, c));
                     }
                 }
@@ -1814,6 +1847,26 @@ fn placed(
             round += 1;
         }
     }
+    // What the stops met past the obstacles of the tasks' worlds, named.
+    let arriving = |c: &Candidate| Extras {
+        obstacles: worlds[tasks[c.task].world.0].obstacles.len(),
+        shapes: 0,
+        riders: 0,
+    };
+    name_met(
+        &mut candidates,
+        &[TaskStep::Reach, TaskStep::Approach],
+        arriving,
+    );
+    let leaving = |c: &Candidate| {
+        let t = &tasks[c.task];
+        Extras {
+            obstacles: worlds[Steps::of_place(t).depart_world.0].obstacles.len(),
+            shapes: 1 + t.held.parts.len(),
+            riders: t.held.carries.len(),
+        }
+    };
+    name_met(&mut candidates, &[TaskStep::Depart], leaving);
 
     // From the start, holding the object, every hand that holds it kept at its grasp.
     let mut going = by_holder(
@@ -1903,12 +1956,7 @@ fn onto_held(
                 true => None,
                 false => Some(held::holders(device, robot, &[&bare])?.remove(0)),
             };
-            Ok(Onto {
-                held,
-                link: held::held_link(held.hand),
-                still,
-                bare,
-            })
+            Ok(Onto { held, still, bare })
         });
         let onto = onto.transpose()?;
         tried(on, worlds, &held::subset(tasks, set_on), o, onto.as_ref())
@@ -1932,7 +1980,7 @@ fn arriving_on(device: &Device, helds: &[&Held], onto: &Onto) -> Result<Vec<Devi
         .iter()
         .map(|held| {
             let mut held = (*held).clone();
-            held.touch_links.push(onto.link.clone());
+            held.touch_links.push(RobotPart::Held(onto.held.hand));
             held
         })
         .collect();
@@ -2356,9 +2404,8 @@ pub(crate) struct Candidate {
     poses: [Pose; 3],
     /// How many steps it has passed.
     passed: usize,
-    /// What stopped it, if something did, and for a collision, what collides.
+    /// What stopped it, if something did.
     stop: Option<ToolPathStop>,
-    contacts: Vec<Contact>,
     /// The configuration at the grasp or release, where both straight moves start.
     grasped: Vec<f32>,
     /// Which of its place's openings it lets go at, where the place names some.
@@ -2414,7 +2461,6 @@ impl Candidate {
             poses,
             passed: 0,
             stop: None,
-            contacts: vec![],
             grasped: vec![],
             opening: None,
             approach: vec![],
@@ -2446,7 +2492,6 @@ impl Candidate {
             poses: self.poses,
             passed: self.passed + 1,
             stop: None,
-            contacts: vec![],
             grasped: q.to_vec(),
             opening: None,
             approach: vec![],
@@ -2461,6 +2506,72 @@ impl Candidate {
     /// The hand that moves away: its own, or a handover's giver.
     fn away_hand(&self) -> Hand {
         self.giver.as_ref().map_or(self.hand, |g| g.hand)
+    }
+}
+
+/// Puts `found` in `stop`, a collision found without what collides.
+fn met(stop: &mut Option<ToolPathStop>, found: Vec<Contact>) {
+    if let Some(ToolPathStop::Collision { contacts, .. }) = stop {
+        *contacts = found;
+    }
+}
+
+/// What the contacts of a collision in `stop` meet of the world, to name as another world does.
+fn met_against(stop: &mut Option<ToolPathStop>) -> impl Iterator<Item = &mut WorldPart> {
+    let contacts = match stop {
+        Some(ToolPathStop::Collision { contacts, .. }) => &mut contacts[..],
+        Some(ToolPathStop::Unreachable { .. } | ToolPathStop::Jump { .. }) | None => &mut [],
+    };
+    contacts.iter_mut().filter_map(|contact| match contact {
+        Contact::World { against, .. } => Some(against),
+        Contact::SelfCollision { .. } => None,
+    })
+}
+
+/// What follows a task's world's own obstacles in the world one of its steps runs in, in order:
+/// the shapes of the object it sets down or hands over ([`Held::object`], then its parts), what
+/// rides on it, then what rides on the hold a place sets it onto.
+#[derive(Clone, Copy)]
+pub(crate) struct Extras {
+    /// The obstacles of the task's world.
+    pub(crate) obstacles: usize,
+    /// The object's shapes: none where the step's world has no object.
+    pub(crate) shapes: usize,
+    /// What rides on the object.
+    pub(crate) riders: usize,
+}
+
+impl Extras {
+    /// What obstacle `k` of the step's world is to the task.
+    fn thing(self, k: ObstacleId) -> WorldPart {
+        match k.0.checked_sub(self.obstacles) {
+            None => WorldPart::Obstacle(k),
+            Some(s) if s < self.shapes => WorldPart::Object {
+                part: s.checked_sub(1),
+            },
+            Some(s) if s < self.shapes + self.riders => WorldPart::Rider(s - self.shapes),
+            Some(s) => WorldPart::OntoRider(s - self.shapes - self.riders),
+        }
+    }
+}
+
+/// Names what each candidate that stopped at one of `steps` met as its task does, `extras` saying
+/// what follows its world's obstacles in the world of that step.
+pub(crate) fn name_met(
+    candidates: &mut [Candidate],
+    steps: &[TaskStep],
+    extras: impl Fn(&Candidate) -> Extras,
+) {
+    for c in candidates.iter_mut() {
+        if !STEPS.get(c.passed).is_some_and(|step| steps.contains(step)) {
+            continue;
+        }
+        let extras = extras(c);
+        for against in met_against(&mut c.stop) {
+            if let WorldPart::Obstacle(k) = *against {
+                *against = extras.thing(k);
+            }
+        }
     }
 }
 
@@ -2519,7 +2630,10 @@ pub(crate) fn start(
             c.passed += 1;
         } else {
             let at = device.robot().ee_pose(&c.start, c.hand);
-            c.stop = Some(ToolPathStop::Collision { at });
+            c.stop = Some(ToolPathStop::Collision {
+                at,
+                contacts: vec![],
+            });
             colliding.push(c);
         }
     }
@@ -2530,7 +2644,7 @@ pub(crate) fn start(
         .collect();
     let contacts = device.contacts(worlds, &item_world, &q, 0.0)?;
     for (c, contacts) in colliding.into_iter().zip(contacts) {
-        c.contacts = contacts;
+        met(&mut c.stop, contacts);
     }
     Ok(())
 }
@@ -2600,10 +2714,7 @@ fn classify(c: &mut Candidate, failure: IkFailure) -> Option<Vec<f32>> {
     let at = c.poses[1];
     let stop = match failure {
         IkFailure::ReachedWithoutPush { configuration, .. } => return Some(configuration),
-        IkFailure::Collides { contacts } => {
-            c.contacts = contacts;
-            ToolPathStop::Collision { at }
-        }
+        IkFailure::Collides { contacts } => ToolPathStop::Collision { at, contacts },
         IkFailure::Unreachable { hands } => ToolPathStop::Unreachable {
             at,
             waypoint: None,
@@ -2766,7 +2877,6 @@ pub(crate) fn straight(
             c.passed += 1;
         } else {
             c.stop = result.stopped[i].take();
-            c.contacts.clone_from(&result.contacts[i]);
         }
     }
     Ok(())
@@ -2833,8 +2943,10 @@ pub(crate) fn transit(
     for (k, failure) in result.failures.iter().enumerate() {
         if let Some(PlanFailure::GoalCollides { contacts }) = failure {
             let c = &mut live[keeping[k]];
-            c.stop = Some(ToolPathStop::Collision { at: c.poses[0] });
-            c.contacts.clone_from(contacts);
+            c.stop = Some(ToolPathStop::Collision {
+                at: c.poses[0],
+                contacts: contacts.clone(),
+            });
         }
     }
     Ok(())
@@ -2934,7 +3046,6 @@ pub(crate) fn choose(
                         .map(|c| CandidateStop {
                             step: STEPS.get(c.passed).copied().unwrap_or(TaskStep::Timing),
                             why: c.stop.clone(),
-                            contacts: c.contacts.clone(),
                             turned: None,
                             pulled: None,
                         })
@@ -3693,7 +3804,6 @@ fn articulated(
             c.passed += 1;
         } else {
             c.stop = r.stopped[k].take();
-            c.contacts = std::mem::take(&mut r.contacts[k]);
             progress[i] = Some(r.fraction[k] * tasks[c.task].motion.amount());
         }
     };
@@ -3774,8 +3884,8 @@ fn articulated(
                 take(i, &mut tries[i], &mut followed, k);
                 // Contacts name obstacles as the task's world does, which still holds the object.
                 let object = tasks[tries[i].task].object;
-                for contact in &mut tries[i].contacts {
-                    if let Contact::World { obstacle, .. } = contact
+                for against in met_against(&mut tries[i].stop) {
+                    if let WorldPart::Obstacle(obstacle) = against
                         && *obstacle >= object
                     {
                         obstacle.0 += 1;
@@ -4258,7 +4368,6 @@ fn by_two_hands(
                 c.passed += 1;
             } else {
                 c.stop = result.stopped[i].take();
-                c.contacts = std::mem::take(&mut result.contacts[i]);
             }
         }
     }
@@ -4301,7 +4410,6 @@ fn by_two_hands(
             let c = &mut *in_turn[k].1;
             if !covers(&result, i, o) {
                 c.stop = result.stopped[i].take();
-                c.contacts = std::mem::take(&mut result.contacts[i]);
                 continue;
             }
             let path = std::mem::take(&mut result.paths[i]);

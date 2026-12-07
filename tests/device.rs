@@ -14,7 +14,7 @@ use batchplan::{
     ObstacleId, Place, PlanOptions, PlanProblem, Pose, Pull, RestOptions, RestProblem, Robot,
     RobotOptions, RrtOptions, Screw, SdfGrid, Sequence, ServoOptions, ShortcutOptions,
     SphereOptions, StartMotion, Surface, SurfaceGraspOptions, TaskOptions, ToolPathOptions, Touch,
-    Trajectory, Turn, World, WorldId,
+    Trajectory, Turn, World, WorldId, WorldPart,
 };
 use glam::{Quat, Vec3};
 
@@ -1080,17 +1080,15 @@ fn contacts_measure_a_rotated_grid_as_clearance_does() {
                 .contacts(&worlds, &vec![WorldId(world); 128], &q, 2.0)
                 .unwrap();
             for (contacts, &distance) in found.iter().zip(expected) {
-                #[expect(
-                    clippy::wildcard_enum_match_arm,
-                    reason = "`Contact` is non-exhaustive: a match on it outside its crate needs a wildcard"
-                )]
                 let nearest = contacts.iter().find_map(|contact| match contact {
                     batchplan::Contact::World {
-                        obstacle: ObstacleId(0),
+                        against: WorldPart::Obstacle(ObstacleId(0)),
                         distance,
                         ..
                     } => Some(*distance),
-                    _ => None,
+                    batchplan::Contact::World { .. } | batchplan::Contact::SelfCollision { .. } => {
+                        None
+                    }
                 });
                 assert!(
                     distance < 2.0,
@@ -1195,7 +1193,7 @@ fn contacts_name_what_each_clearance_measures() {
             matches!(
                 c,
                 batchplan::Contact::World {
-                    obstacle: ObstacleId(0),
+                    against: WorldPart::Obstacle(ObstacleId(0)),
                     ..
                 }
             )
@@ -1205,7 +1203,7 @@ fn contacts_name_what_each_clearance_measures() {
             matches!(
                 c,
                 batchplan::Contact::World {
-                    obstacle: ObstacleId(0),
+                    against: WorldPart::Obstacle(ObstacleId(0)),
                     ..
                 }
             )

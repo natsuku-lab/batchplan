@@ -146,8 +146,8 @@ def test_a_start_in_collision_names_what_it_touches(ur5e_robot):
     assert result.best(0) is None and result.solved() == ()
     contact = failure.contacts[0]
     assert isinstance(contact, bp.Contact.World)
-    assert contact.obstacle == 1 and contact.distance < 0
-    assert contact.link.startswith("wrist"), contact
+    assert contact.against == bp.WorldPart.Obstacle(1) and contact.distance < 0
+    assert contact.part.name.startswith("wrist"), contact
     assert str(contact.distance) == str(np.float32(contact.distance)), "f32 as written"
     backward = bp.plan(device, worlds, [bp.PlanProblem(0, goal, ur5e_robot.default_q)])
     assert isinstance(backward.failures[0], bp.PlanFailure.GoalCollides), backward.failures
@@ -288,8 +288,9 @@ def test_a_folded_arm_names_both_links_it_folds_onto(ur5e_robot):
     worlds = device.upload([bp.World()])
     result = bp.plan(device, worlds, [bp.PlanProblem(0, folded, ur5e_robot.default_q)])
     contacts = result.failures[0].contacts
-    pairs = [c.links for c in contacts if isinstance(c, bp.Contact.SelfCollision)]
-    assert ("upper_arm_link", "wrist_2_link") in pairs, contacts
+    pairs = [c.parts for c in contacts if isinstance(c, bp.Contact.SelfCollision)]
+    link = bp.RobotPart.Link
+    assert (link("upper_arm_link"), link("wrist_2_link")) in pairs, contacts
     assert all(c.distance < 0 for c in contacts), "a folded arm overlaps itself"
 
 
@@ -300,7 +301,7 @@ def test_ik_says_what_a_target_collides_with(ur5e_robot):
     result = bp.solve_ik(device, worlds, [bp.IkProblem(0, target)])
     failure = bp.ik_failures(device, worlds, result)[0]
     assert isinstance(failure, bp.IkFailure.Collides)
-    assert failure.contacts[0].obstacle == 0
+    assert failure.contacts[0].against == bp.WorldPart.Obstacle(0)
 
 
 def test_nearest_takes_the_successful_seed_closest_to_a_configuration(ur5e_robot):

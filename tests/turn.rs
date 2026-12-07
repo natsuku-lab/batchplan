@@ -10,9 +10,9 @@ use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_3, PI, TAU};
 
 use batchplan::rng::Rng;
 use batchplan::{
-    Contact, Device, Hand, Held, IkProblem, Obstacle, ObstacleId, Pose, Robot, Screw, SdfGrid,
-    TaskFailure, TaskOptions, TaskPlan, TaskStep, ToolPath, ToolPathOptions, ToolPathStop, Touch,
-    Trajectory, Turn, World, WorldId,
+    Contact, Device, Hand, Held, IkProblem, Obstacle, ObstacleId, Pose, Robot, RobotPart, Screw,
+    SdfGrid, TaskFailure, TaskOptions, TaskPlan, TaskStep, ToolPath, ToolPathOptions, ToolPathStop,
+    Touch, Trajectory, Turn, World, WorldId, WorldPart,
 };
 use glam::{Mat3, Quat, Vec2, Vec3};
 
@@ -485,12 +485,13 @@ fn a_turn_into_an_obstacle_stops_at_the_turn_and_says_how_far_it_got() {
                 turned > 0.1 && turned < FRAC_PI_2 / 2.0,
                 "{name}: {turned} rad"
             );
-            let mut fingers = robot.finger_links(Hand(0));
-            fingers.push("held by hand 0");
-            let post_hit = stop.contacts.iter().any(|c| {
-                matches!(c, Contact::World { obstacle: ObstacleId(2), link, .. } if fingers.contains(&link.as_str()))
+            let mut fingers: Vec<RobotPart> =
+                (robot.finger_links(Hand(0)).into_iter().map(RobotPart::from)).collect();
+            fingers.push(RobotPart::Held(Hand(0)));
+            let post_hit = common::collided(stop.why.as_ref()).iter().any(|c| {
+                matches!(c, Contact::World { against: WorldPart::Obstacle(ObstacleId(2)), part, .. } if fingers.contains(part))
             });
-            assert!(post_hit, "{name}: {:?}", stop.contacts);
+            assert!(post_hit, "{name}: {:?}", stop.why);
         }
     }
 }
@@ -591,10 +592,17 @@ fn what_a_turned_lever_sweeps_is_checked_against_all_but_its_support() {
             turned > 0.1 && turned < FRAC_PI_3 / 2.0,
             "{name}: {turned} rad"
         );
-        let met = stop.contacts.iter().any(
-            |c| matches!(c, Contact::World { link, obstacle: ObstacleId(3), .. } if link == "held by hand 0"),
-        );
-        assert!(met, "{name}: {:?}", stop.contacts);
+        let met = common::collided(stop.why.as_ref()).iter().any(|c| {
+            matches!(
+                c,
+                Contact::World {
+                    part: RobotPart::Held(Hand(0)),
+                    against: WorldPart::Obstacle(ObstacleId(3)),
+                    ..
+                }
+            )
+        });
+        assert!(met, "{name}: {:?}", stop.why);
         // Named as what the lever may touch, the post lets it by.
         let past = Turn {
             support: vec![ObstacleId(1), ObstacleId(3)],
@@ -624,10 +632,17 @@ fn what_a_turned_lever_sweeps_is_checked_against_all_but_its_support() {
             .iter()
             .filter(|c| c.step == TaskStep::Turn)
         {
-            let on_bottle = stop.contacts.iter().any(|c| {
-                matches!(c, Contact::World { link, obstacle: ObstacleId(1), .. } if link == "held by hand 0")
+            let on_bottle = common::collided(stop.why.as_ref()).iter().any(|c| {
+                matches!(
+                    c,
+                    Contact::World {
+                        part: RobotPart::Held(Hand(0)),
+                        against: WorldPart::Obstacle(ObstacleId(1)),
+                        ..
+                    }
+                )
             });
-            assert!(on_bottle, "{name}: {:?}", stop.contacts);
+            assert!(on_bottle, "{name}: {:?}", stop.why);
         }
         let on = Turn {
             support: vec![ObstacleId(1)],
@@ -670,10 +685,19 @@ fn an_obstacle_that_stays_is_turned_in_by_the_fingers_and_its_sweep_is_not_check
         let name = device.name();
         let failure = turn_in(&device, world.clone(), task.clone(), &o).unwrap_err();
         assert_eq!(failure.step(), TaskStep::Turn, "{name}: {failure}");
-        let met = failure.candidates[0].contacts.iter().any(
-            |c| matches!(c, Contact::World { link, obstacle: ObstacleId(2), .. } if link == "held by hand 0"),
-        );
-        assert!(met, "{name}: {:?}", failure.candidates[0].contacts);
+        let met = common::collided(failure.candidates[0].why.as_ref())
+            .iter()
+            .any(|c| {
+                matches!(
+                    c,
+                    Contact::World {
+                        part: RobotPart::Held(Hand(0)),
+                        against: WorldPart::Obstacle(ObstacleId(2)),
+                        ..
+                    }
+                )
+            });
+        assert!(met, "{name}: {:?}", failure.candidates[0].why);
         let staying = Turn {
             stays: true,
             ..task.clone()
@@ -724,7 +748,7 @@ fn the_move_away_leaves_the_object_where_the_turn_left_it() {
             .contacts(&worlds, &items, &samples.positions, 0.0)
             .unwrap();
         let met = contacts.iter().flatten().any(
-            |c| matches!(c, Contact::World { link, obstacle: ObstacleId(1), .. } if link == "panda_link4"),
+            |c| matches!(c, Contact::World { part: RobotPart::Link(link), against: WorldPart::Obstacle(ObstacleId(1)), .. } if link == "panda_link4"),
         );
         assert!(
             met,
@@ -801,15 +825,15 @@ fn drawer_draws_are_signed_world_translations_and_stops_report_meters() {
         assert!((-0.18..-0.01).contains(&drawn), "{name}: {drawn}");
         assert!(stop.turned.is_none(), "{name}: metres belong to a pull");
         assert!(
-            stop.contacts.iter().any(|c| matches!(
+            common::collided(stop.why.as_ref()).iter().any(|c| matches!(
                 c,
                 Contact::World {
-                    obstacle: ObstacleId(2),
+                    against: WorldPart::Obstacle(ObstacleId(2)),
                     ..
                 }
             )),
             "{name}: {:?}",
-            stop.contacts
+            stop.why
         );
         let alone = batchplan::pull(&device, &worlds, &tasks[2..], &o).unwrap();
         assert_eq!(alone.outcomes[0].as_ref().unwrap_err(), failure, "{name}");
@@ -905,12 +929,16 @@ fn a_hand_without_finger_links_cannot_touch_the_contact_grid() {
             .as_ref()
             .expect_err("no finger has permission to touch the target");
         assert_eq!(failure.step(), TaskStep::Reach);
-        assert!(failure.candidates[0].contacts.iter().any(|c| matches!(
-            c,
-            Contact::World {
-                obstacle: ObstacleId(0),
-                ..
-            }
-        )));
+        assert!(
+            common::collided(failure.candidates[0].why.as_ref())
+                .iter()
+                .any(|c| matches!(
+                    c,
+                    Contact::World {
+                        against: WorldPart::Obstacle(ObstacleId(0)),
+                        ..
+                    }
+                ))
+        );
     }
 }
