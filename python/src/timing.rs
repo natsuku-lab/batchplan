@@ -373,7 +373,7 @@ impl Trajectory {
     }
 }
 
-/// A `Trajectory`, for the classes that hold one (`Detour.then`, a follower's statuses).
+/// A `Trajectory`, for the classes that hold one (a follower's statuses).
 impl Field for batchplan::Trajectory {
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         Ok(Bound::new(py, Trajectory(self.clone()))?.into_any())

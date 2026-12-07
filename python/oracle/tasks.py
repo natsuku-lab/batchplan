@@ -473,7 +473,8 @@ def follower_intruder(o: Oracle, rng: np.random.Generator, result: Result) -> bo
     if plans.best(0) is None:
         raise Refused(f"plan: {plans.failures[0]}")
     trajectory = bp.Trajectory(o.robot, plans.best(0), 0.4)
-    follower = bp.Follower(o.robot, 0, trajectory, 0.0)
+    replan = bp.FollowerOptions(keeps=bp.Keeps.Goal)
+    follower = bp.Follower(o.robot, 0, trajectory, 0.0, replan)
     duration = trajectory.duration
     ahead = np.asarray(o.robot.ee_pose(trajectory.at(0.5 * duration).position, 0).position)
     away = ahead + np.array((0.45, 0.0, 0.0))

@@ -8,7 +8,7 @@ mod common;
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 
-use batchplan::live::{Follower, FollowerOptions};
+use batchplan::live::{Follower, FollowerOptions, Keeps};
 use batchplan::{
     Contact, Device, Error, Goal, Grip, GripperCalibration, HandGrasps, Handover, Held, Hold,
     IkFailure, IkProblem, JoinOptions, Obstacle, Pick, Place, PlanFailure, PlanOptions,
@@ -506,6 +506,7 @@ fn a_follower_keeps_both_hands_on_what_it_holds() {
     let trajectory = Trajectory::try_new(&robot, path, 1.0).unwrap();
     let options = |holding: Option<Held>| FollowerOptions {
         holding,
+        keeps: Keeps::Goal,
         ..FollowerOptions::default()
     };
     assert!(Follower::try_new(&robot, 0, trajectory.clone(), 0.0, options(None)).is_ok());

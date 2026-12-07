@@ -12,13 +12,11 @@ use std::cell::Cell;
 use std::collections::HashMap;
 
 use batchplan::glam::Vec3;
-#[cfg(feature = "plan")]
-use batchplan::rrt::{self, RrtOptions, RrtProblem};
 use batchplan::{
     AttachedObject, Inertial, JointState, Obstacle, Robot, SphereOptions, TorqueOptions,
 };
 #[cfg(feature = "plan")]
-use batchplan::{Device, PlanOptions, Pose, ServoOptions, ServoStatus, World, shortcut};
+use batchplan::{Device, PlanOptions, Pose, ServoOptions, ServoStatus, World};
 
 struct Counting;
 
@@ -64,78 +62,17 @@ fn batches_build_their_searches_on_the_threads_that_run_them() {
     let device = Device::cpu_threads(&robot, 2).unwrap();
     let worlds = device.upload(&scene).unwrap();
     let (few, many) = (8, 40);
-    // The calling thread's allocations per problem beyond the first `few`.
-    let per_problem = |small: usize, large: usize| (large - small) as f64 / (many - few) as f64;
-
     let o = PlanOptions::default();
     let small =
         allocations(|| drop(batchplan::plan(&device, &worlds, &problems[..few], &o).unwrap()));
     let large =
         allocations(|| drop(batchplan::plan(&device, &worlds, &problems[..many], &o).unwrap()));
-    let plans = per_problem(small, large);
-
-    let searches: Vec<RrtProblem> = problems[..many]
-        .iter()
-        .map(|p| RrtProblem {
-            world: p.world,
-            start: p.start.clone(),
-            goals: vec![
-                p.goal
-                    .joints()
-                    .expect("reaches end at configurations")
-                    .to_vec(),
-            ],
-            hold: vec![],
-            constraints: vec![],
-        })
-        .collect();
-    let small = allocations(|| {
-        drop(rrt::connect(&device, &worlds, &searches[..few], &RrtOptions::default()).unwrap())
-    });
-    let large = allocations(|| {
-        drop(rrt::connect(&device, &worlds, &searches, &RrtOptions::default()).unwrap())
-    });
-    let searched = per_problem(small, large);
-
-    let found = rrt::connect(&device, &worlds, &searches, &RrtOptions::default()).unwrap();
-    let (world, paths): (Vec<u32>, Vec<Vec<f32>>) = searches
-        .iter()
-        .zip(found.paths)
-        .filter_map(|(p, path)| Some((p.world, path?)))
-        .unzip();
-    assert!(
-        paths.len() >= many - 4,
-        "{} of {many} searches found a path",
-        paths.len()
-    );
-    let shortcuts = |k: usize| {
-        let mut paths = paths[..k].to_vec();
-        allocations(|| {
-            shortcut::shortcut(
-                &device,
-                &worlds,
-                &world[..k],
-                &mut paths,
-                &Default::default(),
-            )
-            .unwrap()
-        })
-    };
-    let shortened = (shortcuts(paths.len()) - shortcuts(few)) as f64 / (paths.len() - few) as f64;
-
-    // Built on their threads: 3, 4 and 1, the results' copies of the problems; built on the
-    // calling thread: 32, 16 and 7.
+    // The calling thread's allocations per problem beyond the first `few`. Built on their threads:
+    // 3, the result's copies of the problems; built on the calling thread: 32.
+    let plans = (large - small) as f64 / (many - few) as f64;
     assert!(
         plans <= 8.0,
         "plan allocates {plans:.1} per problem on the calling thread"
-    );
-    assert!(
-        searched <= 8.0,
-        "connect allocates {searched:.1} per problem on the calling thread"
-    );
-    assert!(
-        shortened <= 3.0,
-        "shortcut allocates {shortened:.1} per path on the calling thread"
     );
 }
 

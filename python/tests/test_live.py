@@ -11,6 +11,8 @@ from conftest import box_at, devices, sweep
 
 DT = 0.02
 ENDS = (bp.FollowStatus.Arrived, bp.FollowStatus.Blocked)
+# The trajectories these tests follow come from `plan`: their followers replan.
+REPLAN = bp.FollowerOptions(keeps=bp.Keeps.Goal)
 
 
 def clear(device, worlds, q) -> bool:
@@ -41,7 +43,7 @@ def test_a_follower_in_an_unchanged_world_commands_its_trajectory(tasks_robot):
     device = bp.Device.cpu(tasks_robot)
     worlds = device.upload([bp.World()])
     trajectory = sweep(tasks_robot, device)
-    follower = bp.Follower(tasks_robot, 0, trajectory, 0.0)
+    follower = bp.Follower(tasks_robot, 0, trajectory, 0.0, REPLAN)
     ticks = follow(follower, device, lambda _: worlds, trajectory.duration)
     statuses = [tick.status for _, tick in ticks]
     assert isinstance(statuses[-1], bp.FollowStatus.Arrived), statuses[-1]
@@ -62,7 +64,7 @@ def test_a_box_moved_into_its_way_is_replanned_around(tasks_robot):
     boxed = device.upload([bp.World([box_at(tasks_robot, first, 0.6 * duration)])])
     assert not clear(device, boxed, first.at(0.6 * duration).position), "the box blocks the path"
     budget = bp.FollowerOptions().budget
-    follower = bp.Follower(tasks_robot, 0, first, 0.0)
+    follower = bp.Follower(tasks_robot, 0, first, 0.0, REPLAN)
     ticks, t, replanned = [], 0.0, None
     while t < 4 * duration:
         worlds = boxed if t >= 0.3 * duration else free
@@ -99,7 +101,7 @@ def test_a_wall_over_the_goal_stops_it_at_rest_naming_the_wall(tasks_robot):
     free = device.upload([bp.World()])
     # Over where the sweep ends: no replan reaches a goal inside it.
     walled = device.upload([bp.World([box_at(tasks_robot, first, duration)])])
-    follower = bp.Follower(tasks_robot, 0, first, 0.0)
+    follower = bp.Follower(tasks_robot, 0, first, 0.0, REPLAN)
     ticks = follow(follower, device, lambda t: walled if t >= 0.2 * duration else free, duration)
     for t, tick in ticks:
         assert clear(device, walled, tick.state.position), (t, tick.status)
@@ -135,7 +137,7 @@ def replans_the_rod_around_a_box(robot, device):
     holder = device.with_robot(robot.attach(ROD.attachment(robot)))
     assert clear_along(device, blocked, carry), device
     assert not clear_along(holder, blocked, carry), device
-    follower = bp.Follower(robot, 0, carry, 0.0, bp.FollowerOptions(holding=ROD))
+    follower = bp.Follower(robot, 0, carry, 0.0, REPLAN.replace(holding=ROD))
 
     def worlds_at(t):
         return blocked if t >= 0.3 * duration else free
@@ -155,7 +157,7 @@ def test_a_robot_held_back_is_followed_from_where_it_is_measured(tasks_robot):
     worlds = device.upload([bp.World()])
     first = sweep(tasks_robot, device)
     duration = first.duration
-    follower = bp.Follower(tasks_robot, 0, first, 0.0)
+    follower = bp.Follower(tasks_robot, 0, first, 0.0, REPLAN)
     t = 0.4 * duration
     # A servo a little short of its command: the trajectory goes on as it was.
     commanded = first.at(t)
@@ -181,7 +183,7 @@ def test_a_motion_too_near_its_end_to_stop_names_what_it_collides_with(tasks_rob
         # sooner than any stop would, so it runs to its end, into the box.
         first = bp.Trajectory(tasks_robot, sweep(tasks_robot, device).control_points, 1.0)
         duration = first.duration
-        follower = bp.Follower(tasks_robot, 0, first, 0.0)
+        follower = bp.Follower(tasks_robot, 0, first, 0.0, REPLAN)
         worlds = device.upload([bp.World([box_at(tasks_robot, first, duration)])])
         status = follower.tick(device, worlds, duration - 0.2).status
         assert isinstance(status, bp.FollowStatus.Collides), (device, status)
@@ -190,34 +192,6 @@ def test_a_motion_too_near_its_end_to_stop_names_what_it_collides_with(tasks_rob
         assert status.contacts, status
         for c in status.contacts:
             assert isinstance(c, bp.Contact.World) and c.obstacle == 0 and c.distance <= 0, c
-
-
-def test_a_detour_takes_up_its_then_from_rest(tasks_robot):
-    device = bp.Device.cpu(tasks_robot)
-    free = device.upload([bp.World()])
-    first = sweep(tasks_robot, device)
-    duration = first.duration
-    back = bp.plan(device, free, [bp.PlanProblem(0, first.end, tasks_robot.default_q)]).best(0)
-    then = bp.Trajectory(tasks_robot, back, 0.5)
-    boxed = device.upload([bp.World([box_at(tasks_robot, first, 0.6 * duration)])])
-    options = bp.FollowerOptions(detour=bp.Detour(0.0, duration, then))
-    follower = bp.Follower(tasks_robot, 0, first, 0.0, options)
-    ticks = follow(
-        follower,
-        device,
-        lambda t: boxed if t >= 0.3 * duration else free,
-        duration + then.duration,
-    )
-    statuses = [tick.status for _, tick in ticks]
-    kinds = [type(s).__name__ for s in statuses]
-    runs = [k for i, k in enumerate(kinds) if i == 0 or k != kinds[i - 1]]
-    assert runs == ["Following", "Replanned", "Following", "Resumed", "Following", "Arrived"], runs
-    resumes = [(t, tick.status) for t, tick in ticks]
-    at, resumed = next((t, s) for t, s in resumes if isinstance(s, bp.FollowStatus.Resumed))
-    assert np.array_equal(resumed.trajectory.control_points, then.control_points)
-    assert abs(resumed.at - at) < 1e-6, "it takes over at once, without a lead"
-    assert np.array_equal(follower.trajectory.control_points, then.control_points)
-    assert follower.began == resumed.at
 
 
 def servo_until(device, worlds, start, target, steps, options=None):
@@ -345,18 +319,14 @@ def fields(cls) -> set[str]:
     return {n for n, v in vars(cls).items() if type(v).__name__ == "getset_descriptor"}
 
 
-def test_live_options_round_trip_every_field(tasks_robot):
-    device = bp.Device.cpu(tasks_robot)
-    trajectory = sweep(tasks_robot, device)
+def test_live_options_round_trip_every_field():
     follower = bp.FollowerOptions()
     assert (follower.budget, follower.lead, follower.check_every) == (0.05, 0.0, 0.02)
-    assert (follower.tolerance, follower.replan) == (0.2, True)
-    assert (follower.constraints, follower.holding, follower.detour) == ((), None, None)
+    assert (follower.tolerance, follower.keeps) == (0.2, bp.Keeps.Path)
+    assert (follower.constraints, follower.holding) == ((), None)
     servo = bp.ServoOptions()
     assert (servo.hand, servo.dt, servo.gain, servo.linear, servo.angular) == (0, 0.01, 4, 0.1, 0.5)
     assert (servo.slow_within, servo.halt_within, servo.damping) == (0.02, 0.002, 0.05)
-    detour = bp.Detour(0.5, 1.0, trajectory)
-    assert (detour.from_, detour.until) == (0.5, 1.0)
     changes = {
         bp.FollowerOptions: {
             "budget": 0.1,
@@ -366,8 +336,7 @@ def test_live_options_round_trip_every_field(tasks_robot):
             "constraints": (bp.HandConstraint(0, bp.Pose(), tilt=0.2),),
             "holding": ROD,
             "tolerance": 0.3,
-            "replan": False,
-            "detour": detour,
+            "keeps": bp.Keeps.Goal,
         },
         bp.ServoOptions: {
             "hand": 1,
@@ -379,21 +348,15 @@ def test_live_options_round_trip_every_field(tasks_robot):
             "halt_within": 0.004,
             "damping": 0.1,
         },
-        bp.Detour: {
-            "from_": 0.25,
-            "until": 0.75,
-            "then": bp.Trajectory(tasks_robot, trajectory.control_points, 0.25),
-        },
     }
-    values = {bp.FollowerOptions: follower, bp.ServoOptions: servo, bp.Detour: detour}
+    values = {bp.FollowerOptions: follower, bp.ServoOptions: servo}
     for cls, fields_changed in changes.items():
         assert set(fields_changed) == fields(cls), cls
         for name, value in fields_changed.items():
             changed = values[cls].replace(**{name: value})
             assert repr(getattr(changed, name)) == repr(value), (cls, name)
             assert repr(getattr(values[cls], name)) != repr(value), "the original is unchanged"
-        if cls is not bp.Detour:
-            assert repr(cls(**fields_changed)) == repr(values[cls].replace(**fields_changed))
+        assert repr(cls(**fields_changed)) == repr(values[cls].replace(**fields_changed))
 
 
 def test_bad_live_inputs_are_input_errors(tasks_robot):
@@ -411,11 +374,6 @@ def test_bad_live_inputs_are_input_errors(tasks_robot):
         follower(tolerance=0.0)
     with pytest.raises(bp.InputError, match="resolution"):
         follower(plan=bp.PlanOptions(rrt=bp.RrtOptions(resolution=0.0)))
-    detour = bp.Detour(0.0, 0.5, trajectory)
-    with pytest.raises(bp.InputError, match="a detour needs replan on"):
-        follower(detour=detour, replan=False)
-    with pytest.raises(bp.InputError, match="a detour's window runs forward"):
-        follower(detour=detour.replace(from_=1.0))
     with pytest.raises(bp.InputError, match="a finite start time"):
         bp.Follower(tasks_robot, 0, trajectory, math.nan)
     ticked = follower()

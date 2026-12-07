@@ -16,6 +16,19 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   any policy code, and covers jointed fixtures (a stroke along the joint's `Screw`), tight fits of
   a held part, one link of a chain, who owns each collider, and where a failed rollout first left
   its plan.
+- **Breaking:** `FollowerOptions::replan` is now `keeps`, and a `Follower` keeps its trajectory's
+  path by default: it stops on the path where the rest of its motion collides, and holds a robot
+  measured past `tolerance` where it is (`Keeps::Path`, as `replan: false` did). `Keeps::Goal`, as
+  `replan: true` was, plans a new free-space motion to where the trajectory ends, which suits only
+  a trajectory from `plan`. In Python, `FollowerOptions(keeps=Keeps.Goal)`.
+
+### Removed
+
+- **Breaking:** `Detour`, with `FollowerOptions::detour` and `FollowStatus::Resumed`.
+  `rrt::connect`, `shortcut::shortcut`, `RrtProblem`, `RrtResult`, `RrtOptions::check`,
+  `ShortcutOptions::check` and the `rrt` and `shortcut` modules are no longer public: `plan` runs
+  the search and its shortcuts, `PlanOptions::check` checks their options, and `RrtOptions` and
+  `ShortcutOptions` stay at the crate root. In Python, `Detour` and the two `check` methods go.
 
 ## [0.18.0] - 2026-12-06
 

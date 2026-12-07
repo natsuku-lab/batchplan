@@ -1,6 +1,6 @@
-//! Hand constraints through `plan` and `rrt::connect`: a gripper carried upright past a pillar,
-//! kept inside a box, turned within a twist, beside an arm that waits; constrained plans the same
-//! alone and in a batch, on every device. GPU parts are skipped when no adapter is available unless
+//! Hand constraints through `plan`: a gripper carried upright past a pillar, kept inside a box,
+//! turned within a twist, beside an arm that waits; constrained plans the same alone and in a
+//! batch, on every device. GPU parts are skipped when no adapter is available unless
 //! `BATCHPLAN_REQUIRE_GPU=1`.
 
 #[path = "../examples/common/mod.rs"]

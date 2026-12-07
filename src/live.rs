@@ -2,12 +2,12 @@
 //! hand toward a target that moves ([`servo`]).
 //!
 //! A `Follower` checks the rest of its motion against the worlds it is given at every tick. When
-//! the rest collides, it plans again from the state the robot will be in once the planning time
-//! (and a lead, for a controller elsewhere) has passed, starting in motion, and switches to the new
-//! trajectory then; when no plan arrives in time, or the collision comes sooner than that, it stops
-//! on the path it is on ([`Trajectory::stop`]), naming what it stops for, checks the stop too, and
-//! reports itself blocked at rest. One that keeps its path, as along a tool path, stops without
-//! planning; one that holds an object checks and plans with it in the hand. `servo` takes one
+//! the rest collides, it stops on the path it is on ([`Trajectory::stop`]), naming what it stops
+//! for, checks the stop too, and reports itself blocked at rest. One that replans, for a trajectory
+//! from `plan`, first plans again from the state the robot will be in once the planning time (and
+//! a lead, for a controller elsewhere) has passed, starting in motion, and switches to the new
+//! trajectory then; it stops where no plan arrives in time or the collision comes sooner than
+//! that. One that holds an object checks and plans with it in the hand. `servo` takes one
 //! control step toward a hand pose: damped least squares on the hand's Jacobian, within the
 //! joints' velocity, acceleration and jerk limits, slowed and then braked to rest where braking
 //! from the state it commands would bring the robot too close to an obstacle, and braking each
@@ -36,14 +36,13 @@ use crate::types::{Pose, StartMotion};
 #[derive(Clone, Debug)]
 pub struct FollowerOptions {
     /// The time a replan may take (seconds): 50 ms. It starts from where the robot will be once
-    /// this and `lead` have passed, or with a [`Detour`], no sooner than its window opens.
+    /// this and `lead` have passed.
     pub budget: f32,
     /// The time a replan has after its budget to reach the robot before it takes over (seconds): 0,
     /// for a controller in the same process. A controller elsewhere, sent each replan as
     /// [`FollowStatus::Replanned`] hands it over, needs about as long as sending takes. Only
-    /// replans and the start of a detour's `then` ([`FollowStatus::Resumed`]) wait for it: a stop,
-    /// a re-anchor and a collision take effect at the tick that reports them, and each drops a
-    /// replan sent before. On `Stopping`, `Collides` or `Blocked`
+    /// replans wait for it: a stop, a re-anchor and a collision take effect at the tick that
+    /// reports them, and each drops a replan sent before. On `Stopping`, `Collides` or `Blocked`
     /// such a controller stops the robot itself; on `Reanchored` it takes up
     /// [`Follower::trajectory`] from [`Follower::began`] as soon as it can.
     pub lead: f32,
@@ -65,44 +64,35 @@ pub struct FollowerOptions {
     /// ([`Held::also`]), replans keep each at its grasp, as under `constraints` that pin them.
     pub holding: Option<Held>,
     /// How far a joint of the measured state a tick is given may be from where the trajectory has
-    /// it at that tick (radians, or meters for a prismatic joint) before the follower plans again
-    /// from the measured state, or holds the robot there without `replan`: 0.2. Set it above how
-    /// far the robot lags its commands at speed. Within it, as a servo settles short under load,
-    /// plans continue from the trajectory's own states, so commands do not step.
+    /// it at that tick (radians, or meters for a prismatic joint) before the follower holds the
+    /// robot there, or with [`Keeps::Goal`] plans again from the measured state: 0.2. Set it above
+    /// how far the robot lags its commands at speed. Within it, as a servo settles short under
+    /// load, plans continue from the trajectory's own states, so commands do not step.
     pub tolerance: f32,
-    /// Whether it plans a new motion to the goal where the rest of its motion collides or the
-    /// robot is measured past `tolerance`: on. Off, it keeps the trajectory's path, as a motion
-    /// along a tool path ([`crate::follow`]) must, which a replan would leave: where the rest
-    /// collides, it stops on the path ([`FollowStatus::Stopping`]), and past `tolerance` it holds
-    /// the robot where it is measured ([`FollowStatus::Blocked`]). `budget`, `lead`, `plan` and
-    /// `constraints` shape replans only.
-    pub replan: bool,
-    /// Where the path may change, for a trajectory that joins a motion whose path may change to
-    /// one whose path must not ([`crate::join()`]): `None`, all of it, as `replan` says. With a
-    /// [`Detour`], the follower replans only where the rest of its motion collides within the
-    /// detour's window, or anywhere along a detour, takes the replan over no sooner than the
-    /// window opens, plans it to the first state of the detour's `then`, and takes up `then` from
-    /// rest there ([`FollowStatus::Resumed`]). Elsewhere, and along `then`, it keeps the path, as
-    /// without `replan`; a robot measured past `tolerance` is planned from likewise. It needs
-    /// `replan` on.
-    pub detour: Option<Detour>,
+    /// What it keeps where the rest of its motion collides or the robot is measured past
+    /// `tolerance`: [`Keeps::Path`].
+    pub keeps: Keeps,
 }
 
-/// A detour a [`Follower`] may take from a trajectory that joins a motion whose path may change
-/// with one whose path must not: a way joined into the straight move to a grasp, or a move away
-/// joined into the next way.
-#[derive(Clone, Debug)]
-pub struct Detour {
-    /// When the window opens, on the trajectory's own clock (seconds): before it the path is
-    /// kept, as along a move away joined into what follows.
-    pub from: f32,
-    /// When it closes (seconds): from then on the path is kept, as along the move in a way is
-    /// joined into.
-    pub until: f32,
-    /// What follows a detour, from rest at its first state, its path kept: the motion whose path
-    /// must not change, as planned apart (a task's move in, without its transit). It must pass
-    /// [`Trajectory::check`], so it starts at rest.
-    pub then: Trajectory,
+/// What a [`Follower`] keeps where the rest of its motion collides, or the robot is measured past
+/// [`FollowerOptions::tolerance`]: the trajectory's path, or only its goal. `Path` is right for any
+/// trajectory; `Goal` only for one from [`crate::plan`], whose path was the planner's choice. A
+/// tool path ([`crate::follow`]) or a joined motion ([`crate::join()`]) must keep its path, as the
+/// hand's straight move to a grasp or away from it must, and the follower cannot tell where a
+/// trajectory came from: the caller says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Keeps {
+    /// The trajectory's path: it stops on it where the rest collides ([`FollowStatus::Stopping`]),
+    /// and holds the robot where it is measured past `tolerance` ([`FollowStatus::Blocked`]).
+    /// Right for any trajectory.
+    #[default]
+    Path,
+    /// The trajectory's goal: it plans a new free-space motion to where the trajectory ends, from
+    /// the path ([`FollowStatus::Replanned`]) or from where the robot is measured
+    /// ([`FollowStatus::Reanchored`]), and stops on the path where none is found in time. For a
+    /// trajectory from [`crate::plan`] only, as the new motion leaves the path. `budget`, `lead`,
+    /// `plan` and `constraints` shape these plans only.
+    Goal,
 }
 
 impl Default for FollowerOptions {
@@ -115,8 +105,7 @@ impl Default for FollowerOptions {
             constraints: vec![],
             holding: None,
             tolerance: 0.2,
-            replan: true,
-            detour: None,
+            keeps: Keeps::default(),
         }
     }
 }
@@ -138,8 +127,8 @@ pub enum FollowStatus {
         /// The new trajectory, which begins at `at`.
         trajectory: Trajectory,
     },
-    /// No way around in time, or none sought without [`FollowerOptions::replan`]: stopping on its
-    /// path, the stop clear.
+    /// No way around in time, or none sought ([`Keeps::Path`]): stopping on its path, the stop
+    /// clear.
     Stopping {
         /// What the rest of the motion collided with where it was first found to, which the stop
         /// is for, as [`Device::contacts`] lists it: nearest first, its obstacles numbered as in
@@ -156,15 +145,6 @@ pub enum FollowStatus {
         /// What it collides with then, as [`Device::contacts`] lists it, its obstacles numbered as
         /// in the worlds given to this tick; at a graze, as for [`FollowStatus::Stopping`].
         contacts: Vec<Contact>,
-    },
-    /// At rest at the end of a detour ([`FollowerOptions::detour`]): `trajectory`, the detour's
-    /// `then`, takes over at `at` (seconds, on the caller's clock), from rest, its path kept.
-    /// From then [`Follower::trajectory`] is it.
-    Resumed {
-        /// When `then` takes over.
-        at: f32,
-        /// The detour's `then`.
-        trajectory: Trajectory,
     },
     /// At the goal, at rest.
     Arrived,
@@ -191,7 +171,8 @@ pub struct Tick {
     pub status: FollowStatus,
 }
 
-/// Follows a trajectory and replans it as the world changes.
+/// Follows a trajectory as the world changes, stopping on its path, or replanning it, where the
+/// rest collides.
 #[derive(Clone, Debug)]
 pub struct Follower {
     robot: Robot,
@@ -204,27 +185,12 @@ pub struct Follower {
     stopping: bool,
     /// What the stop it is on is for.
     stopped_for: Vec<Contact>,
-    /// Where a follower with a detour is along it.
-    leg: Leg,
-    /// With a detour, where the robot left the trajectory it was given, on that trajectory's clock:
-    /// where a stop on its path comes to rest, or where a hold began. The detour's window is read
-    /// there from then on.
-    left: Option<f32>,
     /// A device holding what the follower holds, and the device it was made from
     /// (`Device::instance`): that of the last tick that checked the rest of the motion.
     holder: Option<(u64, Arc<Device>)>,
     o: FollowerOptions,
     /// What it holds as mass, where the robot keeps torque limits.
     carried: Option<Carried>,
-}
-
-/// Where a follower with a [`Detour`] is: on the trajectory it was given, on a detour toward
-/// `then`'s first state, or on `then`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Leg {
-    Joined,
-    Detouring,
-    Kept,
 }
 
 /// How far apart a GPU device's clearances and its CPU threads' may be (meters), as the parity
@@ -249,12 +215,11 @@ struct Stretch<'a> {
 
 impl Follower {
     /// Follows `trajectory` in world `world` of the worlds each tick is given, from time `now`
-    /// (seconds, on the caller's clock), toward where it ends, or with a detour, toward the start
-    /// of its `then` and along it. Plan options that [`crate::plan`] refuses are refused here,
-    /// before a replan would fail with the robot moving, and so, where it replans, are
-    /// constraints the goal of its replans breaks. Times are single precision: count them from a
-    /// recent origin, as the seconds since the loop started, since they hold a millisecond only
-    /// below about 16,000 s (4.5 h).
+    /// (seconds, on the caller's clock), toward where it ends. Plan options that [`crate::plan`]
+    /// refuses are refused here, before a replan would fail with the robot moving, and so, where
+    /// it replans, are constraints the goal of its replans breaks. Times are single precision:
+    /// count them from a recent origin, as the seconds since the loop started, since they hold a
+    /// millisecond only below about 16,000 s (4.5 h).
     pub fn try_new(
         robot: &Robot,
         world: u32,
@@ -296,34 +261,14 @@ impl Follower {
                 o.constraints = pinned;
             }
         }
-        let n = robot.dof();
         let points = &trajectory.control_points;
-        let mut goal = points[points.len() - trajectory.dof..].to_vec();
-        if let Some(detour) = &o.detour {
-            ensure_input!(o.replan, "a detour needs replan on");
-            let duration = trajectory.duration();
-            ensure_input!(
-                detour.from >= 0.0 && detour.from <= detour.until && detour.until <= duration,
-                "a detour's window runs forward within the trajectory's {duration} s, got {} s to {} s",
-                detour.from,
-                detour.until
-            );
-            detour
-                .then
-                .check(robot)
-                .map_err(|e| crate::error::input!("a detour's then: {e}"))?;
-            goal = detour.then.control_points[..n].to_vec();
-        }
+        let goal = points[points.len() - trajectory.dof..].to_vec();
         // A replan's goal must keep them, or planning refuses it with the robot moving.
-        if o.replan
+        if o.keeps == Keeps::Goal
             && let Some(why) = constraint::breach(robot, &o.constraints, &goal)
         {
-            let goal = match o.detour {
-                Some(_) => "the detour's then starts where it",
-                None => "the trajectory's goal",
-            };
             return Err(crate::error::input!(
-                "{goal} breaks the follower's constraints: {why}"
+                "the trajectory's goal breaks the follower's constraints: {why}"
             ));
         }
         Ok(Self {
@@ -335,8 +280,6 @@ impl Follower {
             next: None,
             stopping: false,
             stopped_for: vec![],
-            leg: Leg::Joined,
-            left: None,
             holder: None,
             carried: match &o.holding {
                 Some(held) => held.carried(robot)?,
@@ -362,9 +305,9 @@ impl Follower {
     /// First, when the measured state is farther from the trajectory than the tolerance, a new
     /// trajectory from it ([`FollowStatus::Reanchored`]), or a hold there where it does not
     /// replan; then, when the rest of the motion collides in `worlds`, a replan from the state the
-    /// robot will be in at `now + budget + lead` (with a [`Detour`], no sooner than its window
-    /// opens), or a controlled stop when none is found in time, the collision comes sooner or it
-    /// does not replan. A tick that replans takes as long as the plan does, up to `budget`.
+    /// robot will be in at `now + budget + lead`, or a controlled stop when none is found in time,
+    /// the collision comes sooner or it does not replan. A tick that replans takes as long as the
+    /// plan does, up to `budget`.
     /// `now` is on the clock [`Follower::try_new`] was given: single precision, so count it from a
     /// recent origin.
     pub fn tick(
@@ -387,9 +330,6 @@ impl Follower {
             let (trajectory, at) = self.next.take().expect("a replan to take over");
             self.trajectory = trajectory;
             self.began = at;
-            if self.o.detour.is_some() {
-                self.leg = Leg::Detouring;
-            }
         }
         let duration = self.trajectory.duration();
         let t = (now - self.began).max(0.0);
@@ -412,21 +352,6 @@ impl Follower {
             }
         }
         if t >= duration {
-            if !self.stopping
-                && self.leg == Leg::Detouring
-                && let Some(detour) = &self.o.detour
-            {
-                // At rest where `then` starts: it takes over from rest.
-                self.trajectory = detour.then.clone();
-                self.began = now + self.o.lead;
-                self.leg = Leg::Kept;
-                self.trajectory.at(0.0, &mut state);
-                let status = FollowStatus::Resumed {
-                    at: self.began,
-                    trajectory: self.trajectory.clone(),
-                };
-                return Ok(Tick { state, status });
-            }
             let status = if self.stopping {
                 FollowStatus::Blocked
             } else {
@@ -491,26 +416,17 @@ impl Follower {
                 }
             }
         }
-        let soonest = t + self.o.budget + self.o.lead;
-        // Whether it may replan, and from when: everywhere as `replan` says; with a detour, for a
-        // collision within its window and from no sooner than it opens, or anywhere along the
-        // detour, and nowhere along `then`.
-        let (may, start) = match (&self.o.detour, self.leg) {
-            (None, _) | (Some(_), Leg::Detouring) => (self.o.replan, soonest),
-            (Some(detour), Leg::Joined) => {
-                let start = soonest.max(detour.from);
-                let at = hit.at - self.began;
-                let within = detour.from <= at && at <= detour.until;
-                (within, start)
-            }
-            (Some(_), Leg::Kept) => (false, soonest),
-        };
+        let start = t + self.o.budget + self.o.lead;
         let mut from = JointState::new(n);
         self.trajectory.at(start.min(duration), &mut from);
         // Between the states its plan was checked at, the trajectory may stray past a bound.
-        let keeps =
+        let inside =
             || constraint::breach(&self.robot, &self.o.constraints, &from.position).is_none();
-        if may && self.began + start < hit.at && start < duration && keeps() {
+        if self.o.keeps == Keeps::Goal
+            && self.began + start < hit.at
+            && start < duration
+            && inside()
+        {
             let motion = StartMotion {
                 velocity: from.velocity.clone(),
                 acceleration: from.acceleration.clone(),
@@ -561,10 +477,6 @@ impl Follower {
                 status: hit.collides(),
             });
         };
-        if self.o.detour.is_some() && self.leg == Leg::Joined {
-            let rests = self.trajectory.time_where_stopped(&stop);
-            self.left.get_or_insert(rests);
-        }
         self.trajectory = stop;
         self.began = now;
         self.stopping = true;
@@ -615,18 +527,10 @@ impl Follower {
             velocity,
             acceleration: vec![0.0; n],
         };
-        // As where the rest of the motion collides: with a detour, within its window or along
-        // the detour, and not along `then`. Off the trajectory it was given, where it left it.
-        let t = self.left.unwrap_or(now - self.began);
-        let may = match (&self.o.detour, self.leg) {
-            (None, _) | (Some(_), Leg::Detouring) => self.o.replan,
-            (Some(detour), Leg::Joined) => detour.from <= t && t <= detour.until,
-            (Some(_), Leg::Kept) => false,
-        };
         self.next = None;
         self.began = now;
-        let keeps = constraint::breach(&self.robot, &self.o.constraints, &position).is_none();
-        let planned = if may && keeps {
+        let inside = constraint::breach(&self.robot, &self.o.constraints, &position).is_none();
+        let planned = if self.o.keeps == Keeps::Goal && inside {
             let problem = PlanProblem {
                 world: self.world,
                 start: position.clone(),
@@ -664,9 +568,6 @@ impl Follower {
         if let Some(trajectory) = planned {
             self.trajectory = trajectory;
             self.stopping = false;
-            if self.o.detour.is_some() {
-                self.leg = Leg::Detouring;
-            }
             self.trajectory.at(0.0, &mut state);
             return Ok(Tick {
                 state,
@@ -674,9 +575,6 @@ impl Follower {
             });
         }
         // Held where it is: a motion that does not move, at the measured position.
-        if self.o.detour.is_some() && self.leg == Leg::Joined {
-            self.left.get_or_insert(t);
-        }
         let still: Vec<f32> = position.iter().copied().cycle().take(7 * n).collect();
         self.trajectory = Trajectory::capped(&self.robot, &still, 1.0, &[], self.carried.as_ref())?;
         self.stopping = true;
