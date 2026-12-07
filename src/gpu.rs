@@ -2096,14 +2096,12 @@ impl GridKernels {
                 info.name, info.backend
             ))
         };
-        let module = scoped(device, || {
+        let module = scoped_module(device, info, "the grid kernels", || {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("grids"),
                 source: wgpu::ShaderSource::Wgsl(source.into()),
             })
-        });
-        // The module's own failures first: every pipeline would repeat them.
-        let module = module.map_err(cannot)?;
+        })?;
         let entry = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -2956,9 +2954,8 @@ fn compile_module(
     shape: (usize, usize, usize),
 ) -> Result<wgpu::ShaderModule> {
     let source = module_source(robot_source, shape);
-    // The module's and the layouts' validation failures become errors, not panics; each
-    // pipeline reports its own (`pipeline`).
-    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    // The module's validation and internal failures become errors with compiler messages, not
+    // panics; each pipeline reports its own (`pipeline`).
     let descriptor = wgpu::ShaderModuleDescriptor {
         label: Some("batchplan kernels"),
         source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -2970,37 +2967,35 @@ fn compile_module(
         force_loop_bounding: false,
         ..wgpu::ShaderRuntimeChecks::checked()
     };
-    #[expect(
-        unsafe_code,
-        reason = "wgpu builds shaders without its loop counters only for callers who vouch for them"
-    )]
-    // SAFETY: what is given up is naga's loop counters alone, which guard against loops that never
-    // end; these kernels have none (`kernel_loops_are_counted`). Each loop is a `for` over a `u32`
-    // whose body leaves the counter alone and whose step is `++`, `+= LANES` (1 or 8) or `+=
-    // WORKGROUP` (64) up to a bound, or `>>= 1u` down to zero. The bounds are constants of the
-    // robot (MAX_DOF, DOF4, MAX_DEPTH, STAGED, STAGES, HANDS, STACK, LINE_STEPS, MAX_HISTORY) or counts the
-    // host sets and checks before a dispatch: joints, spheres, pairs and obstacles of buffers this
-    // backend sized (`RobotBuffers`, `upload_worlds`); items within `u32` (`device::fits_batch`);
-    // shapes (`Device::check_batch`); at least 7 control points (`Device::trajopt`,
-    // `PlanOptions::check`, so `P.points - 3u` and `- 6u` do not wrap), at least one sample per
-    // span and 1 to MAX_HISTORY steps of history (`PlanOptions::check`), which `lbfgs_direction`
-    // keeps its count within; IK steps per pass up to `IK_MOST_STEPS`. A step of one ends at any
-    // bound, so those to counts read at run time (a robot's link pairs past those written out, a
-    // link's spatial clusters, a path's constraints, `P.per_target`, `P.samples`) need no more
-    // than being `u32`. A loop that steps by a stride ends only where its bound stays a stride
-    // below where the counter wraps: those over spheres, flat pair ranges (`span.x + span.y`) and
-    // cluster slices (`b_end`, bounded by `first_b + nb`) go to ranges of buffers this backend
-    // sized, and those over a path's samples and control
-    // points to products no larger than the path's optimizer state, which `Device::trajopt` keeps
-    // within half of `u32` (`trajopt::path_state`).
-    let module = unsafe { device.create_shader_module_trusted(descriptor, checks) };
-    if let Some(e) = pollster::block_on(scope.pop()) {
-        return Err(Error::Gpu(format!(
-            "{} ({:?}) cannot build the kernels: {e}",
-            info.name, info.backend
-        )));
-    }
-    Ok(module)
+    scoped_module(device, info, "the kernels", || {
+        #[expect(
+            unsafe_code,
+            reason = "wgpu builds shaders without its loop counters only for callers who vouch for them"
+        )]
+        // SAFETY: what is given up is naga's loop counters alone, which guard against loops that
+        // never end; these kernels have none (`kernel_loops_are_counted`). Each loop is a `for`
+        // over a `u32` whose body leaves the counter alone and whose step is `++`, `+= LANES` (1
+        // or 8) or `+= WORKGROUP` (64) up to a bound, or `>>= 1u` down to zero. The bounds are
+        // constants of the robot (MAX_DOF, DOF4, MAX_DEPTH, STAGED, STAGES, HANDS, STACK,
+        // LINE_STEPS, MAX_HISTORY) or counts the host sets and checks before a dispatch: joints,
+        // spheres, pairs and obstacles of buffers this backend sized (`RobotBuffers`,
+        // `upload_worlds`); items within `u32` (`device::fits_batch`); shapes
+        // (`Device::check_batch`); at least 7 control points (`Device::trajopt`,
+        // `PlanOptions::check`, so `P.points - 3u` and `- 6u` do not wrap), at least one sample
+        // per span and 1 to MAX_HISTORY steps of history (`PlanOptions::check`), which
+        // `lbfgs_direction` keeps its count within; IK steps per pass up to `IK_MOST_STEPS`. A
+        // step of one ends at any bound, so those to counts read at run time (a robot's link pairs
+        // past those written out, a link's spatial clusters, a path's constraints, `P.per_target`,
+        // `P.samples`) need no more than being `u32`. A loop that steps by a stride ends only
+        // where its bound stays a stride below where the counter wraps: those over spheres, flat
+        // pair ranges (`span.x + span.y`) and cluster slices (`b_end`, bounded by `first_b + nb`)
+        // go to ranges of buffers this backend sized, and those over a path's samples and control
+        // points to products no larger than the path's optimizer state, which `Device::trajopt`
+        // keeps within half of `u32` (`trajopt::path_state`).
+        unsafe {
+            device.create_shader_module_trusted(descriptor, checks)
+        }
+    })
 }
 
 /// A robot's module from its robot-specific source, and its pipelines: those for distance grids
@@ -3217,6 +3212,7 @@ impl GpuBackend {
             experimental_features: wgpu::ExperimentalFeatures::default(),
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
+            default_queue: wgpu::QueueDescriptor { label: None },
         }))
         .map_err(|e| Error::Gpu(format!("requesting GPU device: {e}")))?;
 
@@ -3538,16 +3534,27 @@ impl GpuBackend {
         })
     }
 
-    fn submit_pass(&self, f: impl FnOnce(&mut wgpu::ComputePass)) {
+    /// Submits `command` to the GPU, returning an error if the device was lost before submission
+    /// so callers never wait on or read back work that did not run.
+    fn submit(&self, command: wgpu::CommandBuffer) -> Result<()> {
+        self.queue.submit([command]).map(|_| ()).ok_or_else(|| {
+            Error::Gpu(format!(
+                "{} ({:?}) lost the device; the work was not submitted",
+                self.info.name, self.info.backend
+            ))
+        })
+    }
+
+    fn submit_pass(&self, f: impl FnOnce(&mut wgpu::ComputePass)) -> Result<()> {
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
             f(&mut pass);
         }
-        self.queue.submit([enc.finish()]);
+        self.submit(enc.finish())
     }
 
-    /// Blocks until the GPU has finished all submitted work.
+    /// Blocks until the GPU has finished everything submitted so far.
     fn wait(&self) -> Result<()> {
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
@@ -3585,7 +3592,7 @@ impl GpuBackend {
             enc.copy_buffer_to_buffer(buf, 0, &staging, offset, len as u64 * size);
             offset += len as u64 * size;
         }
-        self.queue.submit([enc.finish()]);
+        self.submit(enc.finish())?;
         let (tx, rx) = std::sync::mpsc::channel();
         staging
             .slice(..bytes)
@@ -3657,7 +3664,7 @@ impl GpuBackend {
             pass.set_pipeline(kernel(checks.collision(lanes)));
             pass.set_bind_group(0, &bg, &[]);
             dispatch(pass, items * lanes as usize);
-        });
+        })?;
         let res = self.read(&out, items * stride)?;
         if self.uses_frames() {
             self.give_back([aux]);
@@ -3957,7 +3964,7 @@ impl Backend for GpuBackend {
             }
         };
         steps.extend(transform_steps(kernels, grid, &params));
-        self.run_grid(kernels, &bindings, &steps);
+        self.run_grid(kernels, &bindings, &steps)?;
         // The table is built while the transform runs.
         let table = sdf::finishing_table(grid.voxel, grid.diagonal());
         self.queue
@@ -3966,7 +3973,7 @@ impl Backend for GpuBackend {
             kernels,
             &bindings,
             &[(&kernels.finish, params, points.div_ceil(2))],
-        );
+        )?;
         let words: Vec<u32> = self.read(bindings[4], points.div_ceil(2))?;
         let values = &bytemuck::cast_slice::<u32, u16>(&words)[..points];
         // A grid of one kind: `finish` says so, and which, in every value.
@@ -4042,7 +4049,7 @@ impl Backend for GpuBackend {
         self.queue.write_buffer(bindings[8], 0, &words);
         let mut enc = self.device.create_command_encoder(&Default::default());
         enc.clear_buffer(bindings[2], 0, None);
-        self.queue.submit([enc.finish()]);
+        self.submit(enc.finish())?;
         let params = GpuGridParams {
             map: 1,
             ..grid_params(grid, Some(image), robot, Occlusion::Free)
@@ -4051,7 +4058,7 @@ impl Backend for GpuBackend {
             (&kernels.depth_hits, params, image.depth.len()),
             (update, params, grid.points().div_ceil(4)),
         ];
-        self.run_grid(kernels, &bindings, &steps);
+        self.run_grid(kernels, &bindings, &steps)?;
         let words: Vec<u32> = self.read(bindings[8], grid.points().div_ceil(4))?;
         log_odds.copy_from_slice(&bytemuck::cast_slice::<u32, i8>(&words)[..log_odds.len()]);
         Ok(())
@@ -4095,13 +4102,13 @@ impl GpuBackend {
         }
     }
 
-    /// Runs each `(kernel, params, invocations)` step in order, then waits.
+    /// Runs each `(kernel, params, invocations)` step in order.
     fn run_grid(
         &self,
         kernels: &GridKernels,
         bindings: &[&wgpu::Buffer; 10],
         steps: &[(&wgpu::ComputePipeline, GpuGridParams, usize)],
-    ) {
+    ) -> Result<()> {
         let groups: Vec<_> = steps
             .iter()
             .map(|(_, params, _)| {
@@ -4127,7 +4134,8 @@ impl GpuBackend {
                 pass.set_bind_group(0, group, &[]);
                 dispatch(pass, *invocations);
             }
-        });
+        })?;
+        Ok(())
     }
 
     fn uniform_of<T: Pod>(&self, value: &T) -> wgpu::Buffer {
@@ -4467,7 +4475,8 @@ impl GpuBackend {
                          lanes: u32,
                          configurations: usize,
                          steps: u32,
-                         after: Option<&wgpu::BindGroup>| {
+                         after: Option<&wgpu::BindGroup>|
+         -> Result<()> {
             let most = (budget / configurations) as u32;
             let most = most.clamp(IK_ITERS_PER_SUBMIT, IK_MOST_STEPS);
             let mut left = steps;
@@ -4478,7 +4487,7 @@ impl GpuBackend {
                     && (open.0 + work > budget || open.1 + params.iterations > IK_MOST_STEPS)
                 {
                     let next = self.device.create_command_encoder(&Default::default());
-                    self.queue.submit([std::mem::replace(enc, next).finish()]);
+                    self.submit(std::mem::replace(enc, next).finish())?;
                     open = (0, 0);
                 }
                 let bg = bind(params, &q_buf, &held_buf, &out);
@@ -4516,6 +4525,7 @@ impl GpuBackend {
                     break;
                 }
             }
+            Ok(())
         };
         // The clearances of the call's `configurations` (`chosen`, as above), from the
         // configurations already on the GPU, at `lanes` lanes each.
@@ -4533,7 +4543,7 @@ impl GpuBackend {
                 dispatch(&mut pass, configurations * lanes as usize);
             };
         if all_frozen {
-            stage(&mut enc, &mut params, 1, items, 0, None);
+            stage(&mut enc, &mut params, 1, items, 0, None)?;
             if has_spheres {
                 clearances(&mut enc, items, 0, lanes_for(items));
             }
@@ -4545,7 +4555,7 @@ impl GpuBackend {
                 active,
                 o.iterations,
                 frozen_bg.as_ref(),
-            );
+            )?;
             if has_spheres {
                 clearances(&mut enc, items, 0, lanes_for(items));
             }
@@ -4564,7 +4574,7 @@ impl GpuBackend {
                 active,
                 o.screening,
                 frozen_bg.as_ref(),
-            );
+            )?;
             if pushes {
                 clearances(&mut enc, items, 0, lanes_for(items));
             }
@@ -4603,7 +4613,7 @@ impl GpuBackend {
                 slots,
                 o.iterations - o.screening,
                 None,
-            );
+            )?;
             if has_spheres {
                 if pushes {
                     clearances(&mut enc, slots, chosen, lanes_for(full_slots));
@@ -4752,7 +4762,7 @@ impl GpuBackend {
                     dispatch_groups(&mut pass, items);
                 }
             }
-            self.queue.submit([enc.finish()]);
+            self.submit(enc.finish())?;
             k = end;
             // Waiting for the GPU is only needed to keep a deadline.
             if let Some(d) = deadline {
@@ -4891,6 +4901,38 @@ fn scoped<T>(
     }
 }
 
+/// Builds a shader module with `build`, turning validation and internal wgpu errors into
+/// `Error::Gpu` with the module's compilation messages included (wgpu leaves source diagnostics
+/// out of `create_shader_module`'s validation error).
+fn scoped_module(
+    device: &wgpu::Device,
+    info: &wgpu::AdapterInfo,
+    what: &str,
+    build: impl FnOnce() -> wgpu::ShaderModule,
+) -> Result<wgpu::ShaderModule> {
+    let mut module = None;
+    let error = scoped(device, || module = Some(build())).err();
+    let module = module.expect("scoped runs `build` once");
+    let Some(error) = error else {
+        return Ok(module);
+    };
+    let details = pollster::block_on(module.get_compilation_info());
+    let messages: Vec<&str> = details
+        .messages
+        .iter()
+        .map(|m| m.message.as_str())
+        .collect();
+    let detail = if messages.is_empty() {
+        String::new()
+    } else {
+        format!("\n{}", messages.join("\n"))
+    };
+    Err(Error::Gpu(format!(
+        "{} ({:?}) cannot build {what}: {error}{detail}",
+        info.name, info.backend
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5000,6 +5042,22 @@ mod tests {
         assert!(
             wide[0].is_err() || gpu.info.backend != wgpu::Backend::Metal,
             "Metal refuses the function, which is an error and no panic"
+        );
+
+        // A shader module that fails WGSL compilation carries the compiler's own diagnostic
+        // (from `ShaderModule::get_compilation_info`), not only wgpu's bare stub.
+        let bad = scoped_module(device, &gpu.info, "a test shader", || {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("bad"),
+                source: wgpu::ShaderSource::Wgsl("const bad_value: u32 = 1.5;".into()),
+            })
+        });
+        let message = bad
+            .expect_err("type mismatch fails shader compilation")
+            .to_string();
+        assert!(
+            message.contains("bad_value"),
+            "shader error must include compilation diagnostics: {message}"
         );
     }
 
@@ -5604,6 +5662,7 @@ fn f() {
             experimental_features: wgpu::ExperimentalFeatures::default(),
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
+            default_queue: wgpu::QueueDescriptor { label: None },
         }))
         .expect("tight-limit GPU device");
         let built = Arc::default();
