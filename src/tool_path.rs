@@ -393,59 +393,26 @@ fn check(robot: &Robot, worlds: &Worlds, paths: &[ToolPath], o: &ToolPathOptions
     let n = robot.dof();
     o.check()?;
     for (i, p) in paths.iter().enumerate() {
-        ensure_input!(
-            p.start.len() == n,
-            "path {i}: a start of {} joints, not {n}",
-            p.start.len()
-        );
-        ensure_input!(
-            robot.within(&p.start),
-            "path {i}: the start {:?} leaves the joint limits",
-            p.start
-        );
-        ensure_input!(
-            p.hand.0 < robot.hands(),
-            "path {i}: hand {} of {}",
-            p.hand.0,
-            robot.hands()
-        );
-        ensure_input!(
-            p.world.0 < worlds.len(),
-            "path {i}: world {} of {}",
-            p.world.0,
-            worlds.len()
-        );
+        robot.check_hand(p.hand, format_args!("path {i}: "))?;
+        worlds.check(p.world, format_args!("path {i}"))?;
         ensure_input!(!p.waypoints.is_empty(), "path {i} has no waypoints");
         if let Some(&j) = p.hold.iter().find(|&&j| j >= n) {
             return Err(crate::error::input!(
                 "path {i}: holds joint {j} of a robot with {n}"
             ));
         }
-        ensure_input!(
-            p.start.iter().all(|v| v.is_finite()),
-            "path {i} start is not finite"
-        );
-        if let Some(pose) = p.waypoints.iter().find(|w| !w.is_unit()) {
-            return Err(crate::error::input!(
-                "path {i}: waypoint must be finite with a unit rotation, got {pose:?}"
-            ));
+
+        for pose in &p.waypoints {
+            pose.check(format_args!("path {i}: waypoint"))?;
         }
         if let Some(off) = &p.tool_offset {
-            ensure_input!(
-                off.is_unit(),
-                "path {i}: tool_offset must be finite with a unit rotation, got {off:?}"
-            );
+            off.check(format_args!("path {i}: tool_offset"))?;
         }
         if let Some(tol) = &p.tolerance {
             tol.check(&format!("path {i}"))?;
         }
         for (k, hp) in p.also.iter().enumerate() {
-            ensure_input!(
-                hp.hand.0 < robot.hands(),
-                "path {i}: also[{k}] names hand {} of {}",
-                hp.hand.0,
-                robot.hands()
-            );
+            robot.check_hand(hp.hand, format_args!("path {i}: also[{k}] names "))?;
             ensure_input!(
                 hp.hand != p.hand && p.also[..k].iter().all(|other| other.hand != hp.hand),
                 "path {i}: also[{k}] repeats hand {}",
@@ -457,16 +424,11 @@ fn check(robot: &Robot, worlds: &Worlds, paths: &[ToolPath], o: &ToolPathOptions
                 hp.waypoints.len(),
                 p.waypoints.len()
             );
-            if let Some(pose) = hp.waypoints.iter().find(|w| !w.is_unit()) {
-                return Err(crate::error::input!(
-                    "path {i}: also[{k}] waypoint must be finite with a unit rotation, got {pose:?}"
-                ));
+            for pose in &hp.waypoints {
+                pose.check(format_args!("path {i}: also[{k}] waypoint"))?;
             }
             if let Some(off) = &hp.tool_offset {
-                ensure_input!(
-                    off.is_unit(),
-                    "path {i}: also[{k}] tool_offset must be finite with a unit rotation, got {off:?}"
-                );
+                off.check(format_args!("path {i}: also[{k}] tool_offset"))?;
             }
             if let Some(tol) = &hp.tolerance {
                 tol.check(&format!("path {i}: also[{k}]"))?;
@@ -476,13 +438,12 @@ fn check(robot: &Robot, worlds: &Worlds, paths: &[ToolPath], o: &ToolPathOptions
         for held in &p.holding {
             held.check_moved_by(robot, p.hand, &p.hold, &format!("path {i}"))?;
             for (k, hp) in p.also.iter().enumerate() {
-                if !held.also.is_empty() && held.hands().any(|(h, _)| h == hp.hand) {
-                    return Err(crate::error::input!(
-                        "path {i}: also[{k}] names hand {}, which holds the object together with \
+                ensure_input!(
+                    held.also.is_empty() || !held.hands().any(|(h, _)| h == hp.hand),
+                    "path {i}: also[{k}] names hand {}, which holds the object together with \
                          another hand (lead with one of the holding hands instead)",
-                        hp.hand.0
-                    ));
-                }
+                    hp.hand.0
+                );
                 held.check_moved_by(robot, hp.hand, &p.hold, &format!("path {i}: also[{k}]"))?;
             }
             if let Some(off) = held.off_its_grasps(robot, &p.start) {

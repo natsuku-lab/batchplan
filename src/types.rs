@@ -24,6 +24,10 @@ pub struct WorldId(pub usize);
 #[serde(transparent)]
 pub struct ObstacleId(pub usize);
 
+pub(crate) fn unit_rotation(rotation: Quat) -> bool {
+    rotation.is_finite() && (rotation.length() - 1.0).abs() < 1e-3
+}
+
 impl fmt::Display for Hand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "hand {}", self.0)
@@ -95,9 +99,15 @@ impl Pose {
     /// accepts.
     #[must_use]
     pub fn is_unit(&self) -> bool {
-        self.position.is_finite()
-            && self.rotation.is_finite()
-            && (self.rotation.length() - 1.0).abs() < 1e-3
+        self.position.is_finite() && unit_rotation(self.rotation)
+    }
+
+    pub(crate) fn check(&self, what: impl fmt::Display) -> Result<()> {
+        ensure_input!(
+            self.is_unit(),
+            "{what} must be finite with a unit rotation, got {self:?}"
+        );
+        Ok(())
     }
 
     /// The pose with its rotation made unit ([`world::unit`]), for where it places geometry.
@@ -269,10 +279,7 @@ impl Screw {
     /// call that follows the path later checks first.
     pub(crate) fn count(&self, pose: Pose, angle: f32, precision: f32) -> Result<usize> {
         self.check()?;
-        ensure_input!(
-            pose.is_unit(),
-            "a pose carried by a screw must be finite with a unit rotation, got {pose:?}"
-        );
+        pose.check("a pose carried by a screw")?;
         ensure_input!(
             angle.is_finite(),
             "a screw turns by a finite angle, got {angle}"

@@ -218,12 +218,7 @@ impl Trajectory {
         carried: Option<&Carried>,
     ) -> Result<Self> {
         for speed in speeds {
-            ensure_input!(
-                speed.hand.0 < robot.hands(),
-                "hand {} does not exist: the robot has {}",
-                speed.hand.0,
-                robot.hands()
-            );
+            robot.check_hand(speed.hand, "a hand speed names ")?;
             ensure_input!(
                 speed.linear.is_none_or(|cap| cap.is_finite() && cap > 0.0)
                     && speed.angular.is_none_or(|cap| cap.is_finite() && cap > 0.0),
@@ -238,10 +233,7 @@ impl Trajectory {
                 );
             }
             if let Some(offset) = speed.tool_offset {
-                ensure_input!(
-                    offset.is_unit(),
-                    "a hand speed's tool_offset must be finite with a unit rotation, got {offset:?}"
-                );
+                offset.check("a hand speed's tool_offset")?;
             }
         }
         // Timed at full speed under caps raised by 1 / speed_scale, then slowed by speed_scale:

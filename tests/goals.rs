@@ -306,7 +306,10 @@ fn malformed_pose_goals_are_input_errors() {
     let nowhere = Pose::new(Vec3::NAN, Quat::IDENTITY);
     let problems = [PlanProblem::new(fine.start, nowhere)];
     let e = batchplan::plan(&device, &worlds, &problems, &PlanOptions::default()).unwrap_err();
-    assert!(e.to_string().contains("finite position"), "{e}");
+    assert!(
+        matches!(e, batchplan::Error::Input(ref s) if s.contains("goal pose") && s.contains("NaN")),
+        "{e}"
+    );
 }
 
 /// Two Pandas' joints, left and right interleaved: a start, and a configuration with the left arm

@@ -988,25 +988,20 @@ fn check(robot: &Robot, worlds: &Worlds, problems: &[IkProblem], o: &IkSettings)
             p.targets.len() == hands && p.targets.iter().any(Option::is_some),
             "IK problem {i}: needs a target, or None, for each of the robot's {hands} hands, and at least one target"
         );
-        ensure_input!(
-            p.world.0 < worlds.len(),
-            "IK problem {i} references world {} of {}",
-            p.world.0,
-            worlds.len()
-        );
-        ensure_input!(
-            p.targets.iter().flatten().all(Pose::is_unit),
-            "IK problem {i}: targets need a finite position and a unit-quaternion rotation"
-        );
+        worlds.check(p.world, format_args!("IK problem {i}"))?;
+        let poses = p.targets.iter().flatten();
+        for pose in poses {
+            pose.check(format_args!("IK problem {i}: target"))?;
+        }
         ensure_input!(
             p.tool_offsets.is_empty() || p.tool_offsets.len() == hands,
             "IK problem {i}: tool_offsets must be empty or have one entry per hand ({hands}), got {}",
             p.tool_offsets.len()
         );
-        ensure_input!(
-            p.tool_offsets.iter().flatten().all(Pose::is_unit),
-            "IK problem {i}: tool_offsets need a finite position and a unit-quaternion rotation"
-        );
+        let poses = p.tool_offsets.iter().flatten();
+        for pose in poses {
+            pose.check(format_args!("IK problem {i}: tool_offsets"))?;
+        }
         if let Some(seed) = &p.seed {
             ensure_input!(
                 seed.len() == n && seed.iter().all(|v| v.is_finite()),

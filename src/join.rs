@@ -92,12 +92,7 @@ pub fn join(device: &Device, worlds: &Worlds, sequences: &[Sequence]) -> Result<
     let robot = device.robot();
     let n = robot.dof();
     for (i, sequence) in sequences.iter().enumerate() {
-        ensure_input!(
-            sequence.world.0 < worlds.len(),
-            "sequence {i}: world {} of {}",
-            sequence.world.0,
-            worlds.len()
-        );
+        worlds.check(sequence.world, format_args!("sequence {i}"))?;
         ensure_input!(!sequence.paths.is_empty(), "sequence {i} has no paths");
         ensure_input!(
             sequence.blends.len() + 1 == sequence.paths.len(),

@@ -847,12 +847,7 @@ fn servo_with(
         target.position.is_finite() && target.rotation.is_finite(),
         "a finite target, got {target:?}"
     );
-    ensure_input!(
-        o.hand.0 < robot.hands(),
-        "hand {} of {}",
-        o.hand.0,
-        robot.hands()
-    );
+    robot.check_hand(o.hand, "")?;
     ensure_input!(
         o.dt > 0.0 && o.dt.is_finite(),
         "servo needs a finite positive period, got {} s",

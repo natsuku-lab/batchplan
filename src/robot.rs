@@ -253,8 +253,7 @@ impl CollisionModel {
     /// The model in JSON text, as [`CollisionModel::to_json`] and [`CollisionModel::save`] write
     /// it.
     pub fn from_json(text: &str) -> error::Result<Self> {
-        serde_json::from_str(text)
-            .map_err(|e| Error::Input(format!("the collision model's JSON: {e}")))
+        serde_json::from_str(text).map_err(|e| input!("the collision model's JSON: {e}"))
     }
 
     /// The model of a robot made with [`Robot::assemble`], from each part's own model and the
@@ -743,7 +742,7 @@ impl Robot {
     /// absolute.
     pub fn from_urdf(urdf: &str, o: &RobotOptions) -> error::Result<Self> {
         o.check()?;
-        let urdf_error = |e: anyhow::Error| Error::Input(format!("URDF: {e:#}"));
+        let urdf_error = |e: anyhow::Error| input!("URDF: {e:#}");
         let description = crate::urdf::from_text(urdf, None, &o.package_dirs);
         let description = with_frames(description.map_err(urdf_error)?, &o.frames)?;
         Self::from_description(&description, o).map_err(urdf_error)
@@ -759,12 +758,8 @@ impl Robot {
         for part in parts {
             let description = description::load_robot(&part.path, &o.package_dirs, &o.variants)
                 .map_err(|e| Error::load(&part.path, e))?;
-            ensure_input!(
-                part.base.is_unit(),
-                "part '{}': its base must be finite with a unit rotation, got {:?}",
-                part.prefix,
-                part.base
-            );
+            part.base
+                .check(format_args!("part '{}': its base", part.prefix))?;
             let base = Transform {
                 rot: world::frame(part.base.rotation),
                 trans: part.base.position,
@@ -1538,6 +1533,11 @@ impl Robot {
             .filter(move |v| (lower..=upper).contains(v))
     }
 
+    pub(crate) fn check_hand(&self, hand: Hand, what: impl std::fmt::Display) -> error::Result<()> {
+        ensure_input!(hand.0 < self.hands(), "{what}{hand} of {}", self.hands());
+        Ok(())
+    }
+
     /// A batch's starts with each joint within `RobotOptions::limit_tolerance` past a limit
     /// clamped onto it, keeping the original batch when none change: what every call that takes a
     /// start plans from. A start farther out is an input error naming the joint, its value and its
@@ -1942,7 +1942,7 @@ impl Robot {
             friction,
         } = *calibration;
         let capacity = capacity.unwrap_or(loaded_gap);
-        ensure_input!(hand.0 < self.hands(), "hand {} of {}", hand.0, self.hands());
+        self.check_hand(hand, "")?;
         ensure_input!(
             loaded_gap.is_finite() && loaded_gap > closed_gap && closed_gap >= 0.0,
             "expected a loaded gap above the nonnegative closed gap, got {loaded_gap} and {closed_gap} m"
@@ -3071,11 +3071,7 @@ fn with_frames(mut desc: RobotDescription, frames: &[Frame]) -> error::Result<Ro
             frames[..k].iter().all(|f| f.name != *name),
             "two frames are named '{name}'"
         );
-        ensure_input!(
-            frame.pose.is_unit(),
-            "frame '{name}': its pose must be finite with a unit rotation, got {:?}",
-            frame.pose
-        );
+        frame.pose.check(format_args!("frame '{name}': its pose"))?;
     }
     let mut resolved = vec![];
     for frame in frames {

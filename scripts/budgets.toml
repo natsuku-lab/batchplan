@@ -13,16 +13,16 @@ public_fields = 377
 options_fields = 78
 
 # lines of code: not blank once comments and strings' contents are left out
-code_lines = 43593
+code_lines = 43475
 
 # `if`s, match arms, `while` and `for` loops
 branches = 4466
 
 # functions over 70 lines (clippy::too_many_lines)
-too_many_lines = 110
+too_many_lines = 108
 
 # blocks nested deeper than 4 (clippy::excessive_nesting)
-excessive_nesting = 538
+excessive_nesting = 536
 
 # functions of more than 5 arguments (clippy::too_many_arguments)
 too_many_arguments = 124
@@ -37,7 +37,7 @@ lossy_casts = 468
 inline_attributes = 146
 
 # `cfg`, `cfg!` and `cfg_attr` whose condition names a feature
-feature_cfgs = 171
+feature_cfgs = 172
 
 # `#[non_exhaustive]` attributes
 non_exhaustive = 31

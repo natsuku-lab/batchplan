@@ -132,8 +132,8 @@ impl Held {
     /// on its own.
     pub fn attachment(&self, robot: &Robot) -> Result<AttachedObject> {
         let hands = self.hands().map(|(hand, _)| hand);
-        if let Some(hand) = hands.clone().find(|&hand| hand.0 >= robot.hands()) {
-            return Err(input!("hand {} of {}", hand.0, robot.hands()));
+        for hand in hands.clone() {
+            robot.check_hand(hand, "")?;
         }
         let in_hand = self.grasp.rigid().inverse();
         let mut shapes: Vec<Obstacle> = self.shapes_at(in_hand).collect();
@@ -169,12 +169,7 @@ impl Held {
                 .join(" and "),
             payload.mass
         );
-        ensure_input!(
-            self.hand.0 < robot.hands(),
-            "hand {} of {}",
-            self.hand.0,
-            robot.hands()
-        );
+        robot.check_hand(self.hand, "")?;
         // A robot that has it attached carries its mass already.
         ensure_input!(
             !holds(robot, self.hand),
@@ -340,12 +335,7 @@ impl Held {
     /// worlds, its `touch_links` naming links of the robot or of `others`, the objects held with
     /// it: an `Error::Input` naming `what` holds it where not.
     pub(crate) fn check_on(&self, robot: &Robot, others: &[Hand], what: &str) -> Result<()> {
-        ensure_input!(
-            self.hand.0 < robot.hands(),
-            "{what}: holds an object in hand {} of {}",
-            self.hand.0,
-            robot.hands()
-        );
+        robot.check_hand(self.hand, format_args!("{what}: holds an object in "))?;
         ensure_input!(
             !holds(robot, self.hand),
             "{what}: hand {} holds an object, and the robot already holds one there, as a task's \
@@ -354,9 +344,9 @@ impl Held {
             self.hand.0
         );
         for (k, grip) in self.also.iter().enumerate() {
+            robot.check_hand(grip.hand, format_args!("{what}: another holding "))?;
             ensure_input!(
-                grip.hand.0 < robot.hands()
-                    && grip.hand != self.hand
+                grip.hand != self.hand
                     && self.also[..k].iter().all(|other| other.hand != grip.hand),
                 "{what}: hand {} holds the object too, which must be another of the robot's {} \
                  hands than hand {}, named once",
@@ -364,13 +354,10 @@ impl Held {
                 robot.hands(),
                 self.hand.0
             );
-            ensure_input!(
-                grip.grasp.is_unit(),
-                "{what}: hand {}'s grasp of the held object must be finite with a unit rotation, \
-                 got {:?}",
-                grip.hand.0,
-                grip.grasp
-            );
+            grip.grasp.check(format_args!(
+                "{what}: {}'s grasp of the held object",
+                grip.hand
+            ))?;
             ensure_input!(
                 !holds(robot, grip.hand),
                 "{what}: hand {} holds the object too, and the robot already holds one there, as \
@@ -429,11 +416,7 @@ impl Held {
                 input!("{what}: what the held object carries, shape {k}: {e}, got {rider:?}")
             })?;
         }
-        ensure_input!(
-            self.grasp.is_unit(),
-            "{what}: the held grasp must be finite with a unit rotation, got {:?}",
-            self.grasp
-        );
+        self.grasp.check(format_args!("{what}: the held grasp"))?;
         if let Some(fault) = self.payload.as_ref().and_then(Inertial::fault) {
             return Err(input!("{what}: the held object's payload has {fault}"));
         }

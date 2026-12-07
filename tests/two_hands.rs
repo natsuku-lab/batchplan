@@ -350,7 +350,7 @@ fn a_hold_another_hand_cannot_share_is_an_input_error() {
                 hand: Hand(2),
                 ..second
             }],
-            "hand 2 holds the object too",
+            "another holding hand 2 of 2",
         ),
         (
             vec![Grip {
@@ -1178,7 +1178,7 @@ fn two_hands_refuse_what_they_cannot_share() {
     let cases = [
         (
             second(&|also| also.hand = Hand(2)),
-            "task 0: hand 2 takes hold with hand 0",
+            "task 0: second hand 2 of 2",
         ),
         (
             second(&|also| also.hand = Hand(0)),

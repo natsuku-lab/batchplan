@@ -314,8 +314,8 @@ impl PlanProblem {
         twist: f32,
     ) -> Result<Self> {
         let Goal::Poses(goals) = &self.goal else {
-            return Err(crate::Error::Input(
-                "a vertical approach needs hand pose goals".into(),
+            return Err(crate::error::input!(
+                "a vertical approach needs hand pose goals",
             ));
         };
         ensure_input!(
@@ -664,9 +664,9 @@ pub(crate) fn plan_with(
             }
         }
     }
-    let pinned = hands_pinned(robot, corrected.as_ref())?;
+    check(robot, worlds, &corrected, o)?;
+    let pinned = hands_pinned(robot, &corrected)?;
     let problems = pinned.as_ref();
-    check(robot, worlds, problems, o)?;
     let goals = resolve(device, worlds, problems, o, deadline)?;
     // Problems whose pose goals IK found no way to reach fail before planning.
     let planning: Vec<usize> = (0..problems.len())
@@ -701,38 +701,31 @@ fn hands_pinned<'a>(robot: &Robot, problems: &'a [PlanProblem]) -> Result<Cow<'a
     if !problems.iter().any(together) {
         return Ok(Cow::Borrowed(problems));
     }
-    let n = robot.dof();
     let mut pinned = problems.to_vec();
     for (pi, p) in pinned.iter_mut().enumerate() {
         if !together(p) {
             continue;
         }
-        held::check_holding_on(robot, &p.holding, &format!("problem {pi}"))?;
         let shared = p.holding.iter().filter(|held| !held.also.is_empty());
         for held in shared {
-            // Ends of another length are the checks' to refuse.
             let ends = [("start", Some(&p.start[..])), ("goal", p.goal.joints())];
             for (end, q) in ends {
-                if let Some(off) = q
-                    .filter(|q| q.len() == n)
-                    .and_then(|q| held.off_its_grasps(robot, q))
-                {
+                if let Some(off) = q.and_then(|q| held.off_its_grasps(robot, q)) {
                     return Err(crate::error::input!("problem {pi}: at the {end}, {off}"));
                 }
             }
             if let Goal::Poses(targets) = &p.goal {
-                if let Some(pose) = targets.iter().flatten().find(|t| !t.is_unit()) {
-                    return Err(crate::error::input!(
-                        "problem {pi}: goal pose must be finite with a unit rotation, got {pose:?}"
-                    ));
-                }
-                check_tool_offsets(robot, pi, &p.goal, &p.tool_offsets)?;
                 let mut adjusted = targets.clone();
                 ik::apply_tool_offsets(&mut adjusted, &p.tool_offsets);
                 held.place_hands(robot, &mut adjusted, &format!("problem {pi}"))?;
             }
         }
         if let Cow::Owned(constraints) = held::pinned(&p.holding, &p.constraints) {
+            constraint::check(
+                robot,
+                &constraints[p.constraints.len()..],
+                &format!("problem {pi}"),
+            )?;
             p.constraints = constraints;
         }
     }
@@ -886,21 +879,18 @@ fn check(robot: &Robot, worlds: &Worlds, problems: &[PlanProblem], o: &PlanSetti
         u32::MAX
     );
     for (pi, p) in problems.iter().enumerate() {
-        ensure_input!(
-            p.world.0 < worlds.len(),
-            "problem {pi} references world {} of {}",
-            p.world.0,
-            worlds.len()
-        );
+        worlds.check(p.world, format_args!("problem {pi}"))?;
         // A pose goal's IK keeps the held joints where the start has them.
         let goal = match &p.goal {
-            Goal::Joints(q) => q,
+            Goal::Joints(q) => {
+                ensure_input!(
+                    q.len() == n && q.iter().all(|v| v.is_finite()) && robot.within(q),
+                    "problem {pi}: the goal must have {n} finite values within the joint limits"
+                );
+                q
+            }
             Goal::Poses(_) => &p.start,
         };
-        ensure_input!(
-            goal.len() == n && goal.iter().all(|v| v.is_finite()) && robot.within(goal),
-            "problem {pi}: the goal must have {n} finite values within the joint limits"
-        );
         ensure_input!(
             crate::rrt::holds(&p.start, goal, &p.hold),
             "problem {pi}: held joints must be joints of the robot, with the start's values in the goal"
@@ -913,11 +903,9 @@ fn check(robot: &Robot, worlds: &Worlds, problems: &[PlanProblem], o: &PlanSetti
                 robot.hands(),
                 targets.len()
             );
-            if let Some(pose) = targets.iter().flatten().find(|t| !t.is_unit()) {
-                return Err(crate::error::input!(
-                    "problem {pi}: a pose goal needs a finite position and a unit-quaternion \
-                     rotation, got {pose:?}"
-                ));
+            let goals = targets.iter().flatten();
+            for pose in goals {
+                pose.check(format_args!("problem {pi}: goal pose"))?;
             }
         }
         check_tool_offsets(robot, pi, &p.goal, &p.tool_offsets)?;
@@ -972,10 +960,10 @@ fn check_tool_offsets(
         robot.hands(),
         offsets.len()
     );
-    ensure_input!(
-        offsets.iter().flatten().all(Pose::is_unit),
-        "problem {pi}: tool_offsets need a finite position and a unit-quaternion rotation"
-    );
+    let poses = offsets.iter().flatten();
+    for pose in poses {
+        pose.check(format_args!("problem {pi}: tool_offsets"))?;
+    }
     if matches!(goal, Goal::Joints(_)) {
         ensure_input!(
             offsets.iter().all(Option::is_none),

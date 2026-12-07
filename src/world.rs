@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::description::{self, Geometry};
 use crate::device::RobotPart;
-use crate::error::{Error, Result, input};
+use crate::error::{Error, Result, ensure_input, input};
 use crate::held;
 use crate::rng::Rng;
 use crate::robot::Robot;
@@ -330,16 +330,15 @@ impl World {
     /// Why these obstacles cannot be collision-checked, if they cannot.
     pub(crate) fn check(&self) -> Result<()> {
         for (id, o) in self.iter() {
-            o.check()
-                .map_err(|e| Error::Input(format!("obstacle {}: {e}", id.0)))?;
+            o.check().map_err(|e| input!("obstacle {}: {e}", id.0))?;
             for (k, t) in o.touch.iter().enumerate() {
                 if let Some(c) = t.clearance
                     && (!c.is_finite() || c.abs() >= 1e10)
                 {
-                    return Err(Error::Input(format!(
+                    return Err(input!(
                         "obstacle {}, touch {k}: clearance must be finite, got {c}",
                         id.0
-                    )));
+                    ));
                 }
             }
         }
@@ -382,11 +381,11 @@ impl World {
                 let link = own
                     .or_else(|| Some(robot.links.len() + holds()?))
                     .ok_or_else(|| {
-                        Error::Input(format!(
+                        input!(
                             "obstacle {}: robot '{}' has no link '{name}'",
                             id.0,
                             robot.name()
-                        ))
+                        )
                     })?;
                 match t.clearance {
                     None => bits[id.0 * words + link / 64] |= 1 << (link % 64),
@@ -591,9 +590,7 @@ impl Obstacle {
     /// Why this obstacle cannot be collision-checked, if it cannot.
     pub(crate) fn check(&self) -> Result<()> {
         let size = |v: f32| v.is_finite() && v >= 0.0;
-        let Pose { position, rotation } = self.pose;
-        let posed =
-            position.is_finite() && rotation.is_finite() && (rotation.length() - 1.0).abs() < 1e-3;
+        self.pose.check("the obstacle pose")?;
         let sized = match self.shape {
             Shape::Cuboid { half_extents } => half_extents.to_array().into_iter().all(size),
             Shape::Sphere { radius } => size(radius),
@@ -609,13 +606,12 @@ impl Obstacle {
             // after.
             Shape::Sdf { .. } => true,
         };
-        if posed && sized {
-            Ok(())
-        } else {
-            Err(Error::Input(
-                "needs finite, non-negative sizes and a unit-quaternion rotation".into(),
-            ))
-        }
+        ensure_input!(
+            sized,
+            "needs finite, non-negative sizes, got {:?}",
+            self.shape
+        );
+        Ok(())
     }
 
     /// The obstacle moved so that its frame (centre and rotation) is `pose`, replacing the frame it

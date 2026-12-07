@@ -113,15 +113,14 @@ pub(crate) const CONSTRAINT_WEIGHT: f32 = 1e4;
 /// keep: finite where given, and none negative.
 pub(crate) fn check(robot: &Robot, constraints: &[HandConstraint], what: &str) -> Result<()> {
     for (k, c) in constraints.iter().enumerate() {
-        ensure_input!(
-            c.hand.0 < robot.hands(),
-            "{what}: constraint {k} names hand {} of {}",
-            c.hand.0,
-            robot.hands()
-        );
+        robot.check_hand(c.hand, format_args!("{what}: constraint {k} names "))?;
         if let Some(other) = c.relative_to {
+            robot.check_hand(
+                other,
+                format_args!("{what}: constraint {k} is relative to "),
+            )?;
             ensure_input!(
-                other.0 < robot.hands() && other != c.hand,
+                other != c.hand,
                 "{what}: constraint {k} on hand {} is relative to hand {}, which must be \
                  another of the robot's {}",
                 c.hand.0,

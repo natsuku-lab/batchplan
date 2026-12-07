@@ -198,11 +198,7 @@ impl DepthImage<'_> {
             "invalid intrinsics {:?}",
             self.intrinsics
         );
-        ensure_input!(
-            self.camera.is_unit(),
-            "the camera's pose must be finite with a unit rotation, got {:?}",
-            self.camera
-        );
+        self.camera.check("the camera's pose")?;
         Ok(())
     }
 

@@ -2123,14 +2123,13 @@ fn check_onto(robot: &Robot, worlds: &Worlds, i: usize, t: &Place, onto: &Held) 
     );
     // On the device that holds `onto`, the link after the robot's own is that one's: a touch
     // these worlds give what the task's hand comes to hold would fall to it.
-    if worlds.link_name(robot.links.len()).is_some() {
-        return Err(input!(
-            "task {i}: these worlds let what hand {} holds touch obstacles (`Touch::held`), which \
+    ensure_input!(
+        worlds.link_name(robot.links.len()).is_none(),
+        "task {i}: these worlds let what hand {} holds touch obstacles (`Touch::held`), which \
              does not carry to a place onto what another hand holds (`onto`): name the obstacles \
              the object is set on with `support`",
-            t.held.hand.0
-        ));
-    }
+        t.held.hand.0
+    );
     Ok(())
 }
 
@@ -3257,10 +3256,8 @@ pub(crate) fn check_poses<'a>(
     poses: impl ExactSizeIterator<Item = &'a Pose>,
 ) -> Result<()> {
     ensure_input!(poses.len() > 0, "task {i} has no {what}s");
-    if let Some((k, p)) = poses.enumerate().find(|(_, p)| !p.is_unit()) {
-        return Err(input!(
-            "task {i}: {what} {k} must be finite with a unit rotation, got {p:?}"
-        ));
+    for (k, pose) in poses.enumerate() {
+        pose.check(format_args!("task {i}: {what} {k}"))?;
     }
     Ok(())
 }
@@ -3326,45 +3323,25 @@ pub(crate) fn check_task<'a>(
     start: &[f32],
     hand: Hand,
 ) -> Result<&'a World> {
-    let world = steps.world.0;
-    let w = worlds
-        .get(world)
-        .ok_or_else(|| input!("task {i}: world {world} of {}", worlds.len()))?;
+    let w = worlds.check(steps.world, format_args!("task {i}"))?;
     for (step, other) in [
         ("transit", steps.transit_world),
         ("depart", steps.depart_world),
     ] {
-        let other = other.0;
-        let o = worlds
-            .get(other)
-            .ok_or_else(|| input!("task {i}: {step} world {other} of {}", worlds.len()))?;
+        if other == steps.world {
+            continue;
+        }
+        let o = worlds.check(other, format_args!("task {i}: {step}"))?;
         let ids = |w: &World| w.iter().map(|(id, _)| id).collect::<Vec<_>>();
         ensure_input!(
             ids(o) == ids(w),
-            "task {i}: {step} world {other} has other obstacles than world {world}; a step's \
-             world holds the same obstacles, by the same ids"
+            "task {i}: {step} {other} has other obstacles than {}; a step's world holds the same \
+             obstacles, by the same ids",
+            steps.world
         );
     }
-    ensure_input!(
-        start.len() == robot.dof(),
-        "task {i}: a start of {} joints, not {}",
-        start.len(),
-        robot.dof()
-    );
-    ensure_input!(
-        start.iter().all(|v| v.is_finite()),
-        "task {i}: the start {start:?} is not finite"
-    );
-    ensure_input!(
-        robot.within(start),
-        "task {i}: the start {start:?} leaves the joint limits"
-    );
-    ensure_input!(
-        hand.0 < robot.hands(),
-        "task {i}: hand {} of {}",
-        hand.0,
-        robot.hands()
-    );
+
+    robot.check_hand(hand, format_args!("task {i}: "))?;
     ensure_input!(
         !held::holds(robot, hand),
         "task {i}: hand {} holds an object already, one of the task's `holding`: work with \
@@ -3700,8 +3677,9 @@ fn articulating(
                 } => {
                     let direction = direction.normalize();
                     let end = at.position + direction * distance;
+                    at.check(format_args!("task {i}, grasp {g}: the start pose"))?;
                     ensure_input!(
-                        at.is_unit() && end.distance(at.position).is_finite(),
+                        end.distance(at.position).is_finite(),
                         "task {i}, grasp {g}: drawing from {at:?} by {distance} m along {direction} ends at {end}"
                     );
                     if end == at.position {
@@ -4283,8 +4261,9 @@ fn check_second<'a>(
     also: &'a HandGrasps,
     checked: &mut Vec<&'a HashMap<String, f32>>,
 ) -> Result<()> {
+    robot.check_hand(also.hand, format_args!("task {i}: second "))?;
     ensure_input!(
-        also.hand.0 < robot.hands() && also.hand != hand,
+        also.hand != hand,
         "task {i}: hand {} takes hold with hand {}, and must be another of the robot's {} hands",
         also.hand.0,
         hand.0,

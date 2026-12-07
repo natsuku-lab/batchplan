@@ -1,0 +1,68 @@
+id: input-constructor
+language: rust
+severity: error
+message: Use input! to construct an input error.
+files: [src/**]
+ignores: [src/error.rs]
+rule:
+  kind: call_expression
+  has:
+    field: function
+    regex: '(^|::)Error::Input$'
+---
+id: conditional-input
+language: rust
+severity: error
+message: Use ensure_input! for a condition that returns an input error.
+files: [src/**]
+rule:
+  pattern: 'if $COND { return Err($ERR); }'
+  not:
+    has:
+      field: condition
+      any:
+        - kind: let_condition
+        - kind: let_chain
+constraints:
+  ERR:
+    regex: '(^|::)input!'
+---
+id: pose-validation
+language: rust
+severity: error
+message: Check the pose with Pose::check.
+files: [src/**]
+ignores: [src/types.rs]
+rule:
+  kind: macro_invocation
+  regex: '(?s)^ensure_input!.*(\.is_unit\s*\(|Pose::is_unit)'
+---
+id: hand-validation
+language: rust
+severity: error
+message: Check the hand with Robot::check_hand.
+files: [src/**]
+ignores: [src/robot.rs]
+rule:
+  kind: macro_invocation
+  regex: '(?s)^ensure_input!.*\.0\s*<\s*[\w.()]+\.hands\(\)'
+---
+id: world-validation
+language: rust
+severity: error
+message: Look up the uploaded world with Worlds::check.
+files: [src/**]
+ignores: [src/device.rs]
+rule:
+  kind: macro_invocation
+  regex: '(?s)^ensure_input!.*\.0\s*<\s*worlds\.len\(\)'
+---
+id: start-validation
+language: rust
+severity: error
+message: Robot::correct_starts has checked the start.
+files: [src/**]
+ignores: [src/robot.rs]
+rule:
+  kind: macro_invocation
+  regex: '(?s)^ensure_input!.*\.within\(\s*&?(\w+\.)?start\s*\)'
