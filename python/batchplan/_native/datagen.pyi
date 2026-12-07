@@ -96,7 +96,7 @@ class Demonstration:
         carried: Carried | None = ...,
     ) -> Self: ...
     @property
-    def origin(self) -> Origin.Nominal | Origin.Recovery | Origin.Other:
+    def origin(self) -> Origin.Nominal | Origin.Recovery:
         """How the episode starts (`Origin`)."""
     @property
     def world(self) -> int:
@@ -217,15 +217,6 @@ class Origin:
         def parent(self) -> int: ...
         @property
         def phase(self) -> float: ...
-
-    @final
-    class Other(Origin):
-        """An origin these bindings don't know yet, as batchplan describes it."""
-
-        __match_args__ = ("description",)
-        def __new__(cls, description: str) -> Self: ...
-        @property
-        def description(self) -> str: ...
 
 @final
 class PickPlace:

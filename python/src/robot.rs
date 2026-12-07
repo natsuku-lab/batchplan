@@ -740,8 +740,6 @@ pub(crate) enum PairMeshes {
     Meet { depth: f64 },
     /// Neither proven apart nor found meeting; `distance` is the least found (meters).
     Undecided { distance: f64 },
-    /// An outcome these bindings don't know yet, as batchplan describes it.
-    Other { description: String },
 }
 
 impl PairMeshes {
@@ -754,9 +752,6 @@ impl PairMeshes {
             },
             M::Undecided { distance } => Self::Undecided {
                 distance: field::shortest(*distance),
-            },
-            other => Self::Other {
-                description: format!("{other:?}"),
             },
         }
     }

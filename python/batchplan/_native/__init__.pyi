@@ -1800,9 +1800,7 @@ class IgnoredPair:
     ):
         """Why the pair is never checked, an `IgnoreReason`."""
     @property
-    def meshes(
-        self,
-    ) -> PairMeshes.Apart | PairMeshes.Meet | PairMeshes.Undecided | PairMeshes.Other | None:
+    def meshes(self) -> PairMeshes.Apart | PairMeshes.Meet | PairMeshes.Undecided | None:
         """What its meshes can do within the joint limits, a `PairMeshes`, where
         `qualify(pair_meshes=True)` asked, the pair is neither adjacent nor attached, and both links
         have geometry; else `None`.
@@ -2656,15 +2654,6 @@ class PairMeshes:
         def __new__(cls, distance: SupportsFloat) -> Self: ...
         @property
         def distance(self) -> float: ...
-
-    @final
-    class Other(PairMeshes):
-        """An outcome these bindings don't know yet, as batchplan describes it."""
-
-        __match_args__ = ("description",)
-        def __new__(cls, description: str) -> Self: ...
-        @property
-        def description(self) -> str: ...
 
 @final
 class Part:

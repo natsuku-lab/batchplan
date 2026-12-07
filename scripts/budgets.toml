@@ -13,7 +13,7 @@ public_fields = 377
 options_fields = 78
 
 # lines of code: not blank once comments and strings' contents are left out
-code_lines = 43599
+code_lines = 43598
 
 # `if`s, match arms, `while` and `for` loops
 branches = 4471
@@ -40,7 +40,7 @@ inline_attributes = 146
 feature_cfgs = 173
 
 # `#[non_exhaustive]` attributes
-non_exhaustive = 31
+non_exhaustive = 30
 
 # files over 1,000 lines
 long_files = 22

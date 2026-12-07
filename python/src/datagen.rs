@@ -72,8 +72,6 @@ pub(crate) enum Origin {
     /// recovery (`parent` an index into the same output), or that state alone (`reset_states`,
     /// `parent` an index into the demonstrations it perturbs).
     Recovery { parent: usize, phase: f64 },
-    /// An origin these bindings don't know yet, as batchplan describes it.
-    Other { description: String },
 }
 
 #[pymethods]
@@ -84,7 +82,6 @@ impl Origin {
             Self::Recovery { parent, phase } => {
                 format!("Origin.Recovery(parent={parent}, phase={phase})")
             }
-            Self::Other { description } => format!("Origin.Other({description:?})"),
         }
     }
 }
@@ -96,9 +93,6 @@ impl Field for batchplan_data::datagen::Origin {
             batchplan_data::datagen::Origin::Recovery { parent, phase } => Origin::Recovery {
                 parent,
                 phase: field::shortest(phase),
-            },
-            other => Origin::Other {
-                description: format!("{other:?}"),
             },
         }
         .into_bound_py_any(py)
@@ -114,9 +108,6 @@ impl Field for batchplan_data::datagen::Origin {
                 parent: *parent,
                 phase: *phase as f32,
             }),
-            Origin::Other { description } => Err(PyTypeError::new_err(format!(
-                "an origin these bindings don't know can't be passed back: {description}"
-            ))),
         }
     }
 }
