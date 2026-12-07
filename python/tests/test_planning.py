@@ -499,6 +499,12 @@ def test_trajectories_start_moving_stop_and_cap_the_hand(ur5e_robot):
     np.testing.assert_allclose(stopped.start, still.at(t).position, atol=1e-5)
     stopped.check(ur5e_robot, still.at(t))
     assert still.sample(100.0).dt == 0.01
+    # Many at once, each with its own start and speed scale.
+    timed = bp.time(device, [path, still.control_points], [1.0, 0.5], start=[motion, None])
+    assert timed[0].duration == trajectory.duration
+    assert timed[1].duration == bp.Trajectory(ur5e_robot, still.control_points, 0.5).duration
+    with pytest.raises(bp.InputError, match="1 starts for 2 paths"):
+        bp.time(device, [path, path], start=[motion])
 
     slow = bp.Trajectory(ur5e_robot, still.control_points, hand_speeds=bp.HandSpeed(0, 0.05))
     assert slow.duration > 2 * still.duration, "a 5 cm/s cap slows a long reach"

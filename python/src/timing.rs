@@ -389,29 +389,49 @@ impl Field for batchplan::JointTrajectory {
 }
 
 /// Times each of `paths` (control points, `(points, dof)` each) as `Trajectory` times one, on the
-/// device's threads: the paths a call planned, timed in one call. With `hand_speeds`, one list of
-/// `HandSpeed` per path, each path keeps its hands under its list's caps, and with `holding`, one
-/// `Held` or `None` per path, each is timed carrying what it holds where the robot keeps torque
-/// limits; `speed_scale` slows every path, as `Trajectory`'s does. A tuple holding each path's
-/// trajectory, or the error it would raise alone, in the paths' order.
+/// device's threads: the paths a call planned, timed in one call. `speed_scale` slows the paths as
+/// `Trajectory`'s does: one number for every path, or one per path. With `hand_speeds`, one list
+/// of `HandSpeed` per path, each path keeps its hands under its list's caps; with `start`, one
+/// `StartMotion` or `None` per path, each path planned from a moving start starts with that
+/// motion; and with `holding`, one `Held` or `None` per path, each is timed carrying what it holds
+/// where the robot keeps torque limits. The lists given hold one entry per path. A tuple holding
+/// each path's trajectory, or the error it would raise alone, in the paths' order.
 #[pyfunction]
-#[pyo3(signature = (device, paths, speed_scale = 1.0, hand_speeds = None, holding = None))]
+#[pyo3(signature = (
+    device, paths, speed_scale = None, hand_speeds = None, start = None, holding = None
+))]
 pub(crate) fn time<'py>(
     py: Python<'py>,
     device: &Device,
     paths: &Bound<'py, PyAny>,
-    speed_scale: f32,
+    speed_scale: Option<&Bound<'py, PyAny>>,
     hand_speeds: Option<&Bound<'py, PyAny>>,
+    start: Option<&Bound<'py, PyAny>>,
     holding: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyTuple>> {
     use pyo3::IntoPyObjectExt;
     let paths = paths.try_iter()?.map(|path| field::floats(&path?));
     let paths: Vec<Vec<f32>> = paths.collect::<PyResult<_>>()?;
     let slices: Vec<&[f32]> = paths.iter().map(Vec::as_slice).collect();
+    // One scale for every path, or a list of one per path.
+    let (scale, scales) = match speed_scale {
+        None => (1.0, vec![]),
+        Some(given) => match given.extract::<f32>() {
+            Ok(one) => (one, vec![]),
+            Err(_) => (1.0, field::floats(given)?),
+        },
+    };
     let speeds = match hand_speeds {
         Some(lists) => lists
             .try_iter()?
             .map(|list| self::hand_speeds(&list?))
+            .collect::<PyResult<Vec<_>>>()?,
+        None => vec![],
+    };
+    let starts = match start {
+        Some(starts) => field::items(starts)?
+            .iter()
+            .map(Option::<batchplan::StartMotion>::from_py)
             .collect::<PyResult<Vec<_>>>()?,
         None => vec![],
     };
@@ -422,25 +442,31 @@ pub(crate) fn time<'py>(
             .collect::<PyResult<Vec<_>>>()?,
         None => vec![],
     };
-    if !speeds.is_empty() && !holds.is_empty() && speeds.len() != holds.len() {
+    let lists = [
+        ("speed scales", scales.len()),
+        ("lists of hand speeds", speeds.len()),
+        ("starts", starts.len()),
+        ("holds", holds.len()),
+    ];
+    let given: Vec<&(&str, usize)> = lists.iter().filter(|(_, len)| *len > 0).collect();
+    if let Some((what, len)) = given.iter().find(|(_, len)| *len != slices.len()) {
         return Err(InputError::new_err(format!(
-            "{} lists of hand speeds and {} holds: give one of each per path",
-            speeds.len(),
-            holds.len()
+            "{len} {what} for {} paths: give one per path",
+            slices.len()
         )));
     }
-    let count = speeds.len().max(holds.len());
-    let count = if count == 0 && speed_scale != 1.0 {
-        slices.len()
+    // No timing for any path times each as `Timing`'s default does.
+    let count = if given.is_empty() && scale == 1.0 {
+        0
     } else {
-        count
+        slices.len()
     };
     let each: Vec<batchplan::Timing> = (0..count)
         .map(|i| batchplan::Timing {
-            speed_scale,
+            speed_scale: scales.get(i).copied().unwrap_or(scale),
             hand_speeds: speeds.get(i).cloned().unwrap_or_default(),
+            start: starts.get(i).cloned().flatten(),
             holding: holds.get(i).cloned().flatten(),
-            ..batchplan::Timing::default()
         })
         .collect();
     let timed = py
