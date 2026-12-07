@@ -791,16 +791,16 @@ fn guarded_clearance_works_for_sdf_held_objects_and_mesh_model() {
         Vec3::new(hand.position.x, hand.position.y, table_top - 0.02),
         Vec3::new(0.08, 0.08, 0.02),
     );
-    let held_guarded = Touch {
+    let held_touch = Touch {
         clearance: Some(-0.012),
         ..Touch::held(Hand(0))
     };
-    let held_world = touched(table, held_guarded.clone());
+    let held_world = touched(table, held_touch.clone());
     let plunged = Obstacle::cuboid(
         Vec3::new(hand.position.x, hand.position.y, held_bottom + 0.025 - 0.02),
         Vec3::new(0.08, 0.08, 0.02),
     );
-    let held_plunge = touched(plunged, held_guarded);
+    let held_plunge = touched(plunged, held_touch);
 
     let q2: Vec<f32> = [q, q].concat();
     let q3: Vec<f32> = [q, q, q].concat();
@@ -848,13 +848,13 @@ fn guarded_clearance_works_for_sdf_held_objects_and_mesh_model() {
             .unwrap();
         assert!(
             c[0].is_empty(),
-            "{}: held_guarded graze should have no contacts: {:?}",
+            "{}: the guarded held box's graze should have no contacts: {:?}",
             d.name(),
             c[0]
         );
         assert!(
             !c[1].is_empty(),
-            "{}: held_guarded plunge must report contact",
+            "{}: the guarded held box's plunge must report contact",
             d.name()
         );
     }

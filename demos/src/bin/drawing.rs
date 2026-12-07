@@ -1,9 +1,9 @@
 //! UR5e arms drawing shapes with a pen: each arm's pen goes down onto its table, along a shape's
 //! edges and back up in straight lines (`batchplan::follow`), every arm in one call. The pen may
-//! touch the table (`World::touch`); with `--no-touch` every pen stops just above it instead. Each
-//! motion is timed with the pen under 15 cm/s (`Trajectory::with_hand_speed`). Writes the motions
-//! to `<out_dir>/drawing.json` (joint positions and the pen tip, 30 times a second) with the pen's
-//! URDF beside it, for a viewer to replay.
+//! touch the table (`Obstacle::touch`); with `--no-touch` every pen stops just above it instead.
+//! Each motion is timed with the pen under 15 cm/s (`Trajectory::with_hand_speed`). Writes the
+//! motions to `<out_dir>/drawing.json` (joint positions and the pen tip, 30 times a second) with
+//! the pen's URDF beside it, for a viewer to replay.
 //!
 //!   cargo run --release --bin drawing -- ../data/drawing          # 20 arms
 //!   cargo run --release --bin drawing -- ../data/drawing 64 --no-touch
