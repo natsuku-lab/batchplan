@@ -31,8 +31,8 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail, ensure};
 use batchplan::{
     Clearance, CollisionModel, CollisionWeights, Device, Hand, IkOptions, IkProblem, MeshModel,
-    Obstacle, PlanOptions, PlanProblem, PlanResult, Pose, Robot, RobotOptions, Shape, Trajectory,
-    World, WorldId, Worlds,
+    Obstacle, PlanOptions, PlanProblem, PlanResult, Pose, Robot, RobotOptions, Shape, Timing,
+    Trajectory, World, WorldId, Worlds,
 };
 use glam::{EulerRot, Quat, Vec3};
 use serde::Deserialize;
@@ -262,14 +262,14 @@ fn score(
         let world = WorldId(i);
         // Check the timed trajectory a controller would run, sampled denser per span than the
         // planner validates by default.
-        let trajectory = Trajectory::try_new(robot, planned.path, 1.0)?;
+        let trajectory = Trajectory::time(robot, planned.path, &Timing::default())?;
         let dense = trajectory
             .sample(per_span / trajectory.knot_interval)?
             .positions;
         let items = dense.len() / n;
         let eval = cpu.evaluate(worlds, &vec![world; items], &dense, &CollisionWeights::NONE)?;
         let collision_free = (0..items).all(|i| eval.collision_free(i));
-        let within_limits = trajectory.check(robot).is_ok();
+        let within_limits = trajectory.check(robot, None).is_ok();
         let goal = problems[i].hand_goal();
         let hand = robot
             .link_pose(&dense[(items - 1) * n..], "panda_hand")

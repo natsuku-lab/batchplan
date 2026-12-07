@@ -42,7 +42,7 @@ use crate::ik::{self, IkFailure, IkOptions, IkProblem, IkResult};
 use crate::robot::Robot;
 use crate::spheres::SphereOptions;
 use crate::surface::Surface;
-use crate::timing::{HandSpeed, Near, Trajectory};
+use crate::timing::{HandSpeed, Near, Timing, Trajectory};
 use crate::tool_path::{self, Followed, ToolPath, ToolPathOptions, ToolPathStop};
 use crate::trajopt::{self, PlanFailure, PlanOptions, PlanProblem};
 use crate::types::{Hand, ObstacleId, Pose, Screw, WorldId};
@@ -463,9 +463,9 @@ pub struct TaskOptions {
     pub ik: IkOptions,
     /// The planned paths from the start.
     pub plan: PlanOptions,
-    /// The hand's speed cap on the straight moves and on a turn (m/s): 10 cm/s. `f32::INFINITY`
-    /// leaves it uncapped, the moves as fast as the joints' limits allow.
-    pub tool_speed: f32,
+    /// The hand's speed cap on the straight moves and on a turn (m/s): 10 cm/s. `None` leaves it
+    /// uncapped, the moves as fast as the joints' limits allow.
+    pub tool_speed: Option<f32>,
     /// Where the cap holds on the straight moves (m): within this distance of the hand's position
     /// at the grasp or release, which the move in ends at and the move away starts from, the rest
     /// of each move as fast as the joints' limits allow ([`HandSpeed::near`]). `None`: along all
@@ -494,7 +494,7 @@ impl Default for TaskOptions {
             held_spheres: SphereOptions::default(),
             ik: IkOptions::default(),
             plan: PlanOptions::default(),
-            tool_speed: 0.1,
+            tool_speed: Some(0.1),
             tool_speed_near: None,
             min_fraction: 1.0,
         }
@@ -2978,7 +2978,7 @@ pub(crate) fn choose(
         let speed = |hand: Hand, q: &[f32]| HandSpeed {
             hand,
             linear: o.tool_speed,
-            angular: f32::INFINITY,
+            angular: None,
             near: o.tool_speed_near.map(|radius| Near {
                 point: robot.ee_pose(q, hand).position,
                 radius,
@@ -3140,8 +3140,8 @@ pub(crate) fn check_poses<'a>(
 pub(crate) fn check_options(o: &TaskOptions) -> Result<()> {
     o.held_spheres.check().map_err(crate::Error::Input)?;
     ensure_input!(
-        o.tool_speed > 0.0,
-        "the tool speed must be positive, got {}",
+        o.tool_speed.is_none_or(|speed| speed > 0.0),
+        "the tool speed must be positive, got {:?}",
         o.tool_speed
     );
     if let Some(radius) = o.tool_speed_near {
@@ -4005,11 +4005,18 @@ fn articulated(
         let cap = HandSpeed {
             hand: tasks[*t].hand,
             linear: o.tool_speed,
-            angular: f32::INFINITY,
+            angular: None,
             near: None,
             tool_offset: None,
         };
-        let trajectory = Trajectory::with_hand_speed(robot, &made[tried], &[cap])?;
+        let trajectory = Trajectory::time(
+            robot,
+            &made[tried],
+            &Timing {
+                hand_speeds: vec![cap],
+                ..Timing::default()
+            },
+        )?;
         if pull {
             plan.pull = Some(Box::new(trajectory));
         } else {

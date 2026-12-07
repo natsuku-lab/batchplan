@@ -24,38 +24,24 @@ use crate::spline::{self, BASIS_D3};
 use crate::topp::{self, CHECK_SAMPLES};
 use crate::types::{Hand, JointTrajectory, Pose, StartMotion};
 
-/// Times each of `paths` as [`Trajectory::try_new`] times one, on the device's threads: the paths
-/// a call planned, timed in one call. With `each`, one per path, each path keeps its hands under
-/// its caps as [`Trajectory::with_hand_speed`] does, and carries what it holds where the robot
-/// keeps torque limits, before `speed_scale` slows it; without any (`&[]`), no path is capped or
-/// holds anything. Each path's own trajectory or error, in the paths' order.
+/// Times each of `paths` as [`Trajectory::time`] times one, each with its own of `timings` (one
+/// per path, or none to time every path as [`Timing::default`] does), on the device's threads: the
+/// paths a call planned, timed in one call. Each path's own trajectory or error, in the paths'
+/// order.
 pub fn time(
     device: &Device,
     paths: &[&[f32]],
-    speed_scale: f32,
-    each: &[PathTiming<'_>],
+    timings: &[Timing],
 ) -> Result<Vec<Result<Trajectory>>> {
     ensure_input!(
-        each.is_empty() || each.len() == paths.len(),
-        "{} path timings for {} paths",
-        each.len(),
+        timings.is_empty() || timings.len() == paths.len(),
+        "{} timings for {} paths",
+        timings.len(),
         paths.len()
     );
     let robot = device.robot();
-    let one = |i: usize| {
-        let timing = each.get(i).copied().unwrap_or_default();
-        let carried = match timing.holding {
-            Some(held) => held.carried(robot)?,
-            None => None,
-        };
-        Trajectory::capped(
-            robot,
-            paths[i],
-            speed_scale,
-            timing.hand_speeds,
-            carried.as_ref(),
-        )
-    };
+    let given = Timing::default();
+    let one = |i: usize| Trajectory::time(robot, paths[i], timings.get(i).unwrap_or(&given));
     // One path is not worth handing over.
     if paths.len() < 2 {
         return Ok((0..paths.len()).map(one).collect());
@@ -63,18 +49,45 @@ pub fn time(
     Ok(device.install(|| (0..paths.len()).into_par_iter().map(one).collect()))
 }
 
-/// What one path of [`time`] keeps beside the robot's limits.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct PathTiming<'a> {
-    /// Caps on its hands' speeds, kept as [`Trajectory::with_hand_speed`] keeps them: none where
+/// How [`Trajectory::time`] times a path, beside the robot's velocity, acceleration and jerk
+/// limits.
+#[derive(Clone, Debug)]
+pub struct Timing {
+    /// Slows the motion, in (0, 1]: every joint keeps within its velocity limit times this, its
+    /// acceleration limit times its square and its jerk limit times its cube, as MoveIt's scaling
+    /// factors slow a motion, while the hands keep under `hand_speeds` as given: 1, as fast as the
+    /// limits allow.
+    pub speed_scale: f32,
+    /// Caps on its hands' speeds, along the whole path, as a tool moved along one
+    /// ([`crate::follow`]) may need, or only near a point ([`HandSpeed::near`]), as a motion
+    /// joined into the move to a grasp needs to arrive slowly. Where several hold at once, the
+    /// hand keeps under each. [`Trajectory::check`] checks the joints' limits only. None where
     /// empty.
-    pub hand_speeds: &'a [HandSpeed],
+    pub hand_speeds: Vec<HandSpeed>,
+    /// How the robot is already moving where the path starts, as a path planned from a moving
+    /// start ([`crate::PlanProblem::start_motion`]) encodes it in its first three control points:
+    /// the trajectory starts with exactly that velocity and acceleration, and is an
+    /// [`Error::Unsafe`] where no timing of the path from that motion keeps the limits, as where
+    /// it cannot brake in time. It is timed at full speed, with no caps on its hands. `None`: at
+    /// rest.
+    pub start: Option<StartMotion>,
     /// What it holds: where the robot keeps torque limits
     /// ([`RobotOptions::torque`](crate::RobotOptions::torque)), it is timed carrying the object's
-    /// [`Held::payload`]. Give the device for the robot without it: one whose robot has the object
-    /// attached ([`Held::attachment`]) carries its mass already, and an object with a payload in
-    /// that hand is an `Error::Input`. `None`: nothing.
-    pub holding: Option<&'a Held>,
+    /// [`Held::payload`]. Give the robot without it: one with the object attached
+    /// ([`Held::attachment`]) carries its mass already, and an object with a payload in that hand
+    /// is an `Error::Input`. `None`: nothing.
+    pub holding: Option<Held>,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            speed_scale: 1.0,
+            hand_speeds: vec![],
+            start: None,
+            holding: None,
+        }
+    }
 }
 
 /// Joint position, velocity and acceleration at one instant.
@@ -100,16 +113,16 @@ impl JointState {
     }
 }
 
-/// Caps on how fast a hand moves, on top of the joints' limits, for
-/// [`Trajectory::with_hand_speed`]. `f32::INFINITY` leaves one uncapped.
+/// Caps on how fast a hand moves, on top of the joints' limits, for [`Timing::hand_speeds`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HandSpeed {
     /// The hand.
     pub hand: Hand,
-    /// The largest speed of the capped frame ([`HandSpeed::tool_offset`]), meters per second.
-    pub linear: f32,
-    /// The largest rate at which it turns, radians per second.
-    pub angular: f32,
+    /// The largest speed of the capped frame ([`HandSpeed::tool_offset`]), meters per second:
+    /// `None`, uncapped.
+    pub linear: Option<f32>,
+    /// The largest rate at which it turns, radians per second: `None`, uncapped.
+    pub angular: Option<f32>,
     /// Where the caps hold: while the capped frame is this near a point, as on the last
     /// centimeters to a grasp, with the rest of the path as fast as the joints allow. `None`
     /// caps the whole path.
@@ -119,6 +132,13 @@ pub struct HandSpeed {
     /// tool's tip, which moves faster than the hand where the hand turns. Its position alone
     /// counts, as it turns with the hand. `None`: the hand's IK frame.
     pub tool_offset: Option<Pose>,
+}
+
+impl HandSpeed {
+    /// Its caps, linear then angular, infinite where there is none.
+    pub(crate) fn caps(&self) -> [f32; 2] {
+        [self.linear, self.angular].map(|cap| cap.unwrap_or(f32::INFINITY))
+    }
 }
 
 /// The part of a path a [`HandSpeed`] holds on: where its capped frame
@@ -133,7 +153,7 @@ pub struct Near {
 
 /// A rest-to-rest joint trajectory: a path whose first three and last three control points are
 /// equal, and the time map that runs along it. A trajectory from a moving start
-/// ([`Trajectory::moving`]) starts with the motion its first control points encode; a controlled
+/// ([`Timing::start`]) starts with the motion its first control points encode; a controlled
 /// stop ([`Trajectory::stop`]) starts partway along its path and comes to rest before its end, its
 /// time map's last three points equal. Plain data, so it can be sent to another process;
 /// [`Trajectory::check`] verifies one before it runs.
@@ -157,29 +177,39 @@ const DIFFERENCES: [(usize, &[f32]); 3] =
 
 impl Trajectory {
     /// Times a planned path (`[points, dof]` control points, at least 7) as fast as the robot's
-    /// velocity, acceleration and jerk limits allow, then slows it by `speed_scale` in (0, 1].
+    /// velocity, acceleration and jerk limits allow, and the hands' caps, then slows it as
+    /// `timing` says ([`Timing`]): the trajectory a controller runs.
     ///
     /// Where the robot keeps torque limits ([`RobotOptions::torque`](crate::RobotOptions::torque)),
     /// every joint's torque keeps its limit too, and an `Error::Unsafe` names the joint and where
     /// along the path gravity alone needs more torque than it has.
-    pub fn try_new(robot: &Robot, control_points: &[f32], speed_scale: f32) -> Result<Self> {
-        Self::timed(robot, control_points, speed_scale, &[], None)
+    pub fn time(robot: &Robot, control_points: &[f32], timing: &Timing) -> Result<Self> {
+        let carried = match &timing.holding {
+            Some(held) => held.carried(robot)?,
+            None => None,
+        };
+        let Some(motion) = &timing.start else {
+            let (scale, caps) = (timing.speed_scale, &timing.hand_speeds);
+            return Self::capped(robot, control_points, scale, caps, carried.as_ref());
+        };
+        ensure_input!(
+            timing.speed_scale == 1.0 && timing.hand_speeds.is_empty(),
+            "a path from a moving start is timed at full speed without hand speed caps, got a \
+             speed scale of {} and {} caps",
+            timing.speed_scale,
+            timing.hand_speeds.len()
+        );
+        Self::moving_by(
+            robot,
+            control_points,
+            motion,
+            /* thorough */ true,
+            carried.as_ref(),
+        )
     }
 
-    /// Times a planned path as fast as [`Trajectory::try_new`] does while each of `speeds` keeps
-    /// its hand under its caps too: along the whole path, as a tool moved along one
-    /// ([`crate::follow`]) may need, or only near a point ([`HandSpeed::near`]), as a motion
-    /// joined into the move to a grasp needs to arrive slowly. Where several hold at once, the
-    /// hand keeps under each. [`Trajectory::check`] checks the joints' limits only.
-    pub fn with_hand_speed(
-        robot: &Robot,
-        control_points: &[f32],
-        speeds: &[HandSpeed],
-    ) -> Result<Self> {
-        Self::capped(robot, control_points, 1.0, speeds, None)
-    }
-
-    /// [`Self::with_hand_speed`] carrying `carried`, then slowed by `speed_scale`.
+    /// The path timed within the hands' `speeds` carrying `carried`, then slowed by `speed_scale`,
+    /// the hands still under their caps.
     pub(crate) fn capped(
         robot: &Robot,
         control_points: &[f32],
@@ -195,8 +225,9 @@ impl Trajectory {
                 robot.hands()
             );
             ensure_input!(
-                speed.linear > 0.0 && speed.angular > 0.0,
-                "hand speed caps must be positive, got {} m/s and {} rad/s",
+                speed.linear.is_none_or(|cap| cap > 0.0)
+                    && speed.angular.is_none_or(|cap| cap > 0.0),
+                "hand speed caps must be positive, got {:?} m/s and {:?} rad/s",
                 speed.linear,
                 speed.angular
             );
@@ -213,6 +244,21 @@ impl Trajectory {
                 );
             }
         }
+        // Timed at full speed under caps raised by 1 / speed_scale, then slowed by speed_scale:
+        // the joints keep within their limits so scaled, and the hands under their caps.
+        let raised: Vec<HandSpeed>;
+        let speeds = if speed_scale == 1.0 || speeds.is_empty() {
+            speeds
+        } else {
+            let raise = |cap: Option<f32>| cap.map(|cap| cap / speed_scale);
+            let each = speeds.iter().map(|s| HandSpeed {
+                linear: raise(s.linear),
+                angular: raise(s.angular),
+                ..*s
+            });
+            raised = each.collect();
+            &raised
+        };
         Self::timed(robot, control_points, speed_scale, speeds, carried)
     }
 
@@ -232,7 +278,7 @@ impl Trajectory {
         let first = &control_points[..3 * n];
         ensure_input!(
             first.chunks(n).all(|p| p == &first[..n]),
-            "the path starts moving: time it with Trajectory::moving and its start motion"
+            "the path starts moving: time it from its start motion (Timing::start)"
         );
         let rates =
             (!speeds.is_empty()).then(|| topp::HandRates::new(robot, control_points, speeds));
@@ -267,21 +313,8 @@ impl Trajectory {
         })
     }
 
-    /// Times a path planned from a moving start ([`crate::PlanProblem::start_motion`]) so that it
-    /// starts with exactly that velocity and acceleration, which its first three control points
-    /// encode. Errors with [`Error::Unsafe`] if no timing of the path from that motion keeps the
-    /// limits, as when it cannot brake in time.
-    pub fn moving(robot: &Robot, control_points: &[f32], motion: &StartMotion) -> Result<Self> {
-        Self::moving_by(
-            robot,
-            control_points,
-            motion,
-            /* thorough */ true,
-            None,
-        )
-    }
-
-    /// [`Self::moving`] carrying `carried`; without `thorough`, by the timing's first pass alone.
+    /// The path timed from `motion` ([`Timing::start`]) carrying `carried`; without `thorough`, by
+    /// the timing's first pass alone.
     pub(crate) fn moving_by(
         robot: &Robot,
         control_points: &[f32],
@@ -458,9 +491,9 @@ impl Trajectory {
     /// path already checked, for when the motion must not go on (an obstacle appeared, a replan
     /// failed). It starts in exactly the state at `t` and stops as soon along the path as a time
     /// map allows that brakes at an even rate within the limits, at once or after carrying on as
-    /// the motion was going for one of its spans; verify it with [`Trajectory::check_from`]. It
-    /// keeps the joints' limits; caps on a hand's speed
-    /// ([`Trajectory::with_hand_speed`]) are not kept. Errors with [`Error::Unsafe`] if no such
+    /// the motion was going for one of its spans; verify it with [`Trajectory::check`] from the
+    /// state at `t`. It keeps the joints' limits; caps on a hand's speed
+    /// ([`Timing::hand_speeds`]) are not kept. Errors with [`Error::Unsafe`] if no such
     /// stop ends before the path does, where this trajectory comes to rest anyway. Where the
     /// robot keeps torque limits, the stop keeps them.
     pub fn stop(&self, robot: &Robot, t: f32) -> Result<Self> {
@@ -619,8 +652,12 @@ impl Trajectory {
     /// torque limits ([`RobotOptions::torque`](crate::RobotOptions::torque)), every joint's torque
     /// is checked too, by its inverse dynamics at 64 points per time-map span, carrying what the
     /// robot has attached.
-    pub fn check(&self, robot: &Robot) -> Result<()> {
-        self.verify(robot, None, /* torque */ true)
+    ///
+    /// A trajectory that starts in motion ([`Timing::start`]) is checked `from` the state it starts
+    /// in instead of at rest: each position to 1e-4 of (1 + |q|) rad, and each velocity and
+    /// acceleration to 1e-4 of its value plus the joint's limit.
+    pub fn check(&self, robot: &Robot, from: Option<&JointState>) -> Result<()> {
+        self.verify(robot, from, /* torque */ true)
     }
 
     /// Each joint's largest torque along the trajectory as a share of its limit on that side,
@@ -684,14 +721,8 @@ impl Trajectory {
         }
     }
 
-    /// [`Trajectory::check`] for a trajectory that starts in motion ([`Trajectory::moving`]): it
-    /// must start at `start` instead of at rest, each position to 1e-4 of (1 + |q|) rad, and each
-    /// velocity and acceleration to 1e-4 of its value plus the joint's limit.
-    pub fn check_from(&self, robot: &Robot, start: &JointState) -> Result<()> {
-        self.verify(robot, Some(start), /* torque */ true)
-    }
-
-    /// [`Self::check_from`] but for the torques: for a trajectory just timed, which keeps them.
+    /// [`Self::check`] from `start` but for the torques: for a trajectory just timed, which keeps
+    /// them.
     #[cfg(feature = "plan")]
     pub(crate) fn check_start(&self, robot: &Robot, start: &JointState) -> Result<()> {
         self.verify(robot, Some(start), /* torque */ false)

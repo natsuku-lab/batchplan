@@ -18,7 +18,8 @@ use batchplan::glam::{Mat3, Quat, Vec3};
 use batchplan::rng::Rng;
 use batchplan::{
     CollisionWeights, DepthImage, Device, Hand, IkOptions, IkProblem, Intrinsics, Obstacle,
-    Occlusion, OccupancyMap, PlanOptions, PlanProblem, Pose, Shape, Trajectory, World, WorldId,
+    Occlusion, OccupancyMap, PlanOptions, PlanProblem, Pose, Shape, Timing, Trajectory, World,
+    WorldId,
 };
 use batchplan_demos::{Args, OPEN};
 use rayon::prelude::*;
@@ -128,9 +129,16 @@ fn main() -> Result<()> {
     for k in 0..problems.len() {
         let Ok(found) = planned.at(k) else { break };
         samples.extend(
-            Trajectory::try_new(&robot, found.path, SPEED)?
-                .sample(HZ)?
-                .positions,
+            Trajectory::time(
+                &robot,
+                found.path,
+                &Timing {
+                    speed_scale: SPEED,
+                    ..Timing::default()
+                },
+            )?
+            .sample(HZ)?
+            .positions,
         );
         reached += 1;
     }

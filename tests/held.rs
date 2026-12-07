@@ -10,7 +10,7 @@ use std::f32::consts::FRAC_PI_2;
 use batchplan::live::{FollowStatus, Follower, FollowerOptions};
 use batchplan::{
     AttachedObject, Contact, Device, Error, Hand, Held, IkOptions, IkProblem, Obstacle, ObstacleId,
-    PlanFailure, PlanOptions, PlanProblem, Pose, Robot, RobotPart, SphereOptions, ToolPath,
+    PlanFailure, PlanOptions, PlanProblem, Pose, Robot, RobotPart, SphereOptions, Timing, ToolPath,
     ToolPathOptions, ToolPathStop, Touch, Trajectory, World, WorldId, WorldPart,
 };
 use glam::{Quat, Vec3};
@@ -534,7 +534,7 @@ fn an_upload_lets_what_each_hand_comes_to_hold_touch_its_own_obstacle() {
             .collect();
         let path = [&ready, &ready, &ready, &between, &turned, &turned, &turned];
         let path: Vec<f32> = path.into_iter().flatten().copied().collect();
-        let trajectory = Trajectory::try_new(&robot, &path, 1.0).unwrap();
+        let trajectory = Trajectory::time(&robot, &path, &Timing::default()).unwrap();
         let o = FollowerOptions {
             holding: orders[0].clone(),
             ..FollowerOptions::default()

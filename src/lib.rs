@@ -159,7 +159,7 @@ pub use task::{
     TaskFailure, TaskOptions, TaskPlan, TaskStep, Turn, grasps, pick, place, place_poses, pull,
     turn,
 };
-pub use timing::{HandSpeed, JointState, Near, PathTiming, Trajectory, time};
+pub use timing::{HandSpeed, JointState, Near, Timing, Trajectory, time};
 #[cfg(feature = "plan")]
 pub use tool_path::{
     Followed, HandPath, PoseTolerance, ToolPath, ToolPathOptions, ToolPathStop, follow,

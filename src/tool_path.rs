@@ -237,7 +237,7 @@ const MIN_STEP: f32 = 1e-5;
 pub struct Followed {
     /// The motion from the start to the last pose it reaches, as B-spline control points
     /// (`[points, dof]`, three equal at each end) for
-    /// [`Trajectory::try_new`](crate::Trajectory::try_new). It stops only where it must to keep
+    /// [`Trajectory::time`](crate::Trajectory::time). It stops only where it must to keep
     /// the precision, as at a sharp turn. Empty where it reaches nothing past the start.
     pub path: Vec<f32>,
     /// How much of the path the motion covers, from 0 to 1, in steps: each stretch between poses

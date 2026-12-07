@@ -126,6 +126,17 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   `QualifyOptions` is `Robot::qualify(pair_meshes)`. `start_limit_tolerance` (on `PlanOptions` and
   `ToolPathOptions`) is `RobotOptions::limit_tolerance`, 1 mrad by default: a start that far past a
   limit is clamped onto it by `plan`, `follow` and the tasks where it was refused. Python follows.
+- **Breaking:** `Trajectory::time(&robot, path, &Timing)` times a path, in place of `try_new`,
+  `with_hand_speed` and `moving`: `Timing` holds `speed_scale`, `hand_speeds`, `start` (the motion
+  a path planned from a moving start begins with) and `holding`, and `Timing::default()` times as
+  `try_new(.., 1.0)` did. `time(device, paths, &timings)` takes one `Timing` per path in place of
+  a speed scale and `PathTiming`s. `HandSpeed::linear` and `angular` and `TaskOptions::tool_speed`
+  are `Option`s, `None` uncapped where `f32::INFINITY` was. `check(robot, from)` takes the state a
+  trajectory that starts in motion starts in, in place of `check_from`. A speed scale below 1 now
+  keeps the hands under their caps as given while the joints slow, as MoveIt's scaling factors do,
+  where `time` slowed the caps with the joints; every other timing is the same to the bit. Python
+  times with `Trajectory(robot, path, speed_scale=1.0, hand_speeds=None, start=None,
+  holding=None)` and checks with `check(robot, start=None)`.
 
 ### Removed
 

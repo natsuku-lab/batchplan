@@ -9,15 +9,15 @@ mod common;
 use batchplan::rng::Rng;
 use batchplan::{
     CollisionWeights, Device, Error, Hand, HandConstraint, IkProblem, PlanOptions, PlanProblem,
-    Pose, Robot, Trajectory, WorldId, Worlds,
+    Pose, Robot, Timing, Trajectory, WorldId, Worlds,
 };
 use glam::{Quat, Vec3};
 
 /// A path's configurations at 1 kHz once timed, far denser than the planner checks it; the
 /// trajectory must pass `Trajectory::check`, within every joint range and limit.
 fn samples(robot: &Robot, path: &[f32]) -> Vec<Vec<f32>> {
-    let trajectory = Trajectory::try_new(robot, path, 1.0).unwrap();
-    trajectory.check(robot).unwrap();
+    let trajectory = Trajectory::time(robot, path, &Timing::default()).unwrap();
+    trajectory.check(robot, None).unwrap();
     let timed = trajectory.sample(1000.0).unwrap();
     timed
         .positions

@@ -74,9 +74,9 @@ value_class! {
         ik: batchplan::IkOptions,
         /// The planned paths from the start.
         plan: batchplan::PlanOptions,
-        /// The hand's speed cap on the straight moves (m/s): 10 cm/s. `math.inf` leaves it
-        /// uncapped, the moves as fast as the joints' limits allow.
-        tool_speed: f32,
+        /// The hand's speed cap on the straight moves (m/s): 10 cm/s. `None` leaves it uncapped,
+        /// the moves as fast as the joints' limits allow.
+        tool_speed: Option<f32>,
         /// Where the cap holds (m): within this distance of the hand's position at the grasp or
         /// release, which the move in ends at and the move away starts from, the rest of each
         /// move as fast as the joints' limits allow (`HandSpeed.near`). `None`: along all of both.

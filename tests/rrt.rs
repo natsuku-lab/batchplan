@@ -7,7 +7,7 @@ mod common;
 use batchplan::rng::Rng;
 use batchplan::{
     CollisionWeights, Contact, Device, Hand, Obstacle, PlanOptions, PlanProblem, Pose, Robot,
-    RobotOptions, RobotPart, Shape, Trajectory, World, WorldId,
+    RobotOptions, RobotPart, Shape, Timing, Trajectory, World, WorldId,
 };
 use glam::{Quat, Vec3};
 
@@ -48,8 +48,8 @@ fn far_reaches_plan_clear_and_alike_on_every_device() {
         let plans = (problems.iter().zip(result.iter()))
             .filter_map(|(problem, answer)| Some((problem, answer.ok()?.path)));
         for (problem, path) in plans {
-            let trajectory = Trajectory::try_new(&robot, path, 1.0).unwrap();
-            trajectory.check(&robot).unwrap();
+            let trajectory = Trajectory::time(&robot, path, &Timing::default()).unwrap();
+            trajectory.check(&robot, None).unwrap();
             let samples = trajectory
                 .sample(32.0 / trajectory.knot_interval)
                 .unwrap()
@@ -214,9 +214,9 @@ fn continuous_joints_turn_the_short_way_unless_it_is_blocked() {
             d.name()
         );
         // The trajectory runs past pi, as a continuous joint may.
-        Trajectory::try_new(&robot, path, 1.0)
+        Trajectory::time(&robot, path, &Timing::default())
             .unwrap()
-            .check(&robot)
+            .check(&robot, None)
             .unwrap();
         // The final pose is the goal's.
         let (end, goal) = (
@@ -343,7 +343,7 @@ fn plans_around_a_ball_on_the_straight_line_stay_near_it() {
                 &[&problem.start[..], problem.goal.joints().unwrap()].concat(),
                 n,
             );
-            let dense = Trajectory::try_new(&robot, planned.path, 1.0)
+            let dense = Trajectory::time(&robot, planned.path, &Timing::default())
                 .unwrap()
                 .sample(100.0)
                 .unwrap()

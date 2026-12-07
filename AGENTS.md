@@ -10,7 +10,7 @@ Build the robot and its device once, warm the device, upload each scene once, an
 use batchplan::glam::{Quat, Vec3};
 use batchplan::{
     Device, Error, Obstacle, PlanFailure, PlanOptions, PlanProblem, Pose, Robot, RobotOptions,
-    Trajectory, World,
+    Timing, Trajectory, World,
 };
 
 fn main() -> Result<(), Error> {
@@ -44,8 +44,8 @@ fn main() -> Result<(), Error> {
     // One answer per problem: its path, or why it has none.
     match plans.at(0) {
         Ok(planned) => {
-            let trajectory = Trajectory::try_new(&robot, planned.path, 1.0)?;
-            trajectory.check(&robot)?;
+            let trajectory = Trajectory::time(&robot, planned.path, &Timing::default())?;
+            trajectory.check(&robot, None)?;
             let samples = trajectory.sample(100.0)?; // positions, velocities, accelerations
             println!("{} samples over {:.2} s", samples.len(), trajectory.duration());
         }
@@ -84,7 +84,7 @@ fn main() -> Result<(), Error> {
 |---|---|---|
 | Forward kinematics | `robot.ee_pose(q, hand)`, `robot.link_pose(q, link)`, `robot.spheres(q)` | [robots](docs/robots.md) |
 | Configurations for hand poses | `solve_ik`; `ik::failures` for why one has none | [IK](docs/planning.md#inverse-kinematics) |
-| A collision-free path to a configuration or a hand pose | `plan`, then `time` (one path: `Trajectory::try_new`) | [planning](docs/planning.md#planning-a-path) |
+| A collision-free path to a configuration or a hand pose | `plan`, then `time` (one path: `Trajectory::time`) | [planning](docs/planning.md#planning-a-path) |
 | The hand along straight lines | `follow` | [tool paths](docs/planning.md#moving-the-hand-along-a-path) |
 | Multiple hands along independent synchronized straight lines | `ToolPath::also` (`HandPath`), checked for inter-arm self-collision | [tool paths](docs/planning.md#moving-the-hand-along-a-path) |
 | A Cartesian pour, sweep or descent with slack or free spin about an axis | `ToolPath::tolerance` (`PoseTolerance::axis_aligned`, `position_only`, or per-axis) | [tool paths](docs/planning.md#moving-the-hand-along-a-path) |
@@ -122,7 +122,7 @@ fn main() -> Result<(), Error> {
 | A program of picks and places planned together | `pick` and `place` with `transit: false`, then one `plan` and `join` | [tasks](docs/planning.md#a-program-of-tasks) |
 | Motions run without stopping between them | `join` | [joins](docs/planning.md#joining-motions) |
 | A motion timed for what the arm carries, within its joints' torques | `RobotOptions::torque` at load (the description's masses and torque limits; `qualify().massless` first), `Held::payload` or `Pick::payload` (`Inertial::solid`), then the usual calls; `robot.torque`, `trajectory.torque_load` | [torque limits](docs/planning.md#torque-limits) |
-| A motion that comes fast and arrives slowly | `Trajectory::with_hand_speed` with a cap near the grasp (`HandSpeed::near`); many paths: `time`; in `pick`/`place`: `TaskOptions::tool_speed_near` | [timing](docs/planning.md#executable-trajectories) |
+| A motion that comes fast and arrives slowly | `Trajectory::time` with a cap near the grasp (`Timing::hand_speeds`, `HandSpeed::near`); many paths: `time`; in `pick`/`place`: `TaskOptions::tool_speed_near` | [timing](docs/planning.md#executable-trajectories) |
 | A held tool's tip (a pen, a peg, a brush) under a speed cap, or slowed near a point | `HandSpeed::tool_offset`, the tip as `Held::offset_in_hand` gives it: a cap without it measures the hand's IK frame, which a turning hand's tip outruns | [timing](docs/planning.md#executable-trajectories) |
 | Running a motion while the world changes | `Follower`, `servo` | [live motion](docs/planning.md#live-motion) |
 | A simulator's moving bodies as obstacles, their true shapes where it has them now | `World::load` and `World::bodies` once per scene file, then `world.add_body(&body, pose)` (`Obstacle::transformed` composes local offsets; `placed` replaces them); in Python, `World.sync_from_mujoco(model, data, robot=robot, exclude=...)` reads live MuJoCo geoms directly and gives the obstacle id of each geom it added | [perception](docs/perception.md#bodies-that-move) |
@@ -148,7 +148,7 @@ A robot that loads may still have spheres unfit to plan with. Before planning wi
 ### Read results
 
 - A call answers each problem at its place in the batch. `follow`, `join` and the tasks return a `Vec`, one answer per problem: how far the hand went (`Followed { path, fraction, stopped }`), the joined motions (`Joined`), or a task's plans or its `TaskFailure`. Plans and IK keep their seeds: `plans.at(i)` is the shortest valid path (`Planned`) or its `PlanFailure`, `ik.at(i)` the problem's `IkSolutions` (`best()`, `nearest(&q)`) or `None` (`ik::failures` says why), `iter()` each in turn and `seeds(i)` every seed. `at` panics past the last problem. A failure prints as a sentence: print it before reading its fields.
-- A plan is B-spline control points, not a trajectory: time a call's paths together with `time`, or one with `Trajectory::try_new` (`Trajectory::moving` from a moving start), sample it with `at` or `sample`, and `check` it before it runs on hardware. Never send control points to a controller.
+- A plan is B-spline control points, not a trajectory: time a call's paths together with `time`, or one with `Trajectory::time` (`Timing::start` from a moving start), sample it with `at` or `sample`, and `check` it before it runs on hardware. Never send control points to a controller.
 - A start up to `RobotOptions::limit_tolerance` (1 mrad) past a limit is clamped onto it: plans and straight moves start from the corrected start; goals and start motion remain as given ([measured starts](docs/planning.md#measured-starts-at-joint-limits)).
 - Plans do not depend on the batch or the device; with a `time_budget`, they depend on the machine's speed. IK starts every problem from the same seeds in any batch, but a GPU rounds differently from the CPU, and differently on either side of where it switches how many invocations share a configuration (4,096 configurations, more for robots with many spheres), so solutions there can differ slightly, and so can plans to poses, which end where IK solves them.
 

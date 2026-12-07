@@ -12,8 +12,8 @@ use batchplan::rng::Rng;
 use batchplan::{
     CollisionModel, CollisionWeights, Device, Error, Frame, GripperCalibration, Hand, IgnoreReason,
     IkOptions, IkProblem, IkResult, JointLimits, JointState, Obstacle, PairMeshes, Part,
-    PlanOptions, PlanProblem, Pose, Robot, RobotOptions, SphereOptions, TorqueOptions, Trajectory,
-    World, WorldId,
+    PlanOptions, PlanProblem, Pose, Robot, RobotOptions, SphereOptions, Timing, TorqueOptions,
+    Trajectory, World, WorldId,
 };
 use glam::{DMat3, DVec3, Mat3, Quat, Vec3};
 use mesh_loader::Loader;
@@ -1129,7 +1129,11 @@ fn joint_limits_replace_the_descriptions_motion_limits() {
         .into_iter()
         .flat_map(|s| start.iter().zip(&goal).map(move |(a, b)| a + (b - a) * s))
         .collect();
-    let duration = |r: &Robot| Trajectory::try_new(r, &line, 1.0).unwrap().duration();
+    let duration = |r: &Robot| {
+        Trajectory::time(r, &line, &Timing::default())
+            .unwrap()
+            .duration()
+    };
     assert!(duration(&plain) < 1.0 / 0.5, "{}", duration(&plain));
     assert!(duration(&slow) >= 1.0 / 0.5, "{}", duration(&slow));
 

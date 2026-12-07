@@ -11,8 +11,8 @@ use batchplan::rng::Rng;
 use batchplan::{
     CollisionModel, CollisionWeights, Contact, Device, Error, Followed, Hand, HandPath, HandSpeed,
     Held, IkOptions, IkProblem, Obstacle, ObstacleId, PlanOptions, PlanProblem, Pose,
-    PoseTolerance, Robot, RobotOptions, Screw, ToolPath, ToolPathOptions, ToolPathStop, Touch,
-    Trajectory, World, WorldId, WorldPart,
+    PoseTolerance, Robot, RobotOptions, Screw, Timing, ToolPath, ToolPathOptions, ToolPathStop,
+    Touch, Trajectory, World, WorldId, WorldPart,
 };
 use glam::{Quat, Vec3};
 
@@ -27,7 +27,7 @@ fn path(robot: &Robot, waypoints: Vec<Pose>) -> ToolPath {
 
 /// The hand's poses along a followed path, timed and sampled at 250 Hz.
 fn hand_poses(robot: &Robot, control_points: &[f32]) -> Vec<Pose> {
-    let trajectory = Trajectory::try_new(robot, control_points, 1.0).unwrap();
+    let trajectory = Trajectory::time(robot, control_points, &Timing::default()).unwrap();
     let samples = trajectory.sample(250.0).unwrap();
     samples
         .positions
@@ -140,8 +140,8 @@ fn following_within_joint_limits_and_pose_bands_avoids_unnecessary_rests() {
             .filter(|w| w[0] == w[1] && w[1] == w[2])
             .count();
         assert_eq!(rests, 2, "case {i} should rest only at its ends");
-        let trajectory = Trajectory::try_new(&robot, control, 1.0).unwrap();
-        trajectory.check(&robot).unwrap();
+        let trajectory = Trajectory::time(&robot, control, &Timing::default()).unwrap();
+        trajectory.check(&robot, None).unwrap();
         let poses = hand_poses(&robot, control);
         let last = poses.last().unwrap().position;
         if i < 2 {
@@ -208,8 +208,8 @@ fn poses_inside_an_endpoint_tolerance_do_not_reverse_the_motion() {
             assert_eq!(result[0].fraction, 1.0);
             assert!(result[0].stopped.is_none());
             let control = &result[0].path;
-            let trajectory = Trajectory::try_new(&robot, control, 1.0).unwrap();
-            trajectory.check(&robot).unwrap();
+            let trajectory = Trajectory::time(&robot, control, &Timing::default()).unwrap();
+            trajectory.check(&robot, None).unwrap();
             let samples = trajectory.sample(500.0).unwrap().positions;
             assert_eq!(samples[0], start);
             let mut furthest = 0.0_f32;
@@ -233,7 +233,7 @@ fn poses_inside_an_endpoint_tolerance_do_not_reverse_the_motion() {
     let short = follow(&cpu, World::default(), &[short]);
     assert_eq!(short[0].fraction, 1.0);
     let points = &short[0].path;
-    Trajectory::try_new(&robot, points, 1.0).unwrap();
+    Trajectory::time(&robot, points, &Timing::default()).unwrap();
     assert!(points[3] > points[0] && points[points.len() - 4] < points[points.len() - 1]);
     let stationary = ToolPath {
         tolerance: Some(PoseTolerance::position_only(0.015)),
@@ -243,7 +243,7 @@ fn poses_inside_an_endpoint_tolerance_do_not_reverse_the_motion() {
     assert_eq!(clear[0].fraction, 1.0);
     assert_eq!(clear[0].path.len(), 7);
     assert!(clear[0].path.iter().all(|&x| x == start));
-    Trajectory::try_new(&robot, &clear[0].path, 1.0).unwrap();
+    Trajectory::time(&robot, &clear[0].path, &Timing::default()).unwrap();
     let obstacle = |x| World::new(vec![Obstacle::sphere(Vec3::X * x, 0.003)]);
     let forward = travel(1.0, 0.015);
     let hit = follow(&cpu, obstacle(start), &[stationary, forward.clone()]);
@@ -259,7 +259,7 @@ fn poses_inside_an_endpoint_tolerance_do_not_reverse_the_motion() {
     ));
     assert!((0.0..1.0).contains(&hit[0].fraction) && hit[0].fraction > 0.0);
     assert!(!common::collided(hit[0].stopped.as_ref()).is_empty());
-    Trajectory::try_new(&robot, &hit[0].path, 1.0).unwrap();
+    Trajectory::time(&robot, &hit[0].path, &Timing::default()).unwrap();
 }
 
 #[test]
@@ -271,14 +271,22 @@ fn a_hand_speed_cap_moves_the_hand_at_that_speed() {
     let result = follow(&cpu, World::default(), &[path(&robot, vec![end])]);
     let speed = HandSpeed {
         hand: Hand(0),
-        linear: 0.05,
-        angular: f32::INFINITY,
+        linear: Some(0.05),
+        angular: None,
         near: None,
         tool_offset: None,
     };
-    let trajectory = Trajectory::with_hand_speed(&robot, &result[0].path, &[speed]).unwrap();
+    let trajectory = Trajectory::time(
+        &robot,
+        &result[0].path,
+        &Timing {
+            hand_speeds: vec![speed],
+            ..Timing::default()
+        },
+    )
+    .unwrap();
     // 2 s at the cap, and a little more to start and stop.
-    let at_cap = 0.1 / speed.linear;
+    let at_cap = 0.1 / speed.linear.unwrap();
     assert!(
         trajectory.duration() >= at_cap && trajectory.duration() < 1.15 * at_cap,
         "{} s for {at_cap} s at the cap",
@@ -331,7 +339,7 @@ fn an_obstacle_stops_the_motion_where_it_collides() {
         );
         // The motion it returns keeps clear of the slab.
         let worlds = device.upload(std::slice::from_ref(&world)).unwrap();
-        let samples = Trajectory::try_new(&robot, &result[0].path, 1.0)
+        let samples = Trajectory::time(&robot, &result[0].path, &Timing::default())
             .unwrap()
             .sample(250.0)
             .unwrap();
@@ -481,7 +489,7 @@ fn the_motion_through_a_singularity_stays_on_the_line() {
                 "{name}: through the singularity: {:?}",
                 result[0].stopped
             );
-            let samples = Trajectory::try_new(&robot, &result[0].path, 1.0)
+            let samples = Trajectory::time(&robot, &result[0].path, &Timing::default())
                 .unwrap()
                 .sample(250.0)
                 .unwrap();
@@ -778,9 +786,9 @@ fn motions_keep_the_joint_limits() {
         .collect();
     assert!(moved.len() > 100, "only {} motions", moved.len());
     for control_points in moved {
-        Trajectory::try_new(&robot, control_points, 1.0)
+        Trajectory::time(&robot, control_points, &Timing::default())
             .unwrap()
-            .check(&robot)
+            .check(&robot, None)
             .unwrap();
     }
 }
@@ -826,9 +834,9 @@ fn a_joint_at_its_limit_holds_there_while_the_others_carry_the_hand_on() {
             lowest - robot.lower()[1] < 1e-4,
             "{name}: the shoulder gets to {lowest}, not to its limit"
         );
-        Trajectory::try_new(&robot, control, 1.0)
+        Trajectory::time(&robot, control, &Timing::default())
             .unwrap()
-            .check(&robot)
+            .check(&robot, None)
             .unwrap();
         for pose in hand_poses(&robot, control) {
             let off = common::off_segment(pose.position, hand.position, end.position);
@@ -1094,7 +1102,7 @@ fn simultaneous_multi_hand_follow_tracks_both_arms_and_checks_self_collision() {
         assert_eq!(res[0].fraction, 1.0, "{}: {:?}", d.name(), res[0].stopped);
         assert!(res[0].stopped.is_none());
         let cp = &res[0].path;
-        let traj = Trajectory::try_new(&robot, cp, 1.0).unwrap();
+        let traj = Trajectory::time(&robot, cp, &Timing::default()).unwrap();
         let samples = traj.sample(250.0).unwrap();
         let n = robot.dof();
         let qs: Vec<&[f32]> = samples.positions.chunks(n).collect();
@@ -1195,7 +1203,7 @@ fn tool_offsets_target_a_held_objects_feature_in_follow_plan_and_ik() {
         let worlds = d.upload(&[World::default()]).unwrap();
         let res = batchplan::follow(&d, &worlds, std::slice::from_ref(&follow_path), &o).unwrap();
         assert_eq!(res[0].fraction, 1.0, "{}: {:?}", d.name(), res[0].stopped);
-        let traj = Trajectory::try_new(&robot, &res[0].path, 1.0).unwrap();
+        let traj = Trajectory::time(&robot, &res[0].path, &Timing::default()).unwrap();
         let samples = traj.sample(200.0).unwrap();
         let mut max_spout_drift = 0.0f32;
         let mut max_hand_arc = 0.0f32;
@@ -1313,7 +1321,7 @@ fn partial_dof_pose_tolerance_completes_descent_at_wrist_limit() {
         "axis_aligned stopped: {:?}",
         res[1].stopped
     );
-    let traj = Trajectory::try_new(&robot, &res[1].path, 1.0).unwrap();
+    let traj = Trajectory::time(&robot, &res[1].path, &Timing::default()).unwrap();
     let samples = traj.sample(200.0).unwrap();
     let target_z = target.rotation * Vec3::Z;
     for q in samples.positions.chunks(robot.dof()) {

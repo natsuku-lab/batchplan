@@ -7,8 +7,8 @@ use batchplan::rng::Rng;
 use batchplan::{
     Clearance, Device, Hand, HandSpeed, Held, IkOptions, IkProblem, JointTrajectory, Near,
     Obstacle, ObstacleId, Pick, Place, PlanOptions, PlanProblem, PlanResult, Pose, Release, Robot,
-    Shape, TaskFailure, TaskOptions, TaskPlan, ToolPath, ToolPathOptions, Touch, Trajectory, World,
-    WorldId, Worlds, ik, task, tool_path, trajopt,
+    Shape, TaskFailure, TaskOptions, TaskPlan, Timing, ToolPath, ToolPathOptions, Touch,
+    Trajectory, World, WorldId, Worlds, ik, task, tool_path, trajopt,
 };
 use glam::{Mat3, Quat, Vec3};
 use rayon::prelude::*;
@@ -638,7 +638,7 @@ impl Default for PickPlaceOptions {
     fn default() -> Self {
         Self {
             task: TaskOptions {
-                tool_speed: f32::INFINITY,
+                tool_speed: None,
                 min_fraction: 0.3,
                 ..TaskOptions::default()
             },
@@ -1106,7 +1106,7 @@ pub fn handover(
     let speed = |hand: Hand, q: &[f32]| HandSpeed {
         hand,
         linear: o.task.tool_speed,
-        angular: f32::INFINITY,
+        angular: None,
         near: o.task.tool_speed_near.map(|radius| Near {
             point: robot.ee_pose(q, hand).position,
             radius,
@@ -1118,15 +1118,25 @@ pub fn handover(
             .map(|(e, _, _)| {
                 let t = &tasks[e.task];
                 Ok([
-                    Trajectory::try_new(robot, &e.meet, 1.0)?,
+                    Trajectory::time(robot, &e.meet, &Timing::default())?,
                     // The taker ends its move in, and the giver starts its move away, at the
                     // object they hand over.
-                    Trajectory::with_hand_speed(
+                    Trajectory::time(
                         robot,
                         &e.take,
-                        &[speed(t.to, &e.take[e.take.len() - n..])],
+                        &Timing {
+                            hand_speeds: vec![speed(t.to, &e.take[e.take.len() - n..])],
+                            ..Timing::default()
+                        },
                     )?,
-                    Trajectory::with_hand_speed(robot, &e.leave, &[speed(t.from, &e.leave[..n])])?,
+                    Trajectory::time(
+                        robot,
+                        &e.leave,
+                        &Timing {
+                            hand_speeds: vec![speed(t.from, &e.leave[..n])],
+                            ..Timing::default()
+                        },
+                    )?,
                 ])
             })
             .collect::<Result<_>>()
@@ -1239,7 +1249,17 @@ fn describe_handover(robot: &Robot, from: Hand, to: Hand) -> String {
 fn timed(robot: &Robot, paths: &[(&[f32], f32)], dt: f32) -> Result<Vec<JointTrajectory>> {
     paths
         .par_iter()
-        .map(|&(path, speed_scale)| Trajectory::try_new(robot, path, speed_scale)?.sample(1.0 / dt))
+        .map(|&(path, speed_scale)| {
+            Trajectory::time(
+                robot,
+                path,
+                &Timing {
+                    speed_scale,
+                    ..Timing::default()
+                },
+            )?
+            .sample(1.0 / dt)
+        })
         .collect()
 }
 

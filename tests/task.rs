@@ -96,7 +96,7 @@ fn check_pick(robot: &Robot, start: &[f32], plan: &TaskPlan, at: Pose, lift: Vec
     let first = |t: &Trajectory| t.control_points[..n].to_vec();
     let last = |t: &Trajectory| t.control_points[t.control_points.len() - n..].to_vec();
     for t in plan.motions() {
-        t.check(robot).unwrap();
+        t.check(robot, None).unwrap();
     }
     assert_eq!(first(transit(plan)), start);
     assert_eq!(last(transit(plan)), plan.begin());
@@ -405,7 +405,7 @@ const NEAR_RADIUS: f32 = 0.02;
 /// `tool_speed` (`NEAR_CAP`) held near the contact alone, or all along.
 fn capped(near: bool) -> TaskOptions {
     TaskOptions {
-        tool_speed: NEAR_CAP,
+        tool_speed: Some(NEAR_CAP),
         tool_speed_near: near.then_some(NEAR_RADIUS),
         ..TaskOptions::default()
     }
@@ -631,7 +631,7 @@ fn the_fingers_may_touch_what_they_grasp_and_the_palm_may_not() {
     let mut world = scene(vec![]);
     world[BOX] = Obstacle::cuboid(Vec3::new(0.45, 0.2, wide.z), wide);
     let plans = pick_in(&device, world, pick_from(&robot, vec![top_across()]), &o).unwrap();
-    plans[0].approach.check(&robot).unwrap();
+    plans[0].approach.check(&robot, None).unwrap();
     // A tall box held 2 cm into its top, and 5.5 cm in, deeper than the fingers reach below the
     // palm.
     let tall = Vec3::new(HALF.x, HALF.y, 0.08);
@@ -701,7 +701,7 @@ fn a_picked_box_is_set_down_where_there_is_room() {
         let back = at.position - at.rotation * Vec3::Z * task.retreat;
         assert!(backed.position.distance(back) < 2e-3, "{name}");
         for t in plan.motions() {
-            t.check(&robot).unwrap();
+            t.check(&robot, None).unwrap();
         }
         // Without the table to set it on, it cannot be let go of there.
         let unsupported = Place {
@@ -790,7 +790,7 @@ fn a_place_carries_the_box_upright() {
         let free = batchplan::place(&device, &after, &[place(vec![level], vec![])], &o);
         let free = free.unwrap();
         let loose = free[0].as_ref().unwrap();
-        transit(&plans[0]).check(&robot).unwrap();
+        transit(&plans[0]).check(&robot, None).unwrap();
         let (kept, tipping) = (
             most_tilt(&robot, transit(&plans[0])),
             most_tilt(&robot, transit(&loose[0])),
@@ -2921,7 +2921,7 @@ fn a_place_lets_go_as_wide_as_it_has_room_to() {
         );
         assert_eq!(plan.opening, Some(first));
         for t in plan.motions() {
-            t.check(&robot).unwrap();
+            t.check(&robot, None).unwrap();
         }
         assert_eq!(
             plan.approach.control_points[plan.approach.control_points.len() - n..],

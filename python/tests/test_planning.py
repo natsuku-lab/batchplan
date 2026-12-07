@@ -485,9 +485,9 @@ def test_trajectories_start_moving_stop_and_cap_the_hand(ur5e_robot):
     motion = bp.StartMotion(velocity, np.zeros_like(velocity))
     moving = bp.PlanProblem(0, start, goal, start_motion=motion)
     path = bp.plan(device, worlds, [moving])[0].path
-    trajectory = bp.Trajectory.moving(ur5e_robot, path, motion)
+    trajectory = bp.Trajectory(ur5e_robot, path, start=motion)
     np.testing.assert_allclose(trajectory.at(0.0).velocity, velocity, atol=1e-4)
-    trajectory.check_from(ur5e_robot, bp.JointState(start, velocity))
+    trajectory.check(ur5e_robot, bp.JointState(start, velocity))
     with pytest.raises(bp.UnsafeError):
         trajectory.check(ur5e_robot)  # it doesn't start at rest
 
@@ -497,10 +497,10 @@ def test_trajectories_start_moving_stop_and_cap_the_hand(ur5e_robot):
     t = still.duration / 3
     stopped = still.stop(ur5e_robot, t)
     np.testing.assert_allclose(stopped.start, still.at(t).position, atol=1e-5)
-    stopped.check_from(ur5e_robot, still.at(t))
+    stopped.check(ur5e_robot, still.at(t))
     assert still.sample(100.0).dt == 0.01
 
-    slow = bp.Trajectory.with_hand_speed(ur5e_robot, still.control_points, bp.HandSpeed(0, 0.05))
+    slow = bp.Trajectory(ur5e_robot, still.control_points, hand_speeds=bp.HandSpeed(0, 0.05))
     assert slow.duration > 2 * still.duration, "a 5 cm/s cap slows a long reach"
     # The same cap near the goal alone: slower than none, far sooner than throughout; one cap or
     # a list of them, and many paths timed at once, each under its own.
@@ -508,7 +508,7 @@ def test_trajectories_start_moving_stop_and_cap_the_hand(ur5e_robot):
     assert arrive.radius == pytest.approx(0.08)
     near = bp.HandSpeed(0, 0.05, near=arrive)
     assert near.near.point == pytest.approx(arrive.point) and slow.duration > 0
-    arriving = bp.Trajectory.with_hand_speed(ur5e_robot, still.control_points, [near])
+    arriving = bp.Trajectory(ur5e_robot, still.control_points, hand_speeds=[near])
     assert still.duration < arriving.duration < 0.7 * slow.duration
     timed = bp.time(
         device, [still.control_points] * 3, hand_speeds=[[], [near], near.replace(near=None)]
@@ -517,21 +517,23 @@ def test_trajectories_start_moving_stop_and_cap_the_hand(ur5e_robot):
     with pytest.raises(bp.InputError):
         bp.time(device, [still.control_points] * 3, hand_speeds=[[near]])
     with pytest.raises(bp.InputError):
-        bp.Trajectory.with_hand_speed(
-            ur5e_robot, still.control_points, bp.HandSpeed(0, 0.05, near=bp.Near(arrive.point, 0.0))
+        bp.Trajectory(
+            ur5e_robot,
+            still.control_points,
+            hand_speeds=bp.HandSpeed(0, 0.05, near=bp.Near(arrive.point, 0.0)),
         )
     wrist = start.copy()
     wrist[5] += 2.0
     turn = bp.plan(device, worlds, [bp.PlanProblem(0, start, wrist)])[0].path
     uncapped = bp.Trajectory(ur5e_robot, turn)
     turning = bp.HandSpeed(0, angular=0.2)
-    capped = bp.Trajectory.with_hand_speed(ur5e_robot, turn, turning)
+    capped = bp.Trajectory(ur5e_robot, turn, hand_speeds=turning)
     assert capped.duration > 2 * uncapped.duration, "0.2 rad/s slows two radians of the wrist"
     # A cap at a tool's tip, 30 cm out from the axis the wrist turns about, where the hand's
     # frame stands nearly still.
-    at_hand = bp.Trajectory.with_hand_speed(ur5e_robot, turn, bp.HandSpeed(0, 0.1))
+    at_hand = bp.Trajectory(ur5e_robot, turn, hand_speeds=bp.HandSpeed(0, 0.1))
     tip = bp.HandSpeed(0, 0.1, tool_offset=bp.Pose((0.3, 0.0, 0.0)))
-    at_tip = bp.Trajectory.with_hand_speed(ur5e_robot, turn, tip)
+    at_tip = bp.Trajectory(ur5e_robot, turn, hand_speeds=tip)
     assert at_tip.duration > 2 * at_hand.duration, "the tip sweeps faster than the hand moves"
 
     slowed = bp.Robot.load(

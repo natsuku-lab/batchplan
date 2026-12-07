@@ -1,9 +1,9 @@
 //! UR5e arms drawing shapes with a pen: each arm's pen goes down onto its table, along a shape's
 //! edges and back up in straight lines (`batchplan::follow`), every arm in one call. The pen may
 //! touch the table (`Obstacle::touch`); with `--no-touch` every pen stops just above it instead.
-//! Each motion is timed with the pen under 15 cm/s (`Trajectory::with_hand_speed`). Writes the
-//! motions to `<out_dir>/drawing.json` (joint positions and the pen tip, 30 times a second) with
-//! the pen's URDF beside it, for a viewer to replay.
+//! Each motion is timed with the pen under 15 cm/s (`Timing::hand_speeds`). Writes the motions to
+//! `<out_dir>/drawing.json` (joint positions and the pen tip, 30 times a second) with the pen's
+//! URDF beside it, for a viewer to replay.
 //!
 //!   cargo run --release --bin drawing -- ../data/drawing          # 20 arms
 //!   cargo run --release --bin drawing -- ../data/drawing 64 --no-touch
@@ -16,8 +16,8 @@ use anyhow::{Result, ensure};
 use batchplan::glam::Vec3;
 use batchplan::rng::Rng;
 use batchplan::{
-    Device, Hand, HandSpeed, Obstacle, Pose, Robot, RobotOptions, ToolPath, ToolPathOptions, Touch,
-    Trajectory, World, WorldId,
+    Device, Hand, HandSpeed, Obstacle, Pose, Robot, RobotOptions, Timing, ToolPath,
+    ToolPathOptions, Touch, Trajectory, World, WorldId,
 };
 use batchplan_demos::ASSETS;
 
@@ -129,8 +129,8 @@ fn main() -> Result<()> {
 
     let speed = HandSpeed {
         hand: Hand(0),
-        linear: 0.15,
-        angular: 1.0,
+        linear: Some(0.15),
+        angular: Some(1.0),
         near: None,
         tool_offset: None,
     };
@@ -143,7 +143,15 @@ fn main() -> Result<()> {
             );
             continue;
         }
-        let samples = Trajectory::with_hand_speed(&robot, &followed.path, &[speed])?.sample(HZ)?;
+        let samples = Trajectory::time(
+            &robot,
+            &followed.path,
+            &Timing {
+                hand_speeds: vec![speed],
+                ..Timing::default()
+            },
+        )?
+        .sample(HZ)?;
         let positions: Vec<&[f32]> = samples.positions.chunks(robot.dof()).collect();
         let tip: Vec<[f32; 3]> = positions
             .iter()

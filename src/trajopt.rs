@@ -256,7 +256,7 @@ pub struct PlanProblem {
     pub goal: Goal,
     /// How the robot is already moving at `start`, to replan mid-motion; `None` starts at rest.
     /// The path's first three control points then continue that motion, and
-    /// [`crate::Trajectory::moving`] times it.
+    /// [`crate::Trajectory::time`] times it from there ([`crate::Timing::start`]).
     pub start_motion: Option<StartMotion>,
     /// Joints that stay where `start` has them, as an arm that waits while another moves
     /// (`Robot::hand_joints` lists an arm's); `goal` has the same values there. Searching,
@@ -1107,9 +1107,9 @@ enum Stopped {
 }
 
 /// Whether `path` can run from `problem`'s start: from rest, or from its moving start timed by
-/// `Trajectory::moving` from exactly that state, keeping every limit and joint range there as
-/// `Trajectory::check_from` checks. Momentum can carry a joint out of its range in the first span.
-/// Without `thorough`, the timing's first pass alone decides (see `topp::time_map`).
+/// `Trajectory::time` from exactly that state, keeping every limit and joint range there as
+/// `Trajectory::check` from it checks. Momentum can carry a joint out of its range in the first
+/// span. Without `thorough`, the timing's first pass alone decides (see `topp::time_map`).
 fn runs_from_start(robot: &Robot, problem: &PlanProblem, path: &[f32], thorough: bool) -> bool {
     let Some(m) = &problem.start_motion else {
         return true;
@@ -2217,7 +2217,7 @@ fn through_knots(out: &mut [f32], n: usize, free: std::ops::Range<usize>, robot:
 
 /// Pins `path`'s first three control points so the spline leaves `start` with `motion`'s velocity
 /// and acceleration at the knot interval uniform timing gives a straight path to `goal` (see
-/// [`crate::Trajectory::moving`]), at `longer` times the knot interval chosen for it.
+/// [`crate::Timing::start`]), at `longer` times the knot interval chosen for it.
 fn continue_motion(
     robot: &Robot,
     start: &[f32],

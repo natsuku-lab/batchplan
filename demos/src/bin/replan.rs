@@ -17,7 +17,7 @@ use batchplan::glam::Vec3;
 use batchplan::rng::Rng;
 use batchplan::{
     CollisionWeights, Device, Hand, IkOptions, IkProblem, JointState, Obstacle, PlanOptions,
-    PlanProblem, Pose, Robot, StartMotion, Trajectory, World, WorldId, Worlds,
+    PlanProblem, Pose, Robot, StartMotion, Timing, Trajectory, World, WorldId, Worlds,
 };
 use batchplan_demos::{Args, OPEN};
 
@@ -180,7 +180,14 @@ fn main() -> Result<()> {
                     continue;
                 };
                 motions[*i] = Motion {
-                    trajectory: Some(Trajectory::try_new(&robot, found.path, SPEED)?),
+                    trajectory: Some(Trajectory::time(
+                        &robot,
+                        found.path,
+                        &Timing {
+                            speed_scale: SPEED,
+                            ..Timing::default()
+                        },
+                    )?),
                     began: t,
                     goal: p
                         .goal
@@ -307,11 +314,16 @@ fn main() -> Result<()> {
                         velocity: now[i].velocity.clone(),
                         acceleration: now[i].acceleration.clone(),
                     };
-                    match replanned
-                        .at(k)
-                        .ok()
-                        .map(|found| Trajectory::moving(&robot, found.path, &motion))
-                    {
+                    match replanned.at(k).ok().map(|found| {
+                        Trajectory::time(
+                            &robot,
+                            found.path,
+                            &Timing {
+                                start: Some(motion.clone()),
+                                ..Timing::default()
+                            },
+                        )
+                    }) {
                         Some(Ok(trajectory)) => {
                             motions[i].trajectory = Some(trajectory);
                             motions[i].began = t;

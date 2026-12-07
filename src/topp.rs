@@ -94,20 +94,24 @@ impl HandRates {
             return Self {
                 rates,
                 stages: vec![],
-                limits: [whole.linear, whole.angular],
+                limits: whole.caps(),
             };
         }
         // The tightest cap of each kind is the limit, and a looser cap's rates count for less
         // by as much; a kind a cap leaves uncapped counts for nothing.
         let tightest =
             |of: fn(&HandSpeed) -> f32| caps.iter().map(of).fold(f32::INFINITY, f32::min);
-        let limits = [tightest(|cap| cap.linear), tightest(|cap| cap.angular)];
+        let limits = [tightest(|cap| cap.caps()[0]), tightest(|cap| cap.caps()[1])];
         let share = |limit: f32, tightest: f32| match limit.is_finite() {
             true => tightest / limit,
             false => 0.0,
         };
-        let counts =
-            |cap: &HandSpeed| [share(cap.linear, limits[0]), share(cap.angular, limits[1])];
+        let counts = |cap: &HandSpeed| {
+            [
+                share(cap.caps()[0], limits[0]),
+                share(cap.caps()[1], limits[1]),
+            ]
+        };
         // The caps of a hand's own frame apart from those of a tool's, which alone pay for the
         // shift to it: shifting all, three caps per sample timed 2.4% slower and two hands' caps
         // 1.5% (median of five alternated rounds, Panda paths on an Apple M3 Max, one codegen
@@ -1299,7 +1303,7 @@ impl Torques {
 #[cfg(all(test, feature = "plan"))]
 mod tests {
     use crate::device::Device;
-    use crate::timing::Trajectory;
+    use crate::timing::{Timing, Trajectory};
     use crate::trajopt::{PlanOptions, PlanProblem};
     use crate::world::World;
     use crate::{fixtures, spline};
@@ -1324,13 +1328,15 @@ mod tests {
         let plans = crate::plan(&device, &worlds, &problems, &PlanOptions::default()).unwrap();
         for (index, planned) in plans.iter().enumerate() {
             let planned = planned.unwrap_or_else(|why| panic!("motion {index} plans: {why}"));
-            let whole = Trajectory::try_new(&robot, planned.path, 1.0)
+            let whole = Trajectory::time(&robot, planned.path, &Timing::default())
                 .unwrap()
                 .duration();
             let mut path = planned.path.to_vec();
             for splits in 1..=2 {
                 path = spline::split(&path, n);
-                let split = Trajectory::try_new(&robot, &path, 1.0).unwrap().duration();
+                let split = Trajectory::time(&robot, &path, &Timing::default())
+                    .unwrap()
+                    .duration();
                 assert!(
                     split < 1.03 * whole,
                     "motion {index}, split {splits} times: {split} s, {whole} s whole"

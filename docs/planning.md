@@ -4,14 +4,14 @@ Planning in batchplan is three steps. IK and planning are batched calls on a [`D
 
 1. **IK** (`solve_ik`) turns target poses into joint configurations. `plan` runs it itself for a goal given as a pose.
 2. **Planning** (`plan`) finds a collision-free path from a start to a goal, a configuration or the hand's pose (the straight line, bent if an obstacle only grazes it, else RRT-Connect), then shortens and smooths it into a B-spline. Trajectory optimization can polish it further.
-3. **Timing** (`Trajectory::try_new`) turns the path into a trajectory a controller can run, within the robot's velocity, acceleration and jerk limits.
+3. **Timing** (`Trajectory::time`) turns the path into a trajectory a controller can run, within the robot's velocity, acceleration and jerk limits.
 
 Every call takes many problems, each naming its world, so one call can cover thousands of scenes.
 
 ```rust,no_run
 use batchplan::glam::{Quat, Vec3};
 use batchplan::{
-    Device, Error, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, Trajectory, World,
+    Device, Error, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, Timing, Trajectory, World,
 };
 
 fn main() -> Result<(), Error> {
@@ -35,7 +35,7 @@ fn main() -> Result<(), Error> {
     for (i, planned) in result.iter().enumerate() {
         match planned {
             Ok(planned) => {
-                let trajectory = Trajectory::try_new(&robot, planned.path, 1.0)?;
+                let trajectory = Trajectory::time(&robot, planned.path, &Timing::default())?;
                 println!("problem {i}: {:.2} s", trajectory.duration());
             }
             Err(why) => println!("problem {i}: {why}"),
@@ -187,7 +187,7 @@ fn main() -> Result<(), Error> {
 ```rust,no_run
 use batchplan::glam::Vec3;
 use batchplan::{
-    Device, Error, Hand, HandSpeed, Pose, Robot, RobotOptions, ToolPath, ToolPathOptions,
+    Device, Error, Hand, HandSpeed, Pose, Robot, RobotOptions, Timing, ToolPath, ToolPathOptions,
     Trajectory, World, WorldId,
 };
 
@@ -219,12 +219,16 @@ fn main() -> Result<(), Error> {
         // At 5 cm/s, turning as fast as the joints allow.
         let speed = HandSpeed {
             hand: Hand(0),
-            linear: 0.05,
-            angular: f32::INFINITY,
+            linear: Some(0.05),
+            angular: None,
             near: None,
             tool_offset: None,
         };
-        let descent = Trajectory::with_hand_speed(&robot, &followed.path, &[speed])?;
+        let capped = Timing {
+            hand_speeds: vec![speed],
+            ..Timing::default()
+        };
+        let descent = Trajectory::time(&robot, &followed.path, &capped)?;
         println!("lowered in {:.2} s", descent.duration());
     }
     Ok(())
@@ -235,7 +239,7 @@ fn main() -> Result<(), Error> {
 - **The motion.** A cubic B-spline fits the IK steps and rests at both ends. Its control points stay within joint limits, so one joint can reach its limit while the others continue moving. When successive endpoint poses accept the same configuration, the spline starts or finishes there without a dwell. The fitter checks any displaced knot against its requested pose. It inserts an interior stop when the fitted motion would otherwise leave the path tolerance, for example at a sharp corner. It is checked for collision at the planner's resolution, honouring [allowed contacts](perception.md#allowed-contacts), so an approach can end with the fingers around what they grasp.
 - **How far it got.** A motion that cannot finish goes as far as it can. `fraction` says how much of the path it covers, by its steps, and `stopped` why it ended there: `Unreachable` (beyond reach, at joint limits the other joints cannot make up for, as on an arm of six joints, at a singularity IK cannot step through, or where the joints left by `hold` cannot keep the hand on the path), `Collision`, or `Jump` (configurations either side, but no motion between them keeps the hand on the path, as when IK leaps to another branch). Near a singularity, IK given more `iterations` may instead carry the arm through, swinging the wrist on the way while the hand keeps to the path. Each names the pose it stopped before. A start that collides stops the motion before it moves, however short the path, even one that does not move the hand: `Collision` at `fraction` 0, with what it collides with in `contacts`, as `plan` fails with `StartCollides`. `paths` holds the motion that does run, ready for timing.
 - **Which hand missed.** For an `Unreachable` step, `waypoint` is the zero-based index of the input waypoint being approached. Each entry in `hands` gives the hand index, its interpolated `target` and the errors measured where its own solve of the step left it: hands that share no joint are each solved for the step even after one misses, and hands that share a joint are solved together, so a hand that `converged` could have taken the step. `position_error` is the full distance in meters and `rotation_error` is the full angle in radians at the tracked frame, including its tool offset. `converged` checks only the constrained axes against the step's IK tolerances. What the two errors of a hand under a `PoseTolerance` count is in `HandResidual`'s doc. The entries follow the requested order, then any hands sharing the grasp. `at` gives the first target outside tolerance, or the primary target if all final residuals meet tolerance. Several hands can miss at once; hands sharing the grasp are solved only once every tracked hand reached its pose. When a task's IK at the grasp or release misses its poses, `waypoint` is absent, `at` is the task's hand's grasp or release pose, and `hands` gives each hand that IK targeted as its nearest seed left it, as `IkFailure::Unreachable` does.
-- **Timing.** `Trajectory::with_hand_speed` times the motion as fast as the joints' limits allow with the hand under caps on its speed and on how fast it turns ([below](#executable-trajectories)); `Trajectory::try_new` times it by the joints alone.
+- **Timing.** `Trajectory::time` times the motion as fast as the joints' limits allow, with the hand under caps on its speed and on how fast it turns where `Timing::hand_speeds` gives them ([below](#executable-trajectories)).
 - **Held by two hands.** A path whose hand holds its object with other hands (`holding`, a `Held` with `also`) takes them along, the object rigid between them as the start holds it. The start must have every hand at its grasp, to what a pin allows ([two hands](robots.md#holding-objects)); each then keeps the place in the path's hand's frame it has there: at every step it is moved to it, on the joints of its own chain that the path's hand does not move and the path does not `hold`, and between steps and along the spline it keeps within `precision` and `rotation_precision` of it, the step halved until it does. The motion stops where one cannot reach its place (`Unreachable`) or keep to it between steps (`Jump`). Either hand's path will do. A hand that does not hold the object follows no path on joints that move one that does, unless the path holds them: an input error.
 - **Independent simultaneous hands (`ToolPath::also`).** Additional hands (`HandPath { hand, waypoints, tool_offset, tolerance }`) follow independent synchronized waypoints in lockstep with the primary hand, waypoint by waypoint, in a single collision-checked full-robot trajectory (checking world collisions and inter-arm self-collision along the whole spline). Disjoint arms solve simultaneously on their own joints; hands that share joints (a torso or mobile base) solve as one coupled damped-least-squares system.
 - **Custom TCP / held-object offsets (`tool_offset`, `tool_offsets`).** `ToolPath::tool_offset` (and `HandPath::tool_offset`) specifies a frame fixed in the hand's IK frame (such as a held object's frame via `Held::object_offset`, or a mug's spout or brush's tip via `Held::offset_in_hand`). Waypoints, straight-line interpolation, rotations, precisions and tolerances are tracked at that offset frame (e.g. rotating about a mug spout keeps the spout stationary while the hand arcs around it). `PlanProblem::tool_offsets` and `IkProblem::tool_offsets` (one per hand, `Held::object_offset()` for what a hand holds) target a held object or custom offset directly, and IK meets its position and rotation tolerances at that offset frame. Its steps still drive the hand's IK frame toward the target moved back by the offset, so a tool pose met only with the IK frame off that target, as where a joint limit keeps the hand turned, can be missed.
@@ -563,7 +567,7 @@ fn back_off(
 `join(&device, &worlds, &sequences)` runs consecutive motions without stopping between them, as MoveIt's Pilz planner blends a motion sequence. A `Sequence` names its world, its paths in order, each rest-to-rest as `plan` and `follow` return them and starting where the one before ends, and a blend radius for each join, as each item of a Pilz sequence gives its own.
 
 ```rust,no_run
-# use batchplan::{Device, Error, Hand, HandSpeed, Near, Sequence, Trajectory, World, WorldId};
+# use batchplan::{Device, Error, Hand, HandSpeed, Near, Sequence, Timing, Trajectory, World, WorldId};
 # fn run(device: &Device, transit: Vec<f32>, approach: Vec<f32>) -> Result<(), Error> {
 let robot = device.robot();
 let grasp = robot.ee_pose(&approach[approach.len() - robot.dof()..], Hand(0)).position;
@@ -578,15 +582,18 @@ let sequence = Sequence {
 let joined = batchplan::join(device, &worlds, &[sequence])?;
 // One path per stretch the robot moves without stopping: here one, unless the join stopped.
 // The hand comes as fast as the joints allow and covers the last 6 cm to the grasp at 5 cm/s.
-let arriving = HandSpeed {
-    hand: Hand(0),
-    linear: 0.05,
-    angular: f32::INFINITY,
-    near: Some(Near { point: grasp, radius: 0.06 }),
-    tool_offset: None,
+let arriving = Timing {
+    hand_speeds: vec![HandSpeed {
+        hand: Hand(0),
+        linear: Some(0.05),
+        angular: None,
+        near: Some(Near { point: grasp, radius: 0.06 }),
+        tool_offset: None,
+    }],
+    ..Timing::default()
 };
 for path in &joined[0].paths {
-    let trajectory = Trajectory::with_hand_speed(robot, path, &[arriving])?;
+    let trajectory = Trajectory::time(robot, path, &arriving)?;
     println!("{:.2} s", trajectory.duration());
 }
 # Ok(())
@@ -595,7 +602,7 @@ for path in &joined[0].paths {
 
 - **The blend.** Near a join, the joined path leaves the motions only while every hand is within the join's radius of where it is at the join (0 stops there), and is the motions themselves elsewhere: a tool path stays on its line outside the blend. Inside it, the path follows a curve that sets out and arrives along both motions without curving there, so jerk-limited timing can follow it at speed.
 - **Kept only where it is sooner.** Each join weighs three blends: the widest within the radius, one dropping half as many control points, and the narrowest. Those that make the stretch so far and the next motion finish sooner than with a stop between them are checked for collision, soonest first, and the first that is free is kept. A turn back, or a tight turn at speed, rarely gains, and keeps its stop. `Joined::blends` gives each join's radius, `None` where it stops. Joining never makes a sequence take longer.
-- **The result.** Per sequence, one path for each stretch the robot moves without stopping, to time with `Trajectory::try_new` or `with_hand_speed`. A stretch of one motion is that motion as given.
+- **The result.** Per sequence, one path for each stretch the robot moves without stopping, to time with `Trajectory::time`. A stretch of one motion is that motion as given.
 - **Holding an object.** A sequence's `holding` (a pick's `Held`) is carried through it: every blend is checked with the object in the hand, as `plan` and `follow` check a problem's, on the device without it. A carry joins into the move in of its place this way.
 - **What it gains.** On pick-like sequences, a transit into a straight move in and a straight move out into the next transit, a 5 cm radius finished 5.8% sooner on average on a reBot B601 (15% at most) and 8.4% on an SO-101 (17%), and joining 60 of them took 12 ms on 32 threads ([Benchmarks](benchmarks.md#joining-motions)). Motions that carry on in about the same direction gain more; a sharp turn needs most of a stop's braking anyway.
 - **Arriving slowly.** Each stretch has one timing. For the hand to come fast and reach a grasp slowly, time the stretch with a cap that holds near the grasp alone (`HandSpeed::near`, [below](#executable-trajectories)): a cap without it slows the whole stretch.
@@ -603,12 +610,17 @@ for path in &joined[0].paths {
 
 ## Executable trajectories
 
-`Trajectory::try_new(&robot, path, speed_scale)` keeps the path and adds a time map `s = σ(t)` (itself a uniform cubic B-spline), choosing the faster of two timings:
+`Trajectory::time(&robot, path, &timing)` keeps the path and adds a time map `s = σ(t)` (itself a uniform cubic B-spline), choosing the faster of two timings:
 
 - **Time-optimal** (TOPP-RA, Pham and Pham 2018): the fastest timing of the path under joint velocity and acceleration limits, plus a speed cap from the jerk limit, smoothed into a B-spline time map. Where the smoothed map overshoots a limit, the profile is solved again going slower there, and the map stretched by what overshoot remains. On planned Panda paths it takes 0.53 times as long as uniform timing on average and never longer (`tests/trajectory.rs`), at about 0.23 ms per trajectory on one of the Ryzen's threads ([runs](benchmarks.md#timing-for-less-work)).
 - **Uniform**: `σ(t) = t / h`, with the smallest `h` that keeps every joint within its limits. Velocity, acceleration and jerk are then B-splines over the control points' differences, so the bound holds exactly along the whole curve.
 
-Either is slowed by `speed_scale` (1.0 is as fast as the limits allow). Limits come from `RobotOptions::joint_limits` for joints it names, then from the robot description when it has them (URDF 1.2 `acceleration` and `jerk`), otherwise from `RobotOptions` (5 rad/s² and 50 rad/s³ by default). `Trajectory::with_hand_speed(&robot, path, &[HandSpeed])` keeps hands under caps too: `linear` on a hand's speed (m/s) and `angular` on how fast it turns (rad/s), where `f32::INFINITY` leaves one uncapped. Both timings keep them, and `check` checks the joints' limits only.
+Limits come from `RobotOptions::joint_limits` for joints it names, then from the robot description when it has them (URDF 1.2 `acceleration` and `jerk`), otherwise from `RobotOptions` (5 rad/s² and 50 rad/s³ by default). `Timing` says what else the timing keeps; `Timing::default()` times the path as fast as the limits allow:
+
+- **`speed_scale`** in (0, 1] slows the motion as MoveIt's scaling factors do: every joint within its velocity limit times it, its acceleration limit times its square and its jerk limit times its cube, the hands still under their caps as given.
+- **`hand_speeds`** keeps hands under caps too: `linear` on a hand's speed (m/s) and `angular` on how fast it turns (rad/s), `None` leaving one uncapped. Both timings keep them, and `check` checks the joints' limits only.
+- **`start`**, the motion a path planned from a moving start begins with ([below](#starting-from-a-moving-state)), timed at full speed without caps.
+- **`holding`**, what the hands carry, which weighs on the timing where the robot keeps torque limits ([below](#torque-limits)).
 
 A cap holds along the whole path, or, with `near: Some(Near { point, radius })`, only while the hand's frame is within `radius` of `point` (in the robot's frame): the motion slows as the hand enters that ball and runs as fast as the joints allow outside it. A ball as wide as the move to a grasp is long, around the grasp, covers that move and the first of the move away. Several caps hold together, each where it is, so one stretch from a grasp to a place can be slow at both ends.
 
@@ -616,18 +628,18 @@ A cap measures the hand's IK frame unless it names another: `tool_offset: Some(o
 
 - **For control loops**: `trajectory.at(t, &mut state)` writes position, velocity and acceleration without allocating.
 - **For datasets**: `trajectory.sample(hz)` returns fixed-rate samples.
-- **Many at once**: `time(&device, &paths, speed_scale, &each)` times every path of a call in one call on the device's threads, each as `Trajectory::try_new` times it, and gives each its trajectory or its error in order. `each` gives one `PathTiming` per path (`&[]` for none): its `hand_speeds`, the caps it keeps, and `holding`, what it holds, which it carries where the robot keeps torque limits (below).
-- **For safety layers**: a `Trajectory` is plain serializable data. `trajectory.check(&robot)` refuses one that is non-finite, does not start and end at rest, leaves a joint range, runs backward, or exceeds a velocity, acceleration or jerk limit.
+- **Many at once**: `time(&device, &paths, &timings)` times every path of a call in one call on the device's threads, each as `Trajectory::time` times it with its own `Timing` (`&[]` for the default for every path), and gives each its trajectory or its error in order.
+- **For safety layers**: a `Trajectory` is plain serializable data. `trajectory.check(&robot, None)` refuses one that is non-finite, does not start and end at rest, leaves a joint range, runs backward, or exceeds a velocity, acceleration or jerk limit.
 - **Its ends**: `trajectory.start()` and `trajectory.end()` are where it starts and comes to rest: its first and last control points, or for a stop, where the stop begins and ends along the path.
 - **Payloads**: with torque limits on (below), a held object's mass weighs on its timing. Without them, timing knows the joints' limits, not the load, and a heavy carry is timed as an empty one.
-- **For stopping**: `trajectory.stop(&robot, t)` is a controlled stop: the same path from time `t`, braking to rest as soon as an even deceleration within the limits allows, at once or after carrying on as it was going for one span of the stop's time map, whichever stops sooner along the path: while the motion still gathers speed, braking at once would break a jerk limit. It stays on the checked path, so it needs no new collision check; verify it with `check_from` and the state at `t`. On planned Panda reaches it takes 0.6 ms to compute a quarter of the way along (`examples/timing.rs`, an M4 Pro), rests in about two fifths of the time left, and errors where none of its braking maps fits before the path ends: late in short, fast motions, and for some states early in a motion at speed (52 of 960 through the first fifth of 48 planned motions).
+- **For stopping**: `trajectory.stop(&robot, t)` is a controlled stop: the same path from time `t`, braking to rest as soon as an even deceleration within the limits allows, at once or after carrying on as it was going for one span of the stop's time map, whichever stops sooner along the path: while the motion still gathers speed, braking at once would break a jerk limit. It stays on the checked path, so it needs no new collision check; verify it with `check` from the state at `t`. On planned Panda reaches it takes 0.6 ms to compute a quarter of the way along (`examples/timing.rs`, an M4 Pro), rests in about two fifths of the time left, and errors where none of its braking maps fits before the path ends: late in short, fast motions, and for some states early in a motion at speed (52 of 960 through the first fifth of 48 planned motions).
 
 ### Torque limits
 
 `RobotOptions::torque: Some(TorqueOptions { gravity })` keeps every joint's torque within its limit wherever a trajectory is timed, stopped or checked, under that gravity in the robot's frame ((0, 0, -9.81) by default; a robot on a wall or tilted has it along another direction). It is opt-in: `None`, the default, leaves every timing as it was, to the bit.
 
 - **What it reads.** Each link's mass, centre of mass and inertia, and each joint's torque (force) limit, from the description: URDF `<inertial>` and `<limit effort>`; MJCF `<inertial>`, or the mass of a body's geoms where MuJoCo takes it from them (`inertiafromgeom`: primitives by their closed forms, a mesh as MuJoCo's `inertia` mode says, which by default is the mesh's own where it is convex and unknown where not), joint `armature` and `actuatorfrcrange`, and each joint actuator's `gear` times its `forcerange` (a motor's `ctrlrange` where it has none); OpenUSD `PhysicsMassAPI` where it authors mass, centre of mass and inertia, a drive's `maxForce`, `MjcActuator` force ranges and `mjc:armature`. `JointLimits::torque` replaces a joint's limit. Nothing is guessed: loading fails where a moving link's mass is unknown (an MJCF geom with `shellinertia` or a mesh that is not convex under MuJoCo's default mesh inertia, which overestimates it, as the 2F-85's `base_mount`; a USD body whose mass PhysX would compute), where the description gives no mass, or where no joint has a torque limit. `robot.qualify()` lists links with geometry and no mass in `massless` first. A joint others follow (mimics, a loop's passive joints) bears their torques.
-- **What it carries.** `Held::payload` (`Inertial { mass, centre_of_mass, inertia }` in the object's frame; `Inertial::solid(mass, &shape)` spreads a mass through a shape evenly), `AttachedObject::inertial`, and `Pick::payload` for what a pick lifts. Every call that holds it is timed carrying it: tasks, `time` with `PathTiming::holding`, a `Follower`'s replans and stops, and a robot that has it attached. A held object without one weighs nothing: the arm keeps its own limits only. Hands that hold an object together cannot carry a mass, and a handover refuses one: how its weight is shared between the arms is not determined.
+- **What it carries.** `Held::payload` (`Inertial { mass, centre_of_mass, inertia }` in the object's frame; `Inertial::solid(mass, &shape)` spreads a mass through a shape evenly), `AttachedObject::inertial`, and `Pick::payload` for what a pick lifts. Every call that holds it is timed carrying it: tasks, `Timing::holding`, a `Follower`'s replans and stops, and a robot that has it attached. A held object without one weighs nothing: the arm keeps its own limits only. Hands that hold an object together cannot carry a mass, and a handover refuses one: how its weight is shared between the arms is not determined.
 - **How it is kept.** The torque along a path is `τ = A s̈ + B ṡ² + G`, with `A = M(q) q′`, `B = M(q) q″ + C(q, q′) q′` and `G = g(q)`, each from the recursive Newton-Euler algorithm at every TOPP stage, as toppra and Drake write TOPP's torque constraint: two more lines per joint and stage, beside acceleration's. The smoothed map is measured against the same coefficients between stages, and stretched or slowed where it overshoots as for acceleration. `check` measures each torque by the inverse dynamics at its samples. `robot.torque(&state)` is the inverse dynamics at one state, and `trajectory.torque_load(&robot)` each joint's largest torque as a share of its limit.
 - **Where it cannot.** Where gravity alone needs more torque than a joint has anywhere along the path, no timing holds it there and no stop could: `Error::Unsafe` names the joint, where along the path, and the torque. Planning does not know torque: such a path is found, then refused when it is timed.
 - **Not modelled.** Joint friction and damping, torque-speed curves and limits on how fast torque changes; a base moving outside the robot's joints.
@@ -635,17 +647,17 @@ A cap measures the hand's IK frame unless it names another: `tool_offset: Some(o
 
 ### Starting from a moving state
 
-To replan mid-motion, give `PlanProblem::start_motion` the robot's current velocity and acceleration. The spline's first control points then continue that motion, and `Trajectory::moving(&robot, path, &start_motion)` times it from exactly that state, as fast as the limits allow.
-- `plan` only returns splines that can run from that state: `Trajectory::moving` times them from it, keeping every limit and joint range, as `check_from` checks. Where momentum would carry a joint out of its range in the first span, longer first spans are tried; a path that still cannot run is not returned.
+To replan mid-motion, give `PlanProblem::start_motion` the robot's current velocity and acceleration. The spline's first control points then continue that motion, and `Trajectory::time` with `Timing::start` times it from exactly that state, as fast as the limits allow.
+- `plan` only returns splines that can run from that state: `Trajectory::time` times them from it, keeping every limit and joint range, as `check` from it checks. Where momentum would carry a joint out of its range in the first span, longer first spans are tried; a path that still cannot run is not returned.
 - The spline's first spans last as long as the robot needs to change its velocity (about |v| / a). Where it still cannot follow the motion, longer spans are tried, and then trajectory optimization smooths the spline until it can.
 - Timing gives the start the full limits, since its motion is not ours to choose, easing over the path's first two spans to those the rest keeps, and stretches the rest of the motion where its smoothed map needs it while keeping the start's speed. Replanned to new goals from halfway along planned Panda motions, at about 3 rad/s, motions take 3.5 s on average, against 12.9 s when timing gave up on such starts, and none took longer ([Benchmarks](benchmarks.md#replanning-while-moving)).
 - When reaches are replanned to the same goal from partway through, plans succeeded every time, with every joint below 1.5 rad/s and with one faster, near the Panda's full speed (24 of 24). Where one fails, momentum carries a joint out of its range or into the scene.
 - A path that cannot brake in time is refused with `Error::Unsafe`.
-- `trajectory.check_from(&robot, &state)` verifies that a trajectory starts at a given state: each position to 1e-4 of (1 + |q|) rad, each velocity and acceleration to 1e-4 of its value plus the joint's limit.
+- `trajectory.check(&robot, Some(&state))` verifies that a trajectory starts at a given state: each position to 1e-4 of (1 + |q|) rad, each velocity and acceleration to 1e-4 of its value plus the joint's limit.
 
 ```rust,no_run
 use batchplan::{
-    Device, Error, JointState, PlanOptions, PlanProblem, Robot, RobotOptions, StartMotion,
+    Device, Error, JointState, PlanOptions, PlanProblem, Robot, RobotOptions, StartMotion, Timing,
     Trajectory, World,
 };
 
@@ -672,8 +684,12 @@ fn main() -> Result<(), Error> {
     };
     let result = batchplan::plan(&device, &worlds, &[problem], &PlanOptions::default())?;
     if let Ok(planned) = result.at(0) {
-        let trajectory = Trajectory::moving(&robot, planned.path, &motion)?;
-        trajectory.check_from(&robot, &now)?;
+        let moving = Timing {
+            start: Some(motion),
+            ..Timing::default()
+        };
+        let trajectory = Trajectory::time(&robot, planned.path, &moving)?;
+        trajectory.check(&robot, Some(&now))?;
         println!("{:.2} s from the moving start", trajectory.duration());
     }
     Ok(())
@@ -705,7 +721,7 @@ A `Follower` runs a trajectory while the world changes. Each `tick(&device, &wor
 ```rust,no_run
 use batchplan::{
     Device, Error, FollowStatus, Follower, FollowerOptions, Keeps, PlanOptions, PlanProblem, Robot,
-    RobotOptions, Trajectory, World, WorldId,
+    RobotOptions, Timing, Trajectory, World, WorldId,
 };
 
 fn main() -> Result<(), Error> {
@@ -721,7 +737,7 @@ fn main() -> Result<(), Error> {
     let Ok(planned) = result.at(0) else {
         return Ok(());
     };
-    let trajectory = Trajectory::try_new(&robot, planned.path, 1.0)?;
+    let trajectory = Trajectory::time(&robot, planned.path, &Timing::default())?;
     // A trajectory from `plan`: the follower keeps only its goal, and may replan its path.
     let replan = FollowerOptions {
         keeps: Keeps::Goal,
@@ -751,5 +767,5 @@ fn main() -> Result<(), Error> {
 | `PlanOptions::control_points` | 24 | Control points of the spline and of optimized seeds: more follow longer paths more closely. A searched path that no spline this size follows gets more. |
 | `PlanOptions::seeds` | 0 | Trajectory optimization seeds per problem: with 2, paths are about 3% shorter (shorter than cuRobo's on its benchmark), at milliseconds per problem. |
 | `PlanOptions::iterations` | 100 | L-BFGS steps of each optimized seed: more shorten them further, at proportional cost. |
-| `RobotOptions::velocity_scale`, `acceleration_scale`, `jerk_scale` | 1 | A slower robot everywhere: plans, timings, checks and replanning from motion all keep to the scaled limits. `Trajectory::try_new`'s speed scale slows one trajectory instead. |
+| `RobotOptions::velocity_scale`, `acceleration_scale`, `jerk_scale` | 1 | A slower robot everywhere: plans, timings, checks and replanning from motion all keep to the scaled limits. `Timing::speed_scale` slows one trajectory instead. |
 | `PlanOptions::time_budget` | none | Bounded latency, at the cost of determinism. |

@@ -7,7 +7,7 @@ mod common;
 use batchplan::rng::Rng;
 use batchplan::{
     CollisionWeights, Device, Hand, IkOptions, IkProblem, Obstacle, Part, PlanOptions, PlanProblem,
-    Pose, Robot, RobotOptions, SphereOptions, Trajectory, World, WorldId, Worlds,
+    Pose, Robot, RobotOptions, SphereOptions, Timing, Trajectory, World, WorldId, Worlds,
 };
 use glam::{Quat, Vec3};
 
@@ -538,7 +538,7 @@ fn plans_hold_an_arm_still() {
             }
             if let Ok(planned) = result.at(p) {
                 // Blending equal control points is exact up to rounding.
-                for q in Trajectory::try_new(&robot, planned.path, 1.0)
+                for q in Trajectory::time(&robot, planned.path, &Timing::default())
                     .unwrap()
                     .sample(100.0)
                     .unwrap()

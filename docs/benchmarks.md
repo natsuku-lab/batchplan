@@ -26,7 +26,7 @@ One robot model for every planner, one checker for every output, one machine, pl
 
 | Planner | Version | Timed per query | Defaults | Matched |
 |---|---|---|---|---|
-| batchplan | ef619b1 | `plan` on its scene: straight line or RRT-Connect, simplification, a B-spline; for trajectories, also `Trajectory::try_new` and sampling at 100 Hz | `PlanOptions::default()` | No clearance |
+| batchplan | ef619b1 | `plan` on its scene: straight line or RRT-Connect, simplification, a B-spline; for trajectories, also `Trajectory::time` and sampling at 100 Hz | `PlanOptions::default()` | No clearance |
 | [VAMP](https://github.com/KavrakiLab/vamp) | 0.6.4, C++, `-O3 -march=native` | Building the scene, RRT-Connect (1 rad steps), simplification | 100,000 samples | 10,000 samples |
 | [OMPL](https://ompl.kavrakilab.org) | 1.7.0, C++, with VAMP's state checks | `RRTConnect`, `simplifySolution` | Edges checked every 1% of the space's extent | Every 1/32 rad |
 | [RoboPlan](https://github.com/open-planning/roboplan) | 0.7.0, Python, Coal | Its scene, RRT-Connect, shortcutting; for trajectories, TOPP-RA in each of its four modes | Edge steps of 0.05 rad, 100,000 nodes | 1/32 rad |
@@ -342,7 +342,7 @@ cannot improve duration under the jerk limit.
 ## Replanning while moving
 
 `examples/timing.rs` replans Panda motions from halfway along their paths, with nonzero joint
-velocities, using `Trajectory::moving`. In three alternating Ryzen runs, the timing change in
+velocities, timing them from those (`Timing::start`). In three alternating Ryzen runs, the timing change in
 [008bc10](https://github.com/natsuku-lab/batchplan/commit/008bc10) reduced mean duration from 12.93 s to
 3.76 s on 61 replans. Timing each path on one thread cost 1,160 µs instead of 735 µs.
 
@@ -491,7 +491,7 @@ cargo run --release --example timing -- --payload 3
 The share of steps with a servo at its PWM limit is in brackets; at 7.4 V none were. On the Ryzen, at 9d49051.
 
 - **Speed, not jerk, sets how far the arm lags.** At about the same duration, a quarter of the jerk limit tracks no better than a slower speed or acceleration.
-- **At 5 V the SO-101 cannot keep up with its limits at full speed.** Its servos sit at the PWM limit on 7.4% of steps, and the worst motion lags 58°; at 0.75 of the speed, 0.8% and 29°. `Trajectory::try_new`'s speed scale, or `RobotOptions::velocity_scale`, slows it.
+- **At 5 V the SO-101 cannot keep up with its limits at full speed.** Its servos sit at the PWM limit on 7.4% of steps, and the worst motion lags 58°; at 0.75 of the speed, 0.8% and 29°. `Timing::speed_scale`, or `RobotOptions::velocity_scale`, slows it.
 - **[Joined](#joining-motions) pick-like sequences track as their motions do one after another:** 16.2° against 16.6° at 5 V, joined within 5 cm, finishing 8% sooner.
 
 ## Bimanual handovers

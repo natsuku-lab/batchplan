@@ -11,8 +11,8 @@ use batchplan::rng::Rng;
 use batchplan::{
     AttachedObject, CollisionModel, CollisionWeights, Contact, Device, Error, Hand, HandConstraint,
     IkOptions, IkProblem, IkResult, IkSeed, Obstacle, Part, PlanOptions, PlanProblem, PlanResult,
-    Pose, Robot, RobotOptions, RobotPart, SdfGrid, Shape, SphereOptions, Touch, Trajectory, World,
-    WorldId,
+    Pose, Robot, RobotOptions, RobotPart, SdfGrid, Shape, SphereOptions, Timing, Touch, Trajectory,
+    World, WorldId,
 };
 use glam::{EulerRot, Quat, Vec2, Vec3};
 
@@ -1005,8 +1005,8 @@ fn gpu_plans_are_collision_free_under_cpu_check() {
     let planned = (plan_problems.iter().zip(result.iter()))
         .filter_map(|(prob, answer)| Some((prob, answer.ok()?.path)));
     for (prob, cp) in planned {
-        let trajectory = Trajectory::try_new(&robot, cp, 1.0).unwrap();
-        trajectory.check(&robot).unwrap();
+        let trajectory = Trajectory::time(&robot, cp, &Timing::default()).unwrap();
+        trajectory.check(&robot, None).unwrap();
         let samples = trajectory
             .sample(per_span / trajectory.knot_interval)
             .unwrap();

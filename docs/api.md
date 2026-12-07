@@ -384,25 +384,22 @@ Guide: [planning.md](planning.md#executable-trajectories).
 
 | | |
 |---|---|
-| `time(device, paths, speed_scale, each)` | Times each of `paths` as `Trajectory::try_new` times one, on the device's threads: the paths a call planned, timed in one call. |
-| `PathTiming` | What one path of `time` keeps beside the robot's limits. Fields: `hand_speeds`, `holding`. |
+| `time(device, paths, timings)` | Times each of `paths` as `Trajectory::time` times one, each with its own of `timings` (one per path, or none to time every path as `Timing::default` does), on the device's threads: the paths a call planned, timed in one call. |
+| `Timing` | How `Trajectory::time` times a path, beside the robot's velocity, acceleration and jerk limits. Fields: `speed_scale`, `hand_speeds`, `start`, `holding`. |
 | `JointState` | Joint position, velocity and acceleration at one instant. Fields: `position`, `velocity`, `acceleration`. |
 | `JointState::new(dof)` | Zeros for `dof` joints, to fill with `Trajectory::at`. |
-| `HandSpeed` | Caps on how fast a hand moves, on top of the joints' limits, for `Trajectory::with_hand_speed`. Fields: `hand`, `linear`, `angular`, `near`, `tool_offset`. |
+| `HandSpeed` | Caps on how fast a hand moves, on top of the joints' limits, for `Timing::hand_speeds`. Fields: `hand`, `linear`, `angular`, `near`, `tool_offset`. |
 | `Near` | The part of a path a `HandSpeed` holds on: where its capped frame (`HandSpeed::tool_offset`) is within `radius` of `point`. Fields: `point`, `radius`. |
 | `Trajectory` | A rest-to-rest joint trajectory: a path whose first three and last three control points are equal, and the time map that runs along it. Fields: `dof`, `control_points`, `knot_interval`, `time_points`. |
-| `Trajectory::try_new(robot, control_points, speed_scale)` | Times a planned path (`[points, dof]` control points, at least 7) as fast as the robot's velocity, acceleration and jerk limits allow, then slows it by `speed_scale` in (0, 1]. |
-| `Trajectory::with_hand_speed(robot, control_points, speeds)` | Times a planned path as fast as `Trajectory::try_new` does while each of `speeds` keeps its hand under its caps too: along the whole path, as a tool moved along one (`follow`) may need, or only near a point (`HandSpeed::near`), as a motion joined into the move to a grasp needs to arrive slowly. |
-| `Trajectory::moving(robot, control_points, motion)` | Times a path planned from a moving start (`PlanProblem::start_motion`) so that it starts with exactly that velocity and acceleration, which its first three control points encode. |
+| `Trajectory::time(robot, control_points, timing)` | Times a planned path (`[points, dof]` control points, at least 7) as fast as the robot's velocity, acceleration and jerk limits allow, and the hands' caps, then slows it as `timing` says (`Timing`): the trajectory a controller runs. |
 | `Trajectory::duration()` | Seconds from its start to where it comes to rest. |
 | `Trajectory::start()` | The configuration it starts at: its first control point, or where a stop begins along its path. |
 | `Trajectory::end()` | The configuration it comes to rest at: its last control point, or where a stop ends, short of its path's end. |
 | `Trajectory::at(t, out)` | The state at time `t` (clamped to the trajectory), written into `out` without allocating. |
 | `Trajectory::stop(robot, t)` | This trajectory from time `t` on, braking to rest along its path: a controlled stop, on a path already checked, for when the motion must not go on (an obstacle appeared, a replan failed). |
 | `Trajectory::sample(hz)` | The trajectory sampled `hz` times per second, from its start to its exact end. |
-| `Trajectory::check(robot)` | Verifies the trajectory is safe to run on `robot`: finite, at rest at both ends, within every position limit, and within every velocity, acceleration and jerk limit: exactly for uniform timing, at 64 points per time-map span otherwise. |
+| `Trajectory::check(robot, from)` | Verifies the trajectory is safe to run on `robot`: finite, at rest at both ends, within every position limit, and within every velocity, acceleration and jerk limit: exactly for uniform timing, at 64 points per time-map span otherwise. |
 | `Trajectory::torque_load(robot)` | Each joint's largest torque along the trajectory as a share of its limit on that side, sampled as `Trajectory::check` samples it: 1 at the limit, 0 for a joint without one. Guide: [torque limits](planning.md#torque-limits). |
-| `Trajectory::check_from(robot, start)` | `Trajectory::check` for a trajectory that starts in motion (`Trajectory::moving`): it must start at `start` instead of at rest, each position to 1e-4 of (1 + \|q\|) rad, and each velocity and acceleration to 1e-4 of its value plus the joint's limit. |
 
 ## Live motion
 

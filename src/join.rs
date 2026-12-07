@@ -28,7 +28,7 @@ use crate::edges::{self, Deferred, EdgeQuery, Search};
 use crate::error::{Result, ensure_input};
 use crate::held::{self, Held};
 use crate::robot::Robot;
-use crate::timing::Trajectory;
+use crate::timing::{Timing, Trajectory};
 use crate::types::{Hand, WorldId};
 use crate::{rrt, spline};
 
@@ -65,7 +65,7 @@ const RESOLUTION: f32 = 1.0 / 32.0;
 #[non_exhaustive]
 pub struct Joined {
     /// Its motions as joined, one rest-to-rest path (B-spline control points, for
-    /// [`Trajectory::try_new`](crate::Trajectory::try_new)) for each stretch the robot moves
+    /// [`Trajectory::time`](crate::Trajectory::time)) for each stretch the robot moves
     /// without stopping, in order. Every join blended gives one path; every stop starts another.
     pub paths: Vec<Vec<f32>>,
     /// Per join: the radius its blend turns within (meters), the farthest any hand is from its
@@ -295,7 +295,7 @@ impl<'a> Joining<'a> {
         let apart: Vec<f32> = (0..=last)
             .map(|k| {
                 if blended(k) {
-                    Trajectory::try_new(robot, &sequence.paths[k], 1.0)
+                    Trajectory::time(robot, &sequence.paths[k], &Timing::default())
                         .map_or(f32::INFINITY, |t| t.duration())
                 } else {
                     0.0
@@ -405,9 +405,10 @@ impl<'a> Joining<'a> {
         timed
     }
 
-    /// Seconds a rest-to-rest path takes, timed as [`Trajectory::try_new`] times it.
+    /// Seconds a rest-to-rest path takes, timed as [`Trajectory::time`] times it at full speed.
     fn duration(&self, path: &[f32]) -> f32 {
-        Trajectory::try_new(self.robot, path, 1.0).map_or(f32::INFINITY, |t| t.duration())
+        Trajectory::time(self.robot, path, &Timing::default())
+            .map_or(f32::INFINITY, |t| t.duration())
     }
 
     /// Decides the seam under way: blended within `radius`, its stretch then taking `duration`, and

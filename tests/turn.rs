@@ -82,7 +82,7 @@ fn hand_poses(robot: &Robot, t: &Trajectory) -> Vec<Pose> {
 /// starts at the grasp `at`.
 fn check_joined(robot: &Robot, plan: &TaskPlan, at: Pose, name: &str) -> Trajectory {
     for t in plan.motions() {
-        t.check(robot).unwrap();
+        t.check(robot, None).unwrap();
     }
     let turn = plan.turn.clone().expect("a turn's plan turns");
     let transit = plan.transit.as_ref().expect("the task plans its transit");
@@ -192,7 +192,7 @@ fn a_lever_turned_about_its_hinge_follows_the_arc() {
     // gripped from above 10 cm from the hinge and swung 60 degrees.
     let robot = common::panda().unwrap();
     let o = TaskOptions {
-        tool_speed: 0.03,
+        tool_speed: Some(0.03),
         ..TaskOptions::default()
     };
     let precision = ToolPathOptions::default().precision;
@@ -230,8 +230,8 @@ fn a_lever_turned_about_its_hinge_follows_the_arc() {
             .windows(2)
             .map(|w| w[0].position.distance(w[1].position));
         let fastest = gaps.fold(0.0f32, f32::max) / (turn.knot_interval / 64.0);
-        assert!(fastest <= o.tool_speed * 1.02, "{name}: {fastest} m/s");
-        assert!(turn.duration() >= 0.1 * FRAC_PI_3 / o.tool_speed, "{name}");
+        assert!(fastest <= 0.03 * 1.02, "{name}: {fastest} m/s");
+        assert!(turn.duration() >= 0.1 * FRAC_PI_3 / 0.03, "{name}");
         let end = screw.carry(at, FRAC_PI_3);
         let ended = poses[poses.len() - 1];
         assert!(ended.position.distance(end.position) < 1e-3, "{name}");
@@ -785,7 +785,7 @@ fn drawer_draws_are_signed_world_translations_and_stops_report_meters() {
             assert_eq!(last(&plan.approach), first(draw), "{name}");
             assert_eq!(last(draw), first(&plan.depart), "{name}");
             for motion in plan.motions() {
-                motion.check(&robot).unwrap();
+                motion.check(&robot, None).unwrap();
             }
             let poses = hand_poses(&robot, draw);
             let end = at.position + direction * t.distance;

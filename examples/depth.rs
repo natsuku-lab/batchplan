@@ -16,7 +16,7 @@ use anyhow::Result;
 use batchplan::rng::Rng;
 use batchplan::{
     CollisionWeights, DepthImage, Device, IkOptions, IkProblem, Intrinsics, Obstacle, Occlusion,
-    PlanOptions, PlanProblem, Pose, SdfGrid, SdfOptions, Trajectory, World, WorldId,
+    PlanOptions, PlanProblem, Pose, SdfGrid, SdfOptions, Timing, Trajectory, World, WorldId,
 };
 use glam::Vec3;
 use rayon::prelude::*;
@@ -119,7 +119,7 @@ fn main() -> Result<()> {
     let (mut samples, mut worst) = (vec![], f32::INFINITY);
     let solved = result.iter().flatten();
     for planned in solved {
-        let trajectory = Trajectory::try_new(&robot, planned.path, 1.0)?;
+        let trajectory = Trajectory::time(&robot, planned.path, &Timing::default())?;
         samples.extend(
             trajectory
                 .sample(32.0 / trajectory.knot_interval)?

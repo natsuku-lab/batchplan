@@ -10,8 +10,8 @@ mod common;
 use batchplan::rng::Rng;
 use batchplan::{
     CollisionWeights, Device, Hand, HandConstraint, Held, Joined, Obstacle, PlanOptions,
-    PlanProblem, Pose, Robot, Sequence, ToolPath, ToolPathOptions, Trajectory, World, WorldId,
-    Worlds,
+    PlanProblem, Pose, Robot, Sequence, Timing, ToolPath, ToolPathOptions, Trajectory, World,
+    WorldId, Worlds,
 };
 use glam::{Quat, Vec3};
 
@@ -68,7 +68,7 @@ fn corner(device: &Device, worlds: &Worlds, down: f32, side: f32) -> (Vec<Vec<f3
 
 /// The configurations a path passes through, timed and sampled at 500 Hz.
 fn samples(robot: &Robot, path: &[f32]) -> Vec<f32> {
-    let trajectory = Trajectory::try_new(robot, path, 1.0).unwrap();
+    let trajectory = Trajectory::time(robot, path, &Timing::default()).unwrap();
     trajectory.sample(500.0).unwrap().positions
 }
 
@@ -76,7 +76,11 @@ fn samples(robot: &Robot, path: &[f32]) -> Vec<f32> {
 fn duration(robot: &Robot, paths: &[Vec<f32>]) -> f32 {
     paths
         .iter()
-        .map(|p| Trajectory::try_new(robot, p, 1.0).unwrap().duration())
+        .map(|p| {
+            Trajectory::time(robot, p, &Timing::default())
+                .unwrap()
+                .duration()
+        })
         .sum()
 }
 
@@ -98,8 +102,8 @@ fn joined_motions_turn_within_the_blend_and_finish_sooner() {
         );
         let path = &joined.paths[0];
 
-        let trajectory = Trajectory::try_new(&robot, path, 1.0).unwrap();
-        trajectory.check(&robot).unwrap();
+        let trajectory = Trajectory::time(&robot, path, &Timing::default()).unwrap();
+        trajectory.check(&robot, None).unwrap();
         let apart = duration(&robot, &paths);
         assert!(
             trajectory.duration() < apart,
@@ -173,8 +177,8 @@ fn planned_motions_join_within_the_limits_alike_on_every_device() {
             &paths[2][paths[2].len() - n..],
             "{name}"
         );
-        let trajectory = Trajectory::try_new(&robot, path, 1.0).unwrap();
-        trajectory.check(&robot).unwrap();
+        let trajectory = Trajectory::time(&robot, path, &Timing::default()).unwrap();
+        trajectory.check(&robot, None).unwrap();
         let apart = duration(&robot, &paths);
         assert!(
             trajectory.duration() < 0.9 * apart,
@@ -344,9 +348,9 @@ fn a_kept_stop_ends_one_stretch_at_rest_and_starts_the_next() {
         "they meet"
     );
     for stretch in stretches {
-        Trajectory::try_new(&robot, stretch, 1.0)
+        Trajectory::time(&robot, stretch, &Timing::default())
             .unwrap()
-            .check(&robot)
+            .check(&robot, None)
             .unwrap();
     }
 }

@@ -51,7 +51,15 @@ fn sweep_at(robot: &Robot, device: &Device, speed: f32) -> Trajectory {
     let problem = PlanProblem::new(FROM.to_vec(), TO.to_vec());
     let plans = batchplan::plan(device, &worlds, &[problem], &PlanOptions::default()).unwrap();
     let path = plans.at(0).expect("a free sweep plans").path;
-    Trajectory::try_new(robot, path, speed).unwrap()
+    Trajectory::time(
+        robot,
+        path,
+        &Timing {
+            speed_scale: speed,
+            ..Timing::default()
+        },
+    )
+    .unwrap()
 }
 
 fn state_at(trajectory: &Trajectory, t: f32) -> JointState {
@@ -222,7 +230,7 @@ fn with_no_time_to_replan_the_robot_stops_before_the_box() {
             "{statuses:?}"
         );
         let (stop, from) = stop.expect("it stopped");
-        stop.check_from(&robot, &from).unwrap();
+        stop.check(&robot, Some(&from)).unwrap();
     }
 }
 
@@ -1675,7 +1683,15 @@ fn carry_at(robot: &Robot, device: &Device, speed: f32) -> Trajectory {
         .at(0)
         .expect("a free sweep plans holding the rod")
         .path;
-    Trajectory::try_new(robot, path, speed).unwrap()
+    Trajectory::time(
+        robot,
+        path,
+        &Timing {
+            speed_scale: speed,
+            ..Timing::default()
+        },
+    )
+    .unwrap()
 }
 
 /// A box of half size `half` at the rod's far end as `trajectory` has it at time `t`: 21 cm out
@@ -2045,12 +2061,20 @@ fn line(robot: &Robot, device: &Device) -> (Trajectory, Vec3, Vec3) {
     assert_eq!(followed.fraction, 1.0, "{:?}", followed.stopped);
     let speed = HandSpeed {
         hand: Hand(0),
-        linear: 0.1,
-        angular: f32::INFINITY,
+        linear: Some(0.1),
+        angular: None,
         near: None,
         tool_offset: None,
     };
-    let trajectory = Trajectory::with_hand_speed(robot, &followed.path, &[speed]).unwrap();
+    let trajectory = Trajectory::time(
+        robot,
+        &followed.path,
+        &Timing {
+            hand_speeds: vec![speed],
+            ..Timing::default()
+        },
+    )
+    .unwrap();
     (trajectory, from.position, to.position)
 }
 
@@ -2331,7 +2355,15 @@ fn replans_keep_the_constraints_the_trajectory_was_planned_with() {
         let plans = batchplan::plan(&device, &empty, &[problem], &PlanOptions::default()).unwrap();
         let Ok(planned) = plans.at(0) else { continue };
         let path = planned.path;
-        let first = Trajectory::try_new(&robot, path, 0.5).unwrap();
+        let first = Trajectory::time(
+            &robot,
+            path,
+            &Timing {
+                speed_scale: 0.5,
+                ..Timing::default()
+            },
+        )
+        .unwrap();
         let mut blocked = scene.clone();
         blocked.add(box_at(&robot, &first, 0.6 * first.duration()));
         let blocked = device.upload(&[blocked]).unwrap();

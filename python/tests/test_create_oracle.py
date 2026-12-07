@@ -39,7 +39,7 @@ def test_one_joined_motion_capped_near_the_grasp_beats_a_stop_start_chain(tasks_
     near = bp.HandSpeed(0, 0.05, near=bp.Near(grasp.position, 0.05))
 
     def timed(path):
-        return bp.Trajectory.with_hand_speed(tasks_robot, path, near)
+        return bp.Trajectory(tasks_robot, path, hand_speeds=near)
 
     chain = sum(timed(path).duration for path in (over, descent))
     joined = bp.join(device, worlds, [bp.Sequence(0, [over, descent], [0.05])])[0]
@@ -82,10 +82,8 @@ def test_one_tool_path_through_a_corner_against_two_strokes(tasks_robot):
         both = bp.follow(device, worlds, [bp.ToolPath(0, start, [corner, end])])[0].path
         first = bp.follow(device, worlds, [bp.ToolPath(0, start, [corner])])[0].path
         second = bp.follow(device, worlds, [bp.ToolPath(0, first[-1], [end])])[0].path
-        strokes = (bp.Trajectory.with_hand_speed(tasks_robot, p, cap) for p in (first, second))
-        return bp.Trajectory.with_hand_speed(tasks_robot, both, cap), sum(
-            t.duration for t in strokes
-        )
+        strokes = (bp.Trajectory(tasks_robot, p, hand_speeds=cap) for p in (first, second))
+        return bp.Trajectory(tasks_robot, both, hand_speeds=cap), sum(t.duration for t in strokes)
 
     one, strokes = one_and_strokes(15.0)
     assert one.duration < strokes, (one.duration, strokes)
@@ -112,7 +110,7 @@ def test_a_tools_tip_is_capped_through_its_offset_in_the_hand(tasks_robot):
     path = np.array([q] * 19)
     path[:, -1] += 1.6 * (np.clip(np.arange(19), 2, 16) - 2) / 14.0
     at_tip = bp.HandSpeed(0, 0.1, tool_offset=held.offset_in_hand(tip))
-    timed = bp.Trajectory.with_hand_speed(tasks_robot, path, at_tip).sample(1000.0)
+    timed = bp.Trajectory(tasks_robot, path, hand_speeds=at_tip).sample(1000.0)
     tips = [held.object_pose(tasks_robot, row).mul_pose(tip).position for row in timed.positions]
     top = speeds(np.array(tips), timed.dt).max()
     assert 0.09 < top < 0.101, f"the tip moves at {top} m/s"

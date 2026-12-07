@@ -13,7 +13,7 @@ use batchplan::{
     Held, IkOptions, IkProblem, IkResult, IkSeed, JointState, Obstacle, ObstacleId, Place,
     PlanOptions, PlanProblem, Pose, Pull, RestOptions, RestProblem, Robot, RobotOptions, SdfGrid,
     Sequence, ServoOptions, Shape, SphereOptions, StartMotion, Surface, SurfaceGraspOptions,
-    TaskOptions, ToolPathOptions, Touch, Trajectory, Turn, World, WorldId, WorldPart,
+    TaskOptions, Timing, ToolPathOptions, Touch, Trajectory, Turn, World, WorldId, WorldPart,
 };
 use glam::{Quat, Vec3};
 
@@ -943,7 +943,7 @@ fn obstacles_of_no_size_are_measured_and_kept_out_of_on_every_device() {
             .at(0)
             .unwrap_or_else(|why| panic!("{name}: {why}"))
             .path;
-        let samples = Trajectory::try_new(&robot, path, 1.0)
+        let samples = Trajectory::time(&robot, path, &Timing::default())
             .unwrap()
             .sample(1000.0)
             .unwrap()
@@ -2178,7 +2178,7 @@ fn each_answer_is_planned_in_its_problems_world() {
             let world = problems[i].world;
             // Every reported path is collision-free in its own world along its whole length.
             let n = robot.dof();
-            let trajectory = Trajectory::try_new(&robot, planned.path, 1.0).unwrap();
+            let trajectory = Trajectory::time(&robot, planned.path, &Timing::default()).unwrap();
             let q = trajectory
                 .sample(32.0 / trajectory.knot_interval)
                 .unwrap()
@@ -2472,7 +2472,7 @@ fn reaches_replan_mid_motion_at_full_speed() {
     let solved = (rest.iter().zip(&problems))
         .filter_map(|(planned, problem)| Some((planned.ok()?, problem)));
     for (planned, problem) in solved {
-        let trajectory = Trajectory::try_new(&robot, planned.path, 1.0).unwrap();
+        let trajectory = Trajectory::time(&robot, planned.path, &Timing::default()).unwrap();
         trajectory.at(0.4 * trajectory.duration(), &mut state);
         if state.velocity.iter().fold(0.0f32, |m, v| m.max(v.abs())) < 1.5 {
             continue;
@@ -2513,10 +2513,18 @@ fn reaches_replan_mid_motion_at_full_speed() {
         for (i, planned) in solved {
             let problem = &moving[i];
             let motion = problem.start_motion.as_ref().unwrap();
-            let trajectory = Trajectory::moving(&robot, planned.path, motion).unwrap();
-            trajectory.check_from(&robot, &states[i]).unwrap();
+            let trajectory = Trajectory::time(
+                &robot,
+                planned.path,
+                &Timing {
+                    start: Some(motion.clone()),
+                    ..Timing::default()
+                },
+            )
+            .unwrap();
+            trajectory.check(&robot, Some(&states[i])).unwrap();
             assert!(
-                matches!(trajectory.check(&robot), Err(Error::Unsafe(_))),
+                matches!(trajectory.check(&robot, None), Err(Error::Unsafe(_))),
                 "{}: a moving start passes as rest",
                 d.name()
             );
@@ -2949,7 +2957,7 @@ fn plans_without_seeds_ignore_the_optimization_weights() {
     let moving: Vec<PlanProblem> = (rest.iter().zip(&problems))
         .filter_map(|(planned, problem)| Some((planned.ok()?, problem)))
         .map(|(planned, problem)| {
-            let trajectory = Trajectory::try_new(&robot, planned.path, 1.0).unwrap();
+            let trajectory = Trajectory::time(&robot, planned.path, &Timing::default()).unwrap();
             trajectory.at(0.4 * trajectory.duration(), &mut state);
             let motion = StartMotion {
                 velocity: state.velocity.clone(),

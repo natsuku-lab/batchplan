@@ -12,8 +12,8 @@ use std::f32::consts::FRAC_PI_2;
 use batchplan::rng::Rng;
 use batchplan::{
     Device, Error, Hand, HandSpeed, Held, IkProblem, Inertial, JointLimits, JointState, Near,
-    Obstacle, PathTiming, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, SphereOptions,
-    StartMotion, TorqueOptions, Trajectory, World, WorldId,
+    Obstacle, PlanOptions, PlanProblem, Pose, Robot, RobotOptions, SphereOptions, StartMotion,
+    Timing, TorqueOptions, Trajectory, World, WorldId,
 };
 use glam::{Quat, Vec3};
 
@@ -87,8 +87,8 @@ fn trajectories_stay_within_limits_everywhere() {
     ];
     let mut peak = [0.0f32; 3];
     for path in planned(&robot, 16) {
-        let trajectory = Trajectory::try_new(&robot, &path, 1.0).unwrap();
-        trajectory.check(&robot).unwrap();
+        let trajectory = Trajectory::time(&robot, &path, &Timing::default()).unwrap();
+        trajectory.check(&robot, None).unwrap();
         let dt = trajectory.knot_interval / 64.0;
         let samples = trajectory.sample(1.0 / dt).unwrap();
         let (p, v, a) = (
@@ -180,7 +180,7 @@ fn samples_of_a_path_along_a_limit_stay_within_it() {
         }
         let (first, last) = (points[0].clone(), points[3].clone());
         let cp = [vec![first; 3], points, vec![last; 3]].concat().concat();
-        let samples = Trajectory::try_new(&robot, &cp, 1.0)
+        let samples = Trajectory::time(&robot, &cp, &Timing::default())
             .unwrap()
             .sample(2000.0)
             .unwrap();
@@ -205,13 +205,18 @@ fn many_paths_are_timed_in_one_call_as_each_alone() {
         Device::cpu(&robot).unwrap(),
         Device::cpu_threads(&robot, 3).unwrap(),
     ];
+    let half = Timing {
+        speed_scale: 0.5,
+        ..Timing::default()
+    };
     for device in devices {
         let name = device.name();
         for count in [paths.len(), 1, 0] {
-            let timed = batchplan::time(&device, &paths[..count], 0.5, &[]).unwrap();
+            let halves = vec![half.clone(); count];
+            let timed = batchplan::time(&device, &paths[..count], &halves).unwrap();
             assert_eq!(timed.len(), count, "{name}");
             for (i, (timed, path)) in timed.iter().zip(&paths).enumerate() {
-                match (timed, Trajectory::try_new(&robot, path, 0.5)) {
+                match (timed, Trajectory::time(&robot, path, &half)) {
                     (Ok(timed), Ok(alone)) => assert_eq!(*timed, alone, "{name}: path {i}"),
                     (Err(Error::Input(_)), Err(Error::Input(_))) => assert_eq!(i, 3, "{name}"),
                     (timed, alone) => panic!("{name}: path {i}: {timed:?} against {alone:?}"),
@@ -232,8 +237,8 @@ fn many_paths_are_timed_in_one_call_as_each_alone() {
                 };
                 let cap = |near: Option<Near>| HandSpeed {
                     hand: Hand(0),
-                    linear: 0.1,
-                    angular: f32::INFINITY,
+                    linear: Some(0.1),
+                    angular: None,
                     near,
                     tool_offset: None,
                 };
@@ -244,44 +249,42 @@ fn many_paths_are_timed_in_one_call_as_each_alone() {
                 }
             })
             .collect();
-        let lists: Vec<PathTiming> = caps
-            .iter()
-            .map(|caps| PathTiming {
-                hand_speeds: caps,
-                ..Default::default()
-            })
-            .collect();
+        let timings = |speed_scale: f32| -> Vec<Timing> {
+            let each = caps.iter().map(|caps| Timing {
+                speed_scale,
+                hand_speeds: caps.clone(),
+                ..Timing::default()
+            });
+            each.collect()
+        };
+        let (full, slowed_down) = (timings(1.0), timings(0.5));
         let (full, half) = (
-            batchplan::time(&device, &paths, 1.0, &lists).unwrap(),
-            batchplan::time(&device, &paths, 0.5, &lists).unwrap(),
+            batchplan::time(&device, &paths, &full).unwrap(),
+            batchplan::time(&device, &paths, &slowed_down).unwrap(),
         );
         let mut slowed = 0;
         for (i, path) in paths.iter().enumerate() {
-            let Ok(alone) = Trajectory::with_hand_speed(&robot, path, &caps[i]) else {
+            let Ok(alone) = Trajectory::time(&robot, path, &timings(1.0)[i]) else {
                 assert_eq!(i, 3, "{name}");
                 assert!(matches!(full[i], Err(Error::Input(_))), "{name}");
                 continue;
             };
             let (full, half) = (full[i].as_ref().unwrap(), half[i].as_ref().unwrap());
             assert_eq!(*full, alone, "{name}: path {i}");
-            assert_eq!(half.time_points, alone.time_points, "{name}: path {i}");
-            assert_eq!(
-                half.knot_interval,
-                2.0 * alone.knot_interval,
-                "{name}: path {i}"
-            );
-            let free = Trajectory::try_new(&robot, path, 1.0).unwrap();
+            let half_alone = Trajectory::time(&robot, path, &slowed_down[i]).unwrap();
+            assert_eq!(*half, half_alone, "{name}: path {i}");
+            let free = Trajectory::time(&robot, path, &Timing::default()).unwrap();
             slowed += usize::from(alone.duration() > free.duration());
             assert_eq!(caps[i].is_empty(), alone == free, "{name}: path {i}");
         }
         assert!(slowed >= 8, "{name}: {slowed} paths slowed by their caps");
-        // A list for some paths only is refused.
+        // Timings for some paths only are refused.
         assert!(matches!(
-            batchplan::time(&device, &paths, 1.0, &lists[..2]),
+            batchplan::time(&device, &paths, &timings(1.0)[..2]),
             Err(Error::Input(_))
         ));
         // The paths differ, so one's trajectory in another's place would show.
-        let timed = batchplan::time(&device, &paths, 0.5, &[]).unwrap();
+        let timed = batchplan::time(&device, &paths, &[]).unwrap();
         let durations: Vec<f32> = timed.iter().flatten().map(Trajectory::duration).collect();
         assert!(
             durations.windows(2).any(|w| w[0] != w[1]),
@@ -293,7 +296,7 @@ fn many_paths_are_timed_in_one_call_as_each_alone() {
 #[test]
 fn sampling_does_not_allocate() {
     let robot = common::panda().unwrap();
-    let trajectory = Trajectory::try_new(&robot, &planned(&robot, 4)[0], 1.0).unwrap();
+    let trajectory = Trajectory::time(&robot, &planned(&robot, 4)[0], &Timing::default()).unwrap();
     let mut state = JointState::new(robot.dof());
     let before = ALLOCATIONS.with(Cell::get);
     let mut checksum = 0.0;
@@ -318,13 +321,20 @@ fn check_rejects_unsafe_trajectories() {
     let robot = common::panda().unwrap();
     let n = robot.dof();
     let path = &planned(&robot, 4)[0];
-    let good = Trajectory::try_new(&robot, path, 1.0).unwrap();
-    good.check(&robot).unwrap();
+    let good = Trajectory::time(&robot, path, &Timing::default()).unwrap();
+    good.check(&robot, None).unwrap();
     // Timing refuses what it cannot honour instead of producing an unsafe or empty trajectory.
     for scale in [0.0, -1.0, 1.5, f32::NAN] {
         assert!(
             matches!(
-                Trajectory::try_new(&robot, path, scale),
+                Trajectory::time(
+                    &robot,
+                    path,
+                    &Timing {
+                        speed_scale: scale,
+                        ..Timing::default()
+                    }
+                ),
                 Err(Error::Input(_))
             ),
             "speed scale {scale}"
@@ -332,7 +342,7 @@ fn check_rejects_unsafe_trajectories() {
     }
     assert!(
         matches!(
-            Trajectory::try_new(&robot, &path[..6 * n], 1.0),
+            Trajectory::time(&robot, &path[..6 * n], &Timing::default()),
             Err(Error::Input(_))
         ),
         "six control points"
@@ -343,7 +353,7 @@ fn check_rejects_unsafe_trajectories() {
     );
     let points = good.control_points.len() / n;
     let rejects = |t: Trajectory, why: &str| {
-        let err = t.check(&robot).expect_err(why);
+        let err = t.check(&robot, None).expect_err(why);
         eprintln!("{why}: {err}");
         assert!(
             matches!(err, Error::Unsafe(_)),
@@ -366,8 +376,8 @@ fn check_rejects_unsafe_trajectories() {
         q[0] = q0;
         cp.extend(q);
     }
-    let sweep = Trajectory::try_new(&robot, &cp, 1.0).unwrap();
-    sweep.check(&robot).unwrap();
+    let sweep = Trajectory::time(&robot, &cp, &Timing::default()).unwrap();
+    sweep.check(&robot, None).unwrap();
     let mut faster = sweep;
     faster.knot_interval *= 0.9;
     rejects(faster, "a sweep timed to its limits, sped up");
@@ -386,7 +396,7 @@ fn check_rejects_unsafe_trajectories() {
 
     let mut fewer = good;
     fewer.dof = n - 1;
-    let err = fewer.check(&robot).unwrap_err();
+    let err = fewer.check(&robot, None).unwrap_err();
     assert!(matches!(&err, Error::Input(_)), "{err:?}");
 }
 
@@ -422,8 +432,8 @@ fn time_optimal_timing_beats_uniform_timing_within_the_limits() {
     };
     let (mut ratios, mut peak) = (vec![], [0.0f32; 3]);
     for path in planned(&robot, 16) {
-        let trajectory = Trajectory::try_new(&robot, &path, 1.0).unwrap();
-        trajectory.check(&robot).unwrap();
+        let trajectory = Trajectory::time(&robot, &path, &Timing::default()).unwrap();
+        trajectory.check(&robot, None).unwrap();
         ratios.push(trajectory.duration() / uniform(&path));
         // Four times denser than the check samples.
         let dt = trajectory.knot_interval / 256.0;
@@ -487,8 +497,8 @@ fn straight_lines_take_little_longer_than_their_slowest_joint_needs() {
                 }
             })
             .fold(0.0, f32::max);
-        let trajectory = Trajectory::try_new(&robot, &path, 1.0).unwrap();
-        trajectory.check(&robot).unwrap();
+        let trajectory = Trajectory::time(&robot, &path, &Timing::default()).unwrap();
+        trajectory.check(&robot, None).unwrap();
         ratios.push(trajectory.duration() / soonest);
     }
     assert!(cruising > 0, "no joint reaches its velocity limit");
@@ -527,7 +537,15 @@ fn moving_starts_are_timed_from_their_motion_or_refused() {
         };
         cp.extend(q);
     }
-    let err = Trajectory::moving(&robot, &cp, &motion).unwrap_err();
+    let err = Trajectory::time(
+        &robot,
+        &cp,
+        &Timing {
+            start: Some(motion),
+            ..Timing::default()
+        },
+    )
+    .unwrap_err();
     assert!(matches!(err, Error::Unsafe(_)), "{err:?}");
     // Control points that do not continue the motion are an input error.
     let still = StartMotion {
@@ -535,12 +553,19 @@ fn moving_starts_are_timed_from_their_motion_or_refused() {
         acceleration: vec![0.0; n],
     };
     assert!(matches!(
-        Trajectory::moving(&robot, &cp, &still),
+        Trajectory::time(
+            &robot,
+            &cp,
+            &Timing {
+                start: Some(still),
+                ..Timing::default()
+            }
+        ),
         Err(Error::Input(_))
     ));
     // A path that starts moving cannot be timed as if from rest.
     assert!(matches!(
-        Trajectory::try_new(&robot, &cp, 1.0),
+        Trajectory::time(&robot, &cp, &Timing::default()),
         Err(Error::Input(_))
     ));
 }
@@ -564,7 +589,7 @@ fn replanning_while_moving_is_timed_about_as_fast_as_from_rest() {
     let (mut replanned, mut against_rest) = (0, 0.0);
     let solved = (plans.iter().enumerate()).filter_map(|(i, answer)| Some((i, answer.ok()?)));
     for (i, planned) in solved.take(12) {
-        let trajectory = Trajectory::try_new(&robot, planned.path, 1.0).unwrap();
+        let trajectory = Trajectory::time(&robot, planned.path, &Timing::default()).unwrap();
         trajectory.at(0.5 * trajectory.duration(), &mut state);
         let motion = StartMotion {
             velocity: state.velocity.clone(),
@@ -580,11 +605,19 @@ fn replanning_while_moving_is_timed_about_as_fast_as_from_rest() {
         let (Ok(from_rest), Ok(from_moving)) = (both.at(0), both.at(1)) else {
             continue;
         };
-        let from_rest = Trajectory::try_new(&robot, from_rest.path, 1.0)
+        let from_rest = Trajectory::time(&robot, from_rest.path, &Timing::default())
             .unwrap()
             .duration();
-        let moving = Trajectory::moving(&robot, from_moving.path, &motion).unwrap();
-        moving.check_from(&robot, &state).unwrap();
+        let moving = Trajectory::time(
+            &robot,
+            from_moving.path,
+            &Timing {
+                start: Some(motion.clone()),
+                ..Timing::default()
+            },
+        )
+        .unwrap();
+        moving.check(&robot, Some(&state)).unwrap();
         assert!(
             moving.duration() < 3.0 * from_rest,
             "motion {i}: {} s from its moving start, {from_rest} s from rest",
@@ -627,7 +660,7 @@ fn paths_planned_from_a_moving_start_run_from_it() {
         let (mut moving, mut states) = (vec![], vec![]);
         let solved = plans.iter().filter_map(Result::ok);
         for (k, planned) in solved.take(96).enumerate() {
-            let trajectory = Trajectory::try_new(&robot, planned.path, 1.0).unwrap();
+            let trajectory = Trajectory::time(&robot, planned.path, &Timing::default()).unwrap();
             trajectory.at([0.3, 0.5, 0.7][k % 3] * trajectory.duration(), &mut state);
             let motion = StartMotion {
                 velocity: state.velocity.clone(),
@@ -651,8 +684,16 @@ fn paths_planned_from_a_moving_start_run_from_it() {
         );
         for (i, planned) in solved {
             let motion = moving[i].start_motion.as_ref().unwrap();
-            let trajectory = Trajectory::moving(&robot, planned.path, motion).unwrap();
-            if let Err(e) = trajectory.check_from(&robot, &states[i]) {
+            let trajectory = Trajectory::time(
+                &robot,
+                planned.path,
+                &Timing {
+                    start: Some(motion.clone()),
+                    ..Timing::default()
+                },
+            )
+            .unwrap();
+            if let Err(e) = trajectory.check(&robot, Some(&states[i])) {
                 panic!("replan {i}: {e}");
             }
         }
@@ -669,8 +710,16 @@ fn paths_planned_from_a_moving_start_run_from_it() {
         });
         for (index, seed, path) in kept {
             let motion = moving[index].start_motion.as_ref().unwrap();
-            let trajectory = Trajectory::moving(&robot, path, motion).unwrap();
-            if let Err(e) = trajectory.check_from(&robot, &states[index]) {
+            let trajectory = Trajectory::time(
+                &robot,
+                path,
+                &Timing {
+                    start: Some(motion.clone()),
+                    ..Timing::default()
+                },
+            )
+            .unwrap();
+            if let Err(e) = trajectory.check(&robot, Some(&states[index])) {
                 panic!("replan {index}, seed {seed}: {e}");
             }
         }
@@ -739,14 +788,22 @@ fn a_moving_start_is_timed_where_a_coarse_measure_finds_no_map() {
         velocity: state.velocity.clone(),
         acceleration: state.acceleration.clone(),
     };
-    let trajectory = Trajectory::moving(&robot, &path, &motion).unwrap();
-    trajectory.check_from(&robot, &state).unwrap();
+    let trajectory = Trajectory::time(
+        &robot,
+        &path,
+        &Timing {
+            start: Some(motion),
+            ..Timing::default()
+        },
+    )
+    .unwrap();
+    trajectory.check(&robot, Some(&state)).unwrap();
 }
 
 #[test]
 fn a_moving_start_keeps_its_limits_between_the_samples_checked() {
     // A path `plan` returned for the SO-101 from 15% of the way along a motion. Its timing keeps
-    // the limits at every sample `check_from` reads. Where it crosses the path's knots,
+    // the limits at every sample `check` reads. Where it crosses the path's knots,
     // acceleration has a corner and jerk jumps: held only at evenly spaced samples, or with one
     // sample at each crossing rather than one either side, its jerk reaches 1.038 times a limit.
     let robot = Robot::load(
@@ -799,7 +856,15 @@ fn a_moving_start_keeps_its_limits_between_the_samples_checked() {
         -0.5973948, 1.0020908, -1.0573488, 0.4444648, 0.23736095, -0.0006812662,
         -0.5973948, 1.0020908, -1.0573488, 0.4444648, 0.23736095, -0.0006812662,
     ];
-    let trajectory = Trajectory::moving(&robot, &path, &motion).unwrap();
+    let trajectory = Trajectory::time(
+        &robot,
+        &path,
+        &Timing {
+            start: Some(motion),
+            ..Timing::default()
+        },
+    )
+    .unwrap();
     // Jerk by differences of acceleration: finer steps than these read f32 rounding.
     let (samples, mut state) = (4_000, JointState::new(robot.dof()));
     let step = trajectory.duration() / samples as f32;
@@ -895,8 +960,16 @@ fn a_replan_keeps_the_start_only_the_timings_second_pass_fits() {
             .at(0)
             .unwrap_or_else(|why| panic!("world {world}: {why}"))
             .path;
-        let trajectory = Trajectory::moving(&ur5e, path, &motion).unwrap();
-        trajectory.check_from(&ur5e, &state).unwrap();
+        let trajectory = Trajectory::time(
+            &ur5e,
+            path,
+            &Timing {
+                start: Some(motion.clone()),
+                ..Timing::default()
+            },
+        )
+        .unwrap();
+        trajectory.check(&ur5e, Some(&state)).unwrap();
     }
 }
 
@@ -925,19 +998,27 @@ fn scaled_limits_slow_every_motion() {
     }
     for path in planned(&robot, 8) {
         let (fast, slow_trajectory) = (
-            Trajectory::try_new(&robot, &path, 1.0).unwrap(),
-            Trajectory::try_new(&slow, &path, 1.0).unwrap(),
+            Trajectory::time(&robot, &path, &Timing::default()).unwrap(),
+            Trajectory::time(&slow, &path, &Timing::default()).unwrap(),
         );
-        slow_trajectory.check(&slow).unwrap();
+        slow_trajectory.check(&slow, None).unwrap();
         let ratio = slow_trajectory.duration() / fast.duration();
         assert!(
             (ratio - 2.0).abs() < 0.02,
             "half the limits took {ratio} times as long"
         );
         // Half the speed scale stretches time by two exactly.
-        let half = Trajectory::try_new(&robot, &path, 0.5).unwrap();
+        let half = Trajectory::time(
+            &robot,
+            &path,
+            &Timing {
+                speed_scale: 0.5,
+                ..Timing::default()
+            },
+        )
+        .unwrap();
         assert!((half.duration() - 2.0 * fast.duration()).abs() < 1e-5 * fast.duration());
-        half.check(&robot).unwrap();
+        half.check(&robot, None).unwrap();
     }
     for bad in [
         scaled(0.0, 1.0, 1.0),
@@ -993,9 +1074,9 @@ fn turning_in_place(robot: &Robot) -> (Vec<f32>, Pose) {
     (points.flatten().collect(), tip)
 }
 
-/// Caps on the hand's speed and turning hold and bind along planned paths, as does a cap at a
-/// tool's tip, which the hand's turning swings as the hand moves; a cap at the tip holds the tip,
-/// where the hand turns in place, under it.
+/// Caps on the hand's speed and turning hold and bind along planned paths, at full speed and
+/// slowed, as does a cap at a tool's tip, which the hand's turning swings as the hand moves; a cap
+/// at the tip holds the tip, where the hand turns in place, under it.
 #[test]
 fn hand_speed_caps_hold_and_bind() {
     let robot = common::panda().unwrap();
@@ -1004,48 +1085,68 @@ fn hand_speed_caps_hold_and_bind() {
     let mut ratios = vec![];
     for path in &paths {
         // Each cap alone, then both, at half how fast the joints' limits alone move the hand.
-        let fastest = Trajectory::try_new(&robot, path, 1.0).unwrap();
+        let fastest = Trajectory::time(&robot, path, &Timing::default()).unwrap();
         let [linear, angular] = hand_motion(&robot, &fastest, Pose::IDENTITY)
             .0
             .map(|peak| peak / 2.0);
         assert!(linear > 0.1 && angular > 0.1, "the hand barely moves");
         let caps = [
-            [linear, f32::INFINITY],
-            [f32::INFINITY, angular],
-            [linear, angular],
+            [Some(linear), None],
+            [None, Some(angular)],
+            [Some(linear), Some(angular)],
         ];
-        for cap in caps {
+        for [linear, angular] in caps {
             let speed = HandSpeed {
                 hand: Hand(0),
-                linear: cap[0],
-                angular: cap[1],
+                linear,
+                angular,
                 near: None,
                 tool_offset: None,
             };
-            let trajectory = Trajectory::with_hand_speed(&robot, path, &[speed]).unwrap();
-            trajectory.check(&robot).unwrap();
-            let (peaks, totals) = hand_motion(&robot, &trajectory, Pose::IDENTITY);
-            // The least time the hand's travel and turn take at its caps.
-            let at_caps = (totals[0] / cap[0]).max(totals[1] / cap[1]);
-            ratios.push(trajectory.duration() / at_caps);
-            assert!(
-                peaks.iter().zip(cap).all(|(p, c)| *p <= c * (1.0 + 1e-3)),
-                "under caps {cap:?} the hand reaches {peaks:?}"
-            );
-            assert!(
-                peaks.iter().zip(cap).any(|(p, c)| *p > 0.9 * c),
-                "no cap of {cap:?} is close to binding: {peaks:?}"
-            );
+            let cap = [linear, angular].map(|cap| cap.unwrap_or(f32::INFINITY));
+            // Slowed to half, the joints slow and the hand keeps the same caps: at its peak, as
+            // fast as at full speed.
+            for speed_scale in [1.0, 0.5] {
+                let timing = Timing {
+                    speed_scale,
+                    hand_speeds: vec![speed],
+                    ..Timing::default()
+                };
+                let trajectory = Trajectory::time(&robot, path, &timing).unwrap();
+                trajectory.check(&robot, None).unwrap();
+                let (peaks, totals) = hand_motion(&robot, &trajectory, Pose::IDENTITY);
+                if speed_scale == 1.0 {
+                    // The least time the hand's travel and turn take at its caps.
+                    let at_caps = (totals[0] / cap[0]).max(totals[1] / cap[1]);
+                    ratios.push(trajectory.duration() / at_caps);
+                }
+                assert!(
+                    peaks.iter().zip(cap).all(|(p, c)| *p <= c * (1.0 + 1e-3)),
+                    "under caps {cap:?} at {speed_scale} the hand reaches {peaks:?}"
+                );
+                assert!(
+                    peaks.iter().zip(cap).any(|(p, c)| *p > 0.9 * c),
+                    "no cap of {cap:?} is close to binding at {speed_scale}: {peaks:?}"
+                );
+            }
         }
         let cap = hand_motion(&robot, &fastest, tip).0[0] / 2.0;
         let at_tip = HandSpeed {
             hand: Hand(0),
-            linear: cap,
-            angular: f32::INFINITY,
+            linear: Some(cap),
+            angular: None,
             near: None,
             tool_offset: Some(tip),
         };
-        let trajectory = Trajectory::with_hand_speed(&robot, path, &[at_tip]).unwrap();
+        let trajectory = Trajectory::time(
+            &robot,
+            path,
+            &Timing {
+                hand_speeds: vec![at_tip],
+                ..Timing::default()
+            },
+        )
+        .unwrap();
         let peak = hand_motion(&robot, &trajectory, tip).0[0];
         assert!(
             peak <= cap * (1.0 + 1e-3) && peak > 0.9 * cap,
@@ -1062,21 +1163,29 @@ fn hand_speed_caps_hold_and_bind() {
     // A hand with neither cap is timed as the joints alone allow.
     let uncapped = HandSpeed {
         hand: Hand(0),
-        linear: f32::INFINITY,
-        angular: f32::INFINITY,
+        linear: None,
+        angular: None,
         near: None,
         tool_offset: None,
     };
     for path in &paths {
         assert_eq!(
-            Trajectory::with_hand_speed(&robot, path, &[uncapped]).unwrap(),
-            Trajectory::try_new(&robot, path, 1.0).unwrap()
+            Trajectory::time(
+                &robot,
+                path,
+                &Timing {
+                    hand_speeds: vec![uncapped],
+                    ..Timing::default()
+                }
+            )
+            .unwrap(),
+            Trajectory::time(&robot, path, &Timing::default()).unwrap()
         );
     }
     // A hand turning about its own frame holding a tool: capped at the tool's tip, the tip keeps
     // under the cap; capped at the hand's frame, which stands still, the tip sweeps as fast as the
     // wrist turns.
-    let free = Trajectory::try_new(&robot, &turn, 1.0).unwrap();
+    let free = Trajectory::time(&robot, &turn, &Timing::default()).unwrap();
     let [moved, turned] = hand_motion(&robot, &free, Pose::IDENTITY).0;
     assert!(
         moved < 1e-3 && turned > 1.0,
@@ -1084,15 +1193,23 @@ fn hand_speed_caps_hold_and_bind() {
     );
     let capped = |tool_offset: Option<Pose>| HandSpeed {
         hand: Hand(0),
-        linear: 0.1,
-        angular: f32::INFINITY,
+        linear: Some(0.1),
+        angular: None,
         near: None,
         tool_offset,
     };
     let tip_speed = |tool_offset: Option<Pose>| {
         let speed = capped(tool_offset);
-        let trajectory = Trajectory::with_hand_speed(&robot, &turn, &[speed]).unwrap();
-        trajectory.check(&robot).unwrap();
+        let trajectory = Trajectory::time(
+            &robot,
+            &turn,
+            &Timing {
+                hand_speeds: vec![speed],
+                ..Timing::default()
+            },
+        )
+        .unwrap();
+        trajectory.check(&robot, None).unwrap();
         hand_motion(&robot, &trajectory, tip).0[0]
     };
     let (at_tip, at_hand) = (tip_speed(Some(tip)), tip_speed(None));
@@ -1109,20 +1226,34 @@ fn hand_speed_caps_hold_and_bind() {
         ..tip
     };
     assert!(matches!(
-        Trajectory::with_hand_speed(&robot, &turn, &[capped(Some(stretched))]),
+        Trajectory::time(
+            &robot,
+            &turn,
+            &Timing {
+                hand_speeds: vec![capped(Some(stretched))],
+                ..Timing::default()
+            }
+        ),
         Err(Error::Input(_))
     ));
     let bad = [(1, 0.2, 0.5), (0, 0.0, 0.5), (0, 0.2, f32::NAN)];
     for (hand, linear, angular) in bad {
         let speed = HandSpeed {
             hand: Hand(hand),
-            linear,
-            angular,
+            linear: Some(linear),
+            angular: Some(angular),
             near: None,
             tool_offset: None,
         };
         assert!(matches!(
-            Trajectory::with_hand_speed(&robot, &paths[0], &[speed]),
+            Trajectory::time(
+                &robot,
+                &paths[0],
+                &Timing {
+                    hand_speeds: vec![speed],
+                    ..Timing::default()
+                }
+            ),
             Err(Error::Input(_))
         ));
     }
@@ -1168,15 +1299,23 @@ fn a_ball_the_hand_only_clips_slows_it_there_alone() {
     let cap = 0.05;
     let (mut clipped, mut fast) = (0, 0);
     for path in &planned(&robot, 8)[..4] {
-        let free = Trajectory::try_new(&robot, path, 1.0).unwrap();
+        let free = Trajectory::time(&robot, path, &Timing::default()).unwrap();
         let whole = HandSpeed {
             hand: Hand(0),
-            linear: cap,
-            angular: f32::INFINITY,
+            linear: Some(cap),
+            angular: None,
             near: None,
             tool_offset: None,
         };
-        let throughout = Trajectory::with_hand_speed(&robot, path, &[whole]).unwrap();
+        let throughout = Trajectory::time(
+            &robot,
+            path,
+            &Timing {
+                hand_speeds: vec![whole],
+                ..Timing::default()
+            },
+        )
+        .unwrap();
         let dt = free.knot_interval / 64.0;
         let at: Vec<Vec3> = free
             .sample(1.0 / dt)
@@ -1200,8 +1339,16 @@ fn a_ball_the_hand_only_clips_slows_it_there_alone() {
                     near: Some(near),
                     ..whole
                 };
-                let zoned = Trajectory::with_hand_speed(&robot, path, &[speed]).unwrap();
-                zoned.check(&robot).unwrap();
+                let zoned = Trajectory::time(
+                    &robot,
+                    path,
+                    &Timing {
+                        hand_speeds: vec![speed],
+                        ..Timing::default()
+                    },
+                )
+                .unwrap();
+                zoned.check(&robot, None).unwrap();
                 let speeds = hand_speeds(&robot, &zoned, &speed);
                 if !speeds.iter().any(|(inside, _)| *inside) {
                     continue;
@@ -1256,20 +1403,31 @@ fn a_hand_speed_near_a_point_follows_its_own_hand() {
     };
     let speed = HandSpeed {
         hand: Hand(1),
-        linear: 0.03,
-        angular: f32::INFINITY,
+        linear: Some(0.03),
+        angular: None,
         near: Some(near),
         tool_offset: None,
     };
-    let trajectory = Trajectory::with_hand_speed(&robot, path, &[speed]).unwrap();
+    let trajectory = Trajectory::time(
+        &robot,
+        path,
+        &Timing {
+            hand_speeds: vec![speed],
+            ..Timing::default()
+        },
+    )
+    .unwrap();
     let speeds = hand_speeds(&robot, &trajectory, &speed);
     let (within, outside) = (peak(&speeds, true), peak(&speeds, false));
     assert!(
-        within <= speed.linear * (1.0 + 1e-3) && within > 0.9 * speed.linear,
+        within <= speed.linear.unwrap() * (1.0 + 1e-3) && within > 0.9 * speed.linear.unwrap(),
         "the second hand arrives at {within} m/s under a cap of {}",
-        speed.linear
+        speed.linear.unwrap()
     );
-    assert!(outside > 4.0 * speed.linear, "{outside} m/s on the way");
+    assert!(
+        outside > 4.0 * speed.linear.unwrap(),
+        "{outside} m/s on the way"
+    );
 }
 
 /// A cap that holds near a point slows the hand there and nowhere else: a planned motion arrives
@@ -1288,20 +1446,36 @@ fn a_hand_speed_near_a_point_holds_there_alone() {
         let ends = [&path[path.len() - n..], &path[..n]];
         let speed = |near: Option<Near>| HandSpeed {
             hand: Hand(0),
-            linear: cap,
-            angular: f32::INFINITY,
+            linear: Some(cap),
+            angular: None,
             near,
             tool_offset: None,
         };
-        let free = Trajectory::try_new(&robot, path, 1.0).unwrap();
-        let whole = Trajectory::with_hand_speed(&robot, path, &[speed(None)]).unwrap();
+        let free = Trajectory::time(&robot, path, &Timing::default()).unwrap();
+        let whole = Trajectory::time(
+            &robot,
+            path,
+            &Timing {
+                hand_speeds: vec![speed(None)],
+                ..Timing::default()
+            },
+        )
+        .unwrap();
         for (end, q) in ends.into_iter().enumerate() {
             let near = Near {
                 point: robot.ee_pose(q, Hand(0)).position,
                 radius: 0.1,
             };
-            let zoned = Trajectory::with_hand_speed(&robot, path, &[speed(Some(near))]).unwrap();
-            zoned.check(&robot).unwrap();
+            let zoned = Trajectory::time(
+                &robot,
+                path,
+                &Timing {
+                    hand_speeds: vec![speed(Some(near))],
+                    ..Timing::default()
+                },
+            )
+            .unwrap();
+            zoned.check(&robot, None).unwrap();
             let speeds = hand_speeds(&robot, &zoned, &speed(Some(near)));
             let (within, outside) = (peak(&speeds, true), peak(&speeds, false));
             assert!(
@@ -1349,21 +1523,37 @@ fn a_hand_speed_near_a_point_holds_there_alone() {
     };
     let at = |tool_offset: Option<Pose>| HandSpeed {
         hand: Hand(0),
-        linear: cap,
-        angular: f32::INFINITY,
+        linear: Some(cap),
+        angular: None,
         near: Some(near),
         tool_offset,
     };
-    let free = Trajectory::try_new(&robot, &turn, 1.0).unwrap();
+    let free = Trajectory::time(&robot, &turn, &Timing::default()).unwrap();
     let hand = hand_speeds(&robot, &free, &at(None));
     assert!(
         hand.iter().all(|(inside, _)| !inside),
         "the hand enters the ball"
     );
-    let at_hand = Trajectory::with_hand_speed(&robot, &turn, &[at(None)]).unwrap();
+    let at_hand = Trajectory::time(
+        &robot,
+        &turn,
+        &Timing {
+            hand_speeds: vec![at(None)],
+            ..Timing::default()
+        },
+    )
+    .unwrap();
     assert_eq!(at_hand, free);
-    let zoned = Trajectory::with_hand_speed(&robot, &turn, &[at(Some(tip))]).unwrap();
-    zoned.check(&robot).unwrap();
+    let zoned = Trajectory::time(
+        &robot,
+        &turn,
+        &Timing {
+            hand_speeds: vec![at(Some(tip))],
+            ..Timing::default()
+        },
+    )
+    .unwrap();
+    zoned.check(&robot, None).unwrap();
     let speeds = hand_speeds(&robot, &zoned, &at(Some(tip)));
     let (within, outside) = (peak(&speeds, true), peak(&speeds, false));
     assert!(
@@ -1392,8 +1582,8 @@ fn hand_speeds_hold_together_each_where_it_is() {
     );
     let zone = |point: Vec3, linear: f32| HandSpeed {
         hand: Hand(0),
-        linear,
-        angular: f32::INFINITY,
+        linear: Some(linear),
+        angular: None,
         near: Some(Near {
             point,
             radius: 0.08,
@@ -1401,58 +1591,101 @@ fn hand_speeds_hold_together_each_where_it_is() {
         tool_offset: None,
     };
     let both = [zone(ends[0], 0.04), zone(ends[1], 0.08)];
-    let trajectory = Trajectory::with_hand_speed(&robot, path, &both).unwrap();
+    let trajectory = Trajectory::time(
+        &robot,
+        path,
+        &Timing {
+            hand_speeds: both.to_vec(),
+            ..Timing::default()
+        },
+    )
+    .unwrap();
     for speed in both {
         let speeds = hand_speeds(&robot, &trajectory, &speed);
         let within = speeds.iter().filter(|(i, _)| *i).map(|(_, v)| *v);
         let within = within.fold(0.0, f32::max);
         assert!(
-            within <= speed.linear * (1.0 + 1e-3) && within > 0.9 * speed.linear,
+            within <= speed.linear.unwrap() * (1.0 + 1e-3) && within > 0.9 * speed.linear.unwrap(),
             "{within} m/s under a cap of {}",
-            speed.linear
+            speed.linear.unwrap()
         );
     }
-    let alone = |speed: HandSpeed| Trajectory::with_hand_speed(&robot, path, &[speed]).unwrap();
+    let alone = |speed: HandSpeed| {
+        Trajectory::time(
+            &robot,
+            path,
+            &Timing {
+                hand_speeds: vec![speed],
+                ..Timing::default()
+            },
+        )
+        .unwrap()
+    };
     assert!(trajectory.duration() > alone(both[0]).duration().max(alone(both[1]).duration()));
 
     // Two caps in one place, given either way round: the tighter one's timing.
     let (tight, loose) = (zone(ends[1], 0.04), zone(ends[1], 0.08));
     for pair in [[tight, loose], [loose, tight]] {
         assert_eq!(
-            Trajectory::with_hand_speed(&robot, path, &pair).unwrap(),
+            Trajectory::time(
+                &robot,
+                path,
+                &Timing {
+                    hand_speeds: pair.to_vec(),
+                    ..Timing::default()
+                }
+            )
+            .unwrap(),
             alone(tight)
         );
     }
     // A cap on the hand's speed near the goal with one on its turning throughout: each binds,
     // though each leaves the other's kind uncapped.
+    let cap = hand_motion(&robot, &alone(tight), Pose::IDENTITY).0[1] / 2.0;
     let turning = HandSpeed {
         hand: Hand(0),
-        linear: f32::INFINITY,
-        angular: hand_motion(&robot, &alone(tight), Pose::IDENTITY).0[1] / 2.0,
+        linear: None,
+        angular: Some(cap),
         near: None,
         tool_offset: None,
     };
-    let mixed = Trajectory::with_hand_speed(&robot, path, &[tight, turning]).unwrap();
+    let mixed = Trajectory::time(
+        &robot,
+        path,
+        &Timing {
+            hand_speeds: vec![tight, turning],
+            ..Timing::default()
+        },
+    )
+    .unwrap();
     let turned = hand_motion(&robot, &mixed, Pose::IDENTITY).0[1];
     assert!(
-        turned <= turning.angular * (1.0 + 1e-3) && turned > 0.9 * turning.angular,
-        "the hand turns at {turned} rad/s under a cap of {}",
-        turning.angular
+        turned <= cap * (1.0 + 1e-3) && turned > 0.9 * cap,
+        "the hand turns at {turned} rad/s under a cap of {cap}"
     );
     let speeds = hand_speeds(&robot, &mixed, &tight);
     let within = speeds.iter().filter(|(i, _)| *i).map(|(_, v)| *v);
     let within = within.fold(0.0, f32::max);
     assert!(
-        within <= tight.linear * (1.0 + 1e-3) && mixed.duration() > alone(tight).duration(),
+        within <= tight.linear.unwrap() * (1.0 + 1e-3)
+            && mixed.duration() > alone(tight).duration(),
         "{within} m/s near the goal under a cap of {}",
-        tight.linear
+        tight.linear.unwrap()
     );
     // A cap out of the hand's way, and no caps at all.
-    let free = Trajectory::try_new(&robot, path, 1.0).unwrap();
+    let free = Trajectory::time(&robot, path, &Timing::default()).unwrap();
     let away = zone(ends[1] + Vec3::new(0.0, 0.0, 2.0), 0.04);
     assert_eq!(alone(away), free);
     assert_eq!(
-        Trajectory::with_hand_speed(&robot, path, &[]).unwrap(),
+        Trajectory::time(
+            &robot,
+            path,
+            &Timing {
+                hand_speeds: vec![],
+                ..Timing::default()
+            }
+        )
+        .unwrap(),
         free
     );
 
@@ -1469,7 +1702,14 @@ fn hand_speeds_hold_together_each_where_it_is() {
         };
         assert!(
             matches!(
-                Trajectory::with_hand_speed(&robot, path, &[speed]),
+                Trajectory::time(
+                    &robot,
+                    path,
+                    &Timing {
+                        hand_speeds: vec![speed],
+                        ..Timing::default()
+                    }
+                ),
                 Err(Error::Input(_))
             ),
             "{point} within {radius}"
@@ -1484,7 +1724,7 @@ fn stops_brake_to_rest_along_the_path() {
     let (mut state, mut end) = (JointState::new(n), JointState::new(n));
     let mut stops = 0;
     for path in planned(&robot, 12) {
-        let trajectory = Trajectory::try_new(&robot, &path, 1.0).unwrap();
+        let trajectory = Trajectory::time(&robot, &path, &Timing::default()).unwrap();
         for fraction in [0.2f32, 0.5] {
             let t = fraction * trajectory.duration();
             trajectory.at(t, &mut state);
@@ -1493,12 +1733,12 @@ fn stops_brake_to_rest_along_the_path() {
                 continue;
             };
             // From exactly this state, within every limit, at rest at its end, on the same path.
-            stop.check_from(&robot, &state).unwrap();
+            stop.check(&robot, Some(&state)).unwrap();
             // Not from one a hundredth of a joint's acceleration limit off.
             let mut off = state.clone();
             off.acceleration[1] += 0.01 * robot.max_acceleration()[1];
             assert!(matches!(
-                stop.check_from(&robot, &off),
+                stop.check(&robot, Some(&off)),
                 Err(Error::Unsafe(_))
             ));
             assert!(
@@ -1532,10 +1772,10 @@ fn stops_brake_to_rest_along_the_path() {
     }
     assert!(stops >= 20, "{stops} of 24 stops");
     // A trajectory at rest stops where it is.
-    let trajectory = Trajectory::try_new(&robot, &planned(&robot, 1)[0], 1.0).unwrap();
+    let trajectory = Trajectory::time(&robot, &planned(&robot, 1)[0], &Timing::default()).unwrap();
     trajectory.at(trajectory.duration(), &mut state);
     let stop = trajectory.stop(&robot, trajectory.duration()).unwrap();
-    stop.check_from(&robot, &state).unwrap();
+    stop.check(&robot, Some(&state)).unwrap();
 }
 
 /// A trajectory can be stopped from the states it passes through before it brakes for its own
@@ -1550,7 +1790,7 @@ fn motions_can_be_stopped_before_they_brake_for_their_end() {
     let (mut fast, mut fast_stopped) = (0, 0);
     let mut state = JointState::new(n);
     for path in planned(&robot, 48) {
-        let trajectory = Trajectory::try_new(&robot, &path, 1.0).unwrap();
+        let trajectory = Trajectory::time(&robot, &path, &Timing::default()).unwrap();
         // Every hundredth of the first 60%: later, more and more are braking already.
         for k in 1..=60 {
             let t = 0.01 * k as f32 * trajectory.duration();
@@ -1563,7 +1803,7 @@ fn motions_can_be_stopped_before_they_brake_for_their_end() {
             fast += usize::from(at_limit);
             fast_stopped += usize::from(at_limit && stop.is_ok());
             let Ok(stop) = stop else { continue };
-            stop.check_from(&robot, &state).unwrap();
+            stop.check(&robot, Some(&state)).unwrap();
             early_slow += usize::from(k <= 20 && stop.duration() > trajectory.duration() - t);
         }
     }
@@ -1648,12 +1888,12 @@ fn a_payload_is_timed_within_the_torque_limits() {
     let device = Device::cpu(&robot).unwrap();
     let paths = planned(&robot, 16);
     let slices: Vec<&[f32]> = paths.iter().map(Vec::as_slice).collect();
-    let alone = batchplan::time(&device, &slices, 1.0, &[]).unwrap();
-    let holding = PathTiming {
-        holding: Some(&held),
-        ..Default::default()
+    let alone = batchplan::time(&device, &slices, &[]).unwrap();
+    let holding = Timing {
+        holding: Some(held),
+        ..Timing::default()
     };
-    let loaded = batchplan::time(&device, &slices, 1.0, &vec![holding; paths.len()]).unwrap();
+    let loaded = batchplan::time(&device, &slices, &vec![holding; paths.len()]).unwrap();
     let unkept = torqued_panda(/* torque */ false);
     let worst = |t: &Trajectory| {
         t.torque_load(&carrying)
@@ -1672,7 +1912,7 @@ fn a_payload_is_timed_within_the_torque_limits() {
             }
             Err(other) => panic!("{other}"),
         };
-        loaded.check(&carrying).unwrap();
+        loaded.check(&carrying, None).unwrap();
         let samples = loaded.sample(1000.0).unwrap();
         for k in 0..samples.positions.len() / n {
             let state = JointState {
@@ -1689,7 +1929,7 @@ fn a_payload_is_timed_within_the_torque_limits() {
                 );
             }
         }
-        let ignoring = Trajectory::try_new(&unkept, path, 1.0).unwrap();
+        let ignoring = Trajectory::time(&unkept, path, &Timing::default()).unwrap();
         if worst(&ignoring) <= 1.01 {
             continue;
         }
@@ -1736,11 +1976,11 @@ fn a_payload_gravity_alone_breaks_is_refused() {
     path.extend((0..7).map(|j| 0.5 * (from[j] + to[j])));
     path.extend(to.repeat(3));
     let held = block(20.0);
-    let holding = PathTiming {
-        holding: Some(&held),
-        ..Default::default()
+    let holding = Timing {
+        holding: Some(held),
+        ..Timing::default()
     };
-    let timed = batchplan::time(&device, &[path.as_slice()], 1.0, &[holding]).unwrap();
+    let timed = batchplan::time(&device, &[path.as_slice()], &[holding]).unwrap();
     match timed.into_iter().next().unwrap() {
         Err(Error::Unsafe(message)) => assert!(
             message.contains("'panda_joint2'") && message.contains("against gravity"),
@@ -1749,7 +1989,7 @@ fn a_payload_gravity_alone_breaks_is_refused() {
         other => panic!("timed it: {other:?}"),
     }
     assert!(
-        Trajectory::try_new(&robot, &path, 1.0).is_ok(),
+        Trajectory::time(&robot, &path, &Timing::default()).is_ok(),
         "the arm alone holds itself there"
     );
 }

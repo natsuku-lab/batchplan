@@ -21,7 +21,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use batchplan::{
     Clearance, CollisionModel, CollisionWeights, Device, JointLimits, MeshModel, Obstacle,
-    PlanOptions, PlanProblem, Pose, Robot, RobotOptions, Trajectory, World, WorldId,
+    PlanOptions, PlanProblem, Pose, Robot, RobotOptions, Timing, Trajectory, World, WorldId,
 };
 use glam::{EulerRot, Quat, Vec3};
 use serde::Deserialize;
@@ -325,7 +325,7 @@ fn options(job: &Job, seed: u64) -> PlanOptions {
 
 /// A solved problem's timed trajectory, sampled at `hz`.
 fn sampled(robot: &Robot, solution: &[f32], hz: f32) -> Result<batchplan::JointTrajectory> {
-    Ok(Trajectory::try_new(robot, solution, 1.0)?.sample(hz)?)
+    Ok(Trajectory::time(robot, solution, &Timing::default())?.sample(hz)?)
 }
 
 fn record(out: &mut impl Write, job: &Job, mut value: serde_json::Value) -> Result<()> {
