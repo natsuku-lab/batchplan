@@ -393,7 +393,7 @@ fn check(robot: &Robot, worlds: &Worlds, paths: &[ToolPath], o: &ToolPathOptions
     let n = robot.dof();
     o.check()?;
     for (i, p) in paths.iter().enumerate() {
-        robot.check_hand(p.hand, format_args!("path {i}: "))?;
+        robot.check_hand(p.hand, format_args!("path {i}: hand names "))?;
         worlds.check(p.world, format_args!("path {i}"))?;
         ensure_input!(!p.waypoints.is_empty(), "path {i} has no waypoints");
         if let Some(&j) = p.hold.iter().find(|&&j| j >= n) {

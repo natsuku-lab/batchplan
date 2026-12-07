@@ -871,6 +871,9 @@ fn check(robot: &Robot, worlds: &Worlds, problems: &[PlanProblem], o: &PlanSetti
     );
     let posed = problems.iter().filter(|p| matches!(p.goal, Goal::Poses(_)));
     let posed = posed.count();
+    if posed != 0 {
+        o.goal_ik.check_as("goal IK")?;
+    }
     ensure_input!(
         device::fits_batch(posed, GOAL_SEED_LIMIT * o.goal_ik.seeds),
         "{posed} pose goals of {} goal IK seeds each, tried with up to {GOAL_SEED_LIMIT} times as \

@@ -16,8 +16,10 @@ files:
 ignores:
   - src/fixtures.rs
 rule:
-  kind: string_literal
-  regex: '^"panda_finger_joint[12]"$'
+  any:
+    - kind: string_literal
+    - kind: raw_string_literal
+  regex: '^(r#*)?"panda_finger_joint[12]"#*$'
 ---
 id: load-error
 language: rust

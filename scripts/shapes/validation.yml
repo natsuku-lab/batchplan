@@ -5,10 +5,28 @@ message: Use input! to construct an input error.
 files: [src/**]
 ignores: [src/error.rs]
 rule:
-  kind: call_expression
-  has:
-    field: function
-    regex: '(^|::)Error::Input$'
+  any:
+    - kind: call_expression
+      has:
+        field: function
+        regex: '^(Input|([\w:]+::)?Error::Input)$'
+    - kind: use_as_clause
+      has:
+        field: path
+        regex: '(^|::)Input$'
+      all:
+        - has:
+            field: alias
+            pattern: $NAME
+        - inside:
+            any:
+              - kind: block
+              - kind: source_file
+              - kind: declaration_list
+            stopBy: end
+            has:
+              pattern: $NAME($$$ARGS)
+              stopBy: end
 ---
 id: conditional-input
 language: rust
@@ -16,7 +34,9 @@ severity: error
 message: Use ensure_input! for a condition that returns an input error.
 files: [src/**]
 rule:
-  pattern: 'if $COND { return Err($ERR); }'
+  any:
+    - pattern: 'if $COND { return Err($ERR); }'
+    - pattern: 'if $COND { return Err($ERR) }'
   not:
     has:
       field: condition
@@ -35,7 +55,7 @@ files: [src/**]
 ignores: [src/types.rs]
 rule:
   kind: macro_invocation
-  regex: '(?s)^ensure_input!.*(\.is_unit\s*\(|Pose::is_unit)'
+  regex: '(?s)^(\w+::)*ensure_input!.*(\.is_unit\s*\(|Pose::is_unit)'
 ---
 id: hand-validation
 language: rust
@@ -45,7 +65,7 @@ files: [src/**]
 ignores: [src/robot.rs]
 rule:
   kind: macro_invocation
-  regex: '(?s)^ensure_input!.*\.0\s*<\s*[\w.()]+\.hands\(\)'
+  regex: '(?s)^(\w+::)*ensure_input!.*(\.0\s*<\s*[\w.()]+\.hands\(\)|\.hands\(\)\s*>\s*[\w.]+\.0)'
 ---
 id: world-validation
 language: rust
@@ -55,7 +75,26 @@ files: [src/**]
 ignores: [src/device.rs]
 rule:
   kind: macro_invocation
-  regex: '(?s)^ensure_input!.*\.0\s*<\s*worlds\.len\(\)'
+  has:
+    field: macro
+    regex: '(^|::)ensure_input$'
+  any:
+    - pattern: $M!($$$A $W.len() > $$$B . 0 $$$C)
+    - pattern: $M!($$$A . 0 < $W.len() $$$B)
+  inside:
+    kind: function_item
+    stopBy: end
+    has:
+      field: parameters
+      has:
+        kind: parameter
+        has:
+          field: pattern
+          pattern: $W
+        all:
+          - has:
+              field: type
+              regex: '^&(?:''\w+\s+)?(?:[\w:]+::)?Worlds$'
 ---
 id: start-validation
 language: rust
@@ -65,4 +104,11 @@ files: [src/**]
 ignores: [src/robot.rs]
 rule:
   kind: macro_invocation
-  regex: '(?s)^ensure_input!.*\.within\(\s*&?(\w+\.)?start\s*\)'
+  regex: '(?s)^(\w+::)*ensure_input!.*\.within\(\s*&?[\w.]+\s*\)'
+  not:
+    inside:
+      kind: match_arm
+      stopBy: end
+      has:
+        field: pattern
+        regex: 'Goal::Joints'

@@ -366,10 +366,12 @@ pub struct RobotOptions {
     /// `<joint>_x`, `_y`, `_z` (translations, which need position limits from here) and
     /// `_theta` or `_rx`, `_ry`, `_rz` (rotations).
     pub joint_limits: HashMap<String, JointLimits>,
-    /// How far a start, an IK seed or a measured joint position may read past a limit (radians,
-    /// or meters for a prismatic joint). The default is 0.001. Solvers, servo and follower ticks
-    /// clamp such readings onto the limit. A reading farther out is an input error naming the
-    /// joint, its value and its limits. Zero is strict. Continuous joints keep their whole turns.
+    /// How far past a joint's limit a start, supplied IK seed or live measurement may read
+    /// (radians, or meters for a prismatic joint): 1 mrad, as a joint held at its stop reads a
+    /// hair past it. The position is clamped onto the limit before planning, solving IK or
+    /// computing a live command. A reading farther out is an input error naming the joint, its
+    /// value and its limits. 0 is strict. Continuous joints have no limit to read past. It
+    /// forgives joint limits, not contacts.
     pub limit_tolerance: f32,
     /// Directories searched for `package://` packages: each is a package or holds packages.
     /// Directories above the description file are searched after these.
@@ -1546,26 +1548,29 @@ impl Robot {
         items: &'a [T],
         what: &str,
         start: impl Fn(&T) -> &[f32],
-        start_mut: impl Fn(&mut T) -> &mut Vec<f32>,
+        start_mut: impl Fn(&mut T) -> &mut [f32],
     ) -> error::Result<Cow<'a, [T]>> {
         let mut corrected = Cow::Borrowed(items);
         for (i, item) in items.iter().enumerate() {
-            if let Some(q) =
-                self.correct_position(start(item), format_args!("{what} {i}: a start"))?
-            {
-                *start_mut(&mut corrected.to_mut()[i]) = q;
-            }
+            self.correct_position(
+                start(item),
+                format_args!("{what} {i}: a start"),
+                |j, value| {
+                    start_mut(&mut corrected.to_mut()[i])[j] = value;
+                },
+            )?;
         }
         Ok(corrected)
     }
 
-    /// The corrected joint positions, or none when the caller's positions are already in range.
+    /// Checks a position in one pass, passing only joints that need correction to the caller.
     #[cfg(feature = "plan")]
     pub(crate) fn correct_position(
         &self,
         q: &[f32],
         what: impl std::fmt::Display,
-    ) -> error::Result<Option<Vec<f32>>> {
+        mut correct: impl FnMut(usize, f32),
+    ) -> error::Result<()> {
         ensure_input!(
             q.len() == self.dof(),
             "{what} of {} joints, not {}",
@@ -1573,7 +1578,6 @@ impl Robot {
             self.dof()
         );
         let tolerance = self.limit_tolerance;
-        let mut corrected = None;
         for (j, &value) in q.iter().enumerate() {
             let [lower, upper] = self.bounds(j);
             if (lower..=upper).contains(&value) && value.is_finite() {
@@ -1586,9 +1590,9 @@ impl Robot {
                  [{lower}, {upper}] by more than {tolerance}",
                 self.dof_names[j]
             );
-            corrected.get_or_insert_with(|| q.to_vec())[j] = value.clamp(lower, upper);
+            correct(j, value.clamp(lower, upper));
         }
-        Ok(corrected)
+        Ok(())
     }
 
     /// Whether every joint of `q` is within its [`Robot::bounds`]: any value of a continuous joint
@@ -1948,7 +1952,7 @@ impl Robot {
             friction,
         } = *calibration;
         let capacity = capacity.unwrap_or(loaded_gap);
-        self.check_hand(hand, "")?;
+        self.check_hand(hand, "the gripper hand argument names ")?;
         ensure_input!(
             loaded_gap.is_finite() && loaded_gap > closed_gap && closed_gap >= 0.0,
             "expected a loaded gap above the nonnegative closed gap, got {loaded_gap} and {closed_gap} m"

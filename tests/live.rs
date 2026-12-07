@@ -1148,6 +1148,35 @@ fn replanning(
     }
 }
 
+#[test]
+fn a_failed_reanchor_cancels_the_pending_replan() {
+    let robot = common::panda().unwrap();
+    let device = Device::cpu(&robot).unwrap();
+    let (pending, first, _, t, at, _) = replanning(&robot, &device, 0.3, (0.6, 0.05), 0.0);
+    let measured = state_at(&first, first.duration());
+    let foreign = Device::cpu(&robot)
+        .unwrap()
+        .upload(&[World::default()])
+        .unwrap();
+    let clear = device.upload(&[World::default()]).unwrap();
+    for now in [t, at, at + DT] {
+        let mut follower = pending.clone();
+        let error = follower
+            .tick(&device, &foreign, now, Some(&measured))
+            .unwrap_err();
+        assert!(
+            matches!(error, batchplan::Error::Input(ref s) if s.contains("different device")),
+            "{error}"
+        );
+        follower.tick(&device, &clear, at.max(now), None).unwrap();
+        assert_eq!(
+            follower.began(),
+            0.0,
+            "the obsolete replan must never take over after the measurement at {now}"
+        );
+    }
+}
+
 /// A replan that something put in its way before it takes over is dropped. Where the old
 /// trajectory still collides, it is planned again around both, from before that collision: a stop
 /// there left the robot blocked short of its goal, and a replan from past it would take over onto

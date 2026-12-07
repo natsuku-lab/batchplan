@@ -616,7 +616,7 @@ pub fn grasps_on(
     o: &SurfaceGraspOptions,
 ) -> Result<Vec<Vec<Grasp>>> {
     let hand = gripper.hand();
-    device.robot().check_hand(hand, "")?;
+    device.robot().check_hand(hand, "the gripper names ")?;
     ensure_input!(
         o.turns > 0
             && o.approach >= 0.0

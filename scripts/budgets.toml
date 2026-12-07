@@ -13,19 +13,19 @@ public_fields = 377
 options_fields = 78
 
 # lines of code: not blank once comments and strings' contents are left out
-code_lines = 43501
+code_lines = 43599
 
 # `if`s, match arms, `while` and `for` loops
-branches = 4467
+branches = 4471
 
 # functions over 70 lines (clippy::too_many_lines)
 too_many_lines = 107
 
 # blocks nested deeper than 4 (clippy::excessive_nesting)
-excessive_nesting = 536
+excessive_nesting = 537
 
 # functions of more than 5 arguments (clippy::too_many_arguments)
-too_many_arguments = 124
+too_many_arguments = 123
 
 # functions of a cognitive complexity over 15 (clippy's lint of it)
 cognitive_complexity = 28
@@ -46,20 +46,20 @@ non_exhaustive = 31
 long_files = 22
 
 # words of README.md and docs/ but api, architecture, benchmarks, verification
-guide_words = 14780
+guide_words = 14789
 
 # words of AGENTS.md
-agents_words = 811
+agents_words = 836
 
 [page_words]
 "README.md" = 1837
 "docs/README.md" = 253
 "docs/grasps.md" = 1045
-"docs/live.md" = 420
+"docs/live.md" = 433
 "docs/oracle.md" = 518
 "docs/perception.md" = 2764
 "docs/placing.md" = 1015
-"docs/planning.md" = 964
+"docs/planning.md" = 960
 "docs/python.md" = 545
 "docs/robots.md" = 3294
 "docs/tasks.md" = 588

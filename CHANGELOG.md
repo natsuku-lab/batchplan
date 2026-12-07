@@ -10,6 +10,7 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Changed
 
+- **Breaking:** input errors have new wording, and callers matching their text must update.
 - **Breaking:** `servo` and `Follower::tick` clamp measured positions within
   `RobotOptions::limit_tolerance` past a joint limit and reject readings farther out.
 - **Breaking:** `solve_ik` applies the same joint limits and tolerance to a supplied seed.

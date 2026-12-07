@@ -687,8 +687,9 @@ pub(crate) fn diagnose(
         } else {
             Seeds::Uniform
         };
+        let placed = hands_placed(device.robot(), again)?;
         let unbounded = seeded(
-            device, worlds, &again, &unpushed, spread, /* bounded */ false,
+            device, worlds, placed, &unpushed, spread, /* bounded */ false,
         );
         Some(unbounded?.0)
     };
@@ -845,7 +846,7 @@ pub(crate) fn solve_with(
     let (result, _) = seeded(
         device,
         worlds,
-        problems,
+        checked(device.robot(), worlds, problems, o)?,
         o,
         Seeds::Uniform,
         /* bounded */ true,
@@ -1013,10 +1014,14 @@ fn checked<'a>(
         for pose in poses {
             pose.check(format_args!("IK problem {i}: tool_offsets"))?;
         }
-        if let Some(seed) = &p.seed
-            && let Some(q) = robot.correct_position(seed, format_args!("IK problem {i}: seed"))?
-        {
-            corrected.to_mut()[i].seed = Some(q);
+        if let Some(seed) = &p.seed {
+            robot.correct_position(seed, format_args!("IK problem {i}: seed"), |j, value| {
+                let seed = corrected.to_mut()[i]
+                    .seed
+                    .as_mut()
+                    .expect("the cloned problem has a seed");
+                seed[j] = value;
+            })?;
         }
         if let Some(&j) = p.hold.iter().find(|&&j| j >= n) {
             return Err(input!(
@@ -1219,7 +1224,7 @@ pub(crate) fn solve_ik_near<'a>(
     seeded(
         device,
         worlds,
-        problems,
+        hands_placed(device.robot(), Cow::Borrowed(problems))?,
         o,
         Seeds::AroundTheSeed,
         /* bounded */ true,
@@ -1232,12 +1237,11 @@ pub(crate) fn solve_ik_near<'a>(
 fn seeded<'a>(
     device: &Device,
     worlds: &Worlds,
-    problems: &'a [IkProblem],
+    placed: PlacedProblems<'a>,
     o: &IkSettings,
     seeds: Seeds,
     bounded: bool,
 ) -> Result<(IkResult, Cow<'a, [IkProblem]>)> {
-    let placed = checked(device.robot(), worlds, problems, o)?;
     let solving = placed.solving();
     // Of the targets IK solves for: a tool offset folded in, a hold's other hand placed. Holding
     // an object leaves the hands' chains, and so their bounds, as they are.

@@ -374,7 +374,7 @@ impl World {
         let mut guards = vec![FAR; slots * links];
         for (id, t) in touches() {
             for part in &t.links {
-                held::spelled(part, &format!("{id}'s touch"))?;
+                held::check_part(robot, part, format_args!("{id}'s touch"))?;
                 let name = held::link_of(part);
                 let own = robot.links.iter().position(|l| l.name == name);
                 let holds = || held.iter().position(|&hand| *part == RobotPart::Held(hand));

@@ -117,7 +117,10 @@ pub(crate) fn check(robot: &Robot, constraints: &[HandConstraint], what: &str) -
         if let Some(other) = c.relative_to {
             robot.check_hand(
                 other,
-                format_args!("{what}: constraint {k} is relative to "),
+                format_args!(
+                    "{what}: relative_to for constraint {k} on {} names ",
+                    c.hand
+                ),
             )?;
             ensure_input!(
                 other != c.hand,
