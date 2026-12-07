@@ -21,11 +21,6 @@ value_class! {
         /// B-spline control points per path, including the three pinned at each end (at least 7).
         /// A searched path that no spline this size follows is fitted again with twice as many.
         control_points: usize,
-        /// L-BFGS steps of trajectory optimization: 100. More shorten optimized seeds further, at
-        /// proportional cost.
-        iterations: u32,
-        /// Collision cost of the optimization.
-        collision: batchplan::CollisionWeights,
         /// How far the path keeps from the world (meters), away from its ends, which may touch
         /// it: 1 cm. Shortcuts keep it; the search keeps one and a half times it.
         clearance: f32,

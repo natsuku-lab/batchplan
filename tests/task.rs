@@ -207,32 +207,43 @@ fn the_quickest_grasp_that_gets_through_wins() {
     }
 }
 
-/// A slide's hand stays 5 mm clear of a ball at the grasp, inside the collision margin.
+/// Two slides raise the hand, and the lower one's link stops 2 mm under a shelf at the grasp,
+/// inside the collision margin: the push away from the shelf lowers that link and raises the upper
+/// slide to its limit, which leaves the hand short. Without the push the grasp is free. The hand
+/// stays 5 mm clear of a ball at the grasp.
 #[test]
 fn a_pick_uses_the_free_grasp_found_without_the_push() {
     let robot = Robot::from_urdf(
-        r#"<robot name="slide"><link name="base"/><link name="hand"/>
-          <joint name="slide" type="prismatic"><parent link="base"/><child link="hand"/>
+        r#"<robot name="slides"><link name="base"/><link name="lower"/><link name="hand"/>
+          <joint name="lower" type="prismatic"><parent link="base"/><child link="lower"/>
             <axis xyz="0 0 1"/><limit lower="-0.02" upper="0" velocity="1" effort="1"/></joint>
+          <joint name="upper" type="prismatic"><parent link="lower"/><child link="hand"/>
+            <origin xyz="0 0 0.05"/><axis xyz="0 0 1"/>
+            <limit lower="-0.02" upper="0" velocity="1" effort="1"/></joint>
         </robot>"#,
         &RobotOptions {
             collision_model: Some(CollisionModel {
-                spheres: [("hand".into(), vec![[0.0, 0.0, 0.0, 0.01]])].into(),
+                spheres: [
+                    ("lower".into(), vec![[-0.05, 0.0, 0.0, 0.01]]),
+                    ("hand".into(), vec![[0.0, 0.0, 0.0, 0.01]]),
+                ]
+                .into(),
                 ..CollisionModel::default()
             }),
             ..RobotOptions::default()
         },
     )
     .unwrap();
-    let at = robot.ee_pose(&[0.0], Hand(0));
+    let at = robot.ee_pose(&[-0.005, -0.005], Hand(0));
     let task = Pick {
         approach: 0.016,
         lift: -0.012 * Vec3::Z,
-        ..Pick::new(vec![-0.02], ObstacleId(0), vec![Pose::IDENTITY])
+        ..Pick::new(vec![-0.02, -0.02], ObstacleId(0), vec![Pose::IDENTITY])
     };
     let world = World::new(vec![
         Obstacle::sphere(at.position, 0.003),
         Obstacle::sphere(at.position + 0.025 * Vec3::Z, 0.01),
+        Obstacle::sphere(Vec3::new(-0.05, 0.0, 0.017), 0.01),
     ]);
     let mut touching = world.clone();
     touching[ObstacleId(0)]
@@ -241,14 +252,14 @@ fn a_pick_uses_the_free_grasp_found_without_the_push() {
     let o = TaskOptions {
         ik: IkOptions {
             seeds: 1,
-            damping: 0.5,
-            collision: CollisionWeights {
-                margin: 0.1,
-                ..IkOptions::default().collision
-            },
             ..IkOptions::default()
         },
         ..TaskOptions::default()
+    };
+    // Clearances exact out to 1 cm, past the 2 mm the test reads.
+    let near = CollisionWeights {
+        margin: IkOptions::COLLISION_MARGIN,
+        ..CollisionWeights::NONE
     };
     for device in common::devices(&robot) {
         let worlds = device.upload(std::slice::from_ref(&touching)).unwrap();
@@ -257,20 +268,22 @@ fn a_pick_uses_the_free_grasp_found_without_the_push() {
             ..IkProblem::new(at)
         }];
         let solved = batchplan::solve_ik(&device, &worlds, &problems, &o.ik).unwrap();
+        let missed = solved.seeds(0).next().unwrap().position_error;
         assert!(
-            solved.at(0).is_none() && solved.seeds(0).next().unwrap().position_error > 0.015,
-            "the pushed seed misses by more than 15 mm"
+            solved.at(0).is_none() && missed > o.ik.position_tolerance,
+            "the pushed seed misses: {missed} m"
         );
         let reasons = batchplan::ik::failures(&device, &worlds, &problems, &solved, &o.ik).unwrap();
         let [Some(IkFailure::ReachedWithoutPush { configuration, .. })] = &reasons[..] else {
             panic!("the grasp is reached free without the push: {reasons:?}");
         };
         let clearance = device
-            .evaluate(&worlds, &[WorldId(0)], configuration, &o.ik.collision)
+            .evaluate(&worlds, &[WorldId(0)], configuration, &near)
             .unwrap();
         assert!(
-            (0.004..0.006).contains(&clearance.world_clearance[0]),
-            "5 mm clear at the grasp"
+            (0.0015..0.0025).contains(&clearance.world_clearance[0]),
+            "2 mm under the shelf at the grasp: {} m",
+            clearance.world_clearance[0]
         );
         let loaded = device.upload(std::slice::from_ref(&world)).unwrap();
         let picked = batchplan::pick(&device, &loaded, std::slice::from_ref(&task), &o).unwrap();
@@ -300,7 +313,7 @@ fn a_pick_uses_the_free_grasp_found_without_the_push() {
                     scene,
                     &vec![WorldId(0); samples.len()],
                     &samples.positions,
-                    &o.ik.collision,
+                    &near,
                 )
                 .unwrap();
             assert!(
@@ -351,7 +364,7 @@ fn a_pick_uses_the_free_grasp_found_without_the_push() {
         assert!(
             end.position.distance(at.position - 0.01 * Vec3::Z)
                 < ToolPathOptions::default().precision,
-            "the slide draws the handle 10 mm"
+            "the slides draw the handle 10 mm"
         );
     }
 }

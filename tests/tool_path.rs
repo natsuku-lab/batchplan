@@ -1831,8 +1831,8 @@ fn a_stop_lists_each_hand_that_shares_no_joint_by_its_own_solve() {
     let o = ToolPathOptions::default();
     let n = robot.dof();
     // From the leaning start, the right's first step is past a solve clamped to the joints'
-    // ranges, as IK steps with the path's iterations and tolerances, nothing pushed or screened:
-    // it takes the step solved again within them.
+    // ranges, as IK steps with the path's iterations and tolerances, nothing screened: it takes
+    // the step solved again within them.
     let first_step = IkProblem {
         targets: vec![
             None,
@@ -1845,7 +1845,6 @@ fn a_stop_lists_each_hand_that_shares_no_joint_by_its_own_solve() {
     let clamped = IkOptions {
         iterations: 30,
         kept: usize::MAX,
-        collision_step: 0.0,
         position_tolerance: o.precision / 10.0,
         rotation_tolerance: o.rotation_precision / 10.0,
         ..IkOptions::default()

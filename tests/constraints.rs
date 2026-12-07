@@ -146,58 +146,6 @@ fn a_gripper_carried_past_a_pillar_stays_upright() {
     }
 }
 
-/// Optimized seeds that break their constraints are not valid: stopped after one step, the
-/// straight lines optimization starts from still tilt the gripper past its bound, and every seed
-/// still valid keeps it at 1 kHz.
-#[test]
-fn optimized_seeds_that_break_their_constraints_are_invalid() {
-    let robot = common::panda().unwrap();
-    let device = Device::cpu(&robot).unwrap();
-    let worlds = device.upload(&[common::pillar_scene()]).unwrap();
-    let (start, goals) = common::upright_reaches(&device, &worlds, 16, &mut Rng::new(5)).unwrap();
-    let down = common::upright(0.0);
-    let bound = 5f32.to_radians();
-    let upright = HandConstraint {
-        tilt: bound,
-        ..HandConstraint::new(Hand(0), Pose::new(Vec3::ZERO, down))
-    };
-    let problems: Vec<PlanProblem> = goals
-        .iter()
-        .map(|g| PlanProblem {
-            constraints: vec![upright],
-            ..PlanProblem::new(start.clone(), g.clone())
-        })
-        .collect();
-    let o = PlanOptions {
-        seeds: 4,
-        iterations: 1,
-        ..PlanOptions::default()
-    };
-    let result = batchplan::plan(&device, &worlds, &problems, &o).unwrap();
-    let (mut kept, mut refused) = (0, 0);
-    for p in 0..problems.len() {
-        // Seed 0 is the searched path; the optimized seeds follow it.
-        let optimized = result.seeds(p).enumerate().skip(1);
-        for (seed, planned) in optimized {
-            if !planned.valid {
-                refused += 1;
-                continue;
-            }
-            let most = samples(&robot, planned.path)
-                .iter()
-                .map(|q| tilt_and_twist(&robot, q, Hand(0), down).0)
-                .fold(0.0, f32::max);
-            assert!(
-                most <= bound + 1e-4,
-                "problem {p}, seed {seed} is valid and tilts {:.2}°",
-                most.to_degrees()
-            );
-            kept += 1;
-        }
-    }
-    assert!(kept > 0 && refused > 0, "{kept} kept, {refused} refused");
-}
-
 /// A spline too short to follow its path within 1° is repaired keeping the bound: with 10 control
 /// points, every upright reach plans with 10, and keeps the bound at 1 kHz. Reaches whose searched
 /// path is over 4 rad are left out: the one such reach, twice the others' 2.2 rad on average, winds

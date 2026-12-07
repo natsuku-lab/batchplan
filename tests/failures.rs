@@ -349,7 +349,6 @@ fn an_unreachable_failure_leaves_a_hand_short() {
     let robot = Robot::from_urdf(urdf, &options).unwrap();
     let o = IkOptions {
         iterations: 0,
-        collision_step: 0.0,
         ..IkOptions::default()
     };
     let problem = IkProblem {

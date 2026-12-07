@@ -449,7 +449,7 @@ impl GripWorlds<'_> {
             let mut local = if let Some(coarse) = &self.coarse {
                 // The coarse grid can grow toward the hand by two voxel diagonals. Refine
                 // the whole volume its spheres check out to that distance and the margin.
-                let halo = 2.0 * 3f32.sqrt() * voxel + IkOptions::default().collision.margin;
+                let halo = 2.0 * 3f32.sqrt() * voxel + IkOptions::COLLISION_MARGIN;
                 let mut lower = Vec3::INFINITY;
                 let mut upper = Vec3::NEG_INFINITY;
                 for sphere in hand {

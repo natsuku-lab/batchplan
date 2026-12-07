@@ -54,6 +54,17 @@
     )
 )]
 
+// The crate's tests of settings no caller gives (`ik::IkSettings`, `trajopt::PlanSettings`) build
+// on the fixtures the examples and the tests in `tests/` share, which name the library.
+#[cfg(all(test, feature = "plan"))]
+extern crate self as batchplan;
+#[cfg(all(test, feature = "plan"))]
+#[expect(
+    unreachable_pub,
+    reason = "the fixtures are written for the crates that include them"
+)]
+#[path = "../examples/common/mod.rs"]
+mod common;
 mod constraint;
 mod cpu;
 mod description;

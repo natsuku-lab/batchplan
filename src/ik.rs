@@ -35,15 +35,8 @@ pub struct IkOptions {
     /// more than 32,768 seeds per problem or with `iterations` of 8 or fewer. Most seeds that will
     /// arrive have by then, and the rest of the steps go to the few that are closing in.
     pub kept: usize,
-    /// Damped-least-squares damping (lambda).
-    pub damping: f32,
     /// Largest joint change per iteration (radians).
     pub max_step: f32,
-    /// Step along the null-space-projected collision gradient: 0.05. 0 takes no push, as on a robot
-    /// without collision spheres.
-    pub collision_step: f32,
-    /// The collision cost that gradient comes from.
-    pub collision: CollisionWeights,
     /// Largest position error of a successful seed (meters), measured at the hand's IK frame or,
     /// where [`IkProblem::tool_offsets`] gives one, at the tool frame. The steps drive the hand's
     /// IK frame either way, so where an arm cannot cancel a turn left at the tool (one of five
@@ -64,15 +57,7 @@ impl Default for IkOptions {
             seeds: 64,
             iterations: 30,
             kept: 4,
-            damping: 0.02,
             max_step: 1.0,
-            collision_step: 0.05,
-            collision: CollisionWeights {
-                world: 100.0,
-                self_collision: 100.0,
-                margin: 0.01,
-                self_margin: 0.005,
-            },
             position_tolerance: 1e-3,
             rotation_tolerance: 1e-2,
             rng_seed: 1,
@@ -84,8 +69,24 @@ impl Default for IkOptions {
 const SCREENING: u32 = 8;
 /// Meters of position error equivalent to one radian of rotation error.
 const ROTATION_WEIGHT: f32 = 0.5;
+/// Damped-least-squares damping (lambda).
+const DAMPING: f32 = 0.02;
+/// Step along the null-space-projected collision gradient.
+const COLLISION_STEP: f32 = 0.05;
+/// The collision cost that gradient comes from.
+const COLLISION: CollisionWeights = CollisionWeights {
+    world: 100.0,
+    self_collision: 100.0,
+    margin: IkOptions::COLLISION_MARGIN,
+    self_margin: 0.005,
+};
 
 impl IkOptions {
+    /// How far from the world IK's push away from collisions reaches (meters): 1 cm. A seed's
+    /// spheres nearer an obstacle than this are pushed off it, so a distance grid IK reads must be
+    /// exact this far past the robot's spheres.
+    pub const COLLISION_MARGIN: f32 = 0.01;
+
     /// What the solver runs with: these options and the steps' constants.
     pub(crate) fn settings(&self) -> IkSettings {
         IkSettings {
@@ -93,11 +94,11 @@ impl IkOptions {
             iterations: self.iterations,
             screening: SCREENING,
             kept: self.kept,
-            damping: self.damping,
+            damping: DAMPING,
             rotation_weight: ROTATION_WEIGHT,
             max_step: self.max_step,
-            collision_step: self.collision_step,
-            collision: self.collision,
+            collision_step: COLLISION_STEP,
+            collision: COLLISION,
             position_tolerance: self.position_tolerance,
             rotation_tolerance: self.rotation_tolerance,
             rng_seed: self.rng_seed,
@@ -510,15 +511,14 @@ pub enum IkFailure {
     /// or iterations.
     Unreachable {
         /// Each hand the problem targets, in hand order (those [`Held::also`] places at their
-        /// grasps among them), measured on the host by forward kinematics of a seed of the solve
-        /// that missed, at the frame its target names. Where [`failures`] retries without the
-        /// push, it uses that solve's seeds. Otherwise it uses the original result's seeds.
-        /// It takes the seed nearest the targets, whose largest position error over these hands
-        /// plus `rotation_weight` times its largest rotation error is least (its errors in
-        /// [`IkResult::seeds`]), the first on a tie. A hand not `converged` there, other than the
-        /// one of those that misses most (the largest position error plus `rotation_weight` times
-        /// rotation error, the first on a tie), is measured at the seed nearest its target of those
-        /// where it is `converged`, where any is. So at least one hand is not `converged`, and
+        /// grasps among them), measured on the host by forward kinematics of a seed of
+        /// [`failures`]' solve without the push, at the frame its target names. It takes the seed
+        /// nearest the targets, whose largest position error over these hands plus half a meter
+        /// per radian of its largest rotation error is least (its errors in [`IkResult::seeds`]),
+        /// the first on a tie. A hand not `converged` there, other than the one of those that
+        /// misses most (the largest position error plus half a meter per radian of rotation error,
+        /// the first on a tie), is measured at the seed nearest its target of those where it is
+        /// `converged`, where any is. So at least one hand is not `converged`, and
         /// those not `converged` miss, the one with the largest error of those that miss at the
         /// seed nearest all the targets and any other at every seed, and a hand `converged` reaches
         /// its pose at some seed: the hands' residuals need not be of one configuration.
@@ -533,8 +533,7 @@ pub enum IkFailure {
         contacts: Vec<Contact>,
     },
     /// No seed in the result reached the targets, but a seed reached them collision-free without
-    /// the push away from obstacles. Use its configuration as a joint goal or IK seed, or lower
-    /// `collision_step` or the collision margin to help [`solve_ik`] reach such poses itself.
+    /// the push away from obstacles. Use its configuration as a joint goal or IK seed.
     ReachedWithoutPush {
         /// Each targeted hand's residual in the original result, measured as for
         /// [`Self::Unreachable`].
@@ -563,12 +562,11 @@ impl fmt::Display for IkFailure {
 
 /// Why each of `problems`, solved by [`solve_ik`] with `o` into `result`, has no solution: `None`
 /// where it has one. The push away from obstacles can hold every seed off a pose that collides,
-/// so problems no seed reached are solved once more without it (`collision_step` 0). A retry
-/// that reaches only in collision supplies the contacts. [`IkFailure::ReachedWithoutPush`] gives
-/// a free solution and the original hand errors when the retry finds one. That solve costs what
-/// theirs did, so it runs only when asked for, here. A problem past a hand's reach bound took no
-/// steps in [`solve_ik`] and is solved here without the bound or the push, whatever
-/// `collision_step`, to measure how near each hand comes.
+/// so problems no seed reached are solved once more without it. A retry that reaches only in
+/// collision supplies the contacts. [`IkFailure::ReachedWithoutPush`] gives a free solution and
+/// the original hand errors when the retry finds one. That solve costs what theirs did, so it runs
+/// only when asked for, here. A problem past a hand's reach bound took no steps in [`solve_ik`] and
+/// is solved here without the bound or the push, to measure how near each hand comes.
 pub fn failures(
     device: &Device,
     worlds: &Worlds,
@@ -958,18 +956,9 @@ impl IkSettings {
             "{what} needs at least one seed kept past the screening"
         );
         ensure_input!(
-            self.max_step.is_finite()
-                && self.max_step > 0.0
-                && self.damping.is_finite()
-                && self.damping >= 0.0,
-            "{what} needs a positive max_step and a non-negative damping, got {} and {}",
-            self.max_step,
-            self.damping
-        );
-        ensure_input!(
-            self.collision_step.is_finite(),
-            "{what} needs a finite collision_step, got {}",
-            self.collision_step
+            self.max_step.is_finite() && self.max_step > 0.0,
+            "{what} needs a positive max_step, got {}",
+            self.max_step
         );
         ensure_input!(
             self.position_tolerance > 0.0 && self.rotation_tolerance > 0.0,
@@ -977,7 +966,7 @@ impl IkSettings {
             self.position_tolerance,
             self.rotation_tolerance
         );
-        self.collision.check(what)
+        Ok(())
     }
 }
 
@@ -1280,7 +1269,7 @@ mod tests {
     use crate::trajopt::{PlanSettings, plan_with};
     use crate::{
         CollisionModel, Goal, HandConstraint, Obstacle, PlanFailure, PlanProblem, RobotOptions,
-        World,
+        World, common,
     };
 
     /// A CPU device for `robot`, and a GPU device where there is an adapter: without one, the GPU
@@ -1542,6 +1531,216 @@ mod tests {
                 passed_over > 4,
                 "{name}: {passed_over} plans whose seed nearest by the weighted sum misses the right's \
                  pose"
+            );
+        }
+    }
+
+    /// IK reports the clearances `evaluate` finds, with the push and without it (as `failures`
+    /// solves again), which finds them once at the end; a few problems after a call that pushed,
+    /// whose buffers a GPU uses again, and many.
+    #[test]
+    fn ik_reports_the_clearances_evaluate_finds() {
+        let robot = common::panda().unwrap();
+        let scene = [common::tabletop(&mut Rng::new(4))];
+        let mut rng = Rng::new(9);
+        let problems: Vec<IkProblem> = (0..48)
+            .map(|_| IkProblem::new(common::grasp_target(&scene[0], &mut rng)))
+            .collect();
+        let pushed = IkSettings::default();
+        let unpushed = IkSettings {
+            collision_step: 0.0,
+            ..pushed
+        };
+        for d in common::devices(&robot) {
+            let worlds = d.upload(&scene).unwrap();
+            for (o, count) in [(pushed, 16), (unpushed, 16), (unpushed, 48), (pushed, 48)] {
+                let ik = solve_with(&d, &worlds, &problems[..count], &o).unwrap();
+                let q = configurations(&ik);
+                let items = q.len() / robot.dof();
+                let e = d
+                    .evaluate(
+                        &worlds,
+                        &vec![WorldId(0); items],
+                        &q,
+                        &CollisionWeights::NONE,
+                    )
+                    .unwrap();
+                let (world, own): (Vec<f32>, Vec<f32>) = every_seed(&ik)
+                    .map(|seed| (seed.world_clearance, seed.self_clearance))
+                    .unzip();
+                let close =
+                    |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-6);
+                let call = format!("{}, {count} problems, step {}", d.name(), o.collision_step);
+                assert!(close(&world, &e.world_clearance), "{call}: world clearance");
+                assert!(close(&own, &e.self_clearance), "{call}: self clearance");
+                assert!(
+                    !close(&world, &own),
+                    "world and self clearance should differ"
+                );
+            }
+        }
+    }
+
+    /// Past the screening only each problem's nearest seeds go on: the others stay as the
+    /// screening left them, those that go on were the nearest then, and what every seed taking
+    /// every step solves is still solved. Without the push away from collisions, as `failures`
+    /// solves again, the seeds that go on are the nearest by their errors alone, in collision or
+    /// not.
+    #[test]
+    fn ik_refines_the_seeds_nearest_after_the_screening() {
+        refines_the_nearest(IkSettings::default());
+        refines_the_nearest(IkSettings {
+            collision_step: 0.0,
+            ..IkSettings::default()
+        });
+    }
+
+    /// A small call's buffers are the last call's on a GPU: IK without the push solves alike after
+    /// a call that pushed, whose clearances are still in them, and on a device that has solved
+    /// nothing.
+    #[test]
+    fn ik_without_the_push_reads_nothing_of_the_call_before() {
+        let robot = common::panda().unwrap();
+        let scene = [common::tabletop(&mut Rng::new(4))];
+        let mut rng = Rng::new(9);
+        let problems: Vec<IkProblem> = (0..16)
+            .map(|_| IkProblem::new(common::grasp_target(&scene[0], &mut rng)))
+            .collect();
+        let unpushed = IkSettings {
+            collision_step: 0.0,
+            ..IkSettings::default()
+        };
+        for (used, fresh) in common::devices(&robot)
+            .into_iter()
+            .zip(common::devices(&robot))
+        {
+            let solve = |d: &Device, o: &IkSettings| {
+                let worlds = d.upload(&scene).unwrap();
+                solve_with(d, &worlds, &problems, o).unwrap()
+            };
+            let pushed = solve(&used, &IkSettings::default());
+            // Collisions the choice would count, were it to read them.
+            let colliding = every_seed(&pushed)
+                .filter(|seed| seed.world_clearance < 0.0 || seed.self_clearance < 0.0);
+            assert!(colliding.count() > problems.len(), "{}", used.name());
+            let (after, alone) = (solve(&used, &unpushed), solve(&fresh, &unpushed));
+            assert_eq!(
+                configurations(&after),
+                configurations(&alone),
+                "{}",
+                used.name()
+            );
+        }
+    }
+
+    /// Every seed of every problem of `ik`, in order.
+    fn every_seed(ik: &IkResult) -> impl Iterator<Item = IkSeed<'_>> {
+        (0..ik.iter().len()).flat_map(move |p| ik.seeds(p))
+    }
+
+    /// Every seed's configuration, back to back.
+    fn configurations(ik: &IkResult) -> Vec<f32> {
+        every_seed(ik).flat_map(|seed| seed.q).copied().collect()
+    }
+
+    /// Solves grasps on cluttered tabletops with `o` on every device and checks which seeds went
+    /// on past the screening.
+    fn refines_the_nearest(o: IkSettings) {
+        let robot = common::panda().unwrap();
+        let mut rng = Rng::new(4);
+        let scene: Vec<World> = (0..48).map(|_| common::tabletop(&mut rng)).collect();
+        let problems: Vec<IkProblem> = scene
+            .iter()
+            .enumerate()
+            .map(|(i, world)| IkProblem {
+                world: WorldId(i),
+                ..IkProblem::new(common::grasp_target(world, &mut rng))
+            })
+            .collect();
+        assert!(o.screens(), "the first steps screen");
+        let pushes = o.pushes();
+        for d in common::devices(&robot) {
+            let worlds = d.upload(&scene).unwrap();
+            let solve = |o: &IkSettings| solve_with(&d, &worlds, &problems, o).unwrap();
+            let every = |iterations: u32| IkSettings {
+                iterations,
+                kept: o.seeds,
+                ..o
+            };
+            let (screened, staged, full) = (
+                solve(&every(o.screening)),
+                solve(&o),
+                solve(&every(o.iterations)),
+            );
+            let clear = |s: IkSeed<'_>| s.world_clearance >= 0.0 && s.self_clearance >= 0.0;
+            let error = |s: IkSeed<'_>| s.position_error + o.rotation_weight * s.rotation_error;
+            // How near a seed that had not arrived was after the screening, as the choice ranks
+            // them: where IK pushes, any collision-free seed before any that is not.
+            let cost = |s: IkSeed<'_>| {
+                if pushes && !clear(s) {
+                    1e6 + error(s)
+                } else {
+                    error(s)
+                }
+            };
+            // Arrived, as the choice sees it: collisions count where IK pushes away from them.
+            let arrived = |s: IkSeed<'_>| {
+                o.within(s.position_error, s.rotation_error) && (clear(s) || !pushes)
+            };
+            let (mut went_on, mut colliding) = (0, 0);
+            for p in 0..problems.len() {
+                // Each seed as the screening left it; those that went on moved since.
+                let seeds: Vec<_> = screened.seeds(p).collect();
+                let moved = staged
+                    .seeds(p)
+                    .zip(&seeds)
+                    .map(|(after, at)| after.q != at.q);
+                let refined: Vec<usize> = moved
+                    .enumerate()
+                    .filter_map(|(s, moved)| moved.then_some(s))
+                    .collect();
+                assert!(
+                    refined.len() <= o.kept,
+                    "{}: problem {p} refined {refined:?}",
+                    d.name()
+                );
+                assert!(
+                    refined.iter().all(|&s| !seeds[s].success),
+                    "{}: problem {p} sends on a seed that had arrived",
+                    d.name()
+                );
+                let farthest = refined.iter().map(|&s| cost(seeds[s])).fold(0.0, f32::max);
+                let left = (0..seeds.len()).filter(|s| !refined.contains(s) && !arrived(seeds[*s]));
+                // A seed stuck short of its target does not move when sent on either: only seeds
+                // left behind while nearer than one that went on would be a wrong choice.
+                let nearer = left.filter(|&s| cost(seeds[s]) < farthest).count();
+                assert!(
+                    nearer + refined.len() <= o.kept,
+                    "{}: problem {p} left {nearer} seeds nearer than one it refined",
+                    d.name()
+                );
+                went_on += refined.len();
+                colliding += refined.iter().filter(|&&s| !clear(seeds[s])).count();
+            }
+            assert!(
+                went_on > problems.len(),
+                "{}: only {went_on} seeds went on",
+                d.name()
+            );
+            // Without the push, seeds in collision go on too: counting collisions would send
+            // others.
+            assert!(
+                pushes || colliding > 4,
+                "{}: only {colliding} of the seeds that went on were in collision",
+                d.name()
+            );
+            // The seeds left behind rarely cost a problem its solution.
+            let solved = |ik: &IkResult| ik.iter().filter(Option::is_some).count();
+            let (staged, full) = (solved(&staged), solved(&full));
+            assert!(
+                staged + 1 >= full && staged > problems.len() / 2,
+                "{}: {staged} problems solved, {full} when every seed takes every step",
+                d.name()
             );
         }
     }

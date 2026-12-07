@@ -382,7 +382,7 @@ impl Memory {
             marks: vec![],
             corners: [lower, upper],
             acted: false,
-            padding: IkOptions::default().collision.margin + largest,
+            padding: IkOptions::COLLISION_MARGIN + largest,
         })
     }
 
@@ -960,8 +960,8 @@ impl Memory {
     /// 3. What the map holds outside every room an object takes up, as one grid with never-seen
     ///    space free, where it holds anything there.
     ///
-    /// A part reaches past its object's room by the collision margin of batchplan's
-    /// `IkOptions::default()` and the robot's largest sphere: as far as a grid must be exact
+    /// A part reaches past its object's room by batchplan's `IkOptions::COLLISION_MARGIN` and the
+    /// robot's largest sphere: as far as a grid must be exact
     /// (batchplan's `docs/perception.md`, "Padding"). An id in `into` that no object has, a
     /// configuration of `at` that is not one of the robot's, and a pose of `reach` of a hand the
     /// robot has not or that is no number are an `Error::Input`.

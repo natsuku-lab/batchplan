@@ -119,8 +119,8 @@ def test_values_cannot_change_in_place():
 
 def test_floats_read_back_as_written():
     # f32 defaults read as the decimals they were written as, not their f64 expansions.
-    assert bp.IkOptions().damping == 0.02
-    assert bp.PlanOptions().collision.margin == 0.012
+    assert bp.IkOptions().rotation_tolerance == 0.01
+    assert bp.TaskOptions().plan.clearance == 0.01
     assert bp.PlanOptions(time_budget=0.25).time_budget == 0.25
 
 
