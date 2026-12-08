@@ -3144,6 +3144,32 @@ fn software(info: &wgpu::AdapterInfo) -> bool {
     info.device_type == wgpu::DeviceType::Cpu
 }
 
+/// Enumerates the compute backends. Initializing EGL alongside Vulkan can deadlock NVIDIA's
+/// driver when devices are created and dropped concurrently.
+fn adapters() -> Vec<wgpu::Adapter> {
+    let descriptor = wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    };
+    let backends = descriptor.backends;
+    let instance = wgpu::Instance::new(descriptor);
+    let adapters = pollster::block_on(instance.enumerate_adapters(backends));
+    #[cfg(target_os = "linux")]
+    {
+        // Unloading and reloading the NVIDIA driver exhausts glibc's static TLS after 26
+        // instances on 595.112.07. Keep the driver loaded but discover adapters afresh.
+        static NVIDIA: OnceLock<wgpu::Instance> = OnceLock::new();
+        let proprietary = |adapter: &wgpu::Adapter| {
+            let info = adapter.get_info();
+            info.vendor == 0x10de && info.driver == "NVIDIA"
+        };
+        if NVIDIA.get().is_none() && adapters.iter().any(proprietary) {
+            let _ = NVIDIA.set(instance);
+        }
+    }
+    adapters
+}
+
 /// Which of `adapters`, each with its limits, runs the kernels: the first whose name contains
 /// `name` (any if `None`) and whose limits suffice, discrete GPUs before integrated ones before
 /// the rest. OpenGL adapters are skipped, and software renderers unless they are named.
@@ -3200,8 +3226,7 @@ fn choose(adapters: &[(wgpu::AdapterInfo, wgpu::Limits)], name: Option<&str>) ->
 impl GpuBackend {
     /// Uses the adapter `choose` picks among those this machine has, by `name` if given.
     pub(crate) fn new(robot: &Robot, name: Option<&str>) -> Result<Self> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let mut all = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+        let mut all = adapters();
         let described: Vec<_> = all.iter().map(|a| (a.get_info(), a.limits())).collect();
         let adapter = all.swap_remove(choose(&described, name)?);
         let info = adapter.get_info();
@@ -5634,8 +5659,7 @@ fn f() {
     #[test]
     fn ik_screening_handles_seeds_above_binding_limit() {
         let robot = two_ur5es();
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let mut all = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+        let mut all = adapters();
         let described: Vec<_> = all.iter().map(|a| (a.get_info(), a.limits())).collect();
         let picked = choose(&described, None).or_else(|e| {
             if e.to_string().contains("software renderer") {

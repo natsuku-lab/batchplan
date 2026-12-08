@@ -217,7 +217,7 @@ The kernels use only core features: 32-bit floats, no subgroups, float atomics o
 |---|---|
 | AMD Radeon 8060S, Mesa RADV (Vulkan), Ubuntu 26.04 | Verified: all tests pass |
 | Apple M4 Pro (Metal), macOS | Verified: all tests pass |
-| NVIDIA GeForce RTX 4090, driver 595.112.07 (Vulkan), Ubuntu 22.04 | Verified at 0.15.0: all tests pass but one, trajectory optimization among distance grids ending 5% above the CPU's cost where `gpu_grids::trajopt_lowers_the_cost_past_grids_as_far_as_the_cpu` allows 2% |
+| NVIDIA GeForce RTX 4090, driver 595.112.07 (Vulkan), Ubuntu 22.04 | Grid trajectory and guarded clearance tests pass. Concurrent device destruction can stall in the driver. |
 | NVIDIA Tesla T4, driver 595.91 (Vulkan), Ubuntu 24.04 | Verified at an early version; not rerun |
 | Mesa llvmpipe (Vulkan on the CPU) | Verified in CI, by name; `Device::gpu` leaves it out |
 | Other NVIDIA cards and Jetson, Intel, DX12 on Windows | Untested |

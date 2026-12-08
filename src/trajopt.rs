@@ -4095,7 +4095,12 @@ mod tests {
             let Some((_, gpu, cpu)) = setup() else {
                 return;
             };
-            let sets = [(12, 13), (22, 23)].map(|(obstacles, targets)| {
+            // On the RTX 4090, perturbing one seed's free joints by one ULP reversed its
+            // GPU-minus-CPU cost difference (from +78 to -66). Across eight sets the GPU
+            // finished 1.4% above the CPU. Ending optimization on any failed line search
+            // instead of retrying with steepest descent raised that to 2.8%.
+            let sets = [12, 22, 32, 42, 52, 62, 72, 82].map(|obstacles| {
+                let targets = obstacles + 1;
                 let mut scene = gridded_tabletops(32, obstacles);
                 let problems = reaches_past_grids(&cpu, &mut scene, targets);
                 (scene, problems)

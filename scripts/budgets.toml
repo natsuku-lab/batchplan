@@ -13,10 +13,10 @@ public_fields = 377
 options_fields = 78
 
 # lines of code: not blank once comments and strings' contents are left out
-code_lines = 43511
+code_lines = 43531
 
 # `if`s, match arms, `while` and `for` loops
-branches = 4467
+branches = 4468
 
 # functions over 70 lines (clippy::too_many_lines)
 too_many_lines = 107
@@ -46,7 +46,7 @@ non_exhaustive = 30
 long_files = 22
 
 # words of README.md and docs/ but api, architecture, benchmarks, verification
-guide_words = 14850
+guide_words = 14842
 
 # words of AGENTS.md
 agents_words = 836
@@ -61,7 +61,7 @@ agents_words = 836
 "docs/placing.md" = 1015
 "docs/planning.md" = 960
 "docs/python.md" = 606
-"docs/robots.md" = 3294
+"docs/robots.md" = 3286
 "docs/tasks.md" = 588
 "docs/tool-paths.md" = 289
 "docs/training-data.md" = 682
