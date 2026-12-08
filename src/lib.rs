@@ -111,6 +111,8 @@ mod surface;
 pub mod task;
 pub mod timing;
 #[cfg(feature = "plan")]
+pub mod together;
+#[cfg(feature = "plan")]
 pub mod tool_path;
 mod topp;
 #[cfg(feature = "plan")]
@@ -170,6 +172,8 @@ pub use task::{
     pick, place, place_poses,
 };
 pub use timing::{HandSpeed, JointState, Near, Timing, Trajectory, time};
+#[cfg(feature = "plan")]
+pub use together::{Conflict, Coordinated, PathStep, Together, together};
 #[cfg(feature = "plan")]
 pub use tool_path::{
     Followed, HandPath, PoseTolerance, ToolPath, ToolPathOptions, ToolPathStop, follow,

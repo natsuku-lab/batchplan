@@ -904,7 +904,7 @@ impl Trajectory {
 }
 
 /// Errors unless `cp` is a whole, finite path of at least 7 control points of `n` joints.
-fn check_path(cp: &[f32], n: usize) -> Result<()> {
+pub(crate) fn check_path(cp: &[f32], n: usize) -> Result<()> {
     ensure_input!(
         cp.len().is_multiple_of(n) && cp.len() / n >= 7,
         "a path needs a whole number of at least 7 control points of {n} joints"
@@ -1072,7 +1072,7 @@ fn start_knot(cp: &[f32], n: usize, motion: &StartMotion) -> Result<Option<f32>>
 }
 
 /// The time map of uniform timing over `spans` path spans: `σ(t) = t / h`.
-fn linear(spans: usize) -> Vec<f32> {
+pub(crate) fn linear(spans: usize) -> Vec<f32> {
     (0..spans + 3).map(|k| k as f32 - 1.0).collect()
 }
 

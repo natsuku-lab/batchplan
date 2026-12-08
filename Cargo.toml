@@ -311,6 +311,10 @@ name = "threads"
 required-features = ["plan"]
 
 [[test]]
+name = "together"
+required-features = ["plan"]
+
+[[test]]
 name = "tool_path"
 required-features = ["plan"]
 
