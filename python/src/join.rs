@@ -8,7 +8,7 @@ use crate::error::{InputError, OrRaise};
 use crate::field::{self, Arrays, Deferred, Field, In, Items, Out, Tuple};
 
 /// Paths of control points, each `(points, dof)`, as one flat list each and their joints.
-fn paths(py: Python<'_>, value: Arrays<'_>) -> PyResult<(Vec<Vec<f32>>, usize)> {
+pub(crate) fn paths(py: Python<'_>, value: Arrays<'_>) -> PyResult<(Vec<Vec<f32>>, usize)> {
     let numpy = py.import("numpy")?;
     let mut dof = None;
     let mut flat = vec![];

@@ -473,6 +473,17 @@ class CollisionWeights:
     ) -> CollisionWeights:
         """A copy with the fields given changed."""
 
+@final
+class Conflict:
+    """Contacts at a failed placement and the progress of each route in steps."""
+    def __new__(cls, _: Never, /) -> Self: ...
+    @property
+    def contacts(self) -> tuple[Contact.World | Contact.SelfCollision, ...]: ...
+    @property
+    def at(self) -> NDArray[np.float32]: ...
+    @override
+    def __repr__(self) -> str: ...
+
 @disjoint_base
 class Contact:
     """A part of the robot near something of the world, or two of its parts near each other."""
@@ -519,6 +530,19 @@ class Contact:
     def __repr__(self) -> str: ...
     @override
     def __str__(self) -> str: ...
+
+@final
+class Coordinated:
+    """One checked trajectory and its per-participant departure and arrival times in seconds."""
+    def __new__(cls, _: Never, /) -> Self: ...
+    @property
+    def trajectory(self) -> Trajectory: ...
+    @property
+    def starts(self) -> tuple[NDArray[np.float32], ...]: ...
+    @property
+    def finishes(self) -> tuple[NDArray[np.float32], ...]: ...
+    @override
+    def __repr__(self) -> str: ...
 
 @final
 class DepthFilter:
@@ -2767,6 +2791,17 @@ class Part:
     def __repr__(self) -> str: ...
     def replace(self, *, path: StrPath = ..., prefix: str = ..., base: Pose = ...) -> Part:
         """A copy with the fields given changed."""
+
+@final
+class PathStep:
+    """One rest-to-rest path with a minimum dwell before departure."""
+    def __new__(cls, path: ArrayLike, dwell: SupportsFloat | SupportsIndex = 0.0) -> Self: ...
+    @property
+    def path(self) -> NDArray[np.float32]:
+        """The path's control points, shaped (points, dof)."""
+    @property
+    def dwell(self) -> float:
+        """Minimum seconds at rest before starting this step."""
 
 @final
 class Pick:
@@ -5071,6 +5106,31 @@ class Tick:
     def __repr__(self) -> str: ...
 
 @final
+class Together:
+    """Several independent routes in a world, earlier routes taking priority at conflicts."""
+    def __new__(
+        cls,
+        paths: Iterable[ArrayLike],
+        *,
+        world: SupportsIndex = 0,
+        holding: Iterable[Held] | None = None,
+    ) -> Self: ...
+    @staticmethod
+    def from_steps(
+        paths: Iterable[Iterable[PathStep]],
+        *,
+        world: SupportsIndex = 0,
+        holding: Iterable[Held] | None = None,
+    ) -> Together:
+        """One sequence of steps per participant, including dwells between successive moves."""
+    @property
+    def world(self) -> int: ...
+    @property
+    def holding(self) -> tuple[Held, ...]: ...
+    @property
+    def paths(self) -> list[list[PathStep]]: ...
+
+@final
 class ToolPath:
     """A path for one or more hands to follow synchronously from a start configuration."""
     def __new__(
@@ -5794,6 +5854,11 @@ def time(
     each path's trajectory, or the error it would raise alone, in the paths' order.
     """
 
+def together(
+    device: Device, worlds: Worlds, problems: Iterable[Together]
+) -> list[Coordinated | Conflict]:
+    """Fit each problem's independent paths in time. Returns one Coordinated or Conflict per problem."""
+
 __all__ = [
     "Error",
     "InputError",
@@ -5932,6 +5997,11 @@ __all__ = [
     "Sequence",
     "Joined",
     "join",
+    "PathStep",
+    "Together",
+    "Coordinated",
+    "Conflict",
+    "together",
     "Clearance",
     "MeshModel",
     "datagen",

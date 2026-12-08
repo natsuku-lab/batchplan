@@ -46,7 +46,7 @@ modules = ["ik"]
 [[section]]
 title = "Planning"
 guide = "[planning.md](planning.md#planning-a-path)"
-modules = ["trajopt", "rrt", "shortcut", "constraint", "tool_path", "join"]
+modules = ["trajopt", "rrt", "shortcut", "constraint", "tool_path", "join", "together"]
 
 [[section]]
 title = "Tasks"
@@ -125,6 +125,7 @@ items = ["glam"]
 "grasps" = ["tasks.md#picking-up-and-setting-down"]
 "grasps_on" = ["grasps.md#grasps-of-what-cameras-see"]
 "handover" = ["tasks.md#handing-over"]
+"together" = ["planning.md#coordinating-independent-paths"]
 "join" = ["tool-paths.md#joining-motions"]
 "place_poses" = ["tasks.md#picking-up-and-setting-down"]
 "rest_failures" = ["placing.md#why-no-rest"]

@@ -26,8 +26,8 @@ fn verify(device: &Device, problem: &Together) -> batchplan::Coordinated {
     let robot = device.robot();
     let n = robot.dof();
     let mut midpoint = robot.default_q().to_vec();
-    for j in 0..n {
-        midpoint[j] = problem.paths.iter().map(|p| p[0].path[3 * n + j]).sum();
+    for (j, value) in midpoint.iter_mut().enumerate() {
+        *value = problem.paths.iter().map(|p| p[0].path[3 * n + j]).sum();
     }
     let contacts = device
         .contacts(&worlds, &[WorldId(0)], &midpoint, 0.0, &[])

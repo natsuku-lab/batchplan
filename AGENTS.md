@@ -38,6 +38,7 @@ keeping the uploaded worlds. Warm the holds you will use on a GPU before startin
 | Build collision worlds from geometry, depth or a fused map | [Perception](docs/perception.md) |
 | Generate finger openings and grasps from measured surfaces | [Grasps](docs/grasps.md) |
 | Find where something rests on a support or falls inside a container | [Placing](docs/placing.md) |
+| Run independently planned arms at the same time | [Coordinating independent paths](docs/planning.md#coordinating-independent-paths) |
 | Turn a knob or draw a drawer along its joint | [Articulation](docs/turning.md) |
 | Identify and track objects across depth views | [Perception crate](miru/README.md) |
 | Generate demonstrations and export them for training | [Training data](docs/training-data.md) |

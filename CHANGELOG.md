@@ -8,6 +8,11 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ## [Unreleased]
 
+### Added
+
+- `together` coordinates disjoint joint paths with dwells into one checked trajectory, reporting
+  the colliding parts when a schedule cannot be fitted.
+
 ## [0.19.1] - 2026-12-08
 
 ### Changed
