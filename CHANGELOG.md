@@ -10,251 +10,190 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Added
 
-- The Python package is typed: it ships `py.typed` and stubs, so a type checker and an editor
-  see every class, method, parameter and return.
+- The Python package ships type stubs and `py.typed` for type checkers and editors.
+- `plan` can find a whole-robot path by moving three or more independent arms in turn.
+- `Robot::ee_link(hand)` names the IK frame and `Robot::hand_chain(hand)` lists the links its
+  joints move. `Robot::bounds(joint)` and `Robot::within(q)` account for continuous joints.
+  `Device::clearance` returns world and self clearance without computing a gradient. Python
+  exposes all five.
 - The `many_arms` example measures collision checks, Reach queries and weld schedules on two,
-  four and eight Panda arms, with summed joint travel and replayed serial and greedy weld makespans.
+  four and eight Panda arms, including joint travel and the time to complete each schedule.
+- The README runs a first plan in Rust and Python. Separate guides cover planning, tool paths,
+  manipulation tasks and live control. The robot guide covers device setup.
+- The `/create-oracle` guide shows how to probe a movement plan against the reset scene, handle
+  jointed fixtures and tight fits, identify which links own colliders, and trace a failed rollout.
 
 ### Changed
 
-- **Breaking:** Match `FollowStatus::ReplanDiscarded` to cancel a queued replan and continue the original trajectory.
-- **Breaking:** `plan` rejects nonzero start velocity or acceleration on a held joint.
-
-- `plan` can find a whole-robot path by moving three or more independent arms in turn.
-- Tool paths that carry an object with several hands reuse forward kinematics when checking each
-  hand’s grasp along the path.
-- **Breaking:** input errors have new wording, and callers matching their text must update.
-- **Breaking:** `servo` and `Follower::tick` clamp measured positions within
-  `RobotOptions::limit_tolerance` past a joint limit and reject readings farther out.
-- **Breaking:** `solve_ik` applies the same joint limits and tolerance to a supplied seed.
-- **Breaking:** a `HandConstraint` requires a finite pose with a unit rotation, as IK targets do.
-- **Breaking:** `PairMeshes` and `datagen::Origin` are exhaustive. The Python classes
-  `PairMeshes.Other` and `datagen.Origin.Other` are removed.
-- Python enum constructors convert their fields to the same types returned by the library,
-  including contact tuples and read-only configuration arrays.
-- **Breaking:** Python's `PlanResult.seeds(i)` returns `PlanSeed` objects, whose `path` can be
-  `None`. A successful answer, `Planned`, always has an array of control points.
-
-- **Breaking:** failures, statuses and contacts are exhaustive and print as words: `IkFailure`,
-  `PlanFailure`, `ToolPathStop`, `RestFailure`, `FollowStatus`, `ServoStatus`, `TaskStep`,
-  `CandidateStop`, `TaskFailure` and `Contact` lose `#[non_exhaustive]` (a `match` names each
-  case) and implement `Display`. A contact names a `RobotPart` (a link, or what a hand holds,
-  `RobotPart::Held(hand)`, where it named the link `"held by hand N"`, a spelling now refused
-  wherever a part is taken in) against a `WorldPart` (an obstacle, or in a task's stop the object
-  it sets down or hands over and what rides on it, where it gave an index past the world's
-  obstacles): `Contact::World { part, against, distance }`, `Contact::SelfCollision { parts,
-  distance }`. `Held::touch_links` and `Touch::links` take `RobotPart`s (a link's name converts),
-  and `Held::link_name` is gone. `ToolPathStop::Collision` carries its `contacts`, which
-  `ToolPathResult::contacts` and `CandidateStop::contacts` held; a candidate stopped at the
-  transit keeps the plan's own failure (`CandidateStop::Transit(failure)`).
-- **Breaking:** a call answers each problem at its place in the batch. `follow` returns a
-  `Vec<Followed>` (`path`, `fraction`, `stopped`), `join` a `Vec<Joined>` (`paths`, `blends`), and
-  `pick`, `place`, `handover` and `articulate` a `Vec` of each task's plans or its
-  `TaskFailure`; `ToolPathResult`, `JoinResult` and `TaskResult` are gone. `PlanResult` and
-  `IkResult` keep every seed, their fields private: `at(problem)` is the shortest valid path
-  (`Planned { path, valid, length }`) or the `PlanFailure`, or the problem's `IkSolutions`
-  (`best()`, `nearest(&q)`) or `None`, why being `ik::failures`, which now takes the problems
-  before the result; `iter()` gives each in turn and `seeds(problem)` every seed (`Planned`,
-  `IkSeed`). Results keep no problems; `Solved`, `solved()`, `best(problem)`,
-  `nearest(problem, q)`, `IkResult::solution` and the per-seed arrays are gone.
-  `batchplan_data::datagen::recovery_problems` takes the problems before the result. In Python,
-  `follow`, `join` and the tasks return lists, `plan(..)[i]` is a `Planned` or its `PlanFailure`,
-  `solve_ik(..)[i]` an `IkSolutions` or `None`, and `bp.ik_failures` and
-  `bp.datagen.recovery_problems` take the problems before the result.
-- A follower held at a measured position reports `Blocked` on subsequent clear ticks, including
-  when it had previously stopped for a collision.
-- In Python, `str()` of a failure, status, contact or part gives the words Rust's `Display` does,
-  and a `match` takes each apart by its fields.
-- The GPU backend uses `wgpu` 31; a lost device returns `Error::Gpu` at submission instead of
-  continuing to encode or wait on work that was never submitted.
-- The `/create-oracle` skill reads the reset scene, writes a movement plan and probes it before
-  any policy code, and covers jointed fixtures (a stroke along the joint's `Screw`), tight fits of
-  a held part, one link of a chain, who owns each collider, and where a failed rollout first left
-  its plan.
-- **Breaking:** `FollowerOptions::replan` is now `keeps`, and a `Follower` keeps its trajectory's
-  path by default: it stops on the path where the rest of its motion collides, and holds a robot
-  measured past `tolerance` where it is (`Keeps::Path`, as `replan: false` did). `Keeps::Goal`, as
-  `replan: true` was, plans a new free-space motion to where the trajectory ends, which suits only
-  a trajectory from `plan`. In Python, `FollowerOptions(keeps=Keeps.Goal)`.
-- **Breaking:** training data is a crate of its own, `batchplan-data` (library `batchplan_data`,
-  released with batchplan under one tag), built on the library's public calls:
-  `batchplan::datagen`, `batchplan::npy` and `batchplan::lerobot` are now
-  `batchplan_data::datagen`, `batchplan_data::npy` and `batchplan_data::lerobot`, and the
-  `lerobot` feature, with Arrow and Parquet, is `batchplan-data`'s, so batchplan builds without
-  them. `reset_states` holds an object as every call holds one (a problem's `holding`): only
-  the hand's own links may touch it, where its arm's last link and the links fixed to it could.
-  New: `Robot::ee_link(hand)`, a hand's IK frame by name; `Robot::hand_chain(hand)`, the links its
-  joints move; `Robot::bounds(joint)` and `Robot::within(q)`, the limits configurations are held
-  to, unbounded for a continuous joint; and `Device::clearance`, each configuration's world and
-  self clearance (a `Clearance`) without the cost and gradient `Device::evaluate` computes.
-  Python keeps its names (`batchplan.datagen`, `batchplan.npy`, `batchplan.lerobot`), the package
-  binding the new crate, and binds the five.
-- **Breaking:** hands, uploaded worlds and obstacles are `Hand`, `WorldId` and `ObstacleId` (a
-  newtype over the index, `.0`) wherever they are public, in place of `usize` and `u32`: write
-  `Hand(0)`, `WorldId(1)`, `ObstacleId(3)` (or what `World::named` returns) in fields, `item_world`
-  slices and calls such as `robot.ee_pose(q, Hand(0))` and
-  `Pick::new(start, ObstacleId(1), grasps)`.
-  The constructors of problems and tasks no longer take a world: they are in `WorldId(0)`, the
-  default, and another is set as a field, so `PlanProblem::new(0, start, goal)` is
-  `PlanProblem::new(start, goal)` and world 1 is `PlanProblem { world: WorldId(1),
-  ..PlanProblem::new(start, goal) }`; the same for `IkProblem`, `ToolPath` (`new(start, hand,
-  waypoints)`), their `for_held` and `for_held_offset`, `Pick`, `Place`, `Turn`, `Pull` and
-  `Handover`. In the training-data crate, `Demonstration`, `Carried`, `PickPlace` and `Handover`
-  take them too, and in miru `Memory::held` and `riders` take a `Hand`, `Step::reach` pairs a
-  `Hand` with each pose and `Gripped::part` is an `ObstacleId`. Python keeps plain `int`s.
-- **Breaking:** an obstacle carries its own name, pose and touches, and a world numbers its
-  obstacles by ids that stay put. `Obstacle` is a struct, `{ shape: Shape, pose, name, touch }`, its
-  shape the new enum `Shape` (`Cuboid { half_extents }`, `Sphere { radius }`, `Cylinder`, `Capsule`,
-  `Sdf { grid }`) and `pose()` the field `pose`; `Obstacle::new(shape, pose)` and `.named("table")`
-  are new. `World`'s `obstacles`, `touch` and `names` are private: `world.add(o)` gives an
-  `ObstacleId`, `world[id]` and `get`, `iter`, `named` read them, `world.remove(id)` leaves every
-  other id as it was (no index shifts), `add_body` gives its ids, and
-  `world.add_always_touching(&robot)` replaces `always_touching` and the merge. A sphere keeps no
-  rotation. `Touch` names no obstacle (it is on one: `world[id].touch.push(..)`) and has two
-  constructors, `Touch::new(parts)` and `Touch::held(hand)`, the touch
-  `Touch::new([RobotPart::Held(hand)])`; `Touch::guarded(o, links, c)` is `Touch { clearance:
-  Some(c), ..Touch::new(links) }`, and `held_guarded` the same on `Touch::held`. A world's
-  serialized form, as the training-data crate's `worlds.json` holds it, carries each obstacle's
-  `pose`, `name` and `touch`. In Python, `World` is built in place (`add` returns the id,
-  `world[id]`, `world[id] = ...`, `remove`, `items`, `add_body`, `add_always_touching`, `copy.copy`;
-  `with_body`, `without` and `replace` go; one read back from an upload, `worlds[0]`, refuses
-  changes), obstacles take `name=` and `replace(pose=, name=, touch=)`, `Touch(parts,
-  clearance=None)` and `Touch.held(hand, clearance=None)` replace the four constructors, and
-  `World.sync_from_mujoco` returns the world and a dict from MuJoCo geom id to the obstacle id it
-  got, its `touch=` argument gone. In miru, `GripCandidate::touches` pairs each `Touch` with its
-  `ObstacleId`.
-- **Breaking:** holding is in one place. `holding` is a `Vec<Held>` on `IkProblem`, `PlanProblem`,
-  `ToolPath`, `Sequence` and `FollowerOptions`, and new on `Pick`, `Place`, `Turn`, `Pull` and
-  `Handover` (what other hands carry through the task; a call groups its tasks by it, as it groups
-  problems): an object in each hand is an entry each, and two that must meet are let touch where
-  either names the other (`RobotPart::Held` of its hand), in any order, within one `holding`.
-  `Device::holding` and `Device::contacts_holding` are removed: `Device::contacts` and
-  `Device::clearance` take what each item holds (`&[&[Held]]`, empty for none). The six `for_held`
-  and `for_held_offset` constructors are removed: set `holding` and `tool_offsets`
-  (`Held::object_offset`, `offset_in_hand`), or aim the hand with `Held::hand_pose`. One upload may
-  let several hands' held objects touch obstacles (`Touch::held`), numbered in hand order. A device
-  keeps what it builds for the last 16 sets of holds, so a call holding a set again builds nothing
-  for it. `Robot::attach` stays, for what is fixed to the robot. In Python, `holding=[held]`,
-  `device.contacts(..., holding=[[held], ...])` and `device.clearance(..., holding=...)`;
-  `Device.holding`, `contacts_holding` and `for_held` go.
-- **Breaking:** options no caller sets are private constants at their old defaults, so results at
-  the defaults do not move. Where you set one, drop it: you get the value below.
-  `start_limit_tolerance` (on `PlanOptions` and `ToolPathOptions`) is
-  `RobotOptions::limit_tolerance`, 1 mrad by default: a start that far past a limit is clamped onto
-  it by `plan`, `follow` and the tasks where it was refused. Python follows.
-  - `IkOptions`: `screening` 8 steps (`kept` at `seeds` still takes every seed through every
-    step), `rotation_weight` 0.5 m a radian, `damping` 0.02, `collision_step` 0.05, `collision`
-    100 and 100 within 1 cm and 5 mm; `IkOptions::COLLISION_MARGIN` reads the 1 cm.
-  - `PlanOptions`: `iterations` 100, `collision` 1,000 and 1,000 within 1.2 cm and 1 cm,
-    `samples_per_span` 3, `history` 6 (remove imports of `trajopt::MAX_HISTORY`), `initial_step` 0.1,
-    `acceleration_weight` 5, `velocity_weight` 10, `validate_substeps` 8. `RrtOptions` (`range` 1,
-    `resolution` 1/32, `clearance_ramp` 0.5) and `ShortcutOptions` (`resolution` 1/32, `passes` 3,
-    `min_change` 0.1, `straighten` on, `clearance_ramp` 0.5) go: their clearances are one
-    `clearance`, 1 cm, which searches keep one and a half times (as `rrt.clearance` 1.5 cm and
-    `shortcut.clearance` 1 cm did), and `rrt.max_iterations` is `max_samples`, 10,000. `goal_ik`
-    goes: `plan` solves pose goals with `IkOptions::default()`; for other IK (more seeds or
-    iterations, other tolerances), call `solve_ik` and plan to the configuration it returns.
-    `rng_seed`, 0, now seeds the search's samples and goal IK as well as the optimizer (the search
-    at it, goal IK at it plus 1, the optimizer at it plus 2: at the default, the seeds used
-    before), so a retry with another seed varies all three, and a caller who set `rng_seed` or
-    `rrt.rng_seed` gets other searches than before.
-  - `ToolPathOptions`: `rotation_step` 0.05 rad, `resolution` 1/32, `iterations` 30.
-  - `TaskOptions`: `tool_path` (`ToolPathOptions::default()`, its precisions halved for a turn as
-    before) and `held_spheres` (`SphereOptions::default()`).
-  - `ShapeGraspOptions`: `tip` (the gripper's own), `overlap` 1 cm. `SurfaceGraspOptions`:
-    `first_touch` on, and `contact`, 5 mm, read as `SurfaceGraspOptions::CONTACT`;
-    `Grasp::moment` takes no options.
-  - `RestOptions`: `touching`, 2 mm, read as `RestOptions::TOUCHING`, `clearance` 1 cm, `friction`
-    0.5, `tipping` 5°, and `look_closer` and `seen_from_above_holds` on.
-    `Surface::from_shapes(shapes)` takes no spacing: it puts points that cell apart, which is what
-    rests and falls read (a spacing other than `touching` left them reading the support wrong).
-  - `ServoOptions` goes: `servo(device, worlds, world, state, hand, target, dt)` takes the control
-    period as an argument, where a 10 ms default moved a hand on a faster loop past its caps;
-    `gain` 4 a second, `linear` 0.1 m/s, `angular` 0.5 rad/s, `damping` 0.05, `slow_within` 2 cm,
-    `halt_within` 2 mm.
-  - `FollowerOptions::plan` (`PlanOptions::default()`), `RobotOptions::base_link` (the
-    description's root) and `SphereOptions::rng_seed` (1). `JoinOptions` goes (`resolution` 1/32):
-    `join(device, worlds, sequences)`. `QualifyOptions` is `Robot::qualify(pair_meshes)`.
-- **Breaking:** `Trajectory::time(&robot, path, &Timing)` times a path, in place of `try_new`,
-  `with_hand_speed` and `moving`: `Timing` holds `speed_scale`, `hand_speeds`, `start` (the motion
-  a path planned from a moving start begins with) and `holding`, and `Timing::default()` times as
-  `try_new(.., 1.0)` did. `time(device, paths, &timings)` takes one `Timing` per path in place of
-  a speed scale and `PathTiming`s. `HandSpeed::linear` and `angular` and `TaskOptions::tool_speed`
-  are `Option`s, `None` uncapped where `f32::INFINITY` was. `check(robot, from)` takes the state a
-  trajectory that starts in motion starts in, in place of `check_from`. A speed scale below 1 now
-  keeps the hands under their caps as given while the joints slow, as MoveIt's scaling factors do,
-  where `time` slowed the caps with the joints; every other timing is the same to the bit. A caller
-  that rescaled a timed trajectory by hand for a speed factor (sampled it faster and slowed its
-  rates, as a ROS node's velocity scaling does) sets `Timing::speed_scale` instead. Python times
-  with `Trajectory(robot, path, speed_scale=1.0, hand_speeds=None, start=None, holding=None)`,
-  many at once with `time(device, paths, speed_scale=None, hand_speeds=None, start=None,
-  holding=None)`, its speed scale one number or one per path and its starts one per path, and
-  checks with `check(robot, start=None)`.
-- **Breaking:** a task's plan is its motions and one typed effect, `TaskPlan<E> { candidate, cost,
-  transit, approach, stroke, depart, effect }`, where `stroke` is a turn's or a pull's motion
-  (`turn` and `pull` before) and `effect` what the task changed: `pick` gives `TaskPlan<Held>`
-  (read `plan.effect` for `plan.held.unwrap()`), `place` `TaskPlan<Placed>` (`plan.effect.object`
-  for `plan.placed.unwrap()`, `effect.carried`, `effect.falling`, `effect.opening`, and
-  `effect.onto` for the `held` of a place onto what another hand holds), `articulate`
-  `TaskPlan<Option<Obstacle>>` (a turn gives `Some` of the obstacle after the turn, a pull
-  gives `None` and the caller measures the pulled part's new pose), and `handover`
-  `TaskPlan<Handed>` (`effect.held` and `effect.meeting` for `held` and `meeting`). Code that
-  handles plans of several tasks takes `TaskPlan<E>`. In Python,
-  `TaskPlan.effect` is a `Held`, `Placed`, `Obstacle`, `None` or `Handed`. In miru, `GripPlan`,
-  `GripPlans` and `GripOutcome` take the effect's type.
-- **Breaking:** `turn` and `pull` are one call, `articulate`, over one problem, `Articulate`, whose
-  `stroke` is a `Stroke::Turn { screw, angle, support, stays }` or a `Stroke::Pull { direction,
-  distance }`: write `Articulate::new(start, object, grasps, Stroke::Turn { .. })` for
-  `Turn { screw, support, stays, ..Turn::new(start, object, grasps, angle) }` and
-  `Articulate::new(start, object, grasps, Stroke::Pull { direction, distance })` for `Pull::new`,
-  the other fields as they were; one call may hold both. A candidate's stop is an enum by step:
-  `CandidateStop::Start { contacts }`, `Reach(why)`, `Turn { turned, why }`, `Pull { pulled, why }`,
-  `Approach(why)`, `Depart(why)`, `Constrained` (the move in begins off the task's constraints),
-  `Transit(failure)` (a goal colliding at the transit is `PlanFailure::GoalCollides`) and `Timing`.
-  A pull whose target rounds to the grasp is an input error. A stroke or straight leg that
-  rounds to its solved start stops with `ToolPathStop::Stationary`. Use
-  `stop.step()` for `stop.step`, `stop.contacts()` for a collision's contacts at any step, a `match`
-  for `why`, `plan`, `turned` and `pulled`. In Python `bp.articulate`, `bp.Articulate(world, start,
-  object, grasps, stroke)`, `bp.Stroke.Turn(angle, screw=None, support=(), stays=False)` and
-  `bp.Stroke.Pull(direction, distance)`, and a `CandidateStop` class per step. In miru,
-  `GripCandidate::turn` and `pull` give an `Articulate`.
-- The README runs a first plan in Rust and Python, with separate guides for planning, tool paths,
-  manipulation tasks and live control, and device setup in the robot guide.
+- **Breaking:** In Rust, use `Hand(0)`, `WorldId(1)` and `ObstacleId(3)` for hand, world and
+  obstacle indices, including in `item_world` slices and training-data records. In miru,
+  `Memory::held` and `Memory::riders` take a `Hand`, `Step::reach` pairs each pose with a
+  `Hand`, and `Gripped::part` is an `ObstacleId`. Python still takes integers.
+- **Breaking:** Rust problem and task constructors default to the first world. Write
+  `PlanProblem::new(start, goal)` and set the `world` field for another world. Omit the world
+  argument from `IkProblem::new`, `ToolPath::new`, `Pick::new`, `Place::new` and `Handover::new`
+  too. Python still takes the world first.
+- **Breaking:** Match `obstacle.shape` against `Shape` and read `obstacle.pose` as a field.
+  Build an obstacle with `Obstacle::new(shape, pose)` and give it a name with `.named("table")`.
+  A sphere keeps no rotation. Serialized worlds carry the pose, name and touches on each obstacle,
+  including in the training-data export's `worlds.json`.
+- **Breaking:** Replace direct access to a world's obstacle and name arrays with `world.add(o)`,
+  `world[id]`, `world.get(id)`, `world.iter()` and `world.named(name)`. Keep the ids returned by
+  `add` and `add_body`. Removing one obstacle preserves every other id. Use
+  `world.add_always_touching(&robot)` to add the robot's permitted contacts in place.
+- **Breaking:** Put each `Touch` on its obstacle, as in `world[id].touch.push(Touch::new(links))`.
+  Use `Touch::held(hand)` for a held object. In place of `guarded` and `held_guarded`, set
+  `clearance: Some(c)` on the touch. In miru, `GripCandidate::touches` takes pairs of
+  `ObstacleId` and `Touch`.
+- **Breaking:** In Python, use `world.add_body`, `world.remove` and `world[id] = obstacle` in
+  place of `with_body`, `without` and `replace`. An uploaded world is read-only. Use
+  `copy.copy(world)` for an editable copy, `world.items()` for ids and obstacles, and
+  `obstacle.replace(pose=..., name=..., touch=...)` to change an obstacle. Set touches with
+  `Touch(links, clearance=None)` or `Touch.held(hand, clearance=None)`. Unpack
+  `world, geoms = World.sync_from_mujoco(model, data)` for the geom-to-obstacle ids and set
+  touches on the resulting world in place of passing `touch=`.
+- **Breaking:** Pass a `Vec<Held>` in `holding` on `IkProblem`, `PlanProblem`, `ToolPath`,
+  `Sequence` and `FollowerOptions`. On `Pick`, `Place`, `Articulate` and `Handover` it carries
+  what the other hands hold. In place of `for_held` and `for_held_offset`, set `holding` and
+  the target offset (`tool_offsets` on IK and plan problems, `tool_offset` on a tool path).
+  Use `held.object_offset()` for its frame, `held.offset_in_hand(in_object)` for a feature,
+  or `held.hand_pose(object_pose)` for the hand pose. Python takes `holding=[held]`.
+- **Breaking:** In place of `Device::holding` and `Device::contacts_holding`, pass the holds
+  directly to `Device::contacts` or `Device::clearance`, one slice per item or `&[]` for none.
+  In Python, pass `holding=[[held], ...]`. One upload can allow several hands' objects to touch
+  obstacles. To let two held objects touch, name the other hand with `RobotPart::Held(hand)` in
+  either hold. Repeated sets of holds reuse the device's cached attachments.
+- **Breaking:** Read `Contact::World { part, against, distance }` or
+  `Contact::SelfCollision { parts, distance }`. In contacts, `Held::touch_links` and
+  `Touch::links`, use `RobotPart::Held(hand)` in place of `Held::link_name` or a fabricated
+  link name. Actual link names convert to `RobotPart::Link`. Match `against` as a `WorldPart`
+  to distinguish obstacles, the object being set down or handed over, and riders.
+- **Breaking:** Read one answer per problem, in input order. In place of `ToolPathResult`,
+  `JoinResult` and `TaskResult`, `follow` returns a vector of `Followed` (`path`, `fraction`,
+  `stopped`), `join` a vector of `Joined` (`paths`, `blends`), and each task a vector with
+  either the candidate plans or a `TaskFailure` for each problem. Python returns lists.
+- **Breaking:** On `PlanResult` and `IkResult`, replace `solved()`, `Solved`, per-problem
+  `best` and `nearest`, `IkResult::solution` and per-seed arrays with `at(i)`, `iter()` and
+  `seeds(i)`. A plan's answer is its shortest valid `Planned` or a `PlanFailure`. IK gives
+  `Some(IkSolutions)` with `best()` and `nearest(q)`, or `None`. Seeds are `Planned` and
+  `IkSeed` respectively. In Python, index the result with `result[i]`. A successful plan has
+  a control-point array. Its `result.seeds(i)` entries are `PlanSeed` objects whose `path`
+  can be `None`.
+- **Breaking:** Keep the original problems and pass them before the result to `ik::failures`
+  and `batchplan_data::datagen::recovery_problems`. Python uses the same argument order in
+  `bp.ik_failures` and `bp.datagen.recovery_problems`.
+- **Breaking:** Import `datagen`, `npy` and `lerobot` from the new crate `batchplan_data`.
+  Add the `batchplan-data` dependency and enable its `lerobot` feature for LeRobot exports.
+  Python retains `batchplan.datagen`, `batchplan.npy` and `batchplan.lerobot`. For
+  `reset_states`, allow for contact with the held object only from the hand's own links.
+- **Breaking:** Replace `turn` and `pull` with `articulate`. Build
+  `Articulate::new(start, object, grasps, stroke)` with `Stroke::Turn { screw, angle, support,
+  stays }` or `Stroke::Pull { direction, distance }`. Python takes
+  `bp.Articulate(world, start, object, grasps, stroke)` with `bp.Stroke.Turn` or
+  `bp.Stroke.Pull`. In miru, `GripCandidate::turn` and `GripCandidate::pull` return `Articulate`.
+- **Breaking:** Read a task's turn or pull motion from `plan.stroke`, and its outcome from
+  `plan.effect` on `TaskPlan<E>`. A pick gives the `Held`. A place gives a `Placed` with
+  `object`, `carried`, `falling`, `opening` and `onto` (the updated hold for a place onto
+  another hand). An articulation gives `Some(Obstacle)` after a turn or `None` after a pull.
+  A handover gives a `Handed` with `held` and `meeting`. Python reads the same outcomes from
+  `plan.effect`. In miru, supply the effect type to `GripPlan`, `GripPlans` and `GripOutcome`.
+- **Breaking:** Match `CandidateStop` by step to read its reason, the angle `turned` or the
+  distance `pulled`. Use `stop.step()` and `stop.contacts()` in place of the fields. A failed
+  transit carries its `PlanFailure` in `CandidateStop::Transit`. For a tool path, read the contacts
+  from `ToolPathStop::Collision { contacts, .. }`. Python has a `CandidateStop` class per step.
+- **Breaking:** Give a pull a target distinct from its grasp. A pull that rounds to its grasp
+  is an input error. Handle `ToolPathStop::Stationary` when a stroke or straight leg rounds
+  to its solved start.
+- **Breaking:** Match each case of `IkFailure`, `PlanFailure`, `ToolPathStop`, `RestFailure`,
+  `FollowStatus`, `ServoStatus`, `TaskStep`, `CandidateStop` and `Contact` explicitly.
+  These and `TaskFailure` are exhaustive and implement `Display`. In Python, use `str()`
+  for the diagnostic and a class pattern to read the fields of a failure, status, contact or part.
+- **Breaking:** Match `PairMeshes` as `Apart`, `Meet` or `Undecided`, and
+  `batchplan_data::datagen::Origin` as `Nominal` or `Recovery`. Both are exhaustive.
+  Use the corresponding Python variants in place of `PairMeshes.Other` and `datagen.Origin.Other`.
+- **Breaking:** Set `FollowerOptions::keeps` in place of `replan`. The default, `Keeps::Path`,
+  stops on the path when motion ahead collides and holds a robot measured past `tolerance`.
+  For a trajectory from `plan`, choose `Keeps::Goal` to replan to its endpoint as
+  `replan: true` did. Python takes `FollowerOptions(keeps=Keeps.Goal)`.
+- **Breaking:** When `Follower::tick` reports `FollowStatus::ReplanDiscarded`, cancel the queued
+  replan and continue the original trajectory.
+- **Breaking:** Set `RobotOptions::limit_tolerance` in place of `start_limit_tolerance` on
+  `PlanOptions` and `ToolPathOptions`. The default is 1 mrad. `plan`, `follow` and the tasks
+  clamp starts within that tolerance. Supply measured positions to `servo` and `Follower::tick`,
+  and seeds to `solve_ik`, within the same tolerance. They clamp readings and seeds just past
+  a limit and reject those farther out.
+- **Breaking:** Set the start velocity and acceleration to zero for each joint in
+  `PlanProblem::hold`.
+- **Breaking:** Supply a finite pose with a unit rotation for each `HandConstraint`.
+- **Breaking:** Match `Error::Input(_)` (in Python, catch `InputError`) in place of matching
+  input-error text. Invalid limit tolerances are input errors. A strict start error names the
+  joint and its bounds.
+- **Breaking:** Use `Trajectory::time(&robot, path, &timing)` in place of `try_new`,
+  `with_hand_speed` and `moving`. Put `speed_scale`, `hand_speeds`, `start` and `holding` on
+  `Timing`, or use `Timing::default()` for full speed from rest. For a batch replace the
+  speed scale and `PathTiming` arguments with `time(device, paths, timings)`. Verify with
+  `trajectory.check(robot, None)` from rest or `Some(&state)` from motion, in place of
+  `check_from`. Python uses `Trajectory(robot, path, ...)`, `time(device, paths, ...)` and
+  `trajectory.check(robot, start=None)`. Batched timing checks each list has one entry per path.
+- **Breaking:** Use `None` for uncapped `HandSpeed::linear`, `HandSpeed::angular` and
+  `TaskOptions::tool_speed`, and a finite positive value for a cap. To slow the joints set
+  `Timing::speed_scale`. The hand caps apply as given when the scale is below one.
+- **Breaking:** Replace `PlanOptions::rrt` and `shortcut` with `clearance` for both stages
+  and `max_samples` for the old `rrt.max_iterations`. Drop the other search and shortcut
+  settings. Set `PlanOptions::rng_seed` to vary the search, goal IK and optimization together.
+  In place of `goal_ik`, call `solve_ik` with custom options and plan to its joint solution,
+  or let `plan` use `IkOptions::default()`.
+- **Breaking:** Drop the following options from Rust literals and Python constructors.
+  Their former defaults now apply.
+  - `IkOptions`: `screening`, `rotation_weight`, `damping`, `collision_step` and `collision`.
+    Read the collision margin from `IkOptions::COLLISION_MARGIN`.
+  - `PlanOptions`: `iterations`, `collision`, `samples_per_span`, `history`, `initial_step`,
+    `acceleration_weight`, `velocity_weight` and `validate_substeps`. Drop imports of
+    `trajopt::MAX_HISTORY`.
+  - `ToolPathOptions`: `rotation_step`, `resolution` and `iterations`. `TaskOptions`: `tool_path`
+    and `held_spheres`. `FollowerOptions`: `plan`.
+  - `ShapeGraspOptions`: `tip` and `overlap`. `SurfaceGraspOptions`: `first_touch` and `contact`.
+    Read the contact radius from `SurfaceGraspOptions::CONTACT`. Call `grasp.moment(screw, gripper)`
+    without an options argument.
+  - `RestOptions`: `touching`, `clearance`, `friction`, `tipping`, `look_closer` and
+    `seen_from_above_holds`. Read the cell size from `RestOptions::TOUCHING` and call
+    `Surface::from_shapes(shapes)` without spacing. Python exposes all three distance constants.
+  - Omit `RobotOptions::base_link` to use the description's root, and omit `SphereOptions::rng_seed`.
+- **Breaking:** Replace `ServoOptions` with `servo(device, worlds, world, state, hand, target, dt)`
+  and pass the control period in seconds. Gain, linear and angular speed, damping and stopping
+  distances use their former defaults.
+- **Breaking:** Call `join(device, worlds, sequences)` without `JoinOptions`.
+- **Breaking:** Call `robot.qualify(pair_meshes)` with a boolean in place of `QualifyOptions`.
+- Python enum constructors convert fields to the types returned by the library, including contact
+  tuples and read-only configuration arrays.
+- The GPU backend uses `wgpu` 31 and returns `Error::Gpu` if the device is lost at submission.
 
 ### Removed
 
-- **Breaking:** `Detour`, with `FollowerOptions::detour` and `FollowStatus::Resumed`.
-  `rrt::connect`, `shortcut::shortcut`, `RrtProblem`, `RrtResult`, `RrtOptions::check`,
-  `ShortcutOptions::check` and the `rrt` and `shortcut` modules are no longer public: `plan` runs
-  the search and its shortcuts. In Python, `Detour` and the two `check` methods go.
+- **Breaking:** Remove `Detour`, `FollowerOptions::detour` and matches on `FollowStatus::Resumed`.
+  Choose `Keeps::Path` for motion that must keep its path or `Keeps::Goal` for a free-space replan.
+- **Breaking:** Call `plan` for search and shortcutting. The `rrt` and `shortcut` modules,
+  `rrt::connect`, `shortcut::shortcut`, `RrtProblem`, `RrtResult`, `RrtOptions` and
+  `ShortcutOptions` are no longer public. Replace their `check` methods
+  with `PlanOptions::check` (Python `options.check()`) to validate planning options.
 
 ### Fixed
 
-- GPU adapter discovery skips wgpu’s OpenGL backend: on NVIDIA under Vulkan, destroying its EGL
-  context could deadlock against a device being created on another thread. A separate stall in
-  that driver’s own device destruction remains ([the hardware table](docs/robots.md#devices)
-  says where).
-- Repeated GPU device creation on Linux keeps the NVIDIA Vulkan driver loaded so an available
-  adapter stays discoverable.
-- Planning accepts seeds through `u64::MAX`. Robot loaders report invalid limit tolerances as
-  input errors, and a strict start error names the joint and its bounds. Speed caps must be
-  finite. Python checks the length of every list supplied to batched timing and exposes the
-  resting, grasp contact and IK collision distances as class attributes.
-
-- Fitted spheres of a link whose mesh folds over itself or has a shell facing inward could be
-  centered outside it and reach many times its tolerance past it, while the collision model's
-  `source` reported the tolerance kept. They are now centered inside and keep within twice the
-  link's tolerance as on any closed mesh.
-- A link whose mesh has a shell facing inward was refused under `SphereOptions::max_overhang`; it
-  now loads, and its spheres are held within the limit as on any closed mesh.
-- Self-collision pair filtering now proves link pairs unable to meet over the full joint limits
-  (leaving undecided pairs checked) instead of dropping pairs unseen in random samples, so rare
-  cross-arm and joint-limit-only contacts stay checked and `Robot::qualify(/* pair_meshes */ true)`
-  no longer misreports separated meshes as meeting. Setting `self_collision_samples` to zero
-  skips the proof and keeps every candidate pair checked. Previously it ignored every candidate.
-  Saved `CollisionModel` JSON files retain their ignored pairs. To update planning, IK and
-  qualification, load the robot with its original fit options and no saved model, then save the
-  newly fitted collision model over the cached copy. Fitted sphere positions are unchanged.
+- A follower holding the measured position reports `FollowStatus::Blocked` on subsequent clear
+  ticks, including after a collision stop.
+- Planning accepts RNG seeds through `u64::MAX`.
+- GPU adapter discovery skips OpenGL to avoid a deadlock on NVIDIA under Vulkan. On Linux,
+  repeated device creation keeps the NVIDIA Vulkan driver loaded so the adapter stays discoverable.
+  A separate stall in device destruction remains. [Device notes](docs/robots.md#devices)
+- Fitted spheres are centered inside a closed mesh that folds over itself or has an inward-facing
+  shell. The same overhang bounds apply as for other closed meshes, including when loading a
+  robot with `SphereOptions::max_overhang`.
+- Self-collision filtering keeps rare cross-arm and joint-limit contacts checked. It discards a
+  candidate pair only when it proves the links cannot meet over their full joint limits.
+  Setting `SphereOptions::self_collision_samples` to zero keeps every candidate checked.
+  `robot.qualify(true)` no longer reports separated meshes as meeting. To update a saved
+  `CollisionModel`, refit with the original options and save it again. A cached model keeps
+  its previously ignored pairs.
 
 ## [0.18.0] - 2026-12-06
 
