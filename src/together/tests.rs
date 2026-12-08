@@ -1,4 +1,4 @@
-use super::Together;
+use super::fit::{self, Together};
 use crate::{Contact, Device, Hand, Robot, World, WorldId, common};
 
 fn crossing(count: usize) -> (Robot, Together) {
@@ -18,7 +18,7 @@ fn crossing(count: usize) -> (Robot, Together) {
     (robot, Together::new(paths))
 }
 
-fn verify(device: &Device, problem: &Together) -> super::Coordinated {
+fn verify(device: &Device, problem: &Together) -> fit::Coordinated {
     let worlds = device.upload(&[World::default()]).unwrap();
     let robot = device.robot();
     let n = robot.dof();
@@ -33,7 +33,7 @@ fn verify(device: &Device, problem: &Together) -> super::Coordinated {
         !contacts[0].is_empty(),
         "the simultaneous joint-wise merge intersects"
     );
-    let out = super::together(device, &worlds, std::slice::from_ref(problem))
+    let out = fit::together(device, &worlds, std::slice::from_ref(problem))
         .unwrap()
         .remove(0)
         .unwrap();
@@ -94,11 +94,11 @@ fn intersecting_final_poses_name_the_parts() {
     }
     let d = Device::cpu(&robot).unwrap();
     let w = d.upload(&[World::default()]).unwrap();
-    let conflict = super::together(&d, &w, &[problem])
+    let conflict = fit::together(&d, &w, &[problem])
         .unwrap()
         .remove(0)
         .unwrap_err();
-    let super::Rejected::Collision(conflict) = conflict else {
+    let fit::Rejected::Collision(conflict) = conflict else {
         panic!("expected a contact")
     };
     assert!(
@@ -125,7 +125,7 @@ fn coordination_is_independent_of_the_batch_and_device() {
     reversed.paths.reverse();
     let w = d.upload(&[World::default()]).unwrap();
     let alone = verify(&d, &problem);
-    let batch = super::together(&d, &w, &[reversed, problem.clone()]).unwrap();
+    let batch = fit::together(&d, &w, &[reversed, problem.clone()]).unwrap();
     assert_eq!(
         batch[1].as_ref().unwrap(),
         &alone,
@@ -165,9 +165,9 @@ fn schedule(
     device: &Device,
     world: World,
     p: &Together,
-) -> Result<super::Coordinated, super::Rejected> {
+) -> Result<fit::Coordinated, fit::Rejected> {
     let w = device.upload(&[world]).unwrap();
-    super::together(device, &w, std::slice::from_ref(p))
+    fit::together(device, &w, std::slice::from_ref(p))
         .unwrap()
         .remove(0)
 }
@@ -190,7 +190,7 @@ fn thin_obstacle_between_samples_blocks_the_sweep() {
     for d in common::devices(&r) {
         let c =
             schedule(&d, w.clone(), &p).expect_err("continuous travel crosses the small sphere");
-        let super::Rejected::Collision(c) = c else {
+        let fit::Rejected::Collision(c) = c else {
             panic!("expected a contact")
         };
         assert!(
@@ -226,7 +226,7 @@ fn exact_start_is_tested_before_the_first_blend() {
     )]);
     let d = Device::cpu(&r).unwrap();
     let c = schedule(&d, w, &p).expect_err("the exact actuator start lies inside the wall");
-    let super::Rejected::Collision(c) = c else {
+    let fit::Rejected::Collision(c) = c else {
         panic!("expected a contact")
     };
     assert_eq!(c.at, [0.], "the immovable start is the witness");
@@ -252,7 +252,7 @@ fn a_curved_route_sweeps_the_attached_object() {
     p.holding
         .push(cargo_at(crate::Obstacle::sphere(offset, 0.00002)));
     let c = schedule(&d, w, &p).expect_err("the carried sphere crosses the obstacle");
-    let super::Rejected::Collision(c) = c else {
+    let fit::Rejected::Collision(c) = c else {
         panic!("expected a contact")
     };
     assert!(
@@ -305,7 +305,7 @@ fn partners_keep_their_grasps_while_an_independent_cart_yields() {
     bad.paths[1][0].path = cart_path(&r, 1, &[[0., 0.]; 3]);
     let d = Device::cpu(&r).unwrap();
     let w = d.upload(&[World::default()]).unwrap();
-    let answers = super::together(&d, &w, &[bad, good])
+    let answers = fit::together(&d, &w, &[bad, good])
         .expect("one broken grasp must not discard a neighbour's plan");
     assert!(
         answers[0].is_err(),

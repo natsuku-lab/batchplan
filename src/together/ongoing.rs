@@ -101,7 +101,15 @@ fn fit(
         None => Trajectory::time(on.robot(), path, &timing).map_err(|_| PlanFailure::NoSpline)?,
     };
     let end = source.duration() - elapsed;
-    t.remaining = Some(Remaining {
+    // Independently timed moving starts may already carry other free arms. All of their
+    // component clocks begin at zero. Add the supplied busy joints to that chain.
+    let mut base = &mut t;
+    while base.remaining.is_some() {
+        let r = base.remaining.as_mut().expect("existing component clock");
+        r.joints.extend_from_slice(&p.hold);
+        base = Arc::make_mut(&mut r.source);
+    }
+    base.remaining = Some(Remaining {
         source: Arc::new(source.clone()),
         joints: p.hold.clone(),
         elapsed: *elapsed,
@@ -300,10 +308,8 @@ pub(crate) fn continue_plans(
                     match answer {
                         Ok(t) => {
                             valid = true;
-                            out.length[ix] = t
-                                .sample(200.)
-                                .map(|s| crate::shortcut::length(&s.positions, t.dof))
-                                .unwrap_or(out.length[ix]);
+                            out.length[ix] = t.sampled_length();
+                            out.paths[ix].clear();
                             out.timed[ix] = Some(t);
                             out.valid[ix] = true;
                         }

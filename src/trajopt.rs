@@ -556,7 +556,8 @@ pub struct PlanResult {
 pub struct Planned<'a> {
     /// The path as B-spline control points (`[points, dof]`, three equal at each end), as
     /// [`Trajectory::time`] times one: as many as [`PlanOptions::control_points`], or more
-    /// where the searched path needed them. Empty for a seed without a path and for overlapping
+    /// where the searched path needed them. For a moving start this retains its original geometry.
+    /// Empty for a seed without a path and for supplied ongoing
     /// clocks, whose motion is given in full by [`Self::trajectory`].
     pub path: &'a [f32],
     /// Executable timing when the planner coordinates several arms or follows an ongoing motion.
@@ -612,7 +613,7 @@ impl PlanResult {
                 self.paths[item].as_slice(),
                 |t| {
                     if t.remaining.is_some() {
-                        &[]
+                        self.paths[item].as_slice()
                     } else {
                         t.control_points.as_slice()
                     }

@@ -50,6 +50,51 @@ impl Remaining {
 }
 
 impl Trajectory {
+    // Merge the time-map knots on the common clock. Sampling each resulting interval keeps
+    // the rate of the fastest active clock without oversampling a long wait.
+    pub(super) fn clock_knots(&self) -> Vec<f32> {
+        let end = self.duration();
+        let mut knots = vec![0., end];
+        let mut source = self;
+        let mut origin = 0_f64;
+        loop {
+            let delay = source.remaining.as_ref().map_or(0., |r| r.delay);
+            for k in 0..=source.time_points.len() - 3 {
+                let t =
+                    (origin + f64::from(delay) + f64::from(k as f32 * source.knot_interval)) as f32;
+                if t > 0. && t < end {
+                    knots.push(t);
+                }
+            }
+            let Some(r) = &source.remaining else {
+                break;
+            };
+            origin -= f64::from(r.elapsed);
+            source = &r.source;
+        }
+        knots.sort_unstable_by(f32::total_cmp);
+        knots.dedup();
+        knots
+    }
+
+    #[cfg(feature = "plan")]
+    pub(crate) fn sampled_length(&self) -> f32 {
+        let mut state = JointState::new(self.dof);
+        let mut previous = self.start();
+        let mut length = 0.;
+        for interval in self.clock_knots().windows(2) {
+            for k in 1..=8 {
+                self.at(
+                    interval[0] + (interval[1] - interval[0]) * (k as f32 / 8.),
+                    &mut state,
+                );
+                length += crate::rrt::distance(&previous, &state.position);
+                std::mem::swap(&mut previous, &mut state.position);
+            }
+        }
+        length
+    }
+
     // The scalar counterpart of at_native, evaluated only on overwritten joints. The same
     // blending order preserves even a source with a nonlinear time map and an off-knot offset.
     fn joint_at(&self, j: usize, t: f32) -> [f32; 3] {
@@ -104,16 +149,5 @@ impl Trajectory {
             out.velocity[j] = v;
             out.acceleration[j] = a;
         }
-    }
-
-    pub(super) fn sample_interval(&self) -> f32 {
-        let own = if self.knot_interval > 0. {
-            self.knot_interval
-        } else {
-            f32::INFINITY
-        };
-        self.remaining
-            .as_ref()
-            .map_or(own, |r| own.min(r.source.sample_interval()))
     }
 }

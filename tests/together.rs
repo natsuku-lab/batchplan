@@ -114,3 +114,39 @@ fn an_independent_goal_arrives_early_and_one_active_arm_keeps_its_path() {
     assert_eq!(q.position[b], goal[b], "shorter move has arrived");
     assert!(q.position[a] < goal[a], "the other arm is still travelling");
 }
+
+#[test]
+fn independent_arms_keep_a_moving_start_and_finish_on_their_own_clocks() {
+    let robot =
+        common::planar_carts(&[(0., 0.), (0., 2.)], vec!["cart0".into(), "cart1".into()]).unwrap();
+    let d = Device::cpu(&robot).unwrap();
+    let w = d.upload(&[World::default()]).unwrap();
+    let start = robot.default_q();
+    let (a, b) = (robot.hand_joints(Hand(0))[0], robot.hand_joints(Hand(1))[0]);
+    let mut goal = start.to_vec();
+    goal[a] += 0.65;
+    goal[b] += 0.035;
+    let mut state = JointState::new(robot.dof());
+    state.position.clone_from_slice(start);
+    state.velocity[a] = 0.08;
+    let motion = batchplan::StartMotion {
+        velocity: state.velocity.clone(),
+        acceleration: state.acceleration.clone(),
+    };
+    let p = PlanProblem {
+        start_motion: Some(motion),
+        ..PlanProblem::new(start, goal.clone())
+    };
+    let plans = batchplan::plan(&d, &w, &[p], &PlanOptions::default()).unwrap();
+    let answer = plans.at(0).unwrap();
+    let t = answer
+        .trajectory
+        .expect("independent timing from measured velocity");
+    t.check(&robot, Some(&state)).unwrap();
+    t.at(t.duration() * 0.85, &mut state);
+    assert_eq!(state.position[b], goal[b], "the shorter move has arrived");
+    assert!(
+        state.position[a] < goal[a],
+        "the longer move is still in flight"
+    );
+}

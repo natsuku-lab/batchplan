@@ -277,6 +277,7 @@ fn main() -> Result<()> {
                 let problems: Vec<PlanProblem> = blocked
                     .iter()
                     .map(|&i| PlanProblem {
+                        ongoing: None,
                         world: WorldId(i),
                         start: now[i].position.clone(),
                         goal: motions[i].goal.clone().into(),

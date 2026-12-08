@@ -731,14 +731,9 @@ impl Trajectory {
         let mut ws = crate::dynamics::InverseWorkspace::default();
         let (mut torque, mut q) = (vec![0.0f32; n], vec![0.0f32; n]);
         if self.remaining.is_some() {
-            let samples =
-                (self.duration() / self.sample_interval() * CHECK_SAMPLES as f32).ceil() as usize;
             let mut state = JointState::new(n);
-            for k in 0..=samples {
-                self.at(
-                    self.duration() * (k as f32 / samples.max(1) as f32),
-                    &mut state,
-                );
+            let mut visit = |t| {
+                self.at(t, &mut state);
                 dynamics.inverse(
                     robot,
                     &state.position,
@@ -747,8 +742,17 @@ impl Trajectory {
                     &mut ws,
                     &mut torque,
                 );
-                if !each(&torque) {
-                    break;
+                each(&torque)
+            };
+            if visit(0.) {
+                for span in self.clock_knots().windows(2) {
+                    for k in 1..=CHECK_SAMPLES {
+                        let time =
+                            span[0] + (span[1] - span[0]) * (k as f32 / CHECK_SAMPLES as f32);
+                        if !visit(time) {
+                            return;
+                        }
+                    }
                 }
             }
             return;
@@ -841,6 +845,10 @@ impl Trajectory {
             "the time map needs at least 4 finite control points"
         );
         ensure_safe!(runs_forward(tp), "the time map must not run backward");
+        ensure_safe!(
+            self.native_duration().is_finite(),
+            "trajectory duration exceeds the clock range"
+        );
         let ends = [
             (tp[0] + 4.0 * tp[1] + tp[2]) / 6.0,
             (tp[tp.len() - 3] + 4.0 * tp[tp.len() - 2] + tp[tp.len() - 1]) / 6.0,
