@@ -1,6 +1,5 @@
 //! Route the free joints and fit their departure against the busy joints' original clock.
 
-use std::sync::Arc;
 use std::time::Instant;
 
 use super::sweep;
@@ -162,23 +161,11 @@ fn fit(
         Some(t) => t.clone(),
         None => Trajectory::time(on.robot(), path, &timing).map_err(|_| PlanFailure::NoSpline)?,
     };
-    // Independently timed moving starts may already carry other free arms. All of their
-    // component clocks begin at zero. Add the supplied busy joints to that chain.
-    let mut base = &mut t;
-    while base.remaining.is_some() {
-        let r = base.remaining.as_mut().expect("existing component clock");
-        r.joints.extend_from_slice(&p.hold);
-        base = Arc::make_mut(&mut r.source);
-    }
-    base.remaining = Some(Box::new(Remaining {
-        source: Arc::new(source.clone()),
-        joints: p.hold.clone(),
-        elapsed: *elapsed,
-        delay: 0.,
-    }));
+    // Flatten the supplied busy joints' active tracks onto `t`, dropping already-finished legs.
+    Remaining::attach(&mut t, source, *elapsed, &p.hold);
     let retained = t.remaining.as_ref().expect("attached busy clock");
     let end = retained.duration();
-    let fixed = retained.joints.clone();
+    let fixed = retained.all_joints();
     let mut state = JointState::new(t.dof);
     t.at(0., &mut state);
     // Test every 5 ms departure through the busy motion's exact endpoint. A later departure

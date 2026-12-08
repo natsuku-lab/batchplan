@@ -395,9 +395,9 @@ impl Trajectory {
     }
 
     fn position_at(&self, t: f32) -> Vec<f32> {
-        let mut state = JointState::new(self.dof);
-        self.at(t, &mut state);
-        state.position
+        let mut out = vec![0.0; self.dof];
+        self.position_into(t, &mut out);
+        out
     }
 
     /// The state at time `t` (clamped to the trajectory), written into `out` without allocating.
@@ -942,23 +942,36 @@ impl Trajectory {
         let names = ["velocity", "acceleration", "jerk"];
         let uniform = *tp == linear(points - 3);
         if !uniform && h > 0.0 {
-            let mut out = vec![0.0f32; 3 * n];
-            let evenly: Vec<[[f32; 4]; 3]> = (0..=CHECK_SAMPLES)
-                .map(|sample| topp::map_weights(sample as f32 / CHECK_SAMPLES as f32))
+            let moving: Vec<usize> = (0..n)
+                .filter(|&j| (1..points).any(|p| cp[p * n + j] != cp[j]))
                 .collect();
-            for m in 0..tp.len() - 3 {
-                for weights in &evenly {
-                    topp::derivatives(cp, n, h, tp, m, weights, &mut out);
-                    for j in 0..n {
-                        for order in 0..3 {
-                            let (peak, limit) = (out[order * n + j].abs(), limits[order][j]);
-                            // False for NaN too.
-                            let within = peak <= limit * (1.0 + 1e-3);
-                            ensure_safe!(
-                                within,
-                                "joint {j} reaches {} {peak}, over its limit {limit}",
-                                names[order]
-                            );
+            for j in 0..n {
+                for order in 0..3 {
+                    ensure_safe!(
+                        limits[order][j].is_finite() && limits[order][j] >= 0.0,
+                        "joint {j} has invalid {} limit {}",
+                        names[order],
+                        limits[order][j]
+                    );
+                }
+            }
+            if !moving.is_empty() {
+                let mut out = vec![0.0f32; 3 * n];
+                let evenly = topp::check_weights();
+                for m in 0..tp.len() - 3 {
+                    for weights in evenly {
+                        topp::derivatives_joints(cp, n, h, tp, m, weights, &moving, &mut out);
+                        for &j in &moving {
+                            for order in 0..3 {
+                                let (peak, limit) = (out[order * n + j].abs(), limits[order][j]);
+                                // False for NaN too.
+                                let within = peak <= limit * (1.0 + 1e-3);
+                                ensure_safe!(
+                                    within,
+                                    "joint {j} reaches {} {peak}, over its limit {limit}",
+                                    names[order]
+                                );
+                            }
                         }
                     }
                 }

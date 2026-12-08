@@ -753,6 +753,62 @@ pub(crate) fn map_weights(u: f32) -> [[f32; 4]; 3] {
     [spline::basis(u), spline::basis_d1(u), spline::basis_d2(u)]
 }
 
+/// Precomputed [`map_weights`] at the `CHECK_SAMPLES + 1` even checking points of a span.
+pub(crate) fn check_weights() -> &'static [[[f32; 4]; 3]; CHECK_SAMPLES + 1] {
+    static WEIGHTS: std::sync::LazyLock<[[[f32; 4]; 3]; CHECK_SAMPLES + 1]> =
+        std::sync::LazyLock::new(|| {
+            std::array::from_fn(|sample| map_weights(sample as f32 / CHECK_SAMPLES as f32))
+        });
+    &WEIGHTS
+}
+
+/// [`derivatives`] evaluated only on `joints`.
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors derivatives with an active-joint slice"
+)]
+pub(crate) fn derivatives_joints(
+    cp: &[f32],
+    n: usize,
+    knot: f32,
+    points: &[f32],
+    m: usize,
+    weights: &[[f32; 4]; 3],
+    joints: &[usize],
+    out: &mut [f32],
+) -> f32 {
+    let spans = cp.len() / n - 3;
+    let at = |w: [f32; 4]| (0..4).map(|i| w[i] * points[m + i]).sum::<f32>();
+    let (s, sd, sdd, sddd) = (
+        at(weights[0]),
+        at(weights[1]) / knot,
+        at(weights[2]) / (knot * knot),
+        at(BASIS_D3) / (knot * knot * knot),
+    );
+    let span = (s.max(0.0) as usize).min(spans - 1);
+    let (w1, w2) = (
+        spline::basis_d1(s - span as f32),
+        spline::basis_d2(s - span as f32),
+    );
+    let rows = &cp[span * n..(span + 4) * n];
+    let (c0, rest) = rows.split_at(n);
+    let (c1, rest) = rest.split_at(n);
+    let (c2, c3) = rest.split_at(n);
+    let (velocity, rest) = out.split_at_mut(n);
+    let (acceleration, jerk) = rest.split_at_mut(n);
+    let w3 = BASIS_D3;
+    for &j in joints {
+        let p1 = w1[0] * c0[j] + w1[1] * c1[j] + w1[2] * c2[j] + w1[3] * c3[j];
+        let p2 = w2[0] * c0[j] + w2[1] * c1[j] + w2[2] * c2[j] + w2[3] * c3[j];
+        let p3 = w3[0] * c0[j] + w3[1] * c1[j] + w3[2] * c2[j] + w3[3] * c3[j];
+        velocity[j] = p1 * sd;
+        acceleration[j] = p2 * sd * sd + p1 * sdd;
+        jerk[j] = p3 * sd * sd * sd + 3.0 * p2 * sd * sdd + p1 * sddd;
+    }
+    s
+}
+
 /// The path's joint velocities, accelerations and jerks where the time map is at the `u` of span
 /// `m` that `weights` were worked out for ([`map_weights`]), written to `out` in that order
 /// (`[3, n]`), and the path position there.

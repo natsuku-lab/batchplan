@@ -196,7 +196,7 @@ impl<'a> Sweep<'a> {
         }
         let motion = |j: usize| *self.prefix[j].last().expect("zero prefix");
         let pad = self.pad;
-        curve.at(mid, &mut self.state);
+        curve.position_into(mid, &mut self.state.position);
         self.robot.fk_into(&self.state.position, &mut self.fk);
         let fk = &self.fk;
         if self.region.is_some_and(|region| !region.contains(fk)) {

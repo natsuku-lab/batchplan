@@ -1,7 +1,6 @@
 //! Choose between the synchronized spline and independently timed arms.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Instant;
 
 use super::fit::{self, Job, Together};
@@ -404,12 +403,7 @@ fn separate_clocks<'a>(
             return None;
         };
         if let Some(previous) = clocks.take() {
-            t.remaining = Some(Box::new(Remaining {
-                source: Arc::new(previous),
-                joints: owned.clone(),
-                elapsed: 0.,
-                delay: 0.,
-            }));
+            Remaining::merge_prior(&mut t, previous, &owned);
         }
         owned.extend(active);
         clocks = Some(t);

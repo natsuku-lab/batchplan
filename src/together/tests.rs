@@ -567,12 +567,11 @@ fn a_free_arm_can_yield_to_another_retained_clock() {
     let start = robot.default_q();
     let inner = time(&crossing.paths[0][0].path);
     let mut outer = time(&crossing.paths[1][0].path);
-    outer.remaining = Some(Box::new(crate::timing::Remaining {
-        source: std::sync::Arc::new(inner),
-        joints: robot.hand_joints(Hand(0)),
-        elapsed: 0.,
-        delay: 0.,
-    }));
+    outer.remaining = Some(Box::new(crate::timing::Remaining::single(
+        std::sync::Arc::new(inner),
+        robot.hand_joints(Hand(0)),
+        0.,
+    )));
     let path = outer.control_points.clone();
     let p = crate::PlanProblem {
         hold: robot.hand_joints(Hand(2)),
@@ -848,4 +847,94 @@ fn seeded_multi_arm_batch_never_loses_or_lengthens_a_main_plan() {
         shortened > 0,
         "batch must exercise independent timing shortening"
     );
+}
+
+#[test]
+fn ongoing_chain_stays_flat_and_prunes_finished_tracks() {
+    use crate::{JointState, PlanOptions, PlanProblem, Trajectory};
+    let r = common::planar_carts(
+        &[(0., 0.), (0., 2.), (0., 4.)],
+        (0..3).map(|h| format!("cart{h}")).collect(),
+    )
+    .unwrap();
+    let d = Device::cpu(&r).unwrap();
+    let w = d.upload(&[World::default()]).unwrap();
+    let n = r.dof();
+    let mut start = r.default_q().to_vec();
+    let mut goal = start.clone();
+    goal[r.hand_joints(Hand(0))[0]] = 0.8;
+    let first = crate::plan(
+        &d,
+        &w,
+        &[PlanProblem {
+            hold: [Hand(1), Hand(2)]
+                .into_iter()
+                .flat_map(|h| r.hand_joints(h))
+                .collect(),
+            ..PlanProblem::new(&start[..], &goal[..])
+        }],
+        &PlanOptions::default(),
+    )
+    .unwrap();
+    let mut current = Trajectory::time(&r, first.at(0).unwrap().path, &Default::default()).unwrap();
+    let mut state = JointState::new(n);
+    // Chain 18 alternating ongoing moves across three carts so older legs finish along the way.
+    for step in 1..18 {
+        let arm = step % 3;
+        let elapsed = (current.duration() * 0.45).min(current.duration());
+        current.at(elapsed, &mut state);
+        start.clone_from(&state.position);
+        goal.clone_from(&start);
+        let j = r.hand_joints(Hand(arm))[0];
+        goal[j] = if (step / 3) % 2 == 0 { 0.8 } else { 0.1 };
+        let hold: Vec<_> = (0..3)
+            .filter(|&h| h != arm)
+            .flat_map(|h| r.hand_joints(Hand(h)))
+            .collect();
+        let next = crate::plan(
+            &d,
+            &w,
+            &[PlanProblem {
+                hold,
+                ongoing: Some((current.clone(), elapsed)),
+                ..PlanProblem::new(&start[..], &goal[..])
+            }],
+            &PlanOptions::default(),
+        )
+        .unwrap();
+        let t = next
+            .at(0)
+            .expect("ongoing handoff succeeds")
+            .trajectory
+            .expect("ongoing plan is timed")
+            .clone();
+        let rem = t.remaining.as_ref().expect("ongoing retains active tracks");
+        assert!(
+            rem.tracks.len() <= 2,
+            "step {step}: retained tracks stayed flat (<= 2 other carts), got {}",
+            rem.tracks.len()
+        );
+        assert!(
+            rem.tracks.iter().all(|tr| tr.source.remaining.is_none()),
+            "step {step}: retained tracks must be native (depth 1)"
+        );
+        // Check exact continuity at t = 0 and JSON round-trip.
+        let mut check_state = JointState::new(n);
+        t.at(0., &mut check_state);
+        for &j in &r.hand_joints(Hand((step + 2) % 3)) {
+            assert_eq!(check_state.position[j], state.position[j]);
+        }
+        t.check(&r, Some(&check_state)).unwrap();
+        let json = serde_json::to_string(&t).unwrap();
+        let rt: Trajectory = serde_json::from_str(&json).unwrap();
+        assert_eq!(rt, t);
+        let mut pos_only = vec![0.; n];
+        for k in 0..=10 {
+            let time = t.duration() * k as f32 / 10.;
+            t.at(time, &mut check_state);
+            t.position_into(time, &mut pos_only);
+            assert_eq!(pos_only, check_state.position);
+        }
+        current = t;
+    }
 }

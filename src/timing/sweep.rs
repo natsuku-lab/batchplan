@@ -23,10 +23,21 @@ impl Trajectory {
             }
         }
         if let Some(r) = &self.remaining {
-            let mut held = vec![(f64::INFINITY, f64::NEG_INFINITY); self.dof];
-            r.source.joint_ranges(&mut held);
-            for &j in &r.joints {
-                out[j] = held[j];
+            for track in &r.tracks {
+                for &j in &track.joints {
+                    out[j] = (f64::INFINITY, f64::NEG_INFINITY);
+                }
+                for q in track.source.control_points.chunks_exact(track.source.dof) {
+                    for &j in &track.joints {
+                        let v = f64::from(q[j]);
+                        out[j].0 = out[j].0.min(v);
+                        out[j].1 = out[j].1.max(v);
+                    }
+                }
+            }
+            for &(j, pos) in &r.parked {
+                let v = f64::from(pos);
+                out[j] = (v, v);
             }
         }
     }
@@ -70,10 +81,10 @@ impl Trajectory {
         Some((low.max(0.), high.min(self.spans() as f64)))
     }
 
-    pub(crate) fn travel_bounds(&self, lo: f32, hi: f32, out: &mut [f64]) {
-        let delay = self.remaining.as_ref().map_or(0., |r| r.delay);
-        if let Some((a, b)) = self.parameter_range(lo - delay, hi - delay) {
-            for span in (a as usize).min(self.spans() - 1)..=(b as usize).min(self.spans() - 1) {
+    fn native_travel_bounds_all(&self, lo: f32, hi: f32, out: &mut [f64]) {
+        if let Some((a, b)) = self.parameter_range(lo, hi) {
+            let spans = self.spans();
+            for span in (a as usize).min(spans - 1)..=(b as usize).min(spans - 1) {
                 let l = (a - span as f64).clamp(0., 1.);
                 let r = (b - span as f64).clamp(0., 1.);
                 for (j, v) in out.iter_mut().enumerate() {
@@ -90,11 +101,50 @@ impl Trajectory {
                 }
             }
         }
+    }
+
+    fn native_travel_bounds_joints(&self, lo: f32, hi: f32, joints: &[usize], out: &mut [f64]) {
+        for &j in joints {
+            out[j] = 0.;
+        }
+        if let Some((a, b)) = self.parameter_range(lo, hi) {
+            let spans = self.spans();
+            for span in (a as usize).min(spans - 1)..=(b as usize).min(spans - 1) {
+                let l = (a - span as f64).clamp(0., 1.);
+                let r = (b - span as f64).clamp(0., 1.);
+                for &j in joints {
+                    let p = std::array::from_fn(|k| {
+                        f64::from(self.control_points[(span + k) * self.dof + j])
+                    });
+                    let low = p.into_iter().fold(f64::INFINITY, f64::min);
+                    let high = p.into_iter().fold(f64::NEG_INFINITY, f64::max);
+                    if high > low {
+                        let round = 32. * f64::from(f32::EPSILON) * low.abs().max(high.abs());
+                        out[j] += ((r - l) * derivative_bound(p, l, r) + round).min(high - low);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn travel_bounds(&self, lo: f32, hi: f32, out: &mut [f64]) {
+        let delay = self.remaining.as_ref().map_or(0., |r| r.delay);
+        self.native_travel_bounds_all(lo - delay, hi - delay, out);
         if let Some(r) = &self.remaining {
-            let mut held = vec![0.; self.dof];
-            r.source.travel_bounds(r.time(lo), r.time(hi), &mut held);
-            for &j in &r.joints {
-                out[j] = held[j];
+            let lo_pos = lo.max(0.);
+            let hi_pos = hi.max(0.);
+            for track in &r.tracks {
+                // IEEE-754 addition is monotone, so [lo_pos + shift, hi_pos + shift] encloses
+                // track.time(t) for every t in [lo, hi].
+                track.source.native_travel_bounds_joints(
+                    lo_pos + track.shift,
+                    hi_pos + track.shift,
+                    &track.joints,
+                    out,
+                );
+            }
+            for &(j, _) in &r.parked {
+                out[j] = 0.;
             }
         }
     }
