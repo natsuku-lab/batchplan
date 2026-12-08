@@ -545,6 +545,8 @@ enum Stage {
     Locate(bool),
     /// Checking the line bent the `k`th way (`Connect::vias`).
     Bend(usize),
+    /// Waiting for an outer arm-order search before joint-space sampling begins.
+    BeforeSample,
     Sample,
     /// Checking the step from node `near` of the extending tree to `Connect::new`.
     Extend {
@@ -570,16 +572,19 @@ pub(crate) struct Connect<'call> {
     goals: Vec<Vec<f32>>,
     /// Per joint, whether it stays where `start` has it.
     pub(super) held: Vec<bool>,
-    free_goals: Vec<usize>,
+    pub(super) free_goals: Vec<usize>,
     /// The extending tree, then the other; `start_first` while the first is the start's.
     pub(super) trees: [Tree; 2],
     pub(super) start_first: bool,
     pub(super) halton: Halton,
-    sampling: Sampling,
+    pub(super) sampling: Sampling,
     /// Samples drawn from the joint ranges, and from the tube.
     pub(super) iterations: usize,
     pub(super) tube_samples: usize,
     stage: Stage,
+    /// Pause at `Stage::BeforeSample` after bending the straight line so an outer search can try
+    /// ordering independent arms before joint-space sampling starts.
+    pause_for_order: bool,
     pub(super) keep: Option<Arc<Keep>>,
     /// Working configurations, reused from one iteration to the next: the sample (then the node a
     /// connection heads for), the configuration an extension reaches, and a connection's steps.
@@ -642,6 +647,7 @@ impl<'call> Connect<'call> {
             } else {
                 Stage::Start
             },
+            pause_for_order: false,
             keep: (o.clearance > 0.0).then(|| {
                 let ends = std::iter::once(&p.start).chain(&p.goals).cloned().collect();
                 Arc::new(Keep {
@@ -774,6 +780,27 @@ impl<'call> Connect<'call> {
         } else {
             None
         }
+    }
+
+    /// Pause after bending the straight line so an outer search can try ordering disjoint arms
+    /// before joint-space sampling begins.
+    pub(crate) fn pause_before_sample(&mut self) {
+        self.pause_for_order = true;
+    }
+
+    /// Whether the search has finished bending its straight line and is waiting to start sampling.
+    pub(crate) fn awaiting_order(&self) -> bool {
+        matches!(self.stage, Stage::BeforeSample)
+    }
+
+    /// Enter joint-space sampling after an outer search spent `spent` of this search's iterations.
+    pub(crate) fn resume_sampling(&mut self, spent: usize) {
+        self.max_iterations -= spent;
+        self.stage = Stage::Sample;
+    }
+
+    pub(crate) fn remaining_iterations(&self) -> usize {
+        self.max_iterations - self.iterations
     }
 
     /// The free goal nearest the start.
@@ -1103,6 +1130,7 @@ impl Search for Connect<'_> {
                         | Stage::Straight
                         | Stage::Locate(_)
                         | Stage::Bend(_)
+                        | Stage::BeforeSample
                         | Stage::Sample
                         | Stage::Extend { .. }
                         | Stage::Connect { .. }
@@ -1161,7 +1189,11 @@ impl Search for Connect<'_> {
                     // or one where the line collides at a point.
                     let directions = self.directions.len() / n;
                     if directions == 0 || k >= BEND_RADII.len() * directions {
-                        self.stage = Stage::Sample;
+                        self.stage = if self.pause_for_order {
+                            Stage::BeforeSample
+                        } else {
+                            Stage::Sample
+                        };
                         continue;
                     }
                     let (r, d) = (
@@ -1290,7 +1322,7 @@ impl Search for Connect<'_> {
                     }
                     return self.query(edges, Wanted::Prefix);
                 }
-                Stage::Done => return None,
+                Stage::BeforeSample | Stage::Done => return None,
             }
         }
     }
@@ -1420,7 +1452,9 @@ impl Search for Connect<'_> {
                     self.finish(last, other);
                 }
             }
-            Stage::Sample | Stage::Done => unreachable!("answers follow requests"),
+            Stage::BeforeSample | Stage::Sample | Stage::Done => {
+                unreachable!("answers follow requests")
+            }
         }
     }
 }

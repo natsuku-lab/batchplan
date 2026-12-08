@@ -28,6 +28,8 @@ pub(crate) enum Wanted {
     Prefix,
     /// The index of the first valid edge.
     FirstValid,
+    /// The first edge blocked by the robot itself, ignoring world obstacles.
+    RobotPrefix,
 }
 
 /// Edges `[k, 2, dof]` (each its start then its end) in one world, checked `spacing` apart, or
@@ -328,6 +330,13 @@ fn answered<S: Simd>(
         // Edges in order, stopping at the answer: the first invalid one for a prefix, the
         // first valid one otherwise; the count when none stops the scan.
         Some(wanted) => {
+            let empty;
+            let world = if wanted == Wanted::RobotPrefix {
+                empty = CpuWorld::default();
+                &empty
+            } else {
+                world
+            };
             let count = query.count(n);
             let mut answer = count;
             for i in 0..count {
@@ -527,11 +536,7 @@ mod tests {
             .map(|i| {
                 let k = 1 + i % 4;
                 let edges: Vec<f32> = (0..k).flat_map(|_| [random(), random()].concat()).collect();
-                let wanted = if i % 2 == 0 {
-                    Wanted::Prefix
-                } else {
-                    Wanted::FirstValid
-                };
+                let wanted = [Wanted::Prefix, Wanted::FirstValid, Wanted::RobotPrefix][i % 3];
                 EdgeQuery {
                     world: i % 2,
                     edges,
@@ -560,6 +565,11 @@ mod tests {
             // Every state of every edge, checked one by one.
             let (mut valid_edges, mut invalid_edges) = (0, 0);
             for (query, &answer) in queries.iter().zip(&got) {
+                let world = if query.wanted == Some(Wanted::RobotPrefix) {
+                    1
+                } else {
+                    query.world
+                };
                 let valid: Vec<bool> = (0..query.count(n))
                     .map(|i| {
                         let (a, b) = query.edge(i, n);
@@ -569,7 +579,7 @@ mod tests {
                             state(a, b, m + 1, total, out);
                         }
                         let clear = device
-                            .clearance(&worlds, &vec![WorldId(query.world); total], &q, &[])
+                            .clearance(&worlds, &vec![WorldId(world); total], &q, &[])
                             .unwrap();
                         clear
                             .into_iter()
@@ -579,7 +589,9 @@ mod tests {
                 valid_edges += valid.iter().filter(|&&v| v).count();
                 invalid_edges += valid.iter().filter(|&&v| !v).count();
                 let expected = match query.wanted.unwrap() {
-                    Wanted::Prefix => valid.iter().take_while(|&&v| v).count(),
+                    Wanted::Prefix | Wanted::RobotPrefix => {
+                        valid.iter().take_while(|&&v| v).count()
+                    }
                     Wanted::FirstValid => valid.iter().position(|&v| v).unwrap_or(valid.len()),
                 };
                 assert_eq!(answer, expected, "{}: {query:?}", device.name());

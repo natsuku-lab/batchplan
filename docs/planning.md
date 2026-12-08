@@ -16,10 +16,14 @@ Upload the scenes together. Set each problem's `world` to its scene's index (`Wo
 default), then call `plan` once with the whole slice. Keep the problems if you will need their goals
 or world IDs afterwards. Read each answer with `result.at(i)` or walk them in order with `iter()`.
 
-The search tries the straight line, bends around obstructions, then uses RRT-Connect. It shortcuts
-and smooths a free route and fits a cubic B-spline. `PlanOptions::clearance` requests room around
-world obstacles, tapering near both ends. It is a search preference. To check a required clearance
-against the robot's actual meshes, see [mesh checks](robots.md#checking-against-meshes).
+The search tries the straight line and bends around obstructions. With three or more moving
+independent arms, it can search the order of single-arm RRT-Connect motions, parking an arm at
+its default posture to let another pass. This search needs a possible self-collision along a
+candidate move and a clear opening. If no order succeeds, the remaining samples grow whole-robot
+RRT-Connect trees. Other robots use those trees directly.
+The planner shortcuts and smooths the route and fits a cubic B-spline. `PlanOptions::clearance`
+requests room around world obstacles, tapering near both ends. It is a search preference. To check
+a required clearance against the robot's actual meshes, see [mesh checks](robots.md#checking-against-meshes).
 
 ### Goals a turn away
 
@@ -99,6 +103,6 @@ a joint's limit, in which case slowing down cannot produce a feasible timing.
 ### Starting from a moving state
 
 Set `PlanProblem::start_motion` to the measured velocity and acceleration at the start position.
-Give the same motion to `Timing::start`, with full speed scale and empty hand caps. The first
-control points encode that motion. Check the resulting trajectory with
+Each held joint must have zero velocity and acceleration. Give the same motion to `Timing::start`,
+with full speed scale and empty hand caps. The first control points encode that motion. Check it with
 `trajectory.check(robot, Some(&measured))`. A moving start may leave too little room to brake.

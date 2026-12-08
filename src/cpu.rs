@@ -276,6 +276,7 @@ pub(crate) struct Run {
 /// on the order it takes obstacles in (a sum of costs), it takes them in the world's order, a run
 /// of one kind at a time (`runs`). With them, the links that may touch each obstacle, which every
 /// check skips: by primitive, by grid and by the world's obstacle.
+#[derive(Default)]
 pub(crate) struct CpuWorld {
     pub(crate) primitives: Vec<Prepared>,
     #[cfg_attr(

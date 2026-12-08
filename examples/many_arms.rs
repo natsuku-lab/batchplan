@@ -23,6 +23,16 @@
 //! On one-shot queries, Two, Four and Eight Robots solved 100%, 100% and 98% in 26, 52 and 130 ms,
 //! excluding roadmap construction
 //! ([appendix Table VI](https://cuarms.github.io/assets/paper/cuarms-appendix.pdf)).
+//!
+//! Reach on 50 joint-goal queries per rig at the default sample budget. Times are first-plan
+//! milliseconds for successful queries on warmed devices, taking the median of six run
+//! medians. Every query has a replayed solution. The cuArms scenes differ.
+//!
+//! | Arms | Solved | Ryzen AI Max+ 395 CPU | Radeon 8060S | M4 Pro CPU | Metal | cuArms RTX |
+//! |---:|---:|---:|---:|---:|---:|---:|
+//! | 2 | 50/50 | 0.08 | 0.08 | 0.08 | 0.09 | 26 |
+//! | 4 | 50/50 | 3.31 | 3.32 | 4.48 | 4.39 | 52 |
+//! | 8 | 50/50 | 68.07 | 69.16 | 95.87 | 96.10 | 130 |
 
 mod common;
 
@@ -58,6 +68,13 @@ fn base(arm: usize, count: usize) -> Pose {
 }
 
 fn rig(count: usize) -> Result<Robot> {
+    assemble(
+        count,
+        (0..count).map(|arm| format!("arm{arm}_ee_link")).collect(),
+    )
+}
+
+fn assemble(count: usize, ee_links: Vec<String>) -> Result<Robot> {
     let one = common::panda_options();
     let parts: Vec<_> = (0..count)
         .map(|arm| Part {
@@ -81,10 +98,7 @@ fn rig(count: usize) -> Result<Robot> {
         .expect("panda_options loads saved spheres");
     let models: Vec<_> = parts.iter().map(|p| (p.prefix.as_str(), spheres)).collect();
     let options = RobotOptions {
-        ee_links: parts
-            .iter()
-            .map(|p| format!("{}ee_link", p.prefix))
-            .collect(),
+        ee_links,
         default_q: prefixed(&one.default_q),
         lock_joints: prefixed(&one.lock_joints),
         collision_model: Some(CollisionModel::assemble(&models)),
@@ -615,6 +629,188 @@ mod tests {
     use batchplan::{JointState, RobotPart};
 
     use super::*;
+
+    fn reach_query(cpu: &Device, worlds: &Worlds, index: usize) -> Result<PlanProblem> {
+        let mut rng = Rng::new(0);
+        let mut query = || -> Result<_> {
+            Ok(PlanProblem::new(
+                endpoint(cpu, worlds, &mut rng)?,
+                endpoint(cpu, worlds, &mut rng)?,
+            ))
+        };
+        for _ in 0..index {
+            query()?;
+        }
+        query()
+    }
+
+    fn seeded_crossing(arms: usize, index: usize) -> Result<()> {
+        let robot = rig(arms)?;
+        let cpu = Device::cpu(&robot)?;
+        let reference = cpu.upload(&[scene()])?;
+        let problem = reach_query(&cpu, &reference, index)?;
+        let goal = problem.goal.joints().expect("Reach draws joint goals");
+        let mut q = problem.start.clone();
+        // Withdraw in reverse draw order and approach in draw order. Every leg is an independent
+        // witness, with all other joints held. Together these legs connect the original endpoints.
+        let order = (0..arms).rev().chain(0..arms);
+        for (leg, arm) in order.enumerate() {
+            let chain = robot.hand_joints(Hand(arm));
+            let mut next = q.clone();
+            let toward = if leg < arms { robot.default_q() } else { goal };
+            for &j in &chain {
+                next[j] = toward[j];
+            }
+            let step = PlanProblem {
+                hold: (0..q.len()).filter(|j| !chain.contains(j)).collect(),
+                ..PlanProblem::new(q, &next)
+            };
+            let plans = batchplan::plan(&cpu, &reference, &[step], &PlanOptions::default())?;
+            let path = plans
+                .at(0)
+                .expect("a single arm can complete the witness leg");
+            let t = Trajectory::time(&robot, path.path, &Timing::default())?;
+            assert!(
+                clear(&cpu, &reference, &sample(&robot, &t)?)?,
+                "the witness leg must replay clear"
+            );
+            q = next;
+        }
+        let wrist = *robot
+            .hand_joints(Hand(0))
+            .last()
+            .expect("the Panda wrist turns");
+        let mut held_goal = goal.to_vec();
+        held_goal[wrist] = problem.start[wrist];
+        let held = PlanProblem {
+            hold: vec![wrist],
+            ..PlanProblem::new(problem.start.as_slice(), held_goal)
+        };
+        for device in common::devices(&robot) {
+            let worlds = device.upload(&[scene()])?;
+            let plan = |problems: &[PlanProblem]| {
+                batchplan::plan(&device, &worlds, problems, &PlanOptions::default())
+            };
+            let alone = plan(std::slice::from_ref(&problem))?;
+            let result = alone
+                .at(0)
+                .expect("one call must find the witnessed crossing");
+            let batch = plan(&[held.clone(), problem.clone()])?;
+            let fixed = batch.at(0).expect("the crossing with one wrist held");
+            assert!(
+                fixed
+                    .path
+                    .chunks_exact(robot.dof())
+                    .all(|q| q[wrist] == problem.start[wrist]),
+                "all controls must keep the held joint"
+            );
+            assert_eq!(
+                batch.at(1).expect("the crossing in a batch").path,
+                result.path,
+                "neighbours cannot change a joint-goal plan"
+            );
+            let t = Trajectory::time(&robot, result.path, &Timing::default())?;
+            assert!(
+                clear(&cpu, &reference, &sample(&robot, &t)?)?,
+                "the composite plan must replay clear"
+            );
+            assert_eq!(t.end(), goal, "every arm reaches its specified joint goal");
+        }
+        let options = PlanOptions {
+            rng_seed: 17,
+            ..Default::default()
+        };
+        let mut reference_path = None;
+        for threads in [1, 3] {
+            let device = Device::cpu_threads(&robot, threads)?;
+            let worlds = device.upload(&[scene()])?;
+            let alone =
+                batchplan::plan(&device, &worlds, std::slice::from_ref(&problem), &options)?;
+            let batch =
+                batchplan::plan(&device, &worlds, &[held.clone(), problem.clone()], &options)?;
+            let path = alone.at(0).expect("the seeded crossing must solve").path;
+            assert_eq!(
+                batch.at(1).expect("the seeded batch must solve").path,
+                path,
+                "batch neighbours changed the seeded path"
+            );
+            assert_eq!(
+                reference_path
+                    .get_or_insert_with(|| path.to_vec())
+                    .as_slice(),
+                path,
+                "the thread count changed the seeded path"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn four_arm_reach_with_a_sequential_witness() -> Result<()> {
+        seeded_crossing(4, 34)
+    }
+
+    #[test]
+    fn eight_arm_reach_with_a_sequential_witness() -> Result<()> {
+        seeded_crossing(8, 44)
+    }
+
+    #[test]
+    fn an_ordered_fit_can_retry_without_the_tube() -> Result<()> {
+        let robot = rig(8)?;
+        let cpu = Device::cpu_threads(&robot, 1)?;
+        let worlds = cpu.upload(&[scene()])?;
+        let problem = reach_query(&cpu, &worlds, 43)?;
+        let result = batchplan::plan(&cpu, &worlds, &[problem], &PlanOptions::default())?;
+        let path = result
+            .at(0)
+            .expect("joint-range legs must recover the failed tube fit")
+            .path;
+        let trajectory = Trajectory::time(&robot, path, &Timing::default())?;
+        assert!(
+            clear(&cpu, &worlds, &sample(&robot, &trajectory)?)?,
+            "the retry must replay clear"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shared_hand_joints_keep_the_composite_search() -> Result<()> {
+        let reference = rig(4)?;
+        let cpu = Device::cpu(&reference)?;
+        let worlds = cpu.upload(&[scene()])?;
+        let mut rng = Rng::new(0);
+        let start = endpoint(&cpu, &worlds, &mut rng)?;
+        let goal = endpoint(&cpu, &worlds, &mut rng)?;
+        let problem = PlanProblem::new(start, goal);
+        let one = vec![reference.ee_link(Hand(0)).to_owned()];
+        let mut shared: Vec<_> = (0..4)
+            .map(|arm| reference.ee_link(Hand(arm)).to_owned())
+            .collect();
+        shared.push("arm0_panda_link4".into());
+        let solve = |links| -> Result<Vec<f32>> {
+            let robot = assemble(4, links)?;
+            let device = Device::cpu(&robot)?;
+            let worlds = device.upload(&[scene()])?;
+            let plan = batchplan::plan(
+                &device,
+                &worlds,
+                std::slice::from_ref(&problem),
+                &PlanOptions::default(),
+            )?;
+            Ok(plan
+                .at(0)
+                .expect("the composite search solves the first four-arm query")
+                .path
+                .to_vec())
+        };
+        assert_eq!(
+            solve(shared)?,
+            solve(one)?,
+            "adding hand frames on shared joints must preserve the composite joint-goal plan"
+        );
+        Ok(())
+    }
 
     #[test]
     fn conflicting_weld_goals_wait_and_all_visits_finish() -> Result<()> {

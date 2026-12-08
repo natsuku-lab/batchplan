@@ -19,6 +19,7 @@
 
 mod ahead;
 mod connect;
+mod priority;
 
 pub(crate) use ahead::{Ahead, HELPERS};
 #[cfg(test)]
@@ -26,3 +27,4 @@ pub(crate) use connect::connect;
 pub(crate) use connect::{
     Connect, End, RrtOptions, RrtProblem, Sampling, connect_edges, distance, holds, walk,
 };
+pub(crate) use priority::Priority;

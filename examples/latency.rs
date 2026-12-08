@@ -11,6 +11,11 @@
 //! its own seed, so that it times the same problems whichever rows run.
 //!
 //!   cargo run --release --example latency [-- --cpu]
+//!   cargo run --release --example latency -- --search [--cpu]
+//!
+//! The search rows time one joint-goal plan for one or two Pandas, then a wall across the full
+//! travel of one to eight XY carriages. With four and eight, a second layout lets one carriage
+//! move away from the wall. Each layout also runs with a 2 ms cooperative deadline.
 
 #[path = "common/mod.rs"]
 mod common;
@@ -55,6 +60,9 @@ fn main() -> Result<()> {
             Device::gpu(robot)
         }
     };
+    if std::env::args().any(|a| a == "--search") {
+        return search_latency(device);
+    }
     let bare = Robot::load(
         common::asset("franka/franka_panda.urdf"),
         &RobotOptions {
@@ -305,6 +313,77 @@ fn main() -> Result<()> {
         println!(
             "IK, the push, {kind:<22} 1000 targets: median {median:8.2} ms, best {best:8.2}, {solved} solved"
         );
+    }
+    Ok(())
+}
+
+fn search_latency(device: impl Fn(&Robot) -> Result<Device, batchplan::Error>) -> Result<()> {
+    for robot in [common::panda()?, common::two_pandas()?] {
+        let device = device(&robot)?;
+        let worlds = device.upload(&[World::default()])?;
+        let mut goal = robot.default_q().to_vec();
+        for h in 0..robot.hands() {
+            goal[robot.hand_joints(Hand(h))[0]] += 0.2;
+        }
+        let problem = [PlanProblem::new(robot.default_q(), goal)];
+        let (median, best) = timed(24, || {
+            let result = batchplan::plan(&device, &worlds, &problem, &PlanOptions::default())?;
+            anyhow::ensure!(
+                result.at(0).is_ok(),
+                "the short joint move must reach its goal"
+            );
+            Ok(())
+        })?;
+        println!(
+            "plan, {} Panda arms, batch 1: median {median:.5} ms, best {best:.5}",
+            robot.hands()
+        );
+    }
+    for arms in [1, 2, 4, 8] {
+        let bases: Vec<_> = (0..arms).map(|i| (0.0, 4.0 * i as f32)).collect();
+        let names = (0..arms).map(|i| format!("cart{i}")).collect();
+        let robot = common::planar_carts(&bases, names)?;
+        let device = device(&robot)?;
+        let wall = Obstacle::cuboid(Vec3::ZERO, Vec3::new(0.1, 4.0 * arms as f32, 0.2));
+        let worlds = device.upload(&[World::new(vec![wall])])?;
+        let mut start = robot.default_q().to_vec();
+        let mut goal = start.clone();
+        for h in 0..arms {
+            let x = robot.hand_joints(Hand(h))[0];
+            start[x] = -0.5;
+            goal[x] = 0.5;
+        }
+        let layouts = [(0.5, "blocked plan"), (-0.9, "blocked after a free move")];
+        let count = if arms < 4 { 1 } else { layouts.len() };
+        for &(first_goal, layout) in &layouts[..count] {
+            goal[robot.hand_joints(Hand(0))[0]] = first_goal;
+            let problem = [PlanProblem::new(start.as_slice(), &goal)];
+            for time_budget in [None, Some(std::time::Duration::from_millis(2))] {
+                let options = PlanOptions {
+                    time_budget,
+                    ..Default::default()
+                };
+                let (median, best) = timed(5, || {
+                    let result = batchplan::plan(&device, &worlds, &problem, &options)?;
+                    match result.at(0) {
+                        Err(batchplan::PlanFailure::NoPath) => {}
+                        Err(batchplan::PlanFailure::OutOfTime) if time_budget.is_some() => {}
+                        other => {
+                            anyhow::bail!(
+                                "a wall across every rail must block the path, got {other:?}"
+                            )
+                        }
+                    }
+                    Ok(())
+                })?;
+                let budget = if time_budget.is_some() {
+                    "2 ms"
+                } else {
+                    "10000 samples"
+                };
+                println!("{layout}, {arms} arms, {budget}: median {median:.5} ms, best {best:.5}");
+            }
+        }
     }
     Ok(())
 }
