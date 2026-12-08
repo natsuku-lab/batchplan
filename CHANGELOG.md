@@ -8,6 +8,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-12-08
+
 ### Changed
 
 - Searches with held joints cache stationary link poses and stationary-pair collision checks within
@@ -1656,7 +1658,8 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 Earlier releases have no notes beyond their commits.
 
-[Unreleased]: https://github.com/natsuku-lab/batchplan/compare/v0.19.0...HEAD
+[Unreleased]: https://github.com/natsuku-lab/batchplan/compare/v0.19.1...HEAD
+[0.19.1]: https://github.com/natsuku-lab/batchplan/compare/v0.19.0...v0.19.1
 [0.19.0]: https://github.com/natsuku-lab/batchplan/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/natsuku-lab/batchplan/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/natsuku-lab/batchplan/compare/v0.16.0...v0.17.0
