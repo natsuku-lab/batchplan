@@ -94,9 +94,7 @@ jobs:
         with:
           tool: cargo-semver-checks@0.51.0
       # Against the latest release on crates.io at or below this version, pre-releases skipped.
-      # batchplan-data has no release on crates.io to compare against until its first, so the
-      # check would fail on it; add it once a release is out.
-      - run: cargo semver-checks --package batchplan --package batchplan-miru
+      - run: cargo semver-checks --package batchplan --package batchplan-miru --package batchplan-data
 
   wheels:
     needs: versions
