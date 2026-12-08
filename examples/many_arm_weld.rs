@@ -1,6 +1,6 @@
 //! Five reBot B601 arms tack-weld an inclined bicycle frame. Each arm dwells at its first tack,
-//! moves directly between its tacks and finally parks. Each call to `plan` moves one chain on the
-//! assembled robot against the other arms’ ongoing motion. The finished motion is
+//! moves directly between its tacks and finally parks. At each release, `plan` moves the free arms
+//! against the other arms’ ongoing motion. The finished motion is
 //! replayed at 5 ms. Refinement tries other visit orders and keeps the shortest clear schedule.
 //!
 //!   scripts/fetch_rebot.sh
@@ -11,8 +11,8 @@
 //!
 //!   cargo run --release --example many_arm_weld -- --refine 2
 //!
-//! Move times include planning and timing each leg. The makespan includes travel, welding and waiting. The serial run
-//! uses the same tacks and dwell times. The default seed replays the five stations' recorded
+//! Move times include planning and timing each leg. The makespan includes travel, welding and
+//! waiting. The serial run uses the same tacks and dwell times. The default seed replays the five stations' recorded
 //! dwells. Another seed draws new ones from 0.6 to 1.6 s. Reach times include all 50 calls,
 //! successful or otherwise. Fetching the bicycle geometry requires uv.
 

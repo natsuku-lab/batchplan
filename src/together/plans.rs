@@ -139,7 +139,22 @@ pub(crate) fn time_plans(
                     let p = &problems[*ix / result.seeds];
                     (
                         *ix,
-                        separate_clocks(on, worlds, p, paths, synchronized, &result.paths[*ix]),
+                        separate_clocks(
+                            on,
+                            worlds,
+                            p,
+                            paths.iter().map(Vec::as_slice),
+                            synchronized,
+                            Trajectory::time(
+                                on.robot(),
+                                &result.paths[*ix],
+                                &Timing {
+                                    start: p.start_motion.clone(),
+                                    ..Default::default()
+                                },
+                            )
+                            .ok(),
+                        ),
                     )
                 })
                 .collect::<Vec<_>>())
@@ -197,6 +212,17 @@ pub(crate) fn time_plans(
                 });
                 let chosen = match (answer, original) {
                     (Ok(c), Ok(t)) if c.trajectory.duration() <= t.duration() => Ok(c.trajectory),
+                    (_, Ok(t)) if p.ongoing.is_none() => separate_clocks(
+                        on,
+                        worlds,
+                        p,
+                        requests[k]
+                            .paths
+                            .iter()
+                            .map(|steps| steps[0].path.as_slice()),
+                        &[],
+                        Some(t),
+                    ),
                     (_, Ok(t)) => {
                         sweep::certify_region(on, worlds, p.world, &t, region.as_ref()).map(|()| t)
                     }
@@ -324,13 +350,13 @@ fn record(
 
 /// A shared grasp keeps the incumbent's exact state at every instant. A measured moving start
 /// similarly fixes each participating arm's initial velocity and acceleration.
-fn separate_clocks(
+fn separate_clocks<'a>(
     on: &Device,
     worlds: &Worlds,
     p: &PlanProblem,
-    paths: &[Vec<f32>],
+    paths: impl Iterator<Item = &'a [f32]>,
     synchronized: &[usize],
-    original: &[f32],
+    incumbent: Option<Trajectory>,
 ) -> std::result::Result<Trajectory, sweep::Failure> {
     let robot = on.robot();
     let n = robot.dof();
@@ -350,7 +376,6 @@ fn separate_clocks(
             },
         )
     };
-    let incumbent = time(original, p.start_motion.clone()).ok();
     let pins = held::pinned(&p.holding, &p.constraints);
     let region = (!pins.is_empty()).then(|| crate::constraint::Region::new(robot, &pins));
     let mut clocks = if synchronized.is_empty() {

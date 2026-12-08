@@ -40,7 +40,7 @@ receives the same correction. A moving start keeps its measured velocity and acc
 ### Trajectory optimization (optional)
 
 `PlanOptions::seeds` defaults to zero. Set it above zero to optimize additional splines and keep
-the shortest valid path. Paths already near the straight line can skip optimization. Inspect
+the shortest valid path, or the shortest duration for coordinated arms. Inspect
 `result.seeds(i)` to see which candidates passed. [Planning measurements](benchmarks.md)
 
 ### Time budgets and determinism
@@ -78,7 +78,8 @@ free configuration you can use directly. `Collides` names contacts at a reaching
 | `StartCollides`, `GoalCollides` | Read the contacts against the problem's world. If a link is intended to touch an obstacle, scope a [touch](perception.md#allowed-contacts) to that pair. |
 | `GoalUnreachable` | Inspect the hands' pose residuals and frames. If all hands converged, check the constraints. To change IK tolerances, solve separately and plan to its configuration. |
 | `NoPath` | Inspect the passage and the collision model before increasing `max_samples`. |
-| `NoSpline` | The search found a route. Try more `control_points` or a start moving more slowly. |
+| `NoSpline` | A route failed its spline or swept-clearance check. Try more `control_points` or a different route. |
+| `MotionConflict` | Inspect the hand, time and contact witnesses. Change the free arm’s route or release time. |
 | `OutOfTime` | Allow a longer budget. |
 
 ## Constraints along the path
@@ -92,7 +93,7 @@ For a descent with a selected wrist orientation, see [vertical approaches](oracl
 
 ## Executable trajectories
 
-A successful plan's `path` contains B-spline control points. Before commanding joints, time it with
+Use the answer’s `trajectory` when present. Otherwise time its B-spline control points with
 `Trajectory::time(robot, path, &timing)`. For a batch use `time(device, paths, timings)` with one
 `Timing` per path, or an empty slice for defaults. Sample the returned trajectory at a frequency
 in Hz with `sample`, or reuse a `JointState` and fill it at a time in seconds with `at`.

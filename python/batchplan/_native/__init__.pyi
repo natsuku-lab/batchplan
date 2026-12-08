@@ -3368,9 +3368,8 @@ class PlanProblem:
 
 @final
 class PlanResult:
-    """What `plan` found: problem `i`'s answer, `result[i]`, its shortest valid path (a `Planned`:
-    `path`, `valid` and `length`), or a `PlanFailure` saying why it has none. `seeds(i)` gives each
-    seed's path: the searched one, then the optimized ones.
+    """Read problem `i`'s selected motion or failure with `result[i]`. Coordinated candidates are
+    ranked by duration, other paths by joint-space length. Inspect every seed with `seeds(i)`.
     """
     def __new__(cls, _: Never, /) -> Self: ...
     def __len__(self) -> int: ...
@@ -3412,7 +3411,7 @@ class PlanSeed:
 
 @final
 class Planned:
-    """A problem's shortest valid path as B-spline control points `(points, dof)`."""
+    """A selected path. Execute `trajectory` when present, otherwise time the control points in `path`."""
     def __new__(cls, _: Never, /) -> Self: ...
     @property
     def path(self) -> NDArray[np.float32]: ...

@@ -247,7 +247,7 @@ Guide: [planning.md](planning.md#planning-a-path).
 | `Goal::joints()` | The configuration of a joint goal, or `None` for a pose goal. |
 | `PlanFailure` | Why a problem of a `PlanResult` has no valid path, the first thing that stopped it. Variants: `StartCollides`, `GoalCollides`, `GoalUnreachable`, `NoPath`, `NoSpline`, `MotionConflict`, `OutOfTime`. Guide: [why a problem failed](planning.md#why-a-problem-failed). |
 | `PlanResult` | What `plan` found: each problem's answer by its place in the batch (`PlanResult::at`, which panics past the last problem), and each seed's path (`PlanResult::seeds`). |
-| `PlanResult::at(problem)` | Problem `problem`'s answer: its shortest valid path, or why it has none. |
+| `PlanResult::at(problem)` | The best valid seed, ranked by duration for coordinated motions and by path length otherwise. |
 | `PlanResult::iter()` | Each problem's answer, in order, as `PlanResult::at` gives it. |
 | `PlanResult::seeds(problem)` | Every seed of problem `problem`, in order: the searched path, then the optimized ones. |
 | `Planned` | A planned path: a problem's answer (`PlanResult::at`), or one of its seeds (`PlanResult::seeds`). Fields: `path`, `trajectory`, `valid`, `length`. |

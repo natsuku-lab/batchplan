@@ -556,9 +556,9 @@ pub struct PlanResult {
 pub struct Planned<'a> {
     /// The path as B-spline control points (`[points, dof]`, three equal at each end), as
     /// [`Trajectory::time`] times one: as many as [`PlanOptions::control_points`], or more
-    /// where the searched path needed them. For a moving start this retains its original geometry.
-    /// Empty for a seed without a path and for supplied ongoing
-    /// clocks, whose motion is given in full by [`Self::trajectory`].
+    /// where the searched path needed them. Separate arm clocks can retain the searched geometry
+    /// here. Follow [`Self::trajectory`] when present. An ongoing motion or a seed without
+    /// a path has no control points here.
     pub path: &'a [f32],
     /// Executable timing when the planner coordinates several arms or follows an ongoing motion.
     pub trajectory: Option<&'a Trajectory>,
@@ -574,8 +574,8 @@ impl PlanResult {
         self.failures.len()
     }
 
-    /// Problem `problem`'s answer: its shortest valid path, or why it has none. One pass over its
-    /// seeds. Panics past the last problem.
+    /// The best valid seed, ranked by duration for coordinated motions and by path length otherwise.
+    /// Returns the failure if none passed. Panics past the last problem.
     pub fn at(&self, problem: usize) -> std::result::Result<Planned<'_>, &PlanFailure> {
         match self.best(problem) {
             Some(item) => Ok(self.seed(item)),
@@ -675,7 +675,7 @@ impl PlanResult {
 
 /// Plans a collision-free path for each problem, all in one batch: a search, shortcuts and
 /// smoothing, then a B-spline fitted along it and checked; with [`PlanOptions::seeds`], trajectory
-/// optimization too. [`PlanResult::at`] gives each problem's shortest path, or why it has none.
+/// optimization too. [`PlanResult::at`] gives the selected valid seed or the problem's failure.
 /// Problems that hold objects ([`PlanProblem::holding`]) run as a batch for each set of objects
 /// and grasps, in parallel, on the device's hardware; `device` must not hold one in those hands
 /// already.

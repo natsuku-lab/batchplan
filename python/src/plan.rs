@@ -259,9 +259,8 @@ impl Field for batchplan::PlanFailure {
     }
 }
 
-/// What `plan` found: problem `i`'s answer, `result[i]`, its shortest valid path (a `Planned`:
-/// `path`, `valid` and `length`), or a `PlanFailure` saying why it has none. `seeds(i)` gives each
-/// seed's path: the searched one, then the optimized ones.
+/// Read problem `i`'s selected motion or failure with `result[i]`. Coordinated candidates are
+/// ranked by duration, other paths by joint-space length. Inspect every seed with `seeds(i)`.
 #[pyclass(module = "batchplan", frozen, sequence)]
 pub(crate) struct PlanResult {
     pub(crate) result: batchplan::PlanResult,
@@ -285,7 +284,7 @@ impl PlanResult {
         self.result.iter().len()
     }
 
-    /// Problem `problem`'s shortest valid path (a `Planned`), or why it has none.
+    /// Problem `problem`'s selected motion or the reason it failed.
     fn __getitem__<'py>(
         &self,
         py: Python<'py>,
@@ -339,7 +338,7 @@ impl PlanResult {
 }
 
 crate::field::data_class! {
-    /// A problem's shortest valid path as B-spline control points `(points, dof)`.
+    /// A selected path. Execute `trajectory` when present, otherwise time the control points in `path`.
     #[pyclass(module = "batchplan", frozen, get_all)]
     pub(crate) struct Planned {
         path: Py<numpy::PyArrayDyn<f32>>,
