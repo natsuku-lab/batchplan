@@ -150,3 +150,50 @@ fn independent_arms_keep_a_moving_start_and_finish_on_their_own_clocks() {
         "the longer move is still in flight"
     );
 }
+
+#[test]
+fn a_goal_occupied_at_release_clears_on_the_running_arms_clock() {
+    let robot =
+        common::planar_carts(&[(0., 0.), (-1., 0.)], vec!["cart0".into(), "cart1".into()]).unwrap();
+    let d = Device::cpu(&robot).unwrap();
+    let w = d.upload(&[World::default()]).unwrap();
+    let start = robot.default_q();
+    let busy = robot.hand_joints(Hand(0));
+    let free = robot.hand_joints(Hand(1));
+    let mut end = start.to_vec();
+    end[busy[0]] = 1.;
+    let old = batchplan::plan(
+        &d,
+        &w,
+        &[PlanProblem::new(start, end)],
+        &PlanOptions::default(),
+    )
+    .unwrap();
+    let t = Trajectory::time(&robot, old.at(0).unwrap().path, &Timing::default()).unwrap();
+    let mut goal = start.to_vec();
+    goal[free[0]] = 1.;
+    let parked = PlanProblem {
+        hold: busy,
+        ..PlanProblem::new(start, goal)
+    };
+    let running = PlanProblem {
+        ongoing: Some((t, 0.)),
+        ..parked.clone()
+    };
+    let plans = batchplan::plan(&d, &w, &[parked, running], &PlanOptions::default()).unwrap();
+    assert!(
+        plans.at(0).is_err(),
+        "the parked cart occupies the new goal"
+    );
+    let arrived = plans
+        .at(1)
+        .expect("the running cart vacates the goal")
+        .trajectory
+        .unwrap()
+        .end();
+    assert_eq!(
+        (arrived[free[0]], arrived[robot.hand_joints(Hand(0))[0]]),
+        (1., 1.),
+        "both commands finish"
+    );
+}

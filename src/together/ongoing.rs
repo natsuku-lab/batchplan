@@ -100,7 +100,10 @@ fn fit(
         Some(t) => t.clone(),
         None => Trajectory::time(on.robot(), path, &timing).map_err(|_| PlanFailure::NoSpline)?,
     };
-    let end = source.duration() - elapsed;
+    let mut end = source.duration() - elapsed;
+    if elapsed + end < source.duration() {
+        end = end.next_up();
+    }
     // Independently timed moving starts may already carry other free arms. All of their
     // component clocks begin at zero. Add the supplied busy joints to that chain.
     let mut base = &mut t;
@@ -125,13 +128,17 @@ fn fit(
     } else {
         (end / 0.005).ceil() as usize
     };
-    let fixed = |part: &RobotPart| {
+    let one_clock = |part: &RobotPart, busy: bool| {
         let name = held::link_of(part);
         on.robot()
             .links
             .iter()
             .position(|l| l.name == name)
-            .is_some_and(|l| on.robot().chain(l).all(|(_, j)| p.hold.contains(&j)))
+            .is_some_and(|l| {
+                on.robot()
+                    .chain(l)
+                    .all(|(_, j)| p.hold.contains(&j) == busy)
+            })
     };
     if let Goal::Poses(goals) = &p.goal {
         let fk = on.robot().fk(&t.end());
@@ -174,17 +181,28 @@ fn fit(
             )
             .is_empty()
             {
+                if t.remaining.as_ref().expect("retained clock").delay >= at {
+                    // Any later release leaves the free joints at this same start at the witness.
+                    break;
+                }
                 continue;
             }
         }
         match sweep::certify_region(on, worlds, p.world, &t, region.as_ref()) {
             Ok(()) if t.check(on.robot(), Some(&state)).is_ok() => return Ok(t),
             Err(sweep::Failure::Collision { time, contacts }) => {
+                // Once the source rests, shifting the active arm later reproduces its contact
+                // at the shifted time. Contacts entirely on either clock also shift rigidly.
                 let immutable = time == 0.
+                    || time >= end
                     || time == t.duration()
-                    || contacts.iter().any(|c| match c {
-                        Contact::World { part, .. } => fixed(part),
-                        Contact::SelfCollision { parts, .. } => parts.iter().all(fixed),
+                    || contacts.iter().any(|c| {
+                        [false, true].into_iter().any(|busy| match c {
+                            Contact::World { part, .. } => one_clock(part, busy),
+                            Contact::SelfCollision { parts, .. } => {
+                                parts.iter().all(|p| one_clock(p, busy))
+                            }
+                        })
                     });
                 last_time = Some(time);
                 witness = Some(failure(

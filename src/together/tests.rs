@@ -417,3 +417,37 @@ fn a_shared_carry_preserves_the_synchronized_solution_bit_for_bit() {
         "the control points, clock and knot interval match"
     );
 }
+
+#[test]
+fn coordinated_answers_are_bounded_by_the_synchronized_incumbent() {
+    let (r, _) = crossing(2);
+    let d = Device::cpu(&r).unwrap();
+    let w = d.upload(&[World::default()]).unwrap();
+    let q = r.default_q();
+    let a = r.hand_joints(Hand(0))[0];
+    let b = r.hand_joints(Hand(1))[1];
+    let problems: Vec<_> = [0.2, 0.8, 1.]
+        .into_iter()
+        .map(|y| {
+            let mut goal = q.to_vec();
+            goal[a] = 1.;
+            goal[b] = y;
+            crate::PlanProblem::new(q, goal)
+        })
+        .collect();
+    let opts = crate::PlanOptions {
+        seeds: 2,
+        ..Default::default()
+    };
+    let synchronized = crate::trajopt::plan_with(&d, &w, &problems, &opts.settings()).unwrap();
+    let coordinated = crate::plan(&d, &w, &problems, &opts).unwrap();
+    for (baseline, answer) in synchronized.iter().zip(coordinated.iter()) {
+        let before =
+            crate::Trajectory::time(&r, baseline.unwrap().path, &crate::Timing::default()).unwrap();
+        let after = answer.unwrap().trajectory.unwrap();
+        assert!(
+            after.duration() <= before.duration(),
+            "the selected seed cannot lengthen the original plan"
+        );
+    }
+}
