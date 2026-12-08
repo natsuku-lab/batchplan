@@ -43,6 +43,9 @@ pub(super) fn arms(robot: &Robot) -> Arms<'_> {
     let mut synchronized = vec![];
     for h in 0..robot.hands() {
         let mut joints = robot.hand_joints(crate::Hand(h));
+        if joints.is_empty() {
+            continue;
+        }
         if join(&mut chains, &mut joints) {
             synchronized.extend_from_slice(&joints);
         }
@@ -62,7 +65,10 @@ pub(crate) fn time_plans(
     deadline: Option<Instant>,
 ) -> Result<()> {
     let robot = device.robot();
-    if robot.hands() < 2 {
+    if robot.hands() < 2
+        || !result.valid.contains(&true)
+        || (robot.hands() == 2 && robot.hands_share_joints())
+    {
         return Ok(());
     }
     let groups = arms(robot);

@@ -261,7 +261,7 @@ pub struct PlanProblem {
     /// Where the path ends: a configuration, or poses of the hands, which `plan` solves IK for.
     pub goal: Goal,
     /// How the robot is already moving at `start`, to replan mid-motion; `None` starts at rest.
-    /// Held joints must have zero velocity and acceleration.
+    /// Held joints are at rest, or may supply the derivatives of their [`Self::ongoing`] motion.
     /// The path's first three control points then continue that motion, and
     /// [`crate::Trajectory::time`] times it from there ([`crate::Timing::start`]).
     pub start_motion: Option<StartMotion>,
