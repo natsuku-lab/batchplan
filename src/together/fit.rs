@@ -155,12 +155,14 @@ impl<'a> Job<'a> {
         let mut start = None;
         let mut owned = vec![false; n];
         let mut moving = Vec::new();
+        let mut step_rates: Vec<Vec<f32>> = Vec::with_capacity(problem.paths.len());
         let mut largest = 0.0f32;
         let mut max_dwell = 0.0f32;
         for (i, route) in problem.paths.iter().enumerate() {
             ensure_input!(!route.is_empty(), "coordination path {i} has no steps");
             let mut previous = None;
             let mut active = vec![false; n];
+            let mut rates = Vec::with_capacity(route.len());
             for (k, step) in route.iter().enumerate() {
                 let cp = &step.path;
                 timing::check_path(cp, n)?;
@@ -187,9 +189,12 @@ impl<'a> Job<'a> {
                     }
                 }
                 previous = Some(end);
-                largest = largest.max(timing::uniform_knot(robot, cp));
+                let rate = timing::uniform_knot(robot, cp);
+                rates.push(rate);
+                largest = largest.max(rate);
                 max_dwell = max_dwell.max(step.dwell);
             }
+            step_rates.push(rates);
             let joints = active
                 .into_iter()
                 .enumerate()
@@ -214,12 +219,11 @@ impl<'a> Job<'a> {
         };
         let mut tracks = Vec::new();
         let mut starts = Vec::new();
-        for (route, joints) in problem.paths.iter().zip(moving) {
+        for ((route, joints), rates) in problem.paths.iter().zip(moving).zip(step_rates) {
             let mut legs = Vec::new();
             let mut ticks = Vec::new();
             let mut finish = 0usize;
-            for step in route {
-                let rate = timing::uniform_knot(robot, &step.path);
+            for (step, rate) in route.iter().zip(rates) {
                 let coarse_spans = step.path.len() / n - 3;
                 let ratio = if knot > 0.0 { rate / knot } else { 0.0 };
                 ensure_input!(
@@ -420,6 +424,33 @@ impl<'a> Job<'a> {
             .collect()
     }
 
+    fn joint_ranges(&self) -> Vec<(f64, f64)> {
+        let mut ranges: Vec<(f64, f64)> = self
+            .start
+            .iter()
+            .map(|&v| {
+                let v = f64::from(v);
+                (v, v)
+            })
+            .collect();
+        for track in &self.tracks {
+            let width = track.joints.len();
+            if width == 0 {
+                continue;
+            }
+            for leg in &track.legs {
+                for row in leg.points.chunks_exact(width) {
+                    for (&j, &v) in track.joints.iter().zip(row) {
+                        let v = f64::from(v);
+                        ranges[j].0 = ranges[j].0.min(v);
+                        ranges[j].1 = ranges[j].1.max(v);
+                    }
+                }
+            }
+        }
+        ranges
+    }
+
     fn answer(&self, trajectory: Trajectory) -> Coordinated {
         #[cfg(test)]
         let h = trajectory.knot_interval;
@@ -610,45 +641,6 @@ pub(super) fn solve(
     device.in_turns(jobs, |_, job| Ok(fit_job(device, worlds, job, deadline)))
 }
 
-/// After a collision, a small shift often leaves the routes in penetration. Probe the new
-/// clock's knots before subdividing its sweep. Only a scalar contact on the executable pose
-/// can reject the trial. An unavailable screen leaves the continuous proof to decide.
-fn retry_contact(
-    d: &Device,
-    w: &Worlds,
-    world: WorldId,
-    curve: &Trajectory,
-) -> Option<sweep::Failure> {
-    let n = curve.dof;
-    let mut states = Vec::new();
-    let mut knots = Vec::new();
-    spline::checked(&curve.control_points, n, 1, 0.02, &mut states, &mut knots);
-    let ids = vec![world; states.len() / n];
-    let gaps = d.clearance(w, &ids, &states, &[]).ok()?;
-    let mut actual = crate::JointState::new(n);
-    for (k, g) in gaps.iter().enumerate() {
-        if g.self_collision.min(g.world) >= 0. {
-            continue;
-        }
-        let span = knots.partition_point(|&first| first <= k) - 1;
-        let u = knots.get(span + 1).map_or(0., |&end| {
-            (k - knots[span]) as f32 / (end - knots[span]) as f32
-        });
-        let time = ((span as f32 + u) * curve.knot_interval).min(curve.duration());
-        curve.at(time, &mut actual);
-        let contacts = crate::cpu::contacts(
-            d.robot(),
-            d.contact_world(w, world),
-            &d.robot().fk(&actual.position),
-            0.,
-        );
-        if !contacts.is_empty() {
-            return Some(sweep::Failure::Collision { time, contacts });
-        }
-    }
-    None
-}
-
 fn fit_job(
     device: &Device,
     worlds: &Worlds,
@@ -658,6 +650,11 @@ fn fit_job(
     let robot = device.robot();
     let pins = crate::held::pinned(&job.problem.holding, &[]);
     let region = (!pins.is_empty()).then(|| crate::constraint::Region::new(robot, &pins));
+    let ranges = job.joint_ranges();
+    let mut checker =
+        sweep::Sweep::new(device, worlds, job.problem.world, &ranges, region.as_ref())
+            .ok_or(Rejected::Uncertified)?;
+    let mut last_witness: Option<(Vec<usize>, f32, usize, sweep::WitnessPair)> = None;
     loop {
         if !job.direct && deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(Rejected::Uncertified);
@@ -678,6 +675,7 @@ fn fit_job(
                 return Err(Rejected::Uncertified);
             }
             job.serial = true;
+            last_witness = None;
         }
         let too_late = job.tracks.iter().enumerate().any(|(i, track)| {
             let rest = &track.legs[job.starts[i].len()..];
@@ -707,15 +705,24 @@ fn fit_job(
             }
         }
 
-        let swept = if job.direct {
-            None
-        } else {
-            retry_contact(device, worlds, job.problem.world, &curve)
+        if !job.direct
+            && !job.serial
+            && job.tracks.len() > 1
+            && let Some((ref group, at, old_now, pair)) = last_witness
+            && *group == job.proposed
+        {
+            let dt = job.now.saturating_sub(old_now) as f32 * curve.knot_interval;
+            let shifted = (at + dt).min(curve.duration());
+            if checker.witness_collides(&curve, at.min(curve.duration()), pair)
+                || checker.witness_collides(&curve, shifted, pair)
+            {
+                for &j in &job.proposed {
+                    job.starts[j].pop();
+                }
+                continue;
+            }
         }
-        .map_or_else(
-            || sweep::certify_region(device, worlds, job.problem.world, &curve, region.as_ref()),
-            Err,
-        );
+        let swept = checker.check(&curve);
         let (why, immutable) = match swept {
             Ok(()) if job.done() => {
                 return curve
@@ -723,8 +730,17 @@ fn fit_job(
                     .map(|()| job.answer(curve))
                     .map_err(|_| Rejected::Uncertified);
             }
-            Ok(()) => continue,
+            Ok(()) => {
+                last_witness = None;
+                continue;
+            }
             Err(sweep::Failure::Collision { time, contacts }) => {
+                if !job.direct
+                    && !job.serial
+                    && let Some(wp) = checker.last_witness()
+                {
+                    last_witness = Some((job.proposed.clone(), time, job.now, wp));
+                }
                 let immutable = job.direct && (time == 0. || time == curve.duration());
                 let at = job.progress(if curve.knot_interval > 0. {
                     time / curve.knot_interval
@@ -734,6 +750,7 @@ fn fit_job(
                 (Rejected::Collision(Conflict { contacts, at }), immutable)
             }
             Err(sweep::Failure::Uncertified | sweep::Failure::Precision { .. }) => {
+                last_witness = None;
                 (Rejected::Uncertified, false)
             }
         };
@@ -742,6 +759,7 @@ fn fit_job(
         }
         if job.direct {
             job.direct = false;
+            last_witness = None;
             for starts in &mut job.starts {
                 starts.clear();
             }

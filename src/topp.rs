@@ -295,6 +295,70 @@ fn timed_map<T: TorqueLimits>(
     full: bool,
 ) -> Option<(f32, Vec<f32>)> {
     let n = robot.dof();
+    let swing = (0..n)
+        .map(|j| f64::from(robot.max_acceleration()[j] / robot.max_jerk()[j]))
+        .fold(0.0, f64::max);
+    // Without torques or hand speed caps, stationary joints have identically zero derivatives and
+    // cannot constrain the time map. Compacting onto the moving joints preserves the exact result.
+    if !T::KEPT && hand.is_none() {
+        let points = cp.len() / n;
+        let active: Vec<usize> = (0..n)
+            .filter(|&j| (1..points).any(|p| cp[p * n + j] != cp[j]))
+            .collect();
+        if active.is_empty() {
+            return None;
+        }
+        if active.len() < n {
+            let m = active.len();
+            let mut compact_cp = Vec::with_capacity(points * m);
+            for p in 0..points {
+                let row = &cp[p * n..];
+                for &j in &active {
+                    compact_cp.push(row[j]);
+                }
+            }
+            let vmax: Vec<f32> = active.iter().map(|&j| robot.max_velocity()[j]).collect();
+            let amax: Vec<f32> = active
+                .iter()
+                .map(|&j| robot.max_acceleration()[j])
+                .collect();
+            let jmax: Vec<f32> = active.iter().map(|&j| robot.max_jerk()[j]).collect();
+            return timed_map_core(
+                [&vmax, &amax, &jmax],
+                &compact_cp,
+                swing,
+                start_speed,
+                None,
+                torque,
+                full,
+            );
+        }
+    }
+    timed_map_core(
+        [
+            robot.max_velocity(),
+            robot.max_acceleration(),
+            robot.max_jerk(),
+        ],
+        cp,
+        swing,
+        start_speed,
+        hand,
+        torque,
+        full,
+    )
+}
+
+fn timed_map_core<T: TorqueLimits>(
+    joint_limits: [&[f32]; 3],
+    cp: &[f32],
+    swing: f64,
+    start_speed: Option<f64>,
+    hand: Option<&HandRates>,
+    torque: T,
+    full: bool,
+) -> Option<(f32, Vec<f32>)> {
+    let n = joint_limits[0].len();
     let spans = cp.len() / n - 3;
     let (stages, step) = (spans * STAGES_PER_SPAN, 1.0 / STAGES_PER_SPAN as f64);
     // The path's first and second derivatives at each stage, `[stages + 1, n]`. Generic over the
@@ -341,13 +405,9 @@ fn timed_map<T: TorqueLimits>(
             third.push(largest);
         }
     }
-    let vmax: Vec<f64> = robot.max_velocity().iter().map(|&v| f64::from(v)).collect();
-    let amax: Vec<f64> = robot
-        .max_acceleration()
-        .iter()
-        .map(|&a| f64::from(a))
-        .collect();
-    let jmax: Vec<f64> = robot.max_jerk().iter().map(|&j| f64::from(j)).collect();
+    let vmax: Vec<f64> = joint_limits[0].iter().map(|&v| f64::from(v)).collect();
+    let amax: Vec<f64> = joint_limits[1].iter().map(|&a| f64::from(a)).collect();
+    let jmax: Vec<f64> = joint_limits[2].iter().map(|&j| f64::from(j)).collect();
 
     // Each stage's bounds on u for state x, as lines u = slope x + offset, and the largest x the
     // velocity and jerk limits and the joints that do not move allow. The stages inside a span
@@ -497,9 +557,6 @@ fn timed_map<T: TorqueLimits>(
     // (measured at the density that turned it down: the full one where it passed at a quarter or
     // with `full`), its knot and its points. `restretched` measures again at the full density.
     let mut nearest: Option<(f32, f32, Vec<f32>)> = None;
-    let swing = (0..n)
-        .map(|j| f64::from(robot.max_acceleration()[j] / robot.max_jerk()[j]))
-        .fold(0.0, f64::max);
     let rounds = if start_speed.is_some() {
         2 * REFINEMENTS
     } else {
@@ -579,7 +636,7 @@ fn timed_map<T: TorqueLimits>(
                 .map_or(f32::INFINITY, |(r, ..)| r * (1.0 + 1e-4));
             let measured = |samples: usize| {
                 assess(
-                    robot,
+                    joint_limits,
                     cp,
                     hand,
                     torque,
@@ -652,13 +709,13 @@ fn timed_map<T: TorqueLimits>(
     }
     let (knot, points) = match (best, start_speed) {
         (Some(best), _) => best,
-        (None, Some(speed)) => return restretched(robot, cp, hand, torque, speed, nearest?),
+        (None, Some(speed)) => return restretched(joint_limits, cp, hand, torque, speed, nearest?),
         (None, None) => return None,
     };
     match start_speed {
         None => {
             let (stretch, _) = assess(
-                robot,
+                joint_limits,
                 cp,
                 hand,
                 torque,
@@ -683,7 +740,7 @@ fn timed_map<T: TorqueLimits>(
 /// interval and its points. `None` if the start's points would overtake the map's next, or a
 /// stretch leaves more to take out than the one before it did: it is not converging.
 fn restretched<T: TorqueLimits>(
-    robot: &Robot,
+    joint_limits: [&[f32]; 3],
     cp: &[f32],
     hand: Option<&HandRates>,
     torque: T,
@@ -701,7 +758,7 @@ fn restretched<T: TorqueLimits>(
         }
         points[..3].copy_from_slice(&[-lead, 0.0, lead]);
         let (needed, _) = assess(
-            robot,
+            joint_limits,
             cp,
             hand,
             torque,
@@ -758,6 +815,15 @@ pub(crate) fn check_weights() -> &'static [[[f32; 4]; 3]; CHECK_SAMPLES + 1] {
     static WEIGHTS: std::sync::LazyLock<[[[f32; 4]; 3]; CHECK_SAMPLES + 1]> =
         std::sync::LazyLock::new(|| {
             std::array::from_fn(|sample| map_weights(sample as f32 / CHECK_SAMPLES as f32))
+        });
+    &WEIGHTS
+}
+
+/// Precomputed [`map_weights`] at the `CHECK_SAMPLES / 4 + 1` coarse screening points of a span.
+fn screen_weights() -> &'static [[[f32; 4]; 3]; CHECK_SAMPLES / 4 + 1] {
+    static WEIGHTS: std::sync::LazyLock<[[[f32; 4]; 3]; CHECK_SAMPLES / 4 + 1]> =
+        std::sync::LazyLock::new(|| {
+            std::array::from_fn(|sample| map_weights(sample as f32 / (CHECK_SAMPLES / 4) as f32))
         });
     &WEIGHTS
 }
@@ -887,7 +953,11 @@ fn within_limits_by<T: TorqueLimits>(
     from: f32,
 ) -> bool {
     assess(
-        robot,
+        [
+            robot.max_velocity(),
+            robot.max_acceleration(),
+            robot.max_jerk(),
+        ],
         cp,
         None,
         torque,
@@ -917,7 +987,7 @@ fn within_limits_by<T: TorqueLimits>(
     reason = "private, with four callers that each set the sampling apart"
 )]
 fn assess<T: TorqueLimits>(
-    robot: &Robot,
+    limits: [&[f32]; 3],
     cp: &[f32],
     hand: Option<&HandRates>,
     torque: T,
@@ -928,12 +998,7 @@ fn assess<T: TorqueLimits>(
     eased: Option<(f32, usize)>,
     beaten: f32,
 ) -> (f32, Vec<(f32, f32)>) {
-    let n = robot.dof();
-    let limits = [
-        robot.max_velocity(),
-        robot.max_acceleration(),
-        robot.max_jerk(),
-    ];
+    let n = limits[0].len();
     // Each order's limits, one after another as `derivatives` writes them (`[3, n]`).
     let targets: Vec<f32> = limits
         .iter()
@@ -949,9 +1014,12 @@ fn assess<T: TorqueLimits>(
     // it is also measured either side of where it crosses the path's knots: acceleration has
     // corners there and jerk jumps, which the even samples read up to 0.35% and 12% under.
     let corners = eased.is_some() && samples == CHECK_SAMPLES;
-    let evenly: Vec<[[f32; 4]; 3]> = (0..=samples)
-        .map(|sample| map_weights(sample as f32 / samples as f32))
-        .collect();
+    let evenly: &[[[f32; 4]; 3]] = if samples == CHECK_SAMPLES {
+        check_weights()
+    } else {
+        debug_assert_eq!(samples, CHECK_SAMPLES / 4);
+        screen_weights()
+    };
     for m in 0..points.len() - 3 {
         let along = |u: f32| {
             let w = spline::basis(u);

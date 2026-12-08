@@ -207,9 +207,29 @@ pub(crate) fn time_plans(
     }
     let holds: Vec<_> = requests.iter().map(|p| p.holding.as_slice()).collect();
     let groups = held::by_hold(device, worlds, &holds, |on, items| {
+        let uniform_min: Vec<bool> = items
+            .iter()
+            .map(|&k| {
+                let cp = &result.paths[indexes[k]];
+                let spans = cp.len() / on.robot().dof() - 3;
+                let t_uniform = crate::timing::uniform_knot(on.robot(), cp) * spans as f32;
+                fit::all_at_minimum(on.robot(), &requests[k].paths, t_uniform)
+            })
+            .collect();
         let original: Vec<_> = items
             .iter()
-            .map(|&k| Trajectory::time(on.robot(), &result.paths[indexes[k]], &Timing::default()))
+            .zip(&uniform_min)
+            .map(|(&k, &done)| {
+                if done {
+                    None
+                } else {
+                    Some(Trajectory::time(
+                        on.robot(),
+                        &result.paths[indexes[k]],
+                        &Timing::default(),
+                    ))
+                }
+            })
             .collect();
         let mut best_bounds: HashMap<usize, f32> = HashMap::new();
         let timing = Timing::default();
@@ -217,6 +237,9 @@ pub(crate) fn time_plans(
             .iter()
             .zip(&original)
             .map(|(&k, t)| {
+                let Some(t) = t else {
+                    return f32::INFINITY;
+                };
                 let ix = indexes[k];
                 let i = ix / result.seeds;
                 let own = t.as_ref().map_or(f32::INFINITY, Trajectory::duration);
@@ -233,10 +256,13 @@ pub(crate) fn time_plans(
             .collect();
         let at_minimum: Vec<_> = items
             .iter()
+            .zip(&uniform_min)
             .zip(&original)
-            .map(|(&k, t)| {
-                t.as_ref().is_ok_and(|t| {
-                    fit::all_at_minimum(on.robot(), &requests[k].paths, t.duration())
+            .map(|((&k, &done), t)| {
+                done || t.as_ref().is_some_and(|t| {
+                    t.as_ref().is_ok_and(|t| {
+                        fit::all_at_minimum(on.robot(), &requests[k].paths, t.duration())
+                    })
                 })
             })
             .collect();
@@ -291,7 +317,7 @@ pub(crate) fn time_plans(
                             .iter()
                             .map(|steps| steps[0].path.as_slice()),
                         &[],
-                        original.ok(),
+                        original.and_then(Result::ok),
                         bound,
                     ),
                     Err(_) => None,

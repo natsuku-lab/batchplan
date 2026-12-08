@@ -216,39 +216,43 @@ fn fit(
     let mut checker = sweep::Sweep::for_curve(on, worlds, p.world, &t, region.as_ref())
         .map_err(|e| failure(on.robot(), p, e))?;
     let mut witness = None;
-    let mut last_time: Option<(f32, f32)> = None;
+    let mut last_time: Option<(f32, f32, Option<sweep::WitnessPair>)> = None;
     for k in 0..=ticks {
         if k > 0 && deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(PlanFailure::OutOfTime);
         }
         let delay = (k as f32 * 0.005).min(end);
         t.remaining.as_mut().expect("retained clock").delay = delay;
-        if let Some((at, old_delay)) = last_time {
-            let collides = |time| {
-                let mut pose = JointState::new(t.dof);
-                t.at(time, &mut pose);
-                !crate::cpu::contacts(
-                    on.robot(),
-                    on.contact_world(worlds, p.world),
-                    &on.robot().fk(&pose.position),
-                    0.,
-                )
-                .is_empty()
-            };
+        if let Some((at, old_delay, pair)) = last_time {
             // Keep each side of the last contact fixed in turn. A witnessed penetration
             // excludes this departure without another proof over the whole spline.
-            if collides(at) {
+            let hit = |checker: &mut sweep::Sweep<'_>, time: f32| {
+                if let Some(wp) = pair {
+                    checker.witness_collides(&t, time, wp)
+                } else {
+                    let mut pos = vec![0.; t.dof];
+                    t.position_into(time, &mut pos);
+                    !crate::cpu::contacts(
+                        on.robot(),
+                        on.contact_world(worlds, p.world),
+                        &on.robot().fk(&pos),
+                        0.,
+                    )
+                    .is_empty()
+                }
+            };
+            if hit(&mut checker, at) {
                 if delay >= at {
                     break;
                 }
                 continue;
             }
-            if collides(at + (delay - old_delay)) {
+            if hit(&mut checker, at + (delay - old_delay)) {
                 continue;
             }
         }
         match checker.check(&t) {
-            Ok(()) if t.check(on.robot(), Some(&state)).is_ok() => return Ok(t),
+            Ok(()) if t.check_attached(on.robot(), &state).is_ok() => return Ok(t),
             Err(sweep::Failure::Collision { time, contacts }) => {
                 // Once the source rests, shifting the active arm later reproduces its contact
                 // at the shifted time. Contacts entirely on either clock also shift rigidly.
@@ -256,7 +260,7 @@ fn fit(
                     || time >= end
                     || time == t.duration()
                     || contacts.iter().any(invariant);
-                last_time = Some((time, delay));
+                last_time = Some((time, delay, checker.last_witness()));
                 witness = Some(failure(
                     on.robot(),
                     p,

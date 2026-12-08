@@ -689,6 +689,7 @@ impl Trajectory {
     pub fn check(&self, robot: &Robot, from: Option<&JointState>) -> Result<()> {
         self.verify(
             robot, from, /* torque */ true, /* recording */ false,
+            /* check_sources */ true,
         )
     }
 
@@ -789,12 +790,27 @@ impl Trajectory {
             Some(start),
             /* torque */ false,
             /* recording */ false,
+            /* check_sources */ true,
+        )
+    }
+
+    /// [`Self::check`] after attaching already-validated ongoing tracks (`check_ongoing` verified
+    /// every retained source track on entry to `plan`).
+    #[cfg(feature = "plan")]
+    pub(crate) fn check_attached(&self, robot: &Robot, start: &JointState) -> Result<()> {
+        self.verify(
+            robot,
+            Some(start),
+            /* torque */ true,
+            /* recording */ false,
+            /* check_sources */ false,
         )
     }
 
     pub(crate) fn check_recording(&self, robot: &Robot) -> Result<()> {
         self.verify(
             robot, None, /* torque */ true, /* recording */ true,
+            /* check_sources */ true,
         )
     }
 
@@ -804,6 +820,7 @@ impl Trajectory {
         start: Option<&JointState>,
         torque: bool,
         recording: bool,
+        check_sources: bool,
     ) -> Result<()> {
         let n = robot.dof();
         let cp = &self.control_points;
@@ -872,7 +889,7 @@ impl Trajectory {
             "trajectory must end at rest: three equal control points at the path's end, or a time map that stops"
         );
         if let Some(r) = &self.remaining {
-            r.validate(robot)?;
+            r.validate(robot, check_sources)?;
             ensure_safe!(
                 self.duration().is_finite(),
                 "overlapping motion exceeds the clock range"

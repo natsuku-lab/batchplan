@@ -243,7 +243,7 @@ impl Remaining {
         }));
     }
 
-    pub(super) fn validate(&self, robot: &Robot) -> Result<()> {
+    pub(super) fn validate(&self, robot: &Robot, check_sources: bool) -> Result<()> {
         let dof = robot.dof();
         ensure_input!(
             self.delay.is_finite() && self.delay >= 0.,
@@ -264,7 +264,9 @@ impl Remaining {
                 seen[j] = true;
             }
             ensure_input!(track.shift.is_finite(), "invalid ongoing time");
-            track.source.check_recording(robot)?;
+            if check_sources {
+                track.source.check_recording(robot)?;
+            }
             ensure_input!(
                 track.shift <= track.source.native_duration(),
                 "ongoing time exceeds the trajectory"

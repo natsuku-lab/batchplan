@@ -264,6 +264,14 @@ enum UnresolvedKind {
     SelfPair { a: usize, b: usize },
 }
 
+/// Specific colliding link pair or link-obstacle pair remembered across delay trials so a
+/// shifted trial that still penetrates on that pair is rejected in one pair test.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum WitnessPair {
+    World { link: usize, obs_slot: usize },
+    SelfPair { a: usize, b: usize },
+}
+
 /// Bounds for the sphere centers on each link, including the device's attached shapes.
 pub(super) struct Sweep<'a> {
     robot: &'a Robot,
@@ -294,6 +302,7 @@ pub(super) struct Sweep<'a> {
     last_end_pos: Vec<f32>,
     stationary_ready: bool,
     end_checked: bool,
+    last_hit: Option<WitnessPair>,
     region: Option<&'a crate::constraint::Region>,
 }
 
@@ -462,6 +471,7 @@ impl<'a> Sweep<'a> {
             last_end_pos: Vec::new(),
             stationary_ready: false,
             end_checked: false,
+            last_hit: None,
             region,
         })
     }
@@ -769,6 +779,48 @@ impl<'a> Sweep<'a> {
         distance
     }
 
+    pub(super) fn last_witness(&self) -> Option<WitnessPair> {
+        self.last_hit
+    }
+
+    /// Evaluates only `witness` at `time` on `curve` without allocations, returning `true` iff
+    /// the pair penetrates (`distance < 0.0`).
+    pub(super) fn witness_collides(
+        &mut self,
+        curve: &Trajectory,
+        time: f32,
+        witness: WitnessPair,
+    ) -> bool {
+        if !self.stationary_ready {
+            return false;
+        }
+        curve.position_into(time, &mut self.pos);
+        self.robot
+            .fk_subset(&self.pos, &self.moving_links, &mut self.fk);
+        self.next_stamp();
+        match witness {
+            WitnessPair::World { link, obs_slot } => {
+                if self.link_moving[link] {
+                    let b = self.robot.link_bounds[link];
+                    self.bounds[link] =
+                        self.fk.rot[link] * Vec3::new(b[0], b[1], b[2]) + self.fk.pos[link];
+                }
+                let obs = self.world_obs[obs_slot];
+                self.world_pair_distance(link, obs, 0.0) < 0.0
+            }
+            WitnessPair::SelfPair { a, b } => {
+                for l in [a, b] {
+                    if self.link_moving[l] {
+                        let lb = self.robot.link_bounds[l];
+                        self.bounds[l] =
+                            self.fk.rot[l] * Vec3::new(lb[0], lb[1], lb[2]) + self.fk.pos[l];
+                    }
+                }
+                self.self_pair_distance(a, b, 0.0) < 0.0
+            }
+        }
+    }
+
     fn collision_at(&self, time: f32) -> Failure {
         let contacts = cpu::contacts(self.robot, self.scene, &self.fk, 0.);
         Failure::Collision { time, contacts }
@@ -811,6 +863,7 @@ impl<'a> Sweep<'a> {
                         continue;
                     }
                     if self.world_pair_distance(link, obs, 0.0) < 0.0 {
+                        self.last_hit = Some(WitnessPair::World { link, obs_slot: oi });
                         return Err(self.collision_at(time));
                     }
                 }
@@ -836,6 +889,7 @@ impl<'a> Sweep<'a> {
                     continue;
                 }
                 if self.self_pair_distance(a, b, 0.0) < 0.0 {
+                    self.last_hit = Some(WitnessPair::SelfPair { a, b });
                     return Err(self.collision_at(time));
                 }
             }
@@ -941,6 +995,10 @@ impl<'a> Sweep<'a> {
                 let within = self.world_limit(link, obs);
                 let dist = self.world_pair_distance(link, obs, within);
                 if dist < 0.0 {
+                    self.last_hit = Some(WitnessPair::World {
+                        link,
+                        obs_slot: obs_u32 as usize,
+                    });
                     self.self_stack.truncate(child_self_start);
                     self.world_stack.truncate(child_world_start);
                     return Err(self.collision_at(mid));
@@ -964,6 +1022,7 @@ impl<'a> Sweep<'a> {
                 let within = self.self_limit(pair_idx, a, b);
                 let dist = self.self_pair_distance(a, b, within);
                 if dist < 0.0 {
+                    self.last_hit = Some(WitnessPair::SelfPair { a, b });
                     self.self_stack.truncate(child_self_start);
                     self.world_stack.truncate(child_world_start);
                     return Err(self.collision_at(mid));
@@ -1009,6 +1068,7 @@ impl<'a> Sweep<'a> {
                         let within = self.world_limit(link, obs);
                         let dist = self.world_pair_distance(link, obs, within);
                         if dist < 0.0 {
+                            self.last_hit = Some(WitnessPair::World { link, obs_slot: oi });
                             self.self_stack.truncate(child_self_start);
                             self.world_stack.truncate(child_world_start);
                             return Err(self.collision_at(mid));
@@ -1049,6 +1109,7 @@ impl<'a> Sweep<'a> {
                     let within = self.self_limit(pair_idx, a, b);
                     let dist = self.self_pair_distance(a, b, within);
                     if dist < 0.0 {
+                        self.last_hit = Some(WitnessPair::SelfPair { a, b });
                         self.self_stack.truncate(child_self_start);
                         self.world_stack.truncate(child_world_start);
                         return Err(self.collision_at(mid));
@@ -1139,6 +1200,7 @@ impl<'a> Sweep<'a> {
     }
 
     pub(super) fn check(&mut self, curve: &Trajectory) -> Result<(), Failure> {
+        self.last_hit = None;
         // Endpoint t = 0: also initializes stationary links' FK, bounds, and AABBs once.
         curve.position_into(0., &mut self.pos);
         if !self.stationary_ready || self.pos != self.last_t0_pos {
