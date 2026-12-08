@@ -1560,3 +1560,126 @@ fn clustered_links_match_all_pairs_and_cpu() {
         colliding.len()
     );
 }
+
+#[test]
+fn swapped_self_pairs_match_cpu_fallback_and_bound_gate() {
+    let Some((_, _, _)) = setup() else {
+        return;
+    };
+    let urdf = r#"<robot name="pair_parity">
+      <link name="base"/>
+      <link name="link_a"/>
+      <link name="link_b"/>
+      <joint name="ja" type="prismatic">
+        <parent link="base"/><child link="link_a"/>
+        <axis xyz="1 0 0"/><limit lower="-1" upper="1" effort="1" velocity="1"/>
+      </joint>
+      <joint name="jb" type="prismatic">
+        <parent link="base"/><child link="link_b"/>
+        <axis xyz="1 0 0"/><limit lower="-1" upper="1" effort="1" velocity="1"/>
+      </joint>
+    </robot>"#;
+    let load_pair = |a_spheres: Vec<[f32; 4]>, b_spheres: Vec<[f32; 4]>| {
+        let mut model = CollisionModel::default();
+        model.spheres.insert("link_a".into(), a_spheres);
+        model.spheres.insert("link_b".into(), b_spheres);
+        let robot = Robot::from_urdf(
+            urdf,
+            &RobotOptions {
+                ee_links: vec!["link_a".into()],
+                collision_model: Some(model),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let cpu = Device::cpu(&robot).unwrap();
+        let gpu = Device::gpu(&robot).unwrap();
+        (robot, cpu, gpu)
+    };
+    let weights = CollisionWeights {
+        self_collision: 1000.0,
+        self_margin: 0.01,
+        ..CollisionWeights::NONE
+    };
+
+    // 1. Canonical +X gradient fallback for coincident centres when link_b has more spheres and a
+    // wider bound than link_a (so GPU swaps the pair in both unrolled and clustered paths).
+    for extra in [1usize, 65] {
+        let mut b_spheres = vec![[0.0, 0.0, 0.0, 0.05]];
+        b_spheres.extend((0..extra).map(|_| [0.0, 0.2, 0.0, 0.05]));
+        let (robot, cpu, gpu) = load_pair(vec![[0.0, 0.0, 0.0, 0.05]], b_spheres);
+        let cw = cpu.upload(&[World::default()]).unwrap();
+        let gw = gpu.upload(&[World::default()]).unwrap();
+        let q = [0.0f32, 0.0];
+        let ce = cpu.evaluate(&cw, &[WorldId(0)], &q, &weights).unwrap();
+        let ge = gpu.evaluate(&gw, &[WorldId(0)], &q, &weights).unwrap();
+        assert!(
+            ce.gradient[0] < -1.0 && ce.gradient[1] > 1.0,
+            "extra={extra}: expected canonical +X fallback on CPU, got {:?}",
+            ce.gradient
+        );
+        for d in 0..2 {
+            assert!(
+                (ce.gradient[d] - ge.gradient[d]).abs() < 1e-3,
+                "extra={extra}: evaluate grad[{d}] CPU {} vs GPU {}",
+                ce.gradient[d],
+                ge.gradient[d]
+            );
+        }
+        // Multi-lane IK step exercises the `!clearance && LANES > 1u` flat world-frame loop on
+        // unrolled small pairs (`extra == 1`) and `self_pair_collision` on clustered (`extra == 65`).
+        let prob = IkProblem {
+            targets: vec![Some(robot.ee_pose(&q, Hand(0)))],
+            seed: Some(q.to_vec()),
+            ..IkProblem::new(Pose::IDENTITY)
+        };
+        let o = IkOptions {
+            seeds: 1,
+            kept: 1,
+            iterations: 1,
+            ..IkOptions::default()
+        };
+        let ic = batchplan::solve_ik(&cpu, &cw, std::slice::from_ref(&prob), &o).unwrap();
+        let ig = batchplan::solve_ik(&gpu, &gw, std::slice::from_ref(&prob), &o).unwrap();
+        let qc = ic.seeds(0).next().unwrap().q;
+        let qg = ig.seeds(0).next().unwrap().q;
+        assert!(
+            qc[0] > 1e-4 && qg[0] > 1e-4 && (qc[0] - qg[0]).abs() < 1e-3,
+            "extra={extra}: IK step direction CPU {qc:?} vs GPU {qg:?}"
+        );
+    }
+
+    // 2. Bound-radius sum gate: ba = 0.2 (spheres at y = ±0.1, r = 0.1), bb = 0.1 at separation
+    // 0.3 along x. Scalar CPU, SIMD CPU (`Lanes::clearance`, batch of 2) and GPU (unrolled and
+    // clustered) all use the symmetric `length(dv) - (ba + bb)` gate (`0.3 - 0.3 = 0.0 <= 0.0`),
+    // entering the exact loop and returning `0.1162 m` instead of splitting across `7.45e-9` vs
+    // `0.1162 m`.
+    for count in [2usize, 66] {
+        let a_spheres: Vec<[f32; 4]> = (0..count)
+            .map(|i| [0.0, if i % 2 == 0 { 0.1 } else { -0.1 }, 0.0, 0.1])
+            .collect();
+        let b_count = if count == 2 { 3 } else { 1 };
+        let (_, cpu, gpu) = load_pair(a_spheres, vec![[0.0, 0.0, 0.0, 0.1]; b_count]);
+        let cw = cpu.upload(&[World::default()]).unwrap();
+        let gw = gpu.upload(&[World::default()]).unwrap();
+        let q = [0.0f32, 0.3];
+        let q2 = [0.0f32, 0.3, 0.0, 0.3];
+        let ce1 = cpu
+            .evaluate(&cw, &[WorldId(0)], &q, &CollisionWeights::NONE)
+            .unwrap();
+        let ce2 = cpu
+            .evaluate(&cw, &[WorldId(0), WorldId(0)], &q2, &CollisionWeights::NONE)
+            .unwrap();
+        let ge = gpu
+            .evaluate(&gw, &[WorldId(0)], &q, &CollisionWeights::NONE)
+            .unwrap();
+        assert!(
+            (ce1.self_clearance[0] - ge.self_clearance[0]).abs() < 1e-5
+                && (ce1.self_clearance[0] - ce2.self_clearance[0]).abs() < 1e-5,
+            "count={count}: bound gate clearance CPU scalar {} / SIMD {} vs GPU {}",
+            ce1.self_clearance[0],
+            ce2.self_clearance[0],
+            ge.self_clearance[0]
+        );
+    }
+}

@@ -33,8 +33,8 @@ const _: () = assert!(
 );
 /// Robots with at most this many pairs of links checked for self-collision get one block of
 /// generated code per pair, with every frame in private variables; more pairs place frames in
-/// `aux` and loop over the pairs buffer, so the code grows with links rather than pairs and avoids
-/// runtime-indexed private arrays.
+/// `aux` (or `wg_frames`) and loop over the pairs buffer, so the code grows with links rather
+/// than pairs.
 const UNROLLED_LINK_PAIRS: usize = 64;
 /// Floats stored per used link when frames live in `aux` or `wg_frames`: world bounding sphere
 /// center (3), the first two rotation columns (6; the third is their cross product), and
@@ -1110,7 +1110,7 @@ fn link_world_collision(
         }
     }
 
-    if frames_in_aux && pairs > 0 {
+    if pairs > 0 {
         w += r"
 struct SelfPair {
     cost: f32,
@@ -1119,46 +1119,36 @@ struct SelfPair {
     m: vec3<f32>,
     hit: bool,
 }
-
-// Self-collision between links `la_in` and `lb_in`, whose link bounding spheres cleared `gate`.
-// Tests the looser link's spatial clusters (when `HAS_CLUSTERS`) and spheres against the tighter
-// link's bounds (matching cpu.rs and lanes.rs) in the tighter link's local frame so inner spheres
-// need no transform and the accumulated wrench transforms back to world once. Returns force and
-// moment about the origin on `lb_in` (`la_in` takes `-f`, `-m`).
+";
+    }
+    if frames_in_aux && pairs > 0 {
+        w += r"
+// Self-collision between links `la` and `lb`, whose link bounding spheres cleared `gate` and which
+// `RobotBuffers` oriented with `links[la].bound.w >= links[lb].bound.w`. Tests `la`'s spatial
+// clusters (when `HAS_CLUSTERS`) and spheres against `lb`'s bounds (matching cpu.rs and lanes.rs)
+// in `lb`'s local frame so inner spheres need no transform and the accumulated wrench transforms
+// back to world once. Returns force and moment about the origin on `lb` (`la` takes `-f`, `-m`).
 fn self_pair_collision(
-    la_in: u32,
-    lb_in: u32,
-    ra_in: mat3x3<f32>,
-    pa_in: vec3<f32>,
-    rb_in: mat3x3<f32>,
-    pb_in: vec3<f32>,
+    la: u32,
+    lb: u32,
+    ra: mat3x3<f32>,
+    pa: vec3<f32>,
+    rb: mat3x3<f32>,
+    pb: vec3<f32>,
     gate: f32,
     w_self: f32,
     self_margin: f32,
     smin_in: f32,
     gradient: bool,
     clearance: bool,
+    x_sign: f32,
     lane: u32,
 ) -> SelfPair {
     var res = SelfPair(0.0, smin_in, vec3<f32>(0.0), vec3<f32>(0.0), false);
-    let swap = links[la_in].bound.w < links[lb_in].bound.w;
-    var la = la_in;
-    var lb = lb_in;
-    var ra = ra_in;
-    var pa = pa_in;
-    var rb = rb_in;
-    var pb = pb_in;
-    if (swap) {
-        la = lb_in;
-        lb = la_in;
-        ra = rb_in;
-        pa = pb_in;
-        rb = ra_in;
-        pb = pa_in;
-    }
     let rbt = transpose(rb);
     let r_rel = rbt * ra;
     let t_rel = rbt * (pa - pb);
+    let x_loc = x_sign * rbt[0];
     let first_a = links[la].first_sphere;
     let na = links[la].n_spheres;
     let buf_a = links[la].c0.w;
@@ -1170,109 +1160,145 @@ fn self_pair_collision(
     let need_cost = gradient || w_self > 0.0;
 ";
         if clustered {
-            w += r"    let first_b = links[lb].first_sphere;
+            let own = robot.links.len() - robot.attached.len();
+            let (single_own, total_own) =
+                robot
+                    .self_link_pairs
+                    .iter()
+                    .fold((0usize, 0usize), |(s, t), lp| {
+                        let (a, b) = (lp.a as usize, lp.b as usize);
+                        if a < own && b < own {
+                            let single =
+                                robot.cluster_ranges[a][1] == 1 && robot.cluster_ranges[b][1] == 1;
+                            (s + usize::from(single), t + 1)
+                        } else {
+                            (s, t)
+                        }
+                    });
+            // Stride outer spheres when at least three quarters of own-robot link pairs are
+            // single-cluster (saves 8x outer transforms on `duo_768` and `two_arms`, where only
+            // `base` splits into clusters), and inner spheres when more pairs involve multi-cluster
+            // links (`two_ur5e_1024`, dense Panda) so all lanes share the outer sphere-vs-cluster
+            // prune without Metal SIMDgroup divergence. Own-robot pairs only, so held objects never
+            // change the generated WGSL.
+            let stride_outer = single_own * 4 >= total_own * 3 && total_own > 0;
+            let (ia_loop, ib_loop) = if stride_outer {
+                (
+                    "for (var ia = a_start + lane; ia < a_end; ia += LANES)",
+                    "for (var ib = b_start; ib < b_end; ib++)",
+                )
+            } else {
+                (
+                    "for (var ia = a_start; ia < a_end; ia++)",
+                    "for (var ib = b_start + lane; ib < b_end; ib += LANES)",
+                )
+            };
+            let _ = write!(
+                w,
+                r"    let first_b = links[lb].first_sphere;
     let nb = links[lb].n_spheres;
-    let ba_loc = links[la].bound;
     let ca_info = pairs[2u * N_LINK_PAIRS + la];
     let cb_info = pairs[2u * N_LINK_PAIRS + lb];
     let nca = ca_info.y;
     let ncb = cb_info.y;
+    let single = nca == 1u && ncb == 1u;
     let a_step = select(CLUSTER_SIZE, na, nca == 1u);
     let b_step = select(CLUSTER_SIZE, nb, ncb == 1u);
-    for (var ca_i = 0u; ca_i < nca; ca_i++) {
-        var cl_a = ba_loc;
+    for (var ca_i = 0u; ca_i < nca; ca_i++) {{
+        var cl_a = vec4<f32>(0.0);
         var ca_c = vec3<f32>(0.0);
-        if (nca > 1u || ncb > 1u) {
+        if (!single) {{
             cl_a = spheres[ca_info.x + ca_i].c;
             ca_c = r_rel * cl_a.xyz + t_rel;
-        }
-        if (nca > 1u) {
-            if (clearance) {
+        }}
+        if (nca > 1u) {{
+            if (clearance) {{
                 let cut = select(res.smin + 1e-5, max(slack_gate, res.smin + 1e-5), need_cost);
-                if (length(ca_c - bb_loc.xyz) - cl_a.w - bb_loc.w > cut) {
+                if (length(ca_c - bb_loc.xyz) - cl_a.w - bb_loc.w > cut) {{
                     continue;
-                }
-            } else {
+                }}
+            }} else {{
                 let d_ab = ca_c - bb_loc.xyz;
                 let reach = slack_gate + cl_a.w + bb_loc.w;
-                if (dot(d_ab, d_ab) > reach * reach) {
+                if (dot(d_ab, d_ab) > reach * reach) {{
                     continue;
-                }
-            }
-        }
+                }}
+            }}
+        }}
         let a_start = first_a + ca_i * CLUSTER_SIZE;
         let a_end = min(a_start + a_step, first_a + na);
-        for (var cb_i = 0u; cb_i < ncb; cb_i++) {
+        for (var cb_i = 0u; cb_i < ncb; cb_i++) {{
             var cl_b = bb_loc;
-            if (ncb > 1u) {
+            if (ncb > 1u) {{
                 cl_b = spheres[cb_info.x + cb_i].c;
-                if (clearance) {
+                if (clearance) {{
                     let cut = select(res.smin + 1e-5, max(slack_gate, res.smin + 1e-5), need_cost);
-                    if (length(ca_c - cl_b.xyz) - cl_a.w - cl_b.w > cut) {
+                    if (length(ca_c - cl_b.xyz) - cl_a.w - cl_b.w > cut) {{
                         continue;
-                    }
-                } else {
+                    }}
+                }} else {{
                     let d_cc = ca_c - cl_b.xyz;
                     let reach = slack_gate + cl_a.w + cl_b.w;
-                    if (dot(d_cc, d_cc) > reach * reach) {
+                    if (dot(d_cc, d_cc) > reach * reach) {{
                         continue;
-                    }
-                }
-            }
+                    }}
+                }}
+            }}
             let b_start = first_b + cb_i * CLUSTER_SIZE;
             let b_end = min(b_start + b_step, first_b + nb);
-            for (var ia = a_start; ia < a_end; ia++) {
+            {ia_loop} {{
                 let sa = spheres[ia].c;
                 let ra_s = sa.w + buf_a;
                 let p_a = r_rel * sa.xyz + t_rel;
-                if (clearance) {
+                if (clearance) {{
                     let cut = select(res.smin + 1e-5, max(slack_gate, res.smin + 1e-5), need_cost);
-                    if (length(p_a - cl_b.xyz) - cl_b.w - ra_s > cut) {
+                    if (length(p_a - cl_b.xyz) - cl_b.w - ra_s > cut) {{
                         continue;
-                    }
-                } else {
+                    }}
+                }} else {{
                     let d_sb = p_a - cl_b.xyz;
                     let reach = slack_gate + cl_b.w + ra_s;
-                    if (dot(d_sb, d_sb) > reach * reach) {
+                    if (dot(d_sb, d_sb) > reach * reach) {{
                         continue;
-                    }
-                }
-                for (var ib = b_start + lane; ib < b_end; ib += LANES) {
+                    }}
+                }}
+                {ib_loop} {{
                     let sb = spheres[ib].c;
                     let rsum = ra_s + (sb.w + buf_b);
                     let diff = p_a - sb.xyz;
                     var dist = 0.0;
-                    if (clearance) {
+                    if (clearance) {{
                         dist = length(diff);
-                    } else {
+                    }} else {{
                         let thresh = self_margin + rsum + 1e-5;
                         let d2 = dot(diff, diff);
-                        if (thresh <= 0.0 || d2 >= thresh * thresh) {
+                        if (thresh <= 0.0 || d2 >= thresh * thresh) {{
                             continue;
-                        }
+                        }}
                         dist = sqrt(d2);
-                    }
+                    }}
                     let d = dist - rsum;
                     res.smin = min(res.smin, d);
                     let pen = self_margin - d;
-                    if (pen > 0.0) {
+                    if (pen > 0.0) {{
                         res.cost += w_self * pen * pen;
-                        if (gradient) {
-                            var u_loc = rbt[0];
-                            if (dist > 1e-9) {
+                        if (gradient) {{
+                            var u_loc = x_loc;
+                            if (dist > 1e-9) {{
                                 u_loc = diff / dist;
-                            }
+                            }}
                             let g_loc = 2.0 * w_self * pen * u_loc;
                             f_loc += g_loc;
                             m_loc += cross(sb.xyz, g_loc);
                             res.hit = true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-";
+                        }}
+                    }}
+                }}
+            }}
+        }}
+    }}
+"
+            );
         } else {
             w += r"    let first = links[lb].first_sphere;
     for (var ia = first_a; ia < first_a + na; ia++) {
@@ -1312,7 +1338,7 @@ fn self_pair_collision(
             if (pen > 0.0) {
                 res.cost += w_self * pen * pen;
                 if (gradient) {
-                    var u_loc = rbt[0];
+                    var u_loc = x_loc;
                     if (dist > 1e-9) {
                         u_loc = diff / dist;
                     }
@@ -1329,13 +1355,8 @@ fn self_pair_collision(
         w += r"    if (gradient && res.hit) {
         let f_b = rb * f_loc;
         let m_b = rb * m_loc + cross(pb, f_b);
-        if (swap) {
-            res.f = -f_b;
-            res.m = -m_b;
-        } else {
-            res.f = f_b;
-            res.m = m_b;
-        }
+        res.f = f_b;
+        res.m = m_b;
     }
     return res;
 }
@@ -1348,43 +1369,26 @@ fn self_pair_collision(
 // placements and bound tests on every lane while `LANES = 1` runs the same loop nest.
 fn self_pair_clearance(
     tile: u32,
-    la_in: u32,
-    lb_in: u32,
-    sa_slot: u32,
+    la: u32,
+    lb: u32,
     sb_slot: u32,
-    ra_in: mat3x3<f32>,
-    pa_in: vec3<f32>,
-    rb_in: mat3x3<f32>,
-    pb_in: vec3<f32>,
+    ra: mat3x3<f32>,
+    pa: vec3<f32>,
+    rb: mat3x3<f32>,
+    pb: vec3<f32>,
     gate: f32,
     w_self: f32,
     self_margin: f32,
     smin_in: f32,
     gradient: bool,
+    x_sign: f32,
     lane: u32,
 ) -> SelfPair {
     var res = SelfPair(0.0, smin_in, vec3<f32>(0.0), vec3<f32>(0.0), false);
-    let swap = links[la_in].bound.w < links[lb_in].bound.w;
-    var la = la_in;
-    var lb = lb_in;
-    var lb_slot = sb_slot;
-    var ra = ra_in;
-    var pa = pa_in;
-    var rb = rb_in;
-    var pb = pb_in;
-    if (swap) {
-        la = lb_in;
-        lb = la_in;
-        lb_slot = sa_slot;
-        ra = rb_in;
-        pa = pb_in;
-        rb = ra_in;
-        pb = pa_in;
-    }
     let rbt = transpose(rb);
     let r_rel = rbt * ra;
     let t_rel = rbt * (pa - pb);
-    let x_loc = rbt[0];
+    let x_loc = x_sign * rbt[0];
     let first = links[la].first_sphere;
     let first_b = links[lb].first_sphere;
     let nb = links[lb].n_spheres;
@@ -1432,26 +1436,119 @@ fn self_pair_clearance(
         var f_b = vec3<f32>(0.0);
         var m_b = vec3<f32>(0.0);
         if (LANES > 1u) {
-            let rb_h = frame_rot(tile, lb_slot);
-            let pb_h = frame_pos(tile, lb_slot);
+            let rb_h = frame_rot(tile, sb_slot);
+            let pb_h = frame_pos(tile, sb_slot);
             f_b = rb_h * f_loc;
             m_b = rb_h * m_loc + cross(pb_h, f_b);
         } else {
             f_b = rb * f_loc;
             m_b = rb * m_loc + cross(pb, f_b);
         }
-        if (swap) {
-            res.f = -f_b;
-            res.m = -m_b;
-        } else {
-            res.f = f_b;
-            res.m = m_b;
-        }
+        res.f = f_b;
+        res.m = m_b;
     }
     return res;
 }
 ";
         }
+    } else if pairs > 0 {
+        w += r"
+// Self-collision between links `la` and `lb` when frames live in registers, whose link bounding
+// spheres cleared `gate`. Transforms `la`'s spheres once into `lb`'s local frame with per-sphere
+// bound pruning and squared-distance rejection when `clearance` is false, striding the outer
+// sphere loop by `LANES`. Returns force and moment about the origin on `lb` (`la` takes `-f`,
+// `-m`).
+fn self_pair_reg(
+    la: u32,
+    lb: u32,
+    ra: mat3x3<f32>,
+    pa: vec3<f32>,
+    rb: mat3x3<f32>,
+    pb: vec3<f32>,
+    gate: f32,
+    w_self: f32,
+    self_margin: f32,
+    smin_in: f32,
+    gradient: bool,
+    clearance: bool,
+    x_sign: f32,
+    lane: u32,
+) -> SelfPair {
+    var res = SelfPair(0.0, smin_in, vec3<f32>(0.0), vec3<f32>(0.0), false);
+    let rbt = transpose(rb);
+    let r_rel = rbt * ra;
+    let t_rel = rbt * (pa - pb);
+    let x_loc = x_sign * vec3<f32>(rb[0].x, rb[1].x, rb[2].x);
+    let first = links[la].first_sphere;
+    let first_b = links[lb].first_sphere;
+    let nb = links[lb].n_spheres;
+    let buf_a = links[la].c0.w;
+    let buf_b = links[lb].c0.w;
+    let bb_loc = links[lb].bound;
+    var f_loc = vec3<f32>(0.0);
+    var m_loc = vec3<f32>(0.0);
+    let slack_gate = gate + 1e-5;
+    let need_cost = w_self != 0.0;
+    for (var ia = first + lane; ia < first + links[la].n_spheres; ia += LANES) {
+        let sa = spheres[ia].c;
+        let ra_s = sa.w + buf_a;
+        let p_a = r_rel * sa.xyz + t_rel;
+        if (clearance) {
+            let cut = select(res.smin + 1e-5, max(slack_gate, res.smin + 1e-5), need_cost);
+            if (length(p_a - bb_loc.xyz) - bb_loc.w - ra_s > cut) {
+                continue;
+            }
+        } else {
+            let d_sb = p_a - bb_loc.xyz;
+            let reach = slack_gate + bb_loc.w + ra_s;
+            if (dot(d_sb, d_sb) > reach * reach) {
+                continue;
+            }
+        }
+        for (var ib = first_b; ib < first_b + nb; ib++) {
+            let sb = spheres[ib].c;
+            let rsum = ra_s + (sb.w + buf_b);
+            let diff = p_a - sb.xyz;
+            var dist = 0.0;
+            if (clearance) {
+                dist = length(diff);
+            } else {
+                let thresh = self_margin + rsum + 1e-5;
+                let d2 = dot(diff, diff);
+                if (thresh <= 0.0 || d2 >= thresh * thresh) {
+                    continue;
+                }
+                dist = sqrt(d2);
+            }
+            let d = dist - rsum;
+            res.smin = min(res.smin, d);
+            if (!clearance || need_cost) {
+                let pen = self_margin - d;
+                if (pen > 0.0) {
+                    res.cost += w_self * pen * pen;
+                    if (gradient) {
+                        var u_loc = x_loc;
+                        if (dist > 1e-9) {
+                            u_loc = diff / dist;
+                        }
+                        let g_loc = 2.0 * w_self * pen * u_loc;
+                        f_loc += g_loc;
+                        m_loc += cross(sb.xyz, g_loc);
+                        res.hit = true;
+                    }
+                }
+            }
+        }
+    }
+    if (gradient && res.hit) {
+        let f_b = rb * f_loc;
+        let m_b = rb * m_loc + cross(pb, f_b);
+        res.f = f_b;
+        res.m = m_b;
+    }
+    return res;
+}
+";
     }
 
     // Track a 32-bit moving-joint mask only on clustered multi-hand robots so single-hand IK skips
@@ -1500,10 +1597,10 @@ fn collision(
         w += r"
 // Collision cost of the configuration last passed to fk(); with `gradient`, adds d(cost)/dq into
 // `grad`. Returns (cost, world clearance, self clearance). Callers pass `gradient` as a constant,
-// so the compiler drops the gradient work from cost-only kernels. Lane `lane` of LANES takes every
-// LANES-th sphere of a link and every LANES-th sphere pair of a pair of links: all lanes run the
-// same code on different spheres. Each returns its part; group_collision and group_grad combine
-// the lanes.
+// and `specialize_kernels` writes `clearance` in as a constant, so the compiler drops unused
+// branches from each kernel. Lane `lane` of LANES takes every LANES-th sphere of a link and every
+// LANES-th outer sphere of a pair of links: all lanes run the same code on different spheres.
+// Each returns its part; group_collision and group_grad combine the lanes.
 fn collision(
     cfg: u32,
     world: u32,
@@ -1512,6 +1609,7 @@ fn collision(
     margin: f32,
     self_margin: f32,
     gradient: bool,
+    clearance: bool,
     lane: u32,
 ) -> vec3<f32> {
     var cost = 0.0;
@@ -1840,8 +1938,38 @@ fn collision(
         w += "    // Likewise for link pairs whose bounding spheres are farther apart than the self margin.\n";
         w += "    let gate = max(self_margin, 0.0);\n";
         if !frames_in_aux {
-            for (l, lp) in robot.self_link_pairs.iter().enumerate() {
-                let (a, b) = (lp.a as usize, lp.b as usize);
+            let own = nl - robot.attached.len();
+            let mut paired = vec![false; nl];
+            for lp in &robot.self_link_pairs {
+                paired[lp.a as usize] = true;
+                paired[lp.b as usize] = true;
+            }
+            w += "    if (clearance || w_self != 0.0) {\n";
+            for (i, &used) in paired.iter().enumerate() {
+                if used {
+                    let _ = writeln!(
+                        w,
+                        "        let bl_{i} = links[{i}u].bound;\n        let bc_{i} = rot_{i} * bl_{i}.xyz + pos_{i};\n        let br_{i} = bl_{i}.w;"
+                    );
+                }
+            }
+            for lp in &robot.self_link_pairs {
+                let (a0, b0) = (lp.a as usize, lp.b as usize);
+                // Orient own-robot pairs so the outer strided loop takes the link with at least
+                // `SHARED_LANES` spheres (else more spheres, else the looser bound); pairs with an
+                // attached object keep their order so objects of any size share the same shader.
+                let swap = if a0 < own && b0 < own {
+                    let (na, nb) = (robot.sphere_ranges[a0][1], robot.sphere_ranges[b0][1]);
+                    if na < SHARED_LANES || nb < SHARED_LANES {
+                        na < nb
+                    } else {
+                        robot.link_bounds[a0][3] < robot.link_bounds[b0][3]
+                    }
+                } else {
+                    false
+                };
+                let (a, b) = if swap { (b0, a0) } else { (a0, b0) };
+                let x_sign = if swap { "-1.0" } else { "1.0" };
                 let common = links[a]
                     .chain
                     .iter()
@@ -1850,73 +1978,133 @@ fn collision(
                     .count();
                 let only_a = &links[a].chain[common..];
                 let only_b = &links[b].chain[common..];
-                let (need_a, need_b) = (!only_a.is_empty(), !only_b.is_empty());
-                let mut decls = String::new();
-                let mut accum = String::new();
                 let mut project = String::new();
-                if need_a || need_b {
-                    decls += "            var fb = vec3<f32>(0.0);\n";
-                    if need_a {
-                        decls += "            var ma = vec3<f32>(0.0);\n";
-                    }
-                    if need_b {
-                        decls += "            var mb = vec3<f32>(0.0);\n";
-                    }
-                    decls += "            var hit = false;\n";
-                    accum += "                        var u = vec3<f32>(1.0, 0.0, 0.0);\n";
-                    accum += "                        if (dist > 1e-9) {\n";
-                    accum += "                            u = diff / dist;\n";
-                    accum += "                        }\n";
-                    accum += "                        let g = 2.0 * w_self * pen * u;\n";
-                    accum += "                        fb += g;\n";
-                    if need_a {
-                        accum += "                        ma -= cross(ca, g);\n";
-                    }
-                    if need_b {
-                        accum += "                        mb += cross(cb, g);\n";
-                    }
-                    accum += "                        hit = true;\n";
-                    project += "            if (gradient && hit) {\n";
+                if !only_a.is_empty() || !only_b.is_empty() {
+                    project += "                if (gradient && sp.hit) {\n";
                     for &i in only_a {
-                        project_joint(&mut project, "                ", i, "-fb", "ma");
+                        project_joint(&mut project, "                    ", i, "-sp.f", "-sp.m");
                     }
                     for &i in only_b {
-                        project_joint(&mut project, "                ", i, "fb", "mb");
+                        project_joint(&mut project, "                    ", i, "sp.f", "sp.m");
                     }
-                    project += "            }\n";
+                    project += "                }\n";
                 }
+                // For small own-robot link pairs (<= 80 sphere pairs, e.g. Panda's 2–5-sphere
+                // links) in multi-lane stepping kernels (`!clearance && LANES > 1u`), a flat
+                // world-frame loop keeps all 8 lanes busy and avoids `self_pair_reg`'s 3x3
+                // relative-frame setup and register pressure on NVIDIA. Own-robot pairs only, so
+                // held objects never alter the WGSL; `clearance` keeps one path across lane counts.
+                let flat_branch = if a0 < own && b0 < own && lp.count <= 80 {
+                    let nb_c = robot.sphere_ranges[b][1];
+                    let total_c = lp.count;
+                    let (need_a, need_b) = (!only_a.is_empty(), !only_b.is_empty());
+                    let mut fproj = String::new();
+                    if need_a || need_b {
+                        fproj += "                    if (gradient && hit) {\n";
+                        for &i in only_a {
+                            project_joint(&mut fproj, "                        ", i, "-fb", "ma");
+                        }
+                        for &i in only_b {
+                            project_joint(&mut fproj, "                        ", i, "fb", "mb");
+                        }
+                        fproj += "                    }\n";
+                    }
+                    format!(
+                        r"                }} else if (!clearance && LANES > 1u) {{
+                    let first_a = links[{a}u].first_sphere;
+                    let buf_a = links[{a}u].c0.w;
+                    let first_b = links[{b}u].first_sphere;
+                    let buf_b = links[{b}u].c0.w;
+                    var fb = vec3<f32>(0.0);
+                    var ma = vec3<f32>(0.0);
+                    var mb = vec3<f32>(0.0);
+                    var hit = false;
+                    let p_iters = ({total_c}u + (LANES - 1u) - lane) / LANES;
+                    for (var pi = 0u; pi < p_iters; pi++) {{
+                        let p = lane + pi * LANES;
+                        let sa = spheres[first_a + p / {nb_c}u].c;
+                        let sb = spheres[first_b + p % {nb_c}u].c;
+                        let ca = rot_{a} * sa.xyz + pos_{a};
+                        let cb = rot_{b} * sb.xyz + pos_{b};
+                        let diff = ca - cb;
+                        let rsum = (sa.w + buf_a) + (sb.w + buf_b);
+                        let thresh = self_margin + rsum + 1e-5;
+                        let d2 = dot(diff, diff);
+                        if (thresh <= 0.0 || d2 >= thresh * thresh) {{
+                            continue;
+                        }}
+                        let dist = sqrt(d2);
+                        let pen = self_margin - (dist - rsum);
+                        if (pen > 0.0) {{
+                            cost += w_self * pen * pen;
+                            if (gradient) {{
+                                var u = vec3<f32>({x_sign}, 0.0, 0.0);
+                                if (dist > 1e-9) {{
+                                    u = diff / dist;
+                                }}
+                                let g = 2.0 * w_self * pen * u;
+                                fb += g;
+                                ma -= cross(ca, g);
+                                mb += cross(cb, g);
+                                hit = true;
+                            }}
+                        }}
+                    }}
+{fproj}"
+                    )
+                } else {
+                    String::new()
+                };
                 let _ = write!(
                     w,
-                    r"    {{
-        let ba = links[{a}u].bound;
-        let bb = links[{b}u].bound;
-        let gap = length(rot_{a} * ba.xyz + pos_{a} - rot_{b} * bb.xyz - pos_{b}) - ba.w - bb.w;
-        if (gap > gate) {{
-            smin = min(smin, gap);
-        }} else {{
-            let span = pairs[2u * {l}u + 1u];
-{decls}            for (var k = span.x + lane; k < span.x + span.y; k += LANES) {{
-                let pr = pairs[k];
-                let sa = spheres[pr.x];
-                let sb = spheres[pr.y];
-                let ca = rot_{a} * sa.c.xyz + pos_{a};
-                let cb = rot_{b} * sb.c.xyz + pos_{b};
-                let diff = ca - cb;
-                let dist = length(diff);
-                let d = dist - (sa.c.w + sa.self_buf) - (sb.c.w + sb.self_buf);
-                smin = min(smin, d);
-                let pen = self_margin - d;
-                if (pen > 0.0) {{
-                    cost += w_self * pen * pen;
-                    if (gradient) {{
-{accum}                    }}
+                    r"        {{
+            let dv = bc_{a0} - bc_{b0};
+            let bsum = br_{a0} + br_{b0};
+            var near = false;
+            if (clearance) {{
+                let gap = length(dv) - bsum;
+                if (gap > gate) {{
+                    smin = min(smin, gap);
+                }} else {{
+                    near = true;
                 }}
+            }} else {{
+                let reach = gate + bsum;
+                near = dot(dv, dv) <= reach * reach;
             }}
-{project}        }}
-    }}
+            if (near) {{
+                if (clearance && !gradient) {{
+                    // Single flat world-frame loop in `clearance_main`: a nested loop lets Metal
+                    // hoist/reassociate `ca` against `pos_b` differently between `LANES = 1` and
+                    // `LANES = 8` by 2 ULPs.
+                    let first_a = links[{a}u].first_sphere;
+                    let na = links[{a}u].n_spheres;
+                    let buf_a = links[{a}u].c0.w;
+                    let first_b = links[{b}u].first_sphere;
+                    let nb = links[{b}u].n_spheres;
+                    let buf_b = links[{b}u].c0.w;
+                    let total = na * nb;
+                    let p_iters = (total + (LANES - 1u) - lane) / LANES;
+                    for (var pi = 0u; pi < p_iters; pi++) {{
+                        let p = lane + pi * LANES;
+                        let sa = spheres[first_a + p / nb].c;
+                        let sb = spheres[first_b + p % nb].c;
+                        let ca = rot_{a} * sa.xyz + pos_{a};
+                        let cb = rot_{b} * sb.xyz + pos_{b};
+                        let d = length(ca - cb) - (sa.w + buf_a) - (sb.w + buf_b);
+                        smin = min(smin, d);
+                    }}
+{flat_branch}                }} else {{
+                    let sp = self_pair_reg({a}u, {b}u, rot_{a}, pos_{a}, rot_{b}, pos_{b}, gate, w_self, self_margin, smin, gradient, clearance, {x_sign}, lane);
+                    cost += sp.cost;
+                    smin = sp.smin;
+{project}                }}
+            }}
+        }}
 "
                 );
             }
+            w += "    }\n";
         } else {
             // Too many pairs to write out (or a multi-cluster link): world bounding centers are
             // read from `aux` or `wg_frames`, and full frames only when a pair's bounds clear the
@@ -1936,7 +2124,7 @@ fn collision(
             // unweighted, weighted within 1.2% on Metal and 1.3% slower on RADV at 8,192
             // (+0.012 ms), the same at 100,000.
             let skip_immobile = if use_move_mask {
-                "        if (partial_ik && (pairs[2u * l + 1u].x & moving_mask) == 0u) {\n            continue;\n        }\n"
+                "        if (partial_ik && (h1.x & moving_mask) == 0u) {\n            continue;\n        }\n"
             } else {
                 ""
             };
@@ -1944,7 +2132,7 @@ fn collision(
                 "        if (LANES > 1u && !HAS_CLUSTERS) {"
             } else {
                 r"        if (clearance) {
-            let sp = self_pair_clearance(tile, ab.x, ab.y, sa_slot, sb_slot, ra, pa, rb, pb, gate, w_self, self_margin, smin, gradient, lane);
+            let sp = self_pair_clearance(tile, ab.x, ab.y, sb_slot, ra, pa, rb, pb, gate, w_self, self_margin, smin, gradient, x_sign, lane);
             cost += sp.cost;
             smin = sp.smin;
             if (gradient && sp.hit) {
@@ -1956,11 +2144,13 @@ fn collision(
             let _ = write!(
                 w,
                 r"    for (var l = 0u; l < N_LINK_PAIRS; l++) {{
-{skip_immobile}        let ab = pairs[2u * l];
-        let sa_slot = links[ab.x].parent >> 16u;
-        let sb_slot = links[ab.y].parent >> 16u;
+        let h1 = pairs[2u * l + 1u];
+{skip_immobile}        let h0 = pairs[2u * l];
+        let sa_slot = h0.x >> 16u;
+        let swapped = (h0.y & 0x80000000u) != 0u;
+        let sb_slot = (h0.y >> 16u) & 0x7fffu;
         let dv = frame_bound(tile, sa_slot) - frame_bound(tile, sb_slot);
-        let bsum = links[ab.x].bound.w + links[ab.y].bound.w;
+        let bsum = bitcast<f32>(h1.y);
         if (clearance) {{
             let gap = length(dv) - bsum;
             if (gap > gate) {{
@@ -1973,12 +2163,14 @@ fn collision(
                 continue;
             }}
         }}
+        let ab = h0 & vec2<u32>(0xffffu);
+        let x_sign = select(1.0, -1.0, swapped);
         let ra = frame_rot(tile, sa_slot);
         let pa = frame_pos(tile, sa_slot);
         let rb = frame_rot(tile, sb_slot);
         let pb = frame_pos(tile, sb_slot);
 {clearance_branch}
-            let span = pairs[2u * l + 1u];
+            let span = pairs[2u * N_LINK_PAIRS + l];
             var fb = vec3<f32>(0.0);
             var ma = vec3<f32>(0.0);
             var mb = vec3<f32>(0.0);
@@ -1997,7 +2189,7 @@ fn collision(
                 if (pen > 0.0) {{
                     cost += w_self * pen * pen;
                     if (gradient) {{
-                        var u = vec3<f32>(1.0, 0.0, 0.0);
+                        var u = vec3<f32>(x_sign, 0.0, 0.0);
                         if (dist > 1e-9) {{
                             u = diff / dist;
                         }}
@@ -2014,7 +2206,7 @@ fn collision(
                 add_link_wrench(tile, ab.y, fb, mb);
             }}
         }} else {{
-            let sp = self_pair_collision(ab.x, ab.y, ra, pa, rb, pb, gate, w_self, self_margin, smin, gradient, clearance, lane);
+            let sp = self_pair_collision(ab.x, ab.y, ra, pa, rb, pb, gate, w_self, self_margin, smin, gradient, clearance, x_sign, lane);
             cost += sp.cost;
             smin = sp.smin;
             if (gradient && sp.hit) {{
@@ -2026,7 +2218,7 @@ fn collision(
 "
             );
         }
-    } else if frames_in_aux {
+    } else {
         w += "    _ = clearance;\n";
     }
     w += "    return vec3<f32>(cost, wmin, smin);\n}\n";
@@ -2692,6 +2884,30 @@ impl RobotBuffers {
             dof_mask(robot, &robot.links[a].chain[common..])
                 | dof_mask(robot, &robot.links[b].chain[common..])
         };
+        let frames_in_aux = uses_frames(robot);
+        // Orient each stored-frame link pair with the looser bounding sphere first so
+        // `self_pair_collision` and `self_pair_clearance` test the looser link against the
+        // tighter link's bounds without a per-pair branch.
+        let orient = |lp: &crate::robot::LinkPair| -> (u32, u32, bool) {
+            let (a, b) = (lp.a as usize, lp.b as usize);
+            if robot.link_bounds[a][3] < robot.link_bounds[b][3] {
+                (lp.b, lp.a, true)
+            } else {
+                (lp.a, lp.b, false)
+            }
+        };
+        let packed_header = |lp: &crate::robot::LinkPair| -> [[u32; 2]; 2] {
+            let (la, lb, swapped) = orient(lp);
+            let (a, b) = (la as usize, lb as usize);
+            let sa = u32::try_from(slot[a].expect("paired link has a frame slot"))
+                .expect("frame slot fits in u16");
+            let sb = u32::try_from(slot[b].expect("paired link has a frame slot"))
+                .expect("frame slot fits in u16");
+            assert!(sb < 0x8000, "frame slot fits in 15 bits");
+            let sb_packed = (sb << 16) | if swapped { 0x8000_0000 } else { 0 };
+            let bsum = (robot.link_bounds[a][3] + robot.link_bounds[b][3]).to_bits();
+            [[(sa << 16) | la, sb_packed | lb], [pair_mask(lp), bsum]]
+        };
         let gpu_pairs: Vec<[u32; 2]> = if clustered {
             gpu_spheres.extend(robot.link_clusters.iter().map(|&c| GpuSphere {
                 c,
@@ -2700,12 +2916,13 @@ impl RobotBuffers {
                 pad1: 0,
                 pad2: 0,
             }));
-            // Each link pair as `[a, b]` then `[pair_mask, 0]`, followed by each link's
+            // Each link pair as `[(sa_slot << 16) | la, (sb_slot << 16) | lb]` then
+            // `[pair_mask, bsum.to_bits()]`, followed by each link's
             // `[first_cluster_in_spheres, n_clusters]`. No flat sphere-pair table is uploaded.
             robot
                 .self_link_pairs
                 .iter()
-                .flat_map(|lp| [[lp.a, lp.b], [pair_mask(lp), 0]])
+                .flat_map(packed_header)
                 .chain(
                     robot
                         .cluster_ranges
@@ -2713,15 +2930,35 @@ impl RobotBuffers {
                         .map(|&[first, count]| [cluster_offset + first, count]),
                 )
                 .collect()
-        } else {
-            // Unrolled and single-cluster bare robots keep the small flat pair table.
-            let skip = 2 * robot.self_link_pairs.len() as u32;
+        } else if frames_in_aux {
+            // Single-cluster stored-frame robots use the same packed pair headers so the hot
+            // bounding-sphere rejection loop touches no `links[]` entries, followed by each pair's
+            // `[first, count]` into the flat sphere-pair table (oriented to match `(la, lb)`).
+            let skip = 3 * u32::try_from(robot.self_link_pairs.len())
+                .expect("link pair count fits in u32");
+            let flat = robot.self_link_pairs.iter().flat_map(|lp| {
+                let (_, _, swapped) = orient(lp);
+                let slice = &robot.self_pairs[lp.first as usize..(lp.first + lp.count) as usize];
+                slice
+                    .iter()
+                    .map(move |&[a, b]| if swapped { [b, a] } else { [a, b] })
+            });
             robot
                 .self_link_pairs
                 .iter()
-                .flat_map(|lp| [[lp.a, lp.b], [skip + lp.first, lp.count]])
-                .chain(robot.self_pairs.iter().copied())
+                .flat_map(packed_header)
+                .chain(
+                    robot
+                        .self_link_pairs
+                        .iter()
+                        .map(|lp| [skip + lp.first, lp.count]),
+                )
+                .chain(flat)
                 .collect()
+        } else {
+            // Unrolled robots walk each link's sphere range directly in `self_pair_reg` and do
+            // not read `pairs`.
+            Vec::new()
         };
         // Continuous joints are unbounded. Their limits go up as `world::FAR`, which no joint
         // reaches, not as infinities: a shader may assume its floats finite, and then `clamp`
@@ -2813,9 +3050,6 @@ fn kernels_staged(
 /// two alternated rounds; on an M3 Max (Metal) they moved under 1% either way. They can go into
 /// the shared text when those two runs read the same on RADV with them there.
 fn specialize_kernels(source: &str, frames_in_aux: bool, use_move_mask: bool) -> Cow<'_, str> {
-    if !frames_in_aux {
-        return Cow::Borrowed(source);
-    }
     let replace_exact = |s: &mut String, from: &str, to: &str, expected: usize| {
         let count = s.matches(from).count();
         assert_eq!(
@@ -2825,6 +3059,41 @@ fn specialize_kernels(source: &str, frames_in_aux: bool, use_move_mask: bool) ->
         *s = s.replace(from, to);
     };
     let mut s = source.to_owned();
+    if !frames_in_aux {
+        // Register-frame `collision` takes `clearance` after `gradient`, leaving `lead` and the
+        // `q`-loading loops untouched.
+        replace_exact(
+            &mut s,
+            "collision(cfg, world, P.w_world, P.w_self, P.margin, P.self_margin, true, lane);",
+            "collision(cfg, world, P.w_world, P.w_self, P.margin, P.self_margin, true, false, lane);",
+            1,
+        );
+        replace_exact(
+            &mut s,
+            "collision(at.x, item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, true, at.y);",
+            "collision(at.x, item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, true, true, at.y);",
+            1,
+        );
+        replace_exact(
+            &mut s,
+            "collision(at.x, item_world[item], 0.0, 0.0, 0.0, 0.0, false, at.y);",
+            "collision(at.x, item_world[item], 0.0, 0.0, 0.0, 0.0, false, true, at.y);",
+            1,
+        );
+        replace_exact(
+            &mut s,
+            "collision(at.x, item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, false, at.y);",
+            "collision(at.x, item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, false, false, at.y);",
+            2,
+        );
+        replace_exact(
+            &mut s,
+            "collision(cfg, item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, true, lane);",
+            "collision(cfg, item_world[item], P.w_world, P.w_self, P.margin, P.self_margin, true, false, lane);",
+            1,
+        );
+        return Cow::Owned(s);
+    }
     // IK's push skips the links and link pairs no moving joint moves (`ik_only`) by the mask
     // `set_move_mask` takes of `moving` once `load_goals` has cleared the joints held; only
     // clustered robots of several hands have it (`robot_wgsl`).
@@ -5341,11 +5610,38 @@ fn f() {
     fn kernel_loops_are_counted() {
         let one = ur5e();
         let two = two_ur5es();
+        let two_held = two
+            .attach(&crate::AttachedObject {
+                name: "ball".into(),
+                link: "left_tool0".into(),
+                shapes: vec![crate::Obstacle::sphere(Vec3::ZERO, 0.02)],
+                touch_links: vec![],
+                spheres: crate::SphereOptions::default(),
+                inertial: None,
+            })
+            .expect("the ball attaches");
+        let dense = Robot::load(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/ur5e/ur_description/urdf/ur5e.urdf"
+            ),
+            &crate::RobotOptions {
+                spheres: crate::SphereOptions {
+                    budget: Some(512),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("dense UR5e loads");
         let sources = [
             robot_wgsl(&one),
             robot_wgsl(&two),
             robot_wgsl_with(&two, /* wg_frames */ true),
+            robot_wgsl(&two_held),
+            robot_wgsl(&dense),
             include_str!("kernels.wgsl").to_owned(),
+            specialize_kernels(include_str!("kernels.wgsl"), false, false).into_owned(),
             specialize_kernels(include_str!("kernels.wgsl"), true, true).into_owned(),
             include_str!("grid.wgsl").to_owned(),
         ];
@@ -5354,7 +5650,7 @@ fn f() {
         type Names = [(&'static str, &'static [&'static str])];
         let joints: &[&str] = &["MAX_DOF", "P.n_dof"];
         let points: &Names = &[("tn", &["P.points"]), ("n", joints)];
-        let strided: [(&str, &Names); 8] = [
+        let strided: [(&str, &Names); 9] = [
             ("per_item", &[("per_item", &["path_samples()"])]),
             ("tn * n", points),
             ("(tn - 3u) * n", points),
@@ -5366,12 +5662,12 @@ fn f() {
             ),
             ("span.x + span.y", &[("span", &["pairs[#]"])]),
             (
+                "a_end",
+                &[("a_end", &["min(a_start + a_step, first_a + na)"])],
+            ),
+            (
                 "b_end",
-                &[
-                    ("b_end", &["min(b_start + b_step, first_b + nb)"]),
-                    ("first_b", &["links[#].first_sphere"]),
-                    ("nb", &["links[#].n_spheres"]),
-                ],
+                &[("b_end", &["min(b_start + b_step, first_b + nb)"])],
             ),
         ];
         let is_name = |c: char| c.is_alphanumeric() || c == '_';

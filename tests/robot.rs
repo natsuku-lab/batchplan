@@ -1860,6 +1860,236 @@ fn a_pair_ignored_for_overlapping_at_rest_is_reported_meeting() {
 }
 
 #[test]
+fn a_pair_that_only_touches_at_a_joint_limit_is_checked() {
+    // `carriage` slides along x in [0, 0.08] and meets `wall` (x in [0.10, 0.12]) only at its
+    // exact upper limit x = 0.08; `stop` stops 1 mm short at x = 0.079 and cannot meet `wall`.
+    let urdf = r#"<robot name="limit_contact">
+      <link name="base"/>
+      <link name="wall"><collision><geometry><box size="0.02 0.2 0.1"/></geometry></collision></link>
+      <joint name="wall" type="fixed"><parent link="base"/><child link="wall"/><origin xyz="0.11 0 0"/></joint>
+      <link name="carriage"><collision><geometry><box size="0.04 0.04 0.04"/></geometry></collision></link>
+      <joint name="carriage" type="prismatic"><parent link="base"/><child link="carriage"/>
+        <origin xyz="0 -0.05 0"/><axis xyz="1 0 0"/><limit lower="0" upper="0.08" effort="1" velocity="1"/></joint>
+      <link name="stop"><collision><geometry><box size="0.04 0.04 0.04"/></geometry></collision></link>
+      <joint name="stop" type="prismatic"><parent link="base"/><child link="stop"/>
+        <origin xyz="0 0.05 0"/><axis xyz="1 0 0"/><limit lower="0" upper="0.079" effort="1" velocity="1"/></joint>
+    </robot>"#;
+    let robot = Robot::from_urdf(urdf, &RobotOptions::default()).unwrap();
+    let model = robot.collision_model();
+    assert!(
+        !model.ignores("carriage", "wall"),
+        "a pair touching at its joint limit stays checked"
+    );
+    assert!(
+        model.ignores("stop", "wall"),
+        "a pair 1 mm apart at its joint limit is proven apart"
+    );
+    let zero = RobotOptions {
+        spheres: SphereOptions {
+            self_collision_samples: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let all = Robot::from_urdf(urdf, &zero).unwrap();
+    assert!(
+        !all.collision_model().ignores("carriage", "wall")
+            && !all.collision_model().ignores("stop", "wall"),
+        "zero effort keeps both the touching and the separated candidate"
+    );
+}
+
+#[test]
+fn multi_arm_robots_check_every_colliding_pair() {
+    // Two UR5e arms 1 m apart: six rare cross-arm colliding pairs stay checked.
+    let ur5e_arm = |prefix: &str, y: f32| Part {
+        path: common::asset(UR5E).into(),
+        prefix: prefix.into(),
+        base: Pose::new(Vec3::new(0.0, y, 0.0), Quat::IDENTITY),
+    };
+    let two_ur5e = Robot::assemble(
+        &[ur5e_arm("left_", 0.5), ur5e_arm("right_", -0.5)],
+        &RobotOptions {
+            ee_links: vec!["left_tool0".into(), "right_tool0".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (a, b) in [
+        ("left_base_link_inertia", "right_wrist_2_link"),
+        ("left_base_link_inertia", "right_wrist_3_link"),
+        ("left_wrist_2_link", "right_base_link_inertia"),
+        ("left_wrist_2_link", "right_shoulder_link"),
+        ("left_wrist_3_link", "right_shoulder_link"),
+        ("left_upper_arm_link", "right_upper_arm_link"),
+    ] {
+        assert!(
+            !two_ur5e.collision_model().ignores(a, b),
+            "two_ur5e must check colliding pair {a}/{b}"
+        );
+    }
+
+    // Two fitted Pandas 70 cm apart with fingers held open: eight rare cross-arm pairs stay
+    // checked.
+    let fingers = [("panda_finger_joint1", 0.04), ("panda_finger_joint2", 0.04)];
+    let fingers: HashMap<String, f32> = fingers.map(|(j, v)| (j.to_string(), v)).into();
+    let prefixed = |map: &HashMap<String, f32>| -> HashMap<String, f32> {
+        ["left_", "right_"]
+            .iter()
+            .flat_map(|p| map.iter().map(move |(j, v)| (format!("{p}{j}"), *v)))
+            .collect()
+    };
+    let panda_arm = |prefix: &str, y: f32| Part {
+        path: common::asset("franka/franka_panda.urdf").into(),
+        prefix: prefix.into(),
+        base: Pose::new(Vec3::new(0.0, y, 0.0), Quat::IDENTITY),
+    };
+    let two_pandas = Robot::assemble(
+        &[panda_arm("left_", 0.35), panda_arm("right_", -0.35)],
+        &RobotOptions {
+            ee_links: vec!["left_ee_link".into(), "right_ee_link".into()],
+            lock_joints: prefixed(&fingers),
+            default_q: prefixed(&common::panda_ready()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (a, b) in [
+        ("left_panda_link2", "right_panda_link4"),
+        ("left_panda_link7", "right_panda_leftfinger"),
+        ("left_panda_link7", "right_panda_rightfinger"),
+        ("left_panda_leftfinger", "right_panda_link7"),
+        ("left_panda_hand", "right_panda_leftfinger"),
+        ("left_panda_leftfinger", "right_panda_hand"),
+        ("left_panda_leftfinger", "right_panda_leftfinger"),
+        ("left_panda_leftfinger", "right_panda_rightfinger"),
+    ] {
+        assert!(
+            !two_pandas.collision_model().ignores(a, b),
+            "two_pandas must check colliding pair {a}/{b}"
+        );
+    }
+
+    // Dual-arm oracle MJCF (`duo.xml`) at default options: all 13 rare colliding pairs stay
+    // checked.
+    let qy = Quat::from_xyzw(0.0, 0.5f32.sqrt(), 0.0, 0.5f32.sqrt());
+    let ready = [
+        ("j1", 0.0f32),
+        ("j2", 30.0),
+        ("j3", 0.0),
+        ("j4", 90.0),
+        ("j5", 0.0),
+        ("j6", 60.0),
+        ("j7", 0.0),
+    ];
+    let mut duo_opts = RobotOptions {
+        spheres: SphereOptions {
+            budget: Some(768),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for side in ["left", "right"] {
+        duo_opts.ee_links.push(format!("{side}_grasp"));
+        duo_opts.frames.push(Frame::new(
+            format!("{side}_grasp"),
+            format!("{side}_tcp"),
+            Pose::new(Vec3::ZERO, qy),
+        ));
+        duo_opts.lock_joints.insert(format!("{side}_finger"), 0.04);
+        duo_opts
+            .lock_joints
+            .insert(format!("{side}_finger_mimic"), 0.04);
+        for (j, deg) in ready {
+            duo_opts
+                .default_q
+                .insert(format!("{side}_{j}"), deg.to_radians());
+        }
+        for pad in ["a", "b"] {
+            duo_opts
+                .sphere_tolerances
+                .insert(format!("{side}_finger_{pad}"), 0.003);
+        }
+    }
+    duo_opts.sphere_tolerances.insert("base".into(), 0.03);
+    let duo_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python/oracle/assets/duo.xml");
+    let duo = Robot::load(&duo_path, &duo_opts).unwrap();
+    for (a, b) in [
+        ("left_hand", "left_link1"),
+        ("right_hand", "right_link1"),
+        ("left_finger_a", "left_link1"),
+        ("right_finger_a", "right_link1"),
+        ("left_finger_a", "left_link2"),
+        ("left_finger_b", "left_link2"),
+        ("right_finger_a", "right_link2"),
+        ("right_finger_b", "right_link2"),
+        ("left_link4", "right_link2"),
+        ("left_link3", "right_link3"),
+        ("left_link7", "right_finger_a"),
+        ("left_finger_a", "right_finger_a"),
+        ("left_finger_b", "right_finger_a"),
+    ] {
+        assert!(
+            !duo.collision_model().ignores(a, b),
+            "duo must check colliding pair {a}/{b}"
+        );
+    }
+}
+
+#[test]
+fn separated_meshes_near_gjk_degeneracy_never_report_contact() {
+    // Qualification also examines explicitly disabled pairs when fitting retained them.
+    let so101 = Robot::load(
+        common::asset(SO101),
+        &RobotOptions {
+            srdf: Some(r#"<robot name="so101"><disable_collisions link1="moving_jaw_so101_v1_link" link2="wrist_link" reason="Never"/></robot>"#.into()),
+            spheres: SphereOptions {
+                budget: Some(700),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let q_so = so101.qualify(/* pair_meshes */ true).unwrap();
+    let jaw_wrist = q_so
+        .ignored
+        .iter()
+        .find(|p| p.links == ["moving_jaw_so101_v1_link", "wrist_link"])
+        .expect("qualification measures the listed jaw and wrist");
+    assert!(
+        matches!(jaw_wrist.meshes, Some(PairMeshes::Apart))
+            || matches!(jaw_wrist.meshes, Some(PairMeshes::Undecided { distance }) if distance.is_finite() && distance >= 0.005),
+        "the jaw and wrist stay at least 5 mm apart, got {:?}",
+        jaw_wrist.meshes
+    );
+
+    let gripper = load(GRIPPER);
+    let q_2f = gripper.qualify(/* pair_meshes */ true).unwrap();
+    for pair in [
+        [
+            "robotiq_85_left_finger_tip_link",
+            "robotiq_85_right_finger_tip_link",
+        ],
+        [
+            "robotiq_85_left_inner_knuckle_link",
+            "robotiq_85_right_finger_tip_link",
+        ],
+        [
+            "robotiq_85_left_finger_tip_link",
+            "robotiq_85_right_inner_knuckle_link",
+        ],
+    ] {
+        let found = q_2f
+            .ignored
+            .iter()
+            .find(|p| p.links == pair)
+            .unwrap_or_else(|| panic!("{pair:?} is ignored as apart"));
+        assert_eq!(found.meshes, Some(PairMeshes::Apart), "{pair:?}");
+    }
+}
+
+#[test]
 fn qualification_measures_how_the_spheres_fit_each_link() {
     let robot = load(SO101);
     let fitted = robot.qualify(/* pair_meshes */ false).unwrap();
@@ -3590,4 +3820,156 @@ fn inverse_dynamics_match_a_swinging_arm_with_a_slider() {
             );
         }
     }
+}
+
+#[test]
+fn small_cubes_touch_at_the_end_of_the_slide() {
+    let h = 1.0 / 4096.0;
+    let cube = format!(r#"<collision><geometry><box size="{h} {h} {h}"/></geometry></collision>"#);
+    let urdf = format!(
+        r#"<robot name="cubes"><link name="base"/>
+      <link name="stop">{cube}</link><link name="slide">{cube}</link>
+      <joint name="stop" type="fixed"><parent link="base"/><child link="stop"/>
+        <origin xyz="{} 0 0"/></joint>
+      <joint name="slide" type="prismatic"><parent link="base"/><child link="slide"/>
+        <axis xyz="1 0 0"/><limit lower="0" upper="{}" effort="1" velocity="1"/></joint></robot>"#,
+        4.0 * h,
+        3.0 * h
+    );
+    let robot = Robot::from_urdf(&urdf, &RobotOptions::default()).unwrap();
+    assert!(
+        !robot.collision_model().ignores("stop", "slide"),
+        "the cubes share a face at the upper limit"
+    );
+}
+
+#[test]
+fn a_continuous_driver_can_slide_a_follower_past_pi_metres() {
+    let cube = r#"<collision><geometry><box size="0.1 0.1 0.1"/></geometry></collision>"#;
+    let urdf = format!(
+        r#"<robot name="mimic"><link name="base"/><link name="wheel"/>
+      <joint name="wheel" type="continuous"><parent link="base"/><child link="wheel"/>
+        <axis xyz="0 0 1"/><limit effort="1" velocity="1"/></joint>
+      <link name="slide">{cube}</link><link name="stop">{cube}</link>
+      <joint name="slide" type="prismatic"><parent link="base"/><child link="slide"/>
+        <axis xyz="1 0 0"/><limit lower="-5" upper="5" effort="1" velocity="1"/>
+        <mimic joint="wheel" multiplier="1" offset="0"/></joint>
+      <joint name="stop" type="fixed"><parent link="base"/><child link="stop"/>
+        <origin xyz="4 0 0"/></joint></robot>"#
+    );
+    let robot = Robot::from_urdf(&urdf, &RobotOptions::default()).unwrap();
+    let q = [4.0];
+    assert!(
+        robot.within(&q),
+        "the continuous driver permits four radians"
+    );
+    assert_eq!(
+        robot.link_pose(&q, "slide"),
+        robot.link_pose(&q, "stop"),
+        "the cubes coincide"
+    );
+    assert!(
+        !robot.collision_model().ignores("slide", "stop"),
+        "a translational follower has no period"
+    );
+}
+
+#[test]
+fn a_nearly_one_to_one_follower_accumulates_phase() {
+    let urdf = r#"<robot name="phase"><link name="base"/><link name="wheel"/>
+      <joint name="wheel" type="continuous"><parent link="base"/><child link="wheel"/>
+        <axis xyz="0 0 1"/><limit effort="1" velocity="1"/></joint>
+      <link name="a"><collision><origin xyz="1 0 0"/><geometry><box size=".4 .4 .4"/></geometry></collision></link>
+      <joint name="a" type="fixed"><parent link="wheel"/><child link="a"/></joint>
+      <link name="b"><collision><origin xyz="-1 0 0"/><geometry><box size=".4 .4 .4"/></geometry></collision></link>
+      <joint name="b" type="continuous"><parent link="base"/><child link="b"/><axis xyz="0 0 1"/>
+        <limit effort="1" velocity="1"/><mimic joint="wheel" multiplier="1.0000009536743164" offset="0"/></joint>
+      </robot>"#;
+    let robot = Robot::from_urdf(urdf, &RobotOptions::default()).unwrap();
+    // At this exactly representable input the 3.125 radian mathematical phase gain rounds to 3 radians.
+    let q = [1_638_400.0 * 2.0];
+    let point = |link, offset| {
+        let p = robot.link_pose(&q, link).unwrap();
+        p.position + p.rotation * offset
+    };
+    assert!(
+        point("a", Vec3::X).distance(point("b", Vec3::NEG_X)) < 0.2,
+        "the inscribed balls of both boxes intersect"
+    );
+    assert!(
+        !robot.collision_model().ignores("a", "b"),
+        "the relative phase changes over turns"
+    );
+}
+
+#[test]
+fn a_cylinder_reaches_past_its_tessellated_facet() {
+    let angle = std::f32::consts::PI / 24.0;
+    let urdf = format!(
+        r#"<robot name="rim"><link name="base"/>
+      <link name="roller"><collision><origin rpy="0 0 {angle}"/>
+        <geometry><cylinder radius="1" length="0.1"/></geometry></collision></link>
+      <joint name="roller" type="fixed"><parent link="base"/><child link="roller"/></joint>
+      <link name="wall"><collision><geometry><box size=".02 .1 .1"/></geometry></collision></link>
+      <joint name="wall" type="prismatic"><parent link="base"/><child link="wall"/>
+        <origin xyz="1.509 0 0"/><axis xyz="-1 0 0"/>
+        <limit lower="0" upper=".5" effort="1" velocity="1"/></joint></robot>"#
+    );
+    let robot = Robot::from_urdf(&urdf, &RobotOptions::default()).unwrap();
+    let face = robot.link_pose(&[0.5], "wall").unwrap().position.x - 0.01;
+    assert!(
+        angle.cos() < face && face < 1.0,
+        "the wall crosses only the circular segment"
+    );
+    assert!(
+        !robot.collision_model().ignores("roller", "wall"),
+        "the analytic cylinder meets the wall"
+    );
+}
+
+#[test]
+fn a_slide_meets_only_in_a_thin_interior_interval() {
+    let side = 1.0 / 4096.0;
+    let at = 325.0 / 1024.0;
+    let cube = format!(
+        r#"<collision><geometry><box size="{side} {side} {side}"/></geometry></collision>"#
+    );
+    let urdf = format!(
+        r#"<robot name="interior"><link name="base"/><link name="wheel"/>
+      <joint name="wheel" type="continuous"><parent link="base"/><child link="wheel"/>
+        <axis xyz="0 0 1"/><limit effort="1" velocity="1"/></joint>
+      <link name="slide">{cube}</link><link name="target">{cube}</link>
+      <joint name="x" type="prismatic"><parent link="base"/><child link="slide"/>
+        <axis xyz="1 0 0"/><limit lower="-5" upper="5" effort="1" velocity="1"/>
+        <mimic joint="wheel"/></joint>
+      <joint name="y" type="prismatic"><parent link="base"/><child link="target"/>
+        <origin xyz="4 -{at} 0"/><axis xyz="0 1 0"/>
+        <limit lower="0" upper="1" effort="1" velocity="1"/></joint></robot>"#
+    );
+    let robot = Robot::from_urdf(&urdf, &RobotOptions::default()).unwrap();
+    let separation = |y| {
+        let q: Vec<_> = robot
+            .joint_names()
+            .iter()
+            .map(|joint| if joint == "y" { y } else { 4.0 })
+            .collect();
+        assert!(
+            robot.within(&q),
+            "the witness must lie inside both joint ranges"
+        );
+        let center = |link| robot.link_pose(&q, link).unwrap().position;
+        (center("slide") - center("target")).abs().max_element() - side
+    };
+    assert!(
+        separation(at) < 0.0,
+        "the cubes overlap at the interior witness"
+    );
+    assert!(
+        separation(at - 2.0 * side) > 0.0 && separation(at + 2.0 * side) > 0.0,
+        "only the target moves along y, so contact requires |y - at| <= side"
+    );
+    assert!(
+        !robot.collision_model().ignores("slide", "target"),
+        "the thin interior interval stays checked"
+    );
 }

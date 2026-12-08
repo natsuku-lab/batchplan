@@ -291,7 +291,7 @@ pub(crate) enum Geometry {
     },
     /// A mesh given inline (USD) rather than by file.
     #[cfg_attr(
-        not(feature = "usd"),
+        not(any(test, feature = "usd")),
         expect(dead_code, reason = "only the USD loader makes one")
     )]
     TriMesh(TriMesh),
@@ -349,6 +349,15 @@ impl Shape {
         self.placed(self.geometry.mesh()?)
     }
 
+    /// All original vertices of a shape declared convex, before the hull builder can drop a
+    /// shallow corner. Source triangles lie in the convex solid but may leave part of it empty.
+    pub(crate) fn hull_source(&self) -> Option<Result<TriMesh>> {
+        let Geometry::ConvexHull(inner) = &self.geometry else {
+            return None;
+        };
+        Some(inner.mesh().and_then(|mesh| self.placed(mesh)))
+    }
+
     /// [`Shape::mesh`], with a round shape cut into sectors fine enough that its mesh lies no
     /// farther than `error` inside it ([`Geometry::mesh_within`]).
     pub(crate) fn mesh_within(&self, error: f32) -> Result<TriMesh> {
@@ -389,6 +398,28 @@ impl Geometry {
     /// The geometry as an outward-facing triangle mesh in its own frame.
     pub(crate) fn mesh(&self) -> Result<TriMesh> {
         self.mesh_in(SECTORS)
+    }
+
+    /// Hausdorff error of the round primitive's inscribed mesh. Interpolating a meridian
+    /// chord, then a latitude chord, loses at most one circular sagitta each. The two triangles
+    /// between adjacent rings fill that planar trapezoid. Scaling the unit sphere to an
+    /// ellipsoid multiplies the error by at most the largest semi-axis.
+    pub(crate) fn mesh_error(&self) -> f64 {
+        let radius = match self {
+            Geometry::Cylinder { radius, .. } => f64::from(*radius),
+            Geometry::Sphere { radius } | Geometry::Capsule { radius, .. } => {
+                2.0 * f64::from(*radius)
+            }
+            Geometry::Ellipsoid { radii } => 2.0 * f64::from(radii.max_element()),
+            Geometry::Box { .. }
+            | Geometry::TriMesh(_)
+            | Geometry::Mesh { .. }
+            | Geometry::ConvexHull(_)
+            | Geometry::Plane => return 0.0,
+        };
+        radius
+            * (1.0 - (std::f64::consts::PI / f64::from(SECTORS)).cos()
+                + 16.0 * f64::from(f32::EPSILON))
     }
 
     /// [`Geometry::mesh`], with a cylinder, capsule or sphere cut into at least `SECTORS` sectors

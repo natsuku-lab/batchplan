@@ -1815,7 +1815,7 @@ class IgnoreReason:
 
     @final
     class NeverColliding(IgnoreReason):
-        """Their meshes never intersected in `samples` configurations drawn at random
+        """Their meshes were proven unable to meet over the joint limits within `samples` cells
         (`SphereOptions.self_collision_samples`).
         """
 
@@ -4595,7 +4595,9 @@ class SphereOptions:
         """
     @property
     def self_collision_samples(self) -> int:
-        """Random configurations used to find link pairs that never collide."""
+        """Per-pair cell budget for proving link pairs unable to meet over the joint limits (`0`
+        skips pair analysis). Any pair not proven apart stays checked.
+        """
     @override
     def __eq__(self, value: builtins.object, /) -> bool: ...
     __hash__: ClassVar[None]  # type: ignore[assignment]  # pyright: ignore[reportIncompatibleMethodOverride]

@@ -152,16 +152,6 @@ def reports(robot):
     return validate_mjcf.run(validate_mjcf.Pair(path, ee, lock))
 
 
-# Mismatches a robot shows for what the library does, each by its robot, check and kind: the
-# rest of that check must hold all the same.
-KNOWN = {
-    ("two arms", "self_collision", "never touched"): (
-        "pairs that never touched in the 10,000 configurations the fit samples are never "
-        "checked, and contacts between the arms as rare as a few in 20,000 configurations "
-        "escape them: MuJoCo has l_link4 in r_link7 and l_finger_b in r_hand up to 30 mm deep"
-    ),
-}
-
 CASES = [(robot, c.__name__) for robot in ROBOTS for c in validate_mjcf.CHECKS]
 
 
@@ -170,23 +160,7 @@ def test_robots_are_what_mujoco_compiles(robot, check):
     report = reports(robot)[check]
     if report.skipped:
         pytest.skip(report.skipped)
-    known = [
-        f for (r, c, kind) in KNOWN if (r, c) == (robot, check) for f in report.kinds.get(kind, [])
-    ]
-    unexplained = [f for f in report.failures if f not in known]
-    assert not unexplained, "\n".join([robot, *report.lines, *unexplained])
-
-
-@pytest.mark.parametrize(
-    ("robot", "check", "kind"),
-    [
-        pytest.param(*key, marks=pytest.mark.xfail(reason=why, strict=True))
-        for key, why in KNOWN.items()
-    ],
-)
-def test_known_defects_are_still_there(robot, check, kind):
-    report = reports(robot)[check]
-    assert not report.kinds.get(kind), "\n".join([robot, *report.lines, *report.kinds[kind]])
+    assert not report.failures, "\n".join([robot, *report.lines, *report.failures])
 
 
 def test_the_two_arms_exercise_every_check():

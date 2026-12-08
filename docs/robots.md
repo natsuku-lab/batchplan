@@ -94,7 +94,7 @@ More spheres fit tighter and cost check time. Two UR5e arms reach 31 mm past the
 A budget too small for the named links fails the load, giving the budget at which the robot fits as asked and the least that loads at all.
 
 - **Collision-model files.** `save` writes the spheres, self-collision buffers, ignored pairs and the joints locked while fitting as JSON (`to_json` and `from_json` without a file). Commit it, and tune it by hand if needed: the repository's Panda uses cuRobo's hand-tuned spheres (`assets/franka/panda_collision.json`).
-- **Self-collision pairs** follow MoveIt's setup assistant: adjacent links, pairs that overlap at the default configuration and pairs never seen touching over 10,000 random configurations go unchecked. `RobotOptions::srdf` adds an SRDF's disabled pairs, and an MJCF's `<contact><exclude>` pairs are added the same way.
+- **Self-collision pairs** drop adjacent links, pairs overlapping at rest, and pairs proven apart in geometry over joint limits (undecided pairs stay checked). `RobotOptions::srdf` and MJCF `<contact><exclude>` add disabled pairs.
 - **Mounted robots.** Links no joint moves are not checked against the world, so a robot standing on its table does not collide with it. A moving link that touches the table in every configuration, as the SO-101's shoulder, needs a touch: `world.add_always_touching(&robot)` adds one for each such link.
 
 Spheres against meshes, measured: [Spheres and meshes](benchmarks.md#spheres-and-meshes).
@@ -111,11 +111,10 @@ A robot that loads may still have spheres unfit to plan with. `robot.qualify(fal
 | `tips`, `finger_directions` | each hand's fingers mostly along +z of its frame (a one-jawed hand leans toward its jaw); another axis largest means grasps approach along it: add a turned frame |
 | `massless` | links with geometry and no mass, before keeping torque limits ([torque limits](planning.md#torque-limits)) |
 
-Pairs are ignored by rules that judge spheres and samples, as MoveIt and cuRobo do, and may be wrong. `robot.qualify(true)` (seconds for an arm) also says what each pair's meshes can do within the joint limits (`PairMeshes`): `Apart`, proved; `Meet { depth }`, they collide at least that deep and the robot's checks miss it; or `Undecided`. On the UR5e URDF, `base_link_inertia` and `upper_arm_link` are ignored for overlapping at rest and meet 6 to 11 mm deep (`a_pair_ignored_for_overlapping_at_rest_is_reported_meeting`). For a pair that meets:
+`OverlapAtDefault` (spheres) and caller lists may still omit pairs that meet; `NeverColliding` pairs are proven apart over joint limits. `robot.qualify(true)` (seconds for an arm) says what each ignored pair's meshes can do within the joint limits (`PairMeshes`): `Apart`, proved; `Meet { depth }`, they collide at least that deep and the robot's checks miss it; or `Undecided`. On the UR5e URDF, `base_link_inertia` and `upper_arm_link` are ignored for overlapping at rest and meet 6 to 11 mm deep (`a_pair_ignored_for_overlapping_at_rest_is_reported_meeting`). For a pair that meets:
 
 - `OverlapAtDefault`: more spheres for the two links (a larger budget, or tolerances for them) until they no longer overlap at rest;
-- `NeverColliding`: more `SphereOptions::self_collision_samples`;
-- either: load with `robot.collision_model()` less the pair in `self_collision_ignore`.
+- otherwise: load with `robot.collision_model()` less the pair in `self_collision_ignore`.
 
 A pair that a model, an SRDF or a description lists may meet on purpose, where its author judged the meshes overstate the links. Then check with `device.contacts` that the default configuration and the SRDF's named states touch nothing the world does not allow. For an MJCF robot, `scripts/validate_mjcf.py model.xml --ee <site> ... --lock <joint>=<value> ...` checks the loaded robot against MuJoCo (poses, joints and limits, excluded pairs, contacts, the spheres' cover, IK and plans); its header says how.
 
