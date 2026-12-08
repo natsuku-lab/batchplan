@@ -209,7 +209,14 @@ pub(crate) fn time_plans(
             .zip(&original)
             .map(|(&k, t)| {
                 t.as_ref().is_ok_and(|t| {
-                    fit::all_at_minimum(on.robot(), &requests[k].paths, t.duration())
+                    if !fit::all_at_minimum(on.robot(), &requests[k].paths, t.duration()) {
+                        return false;
+                    }
+                    let p = &problems[indexes[k] / result.seeds];
+                    let pins = held::pinned(&p.holding, &p.constraints);
+                    let region = (!pins.is_empty())
+                        .then(|| crate::constraint::Region::new(on.robot(), &pins));
+                    sweep::certify_region(on, worlds, p.world, t, region.as_ref()).is_ok()
                 })
             })
             .collect();
@@ -253,7 +260,8 @@ pub(crate) fn time_plans(
                 });
                 let chosen = match (answer, original) {
                     (Ok(c), Ok(t)) if c.trajectory.duration() <= t.duration() => Ok(c.trajectory),
-                    (_, Ok(t)) if !at_minimum && p.ongoing.is_none() => separate_clocks(
+                    (_, Ok(t)) if at_minimum => Ok(t),
+                    (_, Ok(t)) if p.ongoing.is_none() => separate_clocks(
                         on,
                         worlds,
                         p,
