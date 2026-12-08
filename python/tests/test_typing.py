@@ -48,6 +48,8 @@ def test_a_typed_program_plans_times_and_picks() -> None:
             raise AssertionError(f"the goal collides: {contacts}")
         case bp.PlanFailure.GoalUnreachable(hands=hands):
             raise AssertionError(f"the goal is out of reach: {hands}")
+        case bp.PlanFailure.MotionConflict(hand=hand, time=time, contacts=contacts):
+            raise AssertionError(f"hand {hand} collides at {time} s: {contacts}")
         case bp.PlanFailure.NoPath() | bp.PlanFailure.NoSpline() | bp.PlanFailure.OutOfTime():
             raise AssertionError(f"no plan: {answer}")
         case _:
