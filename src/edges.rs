@@ -73,6 +73,12 @@ impl Keep {
         self.apart * self.share(q)
     }
 
+    /// Both world and inter-link clearances `q` keeps, sharing one distance evaluation.
+    pub(crate) fn margins(&self, q: &[f32]) -> (f32, f32) {
+        let s = self.share(q);
+        (self.clearance * s, self.apart * s)
+    }
+
     /// How much of the clearances `q` keeps, by how far it is from the nearest end.
     fn share(&self, q: &[f32]) -> f32 {
         let nearest = self
@@ -419,19 +425,19 @@ fn answered_with<S: Simd, const HELD: bool>(
             // they were.
             let apart = query.keep.as_ref().is_some_and(|keep| keep.apart > 0.0);
             for (group, q) in query.edges.chunks(LANES * n).enumerate() {
-                let mut margin = [0.0; LANES];
-                if let Some(keep) = &query.keep {
-                    for (m, c) in margin.iter_mut().zip(q.chunks(n)) {
-                        *m = keep.margin(c);
-                    }
-                }
                 let region = query.region.as_deref();
                 let s = &mut scratch.lanes;
                 let keeps = match &query.keep {
                     Some(keep) if apart => {
-                        keeps_apart::<S, HELD>(simd, lanes, world, q, margin, keep, region, s)
+                        keeps_apart::<S, HELD>(simd, lanes, world, q, keep, region, s)
                     }
-                    _ => {
+                    keep => {
+                        let mut margin = [0.0; LANES];
+                        if let Some(keep) = keep {
+                            for (m, c) in margin.iter_mut().zip(q.chunks(n)) {
+                                *m = keep.margin(c);
+                            }
+                        }
                         let none = [0.0; LANES];
                         if HELD {
                             lanes.keeps_held_with::<S, false>(
@@ -523,16 +529,11 @@ pub(crate) fn state(a: &[f32], b: &[f32], m: usize, total: usize, out: &mut [f32
 // Max+ 395 at sixteen codegen units, and its other plans, and all at one codegen unit, from 1.4%
 // less to 1.6% longer, on a loaded machine; unmeasured on Apple silicon.
 #[inline(never)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the arguments of `keeps_with`, which it calls, and the keep it reads"
-)]
 fn keeps_apart<S: Simd, const HELD: bool>(
     simd: S,
     lanes: &Lanes,
     world: &CpuWorld,
     q: &[f32],
-    margin: [f32; LANES],
     keep: &Keep,
     region: Option<&Region>,
     s: &mut LaneScratch,
@@ -540,9 +541,10 @@ fn keeps_apart<S: Simd, const HELD: bool>(
     simd.vectorize(
         #[inline(always)]
         || {
+            let mut margin = [0.0; LANES];
             let mut apart = [0.0; LANES];
-            for (m, c) in apart.iter_mut().zip(q.chunks(lanes.dof())) {
-                *m = keep.apart_margin(c);
+            for ((m, a), c) in margin.iter_mut().zip(&mut apart).zip(q.chunks(lanes.dof())) {
+                (*m, *a) = keep.margins(c);
             }
             if HELD {
                 lanes.keeps_held_with::<S, true>(simd, world, q, margin, apart, region, s)
@@ -923,14 +925,48 @@ mod tests {
         );
         assert_eq!(asker.answers, [1, 1], "both edges must be collision-free");
 
-        let stationary_links: Vec<usize> = (0..robot.links.len())
-            .filter(|&i| robot.chain(i).all(|(_, dof)| held_mask[dof]))
+        let static_links: Vec<usize> = (0..robot.links.len())
+            .filter(|&i| robot.links[i].chain.is_empty())
             .collect();
-        let moving_links: Vec<usize> = (0..robot.links.len())
-            .filter(|i| !stationary_links.contains(i))
+        let stationary_links: Vec<usize> = (0..robot.links.len())
+            .filter(|&i| {
+                !robot.links[i].chain.is_empty() && robot.chain(i).all(|(_, dof)| held_mask[dof])
+            })
+            .collect();
+        let mut collision_link = vec![false; robot.links.len()];
+        for i in (0..robot.links.len()).rev() {
+            if robot.sphere_ranges[i][1] > 0 {
+                collision_link[i] = true;
+            }
+            if collision_link[i]
+                && let Some(p) = robot.links[i].parent
+            {
+                collision_link[p] = true;
+            }
+        }
+        let moving_collision_links: Vec<usize> = (0..robot.links.len())
+            .filter(|&i| {
+                !robot.links[i].chain.is_empty()
+                    && !stationary_links.contains(&i)
+                    && collision_link[i]
+            })
+            .collect();
+        let moving_region_only_links: Vec<usize> = (0..robot.links.len())
+            .filter(|&i| {
+                !robot.links[i].chain.is_empty()
+                    && !stationary_links.contains(&i)
+                    && !collision_link[i]
+            })
             .collect();
         let fk = scratch.lanes.fk_evals();
         let placed = scratch.lanes.placements();
+        for &link in &static_links {
+            assert_eq!(
+                fk[link], 0,
+                "static link {} should be precomputed once in scratch, got {} FK evals",
+                robot.links[link].name, fk[link]
+            );
+        }
         for &link in &stationary_links {
             assert_eq!(
                 fk[link], 1,
@@ -948,12 +984,19 @@ mod tests {
             stationary_links.iter().any(|&link| placed[link] == 1),
             "at least one stationary link must have had its spheres placed once by the nearby ball"
         );
-        for &link in &moving_links {
+        for &link in &moving_collision_links {
             assert!(
                 fk[link] >= 6,
-                "moving link {} should run FK on every pass, got {}",
+                "moving collision link {} should run FK on every pass, got {}",
                 robot.links[link].name,
                 fk[link]
+            );
+        }
+        for &link in &moving_region_only_links {
+            assert_eq!(
+                fk[link], 0,
+                "unconstrained query should skip dead-end link {}, got {} FK evals",
+                robot.links[link].name, fk[link]
             );
         }
 

@@ -12,6 +12,9 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 - Searches with held joints cache stationary link poses and stationary-pair collision checks within
   each query, producing identical plans faster on one-hand moves and multi-arm order legs.
+- Multi-chain robots (such as multi-arm cells and multi-finger hands) prune separated chains and
+  sub-chains using a conservative kinematic bound hierarchy in CPU collision checks, speeding up
+  many-arm planning and clearance queries with bit-identical plans.
 
 ## [0.19.0] - 2026-12-08
 

@@ -246,6 +246,42 @@ impl Prepared {
             radius: radius * 1.0001 + 1e-6,
         }
     }
+
+    /// A conservative world-frame axis-aligned bounding box around the obstacle (`(min, max)`),
+    /// padded slightly so a separated AABB test never rules out what the exact test would not.
+    fn aabb(&self) -> (Vec3, Vec3) {
+        let (center, extent) = match *self {
+            Prepared::Cuboid {
+                rot, center, half, ..
+            } => (
+                center,
+                rot.x_axis.abs() * half.x + rot.y_axis.abs() * half.y + rot.z_axis.abs() * half.z,
+            ),
+            Prepared::Sphere { center, radius } => (center, Vec3::splat(radius)),
+            Prepared::Cylinder {
+                rot,
+                center,
+                radius,
+                half_height,
+            } => {
+                let a = rot.z_axis;
+                let radial = Vec3::new(
+                    (1.0 - a.x * a.x).max(0.0).sqrt(),
+                    (1.0 - a.y * a.y).max(0.0).sqrt(),
+                    (1.0 - a.z * a.z).max(0.0).sqrt(),
+                );
+                (center, radial * radius + a.abs() * half_height)
+            }
+            Prepared::Capsule {
+                rot,
+                center,
+                radius,
+                half_length,
+            } => (center, rot.z_axis.abs() * half_length + Vec3::splat(radius)),
+        };
+        let pad = extent * 1.0001 + Vec3::splat(1e-5);
+        (center - pad, center + pad)
+    }
 }
 
 /// A sphere around an obstacle (`Prepared::bounding_sphere`).
@@ -284,6 +320,11 @@ pub(crate) struct CpuWorld {
         expect(dead_code, reason = "read by SIMD lanes under `plan`")
     )]
     pub(crate) bounds: Vec<BoundingSphere>,
+    #[cfg_attr(
+        not(feature = "plan"),
+        expect(dead_code, reason = "read by SIMD lanes under `plan`")
+    )]
+    pub(crate) aabbs: Vec<(Vec3, Vec3)>,
     pub(crate) grids: Vec<PlacedGrid>,
     pub(crate) runs: Vec<Run>,
     pub(crate) primitive_touch: LinkSets,
@@ -379,12 +420,14 @@ pub(crate) fn prepare(robot: &Robot, worlds: &[World]) -> Result<CpuWorlds> {
                 }
             }
             let bounds = primitives.iter().map(Prepared::bounding_sphere).collect();
+            let aabbs = primitives.iter().map(Prepared::aabb).collect();
             let touch = s
                 .touch_sets(robot, &held)
                 .map_err(|e| input!("world {i}: {e}"))?;
             Ok(CpuWorld {
                 primitives,
                 bounds,
+                aabbs,
                 grids,
                 runs,
                 primitive_touch: touch.of(&primitive_obstacles),

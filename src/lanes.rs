@@ -14,6 +14,8 @@
 // again (the `*_clustered`, `*_guarded` and `grids_*` passes, `edges::keeps_apart`) are not, each
 // for the reason its comment gives.
 
+use std::collections::BTreeMap;
+
 use fearless_simd::prelude::*;
 use fearless_simd::{Level, Simd, f32x8};
 use glam::{Mat3, Vec3};
@@ -101,6 +103,24 @@ impl<S: Simd> V3<S> {
             x: self.x * s,
             y: self.y * s,
             z: self.z * s,
+        }
+    }
+
+    #[inline(always)]
+    fn min(self, o: Self) -> Self {
+        Self {
+            x: self.x.min(o.x),
+            y: self.y.min(o.y),
+            z: self.z.min(o.z),
+        }
+    }
+
+    #[inline(always)]
+    fn max(self, o: Self) -> Self {
+        Self {
+            x: self.x.max(o.x),
+            y: self.y.max(o.y),
+            z: self.z.max(o.z),
         }
     }
 
@@ -212,12 +232,63 @@ impl<S: Simd> M3<S> {
     }
 }
 
+/// Local link translation classified by exact zero components so axis-aligned DH offsets avoid
+/// multiplying and adding zero terms in forward kinematics.
+#[derive(Clone, Copy, Debug)]
+enum Trans {
+    Zero,
+    X(f32),
+    Y(f32),
+    Z(f32),
+    Vec(Vec3),
+}
+
+impl Trans {
+    fn from_vec(v: Vec3) -> Self {
+        match (v.x == 0.0, v.y == 0.0, v.z == 0.0) {
+            (true, true, true) => Self::Zero,
+            (false, true, true) => Self::X(v.x),
+            (true, false, true) => Self::Y(v.y),
+            (true, true, false) => Self::Z(v.z),
+            _ => Self::Vec(v),
+        }
+    }
+
+    #[inline(always)]
+    fn as_vec(self) -> Vec3 {
+        match self {
+            Self::Zero => Vec3::ZERO,
+            Self::X(x) => Vec3::new(x, 0.0, 0.0),
+            Self::Y(y) => Vec3::new(0.0, y, 0.0),
+            Self::Z(z) => Vec3::new(0.0, 0.0, z),
+            Self::Vec(v) => v,
+        }
+    }
+
+    #[inline(always)]
+    fn add_rotated<S: Simd>(self, pr: &M3<S>, pp: V3<S>) -> V3<S> {
+        let simd = pp.x.simd;
+        match self {
+            Self::Zero => pp,
+            Self::X(x) => pr.0[0].scale(F::splat(simd, x)).add(pp),
+            Self::Y(y) => pr.0[1].scale(F::splat(simd, y)).add(pp),
+            Self::Z(z) => pr.0[2].scale(F::splat(simd, z)).add(pp),
+            Self::Vec(v) => pr.times(v).add(pp),
+        }
+    }
+}
+
 /// A link's joint, prepared for lanes.
 #[derive(Clone, Debug)]
 enum Joint {
     Fixed {
         rot: Mat3,
-        trans: Vec3,
+        trans: Trans,
+    },
+    /// Fixed joint whose local rotation is the exact identity matrix (`rot == Mat3::IDENTITY`),
+    /// copying the parent's rotation directly without a 3x3 matrix multiply.
+    FixedIdentity {
+        trans: Trans,
     },
     /// A revolute joint about its frame's z axis (`negative`: -z), as most robot descriptions
     /// write them: the rotation relative to the parent is `origin * Rz(angle)`, so the parent's
@@ -226,9 +297,11 @@ enum Joint {
     RevoluteZ {
         dof: usize,
         curve: [f32; 5],
-        trans: Vec3,
+        unit_curve: bool,
+        trans: Trans,
         origin: Mat3,
         negative: bool,
+        identity_origin: bool,
     },
     /// The rotation relative to the parent is `fixed + cos(angle) * cos + sin(angle) * sin`:
     /// Rodrigues' formula with the joint origin folded in.
@@ -253,7 +326,7 @@ enum Joint {
 impl Joint {
     fn dof(&self) -> Option<usize> {
         match *self {
-            Joint::Fixed { .. } => None,
+            Joint::Fixed { .. } | Joint::FixedIdentity { .. } => None,
             Joint::RevoluteZ { dof, .. }
             | Joint::Revolute { dof, .. }
             | Joint::Prismatic { dof, .. } => Some(dof),
@@ -265,6 +338,486 @@ impl Joint {
 struct LaneLink {
     parent: Option<usize>,
     joint: Joint,
+    /// Link-local bounding sphere centre when this link carries spheres (`None` otherwise), so
+    /// hierarchical poses can compute `s.bound[i]` while `(rot, pos)` are still in registers.
+    bound_center: Option<Vec3>,
+}
+
+/// Maximum collision links grouped into one kinematic leaf chain.
+const HIERARCHY_LEAF_MAX: usize = 2;
+/// Maximum leaves grouped into one mid-level sub-chain before the branch root.
+const HIERARCHY_MID_LEAVES: usize = 3;
+/// Minimum checked self-collision pairs required before building a kinematic bound hierarchy.
+const HIERARCHY_MIN_PAIRS: usize = 32;
+/// Minimum world primitives before using top-down AABB world pruning ahead of self checks.
+const HIERARCHY_WORLD_MIN_PRIMITIVES: usize = 4;
+
+/// Eight-lane world AABB stored contiguously so min and max share adjacent cache lines.
+#[derive(Clone, Copy)]
+#[repr(C, align(32))]
+struct LaneAabb {
+    min: [Stored; 3],
+    max: [Stored; 3],
+}
+
+const LANE_AABB_ZERO: LaneAabb = LaneAabb {
+    min: [STORED_ZERO; 3],
+    max: [STORED_ZERO; 3],
+};
+
+/// Scratch AABB buffers allocated only for robots with a kinematic bound hierarchy.
+struct HierarchyState {
+    leaves: Vec<LaneAabb>,
+    mids: Vec<LaneAabb>,
+    supers: Vec<LaneAabb>,
+}
+
+/// A pair of kinematic leaf groups whose link pairs sit contiguously in `pairs[pair_start..pair_end]`.
+#[derive(Clone, Copy, Debug)]
+struct LeafPair {
+    ga: usize,
+    gb: usize,
+    check_bound: bool,
+    pair_start: usize,
+    pair_end: usize,
+}
+
+/// A pair of mid-level sub-chain groups whose leaf pairs sit contiguously in
+/// `leaf_pairs[leaf_pair_start..leaf_pair_end]`.
+#[derive(Clone, Copy, Debug)]
+struct MidPair {
+    ma: usize,
+    mb: usize,
+    check_bound: bool,
+    leaf_pair_start: usize,
+    leaf_pair_end: usize,
+}
+
+/// A pair of kinematic branch (super) groups whose mid pairs sit contiguously in
+/// `mid_pairs[mid_pair_start..mid_pair_end]`.
+#[derive(Clone, Copy, Debug)]
+struct SuperPair {
+    sa: usize,
+    sb: usize,
+    check_bound: bool,
+    mid_pair_start: usize,
+    mid_pair_end: usize,
+}
+
+/// Three-level schedule of self-collision pairs grouped by `(SuperPair, MidPair, LeafPair)` with
+/// intra-branch, intra-mid and intra-leaf pairs ordered first.
+#[derive(Clone, Debug, Default)]
+struct PairSchedule {
+    super_pairs: Vec<SuperPair>,
+    mid_pairs: Vec<MidPair>,
+    leaf_pairs: Vec<LeafPair>,
+    pairs: Vec<(usize, usize, f32, f32)>,
+}
+
+impl PairSchedule {
+    /// Filters `self` into `out` keeping either active pairs (`keep_active == true`, at least one
+    /// link moving) or stationary-only pairs (`keep_active == false`). For stationary-only pairs,
+    /// bound gates are enabled only when both groups are completely stationary (so their cached
+    /// bounds are valid before moving links are posed).
+    fn filter_into(
+        &self,
+        link_moves: &[bool],
+        leaf_moves: &[bool],
+        mid_moves: &[bool],
+        super_moves: &[bool],
+        keep_active: bool,
+        out: &mut PairSchedule,
+    ) {
+        out.super_pairs.clear();
+        out.mid_pairs.clear();
+        out.leaf_pairs.clear();
+        out.pairs.clear();
+        for sp in &self.super_pairs {
+            let mp_start = out.mid_pairs.len();
+            for mp in &self.mid_pairs[sp.mid_pair_start..sp.mid_pair_end] {
+                let lp_start = out.leaf_pairs.len();
+                for lp in &self.leaf_pairs[mp.leaf_pair_start..mp.leaf_pair_end] {
+                    let p_start = out.pairs.len();
+                    for &pair in &self.pairs[lp.pair_start..lp.pair_end] {
+                        let active = link_moves[pair.0] || link_moves[pair.1];
+                        if active == keep_active {
+                            out.pairs.push(pair);
+                        }
+                    }
+                    let p_end = out.pairs.len();
+                    if p_end > p_start {
+                        let check_bound = lp.ga != lp.gb
+                            && (p_end - p_start) >= 2
+                            && (keep_active || (!leaf_moves[lp.ga] && !leaf_moves[lp.gb]));
+                        out.leaf_pairs.push(LeafPair {
+                            ga: lp.ga,
+                            gb: lp.gb,
+                            check_bound,
+                            pair_start: p_start,
+                            pair_end: p_end,
+                        });
+                    }
+                }
+                let lp_end = out.leaf_pairs.len();
+                if lp_end > lp_start {
+                    let check_bound = mp.ma != mp.mb
+                        && (lp_end - lp_start) >= 2
+                        && (keep_active || (!mid_moves[mp.ma] && !mid_moves[mp.mb]));
+                    out.mid_pairs.push(MidPair {
+                        ma: mp.ma,
+                        mb: mp.mb,
+                        check_bound,
+                        leaf_pair_start: lp_start,
+                        leaf_pair_end: lp_end,
+                    });
+                }
+            }
+            let mp_end = out.mid_pairs.len();
+            if mp_end > mp_start {
+                let check_bound = sp.sa != sp.sb
+                    && (mp_end - mp_start) >= 2
+                    && (keep_active || (!super_moves[sp.sa] && !super_moves[sp.sb]));
+                out.super_pairs.push(SuperPair {
+                    sa: sp.sa,
+                    sb: sp.sb,
+                    check_bound,
+                    mid_pair_start: mp_start,
+                    mid_pair_end: mp_end,
+                });
+            }
+        }
+    }
+}
+
+/// Three-level kinematic bound hierarchy (`Branch -> Mid -> Leaf`) derived at load from `Robot`'s
+/// kinematic tree: branching subtrees (arms, fingers, legs) split into leaves of up to
+/// `HIERARCHY_LEAF_MAX` links and mid-chains of up to `HIERARCHY_MID_LEAVES` leaves.
+/// Group AABBs are recomputed per configuration from placed link bounding spheres with
+/// conservative radius slack so separated groups skip all their link pairs without changing answers.
+#[derive(Clone, Debug)]
+struct PairHierarchy {
+    leaf_links: Vec<usize>,
+    leaves: Vec<(usize, usize)>,
+    mids: Vec<(usize, usize)>,
+    supers: Vec<(usize, usize)>,
+    all_supers: Vec<usize>,
+    /// World-checked links grouped by leaf (`leaf_world_ranges[g]` indexes into this slice, tip-first).
+    leaf_world_links: Vec<(usize, usize, usize, [f32; 4])>,
+    leaf_world_ranges: Vec<(usize, usize)>,
+    mid_has_world: Vec<bool>,
+    super_has_world: Vec<bool>,
+    /// Conservative padded link bounding-sphere radius (`r * 1.0001 + 1e-5`), indexed by link.
+    r_pad: Vec<f32>,
+    schedule: PairSchedule,
+}
+
+impl PairHierarchy {
+    fn build(
+        robot: &Robot,
+        pairs: &[(usize, usize, f32, f32)],
+        world_links: &[(usize, usize, usize, [f32; 4])],
+    ) -> Option<Self> {
+        if pairs.len() < HIERARCHY_MIN_PAIRS {
+            return None;
+        }
+        let nl = robot.links.len();
+        let mut in_hier = vec![false; nl];
+        for &(a, b, _, _) in pairs {
+            in_hier[a] = true;
+            in_hier[b] = true;
+        }
+        let mut world_entry = vec![None; nl];
+        for &entry in world_links {
+            in_hier[entry.0] = true;
+            world_entry[entry.0] = Some(entry);
+        }
+        let mut children = vec![vec![]; nl];
+        let mut roots = vec![];
+        for (i, link) in robot.links.iter().enumerate() {
+            match link.parent {
+                Some(p) => children[p].push(i),
+                None => roots.push(i),
+            }
+        }
+        let mut sub_count = vec![0usize; nl];
+        for i in (0..nl).rev() {
+            let mut c = usize::from(in_hier[i]);
+            for &ch in &children[i] {
+                c += sub_count[ch];
+            }
+            sub_count[i] = c;
+        }
+        let mut branches = vec![];
+        for r in roots {
+            if sub_count[r] > 0 {
+                let mut stem = vec![];
+                collect_branches(r, &children, &in_hier, &sub_count, &mut stem, &mut branches);
+            }
+        }
+        // Single-chain robots (one branch) stay on the flat pair loop with zero hierarchy cost.
+        if branches.len() < 2 {
+            return None;
+        }
+
+        let mut leaf_links = vec![];
+        let mut leaves = vec![];
+        let mut mids = vec![];
+        let mut supers = vec![];
+        let mut link_leaf = vec![usize::MAX; nl];
+        let mut leaf_mid = vec![];
+        let mut mid_super = vec![];
+        let mut leaf_world_links = vec![];
+        let mut leaf_world_ranges = vec![];
+        let mut mid_has_world = vec![];
+        let mut super_has_world = vec![];
+
+        for branch in &branches {
+            let s_idx = supers.len();
+            let mid_start = mids.len();
+            let leaf_start = leaves.len();
+            let n_leaves = branch.len().div_ceil(HIERARCHY_LEAF_MAX);
+            let base = branch.len() / n_leaves;
+            let rem = branch.len() % n_leaves;
+            let mut off = 0;
+            for k in 0..n_leaves {
+                let len = base + usize::from(k < rem);
+                let g_idx = leaves.len();
+                let start = leaf_links.len();
+                let w_start = leaf_world_links.len();
+                for &link in &branch[off..off + len] {
+                    link_leaf[link] = g_idx;
+                    leaf_links.push(link);
+                }
+                for &link in branch[off..off + len].iter().rev() {
+                    if let Some(entry) = world_entry[link] {
+                        leaf_world_links.push(entry);
+                    }
+                }
+                leaves.push((start, leaf_links.len()));
+                leaf_world_ranges.push((w_start, leaf_world_links.len()));
+                off += len;
+            }
+            let n_mids = n_leaves.div_ceil(HIERARCHY_MID_LEAVES);
+            let m_base = n_leaves / n_mids;
+            let m_rem = n_leaves % n_mids;
+            let mut l_off = leaf_start;
+            let mut s_world = false;
+            for mk in 0..n_mids {
+                let m_len = m_base + usize::from(mk < m_rem);
+                let m_idx = mids.len();
+                let mut m_world = false;
+                for &(w_start, w_end) in &leaf_world_ranges[l_off..l_off + m_len] {
+                    leaf_mid.push(m_idx);
+                    if w_start < w_end {
+                        m_world = true;
+                    }
+                }
+                mids.push((l_off, l_off + m_len));
+                mid_super.push(s_idx);
+                mid_has_world.push(m_world);
+                s_world |= m_world;
+                l_off += m_len;
+            }
+            supers.push((mid_start, mids.len()));
+            super_has_world.push(s_world);
+        }
+
+        // Bucket pairs by `(intra_super, sa, sb, intra_mid, ma, mb, intra_leaf, ga, gb)` so
+        // intra-branch, intra-mid and intra-leaf pairs run first, keeping `clearance` bounds tight
+        // before inter-branch checks (and `.rev()` in boolean `keeps` checks inter-branch first).
+        type BucketKey = (u8, usize, usize, u8, usize, usize, u8, usize, usize);
+        let mut buckets: BTreeMap<BucketKey, Vec<(usize, usize, f32, f32)>> = BTreeMap::new();
+        for &pair in pairs {
+            let (mut ga, mut gb) = (link_leaf[pair.0], link_leaf[pair.1]);
+            debug_assert!(
+                ga != usize::MAX && gb != usize::MAX,
+                "every link in pairs belongs to a hierarchy leaf"
+            );
+            let (mut ma, mut mb) = (leaf_mid[ga], leaf_mid[gb]);
+            let (mut sa, mut sb) = (mid_super[ma], mid_super[mb]);
+            if sa > sb || (sa == sb && (ma > mb || (ma == mb && ga > gb))) {
+                std::mem::swap(&mut sa, &mut sb);
+                std::mem::swap(&mut ma, &mut mb);
+                std::mem::swap(&mut ga, &mut gb);
+            }
+            let key = (
+                u8::from(sa != sb),
+                sa,
+                sb,
+                u8::from(ma != mb),
+                ma,
+                mb,
+                u8::from(ga != gb),
+                ga,
+                gb,
+            );
+            buckets.entry(key).or_default().push(pair);
+        }
+
+        let mut super_pairs = vec![];
+        let mut mid_pairs = vec![];
+        let mut leaf_pairs = vec![];
+        let mut packed = Vec::with_capacity(pairs.len());
+        let mut cur_super: Option<(usize, usize, usize)> = None;
+        let mut cur_mid: Option<(usize, usize, usize)> = None;
+        for ((_, sa, sb, _, ma, mb, _, ga, gb), mut group_pairs) in buckets {
+            let mid_changed = cur_mid.is_some_and(|(cma, cmb, _)| cma != ma || cmb != mb);
+            let super_changed = cur_super.is_some_and(|(csa, csb, _)| csa != sa || csb != sb);
+            if mid_changed || super_changed {
+                if let Some((cma, cmb, lp_start)) = cur_mid {
+                    let lp_end = leaf_pairs.len();
+                    mid_pairs.push(MidPair {
+                        ma: cma,
+                        mb: cmb,
+                        check_bound: cma != cmb && (lp_end - lp_start) >= 2,
+                        leaf_pair_start: lp_start,
+                        leaf_pair_end: lp_end,
+                    });
+                }
+                cur_mid = Some((ma, mb, leaf_pairs.len()));
+            } else if cur_mid.is_none() {
+                cur_mid = Some((ma, mb, leaf_pairs.len()));
+            }
+            if super_changed {
+                if let Some((csa, csb, mp_start)) = cur_super {
+                    let mp_end = mid_pairs.len();
+                    super_pairs.push(SuperPair {
+                        sa: csa,
+                        sb: csb,
+                        check_bound: csa != csb && (mp_end - mp_start) >= 2,
+                        mid_pair_start: mp_start,
+                        mid_pair_end: mp_end,
+                    });
+                }
+                cur_super = Some((sa, sb, mid_pairs.len()));
+            } else if cur_super.is_none() {
+                cur_super = Some((sa, sb, mid_pairs.len()));
+            }
+            let p_start = packed.len();
+            packed.append(&mut group_pairs);
+            let p_end = packed.len();
+            leaf_pairs.push(LeafPair {
+                ga,
+                gb,
+                check_bound: ga != gb && (p_end - p_start) >= 2,
+                pair_start: p_start,
+                pair_end: p_end,
+            });
+        }
+        if let Some((cma, cmb, lp_start)) = cur_mid {
+            let lp_end = leaf_pairs.len();
+            mid_pairs.push(MidPair {
+                ma: cma,
+                mb: cmb,
+                check_bound: cma != cmb && (lp_end - lp_start) >= 2,
+                leaf_pair_start: lp_start,
+                leaf_pair_end: lp_end,
+            });
+        }
+        if let Some((csa, csb, mp_start)) = cur_super {
+            let mp_end = mid_pairs.len();
+            super_pairs.push(SuperPair {
+                sa: csa,
+                sb: csb,
+                check_bound: csa != csb && (mp_end - mp_start) >= 2,
+                mid_pair_start: mp_start,
+                mid_pair_end: mp_end,
+            });
+        }
+        debug_assert_eq!(
+            packed.len(),
+            pairs.len(),
+            "schedule preserves every input pair"
+        );
+
+        let r_pad = robot
+            .link_bounds
+            .iter()
+            .map(|b| b[3] * 1.0001 + 1e-5)
+            .collect();
+        let all_supers = (0..supers.len()).collect();
+        Some(Self {
+            leaf_links,
+            leaves,
+            mids,
+            supers,
+            all_supers,
+            leaf_world_links,
+            leaf_world_ranges,
+            mid_has_world,
+            super_has_world,
+            r_pad,
+            schedule: PairSchedule {
+                super_pairs,
+                mid_pairs,
+                leaf_pairs,
+                pairs: packed,
+            },
+        })
+    }
+}
+
+/// Decomposes the kinematic tree of pair-participating links into top-level kinematic branches
+/// (e.g. arms, legs, fingers, and any shared stem above a branch split).
+fn collect_branches(
+    u: usize,
+    children: &[Vec<usize>],
+    in_pairs: &[bool],
+    sub_count: &[usize],
+    stem: &mut Vec<usize>,
+    branches: &mut Vec<Vec<usize>>,
+) {
+    let heavy_count = children[u].iter().filter(|&&c| sub_count[c] >= 2).count();
+    if in_pairs[u] {
+        stem.push(u);
+    }
+    if heavy_count >= 2 {
+        for &c in &children[u] {
+            if sub_count[c] == 1 {
+                collect_subtree_links(c, children, in_pairs, sub_count, stem);
+            }
+        }
+        if !stem.is_empty() {
+            branches.push(std::mem::take(stem));
+        }
+        for &c in &children[u] {
+            if sub_count[c] >= 2 {
+                let mut child_stem = vec![];
+                collect_branches(c, children, in_pairs, sub_count, &mut child_stem, branches);
+            }
+        }
+    } else {
+        let mut heavy = None;
+        for &c in &children[u] {
+            if sub_count[c] >= 2 {
+                heavy = Some(c);
+            } else if sub_count[c] == 1 {
+                collect_subtree_links(c, children, in_pairs, sub_count, stem);
+            }
+        }
+        if let Some(c) = heavy {
+            collect_branches(c, children, in_pairs, sub_count, stem, branches);
+        } else if !stem.is_empty() {
+            branches.push(std::mem::take(stem));
+        }
+    }
+}
+
+fn collect_subtree_links(
+    u: usize,
+    children: &[Vec<usize>],
+    in_pairs: &[bool],
+    sub_count: &[usize],
+    out: &mut Vec<usize>,
+) {
+    if in_pairs[u] {
+        out.push(u);
+    }
+    for &c in &children[u] {
+        if sub_count[c] > 0 {
+            collect_subtree_links(c, children, in_pairs, sub_count, out);
+        }
+    }
 }
 
 /// A robot prepared for lanes.
@@ -272,6 +825,18 @@ struct LaneLink {
 pub(crate) struct Lanes {
     dof: usize,
     links: Vec<LaneLink>,
+    /// Links whose ancestor chain has no actuated joints (`chain.is_empty()`): posed, bounded,
+    /// and placed once per scratch buffer and kept constant across calls.
+    static_links: Vec<usize>,
+    /// Per-link static mask (`static_mask[i]` is true iff link `i` is in `static_links`).
+    static_mask: Vec<bool>,
+    /// Dynamic links that hold collision spheres or are ancestors of links with spheres.
+    collision_links: Vec<usize>,
+    /// Dynamic links not needed for collision (e.g. tool sites): posed only when a region is active.
+    region_only_links: Vec<usize>,
+    /// Per-link collision-dependency mask (`collision_mask[i]` is true iff link `i` is needed for
+    /// collision checking).
+    collision_mask: Vec<bool>,
     /// Links checked against the world: each with its spheres `first..first + count` and its
     /// bounding sphere in its frame.
     world_links: Vec<(usize, usize, usize, [f32; 4])>,
@@ -287,6 +852,8 @@ pub(crate) struct Lanes {
     /// Unique link indices appearing in `pairs`, so self-collision populates their world bounding
     /// sphere centres once before looping over `pairs`.
     pair_links: Vec<usize>,
+    /// Kinematic bound hierarchy for multi-branch robots; `None` on single-chain robots.
+    hierarchy: Option<PairHierarchy>,
     /// Spatial sub-clusters per link (`[x, y, z, radius]` in link frame), indexed by
     /// `cluster_ranges`.
     clusters: Vec<[f32; 4]>,
@@ -320,6 +887,8 @@ struct LaneState {
     /// loaded.
     bound: Vec<[Stored; 3]>,
     bounded: Vec<bool>,
+    /// Per-leaf, per-mid and per-super conservative world AABBs (`None` when `hierarchy` is `None`).
+    hierarchy: Option<Box<HierarchyState>>,
     #[cfg(test)]
     fk_evals: Vec<usize>,
     #[cfg(test)]
@@ -328,6 +897,8 @@ struct LaneState {
     stationary_world_checks: usize,
     #[cfg(test)]
     stationary_pair_checks: usize,
+    #[cfg(test)]
+    link_pair_checks: usize,
 }
 
 /// Monotone finite margin bounds cached for a stationary held state: no real float can collide
@@ -355,14 +926,23 @@ struct HeldCache {
     held_q: Vec<u32>,
     moving_dofs: Vec<usize>,
     link_moves: Vec<bool>,
-    moving_links: Vec<usize>,
-    stationary_links: Vec<usize>,
+    moving_collision_links: Vec<usize>,
+    moving_region_links: Vec<usize>,
+    stationary_dynamic_links: Vec<usize>,
     moving_world_links: Vec<(usize, usize, usize, [f32; 4])>,
     stationary_world_links: Vec<(usize, usize, usize, [f32; 4])>,
     moving_pair_links: Vec<usize>,
     stationary_pair_links: Vec<usize>,
     active_pairs: Vec<(usize, usize, f32, f32)>,
     stationary_pairs: Vec<(usize, usize, f32, f32)>,
+    moving_leaves: Vec<usize>,
+    stationary_leaves: Vec<usize>,
+    moving_mids: Vec<usize>,
+    stationary_mids: Vec<usize>,
+    moving_supers: Vec<usize>,
+    stationary_supers: Vec<usize>,
+    active_schedule: PairSchedule,
+    stationary_schedule: PairSchedule,
     /// World index this cache's stationary-world thresholds apply to (`None` when uncached).
     world_key: Option<usize>,
     /// Largest finite world margin proven clear and smallest proven blocked.
@@ -383,16 +963,24 @@ impl HeldCache {
         }
         self.link_moves.clear();
         self.link_moves.resize(lanes.links.len(), false);
-        self.moving_links.clear();
-        self.stationary_links.clear();
+        self.moving_collision_links.clear();
+        self.moving_region_links.clear();
+        self.stationary_dynamic_links.clear();
         for (i, link) in lanes.links.iter().enumerate() {
             let moves = link.parent.is_some_and(|p| self.link_moves[p])
                 || link.joint.dof().is_some_and(|dof| !held[dof]);
             self.link_moves[i] = moves;
+            if lanes.static_mask[i] {
+                continue;
+            }
             if moves {
-                self.moving_links.push(i);
+                if lanes.collision_mask[i] {
+                    self.moving_collision_links.push(i);
+                } else {
+                    self.moving_region_links.push(i);
+                }
             } else {
-                self.stationary_links.push(i);
+                self.stationary_dynamic_links.push(i);
             }
         }
         self.moving_world_links.clear();
@@ -409,7 +997,7 @@ impl HeldCache {
         for &link in &lanes.pair_links {
             if self.link_moves[link] {
                 self.moving_pair_links.push(link);
-            } else {
+            } else if !lanes.static_mask[link] {
                 self.stationary_pair_links.push(link);
             }
         }
@@ -421,6 +1009,62 @@ impl HeldCache {
             } else {
                 self.stationary_pairs.push(pair);
             }
+        }
+        if let Some(hier) = &lanes.hierarchy {
+            self.moving_leaves.clear();
+            self.stationary_leaves.clear();
+            let mut leaf_moves = vec![false; hier.leaves.len()];
+            for (g, &(start, end)) in hier.leaves.iter().enumerate() {
+                let moves = hier.leaf_links[start..end]
+                    .iter()
+                    .any(|&l| self.link_moves[l]);
+                leaf_moves[g] = moves;
+                if moves {
+                    self.moving_leaves.push(g);
+                } else {
+                    self.stationary_leaves.push(g);
+                }
+            }
+            self.moving_mids.clear();
+            self.stationary_mids.clear();
+            let mut mid_moves = vec![false; hier.mids.len()];
+            for (m, &(start, end)) in hier.mids.iter().enumerate() {
+                let moves = leaf_moves[start..end].iter().any(|&mv| mv);
+                mid_moves[m] = moves;
+                if moves {
+                    self.moving_mids.push(m);
+                } else {
+                    self.stationary_mids.push(m);
+                }
+            }
+            self.moving_supers.clear();
+            self.stationary_supers.clear();
+            let mut super_moves = vec![false; hier.supers.len()];
+            for (s, &(start, end)) in hier.supers.iter().enumerate() {
+                let moves = mid_moves[start..end].iter().any(|&mv| mv);
+                super_moves[s] = moves;
+                if moves {
+                    self.moving_supers.push(s);
+                } else {
+                    self.stationary_supers.push(s);
+                }
+            }
+            hier.schedule.filter_into(
+                &self.link_moves,
+                &leaf_moves,
+                &mid_moves,
+                &super_moves,
+                /* keep_active */ true,
+                &mut self.active_schedule,
+            );
+            hier.schedule.filter_into(
+                &self.link_moves,
+                &leaf_moves,
+                &mid_moves,
+                &super_moves,
+                /* keep_active */ false,
+                &mut self.stationary_schedule,
+            );
         }
     }
 }
@@ -446,6 +1090,7 @@ impl LaneScratch {
         self.state.placements.fill(0);
         self.state.stationary_world_checks = 0;
         self.state.stationary_pair_checks = 0;
+        self.state.link_pair_checks = 0;
     }
 
     #[cfg(test)]
@@ -467,6 +1112,11 @@ impl LaneScratch {
     pub(crate) fn stationary_pair_checks(&self) -> usize {
         self.state.stationary_pair_checks
     }
+
+    #[cfg(test)]
+    pub(crate) fn link_pair_checks(&self) -> usize {
+        self.state.link_pair_checks
+    }
 }
 
 impl Lanes {
@@ -474,9 +1124,13 @@ impl Lanes {
         let links = robot
             .links
             .iter()
-            .map(|l| {
-                let (o, trans) = (l.origin.rot, l.origin.trans);
+            .enumerate()
+            .map(|(i, l)| {
+                let (o, trans_vec) = (l.origin.rot, l.origin.trans);
+                let identity_rot = o == Mat3::IDENTITY;
+                let trans = Trans::from_vec(trans_vec);
                 let joint = match l.joint {
+                    JointKind::Fixed if identity_rot => Joint::FixedIdentity { trans },
                     JointKind::Fixed => Joint::Fixed { rot: o, trans },
                     JointKind::Revolute {
                         dof,
@@ -486,9 +1140,11 @@ impl Lanes {
                         Joint::RevoluteZ {
                             dof,
                             curve: curve.0,
+                            unit_curve: curve.0 == [0.0, 1.0, 0.0, 0.0, 0.0],
                             trans,
                             origin: o,
                             negative: a.z < 0.0,
+                            identity_origin: identity_rot,
                         }
                     }
                     JointKind::Revolute {
@@ -505,7 +1161,7 @@ impl Lanes {
                         Joint::Revolute {
                             dof,
                             curve: curve.0,
-                            trans,
+                            trans: trans_vec,
                             fixed: o * outer,
                             cos: o * (Mat3::IDENTITY - outer),
                             sin: o * cross,
@@ -515,17 +1171,46 @@ impl Lanes {
                         dof,
                         curve: curve.0,
                         rot: o,
-                        trans,
+                        trans: trans_vec,
                         axis: o * axis,
                     },
                 };
+                let b = robot.link_bounds[i];
+                let bound_center =
+                    (robot.sphere_ranges[i][1] > 0).then_some(Vec3::new(b[0], b[1], b[2]));
                 LaneLink {
                     parent: l.parent,
                     joint,
+                    bound_center,
                 }
             })
             .collect();
-        let world_links = robot
+        let nl = robot.links.len();
+        let static_mask: Vec<bool> = robot.links.iter().map(|l| l.chain.is_empty()).collect();
+        let static_links: Vec<usize> = static_mask
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &is_static)| is_static.then_some(i))
+            .collect();
+        let mut collision_mask: Vec<bool> = robot
+            .sphere_ranges
+            .iter()
+            .map(|&[_, count]| count > 0)
+            .collect();
+        for i in (0..nl).rev() {
+            if collision_mask[i]
+                && let Some(p) = robot.links[i].parent
+            {
+                collision_mask[p] = true;
+            }
+        }
+        let collision_links: Vec<usize> = (0..nl)
+            .filter(|&i| !static_mask[i] && collision_mask[i])
+            .collect();
+        let region_only_links: Vec<usize> = (0..nl)
+            .filter(|&i| !static_mask[i] && !collision_mask[i])
+            .collect();
+        let world_links: Vec<_> = robot
             .sphere_ranges
             .iter()
             .enumerate()
@@ -562,8 +1247,9 @@ impl Lanes {
         let pair_links: Vec<usize> = seen_pair_link
             .into_iter()
             .enumerate()
-            .filter_map(|(i, used)| used.then_some(i))
+            .filter_map(|(i, used)| (used && !static_mask[i]).then_some(i))
             .collect();
+        let hierarchy = PairHierarchy::build(robot, &pairs, &world_links);
         let cluster_ranges: Vec<(usize, usize)> = robot
             .cluster_ranges
             .iter()
@@ -588,6 +1274,11 @@ impl Lanes {
         Self {
             dof: robot.dof(),
             links,
+            static_links,
+            static_mask,
+            collision_links,
+            region_only_links,
+            collision_mask,
             world_links,
             centers: robot.spheres.iter().map(|s| s.center).collect(),
             link_spheres: robot
@@ -603,6 +1294,7 @@ impl Lanes {
                 .collect(),
             pairs,
             pair_links,
+            hierarchy,
             clusters: robot.link_clusters.clone(),
             cluster_ranges,
             has_clusters: robot.has_clusters,
@@ -610,6 +1302,11 @@ impl Lanes {
             level: Level::new(),
             work,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_hierarchy(&self) -> bool {
+        self.hierarchy.is_some()
     }
 
     pub(crate) fn dof(&self) -> usize {
@@ -643,29 +1340,59 @@ impl Lanes {
             0
         };
         let cluster_links = if self.has_clusters { links } else { 0 };
+        let hierarchy = self.hierarchy.as_ref().map(|h| {
+            Box::new(HierarchyState {
+                leaves: vec![LANE_AABB_ZERO; h.leaves.len()],
+                mids: vec![LANE_AABB_ZERO; h.mids.len()],
+                supers: vec![LANE_AABB_ZERO; h.supers.len()],
+            })
+        });
         let zero = [STORED_ZERO; 3];
-        LaneScratch {
-            state: LaneState {
-                q: vec![STORED_ZERO; self.dof],
-                rot: vec![[zero; 3]; links],
-                pos: vec![zero; links],
-                centers: vec![zero; spheres],
-                placed: vec![false; links],
-                cluster_centers: vec![zero; clusters],
-                clusters_placed: vec![false; cluster_links],
-                cluster_spheres_placed: vec![false; clusters],
-                bound: vec![zero; links],
-                bounded: vec![false; links],
-                #[cfg(test)]
-                fk_evals: vec![0; links],
-                #[cfg(test)]
-                placements: vec![0; links],
-                #[cfg(test)]
-                stationary_world_checks: 0,
-                #[cfg(test)]
-                stationary_pair_checks: 0,
-            },
-            held: None,
+        let mut state = LaneState {
+            q: vec![STORED_ZERO; self.dof],
+            rot: vec![[zero; 3]; links],
+            pos: vec![zero; links],
+            centers: vec![zero; spheres],
+            placed: vec![false; links],
+            cluster_centers: vec![zero; clusters],
+            clusters_placed: vec![false; cluster_links],
+            cluster_spheres_placed: vec![false; clusters],
+            bound: vec![zero; links],
+            bounded: vec![false; links],
+            hierarchy,
+            #[cfg(test)]
+            fk_evals: vec![0; links],
+            #[cfg(test)]
+            placements: vec![0; links],
+            #[cfg(test)]
+            stationary_world_checks: 0,
+            #[cfg(test)]
+            stationary_pair_checks: 0,
+            #[cfg(test)]
+            link_pair_checks: 0,
+        };
+        // Precompute transforms, bounds, spheres and clusters once for static (`chain.is_empty()`)
+        // links at the active SIMD level so per-call FK and placement never revisit them.
+        fearless_simd::dispatch!(self.level, simd => {
+            self.init_static_links(simd, &mut state);
+        });
+        #[cfg(test)]
+        {
+            state.fk_evals.fill(0);
+            state.placements.fill(0);
+        }
+        LaneScratch { state, held: None }
+    }
+
+    #[inline(always)]
+    fn init_static_links<S: Simd>(&self, simd: S, s: &mut LaneState) {
+        for &i in &self.static_links {
+            self.pose_link::<S, false>(simd, i, s);
+            self.bound_center(simd, i, s);
+            self.place(simd, i, s);
+            if self.has_clusters {
+                self.place_clusters(simd, i, s);
+            }
         }
     }
 
@@ -747,36 +1474,57 @@ impl Lanes {
         }
     }
 
-    /// Forward kinematics for link `i` from its parent and `s.q`.
+    /// Forward kinematics for link `i` from its parent and `s.q`. When `BOUND` is true, also
+    /// computes `s.bound[i]` while `(rot, pos)` are still in registers so later checks avoid
+    /// reloading the link's rotation matrix from memory.
     #[inline(always)]
-    fn pose_link<S: Simd>(&self, simd: S, i: usize, s: &mut LaneState) {
+    fn pose_link<S: Simd, const BOUND: bool>(&self, simd: S, i: usize, s: &mut LaneState) {
         #[cfg(test)]
         {
             s.fk_evals[i] += 1;
         }
         let link = &self.links[i];
         let (rot, pos) = match link.joint {
-            Joint::Fixed { rot, trans } => match link.parent {
-                None => (M3::splat(simd, rot), V3::splat(simd, trans)),
+            Joint::FixedIdentity { trans } => match link.parent {
+                None => (
+                    M3::splat(simd, Mat3::IDENTITY),
+                    V3::splat(simd, trans.as_vec()),
+                ),
                 Some(p) => {
                     let (pr, pp) = (M3::load(simd, &s.rot[p]), V3::load(simd, &s.pos[p]));
-                    (pr.times_matrix(rot), pr.times(trans).add(pp))
+                    (pr, trans.add_rotated(&pr, pp))
+                }
+            },
+            Joint::Fixed { rot, trans } => match link.parent {
+                None => (M3::splat(simd, rot), V3::splat(simd, trans.as_vec())),
+                Some(p) => {
+                    let (pr, pp) = (M3::load(simd, &s.rot[p]), V3::load(simd, &s.pos[p]));
+                    (pr.times_matrix(rot), trans.add_rotated(&pr, pp))
                 }
             },
             Joint::RevoluteZ {
                 dof,
                 curve,
+                unit_curve,
                 trans,
                 origin,
                 negative,
+                identity_origin,
             } => {
-                let (sn, cs) = sin_cos(horner(&curve, load(simd, &s.q[dof])));
+                let raw = load(simd, &s.q[dof]);
+                let angle = if unit_curve { raw } else { horner(&curve, raw) };
+                let (sn, cs) = sin_cos(angle);
                 let sn = if negative { -sn } else { sn };
                 let (turned, pos) = match link.parent {
-                    None => (M3::splat(simd, origin), V3::splat(simd, trans)),
+                    None => (M3::splat(simd, origin), V3::splat(simd, trans.as_vec())),
                     Some(p) => {
                         let (pr, pp) = (M3::load(simd, &s.rot[p]), V3::load(simd, &s.pos[p]));
-                        (pr.times_matrix(origin), pr.times(trans).add(pp))
+                        let turned = if identity_origin {
+                            pr
+                        } else {
+                            pr.times_matrix(origin)
+                        };
+                        (turned, trans.add_rotated(&pr, pp))
                     }
                 };
                 let [a, b, c] = turned.0;
@@ -831,22 +1579,25 @@ impl Lanes {
         };
         s.rot[i] = rot.store();
         s.pos[i] = pos.store();
+        if BOUND && let Some(bc) = link.bound_center {
+            s.bound[i] = rot.times(bc).add(pos).store();
+        }
     }
 
     /// Loads up to eight configurations (`[k, dof]`) into lanes, repeating the last into unused
-    /// lanes, and runs forward kinematics; sphere centres follow per link (`place`).
+    /// lanes, and runs forward kinematics on dynamic links (`with_region` also poses non-collision
+    /// links such as tool sites); sphere centres follow per link (`place`).
     #[inline(always)]
-    fn pose<S: Simd>(&self, simd: S, q: &[f32], s: &mut LaneScratch) {
+    fn pose<S: Simd>(&self, simd: S, q: &[f32], with_region: bool, s: &mut LaneScratch) {
         if let Some(cache) = &mut s.held {
             cache.active = false;
         }
         let state = &mut s.state;
-        state.placed.fill(false);
+        state.placed.copy_from_slice(&self.static_mask);
         if self.has_clusters {
-            state.clusters_placed.fill(false);
+            state.clusters_placed.copy_from_slice(&self.static_mask);
             state.cluster_spheres_placed.fill(false);
         }
-        state.bounded.fill(false);
         let n = self.dof;
         let k = q.len() / n;
         debug_assert!(
@@ -854,11 +1605,39 @@ impl Lanes {
             "lanes load 1 to {LANES} whole configurations, not {} values for {n} joints",
             q.len()
         );
-        for j in 0..n {
-            state.q[j] = Stored(std::array::from_fn(|l| q[l.min(k - 1) * n + j]));
+        if k == LANES {
+            for j in 0..n {
+                state.q[j] = Stored([
+                    q[j],
+                    q[n + j],
+                    q[2 * n + j],
+                    q[3 * n + j],
+                    q[4 * n + j],
+                    q[5 * n + j],
+                    q[6 * n + j],
+                    q[7 * n + j],
+                ]);
+            }
+        } else {
+            for j in 0..n {
+                state.q[j] = Stored(std::array::from_fn(|l| q[l.min(k - 1) * n + j]));
+            }
         }
-        for i in 0..self.links.len() {
-            self.pose_link(simd, i, state);
+        if self.hierarchy.is_some() {
+            state.bounded.fill(true);
+            for &i in &self.collision_links {
+                self.pose_link::<S, true>(simd, i, state);
+            }
+        } else {
+            state.bounded.copy_from_slice(&self.static_mask);
+            for &i in &self.collision_links {
+                self.pose_link::<S, false>(simd, i, state);
+            }
+        }
+        if with_region {
+            for &i in &self.region_only_links {
+                self.pose_link::<S, false>(simd, i, state);
+            }
         }
     }
 
@@ -908,17 +1687,32 @@ impl Lanes {
                 state.q[j] = Stored([first_q[j]; LANES]);
             }
         }
-        state.placed.fill(false);
+        state.placed.copy_from_slice(&self.static_mask);
         if self.has_clusters {
-            state.clusters_placed.fill(false);
+            state.clusters_placed.copy_from_slice(&self.static_mask);
             state.cluster_spheres_placed.fill(false);
         }
-        state.bounded.fill(false);
-        for &i in &cache.stationary_links {
-            self.pose_link(simd, i, state);
-        }
-        for &link in &cache.stationary_pair_links {
-            self.bound_center(simd, link, state);
+        if let Some(hier) = &self.hierarchy {
+            state.bounded.fill(true);
+            for &i in &cache.stationary_dynamic_links {
+                self.pose_link::<S, true>(simd, i, state);
+            }
+            update_hierarchy_bounds_subset(
+                simd,
+                hier,
+                &cache.stationary_leaves,
+                &cache.stationary_mids,
+                &cache.stationary_supers,
+                state,
+            );
+        } else {
+            state.bounded.copy_from_slice(&self.static_mask);
+            for &i in &cache.stationary_dynamic_links {
+                self.pose_link::<S, false>(simd, i, state);
+            }
+            for &link in &cache.stationary_pair_links {
+                self.bound_center(simd, link, state);
+            }
         }
         cache.active = true;
         cache.apart_margins.reset();
@@ -927,9 +1721,16 @@ impl Lanes {
     }
 
     /// Loads only moving joints of `q` into `state.q` and runs forward kinematics only for moving
-    /// links, leaving stationary transforms, bounds and spheres cached in `state`.
+    /// dynamic links, leaving stationary transforms, bounds and spheres cached in `state`.
     #[inline(always)]
-    fn pose_moving<S: Simd>(&self, simd: S, q: &[f32], state: &mut LaneState, cache: &HeldCache) {
+    fn pose_moving<S: Simd>(
+        &self,
+        simd: S,
+        q: &[f32],
+        with_region: bool,
+        state: &mut LaneState,
+        cache: &HeldCache,
+    ) {
         let n = self.dof;
         let k = q.len() / n;
         debug_assert!(
@@ -937,9 +1738,11 @@ impl Lanes {
             "lanes load 1 to {LANES} whole configurations, not {} values for {n} joints",
             q.len()
         );
-        for &link in &cache.moving_links {
+        for &link in &cache.moving_collision_links {
             state.placed[link] = false;
-            state.bounded[link] = false;
+            if self.hierarchy.is_none() {
+                state.bounded[link] = false;
+            }
             if self.has_clusters {
                 state.clusters_placed[link] = false;
                 let (first, count) = self.cluster_ranges[link];
@@ -948,11 +1751,37 @@ impl Lanes {
                 }
             }
         }
-        for &j in &cache.moving_dofs {
-            state.q[j] = Stored(std::array::from_fn(|l| q[l.min(k - 1) * n + j]));
+        if k == LANES {
+            for &j in &cache.moving_dofs {
+                state.q[j] = Stored([
+                    q[j],
+                    q[n + j],
+                    q[2 * n + j],
+                    q[3 * n + j],
+                    q[4 * n + j],
+                    q[5 * n + j],
+                    q[6 * n + j],
+                    q[7 * n + j],
+                ]);
+            }
+        } else {
+            for &j in &cache.moving_dofs {
+                state.q[j] = Stored(std::array::from_fn(|l| q[l.min(k - 1) * n + j]));
+            }
         }
-        for &i in &cache.moving_links {
-            self.pose_link(simd, i, state);
+        if self.hierarchy.is_some() {
+            for &i in &cache.moving_collision_links {
+                self.pose_link::<S, true>(simd, i, state);
+            }
+        } else {
+            for &i in &cache.moving_collision_links {
+                self.pose_link::<S, false>(simd, i, state);
+            }
+        }
+        if with_region {
+            for &i in &cache.moving_region_links {
+                self.pose_link::<S, false>(simd, i, state);
+            }
         }
     }
 
@@ -967,10 +1796,9 @@ impl Lanes {
         out: &mut [[f32; 2]],
         s: &mut LaneScratch,
     ) {
-        self.pose(simd, q, s);
+        self.pose(simd, q, /* with_region */ false, s);
         let s = &mut s.state;
         let zero = F::splat(simd, 0.0);
-        let slack = F::splat(simd, 1e-5);
         let far = F::splat(simd, FAR);
         let mut wmin = far;
         if world.primitive_touch.has_guards() {
@@ -997,46 +1825,17 @@ impl Lanes {
         if !world.grids.is_empty() {
             wmin = wmin.min(self.grids_clearance(simd, world, s));
         }
-        let smin = if self.has_clusters {
+        let smin = if let Some(hier) = &self.hierarchy {
+            self.self_clearance_hierarchy(simd, hier, s)
+        } else if self.has_clusters {
             self.self_clearance_clustered(simd, s)
         } else {
             for &link in &self.pair_links {
                 self.bound_center(simd, link, s);
             }
             let mut smin = far;
-            for &(a, b, rsum, _) in &self.pairs {
-                let ca = V3::load(simd, &s.bound[a]);
-                let cb = V3::load(simd, &s.bound[b]);
-                let gap = ca.sub(cb).length() - rsum;
-                let near = gap.simd_le(zero);
-                if !near.any_true() {
-                    smin = smin.min(gap);
-                    continue;
-                }
-                let bb_r = self.bounds[b][3];
-                self.place(simd, a, s);
-                let (first_a, end_a) = self.link_spheres[a];
-                let (first_b, end_b) = self.link_spheres[b];
-                let mut placed_b = s.placed[b];
-                let mut pair_min = far;
-                for i in first_a..end_a {
-                    let ci = V3::load(simd, &s.centers[i]);
-                    let ri = self.self_radius[i];
-                    let s_gap = ci.sub(cb).length() - (ri + bb_r);
-                    let cut = smin.min(pair_min) + slack;
-                    if !(near & s_gap.simd_le(cut)).any_true() {
-                        continue;
-                    }
-                    if !placed_b {
-                        self.place(simd, b, s);
-                        placed_b = true;
-                    }
-                    for j in first_b..end_b {
-                        let d = ci.sub(V3::load(simd, &s.centers[j]));
-                        pair_min = pair_min.min(d.length() - (ri + self.self_radius[j]));
-                    }
-                }
-                smin = smin.min(near.select(pair_min, gap));
+            for &pair in &self.pairs {
+                smin = self.link_pair_clearance(simd, pair, smin, s);
             }
             smin
         };
@@ -1114,7 +1913,45 @@ impl Lanes {
         region: Option<&Region>,
         s: &mut LaneScratch,
     ) -> bool {
-        self.pose(simd, q, s);
+        self.pose(simd, q, region.is_some(), s);
+        if let Some(region) = region
+            && !inside(simd, region, &s.state)
+        {
+            return false;
+        }
+        if let Some(hier) = &self.hierarchy {
+            if world.primitives.len() >= HIERARCHY_WORLD_MIN_PRIMITIVES
+                && !world.primitive_touch.has_guards()
+            {
+                return self.check_hierarchy_world::<S, APART>(
+                    simd,
+                    hier,
+                    world,
+                    &self.world_links,
+                    &hier.all_supers,
+                    None,
+                    &hier.schedule,
+                    margin,
+                    apart,
+                    &mut s.state,
+                );
+            }
+            if !self.world_links.is_empty()
+                && !self.world_keep(
+                    simd,
+                    world,
+                    &self.world_links,
+                    F::simd_from(simd, margin),
+                    &mut s.state,
+                )
+            {
+                return false;
+            }
+            if !hier.schedule.pairs.is_empty() {
+                return self.self_keeps_hierarchy_all::<S, APART>(simd, hier, apart, &mut s.state);
+            }
+            return true;
+        }
         self.check_active::<S, APART>(
             simd,
             world,
@@ -1123,7 +1960,6 @@ impl Lanes {
             &self.pairs,
             margin,
             apart,
-            region,
             &mut s.state,
         )
     }
@@ -1210,13 +2046,26 @@ impl Lanes {
                 {
                     state.stationary_pair_checks += 1;
                 }
-                let clear = self.pairs_keep::<S, APART>(
-                    simd,
-                    &[],
-                    &cache.stationary_pairs,
-                    F::splat(simd, a_max),
-                    state,
-                );
+                let clear = if let Some(hier) = &self.hierarchy {
+                    self.self_keeps_hierarchy_subset::<S, APART>(
+                        simd,
+                        hier,
+                        &[],
+                        &[],
+                        &[],
+                        &cache.stationary_schedule,
+                        [a_max; LANES],
+                        state,
+                    )
+                } else {
+                    self.pairs_keep::<S, APART>(
+                        simd,
+                        &[],
+                        &cache.stationary_pairs,
+                        F::splat(simd, a_max),
+                        state,
+                    )
+                };
                 if !clear {
                     cache.apart_margins.blocked_at = Some(
                         cache
@@ -1230,7 +2079,56 @@ impl Lanes {
                     Some(cache.apart_margins.clear_at.map_or(a_max, |c| c.max(a_max)));
             }
         }
-        self.pose_moving(simd, q, state, cache);
+        self.pose_moving(simd, q, region.is_some(), state, cache);
+        if let Some(region) = region
+            && !inside(simd, region, state)
+        {
+            return false;
+        }
+        if let Some(hier) = &self.hierarchy {
+            if world.primitives.len() >= HIERARCHY_WORLD_MIN_PRIMITIVES
+                && !world.primitive_touch.has_guards()
+            {
+                return self.check_hierarchy_world_subset::<S, APART>(
+                    simd,
+                    hier,
+                    world,
+                    &cache.moving_world_links,
+                    &cache.moving_leaves,
+                    &cache.moving_mids,
+                    &cache.moving_supers,
+                    &cache.link_moves,
+                    &cache.active_schedule,
+                    margin,
+                    apart,
+                    state,
+                );
+            }
+            if !cache.moving_world_links.is_empty()
+                && !self.world_keep(
+                    simd,
+                    world,
+                    &cache.moving_world_links,
+                    F::simd_from(simd, margin),
+                    state,
+                )
+            {
+                return false;
+            }
+            if !cache.active_schedule.pairs.is_empty() {
+                return self.self_keeps_hierarchy_subset::<S, APART>(
+                    simd,
+                    hier,
+                    &cache.moving_leaves,
+                    &cache.moving_mids,
+                    &cache.moving_supers,
+                    &cache.active_schedule,
+                    apart,
+                    state,
+                );
+            }
+            return true;
+        }
         self.check_active::<S, APART>(
             simd,
             world,
@@ -1239,12 +2137,11 @@ impl Lanes {
             &cache.active_pairs,
             margin,
             apart,
-            region,
             state,
         )
     }
 
-    /// Region, world and self-collision check sequence shared by whole-robot and held-joint calls.
+    /// World and self-collision check sequence shared by whole-robot and held-joint flat calls.
     #[inline(always)]
     #[expect(
         clippy::too_many_arguments,
@@ -1259,14 +2156,8 @@ impl Lanes {
         pairs: &[(usize, usize, f32, f32)],
         margin: [f32; LANES],
         apart: [f32; LANES],
-        region: Option<&Region>,
         s: &mut LaneState,
     ) -> bool {
-        if let Some(region) = region
-            && !inside(simd, region, s)
-        {
-            return false;
-        }
         if !world_links.is_empty() {
             let margin = F::simd_from(simd, margin);
             if !self.world_keep(simd, world, world_links, margin, s) {
@@ -1348,30 +2239,120 @@ impl Lanes {
         for &link in pair_links {
             self.bound_center(simd, link, s);
         }
+        for &pair in pairs {
+            if !self.link_pair_keeps::<S, APART>(simd, pair, apart, s) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Single-link-pair self-collision check (unclustered links).
+    #[inline(always)]
+    fn link_pair_keeps<S: Simd, const APART: bool>(
+        &self,
+        simd: S,
+        (a, b, reach, reach_sq): (usize, usize, f32, f32),
+        apart: F<S>,
+        s: &mut LaneState,
+    ) -> bool {
+        #[cfg(test)]
+        {
+            s.link_pair_checks += 1;
+        }
+        let (ca, cb) = (V3::load(simd, &s.bound[a]), V3::load(simd, &s.bound[b]));
+        let gap = ca.sub(cb).length_squared();
+        let near = if APART {
+            let reach = apart + reach;
+            gap.simd_lt(reach * reach)
+        } else {
+            gap.simd_lt(F::splat(simd, reach_sq))
+        };
+        if !near.any_true() {
+            return true;
+        }
         let no_hit = F::splat(simd, 0.0).simd_lt(F::splat(simd, 0.0));
-        for &(a, b, reach, reach_sq) in pairs {
-            let (ca, cb) = (V3::load(simd, &s.bound[a]), V3::load(simd, &s.bound[b]));
-            let gap = ca.sub(cb).length_squared();
-            let near = if APART {
-                let reach = apart + reach;
-                gap.simd_lt(reach * reach)
+        let bb_r = self.bounds[b][3];
+        self.place(simd, a, s);
+        let (first_a, end_a) = self.link_spheres[a];
+        let (first_b, end_b) = self.link_spheres[b];
+        let mut b_ready = false;
+        for i in first_a..end_a {
+            let ci = V3::load(simd, &s.centers[i]);
+            let ri = self.self_radius[i];
+            // Out of reach of link b's bounding sphere, out of reach of its spheres; a hair wide,
+            // so it never rules out what the exact test would not.
+            let near = (ri + bb_r) * 1.0001 + 1e-6;
+            let gap = ci.sub(cb).length_squared();
+            let reached = if APART {
+                let near = apart + near;
+                gap.simd_lt(near * near)
             } else {
-                gap.simd_lt(F::splat(simd, reach_sq))
+                gap.simd_lt(F::splat(simd, near * near))
             };
-            if !near.any_true() {
+            if !reached.any_true() {
                 continue;
             }
-            let bb_r = self.bounds[b][3];
+            if !b_ready {
+                self.place(simd, b, s);
+                b_ready = true;
+            }
+            let mut hit = no_hit;
+            for j in first_b..end_b {
+                let r = ri + self.self_radius[j];
+                let d = ci.sub(V3::load(simd, &s.centers[j])).length_squared();
+                let one = if APART {
+                    let r = apart + r;
+                    d.simd_lt(r * r)
+                } else {
+                    d.simd_lt(F::splat(simd, r * r))
+                };
+                hit |= one;
+            }
+            if hit.any_true() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Single-link-pair self-collision check (clustered links).
+    #[inline(always)]
+    fn link_pair_keeps_clustered<S: Simd, const APART: bool>(
+        &self,
+        simd: S,
+        (a, b, reach, reach_sq): (usize, usize, f32, f32),
+        apart: F<S>,
+        s: &mut LaneState,
+    ) -> bool {
+        #[cfg(test)]
+        {
+            s.link_pair_checks += 1;
+        }
+        let (ca, cb) = (V3::load(simd, &s.bound[a]), V3::load(simd, &s.bound[b]));
+        let gap = ca.sub(cb).length_squared();
+        let near = if APART {
+            let reach = apart + reach;
+            gap.simd_lt(reach * reach)
+        } else {
+            gap.simd_lt(F::splat(simd, reach_sq))
+        };
+        if !near.any_true() {
+            return true;
+        }
+        let no_hit = F::splat(simd, 0.0).simd_lt(F::splat(simd, 0.0));
+        let (ba, bb) = (self.bounds[a], self.bounds[b]);
+        let (first_a, end_a) = self.link_spheres[a];
+        let (first_b, end_b) = self.link_spheres[b];
+        let (ca_base, nca) = self.cluster_ranges[a];
+        let (cb_base, ncb) = self.cluster_ranges[b];
+        if nca == 1 && ncb == 1 {
             self.place(simd, a, s);
-            let (first_a, end_a) = self.link_spheres[a];
-            let (first_b, end_b) = self.link_spheres[b];
             let mut b_ready = false;
             for i in first_a..end_a {
                 let ci = V3::load(simd, &s.centers[i]);
                 let ri = self.self_radius[i];
-                // Out of reach of link b's bounding sphere, out of reach of its spheres; a hair
-                // wide, so it never rules out what the exact test would not.
-                let near = (ri + bb_r) * 1.0001 + 1e-6;
+                let near = (ri + bb[3]) * 1.0001 + 1e-6;
                 let gap = ci.sub(cb).length_squared();
                 let reached = if APART {
                     let near = apart + near;
@@ -1402,8 +2383,901 @@ impl Lanes {
                     return false;
                 }
             }
+            return true;
+        }
+        if nca > 1 {
+            self.place_clusters(simd, a, s);
+        }
+        if ncb > 1 {
+            self.place_clusters(simd, b, s);
+        }
+        for ca_i in 0..nca {
+            let (ca_c, ca_r) = if nca > 1 {
+                let ca_c = V3::load(simd, &s.cluster_centers[ca_base + ca_i]);
+                let ca_r = self.clusters[ca_base + ca_i][3];
+                let near = (ca_r + bb[3]) * 1.0001 + 1e-6;
+                let gap = ca_c.sub(cb).length_squared();
+                let reached = if APART {
+                    let near = apart + near;
+                    gap.simd_lt(near * near)
+                } else {
+                    gap.simd_lt(F::splat(simd, near * near))
+                };
+                if !reached.any_true() {
+                    continue;
+                }
+                (ca_c, ca_r)
+            } else {
+                (ca, ba[3])
+            };
+            let a_start = first_a + ca_i * CLUSTER_SIZE;
+            let a_end = if nca == 1 {
+                end_a
+            } else {
+                (a_start + CLUSTER_SIZE).min(end_a)
+            };
+            for cb_i in 0..ncb {
+                let (cb_c, cb_r) = if ncb > 1 {
+                    let cb_c = V3::load(simd, &s.cluster_centers[cb_base + cb_i]);
+                    let cb_r = self.clusters[cb_base + cb_i][3];
+                    let near = (ca_r + cb_r) * 1.0001 + 1e-6;
+                    let gap = ca_c.sub(cb_c).length_squared();
+                    let reached = if APART {
+                        let near = apart + near;
+                        gap.simd_lt(near * near)
+                    } else {
+                        gap.simd_lt(F::splat(simd, near * near))
+                    };
+                    if !reached.any_true() {
+                        continue;
+                    }
+                    (cb_c, cb_r)
+                } else {
+                    (cb, bb[3])
+                };
+                let b_start = first_b + cb_i * CLUSTER_SIZE;
+                let b_end = if ncb == 1 {
+                    end_b
+                } else {
+                    (b_start + CLUSTER_SIZE).min(end_b)
+                };
+                if nca > 1 {
+                    self.place_cluster(simd, a, (ca_base + ca_i, a_start, a_end), s);
+                } else {
+                    self.place(simd, a, s);
+                }
+                if ncb > 1 {
+                    self.place_cluster(simd, b, (cb_base + cb_i, b_start, b_end), s);
+                } else {
+                    self.place(simd, b, s);
+                }
+                for i in a_start..a_end {
+                    let ci = V3::load(simd, &s.centers[i]);
+                    let ri = self.self_radius[i];
+                    let near = (ri + cb_r) * 1.0001 + 1e-6;
+                    let gap = ci.sub(cb_c).length_squared();
+                    let reached = if APART {
+                        let near = apart + near;
+                        gap.simd_lt(near * near)
+                    } else {
+                        gap.simd_lt(F::splat(simd, near * near))
+                    };
+                    if !reached.any_true() {
+                        continue;
+                    }
+                    let mut hit = no_hit;
+                    for j in b_start..b_end {
+                        let r = ri + self.self_radius[j];
+                        let d = ci.sub(V3::load(simd, &s.centers[j])).length_squared();
+                        let one = if APART {
+                            let r = apart + r;
+                            d.simd_lt(r * r)
+                        } else {
+                            d.simd_lt(F::splat(simd, r * r))
+                        };
+                        hit |= one;
+                    }
+                    if hit.any_true() {
+                        return false;
+                    }
+                }
+            }
         }
         true
+    }
+
+    /// Single-link-pair self-clearance update (unclustered links).
+    #[inline(always)]
+    fn link_pair_clearance<S: Simd>(
+        &self,
+        simd: S,
+        (a, b, rsum, _): (usize, usize, f32, f32),
+        smin: F<S>,
+        s: &mut LaneState,
+    ) -> F<S> {
+        #[cfg(test)]
+        {
+            s.link_pair_checks += 1;
+        }
+        let zero = F::splat(simd, 0.0);
+        let slack = F::splat(simd, 1e-5);
+        let far = F::splat(simd, FAR);
+        let ca = V3::load(simd, &s.bound[a]);
+        let cb = V3::load(simd, &s.bound[b]);
+        let gap = ca.sub(cb).length() - rsum;
+        let near = gap.simd_le(zero);
+        if !near.any_true() {
+            return smin.min(gap);
+        }
+        let bb_r = self.bounds[b][3];
+        self.place(simd, a, s);
+        let (first_a, end_a) = self.link_spheres[a];
+        let (first_b, end_b) = self.link_spheres[b];
+        let mut placed_b = s.placed[b];
+        let mut pair_min = far;
+        for i in first_a..end_a {
+            let ci = V3::load(simd, &s.centers[i]);
+            let ri = self.self_radius[i];
+            let s_gap = ci.sub(cb).length() - (ri + bb_r);
+            let cut = smin.min(pair_min) + slack;
+            if !(near & s_gap.simd_le(cut)).any_true() {
+                continue;
+            }
+            if !placed_b {
+                self.place(simd, b, s);
+                placed_b = true;
+            }
+            for j in first_b..end_b {
+                let d = ci.sub(V3::load(simd, &s.centers[j]));
+                pair_min = pair_min.min(d.length() - (ri + self.self_radius[j]));
+            }
+        }
+        smin.min(near.select(pair_min, gap))
+    }
+
+    /// Single-link-pair self-clearance update (clustered links).
+    #[inline(always)]
+    fn link_pair_clearance_clustered<S: Simd>(
+        &self,
+        simd: S,
+        (a, b, rsum, _): (usize, usize, f32, f32),
+        smin: F<S>,
+        s: &mut LaneState,
+    ) -> F<S> {
+        #[cfg(test)]
+        {
+            s.link_pair_checks += 1;
+        }
+        let zero = F::splat(simd, 0.0);
+        let slack = F::splat(simd, 1e-5);
+        let far = F::splat(simd, FAR);
+        let ca = V3::load(simd, &s.bound[a]);
+        let cb = V3::load(simd, &s.bound[b]);
+        let gap = ca.sub(cb).length() - rsum;
+        let near = gap.simd_le(zero);
+        if !near.any_true() {
+            return smin.min(gap);
+        }
+        let (ba, bb) = (self.bounds[a], self.bounds[b]);
+        let (first_a, end_a) = self.link_spheres[a];
+        let (first_b, end_b) = self.link_spheres[b];
+        let (ca_base, nca) = self.cluster_ranges[a];
+        let (cb_base, ncb) = self.cluster_ranges[b];
+        let mut pair_min = far;
+        if nca == 1 && ncb == 1 {
+            self.place(simd, a, s);
+            let mut placed_b = s.placed[b];
+            for i in first_a..end_a {
+                let ci = V3::load(simd, &s.centers[i]);
+                let ri = self.self_radius[i];
+                let s_gap = ci.sub(cb).length() - (ri + bb[3]);
+                let cut = smin.min(pair_min) + slack;
+                if !(near & s_gap.simd_le(cut)).any_true() {
+                    continue;
+                }
+                if !placed_b {
+                    self.place(simd, b, s);
+                    placed_b = true;
+                }
+                for j in first_b..end_b {
+                    let d = ci.sub(V3::load(simd, &s.centers[j]));
+                    pair_min = pair_min.min(d.length() - (ri + self.self_radius[j]));
+                }
+            }
+        } else {
+            if nca > 1 {
+                self.place_clusters(simd, a, s);
+            }
+            if ncb > 1 {
+                self.place_clusters(simd, b, s);
+            }
+            for ca_i in 0..nca {
+                let (ca_c, ca_r) = if nca > 1 {
+                    let ca_c = V3::load(simd, &s.cluster_centers[ca_base + ca_i]);
+                    let ca_r = self.clusters[ca_base + ca_i][3];
+                    let ca_gap = ca_c.sub(cb).length() - (ca_r + bb[3]);
+                    let cut = smin.min(pair_min) + slack;
+                    if !(near & ca_gap.simd_le(cut)).any_true() {
+                        continue;
+                    }
+                    (ca_c, ca_r)
+                } else {
+                    (ca, ba[3])
+                };
+                let a_start = first_a + ca_i * CLUSTER_SIZE;
+                let a_end = if nca == 1 {
+                    end_a
+                } else {
+                    (a_start + CLUSTER_SIZE).min(end_a)
+                };
+                for cb_i in 0..ncb {
+                    let (cb_c, cb_r) = if ncb > 1 {
+                        let cb_c = V3::load(simd, &s.cluster_centers[cb_base + cb_i]);
+                        let cb_r = self.clusters[cb_base + cb_i][3];
+                        let cb_gap = ca_c.sub(cb_c).length() - (ca_r + cb_r);
+                        let cut = smin.min(pair_min) + slack;
+                        if !(near & cb_gap.simd_le(cut)).any_true() {
+                            continue;
+                        }
+                        (cb_c, cb_r)
+                    } else {
+                        (cb, bb[3])
+                    };
+                    let b_start = first_b + cb_i * CLUSTER_SIZE;
+                    let b_end = if ncb == 1 {
+                        end_b
+                    } else {
+                        (b_start + CLUSTER_SIZE).min(end_b)
+                    };
+                    if nca > 1 {
+                        self.place_cluster(simd, a, (ca_base + ca_i, a_start, a_end), s);
+                    } else {
+                        self.place(simd, a, s);
+                    }
+                    if ncb > 1 {
+                        self.place_cluster(simd, b, (cb_base + cb_i, b_start, b_end), s);
+                    } else {
+                        self.place(simd, b, s);
+                    }
+                    for i in a_start..a_end {
+                        let ci = V3::load(simd, &s.centers[i]);
+                        let ri = self.self_radius[i];
+                        let s_gap = ci.sub(cb_c).length() - (ri + cb_r);
+                        let cut = smin.min(pair_min) + slack;
+                        if !(near & s_gap.simd_le(cut)).any_true() {
+                            continue;
+                        }
+                        for j in b_start..b_end {
+                            let d = ci.sub(V3::load(simd, &s.centers[j]));
+                            pair_min = pair_min.min(d.length() - (ri + self.self_radius[j]));
+                        }
+                    }
+                }
+            }
+        }
+        smin.min(near.select(pair_min, gap))
+    }
+
+    /// Combined hierarchical world and self-collision check when all chains move in a cluttered
+    /// world (`>= HIERARCHY_WORLD_MIN_PRIMITIVES`): builds group AABBs once in a fused bottom-up
+    /// pass, prunes primitives against Super/Mid/Leaf AABBs, then checks self-collision groups.
+    /// Kept out of line so single-chain robots and sparse worlds pay zero hierarchy cost.
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "out-of-line SIMD entry with world links, hierarchy groups and schedule"
+    )]
+    fn check_hierarchy_world<S: Simd, const APART: bool>(
+        &self,
+        simd: S,
+        hier: &PairHierarchy,
+        world: &CpuWorld,
+        world_links: &[(usize, usize, usize, [f32; 4])],
+        world_supers: &[usize],
+        moving_only: Option<&[bool]>,
+        schedule: &PairSchedule,
+        margin: [f32; LANES],
+        apart: [f32; LANES],
+        s: &mut LaneState,
+    ) -> bool {
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                let zero = F::splat(simd, 0.0);
+                self.update_all_hierarchy_bounds::<S, false>(simd, hier, zero, s);
+                if !world_links.is_empty()
+                    && !self.world_keep_hierarchy(
+                        simd,
+                        hier,
+                        world,
+                        world_links,
+                        world_supers,
+                        moving_only,
+                        margin,
+                        s,
+                    )
+                {
+                    return false;
+                }
+                if !schedule.pairs.is_empty() {
+                    if APART && !apart.iter().all(|a| a.is_finite()) {
+                        return self.pairs_keep::<S, APART>(
+                            simd,
+                            &[],
+                            &schedule.pairs,
+                            F::simd_from(simd, apart),
+                            s,
+                        );
+                    }
+                    let apart_v = F::simd_from(simd, apart);
+                    let pad = if APART { apart_v * 1.0001 + 1e-5 } else { zero };
+                    return self.schedule_keeps::<S, APART, APART>(simd, schedule, apart_v, pad, s);
+                }
+                true
+            },
+        )
+    }
+
+    /// Combined hierarchical world and self-collision check for held-joint queries in cluttered
+    /// worlds, updating only moving groups' AABBs (link bounds were already computed during pose).
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "out-of-line SIMD entry with moving links, groups and schedule"
+    )]
+    fn check_hierarchy_world_subset<S: Simd, const APART: bool>(
+        &self,
+        simd: S,
+        hier: &PairHierarchy,
+        world: &CpuWorld,
+        world_links: &[(usize, usize, usize, [f32; 4])],
+        leaves: &[usize],
+        mids: &[usize],
+        supers: &[usize],
+        link_moves: &[bool],
+        schedule: &PairSchedule,
+        margin: [f32; LANES],
+        apart: [f32; LANES],
+        s: &mut LaneState,
+    ) -> bool {
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                update_hierarchy_bounds_subset(simd, hier, leaves, mids, supers, s);
+                if !world_links.is_empty()
+                    && !self.world_keep_hierarchy(
+                        simd,
+                        hier,
+                        world,
+                        world_links,
+                        supers,
+                        Some(link_moves),
+                        margin,
+                        s,
+                    )
+                {
+                    return false;
+                }
+                if !schedule.pairs.is_empty() {
+                    let apart_v = F::simd_from(simd, apart);
+                    let pad = if APART {
+                        apart_v * 1.0001 + 1e-5
+                    } else {
+                        F::splat(simd, 0.0)
+                    };
+                    return self.schedule_keeps::<S, APART, APART>(simd, schedule, apart_v, pad, s);
+                }
+                true
+            },
+        )
+    }
+
+    /// Top-down hierarchical world primitive pruning using already-computed group AABBs.
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "inlined inside out-of-line check_hierarchy_world"
+    )]
+    fn world_keep_hierarchy<S: Simd>(
+        &self,
+        simd: S,
+        hier: &PairHierarchy,
+        world: &CpuWorld,
+        world_links: &[(usize, usize, usize, [f32; 4])],
+        world_supers: &[usize],
+        moving_only: Option<&[bool]>,
+        margin_arr: [f32; LANES],
+        s: &mut LaneState,
+    ) -> bool {
+        let margin = F::simd_from(simd, margin_arr);
+        if !margin_arr.iter().all(|m| m.is_finite()) {
+            return self.world_keep(simd, world, world_links, margin, s);
+        }
+        let pad = margin * 1.0001 + 1e-5;
+        let h = s.hierarchy.take().expect("hierarchy scratch");
+        let mut ok = true;
+        'arms: for &sg in world_supers.iter().rev() {
+            if !hier.super_has_world[sg] {
+                continue;
+            }
+            let (m_start, m_end) = hier.supers[sg];
+            let s_aabb = &h.supers[sg];
+            let (s_lo, s_hi) = (V3::load(simd, &s_aabb.min), V3::load(simd, &s_aabb.max));
+            for (j, (o, &(obs_min, obs_max))) in
+                world.primitives.iter().zip(&world.aabbs).enumerate()
+            {
+                let o_lo = V3::splat(simd, obs_min);
+                let o_hi = V3::splat(simd, obs_max);
+                if aabb_separated::<S, true>(s_lo, s_hi, o_lo, o_hi, pad) {
+                    continue;
+                }
+                for m in (m_start..m_end).rev() {
+                    if !hier.mid_has_world[m] {
+                        continue;
+                    }
+                    if m_end - m_start > 1 {
+                        let m_aabb = &h.mids[m];
+                        if aabb_separated::<S, true>(
+                            V3::load(simd, &m_aabb.min),
+                            V3::load(simd, &m_aabb.max),
+                            o_lo,
+                            o_hi,
+                            pad,
+                        ) {
+                            continue;
+                        }
+                    }
+                    let (l_start, l_end) = hier.mids[m];
+                    for g in (l_start..l_end).rev() {
+                        let (w_start, w_end) = hier.leaf_world_ranges[g];
+                        if w_start == w_end {
+                            continue;
+                        }
+                        if l_end - l_start > 1 {
+                            let l_aabb = &h.leaves[g];
+                            if aabb_separated::<S, true>(
+                                V3::load(simd, &l_aabb.min),
+                                V3::load(simd, &l_aabb.max),
+                                o_lo,
+                                o_hi,
+                                pad,
+                            ) {
+                                continue;
+                            }
+                        }
+                        for &(link, first, end, b) in &hier.leaf_world_links[w_start..w_end] {
+                            if moving_only.is_some_and(|mv| !mv[link])
+                                || world.primitive_touch.contains(j, link)
+                            {
+                                continue;
+                            }
+                            let bc = V3::load(simd, &s.bound[link]);
+                            let reach = margin + b[3];
+                            if !within(o, bc, reach).any_true() {
+                                continue;
+                            }
+                            self.place(simd, link, s);
+                            for i in first..end {
+                                if within(o, V3::load(simd, &s.centers[i]), margin + self.radius[i])
+                                    .any_true()
+                                {
+                                    ok = false;
+                                    break 'arms;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        s.hierarchy = Some(h);
+        ok && (world.grids.is_empty() || self.grids_keep(simd, world, world_links, margin, s))
+    }
+
+    /// Out-of-line hierarchical self-collision pass when all chains move: bakes any inter-link
+    /// `apart` margin once into each link's padded radius while building group AABBs in one fused
+    /// bottom-up pass, then checks inter-branch groups with zero inner-loop padding arithmetic.
+    #[inline(never)]
+    fn self_keeps_hierarchy_all<S: Simd, const APART: bool>(
+        &self,
+        simd: S,
+        hier: &PairHierarchy,
+        apart: [f32; LANES],
+        s: &mut LaneState,
+    ) -> bool {
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                let apart_v = F::simd_from(simd, apart);
+                if APART && !apart.iter().all(|a| a.is_finite()) {
+                    return self.pairs_keep::<S, APART>(
+                        simd,
+                        &[],
+                        &hier.schedule.pairs,
+                        apart_v,
+                        s,
+                    );
+                }
+                let zero = F::splat(simd, 0.0);
+                let half_pad = if APART { apart_v * 0.5001 + 1e-5 } else { zero };
+                self.update_all_hierarchy_bounds::<S, APART>(simd, hier, half_pad, s);
+                self.schedule_keeps::<S, APART, false>(simd, &hier.schedule, apart_v, zero, s)
+            },
+        )
+    }
+
+    /// Out-of-line hierarchical self-collision pass updating only a subset of groups (used by
+    /// held-joint stationary and moving checks; link bounds were already computed during pose).
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "out-of-line SIMD entry with subset of moving groups and schedule"
+    )]
+    fn self_keeps_hierarchy_subset<S: Simd, const APART: bool>(
+        &self,
+        simd: S,
+        hier: &PairHierarchy,
+        leaves: &[usize],
+        mids: &[usize],
+        supers: &[usize],
+        schedule: &PairSchedule,
+        apart: [f32; LANES],
+        s: &mut LaneState,
+    ) -> bool {
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                update_hierarchy_bounds_subset(simd, hier, leaves, mids, supers, s);
+                let apart_v = F::simd_from(simd, apart);
+                let pad = if APART {
+                    apart_v * 1.0001 + 1e-5
+                } else {
+                    F::splat(simd, 0.0)
+                };
+                self.schedule_keeps::<S, APART, APART>(simd, schedule, apart_v, pad, s)
+            },
+        )
+    }
+
+    /// Fused bottom-up update of all leaf, mid and super eight-lane AABBs from `s.bound` (already
+    /// computed in registers during `pose`), folding child AABBs into parent AABBs in registers.
+    /// When `BAKED` is true, adds `half_pad` to every link's padded radius so subsequent pair
+    /// checks need zero padding arithmetic.
+    #[inline(always)]
+    fn update_all_hierarchy_bounds<S: Simd, const BAKED: bool>(
+        &self,
+        simd: S,
+        hier: &PairHierarchy,
+        half_pad: F<S>,
+        s: &mut LaneState,
+    ) {
+        let h_box = s.hierarchy.as_deref_mut().expect("hierarchy scratch");
+        for (sg, &(m_start, m_end)) in hier.supers.iter().enumerate() {
+            let mut s_lo = V3::splat(simd, Vec3::ZERO);
+            let mut s_hi = V3::splat(simd, Vec3::ZERO);
+            for m in m_start..m_end {
+                let (l_start, l_end) = hier.mids[m];
+                let mut m_lo = V3::splat(simd, Vec3::ZERO);
+                let mut m_hi = V3::splat(simd, Vec3::ZERO);
+                for g in l_start..l_end {
+                    let (start, end) = hier.leaves[g];
+                    let l0 = hier.leaf_links[start];
+                    let c0 = V3::load(simd, &s.bound[l0]);
+                    let r0 = if BAKED {
+                        F::splat(simd, hier.r_pad[l0]) + half_pad
+                    } else {
+                        F::splat(simd, hier.r_pad[l0])
+                    };
+                    let mut lo = V3 {
+                        x: c0.x - r0,
+                        y: c0.y - r0,
+                        z: c0.z - r0,
+                    };
+                    let mut hi = V3 {
+                        x: c0.x + r0,
+                        y: c0.y + r0,
+                        z: c0.z + r0,
+                    };
+                    for &l in &hier.leaf_links[start + 1..end] {
+                        let c = V3::load(simd, &s.bound[l]);
+                        let r = if BAKED {
+                            F::splat(simd, hier.r_pad[l]) + half_pad
+                        } else {
+                            F::splat(simd, hier.r_pad[l])
+                        };
+                        lo = lo.min(V3 {
+                            x: c.x - r,
+                            y: c.y - r,
+                            z: c.z - r,
+                        });
+                        hi = hi.max(V3 {
+                            x: c.x + r,
+                            y: c.y + r,
+                            z: c.z + r,
+                        });
+                    }
+                    h_box.leaves[g] = LaneAabb {
+                        min: lo.store(),
+                        max: hi.store(),
+                    };
+                    if g == l_start {
+                        m_lo = lo;
+                        m_hi = hi;
+                    } else {
+                        m_lo = m_lo.min(lo);
+                        m_hi = m_hi.max(hi);
+                    }
+                }
+                h_box.mids[m] = LaneAabb {
+                    min: m_lo.store(),
+                    max: m_hi.store(),
+                };
+                if m == m_start {
+                    s_lo = m_lo;
+                    s_hi = m_hi;
+                } else {
+                    s_lo = s_lo.min(m_lo);
+                    s_hi = s_hi.max(m_hi);
+                }
+            }
+            h_box.supers[sg] = LaneAabb {
+                min: s_lo.store(),
+                max: s_hi.store(),
+            };
+        }
+    }
+
+    /// Evaluates `schedule` for boolean self-collision, iterating inter-branch and tip groups
+    /// first (`.rev()`). `PAD` is true only when `apart` was not already baked into the AABBs.
+    #[inline(always)]
+    fn schedule_keeps<S: Simd, const APART: bool, const PAD: bool>(
+        &self,
+        simd: S,
+        schedule: &PairSchedule,
+        apart: F<S>,
+        pad: F<S>,
+        s: &mut LaneState,
+    ) -> bool {
+        let h = s.hierarchy.take().expect("hierarchy scratch");
+        let mut ok = true;
+        if self.has_clusters {
+            'outer_c: for sp in schedule.super_pairs.iter().rev() {
+                if sp.check_bound {
+                    let (a, b) = (&h.supers[sp.sa], &h.supers[sp.sb]);
+                    if aabb_separated::<S, PAD>(
+                        V3::load(simd, &a.min),
+                        V3::load(simd, &a.max),
+                        V3::load(simd, &b.min),
+                        V3::load(simd, &b.max),
+                        pad,
+                    ) {
+                        continue;
+                    }
+                }
+                for mp in schedule.mid_pairs[sp.mid_pair_start..sp.mid_pair_end]
+                    .iter()
+                    .rev()
+                {
+                    if mp.check_bound {
+                        let (a, b) = (&h.mids[mp.ma], &h.mids[mp.mb]);
+                        if aabb_separated::<S, PAD>(
+                            V3::load(simd, &a.min),
+                            V3::load(simd, &a.max),
+                            V3::load(simd, &b.min),
+                            V3::load(simd, &b.max),
+                            pad,
+                        ) {
+                            continue;
+                        }
+                    }
+                    for lp in schedule.leaf_pairs[mp.leaf_pair_start..mp.leaf_pair_end]
+                        .iter()
+                        .rev()
+                    {
+                        if lp.check_bound {
+                            let (a, b) = (&h.leaves[lp.ga], &h.leaves[lp.gb]);
+                            if aabb_separated::<S, PAD>(
+                                V3::load(simd, &a.min),
+                                V3::load(simd, &a.max),
+                                V3::load(simd, &b.min),
+                                V3::load(simd, &b.max),
+                                pad,
+                            ) {
+                                continue;
+                            }
+                        }
+                        for &pair in &schedule.pairs[lp.pair_start..lp.pair_end] {
+                            if !self.link_pair_keeps_clustered::<S, APART>(simd, pair, apart, s) {
+                                ok = false;
+                                break 'outer_c;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            'outer: for sp in schedule.super_pairs.iter().rev() {
+                if sp.check_bound {
+                    let (a, b) = (&h.supers[sp.sa], &h.supers[sp.sb]);
+                    if aabb_separated::<S, PAD>(
+                        V3::load(simd, &a.min),
+                        V3::load(simd, &a.max),
+                        V3::load(simd, &b.min),
+                        V3::load(simd, &b.max),
+                        pad,
+                    ) {
+                        continue;
+                    }
+                }
+                for mp in schedule.mid_pairs[sp.mid_pair_start..sp.mid_pair_end]
+                    .iter()
+                    .rev()
+                {
+                    if mp.check_bound {
+                        let (a, b) = (&h.mids[mp.ma], &h.mids[mp.mb]);
+                        if aabb_separated::<S, PAD>(
+                            V3::load(simd, &a.min),
+                            V3::load(simd, &a.max),
+                            V3::load(simd, &b.min),
+                            V3::load(simd, &b.max),
+                            pad,
+                        ) {
+                            continue;
+                        }
+                    }
+                    for lp in schedule.leaf_pairs[mp.leaf_pair_start..mp.leaf_pair_end]
+                        .iter()
+                        .rev()
+                    {
+                        if lp.check_bound {
+                            let (a, b) = (&h.leaves[lp.ga], &h.leaves[lp.gb]);
+                            if aabb_separated::<S, PAD>(
+                                V3::load(simd, &a.min),
+                                V3::load(simd, &a.max),
+                                V3::load(simd, &b.min),
+                                V3::load(simd, &b.max),
+                                pad,
+                            ) {
+                                continue;
+                            }
+                        }
+                        for &pair in &schedule.pairs[lp.pair_start..lp.pair_end] {
+                            if !self.link_pair_keeps::<S, APART>(simd, pair, apart, s) {
+                                ok = false;
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        s.hierarchy = Some(h);
+        ok
+    }
+
+    /// Hierarchical self-clearance pass for multi-branch robots: intra-branch pairs tighten `smin`
+    /// first so separated inter-branch, mid and leaf groups whose AABB lower bound exceeds `smin`
+    /// are pruned without altering any lane's exact clearance.
+    #[inline(never)]
+    fn self_clearance_hierarchy<S: Simd>(
+        &self,
+        simd: S,
+        hier: &PairHierarchy,
+        s: &mut LaneState,
+    ) -> F<S> {
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                self.update_all_hierarchy_bounds::<S, false>(simd, hier, F::splat(simd, 0.0), s);
+                let h = s.hierarchy.take().expect("hierarchy scratch");
+                let mut smin = F::splat(simd, FAR);
+                if self.has_clusters {
+                    for sp in &hier.schedule.super_pairs {
+                        if sp.check_bound {
+                            let (a, b) = (&h.supers[sp.sa], &h.supers[sp.sb]);
+                            if aabb_beyond(
+                                simd,
+                                V3::load(simd, &a.min),
+                                V3::load(simd, &a.max),
+                                V3::load(simd, &b.min),
+                                V3::load(simd, &b.max),
+                                smin,
+                            ) {
+                                continue;
+                            }
+                        }
+                        for mp in &hier.schedule.mid_pairs[sp.mid_pair_start..sp.mid_pair_end] {
+                            if mp.check_bound {
+                                let (a, b) = (&h.mids[mp.ma], &h.mids[mp.mb]);
+                                if aabb_beyond(
+                                    simd,
+                                    V3::load(simd, &a.min),
+                                    V3::load(simd, &a.max),
+                                    V3::load(simd, &b.min),
+                                    V3::load(simd, &b.max),
+                                    smin,
+                                ) {
+                                    continue;
+                                }
+                            }
+                            for lp in
+                                &hier.schedule.leaf_pairs[mp.leaf_pair_start..mp.leaf_pair_end]
+                            {
+                                if lp.check_bound {
+                                    let (a, b) = (&h.leaves[lp.ga], &h.leaves[lp.gb]);
+                                    if aabb_beyond(
+                                        simd,
+                                        V3::load(simd, &a.min),
+                                        V3::load(simd, &a.max),
+                                        V3::load(simd, &b.min),
+                                        V3::load(simd, &b.max),
+                                        smin,
+                                    ) {
+                                        continue;
+                                    }
+                                }
+                                for &pair in &hier.schedule.pairs[lp.pair_start..lp.pair_end] {
+                                    smin = self.link_pair_clearance_clustered(simd, pair, smin, s);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for sp in &hier.schedule.super_pairs {
+                        if sp.check_bound {
+                            let (a, b) = (&h.supers[sp.sa], &h.supers[sp.sb]);
+                            if aabb_beyond(
+                                simd,
+                                V3::load(simd, &a.min),
+                                V3::load(simd, &a.max),
+                                V3::load(simd, &b.min),
+                                V3::load(simd, &b.max),
+                                smin,
+                            ) {
+                                continue;
+                            }
+                        }
+                        for mp in &hier.schedule.mid_pairs[sp.mid_pair_start..sp.mid_pair_end] {
+                            if mp.check_bound {
+                                let (a, b) = (&h.mids[mp.ma], &h.mids[mp.mb]);
+                                if aabb_beyond(
+                                    simd,
+                                    V3::load(simd, &a.min),
+                                    V3::load(simd, &a.max),
+                                    V3::load(simd, &b.min),
+                                    V3::load(simd, &b.max),
+                                    smin,
+                                ) {
+                                    continue;
+                                }
+                            }
+                            for lp in
+                                &hier.schedule.leaf_pairs[mp.leaf_pair_start..mp.leaf_pair_end]
+                            {
+                                if lp.check_bound {
+                                    let (a, b) = (&h.leaves[lp.ga], &h.leaves[lp.gb]);
+                                    if aabb_beyond(
+                                        simd,
+                                        V3::load(simd, &a.min),
+                                        V3::load(simd, &a.max),
+                                        V3::load(simd, &b.min),
+                                        V3::load(simd, &b.max),
+                                        smin,
+                                    ) {
+                                        continue;
+                                    }
+                                }
+                                for &pair in &hier.schedule.pairs[lp.pair_start..lp.pair_end] {
+                                    smin = self.link_pair_clearance(simd, pair, smin, s);
+                                }
+                            }
+                        }
+                    }
+                }
+                s.hierarchy = Some(h);
+                smin
+            },
+        )
     }
 
     /// `clearance`'s self-collision pass for robots where at least one link spans multiple spatial
@@ -1414,131 +3288,13 @@ impl Lanes {
         simd.vectorize(
             #[inline(always)]
             || {
-                let zero = F::splat(simd, 0.0);
-                let slack = F::splat(simd, 1e-5);
                 let far = F::splat(simd, FAR);
                 for &link in &self.pair_links {
                     self.bound_center(simd, link, s);
                 }
                 let mut smin = far;
-                for &(a, b, rsum, _) in &self.pairs {
-                    let ca = V3::load(simd, &s.bound[a]);
-                    let cb = V3::load(simd, &s.bound[b]);
-                    let gap = ca.sub(cb).length() - rsum;
-                    let near = gap.simd_le(zero);
-                    if !near.any_true() {
-                        smin = smin.min(gap);
-                        continue;
-                    }
-                    let (ba, bb) = (self.bounds[a], self.bounds[b]);
-                    let (first_a, end_a) = self.link_spheres[a];
-                    let (first_b, end_b) = self.link_spheres[b];
-                    let (ca_base, nca) = self.cluster_ranges[a];
-                    let (cb_base, ncb) = self.cluster_ranges[b];
-                    let mut pair_min = far;
-                    if nca == 1 && ncb == 1 {
-                        self.place(simd, a, s);
-                        let mut placed_b = s.placed[b];
-                        for i in first_a..end_a {
-                            let ci = V3::load(simd, &s.centers[i]);
-                            let ri = self.self_radius[i];
-                            let s_gap = ci.sub(cb).length() - (ri + bb[3]);
-                            let cut = smin.min(pair_min) + slack;
-                            if !(near & s_gap.simd_le(cut)).any_true() {
-                                continue;
-                            }
-                            if !placed_b {
-                                self.place(simd, b, s);
-                                placed_b = true;
-                            }
-                            for j in first_b..end_b {
-                                let d = ci.sub(V3::load(simd, &s.centers[j]));
-                                pair_min = pair_min.min(d.length() - (ri + self.self_radius[j]));
-                            }
-                        }
-                    } else {
-                        if nca > 1 {
-                            self.place_clusters(simd, a, s);
-                        }
-                        if ncb > 1 {
-                            self.place_clusters(simd, b, s);
-                        }
-                        for ca_i in 0..nca {
-                            let (ca_c, ca_r) = if nca > 1 {
-                                let ca_c = V3::load(simd, &s.cluster_centers[ca_base + ca_i]);
-                                let ca_r = self.clusters[ca_base + ca_i][3];
-                                let ca_gap = ca_c.sub(cb).length() - (ca_r + bb[3]);
-                                let cut = smin.min(pair_min) + slack;
-                                if !(near & ca_gap.simd_le(cut)).any_true() {
-                                    continue;
-                                }
-                                (ca_c, ca_r)
-                            } else {
-                                (ca, ba[3])
-                            };
-                            let a_start = first_a + ca_i * CLUSTER_SIZE;
-                            let a_end = if nca == 1 {
-                                end_a
-                            } else {
-                                (a_start + CLUSTER_SIZE).min(end_a)
-                            };
-                            for cb_i in 0..ncb {
-                                let (cb_c, cb_r) = if ncb > 1 {
-                                    let cb_c = V3::load(simd, &s.cluster_centers[cb_base + cb_i]);
-                                    let cb_r = self.clusters[cb_base + cb_i][3];
-                                    let cb_gap = ca_c.sub(cb_c).length() - (ca_r + cb_r);
-                                    let cut = smin.min(pair_min) + slack;
-                                    if !(near & cb_gap.simd_le(cut)).any_true() {
-                                        continue;
-                                    }
-                                    (cb_c, cb_r)
-                                } else {
-                                    (cb, bb[3])
-                                };
-                                let b_start = first_b + cb_i * CLUSTER_SIZE;
-                                let b_end = if ncb == 1 {
-                                    end_b
-                                } else {
-                                    (b_start + CLUSTER_SIZE).min(end_b)
-                                };
-                                if nca > 1 {
-                                    self.place_cluster(
-                                        simd,
-                                        a,
-                                        (ca_base + ca_i, a_start, a_end),
-                                        s,
-                                    );
-                                } else {
-                                    self.place(simd, a, s);
-                                }
-                                if ncb > 1 {
-                                    self.place_cluster(
-                                        simd,
-                                        b,
-                                        (cb_base + cb_i, b_start, b_end),
-                                        s,
-                                    );
-                                } else {
-                                    self.place(simd, b, s);
-                                }
-                                for i in a_start..a_end {
-                                    let ci = V3::load(simd, &s.centers[i]);
-                                    let ri = self.self_radius[i];
-                                    let s_gap = ci.sub(cb_c).length() - (ri + cb_r);
-                                    let cut = smin.min(pair_min) + slack;
-                                    if !(near & s_gap.simd_le(cut)).any_true() {
-                                        continue;
-                                    }
-                                    for j in b_start..b_end {
-                                        let d = ci.sub(V3::load(simd, &s.centers[j]));
-                                        pair_min =
-                                            pair_min.min(d.length() - (ri + self.self_radius[j]));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    smin = smin.min(near.select(pair_min, gap));
+                for &pair in &self.pairs {
+                    smin = self.link_pair_clearance_clustered(simd, pair, smin, s);
                 }
                 smin
             },
@@ -1565,160 +3321,9 @@ impl Lanes {
                 for &link in pair_links {
                     self.bound_center(simd, link, s);
                 }
-                let no_hit = F::splat(simd, 0.0).simd_lt(F::splat(simd, 0.0));
-                for &(a, b, reach, reach_sq) in pairs {
-                    let (ca, cb) = (V3::load(simd, &s.bound[a]), V3::load(simd, &s.bound[b]));
-                    let gap = ca.sub(cb).length_squared();
-                    let near = if APART {
-                        let reach = apart + reach;
-                        gap.simd_lt(reach * reach)
-                    } else {
-                        gap.simd_lt(F::splat(simd, reach_sq))
-                    };
-                    if !near.any_true() {
-                        continue;
-                    }
-                    let (ba, bb) = (self.bounds[a], self.bounds[b]);
-                    let (first_a, end_a) = self.link_spheres[a];
-                    let (first_b, end_b) = self.link_spheres[b];
-                    let (ca_base, nca) = self.cluster_ranges[a];
-                    let (cb_base, ncb) = self.cluster_ranges[b];
-                    if nca == 1 && ncb == 1 {
-                        self.place(simd, a, s);
-                        let mut b_ready = false;
-                        for i in first_a..end_a {
-                            let ci = V3::load(simd, &s.centers[i]);
-                            let ri = self.self_radius[i];
-                            let near = (ri + bb[3]) * 1.0001 + 1e-6;
-                            let gap = ci.sub(cb).length_squared();
-                            let reached = if APART {
-                                let near = apart + near;
-                                gap.simd_lt(near * near)
-                            } else {
-                                gap.simd_lt(F::splat(simd, near * near))
-                            };
-                            if !reached.any_true() {
-                                continue;
-                            }
-                            if !b_ready {
-                                self.place(simd, b, s);
-                                b_ready = true;
-                            }
-                            let mut hit = no_hit;
-                            for j in first_b..end_b {
-                                let r = ri + self.self_radius[j];
-                                let d = ci.sub(V3::load(simd, &s.centers[j])).length_squared();
-                                let one = if APART {
-                                    let r = apart + r;
-                                    d.simd_lt(r * r)
-                                } else {
-                                    d.simd_lt(F::splat(simd, r * r))
-                                };
-                                hit |= one;
-                            }
-                            if hit.any_true() {
-                                return false;
-                            }
-                        }
-                        continue;
-                    }
-                    if nca > 1 {
-                        self.place_clusters(simd, a, s);
-                    }
-                    if ncb > 1 {
-                        self.place_clusters(simd, b, s);
-                    }
-                    for ca_i in 0..nca {
-                        let (ca_c, ca_r) = if nca > 1 {
-                            let ca_c = V3::load(simd, &s.cluster_centers[ca_base + ca_i]);
-                            let ca_r = self.clusters[ca_base + ca_i][3];
-                            let near = (ca_r + bb[3]) * 1.0001 + 1e-6;
-                            let gap = ca_c.sub(cb).length_squared();
-                            let reached = if APART {
-                                let near = apart + near;
-                                gap.simd_lt(near * near)
-                            } else {
-                                gap.simd_lt(F::splat(simd, near * near))
-                            };
-                            if !reached.any_true() {
-                                continue;
-                            }
-                            (ca_c, ca_r)
-                        } else {
-                            (ca, ba[3])
-                        };
-                        let a_start = first_a + ca_i * CLUSTER_SIZE;
-                        let a_end = if nca == 1 {
-                            end_a
-                        } else {
-                            (a_start + CLUSTER_SIZE).min(end_a)
-                        };
-                        for cb_i in 0..ncb {
-                            let (cb_c, cb_r) = if ncb > 1 {
-                                let cb_c = V3::load(simd, &s.cluster_centers[cb_base + cb_i]);
-                                let cb_r = self.clusters[cb_base + cb_i][3];
-                                let near = (ca_r + cb_r) * 1.0001 + 1e-6;
-                                let gap = ca_c.sub(cb_c).length_squared();
-                                let reached = if APART {
-                                    let near = apart + near;
-                                    gap.simd_lt(near * near)
-                                } else {
-                                    gap.simd_lt(F::splat(simd, near * near))
-                                };
-                                if !reached.any_true() {
-                                    continue;
-                                }
-                                (cb_c, cb_r)
-                            } else {
-                                (cb, bb[3])
-                            };
-                            let b_start = first_b + cb_i * CLUSTER_SIZE;
-                            let b_end = if ncb == 1 {
-                                end_b
-                            } else {
-                                (b_start + CLUSTER_SIZE).min(end_b)
-                            };
-                            if nca > 1 {
-                                self.place_cluster(simd, a, (ca_base + ca_i, a_start, a_end), s);
-                            } else {
-                                self.place(simd, a, s);
-                            }
-                            if ncb > 1 {
-                                self.place_cluster(simd, b, (cb_base + cb_i, b_start, b_end), s);
-                            } else {
-                                self.place(simd, b, s);
-                            }
-                            for i in a_start..a_end {
-                                let ci = V3::load(simd, &s.centers[i]);
-                                let ri = self.self_radius[i];
-                                let near = (ri + cb_r) * 1.0001 + 1e-6;
-                                let gap = ci.sub(cb_c).length_squared();
-                                let reached = if APART {
-                                    let near = apart + near;
-                                    gap.simd_lt(near * near)
-                                } else {
-                                    gap.simd_lt(F::splat(simd, near * near))
-                                };
-                                if !reached.any_true() {
-                                    continue;
-                                }
-                                let mut hit = no_hit;
-                                for j in b_start..b_end {
-                                    let r = ri + self.self_radius[j];
-                                    let d = ci.sub(V3::load(simd, &s.centers[j])).length_squared();
-                                    let one = if APART {
-                                        let r = apart + r;
-                                        d.simd_lt(r * r)
-                                    } else {
-                                        d.simd_lt(F::splat(simd, r * r))
-                                    };
-                                    hit |= one;
-                                }
-                                if hit.any_true() {
-                                    return false;
-                                }
-                            }
-                        }
+                for &pair in pairs {
+                    if !self.link_pair_keeps_clustered::<S, APART>(simd, pair, apart, s) {
+                        return false;
                     }
                 }
                 true
@@ -2011,6 +3616,139 @@ impl Lanes {
             },
         )
     }
+}
+
+/// Recomputes conservative world AABBs for the requested subset of kinematic leaf, mid and branch
+/// (super) groups from their links' already-placed world bounding spheres.
+#[inline(always)]
+fn update_hierarchy_bounds_subset<S: Simd>(
+    simd: S,
+    hier: &PairHierarchy,
+    leaves: &[usize],
+    mids: &[usize],
+    supers: &[usize],
+    s: &mut LaneState,
+) {
+    let h = s.hierarchy.as_deref_mut().expect("hierarchy scratch");
+    for &g in leaves {
+        let (start, end) = hier.leaves[g];
+        let l0 = hier.leaf_links[start];
+        let c0 = V3::load(simd, &s.bound[l0]);
+        let r0 = F::splat(simd, hier.r_pad[l0]);
+        let mut lo = V3 {
+            x: c0.x - r0,
+            y: c0.y - r0,
+            z: c0.z - r0,
+        };
+        let mut hi = V3 {
+            x: c0.x + r0,
+            y: c0.y + r0,
+            z: c0.z + r0,
+        };
+        for &l in &hier.leaf_links[start + 1..end] {
+            let c = V3::load(simd, &s.bound[l]);
+            let r = F::splat(simd, hier.r_pad[l]);
+            lo = lo.min(V3 {
+                x: c.x - r,
+                y: c.y - r,
+                z: c.z - r,
+            });
+            hi = hi.max(V3 {
+                x: c.x + r,
+                y: c.y + r,
+                z: c.z + r,
+            });
+        }
+        h.leaves[g] = LaneAabb {
+            min: lo.store(),
+            max: hi.store(),
+        };
+    }
+    for &m in mids {
+        let (start, end) = hier.mids[m];
+        if end - start <= 1 {
+            h.mids[m] = h.leaves[start];
+            continue;
+        }
+        let mut lo = V3::load(simd, &h.leaves[start].min);
+        let mut hi = V3::load(simd, &h.leaves[start].max);
+        for g in start + 1..end {
+            lo = lo.min(V3::load(simd, &h.leaves[g].min));
+            hi = hi.max(V3::load(simd, &h.leaves[g].max));
+        }
+        h.mids[m] = LaneAabb {
+            min: lo.store(),
+            max: hi.store(),
+        };
+    }
+    for &sg in supers {
+        let (start, end) = hier.supers[sg];
+        if end - start <= 1 {
+            h.supers[sg] = h.mids[start];
+            continue;
+        }
+        let mut lo = V3::load(simd, &h.mids[start].min);
+        let mut hi = V3::load(simd, &h.mids[start].max);
+        for m in start + 1..end {
+            lo = lo.min(V3::load(simd, &h.mids[m].min));
+            hi = hi.max(V3::load(simd, &h.mids[m].max));
+        }
+        h.supers[sg] = LaneAabb {
+            min: lo.store(),
+            max: hi.store(),
+        };
+    }
+}
+
+/// Whether two group AABBs are separated by more than `pad` (`apart * 1.0001 + 1e-5` when `APART`)
+/// on every lane (conservative: a `true` answer proves no sphere pair across the two groups can
+/// violate `apart`).
+#[inline(always)]
+fn aabb_separated<S: Simd, const APART: bool>(
+    min_a: V3<S>,
+    max_a: V3<S>,
+    min_b: V3<S>,
+    max_b: V3<S>,
+    pad: F<S>,
+) -> bool {
+    if APART {
+        ((max_a.x + pad).simd_lt(min_b.x)
+            | (max_b.x + pad).simd_lt(min_a.x)
+            | (max_a.y + pad).simd_lt(min_b.y)
+            | (max_b.y + pad).simd_lt(min_a.y)
+            | (max_a.z + pad).simd_lt(min_b.z)
+            | (max_b.z + pad).simd_lt(min_a.z))
+        .all_true()
+    } else {
+        (max_a.x.simd_lt(min_b.x)
+            | max_b.x.simd_lt(min_a.x)
+            | max_a.y.simd_lt(min_b.y)
+            | max_b.y.simd_lt(min_a.y)
+            | max_a.z.simd_lt(min_b.z)
+            | max_b.z.simd_lt(min_a.z))
+        .all_true()
+    }
+}
+
+/// Whether the conservative AABB lower-bound distance between two groups strictly exceeds
+/// `max(smin, 0)` on every lane, proving no link pair across the groups can lower `smin`.
+#[inline(always)]
+fn aabb_beyond<S: Simd>(
+    simd: S,
+    min_a: V3<S>,
+    max_a: V3<S>,
+    min_b: V3<S>,
+    max_b: V3<S>,
+    smin: F<S>,
+) -> bool {
+    let zero = F::splat(simd, 0.0);
+    let dx = (min_a.x - max_b.x).max(min_b.x - max_a.x).max(zero);
+    let dy = (min_a.y - max_b.y).max(min_b.y - max_a.y).max(zero);
+    let dz = (min_a.z - max_b.z).max(min_b.z - max_a.z).max(zero);
+    let d2 = dx * dx + dy * dy + dz * dz;
+    let cap = F::splat(simd, 1e6);
+    let lim = smin.max(zero).min(cap) + F::splat(simd, 1e-4);
+    (smin.simd_lt(cap) & d2.simd_gt(lim * lim)).all_true()
 }
 
 /// Whether every lane's hands keep `region`'s bounds, as `Region::contains` tests them: with `R`
@@ -2910,5 +4648,329 @@ mod tests {
             margin_kept > 10 && margin_blocked > 20,
             "margin_kept={margin_kept}, margin_blocked={margin_blocked}"
         );
+    }
+
+    fn panda_ring(count: usize) -> Robot {
+        use std::collections::HashMap;
+        use std::f32::consts::{PI, TAU};
+
+        use glam::Quat;
+
+        use crate::robot::Part;
+        use crate::types::Pose;
+
+        let mut one = fixtures::panda_options();
+        one.default_q = [0.0, -1.3, 0.0, -2.5, 0.0, 1.5, 0.8]
+            .iter()
+            .enumerate()
+            .map(|(k, &q)| (format!("panda_joint{}", k + 1), q))
+            .collect();
+        let parts: Vec<_> = (0..count)
+            .map(|arm| {
+                let angle = TAU * arm as f32 / count as f32;
+                Part {
+                    path: fixtures::PANDA.into(),
+                    prefix: format!("arm{arm}_"),
+                    base: Pose::new(
+                        0.55 * Vec3::new(angle.cos(), angle.sin(), 0.0),
+                        Quat::from_rotation_z(angle + PI),
+                    ),
+                }
+            })
+            .collect();
+        let prefixed = |map: &HashMap<String, f32>| {
+            parts
+                .iter()
+                .flat_map(|p| {
+                    map.iter()
+                        .map(move |(j, v)| (format!("{}{j}", p.prefix), *v))
+                })
+                .collect()
+        };
+        let spheres = one.collision_model.as_ref().unwrap();
+        let models: Vec<_> = parts.iter().map(|p| (p.prefix.as_str(), spheres)).collect();
+        Robot::assemble(
+            &parts,
+            &RobotOptions {
+                ee_links: (0..count).map(|i| format!("arm{i}_ee_link")).collect(),
+                default_q: prefixed(&one.default_q),
+                lock_joints: prefixed(&one.lock_joints),
+                collision_model: Some(CollisionModel::assemble(&models)),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    /// A multi-chain robot derives a kinematic bound hierarchy automatically and skips link-pair
+    /// checks across separated groups, while a single-chain robot builds no hierarchy.
+    #[test]
+    fn hierarchy_skips_separated_group_link_pairs() {
+        use std::collections::BTreeMap;
+
+        // Single-chain robot: no hierarchy, zero extra work.
+        let one_panda = fixtures::panda();
+        assert!(
+            !Lanes::new(&one_panda).has_hierarchy(),
+            "single-arm Panda must not build a bound hierarchy"
+        );
+
+        // Multi-finger synthetic hand (palm + 4 three-link fingers): hierarchy derives from
+        // kinematic branching without any per-robot flag or arm count special case.
+        let mut urdf = String::from(r#"<robot name="hand"><link name="palm"/>"#);
+        let mut spheres = BTreeMap::from([("palm".to_string(), vec![[0.0, 0.0, 0.0, 0.03]])]);
+        for f in 0..4 {
+            let x = (f as f32 - 1.5) * 0.05;
+            for seg in 0..3 {
+                let name = format!("f{f}_s{seg}");
+                let parent = if seg == 0 {
+                    "palm".to_string()
+                } else {
+                    format!("f{f}_s{}", seg - 1)
+                };
+                let (ox, oz) = if seg == 0 { (x, 0.05) } else { (0.0, 0.04) };
+                let _ = std::fmt::Write::write_fmt(
+                    &mut urdf,
+                    format_args!(
+                        r#"<link name="{name}"/><joint name="j_{name}" type="revolute">
+                    <parent link="{parent}"/><child link="{name}"/>
+                    <origin xyz="{ox} 0 {oz}"/><axis xyz="1 0 0"/>
+                    <limit lower="-1.2" upper="1.2" effort="1" velocity="1"/></joint>"#
+                    ),
+                );
+                spheres.insert(name, vec![[0.0, 0.0, 0.02, 0.01]]);
+            }
+        }
+        urdf.push_str("</robot>");
+        let hand = Robot::from_urdf(
+            &urdf,
+            &RobotOptions {
+                ee_links: vec!["f0_s2".into()],
+                collision_model: Some(CollisionModel {
+                    spheres,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            Lanes::new(&hand).has_hierarchy(),
+            "multi-finger hand must derive a kinematic bound hierarchy"
+        );
+
+        // Eight-arm Panda ring: separated arms at default_q must skip most of the 3,612 link pairs.
+        let eight = panda_ring(8);
+        let lanes = Lanes::new(&eight);
+        assert!(lanes.has_hierarchy(), "8-arm ring must build a hierarchy");
+        let empty = crate::cpu::prepare(&eight, &[World::default()]).unwrap();
+        let q = eight.default_q();
+        let mut scratch = lanes.scratch();
+        scratch.reset_counts();
+        let ok = fearless_simd::dispatch!(lanes.level(), simd => {
+            lanes.keeps(simd, &empty[0], q, [0.0; LANES], [0.0; LANES], None, &mut scratch)
+        });
+        assert!(ok, "8-arm default_q must be clear");
+        let total = eight.self_link_pairs.len();
+        let checked_keeps = scratch.link_pair_checks();
+        assert!(
+            checked_keeps < total / 4,
+            "hierarchy should skip most link pairs on separated 8-arm ring: checked {checked_keeps} of {total}"
+        );
+
+        scratch.reset_counts();
+        let mut out = [[0.0; 2]; 1];
+        fearless_simd::dispatch!(lanes.level(), simd => {
+            lanes.clearance(simd, &empty[0], q, &mut out, &mut scratch)
+        });
+        let checked_clear = scratch.link_pair_checks();
+        assert!(
+            checked_clear < total / 2,
+            "clearance hierarchy should prune distant group pairs: checked {checked_clear} of {total}"
+        );
+    }
+
+    /// Group bounds recomputed from placed link bounds are conservative on moving chains: both
+    /// `keeps` (apart = 0 and > 0, unheld and held) and `clearance` match the flat reference
+    /// identically across random and colliding configurations on clustered and unclustered rigs.
+    #[test]
+    fn hierarchy_is_conservative_and_matches_flat_on_random_and_touching_configs() {
+        use std::f32::consts::PI;
+
+        use glam::Quat;
+
+        use crate::robot::Part;
+        use crate::types::{Hand, Pose};
+
+        // 1. Four-arm Panda ring (unclustered, 838 pairs).
+        let four = panda_ring(4);
+        // 2. Two dense clustered UR5e arms facing each other (clustered, has_clusters = true).
+        let ur5e_path = "assets/ur5e/ur_description/urdf/ur5e.urdf";
+        let two_ur5e = Robot::assemble(
+            &[
+                Part {
+                    path: ur5e_path.into(),
+                    prefix: "left_".into(),
+                    base: Pose::new(Vec3::new(-0.45, 0.0, 0.0), Quat::IDENTITY),
+                },
+                Part {
+                    path: ur5e_path.into(),
+                    prefix: "right_".into(),
+                    base: Pose::new(Vec3::new(0.45, 0.0, 0.0), Quat::from_rotation_z(PI)),
+                },
+            ],
+            &RobotOptions {
+                ee_links: vec!["left_tool0".into(), "right_tool0".into()],
+                spheres: SphereOptions {
+                    budget: Some(512),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(two_ur5e.has_clusters, "dense two-UR5e must be clustered");
+
+        for robot in [four, two_ur5e] {
+            let lanes_hier = Lanes::new(&robot);
+            assert!(
+                lanes_hier.has_hierarchy(),
+                "{} must build a hierarchy",
+                robot.name()
+            );
+            let mut lanes_flat = lanes_hier.clone();
+            lanes_flat.hierarchy = None;
+
+            let n = robot.dof();
+            // Exercise all four primitive kinds (cuboid, sphere, rotated cylinder, rotated capsule)
+            // alongside an empty world to prove both world and self AABB pruning match flat.
+            let tilted = Quat::from_euler(glam::EulerRot::XYZ, 0.4, -0.5, 0.7);
+            let cluttered = World::new(vec![
+                Obstacle::new(
+                    Shape::Cuboid {
+                        half_extents: Vec3::new(0.8, 0.8, 0.04),
+                    },
+                    Pose::new(Vec3::new(0.0, 0.0, -0.05), Quat::from_rotation_z(0.3)),
+                ),
+                Obstacle::sphere(Vec3::new(0.15, -0.1, 0.45), 0.12),
+                Obstacle::new(
+                    Shape::Cylinder {
+                        radius: 0.18,
+                        half_height: 0.09,
+                    },
+                    Pose::new(Vec3::new(-0.1, 0.15, 0.2), tilted),
+                ),
+                Obstacle::new(
+                    Shape::Capsule {
+                        radius: 0.07,
+                        half_length: 0.22,
+                    },
+                    Pose::new(Vec3::new(0.0, 0.0, 0.7), tilted),
+                ),
+            ]);
+            let worlds = crate::cpu::prepare(&robot, &[World::default(), cluttered]).unwrap();
+            let mut rng = Rng::new(77 + n as u64);
+            let mut qs: Vec<Vec<f32>> = (0..128)
+                .map(|_| {
+                    (0..n)
+                        .map(|j| rng.range(robot.lower[j].max(-3.0), robot.upper[j].min(3.0)))
+                        .collect()
+                })
+                .collect();
+            qs.push(robot.default_q().to_vec());
+
+            let mut s_hier = lanes_hier.scratch();
+            let mut s_flat = lanes_flat.scratch();
+            let mut clear_count = 0usize;
+            let mut hit_count = 0usize;
+            for chunk in qs.chunks(LANES) {
+                let flat_q: Vec<f32> = chunk.iter().flatten().copied().collect();
+                let mut out_h = vec![[0.0; 2]; chunk.len()];
+                let mut out_f = vec![[0.0; 2]; chunk.len()];
+                fearless_simd::dispatch!(lanes_hier.level(), simd => {
+                    lanes_hier.clearance(simd, &worlds[0], &flat_q, &mut out_h, &mut s_hier);
+                    lanes_flat.clearance(simd, &worlds[0], &flat_q, &mut out_f, &mut s_flat);
+                });
+                assert_eq!(
+                    out_h,
+                    out_f,
+                    "{}: hierarchical clearance must match flat bit-for-bit",
+                    robot.name()
+                );
+                for (w_idx, world) in worlds.iter().enumerate() {
+                    for (margin_val, apart_val) in [(0.0f32, 0.0f32), (0.02, 0.015)] {
+                        let margin = [margin_val; LANES];
+                        let apart = [apart_val; LANES];
+                        let kh = fearless_simd::dispatch!(lanes_hier.level(), simd => {
+                            lanes_hier.keeps(simd, world, &flat_q, margin, apart, None, &mut s_hier)
+                        });
+                        let kf = fearless_simd::dispatch!(lanes_flat.level(), simd => {
+                            lanes_flat.keeps(simd, world, &flat_q, margin, apart, None, &mut s_flat)
+                        });
+                        assert_eq!(
+                            kh,
+                            kf,
+                            "{}: hierarchical keeps(world={w_idx}, margin={margin_val}, apart={apart_val}) diverged from flat",
+                            robot.name()
+                        );
+                    }
+                }
+                for c in &out_h {
+                    if c[1] >= 0.0 {
+                        clear_count += 1;
+                    } else {
+                        hit_count += 1;
+                    }
+                }
+            }
+            assert!(
+                clear_count > 10 && hit_count > 10,
+                "{}: expected both clear ({clear_count}) and colliding ({hit_count}) configs",
+                robot.name()
+            );
+
+            // Also verify held-joint caching with the hierarchy matches flat on single-arm legs.
+            let arm0 = robot.hand_joints(Hand(0));
+            let held: Vec<bool> = (0..n).map(|j| !arm0.contains(&j)).collect();
+            let base = robot.default_q().to_vec();
+            for step in 0..16 {
+                let mut batch = vec![];
+                for _ in 0..LANES {
+                    let mut q = base.clone();
+                    for &j in &arm0 {
+                        q[j] = rng.range(robot.lower[j].max(-3.0), robot.upper[j].min(3.0));
+                    }
+                    batch.extend_from_slice(&q);
+                }
+                let world = &worlds[step % worlds.len()];
+                let margin = if step % 2 == 0 {
+                    [0.0; LANES]
+                } else {
+                    [0.015; LANES]
+                };
+                let apart = if step % 2 == 0 {
+                    [0.0; LANES]
+                } else {
+                    [0.01; LANES]
+                };
+                let kh = fearless_simd::dispatch!(lanes_hier.level(), simd => {
+                    lanes_hier.prepare_held(simd, Some(step % worlds.len()), &held, &batch[..n], &mut s_hier);
+                    if step % 2 == 0 {
+                        lanes_hier.keeps_held_with::<_, false>(simd, world, &batch, margin, apart, None, &mut s_hier)
+                    } else {
+                        lanes_hier.keeps_held_with::<_, true>(simd, world, &batch, margin, apart, None, &mut s_hier)
+                    }
+                });
+                let kf = fearless_simd::dispatch!(lanes_flat.level(), simd => {
+                    lanes_flat.keeps(simd, world, &batch, margin, apart, None, &mut s_flat)
+                });
+                assert_eq!(
+                    kh,
+                    kf,
+                    "{}: held hierarchical check diverged from flat on step {step}",
+                    robot.name()
+                );
+            }
+        }
     }
 }
