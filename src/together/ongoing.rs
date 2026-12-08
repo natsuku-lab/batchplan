@@ -115,7 +115,7 @@ pub(crate) fn check_ongoing(robot: &Robot, p: &PlanProblem, i: usize) -> Result<
     Ok(())
 }
 
-pub(super) fn failure(robot: &Robot, p: &PlanProblem, why: sweep::Failure) -> PlanFailure {
+fn failure(robot: &Robot, p: &PlanProblem, why: sweep::Failure) -> PlanFailure {
     let sweep::Failure::Collision { time, contacts } = why else {
         return PlanFailure::NoSpline;
     };

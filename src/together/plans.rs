@@ -1,10 +1,11 @@
 //! Choose between the synchronized spline and independently timed arms.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
 use super::fit::{self, Job, Together};
-use super::{ongoing, sweep};
+use super::sweep;
 use crate::error::Result;
 use crate::timing::Remaining;
 use crate::{Device, JointState, PlanProblem, Robot, Timing, Trajectory, Worlds, held};
@@ -79,7 +80,7 @@ pub(crate) fn time_plans(
     let mut requests = Vec::new();
     let mut indexes = Vec::new();
     let mut moving = Vec::new();
-    let mut incumbents = Vec::new();
+    let mut problem_best: Vec<Option<usize>> = vec![None; problems.len()];
     for (i, p) in problems.iter().enumerate() {
         if matches!(&p.goal,crate::Goal::Poses(g) if g.iter().flatten().count()<2) {
             continue;
@@ -136,12 +137,8 @@ pub(crate) fn time_plans(
             }) {
                 continue;
             }
-            if result.seeds > 1
-                && p.ongoing.is_none()
-                && incumbents.last().is_none_or(|&(problem, _)| problem != i)
-                && let Some(seed) = result.best(i)
-            {
-                incumbents.push((i, seed));
+            if result.seeds > 1 && p.ongoing.is_none() && problem_best[i].is_none() {
+                problem_best[i] = result.best(i);
             }
             if p.start_motion.is_some() || !synchronized.is_empty() {
                 moving.push((ix, paths, synchronized.clone()));
@@ -161,11 +158,30 @@ pub(crate) fn time_plans(
             .map(|(ix, _, _)| problems[*ix / result.seeds].holding.as_slice())
             .collect();
         let groups = held::by_hold(device, worlds, &holds, |on, items| {
+            let mut best_bounds: HashMap<usize, f32> = HashMap::new();
             Ok(items
                 .iter()
                 .map(|&k| {
                     let (ix, paths, synchronized) = &moving[k];
-                    let p = &problems[*ix / result.seeds];
+                    let i = *ix / result.seeds;
+                    let p = &problems[i];
+                    let timing = Timing {
+                        start: p.start_motion.clone(),
+                        ..Default::default()
+                    };
+                    let incumbent = Trajectory::time(on.robot(), &result.paths[*ix], &timing).ok();
+                    let own = incumbent
+                        .as_ref()
+                        .map_or(f32::INFINITY, Trajectory::duration);
+                    let bound = problem_bound(
+                        on.robot(),
+                        result,
+                        &timing,
+                        problem_best[i],
+                        *ix,
+                        own,
+                        &mut best_bounds,
+                    );
                     (
                         *ix,
                         separate_clocks(
@@ -174,15 +190,8 @@ pub(crate) fn time_plans(
                             p,
                             paths.iter().map(Vec::as_slice),
                             synchronized,
-                            Trajectory::time(
-                                on.robot(),
-                                &result.paths[*ix],
-                                &Timing {
-                                    start: p.start_motion.clone(),
-                                    ..Default::default()
-                                },
-                            )
-                            .ok(),
+                            incumbent,
+                            bound,
                         ),
                     )
                 })
@@ -190,33 +199,45 @@ pub(crate) fn time_plans(
         })?;
         for (_, group) in groups {
             for (ix, t) in group {
-                record(robot, problems, result, ix, t);
+                record(result, ix, t);
             }
         }
     }
     if requests.is_empty() {
-        return bound_selected_seeds(device, worlds, problems, result, &incumbents);
+        return Ok(());
     }
-    result.timed.resize_with(result.paths.len(), || None);
     let holds: Vec<_> = requests.iter().map(|p| p.holding.as_slice()).collect();
     let groups = held::by_hold(device, worlds, &holds, |on, items| {
         let original: Vec<_> = items
             .iter()
             .map(|&k| Trajectory::time(on.robot(), &result.paths[indexes[k]], &Timing::default()))
             .collect();
+        let mut best_bounds: HashMap<usize, f32> = HashMap::new();
+        let timing = Timing::default();
+        let bounds: Vec<f32> = items
+            .iter()
+            .zip(&original)
+            .map(|(&k, t)| {
+                let ix = indexes[k];
+                let i = ix / result.seeds;
+                let own = t.as_ref().map_or(f32::INFINITY, Trajectory::duration);
+                problem_bound(
+                    on.robot(),
+                    result,
+                    &timing,
+                    problem_best[i],
+                    ix,
+                    own,
+                    &mut best_bounds,
+                )
+            })
+            .collect();
         let at_minimum: Vec<_> = items
             .iter()
             .zip(&original)
             .map(|(&k, t)| {
                 t.as_ref().is_ok_and(|t| {
-                    if !fit::all_at_minimum(on.robot(), &requests[k].paths, t.duration()) {
-                        return false;
-                    }
-                    let p = &problems[indexes[k] / result.seeds];
-                    let pins = held::pinned(&p.holding, &p.constraints);
-                    let region = (!pins.is_empty())
-                        .then(|| crate::constraint::Region::new(on.robot(), &pins));
-                    sweep::certify_region(on, worlds, p.world, t, region.as_ref()).is_ok()
+                    fit::all_at_minimum(on.robot(), &requests[k].paths, t.duration())
                 })
             })
             .collect();
@@ -226,9 +247,7 @@ pub(crate) fn time_plans(
             if !at_minimum[row]
                 && let Ok(mut job) = Job::new(on.robot(), &requests[k])
             {
-                if let Ok(t) = &original[row] {
-                    job.incumbent = t.duration();
-                }
+                job.incumbent = bounds[row];
                 jobs.push(job);
                 rows.push(row);
             }
@@ -242,26 +261,29 @@ pub(crate) fn time_plans(
         }
         Ok(items
             .iter()
+            .enumerate()
             .zip(answers)
             .zip(original)
-            .zip(at_minimum)
-            .map(|(((&k, answer), original), at_minimum)| {
+            .map(|(((row, &k), answer), original)| {
                 let ix = indexes[k];
                 let p = &problems[ix / result.seeds];
+                let bound = bounds[row];
                 let pins = held::pinned(&p.holding, &p.constraints);
                 let region =
                     (!pins.is_empty()).then(|| crate::constraint::Region::new(on.robot(), &pins));
                 let answer = answer.and_then(|c| {
+                    if c.trajectory.duration() > bound {
+                        return Err(fit::Rejected::Uncertified);
+                    }
                     if let Some(r) = region.as_ref() {
                         sweep::certify_region(on, worlds, p.world, &c.trajectory, Some(r))
                             .map_err(|_| fit::Rejected::Uncertified)?;
                     }
                     Ok(c)
                 });
-                let chosen = match (answer, original) {
-                    (Ok(c), Ok(t)) if c.trajectory.duration() <= t.duration() => Ok(c.trajectory),
-                    (_, Ok(t)) if at_minimum => Ok(t),
-                    (_, Ok(t)) if p.ongoing.is_none() => separate_clocks(
+                let chosen = match answer {
+                    Ok(c) => Some(c.trajectory),
+                    Err(_) if !at_minimum[row] && p.ongoing.is_none() => separate_clocks(
                         on,
                         worlds,
                         p,
@@ -270,13 +292,10 @@ pub(crate) fn time_plans(
                             .iter()
                             .map(|steps| steps[0].path.as_slice()),
                         &[],
-                        Some(t),
+                        original.ok(),
+                        bound,
                     ),
-                    (_, Ok(t)) => {
-                        sweep::certify_region(on, worlds, p.world, &t, region.as_ref()).map(|()| t)
-                    }
-                    (Ok(c), Err(_)) => Ok(c.trajectory),
-                    (Err(_), Err(_)) => Err(sweep::Failure::Uncertified),
+                    Err(_) => None,
                 };
                 (ix, chosen)
             })
@@ -284,121 +303,50 @@ pub(crate) fn time_plans(
     })?;
     for (_, group) in groups {
         for (ix, answer) in group {
-            record(robot, problems, result, ix, answer);
-        }
-    }
-    bound_selected_seeds(device, worlds, problems, result, &incumbents)
-}
-
-/// A seed with different geometry can become the winner under independent timing. If the
-/// shortest original seed missed the timing pass or its certificate, keep its duration as
-/// the bound for the problem as a whole.
-fn bound_selected_seeds(
-    d: &Device,
-    w: &Worlds,
-    problems: &[PlanProblem],
-    out: &mut crate::PlanResult,
-    original: &[(usize, usize)],
-) -> Result<()> {
-    let items: Vec<_> = original
-        .iter()
-        .copied()
-        .filter(|&(i, ix)| {
-            out.best(i) != Some(ix)
-                && (!out.valid[ix] || out.timed.get(ix).is_none_or(Option::is_none))
-        })
-        .collect();
-    if items.is_empty() {
-        return Ok(());
-    }
-    let holds: Vec<_> = items
-        .iter()
-        .map(|&(i, _)| problems[i].holding.as_slice())
-        .collect();
-    let groups = held::by_hold(d, w, &holds, |on, group| {
-        let mut answers = vec![];
-        for &k in group {
-            let (i, ix) = items[k];
-            let p = &problems[i];
-            let Ok(t) = Trajectory::time(
-                on.robot(),
-                &out.paths[ix],
-                &Timing {
-                    start: p.start_motion.clone(),
-                    ..Default::default()
-                },
-            ) else {
-                continue;
-            };
-            let bound = t.duration();
-            if out
-                .best(i)
-                .and_then(|a| out.timed.get(a)?.as_ref())
-                .is_some_and(|a| a.duration() <= bound)
-            {
-                continue;
-            }
-            let pins = held::pinned(&p.holding, &p.constraints);
-            let region =
-                (!pins.is_empty()).then(|| crate::constraint::Region::new(on.robot(), &pins));
-            answers.push((
-                i,
-                ix,
-                bound,
-                sweep::certify_region(on, w, p.world, &t, region.as_ref()).map(|()| t),
-            ));
-        }
-        Ok(answers)
-    })?;
-    for (_, group) in groups {
-        for (i, ix, bound, t) in group {
-            if t.is_ok() {
-                out.valid[ix] = true;
-                out.failures[i] = None;
-            } else {
-                for seed in i * out.seeds..(i + 1) * out.seeds {
-                    if out
-                        .timed
-                        .get(seed)
-                        .and_then(Option::as_ref)
-                        .is_none_or(|t| t.duration() > bound)
-                    {
-                        out.valid[seed] = false;
-                    }
-                }
-            }
-            record(d.robot(), problems, out, ix, t);
+            record(result, ix, answer);
         }
     }
     Ok(())
 }
 
-fn record(
+/// The synchronized duration ceiling for a seed: never lengthen its own synchronized timing or
+/// main's winning seed for the same problem.
+fn problem_bound(
     robot: &Robot,
-    problems: &[PlanProblem],
-    result: &mut crate::PlanResult,
+    result: &crate::PlanResult,
+    timing: &Timing,
+    best: Option<usize>,
     ix: usize,
-    answer: std::result::Result<Trajectory, sweep::Failure>,
-) {
-    let i = ix / result.seeds;
-    match answer {
-        Ok(t) => {
-            result.length[ix] = t.sampled_length();
-            if result.timed.is_empty() {
-                result.timed.resize_with(result.paths.len(), || None);
-            }
-            result.timed[ix] = Some(t);
+    own: f32,
+    cache: &mut HashMap<usize, f32>,
+) -> f32 {
+    let Some(best_ix) = best else {
+        return own;
+    };
+    if best_ix == ix {
+        return own;
+    }
+    let best_dur = *cache.entry(best_ix).or_insert_with(|| {
+        Trajectory::time(robot, &result.paths[best_ix], timing)
+            .map_or(f32::INFINITY, |t| t.duration())
+    });
+    own.min(best_dur)
+}
+
+fn record(result: &mut crate::PlanResult, ix: usize, answer: Option<Trajectory>) {
+    if let Some(t) = answer {
+        result.length[ix] = t.sampled_length();
+        if result.timed.is_empty() {
+            result.timed.resize_with(result.paths.len(), || None);
         }
-        Err(_) if problems[i].ongoing.is_some() => {}
-        Err(why) => {
-            result.valid[ix] = false;
-            result.failures[i] = Some(ongoing::failure(robot, &problems[i], why));
-        }
+        result.timed[ix] = Some(t);
     }
 }
 
 /// A shared grasp keeps the incumbent's exact state at every instant. A measured moving start
-/// similarly fixes each participating arm's initial velocity and acceleration.
+/// similarly fixes each participating arm's initial velocity and acceleration. Returns `None` to
+/// fall back to main's synchronized path whenever independent clocks cannot be certified within
+/// `bound`.
 fn separate_clocks<'a>(
     on: &Device,
     worlds: &Worlds,
@@ -406,7 +354,8 @@ fn separate_clocks<'a>(
     paths: impl Iterator<Item = &'a [f32]>,
     synchronized: &[usize],
     incumbent: Option<Trajectory>,
-) -> std::result::Result<Trajectory, sweep::Failure> {
+    bound: f32,
+) -> Option<Trajectory> {
     let robot = on.robot();
     let n = robot.dof();
     let mut start = JointState::new(n);
@@ -430,7 +379,7 @@ fn separate_clocks<'a>(
     let mut clocks = if synchronized.is_empty() {
         None
     } else {
-        Some(incumbent.clone().ok_or(sweep::Failure::Uncertified)?)
+        Some(incumbent?)
     };
     let mut owned = synchronized.to_vec();
     owned.sort_unstable();
@@ -452,8 +401,7 @@ fn separate_clocks<'a>(
             }
         }
         let Ok(mut t) = time(path, m) else {
-            clocks = None;
-            break;
+            return None;
         };
         if let Some(previous) = clocks.take() {
             t.remaining = Some(Remaining {
@@ -466,16 +414,12 @@ fn separate_clocks<'a>(
         owned.extend(active);
         clocks = Some(t);
     }
-    if let Some(t) = clocks
-        && incumbent
-            .as_ref()
-            .is_none_or(|s| t.duration() <= s.duration())
+    let t = clocks?;
+    if t.duration() <= bound
         && t.check(robot, Some(&start)).is_ok()
         && sweep::certify_region(on, worlds, p.world, &t, region.as_ref()).is_ok()
     {
-        return Ok(t);
+        return Some(t);
     }
-    let t = incumbent.ok_or(sweep::Failure::Uncertified)?;
-    sweep::certify_region(on, worlds, p.world, &t, region.as_ref())?;
-    Ok(t)
+    None
 }
