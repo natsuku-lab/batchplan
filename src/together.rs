@@ -301,8 +301,9 @@ impl<'a> Job<'a> {
             for (i, track) in self.tracks.iter().enumerate() {
                 let finish = self.finish(i);
                 if finish > self.now {
-                    let halfway = self.now + (finish - self.now).div_ceil(2);
-                    next = Some(next.map_or(halfway, |t: usize| t.min(halfway)));
+                    // Every intervening grid tick is a distinct relative placement. Once the
+                    // latest accepted motion ends, further delay changes no pose.
+                    next = Some(self.now + 1);
                 }
                 if let Some(leg) = track.legs.get(self.starts[i].len()) {
                     let ready = finish + leg.dwell;
@@ -668,4 +669,103 @@ fn solve(
         .into_iter()
         .map(|a| a.expect("each finished search has an answer"))
         .collect())
+}
+
+/// The order search caches disjoint chains for three or more hands; two independently timed
+/// tools need the same ownership test without enabling that search on a two-hand robot.
+fn arms(robot: &Robot) -> Option<std::borrow::Cow<'_, [Vec<usize>]>> {
+    if let Some(chains) = &robot.independent_arms {
+        Some(std::borrow::Cow::Borrowed(chains))
+    } else if robot.hands() == 2 && !robot.hands_share_joints() {
+        Some(std::borrow::Cow::Owned(
+            (0..2).map(|i| robot.hand_joints(crate::Hand(i))).collect(),
+        ))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn time_plans(
+    device: &Device,
+    worlds: &Worlds,
+    problems: &[crate::PlanProblem],
+    result: &mut crate::PlanResult,
+) -> Result<()> {
+    let robot = device.robot();
+    if robot.hands() < 2 {
+        return Ok(());
+    }
+    let Some(chains) = arms(robot) else {
+        return Ok(());
+    };
+    let n = robot.dof();
+    let mut requests = Vec::new();
+    let mut indexes = Vec::new();
+    for (i, p) in problems.iter().enumerate() {
+        if p.start_motion.is_some()
+            || !p.constraints.is_empty()
+            || p.holding
+                .iter()
+                .any(|h| !h.also.is_empty() || h.payload.is_some())
+        {
+            continue;
+        }
+        if matches!(&p.goal,crate::Goal::Poses(g) if g.iter().flatten().count()<2) {
+            continue;
+        }
+        let Some(ix) = result.best(i) else {
+            continue;
+        };
+        let cp = &result.paths[ix];
+        let first = &cp[..n];
+        let last = &cp[cp.len() - n..];
+        let active: Vec<_> = chains
+            .iter()
+            .filter(|chain| chain.iter().any(|&j| first[j] != last[j]))
+            .collect();
+        if active.len() < 2 {
+            continue;
+        }
+        let mut covered = vec![false; n];
+        let mut paths = Vec::new();
+        for chain in active {
+            let mut projected = first.repeat(cp.len() / n);
+            for &j in chain {
+                covered[j] = true;
+                for (a, b) in projected.chunks_mut(n).zip(cp.chunks(n)) {
+                    a[j] = b[j];
+                }
+            }
+            paths.push(projected);
+        }
+        if cp.chunks_exact(n).any(|q| {
+            q.iter()
+                .enumerate()
+                .any(|(j, &v)| !covered[j] && v != first[j])
+        }) {
+            continue;
+        }
+        let Ok(original) = Trajectory::time(robot, cp, &crate::Timing::default()) else {
+            continue;
+        };
+        requests.push(Together {
+            world: p.world,
+            holding: p.holding.clone(),
+            ..Together::new(paths)
+        });
+        indexes.push((ix, original));
+    }
+    if requests.is_empty() {
+        return Ok(());
+    }
+    let answers = together(device, worlds, &requests)?;
+    result.timed.resize_with(result.paths.len(), || None);
+    for ((ix, original), answer) in indexes.into_iter().zip(answers) {
+        let selected = match answer {
+            Ok(c) if c.trajectory.duration() <= original.duration() => c.trajectory,
+            _ => original,
+        };
+        result.timed[ix] = Some(selected);
+    }
+    Ok(())
 }

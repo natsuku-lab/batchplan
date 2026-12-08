@@ -509,6 +509,7 @@ impl fmt::Display for PlanFailure {
 /// are stored flat, problem by problem.
 #[derive(Clone, Debug)]
 pub struct PlanResult {
+    pub(crate) timed: Vec<Option<Trajectory>>,
     /// Seeds per problem: the searched path, then [`PlanOptions::seeds`] optimized ones.
     pub(crate) seeds: usize,
     /// Every seed's path as B-spline control points (`[points, dof]`): as many as
@@ -532,6 +533,8 @@ pub struct Planned<'a> {
     /// [`Trajectory::time`] times one: as many as [`PlanOptions::control_points`], or more
     /// where the searched path needed them. Empty for a seed that has none.
     pub path: &'a [f32],
+    /// Executable timing when the planner coordinates several arms or follows an ongoing motion.
+    pub trajectory: Option<&'a Trajectory>,
     /// Whether it passed validation, collision-free along it: always, for a problem's answer.
     pub valid: bool,
     /// Its joint-space length, or infinity for a seed without a path.
@@ -579,7 +582,12 @@ impl PlanResult {
     /// Seed `item`, problem by problem.
     fn seed(&self, item: usize) -> Planned<'_> {
         Planned {
-            path: &self.paths[item],
+            path: self
+                .timed
+                .get(item)
+                .and_then(Option::as_ref)
+                .map_or(&self.paths[item], |t| t.control_points.as_slice()),
+            trajectory: self.timed.get(item).and_then(Option::as_ref),
             valid: self.valid[item],
             length: self.length[item],
         }
@@ -595,6 +603,7 @@ impl PlanResult {
         }
         let items = problems * seeds;
         let mut out = Self {
+            timed: Vec::new(),
             seeds,
             paths: vec![Vec::new(); items],
             valid: vec![false; items],
@@ -616,7 +625,7 @@ impl PlanResult {
     }
 
     /// The item of the shortest valid seed of `problem`.
-    fn best(&self, problem: usize) -> Option<usize> {
+    pub(crate) fn best(&self, problem: usize) -> Option<usize> {
         (problem * self.seeds..(problem + 1) * self.seeds)
             .filter(|&i| self.valid[i])
             .min_by(|&a, &b| self.length[a].total_cmp(&self.length[b]))
@@ -636,7 +645,9 @@ pub fn plan(
     o: &PlanOptions,
 ) -> Result<PlanResult> {
     o.check()?;
-    plan_with(device, worlds, problems, &o.settings())
+    let mut result = plan_with(device, worlds, problems, &o.settings())?;
+    crate::together::time_plans(device, worlds, problems, &mut result)?;
+    Ok(result)
 }
 
 /// [`plan`] with the settings `o` fills in, the constants a caller cannot change among them.
@@ -1003,6 +1014,7 @@ fn planned(
     let robot = device.robot();
     let seeds = 1 + o.seeds;
     let mut result = PlanResult {
+        timed: Vec::new(),
         seeds,
         paths: vec![Vec::new(); problems.len() * seeds],
         valid: vec![false; problems.len() * seeds],
@@ -2705,6 +2717,7 @@ mod tests {
             (straight(2 * o.control_points), true),
         ] {
             let mut result = PlanResult {
+                timed: Vec::new(),
                 seeds: 1 + o.seeds,
                 paths: vec![searched, vec![], vec![]],
                 valid: vec![true, false, false],
