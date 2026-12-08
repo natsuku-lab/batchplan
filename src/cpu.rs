@@ -404,6 +404,8 @@ struct CollisionOut {
 /// world origin). The wrenches are zero between calls: `collision` zeroes each as it reads it.
 struct CollisionBuffers {
     centers: Vec<Vec3>,
+    bound_centers: Vec<Vec3>,
+    cluster_centers: Vec<Vec3>,
     force: Vec<Vec3>,
     moment: Vec<Vec3>,
 }
@@ -455,6 +457,12 @@ impl Scratch {
             q: vec![0.0; n],
             collision: CollisionBuffers {
                 centers: vec![Vec3::ZERO; robot.spheres.len()],
+                bound_centers: vec![Vec3::ZERO; links],
+                cluster_centers: if robot.has_clusters {
+                    vec![Vec3::ZERO; robot.link_clusters.len()]
+                } else {
+                    Vec::new()
+                },
                 force: vec![Vec3::ZERO; links],
                 moment: vec![Vec3::ZERO; links],
             },
@@ -614,13 +622,22 @@ fn collision<const GRADIENT: bool, const CLEARANCE: bool>(
     let (rot, pos) = (&fk.rot[..], &fk.pos[..]);
     let CollisionBuffers {
         centers: sc,
+        bound_centers: bc_all,
+        cluster_centers: cc_all,
         force,
         moment,
     } = buffers;
     for (c, sp) in sc.iter_mut().zip(&robot.spheres) {
         *c = rot[sp.link] * sp.center + pos[sp.link];
     }
+    for (link, &[_, count]) in robot.sphere_ranges.iter().enumerate() {
+        if count > 0 {
+            let b = robot.link_bounds[link];
+            bc_all[link] = rot[link] * Vec3::new(b[0], b[1], b[2]) + pos[link];
+        }
+    }
     let sc = &sc[..];
+    let bc_all = &bc_all[..];
     let mut touched = false;
     let (mut cost, mut wmin, mut smin) = (0.0f32, FAR, FAR);
     // An obstacle farther from a link's bounding sphere than the margin cannot add cost through the
@@ -635,7 +652,7 @@ fn collision<const GRADIENT: bool, const CLEARANCE: bool>(
             continue;
         }
         let b = robot.link_bounds[link];
-        let bc = rot[link] * Vec3::new(b[0], b[1], b[2]) + pos[link];
+        let bc = bc_all[link];
         // The world's obstacles in their order, a run of one kind at a time, so that the cost sums
         // in that order.
         for run in &world.runs {
@@ -686,83 +703,112 @@ fn collision<const GRADIENT: bool, const CLEARANCE: bool>(
     }
     // Likewise for link pairs whose bounding spheres are farther apart than the self margin.
     if robot.has_clusters {
+        for (link, &[base, count]) in robot.cluster_ranges.iter().enumerate() {
+            if count > 1 {
+                let (base, count) = (base as usize, count as usize);
+                let (r, p) = (rot[link], pos[link]);
+                for (dst, &cl) in cc_all[base..base + count]
+                    .iter_mut()
+                    .zip(&robot.link_clusters[base..base + count])
+                {
+                    *dst = r * Vec3::new(cl[0], cl[1], cl[2]) + p;
+                }
+            }
+        }
         (cost, smin, touched) = self_collision_clustered::<GRADIENT, CLEARANCE>(
             robot,
             w,
-            pos,
-            rot,
+            (bc_all, &cc_all[..]),
             sc,
             (cost, smin, touched),
             (force, moment),
         );
     } else {
         let gate = w.self_margin.max(0.0);
+        let slack_gate = gate + 1e-5;
+        let need_cost = w.self_collision != 0.0;
         for lp in &robot.self_link_pairs {
-            let (ba, bb) = (
-                robot.link_bounds[lp.a as usize],
-                robot.link_bounds[lp.b as usize],
-            );
-            let at = |link: u32, b: [f32; 4]| {
-                rot[link as usize] * Vec3::new(b[0], b[1], b[2]) + pos[link as usize]
-            };
-            let gap = (at(lp.a, ba) - at(lp.b, bb)).length() - ba[3] - bb[3];
-            if gap > gate {
-                smin = smin.min(gap);
-                continue;
-            }
-            let pairs = &robot.self_pairs[lp.first as usize..(lp.first + lp.count) as usize];
-            // One sphere pair's part of the cost and of its links' wrenches: written into both
-            // loops below, so that the one over every pair is the code it was.
-            macro_rules! pair {
-                ($a:expr, $b:expr) => {{
-                    let (a, b) = ($a as usize, $b as usize);
-                    let (sa, sb) = (&robot.spheres[a], &robot.spheres[b]);
-                    let diff = sc[a] - sc[b];
-                    let dist = diff.length();
-                    let d = dist - (sa.radius + sa.self_buffer) - (sb.radius + sb.self_buffer);
-                    smin = smin.min(d);
-                    let pen = w.self_margin - d;
-                    if pen > 0.0 && GRADIENT {
-                        let u = if dist > 1e-9 { diff / dist } else { Vec3::X };
-                        let g = 2.0 * w.self_collision * pen * u;
-                        let (la, lb) = (lp.a as usize, lp.b as usize);
-                        force[la] -= g;
-                        moment[la] -= sc[a].cross(g);
-                        force[lb] += g;
-                        moment[lb] += sc[b].cross(g);
-                        touched = true;
-                    }
-                    if pen > 0.0 {
-                        cost += w.self_collision * pen * pen;
-                    }
-                }};
-            }
+            let (la, lb) = (lp.a as usize, lp.b as usize);
+            let (ba, bb) = (robot.link_bounds[la], robot.link_bounds[lb]);
+            let (ca_bound, cb_bound) = (bc_all[la], bc_all[lb]);
+            let bsum = ba[3] + bb[3];
             if CLEARANCE {
-                for &[a, b] in pairs {
-                    pair!(a, b);
-                }
-                continue;
-            }
-            // The pairs come in runs, one sphere of link a with every sphere of link b
-            // (`Robot::self_pairs`). Where the clearance is not read, a sphere of a's past the
-            // margin from b's bounding sphere, and so from every sphere of b's, skips its run:
-            // such pairs add nothing to the cost or its gradient, and their number grows with the
-            // square of a robot's spheres. A hair past the margin, so that rounding never skips a
-            // pair that would have added.
-            let cb = at(lp.b, bb);
-            for run in pairs.chunks_exact(robot.sphere_ranges[lp.b as usize][1] as usize) {
-                let first = run[0][0] as usize;
-                debug_assert!(
-                    run.iter().all(|p| p[0] as usize == first),
-                    "a run is one sphere of link a with every sphere of link b"
-                );
-                let sa = &robot.spheres[first];
-                let near = (sc[first] - cb).length() - bb[3] - (sa.radius + sa.self_buffer);
-                if near > gate + 1e-5 {
+                let gap = (ca_bound - cb_bound).length() - bsum;
+                if gap > gate {
+                    smin = smin.min(gap);
                     continue;
                 }
-                for &[a, b] in run {
-                    pair!(a, b);
+            } else {
+                let reach = gate + bsum;
+                if (ca_bound - cb_bound).length_squared() > reach * reach {
+                    continue;
+                }
+            }
+            // Walk the two links' sphere ranges directly, rejecting outer spheres against link b's
+            // bound and inner sphere pairs by squared distance against `cut` (when `CLEARANCE`) or
+            // `self_margin` (when not).
+            let [first_a, count_a] = robot.sphere_ranges[la].map(|v| v as usize);
+            let [first_b, count_b] = robot.sphere_ranges[lb].map(|v| v as usize);
+            let a_side = &robot.spheres[first_a..first_a + count_a];
+            let (b_side, b_centers) = (
+                &robot.spheres[first_b..first_b + count_b],
+                &sc[first_b..first_b + count_b],
+            );
+            let mut cut = if CLEARANCE {
+                if need_cost {
+                    slack_gate.max(smin + 1e-5)
+                } else {
+                    smin + 1e-5
+                }
+            } else {
+                slack_gate
+            };
+            for (sa, &pa) in a_side.iter().zip(&sc[first_a..first_a + count_a]) {
+                let ra_s = sa.radius + sa.self_buffer;
+                let reach = cut + bb[3] + ra_s;
+                if reach > 0.0 && (pa - cb_bound).length_squared() > reach * reach {
+                    continue;
+                }
+                for (sb, &pb) in b_side.iter().zip(b_centers) {
+                    let rb_s = sb.radius + sb.self_buffer;
+                    let diff = pa - pb;
+                    let d2 = diff.length_squared();
+                    if CLEARANCE {
+                        let thresh = cut + ra_s + rb_s;
+                        if thresh > 0.0 && d2 >= thresh * thresh {
+                            continue;
+                        }
+                    } else {
+                        let thresh = w.self_margin + ra_s + rb_s + 1e-5;
+                        if thresh <= 0.0 || d2 >= thresh * thresh {
+                            continue;
+                        }
+                    }
+                    let dist = d2.sqrt();
+                    let d = dist - ra_s - rb_s;
+                    if CLEARANCE && d < smin {
+                        smin = d;
+                        cut = if need_cost {
+                            slack_gate.max(smin + 1e-5)
+                        } else {
+                            smin + 1e-5
+                        };
+                    }
+                    if !CLEARANCE || need_cost {
+                        let pen = w.self_margin - d;
+                        if pen > 0.0 && GRADIENT {
+                            let u = if dist > 1e-9 { diff / dist } else { Vec3::X };
+                            let g = 2.0 * w.self_collision * pen * u;
+                            force[la] -= g;
+                            moment[la] -= pa.cross(g);
+                            force[lb] += g;
+                            moment[lb] += pb.cross(g);
+                            touched = true;
+                        }
+                        if pen > 0.0 {
+                            cost += w.self_collision * pen * pen;
+                        }
+                    }
                 }
             }
         }
@@ -819,116 +865,140 @@ fn collision<const GRADIENT: bool, const CLEARANCE: bool>(
 fn self_collision_clustered<const GRADIENT: bool, const CLEARANCE: bool>(
     robot: &Robot,
     w: &CollisionWeights,
-    pos: &[Vec3],
-    rot: &[Mat3],
+    (bc_all, cc_all): (&[Vec3], &[Vec3]),
     sc: &[Vec3],
     (mut cost, mut smin, mut touched): (f32, f32, bool),
     (force, moment): (&mut [Vec3], &mut [Vec3]),
 ) -> (f32, f32, bool) {
-    let at = |link: usize, b: [f32; 4]| rot[link] * Vec3::new(b[0], b[1], b[2]) + pos[link];
     let gate = w.self_margin.max(0.0);
     let slack_gate = gate + 1e-5;
-    let need_cost = GRADIENT || w.self_collision > 0.0;
+    let need_cost = w.self_collision != 0.0;
     for lp in &robot.self_link_pairs {
         let (a_link, b_link) = (lp.a as usize, lp.b as usize);
         let (ba, bb) = (robot.link_bounds[a_link], robot.link_bounds[b_link]);
-        let (ca_bound0, cb_bound0) = (at(a_link, ba), at(b_link, bb));
-        let gap = (ca_bound0 - cb_bound0).length() - ba[3] - bb[3];
-        if gap > gate {
-            smin = smin.min(gap);
-            continue;
+        let (ca_bound0, cb_bound0) = (bc_all[a_link], bc_all[b_link]);
+        let bsum = ba[3] + bb[3];
+        if CLEARANCE {
+            let gap = (ca_bound0 - cb_bound0).length() - bsum;
+            if gap > gate {
+                smin = smin.min(gap);
+                continue;
+            }
+        } else {
+            let reach = gate + bsum;
+            if (ca_bound0 - cb_bound0).length_squared() > reach * reach {
+                continue;
+            }
         }
         let [ca_base0, nca0] = robot.cluster_ranges[a_link].map(|v| v as usize);
         let [cb_base0, ncb0] = robot.cluster_ranges[b_link].map(|v| v as usize);
         if nca0 == 1 && ncb0 == 1 {
-            // One sphere pair's part of the cost and of its links' wrenches, given each sphere and
-            // its centre.
-            macro_rules! pair {
-                ($sa:expr, $pa:expr, $sb:expr, $pb:expr) => {{
-                    let (sa, pa, sb, pb) = ($sa, $pa, $sb, $pb);
-                    let diff = pa - pb;
-                    let dist = diff.length();
-                    let d = dist - (sa.radius + sa.self_buffer) - (sb.radius + sb.self_buffer);
-                    if CLEARANCE {
-                        smin = smin.min(d);
-                    }
-                    let pen = w.self_margin - d;
-                    if pen > 0.0 && GRADIENT {
-                        let u = if dist > 1e-9 { diff / dist } else { Vec3::X };
-                        let g = 2.0 * w.self_collision * pen * u;
-                        force[a_link] -= g;
-                        moment[a_link] -= pa.cross(g);
-                        force[b_link] += g;
-                        moment[b_link] += pb.cross(g);
-                        touched = true;
-                    }
-                    if pen > 0.0 {
-                        cost += w.self_collision * pen * pen;
-                    }
-                }};
-            }
-            if CLEARANCE {
-                let pairs = &robot.self_pairs[lp.first as usize..(lp.first + lp.count) as usize];
-                for &[a, b] in pairs {
-                    let (a, b) = (a as usize, b as usize);
-                    pair!(&robot.spheres[a], sc[a], &robot.spheres[b], sc[b]);
+            // Walk the two unsplit links' sphere ranges directly (see the doc), rejecting outer
+            // spheres against link b's bound and inner sphere pairs by squared distance.
+            let [first_a, count_a] = robot.sphere_ranges[a_link].map(|v| v as usize);
+            let [first_b, count_b] = robot.sphere_ranges[b_link].map(|v| v as usize);
+            let a_side = &robot.spheres[first_a..first_a + count_a];
+            let (b_side, b_centers) = (
+                &robot.spheres[first_b..first_b + count_b],
+                &sc[first_b..first_b + count_b],
+            );
+            let mut cut = if CLEARANCE {
+                if need_cost {
+                    slack_gate.max(smin + 1e-5)
+                } else {
+                    smin + 1e-5
                 }
             } else {
-                // The link pair's sphere pairs, as the two links' ranges (see the doc). A sphere
-                // of a's past the margin from b's bounding sphere skips b's.
-                let [first_a, count_a] = robot.sphere_ranges[a_link].map(|v| v as usize);
-                let [first_b, count_b] = robot.sphere_ranges[b_link].map(|v| v as usize);
-                let a_side = &robot.spheres[first_a..first_a + count_a];
-                let (b_side, b_centers) = (
-                    &robot.spheres[first_b..first_b + count_b],
-                    &sc[first_b..first_b + count_b],
-                );
-                for (sa, &pa) in a_side.iter().zip(&sc[first_a..first_a + count_a]) {
-                    let near = (pa - cb_bound0).length() - bb[3] - (sa.radius + sa.self_buffer);
-                    if near > slack_gate {
-                        continue;
+                slack_gate
+            };
+            for (sa, &pa) in a_side.iter().zip(&sc[first_a..first_a + count_a]) {
+                let ra_s = sa.radius + sa.self_buffer;
+                let reach = cut + bb[3] + ra_s;
+                if reach > 0.0 && (pa - cb_bound0).length_squared() > reach * reach {
+                    continue;
+                }
+                for (sb, &pb) in b_side.iter().zip(b_centers) {
+                    let rb_s = sb.radius + sb.self_buffer;
+                    let diff = pa - pb;
+                    let d2 = diff.length_squared();
+                    if CLEARANCE {
+                        let thresh = cut + ra_s + rb_s;
+                        if thresh > 0.0 && d2 >= thresh * thresh {
+                            continue;
+                        }
+                    } else {
+                        let thresh = w.self_margin + ra_s + rb_s + 1e-5;
+                        if thresh <= 0.0 || d2 >= thresh * thresh {
+                            continue;
+                        }
                     }
-                    for (sb, &pb) in b_side.iter().zip(b_centers) {
-                        pair!(sa, pa, sb, pb);
+                    let dist = d2.sqrt();
+                    let d = dist - ra_s - rb_s;
+                    if CLEARANCE && d < smin {
+                        smin = d;
+                        cut = if need_cost {
+                            slack_gate.max(smin + 1e-5)
+                        } else {
+                            smin + 1e-5
+                        };
+                    }
+                    if !CLEARANCE || need_cost {
+                        let pen = w.self_margin - d;
+                        if pen > 0.0 && GRADIENT {
+                            let u = if dist > 1e-9 { diff / dist } else { Vec3::X };
+                            let g = 2.0 * w.self_collision * pen * u;
+                            force[a_link] -= g;
+                            moment[a_link] -= pa.cross(g);
+                            force[b_link] += g;
+                            moment[b_link] += pb.cross(g);
+                            touched = true;
+                        }
+                        if pen > 0.0 {
+                            cost += w.self_collision * pen * pen;
+                        }
                     }
                 }
             }
             continue;
         }
         let swapped = ba[3] < bb[3];
-        let (la, lb, ca_base, nca, cb_base, ncb, cb_bound) = if swapped {
-            (b_link, a_link, cb_base0, ncb0, ca_base0, nca0, ca_bound0)
+        let (la, lb, ca_base, nca, cb_base, ncb, ca_bound, cb_bound) = if swapped {
+            (
+                b_link, a_link, cb_base0, ncb0, ca_base0, nca0, cb_bound0, ca_bound0,
+            )
         } else {
-            (a_link, b_link, ca_base0, nca0, cb_base0, ncb0, cb_bound0)
+            (
+                a_link, b_link, ca_base0, nca0, cb_base0, ncb0, ca_bound0, cb_bound0,
+            )
         };
         let lb_bound = robot.link_bounds[lb];
         let [first_a, count_a] = robot.sphere_ranges[la].map(|v| v as usize);
         let [first_b, count_b] = robot.sphere_ranges[lb].map(|v| v as usize);
-        // When `CLEARANCE` is true, prune only past `max(slack_gate, smin + 1e-5)` (or
-        // `smin + 1e-5` when cost/gradient are zero): exact branch-and-bound with zero
-        // discontinuity in `smin` across backends. When `CLEARANCE` is false, prune at
-        // `slack_gate` with squared distances.
-        for ca_i in 0..nca {
-            let cl_a = robot.link_clusters[ca_base + ca_i];
-            let ca_c = at(la, cl_a);
-            if nca > 1 {
-                if CLEARANCE {
-                    let cut = if need_cost {
-                        slack_gate.max(smin + 1e-5)
-                    } else {
-                        smin + 1e-5
-                    };
-                    if (ca_c - cb_bound).length() - cl_a[3] - lb_bound[3] > cut {
-                        continue;
-                    }
-                } else {
-                    let reach = slack_gate + cl_a[3] + lb_bound[3];
-                    if (ca_c - cb_bound).length_squared() > reach * reach {
-                        continue;
-                    }
-                }
+        let mut cut = if CLEARANCE {
+            if need_cost {
+                slack_gate.max(smin + 1e-5)
+            } else {
+                smin + 1e-5
             }
-            let ca_r = cl_a[3];
+        } else {
+            slack_gate
+        };
+        // When `CLEARANCE` is true, prune by squared distance past `max(slack_gate, smin + 1e-5)`
+        // (or `smin + 1e-5` when `w.self_collision == 0.0`): exact branch-and-bound with zero
+        // discontinuity in `smin` across backends. When `CLEARANCE` is false, prune at
+        // `slack_gate`.
+        for ca_i in 0..nca {
+            let (ca_c, ca_r) = if nca > 1 {
+                let cl_a = robot.link_clusters[ca_base + ca_i];
+                let ca_c = cc_all[ca_base + ca_i];
+                let reach = cut + cl_a[3] + lb_bound[3];
+                if reach > 0.0 && (ca_c - cb_bound).length_squared() > reach * reach {
+                    continue;
+                }
+                (ca_c, cl_a[3])
+            } else {
+                (ca_bound, robot.link_bounds[la][3])
+            };
             let a_start = first_a + ca_i * CLUSTER_SIZE;
             let a_end = if nca == 1 {
                 first_a + count_a
@@ -938,21 +1008,10 @@ fn self_collision_clustered<const GRADIENT: bool, const CLEARANCE: bool>(
             for cb_i in 0..ncb {
                 let (cb_c, cb_r) = if ncb > 1 {
                     let cl_b = robot.link_clusters[cb_base + cb_i];
-                    let cb_c = at(lb, cl_b);
-                    if CLEARANCE {
-                        let cut = if need_cost {
-                            slack_gate.max(smin + 1e-5)
-                        } else {
-                            smin + 1e-5
-                        };
-                        if (ca_c - cb_c).length() - ca_r - cl_b[3] > cut {
-                            continue;
-                        }
-                    } else {
-                        let reach = slack_gate + ca_r + cl_b[3];
-                        if (ca_c - cb_c).length_squared() > reach * reach {
-                            continue;
-                        }
+                    let cb_c = cc_all[cb_base + cb_i];
+                    let reach = cut + ca_r + cl_b[3];
+                    if reach > 0.0 && (ca_c - cb_c).length_squared() > reach * reach {
+                        continue;
                     }
                     (cb_c, cl_b[3])
                 } else {
@@ -967,55 +1026,60 @@ fn self_collision_clustered<const GRADIENT: bool, const CLEARANCE: bool>(
                 for a in a_start..a_end {
                     let sa = &robot.spheres[a];
                     let ra_s = sa.radius + sa.self_buffer;
-                    if CLEARANCE {
-                        let cut = if need_cost {
-                            slack_gate.max(smin + 1e-5)
-                        } else {
-                            smin + 1e-5
-                        };
-                        if (sc[a] - cb_c).length() - cb_r - ra_s > cut {
-                            continue;
-                        }
-                    } else {
-                        let reach = slack_gate + cb_r + ra_s;
-                        if (sc[a] - cb_c).length_squared() > reach * reach {
-                            continue;
-                        }
+                    let reach = cut + cb_r + ra_s;
+                    if reach > 0.0 && (sc[a] - cb_c).length_squared() > reach * reach {
+                        continue;
                     }
                     for b in b_start..b_end {
                         let sb = &robot.spheres[b];
                         let rb_s = sb.radius + sb.self_buffer;
                         let diff = sc[a] - sc[b];
-                        let dist = if CLEARANCE {
-                            diff.length()
+                        let d2 = diff.length_squared();
+                        if CLEARANCE {
+                            let thresh = cut + ra_s + rb_s;
+                            if thresh > 0.0 && d2 >= thresh * thresh {
+                                continue;
+                            }
                         } else {
                             let thresh = w.self_margin + ra_s + rb_s + 1e-5;
-                            let d2 = diff.length_squared();
                             if thresh <= 0.0 || d2 >= thresh * thresh {
                                 continue;
                             }
-                            d2.sqrt()
-                        };
+                        }
+                        let dist = d2.sqrt();
                         let d = if swapped {
                             dist - rb_s - ra_s
                         } else {
                             dist - ra_s - rb_s
                         };
-                        if CLEARANCE {
-                            smin = smin.min(d);
+                        if CLEARANCE && d < smin {
+                            smin = d;
+                            cut = if need_cost {
+                                slack_gate.max(smin + 1e-5)
+                            } else {
+                                smin + 1e-5
+                            };
                         }
-                        let pen = w.self_margin - d;
-                        if pen > 0.0 && GRADIENT {
-                            let u = if dist > 1e-9 { diff / dist } else { Vec3::X };
-                            let g = 2.0 * w.self_collision * pen * u;
-                            force[la] -= g;
-                            moment[la] -= sc[a].cross(g);
-                            force[lb] += g;
-                            moment[lb] += sc[b].cross(g);
-                            touched = true;
-                        }
-                        if pen > 0.0 {
-                            cost += w.self_collision * pen * pen;
+                        if !CLEARANCE || need_cost {
+                            let pen = w.self_margin - d;
+                            if pen > 0.0 && GRADIENT {
+                                let u = if dist > 1e-9 {
+                                    diff / dist
+                                } else if swapped {
+                                    -Vec3::X
+                                } else {
+                                    Vec3::X
+                                };
+                                let g = 2.0 * w.self_collision * pen * u;
+                                force[la] -= g;
+                                moment[la] -= sc[a].cross(g);
+                                force[lb] += g;
+                                moment[lb] += sc[b].cross(g);
+                                touched = true;
+                            }
+                            if pen > 0.0 {
+                                cost += w.self_collision * pen * pen;
+                            }
                         }
                     }
                 }

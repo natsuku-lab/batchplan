@@ -22,9 +22,7 @@ READY = {"j1": 0.0, "j2": 30.0, "j3": 0.0, "j4": 90.0, "j5": 0.0, "j6": 60.0, "j
 # What the fit holds tighter than the rest: the fingers, to grasp a 2.4 cm peg and keep off the
 # table under it. At 2 mm each finger took 105 spheres and the palms at 3 mm 123 each, past a
 # budget of 400 (the load error said so, and what would fit). The pedestal is a link no joint
-# moves: held to 3 cm it leaves the arms most of the budget. The default 10,000 configurations
-# that find pairs never in contact left the two hands' fingers unchecked against each other;
-# 200,000 check every pair MuJoCo finds touching (`python -m oracle.qualify`).
+# moves: held to 3 cm it leaves the arms most of the budget.
 TOLERANCES = {f"{side}_finger_{pad}": 0.003 for side in SIDES for pad in "ab"}
 TOLERANCES["base"] = 0.03
 
@@ -46,7 +44,7 @@ DUO = Description(
     home={
         f"{side}_{joint}": math.radians(value) for side in SIDES for joint, value in READY.items()
     },
-    spheres=bp.SphereOptions(budget=768, self_collision_samples=200_000),
+    spheres=bp.SphereOptions(budget=768),
     sphere_tolerances=TOLERANCES,
     # The spheres `python -m oracle.qualify --write` fitted, committed so every load has them.
     collision_model=ASSETS / "duo_collision.json",

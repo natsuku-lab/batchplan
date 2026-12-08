@@ -1,6 +1,5 @@
 //! Robot model: a kinematic tree with collision spheres, built from a robot description file.
 
-#[cfg(feature = "plan")]
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Reverse;
@@ -142,6 +141,26 @@ pub(crate) struct Link {
     /// The link's collision geometry in its frame; mesh files are read only when something needs
     /// the meshes.
     pub(crate) shapes: Vec<Shape>,
+}
+
+impl Link {
+    /// Source geometry for pair proofs. The sphere fit keeps its usual triangulated hull.
+    pub(crate) fn proof_meshes<'a>(&self, fitted: &'a [TriMesh]) -> Option<Cow<'a, [TriMesh]>> {
+        let mut source = Cow::Borrowed(fitted);
+        for (i, shape) in self.shapes.iter().enumerate() {
+            if let Some(raw) = shape.hull_source() {
+                source.to_mut()[i] = raw.ok()?;
+            }
+        }
+        Some(source)
+    }
+
+    pub(crate) fn mesh_error(&self) -> f64 {
+        self.shapes
+            .iter()
+            .map(|s| s.geometry.mesh_error())
+            .fold(0.0, f64::max)
+    }
 }
 
 /// A link a locked joint moves (`RobotOptions::lock_joints`), its own joint folded into its

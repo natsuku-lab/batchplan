@@ -270,9 +270,12 @@ pub(crate) struct Lanes {
     self_radius: Vec<f32>,
     /// Each link's spheres, `first..end`.
     link_spheres: Vec<(usize, usize)>,
-    /// Link pairs checked for self-collision, `(outer, inner)` with `inner`'s bounding sphere no
-    /// wider than `outer`'s.
-    pairs: Vec<(usize, usize)>,
+    /// Link pairs checked for self-collision: `(outer, inner, rsum, rsum_sq)` with `inner`'s
+    /// bounding sphere no wider than `outer`'s.
+    pairs: Vec<(usize, usize, f32, f32)>,
+    /// Unique link indices appearing in `pairs`, so self-collision populates their world bounding
+    /// sphere centres once before looping over `pairs`.
+    pair_links: Vec<usize>,
     /// Spatial sub-clusters per link (`[x, y, z, radius]` in link frame), indexed by
     /// `cluster_ranges`.
     clusters: Vec<[f32; 4]>,
@@ -298,6 +301,10 @@ pub(crate) struct LaneScratch {
     /// loaded.
     cluster_centers: Vec<[Stored; 3]>,
     clusters_placed: Vec<bool>,
+    /// Whether each spatial cluster's sphere centres (`start..end`) are in `centers` for the
+    /// configurations loaded, so overlapping clusters transform only their own spheres rather than
+    /// the whole link.
+    cluster_spheres_placed: Vec<bool>,
     /// Each link's bounding sphere's centre, and whether it is there for the configurations
     /// loaded.
     bound: Vec<[Stored; 3]>,
@@ -375,17 +382,29 @@ impl Lanes {
                 )
             })
             .collect();
-        let pairs: Vec<(usize, usize)> = robot
+        let pairs: Vec<(usize, usize, f32, f32)> = robot
             .self_link_pairs
             .iter()
             .map(|lp| {
                 let (a, b) = (lp.a as usize, lp.b as usize);
-                if robot.link_bounds[a][3] < robot.link_bounds[b][3] {
+                let (outer, inner) = if robot.link_bounds[a][3] < robot.link_bounds[b][3] {
                     (b, a)
                 } else {
                     (a, b)
-                }
+                };
+                let rsum = robot.link_bounds[outer][3] + robot.link_bounds[inner][3];
+                (outer, inner, rsum, rsum * rsum)
             })
+            .collect();
+        let mut seen_pair_link = vec![false; robot.links.len()];
+        for &(a, b, _, _) in &pairs {
+            seen_pair_link[a] = true;
+            seen_pair_link[b] = true;
+        }
+        let pair_links: Vec<usize> = seen_pair_link
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, used)| used.then_some(i))
             .collect();
         let cluster_ranges: Vec<(usize, usize)> = robot
             .cluster_ranges
@@ -425,6 +444,7 @@ impl Lanes {
                 .map(|s| s.radius + s.self_buffer)
                 .collect(),
             pairs,
+            pair_links,
             clusters: robot.link_clusters.clone(),
             cluster_ranges,
             has_clusters: robot.has_clusters,
@@ -474,6 +494,7 @@ impl Lanes {
             placed: vec![false; links],
             cluster_centers: vec![zero; clusters],
             clusters_placed: vec![false; cluster_links],
+            cluster_spheres_placed: vec![false; clusters],
             bound: vec![zero; links],
             bounded: vec![false; links],
         }
@@ -515,6 +536,26 @@ impl Lanes {
         }
     }
 
+    /// One cluster's sphere centres (`start..end`) of `link`, once per load. Must inline into the
+    /// caller's dispatched SIMD level, as `place` and `place_clusters` do.
+    #[inline(always)]
+    fn place_cluster<S: Simd>(
+        &self,
+        simd: S,
+        link: usize,
+        (cluster, start, end): (usize, usize, usize),
+        s: &mut LaneScratch,
+    ) {
+        if s.placed[link] || s.cluster_spheres_placed[cluster] {
+            return;
+        }
+        s.cluster_spheres_placed[cluster] = true;
+        let (rot, pos) = (M3::load(simd, &s.rot[link]), V3::load(simd, &s.pos[link]));
+        for i in start..end {
+            s.centers[i] = rot.times(self.centers[i]).add(pos).store();
+        }
+    }
+
     /// Link `link`'s sphere centres, once per load.
     #[inline(always)]
     fn place<S: Simd>(&self, simd: S, link: usize, s: &mut LaneScratch) {
@@ -536,6 +577,7 @@ impl Lanes {
         s.placed.fill(false);
         if self.has_clusters {
             s.clusters_placed.fill(false);
+            s.cluster_spheres_placed.fill(false);
         }
         s.bounded.fill(false);
         let n = self.dof;
@@ -671,29 +713,36 @@ impl Lanes {
         let smin = if self.has_clusters {
             self.self_clearance_clustered(simd, s)
         } else {
+            for &link in &self.pair_links {
+                self.bound_center(simd, link, s);
+            }
             let mut smin = far;
-            for &(a, b) in &self.pairs {
-                let (ba, bb) = (self.bounds[a], self.bounds[b]);
-                let ca = self.bound_center(simd, a, s);
-                let cb = self.bound_center(simd, b, s);
-                let gap = ca.sub(cb).length() - (ba[3] + bb[3]);
+            for &(a, b, rsum, _) in &self.pairs {
+                let ca = V3::load(simd, &s.bound[a]);
+                let cb = V3::load(simd, &s.bound[b]);
+                let gap = ca.sub(cb).length() - rsum;
                 let near = gap.simd_le(zero);
                 if !near.any_true() {
                     smin = smin.min(gap);
                     continue;
                 }
+                let bb_r = self.bounds[b][3];
                 self.place(simd, a, s);
-                self.place(simd, b, s);
                 let (first_a, end_a) = self.link_spheres[a];
                 let (first_b, end_b) = self.link_spheres[b];
+                let mut placed_b = s.placed[b];
                 let mut pair_min = far;
                 for i in first_a..end_a {
                     let ci = V3::load(simd, &s.centers[i]);
                     let ri = self.self_radius[i];
-                    let s_gap = ci.sub(cb).length() - (ri + bb[3]);
+                    let s_gap = ci.sub(cb).length() - (ri + bb_r);
                     let cut = smin.min(pair_min) + slack;
                     if !(near & s_gap.simd_le(cut)).any_true() {
                         continue;
+                    }
+                    if !placed_b {
+                        self.place(simd, b, s);
+                        placed_b = true;
                     }
                     for j in first_b..end_b {
                         let d = ci.sub(V3::load(simd, &s.centers[j]));
@@ -829,29 +878,33 @@ impl Lanes {
         if self.has_clusters {
             return self.self_keeps_clustered::<S, APART>(simd, apart, s);
         }
-        for &(a, b) in &self.pairs {
-            let (ba, bb) = (self.bounds[a], self.bounds[b]);
-            let (ca, cb) = (self.bound_center(simd, a, s), self.bound_center(simd, b, s));
-            let reach = ba[3] + bb[3];
+        for &link in &self.pair_links {
+            self.bound_center(simd, link, s);
+        }
+        let no_hit = F::splat(simd, 0.0).simd_lt(F::splat(simd, 0.0));
+        for &(a, b, reach, reach_sq) in &self.pairs {
+            let (ca, cb) = (V3::load(simd, &s.bound[a]), V3::load(simd, &s.bound[b]));
             let gap = ca.sub(cb).length_squared();
             let near = if APART {
                 let reach = apart + reach;
                 gap.simd_lt(reach * reach)
             } else {
-                gap.simd_lt(F::splat(simd, reach * reach))
+                gap.simd_lt(F::splat(simd, reach_sq))
             };
             if !near.any_true() {
                 continue;
             }
+            let bb_r = self.bounds[b][3];
             self.place(simd, a, s);
-            self.place(simd, b, s);
             let (first_a, end_a) = self.link_spheres[a];
             let (first_b, end_b) = self.link_spheres[b];
+            let mut b_ready = false;
             for i in first_a..end_a {
                 let ci = V3::load(simd, &s.centers[i]);
+                let ri = self.self_radius[i];
                 // Out of reach of link b's bounding sphere, out of reach of its spheres; a hair
                 // wide, so it never rules out what the exact test would not.
-                let near = (self.self_radius[i] + bb[3]) * 1.0001 + 1e-6;
+                let near = (ri + bb_r) * 1.0001 + 1e-6;
                 let gap = ci.sub(cb).length_squared();
                 let reached = if APART {
                     let near = apart + near;
@@ -862,18 +915,24 @@ impl Lanes {
                 if !reached.any_true() {
                     continue;
                 }
+                if !b_ready {
+                    self.place(simd, b, s);
+                    b_ready = true;
+                }
+                let mut hit = no_hit;
                 for j in first_b..end_b {
-                    let r = self.self_radius[i] + self.self_radius[j];
+                    let r = ri + self.self_radius[j];
                     let d = ci.sub(V3::load(simd, &s.centers[j])).length_squared();
-                    let hit = if APART {
+                    let one = if APART {
                         let r = apart + r;
                         d.simd_lt(r * r)
                     } else {
                         d.simd_lt(F::splat(simd, r * r))
                     };
-                    if hit.any_true() {
-                        return false;
-                    }
+                    hit |= one;
+                }
+                if hit.any_true() {
+                    return false;
                 }
             }
         }
@@ -891,17 +950,20 @@ impl Lanes {
                 let zero = F::splat(simd, 0.0);
                 let slack = F::splat(simd, 1e-5);
                 let far = F::splat(simd, FAR);
+                for &link in &self.pair_links {
+                    self.bound_center(simd, link, s);
+                }
                 let mut smin = far;
-                for &(a, b) in &self.pairs {
-                    let (ba, bb) = (self.bounds[a], self.bounds[b]);
-                    let ca = self.bound_center(simd, a, s);
-                    let cb = self.bound_center(simd, b, s);
-                    let gap = ca.sub(cb).length() - (ba[3] + bb[3]);
+                for &(a, b, rsum, _) in &self.pairs {
+                    let ca = V3::load(simd, &s.bound[a]);
+                    let cb = V3::load(simd, &s.bound[b]);
+                    let gap = ca.sub(cb).length() - rsum;
                     let near = gap.simd_le(zero);
                     if !near.any_true() {
                         smin = smin.min(gap);
                         continue;
                     }
+                    let (ba, bb) = (self.bounds[a], self.bounds[b]);
                     let (first_a, end_a) = self.link_spheres[a];
                     let (first_b, end_b) = self.link_spheres[b];
                     let (ca_base, nca) = self.cluster_ranges[a];
@@ -909,7 +971,7 @@ impl Lanes {
                     let mut pair_min = far;
                     if nca == 1 && ncb == 1 {
                         self.place(simd, a, s);
-                        self.place(simd, b, s);
+                        let mut placed_b = s.placed[b];
                         for i in first_a..end_a {
                             let ci = V3::load(simd, &s.centers[i]);
                             let ri = self.self_radius[i];
@@ -917,6 +979,10 @@ impl Lanes {
                             let cut = smin.min(pair_min) + slack;
                             if !(near & s_gap.simd_le(cut)).any_true() {
                                 continue;
+                            }
+                            if !placed_b {
+                                self.place(simd, b, s);
+                                placed_b = true;
                             }
                             for j in first_b..end_b {
                                 let d = ci.sub(V3::load(simd, &s.centers[j]));
@@ -962,14 +1028,32 @@ impl Lanes {
                                 } else {
                                     (cb, bb[3])
                                 };
-                                self.place(simd, a, s);
-                                self.place(simd, b, s);
                                 let b_start = first_b + cb_i * CLUSTER_SIZE;
                                 let b_end = if ncb == 1 {
                                     end_b
                                 } else {
                                     (b_start + CLUSTER_SIZE).min(end_b)
                                 };
+                                if nca > 1 {
+                                    self.place_cluster(
+                                        simd,
+                                        a,
+                                        (ca_base + ca_i, a_start, a_end),
+                                        s,
+                                    );
+                                } else {
+                                    self.place(simd, a, s);
+                                }
+                                if ncb > 1 {
+                                    self.place_cluster(
+                                        simd,
+                                        b,
+                                        (cb_base + cb_i, b_start, b_end),
+                                        s,
+                                    );
+                                } else {
+                                    self.place(simd, b, s);
+                                }
                                 for i in a_start..a_end {
                                     let ci = V3::load(simd, &s.centers[i]);
                                     let ri = self.self_radius[i];
@@ -1009,30 +1093,34 @@ impl Lanes {
         simd.vectorize(
             #[inline(always)]
             || {
-                for &(a, b) in &self.pairs {
-                    let (ba, bb) = (self.bounds[a], self.bounds[b]);
-                    let (ca, cb) = (self.bound_center(simd, a, s), self.bound_center(simd, b, s));
-                    let reach = ba[3] + bb[3];
+                for &link in &self.pair_links {
+                    self.bound_center(simd, link, s);
+                }
+                let no_hit = F::splat(simd, 0.0).simd_lt(F::splat(simd, 0.0));
+                for &(a, b, reach, reach_sq) in &self.pairs {
+                    let (ca, cb) = (V3::load(simd, &s.bound[a]), V3::load(simd, &s.bound[b]));
                     let gap = ca.sub(cb).length_squared();
                     let near = if APART {
                         let reach = apart + reach;
                         gap.simd_lt(reach * reach)
                     } else {
-                        gap.simd_lt(F::splat(simd, reach * reach))
+                        gap.simd_lt(F::splat(simd, reach_sq))
                     };
                     if !near.any_true() {
                         continue;
                     }
+                    let (ba, bb) = (self.bounds[a], self.bounds[b]);
                     let (first_a, end_a) = self.link_spheres[a];
                     let (first_b, end_b) = self.link_spheres[b];
                     let (ca_base, nca) = self.cluster_ranges[a];
                     let (cb_base, ncb) = self.cluster_ranges[b];
                     if nca == 1 && ncb == 1 {
                         self.place(simd, a, s);
-                        self.place(simd, b, s);
+                        let mut b_ready = false;
                         for i in first_a..end_a {
                             let ci = V3::load(simd, &s.centers[i]);
-                            let near = (self.self_radius[i] + bb[3]) * 1.0001 + 1e-6;
+                            let ri = self.self_radius[i];
+                            let near = (ri + bb[3]) * 1.0001 + 1e-6;
                             let gap = ci.sub(cb).length_squared();
                             let reached = if APART {
                                 let near = apart + near;
@@ -1043,18 +1131,24 @@ impl Lanes {
                             if !reached.any_true() {
                                 continue;
                             }
+                            if !b_ready {
+                                self.place(simd, b, s);
+                                b_ready = true;
+                            }
+                            let mut hit = no_hit;
                             for j in first_b..end_b {
-                                let r = self.self_radius[i] + self.self_radius[j];
+                                let r = ri + self.self_radius[j];
                                 let d = ci.sub(V3::load(simd, &s.centers[j])).length_squared();
-                                let hit = if APART {
+                                let one = if APART {
                                     let r = apart + r;
                                     d.simd_lt(r * r)
                                 } else {
                                     d.simd_lt(F::splat(simd, r * r))
                                 };
-                                if hit.any_true() {
-                                    return false;
-                                }
+                                hit |= one;
+                            }
+                            if hit.any_true() {
+                                return false;
                             }
                         }
                         continue;
@@ -1109,17 +1203,26 @@ impl Lanes {
                             } else {
                                 (cb, bb[3])
                             };
-                            self.place(simd, a, s);
-                            self.place(simd, b, s);
                             let b_start = first_b + cb_i * CLUSTER_SIZE;
                             let b_end = if ncb == 1 {
                                 end_b
                             } else {
                                 (b_start + CLUSTER_SIZE).min(end_b)
                             };
+                            if nca > 1 {
+                                self.place_cluster(simd, a, (ca_base + ca_i, a_start, a_end), s);
+                            } else {
+                                self.place(simd, a, s);
+                            }
+                            if ncb > 1 {
+                                self.place_cluster(simd, b, (cb_base + cb_i, b_start, b_end), s);
+                            } else {
+                                self.place(simd, b, s);
+                            }
                             for i in a_start..a_end {
                                 let ci = V3::load(simd, &s.centers[i]);
-                                let near = (self.self_radius[i] + cb_r) * 1.0001 + 1e-6;
+                                let ri = self.self_radius[i];
+                                let near = (ri + cb_r) * 1.0001 + 1e-6;
                                 let gap = ci.sub(cb_c).length_squared();
                                 let reached = if APART {
                                     let near = apart + near;
@@ -1130,18 +1233,20 @@ impl Lanes {
                                 if !reached.any_true() {
                                     continue;
                                 }
+                                let mut hit = no_hit;
                                 for j in b_start..b_end {
-                                    let r = self.self_radius[i] + self.self_radius[j];
+                                    let r = ri + self.self_radius[j];
                                     let d = ci.sub(V3::load(simd, &s.centers[j])).length_squared();
-                                    let hit = if APART {
+                                    let one = if APART {
                                         let r = apart + r;
                                         d.simd_lt(r * r)
                                     } else {
                                         d.simd_lt(F::splat(simd, r * r))
                                     };
-                                    if hit.any_true() {
-                                        return false;
-                                    }
+                                    hit |= one;
+                                }
+                                if hit.any_true() {
+                                    return false;
                                 }
                             }
                         }

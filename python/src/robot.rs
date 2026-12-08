@@ -77,7 +77,8 @@ value_class! {
         /// Largest spacing of the interior grid that proposes sphere centers (meters). Small links
         /// use a finer grid.
         voxel_size: f32,
-        /// Random configurations used to find link pairs that never collide.
+        /// Per-pair cell budget for proving link pairs unable to meet over the joint limits (`0`
+        /// skips pair analysis). Any pair not proven apart stays checked.
         self_collision_samples: usize,
     }
     methods {
@@ -653,7 +654,7 @@ crate::field::mirror_enum! {
         Attached(),
         /// Their spheres overlap at the default configuration.
         OverlapAtDefault(),
-        /// Their meshes never intersected in `samples` configurations drawn at random
+        /// Their meshes were proven unable to meet over the joint limits within `samples` cells
         /// (`SphereOptions.self_collision_samples`).
         NeverColliding { samples: usize },
     }

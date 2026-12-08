@@ -244,6 +244,14 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
   link's tolerance as on any closed mesh.
 - A link whose mesh has a shell facing inward was refused under `SphereOptions::max_overhang`; it
   now loads, and its spheres are held within the limit as on any closed mesh.
+- Self-collision pair filtering now proves link pairs unable to meet over the full joint limits
+  (leaving undecided pairs checked) instead of dropping pairs unseen in random samples, so rare
+  cross-arm and joint-limit-only contacts stay checked and `Robot::qualify(/* pair_meshes */ true)`
+  no longer misreports separated meshes as meeting. Setting `self_collision_samples` to zero
+  skips the proof and keeps every candidate pair checked. Previously it ignored every candidate.
+  Saved `CollisionModel` JSON files retain their ignored pairs. To update planning, IK and
+  qualification, load the robot with its original fit options and no saved model, then save the
+  newly fitted collision model over the cached copy. Fitted sphere positions are unchanged.
 
 ## [0.18.0] - 2026-12-06
 

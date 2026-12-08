@@ -29,8 +29,6 @@ use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
 
 use glam::{Quat, UVec3, Vec3, Vec4};
-use parry3d::math::Pose;
-use parry3d::query;
 use parry3d::shape::{TriMesh as ParryMesh, TriMeshFlags};
 use rayon::prelude::*;
 
@@ -88,7 +86,8 @@ pub struct SphereOptions {
     /// Largest spacing of the interior grid that proposes sphere centers (meters). Small links
     /// use a finer grid.
     pub voxel_size: f32,
-    /// Random configurations used to find link pairs that never collide.
+    /// Cell budget per link pair for proving self-collision pairs unable to meet over the joint
+    /// limits (`0` skips pair analysis). Any pair not proven apart stays checked.
     pub self_collision_samples: usize,
 }
 
@@ -945,10 +944,10 @@ pub enum IgnoreReason {
     /// Their spheres overlap at the default configuration, where the fit takes them to be in
     /// contact by design.
     OverlapAtDefault,
-    /// Their meshes never intersected in this many configurations drawn at random within the
-    /// limits ([`SphereOptions::self_collision_samples`]).
+    /// Their meshes were proven unable to meet over the joint limits within this per-pair cell
+    /// budget ([`SphereOptions::self_collision_samples`]).
     NeverColliding {
-        /// How many configurations the fit drew.
+        /// Per-pair cell budget given to the proof.
         samples: usize,
     },
 }
@@ -957,10 +956,9 @@ pub enum IgnoreReason {
 #[derive(Clone, Debug, PartialEq)]
 pub enum PairMeshes {
     /// They cannot meet at any joint values within the limits, nor one lie inside the other:
-    /// branch and bound on their distance over the joints that move one against the other, each
-    /// cell's bound their convex hulls' distance (less how far a hull leaves a vertex out), or
-    /// where the hulls meet, the meshes' own, against how far any point of either can move over
-    /// the cell, with a vertex of each tested against the other's solid where the hulls meet.
+    /// every cell of the joints' ranges has a separation certificate. Swept balls, projections
+    /// of the original vertices, or separated triangles with containment checked per shell give
+    /// the gap. The bounds include the distance a round shape extends past its mesh.
     Apart,
     /// They meet: the proof, a search for contact or configurations drawn at random brought them
     /// together, and this is the deepest found. Evidence, not a bound: depth is how far any of
@@ -1584,11 +1582,11 @@ fn box_cells(half: Vec3, tolerance: f32, budget: usize) -> Option<UVec3> {
     best.map(|b| b.2)
 }
 
-/// Link pairs not worth checking for self-collision, by the rules of MoveIt's setup assistant:
-/// adjacent links, pairs whose spheres already overlap at the default configuration, and pairs
-/// whose geometry never touches across random configurations. The last rule uses the meshes, not
-/// the spheres, so the spheres' overhang does not keep pairs that cannot actually collide. With
-/// each pair, sorted by name, the rule that rules it out.
+/// Link pairs not worth checking for self-collision: adjacent links, pairs whose spheres already
+/// overlap at the default configuration, and pairs whose geometry is proven unable to meet over
+/// the joint limits. The last rule uses the meshes, not the spheres, so the spheres' overhang does
+/// not keep pairs that cannot actually collide; a pair the proof does not settle stays checked.
+/// With each pair, sorted by name, the rule that rules it out.
 pub(crate) fn ignore_pairs(
     robot: &Robot,
     geometry: &[Vec<TriMesh>],
@@ -1598,53 +1596,22 @@ pub(crate) fn ignore_pairs(
     BTreeMap<[String; 2], IgnoreReason>,
 ) {
     let links = robot.links.len();
-    let solids: Vec<Option<ParryMesh>> = geometry
+    let has_solid: Vec<bool> = geometry
         .iter()
-        .map(|meshes| {
-            let mut vertices = vec![];
-            let mut triangles = vec![];
-            for m in meshes {
-                let base = vertices.len() as u32;
-                vertices.extend(&m.vertices);
-                triangles.extend(m.triangles.iter().map(|t| t.map(|i| i + base)));
-            }
-            ParryMesh::with_flags(vertices, triangles, TriMeshFlags::MERGE_DUPLICATE_VERTICES).ok()
-        })
+        .map(|meshes| meshes.iter().any(|m| !m.triangles.is_empty()))
         .collect();
     // Pairs as (lower index, higher index); a link's parent always has the lower index.
     let mut ignore = BTreeMap::new();
-    let solid_links = (0..links).filter(|&l| solids[l].is_some());
-    for l in solid_links {
+    for l in (0..links).filter(|&l| has_solid[l]) {
         let mut p = robot.links[l].parent;
         while let Some(i) = p {
-            if solids[i].is_some() {
+            if has_solid[i] {
                 ignore.insert((i, l), IgnoreReason::Adjacent);
                 break;
             }
             p = robot.links[i].parent;
         }
     }
-    let pairs: Vec<(usize, usize)> = (0..links)
-        .flat_map(|a| (a + 1..links).map(move |b| (a, b)))
-        .filter(|&(a, b)| {
-            solids[a].is_some() && solids[b].is_some() && !ignore.contains_key(&(a, b))
-        })
-        .collect();
-    let touching = |q: &[f32]| -> Vec<bool> {
-        let fk = robot.fk(q);
-        let pose = |i: usize| Pose::from_parts(fk.pos[i], Quat::from_mat3(&fk.rot[i]));
-        pairs
-            .iter()
-            .map(|&(a, b)| {
-                let (sa, sb) = (
-                    solids[a].as_ref().expect("paired links have solids"),
-                    solids[b].as_ref().expect("paired links have solids"),
-                );
-                query::intersection_test(&pose(a), sa, &pose(b), sb)
-                    .is_ok_and(|hit| hit.intersecting)
-            })
-            .collect()
-    };
     let fk = robot.fk(&robot.default_q);
     let centers: Vec<Vec3> = robot
         .spheres
@@ -1660,24 +1627,26 @@ pub(crate) fn ignore_pairs(
             }
         }
     }
-    let ever = (0..o.self_collision_samples as u64)
-        .into_par_iter()
-        .map(|k| {
-            let mut rng = Rng::new(FIT_SEED.wrapping_add(k.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
-            let q: Vec<f32> = (0..robot.dof())
-                .map(|j| rng.range(robot.lower[j], robot.upper[j]))
-                .collect();
-            touching(&q)
-        })
-        .reduce(
-            || vec![false; pairs.len()],
-            |a, b| a.iter().zip(&b).map(|(x, y)| x | y).collect(),
-        );
-    for (k, &pair) in pairs.iter().enumerate() {
-        if at_default.contains(&pair) {
-            ignore.insert(pair, IgnoreReason::OverlapAtDefault);
-        } else if !ever[k] {
-            let samples = o.self_collision_samples;
+    let mut candidates = Vec::new();
+    for (a, &solid_a) in has_solid.iter().enumerate() {
+        if !solid_a {
+            continue;
+        }
+        for (b, &solid_b) in has_solid.iter().enumerate().skip(a + 1) {
+            if !solid_b || ignore.contains_key(&(a, b)) {
+                continue;
+            }
+            if at_default.contains(&(a, b)) {
+                ignore.insert((a, b), IgnoreReason::OverlapAtDefault);
+            } else {
+                candidates.push((a, b));
+            }
+        }
+    }
+    let samples = o.self_collision_samples;
+    let apart = crate::pairs::proven_apart(robot, geometry, &candidates, samples, FIT_SEED);
+    for (pair, is_apart) in candidates.into_iter().zip(apart) {
+        if is_apart {
             ignore.insert(pair, IgnoreReason::NeverColliding { samples });
         }
     }
