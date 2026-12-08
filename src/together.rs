@@ -584,6 +584,9 @@ fn solve(
                 &mut states,
                 &mut knots,
             );
+            if first_span == 0 {
+                states[lo * n..(lo + 1) * n].copy_from_slice(&job.start);
+            }
             knots.push(states.len() / n);
             states.extend_from_slice(&curve.control_points[curve.control_points.len() - n..]);
             ids.resize(states.len() / n, job.problem.world);
@@ -614,9 +617,14 @@ fn solve(
             let mut bad = None;
             for k in order {
                 let gap = &gaps[k];
-                if gap.world < 0.0 || gap.self_collision < 0.0 {
-                    bad = Some(k);
-                    break;
+                if gap.world.min(gap.self_collision) <= 1e-5 {
+                    let contacts = device
+                        .contacts(worlds, &ids[k..=k], &states[k * n..(k + 1) * n], 0.0, &[])?
+                        .remove(0);
+                    if !contacts.is_empty() {
+                        bad = Some((k, contacts));
+                        break;
+                    }
                 }
                 let q = &states[k * n..(k + 1) * n];
                 if let Some(reason) = job
@@ -628,10 +636,7 @@ fn solve(
                     return Err(Error::Unsafe(reason));
                 }
             }
-            if let Some(k) = bad {
-                let contacts = device
-                    .contacts(worlds, &ids[k..=k], &states[k * n..(k + 1) * n], 0.0, &[])?
-                    .remove(0);
+            if let Some((k, contacts)) = bad {
                 let span = knots.partition_point(|&first| first <= k) - 1;
                 let u = knots.get(span + 1).map_or(0.0, |&end| {
                     (k - knots[span]) as f32 / (end - knots[span]) as f32
