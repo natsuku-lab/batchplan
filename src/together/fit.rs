@@ -610,6 +610,45 @@ pub(super) fn solve(
     device.in_turns(jobs, |_, job| Ok(fit_job(device, worlds, job, deadline)))
 }
 
+/// After a collision, a small shift often leaves the routes in penetration. Probe the new
+/// clock's knots before subdividing its sweep. Only a scalar contact on the executable pose
+/// can reject the trial. An unavailable screen leaves the continuous proof to decide.
+fn retry_contact(
+    d: &Device,
+    w: &Worlds,
+    world: WorldId,
+    curve: &Trajectory,
+) -> Option<sweep::Failure> {
+    let n = curve.dof;
+    let mut states = Vec::new();
+    let mut knots = Vec::new();
+    spline::checked(&curve.control_points, n, 1, 0.02, &mut states, &mut knots);
+    let ids = vec![world; states.len() / n];
+    let gaps = d.clearance(w, &ids, &states, &[]).ok()?;
+    let mut actual = crate::JointState::new(n);
+    for (k, g) in gaps.iter().enumerate() {
+        if g.self_collision.min(g.world) >= 0. {
+            continue;
+        }
+        let span = knots.partition_point(|&first| first <= k) - 1;
+        let u = knots.get(span + 1).map_or(0., |&end| {
+            (k - knots[span]) as f32 / (end - knots[span]) as f32
+        });
+        let time = ((span as f32 + u) * curve.knot_interval).min(curve.duration());
+        curve.at(time, &mut actual);
+        let contacts = crate::cpu::contacts(
+            d.robot(),
+            d.contact_world(w, world),
+            &d.robot().fk(&actual.position),
+            0.,
+        );
+        if !contacts.is_empty() {
+            return Some(sweep::Failure::Collision { time, contacts });
+        }
+    }
+    None
+}
+
 fn fit_job(
     device: &Device,
     worlds: &Worlds,
@@ -668,29 +707,36 @@ fn fit_job(
             }
         }
 
-        let (why, immutable) =
-            match sweep::certify_region(device, worlds, job.problem.world, &curve, region.as_ref())
-            {
-                Ok(()) if job.done() => {
-                    return curve
-                        .check(robot, None)
-                        .map(|()| job.answer(curve))
-                        .map_err(|_| Rejected::Uncertified);
-                }
-                Ok(()) => continue,
-                Err(sweep::Failure::Collision { time, contacts }) => {
-                    let immutable = job.direct && (time == 0. || time == curve.duration());
-                    let at = job.progress(if curve.knot_interval > 0. {
-                        time / curve.knot_interval
-                    } else {
-                        0.
-                    });
-                    (Rejected::Collision(Conflict { contacts, at }), immutable)
-                }
-                Err(sweep::Failure::Uncertified | sweep::Failure::Precision { .. }) => {
-                    (Rejected::Uncertified, false)
-                }
-            };
+        let swept = if job.direct {
+            None
+        } else {
+            retry_contact(device, worlds, job.problem.world, &curve)
+        }
+        .map_or_else(
+            || sweep::certify_region(device, worlds, job.problem.world, &curve, region.as_ref()),
+            Err,
+        );
+        let (why, immutable) = match swept {
+            Ok(()) if job.done() => {
+                return curve
+                    .check(robot, None)
+                    .map(|()| job.answer(curve))
+                    .map_err(|_| Rejected::Uncertified);
+            }
+            Ok(()) => continue,
+            Err(sweep::Failure::Collision { time, contacts }) => {
+                let immutable = job.direct && (time == 0. || time == curve.duration());
+                let at = job.progress(if curve.knot_interval > 0. {
+                    time / curve.knot_interval
+                } else {
+                    0.
+                });
+                (Rejected::Collision(Conflict { contacts, at }), immutable)
+            }
+            Err(sweep::Failure::Uncertified | sweep::Failure::Precision { .. }) => {
+                (Rejected::Uncertified, false)
+            }
+        };
         if job.serial || immutable || job.tracks.len() == 1 {
             return Err(why);
         }
