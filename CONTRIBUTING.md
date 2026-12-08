@@ -35,27 +35,7 @@ checks `docs/api.md` against the rustdoc with a pinned nightly, `nightly-2026-10
 It also runs [ast-grep](https://ast-grep.github.io)'s rules in `scripts/bool_arguments.yml`,
 `scripts/index_fields.yml` and `scripts/shapes/` (code merged into one home stays there), from the
 Python crate's dev group. `scripts/links.py` checks local Markdown links and cited test names.
-For documentation edits, `scripts/check.sh --text` runs the text gates without building. `scripts/budgets.py --text --write` recounts the words on each guide and in total.
-
-## Budgets
-
-`scripts/budgets.toml` holds budgets for counts of the library: rows of `docs/api.md`, public
-fields and options fields, lines of code and branches, functions over 70 lines, of more than 5
-arguments or over a cognitive complexity of 15, blocks nested deeper than 4, the findings of
-clippy's three lints of lossy casts (a cast can count twice), inlining attributes, conditions on
-features, `#[non_exhaustive]` and files over 1,000 lines; and the words of the guides
-(`README.md` and `docs/` but for the API, architecture, benchmarks and verification pages) and
-of `AGENTS.md`, outside code blocks and without table pipes or HTML tags. `scripts/budgets.py`, which
-`scripts/check.sh` and CI run, counts them (each is defined in it) and fails where a count differs
-from its number:
-
-- A count that fell: lower its number in the same change.
-- A count that rose: bring it down again, or raise its number in the same change, where a reviewer
-  sees it and asks why.
-
-`scripts/budgets.py --write` sets every number to its count, after a rebase onto changes that moved
-them or a new toolchain in `rust-toolchain.toml` (the clippy counts are its lints' findings); read
-its diff before committing it.
+For documentation edits, `scripts/check.sh --text` runs the text gates without building.
 
 ## Review
 
