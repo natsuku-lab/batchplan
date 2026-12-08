@@ -81,8 +81,7 @@ batch of changes rather than for each one.
   package is `batchplan-miru`, as `miru` was taken on crates.io, and its library is still `miru`:
   code writes `use miru::..`. A dependent names it
   `miru = { package = "batchplan-miru", version = "0.19" }`. The training-data crate's package
-  is `batchplan-data` and its library `batchplan_data`; it has no release on crates.io yet, and
-  its first is batchplan's next.
+  is `batchplan-data` and its library `batchplan_data`.
 - **Cutting one.**
   1. Set `version` under `[workspace.package]` in `Cargo.toml`, which every crate takes, the
      `batchplan` requirement under `[workspace.dependencies]` to the same, and `version` in
