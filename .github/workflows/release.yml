@@ -132,7 +132,7 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1
       - name: Test the built wheel
-        run: uv run --no-project --with dist/*.whl --with pytest python -m pytest python/tests
+        run: uv run --no-project --with dist/*.whl --with pytest --with typing-extensions python -m pytest python/tests
         env:
           BATCHPLAN_REQUIRE_GPU: ${{ runner.os == 'Linux' && '1' || '' }}
       - uses: actions/upload-artifact@v7
@@ -178,7 +178,7 @@ jobs:
       - name: Install Vulkan software driver
         run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1
       - name: Test an installation from source
-        run: uv run --no-project --python 3.12 --with dist/*.tar.gz --with pytest python -m pytest python/tests
+        run: uv run --no-project --python 3.12 --with dist/*.tar.gz --with pytest --with typing-extensions python -m pytest python/tests
         env:
           BATCHPLAN_REQUIRE_GPU: 1
       - uses: actions/upload-artifact@v7
