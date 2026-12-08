@@ -388,6 +388,8 @@ struct Events<'a> {
     next: Vec<usize>,
     ready: Vec<usize>,
     command: Option<(Trajectory, usize)>,
+    blocked: Vec<bool>,
+    singles: bool,
     schedule: Schedule,
     serial: bool,
 }
@@ -410,6 +412,8 @@ impl<'a> Events<'a> {
             next: vec![0; routes.len()],
             ready,
             command: None,
+            blocked: vec![false; routes.len()],
+            singles: false,
             serial,
             schedule: Schedule {
                 moves: vec![],
@@ -420,8 +424,9 @@ impl<'a> Events<'a> {
         }
     }
 
-    fn event(&self, cell: &Cell) -> Option<(usize, usize, PlanProblem)> {
-        let active = (0..self.routes.len()).filter(|&i| self.next[i] < self.routes[i].len());
+    fn event(&self, cell: &Cell) -> Option<(Vec<usize>, usize, PlanProblem)> {
+        let active = (0..self.routes.len())
+            .filter(|&i| !self.blocked[i] && self.next[i] < self.routes[i].len());
         let arm = active.min_by_key(|&i| {
             if self.serial {
                 (i, 0)
@@ -433,7 +438,7 @@ impl<'a> Events<'a> {
         let time = if self.serial {
             self.schedule.end + self.routes[arm][k].dwell
         } else {
-            self.ready[arm]
+            self.ready[arm].max(self.command.as_ref().map_or(0, |(_, at)| *at))
         };
         let mut q = self.start.clone();
         let mut ongoing = None;
@@ -446,16 +451,32 @@ impl<'a> Events<'a> {
                 ongoing = Some((running.clone(), elapsed));
             }
         }
-        let chain = &cell.chains[arm];
-        let mut goal = q.clone();
-        for (c, &j) in chain.iter().enumerate() {
-            goal[j] = self.routes[arm]
-                .get(k + 1)
-                .map_or_else(|| cell.device.robot().default_q()[j], |t| t.joints[c]);
+        let mut arms = vec![arm];
+        if !self.serial && !self.singles && ongoing.is_none() {
+            arms.extend((0..self.routes.len()).filter(|&i| {
+                i != arm
+                    && !self.blocked[i]
+                    && self.next[i] < self.routes[i].len()
+                    && self.ready[i] <= time
+            }));
         }
-        let hold = (0..q.len()).filter(|j| !chain.contains(j)).collect();
+        let mut goal = q.clone();
+        let mut busy = vec![true; q.len()];
+        for &a in &arms {
+            for (c, &j) in cell.chains[a].iter().enumerate() {
+                goal[j] = self.routes[a]
+                    .get(self.next[a] + 1)
+                    .map_or_else(|| cell.device.robot().default_q()[j], |t| t.joints[c]);
+                busy[j] = false;
+            }
+        }
+        let hold = busy
+            .iter()
+            .enumerate()
+            .filter_map(|(j, &held)| held.then_some(j))
+            .collect();
         Some((
-            arm,
+            arms,
             time,
             PlanProblem {
                 hold,
@@ -468,7 +489,7 @@ impl<'a> Events<'a> {
     fn accept(
         &mut self,
         cell: &Cell,
-        arm: usize,
+        arms: &[usize],
         time: usize,
         path: Trajectory,
         ms: f64,
@@ -480,46 +501,51 @@ impl<'a> Events<'a> {
         );
         let robot = cell.device.robot();
         let n = robot.dof();
-        let chain = &cell.chains[arm];
         let initial = path.start();
         let goal = path.end();
-        let k = self.next[arm];
-        let tip = robot.ee_pose(&initial, Hand(arm));
-        ensure!(
-            (tip.position + tip.rotation * Vec3::Z * STANDOFF).distance(self.routes[arm][k].point)
-                < 0.001,
-            "arm {} missed tack {}",
-            arm + 1,
-            k + 1
-        );
-        let moving = |row: &[f32], at: &[f32]| chain.iter().any(|&j| row[j] != at[j]);
-        let begin = samples
-            .positions
-            .chunks_exact(n)
-            .position(|q| moving(q, &initial))
-            .unwrap_or(0)
-            .saturating_sub(1);
-        let finish = samples
-            .positions
-            .chunks_exact(n)
-            .rposition(|q| moving(q, &goal))
-            .map_or(0, |i| i + 1);
-        let end = time + finish;
-        self.schedule.moves.push(Move {
-            arm,
-            start: time + begin,
-            finish: end,
-            ms,
-            waited: begin > 1,
-        });
-        self.schedule.end = self.schedule.end.max(end);
-        self.schedule.plan_ms += ms;
-        self.schedule.visits += 1;
-        self.command = Some((path, time));
-        self.next[arm] += 1;
-        if let Some(t) = self.routes[arm].get(k + 1) {
-            self.ready[arm] = end + t.dwell;
+        for &arm in arms {
+            let chain = &cell.chains[arm];
+            let k = self.next[arm];
+            let tip = robot.ee_pose(&initial, Hand(arm));
+            ensure!(
+                (tip.position + tip.rotation * Vec3::Z * STANDOFF)
+                    .distance(self.routes[arm][k].point)
+                    < 0.001,
+                "arm {} missed tack {}",
+                arm + 1,
+                k + 1
+            );
+            let moving = |row: &[f32], at: &[f32]| chain.iter().any(|&j| row[j] != at[j]);
+            let begin = samples
+                .positions
+                .chunks_exact(n)
+                .position(|q| moving(q, &initial))
+                .unwrap_or(0)
+                .saturating_sub(1);
+            let finish = samples
+                .positions
+                .chunks_exact(n)
+                .rposition(|q| moving(q, &goal))
+                .map_or(0, |i| i + 1);
+            let end = time + finish;
+            self.schedule.moves.push(Move {
+                arm,
+                start: time + begin,
+                finish: end,
+                ms,
+                waited: !self.serial && time + begin > self.ready[arm] + 1,
+            });
+            self.schedule.end = self.schedule.end.max(end);
+            self.schedule.visits += 1;
+            self.next[arm] += 1;
+            if let Some(t) = self.routes[arm].get(k + 1) {
+                self.ready[arm] = end + t.dwell;
+            }
         }
+        self.schedule.plan_ms += ms;
+        self.blocked.fill(false);
+        self.singles = false;
+        self.command = Some((path, time));
         Ok(())
     }
 }
@@ -565,19 +591,34 @@ fn schedules(
         };
         let plans = batchplan::plan(&planner.device, &planner.worlds, &requests, &options)?;
         let ms = now.elapsed().as_secs_f64() * 1000.;
-        for ((i, arm, time), answer) in jobs.into_iter().zip(plans.iter()) {
-            let applied = (|| -> Result<()> {
-                let a = answer.map_err(|why| {
-                    anyhow::anyhow!("arm {} at {:.3} s: {why}", arm + 1, time as f64 / HZ as f64)
-                })?;
-                let t = match a.trajectory {
-                    Some(t) => t.clone(),
-                    None => Trajectory::time(planner.device.robot(), a.path, &Timing::default())?,
-                };
-                events[i].accept(check, arm, time, t, ms)
-            })();
-            if let Err(why) = applied {
-                stopped[i] = Some(why);
+        for ((i, arms, time), answer) in jobs.into_iter().zip(plans.iter()) {
+            let e = &mut events[i];
+            match answer {
+                Ok(a) => {
+                    let t = match a.trajectory {
+                        Some(t) => t.clone(),
+                        None => {
+                            Trajectory::time(planner.device.robot(), a.path, &Timing::default())?
+                        }
+                    };
+                    if let Err(why) = e.accept(check, &arms, time, t, ms) {
+                        stopped[i] = Some(why);
+                    }
+                }
+                Err(_) if arms.len() > 1 => e.singles = true,
+                Err(why) => {
+                    e.blocked[arms[0]] = true;
+                    if e.serial
+                        || !(0..e.routes.len())
+                            .any(|a| !e.blocked[a] && e.next[a] < e.routes[a].len())
+                    {
+                        stopped[i] = Some(anyhow::anyhow!(
+                            "arm {} at {:.3} s: {why}",
+                            arms[0] + 1,
+                            time as f64 / HZ as f64
+                        ));
+                    }
+                }
             }
         }
     }
@@ -877,7 +918,8 @@ mod tests {
         for (arm, goal) in [[1.0, 0.0], [0.0, 1.0]].into_iter().enumerate() {
             let mut q = robot.default_q().to_vec();
             let mut route = vec![];
-            for (joints, dwell) in [([0.0, 0.0], HZ - arm * 3 * HZ / 20), (goal, HZ)] {
+            let release = HZ - arm * 3 * HZ / 20 + usize::from(arm == 1 && bases[1].1 < 0.);
+            for (joints, dwell) in [([0.0, 0.0], release), (goal, HZ)] {
                 for (&j, &v) in cell.chains[arm].iter().zip(&joints) {
                     q[j] = v;
                 }
