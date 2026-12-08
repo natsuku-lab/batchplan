@@ -902,8 +902,7 @@ fn guarded_clearance_works_for_sdf_held_objects_and_mesh_model() {
 /// GPU the kernels built for guarded touches), kept apart so that a world without guards runs
 /// checks with nothing of them. The two must agree wherever no guard applies: a guard on the
 /// robot's base, which nothing moves and so no check reads, sends a scene of every obstacle kind
-/// and a distance grid through the guarded copies, and every cost, gradient, clearance and
-/// followed path comes out as it does without the guard, to the bit.
+/// and a distance grid through the guarded copies without changing collision costs or motion.
 #[test]
 fn a_guard_no_check_reads_leaves_every_result_as_it_was() {
     let robot = common::panda().unwrap();
@@ -961,10 +960,6 @@ fn a_guard_no_check_reads_leaves_every_result_as_it_was() {
             let worlds = device.upload(std::slice::from_ref(world)).unwrap();
             let evaluated = device.evaluate(&worlds, &item_world, &q, &weights).unwrap();
             let clear = device.clearance(&worlds, &item_world, &q, &[]).unwrap();
-            let clear: Vec<f32> = clear
-                .iter()
-                .flat_map(|c| [c.world, c.self_collision])
-                .collect();
             let o = ToolPathOptions::default();
             let followed = batchplan::follow(&device, &worlds, &paths, &o).unwrap();
             (evaluated, clear, followed)
@@ -1004,23 +999,40 @@ fn a_guard_no_check_reads_leaves_every_result_as_it_was() {
             stopped > 4 && through > 4,
             "{name}: {stopped} paths stop on the scene, {through} get through"
         );
+        // evaluate reports a lower bound above the cost margin, clearance above zero. On an
+        // RTX 4090 the separately compiled kernels round these bounds up to one ULP of the
+        // 0.03 m margin apart (1.86 nm). At or below each call's threshold require the same bits.
+        let tolerance = weights.margin.next_up() - weights.margin;
+        for i in 0..items {
+            let world_matches = |a: f32, b: f32, threshold: f32| {
+                let above = a > threshold && b > threshold && (a - b).abs() <= tolerance;
+                assert!(
+                    a.is_finite() && b.is_finite() && (a.to_bits() == b.to_bits() || above),
+                    "{name}: world clearance {i} is {a} plain and {b} guarded (threshold {threshold})"
+                );
+            };
+            world_matches(
+                plain.world_clearance[i],
+                with.world_clearance[i],
+                weights.margin,
+            );
+            world_matches(plain_clear[i].world, with_clear[i].world, 0.0);
+            assert_eq!(
+                plain_clear[i].self_collision.to_bits(),
+                with_clear[i].self_collision.to_bits(),
+                "{name}: checked self clearance {i}"
+            );
+        }
         assert_eq!(bits(&plain.cost), bits(&with.cost), "{name}: costs");
         assert_eq!(
             bits(&plain.gradient),
             bits(&with.gradient),
             "{name}: gradients"
         );
-        let clearances = [plain.world_clearance, plain.self_clearance].concat();
-        let guarded_clearances = [with.world_clearance, with.self_clearance].concat();
         assert_eq!(
-            bits(&clearances),
-            bits(&guarded_clearances),
-            "{name}: clearances"
-        );
-        assert_eq!(
-            bits(&plain_clear),
-            bits(&with_clear),
-            "{name}: checked clearances"
+            bits(&plain.self_clearance),
+            bits(&with.self_clearance),
+            "{name}: self clearances"
         );
         let fractions = |f: &[Followed]| f.iter().map(|f| f.fraction).collect::<Vec<_>>();
         assert_eq!(

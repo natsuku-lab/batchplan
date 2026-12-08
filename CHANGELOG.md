@@ -226,6 +226,12 @@ version (0.9 → 0.10) may break the interface, and a patch (0.9.0 → 0.9.1) br
 
 ### Fixed
 
+- GPU adapter discovery skips wgpu’s OpenGL backend: on NVIDIA under Vulkan, destroying its EGL
+  context could deadlock against a device being created on another thread. A separate stall in
+  that driver’s own device destruction remains ([the hardware table](docs/robots.md#devices)
+  says where).
+- Repeated GPU device creation on Linux keeps the NVIDIA Vulkan driver loaded so an available
+  adapter stays discoverable.
 - Planning accepts seeds through `u64::MAX`. Robot loaders report invalid limit tolerances as
   input errors, and a strict start error names the joint and its bounds. Speed caps must be
   finite. Python checks the length of every list supplied to batched timing and exposes the
