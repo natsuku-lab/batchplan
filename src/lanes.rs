@@ -250,6 +250,17 @@ enum Joint {
     },
 }
 
+impl Joint {
+    fn dof(&self) -> Option<usize> {
+        match *self {
+            Joint::Fixed { .. } => None,
+            Joint::RevoluteZ { dof, .. }
+            | Joint::Revolute { dof, .. }
+            | Joint::Prismatic { dof, .. } => Some(dof),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct LaneLink {
     parent: Option<usize>,
@@ -289,8 +300,8 @@ pub(crate) struct Lanes {
     work: usize,
 }
 
-/// Working memory for one call.
-pub(crate) struct LaneScratch {
+/// Per-call lane buffers shared across `clearance`, `keeps_with` and `keeps_held_with`.
+struct LaneState {
     q: Vec<Stored>,
     rot: Vec<[[Stored; 3]; 3]>,
     pos: Vec<[Stored; 3]>,
@@ -309,6 +320,124 @@ pub(crate) struct LaneScratch {
     /// loaded.
     bound: Vec<[Stored; 3]>,
     bounded: Vec<bool>,
+    #[cfg(test)]
+    fk_evals: Vec<usize>,
+    #[cfg(test)]
+    placements: Vec<usize>,
+}
+
+/// Cached partition and stationary-link checks for consecutive held queries that share their
+/// values on a set of joints: stationary transforms, bounds and spheres live in `LaneState` and
+/// stay intact across calls while only moving links and active pairs are updated and checked.
+#[derive(Default)]
+struct HeldCache {
+    active: bool,
+    held: Vec<bool>,
+    held_q: Vec<u32>,
+    moving_dofs: Vec<usize>,
+    link_moves: Vec<bool>,
+    moving_links: Vec<usize>,
+    stationary_links: Vec<usize>,
+    moving_world_links: Vec<(usize, usize, usize, [f32; 4])>,
+    stationary_world_links: Vec<(usize, usize, usize, [f32; 4])>,
+    moving_pair_links: Vec<usize>,
+    stationary_pair_links: Vec<usize>,
+    active_pairs: Vec<(usize, usize, f32, f32)>,
+    stationary_pairs: Vec<(usize, usize, f32, f32)>,
+    /// World index this cache's stationary-world thresholds apply to (`None` when uncached).
+    world_key: Option<usize>,
+    /// Largest world margin proven clear (`-1.0` before checked) and smallest proven blocked.
+    world_clear_at: f32,
+    world_blocked_at: f32,
+    /// Largest self-collision `apart` margin proven clear (`-1.0` before checked) and smallest
+    /// proven blocked.
+    apart_clear_at: f32,
+    apart_blocked_at: f32,
+}
+
+impl HeldCache {
+    fn partition(&mut self, lanes: &Lanes, held: &[bool]) {
+        self.held.clear();
+        self.held.extend_from_slice(held);
+        self.moving_dofs.clear();
+        for (j, &h) in held.iter().enumerate() {
+            if !h {
+                self.moving_dofs.push(j);
+            }
+        }
+        self.link_moves.clear();
+        self.link_moves.resize(lanes.links.len(), false);
+        self.moving_links.clear();
+        self.stationary_links.clear();
+        for (i, link) in lanes.links.iter().enumerate() {
+            let moves = link.parent.is_some_and(|p| self.link_moves[p])
+                || link.joint.dof().is_some_and(|dof| !held[dof]);
+            self.link_moves[i] = moves;
+            if moves {
+                self.moving_links.push(i);
+            } else {
+                self.stationary_links.push(i);
+            }
+        }
+        self.moving_world_links.clear();
+        self.stationary_world_links.clear();
+        for &entry in &lanes.world_links {
+            if self.link_moves[entry.0] {
+                self.moving_world_links.push(entry);
+            } else {
+                self.stationary_world_links.push(entry);
+            }
+        }
+        self.moving_pair_links.clear();
+        self.stationary_pair_links.clear();
+        for &link in &lanes.pair_links {
+            if self.link_moves[link] {
+                self.moving_pair_links.push(link);
+            } else {
+                self.stationary_pair_links.push(link);
+            }
+        }
+        self.active_pairs.clear();
+        self.stationary_pairs.clear();
+        for &pair in &lanes.pairs {
+            if self.link_moves[pair.0] || self.link_moves[pair.1] {
+                self.active_pairs.push(pair);
+            } else {
+                self.stationary_pairs.push(pair);
+            }
+        }
+    }
+}
+
+/// Working memory for one call.
+pub(crate) struct LaneScratch {
+    state: LaneState,
+    held: HeldCache,
+}
+
+impl LaneScratch {
+    /// Clears cached stationary-world thresholds when entering a new slice of prepared worlds.
+    pub(crate) fn clear_held_world(&mut self) {
+        self.held.world_key = None;
+        self.held.world_clear_at = -1.0;
+        self.held.world_blocked_at = f32::INFINITY;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_counts(&mut self) {
+        self.state.fk_evals.fill(0);
+        self.state.placements.fill(0);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fk_evals(&self) -> &[usize] {
+        &self.state.fk_evals
+    }
+
+    #[cfg(test)]
+    pub(crate) fn placements(&self) -> &[usize] {
+        &self.state.placements
+    }
 }
 
 impl Lanes {
@@ -487,16 +616,23 @@ impl Lanes {
         let cluster_links = if self.has_clusters { links } else { 0 };
         let zero = [STORED_ZERO; 3];
         LaneScratch {
-            q: vec![STORED_ZERO; self.dof],
-            rot: vec![[zero; 3]; links],
-            pos: vec![zero; links],
-            centers: vec![zero; spheres],
-            placed: vec![false; links],
-            cluster_centers: vec![zero; clusters],
-            clusters_placed: vec![false; cluster_links],
-            cluster_spheres_placed: vec![false; clusters],
-            bound: vec![zero; links],
-            bounded: vec![false; links],
+            state: LaneState {
+                q: vec![STORED_ZERO; self.dof],
+                rot: vec![[zero; 3]; links],
+                pos: vec![zero; links],
+                centers: vec![zero; spheres],
+                placed: vec![false; links],
+                cluster_centers: vec![zero; clusters],
+                clusters_placed: vec![false; cluster_links],
+                cluster_spheres_placed: vec![false; clusters],
+                bound: vec![zero; links],
+                bounded: vec![false; links],
+                #[cfg(test)]
+                fk_evals: vec![0; links],
+                #[cfg(test)]
+                placements: vec![0; links],
+            },
+            held: HeldCache::default(),
         }
     }
 
@@ -508,7 +644,7 @@ impl Lanes {
 
     /// Link `link`'s bounding sphere's centre, once per load.
     #[inline(always)]
-    fn bound_center<S: Simd>(&self, simd: S, link: usize, s: &mut LaneScratch) -> V3<S> {
+    fn bound_center<S: Simd>(&self, simd: S, link: usize, s: &mut LaneState) -> V3<S> {
         if !s.bounded[link] {
             s.bounded[link] = true;
             let b = self.bounds[link];
@@ -523,7 +659,7 @@ impl Lanes {
     /// Link `link`'s spatial cluster centres, once per load. Must inline into the caller's
     /// dispatched SIMD level, as `place` and `bound_center` do.
     #[inline(always)]
-    fn place_clusters<S: Simd>(&self, simd: S, link: usize, s: &mut LaneScratch) {
+    fn place_clusters<S: Simd>(&self, simd: S, link: usize, s: &mut LaneState) {
         if s.clusters_placed[link] {
             return;
         }
@@ -544,12 +680,16 @@ impl Lanes {
         simd: S,
         link: usize,
         (cluster, start, end): (usize, usize, usize),
-        s: &mut LaneScratch,
+        s: &mut LaneState,
     ) {
         if s.placed[link] || s.cluster_spheres_placed[cluster] {
             return;
         }
         s.cluster_spheres_placed[cluster] = true;
+        #[cfg(test)]
+        {
+            s.placements[link] += 1;
+        }
         let (rot, pos) = (M3::load(simd, &s.rot[link]), V3::load(simd, &s.pos[link]));
         for i in start..end {
             s.centers[i] = rot.times(self.centers[i]).add(pos).store();
@@ -558,11 +698,15 @@ impl Lanes {
 
     /// Link `link`'s sphere centres, once per load.
     #[inline(always)]
-    fn place<S: Simd>(&self, simd: S, link: usize, s: &mut LaneScratch) {
+    fn place<S: Simd>(&self, simd: S, link: usize, s: &mut LaneState) {
         if s.placed[link] {
             return;
         }
         s.placed[link] = true;
+        #[cfg(test)]
+        {
+            s.placements[link] += 1;
+        }
         let (rot, pos) = (M3::load(simd, &s.rot[link]), V3::load(simd, &s.pos[link]));
         let (first, end) = self.link_spheres[link];
         for i in first..end {
@@ -570,16 +714,104 @@ impl Lanes {
         }
     }
 
+    /// Forward kinematics for link `i` from its parent and `s.q`.
+    #[inline(always)]
+    fn pose_link<S: Simd>(&self, simd: S, i: usize, s: &mut LaneState) {
+        #[cfg(test)]
+        {
+            s.fk_evals[i] += 1;
+        }
+        let link = &self.links[i];
+        let (rot, pos) = match link.joint {
+            Joint::Fixed { rot, trans } => match link.parent {
+                None => (M3::splat(simd, rot), V3::splat(simd, trans)),
+                Some(p) => {
+                    let (pr, pp) = (M3::load(simd, &s.rot[p]), V3::load(simd, &s.pos[p]));
+                    (pr.times_matrix(rot), pr.times(trans).add(pp))
+                }
+            },
+            Joint::RevoluteZ {
+                dof,
+                curve,
+                trans,
+                origin,
+                negative,
+            } => {
+                let (sn, cs) = sin_cos(horner(&curve, load(simd, &s.q[dof])));
+                let sn = if negative { -sn } else { sn };
+                let (turned, pos) = match link.parent {
+                    None => (M3::splat(simd, origin), V3::splat(simd, trans)),
+                    Some(p) => {
+                        let (pr, pp) = (M3::load(simd, &s.rot[p]), V3::load(simd, &s.pos[p]));
+                        (pr.times_matrix(origin), pr.times(trans).add(pp))
+                    }
+                };
+                let [a, b, c] = turned.0;
+                (
+                    M3([
+                        a.scale(cs).add(b.scale(sn)),
+                        b.scale(cs).sub(a.scale(sn)),
+                        c,
+                    ]),
+                    pos,
+                )
+            }
+            Joint::Revolute {
+                dof,
+                curve,
+                trans,
+                fixed,
+                cos,
+                sin,
+            } => {
+                let (sn, cs) = sin_cos(horner(&curve, load(simd, &s.q[dof])));
+                let m = M3([
+                    rotation_column(fixed.x_axis, cos.x_axis, sin.x_axis, cs, sn),
+                    rotation_column(fixed.y_axis, cos.y_axis, sin.y_axis, cs, sn),
+                    rotation_column(fixed.z_axis, cos.z_axis, sin.z_axis, cs, sn),
+                ]);
+                match link.parent {
+                    None => (m, V3::splat(simd, trans)),
+                    Some(p) => {
+                        let (pr, pp) = (M3::load(simd, &s.rot[p]), V3::load(simd, &s.pos[p]));
+                        (pr.times_lanes_matrix(&m), pr.times(trans).add(pp))
+                    }
+                }
+            }
+            Joint::Prismatic {
+                dof,
+                curve,
+                rot,
+                trans,
+                axis,
+            } => {
+                let local = V3::splat(simd, trans)
+                    .add(V3::splat(simd, axis).scale(horner(&curve, load(simd, &s.q[dof]))));
+                match link.parent {
+                    None => (M3::splat(simd, rot), local),
+                    Some(p) => {
+                        let (pr, pp) = (M3::load(simd, &s.rot[p]), V3::load(simd, &s.pos[p]));
+                        (pr.times_matrix(rot), pr.times_lanes(local).add(pp))
+                    }
+                }
+            }
+        };
+        s.rot[i] = rot.store();
+        s.pos[i] = pos.store();
+    }
+
     /// Loads up to eight configurations (`[k, dof]`) into lanes, repeating the last into unused
     /// lanes, and runs forward kinematics; sphere centres follow per link (`place`).
     #[inline(always)]
     fn pose<S: Simd>(&self, simd: S, q: &[f32], s: &mut LaneScratch) {
-        s.placed.fill(false);
+        s.held.active = false;
+        let state = &mut s.state;
+        state.placed.fill(false);
         if self.has_clusters {
-            s.clusters_placed.fill(false);
-            s.cluster_spheres_placed.fill(false);
+            state.clusters_placed.fill(false);
+            state.cluster_spheres_placed.fill(false);
         }
-        s.bounded.fill(false);
+        state.bounded.fill(false);
         let n = self.dof;
         let k = q.len() / n;
         debug_assert!(
@@ -588,85 +820,106 @@ impl Lanes {
             q.len()
         );
         for j in 0..n {
-            s.q[j] = Stored(std::array::from_fn(|l| q[l.min(k - 1) * n + j]));
+            state.q[j] = Stored(std::array::from_fn(|l| q[l.min(k - 1) * n + j]));
         }
-        for (i, link) in self.links.iter().enumerate() {
-            let (rot, pos) = match link.joint {
-                Joint::Fixed { rot, trans } => match link.parent {
-                    None => (M3::splat(simd, rot), V3::splat(simd, trans)),
-                    Some(p) => {
-                        let (pr, pp) = (M3::load(simd, &s.rot[p]), V3::load(simd, &s.pos[p]));
-                        (pr.times_matrix(rot), pr.times(trans).add(pp))
-                    }
-                },
-                Joint::RevoluteZ {
-                    dof,
-                    curve,
-                    trans,
-                    origin,
-                    negative,
-                } => {
-                    let (sn, cs) = sin_cos(horner(&curve, load(simd, &s.q[dof])));
-                    let sn = if negative { -sn } else { sn };
-                    let (turned, pos) = match link.parent {
-                        None => (M3::splat(simd, origin), V3::splat(simd, trans)),
-                        Some(p) => {
-                            let (pr, pp) = (M3::load(simd, &s.rot[p]), V3::load(simd, &s.pos[p]));
-                            (pr.times_matrix(origin), pr.times(trans).add(pp))
-                        }
-                    };
-                    let [a, b, c] = turned.0;
-                    (
-                        M3([
-                            a.scale(cs).add(b.scale(sn)),
-                            b.scale(cs).sub(a.scale(sn)),
-                            c,
-                        ]),
-                        pos,
-                    )
+        for i in 0..self.links.len() {
+            self.pose_link(simd, i, state);
+        }
+    }
+
+    /// Prepares `s`'s stationary-link cache for consecutive calls whose configurations all share
+    /// `first_q[j]` on every joint with `held[j]` true, in `world_key` (`None` when uncached).
+    /// On a cache hit (same held joints and bit-exact values), keeps stationary transforms, bounds
+    /// and spheres and resets only world thresholds if the world changed; on a miss, computes
+    /// stationary forward kinematics and pair link bounds once.
+    #[inline(always)]
+    pub(crate) fn prepare_held<S: Simd>(
+        &self,
+        simd: S,
+        world_key: Option<usize>,
+        held: &[bool],
+        first_q: &[f32],
+        s: &mut LaneScratch,
+    ) {
+        debug_assert_eq!(held.len(), self.dof, "held mask length matches robot dof");
+        debug_assert!(
+            first_q.len() >= self.dof,
+            "first configuration has at least dof values"
+        );
+        let LaneScratch { state, held: cache } = s;
+        let same_mask = cache.held.as_slice() == held;
+        let hit = cache.active
+            && same_mask
+            && cache
+                .held
+                .iter()
+                .enumerate()
+                .all(|(j, &h)| !h || first_q[j].to_bits() == cache.held_q[j]);
+        if hit {
+            if cache.world_key != world_key {
+                cache.world_key = world_key;
+                cache.world_clear_at = -1.0;
+                cache.world_blocked_at = f32::INFINITY;
+            }
+            return;
+        }
+        if !same_mask {
+            cache.partition(self, held);
+        }
+        cache.held_q.resize(self.dof, 0);
+        for (j, &h) in held.iter().enumerate() {
+            if h {
+                cache.held_q[j] = first_q[j].to_bits();
+                state.q[j] = Stored([first_q[j]; LANES]);
+            }
+        }
+        state.placed.fill(false);
+        if self.has_clusters {
+            state.clusters_placed.fill(false);
+            state.cluster_spheres_placed.fill(false);
+        }
+        state.bounded.fill(false);
+        for &i in &cache.stationary_links {
+            self.pose_link(simd, i, state);
+        }
+        for &link in &cache.stationary_pair_links {
+            self.bound_center(simd, link, state);
+        }
+        cache.active = true;
+        cache.apart_clear_at = -1.0;
+        cache.apart_blocked_at = f32::INFINITY;
+        cache.world_key = world_key;
+        cache.world_clear_at = -1.0;
+        cache.world_blocked_at = f32::INFINITY;
+    }
+
+    /// Loads only moving joints of `q` into `state.q` and runs forward kinematics only for moving
+    /// links, leaving stationary transforms, bounds and spheres cached in `state`.
+    #[inline(always)]
+    fn pose_moving<S: Simd>(&self, simd: S, q: &[f32], state: &mut LaneState, cache: &HeldCache) {
+        let n = self.dof;
+        let k = q.len() / n;
+        debug_assert!(
+            (1..=LANES).contains(&k) && q.len() == k * n,
+            "lanes load 1 to {LANES} whole configurations, not {} values for {n} joints",
+            q.len()
+        );
+        for &link in &cache.moving_links {
+            state.placed[link] = false;
+            state.bounded[link] = false;
+            if self.has_clusters {
+                state.clusters_placed[link] = false;
+                let (first, count) = self.cluster_ranges[link];
+                for c in first..first + count {
+                    state.cluster_spheres_placed[c] = false;
                 }
-                Joint::Revolute {
-                    dof,
-                    curve,
-                    trans,
-                    fixed,
-                    cos,
-                    sin,
-                } => {
-                    let (sn, cs) = sin_cos(horner(&curve, load(simd, &s.q[dof])));
-                    let m = M3([
-                        rotation_column(fixed.x_axis, cos.x_axis, sin.x_axis, cs, sn),
-                        rotation_column(fixed.y_axis, cos.y_axis, sin.y_axis, cs, sn),
-                        rotation_column(fixed.z_axis, cos.z_axis, sin.z_axis, cs, sn),
-                    ]);
-                    match link.parent {
-                        None => (m, V3::splat(simd, trans)),
-                        Some(p) => {
-                            let (pr, pp) = (M3::load(simd, &s.rot[p]), V3::load(simd, &s.pos[p]));
-                            (pr.times_lanes_matrix(&m), pr.times(trans).add(pp))
-                        }
-                    }
-                }
-                Joint::Prismatic {
-                    dof,
-                    curve,
-                    rot,
-                    trans,
-                    axis,
-                } => {
-                    let local = V3::splat(simd, trans)
-                        .add(V3::splat(simd, axis).scale(horner(&curve, load(simd, &s.q[dof]))));
-                    match link.parent {
-                        None => (M3::splat(simd, rot), local),
-                        Some(p) => {
-                            let (pr, pp) = (M3::load(simd, &s.rot[p]), V3::load(simd, &s.pos[p]));
-                            (pr.times_matrix(rot), pr.times_lanes(local).add(pp))
-                        }
-                    }
-                }
-            };
-            s.rot[i] = rot.store();
-            s.pos[i] = pos.store();
+            }
+        }
+        for &j in &cache.moving_dofs {
+            state.q[j] = Stored(std::array::from_fn(|l| q[l.min(k - 1) * n + j]));
+        }
+        for &i in &cache.moving_links {
+            self.pose_link(simd, i, state);
         }
     }
 
@@ -682,6 +935,7 @@ impl Lanes {
         s: &mut LaneScratch,
     ) {
         self.pose(simd, q, s);
+        let s = &mut s.state;
         let zero = F::splat(simd, 0.0);
         let slack = F::splat(simd, 1e-5);
         let far = F::splat(simd, FAR);
@@ -767,7 +1021,7 @@ impl Lanes {
         o: &Prepared,
         first: usize,
         end: usize,
-        s: &LaneScratch,
+        s: &LaneState,
     ) -> F<S> {
         let mut least = F::splat(simd, FAR);
         for i in first..end {
@@ -828,18 +1082,133 @@ impl Lanes {
         s: &mut LaneScratch,
     ) -> bool {
         self.pose(simd, q, s);
+        let s = &mut s.state;
         if let Some(region) = region
             && !inside(simd, region, s)
         {
             return false;
         }
         let margin = F::simd_from(simd, margin);
+        if !self.world_keep(simd, world, &self.world_links, margin, s) {
+            return false;
+        }
+        let apart = F::simd_from(simd, apart);
+        self.pairs_keep::<S, APART>(simd, &self.pair_links, &self.pairs, apart, s)
+    }
+
+    /// `keeps_with` after [`Lanes::prepare_held`]: checks stationary links and stationary-only
+    /// pairs once per held state (and per margin threshold where margins ramp), updates forward
+    /// kinematics only for moving links, and checks only moving links against the world and pairs
+    /// with at least one moving link.
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "inlined into the held search loop, matching `keeps_with`"
+    )]
+    pub(crate) fn keeps_held_with<S: Simd, const APART: bool>(
+        &self,
+        simd: S,
+        world: &CpuWorld,
+        q: &[f32],
+        margin: [f32; LANES],
+        apart: [f32; LANES],
+        region: Option<&Region>,
+        s: &mut LaneScratch,
+    ) -> bool {
+        let LaneScratch { state, held: cache } = s;
+        debug_assert!(cache.active, "prepare_held must precede keeps_held_with");
+        let has_world = !world.primitives.is_empty() || !world.grids.is_empty();
+        if has_world && !cache.stationary_world_links.is_empty() {
+            let m_max = margin.into_iter().fold(0.0f32, f32::max);
+            if cache.world_key.is_some() && m_max >= cache.world_blocked_at {
+                return false;
+            }
+            if cache.world_key.is_none() || m_max > cache.world_clear_at {
+                let clear = self.world_keep(
+                    simd,
+                    world,
+                    &cache.stationary_world_links,
+                    F::splat(simd, m_max),
+                    state,
+                );
+                if !clear {
+                    if cache.world_key.is_some() {
+                        cache.world_blocked_at = m_max;
+                    }
+                    return false;
+                }
+                if cache.world_key.is_some() {
+                    cache.world_clear_at = m_max;
+                }
+            }
+        }
+        if !cache.stationary_pairs.is_empty() {
+            let a_max = if APART {
+                apart.into_iter().fold(0.0f32, f32::max)
+            } else {
+                0.0
+            };
+            if a_max >= cache.apart_blocked_at {
+                return false;
+            }
+            if a_max > cache.apart_clear_at {
+                let clear = self.pairs_keep::<S, APART>(
+                    simd,
+                    &[],
+                    &cache.stationary_pairs,
+                    F::splat(simd, a_max),
+                    state,
+                );
+                if !clear {
+                    cache.apart_blocked_at = a_max;
+                    return false;
+                }
+                cache.apart_clear_at = a_max;
+            }
+        }
+        self.pose_moving(simd, q, state, cache);
+        if let Some(region) = region
+            && !inside(simd, region, state)
+        {
+            return false;
+        }
+        if has_world && !cache.moving_world_links.is_empty() {
+            let margin = F::simd_from(simd, margin);
+            if !self.world_keep(simd, world, &cache.moving_world_links, margin, state) {
+                return false;
+            }
+        }
+        if !cache.active_pairs.is_empty() {
+            let apart = F::simd_from(simd, apart);
+            if !self.pairs_keep::<S, APART>(
+                simd,
+                &cache.moving_pair_links,
+                &cache.active_pairs,
+                apart,
+                state,
+            ) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// World collision check for `links` (checked tip-first) at `margin`.
+    #[inline(always)]
+    fn world_keep<S: Simd>(
+        &self,
+        simd: S,
+        world: &CpuWorld,
+        links: &[(usize, usize, usize, [f32; 4])],
+        margin: F<S>,
+        s: &mut LaneState,
+    ) -> bool {
         if world.primitive_touch.has_guards() {
-            if !self.primitives_keep_guarded(simd, world, margin, s) {
+            if !self.primitives_keep_guarded(simd, world, links, margin, s) {
                 return false;
             }
         } else {
-            for &(link, first, end, b) in self.world_links.iter().rev() {
+            for &(link, first, end, b) in links.iter().rev() {
                 let bc = self.bound_center(simd, link, s);
                 let reach = margin + b[3];
                 let near = world.primitives.iter().zip(&world.bounds).enumerate();
@@ -871,18 +1240,27 @@ impl Lanes {
                 }
             }
         }
-        if !world.grids.is_empty() && !self.grids_keep(simd, world, margin, s) {
-            return false;
-        }
-        let apart = F::simd_from(simd, apart);
+        world.grids.is_empty() || self.grids_keep(simd, world, links, margin, s)
+    }
+
+    /// Self-collision check for `pairs`, updating bounding centres of `pair_links` first.
+    #[inline(always)]
+    fn pairs_keep<S: Simd, const APART: bool>(
+        &self,
+        simd: S,
+        pair_links: &[usize],
+        pairs: &[(usize, usize, f32, f32)],
+        apart: F<S>,
+        s: &mut LaneState,
+    ) -> bool {
         if self.has_clusters {
-            return self.self_keeps_clustered::<S, APART>(simd, apart, s);
+            return self.self_keeps_clustered::<S, APART>(simd, pair_links, pairs, apart, s);
         }
-        for &link in &self.pair_links {
+        for &link in pair_links {
             self.bound_center(simd, link, s);
         }
         let no_hit = F::splat(simd, 0.0).simd_lt(F::splat(simd, 0.0));
-        for &(a, b, reach, reach_sq) in &self.pairs {
+        for &(a, b, reach, reach_sq) in pairs {
             let (ca, cb) = (V3::load(simd, &s.bound[a]), V3::load(simd, &s.bound[b]));
             let gap = ca.sub(cb).length_squared();
             let near = if APART {
@@ -943,7 +1321,7 @@ impl Lanes {
     /// clusters (`> CLUSTER_MIN` spheres), chosen once on `self.has_clusters`: a robot without
     /// clusters places no cluster bounds and runs its own loop, a twin kept for speed, as
     /// `cpu::self_collision_clustered` says.
-    fn self_clearance_clustered<S: Simd>(&self, simd: S, s: &mut LaneScratch) -> F<S> {
+    fn self_clearance_clustered<S: Simd>(&self, simd: S, s: &mut LaneState) -> F<S> {
         simd.vectorize(
             #[inline(always)]
             || {
@@ -1087,17 +1465,19 @@ impl Lanes {
     fn self_keeps_clustered<S: Simd, const APART: bool>(
         &self,
         simd: S,
+        pair_links: &[usize],
+        pairs: &[(usize, usize, f32, f32)],
         apart: F<S>,
-        s: &mut LaneScratch,
+        s: &mut LaneState,
     ) -> bool {
         simd.vectorize(
             #[inline(always)]
             || {
-                for &link in &self.pair_links {
+                for &link in pair_links {
                     self.bound_center(simd, link, s);
                 }
                 let no_hit = F::splat(simd, 0.0).simd_lt(F::splat(simd, 0.0));
-                for &(a, b, reach, reach_sq) in &self.pairs {
+                for &(a, b, reach, reach_sq) in pairs {
                     let (ca, cb) = (V3::load(simd, &s.bound[a]), V3::load(simd, &s.bound[b]));
                     let gap = ca.sub(cb).length_squared();
                     let near = if APART {
@@ -1265,7 +1645,7 @@ impl Lanes {
         &self,
         simd: S,
         world: &CpuWorld,
-        s: &mut LaneScratch,
+        s: &mut LaneState,
     ) -> F<S> {
         simd.vectorize(
             #[inline(always)]
@@ -1305,14 +1685,15 @@ impl Lanes {
         &self,
         simd: S,
         world: &CpuWorld,
+        links: &[(usize, usize, usize, [f32; 4])],
         margin: F<S>,
-        s: &mut LaneScratch,
+        s: &mut LaneState,
     ) -> bool {
         simd.vectorize(
             #[inline(always)]
             || {
                 let zero = F::splat(simd, 0.0);
-                for &(link, first, end, b) in self.world_links.iter().rev() {
+                for &(link, first, end, b) in links.iter().rev() {
                     let bc = self.bound_center(simd, link, s);
                     let near = world.primitives.iter().zip(&world.bounds).enumerate();
                     for (j, (o, bound)) in near {
@@ -1370,7 +1751,7 @@ impl Lanes {
     // Inlined, clearances without grids took 0.9% to 1.3% more instructions on an M3 Max at one
     // and sixteen codegen units; on the Ryzen the same within 0.6%.
     #[inline(never)]
-    fn grids_clearance<S: Simd>(&self, simd: S, world: &CpuWorld, s: &mut LaneScratch) -> F<S> {
+    fn grids_clearance<S: Simd>(&self, simd: S, world: &CpuWorld, s: &mut LaneState) -> F<S> {
         if world.grid_touch.has_guards() {
             return self.grids_clearance_guarded(simd, world, s);
         }
@@ -1412,7 +1793,7 @@ impl Lanes {
         &self,
         simd: S,
         world: &CpuWorld,
-        s: &mut LaneScratch,
+        s: &mut LaneState,
     ) -> F<S> {
         simd.vectorize(
             #[inline(always)]
@@ -1455,16 +1836,17 @@ impl Lanes {
         &self,
         simd: S,
         world: &CpuWorld,
+        links: &[(usize, usize, usize, [f32; 4])],
         margin: F<S>,
-        s: &mut LaneScratch,
+        s: &mut LaneState,
     ) -> bool {
         if world.grid_touch.has_guards() {
-            return self.grids_keep_guarded(simd, world, margin, s);
+            return self.grids_keep_guarded(simd, world, links, margin, s);
         }
         simd.vectorize(
             #[inline(always)]
             || {
-                for &(link, first, end, b) in self.world_links.iter().rev() {
+                for &(link, first, end, b) in links.iter().rev() {
                     let bc = self.bound_center(simd, link, s);
                     let reach = margin + b[3];
                     for (j, g) in world.grids.iter().enumerate() {
@@ -1497,13 +1879,14 @@ impl Lanes {
         &self,
         simd: S,
         world: &CpuWorld,
+        links: &[(usize, usize, usize, [f32; 4])],
         margin: F<S>,
-        s: &mut LaneScratch,
+        s: &mut LaneState,
     ) -> bool {
         simd.vectorize(
             #[inline(always)]
             || {
-                for &(link, first, end, b) in self.world_links.iter().rev() {
+                for &(link, first, end, b) in links.iter().rev() {
                     let bc = self.bound_center(simd, link, s);
                     for (j, g) in world.grids.iter().enumerate() {
                         if world.grid_touch.contains(j, link) {
@@ -1545,7 +1928,7 @@ impl Lanes {
 /// a hand's rotation and `S` the constraint's in the world (`R0`, or `Rf R0` relative to a hand at
 /// `Rf`), the entries of `Sᵀ R` are dot products of their columns.
 #[inline(always)]
-fn inside<S: Simd>(simd: S, region: &Region, s: &LaneScratch) -> bool {
+fn inside<S: Simd>(simd: S, region: &Region, s: &LaneState) -> bool {
     for l in &region.limits {
         let [x, y, z] = M3::load(simd, &s.rot[l.link]).0;
         let p = V3::load(simd, &s.pos[l.link]);

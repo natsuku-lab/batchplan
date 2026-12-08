@@ -1270,15 +1270,24 @@ impl<'call> Planning<'call> {
         self.found |= path.is_some();
         self.blocked = blocked;
         self.phase = match path {
-            Some(path) => Phase::Simplify(Box::new(Simplify::new(
-                self.problem.world.0,
-                self.robot.dof(),
-                path,
-                &self.o.shortcut,
-                self.region.is_some().then(|| {
-                    Projector::new(self.robot, &self.problem.constraints, &self.problem.hold)
-                }),
-            ))),
+            Some(path) => {
+                let held = (!self.problem.hold.is_empty()).then(|| {
+                    let mask: Vec<bool> = (0..self.robot.dof())
+                        .map(|j| self.problem.hold.contains(&j))
+                        .collect();
+                    Arc::from(mask.as_slice())
+                });
+                Phase::Simplify(Box::new(Simplify::new(
+                    self.problem.world.0,
+                    self.robot.dof(),
+                    path,
+                    &self.o.shortcut,
+                    self.region.is_some().then(|| {
+                        Projector::new(self.robot, &self.problem.constraints, &self.problem.hold)
+                    }),
+                    held,
+                )))
+            }
             None => Phase::Done,
         };
     }

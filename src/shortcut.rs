@@ -98,6 +98,8 @@ pub(crate) struct Simplify<'call> {
     /// inside them.
     region: Option<Arc<Region>>,
     projector: Option<Projector<'call>>,
+    /// Per joint, whether every waypoint holds the start's value; `None` when none are held.
+    held: Option<Arc<[bool]>>,
     /// Where smoothing would move the waypoint under check.
     to: Vec<f32>,
     /// A constrained path's walks: their hops (one pass of the lanes at `resolution`), the hops of
@@ -116,6 +118,7 @@ impl<'call> Simplify<'call> {
         path: Vec<f32>,
         o: &ShortcutOptions,
         projector: Option<Projector<'call>>,
+        held: Option<Arc<[bool]>>,
     ) -> Self {
         let ends = vec![path[..n].to_vec(), path[path.len() - n..].to_vec()];
         let keep = (o.clearance > 0.0).then(|| {
@@ -139,6 +142,7 @@ impl<'call> Simplify<'call> {
             keep,
             region: projector.as_ref().map(Projector::bounds),
             projector,
+            held,
             to,
             hop: LANES as f32 * o.resolution,
             steps: vec![],
@@ -170,6 +174,7 @@ impl<'call> Simplify<'call> {
             spacing: self.o.resolution,
             keep: self.keep.clone(),
             region: self.region.clone(),
+            held: self.held.clone(),
         })
     }
 
@@ -313,6 +318,7 @@ impl Search for Simplify<'_> {
                     return Some(EdgeQuery {
                         keep: self.keep.clone(),
                         region: self.region.clone(),
+                        held: self.held.clone(),
                         ..EdgeQuery::states(self.world, moved)
                     });
                 }
@@ -388,7 +394,11 @@ impl Search for Simplify<'_> {
                             &p[(v + 1) * n..(v + 2) * n],
                         );
                         for (j, to) in self.to.iter_mut().enumerate() {
-                            *to = 0.25 * before[j] + 0.5 * at[j] + 0.25 * after[j];
+                            *to = if self.held.as_deref().is_some_and(|h| h[j]) {
+                                at[j]
+                            } else {
+                                0.25 * before[j] + 0.5 * at[j] + 0.25 * after[j]
+                            };
                         }
                         // Averaging leaves the constraints where they curve: back inside first.
                         let inside = self
@@ -563,7 +573,7 @@ mod tests {
             .zip(world)
             .map(|(path, &world)| {
                 let path = std::mem::take(path);
-                Deferred::new(None, move || Simplify::new(world, n, path, o, None))
+                Deferred::new(None, move || Simplify::new(world, n, path, o, None, None))
             })
             .collect();
         let mut running: Vec<&mut dyn Search> =

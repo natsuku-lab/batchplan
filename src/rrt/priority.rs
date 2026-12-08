@@ -228,6 +228,7 @@ impl<'a> Priority<'a> {
                 Probe::Interference => Wanted::RobotPrefix,
                 Probe::Opening => Wanted::FirstValid,
             }),
+            held: None,
         }
     }
 

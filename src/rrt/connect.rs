@@ -572,6 +572,8 @@ pub(crate) struct Connect<'call> {
     goals: Vec<Vec<f32>>,
     /// Per joint, whether it stays where `start` has it.
     pub(super) held: Vec<bool>,
+    /// Shared held-joint mask passed to `EdgeQuery` when at least one joint is held.
+    pub(super) held_mask: Option<Arc<[bool]>>,
     pub(super) free_goals: Vec<usize>,
     /// The extending tree, then the other; `start_first` while the first is the start's.
     pub(super) trees: [Tree; 2],
@@ -626,6 +628,10 @@ impl<'call> Connect<'call> {
         let n = robot.dof();
         let projector =
             (!p.constraints.is_empty()).then(|| Projector::new(robot, &p.constraints, &p.hold));
+        let held: Vec<bool> = (0..n).map(|j| p.hold.contains(&j)).collect();
+        let held_mask = (held.contains(&true)
+            && p.goals.iter().all(|g| holds(&p.start, g, &p.hold)))
+        .then(|| Arc::from(held.as_slice()));
         Self {
             robot,
             world: p.world,
@@ -634,7 +640,8 @@ impl<'call> Connect<'call> {
             max_iterations: o.max_iterations,
             start: p.start.clone(),
             goals: p.goals.clone(),
-            held: (0..n).map(|j| p.hold.contains(&j)).collect(),
+            held,
+            held_mask,
             free_goals: vec![],
             trees: [Tree::new(&robot.continuous), Tree::new(&robot.continuous)],
             start_first: true,
@@ -826,6 +833,7 @@ impl<'call> Connect<'call> {
             spacing: self.resolution,
             keep: self.keep.clone(),
             region: self.region.clone(),
+            held: self.held_mask.clone(),
         })
     }
 
@@ -1182,6 +1190,7 @@ impl Search for Connect<'_> {
                         spacing: self.resolution,
                         keep: self.keep.clone(),
                         region: self.region.clone(),
+                        held: self.held_mask.clone(),
                     });
                 }
                 &Stage::Bend(k) => {
