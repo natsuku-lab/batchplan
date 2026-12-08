@@ -451,7 +451,7 @@ impl<'a> Events<'a> {
         for (c, &j) in chain.iter().enumerate() {
             goal[j] = self.routes[arm]
                 .get(k + 1)
-                .map_or(cell.device.robot().default_q()[j], |t| t.joints[c]);
+                .map_or_else(|| cell.device.robot().default_q()[j], |t| t.joints[c]);
         }
         let hold = (0..q.len()).filter(|j| !chain.contains(j)).collect();
         Some((

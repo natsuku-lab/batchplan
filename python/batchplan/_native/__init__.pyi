@@ -331,6 +331,7 @@ class CandidateStop:
             | PlanFailure.GoalUnreachable
             | PlanFailure.NoPath
             | PlanFailure.NoSpline
+            | PlanFailure.MotionConflict
             | PlanFailure.OutOfTime
         ): ...
 
@@ -3161,6 +3162,24 @@ class PlanFailure:
         def __len__(self) -> int: ...
 
     @final
+    class MotionConflict(PlanFailure):
+        """The moving hand and time, with the penetrating contacts on the proposed trajectory."""
+
+        __match_args__ = ("hand", "time", "contacts")
+        def __new__(
+            cls,
+            hand: SupportsIndex,
+            time: SupportsFloat | SupportsIndex,
+            contacts: Iterable[Contact],
+        ) -> Self: ...
+        @property
+        def hand(self) -> int: ...
+        @property
+        def time(self) -> float: ...
+        @property
+        def contacts(self) -> tuple[Contact.World | Contact.SelfCollision, ...]: ...
+
+    @final
     class OutOfTime(PlanFailure):
         """The time budget ran out first."""
 
@@ -3257,6 +3276,7 @@ class PlanProblem:
         *,
         start_motion: StartMotion | None = ...,
         hold: Iterable[SupportsIndex] = ...,
+        ongoing: Iterable[Trajectory | SupportsFloat | SupportsIndex] | None = ...,
         constraints: Iterable[HandConstraint] = ...,
         holding: Iterable[Held] = ...,
         tool_offsets: Pose | Iterable[Pose | None] = ...,
@@ -3294,6 +3314,11 @@ class PlanProblem:
         `goal` has the same values there.
         """
     @property
+    def ongoing(self) -> tuple[Trajectory, float] | None:
+        """Previous trajectory and elapsed seconds. Its joints listed in `hold` keep moving
+        on their original clock. Read the combined executable motion from `Planned.trajectory`.
+        """
+    @property
     def constraints(self) -> tuple[HandConstraint, ...]:
         """Where the hands must stay along the whole path, as a tray carried upright; `start` and
         `goal` must keep them. Every state the path is checked at keeps them.
@@ -3323,6 +3348,7 @@ class PlanProblem:
         goal: ArrayLike | Pose | Iterable[Pose | None] = ...,
         start_motion: StartMotion | None = ...,
         hold: Iterable[SupportsIndex] = ...,
+        ongoing: Iterable[Trajectory | SupportsFloat | SupportsIndex] | None = ...,
         constraints: Iterable[HandConstraint] = ...,
         holding: Iterable[Held] = ...,
         tool_offsets: Pose | Iterable[Pose | None] = ...,
@@ -3357,6 +3383,7 @@ class PlanResult:
         | PlanFailure.GoalUnreachable
         | PlanFailure.NoPath
         | PlanFailure.NoSpline
+        | PlanFailure.MotionConflict
         | PlanFailure.OutOfTime
     ): ...
     def seeds(self, problem: SupportsIndex) -> tuple[PlanSeed, ...]:
@@ -3375,6 +3402,8 @@ class PlanSeed:
     @property
     def path(self) -> NDArray[np.float32] | None: ...
     @property
+    def trajectory(self) -> Trajectory | None: ...
+    @property
     def valid(self) -> bool: ...
     @property
     def length(self) -> float: ...
@@ -3387,6 +3416,8 @@ class Planned:
     def __new__(cls, _: Never, /) -> Self: ...
     @property
     def path(self) -> NDArray[np.float32]: ...
+    @property
+    def trajectory(self) -> Trajectory | None: ...
     @property
     def valid(self) -> bool: ...
     @property
