@@ -451,3 +451,62 @@ fn coordinated_answers_are_bounded_by_the_synchronized_incumbent() {
         );
     }
 }
+
+#[test]
+fn a_third_move_keeps_the_shared_carry_on_its_original_clock() {
+    use crate::{Grip, PlanOptions, PlanProblem, Pose, Timing, Trajectory};
+    let robot = common::planar_carts(
+        &[(0., 0.), (0., 1.), (0., 3.)],
+        (0..3).map(|h| format!("cart{h}")).collect(),
+    )
+    .unwrap();
+    let device = Device::cpu(&robot).unwrap();
+    let w = device.upload(&[World::default()]).unwrap();
+    let start = robot.default_q();
+    let mut goal = start.to_vec();
+    let holders: Vec<_> = (0..2).flat_map(|h| robot.hand_joints(Hand(h))).collect();
+    for (h, x) in [0.8, 0.8, 0.08].into_iter().enumerate() {
+        goal[robot.hand_joints(Hand(h))[0]] = x;
+    }
+    let mut bar = cargo_at(crate::Obstacle::cuboid(
+        glam::Vec3::Y * 0.5,
+        glam::Vec3::new(0.01, 0.45, 0.01),
+    ));
+    bar.grasp = Pose::IDENTITY;
+    bar.also.push(Grip {
+        hand: Hand(1),
+        grasp: robot.ee_pose(start, Hand(1)),
+    });
+    let p = PlanProblem {
+        holding: vec![bar],
+        ..PlanProblem::new(start, goal.clone())
+    };
+    let opts = PlanOptions::default();
+    let main =
+        crate::trajopt::plan_with(&device, &w, std::slice::from_ref(&p), &opts.settings()).unwrap();
+    let inc = Trajectory::time(&robot, main.at(0).unwrap().path, &Timing::default()).unwrap();
+    let plans = crate::plan(&device, &w, &[p], &opts).unwrap();
+    let t = plans.at(0).unwrap().trajectory.unwrap();
+    let (mut a, mut b) = (
+        crate::JointState::new(robot.dof()),
+        crate::JointState::new(robot.dof()),
+    );
+    for i in 0..=40 {
+        let time = inc.duration() * i as f32 / 40.;
+        inc.at(time, &mut a);
+        t.at(time, &mut b);
+        for &j in &holders {
+            assert_eq!(
+                [a.position[j], a.velocity[j], a.acceleration[j]],
+                [b.position[j], b.velocity[j], b.acceleration[j]],
+                "shared grasp state at {time}"
+            );
+        }
+    }
+    t.at(inc.duration() * 0.85, &mut b);
+    let free = robot.hand_joints(Hand(2))[0];
+    assert_eq!(
+        b.position[free], goal[free],
+        "the untied cart finishes early"
+    );
+}

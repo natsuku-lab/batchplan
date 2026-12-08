@@ -23,7 +23,7 @@ pub(super) struct Sweep<'a> {
     robot: &'a Robot,
     scene: &'a cpu::CpuWorld,
     chains: Vec<Vec<Lever>>,
-    grid_slopes: &'a [f64],
+    grid_slopes: &'a [(f64, f64)],
     pad: f64,
     // Indices into each chain's cumulative travel, below the pair's shared ancestor.
     relative: Vec<[usize; 2]>,
@@ -111,11 +111,13 @@ impl<'a> Sweep<'a> {
                     let [nx, ny, _] = grid.dims.map(|v| v as usize);
                     let strides = [1, nx, nx * ny];
                     let mut max = [0.0_f64; 3];
+                    let mut magnitude = 0_f64;
                     for (i, &v) in grid.values.iter().enumerate() {
+                        let decode = |b| f64::from(half::f16::from_bits(b).to_f32());
+                        magnitude = magnitude.max(decode(v).abs());
                         let coords = [i % nx, i / nx % ny, i / (nx * ny)];
                         for a in 0..3 {
                             if coords[a] + 1 < grid.dims[a] as usize {
-                                let decode = |b| f64::from(half::f16::from_bits(b).to_f32());
                                 max[a] = max[a].max(
                                     (decode(v) - decode(grid.values[i + strides[a]])).abs()
                                         / f64::from(grid.voxel),
@@ -123,7 +125,10 @@ impl<'a> Sweep<'a> {
                             }
                         }
                     }
-                    1. + max[0].hypot(max[1]).hypot(max[2])
+                    (
+                        1. + max[0].hypot(max[1]).hypot(max[2]),
+                        32. * f64::from(f32::EPSILON) * magnitude,
+                    )
                 })
                 .collect()
         });
@@ -204,7 +209,8 @@ impl<'a> Sweep<'a> {
                     if motion(link) == 0. {
                         0.
                     } else {
-                        (motion(link) + pad) * grid.map_or(1., |j| self.grid_slopes[j])
+                        let (slope, rounding) = grid.map_or((1., 0.), |j| self.grid_slopes[j]);
+                        (motion(link) + pad) * slope + rounding
                     }
                 }
                 cpu::Pair::Links { index, a, b } => {

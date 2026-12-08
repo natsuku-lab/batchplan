@@ -424,7 +424,7 @@ pub(crate) struct Run {
 #[derive(Default)]
 pub(crate) struct CpuWorld {
     #[cfg(feature = "plan")]
-    pub(crate) grid_slopes: std::sync::OnceLock<Vec<f64>>,
+    pub(crate) grid_slopes: std::sync::OnceLock<Vec<(f64, f64)>>,
     pub(crate) primitives: Vec<Prepared>,
     #[cfg_attr(
         not(feature = "plan"),

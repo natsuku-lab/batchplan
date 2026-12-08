@@ -768,7 +768,8 @@ fn endpoint(cell: &Cell, mounts: &[Pose], rng: &mut Rng) -> Result<Vec<f32>> {
 fn reach(planner: &Cell, check: &Cell, mounts: &[Pose], seed: u64) -> Result<()> {
     let mut rng = Rng::new(seed);
     let mut times = Vec::new();
-    let mut solved = 0;
+    let mut durations = Vec::new();
+    let mut first = None;
     for _ in 0..50 {
         let p = PlanProblem::new(
             endpoint(check, mounts, &mut rng)?,
@@ -794,15 +795,25 @@ fn reach(planner: &Cell, check: &Cell, mounts: &[Pose], seed: u64) -> Result<()>
                 check.clear(&t.sample(HZ as f32)?.positions)?,
                 "reach replay collided"
             );
-            solved += 1;
+            first.get_or_insert_with(|| times.iter().sum::<f64>());
+            durations.push(t.duration());
         }
     }
+    let solved = durations.len();
     times.sort_by(f64::total_cmp);
     println!(
         "Reach: {solved}/50 solved, median {:.2} ms, worst {:.2} ms",
         times[24].midpoint(times[25]),
         times[49]
     );
+    if let Some(first) = first {
+        durations.sort_by(f32::total_cmp);
+        let duration = durations[(solved - 1) / 2].midpoint(durations[solved / 2]);
+        println!(
+            "First plan {first:.2} ms, total planning {:.3} s, median motion {duration:.3} s",
+            times.iter().sum::<f64>() / 1000.
+        );
+    }
     Ok(())
 }
 

@@ -874,6 +874,10 @@ impl Trajectory {
         if let Some(r) = &self.remaining {
             r.validate(robot)?;
             ensure_safe!(
+                self.duration().is_finite(),
+                "overlapping motion exceeds the clock range"
+            );
+            ensure_safe!(
                 r.delay == 0. || rests(0),
                 "a moving start cannot wait for departure"
             );

@@ -686,10 +686,16 @@ pub fn plan(
     o: &PlanOptions,
 ) -> Result<PlanResult> {
     o.check()?;
+    let settings = o.settings();
+    let robot = device.robot();
+    if robot.hands() < 2 && problems.iter().all(|p| p.ongoing.is_none()) {
+        return plan_with(device, worlds, problems, &settings);
+    }
     let deadline = o.time_budget.and_then(|b| Instant::now().checked_add(b));
-    let mut result = plan_with(device, worlds, problems, &o.settings())?;
-    crate::together::time_plans(device, worlds, problems, &mut result, deadline)?;
-    crate::together::continue_plans(device, worlds, problems, o, &mut result, deadline)?;
+    let problems = corrected_starts(robot, problems)?;
+    let mut result = plan_from_starts(device, worlds, &problems, &settings, deadline)?;
+    crate::together::time_plans(device, worlds, &problems, &mut result, deadline)?;
+    crate::together::continue_plans(device, worlds, &problems, o, &mut result, deadline)?;
     Ok(result)
 }
 
@@ -704,7 +710,14 @@ pub(crate) fn plan_with(
     let deadline = o
         .time_budget
         .and_then(|budget| Instant::now().checked_add(budget));
-    let robot = device.robot();
+    let problems = corrected_starts(device.robot(), problems)?;
+    plan_from_starts(device, worlds, &problems, o, deadline)
+}
+
+fn corrected_starts<'a>(
+    robot: &Robot,
+    problems: &'a [PlanProblem],
+) -> Result<Cow<'a, [PlanProblem]>> {
     let mut corrected =
         robot.correct_starts(problems, "problem", |p| &p.start, |p| &mut p.start)?;
     // When `RobotOptions::limit_tolerance` clamped a held joint in `start`, a joint goal copied
@@ -724,8 +737,19 @@ pub(crate) fn plan_with(
             }
         }
     }
-    check(robot, worlds, &corrected, o)?;
-    let pinned = hands_pinned(robot, &corrected)?;
+    Ok(corrected)
+}
+
+fn plan_from_starts(
+    device: &Device,
+    worlds: &Worlds,
+    problems: &[PlanProblem],
+    o: &PlanSettings,
+    deadline: Option<Instant>,
+) -> Result<PlanResult> {
+    let robot = device.robot();
+    check(robot, worlds, problems, o)?;
+    let pinned = hands_pinned(robot, problems)?;
     let problems = pinned.as_ref();
     let goals = resolve(device, worlds, problems, o, deadline)?;
     // Problems whose pose goals IK found no way to reach fail before planning.
@@ -794,8 +818,8 @@ fn hands_pinned<'a>(robot: &Robot, problems: &'a [PlanProblem]) -> Result<Cow<'a
 
 /// Problems with every goal a configuration, and why those whose pose goals IK found no way to
 /// reach have none.
-struct Resolved {
-    problems: Vec<PlanProblem>,
+struct Resolved<'a> {
+    problems: Cow<'a, [PlanProblem]>,
     failures: Vec<Option<PlanFailure>>,
 }
 
@@ -811,16 +835,16 @@ const GOAL_SEED_LIMIT: usize = 16;
 /// Problems IK finds nothing collision-free for are solved again with more seeds, until
 /// `deadline`; those still without one fail, as `GoalCollides` where IK reached the poses in
 /// collision and `GoalUnreachable` otherwise, or `OutOfTime`.
-fn resolve(
+fn resolve<'a>(
     device: &Device,
     worlds: &Worlds,
-    problems: &[PlanProblem],
+    problems: &'a [PlanProblem],
     o: &PlanSettings,
     deadline: Option<Instant>,
-) -> Result<Resolved> {
+) -> Result<Resolved<'a>> {
     let robot = device.robot();
     let mut out = Resolved {
-        problems: problems.to_vec(),
+        problems: Cow::Borrowed(problems),
         failures: vec![None; problems.len()],
     };
     let mut open: Vec<usize> = (0..problems.len())
@@ -849,7 +873,7 @@ fn resolve(
         let (solved, placed) = ik::solve_ik_near(device, worlds, &ik_problems, &ik_options)?;
         let mut still = vec![];
         for (k, &pi) in open.iter().enumerate() {
-            if !accept_goal(robot, &mut out.problems[pi], &solved, k) {
+            if !accept_goal(robot, &mut out.problems.to_mut()[pi], &solved, k) {
                 still.push((k, pi));
             }
         }
@@ -881,7 +905,7 @@ fn resolve(
                             .as_ref()
                             .expect("`FreeRetry` is set only where `diagnose` ran the retry");
                         let at = item / retry.seeds;
-                        if accept_goal(robot, &mut out.problems[pi], retry, at) {
+                        if accept_goal(robot, &mut out.problems.to_mut()[pi], retry, at) {
                             continue;
                         }
                         PlanFailure::GoalUnreachable {
